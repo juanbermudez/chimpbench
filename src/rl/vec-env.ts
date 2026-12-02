@@ -32,7 +32,7 @@ export interface VecEnvConfig {
   includeTensor?: boolean;
   /** Include canonical <= 256-token v2 Endor packets (default false for fast MLP runs). */
   includePacket?: boolean;
-  /** Apply dusk/night phase menu gating (default true). */
+  /** Apply dusk/night phase menu gating (default false in v2 so chimps learn night nesting from light + sleep pressure). */
   phaseMenu?: boolean;
   /** Optional custom homeostatic reward weights. */
   rewardWeights?: RewardWeights;
@@ -69,8 +69,12 @@ export interface WorldEpisodeStats {
   fallbacks: number;
   meanReward: number;
   meanDailyKm: number;
+  pathStraightness: number;
+  nightNestShare: number;
   meanEnergyDeficit: number;
   meanWaterDeficit: number;
+  tier1Score: number;
+  daytimeShares: { forage: number; travel: number; groom: number; restInclGroom: number };
   actionShares: Record<string, number>;
 }
 
@@ -106,6 +110,20 @@ interface WorldSlot {
   /** Action-tick counts across controlled adults for cheap activity-budget readout. */
   actionTicks: Map<Action, number>;
   totalControlledTicks: number;
+  /** Daytime-only ticks (daylight >= 0.1) for T-ACT-1..4 Tier-1 dev tracking. */
+  dayTicks: number;
+  dayForageTicks: number;
+  dayTravelTicks: number;
+  dayGroomTicks: number;
+  dayRestTicks: number;
+  /** Dark ticks (daylight < 0.1) spent nesting or resting — measures learned nocturnal rhythm without phaseMenu. */
+  darkTicks: number;
+  darkNestOrRestTicks: number;
+  /** 30-min segment straightness tracker (net displacement / path length for segments >= 15 m). */
+  segStart: Map<number, [number, number]>;
+  segPathM: Map<number, number>;
+  straightSum: number;
+  straightCount: number;
   /** Pending Stage-2 requests waiting to be batched immediately before ticking this world again. */
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
@@ -139,7 +157,7 @@ export class VectorizedChimpEnv {
       maxTicksPerSweep: config.maxTicksPerSweep ?? 64,
       includeTensor: config.includeTensor ?? true,
       includePacket: config.includePacket ?? false,
-      phaseMenu: config.phaseMenu ?? true,
+      phaseMenu: config.phaseMenu ?? false,
       rewardWeights: config.rewardWeights ?? DEFAULT_HOMEOSTATIC_WEIGHTS,
       paramOverrides: config.paramOverrides ?? {},
     };
@@ -171,6 +189,8 @@ export class VectorizedChimpEnv {
     const lastSnap = new Map<number, HomeostaticSnapshot>();
     const lastPos = new Map<number, [number, number]>();
     const distM = new Map<number, number>();
+    const segStart = new Map<number, [number, number]>();
+    const segPathM = new Map<number, number>();
 
     for (const c of world.chimps) {
       if (!c.alive) continue;
@@ -180,6 +200,8 @@ export class VectorizedChimpEnv {
         lastSnap.set(c.id, snapshotHomeostasis(world, c, this.cfg.rewardWeights));
         lastPos.set(c.id, [c.position[0], c.position[2]]);
         distM.set(c.id, 0);
+        segStart.set(c.id, [c.position[0], c.position[2]]);
+        segPathM.set(c.id, 0);
       } else {
         c.controller = 'rules';
       }
@@ -205,24 +227,63 @@ export class VectorizedChimpEnv {
       lastPos,
       actionTicks: new Map(),
       totalControlledTicks: 0,
+      dayTicks: 0,
+      dayForageTicks: 0,
+      dayTravelTicks: 0,
+      dayGroomTicks: 0,
+      dayRestTicks: 0,
+      darkTicks: 0,
+      darkNestOrRestTicks: 0,
+      segStart,
+      segPathM,
+      straightSum: 0,
+      straightCount: 0,
       queuedStage2: [],
     };
   }
 
   private recordTickTelemetry(slot: WorldSlot): void {
+    const daylight = slot.world.environment.daylight;
+    const isDay = daylight >= 0.1;
+    const isSegEnd = (slot.world.tick - slot.startTick) % 120 === 0; // 120 * 15s = 30 min
     for (const c of slot.world.chimps) {
       if (!c.alive || c.controller !== 'model') continue;
       const prev = slot.lastPos.get(c.id);
+      let stepM = 0;
       if (prev) {
         const dx = c.position[0] - prev[0];
         const dz = c.position[2] - prev[1];
         if (dx !== 0 || dz !== 0) {
-          slot.distM.set(c.id, (slot.distM.get(c.id) ?? 0) + Math.hypot(dx, dz));
+          stepM = Math.hypot(dx, dz);
+          slot.distM.set(c.id, (slot.distM.get(c.id) ?? 0) + stepM);
         }
       }
       slot.lastPos.set(c.id, [c.position[0], c.position[2]]);
+      const segP = (slot.segPathM.get(c.id) ?? 0) + stepM;
+      slot.segPathM.set(c.id, segP);
+      if (isSegEnd) {
+        const s0 = slot.segStart.get(c.id);
+        if (s0 && segP >= 15) {
+          const net = Math.hypot(c.position[0] - s0[0], c.position[2] - s0[1]);
+          slot.straightSum += Math.min(1, net / segP);
+          slot.straightCount++;
+        }
+        slot.segStart.set(c.id, [c.position[0], c.position[2]]);
+        slot.segPathM.set(c.id, 0);
+      }
+
       slot.actionTicks.set(c.action, (slot.actionTicks.get(c.action) ?? 0) + 1);
       slot.totalControlledTicks++;
+      if (isDay) {
+        slot.dayTicks++;
+        if (c.action === 'forage') slot.dayForageTicks++;
+        else if (c.action === 'travel' || c.action === 'follow' || c.action === 'patrol') slot.dayTravelTicks++;
+        else if (c.action === 'groom') { slot.dayGroomTicks++; slot.dayRestTicks++; }
+        else if (c.action === 'rest' || c.action === 'shelter' || c.action === 'nest') slot.dayRestTicks++;
+      } else {
+        slot.darkTicks++;
+        if (c.action === 'nest' || c.action === 'rest' || c.action === 'shelter') slot.darkNestOrRestTicks++;
+      }
     }
   }
 
@@ -454,6 +515,28 @@ export class VectorizedChimpEnv {
           actionShares[act] = Math.round((n / slot.totalControlledTicks) * 10000) / 10000;
         }
       }
+      const meanDailyKm = kmCount > 0 ? kmSum / kmCount : 0;
+      const meanEnergyDeficit = aliveEnd > 0 ? enSum / aliveEnd : 1;
+      const meanWaterDeficit = aliveEnd > 0 ? watSum / aliveEnd : 1;
+      const pathStraightness = slot.straightCount > 0 ? slot.straightSum / slot.straightCount : 0;
+      const nightNestShare = slot.darkTicks > 0 ? slot.darkNestOrRestTicks / slot.darkTicks : 1;
+      const dt = Math.max(1, slot.dayTicks);
+      const dayForage = slot.dayForageTicks / dt;
+      const dayTravel = slot.dayTravelTicks / dt;
+      const dayGroom = slot.dayGroomTicks / dt;
+      const dayRestIncl = slot.dayRestTicks / dt;
+
+      // Tier-1 composite Dev Score S_dev (strictly over fast fitted targets T-ACT-1..4 + T-RNG-4 + physiology; zero held-out targets)
+      const bandDist = (v: number, lo: number, hi: number) => (v < lo ? (lo - v) / (hi - lo) : v > hi ? (v - hi) / (hi - lo) : 0);
+      const weightedBand = (
+        1.5 * bandDist(dayForage, 0.33, 0.50)
+        + 1.2 * bandDist(dayTravel, 0.12, 0.25)
+        + 1.2 * bandDist(dayGroom, 0.08, 0.18)
+        + 1.0 * bandDist(dayRestIncl, 0.30, 0.47)
+        + 1.5 * bandDist(meanDailyKm, 1.5, 3.5)
+      ) / 6.4;
+      const tier1Score = -weightedBand - 0.5 * meanEnergyDeficit - 0.5 * meanWaterDeficit - (slot.aliveStart - aliveEnd) * 2.0;
+
       return {
         worldIdx: slot.worldIdx,
         seed: slot.seed,
@@ -465,9 +548,18 @@ export class VectorizedChimpEnv {
         stage2Decisions: slot.stage2Decisions,
         fallbacks: slot.fallbacks,
         meanReward: slot.rewardCount > 0 ? Math.round((slot.rewardSum / slot.rewardCount) * 10000) / 10000 : 0,
-        meanDailyKm: kmCount > 0 ? Math.round((kmSum / kmCount) * 1000) / 1000 : 0,
-        meanEnergyDeficit: aliveEnd > 0 ? Math.round((enSum / aliveEnd) * 1000) / 1000 : 0,
-        meanWaterDeficit: aliveEnd > 0 ? Math.round((watSum / aliveEnd) * 1000) / 1000 : 0,
+        meanDailyKm: Math.round(meanDailyKm * 1000) / 1000,
+        pathStraightness: Math.round(pathStraightness * 1000) / 1000,
+        nightNestShare: Math.round(nightNestShare * 1000) / 1000,
+        meanEnergyDeficit: Math.round(meanEnergyDeficit * 1000) / 1000,
+        meanWaterDeficit: Math.round(meanWaterDeficit * 1000) / 1000,
+        tier1Score: Math.round(tier1Score * 10000) / 10000,
+        daytimeShares: {
+          forage: Math.round(dayForage * 1000) / 1000,
+          travel: Math.round(dayTravel * 1000) / 1000,
+          groom: Math.round(dayGroom * 1000) / 1000,
+          restInclGroom: Math.round(dayRestIncl * 1000) / 1000,
+        },
         actionShares,
       };
     });

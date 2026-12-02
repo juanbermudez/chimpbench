@@ -2,7 +2,7 @@
 
 An executable, hypothesis-driven autoresearch loop for discovering tiny memoryless decision policies that exhibit wild chimpanzee behavioral ecology inside ChimpBench's conserved physiological loop.
 
-**DO NOT RUN until Juan clears the Mandatory Human Review Gate in `docs/AUTORESEARCH-MAP.md`.**
+**Status: APPROVED (2026-12-02)** — Locked settings: `phaseMenu = false` (chimps learn night/dusk nesting from physiology & light), Arm 2 starts cold from untouched base weights, primary Endor base `mapika/decider-2b` after 3-model zero-shot eval, **`$30.00` total Stage 4 Endor cap** (`$0` Phase 4A Micro-MLP kill-test first).
 
 ---
 

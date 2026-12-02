@@ -35,14 +35,14 @@ export interface RewardWeights {
 }
 
 export const DEFAULT_HOMEOSTATIC_WEIGHTS: RewardWeights = {
-  energy: 2.0,
-  water: 1.5,
-  sleep: 1.0,
-  thermal: 0.5,
+  energy: 1.6,
+  water: 1.2,
+  sleep: 1.2,
+  thermal: 1.2,
   injury: 2.5,
-  stress: 0.45,
-  social: 0.25,
-  affiliation: 0.15,
+  stress: 0.8,
+  social: 1.4,
+  affiliation: 0.9,
   alivePerHour: 0.02,
   deathPenalty: 5.0,
 };
@@ -54,14 +54,14 @@ export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = D
   const P = paramsOf(world);
   const x = ix(c);
 
-  // Energy deficit: reserve shortfall below set point + acute gut hunger
-  let energyDeficit = clamp(c.hunger, 0, 1);
+  // Energy deficit: reserve shortfall below set point + acute hunger only past mild satiation threshold (0.35)
+  let energyDeficit = Math.max(0, clamp(c.hunger, 0, 1) - 0.35);
   if (P.energyLedger === 1) {
     const L = ledgerOf(c, P);
     const kg = Math.max(2, massOf(c, P));
     const usable = Math.max(100, kg * P.ledgerReserveKcalPerKg);
     const relRes = clamp(L.res / usable, -1.2, 1.0);
-    energyDeficit = Math.max(0, -relRes) + 0.35 * clamp(c.hunger, 0, 1);
+    energyDeficit = Math.max(0, -relRes) + 0.18 * Math.max(0, clamp(c.hunger, 0, 1) - 0.35);
   }
 
   // Water deficit: % body mass lost (0 at euhydration, ~1 at 3% deficit)
@@ -72,18 +72,18 @@ export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = D
     waterDeficit = clamp(pct / 3.0, 0, 2.0);
   }
 
-  // Sleep debt: quadratic penalty above comfortable waking threshold (0.55)
+  // Sleep debt: smooth pressure above comfortable alert baseline (0.30) + steeper evening buildup
   const slp = x.slp ?? (1 - c.energy);
-  const sleepExcess = Math.max(0, (slp - 0.55) / 0.45);
-  const sleepDebt = sleepExcess * sleepExcess;
+  const sleepExcess = Math.max(0, (slp - 0.30) / 0.70);
+  const sleepDebt = 0.4 * sleepExcess + 0.6 * sleepExcess * sleepExcess;
 
-  // Thermal discomfort: quadratic above mild comfort band (|heat| > 0.35)
-  const heatExcess = Math.max(0, Math.abs(x.heat ?? 0) - 0.35);
-  const thermalDebt = heatExcess * heatExcess;
+  // Thermal discomfort: activates gently in midday heat (|heat| > 0.15) to motivate shaded rest/siesta
+  const heatExcess = Math.max(0, Math.abs(x.heat ?? 0) - 0.15);
+  const thermalDebt = 0.5 * heatExcess + 0.5 * heatExcess * heatExcess;
 
   const injury = clamp(c.injury, 0, 1);
   const stress = clamp(c.stress, 0, 1);
-  const socialExcess = Math.max(0, clamp(c.social, 0, 1) - 0.45);
+  const socialExcess = Math.max(0, clamp(c.social, 0, 1) - 0.15);
   const affil = clamp(x.affil ?? 0, 0, 1);
   const stressTerm = w.stress * stress + w.social * socialExcess - w.affiliation * affil;
 

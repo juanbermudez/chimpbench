@@ -275,7 +275,7 @@ def run_endor_rl(
         "maxBatchSize": min(ENDOR_MAX_BATCH, 512),
         "includeTensor": False,
         "includePacket": True,
-        "phaseMenu": True,
+        "phaseMenu": False,
     }
 
     history: list[dict[str, Any]] = []
@@ -335,6 +335,9 @@ def run_endor_rl(
                     losses.append(float(out_fb.loss))
 
             mean_km = sum(s["meanDailyKm"] for s in rollout.stats) / max(1, len(rollout.stats))
+            mean_str = sum(s.get("pathStraightness", 0.0) for s in rollout.stats) / max(1, len(rollout.stats))
+            mean_night = sum(s.get("nightNestShare", 0.0) for s in rollout.stats) / max(1, len(rollout.stats))
+            mean_sdev = sum(s.get("tier1Score", 0.0) for s in rollout.stats) / max(1, len(rollout.stats))
             mean_rew = sum(s["meanReward"] for s in rollout.stats) / max(1, len(rollout.stats))
             deaths = sum(s["deaths"] for s in rollout.stats)
             rec = {
@@ -342,6 +345,9 @@ def run_endor_rl(
                 "transitions": len(datums),
                 "mean_reward": round(mean_rew, 4),
                 "mean_daily_km": round(mean_km, 3),
+                "straightness": round(mean_str, 3),
+                "night_nest_share": round(mean_night, 3),
+                "tier1_score": round(mean_sdev, 4),
                 "deaths": deaths,
                 "loss": round(sum(losses) / max(1, len(losses)), 4),
                 "spent_usd_est": round(guard.spent_usd, 4),

@@ -1,6 +1,6 @@
 # ChimpBench v2 — Primate-Data Evaluation Audit & Autoresearch Map
 
-**Status:** Stage 3 Deliverable — **Awaiting Mandatory Human Review Gate** (no Stage 4 training runs executed, `$0` spent).  
+**Status:** Stage 3 Review Gate — **APPROVED (2026-12-02)**; executing Phase 4A (`$0` laptop Micro-MLP kill-test) before Phase 4B–4D Endor `0.9.0` runs (`$30` hard cap).  
 **Frozen Protocol Integrity:** `protocolHash()` matches the October 7 freeze bit-for-bit (`data/targets.json`, `src/field/`, `src/compare/`, and the 7 hashed evaluator scripts untouched).
 
 ---
@@ -134,12 +134,10 @@ Measured locally on `scripts/v2-bench-vec.ts` (M3 Pro):
 
 ---
 
-## 5. Top 5 Open Decisions for the Mandatory Human Review Gate
+## 5. Locked Review-Gate Decisions (Approved 2026-12-02)
 
-Before starting Stage 4 execution, confirm or revise these five decisions:
-
-1. **Primary Endor Base Model Priority:** Run `endor_eval.py` across all three (`fastino/gliner2.5-decide`, `mapika/decider-2b`, `vllm-sr/decision-2.0-nox-4b`) first (~`$0.05`), then run the main RL autoresearch loop on **`mapika/decider-2b`** first (recommended: 1.9B, 16k window, `$0.007`/Mtok) before sweeping `0.5B` and `4B`?
-2. **RL Warm-Start Policy for Arm 2 (Pure Homeostatic RL):** Should Arm 2 start **completely cold from untouched Endor base weights** (purest scientific claim—zero contact with hand-written rules ever!), or allow a tiny 1-epoch warm-start on uniform/random legal actions so the model outputs calibrated entropy from iteration 0? *(Recommended: **cold from untouched base weights** for pure Arm 2 so zero rules contamination can ever be alleged, plus an optional warm-start ablation only if cold exploration stalls.)*
-3. **Dusk/Night Phase Menu Gating (`phaseMenu`):** Keep physical night/dusk menu gating enabled during RL (recommended: mirrors biological circadian darkness constraints and prevents night-foraging reward noise), or test removing `phaseMenu` so the decider must learn night-nesting purely from `light_level` + `sleepiness`?
-4. **Hard Stage 4 Dollar Cap:** Approve a staged spend cap of **`$0` for Phase 4A (Micro-MLP kill-test)**, then **`$15` total cap** for Phase 4B–4C Endor `0.9.0` autoresearch (with per-run `SpendGuard` cap of `$3.00`), requiring a second check-in before scaling past `$15`?
-5. **Cloudflare Pages `origin/site` Branch:** We kept `origin/site` (`ff6b548b`) as a precaution while pruning the other 126 stale remote branches. Confirm whether `chimpbench.pages.dev` deploys from `site` or `main` (and if `main`, we can delete `origin/site` too!).
+1. **Primary Endor Base Model:** Benchmark all three (`fastino/gliner2.5-decide`, `mapika/decider-2b`, `vllm-sr/decision-2.0-nox-4b`) via `endor_eval.py` first (`~ $0.05`), then run the primary closed-loop RL autoresearch loop on **`mapika/decider-2b`** (1.9B, 16k window, `$0.007`/Mtok) before sweeping `0.5B` and `4B`.
+2. **Arm 2 (Pure Homeostatic RL) Initialization:** Start **completely cold from untouched Endor base weights** (zero rules warm-start, zero rules contamination).
+3. **Night/Dusk `phaseMenu` Gating:** **Removed (`phaseMenu = false`)** so chimps must learn nocturnal nesting and dawn/dusk transitions directly from `light_level`, circadian `clock`, `sleepiness`, and `darkCost` energy/vision physics.
+4. **Hard Stage 4 Dollar Cap:** **`$0`** for Phase 4A (laptop Micro-MLP kill-test), then **`$30.00` total Endor cap** across Phases 4B–4D (enforced via `SpendGuard`, `$4.00–$5.00`/run ceiling).
+5. **Cloudflare Pages `origin/site` Branch:** **Keep `origin/site` untouched** (serves `chimpbench.pages.dev`).
