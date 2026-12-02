@@ -25,7 +25,7 @@ import { worldHash } from '../tests/fixtures/golden';
 import { classOf, familyOf } from './em-sample';
 import { buildStateOnlyQuestion, removedWordingsIn, STATE_PACKET_VERSION, tokensOf } from './lib/packet-state';
 
-export const BASES: Record<string, string> = { W50: 'docs/staging/integrator-kit/params/M6-W50.json', W25: 'docs/staging/integrator-kit/params/M6-W25.json' };
+export const BASES: Record<string, string> = { W50: 'data/presets/M6-W50.json', W25: 'data/presets/M6-W25.json' };
 export const TRAIN_SEEDS = [48, 7], TEST_SEEDS = [21];
 /** Animals of a training seed whose hash is below this are the dev split (prereg §3). */
 export const DEV_SHARE = 0.12;

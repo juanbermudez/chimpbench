@@ -326,7 +326,7 @@ if (process.argv[1]?.endsWith('r5-pilot.ts')) {
   const burnIn = +arg('burn-in', '30'), days = +arg('days', '5'), arms = arg('arms', 'rules').split(','), replayDir = arg('replay', '');
   if (days > MAX_DAYS) throw new Error(`at most ${MAX_DAYS} days per run`);
   for (const a of arms) if (!ARMS[a]) throw new Error(`unknown arm ${a}; known: ${Object.keys(ARMS).join(', ')}`);
-  const paramsFile = arg('params-file', 'docs/staging/integrator-kit/params/M6-W50.json'), out = resolve(arg('out', 'artifacts/r5/pilot'), `s${seed}`);
+  const paramsFile = arg('params-file', 'data/presets/M6-W50.json'), out = resolve(arg('out', 'artifacts/r5/pilot'), `s${seed}`);
   // runs only from a committed head with a clean tree (--allow-dirty is for the smoke checks of a script under edit; its outputs say so)
   const head = git('rev-parse --short HEAD'), dirty = git('status --porcelain') !== '';
   if (dirty && !process.argv.includes('--allow-dirty')) throw new Error('the tree is not clean: commit first (docs/staging/r5-pilot-prereg.md, hard rules)');

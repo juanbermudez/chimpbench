@@ -1,4 +1,4 @@
-import workingBase from '../../docs/staging/integrator-kit/params/M6-W50.json';
+import workingBase from '../../data/presets/M6-W50.json';
 import { R15_PACKET_VERSION } from '../kernel/resource-contract';
 import type { Overrides, ParamSettings } from '../sim/params';
 import { TICK_HOURS } from '../sim/state';

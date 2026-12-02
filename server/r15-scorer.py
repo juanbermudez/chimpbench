@@ -72,7 +72,7 @@ def main():
     require_lock()
     require_runtime()
     repo = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(repo / 'training/decide_ft'))
+    sys.path.insert(0, str(Path(os.environ.get('MGOGO_LEGACY_FT_DIR', repo / 'training/decide_ft'))))
     root = Path(os.environ['MGOGO_FT_ROOT'])
     name = os.environ['MGOGO_FT_ADAPTERS']
     device = os.environ['MGOGO_DECIDE_DEVICE']

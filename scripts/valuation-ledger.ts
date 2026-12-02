@@ -78,7 +78,7 @@ export function valuationMarkdown(L: Valuation, level = '#'): string {
 
 function main() {
   const args = process.argv.slice(2), flag = (name: string, dflt: string) => { const i = args.indexOf(`--${name}`); return i >= 0 && i + 1 < args.length ? args[i + 1] : dflt; };
-  const pf = flag('params-file', 'docs/staging/integrator-kit/params/M6-W50.json');
+  const pf = flag('params-file', 'data/presets/M6-W50.json');
   const L = buildValuation(JSON.parse(readFileSync(resolve(ROOT, pf), 'utf8')) as Overrides);
   if (args.includes('--count')) { console.log(`${L.offerSites.total} offer sites over ${L.offerSites.actions} actions; ${L.literals.score} inline score literals on ${L.literals.scoreLines} lines; ${L.terms.total} terms switched by who the animal is; ${L.clock.candidates} clock constants; ${L.registry.read} registry parameters read`); return; }
   const out = resolve(flag('out', 'artifacts/r7/ledger/valuation'));

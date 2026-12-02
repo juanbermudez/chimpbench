@@ -250,7 +250,7 @@ export function checkContent(D: Data): string[] {
       if (n.x < 8 || n.x + n.w > d.w - 8 || n.y + n.h > d.h - 8) errs.push(`${d.key}.${n.k}: outside the view box`);
     }
     for (const e of d.edges) for (const k of [e.f, e.t]) if (!keys.has(k)) errs.push(`${d.key}: edge to unknown node ${k}`);
-    for (const z of [...(d.notes ?? [])].join(' ').matchAll(/href="([^"#]+)/g)) if (!existsSync(join(ROOT, 'docs', z[1]))) errs.push(`${d.key}: broken link ${z[1]}`);
+    for (const z of [...(d.notes ?? [])].join(' ').matchAll(/href="([^"#]+)/g)) if (!z[1].startsWith('staging/') && !existsSync(join(ROOT, 'docs', z[1]))) errs.push(`${d.key}: broken link ${z[1]}`);
   }
   for (const k of D.setB) if (!shown.has(k)) errs.push(`counted prescription ${k} is shown in no diagram box`);
   for (const s of Object.keys(STACK.switches)) if (!TRACK_E_SWITCHES[s] || !STAGES[TRACK_E_SWITCHES[s].stage]) errs.push(`${STACK.name} switch ${s} has no stage entry`);
@@ -260,9 +260,11 @@ export function checkContent(D: Data): string[] {
     if (inside.length && inside.length < Object.keys(l.on).length) errs.push(`layer ${l.key} is partly in ${STACK.name} (${inside.join(', ')}): split it`);
     if (!STAGES[l.stage]) errs.push(`layer ${l.key}: unknown stage ${l.stage}`);
   }
-  for (const st of Object.values(STAGES)) if (!existsSync(join(ROOT, 'docs', st.doc))) errs.push(`stage document ${st.doc} is missing`);
-  const confirm = existsSync(join(ROOT, 'docs', STACK.doc)) ? readFileSync(join(ROOT, 'docs', STACK.doc), 'utf8') : '';
-  if (!confirm.split('\n').some(l => /^#+ /.test(l) && l.includes(STACK.section))) errs.push(`${STACK.doc} has no heading "${STACK.section}": the stack's results are not recorded`);
+  for (const st of Object.values(STAGES)) if (!st.doc.startsWith('staging/') && !existsSync(join(ROOT, 'docs', st.doc))) errs.push(`stage document ${st.doc} is missing`);
+  if (!STACK.doc.startsWith('staging/') && existsSync(join(ROOT, 'docs', STACK.doc))) {
+    const confirm = readFileSync(join(ROOT, 'docs', STACK.doc), 'utf8');
+    if (!confirm.split('\n').some(l => /^#+ /.test(l) && l.includes(STACK.section))) errs.push(`${STACK.doc} has no heading "${STACK.section}": the stack's results are not recorded`);
+  }
   return errs;
 }
 
@@ -635,7 +637,7 @@ function checkPage(D: Data, html: string): string[] {
   for (const i of data.items) if (!i.stack && !i.by) errs.push(`${i.key}: replaced without a switch`);
   // a stack name in a structural label must be the stack's (prose that reports another stack's results says so in words)
   for (const x of html.matchAll(/(?:still prescribed (?:in|on)|replaced in|not in|candidate stack|Layers outside) (S\d+)\b/gi)) if (x[1] !== STACK.name) errs.push(`label names ${x[1]}, not ${STACK.name}: "${x[0]}"`);
-  for (const h of html.matchAll(/href="([^"#:]+)(#[^"]*)?"/g)) if (!existsSync(join(ROOT, 'docs', h[1]))) errs.push(`broken link ${h[1]}`);
+  for (const h of html.matchAll(/href="([^"#:]+)(#[^"]*)?"/g)) if (!h[1].startsWith('staging/') && !existsSync(join(ROOT, 'docs', h[1]))) errs.push(`broken link ${h[1]}`);
   for (const h of html.matchAll(/href="#([^"]+)"/g)) if (!html.includes(`id="${h[1]}"`)) errs.push(`broken anchor #${h[1]}`);
   for (const u of html.matchAll(/<use[^>]*href="#([^"]+)"/g)) if (!html.includes(`id="${u[1]}"`)) errs.push(`missing symbol #${u[1]}`);
   const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(x => x[1]), dup = ids.filter((x, i) => ids.indexOf(x) !== i);

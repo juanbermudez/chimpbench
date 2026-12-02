@@ -326,7 +326,7 @@ test('obs-fixes freeze: data/targets.json records the new freeze after the Track
   assert.ok(fz, 'a freeze directly after the Track E freeze');
   assert.equal(fz!.date, '2026-10-07');
   assert.deepEqual(Object.keys(fz!.observerRevised ?? {}).sort(), [...REVISED_ROWS].sort());
-  const patch = JSON.parse(readFileSync(new URL('../docs/staging/obs-fixes-protocol.patch.json', import.meta.url), 'utf8')) as { protocolFreeze: { observerRevised: Record<string, string> } };
+  const patch = JSON.parse(readFileSync(new URL('./fixtures/obs-fixes-protocol.patch.json', import.meta.url), 'utf8')) as { protocolFreeze: { observerRevised: Record<string, string> } };
   assert.deepEqual(fz!.observerRevised, patch.protocolFreeze.observerRevised, 'as staged');
   // the outgoing freeze's targets file is kept verbatim, as data/targets.c8.json was (scripts/targets-snapshot.ts)
   assert.ok(recordedSnapshots(tf.protocolFreeze).some(s => s.snap.path === 'data/targets.e.json' && s.freeze.hash === TRACK_E_FREEZE));

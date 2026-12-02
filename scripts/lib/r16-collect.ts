@@ -33,7 +33,7 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const DAY = Math.round(24 / TICK_HOURS);
 /** The registered worlds and seeds (§3, §4.1). */
 export const R16 = {
-  paramsFile: 'docs/staging/integrator-kit/params/M6-W50.json', burnInDays: 30, days: 10,
+  paramsFile: 'data/presets/M6-W50.json', burnInDays: 30, days: 10,
   trainSeeds: [48, 7] as number[], testSeed: 21,
   population: { 'r16-agg-s7': 3701, 'r16-agg-s11': 3187 } as Record<string, number>, focalSeeds: [3079, 3517], sealedSeeds: [3011, 3643],
   /** Seeds this stage never runs: spent, opened, reserved by another stage, or sealed. */

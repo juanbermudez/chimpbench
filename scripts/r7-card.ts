@@ -31,7 +31,7 @@ import { focalAfter, focalFinish, focalStart, popAfter, popBefore, popFinish, po
 import { cardFinish, cardStart, cardStep, DAY_TICKS, taiPersistence, type CardResult } from './lib/timing-card';
 
 export const DEV_SEEDS = [48, 7], BURN_IN = 30, DAYS: Record<Unit, number> = { F: 5, P: 30 };
-export const PARAMS_FILE = 'docs/staging/integrator-kit/params/M6-W50.json';
+export const PARAMS_FILE = 'data/presets/M6-W50.json';
 export type Unit = 'F' | 'P';
 /** An arm: the share of decision points the null kernel takes (null: the rules, kernelSim 0) and the salt of its random stream. */
 export interface ArmSpec { share: number | null; salt: number }

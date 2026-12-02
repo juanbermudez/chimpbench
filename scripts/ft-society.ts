@@ -72,7 +72,7 @@ export class Worker {
     }
     const python = process.env.MGOGO_DECIDE_PYTHON ?? resolve(homedir(), 'Desktop/GHN/data/raw/decide-env/bin/python');
     const child = spawn(python, ['-B', 'worker.py', '--device', device], {
-      cwd: resolve('training/decide_ft'),
+      cwd: resolve(process.env.MGOGO_LEGACY_FT_DIR ?? 'training/decide_ft'),
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTORCH_MPS_HIGH_WATERMARK_RATIO: '0.6', PYTORCH_MPS_LOW_WATERMARK_RATIO: '0.4' },
       stdio: ['pipe', 'pipe', 'ignore'],
     });

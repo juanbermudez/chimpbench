@@ -83,7 +83,7 @@ test('registry ids read, and the numbers of a constants file by declaration', ()
 });
 
 test('the real files: stable, non-empty counts that a second method confirms', () => {
-  const L = buildValuation(JSON.parse(readFileSync('docs/staging/integrator-kit/params/M6-W50.json', 'utf8')));
+  const L = buildValuation(JSON.parse(readFileSync('data/presets/M6-W50.json', 'utf8')));
   // a second count of the offer sites: the text with line comments removed, calls with a quoted action
   const src = readFileSync('src/sim/candidates.ts', 'utf8').split('\n').map(l => l.replace(/\/\/.*$/, '')).join('\n');
   assert.equal(L.offerSites.total, (src.match(/\boffer\('[a-z-]+',/g) ?? []).length);
@@ -124,7 +124,7 @@ test('the real file: no number of the reason sentences is counted as a score lit
   const lines = readFileSync('src/sim/candidates.ts', 'utf8').split('\n');
   const from = lines.findIndex(l => l.startsWith('export function reasonFor(')) + 1, to = from + lines.slice(from).findIndex(l => l === '}') + 1;
   assert.ok(from > 0 && to > from + 20, `reasonFor at lines ${from} to ${to}`);
-  const L = buildValuation(JSON.parse(readFileSync('docs/staging/integrator-kit/params/M6-W50.json', 'utf8')));
+  const L = buildValuation(JSON.parse(readFileSync('data/presets/M6-W50.json', 'utf8')));
   const inside = L.literals.list.filter(l => l.line >= from && l.line <= to);
   assert.ok(inside.length >= 10, `${inside.length} numbers stand in reasonFor`);
   assert.deepEqual([...new Set(inside.map(l => l.context))], ['wording']);

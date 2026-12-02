@@ -1,4 +1,4 @@
-import workingBase from '../docs/staging/integrator-kit/params/M6-W50.json';
+import workingBase from '../data/presets/M6-W50.json';
 import { createWorld } from './simulation';
 import type { World } from './types';
 
