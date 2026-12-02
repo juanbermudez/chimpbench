@@ -9,3 +9,6 @@ data/raw/
 # Licensed sound (derived from the user's Epidemic Sound files): never commit or publish it.
 # Rebuild locally with node scripts/build-audio.mjs; the app runs without it (sound off, one console warning).
 public/audio/
+__pycache__/
+*.pyc
+training/v2/.venv/

@@ -176,3 +176,5 @@ export function targetRequest(request: KernelRequest, index: number): KernelRequ
     ...(resource ? { resourceChoice: 'target', resourceKinds: options.map(() => request.context.resourceKinds![index]) } : {}) };
   return { context, options, rulesIndex: request.rulesIndex === index ? (resource ? options.findIndex(k => same(k, request.options[index])) : options.indexOf(g[0])) : -1 };
 }
+
+export { buildLegalRequest, buildLegalRequestFromPool, KIND_ORDER, legalTargetRequest, type LegalRequestOpts } from './legal';
