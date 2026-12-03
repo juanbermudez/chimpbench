@@ -33,6 +33,7 @@ def run_sealed_eval(
     mlp_ckpt: Path | None = None,
     temperature: float = 0.0,
     flat_menu: bool = False,
+    batch_window_ticks: int = 8,
     seed: int = 42,
 ) -> dict[str, Any]:
     node = os.environ.get("CHIMPBENCH_NODE") or shutil.which("node")
@@ -103,6 +104,7 @@ def run_sealed_eval(
                 "days": days,
                 "phaseMenu": False,
                 "flatMenu": flat_menu,
+                "batchWindowTicks": batch_window_ticks,
                 "includeTensor": policy == "mlp",
                 "includePacket": policy == "endor",
                 "maxBatchSize": 512,
@@ -180,6 +182,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--burn-in-days", type=float, default=0.5)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--flat-menu", action="store_true", help="ChimpBench v3 single-stage flat concrete menu")
+    p.add_argument("--batch-window-ticks", type=int, default=8, help="Max ticks to wait for batching (8 ticks = 2 forest min)")
     p.add_argument("--out", type=Path, required=True)
     return p.parse_args()
 
@@ -196,6 +199,7 @@ if __name__ == "__main__":
         mlp_ckpt=a.mlp_ckpt,
         temperature=a.temperature,
         flat_menu=a.flat_menu,
+        batch_window_ticks=a.batch_window_ticks,
     )
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(out, indent=2) + "\n")

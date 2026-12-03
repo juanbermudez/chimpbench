@@ -83,7 +83,10 @@ export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = D
 
   const injury = clamp(c.injury, 0, 1);
   const stress = clamp(c.stress, 0, 1);
-  const socialExcess = Math.max(0, clamp(c.social, 0, 1) - 0.15);
+  // In the simulator (life.ts, urgency.ts, execution.ts), c.social is a fulfillment tank (1 = fulfilled, 0 = lonely;
+  // loneliness L = 1 - c.social). Grooming raises c.social, lowering loneliness and yielding positive drive relief.
+  const loneliness = 1 - clamp(c.social, 0, 1);
+  const socialExcess = Math.max(0, loneliness - 0.15);
   const affil = clamp(x.affil ?? 0, 0, 1);
   const stressTerm = w.stress * stress + w.social * socialExcess - w.affiliation * affil;
 

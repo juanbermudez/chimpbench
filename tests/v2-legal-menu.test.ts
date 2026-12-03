@@ -6,7 +6,9 @@ import { computeCandidates } from '../src/sim/candidates';
 import { copyCandidate } from '../src/sim/menu';
 import { buildLegalRequest, buildLegalRequestFromPool, KIND_ORDER, legalTargetRequest } from '../src/sim/request';
 import { buildPacketV2, estimateTokensV2, PACKET_V2_MAX_TOKENS } from '../src/kernel/packet-v2';
+import { computeHomeostaticReward, snapshotHomeostasis } from '../src/rl/reward';
 import { observeTensor } from '../src/rl/tensor';
+import { ix } from '../src/sim/state';
 
 function makeV2World(seed: number) {
   return createWorld(seed, {
@@ -131,4 +133,45 @@ test('v3 flat concrete menu is single-stage, score-blind, preserves social peers
   }
   assert.ok(sawNear > 0, 'flat v3 packet preserves nearby peers with kinship/rank tags');
   assert.ok(sawConcreteFood > 0, 'flat v3 options expose concrete target distances/crops in one pass');
+});
+
+test('v4 biological signal polarity: grooming/social fulfillment gives positive reward and packet reports loneliness', () => {
+  const world = makeV2World(48);
+  for (let t = 0; t < 400; t++) tickWorld(world);
+  const c = world.chimps.find(ch => ch.alive && ch.age >= 12)!;
+  assert.ok(c, 'expected adult chimp');
+
+  // 1. Social fulfillment tank: c.social = 1 is fulfilled, 0 is lonely (loneliness = 1 - c.social).
+  // Raising c.social (as grooming does) MUST lower drive and yield positive homeostatic reward!
+  c.social = 0.20;
+  c.stress = 0.40;
+  ix(c).affil = 0.10;
+  const beforeGroom = snapshotHomeostasis(world, c);
+
+  c.social = 0.65;
+  c.stress = 0.30;
+  ix(c).affil = 0.40;
+  const afterGroom = snapshotHomeostasis(world, c);
+  const groomReward = computeHomeostaticReward(beforeGroom, afterGroom);
+  assert.ok(afterGroom.drive < beforeGroom.drive, 'grooming/social fulfillment must lower physiological drive');
+  assert.ok(groomReward > 0.5, `grooming must give strong positive homeostatic reward, got ${groomReward}`);
+
+  // Getting lonelier (c.social dropping 0.65 -> 0.20) MUST raise drive and give negative reward!
+  c.social = 0.65;
+  c.stress = 0.30;
+  ix(c).affil = 0.10;
+  const beforeAlone = snapshotHomeostasis(world, c);
+  c.social = 0.20;
+  const afterAlone = snapshotHomeostasis(world, c);
+  const aloneReward = computeHomeostaticReward(beforeAlone, afterAlone);
+  assert.ok(afterAlone.drive > beforeAlone.drive, 'losing social fulfillment (becoming lonely) must raise drive');
+  assert.ok(aloneReward < -0.5, `becoming lonely must yield negative reward, got ${aloneReward}`);
+
+  // 2. Packet polarity: c.social = 0.20 must render "lonely 80%" (matching high% = needs relief)
+  const req = buildLegalRequest(world, c, { phaseMenu: false, flat: true });
+  const pkt = buildPacketV2(req.context);
+  const body = String(pkt.state.body ?? '');
+  assert.ok(body.includes('lonely 80%'), `expected "lonely 80%" in packet body, got "${body}"`);
+  assert.ok(!body.includes('soc '), `packet body should not use ambiguous "soc " label: "${body}"`);
+  assert.ok(estimateTokensV2(pkt) <= PACKET_V2_MAX_TOKENS, 'v4 packet stays <= 256 tokens');
 });

@@ -453,6 +453,7 @@ def run_endor_rl(
     kl_base_alpha: float = 0.0,
     phase_center: bool = True,
     flat_menu: bool = False,
+    batch_window_ticks: int = 12,
     fitted_shaping_weight: float = 0.0,
     max_usd: float = 5.0,
     seed: int = 42,
@@ -481,7 +482,7 @@ def run_endor_rl(
         "burnInDays": burn_in_days,
         "horizonDays": horizon_days,
         "maxBatchSize": min(ENDOR_MAX_BATCH, 512),
-        "batchWindowTicks": 32,
+        "batchWindowTicks": batch_window_ticks,
         "includeTensor": False,
         "includePacket": True,
         "phaseMenu": False,
@@ -667,6 +668,7 @@ def eval_endor_closed_loop(
     horizon_days: float = 2.0,
     temperature: float = 0.0,
     flat_menu: bool = False,
+    batch_window_ticks: int = 8,
     seed: int = 42,
     param_overrides: dict[str, float] | None = None,
     client: Any | None = None,
@@ -683,7 +685,7 @@ def eval_endor_closed_loop(
         "burnInDays": burn_in_days,
         "horizonDays": horizon_days,
         "maxBatchSize": min(ENDOR_MAX_BATCH, 512),
-        "batchWindowTicks": 40,
+        "batchWindowTicks": batch_window_ticks,
         "includeTensor": False,
         "includePacket": True,
         "phaseMenu": False,
@@ -741,6 +743,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--kl-base-alpha", type=float, default=0.0, help="v3 KL-to-base anchor alpha in [0, 0.95]")
     p.add_argument("--flat-menu", action="store_true", help="v3 single-stage flat concrete menu (eliminates blind Stage-1/Stage-2)")
+    p.add_argument("--batch-window-ticks", type=int, default=None, help="Max ticks to wait for batching (default: 12 train, 8 eval)")
     p.add_argument("--no-phase-center", action="store_true", help="Disable day/night separate advantage centering")
     p.add_argument("--fitted-shaping-weight", type=float, default=0.0, help="Arm 3 only: episode shaping weight on fast fitted dev Tier-1 score")
     p.add_argument("--max-usd", type=float, default=5.0)
@@ -764,6 +767,7 @@ if __name__ == "__main__":
             horizon_days=a.horizon_days,
             temperature=a.temperature,
             flat_menu=a.flat_menu,
+            batch_window_ticks=8 if a.batch_window_ticks is None else a.batch_window_ticks,
             seed=a.seed,
         )
         if a.out_dir is not None:
@@ -803,6 +807,7 @@ if __name__ == "__main__":
             kl_base_alpha=a.kl_base_alpha,
             phase_center=not a.no_phase_center,
             flat_menu=a.flat_menu,
+            batch_window_ticks=12 if a.batch_window_ticks is None else a.batch_window_ticks,
             fitted_shaping_weight=a.fitted_shaping_weight,
             max_usd=a.max_usd,
             seed=a.seed,

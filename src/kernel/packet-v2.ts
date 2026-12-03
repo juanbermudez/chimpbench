@@ -50,7 +50,7 @@ function compactBody(ctx: DecisionContext): string {
   if (b?.sleepiness !== undefined) parts.push(`slp ${pct(b.sleepiness)}`);
   else if (f.energy <= 0.6) parts.push(`en ${pct(f.energy)}`);
   if (b?.heat !== undefined && Math.abs(b.heat) >= 0.25) parts.push(`heat ${b.heat > 0 ? '+' : ''}${r1(b.heat)}`);
-  parts.push(`soc ${pct(f.social)}`);
+  parts.push(`lonely ${pct(1 - f.social)}`);
   if ((b?.stress ?? f.stress) >= 0.2) parts.push(`str ${pct(b?.stress ?? f.stress)}`);
   if (b?.affiliation !== undefined && b.affiliation >= 0.2) parts.push(`aff ${pct(b.affiliation)}`);
   if (b?.acute !== undefined && b.acute >= 0.2) parts.push(`arous ${pct(b.acute)}`);
