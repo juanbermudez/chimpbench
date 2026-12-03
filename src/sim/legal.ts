@@ -49,7 +49,19 @@ export interface LegalRequestOpts {
   drop?: (k: Candidate) => boolean;
   /** Max targets per Stage-2 group (default 8; drink capped at 4 in resourceTargetsFor). */
   maxTargets?: number;
+  /**
+   * ChimpBench v3 single-stage flat concrete menu (default false to keep v2 two-stage tests unchanged).
+   * Eliminates Stage-1 blindness and Stage-2 round-trips/stale fallbacks by presenting concrete
+   * score-blind options (distances, crops, peer names) in a single pass.
+   */
+  flat?: boolean;
 }
+
+const FLAT_TARGETS_PER_KIND: Partial<Record<Kind, number>> = {
+  go_to_food: 3,
+  groom: 2,
+  keep_with_party: 2,
+};
 
 /** Distance from focal chimp to a candidate's target (0 for self/in-place acts, Infinity if unknown). */
 function candidateDistance(world: World, c: Chimp, k: Candidate): number {
@@ -187,6 +199,35 @@ export function buildLegalRequestFromPool(
   const targetSocialList: ({ social: SocialPercept[]; history: string[] } | null)[] = [];
 
   const observedIds = new Set(baseCtx.social.map(p => p.id));
+
+  if (opts.flat) {
+    const flatOpts: Candidate[] = [];
+    const flatGroups: Candidate[][] = [];
+    for (const kind of presentKinds) {
+      const kCap = Math.min(cap, FLAT_TARGETS_PER_KIND[kind] ?? 1);
+      const group = targetsForKind(world, chimp, kind, decorated, kCap);
+      if (!group.length) continue;
+      for (const item of group) {
+        if (!flatOpts.some(o => same(o, item))) flatOpts.push(copyCandidate(item));
+      }
+      flatGroups.push(group);
+    }
+    const around = scoreBlindSocial(world, chimp, flatGroups, observedIds);
+    const { history: _oldHist, ...restCtx } = baseCtx;
+    const context: DecisionContext = {
+      ...restCtx,
+      social: around.social,
+      ...(around.history.length ? { history: around.history } : {}),
+      recent: collapseRecent(baseCtx.recent),
+      candidates: flatOpts,
+      resourceKinds: flatOpts.map(optionKind),
+    };
+    return {
+      context,
+      options: flatOpts,
+      rulesIndex: -1,
+    };
+  }
 
   for (const kind of presentKinds) {
     const group = targetsForKind(world, chimp, kind, decorated, cap);

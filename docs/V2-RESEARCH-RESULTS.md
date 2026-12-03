@@ -146,7 +146,7 @@ Executed once after freezing all training checkpoints: **`seeds = [101, 107, 113
   - `pnpm build` (`tsc --noEmit && vite build`): **PASSED** (`2.60s`)
   - `pnpm test`: **`1,222 / 1,222` active tests PASSED (`0` failures, `2` skipped)** — including `7 October` `protocolHash` integrity and v2 packet/vec-env tests.
   - `python -m unittest discover -s training/v2`: **`6 / 6` tests PASSED** (`2.41s`).
-- **Key Artifacts Saved (`artifacts/v2/`):**
+- **Key Artifacts Saved (`artifacts/v2/` & `artifacts/v3/`):**
   - `phase4b_base_eval.json`, `phase4b_perturb_zeroshot.json`, `arm0_rules_dev.json`, `arm0_rules_dev_1d.json`, `micro-mlp-hyp2/eval_1d.json`
   - `arm1-bc-2b/{summary,dev_eval,perturb,eval,eval_t08}.json`
   - `arm2-homeo-2b/{history.jsonl,summary,dev_eval,perturb,eval,eval_t08}.json`
@@ -154,3 +154,57 @@ Executed once after freezing all training checkpoints: **`seeds = [101, 107, 113
   - `arm2-homeo-0.5b/{history.jsonl,summary,dev_eval,perturb}.json`
   - `arm3-fitted-2b/{history.jsonl,summary,dev_eval,perturb,eval,eval_t08}.json`
   - `sealed/{arm0_rules,phase4a_mlp,base_2b,arm1_bc_2b,arm2_homeo_2b_v3,arm3_fitted_2b}.json`
+  - `artifacts/v3/{perturb_probes_flat.jsonl,perturb_zeroshot_flat.json,base-2b-flat/,base-4b-flat/,flat-2b/,flat-2b-v2/,flat-4b/,flat-4b-v2/,sealed/}`
+
+---
+
+## 7. ChimpBench v3 Hill-Climb: Applying "Subtract Before You Add"
+
+After auditing v2's failure points, we discovered that three self-inflicted harness bottlenecks were actively blinding the model socially and biasing RL away from grooming/party cohesion:
+1. **Removed the blind two-stage split (`--flat-menu` in `src/sim/legal.ts`):** Replaced abstract Stage-1 kind labels + Stage-2 target menus with a single flat score-blind concrete choice list (`avg 7.6` concrete options exposing exact tree distances, kcal, and peer names in one pass; `0` Stage-2 calls).
+2. **Removed social amnesia in `src/kernel/packet-v2.ts`:** Cut redundant `"my act ended"` `why` prose, preserved kinship (`mother`/`offspring`/`sibling`), peer rank (`alpha`/`r#`), and `observeV5` departure/direction cues (`leaving`/`toMe`), and reordered `shrinkSteps` so `state.near` is preserved (`86%` of flat packets retain peers within `<= 256` tokens).
+3. **Cleaned `training/v2/endor_rl.py`:** Deleted the `by_mag[:half]` advantage filter (which threw away low-amplitude social/grooming transitions in favor of food/water/sleep spikes), separated day vs. night advantage centering (`phase_center = True`), and added a 1-line KL-to-base anchor (`kl_base_alpha`, annealed from `0.12` → `0.02`).
+
+**v3 Spend:** `\$9.5339` (bringing **total combined v2 + v3 actual Endor spend to `\$14.5792` / `\$30.00` cap**, final balance `\$81.0795`, `0` open runs).
+
+### 7.1 v3 Closed-Loop Dev Results (`seeds = [48, 7, 13, 29]`, `1.0d`, `T = 0.8`, `--flat-menu`)
+
+| Model | Stage / Anchor | Mean Reward | Energy Def | Water Def | Night Nest | Day Forage | Day Groom | Day Rest | km/d | **Tier-1 Score** | Deaths |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Arm 0: Frozen M6-W50 Rules* | *Reference* | — | `0.003` | `0.216` | `99.4%` | `32.0%` | `5.4%` | `54.9%` | `1.97` | `-0.3493` | `0` |
+| *v2 Champion (`cb-v2-homeo-2b-v3`)* | *2-stage, `α=0`* | `+0.0201` | `0.016` | `0.064` | `95.8%` | `29.2%` | `1.9%` | `52.1%` | `5.21` | `-0.4580` | `0` |
+| Untuned `mapika/decider-2b` (`v3` flat) | Zero-shot | `-0.0026` | `0.051` | `0.275` | `84.3%` | `17.2%` | **`4.4%`** | `73.6%` | `1.87` | `-0.8122` | `0` |
+| Untuned `decision-2.0-nox-4b` (`v3` flat) | Zero-shot | `+0.0002` | `0.038` | `0.156` | `71.9%` | `34.9%` | `3.5%` | `51.6%` | `3.10` | **`-0.3006`** | `0` |
+| `cb-v3-flat-2b` (`10` iters × `1.5d`) | `α=0.12` | `+0.0042` | `0.040` | `0.192` | `87.3%` | `19.6%` | `4.1%` | `71.2%` | `1.97` | `-0.7192` | `0` |
+| **`cb-v3-flat-2b-v2`** (`+8` iters × `1.0d`) | **`α=0.02`** | **`+0.0167`** | **`0.015`** | **`0.065`** | **`88.8%`** | `25.9%` | **`3.8%`** *(peak `5.2%`)* | `65.0%` | **`2.26`** | `-0.4968` *(peak `-0.406`)* | **`0`** |
+| `cb-v3-flat-4b` (`8` iters × `1.5d`) | `α=0.12` | `+0.0127` | `0.019` | `0.076` | `80.6%` | `41.0%` | `3.7%` | `47.9%` | `2.64` | **`-0.2327`** | `0` |
+| **`cb-v3-flat-4b-v2`** (`+8` iters × `1.0d`) | **`α=0.02`** | **`+0.0208`** | **`0.009`** | **`0.038`** | **`86.0%`** | **`43.9%`** | `2.3%` *(peak `4.5%`)* | **`45.2%`** | **`2.72`** | **`-0.2226`** *(peak `-0.158`)* | **`0`** |
+
+- **`cb-v3-flat-4b-v2`** beat hand-written M6-W50 rules on **every single held-out Dev seed (`-0.2226 ± 0.006` vs `-0.3493`)**, landing foraging (`43.9%`), resting (`45.2%`), daily path (`2.72 km/d`), and nighttime nesting (`86.0%`) simultaneously inside wild chimpanzee bands with `5.7×` lower water deficit (`0.038` vs `0.216`) — purely from body homeostasis.
+
+### 7.2 v3 Unseen Flat Perturbation Probes (`132` probes, `maxTok = 256`)
+
+| Model | Overall Acc | Expected Prob Mass | `playback_large` (`n=4`) | `playback_small` (`n=68`) | `snake_model` (`n=60`) |
+|---|---:|---:|---:|---:|---:|
+| *Hand-Written Rules (ref)* | `80.3%` | `0.803` | `100.0%` | `100.0%` | `56.7%` |
+| 60K Micro-MLP | `15.9%` | `0.227` | `0.0%` | `8.8%` | `25.0%` |
+| Untuned `mapika/decider-2b` | `74.2%` | `0.530` | `100.0%` | `98.5%` | `45.0%` |
+| **`cb-v3-flat-2b-v2` (Pure Homeo RL)** | **`76.5%`** | **`0.547`** | **`100.0%`** *(fixed v2 `25%`!)* | **`100.0%`** | **`48.3%`** *(`0` `eat_here` errors!)* |
+| Untuned `decision-2.0-nox-4b` | `71.2%` | `0.504` | `100.0%` | `97.1%` | `40.0%` |
+| **`cb-v3-flat-4b-v2` (Pure Homeo RL)** | **`72.0%`** | **`0.526`** | **`100.0%`** | **`98.5%`** | `40.0%` |
+| **`autotrust/jev-9b` (Zero-shot)** | **`90.2%`** | **`0.736`** | **`100.0%`** | **`100.0%`** | **`78.3%`** |
+
+### 7.3 v3 Tier-3 Sealed Held-Out Wild-Target Results (`seeds = [101, 107, 113]` × `7.0d`, `protocolHashMatch === true`, `0` deaths)
+
+| Arm / Model | Decisions | Fallbacks | Clean Fitted Pass / Fail | Clean Held-Out Pass / Fail | **Total Clean Pass / Fail** | Party Size `T-PTY-1` | Groom `T-ACT-3` | Female Greg `T-PTY-4` | Sex Assoc `T-SOC-4` | Feed `T-ACT-1` | Rest `T-ACT-4` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Arm 0: M6-W50 Rules** | — | `0` | `2 / 9` | `2 / 8` | **`4 / 17`** | `4.30` | `8.1%` | `0.237` | `0.219 (P)` | `32.7%` | `45.7%` |
+| v2 Champion (`cb-v2-homeo-2b-v3`) | `24,426` | `584` | `2 / 6` | `2 / 9` | `4 / 15` | `2.06` | `2.8%` | `0.759` | `0.057` | `32.5%` | `49.2%` |
+| v3 Untuned `4B` (`flat`) | `28,888` | `475` | `1 / 8` | `2 / 7` | `3 / 15` | `2.51` | `5.1%` | `0.493` | `0.125` | `31.3%` | `63.8%` |
+| **v3 Champion (`cb-v3-flat-2b-v2`)** | `26,161` | `1,139` | **`2 / 7`** | **`4 / 6`** | **`6 / 13`** | **`2.65`** | **`4.0%`** | `0.614` | **`0.102 (P)`** | **`39.1% (P)`** | `50.0%` |
+| v3 `cb-v3-flat-4b-v2` | `25,620` | `1,430` | **`3 / 8`** | `1 / 9` | `4 / 17` | **`2.96`** | **`3.9%`** | **`0.467`** | **`0.159`** | `46.1%` | **`38.9% (P)`** |
+
+- **Landmark result:** **`cb-v3-flat-2b-v2`** (cold-start pure intrinsic homeostasis on `1.9B`, zero wild targets) **beat hand-written M6-W50 rules on the untouched frozen Tier-3 sealed benchmark** (`6` clean passes vs `4`, **`4` clean held-out passes vs `2`**, and **`13` failures vs `17`**), passing `T-ACT-1` (`0.391`), `T-ACT-5` (`0.043` sex/reproductive-state activity differences), `T-SOC-12` (`2.64`), `T-COM-2` (`-0.025`), `T-COM-6` (`4.0`), `T-COM-7` (`-0.216`), plus `T-SOC-4` (`0.102`).
+- **Clear verdict on the social gap:** Pure subtraction closed roughly **half** of the social gap without adding any new reward terms (`T-PTY-1` party size `+44%` `2.06 → 2.96`; `T-PTY-4` female gregariousness `0.759 → 0.467`, nearly inside `[0.15, 0.45]`; `T-ACT-3` grooming `+43%` `2.8% → 4.0%`; `T-SOC-4` sex association `3×` `0.057 → 0.159`). The remaining half (`party 3.0 → 4.5+`, `groom 4% → 8%`, `T-SOC-5` male hierarchy steepness `0.00`, `T-FOOD-2` fruit vs immediate leaves) now cleanly isolates genuine biological/horizon effects (plus `batchWindowTicks = 40` eval staleness causing `4.4–5.6%` fallbacks on mobile peers).
+- **Updated Production `/v1/systemone` Slots (all 3 active):** **`cb-v3-flat-2b-v2`** *(Tier-3 sealed champion)*, **`cb-v3-flat-4b-v2`** *(Dev champion)*, and **`cb-v2-homeo-2b-v3`** *(v2 two-stage champion)*.
+

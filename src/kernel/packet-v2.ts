@@ -75,9 +75,20 @@ function compactNow(ctx: DecisionContext): string {
 }
 
 function compactPeer(p: SocialPercept): string {
-  const rel = p.relation === 'stranger' ? 'stranger' : p.bond >= 0.6 ? 'ally' : p.bond < 0 ? 'rival' : p.relation;
-  const sex = p.sex === 'male' ? 'M' : 'F';
-  const tags = [rel, sex, `${Math.round(p.distance)}m`, p.action];
+  const tags: string[] = [];
+  if (p.relation === 'stranger') {
+    tags.push('stranger');
+  } else {
+    if (p.relation !== 'community') tags.push(p.relation);
+    if (p.bond >= 0.6 && p.relation !== 'ally') tags.push('ally');
+    else if (p.bond < 0 && p.relation !== 'rival') tags.push('rival');
+  }
+  tags.push(p.sex === 'male' ? 'M' : 'F');
+  if (p.isAlpha) tags.push('alpha');
+  else if (p.rankOrder > 0) tags.push(`r${p.rankOrder}`);
+  tags.push(`${Math.round(p.distance)}m`, p.action);
+  if (p.away) tags.push('leaving');
+  else if (p.toMe) tags.push('toMe');
   if ((p.tension ?? 0) >= 0.3) tags.push('tense');
   if (p.sex === 'female' && p.swelling >= 0.8) tags.push('swollen');
   if (p.hasMeat) tags.push('meat');
@@ -87,8 +98,16 @@ function compactPeer(p: SocialPercept): string {
 /** Compact neutral target description: act + target + short physical beliefs (zero rule valuation). */
 function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false): string {
   const base = actLabel(c.action, c.about, targetName(ctx, c.targetId));
-  if (brief || !c.value) return trim(base, brief ? 34 : 46);
+  if (brief || !c.value) {
+    if (c.about?.distM === undefined && c.value?.distM !== undefined && c.value.distM > 0) {
+      return trim(`${base}, ${Math.round(c.value.distM)}m`, brief ? 34 : 46);
+    }
+    return trim(base, brief ? 34 : 46);
+  }
   const bits: string[] = [];
+  if (c.about?.distM === undefined && c.value.distM !== undefined && c.value.distM > 0) {
+    bits.push(`${Math.round(c.value.distM)}m`);
+  }
   if (c.value.cropKcal !== undefined) bits.push(`${Math.round(c.value.cropKcal)}kcal`);
   if (c.value.feeders && c.value.seenH === 0) bits.push(`${c.value.feeders}f`);
   if (c.value.seenH !== undefined && c.value.seenH > 0) bits.push(c.value.seenH < 24 ? `${Math.round(c.value.seenH)}h ago` : `${Math.round(c.value.seenH / 24)}d ago`);
@@ -116,21 +135,25 @@ export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TO
     now: compactNow(ctx),
   };
 
+  const isKindStage = ctx.resourceChoice === 'kind';
   const isTarget = ctx.resourceChoice === 'target';
   const kinds = ctx.resourceKinds;
   if (isTarget && kinds?.[0]) state.act = RESOURCE_KIND_LABELS[kinds[0]];
-  if (ctx.own?.doing) state.doing = trim(doingWords(ctx.own.doing), 56);
-  if (ctx.own?.asked) state.why = trim(askedWords(ctx.own.asked, ctx.body?.sleepiness !== undefined, !!ctx.own.doing), 64);
+  if (ctx.own?.doing) state.doing = trim(doingWords(ctx.own.doing), 42);
+  // Drop redundant `why: "my act ended"` when `doing` already states how the bout ended.
+  if (ctx.own?.asked && !(ctx.own.doing?.ended && ctx.own.asked.ended)) {
+    state.why = trim(askedWords(ctx.own.asked, ctx.body?.sleepiness !== undefined, !!ctx.own.doing), 52);
+  }
   if (ctx.stimuli.length) state.events = ctx.stimuli.slice(0, 2).map(s => trim(s, 64));
 
   // Peers strictly sorted nearest-first (never by rule score).
   const peers = [...ctx.social].sort((a, b) => a.distance - b.distance || a.id - b.id);
   if (peers.length) state.near = peers.slice(0, 4).map(compactPeer);
-  if (ctx.recent.length) state.mem = ctx.recent.slice(0, 2).map(s => trim(s, 54));
+  if (ctx.recent.length) state.mem = ctx.recent.slice(0, 1).map(s => trim(s, 44));
 
   const buildCriteria = (brief: boolean): Record<string, string> => {
     const out: Record<string, string> = {};
-    if (!isTarget && kinds && kinds.length === ctx.candidates.length) {
+    if (isKindStage && kinds && kinds.length === ctx.candidates.length) {
       kinds.forEach((k, i) => { out[`c${i}`] = RESOURCE_KIND_LABELS[k]; });
     } else {
       ctx.candidates.forEach((c, i) => { out[`c${i}`] = compactTargetOption(ctx, c, brief); });
@@ -148,28 +171,28 @@ export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TO
 
   const pkt: EndorDecisionPacket = { version: PACKET_V2_VERSION, state, questions };
 
-  // Deterministic progressive trimming to enforce <= maxTokens without ever dropping `events`, `body`, `now`, or options.
+  // Deterministic progressive trimming to enforce <= maxTokens while preserving `near` peers as long as possible!
   const shrinkSteps: Array<() => boolean> = [
-    () => { if (Array.isArray(state.mem) && state.mem.length > 1) { state.mem = state.mem.slice(0, 1); return true; } return false; },
     () => { if ('mem' in state) { delete state.mem; return true; } return false; },
-    () => { if (Array.isArray(state.near) && state.near.length > 2) { state.near = state.near.slice(0, 2); return true; } return false; },
-    () => { if (Array.isArray(state.near) && state.near.length > 1) { state.near = state.near.slice(0, 1); return true; } return false; },
-    () => { if ('doing' in state) { delete state.doing; return true; } return false; },
     () => { if ('why' in state) { delete state.why; return true; } return false; },
-    () => { if ('near' in state) { delete state.near; return true; } return false; },
+    () => { if ('doing' in state) { delete state.doing; return true; } return false; },
     () => {
-      if (isTarget) {
+      if (!isKindStage) {
         questions.action.criteria = buildCriteria(true);
         return true;
       }
       return false;
     },
+    () => { if (Array.isArray(state.near) && state.near.length > 3) { state.near = state.near.slice(0, 3); return true; } return false; },
+    () => { if (Array.isArray(state.near) && state.near.length > 2) { state.near = state.near.slice(0, 2); return true; } return false; },
     () => {
       for (const k of Object.keys(questions.action.criteria)) {
         questions.action.criteria[k] = trim(questions.action.criteria[k], 24);
       }
       return true;
     },
+    () => { if (Array.isArray(state.near) && state.near.length > 1) { state.near = state.near.slice(0, 1); return true; } return false; },
+    () => { if ('near' in state) { delete state.near; return true; } return false; },
   ];
 
   for (const step of shrinkSteps) {

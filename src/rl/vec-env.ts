@@ -36,6 +36,8 @@ export interface VecEnvConfig {
   includePacket?: boolean;
   /** Apply dusk/night phase menu gating (default false in v2 so chimps learn night nesting from light + sleep pressure). */
   phaseMenu?: boolean;
+  /** ChimpBench v3 single-stage flat concrete menu (eliminates blind Stage-1 + Stage-2 round-trips). */
+  flatMenu?: boolean;
   /** Optional custom homeostatic reward weights. */
   rewardWeights?: RewardWeights;
   /** Optional extra parameter overrides merged onto M6-W50. */
@@ -48,6 +50,7 @@ export interface PendingDecisionItem {
   chimpId: number;
   stage: 'kind' | 'target';
   timeH: number;
+  isDay: boolean;
   numOptions: number;
   prevReward: number;
   tensor?: TensorObservation;
@@ -161,6 +164,7 @@ export class VectorizedChimpEnv {
       includeTensor: config.includeTensor ?? true,
       includePacket: config.includePacket ?? false,
       phaseMenu: config.phaseMenu ?? false,
+      flatMenu: config.flatMenu ?? false,
       rewardWeights: config.rewardWeights ?? DEFAULT_HOMEOSTATIC_WEIGHTS,
       paramOverrides: config.paramOverrides ?? {},
     };
@@ -317,6 +321,7 @@ export class VectorizedChimpEnv {
       chimpId: c.id,
       stage,
       timeH: slot.world.time,
+      isDay: slot.world.environment.daylight >= 0.1,
       numOptions: req.options.length,
       prevReward,
     };
@@ -389,7 +394,7 @@ export class VectorizedChimpEnv {
       for (const c of waiting) {
         if (batch.length >= this.cfg.maxBatchSize) break;
         // Skip if already pending in this batch
-        const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu });
+        const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
         if (req.options.length === 0) {
           resolveByRules(slot.world, c.id);
           slot.fallbacks++;
@@ -433,7 +438,7 @@ export class VectorizedChimpEnv {
         }
         for (const c of waiting) {
           if (batch.length >= this.cfg.maxBatchSize) break;
-          const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu });
+          const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
           if (req.options.length <= 1) {
             const stage2 = req.options.length === 1 ? legalTargetRequest(req, 0) : null;
             if (stage2) {

@@ -207,6 +207,47 @@ class TestEndorV2Trainer(unittest.TestCase):
         self.assertTrue(run.saved)
         self.assertEqual(mock.custom_models.promoted, [("chimp-v2-test", "chimp-v1-old")])
 
+    def test_v3_phase_centered_advantages_and_kl_base_anchor(self) -> None:
+        # Day vs night returns with different means should each center around 0 separately
+        trs = []
+        for i in range(20):
+            trs.append(endor_rl.Transition(0, i, "kind", 10.0, 2, 0, [0.5, 0.5], reward=0.1 + 0.01 * i, is_day=True))
+            trs.append(endor_rl.Transition(0, 100 + i, "kind", 22.0, 2, 0, [0.5, 0.5], reward=1.0 + 0.01 * i, is_day=False))
+        advs = endor_rl.compute_bout_advantages(trs, phase_center=True)
+        day_mean = sum(advs[i] for i in range(len(trs)) if trs[i].is_day) / 20.0
+        night_mean = sum(advs[i] for i in range(len(trs)) if not trs[i].is_day) / 20.0
+        self.assertAlmostEqual(day_mean, 0.0, places=5)
+        self.assertAlmostEqual(night_mean, 0.0, places=5)
+
+        # KL-to-base anchor pulls soft target toward base_probs when advantage == 0
+        q_anchored = endor_rl.mpo_soft_target([0.9, 0.1], 0, 0.0, eta=0.8, base_probs=[0.5, 0.5], kl_alpha=0.5)
+        self.assertAlmostEqual(sum(q_anchored), 1.0, places=6)
+        self.assertLess(q_anchored[0], 0.9)
+        self.assertGreater(q_anchored[1], 0.1)
+
+    def test_v3_flat_menu_end_to_end_closed_loop(self) -> None:
+        mock = _MockEndorClient()
+        res = endor_rl.run_endor_rl(
+            model_name="chimp-v3-flat-test",
+            base_model="mapika/decider-2b",
+            rank=16,
+            mode="mpo",
+            worlds=2,
+            burn_in_days=0.02,
+            horizon_days=0.05,
+            iterations=1,
+            batch_size=32,
+            flat_menu=True,
+            kl_base_alpha=0.12,
+            max_usd=1.0,
+            client=mock,
+            steps_cls=_FakeSteps,
+        )
+        self.assertTrue(res["flat_menu"])
+        self.assertEqual(res["kl_base_alpha"], 0.12)
+        self.assertEqual(len(res["history"]), 1)
+        self.assertEqual(res["history"][0]["deaths"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

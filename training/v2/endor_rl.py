@@ -94,8 +94,9 @@ def compute_bout_advantages(
     gamma: float = 0.97,
     clip_adv: float = 3.0,
     world_bonuses: dict[int, float] | None = None,
+    phase_center: bool = True,
 ) -> list[float]:
-    """Compute per-chimp discounted returns (+ optional world-level fitted shaping) and standardize."""
+    """Compute per-chimp discounted returns and standardize (within day/night phases when phase_center=True)."""
     if not transitions:
         return []
     by_agent: dict[tuple[int, int], list[int]] = {}
@@ -109,10 +110,25 @@ def compute_bout_advantages(
             g = transitions[i].reward + gamma * g
             returns[i] = g
 
-    mean = sum(returns) / len(returns)
-    var = sum((x - mean) ** 2 for x in returns) / max(1, len(returns))
-    std = math.sqrt(var) + 1e-6
-    return [max(-clip_adv, min(clip_adv, (x - mean) / std)) for x in returns]
+    def _standardize(indices: list[int], out: list[float]) -> None:
+        vals = [returns[i] for i in indices]
+        mean = sum(vals) / max(1, len(vals))
+        var = sum((x - mean) ** 2 for x in vals) / max(1, len(vals))
+        std = math.sqrt(var) + 1e-6
+        for i in indices:
+            out[i] = max(-clip_adv, min(clip_adv, (returns[i] - mean) / std))
+
+    advs = [0.0] * len(transitions)
+    if phase_center:
+        day_idxs = [i for i, tr in enumerate(transitions) if tr.is_day]
+        night_idxs = [i for i, tr in enumerate(transitions) if not tr.is_day]
+        if len(day_idxs) >= 16 and len(night_idxs) >= 16:
+            _standardize(day_idxs, advs)
+            _standardize(night_idxs, advs)
+            return advs
+
+    _standardize(list(range(len(transitions))), advs)
+    return advs
 
 
 def mpo_soft_target(
@@ -121,10 +137,13 @@ def mpo_soft_target(
     advantage: float,
     eta: float = 0.6,
     min_prob: float = 1e-4,
+    base_probs: list[float] | None = None,
+    kl_alpha: float = 0.0,
 ) -> list[float]:
     """
     KL-regularized Maximum a Posteriori Policy Optimisation (MPO) / mirror-descent target:
-      q(a) proportional to p_old(a) * exp(eta * advantage * I[a == chosen_idx])
+      prior(a) proportional to p_old(a)^(1 - kl_alpha) * p_base(a)^kl_alpha
+      q(a)     proportional to prior(a) * exp(eta * advantage * I[a == chosen_idx])
     Strictly valid simplex (all entries > 0, sum == 1.0) for BOTH positive and negative advantages,
     compatible with Endor's cross_entropy soft-label contract and weight >= 0 constraint.
     """
@@ -134,12 +153,23 @@ def mpo_soft_target(
     if not (0 <= chosen_idx < k):
         raise ValueError(f"chosen_idx {chosen_idx} out of range for {k} options")
 
-    base = [max(min_prob, float(p)) for p in probs]
-    s_base = sum(base)
-    base = [p / s_base for p in base]
+    old = [max(min_prob, float(p)) for p in probs]
+    s_old = sum(old)
+    old = [p / s_old for p in old]
+
+    alpha = max(0.0, min(0.95, float(kl_alpha)))
+    if base_probs is not None and len(base_probs) == k and alpha > 0.0:
+        bp = [max(min_prob, float(p)) for p in base_probs]
+        s_bp = sum(bp)
+        bp = [p / s_bp for p in bp]
+        prior = [(p ** (1.0 - alpha)) * (b ** alpha) for p, b in zip(old, bp)]
+        s_pr = sum(prior)
+        prior = [p / s_pr for p in prior]
+    else:
+        prior = old
 
     tilt = max(-4.0, min(4.0, eta * float(advantage)))
-    unnorm = [p * (math.exp(tilt) if i == chosen_idx else 1.0) for i, p in enumerate(base)]
+    unnorm = [p * (math.exp(tilt) if i == chosen_idx else 1.0) for i, p in enumerate(prior)]
     total = sum(unnorm)
     q = [u / total for u in unnorm]
 
@@ -163,6 +193,8 @@ def build_endor_rl_datum(
     eta: float = 0.6,
     awr_beta: float = 1.0,
     awr_max_w: float = 5.0,
+    base_probs: list[float] | None = None,
+    kl_alpha: float = 0.0,
 ) -> dict[str, Any]:
     """
     Convert a rollout Transition + advantage into an Endor >= 0.9.0 training datum dict matching
@@ -181,7 +213,14 @@ def build_endor_rl_datum(
         raise ValueError("Option count mismatch between packet criteria and transition probs")
 
     if mode == "mpo":
-        target_probs = mpo_soft_target(tr.probs, tr.chosen_idx, advantage, eta=eta)
+        target_probs = mpo_soft_target(
+            tr.probs,
+            tr.chosen_idx,
+            advantage,
+            eta=eta,
+            base_probs=base_probs,
+            kl_alpha=kl_alpha,
+        )
         weight = 1.0
         target = {"probs": {k: p for k, p in zip(keys, target_probs)}}
     elif mode == "awr":
@@ -411,6 +450,9 @@ def run_endor_rl(
     lr: float = 1e-4,
     eta: float = 0.7,
     temperature: float = 1.0,
+    kl_base_alpha: float = 0.0,
+    phase_center: bool = True,
+    flat_menu: bool = False,
     fitted_shaping_weight: float = 0.0,
     max_usd: float = 5.0,
     seed: int = 42,
@@ -443,6 +485,7 @@ def run_endor_rl(
         "includeTensor": False,
         "includePacket": True,
         "phaseMenu": False,
+        "flatMenu": flat_menu,
     }
 
     history: list[dict[str, Any]] = []
@@ -490,18 +533,44 @@ def run_endor_rl(
                     for s in rollout.stats
                 }
 
-            advs = compute_bout_advantages(rollout.transitions, world_bonuses=world_bonuses)
+            advs = compute_bout_advantages(
+                rollout.transitions,
+                world_bonuses=world_bonuses,
+                phase_center=phase_center,
+            )
             paired = list(zip(rollout.transitions, advs))
             if max_train_datums > 0 and len(paired) > max_train_datums:
-                # Keep top-half by |advantage| (highest credit-assignment signal) + random half for coverage
-                half = max_train_datums // 2
-                by_mag = sorted(range(len(paired)), key=lambda idx: abs(paired[idx][1]), reverse=True)
-                chosen = set(by_mag[:half])
-                rest = [idx for idx in range(len(paired)) if idx not in chosen]
-                chosen.update(rng.sample(rest, min(max_train_datums - len(chosen), len(rest))))
-                paired = [paired[idx] for idx in chosen]
+                # ChimpBench v3: uniform sampling (removed by_mag filter which discarded gentle social/grooming deltas)
+                paired = rng.sample(paired, max_train_datums)
 
-            datums = [build_endor_rl_datum(tr, adv, mode=mode, eta=eta) for tr, adv in paired]
+            # Optional 1-line KL-to-base anchor: score selected batch once against untouched base_model (~2s, ~$0.005)
+            base_probs_list: list[list[float] | None] = [None] * len(paired)
+            if kl_base_alpha > 0.0 and mode == "mpo" and hasattr(client, "predict") and paired:
+                base_probs_list = []
+                for start in range(0, len(paired), ENDOR_MAX_BATCH):
+                    chunk_pairs = paired[start : start + ENDOR_MAX_BATCH]
+                    chunk_rows = [
+                        {"state": tr.packet["state"], "questions": tr.packet["questions"]}
+                        for tr, _ in chunk_pairs
+                        if tr.packet is not None
+                    ]
+                    preds = _predict_with_retry(client, base_model, chunk_rows)
+                    for (tr, _), pr in zip(chunk_pairs, preds):
+                        assert tr.packet is not None
+                        keys = list(tr.packet["questions"]["action"]["criteria"].keys())
+                        base_probs_list.append(extract_prediction_probs(pr, keys))
+
+            datums = [
+                build_endor_rl_datum(
+                    tr,
+                    adv,
+                    mode=mode,
+                    eta=eta,
+                    base_probs=bp,
+                    kl_alpha=kl_base_alpha,
+                )
+                for (tr, adv), bp in zip(paired, base_probs_list)
+            ]
             rng.shuffle(datums)
 
             steps = steps_cls() if steps_cls is not None else None
@@ -563,6 +632,9 @@ def run_endor_rl(
         "model": saved_model or model_name,
         "base_model": base_model,
         "mode": mode,
+        "flat_menu": flat_menu,
+        "kl_base_alpha": kl_base_alpha,
+        "phase_center": phase_center,
         "fitted_shaping_weight": fitted_shaping_weight,
         "spent_usd_est": round(guard.spent_usd, 4),
         "actual_usd_spent": round(max(0.0, bal_start - bal_end), 4) if bal_start > 0 else None,
@@ -594,6 +666,7 @@ def eval_endor_closed_loop(
     burn_in_days: float = 0.5,
     horizon_days: float = 2.0,
     temperature: float = 0.0,
+    flat_menu: bool = False,
     seed: int = 42,
     param_overrides: dict[str, float] | None = None,
     client: Any | None = None,
@@ -614,6 +687,7 @@ def eval_endor_closed_loop(
         "includeTensor": False,
         "includePacket": True,
         "phaseMenu": False,
+        "flatMenu": flat_menu,
     }
     if param_overrides:
         env_cfg["paramOverrides"] = param_overrides
@@ -665,6 +739,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--eta", type=float, default=0.7)
     p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--kl-base-alpha", type=float, default=0.0, help="v3 KL-to-base anchor alpha in [0, 0.95]")
+    p.add_argument("--flat-menu", action="store_true", help="v3 single-stage flat concrete menu (eliminates blind Stage-1/Stage-2)")
+    p.add_argument("--no-phase-center", action="store_true", help="Disable day/night separate advantage centering")
     p.add_argument("--fitted-shaping-weight", type=float, default=0.0, help="Arm 3 only: episode shaping weight on fast fitted dev Tier-1 score")
     p.add_argument("--max-usd", type=float, default=5.0)
     p.add_argument("--seed", type=int, default=42)
@@ -686,6 +763,7 @@ if __name__ == "__main__":
             burn_in_days=a.burn_in_days,
             horizon_days=a.horizon_days,
             temperature=a.temperature,
+            flat_menu=a.flat_menu,
             seed=a.seed,
         )
         if a.out_dir is not None:
@@ -722,6 +800,9 @@ if __name__ == "__main__":
             lr=a.lr,
             eta=a.eta,
             temperature=a.temperature,
+            kl_base_alpha=a.kl_base_alpha,
+            phase_center=not a.no_phase_center,
+            flat_menu=a.flat_menu,
             fitted_shaping_weight=a.fitted_shaping_weight,
             max_usd=a.max_usd,
             seed=a.seed,

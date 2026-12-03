@@ -39,6 +39,7 @@ interface InitCfg {
   burnInDays?: number;
   days: number;
   phaseMenu?: boolean;
+  flatMenu?: boolean;
   includeTensor?: boolean;
   includePacket?: boolean;
   maxBatchSize?: number;
@@ -83,6 +84,7 @@ function initWorlds(raw: InitCfg): void {
     burnInDays: raw.burnInDays ?? 0.5,
     days: raw.days,
     phaseMenu: raw.phaseMenu ?? false,
+    flatMenu: raw.flatMenu ?? false,
     includeTensor: raw.includeTensor ?? false,
     includePacket: raw.includePacket ?? true,
     maxBatchSize: raw.maxBatchSize ?? 512,
@@ -199,7 +201,7 @@ function collectBatch(): Array<Record<string, unknown>> {
 
       for (const c of waiting) {
         if (out.length >= cfg.maxBatchSize) break;
-        const req = buildLegalRequest(s.world, c, { phaseMenu: cfg.phaseMenu });
+        const req = buildLegalRequest(s.world, c, { phaseMenu: cfg.phaseMenu, flat: cfg.flatMenu });
         if (req.options.length <= 1) {
           const ok = req.options.length === 1 && applyDecision(s.world, c.id, req.options[0], 'decide', req.context.version);
           if (!ok) { resolveByRules(s.world, c.id); s.fallbacks++; }

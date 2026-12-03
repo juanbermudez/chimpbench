@@ -5,7 +5,7 @@ import { createWorld, tickWorld } from '../src/simulation';
 import { computeCandidates } from '../src/sim/candidates';
 import { copyCandidate } from '../src/sim/menu';
 import { buildLegalRequest, buildLegalRequestFromPool, KIND_ORDER, legalTargetRequest } from '../src/sim/request';
-import { buildPacketV2 } from '../src/kernel/packet-v2';
+import { buildPacketV2, estimateTokensV2, PACKET_V2_MAX_TOKENS } from '../src/kernel/packet-v2';
 import { observeTensor } from '../src/rl/tensor';
 
 function makeV2World(seed: number) {
@@ -96,4 +96,39 @@ test('buildLegalRequest never truncates legal kinds at 8', () => {
     if (req.options.length > maxKinds) maxKinds = req.options.length;
   }
   assert.ok(maxKinds >= 3, `expected multiple legal kinds, got ${maxKinds}`);
+});
+
+test('v3 flat concrete menu is single-stage, score-blind, preserves social peers, and stays <= 256 tokens', () => {
+  const world = makeV2World(48);
+  for (let t = 0; t < 1800; t++) tickWorld(world);
+  const adults = world.chimps.filter(c => c.alive && c.age >= 12).slice(0, 12);
+  let sawNear = 0;
+  let sawConcreteFood = 0;
+  for (const chimp of adults) {
+    const base = computeCandidates(world, chimp, [], false, chimp.decisionVersion);
+    const wide = computeCandidates(world, chimp, [], true, chimp.decisionVersion);
+    const pool = [...base, ...wide];
+
+    const ref = buildLegalRequestFromPool(world, chimp, pool, { phaseMenu: false, flat: true });
+    assert.equal(ref.rulesIndex, -1);
+    assert.equal(ref.groups, undefined, 'flat menu eliminates Stage-2 groups');
+    assert.equal(legalTargetRequest(ref, 0), null, 'flat menu never spawns Stage-2');
+
+    const scrambled = [...pool].reverse().map((c, idx) => {
+      const copy = copyCandidate(c);
+      copy.score = -777 + ((idx * 131) % 400) - c.score * 5;
+      copy.reason = `SCRAMBLED_${idx}`;
+      return copy;
+    });
+    const alt = buildLegalRequestFromPool(world, chimp, scrambled, { phaseMenu: false, flat: true });
+    const pktRef = buildPacketV2(ref.context);
+    const pktAlt = buildPacketV2(alt.context);
+    assert.deepEqual(pktAlt, pktRef, `flat v3 packet strictly score-blind for ${chimp.name}`);
+    assert.ok(estimateTokensV2(pktRef) <= PACKET_V2_MAX_TOKENS, `flat v3 packet <= ${PACKET_V2_MAX_TOKENS} tokens`);
+    if (Array.isArray(pktRef.state.near) && pktRef.state.near.length > 0) sawNear++;
+    const labels = Object.values(pktRef.questions.action.criteria);
+    if (labels.some(l => /Go to |Go with |kcal|m\b/.test(l))) sawConcreteFood++;
+  }
+  assert.ok(sawNear > 0, 'flat v3 packet preserves nearby peers with kinship/rank tags');
+  assert.ok(sawConcreteFood > 0, 'flat v3 options expose concrete target distances/crops in one pass');
 });
