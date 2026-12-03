@@ -84,7 +84,7 @@ class _MockRun:
         assert 1 <= len(batch) <= endor_rl.ENDOR_MAX_BATCH
         for d in batch:
             assert d["weight"] >= 0.0, "Endor weight must be >= 0"
-            probs = list(d["target"]["action"]["probs"].values())
+            probs = list(d["target"]["probs"].values())
             assert all(x >= 0.0 for x in probs), "Endor probs must be >= 0"
             assert abs(sum(probs) - 1.0) < 1e-5, "Endor probs must sum to 1"
             assert endor_rl.estimate_packet_tokens(d) <= endor_rl.PACKET_V2_MAX_TOKENS
@@ -162,6 +162,21 @@ class TestEndorV2Trainer(unittest.TestCase):
             self.assertTrue(all(r["dry_run"] for r in out))
             with self.assertRaises(RuntimeError):
                 endor_eval.run_endor_eval(p, "dev", ["mapika/decider-2b"], max_usd=0.0, dry_run=True)
+
+    def test_live_sdk_datum_and_row_validation(self) -> None:
+        import endor  # type: ignore[import-not-found]
+        q = {"type": "choice", "instructions": "Choose next.", "criteria": {"c0": "Rest", "c1": "Forage"}}
+        d = {"state": {"me": "Tavuni"}, "question": q, "target": {"probs": {"c0": 0.4, "c1": 0.6}}, "weight": 1.0}
+        sdk_d = endor_rl.to_sdk_datum(d, endor)
+        self.assertEqual(sdk_d.weight, 1.0)
+        row = endor_eval.to_endor_decision_row({"state": {"me": "Tavuni"}, "questions": {"action": q}, "labels": {"action": "c1"}})
+        parsed = endor.data.to_row(row)
+        self.assertEqual(parsed.labels["action"], "c1")
+        # Live predict shape {"action": ChoiceAnswer(...)}
+        ans = endor.ChoiceAnswer(type="choice", choice="c1", confidence=0.7, probabilities={"c0": 0.3, "c1": 0.7})
+        probs = endor_rl.extract_prediction_probs({"action": ans}, ["c0", "c1"])
+        self.assertAlmostEqual(probs[0], 0.3, places=6)
+        self.assertAlmostEqual(probs[1], 0.7, places=6)
 
     def test_end_to_end_closed_loop_rl_against_real_node_vec_env(self) -> None:
         mock = _MockEndorClient()

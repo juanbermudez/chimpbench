@@ -28,6 +28,8 @@ export interface VecEnvConfig {
   maxBatchSize?: number;
   /** Max ticks to advance a world in one collectBatch() sweep before flushing (default 64). */
   maxTicksPerSweep?: number;
+  /** Optional extra ticks to accumulate concurrent waiting chimps per world before flushing a fat batch (default 0). */
+  batchWindowTicks?: number;
   /** Include numeric tensor observations (default true). */
   includeTensor?: boolean;
   /** Include canonical <= 256-token v2 Endor packets (default false for fast MLP runs). */
@@ -155,6 +157,7 @@ export class VectorizedChimpEnv {
       minAge: config.minAge ?? 8,
       maxBatchSize: config.maxBatchSize ?? 256,
       maxTicksPerSweep: config.maxTicksPerSweep ?? 64,
+      batchWindowTicks: config.batchWindowTicks ?? 0,
       includeTensor: config.includeTensor ?? true,
       includePacket: config.includePacket ?? false,
       phaseMenu: config.phaseMenu ?? false,
@@ -366,6 +369,16 @@ export class VectorizedChimpEnv {
         this.recordTickTelemetry(slot);
         ticks++;
         waiting = this.waitingChimps(slot.world);
+      }
+      // Optional short accumulation window so multiple chimps per world flush together in one fat Endor batch.
+      if (waiting.length > 0 && this.cfg.batchWindowTicks > 0) {
+        let extra = 0;
+        while (extra < this.cfg.batchWindowTicks && slot.world.tick < slot.endTick && waiting.length < 32) {
+          tickWorld(slot.world);
+          this.recordTickTelemetry(slot);
+          extra++;
+          waiting = this.waitingChimps(slot.world);
+        }
       }
 
       if (slot.world.tick >= slot.endTick && !waiting.length) {

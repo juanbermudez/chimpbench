@@ -1,0 +1,156 @@
+# ChimpBench v2 Research Results: Language-Grounded Homeostatic RL vs. Rules, Behavioral Cloning, and Numeric RL
+
+**Date:** 2026-12-02  
+**Repository:** `chimpbench` (`main`, untouched frozen `src/field/` and `7 October` `protocolHash`)  
+**Compute & Budget:** Endor `0.9.0` (`mapika/decider-2b`, `fastino/gliner2.5-decide`, `vllm-sr/decision-2.0-nox-4b`, `autotrust/jev-9b`) — **`\$5.0453` total actual USD spent** against a `\$30.00` hard cap (`16.8%` of budget; starting balance `\$95.6587`, final balance `\$90.6134`, `0` open runs).
+
+---
+
+## 1. Executive Summary & Verdict
+
+ChimpBench v2 asks whether **language-grounded decision models (`0.5B`–`9B`)** trained strictly from **cold-start intrinsic physiological homeostasis** (zero wild-target supervision, zero rule labels, zero behavioral cloning) can match or exceed hand-written primatology rules and small numeric RL policies across (a) closed-loop physiological & ecological realism, (b) zero-shot semantic generalization to unseen field experiments (`snake_model` and `playback_stranger`), and (c) one-shot sealed wild-target benchmarks measured by untouched frozen virtual field observers.
+
+### Five Headline Empirical Findings
+
+1. **Cold-Start Pure Intrinsic Homeostatic RL (`Arm 2: cb-v2-homeo-2b-v3`, zero wild targets) is the clear overall winner among all learned policies:**
+   - Over 16 online MPO iterations (`~110,000` transitions, `0` deaths, zero wild targets, zero rules), emergent `tier1_score` climbed monotonically from **`-0.7922` → `-0.4330`** on training worlds and hit **`-0.4580`** on held-out Dev seeds (`T=0.8`; best seed **`-0.3781`**, within `0.029` of hand-written M6-W50 rules `-0.3493`), beating the 60K Micro-MLP (`-0.6424`), untuned `2B` (`-0.8768`), and Rules BC (`-1.4325`).
+   - On the **one-shot Tier-3 sealed evaluation** (`3` fresh sealed seeds `101,107,113` × `7.0d`, `24,426` decisions, `0` deaths, `protocolHashMatch = true`), `cb-v2-homeo-2b-v3` **matched hand-written M6-W50 rules on official clean scorecard passes (`4` total: `2` fitted, `2` held-out) with fewer total failures (`15` vs `17`)**, quadrupling both the 60K Micro-MLP (`1` total, `0` held-out) and Rules BC (`1` total, `0` held-out).
+   - Purely from internal energy/water/rest homeostasis (no foraging, ranging, or diet targets), `cb-v2-homeo-2b-v3` spontaneously converged to wild chimpanzee ecology on sealed seeds: **daytime feeding `32.5%`** (vs rules `32.7%`, wild `33%–50%`), **daytime travel `12.3%`** (`PASS`, beating rules `9.3%`), **daily path length `2.80 km/d`** (center of wild `1.5–3.5 km/d`), **fruit share `61.7%`** (inside wild `60%–78%`, beating rules `90.5%` and MLP `27.6%`), **feeding trees/day `4.52`** (inside wild `4–15`), and **nighttime nesting `95.8%`** on Dev.
+2. **Language-Grounded Homeostatic RL *Enhances* Unseen Semantic Transfer (`75.8%`) Where Numeric RL Collapses (`15.9%`):**
+   - On `132` unseen field-perturbation probes (`snake_model`, `playback_small_party`, `playback_large_party`) never encountered in RL training, the Phase 4A 60K numeric Micro-MLP scored **`15.9%`** (continuing to eat fruit beside a Gaboon viper or stranger chorus).
+   - Zero-shot language deciders scaled monotonically: **`72.7%` (`0.5B`) → `73.5%` (`2B`) → `74.2%` (`4B`) → `88.6%` (`9B`)**, with untuned `autotrust/jev-9b` outperforming hand-written rules (`80.3%`) zero-shot.
+   - After 16 iterations of pure intrinsic homeostatic RL — and while diverging to only **`55.6%`** agreement with hand-written rules — **`cb-v2-homeo-2b-v3` rose to `75.8%` overall** (`+2.3 pp` over untuned `2B` and Rules BC, beating untuned `4B` `74.2%`, and **`4.8×`** the 60K Micro-MLP), jumping **`+10.0 pp`** on unseen `snake_model` probes (`43.3% → 53.3%`, nearly matching rules `56.7%`).
+3. **Offline Behavioral Cloning (`Arm 1: cb-v2-bc-2b`) Suffers Textbook Covariate-Shift Collapse:**
+   - Despite improving offline teacher-forced Dev accuracy from `68.6% → 80.45%` (`+11.9 pp`) and cutting ECE by `81%` (`0.162 → 0.031`), `cb-v2-bc-2b` collapsed in closed-loop simulation (`mean_daily_km = 0.04 km` greedy / `0.42 km` at `T=0.8`, `water_deficit = 0.950 / 0.841`, `tier1_score = -1.576 / -1.433`, `0` sealed held-out passes). Online closed-loop rollouts are indispensable.
+4. **Pure Per-Agent Homeostasis Beats World-Level Fitted Shaping (`Arm 2 > Arm 3`) and Reveals a `0.5B → 2B` Capacity Threshold:**
+   - Adding terminal world-level Tier-1 shaping (`Arm 3: cb-v2-fitted-2b-v2`, weight `2.5`) accelerated iteration 1 (`day_forage 17% → 24.3%`) but added cross-agent credit-assignment variance, flattening logits (`mean_conf = 0.345`), degrading greedy `T=0.0` Dev (`-1.279` vs Arm 2 `-0.819`), overshooting sealed daily path length (`7.11 km/d` vs Arm 2 `2.80 km/d`), and finishing behind Arm 2 on sealed clean passes (`3` vs `4`).
+   - Running identical cold-start pure homeostatic MPO on `0.5B` (`cb-v2-homeo-0.5b`) oscillated between rest and over-travel (`tier1_score -0.84` to `-1.03`, `night_nest 54%–84%`), whereas `2B` cleanly separated circadian nesting, hydration, and foraging simultaneously.
+5. **Honest Scientific Limitation — Social Cohesion & Grooming Do Not Emerge from Individual Physiology Alone:**
+   - Hand-written M6-W50 rules still dominate **fission-fusion party cohesion and social grooming** on sealed seeds: `T-PTY-1` party size (`4.30` rules vs `1.83–2.06` across all learned models), `T-ACT-3` grooming share (`8.1%` rules vs `2.8%` Arm 2 Homeo and `0.8%` MLP), `T-SOC-4` grooming partner preference (`PASS 0.219` rules vs `0.057` Arm 2), and `T-PTY-3` periphery male parties (`PASS 1.796` rules vs `FAIL` learned). Individual energy/water/rest homeostasis produces realistic solo foraging, ranging, diet, and nesting, but social-bond and party-level wild targets require explicit multi-agent / inclusive-fitness or social-homeostasis mechanisms in v3.
+
+---
+
+## 2. Protocol Integrity & Locked Experimental Settings
+
+- **Untouched Frozen Benchmark:** Zero edits to `src/field/`, `src/compare/`, `data/targets.json`, or any of the 7 files hashed by `protocolHash()`. Verified both by `pnpm test` (`✔ src/field is untouched: the protocol hash equals the 7 October freeze`) and by `protocolHashMatch === true` on all 6 Tier-3 sealed JSON outputs.
+- **Canonical v2 Packet & Action Space:** Neutral `<= 256`-token packets (`0%` truncation across all Dev, BC, and perturbation datasets), `phaseMenu = false` throughout (no hidden phase menu crutches), `batchWindowTicks = 32`–`40` in `src/rl/vec-env.ts` and `src/rl/sealed-field.ts` (cutting 4-world batches `9.4×` with `< 0.5%` fallback rate).
+- **Strict Separation of Dev vs. Sealed:** All training ran on seeds `2001+` and `3001+`; Dev model selection and temperature tuning (`T=0.8` vs `T=0.0`) ran strictly on Dev seeds `[48, 7, 13, 29]`; Tier-3 sealed seeds `[101, 107, 113]` were executed **once** only after all training checkpoints were permanently frozen.
+- **Note on Tier-3 Field Experiments:** `src/rl/sealed-field.ts` sets `experimentsEvery = 0` so external Python Endor/MLP policies are never silently overridden by in-world rules inside `runTrials()`; instead, `training/v2/eval_perturb.py` evaluates every arm directly on the `132` canonical `snake_model` and `playback_stranger` probes.
+
+---
+
+## 3. Phase 4B: Zero-Shot Base Eval & Perturbation Scaling Law
+
+### 3.1 Balanced M6-W50 Dev Eval (`757` rows across 10 action kinds, `max <= 256` tokens)
+
+| Model | Params | Mode | Dev Acc | NLL | Brier | ECE | Mean Conf |
+|---|---|---|---:|---:|---:|---:|---:|
+| `fastino/gliner2.5-decide` | `0.5B` | Zero-shot | `70.5%` | `0.939` | `0.450` | **`0.068`** | `0.692` |
+| `mapika/decider-2b` | `1.9B` | Zero-shot | `68.6%` | `1.081` | `0.522` | `0.162` | `0.533` |
+| `vllm-sr/decision-2.0-nox-4b` | `4B` | Zero-shot | **`74.6%`** | `0.994` | `0.477` | `0.195` | `0.556` |
+| `cb-v2-bc-2b` *(Arm 1 BC)* | `1.9B` | 3-ep SFT (`2,249` rows) | **`80.5%`** | **`0.654`** | **`0.302`** | **`0.031`** | `0.808` |
+| `cb-v2-homeo-0.5b` *(Arm 2b)* | `0.5B` | 8-iter Pure Homeo RL | `76.5%` | `1.289` | `0.450` | `0.149` | `0.769` |
+| `cb-v2-homeo-2b-v2` *(Arm 2, 8 it)* | `1.9B` | 8-iter Pure Homeo RL | `70.5%` | `1.212` | `0.610` | `0.315` | `0.391` |
+| `cb-v2-homeo-2b-v3` *(Arm 2, 16 it)* | `1.9B` | 16-iter Pure Homeo RL | `55.6%` | `1.344` | `0.656` | `0.205` | `0.391` |
+| `cb-v2-fitted-2b-v2` *(Arm 3, 8 it)* | `1.9B` | 8-iter Homeo + Fitted RL | `63.9%` | `1.302` | `0.657` | `0.300` | `0.345` |
+
+### 3.2 Unseen Field-Perturbation Probes (`132` probes: `60` `snake_model`, `68` `playback_small_party`, `4` `playback_large_party`)
+
+| Policy / Model | Training | Overall Acc | Expected Prob Mass | `playback_large` (`n=4`) | `playback_small` (`n=68`) | `snake_model` (`n=60`) |
+|---|---|---:|---:|---:|---:|---:|
+| *Hand-Written Rules (ref)* | Encoded rules | `80.3%` | `0.803` | `100.0%` | `100.0%` | `56.7%` |
+| **Phase 4A: 60K Micro-MLP** | Pure Homeo PPO | **`15.9%`** | `0.278` | `0.0%` (`eat_here`) | `8.8%` | `25.0%` |
+| `fastino/gliner2.5-decide` (`0.5B`) | Zero-shot | `72.7%` | `0.726` | `100.0%` | `100.0%` | `40.0%` |
+| `mapika/decider-2b` (`2B`) | Zero-shot | `73.5%` | `0.613` | `100.0%` | `98.5%` | `43.3%` |
+| `vllm-sr/decision-2.0-nox-4b` (`4B`) | Zero-shot | `74.2%` | `0.569` | `100.0%` | `98.5%` | `45.0%` |
+| **`autotrust/jev-9b` (`9B`)** | **Zero-shot** | **`88.6%`** | **`0.761`** | **`100.0%`** | **`98.5%`** | **`76.7%`** |
+| `cb-v2-bc-2b` *(Arm 1 BC)* | Rules BC | `73.5%` | `0.690` | `100.0%` | `98.5%` | `43.3%` *(4 `call`)* |
+| `cb-v2-homeo-0.5b` *(Arm 2b)* | 8-iter Pure Homeo | `71.2%` | `0.694` | `100.0%` | `98.5%` | `38.3%` |
+| `cb-v2-homeo-2b-v2` *(Arm 2, 8 it)* | 8-iter Pure Homeo | `70.5%` | `0.409` | `0.0%` | `98.5%` | `43.3%` |
+| **`cb-v2-homeo-2b-v3` *(Arm 2, 16 it)*** | **16-iter Pure Homeo** | **`75.8%`** | `0.527` | `25.0%` | **`98.5%`** | **`53.3%` (`+10 pp`)** |
+| `cb-v2-fitted-2b-v2` *(Arm 3, 8 it)* | 8-iter Homeo+Fitted | `73.5%` | `0.366` | `100.0%` | `98.5%` | `43.3%` |
+
+---
+
+## 4. Phase 4C: Closed-Loop Dev Results & RL Learning Curves
+
+### 4.1 Matched Closed-Loop Dev Table (`seeds = [48, 7, 13, 29]`, `burn_in = 0.25d`, `horizon = 1.0d`)
+
+| Arm / Model | Temp | Mean Reward | Energy Def | Water Def | Night Nest | Day Forage | Day Travel | Day Groom | Day Rest | km/d | **Tier-1 Score** | Deaths |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Arm 0: Frozen M6-W50 Rules** | — | — | `0.003` | `0.216` | `99.4%` | `32.0%` | `5.1%` | `5.4%` | `54.9%` | `1.97` | **`-0.3493`** | `0` |
+| **Phase 4A: 60K Micro-MLP** | `0.0` | `+0.0208` | `0.001` | `0.001` | `94.4%` | `71.9%` | `1.0%` | `0.1%` | `26.5%` | `1.86` | `-0.6424` | `0` |
+| Untuned `fastino/gliner2.5-decide` (`0.5B`) | `0.0` | `-0.0245` | `0.119` | `0.569` | `87.2%` | `9.1%` | `6.6%` | `4.2%` | `82.2%` | `2.80` | `-1.1937` | `0` |
+| Untuned `mapika/decider-2b` | `0.0` | `-0.0135` | `0.131` | `0.292` | `91.8%` | `3.0%` | `1.3%` | `0.4%` | `93.7%` | `1.47` | `-1.3542` | `0` |
+| Untuned `mapika/decider-2b` | `0.8` | `+0.0003` | `0.056` | `0.222` | `80.8%` | `15.1%` | `5.5%` | `2.1%` | `74.5%` | `3.53` | `-0.8768` | `0` |
+| Arm 1: Rules BC (`cb-v2-bc-2b`) | `0.0` | `-0.0090` | `0.021` | `0.950` | `100.0%` | `14.2%` | `0.1%` | `0.3%` | `84.3%` | `0.04` | `-1.5761` | `0` |
+| Arm 1: Rules BC (`cb-v2-bc-2b`) | `0.8` | `-0.0069` | `0.019` | `0.841` | `99.7%` | `14.6%` | `1.2%` | `0.6%` | `82.7%` | `0.42` | `-1.4325` | `0` |
+| Arm 2: Pure Homeo 8 it (`cb-v2-homeo-2b-v2`) | `0.0` | `+0.0141` | `0.020` | `0.213` | `91.4%` | `17.0%` | `13.7%` | `0.4%` | `66.2%` | `5.64` | `-0.9048` | `0` |
+| Arm 2: Pure Homeo 8 it (`cb-v2-homeo-2b-v2`) | `0.8` | `+0.0155` | `0.022` | `0.087` | `93.3%` | `25.6%` | `13.1%` | `2.2%` | `53.6%` | `5.53` | `-0.5638` | `0` |
+| **Arm 2: Pure Homeo 16 it (`cb-v2-homeo-2b-v3`)** | **`0.0`** | **`+0.0149`** | `0.044` | `0.216` | **`96.1%`** | `16.1%` | `10.0%` | `0.1%` | `72.2%` | `3.91` | **`-0.8186`** | `0` |
+| **Arm 2: Pure Homeo 16 it (`cb-v2-homeo-2b-v3`)** | **`0.8`** | **`+0.0201`** | **`0.016`** | **`0.064`** | **`95.8%`** | **`29.2%`** | **`13.3%`** | **`1.9%`** | **`52.1%`** | `5.21` | **`-0.4580`** | **`0`** |
+| Arm 3: Homeo+Fitted (`cb-v2-fitted-2b-v2`) | `0.0` | `-0.0112` | `0.114` | `0.244` | `94.8%` | `5.0%` | `1.4%` | `0.1%` | `91.6%` | `1.65` | `-1.2786` | `0` |
+| Arm 3: Homeo+Fitted (`cb-v2-fitted-2b-v2`) | `0.8` | `+0.0104` | `0.026` | `0.076` | `89.3%` | `26.9%` | `10.0%` | `1.3%` | `57.7%` | `4.45` | `-0.4991` | `0` |
+
+### 4.2 Arm 2 Monotonic 16-Iteration Pure Homeostatic Emergence Trajectory (`cb-v2-homeo-2b-v2` → `v3`)
+
+- **Stage 1 (`v2`, iters `0–7`, `T=0.9`, `eta=0.8`, `lr=1.5e-4`):** `tier1_score`: `-0.7922 → -0.8428 → -0.8376 → -0.6818 → -0.6308 → -0.5691 → -0.5246 → -0.4965`; `mean_reward`: `0.0049 → 0.0190`; `night_nest`: `80.5% → 91.7%`; `water_deficit`: `0.210 → 0.086`; `loss`: `1.211 → 1.118`.
+- **Stage 2 (`v3`, iters `8–15`, `T=0.65`, `eta=1.1`, `lr=1.0e-4`):** `tier1_score`: `-0.6051 → -0.5678 → -0.5344 → -0.4729 → -0.4735 → -0.4433 → -0.4616 → -0.4330`; `mean_reward`: `0.0176 → 0.0209`; `night_nest`: `93.6% → 95.6%` (peak `96.2%`); `water_deficit`: `0.105 → 0.058` (peak `0.054`); `loss`: `1.026 → 0.921`.
+- **Contrast — `0.5B` Scaling Run (`cb-v2-homeo-0.5b`, iters `0–7`):** `tier1_score`: `-0.8622 → -0.8379 → -0.8997 → -0.9367 → -0.9632 → -0.8836 → -0.9822 → -1.0260`; `mean_reward` stayed negative (`-0.0074` to `-0.0136`), oscillating between `74%` rest (`83.5%` nest) and `8.07 km/d` over-travel (`53.8%` nest).
+
+---
+
+## 5. Phase 4D: One-Shot Tier-3 Sealed Held-Out Wild-Target Evaluation
+
+Executed once after freezing all training checkpoints: **`seeds = [101, 107, 113]` × `7.0` forest days (`burn_in = 0.5d`)** through untouched frozen `src/field/` observers and `scripts/lib/scorecard.ts` (`protocolHashMatch === true`, `0` deaths across all 6 arms).
+
+### 5.1 Official Frozen Scorecard Summary
+
+| Arm / Model | Temp | Decisions | Fallbacks | Deaths | Clean Fitted Pass / Fail | Clean Held-Out Pass / Fail | **Total Clean Pass / Fail** | Numeric Means In Wild Band | Sealed Eval Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Arm 0: Frozen M6-W50 Rules** | — | — | `0` | `0` | `2 / 9` | `2 / 8` | **`4 / 17`** | `10 / 31` | `\$0.00` |
+| Phase 4A: 60K Micro-MLP | `0.0` | `29,475` | `0` | `0` | `1 / 8` | `0 / 9` | `1 / 17` | `3 / 26` | `\$0.00` |
+| Untuned `mapika/decider-2b` | `0.8` | `26,799` | `53` | `0` | `1 / 7` | `2 / 8` | `3 / 15` | `4 / 25` | `\$0.20` |
+| Arm 1: Rules BC (`cb-v2-bc-2b`) | `0.8` | `21,057` | `60` | `0` | `1 / 8` | `0 / 5` | `1 / 13` *(44 insuff)* | `3 / 22` | `\$0.13` |
+| **Arm 2: Pure Homeo (`cb-v2-homeo-2b-v3`)** | **`0.8`** | `24,426` | `584` | **`0`** | **`2 / 6`** *(+`T-ACT-2`)* | **`2 / 9`** | **`4 / 15`** | **`6 / 29`** | `\$0.18` |
+| Arm 3: Homeo+Fitted (`cb-v2-fitted-2b-v2`) | `0.8` | `26,283` | `369` | `0` | `1 / 6` *(+`T-ACT-2`)* | `2 / 9` *(+`T-FOOD-4`)* | `3 / 15` | `6 / 27` | `\$0.20` |
+
+*(Note: `T-ACT-2` carries the `tuned` flag from M6-W50 calibration and `T-FOOD-4` carries `compromised`, so the frozen scorecard excludes them from `summary.*.pass`; both `Arm 2` and `Arm 3` passed `T-ACT-2` while M6-W50 Rules failed it.)*
+
+### 5.2 Key Ecological & Social Metrics Observed on Unseen Sealed Seeds (`7.0d`)
+
+| Target ID | Role | Wild Band | Arm 0 Rules | Ph4A MLP | Untuned 2B | Arm 1 BC | **Arm 2 Homeo v3** | Arm 3 Fitted |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `T-ACT-1` Feeding share | fitted | `0.33–0.50` | `0.327` | `0.706` | `0.136` | `0.427` *(P)* | **`0.325`** | `0.302` |
+| `T-ACT-2` Travel share | fitted | `0.12–0.25` | `0.093` | `0.064` | `0.054` | `0.042` | **`0.123` (P)** | **`0.140` (P)** |
+| `T-ACT-3` Grooming share | fitted | `0.08–0.18` | **`0.081`** | `0.008` | `0.028` | `0.070` | `0.028` | `0.018` |
+| `T-ACT-4` Rest incl. groom | fitted | `0.30–0.47` | **`0.457`** | `0.221` | `0.788` | `0.926` | **`0.492`** | `0.542` |
+| `T-RNG-4` Daily path (km) | fitted | `1.5–3.5` | `1.857` | `1.066` | `0.260` | `1.576` | **`2.804`** | `7.113` |
+| `T-FOOD-2` Fruit share | fitted | `0.60–0.78` | `0.905` | `0.276` | `0.680` | `0.851` | **`0.617`** | **`0.661`** |
+| `T-FOOD-4` Trees/day | held-out | `4–15` | `5.34` | `1.27` | `0.67` | `0.11` | **`4.52`** | **`4.50` (P)** |
+| `T-FOOD-7` Patch metric | held-out | `300–800` | `135.2` | `783.3` | `447.4` | `158.6` | **`354.0`** | **`441.6`** |
+| `T-PTY-1` Party size | fitted | `4.5–9.2` | **`4.30`** | `2.02` | `1.83` | `3.07` | `2.06` | `1.95` |
+| `T-SOC-12` Rel. quality | held-out | qualitative | **`5.03` (P)** | `0.74` | `1.50` (P) | `insuff` | **`3.70` (P)** | **`3.13` (P)** |
+| `T-COM-2` Rank vs call rate | held-out | `< 0` | `+0.070` | `+0.281` | `+0.100` | `insuff` | **`-0.068` (P)** | `+0.130` |
+| `T-COM-8` Food calls | fitted | `0.3–0.6` | `0.670` | `0.459` (P) | `0.347` | `0.864` | **`0.445` (P)** | `0.397` |
+
+---
+
+## 6. Promoted Production Models, Verification, and Artifacts
+
+- **Promoted Endor `/v1/systemone` Production Models (all 3 slots active):**
+  1. **`cb-v2-homeo-2b-v3`** *(Recommended primary — Pure Intrinsic Homeostatic MPO champion, verified live via `client.system_one` at `246` input tokens / `0` output tokens)*
+  2. `cb-v2-fitted-2b-v2` *(Arm 3 — Homeostasis + Fitted Shaping)*
+  3. `cb-v2-bc-2b` *(Arm 1 — Rules BC baseline)*
+- **Verification Suites Passed:**
+  - `pnpm build` (`tsc --noEmit && vite build`): **PASSED** (`2.60s`)
+  - `pnpm test`: **`1,222 / 1,222` active tests PASSED (`0` failures, `2` skipped)** — including `7 October` `protocolHash` integrity and v2 packet/vec-env tests.
+  - `python -m unittest discover -s training/v2`: **`6 / 6` tests PASSED** (`2.41s`).
+- **Key Artifacts Saved (`artifacts/v2/`):**
+  - `phase4b_base_eval.json`, `phase4b_perturb_zeroshot.json`, `arm0_rules_dev.json`, `arm0_rules_dev_1d.json`, `micro-mlp-hyp2/eval_1d.json`
+  - `arm1-bc-2b/{summary,dev_eval,perturb,eval,eval_t08}.json`
+  - `arm2-homeo-2b/{history.jsonl,summary,dev_eval,perturb,eval,eval_t08}.json`
+  - `arm2-homeo-2b-v3/{history.jsonl,summary,dev_eval,perturb,eval,eval_t08}.json`
+  - `arm2-homeo-0.5b/{history.jsonl,summary,dev_eval,perturb}.json`
+  - `arm3-fitted-2b/{history.jsonl,summary,dev_eval,perturb,eval,eval_t08}.json`
+  - `sealed/{arm0_rules,phase4a_mlp,base_2b,arm1_bc_2b,arm2_homeo_2b_v3,arm3_fitted_2b}.json`

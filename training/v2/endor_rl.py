@@ -1,16 +1,20 @@
 """
-Endor >= 0.9.0 closed-loop RL trainer for ChimpBench v2.
+Endor >= 0.9.0 closed-loop RL & BC trainer for ChimpBench v2.
 
-Key design invariants (matching Endor 0.9.0 docs):
-1. Uses client.custom_models.create(name, base_model="owner/model", rank=...) — never removed v0.8 /v1/projects/{p}/runs.
-2. Collects online vectorized multi-world rollouts locally (free idle GPU time between calls) and scores up to
-   1,024 compact <= 256-token decision packets per call directly on the live training GPU via run.predict(rows).
-3. Respects Endor's hard datum constraints (loss_fn in {"cross_entropy", "brier"}, weight >= 0) via:
+Key design invariants (verified directly against installed endor==0.9.0 SDK):
+1. Uses client.custom_models.create(name, base_model="owner/model", rank=...).
+2. Collects online vectorized multi-world rollouts locally (free idle GPU time between calls) and scores
+   compact <= 256-token decision packets on the live training GPU via run.predict(rows), returning
+   list[dict[str, Answer]] (also compatible with dict mock fixtures).
+3. Respects Endor 0.9.0 Datum(state=..., question=..., target=Target(probs=...), weight >= 0) and
+   loss_fn="cross_entropy" via:
    - Soft-Target MPO / mirror descent: q_t(a) proportional to p_old(a) * exp(eta * A_t * I[a == a_t]),
-     producing strictly valid simplex probs (sum == 1, >= 0) that reinforce A_t > 0 AND suppress A_t < 0
-     with built-in KL stability!
+     producing strictly valid simplex probs (sum == 1, >= 0) for BOTH positive and negative advantages.
    - Optional AWR (Advantage-Weighted Regression): strictly positive weights clip(exp(A_t / beta), 0, w_max).
-4. Pipelines gradient updates via endor.Steps() (2 steps in flight) and enforces a hard dollar SpendGuard.
+   - Optional BC (supervised cross-entropy on compact neutral v2 rows) for Arm 1 replication.
+   - Optional Arm 3 episode-level shaping strictly on fast fitted dev Tier-1 score (104 held-out sealed).
+4. Pipelines gradient updates via endor.Steps() (2 steps in flight), tracks actual wall/GPU time and
+   actual Endor balance delta, and enforces a hard SpendGuard dollar cap.
 """
 from __future__ import annotations
 
@@ -78,14 +82,20 @@ _TOK_SPLIT = re.compile(r'[\s,.:;{}\[\]"()]+')
 
 def estimate_packet_tokens(packet: dict[str, Any]) -> int:
     """Conservative upper-bound token estimator matching src/kernel/packet-v2.ts bit-for-bit."""
-    raw = json.dumps({"state": packet["state"], "questions": packet["questions"]}, ensure_ascii=False, separators=(",", ":"))
+    questions = packet["questions"] if "questions" in packet else {"action": packet["question"]}
+    raw = json.dumps({"state": packet["state"], "questions": questions}, ensure_ascii=False, separators=(",", ":"))
     by_chars = math.ceil(len(raw) / 3.2)
     by_words = math.ceil(len([t for t in _TOK_SPLIT.split(raw) if t]) * 1.35)
     return max(by_chars, by_words)
 
 
-def compute_bout_advantages(transitions: list[Transition], gamma: float = 0.97, clip_adv: float = 3.0) -> list[float]:
-    """Compute per-chimp discounted returns and standardize into clipped advantages across the batch."""
+def compute_bout_advantages(
+    transitions: list[Transition],
+    gamma: float = 0.97,
+    clip_adv: float = 3.0,
+    world_bonuses: dict[int, float] | None = None,
+) -> list[float]:
+    """Compute per-chimp discounted returns (+ optional world-level fitted shaping) and standardize."""
     if not transitions:
         return []
     by_agent: dict[tuple[int, int], list[int]] = {}
@@ -93,8 +103,8 @@ def compute_bout_advantages(transitions: list[Transition], gamma: float = 0.97, 
         by_agent.setdefault((tr.world_idx, tr.chimp_id), []).append(i)
 
     returns = [0.0] * len(transitions)
-    for idxs in by_agent.values():
-        g = 0.0
+    for (w_idx, _c_id), idxs in by_agent.items():
+        g = float(world_bonuses.get(w_idx, 0.0)) if world_bonuses else 0.0
         for i in reversed(idxs):
             g = transitions[i].reward + gamma * g
             returns[i] = g
@@ -124,18 +134,15 @@ def mpo_soft_target(
     if not (0 <= chosen_idx < k):
         raise ValueError(f"chosen_idx {chosen_idx} out of range for {k} options")
 
-    # Floor reference distribution to avoid zero-mass lock-in
     base = [max(min_prob, float(p)) for p in probs]
     s_base = sum(base)
     base = [p / s_base for p in base]
 
-    # Stable log-space tilt on chosen action only
     tilt = max(-4.0, min(4.0, eta * float(advantage)))
     unnorm = [p * (math.exp(tilt) if i == chosen_idx else 1.0) for i, p in enumerate(base)]
     total = sum(unnorm)
     q = [u / total for u in unnorm]
 
-    # Re-normalize exact float sum to 1.0
     drift = 1.0 - sum(q)
     q[chosen_idx] = max(0.0, q[chosen_idx] + drift)
     return q
@@ -158,11 +165,8 @@ def build_endor_rl_datum(
     awr_max_w: float = 5.0,
 ) -> dict[str, Any]:
     """
-    Convert a rollout Transition + advantage into an Endor >= 0.9.0 training datum.
-    Enforces:
-      - packet token estimate <= 256 (0% truncation even on fastino/gliner2.5-decide)
-      - weight >= 0
-      - soft target probabilities >= 0 and summing to 1.0
+    Convert a rollout Transition + advantage into an Endor >= 0.9.0 training datum dict matching
+    endor.Datum(state=..., question=..., target=Target(probs=...), weight=...).
     """
     if tr.packet is None:
         raise ValueError("Transition is missing canonical v2 packet")
@@ -170,7 +174,8 @@ def build_endor_rl_datum(
     if toks > PACKET_V2_MAX_TOKENS:
         raise ValueError(f"Packet exceeded v2 token ceiling: {toks} > {PACKET_V2_MAX_TOKENS}")
 
-    criteria = tr.packet["questions"]["action"]["criteria"]
+    question = tr.packet["questions"]["action"]
+    criteria = question["criteria"]
     keys = list(criteria.keys())
     if len(keys) != tr.num_options or len(tr.probs) != tr.num_options:
         raise ValueError("Option count mismatch between packet criteria and transition probs")
@@ -181,7 +186,6 @@ def build_endor_rl_datum(
         target = {"probs": {k: p for k, p in zip(keys, target_probs)}}
     elif mode == "awr":
         weight = awr_weight(advantage, beta=awr_beta, w_max=awr_max_w)
-        # Keep mild 0.05 KL anchor onto p_old even under AWR
         target_probs = [0.05 * p + (0.95 if i == tr.chosen_idx else 0.0) for i, p in enumerate(tr.probs)]
         s = sum(target_probs)
         target_probs = [p / s for p in target_probs]
@@ -196,14 +200,33 @@ def build_endor_rl_datum(
 
     return {
         "state": tr.packet["state"],
-        "questions": tr.packet["questions"],
-        "target": {"action": target},
+        "question": question,
+        "target": target,
         "weight": weight,
     }
 
 
+def to_sdk_datum(d: dict[str, Any], endor_mod: Any | None) -> Any:
+    """Wrap a datum dict in endor.Datum when talking to the live Endor 0.9.0 SDK."""
+    if endor_mod is None:
+        return d
+    tgt = d["target"]
+    if "probs" in tgt and tgt["probs"] is not None:
+        target_obj = endor_mod.Target(probs=tgt["probs"])
+    else:
+        target_obj = endor_mod.Target(label=str(tgt["label"]))
+    return endor_mod.Datum(
+        state=d["state"],
+        question=d["question"],
+        target=target_obj,
+        weight=float(d.get("weight", 1.0)),
+    )
+
+
 def sample_categorical(probs: list[float], rng: random.Random, temperature: float = 1.0) -> int:
-    if temperature != 1.0 and temperature > 0:
+    if temperature <= 0:
+        return max(range(len(probs)), key=lambda i: probs[i])
+    if temperature != 1.0:
         logits = [math.log(max(1e-8, p)) / temperature for p in probs]
         m = max(logits)
         exps = [math.exp(x - m) for x in logits]
@@ -219,51 +242,194 @@ def sample_categorical(probs: list[float], rng: random.Random, temperature: floa
 
 
 def extract_prediction_probs(pred_row: Any, keys: list[str]) -> list[float]:
-    """Parse probabilities from either Endor SDK Prediction objects or dict responses."""
+    """Parse probabilities from live Endor 0.9.0 dict[str, Answer] OR mock dict responses."""
+    # Live Endor 0.9.0: {"action": ChoiceAnswer(probabilities={...})}
+    if isinstance(pred_row, dict) and "action" in pred_row:
+        act = pred_row["action"]
+        dist = act["probabilities"] if isinstance(act, dict) else getattr(act, "probabilities")
+        probs = [float(dist.get(k, 0.0)) for k in keys]
+        s = sum(probs)
+        return [p / s for p in probs] if s > 0 else [1.0 / len(keys)] * len(keys)
+
+    # Legacy/mock shape: {"answers": {"action": {"probabilities": {...}}}}
     answers = pred_row.get("answers") if isinstance(pred_row, dict) else getattr(pred_row, "answers", None)
     if answers is None:
-        # Fallback: direct probabilities list/dict
         raw = pred_row.get("probabilities") if isinstance(pred_row, dict) else getattr(pred_row, "probabilities", None)
         if isinstance(raw, list) and len(raw) == len(keys):
             return [float(x) for x in raw]
-        raise ValueError("Unrecognized Endor run.predict() response shape")
+        raise ValueError(f"Unrecognized Endor predict() response shape: {type(pred_row)}")
     act = answers["action"] if isinstance(answers, dict) else getattr(answers, "action")
     dist = act["probabilities"] if isinstance(act, dict) else getattr(act, "probabilities")
-    probs = [float(dist[k]) for k in keys]
+    probs = [float(dist.get(k, 0.0)) for k in keys]
     s = sum(probs)
     if s <= 0:
         return [1.0 / len(keys)] * len(keys)
     return [p / s for p in probs]
 
 
+def summarize_rollout_stats(stats: list[dict[str, Any]]) -> dict[str, Any]:
+    n = max(1, len(stats))
+    return {
+        "mean_reward": round(sum(s["meanReward"] for s in stats) / n, 4),
+        "mean_daily_km": round(sum(s["meanDailyKm"] for s in stats) / n, 3),
+        "straightness": round(sum(s.get("pathStraightness", 0.0) for s in stats) / n, 3),
+        "night_nest_share": round(sum(s.get("nightNestShare", 0.0) for s in stats) / n, 3),
+        "energy_deficit": round(sum(s["meanEnergyDeficit"] for s in stats) / n, 3),
+        "water_deficit": round(sum(s["meanWaterDeficit"] for s in stats) / n, 3),
+        "day_forage": round(sum(s.get("daytimeShares", {}).get("forage", 0.0) for s in stats) / n, 3),
+        "day_travel": round(sum(s.get("daytimeShares", {}).get("travel", 0.0) for s in stats) / n, 3),
+        "day_groom": round(sum(s.get("daytimeShares", {}).get("groom", 0.0) for s in stats) / n, 3),
+        "day_rest": round(sum(s.get("daytimeShares", {}).get("restInclGroom", 0.0) for s in stats) / n, 3),
+        "tier1_score": round(sum(s.get("tier1Score", 0.0) for s in stats) / n, 4),
+        "deaths": int(sum(s["deaths"] for s in stats)),
+        "decisions": int(sum(s["decisions"] for s in stats)),
+        "fallbacks": int(sum(s["fallbacks"] for s in stats)),
+    }
+
+
+def _get_balance(client: Any) -> float:
+    if hasattr(client, "balance"):
+        try:
+            return float(client.balance())
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def run_endor_bc(
+    *,
+    model_name: str,
+    dataset_path: Path,
+    base_model: str = "mapika/decider-2b",
+    rank: int = 16,
+    epochs: int = 2,
+    batch_size: int = 128,
+    lr: float = 2e-4,
+    max_usd: float = 3.0,
+    seed: int = 42,
+    out_dir: Path | None = None,
+    client: Any | None = None,
+    steps_cls: Any | None = None,
+) -> dict[str, Any]:
+    """Arm 1: Supervised Rules Behavior Cloning on compact <= 256-token neutral v2 packets."""
+    endor_mod = None
+    if client is None:
+        import endor  # type: ignore[import-not-found]
+        endor_mod = endor
+        client = endor.EndorClient()
+        steps_cls = endor.Steps
+
+    bal_start = _get_balance(client)
+    guard = SpendGuard(max_usd=max_usd)
+    guard.start_session()
+    rng = random.Random(seed)
+
+    raw_rows = [json.loads(line) for line in dataset_path.read_text().splitlines() if line.strip()]
+    datums: list[dict[str, Any]] = []
+    for r in raw_rows:
+        pkt = r.get("packet", r)
+        label = r["labels"]["action"] if "labels" in r else r["label"]
+        assert estimate_packet_tokens(pkt) <= PACKET_V2_MAX_TOKENS
+        datums.append({
+            "state": pkt["state"],
+            "question": pkt["questions"]["action"],
+            "target": {"label": str(label)},
+            "weight": 1.0,
+        })
+
+    history: list[dict[str, Any]] = []
+    total_steps = epochs * math.ceil(len(datums) / batch_size)
+    with client.custom_models.create(model_name, base_model=base_model, rank=rank, total_steps=total_steps) as run:
+        for ep in range(epochs):
+            rng.shuffle(datums)
+            steps = steps_cls() if steps_cls is not None else None
+            losses: list[float] = []
+            accs: list[float] = []
+            for start in range(0, len(datums), min(batch_size, ENDOR_MAX_BATCH)):
+                mb_raw = datums[start : start + min(batch_size, ENDOR_MAX_BATCH)]
+                mb = [to_sdk_datum(d, endor_mod) for d in mb_raw]
+                guard.check_before_call(est_gpu_sec=max(0.5, len(mb) * 0.015))
+                t0 = time.monotonic()
+                fb = run.forward_backward(mb, loss_fn="cross_entropy")
+                opt = run.optim_step(learning_rate=lr)
+                if steps is not None:
+                    for out_fb, _st in steps.add(fb, opt):
+                        losses.append(float(out_fb.loss))
+                        if getattr(out_fb, "accuracy", None) is not None:
+                            accs.append(float(out_fb.accuracy))
+                        guard.record_gpu_seconds(getattr(out_fb, "gpu_seconds", time.monotonic() - t0))
+                else:
+                    out_fb = fb.result()
+                    opt.result()
+                    losses.append(float(out_fb.loss))
+                    guard.record_gpu_seconds(getattr(out_fb, "gpu_seconds", time.monotonic() - t0))
+            if steps is not None:
+                for out_fb, _st in steps.wait():
+                    losses.append(float(out_fb.loss))
+                    if getattr(out_fb, "accuracy", None) is not None:
+                        accs.append(float(out_fb.accuracy))
+            rec = {
+                "epoch": ep,
+                "datums": len(datums),
+                "loss": round(sum(losses) / max(1, len(losses)), 4),
+                "accuracy": round(sum(accs) / max(1, len(accs)), 4) if accs else None,
+                "spent_usd_est": round(guard.spent_usd, 4),
+            }
+            history.append(rec)
+            print(json.dumps(rec), flush=True)
+        guard.check_before_call(est_gpu_sec=5.0)
+        saved_model = str(run.save_checkpoint().result())
+
+    bal_end = _get_balance(client)
+    summary = {
+        "model": saved_model or model_name,
+        "base_model": base_model,
+        "mode": "bc",
+        "spent_usd_est": round(guard.spent_usd, 4),
+        "actual_usd_spent": round(max(0.0, bal_start - bal_end), 4) if bal_start > 0 else None,
+        "history": history,
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
 def run_endor_rl(
     *,
     model_name: str,
     base_model: str = "mapika/decider-2b",
+    from_model: str | None = None,
     rank: int = 16,
     mode: str = "mpo",
-    worlds: int = 16,
-    burn_in_days: float = 0.5,
-    horizon_days: float = 2.0,
-    iterations: int = 5,
-    batch_size: int = 64,
+    worlds: int = 4,
+    burn_in_days: float = 0.25,
+    horizon_days: float = 1.0,
+    iterations: int = 10,
+    max_train_datums: int = 2048,
+    batch_size: int = 256,
     lr: float = 1e-4,
-    eta: float = 0.6,
+    eta: float = 0.7,
     temperature: float = 1.0,
+    fitted_shaping_weight: float = 0.0,
     max_usd: float = 5.0,
     seed: int = 42,
     seed_base: int = 2001,
     promote: bool = False,
     replace_model: str | None = None,
+    out_dir: Path | None = None,
     client: Any | None = None,
     steps_cls: Any | None = None,
 ) -> dict[str, Any]:
     """Execute closed-loop MPO/AWR RL inside a single open Endor >= 0.9.0 custom_models run."""
+    endor_mod = None
     if client is None:
         import endor  # type: ignore[import-not-found]
+        endor_mod = endor
         client = endor.EndorClient()
         steps_cls = endor.Steps
 
+    bal_start = _get_balance(client)
     guard = SpendGuard(max_usd=max_usd)
     guard.start_session()
     rng = random.Random(seed)
@@ -273,6 +439,7 @@ def run_endor_rl(
         "burnInDays": burn_in_days,
         "horizonDays": horizon_days,
         "maxBatchSize": min(ENDOR_MAX_BATCH, 512),
+        "batchWindowTicks": 32,
         "includeTensor": False,
         "includePacket": True,
         "phaseMenu": False,
@@ -280,8 +447,17 @@ def run_endor_rl(
 
     history: list[dict[str, Any]] = []
     saved_model: str | None = None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        hist_path = out_dir / "history.jsonl"
+    else:
+        hist_path = None
 
-    with VecEnvBridge(env_cfg) as bridge, client.custom_models.create(model_name, base_model=base_model, rank=rank) as run:
+    if from_model:
+        create_kwargs: dict[str, Any] = {"from_model": from_model}
+    else:
+        create_kwargs = {"base_model": base_model, "rank": rank}
+    with VecEnvBridge(env_cfg) as bridge, client.custom_models.create(model_name, **create_kwargs) as run:
         def policy_fn(batch: list[dict[str, Any]]) -> list[tuple[int, list[float]]]:
             out: list[tuple[int, list[float]]] = []
             for start in range(0, len(batch), ENDOR_MAX_BATCH):
@@ -301,22 +477,46 @@ def run_endor_rl(
 
         for it in range(iterations):
             iter_seeds = [seed_base + it * 97 + i * 7 for i in range(worlds)]
-            rollout = collect_rollout(bridge, policy_fn, seeds=iter_seeds, reset_first=(it > 0))
-            advs = compute_bout_advantages(rollout.transitions)
+            try:
+                rollout = collect_rollout(bridge, policy_fn, seeds=iter_seeds, reset_first=(it > 0))
+            except BudgetExceededError:
+                break
 
-            datums = [
-                build_endor_rl_datum(tr, adv, mode=mode, eta=eta)
-                for tr, adv in zip(rollout.transitions, advs)
-            ]
+            # Optional Arm 3 episode-level shaping strictly on fast fitted dev Tier-1 score (never held-out!)
+            world_bonuses: dict[int, float] | None = None
+            if fitted_shaping_weight > 0.0:
+                world_bonuses = {
+                    int(s["worldIdx"]): fitted_shaping_weight * float(s.get("tier1Score", 0.0))
+                    for s in rollout.stats
+                }
+
+            advs = compute_bout_advantages(rollout.transitions, world_bonuses=world_bonuses)
+            paired = list(zip(rollout.transitions, advs))
+            if max_train_datums > 0 and len(paired) > max_train_datums:
+                # Keep top-half by |advantage| (highest credit-assignment signal) + random half for coverage
+                half = max_train_datums // 2
+                by_mag = sorted(range(len(paired)), key=lambda idx: abs(paired[idx][1]), reverse=True)
+                chosen = set(by_mag[:half])
+                rest = [idx for idx in range(len(paired)) if idx not in chosen]
+                chosen.update(rng.sample(rest, min(max_train_datums - len(chosen), len(rest))))
+                paired = [paired[idx] for idx in chosen]
+
+            datums = [build_endor_rl_datum(tr, adv, mode=mode, eta=eta) for tr, adv in paired]
             rng.shuffle(datums)
 
             steps = steps_cls() if steps_cls is not None else None
             losses: list[float] = []
+            stopped_for_budget = False
             for start in range(0, len(datums), min(batch_size, ENDOR_MAX_BATCH)):
-                mb = datums[start : start + min(batch_size, ENDOR_MAX_BATCH)]
-                if not mb:
+                mb_raw = datums[start : start + min(batch_size, ENDOR_MAX_BATCH)]
+                if not mb_raw:
                     continue
-                guard.check_before_call(est_gpu_sec=max(0.5, len(mb) * 0.015))
+                try:
+                    guard.check_before_call(est_gpu_sec=max(0.5, len(mb_raw) * 0.012))
+                except BudgetExceededError:
+                    stopped_for_budget = True
+                    break
+                mb = [to_sdk_datum(d, endor_mod) for d in mb_raw]
                 t0 = time.monotonic()
                 fb = run.forward_backward(mb, loss_fn="cross_entropy")
                 opt = run.optim_step(learning_rate=lr)
@@ -334,61 +534,143 @@ def run_endor_rl(
                 for out_fb, _step in steps.wait():
                     losses.append(float(out_fb.loss))
 
-            mean_km = sum(s["meanDailyKm"] for s in rollout.stats) / max(1, len(rollout.stats))
-            mean_str = sum(s.get("pathStraightness", 0.0) for s in rollout.stats) / max(1, len(rollout.stats))
-            mean_night = sum(s.get("nightNestShare", 0.0) for s in rollout.stats) / max(1, len(rollout.stats))
-            mean_sdev = sum(s.get("tier1Score", 0.0) for s in rollout.stats) / max(1, len(rollout.stats))
-            mean_rew = sum(s["meanReward"] for s in rollout.stats) / max(1, len(rollout.stats))
-            deaths = sum(s["deaths"] for s in rollout.stats)
             rec = {
                 "iter": it,
-                "transitions": len(datums),
-                "mean_reward": round(mean_rew, 4),
-                "mean_daily_km": round(mean_km, 3),
-                "straightness": round(mean_str, 3),
-                "night_nest_share": round(mean_night, 3),
-                "tier1_score": round(mean_sdev, 4),
-                "deaths": deaths,
+                "transitions": len(rollout.transitions),
+                "trained_datums": len(datums),
+                **summarize_rollout_stats(rollout.stats),
                 "loss": round(sum(losses) / max(1, len(losses)), 4),
                 "spent_usd_est": round(guard.spent_usd, 4),
             }
             history.append(rec)
+            print(json.dumps(rec), flush=True)
+            if hist_path is not None:
+                with hist_path.open("a") as fh:
+                    fh.write(json.dumps(rec) + "\n")
             if hasattr(run, "log"):
                 run.log({f"chimp/{k}": v for k, v in rec.items() if isinstance(v, (int, float))})
+            if stopped_for_budget:
+                break
 
-        guard.check_before_call(est_gpu_sec=5.0)
         saved_model = str(run.save_checkpoint().result())
 
     if promote and saved_model:
         kwargs = {"replace": replace_model} if replace_model else {}
         client.custom_models.promote(saved_model, **kwargs)
 
-    return {
+    bal_end = _get_balance(client)
+    summary = {
         "model": saved_model or model_name,
         "base_model": base_model,
         "mode": mode,
+        "fitted_shaping_weight": fitted_shaping_weight,
         "spent_usd_est": round(guard.spent_usd, 4),
+        "actual_usd_spent": round(max(0.0, bal_start - bal_end), 4) if bal_start > 0 else None,
         "history": history,
+    }
+    if out_dir is not None:
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+def _predict_with_retry(client: Any, model: str, rows: list[dict[str, Any]], retries: int = 4) -> list[Any]:
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            return client.predict(model, rows, progress=False)
+        except Exception as err:
+            last_err = err
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(2.0 * (2 ** attempt))
+    assert last_err is not None
+    raise last_err
+
+
+def eval_endor_closed_loop(
+    *,
+    model: str,
+    seeds: list[int],
+    burn_in_days: float = 0.5,
+    horizon_days: float = 2.0,
+    temperature: float = 0.0,
+    seed: int = 42,
+    param_overrides: dict[str, float] | None = None,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Evaluate any base or saved Endor model in closed-loop VecEnvBridge via client.predict()."""
+    if client is None:
+        import endor  # type: ignore[import-not-found]
+        client = endor.EndorClient()
+
+    bal_start = _get_balance(client)
+    rng = random.Random(seed)
+    env_cfg: dict[str, Any] = {
+        "seeds": seeds,
+        "burnInDays": burn_in_days,
+        "horizonDays": horizon_days,
+        "maxBatchSize": min(ENDOR_MAX_BATCH, 512),
+        "batchWindowTicks": 40,
+        "includeTensor": False,
+        "includePacket": True,
+        "phaseMenu": False,
+    }
+    if param_overrides:
+        env_cfg["paramOverrides"] = param_overrides
+
+    with VecEnvBridge(env_cfg) as bridge:
+        def policy_fn(batch: list[dict[str, Any]]) -> list[tuple[int, list[float]]]:
+            out: list[tuple[int, list[float]]] = []
+            for start in range(0, len(batch), ENDOR_MAX_BATCH):
+                chunk = batch[start : start + ENDOR_MAX_BATCH]
+                rows = [{"state": it["packet"]["state"], "questions": it["packet"]["questions"]} for it in chunk]
+                pred_list = _predict_with_retry(client, model, rows)
+                for it, pr in zip(chunk, pred_list):
+                    keys = list(it["packet"]["questions"]["action"]["criteria"].keys())
+                    probs = extract_prediction_probs(pr, keys)
+                    pick = sample_categorical(probs, rng, temperature=temperature)
+                    out.append((pick, probs))
+            return out
+
+        rollout = collect_rollout(bridge, policy_fn)
+
+    bal_end = _get_balance(client)
+    return {
+        "model": model,
+        "seeds": seeds,
+        "horizon_days": horizon_days,
+        "temperature": temperature,
+        "actual_usd_spent": round(max(0.0, bal_start - bal_end), 4) if bal_start > 0 else None,
+        "aggregate": summarize_rollout_stats(rollout.stats),
+        "per_world": rollout.stats,
     }
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="ChimpBench v2 closed-loop MPO/AWR RL on Endor >= 0.9.0")
-    p.add_argument("--name", type=str, required=True, help="Unique custom model name on Endor")
+    p = argparse.ArgumentParser(description="ChimpBench v2 closed-loop MPO/AWR/BC trainer & evaluator on Endor >= 0.9.0")
+    p.add_argument("--name", type=str, required=True, help="Unique custom model name on Endor (or model ID for --eval-only)")
     p.add_argument("--base-model", type=str, default="mapika/decider-2b")
+    p.add_argument("--from-model", type=str, default=None, help="Optional saved custom model checkpoint to continue training from")
     p.add_argument("--rank", type=int, default=16)
-    p.add_argument("--mode", choices=["mpo", "awr"], default="mpo")
-    p.add_argument("--worlds", type=int, default=16)
-    p.add_argument("--burn-in-days", type=float, default=0.5)
-    p.add_argument("--horizon-days", type=float, default=2.0)
-    p.add_argument("--iterations", type=int, default=5)
-    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--mode", choices=["mpo", "awr", "bc", "eval"], default="mpo")
+    p.add_argument("--dataset", type=Path, default=None, help="JSONL dataset path (required for --mode bc)")
+    p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--worlds", type=int, default=4)
+    p.add_argument("--seeds", type=str, default="48,7,13,29", help="Comma-separated seeds for --mode eval")
+    p.add_argument("--burn-in-days", type=float, default=0.25)
+    p.add_argument("--horizon-days", type=float, default=1.0)
+    p.add_argument("--iterations", type=int, default=10)
+    p.add_argument("--max-train-datums", type=int, default=2048)
+    p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--eta", type=float, default=0.6)
+    p.add_argument("--eta", type=float, default=0.7)
     p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--fitted-shaping-weight", type=float, default=0.0, help="Arm 3 only: episode shaping weight on fast fitted dev Tier-1 score")
     p.add_argument("--max-usd", type=float, default=5.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--seed-base", type=int, default=2001)
+    p.add_argument("--out-dir", type=Path, default=None)
+    p.add_argument("--eval-filename", type=str, default="eval.json")
     p.add_argument("--promote", action="store_true")
     p.add_argument("--replace", type=str, default=None)
     return p.parse_args()
@@ -396,23 +678,56 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     a = parse_args()
-    summary = run_endor_rl(
-        model_name=a.name,
-        base_model=a.base_model,
-        rank=a.rank,
-        mode=a.mode,
-        worlds=a.worlds,
-        burn_in_days=a.burn_in_days,
-        horizon_days=a.horizon_days,
-        iterations=a.iterations,
-        batch_size=a.batch_size,
-        lr=a.lr,
-        eta=a.eta,
-        temperature=a.temperature,
-        max_usd=a.max_usd,
-        seed=a.seed,
-        seed_base=a.seed_base,
-        promote=a.promote,
-        replace_model=a.replace,
-    )
+    if a.mode == "eval":
+        seeds = [int(x.strip()) for x in a.seeds.split(",") if x.strip()]
+        summary = eval_endor_closed_loop(
+            model=a.name,
+            seeds=seeds,
+            burn_in_days=a.burn_in_days,
+            horizon_days=a.horizon_days,
+            temperature=a.temperature,
+            seed=a.seed,
+        )
+        if a.out_dir is not None:
+            a.out_dir.mkdir(parents=True, exist_ok=True)
+            (a.out_dir / a.eval_filename).write_text(json.dumps(summary, indent=2) + "\n")
+    elif a.mode == "bc":
+        if a.dataset is None:
+            raise SystemExit("--dataset is required for --mode bc")
+        summary = run_endor_bc(
+            model_name=a.name,
+            dataset_path=a.dataset,
+            base_model=a.base_model,
+            rank=a.rank,
+            epochs=a.epochs,
+            batch_size=a.batch_size,
+            lr=a.lr,
+            max_usd=a.max_usd,
+            seed=a.seed,
+            out_dir=a.out_dir,
+        )
+    else:
+        summary = run_endor_rl(
+            model_name=a.name,
+            base_model=a.base_model,
+            from_model=a.from_model,
+            rank=a.rank,
+            mode=a.mode,
+            worlds=a.worlds,
+            burn_in_days=a.burn_in_days,
+            horizon_days=a.horizon_days,
+            iterations=a.iterations,
+            max_train_datums=a.max_train_datums,
+            batch_size=a.batch_size,
+            lr=a.lr,
+            eta=a.eta,
+            temperature=a.temperature,
+            fitted_shaping_weight=a.fitted_shaping_weight,
+            max_usd=a.max_usd,
+            seed=a.seed,
+            seed_base=a.seed_base,
+            promote=a.promote,
+            replace_model=a.replace,
+            out_dir=a.out_dir,
+        )
     print(json.dumps(summary, indent=2))
