@@ -1,11 +1,14 @@
 import type { Chimp, World } from '../types';
 import { ledgerOf, massOf } from '../sim/energy';
+import { daylightAt } from '../sim/environment';
+import { dominates } from '../sim/hierarchy';
 import { paramsOf } from '../sim/params';
-import { ix } from '../sim/state';
+import { index, ix } from '../sim/state';
 
 // Physiological homeostatic drive-reduction reward (Keramati & Gutkin 2014).
 // Reads strictly conserved internal states: energy reserves/gut, water deficit, sleep pressure, thermal load,
-// injury, stress, social need, and affiliation. Contains ZERO held-out wild targets.
+// injury, stress, social need (loneliness), affiliation, solitary vigilance, subordination tension, and
+// male competitive arousal. Contains ZERO held-out wild targets.
 
 export interface HomeostaticSnapshot {
   drive: number;
@@ -15,6 +18,8 @@ export interface HomeostaticSnapshot {
   thermalDebt: number;
   injury: number;
   stressTerm: number;
+  vigilanceDebt: number;
+  dominanceTerm: number;
   alive: boolean;
   timeH: number;
   x: number;
@@ -30,6 +35,9 @@ export interface RewardWeights {
   stress: number;
   social: number;
   affiliation: number;
+  vigilance: number;
+  subTension: number;
+  arousal: number;
   alivePerHour: number;
   deathPenalty: number;
 }
@@ -43,6 +51,9 @@ export const DEFAULT_HOMEOSTATIC_WEIGHTS: RewardWeights = {
   stress: 0.8,
   social: 1.4,
   affiliation: 0.9,
+  vigilance: 0.55,
+  subTension: 0.45,
+  arousal: 0.35,
   alivePerHour: 0.02,
   deathPenalty: 5.0,
 };
@@ -90,13 +101,47 @@ export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = D
   const affil = clamp(x.affil ?? 0, 0, 1);
   const stressTerm = w.stress * stress + w.social * socialExcess - w.affiliation * affil;
 
+  // v5 Biological Signal 1: Solitary vigilance load during waking daylight (Hamilton's selfish herd / primate safety).
+  // Alone (visibleOwn = 0) carries full vigilance load (1.0); joining companions buffers it smoothly (exp(-n / 2.5)).
+  const isDay = daylightAt(world, world.time) >= 0.1;
+  const sleeping = c.action === 'nest' && (x.phase >= 2 || x.v !== 0);
+  const vigilanceDebt = isDay && !sleeping ? Math.exp(-Math.max(0, x.visibleOwn) / 2.5) : 0;
+
+  // v5 Biological Signal 2a: Unacknowledged-dominant subordination tension (relieved immediately by pant-grunt).
+  let subTension = 0;
+  if (isDay && !sleeping && x.seen.length > 0) {
+    const byId = index(world).byId;
+    const troop = index(world).troopById.get(c.troopId);
+    for (let i = 0; i < x.seen.length; i++) {
+      const o = byId.get(x.seen[i]);
+      if (!o || !o.alive || o.troopId !== c.troopId || o.sex !== 'male' || o.age < 12) continue;
+      if (!dominates(o, c)) continue;
+      const d = Math.hypot(o.position[0] - c.position[0], o.position[2] - c.position[2]);
+      if (d > 25) continue;
+      const greetedRecently = x.greet[o.id] !== undefined && (world.time - x.greet[o.id]) < P.pantGruntRepeatH;
+      if (greetedRecently) continue;
+      const urgent = troop?.alphaId === o.id || o.action === 'display' || o.action === 'charge';
+      subTension = Math.max(subTension, urgent ? 1.0 : 0.5);
+    }
+  }
+
+  // v5 Biological Signal 2b: Adult male competitive arousal tension (relieved by asserting status via display / winning contest;
+  // losing to a superior still hurts far more via injury + stress, teaching strong males to assert and weak males to greet).
+  const isRankedMale = c.sex === 'male' && c.age >= 10;
+  const rawArousal = isRankedMale && isDay && !sleeping ? clamp(x.arousal ?? 0, 0, 1) : 0;
+  const recentDisplayOrWin = (world.time - x.lastAgg) < 2.0 || (c.lastConflict?.won === true && (world.time - c.lastConflict.time) < 2.0);
+  const arousalTension = rawArousal > 0.15 ? rawArousal * (recentDisplayOrWin ? 0.2 : 1.0) : 0;
+  const dominanceTerm = w.subTension * subTension + w.arousal * arousalTension;
+
   const drive =
     w.energy * energyDeficit
     + w.water * waterDeficit
     + w.sleep * sleepDebt
     + w.thermal * thermalDebt
     + w.injury * injury
-    + stressTerm;
+    + stressTerm
+    + w.vigilance * vigilanceDebt
+    + dominanceTerm;
 
   return {
     drive,
@@ -106,6 +151,8 @@ export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = D
     thermalDebt,
     injury,
     stressTerm,
+    vigilanceDebt,
+    dominanceTerm,
     alive: c.alive,
     timeH: world.time,
     x: c.position[0],

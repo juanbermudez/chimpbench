@@ -3,8 +3,10 @@ import type { Action, Candidate, Chimp, World } from '../types';
 import type { KernelRequest } from '../kernel/types';
 import { buildPacketV2, type EndorDecisionPacket } from '../kernel/packet-v2';
 import { createWorld, tickWorld } from '../simulation';
+import { rulesChoice } from '../sim/candidates';
 import { applyDecision, resolveByRules } from '../sim/decide';
 import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
+import { optionKind, same } from '../sim/menu';
 import { TICK_HOURS } from '../sim/state';
 import { computeHomeostaticReward, DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, type HomeostaticSnapshot, type RewardWeights } from './reward';
 import { observeTensor, type TensorObservation } from './tensor';
@@ -38,6 +40,8 @@ export interface VecEnvConfig {
   phaseMenu?: boolean;
   /** ChimpBench v3 single-stage flat concrete menu (eliminates blind Stage-1 + Stage-2 round-trips). */
   flatMenu?: boolean;
+  /** Opt-in DAgger imitation ceiling only: attach rulesChoice index to pending items (default false; NEVER used in RL). */
+  includeRulesAction?: boolean;
   /** Optional custom homeostatic reward weights. */
   rewardWeights?: RewardWeights;
   /** Optional extra parameter overrides merged onto M6-W50. */
@@ -53,6 +57,7 @@ export interface PendingDecisionItem {
   isDay: boolean;
   numOptions: number;
   prevReward: number;
+  rulesAction?: number;
   tensor?: TensorObservation;
   packet?: EndorDecisionPacket;
 }
@@ -165,6 +170,7 @@ export class VectorizedChimpEnv {
       includePacket: config.includePacket ?? false,
       phaseMenu: config.phaseMenu ?? false,
       flatMenu: config.flatMenu ?? false,
+      includeRulesAction: config.includeRulesAction ?? false,
       rewardWeights: config.rewardWeights ?? DEFAULT_HOMEOSTATIC_WEIGHTS,
       paramOverrides: config.paramOverrides ?? {},
     };
@@ -325,6 +331,15 @@ export class VectorizedChimpEnv {
       numOptions: req.options.length,
       prevReward,
     };
+    if (this.cfg.includeRulesAction) {
+      const rc = rulesChoice(slot.world, c);
+      let rIdx = rc ? req.options.findIndex(o => same(o, rc)) : -1;
+      if (rIdx < 0 && rc) {
+        const rk = optionKind(rc);
+        rIdx = req.options.findIndex(o => optionKind(o) === rk);
+      }
+      if (rIdx >= 0) item.rulesAction = rIdx;
+    }
     if (this.cfg.includeTensor) item.tensor = observeTensor(req.context);
     if (this.cfg.includePacket) item.packet = buildPacketV2(req.context);
     return item;

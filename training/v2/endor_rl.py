@@ -229,8 +229,16 @@ def build_endor_rl_datum(
         s = sum(target_probs)
         target_probs = [p / s for p in target_probs]
         target = {"probs": {k: p for k, p in zip(keys, target_probs)}}
+    elif mode == "dagger":
+        if tr.rules_action is None or not (0 <= tr.rules_action < tr.num_options):
+            raise ValueError("DAgger mode requires a valid rules_action index on the transition")
+        eps = 0.02
+        k = tr.num_options
+        target_probs = [eps / k + ((1.0 - eps) if i == tr.rules_action else 0.0) for i in range(k)]
+        weight = 1.0
+        target = {"probs": {key: p for key, p in zip(keys, target_probs)}}
     else:
-        raise ValueError(f"Unsupported RL mode: {mode} (use 'mpo' or 'awr')")
+        raise ValueError(f"Unsupported RL mode: {mode} (use 'mpo', 'awr', or 'dagger')")
 
     assert weight >= 0.0, "Endor requires datum weight >= 0"
     probs_vals = list(target["probs"].values())
@@ -487,6 +495,7 @@ def run_endor_rl(
         "includePacket": True,
         "phaseMenu": False,
         "flatMenu": flat_menu,
+        "includeRulesAction": mode == "dagger",
     }
 
     history: list[dict[str, Any]] = []
@@ -540,6 +549,8 @@ def run_endor_rl(
                 phase_center=phase_center,
             )
             paired = list(zip(rollout.transitions, advs))
+            if mode == "dagger":
+                paired = [(tr, adv) for tr, adv in paired if tr.rules_action is not None]
             if max_train_datums > 0 and len(paired) > max_train_datums:
                 # ChimpBench v3: uniform sampling (removed by_mag filter which discarded gentle social/grooming deltas)
                 paired = rng.sample(paired, max_train_datums)
@@ -728,7 +739,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--base-model", type=str, default="mapika/decider-2b")
     p.add_argument("--from-model", type=str, default=None, help="Optional saved custom model checkpoint to continue training from")
     p.add_argument("--rank", type=int, default=16)
-    p.add_argument("--mode", choices=["mpo", "awr", "bc", "eval"], default="mpo")
+    p.add_argument("--mode", choices=["mpo", "awr", "bc", "dagger", "eval"], default="mpo")
     p.add_argument("--dataset", type=Path, default=None, help="JSONL dataset path (required for --mode bc)")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--worlds", type=int, default=4)

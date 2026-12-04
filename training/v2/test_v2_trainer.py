@@ -248,6 +248,28 @@ class TestEndorV2Trainer(unittest.TestCase):
         self.assertEqual(len(res["history"]), 1)
         self.assertEqual(res["history"][0]["deaths"], 0)
 
+    def test_v7_dagger_mode_end_to_end_closed_loop(self) -> None:
+        mock = _MockEndorClient()
+        res = endor_rl.run_endor_rl(
+            model_name="chimp-v7-dagger-test",
+            base_model="mapika/decider-2b",
+            rank=16,
+            mode="dagger",
+            worlds=2,
+            burn_in_days=0.02,
+            horizon_days=0.05,
+            iterations=1,
+            batch_size=32,
+            flat_menu=True,
+            max_usd=1.0,
+            client=mock,
+            steps_cls=_FakeSteps,
+        )
+        self.assertEqual(res["mode"], "dagger")
+        self.assertEqual(len(res["history"]), 1)
+        self.assertGreater(res["history"][0]["trained_datums"], 0)
+        self.assertEqual(res["history"][0]["deaths"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

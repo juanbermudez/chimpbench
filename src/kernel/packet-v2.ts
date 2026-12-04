@@ -53,7 +53,8 @@ function compactBody(ctx: DecisionContext): string {
   parts.push(`lonely ${pct(1 - f.social)}`);
   if ((b?.stress ?? f.stress) >= 0.2) parts.push(`str ${pct(b?.stress ?? f.stress)}`);
   if (b?.affiliation !== undefined && b.affiliation >= 0.2) parts.push(`aff ${pct(b.affiliation)}`);
-  if (b?.acute !== undefined && b.acute >= 0.2) parts.push(`arous ${pct(b.acute)}`);
+  const arous = Math.max(b?.acute ?? 0, b?.arousal ?? 0);
+  if (arous >= 0.2) parts.push(`arous ${pct(arous)}`);
   if (f.injury >= 0.15) parts.push(`inj ${pct(f.injury)}`);
   return parts.join(', ');
 }
@@ -66,7 +67,7 @@ function compactNow(ctx: DecisionContext): string {
     `${e.phase} ${hhmm}`,
     e.weather === 'storm' ? 'storm' : e.weather === 'rain' ? (e.rain >= 0.6 ? 'heavy rain' : 'rain') : e.weather,
     `${Math.round(e.temperature)}C`,
-    `party ${e.partySize}(${e.partyAdultMales}M)`,
+    e.partySize <= 1 ? 'alone' : `party ${e.partySize}(${e.partyAdultMales}M)`,
   ];
   if (e.fruitNearby > 0) parts.push(e.fruitNearby >= 4 ? 'fruit high' : 'fruit near');
   if (e.nearTerritoryEdge) parts.push('border');

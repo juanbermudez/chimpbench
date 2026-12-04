@@ -24,6 +24,7 @@ class Transition:
     probs: list[float]
     reward: float = 0.0
     is_day: bool = True
+    rules_action: int | None = None
     obs: list[float] | None = None
     options: list[list[float]] | None = None
     packet: dict[str, Any] | None = None
@@ -170,6 +171,7 @@ def collect_rollout(
                 chosen_idx=int(chosen_idx),
                 probs=[float(p) for p in probs],
                 is_day=bool(item.get("isDay", True)),
+                rules_action=int(item["rulesAction"]) if item.get("rulesAction") is not None else None,
                 obs=ten["obs"] if ten else None,
                 options=ten["options"] if ten else None,
                 packet=item.get("packet"),

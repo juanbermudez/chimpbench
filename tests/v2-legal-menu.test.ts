@@ -175,3 +175,49 @@ test('v4 biological signal polarity: grooming/social fulfillment gives positive 
   assert.ok(!body.includes('soc '), `packet body should not use ambiguous "soc " label: "${body}"`);
   assert.ok(estimateTokensV2(pkt) <= PACKET_V2_MAX_TOKENS, 'v4 packet stays <= 256 tokens');
 });
+
+test('v5 biological signals: party vigilance, subordination greeting, and male arousal relief have positive reward polarity', () => {
+  const world = makeV2World(48);
+  // Advance to bright midday (~10:00) so daylight >= 0.1
+  for (let t = 0; t < 1800; t++) tickWorld(world);
+  const troopId = world.troops[0].id;
+  const males = world.chimps.filter(ch => ch.alive && ch.troopId === troopId && ch.sex === 'male' && ch.age >= 12).sort((a, b) => b.elo - a.elo);
+  assert.ok(males.length >= 2, 'expected >= 2 adult males');
+  const dom = males[0];
+  const sub = males[males.length - 1];
+  sub.action = 'rest';
+  dom.action = 'display';
+  dom.position[0] = sub.position[0] + 5;
+  dom.position[2] = sub.position[2];
+
+  // 1. Solitary vigilance: joining 3 companions from being alone lowers drive -> positive reward
+  ix(sub).seen = [];
+  ix(sub).visibleOwn = 0;
+  const aloneSnap = snapshotHomeostasis(world, sub);
+  ix(sub).visibleOwn = 3;
+  const partySnap = snapshotHomeostasis(world, sub);
+  assert.ok(partySnap.vigilanceDebt < aloneSnap.vigilanceDebt, 'companions must lower solitary vigilance debt');
+  assert.ok(computeHomeostaticReward(aloneSnap, partySnap) > 0.25, 'joining a party must yield positive homeostatic relief');
+
+  // 2. Subordination tension: greeting an unacknowledged nearby dominant lowers drive -> positive reward
+  ix(sub).seen = [dom.id];
+  delete ix(sub).greet[dom.id];
+  const unGreeted = snapshotHomeostasis(world, sub);
+  ix(sub).greet[dom.id] = world.time;
+  const greeted = snapshotHomeostasis(world, sub);
+  assert.ok(greeted.dominanceTerm < unGreeted.dominanceTerm, 'pant-grunting a dominant must relieve subordination tension');
+  assert.ok(computeHomeostaticReward(unGreeted, greeted) > 0.2, 'greeting a nearby dominant must yield positive reward');
+
+  // 3. Competitive arousal: asserting dominance (display/win) relieves high male arousal tension
+  dom.action = 'rest';
+  ix(dom).visibleOwn = 2;
+  ix(dom).seen = [];
+  ix(dom).arousal = 0.7;
+  ix(dom).lastAgg = -1e9;
+  dom.lastConflict = null;
+  const arousedBefore = snapshotHomeostasis(world, dom);
+  ix(dom).lastAgg = world.time;
+  const assertedAfter = snapshotHomeostasis(world, dom);
+  assert.ok(assertedAfter.dominanceTerm < arousedBefore.dominanceTerm, 'asserting dominance must relieve male competitive arousal');
+  assert.ok(computeHomeostaticReward(arousedBefore, assertedAfter) > 0.1, 'status assertion under high arousal must yield positive reward');
+});

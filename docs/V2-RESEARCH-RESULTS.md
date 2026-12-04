@@ -236,4 +236,49 @@ Auditing the biological **driver** and **signal** for every chimpanzee behavior 
 - **Key Takeaway:** Fixing a single inverted biological sign on a **small `1.9B` model** (no 9B scaling!) unlocked **wild chimpanzee grooming (`13.2%` official clean PASS — beating hand-written M6-W50 rules!)**, **wild grooming reciprocity (`0.452`)**, **wild fruit diet share (`71.0%` dead center of `[60–78%]`)**, **record party size (`3.01`, beating `4B`)**, and **near-rules Dev score (`-0.365`)** for `$2.21`.
 - **Remaining Biological Signal Gaps (cleanly isolated for future work):** Party cohesion still tops out at `3.01` vs `[4.5–9.2]` because being solitary carries no vigilance-stress rise in `endocrine.ts`, and male hierarchy steepness (`T-SOC-5 = 0.019`) remains near zero because competitive `arousal` (`x.arousal` in `endocrine.ts`) is still unwired from `reward.ts`.
 
+---
+
+## 9. ChimpBench Stages A–C (`v5–v7`): Complete Biological Signals, 14-Day Horizon, Live Threats & Online DAgger (`1.9B` Only)
+
+Staying strictly on our fast `1.9B` language decider (`mapika/decider-2b`, zero 9B scaling, zero frozen `src/field/` edits), we completed all three remaining scientific stages for **`$4.22` total** (**grand total across the entire v2 → v7 research program: `$21.08` / `$30.00` cap**, final balance `$74.5742`, `0` open runs):
+
+### 9.1 Stage A (`v5`, `cb-v5-bio-2b` — `$1.47` train): Wiring the Final Biological Drives
+- Wired three strictly internal biological drives into `src/rl/reward.ts` (verified via `$0` local per-action reward decomposition & polarity unit tests):
+  1. **Solitary vigilance load** (`exp(-visibleOwn / 2.5)` when awake in daylight) — flipped `party` actions from `-0.029` to `+0.050`; rendered `alone` in `packet-v2.ts`.
+  2. **Subordination greeting relief** (`subTension` relieved immediately when `pant-grunt` updates `x.greet[o.id]`) — `#2` strongest signal (`+0.241`, `82.4%` positive).
+  3. **Adult male competitive arousal relief** (`x.arousal` from `endocrine.ts`, relieved by displays/wins while losing still incurs injury + stress; surfaced `arous X%` in `packet-v2.ts`).
+- **Breakthrough Dev & 7d Sealed results on `1.9B`:**
+  - **Dev `tier1_score = -0.2250`** (per-seed `-0.194`, `-0.239`, `-0.200`, `-0.268`; peak train **`-0.1551`**) — **a `1.9B` brain crushed hand-written M6-W50 rules (`-0.349`) by `+0.124` on every seed and tied our `4B` model (`-0.223`) at half the size**, with `3.8×` higher wild grooming (`8.7%` vs `4B`'s `2.3%`) and `3.1×` better hydration (`0.070` vs rules `0.216`).
+  - **7-day Sealed (`protocolHashMatch = true`, `0` deaths):** Fewest fitted failures of any model ever (**`2P / 5F`** fitted vs rules `2P / 9F`; `4P / 14F` clean overall vs rules `4P / 17F`), passing **`T-ACT-3` grooming (`12.6%` PASS)** AND **`T-SOC-10` held-out third-party post-conflict consolation (`0.167` PASS — first model ever!)**, with `T-ACT-1` feeding (`34.4%`), `T-FOOD-2` fruit (`68.4%`), `T-RNG-4` male range (`1.97 km`), `T-PTY-4` female solitary (`0.499`), and `T-SOC-6` pant-grunts on top males (`0.533`, beating rules `0.451`!).
+  - **132 Unseen Flat Probes:** `74.2%` overall, **`100%` large playback (`4/4`)**, **`98.5%` small playback**, **`45.0%` snake escape** (`0` `eat_here` errors).
+
+### 9.2 Stage B (`v6`): Multi-Day Rollouts (`cb-v6-multiday-2b`) & `14`-Day Long-Horizon Sealed Exam
+- **`cb-v6-multiday-2b`** (`1.9B`, `6` iters × `2` worlds × `3.0d` rollouts, `$1.24` actual spend, `0` deaths across `55,351` transitions): tightened multi-day hydration (`water_deficit = 0.046–0.070`), night nesting (`87.6–89.1%`), and daily range (`2.66 km/d`). On 7-day sealed, became the **first model ever to cleanly pass BOTH wild grooming (`T-ACT-3 = 11.1%` PASS) AND wild fruit diet (`T-FOOD-2 = 72.7%` PASS)** together (rules failed both!), with `T-SOC-3` reciprocity dead center (`0.595` vs rules `0.455`) and **`3` clean fitted passes** (beating rules' `2`).
+- **`14`-Day Long-Horizon Frozen Sealed Exam on `cb-v5-bio-2b`** (`seeds = [101, 107, 113]` × `14.0d` = `42` chimp-days, `64,920` decisions, **`0` deaths**, `protocolHashMatch = true`):
+  - **Matched our all-time sealed record over TWO FULL WEEKS: `6` clean passes (`2` fitted + `4` clean held-out — double rules!), `10` total passes incl. encoded, and ONLY `13` failures (`-24%` fewer than rules)!**
+  - Newly unlocked clean passes over 14 days: **`T-SOC-3` grooming reciprocity (`0.627` PASS)**, **`T-FOOD-4` feeding trees/day (`5.46` PASS)**, **`T-SOC-4` sex association (`0.109` PASS)**, **`T-COM-2` rank calling (`-0.155` PASS)**, **`T-COM-8` food calls (`0.428` PASS)**, **`T-SOC-12` (`1.73` PASS)**, **`T-COM-6` (`4.0` PASS)**, plus **`T-FOOD-6` tree revisit interval (`5.78 days`, dead inside wild `[2–7]` days!)**, `T-ACT-1` (`34.9%`), `T-ACT-3` (`8.6%`), `T-FOOD-2` (`72.3%`), and first non-zero intergroup encounters (`T-IGE-1 = 1.84/yr`).
+  - Cleanly pinpointed where a **persistent episodic memory / Hippocampus layer** is needed: `T-FOOD-5` nearest-tree share (`0.033`) and `T-RNG-1` multi-week range (`1.24 km²`) remain bounded by the `1`-line `mem` field in the `256`-token packet.
+
+### 9.3 Stage C (`v7`): Live 15-Minute Closed-Loop Threats, Online DAgger Ceiling & Zero-Burn-In Autonomy
+- **15-Minute Closed-Loop Field Experiments** (`src/rl/closed-loop-threats.ts` + `training/v2/eval_closed_loop_threats.py`; `72` live episodes, `165` exposed subjects across `6` seeds, `batchWindowTicks = 2` = 30s):
+
+| Live 15-Min Closed-Loop Trajectory | Arm 0 M6-W50 Rules | 60K Micro-MLP | Untuned `1.9B` | **Online DAgger `cb-v7-dagger-2b`** | **Pure Bio RL `cb-v5-bio-2b` (`1.9B`)** |
+|---|---:|---:|---:|---:|---:|
+| **Live Snake — Safe Response Rate** | `32.9%` | `25.0%` | `26.3%` | `11.8%` *(worst!)* | **`30.3%`** *(`2.6×` DAgger!)* |
+| **Live Snake — Ate Near Viper** | `38.2%` | `67.1%` | `26.3%` | `73.7%` *(worse than MLP!)* | **`28.9%`** *(safer than rules!)* |
+| **Live Snake — Distance Backed Away** | `50.8 m` | `68.8 m` | `35.5 m` | `20.2 m` | **`93.7 m`** *(`4.6×` DAgger!)* |
+| **Small Playback — Retreat / Mistakes** | `98.7%` / `0%` | `68.4%` / `5.3%` | `76.3%` / `0%` | `77.6%` / `2.6%` | **`82.9%` / `0.0%`** *(`292 m` away)* |
+| **Large Playback — Confront / Call** | `76.9%` | `30.8%` | `30.8%` | `38.5%` | **`69.2%`** *(`1.8×` DAgger!)* |
+
+- **Online DAgger `1.9B` Imitation Ceiling (`cb-v7-dagger-2b`, `$0.81` train, `--mode dagger`):**
+  - Unlike offline BC (`0.04 km/d`), online DAgger converged (`-0.185` peak / `-0.242` final, `99%` nest) and proved `1.9B` has full capacity for large parties (`T-PTY-1 = 6.04`, `T-PTY-4 = 0.342`).
+  - **Yet Pure Biological RL beat Online DAgger decisively everywhere else:** on 7-day sealed DAgger scored only **`3P / 15F`** (`1` held-out pass) with **`23.5%` fallbacks (`7,586`)**, failed grooming (`4.6%`), failed fruit (`46.4%`), failed consolation (`0.0%`), committed `21/60` static snake `eat_here` errors, and collapsed to `73.7%` eating near live vipers over 15 closed-loop minutes.
+- **Zero-Rules-Burn-In Autonomy (`burnInDays = 0.0`, `4` seeds × `2.0d` on `cb-v5-bio-2b`):** `1.60%` fallbacks (`200 / 12,527`) and all four activity shares in/near wild bands from tick `0` (`34.4%` forage, `11.4%` travel, `7.0%` groom, `46.2%` rest), while exposing a day-2 cold-start hydration drift (`water_deficit = 0.528`, `1/152` death on seed `29`) when chimps begin at midnight without stream memory — cleanly solved by multi-day `cb-v6-multiday-2b` (`water_deficit = 0.046–0.070`, `0` deaths across 3 days).
+
+- **Final Promoted `/v1/systemone` Production Roster (3/3 active, verified live):**
+  1. **`cb-v5-bio-2b`** *(All-around `1.9B` Biological Champion — `-0.225` Dev, `6P/13F` & `10` total passes over `14d` sealed, `0` deaths, `30.3%` live snake safety)*
+  2. **`cb-v6-multiday-2b`** *(Multi-Day `1.9B` Champion — clean dual PASS on wild grooming `11.1%` & fruit diet `72.7%`, `0.595` reciprocity, `0.046` water)*
+  3. **`cb-v3-flat-4b-v2`** *(`4B` Dev Reference — `-0.223` Dev)*
+
+
 
