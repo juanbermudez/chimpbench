@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { HEIGHT_HALF, WATER_LEVEL, Owner, patchMaterial, type SharedUniforms } from './shared';
+import { createNeutralRainAtlas } from './textures';
+import { RAIN_GLSL, HEIGHT_HALF, WATER_LEVEL, Owner, patchMaterial, type SharedUniforms } from './shared';
 import type { Terrain } from './terrain';
 import { riffles } from './flow';
 
@@ -81,14 +82,16 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
   const perspective = { value: 0 };
   const material = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.05, metalness: 0, transparent: true, depthWrite: false }));
   patchMaterial(material, uniforms, { cloud: true });
+  const rainAtlas = terrain.rainAtlas ?? owner.own(createNeutralRainAtlas());
   const base = material.onBeforeCompile;
   material.onBeforeCompile = (shader, renderer) => {
     base.call(material, shader, renderer);
-    Object.assign(shader.uniforms, { uWaterLevel: { value: WATER_LEVEL }, uEnvBoost: envBoost, uPersp: perspective, uStones: { value: stones }, uStoneCount: { value: stoneCount }, uRipples: { value: ripples } });
+    Object.assign(shader.uniforms, { uRainAtlas: { value: rainAtlas }, uWaterLevel: { value: WATER_LEVEL }, uEnvBoost: envBoost, uPersp: perspective, uStones: { value: stones }, uStoneCount: { value: stoneCount }, uRipples: { value: ripples } });
     shader.vertexShader = shader.vertexShader
       .replace('void main() {', 'attribute vec2 aFlow; attribute vec2 aRiver; attribute float aLevel; varying vec2 vFlow; varying vec2 vRiverUv; varying vec2 vRiver; varying float vLevel;\nvoid main() {\n vFlow = aFlow; vRiverUv = uv; vRiver = aRiver; vLevel = aLevel;');
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', /* glsl */`
+        ${RAIN_GLSL}
         uniform float uWaterLevel; uniform float uEnvBoost; uniform float uPersp;
         uniform vec3 uStones[ ${MAX_STONES} ]; uniform int uStoneCount; uniform vec4 uRipples[ ${MAX_RIPPLES} ];
         varying vec2 vFlow; varying vec2 vRiverUv; varying vec2 vRiver; varying float vLevel;
@@ -137,19 +140,11 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         float amp = ( 0.45 + 0.6 * riffle + 0.7 * nearStone ) * smoothstep( 0.0, 0.12, wDepth ) / ( 2.0 * e ) * 0.1;
         vec2 g = vec2( gx, gy ) * amp;
         vec3 wN = normalize( vec3( - ( side.x * g.x + flow.x * g.y ), 1.0, - ( side.y * g.x + flow.y * g.y ) ) );
-        // Rain rings: one hashed drop per cell, expanding and fading.
-        if ( uRain > 0.01 ) {
-          for ( int k = 0; k < 2; k ++ ) {
-            float sc = 1.6 + float( k ) * 1.1;
-            vec2 cell = floor( vEnvWorld.xz * sc + float( k ) * 0.5 );
-            vec2 f = fract( vEnvWorld.xz * sc + float( k ) * 0.5 ) - 0.5;
-            float h = fract( sin( dot( cell, vec2( 127.1, 311.7 ) ) ) * 43758.5453 );
-            vec2 o = vec2( fract( h * 13.1 ), fract( h * 71.7 ) ) - 0.5;
-            float age = fract( uTime * ( 0.9 + h * 0.5 ) + h );
-            float r = length( f - o * 0.5 );
-            float ring = sin( ( r - age * 0.45 ) * 55.0 ) * ( 1.0 - age ) * ( 1.0 - smoothstep( 0.0, 0.07, abs( r - age * 0.45 ) ) );
-            wN = normalize( wN + vec3( f.x - o.x * 0.5, 0.0, f.y - o.y * 0.5 ) * ring * 1.6 * uRain * step( h, uRain * 0.9 + 0.1 ) );
-          }
+        vec2 rainUV = vEnvWorld.xz/4.0;
+        vec2 rainDx = dFdx(rainUV), rainDy = dFdy(rainUV);
+        if (uRain > 0.0) {
+          vec2 s = envRain(rainUV,rainDx,rainDy);
+          wN = normalize(wN + vec3(s.x,0.0,s.y));
         }
         // Interaction ripples (renderer-only emitters): rings expanding at ~0.35 m/s for 2.5 s.
         for ( int i = 0; i < ${MAX_RIPPLES}; i ++ ) {
@@ -179,6 +174,16 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         // vector, a pool's almost nothing.)
         if ( length( vFlow ) < 0.5 ) diffuseColor.a *= 1.0 - smoothstep( vRiver.y - 0.35, vRiver.y, length( vRiverUv ) );
       `)
+      .replace('#include <opaque_fragment>', /* glsl */`
+        if (uDebugFlow > 0.5) {
+          bool pool = length(vFlow) < 0.5;
+          vec3 flowRGB = pool ? vec3(0.5,0.5,0.0)
+            : vec3(0.5 + 0.5 * fw, clamp(speed / 1.02, 0.0, 1.0));
+          bool turned = !pool && nearStone > 0.0 && dot(fw,flow) < cos(radians(20.0));
+          float stripe = step(0.72, fract((gl_FragCoord.x + gl_FragCoord.y) / 10.0));
+          outgoingLight = turned && stripe > 0.5 ? vec3(1.0,0.0,1.0) : flowRGB;
+        }
+        #include <opaque_fragment>`)
       .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n roughnessFactor = mix( 0.035 + riffle * 0.04, 0.5, foam );')
       .replace('#include <normal_fragment_maps>', 'normal = normalize( ( viewMatrix * vec4( wN, 0.0 ) ).xyz );')
       .replace('#include <lights_fragment_end>', /* glsl */`
@@ -217,7 +222,8 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         }
       `);
   };
-  material.customProgramCacheKey = () => 'mgogo-water-v3';
+  const baseKey = material.customProgramCacheKey;
+  material.customProgramCacheKey = () => baseKey.call(material) + ':mgogo-water-v4';
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'river';
   mesh.receiveShadow = true;

@@ -2,13 +2,14 @@ import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { simplex2d } from 'math/noise';
 import type { Quality, Tree, World } from '../../types';
-import { Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
-import type { Terrain } from './terrain';
-import { createBarkNormal, createBarkTexture, createLeafAtlas } from './textures';
+import type { DrawnAct } from '../creatures/drawn';
+import { BARK_MEAN, MAX_FEED, WATER_LEVEL, HEIGHT_HALF, prefixUploader, ScalarUniform, Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
+import { FIELD_GROUND_HALF, type Terrain } from './terrain';
+import { createBarkNormal, createBarkTexture, createLeafAtlas, createLeafDetail } from './textures';
 import { FADE_CAPACITY, FADE_WIDTH, LIMB_FLAG, OBJ_TREE, addObject, type OccluderTable } from './occluders';
 import { cellOf, type Culler } from './cells';
 import { FIELD_TILE, runSteps, tileRange, tileSeed } from './field';
-import { CLUSTER_MAX_SCALE_PERSPECTIVE, CLUSTER_MAX_SCALE_STRATEGY, CLUSTER_MIN_PX_PERSPECTIVE, CLUSTER_MIN_PX_STRATEGY, CLUSTER_RADIUS, CLUSTER_SCALE_PERSPECTIVE, CLUSTER_SCALE_STRATEGY, LOWER_SLOT_SHARE, TINT_PERSPECTIVE, TINT_STRATEGY, clusterColour, clusterLevel, clusterSize, clusterSlots, cropShare, crownTintByte, fruitColour, hexBytes, legacySlots, tintColour, toHex } from './fruit';
+import { FRUIT_COLOURS, FRUIT_COLOUR_DEFAULT, CLUSTER_MAX_SCALE_PERSPECTIVE, CLUSTER_MAX_SCALE_STRATEGY, CLUSTER_MIN_PX_PERSPECTIVE, CLUSTER_MIN_PX_STRATEGY, CLUSTER_RADIUS, CLUSTER_SCALE_PERSPECTIVE, CLUSTER_SCALE_STRATEGY, LOWER_SLOT_SHARE, TINT_PERSPECTIVE, TINT_STRATEGY, clusterColour, clusterLevel, clusterSize, clusterSlots, cropShare, crownTintByte, fruitColour, hexBytes, legacySlots, fallenUnit, treeById, tintColour, toHex } from './fruit';
 
 // Multi-tier Kibale forest: emergent and canopy crowns built from lit,
 // alpha-to-coverage leaf cards, buttressed trunks, lianas and aerial fig
@@ -45,7 +46,7 @@ const ARCH: [RegExp, Architecture][] = [
 ];
 /** Stage W11 (barkColor): the bark texture's mean colour and the moss tint of the bark material, as linear RGB, and
  * the share of moss a limb seen from the side and above reads with (matched by eye; a stylization). */
-const BARK_MEAN = new THREE.Color('#857b6b'), BARK_MOSS = new THREE.Color().setRGB(0.15, 0.225, 0.066), BARK_MOSS_SHARE = 0.45;
+const BARK_MOSS = new THREE.Color().setRGB(0.15, 0.225, 0.066), BARK_MOSS_SHARE = 0.45;
 const DEFAULT_ARCH: Architecture = { form: 'dome', depth: 0.5, width: 1, lobes: 5, trunk: 1, buttress: 0.3, aerial: 0, leaf: 1, tint: '#7ea657', flush: null, cauliflory: false };
 // Non-food trees that fill the stand (midstory and canopy) around the simulated food trees.
 const FILLER: Architecture[] = [
@@ -94,6 +95,7 @@ function frondGeometry(): THREE.BufferGeometry {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setAttribute('aBlade', new THREE.BufferAttribute(new Float32Array(uvs.length), 2));
   g.setIndex(index);
   g.computeVertexNormals();
   return g;
@@ -115,12 +117,17 @@ function herbGeometry(): THREE.BufferGeometry {
     g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     g.setIndex(index);
-    g.rotateY(i / 3 * Math.PI * 2 + 0.3);
+    const angle = i / 3 * Math.PI * 2 + 0.3;
+    const blade = new THREE.BufferAttribute(new Float32Array(uvs.length), 2);
+    for (let k = 0; k < blade.count; k++) blade.setXY(k, Math.sin(angle), Math.cos(angle));
+    g.setAttribute('aBlade', blade);
+    g.rotateY(angle);
     g.computeVertexNormals();
     parts.push(g);
   }
   const merged = mergeGeometries(parts)!;
   for (const p of parts) p.dispose();
+  merged.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Math.hypot(0.48, 1.25, 0.63));
   return merged;
 }
 
@@ -156,11 +163,46 @@ function fruitGeometry(): THREE.BufferGeometry {
 interface Lobe { x: number; y: number; z: number; r: number; flat: number; }
 interface Placed { lobes: Lobe[]; anchor: THREE.Vector3; girth: number; base: THREE.Vector3; top: THREE.Vector3; }
 
+export interface FeedSource {
+  drawnAct?(id: number, out: DrawnAct): boolean;
+  getPosition(id: number, out: THREE.Vector3): boolean;
+}
+
+interface Limb { a: THREE.Vector3; b: THREE.Vector3; r: number }
+
+export function selectedBranch(list: readonly Limb[] | undefined, treeId: number, seed: number,
+  out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean {
+  if (!list || !list.length) return false;
+  const h = Math.abs(Math.sin(seed * 12.9898 + treeId * 78.233) * 43758.5453) % 1;
+  const h2 = Math.abs(Math.sin(seed * 39.3468 + treeId * 11.135) * 24634.6345) % 1;
+  const limb = list[Math.floor(h * list.length) % list.length];
+  const t = 0.45 + h2 * 0.4;
+  out.copy(limb.a).lerp(limb.b, t);
+  outCenter?.copy(out);
+  out.y += limb.r + 0.04;
+  if (outAxisRadius) {
+    const dx = limb.b.x - limb.a.x, dy = limb.b.y - limb.a.y, dz = limb.b.z - limb.a.z;
+    const len = Math.hypot(dx, dy, dz);
+    if (len > 0 && Number.isFinite(len) && Number.isFinite(limb.r))
+      outAxisRadius.set(dx / len, dy / len, dz / len, limb.r * (1 - 0.45 * t));
+    else outAxisRadius.set(0, 0, 0, 0);
+  }
+  return true;
+}
+
+export function crownTag(slot: number, radius: number) {
+  if (!Number.isInteger(slot) || slot < 0 || slot >= FADE_CAPACITY || !(radius > 0 && Number.isFinite(radius)))
+    throw new RangeError('Invalid crown slot or radius');
+  const q = Math.min(4094, Math.max(1, Math.round(4095 * radius / (4 + radius))));
+  return -(4096 * slot + q);
+}
+
 export interface Vegetation {
   canopy: THREE.Group; group: THREE.Group;
   treeAnchor(treeId: number, out: THREE.Vector3): boolean;
   /** A point on top of one of the tree's crown limbs; seed (e.g. chimp id) picks the limb and spot. */
-  branchAnchor(treeId: number, seed: number, out: THREE.Vector3): boolean;
+  branchAnchor(treeId: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean;
+  updateFeeding(world: World, source: FeedSource | null, focus: THREE.Vector3, dt: number, reducedMotion: boolean): void;
   /** Trunk axis at height y (out.x, out.z) and bark radius there (out.w; out.y = y), for climbing contact. */
   trunkAt(treeId: number, y: number, out: THREE.Vector4): boolean;
   /** Stage W11: the point on the axis of the tree's crown limbs nearest (x, y, z), with that limb's radius there in
@@ -202,6 +244,10 @@ interface NearField { meshes: THREE.InstancedMesh[]; litter: THREE.InstancedMesh
 
 /** Materials, textures and geometries shared by every tree; the field view builds one for all its windows. */
 export interface VegetationKit {
+  feedOwner: object | null;
+  barkDepth: THREE.MeshDepthMaterial;
+  fallenGeo: THREE.BufferGeometry;
+  fallenMaterial: THREE.MeshStandardMaterial;
   leafMaterial: THREE.MeshStandardMaterial; leafDepth: THREE.Material; shrubMaterial: THREE.MeshStandardMaterial;
   plantMaterial: THREE.MeshStandardMaterial; barkMaterial: THREE.MeshStandardMaterial; fruitMaterial: THREE.MeshStandardMaterial;
   lianaMaterial: THREE.MeshStandardMaterial; nearMaterial: THREE.MeshStandardMaterial; litterMaterial: THREE.MeshStandardMaterial;
@@ -232,12 +278,19 @@ export interface VegetationOptions {
 
 export function createVegetationKit(seed: number, uniforms: SharedUniforms, owner: Owner, fieldNear = false): VegetationKit {
   const atlas = owner.own(createLeafAtlas(seed + 11));
+  const leafDetail = owner.own(createLeafDetail(seed + 11));
   const bark = owner.own(createBarkTexture(seed + 13));
+  const barkNormal = owner.own(createBarkNormal(bark));
+  return vegetationFromTextures(seed, uniforms, owner, fieldNear, { atlas, leafDetail, bark, barkNormal });
+}
+
+export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, owner: Owner, fieldNear: boolean,
+  { atlas, leafDetail, bark, barkNormal }: Record<'atlas' | 'leafDetail' | 'bark' | 'barkNormal', THREE.Texture>): VegetationKit {
 
   // --- Materials (shared across every tree).
   const leafMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.72, metalness: 0, alphaToCoverage: true }));
-  patchMaterial(leafMaterial, uniforms, { wind: 'crown', fade: 'crown', wet: 0.7, cloud: true, foliage: true, territory: true });
-  const leafDepth = owner.own(foliageDepthMaterial(atlas, uniforms, { wind: 'crown' }));
+  patchMaterial(leafMaterial, uniforms, { wind: 'crown', leafDetail, feed: true, fade: 'crown', wet: 0.7, cloud: true, foliage: true, territory: true });
+  const leafDepth = owner.own(foliageDepthMaterial(atlas, uniforms, { wind: 'crown', feed: true }));
   leafDepth.colorWrite = false;   // PCF maps sample the depth texture; the packed colour is never read
   // Stage W7 crown tint (STYLIZATION: real crowns do not change colour with their crop). Each food tree's crop reaches
   // the leaf shader through the per-object slot it already reads (aObj, the keep-clear fade's index): a second 64 × 64
@@ -249,7 +302,7 @@ export function createVegetationKit(seed: number, uniforms: SharedUniforms, owne
   cropTexture.magFilter = cropTexture.minFilter = THREE.NearestFilter;
   cropTexture.generateMipmaps = false;
   cropTexture.needsUpdate = true;
-  const fruitTint = { value: 1 };
+  const fruitTint = new ScalarUniform(1);
   leafMaterial.onBeforeCompile = ((base) => (shader: THREE.WebGLProgramParametersWithUniforms, renderer: THREE.WebGLRenderer) => {
     base.call(leafMaterial, shader, renderer);
     shader.uniforms.uCrop = { value: cropTexture };
@@ -267,7 +320,7 @@ export function createVegetationKit(seed: number, uniforms: SharedUniforms, owne
         if ( fruitT.a > 0.0 ) {
           vec3 fruitC = instanceMatrix[ 3 ].xyz;
           float fruitH = fract( sin( dot( fruitC, vec3( 91.7, 37.3, 53.1 ) ) ) * 43758.5453 );
-          float fruitUp = smoothstep( - 0.5, 0.3, ( fruitC.y - aCrown.y ) / max( aCrown.w, 0.1 ) );
+          float fruitUp = smoothstep( - 0.5, 0.3, ( fruitC.y - aCrown.y ) / max( envRadius, 0.1 ) );
           float fruitSel = step( fruitH, 0.04 + 0.6 * fruitT.a );
           float fruitK = mix( 0.2 * fruitT.a, mix( 0.55, 0.86, fruitT.a ), fruitSel ) * mix( 0.6, 1.0, fruitUp );
           vFruitTint = vec4( fruitT.rgb, fruitK * uFruitTint );
@@ -285,13 +338,14 @@ export function createVegetationKit(seed: number, uniforms: SharedUniforms, owne
         diffuseColor.rgb = mix( diffuseColor.rgb, vFruitTint.rgb * sqrt( dot( diffuseColor.rgb, fruitLw ) / fruitL ), vFruitTint.a );
       }`);
   })(leafMaterial.onBeforeCompile);
-  { const baseKey = leafMaterial.customProgramCacheKey; leafMaterial.customProgramCacheKey = () => baseKey.call(leafMaterial) + ':w7-fruit-tint'; }
+  { const baseKey = leafMaterial.customProgramCacheKey; leafMaterial.customProgramCacheKey = () => baseKey.call(leafMaterial) + ':w7-fruit-tint:v2'; }
   const shrubMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.7, alphaToCoverage: true }));
   // Perspective views drop the understory with distance (cells beyond; the last 8 m shrink): sub-pixel beyond ~45 m.
-  patchMaterial(shrubMaterial, uniforms, { wind: 'crown', keep: 0.5, far: SHRUB_FAR, wet: 0.8, cloud: true, foliage: true, forestAO: true });
+  patchMaterial(shrubMaterial, uniforms, { wind: 'crown', leafDetail, keep: 0.5, far: SHRUB_FAR, wet: 0.8, cloud: true, foliage: true, forestAO: true });
   const plantMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.66, alphaToCoverage: true }));
-  patchMaterial(plantMaterial, uniforms, { wind: 'plant', plantHeight: 1, keep: 0.8, far: PLANT_FAR, wet: 0.8, cloud: true, forestAO: true, a2c: true, bend: true });
-  const barkNormal = owner.own(createBarkNormal(bark));
+  patchMaterial(plantMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, far: PLANT_FAR, wet: 0.8, cloud: true, forestAO: true, a2c: true, bend: true });
+  const barkDepth = owner.own(new THREE.MeshDepthMaterial({ map: bark }));
+  barkDepth.colorWrite = false;
   const barkMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', map: bark, normalMap: barkNormal, roughness: 0.93 }));
   // Alpha-to-coverage antialiases the keep-clear dissolve edge (MSAA resolves it).
   barkMaterial.alphaToCoverage = true;
@@ -300,8 +354,8 @@ export function createVegetationKit(seed: number, uniforms: SharedUniforms, owne
   fruitMaterial.alphaToCoverage = true;
   patchMaterial(fruitMaterial, uniforms, { fade: 'shrink', wet: 0.5, cloud: true });
   // Fruit gently self-lit so ripe crops stay legible from the strategy camera; the glow fades at night.
-  const fruitGlow = { value: 0.2 };
-  const fruitScale = { value: 1 };
+  const fruitGlow = new ScalarUniform(0.2);
+  const fruitScale = new ScalarUniform(1);
   const fruitMin = { value: new THREE.Vector4(0, 0, 0, 1) };
   fruitMaterial.onBeforeCompile = ((base) => (shader: THREE.WebGLProgramParametersWithUniforms, renderer: THREE.WebGLRenderer) => {
     base.call(fruitMaterial, shader, renderer);
@@ -324,13 +378,20 @@ export function createVegetationKit(seed: number, uniforms: SharedUniforms, owne
       }`);
     shader.fragmentShader = 'uniform float uFruitGlow;\n' + shader.fragmentShader.replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += diffuseColor.rgb * uFruitGlow;');
   })(fruitMaterial.onBeforeCompile);
+  const clusterKey = fruitMaterial.customProgramCacheKey;
+  fruitMaterial.customProgramCacheKey = () => clusterKey.call(fruitMaterial) + ':w7-cluster-v2';
+  const fallenGeo = owner.own(new THREE.IcosahedronGeometry(1, 0));
+  const fallenMaterial = owner.own(new THREE.MeshStandardMaterial({ roughness: 0.65 }));
+  patchMaterial(fallenMaterial, uniforms, { cloud: true, wet: 0.5, forestAO: true });
+  const fallenKey = fallenMaterial.customProgramCacheKey;
+  fallenMaterial.customProgramCacheKey = () => fallenKey.call(fallenMaterial) + ':fallen-v1';
   // Own material for the lianas: sharing the instanced bark material with this plain mesh made three re-derive the
   // program (instancing on/off) twice a frame. Same look, patched the same way.
   const lianaMaterial = owner.own(barkMaterial.clone());
   lianaMaterial.normalMap = null;
   patchMaterial(lianaMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: 0.35, bark: false, forestAO: true });
   const nearMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.66, alphaToCoverage: true }));
-  patchMaterial(nearMaterial, uniforms, { wind: 'plant', plantHeight: 1, keep: 0.8, wet: 0.8, cloud: true, forestAO: true, a2c: true, nearField: true, bend: true });
+  patchMaterial(nearMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, wet: 0.8, cloud: true, forestAO: true, a2c: true, nearField: true, bend: true });
   const litterMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, roughness: 0.9, alphaToCoverage: true }));
   patchMaterial(litterMaterial, uniforms, { wet: 0.9, cloud: true, forestAO: true, a2c: true, nearField: true, drape: true });
 
@@ -353,7 +414,7 @@ export function createVegetationKit(seed: number, uniforms: SharedUniforms, owne
     const uv = litterGeo.getAttribute('uv');
     for (let k = 0; k < uv.count; k++) uv.setXY(k, 0.29 + uv.getX(k) * 0.17, 0.54 + uv.getY(k) * 0.17);
   }
-  const kit: VegetationKit = { leafMaterial, leafDepth, shrubMaterial, plantMaterial, barkMaterial, fruitMaterial, lianaMaterial, nearMaterial, litterMaterial,
+  const kit: VegetationKit = { feedOwner: null, barkDepth, fallenGeo, fallenMaterial, leafMaterial, leafDepth, shrubMaterial, plantMaterial, barkMaterial, fruitMaterial, lianaMaterial, nearMaterial, litterMaterial,
     fruitGlow, fruitScale, fruitMin, cropData, cropTexture, fruitTint, cropOwner: null, trunkGeometry, limbGeometry, finGeometry, crownGeometries, shrubGeometry, frond, herb, fruitGeo, litterGeo, near: null };
   if (fieldNear) kit.near = createNearField(kit, rng(seed * 17 + 911), owner);
   return kit;
@@ -438,7 +499,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const objByTree = new Map<number, number>();
   const allLobes: number[] = [];
   const allTrunks: number[] = [];
-  const limbsByTree = new Map<number, { a: THREE.Vector3; b: THREE.Vector3; r: number }[]>();
+  const limbsByTree = new Map<number, Limb[]>();
   // Trunk of each simulated tree: two tapered segments (base → mid, mid → crown base) as drawn below.
   const trunkByTree = new Map<number, { x: number; z: number; g: number; lx: number; lz: number; midY: number; topY: number; girth: number; cr: number; cg: number; cb: number }>();
   const trunks: Inst[] = []; const limbs: Inst[] = []; const fins: Inst[] = [];
@@ -478,7 +539,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const la = rand() * Math.PI * 2;
     const lx = Math.cos(la) * lean, lz = Math.sin(la) * lean;
     const girth = THREE.MathUtils.clamp(0.14 + H * 0.02 * arch.trunk, 0.14, 1.25);
-    const branchList: { a: THREE.Vector3; b: THREE.Vector3; r: number }[] = [];
+    const branchList: Limb[] = [];
     if (simTree) limbsByTree.set(simTree.id, branchList);
     const trunkTop = new THREE.Vector3(x + lx, crownBase + (top - crownBase) * 0.25, z + lz);
     color.setHSL(0.09 + rand() * 0.03, 0.08 + rand() * 0.1, 0.5 + rand() * 0.2, THREE.SRGBColorSpace);
@@ -556,7 +617,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         color.offsetHSL((rand() - 0.5) * 0.04, (rand() - 0.5) * 0.1, 0);
         if (arch.flush && v > 0.4 && rand() < 0.28) color.lerp(new THREE.Color(arch.flush), 0.65);
         else if (rand() < 0.05) color.lerp(new THREE.Color('#c9b35a'), 0.5);
-        leafSet.push({ m: dummy.matrix.clone(), c: color.clone(), crown: [lobe.x, lobe.y, lobe.z, lobe.r * 1.1], obj: treeObj });
+        leafSet.push({ m: dummy.matrix.clone(), c: color.clone(), crown: [lobe.x, lobe.y, lobe.z, crownTag(treeObj, lobe.r * 1.1)], obj: treeObj });
       }
     }
 
@@ -853,7 +914,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const shuffle = <T,>(list: T[]) => { for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(shuffleRandom() * (i + 1)); [list[i], list[j]] = [list[j], list[i]]; } return list; };
   function instanced(geometry: THREE.BufferGeometry, material: THREE.Material, list: Inst[], name: string, cast: boolean, withCrown: boolean, shuffleIt: boolean) {
     const items = shuffleIt ? shuffle(list) : list;
-    const withObj = items.some(item => item.obj !== undefined);
+    const withObj = material === barkMaterial || material === leafMaterial;
     // Per-instance attributes live on the geometry, so tagged batches get their own copy.
     const geo = withCrown || withObj ? owner.own(geometry.clone()) : geometry;
     const mesh = new THREE.InstancedMesh(geo, material, Math.max(1, items.length));
@@ -867,6 +928,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     });
     if (crownData) geo.setAttribute('aCrown', new THREE.InstancedBufferAttribute(crownData, 4));
     if (objData) geo.setAttribute('aObj', new THREE.InstancedBufferAttribute(objData, 1));
+    if (!items.length) mesh.setColorAt(0, new THREE.Color());
+    if (material === barkMaterial) mesh.customDepthMaterial = kit.barkDepth;
     mesh.count = items.length;
     mesh.castShadow = cast; mesh.receiveShadow = true;
     mesh.name = name;
@@ -898,7 +961,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   culler.add(limbMesh, { pad: 1 });
   culler.add(finMesh, { pad: 0.3 });
   if (field) yield;
-  for (const mesh of crownMeshes) { culler.add(mesh, { pad: 1.5 }); mesh.renderOrder = 1; if (field) yield; }
+  for (const mesh of crownMeshes) { culler.add(mesh, { pad: 1.56 }); mesh.renderOrder = 1; if (field) yield; }
   const shrubKind = culler.add(shrubMesh, { pad: 1, maxDist: SHRUB_FAR });
   culler.add(frondMesh, { pad: 0.5, maxDist: PLANT_FAR });
   culler.add(herbMesh, { pad: 0.5, maxDist: PLANT_FAR });
@@ -906,8 +969,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   if (field) yield;
 
   // Lianas: one merged tube mesh.
-  let lianaBark: THREE.MeshStandardMaterial | null = null;
-  if (lianaCurves.length) {
+  if (lianaCurves.length || field) {
     // Each vine is its own keep-clear part of its tree: a capsule end to end, wide enough to hold its sag.
     const P = new THREE.Vector3(), A = new THREE.Vector3(), B = new THREE.Vector3(), L = new THREE.Line3();
     for (const l of lianaCurves) {
@@ -927,10 +989,17 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       tubes.push(tube);
       if (field && tubes.length % 40 === 0) yield;
     }
-    const merged = owner.own(mergeGeometries(tubes)!);
+    const merged = owner.own(tubes.length ? mergeGeometries(tubes)! : new THREE.BufferGeometry());
+    if (!tubes.length) {
+      merged.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+      merged.setAttribute('normal', new THREE.Float32BufferAttribute([], 3));
+      merged.setAttribute('uv', new THREE.Float32BufferAttribute([], 2));
+      merged.setAttribute('aObj', new THREE.Float32BufferAttribute([], 1));
+      merged.setIndex([]);
+      merged.setDrawRange(0, 0);
+    }
     for (const t of tubes) t.dispose();
-    lianaBark = kit.lianaMaterial;
-    const lianas = new THREE.Mesh(merged, lianaBark);
+    const lianas = new THREE.Mesh(merged, kit.lianaMaterial);
     lianas.castShadow = true; lianas.receiveShadow = true;
     lianas.name = 'lianas';
     group.add(lianas);
@@ -944,12 +1013,19 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const fruitGeometry_ = field ? owner.own(fruitGeo.clone()) : fruitGeo;
   fruitGeometry_.setAttribute('aObj', fruitObjAttr);
   const fruitMesh = new THREE.InstancedMesh(fruitGeometry_, fruitMaterial, Math.max(1, fruitSlots.length));
+  fruitMesh.setColorAt(0, new THREE.Color());
   fruitMesh.count = 0;
   for (let i = 0; i < fruitSlots.length; i++) fruitMesh.setColorAt(i, fruitColors[i]);
   fruitMesh.castShadow = false; fruitMesh.receiveShadow = true;
   fruitMesh.frustumCulled = false;
   fruitMesh.name = 'fruit';
   group.add(fruitMesh);
+  const uploadMatrices = prefixUploader(fruitMesh.instanceMatrix);
+  const uploadSlots = prefixUploader(fruitObjAttr);
+  const uploadColours = prefixUploader(fruitMesh.instanceColor!);
+  const trunkList = new Float32Array(allTrunks);
+  const updateFeeding = createFeeding(kit, group, uniforms, terrain, trunkList, objByTree, limbsByTree, trunkByTree,
+    field ? FIELD_GROUND_HALF : HEIGHT_HALF, world.seed);
 
   // Near-field understory and litter: built here (after everything else draws from the shared random stream) on the
   // compressed map; shared across windows (and added to the scene by the field view) otherwise.
@@ -966,10 +1042,13 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   function setQuality(quality: Quality) {
     const keep = quality === 'high' ? 1 : quality === 'medium' ? 0.75 : 0.45;
     // Culled kinds trim every cell (the culler re-packs); the near-field tile trims its instance count.
-    for (const mesh of [shrubMesh, frondMesh, herbMesh]) mesh.userData.keep = keep;
-    for (const mesh of nearMeshes) mesh.count = mesh === litter && quality !== 'high' ? 0 : Math.floor((mesh.userData.total as number) * keep);
-    const a2c = quality !== 'low';
-    for (const m of [leafMaterial, shrubMaterial, plantMaterial, kit.nearMaterial, barkMaterial, lianaBark, fruitMaterial]) if (m && m.alphaToCoverage !== a2c) { m.alphaToCoverage = a2c; m.needsUpdate = true; }
+    shrubMesh.userData.keep = frondMesh.userData.keep = herbMesh.userData.keep = keep;
+    for (let i = 0; i < nearMeshes.length; i++) {
+      const mesh = nearMeshes[i];
+      mesh.count = mesh === litter && quality !== 'high' ? 0 : Math.floor(mesh.userData.total * keep);
+    }
+    uniforms.uEnvCoverage.value = quality === 'low' ? 0 : 1;
+    uniforms.uLeafGain.value = quality === 'high' ? 1 : 0;
     if (shrubKind.shadow) shrubKind.shadow.visible = quality === 'high';
   }
 
@@ -992,17 +1071,17 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       if (cam.isPerspectiveCamera) fruitMin.value.set(0, 2 * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2) / h, CLUSTER_MIN_PX_PERSPECTIVE, CLUSTER_MAX_SCALE_PERSPECTIVE);
       else fruitMin.value.set((cam.top - cam.bottom) / cam.zoom / h, 0, CLUSTER_MIN_PX_STRATEGY, CLUSTER_MAX_SCALE_STRATEGY);
     } else fruitMin.value.set(0, 0, 0, 1);
-    for (const mesh of nearMeshes) mesh.visible = perspective && !mesh.userData.hide;   // hide: probe A/B only
+    for (let i = 0; i < nearMeshes.length; i++) nearMeshes[i].visible = perspective && !nearMeshes[i].userData.hide;
     let dirty = culler.version !== fruitVersion;
     fruitVersion = culler.version;
     // The crop texels belong to whichever vegetation is drawn: a field window claims them on its first update.
     const claim = kit.cropOwner !== fruitTrees;
     if (claim) { kit.cropOwner = fruitTrees; cropData.fill(0); }
     let texels = claim;
-    for (const entry of fruitTrees) {
-      const t = entry.tree;
-      const live = worldNow.trees === world.trees ? t : worldNow.trees.find(x => x.id === t.id) ?? t;
-      const ratio = cropShare(live);
+    for (let i = 0; i < fruitTrees.length; i++) {
+      const entry = fruitTrees[i];
+      const live = treeById(worldNow.trees, entry.tree.id);
+      const ratio = live ? cropShare(live) : 0;
       // Crown tint: the species' fruit colour and the tint byte in the tree's texel (64 steps: an upload only when a step changes).
       const tint = crownTintByte(ratio) & ~3;
       if (claim || tint !== entry.tint) {
@@ -1021,7 +1100,11 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     if (dirty) {
       repacks++;
       let n = 0;
-      for (const entry of fruitTrees) if (culler.enabled === false || entry.cells.some(c => culler.cameraCells[c] === 1)) {
+      for (let j = 0; j < fruitTrees.length; j++) {
+        const entry = fruitTrees[j];
+        let visible = !culler.enabled;
+        for (let c = 0; !visible && c < entry.cells.length; c++) visible = culler.cameraCells[entry.cells[c]] === 1;
+        if (!visible) continue;
         const k = entry.size / 20;   // clusters grow with the crop (fruit.ts clusterSize), around their own centres
         for (let i = 0; i < entry.level; i++) {
           const e = fruitM.copy(fruitSlots[entry.start + i].m).elements;
@@ -1034,12 +1117,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       fruitMesh.count = n;
       // Only the packed range goes to the GPU (the slot buffers are sized for every tree at a full crop).
       // (A range of 0 would mean "to the end" to WebGL.)
-      const up = Math.max(1, n);
-      fruitMesh.instanceMatrix.clearUpdateRanges(); fruitMesh.instanceMatrix.addUpdateRange(0, up * 16);
-      fruitMesh.instanceMatrix.needsUpdate = true;
-      fruitObjAttr.clearUpdateRanges(); fruitObjAttr.addUpdateRange(0, up);
-      fruitObjAttr.needsUpdate = true;
-      if (fruitMesh.instanceColor) { fruitMesh.instanceColor.clearUpdateRanges(); fruitMesh.instanceColor.addUpdateRange(0, up * 3); fruitMesh.instanceColor.needsUpdate = true; }
+      uploadMatrices(n); uploadSlots(n); uploadColours(n);
     }
   }
 
@@ -1051,15 +1129,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       out.copy(a);
       return true;
     },
-    branchAnchor(treeId, seed, out) {
-      const list = limbsByTree.get(treeId);
-      if (!list || !list.length) return false;
-      const h = Math.abs(Math.sin(seed * 12.9898 + treeId * 78.233) * 43758.5453) % 1;
-      const h2 = Math.abs(Math.sin(seed * 39.3468 + treeId * 11.135) * 24634.6345) % 1;
-      const limb = list[Math.floor(h * list.length) % list.length];
-      out.copy(limb.a).lerp(limb.b, 0.45 + h2 * 0.4);
-      out.y += limb.r + 0.04;
-      return true;
+    branchAnchor(treeId, seed, out, outAxisRadius, outCenter) {
+      return selectedBranch(limbsByTree.get(treeId), treeId, seed, out, outAxisRadius, outCenter);
     },
     trunkAt(treeId, y, out) {
       const t = trunkByTree.get(treeId);
@@ -1094,10 +1165,10 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       return true;
     },
     lobes: lobeData,
-    trunkList: new Float32Array(allTrunks),
+    trunkList,
     trunkObj: new Int32Array(trunkObjs),
     objOfTree: treeId => objByTree.get(treeId) ?? -1,
-    update, setQuality,
+    update, updateFeeding, setQuality,
     fruitStats: () => ({ trees: fruitTrees.length, slots: fruitSlots.length, drawn: fruitMesh.count, tinted: fruitTrees.reduce((n, e) => n + (e.tint > 0 ? 1 : 0), 0), texelUploads, repacks }),
     cullStats: () => culler.stats(),
     cullSources() {
@@ -1105,5 +1176,194 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       for (const k of culler.kinds) out[k.name] = { count: k.total, casts: !!k.shadow, matrices: k.matrices };
       return out;
     },
+  };
+}
+
+type ScatterTerrain = Pick<Terrain, 'height' | 'trailAt' | 'surfaceAt' | 'origin' | 'poolDistance' | 'riverDistance'> &
+  { river: Pick<Terrain['river'], 'width'> };
+
+function trailHeight(terrain: ScatterTerrain, x: number, z: number) {
+  return terrain.height(x, z) - 0.08 * terrain.trailAt(x, z);
+}
+
+export function seatFruit(terrain: ScatterTerrain, trunks: Float32Array, half: number,
+  out: THREE.Vector3) {
+  const { x, y: radius, z } = out;
+  if (!Number.isFinite(x + z + radius) || Math.abs(x - terrain.origin[0]) > half || Math.abs(z - terrain.origin[1]) > half ||
+      terrain.riverDistance(x, z) <= terrain.river.width + radius + 0.2 || terrain.poolDistance(x, z) <= radius + 0.05) return false;
+  for (let i = 0; i < trunks.length; i += 4) {
+    if ((trunks[i] - x) ** 2 + (trunks[i + 1] - z) ** 2 <= (trunks[i + 2] + radius + 0.05) ** 2) return false;
+  }
+  if (terrain.surfaceAt) {
+    if (!terrain.surfaceAt(x, z, out)) return false;
+  } else {
+    out.set(trailHeight(terrain, x, z),
+      trailHeight(terrain, x + 0.5, z) - trailHeight(terrain, x - 0.5, z),
+      trailHeight(terrain, x, z + 0.5) - trailHeight(terrain, x, z - 0.5));
+  }
+  const slope2 = out.y * out.y + out.z * out.z;
+  if (!(out.x > WATER_LEVEL && Number.isFinite(out.x) && slope2 <= 0.45 ** 2)) return false;
+  out.set(x, out.x + radius * Math.sqrt(1 + slope2), z);
+  return true;
+}
+
+function feedEntries() {
+  return Array.from({ length: MAX_FEED }, () => ({
+    id: -1, slot: -1, chimp: -1, distance: 0, x: 0, z: 0, strength: 0, active: false,
+  }));
+}
+
+type Feeds = ReturnType<typeof feedEntries>;
+
+function feedIndex(entries: Feeds, count: number, id: number) {
+  for (let i = 0; i < count; i++) if (entries[i].id === id) return i;
+  return -1;
+}
+
+function createScatter(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMaterial'>, group: THREE.Group,
+  terrain: ScatterTerrain, trunks: Float32Array, half: number, seed: number, slots: ReadonlyMap<number, number>) {
+  const offsets = new Map<number, Float64Array>();
+  for (const id of slots.keys()) {
+    const pieces = new Float64Array(6 * 4);
+    for (let piece = 0; piece < 6; piece++) {
+      const angle = 2 * Math.PI * fallenUnit(seed, id, piece, 71);
+      const distance = 0.85 * Math.sqrt(fallenUnit(seed, id, piece, 72));
+      pieces[piece * 4] = distance * Math.cos(angle);
+      pieces[piece * 4 + 1] = distance * Math.sin(angle);
+      pieces[piece * 4 + 2] = 0.035 + 0.030 * fallenUnit(seed, id, piece, 73);
+      pieces[piece * 4 + 3] = 0.75 + 0.20 * fallenUnit(seed, id, piece, 74);
+    }
+    offsets.set(id, pieces);
+  }
+  const mesh = new THREE.InstancedMesh(kit.fallenGeo, kit.fallenMaterial, MAX_FEED * 6);
+  mesh.name = 'fallen-fruit';
+  mesh.count = 0;
+  mesh.receiveShadow = true;
+  mesh.frustumCulled = false;
+  const matrix = new THREE.Matrix4(), colour = new THREE.Color(), point = new THREE.Vector3();
+  mesh.setColorAt(0, colour);
+  const colours = mesh.instanceColor!;
+  colours.setUsage(THREE.DynamicDrawUsage);
+  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  group.add(mesh);
+  const palette = Array.from({ length: FRUIT_COLOURS.length + 1 }, (_, i) => {
+    const rgb = clusterColour(FRUIT_COLOURS[i]?.[1] ?? FRUIT_COLOUR_DEFAULT);
+    return new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace);
+  });
+  const ids = new Int32Array(MAX_FEED), last = new Int32Array(MAX_FEED);
+  let trees: Tree[] | null = null, lastCount = -1;
+  return (world: World, entries: Feeds, count: number, claim: boolean) => {
+    let changed = claim || trees !== world.trees || lastCount !== count;
+    for (let i = 0; i < count; i++) {
+      let j = i;
+      while (j > 0 && ids[j - 1] > entries[i].id) { ids[j] = ids[j - 1]; j--; }
+      ids[j] = entries[i].id;
+    }
+    for (let i = 0; i < count; i++) if (ids[i] !== last[i]) changed = true;
+    if (!changed) return;
+    last.set(ids); lastCount = count; trees = world.trees;
+    let n = 0;
+    for (let i = 0; i < count; i++) {
+      const t = treeById(trees, ids[i]), pieces = offsets.get(ids[i]);
+      if (!t || !pieces) continue;
+      let index = 0;
+      while (index < FRUIT_COLOURS.length && !FRUIT_COLOURS[index][0].test(t.species)) index++;
+      for (let j = 0; j < pieces.length; j += 4) {
+        const x = t.position[0] + t.canopy * pieces[j], z = t.position[2] + t.canopy * pieces[j + 1];
+        const radius = pieces[j + 2];
+        if (!seatFruit(terrain, trunks, half, point.set(x, radius, z))) continue;
+        matrix.elements[0] = matrix.elements[5] = matrix.elements[10] = radius;
+        matrix.setPosition(point);
+        mesh.setMatrixAt(n, matrix);
+        colour.copy(palette[index]).multiplyScalar(pieces[j + 3]);
+        mesh.setColorAt(n++, colour);
+      }
+    }
+    mesh.count = n;
+    if (n) colours.needsUpdate = mesh.instanceMatrix.needsUpdate = true;
+  };
+}
+
+export function createFeeding(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMaterial' | 'feedOwner'>, group: THREE.Group,
+  uniforms: SharedUniforms, terrain: ScatterTerrain, trunks: Float32Array, slots: ReadonlyMap<number, number>,
+  limbs: ReadonlyMap<number, readonly Limb[]>, bases: ReadonlyMap<number, { x: number; z: number; g: number }>,
+  half: number, seed: number): Vegetation['updateFeeding'] {
+  const scatter = createScatter(kit, group, terrain, trunks, half, seed, slots);
+  const act: DrawnAct = { action: 'forage', targetId: -1, about: false, way: 0 };
+  const position = new THREE.Vector3(), anchor = new THREE.Vector3();
+  let current = feedEntries(), previous = feedEntries(), previousCount = 0;
+
+  function select(world: World, source: FeedSource, focus: THREE.Vector3) {
+    let count = 0;
+    for (let i = 0; i < world.chimps.length; i++) {
+      const chimp = world.chimps[i];
+      if (!chimp.alive || !source.drawnAct?.(chimp.id, act) || act.action !== 'forage' || act.about || act.way !== 0) continue;
+      const id = act.targetId, slot = slots.get(id), base = bases.get(id), list = limbs.get(id);
+      if (slot === undefined || !base || !list) continue;
+      const tree = treeById(world.trees, id);
+      if (!tree || !(cropShare(tree) > 0) || !source.getPosition(chimp.id, position) ||
+          !Number.isFinite(position.x + position.y + position.z) ||
+          position.y - base.g < Math.max(1, 0.45 * tree.height - 0.3) ||
+          (position.x - base.x) ** 2 + (position.z - base.z) ** 2 > (tree.canopy + 0.3) ** 2 ||
+          !selectedBranch(list, id, chimp.id, anchor) || !Number.isFinite(anchor.x + anchor.y + anchor.z)) continue;
+
+      const distance = (base.x - focus.x) ** 2 + (base.z - focus.z) ** 2;
+      let at = feedIndex(current, count, id);
+      if (at >= 0) {
+        if (current[at].chimp <= chimp.id) continue;
+      } else {
+        at = count;
+        while (at > 0) {
+          const other = current[at - 1];
+          if (other.distance < distance || (other.distance === distance && other.id < id)) break;
+          at--;
+        }
+        if (at === MAX_FEED) continue;
+        count = Math.min(count + 1, MAX_FEED);
+        const spare = current[count - 1];
+        for (let j = count - 1; j > at; j--) current[j] = current[j - 1];
+        current[at] = spare;
+      }
+      const entry = current[at];
+      entry.id = id; entry.slot = slot; entry.chimp = chimp.id; entry.distance = distance; entry.active = true;
+      let nearest = Infinity;
+      for (let j = 0; j < list.length; j++) {
+        const end = list[j].b, d = (end.x - anchor.x) ** 2 + (end.z - anchor.z) ** 2;
+        if (d < nearest) { nearest = d; entry.x = end.x; entry.z = end.z; }
+      }
+    }
+    return count;
+  }
+
+  return (world, source, focus, dt, reducedMotion) => {
+    const claim = kit.feedOwner !== group;
+    kit.feedOwner = group;
+    const reader = group.visible && source?.drawnAct ? source : null;
+    if (claim || !reader) previousCount = 0;
+    const active = reader ? select(world, reader, focus) : 0;
+    scatter(world, current, active, claim);
+    let used = 0;
+    if (!reducedMotion) {
+      const attack = 1 - Math.exp(-dt / 0.08), decay = Math.exp(-dt / 0.16);
+      for (; used < active; used++) {
+        const entry = current[used], index = feedIndex(previous, previousCount, entry.id);
+        const strength = index < 0 ? 0 : previous[index].strength;
+        entry.strength = strength + (1 - strength) * attack;
+      }
+      for (let j = 0; j < previousCount && used < MAX_FEED; j++) {
+        const old = previous[j], strength = old.strength * decay;
+        if (strength < 0.01 || feedIndex(current, active, old.id) >= 0) continue;
+        const entry = current[used++];
+        entry.id = old.id; entry.slot = old.slot; entry.x = old.x; entry.z = old.z;
+        entry.strength = strength; entry.active = false;
+      }
+    }
+    for (let i = 0; i < MAX_FEED; i++) {
+      const lane = uniforms.uFeed.value[i], entry = current[i];
+      if (i < used) lane.set(entry.x, entry.z, entry.slot, entry.strength);
+      else lane.set(0, 0, 0, 0);
+    }
+    uniforms.uFeedCount.value = previousCount = used;
+    const swap = current; current = previous; previous = swap;
   };
 }

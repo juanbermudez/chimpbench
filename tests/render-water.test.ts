@@ -81,3 +81,196 @@ test('a site on the stream bank has no pool, and the 160 m map has none', () => 
   assert.equal(ts.pools.length, 0);
   assert.equal(ts.poolDistance(0, 0), Infinity);
 });
+
+import { BIPLANAR_GLSL, RAIN_GLSL, patchMaterial } from '../src/render/env/shared';
+import { createCanopyMaterial, createGroundMaterial } from '../src/render/env/terrain';
+import { createOverviewCanopy } from '../src/render/env/overview';
+import { createRainAtlas, packLeafDetail, packLitterNormals } from '../src/render/env/textures';
+
+function patched(material: THREE.Material) {
+  const lib = material instanceof THREE.MeshDepthMaterial ? THREE.ShaderLib.depth : THREE.ShaderLib.standard;
+  const uniforms: Record<string, THREE.IUniform> = {};
+  const shader = { uniforms, defines: {}, vertexShader: lib.vertexShader, fragmentShader: lib.fragmentShader };
+  Reflect.apply(material.onBeforeCompile, material, [shader, null]);
+  return shader;
+}
+
+test('water windows borrow one atlas, own independent circular emitters and debug the final current', () => {
+  const terrain = windowAt(field, 0, 0), atlas = createRainAtlas(95);
+  terrain.rainAtlas = atlas;
+  let disposed = 0;
+  atlas.addEventListener('dispose', () => disposed++);
+  const owners = [new Owner(), new Owner()];
+  const [a, b] = owners.map(owner => createWater(terrain, uniforms, owner, true, 164));
+  assert.equal(uniforms.uDebugFlow.value, 0);
+  const shaders = [a, b].map(w => {
+    const m = w.mesh.material;
+    assert.ok(m instanceof THREE.MeshStandardMaterial);
+    const shader = patched(m), fs = shader.fragmentShader;
+    assert.equal(shader.uniforms.uRainAtlas.value, atlas);
+    assert.equal(shader.uniforms.uDebugFlow, uniforms.uDebugFlow);
+    assert.ok(fs.includes(RAIN_GLSL) && fs.includes('speed / 1.02') && fs.includes('dot(fw,flow) < cos(radians(20.0))'));
+    assert.ok(fs.includes('pool ? vec3(0.5,0.5,0.0)') && fs.includes('vec3(1.0,0.0,1.0)'));
+    assert.ok(fs.indexOf('envRain(rainUV') < fs.indexOf('age > 2.5') && fs.includes('age * 0.35'));
+    assert.ok(fs.indexOf('outgoingLight = turned') > fs.indexOf('vec3 outgoingLight'));
+    assert.equal(fs.match(/#include <opaque_fragment>/g)?.length, 1);
+    assert.ok(!fs.includes('uCanopyBounce.xyz'));
+    const key = m.customProgramCacheKey(), version = m.version;
+    assert.match(key, /^env-ws2-v2:.*:mgogo-water-v4$/);
+    uniforms.uDebugFlow.value = 1;
+    assert.equal(patched(m).fragmentShader, fs);
+    assert.equal(m.customProgramCacheKey(), key);
+    assert.equal(m.version, version);
+    uniforms.uDebugFlow.value = 0;
+    return shader;
+  });
+  for (let i = 0; i < 17; i++) a.ripple(i, 8, 2, i / 10);
+  b.ripple(5, 6, 0.5, 1);
+  const ar = shaders[0].uniforms.uRipples.value, br = shaders[1].uniforms.uRipples.value;
+  assert.equal(ar.length, 16);
+  assert.equal(shaders[0].uniforms.uStones.value.length, 24);
+  assert.deepEqual(ar[0].toArray(), [16, 8, 1.6, 1]);
+  assert.deepEqual(br[0].toArray(), [5, 6, 1, 0.5]);
+  assert.equal(br[1].w, 0);
+  owners.forEach(o => o.dispose());
+  assert.equal(disposed, 0);
+  atlas.dispose();
+  assert.equal(disposed, 1);
+});
+
+test('leaf relief flips once, stays inside cells and erodes coverage twice', () => {
+  const size = 16, pixels = new Uint8ClampedArray(size * size * 4);
+  const offset = (x: number, y: number) => 4 * (y * size + x);
+  for (let y = 0; y < 8; y++) for (let x = 0; x < size; x++) {
+    pixels.set([x === 3 || x >= 8 ? 230 : 89, 0, 0, 255], offset(x, y));
+  }
+  const data = packLeafDetail(pixels, size);
+  const at = (x: number, y: number) => [...data.slice(offset(x, y), offset(x, y) + 4)];
+  assert.deepEqual(at(3, 3), [128, 128, 0, 0]);
+  assert.deepEqual(at(3, 11), [128, 128, 230, 255]);
+  assert.deepEqual(at(7, 11), [128, 128, 89, 0]);
+  assert.equal(at(6, 11)[3], 128);
+  assert.ok(at(2, 11)[0] < 128 && at(4, 11)[0] > 128);
+  pixels[offset(3, 4) + 3] = 0;
+  const hole = packLeafDetail(pixels, size);
+  assert.equal(hole[offset(2, 11)], 128);
+  assert.equal(hole[offset(3, 10) + 1], 128);
+  const litter = packLitterNormals(pixels, size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const h = (u: number, v: number) => pixels[offset((u + size) % size, (v + size) % size)] / 255;
+    const dx = 2.2 * (h(x - 1, y) - h(x + 1, y)), dy = 2.2 * (h(x, y + 1) - h(x, y - 1));
+    const len = Math.hypot(dx, dy, 1), j = offset(x, size - 1 - y);
+    assert.deepEqual([...litter.slice(j, j + 4)], [...[dx, dy, 1].map(n => Math.floor((n / len * 0.5 + 0.5) * 255)), pixels[offset(x, y)]]);
+  }
+});
+
+test('ground shares one hex height sample with its normals, keeps wet masks and projects steep surfaces', () => {
+  const owner = new Owner(), texture = new THREE.Texture();
+  const ground = createGroundMaterial(uniforms, owner, { albedo: texture, normal: texture }, texture);
+  const fs = patched(ground).fragmentShader;
+  assert.match(ground.customProgramCacheKey(), /:mgogo-ground-v5$/);
+  assert.equal(fs.match(/gHexSample\( uLitterN/g)?.length, 1);
+  assert.equal(fs.match(/textureGrad\( uLitterN/g)?.length, 2);
+  assert.ok(fs.includes('gDx.xz/0.6') && fs.includes('gDy.xz/0.17'));
+  assert.ok(fs.includes(BIPLANAR_GLSL) && fs.includes(RAIN_GLSL));
+  assert.ok(fs.includes('envSplat(p,vec4(litterH') && fs.includes('if (slopeProj > 0.4)'));
+  assert.ok(fs.includes('outgoingLight = vec3(gd.r,gTrail,gPuddle)'));
+  assert.ok(fs.indexOf('0.12, gPuddle') < fs.indexOf('roughnessFactor * 0.42'));
+  assert.ok(fs.indexOf('vec3( 0.35 )') < fs.indexOf('envSkyVisibility(vEnvWorld, localCover)'));
+  const log = patchMaterial(new THREE.MeshStandardMaterial({ map: texture, normalMap: texture }), uniforms, { log: true, fade: 'wood' });
+  const shader = patched(log);
+  assert.equal(shader.fragmentShader.match(/envTap\(map,/g)?.length, 2);
+  assert.ok(!shader.fragmentShader.includes('#include <map_fragment>') && !shader.fragmentShader.includes('#include <normal_fragment_maps>'));
+  assert.ok(shader.fragmentShader.indexOf('dFdx(vLogP)') < shader.fragmentShader.indexOf('envEdgeW'));
+  assert.ok(shader.vertexShader.includes('R*(objectNormal/S)'));
+  assert.throws(() => patchMaterial(log, uniforms, { log: true, stone: true }));
+  assert.throws(() => patchMaterial(log, uniforms, { log: true, bark: true }));
+  const stone = patched(patchMaterial(new THREE.MeshStandardMaterial(), uniforms, { stone: true }));
+  assert.ok(stone.fragmentShader.includes('envMineral(vEnvNormal') && !stone.fragmentShader.includes('envS2'));
+  owner.dispose();
+});
+
+function splat(priors: number[], height: number[]) {
+  const total = priors.reduce((a, b) => a + Math.max(0, b), 0);
+  if (total <= 1e-6) return [1, 0, 0, 0];
+  const p = priors.map(v => Math.max(0, v) / total);
+  const s = p.map((v, i) => v + 0.35 * Math.min(1, Math.max(0, height[i])));
+  const max = Math.max(...s.filter((_, i) => p[i] > 0));
+  const w = p.map((v, i) => v * Math.max(0, s[i] - max + 0.2));
+  const sum = w.reduce((a, b) => a + b, 0);
+  return sum <= 1e-6 ? p : w.map(v => v / sum);
+}
+
+test('height weights are conservative, suppress absent layers and let the raised surface win', () => {
+  const zero = [0, 0, 0, 0];
+  for (let i = 0; i < 4; i++) {
+    const one = zero.slice(); one[i] = 1;
+    assert.deepEqual(splat(one, [1, 1, 1, 1]), one);
+  }
+  assert.deepEqual(splat(zero, zero), [1, 0, 0, 0]);
+  assert.deepEqual(splat([1, 1, 0, 0], [1, 0, 1, 1]), [1, 0, 0, 0]);
+  assert.deepEqual(splat([1, 1, 0, 0], [0, 1, 0, 0]), [0, 1, 0, 0]);
+  assert.deepEqual(splat([1, 1, 0, 0], [0, 0, 1, 1]), [0.5, 0.5, 0, 0]);
+  for (let i = 1; i < 2000; i++) {
+    const w = splat(zero.map((_, j) => Math.sin(i * (j + 1))), zero.map((_, j) => Math.cos(i + j)));
+    assert.ok(w.every(x => x >= 0 && Number.isFinite(x)));
+    assert.ok(Math.abs(w.reduce((a, b) => a + b) - 1) < 1e-6);
+  }
+});
+
+test('biplanar final colour is continuous at unit-normal ties including the neutral diagonal', () => {
+  const signal = (normal: THREE.Vector3) => {
+    const a = normal.clone().normalize().toArray().map(Math.abs);
+    const [i, j] = [0, 1, 2].sort((x, y) => a[y] - a[x]);
+    const scores = [i, j].map(k => (Math.max(0, a[k] - Math.sqrt(1 / 3)) / (1 - Math.sqrt(1 / 3))) ** 2);
+    const sum = scores[0] + scores[1], w = scores.map(v => sum > 1e-10 ? v / sum : 0.5);
+    assert.ok(Math.abs(w[0] + w[1] - 1) < 1e-10);
+    const c = [0, 0.4, 1];
+    return THREE.MathUtils.lerp(0.5, c[i] * w[0] + c[j] * w[1], THREE.MathUtils.smoothstep(sum, 1e-8, 0.0025));
+  };
+  assert.equal(signal(new THREE.Vector3(1, 1, 1)), 0.5);
+  for (const axis of [0, 1, 2]) for (const sign of [-1, 1]) {
+    const n = new THREE.Vector3().setComponent(axis, sign);
+    assert.equal(signal(n), [0, 0.4, 1][axis]);
+    for (const v of [0, 0.5, 0.99999, 1, 1.00001, 1.02, 2]) {
+      const fixture = new THREE.Vector3(0.001, 0.001, 0.001).setComponent(axis, sign * v * 0.001).normalize();
+      const d = n.clone().setComponent(axis, 0).setComponent((axis + 1) % 3, 1e-6);
+      assert.ok(Math.abs(signal(fixture.clone().add(d)) - signal(fixture.clone().sub(d))) < 0.002);
+    }
+  }
+  for (const [slope, k] of [[0.4, 0], [0.45, 0.5], [0.5, 1]]) assert.ok(Math.abs(THREE.MathUtils.smoothstep(slope, 0.4, 0.5) - k) < 1e-8);
+  const scale = new THREE.Vector3(12, 0.25, 0.2625), rotation = new THREE.Matrix4().makeRotationY(0.8);
+  const matrix = rotation.clone().scale(scale);
+  const n = new THREE.Vector3(1, 2, -3);
+  const analytic = n.clone().applyNormalMatrix(new THREE.Matrix3().getNormalMatrix(matrix));
+  const neutral = n.clone().divide(scale).transformDirection(rotation);
+  assert.ok(analytic.distanceTo(neutral) < 1e-10);
+});
+
+test('only the three field canopies address global fruit texels before discard and tint once before territory', () => {
+  const owner = new Owner();
+  const materials = [createCanopyMaterial(uniforms, owner), createCanopyMaterial(uniforms, owner, true),
+    ...[false, true].map(cap => createOverviewCanopy(owner, uniforms, { value: new THREE.Vector3() }, { value: 0 }, cap))];
+  assert.equal(new Set(materials.map(m => m.customProgramCacheKey())).size, 4);
+  assert.ok(!patched(materials[0]).fragmentShader.includes('uFieldFruit'));
+  for (const m of materials.slice(1)) {
+    const s = patched(m), fs = s.fragmentShader;
+    assert.equal(s.uniforms.uFieldFruit, uniforms.uFieldFruit);
+    assert.equal(s.uniforms.uFieldFruitParams, uniforms.uFieldFruit.params);
+    assert.equal(fs.match(/textureGrad\(uFieldFruit/g)?.length, 1);
+    assert.ok(fs.includes('ffUV = vEnvWorld.xz * uFieldFruitParams.x + 0.5'));
+    assert.ok(fs.includes('isOrthographic && uFieldFruitParams.y > 0.0'));
+    assert.ok(fs.includes('strength*ff.rgb') && !fs.includes('strength*ff.rgb*ff.a'));
+    if (fs.includes('uHole')) {
+      assert.ok(fs.indexOf('dFdx(ffUV)') < fs.indexOf('discard;'));
+      assert.ok(fs.indexOf('strength*ff.rgb') < fs.indexOf('vec3 ovEdge'));
+    }
+  }
+  assert.equal(materials[3].depthWrite, false);
+  assert.equal(materials[3].transparent, true);
+  const bytes = (n: number) => 4 * (4 * n * n - 1) / 3;
+  assert.deepEqual([1024, 256, 512].map(bytes), [5592404, 349524, 1398100]);
+  assert.equal(bytes(1024) + bytes(256), 5941928);
+  assert.equal(bytes(1024) + bytes(256) + bytes(512), 7340028);
+  owner.dispose();
+});

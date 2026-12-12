@@ -310,3 +310,155 @@ test('the interface key: fruit line by zoom on the field map, memory line while 
   assert.deepEqual(fruitKeyState('overview', 900, 900, false, true, true), { fruit: '', memory: false }, 'layer off');
   assert.deepEqual(fruitKeyState('overview', 99, 900, true, false, true), { fruit: '', memory: true }, 'the small map has no map marks');
 });
+
+import * as THREE from 'three';
+import { readFileSync } from 'node:fs';
+import { FRUIT_MAX_CELLS, FRUIT_MAX_TREES, MARK_SPECIES, fallenUnit, packFieldFruit, splatFieldFruit } from '../src/render/env/fruit';
+import { createSharedUniforms, Owner } from '../src/render/env/shared';
+import { createFruitLayer } from '../src/render/env/overview';
+import { groundSurface } from '../src/render/env/terrain';
+import { seatFruit } from '../src/render/env/vegetation';
+
+test('the pure fruit API preserves caller buffers, exact mark lanes, caps and expanded WS4 buffers', () => {
+  const source = readFileSync(new URL('../src/render/env/fruit.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /from ['"]three/);
+  const rgb = [0, 0, 0];
+  for (const fn of [hexBytes, clusterColour, markColour, tintColour]) assert.equal(fn('#e0582a', rgb), rgb);
+  assert.equal(MARK_STRIDE, 6);
+  assert.equal(MARK_SPECIES, 16);
+  const marks = createFruitMarks(8000);
+  const ts = [tree(9, 0, 0, 0.079), tree(10, -4000, -4000, 0.08)];
+  assert.equal(fruitMarks(ts, 8000, marks, () => 7), marks);
+  assert.equal(marks.nTrees, 1);
+  assert.deepEqual([...marks.trees.slice(0, 6)], [-4000, -4000, Math.fround(0.08), 20, 7, 1]);
+  assert.deepEqual([...marks.cells.slice(0, 6)], [-3875, -3875, Math.fround(0.08), 0, 7, 0]);
+  const many = Array.from({ length: 6145 }, (_, i) => tree(100001 + i, i % 64 * 250 - 8000, Math.floor(i / 64) * 250 - 8000, 1));
+  const wide = createFruitMarks(16000);
+  fruitMarks(many, 16000, wide, () => 1);
+  assert.equal(wide.nCells, 2048);
+  assert.equal(wide.nCells, FRUIT_MAX_CELLS);
+  assert.equal(wide.nTrees, FRUIT_MAX_TREES);
+  assert.equal(wide.dropped, 1);
+  const expanded = wide.trees = new Float32Array(6145 * MARK_STRIDE);
+  assert.equal(fruitMarks(many, 16000, wide, () => 1).trees, expanded);
+  assert.equal(wide.nTrees, 6145);
+  assert.equal(wide.dropped, 0);
+  assert.equal(expanded[expanded.length - 1], 6144);
+  assert.equal(wide.signature, many.length + cropSignaturePart(many, 0, 5000) + cropSignaturePart(many, 5000, many.length));
+});
+
+test('whole-field splats clamp at 8 km corners and pack linear premultiplied colour once', () => {
+  const scratch = { sums: new Float32Array(4 * 512 ** 2), touched: new Uint32Array(512 ** 2), count: 0 };
+  const bytes = new Uint8Array(scratch.sums.length);
+  for (const x of [-4000, 4000]) for (const z of [-4000, 4000]) {
+    splatFieldFruit(scratch, x, z, 1 / 8000, 0.25, 1, 0, 0);
+    splatFieldFruit(scratch, x, z, 1 / 8000, 0.5, 0, 0, 1);
+  }
+  for (const x of [NaN, Infinity, -4001, 4001]) splatFieldFruit(scratch, x, 0, 1 / 8000, 1, 0, 1, 0);
+  splatFieldFruit(scratch, 0, 0, 1 / 8000, 0, 1, 0, 0);
+  assert.equal(scratch.count, 4);
+  packFieldFruit(scratch, bytes);
+  for (const pixel of [0, 511, 511 * 512, 512 ** 2 - 1])
+    assert.deepEqual([...bytes.slice(pixel * 4, pixel * 4 + 4)], [64, 0, 128, 191]);
+  splatFieldFruit(scratch, 0, -2000, 1 / 8000, 1, 1, 0, 0);
+  assert.equal(scratch.count, 8);
+  assert.equal(scratch.sums[4 * (127 * 512 + 255) + 3], 0.25);
+  splatFieldFruit(scratch, 4000, 4000, 1 / 8000, 1.25, 0, 1, 0);
+  packFieldFruit(scratch, bytes);
+  assert.deepEqual([...bytes.slice(-4)], [32, 159, 64, 255]);
+});
+
+test('one rolling field publisher handles hidden marks, offsetting crops, overflow and mid-pass replacement', () => {
+  const world = createWorld(48), owner = new Owner();
+  world.size = 8000;
+  world.trees = Array.from({ length: 6145 }, (_, i) => tree(100001 + i, 0, 0, 1));
+  world.trees[0] = tree(100001, -4000, -4000, 0.5);
+  world.trees[7] = tree(100008, 4000, -4000, 0.5);
+  world.trees[6144] = tree(106145, 4000, 4000, 1, 1, 'Celtis');
+  const u = createSharedUniforms(new THREE.Texture(), new THREE.Texture()), cell = u.uFieldFruit;
+  const layer = createFruitLayer(world, owner, cell), legacy = createFruitLayer(world, owner);
+  const frame = { camera: new THREE.OrthographicCamera(), hf: 20, perspective: false, viewW: 1440, viewH: 900, daylight: 1, on: true };
+  const texture = cell.value;
+  assert.ok(texture instanceof THREE.DataTexture && texture.image.data instanceof Uint8Array);
+  assert.ok(texture.generateMipmaps && !texture.premultiplyAlpha && !texture.flipY);
+  assert.equal(texture.colorSpace, THREE.NoColorSpace);
+  const bytes = texture.image.data, initial = bytes.slice(), version = texture.version;
+  assert.equal(bytes[bytes.length - 1], 255);
+  const rgb = tintColour(fruitColour('Celtis'));
+  const c = new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace);
+  assert.deepEqual([...bytes.slice(-4, -1)], c.toArray().map(x => Math.round(x * 255)));
+  assert.equal(layer.stats().dropped, 1);
+  assert.equal(layer.stats().trees, 6144);
+  const before = cropSignature(world.trees);
+  world.trees[0].fruit = 0.75; world.trees[7].fruit = 0.25;
+  assert.equal(cropSignature(world.trees), before);
+  const tick = (n: number) => { for (let i = 0; i < n; i++) layer.update(world, frame); };
+  tick(29);
+  assert.equal(layer.mesh.visible, false);
+  assert.deepEqual(cell.params.value.toArray(), [1 / 8000, 0.55]);
+  assert.deepEqual(bytes, initial);
+  assert.equal(texture.version, version);
+  tick(1);
+  assert.equal(texture.version, version + 1);
+  assert.ok(bytes[3] > initial[3] && bytes[511 * 4 + 3] < initial[511 * 4 + 3]);
+  assert.equal(layer.stats().rebuilds, 2);
+  tick(30);
+  assert.equal(texture.version, version + 1);
+  frame.on = false;
+  world.trees[6144].fruit = 0;
+  tick(30);
+  assert.equal(cell.params.value.y, 0);
+  assert.equal(bytes[bytes.length - 1], 0);
+  frame.on = true; frame.perspective = true;
+  tick(2);
+  assert.equal(cell.params.value.y, 0);
+  world.trees = [tree(9, -4000, 4000, 1)];
+  tick(1);
+  assert.equal(bytes[3], 0);
+  assert.equal(bytes[511 * 512 * 4 + 3], 255);
+  assert.equal(layer.stats().trees, 1);
+  frame.perspective = false; frame.hf = 700;
+  legacy.update(world, frame);
+  assert.equal(legacy.stats().trees, 1);
+  world.trees[0].fruit = 0;
+  tick(1);
+  assert.ok(bytes.every(x => !x));
+  const emptyVersion = texture.version;
+  world.trees = [];
+  tick(2);
+  assert.equal(texture.version, emptyVersion);
+  assert.equal(layer.stats().trees, 0);
+  assert.equal(cell.value, texture);
+  assert.equal(cell.params.value.y, 0.55);
+  assert.equal(layer.mesh.visible, true);
+  owner.dispose();
+});
+
+test('scatter follows both rendered triangles and rejects water, trunks, steep slopes and off-mesh candidates', () => {
+  const position = new THREE.BufferAttribute(new Float32Array(27), 3);
+  for (const [i, y] of [2, 2.1, 2, 2.2, 2.4, 2, 2, 2, 2].entries()) position.setY(i, y);
+  const surfaceAt = groundSurface(position, 1, 11, -9);
+  const point = new THREE.Vector3();
+  assert.ok(surfaceAt(10.25, -9.75, point));
+  assert.ok(point.distanceTo(new THREE.Vector3(2.075, 0.1, 0.2)) < 1e-6);
+  assert.ok(surfaceAt(10.75, -9.25, point));
+  assert.ok(point.distanceTo(new THREE.Vector3(2.275, 0.2, 0.3)) < 1e-6);
+  assert.ok(surfaceAt(12, -8, point));
+  assert.equal(surfaceAt(12.01, -8, point), false);
+  const terrain = { origin: [11, -9] as [number, number], height: () => 2, trailAt: () => 1, river: { width: 1 },
+    riverDistance: () => 10, poolDistance: () => 10 };
+  const empty = new Float32Array(), x = 10.75, z = -9.25;
+  assert.ok(seatFruit({ ...terrain, surfaceAt }, empty, 1, point.set(x, 0.05, z)));
+  assert.ok(Math.abs(point.y - 2.275 - 0.05 * Math.sqrt(1.13)) < 1e-6);
+  assert.ok(seatFruit(terrain, empty, 1, point.set(x, 0.05, z)));
+  assert.equal(point.y, 1.97);
+  assert.equal(seatFruit(terrain, new Float32Array([x, z, 0.5, 5]), 1, point.set(x, 0.05, z)), false);
+  for (const invalid of [NaN, Infinity, 13]) assert.equal(seatFruit(terrain, empty, 1, point.set(invalid, 0.05, z)), false);
+  for (const bad of [{ poolDistance: () => 0.1 }, { riverDistance: () => 1.25 }, { height: () => 0.32 },
+    { height: () => NaN }, { height: (u: number) => u }, { surfaceAt: () => false }]) {
+    assert.equal(seatFruit({ ...terrain, ...bad }, empty, 1, point.set(x, 0.05, z)), false);
+  }
+  const pieces = Array.from({ length: 6 }, (_, i) => fallenUnit(48, 100001, i, 71));
+  assert.equal(new Set(pieces).size, 6);
+  assert.ok(pieces.every((v, i) => v >= 0 && v < 1 && v === fallenUnit(48, 100001, i, 71)));
+});

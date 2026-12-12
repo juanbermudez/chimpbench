@@ -1,4 +1,5 @@
 import type { Chimp, Tree } from '../../types';
+import { tileSeed } from './field';
 
 // Fruit you can see (stage W7; docs/staging/w7-fruit.md). Pure helpers: no three.js, no DOM, no allocation in the
 // functions the renderer calls per frame. Render-only: everything here reads World (tree.fruit, tree.maxFruit,
@@ -155,7 +156,12 @@ export function treeMarkPx(fruit: number): number { return 1.8 + 4.4 * Math.sqrt
 export function cellMarkPx(sum: number): number { return 1.6 + 8.4 * Math.sqrt(Math.min(1, Math.max(0, sum) / 10)); }
 /** 0..1 weight of the whole layer by frame height, and of the per-cell marks by metres per pixel. */
 export function mapLayerWeight(hf: number): number { const u = Math.min(1, Math.max(0, (hf - FRUIT_MAP_IN) / (FRUIT_MAP_FULL - FRUIT_MAP_IN))); return u * u * (3 - 2 * u); }
-export function cellWeight(metresPerPx: number): number { const u = Math.min(1, Math.max(0, (metresPerPx - FRUIT_CELLS_IN) / (FRUIT_CELLS_FULL - FRUIT_CELLS_IN))); return u * u * (3 - 2 * u); }
+export function cellWeight(metresPerPx: number): number { return cellWeightForView(metresPerPx, 1); }
+export function cellWeightForView(hf: number, viewH: number): number {
+  const metresPerPx = hf / Math.max(1, viewH);
+  const u = Math.min(1, Math.max(0, (metresPerPx - FRUIT_CELLS_IN) / (FRUIT_CELLS_FULL - FRUIT_CELLS_IN)));
+  return u * u * (3 - 2 * u);
+}
 
 /** Species the per-cell tally tells apart (the ninth and later share the last slot). */
 export const MARK_SPECIES = 16;
@@ -316,4 +322,53 @@ export function agoWords(hours: number): string {
   if (hours < 1) return `seen ${Math.round(hours * 60 / 5) * 5} min ago`;
   if (hours < 36) return `seen ${Math.round(hours)} h ago`;
   return `seen ${Math.round(hours / 24)} d ago`;
+}
+
+export interface FieldFruitScratch {
+  sums: Float32Array;
+  touched: Uint32Array;
+  count: number;
+}
+
+interface FieldFruitSample {
+  x: number; z: number; invSize: number; weight: number; r: number; g: number; b: number;
+}
+
+export function splatFieldFruit(out: FieldFruitScratch, x: number, z: number,
+  invSize: number, weight: number, r: number, g: number, b: number) {
+  splatFieldSample(out, { x, z, invSize, weight, r, g, b });
+}
+
+// Passing one reused sample avoids boxing seven floats per fruiting tree in Chrome.
+export function splatFieldSample(out: FieldFruitScratch, sample: FieldFruitSample) {
+  const { x, z, invSize, weight, r, g, b } = sample;
+  const u = x * invSize + 0.5, v = z * invSize + 0.5;
+  if (!(invSize > 0 && weight > 0 && u >= 0 && u <= 1 && v >= 0 && v <= 1)
+      || !Number.isFinite(weight + r + g + b)) return;
+  const tx = u * 512 - 0.5, ty = v * 512 - 0.5;
+  const ix = Math.floor(tx), iy = Math.floor(ty);
+  const fx = tx - ix, fy = ty - iy;
+  const sums = out.sums;
+  for (let j = 0; j < 2; j++) for (let i = 0; i < 2; i++) {
+    const w = weight * (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
+    if (w <= 0) continue;
+    const pixel = Math.max(0, Math.min(511, iy + j)) * 512 + Math.max(0, Math.min(511, ix + i));
+    const k = pixel * 4;
+    if (sums[k + 3] === 0) out.touched[out.count++] = pixel;
+    sums[k] += r * w; sums[k + 1] += g * w; sums[k + 2] += b * w; sums[k + 3] += w;
+  }
+}
+
+export function packFieldFruit(src: FieldFruitScratch, bytes: Uint8Array) {
+  for (let i = 0; i < src.count; i++) {
+    const k = src.touched[i] * 4, weight = src.sums[k + 3];
+    if (weight <= 0) continue;
+    const alpha = Math.min(1, weight);
+    for (let j = k; j < k + 3; j++) bytes[j] = Math.round(255 * Math.max(0, Math.min(1, alpha * src.sums[j] / weight)));
+    bytes[k + 3] = Math.round(255 * alpha);
+  }
+}
+
+export function fallenUnit(seed: number, treeId: number, piece: number, salt: number) {
+  return tileSeed(seed, treeId, piece, salt) / 4294967296;
 }
