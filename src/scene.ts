@@ -810,6 +810,8 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
         renderer.setRenderTarget(post.sceneTarget);
         renderer.shadowMap.needsUpdate = true;
         renderer.render(scene, rig.camera);
+      } catch (error) {
+        console.error(error);
       } finally {
         renderer.setRenderTarget(previous);
         if (vine && culled !== undefined) vine.frustumCulled = culled;
