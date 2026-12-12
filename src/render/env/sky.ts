@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
-import { BLOOM_THRESHOLD, HAZE_START_PERSPECTIVE, Owner, setAtmosphere, type EnvFrame, type SharedUniforms } from './shared';
+import { BLOOM_THRESHOLD, HAZE_START_PERSPECTIVE, Owner, setAtmosphere, type EnvFrame, type EnvState, type SharedUniforms } from './shared';
 
 // Sky, sun, moon and ambient light as one rig driven by EnvState. The
 // Preetham sky from three/addons is extended in place with overcast,
@@ -28,8 +28,8 @@ const SUN_DISC_CEILING = 40;
  * hand-set palette, and the sky is brought to it rather than the other way round so that the look inside the forest
  * does not change.
  */
-function horizonColor(altDeg: number, dayLevel: number, overcast: number, rain: number, out: THREE.Color) {
-  ramp(altDeg, FOG_COLOR, out);
+function horizonColor(env: EnvState, dayLevel: number, overcast: number, rain: number, out: THREE.Color) {
+  ramp(env, FOG_COLOR, out);
   return out.lerp(tmpA.setRGB(0.3, 0.34, 0.36).multiplyScalar(0.2 + dayLevel * 0.8), Math.min(1, overcast + rain * 0.3));
 }
 const HORIZON_BAND_CLEAR = 0.06, HORIZON_BAND_HAZE = 0.26;   // sine of elevation: about 3.4 and 15 degrees
@@ -55,26 +55,38 @@ const luma = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 /** Skyglow floor for the strategy view at night (linear irradiance multiplier on albedo). */
 const NIGHT_FLOOR_RTS = 0.08;
 const tmpA = new THREE.Color(); const tmpB = new THREE.Color();
-const ramp = (x: number, stops: [number, string][], out: THREE.Color) => {
-  if (x <= stops[0][0]) return out.set(stops[0][1]);
+// Passing the computed angle into each ramp boxed a new number per frame in Chrome.
+const ramp = (env: EnvState, stops: [number, number][], out: THREE.Color) => {
+  const x = THREE.MathUtils.radToDeg(env.sunAltitude);
+  if (x <= stops[0][0]) return out.setHex(stops[0][1]);
   for (let i = 1; i < stops.length; i++) {
     if (x <= stops[i][0]) {
       const t = (x - stops[i - 1][0]) / (stops[i][0] - stops[i - 1][0]);
-      return out.copy(tmpA.set(stops[i - 1][1])).lerp(tmpB.set(stops[i][1]), t * t * (3 - 2 * t));
+      return out.copy(tmpA.setHex(stops[i - 1][1])).lerp(tmpB.setHex(stops[i][1]), t * t * (3 - 2 * t));
     }
   }
-  return out.set(stops[stops.length - 1][1]);
+  return out.setHex(stops[stops.length - 1][1]);
 };
 
 // Palettes keyed by sun altitude in degrees.
-const SUN_COLOR: [number, string][] = [[-4, '#ff5a1e'], [1, '#ff6a2a'], [6, '#ff9a55'], [14, '#ffc98f'], [28, '#ffe9cf'], [50, '#fff6ea']];
+const SUN_COLOR: [number, number][] = [[-4, 0xff5a1e], [1, 0xff6a2a], [6, 0xff9a55], [14, 0xffc98f], [28, 0xffe9cf], [50, 0xfff6ea]];
 // Blue hour stays blue and bright enough to read: the sky, not the sun, lights the forest between −8° and 0°.
-const HEMI_SKY: [number, string][] = [[-18, '#233a6e'], [-9, '#34477e'], [-3, '#6a82b8'], [3, '#8a9cc4'], [14, '#a3bad2'], [40, '#a8c6e2']];
-const HEMI_GROUND: [number, string][] = [[-18, '#05070a'], [-2, '#241c1c'], [8, '#3b3322'], [30, '#3a4424']];
+const HEMI_SKY: [number, number][] = [[-18, 0x233a6e], [-9, 0x34477e], [-3, 0x6a82b8], [3, 0x8a9cc4], [14, 0xa3bad2], [40, 0xa8c6e2]];
+const HEMI_GROUND: [number, number][] = [[-18, 0x05070a], [-2, 0x241c1c], [8, 0x3b3322], [30, 0x3a4424]];
 // Mist stays cool against warm low sun: the contrast is what reads as dawn in a humid forest.
-const FOG_COLOR: [number, string][] = [[-18, '#0b1424'], [-8, '#1a2338'], [-2, '#56627e'], [3, '#9aaabb'], [9, '#bcc2c0'], [20, '#aebfc0'], [45, '#a3b6b6']];
+const FOG_COLOR: [number, number][] = [[-18, 0x0b1424], [-8, 0x1a2338], [-2, 0x56627e], [3, 0x9aaabb], [9, 0xbcc2c0], [20, 0xaebfc0], [45, 0xa3b6b6]];
+
+// Separate numeric cells keep V8 from boxing floats on every write to a mixed uniform shape.
+export class ScalarUniform implements THREE.IUniform<number> {
+  value = NaN;
+  constructor(value: number) { this.value = value; }
+}
 
 export interface SkyRig {
+  readonly canopyBounce: THREE.Vector4;
+  readonly sunColor: THREE.Color;
+  sunIntensity: number;
+  wetDay: number;
   sky: Sky; key: THREE.DirectionalLight; envTexture: THREE.Texture | null; hemi: THREE.HemisphereLight; flash: THREE.DirectionalLight;
   fog: THREE.Fog; exposure: number; fogColor: THREE.Color; keyIntensity: number; twilight: number;
   update(frame: EnvFrame, renderer: THREE.WebGLRenderer, scene: THREE.Scene, perspective: boolean): void;
@@ -87,6 +99,10 @@ export interface SkyRig {
 }
 
 export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
+  const slot = (uniforms as { uCanopyBounce?: { value: THREE.Vector4 } }).uCanopyBounce;
+  const canopyBounce = slot?.value ?? new THREE.Vector4(0, 0, 0, 0);
+  const bounceY = 0.2126 * 0.76 + 0.7152 * 1.12 + 0.0722 * 0.54;
+  canopyBounce.set(0.76 / bounceY, 1.12 / bounceY, 0.54 / bounceY, 0);
   const sky = new Sky();
   sky.scale.setScalar(9000);
   sky.frustumCulled = false;
@@ -98,7 +114,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   Object.assign(skyU, {
     uNight: { value: 0 }, uOvercast: { value: 0 }, uOvercastColor: { value: new THREE.Color() },
     uFlash: { value: 0 }, uMoonDir: { value: new THREE.Vector3(0, -1, 0) }, uSunDirW: { value: new THREE.Vector3(0, 1, 0) },
-    uMoonLight: { value: 0 }, uNightTint: { value: new THREE.Color('#0b1426') }, uSkyGain: { value: 0.5 },
+    uMoonLight: { value: 0 }, uNightTint: { value: new THREE.Color(0x0b1426) }, uSkyGain: { value: 0.5 },
     uSkyCeil: { value: SKY_CEILING }, uDiscCeil: { value: SUN_DISC_CEILING },
     // Stage W2: the horizon colour (= the fog colour), the height of the band painted with it (sine of elevation), the
     // dome's luminance floor (a colour whose luminance is the floor) and uDome, which switches the band, the floor and
@@ -106,6 +122,10 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
     uHorizon: { value: new THREE.Color() }, uHorizonBand: { value: HORIZON_BAND_CLEAR }, uSkyFloor: { value: new THREE.Color(0, 0, 0) }, uDome: { value: 1 },
     uMountain: { value: 1 },
   });
+  for (const name in skyU) {
+    const value = skyU[name].value;
+    if (typeof value === 'number') skyU[name] = new ScalarUniform(value);
+  }
   material.fragmentShader = material.fragmentShader
     .replace('void main() {', /* glsl */`
       uniform float uNight; uniform float uOvercast; uniform vec3 uOvercastColor; uniform float uFlash;
@@ -179,7 +199,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       col = skyShoulder( col, mix( uSkyCeil, uDiscCeil, sundisc ) );
       gl_FragColor = vec4( col, 1.0 );`);
 
-  const key = new THREE.DirectionalLight('#ffffff', 3);
+  const key = new THREE.DirectionalLight(0xffffff, 3);
   key.castShadow = true;
   key.shadow.mapSize.set(4096, 4096);
   key.shadow.camera.near = 1;
@@ -188,10 +208,10 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   key.shadow.normalBias = 0.06;
   key.shadow.radius = 2;
   key.name = 'key-light';
-  const hemi = new THREE.HemisphereLight('#a8c6e2', '#3a4424', 1.1);
-  const flash = new THREE.DirectionalLight('#c8d4ff', 0);
+  const hemi = new THREE.HemisphereLight(0xa8c6e2, 0x3a4424, 1.1);
+  const flash = new THREE.DirectionalLight(0xc8d4ff, 0);
   flash.position.set(40, 200, -60);
-  const fog = new THREE.Fog('#9fb5bb', 0.003, 0);
+  const fog = new THREE.Fog(0x9fb5bb, 0.003, 0);
   const fogColor = new THREE.Color();
 
   // PMREM environment from a private copy of the sky, refreshed when the light meaningfully changes.
@@ -207,18 +227,22 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   const sunColor = new THREE.Color(); const skyColor = new THREE.Color(); const groundColor = new THREE.Color();
   const keyColor = new THREE.Color();
   const overcastDome = new THREE.Color(); const overcastIbl = new THREE.Color();
-  let exposureTarget = 1;
   const flashPulses = [[0, 0.1, 1], [0.2, 0.08, 0.7], [0.38, 0.22, 1.1], [0.72, 0.14, 0.5]];
   let flashStart = -99;
   let lastLightning = NaN;
   let fallbackNextFlash = 0;
 
   const rig: SkyRig = {
+    canopyBounce, sunColor, sunIntensity: 0, wetDay: 0,
     sky, key, hemi, flash, fog, exposure: 1, fogColor, keyIntensity: 3, envTexture: null, twilight: 0,
     update(frame, renderer, scene, perspective) {
       const env = frame.env;
       const altDeg = THREE.MathUtils.radToDeg(env.sunAltitude);
       const cloud = env.cloud, rain = env.rain;
+      const dayGate = perspective ? env.daylight * (1 - env.night) : 0;
+      const wetDay = dayGate * THREE.MathUtils.smoothstep(rain, 0.25, 0.8) * THREE.MathUtils.smoothstep(cloud, 0.65, 0.95);
+      rig.wetDay = wetDay;
+      canopyBounce.w = dayGate * (0.045 + 0.035 * wetDay);
       // Sky model parameters: humid tropical haze even when clear.
       skyU.turbidity.value = 3.2 + cloud * 6 + rain * 4;
       skyU.rayleigh.value = THREE.MathUtils.lerp(1.6, 0.6, cloud);
@@ -239,7 +263,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       skyU.uMountain.value = (1 - THREE.MathUtils.smoothstep(cloud, 0.5, 0.8)) * (1 - Math.min(1, rain * 4));
       const dayLevel = THREE.MathUtils.smoothstep(altDeg, -8, 20);
       // The overcast dome is a share of the horizon colour (stage W2). The image-based light keeps the grey it had.
-      horizonColor(altDeg, dayLevel, overcast, rain, fogColor);
+      horizonColor(env, dayLevel, overcast, rain, fogColor);
       overcastDome.copy(fogColor).multiplyScalar(OVERCAST_DOME);
       overcastIbl.setRGB(0.05, 0.058, 0.062).multiplyScalar(0.06 + dayLevel * 0.94).lerp(tmpA.setRGB(0.012, 0.014, 0.02), rain * 0.5 * dayLevel);
       // The strategy camera is orthographic: it has no horizon and shows the dome only as the backdrop round the whole
@@ -261,7 +285,12 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       }
       let flashLevel = 0;
       const since = frame.elapsed - flashStart;
-      if (frame.weatherLayer && since < 1.2) for (const [t0, len, amp] of flashPulses) if (since >= t0 && since < t0 + len) flashLevel = Math.max(flashLevel, amp * (1 - (since - t0) / len));
+      if (frame.weatherLayer && since < 1.2) {
+        for (let i = 0; i < flashPulses.length; i++) {
+          const pulse = flashPulses[i], t = since - pulse[0];
+          if (t >= 0 && t < pulse[1]) flashLevel = Math.max(flashLevel, pulse[2] * (1 - t / pulse[1]));
+        }
+      }
       env.flash = flashLevel;
       skyU.uFlash.value = flashLevel;
       // The strike lights the whole scene from above: strong enough to read from the strategy camera.
@@ -269,10 +298,11 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       if (flashLevel > 0 && since < 0.02) flash.position.set((Math.random() - 0.5) * 200, 220, (Math.random() - 0.5) * 200);
 
       // Key light: the sun by day, the moon by night; both dim together at twilight so the swap never pops.
-      ramp(altDeg, SUN_COLOR, sunColor);
+      ramp(env, SUN_COLOR, sunColor);
       const clearness = 1 - 0.85 * Math.pow(cloud, 1.6);
       // Golden hour: keep most of the sun's strength down to ~2° so the warm low light lasts through 18:30–18:50.
       const sunI = 3.4 * (THREE.MathUtils.smoothstep(altDeg, -3.5, 3) * 0.72 + THREE.MathUtils.smoothstep(altDeg, 3, 22) * 0.28) * clearness * (1 - rain * 0.35);
+      rig.sunIntensity = sunI;
       const moonI = (perspective ? 0.95 : 0.7) * env.moonLight * (1 - cloud * 0.8) * env.night;
       if (sunI >= moonI) { keyColor.copy(sunColor); key.intensity = sunI; uniforms.uKeyDir.value.copy(env.sunDir); }
       else { keyColor.setRGB(0.55, 0.66, 1.0); key.intensity = moonI; uniforms.uKeyDir.value.copy(env.moonDir); }
@@ -282,8 +312,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       // castShadow stays on: toggling it changes every material's program (a 150 ms hitch at nightfall).
       // The scene skips shadow-map updates instead when the key light is negligible.
 
-      ramp(altDeg, HEMI_SKY, skyColor);
-      ramp(altDeg, HEMI_GROUND, groundColor);
+      ramp(env, HEMI_SKY, skyColor);
+      ramp(env, HEMI_GROUND, groundColor);
       const grey = tmpA.setRGB(0.62, 0.66, 0.68).multiplyScalar(0.25 + dayLevel * 0.75);
       skyColor.lerp(grey, overcast * 0.8);
       hemi.color.copy(skyColor);
@@ -292,8 +322,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       const skyLum = THREE.MathUtils.smoothstep(altDeg, -12, 4);
       const twilight = THREE.MathUtils.smoothstep(altDeg, -11, -2) * (1 - THREE.MathUtils.smoothstep(altDeg, -2, 7));
       const golden = THREE.MathUtils.smoothstep(altDeg, -3, 1) * (1 - THREE.MathUtils.smoothstep(altDeg, 4, 16)) * (1 - cloud * 0.6);
-      hemi.color.lerp(tmpA.set('#d9a07a'), golden * 0.35);
-      const skyLight = THREE.MathUtils.lerp((0.45 + env.moonLight * 0.35) * (perspective ? 1.6 : 1), 0.75, skyLum) * (1 + overcast * 0.6) * (1 + twilight * 0.9);
+      hemi.color.lerp(tmpA.setHex(0xd9a07a), golden * 0.35);
+      const skyLight = THREE.MathUtils.lerp((0.45 + env.moonLight * 0.35) * (perspective ? 1.6 : 1), 0.75, skyLum) * (1 + overcast * 0.6) * (1 + twilight * 0.9) * (1 + 0.08 * wetDay);
       hemi.intensity = skyLight + flashLevel * 2.5;
       // Dome floor: the radiance of a white card under this sky light plus a share of the sun, in the sky light's hue.
       const floorL = (1 - env.night) * (luma(hemi.color) * skyLight + SKY_FLOOR_SUN * luma(sunColor) * sunI) / Math.PI;
@@ -325,7 +355,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
 
       // Exposure: day-for-night keeps moonlit scenes readable; storms lift slightly.
       // Under-canopy perspective views need more day-for-night lift than the open strategy view.
-      exposureTarget = THREE.MathUtils.lerp(perspective ? 3.0 : 2.1, perspective ? 1.45 : 1.25, dayLevel) * (1 + overcast * 0.12) * (1 + rig.twilight * 0.35);
+      const exposureTarget = THREE.MathUtils.lerp(perspective ? 3.0 : 2.1, perspective ? 1.45 : 1.25, dayLevel) * (1 + overcast * 0.12) * (1 + rig.twilight * 0.35);
       rig.exposure += (exposureTarget - rig.exposure) * (1 - Math.exp(-frame.dt * 1.5));
       renderer.toneMappingExposure = rig.exposure * (1 + flashLevel * 0.6);
       // The Preetham sky is very bright in these units; IBL stays mostly a specular source (wet leaves, water).

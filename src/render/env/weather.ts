@@ -1,10 +1,11 @@
 import * as THREE from 'three';
 import { HAZE_START_PERSPECTIVE, WATER_LEVEL, Owner, rng, type EnvFrame, type SharedUniforms } from './shared';
+import { ScalarUniform } from './sky';
 import { createGlowTexture } from './textures';
 
 /** Perspective sun shafts reach ~63% of full glow this far (m) beyond the haze start, ~98% at twice it. Design assumption
  * (stylization): the canopy-gap shafts stay a mid- and background effect in close views. */
-const SHAFT_REACH = 25;
+export const SHAFT_REACH = 25;
 
 // GPU-animated atmosphere: rain streaks in a camera-following box, splash
 // rings on ground and water, understory fireflies at night, and sun shafts
@@ -53,8 +54,8 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
     uTime: uniforms.uTime, uHeight: uniforms.uHeight, uHeightHalf: uniforms.uHeightHalf, uOrigin: uniforms.uOrigin,
     uBoxCenter: { value: new THREE.Vector3() }, uBoxSize: { value: new THREE.Vector3(80, 40, 80) },
     uWindVec: { value: new THREE.Vector3() }, uFall: { value: 11 }, uLength: { value: 0.9 },
-    uPixelWorld: { value: 0.1 }, uOrtho: { value: 1 }, uViewDir: { value: new THREE.Vector3() },
-    uColor: { value: new THREE.Color() }, uOpacity: { value: 0 },
+    uPixelWorld: new ScalarUniform(0.1), uOrtho: { value: 1 }, uViewDir: { value: new THREE.Vector3() },
+    uColor: { value: new THREE.Color() }, uOpacity: new ScalarUniform(0),
   };
   const rainMaterial = owner.own(new THREE.ShaderMaterial({
     uniforms: rainUniforms,
@@ -109,7 +110,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   splashGeometry.instanceCount = 0;
   const splashUniforms = {
     uTime: uniforms.uTime, uHeight: uniforms.uHeight, uHeightHalf: uniforms.uHeightHalf, uOrigin: uniforms.uOrigin,
-    uBoxCenter: rainUniforms.uBoxCenter, uBoxSize: rainUniforms.uBoxSize, uColor: rainUniforms.uColor, uOpacity: { value: 0 },
+    uBoxCenter: rainUniforms.uBoxCenter, uBoxSize: rainUniforms.uBoxSize, uColor: rainUniforms.uColor, uOpacity: new ScalarUniform(0),
     uPixelWorld: rainUniforms.uPixelWorld, uSpeck: { value: 1 },
   };
   const splashMaterial = owner.own(new THREE.ShaderMaterial({
@@ -160,7 +161,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   const fireflyUniforms = {
     uTime: uniforms.uTime, uHeight: uniforms.uHeight, uHeightHalf: uniforms.uHeightHalf, uOrigin: uniforms.uOrigin,
     uBoxCenter: { value: new THREE.Vector3() }, uBoxSize: { value: new THREE.Vector3(90, 1, 90) },
-    uIntensity: { value: 0 }, uSize: { value: 30 }, uOrtho: { value: 1 }, uMap: { value: glow },
+    uIntensity: new ScalarUniform(0), uSize: new ScalarUniform(30), uOrtho: { value: 1 }, uMap: { value: glow },
   };
   const fireflyMaterial = owner.own(new THREE.ShaderMaterial({
     uniforms: fireflyUniforms,
@@ -207,7 +208,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   shaftGeometry.instanceCount = sites.length;
   const shaftUniforms = {
     uTime: uniforms.uTime, uHeight: uniforms.uHeight, uHeightHalf: uniforms.uHeightHalf, uOrigin: uniforms.uOrigin,
-    uKeyDir: uniforms.uKeyDir, uKeyColor: uniforms.uKeyColor, uIntensity: { value: 0 }, uOrtho: { value: 1 }, uViewDir: rainUniforms.uViewDir,
+    uKeyDir: uniforms.uKeyDir, uKeyColor: uniforms.uKeyColor, uIntensity: new ScalarUniform(0), uOrtho: { value: 1 }, uViewDir: rainUniforms.uViewDir,
   };
   const shaftMaterial = owner.own(new THREE.ShaderMaterial({
     uniforms: shaftUniforms,
@@ -261,7 +262,11 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       for (let i = 0; i < n; i++) {
         // Width and flicker phase hashed from the site, so a site keeps its shaft across windows.
         const h = Math.abs(Math.sin(next[i].x * 12.9898 + next[i].z * 78.233) * 43758.5453) % 1;
-        shaftData.set([next[i].x, next[i].z, 0.6 + h * 1.8, (h * 7.13) % 1], i * 4);
+        const offset = i * 4;
+        shaftData[offset] = next[i].x;
+        shaftData[offset + 1] = next[i].z;
+        shaftData[offset + 2] = 0.6 + h * 1.8;
+        shaftData[offset + 3] = (h * 7.13) % 1;
       }
       shaftGeometry.instanceCount = Math.max(1, n);
       shaftAttr.needsUpdate = true;
@@ -275,7 +280,8 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       rainUniforms.uPixelWorld.value = frame.pixelWorld;
       // Cloud shadows drift with the wind; strongest under broken cloud, uniform under overcast.
       const broken = THREE.MathUtils.smoothstep(env.cloud, 0.12, 0.45) * (1 - THREE.MathUtils.smoothstep(env.cloud, 0.8, 1.0));
-      uniforms.uCloudAmt.value = broken * 0.55 * env.daylight;
+      const cloudAmount = broken * 0.55 * env.daylight;
+      if (uniforms.uCloudAmt.value !== cloudAmount) uniforms.uCloudAmt.value = cloudAmount;
       uniforms.uCloudOffset.value.x += env.windDir.x * (0.3 + env.wind) * frame.dt * 0.0035;
       uniforms.uCloudOffset.value.y += env.windDir.y * (0.3 + env.wind) * frame.dt * 0.0035;
 
@@ -318,4 +324,3 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
     },
   };
 }
-
