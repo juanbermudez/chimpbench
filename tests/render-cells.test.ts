@@ -98,3 +98,338 @@ test('hysteresis: a cell joins inside GUARD_IN and leaves only beyond GUARD_OUT'
   assert.equal(updateVisible(boxes, 1, all, vis, 30, 49, 5), false, '39 m: stays');
   assert.equal(updateVisible(boxes, 1, all, vis, 30, 41 + GUARD_OUT, 5), true, 'beyond the leaving guard: leaves');
 });
+
+import { createCuller } from '../src/render/env/cells';
+import { Owner, createSharedUniforms, patchMaterial, prefixUploader, rng, type PatchOptions } from '../src/render/env/shared';
+import { createFeeding, crownTag, selectedBranch, vegetationFromTextures, type FeedSource } from '../src/render/env/vegetation';
+import { createWorld } from '../src/simulation';
+
+function patched(material: THREE.Material) {
+  const lib = material instanceof THREE.MeshDepthMaterial ? THREE.ShaderLib.depth : THREE.ShaderLib.standard;
+  const uniforms: Record<string, THREE.IUniform> = {};
+  const shader = { uniforms, defines: {}, vertexShader: lib.vertexShader, fragmentShader: lib.fragmentShader };
+  Reflect.apply(material.onBeforeCompile, material, [shader, null]);
+  return shader;
+}
+
+const shared = () => createSharedUniforms(new THREE.Texture(), new THREE.Texture());
+
+test('fruit repacks reuse their prefix across Three upload clears and pending updates', () => {
+  const attr = new THREE.InstancedBufferAttribute(new Float32Array(24), 3);
+  const upload = prefixUploader(attr);
+  const empty = attr.updateRanges;
+  upload(7);
+  const prefix = attr.updateRanges, record = prefix[0];
+  assert.deepEqual(prefix, [{ start: 0, count: 21 }]);
+  attr.clearUpdateRanges();
+  assert.equal(attr.updateRanges, empty);
+  assert.equal(attr.updateRanges.length, 0);
+  upload(5);
+  upload(2);
+  assert.equal(attr.updateRanges, prefix);
+  assert.equal(attr.updateRanges[0], record);
+  assert.deepEqual(attr.updateRanges, [{ start: 0, count: 6 }]);
+  assert.equal(attr.version, 3);
+});
+
+test('bounce shares one local cover lookup and enters only forest indirect diffuse before fill and cloud', () => {
+  const u = shared(), cell = u.uCanopyBounce;
+  assert.deepEqual(cell.value.toArray(), [0, 0, 0, 0]);
+  assert.notEqual(shared().uCanopyBounce.value, cell.value);
+  for (const forestAO of [true, false]) {
+    const s = patched(patchMaterial(new THREE.MeshStandardMaterial(), u, { forestAO, cloud: true, foliage: true }));
+    assert.equal(s.uniforms.uCanopyBounce, cell);
+    const fs = s.fragmentShader;
+    const body = fs.slice(fs.indexOf('float envSkyVisibility'), fs.indexOf('float envCloudShade'));
+    assert.equal(body.match(/texture2D/g)?.length, 2);
+    assert.ok(body.includes('localCover = smoothstep(0.15, 0.70, cover) * below;'));
+    assert.ok(body.includes('return envSkyVisibility(p, unusedCover)'));
+    assert.equal(fs.includes('uCanopyBounce.xyz'), forestAO);
+    if (forestAO) {
+      let at = -1;
+      for (const literal of ['envSkyVisibility(vEnvWorld, localCover)', 'indirectSpecular *= envSky', 'uCanopyBounce.xyz',
+        'diffuseColor.rgb * uFill', 'envCs = envCloudShade', 'float envAo', 'float envBack']) {
+        assert.ok(fs.indexOf(literal) > at, literal);
+        at = fs.indexOf(literal);
+      }
+    }
+  }
+  function cover(x: number, origin: number, b: number, height: number) {
+    const local = Math.abs(x - origin) <= 128 ? b : 0.75;
+    return THREE.MathUtils.smoothstep(local, 0.15, 0.70) * (1 - THREE.MathUtils.smoothstep(height, 2, 17));
+  }
+  assert.equal(cover(260, 250, 0, 2), 0);
+  assert.equal(cover(260, 250, 0.15, 2), 0);
+  assert.equal(cover(260, 250, 0.70, 2), 1);
+  assert.equal(cover(260, 0, 0, 9.5), 0.5);
+  assert.equal(cover(260, 250, 1, 17), 0);
+});
+
+test('selected branch preserves the legacy perch exactly and returns the chosen tapered segment at forks', () => {
+  const limbs = [
+    { a: new THREE.Vector3(-2, 2, 0), b: new THREE.Vector3(2, 4, 0), r: 0.2 },
+    { a: new THREE.Vector3(0, 2, -2), b: new THREE.Vector3(0, 4, 2), r: 0.4 },
+  ];
+  const out = new THREE.Vector3(), center = new THREE.Vector3(), axis = new THREE.Vector4();
+  for (const seed of [-9, 0, 1, 2, 15, 88]) {
+    const id = 100005;
+    const h = Math.abs(Math.sin(seed * 12.9898 + id * 78.233) * 43758.5453) % 1;
+    const t = 0.45 + Math.abs(Math.sin(seed * 39.3468 + id * 11.135) * 24634.6345) % 1 * 0.4;
+    const limb = limbs[Math.floor(h * 2)];
+    const expected = limb.a.clone().lerp(limb.b, t), perch = expected.clone();
+    perch.y += limb.r + 0.04;
+    assert.ok(selectedBranch(limbs, id, seed, out));
+    assert.deepEqual(out, perch);
+    assert.ok(selectedBranch(limbs, id, seed, out, axis));
+    assert.equal(axis.w, limb.r * (1 - 0.45 * t));
+    assert.ok(new THREE.Vector3(axis.x, axis.y, axis.z).distanceTo(limb.b.clone().sub(limb.a).normalize()) < 1e-12);
+    assert.ok(selectedBranch(limbs, id, seed, out, undefined, center));
+    assert.deepEqual(center, expected);
+    assert.ok(selectedBranch(limbs, id, seed, out, axis, center));
+    assert.deepEqual(out, perch);
+  }
+  const before = [out.clone(), axis.clone(), center.clone()];
+  for (const missing of [undefined, []]) {
+    assert.equal(selectedBranch(missing, 1, 2, out, axis, center), false);
+    assert.deepEqual([out, axis, center], before);
+  }
+  for (const x of [0, NaN, Infinity]) {
+    axis.set(1, 1, 1, 1);
+    assert.ok(selectedBranch([{ a: new THREE.Vector3(), b: new THREE.Vector3(x, 0, 0), r: 0.4 }], 1, 2, out, axis, center));
+    assert.deepEqual(axis.toArray(), [0, 0, 0, 0]);
+    assert.equal(out.y, 0.4 + 0.04);
+  }
+});
+
+test('each structural shader option changes its key and uniform-only controls preserve assembled programs', () => {
+  const uniforms = shared(), map = new THREE.Texture();
+  const options: PatchOptions[] = [{}, { wind: 'trunk' }, { wind: 'crown' }, { wind: 'plant' }, { wind: 'plant', plantHeight: 2 },
+    { fade: 'wood' }, { fade: 'crown' }, { fade: 'shrink' }, { keep: 1 }, { keep: 1, far: 45 }, { wet: 0.5 }, { cloud: true },
+    { foliage: true }, { moss: 1 }, { bark: true }, { forestAO: true }, { stone: true }, { a2c: true }, { nearField: true },
+    { territory: true }, { bend: true }, { drape: true }, { log: true }, { foliage: true, leafDetail: map },
+    { wind: 'crown', feed: true }, { wind: 'plant', plantProfile: true }];
+  const materials: THREE.Material[] = options.map(opts => patchMaterial(new THREE.MeshStandardMaterial({ map }), uniforms, opts));
+  materials.push(patchMaterial(new THREE.MeshStandardMaterial({ map, normalMap: map }), uniforms, { bark: true }),
+    patchMaterial(new THREE.MeshDepthMaterial({ map }), uniforms, { wind: 'crown', feed: true }));
+  const keys = new Set<string>();
+  for (const m of materials) {
+    const key = m.customProgramCacheKey(), version = m.version, first = patched(m);
+    assert.match(key, /^env-ws2-v2:/);
+    assert.ok(!keys.has(key), key);
+    keys.add(key);
+    uniforms.uEnvCoverage.value = 1 - uniforms.uEnvCoverage.value;
+    uniforms.uLeafGain.value = 1 - uniforms.uLeafGain.value;
+    uniforms.uFeedCount.value = 4;
+    uniforms.uOrigin.value.set(200, 400);
+    assert.equal(m.version, version);
+    assert.equal(m.customProgramCacheKey(), key);
+    assert.deepEqual(patched(m), first);
+  }
+});
+
+test('leaf lighting, signed frame, coverage, crop and depth use matching wind and slot decoding', () => {
+  const owner = new Owner(), u = shared(), atlas = new THREE.Texture(), leafDetail = new THREE.Texture();
+  const kit = vegetationFromTextures(48, u, owner, false, { atlas, leafDetail, bark: atlas, barkNormal: atlas });
+  const crown = patched(kit.leafMaterial), depth = patched(kit.leafDepth);
+  assert.match(kit.leafMaterial.customProgramCacheKey(), /:w7-fruit-tint:v2$/);
+  assert.match(kit.leafDepth.customProgramCacheKey(), /:depth$/);
+  assert.match(kit.fruitMaterial.customProgramCacheKey(), /:w7-cluster-v2$/);
+  assert.match(kit.fallenMaterial.customProgramCacheKey(), /:fallen-v1$/);
+  for (const m of [kit.leafMaterial, kit.shrubMaterial]) {
+    const s = patched(m), fs = s.fragmentShader;
+    assert.equal(s.uniforms.uLeafDetail.value, leafDetail);
+    assert.equal(fs.match(/textureGrad\(uLeafDetail/g)?.length, 1);
+    assert.ok(fs.indexOf('dFdx(vMapUv)') < fs.indexOf('#include <map_fragment>'));
+    assert.ok(fs.includes('dot(T,T) > 1e-8') && fs.includes('dot(B0,B0) > 1e-8'));
+    assert.ok(fs.includes('isOrthographic ? 0.0') && fs.includes('mix(1.65,0.55,leafThickness)*envAo*envCs'));
+    assert.ok(fs.includes('if (uEnvCoverage > 0.5)'));
+    assert.equal(fs.includes('uCanopyBounce.xyz'), m === kit.shrubMaterial);
+  }
+  for (const m of [kit.leafDepth, kit.plantMaterial, kit.nearMaterial, kit.litterMaterial]) {
+    assert.ok(!patched(m).fragmentShader.includes('uLeafDetail'));
+  }
+  const shake = (vs: string) => vs.slice(vs.indexOf('if (envSlot >= 0.0)'), vs.indexOf('vEnvWorld = envWorld.xyz;'));
+  assert.ok(shake(crown.vertexShader).includes('uFeed[i].z == envSlot'));
+  assert.equal(shake(crown.vertexShader), shake(depth.vertexShader));
+  assert.ok(!patched(kit.shrubMaterial).vertexShader.includes('uFeed['));
+  assert.ok(!('ENV_FADE' in depth.defines));
+  assert.ok(crown.vertexShader.includes('max( envRadius, 0.1 )') && !crown.vertexShader.includes('max( aCrown.w'));
+  assert.ok(crown.vertexShader.includes('texelFetch( uCrop'));
+  for (let i = 0; i < 1000; i++) assert.ok(Math.hypot(0.048 * Math.sin(i * 13), 0.036 * Math.sin(i * 17)) <= 0.06);
+  owner.dispose();
+});
+
+test('camera and sun compact signed crown tags independently, including identical shrub centres and edge slots', () => {
+  const culler = createCuller(createGrid(80, 16)), group = new THREE.Group();
+  assert.throws(() => crownTag(4096, 1));
+  assert.equal(crownTag(4095, 1e6), -16777214);
+  const xs = [40, -40, 41, -41];
+  for (const slot of [0, 4095, -1]) {
+    const geometry = new THREE.BoxGeometry();
+    const mesh = new THREE.InstancedMesh(geometry, new THREE.MeshStandardMaterial(), xs.length);
+    const data = new THREE.InstancedBufferAttribute(new Float32Array(xs.length * 4), 4);
+    geometry.setAttribute('aCrown', data);
+    xs.forEach((x, i) => {
+      mesh.setMatrixAt(i, new THREE.Matrix4().makeTranslation(x, 0, 0));
+      data.setXYZW(i, x, 0, 0, slot < 0 ? 10 : crownTag(slot, 10));
+    });
+    mesh.castShadow = true;
+    group.add(mesh);
+    culler.add(mesh);
+  }
+  const camera = new THREE.OrthographicCamera(-8, 8, 8, -8, 0.1, 100);
+  camera.position.set(-40, 10, 0); camera.lookAt(-40, 0, 0);
+  const light = new THREE.DirectionalLight();
+  light.position.set(40, 10, 0); light.target.position.set(40, 0, 0);
+  for (const [enabled, keep, expected] of [[true, 1, 2], [true, 0.45, 1], [false, 1, 4]] as const) {
+    culler.enabled = enabled;
+    for (const kind of culler.kinds) kind.colour.userData.keep = keep;
+    culler.update(camera, light, false);
+    culler.kinds.forEach(({ colour, shadow }, batch) => {
+      assert.ok(shadow);
+      for (const mesh of [colour, shadow]) {
+        assert.equal(mesh.count, expected);
+        const tag = mesh.geometry.getAttribute('aCrown');
+        for (let i = 0; i < mesh.count; i++) {
+          const x = mesh.instanceMatrix.array[16 * i + 12], w = tag.getW(i), q = -w % 4096;
+          assert.equal(tag.getX(i), x);
+          if (enabled) assert.equal(Math.sign(x), mesh === colour ? -1 : 1);
+          assert.equal(w < 0 ? Math.floor(-w / 4096) : -1, [0, 4095, -1][batch]);
+          assert.ok(Math.abs((w < 0 ? 4 * q / (4095 - q) : w) - 10) < 0.007);
+        }
+      }
+    });
+  }
+  culler.dispose();
+});
+
+test('rooted blade profiles preserve seed draws, bounds, fern and litter UVs and collapse motion with density', () => {
+  const owner = new Owner(), atlas = new THREE.Texture();
+  const kit = vegetationFromTextures(48, shared(), owner, true, { atlas, leafDetail: atlas, bark: atlas, barkNormal: atlas });
+  assert.ok(kit.near);
+  const random = rng(48 * 17 + 911);
+  for (const [i, mesh] of kit.near.meshes.entries()) {
+    const seeds = mesh.geometry.getAttribute('aSeed');
+    assert.equal(mesh.count, [5200, 4200][i]);
+    for (let j = 0; j < mesh.count; j++) {
+      for (let k = 0; k < 4; k++) assert.equal(seeds.array[j * 4 + k], Math.fround(random()));
+      for (let k = 0; k < 6; k++) random();
+    }
+  }
+  assert.equal(kit.near.litter.count, 3000);
+  const uv = kit.frond.getAttribute('uv');
+  assert.ok(uv.array.every(v => v >= 0 && v <= 0.5));
+  assert.ok(kit.frond.getAttribute('aBlade').array.every(v => v === 0));
+  assert.ok(kit.litterGeo.getAttribute('uv').array.every((v, i) => i % 2 ? v >= 0.53 && v <= 0.72 : v >= 0.28 && v <= 0.47));
+  const blade = kit.herb.getAttribute('aBlade'), pos = kit.herb.getAttribute('position');
+  assert.equal(kit.herb.index!.count, 72);
+  for (let i = 0; i < pos.count; i++) {
+    const f = new THREE.Vector2(blade.getX(i), blade.getY(i)), t = pos.getY(i);
+    assert.ok(Math.abs(f.length() - 1) < 1e-6);
+    const p = new THREE.Vector2(pos.getX(i), pos.getZ(i));
+    for (const [w, h, l] of [[1.2, 0.7, 1.4], [0.55, 1.25, 0.45], [0.8, 1.05, 1.1], [1, 0.55, 1.8]]) {
+      const xz = p.clone().addScaledVector(f, -p.dot(f)).multiplyScalar(w).addScaledVector(f, 0.35 * t * t * l);
+      assert.ok(Math.hypot(xz.length(), t * h) <= kit.herb.boundingSphere!.radius + 1e-6);
+      if (!t) assert.ok(Math.abs(xz.dot(f)) < 1e-6);
+    }
+  }
+  for (const m of [kit.plantMaterial, kit.nearMaterial]) {
+    const vs = patched(m).vertexShader;
+    assert.ok(vs.includes('plantScale * envWind') && vs.includes('plantScale * envBendAway'));
+    assert.ok(vs.includes('textureLod(uNoise, root*0.045') && !vs.includes('gl_InstanceID'));
+    assert.ok(vs.includes(m === kit.nearMaterial ? 'envSeed = envNearXZ' : 'envPlantHash(instanceMatrix[3].xz'));
+  }
+  const wrap = (root: number, focus: number) => root - 64 * Math.floor((root - focus + 32) / 64);
+  assert.equal(wrap(62, -12), wrap(62, 20));
+  assert.equal(wrap(62, 32), 62);
+  owner.dispose();
+});
+
+test('only eligible drawn foragers move their host, with deterministic caps, release and window handoff', () => {
+  const world = createWorld(48);
+  world.trees = world.trees.slice(0, 9).map((t, i) => ({ ...t, id: 100001 + i, position: [i - 4, 0, 0], canopy: 6, height: 10, fruit: 1, maxFruit: 1 }));
+  world.chimps = world.chimps.slice(0, 10).map((c, i) => ({ ...c, id: 10 - i, alive: true }));
+  const u = shared(), focus = new THREE.Vector3(), lanes = u.uFeed.value.slice();
+  const kit = { fallenGeo: new THREE.IcosahedronGeometry(1, 0), fallenMaterial: new THREE.MeshStandardMaterial(), feedOwner: null };
+  const terrain = { origin: [0, 0] as [number, number], height: () => 2, trailAt: () => 0, poolDistance: () => Infinity,
+    riverDistance: () => Infinity, river: { width: 1 } };
+  const slots = new Map(world.trees.map((t, i) => [t.id, i]));
+  const bases = new Map(world.trees.map((t, i) => [t.id, { x: i - 4, z: 0, g: 2 }]));
+  const limbs = new Map(world.trees.map((t, i) => [t.id, [1, -1].map(z => ({
+    a: new THREE.Vector3(i - 4, 8, 0), b: new THREE.Vector3(i - 4, 9, z), r: 0.3,
+  }))]));
+  const group = new THREE.Group();
+  const update = createFeeding(kit, group, u, terrain, new Float32Array(), slots, limbs, bases, 168, world.seed);
+  const fallen = group.getObjectByName('fallen-fruit');
+  assert.ok(fallen instanceof THREE.InstancedMesh && fallen.instanceColor);
+  const target = (id: number) => id === 1 ? 4 : id - 2;
+  let mode = 'normal';
+  const reader: FeedSource = {
+    drawnAct(id, act) {
+      act.action = mode === 'rest' ? 'rest' : 'forage';
+      act.targetId = mode === 'stale' ? -1 : world.trees[target(id)].id;
+      act.about = mode === 'about'; act.way = mode === 'walking' ? 1 : 0;
+      return mode !== 'missing';
+    },
+    getPosition(id, out) {
+      out.set(target(id) - 4, mode === 'ground' ? 2 : 8, mode === 'far' ? 8 : mode === 'invalid' ? NaN : 0);
+      return mode !== 'absent';
+    },
+  };
+  u.uBend.value[0].set(8, 2, 4, 6);
+  for (mode of ['rest', 'missing', 'walking', 'about', 'ground', 'far', 'invalid', 'absent', 'stale']) {
+    update(world, reader, focus, 0.1, false);
+    assert.equal(u.uFeedCount.value, 0, mode);
+    assert.equal(fallen.count, 0);
+  }
+  mode = 'normal';
+  const original = structuredClone(world.trees);
+  update(world, reader, focus, 0.08, false);
+  assert.equal(u.uFeedCount.value, 8);
+  assert.deepEqual(lanes.map(v => v.z), [4, 3, 5, 2, 6, 1, 7, 0]);
+  const chosen = new THREE.Vector3();
+  selectedBranch(limbs.get(100005), 100005, 1, chosen);
+  assert.equal(lanes[0].y, Math.sign(chosen.z));
+  assert.equal(lanes[0].w, 1 - Math.exp(-1));
+  assert.equal(fallen.count, 48);
+  assert.ok(!fallen.castShadow && fallen.receiveShadow && !fallen.frustumCulled);
+  const version = fallen.instanceMatrix.version, matrices = fallen.instanceMatrix.array.slice();
+  focus.x = -1;
+  update(world, reader, focus, 0.08, false);
+  assert.equal(lanes[0].z, 3);
+  assert.equal(fallen.instanceMatrix.version, version);
+  assert.deepEqual(fallen.instanceMatrix.array, matrices);
+  assert.deepEqual(world.trees, original);
+  update(world, reader, focus, 0.08, true);
+  assert.equal(fallen.count, 48);
+  assert.equal(u.uFeedCount.value, 0);
+  assert.ok(lanes.every(l => !l.lengthSq()));
+  for (const chimp of world.chimps) chimp.alive = chimp.id === 2;
+  update(world, reader, focus, 0.08, false);
+  assert.equal(fallen.count, 6);
+  assert.equal(u.uFeedCount.value, 1);
+  const one = fallen.instanceMatrix.array.slice(0, 96);
+  world.trees[0].fruit = 0;
+  update(world, reader, focus, 0.16, false);
+  assert.equal(fallen.count, 0);
+  assert.equal(lanes[0].w, (1 - Math.exp(-1)) * Math.exp(-1));
+  update(world, reader, focus, 1, false);
+  assert.equal(u.uFeedCount.value, 0);
+  world.trees[0].fruit = 1;
+  update(world, reader, focus, 0.08, false);
+  assert.deepEqual(fallen.instanceMatrix.array.slice(0, 96), one);
+  const replacement = createFeeding(kit, new THREE.Group(), u, terrain, new Float32Array(),
+    new Map([[100002, 0]]), limbs, bases, 168, world.seed);
+  assert.equal(u.uFeedCount.value, 1);
+  replacement(world, reader, focus, 0.08, false);
+  assert.equal(u.uFeedCount.value, 0);
+  update(world, reader, focus, 0.08, false);
+  update(world, null, focus, 0.08, false);
+  assert.equal(u.uFeedCount.value, 0);
+  assert.equal(fallen.count, 0);
+  update(world, reader, focus, 0.08, false);
+  update(world, { getPosition: reader.getPosition }, focus, 0.08, false);
+  assert.equal(u.uFeedCount.value, 0);
+  assert.deepEqual(u.uBend.value[0].toArray(), [8, 2, 4, 6]);
+  lanes.forEach((lane, i) => assert.equal(lane, u.uFeed.value[i]));
+});

@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import type { World } from '../../types';
-import { MAX_TROOPS, Owner, patchMaterial, type SharedUniforms } from './shared';
-import { CANOPY_BROAD, CANOPY_HASH, FIELD_CANOPY_COLOR, createBaseHeight, createCanopyHeight, type RiverInfo } from './terrain';
+import { MAX_TROOPS, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
+import { CANOPY_BROAD, CANOPY_HASH, FIELD_CANOPY_COLOR, FIELD_FRUIT_PARS, FIELD_FRUIT_TINT, FIELD_FRUIT_UV, createBaseHeight, createCanopyHeight, type RiverInfo } from './terrain';
 import { approach, partyMarkerPx } from './field';
 import { hyp2 } from '../fastmath';
-import { MARK_STRIDE, FRUIT_CELL_M, FRUIT_MAX_CELLS, FRUIT_MAX_TREES, FRUIT_SCAN_FRAMES, cellMarkPx, cellWeight, createFruitMarks, cropSignaturePart, fruitColour, fruitMarks, mapLayerWeight, markColour, toHex, treeMarkPx } from './fruit';
+import {
+  FRUIT_COLOURS, FRUIT_COLOUR_DEFAULT, MARK_SPECIES, cropShare, crownTint, packFieldFruit, splatFieldSample, tintColour,
+  MARK_STRIDE, FRUIT_CELL_M, FRUIT_MAX_CELLS, FRUIT_MAX_TREES, FRUIT_SCAN_FRAMES, cellMarkPx, cellWeightForView, createFruitMarks, cropSignaturePart, fruitMarks, mapLayerWeight, markColour, toHex, treeMarkPx } from './fruit';
 import { preToneMapped } from '../creatures/util';
 import { ACTIVITY_NAMES, GOAL_CALL, GOAL_NONE, GOAL_TREE, createPartyMap, heardLevel, updatePartyMap, type PartyMap } from './party-map';
 import { createCallArcs, createGlyphAtlas, createMarkerMaterial, createPartyLines } from './party-marks';
@@ -52,42 +54,22 @@ export interface OverviewReadout {
 const MAX_MARKERS = 256;
 const GRID = 256;
 
-export function createOverview(world: World, river: RiverInfo, uniforms: SharedUniforms, owner: Owner, container: HTMLElement): Overview {
-  const group = new THREE.Group();
-  group.name = 'field-overview';
-  const baseHeight = createBaseHeight(world.seed), canopyHeight = createCanopyHeight(world.seed);
-  const canopyTop = (x: number, z: number) => baseHeight(x, z) - 1.5 + canopyHeight(x, z);
-  const half = world.size / 2;
-
-  // --- Canopy surface over the whole map (~31 m spacing).
-  const positions = new Float32Array((GRID + 1) * (GRID + 1) * 3);
-  const index: number[] = [];
-  for (let j = 0; j <= GRID; j++) for (let i = 0; i <= GRID; i++) {
-    const x = -half + i / GRID * world.size, z = -half + j / GRID * world.size, k = (j * (GRID + 1) + i) * 3;
-    positions[k] = x; positions[k + 1] = canopyTop(x, z); positions[k + 2] = z;
-    if (i > 0 && j > 0) { const a = (j - 1) * (GRID + 1) + i - 1, b = a + 1, c = a + GRID + 1, d = c + 1; index.push(a, c, b, b, c, d); }
-  }
-  const canopyGeometry = owner.own(new THREE.BufferGeometry());
-  canopyGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  canopyGeometry.setIndex(index);
-  canopyGeometry.computeVertexNormals();
-  const hole = { value: new THREE.Vector3(0, 0, 0) };
-  const noHole = { value: new THREE.Vector3(0, 0, 0) };
-  const weightU = { value: 0 };
-  const makeCanopyMaterial = (holeU: { value: THREE.Vector3 }, transparent: boolean) => {
+export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
+  holeU: THREE.IUniform<THREE.Vector3>, weightU: THREE.IUniform<number>, transparent: boolean) {
   const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
   patchMaterial(canopyMaterial, uniforms, { cloud: true, wet: 0.6 });
   const basePatch = canopyMaterial.onBeforeCompile;
   canopyMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(canopyMaterial, shader, renderer);
-    Object.assign(shader.uniforms, { uHole: holeU, uOverviewW: weightU });
+    Object.assign(shader.uniforms, { uHole: holeU, uOverviewW: weightU, uFieldFruitParams: uniforms.uFieldFruit.params });
     shader.fragmentShader = shader.fragmentShader
-      .replace('void main() {', `${CANOPY_HASH}
+      .replace('void main() {', `${CANOPY_HASH}${FIELD_FRUIT_PARS}
         uniform vec3 uHole; uniform float uOverviewW;
         uniform vec4 uTroops[ ${MAX_TROOPS} ]; uniform vec3 uTroopColors[ ${MAX_TROOPS} ]; uniform int uTroopCount;
         void main() {
+          ${FIELD_FRUIT_UV}
           if ( uHole.z > 0.0 && length( vEnvWorld.xz - uHole.xy ) < uHole.z ) discard;`)
-      .replace('#include <color_fragment>', FIELD_CANOPY_COLOR + CANOPY_BROAD + /* glsl */`
+      .replace('#include <color_fragment>', FIELD_CANOPY_COLOR + CANOPY_BROAD + FIELD_FRUIT_TINT + /* glsl */`
         // Community ranges (map overlay): a faint fill and an edge about 1.5 px wide at any zoom.
         vec3 ovEdge = vec3( 0.0 );
         if ( uOverviewW > 0.001 ) {
@@ -111,10 +93,35 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
         totalEmissiveRadiance += ovEdge * uOverviewW;
       `);
   };
-  canopyMaterial.customProgramCacheKey = () => `mgogo-overview-canopy-v1${transparent ? 't' : ''}`;
+  const baseKey = canopyMaterial.customProgramCacheKey;
+  canopyMaterial.customProgramCacheKey = () => baseKey.call(canopyMaterial) +
+    (transparent ? ':mgogo-overview-canopy-v2-cap' : ':mgogo-overview-canopy-v2-opaque');
   return canopyMaterial;
-  };
-  const canopyMaterial = makeCanopyMaterial(hole, false);
+}
+
+export function createOverview(world: World, river: RiverInfo, uniforms: SharedUniforms, owner: Owner, container: HTMLElement): Overview {
+  const group = new THREE.Group();
+  group.name = 'field-overview';
+  const baseHeight = createBaseHeight(world.seed), canopyHeight = createCanopyHeight(world.seed);
+  const canopyTop = (x: number, z: number) => baseHeight(x, z) - 1.5 + canopyHeight(x, z);
+  const half = world.size / 2;
+
+  // --- Canopy surface over the whole map (~31 m spacing).
+  const positions = new Float32Array((GRID + 1) * (GRID + 1) * 3);
+  const index: number[] = [];
+  for (let j = 0; j <= GRID; j++) for (let i = 0; i <= GRID; i++) {
+    const x = -half + i / GRID * world.size, z = -half + j / GRID * world.size, k = (j * (GRID + 1) + i) * 3;
+    positions[k] = x; positions[k + 1] = canopyTop(x, z); positions[k + 2] = z;
+    if (i > 0 && j > 0) { const a = (j - 1) * (GRID + 1) + i - 1, b = a + 1, c = a + GRID + 1, d = c + 1; index.push(a, c, b, b, c, d); }
+  }
+  const canopyGeometry = owner.own(new THREE.BufferGeometry());
+  canopyGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  canopyGeometry.setIndex(index);
+  canopyGeometry.computeVertexNormals();
+  const hole = { value: new THREE.Vector3(0, 0, 0) };
+  const noHole = { value: new THREE.Vector3(0, 0, 0) };
+  const weightU = { value: 0 };
+  const canopyMaterial = createOverviewCanopy(owner, uniforms, hole, weightU, false);
   const canopy = new THREE.Mesh(canopyGeometry, canopyMaterial);
   canopy.name = 'overview-canopy';
   canopy.receiveShadow = true;
@@ -133,7 +140,7 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   const capAttr = new THREE.BufferAttribute(capPositions, 3);
   capGeometry.setAttribute('position', capAttr);
   capGeometry.setIndex(capIndex);
-  const capMaterial = makeCanopyMaterial(noHole, true);
+  const capMaterial = createOverviewCanopy(owner, uniforms, noHole, weightU, true);
   const cap = new THREE.Mesh(capGeometry, capMaterial);
   cap.name = 'overview-cap';
   cap.frustumCulled = false;
@@ -400,7 +407,61 @@ export interface FruitLayer {
   stats(): { trees: number; cells: number; dropped: number; rebuilds: number; weight: number; cellWeight: number };
 }
 
-export function createFruitLayer(world: World, owner: Owner): FruitLayer {
+function fruitClass(species: string) {
+  for (let i = 0; i < FRUIT_COLOURS.length; i++) if (FRUIT_COLOURS[i][0].test(species)) return i;
+  return FRUIT_COLOURS.length;
+}
+
+function createFieldMap(owner: Owner, cell: FieldFruitUniform) {
+  const pixels = 512 * 512;
+  const published = new Uint8Array(4 * pixels), staging = new Uint8Array(4 * pixels);
+  const current = new Uint32Array(published.buffer), next = new Uint32Array(staging.buffer);
+  const scratch = { sums: new Float32Array(4 * pixels), touched: new Uint32Array(pixels), count: 0 };
+  const texture = owner.own(new THREE.DataTexture(published, 512, 512));
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.generateMipmaps = true;
+  cell.value = texture;
+  const palette = Array.from({ length: FRUIT_COLOURS.length + 1 }, (_, i) => {
+    const rgb = tintColour(FRUIT_COLOURS[i]?.[1] ?? FRUIT_COLOUR_DEFAULT);
+    return new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace);
+  });
+  function clear() {
+    for (let i = 0; i < scratch.count; i++) {
+      const k = scratch.touched[i] * 4;
+      scratch.sums[k] = scratch.sums[k + 1] = scratch.sums[k + 2] = scratch.sums[k + 3] = 0;
+    }
+    scratch.count = 0;
+  }
+  const sample = { x: 0, z: 0, invSize: 0, weight: 0, r: 0, g: 0, b: 0 };
+  function scan(w: World, from: number, end: number) {
+    sample.invSize = 1 / w.size;
+    for (let i = from; i < end; i++) {
+      const t = w.trees[i], weight = crownTint(cropShare(t));
+      if (!weight) continue;
+      const c = palette[fruitClass(t.species)];
+      sample.x = t.position[0]; sample.z = t.position[2]; sample.weight = weight;
+      sample.r = c.r; sample.g = c.g; sample.b = c.b;
+      splatFieldSample(scratch, sample);
+    }
+  }
+  function publish() {
+    staging.fill(0);
+    packFieldFruit(scratch, staging);
+    clear();
+    for (let i = 0; i < pixels; i++) {
+      if (next[i] === current[i]) continue;
+      published.set(staging);
+      texture.needsUpdate = true;
+      return true;
+    }
+    if (texture.version === 0) texture.needsUpdate = true;
+    return false;
+  }
+  return { clear, scan, publish };
+}
+
+export function createFruitLayer(world: World, owner: Owner, uFieldFruit?: FieldFruitUniform): FruitLayer {
   const baseHeight = createBaseHeight(world.seed);
   const marks = createFruitMarks(world.size);
   const MAX = FRUIT_MAX_TREES + FRUIT_MAX_CELLS;
@@ -411,7 +472,7 @@ export function createFruitLayer(world: World, owner: Owner): FruitLayer {
   const centreAttr = new THREE.InstancedBufferAttribute(centre, 3), styleAttr = new THREE.InstancedBufferAttribute(style, 2), colourAttr = new THREE.InstancedBufferAttribute(colour, 3);
   quad.setAttribute('aCentre', centreAttr); quad.setAttribute('aStyle', styleAttr); quad.setAttribute('aColor', colourAttr);
   quad.instanceCount = 0;
-  const uniforms = { uViewport: { value: new THREE.Vector2(1440, 900) }, uW: { value: 0 }, uCell: { value: 0 }, uLight: { value: 1 } };
+  const uniforms = { uViewport: { value: new THREE.Vector2(1440, 900) }, uW: new ScalarUniform(0), uCell: new ScalarUniform(0), uLight: new ScalarUniform(1) };
   const material = owner.own(new THREE.ShaderMaterial({
     uniforms,
     vertexShader: /* glsl */`
@@ -451,41 +512,41 @@ export function createFruitLayer(world: World, owner: Owner): FruitLayer {
   mesh.renderOrder = 7.5;
   mesh.visible = false;
 
-  // Mark colours per species, compensated for the tone-mapping pass once (preToneMapped iterates).
-  const index = new Map<string, number>();
-  const palette: number[] = [];
-  const tmpRgb = [0, 0, 0], tmpCol = new THREE.Color();
-  const colourOf = (species: string): number => {
-    let k = index.get(species);
-    if (k === undefined) {
-      k = index.size; index.set(species, k);
-      preToneMapped(toHex(markColour(fruitColour(species), tmpRgb)), tmpCol);
-      palette.push(tmpCol.r, tmpCol.g, tmpCol.b);
-    }
-    return k;
-  };
+  const map = uFieldFruit && createFieldMap(owner, uFieldFruit);
+  const palette = Array.from({ length: FRUIT_COLOURS.length + 1 }, (_, i) =>
+    preToneMapped(toHex(markColour(FRUIT_COLOURS[i]?.[1] ?? FRUIT_COLOUR_DEFAULT)), new THREE.Color()));
+  const speciesNames = new Array<string>(MARK_SPECIES);
+  const classes = new Uint8Array(MARK_SPECIES + palette.length);
+  for (let i = 0; i < palette.length; i++) classes[MARK_SPECIES + i] = i;
+  let speciesCount = 0;
+  function colourOf(species: string) {
+    for (let i = 0; i < speciesCount; i++) if (speciesNames[i] === species) return i;
+    const k = fruitClass(species);
+    if (speciesCount === MARK_SPECIES) return MARK_SPECIES + k;
+    speciesNames[speciesCount] = species;
+    classes[speciesCount] = k;
+    return speciesCount++;
+  }
 
-  let builtFor: World['trees'] | null = null, signature = NaN, rebuilds = 0, weight = 0, cellW = 0;
-  // The scan: where the pass over the trees stands and its sum so far (fruit.ts cropSignaturePart).
-  let scanAt = 0, scanSum = 0;
-  // Ground height under each tree and each cell centre, looked up once (three noise samples each): a rebuild while a
-  // party feeds comes every few seconds at 1 min/s, and would otherwise sample the terrain 3,000 times each time.
-  let treeY = new Float32Array(0);
-  const cellY = new Float32Array(Math.ceil(world.size / FRUIT_CELL_M) ** 2).fill(NaN);
+  let builtWorld = world, builtFor = world.trees, size = world.size, count = world.trees.length;
+  let signature = NaN, rebuilds = 0, weight = 0, cellW = 0, scanAt = 0, scanSum = count;
+  const treeY = new Float32Array(count).fill(NaN);
+  const cellY = new Float32Array(Math.ceil(size / FRUIT_CELL_M) ** 2).fill(NaN);
+  const uploadCentre = prefixUploader(centreAttr), uploadStyle = prefixUploader(styleAttr), uploadColour = prefixUploader(colourAttr);
+
   function rebuild(w: World) {
-    if (builtFor !== w.trees || treeY.length !== w.trees.length) { treeY = new Float32Array(w.trees.length).fill(NaN); cellY.fill(NaN); }
-    builtFor = w.trees; rebuilds++;
-    scanAt = 0; scanSum = w.trees.length;
+    rebuilds++;
     signature = fruitMarks(w.trees, w.size, marks, colourOf).signature;   // one pass over the trees gives both
     let n = 0;
     const T = marks.trees, C = marks.cells;
     for (let i = 0; i < marks.nTrees; i++, n++) {
       const o = i * MARK_STRIDE, x = T[o], z = T[o + 1], k = T[o + 4], ti = T[o + 5];
       let y = treeY[ti];
-      if (y !== y) y = treeY[ti] = Math.max(1, baseHeight(x, z));
+      if (ti >= treeY.length) y = Math.max(1, baseHeight(x, z));
+      else if (y !== y) y = treeY[ti] = Math.max(1, baseHeight(x, z));
       centre[n * 3] = x; centre[n * 3 + 1] = y + T[o + 3]; centre[n * 3 + 2] = z;
       style[n * 2] = treeMarkPx(T[o + 2]); style[n * 2 + 1] = 0;
-      colour[n * 3] = palette[k * 3]; colour[n * 3 + 1] = palette[k * 3 + 1]; colour[n * 3 + 2] = palette[k * 3 + 2];
+      palette[classes[k]].toArray(colour, n * 3);
     }
     for (let i = 0; i < marks.nCells; i++, n++) {
       const o = i * MARK_STRIDE, x = C[o], z = C[o + 1], k = C[o + 4], ci = C[o + 5];
@@ -493,31 +554,48 @@ export function createFruitLayer(world: World, owner: Owner): FruitLayer {
       if (y !== y) y = cellY[ci] = Math.max(1, baseHeight(x, z));
       centre[n * 3] = x; centre[n * 3 + 1] = y + 24; centre[n * 3 + 2] = z;
       style[n * 2] = cellMarkPx(C[o + 2]); style[n * 2 + 1] = 1;
-      colour[n * 3] = palette[k * 3]; colour[n * 3 + 1] = palette[k * 3 + 1]; colour[n * 3 + 2] = palette[k * 3 + 2];
+      palette[classes[k]].toArray(colour, n * 3);
     }
     quad.instanceCount = n;
-    const up = Math.max(1, n);
-    centreAttr.clearUpdateRanges(); centreAttr.addUpdateRange(0, up * 3); centreAttr.needsUpdate = true;
-    styleAttr.clearUpdateRanges(); styleAttr.addUpdateRange(0, up * 2); styleAttr.needsUpdate = true;
-    colourAttr.clearUpdateRanges(); colourAttr.addUpdateRange(0, up * 3); colourAttr.needsUpdate = true;
+    uploadCentre(n); uploadStyle(n); uploadColour(n);
   }
 
+  function replaceWorld(w: World) {
+    builtWorld = w; builtFor = w.trees; count = builtFor.length; size = w.size;
+    treeY.fill(NaN); cellY.fill(NaN);
+    scanAt = 0; scanSum = count;
+    if (map) {
+      map.clear();
+      map.scan(w, 0, count);
+      map.publish();
+    }
+    rebuild(w);
+  }
+
+  replaceWorld(world);
   function update(w: World, f: FruitLayerFrame) {
-    weight = f.on && !f.perspective ? mapLayerWeight(f.hf) : 0;
+    const show = f.on && !f.perspective;
+    weight = show ? mapLayerWeight(f.hf) : 0;
     mesh.visible = weight > 0.01;
+    if (builtWorld !== w || builtFor !== w.trees || count !== w.trees.length || size !== w.size) {
+      replaceWorld(w);
+    } else if (map || mesh.visible) {
+      const end = Math.min(count, scanAt + Math.ceil(count / FRUIT_SCAN_FRAMES));
+      scanSum += cropSignaturePart(w.trees, scanAt, end);
+      map?.scan(w, scanAt, end);
+      scanAt = end;
+      if (end === count) {
+        const changed = map?.publish();
+        if (changed || scanSum !== signature) rebuild(w);
+        scanAt = 0; scanSum = count;
+      }
+    }
+    uFieldFruit?.params.value.set(1 / size, show ? 0.55 : 0);
     if (!mesh.visible) return;
-    cellW = cellWeight(f.hf / Math.max(1, f.viewH));
+    cellW = cellWeightForView(f.hf, f.viewH);
     uniforms.uW.value = weight; uniforms.uCell.value = cellW;
     uniforms.uViewport.value.set(Math.max(1, f.viewW), Math.max(1, f.viewH));
     uniforms.uLight.value = 0.3 + 0.7 * f.daylight;
-    // Rebuild when the marks would change: a new tree list at once; else one slice of the trees a frame, and when a
-    // pass over all of them does not sum to what was built, the crops have moved (a party feeding, the daily refresh).
-    if (builtFor !== w.trees) { rebuild(w); return; }
-    const n = w.trees.length, end = Math.min(n, scanAt + Math.ceil(n / FRUIT_SCAN_FRAMES));
-    scanSum += cropSignaturePart(w.trees, scanAt, end);
-    if (end < n) scanAt = end;
-    else if (scanSum !== signature) rebuild(w);
-    else { scanAt = 0; scanSum = n; }
   }
 
   return { mesh, update, stats: () => ({ trees: marks.nTrees, cells: marks.nCells, dropped: marks.dropped, rebuilds, weight, cellWeight: cellW }) };

@@ -2,8 +2,8 @@ import * as THREE from 'three';
 import { simplex2d } from 'math/noise';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Tree, World } from '../../types';
-import { GROUND_HALF, HEIGHT_HALF, TERRITORY_GLSL, WATER_LEVEL, Owner, patchMaterial, rng, type SharedUniforms } from './shared';
-import { createBarkNormal, createBarkTexture, createLitterTextures } from './textures';
+import { BIPLANAR_GLSL, RAIN_GLSL, GROUND_HALF, HEIGHT_HALF, TERRITORY_GLSL, WATER_LEVEL, Owner, patchMaterial, rng, type SharedUniforms } from './shared';
+import { createRainAtlas, createBarkNormal, createBarkTexture, createLitterTextures } from './textures';
 import { OBJ_LOG, OBJ_ROCK, addObject, type OccluderTable } from './occluders';
 import type { Culler } from './cells';
 import { runSteps, tileRange, tileSeed } from './field';
@@ -36,6 +36,8 @@ export const POOL_BANK_M = 3;
 export interface TrailSegment { ax: number; az: number; bx: number; bz: number; width: number; seed: number }
 
 export interface Terrain {
+  rainAtlas?: THREE.DataTexture;
+  surfaceAt?(x: number, z: number, out: THREE.Vector3): boolean;
   /** Raw terrain height (river bed included). */
   height(x: number, z: number): number;
   /** Walkable height: wading depth is capped so animals never sink into the stream. */
@@ -67,6 +69,9 @@ export interface Terrain {
 
 /** Materials, textures and geometries shared by every window of a field view (built once per scene). */
 export interface TerrainKit {
+  rainAtlas?: THREE.DataTexture;
+  rockDepth?: THREE.MeshDepthMaterial;
+  logDepth?: THREE.MeshDepthMaterial;
   groundMaterial: THREE.MeshStandardMaterial; farMaterial: THREE.MeshStandardMaterial;
   rockGeometry: THREE.BufferGeometry; rockMaterial: THREE.MeshStandardMaterial;
   logGeometry: THREE.BufferGeometry; logMaterial: THREE.MeshStandardMaterial;
@@ -124,20 +129,32 @@ function fieldGroundIndex(kit: TerrainKit): THREE.BufferAttribute {
   return kit.groundIndex = new THREE.BufferAttribute(idx, 1);
 }
 
-/** Ground, far-canopy, rock and log materials (and the rock and log geometries). */
-export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: Owner, field = false): TerrainKit {
-  const litter = createLitterTextures(seed + 5);
-  owner.own(litter.albedo); owner.own(litter.normal);
+export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
+  litter: { albedo: THREE.Texture; normal: THREE.Texture }, rainAtlas: THREE.Texture) {
   const groundMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.92, metalness: 0 }));
   patchMaterial(groundMaterial, uniforms, { cloud: true, wet: 1, forestAO: true });
   const basePatch = groundMaterial.onBeforeCompile;
   groundMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(groundMaterial, shader, renderer);
-    Object.assign(shader.uniforms, { uLitter: { value: litter.albedo }, uLitterN: { value: litter.normal } });
+    Object.assign(shader.uniforms, { uRainAtlas: { value: rainAtlas }, uLitter: { value: litter.albedo }, uLitterN: { value: litter.normal } });
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', /* glsl */`
         uniform sampler2D uLitter; uniform sampler2D uLitterN;
         ${TERRITORY_GLSL}
+        ${RAIN_GLSL}
+        ${BIPLANAR_GLSL}
+        vec4 envSplat(vec4 p, vec4 h) {
+          p = max(p, vec4(0.0));
+          float total = dot(p, vec4(1.0));
+          if (total <= 1e-6) return vec4(1.0,0.0,0.0,0.0);
+          p /= total;
+          vec4 s = p + 0.35 * clamp(h, 0.0, 1.0);
+          vec4 live = mix(vec4(-2.0), s, greaterThan(p, vec4(0.0)));
+          float peak = max(max(live.x,live.y),max(live.z,live.w));
+          vec4 w = p * max(s - peak + 0.20, vec4(0.0));
+          float sumW = dot(w,vec4(1.0));
+          return sumW > 1e-6 ? w / sumW : p;
+        }
         // Hex-tiling (Mikkelsen, JCGT 2022): three randomly offset copies of the texture on a triangle grid,
         // blended with contrast-preserving weights, so the 2.4 m litter tile stops repeating. textureGrad keeps
         // the mip level of the unoffset UVs across cell edges.
@@ -160,11 +177,13 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
         }
         void main() {`)
       .replace('#include <color_fragment>', /* glsl */`
+        vec3 gDx = dFdx(vEnvWorld), gDy = dFdy(vEnvWorld);
         vec2 gQ = vEnvWorld.xz - uOrigin;
         vec2 gUv = gQ / ( 2.0 * uGroundHalf ) + 0.5;
         float gInside = step( abs( gQ.x ), uGroundHalf - 1.0 ) * step( abs( gQ.y ), uGroundHalf - 1.0 );
         vec4 gd = mix( vec4( 0.0, 0.0, 0.45, 0.0 ), texture2D( uGround, gUv ), gInside );
         gHexSetup( vEnvWorld.xz / 2.4 );
+        vec4 gLN = gHexSample( uLitterN, vEnvWorld.xz / 2.4 );
         vec3 lit1 = gHexSample( uLitter, vEnvWorld.xz / 2.4 ).rgb;
         vec3 lit2 = texture2D( uLitter, vEnvWorld.xz / 6.1 + 0.37 ).rgb;
         vec3 litter = mix( lit1, lit2, 0.4 );
@@ -173,21 +192,32 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
         vec4 n3 = texture2D( uNoise, vEnvWorld.xz * 0.23 );
         float slope = 1.0 - vEnvNormal.y;
         float mossMask = smoothstep( 0.5, 0.72, n1.g * 0.65 + n2.r * 0.35 + ( 0.5 - gd.b ) * 0.25 );
-        vec3 moss = mix( vec3( 0.07, 0.13, 0.03 ), vec3( 0.17, 0.25, 0.06 ), n3.b ) * ( 0.8 + n2.a * 0.4 );
-        vec3 soil = mix( vec3( 0.11, 0.075, 0.05 ), vec3( 0.19, 0.13, 0.08 ), n3.a );
-        vec3 mud = mix( vec3( 0.018, 0.014, 0.009 ), vec3( 0.034, 0.026, 0.015 ), n3.r );
-        vec3 rock = mix( vec3( 0.20, 0.20, 0.17 ), vec3( 0.32, 0.31, 0.26 ), n3.g );
-        vec3 groundCol = litter * mix( 0.85, 1.1, n2.b );
-        groundCol = mix( groundCol, moss, mossMask * 0.85 );
+        float slopeProj = 1.0-envUnit(vEnvNormal).y;
+        float bankK = smoothstep(0.4,0.5,slopeProj);
+        vec4 bank = vec4(0.5);
+        if (slopeProj > 0.4) bank = envMineral(vEnvNormal,vEnvWorld,gDx,gDy);
+        vec4 mineral = mix(n3, bank, bankK);
+        vec3 moss = mix( vec3( 0.07, 0.13, 0.03 ), vec3( 0.17, 0.25, 0.06 ), mineral.b ) * ( 0.8 + n2.a * 0.4 );
+        vec3 soil = mix( vec3( 0.11, 0.075, 0.05 ), vec3( 0.19, 0.13, 0.08 ), mineral.a );
+        vec3 mud = mix( vec3( 0.018, 0.014, 0.009 ), vec3( 0.034, 0.026, 0.015 ), mineral.r );
+        vec3 rock = mix( vec3( 0.20, 0.20, 0.17 ), vec3( 0.32, 0.31, 0.26 ), mineral.g );
         float gTrail = smoothstep( 0.1, 0.75, gd.g + ( n3.r - 0.5 ) * 0.35 );
-        groundCol = mix( groundCol, soil, gTrail * 0.9 );
         float gMud = smoothstep( 0.3, 0.8, gd.r + ( n2.g - 0.5 ) * 0.3 );
-        // Bank vegetation: mossy mud fringe just above the waterline.
-        groundCol = mix( groundCol, moss * 0.8, smoothstep( 0.2, 0.5, gd.r ) * ( 1.0 - smoothstep( 0.6, 0.9, gd.r ) ) * 0.6 );
-        groundCol = mix( groundCol, mud, gMud );
         float gRock = smoothstep( 0.42, 0.7, slope + ( n2.r - 0.5 ) * 0.25 ) * ( 1.0 - gd.a );
-        // Stream banks: dense mossy growth on the valley sides rather than bare scree.
-        groundCol = mix( groundCol, moss * 0.85, gd.a * ( 1.0 - gd.r ) * 0.45 * smoothstep( 0.1, 0.35, slope + n2.g * 0.2 ) );
+        float fringe = 0.6*smoothstep(0.2,0.5,gd.r)*(1.0-smoothstep(0.6,0.9,gd.r));
+        float valley = 0.45*gd.a*(1.0-gd.r)*smoothstep(0.1,0.35,slope+n2.g*0.2);
+        vec4 p = vec4(1.0,0.0,0.0,0.0);
+        p = mix(p,vec4(0,1,0,0),0.85*mossMask);
+        p = mix(p,vec4(0,0,1,0),0.9*gTrail);
+        float m = mix(p.y,0.8,fringe);
+        p = mix(p,vec4(0,1,0,0),fringe);
+        p = mix(p,vec4(0,0,0,1),gMud);
+        m = mix(m*(1.0-gMud),0.85,valley);
+        p = mix(p,vec4(0,1,0,0),valley);
+        float litterH = mix(gLN.a,bank.r,bankK);
+        vec4 w = envSplat(p,vec4(litterH,0.6*n3.b+0.4*(1.0-litterH),n3.a,0.35*n3.r));
+        litter = mix(litter, mix(soil,moss,bank.b)*(0.75+0.50*bank.r),bankK);
+        vec3 groundCol = w.x*litter*mix(0.85,1.1,n2.b) + w.y*moss*(m/max(p.y,1e-6)) + w.z*soil + w.w*mud;
         groundCol = mix( groundCol, rock, gRock );
         float gPuddle = uWet * smoothstep( 0.62, 0.72, n1.b * 0.8 + gd.g * 0.25 + gd.r * 0.2 ) * ( 1.0 - smoothstep( 0.05, 0.15, slope ) );
         // Submerged bed: brown silt and pebbles; the water's own absorption darkens it with depth, so shallows read
@@ -199,34 +229,32 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
       `)
       .replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
-        roughnessFactor = mix( 0.95, 0.86, gMud ) - mossMask * 0.05;
+        roughnessFactor = dot(w,vec4(0.95,0.90,0.95,0.86));
         // Puddles: glossy but never a mirror (a 0.04 roughness blew out into a white sun patch in rain).
         roughnessFactor = mix( roughnessFactor, 0.12, gPuddle );
       `)
       .replace('#include <normal_fragment_maps>', /* glsl */`
         {
-          vec3 ln = gHexSample( uLitterN, vEnvWorld.xz / 2.4 ).xyz * 2.0 - 1.0;
+          vec3 ln = gLN.xyz * 2.0 - 1.0;
           // Detail normals (D5): the litter at 4× frequency within ~12 m of the camera.
           float gCamD = length( vEnvWorld - cameraPosition );
           float nearK = 1.0 - smoothstep( 6.0, 12.0, gCamD );
-          if ( nearK > 0.01 ) { vec3 ln2 = texture2D( uLitterN, vEnvWorld.xz / 0.6 + 0.21 ).xyz * 2.0 - 1.0; ln.xy += ln2.xy * 0.6 * nearK; }
+          if ( nearK > 0.01 ) { vec3 ln2 = textureGrad( uLitterN, vEnvWorld.xz / 0.6 + 0.21, gDx.xz/0.6, gDy.xz/0.6 ).xyz * 2.0 - 1.0; ln.xy += ln2.xy * 0.6 * nearK; }
           // Third octave within 4 m (G5 D11): fine grit between the leaves when the camera is down at the floor.
           float nearK2 = 1.0 - smoothstep( 2.5, 4.0, gCamD );
-          if ( nearK2 > 0.01 ) { vec3 ln3 = texture2D( uLitterN, vEnvWorld.xz / 0.17 + 0.63 ).xyz * 2.0 - 1.0; ln.xy += ln3.xy * 0.35 * nearK2; }
-          float detail = ( 1.0 - gTrail * 0.5 ) * ( 1.0 - gMud * 0.6 ) * ( 1.0 - gPuddle );
+          if ( nearK2 > 0.01 ) { vec3 ln3 = textureGrad( uLitterN, vEnvWorld.xz / 0.17 + 0.63, gDx.xz/0.17, gDy.xz/0.17 ).xyz * 2.0 - 1.0; ln.xy += ln3.xy * 0.35 * nearK2; }
+          float detail = dot(w,vec4(1.0,0.65,0.50,0.40))*(1.0-gPuddle)*(1.0-bankK);
           vec3 nW = normalize( vEnvNormal + vec3( ln.x, 0.0, - ln.y ) * 0.85 * detail );
-          // Rain ripples in puddles: expanding rings from hashed cells.
-          if ( gPuddle > 0.01 && uRain > 0.01 ) {
-            vec2 cell = floor( vEnvWorld.xz * 2.5 );
-            vec2 f = fract( vEnvWorld.xz * 2.5 ) - 0.5;
-            float h = fract( sin( dot( cell, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 );
-            float age = fract( uTime * 1.3 + h );
-            float ring = sin( ( length( f ) - age * 0.5 ) * 40.0 ) * ( 1.0 - age ) * ( 1.0 - smoothstep( 0.2, 0.5, length( f ) ) );
-            nW = normalize( nW + vec3( f.x, 0.0, f.y ) * ring * 0.8 * uRain * gPuddle );
+          if (gPuddle > 0.01 && uRain > 0.0) {
+            vec2 s = envRain(vEnvWorld.xz/4.0,gDx.xz/4.0,gDy.xz/4.0);
+            nW = normalize(nW + vec3(s.x,0.0,s.y)*gPuddle);
           }
           normal = normalize( ( viewMatrix * vec4( nW, 0.0 ) ).xyz );
         }
       `)
+      .replace('#include <opaque_fragment>', `
+        if (uDebugFlow > 0.5) outgoingLight = vec3(gd.r,gTrail,gPuddle);
+        #include <opaque_fragment>`)
       .replace('#include <lights_fragment_end>', /* glsl */`
         #include <lights_fragment_end>
         // Wet ground and puddles (F11): the shared wetness pass lowers roughness after this material's own values,
@@ -249,8 +277,17 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
         }
       `);
   };
-  groundMaterial.customProgramCacheKey = () => 'mgogo-ground-v4';
+  const baseKey = groundMaterial.customProgramCacheKey;
+  groundMaterial.customProgramCacheKey = () => baseKey.call(groundMaterial) + ':mgogo-ground-v5';
+  return groundMaterial;
+}
 
+/** Ground, far-canopy, rock and log materials (and the rock and log geometries). */
+export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: Owner, field = false): TerrainKit {
+  const litter = createLitterTextures(seed + 5);
+  owner.own(litter.albedo); owner.own(litter.normal);
+  const rainAtlas = owner.own(createRainAtlas(seed + 47));
+  const groundMaterial = createGroundMaterial(uniforms, owner, litter, rainAtlas);
   const farMaterial = createCanopyMaterial(uniforms, owner, field);
 
   // Icosahedra are non-indexed; weld vertices so displaced boulders shade smoothly instead of faceted.
@@ -285,8 +322,11 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
   logGeometry.computeVertexNormals();
   const logMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#b0a590', map: barkTexture, normalMap: owner.own(createBarkNormal(barkTexture)), roughness: 0.95 }));
   logMaterial.alphaToCoverage = true;
-  patchMaterial(logMaterial, uniforms, { cloud: true, wet: 1, moss: 1, bark: true, forestAO: true, fade: 'wood' });
-  return { groundMaterial, farMaterial, rockGeometry, rockMaterial, logGeometry, logMaterial };
+  patchMaterial(logMaterial, uniforms, { cloud: true, wet: 1, moss: 1, log: true, forestAO: true, fade: 'wood' });
+  const rockDepth = owner.own(new THREE.MeshDepthMaterial());
+  const logDepth = owner.own(new THREE.MeshDepthMaterial({ map: barkTexture }));
+  rockDepth.colorWrite = logDepth.colorWrite = false;
+  return { rainAtlas, rockDepth, logDepth, groundMaterial, farMaterial, rockGeometry, rockMaterial, logGeometry, logMaterial };
 }
 
 /** Far-canopy colour: Voronoi crowns (defines crownR, lod, farDomeN, farWall, leafy). Shared with the field overview.
@@ -328,6 +368,19 @@ export const CANOPY_BROAD = /* glsl */`
         diffuseColor.rgb *= mix( 0.72, 1.22, smoothstep( 0.25, 0.75, cb ) );
         diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.12, 1.02, 0.78 ), smoothstep( 0.6, 0.85, cbB ) * 0.6 );
 `;
+export const FIELD_FRUIT_PARS = 'uniform sampler2D uFieldFruit; uniform vec2 uFieldFruitParams;';
+export const FIELD_FRUIT_UV = /* glsl */`
+  vec2 ffUV = vEnvWorld.xz * uFieldFruitParams.x + 0.5;
+  vec2 ffDx = dFdx(ffUV), ffDy = dFdy(ffUV);
+`;
+export const FIELD_FRUIT_TINT = /* glsl */`
+  if (isOrthographic && uFieldFruitParams.y > 0.0 &&
+    all(greaterThanEqual(ffUV,vec2(0.0))) && all(lessThanEqual(ffUV,vec2(1.0)))) {
+    vec4 ff = textureGrad(uFieldFruit,ffUV,ffDx,ffDy);
+    float strength = uFieldFruitParams.y * (1.0 - farWall);
+    diffuseColor.rgb = diffuseColor.rgb * (1.0 - strength*ff.a) + strength*ff.rgb;
+  }
+`;
 export const FIELD_CANOPY_COLOR = FAR_CANOPY_COLOR
   // One crown scale, with a bounded domain warp for irregular crowns (a varying divisor bands at km coordinates).
   .replace('vec2 cp = vEnvWorld.xz / mix( 6.5, 9.0, texture2D( uNoise, vEnvWorld.xz * 0.002 ).r );', 'vec2 cp = ( vEnvWorld.xz + 9.0 * ( texture2D( uNoise, vEnvWorld.xz * 0.004 ).rg - 0.5 ) ) / 7.5;')
@@ -343,15 +396,18 @@ export function createCanopyMaterial(uniforms: SharedUniforms, owner: Owner, bro
   const farPatch = farMaterial.onBeforeCompile;
   farMaterial.onBeforeCompile = (shader, renderer) => {
     farPatch.call(farMaterial, shader, renderer);
+    if (broad) shader.uniforms.uFieldFruitParams = uniforms.uFieldFruit.params;
     shader.fragmentShader = shader.fragmentShader
-      .replace('void main() {', `${CANOPY_HASH}
-        void main() {`)
-      .replace('#include <color_fragment>', broad ? FIELD_CANOPY_COLOR + CANOPY_BROAD : FAR_CANOPY_COLOR)
+      .replace('void main() {', `${CANOPY_HASH}${broad ? FIELD_FRUIT_PARS : ''}
+        void main() {${broad ? FIELD_FRUIT_UV : ''}`)
+      .replace('#include <color_fragment>', broad ? FIELD_CANOPY_COLOR + CANOPY_BROAD + FIELD_FRUIT_TINT : FAR_CANOPY_COLOR)
       .replace('#include <normal_fragment_maps>', /* glsl */`
         normal = normalize( ( viewMatrix * vec4( normalize( mix( vEnvNormal, farDomeN, lod * 0.85 * ( 1.0 - farWall ) ) ), 0.0 ) ).xyz );
       `);
   };
-  if (broad) farMaterial.customProgramCacheKey = () => 'mgogo-field-canopy-v1';
+  const baseKey = farMaterial.customProgramCacheKey;
+  farMaterial.customProgramCacheKey = () => baseKey.call(farMaterial) +
+    (broad ? ':mgogo-field-canopy-v2' : ':mgogo-compressed-canopy-v2');
   return farMaterial;
 }
 
@@ -869,6 +925,8 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       rocks.setColorAt(placed++, tint);
     }
   }
+  if (!rocks.instanceColor) rocks.setColorAt(0, new THREE.Color());
+  rocks.customDepthMaterial = kit.rockDepth;
   rocks.count = placed;
   // Per-instance attributes live on the geometry: each field window's rocks get their own copy of the shared geometry.
   const rockGeo = field ? owner.own(rockGeometry.clone()) : rockGeometry;
@@ -937,6 +995,8 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     tint.setHSL(0.08, 0.16, 0.42, THREE.SRGBColorSpace);
     logs.setColorAt(logCount++, tint);
   }
+  if (!logs.instanceColor) logs.setColorAt(0, new THREE.Color());
+  logs.customDepthMaterial = kit.logDepth;
   logs.count = logCount;
   const logGeo = field ? owner.own(logGeometry.clone()) : logGeometry;
   logs.geometry = logGeo;
@@ -947,7 +1007,9 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   group.add(logs);
   culler.add(logs);
 
+  const surfaceAt = groundSurface(groundGeometry.getAttribute('position'), field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz);
   return {
+    rainAtlas: kit.rainAtlas, surfaceAt,
     height, walkable, riverDistance, fordStones, fordArc: crossings.filter(c => c.kind === 'ford').map(c => c.arc),
     pools, poolDistance,
     waterEdge(x, z, out, into) {
@@ -979,5 +1041,24 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     coverAt: (x, z) => detailAt(cover, x, z),
     river, heightTexture, groundTexture, groundMaterial, group, origin: [ox, oz],
     update() { /* static; uniforms drive animation */ },
+  };
+}
+
+export function groundSurface(pos: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, half: number, ox: number, oz: number) {
+  const n = 2 * half, row = n + 1;
+  return (x: number, z: number, out: THREE.Vector3) => {
+    const u = x - ox + half, v = z - oz + half;
+    if (!(u >= 0 && v >= 0 && u <= n && v <= n)) return false;
+    const i = Math.min(n - 1, Math.floor(u)), j = Math.min(n - 1, Math.floor(v));
+    const k = i + j * row, fx = u - i, fz = v - j;
+    const b = pos.getY(k + 1), c = pos.getY(k + row);
+    if (fx + fz <= 1) {
+      const a = pos.getY(k);
+      out.set(a + fx * (b - a) + fz * (c - a), b - a, c - a);
+    } else {
+      const d = pos.getY(k + row + 1);
+      out.set(d + (1 - fx) * (c - d) + (1 - fz) * (b - d), d - c, d - b);
+    }
+    return true;
   };
 }
