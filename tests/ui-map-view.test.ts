@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { MAP_ZOOM_MAX, clampView, fromMap, layerOffset, toMap, wheelFactor, zoomAbout, type MapView } from '../src/ui/map-view';
+import { MAP_ZOOM_MAX, clampView, fromMap, gridStep, layerOffset, toMap, wheelFactor, zoomAbout, type MapView } from '../src/ui/map-view';
+import { createWorld } from '../src/simulation';
+import { createMapFruit, syncMapFruit, drawMapFruit } from '../src/ui/map-fruit';
+import { createFruitMarks, fruitMarks, MARK_STRIDE, FRUIT_CELL_M, cellWeight, cropShare, fruitColour,
+  markColour, toHex, MARK_SPECIES, type FruitMarks } from '../src/render/env/fruit';
 
 // Range map zoom (src/ui/minimap.ts): one view transform for every mark, the click inverse and the cached layers.
 
@@ -79,4 +83,89 @@ test('wheel: 1.25× per notch in pixels, lines or pages; a pinch follows the ges
   assert.ok(Math.abs(wheelFactor(-4, 0, true) - Math.exp(0.04)) < 1e-12, 'pinch: the browser zoom convention');
   assert.equal(wheelFactor(-100, 0, true), 1.25, 'ctrl+wheel notch capped');
   assert.equal(wheelFactor(0, 0, false), 1);
+});
+
+test('grid rounds up on both maps and includes both edges', () => {
+  const zooms = [1, 2, 3, 4, 8];
+  assert.deepEqual(zooms.map(z => gridStep(160, z)), [20, 10, 10, 5, 5]);
+  assert.deepEqual(zooms.map(z => gridStep(8000, z)), [1000, 500, 500, 500, 200]);
+  assert.equal(gridStep(160.000001, 1), 50);
+  for (const size of [160, 8000]) {
+    const points = [];
+    for (let x = -size / 2; x <= size / 2; x += gridStep(size, 1)) points.push(x);
+    assert.equal(points.length, 9);
+    assert.equal(points[8], size / 2);
+  }
+});
+
+test('shared fruit helper contract and dense tree capacity', () => {
+  const w = createWorld(48, { profile: 'compressed' });
+  const tree = { ...w.trees[0], fruit: 0.08, maxFruit: 1 };
+  const out: FruitMarks = createFruitMarks(FIELD, FRUIT_CELL_M);
+  assert.equal(out.tally.length, 32 * 32 * MARK_SPECIES);
+  assert.equal(fruitMarks([tree], FIELD, out, () => 0).nCells, 1);
+  assert.equal(cropShare(tree), 0.08);
+  assert.equal(cellWeight(8000 / 300), 1);
+  assert.match(toHex(markColour(fruitColour(tree.species))), /^#[a-f0-9]{6}$/);
+  w.trees = Array(6145).fill(tree);
+  const cache = createMapFruit(w);
+  assert.ok(syncMapFruit(cache, w, true, undefined, 1, 300, false));
+  assert.equal(cache.mode, 'trees');
+  assert.equal(cache.marks.nTrees, 6145);
+  assert.equal(cache.marks.dropped, 0);
+  assert.equal(cache.marks.trees.length, 6145 * MARK_STRIDE);
+});
+
+test('paused Food toggles, exact crop refresh, pan and zoom, and independent memory marks', () => {
+  const w = createWorld(48, { profile: 'field' }), c = w.chimps[0];
+  w.trees = [-4000, -3999, -3750, 4000, 50, 60].map((x, i) => ({ ...w.trees[i], position: [x, 0, 0],
+    fruit: [0.08, 0.2, 0.3, 0.4, 0.079999, 1][i], maxFruit: i === 5 ? 0 : 1 }));
+  let reads = 0;
+  Object.defineProperty(w.trees[0], 'fruit', { get() { reads++; return 0.08; } });
+  c.memory = [{ kind: 'tree', position: [80, 0, 160], entityId: w.trees[4].id, seenAt: 0 }];
+  const cache = createMapFruit(w), buffers = cache.marks.trees;
+  const sync = (on: boolean, refresh = false, zoom = 1) => syncMapFruit(cache, w, on, c, zoom, 300, refresh);
+  sync(false, true);
+  assert.equal(reads, 0);
+  assert.ok(sync(true));
+  assert.equal(cache.mode, 'cells');
+  assert.equal(cache.marks.nTrees, 4);
+  assert.equal(cache.marks.nCells, 3);
+  assert.ok(Math.abs(cache.marks.cells[2] - 0.28) < 1e-6);
+  const points: number[][] = [];
+  const g = { beginPath() {}, closePath() {}, save() {}, restore() {}, lineTo() {}, moveTo(x: number, z: number) { points.push([x, z]); },
+    fill() {}, stroke() {} } as unknown as CanvasRenderingContext2D;
+  const draw = (selected?: typeof c) => {
+    points.length = 0;
+    drawMapFruit(g, cache, selected, { k: 1, zoom: 1, mx: (_, x) => x + 4000, mz: (_, z) => z + 4000 }, 8000, 8000, 2);
+    return points.length;
+  };
+  assert.equal(draw(c), 4);
+  assert.deepEqual(points.at(-1), [4080, 4154]);
+  assert.ok(points.some(([x, z]) => x === 125 && z === 4120));
+  assert.equal(draw(), 3);
+  const before = reads;
+  w.tick++;
+  assert.equal(sync(true), false);
+  assert.ok(sync(true, false, 8));
+  assert.equal(cache.mode, 'trees');
+  assert.equal(draw(c), 5);
+  assert.equal(reads, before);
+  assert.ok(sync(true, true, 8));
+  assert.equal(sync(true, true, 8), false);
+  w.trees[4].fruit = 0.08;
+  assert.ok(sync(true, true, 8));
+  assert.equal(draw(c), 6);
+  c.alive = false;
+  assert.ok(sync(true, false, 8));
+  assert.equal(draw(c), 5);
+  assert.ok(sync(false));
+  const disabled = reads;
+  w.trees[4].fruit = 0;
+  sync(false, true);
+  assert.equal(draw(c), 0);
+  assert.equal(reads, disabled);
+  assert.ok(sync(true, false, 8));
+  assert.equal(draw(c), 4);
+  assert.equal(buffers, cache.marks.trees);
 });

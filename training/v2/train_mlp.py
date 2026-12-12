@@ -9,6 +9,9 @@ import random
 import time
 from typing import Any
 
+import torch
+import torch.nn as nn
+
 from env_bridge import Transition, VecEnvBridge, collect_rollout
 
 
@@ -63,49 +66,47 @@ def summarize_stats(stats: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+class MicroMlpPolicy(nn.Module):
+    """~95K-param batched variable-action-set policy: scores [B, K, OPT_DIM] conditioned on [B, OBS_DIM]."""
+
+    def __init__(self, obs_dim: int, opt_dim: int, hidden: int = 128) -> None:
+        super().__init__()
+        self.obs_enc = nn.Sequential(
+            nn.Linear(obs_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, hidden),
+            nn.SiLU(),
+        )
+        self.opt_enc = nn.Sequential(
+            nn.Linear(opt_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.SiLU(),
+        )
+        self.scorer = nn.Sequential(
+            nn.Linear(hidden * 2, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, 1),
+        )
+        self.value_head = nn.Linear(hidden, 1)
+
+    def forward_batch(
+        self,
+        obs_b: torch.Tensor,      # [B, OBS_DIM]
+        opts_b: torch.Tensor,     # [B, K, OPT_DIM]
+        mask_b: torch.Tensor,     # [B, K] bool (True = valid option)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h_obs = self.obs_enc(obs_b)  # [B, H]
+        h_opt = self.opt_enc(opts_b)  # [B, K, H]
+        h_rep = h_obs.unsqueeze(1).expand(-1, h_opt.shape[1], -1)
+        logits = self.scorer(torch.cat([h_rep, h_opt], dim=-1)).squeeze(-1)  # [B, K]
+        logits = logits.masked_fill(~mask_b, -1e9)
+        values = self.value_head(h_obs).squeeze(-1)  # [B]
+        return logits, values
+
 def train_mlp(args: argparse.Namespace) -> dict[str, Any]:
     import numpy as np
-    import torch
-    import torch.nn as nn
     import torch.nn.functional as F
-
-    class MicroMlpPolicy(nn.Module):
-        """~95K-param batched variable-action-set policy: scores [B, K, OPT_DIM] conditioned on [B, OBS_DIM]."""
-
-        def __init__(self, obs_dim: int, opt_dim: int, hidden: int = 128) -> None:
-            super().__init__()
-            self.obs_enc = nn.Sequential(
-                nn.Linear(obs_dim, hidden),
-                nn.LayerNorm(hidden),
-                nn.SiLU(),
-                nn.Linear(hidden, hidden),
-                nn.SiLU(),
-            )
-            self.opt_enc = nn.Sequential(
-                nn.Linear(opt_dim, hidden),
-                nn.LayerNorm(hidden),
-                nn.SiLU(),
-            )
-            self.scorer = nn.Sequential(
-                nn.Linear(hidden * 2, hidden),
-                nn.SiLU(),
-                nn.Linear(hidden, 1),
-            )
-            self.value_head = nn.Linear(hidden, 1)
-
-        def forward_batch(
-            self,
-            obs_b: torch.Tensor,      # [B, OBS_DIM]
-            opts_b: torch.Tensor,     # [B, K, OPT_DIM]
-            mask_b: torch.Tensor,     # [B, K] bool (True = valid option)
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            h_obs = self.obs_enc(obs_b)  # [B, H]
-            h_opt = self.opt_enc(opts_b)  # [B, K, H]
-            h_rep = h_obs.unsqueeze(1).expand(-1, h_opt.shape[1], -1)
-            logits = self.scorer(torch.cat([h_rep, h_opt], dim=-1)).squeeze(-1)  # [B, K]
-            logits = logits.masked_fill(~mask_b, -1e9)
-            values = self.value_head(h_obs).squeeze(-1)  # [B]
-            return logits, values
 
     def pack_batch(obs_list: list[list[float]], opts_list: list[list[list[float]]], obs_dim: int, opt_dim: int):
         b = len(obs_list)

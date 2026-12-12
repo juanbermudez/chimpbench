@@ -2,11 +2,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ViteDevServer } from 'vite';
 import { buildPacketV2, estimateTokensV2, PACKET_V2_MAX_TOKENS } from '../src/kernel/packet-v2';
 import { validateDecisionContext } from '../src/providers/packet';
+import { flatContextError } from '../src/sim/legal';
 import type { DecisionContext } from '../src/types';
 
-// Opt-in loopback-only local proxy for Endor >= 0.9.0 promoted custom models (POST /v1/systemone).
-// Uses the exact canonical v2 packet (<= 256 tokens) used during closed-loop RL training, guaranteeing
-// zero YAML/JSON formatting drift between training and live 3D forest inference.
+export const DEFAULT_ENDOR_MODEL = 'cb-v5-bio-2b';
 
 export interface EndorProxyOptions {
   enabled: boolean;
@@ -19,6 +18,34 @@ export interface EndorProxyOptions {
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
+type FlatContext = Omit<DecisionContext, 'resourceKinds' | 'resourceChoice' | 'menu'>
+  & { resourceKinds?: never; resourceChoice?: never; menu?: never };
+type FlatContextWithKinds = Omit<DecisionContext, 'resourceChoice' | 'menu'> & Required<Pick<DecisionContext, 'resourceKinds'>>;
+type EndorInput = { format: 'flat'; context: FlatContext } | { format: 'legacy'; context: DecisionContext };
+
+function isFlatContext(value: unknown): value is FlatContextWithKinds {
+  return flatContextError(value) === '';
+}
+
+function parseEndorContext(value: unknown): EndorInput | null {
+  if (!isObj(value)) return null;
+  if ('resourceChoice' in value || !('resourceKinds' in value))
+    return validateDecisionContext(value) ? { format: 'legacy', context: value } : null;
+  if (!isFlatContext(value)) return null;
+  const { resourceKinds, ...context } = value;
+  return { format: 'flat', context };
+}
+
+function localOrigin(req: IncomingMessage): boolean {
+  const { host, origin } = req.headers;
+  if (!host || !/^(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?$/i.test(host)) return false;
+  const protocol = 'encrypted' in req.socket && req.socket.encrypted ? 'https:' : 'http:';
+  try {
+    const expected = new URL(protocol + '//' + host);
+    return origin === undefined || origin === expected.origin;
+  } catch { return false; }
+}
+
 function send(res: ServerResponse, code: number, body: unknown): void {
   res.statusCode = code;
   res.setHeader('Content-Type', 'application/json');
@@ -30,24 +57,19 @@ export function endorHandler(options: EndorProxyOptions) {
   let busy = false;
   let calls = 0;
   const base = (options.apiBase || 'https://api.endor.thetokencompany.com').replace(/\/+$/, '');
-  const ready = () => options.enabled && !!options.apiKey && !!options.model && calls < options.maxCalls;
-  const status = () => ({
-    ready: ready(),
-    phase: ready() ? 'ready' : 'unavailable',
-    model: options.model,
-    device: 'endor-api',
-    error: !options.enabled
-      ? 'Endor proxy disabled (set MGOGO_ENDOR_ENABLED=1 to enable)'
-      : !options.apiKey
-        ? 'ENDOR_API_KEY is missing on the server'
-        : !options.model
-          ? 'MGOGO_ENDOR_MODEL is missing'
-          : calls >= options.maxCalls
-            ? 'Endor session call budget exhausted'
-            : '',
-    calls,
-    maxCalls: options.maxCalls,
-  });
+  const maxCalls = Number.isSafeInteger(options.maxCalls) && options.maxCalls > 0 ? options.maxCalls : 0;
+  const unavailable = () => {
+    if (!options.enabled) return 'Endor proxy disabled';
+    if (!options.apiKey.trim()) return 'Endor credentials unavailable';
+    if (!options.model.trim()) return 'Endor model unavailable';
+    if (calls >= maxCalls) return 'Endor session call budget exhausted';
+    return '';
+  };
+  const status = () => {
+    const error = unavailable();
+    return { ready: !error, phase: error ? 'unavailable' : 'ready', model: options.model,
+      device: 'endor-api', error, calls, maxCalls };
+  };
 
   return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const route = req.url?.split('?')[0];
@@ -60,44 +82,41 @@ export function endorHandler(options: EndorProxyOptions) {
       send(res, 403, { error: 'Local Endor proxy accepts loopback clients only' });
       return;
     }
-    const origin = req.headers.origin;
-    if (origin) {
-      try {
-        if (new URL(origin).host !== req.headers.host) {
-          send(res, 403, { error: 'Origin is not allowed' });
-          return;
-        }
-      } catch {
-        send(res, 403, { error: 'Origin is not allowed' });
-        return;
-      }
-    }
-    if (route === '/api/providers/endor/status' && req.method === 'GET') { send(res, 200, status()); return; }
-    if (req.method !== 'POST') { send(res, 405, { error: 'Method not allowed' }); return; }
-    if (route === '/api/providers/endor/start') { send(res, 200, status()); return; }
-    if (!ready()) { send(res, 503, status()); return; }
-    if (busy) { send(res, 429, { error: 'Endor proxy is busy; one request at a time' }); return; }
+    if (!localOrigin(req)) { send(res, 403, { error: 'Host or origin is not allowed' }); return; }
+    const readStatus = route === '/api/providers/endor/status';
+    if (req.method !== (readStatus ? 'GET' : 'POST')) { send(res, 405, { error: 'Method not allowed' }); return; }
+    if (readStatus || route === '/api/providers/endor/start') { send(res, 200, status()); return; }
+    if (busy) { send(res, 429, { error: 'Endor proxy is busy' }); return; }
+    if (unavailable()) { send(res, 503, status()); return; }
 
     busy = true;
     try {
-      let raw = '', bytes = 0;
+      const chunks: Buffer[] = [];
+      let bytes = 0;
       for await (const chunk of req) {
         bytes += Buffer.byteLength(chunk);
         if (bytes > 32000) { send(res, 400, { error: 'Request exceeds 32000 bytes' }); return; }
-        raw += chunk.toString();
+        chunks.push(chunk);
       }
       let context: unknown;
-      try { context = JSON.parse(raw); } catch { send(res, 400, { error: 'Invalid JSON' }); return; }
-      if (!validateDecisionContext(context)) { send(res, 400, { error: 'Invalid decision context' }); return; }
+      try { context = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { send(res, 400, { error: 'Invalid JSON' }); return; }
+      const parsed = parseEndorContext(context);
+      if (!parsed) { send(res, 400, { error: 'Invalid decision context' }); return; }
 
-      const ctx = context as DecisionContext;
+      const ctx = parsed.context;
       const packet = buildPacketV2(ctx, PACKET_V2_MAX_TOKENS);
       const keys = Object.keys(packet.questions.action.criteria);
+      const estimated = estimateTokensV2(packet);
+      if (keys.length !== ctx.candidates.length || keys.some((k, i) => k !== 'c' + i)
+        || !Number.isFinite(estimated) || estimated <= 0 || estimated > PACKET_V2_MAX_TOKENS) {
+        send(res, 400, { error: 'Invalid or oversized Endor packet' });
+        return;
+      }
       const began = performance.now();
       calls++;
 
       const response = await options.fetch(`${base}/v1/systemone`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error',
         headers: {
           Authorization: `Bearer ${options.apiKey}`,
           'Content-Type': 'application/json',
@@ -112,7 +131,7 @@ export function endorHandler(options: EndorProxyOptions) {
 
       if (!response.ok) {
         send(res, response.status === 429 || response.status === 503 ? response.status : 502, {
-          error: `Endor upstream returned ${response.status}`,
+          error: 'Endor upstream request failed',
         });
         return;
       }
@@ -121,7 +140,7 @@ export function endorHandler(options: EndorProxyOptions) {
       const answers = isObj(body) && isObj(body.answers) ? body.answers : null;
       const answer = answers && isObj(answers.action) ? answers.action : null;
       const distribution = answer && isObj(answer.probabilities) ? answer.probabilities : null;
-      const index = answer ? keys.indexOf(String(answer.choice)) : -1;
+      const index = typeof answer?.choice === 'string' ? keys.indexOf(answer.choice) : -1;
       const probabilities = distribution ? keys.map(k => distribution[k]) : [];
 
       if (
@@ -130,8 +149,8 @@ export function endorHandler(options: EndorProxyOptions) {
         || index < 0
         || !distribution
         || Object.keys(distribution).length !== keys.length
-        || probabilities.some(p => typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1)
-        || Math.abs((probabilities as number[]).reduce((a, b) => a + b, 0) - 1) > 0.01
+        || !probabilities.every((p): p is number => typeof p === 'number' && Number.isFinite(p) && p >= 0 && p <= 1)
+        || Math.abs(probabilities.reduce((a, b) => a + b, 0) - 1) > 0.01
       ) {
         send(res, 502, { error: 'Endor answer does not match offered choices' });
         return;
@@ -142,10 +161,10 @@ export function endorHandler(options: EndorProxyOptions) {
         index,
         choice: `c${index}`,
         probabilities,
-        model: isObj(body) && typeof body.model === 'string' ? body.model : options.model,
+        model: options.model,
         packetVersion: packet.version,
         device: 'endor-api',
-        inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : estimateTokensV2(packet),
+        inputTokens: typeof usage?.input_tokens === 'number' && Number.isFinite(usage.input_tokens) && usage.input_tokens >= 0 ? usage.input_tokens : estimated,
         latencyMs: performance.now() - began,
       });
     } catch {
@@ -157,14 +176,14 @@ export function endorHandler(options: EndorProxyOptions) {
 }
 
 export function setupEndorMiddleware(server: ViteDevServer): void {
-  const maxCalls = Number(process.env.MGOGO_ENDOR_MAX_CALLS ?? 200);
+  const limit = process.env.MGOGO_ENDOR_MAX_CALLS ?? '200';
   server.middlewares.use(
     endorHandler({
       enabled: process.env.MGOGO_ENDOR_ENABLED === '1',
       apiKey: process.env.ENDOR_API_KEY ?? '',
-      model: process.env.MGOGO_ENDOR_MODEL ?? 'mapika/decider-2b',
+      model: process.env.MGOGO_ENDOR_MODEL ?? DEFAULT_ENDOR_MODEL,
       apiBase: process.env.ENDOR_API_BASE,
-      maxCalls: Number.isInteger(maxCalls) && maxCalls > 0 ? maxCalls : 0,
+      maxCalls: /^\d+$/.test(limit) ? Number(limit) : 0,
       fetch,
     }),
   );

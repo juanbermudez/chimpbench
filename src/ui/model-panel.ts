@@ -5,7 +5,8 @@ import { icon } from './icons';
 import { morph } from './morph';
 import { esc, nameOf } from './format';
 import { modelChipState } from './hud';
-import { PROVIDERS, type ProviderId } from '../providers/types';
+import { ENDOR_LOCAL_ONLY, isProviderId } from '../providers/config';
+import { PROVIDERS } from '../providers/types';
 import { driveBlock } from './who-decides';
 
 // Decision model (right sidebar, M): policy, roster, readiness and honest statistics.
@@ -25,7 +26,7 @@ const median = (xs: number[]) => { if (!xs.length) return NaN; const s = [...xs]
 
 export function createModelPanel(root: HTMLElement, ctx: Ctx) {
   root.innerHTML = `<p class="pane-blurb">The selected provider picks one action from the legal options a chimp perceives.</p>
-  ${ctx.deps.setProvider ? `<fieldset class="radios"><legend class="eyebrow">Provider</legend>${PROVIDERS.map(p => `<label class="radio"><input type="radio" name="provider" value="${p.id}"><span class="r-dot"></span><span><b>${p.label}</b><i>${p.id === 'browser' ? 'Runs on this device. Load downloads and caches the model (872 MB with FP16; 1.74 GB with FP32).' : p.id === 'server' ? 'Uses the configured GLiNER server endpoint.' : p.id === 'r15' ? 'Opens an unsaved five-animal demo. Requires compatible trained R15 weights on the local server.' : 'Uses the configured gateway; API credentials stay on its server.'}</i></span></label>`).join('')}</fieldset>` : ''}
+  ${ctx.deps.setProvider ? `<fieldset class="radios"><legend class="eyebrow">Provider</legend>${PROVIDERS.map(p => `<label class="radio"><input type="radio" name="provider" value="${p.id}"><span class="r-dot"></span><span><b>${p.label}</b><i>${p.id === 'browser' ? 'Runs on this device. Load downloads and caches the model (872 MB with FP16; 1.74 GB with FP32).' : p.id === 'endor' ? 'Local opt-in proxy. Decisions can cost money. Rules take over when unavailable.' : p.id === 'server' ? 'Uses the configured GLiNER server endpoint.' : p.id === 'r15' ? 'Opens an unsaved five-animal demo. Requires compatible trained R15 weights on the local server.' : 'Uses the configured gateway; API credentials stay on its server.'}</i></span></label>`).join('')}</fieldset>` : ''}
   <div class="mp-status"></div>
   <div class="mp-drive"></div>
   <div class="mp-stats"></div>
@@ -42,7 +43,7 @@ export function createModelPanel(root: HTMLElement, ctx: Ctx) {
   });
   root.addEventListener('change', e => {
     const el = e.target as HTMLInputElement;
-    if (el.name === 'provider') ctx.deps.setProvider?.(el.value as ProviderId);
+    if (el.name === 'provider' && isProviderId(el.value)) { key = ''; ctx.deps.setProvider?.(el.value); }
     if (el.name === 'policy') ctx.deps.setPolicy(el.value as ModelPolicy['mode']);
     if (el.name === 'roster') ctx.deps.setRoster(el.value as Roster, ctx.state.selectedId);
     ctx.refresh();
@@ -68,6 +69,7 @@ export function createModelPanel(root: HTMLElement, ctx: Ctx) {
       const chip = modelChipState(ctx);
       morph(status, `<div class="mp-led"><span class="led" data-tone="${chip.tone}"></span><b>${d.ready ? 'Ready' : esc(d.phase || 'unknown')}</b>${d.device ? `<span class="mono muted">${esc(d.device)}</span>` : ''}</div>
         <p>${esc(d.status || '')}</p>${d.lastError ? `<p class="err" title="${esc(d.lastError)}">${esc(/Unexpected token|not valid JSON|Failed to fetch|404/.test(d.lastError) ? 'The configured provider endpoint is unavailable. Rules decide.' : d.lastError)}</p>` : ''}
+        ${import.meta.env?.VITE_DECISION_PROVIDER === 'endor' && d.provider === 'browser' ? '<p class="err">' + ENDOR_LOCAL_ONLY + ' Using Browser GLiNER.</p>' : ''}
         <p class="mono muted">${esc(d.model)}</p>
         ${d.identity ? `<p class="mono muted" title="${esc(d.identity.sha256)}">${esc(d.identity.adapter)} · SHA-256 ${esc(d.identity.sha256.slice(0, 12))} · ${esc(d.identity.packetVersion)}</p>` : ''}
         ${drive ? `<p>Model decides for every adult · every animal aged ${drive.minAge}+ · lockstep · one draw per call at salt 1</p>`

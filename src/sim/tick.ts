@@ -1,10 +1,11 @@
 import type { Chimp, World } from '../types';
 import { dependentOn, isCarried } from './candidates';
-import { decisionPoint } from './decide';
+import { hiddenFruitTrip, rolloutControl } from './control';
+import { decisionPoint, isModelControlled, openPeriodicPoll, preparePeriodicBout, settlePeriodicBout } from './decide';
 import { movePrey, pursuitStep, slowPrey } from './ecology';
 import { updateClock, updateFruit, updateSeason, updateSun, updateWeatherValues, weatherTransition } from './environment';
 import { addEvent, gate, interrupt } from './events';
-import { executeAction } from './execution';
+import { executeAction, setRest } from './execution';
 import { maleStrengthDrift, recomputeAllies, recomputeHierarchies } from './hierarchy';
 import { pruneStimuli } from './interventions';
 import { dailyLife, hourlyLife, needs, slowLife } from './life';
@@ -29,7 +30,14 @@ const snapshot: Chimp[] = [];
 
 /** Advance exactly one tick (TICK_SECONDS of ecological time) for the whole world. */
 export function tickWorld(world: World): void {
+  const control = rolloutControl(world);
+  const schedule = control?.schedule;
+  const periodic = schedule?.kind === 'periodic' && world.modelPolicy.mode !== 'off';
+  if (periodic && world.chimps.some(c => c.alive && c.controller === 'model' && c.awaitingDecisionSince !== null))
+    throw new Error('Cannot advance a pending poll');
   world.tick++;
+  const elapsed = periodic ? world.tick - schedule.startTick : 0;
+  const nextPoll = periodic ? world.tick + (schedule.every - elapsed % schedule.every) : 0;
   world.time = world.tick * TICK_HOURS;
   updateClock(world);
   updateSun(world);
@@ -46,6 +54,17 @@ export function tickWorld(world: World): void {
     if (!c.alive) continue;
     needs(world, c);
     const x = ix(c);
+    if (periodic && c.alive && c.controller === 'model') {
+      preparePeriodicBout(world, c, nextPoll);
+      executeAction(world, c);
+      if (c.alive && x.finished) settlePeriodicBout(world, c, nextPoll);
+      continue;
+    }
+    if (control?.noMemory && c.alive && isModelControlled(world, c) && hiddenFruitTrip(c, c.action, c.targetId)) {
+      setRest(world, c, 'Food destination out of sight');
+      delete x.rgIntent;
+      c.nextDecision = time;
+    }
     if (c.nextDecision <= time || x.intr) decisionPoint(world, c);
     if (!c.alive) continue;
     executeAction(world, c);
@@ -56,6 +75,13 @@ export function tickWorld(world: World): void {
   if (bodyOn(paramsOf(world))) bodyTick(world); // stage ED (deadBody): held bodies go with their holders, bodies on the ground decompose
   if (world.tick % PARTY_EVERY === 0) { computeParties(world); updatePatrols(world); }
   if (paramsOf(world).fissionOn === 1) fissionStep(world); // stage C9 (off by default)
+  if (periodic && elapsed > 0 && elapsed % schedule.every === 0) {
+    for (const c of world.chimps) {
+      if (!c.alive || c.controller !== 'model') continue;
+      if (ix(c).finished) settlePeriodicBout(world, c, nextPoll);
+      openPeriodicPoll(world, c);
+    }
+  }
 }
 
 /** Ventral carrying in the first months, then dorsal riding while the mother travels or sleeps. [H] */

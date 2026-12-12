@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
-import { DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection } from '../src/providers/config';
+import { endorAvailable, DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection } from '../src/providers/config';
 import { httpProvider } from '../src/providers/http';
-import { ProviderError, type DecisionProvider } from '../src/providers/types';
+import { PROVIDERS, type ProviderId, ProviderError, type DecisionProvider } from '../src/providers/types';
 import { encodeGliner, softmax } from '../src/providers/encoding';
-import { createDecisionController, setDecisionProvider, refreshDecideStatus, pumpDecisions, setPolicy, buildRequest } from '../src/decision';
+import { createDecisionController, setDecisionProvider, refreshDecideStatus, pumpDecisions, setPolicy, setRoster, startLocalModel, buildRequest } from '../src/decision';
 import { createWorld, tickWorld } from '../src/simulation';
 import { jevHandler } from '../server/jev';
+import { endorHandler } from '../server/endor';
+import { buildLegalRequest, flatContextError } from '../src/sim/legal';
+import { interrupt } from '../src/sim/events';
+import workingBase from '../data/presets/M6-W50.json';
+import { ix } from '../src/sim/state';
 
 const worldContext = () => { const w = createWorld(48); const c = w.chimps.find(c => c.alive && c.stage === 'adult')!; return buildRequest(w, c).context; };
-const fakeProvider = (id: 'browser' | 'server' | 'jev' = 'browser'): DecisionProvider => ({ id, label: id,
+const fakeProvider = (id: ProviderId = 'browser'): DecisionProvider => ({ id, label: id,
   async status() { return { ready: true, phase: 'ready' }; }, async start() {}, async decide() { return {}; } });
 
 test('static builds default to browser; development defaults to server; URL, build, saved and file choices override', () => {
@@ -105,4 +110,173 @@ test('Jev gateway validates the boundary, maps descriptive choices, bounds calls
     assert.equal((await fetch(url + '/decide', { method: 'POST', body: JSON.stringify(worldContext()) })).status, 503);
     assert.equal(calls, 1);
   } finally { await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve())); }
+});
+
+test('Endor selection stays local, accepts only the proxy path and restores normal deadlines', () => {
+  assert.equal(new Set(PROVIDERS.map(p => p.id)).size, 5);
+  const path = '/api/providers/endor';
+  const cfg = parseProviderConfig({ endor: { baseUrl: path + '/' } });
+  assert.equal(cfg.endor.baseUrl, path);
+  assert.equal(providerSelection(cfg, true, 'endor', 'server', 'browser'), 'endor');
+  assert.equal(providerSelection(cfg, true, null, 'endor'), 'endor');
+  for (const baseUrl of ['https://example.com' + path, '/api/providers/other', '//evil', path + '?', path + '#', path + '//', '/\\evil'])
+    assert.throws(() => parseProviderConfig({ endor: { baseUrl } }));
+  assert.throws(() => parseProviderConfig({ endor: { baseUrl: path, model: 'override' } }));
+  for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+    assert.equal(endorAvailable(true, host), true);
+    assert.equal(endorAvailable(false, host), false);
+  }
+  assert.equal(endorAvailable(true, 'elsewhere.example'), false);
+  const d = createDecisionController(fakeProvider('endor'));
+  assert.equal(d.timeoutMs, 17000);
+  assert.equal(d.model, 'Endor model pending');
+  setDecisionProvider(d, fakeProvider('server'));
+  assert.equal(d.timeoutMs, 6000);
+  d.timeoutMs = 123;
+  setDecisionProvider(d, fakeProvider('jev'));
+  assert.equal(d.timeoutMs, 123);
+  setDecisionProvider(d, fakeProvider('r15'));
+  assert.equal(d.timeoutMs, 22000);
+});
+
+function parked(provider = fakeProvider('endor')) {
+  const d = createDecisionController(provider), w = createWorld(48, { profile: 'compressed' });
+  for (let i = 0; i < 299; i++) tickWorld(w);
+  const c = w.chimps.find(c => c.age >= 12)!;
+  setPolicy(d, w, 'lockstep');
+  setRoster(d, w, 'selected', c.id);
+  c.awaitingDecisionSince = w.time;
+  d.ready = true;
+  const req = buildLegalRequest(w, c, { flat: true, phaseMenu: false });
+  assert.ok(req.options.length > 1);
+  assert.equal(flatContextError(req.context), '');
+  const index = req.options.length - 1;
+  const answer = { index, choice: 'c' + index, probabilities: req.options.map((_, j) => Number(j === index)) };
+  return { w, c, d, req, answer, provider };
+}
+
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test('compressed Endor application sends the exact flat menu once and contains invalid contexts locally', async () => {
+  const { w, c, d, req, answer, provider } = parked();
+  let sent: unknown;
+  provider.decide = async ctx => { sent = ctx; return answer; };
+  pumpDecisions(d, w, c.id);
+  await flush();
+  assert.deepEqual(sent, req.context);
+  assert.equal(d.traces[0].rulesIndex, -1);
+  assert.equal(d.traces[0].resourceCalls, undefined);
+  assert.deepEqual([d.calls, d.applied, d.agreement.total, d.backoffUntil], [1, 1, 0, 0]);
+  const pick = req.options[answer.index];
+  assert.deepEqual([c.action, c.targetId], [pick.action, pick.targetId]);
+
+  const other = parked();
+  const peer = other.w.chimps.find(ch => ch.id !== other.c.id)!;
+  setRoster(other.d, other.w, 'all', other.c.id);
+  other.c.name = '';
+  peer.awaitingDecisionSince = other.w.time;
+  let network = 0;
+  other.provider.decide = async () => { network++; return {}; };
+  pumpDecisions(other.d, other.w, other.c.id);
+  assert.equal(other.c.awaitingDecisionSince, null);
+  assert.equal(peer.awaitingDecisionSince, other.w.time);
+  assert.match(other.d.traces[0].discardedReason, /invalid flat context/);
+  assert.deepEqual([network, other.d.calls, other.d.backoffUntil, other.d.fallbacks], [0, 0, 0, 1]);
+});
+
+test('real local HTTP adapter, retry, one flat choice and exhausted proxy return to rules', async () => {
+  let attempts = 0;
+  const handler = endorHandler({ enabled: true, apiKey: 'fake', model: 'test-model', maxCalls: 1, fetch: async (_, init) => {
+    attempts++;
+    const keys = Object.keys(JSON.parse(String(init?.body)).questions.action.criteria);
+    return Response.json({ answers: { action: { type: 'choice', choice: keys.at(-1),
+      probabilities: Object.fromEntries(keys.map((k, i) => [k, Number(i === keys.length - 1)])) } } });
+  } });
+  const paths: string[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.method + ' ' + req.url);
+    void handler(req, res, () => res.end());
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  try {
+    const provider = httpProvider('endor', () => `http://127.0.0.1:${addr.port}/api/providers/endor`);
+    const { d, w, c, req, answer } = parked(provider);
+    assert.equal(provider.label, 'Endor');
+    await startLocalModel(d);
+    assert.equal(d.ready, true);
+    assert.equal(d.model, 'test-model');
+    for (let i = 0; i < 2; i++) {
+      c.awaitingDecisionSince = w.time;
+      pumpDecisions(d, w, c.id);
+      for (let j = 0; j < 100 && d.busy; j++) await new Promise(resolve => setTimeout(resolve, 5));
+      assert.equal(c.awaitingDecisionSince, null);
+      if (!i) assert.deepEqual([c.action, c.targetId], [req.options[answer.index].action, req.options[answer.index].targetId]);
+    }
+    assert.deepEqual(paths, ['POST /api/providers/endor/start', 'GET /api/providers/endor/status',
+      'POST /api/providers/endor/decide', 'POST /api/providers/endor/decide']);
+    assert.deepEqual([attempts, d.calls, d.applied, d.fallbacks, d.ready], [1, 2, 1, 1, false]);
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+test('Endor refusal, invalid probabilities, inconsistent answer and timeout settle once', async () => {
+  for (const problem of [400, 429, 503, 'sum', 'conflict', 'timeout', 'disabled']) {
+    const { w, c, d, provider, answer } = parked();
+    let signal: AbortSignal | undefined;
+    provider.decide = async (_, abort) => {
+      signal = abort;
+      if (typeof problem === 'number') throw new ProviderError('unavailable', problem);
+      if (problem === 'timeout') return new Promise(() => {});
+      return problem === 'sum' ? { ...answer, probabilities: answer.probabilities.map(() => 1) } : { ...answer, choice: 'c0' };
+    };
+    if (problem === 'disabled') d.ready = false;
+    const now = Date.now();
+    pumpDecisions(d, w, c.id, now);
+    if (problem === 'timeout') {
+      pumpDecisions(d, w, c.id, now + 17000);
+      assert.equal(signal?.aborted, true);
+    }
+    await flush();
+    pumpDecisions(d, w, c.id);
+    assert.deepEqual([c.awaitingDecisionSince, d.fallbacks, d.busy, d.applied], [null, 1, false, 0]);
+    assert.equal(d.calls, problem === 'disabled' ? 0 : 1);
+    if (problem === 429) assert.ok(d.backoffUntil >= now + 10000);
+  }
+});
+
+test('Endor never retries an old version or applies across a roster, provider or world change', async () => {
+  for (const change of ['interrupt', 'roster', 'world', 'provider']) {
+    const { w, c, d, provider, answer } = parked();
+    const gate = Promise.withResolvers<typeof answer>();
+    provider.decide = () => gate.promise;
+    pumpDecisions(d, w, c.id);
+    if (change === 'interrupt') interrupt(w, c, 'test', true);
+    if (change === 'roster') setRoster(d, w, 'selected', -1);
+    if (change === 'world') pumpDecisions(d, createWorld(7), c.id);
+    if (change === 'provider') setDecisionProvider(d, fakeProvider());
+    gate.resolve(answer);
+    await flush();
+    assert.deepEqual([d.applied, d.revalidated, d.busy], [0, 0, false]);
+    if (change === 'interrupt') assert.equal(c.awaitingDecisionSince, w.time);
+    if (change === 'roster') assert.equal(c.awaitingDecisionSince, null);
+  }
+});
+
+test('Endor applies the only concrete option without a provider submission', () => {
+  const w = createWorld(48, { profile: 'field', params: { ...workingBase, resourceTargets: 0 } });
+  const [c, carer] = w.chimps;
+  c.age = 0.4; c.motherId = -1; c.stage = 'infant'; c.memory = [];
+  c.action = 'nest'; c.targetId = w.trees[0].id;
+  c.nest = { treeId: c.targetId, position: w.trees[0].position };
+  Object.assign(ix(c), { weaned: false, caretaker: carer.id, seen: [], trees: [], phase: 2 });
+  carer.action = 'rest';
+  const d = createDecisionController(fakeProvider('endor'));
+  d.ready = true;
+  setPolicy(d, w, 'lockstep');
+  setRoster(d, w, 'selected', c.id);
+  c.awaitingDecisionSince = w.time;
+  pumpDecisions(d, w, c.id);
+  assert.deepEqual([c.action, c.targetId, c.awaitingDecisionSince], ['follow', carer.id, null]);
+  assert.deepEqual([d.busy, d.calls, d.applied, d.agreement.total, d.fallbacks], [false, 0, 0, 0, 0]);
 });

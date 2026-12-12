@@ -23,6 +23,15 @@ function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
+function advance(env: VectorizedChimpEnv, init = false): void {
+  const batch = env.collectBatch(), done = env.allDone;
+  if (!done && !batch.length) throw new Error('Empty unfinished batch');
+  const terminal = done ? { terminalRewards: env.collectTerminalRewards(), stats: env.getStats(),
+    meanRewardNoEndoTerms: env.meanRewardNoEndoTerms() } : {};
+  const dimensions = init ? { obsDim: OBS_DIM, optDim: OPT_DIM, numWorlds: env.numWorlds, node: process.version } : {};
+  send({ ok: true, ...dimensions, done, batch, ...terminal });
+}
+
 async function main(): Promise<void> {
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const raw of rl) {
@@ -32,21 +41,15 @@ async function main(): Promise<void> {
       const msg = JSON.parse(line) as WorkerCmd;
       if (msg.cmd === 'init') {
         env = new VectorizedChimpEnv(msg.config);
-        const batch = env.collectBatch();
-        send({ ok: true, obsDim: OBS_DIM, optDim: OPT_DIM, numWorlds: env.numWorlds, done: env.allDone, batch });
+        advance(env, true);
       } else if (msg.cmd === 'reset') {
         if (!env) throw new Error('Environment not initialized');
         env.reset(msg.seeds);
-        const batch = env.collectBatch();
-        send({ ok: true, done: env.allDone, batch });
+        advance(env);
       } else if (msg.cmd === 'step') {
-        if (!env) throw new Error('Environment not initialized');
+        if (!env || env.allDone) throw new Error('Initialize or reset before stepping');
         env.applyActions(msg.actions);
-        const batch = env.collectBatch();
-        const done = env.allDone;
-        const terminalRewards = done ? env.collectTerminalRewards() : undefined;
-        const stats = done ? env.getStats() : undefined;
-        send({ ok: true, done, batch, ...(terminalRewards ? { terminalRewards } : {}), ...(stats ? { stats } : {}) });
+        advance(env);
       } else if (msg.cmd === 'stats') {
         if (!env) throw new Error('Environment not initialized');
         send({ ok: true, done: env.allDone, stats: env.getStats() });

@@ -2,7 +2,8 @@ import type { Ctx } from './app';
 import type { Chimp, Troop, World } from '../types';
 import { esc, troopShort } from './format';
 import { icon } from './icons';
-import { MAP_ZOOM_MAX, clampView, fromMap, layerOffset, toMap, wheelFactor, zoomAbout, type MapView } from './map-view';
+import { createMapFruit, drawMapFruit, syncMapFruit, type MapFruit } from './map-fruit';
+import { MAP_ZOOM_MAX, gridStep, clampView, fromMap, layerOffset, toMap, wheelFactor, zoomAbout, type MapView } from './map-view';
 import { ARC_LIFE_S, arcAlpha, arcRadius } from '../render/callreach';
 import type { RecordsOverlay, MapXform } from './records-card';
 import { ACT_PATROLLING, ACT_TRAVELLING, GOAL_CALL, GOAL_NONE, TRAIL_SAMPLES, createPartyMap, heardLevel, trailPoints, updatePartyMap } from '../render/env/party-map';
@@ -62,7 +63,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   // The card's control row (camera menu, layer toggles) is built by app.ts below this host (see .p-map). The community
   // key sits inside the map, bottom left; hovering it ghosts it so the map underneath shows (style.css .map-legend).
   // Its entries carry no tooltip: a tip popping up there would cover the map the hover is meant to reveal.
-  root.innerHTML = `<div class="map-frame"><canvas class="map" tabindex="0" role="img" aria-label="Community range map. The outlined area is where the camera looks. Click to select the nearest chimp or move the camera there. Scroll, or press + and −, to zoom; 0 shows the whole map; drag to pan when zoomed."></canvas><canvas class="map-view" aria-hidden="true"></canvas><span class="map-n mono" aria-hidden="true">N</span>
+  root.innerHTML = `<div class="map-frame"><canvas class="map" tabindex="0" role="img" aria-label="Community range map. With Food on, filled diamonds show fruiting trees or 250 m cells at field scale. Hollow diamonds show trees the selected chimp remembers. The outlined area is where the camera looks. Click to select the nearest chimp or move the camera there. Scroll, or press + and −, to zoom; 0 shows the whole map; drag to pan when zoomed."></canvas><canvas class="map-view" aria-hidden="true"></canvas><span class="map-n mono" aria-hidden="true">N</span>
     <div class="map-zoom" role="group" aria-label="Map zoom"><button data-zoom="fit" aria-label="Show the whole map (0)" data-tip="Show the whole map" data-key="0" hidden>${icon('fit')}</button><button data-zoom="in" aria-label="Zoom in (+)" data-tip="Zoom in" data-key="+">${icon('plus')}</button><button data-zoom="out" aria-label="Zoom out (−)" data-tip="Zoom out" data-key="−" aria-disabled="true">${icon('minus')}</button></div>
     <div class="map-legend" role="group" aria-label="Communities: press one to highlight it"></div><div class="map-rec-key" hidden></div><div class="map-rec-card" role="tooltip" hidden></div></div>`;
   const frameEl = root.querySelector<HTMLElement>('.map-frame')!;
@@ -236,9 +237,9 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     }
     // Faint scale grid, about eight lines across the view at a round step (20 m on the whole compressed map, 1 km at
     // field scale; finer when zoomed in), counted from the map edge so the finer steps nest in the coarser ones.
-    const raw = w.size / vw.zoom / 8, mag = 10 ** Math.floor(Math.log10(raw)), gridStep = [1, 2, 5, 10].map(k => k * mag).find(v => v >= raw) ?? 10 * mag;
+    const step = gridStep(w.size, vw.zoom);
     s.strokeStyle = 'rgba(255,255,255,.045)'; s.lineWidth = 1;
-    for (let v = -w.size / 2; v <= w.size / 2; v += gridStep) { s.beginPath(); s.moveTo(X(v), 0); s.lineTo(X(v), H); s.moveTo(0, Z(v)); s.lineTo(W, Z(v)); s.stroke(); }
+    for (let v = -w.size / 2; v <= w.size / 2; v += step) { s.beginPath(); s.moveTo(X(v), 0); s.lineTo(X(v), H); s.moveTo(0, Z(v)); s.lineTo(W, Z(v)); s.stroke(); }
     stats.builds++; stats.lastMs = performance.now() - t0; stats.maxMs = Math.max(stats.maxMs, stats.lastMs); stats.lastZoom = vw.zoom;
     stats.recent.push(Math.round(stats.lastMs * 10) / 10); if (stats.recent.length > 32) stats.recent.shift();
   }
@@ -246,6 +247,16 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   function prepare(w: World) {
     if (viewFor !== w) { viewFor = w; anim.on = false; nearView.zoom = 0; apply(WHOLE); }
     if (baseFor !== w) { buildStatic(w, base, WHOLE); baseFor = w; drawnVer = -1; }
+  }
+  let fruit: MapFruit | undefined;
+  function syncFood(w: World, refresh: boolean) {
+    if (fruit && (fruit.world !== w || fruit.source !== w.trees || fruit.size !== w.size || fruit.count !== w.trees.length)) {
+      fruit = undefined;
+      drawnVer = -1;
+    }
+    const on = ctx.state.layers.fruit;
+    if (on && !fruit) fruit = createMapFruit(w);
+    if (fruit && syncMapFruit(fruit, w, on, chimpOf(w, ctx.state.selectedId), view.zoom, cssW, refresh)) drawnVer = -1;
   }
   const nearFits = () => nearView.zoom === view.zoom && nearView.x === view.x && nearView.z === view.z;
   /** Once the view rests (no drag, wheel burst or glide), its own sharp habitat layer replaces the scaled ones. */
@@ -284,6 +295,8 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
       g.lineWidth = (on ? 2 : 1) * k * 1.2;
       g.strokeStyle = rgba(t.color, dim ? A20 : on || hover ? A95 : A55); g.stroke(); g.setLineDash(NO_DASH);
     }
+    const sel = chimpOf(w, ctx.state.selectedId);
+    if (fruit) drawMapFruit(g, fruit, sel, xf, W, H, W / cssW);
     for (let i = 0; i < w.parties.length; i++) {
       const p = w.parties[i];
       if (p.members.length < 2) continue;
@@ -310,7 +323,6 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
       g.beginPath(); g.arc(mx(w, c.position[0]), mz(w, c.position[2]), r, 0, Math.PI * 2); g.fill();
       if (isAlpha(w, c.id)) { g.strokeStyle = 'rgba(236,236,238,.9)'; g.lineWidth = k; g.beginPath(); g.arc(mx(w, c.position[0]), mz(w, c.position[2]), r + 1.6 * k, 0, Math.PI * 2); g.stroke(); }
     }
-    const sel = chimpOf(w, ctx.state.selectedId);
     if (sel?.alive) {
       const x = mx(w, sel.position[0]), z = mz(w, sel.position[2]);
       g.strokeStyle = '#efd6a3'; g.lineWidth = 1.6 * k;
@@ -443,6 +455,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
       prepare(w);
       if (anim.on) stepGlide(w, now);
       settle(w, now);
+      syncFood(w, false);
       // Stage W10: follow the parties and the calls (a pointer comparison on most frames; the marks refresh a few times
       // a second inside), and redraw when a call has just been given, so the parties that heard it show.
       if (w.size > 1000) { const next = pm.calls.next; updatePartyMap(pm, w, now / 1000); if (pm.calls.next !== next && now - callDrawAt > 250) { callDrawAt = now; drawnVer = -1; } }
@@ -455,6 +468,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
       if (cssW < 1 || cssH < 1) return;
       size();
       prepare(w);
+      syncFood(w, true);
       if (w.size > 1000) updatePartyMap(pm, w, clockS());
       draw(w);
       const hi = ctx.state.highlightTroopId;
@@ -469,7 +483,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
       overlay = o; recKey.hidden = !o; recCard.hidden = true;
       if (o && recKey.innerHTML !== key) recKey.innerHTML = key;
       drawnVer = -1;
-      const w = ctx.world(); if (cssW >= 1 && cssH >= 1) { size(); prepare(w); draw(w); }
+      const w = ctx.world(); if (cssW >= 1 && cssH >= 1) { size(); prepare(w); syncFood(w, false); draw(w); }
     },
     /** Zoom state and habitat-layer build times (perf hook). */
     debug: () => { const w = ctx.world(); return { zoom: view.zoom, x: view.x, z: view.z, ...stats, recent: [...stats.recent], trees: w.trees.length, water: w.water.length, stream: w.stream?.points.length ?? 0 }; },

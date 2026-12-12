@@ -8,7 +8,7 @@ import { applyIntervention, createWorld, relationOf, relationshipOf, tickWorld, 
 import { createScene, type Scene } from './scene';
 import { advance, createClock, frameBudget, SPEED_PRESETS, setSpeed, subTick } from './clock';
 import { cancelDecisionRequests, createDecisionController, isBlocking, pumpDecisions, refreshDecideStatus, setPolicy, setRoster, setDecisionProvider, startLocalModel } from './decision';
-import { DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection, isProviderId } from './providers/config';
+import { DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection, isProviderId, endorAvailable, ENDOR_LOCAL_ONLY } from './providers/config';
 import { createProvider } from './providers';
 import { httpProvider } from './providers/http';
 import { createModelLoader } from './ui/model-loader';
@@ -68,7 +68,11 @@ let savedProvider: string | null = null;
 try { savedProvider = localStorage.getItem('mgogo.decision-provider'); } catch { /* storage may be blocked */ }
 // A build-fixed provider (VITE_DECISION_PROVIDER) is not overridden by ?provider= either.
 // A world in the mode "Model decides for every adult" always uses the R15 route (syncProvider); others use this choice.
-let normalProvider = providerSelection(providerConfig, import.meta.env.DEV && import.meta.env.VITE_STATIC !== '1', import.meta.env.VITE_DECISION_PROVIDER ? null : params.get('provider'), savedProvider, import.meta.env.VITE_DECISION_PROVIDER);
+const localDev = import.meta.env.DEV && import.meta.env.VITE_STATIC !== '1';
+const allowEndor = endorAvailable(localDev, location.hostname);
+let normalProvider = providerSelection(providerConfig, localDev, import.meta.env.VITE_DECISION_PROVIDER ? null : params.get('provider'), savedProvider, import.meta.env.VITE_DECISION_PROVIDER);
+const blockedEndor = normalProvider === 'endor' && !allowEndor;
+if (blockedEndor) normalProvider = 'browser';
 const providerId = r15Demo || driveUrl ? 'r15' : normalProvider;
 const decider = createDecisionController(createProvider(providerId, providerConfig));
 if (providerConfigError) decider.lastError = providerConfigError;
@@ -84,6 +88,7 @@ let epoch = 0;
 let captureUi: () => Record<string, unknown> | null = () => null;
 const early: [string, number, (() => void)?, string?][] = [];
 let notifyUi = (text: string, severity = 1, run?: () => void, label?: string) => { early.push([text, severity, run, label]); };
+if (blockedEndor && providerId === 'browser') notifyUi(ENDOR_LOCAL_ONLY + ' Using Browser GLiNER.');
 if (providerConfigError) notifyUi(`Could not load provider configuration: ${providerConfigError}. Using default endpoints.`, 2);
 
 const session = (): PersistedSession => ({ clock: { speedId: clock.speedId, playing: clock.playing }, ui: captureUi() });
@@ -324,6 +329,7 @@ const app = createApp(root, {
     if (!isProviderId(id)) return;
     if (drive) { driveNotify('In this simulation the model decides for every adult through the R15 route; open another simulation to use another provider.'); return; }
     if (r15Demo && id !== 'r15') { notifyUi('This scratch world uses the R15 provider. Open the normal app for other providers.'); return; }
+    if (id === 'endor' && !allowEndor) { notifyUi(ENDOR_LOCAL_ONLY); return; }
     if (!r15Demo && id === 'r15') { persist.flushBeforeSwitch(); location.assign(`${location.pathname}?r15=1`); return; }
     epoch++; setDecisionProvider(decider, createProvider(id, providerConfig)); normalProvider = id;
     try { if (!r15Demo) localStorage.setItem('mgogo.decision-provider', id); } catch { /* storage may be blocked */ }
