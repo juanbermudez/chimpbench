@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Chimp, Party, World } from '../src/types';
+import type { Chimp, Party, Stimulus, World } from '../src/types';
 import {
   Listen, PatrolCode, PatrolRole, backSide, createFileCue, createPatrolLook, fileCue, listenVariant, patrolClip, patrolLook, patrolTension, phaseCode,
   phasedParties, scanHold, stepLeg, type LegState, type PatrolClip,
@@ -163,7 +163,8 @@ test('drawn leg: changes between legs wait for the drawn (lagged) time; joining 
 
 test('alarm gaze needs one live snake consistent with the drawn heading and range', () => {
   const a = { chimp: Object.freeze({ heading: 0 }), track: { x: 0, z: 0 }, cues: createCues() } as Anim;
-  const snake = Object.freeze({ id: 7, kind: 'snake-model', start: 1, end: 3, position: [0, 0, 4] });
+  const snake = Object.freeze<Stimulus>({ id: 7, kind: 'snake-model', start: 1, end: 3, position: [0, 0, 4],
+    radius: 15, troopId: 1, label: 'snake' });
   const world = { time: 2, stimuli: [snake] } as World;
   function find(drawn: number, range = 15) {
     resolveSnake(a, world, drawn, range, () => 1.5);

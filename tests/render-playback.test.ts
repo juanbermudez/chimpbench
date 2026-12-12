@@ -70,7 +70,7 @@ function drawnSignals(...kinds: World['interactions'][number]['kind'][]) {
     interactions: kinds.map((kind, i) => Object.freeze({
       kind, id: i + 8, actorId: 1, targetId: 2, participants: [2, 1, 3], start: 1, end: null,
     })),
-  }) as World;
+  }) as unknown as World;
   function step(t: number, dt = 0.01, cut = false, locks = true) {
     for (const a of list) a.tx = a.track.x;
     collectCues(world, list, anims, t, dt, 15, () => 0, cut, locks);

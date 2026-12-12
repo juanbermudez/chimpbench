@@ -150,8 +150,9 @@ export function setBasis(v: ViewSample, x: number, y: number, z: number, tx: num
 }
 
 export function coverageScratch() {
-  return { ray: new Float64Array(3), bounds: new Float64Array(160 * 4), rects: new Float64Array(160 * 6),
-    candidates: new Uint8Array(160), indices: new Uint8Array(4), depths: new Float64Array(4), count: 0 };
+  const capacity = 160;
+  return { ray: new Float64Array(3), bounds: new Float64Array(capacity * 4), rects: new Float64Array(capacity * 6),
+    candidates: new Uint8Array(capacity), indices: new Uint8Array(capacity), depths: new Float64Array(capacity), count: 0 };
 }
 type CoverageScratch = ReturnType<typeof coverageScratch>;
 export function coverage() {
@@ -171,20 +172,21 @@ export function boundRows(rows: PoseSnapshot, s: CoverageScratch) {
   }
 }
 
-function closest(v: ViewSample, s: CoverageScratch, distance: number) {
+function sortRayHits(v: ViewSample, s: CoverageScratch, limit: number) {
   let n = 0;
   for (let k = 0; k < s.count; k++) {
     const i = s.candidates[k], j = i * 4, b = s.bounds;
-    const x = b[j] - v.eye[0], y = b[j + 1] - v.eye[1], z = b[j + 2] - v.eye[2];
-    const d = project(s.ray, x, y, z), h = b[j + 3] ** 2 - (x * x + y * y + z * z - d * d);
-    if (h < 0 || d < -b[j + 3] || d - b[j + 3] >= distance) continue;
-    const near = d - Math.sqrt(h);
+    const near = sphereEntry(v.eye[0] - b[j], v.eye[1] - b[j + 1], v.eye[2] - b[j + 2], s.ray, b[j + 3] ** 2);
+    if (near >= limit) continue;
     let slot = n;
     while (slot > 0 && s.depths[slot - 1] > near) {
-      if (slot < 4) { s.indices[slot] = s.indices[slot - 1]; s.depths[slot] = s.depths[slot - 1]; }
+      s.indices[slot] = s.indices[slot - 1];
+      s.depths[slot] = s.depths[slot - 1];
       slot--;
     }
-    if (slot < 4) { s.indices[slot] = i; s.depths[slot] = near; n = Math.min(4, n + 1); }
+    s.indices[slot] = i;
+    s.depths[slot] = near;
+    n++;
   }
   return n;
 }
@@ -230,11 +232,12 @@ export function scoreSubject(v: ViewSample, target: PosedProxy, rows: PoseSnapsh
     if (s.count) {
       const len = Math.sqrt(ray[0] ** 2 + ray[1] ** 2 + ray[2] ** 2);
       for (let l = 0; l < 3; l++) ray[l] /= len;
-      const n = closest(v, s, len);
+      const otherLimit = len * (1 - 0.12 * target.size / d);
+      const n = sortRayHits(v, s, otherLimit);
       for (let i = 0; i < n && !blocked; i++) {
         const other = rows.rows[s.indices[i]], self = other.id === target.id;
-        const limit = len * (1 - (self ? 0.45 : 0.12) * target.size / d);
-        if (s.depths[i] >= limit) continue;
+        const limit = self ? len * (1 - 0.45 * target.size / d) : otherLimit;
+        if (self && s.depths[i] >= limit) continue;
         for (let j = 0; j < segments.length; j += 3) {
           if (capsuleEntry(eye, ray, other.points, segments[j], segments[j + 1], segments[j + 2] * other.size) < limit) {
             if (self) out.selfHits++; else out.otherHits++;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import type { BodyPercept, Chimp } from '../src/types';
+import type { BodyPercept, CallKind, Chimp } from '../src/types';
 import {
   FILL_NEUTRAL, GESTATION_DAYS, GUT_FLANK, LID_FROM, LID_FULL, LID_MAX, MOOD_AGGRESSIVE, POST_CONFLICT_H, PREGNANT, STRESS_COAT, STRESS_FROM, TONIC_COAT,
   RIDER_COAT, arousalOf, bellyOf, bellyUnder, bodyChannels, coatUnder, coatValue, createChannels, flankOf, gutOf, lidOf, scratchOf, yawnOf,
@@ -219,7 +219,9 @@ test('body and shell filter raw warped coordinates before physical derivatives a
     for (const marker of ['max(w.x, max(w.y, w.z))', '3.0 * rawClump', '2.0 * rawClump', '1.0 - smoothstep(0.25, 1.0, fwidth(wph))', 'exposed * (1.0 - cover)', '0.24 * cover', '0.85 * crown']) assert.ok(fs.includes(marker));
     assert.ok(fs.indexOf('discard;') > fs.indexOf('#include <lights_physical_fragment>'));
     for (const [, lo, hi] of fs.matchAll(/smoothstep\(\s*([\d.]+),\s*([\d.]+),/g)) assert.ok(+lo < +hi);
-    const ranks = fs.match(/int\[16\]\(([^)]+)\)/)[1].split(',').map(Number);
+    const matrix = fs.match(/int\[16\]\(([^)]+)\)/);
+    assert.ok(matrix);
+    const ranks = matrix[1].split(',').map(Number);
     for (let i = 0; i <= 16; i++) {
       const k = i / 16;
       assert.equal(ranks.filter(r => (r + 0.5) / 16 < k).length, i);
@@ -227,6 +229,10 @@ test('body and shell filter raw warped coordinates before physical derivatives a
     }
   }
 });
+
+function shellState(lod: number, px: number, lodFrom = lod): Parameters<typeof packShells>[0] {
+  return { lod, lodFrom, lodT: 1, hadTips: false, drainTips: false, px, slot: 0, fade: 0, visible: true, carry: 0 };
+}
 
 test('D8 preserves RTS thresholds at every size, including worker fallback and hysteresis', () => {
   const fine = shellBuffer(), mid = shellBuffer();
@@ -237,7 +243,7 @@ test('D8 preserves RTS thresholds at every size, including worker fallback and h
         ? ((ready & 8) && (px > 420 || (previous === 3 && px >= 380)) ? 3 : 0)
         : (ready & 2) && (px > 55 || previous !== 2 && px >= 45) ? 1 : 2;
       assert.equal(lod, expected);
-      const a = { lod, lodFrom: previous, lodT: 1, hadTips: false, drainTips: false, px, slot: 0, fade: 0, visible: true, carry: 0 };
+      const a = shellState(lod, px, previous);
       fine.count = mid.count = 0;
       packShells(a, fine, mid, 0, 'high', false);
       const rts = fine.count + mid.count;
@@ -250,9 +256,43 @@ test('D8 preserves RTS thresholds at every size, including worker fallback and h
   }
 });
 
+test('high close shell coverage follows every RTS Bayer step at both fine LOD switches', () => {
+  function sweep(start: number, close: boolean) {
+    const a = shellState(start, start === 0 ? 140 : 150);
+    const fine = shellBuffer(), mid = shellBuffer();
+    return Array.from({ length: 22 }, (_, frame) => {
+      if (frame === 2) a.px = start === 0 ? 130 : 170;
+      const k = advanceLod(a, selectLod(a.px, a.lod, 15), 1 / 60, true);
+      fine.count = mid.count = 0;
+      packShells(a, fine, mid, k, 'high', close);
+      let cells = 0;
+      for (const buffer of [fine, mid]) for (let i = 0; i < buffer.count; i++) {
+        const fade = buffer.fades[i];
+        for (let rank = 0; rank < 16; rank++) {
+          const threshold = (rank + 0.5) / 16;
+          if (fade > 0 ? threshold < fade : threshold >= -fade) cells++;
+        }
+      }
+      return cells / 16;
+    });
+  }
+  for (const start of [0, 1]) {
+    const close = sweep(start, true);
+    assert.deepEqual(close, sweep(start, false));
+    assert.deepEqual([close[0], close.at(-1)], start === 0 ? [3, 0] : [0, 3]);
+    const steps = close.slice(1).map((v, i) => Math.abs(v - close[i]));
+    assert.equal(steps.filter(step => step === 3 / 16).length, 14);
+    assert.equal(Math.max(...steps), 6 / 16);
+  }
+});
+
 test('two full shell buffers retain complementary signs on reversal and drain on retreat', () => {
   const fine = shellBuffer(), mid = shellBuffer();
-  const a = { lod: 1, lodFrom: 2, lodT: 1, hadTips: false, drainTips: false, px: 172, slot: 0, fade: 0, visible: true, carry: 0 };
+  const a = shellState(1, 260, 2);
+  packShells(a, fine, mid, 0, 'high', true);
+  assert.equal(mid.count, 3);
+  mid.count = 0;
+  a.px = 172;
   const k = advanceLod(a, 0, 0.125, true);
   for (let i = 0; i < 160; i++) { a.slot = i; packShells(a, fine, mid, k, 'high', true); }
   assert.notEqual(fine.slots.buffer, mid.slots.buffer);
@@ -269,7 +309,7 @@ test('two full shell buffers retain complementary signs on reversal and drain on
   assert.equal(fine.count, 3); assert.equal(fine.fades[2], 0);
   fine.count = 0;
   packShells(a, fine, mid, 0, 'low', true);
-  for (const override of [{ carry: 1 }, { visible: false }, { fade: 0.01 }]) packShells({ ...a, ...override }, fine, mid, 0, 'high', true);
+  for (const override of [{ carry: 1 }, { visible: false }, { fade: 0.01 }] as const) packShells({ ...a, ...override }, fine, mid, 0, 'high', true);
   assert.equal(fine.count + mid.count, 0);
 });
 
@@ -284,7 +324,8 @@ test('play cover survives copy and blend, releases on vocal overrides and reuses
   clearCover({ out, inert, outVel: new Float32Array(130), prevOut: new Float32Array(130) });
   writeCover(data, 0, out);
   assert.equal(data[519], 0); assert.equal(inert.coef.at(-1), 0);
-  for (const voice of ['laugh', 'scream', 'alarm-hoo', null]) {
+  const voices: (CallKind | null)[] = ['laugh', 'scream', 'alarm-hoo', null];
+  for (const voice of voices) {
     w.face(0.5, 0, 0, 1);
     vocalOverlay(w, voice, Math.PI / 14, voice === 'laugh' ? 'playful' : 'fearful');
     assert.equal(w.get('upperTeethCover'), 0);

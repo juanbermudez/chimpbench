@@ -305,10 +305,10 @@ export function packShells(a: LodState & Pick<Anim, 'slot' | 'visible' | 'fade' 
   const now = a.lod === 0 || a.lod === 3, from = k > 0 && (a.lodFrom === 0 || a.lodFrom === 3);
   if (now || from) emitShell(fine, a.slot, q === 'high' ? 3 : 1, now && from || !k ? 0 : now ? -k : k);
   if (!close || q !== 'high') { a.drainTips = false; return; }
-  if (a.lod === 1 && (from || a.px > 250)) {
+  if (a.lod === 1 && a.px > 250) {
     emitShell(mid, a.slot, 3, k ? -k : 0);
     a.hadTips = true;
-  } else if (k && a.lodFrom === 1 && (now || a.drainTips || a.px > 250)) emitShell(mid, a.slot, 3, k);
+  } else if (k && a.lodFrom === 1 && a.drainTips) emitShell(mid, a.slot, 3, k);
 }
 
 const DEAD_VISIBLE_HOURS = 24;   // carcasses stay about one ecological day, then fade (a stylization with no source; not used for an animal the simulation tracks a body for: Chimp.remains, stage ED)
@@ -2620,7 +2620,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // an infant's eye reads large and dark in its pale face (stylization: no measured ratio; W3).
     d[o + 21] = 0.22 * (1 - smoothstep(3, 11, c.age ?? 20));
     // Stage W8. P5.z: the upper lid's droop (sleepiness). P6 (texel PARAM_TEXEL + 6, inside ROW_TEXELS): belly, flank
-    // and the signed breath. Still free: P5.w, P6.w and the last texel of the row.
+    // and the signed breath. Still free: P6.w and the last texel of the row.
     d[o + 22] = lid;
     writeCover(d, a.slot, a.out);
     d[o + 24] = w8 ? held?.belly ?? ch.belly : 0; d[o + 25] = w8 ? held?.flank ?? ch.flank : 0; d[o + 26] = w8 ? ch.breath : 0;

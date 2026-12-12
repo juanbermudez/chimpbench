@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { Interaction, World } from '../src/types';
 import { axisSide, crossesLine, groupFrame, outsideDeadZone, pushOutOfTrunks, sightBlocked, tooSimilar, trunkBlocks, capsuleEntry, coverage, coverageScratch, createView, grazingEligible, scoreSubject, setBasis } from '../src/render/env/camera-rules';
 import { createCameraRig, resolveGroup } from '../src/render/env/camera';
 import { packProxyRow, proxyRow } from '../src/render/creatures';
@@ -102,23 +103,53 @@ test('coverage counts foreground bodies, clipped heads and only deep self overla
   assert.equal(out.headSeen, 0);
 });
 
+test('crowd of 40, trial 208: a body behind four missed bounding spheres blocks all 16 rays', () => {
+  let seed = 1660154880;
+  const draw = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 4294967296);
+  const pose = [[0, 0.45, 0], [0, 0.6, 0.02], [0, 0.75, 0.05], [0, 0.95, 0.12],
+    [-0.3, 0.4, 0.15], [0.3, 0.4, 0.15], [-0.15, 0, 0], [0.15, 0, 0], [0, 0, 0]];
+  const rows = Array.from({ length: 40 }, (_, id) => {
+    const angle = id ? draw() * 6.28 : 0, radius = id ? 0.8 + draw() * 6 : 0;
+    const x = Math.cos(angle) * radius, z = Math.sin(angle) * radius;
+    const yaw = draw() * 6.28, c = Math.cos(yaw), s = Math.sin(yaw);
+    const row = actor(id, x, z);
+    pose.forEach(([u, h, w], i) => row.points.set([
+      x + (u * c + w * s) * row.size, h * row.size, z + (w * c - u * s) * row.size,
+    ], i * 3));
+    return row;
+  });
+  const v = createView(), scratch = coverageScratch(), out = coverage();
+  const az = draw() * 6.28, dist = 6 + draw() * 6;
+  setBasis(v, Math.cos(az) * dist, 1 + draw() * 3, Math.sin(az) * dist, 0, 0.9, 0);
+  v.projection[0] = 1.5; v.projection[5] = 2.4;
+  scoreSubject(v, rows[0], { rows, count: rows.length, serial: 1 }, false, scratch, out);
+  assert.ok(scratch.count > 4);
+  assert.equal(out.otherHits, 16);
+  assert.equal(out.seen, 0);
+});
+
 test('director orders real participants, drops duplicates, and keeps numeric prey ids out', () => {
   const ids = Array(6).fill(-1);
   const pos = (id: number, out: Float64Array) => { out.set([id, 0, 0]); return id !== 7; };
-  const episode = { actorId: 1, targetId: 3, participants: [2, 3, 3, 1, 20], kind: 'groom' };
+  const episode: Interaction = { actorId: 1, targetId: 3, participants: [2, 3, 3, 1, 20], kind: 'groom',
+    id: 10, start: 0, end: null, intensity: 1, position: [0, 0, 0], troopId: 1 };
   const read = () => resolveGroup(episode, -1, pos, ids, new Float64Array(3), new Float64Array(3));
   assert.equal(read(), 3); assert.deepEqual(ids.slice(0, 3), [1, 3, 2]);
   episode.kind = 'hunt'; episode.participants = [1, 2]; assert.equal(read(), 2);
   episode.actorId = 7; assert.equal(read(), 2); assert.equal(ids[0], 1);
 });
 
+function cameraElement() {
+  const ownerDocument = new EventTarget();
+  return Object.assign(new EventTarget(), { style: {}, ownerDocument, getRootNode: () => ownerDocument }) as unknown as HTMLElement;
+}
+
 function direct(blocked: boolean, fallback: boolean) {
-  const element = Object.assign(new EventTarget(), { style: {}, ownerDocument: new EventTarget(), getRootNode() { return this.ownerDocument; } });
   const rows = [actor(1, -1, 0), actor(2, 1, 0), actor(3, 0, 0)];
   const world = { size: 160, seed: 48, time: 0, chimps: rows.map(r => ({ id: r.id, alive: true, action: 'groom' })),
-    interactions: [{ kind: 'groom', id: 10, actorId: 1, targetId: 2, participants: [2, 1], start: 0, end: null, intensity: 1 }]  };
+    interactions: [{ kind: 'groom', id: 10, actorId: 1, targetId: 2, participants: [2, 1], start: 0, end: null, intensity: 1 }] } as World;
   const snap = { serial: 1, rows, count: 3 };
-  const rig = createCameraRig(element, world, () => 0, (id, out) => { const p = rows[id - 1]?.points; if (!p) return false; out.set(p[0], 0, p[2]); return true; },
+  const rig = createCameraRig(cameraElement(), world, () => 0, (id, out) => { const p = rows[id - 1]?.points; if (!p) return false; out.set(p[0], 0, p[2]); return true; },
     blocked ? new Float32Array([0, 0, 0, 100, 1]) : new Float32Array(), undefined, { keptProxies: () => fallback ? undefined : snap });
   rig.resize(1440, 900); rig.setView('cinematic', null);
   for (let i = 0; i < 900; i++) {
@@ -142,26 +173,25 @@ test('seeded time-sliced cuts use positional fallback, preserve the pair side an
 test('proxy packing retains final world-space feet, posed head, rider and host across slot reuse', () => {
   const r = proxyRow(), points = r.points, fk = createFK();
   fk.p.set([0.25, 0.5, 0.75], B.footR * 3);
-  const a = { id: 5, morph: createMorph(), carry: 2, clip: 'carryDorsal', poseAge: 0.125,
+  const a: Parameters<typeof packProxyRow>[1] = { id: 5, morph: createMorph(), carry: 2, clip: 'carryDorsal', poseAge: 0.125,
     bx: 16031, by: 5, bz: -70000, bodyQ: new Float32Array([0, 0, 0, 1]), fk,
     lift: 0.125, head: new Vector3(16031, 5.3, -70000) };
   packProxyRow(r, a, 7);
   assert.deepEqual([...points.slice(9, 12)], a.head.toArray());
   assert.deepEqual([...points.slice(21)], [16031.25, 5.625, -69999.25, 16031, 5, -70000]);
-  assert.ok(r.carried && r.low && r.hostTree === 7 && r.ageS === 0.125);
+  assert.deepEqual([r.carried, r.low, r.hostTree, r.ageS], [true, true, 7, 0.125]);
   a.head.y = 6;
   packProxyRow(r, { ...a, id: 3, carry: 0, poseAge: 0 }, -1);
-  assert.ok(!r.carried && !r.low && r.id === 3 && r.hostTree === -1 && r.ageS === 0);
+  assert.deepEqual([r.carried, r.low, r.id, r.hostTree, r.ageS], [false, false, 3, -1, 0]);
   assert.equal(r.points, points);
 });
 
 test('low close follow corrects foreground overlap, then returns to the requested orbit without drift', () => {
-  const element = Object.assign(new EventTarget(), { style: {}, ownerDocument: new EventTarget(), getRootNode() { return this.ownerDocument; } });
   const target = actor(1, 0, 0), other = actor(2, 0, 1.2);
   target.low = true;
   const snap = { rows: [target, other], count: 2, serial: 1 };
-  const world = { size: 160, seed: 48, time: 0, chimps: [{ id: 1, alive: true, action: 'rest' }], interactions: [] };
-  const rig = createCameraRig(element, world, () => 0, (id, p) => { p.set(0, 0, 0); return id === 1; },
+  const world = { size: 160, seed: 48, time: 0, chimps: [{ id: 1, alive: true, action: 'rest' }], interactions: [] } as unknown as World;
+  const rig = createCameraRig(cameraElement(), world, () => 0, (id, p) => { p.set(0, 0, 0); return id === 1; },
     new Float32Array(), undefined, { keptProxies: () => snap });
   rig.resize(1440, 900);
   rig.setView('close', 1);

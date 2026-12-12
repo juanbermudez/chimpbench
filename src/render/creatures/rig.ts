@@ -351,7 +351,6 @@ export function solveFK(pose: Pose, m: Morph, fk: FKState, look: Float32Array | 
   }
 }
 
-/** Turn neck (40%) and head (60%) so the face points at a body-space target, limited to ~65°. */
 function residual(v: Float32Array, f: number) {
   const r = hyp3(v[0], v[1], v[2]), half = r * f * 0.5;
   const k = r < 1e-6 ? f * 0.5 : Math.sin(half) / r;
@@ -364,6 +363,7 @@ function partialAim(t: number) {
   TQ[12] = x / l; TQ[13] = y / l; TQ[14] = z / l; TQ[15] = w / l;
 }
 
+/** Turn neck (40%) and head (60%) so the face points at a body-space target, limited to ~65°. */
 function aimHead(fk: FKState, m: Morph, look: Float32Array, weight: number) {
   const { q, p, localQ: lq } = fk;
   const chest = B.chest, neck = B.neck, head = B.head;
