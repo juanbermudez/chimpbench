@@ -772,4 +772,36 @@ Seed 48, `scripts/field-probe.mjs` (JSON `artifacts/perf/c5b-field-probe.json`; 
 - **The overview is not a compressed diorama.** §5.1 draws the whole map into today's 160 m diorama with party anchors at `s · anchor` and soft-capped member offsets. Rendering at 1:1 instead keeps a single coordinate system for animals, camera, keep-clear and picking, and the overview still never draws individual trees (canopy surface only), so there is no animal–tree mismatch; parties become screen-sized markers.
 - **Whole-window rebuilds, not per-tile streaming.** The window is rebuilt as a unit (tile-deterministic content) so the compressed builders are reused unchanged in output. A rebuild costs ~0.7–1.5 s of wall time in slices, so a camera following a travelling party at 1 min/s (≈ 21 m/s) keeps up, but at 10 min/s and faster the focus runs ahead of the forest onto the far floor under the canopy ring until the next rebuild. Incremental tiles (cells.ts per tile, fade-slot pools) are the next step if that matters.
 - **Density of the non-food stand** (~120 stems/ha with the food trees) is a design assumption matched by eye to the compressed forest, not a field value.
-- **Not mine (UI):** the minimap draws its 20 m grid over the 8 km map, which reads as a dense texture; a grid step of `max(20, size / 8)` would fix it (`src/ui/minimap.ts`).
+- **Resolved (12 Dec 2026, Stage 4):** `src/ui/map-view.ts` `gridStep` scales the 2D minimap grid to `20 m` on the 160 m map and `1 km` on the 8 km map at `1x`, and `src/ui/map-fruit.ts` renders the 2D minimap fruit overlay (see §10).
+
+---
+
+## 10. Deferred graphics and camera completion (12 Dec 2026)
+
+Integrated across four parallel workstreams (`WS4 -> WS2 -> WS1 -> WS3`) and wired in `src/scene.ts`.
+
+### 10.1 Shipped items
+
+- **Post, lighting and exposure (WS1):** D13/F3 half-res screen-space contact shadows (`post.ts`) with subject bounding-rect scissoring, key-light canopy-shade suppression, and bilateral depth-aware upsampling inside `SceneTargetPass`; F6 half-res radial volumetric godrays (`sky` mask + `24`/`32`-tap radial blur, composited in `OutputGradeFragment` before exposure and ACES); `AdaptPass` same-frame history binding, first-frame seeding, instance-local `GradeUniforms`, and daylight-gated `wetDay` dark-toe shadow recovery driven by smoothed `adapt.b`; F1 `SkyRig.canopyBounce` producer; `weather.ts` allocation cleanup; runtime `post.effects` switches and `post.prewarm()`.
+- **Foliage, terrain, water, understory and fruit (WS2):** D2/E3 `1024^2` leaf-vein relief normal + thickness + edge mask (`uLeafDetail` synced to `createLeafAtlas` RNG/draw order) and backlit warm yellow-green transmission with 12–15 m perspective fade; D3/D4 4-layer height-based terrain splat reusing `uLitterN.a` + Quilez 2-tap biplanar projection on steep ground banks, rocks, and scale-corrected logs; C6 DOM-free `256^2` Lagarde rain-ripple normal atlas (`createRainAtlas`) replacing hashed puddles/ripples plus `?debug=flow` (`uDebugFlow`) velocity and >20 deg stone-deflection stripes; E7 four deterministic herb blade profiles + world-XZ `uNoise` density clustering; E10 `aCrown.w` slot+radius packing and `uFeed[8]` feeding-local crown shake synchronized with depth pass; E9 `<= 48` fallen fruit pieces and `512^2` field-wide `uFieldFruit` canopy tint covering the broad ring, overview canopy, and transparent cap; F1 `uCanopyBounce` consumer on `forestAO` paths; 5-argument `Vegetation.branchAnchor` with tapered `outAxisRadius` and `Math.sqrt` unit normalization.
+- **Chimp surface, expressive animation and camera (WS3):** `< 1 m` crown/brow highlight fix (`y`-only crown rest-frame weight for 0 deg forehead seam on `LOD1`/`LOD0`/`hero`, full-axis `fwidth`, all 9 canonical `1.0 - smoothstep` calls, 16-level 4x4 ordered Bayer dither, discards placed after `lights_physical_fragment`); D8 dual startup shell wrappers (`chimps-shells` and `chimps-shells-lod1`) preserving `160`/`135` px LOD0/LOD1 promotion thresholds; A9 `P5.w` (offset 519, `POSE_SIZE = 130`) `upperTeethCover` play-face mask; A7 dt-independent head-lag spring and maternal spine-capsule rider clearance; A10 mutual rolling grapple and 6 public social/environmental cues; A11 5-arg `branchAnchor` climb transfers and optional `waterLevelAt` checks; G1/G5 read-only `PoseSnapshot` camera visibility (`keptProxies`), unbounded sphere-broad-phase capsule scoring in crowds, and 1-attempt-per-frame time-sliced `pickShot` search.
+- **2D minimap fruit overlay and app wiring (WS4):** `src/ui/map-fruit.ts` allocation-free 2D fruit overlay and crisp `gridStep` (`20 m` on 160 m map, `1 km` on 8 km map at `1x`), `endor` provider adapter (`cb-v5-bio-2b`), opt-in `$0` Experiment 3 ablation harness (`src/sim/control.ts`, `training/v2/eval_ablations.py`), and docs sync.
+
+### 10.2 Verified measurements (integrated `HEAD`)
+
+| Check | Baseline (`d5d4c143`) | Integrated Stage 4 |
+| --- | --- | --- |
+| `pnpm build` (Node v22.19.0) | PASS | PASS (`tsc --noEmit && vite build`) |
+| `pnpm test` (Node v22.19.0) | 1,225 pass, 2 skip | **1,316 pass, 0 fail, 2 skip** (missing external fixtures) |
+| Frozen freeze pair (`yardstick`, `field-metrics`) | Green | **61 pass, 0 fail, 1 skip** (missing frozen ref checkouts) |
+| Node v24 WS4 targeted / Python v2 suite | 9 Python OK | **47 pass / 2 skip** (Node v24), **13/13 OK** (Python) |
+| Exp 3 `$0` rollout (`--policy rules --days 0.5 --seeds 48 7`) | — | `spentUsd: 0`, `upstreamCalls: 0`, `0` fallbacks |
+| `rts-1x-day` (1440x900 DPR 2, `high`, Metal M3 Pro) | 60.0 fps, 0% drop, frame 2.95 ms, anim p95 1.8 ms, progs 102 | **59.8 fps, 0% drop, frame 2.27 ms, anim p95 1.3 ms, progs 87** |
+| `close-1x-day` (1440x900 DPR 2, `high`) | 60.0 fps, 0% drop, frame 3.42 ms, anim p95 1.8 ms, progs 104 | **60.0 fps, 0% drop, frame 2.26 ms, anim p95 1.2 ms, progs 88** |
+| `cinematic-1x-day` (1440x900 DPR 2, `high`) | 57.4 fps, 3.1% drop, frame 5.66 ms, anim p95 1.8 ms, progs 104 | **59.8 fps, 0% drop, frame 2.36 ms, anim p95 1.2 ms, progs 88** |
+| Paired WS1 `effects` A/B (close / cinematic, DPR 2) | — | Close `59.7 -> 59.7 fps` (`0%` drop); cinematic `59.7 -> 59.7 fps` (`0%` drop) |
+| WebGL2 sampler & texture budgets | max 8/16 frag | **max 9/16 frag (`V+F <= 10`), `7.34 MB` field payload (`<= 24 MB`)** |
+| Post-warm program stability (`high`/`med`/`low`, views, weather) | — | **88 compressed / 96 field**, 0 compile/link/GL errors after warm-up |
+| `close-rain-e6` vs `close-night` (`21:30`) luminance | rain med 0.002864; night med 0.012331 | **rain med 0.005846 (`2.041x`, sRGB `1.433x`); night med 0.012784 (`1.037x`, sRGB `1.004x`)** |
+
+**Scope caveat:** Automated checks and 5 s DPR 2 Metal Chrome probes pass at 59.8–60.0 fps (`0%` drops) with `0` shader/GL errors across quality, view, storm, night, and dawn transitions; unattended 5-minute continuous resolved-depth A6/A9 sweeps and live paid Endor API rollouts were not run (`$0` budget guard).

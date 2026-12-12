@@ -78,10 +78,11 @@ test('server/endor.ts proxies canonical <= 256-tok v2 packets to /v1/systemone a
     assert.equal(out.packetVersion, PACKET_V2_VERSION);
     assert.equal(out.inputTokens, 142);
     assert.equal(capturedUrl, 'https://api.endor.example/v1/systemone');
-    assert.ok(capturedBody);
+    const sentBody = capturedBody as Record<string, unknown> | null;
+    assert.ok(sentBody);
     const tok = estimateTokensV2({
-      state: capturedBody!.state as Record<string, unknown>,
-      questions: capturedBody!.questions as { action: { type: 'choice'; instructions: string; criteria: Record<string, string> } },
+      state: sentBody.state as Record<string, unknown>,
+      questions: sentBody.questions as { action: { type: 'choice'; instructions: string; criteria: Record<string, string> } },
     });
     assert.ok(tok <= PACKET_V2_MAX_TOKENS, `sent packet ${tok} <= ${PACKET_V2_MAX_TOKENS}`);
 
