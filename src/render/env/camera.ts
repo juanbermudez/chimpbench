@@ -1224,37 +1224,54 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   // Track aliases independently so releasing W while Up is still held keeps moving.
   const keys = new Set<string>();
   const keyRoot = dom.ownerDocument;
-  let boost = false, vx = 0, vz = 0, soundTap = 0;
+  const SOUND_TAP_MS = 250;
+  let boost = false, vx = 0, vz = 0, sPanAt = 0;
   function stopNavigation() {
     anchored = boost = false;
-    keys.clear(); vx = vz = soundTap = 0;
+    keys.clear(); vx = vz = sPanAt = 0;
   }
   function blocksPan(target: EventTarget | null) {
     return (target as Element | null)?.closest?.('input, textarea, select, [contenteditable], dialog, .wild, [role="menu"]');
   }
-  function onFocus(e: FocusEvent) { if (blocksPan(e.target)) stopNavigation(); }
+  function ownsArrows() {
+    const focus = keyRoot.activeElement;
+    return !focus || focus === keyRoot.body || focus === dom || focus.matches('#viewport, canvas.map');
+  }
+  function onFocus(e: FocusEvent) {
+    if (blocksPan(e.target)) stopNavigation();
+    else if (!ownsArrows()) {
+      keys.delete('arrowup'); keys.delete('arrowdown'); keys.delete('arrowleft'); keys.delete('arrowright');
+    }
+  }
   function keyDown(e: KeyboardEvent) {
     if (mode === 'cinematic' || e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey ||
         blocksPan(e.target) || keyRoot.querySelector?.('dialog[open], .wild:not([hidden]), .society:not([hidden])')) return;
     const k = e.key.toLowerCase();
-    if (k === 'shift') { boost = true; soundTap = 0; return; }
+    if (k === 'shift') { boost = true; sPanAt = 0; return; }
     if (!/^(?:[wasd]|arrow(?:up|left|right|down))$/.test(k)) return;
-    if (k.startsWith('arrow') && (e.target as Element)?.closest?.('[role="tablist"], [role="radiogroup"], [role="slider"]')) return;
+    if (k.startsWith('arrow') && !ownsArrows()) return;
     if (e.repeat && !keys.has(k)) return;
     e.preventDefault();
     if (keys.has(k)) return;
     boost = e.shiftKey;
     // A quick, solitary S belongs to the sound shortcut. Chords and Shift+S move immediately.
-    soundTap = k === 's' && !keys.size && !boost ? 0.14 : 0;
+    sPanAt = k === 's' && !keys.size && !boost ? e.timeStamp + SOUND_TAP_MS : 0;
     keys.add(k);
   }
   function keyUp(e: KeyboardEvent) {
     const k = e.key.toLowerCase();
     if (k === 'shift') boost = e.shiftKey;
-    if (keys.delete(k) && k === 's') {
-      if (!soundTap) e.preventDefault();
-      soundTap = 0;
+    if (k === 's' && keys.has(k)) {
+      // A hold may start and end between two renders. Apply its first step before releasing the key.
+      if (sPanAt && e.timeStamp > sPanAt) {
+        const held = (e.timeStamp - sPanAt) / 1000;
+        sPanAt = 0;
+        updatePan(held);
+      }
+      if (!sPanAt) e.preventDefault();
+      sPanAt = 0;
     }
+    keys.delete(k);
   }
   keyRoot.addEventListener('keydown', keyDown);
   keyRoot.addEventListener('keyup', keyUp);
@@ -1263,9 +1280,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   function updatePan(dt: number) {
     if (!keys.size && !vx && !vz) return;
     dt = Math.min(dt, 0.1);
-    soundTap = Math.max(0, soundTap - dt);
+    if (sPanAt && performance.now() > sPanAt) sPanAt = 0;
     const right = +(keys.has('d') || keys.has('arrowright')) - +(keys.has('a') || keys.has('arrowleft'));
-    const back = +((!soundTap && keys.has('s')) || keys.has('arrowdown')) - +(keys.has('w') || keys.has('arrowup'));
+    const back = +((!sPanAt && keys.has('s')) || keys.has('arrowdown')) - +(keys.has('w') || keys.has('arrowup'));
     if (!right && !back && !vx && !vz) return;
     if (followId !== null) followEvent({ type: 'user-pan' });
     anchored = false;

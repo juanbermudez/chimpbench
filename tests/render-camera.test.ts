@@ -290,10 +290,51 @@ test('pan yields to editable focus, consumed keys and sound taps, and removes li
   }
   Reflect.deleteProperty(root, 'closest');
   assert.ok(start.equals(rig.target));
-  key('s'); tick(15); assert.ok(!key('s', false));
-  assert.ok(start.distanceTo(rig.target) > 1);
-  rig.reset(); rig.dispose();
+  rig.dispose();
   assert.ok(key('w'));
+});
+
+test('arrows scroll focused controls and pan only from the page, viewport or map', () => {
+  const { rig, el, key, tick } = navigation();
+  const root = el.ownerDocument, start = rig.target.clone();
+  const button = { matches: () => false };
+  Object.assign(root, { activeElement: button });
+  assert.ok(key('ArrowDown')); tick(10);
+  assert.ok(start.equals(rig.target));
+  for (const focus of [root.body, el, ...['#viewport', 'canvas.map'].map(name => ({ matches: (s: string) => s.includes(name) }))]) {
+    Object.assign(root, { activeElement: focus });
+    assert.ok(!key('ArrowDown')); tick(4);
+    assert.ok(start.distanceTo(rig.target) > 0);
+    key('ArrowDown', false); rig.reset();
+  }
+  rig.dispose();
+});
+
+test('S uses elapsed milliseconds for taps, holds between frames and movement chords', t => {
+  const { rig, el, key, tick } = navigation();
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  const press = (down: boolean) => {
+    const event = Object.assign(new Event(down ? 'keydown' : 'keyup', { cancelable: true }), { key: 's' });
+    Object.defineProperty(event, 'timeStamp', { value: now });
+    return el.ownerDocument.dispatchEvent(event);
+  };
+  const start = rig.target.clone();
+  press(true); now += 200; tick(20);
+  assert.ok(press(false), 'a deliberate tap reaches the sound shortcut');
+  assert.ok(start.equals(rig.target));
+  press(true); now += 500;
+  assert.ok(!press(false), 'a hold between frames never toggles sound');
+  assert.ok(start.distanceTo(rig.target) > 1);
+  rig.reset();
+  press(true); now += 300; tick(5);
+  assert.ok(start.distanceTo(rig.target) > 1);
+  assert.ok(!press(false));
+  rig.reset();
+  key('w'); press(true); tick(4);
+  assert.ok(!press(false), 'opposing movement keys do not toggle sound');
+  assert.ok(start.equals(rig.target));
+  rig.dispose();
 });
 
 test('free zoom pins the cursor through both handoffs, including the field overview and sidebar offsets', () => {

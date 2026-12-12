@@ -619,12 +619,13 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
       if (wildPage?.open) { wildPage.close(); return; }
       if (state.picking) { ctx.setPicking(false); return; }
       const notice = toastRoot.querySelector<HTMLButtonElement>('.toast:not(.out) .toast-dismiss');
-      if (notice && state.view !== 'cinematic') { notice.click(); return; }
+      if (notice === tgt) { notice.click(); return; }
       if (state.view === 'cinematic') ctx.setView('rts');
       else if (state.society.open) ctx.closeSociety();
       else if (isNarrow() && (leftOpen || state.rightOpen || state.chimpOpen)) { leftOpen = false; state.rightOpen = false; state.chimpOpen = false; ctx.refresh(); }
       else if (state.rightOpen && state.rightMode !== 'communities') ctx.setSide('communities');   // the sidebar returns to rest
       else if (state.highlightTroopId !== null) ctx.highlight(null);
+      else notice?.click();
       return;
     }
     if (k === ' ' && !(tgt.tagName === 'BUTTON' || tgt.getAttribute('role') === 'button' || tgt.tagName === 'A')) { e.preventDefault(); deps.setPlaying(!deps.clock.playing); ctx.refresh(); return; }
