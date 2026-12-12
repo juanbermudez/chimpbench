@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
+import { createPost } from '../src/render/env/post';
+import { createEnvState, type EnvFrame } from '../src/render/env/shared';
+import type { KeepCandidate } from '../src/render/env/occluders';
 import { CAP_OFF_MS, CAP_ON_MS, INTERNAL_RATIO, createPace, easuConstants, observeInterval, outputSizes, shouldRender } from '../src/render/env/output';
 
 test('output sizes: native backing with FSR only when the internal image is smaller than the display', () => {
@@ -52,4 +56,619 @@ test('pacing: 120 Hz displays render every other frame when capped; 60 Hz displa
   const v = createPace();
   for (let i = 0; i < 64; i++) observeInterval(v, i % 3 ? 1000 / 120 : 25);
   assert.equal(v.capped, true);
+});
+
+type Target = THREE.WebGLRenderTarget;
+type Draw = {
+  target: Target | null;
+  material: THREE.ShaderMaterial | null;
+  values: Record<string, unknown>;
+};
+
+function fixture(status = [true]) {
+  const camera = new THREE.PerspectiveCamera(42, 1.6, 0.4, 9000);
+  const scene = new THREE.Scene();
+  const initial = new THREE.WebGLRenderTarget();
+  const draws: Draw[] = [];
+  const initialized = new Set<Target>();
+  const compiled = new Map<THREE.Material, Set<Target | null>>();
+  const backing = new THREE.Vector2(2880, 1800);
+  let target: Target | null = initial, face = 2, mip = 1, probes = 0;
+  const gl = { FRAMEBUFFER: 1, FRAMEBUFFER_COMPLETE: 2, checkFramebufferStatus: () => status[probes++] ? 2 : 0 };
+  const noop = () => {};
+  const renderer = {
+    getPixelRatio: () => 2, getDrawingBufferSize: (size: THREE.Vector2) => size.copy(backing),
+    getRenderTarget: () => target, getActiveCubeFace: () => face, getActiveMipmapLevel: () => mip,
+    setRenderTarget(next: Target | null, f = 0, m = 0) { target = next; face = f; mip = m; },
+    getContext: () => gl, toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1.45, outputColorSpace: THREE.SRGBColorSpace,
+    initRenderTarget: (t: Target) => initialized.add(t), initTexture: noop,
+    getClearColor: (c: THREE.Color) => c, getClearAlpha: () => 1, setClearColor: noop, setClearAlpha: noop,
+    autoClear: false, clear: noop,
+    async compileAsync(group: THREE.Scene) {
+      for (const mesh of group.children) {
+        assert.ok(mesh instanceof THREE.Mesh);
+        const targets = compiled.get(mesh.material) ?? new Set();
+        targets.add(target);
+        compiled.set(mesh.material, targets);
+      }
+    },
+    render(object: THREE.Object3D) {
+      const material = object instanceof THREE.Mesh ? object.material as THREE.ShaderMaterial : null;
+      const values: Draw['values'] = {};
+      for (const [key, { value }] of Object.entries(material?.uniforms ?? {})) {
+        if (typeof value === 'number' || value instanceof THREE.Texture) values[key] = value;
+        else if (value instanceof THREE.Vector2 || value instanceof THREE.Vector3 || value instanceof THREE.Vector4) values[key] = value.toArray();
+        else if (value instanceof Float32Array) values[key] = Array.from(value);
+        if (value instanceof THREE.Texture) assert.notEqual(value, target?.texture, key);
+      }
+      draws.push({ material, target, values });
+    },
+  } as unknown as THREE.WebGLRenderer;
+  const post = createPost(renderer, scene, camera);
+  assert.equal(target, initial);
+  assert.deepEqual([face, mip], [2, 1]);
+  post.setSize(1440, 900, 1.2);
+  post.setQuality('high');
+  post.setAoWeight(0);
+  const frame: EnvFrame = { camera, env: createEnvState(), mode: 'close', quality: 'high', weatherLayer: true,
+    dt: 1 / 60, elapsed: 0, pixelWorld: 0.01, target: new THREE.Vector3() };
+  Object.assign(frame.env, { daylight: 1, night: 0, rain: 0, cloud: 0.2 });
+  frame.env.sunDir.set(0, 0.25, -1).normalize();
+  const light = { sunIntensity: 2, sunColor: new THREE.Color(1, 0.6, 0.2), wetDay: 0 };
+  const render = (dt = frame.dt) => {
+    draws.length = 0;
+    post.render(dt);
+    assert.equal(target, initial);
+  };
+  const draw = (key: string) => {
+    const found = draws.find(d => key in d.values);
+    assert.ok(found, key);
+    return found;
+  };
+  const material = (key: string) => {
+    const found = post.materials().find(m => m instanceof THREE.ShaderMaterial && key in m.uniforms);
+    assert.ok(found instanceof THREE.ShaderMaterial, key);
+    return found;
+  };
+  return { post, camera, frame, light, draws, draw, material, render, renderer, initialized, compiled, backing, probes: () => probes };
+}
+
+function near(actual: number, expected: number, tolerance = 1e-12) {
+  assert.ok(Math.abs(actual - expected) < tolerance, `${actual} != ${expected}`);
+}
+
+test('grade, history and finish cells are local to each Post', () => {
+  const a = fixture(), b = fixture();
+  const au = a.material('uLift').uniforms, bu = b.material('uLift').uniforms;
+  for (const key of Object.keys(au)) {
+    assert.notEqual(au[key], bu[key], key);
+    if (au[key].value?.isVector3) assert.notEqual(au[key].value, bu[key].value);
+  }
+  for (const f of [a, b]) for (const key of ['uGrain', 'uTime', 'uVignette']) {
+    assert.equal(f.material('uSharp').uniforms[key], f.material('uLift').uniforms[key]);
+  }
+  a.post.setUpscale(true, 2880, 1800);
+  a.post.setFocus(7, 6);
+  Object.assign(a.frame.env, { flash: 0.2, night: 1, sunAltitude: -1 });
+  a.post.grade(a.frame.env, 7, true, 0.25);
+  b.frame.env.sunAltitude = 1;
+  b.post.grade(b.frame.env, 12, false);
+  a.render(); b.render();
+  assert.deepEqual([au.uTime.value, au.uFlash.value, au.uDofK.value, au.uFinal.value], [7, 0.5, 6, 0]);
+  assert.deepEqual([bu.uTime.value, bu.uFlash.value, bu.uDofK.value, bu.uFinal.value], [12, 0, 0, 1]);
+  near(au.uGain.value.x, 0.9 * 0.75);
+  near(bu.uGain.value.x, 1.02);
+  assert.notEqual(au.tAdapt.value, bu.tAdapt.value);
+  a.post.dispose(); b.post.dispose();
+});
+
+test('adaptation publishes this frame before grading and seeds again after bypass', () => {
+  const { post, render, draw, draws } = fixture();
+  const history: THREE.Texture[] = [];
+  let seed: unknown;
+  for (const dt of [0, 1 / 60, 1.5]) {
+    render(dt);
+    const adapt = draw('uFirst'), grade = draw('uAdaptOn');
+    const current = adapt.target!.texture;
+    assert.equal(draw('tSrc').values.tSrc, post.sceneTarget.texture);
+    assert.equal(adapt.values.uFirst, history.length ? 0 : 1);
+    near(Number(adapt.values.uRate), 1 - Math.exp(-dt / 1.5));
+    if (!history.length) seed = adapt.values.tPrev;
+    assert.equal(adapt.values.tPrev, history.at(-1) ?? seed);
+    assert.notEqual(adapt.values.tPrev, current);
+    assert.equal(grade.values.tAdapt, current);
+    assert.equal(grade.values.uAdaptOn, 1);
+    history.push(current);
+  }
+  assert.equal(history[0], history[2]);
+  post.debug.exposure.enabled = false;
+  render();
+  assert.equal(draws.some(d => 'tSrc' in d.values || 'uFirst' in d.values), false);
+  assert.equal(draw('uAdaptOn').values.uAdaptOn, 0);
+  assert.equal(draw('uAdaptOn').values.tAdapt, seed);
+  post.debug.exposure.enabled = true;
+  render();
+  assert.equal(draw('uFirst').values.uFirst, 1);
+  assert.equal(draw('uFirst').values.tPrev, seed);
+  post.dispose();
+});
+
+test('meter seeds R and B, keeps G raw, and the wet toe follows eased B through a flash', () => {
+  const { post, render, draw, material } = fixture();
+  const history = material('uFirst').fragmentShader, grade = material('uAdaptOn').fragmentShader;
+  assert.match(history, /easedK = uFirst > 0\.5 \? k : mix\(prev\.r, k, uRate\)/);
+  assert.match(history, /easedLum = uFirst > 0\.5 \? rawLum : mix\(prev\.b, rawLum, uRate\)/);
+  assert.match(history, /vec4\(easedK, rawLum, easedLum, 1\.0\)/);
+  assert.match(grade, /src\.rgb \*= meter\.r/);
+  assert.match(grade, /meter\.b > 0\.0/);
+  assert.match(grade, /0\.016 \/ max\(meter\.b, 0\.012\)/);
+  assert.doesNotMatch(grade, /meter\.g/);
+  const exposure = (y: number, night: number) => THREE.MathUtils.clamp(
+    THREE.MathUtils.clamp(y, 0.012 - 0.007 * night, 0.55) / y, 0.5, 2.83);
+  const toe = (wet: number, y: number, b: number) =>
+    1 + wet * (1 - THREE.MathUtils.smoothstep(y, 0.025, 0.12)) * (THREE.MathUtils.clamp(0.016 / Math.max(b, 0.012), 1, 1.2) - 1);
+  near(exposure(0.004, 0), 2.83);
+  near(exposure(0.008, 1), 1);
+  near(exposure(1.2, 0), 0.5);
+  near(toe(1, 0.01, 0.012), 1.2);
+  near(toe(0, 0.01, 0.012), 1);
+  near(toe(1, 0.12, 0.012), 1);
+  let r = 0, b = 0;
+  for (const g of [0.014, 0.1, 0.004]) {
+    render(1 / 60);
+    const { uFirst, uRate } = draw('uFirst').values;
+    const t = uFirst ? 1 : Number(uRate);
+    r += (exposure(g, 0) - r) * t;
+    b += (g - b) * t;
+    if (g === 0.014) { near(r, 1); near(b, g); }
+    if (g === 0.1) { near(b, g - 0.086 * Math.exp(-1/90)); assert.ok(toe(1, 0.01, b) > toe(1, 0.01, g)); }
+    if (g === 0.004) { near(r, 1 + 1.83 * (1 - Math.exp(-1/90))); assert.ok(b > g); }
+  }
+  post.dispose();
+});
+
+test('day, golden, night and storm grades preserve their normalized display weights', () => {
+  const { post, frame, material } = fixture();
+  const u = material('uLift').uniforms;
+  Object.assign(frame.env, { sunAltitude: THREE.MathUtils.degToRad(16), cloud: 0.8, rain: 0.1, night: 0.2 });
+  post.grade(frame.env, 3, true);
+  const weights = [0.32, 0.26, 0.2, 0.22];
+  for (const [key, values] of Object.entries({
+    uLift: [0.008, 0.016, 0.012, 0.008], uGamma: [1.03, 1.06, 1, 1], uGain: [1.02, 1.08, 0.9, 0.96],
+    uShadowTint: [-0.004, -0.004, 0, 0], uHighTint: [0.012, 0.035, -0.01, 0], uSat: [0.93, 1.05, 0.5, 0.8],
+  })) near(key === 'uSat' ? u[key].value : u[key].value.x, values.reduce((sum, v, i) => sum + v * weights[i], 0));
+  post.dispose();
+});
+
+const animal = (id = 1, x = 0, z = -5): KeepCandidate =>
+  ({ id, x, y: 0, z, r: 0.7, visible: true, sx: 0, sy: 0, host: -1, hostTree: -1 });
+
+test('camera depths round trip in metres under perspective zoom and orthographic projection', () => {
+  const { post, frame, camera, light, material } = fixture();
+  const u = material('uCount').uniforms;
+  for (const cam of [camera, new THREE.PerspectiveCamera(42, 1.6, 4, 9000), new THREE.OrthographicCamera(-80, 80, 50, -50, 1, 1400)]) {
+    post.setCamera(cam);
+    frame.camera = cam;
+    post.setSunRays(frame, light, false);
+    const n = u.uNear.value, f = u.uFar.value;
+    assert.equal(u.uOrtho.value, Number(cam instanceof THREE.OrthographicCamera));
+    assert.ok(u.uProj.value.equals(cam.projectionMatrix));
+    for (const z of [n, 12, 40, f]) {
+      const p = new THREE.Vector3(0, 0, -z).applyMatrix4(u.uProj.value);
+      const d = p.z * 0.5 + 0.5;
+      if (z === 12 && cam === camera) near(d, 0.9667096315391794);
+      if (z === 12 && u.uOrtho.value) near(d, 0.007862759113652584);
+      near(-p.applyMatrix4(u.uInvProj.value).z, z, 1e-7);
+      const depth = Math.fround(d);
+      if (z === f) assert.equal(depth, 1);
+      else near(u.uOrtho.value ? n + depth * (f - n) : n * f / (f * (1 - depth) + n * depth), z, 0.0001);
+    }
+  }
+  post.dispose();
+});
+
+test('contact bounds use only the visible selected prefix and pair each padded box with its own range', () => {
+  const { camera, post, frame, light, render, draw, draws } = fixture();
+  post.setSunRays(frame, light, false);
+  const c = animal();
+  post.setContactTargets([c], 1, [1], 1);
+  render();
+  const trace = draw('uCount');
+  const scale = 270 / (4 * Math.tan(THREE.MathUtils.degToRad(21)));
+  const pad = Math.ceil(scale) + 2;
+  assert.deepEqual(draw('uBounds').values.uBounds, [432-pad, 270-pad, 432+pad, 270+pad]);
+  assert.deepEqual(trace.target!.scissor.toArray(), [432-pad, 270-pad, 2*pad, 2*pad]);
+  assert.equal(trace.target!.scissorTest, true);
+  assert.equal(trace.target!.texture.minFilter, THREE.NearestFilter);
+  const subjects = [animal(1, -3), animal(2, 5, -9), animal(3, 0, -17.5)];
+  post.setContactTargets(subjects, 3, [2, 1, 3], 2);
+  subjects[0].visible = false;
+  render();
+  const { uCount, uRange, uRect } = draw('uCount').values;
+  assert.equal(uCount, 2);
+  assert.deepEqual((uRange as number[]).slice(0, 4), [8, 10, 4, 6]);
+  const boxes = uRect as number[];
+  assert.ok(boxes[6] < boxes[0]);
+  assert.equal(boxes[4], 0);
+  assert.equal(boxes[2], 864);
+  post.setContactTargets(subjects, 3, [3], 1);
+  render();
+  assert.deepEqual((draw('uCount').values.uRange as number[]).slice(0, 2), [16.5, 18]);
+  const invalid = [animal(-1), subjects[0], animal(4, 0, 2), animal(5, 0, -0.3), animal(6, 0, -20),
+    animal(7, 12), animal(8, NaN), { ...animal(9), r: 0 }, c];
+  post.setContactTargets(invalid, 8, [-1, 1, 4, 5, 6, 7, 8, 9], 8);
+  render();
+  assert.equal(draws.some(d => 'uCount' in d.values), false);
+  assert.deepEqual(draw('uBounds').values.uBounds, [0, 0, 0, 0]);
+  post.setContactTargets([c], 1, [1], 1);
+  post.setContactTargets([c], 1, [1], 0);
+  assert.equal(post.effects.contactActive, false);
+  post.setContactTargets([c], 0, [1], 1);
+  assert.equal(post.effects.contactActive, false);
+  camera.near = 4; camera.updateProjectionMatrix();
+  post.setSunRays(frame, light, false);
+  post.setContactTargets([animal(1, 0, -3)], 1, [1], 1);
+  assert.equal(post.effects.contactActive, false);
+  post.dispose();
+});
+
+test('contact uses the current key comparison map when present and releases that binding on fallback', () => {
+  const { post, frame, light, render, draw } = fixture();
+  const key = new THREE.DirectionalLight();
+  post.setSunRays(frame, { ...light, key }, false);
+  post.setContactTargets([animal()], 1, [1], 1);
+  const map = new THREE.WebGLRenderTarget(8, 8);
+  const depth = new THREE.DepthTexture(8, 8);
+  depth.compareFunction = THREE.LessEqualCompare;
+  map.depthTexture = depth;
+  key.shadow.map = map;
+  render();
+  assert.equal(draw('uCount').values.tKeyShadow, depth);
+  assert.equal(draw('uCount').values.uHasShadow, 1);
+  key.shadow.map = null;
+  render();
+  assert.notEqual(draw('uCount').values.tKeyShadow, depth);
+  assert.equal(draw('uCount').values.uHasShadow, 0);
+  map.dispose();
+  post.dispose();
+});
+
+test('solar UV ignores translation and clip Z, follows lens shifts and fades at the image edge', () => {
+  const { camera, post, frame, light, draw, render, material } = fixture();
+  const sun = frame.env.sunDir, color = light.sunColor.clone();
+  camera.lookAt(sun);
+  camera.updateMatrixWorld();
+  const uv = material('tScene').uniforms.uSunUV.value;
+  for (const shift of [0, 100]) {
+    camera.position.x = shift;
+    camera.updateMatrixWorld();
+    post.setSunRays(frame, light, false);
+    near(uv.x, 0.5); near(uv.y, 0.5);
+  }
+  assert.ok(light.sunColor.equals(color));
+  for (const [edge, gain] of [[0.08, 0.04], [0.04, 0.02], [0, 0], [-0.1, 0]]) {
+    camera.setViewOffset(1000, 1000, 500 - edge * 1000, 0, 1000, 1000);
+    post.setSunRays(frame, light, false);
+    render();
+    near(Number(draw('uRayGain').values.uRayGain), gain);
+    if (gain) {
+      near(uv.x, edge);
+      const [r, g, b] = draw('uRayGain').values.uRayColor as number[];
+      near(0.2126 * r + 0.7152 * g + 0.0722 * b, 1);
+    }
+  }
+  camera.quaternion.identity(); camera.updateMatrixWorld();
+  camera.clearViewOffset();
+  for (const z of [1, 0, -0.01]) {
+    sun.set(0, 1, z).normalize();
+    post.setSunRays(frame, light, false);
+    assert.equal(post.effects.raysActive, false);
+    near(uv.x, 0.5); near(uv.y, 0.5);
+  }
+  post.dispose();
+});
+
+
+test('live A/B switches add zero, one, two or three half-size draws with matching depth and gain gates', () => {
+  const { post, frame, light, render, draw, draws } = fixture();
+  const fx = post.effects;
+  assert.deepEqual([fx.contact, fx.rays, fx.taps, fx.contactActive, fx.raysActive], [true, true, 24, false, false]);
+  assert.throws(() => Reflect.set(fx, 'taps', 16), RangeError);
+  post.setSunRays(frame, light, false);
+  post.setContactTargets([animal()], 1, [1], 1);
+  let baseline = 0;
+  for (let i = 0; i < 4; i++) {
+    fx.contact = !!(i & 1); fx.rays = !!(i & 2); fx.taps = i & 1 ? 32 : 24;
+    assert.equal(post.effects, fx);
+    assert.deepEqual([fx.contactActive, fx.raysActive, post.needsDepth], [fx.contact, fx.rays, i !== 0]);
+    render();
+    if (!i) baseline = draws.length;
+    assert.equal(draws.length, baseline + i);
+    assert.equal(draws[0].target, post.sceneTarget);
+    const copy = draw('uContactGain').values, grade = draw('uRayGain').values;
+    assert.equal(draws[i+1].values, copy);
+    assert.equal(copy.uContactGain, fx.contact ? 0.25 : 0);
+    assert.equal(grade.uRayGain, fx.rays ? 0.04 : 0);
+    assert.equal(draw('tSrc').values.tSrc, post.sceneTarget.texture);
+    if (fx.contact) {
+      assert.equal(draw('uCount').values.tDepth, post.sceneTarget.depthTexture);
+      assert.equal(copy.tContact, draw('uCount').target!.texture);
+    } else assert.ok(copy.tContact instanceof THREE.DataTexture);
+    if (fx.rays) {
+      assert.equal(draw('tScene').values.tScene, post.sceneTarget.texture);
+      assert.equal(draw('uTaps').values.uTaps, fx.taps);
+      assert.equal(draw('uTaps').values.tSkyMask, draw('tScene').target!.texture);
+      assert.equal(grade.tGodrays, draw('uTaps').target!.texture);
+    } else assert.ok(grade.tGodrays instanceof THREE.DataTexture);
+  }
+  post.debug.output.enabled = false;
+  fx.contact = false;
+  assert.equal(post.needsDepth, false);
+  assert.equal(fx.raysActive, false);
+  post.dispose();
+});
+
+test('depth tracks actual AO, focus and solar readers through quality, weather, motion and camera changes', () => {
+  const { post, frame, light, camera, render, draw } = fixture();
+  post.setAoWeight(0.01);
+  assert.equal(post.needsDepth, false);
+  post.setAoWeight(0.02);
+  assert.equal(post.needsDepth, true);
+  post.setAoWeight(1);
+  post.setQuality('medium');
+  assert.equal(post.needsDepth, false);
+  post.setFocus(5, 3.5);
+  assert.equal(post.needsDepth, true);
+  post.setFocus(5, -1);
+  assert.equal(post.needsDepth, false);
+  post.setAoWeight(0);
+  const check = (contact: boolean, rays: boolean, reduced = false) => {
+    post.setSunRays(frame, light, reduced);
+    post.setContactTargets([animal()], 1, [1], 1);
+    assert.deepEqual([post.effects.contactActive, post.effects.raysActive, post.needsDepth], [contact, rays, contact || rays]);
+  };
+  check(false, false);
+  post.setQuality('low'); check(false, false);
+  post.setQuality('high'); check(true, true);
+  frame.mode = 'rts'; check(false, false);
+  frame.mode = 'cinematic'; check(true, true);
+  check(true, false, true);
+  frame.weatherLayer = false; check(true, false);
+  frame.weatherLayer = true;
+  frame.env.night = 1; check(false, false);
+  frame.env.night = 0;
+  frame.env.cloud = 0.92; check(false, false);
+  frame.env.cloud = 0.90; check(true, false);
+  frame.env.cloud = 0.2; frame.env.rain = 0.8; check(false, false);
+  light.wetDay = 1;
+  check(false, false);
+  render();
+  assert.equal(draw('uWetDay').values.uWetDay, 1);
+  frame.env.rain = 0; light.wetDay = 0;
+  frame.env.sunDir.set(0, 1, 1).normalize(); check(true, false);
+  frame.env.sunDir.set(0, 0.25, -1).normalize(); check(true, true);
+  post.setSunRays(frame, light, false);
+  assert.equal(post.effects.contactActive, false);
+  const ortho = new THREE.OrthographicCamera();
+  post.setCamera(ortho);
+  assert.equal(post.needsDepth, false);
+  post.setFocus(5, 6);
+  frame.camera = ortho; check(false, false);
+  post.setCamera(camera); check(false, false);
+  frame.camera = camera; check(true, true);
+  post.setSize(13, 17, 1);
+  assert.equal(post.needsDepth, false);
+  post.dispose();
+});
+
+test('half-size fields cover odd edges and fractional backing sizes independently of native EASU output', () => {
+  const { post, frame, light, render, draw, backing } = fixture();
+  post.setUpscale(true, 2880, 1800);
+  for (const [w, h, ratio, iw, ih, mw, mh] of [
+    [1440, 900, 1.2, 1728, 1080, 864, 540], [1440, 900, 1.05, 1512, 945, 756, 473],
+    [5, 3, 1, 5, 3, 3, 2], [1, 1, 0.85, 1, 1, 1, 1], [7, 5, 1.1, 7, 5, 4, 3],
+  ]) {
+    post.setSize(w, h, ratio);
+    post.setSunRays(frame, light, false);
+    post.setContactTargets([animal()], 1, [1], 1);
+    render();
+    assert.deepEqual([post.sceneTarget.width, post.sceneTarget.height], [iw, ih]);
+    assert.deepEqual(draw('uTexel').values.uTexel, [1 / iw, 1 / ih]);
+    assert.deepEqual(draw('uFlat').values.uCon0, easuConstants(iw, ih, 2880, 1800));
+    for (const key of ['uCount', 'tScene', 'uTaps']) {
+      const t = draw(key).target!;
+      assert.deepEqual([t.width, t.height, t.samples, t.depthBuffer, t.stencilBuffer, t.texture.generateMipmaps], [mw, mh, 0, false, false, false]);
+    }
+    if (iw <= 7) assert.deepEqual(draw('uBounds').values.uBounds, [0, 0, mw, mh]);
+  }
+  backing.set(831, 541);
+  post.setUpscale(true, 832, 542);
+  render();
+  assert.deepEqual(draw('uFlat').values.uCon0, easuConstants(7, 5, 831, 541));
+  assert.deepEqual(draw('uSharp').values.uOutSize, [831, 541]);
+  post.dispose();
+});
+
+test('framebuffer completeness selects R16F or RGBA16F once and rejects missing HDR support', () => {
+  for (const complete of [true, false]) {
+    const { post, frame, render, light, draw, probes } = fixture([complete, true]);
+    for (const width of [800, 901]) {
+      post.setSize(width, 500, 1);
+      post.setSunRays(frame, light, false);
+      render();
+      const texture = draw('uTaps').target!.texture;
+      assert.equal(texture.type, THREE.HalfFloatType);
+      assert.equal(texture.format, complete ? THREE.RedFormat : THREE.RGBAFormat);
+      assert.equal(texture.minFilter, THREE.LinearFilter);
+      assert.equal(probes(), complete ? 1 : 2);
+    }
+    post.dispose();
+  }
+  assert.throws(() => fixture([false, false]), /HDR framebuffer/);
+});
+
+test('composer parity preserves read/write identity through tier, FXAA and FSR transitions', () => {
+  const { post, draw, draws, render } = fixture();
+  const { scenePass, gtao, bloom, exposure, output, fxaa, fsr } = post.debug;
+  assert.deepEqual([scenePass, gtao, bloom, exposure, output, fxaa, fsr].map(p => p.needsSwap), [true, false, false, false, true, true, true]);
+  assert.equal(output, post.debug.gradePass);
+  for (const quality of ['high', 'medium', 'low'] as const) for (const upscale of [false, true]) {
+    post.setQuality(quality);
+    post.setAoWeight(1);
+    post.setUpscale(upscale, 2880, 1800);
+    const low = quality === 'low';
+    let first: Target | null = null;
+    for (let i = 0; i < 2; i++) {
+      render();
+      const copy = draw('uBounds'), grade = draw('uFinal');
+      assert.equal(draws[0].material, null);
+      assert.equal(copy, draws[1]);
+      assert.equal(post.sceneTarget.samples, low ? 0 : 4);
+      assert.equal(gtao.enabled, quality === 'high');
+      assert.equal(bloom.enabled, !low);
+      assert.equal(fxaa.enabled, low);
+      if (gtao.enabled) assert.equal(draws[4].target, copy.target);
+      if (!low) assert.equal(draws[draws.indexOf(draw('tSrc'))-1].target, copy.target);
+      assert.equal(draws[draws.indexOf(grade)-1], draw('uFirst'));
+      assert.equal(grade.values.tDiffuse, copy.target!.texture);
+      assert.equal(grade.values.uFinal, Number(!upscale));
+      assert.equal(grade.target === null, !upscale && !low);
+      if (low) {
+        const aa = draws[draws.indexOf(grade)+1];
+        assert.equal(aa.values.tDiffuse, grade.target!.texture);
+        assert.equal(aa.target, upscale ? copy.target : null);
+      }
+      if (upscale) {
+        assert.equal(draw('uFlat').values.tInput, (low ? copy : grade).target!.texture);
+        assert.equal(draw('uSharp').values.tInput, draw('uFlat').target!.texture);
+      }
+      assert.equal(draws.at(-1)!.target, null);
+      if (i) assert.equal(first === copy.target, low === upscale);
+      first = copy.target;
+    }
+  }
+  post.dispose();
+});
+
+test('warm-up primes grade defines, registers all destinations and disposes each live resource once', async () => {
+  const { post, renderer, material, frame, camera, light, compiled, initialized, render, draw } = fixture();
+  const before = renderer.getRenderTarget();
+  post.setFocus(5, 6);
+  await post.prewarm();
+  assert.equal(renderer.getRenderTarget(), before);
+  assert.deepEqual([renderer.getActiveCubeFace(), renderer.getActiveMipmapLevel()], [2, 1]);
+  const grade = material('uFinal');
+  assert.ok('ACES_FILMIC_TONE_MAPPING' in grade.defines && 'SRGB_TRANSFER' in grade.defines);
+  assert.equal(grade.uniforms.tDiffuse.value, null);
+  assert.equal(grade.uniforms.uDofK.value, 6);
+  assert.equal(initialized.size, 25);
+  const materials = post.materials();
+  assert.equal(materials.length, 22);
+  assert.equal(compiled.size, materials.length);
+  const variants = materials.filter(m => m instanceof THREE.ShaderMaterial && 'PERSPECTIVE_CAMERA' in m.defines && 'SAMPLES' in m.defines);
+  assert.equal(variants.length, 2);
+  assert.deepEqual(compiled.get(variants[0]), compiled.get(variants[1]));
+  const samplerCounts = materials.map(m => {
+    assert.ok(m instanceof THREE.ShaderMaterial);
+    return [...m.fragmentShader.matchAll(/uniform\s+(?:highp\s+)?sampler2D(?:Shadow)?\s+([^;]+);/g)]
+      .reduce((n, match) => n + match[1].split(',').length, 0);
+  });
+  assert.deepEqual(samplerCounts, [2, 2, 1, 3, 3, 3, 4, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 2, 4, 1, 1, 1]);
+  const snapshot = () => materials.map(m => {
+    assert.ok(m instanceof THREE.ShaderMaterial);
+    return [m.version, m.fragmentShader, m.vertexShader, JSON.stringify(m.defines)];
+  });
+  const warm = snapshot();
+  for (const m of [grade, materials.find(m => m.name === 'FXAAShader')!]) {
+    const targets = compiled.get(m)!;
+    assert.equal(targets.size, 2);
+    assert.ok(targets.has(null));
+  }
+  post.setCamera(new THREE.OrthographicCamera());
+  post.setQuality('low'); render();
+  assert.equal(draw('uFirst').values.uFirst, 1);
+  post.setCamera(camera);
+  post.setQuality('high');
+  post.setSunRays(frame, light, false);
+  post.setContactTargets([animal()], 1, [1], 1);
+  post.effects.taps = 32;
+  post.setUpscale(true, 2880, 1800);
+  render();
+  assert.deepEqual(snapshot(), warm);
+  assert.equal(draw('uFirst').values.uFirst, 0);
+  const resources = new Set<THREE.Material | THREE.Texture | Target>(materials);
+  for (const key of ['uCount', 'tScene', 'uTaps']) {
+    const { target, material: shader } = draw(key);
+    assert.ok(target && shader && compiled.get(shader)?.has(target));
+    assert.ok(initialized.has(target));
+    resources.add(target);
+  }
+  resources.add(draw('uCount').values.tKeyShadow as THREE.Texture);
+  const disposed = new Map();
+  for (const r of resources) r.addEventListener('dispose', () => disposed.set(r, (disposed.get(r) ?? 0) + 1));
+  post.dispose();
+  for (const r of resources) assert.equal(disposed.get(r), 1, r.constructor.name);
+});
+
+test('contact reference rejects unsupported edges, self hits and blockers beyond the 30 cm trace', () => {
+  const { post, material } = fixture();
+  const shader = material('uCount').fragmentShader;
+  assert.match(shader, /delta <= 0\.005 \|\| delta >= 0\.040/);
+  assert.match(shader, /dot\(v, v\) > 0\.09/);
+  assert.match(shader, /!supported\(b, zb, p\)/);
+  const accept = (separation: number, delta: number, offset: number, neighbors: number[], clear = false) => {
+    const support = neighbors.map(d => Math.abs(d - 5) <= 0.025);
+    return !clear && separation >= 0.01 && separation <= 0.30 && offset > 0.005
+      && delta > 0.005 && delta < 0.040 && (support[0] || support[1]) && (support[2] || support[3]);
+  };
+  const plane = [5, 5, 5, 5];
+  assert.ok(accept(0.10, 0.015, 0.02, plane));
+  assert.ok(!accept(0.10, 0.015, 0.02, plane, true));
+  assert.ok(!accept(0, 0.015, 0.02, plane));
+  assert.ok(!accept(0.10, 0.015, 0, plane));
+  assert.ok(!accept(0.10, 0.015, 0.02, [5, 5, 10, 10]));
+  assert.ok(!accept(0.301, 0.015, 0.02, plane));
+  for (const delta of [0.005, 0.040]) assert.ok(!accept(0.10, delta, 0.02, plane));
+
+  const copy = material('uContactGain').fragmentShader;
+  assert.match(copy, /tap\.b < 0\.5 \|\| error >= eps/);
+  assert.match(copy, /gl_FragColor\.rgb = src\.rgb/);
+  const oddPixel = (taps: number[][]) => {
+    const supported = taps.filter(([, z, valid]) => valid && Math.abs(z - 5) < 0.025);
+    return supported.length ? supported.reduce((sum, [hit]) => sum + hit, 0) / supported.length : 0;
+  };
+  near(oddPixel([[0,5,1], [1,5,1], [0.25,5,1], [0.75,5,1]]), 0.5);
+  near(oddPixel([[0,5,1], [1,6,1], [0.25,5,1], [0.75,5,0]]), 0.125);
+  near(oddPixel([[1,6,1], [1,5,0]]), 0);
+  post.dispose();
+});
+
+test('shaft reference counts blockers in the sky fraction, normalizes both tap counts and preserves foreground', () => {
+  const { post, material } = fixture();
+  const mask = material('tScene').fragmentShader;
+  assert.ok(mask.indexOf('count += 1.0') < mask.indexOf('texelFetch(tDepth'));
+  const source = (ys: number[], depth: number[]) => ys.reduce((total, y, i) =>
+    total + (depth[i] < 1 ? 0 : y / (y + 0.5) * THREE.MathUtils.smoothstep(y, 0.025, 0.30)), 0) / ys.length;
+  near(source([0.5, 40, 40, 40], [1, 0.9, 0.9, 0.9]), 0.125);
+  near(source([40], [0.9]), 0);
+  assert.match(material('uTaps').fragmentShader, /sum \/ max\(weights, 1e-5\)/);
+  for (const taps of [24, 32] as const) {
+    post.effects.taps = taps;
+    const n = material('uTaps').uniforms.uTaps.value;
+    let sum = 0, weights = 0;
+    for (let i = 0; i < n; i++) {
+      const weight = Math.exp(-2 * i / n);
+      sum += 0.35 * weight;
+      weights += weight;
+    }
+    near(sum / weights, 0.35);
+  }
+  const grade = material('uRayGain').fragmentShader;
+  assert.match(grade, /max\(z - 15\.0, 0\.0\) \/ 25\.0/);
+  assert.ok(grade.indexOf('src.rgb += uRayColor') < grade.indexOf('src.rgb *= meter.r'));
+  const air = (z: number) => 1 - Math.exp(-((Math.max(0, z - 15) / 25) ** 2));
+  near(air(15), 0);
+  near(air(40), 1 - Math.exp(-1));
+  near(air(Infinity), 1);
+  post.dispose();
 });

@@ -14,8 +14,10 @@ import type { World } from '../src/types';
 const luma = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 
 /** A sky rig, a renderer that draws nothing, and what the sky's uniforms held each time the image-based light was drawn. */
-function makeRig() {
+function makeRig(bounce?: THREE.Vector4) {
   const uniforms = createSharedUniforms(new THREE.Texture(), new THREE.Texture());
+  if (bounce) Object.assign(uniforms, { uCanopyBounce: { value: bounce } });
+  else Reflect.deleteProperty(uniforms, 'uCanopyBounce');
   const rig = createSky(uniforms, new Owner());
   const u = (rig.sky.material as THREE.ShaderMaterial).uniforms;
   const ibl: { disc: number; ceil: number; dome: number; overcast: THREE.Color }[] = [];
@@ -34,7 +36,7 @@ function makeRig() {
   const env = createEnvState();
   const frame: EnvFrame = { dt: 1 / 60, elapsed: 0, camera: new THREE.PerspectiveCamera(), target: new THREE.Vector3(), env, quality: 'high', mode: 'close', weatherLayer: false, pixelWorld: 0.01 };
   /** One frame at an hour of 28 September with the given weather (the harness's path: readEnvironment, then the rig). */
-  const at = (hour: number, weather: { cloud?: number; rain?: number; humidity?: number } = {}, perspective = true) => {
+  const at = (hour: number, weather: { moonPhase?: number; cloud?: number; rain?: number; humidity?: number } = {}, perspective = true) => {
     const world = { hour, environment: { dayOfYear: 271, weather: 'clear', cloud: 0.27, rain: 0, humidity: 0.8, moonPhase: 0, ...weather } } as unknown as World;
     readEnvironment(world, env, 1, frame.elapsed, true);   // first = true with a whole second: weather is taken at once, not eased in
     assert.ok(Math.abs(env.cloud - world.environment.cloud) < 1e-9 && Math.abs(env.rain - world.environment.rain) < 1e-9, 'the weather asked for is the weather drawn');
@@ -42,7 +44,7 @@ function makeRig() {
     rig.update(frame, renderer, scene, perspective);
     return THREE.MathUtils.radToDeg(env.sunAltitude);
   };
-  return { rig, u, ibl, env, at };
+  return { rig, u, ibl, env, at, uniforms, renderer, scene, frame };
 }
 
 const HOURS: [string, number, { cloud?: number; rain?: number; humidity?: number }][] = [
@@ -156,4 +158,64 @@ test('the far fade of ambient occlusion applies to the installed three', () => {
   assert.match(faded, /ao = mix\( ao, 1\.0, smoothstep\( 1200\.0, 2400\.0, - viewPos\.z \) \);/);
   assert.ok(faded.indexOf('discard; return; }\n\t\t\t#endif') < faded.indexOf('for (int i = 0; i < DIRECTIONS; ++i)'), 'far pixels leave before the sampling loop');
   assert.equal(aoFarFade('void main() { gl_FragColor = vec4( 1.0 ); }'), null, 'a shader without those lines is left alone');
+});
+
+function near(actual: number, expected: number) {
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
+}
+
+test('canopy light shares the supplied vector and has independent storage without the slot', () => {
+  const shared = new THREE.Vector4();
+  const a = makeRig(shared), b = makeRig();
+  const local = b.rig.canopyBounce;
+  assert.notEqual(shared, local);
+  for (const v of [shared, local]) {
+    assert.equal(v.w, 0);
+    near(v.x * 0.2126 + v.y * 0.7152 + v.z * 0.0722, 1);
+    assert.ok(v.y > v.x && v.x > v.z);
+  }
+  for (const [cloud, rain, wet] of [[0.95, 0.525, 0.5], [0.8, 0.8, 0.5], [0.8, 0.525, 0.25], [0.65, 1, 0], [0.95, 0, 0]]) {
+    a.at(10, { cloud, rain });
+    assert.equal(a.rig.canopyBounce, shared);
+    near(a.rig.wetDay, wet);
+    near(shared.w, 0.045 + 0.035 * wet);
+    assert.equal(local.w, 0);
+  }
+  b.at(10, { cloud: 0.95, rain: 0.8 });
+  assert.equal(b.rig.canopyBounce, local);
+  near(local.w, 0.08);
+  near(shared.w, 0.045);
+});
+
+test('wet daylight lifts only perspective sky light and preserves exposure targets and night fill', () => {
+  const { rig, at, frame, renderer, env, uniforms } = makeRig();
+  for (const [hour, cloud, rain, perspective, wet, w, hemi, target] of [
+    [10, 0.27, 0, true, 0, 0.045, 0.75, 1.45],
+    [10, 0.95, 0.8, true, 1, 0.080, 1.28142, 1.61878],
+    [21.5, 0.27, 0, true, 0, 0, 0.72, 3],
+    [21.5, 0.95, 0.8, true, 0, 0, 1.13904, 3.3492],
+    [10, 0.95, 0.8, false, 0, 0, 1.1865, 1.3955],
+    [10, 0.27, 0, true, 0, 0.045, 0.75, 1.45],
+  ] as const) {
+    const prior = rig.exposure;
+    const alt = at(hour, { cloud, rain }, perspective);
+    near(rig.wetDay, wet);
+    near(rig.canopyBounce.w, w);
+    near(rig.hemi.intensity, hemi);
+    near(renderer.toneMappingExposure, prior + (target - prior) * (1 - Math.exp(-1.5 * frame.dt)));
+    const strength = 0.72 * THREE.MathUtils.smoothstep(alt, -3.5, 3) + 0.28 * THREE.MathUtils.smoothstep(alt, 3, 22);
+    near(rig.sunIntensity, 3.4 * strength * (1 - 0.85 * cloud ** 1.6) * (1 - rain * 0.35));
+    if (hour === 10) {
+      assert.ok(rig.sunColor.equals(rig.key.color));
+      assert.ok(uniforms.uKeyDir.value.equals(env.sunDir));
+    } else {
+      near(uniforms.uFill.value.r, 0.0572);
+      near(uniforms.uFill.value.g, 0.0726);
+      near(uniforms.uFill.value.b, 0.0792);
+    }
+  }
+  at(21.5, { moonPhase: 0.5 });
+  assert.ok(rig.keyIntensity > 0);
+  assert.equal(rig.sunIntensity, 0);
+  assert.ok(uniforms.uKeyDir.value.equals(env.moonDir));
 });
