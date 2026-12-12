@@ -182,7 +182,7 @@ export function selectedBranch(list: readonly Limb[] | undefined, treeId: number
   out.y += limb.r + 0.04;
   if (outAxisRadius) {
     const dx = limb.b.x - limb.a.x, dy = limb.b.y - limb.a.y, dz = limb.b.z - limb.a.z;
-    const len = Math.hypot(dx, dy, dz);
+    const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (len > 0 && Number.isFinite(len) && Number.isFinite(limb.r))
       outAxisRadius.set(dx / len, dy / len, dz / len, limb.r * (1 - 0.45 * t));
     else outAxisRadius.set(0, 0, 0, 0);

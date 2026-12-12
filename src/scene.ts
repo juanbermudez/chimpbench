@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Layer, ListenerPose, Quality, SceneAPI, SceneFrame, ViewMode, World } from './types';
 import { zoomFromFrameHeight } from './audio/mix';
-import { Owner, createEnvState, createNoiseTexture, createSharedUniforms, directionFrom, installAtmosphere, readEnvironment, solarPosition, type EnvFrame } from './render/env/shared';
+import { Owner, WATER_LEVEL, createEnvState, createNoiseTexture, createSharedUniforms, directionFrom, installAtmosphere, readEnvironment, solarPosition, type EnvFrame } from './render/env/shared';
 import { FIELD_RING_OUTER, createTerrain, type Terrain } from './render/env/terrain';
 import { createVegetation, type FruitView, type Vegetation } from './render/env/vegetation';
 import { createWater, type WaterSurface } from './render/env/water';
@@ -153,7 +153,17 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const creatureContext = { scene, world, container,
     groundHeight: (x: number, z: number) => terrain.walkable(x, z),
     treeAnchor: (id: number, out: THREE.Vector3) => vegetation.treeAnchor(id, out),
-    branchAnchor: (id: number, seed: number, out: THREE.Vector3) => vegetation.branchAnchor(id, seed, out),
+    branchAnchor: (id: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3) =>
+      vegetation.branchAnchor(id, seed, out, outAxisRadius, outCenter),
+    waterLevelAt: (x: number, z: number): number => {
+      const ground = terrain.height(x, z);
+      for (let i = 0; i < terrain.pools.length; i++) {
+        const p = terrain.pools[i];
+        const dx = x - p.x, dz = z - p.z;
+        if (dx * dx + dz * dz < p.r * p.r && ground < p.level) return p.level;
+      }
+      return ground < WATER_LEVEL && terrain.riverDistance(x, z) <= terrain.river.width ? WATER_LEVEL : Number.NaN;
+    },
     trunkAt: (id: number, y: number, out: THREE.Vector4) => vegetation.trunkAt(id, y, out),
     limbNear: (id: number, x: number, y: number, z: number, out: THREE.Vector4) => vegetation.limbNear(id, x, y, z, out),
     barkColor: (id: number, out: THREE.Color) => vegetation.barkColor(id, out),
@@ -182,7 +192,15 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
 
   // Debug handle for the environment harness (read-only inspection).
   (renderer.domElement as HTMLCanvasElement & { __env?: unknown }).__env = { scene, renderer, sky, uniforms, env };
-  const rig = createCameraRig(renderer.domElement, world, (x, z) => terrain.walkable(x, z), getPosition, vegetation.lobes, vegetation.trunkList, { mapSize: world.size });
+  const rig = createCameraRig(renderer.domElement, world, (x, z) => terrain.walkable(x, z), getPosition,
+    vegetation.lobes, vegetation.trunkList, {
+      mapSize: world.size,
+      keptProxies: () => creatures?.keptProxies?.(),
+      trunkIndex: (treeId: number) => {
+        const obj = treeId < 0 ? -1 : vegetation.objOfTree(treeId);
+        return obj < 0 ? -1 : (objToTrunk[obj] ?? -1);
+      },
+    });
   if (win) rig.setObstacles(vegetation.lobes, vegetation.trunkList, win.origin[0], win.origin[1]);
   // Field profile: the strategy view frames the focus party (not the 8 km overview), and a new world starts in a low
   // close view on the focus animal. Zooming out still reaches the overview; Reset camera shows the whole map.
@@ -193,7 +211,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const creatureRoot = scene.getObjectByName('creatures');
   // Stage W7 (fruit you can see; docs/staging/w7-fruit.md): the map's fruit marks (field profile: the overview's zooms)
   // and the selected animal's remembered trees. Each is one instanced mesh that draws only while it shows.
-  const fruitLayer = field ? createFruitLayer(world, owner) : null;
+  const fruitLayer = field ? createFruitLayer(world, owner, uniforms.uFieldFruit) : null;
   if (fruitLayer) scene.add(fruitLayer.mesh);
   const beliefDrawn: DrawnAct = { action: 'rest', targetId: -1, about: false, way: 0 };   // (way: stage W6's field; `about` is true for as long as the body is on its way)
   const beliefs = createBeliefMarkers(world, owner, container, getPosition, id => !!creatures?.drawnAct?.(id, beliefDrawn) && beliefDrawn.about);
@@ -407,6 +425,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     envFrame.dt = dt; envFrame.elapsed = frame.elapsed; envFrame.camera = camera; envFrame.target.copy(rig.target);
     envFrame.quality = quality; envFrame.mode = rig.mode; envFrame.weatherLayer = layers.weather; envFrame.pixelWorld = rig.pixelWorld();
     sky.update(envFrame, renderer, scene, perspective);
+    post.setSunRays(envFrame, sky, motion.matches);
     // Field overview: the strategy camera frames kilometres; haze scales with the frame so the far map stays legible.
     if (field && !perspective) sky.fog.near *= Math.min(1, 160 / Math.max(160, hfNow));
     fitShadow(camera, perspective);
@@ -436,6 +455,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       // Field overview: animals are sub-pixel at km scale; party markers stand in for them.
       if (creatureRoot) creatureRoot.visible = ow < 1;
     }
+    vegetation.updateFeeding(world, ow < 1 ? creatures : null, rig.target, dt, motion.matches);
     overview?.update(world, { weight: ow, camera, dt, selectedId: frame.selectedId, highlightTroopId: frame.highlightTroopId, viewW: width, viewH: height });
     if (fruitLayer) {
       fruitFrame.on = layers.fruit; fruitFrame.camera = camera; fruitFrame.hf = hfNow; fruitFrame.perspective = perspective; fruitFrame.viewW = width; fruitFrame.viewH = height; fruitFrame.daylight = env.daylight;
@@ -454,17 +474,18 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     // A resized/new shadow map must render before anything samples it (a null map binds as a non-depth texture).
     // Negligible key light (deep night, overcast new moon): skip shadow renders instead of toggling castShadow.
     renderer.shadowMap.needsUpdate = !sky.key.shadow.map || (sky.keyIntensity > 0.03 && (frameIndex % SHADOW_EVERY[quality] === 0 || rig.mode === 'cinematic'));
+    if (!warming && refreshAfterPrime) {
+      renderer.shadowMap.needsUpdate = true;
+      refreshAfterPrime = false;
+    }
     post.grade(env, frame.elapsed, perspective, Math.max(rig.cutDip, fieldDip));
     // Ambient occlusion ramps off in the overview (Hf ≥ 60 m: a closed canopy seen from 260 m) over 0.5 s.
     aoWeight += ((!perspective && rig.frameHeight() >= 60 ? 0 : 1) - aoWeight) * (1 - Math.exp(-dt / 0.5));
     post.setAoWeight(aoWeight < 0.02 ? 0 : aoWeight > 0.98 ? 1 : aoWeight);
-    // The resolved depth feeds GTAO and depth of field; without them the resolve is skipped (probes can force it).
-    post.sceneTarget.resolveDepthBuffer = debug.forceDepth || aoWeight > 0.02 || rig.mode !== 'rts';
-    // Depth of field ('high' only, not with reduced motion): cinematic shots focus on the subject with a small aperture;
-    // the close view opens a gentler one below 6 m (G5 D14), ramping with distance, so a close-up separates the animal.
     const fd = rig.focusDistance;
     const dofOk = quality === 'high' && !motion.matches;
     post.setFocus(fd, !dofOk ? 0 : rig.mode === 'cinematic' ? 6 : rig.mode === 'close' && fd > 0 && debug.detail ? 3.5 * (1 - THREE.MathUtils.smoothstep(fd, 3.5, 6)) : 0);
+    post.sceneTarget.resolveDepthBuffer = debug.forceDepth || post.needsDepth;
     if (warming) return;
     const r0 = perfNow();
     gpuTimer?.begin();
@@ -667,6 +688,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       fallback.x = t.x; fallback.z = t.z; fallback.y = terrain.walkable(t.x, t.z) + 0.6;
       n = selectTargets(cands, nC, selectedId, rig.subjectIds, perspective ? rig.subjectCount : 0, perspective && hf < 40, perspective ? fallback : null, targets, targetIds);
     }
+    post.setContactTargets(cands, nC, targetIds, n);
     camera.getWorldDirection(keepDir);
     occView.cx = camera.position.x; occView.cy = camera.position.y; occView.cz = camera.position.z;
     occView.fx = keepDir.x; occView.fy = keepDir.y; occView.fz = keepDir.z;
@@ -757,6 +779,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   // Compile every program once up front (weather, fireflies, shafts and near-field plants included), so
   // neither the first frame nor the first nightfall or storm stalls. Frames render only after this.
   let warming = true;
+  let refreshAfterPrime = false;
   {
     // One state-only frame first (update() returns before rendering while warming): it builds the PMREM
     // environment, fog and lights the real frames use. Compiling before that produced programs without the
@@ -765,10 +788,6 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     sky.refreshEnv(); // the first real frame re-renders the IBL at its own clock (clouds move with time)
     const hidden: THREE.Object3D[] = [];
     scene.traverse(object => { if (!object.visible) { hidden.push(object); object.visible = true; } });
-    // Post-processing quads compile on first use too; compile them alongside the scene.
-    const postScene = new THREE.Scene();
-    const quad = new THREE.PlaneGeometry(1, 1);
-    for (const material of post.materials()) postScene.add(new THREE.Mesh(quad, material));
     // After the async compile, fetch each program's uniform table a few programs per frame: that first use is a
     // synchronous GPU-process round trip (~1 ms each, ~110 programs) that would otherwise land in one long frame.
     const firstUse = () => {
@@ -782,13 +801,30 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       };
       requestAnimationFrame(step);
     };
-    const done = () => { for (const object of hidden) object.visible = false; quad.dispose(); firstUse(); };
+    const done = () => {
+      const previous = renderer.getRenderTarget();
+      const vine = vegetation.group.getObjectByName('lianas');
+      const culled = vine?.frustumCulled;
+      try {
+        if (vine) vine.frustumCulled = false;
+        renderer.setRenderTarget(post.sceneTarget);
+        renderer.shadowMap.needsUpdate = true;
+        renderer.render(scene, rig.camera);
+      } finally {
+        renderer.setRenderTarget(previous);
+        if (vine && culled !== undefined) vine.frustumCulled = culled;
+        for (const object of hidden) object.visible = false;
+      }
+      refreshAfterPrime = true;
+      firstUse();
+    };
     // Scene materials render into the post chain's multisampled target (linear, no tone mapping), and program
     // parameters follow the current target: compiling against the screen built variants no frame ever used.
     renderer.setRenderTarget(post.sceneTarget);
     const compiling = renderer.compileAsync(scene, rig.camera);
     renderer.setRenderTarget(null);
-    Promise.all([compiling, renderer.compileAsync(postScene, rig.camera), post.prewarm()]).then(done, done);
+    const postReady = Promise.resolve().then(() => post.prewarm());
+    Promise.all([compiling, postReady]).then(done, error => { console.error(error); done(); });
   }
 
   function setLayer(layer: Layer, enabled: boolean) {

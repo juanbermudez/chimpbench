@@ -339,7 +339,6 @@ export function splatFieldFruit(out: FieldFruitScratch, x: number, z: number,
   splatFieldSample(out, { x, z, invSize, weight, r, g, b });
 }
 
-// Passing one reused sample avoids boxing seven floats per fruiting tree in Chrome.
 export function splatFieldSample(out: FieldFruitScratch, sample: FieldFruitSample) {
   const { x, z, invSize, weight, r, g, b } = sample;
   const u = x * invSize + 0.5, v = z * invSize + 0.5;

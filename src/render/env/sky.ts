@@ -55,7 +55,6 @@ const luma = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 /** Skyglow floor for the strategy view at night (linear irradiance multiplier on albedo). */
 const NIGHT_FLOOR_RTS = 0.08;
 const tmpA = new THREE.Color(); const tmpB = new THREE.Color();
-// Passing the computed angle into each ramp boxed a new number per frame in Chrome.
 const ramp = (env: EnvState, stops: [number, number][], out: THREE.Color) => {
   const x = THREE.MathUtils.radToDeg(env.sunAltitude);
   if (x <= stops[0][0]) return out.setHex(stops[0][1]);

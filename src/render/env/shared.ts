@@ -91,7 +91,7 @@ export function readEnvironment(world: World, state: EnvState, dt: number, elaps
 // Uniforms shared by every patched material
 // ---------------------------------------------------------------------------
 
-// A dedicated numeric shape keeps animated scalar uniforms unboxed in V8.
+// Scalar uniform wrapper that avoids creating per-frame objects.
 export class ScalarUniform {
   value = NaN;
   constructor(initial: number) { this.value = initial; }
@@ -101,7 +101,7 @@ export function prefixUploader(attribute: THREE.BufferAttribute) {
   const empty = attribute.updateRanges;
   const range = { start: 0, count: 0 };
   const prefix = [range];
-  // Three clears after upload. Truncating and refilling the same array reallocates its backing store in V8.
+  // Three calls clearUpdateRanges after upload; restoring empty avoids array allocation.
   attribute.clearUpdateRanges = () => { attribute.updateRanges = empty; };
   return (count: number) => {
     range.count = Math.max(1, count) * attribute.itemSize;
