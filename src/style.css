@@ -169,7 +169,9 @@ body.preview .viewport { background: #3a3d38; }
 .tc-achieved { width: 12ch; font-size: 10.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bar-clockctl[data-state="limited"] .tc-achieved { color: var(--warn); }
 .bar-clockctl[data-state="blocked"] .tc-achieved { color: var(--gold-2); animation: pulse .9s infinite; }
-.bar-clockctl[data-state="paused"] .tc-achieved { color: var(--ink-4); }
+.bar-clockctl[data-state="paused"] .tc-achieved { color: var(--ink-2); font-weight: 600; }
+.bar-clockctl[data-state="paused"] .tc-play { background: var(--pressed); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-3); }
+.bar-clockctl[data-state="paused"] .tc-play:hover { background: var(--line-3); }
 /* The mode "Model decides for every adult" (src/drive): a quiet who-decides line beside the clock control. */
 .who-chip { display: grid; line-height: 1.15; height: 36px; align-content: center; padding: 0 9px; border-radius: var(--r); text-align: left; font-variant-numeric: tabular-nums; color: var(--ink-2); transition: background .15s, color .15s; }
 .who-chip:hover { background: var(--hover); color: var(--ink); }
@@ -331,10 +333,15 @@ body.preview .viewport { background: #3a3d38; }
 .cam-menu kbd { justify-self: end; }
 .cm-sep { height: 1px; margin: 3px 6px; background: var(--line); }
 .map-frame { position: relative; aspect-ratio: 1; border-radius: var(--r); overflow: hidden; border: 1px solid var(--line); background: #101012; }
-.map { display: block; width: 100%; height: 100%; cursor: crosshair; }
+.map { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
 .map:focus-visible { outline-offset: -2px; border-radius: var(--r); }   /* inside: the frame clips its overflow */
-/* Zoomed in, a drag pans the map (a plain click still selects or moves the camera). */
-.map-frame[data-zoomed] .map { cursor: grab; touch-action: none; }
+.map-ring { position: absolute; left: 0; top: 0; width: 14px; height: 14px; border-radius: 50%; pointer-events: none;
+  border: 1.5px solid var(--ink); box-shadow: 0 0 0 1px #0008, inset 0 0 0 1px #0008; }
+.map-hover { position: absolute; z-index: 2; top: 6px; left: 50%; transform: translateX(-50%); pointer-events: none;
+  width: max-content; max-width: calc(100% - 16px); padding: 5px 8px; font-size: 11px; font-weight: 500; line-height: 1.35;
+  background: var(--overlay); border: 1px solid var(--line-3); border-radius: var(--r-sm); box-shadow: var(--shadow); }
+.map-hover[data-bottom] { top: auto; bottom: 40px; max-width: calc(100% - 76px); }
+.map-frame:has(.map-ring:not([hidden])) .map { cursor: pointer; }
 .map-frame[data-drag] .map { cursor: grabbing; }
 .map-view { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .map-n { position: absolute; top: 5px; left: 50%; transform: translateX(-50%); font-size: 9.5px; color: var(--ink-3); pointer-events: none; }
@@ -359,17 +366,17 @@ body.preview .viewport { background: #3a3d38; }
 
 /* Tooltip (src/ui/tooltip.ts): one shared chip above the hovered or keyboard-focused control (below it when there is
    no room). Visual only; it never takes the pointer. */
-.tip { position: fixed; z-index: 1000; left: 0; top: 0; display: flex; align-items: center; gap: 8px; max-width: 248px; padding: 5px 8px; border-radius: 7px;
+.tip { position: fixed; z-index: 1000; left: 0; top: 0; display: flex; align-items: center; gap: 8px; max-width: min(248px, calc(100vw - 12px)); padding: 6px 9px; border-radius: var(--r);
   background: var(--overlay); border: 1px solid var(--line-2); box-shadow: var(--shadow); color: var(--ink); font-family: var(--font-ui); font-size: 11.5px; font-weight: 500; line-height: 1.35;
-  text-wrap: pretty; pointer-events: none; opacity: 0; transition: opacity .12s var(--ease); }
+  text-wrap: pretty; overflow-wrap: anywhere; pointer-events: none; opacity: 0; transition: opacity var(--dur-1) var(--ease); }
 .tip.on { opacity: 1; }
 .tip kbd { flex-shrink: 0; }
 
 /* ---------- Time & model dropdown (under the menu bar's clock control) ---------- */
-.tdrop { position: absolute; z-index: 31; top: calc(var(--hud-h) + 6px); left: 200px; width: 512px; padding: 14px 14px 12px; display: grid; gap: 14px; background: var(--overlay); border-color: var(--line-2); box-shadow: var(--shadow-lg); animation: dropIn .18s var(--ease); }
+.tdrop { position: absolute; z-index: 31; top: calc(var(--hud-h) + 6px); left: 200px; width: 512px; padding: 14px 14px 12px; display: grid; gap: 14px; background: var(--overlay); border-color: var(--line-2); box-shadow: var(--shadow-lg); animation: dropIn var(--dur-1) var(--ease); max-height: calc(100dvh - var(--top)); overflow-y: auto; }
 @keyframes dropIn { from { opacity: 0; transform: translateY(-6px); } }
 .td-sec + .td-sec { padding-top: 12px; border-top: 1px solid var(--line); }
-.td-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.td-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .td-readout { display: flex; align-items: baseline; gap: 8px; }
 .td-legend { font-size: 11px; }
 .tb-speeds { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; padding: 3px; border-radius: 10px; background: var(--well); border: 1px solid var(--line); }
@@ -386,7 +393,9 @@ body.preview .viewport { background: #3a3d38; }
 .tb-state[data-state="blocked"] { color: var(--gold-2); } .tb-state[data-state="blocked"]::before { background: var(--gold); animation: pulse .8s infinite; }
 .tb-day { display: block; width: 100%; height: 12px; overflow: visible; }
 .tb-night { fill: rgba(255, 255, 255, .07); } .tb-light { fill: rgba(255, 255, 255, .2); }
-.tb-needle { fill: var(--ink); }
+.tb-needle { fill: var(--ink); stroke: var(--well); stroke-width: 1px; paint-order: stroke; }
+.tdrop[data-state="paused"] .tb-needle { fill: var(--well); stroke: var(--ink); stroke-width: 1.2px; paint-order: normal; }
+.tdrop[data-state="blocked"] .tb-needle { fill: var(--gold-2); }
 .tick { fill: var(--ink-4); } .tick.major { fill: var(--k); }
 .tb-hours { display: flex; justify-content: space-between; margin-top: 3px; font-size: 9.5px; color: var(--ink-4); }
 .td-mstate { display: flex; align-items: center; gap: 8px; font-size: 13px; } .td-mstate b { font-weight: 600; }
@@ -497,6 +506,10 @@ body.preview .viewport { background: #3a3d38; }
 .toast.sev-3 { border-color: color-mix(in srgb, var(--k) 45%, transparent); }
 .toast.out { opacity: 0; transform: translateY(-6px); transition: opacity .35s, transform .35s; }
 .toast-go { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: var(--ink-3); } .toast-go:hover { background: var(--hover); color: var(--ink); }
+.toast-dismiss { display: grid; place-items: center; width: 30px; height: 30px; border-radius: var(--r);
+  font: 500 20px/1 var(--font-ui); color: var(--ink-2); transition: background-color var(--dur-1), color var(--dur-1); }
+.toast-dismiss:hover { background: var(--hover); color: var(--ink); }
+.toast.out { pointer-events: none; }
 @keyframes toastIn { from { opacity: 0; transform: translateY(-8px); } }
 
 /* ---------- Bottom chimp panel ----------
@@ -505,7 +518,7 @@ body.preview .viewport { background: #3a3d38; }
 .chimp-panel { position: absolute; z-index: 5; left: calc(var(--left-w) + var(--gap) * 2); right: calc(var(--rs-space) + var(--gap)); bottom: var(--gap); height: var(--ch-h);
   display: grid; grid-template-columns: var(--ch-id-w) minmax(0, 1fr); overflow: hidden; --ch-id-w: 190px; }
 /* Identity column: the snapshot, then who this is and what it is doing. */
-.ch-id { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px 12px 12px 16px; border-right: 1px solid var(--line); overflow: hidden; }
+.ch-id { display: flex; flex-direction: column; gap: 9px; background: var(--raised); min-width: 0; padding: 14px 12px 12px 16px; border-right: 1px solid var(--line); overflow: hidden; }
 .ch-shot { position: relative; flex: 0 0 auto; display: grid; place-items: center; width: 84px; height: 84px; border-radius: 10px; overflow: hidden;
   background: color-mix(in srgb, var(--c, #8f8f95) 9%, var(--well)); box-shadow: inset 0 0 0 1px var(--line-2); transition: box-shadow var(--dur-1); }
 .ch-shot:hover { box-shadow: inset 0 0 0 1px var(--line-3); }
@@ -521,7 +534,7 @@ body.preview .viewport { background: #3a3d38; }
 .ch-name { display: flex; align-items: center; gap: 7px; min-width: 0; font-family: var(--font-display); font-size: 22px; font-weight: 500; line-height: 1.12; letter-spacing: -.01em; font-variation-settings: 'opsz' 144; }
 .ch-name > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-name .dagger { color: var(--ink-4); font-size: 17px; }
-.ch-comm { display: flex; align-items: center; gap: 8px; margin: 2px 0 1px; font-size: 11.5px; }
+.ch-comm { display: flex; align-items: center; gap: 6px; margin: 1px 0 2px; font-size: 11.5px; }
 .ch-meta, .ch-rank { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ch-rank { color: var(--ink-3); } .ch-meta .mono { margin-left: 8px; font-size: 10.5px; color: var(--ink-4); }
 /* What it is doing, then why: the simulation's own reason sentence for the act (stage W4). */
@@ -539,7 +552,7 @@ body.preview .viewport { background: #3a3d38; }
 .alpha-badge { display: inline-grid; place-items: center; flex: none; padding: 2px 4px; border-radius: 4px; background: var(--gold); color: #17140e;
   font: 600 10px/1 var(--font-ui); font-style: normal; letter-spacing: 0; vertical-align: 1px; }
 .ch-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.ch-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 6px; border-bottom: 1px solid var(--line); }
+.ch-bar { background: var(--raised); flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 6px; border-bottom: 1px solid var(--line); }
 .ch-actions { flex: 0 0 auto; display: flex; gap: 3px; margin-left: auto; }
 .tabs { display: flex; padding: 0 10px; border-bottom: 1px solid var(--line); gap: 2px; }
 .tabs button { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 10px 4px 11px; font-size: 12px; color: var(--ink-3); white-space: nowrap; transition: color var(--dur-1); }
@@ -553,6 +566,21 @@ body.preview .viewport { background: #3a3d38; }
 .ch-tabs button[aria-selected="true"]::after { left: 10px; right: 10px; }
 .ch-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 14px 16px 16px; outline: none; container: chimp / inline-size; }
 .ch-body h3.eyebrow { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+/* A short press response independent of panel and camera motion. */
+:is(.rs-tabs, .ch-tabs, .tb-speeds, .map-zoom, .map-layers, .ch-actions) button,
+.hud-btn, .ch-shot, .toast-dismiss {
+  transition: color var(--dur-1), background-color var(--dur-1), box-shadow var(--dur-1), scale var(--dur-1) var(--ease);
+}
+:is(.rs-tabs, .ch-tabs) button:hover { background: var(--raised); }
+:is(.rs-tabs, .ch-tabs) button[aria-selected="true"] { background: var(--hover); }
+:is(.rs-tabs, .ch-tabs, .tb-speeds, .map-zoom, .map-layers, .ch-actions) button:not([aria-disabled="true"]):active,
+.hud-btn:active, .ch-shot:active, .toast-dismiss:active { scale: .97; box-shadow: inset 0 0 0 1px var(--line-3); }
+.glass:is(.chimp-panel, .rside, .p-map, .tdrop) {
+  background-image: linear-gradient(var(--raised), transparent 48px);
+  box-shadow: inset 0 1px var(--line), var(--shadow);
+}
+.glass.tdrop { box-shadow: inset 0 1px var(--line), var(--shadow-lg); }
+
 /* Collapsed (I): one strip. The snapshot shrinks, the identity runs on one line, the tabs and body go. */
 .app.chimp-closed .chimp-panel { grid-template-columns: minmax(0, 1fr) auto; }
 .app.chimp-closed .ch-id { flex-direction: row; align-items: center; gap: 12px; padding: 0 8px 0 10px; border-right: 0; }

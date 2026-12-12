@@ -1,6 +1,7 @@
 import type { Ctx } from './app';
 import type { Chimp, Troop, World } from '../types';
-import { esc, troopShort } from './format';
+import { actionVerb, esc, troopShort } from './format';
+import { FRUIT_CELL_M, MARK_STRIDE } from '../render/env/fruit';
 import { icon } from './icons';
 import { createMapFruit, drawMapFruit, syncMapFruit, type MapFruit } from './map-fruit';
 import { MAP_ZOOM_MAX, gridStep, clampView, fromMap, layerOffset, toMap, wheelFactor, zoomAbout, type MapView } from './map-view';
@@ -12,10 +13,10 @@ import { ACT_PATROLLING, ACT_TRAVELLING, GOAL_CALL, GOAL_NONE, TRAIL_SAMPLES, cr
 // (territories, parties, individuals, stimuli, selection, night tint) redrawn
 // on the UI tick, and the camera's ground footprint on its own overlay canvas,
 // redrawn only when the scene reports that it moved. Click selects the nearest
-// individual within 7 m, else pans the camera there (which also stops the close
+// individual within 7 m (at least 5 screen pixels), else pans the camera there (which also stops the close
 // view following an animal; F or a double-click on a chimp brings it back).
 //
-// Zoom (this session only): the wheel or a trackpad pinch zooms about the cursor (1–8×), a drag pans the zoomed
+// Zoom (this session only): the wheel or a trackpad pinch zooms about the cursor (1–8×), a drag steers the camera, Shift-drag pans the zoomed
 // map, and the corner buttons and + − 0 on the focused map step about the camera focus. One view transform
 // (map-view.ts) places every mark and inverts the click; marker sizes stay in screen pixels. The habitat layer is
 // drawn for the current view only once it settles: during a drag, a wheel burst or a button's glide the cached
@@ -59,13 +60,53 @@ function troopOf(w: World, id: number): Troop | undefined { const ts = w.troops;
 function chimpOf(w: World, id: number): Chimp | undefined { const cs = w.chimps; for (let i = 0; i < cs.length; i++) if (cs[i].id === id) return cs[i]; return undefined; }
 function isAlpha(w: World, id: number): boolean { const ts = w.troops; for (let i = 0; i < ts.length; i++) if (ts[i].alphaId === id) return true; return false; }
 
+/** Hit radii stay in CSS pixels at both map scales. Only consider marks the active layers draw. */
+export function mapHover(w: World, x: number, z: number, metresPerPixel: number, food?: MapFruit) {
+  let nearest: Chimp | undefined, best = (5 * metresPerPixel) ** 2;
+  for (const c of w.chimps) {
+    if (!c.alive) continue;
+    const d = (x - c.position[0]) ** 2 + (z - c.position[2]) ** 2;
+    if (d < best) { nearest = c; best = d; }
+  }
+  if (nearest) return { x: nearest.position[0], z: nearest.position[2], label: nearest.name,
+    detail: troopShort(troopOf(w, nearest.troopId)) + ' · ' + actionVerb(nearest.action) };
+  let party: World['parties'][number] | undefined;
+  best = (9 * metresPerPixel) ** 2;
+  for (const p of w.parties) {
+    if (p.members.length < 2) continue;
+    const d = (x - p.center[0]) ** 2 + (z - p.center[2]) ** 2;
+    if (d < best) { party = p; best = d; }
+  }
+  if (party) return { x: party.center[0], z: party.center[2], label: troopShort(troopOf(w, party.troopId)) + ' party',
+    detail: party.members.length + ' chimps · ' + party.kind };
+  if (food && food.mode !== 'off') {
+    const cells = food.mode === 'cells', marks = food.marks;
+    const data = cells ? marks.cells : marks.trees, end = (cells ? marks.nCells : marks.nTrees) * MARK_STRIDE;
+    let hit = -1;
+    best = (4 * metresPerPixel) ** 2;
+    for (let i = 0; i < end; i += MARK_STRIDE) {
+      const d = (x - data[i]) ** 2 + (z - data[i + 1]) ** 2;
+      if (d < best) { hit = i; best = d; }
+    }
+    if (hit >= 0) return { x: data[hit], z: data[hit + 1], label: 'Fruit patch',
+      detail: cells ? FRUIT_CELL_M + ' m cell' : w.trees[data[hit + 5]].species };
+  }
+  let troop: Troop | undefined;
+  best = Infinity;
+  for (const t of w.troops) {
+    const d = (x - t.center[0]) ** 2 + (z - t.center[2]) ** 2;
+    if (d < best && d <= t.radius ** 2) { troop = t; best = d; }
+  }
+  if (troop) return { x, z, label: troopShort(troop) + ' community', detail: 'Home range', troop: troop.id };
+}
+
 export function createMinimap(root: HTMLElement, ctx: Ctx) {
   // The card's control row (camera menu, layer toggles) is built by app.ts below this host (see .p-map). The community
   // key sits inside the map, bottom left; hovering it ghosts it so the map underneath shows (style.css .map-legend).
   // Its entries carry no tooltip: a tip popping up there would cover the map the hover is meant to reveal.
-  root.innerHTML = `<div class="map-frame"><canvas class="map" tabindex="0" role="img" aria-label="Community range map. With Food on, filled diamonds show fruiting trees or 250 m cells at field scale. Hollow diamonds show trees the selected chimp remembers. The outlined area is where the camera looks. Click to select the nearest chimp or move the camera there. Scroll, or press + and −, to zoom; 0 shows the whole map; drag to pan when zoomed."></canvas><canvas class="map-view" aria-hidden="true"></canvas><span class="map-n mono" aria-hidden="true">N</span>
+  root.innerHTML = `<div class="map-frame"><canvas class="map" tabindex="0" role="img" aria-label="Community range map. With Food on, filled diamonds show fruiting trees or 250 m cells at field scale. Hollow diamonds show trees the selected chimp remembers. The outlined area is where the camera looks. Click to select the nearest chimp or move the camera there. Scroll, or press + and −, to zoom; 0 shows the whole map; drag to steer the camera. Shift-drag pans the zoomed map."></canvas><canvas class="map-view" aria-hidden="true"></canvas><span class="map-n mono" aria-hidden="true">N</span>
     <div class="map-zoom" role="group" aria-label="Map zoom"><button data-zoom="fit" aria-label="Show the whole map (0)" data-tip="Show the whole map" data-key="0" hidden>${icon('fit')}</button><button data-zoom="in" aria-label="Zoom in (+)" data-tip="Zoom in" data-key="+">${icon('plus')}</button><button data-zoom="out" aria-label="Zoom out (−)" data-tip="Zoom out" data-key="−" aria-disabled="true">${icon('minus')}</button></div>
-    <div class="map-legend" role="group" aria-label="Communities: press one to highlight it"></div><div class="map-rec-key" hidden></div><div class="map-rec-card" role="tooltip" hidden></div></div>`;
+    <div class="map-legend" role="group" aria-label="Communities: press one to highlight it"></div><i class="map-ring" aria-hidden="true" hidden></i><div class="map-hover" role="tooltip" hidden></div><div class="map-rec-key" hidden></div><div class="map-rec-card" role="tooltip" hidden></div></div>`;
   const frameEl = root.querySelector<HTMLElement>('.map-frame')!;
   const canvas = root.querySelector<HTMLCanvasElement>('canvas.map')!;
   const g = canvas.getContext('2d')!;
@@ -74,6 +115,8 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   const legend = root.querySelector<HTMLElement>('.map-legend')!;
   // Stage V1: the Records overlay (records-card.ts), set while the layer bar's Records toggle is on; its key and hover card.
   const recKey = root.querySelector<HTMLElement>('.map-rec-key')!, recCard = root.querySelector<HTMLElement>('.map-rec-card')!;
+  const ring = root.querySelector<HTMLElement>('.map-ring')!, tip = root.querySelector<HTMLElement>('.map-hover')!;
+  let hoverTroop: number | undefined, hoverU = -1, hoverV = -1;
   let overlay: RecordsOverlay | null = null;
   const zoomBox = root.querySelector<HTMLElement>('.map-zoom')!;
   const zb = (k: string) => zoomBox.querySelector<HTMLElement>(`[data-zoom="${k}"]`)!;
@@ -282,7 +325,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     if (view.zoom === 1) g.drawImage(base, 0, 0);
     else if (nearFits()) g.drawImage(near, 0, 0);
     else { blit(w, base, WHOLE); if (nearView.zoom) blit(w, near, nearView); }
-    const k = W / 300, hi = ctx.state.highlightTroopId, hv = ctx.state.hoverTroopId, zoom = view.zoom;
+    const k = W / 300, hi = ctx.state.highlightTroopId, hv = hoverTroop ?? ctx.state.hoverTroopId, zoom = view.zoom;
     const troops = w.troops, chimps = w.chimps;
     xf.k = k; xf.zoom = zoom;
     // With Records on, the true range outlines take the circles' place (two range shapes never show at once).
@@ -336,13 +379,14 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   }
 
   // --- Zoom and pan.
-  const drag = { id: -1, x: 0, y: 0, vx: 0, vz: 0, on: false };
+  const drag = { id: -1, x: 0, y: 0, vx: 0, vz: 0, left: 0, top: 0, map: false, on: false };
   const anim = { on: false, t0: 0, z0: 1, z1: 1, u: 0.5, v: 0.5, ax: 0, az: 0 };
   let suppressClick = false, wheelUntil = 0, ctlKey = -1;
   const reduceMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
   /** Adopts a clamped view; the next frame redraws the map and the footprint. */
   function apply(n: MapView) {
     if (n.zoom === view.zoom && n.x === view.x && n.z === view.z) return;
+    clearHover();
     view.zoom = n.zoom; view.x = n.x; view.z = n.z; viewVer++;
     // Controls follow only state changes (zoomed, at the limit), not every step of a glide.
     const key = (view.zoom > 1 ? 1 : 0) | (view.zoom >= MAP_ZOOM_MAX ? 2 : 0);
@@ -386,26 +430,61 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     if (drag.on) { suppressClick = true; frameEl.toggleAttribute('data-drag', false); }
     drag.id = -1; drag.on = false;
   }
+  function setHoverTroop(id: number | undefined) {
+    if (hoverTroop !== id) { hoverTroop = id; drawnVer = -1; }
+  }
+  function clearHover() {
+    hoverU = -1;
+    setHoverTroop(undefined);
+    if (!tip.hidden) tip.hidden = ring.hidden = true;
+    if (!recCard.hidden) recCard.hidden = true;
+  }
   canvas.addEventListener('pointerdown', e => {
-    suppressClick = false;
-    if (e.button !== 0 || view.zoom === 1) return;   // at 1× there is nothing to pan: a press is a click, as before
+    if (e.button !== 0 || drag.id >= 0) return;
+    const r = canvas.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    clearHover(); suppressClick = false;
+    drag.left = r.left; drag.top = r.top; drag.map = e.shiftKey && view.zoom > 1;
     drag.id = e.pointerId; drag.x = e.clientX; drag.y = e.clientY; drag.vx = view.x; drag.vz = view.z; drag.on = false;
+    canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', e => {
     if (e.pointerId !== drag.id) return;
-    if (!(e.buttons & 1)) { endDrag(e); return; }   // released where we never heard it (outside the window)
+    if (!(e.buttons & 1)) { endDrag(e); return; }
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
     if (!drag.on) {
       if (dx * dx + dy * dy <= DRAG_PX * DRAG_PX) return;
-      drag.on = true; anim.on = false; canvas.setPointerCapture(e.pointerId); frameEl.toggleAttribute('data-drag', true);
+      drag.on = true; anim.on = false; frameEl.toggleAttribute('data-drag', true);
     }
+    if (!cssW || !cssH) return;
     const w = ctx.world();
-    apply(clampView(w.size, view.zoom, drag.vx - dx / cssW * w.size / view.zoom, drag.vz - dy / cssH * w.size / view.zoom, next));
+    if (drag.map) {
+      apply(clampView(w.size, view.zoom, drag.vx - dx / cssW * w.size / view.zoom, drag.vz - dy / cssH * w.size / view.zoom, next));
+    } else {
+      const u = Math.min(1, Math.max(0, (e.clientX - drag.left) / cssW));
+      const q = Math.min(1, Math.max(0, (e.clientY - drag.top) / cssH));
+      ctx.deps.getScene()?.panTo(fromMap(u, view.x, view.zoom, w.size), fromMap(q, view.z, view.zoom, w.size));
+    }
   });
+  function showHover(w: World, u: number, q: number) {
+    const hit = mapHover(w, fromMap(u, view.x, view.zoom, w.size), fromMap(q, view.z, view.zoom, w.size), w.size / (view.zoom * cssW), fruit);
+    if (!hit) { setHoverTroop(undefined); if (!tip.hidden) tip.hidden = ring.hidden = true; return; }
+    setHoverTroop(hit.troop);
+    const label = hit.label + ' · ' + hit.detail;
+    if (tip.textContent !== label) tip.textContent = label;
+    tip.toggleAttribute('data-bottom', q < 0.5);
+    ring.style.transform = `translate3d(${mx(w, hit.x) * cssW / W}px,${mz(w, hit.z) * cssH / H}px,0) translate(-50%,-50%)`;
+    if (tip.hidden) tip.hidden = ring.hidden = false;
+  }
   // Records hover card: the nearest death place within 8 px, else the community range under the pointer.
   let hoverAt = 0;
   canvas.addEventListener('pointermove', e => {
-    if (!overlay || drag.on) return;
+    if (drag.id >= 0 || e.pointerType === 'touch' || anim.on || !cssW || !cssH || !W) return;
+    if (!overlay) {
+      hoverU = e.offsetX / cssW; hoverV = e.offsetY / cssH;
+      showHover(ctx.world(), hoverU, hoverV);
+      return;
+    }
     const t = performance.now(); if (t - hoverAt < 50) return; hoverAt = t;
     const w = ctx.world(), r = canvas.getBoundingClientRect();
     const u = (e.clientX - r.left) / r.width, q = (e.clientY - r.top) / r.height;
@@ -415,7 +494,8 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     const fx = u * r.width, fy = q * r.height, cw = recCard.offsetWidth, ch = recCard.offsetHeight;
     recCard.style.transform = `translate(${Math.round(Math.min(r.width - cw - 4, Math.max(4, fx + 12)))}px, ${Math.round(fy > ch + 16 ? fy - ch - 10 : fy + 14)}px)`;
   });
-  canvas.addEventListener('pointerleave', () => { recCard.hidden = true; });
+  canvas.addEventListener('pointerleave', clearHover);
+  canvas.addEventListener('lostpointercapture', endDrag);
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', endDrag);
 
@@ -423,8 +503,8 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     if (suppressClick) { suppressClick = false; return; }   // the end of a pan, not a click
     const w = ctx.world(), r = canvas.getBoundingClientRect();
     const x = fromMap((e.clientX - r.left) / r.width, view.x, view.zoom, w.size), z = fromMap((e.clientY - r.top) / r.height, view.z, view.zoom, w.size);
-    // Picking an experiment target is forgiving (30 m); an ordinary click selects within 7 m, else pans.
-    let best = -1, bd = ctx.state.picking ? 900 : 49;
+    // Picking an experiment target is forgiving (30 m); give the field map a screen-space minimum matching dot hover.
+    let best = -1, bd = ctx.state.picking ? 900 : Math.max(49, (5 * w.size / (view.zoom * r.width)) ** 2);
     for (const c of w.chimps) { if (!c.alive) continue; const d = (c.position[0] - x) ** 2 + (c.position[2] - z) ** 2; if (d < bd) { bd = d; best = c.id; } }
     if (best >= 0) ctx.select(best, { focus: true }); else ctx.deps.getScene()?.panTo(x, z);
   });
@@ -469,6 +549,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
       size();
       prepare(w);
       syncFood(w, true);
+      if (hoverU >= 0) showHover(w, hoverU, hoverV);
       if (w.size > 1000) updatePartyMap(pm, w, clockS());
       draw(w);
       const hi = ctx.state.highlightTroopId;
@@ -480,7 +561,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     },
     /** Stage V1: the Records overlay on (an overlay from records-card.ts) or off (null); redraws at once. */
     setOverlay(o: RecordsOverlay | null, key = '') {
-      overlay = o; recKey.hidden = !o; recCard.hidden = true;
+      clearHover(); overlay = o; recKey.hidden = !o;
       if (o && recKey.innerHTML !== key) recKey.innerHTML = key;
       drawnVer = -1;
       const w = ctx.world(); if (cssW >= 1 && cssH >= 1) { size(); prepare(w); syncFood(w, false); draw(w); }
