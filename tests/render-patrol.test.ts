@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Chimp, Party } from '../src/types';
+import type { Chimp, Party, World } from '../src/types';
 import {
   Listen, PatrolCode, PatrolRole, backSide, createFileCue, createPatrolLook, fileCue, listenVariant, patrolClip, patrolLook, patrolTension, phaseCode,
   phasedParties, scanHold, stepLeg, type LegState, type PatrolClip,
 } from '../src/render/creatures/patrol';
+import { createCues, resolveSnake } from '../src/render/creatures/social';
+import type { Anim } from '../src/render/creatures';
 
 const clip = (): PatrolClip => ({ clip: '', role: 0, gait: null });
 
@@ -157,4 +159,24 @@ test('drawn leg: changes between legs wait for the drawn (lagged) time; joining 
   const a: LegState = { pCode: 1, pPub: 1, pPubAt: 0, pSince: 0 }, b: LegState = { ...a };
   stepLeg(a, 3, 5, 4.9, 1); stepLeg(b, 3, 5, 4.9, 1);
   assert.deepEqual(a, b);
+});
+
+test('alarm gaze needs one live snake consistent with the drawn heading and range', () => {
+  const a = { chimp: Object.freeze({ heading: 0 }), track: { x: 0, z: 0 }, cues: createCues() } as Anim;
+  const snake = Object.freeze({ id: 7, kind: 'snake-model', start: 1, end: 3, position: [0, 0, 4] });
+  const world = { time: 2, stimuli: [snake] } as World;
+  function find(drawn: number, range = 15) {
+    resolveSnake(a, world, drawn, range, () => 1.5);
+    return a.cues.snake;
+  }
+  assert.equal(find(0.9), -1);
+  assert.equal(find(2, 3), -1);
+  assert.equal(find(2), 7);
+  assert.deepEqual([...a.cues.point], [0, 1.7, 4]);
+  world.stimuli.push({ ...snake, id: 8, position: [0.1, 0, 4] });
+  assert.equal(find(2), -1);
+  world.time = 3;
+  assert.equal(find(3), -1);
+  world.stimuli.length = 0;
+  assert.equal(find(3), -1);
 });

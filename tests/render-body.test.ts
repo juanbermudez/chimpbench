@@ -226,9 +226,9 @@ test('material: the eye is gated on the eyeball sphere, not on the per-vertex ma
     assert.ok(fs.includes(`float cEyeA = ${f5(EYE.r + EYE_RIM[0])} + ${f5(EYE_FRONT[0])}`), `${name}: eye gate radius from EYE and its rim`);
     assert.ok(fs.includes('float r = length(e) / (1.0 + vP5.y);'), `${name}: the young animal's iris term`);
     // One marker per patched chunk: a renamed chunk in three would drop its patch without an error.
-    for (const marker of ['float cHash(vec3 p)', 'void RE_Direct_Hair(', 'float cHairMask = min(1.2,', 'roughnessFactor = mix(roughnessFactor, 0.07, cEye);', 'float dhx = dFdx(hgt)', 'float cSpecK =', 'outgoingLight *= uExposure;'])
+    for (const marker of ['float cHash(vec3 p)', 'void RE_Direct_Hair(', 'float cHairMask = min(1.2,', 'roughnessFactor = mix(roughnessFactor, 0.07, cEye);', 'float dhx = dot(dFdx(rawHeight), weight)', 'float threshold = cBayer(', 'float cSpecK =', 'outgoingLight *= uExposure;'])
       assert.ok(fs.includes(marker), `${name}: fragment patch missing: ${marker}`);
-    for (const marker of ['mat4 cBone(int slot, float idx)', 'vHairT = normalize(', 'vec3 transformed = (cSkin * vec4(cPos, 1.0)).xyz;']) assert.ok(vs.includes(marker), `${name}: vertex patch missing: ${marker}`);
+    for (const marker of ['mat4 cBone(int slot, float idx)', 'vHairT = mat3(viewMatrix)', 'vec3 transformed = (cSkin * vec4(cPos, 1.0)).xyz;']) assert.ok(vs.includes(marker), `${name}: vertex patch missing: ${marker}`);
   }
   const raise = ['max(cP2.y, 0.0) * aRegA.w * 0.05', 'max(-cP2.y, 0.0) * aRegB.x * 0.016']; // swelling, tuft (material.ts SKIN_VERTEX)
   const xray = createSilhouetteMaterial(mats.texture, false, { uOpacity: { value: 1 }, uViewport: { value: new THREE.Vector2() }, uBias: { value: 0 }, uLine: { value: new THREE.Color() }, uFillK: { value: 1 } });

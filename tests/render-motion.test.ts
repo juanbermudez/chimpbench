@@ -3,6 +3,8 @@ import test from 'node:test';
 import { JUMP2, TICK_HOURS, advancePlayback, createPlayback, createTrack, maxTickStep, pushSample, relocationJump2 } from '../src/render/creatures/playback';
 import { resolveParams } from '../src/sim/params';
 import { pchipTangent, sampleSmooth } from '../src/render/creatures/motion';
+import { constrainRider, riderEnvelope } from '../src/render/creatures/secondary';
+import { Line3, Vector3 } from 'three';
 
 test('the smooth path passes through every sim sample', () => {
   const tr = createTrack();
@@ -88,4 +90,24 @@ test('relocation threshold from the world: a field patrol walking home stays smo
   pushSample(tr, 5 * TICK_HOURS, 4 * step + 200, 0, 0);
   sampleSmooth(tr, 4.5 * TICK_HOURS, jump2);
   assert.equal(tr.jumped, true); assert.equal(tr.x, 4 * step + 200);
+});
+
+test('posed rider clears both maternal capsules within 6 cm of its independent reference', () => {
+  for (const sign of [-1, 1]) for (const bend of [0, 0.3, -0.9, 1]) {
+    const e = riderEnvelope();
+    e.side.set([0, 0, sign]); e.lateral.set([1, 0, 0]); e.radii.set([0.22, 0.25]);
+    const springs = [{ v: 0 }, { v: 0 }, { v: -sign }];
+    for (let i = 0; i < 120; i++) {
+      e.axis.set([0, 0, 0, 0, bend === 1 ? 0 : 0.2, 0, 0.1, 0.4, bend]);
+      e.point.set([0, 0.2, -sign * 0.1 * Math.sin(i)]);
+      e.reference.set([i / 300, 0.2, sign * 0.1]);
+      constrainRider(e, springs);
+      for (const p of [e.point, e.reference]) for (let j = 0; j < 2; j++) {
+        const line = new Line3(new Vector3().fromArray(e.axis, j * 3), new Vector3().fromArray(e.axis, j * 3 + 3));
+        const v = new Vector3().fromArray(p);
+        assert.ok(line.closestPointToPoint(v, true, new Vector3()).distanceTo(v) >= e.radii[j] - 1e-8);
+      }
+      assert.ok(new Vector3().fromArray(e.point).distanceTo(new Vector3().fromArray(e.reference)) <= 0.060);
+    }
+  }
 });

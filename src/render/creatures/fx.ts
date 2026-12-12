@@ -13,7 +13,7 @@
 import * as THREE from 'three';
 import type { Call, CallKind, Interaction, World } from '../../types';
 import type { Anim, CreatureContext, CreatureFrame } from '../creatures';
-import { clamp } from './util';
+import { clamp, hash01 } from './util';
 import { FRESH_CALL_H, arrivalDelay, drawsReach } from '../callreach';
 import { HEARD_MAX_RATE, createHeard, noteHeard } from './heard';
 
@@ -24,8 +24,10 @@ const LINK_SEG = 12;
 const TRAIL_LEN = 14;
 const MAX_TRAILS = 40;
 
-interface RingSpec { x: number; y: number; z: number; r0: number; r1: number; life: number; thick: number; alpha: number; color: THREE.Color; jag: number; fill: number; follow: number; }
-interface Ring extends RingSpec { start: number; }
+interface Ring {
+  x: number; y: number; z: number; r0: number; r1: number; life: number; thick: number; alpha: number;
+  color: THREE.Color; jag: number; fill: number; start: number;
+}
 interface Particle { x: number; y: number; z: number; vx: number; vy: number; vz: number; life: number; age: number; size: number; grow: number; r: number; g: number; b: number; a: number; drag: number; grav: number; flutter: number; }
 
 const C = (hex: string) => new THREE.Color(hex);
@@ -69,15 +71,19 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
   const ringMesh = new THREE.Mesh(ringGeo, ringMat);
   ringMesh.frustumCulled = false; ringMesh.renderOrder = 12;
   group.add(ringMesh);
-  const rings: Ring[] = [];
-  const scheduled: { at: number; spec: RingSpec }[] = [];
-  function ring(spec: RingSpec, now: number, delay = 0) {
-    if (delay > 0) { if (scheduled.length < 400) scheduled.push({ at: now + delay, spec }); return; }
-    if (rings.length >= MAX_RINGS) rings.shift();
-    rings.push({ ...spec, start: now });
+  function blankRing(): Ring {
+    return { x: 0, y: 0, z: 0, r0: 0, r1: 0, life: 0, thick: 0, alpha: 0, color: COL.gold, jag: 0, fill: 0, start: 0 };
+  }
+  const rings = Array.from({ length: MAX_RINGS }, blankRing), scheduled = Array.from({ length: 400 }, blankRing);
+  let ringCount = 0, scheduledCount = 0;
+  function ring(x: number, y: number, z: number, r0: number, r1: number, life: number, thick: number, alpha: number,
+    color: THREE.Color, jag: number, fill: number, now: number, delay = 0) {
+    if (delay > 0 ? scheduledCount === scheduled.length : ringCount === MAX_RINGS) return;
+    const r = delay > 0 ? scheduled[scheduledCount++] : rings[ringCount++];
+    r.x = x; r.y = y; r.z = z; r.r0 = r0; r.r1 = r1; r.life = life; r.thick = thick;
+    r.alpha = alpha; r.color = color; r.jag = jag; r.fill = fill; r.start = now + delay;
   }
 
-  // ---- Particles --------------------------------------------------------------
   const pGeo = own(new THREE.BufferGeometry());
   const pPos = new Float32Array(MAX_PARTICLES * 3), pCol = new Float32Array(MAX_PARTICLES * 4), pSize = new Float32Array(MAX_PARTICLES);
   pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3).setUsage(THREE.DynamicDrawUsage));
@@ -95,40 +101,40 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
   const points = new THREE.Points(pGeo, pMat);
   points.frustumCulled = false; points.renderOrder = 13;
   group.add(points);
-  const particles: Particle[] = [];
-  const pool: Particle[] = [];
-  function particle(p: Partial<Particle> & { x: number; y: number; z: number }) {
-    if (particles.length >= MAX_PARTICLES) return;
-    const q = pool.pop() ?? ({} as Particle);
-    q.x = p.x; q.y = p.y; q.z = p.z; q.vx = p.vx ?? 0; q.vy = p.vy ?? 0; q.vz = p.vz ?? 0;
-    q.life = p.life ?? 1; q.age = 0; q.size = p.size ?? 0.2; q.grow = p.grow ?? 0; q.r = p.r ?? 1; q.g = p.g ?? 1; q.b = p.b ?? 1; q.a = p.a ?? 1;
-    q.drag = p.drag ?? 1; q.grav = p.grav ?? 0; q.flutter = p.flutter ?? 0;
-    particles.push(q);
+  let particleCount = 0, seed = ctx.world.seed;
+  const particles: Particle[] = Array.from({ length: MAX_PARTICLES }, () => ({
+    x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, life: 0, age: 0, size: 0, grow: 0, r: 0, g: 0, b: 0, a: 0, drag: 0, grav: 0, flutter: 0
+  }));
+  function particle(x: number, y: number, z: number, vx: number, vy: number, vz: number, life: number, size: number, grow: number,
+    r: number, g: number, b: number, a: number, drag = 1, grav = 0, flutter = 0) {
+    if (particleCount === MAX_PARTICLES) return;
+    const p = particles[particleCount++];
+    p.x = x; p.y = y; p.z = z; p.vx = vx; p.vy = vy; p.vz = vz; p.life = life; p.age = 0;
+    p.size = size; p.grow = grow; p.r = r; p.g = g; p.b = b; p.a = a; p.drag = drag; p.grav = grav; p.flutter = flutter;
   }
-  const rnd = Math.random;
+  function rnd() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
   function dust(x: number, y: number, z: number, n: number, s: number, strength = 1) {
     for (let i = 0; i < n; i++) {
       const a = rnd() * Math.PI * 2, sp = (0.4 + rnd() * 1.2) * strength;
       const shade = 0.55 + rnd() * 0.2;
-      particle({ x: x + Math.sin(a) * 0.25 * s, y: y + 0.04, z: z + Math.cos(a) * 0.25 * s, vx: Math.sin(a) * sp, vy: 0.15 + rnd() * 0.35, vz: Math.cos(a) * sp,
-        life: 0.7 + rnd() * 0.6, size: 0.1 * s, grow: 0.32 * s, r: 0.62 * shade + 0.1, g: 0.52 * shade + 0.08, b: 0.38 * shade, a: 0.26, drag: 2.6, grav: 0.1 });
+      particle(x + Math.sin(a) * 0.25 * s, y + 0.04, z + Math.cos(a) * 0.25 * s, Math.sin(a) * sp, 0.15 + rnd() * 0.35, Math.cos(a) * sp, 0.7 + rnd() * 0.6, 0.1 * s, 0.32 * s, 0.62 * shade + 0.1, 0.52 * shade + 0.08, 0.38 * shade, 0.26, 2.6, 0.1, 0);
     }
   }
   function leaves(x: number, y: number, z: number, n: number, s: number) {
     for (let i = 0; i < n; i++) {
       const a = rnd() * Math.PI * 2, sp = 0.5 + rnd() * 1.5;
       const g = 0.35 + rnd() * 0.25;
-      particle({ x, y, z, vx: Math.sin(a) * sp, vy: 0.6 + rnd() * 1.4, vz: Math.cos(a) * sp, life: 1.6 + rnd(), size: 0.06 * s, r: 0.18 + rnd() * 0.25, g, b: 0.1, a: 0.9, drag: 1.4, grav: 2.2, flutter: 3 });
+      particle(x, y, z, Math.sin(a) * sp, 0.6 + rnd() * 1.4, Math.cos(a) * sp, 1.6 + rnd(), 0.06 * s, 0, 0.18 + rnd() * 0.25, g, 0.1, 0.9, 1.4, 2.2, 3);
     }
   }
   function flash(x: number, y: number, z: number, s: number, color = COL.hootPeak) {
-    particle({ x, y, z, life: 0.14, size: 0.3 * s, grow: 0.8 * s, r: color.r, g: color.g, b: color.b, a: 0.7 });
-    for (let i = 0; i < 4; i++) { const a = rnd() * Math.PI * 2; particle({ x, y, z, vx: Math.sin(a) * 2.2, vy: 0.8 + rnd(), vz: Math.cos(a) * 2.2, life: 0.25, size: 0.07 * s, r: 1, g: 0.92, b: 0.7, a: 0.9, drag: 4, grav: 3 }); }
+    particle(x, y, z, 0, 0, 0, 0.14, 0.3 * s, 0.8 * s, color.r, color.g, color.b, 0.7, 1, 0, 0);
+    for (let i = 0; i < 4; i++) { const a = rnd() * Math.PI * 2; particle(x, y, z, Math.sin(a) * 2.2, 0.8 + rnd(), Math.cos(a) * 2.2, 0.25, 0.07 * s, 0, 1, 0.92, 0.7, 0.9, 4, 3, 0); }
   }
   function goldBurst(x: number, y: number, z: number, s: number) {
     for (let i = 0; i < 40; i++) {
       const a = rnd() * Math.PI * 2, sp = 0.4 + rnd() * 1.4;
-      particle({ x: x + Math.sin(a) * 0.3, y: y + rnd() * 0.3, z: z + Math.cos(a) * 0.3, vx: Math.sin(a) * sp, vy: 1.5 + rnd() * 2.5, vz: Math.cos(a) * sp, life: 1.6 + rnd(), size: 0.12 * s, r: 1, g: 0.8 + rnd() * 0.15, b: 0.35, a: 0.95, drag: 1.2, grav: -0.3 });
+      particle(x + Math.sin(a) * 0.3, y + rnd() * 0.3, z + Math.cos(a) * 0.3, Math.sin(a) * sp, 1.5 + rnd() * 2.5, Math.cos(a) * sp, 1.6 + rnd(), 0.12 * s, 0, 1, 0.8 + rnd() * 0.15, 0.35, 0.95, 1.2, -0.3, 0);
     }
   }
 
@@ -141,16 +147,25 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
   const lines = new THREE.LineSegments(lGeo, own(new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })));
   lines.frustumCulled = false; lines.renderOrder = 14;
   group.add(lines);
-  const trails = new Map<number, { pts: Float32Array; n: number; head: number; at: number; col: THREE.Color; alive: number }>();
-
-  // ---- Event bookkeeping ----------------------------------------------------------
-  const seenCalls = new Set<number>();
-  const seenInteractions = new Map<number, number>(); // id → last burst time
-  const activeIds = new Set<number>();
-  let staleNow = 0;
-  const forgetStale = (last: number, id: number) => { if (!activeIds.has(id) && staleNow - last > 5) seenInteractions.delete(id); };
-  const lastVocalRing = new Map<number, number>();
-  const lastAlpha = new Map<number, number>();
+  const trails = Array.from({ length: MAX_TRAILS }, () => ({ id: -1, pts: new Float32Array(TRAIL_LEN * 3), n: 0, head: 0, at: 0, col: new THREE.Color(), alive: 0 }));
+  // Retained events may share low ID bits. Prefer a free slot, then the least recently seen.
+  function eventSlot(id: number, ids: Float64Array, touched: Float64Array, now: number) {
+    const base = Math.imul(id, 0x9e3779b1) >>> 20;
+    let slot = base;
+    for (let i = 0; i < 8; i++) {
+      const j = (base + i) & 4095;
+      if (ids[j] === id || ids[j] < 0) { slot = j; break; }
+      if (touched[j] < touched[slot]) slot = j;
+    }
+    touched[slot] = now;
+    return slot;
+  }
+  const callTime = new Float64Array(4096), interactionTime = new Float64Array(4096);
+  const seenCalls = new Float64Array(4096).fill(-1);
+  const interactionId = new Float64Array(4096).fill(-1), burst = new Float64Array(4096);
+  const vocalId = new Float64Array(160).fill(-1), vocalAt = new Float64Array(160);
+  const alphaTroop = new Float64Array(160).fill(-1), alphaId = new Float64Array(160).fill(-1);
+  let lastTime = -Infinity, previousWorld = -Infinity;
   let spawnBudget = 0;
 
   // ---- Stage W10: listeners (field map only; the 160 m map keeps its 20 m rule in creatures.ts) -------------------
@@ -205,9 +220,10 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
     bRing.needsUpdate = bStyle.needsUpdate = bColor.needsUpdate = true;
   }
   /** Notes every drawn animal inside the call's radius; in the strategy view each gets a small ring as the arc arrives. */
-  function noteListeners(call: Call, frame: CreatureFrame, anims: Map<number, Anim>, now: number) {
+  function noteListeners(call: Call, frame: CreatureFrame, list: readonly Anim[], now: number) {
     const cx = call.position[0], cz = call.position[2], r2 = call.radius * call.radius;
-    for (const b of anims.values()) {
+    for (let index = 0; index < list.length; index++) {
+      const b = list[index];
       const c = b.chimp;
       if (!c.alive || b.id === call.callerId) continue;
       const dx = c.position[0] - cx, dz = c.position[2] - cz, d2 = dx * dx + dz * dz;
@@ -222,23 +238,33 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
     }
   }
 
+  function callRing(x: number, y: number, z: number, s: number, now: number, delay: number,
+    radius: number, life: number, thick: number, alpha: number, color: THREE.Color, jag = 0, fill = 0, yy = y) {
+    ring(x, yy, z, 0.25 * s, radius, life, thick, alpha, color, jag, fill, now, delay);
+  }
+  const delays0 = [0, 0.45, 0.85, 1.15];
+  const delays1 = [0, 0.16, 0.32];
+  const delays2 = [0, 0.28];
+  const delays3 = [0, 0.22, 0.44];
+  const delays4 = [0, 0.55, 1.1, 1.65];
+  const delays5 = [0, 0.3, 0.55];
+  const delays6 = [0, 0.3];
   function callPattern(kind: CallKind, x: number, y: number, z: number, radius: number, s: number, now: number, gy: number) {
     const R = clamp(radius, 5, 18);
-    const mk = (r1: number, life: number, thick: number, alpha: number, color: THREE.Color, jag = 0, fill = 0, yy = y): RingSpec => ({ x, y: yy, z, r0: 0.25 * s, r1, life, thick, alpha, color, jag, fill, follow: 0 });
     switch (kind) {
       case 'pant-hoot':
-        [0, 0.45, 0.85, 1.15].forEach((d, i) => ring(mk(R * (0.22 + i * 0.07), 1.2, 0.05, 0.18 + i * 0.05, COL.hoot), now, d));
-        ring(mk(R * 0.85, 1.8, 0.06, 0.5, COL.hootPeak, 0, 0.08), now, 1.55);
-        ring(mk(R * 0.65, 1.5, 0.05, 0.32, COL.hoot), now, 1.8);
+        for (let i = 0; i < delays0.length; i++) callRing(x, y, z, s, now, delays0[i], R * (0.22 + i * 0.07), 1.2, 0.05, 0.18 + i * 0.05, COL.hoot);
+        callRing(x, y, z, s, now, 1.55, R * 0.85, 1.8, 0.06, 0.5, COL.hootPeak, 0, 0.08);
+        callRing(x, y, z, s, now, 1.8, R * 0.65, 1.5, 0.05, 0.32, COL.hoot);
         break;
-      case 'scream': [0, 0.16, 0.32].forEach(d => ring(mk(R * 0.3, 0.75, 0.05, 0.55, COL.scream, 1), now, d)); break;
-      case 'pant-grunt': [0, 0.28].forEach(d => ring(mk(1.6 * s, 0.9, 0.12, 0.5, COL.grunt), now, d)); break;
-      case 'laugh': [0, 0.22, 0.44].forEach(d => ring(mk(1.9 * s, 0.8, 0.1, 0.55, COL.laugh, 0.3), now, d)); break;
-      case 'alarm-hoo': [0, 0.55, 1.1, 1.65].forEach(d => ring(mk(R * 0.35, 1.1, 0.07, 0.45, COL.alarm, 0, 0.08), now, d)); break;
-      case 'bark': ring(mk(R * 0.3, 0.6, 0.06, 0.85, COL.bark, 0.5), now); break;
-      case 'drum': [0, 0.3, 0.55].forEach(d => ring(mk(R * 0.25, 1.1, 0.16, 0.7, COL.drum, 0, 0.2, gy + 0.08), now, d)); dust(x, gy, z, 10, s, 0.8); break;
-      case 'whimper': ring(mk(0.9 * s, 0.9, 0.12, 0.35, COL.whimper), now); break;
-      case 'food-grunt': [0, 0.3].forEach(d => ring(mk(2.2 * s, 0.9, 0.1, 0.5, COL.food), now, d)); break;
+      case 'scream': for (let i = 0; i < delays1.length; i++) callRing(x, y, z, s, now, delays1[i], R * 0.3, 0.75, 0.05, 0.55, COL.scream, 1); break;
+      case 'pant-grunt': for (let i = 0; i < delays2.length; i++) callRing(x, y, z, s, now, delays2[i], 1.6 * s, 0.9, 0.12, 0.5, COL.grunt); break;
+      case 'laugh': for (let i = 0; i < delays3.length; i++) callRing(x, y, z, s, now, delays3[i], 1.9 * s, 0.8, 0.1, 0.55, COL.laugh, 0.3); break;
+      case 'alarm-hoo': for (let i = 0; i < delays4.length; i++) callRing(x, y, z, s, now, delays4[i], R * 0.35, 1.1, 0.07, 0.45, COL.alarm, 0, 0.08); break;
+      case 'bark': callRing(x, y, z, s, now, 0, R * 0.3, 0.6, 0.06, 0.85, COL.bark, 0.5); break;
+      case 'drum': for (let i = 0; i < delays5.length; i++) callRing(x, y, z, s, now, delays5[i], R * 0.25, 1.1, 0.16, 0.7, COL.drum, 0, 0.2, gy + 0.08); dust(x, gy, z, 10, s, 0.8); break;
+      case 'whimper': callRing(x, y, z, s, now, 0, 0.9 * s, 0.9, 0.12, 0.35, COL.whimper); break;
+      case 'food-grunt': for (let i = 0; i < delays6.length; i++) callRing(x, y, z, s, now, delays6[i], 2.2 * s, 0.9, 0.1, 0.5, COL.food); break;
     }
   }
 
@@ -256,53 +282,83 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
   const A = new THREE.Vector3(), Bv = new THREE.Vector3();
   const LINK_COL: Record<string, THREE.Color> = { groom: C('#8ff0d4'), console: C('#ffc0d8'), reconcile: C('#ffd9ec'), share: C('#ffd27a'), beg: C('#ffd27a'), coalition: C('#ffc24a'), consort: C('#ff9fc4'), guard: C('#ff9fc4') };
 
-  function update(frame: CreatureFrame, world: World, anims: Map<number, Anim>, dt: number) {
+  function update(frame: CreatureFrame, world: World, anims: Map<number, Anim>, dt: number, list: readonly Anim[]) {
     const now = frame.elapsed;
+    const cut = frame.dt > 0.25 || now < lastTime || world.time < previousWorld;
+    previousWorld = world.time; lastTime = now;
+    if (cut) {
+      ringCount = scheduledCount = particleCount = 0;
+      blipStart.fill(-Infinity); vocalId.fill(-1); alphaTroop.fill(-1);
+      for (let i = 0; i < trails.length; i++) trails[i].id = -1;
+    }
     pMat.uniforms.uViewH.value = frame.viewH || 800;
     spawnBudget = Math.min(8, spawnBudget + dt * 30);
     // Calls → sound rings (once per call record).
-    for (const call of world.calls ?? []) {
-      if (seenCalls.has(call.id)) continue;
-      seenCalls.add(call.id);
+    if (dt > 0) for (let entryIndex = 0; entryIndex < world.calls.length; entryIndex++) {
+      const call = world.calls[entryIndex];
+      const index = eventSlot(call.id, seenCalls, callTime, now);
+      if (seenCalls[index] === call.id) continue;
+      seenCalls[index] = call.id;
+      if (cut) continue;
       // Stage W10: who hears it (not at speeds where a second of looking would span minutes).
-      if (fieldMap && drawsReach(call.kind) && world.time - call.time <= FRESH_CALL_H && frame.simRate <= HEARD_MAX_RATE) noteListeners(call, frame, anims, now);
+      if (fieldMap && drawsReach(call.kind) && world.time - call.time <= FRESH_CALL_H && frame.simRate <= HEARD_MAX_RATE) noteListeners(call, frame, list, now);
       if (world.time - call.time > 0.25 || spawnBudget < 1) continue;
       const a = anims.get(call.callerId);
-      if (a && !a.visible && rings.length > MAX_RINGS * 0.5) continue;
+      if (a && !a.visible && ringCount > MAX_RINGS * 0.5) continue;
       spawnBudget -= 1;
       const s = a?.morph.size ?? 1.4;
       const x = a ? a.head.x : call.position[0], z = a ? a.head.z : call.position[2];
       const gy = ctx.groundHeight(x, z);
       const y = a ? a.head.y : gy + 1.2;
       callPattern(call.kind, x, y, z, (call.radius ?? 20) * 0.3, s, now, a ? (a.elevated > 0.5 ? a.by : gy) : gy);
-      lastVocalRing.set(call.callerId, now);
+      if (a) { vocalId[a.slot] = a.id; vocalAt[a.slot] = now; }
     }
-    if (seenCalls.size > 4000) seenCalls.clear();
+
     // Vocal fallback for animals vocalizing without a call record.
-    for (const a of anims.values()) {
+    for (let index = 0; index < list.length; index++) {
+      const a = list[index];
       const c = a.chimp;
       if (!a.visible || !c.vocal || (c.vocalUntil ?? -1) < world.time || spawnBudget < 1) continue;
-      const last = lastVocalRing.get(a.id) ?? -99;
+      const last = vocalId[a.slot] === a.id ? vocalAt[a.slot] : -99;
       const period = c.vocal === 'pant-hoot' ? 4.5 : c.vocal === 'alarm-hoo' ? 2.5 : c.vocal === 'scream' ? 1.2 : 1.8;
       if (now - last < period) continue;
-      lastVocalRing.set(a.id, now);
+      vocalId[a.slot] = a.id; vocalAt[a.slot] = now;
       spawnBudget -= 1;
       const gy = a.elevated > 0.5 ? a.by : ctx.groundHeight(a.bx, a.bz);
       callPattern(c.vocal, a.head.x, a.head.y, a.head.z, 20 * 0.3, a.morph.size, now, gy);
     }
     // Alpha changes → crown flare.
-    for (const t of world.troops) {
-      const prev = lastAlpha.get(t.id);
-      if (prev !== undefined && prev !== t.alphaId && t.alphaId >= 0) crownFlare(anims.get(t.alphaId), now);
-      lastAlpha.set(t.id, t.alphaId);
+    for (let i = 0; i < world.troops.length && i < 160; i++) {
+      const t = world.troops[i], winner = anims.get(t.alphaId);
+      if (dt > 0 && !cut && winner && (alphaTroop[i] === t.id ? alphaId[i] !== t.alphaId : winner.cues.takeover.active)) crownFlare(winner, now);
+      alphaTroop[i] = t.id; alphaId[i] = t.alphaId;
     }
-    // Interactions.
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i], e = a.cues.impact;
+      if (!e.pending) continue;
+      e.pending = false;
+      if (cut || dt <= 0 || e.actor !== a.id || !a.visible) continue;
+      if (e.wet) ctx.ripple?.(e.x, e.z, 0.65);
+      for (let j = 0; j < 6; j++) {
+        const angle = hash01(e.id, 30 + j) * Math.PI * 2, speed = 0.35 + hash01(e.id, 40 + j);
+        particle(e.x, e.y + 0.01, e.z, Math.sin(angle) * speed, 0.7 + hash01(e.id, 50 + j), Math.cos(angle) * speed,
+          0.18 + 0.18 * hash01(e.id, 60 + j), 0.045, 0.025, 0.34, 0.49, 0.6, 0.85, 2.6, 9.8);
+      }
+    }
     let ln = 0;
-    const active = world.interactions ?? [];
-    for (const it of active) {
+    const active = world.interactions;
+    for (let entryIndex = 0; entryIndex < active.length; entryIndex++) {
+      const it = active[entryIndex];
       const ended = it.end != null && it.end < world.time;
       const a = anims.get(it.actorId), b = anims.get(it.targetId);
-      interactionFX(it, a, b, now, ended);
+      if (it.start > world.time) continue;
+      if (dt > 0 && !cut) interactionFX(it, a, b, now, ended);
+      if (it.kind === 'coalition') {
+        const ally = a && anims.get(a.cues.coalition.other);
+        if (!ended && a && ally && a.cues.coalition.active && a.cues.coalition.episode === it.id && ln < MAX_LINKS)
+          linkArc(ln++, a.head, ally.head, LINK_COL.coalition, 0.45, now, 0.5);
+        continue;
+      }
       if (!ended && a && b && (a.visible || b.visible) && ln < MAX_LINKS) {
         const col = LINK_COL[it.kind];
         if (col) {
@@ -314,7 +370,8 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
       }
     }
     // Groom links also from pairings without an interaction record.
-    if (!active.length) for (const a of anims.values()) {
+    if (!active.length) for (let index = 0; index < list.length; index++) {
+      const a = list[index];
       if (ln >= MAX_LINKS) break;
       if (a.chimp.action !== 'groom' || !a.paired || a.partnerId < 0) continue;
       const b = anims.get(a.partnerId);
@@ -324,33 +381,36 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
     }
     // Forget bursts of interactions that are gone (O(n) with a reused set; this ran a closure per entry per
     // interaction every frame, ~14 MB/s of garbage at 1 day/s).
-    activeIds.clear();
-    for (let i = 0; i < active.length; i++) activeIds.add(active[i].id);
-    staleNow = now;
-    seenInteractions.forEach(forgetStale);
-    // Streaks behind fast agonistic / chase movement.
+    for (let i = 0; i < trails.length; i++) if (!anims.has(trails[i].id)) trails[i].id = -1;
     let tn = 0;
     const baseOff = MAX_LINKS * LINK_SEG * 2;
     // Time-lapse smear (visual plan A2, subtle): in close views an animal moving faster than any real gait leaves
     // a faint dark streak; off with prefers-reduced-motion.
     const smearOk = frame.closeView && !reduceMotion.matches;
-    for (const a of anims.values()) {
+    for (let index = 0; index < list.length; index++) {
+      const a = list[index];
       const lapse = smearOk && a.visible && a.lapse > 0.5 && a.gait !== 'gallop';
       const fast = (a.visible && a.gait === 'gallop' && a.speed > 1.2 * a.morph.size) || lapse;
-      let tr = trails.get(a.id);
-      if (fast && !tr) { if (trails.size < MAX_TRAILS) { tr = { pts: new Float32Array(TRAIL_LEN * 3), n: 0, head: 0, at: 0, col: new THREE.Color(), alive: 1 }; trails.set(a.id, tr); } }
+      let tr, free = -1;
+      for (let i = 0; i < trails.length; i++) {
+        if (trails[i].id === a.id) { tr = trails[i]; break; }
+        if (trails[i].id < 0) free = i;
+      }
+      if (fast && !tr && free >= 0) {
+        tr = trails[free]; tr.id = a.id; tr.n = tr.head = tr.at = 0; tr.alive = 1;
+      }
       if (!tr) continue;
       const act = a.chimp.action;
       if (lapse) tr.col.setRGB(0.09, 0.08, 0.07);
       else tr.col.copy(act === 'flee' ? COL.alarm : act === 'charge' || act === 'attack' || act === 'display' ? COL.scream : act === 'hunt' ? COL.bark : COL.hoot);
       tr.alive = fast ? 1 : tr.alive - dt * 2;
-      if (tr.alive <= 0) { trails.delete(a.id); continue; }
+      if (tr.alive <= 0) { tr.id = -1; continue; }
       if (fast && now - tr.at > 0.035) {
         tr.at = now;
         const y = a.by + a.lift * 0.6 + 0.35 * a.morph.size;
         tr.pts[tr.head * 3] = a.bx; tr.pts[tr.head * 3 + 1] = y; tr.pts[tr.head * 3 + 2] = a.bz;
         tr.head = (tr.head + 1) % TRAIL_LEN; tr.n = Math.min(TRAIL_LEN, tr.n + 1);
-        if (!lapse && Math.random() < dt * 8 && a.elevated < 0.5) dust(a.bx, ctx.groundHeight(a.bx, a.bz), a.bz, 2, a.morph.size, 0.5);
+        if (!lapse && rnd() < dt * 8 && a.elevated < 0.5) dust(a.bx, ctx.groundHeight(a.bx, a.bz), a.bz, 2, a.morph.size, 0.5);
       }
       for (let i = 0; i + 1 < tr.n && tn < MAX_TRAILS * TRAIL_LEN; i++) {
         const i0 = (tr.head - 1 - i + TRAIL_LEN * 2) % TRAIL_LEN, i1 = (tr.head - 2 - i + TRAIL_LEN * 2) % TRAIL_LEN;
@@ -372,14 +432,18 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
 
     updateBlips(now, frame.closeView, anims);
     // Scheduled rings.
-    for (let i = scheduled.length - 1; i >= 0; i--) if (scheduled[i].at <= now) { ring(scheduled[i].spec, now); scheduled.splice(i, 1); }
-    // Ring attributes.
+    for (let i = scheduledCount - 1; i >= 0; i--) {
+      const r = scheduled[i];
+      if (r.start > now) continue;
+      if (ringCount < MAX_RINGS) { Object.assign(rings[ringCount], r); rings[ringCount++].start = now; }
+      scheduled[i] = scheduled[--scheduledCount]; scheduled[scheduledCount] = r;
+    }
     let rn = 0;
     const R = aRing.array as Float32Array, S = aStyle.array as Float32Array, Cc = aColor.array as Float32Array;
-    for (let i = rings.length - 1; i >= 0; i--) {
+    for (let i = ringCount - 1; i >= 0; i--) {
       const r = rings[i];
       const t = (now - r.start) / r.life;
-      if (t >= 1 || t < 0) { rings.splice(i, 1); continue; }
+      if (t >= 1 || t < 0) { rings[i] = rings[--ringCount]; rings[ringCount] = r; continue; }
       const e = 1 - Math.pow(1 - t, 2.2);
       const rad = r.r0 + (r.r1 - r.r0) * e;
       R[rn * 4] = r.x; R[rn * 4 + 1] = r.y; R[rn * 4 + 2] = r.z; R[rn * 4 + 3] = rad;
@@ -391,10 +455,10 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
     aRing.needsUpdate = aStyle.needsUpdate = aColor.needsUpdate = true;
     // Particles.
     let pn = 0;
-    for (let i = particles.length - 1; i >= 0; i--) {
+    for (let i = particleCount - 1; i >= 0; i--) {
       const p = particles[i];
       p.age += dt;
-      if (p.age >= p.life) { particles[i] = particles[particles.length - 1]; particles.pop(); pool.push(p); continue; }
+      if (p.age >= p.life) { particles[i] = particles[--particleCount]; particles[particleCount] = p; continue; }
       const k = Math.exp(-p.drag * dt);
       p.vx *= k; p.vz *= k; p.vy = p.vy * k - p.grav * dt;
       if (p.flutter) { p.vx += Math.sin(p.age * 7 + p.x) * p.flutter * dt; p.vz += Math.cos(p.age * 6 + p.z) * p.flutter * dt; }
@@ -413,16 +477,17 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
     if (!a) return;
     const s = a.morph.size;
     const gy = a.elevated > 0.5 ? a.by : ctx.groundHeight(a.bx, a.bz);
-    ring({ x: a.bx, y: gy + 0.1, z: a.bz, r0: 0.3, r1: 7, life: 1.6, thick: 0.08, alpha: 1, color: COL.gold, jag: 0, fill: 0.3, follow: 0 }, now);
-    ring({ x: a.bx, y: gy + 0.1, z: a.bz, r0: 0.3, r1: 4, life: 1.2, thick: 0.1, alpha: 0.8, color: COL.gold, jag: 0.2, fill: 0, follow: 0 }, now, 0.3);
-    ring({ x: a.head.x, y: a.top + 0.4 * s, z: a.head.z, r0: 0.1, r1: 1.4 * s, life: 1.1, thick: 0.12, alpha: 0.9, color: COL.gold, jag: 0, fill: 0.4, follow: 0 }, now, 0.1);
+    ring(a.bx, gy + 0.1, a.bz, 0.3, 7, 1.6, 0.08, 1, COL.gold, 0, 0.3, now);
+    ring(a.bx, gy + 0.1, a.bz, 0.3, 4, 1.2, 0.1, 0.8, COL.gold, 0.2, 0, now, 0.3);
+    ring(a.head.x, a.top + 0.4 * s, a.head.z, 0.1, 1.4 * s, 1.1, 0.12, 0.9, COL.gold, 0, 0.4, now, 0.1);
     goldBurst(a.head.x, a.top, a.head.z, s);
   }
 
   function interactionFX(it: Interaction, a: Anim | undefined, b: Anim | undefined, now: number, ended: boolean) {
-    const last = seenInteractions.get(it.id);
+    const slot = eventSlot(it.id, interactionId, interactionTime, now);
+    const last = interactionId[slot] === it.id ? burst[slot] : undefined;
     const first = last === undefined;
-    if (first) seenInteractions.set(it.id, now);
+    if (first) { interactionId[slot] = it.id; burst[slot] = now; }
     if (ended) return;
     const lastT = last ?? -99;
     const px = a && b ? (a.bx + b.bx) / 2 : it.position[0], pz = a && b ? (a.bz + b.bz) / 2 : it.position[2];
@@ -433,40 +498,39 @@ export function createFX(parent: THREE.Object3D, ctx: CreatureContext) {
       case 'fight': case 'infanticide': {
         if (!visible) break;
         if (now - lastT > 0.35) {
-          seenInteractions.set(it.id, now);
+          burst[slot] = now;
           dust(px, gy, pz, 4, s, 1.1);
           if (a && b) { A.copy(a.head).lerp(b.head, 0.5); flash(A.x, A.y - 0.1 * s, A.z, s, COL.hootPeak); }
-          if (Math.random() < 0.3) leaves(px, gy + 0.4 * s, pz, 3, s);
+          if (rnd() < 0.3) leaves(px, gy + 0.4 * s, pz, 3, s);
         }
-        if (first || now - lastT > 1.3) { ring({ x: px, y: gy + 0.1, z: pz, r0: 0.5, r1: 3.2 + 4 * (it.intensity ?? 0.5), life: 1.3, thick: 0.1, alpha: 0.45 + 0.4 * (it.intensity ?? 0.5), color: it.kind === 'infanticide' ? COL.kill : COL.danger, jag: 0, fill: 0.25, follow: 0 }, now); }
+        if (first || now - lastT > 1.3) { ring(px, gy + 0.1, pz, 0.5, 3.2 + 4 * (it.intensity ?? 0.5), 1.3, 0.1, 0.45 + 0.4 * (it.intensity ?? 0.5), it.kind === 'infanticide' ? COL.kill : COL.danger, 0, 0.25, now); }
         break;
       }
       case 'intergroup': case 'kill': {
         if (first || now - lastT > 1.4) {
-          seenInteractions.set(it.id, now);
+          burst[slot] = now;
           const k = it.kind === 'kill';
-          ring({ x: it.position[0], y: ctx.groundHeight(it.position[0], it.position[2]) + 0.12, z: it.position[2], r0: 1, r1: k ? 9 : 12, life: 1.8, thick: 0.06, alpha: k ? 0.8 : 0.55, color: k ? COL.kill : COL.danger, jag: 0, fill: 0.35, follow: 0 }, now);
+          ring(it.position[0], ctx.groundHeight(it.position[0], it.position[2]) + 0.12, it.position[2], 1, k ? 9 : 12, 1.8, 0.06, k ? 0.8 : 0.55, k ? COL.kill : COL.danger, 0, 0.35, now);
         }
         break;
       }
-      case 'display': case 'rain-display': case 'charge': {
+      case 'display': case 'charge': {
         if (!a || !a.visible) break;
         if (now - lastT > 0.45) {
-          seenInteractions.set(it.id, now);
+          burst[slot] = now;
           const gg = a.elevated > 0.5 ? a.by : ctx.groundHeight(a.bx, a.bz);
           dust(a.bx, gg, a.bz, a.speed > 1 ? 5 : 3, a.morph.size, 0.9);
-          if (it.kind !== 'charge' && Math.random() < 0.5) leaves(a.head.x, a.head.y + 0.4 * a.morph.size, a.head.z, 4, a.morph.size);
+          if (it.kind !== 'charge' && rnd() < 0.5) leaves(a.head.x, a.head.y + 0.4 * a.morph.size, a.head.z, 4, a.morph.size);
         }
         break;
       }
-      case 'takeover': if (first) crownFlare(a, now); break;
       case 'chase': {
         if (!a || !a.visible) break;
-        if (now - lastT > 0.5) { seenInteractions.set(it.id, now); dust(a.bx, ctx.groundHeight(a.bx, a.bz), a.bz, 3, a.morph.size, 0.8); }
+        if (now - lastT > 0.5) { burst[slot] = now; dust(a.bx, ctx.groundHeight(a.bx, a.bz), a.bz, 3, a.morph.size, 0.8); }
         break;
       }
       case 'alarm': {
-        if (first) ring({ x: it.position[0], y: ctx.groundHeight(it.position[0], it.position[2]) + 0.15, z: it.position[2], r0: 0.5, r1: 6, life: 1.4, thick: 0.08, alpha: 0.5, color: COL.alarm, jag: 0, fill: 0.2, follow: 0 }, now);
+        if (first) ring(it.position[0], ctx.groundHeight(it.position[0], it.position[2]) + 0.15, it.position[2], 0.5, 6, 1.4, 0.08, 0.5, COL.alarm, 0, 0.2, now);
         break;
       }
       default: break;
