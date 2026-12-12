@@ -27,9 +27,13 @@ test('only the depth-tested ring and tether move after DoF, keeping the drawn he
   const group = parent.getObjectByName('selection')!, accents = group.getObjectByName('selection-accents')!;
   const ring = accents.children[0] as THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
   const tether = accents.children[1] as THREE.Line<THREE.BufferGeometry, THREE.ShaderMaterial>;
+  const { uColor, uModelColor } = ring.material.uniforms;
+  const mainGold = uColor.value.clone(), mainModelGold = uModelColor.value.clone();
   for (const mesh of [ring, tether]) {
     assert.ok(mesh.visible && mesh.material.depthTest && !mesh.material.depthWrite);
     assert.match(mesh.material.fragmentShader, /faceAlpha\(uFace\)/);
+    assert.equal(mesh.material.uniforms.uPostDof.value, false);
+    assert.match(mesh.material.fragmentShader, /if \(!uPostDof\)\s*\{\s*#include <tonemapping_fragment>\s*#include <colorspace_fragment>/);
     assert.ok(mesh.material.uniforms.uFace.value.w > 0);
   }
   assert.match(ring.material.fragmentShader, /fwidth\(r\)/);
@@ -45,6 +49,12 @@ test('only the depth-tested ring and tether move after DoF, keeping the drawn he
   render();
   assert.equal(draws, 0);
   selection.setOverlayPass(true);
+  for (const mesh of [ring, tether]) {
+    assert.ok(mesh.material.depthTest && !mesh.material.depthWrite);
+    assert.equal(mesh.material.uniforms.uPostDof.value, true);
+    assert.equal(mesh.material.uniforms.uColor.value.getHex(THREE.LinearSRGBColorSpace), 0xe2bf79);
+  }
+  assert.equal(uModelColor.value.getHex(THREE.LinearSRGBColorSpace), 0xefd6a3);
   a.elevated = 0; a.carry = 1; update();
   assert.equal(ring.position.y, 4.05);
   assert.ok(!group.children.includes(accents) && group.children.length === 1);
@@ -60,6 +70,9 @@ test('only the depth-tested ring and tether move after DoF, keeping the drawn he
   assert.throws(render, /render failed/);
   assert.equal(renderer.autoClear, true);
   selection.setOverlayPass(false);
+  assert.deepEqual(uColor.value, mainGold);
+  assert.deepEqual(uModelColor.value, mainModelGold);
+  assert.equal(tether.material.uniforms.uPostDof.value, false);
   assert.equal(accents.parent, group);
   render();
   selection.setOverlayPass(true); selection.dispose();

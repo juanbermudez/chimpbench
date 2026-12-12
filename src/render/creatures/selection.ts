@@ -20,10 +20,19 @@ const LINE_MARKERS = 3;
 const faceFade = /* glsl */`
   varying vec3 vView;
   uniform vec4 uFace;
+  uniform bool uPostDof;
   float faceAlpha(vec4 face) {
     if (face.w <= 0.0 || face.z >= 0.0) return 1.0;
     vec2 offset = vView.xy * (face.z / min(vView.z, -0.001)) - face.xy;
     return mix(0.18, 1.0, smoothstep(0.7, 1.6, length(offset) / face.w));
+  }`;
+
+// The grade pass writes display sRGB to both the screen and the FXAA/FSR input.
+// A second tone map or transfer here would change the gold depending on the target.
+const accentOutput = /* glsl */`
+  if (!uPostDof) {
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }`;
 
 export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContext, 'groundHeight'>) {
@@ -34,12 +43,19 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   accents.name = 'selection-accents';
   accents.visible = group.visible = false;
   group.add(accents);
+  const uPostDof = { value: false };
+  const gold = preToneMapped('#e2bf79', new THREE.Color()), modelGold = preToneMapped('#efd6a3', new THREE.Color());
+  const displayGold = new THREE.Color('#e2bf79').convertLinearToSRGB(), displayModelGold = new THREE.Color('#efd6a3').convertLinearToSRGB();
+  const uColor = { value: gold }, uModelColor = { value: modelGold };
   function setOverlayPass(postDof: boolean) {
+    uPostDof.value = postDof;
+    uColor.value = postDof ? displayGold : gold;
+    uModelColor.value = postDof ? displayModelGold : modelGold;
     const dest = postDof ? overlay : group;
     if (accents.parent !== dest) dest.add(accents);
   }
-  // The caller binds the post-DoF colour target with the main view's resolved
-  // depth attached. Leave both attachments intact, including depth for later UI.
+  // Run after grade writes the resolved scene depth and before FXAA or upscaling.
+  // Preserve that depth for both accents and any later UI.
   function renderOverlay(renderer: THREE.WebGLRenderer, camera: THREE.Camera) {
     if (accents.parent !== overlay || !group.visible || !parent.visible) return;
     const clear = renderer.autoClear;
@@ -53,7 +69,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   // Ring: a dashed outer circle, a thin inner circle and a slow pulse, drawn in a shader. The UI accent gold
   // (#e2bf79; #efd6a3 inside for model-controlled animals), pre-compensated for the ACES output pass.
   const uFace = { value: new THREE.Vector4() }, uTarget = { value: new THREE.Vector4() };
-  const ringUniforms = { uFace, uTime: { value: 0 }, uColor: { value: preToneMapped('#e2bf79', new THREE.Color()) }, uModel: { value: 0 }, uModelColor: { value: preToneMapped('#efd6a3', new THREE.Color()) } };
+  const ringUniforms = { uFace, uPostDof, uTime: { value: 0 }, uColor, uModel: { value: 0 }, uModelColor };
   const ringGeo = own(new THREE.PlaneGeometry(2, 2));
   ringGeo.rotateX(-Math.PI / 2);
   const ring = new THREE.Mesh(ringGeo, own(new THREE.ShaderMaterial({
@@ -82,8 +98,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
         float alpha = outer + inner + wave;
         if (alpha < 0.01 || r > 1.0) discard;
         gl_FragColor = vec4(col, min(1.0, alpha) * 0.95 * faceAlpha(uFace));
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
+        ${accentOutput}
       }`,
   })));
   ring.renderOrder = 18;
@@ -93,7 +108,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const tetherPos = new Float32Array(24 * 3);
   tetherGeo.setAttribute('position', new THREE.BufferAttribute(tetherPos, 3).setUsage(THREE.DynamicDrawUsage));
   const tether = new THREE.Line(tetherGeo, own(new THREE.ShaderMaterial({
-    uniforms: { uColor: ringUniforms.uColor, uFace, uTarget }, transparent: true, depthTest: true, depthWrite: false,
+    uniforms: { uColor, uFace, uTarget, uPostDof }, transparent: true, depthTest: true, depthWrite: false,
     vertexShader: `attribute float lineDistance; varying float vDistance; varying vec3 vView;
       void main(){
         vDistance = lineDistance;
@@ -105,8 +120,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
       void main(){
         if (mod(vDistance, 0.6) > 0.35) discard;
         gl_FragColor = vec4(uColor, 0.7 * min(faceAlpha(uFace), faceAlpha(uTarget)));
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
+        ${accentOutput}
       }`,
   })));
   tether.frustumCulled = false; tether.renderOrder = 17;

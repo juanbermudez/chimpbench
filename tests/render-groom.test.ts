@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Line3, PerspectiveCamera, Vector3 } from 'three';
+import { Line3, OrthographicCamera, Vector3 } from 'three';
 import type { Chimp } from '../src/types';
 import { captureGroomPose, groomSnapshot } from '../src/render/creatures';
 import { B, LIMB, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK, quat } from '../src/render/creatures/rig';
@@ -79,22 +79,21 @@ test('grooming clears the frozen torso and shoulder capsules through full stroke
 
   function checkStroke(c: PoseCtx, role: number | string) {
     const { pb, tz } = c;
-    // Check depth in side and elevated three-quarter views. A screen-space overlap
-    // alone cannot tell a palm on the near surface from one through the back.
+    const joint = (i: number) => new Vector3().fromArray(pb, i);
+    const capsules = [[0, 6, 0.17], [6, 9, 0.135], [15, 18, 0.09], [9, 12, 0.10]]
+      .map(([a, b, r]) => ({ line: new Line3(joint(a), joint(b)), r: r * c.tsize }));
+    // Check clearance in 3D once. Separately project the coat and palm into side
+    // and elevated views to catch hands that never visibly reach the partner.
     const views = [[2, 0.5, 0.4], [-1, 1.5, 2]].map(([x, y, z]) => {
-      const camera = new PerspectiveCamera();
+      const camera = new OrthographicCamera(-1, 1, 1, -1);
       camera.position.set(x, y, z); camera.lookAt(0, 0.4, tz); camera.updateMatrixWorld();
-      const view = camera.matrixWorldInverse;
-      const joint = (i: number) => new Vector3().fromArray(pb, i).applyMatrix4(view);
-      const capsules = [[0, 6, 0.17], [6, 9, 0.135], [15, 18, 0.09]].map(([a, b, r]) => ({ line: new Line3(joint(a), joint(b)), r: r * c.tsize }));
-      return { view, capsules };
+      const project = (p: Vector3) => p.project(camera).setZ(0);
+      const coat = capsules.map(({ line, r }) => ({ line: new Line3(project(line.start.clone()), project(line.end.clone())), r }));
+      return { project, coat, closest: [Infinity, Infinity] };
     });
-    function gap(p: Vector3) {
+    function gap(p: Vector3, surface = capsules) {
       let result = Infinity;
-      for (const { view, capsules } of views) {
-        eye.copy(p).applyMatrix4(view);
-        for (const { line, r } of capsules) result = Math.min(result, eye.distanceTo(line.closestPointToPoint(eye, true, nearest)) - r);
-      }
+      for (const { line, r } of surface) result = Math.min(result, p.distanceTo(line.closestPointToPoint(p, true, nearest)) - r);
       return result;
     }
     const closest = [Infinity, Infinity], farthest = [0, 0];
@@ -109,6 +108,7 @@ test('grooming clears the frozen torso and shoulder capsules through full stroke
         bonePoint(fk, m, finger, 0, -0.045, 0, tip);
         const where = `role ${role}, ${side ? 'comb' : 'hold'}, frame ${i}`;
         const palm = gap(pt.lerpVectors(wrist, knuckle, 0.5));
+        for (const v of views) v.closest[side] = Math.min(v.closest[side], gap(v.project(eye.copy(pt)), v.coat));
         assert.ok(gap(wrist) > 0.04 && palm > 0.025 && gap(knuckle) > 0.02, where);
         assert.ok(Math.min(gap(pt.fromArray(tip)), gap(bone(finger))) > 0.01, where);
         for (let j = 0; j < 10; j++) assert.ok(gap(pt.lerpVectors(elbow, wrist, j / 10)) > 0.04, where);
@@ -117,6 +117,7 @@ test('grooming clears the frozen torso and shoulder capsules through full stroke
       }
     }
     for (const d of closest) assert.ok(d < 0.085, `role ${role} never reaches the coat (${d})`);
+    for (const v of views) for (const d of v.closest) assert.ok(d < 0.045, `role ${role} projected palm misses the coat (${d})`);
     assert.ok(farthest[1] - closest[1] > 0.02, 'the comb lifts off');
   }
 });
