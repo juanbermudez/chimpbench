@@ -78,7 +78,8 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
         p.y = uBoxCenter.y - uBoxSize.y * 0.35 + y;
         float ground = max( groundAt( p.xz ), ${WATER_LEVEL.toFixed(2)} );
         vec2 q = ( p.xz - uOrigin ) / ( 2.0 * uGroundHalf );
-        float cover = texture2D( uGround, q + 0.5 ).b;
+        // Match envSkyVisibility outside the ground tile instead of extending its edge texels.
+        float cover = all( lessThanEqual( abs( q ), vec2( 0.5 ) ) ) ? texture2D( uGround, q + 0.5 ).b : 0.75;
         float below = 1.0 - smoothstep( 2.0, 17.0, p.y - ground );
         float openSky = 1.0 - smoothstep( 0.25, 0.70, cover ) * below;
         vec4 mv = viewMatrix * vec4( p, 1.0 );

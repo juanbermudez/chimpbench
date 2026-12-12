@@ -398,7 +398,8 @@ class SceneTargetPass extends Pass {
     if (!(sun > 0)) return;
     this.lightV.copy(env.sunDir).transformDirection(this.camera.matrixWorldInverse);
     this.shadow = light.key?.shadow;
-    this.direct = sun * (1 - step(env.cloud, 0.70, 0.92)) * (1 - step(env.rain, 0.30, 0.80));
+    // Contact darkening follows the same eased visibility as the key's shadow map.
+    this.direct = sun * (this.shadow?.intensity ?? 1) * (1 - step(env.cloud, 0.70, 0.92)) * (1 - step(env.rain, 0.30, 0.80));
     if (!frame.weatherLayer || reducedMotion) return;
     const L = this.lightV;
     const c = this.clip.set(L.x, L.y, L.z, 0).applyMatrix4(this.proj);
@@ -577,7 +578,11 @@ const OutputGradeFragment = /* glsl */`
         ivec2 offset = ivec2(i % 2, i / 2);
         vec2 tap = texelFetch(tGodrays, clamp(base + offset, ivec2(0), size - 1), 0).rg;
         vec2 factors = mix(1.0 - f, f, vec2(offset));
-        float w = factors.x * factors.y * (1.0 - smoothstep(0.02, 0.15, abs(tap.g - z) / z));
+        // Smoothly prefer matching surfaces. A thin silhouette can miss all four depth centres,
+        // so keep a positive weight even at the largest possible relative depth difference.
+        float dz = (tap.g - z) / (0.08 * max(tap.g, z));
+        float dz2 = dz * dz;
+        float w = factors.x * factors.y / (1.0 + dz2 * dz2);
         sum += w * tap.r;
         weights += w;
       }

@@ -395,6 +395,21 @@ test('contact uses the current key comparison map when present and releases that
   post.dispose();
 });
 
+test('contact follows the key shadow fade independently of the solar gather', () => {
+  const { post, frame, light, render, draw, draws } = fixture();
+  const key = new THREE.DirectionalLight();
+  for (const visibility of [1, 0.35, 0, 0.05]) {
+    key.shadow.intensity = visibility;
+    post.setSunRays(frame, { ...light, key }, false);
+    post.setContactTargets([animal()], 1, [1], 1);
+    render();
+    near(Number(draw('uContactGain').values.uContactGain), 0.25 * visibility);
+    assert.equal(draws.some(d => 'uCount' in d.values), visibility > 0);
+    near(Number(draw('uRayGain').values.uRayGain), 0.04);
+  }
+  post.dispose();
+});
+
 test('solar UV ignores translation and clip Z, follows lens shifts and fades at the image edge', () => {
   const { camera, post, frame, light, draw, render, material } = fixture();
   const sun = frame.env.sunDir, color = light.sunColor.clone();
@@ -829,7 +844,12 @@ test('shaft reference counts blockers in the sky fraction, normalizes both tap c
     near(sum / weights, 0.35);
   }
   const grade = material('uRayGain').fragmentShader;
-  assert.match(grade, /abs\(tap\.g - z\) \/ z/);
+  assert.match(grade, /0\.08 \* max\(tap\.g, z\)/);
+  assert.match(grade, /1\.0 \+ dz2 \* dz2/);
+  const weight = (z: number, depth: number) => 1 / (1 + ((depth - z) / (0.08 * Math.max(depth, z))) ** 4);
+  const rejected = weight(9000, 0.4);
+  assert.ok(rejected > 1e-5, 'even four far mismatches normalize above the denominator floor');
+  assert.ok(rejected < 0.0001 * weight(9000, 9000), 'a matching depth dominates at edges');
   assert.match(grade, /air \* bilateralRays\(z\)/);
   assert.match(grade, /max\(z - 15\.0, 0\.0\) \/ 25\.0/);
   assert.ok(grade.indexOf('src.rgb += uRayColor') < grade.indexOf('src.rgb *= meter.r'));
