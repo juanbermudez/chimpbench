@@ -9,6 +9,7 @@ import { buildPacketV2, estimateTokensV2, PACKET_V2_MAX_TOKENS } from '../src/ke
 import { computeHomeostaticReward, snapshotHomeostasis } from '../src/rl/reward';
 import { observeTensor } from '../src/rl/tensor';
 import { ix } from '../src/sim/state';
+import { flatContextError } from '../src/sim/legal';
 
 function makeV2World(seed: number) {
   return createWorld(seed, {
@@ -220,4 +221,21 @@ test('v5 biological signals: party vigilance, subordination greeting, and male a
   const assertedAfter = snapshotHomeostasis(world, dom);
   assert.ok(assertedAfter.dominanceTerm < arousedBefore.dominanceTerm, 'asserting dominance must relieve male competitive arousal');
   assert.ok(computeHomeostaticReward(arousedBefore, assertedAfter) > 0.1, 'status assertion under high arousal must yield positive reward');
+});
+
+test('compressed social menus retain emitted partners beyond the nearest eight', () => {
+  const w = createWorld(48, { profile: 'compressed' });
+  let distant = 0;
+  for (let tick = 0; tick <= 299; tick++) {
+    tickWorld(w);
+    if (tick < 298) continue;
+    for (const c of w.chimps.filter(c => c.alive && c.age >= 8)) {
+      const req = buildLegalRequest(w, c, { flat: true, phaseMenu: false });
+      assert.equal(flatContextError(req.context), '', c.name);
+      const distance = (o: typeof c) => Math.hypot(o.position[0] - c.position[0], o.position[2] - c.position[2]);
+      const farther = w.chimps.filter(o => ix(c).seen.includes(o.id)).sort((a, b) => distance(a) - distance(b)).slice(8);
+      if (req.options.some(k => farther.some(o => k.targetId === o.id))) distant++;
+    }
+  }
+  assert.ok(distant > 0);
 });

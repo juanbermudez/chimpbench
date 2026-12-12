@@ -1,7 +1,10 @@
+import { isDecisionKind } from '../kernel/resource-contract';
+import { decisionContextError, SIM_LIMITS } from './context-check';
+import { hiddenFruitTrip, withholdMemory } from './control';
 import type { Action, Candidate, Chimp, DecisionContext, SocialPercept, World } from '../types';
 import type { Kind } from '../decide/facts';
 import type { KernelRequest } from '../kernel/types';
-import { candidateMeta } from './candidates';
+import { candidateMeta, V } from './candidates';
 import { copyCandidate, MAX_OPTIONS, optionKind, phaseMenu, same } from './menu';
 import { observe, socialPercept } from './observe';
 import { withValues } from './observe-state';
@@ -63,6 +66,29 @@ const FLAT_TARGETS_PER_KIND: Partial<Record<Kind, number>> = {
   keep_with_party: 2,
 };
 
+export function flatLimit(kind: Kind): number {
+  return FLAT_TARGETS_PER_KIND[kind] ?? 1;
+}
+
+export const FLAT_MAX_OPTIONS = KIND_ORDER.reduce((sum, kind) => sum + flatLimit(kind), 0);
+
+export function flatContextError(value: unknown): string {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || 'resourceChoice' in value || 'menu' in value
+    || !('resourceKinds' in value) || !Object.hasOwn(value, 'resourceKinds')) return 'flat metadata';
+  const { resourceKinds: kinds, ...context } = value;
+  if (!Array.isArray(kinds) || kinds.length < 2 || kinds.length > FLAT_MAX_OPTIONS
+    || !('candidates' in context) || !Array.isArray(context.candidates) || kinds.length !== context.candidates.length) return 'flat option count';
+  let last = -1, run = 0;
+  for (const kind of kinds) {
+    if (!isDecisionKind(kind)) return 'unknown kind';
+    const rank = KIND_ORDER.indexOf(kind);
+    run = rank === last ? run + 1 : 1;
+    if (rank < last || run > flatLimit(kind)) return 'flat kind order or count';
+    last = rank;
+  }
+  return decisionContextError(context, { options: FLAT_MAX_OPTIONS, social: SIM_LIMITS.social });
+}
+
 /** Distance from focal chimp to a candidate's target (0 for self/in-place acts, Infinity if unknown). */
 function candidateDistance(world: World, c: Chimp, k: Candidate): number {
   if (k.about?.distM !== undefined) return k.about.distM;
@@ -117,26 +143,24 @@ function scoreBlindSocial(world: World, c: Chimp, groups: Candidate[][], observe
   const ids: number[] = [];
   const addId = (id: number) => { if (perceivable(id) && !ids.includes(id)) ids.push(id); };
 
-  // Include perceived chimps sorted nearest first (completely independent of rule scores).
-  const seenSorted = [...x.seen].filter(perceivable).sort((a, b) => distOf(a) - distOf(b) || a - b);
-  for (const id of seenSorted) {
-    if (ids.length >= 8) break;
-    addId(id);
-  }
-  // Ensure social targets referenced by legal Stage-2 groups are represented if room permits.
   const groupTargetIds = [...new Set(groups.flat().map(k => k.targetId).filter(id => isChimpId(id) && perceivable(id)))]
     .sort((a, b) => distOf(a) - distOf(b) || a - b);
   for (const id of groupTargetIds) {
-    if (ids.length >= 8) break;
+    if (ids.length >= SIM_LIMITS.social) break;
+    addId(id);
+  }
+  const seenSorted = [...x.seen].filter(perceivable).sort((a, b) => distOf(a) - distOf(b) || a - b);
+  for (const id of seenSorted) {
+    if (ids.length >= SIM_LIMITS.social) break;
     addId(id);
   }
   // Fill remaining slots from remembered chimps nearest-first.
-  if (ids.length < 8) {
+  if (ids.length < SIM_LIMITS.social) {
     const memSorted = [...new Set(c.memory.filter(m => m.kind === 'chimp').map(m => m.entityId))]
       .filter(perceivable)
       .sort((a, b) => distOf(a) - distOf(b) || a - b);
     for (const id of memSorted) {
-      if (ids.length >= 8) break;
+      if (ids.length >= SIM_LIMITS.social) break;
       addId(id);
     }
   }
@@ -180,8 +204,26 @@ export function buildLegalRequestFromPool(
 ): KernelRequest {
   const P = paramsOf(world);
   const cap = opts.maxTargets ?? MAX_OPTIONS;
-  const baseCtx = observe(world, chimp, opts.drop);
-  let legal = rawPool.filter(k => k.action !== 'dead' && !(opts.drop?.(k) ?? false));
+  const noMemory = withholdMemory(world, chimp);
+  const drop = noMemory ? (k: Candidate) => hiddenFruitTrip(chimp, k.action, k.targetId) || !!opts.drop?.(k) : opts.drop;
+  const baseCtx = observe(world, chimp, drop);
+  if (noMemory) {
+    baseCtx.recent = [];
+    const own = ix(chimp).own, doing = baseCtx.own?.doing;
+    const target = own?.ask && own.was ? own.was[1] : chimp.targetId;
+    if (doing && hiddenFruitTrip(chimp, doing.action, target)) delete doing.about;
+  }
+  let legal = rawPool.filter(k => k.action !== 'dead' && !drop?.(k));
+  if (noMemory) {
+    for (let i = 0; i < legal.length; i++) {
+      const k = legal[i], meta = candidateMeta.get(k);
+      if (meta?.v !== V.CALLER || !meta.bel || ix(chimp).trees.includes(meta.bel[0])) continue;
+      const call = copyCandidate(k);
+      delete call.value;
+      candidateMeta.set(call, { ...meta, bel: undefined });
+      legal[i] = call;
+    }
+  }
   if (opts.phaseMenu !== false) {
     const phased = phaseMenu(legal, baseCtx.environment.phase);
     if (phased.length) legal = phased;
@@ -204,7 +246,7 @@ export function buildLegalRequestFromPool(
     const flatOpts: Candidate[] = [];
     const flatGroups: Candidate[][] = [];
     for (const kind of presentKinds) {
-      const kCap = Math.min(cap, FLAT_TARGETS_PER_KIND[kind] ?? 1);
+      const kCap = Math.min(cap, flatLimit(kind));
       const group = targetsForKind(world, chimp, kind, decorated, kCap);
       if (!group.length) continue;
       for (const item of group) {

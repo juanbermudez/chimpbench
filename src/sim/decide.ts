@@ -1,4 +1,4 @@
-import type { Candidate, Chimp, DecisionSource, World } from '../types';
+import type { Candidate, Chimp, DecisionSource, ModelPolicy, World } from '../types';
 import { intentOf } from '../decide/gate';
 import { readAnswer } from '../kernel/answer';
 import { nullKernel, rulesKernel } from '../kernel/kernels';
@@ -16,7 +16,8 @@ import { resourceEligibleActions } from './resources';
 import { gate } from './rg';
 import { isDiceOption } from './possible';
 import { random } from './rng';
-import { ix, living } from './state';
+import { hiddenFruitTrip, rolloutControl, withholdMemory } from './control';
+import { ix, living, TICK_HOURS } from './state';
 
 export function isModelControlled(world: World, c: Chimp): boolean {
   return c.controller === 'model' && world.modelPolicy.mode !== 'off';
@@ -147,11 +148,25 @@ export function applyDecision(world: World, chimpId: number, candidate: Pick<Can
   if (!c || (expectedVersion !== undefined && c.decisionVersion !== expectedVersion)) return false;
   const current = findCandidate(source === 'decide' && paramsOf(world).resourceTargets === 1 ? resourceEligibleActions(world, c) : getEligibleActions(world, c), candidate.action, candidate.targetId);
   if (!current) return false;
+  if (source === 'decide') startControlled(world, c, current, source);
+  else startAction(world, c, current, source);
+  return true;
+}
+
+function startControlled(world: World, c: Chimp, current: Candidate, source: DecisionSource): void {
   startAction(world, c, current, source);
-  if (source === 'decide' && paramsOf(world).kernelGate === 1) {
+  if (paramsOf(world).kernelGate === 1 && rolloutControl(world)?.schedule.kind !== 'periodic') {
     const meta = candidateMeta.get(current);
     ix(c).rgIntent = intentOf(world, c, current.action, current.targetId, meta?.v ?? V.NONE, meta?.aux ?? -1);
   }
+}
+
+export function applyRolloutRules(world: World, chimpId: number, expectedVersion: number): boolean {
+  const c = living(world, chimpId);
+  if (!c || !isModelControlled(world, c) || c.awaitingDecisionSince === null || c.decisionVersion !== expectedVersion) return false;
+  const choice = rulesChoice(world, c);
+  if (!choice) return false;
+  startControlled(world, c, choice, 'rules');
   return true;
 }
 
@@ -184,6 +199,10 @@ function dropIntent(world: World, c: Chimp): void {
 function loopGate(world: World, c: Chimp, list: Candidate[]): boolean {
   if (!list[0] || list[0].action === 'dead') return false;
   const x = ix(c), it = x.rgIntent;
+  if (it && withholdMemory(world, c) && hiddenFruitTrip(c, it.action, it.targetId)) {
+    delete x.rgIntent;
+    return false;
+  }
   if (!it) { if (loopTap.gate) loopTap.gate(c, 'no-intent'); return false; }
   const g = gate(world, c, it, list);
   if (typeof g === 'string') { delete x.rgIntent; if (loopTap.gate) loopTap.gate(c, g); return false; }
@@ -258,4 +277,57 @@ export function kernelStep(world: World, c: Chimp, kernel: SyncKernel): StepResu
   if (result.by === 'rules') { dropIntent(world, c); decideByRules(world, c); }
   if (kernelTap.fn) kernelTap.fn(c, result);
   return result;
+}
+
+export function setModelMode(world: World, mode: ModelPolicy['mode']): ModelPolicy['mode'] {
+  if (paramsOf(world).resourceTargets === 1 && mode !== 'off') mode = 'lockstep';
+  world.modelPolicy.mode = mode;
+  return mode;
+}
+
+export function resolveWaitingByRules(world: World): void {
+  for (const c of world.chimps) if (c.alive && c.awaitingDecisionSince !== null) resolveByRules(world, c.id);
+}
+
+export function setModelRoster(world: World, ids: readonly number[]): void {
+  const members = new Set(ids);
+  for (const chimp of world.chimps) {
+    const next = members.has(chimp.id) ? 'model' : 'rules';
+    const parked = chimp.controller === 'model' && next === 'rules' && chimp.alive && chimp.awaitingDecisionSince !== null;
+    chimp.controller = next;
+    // A chimp leaving the roster while parked must not wait for an answer that will never come.
+    if (parked) resolveByRules(world, chimp.id);
+  }
+}
+
+export function settlePeriodicBout(world: World, c: Chimp, nextPollTick: number): void {
+  const x = ix(c);
+  setRest(world, c, 'Waiting for the next poll');
+  delete x.rgIntent;
+  x.finished = false;
+  x.intr = '';
+  c.awaitingDecisionSince = null;
+  c.nextDecision = x.actEnd = nextPollTick * TICK_HOURS;
+}
+
+export function preparePeriodicBout(world: World, c: Chimp, nextPollTick: number): void {
+  const x = ix(c);
+  if (x.rgIntent) delete x.rgIntent;
+  if (x.intr && x.seenAt !== world.time) perceive(world, c);
+  x.intr = '';
+  if (x.finished || x.actEnd <= world.time || (c.action !== 'rest' &&
+    !findCandidate(resourceEligibleActions(world, c), c.action, c.targetId))) {
+    settlePeriodicBout(world, c, nextPollTick);
+  } else c.nextDecision = x.actEnd;
+}
+
+export function openPeriodicPoll(world: World, c: Chimp): void {
+  const x = ix(c), P = paramsOf(world);
+  if (x.seenAt !== world.time) perceive(world, c);
+  if (P.observeV5 === 1) ownAsk(world, c, !!x.intr, false, P);
+  x.intr = '';
+  delete x.rgIntent;
+  c.decisionVersion++;
+  getEligibleActions(world, c);
+  c.awaitingDecisionSince = world.time;
 }

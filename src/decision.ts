@@ -1,6 +1,7 @@
 import { applyDecision, resolveByRules } from './simulation';
-import { buildRequest } from './sim/request';
-import { secondRequest } from './sim/decide';
+import { flatContextError } from './sim/legal';
+import { buildLegalRequest, buildRequest } from './sim/request';
+import { secondRequest, setModelMode, setModelRoster, resolveWaitingByRules } from './sim/decide';
 import { decode, optionKey } from './kernel/decode';
 import { r15FocalIds } from './r15-demo';
 import { drivenIds } from './drive/world';
@@ -9,7 +10,7 @@ import { adapterIdentity } from './providers/http';
 import { readAnswer } from './kernel/answer';
 import type { Candidate, Chimp, DecisionContext, ModelPolicy, World } from './types';
 import { httpProvider } from './providers/http';
-import { ProviderError, type DecisionProvider, type ProviderAnswer, type AdapterIdentity } from './providers/types';
+import { ProviderError, type DecisionProvider, type ProviderAnswer, type ProviderId, type AdapterIdentity } from './providers/types';
 
 // The decision loop: model-controlled chimps pause at decision points
 // (awaitingDecisionSince), this loop sends one chimp's local percept at a time
@@ -90,11 +91,12 @@ export function createDecisionController(provider?: DecisionProvider): DecisionC
 export function setDecisionProvider(controller: DecisionController, provider: DecisionProvider): void {
   const state = internal(controller);
   cancelDecisionRequests(controller); state.provider.dispose?.(); state.provider = provider; state.statusPollAt = 0;
-  controller.timeoutMs = provider.id === 'r15' ? 22000 : controller.provider === 'r15' ? 6000 : controller.timeoutMs;
+  controller.timeoutMs = provider.id === 'endor' ? 17000 : provider.id === 'r15' ? 22000
+    : controller.provider === 'endor' || controller.provider === 'r15' ? 6000 : controller.timeoutMs;
   controller.provider = provider.id; controller.providerLabel = provider.label; controller.progress = null;
   controller.ready = false; controller.phase = provider.id === 'browser' ? 'stopped' : 'loading';
   controller.identity = undefined; delete controller.dry;
-  controller.model = provider.id === 'jev' ? 'jev-latest' : provider.id === 'r15' ? 'R15 adapter not loaded' : MODEL_NAME; controller.device = ''; controller.lastError = '';
+  controller.model = provider.id === 'endor' ? 'Endor model pending' : provider.id === 'jev' ? 'jev-latest' : provider.id === 'r15' ? 'R15 adapter not loaded' : MODEL_NAME; controller.device = ''; controller.lastError = '';
   controller.status = idleStatus(controller);
 }
 
@@ -147,13 +149,11 @@ function idleStatus(controller: DecisionController): string {
 // ---------------------------------------------------------------------------
 
 export function setPolicy(controller: DecisionController, world: World, mode: ModelPolicy['mode']): void {
-  if (paramsOf(world).resourceTargets === 1 && mode !== 'off') mode = 'lockstep';
-  world.modelPolicy.mode = mode;
+  mode = setModelMode(world, mode);
   controller.enabled = mode !== 'off';
   if (mode === 'off') {
     cancelDecisionRequests(controller);
-    // Nobody may stay parked waiting for a model that is no longer asked.
-    for (const chimp of world.chimps) if (chimp.alive && chimp.awaitingDecisionSince !== null) resolveByRules(world, chimp.id);
+    resolveWaitingByRules(world);
   }
   controller.status = idleStatus(controller);
 }
@@ -192,21 +192,17 @@ function rosterStale(controller: DecisionController, world: World, ids: number[]
 
 /** Writes chimp.controller for every chimp; focalIds is the resulting model-controlled set. */
 export function setRoster(controller: DecisionController, world: World, roster: Roster, selectedId: number): void {
+  const previous = internal(controller).world;
+  if (previous && previous !== world) cancelDecisionRequests(controller);
   controller.roster = world.modelPolicy.drive ? 'all' : paramsOf(world).resourceTargets === 1 ? 'focal-set' : roster;
   applyRoster(controller, world, rosterIds(world, roster, selectedId));
   internal(controller).world = world;
 }
 
 function applyRoster(controller: DecisionController, world: World, ids: number[]): void {
+  if (controller.provider === 'endor' && controller.busy && !ids.includes(controller.inflightChimpId)) cancelDecisionRequests(controller);
   controller.focalIds = ids;
-  const members = new Set(ids);
-  for (const chimp of world.chimps) {
-    const next = members.has(chimp.id) ? 'model' : 'rules';
-    const parked = chimp.controller === 'model' && next === 'rules' && chimp.alive && chimp.awaitingDecisionSince !== null;
-    chimp.controller = next;
-    // A chimp leaving the roster while parked must not wait for an answer that will never come.
-    if (parked) resolveByRules(world, chimp.id);
-  }
+  setModelRoster(world, ids);
 }
 
 // ---------------------------------------------------------------------------
@@ -305,13 +301,31 @@ export function pumpDecisions(controller: DecisionController, world: World, sele
 
 type BridgeAnswer = ProviderAnswer;
 
+function requestForProvider(id: ProviderId, world: World, chimp: Chimp) {
+  return id === 'endor' ? buildLegalRequest(world, chimp, { flat: true, phaseMenu: false }) : buildRequest(world, chimp);
+}
+
 async function requestDecision(controller: DecisionController, world: World, chimp: Chimp): Promise<void> {
   const state = internal(controller);
-  const request = buildRequest(world, chimp), { context } = request;
+  const provider = state.provider, endor = provider.id === 'endor';
+  const request = requestForProvider(provider.id, world, chimp), { context } = request;
   let { options, rulesIndex } = request;
+  if (endor && options.length === 1) {
+    if (applyDecision(world, chimp.id, options[0], 'decide', context.version)) {
+      state.waitingSince.delete(chimp.id);
+      controller.status = `${chimp.name} → ${describeOption(world, options[0])} (only option)`;
+    } else fallBack(controller, world, chimp, 'engine rejected the only option', true);
+    return;
+  }
   if (options.length < 2) { fallBack(controller, world, chimp, 'fewer than two options', true); return; }
+  if (endor) {
+    const error = flatContextError(context);
+    if (error) { fallBack(controller, world, chimp, 'invalid flat context: ' + error, true); return; }
+  }
   const generation = controller.generation;
   const version = context.version;
+  const fresh = () => state.world === world && state.provider === provider && controller.generation === generation
+    && chimp.alive && chimp.controller === 'model' && chimp.awaitingDecisionSince !== null && chimp.decisionVersion === version;
   const resource = context.resourceChoice !== undefined;
   const identity = controller.identity;
   const abort = new AbortController();
@@ -331,7 +345,7 @@ async function requestDecision(controller: DecisionController, world: World, chi
     failure = ''; answer = {}; status = 0; state.requestAt = Date.now();
     try {
       if (resource && (controller.provider !== 'r15' || !identity)) throw new Error('R15 decisions require verified R15 weights');
-      answer = await state.provider.decide(ctx, abort.signal);
+      answer = await provider.decide(ctx, abort.signal);
       if (resource) {
         const loaded = adapterIdentity(answer.identity);
         if (!loaded || !identity || loaded.adapter !== identity.adapter || loaded.sha256 !== identity.sha256 || loaded.packetVersion !== identity.packetVersion)
@@ -357,10 +371,17 @@ async function requestDecision(controller: DecisionController, world: World, chi
     if (!failure) { try { another = more(answer); } catch (error) { failure = error instanceof Error ? error.message : 'invalid second request'; } }
     if (failure || !another) { controller.busy = false; controller.inflightChimpId = -1; state.abort = null; state.requestAt = null; }
     clock = Date.now();
+    if (endor && !fresh()) {
+      controller.discarded++;
+      trace.discardedReason = 'Endor decision expired';
+      pushTrace(controller, trace);
+      return false;
+    }
     if (failure) {
       controller.lastError = failure;
       if (resource) { trace.discardedReason = failure; trace.model = controller.model; pushTrace(controller, trace); }
-      if (typeof answer.phase === 'string' && answer.phase !== 'ready') { controller.ready = false; controller.phase = answer.phase; controller.backoffUntil = clock + 2000; }
+      if (endor && status === 429) controller.backoffUntil = clock + 10000;
+      else if (typeof answer.phase === 'string' && answer.phase !== 'ready') { controller.ready = false; controller.phase = answer.phase; controller.backoffUntil = clock + 2000; }
       else if (status === 429) { controller.backoffUntil = clock + (controller.provider === 'jev' ? 10000 : 100); return false; } // someone else holds the worker; retry soon, timeout still applies
       else controller.backoffUntil = clock + (status === 400 ? 1000 : 3000);
       if (chimp.alive && chimp.awaitingDecisionSince !== null && chimp.decisionVersion === version) fallBack(controller, world, chimp, `model error: ${failure}`, true);
@@ -385,12 +406,15 @@ async function requestDecision(controller: DecisionController, world: World, chi
     trace.note = `activity chosen first: ${describeOption(world, kind)}`;
   }
   // the answer check every kernel shares (src/kernel/answer.ts, stage R1)
+  if (endor && !fresh()) return;
   const read = readAnswer(answer, options.length);
   trace.latencyMs = typeof answer.latencyMs === 'number' ? answer.latencyMs : (typeof performance !== 'undefined' ? performance.now() : Date.now()) - started;
   trace.inputTokens = typeof answer.inputTokens === 'number' ? answer.inputTokens : 0;
   controller.latencyMs = trace.latencyMs; controller.inputTokens = trace.inputTokens;
   if (typeof answer.device === 'string' && answer.device) controller.device = answer.device;
-  if (!read) {
+  if (!read || (endor && ((answer.index !== undefined && answer.index !== read.index)
+    || (answer.choice !== undefined && answer.choice !== 'c' + read.index)
+    || Math.abs(read.probabilities.reduce((sum, p) => sum + p, 0) - 1) > 0.01))) {
     controller.lastError = 'Model answer did not match the submitted options'; controller.backoffUntil = clock + 1000;
     trace.discardedReason = 'invalid model answer'; controller.discarded++; pushTrace(controller, trace);
     if (chimp.alive && chimp.awaitingDecisionSince !== null && chimp.decisionVersion === version) fallBack(controller, world, chimp, 'invalid model answer', true);
@@ -410,13 +434,14 @@ async function requestDecision(controller: DecisionController, world: World, chi
   // If the chimp is still waiting at this decision point, still ours, and the choice is still legal now,
   // apply it to the newer state: applyDecision re-checks the pair against a freshly computed eligible list.
   const stillWaiting = chimp.alive && chimp.controller === 'model' && chimp.awaitingDecisionSince !== null;
-  if (!resource && !trace.applied && stillWaiting && chimp.decisionVersion !== version) {
+  if (!endor && !resource && !trace.applied && stillWaiting && chimp.decisionVersion !== version) {
     trace.applied = applyDecision(world, chimp.id, choice, 'decide', chimp.decisionVersion);
     if (trace.applied) { trace.note = `${trace.note ? `${trace.note}; ` : ''}applied to newer state (still legal)`; controller.revalidated++; }
   }
   const verb = describeOption(world, choice);
   const confidence = Math.round(probabilities[index] * 100);
   if (trace.applied) {
+    state.waitingSince.delete(chimp.id);
     controller.applied++;
     controller.status = `${chimp.name} → ${verb} (${confidence}%)${!rulesOption ? '' : rulesIndex === index ? ' · rules agree' : ` · rules: ${describeOption(world, rulesOption)}`}`;
   } else {

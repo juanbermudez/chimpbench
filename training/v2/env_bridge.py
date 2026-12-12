@@ -7,10 +7,25 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Callable
+from typing import Any, Callable, TypedDict
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class AblationConfig(TypedDict, total=False):
+    noEndocrine: bool
+    noMemory: bool
+    periodicPollingTicks: int
+    rulesPolicy: bool
+
+
+def check_response(resp: dict[str, Any]) -> None:
+    done, batch = resp.get("done"), resp.get("batch")
+    if type(done) is not bool or not isinstance(batch, list) or done == bool(batch):
+        raise ValueError("Worker returned inconsistent done and batch")
+    if done and (not isinstance(resp.get("stats"), list) or not isinstance(resp.get("terminalRewards"), list)):
+        raise ValueError("Incomplete terminal response")
 
 
 @dataclass
@@ -82,6 +97,8 @@ class VecEnvBridge:
         resp = json.loads(line)
         if not resp.get("ok"):
             raise RuntimeError(f"Worker error: {resp.get('error', 'unknown')}")
+        if payload["cmd"] in ("init", "reset", "step"):
+            check_response(resp)
         return resp
 
     def init(self) -> dict[str, Any]:
@@ -136,15 +153,15 @@ def collect_rollout(
     back onto each chimp's previous decision transition (including terminal rewards).
     """
     resp = bridge.reset(seeds) if reset_first else bridge.init()
-    batch: list[dict[str, Any]] = resp.get("batch", [])
-    done = bool(resp.get("done", False))
+    check_response(resp)
 
     transitions: list[Transition] = []
     # Map (worldIdx, chimpId) -> index of last Stage-1/Stage-2 transition awaiting realized bout reward
     last_open: dict[tuple[int, int], list[int]] = {}
     batches = 0
 
-    while not done and batch:
+    while not resp["done"]:
+        batch = resp["batch"]
         batches += 1
         decisions = policy_fn(batch)
         if len(decisions) != len(batch):
@@ -152,6 +169,8 @@ def collect_rollout(
 
         actions: list[dict[str, int]] = []
         for item, (chosen_idx, probs) in zip(batch, decisions):
+            if type(chosen_idx) is not int or not 0 <= chosen_idx < item["numOptions"]:
+                raise ValueError("Invalid action index")
             key = (int(item["worldIdx"]), int(item["chimpId"]))
             prev_reward = float(item.get("prevReward", 0.0))
             if prev_reward != 0.0 and key in last_open:
@@ -186,8 +205,7 @@ def collect_rollout(
             actions.append({"reqId": int(item["reqId"]), "index": int(chosen_idx)})
 
         resp = bridge.step(actions)
-        batch = resp.get("batch", [])
-        done = bool(resp.get("done", False))
+        check_response(resp)
 
     # Assign terminal bout rewards at horizon end
     for term in resp.get("terminalRewards", []):

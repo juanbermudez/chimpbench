@@ -4,7 +4,8 @@ import type { KernelRequest } from '../kernel/types';
 import { buildPacketV2, type EndorDecisionPacket } from '../kernel/packet-v2';
 import { createWorld, tickWorld } from '../simulation';
 import { rulesChoice } from '../sim/candidates';
-import { applyDecision, resolveByRules } from '../sim/decide';
+import { setModelControl } from '../sim/control';
+import { applyDecision, applyRolloutRules, resolveByRules } from '../sim/decide';
 import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
 import { optionKind, same } from '../sim/menu';
 import { TICK_HOURS } from '../sim/state';
@@ -18,6 +19,10 @@ import { observeTensor, type TensorObservation } from './tensor';
 export const TICKS_PER_DAY = Math.round(24 / TICK_HOURS); // 5760
 
 export interface VecEnvConfig {
+  noEndocrine?: boolean;
+  noMemory?: boolean;
+  periodicPollingTicks?: number;
+  rulesPolicy?: boolean;
   /** Seeds for the N parallel worlds (length determines N). */
   seeds: number[];
   /** Rules burn-in days before handing adults to the learned policy (default 1). */
@@ -110,6 +115,8 @@ interface WorldSlot {
   stage2Decisions: number;
   fallbacks: number;
   rewardSum: number;
+  rewardNoEndoSum: number;
+  lastNoEndo: Map<number, HomeostaticSnapshot>;
   rewardCount: number;
   /** Per-chimp last homeostatic snapshot for bout-level drive-reduction credit assignment. */
   lastSnap: Map<number, HomeostaticSnapshot>;
@@ -147,7 +154,13 @@ const V2_BASE_SWITCHES: Record<string, number> = {
   kernelGate: 1,
 };
 
+function checkSeeds(seeds: number[]): void {
+  if (!Array.isArray(seeds) || !seeds.length || !seeds.every(seed => Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff))
+    throw new Error('Expected at least one unsigned 32-bit seed');
+}
+
 export class VectorizedChimpEnv {
+  private readonly noEndoWeights: RewardWeights;
   private readonly cfg: Required<Omit<VecEnvConfig, 'paramOverrides' | 'rewardWeights'>> & {
     paramOverrides: Record<string, number>;
     rewardWeights: RewardWeights;
@@ -157,8 +170,28 @@ export class VectorizedChimpEnv {
   private nextReqId = 1;
 
   constructor(config: VecEnvConfig) {
-    if (!config.seeds.length) throw new Error('VecEnvConfig requires at least one seed');
+    checkSeeds(config.seeds);
+    for (const key of ['noEndocrine', 'noMemory', 'rulesPolicy', 'includeRulesAction', 'includeTensor', 'includePacket', 'flatMenu', 'phaseMenu'] as const) {
+      if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error('Invalid ' + key);
+    }
+    for (const key of ['maxBatchSize', 'maxTicksPerSweep', 'periodicPollingTicks', 'batchWindowTicks'] as const) {
+      const n = config[key];
+      if (n !== undefined && (!Number.isSafeInteger(n) || n < (key.startsWith('max') ? 1 : 0))) throw new Error('Invalid ' + key);
+    }
+    for (const key of ['burnInDays', 'horizonDays', 'minAge'] as const) {
+      const n = config[key];
+      if (n !== undefined && (!Number.isFinite(n) || n < 0)) throw new Error('Invalid ' + key);
+    }
+    const end = Math.round((config.burnInDays ?? 1) * TICKS_PER_DAY) + Math.round((config.horizonDays ?? 3) * TICKS_PER_DAY);
+    if (!Number.isSafeInteger(end + (config.periodicPollingTicks ?? 0)) || Math.round((config.horizonDays ?? 3) * TICKS_PER_DAY) < 1)
+      throw new Error('Invalid rollout tick range');
+    if (config.periodicPollingTicks && config.batchWindowTicks) throw new Error('Periodic polling requires a zero batch window');
+    if (config.rulesPolicy && config.includeRulesAction) throw new Error('Rules policy cannot use projected teacher labels');
     this.cfg = {
+      noEndocrine: config.noEndocrine ?? false,
+      noMemory: config.noMemory ?? false,
+      rulesPolicy: config.rulesPolicy ?? false,
+      periodicPollingTicks: config.periodicPollingTicks ?? 0,
       seeds: [...config.seeds],
       burnInDays: config.burnInDays ?? 1,
       horizonDays: config.horizonDays ?? 3,
@@ -174,6 +207,7 @@ export class VectorizedChimpEnv {
       rewardWeights: config.rewardWeights ?? DEFAULT_HOMEOSTATIC_WEIGHTS,
       paramOverrides: config.paramOverrides ?? {},
     };
+    this.noEndoWeights = { ...this.cfg.rewardWeights, affiliation: 0, arousal: 0 };
     this.reset();
   }
 
@@ -182,7 +216,8 @@ export class VectorizedChimpEnv {
 
   /** Reset all N worlds (optionally with fresh seeds) and run rules burn-in. */
   reset(newSeeds?: number[]): void {
-    const seeds = newSeeds?.length ? newSeeds : this.cfg.seeds;
+    const seeds = newSeeds === undefined ? this.cfg.seeds : newSeeds;
+    checkSeeds(seeds);
     this.activePending.clear();
     this.nextReqId = 1;
     this.worlds = seeds.map((seed, worldIdx) => this.initWorld(seed, worldIdx));
@@ -191,13 +226,17 @@ export class VectorizedChimpEnv {
   private initWorld(seed: number, worldIdx: number): WorldSlot {
     const world = createWorld(seed, {
       profile: 'field',
-      params: { ...workingBase, ...V2_BASE_SWITCHES, ...this.cfg.paramOverrides },
+      params: { ...workingBase, ...V2_BASE_SWITCHES, ...this.cfg.paramOverrides, ...(this.cfg.noEndocrine ? { endoStates: 0 } : {}) },
     });
     const burnTicks = Math.max(0, Math.round(this.cfg.burnInDays * TICKS_PER_DAY));
     for (let t = 0; t < burnTicks; t++) tickWorld(world);
 
-    // Hand all living individuals aged >= minAge to lockstep model control.
-    world.modelPolicy = { ...world.modelPolicy, mode: 'lockstep' };
+    const every = this.cfg.periodicPollingTicks;
+    setModelControl(world, this.cfg.minAge, {
+      noMemory: this.cfg.noMemory,
+      schedule: every ? { kind: 'periodic', startTick: world.tick, every } : { kind: 'event' },
+    });
+    const lastNoEndo = new Map<number, HomeostaticSnapshot>();
     let aliveStart = 0;
     const lastSnap = new Map<number, HomeostaticSnapshot>();
     const lastPos = new Map<number, [number, number]>();
@@ -206,18 +245,14 @@ export class VectorizedChimpEnv {
     const segPathM = new Map<number, number>();
 
     for (const c of world.chimps) {
-      if (!c.alive) continue;
-      if (c.age >= this.cfg.minAge) {
-        c.controller = 'model';
-        aliveStart++;
-        lastSnap.set(c.id, snapshotHomeostasis(world, c, this.cfg.rewardWeights));
-        lastPos.set(c.id, [c.position[0], c.position[2]]);
-        distM.set(c.id, 0);
-        segStart.set(c.id, [c.position[0], c.position[2]]);
-        segPathM.set(c.id, 0);
-      } else {
-        c.controller = 'rules';
-      }
+      if (!c.alive || c.controller !== 'model') continue;
+      aliveStart++;
+      lastSnap.set(c.id, snapshotHomeostasis(world, c, this.cfg.rewardWeights));
+      lastNoEndo.set(c.id, snapshotHomeostasis(world, c, this.noEndoWeights));
+      lastPos.set(c.id, [c.position[0], c.position[2]]);
+      distM.set(c.id, 0);
+      segStart.set(c.id, [c.position[0], c.position[2]]);
+      segPathM.set(c.id, 0);
     }
 
     const startTick = world.tick;
@@ -234,6 +269,7 @@ export class VectorizedChimpEnv {
       stage2Decisions: 0,
       fallbacks: 0,
       rewardSum: 0,
+      rewardNoEndoSum: 0, lastNoEndo,
       rewardCount: 0,
       lastSnap,
       distM,
@@ -306,6 +342,9 @@ export class VectorizedChimpEnv {
     slot.lastSnap.set(c.id, curr);
     if (!prev) return 0;
     const r = computeHomeostaticReward(prev, curr, this.cfg.rewardWeights);
+    const noEndo = snapshotHomeostasis(slot.world, c, this.noEndoWeights);
+    slot.rewardNoEndoSum += computeHomeostaticReward(slot.lastNoEndo.get(c.id)!, noEndo, this.noEndoWeights);
+    slot.lastNoEndo.set(c.id, noEndo);
     slot.rewardSum += r;
     slot.rewardCount++;
     return r;
@@ -353,6 +392,44 @@ export class VectorizedChimpEnv {
     return out;
   }
 
+  meanRewardNoEndoTerms(): number[] {
+    return this.worlds.map(s => s.rewardCount ? Math.round(10000 * s.rewardNoEndoSum / s.rewardCount) / 10000 : 0);
+  }
+
+  private fallback(slot: WorldSlot, chimpId: number): void {
+    if (!resolveByRules(slot.world, chimpId)) throw new Error('Unsettled decision for chimp ' + chimpId);
+    slot.fallbacks++;
+  }
+
+  private collectRulesEpisode(): PendingDecisionItem[] {
+    for (const slot of this.worlds) {
+      while (slot.world.tick < slot.endTick) {
+        tickWorld(slot.world);
+        this.recordTickTelemetry(slot);
+        for (const c of this.waitingChimps(slot.world)) {
+          this.settleReward(slot, c);
+          if (applyRolloutRules(slot.world, c.id, c.decisionVersion)) slot.decisions++;
+          else this.fallback(slot, c.id);
+        }
+      }
+      slot.done = true;
+    }
+    return [];
+  }
+
+  private enqueue(slot: WorldSlot, c: Chimp, batch: PendingDecisionItem[]): void {
+    const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
+    if (!req.options.length) return this.fallback(slot, c.id);
+    if (req.options.length === 1) {
+      const target = legalTargetRequest(req, 0);
+      if (target) batch.push(this.makeItem(slot, c, 'target', target, this.settleReward(slot, c)));
+      else if (applyDecision(slot.world, c.id, req.options[0], 'decide', req.context.version)) slot.decisions++;
+      else this.fallback(slot, c.id);
+      return;
+    }
+    batch.push(this.makeItem(slot, c, 'kind', req, this.settleReward(slot, c)));
+  }
+
   /**
    * Advance all non-done worlds until either every active world has waiting decision(s),
    * maxBatchSize is reached, or all worlds complete their horizon.
@@ -361,6 +438,7 @@ export class VectorizedChimpEnv {
     if (this.activePending.size > 0) {
       throw new Error(`Cannot collectBatch while ${this.activePending.size} pending decisions are unanswered`);
     }
+    if (this.cfg.rulesPolicy) return this.collectRulesEpisode();
     const batch: PendingDecisionItem[] = [];
     const busyWorlds = new Set<number>();
 
@@ -377,105 +455,32 @@ export class VectorizedChimpEnv {
     }
     if (batch.length >= this.cfg.maxBatchSize) return batch;
 
-    // 2. Sweep worlds forward until each active world hits a decision point or completes.
-    for (const slot of this.worlds) {
-      if (slot.done || batch.length >= this.cfg.maxBatchSize) continue;
-      if (busyWorlds.has(slot.worldIdx) || slot.queuedStage2.length) continue;
-
-      let ticks = 0;
-      let waiting = this.waitingChimps(slot.world);
-      while (!waiting.length && slot.world.tick < slot.endTick && ticks < this.cfg.maxTicksPerSweep) {
-        tickWorld(slot.world);
-        this.recordTickTelemetry(slot);
-        ticks++;
-        waiting = this.waitingChimps(slot.world);
-      }
-      // Optional short accumulation window so multiple chimps per world flush together in one fat Endor batch.
-      if (waiting.length > 0 && this.cfg.batchWindowTicks > 0) {
-        let extra = 0;
-        while (extra < this.cfg.batchWindowTicks && slot.world.tick < slot.endTick && waiting.length < 32) {
-          tickWorld(slot.world);
-          this.recordTickTelemetry(slot);
-          extra++;
-          waiting = this.waitingChimps(slot.world);
-        }
-      }
-
-      if (slot.world.tick >= slot.endTick && !waiting.length) {
-        slot.done = true;
-        continue;
-      }
-
-      for (const c of waiting) {
-        if (batch.length >= this.cfg.maxBatchSize) break;
-        // Skip if already pending in this batch
-        const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
-        if (req.options.length === 0) {
-          resolveByRules(slot.world, c.id);
-          slot.fallbacks++;
-          continue;
-        }
-        if (req.options.length === 1) {
-          // Only one legal kind: check if it has multiple Stage-2 targets, else apply immediately.
-          const stage2 = legalTargetRequest(req, 0);
-          if (stage2) {
-            const reward = this.settleReward(slot, c);
-            batch.push(this.makeItem(slot, c, 'target', stage2, reward));
-          } else {
-            const ok = applyDecision(slot.world, c.id, req.options[0], 'decide', req.context.version);
-            if (!ok) { resolveByRules(slot.world, c.id); slot.fallbacks++; }
-            else slot.decisions++;
-          }
-          continue;
-        }
-        const reward = this.settleReward(slot, c);
-        batch.push(this.makeItem(slot, c, 'kind', req, reward));
-      }
-    }
-
-    // If sweep hit maxTicksPerSweep before any world parked, keep stepping active worlds until a decision or completion.
-    while (batch.length === 0 && !this.allDone) {
-      let progressed = false;
+    let firstSweep = true;
+    do {
       for (const slot of this.worlds) {
-        if (slot.done || busyWorlds.has(slot.worldIdx) || slot.queuedStage2.length) continue;
+        if (slot.done || busyWorlds.has(slot.worldIdx)) continue;
+        if (firstSweep && batch.length >= this.cfg.maxBatchSize) break;
         let waiting = this.waitingChimps(slot.world);
-        let ticks = 0;
-        while (!waiting.length && slot.world.tick < slot.endTick && ticks < this.cfg.maxTicksPerSweep) {
+        for (let ticks = 0; !waiting.length && slot.world.tick < slot.endTick && ticks < this.cfg.maxTicksPerSweep; ticks++) {
           tickWorld(slot.world);
           this.recordTickTelemetry(slot);
-          ticks++;
-          progressed = true;
           waiting = this.waitingChimps(slot.world);
         }
-        if (slot.world.tick >= slot.endTick && !waiting.length) {
-          slot.done = true;
-          continue;
+        if (firstSweep && waiting.length) {
+          for (let extra = 0; extra < this.cfg.batchWindowTicks && slot.world.tick < slot.endTick && waiting.length < 32; extra++) {
+            tickWorld(slot.world);
+            this.recordTickTelemetry(slot);
+            waiting = this.waitingChimps(slot.world);
+          }
         }
+        if (slot.world.tick >= slot.endTick && !waiting.length) slot.done = true;
         for (const c of waiting) {
           if (batch.length >= this.cfg.maxBatchSize) break;
-          const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
-          if (req.options.length <= 1) {
-            const stage2 = req.options.length === 1 ? legalTargetRequest(req, 0) : null;
-            if (stage2) {
-              const reward = this.settleReward(slot, c);
-              batch.push(this.makeItem(slot, c, 'target', stage2, reward));
-            } else if (req.options.length === 1) {
-              const ok = applyDecision(slot.world, c.id, req.options[0], 'decide', req.context.version);
-              if (!ok) { resolveByRules(slot.world, c.id); slot.fallbacks++; }
-              else slot.decisions++;
-            } else {
-              resolveByRules(slot.world, c.id);
-              slot.fallbacks++;
-            }
-          } else {
-            const reward = this.settleReward(slot, c);
-            batch.push(this.makeItem(slot, c, 'kind', req, reward));
-          }
+          this.enqueue(slot, c, batch);
         }
       }
-      if (!progressed && batch.length === 0) break;
-    }
-
+      firstSweep = false;
+    } while (!batch.length && !this.allDone);
     return batch;
   }
 
@@ -487,7 +492,8 @@ export class VectorizedChimpEnv {
       this.activePending.delete(act.reqId);
 
       const slot = this.worlds[pending.worldIdx];
-      const idx = Math.max(0, Math.min(pending.request.options.length - 1, Math.floor(act.index)));
+      const idx = act.index;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= pending.request.options.length) throw new Error('Invalid option index');
 
       if (pending.stage === 'kind' && pending.stage1Request) {
         const stage2 = legalTargetRequest(pending.stage1Request, idx);
@@ -500,8 +506,7 @@ export class VectorizedChimpEnv {
       const chosen: Candidate = pending.request.options[idx];
       const ok = applyDecision(slot.world, pending.chimpId, chosen, 'decide', pending.request.context.version);
       if (!ok) {
-        resolveByRules(slot.world, pending.chimpId);
-        slot.fallbacks++;
+        this.fallback(slot, pending.chimpId);
       } else {
         slot.decisions++;
         if (pending.stage === 'target') slot.stage2Decisions++;

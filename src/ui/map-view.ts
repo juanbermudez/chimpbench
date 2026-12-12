@@ -6,6 +6,12 @@
 export interface MapView { zoom: number; x: number; z: number }
 
 export const MAP_ZOOM_MAX = 8;
+
+export function gridStep(size: number, zoom: number): number {
+  const raw = size / zoom / 8, mag = 10 ** Math.floor(Math.log10(raw));
+  return raw <= mag ? mag : raw <= 2 * mag ? 2 * mag : raw <= 5 * mag ? 5 * mag : 10 * mag;
+}
+
 const NOTCH = 1.25;   // zoom per wheel notch
 
 /** World coordinate → map pixel along an axis `px` pixels long. At 1× (mid 0) this is exactly (v / size + 0.5) · px. */

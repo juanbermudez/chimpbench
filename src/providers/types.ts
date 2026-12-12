@@ -1,6 +1,14 @@
 import type { DecisionContext } from '../types';
 
-export type ProviderId = 'browser' | 'server' | 'jev' | 'r15';
+export const PROVIDERS = [
+  { id: 'browser', label: 'Browser GLiNER' },
+  { id: 'server', label: 'Server GLiNER' },
+  { id: 'jev', label: 'Jev API' },
+  { id: 'r15', label: 'R15 trained resources' },
+  { id: 'endor', label: 'Endor' },
+] as const;
+export type ProviderId = (typeof PROVIDERS)[number]['id'];
+export type HttpProviderId = Exclude<ProviderId, 'browser'>;
 export interface AdapterIdentity { adapter: string; sha256: string; packetVersion: string }
 export interface ProviderStatus {
   ready: boolean; phase: string; error?: string; model?: string; device?: string; progress?: number; identity?: AdapterIdentity;
@@ -22,6 +30,3 @@ export interface DecisionProvider {
 export class ProviderError extends Error {
   constructor(message: string, readonly status = 0, readonly phase?: string) { super(message); }
 }
-export const PROVIDERS: { id: ProviderId; label: string }[] = [
-  { id: 'browser', label: 'Browser GLiNER' }, { id: 'server', label: 'Server GLiNER' }, { id: 'jev', label: 'Jev API' }, { id: 'r15', label: 'R15 trained resources' },
-];

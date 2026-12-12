@@ -1,3 +1,4 @@
+import { withholdMemory } from './control';
 import type { Action, Candidate, Chimp, Tree, Troop, World } from '../types';
 import { assessOdds, bond, dominates, isAdultMale, maternalKin, rankLabel, rankedMale, strength, winOdds } from './hierarchy';
 import { IMPULSE_ESCALATE, IMPULSE_GANG, IMPULSE_HUNT, IMPULSE_INFANTICIDE, IMPULSE_PATROL, IMPULSE_RAIN, IMPULSE_TRANSFER } from './perception';
@@ -340,6 +341,7 @@ export function computeCandidates(world: World, c: Chimp, out: Candidate[], reso
   curEnd = x.actEnd; curDone = x.finished;
   curSilent = P.patrolSilence === 1 && c.action === 'patrol' && x.v !== V.APPROACH && !!simOf(world).patrols[c.troopId];
   if (!c.alive) { resourceSlots = undefined; openedSlots = undefined; out.push({ action: 'dead', targetId: -1, score: 1, reason: 'Life ended' }); return out; }
+  const noMemory = withholdMemory(world, c);
   const st = stampTrees(world, c, x);
   const idx = index(world);
   const byId = idx.byId;
@@ -580,7 +582,7 @@ export function computeCandidates(world: World, c: Chimp, out: Candidate[], reso
     _mem.length = 0; _rk.length = 0; _dk.length = 0; _bl.length = 0;
     const minD = P.memoryTreeMinM;
     for (let _i3 = 0; _i3 < c.memory.length; _i3++) { const m = c.memory[_i3];
-      if (m.kind === 'tree' && time - m.seenAt < P.memTravelHorizonH && !stamped(_sight, m.entityId, st)) {
+      if (!noMemory && m.kind === 'tree' && time - m.seenAt < P.memTravelHorizonH && !stamped(_sight, m.entityId, st)) {
         const t = idx.treeById.get(m.entityId); if (!t) continue;
         const d = Math.hypot(m.position[0] - px, m.position[2] - pz);
         if (d < P.memoryTreeMinM) continue;
@@ -598,7 +600,7 @@ export function computeCandidates(world: World, c: Chimp, out: Candidate[], reso
       }
     }
     // stage C7a (field): the community's best-known productive trees, valued by expectation unless seen (foraging.ts)
-    const known = s.knownTrees?.[c.troopId];
+    const known = noMemory ? undefined : s.knownTrees?.[c.troopId];
     let kt = known && _knownTrees.get(known);
     if (known && !kt) { kt = []; for (let i = 0; i < known.length; i += 2) kt.push(idx.treeById.get(known[i])); _knownTrees.set(known, kt); }
     // stage E3h (tripBeliefs bit 1; tripbelief.ts): a listed crown the animal saw within memTravelHorizonH is valued by that
@@ -676,7 +678,7 @@ export function computeCandidates(world: World, c: Chimp, out: Candidate[], reso
       if (!(d > minD)) return false;
       const caller = byId.get(callerId), alive = !!caller && caller.alive;
       let v = alive ? (P.companyMargin === 1 ? Math.max(0, companyValue(c, caller!, P) - presentCompany(world, c, P)) : companyValue(c, caller!, P)) : 0;
-      const t = jt !== undefined && jt > 0 ? idx.treeById.get(jt) : undefined;
+      const t = jt !== undefined && jt > 0 && (!noMemory || x.trees.includes(jt)) ? idx.treeById.get(jt) : undefined;
       let bel: number[] | null = null;
       if (t) {
         const inSight = stamped(_sight, t.id, st), crop = inSight ? (P.patchEcology === 1 ? fruitAt(world, t) : t.fruit) : (x.treeCrop?.[t.id] ?? 0.2);
@@ -842,8 +844,9 @@ export function computeCandidates(world: World, c: Chimp, out: Candidate[], reso
       // stage C13e: the joint trip has a tree as its goal, so it needs no minimum distance to the leader (at the departure
       // cue the leader is still next to its companions); its value is the join value, no longer near-automatic
       const her = Math.max(oestrusOf(o), oestrusOf(L)); // a female in oestrus who travels off, or whose leader does
-      if (P.joinChoice === 1 && trip) { const jv = joinValue(L!) + (cohesion ? 0 : her); offer('travel', L!.targetId, jv, V.TREE, L!.id, cohesion ? destBel : null); }
-      else if (d > P.partyFollowMinM) {
+      const hidden = noMemory && trip && !x.trees.includes(L.targetId);
+      if (!hidden && P.joinChoice === 1 && trip) { const jv = joinValue(L!) + (cohesion ? 0 : her); offer('travel', L!.targetId, jv, V.TREE, L!.id, cohesion ? destBel : null); }
+      else if (!hidden && d > P.partyFollowMinM) {
       // stage E5a (cohesionValue): following is worth the followed animal's company less the walk (tripCost's energetic
       // distance scale), in place of the tuned base, bond and male weights; the hoo adds no value
       const F = L ?? o;
@@ -884,7 +887,7 @@ export function computeCandidates(world: World, c: Chimp, out: Candidate[], reso
   if (P.joinChoice === 1 && partyOn(P) && P.partyJoinTrip === 1 && P.travelHoo === 1 && !carried && c.age >= 5 && !night
     && x.hooFrom !== undefined && time - (x.hooAt ?? NEVER) <= P.travelHooWindowMin / 60 && !x.seen.includes(x.hooFrom)) {
     const L = byId.get(x.hooFrom);
-    if (L && L.alive && L.troopId === c.troopId && L.action === 'travel' && ix(L).v === V.TREE && isTreeId(L.targetId) && dxz(L, px, pz) < P.hearTravelHooM)
+    if (L && L.alive && L.troopId === c.troopId && L.action === 'travel' && ix(L).v === V.TREE && isTreeId(L.targetId) && (!noMemory || x.trees.includes(L.targetId)) && dxz(L, px, pz) < P.hearTravelHooM)
       { const jv = joinValue(L) + (cohesion ? 0 : oestrusOf(L)); offer('travel', L.targetId, jv, V.TREE, L.id, cohesion ? destBel : null); }
   }
 

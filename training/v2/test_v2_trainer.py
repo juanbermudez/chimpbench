@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import contextlib
+import io
 import json
+from unittest import mock
 from pathlib import Path
 import sys
 import tempfile
@@ -10,6 +13,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import eval_ablations as ab
 import endor_eval
 import endor_rl
 
@@ -269,6 +273,113 @@ class TestEndorV2Trainer(unittest.TestCase):
         self.assertEqual(len(res["history"]), 1)
         self.assertGreater(res["history"][0]["trained_datums"], 0)
         self.assertEqual(res["history"][0]["deaths"], 0)
+
+
+class TestAblations(unittest.TestCase):
+    def checkpoint(self):
+        import torch
+        from train_mlp import MicroMlpPolicy
+        with torch.random.fork_rng():
+            torch.manual_seed(7)
+            model = MicroMlpPolicy(45, 34)
+        return dict(obs_dim=45, opt_dim=34, hidden=128, best_dev_score=-0.5, state_dict=model.state_dict())
+
+    def test_paired_real_workers_and_cpu_checkpoint(self):
+        import torch
+        with tempfile.TemporaryDirectory() as directory, mock.patch("socket.socket.connect", side_effect=AssertionError), \
+                mock.patch.dict(sys.modules, {"endor": None}):
+            path = Path(directory) / "trusted.pt"
+            torch.save(self.checkpoint(), path)
+            for backend in (ab.Rules(), ab.Mlp(path)):
+                cfg = ab.RunConfig(backend, (48, 7), 0.002, 0.005, 7)
+                report = ab.evaluate(cfg)
+                self.assertEqual(report, ab.evaluate(cfg))
+                json.dumps(report, allow_nan=False)
+                self.assertEqual((report["spentUsd"], report["upstreamCalls"]), (0, 0))
+                self.assertRegex(report["node"], r"^v\d+\.")
+                self.assertEqual([a["arm"] for a in report["arms"]], list(ab.ARMS))
+                self.assertIn("meanDelta.meanReward", report["arms"][1]["nonComparable"])
+                baseline = report["arms"][0]
+                self.assertFalse(any(baseline["meanDelta"].values()))
+                for i, arm in enumerate(report["arms"]):
+                    self.assertEqual(list(arm["flags"].values()), [i == 1, i == 2, 7 if i == 3 else 0])
+                    self.assertEqual([w["stats"]["seed"] for w in arm["worlds"]], [48, 7])
+                    self.assertIn("meanRewardNoEndoTerms", arm["mean"])
+                    for w, ref in zip(arm["worlds"], baseline["worlds"]):
+                        s = w["stats"]
+                        self.assertEqual(w["delta"]["meanReward"], s["meanReward"] - ref["stats"]["meanReward"])
+                        if backend.policy == "rules":
+                            self.assertEqual(w["policyQueries"], s["decisions"] + s["fallbacks"])
+                            self.assertEqual(w["targetRows"] + w["modelRows"], 0)
+                            self.assertIsNone(arm["modelRowRatio"])
+                        else:
+                            self.assertEqual(w["policyQueries"], w["modelRows"])
+                            self.assertGreaterEqual(w["targetRows"], s["stage2Decisions"])
+                if backend.policy == "mlp":
+                    self.assertGreater(sum(w["targetRows"] for a in report["arms"] for w in a["worlds"]), 0)
+
+    def test_checkpoint_rejections_and_no_pickle_retry(self):
+        import torch
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.pt"
+            with self.assertRaises(ValueError):
+                ab.load_checkpoint(path, 45, 34)
+            path.write_bytes(b"bad")
+            with mock.patch.object(torch, "load", side_effect=TypeError) as load, self.assertRaises(TypeError):
+                ab.load_checkpoint(path, 45, 34)
+            load.assert_called_once_with(mock.ANY, map_location="cpu", weights_only=True)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ab.main(["--policy", "mlp", "--checkpoint", str(path)]), 1)
+            good = self.checkpoint()
+            weights = good["state_dict"]
+            key = "value_head.weight"
+            for diff in [{"obs_dim": 44}, {"opt_dim": True}, {"hidden": 64}, {"best_dev_score": float("inf")},
+                         {"unknown": 0}, {"state_dict": {k: v for k, v in weights.items() if k != key}},
+                         {"state_dict": dict(weights, extra=torch.zeros(1))},
+                         *({"state_dict": {**weights, key: v}} for v in (torch.zeros(1), weights[key].double(),
+                           torch.full_like(weights[key], float("nan")), torch.full_like(weights[key], float("inf"))))]:
+                torch.save({**good, **diff}, path)
+                with self.assertRaises(ValueError):
+                    ab.load_checkpoint(path, 45, 34)
+
+    def test_padding_ties_and_validation(self):
+        import torch
+        row = dict(reqId=1, chimpId=1, worldIdx=0, timeH=0, isDay=True, prevReward=0, stage="kind",
+                   numOptions=2, tensor={"obs": [0.] * 45, "options": [[0.] * 34] * 2})
+        other = dict(row, reqId=2, numOptions=3, tensor={"obs": [0.] * 45, "options": [[0.] * 34] * 3})
+        rows = ab.parse_rows([row, other], 1)
+        model = mock.Mock()
+        model.forward_batch.return_value = (torch.tensor([[-2e9, -2e9, -1e9], [1., 3., 3.]]), None)
+        self.assertEqual(ab.score_batch(model, rows), [0, 1])
+        model.forward_batch.return_value[0][0, 0] = float("nan")
+        with self.assertRaises(ValueError):
+            ab.score_batch(model, rows)
+        for picks in ([1], [1, 2, 1], [1, -1], [2, 0], [0.5, 0], [True, 0]):
+            with self.assertRaises(ValueError):
+                ab.actions(rows, picks)
+        for bad in [row, dict(other, worldIdx=1), dict(other, prevReward=float("inf")), dict(other, numOptions=1)]:
+            with self.assertRaises(ValueError):
+                ab.parse_rows([row, bad], 1)
+        for response in [dict(done=False, batch=[]), dict(done=1, batch=[]), dict(done=True, batch=[]),
+                         dict(done=True, batch=[row], stats=[], terminalRewards=[])]:
+            with self.assertRaises(ValueError):
+                ab.check_response(response)
+
+    def test_live_gate_and_usage_fail_before_worker(self):
+        invalid = [["--policy", "endor"], ["--policy", "endor", "--live"], ["--policy", "endor", "--max-usd", "1"],
+                   ["--policy", "rules", "--live"], ["--policy", "mlp", "--max-usd", "1"],
+                   ["--policy", "rules", "--seeds", "7,7"], ["--policy", "rules", "--seeds", "19"],
+                   ["--policy", "rules", "--days", "nan"], ["--policy", "rules", "--days", "0.0000001"]]
+        for value in ["NaN", "sNaN", "Infinity", "bad", "0", "-1", "1", "1e999999999"]:
+            invalid.append(["--policy", "endor", "--live", "--max-usd", value])
+        with mock.patch.object(ab, "VecEnvBridge") as bridge, mock.patch.dict(sys.modules, {"endor": None}), \
+                mock.patch("socket.socket.connect", side_effect=AssertionError), contextlib.redirect_stderr(io.StringIO()):
+            for args in invalid:
+                with self.assertRaises(SystemExit) as err:
+                    ab.main(args)
+                self.assertEqual(err.exception.code, 2)
+            bridge.assert_not_called()
+        self.assertIsNone(ab.ratio(1, 0))
 
 
 if __name__ == "__main__":
