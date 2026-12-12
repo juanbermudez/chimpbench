@@ -118,6 +118,7 @@ export interface FieldFruitUniform extends THREE.IUniform<THREE.Texture> {
 }
 
 export interface SharedUniforms {
+  uShadowVis: THREE.IUniform<number>;
   uCanopyBounce: THREE.IUniform<THREE.Vector4>;
   uFeed: THREE.IUniform<THREE.Vector4[]>;
   uFeedCount: THREE.IUniform<number>;
@@ -200,6 +201,7 @@ vec3 territoryGlow( vec2 p ) {
 
 export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture): SharedUniforms {
   return {
+    uShadowVis: { value: 1 },
     uCanopyBounce: { value: new THREE.Vector4(0, 0, 0, 0) },
     uFeed: { value: Array.from({ length: MAX_FEED }, () => new THREE.Vector4(0, 0, 0, 0)) },
     uFeedCount: { value: 0 },
@@ -380,7 +382,7 @@ export interface PatchOptions {
   cloud?: boolean;
   foliage?: boolean;       // bent crown normals via aCrown, translucency, shell AO, alpha sharpening
   moss?: number;           // up-facing moss tint strength (rocks, logs, bark)
-  bark?: boolean;          // world-anchored bark UVs
+  bark?: boolean;          // cylinder UVs, with continuous axial phase
   /** Sky occlusion under the canopy from the crown-cover map, fading with height above ground. */
   forestAO?: boolean;
   /** Mottled mineral albedo (rocks). */
@@ -508,7 +510,7 @@ vec3 envWind( vec3 p, float flex, vec2 seed, float bendK ) {
 `;
 
 const COMMON_FRAG_PARS = /* glsl */`
-uniform vec4 uCanopyBounce; uniform float uEnvCoverage;
+uniform vec4 uCanopyBounce; uniform float uShadowVis; uniform float uEnvCoverage;
 uniform float uTime; uniform float uWet; uniform float uRain;
 uniform float uCloudAmt; uniform vec2 uCloudOffset; uniform sampler2D uNoise;
 uniform vec3 uKeyDir; uniform vec3 uKeyColor;
@@ -518,15 +520,21 @@ varying vec3 vEnvWorld; varying vec3 vEnvNormal;
 #ifdef ENV_FOLIAGE
 varying float vShell;
 #endif
-float envSkyVisibility(vec3 p, out float localCover) {
+float envSkyVisibility(vec3 p, out float localCover, out float envTerrainY, out float bankWet) {
   vec2 q = p.xz - uOrigin;
   vec2 guv = q / (2.0 * uGroundHalf) + 0.5;
   float inside = step(abs(q.x), uGroundHalf) * step(abs(q.y), uGroundHalf);
-  float cover = mix(0.75, texture2D(uGround, guv).b, inside);
-  float groundY = texture2D(uHeight, (q + uHeightHalf + 0.5) / (uHeightHalf * 2.0 + 1.0)).r;
-  float below = 1.0 - smoothstep(2.0, 17.0, p.y - groundY);
+  vec4 ground = texture2D(uGround, guv);
+  float cover = mix(0.75, ground.b, inside);
+  bankWet = inside * ground.r * ground.a;
+  envTerrainY = texture2D(uHeight, (q + uHeightHalf + 0.5) / (uHeightHalf * 2.0 + 1.0)).r;
+  float below = 1.0 - smoothstep(2.0, 17.0, p.y - envTerrainY);
   localCover = smoothstep(0.15, 0.70, cover) * below;
   return 1.0 - clamp(cover * 1.1 + 0.25, 0.0, 0.85) * below;
+}
+float envSkyVisibility(vec3 p, out float localCover) {
+  float terrainY, bankWet;
+  return envSkyVisibility(p, localCover, terrainY, bankWet);
 }
 float envSkyVisibility(vec3 p) {
   float unusedCover;
@@ -839,7 +847,7 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
             objectNormal.y /= whl.y;
             objectNormal = normalize(objectNormal);
           }` : ''}
-        ${opts.log || opts.stone ? `
+        ${opts.log || opts.stone || opts.bark ? `
           mat3 M = mat3(modelMatrix);
           #ifdef USE_INSTANCING
             M *= mat3(instanceMatrix);
@@ -898,19 +906,20 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
       `);
     }
     if (opts.bark && !isDepth) {
-      frag = frag.replace('#include <map_fragment>', /* glsl */`
-        #ifdef USE_MAP
-          vec2 envBarkUv = vec2( vMapUv.x * 3.0, vEnvWorld.y * 0.32 );
-          diffuseColor *= texture2D( map, envBarkUv );
-        #endif
-      `);
-      if ((material as THREE.Material & { normalMap?: THREE.Texture | null }).normalMap) {
-        // Bark relief (G5 D3) on the same world-anchored UVs as the albedo, fading out by 20 m (sub-pixel beyond).
-        const chunk = THREE.ShaderChunk as unknown as Record<string, string>;
-        frag = frag.replace('#include <normal_fragment_begin>', chunk.normal_fragment_begin.replace(/vNormalMapUv/g, 'envBarkUv'))
-          .replace('#include <normal_fragment_maps>', chunk.normal_fragment_maps.replace(/vNormalMapUv/g, 'envBarkUv')
-            .replace('mapN.xy *= normalScale;', 'mapN.xy *= normalScale * ( 1.0 - smoothstep( 14.0, 20.0, length( vEnvWorld - cameraPosition ) ) );'));
-      }
+      // Cylinders carry one integer wrap count and the distance along the
+      // parent axis. A zero count keeps the buttress fins on their own UVs.
+      shader.vertexShader = 'attribute vec2 aBarkUv;\n' + shader.vertexShader.replace('#include <uv_vertex>', /* glsl */`
+        #include <uv_vertex>
+        #if defined(USE_INSTANCING) && defined(USE_MAP)
+          if (aBarkUv.x > 0.0) {
+            vMapUv = vec2(uv.x * aBarkUv.x, (aBarkUv.y + uv.y * length(instanceMatrix[1].xyz)) * 0.32);
+          }
+          #ifdef USE_NORMALMAP
+            vNormalMapUv = vMapUv;
+          #endif
+        #endif`);
+      frag = frag.replace('#include <normal_fragment_maps>', THREE.ShaderChunk.normal_fragment_maps
+        .replace('mapN.xy *= normalScale;', 'mapN.xy *= normalScale * (1.0 - smoothstep(14.0,20.0,length(vEnvWorld-cameraPosition)));'));
     }
     if (!isDepth) {
       const wet = (opts.wet ?? 0).toFixed(2);
@@ -923,10 +932,22 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           diffuseColor.rgb *= 0.55 + envS.r * 0.6 + ( envS.g - 0.5 ) * 0.35;
           diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.1, 1.0, 0.85 ), envS.b );
         }` : ''}
-        ${opts.moss ? /* glsl */`{
+        ${opts.moss ? /* glsl */`
+        float localCover, envTerrainY, bankWet;
+        float envSky = envSkyVisibility(vEnvWorld, localCover, envTerrainY, bankWet);
+        {
           float envN = texture2D( uNoise, vEnvWorld.xz * 0.21 + vEnvWorld.y * 0.13 ).b;
-          float envMoss = smoothstep( 0.15, 0.85, vEnvNormal.y + ( envN - 0.5 ) * 1.2 + ( 1.0 - smoothstep( 0.0, 3.0, vEnvWorld.y ) ) * 0.25 );
+          float collar = 1.0 - smoothstep(0.0, 3.0, max(0.0, vEnvWorld.y - envTerrainY));
+          ${opts.bark ? `
+          #ifdef USE_MAP
+            float runoff = texture2D(uNoise, vMapUv * vec2(2.0,0.12)).g;
+            diffuseColor.rgb *= 1.0 - 0.18 * collar * smoothstep(0.55,0.78,runoff);
+          #endif` : ''}
+          float envMoss = smoothstep( 0.15, 0.85, vEnvNormal.y + ( envN - 0.5 ) * 1.2 + collar * 0.25 );
           diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.16, 0.24, 0.07 ) * ( 0.7 + envN * 0.6 ), envMoss * ${moss} );
+          ${opts.log || opts.stone ? `
+          float band = abs(vEnvWorld.y - ${WATER_LEVEL.toFixed(2)} - 0.04 - (envN - 0.5) * 0.12);
+          diffuseColor.rgb *= 1.0 - 0.26 * smoothstep(0.6, 0.95, bankWet) * (1.0 - smoothstep(0.03, 0.14, band));` : ''}
         }` : ''}
         diffuseColor.rgb *= 1.0 - uWet * ${wet} * 0.38;
       `);
@@ -934,14 +955,29 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         #include <roughnessmap_fragment>
         roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.42, uWet * ${wet} );
       `);
+      // Three sorts the shadow-casting key first. Leave the second light
+      // (lightning) alone, and reuse the forest AO reads where available.
+      const sky = opts.moss ? '' : opts.forestAO ? `
+        float localCover;
+        float envSky = envSkyVisibility(vEnvWorld, localCover);` : `
+        float envSky = 1.0;
+        if (uShadowVis < 1.0) envSky = envSkyVisibility(vEnvWorld);`;
+      const begin = THREE.ShaderChunk.lights_fragment_begin.replace('getDirectionalLightInfo( directionalLight, directLight );', `
+        getDirectionalLightInfo( directionalLight, directLight );
+        #if UNROLLED_LOOP_INDEX == 0
+          directLight.color *= envKeyVisibility;
+        #endif`);
+      frag = frag.replace('#include <lights_fragment_begin>', /* glsl */`
+        ${sky}
+        float coverOcclusion = envSky;
+        float envKeyVisibility = mix(coverOcclusion, 1.0, uShadowVis);
+        ${begin}`);
       let lightTail = '';
       if (opts.forestAO) lightTail += /* glsl */`
         {
-          float localCover;
-          float envSky = envSkyVisibility(vEnvWorld, localCover);
           reflectedLight.indirectDiffuse *= envSky;
           reflectedLight.indirectSpecular *= envSky * envSky;
-          reflectedLight.indirectDiffuse += diffuseColor.rgb * uCanopyBounce.xyz * (uCanopyBounce.w * localCover);
+          reflectedLight.indirectDiffuse += diffuseColor.rgb * uCanopyBounce.xyz * (uCanopyBounce.w * localCover)${opts.fade === 'wood' && !opts.stone ? ' * vec3(0.94,0.76,0.91)' : ''};
         }`;
       // Readability floor (moonlight/twilight in close views): added after occlusion so it never goes black.
       lightTail += /* glsl */`
@@ -959,8 +995,8 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           float envWrap = max( dot( normal, ( viewMatrix * vec4( uKeyDir, 0.0 ) ).xyz ) * 0.5 + 0.5, 0.0 );
           ${detail ? `
           vec3 backRGB = 0.9*envBack*mix(vec3(1.0),vec3(1.10,1.07,0.68)*mix(1.65,0.55,leafThickness)*envAo*envCs,leafMix);
-          reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * (backRGB + vec3(0.12*envWrap)) * envAo * max(uKeyDir.y,0.0);
-          ` : 'reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * ( envBack * 0.9 + envWrap * 0.12 ) * envAo * max( uKeyDir.y, 0.0 );'}
+          reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * envKeyVisibility * (backRGB + vec3(0.12*envWrap)) * envAo * max(uKeyDir.y,0.0);
+          ` : 'reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * envKeyVisibility * ( envBack * 0.9 + envWrap * 0.12 ) * envAo * max( uKeyDir.y, 0.0 );'}
         }`;
       frag = frag.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n' + lightTail);
       if (opts.territory) frag = frag.replace('void main() {', TERRITORY_GLSL + '\nvoid main() {')
@@ -1004,9 +1040,28 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           diffuseColor.rgb *= mix( 0.45, 1.0, smoothstep( 0.0, 0.05, envEdge ) );
         }
       #endif` : '';
-    if (!(opts.foliage || opts.a2c)) frag = frag.replace('#include <alphatest_fragment>', '#include <alphatest_fragment>\n' + cutFrag);
-    if (opts.foliage || opts.a2c) {
-      // Alpha-to-coverage sharpening (Golus): keeps leaf silhouettes crisp and stops mips thinning distant crowns.
+    if (opts.wind === 'crown') {
+      // The mip alpha is the fraction of a pixel covered. Stochastically
+      // round to the available sample count, including single-sample PCF
+      // depth. Stable per-card offsets avoid correlated holes in a clump.
+      shader.vertexShader = 'flat out float vCardPhase;\n' + shader.vertexShader.replace('void main() {', /* glsl */`
+        void main() {
+          vCardPhase = dot(normal, vec3(2.3,5.1,7.7));
+          #ifdef USE_INSTANCING
+            vCardPhase += fract(dot(instanceMatrix[3].xyz, vec3(0.37,0.57,0.81)));
+          #endif`);
+      frag = 'flat in float vCardPhase;\n' + frag.replace('#include <alphatest_fragment>', /* glsl */`
+        float jitter = fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(0.06711056,0.00583715))) + vCardPhase);
+        float sampleCount = 1.0;
+        #if defined(ALPHA_TO_COVERAGE) && !defined(DEPTH_PACKING)
+          if (uEnvCoverage > 0.5) sampleCount = 4.0;
+        #endif
+        diffuseColor.a = floor(diffuseColor.a * sampleCount + jitter) / sampleCount;
+        if (diffuseColor.a == 0.0) discard;
+        ${cutFrag}
+      `);
+    } else if (opts.foliage || opts.a2c) {
+      // Keep the existing sharpening for herbs, ferns and litter decals.
       frag = frag.replace('#include <alphatest_fragment>', /* glsl */`
         #ifdef USE_MAP
         {
@@ -1030,6 +1085,8 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         #endif
         ${cutFrag}
       `);
+    } else {
+      frag = frag.replace('#include <alphatest_fragment>', '#include <alphatest_fragment>\n' + cutFrag);
     }
     shader.fragmentShader = frag;
   };
@@ -1046,8 +1103,8 @@ export function foliageDepthMaterial(map: THREE.Texture, uniforms: SharedUniform
 // Small helpers
 // ---------------------------------------------------------------------------
 
-export function rng(seed: number) {
-  let s = seed >>> 0 || 0x9e3779b9;
+export function rng(seed: number, offset = 0) {
+  let s = ((seed >>> 0 || 0x9e3779b9) + Math.imul(offset, 0x6d2b79f5)) >>> 0;
   return () => {
     s = (s + 0x6d2b79f5) >>> 0;
     let t = s;

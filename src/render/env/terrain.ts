@@ -3,7 +3,7 @@ import { simplex2d } from 'math/noise';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Tree, World } from '../../types';
 import { BIPLANAR_GLSL, RAIN_GLSL, GROUND_HALF, HEIGHT_HALF, TERRITORY_GLSL, WATER_LEVEL, Owner, patchMaterial, rng, type SharedUniforms } from './shared';
-import { createRainAtlas, createBarkNormal, createBarkTexture, createLitterTextures } from './textures';
+import { createWaterSlopes, createRainAtlas, createBarkTextures, createLitterTextures } from './textures';
 import { OBJ_LOG, OBJ_ROCK, addObject, type OccluderTable } from './occluders';
 import type { Culler } from './cells';
 import { runSteps, tileRange, tileSeed } from './field';
@@ -37,6 +37,7 @@ export interface TrailSegment { ax: number; az: number; bx: number; bz: number; 
 
 export interface Terrain {
   rainAtlas?: THREE.DataTexture;
+  waterSlopes?: THREE.DataTexture;
   surfaceAt?(x: number, z: number, out: THREE.Vector3): boolean;
   /** Raw terrain height (river bed included). */
   height(x: number, z: number): number;
@@ -70,6 +71,7 @@ export interface Terrain {
 /** Materials, textures and geometries shared by every window of a field view (built once per scene). */
 export interface TerrainKit {
   rainAtlas?: THREE.DataTexture;
+  waterSlopes?: THREE.DataTexture;
   rockDepth?: THREE.MeshDepthMaterial;
   logDepth?: THREE.MeshDepthMaterial;
   groundMaterial: THREE.MeshStandardMaterial; farMaterial: THREE.MeshStandardMaterial;
@@ -130,16 +132,16 @@ function fieldGroundIndex(kit: TerrainKit): THREE.BufferAttribute {
 }
 
 export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
-  litter: { albedo: THREE.Texture; normal: THREE.Texture }, rainAtlas: THREE.Texture) {
+  litter: { albedo: THREE.Texture; normal: THREE.Texture; mean: THREE.Vector4 }, rainAtlas: THREE.Texture) {
   const groundMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.92, metalness: 0 }));
   patchMaterial(groundMaterial, uniforms, { cloud: true, wet: 1, forestAO: true });
   const basePatch = groundMaterial.onBeforeCompile;
   groundMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(groundMaterial, shader, renderer);
-    Object.assign(shader.uniforms, { uRainAtlas: { value: rainAtlas }, uLitter: { value: litter.albedo }, uLitterN: { value: litter.normal } });
+    Object.assign(shader.uniforms, { uRainAtlas: { value: rainAtlas }, uLitter: { value: litter.albedo }, uLitterN: { value: litter.normal }, uLitterMean: { value: litter.mean } });
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', /* glsl */`
-        uniform sampler2D uLitter; uniform sampler2D uLitterN;
+        uniform sampler2D uLitter; uniform sampler2D uLitterN; uniform vec4 uLitterMean;
         ${TERRITORY_GLSL}
         ${RAIN_GLSL}
         ${BIPLANAR_GLSL}
@@ -171,8 +173,7 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
           w = pow( w, vec3( 5.0 ) );
           gHexW = w / ( w.x + w.y + w.z );
         }
-        vec4 gHexSample( sampler2D tex, vec2 uv ) {
-          vec2 dx = dFdx( uv ), dy = dFdy( uv );
+        vec4 gHexSample( sampler2D tex, vec2 uv, vec2 dx, vec2 dy ) {
           return textureGrad( tex, uv + gHexO1, dx, dy ) * gHexW.x + textureGrad( tex, uv + gHexO2, dx, dy ) * gHexW.y + textureGrad( tex, uv + gHexO3, dx, dy ) * gHexW.z;
         }
         void main() {`)
@@ -182,9 +183,20 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         vec2 gUv = gQ / ( 2.0 * uGroundHalf ) + 0.5;
         float gInside = step( abs( gQ.x ), uGroundHalf - 1.0 ) * step( abs( gQ.y ), uGroundHalf - 1.0 );
         vec4 gd = mix( vec4( 0.0, 0.0, 0.45, 0.0 ), texture2D( uGround, gUv ), gInside );
-        gHexSetup( vEnvWorld.xz / 2.4 );
-        vec4 gLN = gHexSample( uLitterN, vEnvWorld.xz / 2.4 );
-        vec3 lit1 = gHexSample( uLitter, vEnvWorld.xz / 2.4 ).rgb;
+        // Only discard the tile detail once BOTH footprint axes have
+        // grown coarse. Preserve the macro layer and the bank projection.
+        vec2 tileUv = vEnvWorld.xz / 2.4, tileDx = gDx.xz / 2.4, tileDy = gDy.xz / 2.4;
+        float area = abs(tileDx.x * tileDy.y - tileDx.y * tileDy.x);
+        float major = sqrt(max(dot(tileDx,tileDx), dot(tileDy,tileDy)));
+        float footprint = float(textureSize(uLitter,0).x) * area / max(major, 1e-8);
+        float fine = 1.0 - smoothstep(12.0, 28.0, footprint);
+        vec4 gLN = vec4(0.5, 0.5, 1.0, uLitterMean.a);
+        vec3 lit1 = uLitterMean.rgb;
+        if (fine > 0.0) {
+          gHexSetup(tileUv);
+          gLN = mix(gLN, gHexSample( uLitterN, tileUv, tileDx, tileDy ), fine);
+          lit1 = mix(lit1, gHexSample( uLitter, tileUv, tileDx, tileDy ).rgb, fine);
+        }
         vec3 lit2 = texture2D( uLitter, vEnvWorld.xz / 6.1 + 0.37 ).rgb;
         vec3 litter = mix( lit1, lit2, 0.4 );
         vec4 n1 = texture2D( uNoise, vEnvWorld.xz * 0.011 );
@@ -238,10 +250,10 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
           vec3 ln = gLN.xyz * 2.0 - 1.0;
           // Detail normals (D5): the litter at 4× frequency within ~12 m of the camera.
           float gCamD = length( vEnvWorld - cameraPosition );
-          float nearK = 1.0 - smoothstep( 6.0, 12.0, gCamD );
+          float nearK = fine * (1.0 - smoothstep( 6.0, 12.0, gCamD ));
           if ( nearK > 0.01 ) { vec3 ln2 = textureGrad( uLitterN, vEnvWorld.xz / 0.6 + 0.21, gDx.xz/0.6, gDy.xz/0.6 ).xyz * 2.0 - 1.0; ln.xy += ln2.xy * 0.6 * nearK; }
           // Third octave within 4 m (G5 D11): fine grit between the leaves when the camera is down at the floor.
-          float nearK2 = 1.0 - smoothstep( 2.5, 4.0, gCamD );
+          float nearK2 = fine * (1.0 - smoothstep( 2.5, 4.0, gCamD ));
           if ( nearK2 > 0.01 ) { vec3 ln3 = textureGrad( uLitterN, vEnvWorld.xz / 0.17 + 0.63, gDx.xz/0.17, gDy.xz/0.17 ).xyz * 2.0 - 1.0; ln.xy += ln3.xy * 0.35 * nearK2; }
           float detail = dot(w,vec4(1.0,0.65,0.50,0.40))*(1.0-gPuddle)*(1.0-bankK);
           vec3 nW = normalize( vEnvNormal + vec3( ln.x, 0.0, - ln.y ) * 0.85 * detail );
@@ -282,11 +294,61 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
   return groundMaterial;
 }
 
+/** A twelve-sided bole along X. Both broken rims curl back into a dark,
+ * recessed core. Keep the fractures inside the original capsule length. */
+export function brokenLogGeometry(seed: number) {
+  const random = rng(seed), sides = 12;
+  const positions: number[] = [], colors: number[] = [], indices: number[] = [];
+  const vertex = (x: number, y: number, z: number, light: number) => {
+    colors.push(light, light, light);
+    return positions.push(x, y, z) / 3 - 1;
+  };
+  const join = (a: number, b: number) => {
+    for (let i = 0; i < sides; i++) {
+      const j = (i + 1) % sides;
+      indices.push(a+i, a+j, b+i, b+i, a+j, b+j);
+    }
+  };
+  const middle = (x: number) => {
+    const base = positions.length / 3;
+    const r = 1 - Math.abs(x) * 0.25 + Math.sin(x * 9) * 0.03;
+    for (let i = 0; i < sides; i++) {
+      const a = i * Math.PI * 2 / sides;
+      vertex(x, r * Math.cos(a), r * Math.sin(a), 1);
+    }
+    return base;
+  };
+  const left = middle(-0.25), mid = middle(0), right = middle(0.25);
+  join(left, mid); join(mid, right);
+  for (const sign of [-1, 1]) {
+    const breaks = Array.from({ length: sides }, () => 0.454 + 0.046 * random());
+    let last = sign < 0 ? left : right;
+    for (const [radius, inset, light] of [[0.88, 0, 1], [0.61, 0.012, 1.42], [0.39, 0.067, 0.53]]) {
+      const ring = positions.length / 3;
+      for (let i = 0; i < sides; i++) {
+        const a = i * Math.PI * 2 / sides, r = radius + 0.08 * (random() - 0.5);
+        vertex(sign * (breaks[i] - inset), r * Math.cos(a), r * Math.sin(a), light);
+      }
+      if (sign < 0) join(ring, last); else join(last, ring);
+      last = ring;
+    }
+    const core = vertex(sign * 0.35, 0.09, -0.06, 0.25);
+    for (let i = 0; i < sides; i++) indices.push(core, last+i, last+(i+sign+sides)%sides);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  g.setIndex(indices);
+  g.computeVertexNormals();
+  return g;
+}
+
 /** Ground, far-canopy, rock and log materials (and the rock and log geometries). */
 export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: Owner, field = false): TerrainKit {
   const litter = createLitterTextures(seed + 5);
   owner.own(litter.albedo); owner.own(litter.normal);
   const rainAtlas = owner.own(createRainAtlas(seed + 47));
+  const waterSlopes = owner.own(createWaterSlopes(seed + 49));
   const groundMaterial = createGroundMaterial(uniforms, owner, litter, rainAtlas);
   const farMaterial = createCanopyMaterial(uniforms, owner, field);
 
@@ -297,10 +359,17 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
   rockBase.dispose();
   const rp = rockGeometry.getAttribute('position');
   const rockNoise = simplex2d.create(seed + 77);
+  // Oblique fracture planes retain the worn edges of the welded mesh.
+  const planes = [[0.65, 0.72, -0.24], [-0.38, 0.81, 0.45], [-0.68, 0.21, -0.70], [0.24, 0.39, 0.89]]
+    .map(([x, y, z]) => new THREE.Vector3(x, y, z).normalize());
   for (let i = 0; i < rp.count; i++) {
     const v = new THREE.Vector3(rp.getX(i), rp.getY(i), rp.getZ(i));
     const n = 1 + simplex2d.sample(rockNoise, v.x * 1.3 + v.y, v.z * 1.3 - v.y) * 0.22 + simplex2d.sample(rockNoise, v.x * 3.1, v.z * 3.1 + v.y * 2) * 0.07;
     v.multiplyScalar(n);
+    if (v.y > -0.2) for (const plane of planes) {
+      const excess = v.dot(plane) - 0.84;
+      if (excess > 0) v.addScaledVector(plane, -excess * 0.93);
+    }
     if (v.y < -0.2) v.y = -0.2 + (v.y + 0.2) * 0.3;
     rp.setXYZ(i, v.x, v.y, v.z);
   }
@@ -310,23 +379,16 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
   rockMaterial.alphaToCoverage = true;
   patchMaterial(rockMaterial, uniforms, { cloud: true, wet: 1, moss: 0.3, forestAO: true, stone: true, fade: 'wood' });
 
-  const barkTexture = owner.own(createBarkTexture(seed + 3));
-  const logGeometry = owner.own(new THREE.CylinderGeometry(1, 1, 1, 12, 4, false));
-  logGeometry.rotateZ(Math.PI / 2);
-  const lp = logGeometry.getAttribute('position');
-  for (let i = 0; i < lp.count; i++) {
-    const x = lp.getX(i);
-    const s = 1 - Math.abs(x) * 0.25 + Math.sin(x * 9) * 0.03;
-    lp.setY(i, lp.getY(i) * s); lp.setZ(i, lp.getZ(i) * s);
-  }
-  logGeometry.computeVertexNormals();
-  const logMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#b0a590', map: barkTexture, normalMap: owner.own(createBarkNormal(barkTexture)), roughness: 0.95 }));
+  const bark = createBarkTextures(seed + 3);
+  const barkTexture = owner.own(bark.albedo);
+  const logGeometry = owner.own(brokenLogGeometry(seed + 79));
+  const logMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#b0a590', vertexColors: true, map: barkTexture, normalMap: owner.own(bark.normal), roughness: 0.95 }));
   logMaterial.alphaToCoverage = true;
-  patchMaterial(logMaterial, uniforms, { cloud: true, wet: 1, moss: 1, log: true, forestAO: true, fade: 'wood' });
+  patchMaterial(logMaterial, uniforms, { cloud: true, wet: 1, moss: 0.55, log: true, forestAO: true, fade: 'wood' });
   const rockDepth = owner.own(new THREE.MeshDepthMaterial());
   const logDepth = owner.own(new THREE.MeshDepthMaterial({ map: barkTexture }));
   rockDepth.colorWrite = logDepth.colorWrite = false;
-  return { rainAtlas, rockDepth, logDepth, groundMaterial, farMaterial, rockGeometry, rockMaterial, logGeometry, logMaterial };
+  return { rainAtlas, waterSlopes, rockDepth, logDepth, groundMaterial, farMaterial, rockGeometry, rockMaterial, logGeometry, logMaterial };
 }
 
 /** Far-canopy colour: Voronoi crowns (defines crownR, lod, farDomeN, farWall, leafy). Shared with the field overview.
@@ -1009,7 +1071,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
 
   const surfaceAt = groundSurface(groundGeometry.getAttribute('position'), field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz);
   return {
-    rainAtlas: kit.rainAtlas, surfaceAt,
+    rainAtlas: kit.rainAtlas, waterSlopes: kit.waterSlopes, surfaceAt,
     height, walkable, riverDistance, fordStones, fordArc: crossings.filter(c => c.kind === 'ford').map(c => c.arc),
     pools, poolDistance,
     waterEdge(x, z, out, into) {

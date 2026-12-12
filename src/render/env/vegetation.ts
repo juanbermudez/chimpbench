@@ -5,7 +5,7 @@ import type { Quality, Tree, World } from '../../types';
 import type { DrawnAct } from '../creatures/drawn';
 import { BARK_MEAN, MAX_FEED, WATER_LEVEL, HEIGHT_HALF, prefixUploader, ScalarUniform, Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
 import { FIELD_GROUND_HALF, type Terrain } from './terrain';
-import { createBarkNormal, createBarkTexture, createLeafAtlas, createLeafDetail } from './textures';
+import { createBarkTextures, createLeafAtlas, createLeafDetail, shootHull } from './textures';
 import { FADE_CAPACITY, FADE_WIDTH, LIMB_FLAG, OBJ_TREE, addObject, type OccluderTable } from './occluders';
 import { cellOf, type Culler } from './cells';
 import { FIELD_TILE, runSteps, tileRange, tileSeed } from './field';
@@ -46,7 +46,7 @@ const ARCH: [RegExp, Architecture][] = [
 ];
 /** Stage W11 (barkColor): the bark texture's mean colour and the moss tint of the bark material, as linear RGB, and
  * the share of moss a limb seen from the side and above reads with (matched by eye; a stylization). */
-const BARK_MOSS = new THREE.Color().setRGB(0.15, 0.225, 0.066), BARK_MOSS_SHARE = 0.45;
+const BARK_MOSS = new THREE.Color().setRGB(0.15, 0.225, 0.066), BARK_MOSS_SHARE = 0.55;
 const DEFAULT_ARCH: Architecture = { form: 'dome', depth: 0.5, width: 1, lobes: 5, trunk: 1, buttress: 0.3, aerial: 0, leaf: 1, tint: '#7ea657', flush: null, cauliflory: false };
 // Non-food trees that fill the stand (midstory and canopy) around the simulated food trees.
 const FILLER: Architecture[] = [
@@ -61,19 +61,48 @@ function architecture(species: string): Architecture {
   return DEFAULT_ARCH;
 }
 
-/** A leaf clump: five randomly oriented cards inside a unit sphere, UVs in one atlas cell. */
-function clumpGeometry(cell: number, seed: number, cards = 5): THREE.BufferGeometry {
+const shootX = new THREE.Vector3(), shootY = new THREE.Vector3(), shootZ = new THREE.Vector3();
+
+// Local +Y is the shoot axis and +Z points out of the ellipsoid. Use
+// the actual outer limb, including its rise from the knee. The gradient
+// of the shell scales its vertical component by 1 / flat².
+export function shootFrame(normal: THREE.Vector3, limb: THREE.Vector3, out: THREE.Matrix4) {
+  const z = shootZ.copy(normal).normalize();
+  const y = shootY.copy(limb).projectOnPlane(z);
+  if (y.lengthSq() < 1e-8) {
+    if (Math.abs(z.y) < 0.95) y.set(0, 1, 0);
+    else y.set(1, 0, 0);
+    y.projectOnPlane(z);
+  }
+  y.normalize();
+  return out.makeBasis(shootX.crossVectors(y, z), y, z);
+}
+
+/** Three near-tangent shoots and two crossing them. Shrubs retain four
+ * untrimmed quads, with their bases down and a single crossing shoot. */
+function clumpGeometry(cell: number, seed: number, cards = 5, hull?: [number, number][]): THREE.BufferGeometry {
   const r = rng(seed);
-  const u0 = (cell % 2) * 0.5, v0 = cell < 2 ? 0.5 : 0;
+  const quad = [[0,0], [1,0], [1,1], [0,1]];
   const parts: THREE.BufferGeometry[] = [];
   for (let i = 0; i < cards; i++) {
-    const g = new THREE.PlaneGeometry(1.25, 1.25);
-    const uv = g.getAttribute('uv');
-    for (let k = 0; k < uv.count; k++) uv.setXY(k, u0 + uv.getX(k) * 0.5, v0 + uv.getY(k) * 0.5);
-    g.rotateZ(r() * Math.PI * 2);
-    g.rotateX((r() - 0.5) * Math.PI * 0.9 - (i === 0 ? Math.PI / 2 : 0));
-    g.rotateY(r() * Math.PI * 2);
-    g.translate((r() - 0.5) * 0.5, (r() - 0.5) * 0.35 + (i === 0 ? 0.25 : 0), (r() - 0.5) * 0.5);
+    const crossing = i >= 3;
+    const outline = !crossing && hull ? hull : quad;
+    const size = crossing ? 1.13 : 1.31;
+    const pos: number[] = [], uvs: number[] = [], index: number[] = [];
+    for (const [u, v] of outline) {
+      pos.push((u - 0.5) * size, (v - 0.5) * size, 0);
+      uvs.push((u + cell) * 0.5, (v + 1) * 0.5);
+    }
+    for (let k = 2; k < outline.length; k++) index.push(0, k-1, k);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    g.setIndex(index); g.computeVertexNormals();
+    const fan = crossing ? (i === 3 ? -1 : 1) : i - 1;
+    g.rotateZ(fan * (crossing ? 0.25 : 0.56));
+    g.rotateX((r() - 0.5) * 0.5 + (i === 1 ? 0.33 : -0.2));
+    g.rotateY(fan * (crossing ? 1.31 : 0.29));
+    g.translate(-fan * 0.14, (r() - 0.5) * 0.25, (r() - 0.5) * 0.4);
     parts.push(g);
   }
   const merged = mergeGeometries(parts)!;
@@ -158,6 +187,11 @@ function fruitGeometry(): THREE.BufferGeometry {
   const merged = mergeGeometries(parts)!;
   for (const p of parts) p.dispose();
   return merged;
+}
+
+/** Integer wraps close the seam. A tapered pair shares its basal girth. */
+export function barkWraps(radius: number) {
+  return Math.max(1, Math.round(2 * Math.PI * radius / 1.1));
 }
 
 interface Lobe { x: number; y: number; z: number; r: number; flat: number; }
@@ -279,8 +313,8 @@ export interface VegetationOptions {
 export function createVegetationKit(seed: number, uniforms: SharedUniforms, owner: Owner, fieldNear = false): VegetationKit {
   const atlas = owner.own(createLeafAtlas(seed + 11));
   const leafDetail = owner.own(createLeafDetail(seed + 11));
-  const bark = owner.own(createBarkTexture(seed + 13));
-  const barkNormal = owner.own(createBarkNormal(bark));
+  const wood = createBarkTextures(seed + 13);
+  const bark = owner.own(wood.albedo), barkNormal = owner.own(wood.normal);
   return vegetationFromTextures(seed, uniforms, owner, fieldNear, { atlas, leafDetail, bark, barkNormal });
 }
 
@@ -349,7 +383,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   const barkMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', map: bark, normalMap: barkNormal, roughness: 0.93 }));
   // Alpha-to-coverage antialiases the keep-clear dissolve edge (MSAA resolves it).
   barkMaterial.alphaToCoverage = true;
-  patchMaterial(barkMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: 0.55, bark: true, forestAO: true });
+  patchMaterial(barkMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: BARK_MOSS_SHARE, bark: true, forestAO: true });
   const fruitMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.45, emissive: '#ffffff', emissiveIntensity: 0.0 }));
   fruitMaterial.alphaToCoverage = true;
   patchMaterial(fruitMaterial, uniforms, { fade: 'shrink', wet: 0.5, cloud: true });
@@ -389,7 +423,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   // program (instancing on/off) twice a frame. Same look, patched the same way.
   const lianaMaterial = owner.own(barkMaterial.clone());
   lianaMaterial.normalMap = null;
-  patchMaterial(lianaMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: 0.35, bark: false, forestAO: true });
+  patchMaterial(lianaMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: BARK_MOSS_SHARE, bark: false, forestAO: true });
   const nearMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.66, alphaToCoverage: true }));
   patchMaterial(nearMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, wet: 0.8, cloud: true, forestAO: true, a2c: true, nearField: true, bend: true });
   const litterMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, roughness: 0.9, alphaToCoverage: true }));
@@ -403,16 +437,16 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   const limbGeometry = owner.own(new THREE.CylinderGeometry(0.55, 1, 1, 8, 1, true));
   limbGeometry.translate(0, 0.5, 0);
   const finGeometry = owner.own(buttressGeometry());
-  const crownGeometries = [owner.own(clumpGeometry(0, seed + 1)), owner.own(clumpGeometry(1, seed + 2))];
+  const crownGeometries = [owner.own(clumpGeometry(0, seed + 1)), owner.own(clumpGeometry(1, seed + 2, 5, shootHull(atlas)))];
   const shrubGeometry = owner.own(clumpGeometry(1, seed + 5, 4));
   const frond = owner.own(frondGeometry());
   const herb = owner.own(herbGeometry());
   const fruitGeo = owner.own(fruitGeometry());
   const litterGeo = owner.own(new THREE.PlaneGeometry(1, 1));
   litterGeo.rotateX(-Math.PI / 2);
-  { // A mid-radius patch of atlas cell 0 (broad leaves along a twig, away from the spray's dense centre).
+  { // Lower right lateral of the broad shoot, canvas x=268…436, y=252…420.
     const uv = litterGeo.getAttribute('uv');
-    for (let k = 0; k < uv.count; k++) uv.setXY(k, 0.29 + uv.getX(k) * 0.17, 0.54 + uv.getY(k) * 0.17);
+    for (let k = 0; k < uv.count; k++) uv.setXY(k, (268 + uv.getX(k) * 168) / 1024, (604 + uv.getY(k) * 168) / 1024);
   }
   const kit: VegetationKit = { feedOwner: null, barkDepth, fallenGeo, fallenMaterial, leafMaterial, leafDepth, shrubMaterial, plantMaterial, barkMaterial, fruitMaterial, lianaMaterial, nearMaterial, litterMaterial,
     fruitGlow, fruitScale, fruitMin, cropData, cropTexture, fruitTint, cropOwner: null, trunkGeometry, limbGeometry, finGeometry, crownGeometries, shrubGeometry, frond, herb, fruitGeo, litterGeo, near: null };
@@ -492,7 +526,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
 
   // --- Scratch collections, flushed into InstancedMeshes at the end.
   type Tag = [number, number, number, number];
-  type Inst = { m: THREE.Matrix4; c: THREE.Color; crown?: Tag; obj?: number };
+  type Inst = { m: THREE.Matrix4; c: THREE.Color; crown?: Tag; obj?: number; barkUv?: [number, number] };
   // Keep-clear object slot carried by every part of the tree being built (limbs add LIMB_FLAG: they follow the crown).
   let treeObj = -1;
   const trunkObjs: number[] = [];
@@ -506,7 +540,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const crowns: Inst[][] = [[], []]; const shrubs: Inst[] = []; const fronds: Inst[] = []; const herbs: Inst[] = [];
   const dummy = new THREE.Object3D();
   const up = new THREE.Vector3(0, 1, 0);
-  const dir = new THREE.Vector3();
+  const dir = new THREE.Vector3(), limb = new THREE.Vector3();
   const color = new THREE.Color();
   const anchors = new Map<number, THREE.Vector3>();
   const shaftSites: THREE.Vector3[] = [];
@@ -519,14 +553,15 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   // The random stream buildTree draws from: the shared sequence on the compressed map, a per-tree stream in field windows.
   let rand = random;
 
-  const cylinder = (list: Inst[], ax: number, ay: number, az: number, bx: number, by: number, bz: number, radius: number, tint: THREE.Color, obj = treeObj) => {
+  const cylinder = (list: Inst[], ax: number, ay: number, az: number, bx: number, by: number, bz: number, radius: number, tint: THREE.Color, obj = treeObj, basalRadius = radius, phase = 0) => {
     dir.set(bx - ax, by - ay, bz - az);
     const length = dir.length();
     dummy.position.set(ax, ay, az);
     dummy.quaternion.setFromUnitVectors(up, dir.normalize());
     dummy.scale.set(radius, length, radius);
     dummy.updateMatrix();
-    list.push({ m: dummy.matrix.clone(), c: tint.clone(), obj });
+    list.push({ m: dummy.matrix.clone(), c: tint.clone(), obj, barkUv: [barkWraps(basalRadius), phase] });
+    return length;
   };
 
   function buildTree(x: number, z: number, heightM: number, canopyR: number, arch: Architecture, simTree: Tree | null): Placed {
@@ -542,7 +577,10 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const branchList: Limb[] = [];
     if (simTree) limbsByTree.set(simTree.id, branchList);
     const trunkTop = new THREE.Vector3(x + lx, crownBase + (top - crownBase) * 0.25, z + lz);
-    color.setHSL(0.09 + rand() * 0.03, 0.08 + rand() * 0.1, 0.5 + rand() * 0.2, THREE.SRGBColorSpace);
+    // Pale fig boles and deeper cinnamon-brown understory bark.
+    const pale = arch.aerial * 0.055 + (arch.trunk - 1) * 0.05;
+    color.setHSL(0.065 + arch.trunk * 0.016 + rand() * 0.02, 0.09 - pale + rand() * 0.08,
+      0.51 + pale + rand() * 0.18, THREE.SRGBColorSpace);
     const midY = g + (trunkTop.y - g) * 0.55;
     if (simTree) trunkByTree.set(simTree.id, { x, z, g, lx, lz, midY, topY: trunkTop.y, girth, cr: color.r, cg: color.g, cb: color.b });
     allTrunks.push(x, z, girth, trunkTop.y);
@@ -572,8 +610,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     treeObj = addObject(occluders, OBJ_TREE, x, g - 0.5, z, trunkTop.x, trunkTop.y, trunkTop.z, girth * 1.05, lobeBound);
     trunkObjs.push(treeObj);
     if (simTree) objByTree.set(simTree.id, treeObj);
-    cylinder(trunks, x, g - 0.5, z, x + lx * 0.45, midY, z + lz * 0.45, girth, color);
-    cylinder(trunks, x + lx * 0.45, midY - 0.1, z + lz * 0.45, trunkTop.x, trunkTop.y, trunkTop.z, girth * 0.7, color);
+    const lower = cylinder(trunks, x, g - 0.5, z, x + lx * 0.45, midY, z + lz * 0.45, girth, color);
+    cylinder(trunks, x + lx * 0.45, midY - 0.1, z + lz * 0.45, trunkTop.x, trunkTop.y, trunkTop.z, girth * 0.7, color, treeObj, girth, lower - 0.1);
 
     // Limbs leave the upper bole at staggered heights, kink upward at a knee, then fork into the lobe.
     color.multiplyScalar(0.92);
@@ -586,8 +624,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       const kx = THREE.MathUtils.lerp(sx, lobe.x, 0.55), kz = THREE.MathUtils.lerp(sz, lobe.z, 0.55);
       const ky = THREE.MathUtils.lerp(sy, ly, 0.35) + depth * 0.06;
       const w = girth * (0.26 + 0.14 / Math.sqrt(n));
-      cylinder(limbs, sx, sy, sz, kx, ky, kz, w, color, treeObj + LIMB_FLAG);
-      cylinder(limbs, kx, ky, kz, lobe.x, ly, lobe.z, w * 0.7, color, treeObj + LIMB_FLAG);
+      const knee = cylinder(limbs, sx, sy, sz, kx, ky, kz, w, color, treeObj + LIMB_FLAG);
+      cylinder(limbs, kx, ky, kz, lobe.x, ly, lobe.z, w * 0.7, color, treeObj + LIMB_FLAG, w, knee);
       branchList.push({ a: new THREE.Vector3(kx, ky, kz), b: new THREE.Vector3(lobe.x, ly, lobe.z), r: w * 0.7 });
       if (R > 4) for (let f = 0; f < 2; f++) {
         const a = rand() * Math.PI * 2;
@@ -598,10 +636,11 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
 
     // Leaf clumps on each lobe's shell; tints vary per clump (old leaves, new flush, dappled).
     // Per-tree variation so neighbouring crowns of one species still read as individuals from above.
-    // Calmer than the raw tints: Kibale canopy is deep olive-green, lime only in fresh flush.
-    const base = new THREE.Color(arch.tint).offsetHSL((rand() - 0.5) * 0.05 + 0.01, -0.16 + (rand() - 0.5) * 0.1, -0.06 + (rand() - 0.5) * 0.08);
+    // Preserve species chroma and the bronze flush on the upper shell.
+    const base = new THREE.Color(arch.tint).offsetHSL((rand() - 0.5) * 0.055 + 0.006, -0.035 + (rand() - 0.5) * 0.08, -0.05 + (rand() - 0.5) * 0.08);
     const leafSet = crowns[arch.leaf];
-    for (const lobe of lobes) {
+    for (const [i, lobe] of lobes.entries()) {
+      limb.subVectors(branchList[i].b, branchList[i].a);
       const count = Math.round(THREE.MathUtils.clamp(lobe.r * lobe.r * 0.8, 5, 26));
       const clumpScale = THREE.MathUtils.clamp(lobe.r * 0.72, 1.3, 3.8);
       for (let k = 0; k < count; k++) {
@@ -610,8 +649,12 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         const s = Math.sqrt(Math.max(0, 1 - v * v));
         const shell = 0.45 + Math.sqrt(rand()) * 0.5;
         dummy.position.set(lobe.x + Math.cos(theta) * s * lobe.r * shell, lobe.y + v * lobe.r * lobe.flat * shell, lobe.z + Math.sin(theta) * s * lobe.r * shell);
-        dummy.rotation.set(rand() * Math.PI, rand() * Math.PI * 2, rand() * Math.PI);
-        dummy.scale.setScalar(clumpScale * (0.8 + rand() * 0.4));
+        dir.set(Math.cos(theta) * s, v / lobe.flat, Math.sin(theta) * s);
+        dummy.quaternion.setFromRotationMatrix(shootFrame(dir, limb, dummy.matrix));
+        // Bounded differences in shoot spread consume the former Euler
+        // draws, preserving every subsequent tree and fruit placement.
+        const spread = 0.92 + rand() * 0.16, reach = 0.92 + rand() * 0.16, depthK = 0.9 + rand() * 0.2;
+        dummy.scale.set(spread, reach, depthK).multiplyScalar(clumpScale * (0.8 + rand() * 0.4));
         dummy.updateMatrix();
         color.copy(base).multiplyScalar(0.78 + rand() * 0.36);
         color.offsetHSL((rand() - 0.5) * 0.04, (rand() - 0.5) * 0.1, 0);
@@ -868,7 +911,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const s = 0.7 + r01() * 1.4;
     const y = terrain.height(x, z) + s * 0.42;
     dummy.position.set(x, y, z);
-    dummy.rotation.set(r01() * Math.PI, r01() * Math.PI * 2, r01() * Math.PI);
+    dummy.rotation.set((r01() - 0.5) * 0.65, r01() * Math.PI * 2, (r01() - 0.5) * 0.45);
     dummy.scale.set(s * (1 + r01() * 0.4), s * 0.8, s * (1 + r01() * 0.4));
     dummy.updateMatrix();
     color.setHSL(0.24 + r01() * 0.06, 0.32 + r01() * 0.15, 0.36 + r01() * 0.14, THREE.SRGBColorSpace);
@@ -919,14 +962,17 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const geo = withCrown || withObj ? owner.own(geometry.clone()) : geometry;
     const mesh = new THREE.InstancedMesh(geo, material, Math.max(1, items.length));
     const crownData = withCrown ? new Float32Array(Math.max(1, items.length) * 4) : null;
+    const barkUv = material === barkMaterial ? new Float32Array(Math.max(1, items.length) * 2) : null;
     const objData = withObj ? new Float32Array(Math.max(1, items.length)) : null;
     items.forEach((item, i) => {
       mesh.setMatrixAt(i, item.m);
       mesh.setColorAt(i, item.c);
       if (crownData && item.crown) crownData.set(item.crown, i * 4);
+      if (barkUv && item.barkUv) barkUv.set(item.barkUv, i * 2);
       if (objData) objData[i] = item.obj ?? 0;
     });
     if (crownData) geo.setAttribute('aCrown', new THREE.InstancedBufferAttribute(crownData, 4));
+    if (barkUv) geo.setAttribute('aBarkUv', new THREE.InstancedBufferAttribute(barkUv, 2));
     if (objData) geo.setAttribute('aObj', new THREE.InstancedBufferAttribute(objData, 1));
     if (!items.length) mesh.setColorAt(0, new THREE.Color());
     if (material === barkMaterial) mesh.customDepthMaterial = kit.barkDepth;
