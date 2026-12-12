@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { createPost } from '../src/render/env/post';
 import { createEnvState, type EnvFrame } from '../src/render/env/shared';
 import type { KeepCandidate } from '../src/render/env/occluders';
-import { CAP_OFF_MS, CAP_ON_MS, INTERNAL_RATIO, createPace, easuConstants, observeInterval, outputSizes, shouldRender } from '../src/render/env/output';
+import { CAP_OFF_MS, CAP_ON_MS, HIGH_STEP_RATIO, INTERNAL_RATIO, createMissTracker, createPace, easuConstants, observeInterval, outputSizes, recordFrameInterval, shouldRender } from '../src/render/env/output';
 
 test('output sizes: native backing with FSR only when the internal image is smaller than the display', () => {
   const a = outputSizes(1440, 900, 2, INTERNAL_RATIO.high);
@@ -56,6 +56,33 @@ test('pacing: 120 Hz displays render every other frame when capped; 60 Hz displa
   const v = createPace();
   for (let i = 0; i < 64; i++) observeInterval(v, i % 3 ? 1000 / 120 : 25);
   assert.equal(v.capped, true);
+});
+
+test('High steps on more than 5% missed intervals in two seconds and recovers at 2% over six seconds', () => {
+  const state = createMissTracker();
+  // Every 100 intervals total 2 s. Place the misses last so the next sample rolls a good one out.
+  for (let i = 0; i < 95; ++i) assert.equal(recordFrameInterval(state, 17.5), false);
+  for (let i = 0; i < 5; ++i) assert.equal(recordFrameInterval(state, 67.5), false);
+  near(state.missShare, 0.05);
+  assert.equal(recordFrameInterval(state, 18), true);
+  near(state.missShare, 0.06);
+  assert.equal(outputSizes(1440, 900, 2, HIGH_STEP_RATIO).internalH, 945);
+  // Exactly 2% missed at a custom budget (6 out of 300), no release one frame early.
+  for (let i = 0; i < 299; ++i) assert.equal(recordFrameInterval(state, i % 50 === 0 ? 69 : 19, 19), true);
+  assert.equal(recordFrameInterval(state, 19, 19), false);
+  near(state.missShare, 0.02);
+  assert.equal(state.highStep, false);
+});
+
+test('the miss tracker rolls across frame boundaries, ignores invalid samples and resists premature recovery', () => {
+  const state = createMissTracker();
+  for (const ms of [0, -1, NaN, Infinity]) recordFrameInterval(state, ms);
+  for (let i = 0; i < 59; ++i) assert.equal(recordFrameInterval(state, 1000 / 30), false);
+  assert.equal(recordFrameInterval(state, 1000 / 30), true);
+  for (let i = 0; i < 600; ++i) assert.equal(recordFrameInterval(state, i % 20 === 0 ? 32 : 16), true);
+  for (let i = 0; i < 800; ++i) recordFrameInterval(state, 1000 / 120);
+  assert.equal(state.highStep, false);
+  near(state.missShare, 0);
 });
 
 type Target = THREE.WebGLRenderTarget;
@@ -158,6 +185,12 @@ test('grade, history and finish cells are local to each Post', () => {
   assert.deepEqual([bu.uTime.value, bu.uFlash.value, bu.uDofK.value, bu.uFinal.value], [12, 0, 0, 1]);
   near(au.uGain.value.x, 0.9 * 0.75);
   near(bu.uGain.value.x, 1.02);
+  near(au.uNeutralScale.value, 0.85);
+  near(au.uSat.value, 0.5);
+  near(au.uVignette.value, 0.20);
+  near(bu.uNeutralScale.value, 1);
+  near(bu.uSat.value, 1);
+  near(bu.uVignette.value, 0.3);
   assert.notEqual(au.tAdapt.value, bu.tAdapt.value);
   a.post.dispose(); b.post.dispose();
 });
@@ -227,6 +260,35 @@ test('meter seeds R and B, keeps G raw, and the wet toe follows eased B through 
   post.dispose();
 });
 
+test('telemetry reads raw green and eased blue only on request, and reports actual bloom draws', () => {
+  const { post, renderer, frame, light, render, draw, draws } = fixture();
+  let reads = 0;
+  const half = THREE.DataUtils.toHalfFloat;
+  const readback = (target: Target, x: number, y: number, w: number, h: number, pixel: Uint16Array) => {
+    ++reads;
+    assert.equal(target, draw('uFirst').target);
+    assert.deepEqual([x, y, w, h], [0, 0, 1, 1]);
+    pixel.set([half(1.5), half(0.125), half(0.014), half(1)]);
+  };
+  Object.assign(renderer, { readRenderTargetPixels: readback });
+  assert.deepEqual(post.telemetry(), { meterLuma: 0, wetToe: 0, activeBloomPasses: 0 });
+  light.wetDay = 0.5;
+  post.setSunRays(frame, light, false);
+  render(); render();
+  assert.equal(reads, 0);
+  const stats = post.telemetry();
+  assert.equal(reads, 1);
+  near(stats.meterLuma, 0.125);
+  near(stats.wetToe, 0.5 * (0.016 / THREE.DataUtils.fromHalfFloat(half(0.014)) - 1));
+  assert.equal(stats.activeBloomPasses, draws.indexOf(draw('bloomStrength')) - draws.indexOf(draw('luminosityThreshold')) + 1);
+  post.debug.exposure.enabled = false;
+  post.setQuality('low');
+  render();
+  assert.deepEqual(post.telemetry(), { meterLuma: 0, wetToe: 0, activeBloomPasses: 0 });
+  assert.equal(reads, 1);
+  post.dispose();
+});
+
 test('day, golden, night and storm grades preserve their normalized display weights', () => {
   const { post, frame, material } = fixture();
   const u = material('uLift').uniforms;
@@ -235,7 +297,7 @@ test('day, golden, night and storm grades preserve their normalized display weig
   const weights = [0.32, 0.26, 0.2, 0.22];
   for (const [key, values] of Object.entries({
     uLift: [0.008, 0.016, 0.012, 0.008], uGamma: [1.03, 1.06, 1, 1], uGain: [1.02, 1.08, 0.9, 0.96],
-    uShadowTint: [-0.004, -0.004, 0, 0], uHighTint: [0.012, 0.035, -0.01, 0], uSat: [0.93, 1.05, 0.5, 0.8],
+    uShadowTint: [-0.004, -0.004, 0, 0], uHighTint: [0.012, 0.035, -0.01, 0], uSat: [1, 1.05, 0.5, 0.8],
   })) near(key === 'uSat' ? u[key].value : u[key].value.x, values.reduce((sum, v, i) => sum + v * weights[i], 0));
   post.dispose();
 });
@@ -369,7 +431,7 @@ test('solar UV ignores translation and clip Z, follows lens shifts and fades at 
 });
 
 
-test('live A/B switches add zero, one, two or three half-size draws with matching depth and gain gates', () => {
+test('live A/B switches add only the contact and ray draws with matching depth and gain gates', () => {
   const { post, frame, light, render, draw, draws } = fixture();
   const fx = post.effects;
   assert.deepEqual([fx.contact, fx.rays, fx.taps, fx.contactActive, fx.raysActive], [true, true, 24, false, false]);
@@ -396,7 +458,8 @@ test('live A/B switches add zero, one, two or three half-size draws with matchin
     } else assert.ok(copy.tContact instanceof THREE.DataTexture);
     if (fx.rays) {
       assert.equal(draw('tScene').values.tScene, post.sceneTarget.texture);
-      assert.equal(draw('uTaps').values.uTaps, fx.taps);
+      assert.equal(draw('uTaps').values.uTaps, fx.taps / 2);
+      assert.equal(draw('uTaps').values.tDepth, post.sceneTarget.depthTexture);
       assert.equal(draw('uTaps').values.tSkyMask, draw('tScene').target!.texture);
       assert.equal(grade.tGodrays, draw('uTaps').target!.texture);
     } else assert.ok(grade.tGodrays instanceof THREE.DataTexture);
@@ -461,7 +524,7 @@ test('depth tracks actual AO, focus and solar readers through quality, weather, 
   post.dispose();
 });
 
-test('half-size fields cover odd edges and fractional backing sizes independently of native EASU output', () => {
+test('half-size contact and quarter-size rays cover odd edges independently of native EASU output', () => {
   const { post, frame, light, render, draw, backing } = fixture();
   post.setUpscale(true, 2880, 1800);
   for (const [w, h, ratio, iw, ih, mw, mh] of [
@@ -477,7 +540,8 @@ test('half-size fields cover odd edges and fractional backing sizes independentl
     assert.deepEqual(draw('uFlat').values.uCon0, easuConstants(iw, ih, 2880, 1800));
     for (const key of ['uCount', 'tScene', 'uTaps']) {
       const t = draw(key).target!;
-      assert.deepEqual([t.width, t.height, t.samples, t.depthBuffer, t.stencilBuffer, t.texture.generateMipmaps], [mw, mh, 0, false, false, false]);
+      const size = key === 'uCount' ? [mw, mh] : [Math.ceil(iw / 4), Math.ceil(ih / 4)];
+      assert.deepEqual([t.width, t.height, t.samples, t.depthBuffer, t.stencilBuffer, t.texture.generateMipmaps], [...size, 0, false, false, false]);
     }
     if (iw <= 7) assert.deepEqual(draw('uBounds').values.uBounds, [0, 0, mw, mh]);
   }
@@ -489,7 +553,7 @@ test('half-size fields cover odd edges and fractional backing sizes independentl
   post.dispose();
 });
 
-test('framebuffer completeness selects R16F or RGBA16F once and rejects missing HDR support', () => {
+test('framebuffer completeness selects RG16F or RGBA16F once for radiance and depth and rejects missing HDR support', () => {
   for (const complete of [true, false]) {
     const { post, frame, render, light, draw, probes } = fixture([complete, true]);
     for (const width of [800, 901]) {
@@ -498,7 +562,7 @@ test('framebuffer completeness selects R16F or RGBA16F once and rejects missing 
       render();
       const texture = draw('uTaps').target!.texture;
       assert.equal(texture.type, THREE.HalfFloatType);
-      assert.equal(texture.format, complete ? THREE.RedFormat : THREE.RGBAFormat);
+      assert.equal(texture.format, complete ? THREE.RGFormat : THREE.RGBAFormat);
       assert.equal(texture.minFilter, THREE.LinearFilter);
       assert.equal(probes(), complete ? 1 : 2);
     }
@@ -522,13 +586,28 @@ test('composer parity preserves read/write identity through tier, FXAA and FSR t
       render();
       const copy = draw('uBounds'), grade = draw('uFinal');
       assert.equal(draws[0].material, null);
-      assert.equal(copy, draws[1]);
+      assert.equal(copy, draws[gtao.enabled ? 3 : 1]);
       assert.equal(post.sceneTarget.samples, low ? 0 : 4);
       assert.equal(gtao.enabled, quality === 'high');
       assert.equal(bloom.enabled, !low);
       assert.equal(fxaa.enabled, low);
-      if (gtao.enabled) assert.equal(draws[4].target, copy.target);
-      if (!low) assert.equal(draws[draws.indexOf(draw('tSrc'))-1].target, copy.target);
+      if (gtao.enabled) {
+        assert.equal(draws[1].values.tDepth, post.sceneTarget.depthTexture);
+        assert.equal(draws[1].material!.defines.SAMPLES, 6);
+        assert.equal(draws[2].material!.defines.SAMPLES, 4);
+        assert.equal(draws[2].values.tDiffuse, draws[1].target!.texture);
+        assert.equal(copy.values.tAO, draws[2].target!.texture);
+        assert.deepEqual([draws[2].target!.width, draws[2].target!.height], [864, 540]);
+      }
+      assert.equal(copy.values.uAoGain, gtao.enabled ? 0.75 : 0);
+      assert.equal(grade.values.uBloomOn, low ? 0 : 1);
+      if (!low) {
+        const extract = draw('luminosityThreshold'), composite = draw('bloomStrength');
+        assert.equal(extract.values.tDiffuse, copy.target!.texture);
+        assert.equal(draws.indexOf(composite) - draws.indexOf(extract), 11);
+        assert.equal(draws[draws.indexOf(draw('tSrc'))-1], composite);
+        assert.equal(grade.values.tBloom, composite.target!.texture);
+      } else assert.ok(grade.values.tBloom instanceof THREE.DataTexture);
       assert.equal(draws[draws.indexOf(grade)-1], draw('uFirst'));
       assert.equal(grade.values.tDiffuse, copy.target!.texture);
       assert.equal(grade.values.uFinal, Number(!upscale));
@@ -550,6 +629,91 @@ test('composer parity preserves read/write identity through tier, FXAA and FSR t
   post.dispose();
 });
 
+test('settled RTS feeds the raw resolve to extract, meter and grade without a full-size copy or stale swap', () => {
+  const { post, camera, draw, draws, render } = fixture();
+  post.setCamera(new THREE.OrthographicCamera(-80, 80, 50, -50, 1, 1400));
+  for (const upscale of [false, true]) for (const quality of ['high', 'low', 'medium', 'high'] as const) {
+    post.setQuality(quality);
+    post.setUpscale(upscale, 2880, 1800);
+    post.setAoWeight(0.01);
+    render();
+    assert.equal(draws.some(d => 'uAoGain' in d.values), false);
+    assert.equal(draw('tSrc').values.tSrc, post.sceneTarget.texture);
+    if (quality !== 'low') assert.equal(draw('luminosityThreshold').values.tDiffuse, post.sceneTarget.texture);
+    assert.equal(draw('uFinal').values.tDiffuse, post.sceneTarget.texture);
+    assert.equal(draws.slice(1).some(d => d.target === post.sceneTarget), false);
+    assert.equal(draws.at(-1)!.target, null);
+  }
+  post.setAoWeight(0.02);
+  render();
+  near(Number(draw('uAoGain').values.uAoGain), 0.015);
+  assert.equal(draw('uFinal').values.tDiffuse, draw('uAoGain').target!.texture);
+  post.setCamera(camera);
+  post.setAoWeight(0);
+  post.setFocus(8, 4);
+  render();
+  assert.equal(draw('luminosityThreshold').values.tDiffuse, draw('uAoGain').target!.texture);
+  const shader = draw('uFinal').material!.fragmentShader;
+  assert.match(shader, /hdr\.rgb \+= texture\(tBloom, uv\)/);
+  assert.match(shader, /acc \+= sceneColor\(vUv \+ o\)/);
+  assert.ok(shader.indexOf('src.rgb = acc / wsum') < shader.indexOf('src.rgb *= meter.r'));
+  post.dispose();
+});
+
+test('the overlay inherits grade depth and destination before upscale, FXAA or native present', async () => {
+  const { renderer, post, camera, render, draws, draw, material } = fixture();
+  renderer.autoClear = true;
+  let calls = 0;
+  let activeCamera: THREE.Camera = camera;
+  post.setAfterDofOverlay((r, cam) => {
+    ++calls;
+    assert.equal(cam, activeCamera);
+    assert.equal(r, renderer);
+    assert.equal(r.autoClear, false);
+    const grade = draw('uFinal');
+    assert.equal(grade, draws.at(-1));
+    assert.equal(grade.target, r.getRenderTarget());
+    assert.equal(grade.values.tDepth, post.sceneTarget.depthTexture);
+    assert.equal(grade.material!.depthFunc, THREE.AlwaysDepth);
+    assert.ok(grade.material!.depthWrite && grade.material!.depthTest);
+    assert.equal(grade.values.uOverlay, 1);
+    assert.match(grade.material!.fragmentShader, /gl_FragDepth = d/);
+  });
+  await post.prewarm();
+  assert.equal(calls, 0);
+  assert.equal(post.needsDepth, true);
+  post.setFocus(6, 4);
+  post.setUpscale(true, 2880, 1800);
+  render();
+  assert.equal(draw('uFlat').values.tInput, draw('uFinal').target!.texture);
+  assert.equal(renderer.autoClear, true);
+  post.setUpscale(false, 1440, 900);
+  render();
+  assert.equal(draw('uFinal').target, null);
+  activeCamera = new THREE.OrthographicCamera();
+  post.setCamera(activeCamera);
+  post.setQuality('low');
+  render();
+  assert.equal(draws.at(-1)!.values.tDiffuse, draw('uFinal').target!.texture);
+  post.setAfterDofOverlay(null);
+  assert.equal(post.needsDepth, false);
+  render();
+  assert.equal(calls, 3);
+  assert.equal(material('uFinal').depthWrite, false);
+  post.dispose();
+});
+
+test('explicit tone mapping choices made by the harness survive prewarm and grading', async () => {
+  for (const [curve, define] of [[THREE.ACESFilmicToneMapping, 'ACES_FILMIC_TONE_MAPPING'], [THREE.AgXToneMapping, 'AGX_TONE_MAPPING'], [THREE.NeutralToneMapping, 'NEUTRAL_TONE_MAPPING']] as const) {
+    const { renderer, post, render, material } = fixture();
+    renderer.toneMapping = curve;
+    await post.prewarm();
+    render();
+    assert.ok(define in material('uFinal').defines);
+    post.dispose();
+  }
+});
+
 test('warm-up primes grade defines, registers all destinations and disposes each live resource once', async () => {
   const { post, renderer, material, frame, camera, light, compiled, initialized, render, draw } = fixture();
   const before = renderer.getRenderTarget();
@@ -558,12 +722,12 @@ test('warm-up primes grade defines, registers all destinations and disposes each
   assert.equal(renderer.getRenderTarget(), before);
   assert.deepEqual([renderer.getActiveCubeFace(), renderer.getActiveMipmapLevel()], [2, 1]);
   const grade = material('uFinal');
-  assert.ok('ACES_FILMIC_TONE_MAPPING' in grade.defines && 'SRGB_TRANSFER' in grade.defines);
+  assert.ok('NEUTRAL_TONE_MAPPING' in grade.defines && 'SRGB_TRANSFER' in grade.defines);
   assert.equal(grade.uniforms.tDiffuse.value, null);
   assert.equal(grade.uniforms.uDofK.value, 6);
   assert.equal(initialized.size, 25);
   const materials = post.materials();
-  assert.equal(materials.length, 22);
+  assert.equal(materials.length, 20);
   assert.equal(compiled.size, materials.length);
   const variants = materials.filter(m => m instanceof THREE.ShaderMaterial && 'PERSPECTIVE_CAMERA' in m.defines && 'SAMPLES' in m.defines);
   assert.equal(variants.length, 2);
@@ -573,7 +737,7 @@ test('warm-up primes grade defines, registers all destinations and disposes each
     return [...m.fragmentShader.matchAll(/uniform\s+(?:highp\s+)?sampler2D(?:Shadow)?\s+([^;]+);/g)]
       .reduce((n, match) => n + match[1].split(',').length, 0);
   });
-  assert.deepEqual(samplerCounts, [2, 2, 1, 3, 3, 3, 4, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 2, 4, 1, 1, 1]);
+  assert.deepEqual(samplerCounts, [2, 2, 2, 4, 3, 3, 4, 1, 1, 1, 1, 1, 1, 5, 1, 2, 5, 1, 1, 1]);
   const snapshot = () => materials.map(m => {
     assert.ok(m instanceof THREE.ShaderMaterial);
     return [m.version, m.fragmentShader, m.vertexShader, JSON.stringify(m.defines)];
@@ -655,6 +819,7 @@ test('shaft reference counts blockers in the sky fraction, normalizes both tap c
   for (const taps of [24, 32] as const) {
     post.effects.taps = taps;
     const n = material('uTaps').uniforms.uTaps.value;
+    assert.equal(n, taps / 2);
     let sum = 0, weights = 0;
     for (let i = 0; i < n; i++) {
       const weight = Math.exp(-2 * i / n);
@@ -664,6 +829,8 @@ test('shaft reference counts blockers in the sky fraction, normalizes both tap c
     near(sum / weights, 0.35);
   }
   const grade = material('uRayGain').fragmentShader;
+  assert.match(grade, /abs\(tap\.g - z\) \/ z/);
+  assert.match(grade, /air \* bilateralRays\(z\)/);
   assert.match(grade, /max\(z - 15\.0, 0\.0\) \/ 25\.0/);
   assert.ok(grade.indexOf('src.rgb += uRayColor') < grade.indexOf('src.rgb *= meter.r'));
   const air = (z: number) => 1 - Math.exp(-((Math.max(0, z - 15) / 25) ** 2));

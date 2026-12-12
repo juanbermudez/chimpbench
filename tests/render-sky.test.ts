@@ -3,6 +3,7 @@ import test from 'node:test';
 import * as THREE from 'three';
 import { GTAOShader } from 'three/addons/shaders/GTAOShader.js';
 import { createSky } from '../src/render/env/sky';
+import { createWeather } from '../src/render/env/weather';
 import { aoFarFade } from '../src/render/env/post';
 import { BLOOM_THRESHOLD, Owner, createEnvState, createSharedUniforms, readEnvironment, type EnvFrame } from '../src/render/env/shared';
 import type { World } from '../src/types';
@@ -14,8 +15,9 @@ import type { World } from '../src/types';
 const luma = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 
 /** A sky rig, a renderer that draws nothing, and what the sky's uniforms held each time the image-based light was drawn. */
-function makeRig(bounce?: THREE.Vector4) {
+function makeRig(bounce?: THREE.Vector4, shadowVis?: { value: number }) {
   const uniforms = createSharedUniforms(new THREE.Texture(), new THREE.Texture());
+  if (shadowVis) Object.assign(uniforms, { uShadowVis: shadowVis });
   if (bounce) Object.assign(uniforms, { uCanopyBounce: { value: bounce } });
   else Reflect.deleteProperty(uniforms, 'uCanopyBounce');
   const rig = createSky(uniforms, new Owner());
@@ -163,6 +165,100 @@ test('the far fade of ambient occlusion applies to the installed three', () => {
 function near(actual: number, expected: number) {
   assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
 }
+
+test('storm shadows fade with frame dt in both projections and unfreeze before a source change or clearing', () => {
+  for (const perspective of [true, false]) {
+    const shared = { value: -1 };
+    const { rig, frame, at } = makeRig(undefined, shared);
+    if (!perspective) { frame.mode = 'rts'; frame.camera = new THREE.OrthographicCamera(); }
+    assert.deepEqual([rig.keySource, rig.shadowVis, shared.value, rig.shadowTarget, rig.shadowFrozenOK], ['sun', 1, 1, 1, false]);
+    const storm = { cloud: 1, rain: 0.9 };
+    frame.dt = 0.6;
+    at(10, storm, perspective);
+    near(rig.shadowTarget, 0);
+    near(rig.shadowVis, Math.exp(-1));
+    near(rig.key.shadow.intensity, rig.shadowVis);
+    near(shared.value, rig.shadowVis);
+    assert.equal(rig.shadowFrozenOK, false);
+    frame.dt = -1;
+    at(10, storm, perspective);
+    near(rig.shadowVis, Math.exp(-1));
+    frame.dt = 1.5;
+    at(10, storm, perspective);
+    near(rig.shadowVis, Math.exp(-3.5));
+    assert.equal(rig.shadowFrozenOK, true);
+    frame.dt = 0.01;
+    at(10, { cloud: Math.pow((1 - 0.227) / 0.85, 1 / 1.6) }, perspective);
+    assert.ok(rig.shadowTarget > 0.04 && rig.shadowTarget < 0.06);
+    assert.equal(rig.shadowFrozenOK, true, 'hold the dead band');
+    at(21.5, { ...storm, moonPhase: 0.5 }, perspective);
+    assert.equal(rig.keySource, 'moon');
+    assert.equal(rig.shadowFrozenOK, false);
+    at(21.5, { ...storm, moonPhase: 0.5 }, perspective);
+    assert.equal(rig.shadowFrozenOK, true);
+    at(21.5, { cloud: 0.25, moonPhase: 0.5 }, perspective);
+    near(rig.shadowTarget, 1);
+    assert.equal(rig.shadowFrozenOK, false);
+    assert.ok(rig.shadowVis < 0.06, 'wake on target before the fade becomes visible');
+    assert.equal(rig.key.castShadow, true);
+    at(10, { cloud: 0.5 }, perspective);
+    assert.equal(rig.keySource, 'sun');
+    near(rig.shadowTarget, 1);
+  }
+});
+
+test('shadow contrast uses the current hemisphere even under clear skies without the shared slot', () => {
+  const { rig, at, env, frame, renderer, scene } = makeRig();
+  at(21.5, { moonPhase: 0, cloud: 0 });
+  near(rig.shadowTarget, 0);
+  const fill = rig.hemi.intensity * luma(rig.hemi.color);
+  env.moonLight = (0.085 / (1 - 0.085)) * fill / 0.95;
+  rig.update(frame, renderer, scene, true);
+  const contrast = rig.key.intensity / (rig.key.intensity + rig.hemi.intensity * luma(rig.hemi.color));
+  assert.ok(contrast > 0.05 && contrast < 0.12);
+  near(rig.shadowTarget, THREE.MathUtils.smoothstep(contrast, 0.05, 0.12));
+});
+
+test('shaft suppression fades in both directions without changing shaders or rain budgets', () => {
+  const { uniforms, frame, at } = makeRig();
+  at(8);
+  frame.weatherLayer = true;
+  const owner = new Owner();
+  const ctx = { createRadialGradient: () => ({ addColorStop() {} }), fillRect() {} };
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { createElement: () => ({ getContext: () => ctx }) } });
+  try {
+    const weather = createWeather(uniforms, [new THREE.Vector3()], 48, owner);
+    const mesh = (name: string) => weather.group.getObjectByName(name) as THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
+    const shafts = mesh('sun-shafts'), rain = mesh('rain'), splashes = mesh('splashes');
+    const intensity = shafts.material.uniforms.uIntensity, version = shafts.material.version;
+    weather.update(frame);
+    const full = intensity.value;
+    assert.ok(full > 0 && shafts.visible);
+    weather.suppressShafts(true);
+    weather.update(frame);
+    assert.ok(intensity.value > 0 && intensity.value < full);
+    for (let i = 0; i < 40; ++i) weather.update(frame);
+    assert.equal(intensity.value, 0);
+    assert.equal(shafts.visible, false);
+    weather.suppressShafts(false);
+    weather.update(frame);
+    assert.ok(intensity.value > 0 && intensity.value < full);
+    for (let i = 0; i < 40; ++i) weather.update(frame);
+    near(intensity.value, full);
+    assert.equal(shafts.material.version, version);
+    frame.env.rain = 1;
+    weather.update(frame);
+    assert.deepEqual([rain.geometry.instanceCount, splashes.geometry.instanceCount], [16000, 2600]);
+    assert.equal(rain.material.uniforms.uGround, uniforms.uGround);
+    assert.equal(rain.material.uniforms.uKeyDir, uniforms.uKeyDir);
+    assert.equal(rain.material.forceSinglePass && splashes.material.forceSinglePass, true);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else Reflect.deleteProperty(globalThis, 'document');
+    owner.dispose();
+  }
+});
 
 test('canopy light shares the supplied vector and has independent storage without the slot', () => {
   const shared = new THREE.Vector4();
