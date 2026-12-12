@@ -5,11 +5,67 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import type { BufferGeometry } from 'three';
-import type { Chimp } from '../src/types';
+import type { Chimp, World } from '../src/types';
+import type { Anim, CreatureFrame } from '../src/render/creatures';
+import { createSelection } from '../src/render/creatures/selection';
 import { EAR, EYE, buildChimpGeometry } from '../src/render/creatures/body';
 import { EYE_FRONT, EYE_RIM, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
 import { CLIPS, Pw, type PoseCtx } from '../src/render/creatures/poses';
 import { B, BIND, BONE_COUNT, OFFSET, PARENT, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
+
+test('only the depth-tested ring and tether move after DoF, keeping the drawn height and renderer state', () => {
+  const parent = new THREE.Group(), camera = new THREE.PerspectiveCamera();
+  camera.position.set(0, 5, 3); camera.updateMatrixWorld();
+  const selection = createSelection(parent, { groundHeight: () => 1 });
+  const frame: CreatureFrame = { camera, selectedId: 1, elapsed: 2, dt: 0, simRate: 1, playbackRate: 1, daylight: 1,
+    rain: 0, highlightTroopId: null, layers: { labels: false, social: false, perception: false }, closeView: true };
+  const a = { morph: createMorph(), bx: 0, by: 4, bz: 0, x: 0, z: 0, elevated: 3, carry: 0, fade: 0, px: 120,
+    chimp: { targetId: 2 }, head: new THREE.Vector3(0, 4.8, 0) } as Anim;
+  const anims = new Map([[1, a], [2, { ...a, x: 2, head: new THREE.Vector3(2, 5, 0) }]]);
+  const update = () => selection.update(frame, anims, {} as World, 0);
+  update();
+  const group = parent.getObjectByName('selection')!, accents = group.getObjectByName('selection-accents')!;
+  const ring = accents.children[0] as THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  const tether = accents.children[1] as THREE.Line<THREE.BufferGeometry, THREE.ShaderMaterial>;
+  for (const mesh of [ring, tether]) {
+    assert.ok(mesh.visible && mesh.material.depthTest && !mesh.material.depthWrite);
+    assert.match(mesh.material.fragmentShader, /faceAlpha\(uFace\)/);
+    assert.ok(mesh.material.uniforms.uFace.value.w > 0);
+  }
+  assert.match(ring.material.fragmentShader, /fwidth\(r\)/);
+  assert.equal(ring.position.y, 4.05);
+  let draws = 0;
+  const renderer = { autoClear: true, render(scene: THREE.Scene, cam: THREE.Camera) {
+    assert.equal(renderer.autoClear, false);
+    assert.equal(cam, camera);
+    assert.deepEqual(scene.children, [accents]);
+    draws++;
+  } } as unknown as THREE.WebGLRenderer;
+  const render = () => selection.renderOverlay(renderer, camera);
+  render();
+  assert.equal(draws, 0);
+  selection.setOverlayPass(true);
+  a.elevated = 0; a.carry = 1; update();
+  assert.equal(ring.position.y, 4.05);
+  assert.ok(!group.children.includes(accents) && group.children.length === 1);
+  render();
+  assert.equal(draws, 1);
+  assert.equal(renderer.autoClear, true);
+  frame.selectedId = null; update(); render();
+  assert.equal(draws, 1);
+  frame.selectedId = 1; frame.closeView = false; a.carry = 0; update();
+  assert.equal(ring.position.y, 1.05);
+  assert.equal(ring.material.uniforms.uFace.value.w, 0);
+  renderer.render = () => { throw new Error('render failed'); };
+  assert.throws(render, /render failed/);
+  assert.equal(renderer.autoClear, true);
+  selection.setOverlayPass(false);
+  assert.equal(accents.parent, group);
+  render();
+  selection.setOverlayPass(true); selection.dispose();
+  assert.equal(accents.parent, null);
+  assert.equal(parent.children.length, 0);
+});
 
 // The levels the creature layer builds (creatures.ts LOD_RES, the coarse level and the shadow and x-ray proxy).
 const LEVELS: [name: string, spacing: number, lo: boolean][] = [['hero', 0.009, false], ['fine', 0.0125, false], ['mid', 0.019, true], ['coarse', 0.033, true], ['proxy', 0.045, true]];
@@ -221,6 +277,11 @@ test('material: the eye is gated on the eyeball sphere, not on the per-vertex ma
   const f5 = (x: number) => x.toFixed(5);
   for (const [name, mat] of [['body', mats.material], ['shell', mats.shell]] as const) {
     const { fragmentShader: fs, vertexShader: vs } = patched(mat, THREE.ShaderLib.standard);
+    assert.match(vs, /objectNormal = cSkinNormal\(mat3\(cSkin\), normal\)/);
+    assert.match(vs, /abs\(det\) < 1e-6/);
+    assert.match(vs, /mat3\(bc, cross\(c, a\), cross\(a, b\)\) \* n/);
+    assert.match(vs, /cT -= objectNormal \* dot\(objectNormal, cT\)/);
+    assert.match(vs, /normalize\(cT\) : cPerp\(objectNormal\)/);
     assert.ok(!fs.includes('vRegA.y'), `${name}: the fragment code still reads the per-vertex eye mask`);
     assert.ok(fs.includes(`vec3 cEyeD = vec3(abs(vBind.x) - ${f5(EYE.c[0])}, vBind.y - ${f5(EYE.c[1])}, vBind.z - ${f5(EYE.c[2])});`), `${name}: eye gate centred on EYE`);
     assert.ok(fs.includes(`float cEyeA = ${f5(EYE.r + EYE_RIM[0])} + ${f5(EYE_FRONT[0])}`), `${name}: eye gate radius from EYE and its rim`);
@@ -232,6 +293,7 @@ test('material: the eye is gated on the eyeball sphere, not on the per-vertex ma
   }
   const raise = ['max(cP2.y, 0.0) * aRegA.w * 0.05', 'max(-cP2.y, 0.0) * aRegB.x * 0.016']; // swelling, tuft (material.ts SKIN_VERTEX)
   const xray = createSilhouetteMaterial(mats.texture, false, { uOpacity: { value: 1 }, uViewport: { value: new THREE.Vector2() }, uBias: { value: 0 }, uLine: { value: new THREE.Color() }, uFillK: { value: 1 } });
+  assert.match(patched(xray, THREE.ShaderLib.basic).vertexShader, /wn = cSkinNormal\(mat3\(cSkin\), normal\)/);
   for (const [name, vs] of [['body', patched(mats.material, THREE.ShaderLib.standard).vertexShader], ['shadow', patched(mats.depth, THREE.ShaderLib.depth).vertexShader], ['x-ray', patched(xray, THREE.ShaderLib.basic).vertexShader]] as const)
     for (const term of raise) assert.ok(vs.includes(term), `${name} pass: vertex code lacks ${term}`);
 });

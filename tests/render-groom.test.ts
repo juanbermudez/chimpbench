@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Line3, PerspectiveCamera, Vector3 } from 'three';
 import type { Chimp } from '../src/types';
-import { B, LIMB, PI, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK, quat } from '../src/render/creatures/rig';
+import { captureGroomPose, groomSnapshot } from '../src/render/creatures';
+import { B, LIMB, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK, quat } from '../src/render/creatures/rig';
 import { CLIPS, GROOMEE, GROOM_LAP, Pw, groomeePosture, type PoseCtx, socialPose, vocalOverlay } from '../src/render/creatures/poses';
 import { createCues, stepRoll } from '../src/render/creatures/social';
 
@@ -44,6 +46,79 @@ test('the groomer\'s hands travel over the partner and comb; picks to the mouth 
   // the jaw only lip-smacks (a pick would open it by a further 0.22) and the combing hand stays on the partner.
   assert.ok(jaw <= 0.111, `jaw ${jaw}`);
   assert.ok(s.min[1][2] > 0.5, 'the combing hand never comes back to the face');
+});
+
+test('grooming clears the frozen torso and shoulder capsules through full strokes and site changes', () => {
+  const m = createMorph(), fk = createFK(), receiver = createFK();
+  const q = new Float32Array(4), last = groomSnapshot(), tip = new Float32Array(3);
+  const pt = new Vector3(), nearest = new Vector3(), eye = new Vector3();
+  computeMorph({ age: 24, sex: 'male' } as Chimp, m);
+  m.size = 1;
+  for (const [role, yaw] of [[GROOMEE.sit, 0], [GROOMEE.present, 0.6], [GROOMEE.prone, Math.PI / 2], [GROOMEE.side, 0], [1, Math.PI]]) {
+    run(role === 1 ? 'groom' : 'groomee', ctx({ role, seed: 0.7, pairT: 123.4, time: 55 }));
+    solveFK(pose, m, receiver);
+    quat.fromEuler(q, 0, 0, yaw, 0);
+    const tz = role === 1 ? 0.78 : 0.72;
+    captureGroomPose(last, { bx: 0, by: 0, bz: tz, bodyQ: q, fk: receiver, morph: m, lift: -lowestPoint(receiver, m) });
+    const saved = last.joints.slice();
+    receiver.p.fill(NaN);
+    const pb = last.joints.slice();
+    for (let j = 2; j < pb.length; j += 3) pb[j] += tz;
+    checkStroke(ctx({ hasTarget: true, hasBones: true, pb, tz, tdist: tz, role: role === 1 ? 1 : 0 }), role);
+    assert.deepEqual(last.joints, saved);
+  }
+  // Frozen carryVentral joints from the harness (infant=0.7), in the mother's body space.
+  computeMorph({ age: 24, sex: 'female' } as Chimp, m);
+  m.size = 1;
+  const infant = new Float32Array([
+    -0.05624, 0.28152, 0.08828, -0.05835, 0.32734, 0.10932, -0.06155, 0.38019, 0.13676,
+    -0.06532, 0.45239, 0.17174, -0.06732, 0.47871, 0.17957,
+    -0.14475, 0.44171, 0.14641, 0.01491, 0.43127, 0.18517,
+  ]);
+  checkStroke(ctx({ male: false, hasTarget: true, hasBones: true, pb: infant, tz: 0.24, tdist: 0.24, tsize: 0.45874544, role: GROOM_LAP }), 'lap');
+
+  function checkStroke(c: PoseCtx, role: number | string) {
+    const { pb, tz } = c;
+    // Check depth in side and elevated three-quarter views. A screen-space overlap
+    // alone cannot tell a palm on the near surface from one through the back.
+    const views = [[2, 0.5, 0.4], [-1, 1.5, 2]].map(([x, y, z]) => {
+      const camera = new PerspectiveCamera();
+      camera.position.set(x, y, z); camera.lookAt(0, 0.4, tz); camera.updateMatrixWorld();
+      const view = camera.matrixWorldInverse;
+      const joint = (i: number) => new Vector3().fromArray(pb, i).applyMatrix4(view);
+      const capsules = [[0, 6, 0.17], [6, 9, 0.135], [15, 18, 0.09]].map(([a, b, r]) => ({ line: new Line3(joint(a), joint(b)), r: r * c.tsize }));
+      return { view, capsules };
+    });
+    function gap(p: Vector3) {
+      let result = Infinity;
+      for (const { view, capsules } of views) {
+        eye.copy(p).applyMatrix4(view);
+        for (const { line, r } of capsules) result = Math.min(result, eye.distanceTo(line.closestPointToPoint(eye, true, nearest)) - r);
+      }
+      return result;
+    }
+    const closest = [Infinity, Infinity], farthest = [0, 0];
+    const bone = (id: number) => new Vector3().fromArray(fk.p, id * 3);
+    for (let i = 0; i <= 20 * 60; i++) {
+      c.pairT = 100 + i / 60;
+      run('groom', c);
+      solveFK(pose, m, fk);
+      for (const side of [0, 1]) {
+        const wrist = bone(side ? B.handR : B.handL), elbow = bone(side ? B.farmR : B.farmL);
+        const knuckle = bone(side ? B.fingR : B.fingL), finger = side ? B.fingR2 : B.fingL2;
+        bonePoint(fk, m, finger, 0, -0.045, 0, tip);
+        const where = `role ${role}, ${side ? 'comb' : 'hold'}, frame ${i}`;
+        const palm = gap(pt.lerpVectors(wrist, knuckle, 0.5));
+        assert.ok(gap(wrist) > 0.04 && palm > 0.025 && gap(knuckle) > 0.02, where);
+        assert.ok(Math.min(gap(pt.fromArray(tip)), gap(bone(finger))) > 0.01, where);
+        for (let j = 0; j < 10; j++) assert.ok(gap(pt.lerpVectors(elbow, wrist, j / 10)) > 0.04, where);
+        closest[side] = Math.min(closest[side], palm);
+        farthest[side] = Math.max(farthest[side], palm);
+      }
+    }
+    for (const d of closest) assert.ok(d < 0.085, `role ${role} never reaches the coat (${d})`);
+    assert.ok(farthest[1] - closest[1] > 0.02, 'the comb lifts off');
+  }
 });
 
 test('an infant held on the belly is groomed there: arms down in front, shorter strokes', () => {

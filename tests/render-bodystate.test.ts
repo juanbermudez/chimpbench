@@ -11,7 +11,8 @@ import { PARAM_TEXEL, ROW_TEXELS, PI, POSE_SIZE, createPose, blendPose, copyPose
 import { bodyStateOf, createWorld, tickWorld } from '../src/simulation';
 import { worldHash } from './fixtures/golden';
 import { buildChimpGeometry } from '../src/render/creatures/body';
-import { selectLod, advanceLod, shellBuffer, packShells, writeCover, clearCover } from '../src/render/creatures';
+import { selectLod, advanceLod, shellBuffer, packShells, writeCover, clearCover, setChimpLight } from '../src/render/creatures';
+import { installAtmosphere } from '../src/render/env/shared';
 import { createInertia } from '../src/render/creatures/secondary';
 import { Pw, vocalOverlay } from '../src/render/creatures/poses';
 
@@ -146,7 +147,44 @@ const patched = (mat: THREE.Material, lib: { vertexShader: string; fragmentShade
   return shader;
 };
 
+test('daylight trims the camera fill, night retains a floor, and grazing scatter is bounded on both fur passes', () => {
+  const mats = createChimpMaterials(1), u = mats.uniforms;
+  for (const day of grid(10)) for (const close of grid(4)) {
+    setChimpLight(u, day, close, 0);
+    const prevRim = (0.02 + 0.05 * day) * (0.6 + 0.4 * close);
+    assert.ok(Math.abs(u.uRim.value.r - 0.95 * prevRim * 0.5) < 1e-8);
+    const floor = 0.175 * (0.65 + 0.35 * close);
+    assert.ok(u.uFill.value.r >= floor);
+    if (day === 1) assert.ok(u.uFill.value.r < 0.675 * (0.65 + 0.35 * close));
+    assert.ok(u.uExposure.value >= 1.075 && u.uExposure.value < 1.15);
+    const dry = u.uFill.value.r;
+    setChimpLight(u, day, close, 0.8);
+    assert.ok(u.uFill.value.r >= floor && u.uFill.value.r <= dry);
+    if (day === 1) assert.equal(u.uFill.value.r, floor);
+  }
+  installAtmosphere();
+  const fog = THREE.ShaderChunk.fog_fragment;
+  assert.match(fog, /#ifdef MGOGO_CREATURE[^#]*fogGround \*= 0\.3/);
+  assert.match(fog, /#ifdef MGOGO_CREATURE[^#]*fogFactor = min\( fogFactor, 0\.5 \)/);
+  for (const mat of [mats.material, mats.shell]) {
+    assert.equal(mat.defines?.MGOGO_CREATURE, '');
+    const fs = patched(mat, THREE.ShaderLib.standard).fragmentShader;
+    assert.ok(fs.includes('#include <fog_fragment>'));
+    assert.match(fs, /gKey = directLight\.color/);
+    assert.match(fs, /edge \+= gKey \* tips/);
+    assert.match(fs, /s1 \* mix\(.*\+ s2 \* gHairTint/);
+    assert.match(fs, /opening \* reflectedLight\.indirectDiffuse/);
+    assert.doesNotMatch(fs, /outgoingLight \+= uRim/);
+    // A local bound on the shader's added edge light. The two-pixel band
+    // and background annulus are measured separately in the forest harness.
+    const cap = fs.match(/min\(edge, ([\d.]+) \* outgoingLight\) \* grazing/);
+    assert.ok(cap);
+    assert.ok(1 + Number(cap[1]) <= 2 && Number(cap[1]) > 0);
+  }
+});
+
 test('the shader: the coat, belly, flanks and breath are in the vertex code every pass shares, and no texel was added', () => {
+  assert.equal(POSE_SIZE, 130);
   assert.equal(ROW_TEXELS, 132, 'the row is as long as it was');
   assert.ok(PARAM_TEXEL + 6 < ROW_TEXELS, 'the new parameter texel lies inside it');
   assert.ok(BODY_STATE.COAT_RAISE >= 0.03 && BODY_STATE.COAT_RAISE <= 0.08, 'several centimetres (it was 0.006 to 0.024)');
@@ -159,6 +197,17 @@ test('the shader: the coat, belly, flanks and breath are in the vertex code ever
   // The coat takes nothing on bare skin (the fur mask) and the lid is read from the free float of P5.
   const fs = patched(mats.material, THREE.ShaderLib.standard).fragmentShader;
   for (const marker of ['float cLid = vP5.z > 0.004', 'float cUp = clamp(vCoat, 0.0, 1.0), cSleek = clamp(-vCoat, 0.0, 1.0);']) assert.ok(fs.includes(marker), `fragment patch missing: ${marker}`);
+});
+
+test('grooming reads both palms via the spare P6.w and affects tangents and shell tips locally', () => {
+  const mats = createChimpMaterials(2);
+  for (const mat of [mats.material, mats.shell]) {
+    const vs = patched(mat, THREE.ShaderLib.standard).vertexShader;
+    assert.match(vs, /int groomer = int\(cP6.w\) - 1/);
+    assert.equal(vs.match(/cBone\(groomer,/g)?.length, 2);
+    assert.match(vs, /cT \+= delta \* .*cPress/);
+    assert.match(vs, /aShell \* \(1.0 - 0.85 \* cPress\)/);
+  }
 });
 
 test('furred crown tangents stay continuous across the forehead on mid, fine and hero meshes', () => {
