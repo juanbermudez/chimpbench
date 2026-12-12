@@ -1,3 +1,6 @@
+import { hyp3, hyp4 } from '../fastmath';
+import { B, quat } from './rig';
+
 // Secondary animation primitives (visual plan §A4, §A7, §A8). Pure; no three.js.
 // - Inertialization (Bollo, GDC 2018): on a clip change the new pose plays at once and the difference from the
 //   old output decays to zero with a quintic that starts at the old output's velocity. Nothing freezes
@@ -269,4 +272,115 @@ export function headLook(clip: number, attention: number): number {
 export function scanAngles(id: number, n: number, out: { yaw: number; pitch: number }): void {
   out.yaw = (hashUnit(id, 503 + n) - 0.5) * 2.2;
   out.pitch = (hashUnit(id, 601 + n) - 0.6) * 0.5;
+}
+
+export function createHeadLag() {
+  return { valid: false, previous: new Float32Array(4), lag: new Float32Array(3),
+    axes: Array.from({ length: 3 }, () => ({ x: 0, v: 0 })) };
+}
+export type HeadLag = ReturnType<typeof createHeadLag>;
+const deltaQ = new Float32Array(4), rotated = new Float32Array(6);
+
+export function chestDriver(out: Float32Array, body: Float32Array, v: Float32Array) {
+  out.set(body);
+  for (let i = B.hips * 3; i <= B.chest * 3; i += 3) {
+    quat.fromEuler(deltaQ, 0, v[i], v[i + 1], v[i + 2]);
+    quat.mul(out, 0, out, 0, deltaQ, 0);
+  }
+  const norm = hyp4(out[0], out[1], out[2], out[3]);
+  for (let i = 0; i < 4; i++) out[i] /= norm;
+}
+
+export function stepHeadLag(state: HeadLag, driver: Float32Array, dt: number, gain: number, cut: boolean) {
+  const { axes, previous, lag } = state;
+  if (cut || !state.valid || dt > 0.25 || gain <= 0) {
+    for (let i = 0; i < 3; i++) axes[i].x = axes[i].v = lag[i] = 0;
+    previous.set(driver); state.valid = true;
+    return;
+  }
+  if (dt <= 0) return;
+  quat.conjMul(deltaQ, 0, driver, 0, previous, 0);
+  previous.set(driver);
+  if (deltaQ[3] < 0) for (let i = 0; i < 4; i++) deltaQ[i] *= -1;
+  const r = hyp3(deltaQ[0], deltaQ[1], deltaQ[2]);
+  const k = Math.min(0.10 / Math.max(r, 1e-12), 0.045 * (r < 1e-6 ? 2 : 2 * Math.atan2(r, deltaQ[3]) / r) / dt);
+  quat.rot(rotated, 0, deltaQ, 0, axes[0].x, axes[1].x, axes[2].x);
+  quat.rot(rotated, 3, deltaQ, 0, axes[0].v, axes[1].v, axes[2].v);
+  for (let i = 0; i < 3; i++) {
+    axes[i].x = rotated[i]; axes[i].v = rotated[i + 3];
+    springStep(axes[i], deltaQ[i] * k, 0.055, dt);
+  }
+  const weight = gain * Math.min(1, 0.1 / Math.max(1e-9, hyp3(axes[0].x, axes[1].x, axes[2].x)));
+  for (let i = 0; i < 3; i++) lag[i] = axes[i].x * weight;
+}
+
+export function riderEnvelope() {
+  return { axis: new Float64Array(9), radii: new Float64Array(2), side: new Float64Array(3),
+    lateral: new Float64Array(3), normal: new Float64Array(3), reference: new Float64Array(3),
+    point: new Float64Array(3), fallbacks: 0 };
+}
+type Envelope = ReturnType<typeof riderEnvelope>;
+
+function riderGap(e: Envelope, p: Float64Array, i: number, correct: boolean) {
+  const a = e.axis, j = 3 * i;
+  const ux = a[j + 3] - a[j], uy = a[j + 4] - a[j + 1], uz = a[j + 5] - a[j + 2];
+  const l2 = Math.max(1e-12, ux * ux + uy * uy + uz * uz);
+  const t = Math.min(1, Math.max(0, ((p[0] - a[j]) * ux + (p[1] - a[j + 1]) * uy + (p[2] - a[j + 2]) * uz) / l2));
+  const dx = p[0] - a[j] - ux * t, dy = p[1] - a[j + 1] - uy * t, dz = p[2] - a[j + 2] - uz * t;
+  const d = hyp3(dx, dy, dz), gap = d - e.radii[i];
+  if (!correct || gap >= 0) return gap;
+  let v = e.side, u = (ux * v[0] + uy * v[1] + uz * v[2]) / l2;
+  let x = v[0] - u * ux, y = v[1] - u * uy, z = v[2] - u * uz;
+  if (hyp3(x, y, z) < 1e-6) {
+    v = e.lateral; u = (ux * v[0] + uy * v[1] + uz * v[2]) / l2;
+    x = v[0] - u * ux; y = v[1] - u * uy; z = v[2] - u * uz;
+    if (x * e.normal[0] + y * e.normal[1] + z * e.normal[2] < 0) { x *= -1; y *= -1; z *= -1; }
+  }
+  if (d > 1e-8 && x * dx + y * dy + z * dz > 0) { x = dx; y = dy; z = dz; }
+  const n = Math.max(1e-12, hyp3(x, y, z));
+  e.normal[0] = x / n; e.normal[1] = y / n; e.normal[2] = z / n;
+  const b = (x * dx + y * dy + z * dz) / n;
+  const shift = Math.sqrt(Math.max(0, b * b + (e.radii[i] + 0.0005) ** 2 - d * d)) - b;
+  for (let k = 0; k < 3; k++) p[k] += shift * e.normal[k];
+  return gap;
+}
+
+function clearPelvis(e: Envelope, p: Float64Array) {
+  for (let i = 0; i < 3; i++) {
+    const a = riderGap(e, p, 0, false), b = riderGap(e, p, 1, false);
+    if (Math.min(a, b) >= 0) return false;
+    riderGap(e, p, a < b ? 0 : 1, true);
+  }
+  if (Math.min(riderGap(e, p, 0, false), riderGap(e, p, 1, false)) < 0) {
+    let far = -Infinity;
+    for (let i = 0; i < 9; i += 3) {
+      let dot = 0;
+      for (let k = 0; k < 3; k++) dot += (e.axis[i + k] - p[k]) * e.side[k];
+      far = Math.max(far, dot);
+    }
+    e.normal.set(e.side);
+    for (let k = 0; k < 3; k++) p[k] += e.side[k] * (far + Math.max(e.radii[0], e.radii[1]) + 0.0005);
+    e.fallbacks++;
+  }
+  return true;
+}
+
+export function constrainRider(e: Envelope, springs: { v: number }[]) {
+  const p = e.point, q = e.reference;
+  clearPelvis(e, q);
+  const hit = riderGap(e, p, 0, false) < 0 || riderGap(e, p, 1, false) < 0;
+  if (hit) {
+    clearPelvis(e, p);
+    let vn = 0;
+    for (let k = 0; k < 3; k++) vn += e.normal[k] * springs[k].v;
+    if (vn < 0) for (let k = 0; k < 3; k++) springs[k].v -= vn * e.normal[k];
+  }
+  const d = hyp3(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  if (d <= 0.059) return;
+  for (let k = 0; k < 3; k++) p[k] = q[k] + (p[k] - q[k]) * 0.059 / d;
+  for (let i = 0; i <= 4; i++) {
+    if (Math.min(riderGap(e, p, 0, false), riderGap(e, p, 1, false)) >= 0) return;
+    for (let k = 0; k < 3; k++) p[k] = (p[k] + q[k]) * 0.5;
+  }
+  p.set(q);
 }

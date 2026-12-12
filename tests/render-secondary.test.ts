@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyInertia, blinkAt, createBlink, createInertia, inertialize, springStep, startInertia } from '../src/render/creatures/secondary';
+import { applyInertia, blinkAt, createBlink, createInertia, inertialize, springStep, startInertia, createHeadLag, stepHeadLag } from '../src/render/creatures/secondary';
+import { createFK, createMorph, createPose, solveFK, quat } from '../src/render/creatures/rig';
 
 test('inertialization starts at the offset with its velocity and ends at zero', () => {
   const x0 = 0.8, v0 = -1.5, t1 = 0.5, e = 1e-5;
@@ -65,4 +66,30 @@ test('attention holds its target, yields to higher priorities, and is determinis
   const a = createAttention(), b = createAttention();
   for (let t = 0; t < 30; t += 0.5) { selectAttention(a, [{ pri: 1, key: 4 }], 1, t, 11); selectAttention(b, [{ pri: 1, key: 4 }], 1, t, 11); }
   assert.deepEqual(a, b);
+});
+
+test('head lag follows the shortest chest turn once and survives repeated FK solves', () => {
+  const values: number[][] = [];
+  for (const hz of [30, 60, 120]) for (const sign of [1, -1]) {
+    const s = createHeadLag(), q = new Float32Array(4), trace = [];
+    for (let i = 0; i <= hz; i++) {
+      const yaw = 3 + Math.min(i / hz, 0.5);
+      quat.fromEuler(q, 0, 0, yaw > Math.PI ? yaw - 2 * Math.PI : yaw, 0);
+      if (i % 2) for (let j = 0; j < 4; j++) q[j] *= sign;
+      stepHeadLag(s, q, 1 / hz, 1, false);
+      assert.ok(Math.hypot(...s.lag) <= 0.100001);
+      if (i % (hz / 30) === 0) trace.push(s.lag[1]);
+      if (i === hz / 2) {
+        assert.ok(s.lag[1] < -0.04);
+        const fk = createFK(), m = createMorph(), p = createPose();
+        solveFK(p, m, fk, null, undefined, s.lag);
+        const before = fk.q.slice(); solveFK(p, m, fk, null, undefined, s.lag);
+        assert.deepEqual(fk.q, before);
+      }
+    }
+    assert.ok(Math.abs(s.lag[1]) < 0.002);
+    stepHeadLag(s, q, 1 / hz, 1, true);
+    assert.deepEqual([...s.lag], [0, 0, 0]); values.push(trace);
+  }
+  for (const trace of values) trace.forEach((v, i) => assert.ok(Math.abs(v - values[0][i]) < 0.003));
 });

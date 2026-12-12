@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GAITS, LockState, Regime, advancePhase, createLock, footfallOffsets, footfallOrder, limbPhase, solveGait, stepLock, type GaitSolve } from '../src/render/creatures/gait';
+import { createTransfer, stableSupport, stepTransfer } from '../src/render/creatures';
 
 const g = (): GaitSolve => ({ f: 0, stride: 0, regime: Regime.natural });
 
@@ -63,4 +64,24 @@ test('foot lock: drift past the re-plant distance steps to the new target with a
   assert.equal(s.state, LockState.locked);
   assert.ok(peak > 0.03, 'the re-plant lifts the foot');
   assert.ok(Math.abs(out[0] - 0.1) < 1e-9 && out[1] === 0);
+});
+
+test('hysteresis yields exactly four one-shot transfers and releases previous locks after load', () => {
+  const t = createTransfer();
+  let starts = 0;
+  for (const [y, bark, branch] of [[0, false, false], [0.31, true, false], [0.34, true, false], [0.29, true, false], [3, false, true], [3, true, false], [0.29, false, false], [0, false, false]] as const) {
+    for (let i = 0; i < 60; i++) {
+      const next = stableSupport(t, y, bark, branch);
+      if (stepTransfer(t, next, 4, 1 / 60, false)) {
+        starts++;
+        assert.equal(t.lead < 2, starts <= 2);
+        assert.equal(t.phase, 'reach'); assert.equal(t.load, 0);
+      }
+      if (t.phase === 'load') { assert.equal(t.weight, 1); assert.equal(t.hold, 1); }
+    }
+    assert.equal(t.mask, 0);
+  }
+  assert.equal(starts, 4);
+  assert.equal(stepTransfer(t, 'branch', 5, 0.1, true), false);
+  assert.equal(t.mask, 0);
 });

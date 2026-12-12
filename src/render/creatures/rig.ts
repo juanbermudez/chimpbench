@@ -80,9 +80,10 @@ export const PI = {
   ik: BONE_COUNT * 3 + 10,     // 4 limbs × (tx, ty, tz, weight, endLock)
   contact: BONE_COUNT * 3 + 30, // 4 limbs: 1 while the hand or foot is planted (stance), for world-space contact locks
   brow: BONE_COUNT * 3 + 34,    // brow −1 lowered (tension, threat stare) .. 1 raised (fear, play, alarm)
+  upperTeethCover: BONE_COUNT * 3 + 36,
   press: BONE_COUNT * 3 + 35,   // lips compressed (tension) 0..1, or lip-smacking when pulsed
 } as const;
-export const POSE_SIZE = PI.contact + 6;
+export const POSE_SIZE = PI.upperTeethCover + 1;
 export const LIMB = { armL: 0, armR: 1, legL: 2, legR: 3 } as const;
 // flex: +1 when a positive local-X rotation moves the distal bone away from the pole (legs), -1 for arms.
 export interface LimbDef { upper: number; lower: number; end: number; pole: [number, number, number]; flex: number; }
@@ -147,12 +148,17 @@ export function bodyMass(age: number, sex: 'male' | 'female') {
 function setScale(m: Morph, bone: number, x: number, y = x, z = x) { m.scale[bone * 3] = x; m.scale[bone * 3 + 1] = y; m.scale[bone * 3 + 2] = z; }
 const smooth = (a: number, b: number, x: number) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
+const limbBones = [
+  { clav: B.clavL, uarm: B.uarmL, farm: B.farmL, hand: B.handL, thigh: B.thighL, shin: B.shinL },
+  { clav: B.clavR, uarm: B.uarmR, farm: B.farmR, hand: B.handR, thigh: B.thighR, shin: B.shinR },
+];
+
 export function computeMorph(chimp: Chimp, out: Morph) {
-  const a = chimp.appearance ?? { fur: 0.5, face: 0.5, build: 0.5, brow: 0.5, ears: 0.5 };
+  const a = chimp.appearance;
   const age = Math.max(0, chimp.age ?? 20);
   const male = chimp.sex === 'male';
   const rel = Math.cbrt(bodyMass(age, male ? 'male' : 'female') / 45);
-  const build = (a.build - 0.5) * 2; // -1..1
+  const build = ((a?.build ?? 0.5) - 0.5) * 2; // -1..1
   out.relSize = rel * (1 + build * 0.025);
   out.size = out.relSize * RENDER_SCALE;
   out.scale.fill(1); out.len.fill(1);
@@ -168,9 +174,9 @@ export function computeMorph(chimp: Chimp, out: Morph) {
   setScale(out, B.jaw, head * (0.95 + 0.05 * adult), head, muzzle);
   setScale(out, B.lipU, head, head, muzzle);
   setScale(out, B.lipL, head, head, muzzle);
-  const brow = head * (0.55 + 0.45 * adult) * (0.82 + 0.36 * a.brow) * (male ? 1.08 : 0.94);
+  const brow = head * (0.55 + 0.45 * adult) * (0.82 + 0.36 * (a?.brow ?? 0.5)) * (male ? 1.08 : 0.94);
   setScale(out, B.brow, head * (0.9 + 0.1 * adult), brow, brow);
-  const ears = head * (0.82 + 0.42 * a.ears) * (1.12 - 0.12 * adult);
+  const ears = head * (0.82 + 0.42 * (a?.ears ?? 0.5)) * (1.12 - 0.12 * adult);
   setScale(out, B.earL, ears); setScale(out, B.earR, ears);
   // Males: heavier shoulders and forearms; build seed widens both sexes.
   const girth = 1 + build * 0.06 + (male ? 0.03 : -0.03) * adult - elder * 0.04;
@@ -182,17 +188,17 @@ export function computeMorph(chimp: Chimp, out: Morph) {
   const limb = 1 + build * 0.05 + (male ? 0.05 : -0.02) * adult - elder * 0.05;
   const young = 1 - adult;
   const armLen = 1.06 - young * 0.06; // adults: long arms (arm span ≈ 1.5× standing height)
-  for (const s of ['L', 'R'] as const) {
-    setScale(out, B[`clav${s}`], shoulder * limb, 1, shoulder * limb);
-    setScale(out, B[`uarm${s}`], limb * 1.02, armLen, limb * 1.02);
-    setScale(out, B[`farm${s}`], limb, armLen, limb);
-    setScale(out, B[`hand${s}`], 1 + young * 0.06, 1, 1 + young * 0.06);
-    setScale(out, B[`thigh${s}`], limb * 0.98, 1 - young * 0.08, limb * 0.98);
-    setScale(out, B[`shin${s}`], limb * 0.98, 1 - young * 0.08, limb * 0.98);
-    out.len[B[`uarm${s}`]] = armLen;
-    out.len[B[`farm${s}`]] = armLen;
-    out.len[B[`thigh${s}`]] = 1 - young * 0.08;
-    out.len[B[`shin${s}`]] = 1 - young * 0.08;
+  for (const bones of limbBones) {
+    setScale(out, bones.clav, shoulder * limb, 1, shoulder * limb);
+    setScale(out, bones.uarm, limb * 1.02, armLen, limb * 1.02);
+    setScale(out, bones.farm, limb, armLen, limb);
+    setScale(out, bones.hand, 1 + young * 0.06, 1, 1 + young * 0.06);
+    setScale(out, bones.thigh, limb * 0.98, 1 - young * 0.08, limb * 0.98);
+    setScale(out, bones.shin, limb * 0.98, 1 - young * 0.08, limb * 0.98);
+    out.len[bones.uarm] = armLen;
+    out.len[bones.farm] = armLen;
+    out.len[bones.thigh] = 1 - young * 0.08;
+    out.len[bones.shin] = 1 - young * 0.08;
   }
   // Hips carry the swelling region; nothing to scale for it here (shader inflates).
 }
@@ -307,7 +313,7 @@ export function beginBendHint(h: BendHint, fk: FKState, dt: number): void {
  * Evaluate the pose in body space (origin on the ground under the animal, +Z
  * forward). IK targets are in unit space and scaled by morph.size.
  */
-export function solveFK(pose: Pose, m: Morph, fk: FKState, look: Float32Array | null = null, bend?: BendHint) {
+export function solveFK(pose: Pose, m: Morph, fk: FKState, look: Float32Array | null = null, bend?: BendHint, lag?: Float32Array) {
   if (bend) bend.limited = false;
   const v = pose.v, lq = fk.localQ, q = fk.q, p = fk.p, size = m.size;
   for (let i = 0; i < BONE_COUNT; i++) eulerToQuat(lq, i * 4, v[i * 3], v[i * 3 + 1], v[i * 3 + 2]);
@@ -317,9 +323,18 @@ export function solveFK(pose: Pose, m: Morph, fk: FKState, look: Float32Array | 
   for (let i = 0; i < BONE_COUNT; i++) {
     const par = PARENT[i];
     if (i === B.neck && lookW > 0.01) aimHead(fk, m, look!, lookW);
+    if (i === B.neck && lag) {
+      const n = B.neck * 4, h = B.head * 4;
+      qmul(TQ, 0, lq, n, lq, h);
+      residual(lag, 0.25);
+      qmul(lq, n, TQ, 4, lq, n);
+      residual(lag, 1);
+      qmul(TQ, 8, TQ, 4, TQ, 0);
+      qconjMul(lq, h, lq, n, TQ, 8);
+    }
     if (par < 0) {
       p[0] = v[PI.root] * size; p[1] = v[PI.root + 1] * size; p[2] = v[PI.root + 2] * size;
-      q.set(lq.subarray(0, 4), 0);
+      for (let j = 0; j < 4; j++) q[j] = lq[j];
       continue;
     }
     const limb = LIMB_OF_UPPER[i];
@@ -334,6 +349,18 @@ export function solveFK(pose: Pose, m: Morph, fk: FKState, look: Float32Array | 
     p[i * 3] = p[par * 3] + TV[0]; p[i * 3 + 1] = p[par * 3 + 1] + TV[1]; p[i * 3 + 2] = p[par * 3 + 2] + TV[2];
     qmul(q, i * 4, q, par * 4, lq, i * 4);
   }
+}
+
+function residual(v: Float32Array, f: number) {
+  const r = hyp3(v[0], v[1], v[2]), half = r * f * 0.5;
+  const k = r < 1e-6 ? f * 0.5 : Math.sin(half) / r;
+  TQ[4] = v[0] * k; TQ[5] = v[1] * k; TQ[6] = v[2] * k; TQ[7] = Math.cos(half);
+}
+
+function partialAim(t: number) {
+  const x = TQ[8] * t, y = TQ[9] * t, z = TQ[10] * t, w = 1 - t + TQ[11] * t;
+  const l = hyp4(x, y, z, w) || 1;
+  TQ[12] = x / l; TQ[13] = y / l; TQ[14] = z / l; TQ[15] = w / l;
 }
 
 /** Turn neck (40%) and head (60%) so the face points at a body-space target, limited to ~65°. */
@@ -357,17 +384,10 @@ function aimHead(fk: FKState, m: Morph, look: Float32Array, weight: number) {
   const k = ang > 1e-4 ? Math.min(ang, maxA) / ang * weight : 0;
   if (k <= 0) return;
   qFromTo(TQ, 8, TV[3], TV[4], TV[5], dx, dy, dz);
-  // Partial rotations via nlerp from identity.
-  const part = (f: number, o: number) => {
-    const t = f * k, s = 1 - t;
-    let x = TQ[8] * t, y = TQ[9] * t, z = TQ[10] * t, w = s + TQ[11] * t;
-    const l = hyp4(x, y, z, w) || 1;
-    TQ[o] = x / l; TQ[o + 1] = y / l; TQ[o + 2] = z / l; TQ[o + 3] = w / l;
-  };
-  part(0.4, 12);
+  partialAim(0.4 * k);
   // new neck world = d40 * neckWorld; new head world = d100 * headWorld
   qmul(T16, 0, TQ, 12, TQ, 0);
-  part(1, 12);
+  partialAim(k);
   qmul(T16, 4, TQ, 12, TQ, 4);
   qconjMul(lq, neck * 4, q, chest * 4, T16, 0);
   qconjMul(lq, head * 4, T16, 0, T16, 4);
@@ -519,7 +539,7 @@ export const PARAM_TEXEL = BONE_COUNT * 4; // first per-chimp parameter texel (P
  * Texels per animal: 124 of bone matrices, then the parameter texels the creature layer writes (creatures.ts
  * writeParams) and material.ts reads. P0 fur colour and graying; P1 skin colour, mottle and grin; P2 coat (−1 sleek ..
  * 1 on end, stage W8), swelling or tail tuft, beard, bald; P3 dim, mouth, eyes closed, fade; P4 iris yaw and pitch,
- * brow, lip press; P5 hand and foot pigment, the young iris, the upper lid's droop (W8), one float free; P6 (texel
+ * brow, lip press; P5 hand and foot pigment, the young iris, the upper lid's droop (W8), upper teeth cover; P6 (texel
  * 130, W8) belly, flank, breath, one float free. Texel 131 is free. Unchanged at 132: stage W8 fills free floats.
  */
 export const ROW_TEXELS = 132;

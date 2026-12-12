@@ -8,6 +8,8 @@ import { headLook } from '../src/render/creatures/secondary';
 import { CLAMBER_MAX_RATE, CLAMBER_MPS, CLAMBER_OFF_M, CLAMBER_ON_M, CROWN_JUMP_M, NEST_TURNS, NEST_TURN_RAD, PAIR_HEIGHT_M, PAIR_REACH_M, PERCH, SEAT_REACH_M, STEM_REACH_M, boughStem, clamberSpeed, clambering, crownStep, nestTurn, pairReach, perchBout, perchLies, perchPeriod, perchPosture, seatAllowed, seatGroups, trunkBound, type SeatPairs, CROWN_TURN_MAX, crownTurn } from '../src/render/creatures/perch';
 import { ABOUT_MAX_RATE, PATH_MOVING_MPS } from '../src/render/creatures/drawn';
 import { dampAngle } from '../src/render/creatures/util';
+import { branchFrame, readBranch, branchContact, type CreatureContext } from '../src/render/creatures';
+import { Vector3 } from 'three';
 
 // Stage W9 (docs/staging/w9b-tree-pairs.md): pairs and postures in trees. Everything drawn here is a stylization, so
 // these tests hold the rules, not field numbers: who sits where on a shared bough, which resting posture an individual
@@ -441,4 +443,33 @@ test('a body in a crown turns at most half a turn a second, and a small turn is 
   const w = crownTurn(Math.PI - 0.01, -Math.PI + 0.01, dt);
   assert.ok(Math.abs(Math.atan2(Math.sin(w - (Math.PI - 0.01)), Math.cos(w - (Math.PI - 0.01)))) <= 0.02 + 1e-9);
   assert.equal(crownTurn(0, 2, 0), 0, 'no time, no turn');
+});
+
+test('branch adapter keeps legacy seats, resets malformed metadata and follows the tapered local axis', () => {
+  const f = branchFrame();
+  type Anchor = NonNullable<CreatureContext['branchAnchor']>;
+  const read = (provider: Anchor, dx = 0) => readBranch({ branchAnchor: provider }, f, 10, 7, Math.PI / 2, dx, 0, 0);
+  const full: Anchor = (tree, seed, out, axis, center) => {
+    out.set(1, 2, 3); axis?.set(4, 3, 0, 0.16); center?.set(1, 1, 1);
+    return true;
+  };
+  assert.ok(read(full)); assert.ok(f.valid);
+  assert.ok(f.top.distanceTo(new Vector3(0.88, 1.16, 1)) < 1e-6);
+  assert.ok(Math.abs(f.pitch + Math.asin(0.6)) < 1e-6);
+  const contact = f.top.clone();
+  assert.ok(branchContact(f, contact, 0.06, 1));
+  assert.ok(Math.abs(contact.distanceTo(f.center) - 0.22) < 1e-6);
+  assert.ok(!branchContact(f, contact.addScaledVector(f.axis, 0.26), 0.06, 1));
+  read(full, -1); assert.ok(f.axis.x < 0);
+  read(full, 0); assert.ok(f.axis.x < 0);
+  const malformed: Anchor[] = [
+    (tree, seed, out) => !!out.set(1, 2, 3),
+    (t, s, p, a, c) => { full(t, s, p, a, c); a?.set(0, 0, 0, 0); return true; },
+    (t, s, p, a, c) => { full(t, s, p, a, c); if (c) c.x = NaN; return true; },
+    (t, s, p, a, c) => { full(t, s, p, a, c); a?.set(0, 1, 0, 1); return true; },
+  ];
+  for (const bad of malformed) {
+    assert.ok(read(bad)); assert.equal(f.valid, false); assert.deepEqual(f.top.toArray(), [1, 2, 3]);
+  }
+  assert.equal(read(() => false), false); assert.equal(f.valid, false);
 });

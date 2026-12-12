@@ -5,7 +5,8 @@
 // pitches spine/head forward). Poses are sampled every frame (or less often
 // for distant animals) and crossfaded by the animator.
 import type { CallKind, LifeStage, Mood } from '../../types';
-import { B, PI, LIMB, POSE_SIZE, bodyMass, createPose, type Pose } from './rig';
+import type { Cues } from './social';
+import { B, PI, LIMB, POSE_SIZE, bodyMass, createPose, blendPose, type Pose } from './rig';
 import { hyp2 } from '../fastmath';
 import { Listen, PatrolRole } from './patrol';
 import { PERCH } from './perch';
@@ -13,6 +14,7 @@ import { PERCH } from './perch';
 export const PROP = { none: 0, fruit: 1, meat: 2, branch: 3, sponge: 4, leaves: 5 } as const;
 
 export interface PoseCtx {
+  cues?: Readonly<Cues>;
   t: number;          // seconds since this clip started (animation time)
   freq: number;       // gait cadence chosen by the animator (cycles per animation second), 0 = natural
   time: number;       // global animation clock
@@ -81,11 +83,11 @@ export class Pw {
   a(bone: number, x: number, y = 0, z = 0) { const o = bone * 3; this.v[o] += x; this.v[o + 1] += y; this.v[o + 2] += z; return this; }
   root(x: number, y: number, z: number) { this.v[PI.root] = x; this.v[PI.root + 1] = y; this.v[PI.root + 2] = z; return this; }
   ik(limb: number, x: number, y: number, z: number, w = 1, lock = 1) { const o = PI.ik + limb * 5; this.v[o] = x; this.v[o + 1] = y; this.v[o + 2] = z; this.v[o + 3] = w; this.v[o + 4] = lock; return this; }
-  face(mouth: number, funnel = 0, grin = 0) { this.v[PI.mouth] = mouth; this.v[PI.funnel] = funnel; this.v[PI.grin] = grin; return this; }
-  set(key: 'bristle' | 'eyes' | 'look' | 'ground' | 'brow' | 'press', value: number) { this.v[PI[key]] = value; return this; }
+  face(mouth: number, funnel = 0, grin = 0, cover = 0) { this.v[PI.upperTeethCover] = cover; this.v[PI.mouth] = mouth; this.v[PI.funnel] = funnel; this.v[PI.grin] = grin; return this; }
+  set(key: 'upperTeethCover' | 'bristle' | 'eyes' | 'look' | 'ground' | 'brow' | 'press', value: number) { this.v[PI[key]] = value; return this; }
   /** Marks limbs (LIMB order) as planted: the creature layer may pin them in world space. */
   contact(armL: number, armR: number, legL: number, legR: number) { const o = PI.contact; this.v[o] = armL; this.v[o + 1] = armR; this.v[o + 2] = legL; this.v[o + 3] = legR; return this; }
-  get(key: 'bristle' | 'eyes' | 'look' | 'mouth' | 'funnel' | 'grin') { return this.v[PI[key]]; }
+  get(key: 'upperTeethCover' | 'bristle' | 'eyes' | 'look' | 'mouth' | 'funnel' | 'grin') { return this.v[PI[key]]; }
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +220,10 @@ function partnerPoint(c: PoseCtx, h: number, inset = 0.16, lateral = 0): readonl
   PP[0] = px - nx * r - nz * lateral; PP[1] = py; PP[2] = pz - nz * r + nx * lateral;
   return PP;
 }
+const wrestleTarget = [0, 0.2, 0.35] as const;
+const tickleTarget = [0, 0.3, 0.45] as const;
+const submitTarget = [0.05, 0.4, 0.6] as const;
+const attackTarget = [0, 0.25, 0.45] as const;
 const mouthPoint = [0, 0.78, 0.36] as const; // approximate seated mouth position (unit space)
 
 // Grooming choreography v2 (stage W5, docs/staging/w5-grooming.md; first built as prototype 2 of the graphics
@@ -627,12 +633,14 @@ export function gaitFrequency(g: Gait, speedU: number) {
     default: return clamp(0.85 + speedU * 0.85, 0.85, 2.4);
   }
 }
-function limbCycle(phase: number, offset: number, duty: number, sweep: number, lift: number): [number, number, number] {
+const cycle = { dz: 0, dy: 0, inStance: 0 };
+function limbCycle(phase: number, offset: number, duty: number, sweep: number, lift: number) {
   const p = ((phase - offset) % 1 + 1) % 1;
-  if (p < duty) { const u = p / duty; return [sweep * (0.5 - u), 0, 1]; }
   const s = (p - duty) / (1 - duty);
-  const e = s * s * (3 - 2 * s);
-  return [sweep * (-0.5 + e), lift * sin(Math.PI * s), 0];
+  cycle.dz = sweep * (p < duty ? 0.5 - p / duty : -0.5 + s * s * (3 - 2 * s));
+  cycle.dy = p < duty ? 0 : lift * sin(Math.PI * s);
+  cycle.inStance = p < duty ? 1 : 0;
+  return cycle;
 }
 const WALK_OFF = new Float32Array(4);
 const GALLOP_OFF = new Float32Array([0.5, 0.6, 0, 0.1]); // transverse-like gallop (design assumption: no chimp-specific source)
@@ -650,17 +658,13 @@ function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, 
   // Walk footfalls from the individual limb phase (lateral or diagonal sequence) [M, Finestone et al. 2018].
   const off = gallop ? GALLOP_OFF : (WALK_OFF[0] = c.lp, WALK_OFF[1] = (c.lp + 0.5) % 1, WALK_OFF[2] = 0, WALK_OFF[3] = 0.5, WALK_OFF);
   const liftK = (1 - 0.4 * c.lapse) * liftK0 * (1 - c.settle); // time-lapse: lower, quicker swings; stopped: the swing comes down
-  const lifts = gallop ? [0.13 * liftK, 0.13 * liftK, 0.12 * liftK, 0.12 * liftK] : [0.075 * liftK, 0.075 * liftK, 0.07 * liftK, 0.07 * liftK];
-  const baseZ = [0.17 - low * 0.03, 0.17 - low * 0.03, -0.12 + low * 0.06, -0.12 + low * 0.06];
-  const baseX = [0.2, -0.2, 0.11, -0.11];
-  const baseY = [0.13, 0.13, 0.08, 0.08];
   for (let l = 0; l < 4; l++) {
     let sw = sweep * (l < 2 ? 1 : 0.95);
     if (l === 3) sw *= 1 - lim * 0.55;
-    const [dz, dy, inStance] = limbCycle(ph, off[l], duty, sw, lifts[l] * (l === 3 ? 1 - lim * 0.5 : 1));
+    const { dz, dy, inStance } = limbCycle(ph, off[l], duty, sw, liftK * (gallop ? l < 2 ? 0.13 : 0.12 : l < 2 ? 0.075 : 0.07) * (l === 3 ? 1 - lim * 0.5 : 1));
     const stance = inStance || c.settle > 0.9 ? 1 : 0; // a settled limb is on the ground wherever its swing had reached
     const reachZ = gallop ? (l < 2 ? 0.08 : -0.04) : 0;
-    w.ik(l, baseX[l], baseY[l] + dy, baseZ[l] + dz + reachZ, 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
+    w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? 0.13 : 0.08) + dy, (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ, 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
     w.v[PI.contact + l] = stance;
     if (l < 2 && !stance) w.r(l ? B.handR : B.handL, -dy * 3, 0, 0);
     if (l >= 2 && !stance) w.r(l === 2 ? B.footL : B.footR, dy * 4, 0, 0);
@@ -686,10 +690,9 @@ function bipedGait(w: Pw, c: PoseCtx, swagger: number) {
   const ph = c.phase;
   standBiped(w, c, 0.6);
   w.r(B.hips, 0.42).r(B.spine, 0.06).r(B.chest, 0.02);
-  const legs = [[0.12, 0], [-0.12, 0.5]];
   for (let i = 0; i < 2; i++) {
-    const [dz, dy, inStance] = limbCycle(ph, legs[i][1], duty, sweep, (0.09 + swagger * 0.04) * (1 - 0.4 * c.lapse) * (1 - c.settle));
-    w.ik(LIMB.legL + i, legs[i][0] * (1 + swagger * 0.4), 0.08 + dy, 0.02 + dz, 1, 1);
+    const { dz, dy, inStance } = limbCycle(ph, i * 0.5, duty, sweep, (0.09 + swagger * 0.04) * (1 - 0.4 * c.lapse) * (1 - c.settle));
+    w.ik(LIMB.legL + i, (i ? -0.12 : 0.12) * (1 + swagger * 0.4), 0.08 + dy, 0.02 + dz, 1, 1);
     w.v[PI.contact + LIMB.legL + i] = inStance || c.settle > 0.9 ? 1 : 0;
   }
   const s1 = sin(ph * TAU);
@@ -714,18 +717,19 @@ function climbCycle(w: Pw, c: PoseCtx, moving: number) {
   w.r(B.hips, -0.25).r(B.spine, 0.06).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
   const reachY = (c.stride > 0 ? c.stride : 0.55) * duty * moving;
   const lp = 0.36 + 0.2 * c.seed; // 0.46 ± 0.1 by individual
-  const cyc = (off: number) => { const p = ((ph - off) % 1 + 1) % 1; return p < duty ? (0.5 - p / duty) : (-0.5 + smooth((p - duty) / (1 - duty))); };
-  const aL = cyc(lp), aR = cyc(lp + 0.5), lL = cyc(0), lR = cyc(0.5);
-  // A swinging hand or foot leaves the bark a little (it reaches round for the next hold).
-  const off = (k: number, p0: number) => { const p = ((ph - p0) % 1 + 1) % 1; return p < duty ? 0 : Math.sin(Math.PI * (p - duty) / (1 - duty)) * 0.06 * moving; };
-  w.ik(LIMB.armL, 0.16, 1.02 + aL * reachY, 0.17 - off(0, lp), 1, 0.5).ik(LIMB.armR, -0.16, 1.02 + aR * reachY, 0.17 - off(0, lp + 0.5), 1, 0.5);
-  // Feet push from under the hips with the knees flexed, never hanging straight down.
-  w.ik(LIMB.legL, 0.17, 0.3 + lL * reachY, 0.15 - off(0, 0), 1, 0.3).ik(LIMB.legR, -0.17, 0.3 + lR * reachY, 0.15 - off(0, 0.5), 1, 0.3);
+  for (let l = 0; l < 4; l++) {
+    const arm = l < 2;
+    const phase = ((ph - (arm ? lp : 0) - (l % 2) * 0.5) % 1 + 1) % 1;
+    const swing = (phase - duty) / (1 - duty);
+    const rise = phase < duty ? 0.5 - phase / duty : smooth(swing) - 0.5;
+    const away = phase < duty ? 0 : Math.sin(Math.PI * swing) * 0.06 * moving;
+    w.ik(l, (l % 2 ? -1 : 1) * (arm ? 0.16 : 0.17), (arm ? 1.02 : 0.3) + rise * reachY,
+      (arm ? 0.17 : 0.15) - away, 1, arm ? 0.5 : 0.3);
+    w.v[PI.contact + l] = moving < 0.05 || phase < duty ? 1 : 0;
+  }
   w.r(B.handL, -1.4, 0, 0.4).r(B.handR, -1.4, 0, -0.4);
   w.r(B.footL, -0.9, 0.5, 0).r(B.footR, -0.9, -0.5, 0);
   grip(w, 0); grip(w, 1);
-  const hold = (p0: number) => (moving < 0.05 || ((ph - p0) % 1 + 1) % 1 < duty ? 1 : 0);
-  w.contact(hold(lp), hold(lp + 0.5), hold(0), hold(0.5));
   w.v[PI.root + 1] += sin(ph * TAU * 2) * 0.02 * moving;
   w.a(B.hips, 0, 0, sin(ph * TAU) * 0.08 * moving).a(B.chest, 0, sin(ph * TAU) * 0.1 * moving);
 }
@@ -994,12 +998,11 @@ export const CLIPS: Record<string, Clip> = {
     const pickX = sx * (0.28 + 0.06 * sin(c.seed * 20)), pickY = c.inTree ? 1.15 : 0.13, pickZ = c.inTree ? 0.3 : 0.42;
     // Keyframes: rest (on the knee) → pick → mouth → rest, each leg eased so the hand never jumps.
     const restX = sx * 0.14, restY = 0.34, restZ = 0.32, mouthX = sx * 0.03, mouthZ = mouthPoint[2] + 0.04;
-    const lerp = (a0: number, b0: number, k: number) => a0 + (b0 - a0) * k;
     let t: number;
-    if (cyc < 0.3) { t = smooth(cyc / 0.3); reach(w, side, lerp(restX, pickX, t), lerp(restY, pickY, t), lerp(restZ, pickZ, t), lerp(0.3, -1.2 - up, t), 0, 0, 0.6 * t); grip(w, side, 0.5); }
+    if (cyc < 0.3) { t = smooth(cyc / 0.3); reach(w, side, mix(restX, pickX, t), mix(restY, pickY, t), mix(restZ, pickZ, t), mix(0.3, -1.2 - up, t), 0, 0, 0.6 * t); grip(w, side, 0.5); }
     else if (cyc < 0.45) { reach(w, side, pickX, pickY + sin(c.t * 18) * 0.01, pickZ, -1.2 - up, 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
-    else if (cyc < 0.7) { t = smooth((cyc - 0.45) / 0.25); reach(w, side, lerp(pickX, mouthX, t), lerp(pickY, mouthPoint[1], t), lerp(pickZ, mouthZ, t), lerp(-1.2 - up, -1.8, t), 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
-    else if (cyc < 0.82) { t = smooth((cyc - 0.7) / 0.12); reach(w, side, lerp(mouthX, restX, t), lerp(mouthPoint[1], restY, t), lerp(mouthZ, restZ, t), lerp(-1.8, 0.3, t), 0, 0, 0.6 * (1 - t)); grip(w, side, lerp(1, 0.5, t)); }
+    else if (cyc < 0.7) { t = smooth((cyc - 0.45) / 0.25); reach(w, side, mix(pickX, mouthX, t), mix(pickY, mouthPoint[1], t), mix(pickZ, mouthZ, t), mix(-1.2 - up, -1.8, t), 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
+    else if (cyc < 0.82) { t = smooth((cyc - 0.7) / 0.12); reach(w, side, mix(mouthX, restX, t), mix(mouthPoint[1], restY, t), mix(mouthZ, restZ, t), mix(-1.8, 0.3, t), 0, 0, 0.6 * (1 - t)); grip(w, side, mix(1, 0.5, t)); }
     else { reach(w, side, restX, restY, restZ, 0.3, 0, 0, 0); grip(w, side, 0.5); }
     // In a crown the free arm often holds a branch overhead while feeding (arm-hanging, no brachiation)
     // [M, Hunt 1992]; about half of individuals by seed.
@@ -1152,7 +1155,7 @@ export const CLIPS: Record<string, Clip> = {
       w.v[PI.ik + LIMB.armL * 5 + 3] = 1 - b; w.v[PI.ik + LIMB.armR * 5 + 3] = 1 - b;
       w.r(B.uarmL, -1.6 * b, 0, 0.5 * b).r(B.uarmR, -1.4 * b, 0, -0.6 * b);
     }
-    w.face(0.45 + 0.15 * pulse(t * 6), 0, 0);
+    w.face(0.45 + 0.15 * pulse(t * 6), 0, 0, 1);
   },
   wrestle(w, c) {
     // Paired rough-and-tumble: role 0 on top grappling, role 1 on the back kicking; roles swap.
@@ -1162,7 +1165,7 @@ export const CLIPS: Record<string, Clip> = {
     if (top) {
       crouch(w, c);
       w.root(0, 0.38, -0.05);
-      const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.25, 0.05) : [0, 0.2, 0.35] as const;
+      const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.25, 0.05) : wrestleTarget;
       reach(w, 0, px + 0.12, py + 0.05 + pulse(t * 4) * 0.08, pz, -1.3, 0, 0, 0.3);
       reach(w, 1, px - 0.12, py + 0.05 + pulse(t * 4 + 2) * 0.08, pz, -1.3, 0, 0, 0.3);
       grip(w, 0); grip(w, 1);
@@ -1172,15 +1175,36 @@ export const CLIPS: Record<string, Clip> = {
       w.a(B.hips, 0, 0, sin(t * 2.5) * 0.35);
       if (c.hasTarget) { reach(w, 0, c.tx + 0.1, 0.45, c.tz, -2.2, 0, 0, 0, 0.7); reach(w, 1, c.tx - 0.1, 0.45, c.tz, -2.2, 0, 0, 0, 0.7); }
     }
-    w.face(0.55 + 0.2 * pulse(t * 5), 0, 0);
+    const roll = c.cues?.roll;
+    if (roll && roll.partner >= 0) {
+      const side = roll.side;
+      const arm = side > 0 ? LIMB.armL : LIMB.armR;
+      const o = PI.ik + arm * 5;
+      const brace = roll.brace * (1 - roll.arc);
+      w.v[o] += (side * 0.32 - w.v[o]) * brace;
+      w.v[o + 1] += (0.09 - w.v[o + 1]) * brace;
+      w.a(side > 0 ? B.thighR : B.thighL, -0.35 * brace);
+      lieSide(sidePose.reset(), c, side);
+      sidePose.root(0, 0.23, 0).r(B.hips, 0.08, 0, 1.25 * side);
+      blendPose(w.pose, w.pose, sidePose.pose, smooth(1 - Math.abs(2 * roll.r - 1)));
+      w.a(B.chest, 0, 0.28 * side * roll.arc);
+      for (let i = 0; i < 2; i++) {
+        const j = PI.ik + i * 5;
+        w.v[j] *= roll.grip; w.v[j] += sidePose.v[j] * (1 - roll.grip);
+        w.v[j + 1] = w.v[j + 1] * roll.grip + sidePose.v[j + 1] * (1 - roll.grip);
+        w.v[j + 2] = w.v[j + 2] * roll.grip + sidePose.v[j + 2] * (1 - roll.grip);
+      }
+    }
+    const full = roll?.arc ?? 0;
+    w.face(0.55 + 0.2 * pulse(t * 5), 0, 0.42 * full, 1 - full);
   },
   tickle(w, c) {
     sitBase(w, c, 0.4);
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.3, 0.1) : [0, 0.3, 0.45] as const;
+    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.3, 0.1) : tickleTarget;
     const t = c.pairT * ownTempo(c.pairSeed ?? c.seed, 18, 0.25);   // (W12: the pair's clock and tempo)
     reach(w, 0, px + 0.05, py + pulse(t * 6) * 0.06, pz, -1.3, 0, 0, 0.2);
     reach(w, 1, px - 0.05, py + pulse(t * 6 + 1.5) * 0.06, pz, -1.3, 0, 0, 0.2);
-    w.face(0.5, 0, 0);
+    w.face(0.5, 0, 0, 1);
   },
   display(w, c) {
     // Stationary display: bipedal, bristled, rocking and swaying a branch overhead, stamping.
@@ -1214,7 +1238,7 @@ export const CLIPS: Record<string, Clip> = {
     w.a(B.hips, -0.25).a(B.neck, 0.2);
     // (Stage W12: the blows at the pair's own tempo, the same expression as in 'defend'; the rest on the attacker's own clock.)
     const hit = (c.pairT * 2.8 * ownTempo(c.pairSeed ?? c.seed, 21, 0.18)) % 1, lft = hit < 0.5, k = lft ? hit * 2 : (hit - 0.5) * 2, t = ownClock(c.t, c.seed, 22, 4, 0.2);
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.28, 0.02) : [0, 0.25, 0.45] as const;
+    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.28, 0.02) : attackTarget;
     const up = k < 0.6 ? smooth(k / 0.6) : 1 - smooth((k - 0.6) / 0.4);
     reach(w, 0, px + 0.12, py + (lft ? up * 0.45 : 0.05), pz - (lft ? up * 0.15 : 0), -1.4, 0, 0, 0.2);
     reach(w, 1, px - 0.12, py + (!lft ? up * 0.45 : 0.05), pz - (!lft ? up * 0.15 : 0), -1.4, 0, 0, 0.2);
@@ -1240,7 +1264,7 @@ export const CLIPS: Record<string, Clip> = {
   submit(w, c) {
     // Crouch low, extend a hand toward the dominant, fear grin (lips retracted, teeth bared).
     crouch(w, c);
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.5, 0.35) : [0.05, 0.4, 0.6] as const;
+    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.5, 0.35) : submitTarget;
     const d = hyp2(px, pz) || 1, k = Math.min(1, 0.62 / d);
     reach(w, 1, px * k, 0.32 + py * 0.2, pz * k, -1.35, 1.4, 0, 0.8);
     relaxHands(w);
@@ -1609,9 +1633,14 @@ function browMax(v: Float32Array, b: number) { if (Math.abs(b) > Math.abs(v[PI.b
  * the 45 simulated seconds of the voice and the head was tipped back in the frame the voice began and dropped in the
  * frame it ended. Without `c`: as it was (the harness's face sheet).
  */
+function vocalFace(v: Float32Array, m: number, f: number, g: number) {
+  v[PI.mouth] = Math.max(v[PI.mouth], m);
+  v[PI.funnel] = Math.max(v[PI.funnel], f);
+  v[PI.grin] = Math.max(v[PI.grin], g);
+}
+
 export function vocalOverlay(w: Pw, vocal: CallKind | null, t: number, mood: Mood, c?: PoseCtx, tau?: number, amount = 1) {
   const v = w.v;
-  const set = (m: number, f: number, g: number) => { v[PI.mouth] = Math.max(v[PI.mouth], m); v[PI.funnel] = Math.max(v[PI.funnel], f); v[PI.grin] = Math.max(v[PI.grin], g); };
   const drawn = vocal === 'pant-hoot' && c !== undefined;
   if (drawn && tau !== undefined && amount > 0) {
     const st = callStyle(c, CS);
@@ -1621,14 +1650,14 @@ export function vocalOverlay(w: Pw, vocal: CallKind | null, t: number, mood: Moo
     w.a(B.neck, -0.3 * raise).a(B.head, -0.28 * raise);
   }
   switch (drawn ? null : vocal) {
-    case 'pant-hoot': set(0.15 + 0.35 * pulse(t * 7), 0.85, 0); w.a(B.neck, -0.25).a(B.head, -0.2); break;
-    case 'scream': set(0.85 + 0.1 * pulse(t * 9), 0, 1); break;
-    case 'pant-grunt': set(0.15 + 0.2 * pulse(t * 11), 0.35, 0.1); break;
-    case 'laugh': set(0.45 + 0.2 * pulse(t * 7), 0, 0); break;
-    case 'bark': set(0.7 * pulse(t * 4), 0.2, 0.3); break;
-    case 'alarm-hoo': set(0.15, 0.9, 0); break;
-    case 'whimper': set(0.1, 0.6, 0); break;
-    case 'food-grunt': set(0.15 + 0.15 * pulse(t * 6), 0.2, 0); break;
+    case 'pant-hoot': vocalFace(v, 0.15 + 0.35 * pulse(t * 7), 0.85, 0); w.a(B.neck, -0.25).a(B.head, -0.2); break;
+    case 'scream': vocalFace(v, 0.85 + 0.1 * pulse(t * 9), 0, 1); break;
+    case 'pant-grunt': vocalFace(v, 0.15 + 0.2 * pulse(t * 11), 0.35, 0.1); break;
+    case 'laugh': vocalFace(v, 0.45 + 0.2 * pulse(t * 7), 0, 0); break;
+    case 'bark': vocalFace(v, 0.7 * pulse(t * 4), 0.2, 0.3); break;
+    case 'alarm-hoo': vocalFace(v, 0.15, 0.9, 0); break;
+    case 'whimper': vocalFace(v, 0.1, 0.6, 0); break;
+    case 'food-grunt': vocalFace(v, 0.15 + 0.15 * pulse(t * 6), 0.2, 0); break;
     default: break;
   }
   // Brow and lips by call (A9, after ChimpFACS categories [M, Parr et al. 2007]): screams and fear grins raise the
@@ -1638,14 +1667,67 @@ export function vocalOverlay(w: Pw, vocal: CallKind | null, t: number, mood: Moo
   switch (vocal) {
     case 'scream': browMax(v, 1); break;
     case 'whimper': browMax(v, 0.7); break;
-    case 'laugh': browMax(v, 0.35); v[PI.grin] = Math.max(v[PI.grin], 0.28 * pulse(t * 7)); break;
+    case 'laugh': {
+      const full = smooth((pulse(t * 7) - 0.65) / 0.30);
+      browMax(v, 0.35);
+      v[PI.upperTeethCover] = Math.min(v[PI.upperTeethCover], 1 - full);
+      v[PI.grin] = Math.max(v[PI.grin], 0.42 * full);
+      break;
+    }
     case 'alarm-hoo': browMax(v, 0.6); break;
     case 'pant-hoot': if (!drawn) browMax(v, 0.3 + 0.4 * pulse(t * 7)); break;
     case 'bark': browMax(v, -0.6); break;
     default: break;
   }
+  if (vocal && vocal !== 'laugh' || mood === 'fearful') v[PI.upperTeethCover] = 0;
+  if (vocal === 'alarm-hoo') { w.face(0.15, 0.9); return; }
   if (mood === 'fearful') { v[PI.grin] = Math.max(v[PI.grin], 0.5); v[PI.bristle] = Math.max(v[PI.bristle], 0.45); browMax(v, 0.8); }
   else if (mood === 'aggressive') { v[PI.funnel] = Math.max(v[PI.funnel], 0.25); v[PI.bristle] = Math.max(v[PI.bristle], 0.6); browMax(v, -0.8); if (!vocal) v[PI.press] = Math.max(v[PI.press], 0.75); }
   else if (mood === 'playful') { v[PI.mouth] = Math.max(v[PI.mouth], 0.2); browMax(v, 0.3); }
   else if (mood === 'distressed') { v[PI.funnel] = Math.max(v[PI.funnel], 0.45); browMax(v, 0.7); }
+}
+
+const sidePose = new Pw().bind(createPose());
+const accentPose = new Pw().bind(createPose());
+
+export function socialPose(w: Pw, c: PoseCtx, clip: string, moving: boolean, yaw: number) {
+  const cue = c.cues;
+  if (!cue) return;
+  const gain = 1 - c.lapse;
+  if (cue.takeover.active && (clip === 'stand' || clip === 'walk' || clip === 'rest' || clip === 'bipedWalk' || clip === 'sitIdle')) {
+    const pose = accentPose.reset();
+    if (moving) bipedGait(pose, c, 0.65);
+    else standBiped(pose, c, 1);
+    pose.a(B.chest, -0.08);
+    blendPose(w.pose, w.pose, pose.pose, cue.takeover.weight * gain);
+  }
+  if (cue.coalition.active) {
+    w.a(B.chest, -0.16 * cue.coalition.weight * gain, clamp(yaw, -0.35, 0.35) * gain);
+    w.set('bristle', Math.max(w.get('bristle'), 0.7));
+  } else if (cue.witness) w.a(B.chest, 0, clamp(yaw, -0.5, 0.5) * cue.witness * gain);
+  if (cue.fleeing) {
+    const turn = cue.sign * cue.chase.weight * gain;
+    w.a(B.chest, 0, 0.4 * turn).a(B.neck, 0, 0.28 * turn);
+    w.set('upperTeethCover', 0).set('brow', 0.8);
+    w.v[PI.grin] = Math.max(0.5, w.v[PI.grin]);
+  }
+  if (cue.rain.active && clip !== 'drum') {
+    if (w.pose.propR === PROP.branch) w.pose.propR = 0;
+    if (w.pose.propL === PROP.branch) w.pose.propL = 0;
+    const t = cue.rain.time;
+    if (cue.phase === 'done' || !(w.v[PI.contact] || w.v[PI.contact + 2] || w.v[PI.contact + 3] || clip === 'display')) return;
+    const slap = smooth((t - 0.67) / 0.18), release = smooth((t - 0.55) / 0.12);
+    const k = smooth(t / 0.12) * (1 - smooth((t - 0.85) / 0.35)) * gain;
+    w.a(B.hips, 0.78 * slap * k).a(B.chest, 0.42 * slap * k);
+    w.v[PI.root + 1] -= 0.24 * slap * k;
+    w.ik(LIMB.armR, -0.23, 0.42 + release * 0.22 - slap * 0.58, -0.31 + 0.83 * slap, k, 0.8);
+    w.v[PI.contact + 1] = 0;
+    grip(w, 1, 1 - release);
+    if (!cue.released) w.pose.propR = PROP.branch;
+  }
+}
+
+export function transferLoad(w: Pw, weight: number, descending: boolean) {
+  w.v[PI.root + 2] += 0.04 * weight;
+  w.a(B.chest, (descending ? -1 : 1) * 0.14 * weight);
 }

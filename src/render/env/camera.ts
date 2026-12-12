@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Interaction, InteractionKind, ViewMode, World } from '../../types';
 import { axisSide, crossesLine, groupFrame, outsideDeadZone, pushOutOfTrunks, tooSimilar, trunkBlocks } from './camera-rules';
+import { POINT, boundRows, coverage, coverageScratch, createView, grazingEligible, scoreSubject, setBasis, type PoseSnapshot, type PosedProxy } from './camera-rules';
 import { rtsDistanceFor } from './field';
 import {
   CLOSE_FOV, ORBIT_MAX, ORBIT_MIN, ORBIT_NOTCH, RTS_DISTANCE, RTS_NOTCH, RTS_ZOOM_MAX, RTS_ZOOM_MIN, ZOOM_TAU,
@@ -130,7 +131,9 @@ function createObstacles(lobes: Float32Array, height: (x: number, z: number) => 
     const cx = Math.floor((p.x - ox + HALF) / CELL), cz = Math.floor((p.z - oz + HALF) / CELL);
     if (cx < 0 || cz < 0 || cx >= N || cz >= N) return 0;
     let depth = 0;
-    for (const i of cells[cz * N + cx]) {
+    const cell = cells[cz * N + cx];
+    for (let j = 0; j < cell.length; j++) {
+      const i = cell[j];
       const r = lobes[i * 5 + 3] * shrink, f = lobes[i * 5 + 4];
       const dx = (p.x - lobes[i * 5]) / r, dy = (p.y - lobes[i * 5 + 1]) / (r * f), dz = (p.z - lobes[i * 5 + 2]) / r;
       const d = dx * dx + dy * dy + dz * dz;
@@ -140,6 +143,7 @@ function createObstacles(lobes: Float32Array, height: (x: number, z: number) => 
   }
   const s = new THREE.Vector3();
   /** Fraction of a segment's samples inside crown cores, and whether terrain cuts it. */
+  const result = { crowns: 0, ground: false };
   function segment(a: THREE.Vector3, b: THREE.Vector3, skipNear: THREE.Vector3, skipR: number): { crowns: number; ground: boolean } {
     const len = a.distanceTo(b);
     const steps = Math.max(4, Math.ceil(len / 0.8));
@@ -151,14 +155,39 @@ function createObstacles(lobes: Float32Array, height: (x: number, z: number) => 
       used++;
       if (crownDepth(s, 0.8) > 0) hits++;
     }
-    return { crowns: used ? hits / used : 0, ground };
+    result.crowns = used ? hits / used : 0; result.ground = ground;
+    return result;
   }
   return { crownDepth, segment };
 }
 
 /** Rig options: the map's extent (m). Above 1 km (the field profile, C5b) the strategy view zooms out to the whole map,
  * keeps its focus on the map and backs the orthographic camera off so km-scale frames stay inside its clip range. */
-export interface RigOptions { mapSize?: number }
+export interface RigOptions {
+  mapSize?: number;
+  keptProxies?: () => PoseSnapshot | undefined;
+  trunkIndex?: (treeId: number) => number;
+}
+
+const chimpTargets = new Set<InteractionKind>(['groom', 'play', 'charge', 'chase', 'fight', 'pant-grunt', 'reconcile', 'console', 'mate', 'share', 'beg', 'nurse', 'guard', 'consort', 'coalition', 'infanticide', 'takeover', 'gesture']);
+const noEpisodes: Interaction[] = [];
+const noIds: number[] = [];
+
+export function resolveGroup(it: Interaction | undefined, solo: number, pos: (id: number, out: Float64Array) => boolean,
+  ids: number[], anchor: Float64Array, point: Float64Array) {
+  ids.fill(-1);
+  const participants = it?.participants ?? noIds;
+  let n = 0;
+  for (let i = -2; i < participants.length && n < 6; i++) {
+    const id = i === -2 ? it?.actorId ?? solo : i === -1 ? it?.targetId ?? -1 : participants[i];
+    if (id < 0 || ids.includes(id)) continue;
+    if (i === -1 && it && ((!n && participants.length) || !chimpTargets.has(it.kind) || participants.length && !participants.includes(id))) continue;
+    if (!pos(id, point)) continue;
+    if (!n) anchor.set(point);
+    if (hyp2(point[0] - anchor[0], point[2] - anchor[2]) <= CINE_GROUP_M) ids[n++] = id;
+  }
+  return n;
+}
 
 export function createCameraRig(dom: HTMLElement, world: World, height: (x: number, z: number) => number, getPosition: Getter, lobes: Float32Array, trunks: Float32Array = new Float32Array(0), opts: RigOptions = {}): CameraRig {
   const mapSize = opts.mapSize ?? world.size;
@@ -190,8 +219,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   let dragging = false, dragPx = 0, panGrace = 0, downX = 0, downY = 0;
   function followEvent(e: FollowEvent) {
     const s = nextFollow({ id: followId, gliding }, e);
-    if (s.id === followId && s.gliding === gliding) return;
-    if (s.id !== followId) followReady = false;
+    if (s.id === followId && s.gliding === gliding && e.type !== 'relocated') return;
+    if (s.id !== followId || e.type === 'relocated') { followReady = false; resetClose(); subjectHost = -1; }
     if (s.gliding && !gliding) glideReady = false;
     followId = s.id; gliding = s.gliding;
     configureControls();
@@ -228,7 +257,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   // Look-ahead: the subject's smoothed ground velocity; host-trunk occlusion timer and a pending orbit.
   const subjVel = new THREE.Vector3(), lastDesired = new THREE.Vector3();
   let hasLastDesired = false, blockedFor = 0, orbitLeft = 0;
-  const log: CameraRig['log'] = { cuts: [], reframes: 0, throughs: 0 };
+  const log: CameraRig['log'] = { cuts: new Array(200), reframes: 0, throughs: 0 };
   const PUSH = [0, 0];
   const reduceMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
 
@@ -278,6 +307,12 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     rts.updateProjectionMatrix();
   }
 
+  function findChimp(id?: number) {
+    for (let i = 0; i < world.chimps.length; i++) {
+      const chimp = world.chimps[i];
+      if (id === undefined ? chimp.alive : chimp.id === id) return chimp;
+    }
+  }
   function reset() {
     followEvent({ type: 'reset' });
     if (mode === 'rts') {
@@ -288,7 +323,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       placeRts(rtsAzimuth, rtsElevation);
       if (!field) setZoomNow(1.04);
     } else if (mode === 'close') {
-      const chimp = world.chimps.find(c => c.alive) ?? world.chimps[0];
+      const chimp = findChimp() ?? world.chimps[0];
       if (chimp) focusChimp(chimp.id);
     }
     configureControls();
@@ -296,7 +331,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   }
 
   function focusChimp(id: number) {
-    const chimp = world.chimps.find(c => c.id === id);
+    resetClose();
+    const chimp = findChimp(id);
     if (!getPosition(id, pos)) {
       if (!chimp) return;
       pos.set(chimp.position[0], height(chimp.position[0], chimp.position[2]) + Math.max(0, chimp.position[1]), chimp.position[2]);
@@ -309,9 +345,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       orbit[0] = Math.log(orbitTarget); orbit[1] = 0;
       placeClose(az, clampN(pitchForDistance(orbitTarget) + userOffset, 0.03, 1.5), orbitTarget);
       followId = id; gliding = false;
-      followPoint.copy(controls.target);
-      trackReset(track, followPoint.x, followPoint.y, followPoint.z);
-      followReady = true;
+      followReady = false;
       configureControls();
     } else if (mode === 'rts') {
       panTo(pos.x, pos.z);
@@ -324,7 +358,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   }
 
   function follow(id: number, zoomIn = false) {
-    if (mode === 'cinematic' || !world.chimps.some(c => c.id === id)) return;
+    if (mode === 'cinematic' || !findChimp(id)) return;
     followEvent({ type: 'attach', id });
     // A new attach ignores the tail of an earlier drag (the controls' damping can still carry it for a moment).
     panGrace = 0; dragPx = 0;
@@ -355,7 +389,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   // Close follow: a critically damped spring with a speed cap; big jumps cut.
   // ---------------------------------------------------------------------
   function updateFollow(dt: number, elapsed: number, desired: THREE.Vector3, simRate: number) {
-    if (!followReady) { followPoint.copy(controls.target); followGoal.copy(desired); trackReset(track, followPoint.x, followPoint.y, followPoint.z); followReady = true; hasLastDesired = false; }
+    if (!followReady) { followPoint.copy(controls.target); followGoal.copy(desired); trackReset(track, followPoint.x, followPoint.y, followPoint.z); followReady = true; hasLastDesired = false; subjVel.setScalar(0); }
     // G1: aim 0.3 s ahead of the subject along its smoothed ground velocity.
     if (hasLastDesired && dt > 0) {
       shift.copy(desired).sub(lastDesired).divideScalar(dt); shift.y = 0;
@@ -407,7 +441,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   // ---------------------------------------------------------------------
   // Cinematic director
   // ---------------------------------------------------------------------
-  interface ShotState { kind: Shot; start: number; duration: number; interactionId: number; chimpId: number; score: number; angle: number; radius: number; heightA: number; heightB: number; side: number; fov: number; size: number; }
+  interface ShotState { quality: number; floor: boolean; kind: Shot; start: number; duration: number; interactionId: number; chimpId: number; score: number; angle: number; radius: number; heightA: number; heightB: number; side: number; fov: number; size: number; }
   let shot: ShotState | null = null;
   const cineLook = new THREE.Vector3();
   const cinePos = new THREE.Vector3();
@@ -418,7 +452,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   const tmp2 = new THREE.Vector3();
   let nextCheck = 0;
   // G3 shot grammar: the last cut's subject, its side of the actor–target axis and the camera angle around it.
-  let lastSide = 0, lastAngle = NaN, lastInteraction = -2, lastChimp = -2;
+  let lastSide = 0, lastAngle = NaN;
   const pairA = new THREE.Vector3(), pairB = new THREE.Vector3(), leadVel = new THREE.Vector3(), lastSubject = new THREE.Vector3();
   let hasLastSubject = false;
   const handheld = { x: 0, y: 0, z: 0 };
@@ -433,28 +467,82 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   /** Subject centre (out) and visual size in metres (participant spread, at least one animal). */
   // Stage W14 (camera-rules.ts groupFrame): positions are read into scratch of their own, never into `out` (callers pass
   // tmp, which the loop used to overwrite with each participant while summing into it).
-  const gfV = new THREE.Vector3(), GF = new Float64Array(3), GF_PAIR = [-1, -1];
-  const posInto = (id: number, o: Float64Array) => { if (!getPosition(id, gfV)) return false; o[0] = gfV.x; o[1] = gfV.y; o[2] = gfV.z; return true; };
-  function subjectOf(s: { interactionId: number; chimpId: number }, out: THREE.Vector3): number {
-    const interactions = (world as Partial<World>).interactions;
-    if (s.interactionId >= 0 && interactions) {
-      const it = interactions.find(i => i.id === s.interactionId);
-      if (it) {
-        // The actor and those of the others within CINE_GROUP_M of it (stage W14): a display aimed at a rival 90 m off,
-        // or a grooming partner still walking up, is framed on the actor, not on the empty ground between them.
-        let ids: readonly number[] = it.participants ?? [];
-        if (!ids.length) { GF_PAIR[0] = it.actorId; GF_PAIR[1] = it.targetId; ids = GF_PAIR; }
-        const size = groupFrame(ids, it.actorId, posInto, CINE_GROUP_M, GF, 6);
-        if (size > 0) { out.set(GF[0], GF[1], GF[2]); return size; }
-        out.set(it.position[0], height(it.position[0], it.position[2]), it.position[2]);
-        return 3;
-      }
+  const gfV = new THREE.Vector3(), GF = new Float64Array(3), anchor = new Float64Array(3);
+  const members = new Array<number>(6).fill(-1), memberIndex = new Int32Array(6);
+  const scratch = coverageScratch(), sample = coverage(), view = createView();
+  const fallback = Array.from({ length: 160 }, () => ({ id: -1, size: 1.4, low: false, carried: false, ageS: 0,
+    hostTree: -1, points: new Float64Array(27) }));
+  const rows = { serial: 0, count: 0, rows: new Array<PosedProxy>(160) };
+  let snapshot: PoseSnapshot | undefined, prepared = false, memberCount = 0, hostId = -1, skipSerial = -1;
+  function rowOf(id: number) {
+    if (snapshot) for (let i = 0; i < snapshot.count; i++) {
+      const r = snapshot.rows[i];
+      if (r.id === id && r.ageS <= 0.30) return r;
     }
-    if (s.chimpId >= 0 && getPosition(s.chimpId, out)) return 1.6;
-    return 0;
+  }
+  function prepare() {
+    if (prepared) return;
+    prepared = true;
+    rows.count = 0;
+    if (snapshot) for (let i = 0; i < snapshot.count && rows.count < 160; i++) {
+      const row = snapshot.rows[i];
+      if (row.ageS <= 0.30) rows.rows[rows.count++] = row;
+    }
+    for (let i = 0; i < world.chimps.length && rows.count < 160; i++) {
+      const c = world.chimps[i];
+      if (!c.alive || rowOf(c.id) || !getPosition(c.id, gfV)) continue;
+      const r = fallback[rows.count], p = r.points;
+      r.id = c.id;
+      for (let j = 0; j < 27; j += 3) {
+        p[j] = gfV.x; p[j + 2] = gfV.z;
+        p[j + 1] = gfV.y + (j < 12 ? 0.55 + 0.09 * j : j < 18 ? 0.42 : 0);
+      }
+      rows.rows[rows.count++] = r;
+    }
+    boundRows(rows, scratch);
+  }
+  function posInto(id: number, o: Float64Array) {
+    if (!getPosition(id, gfV)) return false;
+    gfV.toArray(o);
+    return true;
+  }
+  function group(s: ShotState, out: THREE.Vector3) {
+    const its = world.interactions ?? noEpisodes;
+    let it: Interaction | undefined;
+    if (s.interactionId >= 0) for (let i = 0; i < its.length; i++) if (its[i].id === s.interactionId) { it = its[i]; break; }
+    memberCount = resolveGroup(it, s.chimpId, posInto, members, anchor, GF);
+    if (!memberCount) return 0;
+    const size = groupFrame(members, members[0], posInto, CINE_GROUP_M, GF);
+    out.fromArray(GF);
+    getPosition(members[0], pairA);
+    if (memberCount > 1) getPosition(members[1], pairB);
+    return size;
+  }
+  function indexMembers() {
+    prepare();
+    for (let i = 0; i < memberCount; i++) {
+      memberIndex[i] = -1;
+      for (let j = 0; j < rows.count; j++) if (rows.rows[j].id === members[i]) { memberIndex[i] = j; break; }
+      if (memberIndex[i] < 0) return false;
+    }
+    return true;
+  }
+  function host(r: PosedProxy) {
+    if (opts.trunkIndex && r.hostTree >= 0) return opts.trunkIndex(r.hostTree);
+    return r.id === hostId && r.id === members[0] ? subjectHost : -1;
+  }
+  function projectView(eye: THREE.Vector3, look: THREE.Vector3, cam: THREE.PerspectiveCamera, fov: number) {
+    setBasis(view, eye.x, eye.y, eye.z, look.x, look.y, look.z);
+    const m = view.projection, safe = view.safe;
+    m[5] = cam.zoom / Math.tan(fov * Math.PI / 360); m[0] = m[5] / cam.aspect;
+    m[8] = cam.projectionMatrix.elements[8]; m[9] = cam.projectionMatrix.elements[9];
+    const u = 0.1 * (1 - (insets.left + insets.right) / widthPx), v = 0.1 * (1 - (insets.top + insets.bottom) / heightPx);
+    safe[0] = -1 + 2 * insets.left / widthPx + u; safe[1] = 1 - 2 * insets.right / widthPx - u;
+    safe[2] = -1 + 2 * insets.bottom / heightPx + v; safe[3] = 1 - 2 * insets.top / heightPx - v;
   }
   function shotPosition(s: ShotState, t: number, center: THREE.Vector3, out: THREE.Vector3) {
-    const u = Math.min(1, t / s.duration);
+    t = Math.min(s.duration, Math.max(0, t));
+    const u = t / s.duration;
     const ease = u * u * (3 - 2 * u);
     let a = s.angle, r = s.radius, h = s.heightA;
     if (s.kind === 'orbit') a += s.side * t * 0.08;
@@ -465,54 +553,54 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     out.set(center.x + Math.cos(a) * r, 0, center.z + Math.sin(a) * r);
     out.y = Math.max(height(out.x, out.z) + 0.8, center.y + h);
   }
-  /** Scores a candidate over its whole path: <0 rejects (camera in a crown/hill, subject too small, terrain in the way). */
-  function evaluate(s: ShotState, center: THREE.Vector3): number {
-    const halfTan = Math.tan(THREE.MathUtils.degToRad(s.fov) / 2);
-    const maxDist = s.size / (MIN_FRAME_SHARE * 2 * halfTan);
-    probeLook.copy(center).y += 1;
-    let crowns = 0, blockers = 0;
-    for (let k = 0; k <= 4; k++) {
-      shotPosition(s, s.duration * k / 4, center, probe);
-      if (probe.y < height(probe.x, probe.z) + 0.6) return -1;
-      if (obstacles.crownDepth(probe, 1.15) > 0) return -1;
-      const d = probe.distanceTo(probeLook);
-      if (d > maxDist || d < 3) return -1;
-      const seg = obstacles.segment(probe, probeLook, probeLook, 2.5);
-      if (seg.ground) return -1;
-      crowns += seg.crowns;
-      // Non-fadeable occluders only: the subject's host trunk rejects the shot (fadeable crowns, trunks and logs clear
-      // themselves, so they only cost a little).
-      if (subjectHost >= 0 && trunkBlocks(probe.x, probe.y, probe.z, probeLook.x, probeLook.y - 0.4, probeLook.z, trunks, subjectHost, 0.1)) return -1;
-      // Animals never fade: another animal near the sight line in front of the subject costs the shot, and so does
-      // looking down a pair's axis (one hides the other).
-      blockers += animalsInFront(probe, probeLook);
-      if (evalPair) {
-        const ax = pairB.x - pairA.x, az = pairB.z - pairA.z, vx = probe.x - center.x, vz = probe.z - center.z;
-        const c = Math.abs(ax * vx + az * vz) / Math.max(1e-3, hyp2(ax, az) * hyp2(vx, vz));
-        if (c > 0.87) blockers += 1;
-      }
-    }
-    return 1 - crowns / 5 * 0.35 - Math.min(0.9, blockers * 0.15);
+  const point = new THREE.Vector3();
+  let primary = 0, partner = 0, head = 0, clipped = 0, overlap = 0, mean = 0, foliage = 0;
+  let lastPrimary = -1, lastPartner = -1, requiredSide = 0;
+  function pairSide(eye: THREE.Vector3) {
+    return memberCount < 2 ? 0 : axisSide(pairA.x, pairA.z, pairB.x, pairB.z, eye.x, eye.z);
   }
-  let evalPair = false;
+  function measure(eye: THREE.Vector3, look: THREE.Vector3, s: ShotState, side: number) {
+    const d = eye.distanceTo(look);
+    if (d < 3 || d > s.size / (MIN_FRAME_SHARE * 2 * Math.tan(s.fov * Math.PI / 360)) ||
+        eye.y < height(eye.x, eye.z) + 0.6 || obstacles.crownDepth(eye, 1.15) > 0 ||
+        pushOutOfTrunks(eye.x, eye.z, trunks, 0.5, PUSH) ||
+        side && crossesLine(side, pairA.x, pairA.z, pairB.x, pairB.z, eye.x, eye.z)) return false;
+    projectView(eye, look, cine, s.fov);
+    clipped = overlap = mean = foliage = 0;
+    for (let i = 0; i < memberCount; i++) {
+      const r = rows.rows[memberIndex[i]], p = r.points;
+      point.set(p[6], p[7], p[8]);
+      if (trunkBlocks(eye.x, eye.y, eye.z, point.x, point.y, point.z, trunks, host(r), 0.1)) return false;
+      const seg = obstacles.segment(eye, point, point, 2.5);
+      if (seg.ground) return false;
+      foliage += seg.crowns;
+      scoreSubject(view, r, rows, false, scratch, sample, true);
+      const value = 0.75 * sample.seen / 16 + 0.25 * sample.headSeen / 4;
+      if (!i) { primary = partner = value; head = sample.headSeen; }
+      if (i === 1) partner = value;
+      clipped += sample.outside; overlap += sample.otherHits; mean += value;
+    }
+    mean /= memberCount; foliage /= memberCount;
+    return true;
+  }
+  function evaluate(s: ShotState, center: THREE.Vector3) {
+    probeLook.copy(center).y += s.kind === 'establish' ? 0.3 : 1;
+    let p = 1, b = 1, h = 4, total = 0, side = requiredSide;
+    for (let k = 0; k < 5; k++) {
+      shotPosition(s, s.duration * k / 4, center, probe);
+      if (!side) side = pairSide(probe);
+      if (!measure(probe, probeLook, s, side)) return false;
+      p = Math.min(p, primary); b = Math.min(b, partner); h = Math.min(h, head);
+      total += 0.2 * mean - 0.15 * foliage;
+    }
+    s.quality = 0.5 * p + 0.3 * b + total / 5;
+    s.floor = p >= 0.85 && b >= 0.75 && h >= 3;
+    return true;
+  }
   // Stage W14: the selected animal (field map) the director keeps to, and what it films for the caption.
   let cineSel = -1, hasSelPos = false;
   const selPos = new THREE.Vector3();
   const shotView = { interactionId: -1, chimpId: -1 };
-  /** Animals within 0.5 m of the segment a → b, nearer a than b by more than a metre. */
-  function animalsInFront(a: THREE.Vector3, b: THREE.Vector3): number {
-    const sx = b.x - a.x, sy = b.y - a.y, sz = b.z - a.z, L2 = sx * sx + sy * sy + sz * sz;
-    let n = 0;
-    for (const c of world.chimps) {
-      if (!c.alive || !getPosition(c.id, tmp2)) continue;
-      const px = tmp2.x - a.x, py = tmp2.y + 0.5 - a.y, pz = tmp2.z - a.z;
-      const t = (px * sx + py * sy + pz * sz) / Math.max(L2, 1e-6);
-      if (t <= 0 || t * Math.sqrt(L2) > Math.sqrt(L2) - 1) continue;
-      const dx = px - sx * t, dy = py - sy * t, dz = pz - sz * t;
-      if (dx * dx + dy * dy + dz * dz < 0.25) n++;
-    }
-    return n;
-  }
   /** Field profile (C5b): episodes near the current subject win, so the director does not cut kilometres away
    * (each cut far from the streamed window waits for a rebuild). 1 within ~250 m, falling off beyond.
    * Stage W14: with an animal selected, only episodes within CINE_NEAR_M of it count, nearer ones first. Before, the
@@ -525,21 +613,38 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     const d = hyp2(tmp2.x - ref.x, tmp2.z - ref.z) / 250;
     return 1 / (1 + d * d * d);
   }
-  function pickShot(elapsed: number, force: boolean) {
-    const interactions = (world as Partial<World>).interactions ?? [];
+  function blankShot(): ShotState {
+    return { kind: 'orbit', start: 0, duration: 0, interactionId: -1, chimpId: -1, score: 0, angle: 0, radius: 0,
+      heightA: 0, heightB: 0, side: 1, fov: 34, size: 0, quality: -Infinity, floor: false };
+  }
+  const active = blankShot(), candidate = blankShot(), winner = blankShot(), center = new THREE.Vector3();
+  const kinds: Shot[] = ['orbit', 'dolly', 'low', 'crane', 'establish'];
+  log.cuts.length = 0;
+  const cutPool = Array.from({ length: 200 }, () => ({ t: 0, kind: '', interactionId: -1, sameSubject: false, side: 0, angle: 0 }));
+  let attempt = -1, retry = 0, forced = false, recutFloor = -Infinity, cooldown = 0, searchPrimary = -1, searchPartner = -1;
+  function beginSearch(elapsed: number, force: boolean) {
+    const interactions = world.interactions ?? noEpisodes;
     let best: Interaction | null = null; let bestScore = 0;
-    for (const it of interactions) { const s = interactionScore(it) * Math.max(nearby(it.actorId), it.targetId >= 0 && it.targetId < 100000 ? nearby(it.targetId) : 0); if (s > bestScore) { bestScore = s; best = it; } }
+    for (let i = 0; i < interactions.length; i++) {
+      const it = interactions[i];
+      const s = interactionScore(it) * Math.max(nearby(it.actorId), chimpTargets.has(it.kind) && it.targetId >= 0 && (!it.participants?.length || it.participants.includes(it.targetId)) ? nearby(it.targetId) : 0);
+      if (s > bestScore) { bestScore = s; best = it; }
+    }
     let chimpId = -1;
     if (!best && hasSelPos && cineSel >= 0) {
       // Stage W14: on the field map, nothing happening near the selected animal: film it.
       chimpId = cineSel;
       let act = '';
-      for (const c of world.chimps) if (c.id === cineSel) { act = c.action; break; }
+      for (let i = 0; i < world.chimps.length; i++) {
+        const c = world.chimps[i];
+        if (c.id === cineSel) { act = c.action; break; }
+      }
       bestScore = (ACTION_WEIGHT[act] ?? 1) * 0.3;
     } else if (!best) {
       // No interaction feed: follow the most active-looking individual instead.
       let top = 0;
-      for (const c of world.chimps) {
+      for (let i = 0; i < world.chimps.length; i++) {
+        const c = world.chimps[i];
         if (!c.alive) continue;
         const s = (ACTION_WEIGHT[c.action] ?? 1) * (0.6 + rand() * 0.8) * nearby(c.id);
         if (s > top) { top = s; chimpId = c.id; }
@@ -550,111 +655,171 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     const age = current ? elapsed - current.start : Infinity;
     // Shots last 4–12 s: a stronger episode can take over only after the 4 s minimum.
     if (!force && current && age < current.duration && !(bestScore > current.score * 1.8 && age > 4)) return;
-    const ids = { interactionId: best ? best.id : -1, chimpId };
-    const size = subjectOf(ids, tmp);
-    if (!size) return;
-    const center = tmp.clone();
-    const kinds: Shot[] = best && bestScore > 3 ? ['orbit', 'dolly', 'low', 'crane'] : ['orbit', 'crane', 'establish', 'dolly', 'low'];
-    // The pair's axis for the 180° rule (actor → target), when the episode has two animals.
-    const hasPair = !!best && best.targetId >= 0 && getPosition(best.actorId, pairA) && getPosition(best.targetId, pairB) && pairA.distanceTo(pairB) > 0.3;
-    evalPair = hasPair;
-    const samePair = hasPair && best!.id === lastInteraction;
-    const sameSubj = (ids.interactionId >= 0 && ids.interactionId === lastInteraction) || (ids.chimpId >= 0 && ids.chimpId === lastChimp);
-    // (Stage W14: from minus infinity. From −1, a moment when every candidate was rejected (−1: the camera in a crown or
-    // a hill, the subject too small, terrain in the way) chose nothing and set no shot, so the overhead fallback below
-    // never came: the director had no shot for 33 s of a 40 s film on the 160 m map, the camera stood where it was and
-    // the caption named the selected animal.)
-    let chosen: ShotState | null = null; let chosenScore = -Infinity;
-    for (let attempt = 0; attempt < 16 && chosenScore < 0.95; attempt++) {
-      let kind = kinds[Math.floor(rand() * kinds.length)];
-      if (current && kind === current.kind && attempt < 4) kind = kinds[(kinds.indexOf(kind) + 1) % kinds.length];
-      const fov = kind === 'establish' ? 40 : kind === 'low' ? 30 : 34;
-      const halfTan = Math.tan(THREE.MathUtils.degToRad(fov) / 2);
-      const maxDist = size / (MIN_FRAME_SHARE * 2 * halfTan);
-      const radius = Math.min(maxDist * 0.7, kind === 'low' ? 5.5 : kind === 'establish' ? 22 : 7 + rand() * 5);
-      const candidate: ShotState = {
-        kind, start: elapsed, duration: kind === 'establish' ? 8 : 6.5 + rand() * 5,
-        interactionId: ids.interactionId, chimpId: ids.chimpId, score: bestScore,
-        angle: rand() * Math.PI * 2, radius,
-        heightA: kind === 'low' ? 0.5 : kind === 'crane' ? 1.4 : kind === 'establish' ? Math.min(radius * 0.8, 18) : 2 + rand() * 2.5,
-        heightB: kind === 'crane' ? Math.min(radius * 0.9, 9) : kind === 'establish' ? Math.min(radius, 20) : 0,
-        side: rand() < 0.5 ? -1 : 1, fov, size,
-      };
-      let score = evaluate(candidate, center);
-      if (score >= 0 && (samePair || sameSubj)) {
-        shotPosition(candidate, 0, center, probe);
-        // 180° rule for pairs and 30° rule for any cut back to the same subject (a glide within one shot is free).
-        if (samePair && crossesLine(lastSide, pairA.x, pairA.z, pairB.x, pairB.z, probe.x, probe.z)) score = -0.5;
-        else if (Number.isFinite(lastAngle) && tooSimilar(lastAngle, Math.atan2(probe.z - center.z, probe.x - center.x))) score -= 0.6;
+    candidate.interactionId = best?.id ?? -1; candidate.chimpId = chimpId; candidate.score = bestScore;
+    attempt = 0; forced = false;
+    winner.quality = -Infinity; winner.floor = false;
+  }
+  function pickShot(elapsed: number) {
+    if (elapsed < retry || shot && !forced && attempt < 0 && elapsed - shot.start < 4) return;
+    if (attempt < 0) beginSearch(elapsed, forced || !shot);
+    if (attempt < 0) return;
+    const s = candidate;
+    s.size = group(s, center);
+    if (!s.size || !indexMembers()) { attempt = -1; retry = elapsed + 0.5; return; }
+    if (members[0] !== searchPrimary || members[1] !== searchPartner) {
+      searchPrimary = members[0]; searchPartner = members[1]; attempt = 0;
+      winner.quality = -Infinity; winner.floor = false;
+    }
+    const paired = memberCount > 1;
+    const reversed = paired && members[0] === lastPartner && members[1] === lastPrimary;
+    const same = members[0] === lastPrimary || reversed;
+    requiredSide = reversed ? -lastSide : same && paired && members[1] === lastPartner ? lastSide : 0;
+    const i = attempt++, broad = paired && i < 4;
+    s.kind = i === 15 ? 'crane' : broad ? 'orbit' : kinds[Math.floor(rand() * (s.score > 3 ? 4 : 5))];
+    s.fov = s.kind === 'low' ? 30 : s.kind === 'establish' ? 40 : 34;
+    s.angle = broad ? Math.atan2(pairB.z - pairA.z, pairB.x - pairA.x) + Math.PI * (i % 2 ? 1.5 : 0.5) : rand() * Math.PI * 2;
+    const tan = Math.tan(s.fov * Math.PI / 360), aspect = cine.aspect * (1 - (insets.left + insets.right) / widthPx);
+    let span = 0;
+    for (let j = 0; j < memberCount; j++) {
+      const p = rows.rows[memberIndex[j]].points;
+      span = Math.max(span, Math.abs(p[POINT.head + 1] - center.y - 1) + 0.35);
+    }
+    const fit = Math.max(span / Math.max(0.1, 1 - (insets.top + insets.bottom) / heightPx), s.size / (2 * Math.max(0.1, aspect))) / (0.9 * tan);
+    s.radius = Math.max(fit / (s.kind === 'dolly' ? 0.85 : 0.9), Math.min(0.7 * s.size / (MIN_FRAME_SHARE * 2 * tan),
+      s.kind === 'low' ? 5.5 : s.kind === 'establish' ? 22 : 7 + rand() * 5));
+    s.duration = s.kind === 'establish' ? 8 : 6.5 + rand() * 5;
+    s.side = rand() < 0.5 ? -1 : 1;
+    s.heightA = s.kind === 'low' ? 0.5 : broad ? (i < 2 ? 2 : 5) : s.kind === 'establish' ? Math.min(s.radius * 0.8, 18) : 2 + rand() * 2.5;
+    s.heightB = s.kind === 'crane' ? Math.min(s.radius * 0.9, 9) : Math.min(s.radius, 20);
+    if (i === 15) { s.heightA = s.heightB = Math.min(12, 0.65 * s.size / (MIN_FRAME_SHARE * 2 * tan)); s.side = 0; }
+    if (!(same && tooSimilar(lastAngle, s.angle)) && evaluate(s, center) &&
+        (s.floor && !winner.floor || s.floor === winner.floor && s.quality > winner.quality)) Object.assign(winner, s);
+    if (attempt < 16 && !(winner.floor && winner.quality >= 0.95)) return;
+    attempt = -1;
+    if (!Number.isFinite(winner.quality) || same && winner.quality < recutFloor ||
+        same && tooSimilar(lastAngle, winner.angle) || winner.angle !== s.angle && !evaluate(winner, center)) {
+      retry = elapsed + 0.5; recutFloor = -Infinity; return;
+    }
+    if (shot) cutDip = 1;
+    shot = Object.assign(active, winner); shot.start = elapsed;
+    shotView.interactionId = shot.interactionId; shotView.chimpId = shot.chimpId;
+    subject.copy(center); cine.fov = shot.fov; cine.updateProjectionMatrix();
+    shotPosition(shot, 0, subject, cinePos); cineLook.copy(subject).y += shot.kind === 'establish' ? 0.3 : 1;
+    lastSide = pairSide(cinePos); lastAngle = shot.angle; lastPrimary = members[0]; lastPartner = members[1];
+    if (log.cuts.length < cutPool.length) log.cuts[log.cuts.length] = cutPool[log.cuts.length];
+    else {
+      const oldest = log.cuts[0]; log.cuts.copyWithin(0, 1); log.cuts[199] = oldest;
+    }
+    const entry = log.cuts[log.cuts.length - 1];
+    entry.t = elapsed; entry.kind = shot.kind; entry.interactionId = shot.interactionId;
+    entry.sameSubject = same; entry.side = lastSide; entry.angle = lastAngle;
+    resetRecovery(); cooldown = elapsed + 2; nextCheck = elapsed + 0.5;
+  }
+  const midLook = new THREE.Vector3(), correctionEye = new THREE.Vector3(), correctionLook = new THREE.Vector3(), predicted = new THREE.Vector3();
+  const nominal = new THREE.Vector3(), aim = new THREE.Vector3(), shiftAim = new THREE.Vector3(), bestAim = new THREE.Vector3();
+  const priorPoint = new THREE.Vector3(), velocity = new THREE.Vector3();
+  let previousSerial = -1, previousTime = 0, bad = 0, good = 0, liftTo = 0, angleTo = 0, raised = 0, turned = 0;
+  let recovery = -1, baseP = 0, baseScore = 0, bestGain = 0, bestLift = 0, bestAngle = 0;
+  function resetRecovery() {
+    hasLastSubject = false; leadVel.setScalar(0); velocity.setScalar(0); previousSerial = -1;
+    raised = turned = liftTo = angleTo = bad = good = 0; recovery = -1; recutFloor = -Infinity;
+    shiftAim.setScalar(0); bestAim.setScalar(0);
+  }
+  function movedEye(out: THREE.Vector3, angle: number, up: number) {
+    const x = nominal.x - subject.x, z = nominal.z - subject.z, c = Math.cos(angle), s = Math.sin(angle);
+    out.set(subject.x + x * c - z * s, nominal.y + up, subject.z + x * s + z * c);
+  }
+  function checkShot(s: ShotState, elapsed: number) {
+    if (!indexMembers()) { forced = true; return; }
+    const side = pairSide(cinePos);
+    if (!measure(cinePos, cineLook, s, side)) { forced = true; recutFloor = -Infinity; return; }
+    baseP = primary; baseScore = 0.5 * primary + 0.3 * partner + 0.2 * mean;
+    const aimOnly = clipped > 0 && !overlap;
+    let loss = primary < 0.82 || partner < 0.70 || head < 3;
+    shotPosition(s, elapsed - s.start + 0.25, predicted, correctionEye);
+    correctionLook.copy(predicted).y += s.kind === 'establish' ? 0.3 : 1;
+    if (!measure(correctionEye, correctionLook, s, side) || primary < 0.82 || partner < 0.70 || head < 3) loss = true;
+    bad = loss ? bad + 1 : 0;
+    good = measure(nominal, aim, s, side) && primary > 0.90 && partner > 0.80 ? good + 1 : 0;
+    if (good >= 2 && !loss) { angleTo = liftTo = 0; shiftAim.setScalar(0); recovery = -1; }
+    if (bad >= 2 && attempt < 0) {
+      recovery = aimOnly ? 0 : 1; bestGain = 0;
+      if (bad >= 3 && elapsed >= cooldown) {
+        forced = true; recutFloor = baseScore + 0.10; cooldown = elapsed + 2; recovery = -1;
       }
-      if (score > chosenScore) { chosenScore = score; chosen = candidate; }
-    }
-    if (!chosen) return;
-    if (chosenScore < 0) {
-      // Nothing clears the forest: a steep, high overhead view (the cutaway opens the crowns below).
-      chosen.kind = 'crane'; chosen.radius = 4; chosen.heightA = chosen.heightB = Math.min(18, size / (MIN_FRAME_SHARE * 2 * Math.tan(THREE.MathUtils.degToRad(chosen.fov) / 2)) * 0.9);
-    }
-    const sameSubject = !!current && current.interactionId === chosen.interactionId && current.chimpId === chosen.chimpId;
-    shotPosition(chosen, 0, center, probe);
-    lastSide = hasPair ? axisSide(pairA.x, pairA.z, pairB.x, pairB.z, probe.x, probe.z) : 0;
-    lastAngle = Math.atan2(probe.z - center.z, probe.x - center.x);
-    lastInteraction = chosen.interactionId; lastChimp = chosen.chimpId;
-    log.cuts.push({ t: elapsed, kind: chosen.kind, interactionId: chosen.interactionId, sameSubject: sameSubj, side: lastSide, angle: lastAngle });
-    if (log.cuts.length > 200) log.cuts.shift();
-    shot = chosen;
-    shotView.interactionId = chosen.interactionId; shotView.chimpId = chosen.chimpId;
-    subject.copy(center);
-    cine.fov = chosen.fov;
-    cine.updateProjectionMatrix();
-    if (!sameSubject || !current) {
-      // New subject: a clean cut with a short exposure dip; same subject: glide into the new shot.
-      shotPosition(chosen, 0, subject, cinePos);
-      cineLook.copy(subject).y += 1.0;
-      cine.position.copy(cinePos);
-      cine.lookAt(cineLook);
-      if (current) cutDip = 1;
     }
   }
-  function shotParticipants(s: ShotState) {
-    subjectCount = 0;
-    const it = s.interactionId >= 0 ? (world as Partial<World>).interactions?.find(i => i.id === s.interactionId) : undefined;
-    if (it) {
-      const ids = it.participants?.length ? it.participants : [it.actorId, it.targetId];
-      for (let k = 0; k < ids.length && subjectCount < 4; k++) if (ids[k] >= 0) subjectIds[subjectCount++] = ids[k];
-    } else if (s.chimpId >= 0) subjectIds[subjectCount++] = s.chimpId;
+  function recover(s: ShotState) {
+    if (recovery < 0 || !indexMembers()) return;
+    const i = recovery++, up = i === 1 ? 0.4 : i === 2 ? 0.8 : 0, angle = i < 3 ? 0 : (i % 2 ? 1 : -1) * (i < 5 ? 6 : 12) * Math.PI / 180;
+    const side = pairSide(cinePos);
+    correctionLook.copy(aim);
+    if (!i) {
+      projectView(cinePos, cineLook, cine, s.fov);
+      let worst = 0;
+      for (let j = 0; j < memberCount; j++) {
+        const p = rows.rows[memberIndex[j]].points;
+        point.set(p[9], p[10], p[11]).sub(aim);
+        const offset = point.lengthSq();
+        if (offset > worst) {
+          worst = offset;
+          correctionLook.copy(aim).add(point.clampLength(0, 0.08 * frameHeightPersp(cinePos.distanceTo(aim), s.fov)));
+        }
+      }
+    }
+    movedEye(correctionEye, angle, up);
+    if (measure(correctionEye, correctionLook, s, side) && primary >= baseP) {
+      const gain = 0.5 * primary + 0.3 * partner + 0.2 * mean - baseScore;
+      if (gain >= 0.06 && gain > bestGain && measure(correctionEye.lerp(cinePos, 0.5), midLook.lerpVectors(correctionLook, cineLook, 0.5), s, side) && primary >= baseP) {
+        bestGain = gain; bestAngle = angle; bestLift = up; bestAim.copy(correctionLook).sub(aim);
+      }
+    }
+    if (i === 6) {
+      if (bestGain > 0) { angleTo = bestAngle; liftTo = bestLift; shiftAim.copy(bestAim); }
+      recovery = -1;
+    }
   }
   function updateCinematic(dt: number, elapsed: number, selectedId: number | null) {
     cineSel = field && selectedId != null ? selectedId : -1;
     hasSelPos = cineSel >= 0 && getPosition(cineSel, selPos);
-    pickShot(elapsed, !shot);
+    if (dt > 0 || !shot && attempt < 0) pickShot(elapsed);
     if (!shot) return;
-    shotParticipants(shot);
-    if (!subjectOf(shot, tmp)) { pickShot(elapsed, true); return; }
-    subject.lerp(tmp, 1 - Math.exp(-dt * 3));
-    shotPosition(shot, elapsed - shot.start, subject, desired);
-    cinePos.lerp(desired, 1 - Math.exp(-dt * 2.2));
-    // The subject can wander into a crown's line: re-validate twice a second and re-frame if blocked.
-    if (elapsed > nextCheck) {
-      nextCheck = elapsed + 0.5;
-      if (obstacles.crownDepth(cinePos, 1.1) > 0 || cinePos.y < height(cinePos.x, cinePos.z) + 0.5) pickShot(elapsed, true);
-      // Stage W14: an episode the selected animal has left behind (it walked on) gives way to a new shot near it.
-      else if (hasSelPos && hyp2(subject.x - selPos.x, subject.z - selPos.z) > CINE_NEAR_M * 1.5) pickShot(elapsed, true);
+    if (!group(shot, tmp)) { forced = true; return; }
+    if (lastPrimary !== members[0] || lastPartner !== members[1]) {
+      resetRecovery(); lastPrimary = members[0]; lastPartner = members[1]; nextCheck = elapsed;
     }
-    cinePos.y = Math.max(cinePos.y, height(cinePos.x, cinePos.z) + 0.6);
+    subjectCount = Math.min(4, memberCount);
+    for (let i = 0; i < subjectCount; i++) subjectIds[i] = members[i];
+    if (snapshot && snapshot.serial !== previousSerial) {
+      if (previousSerial >= 0 && elapsed > previousTime) velocity.subVectors(tmp, priorPoint).multiplyScalar(0.25 / (elapsed - previousTime)).clampLength(0, 0.5);
+      previousTime = elapsed; previousSerial = snapshot.serial; priorPoint.copy(tmp);
+    }
+    subject.lerp(tmp, 1 - Math.exp(-dt * 3));
+    predicted.copy(tmp).add(velocity);
+    shotPosition(shot, elapsed - shot.start, subject, nominal);
+    const ease = 1 - Math.exp(-dt / 0.30);
+    raised += (liftTo - raised) * ease; turned += (angleTo - turned) * ease;
+    movedEye(desired, turned, raised);
+    cinePos.lerp(desired, 1 - Math.exp(-dt * 2.2));
     if (trunks.length && pushOutOfTrunks(cinePos.x, cinePos.z, trunks, 0.5, PUSH)) { cinePos.x = PUSH[0]; cinePos.z = PUSH[1]; }
+    cinePos.y = Math.max(cinePos.y, height(cinePos.x, cinePos.z) + 0.6);
+    if (obstacles.crownDepth(cinePos, 1.1) > 0) {
+      cinePos.copy(cine.position); forced = true; recutFloor = -Infinity;
+    }
     cine.position.copy(cinePos);
-    // Lead room: the frame leads the subject along its motion by ~a quarter of its size.
     if (hasLastSubject && dt > 0) { shift.copy(subject).sub(lastSubject).divideScalar(dt); shift.y = 0; if (shift.length() < 30) leadVel.lerp(shift, 1 - Math.exp(-dt * 2)); }
     lastSubject.copy(subject); hasLastSubject = true;
-    tmp.copy(subject); tmp.y += shot.kind === 'establish' ? 0.3 : 1.0;
+    aim.copy(subject); aim.y += shot.kind === 'establish' ? 0.3 : 1;
     const lead = Math.min(1, leadVel.length() / 2) * shot.size * 0.25;
-    if (lead > 1e-3) tmp.addScaledVector(shift.copy(leadVel).normalize(), lead);
-    // Safe margin: the look tightens as the subject nears the edge of the frame (kept inside the central 80%).
-    probeLook.copy(subject).project(cine);
-    const edge = Math.max(Math.abs(probeLook.x), Math.abs(probeLook.y));
-    cineLook.lerp(tmp, 1 - Math.exp(-dt * (2.8 + 10 * THREE.MathUtils.smoothstep(edge, 0.55, 0.8))));
+    if (lead > 1e-3) aim.addScaledVector(shift.copy(leadVel).normalize(), lead);
+    cineLook.lerp(tmp.copy(aim).add(shiftAim), ease);
     cine.lookAt(cineLook);
-    // G5: a slight handheld drift (≈0.2°), off with prefers-reduced-motion.
+    lastSide = pairSide(cinePos); lastAngle = Math.atan2(cinePos.z - subject.z, cinePos.x - subject.x);
+    if (elapsed >= nextCheck) {
+      nextCheck = elapsed + 0.5;
+      if (hasSelPos && hyp2(subject.x - selPos.x, subject.z - selPos.z) > CINE_NEAR_M * 1.5) forced = true;
+      else checkShot(shot, elapsed);
+    } else if (attempt < 0 && dt > 0) recover(shot);
     if (!reduceMotion.matches) {
       const t = elapsed;
       handheld.x = (Math.sin(t * 0.61) * 0.6 + Math.sin(t * 1.37 + 1.3) * 0.4) * 0.0035;
@@ -667,6 +832,11 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
 
   // The close camera keeps trunk radius + 0.6 m from every trunk. Other trunks fade (keep-clear), so only the
   // subject's host tree (climbed, drummed on, perched in) makes it orbit 25° toward the clear side, after 0.25 s.
+  function clearAt(ang: number) {
+    const tgt = controls.target;
+    const dx = close.position.x - tgt.x, dz = close.position.z - tgt.z, c = Math.cos(ang), sn = Math.sin(ang);
+    return !trunkBlocks(tgt.x + dx * c - dz * sn, close.position.y, tgt.z + dx * sn + dz * c, subject.x, subject.y + 0.6, subject.z, trunks, subjectHost, 0.1);
+  }
   function avoidTrunks(dt: number) {
     if (!trunks.length) return;
     if (pushOutOfTrunks(close.position.x, close.position.z, trunks, 0.6, PUSH)) { close.position.x = PUSH[0]; close.position.z = PUSH[1]; }
@@ -682,10 +852,6 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     blockedFor += dt;
     if (blockedFor < 0.25) return;
     blockedFor = 0;
-    const clearAt = (ang: number) => {
-      const dx = close.position.x - tgt.x, dz = close.position.z - tgt.z, c = Math.cos(ang), sn = Math.sin(ang);
-      return !trunkBlocks(tgt.x + dx * c - dz * sn, close.position.y, tgt.z + dx * sn + dz * c, subject.x, subject.y + 0.6, subject.z, trunks, subjectHost, 0.1);
-    };
     const a = THREE.MathUtils.degToRad(25);
     orbitLeft = clearAt(a) ? a : clearAt(-a) ? -a : clearAt(2 * a) ? 2 * a : -2 * a;
     log.reframes++;
@@ -760,6 +926,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   const onWheel = (e: WheelEvent) => {
     if (mode === 'cinematic') return;
     e.preventDefault();
+    closeGrace = 0.4;
     updatePointer(e);
     const unit = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 0.1 : 100;   // lines, pages, pixels per notch
     const notches = clampN(-e.deltaY / unit, -3, 3);
@@ -801,7 +968,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   }
   function nearestAnimal(p: THREE.Vector3, maxD: number): number | null {
     let best: number | null = null, bd = maxD;
-    for (const c of world.chimps) {
+    for (let i = 0; i < world.chimps.length; i++) {
+      const c = world.chimps[i];
       if (!c.alive || !getPosition(c.id, shift)) continue;
       const d = hyp2(shift.x - p.x, shift.z - p.z);
       if (d < bd) { bd = d; best = c.id; }
@@ -821,7 +989,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     orbitTarget = clampN(distanceForFrame(hf, CLOSE_FOV), ORBIT_MIN, ORBIT_MAX);
     orbit[0] = Math.log(orbitTarget); orbit[1] = 0;
     userOffset = 0; lift = 0; exact = false; orbitMin = ORBIT_MIN;
-    if (id !== null && getPosition(id, pos)) { followId = id; gliding = false; controls.target.set(pos.x, pos.y + 1.1, pos.z); followPoint.copy(controls.target); trackReset(track, followPoint.x, followPoint.y, followPoint.z); followReady = true; }
+    if (id !== null && getPosition(id, pos)) { followId = id; gliding = false; controls.target.set(pos.x, pos.y + 1.1, pos.z); followReady = false; }
     else { followId = null; gliding = false; controls.target.set(gp.x, gp.y + 1, gp.z); }
     lift = terrainLift(controls.target.x, controls.target.y, controls.target.z, orbitTarget, az, pitchForDistance(orbitTarget), height);
     placeClose(az, pitchForDistance(orbitTarget) + lift, orbitTarget);
@@ -845,6 +1013,56 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   // ---------------------------------------------------------------------
   // Close view: follow or free look, then distance spring, pitch curve + user offset, terrain lift (plan §2.5).
   // ---------------------------------------------------------------------
+  const closeEye = new THREE.Vector3();
+  let pitchBias = 0, yawBias = 0, wantPitch = 0, wantYaw = 0, closeGrace = 0, clearTime = 0, closeTick = 0;
+  function resetClose() {
+    pitchBias = yawBias = wantPitch = wantYaw = closeGrace = clearTime = closeTick = 0;
+    blockedFor = orbitLeft = 0;
+  }
+  function correctClose(dt: number, az: number, base: number, d: number) {
+    closeGrace = Math.max(0, closeGrace - dt);
+    const r = followId === null ? undefined : rowOf(followId);
+    const enabled = r && !exact && !gliding && !dragging && !blending && !closeGrace && !orbitLeft;
+    const tg = controls.target;
+    closeTick -= dt;
+    if (enabled && closeTick <= 0) {
+      closeTick = 0.1;
+      projectView(close.position, tg, close, close.fov);
+      if (grazingEligible(r, view.forward, d, base + lift)) {
+        prepare();
+        scoreSubject(view, r, rows, true, scratch, sample, true);
+        const seen = sample.seen, heads = sample.headSeen;
+        if (seen < 14 || heads < 3) {
+          clearTime = 0;
+          let best = seen, side = wantYaw < 0 ? -1 : 1;
+          const depth = obstacles.crownDepth(close.position);
+          for (let i = 0; i < 10; i++) {
+            const pitch = (i < 2 ? (i + 1) * 4 : i % 4 < 2 ? 4 : 0) * Math.PI / 180;
+            const yaw = i < 2 ? 0 : (i < 6 ? 6 : 12) * (i % 2 ? -side : side) * Math.PI / 180;
+            const a = az + yaw, e = clampN(base + pitch + terrainLift(tg.x, tg.y, tg.z, d, a, base + pitch, height), 0.03, 1.5);
+            closeEye.set(tg.x + d * Math.cos(e) * Math.sin(a), tg.y + d * Math.sin(e), tg.z + d * Math.cos(e) * Math.cos(a));
+            closeEye.y = Math.max(closeEye.y, height(closeEye.x, closeEye.z) + 0.7);
+            if (pushOutOfTrunks(closeEye.x, closeEye.z, trunks, 0.6, PUSH) || obstacles.crownDepth(closeEye) > depth ||
+                trunkBlocks(closeEye.x, closeEye.y, closeEye.z, r.points[6], r.points[7], r.points[8], trunks,
+                  opts.trunkIndex?.(r.hostTree) ?? subjectHost, 0.1) || obstacles.segment(closeEye, tg, tg, 0).ground) continue;
+            projectView(closeEye, tg, close, close.fov);
+            scoreSubject(view, r, rows, true, scratch, sample, true);
+            const pass = sample.seen >= 14 && sample.headSeen >= 3;
+            if (pass || sample.seen >= seen + 2 && sample.seen > best && sample.headSeen >= heads) {
+              wantYaw = yaw; wantPitch = pitch; best = sample.seen;
+              if (pass) break;
+            }
+          }
+        } else clearTime += 0.1;
+        if (reduceMotion.matches && (wantPitch || wantYaw)) closeTick = Infinity;
+      } else clearTime = 0.3;
+    }
+    if (!enabled || clearTime >= 0.3) { wantPitch = wantYaw = 0; if (!enabled) closeTick = 0; }
+    const ease = 1 - Math.exp(-dt / (wantPitch || wantYaw ? 0.18 : 0.35));
+    pitchBias += (wantPitch - pitchBias) * ease; yawBias += (wantYaw - yawBias) * ease;
+    placeClose(az + yawBias, clampN(base + lift + pitchBias, 0.03, 1.5), d);
+  }
+
   function updateClose(dt: number, elapsed: number, selectedId: number | null, simRate: number) {
     if (followId !== null && getPosition(followId, pos)) {
       subject.copy(pos);
@@ -858,7 +1076,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     controls.update(dt);
     const tg = controls.target;
     off.subVectors(close.position, tg);
-    const dNow = Math.max(off.length(), 1e-3), eNow = Math.asin(clampN(off.y / dNow, -1, 1)), az = Math.atan2(off.x, off.z);
+    const dNow = Math.max(off.length(), 1e-3), eNow = Math.asin(clampN(off.y / dNow, -1, 1)), az = Math.atan2(off.x, off.z) - yawBias;
     if (!Number.isFinite(eSet) || Math.abs(dNow - lastD) > 0.02 * Math.max(1, lastD)) {
       // Moved from outside the rig (a script set position/target): adopt it as the new orbit.
       orbit[0] = Math.log(dNow); orbit[1] = 0; orbitTarget = dNow; orbitMin = Math.min(ORBIT_MIN, dNow);
@@ -872,6 +1090,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       lift += (want - lift) * (1 - Math.exp(-dt / (want > lift ? 0.25 : 0.8)));
     } else lift = 0;
     placeClose(az, clampN(base + lift, 0.03, 1.5), d);
+    correctClose(dt, az, base, d);
     avoidTrunks(dt);
     const floor = height(close.position.x, close.position.z) + 0.7;
     if (close.position.y < floor) close.position.y = floor;
@@ -935,6 +1154,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
 
   function setView(next: ViewMode, selectedId: number | null) {
     if (next === mode) return;
+    resetClose(); subjectHost = -1;
     const current = blending ? blendCam : modeCam;
     const prevFocus = pos.copy(focusOf(current));
     const az = azimuthOf(current, prevFocus);
@@ -943,7 +1163,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     mode = next;
     if (mode === 'close') {
       modeCam = close; controls.object = close;
-      const id = selectedId ?? world.chimps.find(c => c.alive)?.id ?? -1;
+      const id = selectedId ?? findChimp()?.id ?? -1;
       orbitTarget = CLOSE_DEFAULT; orbit[0] = Math.log(CLOSE_DEFAULT); orbit[1] = 0;
       userOffset = 0; lift = 0; exact = false; orbitMin = ORBIT_MIN;
       controls.target.copy(prevFocus);
@@ -958,7 +1178,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       rts.updateProjectionMatrix();
     } else {
       modeCam = cine;
-      shot = null;
+      shot = null; attempt = -1; retry = 0; resetRecovery(); lastPrimary = lastPartner = -1;
+      cine.position.copy(current.position); cine.quaternion.copy(current.quaternion); cineLook.copy(prevFocus);
       followEvent({ type: 'view', mode: 'cinematic' });
     }
     configureControls();
@@ -967,7 +1188,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
 
   // Drag bookkeeping for the follow (updateRts decides whether a drag was a pan).
   const onStart = () => { dragging = true; };
-  const onEnd = () => { dragging = false; panGrace = 0.4; };
+  const onEnd = () => { dragging = false; closeGrace = 0.4; panGrace = 0.4; };
   controls.addEventListener('start', onStart);
   controls.addEventListener('end', onEnd);
 
@@ -989,7 +1210,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     subjectIds,
     get subjectCount() { return subjectCount; },
     get subjectHost() { return subjectHost; },
-    set subjectHost(v) { subjectHost = v; },
+    set subjectHost(v) { subjectHost = v; hostId = subjectCount ? subjectIds[0] : -1; },
     get cutDip() { return cutDip; },
     get focusDistance() { const cam = blending ? blendCam : modeCam; return hasSubject && mode !== 'rts' ? cam.position.distanceTo(subject) : 0; },
     get lens() { return lens; },
@@ -997,7 +1218,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     log,
     controls,
     get followId() { return followId; },
-    set followId(v) { if (v !== followId) followReady = false; followId = v; gliding = false; glideReady = false; configureControls(); },
+    set followId(v) { if (v !== followId) { followReady = false; resetClose(); subjectHost = -1; } followId = v; gliding = false; glideReady = false; configureControls(); },
     get followGliding() { return gliding; },
     get shotSubject() { return mode === 'cinematic' && shot ? shotView : null; },
     setView, focusChimp, follow, panTo, reset,
@@ -1015,6 +1236,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       applyInsets();
     },
     update(dt, elapsed, selectedId, simRate = 60) {
+      prepared = false; snapshot = opts.keptProxies?.();
+      if (snapshot?.serial === skipSerial) snapshot = undefined;
+      if (dt > 0.25 || shot && elapsed < shot.start) { resetClose(); resetRecovery(); attempt = -1; retry = 0; forced = true; }
       hasSubject = false;
       subjectCount = 0;
       cutDip = Math.max(0, cutDip - dt / 0.35);
@@ -1034,7 +1258,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     shadowExtent() { return blending ? THREE.MathUtils.lerp(from.ext, modeExtent(modeCam), blendU) : modeExtent(modeCam); },
     setOrbit(d, elevation, azimuth, snap = false) {
       if (mode !== 'close') return;
-      exact = false; orbitMin = Math.min(ORBIT_MIN, d);
+      resetClose(); exact = false; orbitMin = Math.min(ORBIT_MIN, d);
       orbitTarget = clampN(d, orbitMin, ORBIT_MAX);
       if (snap) { orbit[0] = Math.log(orbitTarget); orbit[1] = 0; }
       const dd = Math.exp(orbit[0]);
@@ -1049,7 +1273,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     place(cx, cy, cz, lx, ly, lz) {
       if (mode !== 'close') return;
       followId = null; gliding = false; configureControls();
-      controls.target.set(lx, ly, lz);
+      resetClose(); controls.target.set(lx, ly, lz);
       close.position.set(cx, cy, cz);
       const d = Math.max(0.05, close.position.distanceTo(controls.target));
       orbit[0] = Math.log(d); orbit[1] = 0; orbitTarget = d; orbitMin = Math.min(ORBIT_MIN, d);
@@ -1063,6 +1287,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     setObstacles(nextLobes, nextTrunks, ox, oz) {
       obstacles = createObstacles(nextLobes, height, ox, oz);
       trunks = nextTrunks;
+      skipSerial = opts.keptProxies?.()?.serial ?? -1;
+      subjectHost = hostId = -1; attempt = -1; retry = 0;
+      resetClose(); resetRecovery();
     },
     dispose() {
       controls.removeEventListener('start', onStart);

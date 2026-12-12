@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import type { BodyPercept, Chimp } from '../src/types';
+import type { BodyPercept, CallKind, Chimp } from '../src/types';
 import {
   FILL_NEUTRAL, GESTATION_DAYS, GUT_FLANK, LID_FROM, LID_FULL, LID_MAX, MOOD_AGGRESSIVE, POST_CONFLICT_H, PREGNANT, STRESS_COAT, STRESS_FROM, TONIC_COAT,
   RIDER_COAT, arousalOf, bellyOf, bellyUnder, bodyChannels, coatUnder, coatValue, createChannels, flankOf, gutOf, lidOf, scratchOf, yawnOf,
 } from '../src/render/creatures/bodystate';
 import { BODY_STATE, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
-import { PARAM_TEXEL, ROW_TEXELS } from '../src/render/creatures/rig';
+import { PARAM_TEXEL, ROW_TEXELS, PI, POSE_SIZE, createPose, blendPose, copyPose } from '../src/render/creatures/rig';
 import { bodyStateOf, createWorld, tickWorld } from '../src/simulation';
 import { worldHash } from './fixtures/golden';
+import { buildChimpGeometry } from '../src/render/creatures/body';
+import { selectLod, advanceLod, shellBuffer, packShells, writeCover, clearCover } from '../src/render/creatures';
+import { createInertia } from '../src/render/creatures/secondary';
+import { Pw, vocalOverlay } from '../src/render/creatures/poses';
 
 // Stage W8 (docs/staging/w8b-state-on-body.md): the state that drives decisions, read as channels the body can show
 // (src/render/creatures/bodystate.ts). Every mapping is a stylization: the tests pin that each is monotonic and
@@ -136,16 +140,17 @@ test('the reader: null on the default parameters, the Track E record when its me
   assert.equal(JSON.stringify(w), json, 'and writes nothing to the World');
 });
 
+const patched = (mat: THREE.Material, lib: { vertexShader: string; fragmentShader: string }) => {
+  const shader = { uniforms: {}, vertexShader: lib.vertexShader, fragmentShader: lib.fragmentShader };
+  (mat.onBeforeCompile as unknown as (s: typeof shader, r: null) => void)(shader, null);
+  return shader;
+};
+
 test('the shader: the coat, belly, flanks and breath are in the vertex code every pass shares, and no texel was added', () => {
   assert.equal(ROW_TEXELS, 132, 'the row is as long as it was');
   assert.ok(PARAM_TEXEL + 6 < ROW_TEXELS, 'the new parameter texel lies inside it');
   assert.ok(BODY_STATE.COAT_RAISE >= 0.03 && BODY_STATE.COAT_RAISE <= 0.08, 'several centimetres (it was 0.006 to 0.024)');
   const mats = createChimpMaterials(1);
-  const patched = (mat: THREE.Material, lib: { vertexShader: string; fragmentShader: string }) => {
-    const shader = { uniforms: {}, vertexShader: lib.vertexShader, fragmentShader: lib.fragmentShader };
-    (mat.onBeforeCompile as unknown as (s: typeof shader, r: null) => void)(shader, null);
-    return shader;
-  };
   const xray = createSilhouetteMaterial(mats.texture, false, { uOpacity: { value: 1 }, uViewport: { value: new THREE.Vector2() }, uBias: { value: 0 }, uLine: { value: new THREE.Color() }, uFillK: { value: 1 } });
   const terms = [`texelFetch(uBones, ivec2(${PARAM_TEXEL + 6}, cSlot), 0)`, 'float cCoatM = cFurM * max(', `* ${BODY_STATE.COAT_RAISE.toFixed(5)};`, 'float cBody = cBellyM * (', 'normal * (cCoat + cBody + '];
   for (const [name, vs] of [['body', patched(mats.material, THREE.ShaderLib.standard).vertexShader], ['shell', patched(mats.shell, THREE.ShaderLib.standard).vertexShader],
@@ -154,4 +159,177 @@ test('the shader: the coat, belly, flanks and breath are in the vertex code ever
   // The coat takes nothing on bare skin (the fur mask) and the lid is read from the free float of P5.
   const fs = patched(mats.material, THREE.ShaderLib.standard).fragmentShader;
   for (const marker of ['float cLid = vP5.z > 0.004', 'float cUp = clamp(vCoat, 0.0, 1.0), cSleek = clamp(-vCoat, 0.0, 1.0);']) assert.ok(fs.includes(marker), `fragment patch missing: ${marker}`);
+});
+
+test('furred crown tangents stay continuous across the forehead on mid, fine and hero meshes', () => {
+  const up = new THREE.Vector3(0, 1, 0);
+  function tangent(n: THREE.Vector3, y: number) {
+    const cap = new THREE.Vector3(0, 0, -1).addScaledVector(n.clone().add(up), n.z / (1 + n.y));
+    const w = THREE.MathUtils.smoothstep(y, 1.105, 1.17);
+    const down = n.clone().multiplyScalar(n.y).sub(up).normalize();
+    if (n.y <= -0.5 || y <= 1.105) return down;
+    if (w === 1 || !down.lengthSq()) return cap;
+    return down.applyAxisAngle(n, w * Math.atan2(down.clone().cross(cap).dot(n), down.dot(cap)));
+  }
+  for (const tilt of [-0.01, 0, 0.01]) {
+    const n = new THREE.Vector3(tilt, 1, -tilt).normalize(), t = tangent(n, 1.2);
+    assert.ok(Math.abs(t.dot(n)) < 1e-5 && Math.abs(t.length() - 1) < 1e-5 && t.z < -0.99);
+  }
+  for (const h of [0.019, 0.0125, 0.009]) {
+    const { geometry } = buildChimpGeometry(h, h === 0.019);
+    const { position, normal, aRegA } = geometry.attributes;
+    let max = 0, samples = 0;
+    for (let i = 0; i < position.count; i++) {
+      const y = position.getY(i);
+      if (aRegA.getX(i) >= 0.5 || y < 1.105 || Math.abs(position.getX(i)) > h) continue;
+      const n = new THREE.Vector3(1e-7, normal.getY(i), normal.getZ(i)).normalize();
+      const right = tangent(n, y);
+      n.x *= -1;
+      max = Math.max(max, THREE.MathUtils.radToDeg(right.angleTo(tangent(n, y))));
+      samples++;
+    }
+    const index = geometry.getIndex()!;
+    let crossings = 0;
+    for (let i = 0; i < index.count; i++) {
+      const a = index.getX(i), b = index.getX(i % 3 === 2 ? i - 2 : i + 1);
+      const x = position.getX(a), dx = position.getX(b) - x;
+      if (dx <= 0 || x > 0 || x + dx < 0) continue;
+      const u = -x / dx;
+      if (THREE.MathUtils.lerp(aRegA.getX(a), aRegA.getX(b), u) >= 0.5) continue;
+      const n0 = new THREE.Vector3().fromBufferAttribute(normal, a);
+      const n1 = new THREE.Vector3().fromBufferAttribute(normal, b);
+      const at = (t: number) => tangent(n0.clone().lerp(n1, t).normalize(),
+        THREE.MathUtils.lerp(position.getY(a), position.getY(b), t));
+      const jump = THREE.MathUtils.radToDeg(at(u - 1e-6).angleTo(at(u + 1e-6)));
+      max = Math.max(max, jump);
+      crossings++;
+    }
+    assert.ok(crossings > 0);
+    assert.ok(samples > 0 && max < 5, h + ': ' + samples + ' vertices, ' + max + ' degrees');
+    geometry.dispose();
+  }
+});
+
+test('body and shell filter raw warped coordinates before physical derivatives and ordered discard', () => {
+  const mats = createChimpMaterials(1);
+  for (const mat of [mats.material, mats.shell]) {
+    const shader = patched(mat, THREE.ShaderLib.standard);
+    const fs = shader.fragmentShader;
+    assert.match(shader.vertexShader, /float w = smoothstep\(1.105, 1.17, y\);/);
+    for (const marker of ['max(w.x, max(w.y, w.z))', '3.0 * rawClump', '2.0 * rawClump', '1.0 - smoothstep(0.25, 1.0, fwidth(wph))', 'exposed * (1.0 - cover)', '0.24 * cover', '0.85 * crown']) assert.ok(fs.includes(marker));
+    assert.ok(fs.indexOf('discard;') > fs.indexOf('#include <lights_physical_fragment>'));
+    for (const [, lo, hi] of fs.matchAll(/smoothstep\(\s*([\d.]+),\s*([\d.]+),/g)) assert.ok(+lo < +hi);
+    const matrix = fs.match(/int\[16\]\(([^)]+)\)/);
+    assert.ok(matrix);
+    const ranks = matrix[1].split(',').map(Number);
+    for (let i = 0; i <= 16; i++) {
+      const k = i / 16;
+      assert.equal(ranks.filter(r => (r + 0.5) / 16 < k).length, i);
+      assert.equal(ranks.filter(r => (r + 0.5) / 16 >= k).length, 16 - i);
+    }
+  }
+});
+
+function shellState(lod: number, px: number, lodFrom = lod): Parameters<typeof packShells>[0] {
+  return { lod, lodFrom, lodT: 1, hadTips: false, drainTips: false, px, slot: 0, fade: 0, visible: true, carry: 0 };
+}
+
+test('D8 preserves RTS thresholds at every size, including worker fallback and hysteresis', () => {
+  const fine = shellBuffer(), mid = shellBuffer();
+  for (const ready of [4, 6, 5, 14, 15]) for (const previous of [2, 1, 0, 3]) {
+    for (const px of [...Array.from({ length: 501 }, (_, i) => i), 55.01, 160.01, 249.99, 250.01, 285.01, 420.01]) {
+      const lod = selectLod(px, previous, ready);
+      const expected = (ready & 1) && (px > 160 || ((previous === 0 || previous === 3) && px >= 135))
+        ? ((ready & 8) && (px > 420 || (previous === 3 && px >= 380)) ? 3 : 0)
+        : (ready & 2) && (px > 55 || previous !== 2 && px >= 45) ? 1 : 2;
+      assert.equal(lod, expected);
+      const a = shellState(lod, px, previous);
+      fine.count = mid.count = 0;
+      packShells(a, fine, mid, 0, 'high', false);
+      const rts = fine.count + mid.count;
+      fine.count = mid.count = 0;
+      packShells(a, fine, mid, 0, 'high', true);
+      assert.ok(fine.count + mid.count >= rts);
+      assert.equal(mid.count, lod === 1 && px > 250 ? 3 : 0);
+      assert.equal(fine.count, lod === 0 || lod === 3 ? 3 : 0);
+    }
+  }
+});
+
+test('high close shell coverage follows every RTS Bayer step at both fine LOD switches', () => {
+  function sweep(start: number, close: boolean) {
+    const a = shellState(start, start === 0 ? 140 : 150);
+    const fine = shellBuffer(), mid = shellBuffer();
+    return Array.from({ length: 22 }, (_, frame) => {
+      if (frame === 2) a.px = start === 0 ? 130 : 170;
+      const k = advanceLod(a, selectLod(a.px, a.lod, 15), 1 / 60, true);
+      fine.count = mid.count = 0;
+      packShells(a, fine, mid, k, 'high', close);
+      let cells = 0;
+      for (const buffer of [fine, mid]) for (let i = 0; i < buffer.count; i++) {
+        const fade = buffer.fades[i];
+        for (let rank = 0; rank < 16; rank++) {
+          const threshold = (rank + 0.5) / 16;
+          if (fade > 0 ? threshold < fade : threshold >= -fade) cells++;
+        }
+      }
+      return cells / 16;
+    });
+  }
+  for (const start of [0, 1]) {
+    const close = sweep(start, true);
+    assert.deepEqual(close, sweep(start, false));
+    assert.deepEqual([close[0], close.at(-1)], start === 0 ? [3, 0] : [0, 3]);
+    const steps = close.slice(1).map((v, i) => Math.abs(v - close[i]));
+    assert.equal(steps.filter(step => step === 3 / 16).length, 14);
+    assert.equal(Math.max(...steps), 6 / 16);
+  }
+});
+
+test('two full shell buffers retain complementary signs on reversal and drain on retreat', () => {
+  const fine = shellBuffer(), mid = shellBuffer();
+  const a = shellState(1, 260, 2);
+  packShells(a, fine, mid, 0, 'high', true);
+  assert.equal(mid.count, 3);
+  mid.count = 0;
+  a.px = 172;
+  const k = advanceLod(a, 0, 0.125, true);
+  for (let i = 0; i < 160; i++) { a.slot = i; packShells(a, fine, mid, k, 'high', true); }
+  assert.notEqual(fine.slots.buffer, mid.slots.buffer);
+  for (const b of [fine, mid]) { assert.equal(b.count, 480); assert.equal(b.slots[479], 159); }
+  assert.equal(fine.fades[479], -0.5); assert.equal(mid.fades[479], 0.5);
+  assert.equal(advanceLod(a, 1, 0, true), 0.5);
+  fine.count = mid.count = 0;
+  a.px = 260; packShells(a, fine, mid, advanceLod(a, 1, 1, true), 'high', true);
+  a.px = 40; packShells(a, fine, mid, advanceLod(a, 2, 0.125, true), 'high', true);
+  assert.equal(mid.fades[3], 0.5);
+  fine.count = mid.count = 0;
+  advanceLod(a, 0, 1, true);
+  packShells(a, fine, mid, advanceLod(a, 3, 0.125, true), 'high', true);
+  assert.equal(fine.count, 3); assert.equal(fine.fades[2], 0);
+  fine.count = 0;
+  packShells(a, fine, mid, 0, 'low', true);
+  for (const override of [{ carry: 1 }, { visible: false }, { fade: 0.01 }] as const) packShells({ ...a, ...override }, fine, mid, 0, 'high', true);
+  assert.equal(fine.count + mid.count, 0);
+});
+
+test('play cover survives copy and blend, releases on vocal overrides and reuses P5.w', () => {
+  assert.equal(POSE_SIZE, 130); assert.equal(PI.upperTeethCover, 129);
+  const p = createPose(), q = createPose(), out = createPose(), w = new Pw().bind(p);
+  w.face(0.5, 0, 0, 1); copyPose(q, p); w.reset(); blendPose(out, p, q, 0.5);
+  const data = new Float32Array(528).fill(-1);
+  writeCover(data, 0, out);
+  assert.deepEqual([...data.slice(518, 521)], [-1, 0.5, -1]);
+  const inert = createInertia(POSE_SIZE); inert.coef.fill(1);
+  clearCover({ out, inert, outVel: new Float32Array(130), prevOut: new Float32Array(130) });
+  writeCover(data, 0, out);
+  assert.equal(data[519], 0); assert.equal(inert.coef.at(-1), 0);
+  const voices: (CallKind | null)[] = ['laugh', 'scream', 'alarm-hoo', null];
+  for (const voice of voices) {
+    w.face(0.5, 0, 0, 1);
+    vocalOverlay(w, voice, Math.PI / 14, voice === 'laugh' ? 'playful' : 'fearful');
+    assert.equal(w.get('upperTeethCover'), 0);
+    if (voice === 'alarm-hoo') assert.ok(w.get('grin') === 0 && w.get('funnel') > 0.89);
+    else assert.ok(w.get('grin') > 0.41);
+  }
 });

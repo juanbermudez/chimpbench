@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Chimp } from '../src/types';
-import { B, LIMB, PI, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
-import { CLIPS, GROOMEE, GROOM_LAP, Pw, groomeePosture, type PoseCtx } from '../src/render/creatures/poses';
+import { B, LIMB, PI, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK, quat } from '../src/render/creatures/rig';
+import { CLIPS, GROOMEE, GROOM_LAP, Pw, groomeePosture, type PoseCtx, socialPose, vocalOverlay } from '../src/render/creatures/poses';
+import { createCues, stepRoll } from '../src/render/creatures/social';
 
 // Stage W5 (docs/staging/w5-grooming.md): the grooming choreography is a stylization, so these tests hold its
 // mechanics, not field numbers: the hands travel, picks to the mouth stay off, a held infant is groomed in the lap
@@ -138,3 +139,63 @@ test('on its side: no knee goes through the ground, so the body is not lifted on
   }
 });
 
+
+test('play faces keep upper teeth covered until laugh or roll apex and release for real calls', () => {
+  const c = ctx();
+  for (const clip of ['play', 'tickle', 'wrestle']) {
+    const v = run(clip, c);
+    assert.equal(v[PI.upperTeethCover], 1);
+    assert.equal(v[PI.grin], 0);
+    assert.ok(v[PI.mouth] > 0.4);
+    vocalOverlay(w, 'laugh', Math.PI / 14, 'playful');
+    assert.equal(v[PI.upperTeethCover], 0);
+    assert.ok(v[PI.grin] > 0.41);
+    run(clip, c);
+    vocalOverlay(w, 'scream', 0, 'fearful');
+    assert.equal(v[PI.upperTeethCover], 0);
+    assert.equal(v[PI.grin], 1);
+    vocalOverlay(w, 'alarm-hoo', 0, 'fearful');
+    assert.ok(v[PI.funnel] > 0.89);
+    assert.equal(v[PI.grin], 0);
+  }
+});
+
+test('two grapple exchanges cross the same side pose with hands free, then reset on separation', () => {
+  const cues = createCues(), r = cues.roll;
+  const c = ctx({ cues, hasTarget: true, tz: 0.4, tsize: 1.25 });
+  let top = -1, swaps = 0, y = 0;
+  for (let i = 1; i <= 900; i++) {
+    stepRoll(r, 4, 9, 61, i, 0.01, false);
+    c.pairT = r.time;
+    c.role = Number(r.top !== 4);
+    const v = run('wrestle', c);
+    if (top >= 0 && top !== r.top) {
+      swaps++;
+      assert.equal(r.grip, 0);
+      assert.ok(Math.abs(y - v[PI.root + 1]) < 0.01);
+      assert.ok(v[PI.upperTeethCover] < 0.01 && v[PI.grin] > 0.41);
+    }
+    y = v[PI.root + 1];
+    top = r.top;
+  }
+  assert.ok(swaps >= 2);
+  stepRoll(r, 4, 9, 61, 902, 0.01, false);
+  assert.equal(r.time, 0);
+  assert.equal(r.brace, 0);
+});
+
+test('a chase glance turns the posed head without disturbing stride', () => {
+  const cues = createCues(), c = ctx({ cues, speedU: 2, phase: 0.3 });
+  cues.fleeing = true;
+  cues.chase.weight = 1;
+  const v = run('gallop', c), stride = v.slice(PI.ik, PI.ik + 20);
+  socialPose(w, c, 'gallop', true, 0);
+  assert.deepEqual(v.slice(PI.ik, PI.ik + 20), stride);
+  assert.ok(v[PI.grin] >= 0.5 && v[PI.brow] >= 0.8);
+  const fk = createFK(), front = new Float32Array(3);
+  v[PI.look] = 1;
+  solveFK(pose, createMorph(), fk, new Float32Array([4, 0.8, -0.7]));
+  quat.rot(front, 0, fk.q, B.head * 4, 0, 0, 1);
+  const yaw = Math.atan2(front[0], front[2]);
+  assert.ok(yaw > 1.15, String(yaw));
+});

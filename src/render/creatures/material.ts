@@ -144,6 +144,13 @@ uniform float uOpacity; uniform vec3 uLine; uniform float uFillK; varying vec3 v
   return m;
 }
 
+const tangentBasis = `
+vec3 cPerp(vec3 n) {
+  vec3 a = abs(n);
+  vec3 basis = a.x <= min(a.y,a.z) ? vec3(1,0,0) : (a.y < a.z ? vec3(0,1,0) : vec3(0,0,1));
+  return normalize(cross(n, basis));
+}`;
+
 export function createChimpMaterials(capacity: number): ChimpMaterials {
   const data = new Float32Array(ROW_TEXELS * capacity * 4);
   const texture = new THREE.DataTexture(data, ROW_TEXELS, capacity, THREE.RGBAFormat, THREE.FloatType);
@@ -155,9 +162,11 @@ export function createChimpMaterials(capacity: number): ChimpMaterials {
   const uniforms = { uWet: { value: 0 }, uTime: { value: 0 }, uFill: { value: new THREE.Color(0, 0, 0) }, uRim: { value: new THREE.Color(0, 0, 0) }, uExposure: { value: 1 } };
   const material = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0 });
   material.defines = { MGOGO_CREATURE: '' };
+  const multisample = { value: true };
   const patch = (shader: THREE.WebGLProgramParametersWithUniforms) => {
     shader.uniforms.uBones = { value: texture };
     shader.uniforms.uWet = uniforms.uWet;
+    shader.uniforms.uMultisample = multisample;
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uFill = uniforms.uFill;
     shader.uniforms.uRim = uniforms.uRim;
@@ -169,6 +178,18 @@ varying vec4 vRegA; varying vec4 vRegB; varying vec4 vRegC; varying vec3 vBind;
 varying vec4 vP0; varying vec4 vP1; varying vec4 vP2; varying vec4 vP3; varying vec4 vP4; varying vec4 vP5; varying vec3 vHairT;
 varying float vCoat;
 attribute float aLodFade; varying float vLodFade;
+${tangentBasis}
+vec3 cRestT(vec3 n, float y) {
+  vec3 down = n * n.y - vec3(0,1,0);
+  float len = length(down);
+  vec3 t = len > 1e-5 ? down / len : cPerp(n);
+  if (n.y <= -0.5 || y <= 1.105) return t;
+  vec3 cap = vec3(0,0,-1) + n.z * (n + vec3(0,1,0)) / (1.0 + n.y);
+  float w = smoothstep(1.105, 1.17, y);
+  if (len <= 1e-5 || w >= 1.0) return cap;
+  float angle = w * atan(dot(cross(t,cap),n), dot(t,cap));
+  return t * cos(angle) + cross(n,t) * sin(angle);
+}
 #ifdef MGOGO_SHELL
 attribute float aShell;
 uniform float uWet;
@@ -183,8 +204,7 @@ varying float vShellK;
   vP4 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 4}, cSlot), 0);
   vP5 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 5}, cSlot), 0);
   vCoat = cP2.x * cCoatM; // W8: how far the coat stands (or lies sleek) here, for its shading
-  // Hair lies down the bind pose (limbs hang, torso upright): the strand tangent is bind −Y, skinned.
-  vHairT = normalize(mat3(viewMatrix) * (mat3(cSkin) * vec3(0.0, -1.0, 0.0)));`)
+  vHairT = mat3(viewMatrix) * mat3(cSkin) * cRestT(normalize(normal), position.y);`)
       .replace('#include <begin_vertex>', `vec3 transformed = (cSkin * vec4(cPos, 1.0)).xyz;
   #ifdef MGOGO_SHELL
     // Halo shell: the skinned surface pushed out along its normal, shorter when wet or on bare skin.
@@ -203,7 +223,19 @@ float cNoise(vec3 x) {
   return mix(mix(mix(cHash(i), cHash(i + vec3(1,0,0)), f.x), mix(cHash(i + vec3(0,1,0)), cHash(i + vec3(1,1,0)), f.x), f.y),
              mix(mix(cHash(i + vec3(0,0,1)), cHash(i + vec3(1,0,1)), f.x), mix(cHash(i + vec3(0,1,1)), cHash(i + vec3(1,1,1)), f.x), f.y), f.z);
 }
-float cBayer(vec2 p) { vec2 q = mod(floor(p), 4.0); float b = mod(q.x * 2.0 + q.y * 7.0 + q.x * q.y * 3.0, 16.0); return (b + 0.5) / 16.0; }
+${tangentBasis}
+float cResolved(vec3 p, float lo, float hi) {
+  vec3 w = fwidth(p);
+  return 1.0 - smoothstep(lo, hi, max(w.x, max(w.y, w.z)));
+}
+float cFiltered(vec3 p) { return 0.5 + (cNoise(p) - 0.5) * cResolved(p, 0.2, 0.5); }
+float cBayer(vec2 p) {
+  const int ranks[16] = int[16](0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5);
+  ivec2 q = ivec2(mod(floor(p), 4.0));
+  return (float(ranks[q.y * 4 + q.x]) + 0.5) / 16.0;
+}
+uniform bool uMultisample;
+vec3 gHairN, gHairT;
 varying vec3 vHairT; varying float vLodFade; varying float vCoat;
 #ifdef MGOGO_SHELL
 varying float vShellK;
@@ -217,12 +249,9 @@ float gHairK = 0.0; float gHairShift = 0.0; vec3 gHairTint = vec3(0.0); vec3 gHa
 void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryPosition, const in vec3 geometryNormal, const in vec3 geometryViewDir, const in vec3 geometryClearcoatNormal, const in PhysicalMaterial material, inout ReflectedLight reflectedLight ) {
   RE_Direct_Physical( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
   if ( gHairK < 0.01 ) return;
-  vec3 T = vHairT - geometryNormal * dot( vHairT, geometryNormal );
-  float tl = length( T );
-  T = tl > 1e-4 ? T / tl : vec3( 0.0, 1.0, 0.0 );
   vec3 H = normalize( directLight.direction + geometryViewDir );
-  vec3 T1 = normalize( T + geometryNormal * ( 0.12 + gHairShift ) );
-  vec3 T2 = normalize( T + geometryNormal * ( -0.18 + gHairShift ) );
+  vec3 T1 = normalize( gHairT + gHairN * ( 0.12 + gHairShift ) );
+  vec3 T2 = normalize( gHairT + gHairN * ( -0.18 + gHairShift ) );
   float d1 = dot( T1, H ), d2 = dot( T2, H );
   // Lobe widths and weights are a look, not a measurement (stylization). W3: both lobes are wider than they were
   // (exponents halved, about 1.4 times the width) and weigh about 0.7 of what they did, so the highlight carries
@@ -230,24 +259,23 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // chrome.
   float e1 = mix( 40.0, 80.0, gHairWet ), e2 = mix( 12.0, 24.0, gHairWet );
   float s1 = pow( sqrt( max( 0.0, 1.0 - d1 * d1 ) ), e1 ), s2 = pow( sqrt( max( 0.0, 1.0 - d2 * d2 ) ), e2 );
-  float wrap = smoothstep( -0.15, 0.5, dot( geometryNormal, directLight.direction ) );
+  float wrap = smoothstep( -0.15, 0.5, dot( gHairN, directLight.direction ) );
   // Weights ≈ hair Fresnel reflectance (a few percent), so black fur shows a sheen, not paint.
   gHairSpec += directLight.color * wrap * ( s1 * mix( 0.008, 0.02, gHairWet ) + s2 * gHairTint * 0.006 );
 }
 #define RE_Direct RE_Direct_Hair`)
       .replace('#include <color_fragment>', `
-  if (vP3.w > 0.001 && cBayer(gl_FragCoord.xy) < vP3.w) discard;
-  // LOD cross-fade (G5 D7): outgoing mesh (> 0) keeps dither < k, incoming (< 0) keeps dither ≥ k; complementary.
-  if (vLodFade != 0.0 && (vLodFade > 0.0 ? cBayer(gl_FragCoord.xy) >= vLodFade : cBayer(gl_FragCoord.xy) < -vLodFade)) discard;
-  // Hair strands run down the bind pose (limbs hang, torso upright): strands are long along Y and thin across,
-  // grouped into clumps; the across-strand frequency fades before it aliases (no crosshatch "knit").
-  float cWet0 = uWet * (1.0 - clamp(vRegA.x + vP2.w * vRegB.z, 0.0, 1.0));
-  float cClump = cNoise(vBind * vec3(60.0, 9.0, 60.0));
-  float cStrand = cNoise(vBind * vec3(300.0, 22.0, 300.0) + vec3(cClump * 3.0, 0.0, 0.0));
   float cSkinM = clamp(vRegA.x + vP2.w * vRegB.z, 0.0, 1.0);
   float cFur = 1.0 - cSkinM;
-  float cStrandK = 1.0 - smoothstep(0.18, 0.5, fwidth(vBind.x * 300.0));
-  float cStrandV = mix(0.5, cStrand, cStrandK);
+  float cWet0 = uWet * cFur;
+  float crown = smoothstep(1.105, 1.17, vBind.y) * cFur;
+  vec3 clumpP = vBind * vec3(60.0, 9.0, 60.0);
+  float rawClump = cNoise(clumpP), clumpK = cResolved(clumpP, 0.18, 0.5);
+  float cClump = mix(0.5, rawClump, clumpK);
+  vec3 strandP = vBind * vec3(300.0, 22.0, 300.0) + vec3(3.0 * rawClump, 0.0, 0.0);
+  float rawStrand = cNoise(strandP), cStrandK = cResolved(strandP, 0.18, 0.5);
+  float cStrand = mix(0.5, rawStrand, cStrandK);
+  float cStrandV = cStrand;
   // Wet hair clumps into dark wicks with lighter partings.
   cStrandV = mix(cStrandV, smoothstep(0.35, 0.65, cClump), cWet0 * 0.6);
   vec3 cFurCol = vP0.rgb * (0.7 + 0.5 * cStrandV) * (0.82 + 0.36 * cClump);
@@ -257,7 +285,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   cFurCol = mix(cFurCol, cBelly, cVent * 0.85);
   // Graying: soft grizzled patches (low-frequency only), strongest on the lower back, thighs and chin —
   // grizzled means mixed dark and pale hairs, so the patch colour is a muted brown-grey average.
-  float cPatch = cNoise(vBind * 5.0) * 0.6 + cNoise(vBind * 11.0) * 0.4;
+  float cPatch = cFiltered(vBind * 5.0) * 0.6 + cFiltered(vBind * 11.0) * 0.4;
   float cGray = vP0.a * clamp(vRegB.y * 0.7 + 0.25, 0.0, 1.0) * smoothstep(0.42, 0.72, cPatch + vRegB.y * 0.15) * (0.85 + 0.3 * cClump);
   cGray = clamp(cGray * (1.0 - cVent * 0.6), 0.0, 0.6);
   cFurCol = mix(cFurCol, vec3(0.15, 0.14, 0.125), cGray);
@@ -267,11 +295,13 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   float cTuft = max(-vP2.y, 0.0) * smoothstep(0.3, 0.75, vRegB.x * (0.55 + 0.9 * cStrandV) + 0.25 * (cClump - 0.5));
   cFurCol = mix(cFurCol, vec3(0.78, 0.76, 0.70) * (0.8 + 0.3 * cStrand), clamp(cTuft, 0.0, 1.0));
   cFurCol = mix(cFurCol, vec3(0.46, 0.44, 0.40) * (0.75 + 0.5 * cStrand), clamp(vP2.z * vRegC.z * (0.4 + 0.8 * cStrand), 0.0, 0.85));
-  float cMottle = cNoise(vBind * 90.0) * 0.6 + cNoise(vBind * 260.0) * 0.4;
+  vec2 pores = vec2(cNoise(vBind * 90.0), cNoise(vBind * 260.0)) - 0.5;
+  vec2 poreK = vec2(0.6 * cResolved(vBind * 90.0, 0.2, 0.5), 0.4 * cResolved(vBind * 260.0, 0.2, 0.5));
+  float cMottle = 0.5 + dot(pores, poreK);
   float cMot = fract(vP1.a), cGrin = floor(vP1.a) / 15.0;
   vec3 cSkinCol = vP1.rgb * (0.86 + 0.28 * mix(0.5, cMottle, cMot));
   // Age freckling: dark spots on the face, faded out before they alias.
-  float cFreck = smoothstep(0.66, 0.8, cNoise(vBind * 320.0)) * cMot * (1.0 - smoothstep(0.3, 0.8, fwidth(vBind.x * 320.0)));
+  float cFreck = smoothstep(0.66, 0.8, cNoise(vBind * 320.0)) * cMot * cResolved(vBind * 320.0, 0.3, 0.8);
   cSkinCol *= 1.0 - 0.5 * cFreck;
   // Palms, soles, fingers and toes (bind y < 0.5): thicker, darker skin than the face in juveniles and adults.
   float cLimbSkin = 1.0 - smoothstep(0.45, 0.55, vBind.y);
@@ -282,7 +312,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   {
     // Nostrils: two dark slits on the flat nose.
     vec2 n = vec2(abs(vBind.x) - 0.0085, (vBind.y - 1.1285) * 1.6);
-    cCol *= 1.0 - 0.8 * smoothstep(0.0048, 0.0028, length(n)) * step(0.138, vBind.z) * cSkinM;
+    cCol *= 1.0 - 0.8 * (1.0 - smoothstep(0.0028, 0.0048, length(n))) * step(0.138, vBind.z) * cSkinM;
   }
   {
     // Fingers and toes are one slab in the mesh (2 cm digits cannot exist at 9 to 33 mm mesh spacing), so the gaps
@@ -293,12 +323,12 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec2 hu = vec2(hp.x * ${g(Math.cos(ARM_ABDUCT))} + hp.y * ${g(Math.sin(ARM_ABDUCT))} + ${g(SHOULDER[0])}, -hp.x * ${g(Math.sin(ARM_ABDUCT))} + hp.y * ${g(Math.cos(ARM_ABDUCT))} + ${g(SHOULDER[1])});
     float fx = hu.x - 0.244;
     float fg = min(abs(fx), min(abs(fx - 0.01475), abs(fx + 0.01475)));
-    float fingers = smoothstep(0.0024, 0.0007, fg) * smoothstep(0.366, 0.35, hu.y) * step(0.24, hu.y) * step(abs(fx), 0.03) * (1.0 - smoothstep(0.35, 0.9, fwidth(fx) / 0.0024));
+    float fingers = (1.0 - smoothstep(0.0007, 0.0024, fg)) * (1.0 - smoothstep(0.35, 0.366, hu.y)) * step(0.24, hu.y) * step(abs(fx), 0.03) * (1.0 - smoothstep(0.35, 0.9, fwidth(fx) / 0.0024));
     float tx = abs(vBind.x);
     float tg = min(abs(tx - 0.0885), min(abs(tx - 0.0995), abs(tx - 0.11)));
-    float toes = smoothstep(0.0022, 0.0006, tg) * smoothstep(0.106, 0.118, vBind.z);
+    float toes = (1.0 - smoothstep(0.0006, 0.0022, tg)) * smoothstep(0.106, 0.118, vBind.z);
     vec2 ha = vec2(tx - 0.0775, vBind.z - 0.086), hb = vec2(-0.0075, 0.036);
-    float hall = smoothstep(0.0024, 0.0007, length(ha - hb * clamp(dot(ha, hb) / dot(hb, hb), 0.0, 1.0)));
+    float hall = (1.0 - smoothstep(0.0007, 0.0024, length(ha - hb * clamp(dot(ha, hb) / dot(hb, hb), 0.0, 1.0))));
     float feet = max(toes, hall) * step(vBind.y, 0.07) * (1.0 - smoothstep(0.35, 0.9, fwidth(tx) / 0.0022));
     cCol *= 1.0 - 0.72 * max(fingers, feet) * smoothstep(0.3, 0.7, cSkinM);
     // Ear hollow (concha): painted on the outer face of the solid ear plate (body.ts EAR), darker toward its middle
@@ -332,16 +362,18 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec2 e = vec2(abs(vBind.x) - ${g(EYE.c[0])} - cGaze.x * sign(vBind.x), vBind.y - ${g(EYE.c[1])} - cGaze.y);
     float r = length(e) / (1.0 + vP5.y);
     float fwd = smoothstep(0.108, 0.121, vBind.z);
-    float ring = cNoise(vec3(atan(e.y, e.x) * 6.0, r * 900.0, 3.0));
+    float angle = r > 1e-6 ? atan(e.y, e.x) : 0.0;
+    float ring = mix(0.5, cFiltered(vec3(angle * 6.0, r * 900.0, 3.0)),
+      smoothstep(0.0, 0.001, r) * (1.0 - smoothstep(3.0, 3.14, abs(angle))));
     // Dark amber-brown iris with a darker limbal ring, near-black pupil, brown-pigmented sclera; the upper lid
     // shades the eye (no emissive: the "glow" was a saturated orange iris).
     // Iris albedo at 0.62 of its old value: it used to show through a gate of about one third, so at full strength
     // the old colour read as a bright yellow ring (W3). The factor is a look, not a measurement (stylization).
-    vec3 iris = mix(vec3(0.043, 0.022, 0.009), vec3(0.10, 0.053, 0.019), ring) * (0.8 + 0.35 * smoothstep(0.009, 0.004, r));
+    vec3 iris = mix(vec3(0.043, 0.022, 0.009), vec3(0.10, 0.053, 0.019), ring) * (0.8 + 0.35 * (1.0 - smoothstep(0.004, 0.009, r)));
     iris *= (1.0 - 0.45 * smoothstep(0.0065, 0.0096, r)) * (1.0 - 1.6 * vP5.y);
     vec3 sclera = vec3(0.028, 0.02, 0.016);
-    vec3 eyeCol = mix(sclera, iris, smoothstep(0.0098, 0.0082, r) * fwd);
-    eyeCol = mix(eyeCol, vec3(0.004), smoothstep(0.0042, 0.0034, r) * fwd);
+    vec3 eyeCol = mix(sclera, iris, (1.0 - smoothstep(0.0082, 0.0098, r)) * fwd);
+    eyeCol = mix(eyeCol, vec3(0.004), (1.0 - smoothstep(0.0034, 0.0042, r)) * fwd);
     eyeCol *= 1.0 - 0.55 * smoothstep(-0.002, 0.009, e.y + cGaze.y);
     cCol = mix(cCol, eyeCol, cEye);
   }
@@ -353,7 +385,11 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     float side = abs(vRegC.w * 2.0 - 1.0);                 // 1 at the lips, 0 mid-gap
     float gap = 0.78 + 0.22 * smoothstep(0.15, 0.55, abs(sin(vBind.x * 560.0)));
     vec3 teeth = vec3(0.5, 0.46, 0.36) * gap;
-    float teethM = clamp(cGrin * 1.3, 0.0, 1.0) * smoothstep(0.5, 0.78, side) * (1.0 - smoothstep(0.95, 1.0, side) * 0.5);
+    float upper = smoothstep(0.5, 0.65, vRegC.w);
+    float cover = clamp(vP5.w, 0.0, 1.0);
+    float band = smoothstep(0.5, 0.78, side) * (1.0 - 0.5 * smoothstep(0.95, 1.0, side));
+    float exposed = clamp(cGrin * 1.3, 0.0, 1.0);
+    float teethM = band * mix(max(exposed, 0.24 * cover), exposed * (1.0 - cover), upper);
     vec3 inside = mix(vec3(0.045, 0.012, 0.014), teeth, teethM);
     cCol = mix(cCol, inside, seam);
     cCol *= 1.0 - 0.35 * smoothstep(0.6, 1.0, vRegC.x) * (1.0 - seam); // closed-mouth line
@@ -365,35 +401,30 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   diffuseColor.rgb = cCol;
   // Hair highlight inputs: fur only (not the pale beard or bare skin), tinted by the pigment for the root lobe.
   // Clumps and strands break the highlight up (a smooth band reads as leather or latex, not hair).
-  float cFine = cNoise(vBind * vec3(640.0, 18.0, 640.0));
-  float cFineK = 1.0 - smoothstep(0.2, 0.5, fwidth(vBind.x * 640.0));
-  // W3: the three masks used to multiply to as much as 3.7 with the clumps swinging the highlight between 0.15 and
-  // 1.5, which broke it into white blotches. Now the clumps only shade it (0.55 to 1.1), the strands streak it and
-  // the product is held under 1.2: a soft band broken by strands. Its mean is about what it was, so the sheen on a
-  // distant back (where the strand terms have faded to 1) is unchanged. Amounts are a look (stylization).
-  float cHairMask = min(1.2, mix(0.55, 1.1, smoothstep(0.35, 0.7, cClump)) * mix(1.0, 0.45 + 1.0 * cStrand, cStrandK) * mix(1.0, 0.5 + 1.0 * cFine, cFineK));
+  vec3 fineP = vBind * vec3(640.0, 18.0, 640.0);
+  float cFine = cNoise(fineP), cFineK = cResolved(fineP, 0.2, 0.5);
+  float cHairMask = min(1.2, mix(0.55, 1.1, smoothstep(0.35, 0.7, cClump)) * mix(1.0, 0.45 + rawStrand, cStrandK) * mix(1.0, 0.5 + 1.0 * cFine, cFineK));
   // W8: hair on end scatters light instead of throwing a sheen, and shows darker between its locks; a sleeked coat
   // lies flat and shines a little more. Amounts are a look (stylization).
   float cUp = clamp(vCoat, 0.0, 1.0), cSleek = clamp(-vCoat, 0.0, 1.0);
-  if (cUp > 0.01) diffuseColor.rgb *= 1.0 - 0.35 * cUp * cFur * (1.0 - smoothstep(0.25, 0.75, 0.65 * cNoise(vBind * vec3(24.0, 10.0, 24.0)) + 0.35 * cNoise(vBind * vec3(50.0, 22.0, 50.0) + 7.3)));
+  float raised = 0.65 * cFiltered(vBind * vec3(24.0, 10.0, 24.0)) + 0.35 * cFiltered(vBind * vec3(50.0, 22.0, 50.0) + 7.3);
+  if (cUp > 0.01) diffuseColor.rgb *= 1.0 - 0.35 * cUp * cFur * (1.0 - smoothstep(0.25, 0.75, raised));
   gHairK = cFur * (1.0 - cVent * 0.7) * (1.0 - cGray * 0.5) * (1.0 - vP3.x * 0.6) * cHairMask * (1.0 - 0.8 * cUp) * (1.0 + 0.5 * cSleek);
-  gHairShift = (cStrandV - 0.5) * 0.3 + (cClump - 0.5) * 0.2;
+  float wickK = cWet * 0.6 * (1.0 - crown);
+  gHairShift = (mix(cStrand, smoothstep(0.35, 0.65, cClump), wickK) - 0.5) * 0.3 + (cClump - 0.5) * mix(0.2, 0.04, crown);
   gHairTint = normalize(vP0.rgb + 1e-4) * 0.9 + 0.1;
   gHairWet = cWet;
   #ifdef MGOGO_SHELL
   {
-    // Shell alpha: sparse strand tips, thinning with shell depth; bare skin and the eyes get none.
-    // Thin strand cells (long along the hair), sparser toward the outer shell: ~35% / 20% / 8% coverage.
-    float tip = cNoise(vBind * vec3(520.0, 34.0, 520.0) + vec3(0.0, cClump * 2.0, 0.0));
+    vec3 tipP = vBind * vec3(520.0, 34.0, 520.0) + vec3(0.0, 2.0 * rawClump, 0.0);
     float cut = 0.55 + 0.33 * vShellK;
-    float a = smoothstep(cut, cut + 0.12, mix(0.4, tip, cStrandK)) * cFur * (1.0 - cEye) * (1.0 - cVent);
-    diffuseColor.a = a;
+    float tip = smoothstep(cut, cut + 0.12, cNoise(tipP));
+    float width = max(fwidth(tip), 1e-4);
+    float mean = mix(0.35, 0.20, clamp(3.0 * vShellK - 1.0, 0.0, 1.0)) - 0.12 * max(3.0 * vShellK - 2.0, 0.0);
     #ifdef ALPHA_TO_COVERAGE
-      diffuseColor.a = clamp((a - 0.5) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0);
-      if (diffuseColor.a < 0.02) discard;
-    #else
-      if (a < 0.5) discard;
+      if (uMultisample) tip = clamp((tip - 0.5) / width + 0.5, 0.0, 1.0);
     #endif
+    diffuseColor.a = mix(mean * (0.6 + 0.8 * cClump), tip, cResolved(tipP, 0.18, 0.5)) * cFur * (1.0 - cEye) * (1.0 - cVent);
   }
   #endif`)
       .replace('#include <roughnessmap_fragment>', `
@@ -403,20 +434,41 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   roughnessFactor = mix(roughnessFactor, 0.07, cEye);`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
   {
-    // Strand bump from screen-space derivatives of the fur height field.
-    // Fine horizontal wrinkles on bare facial skin (brow, under the eyes, muzzle) plus pores.
-    float wph = vBind.y * 700.0 + cNoise(vBind * 120.0) * 4.0;
-    float wr = sin(wph) * 0.5 + 0.5;
-    float faceM = cSkinM * (1.0 - cEye) * step(1.05, vBind.y) * smoothstep(1.0, 0.25, fwidth(wph)); // fade before aliasing
-    // Clumps carry most of the relief; single strands only where they are well resolved (no quad-blocky bump).
-    float hgt = (cStrandV * 0.25 * cStrandK + cClump * 0.75) * cFur + cMottle * 0.2 * cSkinM + wr * 0.05 * faceM;
+    vec3 N0 = normalize(normal);
+    vec3 T = vHairT - N0 * dot(N0, vHairT);
+    float len = length(T);
+    gHairK *= smoothstep(0.0, 0.001, len);
+    T = len > 1e-5 ? T / len : cPerp(N0);
+    float wph = vBind.y * 700.0 + 4.0 * cNoise(vBind * 120.0);
+    float brow = 1.0 - 0.5 * smoothstep(1.09, 1.11, vBind.y);
+    float faceM = cSkinM * (1.0 - cEye) * step(1.05, vBind.y) * brow;
+    float wrK = 0.025 * faceM * (1.0 - smoothstep(0.25, 1.0, fwidth(wph))) * cResolved(vBind * 120.0, 0.2, 0.5);
+    vec4 rawHeight = vec4(rawClump, rawStrand, smoothstep(0.35,0.65,rawClump), sin(wph)) - vec4(0.5,0.5,0.5,0.0);
+    vec4 weight = vec4(mix(0.75,0.15,crown) * clumpK, 0.25 * (1.0-wickK) * cStrandK, 0.25 * wickK * clumpK, wrK);
+    weight.xyz *= cFur;
+    vec2 skinWeight = poreK * 0.2 * cSkinM * brow;
+    float dhx = dot(dFdx(rawHeight), weight) + dot(dFdx(pores), skinWeight);
+    float dhy = dot(dFdy(rawHeight), weight) + dot(dFdy(pores), skinWeight);
     vec3 dpx = dFdx(-vViewPosition), dpy = dFdy(-vViewPosition);
-    float dhx = dFdx(hgt), dhy = dFdy(hgt);
-    vec3 r1 = cross(dpy, normal), r2 = cross(normal, dpx);
+    vec3 r1 = cross(dpy, N0), r2 = cross(N0, dpx);
     float det = dot(dpx, r1);
-    vec3 grad = (sign(det) * (dhx * r1 + dhy * r2));
-    normal = normalize(abs(det) * normal - grad * 0.0045 * (1.0 - cWet * 0.6) * (1.0 - 0.6 * cSleek)); // W8: a sleeked coat lies flat
+    vec3 grad = sign(det) * (dhx * r1 + dhy * r2);
+    normal = abs(det) < 1e-14 ? N0 : normalize(abs(det) * N0 - grad * 0.0045 * (1.0 - cWet * 0.6) * (1.0 - 0.6 * cSleek));
+    gHairN = normalize(mix(N0, normal, 1.0 - 0.85 * crown));
+    T -= gHairN * dot(T,gHairN);
+    gHairT = length(T) > 1e-5 ? normalize(T) : cPerp(gHairN);
   }`)
+      .replace('#include <lights_fragment_begin>', `
+  float threshold = cBayer(gl_FragCoord.xy);
+  if (threshold < vP3.w || (vLodFade > 0.0 ? threshold >= vLodFade : threshold < -vLodFade)) discard;
+  #ifdef MGOGO_SHELL
+    float tipThreshold = cBayer(gl_FragCoord.yx + vec2(1.0,2.0));
+    #ifdef ALPHA_TO_COVERAGE
+      if (uMultisample) tipThreshold = 0.02;
+    #endif
+    if (diffuseColor.a < tipThreshold) discard;
+  #endif
+  #include <lights_fragment_begin>`)
       .replace('#include <aomap_fragment>', `
   float ambientOcclusion = mix(vRegB.w, 1.0, cEye * 0.7);
   reflectedLight.indirectDiffuse *= ambientOcclusion;
@@ -473,6 +525,10 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   const shell = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0, alphaToCoverage: true });
   shell.defines = { MGOGO_CREATURE: '', MGOGO_SHELL: '' };
   shell.onBeforeCompile = patch;
+  shell.onBeforeRender = renderer => {
+    const target = renderer.getRenderTarget();
+    multisample.value = target ? target.samples > 0 : renderer.capabilities.samples > 0;
+  };
   shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v4';
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   depth.colorWrite = false;   // shadow maps sample the depth texture; the packed colour is never read

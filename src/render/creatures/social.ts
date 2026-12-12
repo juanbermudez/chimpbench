@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import type { World } from '../../types';
 import type { Anim, CreatureContext, CreatureFrame } from '../creatures';
-import { clamp, damp, preToneMapped, vividColor } from './util';
+import { hash01, smoothstep, clamp, damp, preToneMapped, vividColor } from './util';
 import { hyp2 } from '../fastmath';
 import { phaseCode } from './patrol';
 
@@ -88,7 +88,8 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
   const partyMesh = new THREE.Mesh(partyGeo, partyMat);
   partyMesh.frustumCulled = false; partyMesh.renderOrder = 4;
   group.add(partyMesh);
-  const parties: PartyView[] = [];
+  const partyPool: PartyView[] = Array.from({ length: MAX_PARTIES }, () => ({ id: 0, troopId: 0, kind: '', count: 0, x: 0, y: 0, z: 0, r: 0, color: '' }));
+  const parties = new Array<PartyView>(MAX_PARTIES);
 
   // --- Bond arcs.
   const linkGeo = own(new THREE.BufferGeometry());
@@ -103,55 +104,50 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
   const col = new THREE.Color();
   const KIN = new THREE.Color('#ff7fa6'), ALLY = new THREE.Color('#ffc233'), BOND = new THREE.Color('#3fd6c2');
   let mode = 1;
-  const pulses = new Map<number, { version: number; at: number }>();
-  // Bond lists refresh a few times per second; parsing Record keys every frame is wasteful.
-  let bondCache: { a: number; b: number; w: number; kind: 0 | 1 | 2 }[] = [];
-  let bondAt = -1;
-  let partyAt = -1;
-  let partyVerts = 0;
-
-  /** Up to three strongest partners per animal (eight for the focal one), kin and allies first. */
-  function refreshBonds(animList: Anim[], anims: Map<number, Anim>, selectedId: number | null) {
-    bondCache = [];
-    const seen = new Set<string>();
-    const cand: { o: number; w: number; kind: 0 | 1 | 2 }[] = [];
-    for (const a of animList) {
-      const c = a.chimp;
-      if (!c.alive || !a.visible) continue;
-      const sel = c.id === selectedId;
-      cand.length = 0;
-      if (c.motherId >= 0 && c.age < 12 && anims.get(c.motherId)?.visible) cand.push({ o: c.motherId, w: 1.2, kind: 0 });
-      for (const ally of c.allies ?? []) if (anims.get(ally)?.visible) cand.push({ o: ally, w: 1.1, kind: 1 });
-      const bonds = c.bonds ?? {};
-      for (const key in bonds) {
-        const w = bonds[key as unknown as number];
-        const other = Number(key);
-        if ((w > 0.5 || (sel && w > 0.3)) && anims.get(other)?.visible) cand.push({ o: other, w, kind: 2 });
-      }
-      cand.sort((p, q) => q.w - p.w);
-      const cap = sel ? 8 : 3;
-      for (let i = 0, n = 0; i < cand.length && n < cap; i++) {
-        const k = `${Math.min(c.id, cand[i].o)}:${Math.max(c.id, cand[i].o)}`;
-        if (seen.has(k)) continue;
-        seen.add(k); n++;
-        bondCache.push({ a: c.id, b: cand[i].o, w: Math.min(1, cand[i].w), kind: cand[i].kind });
+  const pulses = Array.from({ length: CAP }, () => ({ id: -1, version: 0, at: -99 }));
+  const seen = new Uint8Array(CAP * CAP);
+  const bondCache = Array.from({ length: CAP * 3 + 5 }, () => ({ a: -1, b: -1, w: 0, kind: 0 }));
+  let bondCount = 0, bondAt = -1, partyAt = -1, partyVerts = 0;
+  function refreshBonds(list: Anim[], selectedId: number | null) {
+    seen.fill(0); bondCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i], c = a.chimp, selected = c.id === selectedId;
+      if (!a.visible || !c.alive) continue;
+      for (let k = 0; k < (selected ? 8 : 3); k++) {
+        let best = 0, kind = 2, target: Anim | undefined;
+        for (let j = 0; j < list.length; j++) {
+          const other = list[j];
+          if (a === other || !other.visible || seen[a.slot * CAP + other.slot]) continue;
+          const kin = other.id === c.motherId && c.age < 12, ally = c.allies?.includes(other.id);
+          const weight = kin ? 1.2 : ally ? 1.1 : c.bonds?.[other.id] ?? 0;
+          if (weight > (selected ? 0.3 : 0.5) && weight > best) { best = weight; kind = kin ? 0 : ally ? 1 : 2; target = other; }
+        }
+        if (!target) break;
+        seen[a.slot * CAP + target.slot] = seen[target.slot * CAP + a.slot] = 1;
+        const b = bondCache[bondCount++];
+        b.a = a.id; b.b = target.id; b.w = Math.min(1, best); b.kind = kind;
       }
     }
   }
 
   function updateParties(world: World, anims: Map<number, Anim>, frame: CreatureFrame) {
-    parties.length = 0;
-    for (const p of world.parties ?? []) {
-      if (parties.length >= MAX_PARTIES || !p.members || p.members.length < 2) continue;
+    let count = 0;
+    for (let entryIndex = 0; entryIndex < world.parties.length; entryIndex++) {
+      const p = world.parties[entryIndex];
+      if (count >= MAX_PARTIES || !p.members || p.members.length < 2) continue;
       let sx = 0, sz = 0, n = 0, size = 1.4;
       for (const id of p.members) { const a = anims.get(id); if (!a || !a.chimp.alive) continue; sx += a.bx; sz += a.bz; n++; size = Math.max(size, a.morph.size); }
       if (n < 2) continue;
       const cx = sx / n, cz = sz / n;
       let r = 0;
       for (const id of p.members) { const a = anims.get(id); if (a && a.chimp.alive) r = Math.max(r, hyp2(a.bx - cx, a.bz - cz)); }
-      const troop = world.troops.find(t => t.id === p.troopId);
-      parties.push({ id: p.id, troopId: p.troopId, kind: p.kind, count: n, x: cx, y: ctx.groundHeight(cx, cz), z: cz, r: r + 1.2 * size + 0.8, color: troop?.color ?? '#cccccc', phase: p.patrolPhase, file: phaseCode(p.patrolPhase) ? p.members : undefined });
+      const row = partyPool[count];
+      row.id = p.id; row.troopId = p.troopId; row.kind = p.kind; row.count = n; row.x = cx; row.y = ctx.groundHeight(cx, cz); row.z = cz;
+      row.r = r + 1.2 * size + 0.8; row.color = '#cccccc'; row.phase = p.patrolPhase; row.file = phaseCode(p.patrolPhase) ? p.members : undefined;
+      for (let j = 0; j < world.troops.length; j++) if (world.troops[j].id === p.troopId) row.color = world.troops[j].color;
+      parties[count++] = row;
     }
+    parties.length = count;
     void frame;
   }
 
@@ -201,11 +197,12 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     discUniforms.uMode.value = mode;
     let n = 0;
     const discA = aDisc.array as Float32Array;
-    for (const a of animList) {
+    for (let index = 0; index < animList.length; index++) {
+      const a = animList[index];
       const c = a.chimp;
       // Decision pulse when a model decision lands (decisionSource 'decide' and a new decisionVersion).
-      let pulse = pulses.get(a.id);
-      if (!pulse) { pulse = { version: c.decisionVersion ?? 0, at: -99 }; pulses.set(a.id, pulse); }
+      const pulse = pulses[a.slot];
+      if (pulse.id !== a.id) { pulse.id = a.id; pulse.version = c.decisionVersion ?? 0; pulse.at = -99; }
       if ((c.decisionVersion ?? 0) !== pulse.version) { pulse.version = c.decisionVersion ?? 0; if (c.decisionSource === 'decide') pulse.at = frame.elapsed; }
       if (!a.visible || a.carry !== 0 || n >= CAP || !c.alive) continue;
       const s = a.morph.size;
@@ -241,9 +238,13 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     let v = partyVerts;
     // World units per pixel from any visible animal, so ribbons stay ~2 px wide at every zoom.
     let upp = 0.1;
-    for (const a of animList) if (a.visible && a.px > 0) { upp = a.morph.size / a.px; break; }
+    for (let i = 0; i < animList.length; i++) {
+      const a = animList[i];
+      if (a.visible && a.px > 0) { upp = a.morph.size / a.px; break; }
+    }
     if (rebuild) v = 0;
-    if (partyMesh.visible && rebuild) for (const p of parties) {
+    if (partyMesh.visible && rebuild) for (let entryIndex = 0; entryIndex < parties.length; entryIndex++) {
+      const p = parties[entryIndex];
       if (p.file) { vividColor(p.color, col); const hl = frame.highlightTroopId; v = fileLine(p.file, anims, v, 0.6 * mode * (hl == null || hl === p.troopId ? 1 : 0.3), 1.1 * upp); continue; }
       if (p.r > 30) continue; // a scattered "party" is not a legible group: banner only
       vividColor(p.color, col);
@@ -273,9 +274,10 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     // Bond arcs.
     links.visible = frame.layers.social;
     if (!frame.layers.social) return;
-    if (frame.elapsed - bondAt > 0.4 || bondAt < 0) { refreshBonds(animList, anims, frame.selectedId); bondAt = frame.elapsed; }
+    if (frame.elapsed - bondAt > 0.4 || bondAt < 0) { refreshBonds(animList, frame.selectedId); bondAt = frame.elapsed; }
     let ln = 0;
-    for (const b of bondCache) {
+    for (let idx = 0; idx < bondCount; idx++) {
+      const b = bondCache[idx];
       if (ln >= MAX_LINKS) break;
       const A = anims.get(b.a), Bn = anims.get(b.b);
       if (!A || !Bn || !A.visible || !Bn.visible) continue;
@@ -305,7 +307,198 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
   return {
     update, parties,
     /** 0..1 decision pulse for an animal (label accent). */
-    pulse(id: number, elapsed: number) { const p = pulses.get(id); return p ? clamp(1 - (elapsed - p.at) / 1.2, 0, 1) : 0; },
+    pulse(id: number, elapsed: number) { for (let i = 0; i < CAP; i++) if (pulses[i].id === id) return clamp(1 - (elapsed - pulses[i].at) / 1.2, 0, 1); return 0; },
     dispose() { parent.remove(group); discs.dispose(); disposables.forEach(d => d.dispose()); },
   };
+}
+
+
+
+type Episode = Readonly<World['interactions'][number]>;
+type RainPhase = 'off' | 'drag' | 'release' | 'slap' | 'recover' | 'done';
+function channel() {
+  return { episode: -1, next: -1, start: -Infinity, other: -1, target: -1, time: 0, weight: 0, active: false };
+}
+type Channel = ReturnType<typeof channel>;
+function offer(c: Channel, it: Episode, other: number, target: number) {
+  if (it.start < c.start || it.start === c.start && c.next >= 0 && it.id >= c.next) return;
+  c.start = it.start; c.next = it.id; c.other = other; c.target = target;
+}
+export function createCues() {
+  const coalition = channel(), chase = channel(), rain = channel(), takeover = channel(), greeting = channel(), play = channel();
+  return { coalition, chase, rain, takeover, greeting, play, channels: [coalition, chase, rain, takeover, greeting, play],
+    previous: -Infinity, snake: -1, point: new Float64Array(3), alarmT: 0, caller: false, pointing: 0,
+    fleeing: false, glance: 0, glanceTurn: -1, sign: 1, ally: false, gaze: -1, winner: -1, witness: 0, directed: false,
+    phase: 'off' as RainPhase, released: false, spent: false, release: false, lastGap: Infinity, drop: new Float64Array(7),
+    impact: { pending: false, id: -1, actor: -1, x: 0, y: 0, z: 0, wet: false }, roll: createRoll() };
+}
+export type Cues = ReturnType<typeof createCues>;
+export function createRoll() {
+  return { partner: -1, episode: -1, stamp: -1, time: 0, top: -1, r: 0, arc: 0, brace: 0, grip: 0, side: 1 };
+}
+export function stepRoll(r: ReturnType<typeof createRoll>, lo: number, hi: number, episode: number, frame: number, dt: number, cut: boolean) {
+  const seed = lo * 7 + hi;
+  if (cut || r.stamp !== frame - 1 || r.partner !== hi || r.episode !== episode) r.time = 0;
+  else r.time += dt;
+  r.stamp = frame; r.partner = hi; r.episode = episode;
+  const cycle = r.time / (2.4 + 1.8 * hash01(seed, 3)), turn = Math.floor(cycle), u = cycle - turn;
+  r.r = smoothstep(0.18, 0.58, u);
+  r.arc = Math.sin(Math.PI * r.r);
+  r.brace = smoothstep(0, 0.18, u) * (1 - smoothstep(0.58, 0.78, u));
+  r.grip = 1 - smoothstep(0.30, 0.45, r.r) + smoothstep(0.55, 0.75, r.r);
+  r.side = (turn + Number(hash01(seed, 1) > 0.5)) % 2 ? 1 : -1;
+  r.top = (r.side > 0) === (r.r < 0.5) ? lo : hi;
+}
+
+export function resolveSnake(a: Anim, world: World, drawn: number, range: number, ground: CreatureContext['groundHeight']) {
+  const cue = a.cues;
+  cue.snake = -1;
+  let best = Infinity, next = Infinity, chosen: World['stimuli'][number] | undefined;
+  for (let i = 0; i < world.stimuli.length; i++) {
+    const s = world.stimuli[i];
+    if (s.kind !== 'snake-model' || s.start > drawn || world.time < s.start || world.time >= s.end) continue;
+    const dx = s.position[0] - a.track.x, dz = s.position[2] - a.track.z;
+    if (dx * dx + dz * dz > range * range) continue;
+    const angle = Math.atan2(dx, dz) - a.chimp.heading;
+    const error = Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle)));
+    if (error < best) { next = best; best = error; chosen = s; } else next = Math.min(next, error);
+  }
+  if (!chosen || best > 0.6 || next - best < 0.15) return;
+  cue.snake = chosen.id;
+  cue.point[0] = chosen.position[0]; cue.point[2] = chosen.position[2];
+  cue.point[1] = ground(cue.point[0], cue.point[2]) + 0.2;
+}
+
+function allowed(a: Anim) {
+  return a.chimp.alive && !a.carry && !a.holds && !a.onTrunk && a.track.y < 0.3 &&
+    (a.act === 'rest' || a.act === 'travel' || a.act === 'follow');
+}
+function near(a: Anim, b: Anim) {
+  return a.chimp.troopId === b.chimp.troopId && (a.track.x - b.track.x) ** 2 + (a.track.z - b.track.z) ** 2 <= 64;
+}
+function alpha(world: World, a: Anim) {
+  for (let i = 0; i < world.troops.length; i++) if (world.troops[i].id === a.chimp.troopId) return world.troops[i].alphaId;
+  return -1;
+}
+
+export function collectCues(world: World, list: readonly Anim[], anims: ReadonlyMap<number, Anim>, drawn: number, dt: number,
+  range: number, ground: CreatureContext['groundHeight'], cut: boolean, locks: boolean) {
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i], c = a.cues;
+    c.gaze = c.winner = -1; c.witness = c.glance = 0; c.directed = c.ally = c.fleeing = c.release = false;
+    for (let j = 0; j < c.channels.length; j++) {
+      const ch = c.channels[j];
+      ch.next = -1; ch.start = -Infinity; ch.weight = 0;
+      if (cut || a.track.jumped) { ch.active = false; ch.time = 0; }
+    }
+    if (cut || a.track.jumped) { c.previous = drawn - a.late; c.impact.pending = false; c.caller = false; c.roll.stamp = -1; }
+    const old = c.snake;
+    resolveSnake(a, world, drawn - a.late, a.act === 'alarm' ? range : 15, ground);
+    const call = a.chimp.alive && a.act === 'alarm' && c.snake >= 0;
+    c.alarmT = call && c.caller && old === c.snake ? c.alarmT + dt : 0;
+    c.caller = call;
+    c.pointing = call && locks && !a.carry && !a.holds ? smoothstep(0, 0.18, c.alarmT) * (1 - smoothstep(0.54, 0.74, c.alarmT)) : 0;
+  }
+  for (let i = 0; i < world.interactions.length; i++) {
+    const it = world.interactions[i], a = anims.get(it.actorId), b = anims.get(it.targetId);
+    if (!a?.chimp.alive || a.carry) continue;
+    const c = a.cues, t = drawn - a.late;
+    if (it.start > t) continue;
+    if (it.kind === 'takeover') {
+      if (alpha(world, a) === a.id && !cut && !a.track.jumped && c.previous < it.start &&
+          (Number.isFinite(c.previous) || t - it.start <= 1 / 240 && (it.end == null || t < it.end))) offer(c.takeover, it, a.id, it.targetId);
+      continue;
+    }
+    if (it.kind === 'rain-display') {
+      if (a.act === 'display' && (it.end == null || t < it.end) && !a.holds && !a.onTrunk && a.track.y < 0.3 && a.drumTree < 0) offer(c.rain, it, -1, -1);
+      continue;
+    }
+    if (!b?.chimp.alive || b.carry) continue;
+    const shared = drawn - Math.max(a.late, b.late);
+    if (it.start > shared || it.end != null && shared >= it.end) continue;
+    if (it.kind === 'play' && a.act === 'play' && b.act === 'play' && a.actTarget === b.id && b.actTarget === a.id) {
+      offer(c.play, it, b.id, b.id); offer(b.cues.play, it, a.id, a.id);
+    }
+    if (it.kind === 'pant-grunt') offer(c.greeting, it, b.id, b.id);
+    if (it.kind === 'chase' && a.act === 'charge' && a.actTarget === b.id && b.act === 'flee' && b.actTarget === a.id) {
+      offer(c.chase, it, b.id, b.id); offer(b.cues.chase, it, a.id, b.id);
+    }
+    if (it.kind === 'coalition' && (a.act === 'charge' || a.act === 'attack') && a.actTarget === b.id && !a.onTrunk && a.track.y < 0.3) {
+      for (let j = 0; j < it.participants.length; j++) {
+        const ally = anims.get(it.participants[j]);
+        if (!ally || ally === a || ally === b || !allowed(ally) || !near(a, ally) || drawn - ally.late < it.start) continue;
+        offer(c.coalition, it, ally.id, b.id); offer(ally.cues.coalition, it, a.id, b.id);
+        break;
+      }
+    }
+  }
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i], c = a.cues;
+    if (dt > 0) c.previous = drawn - a.late;
+    for (let j = 0; j < c.channels.length; j++) {
+      const ch = c.channels[j];
+      if (ch === c.takeover && ch.active && ch.next < 0 && ch.time < 1.8 && allowed(a) && alpha(world, a) === a.id) ch.next = ch.episode;
+      if (ch.next < 0 || !a.chimp.alive) { ch.active = false; continue; }
+      if (ch.episode !== ch.next) {
+        if (dt <= 0) continue;
+        ch.time = 0; ch.episode = ch.next;
+        if (ch === c.rain) { c.drop.fill(0); c.released = c.spent = cut || a.track.jumped; c.lastGap = Infinity; }
+        if (ch === c.chase) c.glanceTurn = -1;
+      } else if (!ch.active && (ch === c.rain || ch === c.takeover)) continue;
+      else ch.time += dt;
+      ch.active = true;
+    }
+    const ch = c.chase;
+    if (ch.active && ch.target === a.id) {
+      c.fleeing = true;
+      const p = anims.get(ch.other), t = ch.time - 0.15 - 0.20 * hash01(a.id, ch.episode);
+      const period = 1.4 + 0.6 * hash01(ch.episode, a.id);
+      if (t >= 0 && p) {
+        const turn = Math.floor(t / period), u = t - turn * period;
+        if (turn !== c.glanceTurn) {
+          const side = (p.track.x - a.track.x) * Math.cos(a.heading) - (p.track.z - a.track.z) * Math.sin(a.heading);
+          c.sign = Math.abs(side) < 1e-4 ? (p.id < a.id ? -1 : 1) : Math.sign(side);
+          c.glanceTurn = turn;
+        }
+        c.glance = smoothstep(0, 0.06, u) * (1 - smoothstep(0.34, 0.54, u));
+        ch.weight = smoothstep(0.06, 0.20, u) * (1 - smoothstep(0.34, 0.54, u));
+      }
+    }
+    const co = c.coalition;
+    if (co.active) {
+      const other = anims.get(co.other), opponent = anims.get(co.target);
+      if (other && opponent && other.cues.coalition.next === co.episode) {
+        const u = co.time % 1.2;
+        co.weight = smoothstep(0, 0.16, u) * (1 - smoothstep(0.28, 0.52, u));
+        c.ally = a.act !== 'charge' && a.act !== 'attack'; c.gaze = opponent.id;
+        if (c.ally && locks) {
+          const dx = opponent.track.x - other.track.x, dz = opponent.track.z - other.track.z, d = hyp2(dx, dz);
+          const sign = (a.track.x - other.track.x) * dz - (a.track.z - other.track.z) * dx < 0 ? -1 : 1;
+          if (d > 0.01) {
+            const x = other.track.x + sign * dz / d - a.track.x, z = other.track.z - sign * dx / d - a.track.z;
+            const k = Math.min(1, 0.18 * a.morph.size / Math.max(0.001, hyp2(x, z))) * smoothstep(0, 0.16, co.time) * (1 - smoothstep(0.25, 0.4, co.time));
+            if ((opponent.track.x - a.track.x) * dx + (opponent.track.z - a.track.z) * dz > k * (x * dx + z * dz)) { a.tx += x * k; a.tz += z * k; }
+          }
+        }
+      } else co.active = false;
+    }
+    const rain = c.rain, t = rain.time;
+    c.phase = !rain.active ? 'off' : !locks || t >= 1.20 ? 'done' : t < 0.55 ? 'drag' : t < 0.67 ? 'release' : t < 0.85 ? 'slap' : 'recover';
+    if (locks && rain.active && dt > 0 && !c.released && t >= 0.67) { c.release = true; c.released = true; }
+    if (!locks) c.spent = c.released = true;
+    const win = c.takeover;
+    if (win.active) {
+      if (!allowed(a) || alpha(world, a) !== a.id || win.time >= 1.8) win.active = false;
+      else win.weight = smoothstep(0, 0.25, win.time) * (1 - smoothstep(1.45, 1.8, win.time));
+    }
+  }
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i], c = a.cues, id = alpha(world, a), winner = anims.get(id);
+    if (!winner || a === winner || !winner.cues.takeover.active || !near(a, winner) || c.coalition.active) continue;
+    c.directed = (a.act === 'pant-grunt' && a.actTarget === id) || c.greeting.active && c.greeting.other === id;
+    const t = winner.cues.takeover.time - 0.30 * hash01(a.id, id);
+    if (c.directed || allowed(a) && t >= 0 && t < 0.5) {
+      c.gaze = c.winner = id; c.witness = c.directed ? 1 : 0.45;
+    }
+  }
 }
