@@ -1,3 +1,5 @@
+/// <reference types="node" />
+import { gpuQueueStats } from '../src/render/env/output';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import {
@@ -203,4 +205,12 @@ test('proportionality requires a measurable baseline and at least 25% growth', (
   assert.equal(validateProportionality(4, 5), true);
   assert.equal(validateProportionality(4, Infinity), false);
   assert.equal(validateProportionality(NaN, 5), false);
+});
+
+test('queue diagnostics count live fences, including zero-time samples, without sorting the recording', () => {
+  assert.deepEqual(gpuQueueStats([]), { n: 0, mean: null, p95: null });
+  const samples = [4, 2, 0];
+  assert.deepEqual(gpuQueueStats(samples), { n: 3, mean: 2, p95: 4 });
+  assert.deepEqual(samples, [4, 2, 0]);
+  assert.equal(gpuQueueStats(Array.from({ length: 21 }, (_, i) => i)).p95, 19);
 });

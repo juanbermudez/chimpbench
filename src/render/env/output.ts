@@ -97,3 +97,21 @@ export function shouldRender(s: PaceState, now: number, capOn: boolean, smooth =
   if (smooth || !capOn || !s.capped || now - s.lastRender >= TARGET_MS - s.displayMs * 0.5) { s.lastRender = now; return true; }
   return false;
 }
+
+/** Remember the zoom band separately from daylight and lightning overrides. */
+export function farStrategyView(wasFar: boolean, perspective: boolean, height: number): boolean {
+  return !perspective && (wasFar ? height > 55 : height >= 60);
+}
+
+/** Opt in only with measured headroom. Never override Smooth or the High recovery step. */
+export function closeViewRatio(base: number, closeHigh: boolean, headroom = false): number {
+  return closeHigh && headroom && base === INTERNAL_RATIO.high ? 1.05 : base;
+}
+
+/** Completed fence intervals only. Zero samples is different from a zero-duration sample. */
+export function gpuQueueStats(samples: readonly number[]) {
+  const n = samples.length;
+  const sorted = samples.slice().sort((a, b) => a - b);
+  return { n, mean: n ? samples.reduce((sum, ms) => sum + ms, 0) / n : null,
+    p95: n ? sorted[Math.round((n - 1) * 0.95)] : null };
+}

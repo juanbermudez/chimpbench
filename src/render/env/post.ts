@@ -232,6 +232,27 @@ function fieldTarget(format: THREE.PixelFormat, type: THREE.TextureDataType = TH
   });
 }
 
+// The shared crown shader currently quantizes to four steps. Adapt its colour materials once,
+// before compileAsync, leaving shadow alpha tests and the other alpha-to-coverage gates alone.
+// Field windows share the same vegetation kit. Fold this into shared.ts when integrating W2.
+const coverageMaterials = new WeakSet<THREE.Material>();
+function installCoverageQuantization(scene: THREE.Scene) {
+  scene.traverse(object => {
+    if (!(object instanceof THREE.Mesh) || !/^(crowns-\d+|shrubs)$/.test(object.name)) return;
+    const material: THREE.Material = object.material;
+    if (!material.alphaToCoverage || coverageMaterials.has(material)) return;
+    coverageMaterials.add(material);
+    const compile = material.onBeforeCompile, key = material.customProgramCacheKey();
+    material.customProgramCacheKey = () => key + ':coverage-samples';
+    material.onBeforeCompile = function(shader, renderer) {
+      compile.call(this, shader, renderer);
+      shader.fragmentShader = shader.fragmentShader.replace('if (uEnvCoverage > 0.5) sampleCount = 4.0;',
+        'if (uEnvCoverage > 0.5) sampleCount = uEnvCoverage == 2.0 ? 2.0 : 4.0;');
+    };
+    material.needsUpdate = true;
+  });
+}
+
 const rayFormats = new WeakMap<WebGLRenderingContext, THREE.PixelFormat>();
 
 function rayFormat(renderer: THREE.WebGLRenderer) {
@@ -915,7 +936,16 @@ class FsrPass extends Pass {
   private rcas: THREE.ShaderMaterial;
   private readonly bilinear: THREE.ShaderMaterial;
   smooth = false;
-  singlePass = true;
+  private single = true;
+  private outW = 1;
+  private outH = 1;
+  get singlePass() { return this.single; }
+  set singlePass(on: boolean) {
+    if (this.single === on) return;
+    this.single = on;
+    // Keep the same destination in the compile list. setSize releases the previous storage.
+    this.target.setSize(on ? 1 : this.outW, on ? 1 : this.outH);
+  }
   private quad = new FullScreenQuad(this.easu);
   readonly target = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
   private inW = 0;
@@ -935,13 +965,14 @@ class FsrPass extends Pass {
     this.updateConstants();
   }
   setOutput(w: number, h: number) {
-    if (w === this.target.width && h === this.target.height) return;
-    this.target.setSize(w, h);
+    if (w === this.outW && h === this.outH) return;
+    this.outW = w; this.outH = h;
+    if (!this.single) this.target.setSize(w, h);
     this.rcas.uniforms.uOutSize.value.set(w, h);
     this.updateConstants();
   }
   private updateConstants() {
-    this.easu.uniforms.uCon0.value.fromArray(easuConstants(this.inW, this.inH, this.target.width, this.target.height));
+    this.easu.uniforms.uCon0.value.fromArray(easuConstants(this.inW, this.inH, this.outW, this.outH));
   }
   /** RCAS strength in stops (0 = strongest). */
   set sharpness(stops: number) { this.rcas.uniforms.uSharp.value = Math.pow(2, -stops); }
@@ -1024,6 +1055,11 @@ export interface Post {
   setSmoothMode(on: boolean): void;
   readonly smoothActive: boolean;
   readonly activeSampleCount: number;
+  /** Configure before shader warm-up. Unsupported 2× targets stay at 4×. */
+  setMsaaSamples(samples: 2 | 4): void;
+  setSinglePass(on: boolean): void;
+  /** Assign to uEnvCoverage. 0 = off, 1 = legacy four samples, 2 = two samples. */
+  readonly envCoverage: number;
   setSize(width: number, height: number, pixelRatio: number): void;
   grade(env: EnvState, elapsed: number, close: boolean, dip?: number): void;
   /** Depth of field for the cinematic view: focus distance (m) and aperture scale (0 turns it off). */
@@ -1225,13 +1261,14 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
     }
   }
 
+  let highSamples: 2 | 4 = 4;
   function applyQuality() {
     scenePass.high = quality === 'high';
     gtao.enabled = !fsr.smooth && scenePass.high && aoWeight > 0.01;
     bloom.enabled = !fsr.smooth && !bloomSuppressed && quality !== 'low';
     fxaa.enabled = !fsr.smooth && quality === 'low';
     // Preserve alpha-to-coverage on High and Medium; Smooth disables MSAA to hold 120 Hz headroom.
-    const samples = quality === 'low' || fsr.smooth ? 0 : 4;
+    const samples = quality === 'low' || fsr.smooth ? 0 : highSamples;
     if (scenePass.target.samples !== samples) {
       scenePass.target.dispose();
       scenePass.target.samples = samples;
@@ -1304,12 +1341,23 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
       upscale = enabled;
       renderer.getDrawingBufferSize(backing);
       const w = Math.max(1, backing.x || outW), h = Math.max(1, backing.y || outH);
-      if (fsr.target.width !== w || fsr.target.height !== h) {
-        fsr.setOutput(w, h);
-        if (warmed) renderer.initRenderTarget(fsr.target);
-      }
+      fsr.setOutput(w, h);
       applyUpscale();
     },
+    setSinglePass(on) { fsr.singlePass = on; },
+    setMsaaSamples(samples) {
+      if (samples === highSamples) return;
+      if (samples === 2) {
+        const gl = renderer.getContext() as WebGL2RenderingContext;
+        // WebGL may round up a request. Require exact support on both attachments.
+        if (![gl.RGBA16F, gl.DEPTH_COMPONENT32F].every(format =>
+          gl.getInternalformatParameter(gl.RENDERBUFFER, format, gl.SAMPLES)?.includes(2))) return;
+        installCoverageQuantization(scene);
+      }
+      highSamples = samples;
+      applyQuality();
+    },
+    get envCoverage() { return scenePass.target.samples === 2 ? 2 : scenePass.target.samples ? 1 : 0; },
     setAoWeight(weight) {
       aoWeight = weight;
       gtao.blendIntensity = 0.75 * weight;

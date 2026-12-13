@@ -81,7 +81,246 @@ export class ScalarUniform implements THREE.IUniform<number> {
   constructor(value: number) { this.value = value; }
 }
 
+type ShadowReason = 'cut' | 'swap' | 'keyFlip' | 'sunMove' | 'camMove' | 'cadence' | 'first' | 'manual';
+type EnvReason = 'first' | 'manual' | 'sunMove' | 'weather';
+
+function diagnostics() {
+  return {
+    requests: 0, full: 0, exact: 0, hits: 0, misses: 0, builds: 0, bypasses: 0,
+    projectionHash: 0, casterDirty: true, rigidDirty: true, dynamicOnly: false,
+    reason: 'first' as ShadowReason,
+    reasons: { cut: 0, swap: 0, keyFlip: 0, sunMove: 0, camMove: 0, cadence: 0, first: 0, manual: 0 },
+    pmrem: 0, pmremReason: 'first' as EnvReason,
+    pmremReasons: { first: 0, manual: 0, sunMove: 0, weather: 0 },
+  };
+}
+
+// The fitted orthographic volume includes upstream casters. Its eight corners bound the
+// displacement everywhere inside (affine transform). Include depth in world-texel units.
+export function compatibleShadowProjection(current: THREE.Matrix4, cached: THREE.Matrix4,
+  camera: THREE.OrthographicCamera, size: number) {
+  if (current.equals(cached)) return true;
+  const delta = new THREE.Matrix4().copy(cached).invert().premultiply(current);
+  const depth = (camera.far - camera.near) / Math.min(camera.right - camera.left, camera.top - camera.bottom);
+  const p = new THREE.Vector3();
+  for (let i = 0; i < 8; i++) {
+    const x = i & 1, y = (i >> 1) & 1, z = i >> 2;
+    p.set(x, y, z).applyMatrix4(delta);
+    if (!(Math.hypot(p.x - x, p.y - y, (p.z - z) * depth) * size <= 0.5)) return false;
+  }
+  return true;
+}
+
+// Only culler's rigid twins qualify. New kinds, wind, articulated bodies and hand props
+// always take the dynamic path. Rings share names but have separate buffers and counts.
+const rigidTwin = /^(trunks|limbs|buttresses|boles|knees|rocks|logs)-shadow(-inner)?$/;
+type Stamp = unknown[];
+function same(a: Stamp, b: Stamp) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function stampCaster(stamp: Stamp, mesh: THREE.Mesh) {
+  const g = mesh.geometry, m = mesh.material, depth = mesh.customDepthMaterial;
+  stamp.push(mesh, ...mesh.matrixWorld.elements, g, g.drawRange.start, g.drawRange.count,
+    g.index, g.index?.version, depth, depth?.version, m);
+  if (!Array.isArray(m)) stamp.push(m.visible, m.version, m.side, m.shadowSide, m.alphaTest);
+  if (mesh instanceof THREE.InstancedMesh) stamp.push(mesh.count, mesh.instanceMatrix, mesh.instanceMatrix.version);
+  for (const name in g.attributes) {
+    const a = g.attributes[name];
+    stamp.push(a, 'data' in a ? a.data.version : a.version);
+  }
+}
+
+/** Install once before warm-up. Observe Three's actual shadow submissions after matrixWorld
+ * updates. Other scenes, lights and post draws pass through without touching renderer state. */
+function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: SkyRig, u: SharedUniforms) {
+  const pass = renderer.shadowMap, render = pass.render, key = rig.key, shadow = key.shadow;
+  const stats = rig.diagnostics;
+  const gl = renderer.getContext() as WebGL2RenderingContext;
+  const control = {
+    enabled: false, reason: 'cadence' as ShadowReason,
+    dispose() {
+      if (pass.render === wrapped) pass.render = render;
+      release();
+    },
+  };
+  let layer: THREE.WebGLRenderTarget | null = null;
+  let working: THREE.RenderTarget | null = null;
+  let valid = false, misses = 0, cooldown = 0;
+  const cached = new THREE.Matrix4(), light = new THREE.Matrix4(), target = new THREE.Matrix4(), up = new THREE.Vector3();
+  const previous = new THREE.Matrix4(), lastFinal = new THREE.Matrix4(), projection = new THREE.Matrix4();
+  const dir = new THREE.Vector3(), origin = new THREE.Vector2();
+  let source = rig.keySource, size = 0;
+  let rigid: Stamp = [], dynamic: Stamp = [], oldRigid: Stamp = [], oldDynamic: Stamp = [];
+  const wood: THREE.Mesh[] = [], moving: THREE.Mesh[] = [];
+  const floats = new Float32Array(16), bits = new Uint32Array(floats.buffer);
+  function recordProjection() {
+    floats.set(shadow.matrix.elements);
+    let hash = 2166136261 ^ size;
+    for (const word of bits) hash = Math.imul(hash ^ word, 16777619);
+    stats.projectionHash = hash >>> 0; // diagnostic only, never used for equality
+    lastFinal.copy(shadow.matrix);
+  }
+  function release() {
+    layer?.dispose();
+    layer = null;
+    valid = false;
+  }
+  function wrapped(lights: THREE.Light[], root: THREE.Scene, camera: THREE.Camera) {
+    if (root !== scene || !pass.enabled || !(pass.autoUpdate || pass.needsUpdate) || lights.length !== 1 ||
+        lights[0] !== key || pass.type !== THREE.PCFShadowMap || !(shadow.autoUpdate || shadow.needsUpdate)) {
+      if (root === scene && lights.includes(key) && (pass.autoUpdate || pass.needsUpdate)) { valid = false; working = null; }
+      return render.call(pass, lights, root, camera);
+    }
+    const draw = () => render.call(pass, lights, root, camera);
+    const map = shadow.map, sc = shadow.camera;
+    const reason = control.reason;
+    control.reason = 'cadence';
+    const first = !map || map !== working || size !== shadow.mapSize.x || map.width !== size || map.height !== size;
+    const swap = !origin.equals(u.uOrigin.value) || reason === 'swap';
+    const flip = source !== rig.keySource || reason === 'keyFlip';
+    const forced = first || swap || flip || reason === 'cut' || reason === 'manual' || reason === 'sunMove';
+    shadow.updateMatrices(key);
+    const unchanged = previous.equals(shadow.matrix) && dir.equals(u.uKeyDir.value);
+    const compatible = !forced && projection.equals(sc.projectionMatrix) &&
+      compatibleShadowProjection(shadow.matrix, valid ? cached : previous, sc, size);
+    stats.reason = first ? 'first' : swap ? 'swap' : flip ? 'keyFlip' : reason !== 'cadence' ? reason :
+      !compatible ? (dir.equals(u.uKeyDir.value) ? 'camMove' : 'sunMove') : 'cadence';
+    stats.requests++;
+    stats.reasons[stats.reason]++;
+    stats.dynamicOnly = false;
+    wood.length = moving.length = rigid.length = dynamic.length = 0;
+    let exactSafe = true;
+    root.traverseVisible(o => {
+      if (!o.castShadow || !o.layers.test(camera.layers)) return;
+      if (!(o instanceof THREE.Mesh)) {
+        if (o instanceof THREE.Line || o instanceof THREE.Points) exactSafe = false;
+        return;
+      }
+      if (o.userData.shadowOnly && rigidTwin.test(o.name)) {
+        wood.push(o);
+        stampCaster(rigid, o);
+      } else {
+        moving.push(o);
+        stampCaster(dynamic, o);
+        if (o.name === 'chimps-shadow' && o.customDepthMaterial) {
+          const props = renderer.properties.get(o.customDepthMaterial) as { uniforms?: { uBones?: { value: THREE.Texture } } };
+          const bones = props.uniforms?.uBones?.value;
+          if (!bones) exactSafe = false;
+          dynamic.push(bones, bones?.version);
+        } else if (o instanceof THREE.SkinnedMesh || o.morphTargetInfluences || Array.isArray(o.material)) exactSafe = false;
+      }
+    });
+    dynamic.push(u.uTime.value, u.uWind.value, u.uWindDir.value.x, u.uWindDir.value.y,
+      u.uNoise.value, u.uNoise.value.version, u.uFeedCount.value);
+    for (let i = 0; i < u.uFeedCount.value; i++) dynamic.push(...u.uFeed.value[i].toArray());
+    stats.rigidDirty = !same(rigid, oldRigid);
+    stats.casterDirty = stats.rigidDirty || !exactSafe || !same(dynamic, oldDynamic);
+    [oldRigid, rigid] = [rigid, oldRigid];
+    [oldDynamic, dynamic] = [dynamic, oldDynamic];
+    previous.copy(shadow.matrix);
+    projection.copy(sc.projectionMatrix);
+    origin.copy(u.uOrigin.value);
+    dir.copy(u.uKeyDir.value);
+    size = shadow.mapSize.x;
+    source = rig.keySource;
+    if (control.enabled && !forced && unchanged && !stats.casterDirty) {
+      shadow.matrix.copy(lastFinal);
+      pass.needsUpdate = shadow.needsUpdate = false;
+      stats.exact++;
+      return;
+    }
+
+    function full() {
+      valid = false;
+      draw();
+      working = shadow.map;
+      recordProjection();
+      stats.full++;
+    }
+    const depth = map?.depthTexture;
+    if (!control.enabled || !(camera instanceof THREE.PerspectiveCamera) || !wood.length || !exactSafe ||
+        !map || !depth || depth.type !== THREE.UnsignedIntType || depth.compareFunction !== THREE.LessEqualCompare ||
+        map.samples || typeof gl.blitFramebuffer !== 'function') {
+      release();
+      return full();
+    }
+    // Rebuild only after a compatible pair. Back off under sustained motion or repacking.
+    if (cooldown > 0) { cooldown--; stats.bypasses++; return full(); }
+    if (!compatible || stats.rigidDirty) {
+      stats.misses++;
+      if (++misses >= 4) { cooldown = 24; misses = 0; release(); }
+      return full();
+    }
+    const framebuffer = (rt: THREE.RenderTarget) =>
+      (renderer.properties.get(rt) as { __webglFramebuffer?: WebGLFramebuffer }).__webglFramebuffer;
+    const dst = framebuffer(map);
+    if (!dst) return full();
+    if (!valid) {
+      stats.misses++;
+      if (layer?.width !== size) {
+        release();
+        // Same depth format as Three's PCF target. Colour is unused.
+        layer = new THREE.WebGLRenderTarget(size, size, { format: THREE.RedFormat,
+          depthTexture: new THREE.DepthTexture(size, size, THREE.UnsignedIntType) });
+        layer.depthTexture!.compareFunction = THREE.LessEqualCompare;
+        const before = renderer.getRenderTarget();
+        renderer.setRenderTarget(layer);
+        const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        renderer.setRenderTarget(before);
+        if (!complete) { release(); cooldown = 24; return full(); }
+      }
+      // Three still owns depth materials, culling and draw order in both passes.
+      shadow.map = layer;
+      for (const o of moving) o.castShadow = false;
+      try { draw(); } finally {
+        shadow.map = map;
+        for (const o of moving) o.castShadow = true;
+      }
+      cached.copy(shadow.matrix);
+      light.copy(key.matrixWorld); target.copy(key.target.matrixWorld); up.copy(sc.up);
+      stats.builds++;
+      valid = true;
+    } else {
+      stats.hits++;
+      misses = 0;
+      stats.dynamicOnly = true;
+    }
+    const src = layer && framebuffer(layer);
+    if (!src) { release(); pass.needsUpdate = true; return full(); }
+    // Pin both passes to the cached basis. Replace only the PCF clear while its FBO is bound.
+    // Restore the read binding immediately so Three's state cache stays coherent.
+    const clear = renderer.clear;
+    const liveLight = key.matrixWorld, liveTarget = key.target.matrixWorld, liveUp = sc.up;
+    let restored = false;
+    renderer.clear = function(...args) {
+      if (renderer.getRenderTarget() !== map) return clear.apply(renderer, args);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, src);
+      try { gl.blitFramebuffer(0, 0, size, size, 0, 0, size, size, gl.DEPTH_BUFFER_BIT, gl.NEAREST); }
+      finally { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, dst); }
+      restored = true;
+    };
+    key.matrixWorld = light; key.target.matrixWorld = target; sc.up = up;
+    for (const o of wood) o.castShadow = false;
+    pass.needsUpdate = shadow.needsUpdate = true;
+    try { draw(); } finally {
+      for (const o of wood) o.castShadow = true;
+      key.matrixWorld = liveLight; key.target.matrixWorld = liveTarget; sc.up = liveUp;
+      renderer.clear = clear;
+    }
+    if (!restored) { release(); pass.needsUpdate = true; return full(); }
+    recordProjection();
+  }
+  pass.render = wrapped;
+  return control;
+}
+
 export interface SkyRig {
+  readonly diagnostics: ReturnType<typeof diagnostics>;
+  trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene): ReturnType<typeof trackShadows>;
+  setOverviewWeight(weight: number): void;
   readonly terrain: Pick<SharedUniforms, 'uHeight' | 'uHeightHalf' | 'uOrigin'>;
   readonly canopyBounce: THREE.Vector4;
   readonly sunColor: THREE.Color;
@@ -103,6 +342,7 @@ export interface SkyRig {
   refreshEnv(): void;
 }
 
+/** @deprecated Explicit sizes are now honoured without promotion. */
 export const FITTED_SHADOW_SIZE = 2560;
 export const FLASH_COLOR = 0xc8d4ff;
 const CANOPY_HEIGHT = 32;
@@ -118,7 +358,7 @@ function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3) 
   const corners = Array.from({ length: 8 }, () => new THREE.Vector3());
   const right = new THREE.Vector3(), upL = new THREE.Vector3(), dir = new THREE.Vector3();
   const point = new THREE.Vector3(), projected = new THREE.Vector3(), bounds = new THREE.Box3();
-  let width = 0, height = 0, fullSize = false;
+  let width = 0, height = 0;
   function include(p: THREE.Vector3) {
     bounds.expandByPoint(projected.set(p.dot(right), p.dot(upL), p.dot(dir)));
   }
@@ -184,16 +424,6 @@ function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3) 
     const { min, max } = bounds;
     width = stableSpan(max.x - min.x, width);
     height = stableSpan(max.y - min.y, height);
-    // Wide or rotated slices can exceed the pitch of the old 3072 sphere.
-    // Use the smaller tier only while BOTH axes match that reference.
-    if (size === FITTED_SHADOW_SIZE && camera instanceof THREE.PerspectiveCamera) {
-      const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
-      const k2 = t * t * (1 + camera.aspect * camera.aspect);
-      const c = Math.min(f, (f + n) * (1 + k2) / 2);
-      const limit = 2 * Math.sqrt((f - c) ** 2 + f * f * k2) * size / 3072;
-      fullSize = Math.max(width, height) > limit - (fullSize ? 0.5 : 0);
-      if (fullSize) size = 3072;
-    }
     const shadow = key.shadow, sc = shadow.camera;
     shadow.mapSize.set(size, size);
     const dx = width / size, dy = height / size;
@@ -240,7 +470,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
     // dome's luminance floor (a colour whose luminance is the floor) and uDome, which switches the band, the floor and
     // the massif off for the image-based light and for the orthographic strategy view.
     uHorizon: { value: new THREE.Color() }, uHorizonBand: { value: HORIZON_BAND_CLEAR }, uSkyFloor: { value: new THREE.Color(0, 0, 0) }, uDome: { value: 1 },
-    uMountain: { value: 1 },
+    uMountain: { value: 1 }, uOverview: { value: 0 },
   });
   for (const name in skyU) {
     const value = skyU[name].value;
@@ -251,7 +481,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       uniform float uNight; uniform float uOvercast; uniform vec3 uOvercastColor; uniform float uFlash;
       uniform vec3 uMoonDir; uniform vec3 uSunDirW; uniform float uMoonLight; uniform vec3 uNightTint; uniform float uSkyGain;
       uniform float uSkyCeil; uniform float uDiscCeil;
-      uniform vec3 uHorizon; uniform float uHorizonBand; uniform vec3 uSkyFloor; uniform float uDome; uniform float uMountain;
+      uniform vec3 uHorizon; uniform float uHorizonBand; uniform vec3 uSkyFloor; uniform float uDome; uniform float uMountain; uniform float uOverview;
       // Tangent of the ridge line's elevation on this bearing (negative outside the massif).
       float ridgeTan( vec3 d ) {
         float az = degrees( atan( d.x, - d.z ) );
@@ -315,6 +545,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       col += vec3( 0.55, 0.6, 0.8 ) * uFlash * ( 0.3 + 0.7 * smoothstep( -0.05, 0.4, direction.y ) );
       // One horizon colour (stage W2): the lowest band of the dome is the fog colour, so haze and sky meet without a seam.
       col = mix( col, uHorizon, uDome * ( 1.0 - smoothstep( 0.0, uHorizonBand, direction.y ) ) );
+      // A matte surround for the survey footprint. Never tint the private IBL draw.
+      if (uOverview > 0.0) col = mix(col, vec3(0.018, 0.029, 0.032), uOverview);
       // Bloom guard, last so that nothing the dome adds can pass it: the sky stays under the bloom threshold, the disc at a fixed value.
       col = skyShoulder( col, mix( uSkyCeil, uDiscCeil, sundisc ) );
       gl_FragColor = vec4( col, 1.0 );`);
@@ -356,7 +588,17 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
 
   let requestedSize = key.shadow.mapSize.x;
   const fit = createShadowFit(key, uniforms.uKeyDir.value);
+  let overview = 0, manualEnv = false;
+  let tracking: ReturnType<typeof trackShadows> | undefined;
+  const stats = diagnostics();
   const rig: SkyRig = {
+    diagnostics: stats,
+    trackShadows(renderer, scene) {
+      return tracking ??= owner.own(trackShadows(renderer, scene, rig, uniforms));
+    },
+    setOverviewWeight(weight) {
+      overview = Number.isFinite(weight) ? THREE.MathUtils.smoothstep(weight, 0, 1) : 0;
+    },
     terrain: uniforms, canopyBounce, sunColor, sunIntensity: 0, wetDay: 0,
     shadowVis: 1, shadowTarget: 1, shadowFrozenOK: false, keySource: 'sun',
     sky, key, hemi, flash, fog, exposure: 1, fogColor, keyIntensity: 3, envTexture: null, twilight: 0,
@@ -392,11 +634,18 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       overcastDome.copy(fogColor).multiplyScalar(OVERCAST_DOME);
       overcastIbl.setRGB(0.05, 0.058, 0.062).multiplyScalar(0.06 + dayLevel * 0.94).lerp(tmpA.setRGB(0.012, 0.014, 0.02), rain * 0.5 * dayLevel);
       // The strategy camera is orthographic: it has no horizon and shows the dome only as the backdrop round the whole
-      // map, so the horizon band, the floor and the massif are for perspective views; that backdrop keeps its old look.
+      // map, so the horizon band, the floor and the massif are for perspective views.
       // The bloom guard stays on there: by day that backdrop is over the bloom threshold, and without the guard it
       // veils the whole map (mean brightness 212 of 255 at 12:36 before stage W2, 171 after; tests/render-sky.test.ts).
       const dome = perspective ? 1 : 0;
       skyU.uDome.value = dome;
+      skyU.uOverview.value = perspective ? 0 : overview;
+      // Sky.js puts the box at far depth. A rotated 8 km ortho viewport can be wider
+      // than the original 9 km box, leaving black corners outside the survey footprint.
+      if (overview > 0 && !perspective && frame.camera instanceof THREE.OrthographicCamera) {
+        const { left, right, top, bottom, zoom } = frame.camera;
+        sky.scale.setScalar(Math.max(9000, Math.ceil(Math.hypot(right - left, top - bottom) / zoom)));
+      } else if (sky.scale.x !== 9000) sky.scale.setScalar(9000);
       skyU.uOvercastColor.value = dome ? overcastDome : overcastIbl;
 
       // Require consecutive real-time steps before triggering a flash so warm-up at elapsed=0
@@ -517,7 +766,14 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
         // The horizon band, the floor and the new overcast dome are also left out of it (uDome 0): they correct what
         // the viewer sees of the sky, and the light on the forest, the water and wet leaves stays what it was.
         skyU.showSunDisc.value = 0; skyU.uSkyCeil.value = 1e6; skyU.uDome.value = 0; skyU.uOvercastColor.value = overcastIbl;
+        skyU.uOverview.value = 0;
         const next = pmrem.fromScene(envScene, 0, 0.1, 1000);
+        skyU.uOverview.value = perspective ? 0 : overview;
+        stats.pmremReason = !envTarget ? 'first' : manualEnv ? 'manual' :
+          Math.abs(cloud - lastEnv.z) * 2 + Math.abs(overcast - lastEnv.w) > moved / 2 ? 'weather' : 'sunMove';
+        stats.pmremReasons[stats.pmremReason]++;
+        stats.pmrem++;
+        manualEnv = false;
         skyU.showSunDisc.value = 1; skyU.uSkyCeil.value = SKY_CEILING; skyU.uDome.value = dome; skyU.uOvercastColor.value = dome ? overcastDome : overcastIbl;
         envTarget?.dispose();
         envTarget = next;
@@ -552,7 +808,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       key.position.copy(key.target.position).addScaledVector(dirL, 200);
       key.target.updateMatrixWorld();
     },
-    refreshEnv() { lastEnvTime = -99; lastEnv.set(0, -9, 0, 0); },
+    refreshEnv() { manualEnv = true; lastEnvTime = -99; lastEnv.set(0, -9, 0, 0); },
     setShadowSize(size) {
       requestedSize = size;
       // three resizes the existing target when mapSize changes (no new program, no map rebinding).

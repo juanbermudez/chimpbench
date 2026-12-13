@@ -1,8 +1,9 @@
+/// <reference types="node" />
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { GTAOShader } from 'three/addons/shaders/GTAOShader.js';
-import { createSky, FITTED_SHADOW_SIZE } from '../src/render/env/sky';
+import { createSky, compatibleShadowProjection } from '../src/render/env/sky';
 import { createWeather } from '../src/render/env/weather';
 import { aoFarFade } from '../src/render/env/post';
 import { BLOOM_THRESHOLD, Owner, createEnvState, createSharedUniforms, readEnvironment, type EnvFrame } from '../src/render/env/shared';
@@ -22,7 +23,7 @@ function makeRig(bounce?: THREE.Vector4, shadowVis?: { value: number }) {
   else Reflect.deleteProperty(uniforms, 'uCanopyBounce');
   const rig = createSky(uniforms, new Owner());
   const u = (rig.sky.material as THREE.ShaderMaterial).uniforms;
-  const ibl: { disc: number; ceil: number; dome: number; overcast: THREE.Color }[] = [];
+  const ibl: { disc: number; ceil: number; dome: number; overview: number; overcast: THREE.Color }[] = [];
   const nothing = () => undefined;
   const renderer = {
     xr: { enabled: false }, autoClear: true, toneMapping: THREE.NoToneMapping, toneMappingExposure: 1,
@@ -31,7 +32,7 @@ function makeRig(bounce?: THREE.Vector4, shadowVis?: { value: number }) {
     setRenderTarget: nothing, setClearColor: nothing, compile: nothing, clear: nothing, clearDepth: nothing,
     render(scene: THREE.Object3D) {
       // The image-based light is drawn from a private scene that holds a second mesh with the sky's material.
-      if ((scene as THREE.Scene).isScene && (scene.children[0] as THREE.Mesh | undefined)?.material === rig.sky.material) ibl.push({ disc: u.showSunDisc.value, ceil: u.uSkyCeil.value, dome: u.uDome.value, overcast: (u.uOvercastColor.value as THREE.Color).clone() });
+      if ((scene as THREE.Scene).isScene && (scene.children[0] as THREE.Mesh | undefined)?.material === rig.sky.material) ibl.push({ disc: u.showSunDisc.value, ceil: u.uSkyCeil.value, dome: u.uDome.value, overview: u.uOverview.value, overcast: (u.uOvercastColor.value as THREE.Color).clone() });
     },
   } as unknown as THREE.WebGLRenderer;
   const scene = new THREE.Scene();
@@ -166,7 +167,7 @@ function near(actual: number, expected: number) {
   assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
 }
 
-test('fitted shadows cover the clipped slice and upstream canopy at matched or better texel pitch', () => {
+test('fitted shadows cover the clipped slice and upstream canopy at the requested resolution', () => {
   const { rig, uniforms } = makeRig();
   const camera = new THREE.PerspectiveCamera(42, 1.6, 0.4, 9000);
   const target = new THREE.Vector3(4000, 3, -1800);
@@ -183,16 +184,16 @@ test('fitted shadows cover the clipped slice and upstream canopy at matched or b
     key.updateMatrixWorld();
     key.shadow.updateMatrices(key);
   };
-  rig.setShadowSize(FITTED_SHADOW_SIZE);
+  rig.setShadowSize(2048);
   const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
   const k2 = t*t * (1 + camera.aspect**2), c = (50 + camera.near) * (1 + k2) / 2;
-  const oldPitch = 2 * Math.sqrt((50 - c)**2 + 50**2 * k2) / 3072;
+  const sphereWidth = 2 * Math.sqrt((50 - c)**2 + 50**2 * k2);
   for (const light of [[0, 0.15, 1], [0.6, 0.8, 0], [0, 1, 0]]) {
     dir.fromArray(light).normalize();
     fit();
     const span = Math.max(sc.right - sc.left, sc.top - sc.bottom);
-    assert.equal(key.shadow.mapSize.x, span > oldPitch * 2560 ? 3072 : 2560);
-    assert.ok(span / key.shadow.mapSize.x <= oldPitch);
+    assert.equal(key.shadow.mapSize.x, 2048);
+    assert.ok(span <= sphereWidth + 1, 'fit stays tight within the stable span padding');
     for (const z of [camera.near, 10, 30, 50]) for (const sx of [-1, 0, 1]) {
       const x = camera.position.x + sx * z * t * camera.aspect;
       for (const y of [Math.max(ground(x), camera.position.y - t*z), camera.position.y + t*z]) {
@@ -210,15 +211,15 @@ test('fitted shadows cover the clipped slice and upstream canopy at matched or b
   camera.rotation.y = 1e-5;
   fit();
   const after = project(target);
-  for (const d of [after.x - before.x, after.y - before.y]) near(d * 2560, Math.round(d * 2560));
-  rig.setShadowSize(1280);
+  for (const d of [after.x - before.x, after.y - before.y]) near(d * 2048, Math.round(d * 2048));
+  rig.setShadowSize(1024);
   fit();
   near(key.shadow.normalBias, 2 * bias);
   near(key.shadow.bias, 2 * depthBias);
-  rig.setShadowSize(FITTED_SHADOW_SIZE);
+  rig.setShadowSize(2560);
   camera.fov = 63; camera.aspect = 2; camera.updateProjectionMatrix();
   fit();
-  assert.equal(key.shadow.mapSize.x, 3072, 'a wide slice cannot match the old pitch at 2560');
+  assert.equal(key.shadow.mapSize.x, 2560, 'wide lenses never promote an explicitly requested debug size');
   rig.followShadow(target, 42);
   assert.deepEqual([sc.left, sc.top, sc.near, sc.far, key.shadow.mapSize.x], [-42, 42, 1, 420, 2560]);
   assert.deepEqual([key.shadow.normalBias, key.shadow.bias], [0.06, -0.00025]);
@@ -460,4 +461,127 @@ test('warm-up to frozen storm clock suppresses lightning flash while real-time a
   env.lightningAt = t + 0.05;
   rig.update({ ...frame, dt: 0.25, elapsed: t + 0.25 }, renderer, scene, true);
   assert.ok(env.flash > 0 && rig.flash.intensity > 0);
+});
+
+test('the matte is confined to the visible overview, including during an IBL refresh', () => {
+  const { rig, at, u, ibl, frame } = makeRig();
+  const mapCamera = new THREE.OrthographicCamera(-600, 600, 400, -400);
+  mapCamera.zoom = 0.1;
+  frame.camera = mapCamera;
+  rig.setOverviewWeight(2);
+  at(10, {}, false);
+  assert.equal(u.uOverview.value, 1);
+  assert.ok(rig.sky.scale.x >= Math.hypot(12000, 8000));
+  rig.setOverviewWeight(0.25);
+  at(10, {}, false);
+  assert.equal(u.uOverview.value, 0.15625);
+  assert.equal(rig.diagnostics.pmrem, 1);
+  rig.refreshEnv();
+  at(10, {}, false);
+  assert.equal(rig.diagnostics.pmremReason, 'manual');
+  at(12, {}, true);
+  assert.equal(rig.sky.scale.x, 9000);
+  assert.equal(u.uOverview.value, 0);
+  at(12, { cloud: 1 }, false);
+  assert.deepEqual(rig.diagnostics.pmremReasons, { first: 1, manual: 1, sunMove: 1, weather: 1 });
+  assert.ok(ibl.length && ibl.every(draw => draw.overview === 0));
+  rig.setOverviewWeight(NaN);
+  at(12, {}, false);
+  assert.equal(u.uOverview.value, 0);
+});
+
+test('rigid depth accepts at most half a texel including the upstream corners and depth', () => {
+  const sc = new THREE.OrthographicCamera(-10, 10, 10, -10, 1, 201);
+  const basis = new THREE.Matrix4();
+  const valid = (m: THREE.Matrix4) => compatibleShadowProjection(m, basis, sc, 1024);
+  assert.ok(valid(new THREE.Matrix4().makeTranslation(0.5 / 1024, 0, 0)));
+  assert.ok(!valid(new THREE.Matrix4().makeTranslation(0.4 / 1024, 0.4 / 1024, 0)));
+  assert.ok(!valid(new THREE.Matrix4().makeTranslation(0, 0, 0.051 / 1024)));
+  assert.ok(!valid(new THREE.Matrix4().makeRotationY(0.0001)));
+});
+
+test('PCF restores rigid depth before live draws, skips identical inputs and invalidates on swaps, motion and repacks', () => {
+  const { rig, uniforms, renderer, scene, frame } = makeRig();
+  const key = rig.key, shadow = key.shadow;
+  rig.setShadowSize(128);
+  const map = new THREE.WebGLRenderTarget(128, 128, { depthTexture: new THREE.DepthTexture(128, 128, THREE.UnsignedIntType) });
+  map.depthTexture!.compareFunction = THREE.LessEqualCompare;
+  shadow.map = map;
+  const wood = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 1);
+  wood.userData.shadowOnly = true;
+  wood.name = 'trunks-shadow-inner';
+  const chimp = new THREE.InstancedMesh(wood.geometry, wood.material, 1);
+  chimp.name = 'chimps-shadow';
+  chimp.customDepthMaterial = new THREE.MeshDepthMaterial();
+  const bones = new THREE.DataTexture();
+  wood.castShadow = chimp.castShadow = true;
+  scene.add(key, key.target, wood, chimp);
+  key.position.set(1, 4, 1);
+  scene.updateMatrixWorld();
+  const draws: string[] = [];
+  let target: THREE.RenderTarget | null = null;
+  const pass = {
+    enabled: true, autoUpdate: false, needsUpdate: false, type: THREE.PCFShadowMap,
+    render(_lights: THREE.Light[], _root: THREE.Scene, _camera: THREE.Camera) {
+      assert.equal(pass.needsUpdate, true);
+      shadow.updateMatrices(key);
+      target = shadow.map;
+      renderer.clear();
+      draws.push(wood.castShadow ? (chimp.castShadow ? 'full' : 'rigid') : 'dynamic');
+      target = null;
+      pass.needsUpdate = false;
+    },
+  };
+  const gl = { FRAMEBUFFER_COMPLETE: 1, checkFramebufferStatus: () => 1,
+    bindFramebuffer() {}, blitFramebuffer() { assert.equal(target, map); draws.push('restore'); } };
+  Object.assign(renderer, {
+    shadowMap: pass, getContext: () => gl, getRenderTarget: () => target,
+    setRenderTarget(t: THREE.RenderTarget | null) { target = t; },
+    properties: { get: () => ({ __webglFramebuffer: {}, uniforms: { uBones: { value: bones } } }) },
+  });
+  const original = pass.render, clear = renderer.clear;
+  const tracker = rig.trackShadows(renderer, scene);
+  const run = () => {
+    draws.length = 0;
+    pass.needsUpdate = true;
+    pass.render([key], scene, frame.camera);
+    assert.equal(pass.needsUpdate, false);
+    assert.equal(renderer.clear, clear);
+    assert.ok(wood.castShadow && chimp.castShadow && shadow.map === map);
+    return draws;
+  };
+  assert.deepEqual(run(), ['full']);
+  assert.deepEqual(run(), ['full']);
+  tracker.enabled = true;
+  assert.deepEqual(run(), []);
+  bones.needsUpdate = true;
+  assert.deepEqual(run(), ['rigid', 'restore', 'dynamic']);
+  const hash = rig.diagnostics.projectionHash;
+  uniforms.uTime.value++;
+  assert.deepEqual(run(), ['restore', 'dynamic']);
+  assert.equal(rig.diagnostics.projectionHash, hash);
+  assert.equal(rig.diagnostics.dynamicOnly, true);
+  assert.deepEqual(run(), []);
+  chimp.position.x++;
+  chimp.updateMatrixWorld();
+  assert.deepEqual(run(), ['restore', 'dynamic']);
+  wood.instanceMatrix.needsUpdate = true;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.rigidDirty, true);
+  uniforms.uOrigin.value.x++;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'swap');
+  rig.keySource = 'moon';
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'keyFlip');
+  key.position.x++;
+  key.updateMatrixWorld();
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'camMove');
+  uniforms.uWind.value++;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.bypasses, 1);
+  tracker.dispose();
+  assert.equal(pass.render, original);
+  map.dispose();
 });
