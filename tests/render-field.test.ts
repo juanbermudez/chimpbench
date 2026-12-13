@@ -139,6 +139,7 @@ test('overview and cap share world-locked relief, valley shade, stream tint and 
   assert.deepEqual([...rgb],[1,1,1]);
   valley.sample(0,0,rgb,0);
   assert.ok(rgb[1]<0.9);
+  assert.ok(Math.abs(rgb[1]-0.7)<1e-6,'a 4 m hollow takes the full 30% valley shade');
   hills.sample(4096,0,rgb,0);
   assert.ok(Math.abs(rgb[1]-0.76)<1e-6);
   const origin = (128*257+128)*3;

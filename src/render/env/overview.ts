@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { World } from '../../types';
-import { MAX_TROOPS, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
+import { MAX_TROOPS, OVERVIEW_MATTE, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
 import { CANOPY_BROAD, CANOPY_HASH, FIELD_CANOPY_COLOR, FIELD_FRUIT_PARS, FIELD_FRUIT_TINT, FIELD_FRUIT_UV, createBaseHeight, createCanopyHeight, type RiverInfo } from './terrain';
 import { approach, partyMarkerPx } from './field';
 import { hyp2 } from '../fastmath';
@@ -76,11 +76,12 @@ export function overviewRelief(size: number, base: (x: number, z: number) => num
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
     const k = j*n+i, l = heights[i ? k-1 : k], r = heights[i < GRID ? k+1 : k];
     const t = heights[j ? k-n : k], b = heights[j < GRID ? k+n : k];
-    const nx = (l-r)*1.6/step, nz = (t-b)*1.6/step;
+    // Exaggerated hillshade (×2.1) and a deeper valley term, so drainage reads through the canopy mosaic at km scale.
+    const nx = (l-r)*2.1/step, nz = (t-b)*2.1/step;
     const light = (1-0.48*nx-0.35*nz)/Math.sqrt(1+nx*nx+nz*nz);
-    const valley = THREE.MathUtils.smoothstep((l+r+t+b)*0.25-heights[k],0.1,3.6);
+    const valley = THREE.MathUtils.smoothstep((l+r+t+b)*0.25-heights[k],0.05,3.0);
     const edge = THREE.MathUtils.smoothstep(Math.min(i,j,GRID-i,GRID-j)*step,0,240);
-    const shade = THREE.MathUtils.lerp(0.76,light*(1-0.18*valley),edge);
+    const shade = THREE.MathUtils.lerp(0.76,light*(1-0.3*valley),edge);
     const wet = stream[k]*edge;
     colors[k*3] = shade*(1-0.24*wet);
     colors[k*3+1] = shade*(1-0.09*wet);
@@ -98,17 +99,19 @@ export function overviewRelief(size: number, base: (x: number, z: number) => num
   }};
 }
 
+/** `mapHalf` (m, optional): half the map's side. With it, the outer band fades to OVERVIEW_MATTE as the overview shows,
+ * a deliberate survey border instead of a straight green cut against the sky. 0 leaves the edge as it was. */
 export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
-  holeU: THREE.IUniform<THREE.Vector3>, weightU: THREE.IUniform<number>, transparent: boolean) {
+  holeU: THREE.IUniform<THREE.Vector3>, weightU: THREE.IUniform<number>, transparent: boolean, mapHalf = 0) {
   const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, vertexColors: uniforms.uBiome.effects.relief, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
   patchMaterial(canopyMaterial, uniforms, { cloud: true, wet: 0.6 });
   const basePatch = canopyMaterial.onBeforeCompile;
   canopyMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(canopyMaterial, shader, renderer);
-    Object.assign(shader.uniforms, { uHole: holeU, uOverviewW: weightU, uFieldFruitParams: uniforms.uFieldFruit.params });
+    Object.assign(shader.uniforms, { uHole: holeU, uOverviewW: weightU, uFieldFruitParams: uniforms.uFieldFruit.params, uMapHalf: { value: mapHalf }, uMatte: { value: OVERVIEW_MATTE } });
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', `${CANOPY_HASH}${FIELD_FRUIT_PARS}
-        uniform vec3 uHole; uniform float uOverviewW;
+        uniform vec3 uHole; uniform float uOverviewW; uniform float uMapHalf; uniform vec3 uMatte;
         uniform vec4 uTroops[ ${MAX_TROOPS} ]; uniform vec3 uTroopColors[ ${MAX_TROOPS} ]; uniform int uTroopCount;
         void main() {
           ${FIELD_FRUIT_UV}
@@ -128,6 +131,14 @@ export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
             ovEdge += uTroopColors[ i ] * edge * ( 0.45 + t.w * 0.6 );
           }
         }
+        // Survey border: over the outer 420 m the canopy desaturates and darkens, then its last 140 m turn to the matte
+        // albedo, lit with the rest of the map so the border follows day and night.
+        float ovRim = uMapHalf - max( abs( vEnvWorld.x ), abs( vEnvWorld.z ) );
+        float ovBand = uMapHalf > 0.0 ? ( 1.0 - smoothstep( 0.0, 420.0, ovRim ) ) * uOverviewW : 0.0;
+        float ovMatte = uMapHalf > 0.0 ? ( 1.0 - smoothstep( 0.0, 140.0, ovRim ) ) * uOverviewW : 0.0;
+        diffuseColor.rgb = mix( diffuseColor.rgb, vec3( dot( diffuseColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) ) * vec3( 0.92, 0.97, 0.86 ) * 0.8, ovBand * 0.8 );
+        diffuseColor.rgb = mix( diffuseColor.rgb, uMatte, ovMatte );
+        ovEdge *= 1.0 - 0.7 * ovBand;
       `)
       .replace('#include <normal_fragment_maps>', /* glsl */`
         normal = normalize( ( viewMatrix * vec4( normalize( mix( vEnvNormal, farDomeN, lod * 0.85 * ( 1.0 - farWall ) ) ), 0.0 ) ).xyz );
@@ -139,7 +150,7 @@ export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
   };
   const baseKey = canopyMaterial.customProgramCacheKey;
   canopyMaterial.customProgramCacheKey = () => baseKey.call(canopyMaterial) +
-    (transparent ? ':mgogo-overview-canopy-v2-cap' : ':mgogo-overview-canopy-v2-opaque');
+    (transparent ? ':mgogo-overview-canopy-v3-cap' : ':mgogo-overview-canopy-v3-opaque');
   return canopyMaterial;
 }
 
@@ -167,7 +178,7 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   const hole = { value: new THREE.Vector3(0, 0, 0) };
   const noHole = { value: new THREE.Vector3(0, 0, 0) };
   const weightU = { value: 0 };
-  const canopyMaterial = createOverviewCanopy(owner, uniforms, hole, weightU, false);
+  const canopyMaterial = createOverviewCanopy(owner, uniforms, hole, weightU, false, half);
   const canopy = new THREE.Mesh(canopyGeometry, canopyMaterial);
   canopy.name = 'overview-canopy';
   canopy.receiveShadow = true;
@@ -188,7 +199,7 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   const capColors = relief ? new THREE.BufferAttribute(new Float32Array(capPositions.length),3) : null;
   if (capColors) capGeometry.setAttribute('color',capColors);
   capGeometry.setIndex(capIndex);
-  const capMaterial = createOverviewCanopy(owner, uniforms, noHole, weightU, true);
+  const capMaterial = createOverviewCanopy(owner, uniforms, noHole, weightU, true, half);
   const cap = new THREE.Mesh(capGeometry, capMaterial);
   cap.name = 'overview-cap';
   cap.frustumCulled = false;
@@ -232,21 +243,28 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   streamGeometry.setIndex(idx);
   const pixelWorld = { value: 1 };
   const streamMaterial = owner.own(new THREE.ShaderMaterial({
-    uniforms: { uPx: pixelWorld, uW: weightU, uHole: hole },
+    uniforms: { uPx: pixelWorld, uW: weightU, uHole: hole, uMapHalf: { value: half } },
     vertexShader: /* glsl */`
       attribute float aSide; attribute vec2 aNrm; attribute float aWidth;
-      uniform float uPx; varying vec2 vXZ;
+      uniform float uPx; varying vec2 vXZ; varying float vAcross; varying float vCore;
       void main() {
         float w = max( aWidth, uPx * 1.3 );
-        vec3 p = position + vec3( aNrm.x, 0.0, aNrm.y ) * aSide * w;
-        vXZ = p.xz;
+        // A pale casing about 0.8 px wide each side keeps the line's contrast over dark range fills and bright range
+        // edges alike; the blue core keeps its width and colour.
+        float cased = w + uPx * 0.8;
+        vec3 p = position + vec3( aNrm.x, 0.0, aNrm.y ) * aSide * cased;
+        vXZ = p.xz; vAcross = aSide; vCore = w / cased;
         gl_Position = projectionMatrix * viewMatrix * vec4( p, 1.0 );
       }`,
     fragmentShader: /* glsl */`
-      uniform float uW; uniform vec3 uHole; varying vec2 vXZ;
+      uniform float uW; uniform vec3 uHole; uniform float uMapHalf; varying vec2 vXZ; varying float vAcross; varying float vCore;
       void main() {
         if ( uHole.z > 0.0 && length( vXZ - uHole.xy ) < uHole.z ) discard;
-        gl_FragColor = vec4( vec3( 0.045, 0.13, 0.21 ), uW * 0.95 );
+        float a = abs( vAcross ), aw = max( fwidth( a ), 1e-4 );
+        float core = 1.0 - smoothstep( vCore - aw, vCore, a );
+        float rim = 1.0 - smoothstep( 0.0, 140.0, uMapHalf - max( abs( vXZ.x ), abs( vXZ.y ) ) );
+        vec3 col = mix( vec3( 0.42, 0.5, 0.44 ), vec3( 0.045, 0.13, 0.21 ), core );
+        gl_FragColor = vec4( col, uW * mix( 0.45, 0.95, core ) * ( 1.0 - rim ) );
       }`,
     transparent: true, depthWrite: false, depthTest: false, fog: false,
   }));
@@ -320,7 +338,7 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
 
   function update(w: World, f: OverviewFrame) {
     frameNo++;
-    weightU.value = f.weight;
+    weightU.value = uniforms.uOverviewWeight.value = f.weight;
     group.visible = true;
     const cam = f.camera as THREE.OrthographicCamera;
     // World metres per CSS pixel at the focus (the stream line's minimum width).
@@ -427,7 +445,7 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
         trails: { slots, segments: partyLines.trailSegments }, goalLines: partyLines.goalLines,
       };
     },
-    dispose() { labelRoot.remove(); },
+    dispose() { labelRoot.remove(); uniforms.uOverviewWeight.value = 0; },
   };
 }
 
