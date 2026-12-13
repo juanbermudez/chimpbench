@@ -170,6 +170,14 @@ const COPY_FRAGMENT = /* glsl */`
     if (weight > 0.0) gl_FragColor.rgb = src.rgb * (1.0 - uContactGain * clamp(sum/weight, 0.0, 1.0));
   }`;
 
+// Two Henyey-Greenstein lobes, each normalized: a broad forward lobe for the
+// lit air and a tight one so sunlit canopy breaks glow around the disc.
+export const SHAFT_PHASE = { broad: 0.58, tight: 0.82, tightWeight: 0.25 } as const;
+/** Extinction (1/m at unit density) along the eye ray: dense valley air veils the shafts behind it. Design assumption. */
+export const SHAFT_EXTINCTION = 0.008;
+/** Grade gain for the resolved shafts at full ray weight. Design assumption (stylization). */
+export const SHAFT_GAIN = 0.07;
+
 const SHAFT_FRAGMENT = /* glsl */`
   ${RECEIVER_GLSL}
   ${TERRAIN_MIST_GLSL}
@@ -178,11 +186,17 @@ const SHAFT_FRAGMENT = /* glsl */`
   uniform mat4 uInvProj, uViewToShadow, uViewToWorld;
   uniform vec3 uLightV;
   uniform int uTaps;
-  float phaseHG(float cosine) {
-    const float g = 0.62;
+  uniform float uJitter;
+  float phaseHG(float cosine, float g) {
     float d = 1.0 + g*g - 2.0*g*cosine;
     return (1.0 - g*g) * 0.07957747155 * inversesqrt(d) / d; // 1 / (4 pi)
   }
+  float phase(float cosine) {
+    return mix(phaseHG(cosine, ${SHAFT_PHASE.broad.toFixed(2)}), phaseHG(cosine, ${SHAFT_PHASE.tight.toFixed(2)}), ${SHAFT_PHASE.tightWeight.toFixed(2)});
+  }
+  // Beyond the fitted shadow box only canopy statistics remain: air under the
+  // crowns stays dim, air above them is lit.
+  float canopyOpen(float h) { return mix(0.10, 0.85, smoothstep(8.0, 34.0, h)); }
   void main() {
     float z = viewZ(texture2D(tDepth, vUv).r);
     gl_FragColor = vec4(0.0, z, 0.0, 1.0);
@@ -196,25 +210,83 @@ const SHAFT_FRAGMENT = /* glsl */`
     vec3 shadowRay = mat3(uViewToShadow) * ray;
     vec3 worldRay = mat3(uViewToWorld) * ray;
     float inv = 1.0 / float(uTaps);
-    // Spatial interleaved gradient noise stays fixed on a stationary shot.
-    float jitter = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
-    float sum = 0.0;
+    float dt = (endZ - start) * inv * length(ray);
+    // Interleaved gradient noise, rotated each frame for the temporal resolve.
+    float jitter = fract(uJitter + 52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    float sum = 0.0, depth = 0.0;
     for (int i = 0; i < 12; ++i) {
       if (i >= uTaps) break;
       float t = mix(start, endZ, (float(i) + jitter) * inv);
+      vec2 air = terrainAir(uViewToWorld[3].xyz + worldRay * t);
       vec3 q = uViewToShadow[3].xyz + shadowRay * t;
       vec3 margin = min(q, 1.0 - q);
       float edge = min(margin.x, min(margin.y, margin.z));
-      if (edge <= 0.0) continue;
-      float lit = textureLod(tKeyShadow, q, 0.0);
-      float bank = terrainMist(uViewToWorld[3].xyz + worldRay * t);
-      sum += lit * smoothstep(0.0, 0.035, edge) * (1.0 + 0.45 * bank);
+      float lit = canopyOpen(air.y);
+      if (edge > 0.0) {
+        // Sharpen the PCF penumbra so shadowed cavities stay dark between clean shafts.
+        float shadowLit = smoothstep(0.08, 0.92, textureLod(tKeyShadow, q, 0.0));
+        lit = mix(lit, shadowLit, smoothstep(0.0, 0.035, edge));
+      }
+      float transmit = exp(-depth);
+      depth += ${SHAFT_EXTINCTION.toFixed(3)} * air.x * dt;
+      sum += lit * air.x * transmit;
     }
-    gl_FragColor.r = sum * inv * phaseHG(dot(normalize(ray), uLightV));
+    gl_FragColor.r = sum * inv * phase(dot(normalize(ray), uLightV));
+  }`;
+
+// Reprojected quarter-resolution history. Depth-consistent 3x3 neighbourhood
+// clamping bounds the history; bilinear history taps are rejected by relative
+// depth against the reprojected point (disocclusion) or when off screen.
+export const SHAFT_FEEDBACK = 0.88;
+const SHAFT_RESOLVE_FRAGMENT = /* glsl */`
+  varying vec2 vUv;
+  uniform highp sampler2D tCurrent, tHistory;
+  uniform mat4 uInvProj, uReproject;
+  uniform float uHistoryValid, uFeedback;
+  float related(float a, float b, float lo, float hi) {
+    return 1.0 - smoothstep(lo, hi, abs(a - b) / max(0.01, min(a, b)));
+  }
+  void main() {
+    ivec2 size = textureSize(tCurrent, 0), p = ivec2(gl_FragCoord.xy);
+    vec2 c = texelFetch(tCurrent, clamp(p, ivec2(0), size - 1), 0).rg;
+    gl_FragColor = vec4(c, 0.0, 1.0);
+    if (uHistoryValid < 0.5) return;
+    float z = c.g, lo = c.r, hi = c.r, mean = 0.0, count = 0.0;
+    for (int k = 0; k < 9; ++k) {
+      vec2 tap = texelFetch(tCurrent, clamp(p + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), size - 1), 0).rg;
+      if (related(tap.g, z, 0.05, 0.10) <= 0.0) continue;
+      lo = min(lo, tap.r); hi = max(hi, tap.r);
+      mean += tap.r; count += 1.0;
+    }
+    // Keep a small band around the local mean so a converged value survives
+    // the per-frame stipple of the current march.
+    float band = 0.15 * mean / max(count, 1.0);
+    vec4 v = uInvProj * vec4(vUv * 2.0 - 1.0, 0.0, 1.0);
+    vec4 prev = uReproject * vec4(v.xyz / -v.z * z, 1.0);
+    if (prev.w <= 0.0) return;
+    vec2 uv = prev.xy / prev.w * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return;
+    vec2 q = uv * vec2(size) - 0.5, f = fract(q);
+    ivec2 base = ivec2(floor(q));
+    float sum = 0.0, weights = 0.0;
+    for (int i = 0; i < 4; ++i) {
+      ivec2 offset = ivec2(i % 2, i / 2);
+      vec2 tap = texelFetch(tHistory, clamp(base + offset, ivec2(0), size - 1), 0).rg;
+      vec2 factors = mix(1.0 - f, f, vec2(offset));
+      float w = factors.x * factors.y * related(tap.g, prev.w, 0.02, 0.06);
+      sum += w * tap.r;
+      weights += w;
+    }
+    if (weights < 0.2) return;
+    float history = clamp(sum / weights, lo - band, hi + band);
+    gl_FragColor.r = mix(c.r, history, uFeedback * min(1.0, weights));
   }`;
 
 type SolarLight = Readonly<Pick<SkyRig, 'sunIntensity' | 'sunColor' | 'wetDay'> & Partial<Pick<SkyRig, 'key' | 'keySource' | 'terrain'>>>;
 type RayTaps = 8 | 10 | 12 | 24 | 32;
+type TemporalReason = 'first' | 'cut' | 'camera' | 'mode' | 'swap' | 'quality' | 'size' | 'motion' | 'inactive' | 'manual';
+/** A camera that moves farther than this (m) or turns more than CUT_COS in one frame starts a new shaft history. */
+const CUT_METRES = 1.5, CUT_COS = Math.cos(THREE.MathUtils.degToRad(8));
 type Destination = [THREE.Material, THREE.WebGLRenderTarget | null];
 
 function perspective(camera: THREE.Camera): camera is THREE.PerspectiveCamera {
@@ -270,9 +342,13 @@ class SceneTargetPass extends Pass {
   readonly fallbackShadow = new THREE.DepthTexture(1, 1);
   readonly contact = fieldTarget(THREE.RGBAFormat, THREE.HalfFloatType, THREE.NearestFilter);
   readonly rays: THREE.WebGLRenderTarget;
+  /** Ping-pong resolved shaft history, same format and size as rays. */
+  readonly history: readonly [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
   readonly copy: THREE.ShaderMaterial;
   readonly trace: THREE.ShaderMaterial;
   readonly shafts: THREE.ShaderMaterial;
+  readonly resolve: THREE.ShaderMaterial;
+  readonly temporal = { valid: false, frames: 0, resets: 0, reason: 'first' as TemporalReason };
   readonly effects: Post['effects'];
   high = true;
   invalidate = false;
@@ -290,6 +366,18 @@ class SceneTargetPass extends Pass {
   private readonly lightV = new THREE.Vector3();
   private readonly steps = new ScalarUniform(8);
   private rayTaps: RayTaps = 8;
+  private readonly jitter = new ScalarUniform(0);
+  private readonly historyValid = new ScalarUniform(0);
+  private readonly viewProj = new THREE.Matrix4();
+  private readonly prevViewProj = new THREE.Matrix4();
+  private readonly reproject = new THREE.Matrix4();
+  private readonly prevEye = new THREE.Vector3();
+  private readonly prevLook = new THREE.Vector3();
+  private readonly eye = new THREE.Vector3();
+  private readonly look = new THREE.Vector3();
+  private readonly prevOrigin = new THREE.Vector2(NaN, NaN);
+  private prevMode = '';
+  private write = 0;
   private shadow?: THREE.DirectionalLightShadow;
   private direct = 0;
   private rayWeight = 0;
@@ -299,7 +387,9 @@ class SceneTargetPass extends Pass {
     super();
     const gl = renderer.getContext();
     this.attachments = [gl.COLOR_ATTACHMENT0, gl.DEPTH_ATTACHMENT];
-    this.rays = fieldTarget(rayFormat(renderer));
+    const format = rayFormat(renderer);
+    this.rays = fieldTarget(format);
+    this.history = [fieldTarget(format), fieldTarget(format)];
     this.contact.scissorTest = true;
     this.fallbackShadow.compareFunction = THREE.LessEqualCompare;
     this.fallbackShadow.needsUpdate = true;
@@ -321,11 +411,16 @@ class SceneTargetPass extends Pass {
       ...depth, uTaps: this.steps, uInvProj: this.trace.uniforms.uInvProj, uLightV: this.trace.uniforms.uLightV,
       tKeyShadow: this.trace.uniforms.tKeyShadow, uViewToShadow: this.trace.uniforms.uViewToShadow,
       uViewToWorld: { value: camera.matrixWorld }, uHeight: { value: black },
-      uHeightHalf: new ScalarUniform(0), uOrigin: { value: new THREE.Vector2() },
+      uHeightHalf: new ScalarUniform(0), uOrigin: { value: new THREE.Vector2() }, uJitter: this.jitter,
+    });
+    this.resolve = screenShader('MgogoShaftResolve', SHAFT_RESOLVE_FRAGMENT, {
+      tCurrent: { value: this.rays.texture }, tHistory: { value: this.history[1].texture },
+      uInvProj: this.trace.uniforms.uInvProj, uReproject: { value: this.reproject },
+      uHistoryValid: this.historyValid, uFeedback: new ScalarUniform(SHAFT_FEEDBACK),
     });
     const pass = this;
     this.effects = {
-      contact: true, rays: true,
+      contact: true, rays: true, temporal: true,
       // Preserve the harness's 24/32 presets as standard/fine march quality.
       get taps() { return pass.rayTaps; },
       set taps(value: RayTaps) {
@@ -347,7 +442,16 @@ class SceneTargetPass extends Pass {
     this.gtao.setSize(Math.round(width / 2), Math.round(height / 2));
     this.contact.setSize(Math.ceil(width / 2), Math.ceil(height / 2));
     this.rays.setSize(Math.ceil(width / 4), Math.ceil(height / 4));
+    for (const target of this.history) target.setSize(Math.ceil(width / 4), Math.ceil(height / 4));
     this.resetLight();
+    this.resetTemporal('size');
+  }
+
+  /** Start a new shaft history on the next ray frame. */
+  resetTemporal(reason: TemporalReason) {
+    if (this.temporal.valid) this.temporal.resets++;
+    this.temporal.valid = false;
+    this.temporal.reason = reason;
   }
 
   private clearSubjects() {
@@ -376,6 +480,16 @@ class SceneTargetPass extends Pass {
   setSunRays(frame: Readonly<EnvFrame>, light: SolarLight, reducedMotion: boolean) {
     this.resetLight();
     this.updateProjection();
+    if (frame.mode !== this.prevMode) {
+      this.prevMode = frame.mode;
+      this.resetTemporal('mode');
+    }
+    const origin = light.terrain?.uOrigin.value;
+    if (origin && !origin.equals(this.prevOrigin)) {
+      this.prevOrigin.copy(origin);
+      this.resetTemporal('swap');
+    }
+    if (reducedMotion) this.resetTemporal('motion');
     if (frame.camera !== this.camera || !perspective(this.camera)) return;
     this.grade.uWetDay.value = light.wetDay;
     if (frame.mode !== 'close' && frame.mode !== 'cinematic') return;
@@ -480,8 +594,9 @@ class SceneTargetPass extends Pass {
     const contact = this.effects.contactActive, rays = this.effects.raysActive;
     this.copy.uniforms.uContactGain.value = contact ? 0.25 * this.direct : 0;
     this.copy.uniforms.tContact.value = contact ? this.contact.texture : this.black;
-    this.grade.uRayGain.value = rays ? 0.04 * this.rayWeight : 0;
+    this.grade.uRayGain.value = rays ? SHAFT_GAIN * this.rayWeight : 0;
     this.grade.tGodrays.value = rays ? this.rays.texture : this.black;
+    if (!rays) this.resetTemporal('inactive');
     if (contact || rays) {
       // The scene draw may have just created or refreshed the key's PCF map.
       const shadow = this.shadow, depth = shadow?.map?.depthTexture;
@@ -497,16 +612,45 @@ class SceneTargetPass extends Pass {
       }
     }
     if (contact) this.draw(renderer, this.contact, this.trace);
-    if (rays) this.draw(renderer, this.rays, this.shafts);
+    if (rays) this.drawShafts(renderer);
     if (this.needsSwap) {
       renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
       this.quad.render(renderer);
     }
   }
 
+  private drawShafts(renderer: THREE.WebGLRenderer) {
+    const cam = this.camera, t = this.temporal;
+    this.eye.setFromMatrixPosition(cam.matrixWorld);
+    this.look.set(-cam.matrixWorld.elements[8], -cam.matrixWorld.elements[9], -cam.matrixWorld.elements[10]).normalize();
+    if (t.valid && (this.eye.distanceToSquared(this.prevEye) > CUT_METRES * CUT_METRES || this.look.dot(this.prevLook) < CUT_COS)) this.resetTemporal('cut');
+    if (!this.effects.temporal) this.resetTemporal('manual');
+    // Advance the march stipple by the golden ratio so the history integrates new offsets.
+    t.frames = (t.frames + 1) % 4096;
+    this.jitter.value = this.effects.temporal ? (t.frames * 0.6180339887498949) % 1 : 0;
+    this.draw(renderer, this.rays, this.shafts);
+    this.viewProj.multiplyMatrices(this.proj, cam.matrixWorldInverse);
+    if (!this.effects.temporal) {
+      this.grade.tGodrays.value = this.rays.texture;
+      return;
+    }
+    const read = this.history[1 - this.write], write = this.history[this.write];
+    this.historyValid.value = t.valid ? 1 : 0;
+    this.reproject.multiplyMatrices(this.prevViewProj, cam.matrixWorld);
+    this.resolve.uniforms.tHistory.value = read.texture;
+    this.draw(renderer, write, this.resolve);
+    this.grade.tGodrays.value = write.texture;
+    this.write = 1 - this.write;
+    this.prevViewProj.copy(this.viewProj);
+    this.prevEye.copy(this.eye);
+    this.prevLook.copy(this.look);
+    t.valid = true;
+  }
+
   dispose() {
     this.fallbackShadow.dispose();
     this.target.dispose(); this.contact.dispose(); this.rays.dispose();
+    this.history[0].dispose(); this.history[1].dispose(); this.resolve.dispose();
     this.copy.dispose(); this.trace.dispose(); this.shafts.dispose();
     this.quad.dispose(); this.aux.dispose();
   }
@@ -1022,8 +1166,12 @@ export interface Post {
   readonly needsDepth: boolean;
   readonly effects: {
     contact: boolean; rays: boolean; taps: RayTaps;
+    /** Reprojected quarter-resolution shaft history (A/B switch; off draws the raw march). */
+    temporal: boolean;
     readonly contactActive: boolean; readonly raysActive: boolean;
   };
+  /** Optional: drop the shaft history (camera cuts are also detected from the view jump). */
+  resetTemporalHistory(): void;
   render(dt: number): void;
   setAfterDofOverlay(fn: ((renderer: THREE.WebGLRenderer, camera: THREE.Camera) => void) | null): void;
   /** On-demand GPU read. wetToe is the fractional gain in deep shadows, before per-pixel falloff. Reused result. */
@@ -1150,6 +1298,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   function setCamera(cam: THREE.Camera) {
     if (cam !== scenePass.camera) {
       scenePass.resetLight();
+      scenePass.resetTemporal('camera');
       gu.uDofK.value = 0;
       scenePass.camera = output.camera = cam;
     }
@@ -1163,6 +1312,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   fxaa.enabled = false;
   const destinations: Destination[] = [
     [scenePass.trace, scenePass.contact], [scenePass.shafts, scenePass.rays],
+    [scenePass.resolve, scenePass.history[0]], [scenePass.resolve, scenePass.history[1]],
     [scenePass.copy, composer.writeBuffer],
     [gtaoBase, gtao.gtaoRenderTarget], [gtaoFlip, gtao.gtaoRenderTarget],
     [gtao.pdMaterial, gtao.pdRenderTarget],
@@ -1171,7 +1321,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   for (let i = 0; i < bloom.nMips; i++) destinations.push([bloom.separableBlurMaterials[i], bloom.renderTargetsHorizontal[i]]);
   destinations.push([bloom.compositeMaterial, bloom.renderTargetsHorizontal[0]]);
   const targets = [scenePass.target, composer.writeBuffer, composer.readBuffer, scenePass.contact, scenePass.rays,
-    gtao.gtaoRenderTarget, gtao.pdRenderTarget, bloom.renderTargetBright, ...bloom.renderTargetsHorizontal, ...bloom.renderTargetsVertical, fsr.target];
+    ...scenePass.history, gtao.gtaoRenderTarget, gtao.pdRenderTarget, bloom.renderTargetBright, ...bloom.renderTargetsHorizontal, ...bloom.renderTargetsVertical, fsr.target];
   adapt.register(destinations, targets);
   destinations.push([output.material, composer.writeBuffer], [fxaa.material, composer.writeBuffer], [output.material, null], [fxaa.material, null]);
   fsr.register(destinations);
@@ -1242,6 +1392,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
 
   let highSamples: 2 | 4 = 4;
   function applyQuality() {
+    scenePass.resetTemporal('quality');
     scenePass.high = quality === 'high';
     gtao.enabled = !fsr.smooth && scenePass.high && aoWeight > 0.01;
     bloom.enabled = !fsr.smooth && !bloomSuppressed && quality !== 'low';
@@ -1276,6 +1427,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
     get sceneTarget() { return scenePass.target; },
     effects: scenePass.effects,
     setSunRays: scenePass.setSunRays.bind(scenePass),
+    resetTemporalHistory() { scenePass.resetTemporal('manual'); },
     setContactTargets: scenePass.setContactTargets.bind(scenePass),
     get needsDepth() {
       return gtao.enabled || (output.enabled && (gu.uDofK.value > 0 || !!output.overlay)) || scenePass.effects.contactActive || scenePass.effects.raysActive;

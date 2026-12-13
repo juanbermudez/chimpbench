@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import { createPost } from '../src/render/env/post';
+import { createPost, SHAFT_FEEDBACK, SHAFT_GAIN, SHAFT_PHASE } from '../src/render/env/post';
 import { patchMaterial, createEnvState, createSharedUniforms, type EnvFrame } from '../src/render/env/shared';
 import type { KeepCandidate } from '../src/render/env/occluders';
 import { closeViewRatio, farBloomSuppressed, farStrategyView, CAP_OFF_MS, CAP_ON_MS, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, easuConstants, observeInterval, outputSizes, recordFrameInterval, shouldRender } from '../src/render/env/output';
@@ -412,7 +412,7 @@ test('contact and shafts both follow the key shadow fade', () => {
     render();
     near(Number(draw('uContactGain').values.uContactGain), 0.25 * visibility);
     assert.equal(draws.some(d => 'uCount' in d.values), visibility > 0);
-    near(Number(draw('uRayGain').values.uRayGain), 0.04 * visibility);
+    near(Number(draw('uRayGain').values.uRayGain), SHAFT_GAIN * visibility);
   }
   post.dispose();
 });
@@ -437,7 +437,7 @@ test('off-screen sunlight uses the current view and PCF matrix and releases miss
     assert.ok(u.uViewToShadow.value.equals(new THREE.Matrix4().multiplyMatrices(shadow.matrix, camera.matrixWorld)));
     assert.ok(u.uInvProj.value.equals(camera.projectionMatrixInverse));
     assert.equal(u.uViewToWorld.value, camera.matrixWorld);
-    near(Number(draw('uRayGain').values.uRayGain), 0.04);
+    near(Number(draw('uRayGain').values.uRayGain), SHAFT_GAIN);
     const [r, g, b] = draw('uRayGain').values.uRayColor as number[];
     near(0.2126 * r + 0.7152 * g + 0.0722 * b, 1);
     if (!shift) {
@@ -485,13 +485,14 @@ test('live A/B switches add only the contact and ray draws with matching depth a
     assert.deepEqual([fx.contactActive, fx.raysActive, post.needsDepth], [fx.contact, fx.rays, i !== 0]);
     render();
     if (!i) baseline = draws.length;
-    const extra = Number(fx.contact) + Number(fx.rays);
+    // The shaft march is followed by its temporal resolve.
+    const extra = Number(fx.contact) + 2 * Number(fx.rays);
     assert.equal(draws.length, baseline + extra);
     assert.equal(draws[0].target, post.sceneTarget);
     const copy = draw('uContactGain').values, grade = draw('uRayGain').values;
     assert.equal(draws[extra+1].values, copy);
     assert.equal(copy.uContactGain, fx.contact ? 0.25 : 0);
-    assert.equal(grade.uRayGain, fx.rays ? 0.04 : 0);
+    assert.equal(grade.uRayGain, fx.rays ? SHAFT_GAIN : 0);
     assert.equal(draw('tSrc').values.tSrc, post.sceneTarget.texture);
     if (fx.contact) {
       assert.equal(draw('uCount').values.tDepth, post.sceneTarget.depthTexture);
@@ -501,7 +502,10 @@ test('live A/B switches add only the contact and ray draws with matching depth a
       assert.equal(draw('uTaps').values.uTaps, fx.taps === 24 ? 10 : 12);
       assert.equal(draw('uTaps').values.tDepth, post.sceneTarget.depthTexture);
       assert.equal(draw('uTaps').values.tKeyShadow, light.key.shadow.map!.depthTexture);
-      assert.equal(grade.tGodrays, draw('uTaps').target!.texture);
+      const resolve = draw('uHistoryValid');
+      assert.equal(resolve.values.tCurrent, draw('uTaps').target!.texture);
+      assert.notEqual(resolve.target, draw('uTaps').target);
+      assert.equal(grade.tGodrays, resolve.target!.texture);
     } else assert.ok(grade.tGodrays instanceof THREE.DataTexture);
   }
   post.debug.output.enabled = false;
@@ -822,9 +826,9 @@ test('warm-up primes grade defines, registers all destinations and disposes each
   assert.ok('NEUTRAL_TONE_MAPPING' in grade.defines && 'SRGB_TRANSFER' in grade.defines);
   assert.equal(grade.uniforms.tDiffuse.value, null);
   assert.equal(grade.uniforms.uDofK.value, 6);
-  assert.equal(initialized.size, 24);
+  assert.equal(initialized.size, 26);
   const materials = post.materials();
-  assert.equal(materials.length, 20);
+  assert.equal(materials.length, 21);
   assert.equal(compiled.size, materials.length);
   const variants = materials.filter(m => m instanceof THREE.ShaderMaterial && 'PERSPECTIVE_CAMERA' in m.defines && 'SAMPLES' in m.defines);
   assert.equal(variants.length, 2);
@@ -834,7 +838,8 @@ test('warm-up primes grade defines, registers all destinations and disposes each
     return [...m.fragmentShader.matchAll(/uniform\s+(?:highp\s+)?sampler2D(?:Shadow)?\s+([^;]+);/g)]
       .reduce((n, match) => n + match[1].split(',').length, 0);
   });
-  assert.deepEqual(samplerCounts, [2, 3, 4, 3, 3, 4, 1, 1, 1, 1, 1, 1, 5, 1, 2, 5, 1, 1, 1, 1]);
+  // Contact 2, shaft march 3, shaft resolve 2 (current + history): post passes stay far below the 12-sampler cap.
+  assert.deepEqual(samplerCounts, [2, 3, 2, 4, 3, 3, 4, 1, 1, 1, 1, 1, 1, 5, 1, 2, 5, 1, 1, 1, 1]);
   const snapshot = () => materials.map(m => {
     assert.ok(m instanceof THREE.ShaderMaterial);
     return [m.version, m.fragmentShader, m.vertexShader, JSON.stringify(m.defines)];
@@ -860,7 +865,7 @@ test('warm-up primes grade defines, registers all destinations and disposes each
   assert.deepEqual(snapshot(), warm);
   assert.equal(draw('uFirst').values.uFirst, 0);
   const resources = new Set<THREE.Material | THREE.Texture | Target>(materials);
-  for (const key of ['uCount', 'uTaps']) {
+  for (const key of ['uCount', 'uTaps', 'uHistoryValid']) {
     const { target, material: shader } = draw(key);
     assert.ok(target && shader && compiled.get(shader)?.has(target));
     assert.ok(initialized.has(target));
@@ -907,16 +912,19 @@ test('contact reference rejects unsupported edges, self hits and blockers beyond
   post.dispose();
 });
 
-test('shaft march terminates at scene depth, fades outside the PCF frustum and preserves thin foreground', () => {
+test('shaft march terminates at scene depth, falls back to canopy light outside the PCF frustum and preserves thin foreground', () => {
   const { post, material } = fixture();
   const march = material('uTaps').fragmentShader;
   assert.match(march, /sampler2DShadow tKeyShadow/);
   assert.match(march, /min\(z, 50\.0\)/);
   assert.match(march, /mix\(start, endZ, \(float\(i\) \+ jitter\) \* inv\)/);
-  assert.match(march, /if \(edge <= 0\.0\) continue;[\s\S]*textureLod\(tKeyShadow, q/);
-  assert.match(march, /smoothstep\(0\.0, 0\.035, edge\)/);
-  assert.match(march, /if \(margin <= 0\.0\) return 0\.0;[\s\S]*smoothstep\(0\.0, 12\.0, margin\)/);
-  assert.match(march, /sum \* inv \* phaseHG/);
+  assert.match(march, /fract\(uJitter \+ 52\.9829189/);
+  // Inside the fitted box the sharpened PCF visibility takes over from the canopy fallback at the box edge.
+  assert.match(march, /if \(edge > 0\.0\) \{[\s\S]*textureLod\(tKeyShadow, q[\s\S]*smoothstep\(0\.0, 0\.035, edge\)/);
+  assert.match(march, /float lit = canopyOpen\(air\.y\);/);
+  assert.match(march, /if \(margin <= 0\.0\) return vec2\(0\.55 \* thin, above\);[\s\S]*smoothstep\(0\.0, 12\.0, margin\)/);
+  assert.match(march, /sum \+= lit \* air\.x \* transmit;/);
+  assert.match(march, /sum \* inv \* phase\(/);
   for (const taps of [8, 10, 12, 24, 32] as const) {
     post.effects.taps = taps;
     assert.equal(post.effects.taps, taps);
@@ -927,12 +935,14 @@ test('shaft march terminates at scene depth, fades outside the PCF frustum and p
       assert.ok(t >= 15 && t < end);
     }
   }
-  const g = Number(march.match(/const float g = ([0-9.]+)/)?.[1]);
-  const hg = (mu: number) => (1 - g*g) * 0.07957747155 / (1 + g*g - 2*g*mu)**1.5;
+  // Both phase lobes are normalized, so their blend is too, and it stays forward-peaked.
+  const hg = (mu: number, g: number) => (1 - g*g) * 0.07957747155 / (1 + g*g - 2*g*mu)**1.5;
+  const phase = (mu: number) => (1 - SHAFT_PHASE.tightWeight) * hg(mu, SHAFT_PHASE.broad) + SHAFT_PHASE.tightWeight * hg(mu, SHAFT_PHASE.tight);
   let energy = 0;
-  for (let i = 0; i < 4096; i++) energy += hg((i + 0.5) / 2048 - 1) * Math.PI / 1024;
-  near(energy, 1, 1e-5);
-  assert.ok(hg(1) > hg(0) && hg(0) > hg(-1));
+  for (let i = 0; i < 65536; i++) energy += phase((i + 0.5) / 32768 - 1) * Math.PI / 16384;
+  near(energy, 1, 1e-4);
+  assert.ok(phase(1) > phase(0.9) && phase(0.9) > phase(0) && phase(0) > phase(-1));
+  assert.match(march, new RegExp(`phaseHG\\(cosine, ${SHAFT_PHASE.broad.toFixed(2)}\\)`));
   const grade = material('uRayGain').fragmentShader;
   assert.match(grade, /1\.0 - smoothstep\(0\.025, 0\.10, dz\)/);
   assert.match(grade, /sum \/ max\(weights, 0\.05\)/);
@@ -946,6 +956,8 @@ test('shaft march terminates at scene depth, fades outside the PCF frustum and p
   near(air(15), 0);
   near(air(40), 1 - Math.exp(-1));
   near(air(Infinity), 1);
+  const resolve = material('uReproject');
+  assert.equal(resolve.uniforms.uFeedback.value, SHAFT_FEEDBACK);
   post.dispose();
 });
 

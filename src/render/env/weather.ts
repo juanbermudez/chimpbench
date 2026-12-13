@@ -21,18 +21,33 @@ float groundAt( vec2 xz ) {
 }
 `;
 
+/** Volumetric air (m): humid valley air thins with height above the local ground over this scale,
+ * all air thins with height above the river over AIR_THIN_SCALE, and ground this far above the river
+ * counts as ridge. Design assumptions (stylization) for the dawn and dusk shaft march. */
+export const MIST_SCALE = 5, AIR_THIN_SCALE = 70, RIDGE_RISE = 28;
+
 // Used by the volumetric pass. The field window slides, so the last height
 // texel must never turn into a flat mist shelf beyond the surveyed terrain.
+// terrainAir returns (density, height above ground). Outside the window, or
+// without a height texture, density keeps only the thin base and the height
+// falls back to height above the river.
 export const TERRAIN_MIST_GLSL = /* glsl */`
   uniform highp sampler2D uHeight;
   uniform float uHeightHalf;
   uniform vec2 uOrigin;
-  float terrainMist(vec3 world) {
+  vec2 terrainAir(vec3 world) {
+    float above = world.y - ${WATER_LEVEL.toFixed(2)};
+    float thin = exp(-max(above, 0.0) / ${AIR_THIN_SCALE.toFixed(1)});
     vec2 q = world.xz - uOrigin;
     float margin = uHeightHalf - max(abs(q.x), abs(q.y));
-    if (margin <= 0.0) return 0.0;
+    if (margin <= 0.0) return vec2(0.55 * thin, above);
     float ground = textureLod(uHeight, (q + uHeightHalf + 0.5) / (2.0 * uHeightHalf + 1.0), 0.0).r;
-    return smoothstep(0.0, 12.0, margin) * (1.0 - smoothstep(0.0, 6.0, world.y - ground));
+    float h = world.y - ground;
+    // Low, humid valley air holds the warm morning scatter; ridge-top air keeps a third of it.
+    float valley = 1.0 - smoothstep(4.0, ${RIDGE_RISE.toFixed(1)}, ground - ${WATER_LEVEL.toFixed(2)});
+    float humid = exp(-max(h, 0.0) / ${MIST_SCALE.toFixed(1)}) * mix(0.35, 1.0, valley);
+    float w = smoothstep(0.0, 12.0, margin);
+    return vec2(0.55 * thin + w * 1.6 * humid, mix(above, h, w));
   }`;
 
 const RAIN_MAX = { high: 16000, medium: 10000, low: 5000 } as const;

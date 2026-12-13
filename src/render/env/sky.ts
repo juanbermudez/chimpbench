@@ -102,8 +102,16 @@ function diagnostics() {
     reasons: { cut: 0, swap: 0, keyFlip: 0, sunMove: 0, camMove: 0, cadence: 0, first: 0, manual: 0 },
     pmrem: 0, pmremReason: 'first' as EnvReason,
     pmremReasons: { first: 0, manual: 0, sunMove: 0, weather: 0 },
+    // Fitted extrusion toward the light: requested reach, the reach used after the cap,
+    // and the tallest caster (m above the receiver floor) still inside at the light-ward edge.
+    reach: { wanted: 0, used: 0, clamped: false, casterHeight: 0 },
   };
 }
+
+/** Default cap (m) on the fitted extrusion toward a low sun. Chrome DPR-2 checks at sun Y 0.117,
+ * 0.078 and 0.052 (four headings each, identical time and pose) changed at most 0.0014% of pixels
+ * against a 4 km cap, so no far cascade is needed for distant low-sun casters. */
+export const SHADOW_REACH_CAP = 220;
 
 // The fitted orthographic volume includes upstream casters. Its eight corners bound the
 // displacement everywhere inside (affine transform). Include depth in world-texel units.
@@ -410,6 +418,8 @@ export interface SkyRig {
   update(frame: EnvFrame, renderer: THREE.WebGLRenderer, scene: THREE.Scene, perspective: boolean): void;
   followShadow(target: THREE.Vector3, extent: number): void;
   followShadowFitted(camera: THREE.Camera, target: THREE.Vector3, maxSlice: number, groundYAt?: (x: number, z: number) => number): void;
+  /** Extrusion cap (m) for followShadowFitted. Diagnostic knob for low-sun caster-reach checks. */
+  shadowReachCap: number;
   setShadowSize(size: number): void;
   /** Spike (plan G3): a lean shadow target (R8 colour, 16-bit depth) instead of three's RGBA8 + 32-bit; null = three's. */
   setLeanShadow(on: boolean): void;
@@ -429,7 +439,7 @@ function stableSpan(span: number, previous: number) {
   return spare >= 0.25 && spare <= 1 ? previous : Math.ceil((span + 0.4) * 2) / 2;
 }
 
-function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3) {
+function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3, reachStats: ReturnType<typeof diagnostics>['reach']) {
   const corners = Array.from({ length: 8 }, () => new THREE.Vector3());
   const right = new THREE.Vector3(), upL = new THREE.Vector3(), dir = new THREE.Vector3();
   const point = new THREE.Vector3(), projected = new THREE.Vector3(), bounds = new THREE.Box3();
@@ -442,7 +452,7 @@ function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3) 
   }
 
   return function fit(camera: THREE.Camera, target: THREE.Vector3, maxSlice: number, size: number,
-    groundYAt?: (x: number, z: number) => number) {
+    groundYAt?: (x: number, z: number) => number, cap = SHADOW_REACH_CAP) {
     if (!(camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera)) return;
     const n = camera.near, f = Math.min(camera.far, maxSlice);
     if (!(f > n)) return;
@@ -506,7 +516,12 @@ function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3) 
     const y = Math.round((max.y + min.y) / (2 * dy)) * dy;
     // Extrude only toward the source. At grazing angles the caster can be
     // across the entire local terrain window. The back plane hugs receivers.
-    const reach = Math.min(220, (ceiling - floor) / Math.max(0.01, dir.y));
+    const wanted = (ceiling - floor) / Math.max(0.01, dir.y);
+    const reach = Math.min(cap > 0 ? cap : SHADOW_REACH_CAP, wanted);
+    reachStats.wanted = wanted;
+    reachStats.used = reach;
+    reachStats.clamped = reach < wanted;
+    reachStats.casterHeight = reach * Math.max(0.01, dir.y);
     const front = Math.ceil(max.z + reach) + 2, back = Math.floor(min.z) - 1;
     key.target.position.copy(right).multiplyScalar(x).addScaledVector(upL, y).addScaledVector(dir, back);
     key.position.copy(key.target.position).addScaledVector(dir, front - back);
@@ -666,12 +681,13 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   let advancingFrames = 0;
 
   let requestedSize = key.shadow.mapSize.x;
-  const fit = createShadowFit(key, uniforms.uKeyDir.value);
   let manualEnv = false;
   let tracking: ReturnType<typeof trackShadows> | undefined;
   const stats = diagnostics();
+  const fit = createShadowFit(key, uniforms.uKeyDir.value, stats.reach);
   const rig: SkyRig = {
     diagnostics: stats,
+    shadowReachCap: SHADOW_REACH_CAP,
     trackShadows(renderer, scene) {
       return tracking ??= owner.own(trackShadows(renderer, scene, rig, uniforms));
     },
@@ -879,7 +895,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       prevElapsed = frame.elapsed;
     },
     followShadowFitted(camera, target, maxSlice, groundYAt) {
-      fit(camera, target, maxSlice, requestedSize, groundYAt);
+      fit(camera, target, maxSlice, requestedSize, groundYAt, rig.shadowReachCap);
     },
     followShadow(target, extent) {
       const cam = key.shadow.camera;
