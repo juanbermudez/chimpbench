@@ -4,6 +4,8 @@
 export const INTERNAL_RATIO = { high: 1.2, medium: 1.0, low: 0.85 } as const;
 /** The auto-quality step inside 'high' before it drops to 'medium'. */
 export const HIGH_STEP_RATIO = 1.05;
+/** Smooth keeps one internal pixel per CSS pixel and presents every display frame. */
+export const SMOOTH_RATIO = 1.00;
 export const MAX_NATIVE_RATIO = 2;
 
 // Count rendered intervals (not raw rAF callbacks). Each interval belongs to the window in which it ends.
@@ -70,10 +72,10 @@ export function easuConstants(inW: number, inH: number, outW: number, outH: numb
 // Frame pacing (plan §4.3, [R6]): a GPU-bound 12–15 ms frame on a 120 Hz display lands on an uneven 8.3 / 16.7 ms
 // cadence; rendering the 3D view every other display frame gives an even 60 Hz. The display interval is the 10th
 // percentile of recent rAF intervals (dropped frames do not stretch it).
-export interface PaceState { ring: Float64Array; sorted: Float64Array; n: number; displayMs: number; capped: boolean; lastRender: number }
+export interface PaceState { ring: Float64Array; sorted: Float64Array; n: number; displayMs: number; capped: boolean; lastRender: number; smoothUncapped?: boolean }
 export const CAP_ON_MS = 1000 / 105, CAP_OFF_MS = 1000 / 90, TARGET_MS = 1000 / 60;
 
-export function createPace(): PaceState { return { ring: new Float64Array(64), sorted: new Float64Array(64), n: 0, displayMs: TARGET_MS, capped: false, lastRender: -1e9 }; }
+export function createPace(smoothUncapped = false): PaceState { return { smoothUncapped, ring: new Float64Array(64), sorted: new Float64Array(64), n: 0, displayMs: TARGET_MS, capped: false, lastRender: -1e9 }; }
 
 /** Records one rAF interval (ms). Every 16 samples: the display interval and the cap state (with hysteresis). */
 export function observeInterval(s: PaceState, ms: number): void {
@@ -90,8 +92,8 @@ export function observeInterval(s: PaceState, ms: number): void {
   else if (s.capped && s.displayMs > CAP_OFF_MS) s.capped = false;
 }
 
-/** Whether this rAF should render the 3D view. capOn: the user setting (on by default). */
-export function shouldRender(s: PaceState, now: number, capOn: boolean): boolean {
-  if (!capOn || !s.capped || now - s.lastRender >= TARGET_MS - s.displayMs * 0.5) { s.lastRender = now; return true; }
+/** Keep observing display cadence while Smooth bypasses the user cap, ready for a switch back. */
+export function shouldRender(s: PaceState, now: number, capOn: boolean, smooth = s.smoothUncapped): boolean {
+  if (smooth || !capOn || !s.capped || now - s.lastRender >= TARGET_MS - s.displayMs * 0.5) { s.lastRender = now; return true; }
   return false;
 }

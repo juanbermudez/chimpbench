@@ -309,6 +309,58 @@ test('camera and sun compact signed crown tags independently, including identica
   culler.dispose();
 });
 
+test('steady and held light frames reuse the caster buffers and defer trim changes until refresh', () => {
+  const culler = createCuller(createGrid(32, 8));
+  const camera = new THREE.OrthographicCamera(-6, 6, 6, -6, 0.1, 50);
+  camera.position.z = 10;
+  const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial(), 4);
+  for (let i = 0; i < 4; i++) mesh.setMatrixAt(i, new THREE.Matrix4().makeTranslation(i < 2 ? 1 : 20, 0, 0));
+  mesh.castShadow = true;
+  const kind = culler.add(mesh);
+  const light = new THREE.DirectionalLight();
+  light.position.set(0, 0, 10);
+  light.shadow.mapSize.setScalar(2560);
+  const update = (refresh = true) => culler.update(camera, light, false, 30, refresh);
+  update();
+  const { visS, shadow } = kind;
+  assert.ok(shadow);
+  const matrices = shadow.instanceMatrix.array, version = shadow.instanceMatrix.version;
+  const pitch = 10 / 2560;
+  for (let i = 0; i < 240; i++) {
+    light.position.x = light.target.position.x = i / 240 * pitch * 0.2;
+    update(i % 2 === 0);
+    assert.equal(shadow.instanceMatrix.array, matrices);
+    assert.equal(kind.visS, visS);
+  }
+  assert.equal(culler.stats().lightScans, 1);
+  assert.equal(shadow.instanceMatrix.version, version);
+  light.position.x = light.target.position.x = pitch * 0.3;
+  update();
+  assert.equal(culler.stats().lightScans, 2, 'movement accumulates against the last scan');
+  mesh.userData.keep = 0.5;
+  camera.position.x = 20;
+  update(false);
+  assert.equal(shadow.count, 2);
+  assert.equal(kind.colour.count, 1);
+  assert.equal(kind.colour.instanceMatrix.array[12], 20);
+  update();
+  assert.equal(shadow.count, 1);
+  assert.equal(culler.stats().lightScans, 2, 'deferred trim reuses previous visibility');
+  light.position.x = light.target.position.x = 20;
+  update(false);
+  assert.equal(matrices[12], 1);
+  update();
+  assert.equal(matrices[12], 20);
+  light.shadow.camera.left = -24;
+  light.shadow.camera.updateProjectionMatrix();
+  update();
+  assert.equal(shadow.count, 2, 'extent change admits the second cell');
+  light.target.position.x = 19;
+  update();
+  assert.equal(culler.stats().lightScans, 5);
+  culler.dispose();
+});
+
 test('rooted blade profiles preserve seed draws, bounds, fern and litter UVs and collapse motion with density', () => {
   const owner = new Owner(), atlas = new THREE.Texture();
   const kit = vegetationFromTextures(48, shared(), owner, true, { atlas, leafDetail: atlas, bark: atlas, barkNormal: atlas });

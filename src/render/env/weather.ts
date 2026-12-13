@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { HAZE_START_PERSPECTIVE, WATER_LEVEL, Owner, rng, type EnvFrame, type SharedUniforms } from './shared';
-import { ScalarUniform } from './sky';
+import { FLASH_COLOR, ScalarUniform, type SkyRig } from './sky';
 import { createGlowTexture } from './textures';
 
 /** Perspective sun shafts reach ~63% of full glow this far (m) beyond the haze start, ~98% at twice it. Design assumption
@@ -21,13 +21,30 @@ float groundAt( vec2 xz ) {
 }
 `;
 
+// Used by the volumetric pass. The field window slides, so the last height
+// texel must never turn into a flat mist shelf beyond the surveyed terrain.
+export const TERRAIN_MIST_GLSL = /* glsl */`
+  uniform highp sampler2D uHeight;
+  uniform float uHeightHalf;
+  uniform vec2 uOrigin;
+  float terrainMist(vec3 world) {
+    vec2 q = world.xz - uOrigin;
+    float margin = uHeightHalf - max(abs(q.x), abs(q.y));
+    if (margin <= 0.0) return 0.0;
+    float ground = textureLod(uHeight, (q + uHeightHalf + 0.5) / (2.0 * uHeightHalf + 1.0), 0.0).r;
+    return smoothstep(0.0, 12.0, margin) * (1.0 - smoothstep(0.0, 6.0, world.y - ground));
+  }`;
+
 const RAIN_MAX = { high: 16000, medium: 10000, low: 5000 } as const;
 const SPLASH_MAX = { high: 2600, medium: 1600, low: 700 } as const;
+
+type RainLight = Pick<SkyRig, 'hemi' | 'flash'>;
 
 export interface Weather {
   group: THREE.Group;
   update(frame: EnvFrame): void;
   suppressShafts(on: boolean): void;
+  setLitRain(on: boolean, light?: RainLight): void;
   /** Field view: sun shafts move to the new window's canopy gaps (C5b). */
   setShafts(sites: THREE.Vector3[]): void;
 }
@@ -51,7 +68,11 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   for (let i = 0; i < rainSeeds.length; i++) rainSeeds[i] = random();
   rainGeometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(rainSeeds, 4));
   rainGeometry.instanceCount = 0;
+  const litRain = new ScalarUniform(0);
+  const defaultFlash = new THREE.Color(FLASH_COLOR);
+  let lighting: RainLight | undefined;
   const rainUniforms = {
+    uLitRain: litRain,
     uTime: uniforms.uTime, uHeight: uniforms.uHeight, uHeightHalf: uniforms.uHeightHalf, uOrigin: uniforms.uOrigin,
     uGround: uniforms.uGround, uGroundHalf: uniforms.uGroundHalf, uKeyDir: uniforms.uKeyDir, uKeyColor: uniforms.uKeyColor,
     uBoxCenter: { value: new THREE.Vector3() }, uBoxSize: { value: new THREE.Vector3(80, 40, 80) },
@@ -67,6 +88,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       uniform float uFall; uniform float uLength; uniform float uPixelWorld; uniform float uOrtho; uniform vec3 uViewDir;
       uniform sampler2D uGround; uniform float uGroundHalf;
       uniform vec3 uKeyDir, uKeyColor, uColor;
+      uniform float uLitRain;
       varying vec2 vQ; varying float vFade; varying vec3 vColor;
       ${HEIGHT_GLSL}
       void main() {
@@ -95,7 +117,10 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
         vec3 dir = normalize( vec3( uWindVec.x, - fall, uWindVec.z ) );
         vec3 view = uOrtho > 0.5 ? uViewDir : normalize( p - cameraPosition );
         float phase = max( dot( view, uKeyDir ), 0.0 );
-        vColor = uColor * ( 0.78 + 0.65 * phase * phase ) + uKeyColor * ( 0.15 + 0.8 * phase * phase );
+        float forward = phase * phase;
+        float glint = forward * forward * ( 0.65 + aSeed.w );
+        float direct = mix( 0.15 + 0.8 * forward, openSky * ( 0.06 + 1.45 * glint ), uLitRain );
+        vColor = uColor * ( 0.78 + 0.65 * forward ) + uKeyColor * direct;
         // Project the falling axis, including the change in clip W along it. Bound the far endpoint
         // in pixels even for a drop moving toward the lens, then extrude perpendicular in view XY.
         vec3 axis = mat3( viewMatrix ) * dir;
@@ -141,6 +166,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   const splashUniforms = {
     uTime: uniforms.uTime, uHeight: uniforms.uHeight, uHeightHalf: uniforms.uHeightHalf, uOrigin: uniforms.uOrigin,
     uBoxCenter: rainUniforms.uBoxCenter, uBoxSize: rainUniforms.uBoxSize, uColor: rainUniforms.uColor, uOpacity: new ScalarUniform(0),
+    uLitRain: litRain, uWet: uniforms.uWet,
     uPixelWorld: rainUniforms.uPixelWorld, uSpeck: { value: 1 },
   };
   const splashMaterial = owner.own(new THREE.ShaderMaterial({
@@ -148,15 +174,18 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
     vertexShader: /* glsl */`
       attribute vec4 aSeed;
       uniform float uTime; uniform vec3 uBoxCenter; uniform vec3 uBoxSize; uniform float uPixelWorld; uniform float uSpeck;
-      varying vec2 vQ; varying float vAge, vPhase;
+      varying vec2 vQ; varying float vAge, vPhase, vWet;
       ${HEIGHT_GLSL}
+      uniform float uWet;
       float h1( float n ) { return fract( sin( n ) * 43758.5453 ); }
       void main() {
         float period = 0.45 + aSeed.w * 0.3;
         float cycle = floor( uTime / period + aSeed.z );
         vAge = fract( uTime / period + aSeed.z );
         vec2 xz = uBoxCenter.xz + ( vec2( h1( cycle * 1.7 + aSeed.x * 91.0 ), h1( cycle * 2.3 + aSeed.y * 57.0 ) ) - 0.5 ) * uBoxSize.xz * 0.8;
-        float y = max( groundAt( xz ), ${WATER_LEVEL.toFixed(2)} ) + 0.03;
+        float ground = groundAt( xz );
+        float y = max( ground, ${WATER_LEVEL.toFixed(2)} ) + 0.03;
+        vWet = max( uWet, 1.0 - smoothstep( 0.0, 0.15, ground - ${WATER_LEVEL.toFixed(2)} ) );
         float r = mix( 0.04 + vAge * 0.12, max( 0.05, uPixelWorld * 1.6 ), uSpeck );
         vQ = vec2( position.x, position.y * 2.0 - 1.0 );
         vPhase = 6.2831853 * fract( aSeed.x + cycle * 0.618 );
@@ -165,15 +194,20 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       }`,
     fragmentShader: /* glsl */`
       uniform vec3 uColor; uniform float uOpacity; uniform float uSpeck;
-      varying vec2 vQ; varying float vAge, vPhase;
+      varying vec2 vQ; varying float vAge, vPhase, vWet;
+      uniform float uLitRain;
       void main() {
         float d = length( vQ );
         // Close: a thin, quickly fading ring plus a splash crown. Strategy view: a soft speck (rings read as glyphs).
-        float ring = smoothstep( 0.8, 0.9, d ) * ( 1.0 - smoothstep( 0.92, 1.0, d ) ) * ( 1.0 - uSpeck );
-        if ( ring > 0.0 ) {
+        float ring = 0.0;
+        if ( uSpeck < 0.5 && d > 0.55 && d < 1.0 ) {
           float angle = atan( vQ.y, vQ.x );
           float rim = sin( 7.0 * angle + vPhase ) + 0.6 * sin( 11.0 * angle - vPhase );
-          ring *= smoothstep( -0.9, -0.15, rim );
+          // Shift the contour itself, with a seeded long axis and smaller lobes.
+          float wave = 0.052 * cos( 2.0 * angle + vPhase ) + 0.022 * rim;
+          float r = d + uLitRain * ( 0.10 + wave * ( 1.0 - 0.4 * vAge ) );
+          ring = smoothstep( 0.8, 0.9, r ) * ( 1.0 - smoothstep( 0.92, 1.0, r ) );
+          ring *= smoothstep( -0.9, -0.15, rim ) * mix( 1.0, smoothstep( 0.1, 0.9, vWet ), uLitRain );
         }
         float core = ( 1.0 - smoothstep( 0.0, 0.45, d ) ) * ( 1.0 - smoothstep( 0.0, 0.3, vAge ) );
         gl_FragColor = vec4( uColor, ( ring * 0.45 + core * 0.6 ) * ( 1.0 - vAge ) * ( 1.0 - vAge ) * uOpacity );
@@ -263,7 +297,9 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
         float width = aSite.z * ( 1.0 + position.y * 0.6 );
         vec3 world = base + axis * position.y * len + side * position.x * width;
         vQ = position.xy;
-        vFlicker = 0.65 + 0.35 * sin( uTime * 0.37 + aSite.w * 40.0 ) * sin( uTime * 0.23 + aSite.w * 17.0 );
+        vec2 edge = abs( aSite.xy - uOrigin );
+        float support = smoothstep( 0.0, 12.0, uHeightHalf - max( edge.x, edge.y ) );
+        vFlicker = support * ( 0.65 + 0.35 * sin( uTime * 0.37 + aSite.w * 40.0 ) * sin( uTime * 0.23 + aSite.w * 17.0 ) );
         vec4 mv = viewMatrix * vec4( world, 1.0 );
         vDepth = - mv.z; // affine in the quad, so the interpolated view depth is exact per fragment
         gl_Position = projectionMatrix * mv;
@@ -294,6 +330,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   let shaftTarget = 1, shaftWeight = 1;
   return {
     group,
+    setLitRain(on, light) { litRain.value = on ? 1 : 0; lighting = light; },
     suppressShafts(on) { shaftTarget = on ? 0 : 1; },
     setShafts(next) {
       const n = Math.min(SHAFT_CAP, next.length);
@@ -333,8 +370,19 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       // The strategy box is ~12× the volume of the close box; fewer, fainter streaks keep the forest legible.
       rainGeometry.instanceCount = Math.floor(RAIN_MAX[frame.quality] * Math.min(1, rainAmount * 1.2) * (ortho ? 0.6 : 1));
       rain.visible = rainGeometry.instanceCount > 0;
-      const lit = 0.25 + env.daylight * 0.75 + env.flash * 2;
-      rainUniforms.uColor.value.setRGB(0.66, 0.72, 0.78).multiplyScalar(lit);
+      const sky = rainUniforms.uColor.value;
+      const daylight = 0.25 + env.daylight * 0.75;
+      if (litRain.value) {
+        // Cool skylight in heavy cloud, with the key glint evaluated per drop.
+        const storm = env.cloud * rainAmount;
+        sky.setRGB(0.66 - 0.22 * storm, 0.72 - 0.15 * storm, 0.78 - 0.06 * storm);
+        if (lighting) sky.lerp(lighting.hemi.color, 0.25);
+        sky.multiplyScalar(daylight);
+        const flashColor = lighting?.flash.color ?? defaultFlash;
+        sky.r += flashColor.r * env.flash * 2;
+        sky.g += flashColor.g * env.flash * 2;
+        sky.b += flashColor.b * env.flash * 2;
+      } else sky.setRGB(0.66, 0.72, 0.78).multiplyScalar(daylight + env.flash * 2);
       rainUniforms.uOpacity.value = 0.3;
       splashGeometry.instanceCount = Math.floor(SPLASH_MAX[frame.quality] * Math.min(1, rainAmount * 1.3));
       splashes.visible = splashGeometry.instanceCount > 0;

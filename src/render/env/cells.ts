@@ -98,7 +98,7 @@ interface Stream { name: string; itemSize: number; src: Float32Array; colour: TH
 export interface CulledKind {
   name: string; colour: THREE.InstancedMesh; shadow: THREE.InstancedMesh | null;
   total: number; tris: number; start: Uint32Array; boxes: Float32Array; streams: Stream[];
-  maxDist: number; visC: Uint8Array; visS: Uint8Array; countC: number; countS: number;
+  maxDist: number; visC: Uint8Array; visS: Uint8Array; shadowPending: boolean; countC: number; countS: number;
   /** Every source instance matrix (cell order), for the cull probe. */
   matrices: Float32Array;
 }
@@ -119,7 +119,7 @@ export interface Culler {
   /** Camera-visible cells (no distance limit), bumped `version` on change (fruit packs by it). */
   cameraCells: Uint8Array; version: number;
   /** Diagnostics: submitted triangles (k) per pass and per kind; last re-pack cost. */
-  stats(): { color: number; shadow: number; byKind: Record<string, { color: number; shadow: number }>; repackMs: number; repacks: number };
+  stats(): { color: number; shadow: number; byKind: Record<string, { color: number; shadow: number }>; repackMs: number; repacks: number; lightScans: number };
   enabled: boolean;
   dispose(): void;
 }
@@ -149,8 +149,22 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
     clips.push(clip);
     return clip;
   }
-  const state = { version: 0, repackMs: 0, repacks: 0, enabled: true, lastEnabled: true };
+  const state = { version: 0, repackMs: 0, repacks: 0, lightScans: 0, enabled: true, lastEnabled: true };
   const E = new THREE.Vector3();
+  const candidatePlanes = new Float32Array(24);
+  let lastGuard = -1;
+
+  // Compare with the last *scan*, so repeated small pans accumulate. A change in
+  // orientation always invalidates the cache, even far from the world origin.
+  function lightMoved(light: THREE.DirectionalLight, guard: number) {
+    const sc = light.shadow.camera, size = light.shadow.mapSize;
+    const tolerance = Math.min(GUARD_IN / 8, (sc.right - sc.left) / size.x, (sc.top - sc.bottom) / size.y) * 0.25;
+    if (guard !== lastGuard) return true;
+    for (let i = 0; i < 24; i++) {
+      if (i % 4 === 3 ? Math.abs(candidatePlanes[i] - lightPlanes[i]) > tolerance : candidatePlanes[i] !== lightPlanes[i]) return true;
+    }
+    return false;
+  }
 
   function planesOf(cam: THREE.Camera, out: Float32Array) {
     m.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
@@ -230,8 +244,9 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
     mesh.frustumCulled = false;   // cells cull; the whole-map bounding sphere never rejected anything anyway
     const tris = (geo.index ? geo.index.count : geo.attributes.position.count) / 3;
     const kind: CulledKind = { name: mesh.name, colour: mesh, shadow, total, tris, start, boxes, streams, maxDist: opts.maxDist ?? 0,
-      visC: new Uint8Array(cells), visS: new Uint8Array(cells), countC: -1, countS: -1, matrices: streams[0].src };
+      visC: new Uint8Array(cells), visS: new Uint8Array(cells), shadowPending: false, countC: -1, countS: -1, matrices: streams[0].src };
     kinds.push(kind);
+    if (shadow) lastGuard = -1;
     repack(kind, true, true);
     return kind;
   }
@@ -267,6 +282,7 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
     const t0 = performance.now();
     camera.updateMatrixWorld();
     planesOf(camera, camPlanes);
+    let scan = false;
     if (shadowUpdate) {
       // The light's shadow camera as three will place it this frame (its own matrices update only during the render).
       light.updateMatrixWorld(); light.target.updateMatrixWorld();
@@ -274,19 +290,33 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
       sc.position.setFromMatrixPosition(light.matrixWorld);
       sc.lookAt(E.setFromMatrixPosition(light.target.matrixWorld));
       sc.updateMatrixWorld();
-      planesOf(sc, lightPlanes);
+      planesOf(sc, candidatePlanes);
+      scan = lightMoved(light, gOut);
+      if (scan) {
+        lightPlanes.set(candidatePlanes);
+        lastGuard = gOut;
+        state.lightScans++;
+      }
     }
     const cx = camera.position.x, cz = camera.position.z;
     const toggled = state.enabled !== state.lastEnabled;
     state.lastEnabled = state.enabled;
     if (updateVisible(allBoxes, cells, camPlanes, cameraCells, 0, cx, cz, gOut)) state.version++;
     let did = false;
-    for (const k of kinds) {
+    for (let i = 0; i < kinds.length; i++) {
+      const k = kinds[i];
       const c = updateVisible(k.boxes, cells, camPlanes, k.visC, perspective ? k.maxDist : 0, cx, cz, gOut);
-      const s = shadowUpdate && k.shadow ? updateVisible(k.boxes, cells, lightPlanes, k.visS, 0, cx, cz, gOut) : false;
+      const s = scan && k.shadow ? updateVisible(k.boxes, cells, lightPlanes, k.visS, 0, cx, cz, gOut) : false;
       const keepChanged = k.colour.userData.keepApplied !== k.colour.userData.keep;
-      if (!shadowUpdate && k.shadow && (toggled || keepChanged)) k.visS.fill(255);
-      if (c || s || toggled || keepChanged) { repack(k, c || toggled || keepChanged, shadowUpdate && (s || toggled || keepChanged)); did = true; k.colour.userData.keepApplied = k.colour.userData.keep; }
+      const dirty = toggled || keepChanged;
+      if (dirty && k.shadow) k.shadowPending = true;
+      const rebuild = shadowUpdate && (s || k.shadowPending);
+      if (c || dirty || rebuild) {
+        repack(k, c || dirty, rebuild);
+        if (rebuild) k.shadowPending = false;
+        did = true;
+        k.colour.userData.keepApplied = k.colour.userData.keep;
+      }
     }
     if (did) { state.repacks++; state.repackMs = performance.now() - t0; }
   }
@@ -303,7 +333,7 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
         byKind[k.name] = { color: Math.round(c / 1000), shadow: Math.round(s / 1000) };
         color += c; shadow += s;
       }
-      return { color: Math.round(color / 1000), shadow: Math.round(shadow / 1000), byKind, repackMs: Math.round(state.repackMs * 100) / 100, repacks: state.repacks };
+      return { color: Math.round(color / 1000), shadow: Math.round(shadow / 1000), byKind, repackMs: Math.round(state.repackMs * 100) / 100, repacks: state.repacks, lightScans: state.lightScans };
     },
     dispose() { for (const c of clips) c.dispose(); for (const k of kinds) if (k.shadow) { k.shadow.geometry.dispose(); k.shadow.dispose(); } },
   };

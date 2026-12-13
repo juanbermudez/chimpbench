@@ -82,6 +82,7 @@ export class ScalarUniform implements THREE.IUniform<number> {
 }
 
 export interface SkyRig {
+  readonly terrain: Pick<SharedUniforms, 'uHeight' | 'uHeightHalf' | 'uOrigin'>;
   readonly canopyBounce: THREE.Vector4;
   readonly sunColor: THREE.Color;
   sunIntensity: number;
@@ -94,11 +95,125 @@ export interface SkyRig {
   fog: THREE.Fog; exposure: number; fogColor: THREE.Color; keyIntensity: number; twilight: number;
   update(frame: EnvFrame, renderer: THREE.WebGLRenderer, scene: THREE.Scene, perspective: boolean): void;
   followShadow(target: THREE.Vector3, extent: number): void;
+  followShadowFitted(camera: THREE.Camera, target: THREE.Vector3, maxSlice: number, groundYAt?: (x: number, z: number) => number): void;
   setShadowSize(size: number): void;
   /** Spike (plan G3): a lean shadow target (R8 colour, 16-bit depth) instead of three's RGBA8 + 32-bit; null = three's. */
   setLeanShadow(on: boolean): void;
   /** Regenerate the IBL on the next update (after a warm-up frame rendered it at a placeholder time). */
   refreshEnv(): void;
+}
+
+export const FITTED_SHADOW_SIZE = 2560;
+export const FLASH_COLOR = 0xc8d4ff;
+const CANOPY_HEIGHT = 32;
+
+// Leave room for centre snapping and the PCF footprint. Keep the current
+// half-metre bin through small rotations near a rounding boundary.
+function stableSpan(span: number, previous: number) {
+  const spare = previous - span;
+  return spare >= 0.25 && spare <= 1 ? previous : Math.ceil((span + 0.4) * 2) / 2;
+}
+
+function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3) {
+  const corners = Array.from({ length: 8 }, () => new THREE.Vector3());
+  const right = new THREE.Vector3(), upL = new THREE.Vector3(), dir = new THREE.Vector3();
+  const point = new THREE.Vector3(), projected = new THREE.Vector3(), bounds = new THREE.Box3();
+  let width = 0, height = 0, fullSize = false;
+  function include(p: THREE.Vector3) {
+    bounds.expandByPoint(projected.set(p.dot(right), p.dot(upL), p.dot(dir)));
+  }
+  function intersect(a: THREE.Vector3, b: THREE.Vector3, y: number) {
+    if ((a.y < y) !== (b.y < y)) include(point.lerpVectors(a, b, (y - a.y) / (b.y - a.y)));
+  }
+
+  return function fit(camera: THREE.Camera, target: THREE.Vector3, maxSlice: number, size: number,
+    groundYAt?: (x: number, z: number) => number) {
+    if (!(camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera)) return;
+    const n = camera.near, f = Math.min(camera.far, maxSlice);
+    if (!(f > n)) return;
+    camera.updateWorldMatrix(true, false);
+    dir.copy(direction).normalize();
+    right.crossVectors(worldUp, dir);
+    if (right.lengthSq() < 1e-12) right.set(1, 0, 0);
+    right.normalize();
+    upL.crossVectors(dir, right).normalize();
+    // Unproject both rings, preserving lens shifts, zoom and asymmetric views.
+    for (let base = 0; base <= 4; base += 4) {
+      const z = point.set(0, 0, base ? -f : -n).applyMatrix4(camera.projectionMatrix).z;
+      for (let i = 0; i < 4; i++) corners[base + i].set(i & 1 ? 1 : -1, i & 2 ? 1 : -1, z).unproject(camera);
+    }
+    const focusDepth = -point.copy(target).applyMatrix4(camera.matrixWorldInverse).z;
+    point.applyMatrix4(camera.projectionMatrix);
+    const inSlice = focusDepth >= n && focusDepth <= f && Math.max(Math.abs(point.x), Math.abs(point.y)) <= 1;
+    // Sample the footprint and allow for ridges and channels between samples.
+    let low = Infinity, high = -Infinity;
+    if (groundYAt) {
+      const focusY = inSlice ? groundYAt(target.x, target.z) : NaN;
+      if (Number.isFinite(focusY)) low = high = focusY;
+      bounds.setFromPoints(corners);
+      for (let row = 0; row <= 4; row++) {
+        const z = THREE.MathUtils.lerp(bounds.min.z, bounds.max.z, row / 4);
+        for (let col = 0; col <= 4; col++) {
+          const x = THREE.MathUtils.lerp(bounds.min.x, bounds.max.x, col / 4);
+          const y = groundYAt(x, z);
+          if (Number.isFinite(y)) { low = Math.min(low, y); high = Math.max(high, y); }
+        }
+      }
+    }
+    const floor = Number.isFinite(low) ? low - 2 : Math.min(-2, target.y - 4);
+    const ceiling = (Number.isFinite(high) ? high + 2 : Math.max(9, target.y)) + CANOPY_HEIGHT;
+    // The clipped polyhedron's vertices are surviving corners plus crossings
+    // of the twelve original edges with either horizontal plane.
+    bounds.makeEmpty();
+    for (let i = 0; i < 8; i++) {
+      const a = corners[i];
+      if (a.y >= floor && a.y <= ceiling) include(a);
+      for (let bit = 1; bit <= 4; bit *= 2) {
+        if (i & bit) continue;
+        const b = corners[i | bit];
+        intersect(a, b, floor);
+        intersect(a, b, ceiling);
+      }
+    }
+    // Retain the focal animal at a slice edge, including a high perch.
+    if (bounds.isEmpty() || inSlice) {
+      include(target);
+      bounds.expandByPoint(point.copy(projected).addScalar(-1.5));
+      bounds.expandByPoint(point.copy(projected).addScalar(1.5));
+    }
+    const { min, max } = bounds;
+    width = stableSpan(max.x - min.x, width);
+    height = stableSpan(max.y - min.y, height);
+    // Wide or rotated slices can exceed the pitch of the old 3072 sphere.
+    // Use the smaller tier only while BOTH axes match that reference.
+    if (size === FITTED_SHADOW_SIZE && camera instanceof THREE.PerspectiveCamera) {
+      const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+      const k2 = t * t * (1 + camera.aspect * camera.aspect);
+      const c = Math.min(f, (f + n) * (1 + k2) / 2);
+      const limit = 2 * Math.sqrt((f - c) ** 2 + f * f * k2) * size / 3072;
+      fullSize = Math.max(width, height) > limit - (fullSize ? 0.5 : 0);
+      if (fullSize) size = 3072;
+    }
+    const shadow = key.shadow, sc = shadow.camera;
+    shadow.mapSize.set(size, size);
+    const dx = width / size, dy = height / size;
+    const x = Math.round((max.x + min.x) / (2 * dx)) * dx;
+    const y = Math.round((max.y + min.y) / (2 * dy)) * dy;
+    // Extrude only toward the source. At grazing angles the caster can be
+    // across the entire local terrain window. The back plane hugs receivers.
+    const reach = Math.min(440, (ceiling - floor) / Math.max(0.01, dir.y));
+    const front = Math.ceil(max.z + reach) + 2, back = Math.floor(min.z) - 1;
+    key.target.position.copy(right).multiplyScalar(x).addScaledVector(upL, y).addScaledVector(dir, back);
+    key.position.copy(key.target.position).addScaledVector(dir, front - back);
+    key.target.updateMatrixWorld();
+    sc.up.copy(upL);
+    sc.left = -width / 2; sc.right = width / 2; sc.bottom = -height / 2; sc.top = height / 2;
+    sc.near = 1; sc.far = front - back;
+    sc.updateProjectionMatrix();
+    const pitch = Math.max(dx, dy), grazing = 1 - Math.abs(dir.y);
+    shadow.normalBias = pitch * (1.25 + 1.1 * grazing);
+    shadow.bias = -pitch * (0.4 + 0.6 * grazing) / (sc.far - sc.near);
+  };
 }
 
 export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
@@ -214,7 +329,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   key.shadow.radius = 2;
   key.name = 'key-light';
   const hemi = new THREE.HemisphereLight(0xa8c6e2, 0x3a4424, 1.1);
-  const flash = new THREE.DirectionalLight(0xc8d4ff, 0);
+  const flash = new THREE.DirectionalLight(FLASH_COLOR, 0);
   flash.position.set(40, 200, -60);
   const fog = new THREE.Fog(0x9fb5bb, 0.003, 0);
   const fogColor = new THREE.Color();
@@ -237,8 +352,10 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   let lastLightning = NaN;
   let fallbackNextFlash = 0;
 
+  let requestedSize = key.shadow.mapSize.x;
+  const fit = createShadowFit(key, uniforms.uKeyDir.value);
   const rig: SkyRig = {
-    canopyBounce, sunColor, sunIntensity: 0, wetDay: 0,
+    terrain: uniforms, canopyBounce, sunColor, sunIntensity: 0, wetDay: 0,
     shadowVis: 1, shadowTarget: 1, shadowFrozenOK: false, keySource: 'sun',
     sky, key, hemi, flash, fog, exposure: 1, fogColor, keyIntensity: 3, envTexture: null, twilight: 0,
     update(frame, renderer, scene, perspective) {
@@ -338,11 +455,14 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       const fillLuma = hemi.intensity * luma(hemi.color);
       const contrast = key.intensity / Math.max(1e-5, key.intensity + fillLuma);
       rig.shadowTarget = beam * THREE.MathUtils.smoothstep(contrast, 0.05, 0.12);
+      // Ease only the faint lunar tail into the freeze band. Preserve the
+      // established contrast curve above 6% and all direct/fill luminance.
+      if (rig.keySource === 'moon' && contrast < 0.06) rig.shadowTarget *= THREE.MathUtils.smoothstep(contrast, 0.055, 0.06);
       const dt = Number.isFinite(frame.dt) ? Math.max(0, frame.dt) : 1 / 60;
       rig.shadowVis += (rig.shadowTarget - rig.shadowVis) * (1 - Math.exp(-dt / 0.6));
       key.shadow.intensity = rig.shadowVis;
       if (shadowVis) shadowVis.value = rig.shadowVis;
-      if (rig.keySource !== previousSource || rig.shadowTarget > 0.06 || rig.shadowVis >= 0.06) rig.shadowFrozenOK = false;
+      if (rig.keySource !== previousSource || rig.shadowTarget > 0.06 || rig.shadowVis >= 0.04) rig.shadowFrozenOK = false;
       else if (rig.shadowVis < 0.04 && rig.shadowTarget <= 0.04) rig.shadowFrozenOK = true;
 
       // Dome floor: the radiance of a white card under this sky light plus a share of the sun, in the sky light's hue.
@@ -401,8 +521,15 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       }
       sky.position.copy(frame.camera.position);
     },
+    followShadowFitted(camera, target, maxSlice, groundYAt) {
+      fit(camera, target, maxSlice, requestedSize, groundYAt);
+    },
     followShadow(target, extent) {
       const cam = key.shadow.camera;
+      key.shadow.mapSize.set(requestedSize, requestedSize);
+      cam.up.copy(worldUp);
+      cam.near = 1; cam.far = 420;
+      key.shadow.bias = -0.00025; key.shadow.normalBias = 0.06;
       cam.left = cam.bottom = -extent; cam.right = cam.top = extent;
       cam.updateProjectionMatrix();
       // Snap to shadow texels in light space so edges don't crawl as the camera pans.
@@ -419,6 +546,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
     },
     refreshEnv() { lastEnvTime = -99; lastEnv.set(0, -9, 0, 0); },
     setShadowSize(size) {
+      requestedSize = size;
       // three resizes the existing target when mapSize changes (no new program, no map rebinding).
       if (key.shadow.mapSize.x !== size) key.shadow.mapSize.set(size, size);
     },
