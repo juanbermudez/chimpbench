@@ -43,6 +43,24 @@ test('typed scene settings control shader weights and overview geometry together
   owner.dispose();
 });
 
+test('undefined overrides inherit URL flags and explicit false still disables them', () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis,'location');
+  const t = new THREE.Texture();
+  try {
+    Object.defineProperty(globalThis,'location',{ configurable: true, value: { search: '?biome=b2,b4,b7,b9,b10' } });
+    const u = createSharedUniforms(t,t,{ transmission: undefined, wood: undefined, contact: false, water: undefined,
+      pcss: undefined, specularAA: undefined, relief: true });
+    assert.deepEqual(u.uBiome.effects,biomeEffects('?biome=b2,b4,b9,b10,b12'));
+    assert.deepEqual(u.uBiome.value.toArray(),[1,0,0]);
+    assert.equal(u.uPcssWeight.value,1);
+    assert.equal(u.uSpecularAA.value,1);
+  } finally {
+    if (previous) Object.defineProperty(globalThis,'location',previous);
+    else Reflect.deleteProperty(globalThis,'location');
+    t.dispose();
+  }
+});
+
 test('shadow and colour coverage stay fixed to each card as the camera and shadow grid move', () => {
   const { owner,kit } = fixture();
   for (const material of [kit.leafDepth,kit.leafMaterial,kit.shrubMaterial]) {

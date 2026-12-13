@@ -217,7 +217,13 @@ vec3 territoryGlow( vec2 p ) {
 
 
 export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture, overrides?: Partial<BiomeEffects>): SharedUniforms {
-  const effects = { ...biomeEffects(), ...overrides };
+  const effects = biomeEffects();
+  if (overrides) {
+    for (const key of Object.keys(effects) as (keyof BiomeEffects)[]) {
+      const value = overrides[key];
+      if (typeof value === 'boolean') effects[key] = value;
+    }
+  }
   return {
     uBiome: { effects, value: new THREE.Vector3(+effects.transmission, +effects.contact, +effects.water) },
     uSpecularAA: { value: +effects.specularAA }, uPcssWeight: { value: +effects.pcss }, uCanopyHeight: { value: 0 }, uShadowPitch: { value: 0 },
