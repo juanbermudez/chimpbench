@@ -109,7 +109,7 @@ export function defaultSelection(world: World): number {
 
 export function createApp(root: HTMLElement, deps: UiDeps) {
   root.innerHTML = `<div class="app" data-view="rts">
-    <div id="viewport" class="viewport" role="application" aria-label="3D forest. Drag to pan, scroll to zoom, click a chimp to select it." tabindex="0"></div>
+    <div id="viewport" class="viewport" role="application" aria-label="3D forest. Drag or use WASD or arrows to pan. Hold Shift to move faster. Tap S for sound. Scroll to zoom, click a chimp to select it." tabindex="0"></div>
     <div class="grade" aria-hidden="true"></div>
     <header class="hud" aria-label="Status"></header>
     <aside class="left" id="left-sidebar" aria-label="Field log and map">
@@ -304,7 +304,27 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
       }
       toastRoot.prepend(el);
       while (toastRoot.children.length > 2) toastRoot.lastElementChild!.remove();
-      setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 400); }, severity >= 3 ? 6500 : 4800);
+      const dismiss = () => { el.classList.add('out'); setTimeout(() => el.remove(), 400); };
+      // main.ts routes startup information through the Simulations channel. Leave alerts and actions alone.
+      if (cat === 'system' && title === 'Simulations' && severity === 1 && !action && actor < 0) {
+        const close = document.createElement('button');
+        close.type = 'button'; close.className = 'toast-dismiss'; close.textContent = '×';
+        close.setAttribute('aria-label', 'Dismiss notice (Escape)');
+        close.setAttribute('aria-keyshortcuts', 'Escape');
+        el.append(close);
+        let timer = window.setTimeout(dismiss, 8000);
+        const pause = () => clearTimeout(timer);
+        const resume = () => {
+          pause();
+          if (!el.matches(':hover, :focus-within') && !el.classList.contains('out')) timer = window.setTimeout(dismiss, 8000);
+        };
+        el.onpointerenter = pause; el.addEventListener('focusin', pause);
+        el.onpointerleave = resume; el.addEventListener('focusout', resume);
+        close.onclick = () => {
+          pause(); dismiss();
+          if (document.activeElement === close) q('#viewport').focus({ preventScroll: true });
+        };
+      } else setTimeout(dismiss, severity >= 3 ? 6500 : 4800);
     },
     refresh() { update(true); },
     openWild(section) {
@@ -577,11 +597,20 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
   // The time dropdown is non-modal: any press outside it (or its control) closes it.
   document.addEventListener('pointerdown', e => { if (timeOpen && !(e.target as Element).closest?.('.tdrop, .bar-clockctl')) ctx.toggleTimePanel(false); }, true);
 
+  // The rig consumes S on keyup only when it was used for movement.
+  let soundPending = false;
+  window.addEventListener('blur', () => { soundPending = false; });
+  document.addEventListener('focusin', () => { soundPending = false; });
+  window.addEventListener('keyup', e => {
+    if (e.key.toLowerCase() !== 's') return;
+    if (soundPending && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.altKey) toggleSound(ctx, true);
+    soundPending = false;
+  });
   window.addEventListener('keydown', e => {
     const tgt = e.target instanceof HTMLElement ? e.target : document.body;
     // Ctrl/Cmd+S saves the simulation (streamed, no frame hitch) instead of the browser's "Save page".
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's' && sims.available) { e.preventDefault(); void sims.saveNow(); return; }
-    if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(tgt.tagName) || q<HTMLDialogElement>('dialog.settings').open || q<HTMLDialogElement>('dialog.sims').open) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || tgt.closest('input, textarea, select, [contenteditable]') || q<HTMLDialogElement>('dialog.settings').open || q<HTMLDialogElement>('dialog.sims').open) return;
     const k = e.key;
     // While the page "How close to the wild" is open, only its own keys, Escape, K and the clock's keys act.
     if (wildPage?.open && !(k === 'Escape' || k === ' ' || /^[1-9kK]$/.test(k))) return;
@@ -589,11 +618,14 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
       if (timeOpen) { ctx.toggleTimePanel(false); return; }
       if (wildPage?.open) { wildPage.close(); return; }
       if (state.picking) { ctx.setPicking(false); return; }
+      const notice = toastRoot.querySelector<HTMLButtonElement>('.toast:not(.out) .toast-dismiss');
+      if (notice === tgt) { notice.click(); return; }
       if (state.view === 'cinematic') ctx.setView('rts');
       else if (state.society.open) ctx.closeSociety();
       else if (isNarrow() && (leftOpen || state.rightOpen || state.chimpOpen)) { leftOpen = false; state.rightOpen = false; state.chimpOpen = false; ctx.refresh(); }
       else if (state.rightOpen && state.rightMode !== 'communities') ctx.setSide('communities');   // the sidebar returns to rest
       else if (state.highlightTroopId !== null) ctx.highlight(null);
+      else notice?.click();
       return;
     }
     if (k === ' ' && !(tgt.tagName === 'BUTTON' || tgt.getAttribute('role') === 'button' || tgt.tagName === 'A')) { e.preventDefault(); deps.setPlaying(!deps.clock.playing); ctx.refresh(); return; }
@@ -608,7 +640,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
       case 'e': ctx.toggleSide('experiments'); break;
       case 'm': ctx.toggleSide('model'); break;
       case 'l': ctx.toggleLayer('labels'); break;
-      case 's': toggleSound(ctx, true); break;
+      case 's': if (!e.repeat) soundPending = true; break;
       case 'i': ctx.setChimpPanel(!state.chimpOpen); break;
       case 'b': e.shiftKey ? ctx.setRight(!state.rightOpen) : ctx.setSidebar(!state.sidebarOpen); break;
       case '[': ctx.cycle(-1); break;

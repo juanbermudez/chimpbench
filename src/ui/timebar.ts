@@ -49,6 +49,15 @@ export function createTimebar(root: HTMLElement, ctx: Ctx) {
   const rate = $('rate'), tps = $('tps'), state = $('state'), needle = $('needle'), ticks = $('ticks'), led = $('led'), mstate = $('mstate'), mline = $('mline'), driveEl = $('drive');
   root.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach(b => { b.onclick = () => ctx.setSpeed(b.dataset.speed!); });
   const speeds = [...root.querySelectorAll<HTMLButtonElement>('[data-speed]')];
+  root.querySelector<HTMLElement>('.tb-speeds')!.addEventListener('keydown', e => {
+    const i = speeds.indexOf(e.target as HTMLButtonElement);
+    if (i < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+    const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = speeds[(i + step + speeds.length) % speeds.length];
+    next.focus(); next.click();
+  });
   const set = setText;
   let speedKey = '', tickDay = -1, lastEv: SimEvent | null = null;
   return {
@@ -79,7 +88,10 @@ export function createTimebar(root: HTMLElement, ctx: Ctx) {
       if (state.dataset.state !== st) state.dataset.state = st;
       set(state, text);
       if (root.dataset.state !== st) root.dataset.state = st;
-      const nx = Math.max(0, Math.min(238, (w.hour / 24) * 240 - 1)).toFixed(0);
+      // The hollow pause marker uses a wider footprint. Keep the marker inside the strip at midnight.
+      const width = clock.playing ? 2 : 4;
+      setAttr(needle, 'width', String(width));
+      const nx = Math.max(0, Math.min(240 - width, w.hour * 10 - width / 2)).toFixed(2);
       if (needle.getAttribute('x') !== nx) needle.setAttribute('x', nx);
       // Event ticks for the current calendar day: appended as events land, rebuilt when the day turns. The event
       // log is capped (oldest spliced off), so new events are found by identity from the end, not by index.

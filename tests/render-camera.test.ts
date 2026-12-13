@@ -4,7 +4,7 @@ import type { Interaction, World } from '../src/types';
 import { axisSide, crossesLine, groupFrame, outsideDeadZone, pushOutOfTrunks, sightBlocked, tooSimilar, trunkBlocks, capsuleEntry, coverage, coverageScratch, createView, grazingEligible, scoreSubject, setBasis } from '../src/render/env/camera-rules';
 import { createCameraRig, resolveGroup } from '../src/render/env/camera';
 import { packProxyRow, proxyRow } from '../src/render/creatures';
-import { Vector3 } from 'three';
+import { Raycaster, Vector2, Vector3 } from 'three';
 import { B, createFK, createMorph } from '../src/render/creatures/rig';
 
 const trunks = new Float32Array([0, 0, 0.5, 12, 10, 0, 0.8, 15]);
@@ -209,5 +209,172 @@ test('low close follow corrects foreground overlap, then returns to the requeste
   rig.setOrbit(3.8, Math.PI / 6, Math.PI / 2, true);
   const clear = rig.camera.position.clone();
   assert.ok(clear.distanceTo(settle()) < 0.01);
+  rig.dispose();
+});
+
+function navigation(size = 160) {
+  const el = cameraElement();
+  el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 700 }) as DOMRect;
+  const world = { size, chimps: [{ id: 1, alive: true }, { id: 2, alive: true }] } as World;
+  const rig = createCameraRig(el, world, () => 0, (id, out) => {
+    out.set(id === 1 ? 24 : -18, 0, 0); return true;
+  }, new Float32Array());
+  rig.resize(1000, 700);
+  let frame = 0;
+  const tick = (n = 1) => { for (let i = 0; i < n; i++) rig.update(1 / 60, ++frame / 60, null); };
+  const key = (key: string, down = true, shiftKey = false) => el.ownerDocument.dispatchEvent(
+    Object.assign(new Event(down ? 'keydown' : 'keyup', { cancelable: true }), { key, shiftKey }));
+  const wheel = (deltaY: number) => el.dispatchEvent(Object.assign(new Event('wheel', { cancelable: true }),
+    { clientX: 610, clientY: 385, deltaMode: 0, deltaY }));
+  return { rig, el, tick, key, wheel };
+}
+
+test('focus glides from the rendered position, restarting cleanly on retarget and cutting with reduced motion', () => {
+  const { rig, tick } = navigation();
+  rig.follow(1); tick(6);
+  const x = rig.target.x;
+  assert.ok(x > 0 && x < 24);
+  rig.follow(2); tick();
+  assert.ok(rig.target.x < x && rig.target.x > -18);
+  tick(90);
+  assert.equal(rig.target.x, -18);
+  assert.equal(rig.followGliding, false);
+  rig.dispose();
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'matchMedia');
+  Object.defineProperty(globalThis, 'matchMedia', { configurable: true, value: () => ({ matches: true }) });
+  try {
+    const n = navigation();
+    n.rig.follow(1, true); n.tick();
+    assert.ok(n.rig.frameHeight() < 55);
+    assert.equal(n.rig.target.x, 24);
+    assert.equal(n.rig.followGliding, false);
+    n.rig.dispose();
+  } finally {
+    if (old) Object.defineProperty(globalThis, 'matchMedia', old);
+    else Reflect.deleteProperty(globalThis, 'matchMedia');
+  }
+});
+
+test('keyboard pan scales with frame height, normalizes diagonals, boosts, coasts and detaches follow', () => {
+  function travel(z: number, boost: boolean, diagonal: boolean) {
+    const { rig, key, tick } = navigation();
+    rig.setZoomNow(z); rig.follow(1);
+    const start = rig.target.clone();
+    key('w', true, boost); if (diagonal) key('ArrowLeft', true, boost);
+    tick(12);
+    assert.equal(rig.followId, null);
+    const d = start.distanceTo(rig.target);
+    key('w', false); key('ArrowLeft', false);
+    tick(); const d1 = start.distanceTo(rig.target);
+    tick(); const d2 = start.distanceTo(rig.target);
+    assert.ok(d2 > d1 && d1 > d && d2 - d1 < d1 - d);
+    tick(90); const end = rig.target.clone(); tick(30);
+    assert.ok(end.equals(rig.target));
+    rig.dispose();
+    return d;
+  }
+  const base = travel(2, false, false);
+  assert.ok(Math.abs(travel(4, false, true) / base - 0.5) < 1e-6);
+  assert.ok(Math.abs(travel(2, true, false) / base - 2.2) < 1e-6);
+});
+
+test('pan yields to editable focus, consumed keys and sound taps, and removes listeners on disposal', () => {
+  const { rig, el, key, tick } = navigation();
+  const root = el.ownerDocument, start = rig.target.clone();
+  key('s'); tick(3); assert.ok(key('s', false)); tick(5);
+  const consumed = Object.assign(new Event('keydown', { cancelable: true }), { key: 'ArrowDown' });
+  consumed.preventDefault(); root.dispatchEvent(consumed);
+  for (const field of ['input', 'textarea', 'select', '[contenteditable]']) {
+    Object.assign(root, { closest: (selector: string) => selector.includes(field) ? root : null });
+    key('d'); tick(3); key('d', false);
+  }
+  Reflect.deleteProperty(root, 'closest');
+  assert.ok(start.equals(rig.target));
+  rig.dispose();
+  assert.ok(key('w'));
+});
+
+test('arrows scroll focused controls and pan only from the page, viewport or map', () => {
+  const { rig, el, key, tick } = navigation();
+  const root = el.ownerDocument, start = rig.target.clone();
+  const button = { matches: () => false };
+  Object.assign(root, { activeElement: button });
+  assert.ok(key('ArrowDown')); tick(10);
+  assert.ok(start.equals(rig.target));
+  for (const focus of [root.body, el, ...['#viewport', 'canvas.map'].map(name => ({ matches: (s: string) => s.includes(name) }))]) {
+    Object.assign(root, { activeElement: focus });
+    assert.ok(!key('ArrowDown')); tick(4);
+    assert.ok(start.distanceTo(rig.target) > 0);
+    key('ArrowDown', false); rig.reset();
+  }
+  rig.dispose();
+});
+
+test('S uses elapsed milliseconds for taps, holds between frames and movement chords', t => {
+  const { rig, el, key, tick } = navigation();
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  const press = (down: boolean) => {
+    const event = Object.assign(new Event(down ? 'keydown' : 'keyup', { cancelable: true }), { key: 's' });
+    Object.defineProperty(event, 'timeStamp', { value: now });
+    return el.ownerDocument.dispatchEvent(event);
+  };
+  const start = rig.target.clone();
+  press(true); now += 200; tick(20);
+  assert.ok(press(false), 'a deliberate tap reaches the sound shortcut');
+  assert.ok(start.equals(rig.target));
+  press(true); now += 500;
+  assert.ok(!press(false), 'a hold between frames never toggles sound');
+  assert.ok(start.distanceTo(rig.target) > 1);
+  rig.reset();
+  press(true); now += 300; tick(5);
+  assert.ok(start.distanceTo(rig.target) > 1);
+  assert.ok(!press(false));
+  rig.reset();
+  key('w'); press(true); tick(4);
+  assert.ok(!press(false), 'opposing movement keys do not toggle sound');
+  assert.ok(start.equals(rig.target));
+  rig.dispose();
+});
+
+test('free zoom pins the cursor through both handoffs, including the field overview and sidebar offsets', () => {
+  for (const size of [160, 8000]) {
+    const { rig, tick, wheel } = navigation(size);
+    rig.setInsets({ left: 180, right: 110, top: 50, bottom: 100 });
+    const ray = new Raycaster(), pointer = new Vector2(0.22, -0.1);
+    const ground = () => {
+      rig.camera.updateMatrixWorld();
+      ray.setFromCamera(pointer, rig.camera);
+      return ray.ray.at(-ray.ray.origin.y / ray.ray.direction.y, new Vector3());
+    };
+    const check = (delta: number) => {
+      const before = ground(), hf = rig.frameHeight();
+      // Two deltas before the render tick exercise the handoff camera used by rapid trackpad input.
+      wheel(delta / 2); wheel(delta / 2);
+      for (let i = 0; i < 80; i++) {
+        tick();
+        assert.ok(ground().distanceTo(before) < 0.001, 'ground anchor at frame ' + i);
+      }
+      assert.ok(delta > 0 ? rig.frameHeight() > hf : rig.frameHeight() < hf);
+    };
+    check(-100);
+    rig.panTo(0, 0); rig.setZoomNow(6);
+    check(-100); assert.equal(rig.mode, 'close');
+    rig.setOrbit(70, null, null, true);
+    check(100); assert.equal(rig.mode, 'rts');
+    rig.dispose();
+  }
+});
+
+test('close-view keyboard pan leaves follow and translates parallel to the ground without changing the orbit', () => {
+  const { rig, tick, key } = navigation();
+  rig.setView('close', 1);
+  rig.setOrbit(11, null, null, true);
+  const focus = rig.target.clone(), arm = rig.camera.position.clone().sub(focus);
+  key('ArrowUp'); tick(10); key('ArrowUp', false);
+  assert.equal(rig.followId, null);
+  assert.ok(focus.distanceTo(rig.target) > 0.1);
+  assert.equal(focus.y, rig.target.y);
+  assert.ok(rig.camera.position.clone().sub(rig.target).distanceTo(arm) < 1e-6);
   rig.dispose();
 });

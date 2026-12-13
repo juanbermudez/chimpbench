@@ -6,8 +6,8 @@ import { POINT, boundRows, coverage, coverageScratch, createView, grazingEligibl
 import { rtsDistanceFor } from './field';
 import {
   CLOSE_FOV, ORBIT_MAX, ORBIT_MIN, ORBIT_NOTCH, RTS_DISTANCE, RTS_NOTCH, RTS_ZOOM_MAX, RTS_ZOOM_MIN, ZOOM_TAU,
-  blendDuration, blendFrame, createThrough, distanceForFrame, easeInOut, frameHeightPersp, lensRadius, pitchForDistance,
-  springStep, stepThrough, terrainLift, zoomBand, type ZoomBand,
+  WHEEL_BLEND_SECONDS, blendDuration, blendFrame, distanceForFrame, easeInOut, fovForFrame, frameHeightPersp, lensRadius, pitchForDistance,
+  springStep, terrainLift, wheelBlendFrame, zoomBand, type ZoomBand,
 } from './camera-zoom';
 import { chaseArrived, chaseReset, chaseStep, createChase, createTrack, jumpFor, nextFollow, trackReset, trackStep, userPanned, type FollowEvent } from './follow';
 import { hyp2 } from '../fastmath';
@@ -15,8 +15,8 @@ import { hyp2 } from '../fastmath';
 // Three cameras behind one rig on one zoom axis (docs/graphics-camera-plan.md §2): the tilted orthographic strategy
 // view, a perspective close view that follows the focused chimp on a speed-capped spring (or looks freely at a ground
 // point), and a cinematic auto-director that reads world.interactions. The wheel drives critically damped zoom springs
-// in both user views; pushing past the strategy view's closest zoom glides (a 0.7 s dolly-zoom blend) into the close
-// view on the animal under the cursor, and pushing past the close view's farthest orbit glides back out. The close
+// in both user views; the wheel carries the same framing spring through the limits, anchored to the cursor on free ground
+// or to the subject when following. The close
 // camera's pitch follows its distance (near eye level up close) with the user's own tilt kept as an offset, and it
 // lifts over terrain between itself and the subject. View changes blend instead of cutting (cut with reduced motion).
 // Shots are validated against crown volumes and terrain before they are used, and must keep the subject at least 8%
@@ -221,7 +221,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     const s = nextFollow({ id: followId, gliding }, e);
     if (s.id === followId && s.gliding === gliding && e.type !== 'relocated') return;
     if (s.id !== followId || e.type === 'relocated') { followReady = false; resetClose(); subjectHost = -1; }
-    if (s.gliding && !gliding) glideReady = false;
+    if (s.gliding && (!gliding || s.id !== followId)) glideReady = false;
     followId = s.id; gliding = s.gliding;
     configureControls();
   }
@@ -270,7 +270,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   /** Placed exactly by a harness or script: no pitch-curve clamp or terrain lift until the user zooms. */
   let exact = false;
   let rtsElevation = RTS_ELEVATION, rtsAzimuth = Math.atan2(113, 161);
-  const throughIn = createThrough(), throughOut = createThrough();
+  let anchored = false;
   const pointer = { x: 0, y: 0 };
   const lens = { x: 0, y: 0, r: 0, w: 0, focusY: 0 };
   const clampN = (x: number, a: number, b: number) => Math.min(b, Math.max(a, x));
@@ -314,6 +314,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     }
   }
   function reset() {
+    stopNavigation(); blending = false;
     followEvent({ type: 'reset' });
     if (mode === 'rts') {
       controls.target.set(0, 4, 0);
@@ -331,7 +332,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   }
 
   function focusChimp(id: number) {
-    resetClose();
+    stopNavigation(); resetClose();
     const chimp = findChimp(id);
     if (!getPosition(id, pos)) {
       if (!chimp) return;
@@ -359,13 +360,18 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
 
   function follow(id: number, zoomIn = false) {
     if (mode === 'cinematic' || !findChimp(id)) return;
+    stopNavigation();
     followEvent({ type: 'attach', id });
     // A new attach ignores the tail of an earlier drag (the controls' damping can still carry it for a moment).
     panGrace = 0; dragPx = 0;
-    if (zoomIn && mode === 'rts') rtsZoomTarget = Math.max(2.2, rtsZoomTarget);
+    if (zoomIn && mode === 'rts') {
+      rtsZoomTarget = Math.max(2.2, rtsZoomTarget);
+      if (reduceMotion.matches) setZoomNow(rtsZoomTarget);
+    }
   }
 
   function panTo(x: number, z: number) {
+    stopNavigation(); blending = false;
     followEvent({ type: 'pan-to' });
     pos.set(x, height(x, z) + 2, z);
     shift.copy(pos).sub(controls.target);
@@ -426,13 +432,18 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   // Follow chase (both user views): the focus glides onto the animal on a critically damped spring with its velocity
   // fed forward (follow.ts), then (lock) rides its interpolated path; the view camera moves with the focus, so framing,
   // pitch and orbit are kept: no snap, no whip. Returns true when a glide has arrived.
+  let glideTau = 0.1;
   function chaseFocus(dt: number, px: number, py: number, pz: number, cam: THREE.Camera, frameH: number): boolean {
     const tg = controls.target;
-    if (!glideReady) { chaseReset(chase, tg.x, tg.y, tg.z); glideReady = true; }
+    if (!glideReady) {
+      chaseReset(chase, tg.x, tg.y, tg.z); glideReady = true;
+      // Fix the response at attach time so a concurrent zoom cannot change the glide mid-flight.
+      glideTau = 0.075 + 0.095 * Math.min(1, hyp2(px - tg.x, pz - tg.z) / (2 * frameH));
+    }
     // Each step starts from where the focus is (a map clamp may have moved it) and keeps the chase's velocity.
     chase.f[0] = tg.x; chase.f[1] = tg.y; chase.f[2] = tg.z;
     // Animal positions come from the creature layer's previous frame (the scene updates the camera first): lead by one.
-    if (chaseStep(chase, px, py, pz, dt, !gliding, jumpFor(frameH), 1)) followEvent({ type: 'relocated' });
+    if (chaseStep(chase, px, py, pz, dt, !gliding || reduceMotion.matches, reduceMotion.matches ? Infinity : jumpFor(frameH), 1, glideTau)) followEvent({ type: 'relocated' });
     shift.set(chase.f[0] - tg.x, chase.f[1] - tg.y, chase.f[2] - tg.z);
     tg.add(shift); cam.position.add(shift);
     return gliding && chaseArrived(chase, frameH);
@@ -887,25 +898,31 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     else { out.d = Math.max(0.3, cam.position.distanceTo(f)); out.hf = frameHeightPersp(out.d, (cam as THREE.PerspectiveCamera).fov); }
     out.ext = cam === blendCam ? THREE.MathUtils.lerp(from.ext, to.ext, blendU) : modeExtent(cam);
   }
-  function beginBlend() {
-    const dur = blendDuration(reduceMotion.matches);
+  let wheelBlend = false;
+  function beginBlend(wheel = false) {
+    wheelBlend = wheel;
+    const dur = wheel && !reduceMotion.matches ? WHEEL_BLEND_SECONDS : blendDuration(reduceMotion.matches);
     const current = blending ? blendCam : modeCam;
     if (dur <= 0) { blending = false; return; }
     capture(current, from);
     blendFromRts = current === rts || (blending && blendFromRts && blendU < 0.5);
+    blendFocus.copy(from.focus); blendHf = from.hf;
     blendT = 0; blendDur = dur; blendU = 0; blending = true;
   }
   function updateBlend(dt: number) {
     if (!blending) return;
     blendT += dt;
-    blendU = easeInOut(blendT / blendDur);
+    const t = Math.min(1, blendT / blendDur);
+    blendU = wheelBlend ? t * t * (3 - 2 * t) : easeInOut(t);
     capture(modeCam, to);
-    blendFrame(from.d, from.hf, to.d, to.hf, blendU, BF);
+    if (wheelBlend) wheelBlendFrame(to.hf, fovForFrame(from.hf, from.d), fovForFrame(to.hf, to.d), t, BF);
+    else blendFrame(from.d, from.hf, to.d, to.hf, blendU, BF);
     blendFocus.lerpVectors(from.focus, to.focus, blendU);
     blendCam.quaternion.slerpQuaternions(from.quat, to.quat, blendU);
     blendFwd.set(0, 0, -1).applyQuaternion(blendCam.quaternion);
     blendCam.position.copy(blendFocus).addScaledVector(blendFwd, -BF[0]);
     blendCam.fov = BF[2];
+    blendCam.far = Math.max(9000, BF[0] + BF[1] * 3);
     blendCam.near = clampN(BF[0] * 0.01, 0.4, 4);
     blendCam.updateProjectionMatrix();
     blendCam.updateMatrixWorld();
@@ -921,8 +938,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     pointer.x = (e.clientX - r.left) / Math.max(1, r.width) * 2 - 1;
     pointer.y = -((e.clientY - r.top) / Math.max(1, r.height)) * 2 + 1;
   }
-  const onPointerMove = (e: PointerEvent) => { updatePointer(e); if (e.buttons) dragPx = Math.max(dragPx, hyp2(e.clientX - downX, e.clientY - downY)); };
-  const onPointerDown = (e: PointerEvent) => { downX = e.clientX; downY = e.clientY; dragPx = 0; };
+  const onPointerMove = (e: PointerEvent) => { if (e.buttons) dragPx = Math.max(dragPx, hyp2(e.clientX - downX, e.clientY - downY)); };
+  const onPointerDown = (e: PointerEvent) => { anchored = false; downX = e.clientX; downY = e.clientY; dragPx = 0; };
   const onWheel = (e: WheelEvent) => {
     if (mode === 'cinematic') return;
     e.preventDefault();
@@ -930,16 +947,19 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     updatePointer(e);
     const unit = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 0.1 : 100;   // lines, pages, pixels per notch
     const notches = clampN(-e.deltaY / unit, -3, 3);
-    const now = performance.now() / 1000;
+    if (!notches) return;
+    const cam = blending ? blendCam : modeCam;
+    cam.updateMatrixWorld();
+    anchored = followId === null && !dragging && groundUnder(pointer.x, pointer.y, cam, gp);
     if (mode === 'rts') {
-      const was = rtsZoomTarget >= RTS_ZOOM_MAX - 1e-6;
-      rtsZoomTarget = clampN(rtsZoomTarget * Math.pow(RTS_NOTCH, notches), zoomMin(), RTS_ZOOM_MAX);
-      if (stepThrough(throughIn, was, notches, now)) zoomThroughIn();
+      const zoom = rtsZoomTarget * RTS_NOTCH ** notches;
+      rtsZoomTarget = clampN(zoom, zoomMin(), RTS_ZOOM_MAX);
+      if (zoom > RTS_ZOOM_MAX) zoomThroughIn(rtsFrame(zoom));
     } else {
       exact = false; orbitMin = ORBIT_MIN;
-      const was = orbitTarget >= ORBIT_MAX - 1e-6;
-      orbitTarget = clampN(orbitTarget * Math.pow(ORBIT_NOTCH, notches), ORBIT_MIN, ORBIT_MAX);
-      if (stepThrough(throughOut, was, -notches, now)) zoomThroughOut();
+      const distance = orbitTarget * ORBIT_NOTCH ** notches;
+      orbitTarget = clampN(distance, ORBIT_MIN, ORBIT_MAX);
+      if (distance > ORBIT_MAX) zoomThroughOut(frameHeightPersp(distance, CLOSE_FOV));
     }
   };
   dom.addEventListener('wheel', onWheel, { passive: false, capture: true });
@@ -953,8 +973,12 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     ndc.set(x, y);
     raycaster.setFromCamera(ndc, cam);
     const o = raycaster.ray.origin, d = raycaster.ray.direction;
+    if (d.y >= -0.04) return false;
+    // A field overview can start over 11 km back. Keep the march bounded at either scale.
+    const reach = Math.max(1500, cam.position.distanceTo(focusOf(cam)) + frameHeight() * 5);
+    const stride = Math.max(1, reach / 1500);
     let prev = 0;
-    for (let t = 0; t < 1500; t += 1) {
+    for (let t = 0; t <= reach; t += stride) {
       const px = o.x + d.x * t, py = o.y + d.y * t, pz = o.z + d.z * t;
       if (py < height(px, pz)) {
         let a = prev, b = t;
@@ -966,47 +990,57 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     }
     return false;
   }
-  function nearestAnimal(p: THREE.Vector3, maxD: number): number | null {
-    let best: number | null = null, bd = maxD;
-    for (let i = 0; i < world.chimps.length; i++) {
-      const c = world.chimps[i];
-      if (!c.alive || !getPosition(c.id, shift)) continue;
-      const d = hyp2(shift.x - p.x, shift.z - p.z);
-      if (d < bd) { bd = d; best = c.id; }
-    }
-    return best;
-  }
   const gp = new THREE.Vector3();
-  function zoomThroughIn() {
-    const hf = rtsFrame(rtsZoomTarget);
-    if (!groundUnder(pointer.x, pointer.y, rts, gp)) gp.set(controls.target.x, height(controls.target.x, controls.target.z), controls.target.z);
-    // Zooming keeps following: a followed animal is the one the view glides in on (the strategy zoom is about the focus).
-    const id = followId !== null && getPosition(followId, pos) ? followId : nearestAnimal(gp, 6);
+  // A single terrain hit per wheel event. Translate along the ground so the new cursor ray still
+  // passes through that exact point. The projection already includes sidebar offsets and tilt.
+  function anchorZoom(cam: THREE.Camera, focus: THREE.Vector3) {
+    cam.updateMatrixWorld();
+    ndc.set(pointer.x, pointer.y);
+    raycaster.setFromCamera(ndc, cam);
+    const { origin, direction } = raycaster.ray;
+    if (direction.y >= -0.04) return;
+    const t = (gp.y - origin.y) / direction.y;
+    if (t <= 0) return;
+    const lim = field ? mapSize / 2 - 20 : mapSize / 2;
+    const dx = gp.x - origin.x - t * direction.x, dz = gp.z - origin.z - t * direction.z;
+    shift.set(clampN(focus.x + dx, -lim, lim) - focus.x, 0, clampN(focus.z + dz, -lim, lim) - focus.z);
+    cam.position.add(shift); focus.add(shift);
+    cam.updateMatrixWorld();
+  }
+  function zoomThroughIn(hf: number) {
     const az = azimuthOf(rts, controls.target);
     rtsAzimuth = az; rtsElevation = elevationOf(rts, controls.target);
-    beginBlend();
+    const d = distanceForFrame(frameHeight(), CLOSE_FOV);
+    beginBlend(true);
     mode = 'close'; modeCam = close; controls.object = close;
     orbitTarget = clampN(distanceForFrame(hf, CLOSE_FOV), ORBIT_MIN, ORBIT_MAX);
-    orbit[0] = Math.log(orbitTarget); orbit[1] = 0;
-    userOffset = 0; lift = 0; exact = false; orbitMin = ORBIT_MIN;
-    if (id !== null && getPosition(id, pos)) { followId = id; gliding = false; controls.target.set(pos.x, pos.y + 1.1, pos.z); followReady = false; }
-    else { followId = null; gliding = false; controls.target.set(gp.x, gp.y + 1, gp.z); }
-    lift = terrainLift(controls.target.x, controls.target.y, controls.target.z, orbitTarget, az, pitchForDistance(orbitTarget), height);
-    placeClose(az, pitchForDistance(orbitTarget) + lift, orbitTarget);
-    configureControls();
-    log.throughs++;
+    orbit[0] = Math.log(d); orbit[1] = -rtsZoom[1];
+    userOffset = 0; exact = false; orbitMin = ORBIT_MIN; followReady = false;
+    const tg = controls.target;
+    if (followId === null) tg.y = height(tg.x, tg.z) + 1;
+    lift = terrainLift(tg.x, tg.y, tg.z, d, az, pitchForDistance(d), height);
+    placeClose(az, pitchForDistance(d) + lift, d);
+    finishHandoff();
   }
-  function zoomThroughOut() {
-    const hf = frameHeightPersp(close.position.distanceTo(controls.target), CLOSE_FOV);
+  function zoomThroughOut(hf: number) {
+    const zoom = rtsFrame(1) / frameHeight();
     const az = azimuthOf(close, controls.target);
-    beginBlend();
-    // A followed animal stays followed in the strategy view (its spring starts from here).
+    beginBlend(true);
     mode = 'rts'; modeCam = rts; controls.object = rts; glideReady = false;
-    controls.target.y = Math.max(2, height(controls.target.x, controls.target.z) + 2);
+    rts.zoom = rtsZoomSet = zoom;
+    rtsZoom[0] = Math.log(zoom); rtsZoom[1] = -orbit[1];
+    rtsZoomTarget = clampN(rtsFrame(1) / hf, zoomMin(), RTS_ZOOM_MAX);
+    if (followId === null) controls.target.y = height(controls.target.x, controls.target.z) + 2;
     rtsAzimuth = az;
     placeRts(az, rtsElevation);
-    setZoomNow(rtsFrame(1) / hf);
+    rts.updateProjectionMatrix();
+    finishHandoff();
+  }
+  function finishHandoff() {
     configureControls();
+    // Trackpads can deliver another event before the next frame. Give its ray a valid starting pose.
+    updateBlend(0);
+    if (blending && anchored) anchorZoom(blendCam, blendFocus);
     log.throughs++;
   }
 
@@ -1154,6 +1188,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
 
   function setView(next: ViewMode, selectedId: number | null) {
     if (next === mode) return;
+    stopNavigation();
     resetClose(); subjectHost = -1;
     const current = blending ? blendCam : modeCam;
     const prevFocus = pos.copy(focusOf(current));
@@ -1184,6 +1219,88 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     }
     configureControls();
     controls.update();
+  }
+
+  // Track aliases independently so releasing W while Up is still held keeps moving.
+  const keys = new Set<string>();
+  const keyRoot = dom.ownerDocument;
+  const SOUND_TAP_MS = 250;
+  let boost = false, vx = 0, vz = 0, sPanAt = 0;
+  function stopNavigation() {
+    anchored = boost = false;
+    keys.clear(); vx = vz = sPanAt = 0;
+  }
+  function blocksPan(target: EventTarget | null) {
+    return (target as Element | null)?.closest?.('input, textarea, select, [contenteditable], dialog, .wild, [role="menu"]');
+  }
+  function ownsArrows() {
+    const focus = keyRoot.activeElement;
+    return !focus || focus === keyRoot.body || focus === dom || focus.matches('#viewport, canvas.map');
+  }
+  function onFocus(e: FocusEvent) {
+    if (blocksPan(e.target)) stopNavigation();
+    else if (!ownsArrows()) {
+      keys.delete('arrowup'); keys.delete('arrowdown'); keys.delete('arrowleft'); keys.delete('arrowright');
+    }
+  }
+  function keyDown(e: KeyboardEvent) {
+    if (mode === 'cinematic' || e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey ||
+        blocksPan(e.target) || keyRoot.querySelector?.('dialog[open], .wild:not([hidden]), .society:not([hidden])')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'shift') { boost = true; sPanAt = 0; return; }
+    if (!/^(?:[wasd]|arrow(?:up|left|right|down))$/.test(k)) return;
+    if (k.startsWith('arrow') && !ownsArrows()) return;
+    if (e.repeat && !keys.has(k)) return;
+    e.preventDefault();
+    if (keys.has(k)) return;
+    boost = e.shiftKey;
+    // A quick, solitary S belongs to the sound shortcut. Chords and Shift+S move immediately.
+    sPanAt = k === 's' && !keys.size && !boost ? e.timeStamp + SOUND_TAP_MS : 0;
+    keys.add(k);
+  }
+  function keyUp(e: KeyboardEvent) {
+    const k = e.key.toLowerCase();
+    if (k === 'shift') boost = e.shiftKey;
+    if (k === 's' && keys.has(k)) {
+      // A hold may start and end between two renders. Apply its first step before releasing the key.
+      if (sPanAt && e.timeStamp > sPanAt) {
+        const held = (e.timeStamp - sPanAt) / 1000;
+        sPanAt = 0;
+        updatePan(held);
+      }
+      if (!sPanAt) e.preventDefault();
+      sPanAt = 0;
+    }
+    keys.delete(k);
+  }
+  keyRoot.addEventListener('keydown', keyDown);
+  keyRoot.addEventListener('keyup', keyUp);
+  keyRoot.addEventListener('focusin', onFocus);
+  keyRoot.defaultView?.addEventListener('blur', stopNavigation);
+  function updatePan(dt: number) {
+    if (!keys.size && !vx && !vz) return;
+    dt = Math.min(dt, 0.1);
+    if (sPanAt && performance.now() > sPanAt) sPanAt = 0;
+    const right = +(keys.has('d') || keys.has('arrowright')) - +(keys.has('a') || keys.has('arrowleft'));
+    const back = +((!sPanAt && keys.has('s')) || keys.has('arrowdown')) - +(keys.has('w') || keys.has('arrowup'));
+    if (!right && !back && !vx && !vz) return;
+    if (followId !== null) followEvent({ type: 'user-pan' });
+    anchored = false;
+    const az = azimuthOf(modeCam, controls.target), ca = Math.cos(az), sa = Math.sin(az);
+    const speed = (boost ? 2.2 : 1) * 0.82 / (right && back ? Math.SQRT2 : 1);
+    // Velocities are in frame heights per second. Integrate the exponential exactly across frame rates.
+    const tx = (right * ca + back * sa) * speed, tz = (back * ca - right * sa) * speed;
+    const tau = reduceMotion.matches ? 0 : right || back ? 0.055 : 0.09;
+    const gain = tau ? 1 - Math.exp(-dt / tau) : 1;
+    const dx = (tx * dt + (vx - tx) * gain * tau) * frameHeight();
+    const dz = (tz * dt + (vz - tz) * gain * tau) * frameHeight();
+    vx += (tx - vx) * gain; vz += (tz - vz) * gain;
+    if (Math.abs(vx) + Math.abs(vz) < 0.0001) vx = vz = 0;
+    const tg = controls.target, lim = field ? mapSize / 2 - 20 : mapSize / 2;
+    const x = clampN(tg.x + dx, -lim, lim), z = clampN(tg.z + dz, -lim, lim);
+    shift.set(x - tg.x, height(x, z) - height(tg.x, tg.z), z - tg.z);
+    tg.add(shift); modeCam.position.add(shift);
+    if (blending) from.focus.add(shift);
   }
 
   // Drag bookkeeping for the follow (updateRts decides whether a drag was a pan).
@@ -1242,10 +1359,20 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       hasSubject = false;
       subjectCount = 0;
       cutDip = Math.max(0, cutDip - dt / 0.35);
+      if (mode !== 'cinematic') updatePan(dt);
       if (mode === 'cinematic') updateCinematic(dt, elapsed, selectedId);
       else if (mode === 'close') updateClose(dt, elapsed, selectedId, simRate);
       else updateRts(dt);
+      if (anchored) anchorZoom(modeCam, controls.target);
       updateBlend(dt);
+      if (anchored) {
+        if (blending) anchorZoom(blendCam, blendFocus);
+        else {
+          const spring = mode === 'rts' ? rtsZoom : orbit;
+          const goal = mode === 'rts' ? rtsZoomTarget : orbitTarget;
+          if (Math.abs(spring[1]) + Math.abs(spring[0] - Math.log(goal)) < 1e-5) anchored = false;
+        }
+      }
       updateLens(dt, selectedId);
     },
     frameHeight,
@@ -1258,7 +1385,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     shadowExtent() { return blending ? THREE.MathUtils.lerp(from.ext, modeExtent(modeCam), blendU) : modeExtent(modeCam); },
     setOrbit(d, elevation, azimuth, snap = false) {
       if (mode !== 'close') return;
-      resetClose(); exact = false; orbitMin = Math.min(ORBIT_MIN, d);
+      stopNavigation(); resetClose(); exact = false; orbitMin = Math.min(ORBIT_MIN, d);
       orbitTarget = clampN(d, orbitMin, ORBIT_MAX);
       if (snap) { orbit[0] = Math.log(orbitTarget); orbit[1] = 0; }
       const dd = Math.exp(orbit[0]);
@@ -1269,10 +1396,10 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       placeClose(az, clampN(base + lift, 0.03, 1.5), dd);
       blending = false;
     },
-    setZoomNow(z) { if (mode === 'rts') { setZoomNow(z); blending = false; } },
+    setZoomNow(z) { if (mode === 'rts') { stopNavigation(); setZoomNow(z); blending = false; } },
     place(cx, cy, cz, lx, ly, lz) {
       if (mode !== 'close') return;
-      followId = null; gliding = false; configureControls();
+      stopNavigation(); followId = null; gliding = false; configureControls();
       resetClose(); controls.target.set(lx, ly, lz);
       close.position.set(cx, cy, cz);
       const d = Math.max(0.05, close.position.distanceTo(controls.target));
@@ -1292,6 +1419,10 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       resetClose(); resetRecovery();
     },
     dispose() {
+      keyRoot.removeEventListener('keydown', keyDown);
+      keyRoot.removeEventListener('keyup', keyUp);
+      keyRoot.removeEventListener('focusin', onFocus);
+      keyRoot.defaultView?.removeEventListener('blur', stopNavigation);
       controls.removeEventListener('start', onStart);
       controls.removeEventListener('end', onEnd);
       dom.removeEventListener('wheel', onWheel, { capture: true });

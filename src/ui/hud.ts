@@ -140,7 +140,11 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
       soundButton.update();
       // Clock control: play state, the chosen preset and what the clock actually achieves.
       const clk = ctx.deps.clock, st = !clk.playing ? 'paused' : clk.blockedByModel ? 'blocked' : clk.limited ? 'limited' : 'ok';
-      if (clk.playing !== playing) { playing = clk.playing; el.play.innerHTML = icon(playing ? 'pause' : 'play'); attr(el.play, 'aria-label', playing ? 'Pause (Space)' : 'Play (Space)'); }
+      if (clk.playing !== playing) {
+        playing = clk.playing; el.play.innerHTML = icon(playing ? 'pause' : 'play');
+        const label = playing ? 'Pause (Space)' : 'Play (Space)';
+        attr(el.play, 'aria-label', label); attr(el.play, 'title', label);
+      }
       const pre = ctx.deps.speedPresets.find(p => p.id === clk.speedId);
       set(el.speed, pre ? presetLabel(pre.ecoSecondsPerSecond, pre.label) : clk.speedId);
       // Stage W1: at a speed this map's walk cannot be drawn at with real steps (deps.lapseRate) the line says "time-lapse"

@@ -25,3 +25,9 @@ test('the tip is clamped to the viewport', () => {
   const tall = placeTip(rect(200, 4, 30, 880), 120, 40, 1440, 900);
   assert.ok(tall.y >= 6 && tall.y + 40 <= 900 - 6, `vertical clamp (${tall.y})`);
 });
+
+test('a tall tooltip uses the roomier side if neither side fits', () => {
+  const p = placeTip(rect(150, 90), 100, 110, 320, 170);
+  assert.equal(p.below, false);
+  assert.equal(p.y, 6);
+});

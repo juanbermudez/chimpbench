@@ -10,7 +10,7 @@ export const CLOSE_FOV = 42;
 export const RTS_DISTANCE = 260;
 export const BLEND_SECONDS = 0.7;
 /** Wheel: one notch scales the RTS zoom by 1.12 or the orbit distance by 0.88; springs smooth both (τ, s). */
-export const RTS_NOTCH = 1.12, ORBIT_NOTCH = 0.88, ZOOM_TAU = 0.12;
+export const RTS_NOTCH = 1.12, ORBIT_NOTCH = 0.88, ZOOM_TAU = 0.085;
 
 const clamp = (x: number, a: number, b: number) => Math.min(b, Math.max(a, x));
 const smooth01 = (t: number) => { const u = clamp(t, 0, 1); return u * u * (3 - 2 * u); };
@@ -60,6 +60,14 @@ export function stepThrough(s: ThroughState, atLimit: boolean, push: number, t: 
   s.acc += push; s.last = t;
   if (s.acc >= 2 || t - s.start >= 0.15) { s.acc = 0; s.start = -1; return true; }
   return false;
+}
+
+/** Wheel handoff keeps the running log-frame spring. Only perspective and tilt need a short blend. */
+export const WHEEL_BLEND_SECONDS = 0.38;
+export function wheelBlendFrame(hf: number, fromFov: number, toFov: number, u: number, out: number[]): void {
+  // Interpolate the angle independently of wheel input, including a reversal during a blend.
+  const fov = fromFov + (toFov - fromFov) * smooth01(u);
+  out[0] = distanceForFrame(hf, fov); out[1] = hf; out[2] = fov;
 }
 
 /** Ease for view blends (in-out cubic). Reduced motion cuts (duration 0). */

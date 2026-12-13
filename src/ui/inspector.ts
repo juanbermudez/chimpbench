@@ -258,8 +258,10 @@ export function createChimpPanel(root: HTMLElement, ctx: Ctx) {
   const who = q('.ch-who'), body = q('.ch-body'), tabs = q('.ch-tabs'), shot = q('.ch-shot'), chipEl = q('.ch-chip'), collapse = q('.ch-collapse');
   tabs.addEventListener('click', e => { const b = (e.target as HTMLElement).closest<HTMLElement>('[data-tab]'); if (b) ctx.setTab(b.dataset.tab as InspectorTab); });
   tabs.addEventListener('keydown', e => {
-    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-    const i = TABS.findIndex(t => t.id === ctx.state.tab), n = TABS[(i + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length];
+    if (e.altKey || e.metaKey || e.ctrlKey || !['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+    const i = TABS.findIndex(t => t.id === ctx.state.tab);
+    const n = e.key === 'Home' ? TABS[0] : e.key === 'End' ? TABS[TABS.length - 1]
+      : TABS[(i + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length];
     ctx.setTab(n.id); tabs.querySelector<HTMLElement>(`[data-tab="${n.id}"]`)?.focus(); e.preventDefault();
   });
   root.addEventListener('click', e => {

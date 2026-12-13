@@ -15,7 +15,7 @@ interface Box { left: number; top: number; right: number; bottom: number; width:
 /** Where a w × h tip goes for a control at r in a vw × vh viewport: above and centred, below when there is no room. */
 export function placeTip(r: Box, w: number, h: number, vw: number, vh: number): { x: number; y: number; below: boolean } {
   let y = r.top - GAP - h, below = false;
-  if (y < EDGE) { y = r.bottom + GAP; below = true; }
+  if (y < EDGE && vh - r.bottom > r.top) { y = r.bottom + GAP; below = true; }
   y = Math.max(EDGE, Math.min(vh - EDGE - h, y));
   const x = Math.max(EDGE, Math.min(vw - EDGE - w, r.left + r.width / 2 - w / 2));
   return { x: Math.round(x), y: Math.round(y), below };
@@ -43,14 +43,14 @@ export function installTooltips(): void {
   function show(el: HTMLElement) {
     clearTimeout(timer); pending = null;
     const label = el.dataset.tip;
-    if (!label || !el.isConnected) return;
+    if (!label || !el.isConnected || el.closest('[hidden]')) return;
     cur = el;
     text.textContent = label;
     const key = el.dataset.key ?? '';
     kbd.textContent = key; kbd.hidden = !key;
     tip.classList.remove('on'); tip.hidden = false;
     const p = placeTip(el.getBoundingClientRect(), tip.offsetWidth, tip.offsetHeight, window.innerWidth, window.innerHeight);
-    tip.style.transform = `translate(${p.x}px, ${p.y}px)`;
+    tip.style.transform = `translate3d(${p.x}px, ${p.y}px, 0)`;
     tip.dataset.side = p.below ? 'below' : 'above';
     tip.classList.add('on');   // after the measurement above, so the fade runs from the hidden state
     watch?.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });

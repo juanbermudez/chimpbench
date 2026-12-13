@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ORBIT_MAX, ORBIT_MIN, blendDuration, blendFrame, createThrough, distanceForFrame, easeInOut, fovForFrame, frameHeightOrtho, frameHeightPersp, lensRadius, pitchForDistance, springStep, stepThrough, terrainLift, zoomBand } from '../src/render/env/camera-zoom';
+import { ORBIT_MAX, ORBIT_MIN, blendDuration, blendFrame, createThrough, distanceForFrame, easeInOut, fovForFrame, frameHeightOrtho, frameHeightPersp, lensRadius, pitchForDistance, springStep, stepThrough, terrainLift, wheelBlendFrame, zoomBand } from '../src/render/env/camera-zoom';
 
 const deg = (r: number) => r * 180 / Math.PI;
 
@@ -77,4 +77,19 @@ test('terrain-aware arm lifts the camera just enough over a ridge, never more th
   assert.ok(lift > 0 && lift <= 25 * Math.PI / 180);
   const wall = () => 50;
   assert.equal(terrainLift(0, 1, 0, 10, 0, 0.2, wall), 25 * Math.PI / 180);
+});
+
+test('wheel blend keeps live framing independent of the eased lens in both directions', () => {
+  const out = [0, 0, 0];
+  for (const [a, b] of [[4, 42], [42, 4]]) {
+    let previous = a;
+    for (let i = 0; i <= 60; i++) {
+      const hf = 18 * Math.exp((a - b) * i / 6000);
+      wheelBlendFrame(hf, a, b, i / 60, out);
+      assert.ok(Math.abs(frameHeightPersp(out[0], out[2]) - hf) < 1e-10);
+      assert.ok((out[2] - previous) * (b - a) >= 0 && Math.abs(out[2] - previous) < 1);
+      previous = out[2];
+    }
+    assert.equal(previous, b);
+  }
 });

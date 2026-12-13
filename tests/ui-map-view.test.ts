@@ -1,5 +1,7 @@
+/// <reference types="vite/client" />
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mapHover } from '../src/ui/minimap';
 import { MAP_ZOOM_MAX, clampView, fromMap, gridStep, layerOffset, toMap, wheelFactor, zoomAbout, type MapView } from '../src/ui/map-view';
 import { createWorld } from '../src/simulation';
 import { createMapFruit, syncMapFruit, drawMapFruit } from '../src/ui/map-fruit';
@@ -168,4 +170,24 @@ test('paused Food toggles, exact crop refresh, pan and zoom, and independent mem
   assert.ok(sync(true, false, 8));
   assert.equal(draw(c), 4);
   assert.equal(buffers, cache.marks.trees);
+});
+
+test('map hover prioritizes live chimp dots, then parties, visible food and community ranges', () => {
+  const w = createWorld(48);
+  const c = w.chimps[0], t = w.troops[0];
+  w.chimps = [{ ...c, alive: true, position: [1, 0, 1] }];
+  w.parties = [{ id: 1, troopId: t.id, members: [c.id, 2], kind: 'social', center: [2, 0, 2] }];
+  w.troops = [{ ...t, center: [0, 0, 0], radius: 30 }];
+  w.trees = [{ ...w.trees[0], position: [1, 0, 1], fruit: 15, maxFruit: 20 }];
+  const food = createMapFruit(w);
+  syncMapFruit(food, w, true, c, 1, 300, true);
+  const hit = () => mapHover(w, 1, 1, 0.5, food);
+  assert.equal(hit()?.label, c.name);
+  w.chimps[0].alive = false;
+  assert.match(hit()!.detail, /2 chimps/);
+  w.parties = [];
+  assert.equal(hit()?.detail, w.trees[0].species);
+  syncMapFruit(food, w, false, c, 1, 300, true);
+  assert.equal(hit()?.troop, t.id);
+  assert.equal(mapHover(w, 70, 70, 0.5, food), undefined);
 });

@@ -72,12 +72,15 @@ const CALL_TEXT: Record<CallKind, string> = { 'pant-hoot': 'pant-hoot', 'pant-gr
 // borders in white at 7–18%, text #ececee / #b8b8bd / #85858b, and the gold accent #e2bf79 only for the focal
 // animal, model-controlled animals and the alpha. Action categories are told apart by glyph, not by colour.
 const STYLE = `
+@property --crl-scale{syntax:"<number>";inherits:false;initial-value:1}
 .crl-root{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:3;contain:strict}
 .crl{position:absolute;left:0;top:0;display:flex;align-items:center;gap:5px;padding:2px 7px 2px 5px;border-radius:6px;
   background:rgba(20,20,22,.9);color:#ececee;border:1px solid rgba(255,255,255,.09);box-shadow:0 1px 3px rgba(0,0,0,.45);
-  font:500 11px/1.25 var(--font-ui,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif);white-space:nowrap;will-change:transform,opacity;transition:opacity .25s}
+  font:500 11px/1.25 var(--font-ui,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif);white-space:nowrap;will-change:transform,opacity;transition:opacity var(--dur-1,.12s),border-color var(--dur-1,.12s),box-shadow var(--dur-1,.12s),
+  translate var(--dur-1,.12s) ease-out,--crl-scale var(--dur-1,.12s) ease-out}
 .crl.sel{border-color:rgba(226,191,121,.36)}
-.crl.hov{background:rgba(36,36,40,.96);border-color:rgba(255,255,255,.3)}
+.crl.hov{background:rgba(36,36,40,.97);border-color:rgba(255,255,255,.56);box-shadow:0 2px 5px #0008,0 0 6px #ffffff24;z-index:1}
+@media(prefers-reduced-motion:no-preference){.crl.hov{translate:0 -2px;--crl-scale:1.025}}
 .crl.sel.hov{border-color:rgba(226,191,121,.62)}
 .crl.pulse{animation:crl-pulse 1.1s ease-out}
 @keyframes crl-pulse{from{border-color:#e2bf79;background:rgba(64,53,31,.95)}}
@@ -150,7 +153,8 @@ export function createLabels(container: HTMLElement) {
   const slots: Slot[] = [];
   for (let i = 0; i < MAX_LABELS; i++) {
     const el = document.createElement('div');
-    el.className = 'crl'; el.style.opacity = '0'; el.style.display = 'none'; el.style.transform = LABEL_TRANSFORM;
+    el.className = 'crl'; el.style.opacity = '0'; el.style.display = 'none';
+    el.style.transform = LABEL_TRANSFORM + ' scale(var(--crl-scale,1))';
     const chip = document.createElement('span'); chip.className = 'crl-chip';
     const name = document.createElement('span'); name.className = 'crl-name';
     const rank = document.createElement('span'); rank.className = 'crl-rank';
@@ -178,12 +182,14 @@ export function createLabels(container: HTMLElement) {
   }
   // Label widths arrive from a ResizeObserver after layout (no forced synchronous layout in the frame).
   const sized = new Map<Element, Slot | Banner>();
+  const plainWidths = new Map<number, number>(), detailWidths = new Map<number, number>();
   const sizeObserver = new ResizeObserver(entries => {
     for (const entry of entries) {
       const t = sized.get(entry.target);
       const width = entry.borderBoxSize?.[0]?.inlineSize ?? (entry.target as HTMLElement).offsetWidth;
       if (!t || !(width > 0)) continue;
       t.width = width;
+      if ('id' in t && t.id >= 0 && !t.sel) (t.act$ ? detailWidths : plainWidths).set(t.id, width);
       const height = entry.borderBoxSize?.[0]?.blockSize ?? (entry.target as HTMLElement).offsetHeight;
       if (!('key' in t) && height > 0) t.h = height;
       if ('key' in t && t.key) { if (bannerWidth.size > 256) bannerWidth.clear(); bannerWidth.set(t.key, width); }
@@ -387,13 +393,16 @@ export function createLabels(container: HTMLElement) {
       if (md < hoverD) { hoverD = md; hovered = a; }
       let alpha = false;
       for (const t of world.troops) if (t.alphaId === a.id) { alpha = true; break; }
+      const retained = slotOf.has(a.id);
       const party = !!focal && a.chimp.partyId === focal.chimp.partyId && a.chimp.troopId === focal.chimp.troopId && focal.chimp.partyId >= 0;
       let pri = -1;
       if (sel) pri = 100;
       else if (party) pri = 50 + a.px * 0.02;
       else if (alpha) pri = 40;
-      else if (frame.layers.labels || frame.closeView) pri = (frame.closeView ? (a.px > 26 ? 20 : -1) : 10) + a.px * 0.02;
+      else if (frame.layers.labels || frame.closeView) pri = (frame.closeView ? (a.px > (retained ? 24 : 27) ? 20 : -1) : 10) + a.px * 0.02;
       else if (md < 95 * 95) pri = 25 - Math.sqrt(md) * 0.1;
+      // Keep incumbents ahead of near-ties without changing the selected/hovered priority tiers.
+      if (retained && pri >= 0 && !sel) pri += 0.35;
       if (a.carry !== 0 && !sel) pri = Math.min(pri, 5);
       const c = candPool[cand.length] ?? (candPool[cand.length] = { a, x: 0, y: 0, pri: 0, d: 0, detail: false });
       c.a = a; c.x = x; c.y = y; c.pri = pri; c.d = md; c.detail = sel || party;
@@ -414,10 +423,21 @@ export function createLabels(container: HTMLElement) {
       if (c.pri < 0 || count >= cap) break;
       const prev = slotOf.get(c.a.id);
       // The selected animal's label is taller (its reason line): others keep clear of its measured height.
-      const bw = prev && prev.width ? prev.width : c.detail ? 170 : 96, bh = c.pri >= 100 && prev && prev.h > 19 ? prev.h : 19;
-      const r = rect(c.x - bw / 2, c.y - bh - 6, c.x + bw / 2, c.y - 6);
-      if (hits(r, occluders)) continue;
-      if (c.pri < 100 && hits(r, placed)) continue;
+      const measured = prev && !!prev.act$ === c.detail && prev.sel === (c.a === focal) ? prev.width : 0;
+      const bw = measured || (c.detail ? detailWidths : plainWidths).get(c.a.id) || (c.detail ? 170 : 96);
+      const bh = Math.max(20, prev?.h ?? 0);
+      // Re-entry needs a few pixels of daylight. Once placed, allow the gap to close before hiding.
+      const pad = prev || c.a === focal ? 0 : 4;
+      const r = rect(c.x - bw / 2 - pad, c.y - bh - 8 - pad, c.x + bw / 2 + pad, c.y - 6 + pad);
+      if (hits(r, occluders) || (c.pri < 100 && hits(r, placed))) {
+        // Hover must never remove its own hit target when the action would run under a panel or banner.
+        if (c.a !== hovered || c.a === focal) continue;
+        const half = (plainWidths.get(c.a.id) || 96) / 2;
+        r.x0 = c.x - half; r.x1 = c.x + half;
+        if (hits(r, occluders) || hits(r, placed)) continue;
+        c.detail = false;
+      }
+      if (c.a === hovered) { r.x0 -= 3; r.x1 += 3; r.y0 -= 3; }
       placed.push(r);
       chosen.push(c);
       count++;
@@ -468,7 +488,7 @@ export function createLabels(container: HTMLElement) {
       const hov = frame.hoverId !== undefined && a === hovered;
       if (hov !== s.hov) { s.hov = hov; s.el.classList.toggle('hov', hov); }
       const dimmed = frame.highlightTroopId != null && chimp.troopId !== frame.highlightTroopId;
-      place(s, c.x, c.y - 8, dimmed ? 0.35 : c.pri >= 40 ? 1 : 0.86);
+      place(s, c.x, c.y - 8, dimmed && !hov ? 0.35 : c.pri >= 40 ? 1 : 0.86);
       if (!s.visible) { s.el.style.display = ''; s.visible = true; }
     }
     // No label for the selected animal this frame (off screen, dead, nobody selected): the reason line leaves the overlay.
