@@ -41,7 +41,7 @@ const accentOutput = /* glsl */`
 export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContext, 'groundHeight'>) {
   const social = parent.getObjectByName('social');
   const effects = parent.getObjectByName('fx');
-  const calls = effects?.children.find((child): child is THREE.Mesh<THREE.InstancedBufferGeometry> =>
+  const calls = effects?.children.find((child): child is THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial> =>
     child instanceof THREE.Mesh && child.geometry.hasAttribute('aRing') && child.material.depthTest);
   const discs = social?.children.find((child): child is THREE.InstancedMesh<THREE.BufferGeometry, THREE.ShaderMaterial> =>
     child instanceof THREE.InstancedMesh && child.geometry.hasAttribute('aDisc') && child.material.depthFunc === THREE.LessEqualDepth);
@@ -58,6 +58,31 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const gold = preToneMapped('#e2bf79', new THREE.Color()), modelGold = preToneMapped('#efd6a3', new THREE.Color());
   const displayGold = new THREE.Color('#e2bf79').convertLinearToSRGB(), displayModelGold = new THREE.Color('#efd6a3').convertLinearToSRGB();
   const uColor = { value: gold }, uModelColor = { value: modelGold };
+  // A foreground sound wave passes the depth test even across an opaque
+  // torso. Protect the camera's point of focus and the selected body, which
+  // can be different animals in a cinematic shot. Keep the rest of the arc.
+  const waveFocus = { value: 0 }, waveBody = { value: new THREE.Vector4() };
+  if (calls) {
+    const mat = calls.material;
+    mat.uniforms.uFocusDepth = waveFocus;
+    mat.uniforms.uBody = waveBody;
+    mat.vertexShader = 'varying vec3 vWaveView;\n' + mat.vertexShader
+      .replace('gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);', `
+        vec4 view = viewMatrix * vec4(p, 1.0);
+        vWaveView = view.xyz;
+        gl_Position = projectionMatrix * view;`);
+    mat.fragmentShader = 'varying vec3 vWaveView; uniform vec4 uBody; uniform float uFocusDepth;\n' + mat.fragmentShader
+      .replace('if (a < 0.003)', `
+        if (uFocusDepth > 0.0) {
+          vec2 ray = vWaveView.xy / max(0.001, -vWaveView.z);
+          // The focus can lie between several chimps. Protect one adult
+          // body length around the optical axis at the plane of focus.
+          a *= smoothstep(1.5, 2.1, length(ray) * uFocusDepth);
+          if (uBody.w > 0.0 && uBody.z < 0.0)
+            a *= smoothstep(0.65, 1.0, length(-uBody.z * ray - uBody.xy) / uBody.w);
+        }
+        if (a < 0.003)`);
+  }
   // Refine the existing community pass in place. The x-ray material shares its
   // instance colours and original gold, so perform the display conversion here.
   if (discs) {
@@ -104,11 +129,11 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const disposables: { dispose(): void }[] = [];
   const own = <T extends { dispose(): void }>(x: T) => { disposables.push(x); return x; };
 
-  // Ring: a dashed outer circle, a thin inner circle and a slow pulse, drawn in a shader. The UI accent gold
-  // (#e2bf79; #efd6a3 inside for model-controlled animals), pre-compensated for the ACES output pass.
+  // One thin contour and a diffuse falloff toward the feet. Model control
+  // changes the accent colour without adding another animated contour.
   const uFace = { value: new THREE.Vector4() }, uTarget = { value: new THREE.Vector4() };
   const uStrength = { value: 1 };
-  const ringUniforms = { uFace, uPostDof, uStrength, uTime: { value: 0 }, uColor, uModel: { value: 0 }, uModelColor };
+  const ringUniforms = { uFace, uPostDof, uStrength, uColor, uModel: { value: 0 }, uModelColor };
   const ringGeo = own(new THREE.PlaneGeometry(2, 2));
   ringGeo.rotateX(-Math.PI / 2);
   const ring = new THREE.Mesh(ringGeo, own(new THREE.ShaderMaterial({
@@ -120,21 +145,18 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
         vView = (modelViewMatrix * vec4(position, 1.0)).xyz;
         gl_Position = projectionMatrix * vec4(vView, 1.0);
       }`,
-    fragmentShader: `uniform float uTime; uniform vec3 uColor; uniform float uModel; uniform vec3 uModelColor; varying vec2 vUv;
+    fragmentShader: `uniform vec3 uColor; uniform float uModel; uniform vec3 uModelColor; varying vec2 vUv;
       ${faceFade}
       float band(float d, float halfWidth, float aa) {
         return (1.0 - smoothstep(max(0.0, halfWidth - aa), halfWidth + aa, abs(d))) * min(1.0, halfWidth / aa);
       }
       void main(){
-        float r = length(vUv); float a = atan(vUv.y, vUv.x);
+        float r = length(vUv);
         float aa = max(0.0001, 0.5 * fwidth(r));
-        float dash = cos(a * 18.0 + (uTime * 0.12 - 0.725) * 6.283185);
-        float da = max(0.001, 0.5 * fwidth(dash));
-        float outer = band(r - 0.9, 0.0225, aa) * (0.6 + 0.4 * smoothstep(-0.156 - da, -0.156 + da, dash));
-        float inner = band(r - 0.72, 0.015, aa) * 0.55;
-        float wave = band(r - 0.72 - fract(uTime * 0.45) * 0.26, 0.015, aa) * (1.0 - fract(uTime * 0.45)) * 0.5;
-        vec3 col = mix(uColor, uModelColor, uModel * step(r, 0.8));
-        float alpha = outer + inner + wave;
+        float line = band(r - 0.9, min(1.8 * aa, 0.06), aa);
+        float glow = smoothstep(0.57, 0.9, r) * (1.0 - smoothstep(0.9 - aa, 0.9 + aa, r));
+        vec3 col = mix(uColor, uModelColor, uModel);
+        float alpha = 0.87 * line + 0.13 * glow;
         if (alpha < 0.01 || r > 1.0) discard;
         gl_FragColor = vec4(col, min(1.0, alpha) * 0.95 * uStrength * faceAlpha(uFace));
         ${accentOutput}
@@ -178,7 +200,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   fanGeo.setAttribute('aR', new THREE.BufferAttribute(fanR, 1));
   fanGeo.setAttribute('aA', new THREE.BufferAttribute(fanA, 1));
   fanGeo.setIndex(fanIdx);
-  const fanUniforms = { uTime: ringUniforms.uTime, uFill: { value: 1 } };
+  const fanUniforms = { uTime: { value: 0 }, uFill: { value: 1 } };
   const fan = new THREE.Mesh(fanGeo, own(new THREE.ShaderMaterial({
     transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide, uniforms: fanUniforms, forceSinglePass: true,
     vertexShader: `attribute float aR; attribute float aA; varying float vR; varying float vA; void main(){ vR = aR; vA = aA; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
@@ -243,22 +265,35 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     out.w = frame.closeView ? 0.15 * a.morph.size * a.morph.headScale : 0;
   }
   function update(frame: CreatureFrame, anims: Map<number, Anim>, world: World, dt: number) {
-    ringUniforms.uTime.value = frame.elapsed;
     const a = frame.selectedId == null ? undefined : anims.get(frame.selectedId);
     const focus = frame.closeView && frame.camera instanceof THREE.PerspectiveCamera ? frame.camera.focus : 0;
     // social.update has just repacked both passes' shared instance data. Work
     // from the drawn matrices so a carried/culled animal cannot shift the indices.
-    if (discs && frame.closeView) {
+    if (discs && (frame.closeView || a)) {
       const alpha = discs.geometry.getAttribute('aDisc');
       for (let i = 0; i < discs.count; i++) {
         P.setFromMatrixPosition(M.fromArray(discs.instanceMatrix.array, 16 * i));
-        const behind = P.distanceTo(frame.camera.position) - focus;
-        alpha.setX(i, alpha.getX(i) * (1 - 0.8 * smoothstep(1.5, 10, behind)));
+        // The selected animal already has the primary ring. Compare in the
+        // Float32 precision of the shared social instance buffer.
+        if (a && !a.carry && a.fade < 0.9 && P.x === Math.fround(a.bx) && P.z === Math.fround(a.bz)) {
+          alpha.setX(i, 0);
+        } else if (focus > 0) {
+          const behind = P.distanceTo(frame.camera.position) - focus;
+          alpha.setX(i, alpha.getX(i) * (1 - 0.8 * smoothstep(1.5, 10, behind)));
+        }
       }
     }
     // Large, additive call waves can sweep across the whole shot. Keep the
     // near-source cue and let it recede as it expands. FX repacks each tick.
+    waveFocus.value = focus;
     if (calls && focus > 0) {
+      const body = waveBody.value;
+      body.w = 0;
+      if (a) {
+        body.set((a.bx + a.head.x) / 2, (a.by + a.head.y) / 2, (a.bz + a.head.z) / 2, 1);
+        body.applyMatrix4(frame.camera.matrixWorldInverse);
+        body.w = a.morph.size;
+      }
       const geo = calls.geometry, rings = geo.getAttribute('aRing'), style = geo.getAttribute('aStyle');
       for (let i = 0; i < geo.instanceCount; i++) {
         P.fromBufferAttribute(rings, i);
@@ -276,8 +311,8 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     const groundY = ctx.groundHeight(a.bx, a.bz);
     const baseY = a.elevated > 0.5 || a.carry ? a.by : groundY;
     const upp = s / Math.max(1, a.px);
-    // ~40% smaller than before; depth-tested so the body hides the part of the ring behind its legs.
-    const r = Math.max(0.46 * s, 0.55, 12 * upp);
+    // Scale with the stance up close, retaining a legible minimum at RTS distance.
+    const r = Math.max(0.41 * s, 0.35, 12 * upp);
     ring.position.set(a.bx, baseY + 0.05, a.bz); ring.scale.setScalar(r);
     face(uFace.value, a, frame);
     // Gold for an animal the decision loop asks about; none while the rules decide for everyone (policy off, stage W4).
@@ -301,6 +336,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
 
     perception.visible = frame.layers.perception;
     if (!frame.layers.perception) { spot.visible = false; return; }
+    fanUniforms.uTime.value = frame.elapsed;
     fanUniforms.uFill.value = frame.closeView ? 0.35 : 1; // close view: edges only, no haze over the foreground
     // Ground spot under an animal drawn above the terrain, fading in from 0.5 m to 2 m of height so a climb does not
     // pop. A carried infant uses its carrier's height: on the ground, the carrier itself stands at the fan's origin.

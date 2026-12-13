@@ -6,7 +6,7 @@ import test from 'node:test';
 import * as THREE from 'three';
 import type { BufferGeometry } from 'three';
 import type { Chimp, World } from '../src/types';
-import type { Anim, CreatureFrame } from '../src/render/creatures';
+import { bodyLodFade, type Anim, type CreatureFrame } from '../src/render/creatures';
 import { createFX } from '../src/render/creatures/fx';
 import { createSocial } from '../src/render/creatures/social';
 import { createSelection } from '../src/render/creatures/selection';
@@ -41,6 +41,8 @@ test('only the depth-tested ring and tether move after DoF, keeping the drawn he
   }
   assert.match(ring.material.fragmentShader, /fwidth\(r\)/);
   assert.equal(ring.position.y, 4.05);
+  assert.ok(ring.scale.x < 0.5);
+  assert.doesNotMatch(ring.material.fragmentShader, /uTime|fract\(/);
   let draws = 0;
   const renderer = { autoClear: true, render(scene: THREE.Scene, cam: THREE.Camera) {
     assert.equal(renderer.autoClear, false);
@@ -130,8 +132,9 @@ test('community rings and links follow the overlay, with distance attenuation on
     alpha.setX(i, 0.2);
   }
   selection.setOverlayPass(true);
-  selection.update({ camera, closeView: true, selectedId: null, elapsed: 1, dt: 0, simRate: 1, playbackRate: 1,
-    daylight: 1, rain: 0, highlightTroopId: null, layers: { labels: false, social: false, perception: false } }, new Map(), ctx.world, 0);
+  const frame: CreatureFrame = { camera, closeView: true, selectedId: null, elapsed: 1, dt: 0, simRate: 1, playbackRate: 1,
+    daylight: 1, rain: 0, highlightTroopId: null, layers: { labels: false, social: false, perception: false } };
+  selection.update(frame, new Map(), ctx.world, 0);
   assert.ok(rings.parent instanceof THREE.Scene);
   assert.match(rings.material.fragmentShader, /fwidth\(r\)/);
   assert.equal(rings.material.uniforms.uPostDof.value, true);
@@ -142,6 +145,17 @@ test('community rings and links follow the overlay, with distance attenuation on
   assert.equal(xray.parent, group);
   assert.ok(Math.abs(alpha.getX(0) - 0.2) < 1e-6);
   assert.ok(alpha.getX(1) > 0 && alpha.getX(1) < alpha.getX(0) / 4);
+  const a = { morph: createMorph(), bx: 0, by: 0, bz: -3, fade: 0, px: 120, carry: 0, elevated: 0,
+    head: new THREE.Vector3(0, 1, -3), chimp: { targetId: -1 } } as Anim;
+  frame.selectedId = 1;
+  selection.update(frame, new Map([[1, a]]), ctx.world, 0);
+  assert.equal(alpha.getX(0), 0, 'no community disc beneath the selection');
+  const uniforms = (wave.material as THREE.ShaderMaterial).uniforms;
+  assert.equal(uniforms.uFocusDepth.value, 3);
+  assert.deepEqual(uniforms.uBody.value.toArray(), [0, 0.5, -3, a.morph.size]);
+  frame.closeView = false;
+  selection.update(frame, new Map([[1, a]]), ctx.world, 0);
+  assert.equal(uniforms.uFocusDepth.value, 0);
   selection.setOverlayPass(false);
   assert.equal(rings.parent, group);
   assert.equal(links.parent, group);
@@ -150,6 +164,146 @@ test('community rings and links follow the overlay, with distance attenuation on
 });
 
 // The levels the creature layer builds (creatures.ts LOD_RES, the coarse level and the shadow and x-ray proxy).
+test('close and selected LOD blends keep one complete opaque surface at every Bayer rank', () => {
+  const { material } = createChimpMaterials(1);
+  assert.ok(material.depthWrite && !material.transparent && material.opacity === 1);
+  for (let step = 1; step <= 60; step++) {
+    const k = step / 60;
+    for (let rank = 0; rank < 16; rank++) {
+      const threshold = (rank + 0.5) / 16;
+      const incoming = threshold >= -bodyLodFade(k, true, true);
+      const outgoing = threshold < bodyLodFade(k, false, true);
+      assert.ok(k > 0.5 ? outgoing : incoming, `step ${step}, rank ${rank}`);
+      assert.notEqual(threshold >= -bodyLodFade(k, true, false), threshold < bodyLodFade(k, false, false));
+    }
+  }
+});
+
+// Opt-in pixel check. Uses the same local Chrome installation as the shot scripts.
+// WB_COAT=1 pnpm exec tsx --test --test-name-pattern='forest coat' tests/render-body.test.ts
+if (process.env.WB_COAT === '1') test('forest coat contrast and two-pixel silhouette stay within the lighting budget', async t => {
+  const playwright = '../scripts/lib/playwright.mjs';
+  const { chromium } = await import(playwright);
+  const { createServer } = await import('vite');
+  const server = await createServer({ configFile: false, envFile: false, logLevel: 'error',
+    server: { host: '127.0.0.1', hmr: false } });
+  t.after(() => server.close());
+  await server.listen();
+  const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--enable-unsafe-swiftshader'] });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  const shots = {
+    'close-rain-e6': 'view=close&hour=10&pause=1&t=5&rain=0.8&cloud=0.95&weather=rain',
+    'close-dusk-e7': 'view=close&hour=18.3&pause=1&t=5',
+    'cinematic-e10': 'view=cinematic&hour=10&pause=0',
+    'close-night': 'view=close&hour=21.5&pause=1&t=5',
+  };
+  const url = server.resolvedUrls!.local[0] + 'src/render/env/harness.html?advance=3&auto=0&hud=0&quality=high&';
+  for (const [name, query] of Object.entries(shots)) {
+    await page.goto(url + query);
+    await page.waitForFunction(() => (window as Window & { __scene?: import('../src/types').SceneAPI }).__scene?.getDiagnostics().drawCalls);
+    const samples: Awaited<ReturnType<typeof measureCoat>> = await page.evaluate(measureCoat);
+    t.diagnostic(name + ' ' + JSON.stringify(samples));
+    assert.equal(samples.length, 3, name + ' needs three visible bodies');
+    for (const { edge, contrast } of samples) {
+      assert.ok(edge > 0 && edge <= 2, name + ' edge/interior ' + edge);
+      assert.ok(contrast >= 1.4 && Number.isFinite(contrast), name + ' contrast ' + contrast);
+    }
+  }
+});
+
+// Executes inside the forest harness. Render a slot-ID pass with the original
+// skinned geometry, camera, occluder depth and dither from the very same frame.
+function measureCoat() {
+  const api = (window as Window & { __scene?: import('../src/types').SceneAPI }).__scene!;
+  const canvas = document.querySelector('canvas') as HTMLCanvasElement & { __env: {
+    renderer: THREE.WebGLRenderer; scene: THREE.Scene; rig: { camera: THREE.Camera };
+    post: { sceneTarget: THREE.WebGLRenderTarget; setAfterDofOverlay(x: null): void };
+    creatures: import('../src/render/creatures').CreatureLayer;
+  } };
+  const { renderer, scene, rig, post, creatures } = canvas.__env, gl = renderer.getContext();
+  const root = scene.getObjectByName('creatures')!, update = api.update, animate = creatures.update;
+  let elapsed = 0;
+  return new Promise<{ slot: number; edge: number; contrast: number }[]>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(Error('Timed out waiting for a settled forest frame')), 30000);
+    api.update = frame => {
+      // Close shots freeze the visual clock. Let their camera and LOD blends
+      // settle in simulation steps. Capture the moving shot at 2.5 s.
+      elapsed += frame.dt;
+      if ((frame.simRate ? frame.elapsed < 2.5 : elapsed < 1.2) || !root.getObjectByName('chimps-lod0')) return update(frame);
+      clearTimeout(timeout);
+      api.update = () => {};
+      try {
+        creatures.update = f => {
+          animate(f);
+          for (const name of ['social', 'selection', 'fx', 'chimps-xray-outline']) root.getObjectByName(name)!.visible = false;
+          post.setAfterDofOverlay(null);
+        };
+        update(frame);
+        const W = canvas.width, H = canvas.height, rgb = new Uint8Array(4 * W * H);
+        gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, rgb);
+        const rt = post.sceneTarget, w = rt.width, h = rt.height;
+        const body = (root.getObjectByName('chimps-lod2') as THREE.Mesh<THREE.BufferGeometry, THREE.Material>).material;
+        const patch = body.onBeforeCompile;
+        body.onBeforeCompile = (shader, r) => {
+          patch(shader, r);
+          shader.vertexShader = 'varying float slot;\n' + shader.vertexShader.replace('void main() {', 'void main() { slot = aSlot;');
+          shader.fragmentShader = 'varying float slot;\n' + shader.fragmentShader.replace(/}\s*$/, 'gl_FragColor = vec4(1., cEye, slot + 1., 1.);\n}');
+        };
+        body.customProgramCacheKey = () => 'coat-mask';
+        body.needsUpdate = true;
+        scene.traverse(object => {
+          const mat = (object as THREE.Mesh).material;
+          if (!mat || mat === body) return;
+          if (object.name.startsWith('chimps-shells')) object.visible = false;
+          for (const m of Array.isArray(mat) ? mat : [mat]) m.colorWrite = false;
+        });
+        renderer.setOpaqueSort((a, b) => Number(a.material === body) - Number(b.material === body));
+        scene.background = null;
+        renderer.setRenderTarget(rt); renderer.setClearColor(0, 0); renderer.clear();
+        renderer.render(scene, rig.camera);
+        const ids = new Uint16Array(4 * w * h);
+        renderer.readRenderTargetPixels(rt, 0, 0, w, h, ids);
+        if (gl.getError()) throw Error('Failed to read coat mask');
+        // The HDR target is binary16. Exclude partial MSAA coverage, whose RGB
+        // mixes in forest pixels, and eyes. Neither counts as background.
+        const partial = 255, eye = 254, mask = new Uint8Array(W * H);
+        const boxes = new Map<number, { x0: number; x1: number; y0: number; y1: number; n: number }>();
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const j = 4 * (Math.floor((y + 0.5) * h / H) * w + Math.floor((x + 0.5) * w / W));
+          if (!ids[j]) continue;
+          const code = ids[j + 2], id = Math.round((1024 + (code & 1023)) * 2 ** ((code >> 10) - 25));
+          if (ids[j] !== 0x3c00) { mask[y * W + x] = partial; continue; } // coverage < 1
+          if (ids[j + 1] > 0x2e66) { mask[y * W + x] = eye; continue; } // eye mask > 0.1
+          mask[y * W + x] = id;
+          const box = boxes.get(id);
+          if (!box) boxes.set(id, { x0: x, x1: x, y0: y, y1: y, n: 1 });
+          else { box.x0 = Math.min(box.x0, x); box.x1 = Math.max(box.x1, x); box.y1 = y; box.n++; }
+        }
+        const linear = Array.from({ length: 256 }, (_, i) => i < 11 ? i / 3294.6 : ((i / 255 + 0.055) / 1.055) ** 2.4);
+        const offsets = [-2, -1, 1, 2, -2 * W, 2 * W, -W, W, -W - 1, -W + 1, W - 1, W + 1];
+        const samples = [];
+        for (const [id, box] of [...boxes].sort((a, b) => b[1].n - a[1].n).slice(0, 3)) {
+          const { x0, x1, y0, y1 } = box, dx = Math.floor((x1 - x0) / 2), dy = Math.floor((y1 - y0) / 2);
+          let edge = 0, ne = 0, inside = 0, ni = 0, background = 0, nb = 0;
+          for (let y = Math.max(0, y0 - dy); y <= Math.min(H - 1, y1 + dy); y++)
+          for (let x = Math.max(0, x0 - dx); x <= Math.min(W - 1, x1 + dx); x++) {
+            const i = y * W + x, j = 4 * i;
+            const l = 0.2126 * linear[rgb[j]] + 0.7152 * linear[rgb[j + 1]] + 0.0722 * linear[rgb[j + 2]];
+            if (mask[i] === id) {
+              if (offsets.some(d => mask[i + d] !== id && mask[i + d] !== eye)) { edge += l; ne++; }
+              else { inside += l; ni++; }
+            } else if (!mask[i] && (x < x0 || x > x1 || y < y0 || y > y1)) { background += l; nb++; }
+          }
+          const coat = (edge + inside) / (ne + ni) + 0.005, bg = background / nb + 0.005;
+          samples.push({ slot: id - 1, edge: (edge / ne) / (inside / ni), contrast: Math.max(coat / bg, bg / coat) });
+        }
+        resolve(samples);
+      } catch (error) { reject(error); }
+    };
+  });
+}
+
 const LEVELS: [name: string, spacing: number, lo: boolean][] = [['hero', 0.009, false], ['fine', 0.0125, false], ['mid', 0.019, true], ['coarse', 0.033, true], ['proxy', 0.045, true]];
 const built = new Map<string, BufferGeometry>();
 const mesh = (name: string) => {
@@ -158,8 +312,8 @@ const mesh = (name: string) => {
   return { pos: g.getAttribute('position').array as Float32Array, nrm: g.getAttribute('normal').array as Float32Array, index: g.getIndex()!.array as ArrayLike<number>, regA: g.getAttribute('aRegA').array as Float32Array, regB: g.getAttribute('aRegB').array as Float32Array, si: g.getAttribute('aSkinIndex').array as Float32Array, sw: g.getAttribute('aSkinWeight').array as Float32Array };
 };
 
-test('the near brow has two flat shelves and a recessed central notch', () => {
-  for (const name of ['hero', 'fine', 'mid']) {
+test('every LOD has two flat brow shelves and a recessed central notch', () => {
+  for (const [name] of LEVELS) {
     mesh(name);
     const face = new THREE.Mesh(built.get(name)!, new THREE.MeshBasicMaterial());
     const front = (x: number) => new THREE.Raycaster(new THREE.Vector3(x, 1.185, 0.2), new THREE.Vector3(0, 0, -1)).intersectObject(face)[0].point.z;
@@ -278,8 +432,8 @@ test('eye: the paint region (the eyeball sphere in bind space) is the nearest su
       let disc = 0, on = 0;
       for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { if (Math.hypot(x + 0.5 - N / 2, y + 0.5 - N / 2) > 12.6) continue; disc++; on += painted[y * N + x]; } // iris radius 0.0098 of 0.0124
       cover.push(`${name} ${age}: ${(on / disc * 100).toFixed(0)}%`);
-      // Measured (W3_PRINT=1 prints them): 97 to 99% on the hero and fine levels, 71 to 80% on the mid level and 56 to
-      // 60% on the coarse one, where the thickened brow covers the top of the thickened eyeball.
+      // W3_PRINT=1 reports the coverage at each age. Coarse samples the brow
+      // along its midline so it can retain the notch and both eyeballs.
       const least = name === 'hero' || name === 'fine' ? 0.9 : name === 'mid' ? 0.6 : 0.45;
       assert.ok(on / disc > least, `${name}, ${age} y: ${(on / disc * 100).toFixed(0)}% of the iris disc is eye paint`);
     }

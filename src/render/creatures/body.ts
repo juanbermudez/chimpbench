@@ -259,6 +259,16 @@ export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.Buf
   const t0 = performance.now();
   const { prims, masks } = buildPrims(lo);
   const min: V3 = [-0.45, -0.02, -0.2], max: V3 = [0.45, 1.3, 0.24];
+  // A coarse voxel spans the entire glabella. Center a cell on the midline
+  // and sample just inside the upper and forward faces of the shelf so the
+  // notch has its own vertex even on the shadow proxy. No added subdivisions.
+  if (h >= 0.03) {
+    const brow = prims.find(p => p.kind === 2)!;
+    const align = (origin: number, point: number) => point - Math.ceil((point - origin) / h) * h;
+    min[0] = align(min[0], 0.5 * h);
+    min[1] = align(min[1], brow.a[1] + h / 3);
+    min[2] = align(min[2], brow.a[2] + 0.03 - h / 3);
+  }
   const nx = Math.ceil((max[0] - min[0]) / h) + 1, ny = Math.ceil((max[1] - min[1]) / h) + 1, nz = Math.ceil((max[2] - min[2]) / h) + 1;
   const grid = new Float32Array(nx * ny * nz).fill(BIG);
   const gi = (i: number, j: number, k: number) => i + nx * (j + ny * k);

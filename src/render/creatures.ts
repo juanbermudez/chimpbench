@@ -306,6 +306,15 @@ export function advanceLod(a: LodState, next: number, dt: number, fade: boolean)
   return a.lodT < LOD_FADE ? Math.max(0.001, 1 - a.lodT / LOD_FADE) : 0;
 }
 
+/** Signed Bayer threshold for the opaque skin. On close shots the meshes
+ * can differ by several pixels. Bring the incoming one fully in before
+ * dissolving the old one, so a silhouette mismatch never exposes the forest.
+ * Shell tips still use the complementary weights for the whole transition. */
+export function bodyLodFade(k: number, incoming: boolean, protect: boolean) {
+  if (!protect) return incoming ? -k : k;
+  return incoming ? Math.min(0, 1 - 2 * k) : Math.min(1, 2 * k);
+}
+
 export function shellBuffer() {
   return { slots: new Float32Array(CAPACITY * 3), depth: new Float32Array(CAPACITY * 3),
     fades: new Float32Array(CAPACITY * 3), count: 0 };
@@ -3417,8 +3426,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (p.clipB === 'groom') linkPalms(p.b, p.a);
     }
 
-    // Pack instances into LOD meshes. A level change draws both meshes for LOD_FADE seconds with complementary dithers
-    // (G5 D7, after Unity's LOD cross-fade), so no switch pops.
+    // A level change draws both meshes for LOD_FADE seconds (G5 D7).
     snapshot.count = 0;
     for (let i = 0; i < CAPACITY; i++) {
       const row = proxies[i], a = anims.get(row.id);
@@ -3435,10 +3443,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (a.lod !== lod) { debug.lodSwitches++; if (debug.lodFade) debug.lodBlends++; }
       const k = advanceLod(a, lod, dt, debug.lodFade);
       slotAttrs[lod].array[counts[lod]] = a.slot;
-      fadeAttrs[lod].array[counts[lod]++] = k ? -k : 0;
+      const protect = frame.closeView || a.id === frame.selectedId;
+      fadeAttrs[lod].array[counts[lod]++] = k ? bodyLodFade(k, true, protect) : 0;
       if (k) {
         slotAttrs[a.lodFrom].array[counts[a.lodFrom]] = a.slot;
-        fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = k;
+        fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = bodyLodFade(k, false, protect);
       }
       packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView);
       if (a.px > 18) emitProps(a);

@@ -34,7 +34,14 @@ export function mountGraphics(dialog: HTMLDialogElement, viewport: HTMLElement, 
   dialog.querySelector('[data-quality]')!.parentElement!.replaceWith(select);
   const caps = dialog.querySelectorAll<HTMLButtonElement>('[data-fpscap]');
   const capNote = caps[0].closest('.set-row')!.querySelector('i')!, standard = capNote.textContent!;
+  // The renderer persists its own cap. Remember the user's preference *before*
+  // Smooth overrides it, including across reloads and scene replacements.
   let previousCap: boolean | undefined;
+  try {
+    const preset = localStorage.getItem('mgogo:preset');
+    if (preset && Array.from(select.options).some(option => option.value === preset)) select.value = preset;
+    if (select.value === 'smooth') previousCap = localStorage.getItem('mgogo:previousCap') !== '0';
+  } catch { /* Storage blocked. Keep the controls usable for this page. */ }
   function update() {
     if (!dialog.open) return;
     const scene = ctx.deps.getScene(), fps = scene?.getDiagnostics().fps;
@@ -59,6 +66,11 @@ export function mountGraphics(dialog: HTMLDialogElement, viewport: HTMLElement, 
         if (canvas?.__env?.debug) canvas.__env.debug.autoQuality = auto;
       }
       if (smooth && previousCap === undefined) previousCap = scene.getFrameCap?.() ?? true;
+      try {
+        if (smooth) localStorage.setItem('mgogo:previousCap', previousCap ? '1' : '0');
+        localStorage.setItem('mgogo:preset', preset);
+        if (!smooth) localStorage.removeItem('mgogo:previousCap');
+      } catch { /* Same page-only fallback as the scene's frame cap. */ }
       scene.setSmoothMode?.(smooth);
       scene.setQuality(ctx.state.quality);
       if (smooth) scene.setFrameCap?.(false);

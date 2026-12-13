@@ -337,6 +337,22 @@ test('S uses elapsed milliseconds for taps, holds between frames and movement ch
   rig.dispose();
 });
 
+test('the orbit target stays centered in the usable viewport when the inspector opens and closes', () => {
+  const { rig, tick } = navigation();
+  for (const mode of ['rts', 'close'] as const) {
+    rig.setView(mode, null); tick(90);
+    for (const right of [320, 0]) {
+      rig.setInsets({ left: 0, right, top: 48, bottom: 72 });
+      tick();
+      rig.camera.updateMatrixWorld();
+      const target = rig.target.clone().project(rig.camera);
+      assert.ok(Math.abs((target.x + 1) * 500 - (1000 - right) / 2) < 0.5, mode);
+      assert.ok(Math.abs((1 - target.y) * 350 - (700 + 48 - 72) / 2) < 0.5, mode);
+    }
+  }
+  rig.dispose();
+});
+
 test('free zoom pins the cursor through both handoffs, including the field overview and sidebar offsets', () => {
   for (const size of [160, 8000]) {
     const { rig, tick, wheel } = navigation(size);

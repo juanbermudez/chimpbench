@@ -309,7 +309,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   float s1 = pow( sqrt( max( 0.0, 1.0 - d1 * d1 ) ), e1 ), s2 = pow( sqrt( max( 0.0, 1.0 - d2 * d2 ) ), e2 );
   float wrap = smoothstep( -0.15, 0.5, dot( gHairN, directLight.direction ) );
   // Weights ≈ hair Fresnel reflectance (a few percent), so black fur shows a sheen, not paint.
-  gHairSpec += directLight.color * wrap * ( s1 * mix( 0.008, 0.02, gHairWet ) + s2 * gHairTint * 0.006 );
+  gHairSpec += directLight.color * wrap * ( s1 * mix( 0.006, 0.018, gHairWet ) + s2 * gHairTint * 0.005 );
 }
 #define RE_Direct RE_Direct_Hair`)
       .replace('#include <color_fragment>', `
@@ -331,6 +331,10 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   float cVent = smoothstep(0.035, 0.085, vBind.z) * smoothstep(0.6, 0.68, vBind.y) * (1.0 - smoothstep(0.96, 1.02, vBind.y)) * (1.0 - smoothstep(0.085, 0.125, abs(vBind.x)));
   vec3 cBelly = mix(vP1.rgb * 0.5, vP0.rgb * 0.9, 0.35 + 0.35 * cStrandV);
   cFurCol = mix(cFurCol, cBelly, cVent * 0.85);
+  // Keep the individual coat value and strand detail. Pull red and blue
+  // extremes toward umber before applying the silver and infant markings.
+  float coatValue = dot(cFurCol, vec3(0.2126, 0.7152, 0.0722));
+  cFurCol = mix(cFurCol, coatValue * vec3(1.14, 0.98, 0.78), 0.46);
   // Graying: soft grizzled patches (low-frequency only), strongest on the lower back, thighs and chin —
   // grizzled means mixed dark and pale hairs, so the patch colour is a muted brown-grey average.
   float cPatch = cFiltered(vBind * 5.0) * 0.6 + cFiltered(vBind * 11.0) * 0.4;
@@ -355,6 +359,8 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   float cLimbSkin = 1.0 - smoothstep(0.45, 0.55, vBind.y);
   float cAdultSkin = vP5.x; // P5.x: hand and foot pigmentation by age (0 infant .. 1 adult)
   cSkinCol *= mix(1.0, 0.62, cLimbSkin * cAdultSkin);
+  float palmValue = dot(cSkinCol, vec3(0.2126, 0.7152, 0.0722));
+  cSkinCol = mix(cSkinCol, palmValue * vec3(1.22, 0.97, 0.70), 0.68 * cLimbSkin);
   // Skin transitions ride the same bind-space landmarks as the iris and muzzle.
   vec3 cEyeD = vec3(abs(vBind.x) - ${g(EYE.c[0])}, vBind.y - ${g(EYE.c[1])}, vBind.z - ${g(EYE.c[2])});
   float cFace = smoothstep(0.078, 0.105, vBind.z) * cSkinM;
@@ -471,7 +477,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   gHairK = cFur * (1.0 - cVent * 0.7) * (1.0 - cGray * 0.5) * (1.0 - vP3.x * 0.6) * cHairMask * (1.0 - 0.8 * cUp) * (1.0 + 0.5 * cSleek);
   float wickK = cWet * 0.6 * (1.0 - crown);
   gHairShift = (mix(cStrand, smoothstep(0.35, 0.65, cClump), wickK) - 0.5) * 0.3 + (cClump - 0.5) * mix(0.2, 0.04, crown);
-  gHairTint = normalize(vP0.rgb + 1e-4) * 0.9 + 0.1;
+  gHairTint = normalize(cFurCol + 1e-4) * 0.9 + 0.1;
   gHairWet = cWet;
   #ifdef MGOGO_SHELL
   {
@@ -488,6 +494,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   #endif`)
       .replace('#include <roughnessmap_fragment>', `
   float roughnessFactor = mix(0.86, 0.58, cSkinM) + pigment * (0.09 * socket - 0.06 * bridge - 0.05 * apex + 0.2 * nostril);
+  roughnessFactor += 0.16 * cLimbSkin * cSkinM;
   roughnessFactor = mix(roughnessFactor, 0.48, cWet); // W3: 0.36 mirrored the sun on wet fur (stylization)
   roughnessFactor = mix(roughnessFactor, 0.4, cSwell);
   roughnessFactor = mix(roughnessFactor, 0.48, cEye);
@@ -540,7 +547,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   reflectedLight.indirectSpecular *= ambientOcclusion;
   // Dry hair scatters rather than mirrors: damp and warm-tint the specular lobe on fur (a white GGX lobe
   // turns black fur grey); wet fur gets its gloss back.
-  float cSpecK = mix(mix(0.08, 0.22, cWet), 1.0, cSkinM);
+  float cSpecK = mix(mix(0.055, 0.19, cWet), 1.0 - 0.56 * cLimbSkin, cSkinM);
   // At a grazing angle the GGX Fresnel and both strand lobes can stack into a silver band.
   float cFacing = smoothstep(0.0, 0.5, abs(dot(normal, normalize(vViewPosition))));
   cSpecK *= mix(0.25, 1.0, max(cFacing, cEye));
@@ -619,7 +626,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   #include <opaque_fragment>`);
   };
   material.onBeforeCompile = patch;
-  material.customProgramCacheKey = () => 'mgogo-chimp-v9';
+  material.customProgramCacheKey = () => 'mgogo-chimp-v10';
   const shell = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0, alphaToCoverage: true });
   shell.defines = { MGOGO_CREATURE: '', MGOGO_SHELL: '' };
   shell.onBeforeCompile = patch;
@@ -627,7 +634,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     const target = renderer.getRenderTarget();
     multisample.value = target ? target.samples > 0 : renderer.capabilities.samples > 0;
   };
-  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v6';
+  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v7';
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   depth.colorWrite = false;   // shadow maps sample the depth texture; the packed colour is never read
   depth.onBeforeCompile = shader => {
