@@ -242,8 +242,10 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   streamGeometry.setAttribute('aWidth', new THREE.Float32BufferAttribute(widths, 1));
   streamGeometry.setIndex(idx);
   const pixelWorld = { value: 1 };
+  // Daylight 0..1 (markers and the stream casing).
+  const dayU = { value: 1 };
   const streamMaterial = owner.own(new THREE.ShaderMaterial({
-    uniforms: { uPx: pixelWorld, uW: weightU, uHole: hole, uMapHalf: { value: half } },
+    uniforms: { uPx: pixelWorld, uW: weightU, uHole: hole, uMapHalf: { value: half }, uDay: dayU },
     vertexShader: /* glsl */`
       attribute float aSide; attribute vec2 aNrm; attribute float aWidth;
       uniform float uPx; varying vec2 vXZ; varying float vAcross; varying float vCore;
@@ -257,14 +259,16 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
         gl_Position = projectionMatrix * viewMatrix * vec4( p, 1.0 );
       }`,
     fragmentShader: /* glsl */`
-      uniform float uW; uniform vec3 uHole; uniform float uMapHalf; varying vec2 vXZ; varying float vAcross; varying float vCore;
+      uniform float uW; uniform vec3 uHole; uniform float uMapHalf; uniform float uDay; varying vec2 vXZ; varying float vAcross; varying float vCore;
       void main() {
         if ( uHole.z > 0.0 && length( vXZ - uHole.xy ) < uHole.z ) discard;
         float a = abs( vAcross ), aw = max( fwidth( a ), 1e-4 );
         float core = 1.0 - smoothstep( vCore - aw, vCore, a );
         float rim = 1.0 - smoothstep( 0.0, 140.0, uMapHalf - max( abs( vXZ.x ), abs( vXZ.y ) ) );
         vec3 col = mix( vec3( 0.42, 0.5, 0.44 ), vec3( 0.045, 0.13, 0.21 ), core );
-        gl_FragColor = vec4( col, uW * mix( 0.45, 0.95, core ) * ( 1.0 - rim ) );
+        // The casing is unlit: at low daylight it drops to about half strength so it stays an outline, not a silver
+        // band, while the blue core keeps full strength.
+        gl_FragColor = vec4( col, uW * mix( mix( 0.22, 0.45, smoothstep( 0.1, 0.6, uDay ) ), 0.95, core ) * ( 1.0 - rim ) );
       }`,
     transparent: true, depthWrite: false, depthTest: false, fog: false,
   }));
@@ -290,7 +294,6 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   quad.setAttribute('aInfo', infoAttr); quad.setAttribute('aHead', headAttr);
   quad.instanceCount = 0;
   const viewport = { value: new THREE.Vector2(1440, 900) };
-  const dayU = { value: 1 };
   const markerMaterial = owner.own(createMarkerMaterial(viewport, weightU, owner.own(createGlyphAtlas()), dayU));
   const markerMesh = new THREE.Mesh(quad, markerMaterial);
   markerMesh.name = 'overview-parties';

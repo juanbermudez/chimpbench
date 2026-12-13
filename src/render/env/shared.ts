@@ -175,6 +175,9 @@ export interface SharedUniforms {
   /** 0..1 how much the 8 km field overview shows (overview.ts writes it each update; 0 everywhere else). Read-only for
    * other modules, e.g. a sky backdrop that blends toward OVERVIEW_MATTE at full overview. */
   uOverviewWeight: THREE.IUniform<number>;
+  /** Sun height (sunDir.y), whichever light is the key: day-only looks key off it, so a high moon (the night key) never
+   * switches them on. Default 0.5 (day) for standalone callers; sky.ts updates it each frame. */
+  uSunY: THREE.IUniform<number>;
 }
 
 /** Linear albedo of the field overview's cartographic surround: the map's outer band fades to it and is lit with the
@@ -265,6 +268,7 @@ export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture
     uTroopColors: { value: Array.from({ length: MAX_TROOPS }, () => new THREE.Color()) },
     uTroopCount: { value: 0 }, uTerritoryOn: { value: 0 }, uTerritoryTime: { value: 0 },
     uOverviewWeight: { value: 0 },
+    uSunY: { value: 0.5 },
   };
 }
 
@@ -1063,15 +1067,15 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         vec3 logRGB = logPair.w.x * envTap(map,logA).rgb + logPair.w.y * envTap(map,logB).rgb;
         // Broken ends: faces turned along the log axis show split heartwood, warm early wood with darker late-wood
         // rings round a wobbling pith and radial drying checks; rings fade before they alias.
-        float logHeart = smoothstep(0.5, 0.85, abs(logN.x));
-        vec3 logEnd = vec3(1.0);
-        if (logHeart > 0.0) {
-          float hr = length(vLogP.yz), ha = atan(vLogP.z, vLogP.y);
-          float hw = hr * 34.0 + 0.9 * sin(ha * 3.0 + hr * 5.0) + 0.45 * sin(ha * 7.0 - 1.3);
-          float late = smoothstep(0.62, 0.92, fract(hw)) * (1.0 - smoothstep(0.25, 0.7, fwidth(hw)));
-          float check = smoothstep(0.88, 0.98, 0.5 + 0.5 * sin(ha * 5.0 + sin(ha * 2.0) * 1.7)) * smoothstep(0.05, 0.25, hr);
-          logEnd = mix(vec3(0.46, 0.28, 0.14), vec3(0.25, 0.14, 0.07), late) * (1.0 - 0.55 * check);
-        }
+        // Evaluated in uniform control flow (fwidth needs every pixel of the quad). Inward-facing facets of the recessed
+        // core count as end grain too, so the whole cap stays warm.
+        float hr = length(vLogP.yz), ha = atan(vLogP.z, vLogP.y);
+        float logInward = smoothstep(0.15, 0.55, -dot(logN.yz, vLogP.yz / max(hr, 1e-4)));
+        float logHeart = max(smoothstep(0.5, 0.85, abs(logN.x)), logInward);
+        float hw = hr * 34.0 + 0.9 * sin(ha * 3.0 + hr * 5.0) + 0.45 * sin(ha * 7.0 - 1.3);
+        float late = smoothstep(0.62, 0.92, fract(hw)) * (1.0 - smoothstep(0.25, 0.7, fwidth(hw)));
+        float check = smoothstep(0.88, 0.98, 0.5 + 0.5 * sin(ha * 5.0 + sin(ha * 2.0) * 1.7)) * smoothstep(0.05, 0.25, hr);
+        vec3 logEnd = mix(vec3(0.46, 0.28, 0.14), vec3(0.25, 0.14, 0.07), late) * (1.0 - 0.55 * check);
         diffuseColor.rgb *= mix(mix(uBarkMean, logRGB, logPair.gain), logEnd, logHeart);
       `).replace('#include <normal_fragment_maps>', /* glsl */`
         float logGain = logPair.gain * (1.0-smoothstep(14.0,20.0,distance(cameraPosition,vEnvWorld))) * (1.0-0.75*logHeart);
@@ -1178,8 +1182,11 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
       `);
       frag = frag.replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
-        ${opts.stone ? '// Damp porous rock, not vinyl: 0.42 broken up by the mineral relief and tone.\n        roughnessFactor = mix(roughnessFactor,clamp(0.42+(stoneH-0.5)*0.14-(stoneTone-0.5)*0.08,0.36,0.5),stoneWet);' : ''}
-        roughnessFactor = mix( roughnessFactor, ${opts.foliage ? 'max( 0.52, roughnessFactor * 0.65 )' : 'roughnessFactor * 0.42'}, uWet * ${wet} );
+        ${opts.stone ? `// Damp porous rock, not vinyl: one blend from dry toward 0.42 (broken up by the mineral relief and tone),
+        // driven by the waterline belt or rain, whichever is wetter. Rain must not gloss it a second time.
+        float stoneWetK = max(stoneWet, clamp(uWet * ${wet}, 0.0, 1.0));
+        roughnessFactor = mix(roughnessFactor,clamp(0.42+(stoneH-0.5)*0.14-(stoneTone-0.5)*0.08,0.36,0.5),stoneWetK);`
+          : `roughnessFactor = mix( roughnessFactor, ${opts.foliage ? 'max( 0.52, roughnessFactor * 0.65 )' : 'roughnessFactor * 0.42'}, uWet * ${wet} );`}
       `);
       // Three sorts the shadow-casting key first. Leave the second light
       // (lightning) alone, and reuse the forest AO reads where available.

@@ -409,7 +409,7 @@ import { installAtmosphere } from '../src/render/env/shared';
 test('broken log ends shade as split heartwood, shed moss and splinter between 0.45 and 0.5', () => {
   const t = new THREE.Texture();
   const fs = patched(patchMaterial(new THREE.MeshStandardMaterial({ map: t, normalMap: t }), uniforms, { log: true, moss: 0.55, fade: 'wood' })).fragmentShader;
-  assert.ok(fs.includes('float logHeart = smoothstep(0.5, 0.85, abs(logN.x))'));
+  assert.ok(fs.includes('smoothstep(0.5, 0.85, abs(logN.x))'));
   assert.ok(fs.includes('fract(hw)') && fs.includes('fwidth(hw)'));
   assert.ok(fs.includes('envMoss *= 1.0 - 0.85 * logHeart') && fs.includes('(1.0-0.75*logHeart)'));
   assert.equal(fs.match(/envTap\(map,/g)?.length, 2);
@@ -494,4 +494,66 @@ test('the overview fades to a matte survey border only when given the map size a
   assert.ok(bordered.fragmentShader.includes('diffuseColor.rgb = mix( diffuseColor.rgb, uMatte, ovMatte )'));
   assert.ok(bordered.fragmentShader.includes('uMapHalf > 0.0 ? ( 1.0 - smoothstep( 0.0, 140.0, ovRim ) ) * uOverviewW : 0.0'));
   owner.dispose();
+});
+
+// Evaluates the shader's own scalar GLSL statements in JS (smoothstep/mix/step/clamp/max/length on floats).
+const GLSL = {
+  smoothstep: (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); },
+  mix: (a: number, b: number, t: number) => a + (b - a) * t,
+  step: (e: number, x: number) => x < e ? 0 : 1,
+  clamp: (x: number, a: number, b: number) => Math.min(b, Math.max(a, x)),
+  max: Math.max, length: Math.abs,
+};
+function glslScalar(source: string, name: string, env: Record<string, number>) {
+  const m = source.match(new RegExp(`(?:float )?${name} = ([^;]+);`));
+  assert.ok(m, `no statement for ${name}`);
+  const scope = { ...GLSL, ...env };
+  return Function(...Object.keys(scope), `return ${m[1]};`)(...Object.values(scope)) as number;
+}
+
+test('a high moon is not day: equal key heights keep the night bed symmetric and its lap whole', () => {
+  const owner = new Owner(), terrain = windowAt(createWorld(48), 0, 0);
+  const fs = patched(createWater(terrain, uniforms, owner).mesh.material as THREE.Material).fragmentShader;
+  assert.equal(uniforms.uSunY.value, 0.5);
+  assert.ok(fs.includes('uniform float uSunY;') && fs.includes('float dayMix = smoothstep( 0.05, 0.3, uSunY );'));
+  assert.ok(!fs.includes('smoothstep( 0.05, 0.3, uKeyDir.y )'));
+  assert.ok(fs.includes('( 1.0 - uPersp ) * dayK * dayMix * ( 1.0 - foam )'));
+  const view = (sunY: number) => {
+    const env = { uKeyDir: 0.715, uSunY: sunY, uPersp: 0, vFlow: 1, across: 0.8, shift: 0.3, wBreak: 0 };
+    const dayMix = glslScalar(fs, 'dayMix', env);
+    return { dayMix, cutBank: glslScalar(fs, 'cutBank', { ...env, dayMix }), lapK: glslScalar(fs, 'lapK', { ...env, dayMix }) };
+  };
+  const sun = view(0.715), moon = view(-0.715);
+  assert.deepEqual(moon, { dayMix: 0, cutBank: 0, lapK: 1 });
+  assert.equal(sun.dayMix, 1);
+  assert.ok(sun.cutBank > 0.9 && Math.abs(sun.lapK - 0.35) < 1e-9);
+  owner.dispose();
+});
+
+test('wet stone glosses once: rain and the waterline belt share one blend to the mineral floor', () => {
+  const fs = patched(patchMaterial(new THREE.MeshStandardMaterial(), uniforms, { stone: true, moss: 0.22, wet: 1 })).fragmentShader;
+  const tail = fs.slice(fs.indexOf('#include <roughnessmap_fragment>'));
+  assert.ok(!tail.includes('roughnessFactor * 0.42'));
+  for (const stoneH of [0.2, 0.5, 0.8]) for (const stoneTone of [0.2, 0.8]) {
+    const rough = (stoneWet: number, uWet: number) => {
+      const stoneWetK = glslScalar(tail, 'stoneWetK', { stoneWet, uWet });
+      return glslScalar(tail, 'roughnessFactor', { roughnessFactor: 0.82, stoneH, stoneTone, stoneWetK });
+    };
+    const floor = GLSL.clamp(0.42 + (stoneH - 0.5) * 0.14 - (stoneTone - 0.5) * 0.08, 0.36, 0.5);
+    assert.equal(rough(0, 0), 0.82);
+    for (const [s, w] of [[1, 0], [0, 1], [1, 1]]) {
+      const r = rough(s, w);
+      assert.ok(Math.abs(r - floor) < 1e-9 && r >= 0.36 && r <= 0.5, `(${s},${w}) → ${r}`);
+    }
+  }
+  const log = patched(patchMaterial(new THREE.MeshStandardMaterial(), uniforms, { log: true, wet: 1 })).fragmentShader;
+  assert.ok(log.includes('roughnessFactor * 0.42'));
+});
+
+test('log end grain derivatives run in uniform control flow and inward core facets stay warm', () => {
+  const t = new THREE.Texture();
+  const fs = patched(patchMaterial(new THREE.MeshStandardMaterial({ map: t, normalMap: t }), uniforms, { log: true, moss: 0.55 })).fragmentShader;
+  assert.ok(!fs.includes('if (logHeart > 0.0)'));
+  assert.ok(fs.includes('float logHeart = max(smoothstep(0.5, 0.85, abs(logN.x)), logInward)'));
+  assert.ok(fs.includes('-dot(logN.yz, vLogP.yz / max(hr, 1e-4))'));
 });

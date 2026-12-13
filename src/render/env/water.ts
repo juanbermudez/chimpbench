@@ -113,7 +113,7 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', /* glsl */`
         ${RAIN_GLSL}
-        uniform sampler2D uWaterSlopes; uniform float uEnvBoost; uniform float uPersp;
+        uniform sampler2D uWaterSlopes; uniform float uEnvBoost; uniform float uPersp; uniform float uSunY;
         uniform vec3 uStones[ ${MAX_STONES} ]; uniform int uStoneCount; uniform vec4 uRipples[ ${MAX_RIPPLES} ];
         flat in vec4 vFrame, vPrev, vSpan;
         flat in vec2 vEndRiver; varying vec2 vRiverUv; varying float vLevel;
@@ -192,8 +192,9 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         float path = wDepth / max( 0.25, Vw.y );
         // Strategy view in daylight: the current meanders off-centre and the bank it hugs is a cut bank (deep water
         // close in), the other a shallow point bar, so the two pale shallows stop running parallel like road edges.
-        // Perspective views and night keep the symmetric bed and its legible shallow edges.
-        float dayMix = smoothstep( 0.05, 0.3, uKeyDir.y );
+        // Perspective views and night keep the symmetric bed and its legible shallow edges. Day is the sun's height, not
+        // the key's: a high moon is the night key and must not switch this on.
+        float dayMix = smoothstep( 0.05, 0.3, uSunY );
         float shift = 0.32 * sin( lp.y * 0.043 + 1.7 ) + 0.12 * sin( lp.y * 0.11 );
         float cutBank = ( 1.0 - uPersp ) * dayMix * step( 0.5, length( vFlow ) ) * smoothstep( 0.0, 0.5, across * shift * 2.5 );
         path *= 1.0 + 4.0 * cutBank;
@@ -289,7 +290,7 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
           // The contrast moves inside: a blue-green current along the same off-centre thalweg (shift, above), lit
           // through the same broken sheen. Stream only, daylight only, strategy view only.
           float current = ( 1.0 - smoothstep( 0.0, 0.6, abs( across - shift ) ) ) * smoothstep( 0.15, 0.5, wDepth ) * step( 0.5, length( vFlow ) );
-          totalEmissiveRadiance += vec3( 0.03, 0.075, 0.08 ) * current * ( 0.45 + 0.9 * broken ) * ( 1.0 - uPersp ) * dayK * ( 1.0 - foam );
+          totalEmissiveRadiance += vec3( 0.03, 0.075, 0.08 ) * current * ( 0.45 + 0.9 * broken ) * ( 1.0 - uPersp ) * dayK * dayMix * ( 1.0 - foam );
           // Faint skyglow on the water at night and twilight (uFill is the night/blue-hour floor).
           float fres = 0.04 + 0.96 * pow( 1.0 - max( dot( Vw, wN ), 0.0 ), 5.0 );
           totalEmissiveRadiance += uFill * ( 0.22 + fres * 1.2 ) * ( 0.7 + 0.3 * waterH( lp * 0.4 - uTime * 0.02 ) ) * ( 1.0 - foam );
