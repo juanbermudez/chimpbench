@@ -777,7 +777,9 @@ export function graspSupport(fk: FKState, m: Morph, limb: number, g: Float64Arra
   const pitch = weight * WA[15];
   GQ[8] = Math.sin(pitch / 2); GQ[9] = 0; GQ[10] = 0; GQ[11] = Math.cos(pitch / 2);
   qmul(GQ, 4, GQ, 4, GQ, 8);
-  if (!Number.isFinite(GQ[4] + GQ[5] + GQ[6] + GQ[7])) return false;
+  // NaN or ±Infinity anywhere leaves x − x non-zero. (Not Number.isFinite: Chrome boxed its double argument here.)
+  const qsum = GQ[4] + GQ[5] + GQ[6] + GQ[7];
+  if (!(qsum - qsum === 0)) return false;
   qconjMul(fk.localQ, eo, q, par * 4, GQ, 4);
   q[eo] = GQ[4]; q[eo + 1] = GQ[5]; q[eo + 2] = GQ[6]; q[eo + 3] = GQ[7];
   // Digits close onto the bark: the digit's axis runs about one digit radius off it.

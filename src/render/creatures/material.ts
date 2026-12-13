@@ -422,7 +422,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // round the upper one, so the eye sits in a moist socket instead of reading as a dry bead. Only on the front of the
   // eye, only while it is open, and only where the eye spans enough pixels to draw a line that thin (stylization).
   float cTearD = length(cEyeD) - (cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])} + 0.0007);
-  float cTear = (1.0 - smoothstep(0.0, 0.0011, abs(cTearD))) * mix(0.4, 1.0, smoothstep(0.002, -0.004, cEyeD.y))
+  float cTear = (1.0 - smoothstep(0.0, 0.0011, abs(cTearD))) * mix(0.4, 1.0, (1.0 - smoothstep(-0.004, 0.002, cEyeD.y)))
     * smoothstep(-0.004, 0.002, cEyeD.z) * (1.0 - eyeBlink) * (1.0 - vP5.z) * cSkinM * (1.0 - cEye) * smoothstep(5.0, 9.0, eyePx);
   cCol *= 1.0 - 0.22 * cTear;
   vec3 corneaN = vec3(0.0);

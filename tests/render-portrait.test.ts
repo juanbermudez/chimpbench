@@ -47,6 +47,18 @@ test('portrait shading: a lid-following tear line, moist lips and nostrils on ma
   for (const gate of ['(1.0 - eyeBlink)', '(1.0 - vP5.z)', 'smoothstep(5.0, 9.0, eyePx)', '(1.0 - cEye)', 'cEyeD.z'])
     assert.ok(tear.includes(gate), `tear line gated by ${gate}`);
   assert.ok(fs.indexOf('float cTear =') > fs.indexOf('float eyePx ='), 'after the pixel footprint is known');
+  // smoothstep with edge0 >= edge1 is undefined in GLSL ES: every literal pair in the tear line, and the whole shader, is ordered.
+  for (const [, e0, e1] of fs.matchAll(/smoothstep\((-?\d+(?:\.\d+)?), (-?\d+(?:\.\d+)?),/g))
+    assert.ok(Number(e0) < Number(e1), `smoothstep(${e0}, ${e1}) has ordered edges`);
+  assert.ok(tear.includes('(1.0 - smoothstep(-0.004, 0.002, cEyeD.y))'), 'lid weight written with ordered edges');
+  // The lid weight as the shader computes it: fullest at the lower lid, 0.4 round the upper one.
+  const ss = (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const lid = (y: number) => 0.4 + 0.6 * (1 - ss(-0.004, 0.002, y));
+  assert.ok(lid(-0.004) > lid(0.002), `lower lid margin ${lid(-0.004)} stronger than upper ${lid(0.002)}`);
+  assert.equal(lid(-0.004), 1);
+  assert.ok(Math.abs(lid(0.002) - 0.4) < 1e-12, 'upper margin at 0.4');
+  // Full blink: the (1.0 - eyeBlink) factor zeroes the tear line whatever the lid weight.
+  assert.ok(/\* \(1\.0 - eyeBlink\) \*/.test(tear), 'multiplied by (1.0 - eyeBlink), so 0 at full blink');
   // Moist (rougher than glass, smoother than skin) at the lips, nostril rims and tear line; matte forehead and cheeks.
   assert.match(fs, /roughnessFactor = mix\(roughnessFactor, 0\.36, cMoist\);/);
   assert.match(fs, /roughnessFactor = mix\(roughnessFactor, 0\.2, cTear\);/);
