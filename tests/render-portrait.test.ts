@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { develop, exposureGain } from '../src/render/creatures/portrait';
+import { portraitLevel } from '../src/render/creatures';
 
 // Chimp snapshot (src/render/creatures/portrait.ts): the CPU "developing" of the half-float picture.
 
@@ -73,4 +74,13 @@ test('portrait shading: a lid-following tear line, moist lips and nostrils on ma
   assert.ok(vs.includes('mix(1.0, 0.55, uWet)'), 'wet shells compress to 0.55 of their length');
   assert.ok(vs.includes('aShell * (1.0 - 0.65 * tipCompression)'), 'grooming still compresses the shell tips');
   mats.material.dispose(); mats.shell.dispose(); mats.depth.dispose(); mats.texture.dispose();
+});
+
+test('portrait level: the sculpted hero once it is the drawn hero, else the finest procedural level 0..2 loaded', () => {
+  const L = (...levels: number[]) => levels.reduce((m, l) => m | (1 << l), 0);
+  assert.equal(portraitLevel(L(2, 1, 0, 3), true), 3, 'the sculpted asset');
+  assert.equal(portraitLevel(L(2, 1, 0, 3), false), 0, 'the procedural hero adds nothing a 176 px picture needs');
+  assert.equal(portraitLevel(L(2, 1), true), 1, 'no hero yet: the finest loaded');
+  assert.equal(portraitLevel(L(2), false), 2);
+  assert.equal(portraitLevel(L(2, 3), true), 3, 'the asset may arrive before the procedural levels');
 });

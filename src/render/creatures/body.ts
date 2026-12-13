@@ -11,7 +11,7 @@ import { B, BONE_COUNT, PARENT, abductArm, joint, type BoneName } from './rig';
 
 type V3 = [number, number, number];
 interface Prim {
-  kind: 0 | 1 | 2;          // 0 ellipsoid, 1 round cone, 2 brow shelf
+  kind: 0 | 1 | 2 | 3;      // 0 ellipsoid, 1 round cone, 2 brow shelf, 3 tube (round cones along a polyline, hard-joined)
   sub: boolean;             // smooth subtraction
   bone: number;
   a: V3; b: V3; r: V3; ra: number; rb: number;
@@ -21,6 +21,7 @@ interface Prim {
   shag: number;             // fur clump amplitude (m)
   sigma: number;            // skin-weight falloff (m)
   min: V3; max: V3;         // AABB including blend margin
+  pts?: Float32Array;       // kind 3: x, y, z, radius per node
 }
 interface Mask { name: MaskName; c: V3; r: V3; f: number; }
 type MaskName = 'face' | 'bald' | 'beard' | 'gray' | 'tuft' | 'swell' | 'back' | 'mouth' | 'palm';
@@ -70,7 +71,7 @@ export const HERO_FACE = { browRound: 0.0085, browBlend: 0.016, jawBlend: 0.026,
    * m), its tube radius (m) at the top and at the lobe, and the arc it covers (rad from the top, positive toward the back). */
   helix: { at: 0.8, out: 0.0032, r0: 0.0056, r1: 0.0046, from: -0.55, to: 2.5, segments: 5 } } as const;
 
-function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] } {
+function buildPrims(lo: boolean, hero = false, sculpt = false): { prims: Prim[]; masks: Mask[] } {
   const prims: Prim[] = [];
   const masks: Mask[] = [];
   const thin = lo ? 1.45 : 1; // thicken fine features at coarse resolution so they survive
@@ -83,6 +84,7 @@ function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] }
         const r = p.rot;
         m.rot = Float32Array.from([r[0], -r[1], -r[2], -r[3], r[4], r[5], -r[6], r[7], r[8]]);
       }
+      if (p.pts) { m.pts = p.pts.slice(); for (let i = 0; i < m.pts.length; i += 4) m.pts[i] = -m.pts[i]; }
       prims.push(m);
     }
   }
@@ -96,6 +98,13 @@ function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] }
   function cone(bone: BoneName, a: V3, b: V3, ra: number, rb: number, o: PrimOpts = {}, mirror = false) {
     a = armify(bone, a); b = armify(bone, b);
     add({ kind: 1, sub: !!o.sub, bone: B[bone], a, b, r: [0, 0, 0], ra, rb, rot: null, k: o.k ?? 0.03, skin: o.skin ?? 0, eye: o.eye ?? 0, lip: o.lip ?? 0, shag: o.shag ?? 0, sigma: o.sigma ?? 0.016, min: [0, 0, 0], max: [0, 0, 0] }, mirror, bone);
+  }
+  /** A tube through nodes (radius per node): its segments join with a hard minimum, so the chain has no smooth-union
+   * beads at the joints; the tube as a whole blends into the body with k. */
+  function tube(bone: BoneName, nodes: V3[], radii: number[], o: PrimOpts = {}, mirror = false) {
+    const pts = new Float32Array(nodes.length * 4);
+    nodes.forEach((n, i) => { const q = armify(bone, n); pts.set([q[0], q[1], q[2], radii[i]], i * 4); });
+    add({ kind: 3, sub: !!o.sub, bone: B[bone], a: [pts[0], pts[1], pts[2]], b: [pts[0], pts[1], pts[2]], r: [0, 0, 0], ra: 0, rb: 0, rot: null, k: o.k ?? 0.03, skin: o.skin ?? 0, eye: o.eye ?? 0, lip: o.lip ?? 0, shag: o.shag ?? 0, sigma: o.sigma ?? 0.016, min: [0, 0, 0], max: [0, 0, 0], pts }, mirror, bone);
   }
   const J = joint;
   // --- Torso: lean, funnel-shaped ribcage, sloping trapezius, no waist.
@@ -116,7 +125,7 @@ function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] }
   const brow: V3 = [0, 1.185, 0.105];
   // (ra carries the shelf's edge rounding: the hero level rounds it more, HERO_FACE.)
   add({ kind: 2, sub: false, bone: B.brow, a: brow, b: brow, r: [0.053, 0.013 * thin, 0.019 * thin],
-    ra: hero ? HERO_FACE.browRound : 0, rb: 0, rot: null, k: hero ? HERO_FACE.browBlend : 0.012, skin: 1, eye: 0, lip: 0, shag: 0, sigma: 0.008,
+    ra: hero ? (sculpt ? HERO_SCULPT.browRound : HERO_FACE.browRound) : 0, rb: 0, rot: null, k: hero ? (sculpt ? HERO_SCULPT.browBlend : HERO_FACE.browBlend) : 0.012, skin: 1, eye: 0, lip: 0, shag: 0, sigma: 0.008,
     min: [0, 0, 0], max: [0, 0, 0] }, false, 'brow');
   ell('head', [0.027, 1.158, 0.126], [0.0175, 0.013, 0.014], { sub: true, k: 0.006, sigma: 0.01 }, true);
   ell('head', EYE.c, [EYE.r * thin, EYE.r * thin, EYE.r], { k: 0.003, eye: 1, skin: 1, sigma: 0.004 }, true);
@@ -130,7 +139,8 @@ function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] }
   ell('jaw', [0, 1.081, 0.104], [0.042, 0.026, 0.045], { k: hero ? HERO_FACE.jawBlend : 0.02, skin: 0.8, sigma: 0.01 });
   cone('jaw', [0.047, 1.122, 0.046], [0.033, 1.084, 0.098], 0.02, 0.016, { k: hero ? HERO_FACE.cheekBlend : 0.02, skin: 0.3, sigma: 0.012 }, true);
   // Mouth line groove so the lips read even when closed.
-  cone('lipU', [-0.034, 1.0905, 0.151], [0.034, 1.0905, 0.151], 0.0032, 0.0032, { sub: true, k: 0.004, sigma: 0.004 });
+  // (The sculpted hero resolves the true groove, which at 3.2 mm drew a slot: it cuts a parting line instead, HERO_SCULPT.lipSeam.)
+  if (!sculpt) cone('lipU', [-0.034, 1.0905, 0.151], [0.034, 1.0905, 0.151], 0.0032, 0.0032, { sub: true, k: 0.004, sigma: 0.004 });
   // Large, protruding cup ears at eye level — the quickest cue that this is not a gorilla. The plate is solid: a
   // concha cut into it left a wall thinner than the mesh spacing, which surface nets drew as a hole through the ear
   // (W3). The hollow is painted in the material instead (EAR below; a stylization).
@@ -143,7 +153,12 @@ function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] }
       const phi = hx.from + (hx.to - hx.from) * t, u = Math.cos(phi) * EAR.r[1] * hx.at, w = -Math.sin(phi) * EAR.r[2] * hx.at;
       return [EAR.c[0] + ax[0] * hx.out + az[0] * w, EAR.c[1] + u, EAR.c[2] + ax[2] * hx.out + az[2] * w];
     };
-    for (let i = 0; i < hx.segments; i++) {
+    if (sculpt) {
+      // The sculpted hero: one hard-joined tube over twice the nodes (the smooth union of the cones put beads on the rim).
+      const n = hx.segments * 3, nodes: V3[] = [], radii: number[] = [];
+      for (let i = 0; i <= n; i++) { nodes.push(rim(i / n)); radii.push(hx.r0 + (hx.r1 - hx.r0) * (i / n)); }
+      tube('earL', nodes, radii, { k: 0.004, skin: 1, sigma: 0.005 }, true);
+    } else for (let i = 0; i < hx.segments; i++) {
       const t0 = i / hx.segments, t1 = (i + 1) / hx.segments;
       cone('earL', rim(t0), rim(t1), hx.r0 + (hx.r1 - hx.r0) * t0, hx.r0 + (hx.r1 - hx.r0) * t1, { k: 0.004, skin: 1, sigma: 0.005 }, true);
     }
@@ -178,6 +193,8 @@ function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] }
   const toeX = [0.083, 0.094, 0.105, 0.115];
   for (let t = 0; t < 4; t++) cone('toeL', [toeX[t], 0.03, 0.112], [toeX[t], 0.02, 0.158 - t * 0.006], 0.0098 * thin, 0.0078 * thin, { k: lo ? 0.012 : 0.006, skin: 1, sigma: 0.007 }, true);
 
+  if (sculpt) addSculpt(prims, ell, cone, tube);
+
   // Region masks (do not change the shape).
   masks.push({ name: 'face', c: [0, 1.138, 0.1], r: [0.056, 0.062, 0.058], f: 0.008 });
   masks.push({ name: 'bald', c: [0, 1.212, 0.05], r: [0.057, 0.043, 0.06], f: 0.014 });
@@ -189,19 +206,161 @@ function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] }
   masks.push({ name: 'swell', c: SWELL.c, r: SWELL.r, f: 0.01 });
   masks.push({ name: 'back', c: [0, 0.92, -0.07], r: [0.24, 0.22, 0.13], f: 0.05 });
   masks.push({ name: 'mouth', c: [0, 1.091, 0.142], r: [0.046, 0.02, 0.028], f: 0.006 });
-  for (const p of prims) {
-    const m = p.k + 0.03;
-    if (p.kind !== 1) {
-      const rr = Math.max(p.r[0], p.r[1], p.r[2]);
-      p.min = [p.a[0] - rr - m, p.a[1] - rr - m, p.a[2] - rr - m];
-      p.max = [p.a[0] + rr + m, p.a[1] + rr + m, p.a[2] + rr + m];
-    } else {
-      const rr = Math.max(p.ra, p.rb);
-      p.min = [Math.min(p.a[0], p.b[0]) - rr - m, Math.min(p.a[1], p.b[1]) - rr - m, Math.min(p.a[2], p.b[2]) - rr - m];
-      p.max = [Math.max(p.a[0], p.b[0]) + rr + m, Math.max(p.a[1], p.b[1]) + rr + m, Math.max(p.a[2], p.b[2]) + rr + m];
+  for (const p of prims) bound(p);
+  return { prims, masks };
+}
+
+type Ell = (bone: BoneName, c: V3, r: V3, o?: PrimOpts, mirror?: boolean) => void;
+type Cone = (bone: BoneName, a: V3, b: V3, ra: number, rb: number, o?: PrimOpts, mirror?: boolean) => void;
+type Tube = (bone: BoneName, nodes: V3[], radii: number[], o?: PrimOpts, mirror?: boolean) => void;
+/**
+ * Stage W6 (O), the sculpted hero asset only (scripts/build-hero-chimp-glb.ts; no runtime level adds these): close-up
+ * anatomy the 9 mm field leaves out. All of it is a stylization drawn from the general anatomy of the chimpanzee head
+ * and hand, not measured. Lengths in bind metres (an adult is drawn 1.5 times that); every landmark (EYE, EAR, SWELL,
+ * TUFT) and the skeleton are unchanged, and nothing here moves with its own bone: lids, lips and ears deform with the
+ * head, jaw and lip bones the procedural levels use, and blinks and a sleepy lid stay painted (material.ts).
+ */
+export const HERO_SCULPT = {
+  /** Eye opening: the eye's outward turn (rad about Y) and the two lid margins as tubes round the eyeball: polar angle of
+   * the margin from the eye's axis (rad), tube radius at the middle and at the corners, the azimuth they span (rad from
+   * the lateral corner over the top, or under the bottom), and how far the tube's centre stands off the eyeball. */
+  eyeYaw: 0.12,
+  lidUpper: { polar: 1.08, r: 0.003, rCorner: 0.0012, from: 0.26, to: Math.PI - 0.22, off: 0.0012, nodes: 17, k: 0.0035 },
+  lidLower: { polar: 1.14, r: 0.0022, rCorner: 0.001, from: Math.PI + 0.32, to: 2 * Math.PI - 0.26, off: 0.0009, nodes: 15, k: 0.003 },
+  /** Brow shelf (body.ts kind 2): a rounder edge and a softer join than HERO_FACE, which the 9 mm grid smoothed anyway. */
+  browRound: 0.0105, browBlend: 0.016,
+  /** Closed-lip parting line along the seam the mouth opens at (y 1.0905, regC): half its width (x), the groove's
+   * radius and depth below the lip surface (deeper at the middle than at the corners), its blend. */
+  lipSeam: { x: 0.034, r: 0.0016, depth: 0.0014, cornerDepth: 0.0007, k: 0.002, nodes: 13 },
+  /** Nose: alar wings beside each nostril (centre x, y; radii; how far they stand out) and the nostrils cut in front,
+   * turned down and out (rad about Z). */
+  ala: { c: [0.0132, 1.1296] as [number, number], r: [0.0062, 0.0052, 0.0048] as V3, proud: 0.0018 },
+  nostril: { c: [0.0085, 1.1282] as [number, number], r: [0.0036, 0.0021, 0.0034] as V3, depth: 0.0026, rotZ: 0.5 },
+  /** Philtrum: a shallow groove down the middle of the upper lip from under the nose (y from, to; radius; depth). */
+  philtrum: { y: [1.117, 1.0995] as [number, number], r: 0.0042, depth: 0.0006, nodes: 6 },
+  /** Cheek bone under and behind the eye toward the ear. */
+  zygoma: { a: [0.045, 1.141, 0.086] as V3, b: [0.066, 1.146, 0.048] as V3, ra: 0.0072, rb: 0.0052 },
+  /** Ear (plate frame of EAR): a shallow concha cut into the outer face (depth; radii), whose wall stays thicker than
+   * twice the hero spacing so it can never tear through; an antihelix ridge round it (as HERO_FACE.helix); a tragus. */
+  concha: { depth: 0.0026, r: [0.0034, 0.0165, 0.0125] as V3 },
+  antihelix: { at: 0.58, out: 0.0071, r: 0.0021, from: -0.35, to: 1.75, segments: 4 },
+  tragus: { y: -0.2, z: 0.6, out: 0.0066, r: [0.0032, 0.0042, 0.003] as V3 },
+  /** Hands (unabducted bind coordinates): grooves between the fingers on the back and the palm, deeper toward the tips;
+   * knuckles over the finger roots; the knuckle-walking pads over the middle joints; palm pads and a crease. */
+  digitGroove: { r: 0.0028, depth: 0.0015, tipDepth: 0.0027, from: 0.352 },
+  knuckle: { y: 0.357, r: [0.0068, 0.006, 0.0042] as V3, proud: 0.0011 },
+  walkPad: { y: 0.309, r: [0.0058, 0.0068, 0.0042] as V3, proud: 0.0012 },
+  palmPads: [{ c: [0.226, 0.414] as [number, number], r: [0.010, 0.016, 0.005] as V3 }, { c: [0.259, 0.404] as [number, number], r: [0.009, 0.02, 0.005] as V3 }, { c: [0.244, 0.373] as [number, number], r: [0.024, 0.0065, 0.005] as V3 }],
+  palmProud: 0.0013,
+  palmCrease: { a: [0.222, 0.392] as [number, number], b: [0.266, 0.387] as [number, number], r: 0.0014, depth: 0.0007 },
+  /** Feet: grooves between the toes on top and underneath (toe gaps of material.ts's painted grooves). */
+  toeGroove: { x: [0.0885, 0.0995, 0.11], z0: 0.118, z1: [0.15, 0.144, 0.138], r: 0.0026, depth: 0.0013 },
+} as const;
+
+/** First crossing into the field along the ray o + t d (t in metres), refined by bisection; throws when there is none. */
+function surfaceHit(prims: Prim[], o: V3, d: V3, what: string, max = 0.16): V3 {
+  const at = (t: number): V3 => [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+  let t0 = 0, f0 = sdf(prims, ...at(0));
+  if (f0 <= 0) throw new Error(`HERO_SCULPT ${what}: ray starts inside the body at ${at(0).map(v => v.toFixed(4))}`);
+  for (let t = 0.0004; t <= max; t += 0.0004) {
+    const f = sdf(prims, ...at(t));
+    if (f <= 0) {
+      let lo = t0, hi = t;
+      for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (sdf(prims, ...at(m)) > 0) lo = m; else hi = m; }
+      return at((lo + hi) / 2);
+    }
+    t0 = t; f0 = f;
+  }
+  void f0;
+  throw new Error(`HERO_SCULPT ${what}: no surface along the ray from ${o.map(v => v.toFixed(4))}`);
+}
+
+function addSculpt(prims: Prim[], ell: Ell, cone: Cone, tube: Tube) {
+  const S = HERO_SCULPT;
+  const hit = (o: V3, d: V3, what: string) => { for (const p of prims) bound(p); return surfaceHit(prims, o, d, what); };
+  const front = (x: number, y: number, what: string) => hit([x, y, 0.24], [0, 0, -1], what)[2];
+  // Hand rays run in the abducted bind pose (abduction turns about Z, so z is unchanged), positions are given unabducted.
+  const handZ = (x: number, y: number, back: boolean, what: string) => { const o = abductArm([x, y, back ? 0.05 : -0.12]); return hit(o, [0, 0, back ? -1 : 1], what)[2]; };
+
+  // --- Nose and upper lip. The wings first, then the nostrils cut in front of them.
+  { const [x, y] = S.ala.c, z = front(x, y, 'ala'); ell('head', [x, y, z - S.ala.r[2] + S.ala.proud], S.ala.r, { k: 0.004, skin: 1, sigma: 0.006 }, true); }
+  { const [x, y] = S.nostril.c, z = front(x, y, 'nostril'); ell('head', [x, y, z + S.nostril.r[2] - S.nostril.depth], S.nostril.r, { sub: true, k: 0.0014, rotZ: S.nostril.rotZ, sigma: 0.004 }, true); }
+  { const P = S.philtrum, ys = Array.from({ length: P.nodes }, (_, i) => P.y[0] + (P.y[1] - P.y[0]) * i / (P.nodes - 1));
+    // Shallow at both ends, so it fades into the nose and the lip instead of ending in a notch.
+    const depth = (i: number) => P.depth * Math.sin(Math.PI * (0.15 + 0.7 * i / (P.nodes - 1)));
+    tube('lipU', ys.map((y, i) => [0, y, front(0, y, 'philtrum') + P.r - depth(i)] as V3), ys.map(() => P.r), { sub: true, k: 0.002, sigma: 0.004 }); }
+  { const L = S.lipSeam, xs = Array.from({ length: L.nodes }, (_, i) => -L.x + 2 * L.x * i / (L.nodes - 1));
+    const depth = (x: number) => L.cornerDepth + (L.depth - L.cornerDepth) * Math.cos((Math.PI / 2) * x / L.x);
+    tube('lipU', xs.map(x => [x, 1.0905, front(x, 1.0905, 'lip seam') + L.r - depth(x)] as V3), xs.map(() => L.r), { sub: true, k: L.k, sigma: 0.004 }); }
+  cone('head', S.zygoma.a, S.zygoma.b, S.zygoma.ra, S.zygoma.rb, { k: 0.012, skin: 0.45, sigma: 0.01 }, true);
+
+  // --- Lid margins framing the eyeball (outside the iris, so the painted eye keeps its disc).
+  const yaw = S.eyeYaw, ax: V3 = [Math.sin(yaw), 0, Math.cos(yaw)], ux: V3 = [Math.cos(yaw), 0, -Math.sin(yaw)];
+  for (const lid of [S.lidUpper, S.lidLower]) {
+    const point = (s: number): V3 => {
+      const th = lid.from + (lid.to - lid.from) * s, sp = Math.sin(lid.polar), cp = Math.cos(lid.polar), R = EYE.r + lid.off;
+      return [0, 1, 2].map(k => EYE.c[k] + R * (cp * ax[k] + sp * (Math.cos(th) * ux[k] + (k === 1 ? Math.sin(th) : 0)))) as V3;
+    };
+    const rad = (s: number) => lid.rCorner + (lid.r - lid.rCorner) * Math.sin(Math.PI * s);
+    const s = Array.from({ length: lid.nodes }, (_, i) => i / (lid.nodes - 1));
+    tube('head', s.map(point), s.map(rad), { k: lid.k, skin: 1, sigma: 0.004 }, true);
+  }
+
+  // --- Ear, in the plate's own frame (x out of the outer face, y up, z forward).
+  const eax: V3 = [Math.cos(EAR.rotY), 0, -Math.sin(EAR.rotY)], eaz: V3 = [Math.sin(EAR.rotY), 0, Math.cos(EAR.rotY)];
+  const ear = (lx: number, ly: number, lz: number): V3 => [EAR.c[0] + eax[0] * lx + eaz[0] * lz, EAR.c[1] + ly, EAR.c[2] + eax[2] * lx + eaz[2] * lz];
+  { const r = S.concha.r; ell('earL', ear(EAR.r[0] + r[0] - S.concha.depth, EAR.concha.c[0], EAR.concha.c[1]), r, { sub: true, k: 0.003, rotY: EAR.rotY, sigma: 0.005 }, true); }
+  { const hx = S.antihelix;
+    const rim = (t: number): V3 => { const phi = hx.from + (hx.to - hx.from) * t; return ear(hx.out, Math.cos(phi) * EAR.r[1] * hx.at, -Math.sin(phi) * EAR.r[2] * hx.at); };
+    const t = Array.from({ length: hx.segments * 3 + 1 }, (_, i) => i / (hx.segments * 3));
+    tube('earL', t.map(rim), t.map(v => hx.r * (0.75 + 0.25 * Math.sin(Math.PI * v))), { k: 0.003, skin: 1, sigma: 0.005 }, true); }
+  ell('earL', ear(S.tragus.out, S.tragus.y * EAR.r[1], S.tragus.z * EAR.r[2]), S.tragus.r, { k: 0.003, skin: 1, rotY: EAR.rotY, sigma: 0.005 }, true);
+
+  // --- Hands. Finger centres and tips as buildPrims lays them out.
+  const fingerX = [-0.022, -0.0075, 0.0075, 0.022].map(x => 0.244 + x), fingerTip = [0.272, 0.262, 0.265, 0.276];
+  for (let f = 0; f < 4; f++) {
+    const x = fingerX[f];
+    ell('handL', [x, S.knuckle.y, handZ(x, S.knuckle.y, true, 'knuckle') - S.knuckle.r[2] + S.knuckle.proud], S.knuckle.r, { k: 0.006, skin: 0.5, sigma: 0.006 }, true);
+    ell('fingL2', [x, S.walkPad.y, handZ(x, S.walkPad.y, true, 'walk pad') - S.walkPad.r[2] + S.walkPad.proud], S.walkPad.r, { k: 0.004, skin: 1, sigma: 0.006 }, true);
+  }
+  for (const pad of S.palmPads) { const [x, y] = pad.c; ell('handL', [x, y, handZ(x, y, false, 'palm pad') + pad.r[2] - S.palmProud], pad.r, { k: 0.004, skin: 1, sigma: 0.008 }, true); }
+  for (let g = 0; g < 3; g++) {
+    const x = (fingerX[g] + fingerX[g + 1]) / 2, end = Math.max(fingerTip[g], fingerTip[g + 1]) + 0.006, G = S.digitGroove;
+    const ys: number[] = []; for (let y = G.from; y > end; y -= 0.012) ys.push(y); ys.push(end);
+    for (const back of [true, false]) {
+      const sign = back ? 1 : -1;
+      const at = (i: number): V3 => { const s = i / (ys.length - 1), depth = G.depth + (G.tipDepth - G.depth) * s; return [x, ys[i], handZ(x, ys[i], back, 'finger groove') + sign * (G.r - depth)]; };
+      tube('fingL', ys.map((_, i) => at(i)), ys.map(() => G.r), { sub: true, k: 0.0015, sigma: 0.004 }, true);
     }
   }
-  return { prims, masks };
+  { const c = S.palmCrease, za = handZ(c.a[0], c.a[1], false, 'crease'), zb = handZ(c.b[0], c.b[1], false, 'crease');
+    cone('handL', [c.a[0], c.a[1], za - c.r + c.depth], [c.b[0], c.b[1], zb - c.r + c.depth], c.r, c.r, { sub: true, k: 0.0012, sigma: 0.004 }, true); }
+
+  // --- Feet: toe grooves from above and below.
+  { const T = S.toeGroove;
+    T.x.forEach((x, g) => { for (const top of [true, false]) {
+      const y = (z: number) => hit([x, top ? 0.12 : -0.05, z], [0, top ? -1 : 1, 0], 'toe groove')[1];
+      const off = (top ? 1 : -1) * (T.r - T.depth), z1 = T.z1[g];
+      cone('toeL', [x, y(T.z0) + off, T.z0], [x, y(z1) + off, z1], T.r, T.r, { sub: true, k: 0.0012, sigma: 0.004 }, true);
+    } }); }
+}
+
+/** A primitive's box, including its blend margin (sdf skips it outside). */
+function bound(p: Prim) {
+  const m = p.k + 0.03;
+  if (p.pts) {
+    const q = p.pts;
+    p.min = [Infinity, Infinity, Infinity]; p.max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < q.length; i += 4) for (let k = 0; k < 3; k++) { p.min[k] = Math.min(p.min[k], q[i + k] - q[i + 3] - m); p.max[k] = Math.max(p.max[k], q[i + k] + q[i + 3] + m); }
+  } else if (p.kind !== 1) {
+    const rr = Math.max(p.r[0], p.r[1], p.r[2]);
+    p.min = [p.a[0] - rr - m, p.a[1] - rr - m, p.a[2] - rr - m];
+    p.max = [p.a[0] + rr + m, p.a[1] + rr + m, p.a[2] + rr + m];
+  } else {
+    const rr = Math.max(p.ra, p.rb);
+    p.min = [Math.min(p.a[0], p.b[0]) - rr - m, Math.min(p.a[1], p.b[1]) - rr - m, Math.min(p.a[2], p.b[2]) - rr - m];
+    p.max = [Math.max(p.a[0], p.b[0]) + rr + m, Math.max(p.a[1], p.b[1]) + rr + m, Math.max(p.a[2], p.b[2]) + rr + m];
+  }
 }
 
 function sdPrim(p: Prim, x: number, y: number, z: number): number {
@@ -230,18 +389,27 @@ function sdPrim(p: Prim, x: number, y: number, z: number): number {
     return Math.sqrt(dx * dx + Math.max(0, dy) ** 2 + Math.max(0, dz) ** 2)
       + Math.min(0, Math.max(ax - p.r[0], dy, dz)) - round;
   }
-  // Round cone (Quilez).
-  const bax = p.b[0] - p.a[0], bay = p.b[1] - p.a[1], baz = p.b[2] - p.a[2];
+  if (p.kind === 3) {
+    const q = p.pts!;
+    let d = Infinity;
+    for (let i = 0; i + 4 < q.length; i += 4) d = Math.min(d, roundCone(q[i], q[i + 1], q[i + 2], q[i + 4], q[i + 5], q[i + 6], q[i + 3], q[i + 7], x, y, z));
+    return d;
+  }
+  return roundCone(p.a[0], p.a[1], p.a[2], p.b[0], p.b[1], p.b[2], p.ra, p.rb, x, y, z);
+}
+/** Round cone from a (radius ra) to b (radius rb), Quilez. */
+function roundCone(ax: number, ay: number, az: number, bx: number, by: number, bz: number, ra: number, rb: number, x: number, y: number, z: number): number {
+  const bax = bx - ax, bay = by - ay, baz = bz - az;
   const l2 = bax * bax + bay * bay + baz * baz;
-  const rr = p.ra - p.rb, a2 = l2 - rr * rr, il2 = 1 / l2;
-  const pax = x - p.a[0], pay = y - p.a[1], paz = z - p.a[2];
+  const rr = ra - rb, a2 = l2 - rr * rr, il2 = 1 / l2;
+  const pax = x - ax, pay = y - ay, paz = z - az;
   const yy = pax * bax + pay * bay + paz * baz, zz = yy - l2;
   const xvx = pax * l2 - bax * yy, xvy = pay * l2 - bay * yy, xvz = paz * l2 - baz * yy;
   const x2 = xvx * xvx + xvy * xvy + xvz * xvz, y2 = yy * yy * l2, z2 = zz * zz * l2;
   const k = Math.sign(rr) * rr * rr * x2;
-  if (Math.sign(zz) * a2 * z2 > k) return Math.sqrt(x2 + z2) * il2 - p.rb;
-  if (Math.sign(yy) * a2 * y2 < k) return Math.sqrt(x2 + y2) * il2 - p.ra;
-  return (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - p.ra;
+  if (Math.sign(zz) * a2 * z2 > k) return Math.sqrt(x2 + z2) * il2 - rb;
+  if (Math.sign(yy) * a2 * y2 < k) return Math.sqrt(x2 + y2) * il2 - ra;
+  return (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - ra;
 }
 function smin(a: number, b: number, k: number) { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k * 0.25; }
 function smax(a: number, b: number, k: number) { return -smin(-a, -b, k); }
@@ -280,10 +448,46 @@ function vnoise(x: number, y: number, z: number) {
 
 export interface BodyStats { vertices: number; triangles: number; ms: number; }
 
-/** Polygonize the bind-pose chimpanzee at grid spacing h (metres). */
-export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.BufferGeometry; stats: BodyStats } {
-  const t0 = performance.now();
-  const { prims, masks } = buildPrims(lo, !lo && h <= HERO_SPACING);
+/** The bind-pose body as a signed distance field: its primitives and region masks, for one kind of mesh level. */
+export interface ChimpField { prims: Prim[]; masks: Mask[]; lo: boolean; hero: boolean }
+/**
+ * The field a level at grid spacing h is polygonized from. sculpt (hero level only) adds the close-up anatomy of
+ * HERO_SCULPT; scripts/build-hero-chimp-glb.ts builds the sculpted hero asset from it, every runtime level leaves it out.
+ */
+export function chimpField(h: number, lo = false, sculpt = false): ChimpField {
+  const hero = !lo && h <= HERO_SPACING;
+  const { prims, masks } = buildPrims(lo, hero, sculpt && hero);
+  return { prims, masks, lo, hero };
+}
+/** Signed distance (m, bind space) from a point to the body's surface; negative inside. */
+export function fieldDistance(f: ChimpField, x: number, y: number, z: number): number { return sdf(f.prims, x, y, z); }
+
+/**
+ * Moves vertex v of pos onto the field's surface (Newton steps along the field gradient, each at most 0.6 h) and writes
+ * the unit gradient, the surface normal, into nrm.
+ */
+export function projectVertex(prims: Prim[] | ChimpField, pos: Float32Array, nrm: Float32Array, v: number, h: number, iterations: number) {
+  const list = Array.isArray(prims) ? prims : prims.prims;
+  const e = h * 0.25;
+  let x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
+  let gx = 0, gy = 0, gz = 0;
+  for (let it = 0; it < iterations; it++) {
+    const d = sdf(list, x, y, z);
+    gx = sdf(list, x + e, y, z) - sdf(list, x - e, y, z);
+    gy = sdf(list, x, y + e, z) - sdf(list, x, y - e, z);
+    gz = sdf(list, x, y, z + e) - sdf(list, x, y, z - e);
+    const gl = Math.hypot(gx, gy, gz) || 1;
+    gx /= gl; gy /= gl; gz /= gl;
+    const step = Math.max(-h * 0.6, Math.min(h * 0.6, d));
+    x -= gx * step; y -= gy * step; z -= gz * step;
+  }
+  pos[v * 3] = x; pos[v * 3 + 1] = y; pos[v * 3 + 2] = z;
+  nrm[v * 3] = gx; nrm[v * 3 + 1] = gy; nrm[v * 3 + 2] = gz;
+}
+
+/** Polygonize the field at grid spacing h (surface nets), projected onto the surface; triangles wound outward. */
+export function polygonize(field: ChimpField, h: number): { pos: Float32Array; nrm: Float32Array; index: number[] } {
+  const { prims } = field;
   const min: V3 = [-0.45, -0.02, -0.2], max: V3 = [0.45, 1.3, 0.24];
   // A coarse voxel spans the entire glabella. Center a cell on the midline
   // and sample just inside the upper and forward faces of the shelf so the
@@ -370,24 +574,8 @@ export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.Buf
   const vcount = verts.length / 3;
   const pos = new Float32Array(verts);
   const nrm = new Float32Array(vcount * 3);
-  const e = h * 0.25;
   // Project vertices onto the exact surface and take SDF-gradient normals.
-  for (let v = 0; v < vcount; v++) {
-    let x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2];
-    let gx = 0, gy = 0, gz = 0;
-    for (let it = 0; it < 3; it++) {
-      const d = sdf(prims, x, y, z);
-      gx = sdf(prims, x + e, y, z) - sdf(prims, x - e, y, z);
-      gy = sdf(prims, x, y + e, z) - sdf(prims, x, y - e, z);
-      gz = sdf(prims, x, y, z + e) - sdf(prims, x, y, z - e);
-      const gl = Math.hypot(gx, gy, gz) || 1;
-      gx /= gl; gy /= gl; gz /= gl;
-      const step = Math.max(-h * 0.6, Math.min(h * 0.6, d));
-      x -= gx * step; y -= gy * step; z -= gz * step;
-    }
-    pos[v * 3] = x; pos[v * 3 + 1] = y; pos[v * 3 + 2] = z;
-    nrm[v * 3] = gx; nrm[v * 3 + 1] = gy; nrm[v * 3 + 2] = gz;
-  }
+  for (let v = 0; v < vcount; v++) projectVertex(prims, pos, nrm, v, h, 3);
   // Triangulate quads along the shorter diagonal, keeping the quad's winding.
   const index: number[] = [];
   const tri = (a: number, b: number, c: number) => { index.push(a, b, c); };
@@ -397,6 +585,17 @@ export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.Buf
     if (a < 0 || b < 0 || c < 0 || d < 0) continue;
     if (dist2(a, c) < dist2(b, d)) { tri(a, b, c); tri(a, c, d); } else { tri(a, b, d); tri(b, c, d); }
   }
+  return { pos, nrm, index };
+}
+
+/**
+ * Skin weights, surface regions, fur clumping, cavity occlusion and normals for a mesh of the field (pos is moved by
+ * the clumping). The attribute set every body level and the sculpted hero asset share (material.ts reads it).
+ * opts.skinNormals: the share of the field's own normal on bare skin (default: 0.3 everywhere, the procedural levels).
+ */
+export function shadeChimpMesh(field: ChimpField, pos: Float32Array, nrm: Float32Array, index: number[], opts: { skinNormals?: number } = {}): THREE.BufferGeometry {
+  const { prims, masks, lo } = field;
+  const vcount = pos.length / 3;
   // Skin weights, regions, fur clumping and cavity occlusion from primitive proximity.
   const skinIndex = new Float32Array(vcount * 4);
   const skinWeight = new Float32Array(vcount * 4);
@@ -490,11 +689,29 @@ export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.Buf
   // Mesh normals after clumping so fur clumps shade; blend with SDF normals to keep it soft.
   geometry.computeVertexNormals();
   const mn = geometry.getAttribute('normal') as THREE.BufferAttribute;
+  const skinN = opts.skinNormals;
   for (let v = 0; v < vcount; v++) {
-    const x = mn.getX(v) * 0.7 + nrm[v * 3] * 0.3, y = mn.getY(v) * 0.7 + nrm[v * 3 + 1] * 0.3, z = mn.getZ(v) * 0.7 + nrm[v * 3 + 2] * 0.3;
-    const l = Math.hypot(x, y, z) || 1;
-    mn.setXYZ(v, x / l, y / l, z / l);
+    if (skinN === undefined) {
+      const x = mn.getX(v) * 0.7 + nrm[v * 3] * 0.3, y = mn.getY(v) * 0.7 + nrm[v * 3 + 1] * 0.3, z = mn.getZ(v) * 0.7 + nrm[v * 3 + 2] * 0.3;
+      const l = Math.hypot(x, y, z) || 1;
+      mn.setXYZ(v, x / l, y / l, z / l);
+    } else {
+      // Sculpted hero: bare skin takes more of the field's smooth normal, so the face shades as one surface, not facets.
+      const w = 0.3 + (skinN - 0.3) * regA[v * 4];
+      const x = mn.getX(v) * (1 - w) + nrm[v * 3] * w, y = mn.getY(v) * (1 - w) + nrm[v * 3 + 1] * w, z = mn.getZ(v) * (1 - w) + nrm[v * 3 + 2] * w;
+      const l = Math.hypot(x, y, z) || 1;
+      mn.setXYZ(v, x / l, y / l, z / l);
+    }
   }
   geometry.computeBoundingSphere();
-  return { geometry, stats: { vertices: vcount, triangles: index.length / 3, ms: performance.now() - t0 } };
+  return geometry;
+}
+
+/** Polygonize the bind-pose chimpanzee at grid spacing h (metres). */
+export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.BufferGeometry; stats: BodyStats } {
+  const t0 = performance.now();
+  const field = chimpField(h, lo);
+  const { pos, nrm, index } = polygonize(field, h);
+  const geometry = shadeChimpMesh(field, pos, nrm, index);
+  return { geometry, stats: { vertices: pos.length / 3, triangles: index.length / 3, ms: performance.now() - t0 } };
 }
