@@ -1,5 +1,5 @@
 import type { createScene, Scene } from '../../scene';
-import { restoreControls, type RecoveryState } from './scene-state';
+import { restoreControls, type FramingRig, type RecoveryState } from './scene-state';
 import { probeWebGPUSupport, wantsWebGPU } from './capability';
 
 export { probeWebGPUSupport, wantsWebGPU };
@@ -29,9 +29,9 @@ export async function createWebGPUSceneAdapter(search: string, fallback: Factory
         // applying its controls, without replaying the original startup view.
         active = fallback(container, world, onSelect, { focusId: state.followId ?? state.selectedId ?? undefined });
         const canvas = container.querySelector<HTMLCanvasElement & {
-          __env: { debug: { autoQuality: boolean } };
+          __env: { debug: { autoQuality: boolean }; rig: FramingRig };
         }>('canvas')!;
-        restoreControls(active, canvas.__env.debug, state);
+        restoreControls(active, canvas.__env.debug, state, canvas.__env.rig);
       }
       try { active = createSceneWebGPU(args, adapter, recover); }
       catch (error) { warn(error); return fallback(...args); }

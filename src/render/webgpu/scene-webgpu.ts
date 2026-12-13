@@ -192,11 +192,23 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     function recover(error: unknown) {
       if (disposed) return;
       const { x, z } = rig.target;
-      onFailure(error, {
+      const state: RecoveryState = {
         followId: rig.followId, selectedId: selected, mode: rig.mode, x, z,
         layers: { ...layers }, smooth, quality, frameCap: debug.frameCap,
         autoQuality: debug.autoQuality, insets: { ...insets },
-      });
+      };
+      // controls.object is the mode's own camera even mid-blend, so it holds the settled framing.
+      const cam = rig.controls.object;
+      if (rig.mode === 'rts' && 'isOrthographicCamera' in cam && cam.isOrthographicCamera && Number.isFinite(cam.zoom) && cam.zoom > 0) {
+        state.rtsZoom = cam.zoom;
+      }
+      if (rig.mode === 'close') {
+        const dx = cam.position.x - rig.target.x, dy = cam.position.y - rig.target.y, dz = cam.position.z - rig.target.z;
+        const distance = Math.hypot(dx, dy, dz);
+        // setOrbit takes azimuth as atan2(offset.z, offset.x), not the rig's internal atan2(x, z).
+        if (distance > 1e-4) state.orbit = { distance, elevation: Math.asin(T.MathUtils.clamp(dy / distance, -1, 1)), azimuth: Math.atan2(dz, dx) };
+      }
+      onFailure(error, state);
     }
     const diagnostics = { drawCalls: 0, triangles: 0, points: 0, fps: 0 };
     function resize() {
@@ -279,6 +291,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
     function update(frame: RenderFrame) {
       selected = frame.selectedId;
+      // While requestDevice is pending, keep stepping the camera so pans, zooms and orbits made during loading
+      // settle into real framing that a WebGL2 fallback can carry over.
+      if (!renderer && !disposed) rig.update(Math.min(0.1, frame.dt || 1 / 60), frame.elapsed, selected, frame.simRate);
       if (!renderer || disposed || replay) return;
       const now = performance.now(), elapsed = now-last;
       last = now;

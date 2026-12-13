@@ -142,6 +142,53 @@ test('recovery restores controls in order and distinguishes a live follow from a
   assert.ok(!calls.some(([key]) => key === 'focus'));
 });
 
+test('recovery restores user framing last: RTS zoom factor and Close orbit after insets, view and pan/follow', () => {
+  const base: RecoveryState = {
+    mode: 'rts', selectedId: 1, followId: null, x: 15, z: 20,
+    layers: { canopy: true, fruit: true, labels: true, weather: true, social: true, territory: false, perception: false },
+    smooth: false, quality: 'high', frameCap: true, autoQuality: true,
+    insets: { left: 0, right: 0, top: 0, bottom: 0 }, rtsZoom: 1.7,
+    orbit: { distance: 6.5, elevation: 0.42, azimuth: -2.1 },
+  };
+  const calls: unknown[][] = [];
+  const controls: Parameters<typeof restoreControls>[0] = {
+    setLayer: () => {}, setSmoothMode: () => {}, setQuality: () => {}, setFrameCap: () => {},
+    setInsets: insets => calls.push(['insets', insets]),
+    setView: mode => calls.push(['view', mode]),
+    focusChimp: id => calls.push(['focus', id]),
+    panTo: (x, z) => calls.push(['pan', x, z]),
+  };
+  const rig: NonNullable<Parameters<typeof restoreControls>[3]> = {
+    setZoomNow: zoom => calls.push(['zoom', zoom]),
+    setOrbit: (d, elevation, azimuth, snap) => calls.push(['orbit', d, elevation, azimuth, snap]),
+  };
+  const debug = { autoQuality: false };
+  // RTS keeps the zoom factor, never the Close orbit.
+  restoreControls(controls, debug, base, rig);
+  assert.deepEqual(calls, [['insets', base.insets], ['view', 'rts'], ['pan', 15, 20], ['zoom', 1.7]]);
+  // Close follow re-applies the orbit with snap after the follow, never the RTS zoom.
+  calls.length = 0;
+  restoreControls(controls, debug, { ...base, mode: 'close', followId: 2 }, rig);
+  assert.deepEqual(calls, [['insets', base.insets], ['view', 'close'], ['focus', 2], ['orbit', 6.5, 0.42, -2.1, true]]);
+  // Missing, non-finite or non-positive framing leaves the defaults alone.
+  for (const bad of [{ rtsZoom: undefined }, { rtsZoom: 0 }, { rtsZoom: -1 }, { rtsZoom: NaN }, { rtsZoom: Infinity }]) {
+    calls.length = 0;
+    restoreControls(controls, debug, { ...base, ...bad }, rig);
+    assert.ok(!calls.some(([key]) => key === 'zoom'), JSON.stringify(bad));
+  }
+  for (const orbit of [undefined, { distance: 0, elevation: 0, azimuth: 0 }, { distance: NaN, elevation: 0, azimuth: 0 },
+    { distance: 4, elevation: NaN, azimuth: 0 }, { distance: 4, elevation: 0, azimuth: Infinity }]) {
+    calls.length = 0;
+    restoreControls(controls, debug, { ...base, mode: 'close', followId: 2, orbit }, rig);
+    assert.ok(!calls.some(([key]) => key === 'orbit'), JSON.stringify(orbit));
+  }
+  // Cinematic owns its own shot; the rig argument stays optional.
+  calls.length = 0;
+  restoreControls(controls, debug, { ...base, mode: 'cinematic' }, rig);
+  assert.deepEqual(calls, [['insets', base.insets], ['view', 'cinematic']]);
+  assert.doesNotThrow(() => restoreControls(controls, debug, base));
+});
+
 test('field recentring requires both a threshold crossing and a new clamped origin', () => {
   const next: [number, number] = [0, 0];
   assert.equal(nextWindowOrigin([0, 0], 40, 0, 4000, next), false);
@@ -157,7 +204,7 @@ test('field recentring requires both a threshold crossing and a new clamped orig
 
 // MGOGO_WEBGPU_URL=http://127.0.0.1:5277 against the temporary Stage 3 build.
 const preview = process.env.MGOGO_WEBGPU_URL;
-if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 90000 }, async t => {
+if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 180000 }, async t => {
   const helper = '../scripts/lib/playwright.mjs';
   const { chromium } = await import(helper);
   const browser = await chromium.launch({ headless: true,
@@ -190,6 +237,33 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
       quality: ui.quality.effective, offset: view?.enabled ? [view.offsetX, view.offsetY] : null,
       smooth: post?.smoothActive, samples: post?.activeSampleCount };
   }
+  type Framing = { mode: string; followId: number | null; hf: number; dir: number[]; target: number[]; focus: number[] | null };
+  function readFraming(): Framing {
+    const { rig } = document.querySelectorAll<Viewport>('#viewport canvas')[0].__env;
+    const cam = rig.controls.object;
+    const dir = cam.getWorldDirection(cam.position.clone());
+    const id = rig.followId;
+    const chimp = id === null ? null : (window as Window & { __MGOGO__?: { snapshot(): { chimps: { id: number; position: number[] }[] } } })
+      .__MGOGO__!.snapshot().chimps.find(c => c.id === id) ?? null;
+    return { mode: rig.mode, followId: id, hf: rig.frameHeight(), dir: [dir.x, dir.y, dir.z],
+      target: [rig.target.x, rig.target.y, rig.target.z], focus: chimp ? [chimp.position[0], chimp.position[2]] : null };
+  }
+  // Settled framing must survive the swap: frame height within 1%, view direction within 0.5 deg, focus within 5 cm.
+  function sameFraming(label: string, before: Framing, after: Framing) {
+    t.diagnostic(JSON.stringify({ label, before, after }));
+    assert.equal(after.mode, before.mode, label);
+    assert.equal(after.followId, before.followId, label);
+    assert.ok(Math.abs(after.hf / before.hf - 1) < 0.01, `${label}: frame height ${before.hf} -> ${after.hf}`);
+    const dot = before.dir.reduce((sum, v, i) => sum + v * after.dir[i], 0);
+    assert.ok(Math.acos(Math.min(1, dot)) * 180 / Math.PI < 0.5, `${label}: view direction moved ${Math.acos(Math.min(1, dot)) * 180 / Math.PI} deg`);
+    assert.ok(Math.hypot(after.target[0] - before.target[0], after.target[2] - before.target[2]) < 0.05,
+      `${label}: target ${before.target} -> ${after.target}`);
+  }
+  const fail = (reject: boolean) => page.evaluate((r: boolean) => {
+    if (r) window.dispatchEvent(new Event('reject-device'));
+    else document.querySelector<Viewport>('#viewport canvas')!.__env.device.destroy();
+  }, reject);
+  const settled = 'window.__MGOGO__?.snapshot().renderer?.drawCalls > 0 && ' + handle + '?.renderer?.isWebGLRenderer';
   for (const rejected of [false, true]) {
     if (rejected) await page.addInitScript(() => {
       if (!location.search.includes('reject=1')) return;
@@ -208,8 +282,17 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
       quality.value = 'smooth';
       quality.dispatchEvent(new Event('change'));
     });
+    // User framing: orbit around the followed animal (right drag) and wheel in, then pause the clock so the
+    // focus stays still across the swap.
+    await page.mouse.move(720, 450);
+    await page.mouse.down({ button: 'right' });
+    for (let i = 1; i <= 10; i++) await page.mouse.move(720 + 14 * i, 450 - 3 * i);
+    await page.mouse.up({ button: 'right' });
+    await page.mouse.wheel(0, -300);
+    await page.keyboard.press(' ');
     await page.waitForTimeout(2000);
     const before = await page.evaluate(readState);
+    const framed = await page.evaluate(readFraming);
     t.diagnostic(JSON.stringify({ rejected, before }));
     assert.equal(before.followed, 2);
     assert.equal(before.selectedId, 2);
@@ -219,15 +302,38 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
     assert.equal(before.quality, 'medium');
     assert.equal(before.cap, false);
     assert.equal(before.auto, false);
-    await page.evaluate((reject: boolean) => {
-      if (reject) window.dispatchEvent(new Event('reject-device'));
-      else document.querySelector<Viewport>('#viewport canvas')!.__env.device.destroy();
-    }, rejected);
-    await page.waitForFunction(handle + '?.renderer?.isWebGLRenderer && ' + drawn);
+    await fail(rejected);
+    await page.waitForFunction(settled);
     await page.waitForTimeout(2000);
     const after = await page.evaluate(readState);
     t.diagnostic(JSON.stringify({ rejected, after }));
     assert.deepEqual(after, { ...before, canvases: 1, smooth: true, samples: 0 });
+    const reframed = await page.evaluate(readFraming);
+    sameFraming(`close ${rejected ? 'rejected' : 'destroyed'}`, framed, reframed);
+    assert.ok(framed.focus && Math.hypot(framed.target[0] - framed.focus[0], framed.target[2] - framed.focus[1]) < 0.5);
+  }
+
+  // Astra's S3.1 repro: free strategy view, panned and wheel-zoomed, before deferred rejection and device loss.
+  for (const rejected of [false, true]) {
+    await page.goto(url + 'compressed' + (rejected ? '&reject=1' : ''));
+    if (!rejected) await ready();
+    await page.waitForSelector('.loading.done', { state: 'attached' });
+    await page.keyboard.press('r');
+    await page.evaluate(() => document.querySelector<Viewport>('#viewport canvas')!.__env.rig.panTo(15, 20));
+    await page.mouse.move(710, 355);
+    await page.mouse.wheel(0, -440);
+    await page.waitForTimeout(1800);
+    const framed = await page.evaluate(readFraming);
+    const canvases = await page.evaluate(() => document.querySelectorAll('#viewport canvas').length);
+    assert.equal(framed.mode, 'rts');
+    assert.equal(framed.followId, null);
+    assert.equal(canvases, 1);
+    await fail(rejected);
+    await page.waitForFunction(settled);
+    await page.waitForTimeout(1800);
+    const reframed = await page.evaluate(readFraming);
+    sameFraming(`rts ${rejected ? 'rejected' : 'destroyed'}`, framed, reframed);
+    assert.equal(await page.evaluate(() => document.querySelectorAll('#viewport canvas').length), 1);
   }
 
   await page.goto(url + 'field');

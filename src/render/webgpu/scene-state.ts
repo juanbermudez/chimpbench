@@ -1,5 +1,6 @@
 import type { Scene } from '../../scene';
 import type { Layer, Quality, ViewMode } from '../../types';
+import type { CameraRig } from '../env/camera';
 import { needsRecentre, windowCentre } from '../env/field';
 
 export interface RecoveryState {
@@ -14,12 +15,18 @@ export interface RecoveryState {
   frameCap: boolean;
   autoQuality: boolean;
   insets: Parameters<NonNullable<Scene['setInsets']>>[0];
+  /** Settled orthographic zoom factor of the strategy camera (not frame height in metres). */
+  rtsZoom?: number;
+  /** Close orbit around the focus; azimuth is atan2(offset.z, offset.x), as CameraRig.setOrbit takes it. */
+  orbit?: { distance: number; elevation: number; azimuth: number };
 }
+
+export type FramingRig = Pick<CameraRig, 'setZoomNow' | 'setOrbit'>;
 
 type Controls = Pick<Scene, 'setLayer' | 'setSmoothMode' | 'setQuality' | 'setFrameCap' |
   'setInsets' | 'setView' | 'focusChimp' | 'panTo'>;
 
-export function restoreControls(scene: Controls, debug: { autoQuality: boolean }, state: RecoveryState) {
+export function restoreControls(scene: Controls, debug: { autoQuality: boolean }, state: RecoveryState, rig?: FramingRig) {
   for (const layer of Object.keys(state.layers) as Layer[]) scene.setLayer(layer, state.layers[layer]);
   scene.setSmoothMode?.(state.smooth);
   scene.setQuality(state.quality);
@@ -30,6 +37,13 @@ export function restoreControls(scene: Controls, debug: { autoQuality: boolean }
   if (state.mode === 'cinematic') return;
   if (state.followId !== null) scene.focusChimp(state.followId);
   else scene.panTo(state.x, state.z);
+  // Framing goes last: setView, focusChimp and panTo all reset zoom or orbit to their defaults.
+  const { rtsZoom, orbit } = state;
+  if (state.mode === 'rts' && rtsZoom !== undefined && Number.isFinite(rtsZoom) && rtsZoom > 0) rig?.setZoomNow(rtsZoom);
+  if (state.mode === 'close' && orbit && Number.isFinite(orbit.distance) && orbit.distance > 0 &&
+    Number.isFinite(orbit.elevation) && Number.isFinite(orbit.azimuth)) {
+    rig?.setOrbit(orbit.distance, orbit.elevation, orbit.azimuth, true);
+  }
 }
 
 // A focus can move past the last legal window centre. Compare the clamped
