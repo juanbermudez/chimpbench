@@ -139,8 +139,11 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
   groundMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(groundMaterial, shader, renderer);
     Object.assign(shader.uniforms, { uRainAtlas: { value: rainAtlas }, uLitter: { value: litter.albedo }, uLitterN: { value: litter.normal }, uLitterMean: { value: litter.mean } });
+    // Root and prop contact occlusion baked per ground vertex (aGroundAO, see bakeGroundContact): no extra sampler.
+    shader.vertexShader = shader.vertexShader.replace('void main() {', 'attribute float aGroundAO; varying float vGroundAO;\nvoid main() {\n  vGroundAO = aGroundAO;');
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', /* glsl */`
+        varying float vGroundAO;
         uniform sampler2D uLitter; uniform sampler2D uLitterN; uniform vec4 uLitterMean;
         ${TERRITORY_GLSL}
         ${RAIN_GLSL}
@@ -182,7 +185,11 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         vec2 gQ = vEnvWorld.xz - uOrigin;
         vec2 gUv = gQ / ( 2.0 * uGroundHalf ) + 0.5;
         float gInside = step( abs( gQ.x ), uGroundHalf - 1.0 ) * step( abs( gQ.y ), uGroundHalf - 1.0 );
-        vec4 gd = mix( vec4( 0.0, 0.0, 0.45, 0.0 ), texture2D( uGround, gUv ), gInside );
+        // One ground texel and one terrain height per fragment, shared with forest AO, puddle specular and caustics
+        // (envSkyShared). gd keeps its own inset bound and default.
+        vec4 gRaw = texture2D( uGround, gUv );
+        vec4 gd = mix( vec4( 0.0, 0.0, 0.45, 0.0 ), gRaw, gInside );
+        float gTerrainY = texture2D( uHeight, ( gQ + uHeightHalf + 0.5 ) / ( uHeightHalf * 2.0 + 1.0 ) ).r;
         // Only discard the tile detail once BOTH footprint axes have
         // grown coarse. Preserve the macro layer and the bank projection.
         vec2 tileUv = vEnvWorld.xz / 2.4, tileDx = gDx.xz / 2.4, tileDy = gDy.xz / 2.4;
@@ -219,15 +226,22 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         vec4 mineral = mix(n3, bank, bankK);
         vec3 moss = mix( vec3( 0.07, 0.13, 0.03 ), vec3( 0.17, 0.25, 0.06 ), mineral.b ) * ( 0.8 + n2.a * 0.4 );
         vec3 soil = mix( vec3( 0.11, 0.075, 0.05 ), vec3( 0.19, 0.13, 0.08 ), mineral.a );
-        vec3 mud = mix( vec3( 0.018, 0.014, 0.009 ), vec3( 0.034, 0.026, 0.015 ), mineral.r );
+        vec3 mud = mix( vec3( 0.024, 0.018, 0.011 ), vec3( 0.046, 0.034, 0.02 ), mineral.r );
         vec3 rock = mix( vec3( 0.20, 0.20, 0.17 ), vec3( 0.32, 0.31, 0.26 ), mineral.g );
         // Only displace the material blend. Keep the walkable grid,
         // vertex elevations and the underlying trail mask unchanged.
         float breakup = dot(vec3(n1.g,n2.b,n3.a)-0.5,vec3(0.18,0.31,0.51));
         float leaves = (gLN.a-uLitterMean.a)*fine;
         float encroach = (0.46*leaves + 0.43*breakup) * uBiome.y;
-        float gTrail = smoothstep(0.1,0.75,gd.g + (n3.r-0.5)*0.35 - encroach*4.0*gd.g*(1.0-gd.g));
-        float gMud = smoothstep(0.3,0.8,gd.r + (n2.g-0.5)*0.3 - encroach*3.0*gd.r*(1.0-gd.r));
+        // Trail margins feather into the litter: leaf drifts and broad breakup eat into the edge band only, so the
+        // trail core and its rain darkening are unchanged.
+        float trailEdge = 4.0*gd.g*(1.0-gd.g);
+        float feather = (0.55*(gLN.a-uLitterMean.a)*fine + 0.35*breakup) * trailEdge;
+        float gTrail = smoothstep(0.08,0.8,gd.g + (n3.r-0.5)*0.35 - feather - encroach*4.0*gd.g*(1.0-gd.g));
+        // Bank mud comes in patches (moss and litter close over it between them) and one bank's mud runs wider than
+        // the other's, so from above the two banks stop reading as a pair of black kerbs.
+        float gMud = smoothstep(0.3,0.8,gd.r + (n2.g-0.5)*0.3 + (n1.r-0.5)*0.22*gd.r - encroach*3.0*gd.r*(1.0-gd.r));
+        gMud *= mix(1.0, smoothstep(0.32,0.62,n2.r + 0.3*breakup), 0.7*(1.0-smoothstep(0.85,0.98,gd.r)));
         float gRock = smoothstep( 0.42, 0.7, slope + ( n2.r - 0.5 ) * 0.25 ) * ( 1.0 - gd.a );
         float fringe = 0.6*smoothstep(0.2,0.5,gd.r)*(1.0-smoothstep(0.6,0.9,gd.r));
         float valley = 0.45*gd.a*(1.0-gd.r)*smoothstep(0.1,0.35,slope+n2.g*0.2);
@@ -255,8 +269,11 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         groundCol = mix( groundCol, gSilt, gUnder * 0.9 );
         gPuddle *= 1.0 - uBiome.z*gUnder;
         float contactK = envContact(vEnvWorld.xz);
+        // Root/prop contact: mostly ambient occlusion (lights below), a little darker humus here. max() with the
+        // animal stamp so the two never stack.
+        float gRootK = clamp(vGroundAO, 0.0, 1.0) * (1.0 - gUnder);
         float dampFloor = clamp(uWet * 0.75, 0.0, 1.0);
-        diffuseColor.rgb = groundCol * mix(1.0,0.60,dampFloor) * mix(1.0,0.55,gPuddle) * (1.0 - 0.58*contactK);
+        diffuseColor.rgb = groundCol * mix(1.0,0.60,dampFloor) * mix(1.0,0.55,gPuddle) * (1.0 - 0.58*max(contactK, 0.3*gRootK));
       `)
       .replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
@@ -292,7 +309,8 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         // Wet ground and puddles (F11): the shared wetness pass lowers roughness after this material's own values,
         // so a sunlit wet trail turned into a clipped white sheet. Reflect only as much sky as the crowns leave
         // open and cap the sun's highlight below the tone curve's shoulder.
-        reflectedLight.directSpecular *= mix( 1.0, envSkyVisibility( vEnvWorld ), max( gPuddle, uWet ) );
+        reflectedLight.directSpecular *= mix( 1.0, envSky, max( gPuddle, uWet ) );
+        reflectedLight.indirectDiffuse *= 1.0 - 0.5 * gRootK;
         reflectedLight.directSpecular = min( reflectedLight.directSpecular, vec3( 0.35 ) );
         reflectedLight.indirectSpecular *= mix( 1.0, 0.65, dampFloor * ( 1.0 - gPuddle ) );
         if (uBiome.z > 0.0 && gPuddle > 0.5) {
@@ -312,12 +330,13 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         totalEmissiveRadiance += territoryGlow( vEnvWorld.xz );
         // Caustics on the sunlit stream bed (C8): two drifting noise ridges, only in shallow water under open sky.
         if ( gUnder > 0.01 ) {
+          float gCausticCover;
           vec2 cp = vEnvWorld.xz * 0.55;
           float c1 = texture2D( uNoise, cp + vec2( uTime * 0.021, uTime * 0.013 ) ).r, c2 = texture2D( uNoise, cp * 1.3 - vec2( uTime * 0.017, - uTime * 0.02 ) + 0.5 ).g;
           float caust = pow( 1.0 - abs( c1 - c2 ), 12.0 );
           float depth = ${WATER_LEVEL.toFixed(2)} - vEnvWorld.y;
           float shallow = smoothstep( 0.0, 0.06, depth ) * ( 1.0 - smoothstep( 0.25, 0.7, depth ) );
-          totalEmissiveRadiance += diffuseColor.rgb * uKeyColor * caust * shallow * gUnder * max( uKeyDir.y, 0.0 ) * envSkyVisibility( vEnvWorld + vec3( 0.0, 1.0, 0.0 ) ) * envCloudShade( vEnvWorld ) * 1.6;
+          totalEmissiveRadiance += diffuseColor.rgb * uKeyColor * caust * shallow * gUnder * max( uKeyDir.y, 0.0 ) * envSkyShared( vEnvWorld + vec3( 0.0, 1.0, 0.0 ), gRaw, gTerrainY, gCausticCover ) * envCloudShade( vEnvWorld ) * 1.6;
         }
       `);
   };
@@ -327,7 +346,8 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
 }
 
 /** A twelve-sided bole along X. Both broken rims curl back into a dark,
- * recessed core. Keep the fractures inside the original capsule length. */
+ * recessed core. Keep the fractures inside the original capsule length. The log material shades faces turned along
+ * the axis as split heartwood (shared.ts, logHeart). */
 export function brokenLogGeometry(seed: number) {
   const random = rng(seed), sides = 12;
   const positions: number[] = [], colors: number[] = [], indices: number[] = [];
@@ -353,7 +373,8 @@ export function brokenLogGeometry(seed: number) {
   const left = middle(-0.25), mid = middle(0), right = middle(0.25);
   join(left, mid); join(mid, right);
   for (const sign of [-1, 1]) {
-    const breaks = Array.from({ length: sides }, () => 0.454 + 0.046 * random());
+    // Alternate short and long splinters so the break reads as torn wood, not a sawn cap (all within 0.45-0.5).
+    const breaks = Array.from({ length: sides }, (_, i) => i % 2 ? 0.474 + 0.026 * random() : 0.452 + 0.022 * random());
     let last = sign < 0 ? left : right;
     for (const [radius, inset, light] of [[0.88, 0, 1], [0.61, 0.012, 1.42], [0.39, 0.067, 0.53]]) {
       const ring = positions.length / 3;
@@ -457,7 +478,8 @@ export const FAR_CANOPY_COLOR = /* glsl */`
 `;
 /** Field map only (stylized habitat mosaic, C5b): broad patches of canopy tone, so kilometres of forest read as land. */
 export const CANOPY_BROAD = /* glsl */`
-        float cbA = texture2D( uNoise, vEnvWorld.xz * 0.00055 ).r, cbB = texture2D( uNoise, vEnvWorld.xz * 0.0019 + 0.3 ).g;
+        // The finer layer runs on axes turned ~37° so the two tiling periods never line up into a km-scale grid.
+        float cbA = texture2D( uNoise, vEnvWorld.xz * 0.00055 ).r, cbB = texture2D( uNoise, mat2( 0.8, 0.6, -0.6, 0.8 ) * vEnvWorld.xz * 0.0019 + 0.3 ).g;
         float cb = cbA * 0.65 + cbB * 0.35;
         diffuseColor.rgb *= mix( 0.72, 1.22, smoothstep( 0.25, 0.75, cb ) );
         diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.12, 1.02, 0.78 ), smoothstep( 0.6, 0.85, cbB ) * 0.6 );
@@ -727,6 +749,26 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     return w;
   };
 
+  // --- Contact occlusion on the 1 m height lattice: soft darkening round tree bases, logs and boulders, baked into
+  // the ground mesh as one float per vertex (aGroundAO). Each source keeps the strongest value (no stacking).
+  const contactGrid = new Float32Array(GRID * GRID);
+  const stampContact = (x: number, z: number, inner: number, outer: number, value: number) => {
+    const cx = x - ox + HEIGHT_HALF, cz = z - oz + HEIGHT_HALF, n = Math.ceil(outer);
+    for (let gz = Math.max(0, Math.floor(cz - n)); gz <= Math.min(GRID - 1, Math.ceil(cz + n)); gz++)
+      for (let gx = Math.max(0, Math.floor(cx - n)); gx <= Math.min(GRID - 1, Math.ceil(cx + n)); gx++) {
+        const d = Math.hypot(gx - cx, gz - cz);
+        if (d >= outer) continue;
+        const v = value * (1 - THREE.MathUtils.smoothstep(d, inner, outer)), i = gz * GRID + gx;
+        if (v > contactGrid[i]) contactGrid[i] = v;
+      }
+  };
+  // Trunk radius as vegetation.ts sizes it (girth ≈ 0.14 + 0.02·height·species factor); roots spread ~2.6 girths.
+  const stampTree = (t: Tree) => {
+    const girth = THREE.MathUtils.clamp(0.14 + t.height * 0.022, 0.18, 1.25);
+    stampContact(t.position[0], t.position[2], girth * 0.9, girth * 2.6 + 0.9, 0.65);
+  };
+  const contactAt = (x: number, z: number) => sampleGrid(contactGrid, x, z, 0);
+
   // --- Worn trails between water, sleeping areas and big fruit trees (bare soil, fewer plants).
   const trail = new Float32Array(DETAIL * DETAIL);
   const cover = new Float32Array(DETAIL * DETAIL);
@@ -760,7 +802,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       trailLine(s.ax, s.az, s.bx, s.bz, s.width, s.seed);
     }
     yield;
-    for (const t of field.trees) stamp(cover, t.position[0], t.position[2], Math.max(3, t.canopy) * 1.25, 0.55, true);
+    for (const t of field.trees) { stamp(cover, t.position[0], t.position[2], Math.max(3, t.canopy) * 1.25, 0.55, true); stampTree(t); }
     yield;
   } else {
     const bigTrees = world.trees.filter(t => /ficus|pterygota|mimusops|chrysophyllum/i.test(t.species));
@@ -773,7 +815,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       for (const t of nearest(troop.center[0], troop.center[2], bigTrees, 3)) trailLine(troop.center[0], troop.center[2], t.position[0], t.position[2], 0.9);
     }
     for (const t of bigTrees.filter(t => /ficus/i.test(t.species))) for (const o of nearest(t.position[0], t.position[2], bigTrees, 2)) if (o !== t) trailLine(t.position[0], t.position[2], o.position[0], o.position[2], 0.8);
-    for (const t of world.trees) stamp(cover, t.position[0], t.position[2], Math.max(3, t.canopy) * 1.25, 0.55, true);
+    for (const t of world.trees) { stamp(cover, t.position[0], t.position[2], Math.max(3, t.canopy) * 1.25, 0.55, true); stampTree(t); }
   }
 
   const detailAt = (grid: Float32Array, x: number, z: number) => {
@@ -876,6 +918,8 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     farGround.setAttribute('position', new THREE.BufferAttribute(fp, 3));
     farGround.setIndex(fi);
     farGround.computeVertexNormals();
+    // Explicit zeros: a missing attribute would read whatever generic value another program left at its location.
+    farGround.setAttribute('aGroundAO', new THREE.BufferAttribute(new Float32Array(row * row), 1));
     const floor = new THREE.Mesh(farGround, groundMaterial);
     floor.receiveShadow = true; floor.renderOrder = 2; floor.name = 'far-ground';
     group.add(floor);
@@ -900,8 +944,8 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       for (let j = 0; j <= around; j++) {
         const a = j / around * Math.PI * 2;
         const x = ox + Math.cos(a) * r, z = oz + Math.sin(a) * r;
-        const rise = THREE.MathUtils.smoothstep(r, inner + 6, inner + 26);
-        farPositions.push(x, baseHeight(x, z) - 1.5 + rise * canopyHeight(x, z), z);
+        const rise = rimRise(noise, x, z, r, inner);
+        farPositions.push(x, baseHeight(x, z) - 1.5 + rise * canopyHeight(x, z) + rimCrowns(noise, x, z, r, inner), z);
         // Wound to face up (the strategy view sees it from above; the material is double-sided for views inside).
         if (i > 0 && j > 0) {
           const a0 = (i - 1) * (around + 1) + j - 1, a1 = a0 + 1, b0 = i * (around + 1) + j - 1, b1 = b0 + 1;
@@ -926,10 +970,10 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       for (let j = 0; j <= around; j++) {
         const a = j / around * Math.PI * 2;
         const x = Math.cos(a) * r, z = Math.sin(a) * r;
-        const rise = THREE.MathUtils.smoothstep(r, inner + 6, inner + 26);
+        const rise = rimRise(noise, x, z, r, inner);
         const canopy = 20 + simplex2d.sample(noise, x * 0.012 + 9, z * 0.012) * 5 + simplex2d.sample(noise, x * 0.05, z * 0.05) * 2;
         const hills = r > 400 ? simplex2d.sample(noise, x * 0.0016, z * 0.0016) * 40 * THREE.MathUtils.smoothstep(r, 400, 1400) : 0;
-        farPositions.push(x, baseHeight(x, z) - 1.5 + rise * canopy + hills, z);
+        farPositions.push(x, baseHeight(x, z) - 1.5 + rise * canopy + hills + rimCrowns(noise, x, z, r, inner), z);
         if (i > 0 && j > 0) {
           const a0 = (i - 1) * (around + 1) + j - 1, a1 = a0 + 1, b0 = i * (around + 1) + j - 1, b1 = b0 + 1;
           farIndex.push(a0, b0, a1, a1, b0, b1);
@@ -977,6 +1021,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     rocks.setMatrixAt(placed, dummy.matrix);
     const ry = dummy.position.y + dummy.scale.y * 0.3, rr = Math.max(dummy.scale.x, dummy.scale.z) * 1.05;
     rockObj[placed] = addObject(occluders, OBJ_ROCK, x, ry, z, x, ry, z, rr);
+    if (!inBed) stampContact(x, z, rr * 0.7, rr * 1.15 + 0.35, 0.5);
     tint.setHSL(0.08 + r01() * 0.06, 0.04 + r01() * 0.06, 0.42 + r01() * 0.2, THREE.SRGBColorSpace);
     rocks.setColorAt(placed++, tint);
     return true;
@@ -1054,6 +1099,8 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     dummy.updateMatrix();
     logs.setMatrixAt(logCount, dummy.matrix);
     logObj[logCount] = addObject(occluders, OBJ_LOG, ax, ha + radius * 0.7, az, bx, hb + radius * 0.7, bz, radius * 1.05);
+    for (let s = 0, steps = Math.ceil(length / 0.8); s <= steps; s++)
+      stampContact(ax + (bx - ax) * s / steps, az + (bz - az) * s / steps, radius * 0.8, radius * 1.6 + 0.35, 0.55);
     tint.setHSL(0.08, 0.18, 0.45 + r01() * 0.2, THREE.SRGBColorSpace);
     logs.setColorAt(logCount++, tint);
     return true;
@@ -1100,6 +1147,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   logs.name = 'logs';
   group.add(logs);
   culler.add(logs);
+  bakeGroundContact(groundGeometry, contactAt, field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz, !!field);
 
   const surfaceAt = groundSurface(groundGeometry.getAttribute('position'), field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz);
   return {
@@ -1136,6 +1184,35 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     river, heightTexture, groundTexture, groundMaterial, group, origin: [ox, oz],
     update() { /* static; uniforms drive animation */ },
   };
+}
+
+/** Far-canopy rim profile: the wall rises at a distance that wanders by up to 18 m, so the inner edge breaks into
+ * staggered stands instead of one even ring. */
+function rimRise(noise: ReturnType<typeof simplex2d.create>, x: number, z: number, r: number, inner: number) {
+  const stagger = 9 + 9 * simplex2d.sample(noise, x * 0.011 + 40, z * 0.011 - 13);
+  return THREE.MathUtils.smoothstep(r, inner + 6 + stagger, inner + 26 + stagger);
+}
+/** Clustered emergent crowns (m) on the near part of the far canopy: ~13 m lobes inside ~50 m clusters, so slopes
+ * behind the foreground trunks show several silhouette layers. Faded out by 520 m, where the ring's vertex spacing
+ * can no longer carry them; the outer join with the overview canopy is unchanged. */
+function rimCrowns(noise: ReturnType<typeof simplex2d.create>, x: number, z: number, r: number, inner: number) {
+  const fade = THREE.MathUtils.smoothstep(r, inner + 14, inner + 34) * (1 - THREE.MathUtils.smoothstep(r, 300, 520));
+  if (fade <= 0) return 0;
+  const cluster = THREE.MathUtils.smoothstep(simplex2d.sample(noise, x * 0.02 - 71, z * 0.02 + 5), -0.1, 0.6);
+  const lobe = 0.5 + 0.5 * simplex2d.sample(noise, x * 0.075 + 17, z * 0.075 - 29);
+  return fade * cluster * lobe * lobe * 5;
+}
+
+/** Writes the baked contact occlusion into the ground mesh (aGroundAO). A field window tapers it over its last 8 m,
+ * where the far floor (no contact) takes over, so window edges never show a seam. */
+function bakeGroundContact(geometry: THREE.BufferGeometry, contactAt: (x: number, z: number) => number, half: number, ox: number, oz: number, field: boolean) {
+  const pos = geometry.getAttribute('position'), ao = new Float32Array(pos.count);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const edge = field ? THREE.MathUtils.smoothstep(half - Math.max(Math.abs(x - ox), Math.abs(z - oz)), 0, 8) : 1;
+    ao[i] = contactAt(x, z) * edge;
+  }
+  geometry.setAttribute('aGroundAO', new THREE.BufferAttribute(ao, 1));
 }
 
 export function groundSurface(pos: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, half: number, ox: number, oz: number) {

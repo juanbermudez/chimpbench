@@ -10,7 +10,7 @@ import { createChimpMaterials, createSilhouetteMaterial } from './creatures/mate
 import { PORTRAIT_LAYER, type PortraitSubject } from './creatures/portrait';
 import {
   B, LIMB, PI, OFFSET, PARAM_TEXEL, POSE_SIZE, ROW_TEXELS, boneWorld, computeMorph, copyPose, createFK, createMorph, createPose,
-  beginBendHint, createBendHint, lowestPoint, quat, solveFK, writeSkin, type BendHint, type FKState, type Morph, type Pose,
+  beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPoint, quat, solveFK, writeSkin, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
 import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, callOver, cradle, cradleFor, gaitFrequency, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
@@ -575,7 +575,9 @@ export function setChimpLight(u: ReturnType<typeof createChimpMaterials>['unifor
   const fill = (0.175 + 0.21 * overhead * day * clear) * (0.65 + 0.35 * close);
   const skyglow = 0.17 * (1 - day) * close;
   u.uFill.value.setRGB(fill + 0.65 * skyglow, 0.97 * fill + 0.85 * skyglow, 0.92 * fill + skyglow);
-  u.uSkyBounce.value = day * overhead * (0.06 + 2.1 * close * clear);
+  // (Stage AAA, L: under rain the overcast dome lights from every side, whatever the sun's height, so a share of the
+  // bounce stays up close and the dark wet coat keeps its upward planes. Dry light is unchanged.)
+  u.uSkyBounce.value = day * overhead * (0.06 + 2.1 * close * clear) + 0.35 * day * close * smoothstep(0.2, 0.8, rain);
   u.uExposure.value = 1.075 + 0.04 * close * (1 - day * (1 - clear));
 }
 
@@ -2079,6 +2081,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.planted = plant && ground > 0.5 && a.lapse < 0.5;
     // Climbing and drumming: hands (and climbing feet) go onto the bark of the rendered trunk.
     const bark = clip === 'climb' || clip === 'clingTrunk' ? a.climbTree : clip === 'drum' ? a.drumTree : -1;
+    trunkGrip = 0;
     if (bark >= 0 && a.px > 25 && trunkContacts(a, bark, clip === 'drum' ? 3 : 15)) solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
     if (plant && ground > 0 && a.lapse < 0.5 && plantContacts(a, dtReal, grooming)) {
       solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
@@ -2109,7 +2112,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
       for (let j = 0; j < 5; j++) ov[o + j] = IKSAVE[j];
     }
+    gripMask = 0;
     solveSupports(a, look, bend);
+    graspSupports(a, clip === 'climb' || clip === 'clingTrunk' ? bark : -1);
     if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.callBendActive = false;
     // Smoothed piloerection and mouth for the shader. After a patrol's release display the coat settles slowly
     // (RELEASE_BRISTLE_TAU) instead of at once; every other animal is unchanged (relBristle stays 0).
@@ -2348,17 +2353,78 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     return (lengthOf(lower[l]) * a.morph.len[upper[l]] + lengthOf(FEET[l]) * a.morph.len[lower[l]]) * a.morph.size;
   }
   const contact = new THREE.Vector3();
+  // The support line under the last projected contact (world space): a point on its axis, the unit axis and the bark
+  // radius there, for the grasp (graspSupports).
+  // Layout as one GRIP slot: axis point xyz, unit axis xyz, radius. Typed, and filled with plain arithmetic: a double
+  // written to a reassigned closure `let`, or passed to a Vector3 method V8 does not inline, is boxed every frame.
+  const GN = new Float64Array(7);
   function projectBranch(a: Anim, l: number) {
     const s = a.morph.size, pad = (l < 2 ? 0.05 : 0.06) * s;
     const h = anims.get(a.seatHost);
-    if (!h || h.gm <= 0.02) return branchContact(a.branch, contact, pad, s);
+    if (!h || h.gm <= 0.02) {
+      if (!branchContact(a.branch, contact, pad, s)) return false;
+      const bc = a.branch.center, ba = a.branch.axis;
+      GN[0] = bc.x; GN[1] = bc.y; GN[2] = bc.z; GN[3] = ba.x; GN[4] = ba.y; GN[5] = ba.z; GN[6] = a.branch.axisRadius.w;
+      return true;
+    }
     const x = Math.cos(h.gyaw), z = -Math.sin(h.gyaw), u = (contact.x - h.gx) * x + (contact.z - h.gz) * z;
     const end = u < 0 ? h.g0 - h.gm : h.g1 + h.gm;
     if (Math.abs(u) > Math.abs(end)) return false;
     const r = Math.min(h.gr, (h.lies ? BOUGH_R_LIE : BOUGH_R) * h.morph.size);
     const lift = (1 - LIMB_TIP) * r * u / end;
     contact.set(h.gx + x * u, h.gy - 0.8 * r + lift + (r - lift) + pad, h.gz + z * u);
+    // (Each half of the bough rises toward its tip as it thins, so its top stays level: props.ts limb.)
+    const ay = (1 - LIMB_TIP) * r / end, al = Math.sqrt(x * x + ay * ay + z * z);
+    GN[0] = h.gx + x * u; GN[1] = h.gy - 0.8 * r + lift; GN[2] = h.gz + z * u; GN[3] = x / al; GN[4] = ay / al; GN[5] = z / al; GN[6] = r - lift;
     return true;
+  }
+  // Grasp (Stage AAA G-grasp): per limb, the support each planted hand or foot was put on this frame (world space:
+  // axis point xyz, unit axis xyz, radius), and a bit per limb that has one.
+  const GRIP = new Float64Array(4 * 7);
+  let gripMask = 0;
+  // The same for climbing hands and feet put on the bark by trunkContacts this frame, with a bit per limb.
+  const TGRIP = new Float64Array(4 * 7);
+  let trunkGrip = 0;
+  function keepGrip(l: number) {
+    const o = l * 7;
+    for (let i = 0; i < 7; i++) GRIP[o + i] = GN[i];
+    gripMask |= 1 << l;
+  }
+  const GIN = new Float64Array(GRASP_IN.size);
+  /**
+   * Turn each planted hand or foot onto the support it was put on and close its digits round the bark (rig.ts
+   * graspSupport), after the last IK solve: branch seats (solveSupports) and climbing hands and feet on the trunk. Only
+   * rotations of the wrist, ankle and digits change, so reach rejection, seat heights, transfers and contact locks are
+   * as they were. Feeding hands are never in the mask (solveSupports skips them), nor a limb in a transfer.
+   */
+  function graspSupports(a: Anim, climbTree: number) {
+    const v = a.out.v;
+    if (a.px <= 25 || a.fade > 0.5) { gripMask = 0; return; }
+    if (climbTree >= 0) {
+      for (let l = 0; l < 4; l++) {
+        if (!(trunkGrip & (1 << l)) || gripMask & (1 << l) || a.transfer.mask & (1 << l) || v[PI.contact + l] <= 0.5 || v[PI.ik + l * 5 + 3] <= 0.5) continue;
+        for (let i = 0; i < 7; i++) GRIP[l * 7 + i] = TGRIP[l * 7 + i];
+        gripMask |= 1 << l;
+      }
+    }
+    trunkGrip = 0;
+    if (!gripMask) return;
+    // World to body space by the inverse body rotation, written out (q* v q) so no double crosses a call.
+    const q = a.bodyQ, qx = -q[0], qy = -q[1], qz = -q[2], qw = q[3];
+    for (let l = 0; l < 4; l++) {
+      if (!(gripMask & (1 << l))) continue;
+      const o = l * 7;
+      for (let k = 0; k < 2; k++) {
+        const x = k ? GRIP[o + 3] : GRIP[o] - a.bx, y = k ? GRIP[o + 4] : GRIP[o + 1] - a.by, z = k ? GRIP[o + 5] : GRIP[o + 2] - a.bz;
+        const tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x), g = k ? 0 : 3;
+        GIN[g] = x + qw * tx + qy * tz - qz * ty; GIN[g + 1] = y + qw * ty + qz * tx - qx * tz; GIN[g + 2] = z + qw * tz + qx * ty - qy * tx;
+      }
+      GIN[4] -= a.lift; // the FK frame sits a.lift below the body origin
+      // Climbing limbs press harder than a seated hand resting on its bough.
+      GIN[6] = GRIP[o + 6]; GIN[7] = Math.min(1, v[PI.ik + l * 5 + 3]) * (climbTree >= 0 ? 0.9 : 0.8); GIN[8] = 1.1;
+      graspSupport(a.fk, a.morph, l, GIN);
+    }
+    gripMask = 0;
   }
   function prepareTransfer(a: Anim, cut: boolean) {
     const t = a.transfer;
@@ -2398,7 +2464,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     let changed = false;
     for (let l = 0; l < 4; l++) {
       const o = PI.ik + 5 * l, j = 3 * upper[l], p = a.fk.p;
-      let k = 1;
+      let k = 1, seat = false;
       if (slap && l === LIMB.armR) {
         // Grounding can lift the torso after the clip has placed its wrist.
         boneWorld(a.fk, a.bodyQ, a.bx, a.by, a.bz, a.lift, B.handR, TP, TQ4);
@@ -2421,6 +2487,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           boneWorld(a.fk, a.bodyQ, a.bx, a.by, a.bz, a.lift, FEET[l], TP, TQ4);
           contact.fromArray(TP);
           if (!projectBranch(a, l)) continue;
+          seat = true;
         } else continue;
         inverseBody(a, contact.x, contact.y, contact.z);
         if (hyp3(TVW[0] * s - p[j], TVW[1] * s - p[j + 1], TVW[2] * s - p[j + 2]) > reachOf(a, l) * 0.999) {
@@ -2428,6 +2495,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           else t.mask &= ~(1 << l);
           continue;
         }
+        if (seat) keepGrip(l);
       }
       const old = v[o + 3];
       for (let i = 0; i < 3; i++) v[o + i] += (TVW[i] - v[o + i]) * (old > 0.01 ? k : 1);
@@ -2460,6 +2528,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       quat.rot(TVW, 0, QI, 0, T4b.x + dx * rr - a.bx, wy - a.by, T4b.z + dz * rr - a.bz);
       v[o] = TVW[0] / s; v[o + 1] = (TVW[1] - a.lift) / s; v[o + 2] = TVW[2] / s;
       any = true;
+      // A stance hand or foot on the bark: the trunk line at its height, for the grasp (graspSupports).
+      if (v[PI.contact + l] > 0.5) {
+        const g = l * 7;
+        TGRIP[g] = T4b.x; TGRIP[g + 1] = wy; TGRIP[g + 2] = T4b.z; TGRIP[g + 3] = 0; TGRIP[g + 4] = 1; TGRIP[g + 5] = 0; TGRIP[g + 6] = T4b.w;
+        trunkGrip |= 1 << l;
+      }
     }
     return any;
   }

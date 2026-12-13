@@ -172,7 +172,18 @@ export interface SharedUniforms {
   // Territory (read by the ground and, softly, by crowns).
   uTroops: THREE.IUniform<THREE.Vector4[]>; uTroopColors: THREE.IUniform<THREE.Color[]>;
   uTroopCount: THREE.IUniform<number>; uTerritoryOn: THREE.IUniform<number>; uTerritoryTime: THREE.IUniform<number>;
+  /** 0..1 how much the 8 km field overview shows (overview.ts writes it each update; 0 everywhere else). Read-only for
+   * other modules, e.g. a sky backdrop that blends toward OVERVIEW_MATTE at full overview. */
+  uOverviewWeight: THREE.IUniform<number>;
+  /** Sun height (sunDir.y), whichever light is the key: day-only looks key off it, so a high moon (the night key) never
+   * switches them on. Default 0.5 (day) for standalone callers; sky.ts updates it each frame. */
+  uSunY: THREE.IUniform<number>;
 }
+
+/** Linear albedo of the field overview's cartographic surround: the map's outer band fades to it and is lit with the
+ * map (overview.ts). A backdrop that blends toward this colour, lit the same way, at full overview (uOverviewWeight)
+ * hides the map's straight cut edge. */
+export const OVERVIEW_MATTE = new THREE.Color().setRGB(0.07, 0.075, 0.062, THREE.LinearSRGBColorSpace);
 
 export const MAX_TROOPS = 8;
 export const MAX_BEND = 24;
@@ -256,6 +267,8 @@ export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture
     uTroops: { value: Array.from({ length: MAX_TROOPS }, () => new THREE.Vector4()) },
     uTroopColors: { value: Array.from({ length: MAX_TROOPS }, () => new THREE.Color()) },
     uTroopCount: { value: 0 }, uTerritoryOn: { value: 0 }, uTerritoryTime: { value: 0 },
+    uOverviewWeight: { value: 0 },
+    uSunY: { value: 0.5 },
   };
 }
 
@@ -324,16 +337,22 @@ export function installAtmosphere() {
   if (atmosphereInstalled) return;
   atmosphereInstalled = true;
   const chunk = THREE.ShaderChunk as unknown as Record<string, string>;
-  chunk.fog_pars_vertex = '#ifdef USE_FOG\n varying float vFogDepth;\n varying vec3 vFogWorld;\n#endif\n';
+  chunk.fog_pars_vertex = '#ifdef USE_FOG\n varying float vFogDepth;\n varying vec3 vFogWorld;\n #ifdef ENV_MIST_HEIGHT\n  varying float vFogMistY;\n #endif\n#endif\n';
   chunk.fog_vertex = `#ifdef USE_FOG
   vFogDepth = - mvPosition.z;
   vFogWorld = cameraPosition + transpose( mat3( viewMatrix ) ) * mvPosition.xyz;
+  #ifdef ENV_MIST_HEIGHT
+    vFogMistY = envMistY( vFogWorld );
+  #endif
 #endif
 `;
   chunk.fog_pars_fragment = `#ifdef USE_FOG
   uniform vec3 fogColor;
   varying float vFogDepth;
   varying vec3 vFogWorld;
+  #ifdef ENV_MIST_HEIGHT
+    varying float vFogMistY;
+  #endif
   #ifdef FOG_EXP2
     uniform float fogDensity;
   #else
@@ -353,7 +372,26 @@ export function installAtmosphere() {
     // Mist pools in the valley and drifts in soft banks (cheap sine lattice, no texture needed).
     vec2 fogP = vFogWorld.xz * 0.021;
     float fogBank = 0.55 + 0.25 * sin( fogP.x + sin( fogP.y * 1.3 ) * 1.7 ) * sin( fogP.y * 0.8 - sin( fogP.x * 0.7 ) * 1.3 ) + 0.2 * sin( fogP.x * 2.9 + fogP.y * 2.3 );
-    float fogGround = exp( - max( vFogWorld.y - 0.2, 0.0 ) * 0.42 ) * fogBank;
+    float fogY = vFogWorld.y;
+    #ifdef ENV_MIST_HEIGHT
+      // Patched environment surfaces: mist height relative to the local ground (vertex-baked, see envMistY), so it
+      // hugs every slope instead of filling the valley to one absolute level and veiling the slopes behind.
+      fogY = vFogMistY;
+    #endif
+    float fogGround = exp( - max( fogY - 0.2, 0.0 ) * 0.42 ) * fogBank;
+    #ifdef ENV_MIST_HEIGHT
+    {
+      // Low sun: mist scatters forward, brighter toward the sun and thinner away from it, so the dawn glow stays
+      // directional instead of washing the whole lower band pale.
+      float fogSL = length( uKeyDir.xz );
+      vec3 fogRay = vFogWorld - cameraPosition;
+      float fogRL = length( fogRay.xz );
+      if ( fogSL > 1e-3 && fogRL > 1e-3 ) {
+        float fogFace = dot( fogRay.xz / fogRL, uKeyDir.xz / fogSL ) * 0.5 + 0.5;
+        fogGround *= mix( 1.0, 0.7 + 0.45 * fogFace, 1.0 - smoothstep( 0.12, 0.45, uKeyDir.y ) );
+      }
+    }
+    #endif
     #ifdef MGOGO_CREATURE
       // Animals stay legible in dawn mist: thinner ground mist and a cap on total haze.
       fogGround *= 0.3;
@@ -458,6 +496,22 @@ vec3 envBendAway( vec3 p, float tipK ) {
 }
 #endif
 varying vec3 vEnvWorld; varying vec3 vEnvNormal;
+#ifdef ENV_MIST_HEIGHT
+// Ground-mist height of a vertex: height above the local terrain plus 90% of the terrain's own height. Valleys keep
+// their pooling and hill ground stays as clear as before (a smaller share washed raised slopes pale at dawn), while
+// anything standing above the ground (trunks, rocks, logs) clears with its own height instead of one absolute level,
+// so the mist follows the slopes rather than cutting across them as a flat band. Water counts as ground. Inside the height texture only, tapered over its last 12 m, so the
+// streamed window never leaves a mist shelf; beyond it the absolute height (the old behaviour) takes over.
+uniform highp sampler2D uEnvMistHeight; uniform float uEnvMistHalf; uniform vec2 uEnvMistOrigin;
+float envMistY( vec3 w ) {
+  vec2 q = w.xz - uEnvMistOrigin;
+  float margin = uEnvMistHalf - max( abs( q.x ), abs( q.y ) );
+  if ( margin <= 0.0 ) return w.y;
+  float g = max( textureLod( uEnvMistHeight, ( q + uEnvMistHalf + 0.5 ) / ( 2.0 * uEnvMistHalf + 1.0 ), 0.0 ).r, ${WATER_LEVEL.toFixed(2)} );
+  float rel = 0.2 + max( w.y - g, 0.0 ) + 0.9 * max( g - 0.2, 0.0 );
+  return mix( w.y, rel, smoothstep( 0.0, 12.0, margin ) );
+}
+#endif
 #if defined( ENV_FOLIAGE ) || defined( ENV_CROWN )
 attribute vec4 aCrown;
 #endif
@@ -583,6 +637,16 @@ float envSkyVisibility(vec3 p) {
 float envCloudShade( vec3 p ) {
   float n = texture2D( uNoise, p.xz * 0.0042 + uCloudOffset ).r * 0.7 + texture2D( uNoise, p.xz * 0.011 + uCloudOffset * 1.6 ).g * 0.3;
   return 1.0 - uCloudAmt * smoothstep( 0.46, 0.66, n );
+}
+// envSkyVisibility from texels the caller already fetched at p.xz (raw ground texel, terrain height): same bounds,
+// defaults and result, without a second pair of reads.
+float envSkyShared(vec3 p, vec4 ground, float terrainY, out float localCover) {
+  vec2 q = p.xz - uOrigin;
+  float inside = step(abs(q.x), uGroundHalf) * step(abs(q.y), uGroundHalf);
+  float cover = mix(0.75, ground.b, inside);
+  float below = 1.0 - smoothstep(2.0, 17.0, p.y - terrainY);
+  localCover = smoothstep(0.15, 0.70, cover) * below;
+  return 1.0 - clamp(cover * 1.1 + 0.25, 0.0, 0.85) * below;
 }
 #ifdef ENV_FADE
 varying float vWood; varying float vHost;
@@ -796,6 +860,15 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
   const isDepth = (material as THREE.Material & { isMeshDepthMaterial?: boolean }).isMeshDepthMaterial
     || (material as THREE.Material & { isMeshDistanceMaterial?: boolean }).isMeshDistanceMaterial;
   material.customProgramCacheKey = () => key + (isDepth ? ':depth' : '');
+  // Terrain-relative mist on ground-level surfaces. Crowns stay on absolute height: they sit 15 m+ above the ground
+  // either way, and skipping them keeps the extra vertex fetch off the densest meshes. The define goes on the material
+  // now, not in onBeforeCompile: three hashes material.defines into the program key, so a define first added during
+  // compilation changes the key after the first compile and builds the same program twice.
+  const mistHeight = !isDepth && !opts.foliage && opts.wind !== 'crown';
+  if (mistHeight) {
+    const owned = material as T & { defines?: Record<string, string> };
+    owned.defines = { ...(owned.defines ?? {}), ENV_MIST_HEIGHT: '' };
+  }
   material.onBeforeCompile = shader => {
     Object.assign(shader.uniforms, uniforms);
     shader.defines = shader.defines ?? {};
@@ -805,6 +878,10 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
     if (opts.bend && !isDepth) shader.defines.ENV_BEND = '';
     if (opts.fade && !isDepth) shader.defines.ENV_FADE = opts.fade === 'crown' ? '1' : opts.fade === 'wood' ? '2' : '3';
     if (opts.keep && !isDepth) shader.defines.ENV_KEEP = '';
+    if (mistHeight) {
+      shader.defines.ENV_MIST_HEIGHT = '';
+      Object.assign(shader.uniforms, { uEnvMistHeight: uniforms.uHeight, uEnvMistHalf: uniforms.uHeightHalf, uEnvMistOrigin: uniforms.uOrigin });
+    }
     const flex = opts.wind === 'crown' ? 'clamp( ( envWorld.y - aCrown.y + envRadius * 1.2 ) / ( envRadius * 2.4 ), 0.2, 1.0 ) * 0.7'
       : opts.wind === 'plant' ? `clamp( position.y / ${(opts.plantHeight ?? 1).toFixed(2)}, 0.0, 1.0 ) * 0.55`
       : opts.wind === 'trunk' ? 'clamp( envWorld.y * 0.02, 0.0, 0.3 ) * 0.25' : '0.0';
@@ -988,9 +1065,20 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         EnvPlane logA = envPlane(logPair.i,logN,vLogP,logDx,logDy,true);
         EnvPlane logB = envPlane(logPair.j,logN,vLogP,logDx,logDy,true);
         vec3 logRGB = logPair.w.x * envTap(map,logA).rgb + logPair.w.y * envTap(map,logB).rgb;
-        diffuseColor.rgb *= mix(uBarkMean, logRGB, logPair.gain);
+        // Broken ends: faces turned along the log axis show split heartwood, warm early wood with darker late-wood
+        // rings round a wobbling pith and radial drying checks; rings fade before they alias.
+        // Evaluated in uniform control flow (fwidth needs every pixel of the quad). Inward-facing facets of the recessed
+        // core count as end grain too, so the whole cap stays warm.
+        float hr = length(vLogP.yz), ha = atan(vLogP.z, vLogP.y);
+        float logInward = smoothstep(0.15, 0.55, -dot(logN.yz, vLogP.yz / max(hr, 1e-4)));
+        float logHeart = max(smoothstep(0.5, 0.85, abs(logN.x)), logInward);
+        float hw = hr * 34.0 + 0.9 * sin(ha * 3.0 + hr * 5.0) + 0.45 * sin(ha * 7.0 - 1.3);
+        float late = smoothstep(0.62, 0.92, fract(hw)) * (1.0 - smoothstep(0.25, 0.7, fwidth(hw)));
+        float check = smoothstep(0.88, 0.98, 0.5 + 0.5 * sin(ha * 5.0 + sin(ha * 2.0) * 1.7)) * smoothstep(0.05, 0.25, hr);
+        vec3 logEnd = mix(vec3(0.46, 0.28, 0.14), vec3(0.25, 0.14, 0.07), late) * (1.0 - 0.55 * check);
+        diffuseColor.rgb *= mix(mix(uBarkMean, logRGB, logPair.gain), logEnd, logHeart);
       `).replace('#include <normal_fragment_maps>', /* glsl */`
-        float logGain = logPair.gain * (1.0-smoothstep(14.0,20.0,distance(cameraPosition,vEnvWorld)));
+        float logGain = logPair.gain * (1.0-smoothstep(14.0,20.0,distance(cameraPosition,vEnvWorld))) * (1.0-0.75*logHeart);
         if (logGain > 0.0) {
           vec3 D = logPair.w.x*envLogSlope(logA) + logPair.w.y*envLogSlope(logB);
           logN = normalize(logN + logGain*(D-logN*dot(D,logN)));
@@ -1042,12 +1130,12 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
       frag = frag.replace('#include <color_fragment>', /* glsl */`
         #include <color_fragment>
         ${opts.stone ? /* glsl */`
-        float stoneWet = 0.0, stoneH = 0.0;
+        float stoneWet = 0.0, stoneH = 0.0, stoneTone = 0.5;
         {
           vec3 dx = dFdx(vEnvWorld), dy = dFdy(vEnvWorld);
           vec4 envS = envMineral(vEnvNormal,vEnvWorld,dx,dy);
           float crack = 1.0-smoothstep(0.008,0.045+2.0*fwidth(envS.r-envS.g),abs(envS.r-envS.g));
-          stoneH = envS.r;
+          stoneH = envS.r; stoneTone = envS.b;
           diffuseColor.rgb *= 1.0 - uBiome.z*crack*(0.26+0.18*envS.b);
           diffuseColor.rgb *= 0.55 + envS.r * 0.6 + ( envS.g - 0.5 ) * 0.35;
           diffuseColor.rgb = mix( diffuseColor.rgb * vec3( 0.84, 0.88, 0.94 ), diffuseColor.rgb * vec3( 1.04, 0.98, 0.88 ), envS.b );
@@ -1064,6 +1152,7 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
             diffuseColor.rgb *= 1.0 - 0.18 * collar * smoothstep(0.55,0.78,runoff);
           #endif` : ''}
           float envMoss = ${opts.stone ? 'smoothstep( 0.45, 0.92, vEnvNormal.y + ( envN - 0.5 ) * 0.8 + collar * 0.15 )' : 'smoothstep( 0.15, 0.85, vEnvNormal.y + ( envN - 0.5 ) * 1.2 + collar * 0.25 )'};
+          ${opts.log ? 'envMoss *= 1.0 - 0.85 * logHeart;' : ''}
           diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.16, 0.24, 0.07 ) * ( 0.7 + envN * 0.6 ), envMoss * ${moss} );
           ${opts.log || opts.stone ? `
           float band = abs(vEnvWorld.y - ${WATER_LEVEL.toFixed(2)} - 0.04 - (envN - 0.5) * 0.12);
@@ -1093,12 +1182,17 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
       `);
       frag = frag.replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
-        ${opts.stone ? 'roughnessFactor = mix(roughnessFactor,0.35,stoneWet);' : ''}
-        roughnessFactor = mix( roughnessFactor, ${opts.foliage ? 'max( 0.52, roughnessFactor * 0.65 )' : 'roughnessFactor * 0.42'}, uWet * ${wet} );
+        ${opts.stone ? `// Damp porous rock, not vinyl: one blend from dry toward 0.42 (broken up by the mineral relief and tone),
+        // driven by the waterline belt or rain, whichever is wetter. Rain must not gloss it a second time.
+        float stoneWetK = max(stoneWet, clamp(uWet * ${wet}, 0.0, 1.0));
+        roughnessFactor = mix(roughnessFactor,clamp(0.42+(stoneH-0.5)*0.14-(stoneTone-0.5)*0.08,0.36,0.5),stoneWetK);`
+          : `roughnessFactor = mix( roughnessFactor, ${opts.foliage ? 'max( 0.52, roughnessFactor * 0.65 )' : 'roughnessFactor * 0.42'}, uWet * ${wet} );`}
       `);
       // Three sorts the shadow-casting key first. Leave the second light
       // (lightning) alone, and reuse the forest AO reads where available.
-      const sky = opts.moss ? '' : opts.forestAO ? `
+      const sky = opts.moss ? '' : opts.ground ? `
+        float localCover;
+        float envSky = envSkyShared(vEnvWorld, gRaw, gTerrainY, localCover);` : opts.forestAO ? `
         float localCover;
         float envSky = envSkyVisibility(vEnvWorld, localCover);` : `
         float envSky = 1.0;

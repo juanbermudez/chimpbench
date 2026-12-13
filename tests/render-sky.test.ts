@@ -1,8 +1,9 @@
+/// <reference types="node" />
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { GTAOShader } from 'three/addons/shaders/GTAOShader.js';
-import { createSky, FITTED_SHADOW_SIZE } from '../src/render/env/sky';
+import { createSky, compatibleShadowProjection } from '../src/render/env/sky';
 import { createWeather } from '../src/render/env/weather';
 import { aoFarFade } from '../src/render/env/post';
 import { BLOOM_THRESHOLD, Owner, createEnvState, createSharedUniforms, readEnvironment, type EnvFrame } from '../src/render/env/shared';
@@ -22,7 +23,7 @@ function makeRig(bounce?: THREE.Vector4, shadowVis?: { value: number }) {
   else Reflect.deleteProperty(uniforms, 'uCanopyBounce');
   const rig = createSky(uniforms, new Owner());
   const u = (rig.sky.material as THREE.ShaderMaterial).uniforms;
-  const ibl: { disc: number; ceil: number; dome: number; overcast: THREE.Color }[] = [];
+  const ibl: { disc: number; ceil: number; dome: number; overview: number; overcast: THREE.Color }[] = [];
   const nothing = () => undefined;
   const renderer = {
     xr: { enabled: false }, autoClear: true, toneMapping: THREE.NoToneMapping, toneMappingExposure: 1,
@@ -31,7 +32,7 @@ function makeRig(bounce?: THREE.Vector4, shadowVis?: { value: number }) {
     setRenderTarget: nothing, setClearColor: nothing, compile: nothing, clear: nothing, clearDepth: nothing,
     render(scene: THREE.Object3D) {
       // The image-based light is drawn from a private scene that holds a second mesh with the sky's material.
-      if ((scene as THREE.Scene).isScene && (scene.children[0] as THREE.Mesh | undefined)?.material === rig.sky.material) ibl.push({ disc: u.showSunDisc.value, ceil: u.uSkyCeil.value, dome: u.uDome.value, overcast: (u.uOvercastColor.value as THREE.Color).clone() });
+      if ((scene as THREE.Scene).isScene && (scene.children[0] as THREE.Mesh | undefined)?.material === rig.sky.material) ibl.push({ disc: u.showSunDisc.value, ceil: u.uSkyCeil.value, dome: u.uDome.value, overview: u.uOverview.value, overcast: (u.uOvercastColor.value as THREE.Color).clone() });
     },
   } as unknown as THREE.WebGLRenderer;
   const scene = new THREE.Scene();
@@ -166,7 +167,7 @@ function near(actual: number, expected: number) {
   assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
 }
 
-test('fitted shadows cover the clipped slice and upstream canopy at matched or better texel pitch', () => {
+test('fitted shadows cover the clipped slice and upstream canopy at the requested resolution', () => {
   const { rig, uniforms } = makeRig();
   const camera = new THREE.PerspectiveCamera(42, 1.6, 0.4, 9000);
   const target = new THREE.Vector3(4000, 3, -1800);
@@ -183,16 +184,16 @@ test('fitted shadows cover the clipped slice and upstream canopy at matched or b
     key.updateMatrixWorld();
     key.shadow.updateMatrices(key);
   };
-  rig.setShadowSize(FITTED_SHADOW_SIZE);
+  rig.setShadowSize(2048);
   const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
   const k2 = t*t * (1 + camera.aspect**2), c = (50 + camera.near) * (1 + k2) / 2;
-  const oldPitch = 2 * Math.sqrt((50 - c)**2 + 50**2 * k2) / 3072;
+  const sphereWidth = 2 * Math.sqrt((50 - c)**2 + 50**2 * k2);
   for (const light of [[0, 0.15, 1], [0.6, 0.8, 0], [0, 1, 0]]) {
     dir.fromArray(light).normalize();
     fit();
     const span = Math.max(sc.right - sc.left, sc.top - sc.bottom);
-    assert.equal(key.shadow.mapSize.x, span > oldPitch * 2560 ? 3072 : 2560);
-    assert.ok(span / key.shadow.mapSize.x <= oldPitch);
+    assert.equal(key.shadow.mapSize.x, 2048);
+    assert.ok(span <= sphereWidth + 1, 'fit stays tight within the stable span padding');
     for (const z of [camera.near, 10, 30, 50]) for (const sx of [-1, 0, 1]) {
       const x = camera.position.x + sx * z * t * camera.aspect;
       for (const y of [Math.max(ground(x), camera.position.y - t*z), camera.position.y + t*z]) {
@@ -210,15 +211,15 @@ test('fitted shadows cover the clipped slice and upstream canopy at matched or b
   camera.rotation.y = 1e-5;
   fit();
   const after = project(target);
-  for (const d of [after.x - before.x, after.y - before.y]) near(d * 2560, Math.round(d * 2560));
-  rig.setShadowSize(1280);
+  for (const d of [after.x - before.x, after.y - before.y]) near(d * 2048, Math.round(d * 2048));
+  rig.setShadowSize(1024);
   fit();
   near(key.shadow.normalBias, 2 * bias);
   near(key.shadow.bias, 2 * depthBias);
-  rig.setShadowSize(FITTED_SHADOW_SIZE);
+  rig.setShadowSize(2560);
   camera.fov = 63; camera.aspect = 2; camera.updateProjectionMatrix();
   fit();
-  assert.equal(key.shadow.mapSize.x, 3072, 'a wide slice cannot match the old pitch at 2560');
+  assert.equal(key.shadow.mapSize.x, 2560, 'wide lenses never promote an explicitly requested debug size');
   rig.followShadow(target, 42);
   assert.deepEqual([sc.left, sc.top, sc.near, sc.far, key.shadow.mapSize.x], [-42, 42, 1, 420, 2560]);
   assert.deepEqual([key.shadow.normalBias, key.shadow.bias], [0.06, -0.00025]);
@@ -460,4 +461,296 @@ test('warm-up to frozen storm clock suppresses lightning flash while real-time a
   env.lightningAt = t + 0.05;
   rig.update({ ...frame, dt: 0.25, elapsed: t + 0.25 }, renderer, scene, true);
   assert.ok(env.flash > 0 && rig.flash.intensity > 0);
+});
+
+test('the matte is confined to the visible overview, including during an IBL refresh', () => {
+  const { rig, at, u, ibl, frame } = makeRig();
+  const mapCamera = new THREE.OrthographicCamera(-600, 600, 400, -400);
+  mapCamera.zoom = 0.1;
+  frame.camera = mapCamera;
+  rig.setOverviewWeight(2);
+  at(10, {}, false);
+  assert.equal(u.uOverview.value, 1);
+  assert.ok(rig.sky.scale.x >= Math.hypot(12000, 8000));
+  rig.setOverviewWeight(0.25);
+  at(10, {}, false);
+  assert.equal(u.uOverview.value, 0.15625);
+  assert.equal(rig.diagnostics.pmrem, 1);
+  rig.refreshEnv();
+  at(10, {}, false);
+  assert.equal(rig.diagnostics.pmremReason, 'manual');
+  at(12, {}, true);
+  assert.equal(rig.sky.scale.x, 9000);
+  assert.equal(u.uOverview.value, 0);
+  at(12, { cloud: 1 }, false);
+  assert.deepEqual(rig.diagnostics.pmremReasons, { first: 1, manual: 1, sunMove: 1, weather: 1 });
+  assert.ok(ibl.length && ibl.every(draw => draw.overview === 0));
+  rig.setOverviewWeight(NaN);
+  at(12, {}, false);
+  assert.equal(u.uOverview.value, 0);
+});
+
+test('rigid depth accepts at most half a texel including the upstream corners and depth', () => {
+  const sc = new THREE.OrthographicCamera(-10, 10, 10, -10, 1, 201);
+  const basis = new THREE.Matrix4();
+  const valid = (m: THREE.Matrix4) => compatibleShadowProjection(m, basis, sc, 1024);
+  assert.ok(valid(new THREE.Matrix4().makeTranslation(0.5 / 1024, 0, 0)));
+  assert.ok(!valid(new THREE.Matrix4().makeTranslation(0.4 / 1024, 0.4 / 1024, 0)));
+  assert.ok(!valid(new THREE.Matrix4().makeTranslation(0, 0, 0.051 / 1024)));
+  assert.ok(!valid(new THREE.Matrix4().makeRotationY(0.0001)));
+});
+
+test('a failed PMREM draw restores the visible sky and leaves the refresh pending', t => {
+  for (const perspective of [false, true]) {
+    const { rig, u, at, scene } = makeRig();
+    rig.setOverviewWeight(0.5);
+    at(10, {}, perspective);
+    const keys = ['showSunDisc', 'uSkyCeil', 'uDome', 'uOvercastColor', 'uOverview'];
+    const previous = keys.map(k => u[k].value);
+    const texture = scene.environment;
+    rig.refreshEnv();
+    const fail = t.mock.method(THREE.PMREMGenerator.prototype, 'fromScene', () => { throw new Error('PMREM failed'); });
+    try { assert.throws(() => at(10, {}, perspective), /PMREM failed/); } finally { fail.mock.restore(); }
+    keys.forEach((key, i) => assert.equal(u[key].value, previous[i], key));
+    assert.equal(scene.environment, texture);
+    assert.equal(rig.diagnostics.pmrem, 1);
+    assert.equal(rig.diagnostics.pmremReasons.manual, 0);
+    at(10, {}, perspective);
+    assert.equal(rig.diagnostics.pmrem, 2);
+    assert.equal(rig.diagnostics.pmremReasons.manual, 1);
+  }
+});
+
+type Fault = 'reject' | 'throw' | 'missing read' | 'missing draw' | 'missed clear' | 'attachment' | 'incomplete' | 'prior' | 'loss';
+
+function shadowFixture() {
+  const { rig, uniforms, renderer, scene, frame } = makeRig();
+  const key = rig.key, shadow = key.shadow;
+  rig.setShadowSize(128);
+  const map = new THREE.WebGLRenderTarget(128, 128, { depthTexture: new THREE.DepthTexture(128, 128, THREE.UnsignedIntType) });
+  map.depthTexture!.compareFunction = THREE.LessEqualCompare;
+  shadow.map = map;
+  const wood = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial(), 1);
+  wood.userData.shadowOnly = true;
+  wood.name = 'trunks-shadow-inner';
+  const chimp = new THREE.InstancedMesh(wood.geometry, wood.material, 1);
+  chimp.name = 'chimps-shadow';
+  chimp.customDepthMaterial = new THREE.MeshDepthMaterial();
+  const bones = new THREE.DataTexture();
+  wood.castShadow = chimp.castShadow = true;
+  scene.add(key, key.target, wood, chimp);
+  key.position.set(1, 4, 1);
+  scene.updateMatrixWorld();
+  const draws: string[] = [];
+  let target: THREE.RenderTarget | null = null;
+  const state = { fault: null as Fault | null, error: 0, lost: false, clears: 0, armed: false, disposed: 0 };
+  const priorRead = new THREE.WebGLRenderTarget();
+  let read: THREE.RenderTarget = priorRead;
+  const pass = {
+    enabled: true, autoUpdate: false, needsUpdate: false, type: THREE.PCFShadowMap,
+    render(_lights: THREE.Light[], _root: THREE.Scene, _camera: THREE.Camera) {
+      assert.equal(pass.needsUpdate, true);
+      if (!shadow.autoUpdate && !shadow.needsUpdate) return;
+      shadow.updateMatrices(key);
+      target = shadow.map;
+      if (target !== map) target!.addEventListener('dispose', disposed);
+      if (wood.castShadow || state.fault !== 'missed clear') renderer.clear();
+      if (wood.castShadow && chimp.castShadow) state.armed = pass.needsUpdate && shadow.needsUpdate;
+      draws.push(wood.castShadow ? (chimp.castShadow ? 'full' : 'rigid') : 'dynamic');
+      target = null;
+      pass.needsUpdate = shadow.needsUpdate = false;
+    },
+  };
+  function disposed() { state.disposed++; }
+  const gl = {
+    READ_FRAMEBUFFER: 1, READ_FRAMEBUFFER_BINDING: 2, DRAW_FRAMEBUFFER_BINDING: 3,
+    NO_ERROR: 0, FRAMEBUFFER_COMPLETE: 4,
+    getParameter(binding: number) { return binding === this.READ_FRAMEBUFFER_BINDING ? read : target; },
+    getFramebufferAttachmentParameter(binding: number) {
+      if (state.fault === 'attachment') return null;
+      return (binding === this.READ_FRAMEBUFFER ? read : target)?.depthTexture;
+    },
+    checkFramebufferStatus: () => state.fault === 'incomplete' ? 0 : 4,
+    isContextLost: () => state.lost,
+    getError() { const error = state.error; state.error = 0; return error; },
+    bindFramebuffer(_binding: number, value: THREE.RenderTarget) { read = value; },
+    blitFramebuffer() {
+      if (state.fault === 'throw') throw new Error('rejected copy');
+      if (state.fault === 'reject') state.error = 1282;
+      if (state.fault === 'loss') state.lost = true;
+      draws.push('restore');
+    },
+  };
+  const canvas = new EventTarget();
+  Object.assign(renderer, {
+    domElement: canvas, clear() { if (target === map) state.clears++; },
+    shadowMap: pass, getContext: () => gl, getRenderTarget: () => target,
+    setRenderTarget(t: THREE.RenderTarget | null) { target = t; },
+    properties: { get(rt: unknown) {
+      const missing = state.fault === 'missing read' && rt !== map || state.fault === 'missing draw' && rt === map;
+      return { __webglFramebuffer: missing ? undefined : rt, __webglTexture: rt, uniforms: { uBones: { value: bones } } };
+    } },
+  });
+  const original = pass.render, clear = renderer.clear;
+  const tracker = rig.trackShadows(renderer, scene);
+  const run = () => {
+    draws.length = 0;
+    pass.needsUpdate = shadow.needsUpdate = true;
+    const light = key.matrixWorld, aim = key.target.matrixWorld, up = shadow.camera.up;
+    pass.render([key], scene, frame.camera);
+    assert.equal(pass.needsUpdate, state.lost);
+    assert.equal(shadow.needsUpdate, state.lost);
+    assert.equal(read, priorRead);
+    assert.equal(key.matrixWorld, light);
+    assert.equal(key.target.matrixWorld, aim);
+    assert.equal(shadow.camera.up, up);
+    const d = rig.diagnostics;
+    assert.equal(d.requests, d.full + d.builds + d.hits + d.exact);
+    assert.equal(renderer.clear, clear);
+    assert.ok(wood.castShadow && chimp.castShadow && shadow.map === map);
+    return draws;
+  };
+  return { rig, uniforms, key, map, wood, chimp, bones, run, tracker, pass, original, state, canvas, renderer, scene, frame };
+}
+
+test('PCF restores rigid depth before live draws, skips identical inputs and invalidates on swaps, motion and repacks', () => {
+  const { rig, uniforms, key, map, wood, chimp, bones, run, tracker, pass, original } = shadowFixture();
+  assert.deepEqual(run(), ['full']);
+  assert.deepEqual(run(), ['full']);
+  tracker.enabled = true;
+  assert.deepEqual(run(), []);
+  bones.needsUpdate = true;
+  assert.deepEqual(run(), ['rigid', 'restore', 'dynamic']);
+  const hash = rig.diagnostics.projectionHash;
+  uniforms.uTime.value++;
+  assert.deepEqual(run(), ['restore', 'dynamic']);
+  assert.equal(rig.diagnostics.projectionHash, hash);
+  assert.equal(rig.diagnostics.dynamicOnly, true);
+  assert.deepEqual(run(), []);
+  chimp.position.x++;
+  chimp.updateMatrixWorld();
+  assert.deepEqual(run(), ['restore', 'dynamic']);
+  wood.instanceMatrix.needsUpdate = true;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.rigidDirty, true);
+  uniforms.uOrigin.value.x++;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'swap');
+  rig.keySource = 'moon';
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'keyFlip');
+  key.position.x++;
+  key.updateMatrixWorld();
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'camMove');
+  uniforms.uWind.value++;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.bypasses, 1);
+  tracker.dispose();
+  assert.equal(pass.render, original);
+  map.dispose();
+});
+
+for (const stage of ['build', 'hit']) {
+  for (const fault of ['reject', 'throw', 'missing read', 'missing draw', 'missed clear', 'attachment', 'incomplete', 'prior'] as const) {
+    test(`PCF ${stage} with ${fault} restores live state and redraws in the same submission`, t => {
+      const { rig, uniforms, key, map, run, tracker, state } = shadowFixture();
+      tracker.enabled = true;
+      key.shadow.autoUpdate = false;
+      run();
+      if (stage === 'hit') {
+        uniforms.uTime.value++;
+        assert.deepEqual(run(), ['rigid', 'restore', 'dynamic']);
+        // Exercise a cached basis that differs from the live one by less than half a texel.
+        key.position.x += 0.00001;
+        key.target.position.x += 0.00001;
+        key.updateMatrixWorld();
+        key.target.updateMatrixWorld();
+      }
+      const d = rig.diagnostics, before = { ...d }, clears = state.clears;
+      state.fault = fault;
+      if (fault === 'prior') {
+        state.error = 1280;
+        t.mock.method(console, 'warn', () => {});
+      }
+      uniforms.uTime.value++;
+      const draws = run();
+      assert.equal(draws.at(-1), 'full');
+      assert.equal(draws.filter(draw => draw === 'full').length, 1);
+      assert.equal(state.clears, clears + 1);
+      assert.equal(state.armed, true);
+      assert.equal(state.disposed, 1);
+      assert.equal(d.dynamicOnly, false);
+      assert.deepEqual([d.requests, d.full, d.failures, d.hits, d.builds, d.exact],
+        [before.requests + 1, before.full + 1, 1, before.hits, before.builds, 0]);
+      assert.equal(d.lastCopyGlError, fault === 'reject' ? 1282 : 0);
+      assert.equal(d.lastPreexistingGlError, fault === 'prior' ? 1280 : 0);
+      if (fault === 'prior') assert.ok(!draws.includes('restore'));
+      const recovered = key.shadow.matrix.clone();
+      state.fault = null;
+      assert.deepEqual(run(), ['full'], 'identical repeat cannot reuse the failed layer');
+      tracker.enabled = false;
+      assert.deepEqual(run(), ['full']);
+      assert.ok(key.shadow.matrix.equals(recovered), 'same projection as a forced reference draw');
+      tracker.dispose();
+      map.dispose();
+    });
+  }
+}
+
+test('idle context restoration drops both warmed targets without deleting stale handles', () => {
+  const { rig, uniforms, key, map, wood, chimp, run, tracker, pass, original, state, canvas, renderer, scene, frame } = shadowFixture();
+  const shadow = key.shadow, d = rig.diagnostics;
+  tracker.enabled = true;
+  shadow.autoUpdate = false;
+  assert.deepEqual(run(), ['full']);
+  uniforms.uTime.value++;
+  assert.deepEqual(run(), ['rigid', 'restore', 'dynamic']);
+  uniforms.uTime.value++;
+  assert.deepEqual(run(), ['restore', 'dynamic']);
+  map.addEventListener('dispose', () => state.disposed++);
+
+  state.lost = true;
+  canvas.dispatchEvent(new Event('webglcontextlost'));
+  // Three replaces the pass before our restore listener runs. No draw while lost.
+  const fresh = { ...pass, render(_lights: THREE.Light[], _root: THREE.Scene, _camera: THREE.Camera) {
+    assert.ok(fresh.needsUpdate && shadow.needsUpdate && wood.castShadow && chimp.castShadow);
+    assert.equal(shadow.map, null);
+    shadow.map = map.clone();
+    fresh.needsUpdate = shadow.needsUpdate = false;
+  } };
+  Object.assign(renderer, { shadowMap: fresh });
+  state.lost = false;
+  canvas.dispatchEvent(new Event('webglcontextrestored'));
+  assert.equal(pass.render, original);
+  assert.equal(state.disposed, 0);
+  assert.equal(shadow.map, null);
+  assert.ok(fresh.needsUpdate && shadow.needsUpdate);
+  fresh.render([key], scene, frame.camera);
+  assert.ok(shadow.map && shadow.map !== map);
+  assert.equal(d.reason, 'first');
+  assert.deepEqual([d.requests, d.full, d.builds, d.hits, d.exact, d.failures], [4, 2, 1, 1, 0, 0]);
+  assert.equal(state.disposed, 0);
+  tracker.dispose();
+});
+
+test('context loss defers the redraw and forces a fresh map on restoration', () => {
+  const { rig, uniforms, key, map, run, tracker, state, canvas, pass } = shadowFixture();
+  tracker.enabled = true;
+  run();
+  state.fault = 'loss';
+  uniforms.uTime.value++;
+  assert.ok(!run().includes('full'));
+  assert.equal(rig.diagnostics.failures, 1);
+  assert.equal(rig.diagnostics.requests, 1);
+  assert.equal(pass.needsUpdate, true);
+  state.fault = null;
+  state.lost = false;
+  canvas.dispatchEvent(new Event('webglcontextrestored'));
+  assert.equal(key.shadow.map, null);
+  key.shadow.map = map;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'first');
+  tracker.dispose();
+  map.dispose();
 });

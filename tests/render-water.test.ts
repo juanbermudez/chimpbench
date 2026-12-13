@@ -398,6 +398,162 @@ test('wet ground reflects filtered canopy through broken margins and stones reta
   const fs = patched(ground).fragmentShader;
   assert.ok(fs.includes('wetEdge') && fs.includes('gPuddle > 0.5') && fs.includes('textureLod(uGround,q/'));
   const stone = patched(patchMaterial(new THREE.MeshStandardMaterial(),uniforms,{ stone:true, moss:0.3 })).fragmentShader;
-  assert.ok(stone.includes('float crack') && stone.includes('float belt = stoneWet') && stone.includes('0.35,stoneWet'));
+  assert.ok(stone.includes('float crack') && stone.includes('float belt = stoneWet') && stone.includes('clamp(0.42+(stoneH-0.5)*0.14-(stoneTone-0.5)*0.08,0.36,0.5),stoneWet'));
+  assert.ok(!stone.includes('0.35,stoneWet'));
   owner.dispose();
+});
+
+import { FIELD_GROUND_HALF } from '../src/render/env/terrain';
+import { installAtmosphere } from '../src/render/env/shared';
+
+test('broken log ends shade as split heartwood, shed moss and splinter between 0.45 and 0.5', () => {
+  const t = new THREE.Texture();
+  const fs = patched(patchMaterial(new THREE.MeshStandardMaterial({ map: t, normalMap: t }), uniforms, { log: true, moss: 0.55, fade: 'wood' })).fragmentShader;
+  assert.ok(fs.includes('smoothstep(0.5, 0.85, abs(logN.x))'));
+  assert.ok(fs.includes('fract(hw)') && fs.includes('fwidth(hw)'));
+  assert.ok(fs.includes('envMoss *= 1.0 - 0.85 * logHeart') && fs.includes('(1.0-0.75*logHeart)'));
+  assert.equal(fs.match(/envTap\(map,/g)?.length, 2);
+  const g = brokenLogGeometry(48), p = g.attributes.position;
+  const rim = [] as number[];
+  for (let i = 0; i < p.count; i++) if (p.getX(i) > 0.45 && Math.hypot(p.getY(i), p.getZ(i)) > 0.8) rim.push(p.getX(i));
+  assert.ok(rim.every(x => x < 0.5) && rim.some(x => x < 0.474) && rim.some(x => x >= 0.474));
+  g.dispose();
+});
+
+test('ground reads one ground texel and one height texel for its colour, AO, puddle specular and caustics', () => {
+  const t = new THREE.Texture(), owner = new Owner();
+  const s = patched(createGroundMaterial(uniforms, owner, { albedo: t, normal: t, mean: new THREE.Vector4() }, t));
+  const main = s.fragmentShader.slice(s.fragmentShader.indexOf('void main()'));
+  assert.equal(main.match(/texture2D\( uGround/g)?.length, 1);
+  assert.equal(main.match(/texture2D\( uHeight/g)?.length, 1);
+  assert.ok(!main.includes('envSkyVisibility('));
+  assert.equal(main.match(/envSkyShared\(/g)?.length, 2);
+  assert.ok(main.includes('mix( 1.0, envSky, max( gPuddle, uWet ) )'));
+  assert.ok(s.vertexShader.includes('vGroundAO = aGroundAO') && main.includes('max(contactK, 0.3*gRootK)'));
+  assert.ok(main.includes('float feather =') && main.includes('- feather - encroach'));
+  owner.dispose();
+});
+
+test('contact occlusion is baked per ground vertex round trees and fades out at a field window edge', () => {
+  const tree = (id: number, x: number, z: number) => ({ id, species: 'Celtis', common: '', position: [x, 0, z], height: 24, canopy: 6, fruit: 0, maxFruit: 0 }) as World['trees'][number];
+  const edge = FIELD_GROUND_HALF - 1.5;
+  const t = createTerrain(field, uniforms, new Owner(), createOccluderTable(), createCuller(createGrid(160, 16, 0, 0)),
+    { origin: [0, 0], kit: kit(), field: { river: fieldRiver.river, crossings: fieldRiver.crossings, trails: fieldTrails, trees: [tree(1, 20, 20), tree(2, edge, 0)], seed: field.seed } });
+  const ground = t.group.getObjectByName('ground') as THREE.Mesh, floor = t.group.getObjectByName('far-ground') as THREE.Mesh;
+  const ao = ground.geometry.getAttribute('aGroundAO'), pos = ground.geometry.getAttribute('position');
+  assert.equal(ao.count, pos.count);
+  const at = (x: number, z: number) => { for (let i = 0; i < pos.count; i++) if (pos.getX(i) === x && pos.getZ(i) === z) return ao.getX(i); return NaN; };
+  assert.ok(at(21, 20) > 0.4 && at(21, 20) <= 0.65, `root contact ${at(21, 20)}`);
+  assert.equal(at(20, 40), 0);
+  assert.ok(at(FIELD_GROUND_HALF, 0) === 0 && at(Math.floor(edge), 0) < 0.15);
+  for (let i = 0; i < ao.count; i++) assert.ok(ao.getX(i) >= 0 && ao.getX(i) <= 0.65);
+  const zeros = floor.geometry.getAttribute('aGroundAO');
+  assert.equal(zeros.count, floor.geometry.getAttribute('position').count);
+  assert.ok((zeros.array as Float32Array).every(v => v === 0));
+});
+
+test('ground-level surfaces mist by height above the terrain in the vertex stage; crowns and samplers unchanged', () => {
+  installAtmosphere();
+  const fog = THREE.ShaderChunk.fog_fragment;
+  assert.ok(fog.includes('fogY = vFogMistY') && fog.includes('exp( - max( fogY - 0.2, 0.0 ) * 0.42 )'));
+  assert.ok(fog.indexOf('fogY = vFogMistY') < fog.indexOf('#ifdef MGOGO_CREATURE'));
+  assert.ok(THREE.ShaderChunk.fog_vertex.includes('vFogMistY = envMistY( vFogWorld )'));
+  const t = new THREE.Texture(), owner = new Owner();
+  const s = patched(createGroundMaterial(uniforms, owner, { albedo: t, normal: t, mean: new THREE.Vector4() }, t));
+  assert.ok('ENV_MIST_HEIGHT' in s.defines);
+  assert.equal(s.uniforms.uEnvMistHeight, uniforms.uHeight);
+  assert.equal(s.uniforms.uEnvMistOrigin, uniforms.uOrigin);
+  assert.ok(s.vertexShader.includes('smoothstep( 0.0, 12.0, margin )'));
+  assert.ok(!s.fragmentShader.includes('uEnvMistHeight'));
+  const crown = patched(patchMaterial(new THREE.MeshStandardMaterial(), uniforms, { foliage: true, wind: 'crown' }));
+  assert.ok(!('ENV_MIST_HEIGHT' in crown.defines));
+  const depth = patched(patchMaterial(new THREE.MeshDepthMaterial(), uniforms, { stone: true }));
+  assert.ok(!('ENV_MIST_HEIGHT' in depth.defines));
+  owner.dispose();
+});
+
+test('stream collars break up in the wake, daylight margins break up from above and a meandering current carries contrast', () => {
+  const owner = new Owner(), terrain = windowAt(createWorld(48), 0, 0);
+  const fs = patched(createWater(terrain, uniforms, owner).mesh.material as THREE.Material).fragmentShader;
+  assert.ok(fs.includes('collar *= mix( 1.0, smoothstep( 0.48, 0.74, collarN ), downK )'));
+  assert.ok(fs.includes('lap * ( 0.2 + 0.25 * uPersp ) * lapK') && fs.includes('mix( mix( 1.0, 0.35 + 0.65 * wBreak, dayMix ), 1.0, uPersp )'));
+  assert.ok(fs.includes('max( uKeyDir.y, 0.2 ) * mix( 1.0, 0.3 + 0.4 * wBreak, dayMix )'));
+  assert.ok(fs.includes('abs( across - shift )') && fs.includes('step( 0.5, length( vFlow ) )'));
+  assert.ok(fs.indexOf('path *= 1.0 + 4.0 * cutBank') < fs.indexOf('float Tr = exp( - 2.4 * path )'));
+  assert.ok(fs.includes('( 1.0 - uPersp ) * dayMix * step( 0.5, length( vFlow ) )'));
+  owner.dispose();
+});
+
+test('the overview fades to a matte survey border only when given the map size and while the overview shows', () => {
+  const owner = new Owner(), u = createSharedUniforms(new THREE.Texture(), new THREE.Texture());
+  assert.equal(u.uOverviewWeight.value, 0);
+  const bordered = patched(createOverviewCanopy(owner, u, { value: new THREE.Vector3() }, { value: 1 }, false, 4096));
+  const plain = patched(createOverviewCanopy(owner, u, { value: new THREE.Vector3() }, { value: 1 }, false));
+  assert.equal(bordered.uniforms.uMapHalf.value, 4096);
+  assert.equal(plain.uniforms.uMapHalf.value, 0);
+  assert.ok(bordered.fragmentShader.includes('diffuseColor.rgb = mix( diffuseColor.rgb, uMatte, ovMatte )'));
+  assert.ok(bordered.fragmentShader.includes('uMapHalf > 0.0 ? ( 1.0 - smoothstep( 0.0, 140.0, ovRim ) ) * uOverviewW : 0.0'));
+  owner.dispose();
+});
+
+// Evaluates the shader's own scalar GLSL statements in JS (smoothstep/mix/step/clamp/max/length on floats).
+const GLSL = {
+  smoothstep: (a: number, b: number, x: number) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); },
+  mix: (a: number, b: number, t: number) => a + (b - a) * t,
+  step: (e: number, x: number) => x < e ? 0 : 1,
+  clamp: (x: number, a: number, b: number) => Math.min(b, Math.max(a, x)),
+  max: Math.max, length: Math.abs,
+};
+function glslScalar(source: string, name: string, env: Record<string, number>) {
+  const m = source.match(new RegExp(`(?:float )?${name} = ([^;]+);`));
+  assert.ok(m, `no statement for ${name}`);
+  const scope = { ...GLSL, ...env };
+  return Function(...Object.keys(scope), `return ${m[1]};`)(...Object.values(scope)) as number;
+}
+
+test('a high moon is not day: equal key heights keep the night bed symmetric and its lap whole', () => {
+  const owner = new Owner(), terrain = windowAt(createWorld(48), 0, 0);
+  const fs = patched(createWater(terrain, uniforms, owner).mesh.material as THREE.Material).fragmentShader;
+  assert.equal(uniforms.uSunY.value, 0.5);
+  assert.ok(fs.includes('uniform float uSunY;') && fs.includes('float dayMix = smoothstep( 0.05, 0.3, uSunY );'));
+  assert.ok(!fs.includes('smoothstep( 0.05, 0.3, uKeyDir.y )'));
+  assert.ok(fs.includes('( 1.0 - uPersp ) * dayK * dayMix * ( 1.0 - foam )'));
+  const view = (sunY: number) => {
+    const env = { uKeyDir: 0.715, uSunY: sunY, uPersp: 0, vFlow: 1, across: 0.8, shift: 0.3, wBreak: 0 };
+    const dayMix = glslScalar(fs, 'dayMix', env);
+    return { dayMix, cutBank: glslScalar(fs, 'cutBank', { ...env, dayMix }), lapK: glslScalar(fs, 'lapK', { ...env, dayMix }) };
+  };
+  const sun = view(0.715), moon = view(-0.715);
+  assert.deepEqual(moon, { dayMix: 0, cutBank: 0, lapK: 1 });
+  assert.equal(sun.dayMix, 1);
+  assert.ok(sun.cutBank > 0.9 && Math.abs(sun.lapK - 0.35) < 1e-9);
+  owner.dispose();
+});
+
+test('wet stone glosses once: rain and the waterline belt share one blend to the mineral floor', () => {
+  const fs = patched(patchMaterial(new THREE.MeshStandardMaterial(), uniforms, { stone: true, moss: 0.22, wet: 1 })).fragmentShader;
+  const tail = fs.slice(fs.indexOf('#include <roughnessmap_fragment>'));
+  assert.ok(!tail.includes('roughnessFactor * 0.42'));
+  for (const stoneH of [0.2, 0.5, 0.8]) for (const stoneTone of [0.2, 0.8]) {
+    const rough = (stoneWet: number, uWet: number) => {
+      const stoneWetK = glslScalar(tail, 'stoneWetK', { stoneWet, uWet });
+      return glslScalar(tail, 'roughnessFactor', { roughnessFactor: 0.82, stoneH, stoneTone, stoneWetK });
+    };
+    const floor = GLSL.clamp(0.42 + (stoneH - 0.5) * 0.14 - (stoneTone - 0.5) * 0.08, 0.36, 0.5);
+    assert.equal(rough(0, 0), 0.82);
+    for (const [s, w] of [[1, 0], [0, 1], [1, 1]]) {
+      const r = rough(s, w);
+      assert.ok(Math.abs(r - floor) < 1e-9 && r >= 0.36 && r <= 0.5, `(${s},${w}) → ${r}`);
+    }
+  }
+  const log = patched(patchMaterial(new THREE.MeshStandardMaterial(), uniforms, { log: true, wet: 1 })).fragmentShader;
+  assert.ok(log.includes('roughnessFactor * 0.42'));
+});
+
+test('log end grain derivatives run in uniform control flow and inward core facets stay warm', () => {
+  const t = new THREE.Texture();
+  const fs = patched(patchMaterial(new THREE.MeshStandardMaterial({ map: t, normalMap: t }), uniforms, { log: true, moss: 0.55 })).fragmentShader;
+  assert.ok(!fs.includes('if (logHeart > 0.0)'));
+  assert.ok(fs.includes('float logHeart = max(smoothstep(0.5, 0.85, abs(logN.x)), logInward)'));
+  assert.ok(fs.includes('-dot(logN.yz, vLogP.yz / max(hr, 1e-4))'));
 });

@@ -1,10 +1,11 @@
+/// <reference types="node" />
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { createPost } from '../src/render/env/post';
-import { createEnvState, createSharedUniforms, type EnvFrame } from '../src/render/env/shared';
+import { patchMaterial, createEnvState, createSharedUniforms, type EnvFrame } from '../src/render/env/shared';
 import type { KeepCandidate } from '../src/render/env/occluders';
-import { CAP_OFF_MS, CAP_ON_MS, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, easuConstants, observeInterval, outputSizes, recordFrameInterval, shouldRender } from '../src/render/env/output';
+import { closeViewRatio, farStrategyView, CAP_OFF_MS, CAP_ON_MS, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, easuConstants, observeInterval, outputSizes, recordFrameInterval, shouldRender } from '../src/render/env/output';
 
 test('output sizes: native backing with FSR only when the internal image is smaller than the display', () => {
   const a = outputSizes(1440, 900, 2, INTERNAL_RATIO.high);
@@ -162,7 +163,7 @@ function fixture(status = [true]) {
     assert.ok(found instanceof THREE.ShaderMaterial, key);
     return found;
   };
-  return { post, camera, frame, light, draws, draw, material, render, renderer, initialized, compiled, backing, probes: () => probes };
+  return { scene, post, camera, frame, light, draws, draw, material, render, renderer, initialized, compiled, backing, probes: () => probes };
 }
 
 function near(actual: number, expected: number, tolerance = 1e-12) {
@@ -961,5 +962,70 @@ test('setBloomSuppressed toggles bloom execution and uBloomOn without breaking q
   render();
   assert.equal(post.debug.bloom.enabled, true);
   assert.equal(draw('uBloomOn').values.uBloomOn, 1);
+  post.dispose();
+});
+
+test('single-pass warms a one-pixel EASU destination and tracks native size through mode changes', async () => {
+  const { post, render, backing, material, draw, initialized, compiled } = fixture();
+  post.setUpscale(true, 2880, 1800);
+  await post.prewarm();
+  const target = [...compiled.get(material('uFlat'))!][0]!;
+  assert.ok(initialized.has(target));
+  assert.deepEqual([target.width, target.height], [1, 1]);
+  backing.set(2600, 1680);
+  post.setUpscale(true, 2600, 1680);
+  assert.deepEqual([target.width, target.height], [1, 1]);
+  post.setSinglePass(false);
+  render();
+  assert.equal(draw('uFlat').target, target);
+  assert.deepEqual([target.width, target.height], [2600, 1680]);
+  assert.deepEqual(draw('uFlat').values.uCon0, easuConstants(1728, 1080, 2600, 1680));
+  post.setSinglePass(true);
+  assert.deepEqual([target.width, target.height], [1, 1]);
+  post.dispose();
+});
+
+test('strategy zoom and opt-in close detail preserve the return band and quality recovery', () => {
+  let far = false;
+  assert.deepEqual([59, 60, 58, 55, 54.9, 58].map(h => far = farStrategyView(far, false, h)),
+    [false, true, true, true, false, false]);
+  assert.equal(farStrategyView(true, true, 90), false);
+  for (const height of [undefined, NaN, Infinity]) assert.equal(farStrategyView(true, false, height), false);
+  assert.equal(closeViewRatio(1, true), 1);
+  assert.equal(closeViewRatio(1, false, true), 1);
+  assert.equal(closeViewRatio(HIGH_STEP_RATIO, true, true), HIGH_STEP_RATIO);
+  assert.equal(closeViewRatio(1, true, true), 1.05);
+});
+
+test('2× requires matching colour and depth support and changes the shared crown coverage steps', () => {
+  const { post, scene, renderer } = fixture();
+  const u = createSharedUniforms(new THREE.Texture(), new THREE.Texture());
+  const m = patchMaterial(new THREE.MeshStandardMaterial({ alphaToCoverage: true }), u, { wind: 'crown' });
+  const mesh = new THREE.Mesh(new THREE.BufferGeometry(), m);
+  mesh.name = 'crowns-0';
+  scene.add(mesh);
+  let depth = [4];
+  Object.assign(renderer.getContext(), { RGBA16F: 1, DEPTH_COMPONENT32F: 2,
+    getInternalformatParameter: (_: number, f: number) => f === 1 ? [4, 2] : depth });
+  post.setMsaaSamples(2);
+  assert.deepEqual([post.activeSampleCount, post.envCoverage], [4, 1]);
+  depth = [4, 2];
+  post.setMsaaSamples(2);
+  assert.deepEqual([post.activeSampleCount, post.envCoverage], [2, 2]);
+  const shader = { ...THREE.ShaderLib.standard, uniforms: {} as Record<string, THREE.IUniform>, defines: {} };
+  Reflect.apply(m.onBeforeCompile, m, [shader, renderer]);
+  assert.equal(shader.uniforms.uEnvCoverage, u.uEnvCoverage);
+  assert.match(shader.fragmentShader, /uEnvCoverage == 2.0 \? 2.0 : 4.0/);
+  const key = m.customProgramCacheKey();
+  post.setSmoothMode(true);
+  assert.deepEqual([post.activeSampleCount, post.envCoverage], [0, 0]);
+  post.setSmoothMode(false);
+  assert.equal(post.activeSampleCount, 2);
+  post.setQuality('low');
+  assert.equal(post.envCoverage, 0);
+  post.setQuality('high');
+  post.setMsaaSamples(4);
+  assert.equal(post.envCoverage, 1);
+  assert.equal(m.customProgramCacheKey(), key);
   post.dispose();
 });

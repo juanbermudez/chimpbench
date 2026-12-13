@@ -113,7 +113,7 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', /* glsl */`
         ${RAIN_GLSL}
-        uniform sampler2D uWaterSlopes; uniform float uEnvBoost; uniform float uPersp;
+        uniform sampler2D uWaterSlopes; uniform float uEnvBoost; uniform float uPersp; uniform float uSunY;
         uniform vec3 uStones[ ${MAX_STONES} ]; uniform int uStoneCount; uniform vec4 uRipples[ ${MAX_RIPPLES} ];
         flat in vec4 vFrame, vPrev, vSpan;
         flat in vec2 vEndRiver; varying vec2 vRiverUv; varying float vLevel;
@@ -190,6 +190,14 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         vec3 Vw = isOrthographic ? vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z)
                                  : normalize( cameraPosition - vEnvWorld );
         float path = wDepth / max( 0.25, Vw.y );
+        // Strategy view in daylight: the current meanders off-centre and the bank it hugs is a cut bank (deep water
+        // close in), the other a shallow point bar, so the two pale shallows stop running parallel like road edges.
+        // Perspective views and night keep the symmetric bed and its legible shallow edges. Day is the sun's height, not
+        // the key's: a high moon is the night key and must not switch this on.
+        float dayMix = smoothstep( 0.05, 0.3, uSunY );
+        float shift = 0.32 * sin( lp.y * 0.043 + 1.7 ) + 0.12 * sin( lp.y * 0.11 );
+        float cutBank = ( 1.0 - uPersp ) * dayMix * step( 0.5, length( vFlow ) ) * smoothstep( 0.0, 0.5, across * shift * 2.5 );
+        path *= 1.0 + 4.0 * cutBank;
         float Tr = exp( - 2.4 * path );
         vec3 wCol = mix( mix( vec3( 0.075, 0.052, 0.022 ), vec3( 0.095, 0.07, 0.035 ), riffle ), vec3( 0.007, 0.009, 0.005 ), smoothstep( 0.2, 0.95, 1.0 - Tr ) );
         // Only a ford has stepping stones. Reuse its nearest stone from
@@ -215,9 +223,19 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         // Foam: a thin animated lap at the waterline, collars round the ford stones, streaks on riffles.
         float edge = ( 1.0 - smoothstep( 0.0, 0.04, wDepth ) ) * step( 0.004, wDepth );
         float lap = edge * ( 0.55 + 0.45 * sin( uTime * 1.7 + dot( vEnvWorld.xz, vec2( 1.3, 0.7 ) ) * 2.0 ) );
-        float collar = ( 1.0 - smoothstep( 0.0, 0.16 + 0.1 * waterH( lp * 0.8 - fr * uTime * 0.6 ), sd ) ) * smoothstep( 0.05, 0.15, wDepth );
+        // One drifting breakup field for the strategy view's margins (lap and bank accent below).
+        float wBreak = smoothstep( 0.4, 0.7, waterH( lp * vec2( 0.6, 0.15 ) - fr * uTime * vec2( 0.5, 0.12 ) ) );
+        // Collars: a full pressure wave on a stone's upstream face; in its wake and in the gaps between stones the
+        // same noise that sets the width tears the ring into flecks, so neighbouring collars no longer fuse into a band.
+        float collarN = waterH( lp * 0.8 - fr * uTime * 0.6 );
+        float downK = max( smoothstep( -0.1, 0.7, dot( away, flow ) ), 0.8 * ( 1.0 - abs( dot( away, flow ) ) ) );
+        float collar = ( 1.0 - smoothstep( 0.0, 0.16 + 0.1 * collarN, sd ) ) * smoothstep( 0.05, 0.15, wDepth );
+        collar *= mix( 1.0, smoothstep( 0.48, 0.74, collarN ), downK );
         float streak = smoothstep( 0.72, 0.9, waterH( vec2( lp.x * 0.45, lp.y * 0.07 ) - fr * uTime * vec2( 0.45, 0.07 ) ) ) * ( riffle * 0.8 + nearStone );
-        float foam = clamp( lap * ( 0.2 + 0.25 * uPersp ) + collar * 0.75 + streak * 0.4 * smoothstep( 0.1, 0.3, wDepth ), 0.0, 0.8 );
+        // From above in daylight the lap breaks up (the two banks stop reading as painted road edges); at night and in
+        // perspective it stays whole so the shallow edge remains legible.
+        float lapK = mix( mix( 1.0, 0.35 + 0.65 * wBreak, dayMix ), 1.0, uPersp );
+        float foam = clamp( lap * ( 0.2 + 0.25 * uPersp ) * lapK + collar * 0.75 + streak * 0.4 * smoothstep( 0.1, 0.3, wDepth ), 0.0, 0.8 );
         diffuseColor.rgb = mix( wCol, vec3( 0.52, 0.53, 0.48 ), foam );
         diffuseColor.a = max( ( 1.0 - Tr ) * 0.94 + 0.05, foam * 0.9 ) * smoothstep( 0.0, 0.03, wDepth );
         // (Stage W14: a pool's round edge, soft over its last 35 cm; vRiver.y is its radius. The stream's flow is a unit
@@ -266,9 +284,13 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
           // From above (C9): a faint pale line along the banks and a moving, broken sky sheen whatever the sun
           // direction, so the stream reads as water rather than a road.
           float dayK = max( uKeyDir.y, 0.0 ) * dot( uKeyColor, vec3( 0.3, 0.59, 0.11 ) );
-          totalEmissiveRadiance += vec3( 0.03, 0.035, 0.03 ) * edge * ( 1.0 - uPersp ) * max( uKeyDir.y, 0.2 );
+          totalEmissiveRadiance += vec3( 0.03, 0.035, 0.03 ) * edge * ( 1.0 - uPersp ) * max( uKeyDir.y, 0.2 ) * mix( 1.0, 0.3 + 0.4 * wBreak, dayMix );
           float broken = smoothstep( 0.52, 0.78, waterH( lp * vec2( 0.22, 0.09 ) - fr * uTime * vec2( 0.22, 0.09 ) ) ) * smoothstep( 0.2, 0.6, wDepth );
           totalEmissiveRadiance += vec3( 0.022, 0.028, 0.03 ) * broken * ( 1.0 - uPersp ) * dayK * ( 1.0 - foam );
+          // The contrast moves inside: a blue-green current along the same off-centre thalweg (shift, above), lit
+          // through the same broken sheen. Stream only, daylight only, strategy view only.
+          float current = ( 1.0 - smoothstep( 0.0, 0.6, abs( across - shift ) ) ) * smoothstep( 0.15, 0.5, wDepth ) * step( 0.5, length( vFlow ) );
+          totalEmissiveRadiance += vec3( 0.03, 0.075, 0.08 ) * current * ( 0.45 + 0.9 * broken ) * ( 1.0 - uPersp ) * dayK * dayMix * ( 1.0 - foam );
           // Faint skyglow on the water at night and twilight (uFill is the night/blue-hour floor).
           float fres = 0.04 + 0.96 * pow( 1.0 - max( dot( Vw, wN ), 0.0 ), 5.0 );
           totalEmissiveRadiance += uFill * ( 0.22 + fres * 1.2 ) * ( 0.7 + 0.3 * waterH( lp * 0.4 - uTime * 0.02 ) ) * ( 1.0 - foam );
