@@ -98,9 +98,12 @@ export function shouldRender(s: PaceState, now: number, capOn: boolean, smooth =
   return false;
 }
 
+export const ORTHO_FAR_ENTER = 60, ORTHO_FAR_EXIT = 55;
+
 /** Remember the zoom band separately from daylight and lightning overrides. */
-export function farStrategyView(wasFar: boolean, perspective: boolean, height: number): boolean {
-  return !perspective && (wasFar ? height > 55 : height >= 60);
+export function farStrategyView(wasFar: boolean, perspective: boolean, height?: number) {
+  return !perspective && height !== undefined && Number.isFinite(height)
+    && height >= (wasFar ? ORTHO_FAR_EXIT : ORTHO_FAR_ENTER);
 }
 
 /** Opt in only with measured headroom. Never override Smooth or the High recovery step. */

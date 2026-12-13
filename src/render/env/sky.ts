@@ -87,6 +87,7 @@ type EnvReason = 'first' | 'manual' | 'sunMove' | 'weather';
 function diagnostics() {
   return {
     requests: 0, full: 0, exact: 0, hits: 0, misses: 0, builds: 0, bypasses: 0,
+    failures: 0, preexistingGlErrors: 0, lastPreexistingGlError: 0, lastCopyGlError: 0,
     projectionHash: 0, casterDirty: true, rigidDirty: true, dynamicOnly: false,
     reason: 'first' as ShadowReason,
     reasons: { cut: 0, swap: 0, keyFlip: 0, sunMove: 0, camMove: 0, cadence: 0, first: 0, manual: 0 },
@@ -136,12 +137,14 @@ function stampCaster(stamp: Stamp, mesh: THREE.Mesh) {
 /** Install once before warm-up. Observe Three's actual shadow submissions after matrixWorld
  * updates. Other scenes, lights and post draws pass through without touching renderer state. */
 function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: SkyRig, u: SharedUniforms) {
-  const pass = renderer.shadowMap, render = pass.render, key = rig.key, shadow = key.shadow;
+  const key = rig.key, shadow = key.shadow;
+  let pass = renderer.shadowMap, render = pass.render;
   const stats = rig.diagnostics;
   const gl = renderer.getContext() as WebGL2RenderingContext;
   const control = {
     enabled: false, reason: 'cadence' as ShadowReason,
     dispose() {
+      renderer.domElement?.removeEventListener('webglcontextrestored', reconnect);
       if (pass.render === wrapped) pass.render = render;
       release();
     },
@@ -168,6 +171,60 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
     layer = null;
     valid = false;
   }
+  function reconnect() {
+    // Three recreates WebGLShadowMap on context restoration. Its old GPU handles are gone.
+    release();
+    working = null;
+    if (pass.render === wrapped) pass.render = render;
+    pass = renderer.shadowMap;
+    render = pass.render;
+    pass.render = wrapped;
+    shadow.map?.dispose();
+    shadow.map = null;
+    pass.needsUpdate = shadow.needsUpdate = true;
+  }
+
+  function restoreDepth(src: THREE.RenderTarget, dst: THREE.RenderTarget): boolean {
+    const framebuffer = (rt: THREE.RenderTarget) =>
+      (renderer.properties.get(rt) as { __webglFramebuffer?: WebGLFramebuffer }).__webglFramebuffer;
+    const read = framebuffer(src), write = framebuffer(dst);
+    if (!read || !write || read === write || gl.isContextLost()) return false;
+
+    // getError consumes the flag. Surface any existing error separately and leave the
+    // rest of the queue alone. It cannot certify this copy, even if both FBOs are complete.
+    const prior = gl.getError();
+    if (prior !== gl.NO_ERROR) {
+      stats.lastPreexistingGlError = prior;
+      stats.preexistingGlErrors++;
+      console.warn('Shadow cache skipped depth copy due to pre-existing WebGL error', prior);
+      return false;
+    }
+    function attached(rt: THREE.RenderTarget, binding: number) {
+      const depth = rt.depthTexture;
+      if (!depth || depth.format !== THREE.DepthFormat || depth.type !== THREE.UnsignedIntType ||
+          rt.samples || rt.width !== size || rt.height !== size || depth.image.width !== size || depth.image.height !== size) return false;
+      const texture = (renderer.properties.get(depth) as { __webglTexture?: WebGLTexture }).__webglTexture;
+      return !!texture && gl.checkFramebufferStatus(binding) === gl.FRAMEBUFFER_COMPLETE &&
+        gl.getFramebufferAttachmentParameter(binding, gl.DEPTH_ATTACHMENT, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) === texture;
+    }
+    const previousRead = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    let copied = false;
+    try {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+      if (gl.getParameter(gl.READ_FRAMEBUFFER_BINDING) === read &&
+          gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) === write &&
+          attached(src, gl.READ_FRAMEBUFFER) && attached(dst, gl.DRAW_FRAMEBUFFER)) {
+        gl.blitFramebuffer(0, 0, size, size, 0, 0, size, size, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+        copied = true;
+      }
+    } finally {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, previousRead);
+    }
+    const error = gl.getError();
+    if (error !== gl.NO_ERROR) stats.lastCopyGlError = error;
+    return copied && error === gl.NO_ERROR && !gl.isContextLost();
+  }
+
   function wrapped(lights: THREE.Light[], root: THREE.Scene, camera: THREE.Camera) {
     if (root !== scene || !pass.enabled || !(pass.autoUpdate || pass.needsUpdate) || lights.length !== 1 ||
         lights[0] !== key || pass.type !== THREE.PCFShadowMap || !(shadow.autoUpdate || shadow.needsUpdate)) {
@@ -188,8 +245,11 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
       compatibleShadowProjection(shadow.matrix, valid ? cached : previous, sc, size);
     stats.reason = first ? 'first' : swap ? 'swap' : flip ? 'keyFlip' : reason !== 'cadence' ? reason :
       !compatible ? (dir.equals(u.uKeyDir.value) ? 'camMove' : 'sunMove') : 'cadence';
-    stats.requests++;
-    stats.reasons[stats.reason]++;
+    function count(result: 'full' | 'builds' | 'hits' | 'exact') {
+      stats.requests++;
+      stats.reasons[stats.reason]++;
+      stats[result]++;
+    }
     stats.dynamicOnly = false;
     wood.length = moving.length = rigid.length = dynamic.length = 0;
     let exactSafe = true;
@@ -226,10 +286,24 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
     dir.copy(u.uKeyDir.value);
     size = shadow.mapSize.x;
     source = rig.keySource;
+    function recover() {
+      release();
+      working = null;
+      misses = 0;
+      cooldown = 24;
+      stats.failures++;
+      stats.dynamicOnly = false;
+      pass.needsUpdate = shadow.needsUpdate = true;
+      // No GL work is possible while lost. reconnect forces a fresh first submission.
+      if (gl.isContextLost()) return;
+      full();
+      working = null; // Do not allow an exact skip immediately after recovery.
+    }
+    if (control.enabled && gl.isContextLost()) return recover();
     if (control.enabled && !forced && unchanged && !stats.casterDirty) {
       shadow.matrix.copy(lastFinal);
       pass.needsUpdate = shadow.needsUpdate = false;
-      stats.exact++;
+      count('exact');
       return;
     }
 
@@ -238,7 +312,7 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
       draw();
       working = shadow.map;
       recordProjection();
-      stats.full++;
+      count('full');
     }
     const depth = map?.depthTexture;
     if (!control.enabled || !(camera instanceof THREE.PerspectiveCamera) || !wood.length || !exactSafe ||
@@ -254,53 +328,38 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
       if (++misses >= 4) { cooldown = 24; misses = 0; release(); }
       return full();
     }
-    const framebuffer = (rt: THREE.RenderTarget) =>
-      (renderer.properties.get(rt) as { __webglFramebuffer?: WebGLFramebuffer }).__webglFramebuffer;
-    const dst = framebuffer(map);
-    if (!dst) return full();
-    if (!valid) {
+    const building = !valid;
+    if (building) {
       stats.misses++;
       if (layer?.width !== size) {
         release();
-        // Same depth format as Three's PCF target. Colour is unused.
         layer = new THREE.WebGLRenderTarget(size, size, { format: THREE.RedFormat,
           depthTexture: new THREE.DepthTexture(size, size, THREE.UnsignedIntType) });
         layer.depthTexture!.compareFunction = THREE.LessEqualCompare;
-        const before = renderer.getRenderTarget();
-        renderer.setRenderTarget(layer);
-        const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-        renderer.setRenderTarget(before);
-        if (!complete) { release(); cooldown = 24; return full(); }
       }
-      // Three still owns depth materials, culling and draw order in both passes.
+      // Three owns allocation, culling and draw order in both passes.
       shadow.map = layer;
       for (const o of moving) o.castShadow = false;
       try { draw(); } finally {
         shadow.map = map;
         for (const o of moving) o.castShadow = true;
       }
+      if (gl.isContextLost()) return recover();
       cached.copy(shadow.matrix);
       light.copy(key.matrixWorld); target.copy(key.target.matrixWorld); up.copy(sc.up);
-      stats.builds++;
-      valid = true;
-    } else {
-      stats.hits++;
-      misses = 0;
-      stats.dynamicOnly = true;
     }
-    const src = layer && framebuffer(layer);
-    if (!src) { release(); pass.needsUpdate = true; return full(); }
-    // Pin both passes to the cached basis. Replace only the PCF clear while its FBO is bound.
-    // Restore the read binding immediately so Three's state cache stays coherent.
+    // Pin both passes to the cached basis. Let Three finish unwinding the dynamic
+    // pass even on a rejected copy, then redraw before any receiver can sample it.
     const clear = renderer.clear;
     const liveLight = key.matrixWorld, liveTarget = key.target.matrixWorld, liveUp = sc.up;
     let restored = false;
     renderer.clear = function(...args) {
       if (renderer.getRenderTarget() !== map) return clear.apply(renderer, args);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, src);
-      try { gl.blitFramebuffer(0, 0, size, size, 0, 0, size, size, gl.DEPTH_BUFFER_BIT, gl.NEAREST); }
-      finally { gl.bindFramebuffer(gl.READ_FRAMEBUFFER, dst); }
-      restored = true;
+      try {
+        restored = !!layer && restoreDepth(layer, map);
+      } catch {
+        restored = false;
+      }
     };
     key.matrixWorld = light; key.target.matrixWorld = target; sc.up = up;
     for (const o of wood) o.castShadow = false;
@@ -308,11 +367,17 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
     try { draw(); } finally {
       for (const o of wood) o.castShadow = true;
       key.matrixWorld = liveLight; key.target.matrixWorld = liveTarget; sc.up = liveUp;
+      shadow.map = map;
       renderer.clear = clear;
     }
-    if (!restored) { release(); pass.needsUpdate = true; return full(); }
+    if (!restored || gl.isContextLost()) return recover();
+    valid = true;
+    stats.dynamicOnly = !building;
+    if (!building) misses = 0;
+    count(building ? 'builds' : 'hits');
     recordProjection();
   }
+  renderer.domElement?.addEventListener('webglcontextrestored', reconnect);
   pass.render = wrapped;
   return control;
 }
@@ -765,16 +830,22 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
         // this render, so reflections (water, wet leaves) keep the sky's full range as before.
         // The horizon band, the floor and the new overcast dome are also left out of it (uDome 0): they correct what
         // the viewer sees of the sky, and the light on the forest, the water and wet leaves stays what it was.
-        skyU.showSunDisc.value = 0; skyU.uSkyCeil.value = 1e6; skyU.uDome.value = 0; skyU.uOvercastColor.value = overcastIbl;
-        skyU.uOverview.value = 0;
-        const next = pmrem.fromScene(envScene, 0, 0.1, 1000);
-        skyU.uOverview.value = perspective ? 0 : overview;
+        let next: THREE.WebGLRenderTarget;
+        const disc = skyU.showSunDisc.value, ceiling = skyU.uSkyCeil.value;
+        const visibleOverview = skyU.uOverview.value, visibleOvercast = skyU.uOvercastColor.value;
+        try {
+          skyU.showSunDisc.value = 0; skyU.uSkyCeil.value = 1e6; skyU.uDome.value = 0;
+          skyU.uOvercastColor.value = overcastIbl; skyU.uOverview.value = 0;
+          next = pmrem.fromScene(envScene, 0, 0.1, 1000);
+        } finally {
+          skyU.showSunDisc.value = disc; skyU.uSkyCeil.value = ceiling; skyU.uDome.value = dome;
+          skyU.uOvercastColor.value = visibleOvercast; skyU.uOverview.value = visibleOverview;
+        }
         stats.pmremReason = !envTarget ? 'first' : manualEnv ? 'manual' :
           Math.abs(cloud - lastEnv.z) * 2 + Math.abs(overcast - lastEnv.w) > moved / 2 ? 'weather' : 'sunMove';
         stats.pmremReasons[stats.pmremReason]++;
         stats.pmrem++;
         manualEnv = false;
-        skyU.showSunDisc.value = 1; skyU.uSkyCeil.value = SKY_CEILING; skyU.uDome.value = dome; skyU.uOvercastColor.value = dome ? overcastDome : overcastIbl;
         envTarget?.dispose();
         envTarget = next;
         scene.environment = envTarget.texture;

@@ -500,7 +500,30 @@ test('rigid depth accepts at most half a texel including the upstream corners an
   assert.ok(!valid(new THREE.Matrix4().makeRotationY(0.0001)));
 });
 
-test('PCF restores rigid depth before live draws, skips identical inputs and invalidates on swaps, motion and repacks', () => {
+test('a failed PMREM draw restores the visible sky and leaves the refresh pending', t => {
+  for (const perspective of [false, true]) {
+    const { rig, u, at, scene } = makeRig();
+    rig.setOverviewWeight(0.5);
+    at(10, {}, perspective);
+    const keys = ['showSunDisc', 'uSkyCeil', 'uDome', 'uOvercastColor', 'uOverview'];
+    const previous = keys.map(k => u[k].value);
+    const texture = scene.environment;
+    rig.refreshEnv();
+    const fail = t.mock.method(THREE.PMREMGenerator.prototype, 'fromScene', () => { throw new Error('PMREM failed'); });
+    try { assert.throws(() => at(10, {}, perspective), /PMREM failed/); } finally { fail.mock.restore(); }
+    keys.forEach((key, i) => assert.equal(u[key].value, previous[i], key));
+    assert.equal(scene.environment, texture);
+    assert.equal(rig.diagnostics.pmrem, 1);
+    assert.equal(rig.diagnostics.pmremReasons.manual, 0);
+    at(10, {}, perspective);
+    assert.equal(rig.diagnostics.pmrem, 2);
+    assert.equal(rig.diagnostics.pmremReasons.manual, 1);
+  }
+});
+
+type Fault = 'reject' | 'throw' | 'missing read' | 'missing draw' | 'missed clear' | 'attachment' | 'incomplete' | 'prior' | 'loss';
+
+function shadowFixture() {
   const { rig, uniforms, renderer, scene, frame } = makeRig();
   const key = rig.key, shadow = key.shadow;
   rig.setShadowSize(128);
@@ -520,36 +543,78 @@ test('PCF restores rigid depth before live draws, skips identical inputs and inv
   scene.updateMatrixWorld();
   const draws: string[] = [];
   let target: THREE.RenderTarget | null = null;
+  const state = { fault: null as Fault | null, error: 0, lost: false, clears: 0, armed: false, disposed: 0 };
+  const priorRead = new THREE.WebGLRenderTarget();
+  let read: THREE.RenderTarget = priorRead;
   const pass = {
     enabled: true, autoUpdate: false, needsUpdate: false, type: THREE.PCFShadowMap,
     render(_lights: THREE.Light[], _root: THREE.Scene, _camera: THREE.Camera) {
       assert.equal(pass.needsUpdate, true);
+      if (!shadow.autoUpdate && !shadow.needsUpdate) return;
       shadow.updateMatrices(key);
       target = shadow.map;
-      renderer.clear();
+      if (target !== map) target!.addEventListener('dispose', disposed);
+      if (wood.castShadow || state.fault !== 'missed clear') renderer.clear();
+      if (wood.castShadow && chimp.castShadow) state.armed = pass.needsUpdate && shadow.needsUpdate;
       draws.push(wood.castShadow ? (chimp.castShadow ? 'full' : 'rigid') : 'dynamic');
       target = null;
-      pass.needsUpdate = false;
+      pass.needsUpdate = shadow.needsUpdate = false;
     },
   };
-  const gl = { FRAMEBUFFER_COMPLETE: 1, checkFramebufferStatus: () => 1,
-    bindFramebuffer() {}, blitFramebuffer() { assert.equal(target, map); draws.push('restore'); } };
+  function disposed() { state.disposed++; }
+  const gl = {
+    READ_FRAMEBUFFER: 1, READ_FRAMEBUFFER_BINDING: 2, DRAW_FRAMEBUFFER_BINDING: 3,
+    NO_ERROR: 0, FRAMEBUFFER_COMPLETE: 4,
+    getParameter(binding: number) { return binding === this.READ_FRAMEBUFFER_BINDING ? read : target; },
+    getFramebufferAttachmentParameter(binding: number) {
+      if (state.fault === 'attachment') return null;
+      return (binding === this.READ_FRAMEBUFFER ? read : target)?.depthTexture;
+    },
+    checkFramebufferStatus: () => state.fault === 'incomplete' ? 0 : 4,
+    isContextLost: () => state.lost,
+    getError() { const error = state.error; state.error = 0; return error; },
+    bindFramebuffer(_binding: number, value: THREE.RenderTarget) { read = value; },
+    blitFramebuffer() {
+      if (state.fault === 'throw') throw new Error('rejected copy');
+      if (state.fault === 'reject') state.error = 1282;
+      if (state.fault === 'loss') state.lost = true;
+      draws.push('restore');
+    },
+  };
+  const canvas = new EventTarget();
   Object.assign(renderer, {
+    domElement: canvas, clear() { if (target === map) state.clears++; },
     shadowMap: pass, getContext: () => gl, getRenderTarget: () => target,
     setRenderTarget(t: THREE.RenderTarget | null) { target = t; },
-    properties: { get: () => ({ __webglFramebuffer: {}, uniforms: { uBones: { value: bones } } }) },
+    properties: { get(rt: unknown) {
+      const missing = state.fault === 'missing read' && rt !== map || state.fault === 'missing draw' && rt === map;
+      return { __webglFramebuffer: missing ? undefined : rt, __webglTexture: rt, uniforms: { uBones: { value: bones } } };
+    } },
   });
   const original = pass.render, clear = renderer.clear;
   const tracker = rig.trackShadows(renderer, scene);
   const run = () => {
     draws.length = 0;
-    pass.needsUpdate = true;
+    pass.needsUpdate = shadow.needsUpdate = true;
+    const light = key.matrixWorld, aim = key.target.matrixWorld, up = shadow.camera.up;
     pass.render([key], scene, frame.camera);
-    assert.equal(pass.needsUpdate, false);
+    assert.equal(pass.needsUpdate, state.lost);
+    assert.equal(shadow.needsUpdate, state.lost);
+    assert.equal(read, priorRead);
+    assert.equal(key.matrixWorld, light);
+    assert.equal(key.target.matrixWorld, aim);
+    assert.equal(shadow.camera.up, up);
+    const d = rig.diagnostics;
+    assert.equal(d.requests, d.full + d.builds + d.hits + d.exact);
     assert.equal(renderer.clear, clear);
     assert.ok(wood.castShadow && chimp.castShadow && shadow.map === map);
     return draws;
   };
+  return { rig, uniforms, key, map, wood, chimp, bones, run, tracker, pass, original, state, canvas };
+}
+
+test('PCF restores rigid depth before live draws, skips identical inputs and invalidates on swaps, motion and repacks', () => {
+  const { rig, uniforms, key, map, wood, chimp, bones, run, tracker, pass, original } = shadowFixture();
   assert.deepEqual(run(), ['full']);
   assert.deepEqual(run(), ['full']);
   tracker.enabled = true;
@@ -583,5 +648,73 @@ test('PCF restores rigid depth before live draws, skips identical inputs and inv
   assert.equal(rig.diagnostics.bypasses, 1);
   tracker.dispose();
   assert.equal(pass.render, original);
+  map.dispose();
+});
+
+for (const stage of ['build', 'hit']) {
+  for (const fault of ['reject', 'throw', 'missing read', 'missing draw', 'missed clear', 'attachment', 'incomplete', 'prior'] as const) {
+    test(`PCF ${stage} with ${fault} restores live state and redraws in the same submission`, t => {
+      const { rig, uniforms, key, map, run, tracker, state } = shadowFixture();
+      tracker.enabled = true;
+      key.shadow.autoUpdate = false;
+      run();
+      if (stage === 'hit') {
+        uniforms.uTime.value++;
+        assert.deepEqual(run(), ['rigid', 'restore', 'dynamic']);
+        // Exercise a cached basis that differs from the live one by less than half a texel.
+        key.position.x += 0.00001;
+        key.target.position.x += 0.00001;
+        key.updateMatrixWorld();
+        key.target.updateMatrixWorld();
+      }
+      const d = rig.diagnostics, before = { ...d }, clears = state.clears;
+      state.fault = fault;
+      if (fault === 'prior') {
+        state.error = 1280;
+        t.mock.method(console, 'warn', () => {});
+      }
+      uniforms.uTime.value++;
+      const draws = run();
+      assert.equal(draws.at(-1), 'full');
+      assert.equal(draws.filter(draw => draw === 'full').length, 1);
+      assert.equal(state.clears, clears + 1);
+      assert.equal(state.armed, true);
+      assert.equal(state.disposed, 1);
+      assert.equal(d.dynamicOnly, false);
+      assert.deepEqual([d.requests, d.full, d.failures, d.hits, d.builds, d.exact],
+        [before.requests + 1, before.full + 1, 1, before.hits, before.builds, 0]);
+      assert.equal(d.lastCopyGlError, fault === 'reject' ? 1282 : 0);
+      assert.equal(d.lastPreexistingGlError, fault === 'prior' ? 1280 : 0);
+      if (fault === 'prior') assert.ok(!draws.includes('restore'));
+      const recovered = key.shadow.matrix.clone();
+      state.fault = null;
+      assert.deepEqual(run(), ['full'], 'identical repeat cannot reuse the failed layer');
+      tracker.enabled = false;
+      assert.deepEqual(run(), ['full']);
+      assert.ok(key.shadow.matrix.equals(recovered), 'same projection as a forced reference draw');
+      tracker.dispose();
+      map.dispose();
+    });
+  }
+}
+
+test('context loss defers the redraw and forces a fresh map on restoration', () => {
+  const { rig, uniforms, key, map, run, tracker, state, canvas, pass } = shadowFixture();
+  tracker.enabled = true;
+  run();
+  state.fault = 'loss';
+  uniforms.uTime.value++;
+  assert.ok(!run().includes('full'));
+  assert.equal(rig.diagnostics.failures, 1);
+  assert.equal(rig.diagnostics.requests, 1);
+  assert.equal(pass.needsUpdate, true);
+  state.fault = null;
+  state.lost = false;
+  canvas.dispatchEvent(new Event('webglcontextrestored'));
+  assert.equal(key.shadow.map, null);
+  key.shadow.map = map;
+  assert.deepEqual(run(), ['full']);
+  assert.equal(rig.diagnostics.reason, 'first');
+  tracker.dispose();
   map.dispose();
 });

@@ -987,9 +987,10 @@ test('single-pass warms a one-pixel EASU destination and tracks native size thro
 
 test('strategy zoom and opt-in close detail preserve the return band and quality recovery', () => {
   let far = false;
-  assert.deepEqual([59, 60, 58, 55.1, 55, 58, 61].map(h => far = farStrategyView(far, false, h)),
-    [false, true, true, true, false, false, true]);
-  assert.equal(farStrategyView(far, true, 90), false);
+  assert.deepEqual([59, 60, 58, 55, 54.9, 58].map(h => far = farStrategyView(far, false, h)),
+    [false, true, true, true, false, false]);
+  assert.equal(farStrategyView(true, true, 90), false);
+  for (const height of [undefined, NaN, Infinity]) assert.equal(farStrategyView(true, false, height), false);
   assert.equal(closeViewRatio(1, true), 1);
   assert.equal(closeViewRatio(1, false, true), 1);
   assert.equal(closeViewRatio(HIGH_STEP_RATIO, true, true), HIGH_STEP_RATIO);
