@@ -172,15 +172,16 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
     valid = false;
   }
   function reconnect() {
-    // Three recreates WebGLShadowMap on context restoration. Its old GPU handles are gone.
-    release();
+    // Three has recreated WebGLShadowMap. Disposing old targets here would delete
+    // handles owned by the lost context through the new one.
+    layer = null;
+    valid = false;
     working = null;
+    shadow.map = null;
     if (pass.render === wrapped) pass.render = render;
     pass = renderer.shadowMap;
     render = pass.render;
     pass.render = wrapped;
-    shadow.map?.dispose();
-    shadow.map = null;
     pass.needsUpdate = shadow.needsUpdate = true;
   }
 

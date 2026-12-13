@@ -610,7 +610,7 @@ function shadowFixture() {
     assert.ok(wood.castShadow && chimp.castShadow && shadow.map === map);
     return draws;
   };
-  return { rig, uniforms, key, map, wood, chimp, bones, run, tracker, pass, original, state, canvas };
+  return { rig, uniforms, key, map, wood, chimp, bones, run, tracker, pass, original, state, canvas, renderer, scene, frame };
 }
 
 test('PCF restores rigid depth before live draws, skips identical inputs and invalidates on swaps, motion and repacks', () => {
@@ -697,6 +697,42 @@ for (const stage of ['build', 'hit']) {
     });
   }
 }
+
+test('idle context restoration drops both warmed targets without deleting stale handles', () => {
+  const { rig, uniforms, key, map, wood, chimp, run, tracker, pass, original, state, canvas, renderer, scene, frame } = shadowFixture();
+  const shadow = key.shadow, d = rig.diagnostics;
+  tracker.enabled = true;
+  shadow.autoUpdate = false;
+  assert.deepEqual(run(), ['full']);
+  uniforms.uTime.value++;
+  assert.deepEqual(run(), ['rigid', 'restore', 'dynamic']);
+  uniforms.uTime.value++;
+  assert.deepEqual(run(), ['restore', 'dynamic']);
+  map.addEventListener('dispose', () => state.disposed++);
+
+  state.lost = true;
+  canvas.dispatchEvent(new Event('webglcontextlost'));
+  // Three replaces the pass before our restore listener runs. No draw while lost.
+  const fresh = { ...pass, render(_lights: THREE.Light[], _root: THREE.Scene, _camera: THREE.Camera) {
+    assert.ok(fresh.needsUpdate && shadow.needsUpdate && wood.castShadow && chimp.castShadow);
+    assert.equal(shadow.map, null);
+    shadow.map = map.clone();
+    fresh.needsUpdate = shadow.needsUpdate = false;
+  } };
+  Object.assign(renderer, { shadowMap: fresh });
+  state.lost = false;
+  canvas.dispatchEvent(new Event('webglcontextrestored'));
+  assert.equal(pass.render, original);
+  assert.equal(state.disposed, 0);
+  assert.equal(shadow.map, null);
+  assert.ok(fresh.needsUpdate && shadow.needsUpdate);
+  fresh.render([key], scene, frame.camera);
+  assert.ok(shadow.map && shadow.map !== map);
+  assert.equal(d.reason, 'first');
+  assert.deepEqual([d.requests, d.full, d.builds, d.hits, d.exact, d.failures], [4, 2, 1, 1, 0, 0]);
+  assert.equal(state.disposed, 0);
+  tracker.dispose();
+});
 
 test('context loss defers the redraw and forces a fresh map on restoration', () => {
   const { rig, uniforms, key, map, run, tracker, state, canvas, pass } = shadowFixture();
