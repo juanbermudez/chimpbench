@@ -749,6 +749,8 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     scene.add(...windowRoots(next));
     if (tracker) tracker.reason = 'swap';
     win = next;
+    // A new window origin is a cut for the shaft history; post.ts also detects it, this makes it explicit.
+    post.resetTemporalHistory();
     occTable = next.occ; culler = next.culler; terrain = next.terrain; vegetation = next.vegetation; water = next.water;
     uniforms.uHeight.value = terrain.heightTexture; uniforms.uGround.value = terrain.groundTexture;
     uniforms.uOrigin.value.set(next.origin[0], next.origin[1]);

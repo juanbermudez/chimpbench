@@ -5,7 +5,8 @@ import { DriveLoop, fallbackReason } from './drive/loop';
 import { driveKernel } from './drive/kernel';
 import { AchievedRate, buildDriveWorld, driveAnimal, driveReadout, recordPass } from './drive/app';
 import { applyIntervention, createWorld, relationOf, relationshipOf, tickWorld, type Profile } from './simulation';
-import { createScene, type Scene } from './scene';
+import { createScene as webgl, type Scene } from './scene';
+import { createWebGPUSceneAdapter } from './render/webgpu';
 import { advance, createClock, frameBudget, SPEED_PRESETS, setSpeed, subTick } from './clock';
 import { cancelDecisionRequests, createDecisionController, isBlocking, pumpDecisions, refreshDecideStatus, setPolicy, setRoster, setDecisionProvider, startLocalModel } from './decision';
 import { DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection, isProviderId, endorAvailable, ENDOR_LOCAL_ONLY } from './providers/config';
@@ -32,6 +33,8 @@ import { createPersistence, type OpenResult } from './persist/controller';
 // ?pop=N grows the founding world to N living (stress test), ?seed=N picks another world. ?seed, ?pop and
 // ?fresh=1 open an unsaved scratch world instead of resuming the last simulation; ?persist=0 turns saving off;
 // ?test=1 exposes window.__MGOGO_TEST__ for scripts/verify-browser.mjs.
+// ?backend=webgpu opts into the experimental WebGPU scene; every other URL keeps WebGL2 and never touches navigator.gpu.
+const createScene = await createWebGPUSceneAdapter(location.search, webgl);
 const params = new URLSearchParams(location.search);
 perf.gpu = params.get('perf') === 'gpu';
 perf.gpuq = params.get('perf') === 'gpuq' || params.get('gpuq') === '1';
