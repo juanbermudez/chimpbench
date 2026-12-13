@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { createCuller } from '../src/render/env/cells';
 import { CLUSTER_RADIUS } from '../src/render/env/fruit';
 import { createOccluderTable } from '../src/render/env/occluders';
+import { farStrategyView } from '../src/render/env/output';
 import { Owner, biomeEffects, createSharedUniforms } from '../src/render/env/shared';
 import type { Terrain } from '../src/render/env/terrain';
 import {
@@ -161,6 +162,11 @@ test('E: the far orthographic understory switch enters at 60 m and returns only 
   assert.equal(orthoFarNext(true, false, 54.9), false);
   assert.equal(orthoFarNext(true, true, 200), false, 'perspective is never far');
   assert.equal(orthoFarNext(true, false, undefined), false);
+  assert.equal(orthoFarNext(true, false, NaN), false);
+  assert.equal(orthoFarNext, farStrategyView, 'one transition function for vegetation, AO and bloom');
+  let was = false;
+  assert.deepEqual([59, 60, 58, 55, 54.9, 58].map(h => was = orthoFarNext(was, false, h)),
+    [false, true, true, true, false, false]);
   const { owner, veg, world } = forest();
   const shrubs = veg.group.getObjectByName('shrubs')!, lianas = veg.group.getObjectByName('lianas');
   const ortho = new THREE.OrthographicCamera(-50, 50, 30, -30, 1, 600);   // 60 m frame at zoom 1
@@ -181,6 +187,36 @@ test('E: the far orthographic understory switch enters at 60 m and returns only 
   for (const f of [56, 59.9, 57]) assert.equal(at(f), false, `${f} m`);
   veg.update(world, 'high', 1, true, { camera: new THREE.PerspectiveCamera(), viewH: 900, on: false });
   assert.equal(veg.isOrthoFar(), false);
+  owner.dispose();
+});
+
+test('E: the far latch lives on the shared kit, so a field window swap at 57 m keeps the far view', () => {
+  const { owner, u, kit, culler, world, terrain, veg } = forest();
+  assert.equal(kit.orthoFar, false);
+  const ortho = new THREE.OrthographicCamera(-50, 50, 30, -30, 1, 600);
+  const at = (v: typeof veg, frame: number) => {
+    ortho.zoom = 60 / frame;
+    v.update(world, 'high', 1, false, { camera: ortho, viewH: 900, on: false });
+    return v.isOrthoFar();
+  };
+  assert.equal(at(veg, 61), true);
+  assert.equal(at(veg, 57), true);
+  // A pending window is built with the same kit while the old one is still active: construction leaves the latch.
+  const next = createVegetation(world, terrain, u, owner, createOccluderTable(), culler, { kit });
+  assert.equal(kit.orthoFar, true);
+  assert.equal(next.isOrthoFar(), true, 'the new window reads the latch before its first update');
+  assert.equal(at(next, 57), true, 'no one-frame reversal after the swap');
+  assert.equal(next.group.getObjectByName('shrubs')!.visible, false);
+  assert.equal(veg.isOrthoFar(), true, 'both windows read the one bit');
+  for (const height of [undefined, NaN]) {
+    // No view (the old harness signature) gives no frame height; a NaN zoom gives a NaN one.
+    if (height === undefined) next.update(world, 'high', 1, false);
+    else { ortho.zoom = NaN; next.update(world, 'high', 1, false, { camera: ortho, viewH: 900, on: false }); }
+    assert.equal(next.isOrthoFar(), false, `frame height ${height}`);
+    at(next, 61);
+  }
+  next.update(world, 'high', 1, true, { camera: new THREE.PerspectiveCamera(), viewH: 900, on: false });
+  assert.equal(kit.orthoFar, false, 'perspective resets the shared latch');
   owner.dispose();
 });
 

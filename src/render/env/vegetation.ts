@@ -11,6 +11,7 @@ import { POINT, type PoseSnapshot } from './camera-rules';
 import { ContactStamp, FADE_CAPACITY, FADE_WIDTH, LIMB_FLAG, OBJ_TREE, addObject, type OccluderTable } from './occluders';
 import { cellOf, compact, type CulledKind, type Culler } from './cells';
 import { FIELD_TILE, runSteps, tileRange, tileSeed } from './field';
+import { ORTHO_FAR_ENTER, ORTHO_FAR_EXIT, farStrategyView } from './output';
 import { FRUIT_COLOURS, FRUIT_COLOUR_DEFAULT, CLUSTER_MAX_SCALE_PERSPECTIVE, CLUSTER_MAX_SCALE_STRATEGY, CLUSTER_MIN_PX_PERSPECTIVE, CLUSTER_MIN_PX_STRATEGY, CLUSTER_RADIUS, CLUSTER_SCALE_PERSPECTIVE, CLUSTER_SCALE_STRATEGY, LOWER_SLOT_SHARE, TINT_PERSPECTIVE, TINT_STRATEGY, clusterColour, clusterLevel, clusterSize, clusterSlots, cropShare, crownTintByte, fruitColour, hexBytes, legacySlots, fallenUnit, treeById, tintColour, toHex } from './fruit';
 
 // Multi-tier Kibale forest: emergent and canopy crowns built from lit,
@@ -33,8 +34,9 @@ const PLANT_FAR = 45, SHRUB_FAR = 70;
 /** Share of the daylight fruit glow kept in perspective views (A). */
 export const FRUIT_GLOW_PERSPECTIVE = 0.2;
 /** Orthographic frame height (m) at which the understory and lianas hide, and the lower height at which they return
- * (E). The gap keeps a zoom that hovers near 60 m from switching every frame. */
-export const ORTHO_FAR_ENTER = 60, ORTHO_FAR_EXIT = 55;
+ * (E). The gap keeps a zoom that hovers near 60 m from switching every frame. Owned by the pure output module so the
+ * scene's AO and bloom read the same latch. */
+export { ORTHO_FAR_ENTER, ORTHO_FAR_EXIT, farStrategyView };
 /** Near-field litter sprays (3000 before H moved a share to the trunk bases). */
 export const NEAR_LITTER = 2600;
 /** Radius at a twig's end as a share of its base (G; limb cylinders end at 0.55). */
@@ -625,6 +627,9 @@ export interface VegetationKit {
   rootLitterGeo: THREE.BufferGeometry; rootLitterMaterial: THREE.MeshStandardMaterial;
   /** Field view only: the near-field tile and litter, built once (add `near.meshes` and `near.litter` to the scene). */
   near: NearField | null;
+  /** E: the far-orthographic latch. Lives on the kit so a field window swap keeps the state of the outgoing window;
+   * only the active vegetation's update advances it. */
+  orthoFar: boolean;
 }
 /** Field-view window inputs (C5b). */
 export interface FieldVegetation {
@@ -791,7 +796,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   const litterGeo = owner.own(litterQuad());
   const rootLitterGeo = owner.own(litterQuad());
   const kit: VegetationKit = { contacts: owner.own(new ContactStamp(uniforms)), feedOwner: null, barkDepth, fallenGeo, fallenMaterial, leafMaterial, leafDepth, shrubMaterial, plantMaterial, barkMaterial, fruitMaterial, lianaMaterial, nearMaterial, litterMaterial,
-    fruitGlow, fruitScale, fruitMin, cropData, cropTexture, fruitTint, cropOwner: null, trunkGeometry, limbGeometry, finGeometry, twigGeometry, crownGeometries, shrubGeometry, frond, herb, fruitGeo, litterGeo, rootLitterGeo, rootLitterMaterial, near: null };
+    fruitGlow, fruitScale, fruitMin, cropData, cropTexture, fruitTint, cropOwner: null, trunkGeometry, limbGeometry, finGeometry, twigGeometry, crownGeometries, shrubGeometry, frond, herb, fruitGeo, litterGeo, rootLitterGeo, rootLitterMaterial, near: null, orthoFar: false };
   if (fieldNear) kit.near = createNearField(kit, rng(seed * 17 + 911), owner);
   return kit;
 }
@@ -1621,7 +1626,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     feed(worldNow, source, focus, dt, reducedMotion);
   };
 
-  let fruitVersion = -1, texelUploads = 0, repacks = 0, orthoFar = false;
+  let fruitVersion = -1, texelUploads = 0, repacks = 0;
   const fruitM = new THREE.Matrix4();
   const { fruitMin, fruitTint, cropData, cropTexture } = kit;
   function update(worldNow: World, quality: Quality, daylight = 1, perspective = false, view?: FruitView) {
@@ -1648,9 +1653,9 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     for (let i = 0; i < nearMeshes.length; i++) nearMeshes[i].visible = perspective && !nearMeshes[i].userData.hide;
     rootLitterMesh.visible = perspective;
     const orthoCam = view?.camera as THREE.OrthographicCamera | undefined;
-    orthoFar = orthoFarNext(orthoFar, perspective, orthoCam?.isOrthographicCamera ? (orthoCam.top - orthoCam.bottom) / orthoCam.zoom : undefined);
-    shrubMesh.visible = frondMesh.visible = herbMesh.visible = !orthoFar;
-    if (lianasMesh) lianasMesh.visible = !orthoFar;
+    kit.orthoFar = farStrategyView(kit.orthoFar, perspective, orthoCam?.isOrthographicCamera ? (orthoCam.top - orthoCam.bottom) / orthoCam.zoom : undefined);
+    shrubMesh.visible = frondMesh.visible = herbMesh.visible = !kit.orthoFar;
+    if (lianasMesh) lianasMesh.visible = !kit.orthoFar;
     let dirty = culler.version !== fruitVersion;
     fruitVersion = culler.version;
     // The crop texels belong to whichever vegetation is drawn: a field window claims them on its first update.
@@ -1771,7 +1776,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     trunkObj: new Int32Array(trunkObjs),
     objOfTree: treeId => objByTree.get(treeId) ?? -1,
     update, updateFeeding, setQuality,
-    isOrthoFar: () => orthoFar,
+    isOrthoFar: () => kit.orthoFar,
     fruitStats: () => ({ trees: fruitTrees.length, slots: fruitSlots.length, drawn: fruitMesh.count, tinted: fruitTrees.reduce((n, e) => n + (e.tint > 0 ? 1 : 0), 0), texelUploads, repacks }),
     cullStats() {
       const stats = culler.stats();
@@ -1795,12 +1800,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   };
 }
 
-/** E: the far-orthographic understory state after a frame: entered at ORTHO_FAR_ENTER m of frame height, kept until
- * the frame drops below ORTHO_FAR_EXIT. Perspective views, and views with no orthographic frame, are never far. */
-export function orthoFarNext(was: boolean, perspective: boolean, frameHeight: number | undefined): boolean {
-  if (perspective || frameHeight === undefined || !Number.isFinite(frameHeight)) return false;
-  return frameHeight >= (was ? ORTHO_FAR_EXIT : ORTHO_FAR_ENTER);
-}
+/** E: the far-orthographic understory state after a frame (output.ts farStrategyView, kept under its W1 name). */
+export const orthoFarNext = farStrategyView;
 
 type ScatterTerrain = Pick<Terrain, 'height' | 'trailAt' | 'surfaceAt' | 'origin' | 'poolDistance' | 'riverDistance'> &
   { river: Pick<Terrain['river'], 'width'> };

@@ -141,6 +141,7 @@ export interface SharedUniforms {
   uFeedCount: THREE.IUniform<number>;
   uDebugFlow: THREE.IUniform<number>;
   uFieldFruit: FieldFruitUniform;
+  /** Alpha-to-coverage steps for the colour pass (post.envCoverage): 0 off, 1 four samples, 2 two samples. */
   uEnvCoverage: THREE.IUniform<number>;
   uLeafGain: THREE.IUniform<number>;
   uTime: THREE.IUniform<number>; uWind: THREE.IUniform<number>; uWindDir: THREE.IUniform<THREE.Vector2>;
@@ -172,17 +173,21 @@ export interface SharedUniforms {
   // Territory (read by the ground and, softly, by crowns).
   uTroops: THREE.IUniform<THREE.Vector4[]>; uTroopColors: THREE.IUniform<THREE.Color[]>;
   uTroopCount: THREE.IUniform<number>; uTerritoryOn: THREE.IUniform<number>; uTerritoryTime: THREE.IUniform<number>;
-  /** 0..1 how much the 8 km field overview shows (overview.ts writes it each update; 0 everywhere else). Read-only for
-   * other modules, e.g. a sky backdrop that blends toward OVERVIEW_MATTE at full overview. */
+  /** 0..1 how much the 8 km field overview shows; 0 everywhere else. One value per frame for the map and the sky: in
+   * the scene sky.setOverviewWeight writes it before anything draws; a standalone overview.update writes it itself. */
   uOverviewWeight: THREE.IUniform<number>;
+  /** OVERVIEW_MATTE lit by this frame's key, sky light and fill (linear radiance; sky.ts writes it each update). The
+   * map's outer 140 m and the sky backdrop both end on this exact colour, so the survey border meets the sky with no
+   * seam. Default: the unlit albedo, for standalone callers. */
+  uOverviewMatte: THREE.IUniform<THREE.Color>;
   /** Sun height (sunDir.y), whichever light is the key: day-only looks key off it, so a high moon (the night key) never
    * switches them on. Default 0.5 (day) for standalone callers; sky.ts updates it each frame. */
   uSunY: THREE.IUniform<number>;
 }
 
-/** Linear albedo of the field overview's cartographic surround: the map's outer band fades to it and is lit with the
- * map (overview.ts). A backdrop that blends toward this colour, lit the same way, at full overview (uOverviewWeight)
- * hides the map's straight cut edge. */
+/** Linear albedo of the field overview's cartographic surround, the one source of the matte colour: sky.ts lights it
+ * into uOverviewMatte, which the map's outer band (overview.ts) and the sky backdrop both fade to at full overview, so
+ * the map's straight cut edge disappears. */
 export const OVERVIEW_MATTE = new THREE.Color().setRGB(0.07, 0.075, 0.062, THREE.LinearSRGBColorSpace);
 
 export const MAX_TROOPS = 8;
@@ -268,6 +273,7 @@ export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture
     uTroopColors: { value: Array.from({ length: MAX_TROOPS }, () => new THREE.Color()) },
     uTroopCount: { value: 0 }, uTerritoryOn: { value: 0 }, uTerritoryTime: { value: 0 },
     uOverviewWeight: { value: 0 },
+    uOverviewMatte: { value: OVERVIEW_MATTE.clone() },
     uSunY: { value: 0.5 },
   };
 }
@@ -1299,7 +1305,8 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         float jitter = vCardPhase;
         float sampleCount = 1.0;
         #if defined(ALPHA_TO_COVERAGE) && !defined(DEPTH_PACKING)
-          if (uEnvCoverage > 0.5) sampleCount = 4.0;
+          // uEnvCoverage (post.envCoverage): 0 no MSAA, 1 four samples, 2 two samples.
+          if (uEnvCoverage > 0.5) sampleCount = uEnvCoverage > 1.5 ? 2.0 : 4.0;
         #endif
         diffuseColor.a = floor(diffuseColor.a * sampleCount + jitter) / sampleCount;
         if (diffuseColor.a == 0.0) discard;

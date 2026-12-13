@@ -491,7 +491,12 @@ test('the overview fades to a matte survey border only when given the map size a
   const plain = patched(createOverviewCanopy(owner, u, { value: new THREE.Vector3() }, { value: 1 }, false));
   assert.equal(bordered.uniforms.uMapHalf.value, 4096);
   assert.equal(plain.uniforms.uMapHalf.value, 0);
-  assert.ok(bordered.fragmentShader.includes('diffuseColor.rgb = mix( diffuseColor.rgb, uMatte, ovMatte )'));
+  // One lit matte (sky.ts lights OVERVIEW_MATTE into uOverviewMatte), mixed last: after range emission and local fog.
+  assert.equal(bordered.uniforms.uMatte, u.uOverviewMatte);
+  assert.ok(!bordered.fragmentShader.includes('diffuseColor.rgb = mix( diffuseColor.rgb, uMatte, ovMatte )'), 'no albedo-space matte');
+  const fogAt = bordered.fragmentShader.indexOf('#include <fog_fragment>'), matteAt = bordered.fragmentShader.indexOf('gl_FragColor.rgb = mix( gl_FragColor.rgb, uMatte, ovMatte );');
+  assert.ok(fogAt > 0 && matteAt > fogAt && matteAt > bordered.fragmentShader.indexOf('totalEmissiveRadiance += ovEdge * uOverviewW;'));
+  assert.ok(bordered.fragmentShader.includes('( 1.0 - smoothstep( 0.0, 420.0, ovRim ) ) * uOverviewW'), '420 m desaturation kept');
   assert.ok(bordered.fragmentShader.includes('uMapHalf > 0.0 ? ( 1.0 - smoothstep( 0.0, 140.0, ovRim ) ) * uOverviewW : 0.0'));
   owner.dispose();
 });

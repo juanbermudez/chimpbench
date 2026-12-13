@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { GTAOShader } from 'three/addons/shaders/GTAOShader.js';
-import { createSky, compatibleShadowProjection } from '../src/render/env/sky';
+import { createSky, compatibleShadowProjection, lightMatte } from '../src/render/env/sky';
 import { createWeather } from '../src/render/env/weather';
 import { aoFarFade } from '../src/render/env/post';
-import { BLOOM_THRESHOLD, Owner, createEnvState, createSharedUniforms, readEnvironment, type EnvFrame } from '../src/render/env/shared';
+import { BLOOM_THRESHOLD, OVERVIEW_MATTE, Owner, createEnvState, createSharedUniforms, readEnvironment, type EnvFrame } from '../src/render/env/shared';
 import type { World } from '../src/types';
 
 // Stage W2 (docs/staging/w2-bloom-sky.md): the sky's bloom guard, the one horizon colour, the dome's floor and the far
@@ -23,7 +23,7 @@ function makeRig(bounce?: THREE.Vector4, shadowVis?: { value: number }) {
   else Reflect.deleteProperty(uniforms, 'uCanopyBounce');
   const rig = createSky(uniforms, new Owner());
   const u = (rig.sky.material as THREE.ShaderMaterial).uniforms;
-  const ibl: { disc: number; ceil: number; dome: number; overview: number; overcast: THREE.Color }[] = [];
+  const ibl: { disc: number; ceil: number; dome: number; overview: number; shared: number; overcast: THREE.Color }[] = [];
   const nothing = () => undefined;
   const renderer = {
     xr: { enabled: false }, autoClear: true, toneMapping: THREE.NoToneMapping, toneMappingExposure: 1,
@@ -32,7 +32,7 @@ function makeRig(bounce?: THREE.Vector4, shadowVis?: { value: number }) {
     setRenderTarget: nothing, setClearColor: nothing, compile: nothing, clear: nothing, clearDepth: nothing,
     render(scene: THREE.Object3D) {
       // The image-based light is drawn from a private scene that holds a second mesh with the sky's material.
-      if ((scene as THREE.Scene).isScene && (scene.children[0] as THREE.Mesh | undefined)?.material === rig.sky.material) ibl.push({ disc: u.showSunDisc.value, ceil: u.uSkyCeil.value, dome: u.uDome.value, overview: u.uOverview.value, overcast: (u.uOvercastColor.value as THREE.Color).clone() });
+      if ((scene as THREE.Scene).isScene && (scene.children[0] as THREE.Mesh | undefined)?.material === rig.sky.material) ibl.push({ disc: u.showSunDisc.value, ceil: u.uSkyCeil.value, dome: u.uDome.value, overview: u.uOverview.value, shared: uniforms.uOverviewWeight.value, overcast: (u.uOvercastColor.value as THREE.Color).clone() });
     },
   } as unknown as THREE.WebGLRenderer;
   const scene = new THREE.Scene();
@@ -62,8 +62,11 @@ test('the sky shader ends on the bloom guard, and three\'s sky still has the lin
   assert.ok(fs.indexOf('uniform float uSkyCeil') > 0 && fs.indexOf('uniform float uSkyCeil') < fs.indexOf('void main() {'), 'the uniforms went in before main');
   const guard = fs.lastIndexOf('col = skyShoulder( col, mix( uSkyCeil, uDiscCeil, sundisc ) );'), out = fs.lastIndexOf('gl_FragColor = vec4( col, 1.0 );');
   assert.ok(guard > 0 && out > guard, 'the guard and the output are there, in that order');
-  // A sky term added after the guard could pass the bloom threshold again (the white-out facing a low sun).
-  assert.equal(fs.slice(fs.indexOf(';', guard) + 1, out).trim(), '', 'nothing between the guard and the output');
+  // A sky term added after the guard could pass the bloom threshold again (the white-out facing a low sun). The one
+  // exception is the survey surround: a mix toward the lit overview matte, which stays far under the threshold (tested
+  // below), so the mix of two values under it cannot pass it.
+  const between = fs.slice(fs.indexOf(';', guard) + 1, out).replace(/\/\/[^\n]*/g, '').trim();
+  assert.equal(between, 'if ( uOverview > 0.0 ) col = mix( col, uOverviewMatte, uOverview );', 'only the matte mix between the guard and the output');
   assert.equal(fs.split('skyShoulder(').length, 3, 'one definition and one use');
 });
 
@@ -464,17 +467,20 @@ test('warm-up to frozen storm clock suppresses lightning flash while real-time a
 });
 
 test('the matte is confined to the visible overview, including during an IBL refresh', () => {
-  const { rig, at, u, ibl, frame } = makeRig();
+  const { rig, at, u, ibl, frame, uniforms } = makeRig();
   const mapCamera = new THREE.OrthographicCamera(-600, 600, 400, -400);
   mapCamera.zoom = 0.1;
   frame.camera = mapCamera;
   rig.setOverviewWeight(2);
   at(10, {}, false);
   assert.equal(u.uOverview.value, 1);
+  assert.equal(uniforms.uOverviewWeight.value, 1, 'the setter owns the one shared weight');
   assert.ok(rig.sky.scale.x >= Math.hypot(12000, 8000));
   rig.setOverviewWeight(0.25);
   at(10, {}, false);
-  assert.equal(u.uOverview.value, 0.15625);
+  // field.ts already eases the weight: the sky and the map both see 0.25 (no second smoothstep to 0.15625).
+  assert.equal(u.uOverview.value, 0.25);
+  assert.equal(uniforms.uOverviewWeight.value, 0.25);
   assert.equal(rig.diagnostics.pmrem, 1);
   rig.refreshEnv();
   at(10, {}, false);
@@ -485,9 +491,46 @@ test('the matte is confined to the visible overview, including during an IBL ref
   at(12, { cloud: 1 }, false);
   assert.deepEqual(rig.diagnostics.pmremReasons, { first: 1, manual: 1, sunMove: 1, weather: 1 });
   assert.ok(ibl.length && ibl.every(draw => draw.overview === 0));
+  assert.ok(ibl.some(draw => draw.shared === 0.25), 'the IBL draw zeroes only the private sky weight, never the shared one');
   rig.setOverviewWeight(NaN);
   at(12, {}, false);
   assert.equal(u.uOverview.value, 0);
+  assert.equal(uniforms.uOverviewWeight.value, 0);
+});
+
+test('one lit overview matte per frame, shared by the sky and the map, from OVERVIEW_MATTE and under the bloom threshold', () => {
+  const { rig, u, at, uniforms } = makeRig();
+  assert.equal(u.uOverviewMatte, uniforms.uOverviewMatte, 'the sky binds the shared uniform object');
+  const fill = new THREE.Color(0, 0, 0), key = new THREE.Color(1, 0.9, 0.8), sky = new THREE.Color(0.6, 0.7, 0.9);
+  const out = lightMatte(new THREE.Color(), key, Math.PI, sky, 0, fill);
+  assert.ok(Math.abs(out.r - OVERVIEW_MATTE.r) < 1e-12 && Math.abs(out.b - OVERVIEW_MATTE.b * 0.8) < 1e-12, 'albedo × key / π');
+  const levels: number[] = [];
+  for (const [name, hour, weather] of HOURS) for (const perspective of [false, true]) {
+    at(hour, weather, perspective);
+    const m = uniforms.uOverviewMatte.value, k = uniforms.uKeyDir.value.y;
+    const expected = lightMatte(new THREE.Color(), rig.key.color, rig.key.intensity * Math.max(0, k), rig.hemi.color, rig.hemi.intensity, uniforms.uFill.value);
+    assert.ok(m.equals(expected), `${name}: lit from this frame's key, sky light and fill`);
+    assert.ok(Math.max(m.r, m.g, m.b) < 0.25 * BLOOM_THRESHOLD, `${name}: ${m.getHexString()} far under the threshold`);
+    levels.push(luma(m));
+  }
+  assert.ok(levels[6] > 2 * levels[12], 'the noon map border is brighter than the night one');
+  // A lightning flash adds up to 2.5 to the sky light (sky.ts): the noon matte with it is still under the threshold.
+  at(12.6, {}, false);
+  const flash = lightMatte(new THREE.Color(), rig.key.color, rig.key.intensity, rig.hemi.color, rig.hemi.intensity + 2.5, uniforms.uFill.value);
+  assert.ok(Math.max(flash.r, flash.g, flash.b) < 0.25 * BLOOM_THRESHOLD);
+});
+
+test('the solar height reaches uSunY every frame whichever light is the key, so a high moon is never day', () => {
+  const { rig, at, uniforms, env } = makeRig();
+  at(13, { cloud: 0 }, false);
+  assert.equal(rig.keySource, 'sun');
+  assert.equal(uniforms.uSunY.value, env.sunDir.y);
+  assert.ok(uniforms.uSunY.value > 0.3);
+  for (const moonPhase of [0.5, 0]) {
+    at(22, { moonPhase, cloud: 0 }, false);
+    assert.equal(uniforms.uSunY.value, env.sunDir.y, `moon phase ${moonPhase}`);
+    assert.ok(uniforms.uSunY.value < 0.05, 'below the dayMix gate (smoothstep 0.05 → 0.3)');
+  }
 });
 
 test('rigid depth accepts at most half a texel including the upstream corners and depth', () => {

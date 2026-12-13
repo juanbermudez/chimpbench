@@ -16,7 +16,7 @@ import { createCameraRig } from './render/env/camera';
 import { createPost } from './render/env/post';
 import { createCreatures, type CreatureFrame, type CreatureLayer } from './render/creatures';
 import { createCuller } from './render/env/cells';
-import { HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, observeInterval, outputSizes, recordFrameInterval, shouldRender } from './render/env/output';
+import { closeViewRatio, farBloomSuppressed, gpuQueueStats, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, observeInterval, outputSizes, recordFrameInterval, shouldRender } from './render/env/output';
 import { FADE_CAPACITY, FADE_WIDTH, MARGIN_IN, MAX_TARGETS, classify, createOccluderTable, nearRadius, selectTargets, smooth, writeFade, type KeepCandidate, type KeepTarget, type OccView } from './render/env/occluders';
 import { createGpuFenceMeter, createGpuTimer, measureGpuBatchMean, perf, perfEnd, perfNow } from './perf';
 import { hyp2 } from './render/fastmath';
@@ -227,6 +227,18 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   (renderer.domElement as HTMLCanvasElement & { __env: Record<string, unknown> }).__env.fruit = { layer: fruitLayer, beliefs, stats: () => ({ map: fruitLayer?.stats() ?? null, beliefs: beliefs.stats() }) };
   const post = createPost(renderer, scene, rig.camera);
   post.effects.rays = true;
+  // Opt-in renderer experiments, configured before warm-up. Only an explicit 1 or true opts in (?rigid=0 stays off).
+  // Defaults are unchanged: High at 1.00×, 4× MSAA, single-pass output, rigid shadow cache off. The shadow tracker is
+  // installed only for ?rigid or ?shadowdiag, so a default frame pays no caster traversal or stamping.
+  const flags = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
+  const flagOn = (name: string) => { const v = flags.get(name); return v === '1' || v === 'true'; };
+  const rigidCache = flagOn('rigid');
+  const tracker = rigidCache || flagOn('shadowdiag') ? sky.trackShadows(renderer, scene) : null;
+  if (tracker) tracker.enabled = rigidCache;
+  post.setSinglePass(!flagOn('twoPass'));
+  post.setMsaaSamples(flagOn('msaa2') ? 2 : 4);
+  const boost = flagOn('retina');
+  let boosted = false;
   const overlayRender = creatures?.renderOverlay ? (r: THREE.WebGLRenderer, c: THREE.Camera) => creatures.renderOverlay!(r, c) : null;
   let postDofOverlay = false;
   // The UI's chimp snapshot: drawn after the main frame, only when the UI asks (portrait.ts).
@@ -241,7 +253,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const keepStats = { targets: 0, ms: 0, classifyMs: 0 };
   const envHandle = (renderer.domElement as HTMLCanvasElement & { __env: Record<string, unknown> }).__env;
   Object.assign(envHandle, {
-    rig, post, debug, creatures, portrait, keepStats, internalRatio: () => internalRatio,
+    tracker, gpuQueueStats, rig, post, debug, creatures, portrait, keepStats, internalRatio: () => internalRatio,
     setInternalRatio(r: number) { const o = outputSizes(width, height, window.devicePixelRatio || 1, r, debug.fsr); renderer.setPixelRatio(o.fsr ? o.native : o.internal); renderer.setSize(width, height, false); post.setSize(width, height, o.internal); post.setUpscale(o.fsr, o.nativeW, o.nativeH); internalRatio = o.internal; },
     batchMean(n = 240, forceShadow?: boolean) {
       if (warming) return null;
@@ -280,7 +292,10 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   function applyQuality(next: Quality) {
     if (next !== 'high') highStep = false;
     quality = next;
-    const ratio = smoothMode ? SMOOTH_RATIO : next === 'high' && highStep ? HIGH_STEP_RATIO : INTERNAL_RATIO[next];
+    const baseRatio = smoothMode ? SMOOTH_RATIO : next === 'high' && highStep ? HIGH_STEP_RATIO : INTERNAL_RATIO[next];
+    // ?retina: close High only, never in Smooth or the High recovery step.
+    boosted = boost && rig.mode === 'close' && next === 'high' && !highStep && !smoothMode;
+    const ratio = closeViewRatio(baseRatio, boosted, boost);
     const o = outputSizes(width, height, window.devicePixelRatio || 1, ratio, debug.fsr);
     renderer.setPixelRatio(o.fsr ? o.native : o.internal);
     renderer.setSize(width, height, false);
@@ -291,7 +306,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     post.setSmoothMode(smoothMode);
     sky.setShadowSize(SHADOW_SIZE[next].persp);
     vegetation.setQuality(next);
-    uniforms.uEnvCoverage.value = post.activeSampleCount > 0 ? 1 : 0;
+    uniforms.uEnvCoverage.value = post.envCoverage;
     qualityChangedAt = performance.now();
     slowSince = -1;
     shadowForce = true;
@@ -449,6 +464,9 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     const hfNow = rig.frameHeight();
     const ow = field ? overviewWeight(hfNow, perspective) : 0;
     if (fieldEnv) fieldStep(dt, perspective, hfNow, ow);
+    if (boost && boosted !== (rig.mode === 'close' && quality === 'high' && !highStep && !smoothMode)) applyQuality(quality);
+    // One overview weight per frame, written before anything draws: the sky backdrop and the map read the same value.
+    sky.setOverviewWeight(ow);
     // Canopy lens (strategy view, zoomed in): crowns thin inside a soft screen circle around the focus (plan §2.4).
     const lens = rig.lens;
     uniforms.uLens.value.set(lens.x, lens.y, lens.r * 2, layers.canopy ? lens.w : 0);
@@ -480,7 +498,10 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     water.perspective.value = perspective ? 1 : 0;
     fruitView.camera = camera; fruitView.viewH = height; fruitView.on = layers.fruit;
     vegetation.update(world, quality, env.daylight, perspective, fruitView);
-    uniforms.uEnvCoverage.value = post.activeSampleCount > 0 ? 1 : 0;
+    uniforms.uEnvCoverage.value = post.envCoverage;
+    // The far-strategy latch (60 m in, below 55 m out) as the active vegetation just advanced it. A snapshot: the
+    // understory, AO and bloom all follow this one bit.
+    const far = vegetation.isOrthoFar();
     weather.update(envFrame);
     territory.update(world, dt, frame.elapsed, layers.territory, frame.highlightTroopId, env.daylight, terrain.height);
     markers.update(world, frame.elapsed, terrain.walkable);
@@ -529,6 +550,9 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     // A resized/new shadow map must render before anything samples it (a null map binds as a non-depth texture).
     // Storm and deep night freeze shadow rendering once faded below threshold, refreshing on cuts, swaps, key flips, or 0.25 deg sun drift.
     renderer.shadowMap.needsUpdate = shadowNeeded;
+    if (tracker && shadowNeeded && tracker.reason !== 'swap') tracker.reason = keyFlipped ? 'keyFlip' :
+      rig.cutDip > 0.05 || fieldDip > 0.05 ? 'cut' : shadowForce || refreshAfterPrime || unfreezing ? 'manual' :
+      dirMoved ? 'sunMove' : 'cadence';
     if (!warming) {
       if (shadowNeeded) {
         shadowForce = false;
@@ -539,10 +563,10 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       wasShadowFrozen = sky.shadowFrozenOK && !shadowNeeded;
     }
     post.grade(env, frame.elapsed, perspective, Math.max(rig.cutDip, fieldDip));
-    // Ambient occlusion ramps off in the overview (Hf ≥ 60 m: a closed canopy seen from 260 m) over 0.5 s.
-    aoWeight += ((!perspective && rig.frameHeight() >= 60 ? 0 : 1) - aoWeight) * (1 - Math.exp(-dt / 0.5));
+    // Ambient occlusion ramps off in the far strategy view (a closed canopy seen from 260 m) over 0.5 s.
+    aoWeight += ((far ? 0 : 1) - aoWeight) * (1 - Math.exp(-dt / 0.5));
     post.setAoWeight(aoWeight < 0.02 ? 0 : aoWeight > 0.98 ? 1 : aoWeight);
-    post.setBloomSuppressed(!perspective && hfNow >= 60 && env.daylight > 0.25 && env.flash < 0.01);
+    post.setBloomSuppressed(farBloomSuppressed(far, env.daylight, env.flash));
     post.setFocus(fd, dofAperture);
     post.sceneTarget.resolveDepthBuffer = debug.forceDepth || post.needsDepth;
     if (warming) return;
@@ -723,6 +747,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     scene.remove(...windowRoots(old));
     for (const root of windowRoots(next)) root.traverse(o => o.layers.set(0));
     scene.add(...windowRoots(next));
+    if (tracker) tracker.reason = 'swap';
     win = next;
     occTable = next.occ; culler = next.culler; terrain = next.terrain; vegetation = next.vegetation; water = next.water;
     uniforms.uHeight.value = terrain.heightTexture; uniforms.uGround.value = terrain.groundTexture;

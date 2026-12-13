@@ -106,6 +106,11 @@ export function farStrategyView(wasFar: boolean, perspective: boolean, height?: 
     && height >= (wasFar ? ORTHO_FAR_EXIT : ORTHO_FAR_ENTER);
 }
 
+/** Bloom off in the far strategy view by day. Dusk, night and a lightning flash keep it, without touching the latch. */
+export function farBloomSuppressed(far: boolean, daylight: number, flash: number): boolean {
+  return far && daylight > 0.25 && flash < 0.01;
+}
+
 /** Opt in only with measured headroom. Never override Smooth or the High recovery step. */
 export function closeViewRatio(base: number, closeHigh: boolean, headroom = false): number {
   return closeHigh && headroom && base === INTERNAL_RATIO.high ? 1.05 : base;

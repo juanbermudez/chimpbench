@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
-import { BLOOM_THRESHOLD, HAZE_START_PERSPECTIVE, Owner, setAtmosphere, type EnvFrame, type EnvState, type SharedUniforms } from './shared';
+import { BLOOM_THRESHOLD, HAZE_START_PERSPECTIVE, OVERVIEW_MATTE, Owner, setAtmosphere, type EnvFrame, type EnvState, type SharedUniforms } from './shared';
 
 // Sky, sun, moon and ambient light as one rig driven by EnvState. The
 // Preetham sky from three/addons is extended in place with overcast,
@@ -55,6 +55,15 @@ const luma = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
 /** Skyglow floor for the strategy view at night (linear irradiance multiplier on albedo). */
 const NIGHT_FLOOR_RTS = 0.08;
 const tmpA = new THREE.Color(); const tmpB = new THREE.Color();
+
+/** OVERVIEW_MATTE's radiance on an upward face: albedo × ((key · max(0, keyDir.y) + sky light) / π + fill). Writes `out`. */
+export function lightMatte(out: THREE.Color, keyColor: THREE.Color, keyIrradiance: number, skyColor: THREE.Color, skyIntensity: number, fill: THREE.Color) {
+  const k = keyIrradiance / Math.PI, h = skyIntensity / Math.PI;
+  return out.setRGB(
+    OVERVIEW_MATTE.r * (keyColor.r * k + skyColor.r * h + fill.r),
+    OVERVIEW_MATTE.g * (keyColor.g * k + skyColor.g * h + fill.g),
+    OVERVIEW_MATTE.b * (keyColor.b * k + skyColor.b * h + fill.b));
+}
 const ramp = (env: EnvState, stops: [number, number][], out: THREE.Color) => {
   const x = THREE.MathUtils.radToDeg(env.sunAltitude);
   if (x <= stops[0][0]) return out.setHex(stops[0][1]);
@@ -537,6 +546,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
     // the massif off for the image-based light and for the orthographic strategy view.
     uHorizon: { value: new THREE.Color() }, uHorizonBand: { value: HORIZON_BAND_CLEAR }, uSkyFloor: { value: new THREE.Color(0, 0, 0) }, uDome: { value: 1 },
     uMountain: { value: 1 }, uOverview: { value: 0 },
+    // Shared with the map (overview.ts): one lit matte colour per frame.
+    uOverviewMatte: uniforms.uOverviewMatte,
   });
   for (const name in skyU) {
     const value = skyU[name].value;
@@ -548,6 +559,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       uniform vec3 uMoonDir; uniform vec3 uSunDirW; uniform float uMoonLight; uniform vec3 uNightTint; uniform float uSkyGain;
       uniform float uSkyCeil; uniform float uDiscCeil;
       uniform vec3 uHorizon; uniform float uHorizonBand; uniform vec3 uSkyFloor; uniform float uDome; uniform float uMountain; uniform float uOverview;
+      uniform vec3 uOverviewMatte;
       // Tangent of the ridge line's elevation on this bearing (negative outside the massif).
       float ridgeTan( vec3 d ) {
         float az = degrees( atan( d.x, - d.z ) );
@@ -611,10 +623,11 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       col += vec3( 0.55, 0.6, 0.8 ) * uFlash * ( 0.3 + 0.7 * smoothstep( -0.05, 0.4, direction.y ) );
       // One horizon colour (stage W2): the lowest band of the dome is the fog colour, so haze and sky meet without a seam.
       col = mix( col, uHorizon, uDome * ( 1.0 - smoothstep( 0.0, uHorizonBand, direction.y ) ) );
-      // A matte surround for the survey footprint. Never tint the private IBL draw.
-      if (uOverview > 0.0) col = mix(col, vec3(0.018, 0.029, 0.032), uOverview);
-      // Bloom guard, last so that nothing the dome adds can pass it: the sky stays under the bloom threshold, the disc at a fixed value.
+      // Bloom guard, so that nothing the dome adds can pass it: the sky stays under the bloom threshold, the disc at a fixed value.
       col = skyShoulder( col, mix( uSkyCeil, uDiscCeil, sundisc ) );
+      // The survey surround, after the guard so it lands on exactly the lit colour the map's border ends on (the matte is
+      // far below the bloom threshold). uOverview is this draw's private weight: 0 for the image-based light.
+      if ( uOverview > 0.0 ) col = mix( col, uOverviewMatte, uOverview );
       gl_FragColor = vec4( col, 1.0 );`);
 
   const key = new THREE.DirectionalLight(0xffffff, 3);
@@ -654,7 +667,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
 
   let requestedSize = key.shadow.mapSize.x;
   const fit = createShadowFit(key, uniforms.uKeyDir.value);
-  let overview = 0, manualEnv = false;
+  let manualEnv = false;
   let tracking: ReturnType<typeof trackShadows> | undefined;
   const stats = diagnostics();
   const rig: SkyRig = {
@@ -663,7 +676,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       return tracking ??= owner.own(trackShadows(renderer, scene, rig, uniforms));
     },
     setOverviewWeight(weight) {
-      overview = Number.isFinite(weight) ? THREE.MathUtils.smoothstep(weight, 0, 1) : 0;
+      // field.ts already eases the weight; easing again here would leave the sky behind the map (0.25 → 0.156).
+      uniforms.uOverviewWeight.value = Number.isFinite(weight) ? THREE.MathUtils.clamp(weight, 0, 1) : 0;
     },
     terrain: uniforms, canopyBounce, sunColor, sunIntensity: 0, wetDay: 0,
     shadowVis: 1, shadowTarget: 1, shadowFrozenOK: false, keySource: 'sun',
@@ -704,6 +718,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       // The bloom guard stays on there: by day that backdrop is over the bloom threshold, and without the guard it
       // veils the whole map (mean brightness 212 of 255 at 12:36 before stage W2, 171 after; tests/render-sky.test.ts).
       const dome = perspective ? 1 : 0;
+      const overview = uniforms.uOverviewWeight.value;
       skyU.uDome.value = dome;
       skyU.uOverview.value = perspective ? 0 : overview;
       // Sky.js puts the box at far depth. A rotated 8 km ortho viewport can be wider
@@ -754,6 +769,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       if (rig.keySource === 'sun') { keyColor.copy(sunColor); key.intensity = sunI; uniforms.uKeyDir.value.copy(env.sunDir); }
       else { keyColor.setRGB(0.55, 0.66, 1.0); key.intensity = moonI; uniforms.uKeyDir.value.copy(env.moonDir); }
       rig.keyIntensity = key.intensity;
+      // Day-only looks (water.ts dayMix) key off the sun's height whichever light is the key: a high moon is not day.
+      uniforms.uSunY.value = env.sunDir.y;
       key.color.copy(keyColor);
       uniforms.uKeyColor.value.copy(keyColor).multiplyScalar(key.intensity / 3.4);
       // castShadow stays on: toggling it changes every material's program (a 150 ms hitch at nightfall).
@@ -799,6 +816,10 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       // Blue-green, low saturation: reads as night without turning the forest into a blue filter.
       uniforms.uFill.value.setRGB(0.52, 0.66, 0.72).multiplyScalar(fillLevel);
       rig.twilight = twilight;
+      // The overview matte lit as the map lights an upward face: Lambert key and sky light (three's BRDF_Lambert is
+      // albedo / π) plus the readability fill. Shadows, cloud shade and the faint IBL are left out on purpose: the map's
+      // border and the sky both end on this one colour, so its exact brightness never opens a seam.
+      lightMatte(uniforms.uOverviewMatte.value, keyColor, key.intensity * Math.max(0, uniforms.uKeyDir.value.y), hemi.color, hemi.intensity, uniforms.uFill.value);
 
       // Fog and valley mist: thick at dawn in the humid wet season, lighter at midday, grey in rain.
       // The colour is the one horizon colour (set above); a lightning flash lifts fog and horizon together.

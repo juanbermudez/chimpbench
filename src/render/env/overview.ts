@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { World } from '../../types';
-import { MAX_TROOPS, OVERVIEW_MATTE, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
+import { MAX_TROOPS, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
 import { CANOPY_BROAD, CANOPY_HASH, FIELD_CANOPY_COLOR, FIELD_FRUIT_PARS, FIELD_FRUIT_TINT, FIELD_FRUIT_UV, createBaseHeight, createCanopyHeight, type RiverInfo } from './terrain';
 import { approach, partyMarkerPx } from './field';
 import { hyp2 } from '../fastmath';
@@ -99,8 +99,9 @@ export function overviewRelief(size: number, base: (x: number, z: number) => num
   }};
 }
 
-/** `mapHalf` (m, optional): half the map's side. With it, the outer band fades to OVERVIEW_MATTE as the overview shows,
- * a deliberate survey border instead of a straight green cut against the sky. 0 leaves the edge as it was. */
+/** `mapHalf` (m, optional): half the map's side. With it, the outer band fades to the lit matte (uOverviewMatte, the
+ * colour the sky backdrop also ends on) as the overview shows, a deliberate survey border instead of a straight green cut
+ * against the sky. 0 leaves the edge as it was. */
 export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
   holeU: THREE.IUniform<THREE.Vector3>, weightU: THREE.IUniform<number>, transparent: boolean, mapHalf = 0) {
   const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, vertexColors: uniforms.uBiome.effects.relief, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
@@ -108,7 +109,7 @@ export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
   const basePatch = canopyMaterial.onBeforeCompile;
   canopyMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(canopyMaterial, shader, renderer);
-    Object.assign(shader.uniforms, { uHole: holeU, uOverviewW: weightU, uFieldFruitParams: uniforms.uFieldFruit.params, uMapHalf: { value: mapHalf }, uMatte: { value: OVERVIEW_MATTE } });
+    Object.assign(shader.uniforms, { uHole: holeU, uOverviewW: weightU, uFieldFruitParams: uniforms.uFieldFruit.params, uMapHalf: { value: mapHalf }, uMatte: uniforms.uOverviewMatte });
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', `${CANOPY_HASH}${FIELD_FRUIT_PARS}
         uniform vec3 uHole; uniform float uOverviewW; uniform float uMapHalf; uniform vec3 uMatte;
@@ -131,13 +132,12 @@ export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
             ovEdge += uTroopColors[ i ] * edge * ( 0.45 + t.w * 0.6 );
           }
         }
-        // Survey border: over the outer 420 m the canopy desaturates and darkens, then its last 140 m turn to the matte
-        // albedo, lit with the rest of the map so the border follows day and night.
+        // Survey border: over the outer 420 m the canopy desaturates and darkens, then its last 140 m turn to the lit
+        // matte (after emission and fog, below) so the border follows day and night and meets the sky without a seam.
         float ovRim = uMapHalf - max( abs( vEnvWorld.x ), abs( vEnvWorld.z ) );
         float ovBand = uMapHalf > 0.0 ? ( 1.0 - smoothstep( 0.0, 420.0, ovRim ) ) * uOverviewW : 0.0;
         float ovMatte = uMapHalf > 0.0 ? ( 1.0 - smoothstep( 0.0, 140.0, ovRim ) ) * uOverviewW : 0.0;
         diffuseColor.rgb = mix( diffuseColor.rgb, vec3( dot( diffuseColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) ) * vec3( 0.92, 0.97, 0.86 ) * 0.8, ovBand * 0.8 );
-        diffuseColor.rgb = mix( diffuseColor.rgb, uMatte, ovMatte );
         ovEdge *= 1.0 - 0.7 * ovBand;
       `)
       .replace('#include <normal_fragment_maps>', /* glsl */`
@@ -146,11 +146,15 @@ export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
       .replace('#include <emissivemap_fragment>', /* glsl */`
         #include <emissivemap_fragment>
         totalEmissiveRadiance += ovEdge * uOverviewW;
+      `)
+      .replace('#include <fog_fragment>', /* glsl */`
+        #include <fog_fragment>
+        gl_FragColor.rgb = mix( gl_FragColor.rgb, uMatte, ovMatte );
       `);
   };
   const baseKey = canopyMaterial.customProgramCacheKey;
   canopyMaterial.customProgramCacheKey = () => baseKey.call(canopyMaterial) +
-    (transparent ? ':mgogo-overview-canopy-v3-cap' : ':mgogo-overview-canopy-v3-opaque');
+    (transparent ? ':mgogo-overview-canopy-v4-cap' : ':mgogo-overview-canopy-v4-opaque');
   return canopyMaterial;
 }
 
@@ -177,7 +181,8 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   canopyGeometry.computeVertexNormals();
   const hole = { value: new THREE.Vector3(0, 0, 0) };
   const noHole = { value: new THREE.Vector3(0, 0, 0) };
-  const weightU = { value: 0 };
+  // The one overview weight per frame (the sky reads the same uniform).
+  const weightU = uniforms.uOverviewWeight;
   const canopyMaterial = createOverviewCanopy(owner, uniforms, hole, weightU, false, half);
   const canopy = new THREE.Mesh(canopyGeometry, canopyMaterial);
   canopy.name = 'overview-canopy';
@@ -341,7 +346,8 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
 
   function update(w: World, f: OverviewFrame) {
     frameNo++;
-    weightU.value = uniforms.uOverviewWeight.value = f.weight;
+    // In the scene sky.setOverviewWeight has already written this frame's weight; standalone callers rely on this write.
+    if (weightU.value !== f.weight) weightU.value = f.weight;
     group.visible = true;
     const cam = f.camera as THREE.OrthographicCamera;
     // World metres per CSS pixel at the focus (the stream line's minimum width).

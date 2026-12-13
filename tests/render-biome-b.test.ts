@@ -375,7 +375,11 @@ if (process.env.MGOGO_BIOME_WEBGL === '1') test('warmed close, RTS and field pro
     executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     args: ['--use-angle=metal','--enable-gpu','--ignore-gpu-blocklist'] });
   try {
-    for (const params of ['view=close&advance=2&biome=all','view=rts&biome=all','view=rts&profile=field&biome=all','view=rts']) {
+    // Expected crown shadow proxies per URL: an absent biome query takes the scene's full default set (src/scene.ts),
+    // an explicit query only what it names (b1 and all include proxies).
+    const cases: [string, boolean][] = [['view=close&advance=2&biome=all',true],['view=rts&biome=all',true],
+      ['view=rts&profile=field&biome=all',true],['view=rts',true],['view=rts&biome=b1',true],['view=rts&biome=none',false]];
+    for (const [params, expectProxies] of cases) {
       const page = await browser.newPage({ viewport: { width: 760, height: 475 } });
       await page.route('http://biome.test/**', (route: { fulfill(options: object): Promise<void> }) =>
         route.fulfill({ contentType: 'text/html', body: '<div id="view" style="position:absolute;inset:0"></div><div id="hud"></div>' }));
@@ -440,7 +444,7 @@ if (process.env.MGOGO_BIOME_WEBGL === '1') test('warmed close, RTS and field pro
         assert.ok(audit.orbit > 6.4 && audit.offset <= 12/512);
         assert.ok(audit.print > 0,'no stamp at the followed animal');
       }
-      assert.equal(audit.proxies,params.includes('biome=all'));
+      assert.equal(audit.proxies,expectProxies,params);
       await page.close();
     }
   } finally {

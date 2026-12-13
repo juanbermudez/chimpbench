@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { createPost } from '../src/render/env/post';
 import { patchMaterial, createEnvState, createSharedUniforms, type EnvFrame } from '../src/render/env/shared';
 import type { KeepCandidate } from '../src/render/env/occluders';
-import { closeViewRatio, farStrategyView, CAP_OFF_MS, CAP_ON_MS, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, easuConstants, observeInterval, outputSizes, recordFrameInterval, shouldRender } from '../src/render/env/output';
+import { closeViewRatio, farBloomSuppressed, farStrategyView, CAP_OFF_MS, CAP_ON_MS, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, easuConstants, observeInterval, outputSizes, recordFrameInterval, shouldRender } from '../src/render/env/output';
 
 test('output sizes: native backing with FSR only when the internal image is smaller than the display', () => {
   const a = outputSizes(1440, 900, 2, INTERNAL_RATIO.high);
@@ -997,6 +997,18 @@ test('strategy zoom and opt-in close detail preserve the return band and quality
   assert.equal(closeViewRatio(1, true, true), 1.05);
 });
 
+test('lightning and dusk lift bloom suppression while the far latch holds, and never move the latch', () => {
+  let far = farStrategyView(false, false, 61);
+  for (const [h, daylight, flash, bloomOff] of [[57, 1, 0, true], [57, 0.2, 0, false], [56, 1, 0.5, false], [55, 1, 0, true]] as const) {
+    far = farStrategyView(far, false, h);
+    assert.equal(far, true, `${h} m stays far`);
+    assert.equal(farBloomSuppressed(far, daylight, flash), bloomOff, `${h} m, daylight ${daylight}, flash ${flash}`);
+  }
+  far = farStrategyView(far, false, 54.9);
+  assert.equal(farBloomSuppressed(far, 1, 0), false, 'below 55 m bloom returns by day');
+  assert.equal(farBloomSuppressed(farStrategyView(true, true, 200), 1, 0), false, 'perspective resets the latch');
+});
+
 test('2× requires matching colour and depth support and changes the shared crown coverage steps', () => {
   const { post, scene, renderer } = fixture();
   const u = createSharedUniforms(new THREE.Texture(), new THREE.Texture());
@@ -1015,7 +1027,9 @@ test('2× requires matching colour and depth support and changes the shared crow
   const shader = { ...THREE.ShaderLib.standard, uniforms: {} as Record<string, THREE.IUniform>, defines: {} };
   Reflect.apply(m.onBeforeCompile, m, [shader, renderer]);
   assert.equal(shader.uniforms.uEnvCoverage, u.uEnvCoverage);
-  assert.match(shader.fragmentShader, /uEnvCoverage == 2.0 \? 2.0 : 4.0/);
+  // The two/four-step choice lives in the shared crown branch (no per-material string patch, no extra program key).
+  assert.ok(shader.fragmentShader.includes('if (uEnvCoverage > 0.5) sampleCount = uEnvCoverage > 1.5 ? 2.0 : 4.0;'));
+  assert.ok(!m.customProgramCacheKey().includes('coverage-samples'));
   const key = m.customProgramCacheKey();
   post.setSmoothMode(true);
   assert.deepEqual([post.activeSampleCount, post.envCoverage], [0, 0]);

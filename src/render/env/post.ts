@@ -232,27 +232,6 @@ function fieldTarget(format: THREE.PixelFormat, type: THREE.TextureDataType = TH
   });
 }
 
-// The shared crown shader currently quantizes to four steps. Adapt its colour materials once,
-// before compileAsync, leaving shadow alpha tests and the other alpha-to-coverage gates alone.
-// Field windows share the same vegetation kit. Fold this into shared.ts when integrating W2.
-const coverageMaterials = new WeakSet<THREE.Material>();
-function installCoverageQuantization(scene: THREE.Scene) {
-  scene.traverse(object => {
-    if (!(object instanceof THREE.Mesh) || !/^(crowns-\d+|shrubs)$/.test(object.name)) return;
-    const material: THREE.Material = object.material;
-    if (!material.alphaToCoverage || coverageMaterials.has(material)) return;
-    coverageMaterials.add(material);
-    const compile = material.onBeforeCompile, key = material.customProgramCacheKey();
-    material.customProgramCacheKey = () => key + ':coverage-samples';
-    material.onBeforeCompile = function(shader, renderer) {
-      compile.call(this, shader, renderer);
-      shader.fragmentShader = shader.fragmentShader.replace('if (uEnvCoverage > 0.5) sampleCount = 4.0;',
-        'if (uEnvCoverage > 0.5) sampleCount = uEnvCoverage == 2.0 ? 2.0 : 4.0;');
-    };
-    material.needsUpdate = true;
-  });
-}
-
 const rayFormats = new WeakMap<WebGLRenderingContext, THREE.PixelFormat>();
 
 function rayFormat(renderer: THREE.WebGLRenderer) {
@@ -1352,7 +1331,6 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
         // WebGL may round up a request. Require exact support on both attachments.
         if (![gl.RGBA16F, gl.DEPTH_COMPONENT32F].every(format =>
           gl.getInternalformatParameter(gl.RENDERBUFFER, format, gl.SAMPLES)?.includes(2))) return;
-        installCoverageQuantization(scene);
       }
       highSamples = samples;
       applyQuality();
