@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createNeutralRainAtlas } from './textures';
+import { createNeutralRainAtlas, createWaterSlopes } from './textures';
 import { RAIN_GLSL, HEIGHT_HALF, WATER_LEVEL, Owner, patchMaterial, type SharedUniforms } from './shared';
 import type { Terrain } from './terrain';
 import { riffles } from './flow';
@@ -28,7 +28,8 @@ const MAX_RIPPLES = 16;
 export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: Owner, field = false, reach = HEIGHT_HALF - 4): WaterSurface {
   const { points, tangents, lengths, halfWidth } = terrain.river;
   const riffle = riffles({ lengths, fords: terrain.fordArc, seed: 1049 });
-  const positions: number[] = []; const uvs: number[] = []; const flows: number[] = []; const extra: number[] = []; const index: number[] = []; const levels: number[] = [];
+  const positions: number[] = []; const uvs: number[] = []; const extra: number[] = []; const index: number[] = []; const levels: number[] = [];
+  const frames: number[] = [], previous: number[] = [], spans: number[] = [];
   let rows = 0;
   // The ribbon covers the height texture around the terrain's origin. The field view's 8 km stream can leave and
   // re-enter a window at a meander, so there each stretch inside becomes its own strip.
@@ -42,9 +43,15 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
     const w = halfWidth[i] + 2.2;
     positions.push(p.x - nx * w, WATER_LEVEL, p.z - nz * w, p.x + nx * w, WATER_LEVEL, p.z + nz * w);
     levels.push(WATER_LEVEL, WATER_LEVEL);
-    // Ribbon UVs in metres: across (−w .. w) and along (arc length).
+    // Both triangles end at k, so their flat row frames always describe
+    // the same span, even when the two banks turn and widen together.
+    const j = joined ? i - 1 : i;
+    for (let k = 0; k < 2; k++) {
+      frames.push(p.x, p.z, t.x, t.z);
+      previous.push(points[j].x, points[j].z, tangents[j].x, tangents[j].z);
+      spans.push(lengths[j], lengths[i], riffle[j], halfWidth[j]);
+    }
     uvs.push(-w, lengths[i], w, lengths[i]);
-    flows.push(t.x, t.z, t.x, t.z);
     extra.push(riffle[i], halfWidth[i], riffle[i], halfWidth[i]);
     // Counter-clockwise seen from above so the surface faces the sky.
     if (rows > 0 && (joined || !field)) { const k = rows * 2; index.push(k - 2, k - 1, k, k - 1, k + 1, k); }
@@ -57,18 +64,24 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
   const POOL_SEGS = 32;
   for (const pool of terrain.pools ?? []) {
     const base = positions.length / 3, R = pool.r + 0.02;
-    positions.push(pool.x, pool.level, pool.z); uvs.push(0, 0); flows.push(1e-3, 0); extra.push(0, pool.r); levels.push(pool.level);
+    positions.push(pool.x, pool.level, pool.z); uvs.push(0, 0); extra.push(0, pool.r); levels.push(pool.level);
     for (let k = 0; k < POOL_SEGS; k++) {
       const t = k / POOL_SEGS * Math.PI * 2, dx = Math.cos(t) * R, dz = Math.sin(t) * R;
-      positions.push(pool.x + dx, pool.level, pool.z + dz); uvs.push(dx, dz); flows.push(1e-3, 0); extra.push(0, pool.r); levels.push(pool.level);
+      positions.push(pool.x + dx, pool.level, pool.z + dz); uvs.push(dx, dz); extra.push(0, pool.r); levels.push(pool.level);
       // Wound to face the sky (as the ribbon): centre, next, this.
       index.push(base, base + 1 + (k + 1) % POOL_SEGS, base + 1 + k);
     }
   }
+  // Pool vertices use their local disc UVs and have no river span.
+  while (frames.length < levels.length * 4) {
+    frames.push(0, 0, 1e-3, 0); previous.push(0, 0, 0, 0); spans.push(0, 0, 0, 0);
+  }
   const geometry = owner.own(new THREE.BufferGeometry());
+  geometry.setAttribute('aFrame', new THREE.Float32BufferAttribute(frames, 4));
+  geometry.setAttribute('aPrev', new THREE.Float32BufferAttribute(previous, 4));
+  geometry.setAttribute('aSpan', new THREE.Float32BufferAttribute(spans, 4));
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setAttribute('aFlow', new THREE.Float32BufferAttribute(flows, 2));
   geometry.setAttribute('aRiver', new THREE.Float32BufferAttribute(extra, 2));
   geometry.setAttribute('aLevel', new THREE.Float32BufferAttribute(levels, 1));
   geometry.setAttribute('normal', new THREE.Float32BufferAttribute(new Float32Array(positions.length).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
@@ -83,23 +96,32 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
   const material = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.05, metalness: 0, transparent: true, depthWrite: false }));
   patchMaterial(material, uniforms, { cloud: true });
   const rainAtlas = terrain.rainAtlas ?? owner.own(createNeutralRainAtlas());
+  const slopes = terrain.waterSlopes ?? owner.own(createWaterSlopes(1049));
   const base = material.onBeforeCompile;
   material.onBeforeCompile = (shader, renderer) => {
     base.call(material, shader, renderer);
-    Object.assign(shader.uniforms, { uRainAtlas: { value: rainAtlas }, uWaterLevel: { value: WATER_LEVEL }, uEnvBoost: envBoost, uPersp: perspective, uStones: { value: stones }, uStoneCount: { value: stoneCount }, uRipples: { value: ripples } });
+    Object.assign(shader.uniforms, { uRainAtlas: { value: rainAtlas }, uWaterSlopes: { value: slopes }, uEnvBoost: envBoost, uPersp: perspective, uStones: { value: stones }, uStoneCount: { value: stoneCount }, uRipples: { value: ripples } });
     shader.vertexShader = shader.vertexShader
-      .replace('void main() {', 'attribute vec2 aFlow; attribute vec2 aRiver; attribute float aLevel; varying vec2 vFlow; varying vec2 vRiverUv; varying vec2 vRiver; varying float vLevel;\nvoid main() {\n vFlow = aFlow; vRiverUv = uv; vRiver = aRiver; vLevel = aLevel;');
+      .replace('void main() {', /* glsl */`
+        attribute vec4 aFrame, aPrev, aSpan;
+        attribute vec2 aRiver; attribute float aLevel;
+        flat out vec4 vFrame, vPrev, vSpan;
+        flat out vec2 vEndRiver; varying vec2 vRiverUv; varying float vLevel;
+        void main() {
+          vFrame = aFrame; vPrev = aPrev; vSpan = aSpan;
+          vRiverUv = uv; vEndRiver = aRiver; vLevel = aLevel;`);
     shader.fragmentShader = shader.fragmentShader
       .replace('void main() {', /* glsl */`
         ${RAIN_GLSL}
-        uniform float uWaterLevel; uniform float uEnvBoost; uniform float uPersp;
+        uniform sampler2D uWaterSlopes; uniform float uEnvBoost; uniform float uPersp;
         uniform vec3 uStones[ ${MAX_STONES} ]; uniform int uStoneCount; uniform vec4 uRipples[ ${MAX_RIPPLES} ];
-        varying vec2 vFlow; varying vec2 vRiverUv; varying vec2 vRiver; varying float vLevel;
+        flat in vec4 vFrame, vPrev, vSpan;
+        flat in vec2 vEndRiver; varying vec2 vRiverUv; varying float vLevel;
         float waterH( vec2 uv ) { return texture2D( uNoise, uv ).r * 0.65 + texture2D( uNoise, uv * 2.3 + 0.31 ).g * 0.35; }
-        // Height of both scrolling layers for one flow phase (ribbon metres lp, flow fr, phase offset o).
-        float flowH( vec2 lp, vec2 fr, float t, float o ) {
-          vec2 sA = vec2( 0.07, 0.04 ), sB = vec2( 0.17, 0.1 );
-          return waterH( lp * sA + o - fr * t * sA ) + 0.5 * waterH( lp * sB + 0.5 + o - fr * t * sB * 1.4 );
+        vec2 flowSlope( vec2 lp, vec2 fr, float t, float o ) {
+          vec2 a = texture2D( uWaterSlopes, (lp - fr*t) * vec2(0.07,0.04) + o ).rg;
+          vec2 b = texture2D( uWaterSlopes, (lp - fr*t*1.4) * vec2(0.17,0.10) + 0.5 + o ).ba;
+          return ((a + b * 0.5) * 255.0 - 192.0) / 127.0;
         }
         void main() {`)
       .replace('#include <color_fragment>', /* glsl */`
@@ -107,10 +129,22 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         float bed = texture2D( uHeight, ( vEnvWorld.xz - uOrigin + uHeightHalf + 0.5 ) / gridN ).r;
         // (Stage W14: each vertex's own surface height: the stream's, or a pool's.)
         float wDepth = max( vLevel - bed, 0.0 );
+        // Signed distances to the two cross sections define a single smooth
+        // coordinate over the whole trapezoid, independent of its diagonal.
+        vec2 vFlow = vFrame.zw, vRiver = vEndRiver, lp = vRiverUv;
+        if (length(vFlow) > 0.5) {
+          float d0 = dot(vEnvWorld.xz - vPrev.xy, vPrev.zw);
+          float d1 = dot(vFrame.xy - vEnvWorld.xz, vFrame.zw);
+          float t = clamp(d0 / max(d0 + d1, 1e-5), 0.0, 1.0);
+          vFlow = normalize(mix(vPrev.zw, vFrame.zw, t));
+          vRiver = mix(vSpan.zw, vEndRiver, t);
+          vec2 offset = vEnvWorld.xz - mix(vPrev.xy, vFrame.xy, t);
+          lp = vec2(dot(offset, vec2(-vFlow.y, vFlow.x)), mix(vSpan.x, vSpan.y, t));
+        }
         vec2 flow = normalize( vFlow );
         vec2 side = vec2( - flow.y, flow.x );
         float riffle = vRiver.x;
-        float across = vRiverUv.x / max( vRiver.y, 0.5 );
+        float across = lp.x / max( vRiver.y, 0.5 );
         // (A pool's flow vector is almost nothing: its water is still.)
         float speed = ( 0.18 + 0.42 * riffle ) * ( 1.0 - 0.65 * min( 1.0, across * across ) ) * smoothstep( 0.0, 0.2, wDepth ) * min( 1.0, length( vFlow ) );
         // Ford stones: the flow bends round the nearest stone and speeds up beside it.
@@ -131,14 +165,8 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         float cycle = 2.0;
         float ph0 = fract( uTime / cycle ), ph1 = fract( uTime / cycle + 0.5 );
         float wgt = abs( ph0 * 2.0 - 1.0 );
-        vec2 lp = vRiverUv;
-        // Slope by central differences in ribbon metres (screen-derivative normals went blocky at a distance).
-        float e = 0.08;
-        float tA = ph0 * cycle, tB = ph1 * cycle;
-        float gx = mix( flowH( lp + vec2( e, 0.0 ), fr, tA, 0.0 ) - flowH( lp - vec2( e, 0.0 ), fr, tA, 0.0 ), flowH( lp + vec2( e, 0.0 ), fr, tB, 0.37 ) - flowH( lp - vec2( e, 0.0 ), fr, tB, 0.37 ), wgt );
-        float gy = mix( flowH( lp + vec2( 0.0, e ), fr, tA, 0.0 ) - flowH( lp - vec2( 0.0, e ), fr, tA, 0.0 ), flowH( lp + vec2( 0.0, e ), fr, tB, 0.37 ) - flowH( lp - vec2( 0.0, e ), fr, tB, 0.37 ), wgt );
-        float amp = ( 0.45 + 0.6 * riffle + 0.7 * nearStone ) * smoothstep( 0.0, 0.12, wDepth ) / ( 2.0 * e ) * 0.1;
-        vec2 g = vec2( gx, gy ) * amp;
+        vec2 g = mix( flowSlope(lp, fr, ph0 * cycle, 0.0), flowSlope(lp, fr, ph1 * cycle, 0.37), wgt );
+        g *= ( 0.45 + 0.6 * riffle + 0.7 * nearStone ) * smoothstep( 0.0, 0.12, wDepth ) * 0.1;
         vec3 wN = normalize( vec3( - ( side.x * g.x + flow.x * g.y ), 1.0, - ( side.y * g.x + flow.y * g.y ) ) );
         vec2 rainUV = vEnvWorld.xz/4.0;
         vec2 rainDx = dFdx(rainUV), rainDy = dFdy(rainUV);
@@ -158,7 +186,8 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         }
         // Tea-stained forest water: light is absorbed along the view path through the water, so the bed shows in
         // the shallows and pools go dark olive-black; the scattered colour stays very low (sunlit water is never grey).
-        vec3 Vw = normalize( cameraPosition - vEnvWorld );
+        vec3 Vw = isOrthographic ? vec3(viewMatrix[0].z, viewMatrix[1].z, viewMatrix[2].z)
+                                 : normalize( cameraPosition - vEnvWorld );
         float path = wDepth / max( 0.25, Vw.y );
         float Tr = exp( - 2.4 * path );
         vec3 wCol = mix( mix( vec3( 0.075, 0.052, 0.022 ), vec3( 0.095, 0.07, 0.035 ), riffle ), vec3( 0.007, 0.009, 0.005 ), smoothstep( 0.2, 0.95, 1.0 - Tr ) );
@@ -188,15 +217,18 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
       .replace('#include <normal_fragment_maps>', 'normal = normalize( ( viewMatrix * vec4( wN, 0.0 ) ).xyz );')
       .replace('#include <lights_fragment_end>', /* glsl */`
         #include <lights_fragment_end>
-        // Reflections: the sky IBL, scaled from its diffuse-tuned intensity to a physical sky, times how much sky
-        // the point sees through the crowns; grazing rays see the dark forest wall instead of sky.
+        // Intersect the reflected ray with the canopy. Fade to the mean
+        // cover at grazing angles and before the streamed window runs out.
         {
-          vec3 Rw = reflect( - Vw, wN );
-          float skyView = smoothstep( 0.12, 0.6, Rw.y );
-          float skyVis = envSkyVisibility( vEnvWorld + vec3( 0.0, 1.0, 0.0 ) );
-          // Most of the hemisphere over a forest stream is crown: sky only through the gap, the rest canopy-dark.
-          vec3 forestWall = vec3( 0.05, 0.08, 0.04 );
-          reflectedLight.indirectSpecular *= uEnvBoost * mix( forestWall, vec3( 1.0 ), skyView * skyVis * 0.65 ) * ( 1.0 - foam );
+          vec3 Rw = reflect( -Vw, wN );
+          vec2 q = vEnvWorld.xz + Rw.xz * (25.0 / max(Rw.y, 0.15)) - uOrigin;
+          float edgeM = uGroundHalf - max(abs(q.x), abs(q.y));
+          float weight = smoothstep(0.15, 0.45, Rw.y) * smoothstep(0.0, 16.0, edgeM);
+          float mip = log2(1.0 + 25.0 * roughnessFactor * roughnessFactor * float(textureSize(uGround,0).x) / (2.0*uGroundHalf));
+          float cover = textureLod(uGround, q / (2.0*uGroundHalf) + 0.5, mip).b;
+          float gap = (1.0 - smoothstep(0.07, 0.72, cover)) * weight;
+          vec3 canopy = mix(vec3(0.075,0.105,0.052), vec3(0.032,0.055,0.028), mix(0.75, cover, weight));
+          reflectedLight.indirectSpecular *= uEnvBoost * mix(canopy, vec3(0.68), gap) * (1.0 - foam);
           // Sky seen through a canopy gap is paler and greener than the open-sky IBL: desaturate it.
           float rl = dot( reflectedLight.indirectSpecular, vec3( 0.2126, 0.7152, 0.0722 ) );
           reflectedLight.indirectSpecular = mix( vec3( rl ) * vec3( 1.0, 1.04, 0.86 ), reflectedLight.indirectSpecular, 0.35 );

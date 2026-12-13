@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { simplex4d } from 'math/noise';
 import { rng } from './shared';
 
 // Procedural textures drawn once at startup. No image assets ship with the
@@ -12,6 +13,65 @@ function canvas(w: number, h: number): [HTMLCanvasElement, Ctx] {
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   return [c, c.getContext('2d', { willReadFrequently: true })!];
+}
+
+const linear = Float32Array.from({ length: 256 }, (_, i) => new THREE.Color().setRGB(i/255, 0, 0, THREE.SRGBColorSpace).r);
+const srgb = Uint8Array.from({ length: 4097 }, (_, i) => Math.round(new THREE.Color(i/4096, 0, 0).convertLinearToSRGB().r * 255));
+
+/** Box-filter in linear light. Treat alpha as area, carrying the two
+ * discarded bits to the next texel in the same cell. Stop before the
+ * petiole margins disappear and neighbouring cells start to bleed. */
+export function leafMips(data: Uint8Array, width: number) {
+  const levels = [{ data, width, height: width }];
+  while (width > 64) {
+    const size = width / 2, cell = size / 2;
+    const next = new Uint8Array(size * size * 4);
+    for (let cy = 0; cy < size; cy += cell) for (let cx = 0; cx < size; cx += cell) {
+      let remainder = 2;
+      for (let y = cy; y < cy + cell; y++) for (let x = cx; x < cx + cell; x++) {
+        const dst = (y * size + x) * 4, a = (y * width + x) * 8, b = a + width * 4;
+        for (let c = 0; c < 3; c++) {
+          const sum = linear[data[a+c]] + linear[data[a+4+c]] + linear[data[b+c]] + linear[data[b+4+c]];
+          next[dst+c] = srgb[Math.round(sum * 1024)];
+        }
+        const alpha = data[a+3] + data[a+7] + data[b+3] + data[b+7] + remainder;
+        next[dst+3] = alpha >> 2;
+        remainder = alpha & 3;
+      }
+    }
+    data = next; width = size;
+    levels.push({ data, width, height: width });
+  }
+  return levels;
+}
+
+/** Support lines around the sparse shoot in cell 1. Each nonzero texel
+ * contributes its entire bilinear footprint, including at the coarsest
+ * level. Interpolating two consecutive levels cannot escape this hull. */
+export function shootHull(atlas: THREE.Texture): [number, number][] | undefined {
+  let left = 1, right = 1, cutL = 1, cutR = 1, top = 0;
+  for (const mip of atlas.mipmaps) {
+    if (!('data' in mip) || !(mip.data instanceof Uint8Array)) return;
+    const n = mip.width / 2;
+    let alpha = 0;
+    for (let y = 0; y < n; y++) {
+      let lo = n, hi = -1;
+      for (let x = 0; x < n; x++) {
+        const a = mip.data[4 * ((n+y)*mip.width + n+x) + 3];
+        if (a) { alpha += a; lo = Math.min(lo,x); hi = x; }
+      }
+      if (hi < lo) continue;
+      const u = (lo - 0.5) / n, r = (n - hi - 1.5) / n, v = (y - 0.5) / n;
+      left = Math.min(left, u); right = Math.min(right, r); top = Math.max(top, (y + 1.5) / n);
+      cutL = Math.min(cutL, u + v); cutR = Math.min(cutR, r + v);
+    }
+    if (alpha > 0.3 * 255 * n * n) return;
+  }
+  left = Math.max(0, left); right = Math.max(0, right); top = Math.min(1, top);
+  const a = cutL - left, b = cutR - right;
+  if (a <= 0 || b <= 0 || a >= top || b >= top || cutL + cutR >= 1) return;
+  if (top * (1 - left - right) - (a*a + b*b) / 2 > 0.90) return;
+  return [[cutL, 0], [1-cutR, 0], [1-right, b], [1-right, top], [left, top], [left, a]];
 }
 
 /** Converts a canvas to a DataTexture whose transparent texels carry the cell's mean leaf colour. */
@@ -40,7 +100,8 @@ function bledTexture(c: HTMLCanvasElement, cells: number): THREE.DataTexture {
   for (let y = 0; y < c.height; y++) flipped.set(d.subarray(y * row, (y + 1) * row), (c.height - 1 - y) * row);
   const texture = new THREE.DataTexture(flipped, c.width, c.height, THREE.RGBAFormat);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.generateMipmaps = true;
+  texture.mipmaps = leafMips(flipped, c.width);
+  texture.generateMipmaps = false;
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.magFilter = THREE.LinearFilter;
   texture.anisotropy = 4;
@@ -84,11 +145,58 @@ function twig(ctx: Ctx, x0: number, y0: number, x1: number, y1: number, w: numbe
   ctx.beginPath(); ctx.moveTo(x0, y0); ctx.quadraticCurveTo((x0 + x1) / 2 + (y1 - y0) * 0.1, (y0 + y1) / 2, x1, y1); ctx.stroke();
 }
 
+// Fixed stream starts in the original atlas: 16 × (2 + 23 × 5) draws,
+// 14 × (2 + 28 × 5) draws, then the fern's 26 × 2 × 7 × 2 draws.
+const CELL_START = [0, 1872, 3860, 4588];
+
+// A shoot enters from the lower edge and bends toward the light. Stagger
+// secondary stems on alternating sides. The colour and relief calls traverse
+// exactly the same segments, including the bare petiole before each blade.
+function shoot(ctx: Ctx, small: boolean, r: () => number, relief: boolean) {
+  const branches = small ? 17 : 15;
+  const spine = (v: number) => 228 + 62 * v - 18 * Math.sin(v * Math.PI * 1.7);
+  let x0 = spine(0), y0 = 492;
+  for (let j = 0; j < branches; j++) {
+    const t = j / (branches - 1);
+    const side = j % 2 ? -1 : 1;
+    const x = spine(t), y = 455 - t * 330 + 6 * Math.sin(j * 1.9);
+    twig(ctx, x0, y0, x, y, 5 - 3.5 * t, relief);
+    x0 = x; y0 = y;
+    const spread = (side > 0 ? 446 - x : x - 63) * (0.64 + 0.36 * Math.sin(Math.PI * (t + 0.04)));
+    const dx = side * spread * (0.79 + r() * 0.22);
+    const dy = -(38 + 63 * (1 - t) + r() * 24 + 23 * Math.sin(j * 2.51) * (1 - t));
+    const length = Math.hypot(dx, dy);
+    const pairs = Math.round(length / (small ? 15 : 18));
+    const hue = 83 + r() * 17;
+    const light = 56 + 8 * t + r() * 7;
+    // Sample the same quadratic as twig() so even the inner leaflets connect.
+    twig(ctx, x, y, x + dx, y + dy, small ? 1.5 : 2.1, relief);
+    for (let k = 0; k <= pairs * 2; k++) {
+      const u = 0.09 + 0.91 * k / (2 * pairs);
+      const px = x + u * dx + 0.2 * u * (1-u) * dy, py = y + u * dy;
+      const a = Math.atan2(dy, dx + 0.2 * (1-2*u) * dy)
+        + (k === pairs * 2 ? 0 : (k % 2 ? 1 : -1) * (0.60 + r() * 0.60));
+      const gap = (small ? 3 : 5) + r() * 4;
+      const bx = px + gap * Math.cos(a), by = py + gap * Math.sin(a);
+      twig(ctx, px, py, bx, by, small ? 0.9 : 1.2, relief);
+      const len = (small ? 20.38 : 39.5) * (0.78 + r() * 0.42);
+      leaf(ctx, bx, by, a, len, len * (0.29 + r() * 0.10), light + r() * 10, hue + r() * 7, small ? 0.7 : 0.5, 28, relief);
+    }
+  }
+  const tipX = x0 - 17, tipY = 65;
+  twig(ctx, x0, y0, tipX, tipY, 1.8, relief);
+  for (let i = 0; i <= 5; i++) {
+    const t = i / 5, angle = i === 5 ? -1.9 : i % 2 ? -0.95 : -2.5;
+    leaf(ctx, x0 - 17 * t - 12 * t * (1-t), y0 + t * (tipY - y0), angle,
+      small ? 22 : 35, small ? 7 : 11, 65 + r() * 10, 86 + r() * 8, 0.6, 28, relief);
+  }
+}
+
 /**
  * 2×2 foliage atlas, 2048² (G5 D1: cells of 1024², drawn at 2× from the same 512-unit design, so close-ups hold
  * twice the texel density; +16 MB with mips, approved). Cells (u,v from bottom-left):
- * 0 (0,1 top-left): broadleaf spray (figs, Pterygota, Mimusops)
- * 1 (1,1 top-right): small-leaf dense spray (Celtis, Chrysophyllum, Uvariopsis)
+ * 0 (0,1 top-left): broadleaf shoot (figs, Pterygota, Mimusops)
+ * 1 (1,1 top-right): small-leaf shoot (Celtis, Chrysophyllum, Uvariopsis)
  * 2 (0,0 bottom-left): fern frond, rachis along +v
  * 3 (1,0 bottom-right): broad understory herb blades (Marantaceae-like), base at v = 0
  */
@@ -100,37 +208,13 @@ function paintLeaves(seed: number, scale: number, relief: boolean) {
   const S = 512;
   const [c, ctx] = canvas(S * 2 * scale, S * 2 * scale);
   ctx.scale(scale, scale);
-  const r = rng(seed);
-  // Cell 0: broadleaf spray. Leaves are ~6% of the card so close views read at a believable scale
-  // (a 4 m clump card carries ~25 cm leaves), and dense enough to hold a solid crown from above.
-  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, S, S); ctx.clip();
-  for (let i = 0; i < 16; i++) {
-    const a = i / 16 * Math.PI * 2 + r() * 0.4;
-    const len = S * (0.3 + r() * 0.15);
-    const ex = S / 2 + Math.cos(a) * len; const ey = S / 2 + Math.sin(a) * len;
-    twig(ctx, S / 2, S / 2, ex, ey, 2.4, relief);
-    for (let k = 0; k < 10; k++) {
-      const t = 0.22 + k * 0.08;
-      const lx = S / 2 + Math.cos(a) * len * t; const ly = S / 2 + Math.sin(a) * len * t;
-      for (const side of [-1, 1]) leaf(ctx, lx, ly, a + side * (0.55 + r() * 0.5), 26 + r() * 16, 10 + r() * 5, 60 + r() * 18, 80 + r() * 16, 0.5, 26, relief);
-    }
-    for (let k = 0; k < 3; k++) leaf(ctx, ex, ey, a + (r() - 0.5) * 0.9, 30 + r() * 14, 11 + r() * 4, 62 + r() * 14, 82 + r() * 14, 0.5, 26, relief);
+  for (let cell = 0; cell < 2; cell++) {
+    ctx.save(); ctx.translate(cell * S, 0);
+    ctx.beginPath(); ctx.rect(0, 0, S, S); ctx.clip();
+    shoot(ctx, cell === 1, rng(seed, CELL_START[cell]), relief);
+    ctx.restore();
   }
-  ctx.restore();
-  // Cell 1: dense small leaves.
-  ctx.save(); ctx.beginPath(); ctx.rect(S, 0, S, S); ctx.clip();
-  for (let i = 0; i < 14; i++) {
-    const a = i / 14 * Math.PI * 2 + r() * 0.5;
-    const len = S * (0.32 + r() * 0.14);
-    const ex = S * 1.5 + Math.cos(a) * len; const ey = S / 2 + Math.sin(a) * len;
-    twig(ctx, S * 1.5, S / 2, ex, ey, 1.8, relief);
-    for (let k = 0; k < 14; k++) {
-      const t = 0.14 + k * 0.062;
-      const lx = S * 1.5 + Math.cos(a) * len * t; const ly = S / 2 + Math.sin(a) * len * t;
-      for (const side of [-1, 1]) leaf(ctx, lx, ly, a + side * (0.7 + r() * 0.4), 16 + r() * 9, 6 + r() * 3, 58 + r() * 18, 80 + r() * 20, 0.7, 26, relief);
-    }
-  }
-  ctx.restore();
+  let r = rng(seed, CELL_START[2]);
   // Cell 2: fern frond, tip toward top of the canvas cell (v = 1).
   ctx.save(); ctx.beginPath(); ctx.rect(0, S, S, S); ctx.clip();
   const cx = S / 2;
@@ -150,6 +234,7 @@ function paintLeaves(seed: number, scale: number, relief: boolean) {
   }
   ctx.restore();
   // Cell 3: broad herb blades rising from the base.
+  r = rng(seed, CELL_START[3]);
   ctx.save(); ctx.beginPath(); ctx.rect(S, S, S, S); ctx.clip();
   for (let i = 0; i < 5; i++) {
     const a = -Math.PI / 2 + (i - 2) * 0.42 + (r() - 0.5) * 0.2;
@@ -223,6 +308,42 @@ export function createLeafDetail(seed: number): THREE.DataTexture {
   return dataAtlas(packLeafDetail(pixels, c.width), c.width, false);
 }
 
+// Two scrolling layers share a periodic height field. Increase the torus radius
+// for the 2.3x octave, never the angle (a fractional turn would leave a seam).
+export function createWaterSlopes(seed: number): THREE.DataTexture {
+  const size = 256, height = new Float32Array(size * size);
+  const noise = [simplex4d.create(seed), simplex4d.create(seed + 7919)];
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const u = x * 2 * Math.PI / size, v = y * 2 * Math.PI / size;
+    let h = 0;
+    for (let i = 0; i < 2; i++) {
+      let f = i ? 0.70 * 2.3 : 0.35;
+      let weight = (i ? 0.35 : 0.65) * 0.5 / 1.875;
+      for (let j = 0; j < 4; j++, f *= 2, weight *= 0.5) {
+        h += weight * simplex4d.sample(noise[i], Math.cos(u)*f, Math.sin(u)*f, Math.cos(v)*f, Math.sin(v)*f);
+      }
+    }
+    height[y * size + x] = h;
+  }
+  // Central differences over ±8 cm in ribbon metres, as in the original
+  // shader. RG are the broad slopes, BA the fine slopes (before their gain).
+  const data = new Uint8Array(size * size * 4);
+  const mask = size - 1;
+  const at = (x: number, y: number) => height[(y & mask) * size + (x & mask)];
+  const scales = [0.07, 0.04, 0.17, 0.1];
+  for (let c = 0; c < 4; c++) {
+    const d = scales[c] * size * 0.08, k = Math.floor(d), f = d - k;
+    const dx = 1 - c % 2, dy = c % 2;
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      const a = at(x + dx*k, y + dy*k) - at(x - dx*k, y - dy*k);
+      const b = at(x + dx*(k+1), y + dy*(k+1)) - at(x - dx*(k+1), y - dy*(k+1));
+      const slope = THREE.MathUtils.lerp(a, b, f) / 0.16;
+      data[4 * (y * size + x) + c] = THREE.MathUtils.clamp(Math.round(128 + slope * 127), 0, 255);
+    }
+  }
+  return dataAtlas(data, size, true);
+}
+
 const wrapDelta = (d: number) => d - 256 * Math.floor(d / 256 + 0.5);
 
 export function rainDrops(seed: number) {
@@ -264,9 +385,12 @@ export function createRainAtlas(seed: number): THREE.DataTexture {
 }
 
 /** Pale, lichen-flecked bark typical of Kibale canopy trees, tileable horizontally and vertically. */
-export function createBarkTexture(seed: number): THREE.CanvasTexture {
+export function createBarkTextures(seed: number) {
   const W = 256, H = 512;
   const [c, ctx] = canvas(W, H);
+  const [, height] = canvas(W, H);
+  height.fillStyle = '#808080';
+  height.fillRect(0, 0, W, H);
   const r = rng(seed);
   ctx.fillStyle = '#8a8070';
   ctx.fillRect(0, 0, W, H);
@@ -275,45 +399,47 @@ export function createBarkTexture(seed: number): THREE.CanvasTexture {
     ctx.fillStyle = `rgba(${v}, ${v * 0.93}, ${v * 0.82}, 0.18)`;
     ctx.fillRect(r() * W, r() * H, 2 + r() * 6, 3 + r() * 14);
   }
-  // Vertical fissures, drawn twice across the seam so they tile.
+  // Repeat the same meandering fissure and its raised lip across both seams.
   for (let i = 0; i < 34; i++) {
-    const x = r() * W; const w = 1 + r() * 3;
-    const y0 = r() * H; const len = 60 + r() * 260;
-    for (const off of [0, -W, W]) for (const offY of [0, -H, H]) {
-      ctx.strokeStyle = `rgba(40, 32, 24, ${0.35 + r() * 0.3})`;
-      ctx.lineWidth = w;
-      ctx.beginPath();
-      ctx.moveTo(x + off, y0 + offY);
-      let px = x + off;
-      for (let t = 1; t <= 8; t++) { px += (r() - 0.5) * 6; ctx.lineTo(px, y0 + offY + len * t / 8); }
-      ctx.stroke();
+    const x = r() * W, w = 1 + r() * 3, y = r() * H, len = 60 + r() * 260;
+    const path = new Path2D();
+    let px = x;
+    path.moveTo(x, y);
+    for (let t = 1; t <= 8; t++) {
+      px += (r() - 0.5) * 6;
+      path.lineTo(px, y + len * t / 8);
+    }
+    const depth = 0.35 + r() * 0.3;
+    for (const dx of [0, -W, W]) for (const dy of [0, -H]) {
+      for (const layer of [ctx, height]) {
+        layer.save(); layer.translate(dx, dy);
+        layer.strokeStyle = layer === height ? '#909090' : 'rgba(196,174,146,0.2)';
+        layer.lineWidth = w + 2; layer.stroke(path);
+        layer.strokeStyle = layer === height ? `rgba(32,32,32,${depth})` : `rgba(40,32,24,${depth})`;
+        layer.lineWidth = w; layer.stroke(path);
+        layer.restore();
+      }
     }
   }
-  // Lichen and moss blotches.
+  // Freeze the ridge height field here. Pale crust changes albedo only.
+  const normal = barkNormal(height.getImageData(0, 0, W, H));
   for (let i = 0; i < 60; i++) {
     const x = r() * W, y = r() * H, rad = 4 + r() * 16;
-    const lichen = r() > 0.35;
+    const lichen = r() > 0.35, ry = rad * (0.6 + r()), angle = r() * 3;
     ctx.fillStyle = lichen ? `rgba(196, 198, 176, ${0.18 + r() * 0.25})` : `rgba(70, 92, 44, ${0.25 + r() * 0.3})`;
-    for (const off of [0, -W, W]) { ctx.beginPath(); ctx.ellipse(x + off, y, rad, rad * (0.6 + r()), r() * 3, 0, Math.PI * 2); ctx.fill(); }
+    for (const dx of [0, -W, W]) for (const dy of [0, -H, H]) {
+      ctx.beginPath(); ctx.ellipse(x + dx, y + dy, rad, ry, angle, 0, Math.PI * 2); ctx.fill();
+    }
   }
   const texture = new THREE.CanvasTexture(c);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
   texture.anisotropy = 4;
-  return texture;
+  return { albedo: texture, normal };
 }
 
-/**
- * Bark relief (G5 D3): a tangent-space normal map from the bark texture's luminance (fissures low, lichen raised),
- * tileable like the texture it follows. Deterministic per seed (same canvas).
- */
-export function createBarkNormal(bark: THREE.CanvasTexture, strength = 3.2): THREE.DataTexture {
-  const src = bark.image as HTMLCanvasElement;
-  const W = src.width, H = src.height;
-  const d = src.getContext('2d')!.getImageData(0, 0, W, H).data;
-  const lum = new Float32Array(W * H);
-  for (let i = 0; i < W * H; i++) lum[i] = (d[i * 4] * 0.3 + d[i * 4 + 1] * 0.59 + d[i * 4 + 2] * 0.11) / 255;
-  const L = (x: number, y: number) => lum[((y + H) % H) * W + ((x + W) % W)];
+function barkNormal({ width: W, height: H, data: d }: ImageData, strength = 3.2): THREE.DataTexture {
+  const L = (x: number, y: number) => d[4 * (((y + H) % H) * W + ((x + W) % W))] / 255;
   const out = new Uint8Array(W * H * 4);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
     const dx = (L(x + 1, y) - L(x - 1, y)) * strength, dy = (L(x, y + 1) - L(x, y - 1)) * strength;
@@ -332,7 +458,7 @@ export function createBarkNormal(bark: THREE.CanvasTexture, strength = 3.2): THR
 }
 
 /** Leaf litter albedo (RGB) with a height channel (A) for detail normals; tiles seamlessly. */
-export function createLitterTextures(seed: number): { albedo: THREE.CanvasTexture; normal: THREE.DataTexture } {
+export function createLitterTextures(seed: number) {
   const S = 512;
   const [c, ctx] = canvas(S, S);
   const [hc, hctx] = canvas(S, S);
@@ -378,7 +504,18 @@ export function createLitterTextures(seed: number): { albedo: THREE.CanvasTextur
   normal.minFilter = THREE.LinearMipmapLinearFilter;
   normal.magFilter = THREE.LinearFilter;
   normal.needsUpdate = true;
-  return { albedo, normal };
+  const rgb = ctx.getImageData(0, 0, S, S).data;
+  return { albedo, normal, mean: litterMean(rgb, nd) };
+}
+
+/** The coarse limit of the two linear-filtered tiles. Alpha stores height. */
+export function litterMean(rgb: Uint8ClampedArray, normals: Uint8Array) {
+  const mean = new THREE.Vector4(0, 0, 0, 0);
+  for (let i = 0; i < rgb.length; i += 4) {
+    mean.x += linear[rgb[i]]; mean.y += linear[rgb[i+1]]; mean.z += linear[rgb[i+2]];
+    mean.w += normals[i+3] / 255;
+  }
+  return mean.multiplyScalar(4 / rgb.length);
 }
 
 export function packLitterNormals(hd: Uint8ClampedArray, S: number) {

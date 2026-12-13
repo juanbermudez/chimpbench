@@ -101,7 +101,8 @@ test('hysteresis: a cell joins inside GUARD_IN and leaves only beyond GUARD_OUT'
 
 import { createCuller } from '../src/render/env/cells';
 import { Owner, createSharedUniforms, patchMaterial, prefixUploader, rng, type PatchOptions } from '../src/render/env/shared';
-import { createFeeding, crownTag, selectedBranch, vegetationFromTextures, type FeedSource } from '../src/render/env/vegetation';
+import { leafMips, shootHull } from '../src/render/env/textures';
+import { barkWraps, createFeeding, crownTag, selectedBranch, shootFrame, vegetationFromTextures, type FeedSource } from '../src/render/env/vegetation';
 import { createWorld } from '../src/simulation';
 
 function patched(material: THREE.Material) {
@@ -320,7 +321,8 @@ test('rooted blade profiles preserve seed draws, bounds, fern and litter UVs and
   const uv = kit.frond.getAttribute('uv');
   assert.ok(uv.array.every(v => v >= 0 && v <= 0.5));
   assert.ok(kit.frond.getAttribute('aBlade').array.every(v => v === 0));
-  assert.ok(kit.litterGeo.getAttribute('uv').array.every((v, i) => i % 2 ? v >= 0.53 && v <= 0.72 : v >= 0.28 && v <= 0.47));
+  assert.deepEqual([...kit.litterGeo.getAttribute('uv').array].map(v => v * 1024),
+    [268, 772, 436, 772, 268, 604, 436, 604]);
   const blade = kit.herb.getAttribute('aBlade'), pos = kit.herb.getAttribute('position');
   assert.equal(kit.herb.index!.count, 72);
   for (let i = 0; i < pos.count; i++) {
@@ -432,4 +434,88 @@ test('only eligible drawn foragers move their host, with deterministic caps, rel
   assert.equal(u.uFeedCount.value, 0);
   assert.deepEqual(u.uBend.value[0].toArray(), [8, 2, 4, 6]);
   lanes.forEach((lane, i) => assert.equal(lane, u.uFeed.value[i]));
+});
+
+test('projected shoot axes follow the outer limb and remain orthonormal at the poles', () => {
+  const limb = new THREE.Vector3(2, 1, -1);
+  for (const normal of [new THREE.Vector3(0,1,0), new THREE.Vector3(0,-1,0), new THREE.Vector3(1,2,3), limb.clone()]) {
+    for (const axis of [limb, normal]) {
+      const frame = shootFrame(normal, axis, new THREE.Matrix4());
+      const x = new THREE.Vector3(), y = new THREE.Vector3(), z = new THREE.Vector3();
+      frame.extractBasis(x,y,z);
+      assert.ok(Math.abs(frame.determinant() - 1) < 1e-10);
+      assert.ok(z.distanceTo(normal.clone().normalize()) < 1e-10);
+      assert.ok(Math.abs(y.dot(z)) < 1e-10);
+      const projected = axis.clone().projectOnPlane(z);
+      if (projected.lengthSq() > 1e-8) assert.ok(y.distanceTo(projected.normalize()) < 1e-10);
+    }
+  }
+});
+
+test('shoot mip area survives quantization and the sparse hull includes every bilinear footprint', () => {
+  const atlas = new THREE.Texture(), w = 1024, n = w / 2;
+  const data = new Uint8Array(w*w*4);
+  const random = rng(59);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    if (y > 22 && y < n-32 && Math.abs(x-n/2) < Math.min(0.61*y, n*0.34)) {
+      data[4*((n+y)*w+n+x)+3] = Math.floor(256 * random());
+    }
+  }
+  const levels = leafMips(data, w);
+  atlas.mipmaps = levels;
+  const hull = shootHull(atlas);
+  assert.ok(hull);
+  const edges = hull.map(([u, v], i) => {
+    const [nextU, nextV] = hull[(i + 1) % hull.length];
+    return { u, v, dx: nextU - u, dy: nextV - v };
+  });
+  let target = 0;
+  for (const mip of levels) {
+    let covered = 0;
+    const cell = mip.width / 2;
+    for (let y = 0; y < cell; y++) for (let x = 0; x < cell; x++) {
+      const a = mip.data[4*((cell+y)*mip.width+cell+x)+3];
+      if (!a) continue;
+      covered += a;
+      for (const { u, v, dx, dy } of edges) {
+        // The least signed distance over the square of filter support.
+        const d = dx*(y+0.5-v*cell) - dy*(x+0.5-u*cell) - Math.abs(dx) - Math.abs(dy);
+        assert.ok(d >= -1e-7);
+      }
+    }
+    const share = covered / (cell * cell * 255);
+    if (!target) target = share;
+    assert.ok(Math.abs(share / target - 1) <= 0.005);
+  }
+  const owner = new Owner();
+  const kit = vegetationFromTextures(48, shared(), owner, false, { atlas, leafDetail: atlas, bark: atlas, barkNormal: atlas });
+  assert.deepEqual(kit.crownGeometries.map(g => g.index!.count / 3), [10, 16]);
+  assert.equal(kit.shrubGeometry.index!.count / 3, 8);
+  assert.ok(kit.shrubGeometry.attributes.uv.array.every(value => value >= 0.5 && value <= 1));
+  for (const material of [kit.leafMaterial, kit.shrubMaterial, kit.leafDepth]) {
+    const fs = patched(material).fragmentShader;
+    assert.ok(fs.includes('floor(diffuseColor.a * sampleCount + jitter)') && !fs.includes('envMip *'));
+  }
+  data.fill(255);
+  atlas.mipmaps = leafMips(data, w);
+  assert.equal(shootHull(atlas), undefined);
+  owner.dispose(); atlas.dispose();
+});
+
+test('wood wraps by girth, shares the terrain sample for moss and dims only the key during shadow fade', () => {
+  assert.deepEqual([0.03,0.14,0.35,0.7,1.25].map(barkWraps), [1,1,2,4,7]);
+  const u = shared(), map = new THREE.Texture();
+  assert.equal(u.uShadowVis.value, 1);
+  const material = patchMaterial(new THREE.MeshStandardMaterial({ map, normalMap: map }), u,
+    { bark: true, forestAO: true, moss: 0.55, fade: 'wood' });
+  const { vertexShader: vs, fragmentShader: fs, uniforms } = patched(material);
+  assert.equal(uniforms.uShadowVis, u.uShadowVis);
+  assert.ok(vs.includes('aBarkUv.y + uv.y * length(instanceMatrix[1].xyz)') && vs.includes('vNormalMapUv = vMapUv'));
+  assert.ok(fs.includes('vEnvWorld.y - envTerrainY') && fs.includes('collar * 0.25'));
+  assert.equal(fs.match(/envSkyVisibility\(vEnvWorld,/g)?.length, 1);
+  assert.match(fs, /mix\(coverOcclusion, 1\.0, uShadowVis\)/);
+  assert.match(fs, /#if UNROLLED_LOOP_INDEX == 0\s+directLight.color \*= envKeyVisibility;/);
+  u.uShadowVis.value = 0;
+  assert.equal(patched(material).fragmentShader, fs);
+  map.dispose(); material.dispose();
 });

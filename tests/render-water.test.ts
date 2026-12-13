@@ -83,9 +83,9 @@ test('a site on the stream bank has no pool, and the 160 m map has none', () => 
 });
 
 import { BIPLANAR_GLSL, RAIN_GLSL, patchMaterial } from '../src/render/env/shared';
-import { createCanopyMaterial, createGroundMaterial } from '../src/render/env/terrain';
+import { brokenLogGeometry, createCanopyMaterial, createGroundMaterial } from '../src/render/env/terrain';
 import { createOverviewCanopy } from '../src/render/env/overview';
-import { createRainAtlas, packLeafDetail, packLitterNormals } from '../src/render/env/textures';
+import { createRainAtlas, createWaterSlopes, litterMean, packLeafDetail, packLitterNormals } from '../src/render/env/textures';
 
 function patched(material: THREE.Material) {
   const lib = material instanceof THREE.MeshDepthMaterial ? THREE.ShaderLib.depth : THREE.ShaderLib.standard;
@@ -98,8 +98,10 @@ function patched(material: THREE.Material) {
 test('water windows borrow one atlas, own independent circular emitters and debug the final current', () => {
   const terrain = windowAt(field, 0, 0), atlas = createRainAtlas(95);
   terrain.rainAtlas = atlas;
+  const slopes = terrain.waterSlopes = createWaterSlopes(97);
   let disposed = 0;
   atlas.addEventListener('dispose', () => disposed++);
+  slopes.addEventListener('dispose', () => disposed++);
   const owners = [new Owner(), new Owner()];
   const [a, b] = owners.map(owner => createWater(terrain, uniforms, owner, true, 164));
   assert.equal(uniforms.uDebugFlow.value, 0);
@@ -108,6 +110,12 @@ test('water windows borrow one atlas, own independent circular emitters and debu
     assert.ok(m instanceof THREE.MeshStandardMaterial);
     const shader = patched(m), fs = shader.fragmentShader;
     assert.equal(shader.uniforms.uRainAtlas.value, atlas);
+    assert.equal(shader.uniforms.uWaterSlopes.value, slopes);
+    assert.equal(fs.match(/texture2D\( uWaterSlopes/g)?.length, 2);
+    assert.equal(fs.match(/flowSlope\(lp/g)?.length, 2);
+    assert.ok(!fs.includes('flowH(') && fs.includes('fr*t*1.4'));
+    assert.ok(fs.includes('isOrthographic ? vec3(viewMatrix') && fs.includes('textureLod(uGround'));
+    assert.ok(fs.includes('25.0 / max(Rw.y, 0.15)') && fs.includes('smoothstep(0.0, 16.0, edgeM)'));
     assert.equal(shader.uniforms.uDebugFlow, uniforms.uDebugFlow);
     assert.ok(fs.includes(RAIN_GLSL) && fs.includes('speed / 1.02') && fs.includes('dot(fw,flow) < cos(radians(20.0))'));
     assert.ok(fs.includes('pool ? vec3(0.5,0.5,0.0)') && fs.includes('vec3(1.0,0.0,1.0)'));
@@ -134,8 +142,8 @@ test('water windows borrow one atlas, own independent circular emitters and debu
   assert.equal(br[1].w, 0);
   owners.forEach(o => o.dispose());
   assert.equal(disposed, 0);
-  atlas.dispose();
-  assert.equal(disposed, 1);
+  atlas.dispose(); slopes.dispose();
+  assert.equal(disposed, 2);
 });
 
 test('leaf relief flips once, stays inside cells and erodes coverage twice', () => {
@@ -166,9 +174,13 @@ test('leaf relief flips once, stays inside cells and erodes coverage twice', () 
 
 test('ground shares one hex height sample with its normals, keeps wet masks and projects steep surfaces', () => {
   const owner = new Owner(), texture = new THREE.Texture();
-  const ground = createGroundMaterial(uniforms, owner, { albedo: texture, normal: texture }, texture);
+  const ground = createGroundMaterial(uniforms, owner, { albedo: texture, normal: texture, mean: new THREE.Vector4() }, texture);
   const fs = patched(ground).fragmentShader;
   assert.match(ground.customProgramCacheKey(), /:mgogo-ground-v5$/);
+  const branch = fs.indexOf('if (fine > 0.0)');
+  assert.ok(fs.indexOf('gDx = dFdx(vEnvWorld)') < branch && branch < fs.indexOf('gHexSetup(tileUv)'));
+  assert.ok(fs.includes('vec4(0.5, 0.5, 1.0, uLitterMean.a)'));
+  assert.ok(!fs.slice(fs.indexOf('vec4 gHexSample'), fs.indexOf('void main()')).includes('dFdx'));
   assert.equal(fs.match(/gHexSample\( uLitterN/g)?.length, 1);
   assert.equal(fs.match(/textureGrad\( uLitterN/g)?.length, 2);
   assert.ok(fs.includes('gDx.xz/0.6') && fs.includes('gDy.xz/0.17'));
@@ -176,7 +188,7 @@ test('ground shares one hex height sample with its normals, keeps wet masks and 
   assert.ok(fs.includes('envSplat(p,vec4(litterH') && fs.includes('if (slopeProj > 0.4)'));
   assert.ok(fs.includes('outgoingLight = vec3(gd.r,gTrail,gPuddle)'));
   assert.ok(fs.indexOf('0.12, gPuddle') < fs.indexOf('roughnessFactor * 0.42'));
-  assert.ok(fs.indexOf('vec3( 0.35 )') < fs.indexOf('envSkyVisibility(vEnvWorld, localCover)'));
+  assert.ok(fs.indexOf('vec3( 0.35 )') < fs.indexOf('indirectDiffuse *= envSky'));
   const log = patchMaterial(new THREE.MeshStandardMaterial({ map: texture, normalMap: texture }), uniforms, { log: true, fade: 'wood' });
   const shader = patched(log);
   assert.equal(shader.fragmentShader.match(/envTap\(map,/g)?.length, 2);
@@ -273,4 +285,92 @@ test('only the three field canopies address global fruit texels before discard a
   assert.equal(bytes(1024) + bytes(256), 5941928);
   assert.equal(bytes(1024) + bytes(256) + bytes(512), 7340028);
   owner.dispose();
+});
+
+test('turning, widening ford has a common UV gradient on both sides of its diagonal', () => {
+  const owner = new Owner(), t = windowAt(field, 0, 0);
+  const river = { points: [new THREE.Vector3(7,0,3), new THREE.Vector3(11,0,4)],
+    tangents: [new THREE.Vector3(1,0,0), new THREE.Vector3(0.96,0,0.28)], lengths: [12,16], halfWidth: [1,3], width: 1 };
+  const w = createWater({ ...t, pools: [], river }, uniforms, owner);
+  const { attributes: a, index } = w.mesh.geometry;
+  const point = (i: number) => new THREE.Vector2(a.position.getX(i), a.position.getZ(i));
+  const mid = point(1).lerp(point(2), 0.5);
+  const uv = (triangle: number, p: THREE.Vector2) => {
+    const i = index!.getX(triangle * 3 + 2);
+    const rowData = (attr: typeof a.aPrev) => new THREE.Vector4(attr.getX(i), attr.getY(i), attr.getZ(i), attr.getW(i));
+    const start = rowData(a.aPrev), end = rowData(a.aFrame);
+    const d = (v: THREE.Vector4) => (p.x - v.x) * v.z + (p.y - v.y) * v.w;
+    const f = d(start) / (d(start) - d(end));
+    const row = start.lerp(end, f);
+    return new THREE.Vector2(((p.y-row.y)*row.z - (p.x-row.x)*row.w) / Math.hypot(row.z,row.w),
+      THREE.MathUtils.lerp(a.aSpan.getX(i), a.aSpan.getY(i), f));
+  };
+  for (const axis of [new THREE.Vector2(1,0), new THREE.Vector2(0,1)]) {
+    const e = 1e-5;
+    const first = uv(0, mid).sub(uv(0, mid.clone().addScaledVector(axis,-e))).divideScalar(e);
+    const second = uv(1, mid.clone().addScaledVector(axis,e)).sub(uv(1, mid)).divideScalar(e);
+    assert.ok(first.distanceTo(second) < 1e-5);
+  }
+  for (const i of [0,1,2,3]) {
+    const expected = new THREE.Vector2((i % 2 ? 1 : -1) * (i < 2 ? 3.2 : 5.2), i < 2 ? 12 : 16);
+    assert.ok(uv(i < 2 ? 0 : 1, point(i)).distanceTo(expected) < 1e-6);
+  }
+  const shader = patched(w.mesh.material as THREE.Material).fragmentShader;
+  assert.ok(shader.includes('flat in vec4 vFrame, vPrev, vSpan') && shader.includes('float across = lp.x'));
+  owner.dispose();
+});
+
+test('both packed slope fields wrap like interior samples and have no net flow bias', () => {
+  const slopes = createWaterSlopes(97);
+  assert.equal(slopes.wrapS, THREE.RepeatWrapping);
+  assert.equal(slopes.wrapT, THREE.RepeatWrapping);
+  assert.equal(slopes.minFilter, THREE.LinearMipmapLinearFilter);
+  const { width: w, data } = slopes.image;
+  assert.ok(data);
+  for (let c = 0; c < 4; c++) {
+    const at = (x: number, y: number) => data[4 * ((y % w) * w + x % w) + c] - 128;
+    let sum = 0, energy = 0, interior = 0, seam = 0;
+    for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) {
+      const v = at(x,y);
+      sum += v; energy += v*v;
+      const dx = Math.abs(v - at(x+1,y)), dy = Math.abs(v - at(x,y+1));
+      interior += dx + dy;
+      if (x === w-1) seam += dx;
+      if (y === w-1) seam += dy;
+    }
+    assert.ok(energy > w*w && Math.abs(sum) < 0.05*w*w);
+    assert.ok(seam * w < interior * 1.6 && seam * w > interior * 0.4);
+  }
+  slopes.dispose();
+});
+
+test('far litter uses the linear-light colour mean and independent packed height', () => {
+  const mean = litterMean(new Uint8ClampedArray([0,128,255,255, 255,128,0,255]), new Uint8Array([0,0,255,25, 22,20,220,75]));
+  assert.ok(Math.abs(mean.y - 0.21586) < 1e-5);
+  assert.deepEqual([mean.x, mean.z, mean.w], [0.5, 0.5, 50/255]);
+});
+
+test('both log ends have twelve distinct breaks, recessed cores and no open edges', () => {
+  const g = brokenLogGeometry(48), p = g.attributes.position;
+  const edges = new Map<string,number>();
+  for (let i = 0; i < g.index!.count; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      const a = g.index!.getX(i+k), b = g.index!.getX(i+(k+1)%3);
+      const key = [Math.min(a,b), Math.max(a,b)].join(',');
+      edges.set(key, (edges.get(key) ?? 0) + (a < b ? 1 : -1));
+    }
+  }
+  assert.ok([...edges.values()].every(n => n === 0));
+  for (const sign of [-1, 1]) {
+    const rim = new Set<number>();
+    let core = 0;
+    for (let i = 0; i < p.count; i++) {
+      const x = sign*p.getX(i), r = Math.hypot(p.getY(i), p.getZ(i));
+      if (x > 0.45 && r > 0.8) rim.add(x);
+      if (x > 0.30 && x < 0.40 && r < 0.2) core++;
+    }
+    assert.equal(rim.size, 12);
+    assert.equal(core, 1);
+  }
+  g.dispose();
 });
