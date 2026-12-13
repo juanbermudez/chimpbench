@@ -637,9 +637,9 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   { const baseKey = leafMaterial.customProgramCacheKey; leafMaterial.customProgramCacheKey = () => baseKey.call(leafMaterial) + ':w7-fruit-tint:v2'; }
   const shrubMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.7, alphaToCoverage: true }));
   // Perspective views drop the understory with distance (cells beyond; the last 8 m shrink): sub-pixel beyond ~45 m.
-  patchMaterial(shrubMaterial, uniforms, { wind: 'crown', leafDetail, keep: 0.5, far: SHRUB_FAR, wet: 0.8, cloud: true, foliage: true, forestAO: true });
+  patchMaterial(shrubMaterial, uniforms, { wind: 'crown', leafDetail, keep: 0.5, far: SHRUB_FAR, wet: 0.85, cloud: true, foliage: true, forestAO: true });
   const plantMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.66, alphaToCoverage: true }));
-  patchMaterial(plantMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, far: PLANT_FAR, wet: 0.8, cloud: true, forestAO: true, a2c: true, bend: true });
+  patchMaterial(plantMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, far: PLANT_FAR, wet: 0.85, cloud: true, forestAO: true, a2c: true, bend: true });
   const barkDepth = owner.own(new THREE.MeshDepthMaterial({ map: bark }));
   barkDepth.colorWrite = false;
   const barkMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', map: bark, normalMap: barkNormal, roughness: 0.93 }));
@@ -687,7 +687,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   }));
   patchMaterial(lianaMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: 0.35, forestAO: true });
   const nearMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.66, alphaToCoverage: true }));
-  patchMaterial(nearMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, wet: 0.8, cloud: true, forestAO: true, a2c: true, nearField: true, bend: true });
+  patchMaterial(nearMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, wet: 0.85, cloud: true, forestAO: true, a2c: true, nearField: true, bend: true });
   const litterMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, roughness: 0.9, alphaToCoverage: true }));
   patchMaterial(litterMaterial, uniforms, { wet: 0.9, cloud: true, forestAO: true, a2c: true, nearField: true, drape: true });
 
@@ -1355,6 +1355,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   if (field) yield;
 
   // Lianas: one merged tube mesh.
+  let lianasMesh: THREE.Mesh | null = null;
   if (lianaCurves.length || field) {
     // Each vine is its own keep-clear part of its tree: a capsule end to end, wide enough to hold its sag.
     const P = new THREE.Vector3(), A = new THREE.Vector3(), B = new THREE.Vector3(), L = new THREE.Line3();
@@ -1388,6 +1389,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const lianas = new THREE.Mesh(merged, kit.lianaMaterial);
     lianas.castShadow = true; lianas.receiveShadow = true;
     lianas.name = 'lianas';
+    lianasMesh = lianas;
     group.add(lianas);
   }
   if (field) yield;
@@ -1435,7 +1437,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     }
     uniforms.uEnvCoverage.value = quality === 'low' ? 0 : 1;
     uniforms.uLeafGain.value = quality === 'high' ? 1 : 0;
-    if (shrubKind.shadow) shrubKind.shadow.visible = quality === 'high';
+    if (shrubKind.shadow) shrubKind.shadow.visible = false;
   }
 
   let canopyMean = 0;
@@ -1475,6 +1477,10 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       else fruitMin.value.set((cam.top - cam.bottom) / cam.zoom / h, 0, CLUSTER_MIN_PX_STRATEGY, CLUSTER_MAX_SCALE_STRATEGY);
     } else fruitMin.value.set(0, 0, 0, 1);
     for (let i = 0; i < nearMeshes.length; i++) nearMeshes[i].visible = perspective && !nearMeshes[i].userData.hide;
+    const orthoCam = view?.camera as THREE.OrthographicCamera | undefined;
+    const orthoFar = !perspective && !!orthoCam?.isOrthographicCamera && (orthoCam.top - orthoCam.bottom) / orthoCam.zoom >= 55;
+    shrubMesh.visible = frondMesh.visible = herbMesh.visible = !orthoFar;
+    if (lianasMesh) lianasMesh.visible = !orthoFar;
     let dirty = culler.version !== fruitVersion;
     fruitVersion = culler.version;
     // The crop texels belong to whichever vegetation is drawn: a field window claims them on its first update.

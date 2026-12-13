@@ -201,7 +201,7 @@ function createShadowFit(key: THREE.DirectionalLight, direction: THREE.Vector3) 
     const y = Math.round((max.y + min.y) / (2 * dy)) * dy;
     // Extrude only toward the source. At grazing angles the caster can be
     // across the entire local terrain window. The back plane hugs receivers.
-    const reach = Math.min(440, (ceiling - floor) / Math.max(0.01, dir.y));
+    const reach = Math.min(220, (ceiling - floor) / Math.max(0.01, dir.y));
     const front = Math.ceil(max.z + reach) + 2, back = Math.floor(min.z) - 1;
     key.target.position.copy(right).multiplyScalar(x).addScaledVector(upL, y).addScaledVector(dir, back);
     key.position.copy(key.target.position).addScaledVector(dir, front - back);
@@ -350,7 +350,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   const flashPulses = [[0, 0.1, 1], [0.2, 0.08, 0.7], [0.38, 0.22, 1.1], [0.72, 0.14, 0.5]];
   let flashStart = -99;
   let lastLightning = NaN;
-  let fallbackNextFlash = 0;
+  let fallbackNextFlash = 4;
+  let prevElapsed = NaN;
 
   let requestedSize = key.shadow.mapSize.x;
   const fit = createShadowFit(key, uniforms.uKeyDir.value);
@@ -400,9 +401,9 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       // Lightning: new strike time from the sim, or a fallback cadence in storms if the sim has no strikes.
       if (Number.isNaN(lastLightning)) lastLightning = env.lightningAt;   // don't flash for a strike older than the view
       else if (env.lightningAt !== lastLightning) {
-        if (env.lightningAt >= 0) flashStart = frame.elapsed;
+        if (env.lightningAt >= 0 && Number.isFinite(prevElapsed) && frame.elapsed > prevElapsed) flashStart = frame.elapsed;
         lastLightning = env.lightningAt;
-      } else if (env.lightningAt < 0 && env.weather === 'storm' && frame.elapsed > fallbackNextFlash) {
+      } else if (env.lightningAt < 0 && env.weather === 'storm' && Number.isFinite(prevElapsed) && frame.elapsed > prevElapsed && frame.elapsed > fallbackNextFlash) {
         flashStart = frame.elapsed;
         fallbackNextFlash = frame.elapsed + 6 + Math.random() * 14;
       }
@@ -520,6 +521,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
         lastEnvTime = frame.elapsed;
       }
       sky.position.copy(frame.camera.position);
+      prevElapsed = frame.elapsed;
     },
     followShadowFitted(camera, target, maxSlice, groundYAt) {
       fit(camera, target, maxSlice, requestedSize, groundYAt);

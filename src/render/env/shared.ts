@@ -741,7 +741,7 @@ uniform int uKeepN;
 uniform vec4 uKeep[${MAX_KEEP}];
 float envGroundShadow(sampler2DShadow tex, vec2 size, float strength, float bias, float tight, vec4 coord) {
   float weight = uPcssWeight * smoothstep(0.0, 0.25, strength);
-  if (weight > 0.0 && uShadowPitch > 0.0) {
+  if (!isOrthographic && weight > 0.0 && uShadowPitch > 0.0) {
     float radius = clamp(0.00465 * max(0.0,uCanopyHeight-vEnvWorld.y) / uShadowPitch,1.5,8.0);
     float cotAlt = length(uKeyDir.xz) / max(0.04,uKeyDir.y);
     for (int j = 0; j < ${MAX_KEEP}; ++j) {
@@ -1042,14 +1042,15 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
       frag = frag.replace('#include <color_fragment>', /* glsl */`
         #include <color_fragment>
         ${opts.stone ? /* glsl */`
-        float stoneWet = 0.0;
+        float stoneWet = 0.0, stoneH = 0.0;
         {
           vec3 dx = dFdx(vEnvWorld), dy = dFdy(vEnvWorld);
           vec4 envS = envMineral(vEnvNormal,vEnvWorld,dx,dy);
           float crack = 1.0-smoothstep(0.008,0.045+fwidth(envS.r-envS.g),abs(envS.r-envS.g));
-          diffuseColor.rgb *= 1.0 - uBiome.z*crack*(0.24+0.2*envS.b);
+          stoneH = envS.r - crack * 0.6;
+          diffuseColor.rgb *= 1.0 - uBiome.z*crack*(0.38+0.22*envS.b);
           diffuseColor.rgb *= 0.55 + envS.r * 0.6 + ( envS.g - 0.5 ) * 0.35;
-          diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.1, 1.0, 0.85 ), envS.b );
+          diffuseColor.rgb = mix( diffuseColor.rgb * vec3( 0.84, 0.88, 0.94 ), diffuseColor.rgb * vec3( 1.04, 0.98, 0.88 ), envS.b );
         }` : ''}
         ${opts.moss ? /* glsl */`
         float localCover, envTerrainY, bankWet;
@@ -1062,23 +1063,38 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
             float runoff = texture2D(uNoise, vMapUv * vec2(2.0,0.12)).g;
             diffuseColor.rgb *= 1.0 - 0.18 * collar * smoothstep(0.55,0.78,runoff);
           #endif` : ''}
-          float envMoss = smoothstep( 0.15, 0.85, vEnvNormal.y + ( envN - 0.5 ) * 1.2 + collar * 0.25 );
+          float envMoss = ${opts.stone ? 'smoothstep( 0.45, 0.92, vEnvNormal.y + ( envN - 0.5 ) * 0.8 + collar * 0.15 )' : 'smoothstep( 0.15, 0.85, vEnvNormal.y + ( envN - 0.5 ) * 1.2 + collar * 0.25 )'};
           diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.16, 0.24, 0.07 ) * ( 0.7 + envN * 0.6 ), envMoss * ${moss} );
           ${opts.log || opts.stone ? `
           float band = abs(vEnvWorld.y - ${WATER_LEVEL.toFixed(2)} - 0.04 - (envN - 0.5) * 0.12);
           ${opts.stone ? `
           stoneWet = uBiome.z * smoothstep(0.3,0.85,bankWet) * (1.0-smoothstep(0.04,0.23,band));
-          float belt = stoneWet * smoothstep(0.30,0.66,envN);
-          diffuseColor.rgb = mix(diffuseColor.rgb,vec3(0.045,0.083,0.022),0.68*belt);` : ''}
+          float belt = stoneWet * smoothstep(0.48,0.82,envN);
+          diffuseColor.rgb *= mix(1.0, 0.58, stoneWet);
+          diffuseColor.rgb = mix(diffuseColor.rgb,vec3(0.055,0.09,0.03),0.45*belt);` : ''}
           diffuseColor.rgb *= 1.0 - 0.26 * smoothstep(0.6, 0.95, bankWet) * (1.0 - smoothstep(0.03, 0.14, band));` : ''}
         }` : ''}
         ${opts.drape ? 'diffuseColor.rgb *= 1.0 - 0.58 * envContact(vEnvWorld.xz);' : ''}
         diffuseColor.rgb *= 1.0 - uWet * ${wet} * 0.38;
       `);
+      if (opts.stone) frag = frag.replace('#include <normal_fragment_maps>', /* glsl */`
+        #include <normal_fragment_maps>
+        {
+          vec3 dPdx = dFdx( -vViewPosition ), dPdy = dFdy( -vViewPosition );
+          float dHdx = dFdx( stoneH ), dHdy = dFdy( stoneH );
+          vec3 r1 = cross( dPdy, normal ), r2 = cross( normal, dPdx );
+          float det = dot( dPdx, r1 );
+          if ( abs( det ) > 1e-8 ) {
+            vec3 surfGrad = sign( det ) * ( dHdx * r1 + dHdy * r2 ) / max( abs( det ), 1e-6 );
+            float fadeN = 1.0 - smoothstep( 14.0, 22.0, length( vEnvWorld - cameraPosition ) );
+            normal = normalize( normal - surfGrad * ( 0.045 * uBiome.z * fadeN ) );
+          }
+        }
+      `);
       frag = frag.replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
-        ${opts.stone ? 'roughnessFactor = mix(roughnessFactor,0.48,stoneWet);' : ''}
-        roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.42, uWet * ${wet} );
+        ${opts.stone ? 'roughnessFactor = mix(roughnessFactor,0.24,stoneWet);' : ''}
+        roughnessFactor = mix( roughnessFactor, ${opts.foliage ? 'max( 0.52, roughnessFactor * 0.65 )' : 'roughnessFactor * 0.42'}, uWet * ${wet} );
       `);
       // Three sorts the shadow-casting key first. Leave the second light
       // (lightning) alone, and reuse the forest AO reads where available.
@@ -1117,19 +1133,21 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           float envAo = mix( 0.38, 1.0, smoothstep( 0.25, 1.0, vShell ) );
           reflectedLight.indirectDiffuse *= envAo;
           reflectedLight.directDiffuse *= mix( 0.55, 1.0, envAo );
-          vec3 envV = isOrthographic ? -vec3(viewMatrix[0].z,viewMatrix[1].z,viewMatrix[2].z) : normalize( vEnvWorld - cameraPosition );
-          float envBack = pow( max( dot( envV, uKeyDir ), 0.0 ), 3.0 );
-          float envWrap = max( dot( normal, ( viewMatrix * vec4( uKeyDir, 0.0 ) ).xyz ) * 0.5 + 0.5, 0.0 );
-          // Reuse the key comparison for both lobes. Shell depth, cloud and
-          // thickness enter once here, independent of the indirect AO path.
-          ${detail ? `
-          float thin = mix(1.0, mix(1.65,0.55,leafThickness), leafMix);
-          vec3 tint = mix(vec3(1.0),vec3(1.10,1.07,0.68),leafMix);
-          vec3 oldBack = mix(vec3(1.0),vec3(1.10,1.07,0.68)*mix(1.65,0.55,leafThickness)*envAo*envCs,leafMix);
-          ` : 'float thin = 1.0; vec3 tint = vec3(1.0), oldBack = vec3(1.0);'}
-          vec3 transmission = (0.9*envBack*tint + 0.12*envWrap) * thin * envKeyShadow * envCs;
-          vec3 glow = mix(0.9*envBack*oldBack + 0.12*envWrap, transmission, uBiome.x);
-          reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * envKeyVisibility * glow * envAo * max(uKeyDir.y,0.0);
+          if ( !isOrthographic ) {
+            vec3 envV = normalize( vEnvWorld - cameraPosition );
+            float envBack = pow( max( dot( envV, uKeyDir ), 0.0 ), 3.0 );
+            float envWrap = max( dot( normal, ( viewMatrix * vec4( uKeyDir, 0.0 ) ).xyz ) * 0.5 + 0.5, 0.0 );
+            // Reuse the key comparison for both lobes. Shell depth, cloud and
+            // thickness enter once here, independent of the indirect AO path.
+            ${detail ? `
+            float thin = mix(1.0, mix(1.65,0.55,leafThickness), leafMix);
+            vec3 tint = mix(vec3(1.0),vec3(1.10,1.07,0.68),leafMix);
+            vec3 oldBack = mix(vec3(1.0),vec3(1.10,1.07,0.68)*mix(1.65,0.55,leafThickness)*envAo*envCs,leafMix);
+            ` : 'float thin = 1.0; vec3 tint = vec3(1.0), oldBack = vec3(1.0);'}
+            vec3 transmission = (0.9*envBack*tint + 0.12*envWrap) * thin * envKeyShadow * envCs;
+            vec3 glow = mix(0.9*envBack*oldBack + 0.12*envWrap, transmission, uBiome.x);
+            reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * envKeyVisibility * glow * envAo * max(uKeyDir.y,0.0);
+          }
         }`;
       frag = frag.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n' + lightTail);
       if (opts.territory) frag = frag.replace('void main() {', TERRITORY_GLSL + '\nvoid main() {')

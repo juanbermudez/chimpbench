@@ -464,14 +464,40 @@ export function createBarkTextures(seed: number, specularAA = false) {
       }
     }
   }
+  // Fine fibrous bark striations before baking normals so trunks show crisp relief up close.
+  for (let i = 0; i < 180; i++) {
+    const x = r() * W, y = r() * H, h = 14 + r() * 48, w = 0.8 + r() * 1.6;
+    const shade = r() > 0.5 ? 148 : 96;
+    for (const dx of [0, -W, W]) for (const dy of [0, -H]) {
+      ctx.fillStyle = `rgba(${shade}, ${shade * 0.92}, ${shade * 0.8}, 0.14)`;
+      ctx.fillRect(x + dx, y + dy, w, h);
+      height.fillStyle = shade > 120 ? 'rgba(154,154,154,0.16)' : 'rgba(92,92,92,0.18)';
+      height.fillRect(x + dx, y + dy, w, h);
+    }
+  }
   // Freeze the ridge height field here. Pale crust changes albedo only.
   const normal = barkNormal(height.getImageData(0, 0, W, H), specularAA);
-  for (let i = 0; i < 60; i++) {
-    const x = r() * W, y = r() * H, rad = 4 + r() * 16;
-    const lichen = r() > 0.35, ry = rad * (0.6 + r()), angle = r() * 3;
-    ctx.fillStyle = lichen ? `rgba(196, 198, 176, ${0.18 + r() * 0.25})` : `rgba(70, 92, 44, ${0.25 + r() * 0.3})`;
-    for (const dx of [0, -W, W]) for (const dy of [0, -H, H]) {
-      ctx.beginPath(); ctx.ellipse(x + dx, y + dy, rad, ry, angle, 0, Math.PI * 2); ctx.fill();
+  // Soft feathered lichen and moss flecks stretched along bark ridges (avoid circular spots).
+  for (let i = 0; i < 45; i++) {
+    const x = r() * W, y = r() * H, rad = 2 + r() * 5;
+    const lichen = r() > 0.38, stretchY = 1.2 + r() * 1.4, angle = (r() - 0.5) * 0.45;
+    const alpha = lichen ? 0.05 + r() * 0.08 : 0.06 + r() * 0.08;
+    const rgb = lichen ? '176, 178, 158' : '68, 86, 44';
+    for (let dab = 0; dab < 2; dab++) {
+      const ox = (r() - 0.5) * rad * 0.8, oy = (r() - 0.5) * rad * stretchY * 0.8;
+      for (const dx of [0, -W, W]) for (const dy of [0, -H, H]) {
+        ctx.save();
+        ctx.translate(x + dx + ox, y + dy + oy);
+        ctx.rotate(angle);
+        ctx.scale(1, stretchY);
+        const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, rad);
+        grad.addColorStop(0, `rgba(${rgb}, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(${rgb}, ${(alpha * 0.45).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(${rgb}, 0)`);
+        ctx.fillStyle = grad;
+        ctx.beginPath(); ctx.arc(0, 0, rad, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
     }
   }
   const texture = new THREE.CanvasTexture(c);

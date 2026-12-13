@@ -256,12 +256,12 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         gPuddle *= 1.0 - uBiome.z*gUnder;
         float contactK = envContact(vEnvWorld.xz);
         float dampFloor = clamp(uWet * 0.75, 0.0, 1.0);
-        diffuseColor.rgb = groundCol * mix(1.0,0.78,dampFloor) * mix(1.0,0.55,gPuddle) * (1.0 - 0.58*contactK);
+        diffuseColor.rgb = groundCol * mix(1.0,0.60,dampFloor) * mix(1.0,0.55,gPuddle) * (1.0 - 0.58*contactK);
       `)
       .replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
         roughnessFactor = dot(w,vec4(0.95,0.90,0.95,0.86)) + (1.0-gLN.b)*0.10*uSpecularAA;
-        roughnessFactor = mix( roughnessFactor, 0.38, clamp(uWet * 0.65, 0.0, 1.0) );
+        roughnessFactor = mix( roughnessFactor, 0.56, clamp(uWet * 0.65, 0.0, 1.0) );
         // Puddles: glossy but never a mirror (a 0.04 roughness blew out into a white sun patch in rain).
         roughnessFactor = mix( roughnessFactor, 0.12, gPuddle );
       `)
@@ -294,6 +294,7 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         // open and cap the sun's highlight below the tone curve's shoulder.
         reflectedLight.directSpecular *= mix( 1.0, envSkyVisibility( vEnvWorld ), max( gPuddle, uWet ) );
         reflectedLight.directSpecular = min( reflectedLight.directSpecular, vec3( 0.35 ) );
+        reflectedLight.indirectSpecular *= mix( 1.0, 0.65, dampFloor * ( 1.0 - gPuddle ) );
         if (uBiome.z > 0.0 && gPuddle > 0.5) {
           vec3 eye = isOrthographic ? vec3(viewMatrix[0].z,viewMatrix[1].z,viewMatrix[2].z)
                                     : normalize(cameraPosition-vEnvWorld);
@@ -391,24 +392,24 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
   const rp = rockGeometry.getAttribute('position');
   const rockNoise = simplex2d.create(seed + 77);
   // Oblique fracture planes retain the worn edges of the welded mesh.
-  const planes = [[0.65, 0.72, -0.24], [-0.38, 0.81, 0.45], [-0.68, 0.21, -0.70], [0.24, 0.39, 0.89]]
+  const planes = [[0.65, 0.72, -0.24], [-0.38, 0.81, 0.45], [-0.68, 0.21, -0.70], [0.24, 0.39, 0.89], [0.82, 0.35, 0.45]]
     .map(([x, y, z]) => new THREE.Vector3(x, y, z).normalize());
   for (let i = 0; i < rp.count; i++) {
     const v = new THREE.Vector3(rp.getX(i), rp.getY(i), rp.getZ(i));
     const n = 1 + simplex2d.sample(rockNoise, v.x * 1.3 + v.y, v.z * 1.3 - v.y) * 0.22 + simplex2d.sample(rockNoise, v.x * 3.1, v.z * 3.1 + v.y * 2) * 0.07;
     v.multiplyScalar(n);
     if (v.y > -0.2) for (const plane of planes) {
-      const excess = v.dot(plane) - 0.84;
-      if (excess > 0) v.addScaledVector(plane, -excess * 0.93);
+      const excess = v.dot(plane) - 0.80;
+      if (excess > 0) v.addScaledVector(plane, -excess * 0.96);
     }
     if (v.y < -0.2) v.y = -0.2 + (v.y + 0.2) * 0.3;
     rp.setXYZ(i, v.x, v.y, v.z);
   }
   rockGeometry.computeVertexNormals();
-  const rockMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#8a8676', roughness: 0.85, flatShading: false }));
+  const rockMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#6c7072', roughness: 0.82, flatShading: false }));
   // Rocks and logs are keep-clear objects (occluders.ts): they dissolve when they hide a protected animal.
   rockMaterial.alphaToCoverage = true;
-  patchMaterial(rockMaterial, uniforms, { cloud: true, wet: 1, moss: 0.3, forestAO: true, stone: true, fade: 'wood' });
+  patchMaterial(rockMaterial, uniforms, { cloud: true, wet: 1, moss: 0.22, forestAO: true, stone: true, fade: 'wood' });
 
   const bark = createBarkTextures(seed + 3, uniforms.uBiome.effects.specularAA);
   const barkTexture = owner.own(bark.albedo);

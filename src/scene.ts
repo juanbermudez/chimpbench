@@ -8,7 +8,7 @@ import { createWater, type WaterSurface } from './render/env/water';
 import { createFieldEnv, type EnvWindow, type FieldEnv } from './render/env/field-env';
 import { createFruitLayer, createOverview, type FruitLayerFrame, type Overview } from './render/env/overview';
 import { FIELD_START_ORBIT, FIELD_START_PITCH, FIELD_START_ZOOM, approach, needsRecentre, overviewWeight, partyFocus, runSteps, stepFor, windowCentre } from './render/env/field';
-import { FITTED_SHADOW_SIZE, createSky } from './render/env/sky';
+import { createSky } from './render/env/sky';
 import { createWeather } from './render/env/weather';
 import { createTerritory } from './render/env/territory';
 import { createBeliefMarkers, createMarkers, type BeliefFrame } from './render/env/markers';
@@ -33,7 +33,7 @@ import { cameraFootprint, footprintMoved } from './render/env/footprint';
 const SHADOW_EVERY: Record<Quality, number> = { high: 1, medium: 2, low: 3 };
 // Shadow map by view (plan G3): the strategy view needs ~1 texel per screen pixel at every zoom (2048 over its fitted
 // extent); close and cinematic views fit a 50 m slice of the view frustum (3072, ≈2.5 cm texels). 'medium' halves.
-const SHADOW_SIZE: Record<Quality, { rts: number; persp: number }> = { high: { rts: 2048, persp: FITTED_SHADOW_SIZE }, medium: { rts: 1024, persp: 1536 }, low: { rts: 1024, persp: 1024 } };
+const SHADOW_SIZE: Record<Quality, { rts: number; persp: number }> = { high: { rts: 1024, persp: 2048 }, medium: { rts: 1024, persp: 1536 }, low: { rts: 1024, persp: 1024 } };
 const SHADOW_SLICE = 50;
 const DOWNGRADE: Record<Quality, Quality | null> = { high: 'medium', medium: 'low', low: null };
 const UPGRADE: Record<Quality, Quality | null> = { high: null, medium: 'high', low: 'medium' };
@@ -248,7 +248,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       let step = 0;
       const hadAuto = renderer.shadowMap.autoUpdate;
       renderer.shadowMap.autoUpdate = false;
-      const cadence = sky.keySource === 'moon' ? 6 : SHADOW_EVERY[quality];
+      const cadence = sky.keySource === 'moon' ? 12 : SHADOW_EVERY[quality];
       return measureGpuBatchMean(renderer.getContext() as WebGL2RenderingContext, () => {
         renderer.shadowMap.needsUpdate = forceShadow !== undefined
           ? forceShadow
@@ -291,7 +291,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     post.setSmoothMode(smoothMode);
     sky.setShadowSize(SHADOW_SIZE[next].persp);
     vegetation.setQuality(next);
-    if (smoothMode) uniforms.uEnvCoverage.value = 0;
+    uniforms.uEnvCoverage.value = post.activeSampleCount > 0 ? 1 : 0;
     qualityChangedAt = performance.now();
     slowSince = -1;
     shadowForce = true;
@@ -469,7 +469,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     const dirMoved = !sky.shadowFrozenOK && uniforms.uKeyDir.value.dot(lastShadowDir) < SHADOW_DRIFT_COS;
     const unfreezing = wasShadowFrozen && !sky.shadowFrozenOK;
     const keyFlipped = sky.keySource !== prevKeySource;
-    const shadowCadence = sky.keySource === 'moon' ? 6 : SHADOW_EVERY[quality];
+    const shadowCadence = sky.keySource === 'moon' ? 12 : SHADOW_EVERY[quality];
     const shadowNeeded = !sky.key.shadow.map || shadowForce || (!warming && refreshAfterPrime) || unfreezing || keyFlipped || dirMoved
       || (!sky.shadowFrozenOK && sky.keyIntensity > 0.03 && (nextShadowFrame % shadowCadence === 0 || (sky.keySource !== 'moon' && rig.mode === 'cinematic')));
     if (!sky.shadowFrozenOK || shadowNeeded) fitShadow(camera, perspective);
@@ -480,7 +480,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     water.perspective.value = perspective ? 1 : 0;
     fruitView.camera = camera; fruitView.viewH = height; fruitView.on = layers.fruit;
     vegetation.update(world, quality, env.daylight, perspective, fruitView);
-    if (smoothMode) uniforms.uEnvCoverage.value = 0;
+    uniforms.uEnvCoverage.value = post.activeSampleCount > 0 ? 1 : 0;
     weather.update(envFrame);
     territory.update(world, dt, frame.elapsed, layers.territory, frame.highlightTroopId, env.daylight, terrain.height);
     markers.update(world, frame.elapsed, terrain.walkable);
@@ -542,6 +542,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     // Ambient occlusion ramps off in the overview (Hf ≥ 60 m: a closed canopy seen from 260 m) over 0.5 s.
     aoWeight += ((!perspective && rig.frameHeight() >= 60 ? 0 : 1) - aoWeight) * (1 - Math.exp(-dt / 0.5));
     post.setAoWeight(aoWeight < 0.02 ? 0 : aoWeight > 0.98 ? 1 : aoWeight);
+    post.setBloomSuppressed(!perspective && hfNow >= 60 && env.daylight > 0.25 && env.flash < 0.01);
     post.setFocus(fd, dofAperture);
     post.sceneTarget.resolveDepthBuffer = debug.forceDepth || post.needsDepth;
     if (warming) return;
@@ -595,9 +596,27 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   // followShadow keeps edges from crawling) instead of a fixed ±42 m box around the target, half of it behind the camera.
   const fitCentre = new THREE.Vector3();
   function fitShadow(camera: THREE.OrthographicCamera | THREE.PerspectiveCamera, perspective: boolean) {
-    sky.setShadowSize(perspective ? SHADOW_SIZE[quality].persp : SHADOW_SIZE[quality].rts);
-    if (!perspective) { sky.followShadow(rig.target, rig.shadowExtent()); return; }
-    const slice = sky.keySource === 'moon' ? Math.min(debug.shadowSlice, 35) : debug.shadowSlice;
+    if (!perspective) {
+      sky.setShadowSize(SHADOW_SIZE[quality].rts);
+      sky.followShadow(rig.target, rig.shadowExtent());
+      return;
+    }
+    if (sky.keySource === 'moon') {
+      sky.setShadowSize(Math.min(SHADOW_SIZE[quality].persp, 1536));
+      sky.followShadowFitted(camera, rig.target, Math.min(debug.shadowSlice, 32), (x, z) => terrain.height(x, z));
+      return;
+    }
+    const sunY = uniforms.uKeyDir.value.y;
+    const perspSize = quality === 'high' && (rig.mode === 'cinematic' || sunY < 0.20) ? 1280
+      : quality === 'high' && sunY < 0.24 ? 1536
+      : SHADOW_SIZE[quality].persp;
+    const slice = Math.min(
+      debug.shadowSlice,
+      rig.mode === 'cinematic'
+        ? Math.min(36, THREE.MathUtils.lerp(26, 36, THREE.MathUtils.smoothstep(sunY, 0.10, 0.28)))
+        : THREE.MathUtils.lerp(26, 42, THREE.MathUtils.smoothstep(sunY, 0.10, 0.28)),
+    );
+    sky.setShadowSize(perspSize);
     sky.followShadowFitted(camera, rig.target, slice, (x, z) => terrain.height(x, z));
   }
 

@@ -398,6 +398,6 @@ test('wet ground reflects filtered canopy through broken margins and stones reta
   const fs = patched(ground).fragmentShader;
   assert.ok(fs.includes('wetEdge') && fs.includes('gPuddle > 0.5') && fs.includes('textureLod(uGround,q/'));
   const stone = patched(patchMaterial(new THREE.MeshStandardMaterial(),uniforms,{ stone:true, moss:0.3 })).fragmentShader;
-  assert.ok(stone.includes('float crack') && stone.includes('float belt = stoneWet') && stone.includes('0.48,stoneWet'));
+  assert.ok(stone.includes('float crack') && stone.includes('float belt = stoneWet') && stone.includes('0.24,stoneWet'));
   owner.dispose();
 });

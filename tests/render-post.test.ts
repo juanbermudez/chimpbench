@@ -8,16 +8,16 @@ import { CAP_OFF_MS, CAP_ON_MS, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, c
 
 test('output sizes: native backing with FSR only when the internal image is smaller than the display', () => {
   const a = outputSizes(1440, 900, 2, INTERNAL_RATIO.high);
-  assert.deepEqual([a.fsr, a.nativeW, a.nativeH, a.internalW, a.internalH], [true, 2880, 1800, 1728, 1080]);
+  assert.deepEqual([a.fsr, a.nativeW, a.nativeH, a.internalW, a.internalH], [true, 2880, 1800, 1440, 900]);
   const b = outputSizes(1440, 900, 1.5, INTERNAL_RATIO.high);
-  assert.deepEqual([b.fsr, b.nativeW, b.internalW], [true, 2160, 1728]);
+  assert.deepEqual([b.fsr, b.nativeW, b.internalW], [true, 2160, 1440]);
   const c = outputSizes(1440, 900, 1, INTERNAL_RATIO.high);
   assert.deepEqual([c.fsr, c.nativeW, c.internalW], [false, 1440, 1440], 'DPR 1: internal = native, no upscale');
   const d = outputSizes(1440, 900, 3, INTERNAL_RATIO.high);
   assert.equal(d.nativeW, 2880, 'native capped at 2');
-  const e = outputSizes(1440, 900, 1.22, INTERNAL_RATIO.high);
+  const e = outputSizes(1440, 900, 1.03, INTERNAL_RATIO.high);
   assert.equal(e.fsr, false, 'within 4 %: the canvas takes the internal size directly');
-  assert.equal(outputSizes(1440, 900, 2, 1.2, false).fsr, false, 'FSR off falls back to the browser upscale');
+  assert.equal(outputSizes(1440, 900, 2, 1.0, false).fsr, false, 'FSR off falls back to the browser upscale');
 });
 
 test('EASU constants map output pixel centres onto input pixel centres', () => {
@@ -66,7 +66,7 @@ test('High steps on more than 5% missed intervals in two seconds and recovers at
   near(state.missShare, 0.05);
   assert.equal(recordFrameInterval(state, 18), true);
   near(state.missShare, 0.06);
-  assert.equal(outputSizes(1440, 900, 2, HIGH_STEP_RATIO).internalH, 945);
+  assert.equal(outputSizes(1440, 900, 2, HIGH_STEP_RATIO).internalH, 810);
   // Exactly 2% missed at a custom budget (6 out of 300), no release one frame early.
   for (let i = 0; i < 299; ++i) assert.equal(recordFrameInterval(state, i % 50 === 0 ? 69 : 19, 19), true);
   assert.equal(recordFrameInterval(state, 19, 19), false);
@@ -188,7 +188,7 @@ test('grade, history and finish cells are local to each Post', () => {
   a.render(); b.render();
   assert.deepEqual([au.uTime.value, au.uFlash.value, au.uDofK.value, au.uFinal.value], [7, 0.5, 6, 0]);
   assert.deepEqual([bu.uTime.value, bu.uFlash.value, bu.uDofK.value, bu.uFinal.value], [12, 0, 0, 1]);
-  near(au.uGain.value.x, 0.9 * 0.75);
+  near(au.uGain.value.x, 0.92 * 0.75);
   near(bu.uGain.value.x, 1.02);
   near(au.uNeutralScale.value, 0.85);
   near(au.uSat.value, 0.5);
@@ -301,7 +301,7 @@ test('day, golden, night and storm grades preserve their normalized display weig
   post.grade(frame.env, 3, true);
   const weights = [0.32, 0.26, 0.2, 0.22];
   for (const [key, values] of Object.entries({
-    uLift: [0.008, 0.016, 0.012, 0.008], uGamma: [1.03, 1.06, 1, 1], uGain: [1.02, 1.08, 0.9, 0.96],
+    uLift: [0.008, 0.016, 0.012, 0.008], uGamma: [1.03, 1.06, 1.01, 1], uGain: [1.02, 1.08, 0.92, 0.96],
     uShadowTint: [-0.004, -0.004, 0, 0], uHighTint: [0.012, 0.035, -0.01, 0], uSat: [1, 1.05, 0.5, 0.8],
   })) near(key === 'uSat' ? u[key].value : u[key].value.x, values.reduce((sum, v, i) => sum + v * weights[i], 0));
   post.dispose();
@@ -473,7 +473,7 @@ test('off-screen sunlight uses the current view and PCF matrix and releases miss
 test('live A/B switches add only the contact and ray draws with matching depth and gain gates', () => {
   const { post, frame, light, render, draw, draws } = fixture();
   const fx = post.effects;
-  assert.deepEqual([fx.contact, fx.rays, fx.taps, fx.contactActive, fx.raysActive], [true, true, 24, false, false]);
+  assert.deepEqual([fx.contact, fx.rays, fx.taps, fx.contactActive, fx.raysActive], [true, true, 8, false, false]);
   assert.throws(() => Reflect.set(fx, 'taps', 16), RangeError);
   post.setSunRays(frame, light, false);
   post.setContactTargets([animal()], 1, [1], 1);
@@ -566,6 +566,7 @@ test('depth tracks actual AO, focus and solar readers through quality, weather, 
 
 test('half-size contact and quarter-size rays cover odd edges independently of native EASU output', () => {
   const { post, frame, light, render, draw, backing } = fixture();
+  (post.debug.fsr as unknown as { singlePass: boolean }).singlePass = false;
   post.setUpscale(true, 2880, 1800);
   post.effects.rays = true;
   for (const [w, h, ratio, iw, ih, mw, mh] of [
@@ -616,6 +617,7 @@ test('framebuffer completeness selects RG16F or RGBA16F once for radiance and de
 test('composer parity preserves read/write identity through tier, FXAA and FSR transitions', () => {
   const { post, draw, draws, render } = fixture();
   const { scenePass, gtao, bloom, exposure, output, fxaa, fsr } = post.debug;
+  (fsr as unknown as { singlePass: boolean }).singlePass = false;
   assert.deepEqual([scenePass, gtao, bloom, exposure, output, fxaa, fsr].map(p => p.needsSwap), [true, false, false, false, true, true, true]);
   assert.equal(output, post.debug.gradePass);
   for (const quality of ['high', 'medium', 'low'] as const) for (const upscale of [false, true]) {
@@ -635,7 +637,7 @@ test('composer parity preserves read/write identity through tier, FXAA and FSR t
       assert.equal(fxaa.enabled, low);
       if (gtao.enabled) {
         assert.equal(draws[1].values.tDepth, post.sceneTarget.depthTexture);
-        assert.equal(draws[1].material!.defines.SAMPLES, 6);
+        assert.equal(draws[1].material!.defines.SAMPLES, 4);
         assert.equal(draws[2].material!.defines.SAMPLES, 4);
         assert.equal(draws[2].values.tDiffuse, draws[1].target!.texture);
         assert.equal(copy.values.tAO, draws[2].target!.texture);
@@ -693,7 +695,7 @@ test('Smooth uncaps pacing, uses one filtered output pass, and restores size, AO
     post.setAoWeight(1);
     post.setSize(1440, 900, 1.2);
     assert.ok(post.smoothActive);
-    assert.equal(post.activeSampleCount, q === 'low' ? 0 : 4);
+    assert.equal(post.activeSampleCount, 0);
     assert.deepEqual([gtao.enabled, bloom.enabled, fxaa.enabled, post.needsDepth], [false, false, false, false]);
     assert.deepEqual([post.sceneTarget.width, post.sceneTarget.height], [sizes.internalW, sizes.internalH]);
     render();
@@ -709,10 +711,15 @@ test('Smooth uncaps pacing, uses one filtered output pass, and restores size, AO
     assert.equal(draws.filter(d => 'tInput' in d.values).length, 1);
     assert.equal(smooth.version, version);
     post.setSmoothMode(false);
+    assert.equal(post.activeSampleCount, q === 'low' ? 0 : 4);
     assert.deepEqual([gtao.enabled, bloom.enabled, fxaa.enabled], [q === 'high', q !== 'low', q === 'low']);
     assert.deepEqual([post.sceneTarget.width, post.sceneTarget.height], [1728, 1080]);
     render();
+    assert.equal(draw('uInputTexel').values.tInput, (q === 'low' ? draw('uBounds') : draw('uFinal')).target!.texture);
+    (post.debug.fsr as unknown as { singlePass: boolean }).singlePass = false;
+    render();
     assert.equal(draw('uSharp').values.tInput, draw('uFlat').target!.texture);
+    (post.debug.fsr as unknown as { singlePass: boolean }).singlePass = true;
   }
   post.dispose();
 });
@@ -742,9 +749,10 @@ test('settled RTS feeds the raw resolve to extract, meter and grade without a fu
   render();
   assert.equal(draw('luminosityThreshold').values.tDiffuse, draw('uAoGain').target!.texture);
   const shader = draw('uFinal').material!.fragmentShader;
-  assert.match(shader, /hdr\.rgb \+= texture\(tBloom, uv\)/);
-  assert.match(shader, /acc \+= sceneColor\(vUv \+ o\)/);
+  assert.match(shader, /if \(uBloomOn > 0\.5\) src\.rgb \+= texture\(tBloom, vUv\)\.rgb;/);
+  assert.match(shader, /acc \+= texture\(tDiffuse, vUv \+ o\)\.rgb \* w;/);
   assert.ok(shader.indexOf('src.rgb = acc / wsum') < shader.indexOf('src.rgb *= meter.r'));
+  assert.ok(shader.indexOf('texture(tBloom, vUv)') < shader.indexOf('src.rgb *= meter.r'));
   post.dispose();
 });
 
@@ -773,7 +781,7 @@ test('the overlay inherits grade depth and destination before upscale, FXAA or n
   post.setFocus(6, 4);
   post.setUpscale(true, 2880, 1800);
   render();
-  assert.equal(draw('uFlat').values.tInput, draw('uFinal').target!.texture);
+  assert.equal(draw('uInputTexel').values.tInput, draw('uFinal').target!.texture);
   assert.equal(renderer.autoClear, true);
   post.setUpscale(false, 1440, 900);
   render();

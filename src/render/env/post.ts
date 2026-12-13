@@ -288,8 +288,8 @@ class SceneTargetPass extends Pass {
   private readonly invProj = new THREE.Matrix4();
   private readonly ortho = new ScalarUniform(0);
   private readonly lightV = new THREE.Vector3();
-  private readonly steps = new ScalarUniform(10);
-  private rayTaps: RayTaps = 24;
+  private readonly steps = new ScalarUniform(8);
+  private rayTaps: RayTaps = 8;
   private shadow?: THREE.DirectionalLightShadow;
   private direct = 0;
   private rayWeight = 0;
@@ -324,7 +324,7 @@ class SceneTargetPass extends Pass {
       uHeightHalf: new ScalarUniform(0), uOrigin: { value: new THREE.Vector2() },
     });
     const pass = this;
-    this.effects = {
+      this.effects = {
       contact: true, rays: true,
       // Preserve the harness's 24/32 presets as standard/fine march quality.
       get taps() { return pass.rayTaps; },
@@ -555,12 +555,6 @@ const OutputGradeFragment = /* glsl */`
     in vec2 vUv;
     out vec4 outColor;
     ${FINISH_GLSL}
-    vec4 sceneColor(vec2 uv) {
-      vec4 hdr = texture(tDiffuse, uv);
-      // Compose in linear light at every DoF tap, just as if the HDR image already held the glow.
-      if (uBloomOn > 0.5) hdr.rgb += texture(tBloom, uv).rgb;
-      return hdr;
-    }
     float bilateralRays(float z) {
       ivec2 size = textureSize(tGodrays, 0);
       vec2 q = vUv * vec2(size) - 0.5, f = fract(q);
@@ -584,26 +578,27 @@ const OutputGradeFragment = /* glsl */`
       return clamp( uDofK * abs( z - uFocus ) / max( z, 0.1 ), 0.0, 6.0 );
     }
     void main() {
-      vec4 src = sceneColor(vUv);
-      // Cinematic depth of field: a 12-tap golden-angle gather sized by the circle of confusion, on HDR colour
-      // before tone mapping. Samples sharper than the ring they sit on count less, so sharp subjects do not smear
-      // into the blurred background. Skipped per pixel when in focus and entirely when uDofK is 0.
+      vec4 src = texture(tDiffuse, vUv);
+      // Cinematic depth of field: an 8-tap golden-angle gather sized by the circle of confusion, on HDR colour
+      // before bloom and tone mapping. Samples sharper than the ring they sit on count less, so sharp subjects
+      // do not smear into the blurred background. Skipped per pixel when in focus and entirely when uDofK is 0.
       float d = 1.0;
       if ( uDofK > 0.0 || uRayGain > 0.0 || uOverlay > 0.5 ) d = texture( tDepth, vUv ).r;
       gl_FragDepth = d;
       if ( uDofK > 0.0 ) {
         float c0 = dofCoc( d );
-        if ( c0 > 0.6 ) {
+        if ( c0 > 0.85 ) {
           vec3 acc = src.rgb; float wsum = 1.0;
-          for ( int i = 0; i < 12; i ++ ) {
-            float r = sqrt( ( float( i ) + 0.5 ) / 12.0 ) * c0, a = float( i ) * 2.39996;
+          for ( int i = 0; i < 8; i ++ ) {
+            float r = sqrt( ( float( i ) + 0.5 ) / 8.0 ) * c0, a = float( i ) * 2.39996;
             vec2 o = vec2( cos( a ), sin( a ) ) * r * uTexel;
             float w = smoothstep( r - 1.0, r + 0.5, max( dofCoc( texture( tDepth, vUv + o ).r ), c0 * 0.4 ) );
-            acc += sceneColor(vUv + o).rgb * w; wsum += w;
+            acc += texture(tDiffuse, vUv + o).rgb * w; wsum += w;
           }
           src.rgb = acc / wsum;
         }
       }
+      if (uBloomOn > 0.5) src.rgb += texture(tBloom, vUv).rgb;
       if (uRayGain > 0.0) {
         float z = uNear * uFar / mix(uFar, uNear, d);
         float h = max(z - ${HAZE_START_PERSPECTIVE.toFixed(1)}, 0.0) / ${SHAFT_REACH.toFixed(1)};
@@ -920,6 +915,7 @@ class FsrPass extends Pass {
   private rcas: THREE.ShaderMaterial;
   private readonly bilinear: THREE.ShaderMaterial;
   smooth = false;
+  singlePass = true;
   private quad = new FullScreenQuad(this.easu);
   readonly target = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
   private inW = 0;
@@ -950,7 +946,7 @@ class FsrPass extends Pass {
   /** RCAS strength in stops (0 = strongest). */
   set sharpness(stops: number) { this.rcas.uniforms.uSharp.value = Math.pow(2, -stops); }
   render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget) {
-    if (this.smooth) {
+    if (this.smooth || this.singlePass) {
       this.bilinear.uniforms.tInput.value = readBuffer.texture;
       this.quad.material = this.bilinear;
       renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
@@ -1036,6 +1032,7 @@ export interface Post {
   setUpscale(enabled: boolean, outW: number, outH: number): void;
   /** Ambient occlusion weight 0..1 (the overview ramps it off; it adds little under a closed canopy from 260 m). */
   setAoWeight(weight: number): void;
+  setBloomSuppressed(on: boolean): void;
   dispose(): void;
   /** Every full-screen material in the chain, so the scene can compile them before the first frame. */
   materials(): THREE.Material[];
@@ -1069,7 +1066,7 @@ const GRADE_KEYS = ['lift', 'gamma', 'gain', 'shadow', 'high'] as const;
 const GRADES = {
   day: { lift: V(0.008, 0.011, 0.012), gamma: V(1.03, 1.03, 1.02), gain: V(1.02, 1.01, 0.98), sat: 1.00, shadow: V(-0.004, 0.002, 0.008), high: V(0.012, 0.008, -0.004) },
   golden: { lift: V(0.016, 0.009, 0.004), gamma: V(1.06, 1.02, 0.96), gain: V(1.08, 1.0, 0.9), sat: 1.05, shadow: V(-0.004, 0.0, 0.016), high: V(0.035, 0.014, -0.014) },
-  night: { lift: V(0.012, 0.02, 0.04), gamma: V(1.0, 1.04, 1.12), gain: V(0.9, 0.98, 1.12), sat: 0.5, shadow: V(0.0, 0.006, 0.022), high: V(-0.01, 0.004, 0.03) },
+  night: { lift: V(0.012, 0.02, 0.04), gamma: V(1.01, 1.02, 1.12), gain: V(0.92, 0.95, 1.12), sat: 0.5, shadow: V(0.0, 0.002, 0.022), high: V(-0.01, 0.004, 0.03) },
   storm: { lift: V(0.008, 0.012, 0.014), gamma: V(1.0, 1.0, 1.02), gain: V(0.96, 1.0, 1.02), sat: 0.8, shadow: V(0.0, 0.006, 0.01), high: V(0.0, 0.004, 0.008) },
 };
 
@@ -1092,7 +1089,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   gtao.setGBuffer(scenePass.target.depthTexture!, undefined);
   gtao.output = GTAOPass.OUTPUT.Off; // SceneTargetPass runs just the two half-resolution draws before its copy.
   gtao.needsSwap = false;
-  gtao.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.5, thickness: 2.5, scale: 1.1, samples: 6, distanceFallOff: 1, screenSpaceRadius: false });
+  gtao.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.5, thickness: 2.5, scale: 1.1, samples: 4, distanceFallOff: 1, screenSpaceRadius: false });
   gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 4 });
   gtao.blendIntensity = 0.75;
   // Perspective views: occlusion fades out between AO_FAR_START and AO_FAR_END metres from the camera (stage W2). The
@@ -1120,7 +1117,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   composer.addPass(output);
   composer.addPass(fxaa);
   composer.addPass(fsr);
-  let quality: Quality = 'high', upscale = false;
+  let quality: Quality = 'high', upscale = false, bloomSuppressed = false;
   let cssW = 1, cssH = 1, requestedRatio = 1;
   let aoWeight = 1;
   let wetDay = 0;
@@ -1231,10 +1228,10 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   function applyQuality() {
     scenePass.high = quality === 'high';
     gtao.enabled = !fsr.smooth && scenePass.high && aoWeight > 0.01;
-    bloom.enabled = !fsr.smooth && quality !== 'low';
+    bloom.enabled = !fsr.smooth && !bloomSuppressed && quality !== 'low';
     fxaa.enabled = !fsr.smooth && quality === 'low';
-    // Preserve alpha-to-coverage on High and Medium, including Smooth.
-    const samples = quality === 'low' ? 0 : 4;
+    // Preserve alpha-to-coverage on High and Medium; Smooth disables MSAA to hold 120 Hz headroom.
+    const samples = quality === 'low' || fsr.smooth ? 0 : 4;
     if (scenePass.target.samples !== samples) {
       scenePass.target.dispose();
       scenePass.target.samples = samples;
@@ -1317,6 +1314,11 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
       aoWeight = weight;
       gtao.blendIntensity = 0.75 * weight;
       gtao.enabled = !fsr.smooth && scenePass.high && weight > 0.01;
+    },
+    setBloomSuppressed(on) {
+      if (bloomSuppressed === on) return;
+      bloomSuppressed = on;
+      bloom.enabled = !fsr.smooth && !bloomSuppressed && quality !== 'low';
     },
     setQuality(next) {
       quality = next;

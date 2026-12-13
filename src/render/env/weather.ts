@@ -288,7 +288,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       varying vec2 vQ; varying float vFlicker; varying float vDepth;
       ${HEIGHT_GLSL}
       void main() {
-        vec3 base = vec3( aSite.x, groundAt( aSite.xy ) - 0.3, aSite.y );
+        vec3 base = vec3( aSite.x, max( groundAt( aSite.xy ), ${WATER_LEVEL.toFixed(2)} ) - 0.15, aSite.y );
         vec3 axis = normalize( uKeyDir );
         float len = 17.0 / max( axis.y, 0.3 );
         vec3 mid = base + axis * len * 0.5;
@@ -309,7 +309,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       varying vec2 vQ; varying float vFlicker; varying float vDepth;
       void main() {
         float across = 1.0 - vQ.x * vQ.x;
-        float a = across * across * smoothstep( 0.0, 0.18, vQ.y ) * ( 1.0 - smoothstep( 0.45, 1.0, vQ.y ) );
+        float a = across * across * smoothstep( 0.0, 0.28, vQ.y ) * ( 1.0 - smoothstep( 0.45, 1.0, vQ.y ) );
         // Perspective: a shaft is the sunlit share of the haze's airlight, so it follows the fog's exp² build-up with
         // view depth from the same start. A flat add let shafts between the camera and the followed party veil it:
         // dark fur in canopy shade reflects less than one shaft added (pale "clay" chimps in a beige haze).
