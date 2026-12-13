@@ -4,6 +4,7 @@
 // Usage:
 //   node scripts/perf-probe.mjs [--url http://127.0.0.1:5186] [--scenarios rts-1x-day,close-1d-night,...|matrix|quick]
 //        [--seconds 8] [--pop 0] [--dpr 2] [--out artifacts/perf/run.json] [--profile] [--trace] [--startup] [--soak 300]
+//        [--gpuq] [--batch] (fence intervals and optional uncapped batchMean hook)
 // Scenario ids are <view>-<speed>-<time>: view rts|close|cinematic, speed 1x|10x|1h|6h|1d|max, time day|night|storm.
 // Needs ?perf=1 instrumentation (src/perf.ts). Frame intervals come from an injected rAF recorder;
 // a frame counts as dropped above 17.5 ms (one missed 60 Hz vsync) and as a double drop above 34 ms.
@@ -20,6 +21,7 @@ const dpr = Number(opt('dpr', 2));
 const out = opt('out', '');
 const motion = opt('motion', false);
 const hitches = opt('hitches', false);
+const gpuq = opt('gpuq', false), batch = opt('batch', false);
 const doProfile = opt('profile', false), doTrace = opt('trace', false), doStartup = opt('startup', false), soak = Number(opt('soak', 0));
 const width = Number(opt('width', 1440)), height = Number(opt('height', 900));
 const quality = String(opt('quality', 'high')); // 'auto' keeps the app's auto-downgrade
@@ -27,7 +29,7 @@ const quality = String(opt('quality', 'high')); // 'auto' keeps the app's auto-d
 // strat = the strategy view zoomed on the selected animal's party, close and cinematic as usual). Without a profile in
 // --query the probe opens the compressed map (the app's default is the field profile), so runs stay comparable.
 const extraQuery = String(opt('query', '') || '');
-const appQuery = ['perf=1', pop ? `pop=${pop}` : '', /(^|&)profile=/.test(extraQuery) ? '' : 'profile=compressed', extraQuery].filter(Boolean).join('&');
+const appQuery = [gpuq ? 'perf=gpuq&gpuq=1&persist=0' : 'perf=1', pop ? `pop=${pop}` : '', /(^|&)profile=/.test(extraQuery) ? '' : 'profile=compressed', extraQuery].filter(Boolean).join('&');
 // Speed keys are positions in src/clock.ts SPEED_PRESETS (key 1 is the first). This list had fallen behind it: since Real
 // time became key 1 the "1x" scenarios ran at Real time and the "1d" ones at 6 h/s, and the watching speed (stage W1)
 // moved them one further. pickSpeed() now checks what the app reports, so the list cannot fall behind silently again.
@@ -56,6 +58,24 @@ async function launch() {
   return browser;
 }
 
+// Older main.ts only installs the profiler for perf=1 or gpu. Detect that
+// once, then use the Vite module directly for fences on those builds.
+let legacyGpuq = false;
+async function navigate(page, extra = '') {
+  const url = `${base}/?${appQuery}${extra}`;
+  let t0 = Date.now();
+  if (!legacyGpuq) {
+    await page.goto(url, { waitUntil: 'load' });
+    if (!gpuq) return t0;
+    await page.waitForFunction(() => !!window.__MGOGO_PERF__ || !!window.__MGOGO__, null, { timeout: 60000 });
+    if (await page.evaluate(() => !!window.__MGOGO_PERF__)) return t0;
+    legacyGpuq = true;
+  }
+  t0 = Date.now();
+  await page.goto(url.replace('perf=gpuq', 'perf=1'), { waitUntil: 'load' });
+  return t0;
+}
+
 async function openApp(browser, extra = '') {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: dpr });
   const errors = [];
@@ -64,9 +84,7 @@ async function openApp(browser, extra = '') {
   await page.addInitScript(INIT);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Performance.enable');
-  const url = `${base}/?${appQuery}${extra}`;
-  const t0 = Date.now();
-  await page.goto(url, { waitUntil: 'load' });
+  const t0 = await navigate(page, extra);
   // Ready = frames are being rendered (warm-up compile finished).
   await page.waitForFunction(() => { const p = window.__MGOGO_PERF__; if (!p) return false; const d = p.dump(); const i = d.phases.indexOf('render'); return d.data[i].some(v => v > 0); }, null, { timeout: 60000 });
   if (quality !== 'auto') await page.evaluate(q => window.__MGOGO_PERF__.quality(q), quality);
@@ -107,24 +125,110 @@ async function setup(page, id) {
   return { view: snap.view, speed: snap.clock.speedId, hour: r1(snap.hour), weather: snap.environment.weather, ...(field ? { field } : {}) };
 }
 
+// The compositor can skip a submission. Count actual display events between
+// page marks in a narrow trace, closed before the optional full --trace.
+async function tracePresentations(cdp) {
+  const displayed = [];
+  let start, end;
+  const collect = ({ value }) => {
+    for (const e of value) {
+      if (e.name === 'Display::FrameDisplayed') displayed.push(e.ts);
+      if (e.name === 'gpuq-start') start = e.ts;
+      if (e.name === 'gpuq-end') end = e.ts;
+    }
+  };
+  cdp.on('Tracing.dataCollected', collect);
+  await cdp.send('Tracing.start', { categories: '-*,disabled-by-default-display.framedisplayed,blink.user_timing', transferMode: 'ReportEvents' });
+  return async () => {
+    const done = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
+    await cdp.send('Tracing.end');
+    const { dataLossOccurred } = await done;
+    cdp.off('Tracing.dataCollected', collect);
+    if (dataLossOccurred || start == null || end == null) return null;
+    return displayed.filter(ts => ts >= start && ts < end).length;
+  };
+}
+
+// Runs in the page. Observe completed shadow updates and the new environment
+// texture installed by sky.ts on each PMREM rebuild.
+async function startRecording({ gpuq, legacy }) {
+  const profiler = window.__MGOGO_PERF__;
+  const module = legacy ? await import('/src/perf.ts') : null;
+  window.__probe.frames.length = 0;
+  window.__probe.longtasks.length = 0;
+  profiler.reset();
+  window.__probe.on = true;
+  const tStart = performance.now();
+  if (!gpuq) return { tStart };
+  const before = profiler.info();
+  const { renderer, scene } = document.querySelector('canvas').__env;
+  const meter = module?.createGpuFenceMeter(renderer.getContext());
+  const shadow = renderer.shadowMap, render = shadow.render;
+  let shadowRefreshes = 0, pmremRebuilds = 0, submitted = 0;
+  let texture = scene.environment, frame = renderer.info.render.frame;
+  shadow.render = function (lights, target, camera) {
+    const update = shadow.enabled && lights.length && (shadow.autoUpdate || shadow.needsUpdate);
+    render.call(shadow, lights, target, camera);
+    if (update && !shadow.needsUpdate) shadowRefreshes++;
+  };
+  // Registered after the app's loop. Count one submission for all passes
+  // in a rendered frame, even if Three increments its frame counter many times.
+  const afterFrame = () => {
+    if (frame !== renderer.info.render.frame) {
+      frame = renderer.info.render.frame;
+      submitted++;
+      meter?.endFrame();
+      if (texture !== scene.environment) { texture = scene.environment; pmremRebuilds++; }
+    }
+    meter?.beginFrame();
+    raf = requestAnimationFrame(afterFrame);
+  };
+  meter?.beginFrame();
+  let raf = requestAnimationFrame(afterFrame);
+  window.__probe.stopGpu = () => {
+    performance.mark('gpuq-end');
+    cancelAnimationFrame(raf);
+    meter?.dispose();
+    shadow.render = render;
+    return { submitted, shadowRefreshes, pmremRebuilds };
+  };
+  performance.mark('gpuq-start');
+  return { tStart, before };
+}
+
 async function record(page, cdp, secs) {
+  const finishPresentations = gpuq ? await tracePresentations(cdp) : null;
   const m0 = await metrics(cdp);
   const heap0 = await page.evaluate(() => performance.memory?.usedJSHeapSize ?? 0);
-  await page.evaluate(() => { window.__probe.frames.length = 0; window.__probe.longtasks.length = 0; window.__probe.on = true; window.__MGOGO_PERF__.reset(); });
-  const tStart = await page.evaluate(() => performance.now());
+  const { tStart, before } = await page.evaluate(startRecording, { gpuq, legacy: legacyGpuq });
   await page.waitForTimeout(secs * 1000);
-  const res = await page.evaluate(() => { window.__probe.on = false; return { frames: window.__probe.frames.slice(), longtasks: window.__probe.longtasks.slice(), dump: window.__MGOGO_PERF__.dump(), info: window.__MGOGO_PERF__.info(), heap: performance.memory?.usedJSHeapSize ?? 0, snap: (({ clock, renderer, ui }) => ({ clock, renderer, ui }))(window.__MGOGO__.snapshot()) }; });
+  const res = await page.evaluate(() => {
+    window.__probe.on = false;
+    return { gpu: window.__probe.stopGpu?.(), frames: window.__probe.frames.slice(), longtasks: window.__probe.longtasks.slice(),
+      dump: window.__MGOGO_PERF__.dump(), info: window.__MGOGO_PERF__.info(), heap: performance.memory?.usedJSHeapSize ?? 0,
+      snap: (({ clock, renderer, ui }) => ({ clock, renderer, ui }))(window.__MGOGO__.snapshot()) };
+  });
   const m1 = await metrics(cdp);
   const iv = [];
   for (let i = 1; i < res.frames.length; i++) iv.push(res.frames[i] - res.frames[i - 1]);
   const lt = res.longtasks.filter(l => l.start >= tStart);
   const phases = {};
-  res.dump.phases.forEach((name, i) => { const arr = res.dump.data[i]; phases[name] = { mean: r2(mean(arr)), p95: r2(q(arr, 0.95)), max: r2(Math.max(0, ...arr)) }; });
+  const stats = arr => ({ mean: r2(mean(arr)), p95: r2(q(arr, 0.95)), max: r2(Math.max(0, ...arr)) });
+  res.dump.phases.forEach((name, i) => { phases[name] = stats(res.dump.data[i]); });
+  const drop = r1(100 * iv.filter(x => x > 17.5).length / Math.max(1, iv.length));
+  if (gpuq) {
+    const samples = res.dump.gpuqSamples;
+    phases.gpuq = { samples: samples.length, ...(samples.length ? stats(samples) : { mean: null, p95: null, max: null }) };
+    res.gpu.presented = await finishPresentations();
+    res.gpu.missedVsyncPct = drop;
+    res.gpu.programDelta = res.info.programs - before.programs;
+  }
   const d = k => r1((m1[k] ?? 0) - (m0[k] ?? 0));
   return {
     frames: iv.length, fps: r1(iv.length / secs),
     p50: r1(q(iv, 0.5)), p95: r1(q(iv, 0.95)), p99: r1(q(iv, 0.99)), max: r1(Math.max(0, ...iv)),
-    drop: r1(100 * iv.filter(x => x > 17.5).length / Math.max(1, iv.length)), drop2: r1(100 * iv.filter(x => x > 34).length / Math.max(1, iv.length)),
+    drop, drop2: r1(100 * iv.filter(x => x > 34).length / Math.max(1, iv.length)),
+    ...res.gpu,
     longtasksPerMin: r1(lt.length / secs * 60), longtaskMax: r1(Math.max(0, ...lt.map(l => l.dur))),
     heapMB: r1(res.heap / 1048576), heapGrowthMBps: r2((res.heap - heap0) / 1048576 / secs),
     cdp: { scriptMs: r1(d('ScriptDuration') * 1000), layoutMs: r1(d('LayoutDuration') * 1000), styleMs: r1(d('RecalcStyleDuration') * 1000), taskMs: r1(d('TaskDuration') * 1000), layouts: d('LayoutCount'), styles: d('RecalcStyleCount') },
@@ -206,8 +310,7 @@ try {
     // Cold-ish start: new page, measure load → first rendered frame and long tasks in the first 6 s.
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: dpr });
     await page.addInitScript(INIT);
-    const t0 = Date.now();
-    await page.goto(`${base}/?${appQuery}`, { waitUntil: 'load' });
+    const t0 = await navigate(page);
     const loadMs = Date.now() - t0;
     await page.evaluate(() => { window.__probe.on = true; });
     await page.waitForTimeout(6000);
@@ -248,6 +351,7 @@ try {
   let last = null;
   for (const id of scenarios) {
     // One page per scenario: two live WebGL pages in one headless browser would share the GPU.
+    if (last) await last.page.close();
     const ctx = await openApp(browser);
     const pg = ctx.page, c = ctx.cdp;
     await pg.waitForTimeout(2500); // first seconds include LOD builds and the dawn prologue
@@ -257,15 +361,19 @@ try {
     r.state = state; r.loadMs = ctx.loadMs;
     if (motion) { r.motion = await measureMotion(pg); console.log('  motion', JSON.stringify(r.motion)); }
     if (doProfile) r.profile = await profile(c, pg, Math.min(seconds, 6));
+    if (batch) {
+      r.batch = await pg.evaluate(() => window.__MGOGO_PERF__.batchMean?.() ?? null);
+      console.log('  batch', r.batch === null ? 'batchMean unavailable' : JSON.stringify(r.batch));
+    }
     if (ctx.errors.length) r.errors = ctx.errors.slice(0, 10);
     results.scenarios[id] = r;
     const ph = r.phases;
+    if (gpuq) console.log(`  gpuq ${ph.gpuq.mean}/${ph.gpuq.p95} ms (${ph.gpuq.samples} samples) presented ${r.presented} submitted ${r.submitted} missed vsync ${r.missedVsyncPct}% shadows ${r.shadowRefreshes} PMREM ${r.pmremRebuilds} program delta ${r.programDelta}`);
     console.log(`${id.padEnd(22)} fps ${String(r.fps).padStart(5)} p50 ${r.p50} p95 ${r.p95} p99 ${r.p99} max ${r.max} drop% ${r.drop}/${r.drop2} LT/min ${r.longtasksPerMin} heap ${r.heapMB}MB (+${r.heapGrowthMBps}/s) ` +
       `| frame ${ph.frame.mean}/${ph.frame.p95} pump ${ph.pump.mean} sim ${ph.sim.mean}/${ph.sim.p95} ticks ${ph.ticks.mean} env ${ph.env.mean} anim ${ph.anim.mean}/${ph.anim.p95} ovl ${ph.overlays.mean} lbl ${ph.labels.mean}/${ph.labels.p95} render ${ph.render.mean}/${ph.render.p95} gpu ${ph.gpu.mean}/${ph.gpu.p95} ui ${ph.ui.mean}/${ph.ui.max} ` +
       `| calls ${r.info?.render.calls} tris ${Math.round((r.info?.render.triangles ?? 0) / 1000)}k prog ${r.info?.programs} | layout ${r.cdp.layoutMs}ms/${r.cdp.layouts} style ${r.cdp.styleMs}ms/${r.cdp.styles} q ${r.quality?.effective} ${JSON.stringify(state)}`);
     if (doProfile) for (const t of r.profile.top.slice(0, 15)) console.log(`    ${String(t.ms).padStart(7)} ms ${String(t.pct).padStart(5)}%  ${t.fn}`);
     if (ctx.errors.length) console.log(ctx.errors.slice(0, 5).join('\n'));
-    if (last) await last.page.close();
     last = ctx;
     if (!(soak > 0 || doTrace)) { await ctx.page.close(); last = null; }
   }
