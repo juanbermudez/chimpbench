@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Chimp } from '../src/types';
-import { B, PI, computeMorph, createFK, createMorph, createPose, solveFK } from '../src/render/creatures/rig';
+import { B, GRASP_MAX, LIMB, OFFSET, PI, computeMorph, createFK, createMorph, createPose, graspSupport, quat, solveFK, wrapAngle, type FKState, type Morph } from '../src/render/creatures/rig';
 import { CLIPS, FEED, FEED_CHEW_MIN_S, FEED_HOLD_INFANT, GROOM_FRONT, GROOM_HIGH, PROP, Pw, feedCycle, feedHold, feedPick, feedPicks, feedPlan, feedPull, groomerRole, type PoseCtx } from '../src/render/creatures/poses';
-import { LIMB_TIP, leafSprayGeometry } from '../src/render/creatures/props';
+import { BARK_TILE_M, LIMB_TIP, PERCH_CAP_RINGS, PERCH_RINGS, PERCH_SIDES, barkTexture, leafSprayGeometry, perchGeometry } from '../src/render/creatures/props';
 import { headLook } from '../src/render/creatures/secondary';
 import { CLAMBER_MAX_RATE, CLAMBER_MPS, CLAMBER_OFF_M, CLAMBER_ON_M, CROWN_JUMP_M, NEST_TURNS, NEST_TURN_RAD, PAIR_HEIGHT_M, PAIR_REACH_M, PERCH, SEAT_REACH_M, STEM_REACH_M, boughStem, clamberSpeed, clambering, crownStep, nestTurn, pairReach, perchBout, perchLies, perchPeriod, perchPosture, seatAllowed, seatGroups, trunkBound, type SeatPairs, CROWN_TURN_MAX, crownTurn } from '../src/render/creatures/perch';
 import { ABOUT_MAX_RATE, PATH_MOVING_MPS } from '../src/render/creatures/drawn';
@@ -33,6 +33,13 @@ function seats(pairs: [number, number, number][], ids: number[], rank?: number[]
   const host = new Int32Array(n).fill(-1), s = new Float32Array(n), done = new Uint8Array(n);
   seatGroups(sp, Int32Array.from(ids), Float64Array.from(rank ?? ids), host, s, done);
   return { host: [...host], s: [...s].map(x => +x.toFixed(3)) };
+}
+
+
+/** graspSupport with its support passed as plain numbers (axis, axis point, radius, weight, largest wrist turn). */
+function grasp(fk: FKState, m: Morph, limb: number, ax: number, ay: number, az: number, cx: number, cy: number, cz: number,
+  radius: number, weight: number, maxTurn = 1.1): boolean {
+  return graspSupport(fk, m, limb, Float64Array.of(ax, ay, az, cx, cy, cz, radius, weight, maxTurn));
 }
 
 test('a pair in a crown shares one bough at the ground layout\'s distance, whoever acts', () => {
@@ -472,4 +479,161 @@ test('branch adapter keeps legacy seats, resets malformed metadata and follows t
     assert.ok(read(bad)); assert.equal(f.valid, false); assert.deepEqual(f.top.toArray(), [1, 2, 3]);
   }
   assert.equal(read(() => false), false); assert.equal(f.valid, false);
+});
+
+// ---- Stage AAA (A-perch, G-grasp): the swept bark perch and the planted grasp ----
+test('the perch is one swept limb: a tapered tube with round caps whatever its length, graded and bark-mapped', () => {
+  const g = perchGeometry();
+  const pos = g.getAttribute('position'), nrm = g.getAttribute('normal'), cap = g.getAttribute('aCap'), col = g.getAttribute('color'), uv = g.getAttribute('uv');
+  const cols = PERCH_SIDES + 1;
+  assert.equal(pos.count, cols * (2 * PERCH_CAP_RINGS + PERCH_RINGS + 2));
+  // Every face is wound outward once the caps take their place: emulate the vertex shader for limbs of several shapes.
+  for (const [r, len] of [[0.1, 2], [0.06, 0.4], [0.2, 0.25]]) {
+    const at = (i: number) => [pos.getX(i) * r, pos.getY(i) * len + cap.getX(i) * r, pos.getZ(i) * r];
+    const index = g.getIndex()!;
+    let volume = 0;
+    for (let t = 0; t < index.count; t += 3) {
+      const [a, b, c] = [index.getX(t), index.getX(t + 1), index.getX(t + 2)].map(at);
+      volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;
+    }
+    // A cone frustum plus a hemisphere at each end.
+    const tip = LIMB_TIP * r, want = Math.PI * len * (r * r + r * tip + tip * tip) / 3 + 2 / 3 * Math.PI * (r ** 3 + tip ** 3);
+    assert.ok(volume > 0.93 * want && volume < 1.01 * want, `r ${r}, length ${len}: volume ${volume.toFixed(5)} of ${want.toFixed(5)}`);
+    // Cap vertices lie on spheres round the end centres: radius r at the base, LIMB_TIP r at the tip.
+    for (let i = 0; i < pos.count; i++) {
+      if (cap.getX(i) === 0) continue;
+      const p = at(i), base = cap.getX(i) < 0, c = base ? [0, 0, 0] : [0, len, 0];
+      assert.ok(Math.abs(Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]) - (base ? r : tip)) < 1e-5 * len + 1e-6, 'cap vertex on its sphere');
+    }
+  }
+  for (let i = 0; i < pos.count; i++) {
+    assert.ok(Math.abs(Math.hypot(nrm.getX(i), nrm.getY(i), nrm.getZ(i)) - 1) < 1e-5, 'unit normals');
+    assert.ok(cap.getX(i) >= -1 - 1e-6 && cap.getX(i) <= LIMB_TIP + 1e-6, 'cap offsets within the end radii');
+    assert.ok(uv.getX(i) >= 0 && uv.getX(i) <= 1, 'uv round the limb in 0..1');
+  }
+  // Graded darker at the base, paler toward the tip, never far from the tree's own colour (the instance colour).
+  let prevY = -1, prevC = 0;
+  for (let i = 0; i < pos.count; i += cols) {
+    if (cap.getX(i) !== 0) continue;
+    assert.ok(pos.getY(i) >= prevY && col.getX(i) >= prevC - 1e-6, 'paler toward the tip');
+    assert.ok(col.getX(i) >= 0.75 && col.getX(i) <= 1.1, 'grade near the tree colour');
+    prevY = pos.getY(i); prevC = col.getX(i);
+  }
+  g.dispose();
+});
+
+test('the bark map tiles without a seam and is the same every time it is made', () => {
+  const a = barkTexture(), b = barkTexture();
+  const d = a.image.data as Uint8Array, w = a.image.width, h = a.image.height;
+  assert.deepEqual(d, b.image.data);
+  assert.ok(BARK_TILE_M[0] > 0.1 && BARK_TILE_M[1] > BARK_TILE_M[0], 'tile longer along the limb');
+  // The step across the wrap is no larger than an ordinary step between neighbours, both ways.
+  const at = (i: number, j: number) => d[(j * w + i) * 4];
+  let inner = 0, wrapU = 0, wrapV = 0;
+  for (let j = 0; j < h; j++) { for (let i = 0; i < w - 1; i++) inner += Math.abs(at(i + 1, j) - at(i, j)); wrapU += Math.abs(at(0, j) - at(w - 1, j)); }
+  for (let i = 0; i < w; i++) wrapV += Math.abs(at(i, 0) - at(i, h - 1));
+  const mean = inner / (h * (w - 1));
+  assert.ok(wrapU / h < 2.5 * mean && wrapV / w < 2.5 * mean, `seam steps ${(wrapU / h).toFixed(1)}, ${(wrapV / w).toFixed(1)} against ${mean.toFixed(1)}`);
+  let lichen = 0; for (let k = 1; k < d.length; k += 4) if (d[k] > 0) lichen++;
+  assert.ok(lichen > 0.02 * w * h && lichen < 0.5 * w * h, 'lichen is patches, not everywhere or nowhere');
+  a.dispose(); b.dispose();
+});
+
+test('wrapAngle closes a segment exactly onto the cylinder, not past it', () => {
+  // Joint at height D above a horizontal axis along X, segment pointing along +Z: the end meets the cylinder r.
+  for (const [D, len, r] of [[0.1, 0.05, 0.08], [0.12, 0.1, 0.05], [0.2, 0.15, 0.15]]) {
+    const t = wrapAngle(0, D, 0, 0, 0, 1, len, 0, 0, 0, 1, 0, 0, r, 3);
+    const end = [0, D - len * Math.sin(t), len * Math.cos(t)];
+    if (t < 3) assert.ok(Math.abs(Math.hypot(end[1], end[2]) - r) < 1e-9, `D ${D}, len ${len}, r ${r}`);
+  }
+  assert.equal(wrapAngle(0, 0.06, 0, 0, -1, 0, 0.05, 0, 0, 0, 1, 0, 0, 0.1, 2), 0, 'already inside the bark: no curl');
+  // Out of reach: the segment turns to point at the axis (a quarter turn here), not into a fist.
+  assert.ok(Math.abs(wrapAngle(0, 1, 0, 0, 0, 1, 0.05, 0, 0, 0, 1, 0, 0, 0.1, 3) - Math.PI / 2) < 1e-9, 'out of reach: aims at the bark');
+  assert.equal(wrapAngle(0, 1, 0, 0, 0, 1, 0.05, 0, 0, 0, 1, 0, 0, 0.1, 1.2), 1.2, 'and never past its limit');
+  assert.equal(wrapAngle(0, 0.2, 0, 1, 0, 0, 0.05, 0, 0, 0, 1, 0, 0, 0.1, 1.2), 0, 'a segment along the axis does not curl');
+});
+
+/** A hanging adult left arm (zero pose) and the body-space frame of the hand. */
+function hangingArm() {
+  const m = morphOf(24, 'male'); const p = createPose(); solveFK(p, m, fk, null);
+  return m;
+}
+const snap = () => ({ p: Float64Array.from(fk.p), q: Float64Array.from(fk.q), lq: Float64Array.from(fk.localQ) });
+const axisOf = (bone: number, x: number, y: number, z: number) => { const o = new Float32Array(3); quat.rot(o, 0, fk.q, bone * 4, x, y, z); return o; };
+const curlOf = (bone: number) => 2 * Math.atan2(fk.localQ[bone * 4], fk.localQ[bone * 4 + 3]);
+
+test('a planted hand closes round a branch by its radius, and nothing but the wrist and fingers turns', () => {
+  const m = hangingArm(), s = m.size;
+  let prev = Infinity;
+  for (const k of [0.03, 0.05, 0.08, 0.12, 0.2, 0.35]) {
+    solveFK(createPose(), m, fk, null);
+    const r = k * s, h = B.handL * 3;
+    // The branch lies behind the hanging hand (the palm faces −Z) along X, the wrist a hand's pad off its bark.
+    const c = [fk.p[h], fk.p[h + 1] - 0.03 * s, fk.p[h + 2] - (r + 0.05 * s) / Math.cos(Math.atan2(0.03 * s, r + 0.05 * s))];
+    const before = snap();
+    assert.ok(grasp(fk, m, LIMB.armL, 1, 0, 0, c[0], c[1], c[2], r, 1), `radius ${k}`);
+    for (let i = 0; i < fk.p.length / 3; i++) {
+      const digit = i === B.fingL || i === B.fingL2;
+      for (let j = 0; j < 3; j++) if (!digit) assert.ok(Math.abs(fk.p[i * 3 + j] - before.p[i * 3 + j]) < 1e-6, `joint ${i} stays where IK put it`);
+      if (!digit && i !== B.handL) for (let j = 0; j < 4; j++) assert.ok(Math.abs(fk.q[i * 4 + j] - before.q[i * 4 + j]) < 1e-6, `bone ${i} keeps its rotation`);
+    }
+    const curl = curlOf(B.fingL) + curlOf(B.fingL2);
+    assert.ok(curl <= prev + 1e-6, `thinner branches close the fingers further (${k}: ${curl.toFixed(2)})`);
+    assert.ok(curlOf(B.fingL) <= GRASP_MAX.fing + 1e-6 && curlOf(B.fingL2) <= GRASP_MAX.fing2 + 1e-6, 'within the curl limits');
+    prev = curl;
+    // The knuckle line lies along a thin branch.
+    const x = axisOf(B.handL, 1, 0, 0);
+    if (k <= 0.05) assert.ok(Math.abs(x[0]) > 0.99, `knuckles along the branch (${x[0].toFixed(3)})`);
+    // The fingertip ends on the bark (one digit radius off it) unless the curl is at its limit.
+    const f2 = B.fingL2 * 3, l1 = Math.hypot(OFFSET[f2], OFFSET[f2 + 1], OFFSET[f2 + 2]);
+    const d = axisOf(B.fingL2, OFFSET[f2] / l1, OFFSET[f2 + 1] / l1, OFFSET[f2 + 2] / l1);
+    const tip = [fk.p[f2] + d[0] * 0.04 * s, fk.p[f2 + 1] + d[1] * 0.04 * s, fk.p[f2 + 2] + d[2] * 0.04 * s];
+    const off = Math.hypot(tip[1] - c[1], tip[2] - c[2]) - (r + 0.011 * s);
+    // (Only where both joints are closing onto the bark: a straight finger can already lie on a thick trunk.)
+    const c1 = curlOf(B.fingL), c2 = curlOf(B.fingL2);
+    if (c1 > 1e-3 && c1 < GRASP_MAX.fing - 1e-3 && c2 > 1e-3 && c2 < GRASP_MAX.fing2 - 1e-3) assert.ok(Math.abs(off) < 0.004 * s, `radius ${k}: tip ${(off / s).toFixed(4)} body sizes off the bark`);
+    if (k <= 0.08) assert.ok(off < 0.03 * s, `radius ${k}: the fingers close onto a thin branch (${(off / s).toFixed(3)})`);
+  }
+  assert.ok(prev < 1.6, `a trunk-thick support closes the hand less (${prev.toFixed(2)})`);
+});
+
+test('the grasp leaves a hand alone when it is not at the bark, and never straightens a closed grip', () => {
+  const m = hangingArm(), s = m.size, h = B.handL * 3;
+  const before = snap();
+  assert.equal(grasp(fk, m, LIMB.armL, 1, 0, 0, fk.p[h], fk.p[h + 1], fk.p[h + 2] - 0.6 * s, 0.05 * s, 1), false);
+  assert.deepEqual(Float64Array.from(fk.localQ), before.lq);
+  assert.equal(grasp(fk, m, LIMB.armL, 1, 0, 0, fk.p[h], fk.p[h + 1], fk.p[h + 2] - 0.1 * s, 0.05 * s, 0), false, 'weight 0: no grasp');
+  // A clip that already closes the fingers further keeps them closed on a thick support.
+  const p = createPose(); p.v[B.fingL * 3] = 1.2; p.v[B.fingL2 * 3] = 1.5; solveFK(p, m, fk, null);
+  const r = 0.35 * s;
+  assert.ok(grasp(fk, m, LIMB.armL, 1, 0, 0, fk.p[h], fk.p[h + 1], fk.p[h + 2] - r - 0.05 * s, r, 1), 'thick support beside the closed hand');
+  assert.ok(curlOf(B.fingL) > 1.19 && curlOf(B.fingL2) > 1.49, 'the clip\'s grip stays closed');
+  // The turn of the wrist is limited: a support that asks for a half turn gets at most maxTurn.
+  solveFK(createPose(), m, fk, null);
+  const q0 = Float64Array.from(fk.q.subarray(B.handL * 4, B.handL * 4 + 4));
+  // A thin branch along Z under the hanging hand: palm down and knuckles along Z is far more than 0.8 rad away.
+  assert.ok(grasp(fk, m, LIMB.armL, 0, 0, 1, fk.p[h], fk.p[h + 1] - 0.09 * s, fk.p[h + 2], 0.04 * s, 1, 0.8), 'branch under the hand');
+  const dot = Math.abs(q0[0] * fk.q[B.handL * 4] + q0[1] * fk.q[B.handL * 4 + 1] + q0[2] * fk.q[B.handL * 4 + 2] + q0[3] * fk.q[B.handL * 4 + 3]);
+  const turn = 2 * Math.acos(Math.min(1, dot));
+  assert.ok(turn <= 0.8 + 1e-4 && turn > 0.7, `the wrist turns ${turn.toFixed(3)} rad`);
+});
+
+test('a planted foot curls its toes round a branch by its radius; on a thick limb the sole only faces it', () => {
+  const m = hangingArm(), s = m.size;
+  let prev = Infinity;
+  for (const k of [0.03, 0.06, 0.1, 0.2, 0.4]) {
+    solveFK(createPose(), m, fk, null);
+    const r = k * s, f = B.footR * 3, before = snap();
+    assert.ok(grasp(fk, m, LIMB.legR, 1, 0, 0, fk.p[f], fk.p[f + 1] - r - 0.06 * s, fk.p[f + 2], r, 1), `foot on ${k}`);
+    for (let j = 0; j < 3; j++) assert.ok(Math.abs(fk.p[f + j] - before.p[f + j]) < 1e-9, 'the ankle stays put');
+    const curl = curlOf(B.toeR);
+    assert.ok(curl <= prev + 1e-6 && curl >= 0 && curl <= GRASP_MAX.toe + 1e-6, `${k}: ${curl.toFixed(2)}`);
+    prev = curl;
+    for (const b of [B.footL, B.toeL, B.shinR, B.thighR, B.handL, B.handR]) for (let j = 0; j < 4; j++) assert.ok(Math.abs(fk.q[b * 4 + j] - before.q[b * 4 + j]) < 1e-9, `bone ${b} untouched`);
+  }
+  // A vertical trunk 0.4 body sizes thick: the toe line is not forced upright.
+  solveFK(createPose(), m, fk, null);
+  const f = B.footR * 3, r = 0.4 * s;
+  assert.ok(grasp(fk, m, LIMB.legR, 0, 1, 0, fk.p[f], fk.p[f + 1], fk.p[f + 2] + r + 0.06 * s, r, 1), 'foot against a trunk');
+  assert.ok(Math.abs(axisOf(B.footR, 1, 0, 0)[1]) < 0.3, 'the toe line stays level');
 });

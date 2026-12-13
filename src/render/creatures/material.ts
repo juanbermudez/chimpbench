@@ -250,7 +250,7 @@ varying float vShellK;
     // Halo shell: the skinned surface pushed out along its normal, shorter when wet or on bare skin.
     vShellK = aShell;
     // W8: the strand tips stand further out over a raised coat (up to 2.2 times) and lie in on a sleeked one (stylization).
-    transformed += objectNormal * aShell * (1.0 - 0.65 * tipCompression) * (0.004 + 0.007 * (1.0 - clamp(aRegA.x, 0.0, 1.0))) * mix(1.0, 0.4, uWet) * (1.0 + clamp(cP2.x, 0.0, 1.0) * 1.2 * cCoatM + clamp(cP2.x, -1.0, 0.0) * 0.7) * length(cSkin[1].xyz);
+    transformed += objectNormal * aShell * (1.0 - 0.65 * tipCompression) * (0.004 + 0.007 * (1.0 - clamp(aRegA.x, 0.0, 1.0))) * mix(1.0, 0.55, uWet) * (1.0 + clamp(cP2.x, 0.0, 1.0) * 1.2 * cCoatM + clamp(cP2.x, -1.0, 0.0) * 0.7) * length(cSkin[1].xyz);
   #endif`);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
@@ -418,6 +418,13 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // before any discard, in the actual render target (including portraits).
   float eyePx = ${g(EYE.r)} / max(1e-6, max(length(dFdx(vBind)), length(dFdy(vBind))));
   float cornea = cEye * smoothstep(8.0, 12.0, eyePx) * smoothstep(0.0, 0.006, cEyeD.z);
+  // Stage AAA (L): a wet tear line just outside the eye along the lid margins, fullest along the lower lid and fading
+  // round the upper one, so the eye sits in a moist socket instead of reading as a dry bead. Only on the front of the
+  // eye, only while it is open, and only where the eye spans enough pixels to draw a line that thin (stylization).
+  float cTearD = length(cEyeD) - (cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])} + 0.0007);
+  float cTear = (1.0 - smoothstep(0.0, 0.0011, abs(cTearD))) * mix(0.4, 1.0, smoothstep(0.002, -0.004, cEyeD.y))
+    * smoothstep(-0.004, 0.002, cEyeD.z) * (1.0 - eyeBlink) * (1.0 - vP5.z) * cSkinM * (1.0 - cEye) * smoothstep(5.0, 9.0, eyePx);
+  cCol *= 1.0 - 0.22 * cTear;
   vec3 corneaN = vec3(0.0);
   {
     // Iris and pupil painted in bind space around each eye's forward axis (eyes turn with the head).
@@ -460,7 +467,9 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     cCol *= 1.0 - 0.35 * smoothstep(0.6, 1.0, vRegC.x) * (1.0 - seam); // closed-mouth line
   }
   float cWet = uWet * cFur;
-  cCol *= mix(1.0, 0.46, cWet);
+  // Stage AAA (L): wet fur darkens to 0.58 of its value (it was 0.46, which sank dark arms and shoulders into one
+  // silhouette under storm light; stylization).
+  cCol *= mix(1.0, 0.58, cWet);
   float cLum = dot(cCol, vec3(0.3, 0.59, 0.11));
   cCol = mix(cCol, vec3(cLum) * 0.55, vP3.x);
   diffuseColor.rgb = cCol;
@@ -495,6 +504,13 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
       .replace('#include <roughnessmap_fragment>', `
   float roughnessFactor = mix(0.86, 0.58, cSkinM) + pigment * (0.09 * socket - 0.06 * bridge - 0.05 * apex + 0.2 * nostril);
   roughnessFactor += 0.16 * cLimbSkin * cSkinM;
+  // Stage AAA (L): facial skin is matte over the forehead, brow and cheeks and moist at the lips, the nostril rims and
+  // the tear line (stylization).
+  float cNostrilRim = (1.0 - smoothstep(0.0046, 0.0078, length(nose))) * (1.0 - nostril) * smoothstep(0.134, 0.14, vBind.z) * cSkinM;
+  float cMoist = clamp(max(max(cTear, 0.85 * vRegA.z), cNostrilRim), 0.0, 1.0) * cSkinM;
+  roughnessFactor += 0.08 * cFace * (1.0 - cMoist) * (1.0 - cEye) * step(1.05, vBind.y);
+  roughnessFactor = mix(roughnessFactor, 0.36, cMoist);
+  roughnessFactor = mix(roughnessFactor, 0.2, cTear);
   roughnessFactor = mix(roughnessFactor, 0.48, cWet); // W3: 0.36 mirrored the sun on wet fur (stylization)
   roughnessFactor = mix(roughnessFactor, 0.4, cSwell);
   roughnessFactor = mix(roughnessFactor, 0.48, cEye);
@@ -571,7 +587,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     float shadeK = 1.0 - smoothstep(0.12, 0.9, lit);
     float fillN = mix(0.35, 1.0, ndv);
     vec3 fill = diffuseColor.rgb * uFill * fillN * ambientOcclusion;
-    outgoingLight += (fill + 0.65 * opening * reflectedLight.indirectDiffuse) * dimK * shadeK * (1.0 - 0.85 * uWet);
+    outgoingLight += (fill + 0.65 * opening * reflectedLight.indirectDiffuse) * dimK * shadeK * (1.0 - 0.6 * uWet);
     // A broad skylight through canopy gaps, strongest on upward-facing dark
     // planes. It depends on the hemisphere and the shadowed key, never the eye.
     #if NUM_HEMI_LIGHTS > 0
@@ -581,6 +597,10 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
       // Bound the lift under bright domes and flashes, preserving sky chromaticity.
       vec3 bounce = sky * min(1.0, 0.55 / max(0.001, dot(sky, vec3(0.3, 0.59, 0.11))));
       outgoingLight += scatter * bounce * (0.32 + 0.68 * opening) * uSkyBounce * shade * dimK * (1.0 - cEye);
+      // Stage AAA (L): a wet coat holds a thin film sheen of the overcast sky, on the planes that face up and at grazing
+      // angles, so the forearms, shoulders and cheeks keep their shape in rain without the coat turning grey.
+      float film = cWet * (1.0 - cEye) * smoothstep(-0.1, 0.8, upW) * (0.15 + 0.85 * pow(1.0 - ndv, 3.0));
+      outgoingLight += sky * min(1.0, 0.6 / max(0.001, dot(sky, vec3(0.3, 0.59, 0.11)))) * film * 0.03 * ambientOcclusion * dimK;
     #endif
     if (cornea > 0.0) {
       // Integrate a small key lobe over a pixel, conserving its energy at the cutoff.
@@ -603,7 +623,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec3 edge = uRim * opening * diffuseColor.rgb * shadeK;
     #if NUM_DIR_LIGHTS > 0
       float back = pow(clamp(dot(-V, directionalLights[0].direction), 0.0, 1.0), 3.0);
-      float tips = back * cFur * (0.55 + 0.35 * cStrandV) * mix(1.0, 0.45, cWet);
+      float tips = back * cFur * (0.55 + 0.35 * cStrandV) * mix(1.0, 0.62, cWet);
       edge += gKey * tips * vP0.rgb * (1.0 + 0.5 * cUp - 0.4 * cSleek);
     #endif
     outgoingLight += min(edge, 0.32 * outgoingLight) * grazing * (1.0 - cVent * 0.8) * dimK;
@@ -626,7 +646,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   #include <opaque_fragment>`);
   };
   material.onBeforeCompile = patch;
-  material.customProgramCacheKey = () => 'mgogo-chimp-v10';
+  material.customProgramCacheKey = () => 'mgogo-chimp-v11';
   const shell = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0, alphaToCoverage: true });
   shell.defines = { MGOGO_CREATURE: '', MGOGO_SHELL: '' };
   shell.onBeforeCompile = patch;
@@ -634,7 +654,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     const target = renderer.getRenderTarget();
     multisample.value = target ? target.samples > 0 : renderer.capabilities.samples > 0;
   };
-  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v7';
+  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v8';
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   depth.colorWrite = false;   // shadow maps sample the depth texture; the packed colour is never read
   depth.onBeforeCompile = shader => {

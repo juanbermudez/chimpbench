@@ -10,7 +10,7 @@ import { bodyLodFade, type Anim, type CreatureFrame } from '../src/render/creatu
 import { createFX } from '../src/render/creatures/fx';
 import { createSocial } from '../src/render/creatures/social';
 import { createSelection } from '../src/render/creatures/selection';
-import { EAR, EYE, buildChimpGeometry } from '../src/render/creatures/body';
+import { EAR, EYE, HERO_FACE, HERO_SPACING, buildChimpGeometry } from '../src/render/creatures/body';
 import { preToneMapped } from '../src/render/creatures/util';
 import { EYE_FRONT, EYE_RIM, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
 import { CLIPS, Pw, type PoseCtx } from '../src/render/creatures/poses';
@@ -111,7 +111,7 @@ test('preToneMapped defaults to Khronos PBR Neutral so #e2bf79 accents match the
   }
 });
 
-test('community rings and links follow the overlay, with distance attenuation only behind the focal plane', () => {
+test('community rings and links follow the overlay, receding on both sides of the focal plane and not at it', () => {
   const parent = new THREE.Group(), ctx = { groundHeight: () => 0, scene: new THREE.Scene(), world: {} as World, container: {} as HTMLElement, treeAnchor: () => false };
   const social = createSocial(parent, ctx), group = parent.getObjectByName('social')!;
   const fx = createFX(parent, ctx), effects = parent.getObjectByName('fx')!;
@@ -126,11 +126,15 @@ test('community rings and links follow the overlay, with distance attenuation on
   const camera = new THREE.PerspectiveCamera();
   camera.focus = 3;
   const alpha = rings.geometry.getAttribute('aDisc');
-  rings.count = 2;
+  rings.count = 4;
   for (let i = 0; i < 2; i++) {
     rings.setMatrixAt(i, new THREE.Matrix4().makeTranslation(0, 0, -3 - 14 * i));
     alpha.setX(i, 0.2);
   }
+  // Two discs near the lens, well in front of the focus: one on the optical axis and one at the frame's edge.
+  rings.setMatrixAt(2, new THREE.Matrix4().makeTranslation(0, 0, -0.9));
+  rings.setMatrixAt(3, new THREE.Matrix4().makeTranslation(0.55, 0, -0.9));
+  alpha.setX(2, 0.2); alpha.setX(3, 0.2);
   selection.setOverlayPass(true);
   const frame: CreatureFrame = { camera, closeView: true, selectedId: null, elapsed: 1, dt: 0, simRate: 1, playbackRate: 1,
     daylight: 1, rain: 0, highlightTroopId: null, layers: { labels: false, social: false, perception: false } };
@@ -143,8 +147,10 @@ test('community rings and links follow the overlay, with distance attenuation on
   assert.equal(wave.parent, rings.parent);
   assert.ok(wave.geometry.getAttribute('aStyle').getY(0) < 0.6);
   assert.equal(xray.parent, group);
-  assert.ok(Math.abs(alpha.getX(0) - 0.2) < 1e-6);
-  assert.ok(alpha.getX(1) > 0 && alpha.getX(1) < alpha.getX(0) / 4);
+  assert.ok(Math.abs(alpha.getX(0) - 0.2) < 1e-6, 'a disc at the focus keeps its alpha');
+  assert.ok(alpha.getX(1) > 0 && alpha.getX(1) < alpha.getX(0) / 4, 'far behind the focus it recedes');
+  assert.ok(alpha.getX(2) > 0 && alpha.getX(2) < 0.5 * alpha.getX(0), `near the lens it recedes too (${alpha.getX(2).toFixed(3)})`);
+  assert.ok(alpha.getX(3) < alpha.getX(2), 'and more at the edge of the frame');
   const a = { morph: createMorph(), bx: 0, by: 0, bz: -3, fade: 0, px: 120, carry: 0, elevated: 0,
     head: new THREE.Vector3(0, 1, -3), chimp: { targetId: -1 } } as Anim;
   frame.selectedId = 1;
@@ -303,6 +309,52 @@ function measureCoat() {
     };
   });
 }
+
+test('close up the selected ring keeps its contour but drops most of its glow, and dims at night; the RTS locator does not', () => {
+  const parent = new THREE.Group(), camera = new THREE.PerspectiveCamera();
+  camera.position.set(0, 5, 3); camera.updateMatrixWorld();
+  const selection = createSelection(parent, { groundHeight: () => 0 });
+  const frame: CreatureFrame = { camera, selectedId: 1, elapsed: 2, dt: 0, simRate: 1, playbackRate: 1, daylight: 1,
+    rain: 0, highlightTroopId: null, layers: { labels: false, social: false, perception: false }, closeView: true };
+  const a = { morph: createMorph(), bx: 0, by: 0, bz: 0, x: 0, z: 0, elevated: 0, carry: 0, fade: 0, px: 120,
+    chimp: { targetId: -1 }, head: new THREE.Vector3(0, 0.8, 0) } as Anim;
+  const anims = new Map([[1, a]]);
+  const ring = parent.getObjectByName('selection-accents')!.children[0] as THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  const u = ring.material.uniforms;
+  assert.match(ring.material.fragmentShader, /float alpha = 0\.87 \* line \+ mix\(0\.13, 0\.035, uClose\) \* glow;/);
+  selection.update(frame, anims, {} as World, 0);
+  assert.equal(u.uClose.value, 1);
+  const day = u.uStrength.value;
+  frame.daylight = 0; selection.update(frame, anims, {} as World, 0);
+  assert.ok(u.uStrength.value < day && u.uStrength.value >= 0.7 * day, `night close-up ${u.uStrength.value}`);
+  frame.closeView = false; selection.update(frame, anims, {} as World, 0);
+  assert.equal(u.uClose.value, 0);
+  assert.equal(u.uStrength.value, 1, 'the RTS ring keeps full strength at night');
+  selection.dispose();
+});
+
+test('hero portrait: a raised rim stands proud along the back and top of the solid ear; the finer levels alone', () => {
+  assert.ok(LEVELS.find(l => l[0] === 'hero')![1] <= HERO_SPACING && LEVELS.find(l => l[0] === 'fine')![1] > HERO_SPACING);
+  const ax = new THREE.Vector3(Math.cos(EAR.rotY), 0, -Math.sin(EAR.rotY)), az = new THREE.Vector3(Math.sin(EAR.rotY), 0, Math.cos(EAR.rotY));
+  const out = (name: string, t: number, at: number) => {
+    mesh(name);
+    const m = new THREE.Mesh(built.get(name)!, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+    const hx = HERO_FACE.helix, phi = hx.from + (hx.to - hx.from) * t;
+    const o = new THREE.Vector3(...EAR.c).addScaledVector(az, -Math.sin(phi) * EAR.r[2] * at).add(new THREE.Vector3(0, Math.cos(phi) * EAR.r[1] * at, 0)).addScaledVector(ax, 0.05);
+    const hit = new THREE.Raycaster(o, ax.clone().negate()).intersectObject(m)[0];
+    m.material.dispose();
+    return hit ? hit.point.clone().sub(new THREE.Vector3(...EAR.c)).dot(ax) : -1;
+  };
+  let proud = 0;
+  for (const t of [0.15, 0.35, 0.5, 0.65, 0.85]) {
+    const rim = out('hero', t, HERO_FACE.helix.at) - out('fine', t, HERO_FACE.helix.at);
+    assert.ok(rim > -0.0005, `t ${t}: the hero rim never sinks below the plate (${(rim * 1000).toFixed(2)} mm)`);
+    proud += rim / 5;
+  }
+  assert.ok(proud > 0.001, `the rim stands ${(proud * 1000).toFixed(2)} mm proud on average`);
+  // The middle of the plate is the same solid plate on both levels.
+  assert.ok(Math.abs(out('hero', 0.5, 0) - out('fine', 0.5, 0)) < 0.0035, 'the plate centre is unchanged');
+});
 
 const LEVELS: [name: string, spacing: number, lo: boolean][] = [['hero', 0.009, false], ['fine', 0.0125, false], ['mid', 0.019, true], ['coarse', 0.033, true], ['proxy', 0.045, true]];
 const built = new Map<string, BufferGeometry>();

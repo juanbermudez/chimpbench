@@ -133,7 +133,10 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   // changes the accent colour without adding another animated contour.
   const uFace = { value: new THREE.Vector4() }, uTarget = { value: new THREE.Vector4() };
   const uStrength = { value: 1 };
-  const ringUniforms = { uFace, uPostDof, uStrength, uColor, uModel: { value: 0 }, uModelColor };
+  // uClose: 1 in the close (perspective) view, where the inner glow is cut back so the face and hands lead and only
+  // the crisp contour remains; the RTS view keeps the full glow for locating animals (stylization).
+  const uClose = { value: 0 };
+  const ringUniforms = { uFace, uPostDof, uStrength, uColor, uModel: { value: 0 }, uModelColor, uClose };
   const ringGeo = own(new THREE.PlaneGeometry(2, 2));
   ringGeo.rotateX(-Math.PI / 2);
   const ring = new THREE.Mesh(ringGeo, own(new THREE.ShaderMaterial({
@@ -145,7 +148,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
         vView = (modelViewMatrix * vec4(position, 1.0)).xyz;
         gl_Position = projectionMatrix * vec4(vView, 1.0);
       }`,
-    fragmentShader: `uniform vec3 uColor; uniform float uModel; uniform vec3 uModelColor; varying vec2 vUv;
+    fragmentShader: `uniform vec3 uColor; uniform float uModel; uniform vec3 uModelColor; uniform float uClose; varying vec2 vUv;
       ${faceFade}
       float band(float d, float halfWidth, float aa) {
         return (1.0 - smoothstep(max(0.0, halfWidth - aa), halfWidth + aa, abs(d))) * min(1.0, halfWidth / aa);
@@ -156,7 +159,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
         float line = band(r - 0.9, min(1.8 * aa, 0.06), aa);
         float glow = smoothstep(0.57, 0.9, r) * (1.0 - smoothstep(0.9 - aa, 0.9 + aa, r));
         vec3 col = mix(uColor, uModelColor, uModel);
-        float alpha = 0.87 * line + 0.13 * glow;
+        float alpha = 0.87 * line + mix(0.13, 0.035, uClose) * glow;
         if (alpha < 0.01 || r > 1.0) discard;
         gl_FragColor = vec4(col, min(1.0, alpha) * 0.95 * uStrength * faceAlpha(uFace));
         ${accentOutput}
@@ -252,7 +255,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const KIND: Record<string, THREE.Color> = { chimp: new THREE.Color('#f2e6c9'), tree: new THREE.Color('#8fd46b'), water: new THREE.Color('#6cc4ff'), prey: new THREE.Color('#ff7a5c') };
   const KIND_RANK: Record<string, number> = { chimp: 3, prey: 2.5, water: 1.5, tree: 1 };
   const tmpCol = new THREE.Color(), M = new THREE.Matrix4(), P = new THREE.Vector3(), Q = new THREE.Quaternion(), S = new THREE.Vector3();
-  const N = new THREE.Vector3();
+  const N = new THREE.Vector3(), NDC = new THREE.Vector3();
   // Community colours for the ground spot, compensated for ACES once per colour (preToneMapped iterates 200×).
   const spotColors = new Map<string, THREE.Color>();
   const displaySpot = new THREE.Color();
@@ -270,7 +273,8 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     // social.update has just repacked both passes' shared instance data. Work
     // from the drawn matrices so a carried/culled animal cannot shift the indices.
     if (discs && (frame.closeView || a)) {
-      const alpha = discs.geometry.getAttribute('aDisc');
+      const alpha = discs.geometry.getAttribute('aDisc'), disc = alpha.array as Float32Array, stride = alpha.itemSize;
+      const cam = frame.camera.position;
       for (let i = 0; i < discs.count; i++) {
         P.setFromMatrixPosition(M.fromArray(discs.instanceMatrix.array, 16 * i));
         // The selected animal already has the primary ring. Compare in the
@@ -278,8 +282,21 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
         if (a && !a.carry && a.fade < 0.9 && P.x === Math.fround(a.bx) && P.z === Math.fround(a.bz)) {
           alpha.setX(i, 0);
         } else if (focus > 0) {
-          const behind = P.distanceTo(frame.camera.position) - focus;
-          alpha.setX(i, alpha.getX(i) * (1 - 0.8 * smoothstep(1.5, 10, behind)));
+          // Out-of-focus discs recede on both sides of the focal plane: strongly behind it, and in front of it as
+          // they come toward the lens, a little more at the frame's edge. Discs at the focus keep their alpha.
+          // The smoothsteps are written out: this loop runs per disc per frame, and a double passed to or returned from a
+          // call V8 does not inline is boxed (allocated).
+          const dx = P.x - cam.x, dy = P.y - cam.y, dz = P.z - cam.z, distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          // Behind: smoothstep(1.5, 10) past the focus. In front, by the share of the focus distance: a disc within a
+          // quarter of it is all but gone (1 − smoothstep(0.25, 0.7) of it).
+          let t = Math.min(1, Math.max(0, (distance - focus - 1.5) / 8.5));
+          const far = t * t * (3 - 2 * t);
+          t = Math.min(1, Math.max(0, (distance - 0.25 * focus) / (0.45 * focus)));
+          const near = 1 - t * t * (3 - 2 * t);
+          NDC.copy(P).project(frame.camera);
+          t = Math.min(1, Math.max(0, (Math.max(Math.abs(NDC.x), Math.abs(NDC.y)) - 0.5) / 0.45));
+          const edge = t * t * (3 - 2 * t);
+          disc[i * stride] *= (1 - 0.8 * far) * (1 - 0.7 * near) * (1 - 0.3 * edge * Math.max(far, near));
         }
       }
     }
@@ -307,6 +324,10 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     group.visible = accents.visible = !!a && a.fade < 0.9;
     if (!a) return;
     uStrength.value = focus > 0 ? 1 - 0.65 * smoothstep(2, 12, a.head.distanceTo(frame.camera.position) - focus) : 1;
+    // Close up in dusk and night light the display-referred gold outshines a dark face: dim it with the daylight there.
+    // The RTS locator (night and storm overviews) keeps full strength.
+    uClose.value = frame.closeView ? 1 : 0;
+    if (frame.closeView) uStrength.value *= 0.72 + 0.28 * clamp(frame.daylight, 0, 1);
     const s = a.morph.size;
     const groundY = ctx.groundHeight(a.bx, a.bz);
     const baseY = a.elevated > 0.5 || a.carry ? a.by : groundY;

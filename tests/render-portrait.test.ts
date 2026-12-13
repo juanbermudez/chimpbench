@@ -30,3 +30,35 @@ test('exposure does not clip a bright face, and stays within limits', () => {
   assert.equal(exposureGain(new Float32Array(0), 0), 1);
   assert.equal(exposureGain(new Float32Array(100).fill(50), 100), 0.2, 'lower limit');
 });
+
+// Stage AAA (L): the hero portrait's eye and skin, and the wet coat (src/render/creatures/material.ts).
+test('portrait shading: a lid-following tear line, moist lips and nostrils on matte skin, and a wet coat that keeps its planes', async () => {
+  const THREE = await import('three');
+  const { createChimpMaterials } = await import('../src/render/creatures/material');
+  const mats = createChimpMaterials(1);
+  const patched = (mat: import('three').Material) => {
+    const shader = { uniforms: {}, vertexShader: THREE.ShaderLib.standard.vertexShader, fragmentShader: THREE.ShaderLib.standard.fragmentShader };
+    (mat.onBeforeCompile as unknown as (s: typeof shader, r: null) => void)(shader, null);
+    return shader;
+  };
+  const fs = patched(mats.material).fragmentShader;
+  // The tear line is drawn only on an open eye (blink, lid droop), on its front, and where the eye spans enough pixels.
+  const tear = fs.slice(fs.indexOf('float cTear ='), fs.indexOf(';', fs.indexOf('float cTear =')));
+  for (const gate of ['(1.0 - eyeBlink)', '(1.0 - vP5.z)', 'smoothstep(5.0, 9.0, eyePx)', '(1.0 - cEye)', 'cEyeD.z'])
+    assert.ok(tear.includes(gate), `tear line gated by ${gate}`);
+  assert.ok(fs.indexOf('float cTear =') > fs.indexOf('float eyePx ='), 'after the pixel footprint is known');
+  // Moist (rougher than glass, smoother than skin) at the lips, nostril rims and tear line; matte forehead and cheeks.
+  assert.match(fs, /roughnessFactor = mix\(roughnessFactor, 0\.36, cMoist\);/);
+  assert.match(fs, /roughnessFactor = mix\(roughnessFactor, 0\.2, cTear\);/);
+  assert.match(fs, /roughnessFactor \+= 0\.08 \* cFace \* \(1\.0 - cMoist\)/);
+  assert.ok(fs.indexOf('mix(roughnessFactor, 0.2, cTear)') < fs.indexOf('mix(roughnessFactor, 0.16, cornea)'), 'the cornea keeps the last word on the eye');
+  // The wet coat darkens less and keeps more fill, rim and a sky film on its upward planes; the shell lies flatter
+  // than dry but not as flat as it did.
+  assert.match(fs, /cCol \*= mix\(1\.0, 0\.58, cWet\);/);
+  assert.match(fs, /\* dimK \* shadeK \* \(1\.0 - 0\.6 \* uWet\);/);
+  assert.match(fs, /float film = cWet \* \(1\.0 - cEye\)/);
+  const vs = patched(mats.shell).vertexShader;
+  assert.ok(vs.includes('mix(1.0, 0.55, uWet)'), 'wet shells compress to 0.55 of their length');
+  assert.ok(vs.includes('aShell * (1.0 - 0.65 * tipCompression)'), 'grooming still compresses the shell tips');
+  mats.material.dispose(); mats.shell.dispose(); mats.depth.dispose(); mats.texture.dispose();
+});

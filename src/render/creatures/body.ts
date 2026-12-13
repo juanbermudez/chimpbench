@@ -58,7 +58,19 @@ function rotMatrix(rx: number, ry: number, rz: number): Float32Array {
   return Float32Array.from([e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10]]);
 }
 
-function buildPrims(lo: boolean): { prims: Prim[]; masks: Mask[] } {
+/** Mesh spacing (m) at and under which a level is the hero portrait level (creatures.ts LOD_RES[3] is 9 mm). */
+export const HERO_SPACING = 0.0101;
+/**
+ * Stage AAA (L), hero level only: rounder brow edges and a softer join to the forehead, a smoother cheek-to-jaw line and
+ * chin, and a raised rim (helix) along the back and top of the solid ear plate. A stylization; the coarser levels and
+ * every landmark (EYE, EAR) are unchanged.
+ */
+export const HERO_FACE = { browRound: 0.0085, browBlend: 0.016, jawBlend: 0.026, cheekBlend: 0.028, lipBlend: 0.011,
+  /** Helix: the rim's centre line in the plate's own frame (fraction of its height and depth radii, outward offset in
+   * m), its tube radius (m) at the top and at the lobe, and the arc it covers (rad from the top, positive toward the back). */
+  helix: { at: 0.8, out: 0.0032, r0: 0.0056, r1: 0.0046, from: -0.55, to: 2.5, segments: 5 } } as const;
+
+function buildPrims(lo: boolean, hero = false): { prims: Prim[]; masks: Mask[] } {
   const prims: Prim[] = [];
   const masks: Mask[] = [];
   const thin = lo ? 1.45 : 1; // thicken fine features at coarse resolution so they survive
@@ -102,8 +114,9 @@ function buildPrims(lo: boolean): { prims: Prim[]; masks: Mask[] } {
   ell('head', [0.044, 1.128, 0.07], [0.027, 0.03, 0.032], { k: 0.02, skin: 0.35, sigma: 0.012 }, true);
   // One bilateral shelf. A smooth union of mirrored halves would fill the notch at x = 0.
   const brow: V3 = [0, 1.185, 0.105];
+  // (ra carries the shelf's edge rounding: the hero level rounds it more, HERO_FACE.)
   add({ kind: 2, sub: false, bone: B.brow, a: brow, b: brow, r: [0.053, 0.013 * thin, 0.019 * thin],
-    ra: 0, rb: 0, rot: null, k: 0.012, skin: 1, eye: 0, lip: 0, shag: 0, sigma: 0.008,
+    ra: hero ? HERO_FACE.browRound : 0, rb: 0, rot: null, k: hero ? HERO_FACE.browBlend : 0.012, skin: 1, eye: 0, lip: 0, shag: 0, sigma: 0.008,
     min: [0, 0, 0], max: [0, 0, 0] }, false, 'brow');
   ell('head', [0.027, 1.158, 0.126], [0.0175, 0.013, 0.014], { sub: true, k: 0.006, sigma: 0.01 }, true);
   ell('head', EYE.c, [EYE.r * thin, EYE.r * thin, EYE.r], { k: 0.003, eye: 1, skin: 1, sigma: 0.004 }, true);
@@ -113,15 +126,28 @@ function buildPrims(lo: boolean): { prims: Prim[]; masks: Mask[] } {
   // Prognathic muzzle: broad, flat-fronted, with a long mobile upper lip.
   ell('lipU', [0, 1.11, 0.116], [0.046, 0.034, 0.032], { k: 0.02, skin: 1, lip: 0.1, sigma: 0.01 });
   ell('lipU', [0, 1.1, 0.137], [0.044, 0.019, 0.015], { k: 0.012, skin: 1, lip: 0.9, sigma: 0.007 });
-  ell('lipL', [0, 1.0845, 0.133], [0.037, 0.011, 0.016], { k: 0.008, skin: 1, lip: 1, sigma: 0.006 });
-  ell('jaw', [0, 1.081, 0.104], [0.042, 0.026, 0.045], { k: 0.02, skin: 0.8, sigma: 0.01 });
-  cone('jaw', [0.047, 1.122, 0.046], [0.033, 1.084, 0.098], 0.02, 0.016, { k: 0.02, skin: 0.3, sigma: 0.012 }, true);
+  ell('lipL', [0, 1.0845, 0.133], [0.037, 0.011, 0.016], { k: hero ? HERO_FACE.lipBlend : 0.008, skin: 1, lip: 1, sigma: 0.006 });
+  ell('jaw', [0, 1.081, 0.104], [0.042, 0.026, 0.045], { k: hero ? HERO_FACE.jawBlend : 0.02, skin: 0.8, sigma: 0.01 });
+  cone('jaw', [0.047, 1.122, 0.046], [0.033, 1.084, 0.098], 0.02, 0.016, { k: hero ? HERO_FACE.cheekBlend : 0.02, skin: 0.3, sigma: 0.012 }, true);
   // Mouth line groove so the lips read even when closed.
   cone('lipU', [-0.034, 1.0905, 0.151], [0.034, 1.0905, 0.151], 0.0032, 0.0032, { sub: true, k: 0.004, sigma: 0.004 });
   // Large, protruding cup ears at eye level — the quickest cue that this is not a gorilla. The plate is solid: a
   // concha cut into it left a wall thinner than the mesh spacing, which surface nets drew as a hole through the ear
   // (W3). The hollow is painted in the material instead (EAR below; a stylization).
   ell('earL', EAR.c, [EAR.r[0] * thin, EAR.r[1], EAR.r[2]], { k: 0.01, skin: 1, rotY: EAR.rotY, sigma: 0.006 }, true);
+  if (hero) {
+    // The helix: a tube along the plate's rim from just in front of its top, over it and down its back to the lobe,
+    // standing proud of the outer face. Only added material, so the plate stays solid (no wall can thin to a hole).
+    const hx = HERO_FACE.helix, ax = [Math.cos(EAR.rotY), 0, -Math.sin(EAR.rotY)], az = [Math.sin(EAR.rotY), 0, Math.cos(EAR.rotY)];
+    const rim = (t: number): V3 => {
+      const phi = hx.from + (hx.to - hx.from) * t, u = Math.cos(phi) * EAR.r[1] * hx.at, w = -Math.sin(phi) * EAR.r[2] * hx.at;
+      return [EAR.c[0] + ax[0] * hx.out + az[0] * w, EAR.c[1] + u, EAR.c[2] + ax[2] * hx.out + az[2] * w];
+    };
+    for (let i = 0; i < hx.segments; i++) {
+      const t0 = i / hx.segments, t1 = (i + 1) / hx.segments;
+      cone('earL', rim(t0), rim(t1), hx.r0 + (hx.r1 - hx.r0) * t0, hx.r0 + (hx.r1 - hx.r0) * t1, { k: 0.004, skin: 1, sigma: 0.005 }, true);
+    }
+  }
   // --- Arms: long, with powerful forearms.
   ell('uarmL', [0.184, 0.966, -0.022], [0.066, 0.074, 0.068], { k: 0.035, shag: 0.012 }, true);
   cone('uarmL', [0.186, 0.968, -0.024], [0.222, 0.732, -0.035], 0.058, 0.045, { k: 0.03, shag: 0.011 }, true);
@@ -197,7 +223,7 @@ function sdPrim(p: Prim, x: number, y: number, z: number): number {
     const notch = 1 - u * u * (3 - 2 * u);
     const sweep = Math.max(0, Math.min(1, (ax - 0.026) / (p.r[0] - 0.026)));
     const taper = 1 - 0.27 * sweep;
-    const round = 0.007 * taper;
+    const round = (p.ra || 0.007) * taper;
     const dx = Math.max(0, ax - p.r[0]);
     const dy = Math.abs(y - p.a[1] + 0.003 * notch + 0.006 * sweep) - p.r[1] * taper + 0.002 * notch + round;
     const dz = Math.abs(z - p.a[2] + 0.008 * notch + 0.018 * sweep * sweep) - p.r[2] * taper + round;
@@ -257,7 +283,7 @@ export interface BodyStats { vertices: number; triangles: number; ms: number; }
 /** Polygonize the bind-pose chimpanzee at grid spacing h (metres). */
 export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.BufferGeometry; stats: BodyStats } {
   const t0 = performance.now();
-  const { prims, masks } = buildPrims(lo);
+  const { prims, masks } = buildPrims(lo, !lo && h <= HERO_SPACING);
   const min: V3 = [-0.45, -0.02, -0.2], max: V3 = [0.45, 1.3, 0.24];
   // A coarse voxel spans the entire glabella. Center a cell on the midline
   // and sample just inside the upper and forward faces of the shelf so the

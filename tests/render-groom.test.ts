@@ -299,3 +299,13 @@ test('a chase glance turns the posed head without disturbing stride', () => {
   const yaw = Math.atan2(front[0], front[2]);
   assert.ok(yaw > 1.15, String(yaw));
 });
+
+test('grooming hands are never planted, so the branch grasp (rig.ts graspSupport) leaves the hold and the comb alone', () => {
+  // creatures.ts graspSupports only turns hands that solveSupports put on a support, and that needs the clip's contact
+  // flag; a groomer's two hands never carry it, on the ground or in a crown.
+  for (const inTree of [false, true]) {
+    let planted = 0;
+    sweep(ctx({ hasTarget: true, tz: 0.8, tdist: 0.8, inTree }), v => { planted = Math.max(planted, v[PI.contact + LIMB.armL], v[PI.contact + LIMB.armR]); }, 28);
+    assert.equal(planted, 0, `inTree ${inTree}: a grooming hand is flagged as planted`);
+  }
+});
