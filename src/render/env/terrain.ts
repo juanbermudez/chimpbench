@@ -255,11 +255,13 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         groundCol = mix( groundCol, gSilt, gUnder * 0.9 );
         gPuddle *= 1.0 - uBiome.z*gUnder;
         float contactK = envContact(vEnvWorld.xz);
-        diffuseColor.rgb = groundCol * mix(1.0,0.55,gPuddle) * (1.0 - 0.58*contactK);
+        float dampFloor = clamp(uWet * 0.75, 0.0, 1.0);
+        diffuseColor.rgb = groundCol * mix(1.0,0.78,dampFloor) * mix(1.0,0.55,gPuddle) * (1.0 - 0.58*contactK);
       `)
       .replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
         roughnessFactor = dot(w,vec4(0.95,0.90,0.95,0.86)) + (1.0-gLN.b)*0.10*uSpecularAA;
+        roughnessFactor = mix( roughnessFactor, 0.38, clamp(uWet * 0.65, 0.0, 1.0) );
         // Puddles: glossy but never a mirror (a 0.04 roughness blew out into a white sun patch in rain).
         roughnessFactor = mix( roughnessFactor, 0.12, gPuddle );
       `)

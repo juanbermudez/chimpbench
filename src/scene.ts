@@ -8,7 +8,7 @@ import { createWater, type WaterSurface } from './render/env/water';
 import { createFieldEnv, type EnvWindow, type FieldEnv } from './render/env/field-env';
 import { createFruitLayer, createOverview, type FruitLayerFrame, type Overview } from './render/env/overview';
 import { FIELD_START_ORBIT, FIELD_START_PITCH, FIELD_START_ZOOM, approach, needsRecentre, overviewWeight, partyFocus, runSteps, stepFor, windowCentre } from './render/env/field';
-import { createSky } from './render/env/sky';
+import { FITTED_SHADOW_SIZE, createSky } from './render/env/sky';
 import { createWeather } from './render/env/weather';
 import { createTerritory } from './render/env/territory';
 import { createBeliefMarkers, createMarkers, type BeliefFrame } from './render/env/markers';
@@ -16,7 +16,7 @@ import { createCameraRig } from './render/env/camera';
 import { createPost } from './render/env/post';
 import { createCreatures, type CreatureFrame, type CreatureLayer } from './render/creatures';
 import { createCuller } from './render/env/cells';
-import { HIGH_STEP_RATIO, INTERNAL_RATIO, createMissTracker, createPace, observeInterval, outputSizes, recordFrameInterval, shouldRender } from './render/env/output';
+import { HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, observeInterval, outputSizes, recordFrameInterval, shouldRender } from './render/env/output';
 import { FADE_CAPACITY, FADE_WIDTH, MARGIN_IN, MAX_TARGETS, classify, createOccluderTable, nearRadius, selectTargets, smooth, writeFade, type KeepCandidate, type KeepTarget, type OccView } from './render/env/occluders';
 import { createGpuFenceMeter, createGpuTimer, measureGpuBatchMean, perf, perfEnd, perfNow } from './perf';
 import { hyp2 } from './render/fastmath';
@@ -33,7 +33,7 @@ import { cameraFootprint, footprintMoved } from './render/env/footprint';
 const SHADOW_EVERY: Record<Quality, number> = { high: 1, medium: 2, low: 3 };
 // Shadow map by view (plan G3): the strategy view needs ~1 texel per screen pixel at every zoom (2048 over its fitted
 // extent); close and cinematic views fit a 50 m slice of the view frustum (3072, ≈2.5 cm texels). 'medium' halves.
-const SHADOW_SIZE: Record<Quality, { rts: number; persp: number }> = { high: { rts: 2048, persp: 3072 }, medium: { rts: 1024, persp: 1536 }, low: { rts: 1024, persp: 1024 } };
+const SHADOW_SIZE: Record<Quality, { rts: number; persp: number }> = { high: { rts: 2048, persp: FITTED_SHADOW_SIZE }, medium: { rts: 1024, persp: 1536 }, low: { rts: 1024, persp: 1024 } };
 const SHADOW_SLICE = 50;
 const DOWNGRADE: Record<Quality, Quality | null> = { high: 'medium', medium: 'low', low: null };
 const UPGRADE: Record<Quality, Quality | null> = { high: null, medium: 'high', low: 'medium' };
@@ -65,6 +65,7 @@ export interface CameraFootprint {
 export type RenderFrame = SceneFrame & { playbackRate: number };
 export type Scene = Omit<SceneAPI, 'update'> & { update(frame: RenderFrame): void; getFootprint(): CameraFootprint; followChimp(id: number): void; portrait: { request(id: number, canvas: HTMLCanvasElement, refresh?: boolean): boolean };
   drawnAct(id: number, out: DrawnAct): boolean;
+  setSmoothMode?(on: boolean): void;
   /** Stage W14: what the cinematic view films (an episode's id, or one animal's with interactionId −1), or null outside
    * it; the interface's caption names it. The returned object is reused. */
   cineSubject(): { interactionId: number; chimpId: number } | null };
@@ -93,7 +94,10 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const scene = new THREE.Scene();
   const noise = owner.own(createNoiseTexture(world.seed + 3));
   const placeholder = owner.own(new THREE.DataTexture(new Uint8Array(4), 1, 1));
-  const uniforms = createSharedUniforms(noise, placeholder);
+  const hasBiomeQuery = typeof location !== 'undefined' && new URLSearchParams(location.search).has('biome');
+  const uniforms = createSharedUniforms(noise, placeholder, hasBiomeQuery ? undefined : {
+    proxies: true, transmission: true, wood: true, contact: true, water: true, pcss: true, specularAA: true, relief: true,
+  });
   const env = createEnvState();
   const territory = createTerritory(uniforms, owner);
   // Keep-clear objects (trees, buttress flares, rocks, logs) with their smoothed fades (docs/graphics-camera-plan.md G1).
@@ -136,6 +140,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   vegetation.trunkObj.forEach((obj, i) => { objToTrunk[obj] = i; });
   const sky = createSky(uniforms, owner);
   const weather = createWeather(uniforms, vegetation.shaftSites, world.seed, owner);
+  weather.setLitRain(true, sky);
   const markers = createMarkers(owner);
   scene.fog = sky.fog;
   scene.add(terrain.group, vegetation.group, water.mesh, sky.sky, sky.key, sky.key.target, sky.hemi, sky.flash, weather.group, territory.curtains, markers.group);
@@ -221,6 +226,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const beliefFrame: BeliefFrame = { on: true, selectedId: null, camera: rig.camera, mode: 'rts', viewW: 1, viewH: 1, dt: 0 };
   (renderer.domElement as HTMLCanvasElement & { __env: Record<string, unknown> }).__env.fruit = { layer: fruitLayer, beliefs, stats: () => ({ map: fruitLayer?.stats() ?? null, beliefs: beliefs.stats() }) };
   const post = createPost(renderer, scene, rig.camera);
+  post.effects.rays = true;
   const overlayRender = creatures?.renderOverlay ? (r: THREE.WebGLRenderer, c: THREE.Camera) => creatures.renderOverlay!(r, c) : null;
   let postDofOverlay = false;
   // The UI's chimp snapshot: drawn after the main frame, only when the UI asks (portrait.ts).
@@ -237,13 +243,16 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   Object.assign(envHandle, {
     rig, post, debug, creatures, portrait, keepStats, internalRatio: () => internalRatio,
     setInternalRatio(r: number) { const o = outputSizes(width, height, window.devicePixelRatio || 1, r, debug.fsr); renderer.setPixelRatio(o.fsr ? o.native : o.internal); renderer.setSize(width, height, false); post.setSize(width, height, o.internal); post.setUpscale(o.fsr, o.nativeW, o.nativeH); internalRatio = o.internal; },
-    batchMean(n = 240) {
+    batchMean(n = 240, forceShadow?: boolean) {
       if (warming) return null;
       let step = 0;
       const hadAuto = renderer.shadowMap.autoUpdate;
       renderer.shadowMap.autoUpdate = false;
+      const cadence = sky.keySource === 'moon' ? 6 : SHADOW_EVERY[quality];
       return measureGpuBatchMean(renderer.getContext() as WebGL2RenderingContext, () => {
-        renderer.shadowMap.needsUpdate = !sky.key.shadow.map || (!sky.shadowFrozenOK && sky.keyIntensity > 0.03 && ((step++ % SHADOW_EVERY[quality] === 0) || rig.mode === 'cinematic'));
+        renderer.shadowMap.needsUpdate = forceShadow !== undefined
+          ? forceShadow
+          : !sky.key.shadow.map || (!sky.shadowFrozenOK && sky.keyIntensity > 0.03 && ((step++ % cadence === 0) || (sky.keySource !== 'moon' && rig.mode === 'cinematic')));
         post.render(0);
       }, n).finally(() => { renderer.shadowMap.autoUpdate = hadAuto; });
     },
@@ -267,18 +276,22 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   // Output (plan G4): the canvas backs at the display's ratio (≤ 2); scene and post render at the internal ratio and
   // FSR 1 upscales (EASU + RCAS) instead of the browser's bilinear stretch. highStep: the auto-quality step inside 'high'.
   let highStep = false;
+  let smoothMode = false;
   function applyQuality(next: Quality) {
     if (next !== 'high') highStep = false;
     quality = next;
-    const o = outputSizes(width, height, window.devicePixelRatio || 1, next === 'high' && highStep ? HIGH_STEP_RATIO : INTERNAL_RATIO[next], debug.fsr);
+    const ratio = smoothMode ? SMOOTH_RATIO : next === 'high' && highStep ? HIGH_STEP_RATIO : INTERNAL_RATIO[next];
+    const o = outputSizes(width, height, window.devicePixelRatio || 1, ratio, debug.fsr);
     renderer.setPixelRatio(o.fsr ? o.native : o.internal);
     renderer.setSize(width, height, false);
     post.setSize(width, height, o.internal);
     post.setUpscale(o.fsr, o.nativeW, o.nativeH);
     internalRatio = o.internal;
     post.setQuality(next);
+    post.setSmoothMode(smoothMode);
     sky.setShadowSize(SHADOW_SIZE[next].persp);
     vegetation.setQuality(next);
+    if (smoothMode) uniforms.uEnvCoverage.value = 0;
     qualityChangedAt = performance.now();
     slowSince = -1;
     shadowForce = true;
@@ -409,7 +422,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     // frame's animation time carries into the next rendered one. Warm-up frames always run.
     observeInterval(pace, now - lastRaf);
     lastRaf = now;
-    if (!warming && !shouldRender(pace, now, debug.frameCap)) { skippedDt += frame.dt; return; }
+    if (!warming && !shouldRender(pace, now, debug.frameCap, post.smoothActive)) { skippedDt += frame.dt; return; }
     if (skippedDt > 0) { frame.dt += skippedDt; skippedDt = 0; }
     const e0 = perfNow();
     const realDt = Math.min(0.25, (now - lastNow) / 1000);
@@ -453,11 +466,12 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     if (field && !perspective) sky.fog.near *= Math.min(1, 160 / Math.max(160, hfNow));
     if (rig.cutDip > 0.05 || fieldDip > 0.05) shadowForce = true;
     const nextShadowFrame = frameIndex + 1;
-    const dirMoved = uniforms.uKeyDir.value.dot(lastShadowDir) < SHADOW_DRIFT_COS;
+    const dirMoved = !sky.shadowFrozenOK && uniforms.uKeyDir.value.dot(lastShadowDir) < SHADOW_DRIFT_COS;
     const unfreezing = wasShadowFrozen && !sky.shadowFrozenOK;
     const keyFlipped = sky.keySource !== prevKeySource;
+    const shadowCadence = sky.keySource === 'moon' ? 6 : SHADOW_EVERY[quality];
     const shadowNeeded = !sky.key.shadow.map || shadowForce || (!warming && refreshAfterPrime) || unfreezing || keyFlipped || dirMoved
-      || (!sky.shadowFrozenOK && sky.keyIntensity > 0.03 && (nextShadowFrame % SHADOW_EVERY[quality] === 0 || rig.mode === 'cinematic'));
+      || (!sky.shadowFrozenOK && sky.keyIntensity > 0.03 && (nextShadowFrame % shadowCadence === 0 || (sky.keySource !== 'moon' && rig.mode === 'cinematic')));
     if (!sky.shadowFrozenOK || shadowNeeded) fitShadow(camera, perspective);
     culler.update(camera, sky.key, perspective, rig.frameHeight(), shadowNeeded);
     // The scene IBL is kept low for diffuse fill; water reflects it at a physical sky level (one scale for every
@@ -466,6 +480,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     water.perspective.value = perspective ? 1 : 0;
     fruitView.camera = camera; fruitView.viewH = height; fruitView.on = layers.fruit;
     vegetation.update(world, quality, env.daylight, perspective, fruitView);
+    if (smoothMode) uniforms.uEnvCoverage.value = 0;
     weather.update(envFrame);
     territory.update(world, dt, frame.elapsed, layers.territory, frame.highlightTroopId, env.daylight, terrain.height);
     markers.update(world, frame.elapsed, terrain.walkable);
@@ -487,6 +502,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       creatureFrame.layers.labels = layers.labels && ow < 0.5; creatureFrame.layers.social = layers.social; creatureFrame.layers.perception = layers.perception;
       creatureFrame.closeView = rig.mode !== 'rts';
       creatureFrame.quality = quality;
+      creatureFrame.shadowUpdate = shadowNeeded;
       creatureFrame.lens = uniforms.uLens.value;
       creatureFrame.aspect = width / height;
       if (!warming) updateHover();
@@ -581,13 +597,8 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   function fitShadow(camera: THREE.OrthographicCamera | THREE.PerspectiveCamera, perspective: boolean) {
     sky.setShadowSize(perspective ? SHADOW_SIZE[quality].persp : SHADOW_SIZE[quality].rts);
     if (!perspective) { sky.followShadow(rig.target, rig.shadowExtent()); return; }
-    const p = camera as THREE.PerspectiveCamera;
-    const tv = Math.tan(THREE.MathUtils.degToRad(p.fov) / 2), th = tv * p.aspect, k2 = tv * tv + th * th;
-    const n = p.near, f = Math.min(debug.shadowSlice, p.far);
-    // Minimal sphere through the near and far corner rings: centre depth c = (f + n)(1 + k²) / 2, capped at f.
-    const c = Math.min(f, (f + n) * (1 + k2) / 2), r = Math.sqrt((f - c) * (f - c) + f * f * k2);
-    camera.getWorldDirection(fitCentre).multiplyScalar(c).add(camera.position);
-    sky.followShadow(fitCentre, r);
+    const slice = sky.keySource === 'moon' ? Math.min(debug.shadowSlice, 35) : debug.shadowSlice;
+    sky.followShadowFitted(camera, rig.target, slice, (x, z) => terrain.height(x, z));
   }
 
   // --- Field window (C5b): rebuilt around the focus in time slices, swapped in when done, freed a few frames later.
@@ -917,6 +928,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     setView(mode: ViewMode) { rig.setView(mode, creatureFrame.selectedId); },
     setLayer,
     setQuality(next: Quality) { requested = next; upgradeBlockedUntil = -1e9; if (next !== quality || highStep) { highStep = false; applyQuality(next); } },
+    setSmoothMode(on: boolean) { if (smoothMode === on) return; smoothMode = on; post.setSmoothMode(on); applyQuality(quality); },
     setFrameCap(on: boolean) { debug.frameCap = on; try { if (on) localStorage.removeItem(FRAME_CAP_KEY); else localStorage.setItem(FRAME_CAP_KEY, '1'); } catch { /* storage blocked: the setting lasts for this page */ } },
     getFrameCap() { return debug.frameCap; },
     // Before the first frame (setup, harnesses) the camera is placed on the animal; afterwards it glides there and

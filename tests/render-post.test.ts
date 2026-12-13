@@ -473,7 +473,7 @@ test('off-screen sunlight uses the current view and PCF matrix and releases miss
 test('live A/B switches add only the contact and ray draws with matching depth and gain gates', () => {
   const { post, frame, light, render, draw, draws } = fixture();
   const fx = post.effects;
-  assert.deepEqual([fx.contact, fx.rays, fx.taps, fx.contactActive, fx.raysActive], [true, false, 24, false, false]);
+  assert.deepEqual([fx.contact, fx.rays, fx.taps, fx.contactActive, fx.raysActive], [true, true, 24, false, false]);
   assert.throws(() => Reflect.set(fx, 'taps', 16), RangeError);
   post.setSunRays(frame, light, false);
   post.setContactTargets([animal()], 1, [1], 1);

@@ -87,6 +87,12 @@ async function openApp(browser, extra = '') {
   const t0 = await navigate(page, extra);
   // Ready = frames are being rendered (warm-up compile finished).
   await page.waitForFunction(() => { const p = window.__MGOGO_PERF__; if (!p) return false; const d = p.dump(); const i = d.phases.indexOf('render'); return d.data[i].some(v => v > 0); }, null, { timeout: 60000 });
+  // Ensure simulation is not paused behind the browser-model download screen (which freezes ticks and weather).
+  const contBtn = page.getByRole('button', { name: /continue with rules/i });
+  if (await contBtn.count()) {
+    await contBtn.first().click();
+    await page.waitForFunction(() => window.__MGOGO__.snapshot().model.phase !== 'loading', null, { timeout: 15000 }).catch(() => {});
+  }
   if (quality !== 'auto') await page.evaluate(q => window.__MGOGO_PERF__.quality(q), quality);
   return { page, cdp, errors, loadMs: Date.now() - t0 };
 }
@@ -107,10 +113,13 @@ async function setup(page, id) {
   const [view, speed, time] = id.split('-');
   // Close any prologue/overlay focus traps: click the canvas centre first is avoided (it could select); focus body.
   await page.evaluate(() => { document.activeElement?.blur?.(); });
-  // day = mid-morning (animals travelling and foraging), dawn = as loaded, night = 21:00.
-  const want = { day: 10, night: 21, storm: 10 }[time];
+  // day = mid-morning (animals travelling and foraging), dawn = 07:24 sunlit rays, night = 21:00, storm = 10:00 ramped.
+  const want = { day: 10, dawn: 7.4, night: 21, storm: 10 }[time];
   if (want !== undefined) await page.evaluate(want => { const h = window.__MGOGO__.snapshot().hour; return window.__MGOGO_PERF__.skipHours(((want - h) % 24 + 24) % 24); }, want);
-  if (time === 'storm') await page.evaluate(() => window.__MGOGO_PERF__.intervene('storm'));
+  if (time === 'storm') {
+    await page.evaluate(() => { window.__MGOGO_PERF__.intervene('storm'); window.__MGOGO_PERF__.skipHours(0.25); });
+    await page.waitForTimeout(3500);
+  }
   await pickSpeed(page, speed);
   const snap0 = await page.evaluate(() => window.__MGOGO__.snapshot());
   if (view === 'close' && snap0.view !== 'close') await press(page, 'c');
@@ -204,9 +213,11 @@ async function record(page, cdp, secs) {
   await page.waitForTimeout(secs * 1000);
   const res = await page.evaluate(() => {
     window.__probe.on = false;
+    const env = document.querySelector('canvas').__env;
     return { gpu: window.__probe.stopGpu?.(), frames: window.__probe.frames.slice(), longtasks: window.__probe.longtasks.slice(),
       dump: window.__MGOGO_PERF__.dump(), info: window.__MGOGO_PERF__.info(), heap: performance.memory?.usedJSHeapSize ?? 0,
-      snap: (({ clock, renderer, ui }) => ({ clock, renderer, ui }))(window.__MGOGO__.snapshot()) };
+      snap: (({ clock, renderer, ui, hour, environment }) => ({ clock, renderer, ui, hour, environment }))(window.__MGOGO__.snapshot()),
+      shadowFrozenOK: env?.sky?.shadowFrozenOK ?? null, raysActive: env?.post?.effects?.raysActive ?? null };
   });
   const m1 = await metrics(cdp);
   const iv = [];
@@ -233,6 +244,7 @@ async function record(page, cdp, secs) {
     heapMB: r1(res.heap / 1048576), heapGrowthMBps: r2((res.heap - heap0) / 1048576 / secs),
     cdp: { scriptMs: r1(d('ScriptDuration') * 1000), layoutMs: r1(d('LayoutDuration') * 1000), styleMs: r1(d('RecalcStyleDuration') * 1000), taskMs: r1(d('TaskDuration') * 1000), layouts: d('LayoutCount'), styles: d('RecalcStyleCount') },
     phases, info: res.info, clock: res.snap.clock, quality: res.snap.ui?.quality,
+    endState: { hour: r1(res.snap.hour), weather: res.snap.environment.weather, shadowFrozenOK: res.shadowFrozenOK, raysActive: res.raysActive },
   };
 }
 
@@ -358,11 +370,21 @@ try {
     const state = await setup(pg, id);
     await pg.waitForTimeout(2000); // let the camera settle and caches warm
     const r = await record(pg, c, seconds);
-    r.state = state; r.loadMs = ctx.loadMs;
+    r.state = { ...state, ...r.endState }; r.loadMs = ctx.loadMs;
+    if (r.phases.ticks?.max === 0) console.log(`  WARN ${id}: 0 simulation ticks recorded`);
     if (motion) { r.motion = await measureMotion(pg); console.log('  motion', JSON.stringify(r.motion)); }
     if (doProfile) r.profile = await profile(c, pg, Math.min(seconds, 6));
     if (batch) {
-      r.batch = await pg.evaluate(() => window.__MGOGO_PERF__.batchMean?.() ?? null);
+      const runs = [];
+      for (let bi = 0; bi < 3; bi++) {
+        const resB = await pg.evaluate(() => window.__MGOGO_PERF__.batchMean?.(120) ?? null);
+        if (!resB) break;
+        runs.push(resB);
+      }
+      if (runs.length) {
+        const means = runs.map(x => x.meanMs).sort((a, b) => a - b);
+        r.batch = { frames: runs[0].frames, runs: means.map(r2), medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid) };
+      } else r.batch = null;
       console.log('  batch', r.batch === null ? 'batchMean unavailable' : JSON.stringify(r.batch));
     }
     if (ctx.errors.length) r.errors = ctx.errors.slice(0, 10);

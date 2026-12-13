@@ -325,7 +325,7 @@ class SceneTargetPass extends Pass {
     });
     const pass = this;
     this.effects = {
-      contact: true, rays: false,
+      contact: true, rays: true,
       // Preserve the harness's 24/32 presets as standard/fine march quality.
       get taps() { return pass.rayTaps; },
       set taps(value: RayTaps) {
