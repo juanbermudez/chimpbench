@@ -9,6 +9,7 @@ import type { Chimp, World } from '../src/types';
 import type { Anim, CreatureFrame } from '../src/render/creatures';
 import { createSelection } from '../src/render/creatures/selection';
 import { EAR, EYE, buildChimpGeometry } from '../src/render/creatures/body';
+import { preToneMapped } from '../src/render/creatures/util';
 import { EYE_FRONT, EYE_RIM, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
 import { CLIPS, Pw, type PoseCtx } from '../src/render/creatures/poses';
 import { B, BIND, BONE_COUNT, OFFSET, PARENT, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
@@ -78,6 +79,32 @@ test('only the depth-tested ring and tether move after DoF, keeping the drawn he
   selection.setOverlayPass(true); selection.dispose();
   assert.equal(accents.parent, null);
   assert.equal(parent.children.length, 0);
+});
+
+test('preToneMapped defaults to Khronos PBR Neutral so #e2bf79 accents match the post grade', () => {
+  const applyNeutral = (c: THREE.Color) => {
+    let r = c.r, g = c.g, b = c.b;
+    const x = Math.min(r, g, b);
+    const offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    r -= offset; g -= offset; b -= offset;
+    const peak = Math.max(r, g, b);
+    if (peak >= 0.76) {
+      const d = 0.24, newPeak = 1 - d * d / (peak + d - 0.76), s = newPeak / peak;
+      r *= s; g *= s; b *= s;
+      const sat = 1 - 1 / (0.15 * (peak - newPeak) + 1);
+      r += (newPeak - r) * sat; g += (newPeak - g) * sat; b += (newPeak - b) * sat;
+    }
+    return [r, g, b].map(v => (v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055));
+  };
+  for (const hex of ['#e2bf79', '#efd6a3']) {
+    const target = new THREE.Color(hex).getRGB({ r: 0, g: 0, b: 0 }, THREE.SRGBColorSpace);
+    const neutralLin = preToneMapped(hex, new THREE.Color());
+    const acesLin = preToneMapped(hex, new THREE.Color(), 'aces');
+    const out = applyNeutral(neutralLin);
+    assert.ok(Math.hypot(out[0] - target.r, out[1] - target.g, out[2] - target.b) < 2e-3, `Neutral round-trip for ${hex}`);
+    const diffSq = (neutralLin.r - acesLin.r) ** 2 + (neutralLin.g - acesLin.g) ** 2 + (neutralLin.b - acesLin.b) ** 2;
+    assert.ok(diffSq > 1e-3, `${hex} differs between Neutral and ACES inverse`);
+  }
 });
 
 // The levels the creature layer builds (creatures.ts LOD_RES, the coarse level and the shadow and x-ray proxy).

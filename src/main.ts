@@ -33,8 +33,9 @@ import { createPersistence, type OpenResult } from './persist/controller';
 // ?fresh=1 open an unsaved scratch world instead of resuming the last simulation; ?persist=0 turns saving off;
 // ?test=1 exposes window.__MGOGO_TEST__ for scripts/verify-browser.mjs.
 const params = new URLSearchParams(location.search);
-perf.on = params.get('perf') === '1' || params.get('perf') === 'gpu';
 perf.gpu = params.get('perf') === 'gpu';
+perf.gpuq = params.get('perf') === 'gpuq' || params.get('gpuq') === '1';
+perf.on = params.get('perf') === '1' || perf.gpu || perf.gpuq;
 const r15Demo = params.get('r15') === '1';
 // The mode "Model decides for every adult" (src/drive; docs/staging/app-model-drives.md): ?drive=adults opens an unsaved
 // world in it (&seed=, and &burnin= for checks: fewer days of the rules' burn-in than R16's 30, said on screen).
@@ -492,6 +493,7 @@ if (perf.on) (window as unknown as { __MGOGO_PERF__: object }).__MGOGO_PERF__ = 
   quality(q: 'high' | 'medium' | 'low') { const env = (document.querySelector('canvas') as HTMLCanvasElement & { __env?: { debug: { autoQuality: boolean } } })?.__env; if (env) env.debug.autoQuality = false; scene?.setQuality(q); return scene?.getQuality?.() ?? null; },
   info() { const r = (document.querySelector('canvas') as HTMLCanvasElement & { __env?: { renderer: { info: { render: object; memory: object; programs?: unknown[] } } } })?.__env?.renderer.info;
     return r ? { render: { ...r.render }, memory: { ...r.memory }, programs: r.programs?.length ?? 0 } : null; },
+  batchMean(n?: number) { return (document.querySelector('canvas') as HTMLCanvasElement & { __env?: { batchMean?: (n?: number) => unknown } })?.__env?.batchMean?.(n) ?? null; },
 };
 
 // Read-only inspection hook for development and browser verification.

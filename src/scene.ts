@@ -16,9 +16,9 @@ import { createCameraRig } from './render/env/camera';
 import { createPost } from './render/env/post';
 import { createCreatures, type CreatureFrame, type CreatureLayer } from './render/creatures';
 import { createCuller } from './render/env/cells';
-import { HIGH_STEP_RATIO, INTERNAL_RATIO, createPace, observeInterval, outputSizes, shouldRender } from './render/env/output';
+import { HIGH_STEP_RATIO, INTERNAL_RATIO, createMissTracker, createPace, observeInterval, outputSizes, recordFrameInterval, shouldRender } from './render/env/output';
 import { FADE_CAPACITY, FADE_WIDTH, MARGIN_IN, MAX_TARGETS, classify, createOccluderTable, nearRadius, selectTargets, smooth, writeFade, type KeepCandidate, type KeepTarget, type OccView } from './render/env/occluders';
-import { createGpuTimer, perf, perfEnd, perfNow } from './perf';
+import { createGpuFenceMeter, createGpuTimer, measureGpuBatchMean, perf, perfEnd, perfNow } from './perf';
 import { hyp2 } from './render/fastmath';
 import { pickRadius } from './render/creatures/pick';
 import { createPortrait } from './render/creatures/portrait';
@@ -79,7 +79,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const owner = new Owner();
   const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: 'high-performance', stencil: false });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMapping = THREE.NeutralToneMapping;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.info.autoReset = false;
@@ -221,17 +221,33 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const beliefFrame: BeliefFrame = { on: true, selectedId: null, camera: rig.camera, mode: 'rts', viewW: 1, viewH: 1, dt: 0 };
   (renderer.domElement as HTMLCanvasElement & { __env: Record<string, unknown> }).__env.fruit = { layer: fruitLayer, beliefs, stats: () => ({ map: fruitLayer?.stats() ?? null, beliefs: beliefs.stats() }) };
   const post = createPost(renderer, scene, rig.camera);
+  const overlayRender = creatures?.renderOverlay ? (r: THREE.WebGLRenderer, c: THREE.Camera) => creatures.renderOverlay!(r, c) : null;
+  let postDofOverlay = false;
   // The UI's chimp snapshot: drawn after the main frame, only when the UI asks (portrait.ts).
   const portrait = createPortrait(renderer, scene, [sky.key, sky.hemi, sky.flash]);
   let frameEma = 1 / 60;   // smoothed frame time (s)
   const gpuTimer = perf.gpu ? createGpuTimer(renderer.getContext() as WebGL2RenderingContext) : null;
+  const gpuFence = perf.gpuq ? createGpuFenceMeter(renderer.getContext() as WebGL2RenderingContext) : null;
     // frameCap: 60 Hz on ≥ 100 Hz displays (Settings can turn it off; probes do). fsr: upscale path (A/B only).
   // detail: G5's close-up additions that can be switched at runtime (close-view DoF, litter decals), for A/B probes.
   const debug: { autoQuality: boolean; fadeOverride: number | null; frameCap: boolean; fsr: boolean; forceDepth: boolean; detail: boolean; shadowSlice: number } = { autoQuality: true, fadeOverride: null, frameCap: readFrameCap(), fsr: true, forceDepth: false, detail: true, shadowSlice: SHADOW_SLICE };
   let internalRatio = 1;
   const keepStats = { targets: 0, ms: 0, classifyMs: 0 };
   const envHandle = (renderer.domElement as HTMLCanvasElement & { __env: Record<string, unknown> }).__env;
-  Object.assign(envHandle, { rig, post, debug, creatures, portrait, keepStats, internalRatio: () => internalRatio, setInternalRatio(r: number) { const o = outputSizes(width, height, window.devicePixelRatio || 1, r, debug.fsr); renderer.setPixelRatio(o.fsr ? o.native : o.internal); renderer.setSize(width, height, false); post.setSize(width, height, o.internal); post.setUpscale(o.fsr, o.nativeW, o.nativeH); internalRatio = o.internal; } });
+  Object.assign(envHandle, {
+    rig, post, debug, creatures, portrait, keepStats, internalRatio: () => internalRatio,
+    setInternalRatio(r: number) { const o = outputSizes(width, height, window.devicePixelRatio || 1, r, debug.fsr); renderer.setPixelRatio(o.fsr ? o.native : o.internal); renderer.setSize(width, height, false); post.setSize(width, height, o.internal); post.setUpscale(o.fsr, o.nativeW, o.nativeH); internalRatio = o.internal; },
+    batchMean(n = 240) {
+      if (warming) return null;
+      let step = 0;
+      const hadAuto = renderer.shadowMap.autoUpdate;
+      renderer.shadowMap.autoUpdate = false;
+      return measureGpuBatchMean(renderer.getContext() as WebGL2RenderingContext, () => {
+        renderer.shadowMap.needsUpdate = !sky.key.shadow.map || (!sky.shadowFrozenOK && sky.keyIntensity > 0.03 && ((step++ % SHADOW_EVERY[quality] === 0) || rig.mode === 'cinematic'));
+        post.render(0);
+      }, n).finally(() => { renderer.shadowMap.autoUpdate = hadAuto; });
+    },
+  });
   // Live getters: a field window swap replaces these objects.
   Object.defineProperties(envHandle, {
     terrain: { get: () => terrain, configurable: true }, vegetation: { get: () => vegetation, configurable: true },
@@ -265,6 +281,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     vegetation.setQuality(next);
     qualityChangedAt = performance.now();
     slowSince = -1;
+    shadowForce = true;
   }
   function resize() {
     width = Math.max(1, container.clientWidth);
@@ -275,6 +292,11 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   }
   let qualityChangedAt = performance.now();
   let slowSince = -1;
+  const SHADOW_DRIFT_COS = Math.cos(0.25 * Math.PI / 180);
+  let shadowForce = true, wasShadowFrozen = false;
+  let prevKeySource: 'sun' | 'moon' = sky.keySource;
+  const lastShadowDir = new THREE.Vector3().copy(uniforms.uKeyDir.value);
+  const missTracker = createMissTracker();
   // Auto-quality with hysteresis. Down: under 40 fps, or over 30% dropped frames, for 3 s. Up (never above the
   // requested level): after 20 s at ≥57 fps with under 3% drops; an upgrade that slumps within 10 s is not retried
   // until the user picks a quality. A brief slump (another app on the GPU) used to lower quality for good.
@@ -426,10 +448,18 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     envFrame.quality = quality; envFrame.mode = rig.mode; envFrame.weatherLayer = layers.weather; envFrame.pixelWorld = rig.pixelWorld();
     sky.update(envFrame, renderer, scene, perspective);
     post.setSunRays(envFrame, sky, motion.matches);
+    weather.suppressShafts(post.effects.raysActive);
     // Field overview: the strategy camera frames kilometres; haze scales with the frame so the far map stays legible.
     if (field && !perspective) sky.fog.near *= Math.min(1, 160 / Math.max(160, hfNow));
-    fitShadow(camera, perspective);
-    culler.update(camera, sky.key, perspective, rig.frameHeight());
+    if (rig.cutDip > 0.05 || fieldDip > 0.05) shadowForce = true;
+    const nextShadowFrame = frameIndex + 1;
+    const dirMoved = uniforms.uKeyDir.value.dot(lastShadowDir) < SHADOW_DRIFT_COS;
+    const unfreezing = wasShadowFrozen && !sky.shadowFrozenOK;
+    const keyFlipped = sky.keySource !== prevKeySource;
+    const shadowNeeded = !sky.key.shadow.map || shadowForce || (!warming && refreshAfterPrime) || unfreezing || keyFlipped || dirMoved
+      || (!sky.shadowFrozenOK && sky.keyIntensity > 0.03 && (nextShadowFrame % SHADOW_EVERY[quality] === 0 || rig.mode === 'cinematic'));
+    if (!sky.shadowFrozenOK || shadowNeeded) fitShadow(camera, perspective);
+    culler.update(camera, sky.key, perspective, rig.frameHeight(), shadowNeeded);
     // The scene IBL is kept low for diffuse fill; water reflects it at a physical sky level (one scale for every
     // view: Fresnel, sky visibility under the crowns and absorption decide how bright the stream reads).
     water.envBoost.value = 0.45 / Math.max(0.02, scene.environmentIntensity);
@@ -442,6 +472,15 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
 
     perfEnd('env', e0);
     const c0 = perfNow();
+    const fd = rig.focusDistance;
+    const dofOk = quality === 'high' && !motion.matches;
+    const dofAperture = !dofOk ? 0 : rig.mode === 'cinematic' ? 6 : rig.mode === 'close' && fd > 0 && debug.detail ? 3.5 * (1 - THREE.MathUtils.smoothstep(fd, 3.5, 6)) : 0;
+    const wantOverlay = !warming && dofAperture > 0 && !!overlayRender;
+    if (wantOverlay !== postDofOverlay) {
+      postDofOverlay = wantOverlay;
+      creatures?.setOverlayPass?.(wantOverlay);
+      post.setAfterDofOverlay(wantOverlay ? overlayRender : null);
+    }
     if (creatures) {
       creatureFrame.dt = dt; creatureFrame.elapsed = frame.elapsed; creatureFrame.selectedId = frame.selectedId; creatureFrame.simRate = frame.simRate; creatureFrame.playbackRate = frame.playbackRate; creatureFrame.subTick = frame.subTick ?? 0;
       creatureFrame.camera = camera; creatureFrame.daylight = env.daylight; creatureFrame.rain = env.rain; creatureFrame.highlightTroopId = frame.highlightTroopId;
@@ -472,24 +511,29 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     frameIndex++;
     renderer.shadowMap.autoUpdate = false;
     // A resized/new shadow map must render before anything samples it (a null map binds as a non-depth texture).
-    // Negligible key light (deep night, overcast new moon): skip shadow renders instead of toggling castShadow.
-    renderer.shadowMap.needsUpdate = !sky.key.shadow.map || (sky.keyIntensity > 0.03 && (frameIndex % SHADOW_EVERY[quality] === 0 || rig.mode === 'cinematic'));
-    if (!warming && refreshAfterPrime) {
-      renderer.shadowMap.needsUpdate = true;
-      refreshAfterPrime = false;
+    // Storm and deep night freeze shadow rendering once faded below threshold, refreshing on cuts, swaps, key flips, or 0.25 deg sun drift.
+    renderer.shadowMap.needsUpdate = shadowNeeded;
+    if (!warming) {
+      if (shadowNeeded) {
+        shadowForce = false;
+        refreshAfterPrime = false;
+        lastShadowDir.copy(uniforms.uKeyDir.value);
+        prevKeySource = sky.keySource;
+      }
+      wasShadowFrozen = sky.shadowFrozenOK && !shadowNeeded;
     }
     post.grade(env, frame.elapsed, perspective, Math.max(rig.cutDip, fieldDip));
     // Ambient occlusion ramps off in the overview (Hf ≥ 60 m: a closed canopy seen from 260 m) over 0.5 s.
     aoWeight += ((!perspective && rig.frameHeight() >= 60 ? 0 : 1) - aoWeight) * (1 - Math.exp(-dt / 0.5));
     post.setAoWeight(aoWeight < 0.02 ? 0 : aoWeight > 0.98 ? 1 : aoWeight);
-    const fd = rig.focusDistance;
-    const dofOk = quality === 'high' && !motion.matches;
-    post.setFocus(fd, !dofOk ? 0 : rig.mode === 'cinematic' ? 6 : rig.mode === 'close' && fd > 0 && debug.detail ? 3.5 * (1 - THREE.MathUtils.smoothstep(fd, 3.5, 6)) : 0);
+    post.setFocus(fd, dofAperture);
     post.sceneTarget.resolveDepthBuffer = debug.forceDepth || post.needsDepth;
     if (warming) return;
     const r0 = perfNow();
     gpuTimer?.begin();
+    gpuFence?.beginFrame();
     post.render(dt);
+    gpuFence?.endFrame();
     gpuTimer?.end();
     frameEma += (Math.min(dt, 0.1) - frameEma) * 0.1;
     portrait.render(creatures);
@@ -502,6 +546,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
 
     // Auto-quality (not during warm-up or within 4 s of a switch).
     if (debug.autoQuality && now - qualityChangedAt > 4000 && frame.dt > 0) {
+      const wantStep = realDt > 0 ? recordFrameInterval(missTracker, realDt * 1000) : false;
       if (fps < 40 || dropEma > 0.3) {
         smoothSince = -1;
         if (slowSince < 0) slowSince = now;
@@ -511,10 +556,14 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
           if (quality === 'high' && !highStep) { highStep = true; applyQuality('high'); }
           else applyQuality(DOWNGRADE[quality]!);
         }
+      } else if (quality === 'high' && !highStep && wantStep) {
+        if (now - upgradedAt < 10000) upgradeBlockedUntil = Infinity;
+        smoothSince = -1; slowSince = -1;
+        highStep = true; applyQuality('high');
       } else {
         slowSince = -1;
         const up = UPGRADE[quality];
-        const canStepUp = quality === 'high' && highStep && requested === 'high';
+        const canStepUp = quality === 'high' && highStep && requested === 'high' && !wantStep;
         if (fps >= 57 && dropEma < 0.03 && ((up && RANK[up] <= RANK[requested]) || canStepUp) && now > upgradeBlockedUntil) {
           if (smoothSince < 0) smoothSince = now;
           else if (now - smoothSince > 20000) { upgradedAt = now; smoothSince = -1; if (canStepUp) { highStep = false; applyQuality('high'); } else applyQuality(up!); }
@@ -655,6 +704,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     vegetation.setQuality(quality);
     vegetation.canopy.visible = layers.canopy;
     snapFades = true;
+    shadowForce = true;
     // The old window's materials and programs are released only after the new one has drawn (no recompiles).
     if (pendingDispose) fieldEnv.dispose(pendingDispose);
     pendingDispose = old; disposeAt = frameIndex + 3;
@@ -851,6 +901,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     if (fieldEnv && win) { if (pendingDispose) fieldEnv.dispose(pendingDispose); fieldEnv.dispose(win); }
     rig.dispose();
     post.dispose();
+    gpuFence?.dispose();
     owner.dispose();
     scene.traverse(object => {
       const mesh = object as THREE.Mesh;

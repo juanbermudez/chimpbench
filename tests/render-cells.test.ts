@@ -301,6 +301,11 @@ test('camera and sun compact signed crown tags independently, including identica
       }
     });
   }
+  culler.enabled = true;
+  culler.update(camera, light, false, 100, false);
+  for (const { colour, shadow } of culler.kinds) assert.deepEqual([colour.count, shadow?.count], [2, 4]);
+  culler.update(camera, light, false, 100, true);
+  for (const { colour, shadow } of culler.kinds) assert.deepEqual([colour.count, shadow?.count], [2, 2]);
   culler.dispose();
 });
 

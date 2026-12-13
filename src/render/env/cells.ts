@@ -115,7 +115,7 @@ export interface Culler {
   /** Registers a built InstancedMesh (all instances written): sorts it by cell and adds its shadow-only twin to its parent. */
   add(mesh: THREE.InstancedMesh, opts?: CullOptions): CulledKind;
   /** Re-packs kinds whose visible cells changed. Call after the camera and the key light have been placed. */
-  update(camera: THREE.Camera, light: THREE.DirectionalLight, perspective: boolean, frameHeight?: number): void;
+  update(camera: THREE.Camera, light: THREE.DirectionalLight, perspective: boolean, frameHeight?: number, shadowUpdate?: boolean): void;
   /** Camera-visible cells (no distance limit), bumped `version` on change (fruit packs by it). */
   cameraCells: Uint8Array; version: number;
   /** Diagnostics: submitted triangles (k) per pass and per kind; last re-pack cost. */
@@ -262,18 +262,20 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
   }
   const ALL = new Uint8Array(cells).fill(1);
 
-  function update(camera: THREE.Camera, light: THREE.DirectionalLight, perspective: boolean, frameHeight = 100) {
+  function update(camera: THREE.Camera, light: THREE.DirectionalLight, perspective: boolean, frameHeight = 100, shadowUpdate = true) {
     const gOut = leavingGuard(frameHeight);
     const t0 = performance.now();
     camera.updateMatrixWorld();
     planesOf(camera, camPlanes);
-    // The light's shadow camera as three will place it this frame (its own matrices update only during the render).
-    light.updateMatrixWorld(); light.target.updateMatrixWorld();
-    const sc = light.shadow.camera;
-    sc.position.setFromMatrixPosition(light.matrixWorld);
-    sc.lookAt(E.setFromMatrixPosition(light.target.matrixWorld));
-    sc.updateMatrixWorld();
-    planesOf(sc, lightPlanes);
+    if (shadowUpdate) {
+      // The light's shadow camera as three will place it this frame (its own matrices update only during the render).
+      light.updateMatrixWorld(); light.target.updateMatrixWorld();
+      const sc = light.shadow.camera;
+      sc.position.setFromMatrixPosition(light.matrixWorld);
+      sc.lookAt(E.setFromMatrixPosition(light.target.matrixWorld));
+      sc.updateMatrixWorld();
+      planesOf(sc, lightPlanes);
+    }
     const cx = camera.position.x, cz = camera.position.z;
     const toggled = state.enabled !== state.lastEnabled;
     state.lastEnabled = state.enabled;
@@ -281,9 +283,10 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
     let did = false;
     for (const k of kinds) {
       const c = updateVisible(k.boxes, cells, camPlanes, k.visC, perspective ? k.maxDist : 0, cx, cz, gOut);
-      const s = k.shadow ? updateVisible(k.boxes, cells, lightPlanes, k.visS, 0, cx, cz, gOut) : false;
+      const s = shadowUpdate && k.shadow ? updateVisible(k.boxes, cells, lightPlanes, k.visS, 0, cx, cz, gOut) : false;
       const keepChanged = k.colour.userData.keepApplied !== k.colour.userData.keep;
-      if (c || s || toggled || keepChanged) { repack(k, c || toggled || keepChanged, s || toggled || keepChanged); did = true; k.colour.userData.keepApplied = k.colour.userData.keep; }
+      if (!shadowUpdate && k.shadow && (toggled || keepChanged)) k.visS.fill(255);
+      if (c || s || toggled || keepChanged) { repack(k, c || toggled || keepChanged, shadowUpdate && (s || toggled || keepChanged)); did = true; k.colour.userData.keepApplied = k.colour.userData.keep; }
     }
     if (did) { state.repacks++; state.repackMs = performance.now() - t0; }
   }

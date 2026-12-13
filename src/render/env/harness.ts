@@ -62,10 +62,10 @@ if (q.has('cam') && q.has('look')) {
   envHandle.rig.place(cx, cy, cz, lx, ly, lz);
 }
 if (q.get('auto') === '0') (container.querySelector('canvas') as HTMLCanvasElement & { __env: { debug: { autoQuality: boolean } } }).__env.debug.autoQuality = false;
-// &tonemap=aces|agx|neutral: output tone curve for A/B comparisons (the app ships ACES Filmic).
+// &tonemap=aces|agx|neutral: output tone curve for A/B comparisons (the app ships Khronos PBR Neutral).
 if (q.has('tonemap')) {
   const tm: Record<string, THREE.ToneMapping> = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping };
-  (container.querySelector('canvas') as HTMLCanvasElement & { __env: { renderer: THREE.WebGLRenderer } }).__env.renderer.toneMapping = tm[q.get('tonemap')!] ?? THREE.ACESFilmicToneMapping;
+  (container.querySelector('canvas') as HTMLCanvasElement & { __env: { renderer: THREE.WebGLRenderer } }).__env.renderer.toneMapping = tm[q.get('tonemap')!] ?? THREE.NeutralToneMapping;
 }
 if (q.has('insets')) { const [left, right, top, bottom] = q.get('insets')!.split(',').map(Number); scene.setInsets?.({ left, right, top, bottom }); }
 const paused = q.get('pause') === '1';

@@ -58,16 +58,34 @@ function acesDisplay(r: number, g: number, b: number, out: number[]) {
   const lin = [1.60475 * X - 0.53108 * Y - 0.07367 * Z, -0.10208 * X + 1.10813 * Y - 0.00605 * Z, -0.00327 * X - 0.07276 * Y + 1.07602 * Z];
   for (let i = 0; i < 3; i++) { const v = clamp(lin[i], 0, 1); out[i] = v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055; }
 }
+function toSrgb(v: number) { return v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(Math.max(0, v), 1 / 2.4) - 0.055; }
+/** Three.js NeutralToneMapping (exposure = 1, plus sRGB transfer). */
+function neutralDisplay(r: number, g: number, b: number, out: number[]) {
+  const x = Math.min(r, g, b);
+  const offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+  r -= offset; g -= offset; b -= offset;
+  const peak = Math.max(r, g, b);
+  if (peak >= 0.76) {
+    const d = 0.24;
+    const newPeak = 1 - d * d / (peak + d - 0.76);
+    const scale = newPeak / peak;
+    r *= scale; g *= scale; b *= scale;
+    const sat = 1 - 1 / (0.15 * (peak - newPeak) + 1);
+    r += (newPeak - r) * sat; g += (newPeak - g) * sat; b += (newPeak - b) * sat;
+  }
+  out[0] = toSrgb(r); out[1] = toSrgb(g); out[2] = toSrgb(b);
+}
 /**
- * Linear colour that ACES Filmic + sRGB output turns into the given display colour (overlays drawn inside the
- * tone-mapped scene: the selection ring and gold outline). ACES pushes saturated gold toward lime without this.
+ * Linear colour that output tone mapping + sRGB transfer turns into the given display colour (overlays drawn
+ * inside the tone-mapped scene: the selection ring, social links, markers and gold outline).
  */
-export function preToneMapped(hex: string, out: THREE.Color): THREE.Color {
+export function preToneMapped(hex: string, out: THREE.Color, mode: 'neutral' | 'aces' = 'neutral'): THREE.Color {
   const target = new THREE.Color(hex); // three stores linear; convert back to display sRGB for the comparison
-  const t = [target.r, target.g, target.b].map(v => (v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055));
+  const t = [toSrgb(target.r), toSrgb(target.g), toSrgb(target.b)];
   const c = [target.r, target.g, target.b], d = [0, 0, 0];
+  const display = mode === 'aces' ? acesDisplay : neutralDisplay;
   for (let it = 0; it < 200; it++) {
-    acesDisplay(c[0], c[1], c[2], d);
+    display(c[0], c[1], c[2], d);
     for (let i = 0; i < 3; i++) c[i] = Math.max(0, c[i] + (t[i] - d[i]) * 0.6);
   }
   return out.setRGB(c[0], c[1], c[2]);
