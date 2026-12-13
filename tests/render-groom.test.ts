@@ -48,6 +48,22 @@ test('the groomer\'s hands travel over the partner and comb; picks to the mouth 
   assert.ok(s.min[1][2] > 0.5, 'the combing hand never comes back to the face');
 });
 
+test('comb pressure lifts on the return stroke and clears when grooming ends', () => {
+  const c = ctx({ hasTarget: true, hasBones: true, tz: 0.8, tdist: 0.8,
+    pb: new Float32Array([0, 0.15, 0.8, 0, 0.35, 0.8, 0, 0.56, 0.8, 0, 0.72, 0.8, 0, 0.9, 0.8, -0.2, 0.57, 0.8, 0.2, 0.57, 0.8]) });
+  let pull = 0, lift = 0, released = 0;
+  sweep(c, () => {
+    const pressure = Math.hypot(w.combX, w.combY);
+    assert.ok(pressure <= 1.00001 && w.hold >= 0 && w.hold <= 1);
+    if (w.combY < -0.99) pull++;
+    if (w.hold === 1 && pressure < 0.01) lift++;
+    if (w.hold === 0 && pressure === 0) released++;
+  }, 28);
+  assert.ok(pull > 20 && lift > 10 && released > 0, `${pull} pulls, ${lift} returns, ${released} site changes`);
+  run('stand', c);
+  assert.deepEqual([w.combX, w.combY, w.hold], [0, 0, 0]);
+});
+
 test('grooming clears the frozen torso and shoulder capsules through full strokes and site changes', () => {
   const m = createMorph(), fk = createFK(), receiver = createFK();
   const q = new Float32Array(4), last = groomSnapshot(), tip = new Float32Array(3);

@@ -366,6 +366,53 @@ test('free zoom pins the cursor through both handoffs, including the field overv
   }
 });
 
+test('a held pan survives the UI close-view shortcut and releases into a coast', () => {
+  const { rig, tick, key } = navigation();
+  key('d'); tick(3); rig.setView('close', 1); rig.follow(1, true); tick(60);
+  assert.equal(rig.followId, null);
+  const start = rig.target.clone();
+  tick(6); const moving = rig.target.clone();
+  key('d', false); tick(6);
+  const step = moving.distanceTo(start), coast = rig.target.distanceTo(moving);
+  assert.ok(step > 0.05 && coast > 0 && coast < step);
+  rig.dispose();
+});
+
+test('an interrupted shortcut blend keeps its lens and framing during a keyboard pan', () => {
+  const { rig, tick, key } = navigation();
+  rig.setView('close', 1); tick(10); key('w'); tick(3);
+  for (const mode of ['cinematic', 'rts', 'close', 'cinematic'] as const) {
+    const hf = rig.frameHeight(), position = rig.camera.position.clone(), direction = rig.camera.quaternion.clone();
+    const fov = (rig.camera as { fov?: number }).fov;
+    rig.setView(mode, 1);
+    assert.ok(Math.abs(rig.frameHeight() - hf) < 1e-6);
+    assert.ok(position.distanceTo(rig.camera.position) < 1e-6);
+    assert.ok(direction.angleTo(rig.camera.quaternion) < 1e-6);
+    if (fov) assert.ok(Math.abs((rig.camera as { fov?: number }).fov! - fov) < 1e-6);
+  }
+  key('w', false); tick();
+  rig.dispose();
+});
+
+test('wheel zoom from a steep placed orbit retains the cursor anchor without a pitch jump', () => {
+  const { rig, tick, wheel } = navigation();
+  rig.setView('close', 1); rig.place(1, 10, 2, 0, 0, 0); tick();
+  const ray = new Raycaster(), pointer = new Vector2(0.22, -0.1);
+  function ground() {
+    rig.camera.updateMatrixWorld();
+    ray.setFromCamera(pointer, rig.camera);
+    return ray.ray.at(-ray.ray.origin.y / ray.ray.direction.y, new Vector3());
+  }
+  const anchor = ground(), start = rig.camera.position.clone();
+  wheel(-100); tick();
+  assert.ok(start.distanceTo(rig.camera.position) < 0.6);
+  for (let i = 0; i < 160; i++) {
+    assert.ok(ground().distanceTo(anchor) < 0.001, 'anchor at ' + i);
+    tick();
+  }
+  rig.dispose();
+});
+
 test('close-view keyboard pan leaves follow and translates parallel to the ground without changing the orbit', () => {
   const { rig, tick, key } = navigation();
   rig.setView('close', 1);

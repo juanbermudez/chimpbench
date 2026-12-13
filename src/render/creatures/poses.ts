@@ -72,8 +72,11 @@ const pulse = (x: number) => Math.max(0, sin(x));
 /** Pose writer: thin helpers over the flat pose buffer. */
 export class Pw {
   pose!: Pose; v!: Float32Array;
+  // Render-only contact for this clip sample, outside the inertialized pose.
+  combX = 0; combY = 0; hold = 0;
   bind(p: Pose) { this.pose = p; this.v = p.v; return this; }
   reset() {
+    this.combX = this.combY = this.hold = 0;
     this.v.fill(0);
     this.v[PI.root + 1] = 0.62; this.v[PI.root + 2] = -0.02; this.v[PI.ground] = 1;
     this.pose.propR = this.pose.propL = this.pose.propMouth = 0;
@@ -1138,6 +1141,12 @@ export const CLIPS: Record<string, Clip> = {
       const hold = sin(T * 0.45) * 0.02 + Math.pow(pulse(T * 0.85 + c.seed * 5), 8) * 0.03;
       if (c.hasBones && !toMouth) {
         const y = pp[1] + lying * 0.1 * c.tsize, z = pp[2], tilt = lap ? Math.PI : 1.35 * lying;
+        // Match the planned sweep even when the reach solver clips a wrist. Both hands
+        // release on site changes, only the comb lifts on the quick return.
+        w.hold = lap ? 1 : 1 - smooth(hop / 0.035);
+        const pressure = (1 - smooth((hop + back * 0.025) / 0.021)) / Math.hypot(lying, 1 - lying);
+        w.combX = lying * pressure;
+        w.combY = (lying - 1) * pressure;
         // The lap hand supports from below. The other comes over the far side, fingers down.
         if (lap) {
           // Round the shoulders around the infant so the elbow poles stay outside its ribs.

@@ -21,6 +21,7 @@ const faceFade = /* glsl */`
   varying vec3 vView;
   uniform vec4 uFace;
   uniform bool uPostDof;
+  uniform float uStrength;
   float faceAlpha(vec4 face) {
     if (face.w <= 0.0 || face.z >= 0.0) return 1.0;
     vec2 offset = vView.xy * (face.z / min(vView.z, -0.001)) - face.xy;
@@ -35,7 +36,17 @@ const accentOutput = /* glsl */`
     #include <colorspace_fragment>
   }`;
 
+// Keep depth-tested community rings with the selection while leaving x-ray
+// discs, party fills and the perception fan in the world pass.
 export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContext, 'groundHeight'>) {
+  const social = parent.getObjectByName('social');
+  const effects = parent.getObjectByName('fx');
+  const calls = effects?.children.find((child): child is THREE.Mesh<THREE.InstancedBufferGeometry> =>
+    child instanceof THREE.Mesh && child.geometry.hasAttribute('aRing') && child.material.depthTest);
+  const discs = social?.children.find((child): child is THREE.InstancedMesh<THREE.BufferGeometry, THREE.ShaderMaterial> =>
+    child instanceof THREE.InstancedMesh && child.geometry.hasAttribute('aDisc') && child.material.depthFunc === THREE.LessEqualDepth);
+  const links = social?.children.find((child): child is THREE.LineSegments<THREE.BufferGeometry, THREE.LineBasicMaterial> =>
+    child instanceof THREE.LineSegments);
   const group = new THREE.Group();
   group.name = 'selection';
   parent.add(group);
@@ -47,17 +58,44 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const gold = preToneMapped('#e2bf79', new THREE.Color()), modelGold = preToneMapped('#efd6a3', new THREE.Color());
   const displayGold = new THREE.Color('#e2bf79').convertLinearToSRGB(), displayModelGold = new THREE.Color('#efd6a3').convertLinearToSRGB();
   const uColor = { value: gold }, uModelColor = { value: modelGold };
+  // Refine the existing community pass in place. The x-ray material shares its
+  // instance colours and original gold, so perform the display conversion here.
+  if (discs) {
+    const mat = discs.material;
+    mat.uniforms.uPostDof = uPostDof;
+    mat.uniforms.uGold = { value: mat.uniforms.uGold.value };
+    mat.fragmentShader = 'uniform bool uPostDof;\n' + mat.fragmentShader
+      .replace('vec3 c = vC;', 'vec3 c = uPostDof ? sRGBTransferOETF(vec4(vC, 1.0)).rgb : vC;')
+      .replace('float edge = smoothstep(0.1, 0.0, abs(r - 0.84));', `
+        float aa = max(0.0001, 0.5 * fwidth(r));
+        float halfWidth = clamp(2.0 * aa, 0.012, 0.055);
+        float sharp = (1.0 - smoothstep(max(0.0, halfWidth-aa), halfWidth+aa, abs(r-0.84))) * min(1.0, halfWidth/aa);
+        float edge = mix(sharp, 1.0 - smoothstep(0.0, 0.1, abs(r-0.84)), uMode);`);
+  }
+  const worldGold = discs?.material.uniforms.uGold.value;
   function setOverlayPass(postDof: boolean) {
     uPostDof.value = postDof;
+    spot.material.depthTest = postDof;
     uColor.value = postDof ? displayGold : gold;
     uModelColor.value = postDof ? displayModelGold : modelGold;
     const dest = postDof ? overlay : group;
     if (accents.parent !== dest) dest.add(accents);
+    const wavePass = postDof ? overlay : effects;
+    if (wavePass && calls && calls.parent !== wavePass) wavePass.add(calls);
+    const communityPass = postDof ? overlay : social;
+    if (communityPass && discs) {
+      if (discs.parent !== communityPass) communityPass.add(discs);
+      discs.material.uniforms.uGold.value = postDof ? displayGold : worldGold;
+    }
+    if (communityPass && links) {
+      if (links.parent !== communityPass) communityPass.add(links);
+      links.material.depthTest = postDof;
+    }
   }
   // Run after grade writes the resolved scene depth and before FXAA or upscaling.
   // Preserve that depth for both accents and any later UI.
   function renderOverlay(renderer: THREE.WebGLRenderer, camera: THREE.Camera) {
-    if (accents.parent !== overlay || !group.visible || !parent.visible) return;
+    if (accents.parent !== overlay || !parent.visible || (!group.visible && !discs?.count && !links?.visible && !calls?.geometry.instanceCount)) return;
     const clear = renderer.autoClear;
     renderer.autoClear = false;
     try { renderer.render(overlay, camera); }
@@ -69,7 +107,8 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   // Ring: a dashed outer circle, a thin inner circle and a slow pulse, drawn in a shader. The UI accent gold
   // (#e2bf79; #efd6a3 inside for model-controlled animals), pre-compensated for the ACES output pass.
   const uFace = { value: new THREE.Vector4() }, uTarget = { value: new THREE.Vector4() };
-  const ringUniforms = { uFace, uPostDof, uTime: { value: 0 }, uColor, uModel: { value: 0 }, uModelColor };
+  const uStrength = { value: 1 };
+  const ringUniforms = { uFace, uPostDof, uStrength, uTime: { value: 0 }, uColor, uModel: { value: 0 }, uModelColor };
   const ringGeo = own(new THREE.PlaneGeometry(2, 2));
   ringGeo.rotateX(-Math.PI / 2);
   const ring = new THREE.Mesh(ringGeo, own(new THREE.ShaderMaterial({
@@ -97,7 +136,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
         vec3 col = mix(uColor, uModelColor, uModel * step(r, 0.8));
         float alpha = outer + inner + wave;
         if (alpha < 0.01 || r > 1.0) discard;
-        gl_FragColor = vec4(col, min(1.0, alpha) * 0.95 * faceAlpha(uFace));
+        gl_FragColor = vec4(col, min(1.0, alpha) * 0.95 * uStrength * faceAlpha(uFace));
         ${accentOutput}
       }`,
   })));
@@ -108,7 +147,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const tetherPos = new Float32Array(24 * 3);
   tetherGeo.setAttribute('position', new THREE.BufferAttribute(tetherPos, 3).setUsage(THREE.DynamicDrawUsage));
   const tether = new THREE.Line(tetherGeo, own(new THREE.ShaderMaterial({
-    uniforms: { uColor, uFace, uTarget, uPostDof }, transparent: true, depthTest: true, depthWrite: false,
+    uniforms: { uColor, uFace, uTarget, uPostDof, uStrength }, transparent: true, depthTest: true, depthWrite: false,
     vertexShader: `attribute float lineDistance; varying float vDistance; varying vec3 vView;
       void main(){
         vDistance = lineDistance;
@@ -119,7 +158,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
       ${faceFade}
       void main(){
         if (mod(vDistance, 0.6) > 0.35) discard;
-        gl_FragColor = vec4(uColor, 0.7 * min(faceAlpha(uFace), faceAlpha(uTarget)));
+        gl_FragColor = vec4(uColor, 0.7 * uStrength * min(faceAlpha(uFace), faceAlpha(uTarget)));
         ${accentOutput}
       }`,
   })));
@@ -155,7 +194,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   })));
   fan.frustumCulled = false; fan.renderOrder = 14;
   // Ground spot: while the animal is up a tree, a soft translucent ring in its community colour on the floor under
-  // it, where the fan starts, so the fan does not seem to begin from nothing. Not depth-tested, like the fan.
+  // it, where the fan starts. The post-DoF overlay depth-tests against the resolved scene.
   const spotUniforms = { uColor: { value: new THREE.Color() }, uAlpha: { value: 0 } };
   const spotGeo = own(new THREE.PlaneGeometry(2, 2));
   spotGeo.rotateX(-Math.PI / 2);
@@ -165,8 +204,9 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     fragmentShader: `uniform vec3 uColor; uniform float uAlpha; varying vec2 vUv;
       void main(){
         float r = length(vUv);
-        float ring = smoothstep(0.2, 0.0, abs(r - 0.74));   // soft-edged band
-        float fill = 0.22 * smoothstep(0.8, 0.35, r);        // faint disc inside it: the spot itself
+        float aa = max(0.005, 0.5 * fwidth(r));
+        float ring = 1.0 - smoothstep(max(0.0, 0.055 - aa), 0.055 + aa, abs(r - 0.74));
+        float fill = 0.22 * (1.0 - smoothstep(0.35, 0.8, r));
         float a = max(ring, fill) * uAlpha;
         if (a < 0.004 || r > 1.0) discard;
         gl_FragColor = vec4(uColor, a);
@@ -184,7 +224,8 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   memGeo.setAttribute('color', new THREE.BufferAttribute(memCol, 4).setUsage(THREE.DynamicDrawUsage));
   const memLines = new THREE.LineSegments(memGeo, own(new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, depthTest: false })));
   memLines.frustumCulled = false; memLines.renderOrder = 15;
-  perception.add(fan, spot, markers, memLines);
+  perception.add(fan, markers, memLines);
+  accents.add(spot);
 
   const KIND: Record<string, THREE.Color> = { chimp: new THREE.Color('#f2e6c9'), tree: new THREE.Color('#8fd46b'), water: new THREE.Color('#6cc4ff'), prey: new THREE.Color('#ff7a5c') };
   const KIND_RANK: Record<string, number> = { chimp: 3, prey: 2.5, water: 1.5, tree: 1 };
@@ -192,6 +233,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const N = new THREE.Vector3();
   // Community colours for the ground spot, compensated for ACES once per colour (preToneMapped iterates 200×).
   const spotColors = new Map<string, THREE.Color>();
+  const displaySpot = new THREE.Color();
   let spotHex = '';
   let lastPX = Infinity, lastPZ = Infinity, lastH = Infinity;
   const picked: Memory[] = [];
@@ -203,8 +245,33 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   function update(frame: CreatureFrame, anims: Map<number, Anim>, world: World, dt: number) {
     ringUniforms.uTime.value = frame.elapsed;
     const a = frame.selectedId == null ? undefined : anims.get(frame.selectedId);
+    const focus = frame.closeView && frame.camera instanceof THREE.PerspectiveCamera ? frame.camera.focus : 0;
+    // social.update has just repacked both passes' shared instance data. Work
+    // from the drawn matrices so a carried/culled animal cannot shift the indices.
+    if (discs && frame.closeView) {
+      const alpha = discs.geometry.getAttribute('aDisc');
+      for (let i = 0; i < discs.count; i++) {
+        P.setFromMatrixPosition(M.fromArray(discs.instanceMatrix.array, 16 * i));
+        const behind = P.distanceTo(frame.camera.position) - focus;
+        alpha.setX(i, alpha.getX(i) * (1 - 0.8 * smoothstep(1.5, 10, behind)));
+      }
+    }
+    // Large, additive call waves can sweep across the whole shot. Keep the
+    // near-source cue and let it recede as it expands. FX repacks each tick.
+    if (calls && focus > 0) {
+      const geo = calls.geometry, rings = geo.getAttribute('aRing'), style = geo.getAttribute('aStyle');
+      for (let i = 0; i < geo.instanceCount; i++) {
+        P.fromBufferAttribute(rings, i);
+        const distance = P.distanceTo(frame.camera.position);
+        const size = rings.getW(i) / Math.max(distance, 0.1);
+        const attenuation = 1 - 0.72 * Math.max(smoothstep(0.09, 0.3, size), smoothstep(2, 14, distance - focus));
+        // The additive shader multiplies RGB by alpha before source-alpha blending.
+        style.setY(i, style.getY(i) * (uPostDof.value ? Math.sqrt(attenuation) : attenuation));
+      }
+    }
     group.visible = accents.visible = !!a && a.fade < 0.9;
     if (!a) return;
+    uStrength.value = focus > 0 ? 1 - 0.65 * smoothstep(2, 12, a.head.distanceTo(frame.camera.position) - focus) : 1;
     const s = a.morph.size;
     const groundY = ctx.groundHeight(a.bx, a.bz);
     const baseY = a.elevated > 0.5 || a.carry ? a.by : groundY;
@@ -233,7 +300,7 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     } else tether.visible = false;
 
     perception.visible = frame.layers.perception;
-    if (!frame.layers.perception) return;
+    if (!frame.layers.perception) { spot.visible = false; return; }
     fanUniforms.uFill.value = frame.closeView ? 0.35 : 1; // close view: edges only, no haze over the foreground
     // Ground spot under an animal drawn above the terrain, fading in from 0.5 m to 2 m of height so a climb does not
     // pop. A carried infant uses its carrier's height: on the ground, the carrier itself stands at the fan's origin.
@@ -243,11 +310,12 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     if (lift > 0) {
       if (a.troopColor !== spotHex) {
         spotHex = a.troopColor;
+        displaySpot.set(spotHex).convertLinearToSRGB();
         let c = spotColors.get(spotHex);
         if (!c) { c = preToneMapped(spotHex, new THREE.Color()); spotColors.set(spotHex, c); }
-        spotUniforms.uColor.value.copy(c);
       }
-      spotUniforms.uAlpha.value = 0.42 * lift;
+      spotUniforms.uColor.value = uPostDof.value ? displaySpot : spotColors.get(spotHex)!;
+      spotUniforms.uAlpha.value = 0.42 * lift * uStrength.value;
       const e = 0.6;   // lie on the slope, as the fan does
       N.set(ctx.groundHeight(a.bx - e, a.bz) - ctx.groundHeight(a.bx + e, a.bz), 2 * e, ctx.groundHeight(a.bx, a.bz - e) - ctx.groundHeight(a.bx, a.bz + e)).normalize();
       spot.quaternion.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, N);
@@ -300,6 +368,6 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   }
   return {
     update, setOverlayPass, renderOverlay,
-    dispose() { accents.removeFromParent(); parent.remove(group); markers.dispose(); disposables.forEach(d => d.dispose()); },
+    dispose() { setOverlayPass(false); accents.removeFromParent(); parent.remove(group); markers.dispose(); disposables.forEach(d => d.dispose()); },
   };
 }

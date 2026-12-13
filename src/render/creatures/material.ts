@@ -1,5 +1,5 @@
 // Chimp body material: instanced GPU skinning from a float texture (one row
-// per animal: 31 bone matrices + 7 parameter texels), fur/skin shading with
+// per animal: 31 bone matrices + 8 parameter texels), fur/skin shading with
 // strand noise, a dual-lobe anisotropic hair highlight (Kajiya–Kay with
 // Scheuermann's shifted tangents) on every direct light, rim fuzz lit by the
 // actual irradiance (so it never glows at night), wet clumping and gloss,
@@ -19,6 +19,7 @@ export const EYE_RIM = [0.0008, 0.0022] as const;
 export const EYE_FRONT = [0.0016, 0.0085, 0.0115] as const;
 const SHOULDER = joint('uarmL');
 const PALM = abductArm([0.242, 0.406, -0.022]);
+const FINGERTIP = abductArm([-0.244, 0.267, -0.026]);
 
 export interface ChimpMaterials {
   material: THREE.MeshStandardMaterial;
@@ -27,7 +28,7 @@ export interface ChimpMaterials {
   depth: THREE.MeshDepthMaterial;
   texture: THREE.DataTexture;
   data: Float32Array;
-  uniforms: { uWet: { value: number }; uTime: { value: number }; uFill: { value: THREE.Color }; uRim: { value: THREE.Color }; uExposure: { value: number } };
+  uniforms: { uWet: { value: number }; uTime: { value: number }; uFill: { value: THREE.Color }; uRim: { value: THREE.Color }; uExposure: { value: number }; uSkyBounce: { value: number } };
 }
 
 const PARS_VERTEX = /* glsl */`
@@ -171,7 +172,7 @@ export function createChimpMaterials(capacity: number): ChimpMaterials {
   texture.needsUpdate = true;
   // Creature-only lighting aids (set per frame by the layer): a camera-riding fill, a camera rim and an
   // exposure lift. Black fur under a closed canopy otherwise reads as a faceless silhouette.
-  const uniforms = { uWet: { value: 0 }, uTime: { value: 0 }, uFill: { value: new THREE.Color(0, 0, 0) }, uRim: { value: new THREE.Color(0, 0, 0) }, uExposure: { value: 1 } };
+  const uniforms = { uWet: { value: 0 }, uTime: { value: 0 }, uFill: { value: new THREE.Color(0, 0, 0) }, uRim: { value: new THREE.Color(0, 0, 0) }, uExposure: { value: 1 }, uSkyBounce: { value: 0 } };
   const material = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0 });
   material.defines = { MGOGO_CREATURE: '' };
   const multisample = { value: true };
@@ -183,12 +184,14 @@ export function createChimpMaterials(capacity: number): ChimpMaterials {
     shader.uniforms.uFill = uniforms.uFill;
     shader.uniforms.uRim = uniforms.uRim;
     shader.uniforms.uExposure = uniforms.uExposure;
+    shader.uniforms.uSkyBounce = uniforms.uSkyBounce;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
 ${PARS_VERTEX}
 varying vec4 vRegA; varying vec4 vRegB; varying vec4 vRegC; varying vec3 vBind;
 varying vec4 vP0; varying vec4 vP1; varying vec4 vP2; varying vec4 vP3; varying vec4 vP4; varying vec4 vP5; varying vec3 vHairT;
 varying float vCoat;
+varying vec3 vCornea;
 attribute float aLodFade; varying float vLodFade;
 ${tangentBasis}
 vec3 cRestT(vec3 n, float y) {
@@ -216,23 +219,30 @@ varying float vShellK;
   vP4 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 4}, cSlot), 0);
   vP5 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 5}, cSlot), 0);
   vCoat = cP2.x * cCoatM; // W8: how far the coat stands (or lies sleek) here, for its shading
+  // Interpolate the radius vector, not unit normals on the polygonal eyelids.
+  vec3 eyeCenter = vec3(sign(position.x) * ${g(EYE.c[0])}, ${g(EYE.c[1])}, ${g(EYE.c[2])});
+  vCornea = mat3(viewMatrix) * mat3(cSkin) * (position - eyeCenter);
   vec3 cT = mat3(cSkin) * cRestT(normalize(normal), position.y);`)
       .replace('#include <begin_vertex>', `vec3 transformed = (cSkin * vec4(cPos, 1.0)).xyz;
-  // Both palms are in the same completed skin texture as the coat. Compression
-  // follows the drawn hands, including reach limits and lift-off on the return.
-  float cPress = 0.0;
+  // Sample the drawn supporting palm and distal finger pad. P7 suppresses pressure
+  // during the return even if the tips are still inside the soft contact radius.
+  float tipCompression = 0.0;
   if (cP6.w > 0.0) {
     int groomer = int(cP6.w) - 1;
     mat4 left = cBone(groomer, ${g(B.handL)});
-    mat4 right = cBone(groomer, ${g(B.handR)});
-    vec4 palm = vec4(${PALM.map(g).join(', ')}, 1.0);
-    vec3 dl = transformed - (left * palm).xyz;
-    palm.x = -palm.x;
-    vec3 dr = transformed - (right * palm).xyz;
-    vec3 delta = dot(dl, dl) < dot(dr, dr) ? dl : dr;
-    float span = max(0.001, 0.10 * length(left[1].xyz));
-    cPress = cFurM * (1.0 - smoothstep(0.25 * span, span, length(delta)));
-    cT += delta * (0.7 * cPress / span);
+    mat4 right = cBone(groomer, ${g(B.fingR2)});
+    vec4 stroke = texelFetch(uBones, ivec2(${PARAM_TEXEL + 7}, cSlot), 0);
+    vec3 dl = transformed - (left * vec4(${PALM.map(g).join(', ')}, 1.0)).xyz;
+    vec3 dr = transformed - (right * vec4(${FINGERTIP.map(g).join(', ')}, 1.0)).xyz;
+    float span = max(0.001, 0.09 * length(left[1].xyz));
+    float hold = stroke.w * (1.0 - smoothstep(0.3 * span, span, length(dl)));
+    float comb = 1.0 - smoothstep(0.24 * span, 0.90 * span, length(dr));
+    tipCompression = cFurM * max(0.55 * hold, comb * length(stroke.xyz));
+    // Hair has an axis, not a directed arrow. Bend toward the nearer orientation
+    // so a downward stroke cannot cancel an upward strand.
+    vec3 sweep = stroke.xyz - objectNormal * dot(objectNormal, stroke.xyz);
+    cT += sweep * (dot(cT, sweep) < 0.0 ? -1.0 : 1.0) * (1.4 * length(cT) * cFurM * comb);
+    vCoat = mix(vCoat, -0.65, tipCompression);
   }
   cT -= objectNormal * dot(objectNormal, cT);
   vHairT = mat3(viewMatrix) * (dot(cT, cT) > 1e-10 ? normalize(cT) : cPerp(objectNormal));
@@ -240,11 +250,12 @@ varying float vShellK;
     // Halo shell: the skinned surface pushed out along its normal, shorter when wet or on bare skin.
     vShellK = aShell;
     // W8: the strand tips stand further out over a raised coat (up to 2.2 times) and lie in on a sleeked one (stylization).
-    transformed += objectNormal * aShell * (1.0 - 0.85 * cPress) * (0.004 + 0.007 * (1.0 - clamp(aRegA.x, 0.0, 1.0))) * mix(1.0, 0.4, uWet) * (1.0 + clamp(cP2.x, 0.0, 1.0) * 1.2 * cCoatM + clamp(cP2.x, -1.0, 0.0) * 0.7) * length(cSkin[1].xyz);
+    transformed += objectNormal * aShell * (1.0 - 0.65 * tipCompression) * (0.004 + 0.007 * (1.0 - clamp(aRegA.x, 0.0, 1.0))) * mix(1.0, 0.4, uWet) * (1.0 + clamp(cP2.x, 0.0, 1.0) * 1.2 * cCoatM + clamp(cP2.x, -1.0, 0.0) * 0.7) * length(cSkin[1].xyz);
   #endif`);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
-uniform float uWet; uniform float uTime; uniform vec3 uFill; uniform vec3 uRim; uniform float uExposure;
+uniform float uWet; uniform float uTime; uniform vec3 uFill; uniform vec3 uRim; uniform float uExposure; uniform float uSkyBounce;
+varying vec3 vCornea;
 varying vec4 vRegA; varying vec4 vRegB; varying vec4 vRegC; varying vec3 vBind;
 varying vec4 vP0; varying vec4 vP1; varying vec4 vP2; varying vec4 vP3; varying vec4 vP4; varying vec4 vP5;
 float cHash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
@@ -344,13 +355,19 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   float cLimbSkin = 1.0 - smoothstep(0.45, 0.55, vBind.y);
   float cAdultSkin = vP5.x; // P5.x: hand and foot pigmentation by age (0 infant .. 1 adult)
   cSkinCol *= mix(1.0, 0.62, cLimbSkin * cAdultSkin);
+  // Skin transitions ride the same bind-space landmarks as the iris and muzzle.
+  vec3 cEyeD = vec3(abs(vBind.x) - ${g(EYE.c[0])}, vBind.y - ${g(EYE.c[1])}, vBind.z - ${g(EYE.c[2])});
+  float cFace = smoothstep(0.078, 0.105, vBind.z) * cSkinM;
+  float socket = cFace * (1.0 - smoothstep(0.52, 1.0, length(cEyeD.xy / vec2(0.027, 0.021))));
+  float bridge = cFace * (1.0 - smoothstep(0.3, 1.0, length(vec2(vBind.x, vBind.y - 1.148) / vec2(0.016, 0.025))));
+  float apex = cFace * (1.0 - smoothstep(0.4, 1.0, length(vec2(cEyeD.x, vBind.y - 1.189) / vec2(0.033, 0.014))));
+  float pigment = mix(0.55, 1.0, cAdultSkin);
+  cSkinCol *= 1.0 + pigment * (0.08 * bridge + 0.10 * apex - vec3(0.17, 0.23, 0.25) * socket);
   vec3 cCol = mix(cFurCol, cSkinCol, cSkinM);
   cCol = mix(cCol, vP1.rgb * vec3(0.78, 0.66, 0.66), vRegA.z * 0.8);
-  {
-    // Nostrils: two dark slits on the flat nose.
-    vec2 n = vec2(abs(vBind.x) - 0.0085, (vBind.y - 1.1285) * 1.6);
-    cCol *= 1.0 - 0.8 * (1.0 - smoothstep(0.0028, 0.0048, length(n))) * step(0.138, vBind.z) * cSkinM;
-  }
+  vec2 nose = vec2(abs(vBind.x) - 0.0085, (vBind.y - 1.1285) * 1.6);
+  float nostril = (1.0 - smoothstep(0.0028, 0.0048, length(nose))) * smoothstep(0.136, 0.14, vBind.z) * cSkinM;
+  cCol *= 1.0 - 0.8 * nostril;
   {
     // Fingers and toes are one slab in the mesh (2 cm digits cannot exist at 9 to 33 mm mesh spacing), so the gaps
     // between them are drawn as the nostrils are: dark grooves in bind space, faded before they alias (W3; a
@@ -381,9 +398,9 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // used to be a per-vertex mask that is a weight-normalised mean over nearby primitives and stays under one half
   // on the eyeball at every level, so most of what was drawn there was the face colour: dark on an adult's dark
   // face, nothing on a pale young one (W3).
-  vec3 cEyeD = vec3(abs(vBind.x) - ${g(EYE.c[0])}, vBind.y - ${g(EYE.c[1])}, vBind.z - ${g(EYE.c[2])});
   float cEyeA = ${g(EYE.r + EYE_RIM[0])} + ${g(EYE_FRONT[0])} * (1.0 - smoothstep(${g(EYE_FRONT[1])}, ${g(EYE_FRONT[2])}, length(cEyeD.xy)));
-  float cEye = (1.0 - smoothstep(cEyeA, cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])}, length(cEyeD))) * (1.0 - vP3.z);
+  float eyeBlink = clamp(vP3.z, 0.0, 1.0);
+  float cEye = (1.0 - smoothstep(cEyeA, cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])}, length(cEyeD))) * (1.0 - eyeBlink);
   // W8, P5.z: the upper lid of a sleepy animal, lowered over the eye from above (0 open .. 1 shut): the face's own skin
   // drawn down to a line across the eyeball, darker along its edge. A stylization (the eye has no lid geometry; a blink
   // and a clip's closed eyes still fade the whole eye, P3.z).
@@ -391,6 +408,11 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   float cLid = vP5.z > 0.004 ? smoothstep(cLidY - 0.0011, cLidY + 0.0011, cEyeD.y) : 0.0;
   cCol *= 1.0 - 0.45 * cEye * cLid * (1.0 - smoothstep(0.0, 0.0034, cEyeD.y - cLidY));
   cEye *= 1.0 - cLid;
+  // Largest footprint is conservative on a foreshortened eye. Take derivatives
+  // before any discard, in the actual render target (including portraits).
+  float eyePx = ${g(EYE.r)} / max(1e-6, max(length(dFdx(vBind)), length(dFdy(vBind))));
+  float cornea = cEye * smoothstep(8.0, 12.0, eyePx) * smoothstep(0.0, 0.006, cEyeD.z);
+  vec3 corneaN = vec3(0.0);
   {
     // Iris and pupil painted in bind space around each eye's forward axis (eyes turn with the head).
     // P4.xy: gaze yaw/pitch in the head frame; the iris slides toward it (mirrored for the right eye).
@@ -465,10 +487,11 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   }
   #endif`)
       .replace('#include <roughnessmap_fragment>', `
-  float roughnessFactor = mix(0.86, 0.58, cSkinM);
+  float roughnessFactor = mix(0.86, 0.58, cSkinM) + pigment * (0.09 * socket - 0.06 * bridge - 0.05 * apex + 0.2 * nostril);
   roughnessFactor = mix(roughnessFactor, 0.48, cWet); // W3: 0.36 mirrored the sun on wet fur (stylization)
   roughnessFactor = mix(roughnessFactor, 0.4, cSwell);
-  roughnessFactor = mix(roughnessFactor, 0.07, cEye);`)
+  roughnessFactor = mix(roughnessFactor, 0.48, cEye);
+  roughnessFactor = mix(roughnessFactor, 0.16, cornea);`)
       .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
   {
     vec3 N0 = normalize(normal);
@@ -491,6 +514,10 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     float det = dot(dpx, r1);
     vec3 grad = sign(det) * (dhx * r1 + dhy * r2);
     normal = abs(det) < 1e-14 ? N0 : normalize(abs(det) * N0 - grad * 0.0045 * (1.0 - cWet * 0.6) * (1.0 - 0.6 * cSleek));
+    if (cornea > 0.0 && dot(vCornea, vCornea) > 1e-10) {
+      corneaN = normalize(vCornea);
+      normal = normalize(mix(normal, corneaN, cornea * smoothstep(-0.5, 0.0, dot(normal, corneaN))));
+    }
     gHairN = normalize(mix(N0, normal, 1.0 - 0.85 * crown));
     T -= gHairN * dot(T,gHairN);
     gHairT = length(T) > 1e-5 ? normalize(T) : cPerp(gHairN);
@@ -518,7 +545,10 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   float cFacing = smoothstep(0.0, 0.5, abs(dot(normal, normalize(vViewPosition))));
   cSpecK *= mix(0.25, 1.0, max(cFacing, cEye));
   vec3 cSpecTint = mix(vP0.rgb * 6.0 + vec3(0.1), vec3(1.0), clamp(cSkinM + cWet * 0.5, 0.0, 1.0));
-  reflectedLight.directSpecular *= cSpecK * cSpecTint;
+  // Replace the unfiltered GGX sun on the eyeball. Keep the scene's prefiltered
+  // environment, sampled by the physical shader with the corneal normal.
+  reflectedLight.directSpecular *= cSpecK * cSpecTint * (1.0 - cEye);
+  cSpecK *= 1.0 - cEye + cornea;
   reflectedLight.indirectSpecular *= cSpecK * cSpecTint * (1.0 - 0.25 * uWet * (1.0 - cEye));`)
       .replace('#include <opaque_fragment>', `
   {
@@ -535,6 +565,32 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     float fillN = mix(0.35, 1.0, ndv);
     vec3 fill = diffuseColor.rgb * uFill * fillN * ambientOcclusion;
     outgoingLight += (fill + 0.65 * opening * reflectedLight.indirectDiffuse) * dimK * shadeK * (1.0 - 0.85 * uWet);
+    // A broad skylight through canopy gaps, strongest on upward-facing dark
+    // planes. It depends on the hemisphere and the shadowed key, never the eye.
+    #if NUM_HEMI_LIGHTS > 0
+      vec3 sky = hemisphereLights[0].skyColor;
+      float shade = 1.0 - smoothstep(0.05, 0.7, dot(reflectedLight.directDiffuse, vec3(0.3, 0.59, 0.11)) / max(cLum, 0.01));
+      vec3 scatter = mix(diffuseColor.rgb, 0.16 * sqrt(max(diffuseColor.rgb, vec3(0.0))), 0.55 * cFur);
+      // Bound the lift under bright domes and flashes, preserving sky chromaticity.
+      vec3 bounce = sky * min(1.0, 0.55 / max(0.001, dot(sky, vec3(0.3, 0.59, 0.11))));
+      outgoingLight += scatter * bounce * (0.32 + 0.68 * opening) * uSkyBounce * shade * dimK * (1.0 - cEye);
+    #endif
+    if (cornea > 0.0) {
+      // Integrate a small key lobe over a pixel, conserving its energy at the cutoff.
+      float variance = 0.0025 + 0.25 / (eyePx * eyePx);
+      #if NUM_DIR_LIGHTS > 0
+        vec3 halfKey = V + directionalLights[0].direction;
+        halfKey *= inversesqrt(max(1e-8, dot(halfKey, halfKey)));
+        // Fade intensity on the lid. Interpolating the glint direction there
+        // would sweep a second bright arc across the rim during a blink.
+        float miss = max(0.0, 1.0 - dot(corneaN, halfKey));
+        outgoingLight += gKey * (0.0015 / variance) * exp(-miss / variance) * cornea * dimK;
+      #endif
+      #if NUM_HEMI_LIGHTS > 0
+        float reflectedSky = dot(reflect(-V, corneaN), hemisphereLights[0].direction);
+        outgoingLight += sky * (0.030 * cornea * dimK) * smoothstep(0.88, 1.0, reflectedSky);
+      #endif
+    }
     // Keep grazing scatter in proportion to the lit coat, even on black or wet fur.
     float grazing = pow(1.0 - ndv, 2.4);
     vec3 edge = uRim * opening * diffuseColor.rgb * shadeK;
@@ -550,6 +606,9 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     outgoingLight += sss * diffuseColor.rgb * vec3(0.55, 0.3, 0.24) * skinLit * dimK;
     #if NUM_DIR_LIGHTS > 0
       outgoingLight += sss * back * gKey * diffuseColor.rgb * vec3(0.9, 0.3, 0.2) * 0.25;
+      float ear = 1.0 - smoothstep(0.022, 0.041, length(vec3(abs(vBind.x), vBind.yz) - vec3(${EAR.c.map(g).join(', ')})));
+      float wrap = smoothstep(-0.6, 0.55, dot(normal, directionalLights[0].direction));
+      outgoingLight += diffuseColor.rgb * gKey * vec3(0.11, 0.042, 0.023) * sss * dimK * (ear + 0.55 * apex) * wrap;
     #endif
     outgoingLight += gHairSpec * gHairK * ambientOcclusion * mix(0.2, 1.0, cFacing) * (1.0 - 0.3 * cWet);
     #ifdef MGOGO_SHELL
@@ -560,7 +619,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   #include <opaque_fragment>`);
   };
   material.onBeforeCompile = patch;
-  material.customProgramCacheKey = () => 'mgogo-chimp-v8';
+  material.customProgramCacheKey = () => 'mgogo-chimp-v9';
   const shell = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0, alphaToCoverage: true });
   shell.defines = { MGOGO_CREATURE: '', MGOGO_SHELL: '' };
   shell.onBeforeCompile = patch;
@@ -568,7 +627,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     const target = renderer.getRenderTarget();
     multisample.value = target ? target.samples > 0 : renderer.capabilities.samples > 0;
   };
-  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v5';
+  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v6';
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   depth.colorWrite = false;   // shadow maps sample the depth texture; the packed colour is never read
   depth.onBeforeCompile = shader => {

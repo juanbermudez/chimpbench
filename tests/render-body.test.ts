@@ -7,6 +7,8 @@ import * as THREE from 'three';
 import type { BufferGeometry } from 'three';
 import type { Chimp, World } from '../src/types';
 import type { Anim, CreatureFrame } from '../src/render/creatures';
+import { createFX } from '../src/render/creatures/fx';
+import { createSocial } from '../src/render/creatures/social';
 import { createSelection } from '../src/render/creatures/selection';
 import { EAR, EYE, buildChimpGeometry } from '../src/render/creatures/body';
 import { preToneMapped } from '../src/render/creatures/util';
@@ -107,6 +109,46 @@ test('preToneMapped defaults to Khronos PBR Neutral so #e2bf79 accents match the
   }
 });
 
+test('community rings and links follow the overlay, with distance attenuation only behind the focal plane', () => {
+  const parent = new THREE.Group(), ctx = { groundHeight: () => 0, scene: new THREE.Scene(), world: {} as World, container: {} as HTMLElement, treeAnchor: () => false };
+  const social = createSocial(parent, ctx), group = parent.getObjectByName('social')!;
+  const fx = createFX(parent, ctx), effects = parent.getObjectByName('fx')!;
+  const wave = effects.children.find((child): child is THREE.Mesh<THREE.InstancedBufferGeometry> =>
+    child instanceof THREE.Mesh && child.geometry.hasAttribute('aRing') && child.material.depthTest)!;
+  wave.geometry.instanceCount = 1;
+  wave.geometry.getAttribute('aRing').setXYZW(0, 0, 0, -3, 2);
+  wave.geometry.getAttribute('aStyle').setY(0, 1);
+  const [rings, xray] = group.children.filter(child => child instanceof THREE.InstancedMesh);
+  const links = group.children.find(child => child instanceof THREE.LineSegments)!;
+  const selection = createSelection(parent, ctx);
+  const camera = new THREE.PerspectiveCamera();
+  camera.focus = 3;
+  const alpha = rings.geometry.getAttribute('aDisc');
+  rings.count = 2;
+  for (let i = 0; i < 2; i++) {
+    rings.setMatrixAt(i, new THREE.Matrix4().makeTranslation(0, 0, -3 - 14 * i));
+    alpha.setX(i, 0.2);
+  }
+  selection.setOverlayPass(true);
+  selection.update({ camera, closeView: true, selectedId: null, elapsed: 1, dt: 0, simRate: 1, playbackRate: 1,
+    daylight: 1, rain: 0, highlightTroopId: null, layers: { labels: false, social: false, perception: false } }, new Map(), ctx.world, 0);
+  assert.ok(rings.parent instanceof THREE.Scene);
+  assert.match(rings.material.fragmentShader, /fwidth\(r\)/);
+  assert.equal(rings.material.uniforms.uPostDof.value, true);
+  assert.notEqual(rings.material.uniforms.uGold, xray.material.uniforms.uGold);
+  assert.equal(links.parent, rings.parent);
+  assert.equal(wave.parent, rings.parent);
+  assert.ok(wave.geometry.getAttribute('aStyle').getY(0) < 0.6);
+  assert.equal(xray.parent, group);
+  assert.ok(Math.abs(alpha.getX(0) - 0.2) < 1e-6);
+  assert.ok(alpha.getX(1) > 0 && alpha.getX(1) < alpha.getX(0) / 4);
+  selection.setOverlayPass(false);
+  assert.equal(rings.parent, group);
+  assert.equal(links.parent, group);
+  assert.equal(wave.parent, effects);
+  selection.dispose(); social.dispose(); fx.dispose();
+});
+
 // The levels the creature layer builds (creatures.ts LOD_RES, the coarse level and the shadow and x-ray proxy).
 const LEVELS: [name: string, spacing: number, lo: boolean][] = [['hero', 0.009, false], ['fine', 0.0125, false], ['mid', 0.019, true], ['coarse', 0.033, true], ['proxy', 0.045, true]];
 const built = new Map<string, BufferGeometry>();
@@ -115,6 +157,20 @@ const mesh = (name: string) => {
   if (!g) { const [, h, lo] = LEVELS.find(l => l[0] === name)!; g = buildChimpGeometry(h, lo).geometry; built.set(name, g); }
   return { pos: g.getAttribute('position').array as Float32Array, nrm: g.getAttribute('normal').array as Float32Array, index: g.getIndex()!.array as ArrayLike<number>, regA: g.getAttribute('aRegA').array as Float32Array, regB: g.getAttribute('aRegB').array as Float32Array, si: g.getAttribute('aSkinIndex').array as Float32Array, sw: g.getAttribute('aSkinWeight').array as Float32Array };
 };
+
+test('the near brow has two flat shelves and a recessed central notch', () => {
+  for (const name of ['hero', 'fine', 'mid']) {
+    mesh(name);
+    const face = new THREE.Mesh(built.get(name)!, new THREE.MeshBasicMaterial());
+    const front = (x: number) => new THREE.Raycaster(new THREE.Vector3(x, 1.185, 0.2), new THREE.Vector3(0, 0, -1)).intersectObject(face)[0].point.z;
+    const top = (x: number, z: number) => new THREE.Raycaster(new THREE.Vector3(x, 1.3, z), new THREE.Vector3(0, -1, 0)).intersectObject(face)[0].point.y;
+    assert.ok(Math.min(front(-0.024), front(0.024)) - front(0) > 0.002, name);
+    const plane = [0.096, 0.102, 0.110, 0.115].map(z => top(0.024, z));
+    assert.ok(Math.max(...plane) - Math.min(...plane) < 0.001, name);
+    assert.ok(top(0.024, 0.106) - top(0, 0.106) > 0.001, name);
+    face.material.dispose();
+  }
+});
 
 test('every mesh level is closed and wound one way: no triangle faces inward', () => {
   for (const [name] of LEVELS) {
@@ -327,7 +383,7 @@ test('material: the eye is gated on the eyeball sphere, not on the per-vertex ma
     assert.ok(fs.includes(`float cEyeA = ${f5(EYE.r + EYE_RIM[0])} + ${f5(EYE_FRONT[0])}`), `${name}: eye gate radius from EYE and its rim`);
     assert.ok(fs.includes('float r = length(e) / (1.0 + vP5.y);'), `${name}: the young animal's iris term`);
     // One marker per patched chunk: a renamed chunk in three would drop its patch without an error.
-    for (const marker of ['float cHash(vec3 p)', 'void RE_Direct_Hair(', 'float cHairMask = min(1.2,', 'roughnessFactor = mix(roughnessFactor, 0.07, cEye);', 'float dhx = dot(dFdx(rawHeight), weight)', 'float threshold = cBayer(', 'float cSpecK =', 'outgoingLight *= uExposure;'])
+    for (const marker of ['float cHash(vec3 p)', 'void RE_Direct_Hair(', 'float cHairMask = min(1.2,', 'roughnessFactor = mix(roughnessFactor, 0.16, cornea);', '1.0 - eyeBlink', 'cEye *= 1.0 - cLid;', 'cornea = cEye * smoothstep(8.0, 12.0, eyePx)', 'exp(-miss / variance) * cornea', 'reflectedSky', 'float dhx = dot(dFdx(rawHeight), weight)', 'float threshold = cBayer(', 'float cSpecK =', 'outgoingLight *= uExposure;'])
       assert.ok(fs.includes(marker), `${name}: fragment patch missing: ${marker}`);
     for (const marker of ['mat4 cBone(int slot, float idx)', 'vHairT = mat3(viewMatrix)', 'vec3 transformed = (cSkin * vec4(cPos, 1.0)).xyz;']) assert.ok(vs.includes(marker), `${name}: vertex patch missing: ${marker}`);
   }

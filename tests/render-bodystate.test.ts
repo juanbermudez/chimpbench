@@ -7,11 +7,13 @@ import {
   RIDER_COAT, arousalOf, bellyOf, bellyUnder, bodyChannels, coatUnder, coatValue, createChannels, flankOf, gutOf, lidOf, scratchOf, yawnOf,
 } from '../src/render/creatures/bodystate';
 import { BODY_STATE, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
-import { PARAM_TEXEL, ROW_TEXELS, PI, POSE_SIZE, createPose, blendPose, copyPose } from '../src/render/creatures/rig';
+import { B, createMorph, PARAM_TEXEL, ROW_TEXELS, PI, POSE_SIZE, createPose, blendPose, copyPose } from '../src/render/creatures/rig';
 import { bodyStateOf, createWorld, tickWorld } from '../src/simulation';
 import { worldHash } from './fixtures/golden';
 import { buildChimpGeometry } from '../src/render/creatures/body';
-import { selectLod, advanceLod, shellBuffer, packShells, writeCover, clearCover, setChimpLight } from '../src/render/creatures';
+import { createLock } from '../src/render/creatures/gait';
+import { Posture } from '../src/render/creatures/intention';
+import { createTransfer, packShadowSlots, proxyRow, writeGroundContacts, selectLod, advanceLod, shellBuffer, packShells, writeCover, clearCover, setChimpLight } from '../src/render/creatures';
 import { installAtmosphere } from '../src/render/env/shared';
 import { createInertia } from '../src/render/creatures/secondary';
 import { Pw, vocalOverlay } from '../src/render/creatures/poses';
@@ -162,6 +164,13 @@ test('daylight trims the camera fill, night retains a floor, and grazing scatter
     assert.ok(u.uFill.value.r >= floor && u.uFill.value.r <= dry);
     if (day === 1) assert.equal(u.uFill.value.r, floor);
   }
+  setChimpLight(u, 1, 1, 0, 0.12);
+  const lowSun = u.uFill.value.r;
+  assert.equal(u.uSkyBounce.value, 0);
+  setChimpLight(u, 1, 1, 0, 0.8);
+  assert.ok(u.uSkyBounce.value > 0 && u.uFill.value.r > lowSun);
+  setChimpLight(u, 0, 1, 0, 0.8);
+  assert.equal(u.uSkyBounce.value, 0);
   installAtmosphere();
   const fog = THREE.ShaderChunk.fog_fragment;
   assert.match(fog, /#ifdef MGOGO_CREATURE[^#]*fogGround \*= 0\.3/);
@@ -199,15 +208,64 @@ test('the shader: the coat, belly, flanks and breath are in the vertex code ever
   for (const marker of ['float cLid = vP5.z > 0.004', 'float cUp = clamp(vCoat, 0.0, 1.0), cSleek = clamp(-vCoat, 0.0, 1.0);']) assert.ok(fs.includes(marker), `fragment patch missing: ${marker}`);
 });
 
-test('grooming reads both palms via the spare P6.w and affects tangents and shell tips locally', () => {
+test('grooming uses the supporting hand and active fingertip to bend the coat and compress shell tips', () => {
   const mats = createChimpMaterials(2);
   for (const mat of [mats.material, mats.shell]) {
     const vs = patched(mat, THREE.ShaderLib.standard).vertexShader;
     assert.match(vs, /int groomer = int\(cP6.w\) - 1/);
     assert.equal(vs.match(/cBone\(groomer,/g)?.length, 2);
-    assert.match(vs, /cT \+= delta \* .*cPress/);
-    assert.match(vs, /aShell \* \(1.0 - 0.85 \* cPress\)/);
+    assert.ok(vs.includes(`cBone(groomer, ${B.fingR2.toFixed(5)})`));
+    assert.ok(vs.includes(`texelFetch(uBones, ivec2(${PARAM_TEXEL + 7}, cSlot), 0)`));
+    assert.ok(vs.includes('cT += sweep *'));
+    assert.ok(vs.includes('vCoat = mix(vCoat, -0.65, tipCompression)'));
+    assert.ok(vs.includes('aShell * (1.0 - 0.65 * tipCompression)'));
   }
+});
+
+test('shadow slots retain offscreen casters in the light slice without uploading unchanged membership', () => {
+  const cam = new THREE.OrthographicCamera(-5, 5, 5, -5, 0.1, 20);
+  const bounds = new THREE.Frustum().setFromProjectionMatrix(cam.projectionMatrix);
+  const slots = new THREE.InstancedBufferAttribute(new Float32Array(4), 1), sphere = new THREE.Sphere();
+  const morph = createMorph(); morph.size = 1;
+  const list = [0, 5.5, 90, 1].map((bx, slot) => ({ bx, by: 0, bz: -8, slot, morph, visible: slot !== 1, px: 1, fade: slot === 3 ? 0.9 : 0 }));
+  const pack = () => packShadowSlots(list, slots, bounds, sphere);
+  assert.equal(pack(), 2);
+  assert.deepEqual([...slots.array.slice(0, 2)], [0, 1]);
+  const version = slots.version;
+  assert.equal(pack(), 2);
+  assert.equal(slots.version, version);
+  list[0].bz = -40;
+  assert.equal(pack(), 1);
+  assert.equal(slots.getX(0), 1);
+  assert.ok(slots.version > version);
+});
+
+test('ground stamps use final planted joints and seat height, respect caller capacity and ignore lifted contacts', () => {
+  const row = proxyRow(); row.id = 7; row.size = 1;
+  row.points.set([3, 0.13, 2]);
+  row.points.set([1, 0.13, 2, 2, 0.13, 2, 3, 0.08, 2, 4, 0.08, 2], 12);
+  const a: Parameters<typeof writeGroundContacts>[0][number] = {
+    id: 7, slot: 0, visible: true, fade: 0, elevated: 0, carry: 0, posture: Posture.quad,
+    out: createPose(), planted: true, locks: [createLock(), createLock(), createLock(), createLock()], transfer: createTransfer(),
+  };
+  for (const lock of a.locks) lock.state = 1;
+  a.out.v[PI.ground] = 1; a.out.v.fill(1, PI.contact, PI.contact + 4);
+  const buf = new Float32Array(19).fill(-1);
+  const read = (max = 10) => writeGroundContacts([a], [row], { groundHeight: () => 0 }, buf, max);
+  assert.equal(read(2), 2);
+  assert.equal(buf[8], -1);
+  assert.equal(read(), 4);
+  assert.deepEqual([...buf.slice(0, 4)], [1, 2, Math.fround(0.078), 1]);
+  assert.equal(buf[16], -1);
+  a.locks[0].state = 0; a.transfer.mask = 2; row.points[19] += 0.3; a.out.v[PI.contact + 3] = 0;
+  assert.equal(read(), 0);
+  a.posture = Posture.seated; a.planted = false;
+  assert.equal(read(), 1);
+  assert.deepEqual([...buf.slice(0, 4)], [3, 2, Math.fround(0.19), 1]);
+  a.carry = 1;
+  assert.equal(read(), 0);
+  a.carry = 0; a.elevated = 2;
+  assert.equal(read(), 0);
 });
 
 test('furred crown tangents stay continuous across the forehead on mid, fine and hero meshes', () => {

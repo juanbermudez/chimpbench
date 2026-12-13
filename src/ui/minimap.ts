@@ -1,6 +1,6 @@
 import type { Ctx } from './app';
 import type { Chimp, Troop, World } from '../types';
-import { actionVerb, esc, troopShort } from './format';
+import { actionVerb, ageText, esc, troopShort } from './format';
 import { FRUIT_CELL_M, MARK_STRIDE } from '../render/env/fruit';
 import { icon } from './icons';
 import { createMapFruit, drawMapFruit, syncMapFruit, type MapFruit } from './map-fruit';
@@ -69,7 +69,7 @@ export function mapHover(w: World, x: number, z: number, metresPerPixel: number,
     if (d < best) { nearest = c; best = d; }
   }
   if (nearest) return { x: nearest.position[0], z: nearest.position[2], label: nearest.name,
-    detail: troopShort(troopOf(w, nearest.troopId)) + ' · ' + actionVerb(nearest.action) };
+    detail: `${troopShort(troopOf(w, nearest.troopId))} · ${ageText(nearest)} · ${actionVerb(nearest.action)}` };
   let party: World['parties'][number] | undefined;
   best = (9 * metresPerPixel) ** 2;
   for (const p of w.parties) {
@@ -106,7 +106,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   // Its entries carry no tooltip: a tip popping up there would cover the map the hover is meant to reveal.
   root.innerHTML = `<div class="map-frame"><canvas class="map" tabindex="0" role="img" aria-label="Community range map. With Food on, filled diamonds show fruiting trees or 250 m cells at field scale. Hollow diamonds show trees the selected chimp remembers. The outlined area is where the camera looks. Click to select the nearest chimp or move the camera there. Scroll, or press + and −, to zoom; 0 shows the whole map; drag to steer the camera. Shift-drag pans the zoomed map."></canvas><canvas class="map-view" aria-hidden="true"></canvas><span class="map-n mono" aria-hidden="true">N</span>
     <div class="map-zoom" role="group" aria-label="Map zoom"><button data-zoom="fit" aria-label="Show the whole map (0)" data-tip="Show the whole map" data-key="0" hidden>${icon('fit')}</button><button data-zoom="in" aria-label="Zoom in (+)" data-tip="Zoom in" data-key="+">${icon('plus')}</button><button data-zoom="out" aria-label="Zoom out (−)" data-tip="Zoom out" data-key="−" aria-disabled="true">${icon('minus')}</button></div>
-    <div class="map-legend" role="group" aria-label="Communities: press one to highlight it"></div><i class="map-ring" aria-hidden="true" hidden></i><div class="map-hover" role="tooltip" hidden></div><div class="map-rec-key" hidden></div><div class="map-rec-card" role="tooltip" hidden></div></div>`;
+    <div class="map-legend" role="group" aria-label="Communities: press one to highlight it"></div><i class="map-ring" aria-hidden="true" hidden></i><div class="map-hover" role="tooltip" hidden><b></b><span></span></div><div class="map-rec-key" hidden></div><div class="map-rec-card" role="tooltip" hidden></div></div>`;
   const frameEl = root.querySelector<HTMLElement>('.map-frame')!;
   const canvas = root.querySelector<HTMLCanvasElement>('canvas.map')!;
   const g = canvas.getContext('2d')!;
@@ -116,7 +116,8 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   // Stage V1: the Records overlay (records-card.ts), set while the layer bar's Records toggle is on; its key and hover card.
   const recKey = root.querySelector<HTMLElement>('.map-rec-key')!, recCard = root.querySelector<HTMLElement>('.map-rec-card')!;
   const ring = root.querySelector<HTMLElement>('.map-ring')!, tip = root.querySelector<HTMLElement>('.map-hover')!;
-  let hoverTroop: number | undefined, hoverU = -1, hoverV = -1;
+  const tipLabel = tip.firstElementChild!, tipDetail = tip.lastElementChild!;
+  let hoverTroop: number | undefined, hoverU = -1, hoverV = -1, keyboardPreview = false;
   let overlay: RecordsOverlay | null = null;
   const zoomBox = root.querySelector<HTMLElement>('.map-zoom')!;
   const zb = (k: string) => zoomBox.querySelector<HTMLElement>(`[data-zoom="${k}"]`)!;
@@ -129,9 +130,16 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   const stats = { builds: 0, lastMs: 0, maxMs: 0, lastZoom: 1, recent: [] as number[] };
   // CSS size and visibility come from a ResizeObserver, so the 4 Hz redraw never reads layout.
   // A display:none ancestor (mobile, collapsed column) reports 0 × 0 and pauses drawing.
-  let cssW = 0, cssH = 0, sized = false;
-  const readBox = () => { const r = canvas.getBoundingClientRect(); cssW = r.width; cssH = r.height; sized = true; };
-  if (typeof ResizeObserver === 'function') new ResizeObserver(entries => { const r = entries[entries.length - 1].contentRect; cssW = r.width; cssH = r.height; sized = true; }).observe(canvas);
+  let cssW = 0, cssH = 0;
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(entries => {
+      const r = entries[entries.length - 1].contentRect;
+      cssW = r.width; cssH = r.height;
+    }).observe(canvas);
+  } else {
+    const r = canvas.getBoundingClientRect();
+    cssW = r.width; cssH = r.height;
+  }
 
   function size() {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
@@ -434,7 +442,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     if (hoverTroop !== id) { hoverTroop = id; drawnVer = -1; }
   }
   function clearHover() {
-    hoverU = -1;
+    keyboardPreview = false; hoverU = -1;
     setHoverTroop(undefined);
     if (!tip.hidden) tip.hidden = ring.hidden = true;
     if (!recCard.hidden) recCard.hidden = true;
@@ -470,8 +478,8 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     const hit = mapHover(w, fromMap(u, view.x, view.zoom, w.size), fromMap(q, view.z, view.zoom, w.size), w.size / (view.zoom * cssW), fruit);
     if (!hit) { setHoverTroop(undefined); if (!tip.hidden) tip.hidden = ring.hidden = true; return; }
     setHoverTroop(hit.troop);
-    const label = hit.label + ' · ' + hit.detail;
-    if (tip.textContent !== label) tip.textContent = label;
+    if (tipLabel.textContent !== hit.label) tipLabel.textContent = hit.label;
+    if (tipDetail.textContent !== hit.detail) tipDetail.textContent = hit.detail;
     tip.toggleAttribute('data-bottom', q < 0.5);
     ring.style.transform = `translate3d(${mx(w, hit.x) * cssW / W}px,${mz(w, hit.z) * cssH / H}px,0) translate(-50%,-50%)`;
     if (tip.hidden) tip.hidden = ring.hidden = false;
@@ -481,6 +489,7 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
   canvas.addEventListener('pointermove', e => {
     if (drag.id >= 0 || e.pointerType === 'touch' || anim.on || !cssW || !cssH || !W) return;
     if (!overlay) {
+      keyboardPreview = false;
       hoverU = e.offsetX / cssW; hoverV = e.offsetY / cssH;
       showHover(ctx.world(), hoverU, hoverV);
       return;
@@ -494,6 +503,19 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     const fx = u * r.width, fy = q * r.height, cw = recCard.offsetWidth, ch = recCard.offsetHeight;
     recCard.style.transform = `translate(${Math.round(Math.min(r.width - cw - 4, Math.max(4, fx + 12)))}px, ${Math.round(fy > ch + 16 ? fy - ch - 10 : fy + 14)}px)`;
   });
+  function showSelection(w: World) {
+    const c = ctx.selected();
+    if (!c?.alive || !W || !H) return clearHover();
+    const u = mx(w, c.position[0]) / W, v = mz(w, c.position[2]) / H;
+    if (u < 0 || u > 1 || v < 0 || v > 1) return clearHover();
+    showHover(w, u, v);
+  }
+  canvas.addEventListener('focus', () => {
+    if (overlay || !canvas.matches(':focus-visible')) return;
+    keyboardPreview = true;
+    showSelection(ctx.world());
+  });
+  canvas.addEventListener('blur', clearHover);
   canvas.addEventListener('pointerleave', clearHover);
   canvas.addEventListener('lostpointercapture', endDrag);
   canvas.addEventListener('pointerup', endDrag);
@@ -528,7 +550,6 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     /** Every animation frame while the map is on screen: glides, settles and redraws after a view change, and redraws
      * the camera footprint only when it or the view moved. */
     frame() {
-      if (!sized) readBox();
       if (cssW < 1 || cssH < 1) return;
       size();
       const w = ctx.world(), now = performance.now();
@@ -544,12 +565,12 @@ export function createMinimap(root: HTMLElement, ctx: Ctx) {
     },
     update() {
       const w = ctx.world();
-      if (!sized) readBox(); // first frame only, before the observer has reported
       if (cssW < 1 || cssH < 1) return;
       size();
       prepare(w);
       syncFood(w, true);
-      if (hoverU >= 0) showHover(w, hoverU, hoverV);
+      if (keyboardPreview) showSelection(w);
+      else if (hoverU >= 0) showHover(w, hoverU, hoverV);
       if (w.size > 1000) updatePartyMap(pm, w, clockS());
       draw(w);
       const hi = ctx.state.highlightTroopId;

@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { actionVerb, ageText } from '../src/ui/format';
 import { mapHover } from '../src/ui/minimap';
 import { MAP_ZOOM_MAX, clampView, fromMap, gridStep, layerOffset, toMap, wheelFactor, zoomAbout, type MapView } from '../src/ui/map-view';
 import { createWorld } from '../src/simulation';
@@ -183,6 +184,7 @@ test('map hover prioritizes live chimp dots, then parties, visible food and comm
   syncMapFruit(food, w, true, c, 1, 300, true);
   const hit = () => mapHover(w, 1, 1, 0.5, food);
   assert.equal(hit()?.label, c.name);
+  assert.ok(hit()!.detail.includes(ageText(c)) && hit()!.detail.includes(actionVerb(c.action)));
   w.chimps[0].alive = false;
   assert.match(hit()!.detail, /2 chimps/);
   w.parties = [];
