@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { GTAOShader } from 'three/addons/shaders/GTAOShader.js';
-import { createSky } from '../src/render/env/sky';
+import { createSky, FITTED_SHADOW_SIZE } from '../src/render/env/sky';
 import { createWeather } from '../src/render/env/weather';
 import { aoFarFade } from '../src/render/env/post';
 import { BLOOM_THRESHOLD, Owner, createEnvState, createSharedUniforms, readEnvironment, type EnvFrame } from '../src/render/env/shared';
@@ -166,6 +166,83 @@ function near(actual: number, expected: number) {
   assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} != ${expected}`);
 }
 
+test('fitted shadows cover the clipped slice and upstream canopy at matched or better texel pitch', () => {
+  const { rig, uniforms } = makeRig();
+  const camera = new THREE.PerspectiveCamera(42, 1.6, 0.4, 9000);
+  const target = new THREE.Vector3(4000, 3, -1800);
+  camera.position.copy(target).add(new THREE.Vector3(0, 0, 10));
+  const key = rig.key, sc = key.shadow.camera, dir = uniforms.uKeyDir.value;
+  const ground = (x: number) => 2 + 0.03 * (x - target.x);
+  const project = (p: THREE.Vector3) => p.clone().applyMatrix4(key.shadow.matrix);
+  const inside = (p: THREE.Vector3) => {
+    const q = project(p);
+    assert.ok(q.toArray().every(v => v >= 0 && v <= 1), `outside shadow at ${p.toArray()} -> ${q.toArray()}`);
+  };
+  const fit = () => {
+    rig.followShadowFitted(camera, target, 50, ground);
+    key.updateMatrixWorld();
+    key.shadow.updateMatrices(key);
+  };
+  rig.setShadowSize(FITTED_SHADOW_SIZE);
+  const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const k2 = t*t * (1 + camera.aspect**2), c = (50 + camera.near) * (1 + k2) / 2;
+  const oldPitch = 2 * Math.sqrt((50 - c)**2 + 50**2 * k2) / 3072;
+  for (const light of [[0, 0.15, 1], [0.6, 0.8, 0], [0, 1, 0]]) {
+    dir.fromArray(light).normalize();
+    fit();
+    const span = Math.max(sc.right - sc.left, sc.top - sc.bottom);
+    assert.equal(key.shadow.mapSize.x, span > oldPitch * 2560 ? 3072 : 2560);
+    assert.ok(span / key.shadow.mapSize.x <= oldPitch);
+    for (const z of [camera.near, 10, 30, 50]) for (const sx of [-1, 0, 1]) {
+      const x = camera.position.x + sx * z * t * camera.aspect;
+      for (const y of [Math.max(ground(x), camera.position.y - t*z), camera.position.y + t*z]) {
+        inside(new THREE.Vector3(x, y, camera.position.z - z));
+      }
+    }
+    inside(target.clone().addScaledVector(dir, 30 / dir.y));
+    assert.ok(key.shadow.normalBias > 0 && key.shadow.bias < 0);
+  }
+  dir.set(0, 0.15, 1).normalize();
+  fit();
+  assert.ok(sc.top - sc.bottom < 32, 'clip intersections remove the unseen below-ground region');
+  const before = project(target), bias = key.shadow.normalBias, depthBias = key.shadow.bias;
+  camera.position.x += 0.04;
+  camera.rotation.y = 1e-5;
+  fit();
+  const after = project(target);
+  for (const d of [after.x - before.x, after.y - before.y]) near(d * 2560, Math.round(d * 2560));
+  rig.setShadowSize(1280);
+  fit();
+  near(key.shadow.normalBias, 2 * bias);
+  near(key.shadow.bias, 2 * depthBias);
+  rig.setShadowSize(FITTED_SHADOW_SIZE);
+  camera.fov = 63; camera.aspect = 2; camera.updateProjectionMatrix();
+  fit();
+  assert.equal(key.shadow.mapSize.x, 3072, 'a wide slice cannot match the old pitch at 2560');
+  rig.followShadow(target, 42);
+  assert.deepEqual([sc.left, sc.top, sc.near, sc.far, key.shadow.mapSize.x], [-42, 42, 1, 420, 2560]);
+  assert.deepEqual([key.shadow.normalBias, key.shadow.bias], [0.06, -0.00025]);
+});
+
+test('receiver fit respects a shifted lens, short far plane and orthographic bounds', () => {
+  const { rig, uniforms } = makeRig();
+  uniforms.uKeyDir.value.set(0, 1, 0);
+  const target = new THREE.Vector3(0, 1, -5);
+  for (const cam of [new THREE.PerspectiveCamera(40, 1.5, 0.4, 12), new THREE.OrthographicCamera(-4, 4, 3, -3, 0.1, 12)]) {
+    cam.position.y = 1;
+    cam.setViewOffset(900, 600, 80, 30, 900, 600);
+    rig.followShadowFitted(cam, target, 50, () => NaN);
+    const { key } = rig;
+    key.updateMatrixWorld();
+    key.shadow.updateMatrices(key);
+    assert.ok(key.shadow.camera.top < 8);
+    for (const x of [-1, 1]) for (const z of [-1, 1]) {
+      const q = new THREE.Vector3(x, 0, z).unproject(cam).applyMatrix4(key.shadow.matrix);
+      assert.ok(q.toArray().every(v => v >= 0 && v <= 1));
+    }
+  }
+});
+
 test('storm shadows fade with frame dt in both projections and unfreeze before a source change or clearing', () => {
   for (const perspective of [true, false]) {
     const shared = { value: -1 };
@@ -217,10 +294,25 @@ test('shadow contrast uses the current hemisphere even under clear skies without
   const contrast = rig.key.intensity / (rig.key.intensity + rig.hemi.intensity * luma(rig.hemi.color));
   assert.ok(contrast > 0.05 && contrast < 0.12);
   near(rig.shadowTarget, THREE.MathUtils.smoothstep(contrast, 0.05, 0.12));
+  frame.dt = 4;
+  env.moonLight = (0.058 / (1 - 0.058)) * fill / 0.95;
+  rig.update(frame, renderer, scene, true);
+  assert.equal(rig.keySource, 'moon');
+  const faint = rig.key.intensity / (rig.key.intensity + rig.hemi.intensity * luma(rig.hemi.color));
+  assert.ok(faint > 0.055 && faint < 0.06);
+  assert.ok(rig.shadowTarget < THREE.MathUtils.smoothstep(faint, 0.05, 0.12));
+  assert.equal(rig.shadowFrozenOK, true);
+  for (const perspective of [true, false]) for (const moonPhase of [0.25, 0.5]) {
+    at(21.5, { cloud: 0, moonPhase }, perspective);
+    near(rig.keyIntensity, (perspective ? 0.95 : 0.7) * env.moonLight);
+    near(rig.hemi.intensity, (0.45 + env.moonLight * 0.35) * (perspective ? 1.6 : 1));
+    near(rig.shadowTarget, 1);
+    assert.equal(rig.shadowFrozenOK, false);
+  }
 });
 
 test('shaft suppression fades in both directions without changing shaders or rain budgets', () => {
-  const { uniforms, frame, at } = makeRig();
+  const { rig, uniforms, frame, at } = makeRig();
   at(8);
   frame.weatherLayer = true;
   const owner = new Owner();
@@ -253,6 +345,31 @@ test('shaft suppression fades in both directions without changing shaders or rai
     assert.equal(rain.material.uniforms.uGround, uniforms.uGround);
     assert.equal(rain.material.uniforms.uKeyDir, uniforms.uKeyDir);
     assert.equal(rain.material.forceSinglePass && splashes.material.forceSinglePass, true);
+    const u = rain.material.uniforms, programs = [rain.material.version, splashes.material.version];
+    weather.setLitRain(true, rig);
+    Object.assign(frame.env, { cloud: 1, daylight: 1, flash: 0 });
+    weather.update(frame);
+    const storm = u.uColor.value.clone();
+    assert.ok(storm.b > storm.g && storm.g > storm.r);
+    frame.env.daylight = 0;
+    weather.update(frame);
+    near(luma(u.uColor.value), 0.25 * luma(storm));
+    frame.env.flash = 1;
+    weather.update(frame);
+    const strike = u.uColor.value.clone().sub(storm.multiplyScalar(0.25));
+    assert.ok(strike.b > strike.r && luma(strike) > 1);
+    near(strike.g, 2 * rig.flash.color.g);
+    frame.env.flash = 0;
+    rig.hemi.color.setRGB(1, 0, 0);
+    weather.update(frame);
+    assert.ok(u.uColor.value.r > storm.r && u.uColor.value.b < storm.b);
+    assert.equal(u.uKeyColor, uniforms.uKeyColor);
+    assert.equal(splashes.material.uniforms.uWet, uniforms.uWet);
+    assert.equal(splashes.material.uniforms.uLitRain.value, 1);
+    assert.match(rain.material.vertexShader, /uKeyColor \* direct/);
+    assert.match(splashes.material.fragmentShader, /cos\( 2\.0 \* angle.*rim/);
+    assert.deepEqual([rain.geometry.instanceCount, splashes.geometry.instanceCount], [16000, 2600]);
+    assert.deepEqual([rain.material.version, splashes.material.version], programs);
   } finally {
     if (original) Object.defineProperty(globalThis, 'document', original);
     else Reflect.deleteProperty(globalThis, 'document');

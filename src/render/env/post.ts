@@ -10,8 +10,8 @@ import type { Quality } from '../../types';
 import { BLOOM_THRESHOLD, HAZE_START_PERSPECTIVE, type EnvFrame, type EnvState } from './shared';
 import { ScalarUniform, type SkyRig } from './sky';
 import { MAX_TARGETS, type KeepCandidate } from './occluders';
-import { SHAFT_REACH } from './weather';
-import { easuConstants } from './output';
+import { SHAFT_REACH, TERRAIN_MIST_GLSL } from './weather';
+import { easuConstants, SMOOTH_RATIO } from './output';
 
 const RECEIVER_GLSL = /* glsl */`
   uniform highp sampler2D tDepth;
@@ -170,61 +170,51 @@ const COPY_FRAGMENT = /* glsl */`
     if (weight > 0.0) gl_FragColor.rgb = src.rgb * (1.0 - uContactGain * clamp(sum/weight, 0.0, 1.0));
   }`;
 
-const SOLAR_GLSL = /* glsl */`
+const SHAFT_FRAGMENT = /* glsl */`
+  ${RECEIVER_GLSL}
+  ${TERRAIN_MIST_GLSL}
   varying vec2 vUv;
-  uniform vec2 uSunUV;
-  uniform float uAspect;
-  float radialDistance(vec2 uv) { return length((uv - uSunUV) * vec2(uAspect, 1.0)); }`;
-
-const MASK_FRAGMENT = /* glsl */`
-  ${SOLAR_GLSL}
-  uniform highp sampler2D tScene, tDepth;
-  void main() {
-    ivec2 size = textureSize(tDepth, 0);
-    float envelope = 1.0 - smoothstep(0.035, 0.35, radialDistance(vUv));
-    if (envelope <= 0.0) { gl_FragColor = vec4(0.0); return; }
-    ivec2 base = 4 * ivec2(gl_FragCoord.xy);
-    float sum = 0.0, count = 0.0;
-    for (int j = 0; j < 16; ++j) {
-      ivec2 p = base + ivec2(j%4, j/4);
-      if (any(greaterThanEqual(p, size))) continue;
-      count += 1.0;
-      if (texelFetch(tDepth, p, 0).r < 1.0) continue;
-      float y = max(0.0, dot(texelFetch(tScene, p, 0).rgb, vec3(0.2126, 0.7152, 0.0722)));
-      sum += (y / (y + 0.50)) * smoothstep(0.025, 0.30, y);
-    }
-    float source = (sum / max(count, 1.0)) * envelope;
-    gl_FragColor = vec4(source, 0.0, 0.0, 1.0);
-  }`;
-
-const RADIAL_FRAGMENT = /* glsl */`
-  ${SOLAR_GLSL}
-  uniform highp sampler2D tSkyMask, tDepth;
-  uniform float uNear, uFar;
+  uniform highp sampler2DShadow tKeyShadow;
+  uniform mat4 uInvProj, uViewToShadow, uViewToWorld;
+  uniform vec3 uLightV;
   uniform int uTaps;
+  float phaseHG(float cosine) {
+    const float g = 0.62;
+    float d = 1.0 + g*g - 2.0*g*cosine;
+    return (1.0 - g*g) * 0.07957747155 * inversesqrt(d) / d; // 1 / (4 pi)
+  }
   void main() {
-    float envelope = 1.0 - smoothstep(0.45, 0.85, radialDistance(vUv));
-    // Store linear centre depth alongside radiance for a four-fetch bilateral reconstruction.
-    float depth = texture2D(tDepth, vUv).r;
-    float z = uNear * uFar / mix(uFar, uNear, depth);
-    if (envelope <= 0.0) { gl_FragColor = vec4(0.0, z, 0.0, 1.0); return; }
-    float j = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    float z = viewZ(texture2D(tDepth, vUv).r);
+    gl_FragColor = vec4(0.0, z, 0.0, 1.0);
+    float start = max(uNear, ${HAZE_START_PERSPECTIVE.toFixed(1)});
+    float endZ = min(z, 50.0);
+    if (endZ <= start) return;
+    // The ray has view Z = -1: marching in linear eye metres also works
+    // at the edges of a wide or shifted lens. Directional shadows are affine.
+    vec4 p = uInvProj * vec4(vUv * 2.0 - 1.0, 0.0, 1.0);
+    vec3 ray = p.xyz / -p.z;
+    vec3 shadowRay = mat3(uViewToShadow) * ray;
+    vec3 worldRay = mat3(uViewToWorld) * ray;
     float inv = 1.0 / float(uTaps);
-    float decay = exp(-2.0 * inv);
-    float sum = 0.0, weights = 0.0, w = 1.0;
-    for (int i = 0; i < 16; ++i) {
+    // Spatial interleaved gradient noise stays fixed on a stationary shot.
+    float jitter = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    float sum = 0.0;
+    for (int i = 0; i < 12; ++i) {
       if (i >= uTaps) break;
-      vec2 uv = mix(vUv, uSunUV, (float(i) + 0.25 + 0.5*j) * inv);
-      if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) break;
-      sum += w * textureLod(tSkyMask, uv, 0.0).r;
-      weights += w;
-      w *= decay;
+      float t = mix(start, endZ, (float(i) + jitter) * inv);
+      vec3 q = uViewToShadow[3].xyz + shadowRay * t;
+      vec3 margin = min(q, 1.0 - q);
+      float edge = min(margin.x, min(margin.y, margin.z));
+      if (edge <= 0.0) continue;
+      float lit = textureLod(tKeyShadow, q, 0.0);
+      float bank = terrainMist(uViewToWorld[3].xyz + worldRay * t);
+      sum += lit * smoothstep(0.0, 0.035, edge) * (1.0 + 0.45 * bank);
     }
-    gl_FragColor = vec4(envelope * sum / max(weights, 1e-5), z, 0.0, 1.0);
+    gl_FragColor.r = sum * inv * phaseHG(dot(normalize(ray), uLightV));
   }`;
 
-type SolarLight = Readonly<Pick<SkyRig, 'sunIntensity' | 'sunColor' | 'wetDay'> & Partial<Pick<SkyRig, 'key'>>>;
-type RayTaps = 24 | 32;
+type SolarLight = Readonly<Pick<SkyRig, 'sunIntensity' | 'sunColor' | 'wetDay'> & Partial<Pick<SkyRig, 'key' | 'keySource' | 'terrain'>>>;
+type RayTaps = 8 | 10 | 12 | 24 | 32;
 type Destination = [THREE.Material, THREE.WebGLRenderTarget | null];
 
 function perspective(camera: THREE.Camera): camera is THREE.PerspectiveCamera {
@@ -279,12 +269,10 @@ class SceneTargetPass extends Pass {
   });
   readonly fallbackShadow = new THREE.DepthTexture(1, 1);
   readonly contact = fieldTarget(THREE.RGBAFormat, THREE.HalfFloatType, THREE.NearestFilter);
-  readonly mask = fieldTarget(THREE.RedFormat, THREE.UnsignedByteType);
   readonly rays: THREE.WebGLRenderTarget;
   readonly copy: THREE.ShaderMaterial;
   readonly trace: THREE.ShaderMaterial;
-  readonly skyMask: THREE.ShaderMaterial;
-  readonly radial: THREE.ShaderMaterial;
+  readonly shafts: THREE.ShaderMaterial;
   readonly effects: Post['effects'];
   high = true;
   invalidate = false;
@@ -300,9 +288,8 @@ class SceneTargetPass extends Pass {
   private readonly invProj = new THREE.Matrix4();
   private readonly ortho = new ScalarUniform(0);
   private readonly lightV = new THREE.Vector3();
-  private readonly sunUV = new THREE.Vector2(0.5, 0.5);
-  private readonly aspect = new ScalarUniform(1);
-  private readonly taps = new ScalarUniform(12);
+  private readonly steps = new ScalarUniform(10);
+  private rayTaps: RayTaps = 24;
   private shadow?: THREE.DirectionalLightShadow;
   private direct = 0;
   private rayWeight = 0;
@@ -329,24 +316,28 @@ class SceneTargetPass extends Pass {
       uBounds: { value: this.bounds }, tContact: { value: black }, uContactGain: new ScalarUniform(0),
     });
     this.quad = new FullScreenQuad(this.copy);
-    const solar = { uSunUV: { value: this.sunUV }, uAspect: this.aspect };
-    this.skyMask = screenShader('MgogoSkyMask', MASK_FRAGMENT, {
-      ...solar, tScene: { value: this.target.texture }, tDepth: grade.tDepth,
-    });
-    this.radial = screenShader('MgogoGodrays', RADIAL_FRAGMENT, {
-      ...solar, ...depth, tSkyMask: { value: this.mask.texture }, uTaps: this.taps,
+    // Share the post-draw PCF binding and transform with the contact trace.
+    this.shafts = screenShader('MgogoDawnShafts', SHAFT_FRAGMENT, {
+      ...depth, uTaps: this.steps, uInvProj: this.trace.uniforms.uInvProj, uLightV: this.trace.uniforms.uLightV,
+      tKeyShadow: this.trace.uniforms.tKeyShadow, uViewToShadow: this.trace.uniforms.uViewToShadow,
+      uViewToWorld: { value: camera.matrixWorld }, uHeight: { value: black },
+      uHeightHalf: new ScalarUniform(0), uOrigin: { value: new THREE.Vector2() },
     });
     const pass = this;
     this.effects = {
-      contact: true, rays: true,
-      // Preserve the original harness presets while halving the actual radial gather.
-      get taps(): RayTaps { return pass.taps.value === 12 ? 24 : 32; },
-      set taps(value) {
-        if (value !== 24 && value !== 32) throw new RangeError('Ray taps must be 24 or 32');
-        pass.taps.value = value / 2;
+      contact: true, rays: false,
+      // Preserve the harness's 24/32 presets as standard/fine march quality.
+      get taps() { return pass.rayTaps; },
+      set taps(value: RayTaps) {
+        if (value !== 8 && value !== 10 && value !== 12 && value !== 24 && value !== 32) throw new RangeError('Invalid shaft step count');
+        pass.rayTaps = value;
+        pass.steps.value = value === 24 ? 10 : value === 32 ? 12 : value;
       },
       get contactActive() { return this.contact && pass.high && pass.direct > 0 && pass.count.value > 0; },
-      get raysActive() { return this.rays && pass.high && output.enabled && pass.rayWeight > 0; },
+      get raysActive() {
+        return this.rays && pass.high && output.enabled && pass.rayWeight > 0
+          && pass.shadow?.map?.depthTexture?.compareFunction === THREE.LessEqualCompare;
+      },
     };
   }
 
@@ -355,10 +346,7 @@ class SceneTargetPass extends Pass {
     this.target.setSize(width, height);
     this.gtao.setSize(Math.round(width / 2), Math.round(height / 2));
     this.contact.setSize(Math.ceil(width / 2), Math.ceil(height / 2));
-    const w = Math.ceil(width / 4), h = Math.ceil(height / 4);
-    this.mask.setSize(w, h);
-    this.rays.setSize(w, h);
-    this.aspect.value = width / height;
+    this.rays.setSize(Math.ceil(width / 4), Math.ceil(height / 4));
     this.resetLight();
   }
 
@@ -372,7 +360,6 @@ class SceneTargetPass extends Pass {
     this.clearSubjects();
     this.direct = this.rayWeight = 0;
     this.grade.uWetDay.value = 0;
-    this.sunUV.set(0.5, 0.5);
     this.shadow = undefined;
   }
 
@@ -400,15 +387,23 @@ class SceneTargetPass extends Pass {
     this.shadow = light.key?.shadow;
     // Contact darkening follows the same eased visibility as the key's shadow map.
     this.direct = sun * (this.shadow?.intensity ?? 1) * (1 - step(env.cloud, 0.70, 0.92)) * (1 - step(env.rain, 0.30, 0.80));
-    if (!frame.weatherLayer || reducedMotion) return;
-    const L = this.lightV;
-    const c = this.clip.set(L.x, L.y, L.z, 0).applyMatrix4(this.proj);
-    if (!(c.w > 1e-6 && Math.abs(c.x + c.y + c.z + c.w) < Infinity)) return;
-    const u = 0.5 + 0.5 * c.x / c.w, v = 0.5 + 0.5 * c.y / c.w;
-    const edge = Math.min(u, v, 1 - u, 1 - v);
-    if (edge <= 0) return;
-    this.sunUV.set(u, v);
-    this.rayWeight = sun * step(edge, 0, 0.08) * (1 - step(env.cloud, 0.55, 0.90)) * (1 - step(env.rain, 0.15, 0.70));
+    // A first-frame map can be created after the depth-resolve decision.
+    // Wait for a valid comparison map before asking for the depth and weather switch.
+    if (!frame.weatherLayer || reducedMotion || light.keySource === 'moon'
+      || this.shadow?.map?.depthTexture?.compareFunction !== THREE.LessEqualCompare) return;
+    // The disc can be above or beside the frame. Fade toward high noon and
+    // back-facing views, where there is little forward scatter to resolve.
+    this.rayWeight = sun * this.shadow.intensity * (1 - step(env.sunDir.y, 0.35, 0.65))
+      * step(-this.lightV.z, -0.45, 0.2) * (1 - step(env.cloud, 0.55, 0.90)) * (1 - step(env.rain, 0.15, 0.70));
+    if (!(this.rayWeight > 0)) return;
+    const u = this.shafts.uniforms, terrain = light.terrain;
+    u.uViewToWorld.value = this.camera.matrixWorld;
+    const height = terrain?.uHeight.value, half = terrain?.uHeightHalf.value ?? 0;
+    const valid = height instanceof THREE.DataTexture && height.image.data && half > 0
+      && height.image.width === 2 * half + 1 && height.image.height === 2 * half + 1;
+    u.uHeight.value = valid ? height : this.black;
+    u.uHeightHalf.value = valid ? half : 0;
+    if (terrain) u.uOrigin.value.copy(terrain.uOrigin.value);
     const color = light.sunColor;
     const y = Math.max(1e-4, 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b);
     this.grade.uRayColor.value.set(color.r / y, color.g / y, color.b / y);
@@ -487,7 +482,7 @@ class SceneTargetPass extends Pass {
     this.copy.uniforms.tContact.value = contact ? this.contact.texture : this.black;
     this.grade.uRayGain.value = rays ? 0.04 * this.rayWeight : 0;
     this.grade.tGodrays.value = rays ? this.rays.texture : this.black;
-    if (contact) {
+    if (contact || rays) {
       // The scene draw may have just created or refreshed the key's PCF map.
       const shadow = this.shadow, depth = shadow?.map?.depthTexture;
       const u = this.trace.uniforms;
@@ -500,12 +495,9 @@ class SceneTargetPass extends Pass {
         u.uShadowBias.value = shadow.bias;
         u.uNormalBias.value = shadow.normalBias;
       }
-      this.draw(renderer, this.contact, this.trace);
     }
-    if (rays) {
-      this.draw(renderer, this.mask, this.skyMask);
-      this.draw(renderer, this.rays, this.radial);
-    }
+    if (contact) this.draw(renderer, this.contact, this.trace);
+    if (rays) this.draw(renderer, this.rays, this.shafts);
     if (this.needsSwap) {
       renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
       this.quad.render(renderer);
@@ -514,8 +506,8 @@ class SceneTargetPass extends Pass {
 
   dispose() {
     this.fallbackShadow.dispose();
-    this.target.dispose(); this.contact.dispose(); this.mask.dispose(); this.rays.dispose();
-    this.copy.dispose(); this.trace.dispose(); this.skyMask.dispose(); this.radial.dispose();
+    this.target.dispose(); this.contact.dispose(); this.rays.dispose();
+    this.copy.dispose(); this.trace.dispose(); this.shafts.dispose();
     this.quad.dispose(); this.aux.dispose();
   }
 }
@@ -578,15 +570,14 @@ const OutputGradeFragment = /* glsl */`
         ivec2 offset = ivec2(i % 2, i / 2);
         vec2 tap = texelFetch(tGodrays, clamp(base + offset, ivec2(0), size - 1), 0).rg;
         vec2 factors = mix(1.0 - f, f, vec2(offset));
-        // Smoothly prefer matching surfaces. A thin silhouette can miss all four depth centres,
-        // so keep a positive weight even at the largest possible relative depth difference.
-        float dz = (tap.g - z) / (0.08 * max(tap.g, z));
-        float dz2 = dz * dz;
-        float w = factors.x * factors.y / (1.0 + dz2 * dz2);
+        // Reject unrelated surfaces outright. Normalizing four tiny positive
+        // weights would put background radiance back onto a thin silhouette.
+        float dz = abs(tap.g - z) / max(0.01, min(tap.g, z));
+        float w = factors.x * factors.y * (1.0 - smoothstep(0.025, 0.10, dz));
         sum += w * tap.r;
         weights += w;
       }
-      return sum / max(weights, 1e-5);
+      return sum / max(weights, 0.05);
     }
     float dofCoc( float d ) {
       float z = uNear * uFar / ( uFar - d * ( uFar - uNear ) );
@@ -898,6 +889,25 @@ const RCAS_FRAGMENT = /* glsl */`
     gl_FragColor = vec4( finish( col, vUv ), 1.0 );
   }`;
 
+// Smooth samples the bilinearly filtered internal image directly at output
+// UVs. Limit detail enhancement near strong edges and preserve local extrema.
+const SMOOTH_FRAGMENT = /* glsl */`
+  uniform sampler2D tInput;
+  uniform vec2 uInputTexel;
+  varying vec2 vUv;
+  ${FINISH_GLSL}
+  void main() {
+    vec2 dx = vec2(uInputTexel.x, 0.0), dy = vec2(0.0, uInputTexel.y);
+    vec3 c = texture2D(tInput, vUv).rgb;
+    vec3 a = texture2D(tInput, vUv - dx).rgb, b = texture2D(tInput, vUv + dx).rgb;
+    vec3 d = texture2D(tInput, vUv - dy).rgb, e = texture2D(tInput, vUv + dy).rgb;
+    vec3 lo = min(c, min(min(a,b), min(d,e))), hi = max(c, max(max(a,b), max(d,e)));
+    float contrast = dot(hi - lo, vec3(0.25, 0.5, 0.25));
+    vec3 detail = c - 0.25 * (a + b + d + e);
+    vec3 sharp = clamp(c + detail * (0.55 / (1.0 + 4.0 * contrast)), lo, hi);
+    gl_FragColor = vec4(finish(sharp, vUv), 1.0);
+  }`;
+
 /** Luma (× 2, 0..2) range of the four nearest input pixels below which EASU is a plain bilinear blend (≈ 1.5% grey). */
 const FLAT_LUMA = 0.03;
 
@@ -908,12 +918,18 @@ class FsrPass extends Pass {
   get fast() { return this.easu.uniforms.uFlat.value > 0; }
   set fast(on: boolean) { this.easu.uniforms.uFlat.value = on ? FLAT_LUMA : 0; }
   private rcas: THREE.ShaderMaterial;
+  private readonly bilinear: THREE.ShaderMaterial;
+  smooth = false;
   private quad = new FullScreenQuad(this.easu);
   readonly target = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
   private inW = 0;
   private inH = 0;
-  constructor(finishUniforms: { uVignette: THREE.IUniform<number>; uGrain: THREE.IUniform<number>; uTime: THREE.IUniform<number> }) {
+  constructor(finishUniforms: GradeUniforms) {
     super();
+    const { uVignette, uGrain, uTime, uTexel } = finishUniforms;
+    this.bilinear = screenShader('MgogoSmooth', SMOOTH_FRAGMENT, {
+      tInput: { value: null }, uInputTexel: uTexel, uVignette, uGrain, uTime,
+    });
     this.rcas = new THREE.ShaderMaterial({ name: 'MgogoFsrRcas', uniforms: { tInput: { value: null }, uSharp: { value: Math.pow(2, -0.25) }, uOutSize: { value: new THREE.Vector2(1, 1) }, uVignette: finishUniforms.uVignette, uGrain: finishUniforms.uGrain, uTime: finishUniforms.uTime }, vertexShader: FSR_VERTEX, fragmentShader: RCAS_FRAGMENT, depthTest: false, depthWrite: false });
   }
   setSize(w: number, h: number) {
@@ -934,6 +950,13 @@ class FsrPass extends Pass {
   /** RCAS strength in stops (0 = strongest). */
   set sharpness(stops: number) { this.rcas.uniforms.uSharp.value = Math.pow(2, -stops); }
   render(renderer: THREE.WebGLRenderer, writeBuffer: THREE.WebGLRenderTarget, readBuffer: THREE.WebGLRenderTarget) {
+    if (this.smooth) {
+      this.bilinear.uniforms.tInput.value = readBuffer.texture;
+      this.quad.material = this.bilinear;
+      renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+      this.quad.render(renderer);
+      return;
+    }
     this.easu.uniforms.tInput.value = readBuffer.texture;
     this.quad.material = this.easu;
     renderer.setRenderTarget(this.target);
@@ -943,8 +966,8 @@ class FsrPass extends Pass {
     renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
     this.quad.render(renderer);
   }
-  register(draws: Destination[]) { draws.push([this.easu, this.target], [this.rcas, null]); }
-  dispose() { this.easu.dispose(); this.rcas.dispose(); this.quad.dispose(); this.target.dispose(); }
+  register(draws: Destination[]) { draws.push([this.easu, this.target], [this.rcas, null], [this.bilinear, null]); }
+  dispose() { this.easu.dispose(); this.rcas.dispose(); this.bilinear.dispose(); this.quad.dispose(); this.target.dispose(); }
 }
 
 /** Keep UnrealBloom's extract, blur and mip composite. Its final additive draw is part of the grade. */
@@ -1001,6 +1024,10 @@ export interface Post {
   telemetry(): { meterLuma: number; wetToe: number; activeBloomPasses: number };
   setCamera(camera: THREE.Camera): void;
   setQuality(quality: Quality): void;
+  /** Independent of Quality. Pass smoothActive to shouldRender and use SMOOTH_RATIO for outputSizes. */
+  setSmoothMode(on: boolean): void;
+  readonly smoothActive: boolean;
+  readonly activeSampleCount: number;
   setSize(width: number, height: number, pixelRatio: number): void;
   grade(env: EnvState, elapsed: number, close: boolean, dip?: number): void;
   /** Depth of field for the cinematic view: focus distance (m) and aperture scale (0 turns it off). */
@@ -1093,6 +1120,8 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   composer.addPass(output);
   composer.addPass(fxaa);
   composer.addPass(fsr);
+  let quality: Quality = 'high', upscale = false;
+  let cssW = 1, cssH = 1, requestedRatio = 1;
   let aoWeight = 1;
   let wetDay = 0;
   const stats = { meterLuma: 0, wetToe: 0, activeBloomPasses: 0 };
@@ -1121,7 +1150,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   setCamera(camera);
   fxaa.enabled = false;
   const destinations: Destination[] = [
-    [scenePass.trace, scenePass.contact], [scenePass.skyMask, scenePass.mask], [scenePass.radial, scenePass.rays],
+    [scenePass.trace, scenePass.contact], [scenePass.shafts, scenePass.rays],
     [scenePass.copy, composer.writeBuffer],
     [gtaoBase, gtao.gtaoRenderTarget], [gtaoFlip, gtao.gtaoRenderTarget],
     [gtao.pdMaterial, gtao.pdRenderTarget],
@@ -1129,7 +1158,7 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
   ];
   for (let i = 0; i < bloom.nMips; i++) destinations.push([bloom.separableBlurMaterials[i], bloom.renderTargetsHorizontal[i]]);
   destinations.push([bloom.compositeMaterial, bloom.renderTargetsHorizontal[0]]);
-  const targets = [scenePass.target, composer.writeBuffer, composer.readBuffer, scenePass.contact, scenePass.mask, scenePass.rays,
+  const targets = [scenePass.target, composer.writeBuffer, composer.readBuffer, scenePass.contact, scenePass.rays,
     gtao.gtaoRenderTarget, gtao.pdRenderTarget, bloom.renderTargetBright, ...bloom.renderTargetsHorizontal, ...bloom.renderTargetsVertical, fsr.target];
   adapt.register(destinations, targets);
   destinations.push([output.material, composer.writeBuffer], [fxaa.material, composer.writeBuffer], [output.material, null], [fxaa.material, null]);
@@ -1199,6 +1228,36 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
     }
   }
 
+  function applyQuality() {
+    scenePass.high = quality === 'high';
+    gtao.enabled = !fsr.smooth && scenePass.high && aoWeight > 0.01;
+    bloom.enabled = !fsr.smooth && quality !== 'low';
+    fxaa.enabled = !fsr.smooth && quality === 'low';
+    // Preserve alpha-to-coverage on High and Medium, including Smooth.
+    const samples = quality === 'low' ? 0 : 4;
+    if (scenePass.target.samples !== samples) {
+      scenePass.target.dispose();
+      scenePass.target.samples = samples;
+      if (warmed) renderer.initRenderTarget(scenePass.target);
+    }
+  }
+
+  function applySize() {
+    const ratio = fsr.smooth ? Math.min(SMOOTH_RATIO, renderer.getPixelRatio()) : requestedRatio;
+    const width = Math.max(1, Math.floor(cssW * ratio)), height = Math.max(1, Math.floor(cssH * ratio));
+    if (width !== scenePass.target.width || height !== scenePass.target.height) {
+      composer.setSize(width, height);
+      if (warmed) initTargets();
+    }
+    bloom.resolution.set(Math.max(1, Math.round(width / 4)), Math.max(1, Math.round(height / 4)));
+    gu.uTexel.value.set(1 / width, 1 / height);
+  }
+
+  function applyUpscale() {
+    fsr.enabled = fsr.smooth || upscale;
+    gu.uFinal.value = fsr.enabled ? 0 : 1;
+  }
+
   return {
     debug: { scenePass, gtao, bloom, output, gradePass: output, fxaa, exposure: adapt, fsr },
     get sceneTarget() { return scenePass.target; },
@@ -1215,8 +1274,8 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
       gu.uAdaptOn.value = adapt.enabled ? 1 : 0;
       // In settled strategy view both consumers can sample the raw resolve. Never substitute it
       // for a composer buffer: later FXAA and FSR swaps must not write into the scene or its depth.
-      const bypass = orthographic(scenePass.camera) && aoWeight <= 0.01 && !gtao.enabled
-        && !scenePass.effects.contactActive && gu.uDofK.value <= 0 && output.enabled;
+      const bypass = (fsr.smooth || (orthographic(scenePass.camera) && aoWeight <= 0.01 && gu.uDofK.value <= 0))
+        && !gtao.enabled && !scenePass.effects.contactActive && output.enabled;
       scenePass.needsSwap = !bypass;
       bloom.resolved = output.resolved = bypass ? scenePass.target : null;
       gu.tBloom.value = bloom.enabled ? bloom.renderTargetsHorizontal[0].texture : black;
@@ -1245,40 +1304,36 @@ export function createPost(renderer: THREE.WebGLRenderer, scene: THREE.Scene, ca
     },
     setCamera,
     setUpscale(enabled, outW, outH) {
-      fsr.enabled = enabled;
+      upscale = enabled;
       renderer.getDrawingBufferSize(backing);
       const w = Math.max(1, backing.x || outW), h = Math.max(1, backing.y || outH);
       if (fsr.target.width !== w || fsr.target.height !== h) {
         fsr.setOutput(w, h);
         if (warmed) renderer.initRenderTarget(fsr.target);
       }
-      gu.uFinal.value = enabled ? 0 : 1;
+      applyUpscale();
     },
     setAoWeight(weight) {
       aoWeight = weight;
       gtao.blendIntensity = 0.75 * weight;
-      gtao.enabled = scenePass.high && weight > 0.01;
+      gtao.enabled = !fsr.smooth && scenePass.high && weight > 0.01;
     },
-    setQuality(quality) {
-      scenePass.high = quality === 'high';
-      gtao.enabled = scenePass.high && aoWeight > 0.01;
-      bloom.enabled = quality !== 'low';
-      fxaa.enabled = quality === 'low';
-      const samples = quality === 'low' ? 0 : 4;
-      if (scenePass.target.samples !== samples) {
-        scenePass.target.dispose();
-        scenePass.target.samples = samples;
-        if (warmed) renderer.initRenderTarget(scenePass.target);
-      }
+    setQuality(next) {
+      quality = next;
+      applyQuality();
     },
+    setSmoothMode(on) {
+      if (fsr.smooth === on) return;
+      fsr.smooth = on;
+      applyQuality();
+      applySize();
+      applyUpscale();
+    },
+    get smoothActive() { return fsr.smooth; },
+    get activeSampleCount() { return scenePass.target.samples; },
     setSize(w, h, pixelRatio) {
-      const width = Math.max(1, Math.floor(w * pixelRatio)), height = Math.max(1, Math.floor(h * pixelRatio));
-      if (width !== scenePass.target.width || height !== scenePass.target.height) {
-        composer.setSize(width, height);
-        if (warmed) initTargets();
-      }
-      bloom.resolution.set(Math.max(1, Math.round(width / 4)), Math.max(1, Math.round(height / 4)));
-      gu.uTexel.value.set(1 / width, 1 / height);
+      cssW = w; cssH = h; requestedRatio = pixelRatio;
+      applySize();
     },
     grade(env, elapsed, close, dip = 0) {
       const altDeg = THREE.MathUtils.radToDeg(env.sunAltitude);
