@@ -282,7 +282,7 @@ export interface CreatureLayer {
 }
 
 const CAPACITY = 160;
-const LOD_FADE = 0.25;           // seconds two LOD meshes overlap after a switch (G5 D7)
+export const LOD_FADE = 0.25;           // seconds two LOD meshes overlap after a switch (G5 D7)
 export function selectLod(px: number, previous: number, ready: number) {
   const fine = previous === 0 || previous === 3;
   if ((ready & 1) && (px > 160 || (fine && px >= 135))) {
@@ -312,6 +312,23 @@ export function advanceLod(a: LodState, next: number, dt: number, fade: boolean)
   }
   a.lodT = fade ? Math.min(LOD_FADE, a.lodT + dt) : LOD_FADE;
   return a.lodT < LOD_FADE ? Math.max(0.001, 1 - a.lodT / LOD_FADE) : 0;
+}
+
+/** Stage W6 (W6.3): the hero surface (procedural or sculpted asset) changes only when no visible animal is part way
+ * into or out of the hero level, because a level change draws whatever slot 3 holds: swapping it mid-change would
+ * replace the old surface at full weight. */
+export function heroLodBusy(anims: ArrayLike<Pick<Anim, 'visible' | 'lod' | 'lodFrom' | 'lodT'>>): boolean {
+  for (let i = 0; i < anims.length; i++) {
+    const a = anims[i];
+    if (a.visible && a.lodT < LOD_FADE && (a.lod === 3 || a.lodFrom === 3)) return true;
+  }
+  return false;
+}
+
+/** Stage W6 (W6.3): while the hero surface dissolves (at most LOD_FADE), no animal starts into or out of the hero
+ * level; it keeps its level until the dissolve ends (hysteresis as before after that). */
+export function holdHeroLod(current: number, next: number, heroFading: boolean): number {
+  return heroFading && next !== current && (next === 3 || current === 3) ? current : next;
 }
 
 /** Signed Bayer threshold for the opaque skin. On close shots the meshes
@@ -659,6 +676,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       heroNext = next; next.mesh.count = 0; group.add(next.mesh);
       return;
     }
+    // W6.3: wait (still uploaded, still empty) while an animal is part way into or out of the hero level.
+    if (!now && heroLodBusy(animList)) return;
     heroNext = null;
     if (heroOut) { group.remove(heroOut.mesh); heroOut.mesh.count = 0; heroOut.mesh.geometry.dispose(); }
     heroOut = lods[3] ? { mesh: lods[3], slots: slotAttrs[3], fades: fadeAttrs[3] } : null;
@@ -3583,7 +3602,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       if (!a.visible) { a.hadTips = a.drainTips = false; continue; }
-      const lod = selectLod(a.px, a.lod, ready);
+      const lod = holdHeroLod(a.lod, selectLod(a.px, a.lod, ready), heroK > 0);
       if (a.lod !== lod) { debug.lodSwitches++; if (debug.lodFade) debug.lodBlends++; }
       const k = advanceLod(a, lod, dt, debug.lodFade);
       slotAttrs[lod].array[counts[lod]] = a.slot;

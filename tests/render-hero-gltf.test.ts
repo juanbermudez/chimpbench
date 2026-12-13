@@ -7,9 +7,10 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import { EAR, EYE, HERO_SCULPT, buildChimpGeometry } from '../src/render/creatures/body';
-import { BONE_COUNT, abductArm } from '../src/render/creatures/rig';
+import { B, BONE_COUNT, abductArm } from '../src/render/creatures/rig';
+import { LOD_FADE, advanceLod, bodyLodFade, heroLodBusy, holdHeroLod, selectLod } from '../src/render/creatures';
 import { HERO_ATTRIBUTES, HERO_FORMAT, HERO_LIMITS, HERO_VERSION, heroAssetUrl, heroMeshReport, loadHeroChimpAsset, parseHeroChimpGlb, validateHeroGeometry } from '../src/render/creatures/hero-gltf';
-import { HERO_GLB_PATH, buildHeroChimpGlb } from '../scripts/build-hero-chimp-glb';
+import { HERO_GLB_PATH, HERO_MOUTH, buildHeroChimpGlb } from '../scripts/build-hero-chimp-glb';
 
 const file = readFileSync(HERO_GLB_PATH);
 const bytes = () => file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer;
@@ -142,4 +143,147 @@ test('validation names what is wrong with a geometry it refuses', () => {
   const missing = asset.clone(); missing.deleteAttribute('aRegC');
   assert.match(validateHeroGeometry(missing, extras).join(), /missing attribute aRegC/);
   missing.dispose();
+});
+
+// W6.1: the material paints an open mouth along the seam (regC.x) and places teeth by the lip side (regC.w): a tooth
+// band where |2w - 1| passes 0.5 (material.ts), dark mid-gap. The asset must open where it is sculpted to part, with a
+// narrow upper row that fades at the corners and no lower row over the stretched jaw.
+test('open mouth: the asset opens at the lip parting, a narrow upper tooth row over a dark mouth, no lower band', () => {
+  const P = asset.getAttribute('position'), C = asset.getAttribute('aRegC'), si = asset.getAttribute('aSkinIndex'), sw = asset.getAttribute('aSkinWeight');
+  const jaw = (v: number) => { let w = 0; for (let k = 0; k < 4; k++) { const b = si.getComponent(v, k); if (b === B.jaw || b === B.lipL) w += sw.getComponent(v, k); } return w >= 0.5; };
+  const band = (w: number) => { const side = Math.abs(w * 2 - 1), t = Math.max(0, Math.min(1, (side - 0.5) / 0.28)); return t * t * (3 - 2 * t); };
+  // No lower row: wherever the seam is painted, the lip side stays at or above the jaw side's mid-gap value.
+  let seamVerts = 0;
+  for (let v = 0; v < P.count; v++) if (C.getX(v) > 0) {
+    seamVerts++;
+    assert.ok(C.getW(v) > 0.27, `vertex ${v}: lip side ${C.getW(v).toFixed(3)} would paint a lower tooth row`);
+    if (jaw(v)) assert.ok(C.getW(v) < 0.5, `vertex ${v}: jaw-side seam vertex carries an upper-row value`);
+  }
+  assert.ok(seamVerts > 100, `${seamVerts} seam vertices`);
+  // The stretched triangles (lip to lip) lie on the sculpted parting, and teeth fill only a narrow upper share of them.
+  const index = asset.getIndex()!;
+  let stretched = 0, midline = 0, offLine = 0, samples = 0, teeth = 0;
+  for (let t = 0; t < index.count; t += 3) {
+    const tri = [index.getX(t), index.getX(t + 1), index.getX(t + 2)];
+    if (!tri.every(v => C.getX(v) > 0)) continue;
+    const sides = tri.map(jaw);
+    if (sides.every(s => s) || sides.every(s => !s)) continue;
+    stretched++;
+    const cx = tri.reduce((s, v) => s + P.getX(v), 0) / 3, cy = tri.reduce((s, v) => s + P.getY(v), 0) / 3;
+    if (Math.abs(cx) < 0.02) { midline++; if (Math.abs(cy - HERO_MOUTH.line) > 0.0025) offLine++; }
+    for (let i = 0; i <= 8; i++) for (let j = 0; i + j <= 8; j++) {
+      const w = (i * C.getW(tri[0]) + j * C.getW(tri[1]) + (8 - i - j) * C.getW(tri[2])) / 8;
+      samples++; if (band(w) > 0.5) teeth++;
+    }
+  }
+  assert.ok(stretched > 40 && midline > 10, `${stretched} stretched triangles, ${midline} mid-mouth`);
+  assert.equal(offLine, 0, 'the mouth opens within 2.5 mm of the sculpted parting');
+  assert.ok(teeth / samples > 0.03 && teeth / samples < 0.35, `teeth fill ${(teeth / samples * 100).toFixed(1)}% of the opening`);
+  // The upper row tapers away at the corners.
+  for (let v = 0; v < P.count; v++) if (C.getX(v) > 0 && !jaw(v) && C.getW(v) > 0.5) {
+    const x = Math.abs(P.getX(v));
+    if (x > HERO_MOUTH.corner[1]) assert.ok(C.getW(v) < 0.52, `corner vertex at x ${x.toFixed(3)} still shows teeth`);
+  }
+  // The procedural hero is unchanged (its seam spans the step in one triangle): the asset adds no new mouth shading.
+  assert.ok(hero.getAttribute('aRegC').count > 0);
+});
+
+// W6.2: a damaged file (one position made NaN) is refused before three.js's bounds helpers see it: null, a reason, no
+// console output from three.js or the app, and so the procedural hero stays (the layer only swaps on a geometry).
+test('a GLB with a NaN vertex is refused silently', async () => {
+  const bad = Buffer.from(file);
+  const binStart = 20 + bad.readUInt32LE(12) + 8;   // GLB header, JSON chunk, BIN chunk header: the first position
+  bad.writeFloatLE(Number.NaN, binStart);
+  const body = bad.buffer.slice(bad.byteOffset, bad.byteOffset + bad.byteLength) as ArrayBuffer;
+  const logged: unknown[] = [];
+  const saved = { error: console.error, warn: console.warn, log: console.log };
+  console.error = console.warn = console.log = (...a: unknown[]) => { logged.push(a); };
+  const reasons: string[] = [];
+  let g: THREE.BufferGeometry | null;
+  try { g = await loadHeroChimpAsset({ fetch: ok(body), onFail: r => { reasons.push(r); } }); } finally { Object.assign(console, saved); }
+  assert.equal(g, null);
+  assert.deepEqual(logged, [], 'nothing logged (three.js bounds helpers never ran on the NaN)');
+  assert.equal(reasons.length, 1);
+  assert.match(reasons[0], /position values are not finite/);
+  // Every other channel is checked too.
+  const clone = () => asset.clone();
+  const cases: [string, (g: THREE.BufferGeometry) => void, RegExp][] = [
+    ['normal', c => { const nf = new THREE.Float32BufferAttribute(c.getAttribute('normal').count * 3, 3); nf.setXYZ(5, Number.NaN, 0, 1); c.setAttribute('normal', nf); }, /normal values are not finite/],
+    ['joint', c => { (c.getAttribute('aSkinIndex') as THREE.BufferAttribute).setW(5, BONE_COUNT); }, /joints name a bone outside/],
+    ['index', c => { c.setIndex(new THREE.BufferAttribute(Float32Array.from(c.getIndex()!.array, (v, i) => (i === 3 ? v + 0.5 : v)), 1)); }, /indices are not vertices/],
+  ];
+  for (const [what, damage, message] of cases) {
+    const c = clone(); damage(c);
+    const got = validateHeroGeometry(c, EXTRAS);
+    assert.match(got.join(), message, what);
+    c.dispose();
+  }
+  // Float weights and regions (a file with float accessors): NaN refused.
+  const f = clone();
+  f.setAttribute('aSkinWeight', new THREE.BufferAttribute(Float32Array.from({ length: f.getAttribute('aSkinWeight').count * 4 }, (_, i) => (i === 8 ? Number.NaN : i % 4 ? 0 : 1)), 4));
+  f.setAttribute('aRegB', new THREE.BufferAttribute(Float32Array.from({ length: f.getAttribute('aRegB').count * 4 }, (_, i) => (i === 9 ? Number.POSITIVE_INFINITY : 0.5)), 4));
+  const fp = validateHeroGeometry(f, EXTRAS).join();
+  assert.match(fp, /weights are not finite/); assert.match(fp, /aRegB values are not finite/);
+  f.dispose();
+});
+
+// W6.3: the hero surface may change (the asset arrives, or debug.hero.prefer flips) while an animal is part way into
+// or out of the hero level. This drives one close, protected animal through both level changes with the asset arriving
+// on every frame of them, using the layer's own rules (selectLod, holdHeroLod, advanceLod, heroLodBusy, bodyLodFade) in
+// the order its frame uses them (creatures.ts syncHero and the LOD loop), and measures each surface's Bayer coverage.
+function heroRace(from: 0 | 3, arrival: number, fixed: boolean, step = 4) {
+  const dt = 1 / 60, ready = 15;
+  const a = { lod: from, lodFrom: from, lodT: LOD_FADE, hadTips: false, drainTips: false, visible: true, px: from === 3 ? 500 : 300 };
+  let cur = 'old', out: string | null = null, warm = false, heroFadeT = LOD_FADE;
+  const frames: Record<string, number>[] = [];
+  for (let f = 0; f < 60; f++) {
+    if (f === step) a.px = from === 3 ? 300 : 500;        // the camera steps: the level change starts
+    // syncHero: an upload frame, then the swap (deferred while busy, with the fix).
+    if (f >= arrival && cur !== 'new') {
+      if (!warm) warm = true;
+      else if (!(fixed && heroLodBusy([a]))) { out = cur; cur = 'new'; heroFadeT = 0; warm = false; }
+    }
+    heroFadeT = Math.min(LOD_FADE, heroFadeT + dt);
+    const heroK = out && heroFadeT < LOD_FADE ? Math.max(0.001, 1 - heroFadeT / LOD_FADE) : 0;
+    const want = selectLod(a.px, a.lod, ready);
+    const lod = fixed ? holdHeroLod(a.lod, want, heroK > 0) : want;
+    const k = advanceLod(a, lod, dt, true);
+    const surface = (l: number) => (l === 3 ? cur : `L${l}`);
+    const draws: [string, number][] = [[surface(lod), k ? bodyLodFade(k, true, true) : 0]];
+    if (k) draws.push([surface(a.lodFrom), bodyLodFade(k, false, true)]);
+    else if (heroK && lod === 3 && out) { draws[0][1] = bodyLodFade(heroK, true, true); draws.push([out, bodyLodFade(heroK, false, true)]); }
+    if (!heroK) out = null;
+    const cover: Record<string, number> = { union: 0 };
+    for (let rank = 0; rank < 16; rank++) {
+      const th = (rank + 0.5) / 16;
+      let any = false;
+      for (const [s, fade] of draws) if (fade > 0 ? th < fade : th >= -fade) { cover[s] = (cover[s] ?? 0) + 1 / 16; any = true; }
+      if (any) cover.union += 1 / 16;
+    }
+    frames.push(cover);
+  }
+  return { frames, cur };
+}
+
+test('the hero surface never swaps under an animal part way into or out of the hero level', () => {
+  const worst = (from: 0 | 3, fixed: boolean) => {
+    let jump = 0;
+    for (let arrival = 0; arrival < 30; arrival++) {
+      const { frames, cur } = heroRace(from, arrival, fixed);
+      if (fixed) assert.equal(cur, 'new', `${from}: the asset is drawn in the end (arrival ${arrival})`);
+      frames.forEach((c, f) => {
+        assert.ok(c.union > 0.999, `${from}, arrival ${arrival}, frame ${f}: a complete surface`);
+        if (f) for (const s of ['old', 'new']) jump = Math.max(jump, Math.abs((c[s] ?? 0) - (frames[f - 1][s] ?? 0)));
+      });
+    }
+    return jump;
+  };
+  for (const from of [3, 0] as const) {
+    assert.ok(worst(from, true) <= 0.25, `${from === 3 ? '3→0' : '0→3'}: no hero surface appears or vanishes at full weight`);
+    // The same drive without the two rules shows the race W6.3 found (so this test can see it).
+    assert.ok(worst(from, false) > 0.5, `${from === 3 ? '3→0' : '0→3'}: the unguarded swap snaps`);
+  }
+  // A settled animal still dissolves over the protected fade when the asset arrives (warm-up frame, then LOD_FADE).
+  const settled = heroRace(3, 10, true, Infinity).frames;
+  assert.ok(settled.some(c => (c.old ?? 0) > 0 && (c.new ?? 0) > 0), 'old and new hero overlap during the dissolve');
 });

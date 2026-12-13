@@ -60,21 +60,44 @@ export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras
   const pos = g.getAttribute('position'), n = pos.count;
   if (n < HERO_LIMITS.minVertices || n > HERO_LIMITS.maxVertices) problems.push(`${n} vertices, outside ${HERO_LIMITS.minVertices}..${HERO_LIMITS.maxVertices}`);
   for (const { name } of Object.values(HERO_ATTRIBUTES)) if (g.getAttribute(name).count !== n) problems.push(`${name} has ${g.getAttribute(name).count} items for ${n} vertices`);
+  if (problems.length) return problems;
+  // Every value is checked before anything else reads it: a NaN or an infinity would reach three.js's bounds helpers
+  // (which log) and the skinning shader (W6.2), and a joint past the skeleton reads past the bone texture.
   const index = g.getIndex();
   if (!index || index.count % 3 || index.count < n) problems.push('missing or short index');
-  else { let top = 0; for (let i = 0; i < index.count; i++) top = Math.max(top, index.getX(i)); if (top >= n) problems.push(`index ${top} past ${n} vertices`); }
+  else {
+    let bad = 0;
+    for (let i = 0; i < index.count; i++) { const k = index.getX(i); if (!Number.isInteger(k) || k < 0 || k >= n) bad++; }
+    if (bad) problems.push(`${bad} indices are not vertices 0..${n - 1}`);
+  }
+  for (const name of ['position', 'normal', 'aRegA', 'aRegB', 'aRegC']) {
+    const a = g.getAttribute(name), unit = name.startsWith('aReg');
+    let bad = 0;
+    for (let v = 0; v < n; v++) for (let k = 0; k < a.itemSize; k++) {
+      const x = a.getComponent(v, k);
+      if (!Number.isFinite(x) || (unit && (x < 0 || x > 1))) bad++;
+    }
+    if (bad) problems.push(`${bad} ${name} values are not finite${unit ? ' in 0..1' : ''}`);
+  }
   const si = g.getAttribute('aSkinIndex'), sw = g.getAttribute('aSkinWeight');
-  let badBone = 0, badSum = 0;
+  let badBone = 0, badWeight = 0, badSum = 0;
   for (let v = 0; v < n; v++) {
     let s = 0;
-    for (let k = 0; k < 4; k++) { const b = si.getComponent(v, k), w = sw.getComponent(v, k); s += w; if (w > 0 && !(b >= 0 && b < BONE_COUNT)) badBone++; }
+    for (let k = 0; k < 4; k++) {
+      const b = si.getComponent(v, k), w = sw.getComponent(v, k);
+      if (!Number.isInteger(b) || b < 0 || b >= BONE_COUNT) badBone++;
+      if (!Number.isFinite(w) || w < 0 || w > 1) badWeight++; else s += w;
+    }
     if (Math.abs(s - 1) > 0.005) badSum++;
   }
-  if (badBone) problems.push(`${badBone} weights name a bone outside the skeleton`);
+  if (badBone) problems.push(`${badBone} joints name a bone outside the skeleton (0..${BONE_COUNT - 1})`);
+  if (badWeight) problems.push(`${badWeight} weights are not finite in 0..1`);
   if (badSum) problems.push(`${badSum} vertices with weights not summing to 1`);
-  g.computeBoundingBox();
-  const box = g.boundingBox!;
-  for (let k = 0; k < 3; k++) if (box.min.getComponent(k) < BOUNDS.min[k] || box.max.getComponent(k) > BOUNDS.max[k]) { problems.push('bounds outside the bind-pose body box'); break; }
+  if (problems.length) return problems;
+  // Bounds by hand (the values are finite now), so a refused file never reaches computeBoundingBox.
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let v = 0; v < n; v++) for (let k = 0; k < 3; k++) { const x = pos.getComponent(v, k); if (x < lo[k]) lo[k] = x; if (x > hi[k]) hi[k] = x; }
+  for (let k = 0; k < 3; k++) if (lo[k] < BOUNDS.min[k] || hi[k] > BOUNDS.max[k]) { problems.push('bounds outside the bind-pose body box'); break; }
   // Landmarks: the eyeball and the ear plate are where the material paints them.
   let eye = 0, ear = 0;
   for (let v = 0; v < n; v++) {

@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { EAR, EYE, HERO_SPACING, chimpField, polygonize, projectVertex, shadeChimpMesh, type ChimpField } from '../src/render/creatures/body.ts';
-import { BONE_COUNT, abductArm } from '../src/render/creatures/rig.ts';
+import { B, BONE_COUNT, abductArm } from '../src/render/creatures/rig.ts';
 import { HERO_FORMAT, HERO_LIMITS, HERO_VERSION, heroMeshReport, parseHeroChimpGlb } from '../src/render/creatures/hero-gltf.ts';
 
 type V3 = [number, number, number];
@@ -144,9 +144,60 @@ function relax(field: ChimpField, pos: Float32Array, nrm: Float32Array, index: n
 }
 
 const unorm8 = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255)));
+const smooth = (a: number, b: number, x: number) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+/**
+ * The mouth of the asset: where it opens and what the opening shows.
+ *
+ * shadeChimpMesh binds by nearest primitive, so the head (upper lip) and jaw (lower lip) sides meet in one hard step,
+ * 4 mm under the sculpted parting at the 9 mm procedural spacing's lip line. A procedural triangle spans the whole step
+ * and its lip side (regC.w) runs from one lip to the other across it; the asset's 1.7 mm triangles do not, so every
+ * stretched triangle read as lower lip and the material painted the open jaw white as teeth (W6.1). Here the asset:
+ *   - opens along the parting: mouth vertices between the old step and the groove (y 1.0905) take the weights of the
+ *     nearest jaw-side mouth vertex, tapering back to the old step at the corners (|x| 0.024 to 0.036);
+ *   - marks only the ring of vertices on the step as seam (regC.x), so the opening, and the closed-lip line, are the
+ *     triangles that stretch;
+ *   - gives that ring a lip side that shows a narrow upper tooth row fading out at the corners (head side 0.5 to 1,
+ *     by the corner taper) over a dark mouth (jaw side 0.3: never a lower row, material.ts reads 0.3 as mid-gap).
+ * Stylization: the shapes are looks, not measurements.
+ */
+export const HERO_MOUTH = { line: 1.0905, seamHalf: 0.0085, minZ: 0.118, corner: [0.024, 0.036], drop: 0.012, jawSide: 0.3, upperSide: 0.9 } as const;
+function fitMouth(pos: Float32Array, si: Float32Array, sw: Float32Array, regC: Float32Array, index: number[]) {
+  const n = pos.length / 3, M = HERO_MOUTH;
+  const jawW = (v: number) => { let w = 0; for (let s = 0; s < 4; s++) { const b = si[v * 4 + s]; if (b === B.jaw || b === B.lipL) w += sw[v * 4 + s]; } return w; };
+  const zone: number[] = [], mouthM = new Float32Array(n);
+  for (let v = 0; v < n; v++) {
+    const c = regC[v * 4]; if (c <= 0 || pos[v * 3 + 2] < M.minZ) continue;
+    zone.push(v);
+    mouthM[v] = Math.min(1, c / Math.max(0.05, 1 - Math.abs(pos[v * 3 + 1] - M.line) / M.seamHalf));
+  }
+  const splitY = (x: number) => M.line - M.drop * smooth(M.corner[0], M.corner[1], Math.abs(x));
+  const lower = zone.filter(v => jawW(v) >= 0.5);
+  const moved = zone.filter(v => jawW(v) < 0.5 && pos[v * 3 + 1] < splitY(pos[v * 3]));
+  if (!lower.length) throw new Error('fitMouth: no jaw-side mouth vertex');
+  for (const v of moved) {
+    let best = lower[0], d = Infinity;
+    for (const u of lower) { const e = (pos[u * 3] - pos[v * 3]) ** 2 + (pos[u * 3 + 1] - pos[v * 3 + 1]) ** 2 + (pos[u * 3 + 2] - pos[v * 3 + 2]) ** 2; if (e < d) { d = e; best = u; } }
+    for (let s = 0; s < 4; s++) { si[v * 4 + s] = si[best * 4 + s]; sw[v * 4 + s] = sw[best * 4 + s]; }
+  }
+  const jaw = new Uint8Array(n);
+  for (const v of zone) jaw[v] = jawW(v) >= 0.5 ? 1 : 0;
+  const inZone = new Uint8Array(n); for (const v of zone) inZone[v] = 1;
+  const edge = new Uint8Array(n);
+  for (let t = 0; t < index.length; t += 3) for (let e = 0; e < 3; e++) {
+    const a = index[t + e], b = index[t + (e + 1) % 3];
+    if (inZone[a] && inZone[b] && jaw[a] !== jaw[b]) edge[a] = edge[b] = 1;
+  }
+  for (const v of zone) {
+    const taper = 1 - smooth(M.corner[0], M.corner[1], Math.abs(pos[v * 3]));
+    regC[v * 4] = edge[v] ? mouthM[v] : 0;
+    regC[v * 4 + 3] = !edge[v] ? 0.5 : jaw[v] ? M.jawSide : 0.5 + (M.upperSide - 0.5) * taper;
+  }
+  return { zone: zone.length, moved: moved.length };
+}
 
 /** The hero mesh as the compact attribute set the asset stores (and the loader renames for material.ts). */
-export function buildHeroGeometry(): { geometry: THREE.BufferGeometry; stats: { baseVertices: number; vertices: number; triangles: number; passes: number[]; ms: number } } {
+export function buildHeroGeometry(): { geometry: THREE.BufferGeometry; stats: { baseVertices: number; vertices: number; triangles: number; passes: number[]; mouth: { zone: number; moved: number }; ms: number } } {
   const t0 = performance.now();
   if (BASE_H > HERO_SPACING) throw new Error('the base spacing must be a hero spacing (body.ts HERO_SPACING)');
   const field = chimpField(BASE_H, false, true);
@@ -167,6 +218,7 @@ export function buildHeroGeometry(): { geometry: THREE.BufferGeometry; stats: { 
   // Quantize: joints to bytes, weights to normalized bytes summing to exactly 255 (so the blended bone matrices never
   // scale the vertex), regions to normalized bytes.
   const si = shaded.getAttribute('aSkinIndex').array as Float32Array, sw = shaded.getAttribute('aSkinWeight').array as Float32Array;
+  const mouth = fitMouth(shaded.getAttribute('position').array as Float32Array, si, sw, shaded.getAttribute('aRegC').array as Float32Array, index);
   const joints = new Uint8Array(vcount * 4), weights = new Uint8Array(vcount * 4);
   for (let v = 0; v < vcount; v++) {
     let total = 0, top = 0;
@@ -193,7 +245,7 @@ export function buildHeroGeometry(): { geometry: THREE.BufferGeometry; stats: { 
     geometry.setAttribute(`_${name}`, new THREE.BufferAttribute(q, 4, true));
   }
   geometry.setIndex(new THREE.BufferAttribute(Uint16Array.from(index), 1));
-  return { geometry, stats: { baseVertices: base.pos.length / 3, vertices: vcount, triangles: index.length / 3, passes, ms: performance.now() - t0 } };
+  return { geometry, stats: { baseVertices: base.pos.length / 3, vertices: vcount, triangles: index.length / 3, passes, mouth, ms: performance.now() - t0 } };
 }
 
 // GLTFExporter reads its merged buffer through FileReader, which Node does not have.
