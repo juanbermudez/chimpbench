@@ -188,3 +188,69 @@ test('keep-clear ordering: selected > subjects > centre animals (nearest the cen
   assert.equal(out[0].x, 9);
   assert.equal(selectTargets(cands, cands.length, 5, [], 0, false, null, out, ids), 0, 'an off-screen selection is not protected');
 });
+
+import * as THREE from 'three';
+import { POINT } from '../src/render/env/camera-rules';
+import { ContactStamp, STAMP_STEP } from '../src/render/env/occluders';
+import { biomeEffects, createSharedUniforms } from '../src/render/env/shared';
+
+test('stamp snaps to 46.875 mm, admits grounded bones and clears stale or carried poses', () => {
+  const t = new THREE.Texture(), u = createSharedUniforms(t,t,biomeEffects('?biome=b7'));
+  const pass = new ContactStamp(u);
+  const points = new Float64Array(27);
+  points.set([0,0.17,0],POINT.hips);
+  points.set([0,0.72,0.3],POINT.chest);
+  points.set([-0.1,0.13,0.35],POINT.handL);
+  points.set([0.1,0.25,0.35],POINT.handR);
+  points.set([-0.1,0.08,-0.2],POINT.footL);
+  points.set([0.1,0.08,-0.2],POINT.footR);
+  const row = { id: 1, hostTree: -1, ageS: 0, carried: false, low: false, size: 1, points };
+  const frame = { count: 1, serial: 1, rows: [row] };
+  const update = (cx: number) => pass.update(cx,0,frame,() => 0);
+  assert.equal(STAMP_STEP,0.046875);
+  update(0);
+  assert.equal(pass.mesh.count,4);
+  const data = pass.mesh.instanceMatrix.array, first = data[0];
+  update(0.49*STAMP_STEP);
+  assert.equal(pass.mesh.instanceMatrix.array,data);
+  assert.equal(data[0],first);
+  update(0.51*STAMP_STEP);
+  assert.equal(u.uContactRect.value.x,STAMP_STEP);
+  assert.ok(Math.abs(data[0]-first+STAMP_STEP) < 1e-6);
+  row.carried = true; update(0); assert.equal(pass.mesh.count,0);
+  row.carried = false; row.ageS = 1; update(0); assert.equal(pass.mesh.count,0);
+  row.ageS = 0; update(14); assert.equal(pass.mesh.count,0);
+  assert.equal(u.uContactRect.value.w,0);
+  pass.dispose();
+});
+
+test('one MAX-blended R8 draw preserves the main render target, clear and pending shadow state', () => {
+  const t = new THREE.Texture(), u = createSharedUniforms(t,t,biomeEffects('?biome=b7'));
+  const pass = new ContactStamp(u);
+  const { target, mesh } = pass;
+  assert.deepEqual([target.width,target.height,target.texture.format,target.texture.type,target.depthBuffer],
+    [256,256,THREE.RedFormat,THREE.UnsignedByteType,false]);
+  assert.equal((mesh.material as THREE.ShaderMaterial).blendEquation,THREE.MaxEquation);
+  let draws = 0, current = new THREE.WebGLRenderTarget(4,4), alpha = 1;
+  const main = current, clear = new THREE.Color(0x445566);
+  const renderer = {
+    autoClear: true, shadowMap: { enabled: true, needsUpdate: true },
+    getRenderTarget: () => current, getActiveCubeFace: () => 0, getActiveMipmapLevel: () => 0,
+    getClearAlpha: () => alpha, getClearColor: (c: THREE.Color) => c.copy(clear),
+    setClearColor(c: THREE.Color | number, a: number) { clear.set(c); alpha = a; },
+    setRenderTarget(t: THREE.WebGLRenderTarget) { current = t; },
+    clear() { assert.equal(clear.getHex(),0); },
+    render(scene: THREE.Scene) {
+      assert.equal(current,target);
+      assert.equal(this.shadowMap.enabled,false);
+      assert.deepEqual(scene.children,[mesh]);
+      draws++;
+    },
+  };
+  pass.render(renderer as unknown as THREE.WebGLRenderer);
+  assert.equal(draws,1);
+  assert.equal(current,main);
+  assert.deepEqual([renderer.autoClear,renderer.shadowMap.enabled,renderer.shadowMap.needsUpdate,alpha,clear.getHex()],
+    [true,true,true,1,0x445566]);
+  pass.dispose(); main.dispose();
+});

@@ -374,3 +374,30 @@ test('both log ends have twelve distinct breaks, recessed cores and no open edge
   }
   g.dispose();
 });
+
+test('only ford water refracts with RGB extinction and the nearest existing stone', () => {
+  const owner = new Owner(), terrain = windowAt(createWorld(48),0,0);
+  const before = terrain.fordStones.map((_,i,a) => terrain.walkable(a[i-i%3],a[i-i%3+1]));
+  assert.ok(before.length > 0);
+  const water = createWater(terrain,uniforms,owner);
+  const fs = patched(water.mesh.material as THREE.Material).fragmentShader;
+  const simple = fs.indexOf('float Tr = exp( - 2.4 * path )');
+  const gate = fs.indexOf('sd < 1.45 && length(vFlow) > 0.5 && wDepth > 0.0');
+  const hit = fs.indexOf('refract(-Vw,wN,0.7502)');
+  assert.ok(simple !== -1 && simple < gate && gate < hit);
+  assert.ok(fs.includes('textureLod(uHeight,(hit-uOrigin') && fs.includes('length(hit-closestStone.xy)'));
+  assert.ok(fs.includes('exp(-vec3(2.25,2.75,4.1)*(depth/down))'));
+  assert.equal(fs.match(/i >= uStoneCount/g)?.length,1);
+  assert.deepEqual(terrain.fordStones.map((_,i,a) => terrain.walkable(a[i-i%3],a[i-i%3+1])),before);
+  owner.dispose();
+});
+
+test('wet ground reflects filtered canopy through broken margins and stones retain the waterline belt', () => {
+  const t = new THREE.Texture(), owner = new Owner();
+  const ground = createGroundMaterial(uniforms,owner,{ albedo:t, normal:t, mean:new THREE.Vector4() },t);
+  const fs = patched(ground).fragmentShader;
+  assert.ok(fs.includes('wetEdge') && fs.includes('gPuddle > 0.5') && fs.includes('textureLod(uGround,q/'));
+  const stone = patched(patchMaterial(new THREE.MeshStandardMaterial(),uniforms,{ stone:true, moss:0.3 })).fragmentShader;
+  assert.ok(stone.includes('float crack') && stone.includes('float belt = stoneWet') && stone.includes('0.48,stoneWet'));
+  owner.dispose();
+});

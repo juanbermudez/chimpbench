@@ -1,5 +1,8 @@
+import * as THREE from 'three';
+import { POINT, type PoseSnapshot } from './camera-rules';
+import { prefixUploader, type SharedUniforms } from './shared';
 import { hyp3 } from '../fastmath';
-// Keep-clear occluder fades (docs/graphics-camera-plan.md §2.3, Stage G1). Pure: no three.js, no DOM.
+// Keep-clear occluder fades (docs/graphics-camera-plan.md §2.3, Stage G1).
 // Every tree, rock and log is one object with a trunk/log capsule (rocks: a sphere as a degenerate capsule), an
 // optional crown bound refined by its lobes, and four smoothed fades uploaded as one RGBA8 texel per object:
 // R crown (leaf clumps and fruit near the camera), G wood (trunk, buttresses, rock, log), B limbs (wood inside the
@@ -336,3 +339,148 @@ const CENTRE = 0.85;
 function findCand(cands: readonly KeepCandidate[], n: number, id: number): number { for (let k = 0; k < n; k++) if (cands[k].id === id) return k; return -1; }
 function hasId(ids: readonly number[], n: number, id: number): boolean { for (let k = 0; k < n; k++) if (ids[k] === id) return true; return false; }
 function pushTarget(c: KeepCandidate, out: KeepTarget[], ids: number[], n: number): number { const o = out[n]; o.x = c.x; o.y = c.y; o.z = c.z; o.r = c.r; o.host = c.host; ids[n] = c.id; return n + 1; }
+
+
+// Ground contacts are inferred from the final posed bone centres, not from
+// the action or the simulation. The snapshot has no IK lock bits.
+export const STAMP_SIZE = 256, STAMP_SPAN = 12, STAMP_STEP = STAMP_SPAN / STAMP_SIZE;
+const MAX_CONTACTS = 48;
+
+export class ContactStamp {
+  readonly target = new THREE.WebGLRenderTarget(STAMP_SIZE, STAMP_SIZE, {
+    format: THREE.RedFormat, type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false,
+    minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
+  });
+  private readonly scene = new THREE.Scene();
+  private readonly camera = new THREE.Camera();
+  private readonly clear = new THREE.Color();
+  private readonly quad = new THREE.PlaneGeometry(2, 2);
+  private readonly material = new THREE.ShaderMaterial({
+    depthWrite: false, depthTest: false, transparent: true, toneMapped: false,
+    blending: THREE.CustomBlending, blendEquation: THREE.MaxEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+    vertexShader: /* glsl */`
+      varying vec3 vCapsule;
+      void main() {
+        // xy centre (patch metres), zw unit axis, second column radius and half-length.
+        vec4 c = instanceMatrix[0];
+        vec3 k = instanceMatrix[1].xyz;
+        vec2 d = position.xy * vec2(k.x+k.y, k.x);
+        vec2 p = c.xy + mat2(c.zw,vec2(-c.w,c.z))*d;
+        gl_Position = vec4(p*(2.0/${STAMP_SPAN}.0),0.0,1.0);
+        vCapsule = vec3(d/k.x,k.y/k.x);
+      }`,
+    fragmentShader: /* glsl */`
+      varying vec3 vCapsule;
+      void main() {
+        vec2 d = vec2(max(abs(vCapsule.x)-vCapsule.z,0.0),vCapsule.y);
+        gl_FragColor = vec4(1.0-smoothstep(0.04,1.0,dot(d,d)));
+      }`,
+  });
+  readonly mesh = new THREE.InstancedMesh(this.quad, this.material, MAX_CONTACTS);
+  private readonly upload = prefixUploader(this.mesh.instanceMatrix);
+  private host?: THREE.Scene;
+  private previous?: THREE.Scene['onBeforeRender'];
+  private key?: THREE.DirectionalLight;
+  private view?: THREE.Camera;
+  private warm = false;
+  private dirty = false;
+
+  constructor(private readonly u: SharedUniforms) {
+    this.mesh.name = 'contact-capsules';
+    this.mesh.count = 0;
+    this.mesh.frustumCulled = false;
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.scene.add(this.mesh);
+  }
+
+  // Run before the main scene starts, never halfway through its MSAA pass.
+  // One hook belongs to the shared kit across streamed window swaps.
+  private readonly before: THREE.Scene['onBeforeRender'] = (renderer, scene, camera, geometry, material, group) => {
+    this.previous?.call(scene, renderer, scene, camera, geometry, material, group);
+    if (camera !== this.view) return;
+    const shadow = this.key?.shadow;
+    if (shadow) this.u.uShadowPitch.value = (shadow.camera.right - shadow.camera.left) / shadow.mapSize.x;
+    if (this.u.uBiome.value.y && (!this.warm || this.dirty)) this.render(renderer);
+  };
+
+  attach(scene: THREE.Scene, camera: THREE.Camera) {
+    this.view = camera;
+    if (scene === this.host) return;
+    this.detach();
+    this.host = scene;
+    this.key = scene.getObjectByName('key-light') as THREE.DirectionalLight | undefined;
+    this.previous = scene.onBeforeRender;
+    scene.onBeforeRender = this.before;
+  }
+
+  private detach() {
+    if (this.host && this.host.onBeforeRender === this.before && this.previous) this.host.onBeforeRender = this.previous;
+    this.host = undefined;
+  }
+
+  update(cx: number, cz: number, snapshot: PoseSnapshot | undefined, ground: (x: number, z: number) => number) {
+    const rect = this.u.uContactRect.value;
+    const x0 = Math.round(cx / STAMP_STEP) * STAMP_STEP, z0 = Math.round(cz / STAMP_STEP) * STAMP_STEP;
+    rect.set(x0, z0, 1 / STAMP_SPAN, 0);
+    this.dirty = false;
+    this.mesh.count = 0;
+    if (!snapshot || !this.u.uBiome.value.y) return;
+    const data = this.mesh.instanceMatrix.array;
+    for (let i = 0; i < snapshot.count && this.mesh.count < MAX_CONTACTS; i++) {
+      const a = snapshot.rows[i], p = a.points, s = a.size;
+      if (a.carried || a.ageS > 0.3 || !(s > 0) ||
+          Math.abs(p[POINT.origin] - x0) > 8 || Math.abs(p[POINT.origin+2] - z0) > 8) continue;
+      const dx = p[POINT.chest] - p[POINT.hips], dz = p[POINT.chest+2] - p[POINT.hips+2];
+      const length = Math.sqrt(dx*dx + dz*dz);
+      const ux = length > 1e-4 ? dx/length : 1, uz = length > 1e-4 ? dz/length : 0;
+      for (let j = 0; j < 5 && this.mesh.count < MAX_CONTACTS; j++) {
+        const rump = j === 4, k = rump ? POINT.hips : POINT.handL + 3*j;
+        const x = p[k], z = p[k+2];
+        if (Math.abs(x-x0) > 6.4 || Math.abs(z-z0) > 6.4) continue;
+        const gap = (p[k+1] - ground(x,z)) / s;
+        const base = rump ? 0.18 : j < 2 ? 0.13 : 0.08;
+        if (!(gap >= -0.04 && gap <= base + 0.025)) continue;
+        const o = 16*this.mesh.count++;
+        data[o] = x-x0; data[o+1] = z-z0;
+        data[o+2] = rump ? -uz : ux; data[o+3] = rump ? ux : uz;
+        data[o+4] = Math.max(STAMP_STEP, (rump ? 0.22 : 0.105)*s);
+        data[o+5] = (rump ? 0.09 : j < 2 ? 0.025 : 0.058)*s;
+      }
+    }
+    if (this.mesh.count) {
+      this.upload(this.mesh.count);
+      this.dirty = true;
+    }
+  }
+
+  render(renderer: THREE.WebGLRenderer) {
+    const previous = renderer.getRenderTarget(), face = renderer.getActiveCubeFace(), mip = renderer.getActiveMipmapLevel();
+    const alpha = renderer.getClearAlpha(), auto = renderer.autoClear, shadows = renderer.shadowMap.enabled;
+    renderer.getClearColor(this.clear);
+    try {
+      renderer.shadowMap.enabled = false;
+      renderer.autoClear = false;
+      renderer.setRenderTarget(this.target);
+      renderer.setClearColor(0, 0);
+      renderer.clear(true, false, false);
+      // A zero-count draw during scene priming still prepares the material.
+      renderer.render(this.scene, this.camera);
+      this.u.uContactStamp.value = this.target.texture;
+      this.u.uContactRect.value.w = Number(this.mesh.count > 0);
+      this.warm = true;
+      this.dirty = false;
+    } finally {
+      renderer.setRenderTarget(previous, face, mip);
+      renderer.setClearColor(this.clear, alpha);
+      renderer.autoClear = auto;
+      renderer.shadowMap.enabled = shadows;
+    }
+  }
+
+  dispose() {
+    this.detach();
+    this.u.uContactRect.value.w = 0;
+    if (this.u.uContactStamp.value === this.target.texture) this.u.uContactStamp.value = this.u.uHeight.value;
+    this.target.dispose(); this.mesh.dispose(); this.material.dispose(); this.quad.dispose();
+  }
+}

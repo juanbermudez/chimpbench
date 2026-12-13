@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { simplex4d } from 'math/noise';
-import { rng } from './shared';
+import { biomeEffects, rng } from './shared';
 
 // Procedural textures drawn once at startup. No image assets ship with the
 // app, so leaves, bark and forest-floor litter are painted on canvases and
@@ -302,10 +302,53 @@ function dataAtlas(data: Uint8Array, size: number, repeat: boolean) {
   return texture;
 }
 
+// RG are signed slopes. Pack filtered confidence in the unused ground Z,
+// bark alpha, or the leaf's eroded validity. The existing normal fetch then
+// also supplies roughness. Accumulate E[|xy|²] before the distance fade.
+export function filterNormals(texture: THREE.DataTexture, kind: 'leaf' | 'bark' | 'ground') {
+  let { width, height, data } = texture.image;
+  if (!(data instanceof Uint8Array)) throw new Error('Expected an RGBA8 normal tile');
+  let source: Uint8Array = data;
+  const channel = kind === 'ground' ? 2 : 3;
+  if (kind === 'ground') for (let i = 2; i < source.length; i += 4) source[i] = 255;
+  const levels = [{ width, height, data: source }];
+  let moment: Float32Array | undefined;
+  while (width > 1 || height > 1) {
+    const w = Math.max(1,width >> 1), h = Math.max(1,height >> 1);
+    const raw = new Uint8Array(w*h*4), next = new Float32Array(w*h);
+    const mip = new Uint8Array(raw.length);
+    const fade = 1 - THREE.MathUtils.smoothstep(levels.length, 1, 5);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const k = y*w+x, j = k*4;
+      let r = 0, g = 0, b = 0, a = 0, energy = 0;
+      for (let n = 0; n < 4; n++) {
+        const i = (2*y + (height > 1 ? n >> 1 : 0))*width + 2*x + (width > 1 ? n & 1 : 0);
+        const dx = source[4*i], dy = source[4*i+1];
+        r += dx; g += dy; b += source[4*i+2]; a += source[4*i+3];
+        energy += moment ? moment[i] : (dx-128)**2 + (dy-128)**2;
+      }
+      const nx = r/4-128, ny = g/4-128;
+      next[k] = energy/4;
+      const variance = Math.max(0,next[k] - (nx*nx+ny*ny)*fade*fade) / (127*127);
+      raw[j] = Math.round(r/4); raw[j+1] = Math.round(g/4);
+      raw[j+2] = mip[j+2] = Math.round(b/4); raw[j+3] = mip[j+3] = Math.round(a/4);
+      mip[j] = Math.round(128 + nx*fade); mip[j+1] = Math.round(128 + ny*fade);
+      if (kind === 'bark') mip[j+2] = Math.round(255 + (b/4-255)*fade);
+      mip[j+channel] = Math.round(raw[j+channel]*(1-Math.min(1,2*Math.sqrt(variance))));
+    }
+    levels.push({ width: w, height: h, data: mip });
+    source = raw; moment = next; width = w; height = h;
+  }
+  texture.generateMipmaps = false;
+  texture.mipmaps = levels;
+  return texture;
+}
+
 export function createLeafDetail(seed: number): THREE.DataTexture {
   const c = paintLeaves(seed, 1, true);
   const pixels = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
-  return dataAtlas(packLeafDetail(pixels, c.width), c.width, false);
+  const detail = dataAtlas(packLeafDetail(pixels, c.width), c.width, false);
+  return biomeEffects().specularAA ? filterNormals(detail, 'leaf') : detail;
 }
 
 // Two scrolling layers share a periodic height field. Increase the torus radius
@@ -454,7 +497,7 @@ function barkNormal({ width: W, height: H, data: d }: ImageData, strength = 3.2)
   normal.magFilter = THREE.LinearFilter;
   normal.anisotropy = 4;
   normal.needsUpdate = true;
-  return normal;
+  return biomeEffects().specularAA ? filterNormals(normal, 'bark') : normal;
 }
 
 /** Leaf litter albedo (RGB) with a height channel (A) for detail normals; tiles seamlessly. */
@@ -505,6 +548,7 @@ export function createLitterTextures(seed: number) {
   normal.magFilter = THREE.LinearFilter;
   normal.needsUpdate = true;
   const rgb = ctx.getImageData(0, 0, S, S).data;
+  if (biomeEffects().specularAA) filterNormals(normal, 'ground');
   return { albedo, normal, mean: litterMean(rgb, nd) };
 }
 
