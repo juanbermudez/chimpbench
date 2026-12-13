@@ -30,6 +30,15 @@ interface Architecture {
 
 /** Understory distance limits in perspective views (m); design assumption: herbs and ferns are sub-pixel beyond ~45 m. */
 const PLANT_FAR = 45, SHRUB_FAR = 70;
+/** Share of the daylight fruit glow kept in perspective views (A). */
+export const FRUIT_GLOW_PERSPECTIVE = 0.2;
+/** Orthographic frame height (m) at which the understory and lianas hide, and the lower height at which they return
+ * (E). The gap keeps a zoom that hovers near 60 m from switching every frame. */
+export const ORTHO_FAR_ENTER = 60, ORTHO_FAR_EXIT = 55;
+/** Near-field litter sprays (3000 before H moved a share to the trunk bases). */
+export const NEAR_LITTER = 2600;
+/** Radius at a twig's end as a share of its base (G; limb cylinders end at 0.55). */
+export const TWIG_TIP = 0.16;
 /** Field window: trees within this radius of the window centre (m); the overview canopy covers the rest. */
 export const FIELD_TREE_REACH = 140;
 /** Field window: understory within this half-extent (m), as on the compressed map. */
@@ -58,6 +67,14 @@ const FILLER: Architecture[] = [
   { form: 'spread', depth: 0.38, width: 1.15, lobes: 5, trunk: 1.2, buttress: 0.8, aerial: 0, leaf: 0, tint: '#96bd66', flush: null, cauliflory: false },
 ];
 
+/** C: plant density over a 2D noise value n in [-1, 1]. The old density, n/2 + 0.5, filled the noise blobs evenly;
+ * this keeps the same mean scale but peaks where n crosses zero, the blobs' margins, and thins their cores and the
+ * open ground between them, so tufts gather along patch and clearing edges. */
+export function patchMargin(n: number) {
+  const edge = 1 - Math.min(1, Math.abs(n) / 0.45);
+  return 0.18 + 0.32 * (n * 0.5 + 0.5) + 0.62 * edge * edge * (3 - 2 * edge);
+}
+
 function architecture(species: string): Architecture {
   for (const [re, arch] of ARCH) if (re.test(species)) return arch;
   return DEFAULT_ARCH;
@@ -80,6 +97,14 @@ export function shootFrame(normal: THREE.Vector3, limb: THREE.Vector3, out: THRE
   return out.makeBasis(shootX.crossVectors(y, z), y, z);
 }
 
+/** How far (in card widths) a folded card's vertex at (u, v) bends back. A quad folds one top corner across its
+ * diagonal; a hull outline droops its tip, more on one side, so the fan triangles bend into a curl. */
+export function foldDepth(u: number, v: number, side: number, quad: boolean) {
+  if (quad) return v === 1 && u === (side > 0 ? 0 : 1) ? 0.2 : 0;
+  const tip = Math.max(0, v - 0.45) / 0.55;
+  return 0.16 * tip * tip * (0.7 + 0.6 * (side > 0 ? 1 - u : u));
+}
+
 /** Three near-tangent shoots and two crossing them. Shrubs retain four
  * untrimmed quads, with their bases down and a single crossing shoot. */
 function clumpGeometry(cell: number, seed: number, cards = 5, hull?: [number, number][]): THREE.BufferGeometry {
@@ -91,8 +116,11 @@ function clumpGeometry(cell: number, seed: number, cards = 5, hull?: [number, nu
     const outline = !crossing && hull ? hull : quad;
     const size = crossing ? 1.13 : 1.31;
     const pos: number[] = [], uvs: number[] = [], index: number[] = [];
+    // G: the two outer tangent cards fold their tips back toward the shell, so the crown is no longer a fan of flat
+    // planes. Only existing vertices move (no extra triangles); the shadow proxies stay flat.
+    const fold = cards === 5 && (i === 0 || i === 2) ? (i === 0 ? 1 : -1) : 0;
     for (const [u, v] of outline) {
-      pos.push((u - 0.5) * size, (v - 0.5) * size, 0);
+      pos.push((u - 0.5) * size, (v - 0.5) * size, fold ? -foldDepth(u, v, fold, outline === quad) * size : 0);
       uvs.push((u + cell) * 0.5, (v + 1) * 0.5);
     }
     for (let k = 2; k < outline.length; k++) index.push(0, k-1, k);
@@ -272,15 +300,22 @@ function buttressGeometry(segments = 6): THREE.BufferGeometry {
   return g;
 }
 
-function fruitGeometry(): THREE.BufferGeometry {
+/** Four fruits per cluster (x, y, z, radius, elongation). A: unequal sizes, uneven spacing and slightly elongated
+ * drupes, so a cluster reads as fruit rather than a repeated symbol. Every vertex stays within CLUSTER_RADIUS. */
+export const FRUIT_PARTS: readonly (readonly [number, number, number, number, number])[] = [
+  [0, 0, 0, 0.128, 1.12], [0.165, -0.04, 0.05, 0.11, 1], [-0.1, -0.08, 0.11, 0.118, 1.08], [0.03, -0.15, -0.1, 0.098, 1.15],
+];
+export function fruitGeometry(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const offsets = [[0, 0, 0], [0.16, -0.05, 0.05], [-0.1, -0.08, 0.12], [0.02, -0.14, -0.12]];
-  for (const [x, y, z] of offsets) {
+  for (const [i, [x, y, z, r, long]] of FRUIT_PARTS.entries()) {
     // Welded with smooth normals (G5 D9): the same 20 triangles read as round fruit instead of faceted blobs.
-    const ico = new THREE.IcosahedronGeometry(0.13, 0);
+    const ico = new THREE.IcosahedronGeometry(r, 0);
     ico.deleteAttribute('normal'); ico.deleteAttribute('uv');
     const g = mergeVertices(ico);
     ico.dispose();
+    // Elongate along y, then turn each fruit differently so the facets and long axes do not line up.
+    g.scale(1 / Math.sqrt(long), long, 1 / Math.sqrt(long));
+    g.rotateX(0.7 * i + 0.3).rotateZ(1.3 * i - 0.4);
     g.computeVertexNormals();
     g.translate(x, y, z); parts.push(g);
   }
@@ -352,10 +387,10 @@ function boleAt(t: Bole, y: number, angle: number, out: THREE.Vector4) {
 interface Ring { centre: THREE.Vector3; radius: number }
 interface Sweep { rings: Ring[]; obj: number; tint: THREE.Color; bole?: Bole }
 
-function trunkSweep(bole: Bole, obj: number, tint: THREE.Color): Sweep {
+function trunkSweep(bole: Bole, obj: number, tint: THREE.Color, bottom = -0.5): Sweep {
   const foot = Math.min(2.4,0.87*(bole.midY-bole.g));
   const section = new THREE.Vector4();
-  const rings = [-0.5,0,foot*0.13,foot*0.42,foot,bole.midY-bole.g,bole.topY-bole.g].map(h => {
+  const rings = [bottom,0,foot*0.13,foot*0.42,foot,bole.midY-bole.g,bole.topY-bole.g].map(h => {
     boleAt(bole,bole.g+h,0,section);
     return { centre: new THREE.Vector3(section.x,section.y,section.z), radius: section.w };
   });
@@ -377,6 +412,32 @@ export function kneeRings(start: THREE.Vector3, knee: THREE.Vector3, end: THREE.
     { centre: knee.clone().lerp(end,0.4), radius: woodRadius(0.7*r,0.4) },
     { centre: end, radius: woodRadius(0.7*r,1) },
   ];
+}
+
+/** A stable 0..1 hash of a ground position (6 cm grid) and a salt, for placement that must not draw from `rand`. */
+export function placeHash(x: number, z: number, salt: number) {
+  return hash01(Math.imul(Math.round(x * 16), 73856093) ^ Math.imul(Math.round(z * 16), 19349663), salt);
+}
+
+type GroundHeight = Pick<Terrain, 'height'>;
+
+/** H: height of a trunk's first ring below its origin g (m, negative): at least 0.5 m down, and 0.3 m under the
+ * lowest ground sampled around the base at 1.5 girths, so a trunk on a slope never shows its bottom ring. */
+export function trunkBottom(terrain: GroundHeight, x: number, z: number, g: number, girth: number) {
+  let floor = g;
+  for (let k = 0; k < 8; k++) {
+    const a = k * Math.PI / 4;
+    floor = Math.min(floor, terrain.height(x + Math.cos(a) * girth * 1.5, z + Math.sin(a) * girth * 1.5));
+  }
+  return Math.max(-2, Math.min(-0.5, floor - g - 0.3));
+}
+
+/** H: a shear in a buttress fin's own plane (local y += s·x) that carries its toe from the trunk's origin height to
+ * the sampled ground under the toe, so roots follow the slope instead of floating over it or ending in a cut. The
+ * vertical edge at the trunk stays where it was. */
+export function toeShear(terrain: GroundHeight, bx: number, bz: number, angle: number, reach: number, g: number, tall: number, out = new THREE.Matrix4()) {
+  const drop = THREE.MathUtils.clamp(terrain.height(bx + Math.cos(angle) * reach, bz + Math.sin(angle) * reach) - g, -1.2, 1.2);
+  return out.set(1, 0, 0, 0, drop / tall, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
 }
 
 // Indexed rings store two RGBA texels per vertex (position/U, normal/V).
@@ -516,6 +577,9 @@ export interface Vegetation {
   shaftSites: THREE.Vector3[];
   update(world: World, quality: Quality, daylight?: number, perspective?: boolean, fruit?: FruitView): void;
   setQuality(quality: Quality): void;
+  /** E: true while the far orthographic view hides the understory and lianas (entered at ORTHO_FAR_ENTER m of frame
+   * height, left below ORTHO_FAR_EXIT), as of the last update. The scene can key bloom suppression to the same state. */
+  isOrthoFar(): boolean;
   /** Cull probe: submitted triangles per pass (k) and every source instance per kind. */
   cullStats(): ReturnType<Culler['stats']>;
   cullSources(): Record<string, { count: number; casts: boolean; matrices: Float32Array }>;
@@ -553,8 +617,12 @@ export interface VegetationKit {
   /** Whose slots cropData holds (a field window's vegetation claims it on its first update after the swap). */
   cropOwner: object | null;
   trunkGeometry: THREE.BufferGeometry; limbGeometry: THREE.BufferGeometry; finGeometry: THREE.BufferGeometry;
+  /** G: secondary forks, six sides tapering to TWIG_TIP of the base radius (12 triangles; a limb cylinder has 16). */
+  twigGeometry: THREE.BufferGeometry;
   crownGeometries: THREE.BufferGeometry[]; shrubGeometry: THREE.BufferGeometry; frond: THREE.BufferGeometry; herb: THREE.BufferGeometry;
   fruitGeo: THREE.BufferGeometry; litterGeo: THREE.BufferGeometry;
+  /** H: world-placed dead-leaf decals at trunk bases (the litter's quad and atlas region, without the near-field tile). */
+  rootLitterGeo: THREE.BufferGeometry; rootLitterMaterial: THREE.MeshStandardMaterial;
   /** Field view only: the near-field tile and litter, built once (add `near.meshes` and `near.litter` to the scene). */
   near: NearField | null;
 }
@@ -670,12 +738,23 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
           float fruitR = ${CLUSTER_RADIUS.toFixed(3)} * length( instanceMatrix[ 0 ].xyz );
           fruitS = max( fruitS, min( uFruitMin.w, uFruitMin.z * fruitPx / max( fruitR, 1e-4 ) ) );
         #endif
+        #ifdef USE_INSTANCING
+          // A: each cluster shrinks unevenly on its three axes (86-100%), so neighbouring clusters differ in size and
+          // spacing inside the same bound. A hash of the instance's place, so nothing swims.
+          float fruitV = fract( sin( dot( instanceMatrix[ 3 ].xyz, vec3( 12.9898, 78.233, 37.719 ) ) ) * 43758.5453 );
+          transformed *= 0.86 + 0.14 * vec3( fruitV, fract( fruitV * 7.13 ), fract( fruitV * 3.71 ) );
+        #endif
         transformed *= fruitS;
       }`);
-    shader.fragmentShader = 'uniform float uFruitGlow;\n' + shader.fragmentShader.replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n totalEmissiveRadiance += diffuseColor.rgb * uFruitGlow;');
+    // A: the underside of each fruit darkens (contact between fruits, shade under the cluster) and the glow follows
+    // the shaded colour, so a cluster beside a foot reads as round fruit instead of a flat self-lit icon. Tops, which
+    // the strategy camera sees, keep their full colour.
+    shader.fragmentShader = 'uniform float uFruitGlow;\n' + shader.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      diffuseColor.rgb *= 0.62 + 0.38 * smoothstep( -0.75, 0.55, vEnvNormal.y );
+      totalEmissiveRadiance += diffuseColor.rgb * uFruitGlow;`);
   })(fruitMaterial.onBeforeCompile);
   const clusterKey = fruitMaterial.customProgramCacheKey;
-  fruitMaterial.customProgramCacheKey = () => clusterKey.call(fruitMaterial) + ':w7-cluster-v2';
+  fruitMaterial.customProgramCacheKey = () => clusterKey.call(fruitMaterial) + ':w7-cluster-v3';
   const fallenGeo = owner.own(new THREE.IcosahedronGeometry(1, 0));
   const fallenMaterial = owner.own(new THREE.MeshStandardMaterial({ roughness: 0.65 }));
   patchMaterial(fallenMaterial, uniforms, { cloud: true, wet: 0.5, forestAO: true });
@@ -690,6 +769,9 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   patchMaterial(nearMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, wet: 0.85, cloud: true, forestAO: true, a2c: true, nearField: true, bend: true });
   const litterMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, roughness: 0.9, alphaToCoverage: true }));
   patchMaterial(litterMaterial, uniforms, { wet: 0.9, cloud: true, forestAO: true, a2c: true, nearField: true, drape: true });
+  // H: the same leaf sprays fixed in the world at trunk bases (no tile, no drape: each quad is tilted to the ground).
+  const rootLitterMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, roughness: 0.9, alphaToCoverage: true }));
+  patchMaterial(rootLitterMaterial, uniforms, { wet: 0.9, cloud: true, forestAO: true, a2c: true });
 
   // --- Geometries.
   // Straight wood, forks and aerial roots. The swept batches keep these
@@ -699,21 +781,28 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   const limbGeometry = owner.own(new THREE.CylinderGeometry(0.55, 1, 1, 8, 1, true));
   limbGeometry.translate(0, 0.5, 0);
   const finGeometry = owner.own(buttressGeometry());
+  const twigGeometry = owner.own(new THREE.CylinderGeometry(TWIG_TIP, 1, 1, 6, 1, true));
+  twigGeometry.translate(0, 0.5, 0);
   const crownGeometries = [owner.own(clumpGeometry(0, seed + 1)), owner.own(clumpGeometry(1, seed + 2, 5, shootHull(atlas)))];
   const shrubGeometry = owner.own(clumpGeometry(1, seed + 5, 4));
   const frond = owner.own(frondGeometry());
   const herb = owner.own(herbGeometry());
   const fruitGeo = owner.own(fruitGeometry());
-  const litterGeo = owner.own(new THREE.PlaneGeometry(1, 1));
-  litterGeo.rotateX(-Math.PI / 2);
-  { // Lower right lateral of the broad shoot, canvas x=268…436, y=252…420.
-    const uv = litterGeo.getAttribute('uv');
-    for (let k = 0; k < uv.count; k++) uv.setXY(k, (268 + uv.getX(k) * 168) / 1024, (604 + uv.getY(k) * 168) / 1024);
-  }
+  const litterGeo = owner.own(litterQuad());
+  const rootLitterGeo = owner.own(litterQuad());
   const kit: VegetationKit = { contacts: owner.own(new ContactStamp(uniforms)), feedOwner: null, barkDepth, fallenGeo, fallenMaterial, leafMaterial, leafDepth, shrubMaterial, plantMaterial, barkMaterial, fruitMaterial, lianaMaterial, nearMaterial, litterMaterial,
-    fruitGlow, fruitScale, fruitMin, cropData, cropTexture, fruitTint, cropOwner: null, trunkGeometry, limbGeometry, finGeometry, crownGeometries, shrubGeometry, frond, herb, fruitGeo, litterGeo, near: null };
+    fruitGlow, fruitScale, fruitMin, cropData, cropTexture, fruitTint, cropOwner: null, trunkGeometry, limbGeometry, finGeometry, twigGeometry, crownGeometries, shrubGeometry, frond, herb, fruitGeo, litterGeo, rootLitterGeo, rootLitterMaterial, near: null };
   if (fieldNear) kit.near = createNearField(kit, rng(seed * 17 + 911), owner);
   return kit;
+}
+
+/** A flat leaf-spray decal: the lower right lateral of the broad shoot, canvas x=268…436, y=252…420. */
+function litterQuad() {
+  const quad = new THREE.PlaneGeometry(1, 1);
+  quad.rotateX(-Math.PI / 2);
+  const uv = quad.getAttribute('uv');
+  for (let k = 0; k < uv.count; k++) uv.setXY(k, (268 + uv.getX(k) * 168) / 1024, (604 + uv.getY(k) * 168) / 1024);
+  return quad;
 }
 
 /** Near-field understory tile (herbs, fern clumps) and litter decals: world-fixed lattice cells re-placed in the shader. */
@@ -733,7 +822,8 @@ function createNearField(kit: VegetationKit, random: () => number, owner: Owner)
       dummy.scale.setScalar(scaleMin + random() * (scaleMax - scaleMin));
       dummy.updateMatrix();
       mesh.setMatrixAt(i, dummy.matrix);
-      color.setHSL(0.21 + random() * 0.08, 0.3 + random() * 0.2, 0.3 + random() * 0.14, THREE.SRGBColorSpace);
+      // C: olive (hue 0.21-0.29, saturation 0.3-0.5 before). Same draws, so the tile keeps its layout.
+      color.setHSL(0.19 + random() * 0.07, 0.27 + random() * 0.16, 0.3 + random() * 0.13, THREE.SRGBColorSpace);
       mesh.setColorAt(i, color);
     }
     geo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seeds, 4));
@@ -747,7 +837,8 @@ function createNearField(kit: VegetationKit, random: () => number, owner: Owner)
 
   // Litter decals (G5 D10, visual-plan D7): fallen leaf sprays lying on the floor of the near-field tile, draped on the
   // terrain per vertex, in dead-leaf browns. 'high' only (the tile drops them at other tiers via setQuality).
-  const LITTER = 3000;
+  // H moved a share of the old 3000 sprays to the trunk bases (root-litter, drawn within PLANT_FAR in perspective).
+  const LITTER = NEAR_LITTER;
   const litter = new THREE.InstancedMesh(kit.litterGeo, kit.litterMaterial, LITTER);
   const litterSeeds = new Float32Array(LITTER * 4);
   for (let i = 0; i < LITTER; i++) {
@@ -802,7 +893,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const sweepWood = opts.sweptWood ?? effects.wood;
   const boles: Sweep[] = [], knees: Sweep[] = [];
   const segments = new Map<number, Limb[]>();
-  const trunks: Inst[] = []; const limbs: Inst[] = []; const fins: Inst[] = [];
+  const trunks: Inst[] = []; const limbs: Inst[] = []; const fins: Inst[] = []; const twigs: Inst[] = [];
   const crowns: Inst[][] = [[], []]; const shrubs: Inst[] = []; const fronds: Inst[] = []; const herbs: Inst[] = [];
   const dummy = new THREE.Object3D();
   const up = new THREE.Vector3(0, 1, 0);
@@ -816,6 +907,12 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   // level, size and tint: what is drawn now (clusters shown, their size step, the crown tint byte); −1 before the first update.
   const fruitTrees: { tree: Tree; start: number; count: number; level: number; size: number; tint: number; obj: number; rgb: number[]; cells: number[] }[] = [];
   const fruitColors: THREE.Color[] = [];
+  // G: leaf shoots at fork tips, flushed into the tree's leaf set once its base colour is drawn.
+  const terminals: { m: THREE.Matrix4; x: number; z: number; lobe: Lobe }[] = [];
+  // H: dead-leaf decals around trunk bases.
+  const rootLitters: Inst[] = [];
+  const twigDir = new THREE.Vector3(), twigSide = new THREE.Vector3(), twigOut = new THREE.Vector3();
+  const litterUp = new THREE.Vector3(), litterSpin = new THREE.Quaternion(), litterColor = new THREE.Color();
   // The random stream buildTree draws from: the shared sequence on the compressed map, a per-tree stream in field windows.
   let rand = random;
 
@@ -829,6 +926,50 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     list.push({ m: dummy.matrix.clone(), c: tint.clone(), obj, barkUv: [barkWraps(basalRadius), phase] });
     return length;
   };
+
+  // G: a secondary fork is one tapered twig (TWIG_TIP of its base radius at the end) instead of a limb cylinder cut
+  // off at 0.55 r, reaching a little past the old tip and lifting toward the light. With `shoot`, about half the
+  // lobes also get a smaller leaf clump offset from the twig's end. Hashes only: `rand` is untouched.
+  function forkTerminal(lobe: Lobe, ly: number, fx: number, fy: number, fz: number, r: number, tint: THREE.Color, obj: number, shoot: boolean) {
+    const h = placeHash(fx, fz, 3);
+    const tx = lobe.x + (fx - lobe.x) * 1.1, tz = lobe.z + (fz - lobe.z) * 1.1;
+    const ty = fy + Math.hypot(fx - lobe.x, fz - lobe.z) * (0.05 + 0.08 * h);
+    const len = cylinder(twigs, lobe.x, ly, lobe.z, tx, ty, tz, r, tint, obj);
+    if (!shoot || h >= 0.5) return;
+    twigDir.set(tx - lobe.x, ty - ly, tz - lobe.z).divideScalar(len || 1);
+    twigSide.crossVectors(twigDir, up);
+    if (twigSide.lengthSq() < 1e-6) twigSide.set(1, 0, 0);
+    twigSide.normalize();
+    const cs = THREE.MathUtils.clamp(lobe.r * 0.72, 1.3, 3.8) * (0.42 + 0.32 * h);
+    dummy.position.set(tx, ty, tz).addScaledVector(twigDir, 0.18 * cs).addScaledVector(twigSide, (h < 0.25 ? -0.22 : 0.22) * cs);
+    twigOut.set(dummy.position.x - lobe.x, (dummy.position.y - lobe.y) / lobe.flat, dummy.position.z - lobe.z);
+    dummy.quaternion.setFromRotationMatrix(shootFrame(twigOut, twigDir, dummy.matrix));
+    dummy.scale.setScalar(cs);
+    dummy.updateMatrix();
+    terminals.push({ m: dummy.matrix.clone(), x: fx, z: fz, lobe });
+  }
+
+  // H: three to seven dead-leaf sprays between the root flares, tilted to the sampled ground, in the near-field
+  // litter's size and colour ranges. Kept off water like the rest of the floor.
+  function rootLitter(x: number, z: number, girth: number, flared: boolean) {
+    if (girth < 0.26) return;
+    const n = (flared ? 5 : 3) + Math.floor(placeHash(x, z, 11) * 3);
+    for (let k = 0; k < n; k++) {
+      const h1 = placeHash(x, z, 20 + k), h2 = placeHash(x, z, 40 + k), h3 = placeHash(x, z, 60 + k);
+      const a = (k + h1 * 0.8) / n * Math.PI * 2;
+      const d = girth * (1.02 + h2 * (flared ? 1.6 : 0.9));
+      const px = x + Math.cos(a) * d, pz = z + Math.sin(a) * d;
+      if (terrain.riverDistance(px, pz) < terrain.river.width + 0.6 || terrain.poolDistance(px, pz) < 0.35) continue;
+      litterUp.set(terrain.height(px - 0.25, pz) - terrain.height(px + 0.25, pz), 0.5,
+        terrain.height(px, pz - 0.25) - terrain.height(px, pz + 0.25)).normalize();
+      dummy.position.set(px, terrain.height(px, pz) + 0.025, pz);
+      dummy.quaternion.setFromUnitVectors(up, litterUp).multiply(litterSpin.setFromAxisAngle(up, h3 * Math.PI * 2));
+      dummy.scale.setScalar(0.24 + h2 * 0.2);
+      dummy.updateMatrix();
+      litterColor.setHSL(0.065 + h3 * 0.045, 0.26 + h1 * 0.13, 0.28 + h2 * 0.13, THREE.SRGBColorSpace);
+      rootLitters.push({ m: dummy.matrix.clone(), c: litterColor.clone() });
+    }
+  }
 
   function buildTree(x: number, z: number, heightM: number, canopyR: number, arch: Architecture, simTree: Tree | null): Placed {
     const g = terrain.height(x, z);
@@ -880,9 +1021,12 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     trunkObjs.push(treeObj);
     if (simTree) objByTree.set(simTree.id, treeObj);
     const flared = arch.buttress > 0 && H > 12 && (!!simTree || girth > 0.45);
-    if (sweepWood && flared) boles.push(trunkSweep(bole,treeObj,color.clone()));
+    // H: on a slope the downhill ground drops below the trunk's origin; start the wood under the lowest ground around
+    // the base so the bole never ends in a visible ring.
+    const bottom = trunkBottom(terrain, x, z, g, girth);
+    if (sweepWood && flared) boles.push(trunkSweep(bole,treeObj,color.clone(),bottom));
     else {
-      const lower = cylinder(trunks, x, g - 0.5, z, x + lx * 0.45, midY, z + lz * 0.45, girth, color);
+      const lower = cylinder(trunks, x, g + bottom, z, x + lx * 0.45, midY, z + lz * 0.45, girth, color);
       cylinder(trunks, x + lx * 0.45, midY - 0.1, z + lz * 0.45, trunkTop.x, trunkTop.y, trunkTop.z, girth * 0.7, color, treeObj, girth, lower - 0.1);
     }
 
@@ -916,7 +1060,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       if (R > 4) for (let f = 0; f < 2; f++) {
         const a = rand() * Math.PI * 2;
         const fx = lobe.x + Math.cos(a) * lobe.r * 0.6, fz = lobe.z + Math.sin(a) * lobe.r * 0.6;
-        cylinder(limbs, lobe.x, ly, lobe.z, fx, lobe.y + lobe.r * lobe.flat * (0.1 + rand() * 0.3), fz, w * 0.35, color, treeObj + LIMB_FLAG);
+        const fy = lobe.y + lobe.r * lobe.flat * (0.1 + rand() * 0.3);
+        forkTerminal(lobe, ly, fx, fy, fz, w * 0.35, color, treeObj + LIMB_FLAG, f === 0);
       }
     }
 
@@ -949,6 +1094,13 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         leafSet.push({ m: dummy.matrix.clone(), c: color.clone(), crown: [lobe.x, lobe.y, lobe.z, crownTag(treeObj, lobe.r * 1.1)], obj: treeObj });
       }
     }
+    // G: the leaf shoot offset from each fork's tapered twig (a smaller clump, from a hash: `rand` is untouched).
+    for (const t of terminals) {
+      const h = placeHash(t.x, t.z, 5);
+      color.copy(base).multiplyScalar(0.84 + 0.3 * h);
+      leafSet.push({ m: t.m, c: color.clone(), crown: [t.lobe.x, t.lobe.y, t.lobe.z, crownTag(treeObj, t.lobe.r * 1.1)], obj: treeObj });
+    }
+    terminals.length = 0;
 
     // Buttresses: large figs and Pterygota flare into plank roots chimps drum on.
     if (flared) {
@@ -961,19 +1113,24 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         const reach = girth * (2.2 + rand() * 2.4) * arch.buttress + 0.4;
         const tall = girth * (2.4 + rand() * 3) * arch.buttress + 0.6;
         if (sweepWood) bole.fins.push({ angle: a, amplitude: Math.min(girth*0.48,reach*0.13), height: Math.min(0.65,tall*0.22) });
-        dummy.position.set(x + Math.cos(a) * girth * 0.55, g - 0.25, z + Math.sin(a) * girth * 0.55);
+        const bx = x + Math.cos(a) * girth * 0.55, bz = z + Math.sin(a) * girth * 0.55;
+        dummy.position.set(bx, g - 0.25, bz);
         dummy.rotation.set(0, -a, 0);
         // On swept trunks the angular surface owns the vertical fin.
         // Leave only its low toe exposed outside the climbable profile.
-        dummy.scale.set(reach, sweepWood ? Math.min(tall,0.45) : tall, girth * 1.6);
+        const finTall = sweepWood ? Math.min(tall,0.45) : tall;
+        dummy.scale.set(reach, finTall, girth * 1.6);
         dummy.updateMatrix();
-        fins.push({ m: dummy.matrix.clone(), c: color.clone() });
+        fins.push({ m: dummy.matrix.clone().multiply(toeShear(terrain, bx, bz, a, reach, g, finTall)), c: color.clone() });
         reachSum += reach; tallMax = Math.max(tallMax, tall);
       }
       // The flare is its own keep-clear object: a short, fat capsule at the base (the plank roots stick out metres).
       const finObj = addObject(occluders, OBJ_TREE, x, g - 0.25, z, x, g + tallMax * 0.45, z, girth * 0.55 + reachSum / fins_ * 0.75, undefined, treeObj);
       for (let i = start; i < fins.length; i++) fins[i].obj = finObj;
     }
+
+    // H: a few dead-leaf decals settle where the trunk meets the floor (from a hash of the place: `rand` is untouched).
+    rootLitter(x, z, girth, flared);
 
     // Aerial roots curtain the trunk of strangler figs.
     if (arch.aerial > 0) {
@@ -1211,18 +1368,22 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   function placeFern(r01: () => number, x: number, z: number) {
     const d = terrain.riverDistance(x, z);
     if (d < terrain.river.width + 1.6 || terrain.trailAt(x, z) > 0.1) return;
-    const density = simplex2d.sample(noise, x * 0.06 + 40, z * 0.06) * 0.5 + 0.5 + (d < 10 ? 0.35 : 0);
+    const density = patchMargin(simplex2d.sample(noise, x * 0.06 + 40, z * 0.06)) + (d < 10 ? 0.35 : 0);
     if (r01() > density) return;
     const y = terrain.height(x, z);
     const scale = 0.7 + r01() * 0.9;
     const fronds_ = 5 + Math.floor(r01() * 4);
     const phase = r01() * Math.PI * 2;
-    color.setHSL(0.22 + r01() * 0.07, 0.4 + r01() * 0.15, 0.38 + r01() * 0.12, THREE.SRGBColorSpace);
+    // C: Kibale olive instead of mint (hue 0.22-0.29, saturation 0.40-0.55 before), and a lean: the clump's fronds
+    // arch further on one side and stand shorter on the other, like a fern grown toward a gap. Same draws as before.
+    color.setHSL(0.19 + r01() * 0.06, 0.3 + r01() * 0.12, 0.36 + r01() * 0.11, THREE.SRGBColorSpace);
     const dry = terrain.poolDistance(x, z) >= 0.4 * scale;   // (stage W14: no fern in a pool; the draws go on as before)
+    const leanTo = phase * 1.7;
     for (let f = 0; f < fronds_; f++) {
+      const yaw = phase + f / fronds_ * Math.PI * 2 + r01() * 0.3, toward = Math.cos(yaw - leanTo);
       dummy.position.set(x, y + 0.02, z);
-      dummy.rotation.set(-0.15 - r01() * 0.35, phase + f / fronds_ * Math.PI * 2 + r01() * 0.3, 0, 'YXZ');
-      dummy.scale.setScalar(scale * (0.8 + r01() * 0.35));
+      dummy.rotation.set(-0.12 - r01() * 0.35 - 0.16 * toward, yaw, 0.1 * Math.sin(yaw * 3 + phase), 'YXZ');
+      dummy.scale.setScalar(scale * (0.8 + r01() * 0.35) * (1 + 0.16 * toward));
       dummy.updateMatrix();
       const c = color.clone().multiplyScalar(0.9 + r01() * 0.2);
       if (dry) fronds.push({ m: dummy.matrix.clone(), c });
@@ -1230,13 +1391,15 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   }
   function placeHerb(r01: () => number, x: number, z: number) {
     if (terrain.riverDistance(x, z) < terrain.river.width + 1.8 || terrain.trailAt(x, z) > 0.25) return;
-    if (r01() > simplex2d.sample(noise, x * 0.05 - 70, z * 0.05) * 0.5 + 0.55) return;
+    if (r01() > patchMargin(simplex2d.sample(noise, x * 0.05 - 70, z * 0.05)) + 0.05) return;
     const s = 0.45 + r01() * 0.8;
     dummy.position.set(x, terrain.height(x, z) - 0.03, z);
-    dummy.rotation.set((r01() - 0.5) * 0.2, r01() * Math.PI * 2, (r01() - 0.5) * 0.2);
-    dummy.scale.set(s, s * (0.8 + r01() * 0.5), s);
+    // C: a wider lean (±0.1 rad before) and more spread in height, so tufts stop reading as one upright stamp.
+    const lean = r01() - 0.5, spin = r01() * Math.PI * 2, roll = r01() - 0.5;
+    dummy.rotation.set(lean * 0.46, spin, roll * 0.42);
+    dummy.scale.set(s * (1 + roll * 0.2), s * (0.7 + r01() * 0.75), s * (1 - roll * 0.2));
     dummy.updateMatrix();
-    color.setHSL(0.23 + r01() * 0.06, 0.38 + r01() * 0.15, 0.34 + r01() * 0.14, THREE.SRGBColorSpace);
+    color.setHSL(0.21 + r01() * 0.06, 0.32 + r01() * 0.14, 0.33 + r01() * 0.13, THREE.SRGBColorSpace);
     if (terrain.poolDistance(x, z) < 0.3) return;   // (stage W14: no herb in a pool; after the draws)
     herbs.push({ m: dummy.matrix.clone(), c: color.clone() });
   }
@@ -1274,6 +1437,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   }
   const trunkMesh = instanced(trunkGeometry, barkMaterial, trunks, 'trunks', true, false, false);
   const limbMesh = instanced(limbGeometry, barkMaterial, limbs, 'limbs', true, false, false);
+  const twigMesh = instanced(kit.twigGeometry, barkMaterial, twigs, 'twigs', true, false, false);
   const finMesh = instanced(finGeometry, barkMaterial, fins, 'buttresses', true, false, false);
   if (field) yield;
   const crownMeshes: THREE.InstancedMesh[] = [];
@@ -1283,11 +1447,13 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     crownMeshes.push(mesh);
     if (field) yield;
   }
-  const shrubMesh = instanced(shrubGeometry, shrubMaterial, shrubs, 'shrubs', true, true, true);
-  shrubMesh.customDepthMaterial = leafDepth;
+  // E: shrubs register colour-only, like ferns and herbs. Their caster was always hidden (quality setup), yet the
+  // culler still built a shadow twin, its streams and a near/far split for it, and repacked them every view.
+  const shrubMesh = instanced(shrubGeometry, shrubMaterial, shrubs, 'shrubs', false, true, true);
   const frondMesh = instanced(frond, plantMaterial, fronds, 'ferns', false, false, true);
   const herbMesh = instanced(herb, plantMaterial, herbs, 'herbs', false, false, true);
-  group.add(trunkMesh, limbMesh, finMesh, shrubMesh, frondMesh, herbMesh);
+  const rootLitterMesh = instanced(kit.rootLitterGeo, kit.rootLitterMaterial, rootLitters, 'root-litter', false, false, false);
+  group.add(trunkMesh, limbMesh, twigMesh, finMesh, shrubMesh, frondMesh, herbMesh, rootLitterMesh);
   canopy.add(...crownMeshes);
   if (field) yield;
   // Cell culling (cells.ts): colour copies for the camera, shadow-only twins for the sun; pads cover wind sway.
@@ -1339,6 +1505,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   // Alpha-tested foliage draws after opaque surfaces (Apple GPUs can defer hidden opaque fragments, not tested ones).
   register(culler.add(trunkMesh, { pad: 0.5 }), () => woodProxy(8,0.7));
   register(culler.add(limbMesh, { pad: 1 }), () => woodProxy(5,0.55));
+  register(culler.add(twigMesh, { pad: 1 }), () => woodProxy(4,TWIG_TIP));
   register(culler.add(finMesh, { pad: 0.3 }), () => buttressGeometry(2));
   if (field) yield;
   for (const [cell,mesh] of crownMeshes.entries()) {
@@ -1346,12 +1513,12 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     mesh.renderOrder = 1;
     if (field) yield;
   }
-  const shrubKind = culler.add(shrubMesh, { pad: 1, maxDist: SHRUB_FAR });
-  register(shrubKind, () => shadowLobe(1,4,shootCoverage(shrubMaterial.map!,1)));
+  culler.add(shrubMesh, { pad: 1, maxDist: SHRUB_FAR });
   const shadowBatches = Array.from(rings.values());
   culler.add(frondMesh, { pad: 0.5, maxDist: PLANT_FAR });
   culler.add(herbMesh, { pad: 0.5, maxDist: PLANT_FAR });
-  for (const mesh of [shrubMesh, frondMesh, herbMesh]) mesh.renderOrder = 1;
+  culler.add(rootLitterMesh, { pad: 0.3, maxDist: PLANT_FAR });
+  for (const mesh of [shrubMesh, frondMesh, herbMesh, rootLitterMesh]) mesh.renderOrder = 1;
   if (field) yield;
 
   // Lianas: one merged tube mesh.
@@ -1431,13 +1598,14 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const keep = quality === 'high' ? 1 : quality === 'medium' ? 0.75 : 0.45;
     // Culled kinds trim every cell (the culler re-packs); the near-field tile trims its instance count.
     shrubMesh.userData.keep = frondMesh.userData.keep = herbMesh.userData.keep = keep;
+    // Root litter follows the near-field litter: 'high' only.
+    rootLitterMesh.userData.keep = quality === 'high' ? 1 : 0;
     for (let i = 0; i < nearMeshes.length; i++) {
       const mesh = nearMeshes[i];
       mesh.count = mesh === litter && quality !== 'high' ? 0 : Math.floor(mesh.userData.total * keep);
     }
     uniforms.uEnvCoverage.value = quality === 'low' ? 0 : 1;
     uniforms.uLeafGain.value = quality === 'high' ? 1 : 0;
-    if (shrubKind.shadow) shrubKind.shadow.visible = false;
   }
 
   let canopyMean = 0;
@@ -1453,7 +1621,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     feed(worldNow, source, focus, dt, reducedMotion);
   };
 
-  let fruitVersion = -1, texelUploads = 0, repacks = 0;
+  let fruitVersion = -1, texelUploads = 0, repacks = 0, orthoFar = false;
   const fruitM = new THREE.Matrix4();
   const { fruitMin, fruitTint, cropData, cropTexture } = kit;
   function update(worldNow: World, quality: Quality, daylight = 1, perspective = false, view?: FruitView) {
@@ -1464,7 +1632,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     fruitGlow.value = 0.02 + daylight * 0.2;
     // E9: life-size clusters in perspective (the strategy view keeps them large enough to read as food).
     fruitScale.value += ((perspective ? CLUSTER_SCALE_PERSPECTIVE : CLUSTER_SCALE_STRATEGY) - fruitScale.value) * 0.15;
-    fruitGlow.value *= perspective ? 0.3 : 1;
+    // A: a softer glow up close (0.3 before), so clusters by the camera read as lit fruit, not lamps.
+    fruitGlow.value *= perspective ? FRUIT_GLOW_PERSPECTIVE : 1;
     // Stage W7: the clusters' minimum on-screen size and the crown tint follow the Food layer (off: clusters at their
     // plain size, crowns green). Without a view (harness callers of the old signature) both stay off.
     const on = view?.on === true;
@@ -1477,8 +1646,9 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       else fruitMin.value.set((cam.top - cam.bottom) / cam.zoom / h, 0, CLUSTER_MIN_PX_STRATEGY, CLUSTER_MAX_SCALE_STRATEGY);
     } else fruitMin.value.set(0, 0, 0, 1);
     for (let i = 0; i < nearMeshes.length; i++) nearMeshes[i].visible = perspective && !nearMeshes[i].userData.hide;
+    rootLitterMesh.visible = perspective;
     const orthoCam = view?.camera as THREE.OrthographicCamera | undefined;
-    const orthoFar = !perspective && !!orthoCam?.isOrthographicCamera && (orthoCam.top - orthoCam.bottom) / orthoCam.zoom >= 60;
+    orthoFar = orthoFarNext(orthoFar, perspective, orthoCam?.isOrthographicCamera ? (orthoCam.top - orthoCam.bottom) / orthoCam.zoom : undefined);
     shrubMesh.visible = frondMesh.visible = herbMesh.visible = !orthoFar;
     if (lianasMesh) lianasMesh.visible = !orthoFar;
     let dirty = culler.version !== fruitVersion;
@@ -1601,6 +1771,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     trunkObj: new Int32Array(trunkObjs),
     objOfTree: treeId => objByTree.get(treeId) ?? -1,
     update, updateFeeding, setQuality,
+    isOrthoFar: () => orthoFar,
     fruitStats: () => ({ trees: fruitTrees.length, slots: fruitSlots.length, drawn: fruitMesh.count, tinted: fruitTrees.reduce((n, e) => n + (e.tint > 0 ? 1 : 0), 0), texelUploads, repacks }),
     cullStats() {
       const stats = culler.stats();
@@ -1622,6 +1793,13 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       return out;
     },
   };
+}
+
+/** E: the far-orthographic understory state after a frame: entered at ORTHO_FAR_ENTER m of frame height, kept until
+ * the frame drops below ORTHO_FAR_EXIT. Perspective views, and views with no orthographic frame, are never far. */
+export function orthoFarNext(was: boolean, perspective: boolean, frameHeight: number | undefined): boolean {
+  if (perspective || frameHeight === undefined || !Number.isFinite(frameHeight)) return false;
+  return frameHeight >= (was ? ORTHO_FAR_EXIT : ORTHO_FAR_ENTER);
 }
 
 type ScatterTerrain = Pick<Terrain, 'height' | 'trailAt' | 'surfaceAt' | 'origin' | 'poolDistance' | 'riverDistance'> &

@@ -120,7 +120,7 @@ export function clusterLevel(slots: number, share: number): number {
 /** Size factor of a tree's clusters by its crop share (0.8 at a trace, 1.2 at a full crop). Design assumption. */
 export function clusterSize(share: number): number { return 0.8 + 0.4 * Math.min(1, Math.max(0, share)); }
 
-/** Radius (m) of one cluster's geometry at instance scale 1 (four 0.13 m fruits within 0.16 m of the origin). */
+/** Radius (m) of one cluster's geometry at instance scale 1 (four 0.10-0.13 m fruits of unequal size, every vertex within it). */
 export const CLUSTER_RADIUS = 0.29;
 /** Base cluster scale: life-size-ish in perspective views, full in the strategy view (both as before this stage). Design assumption. */
 export const CLUSTER_SCALE_PERSPECTIVE = 0.32, CLUSTER_SCALE_STRATEGY = 1;

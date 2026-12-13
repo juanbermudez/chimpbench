@@ -218,7 +218,8 @@ function paintLeaves(seed: number, scale: number, relief: boolean) {
   // Cell 2: fern frond, tip toward top of the canvas cell (v = 1).
   ctx.save(); ctx.beginPath(); ctx.rect(0, S, S, S); ctx.clip();
   const cx = S / 2;
-  ctx.strokeStyle = relief ? '#fff' : '#9aa77a'; ctx.lineWidth = 4;
+  // Kibale fern olive (C): the old 84-94° hue at 64-76% light read as neon mint beside the herbs. Same draws.
+  ctx.strokeStyle = relief ? '#fff' : '#959a70'; ctx.lineWidth = 4;
   ctx.beginPath(); ctx.moveTo(cx, S * 2 - 4); ctx.lineTo(cx, S + 10); ctx.stroke();
   for (let k = 0; k < 26; k++) {
     const t = k / 26;
@@ -228,7 +229,7 @@ function paintLeaves(seed: number, scale: number, relief: boolean) {
       const a = side < 0 ? Math.PI + 0.35 : -0.35;
       for (let p = 0; p < 7; p++) {
         const u = (p + 0.5) / 7;
-        leaf(ctx, cx + Math.cos(a) * len * u * 0.9, y + Math.sin(a) * len * u * 0.9, a + side * 0.9, len * 0.2 * (1.2 - u), len * 0.07 * (1.2 - u) + 2, 64 + r() * 12, 84 + r() * 10, 0.6, 28, relief);
+        leaf(ctx, cx + Math.cos(a) * len * u * 0.9, y + Math.sin(a) * len * u * 0.9, a + side * 0.9, len * 0.2 * (1.2 - u), len * 0.07 * (1.2 - u) + 2, 59 + r() * 11, 72 + r() * 10, 0.6, 26, relief);
       }
     }
   }
@@ -500,11 +501,45 @@ export function createBarkTextures(seed: number, specularAA = false) {
       }
     }
   }
+  lichenBands(ctx, W, H, rng(seed, 0x51ce));
   const texture = new THREE.CanvasTexture(c);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
   texture.anisotropy = 4;
   return { albedo: texture, normal };
+}
+
+/** Broad, broken lichen and weathering bands (A). The normal map fades out by 14-20 m, so mid-distance trunks keep
+ * their tonal breakup only through albedo. Each band covers part of the circumference and breaks into separate dabs,
+ * so no full-width stripe repeats down the trunk. Pale and dark patches alternate to keep the mean near BARK_MEAN.
+ * Its own stream: the ridge and fleck draws above stay as they were. */
+function lichenBands(ctx: Ctx, W: number, H: number, r: () => number) {
+  for (let band = 0; band < 11; band++) {
+    const pale = band % 2 === 0;
+    const y0 = (band + r() * 0.8) * H / 11, x0 = r() * W, span = W * (0.3 + r() * 0.5);
+    const tall = 16 + r() * 34, alpha = pale ? 0.1 + r() * 0.08 : 0.08 + r() * 0.06;
+    const rgb = pale ? '184, 186, 164' : '74, 70, 52';
+    const dabs = 5 + Math.floor(r() * 5);
+    for (let d = 0; d < dabs; d++) {
+      // About one dab in four is left out, which breaks the band into patches.
+      const skip = r() < 0.26;
+      const x = x0 + span * d / dabs + (r() - 0.5) * 10, y = y0 + (r() - 0.5) * tall * 0.7;
+      const rx = span / dabs * (0.7 + r() * 0.6), ry = tall * (0.35 + r() * 0.4);
+      if (skip) continue;
+      for (const dx of [0, -W, W]) for (const dy of [0, -H, H]) {
+        ctx.save();
+        ctx.translate(x + dx, y + dy);
+        ctx.scale(1, ry / rx);
+        const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+        grad.addColorStop(0, `rgba(${rgb}, ${alpha.toFixed(3)})`);
+        grad.addColorStop(0.6, `rgba(${rgb}, ${(alpha * 0.55).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(${rgb}, 0)`);
+        ctx.fillStyle = grad;
+        ctx.beginPath(); ctx.arc(0, 0, rx, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
 }
 
 function barkNormal({ width: W, height: H, data: d }: ImageData, specularAA: boolean, strength = 3.2): THREE.DataTexture {

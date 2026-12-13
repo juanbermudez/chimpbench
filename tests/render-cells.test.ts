@@ -102,7 +102,7 @@ test('hysteresis: a cell joins inside GUARD_IN and leaves only beyond GUARD_OUT'
 import { createCuller } from '../src/render/env/cells';
 import { Owner, createSharedUniforms, patchMaterial, prefixUploader, rng, type PatchOptions } from '../src/render/env/shared';
 import { leafMips, shootHull } from '../src/render/env/textures';
-import { barkWraps, createFeeding, crownTag, selectedBranch, shootFrame, vegetationFromTextures, type FeedSource } from '../src/render/env/vegetation';
+import { NEAR_LITTER, barkWraps, createFeeding, crownTag, selectedBranch, shootFrame, vegetationFromTextures, type FeedSource } from '../src/render/env/vegetation';
 import { createWorld } from '../src/simulation';
 
 function patched(material: THREE.Material) {
@@ -234,7 +234,7 @@ test('leaf lighting, signed frame, coverage, crop and depth use matching wind an
   const crown = patched(kit.leafMaterial), depth = patched(kit.leafDepth);
   assert.match(kit.leafMaterial.customProgramCacheKey(), /:w7-fruit-tint:v2$/);
   assert.match(kit.leafDepth.customProgramCacheKey(), /:depth$/);
-  assert.match(kit.fruitMaterial.customProgramCacheKey(), /:w7-cluster-v2$/);
+  assert.match(kit.fruitMaterial.customProgramCacheKey(), /:w7-cluster-v3$/);
   assert.match(kit.fallenMaterial.customProgramCacheKey(), /:fallen-v1$/);
   for (const m of [kit.leafMaterial, kit.shrubMaterial]) {
     const s = patched(m), fs = s.fragmentShader;
@@ -374,7 +374,9 @@ test('rooted blade profiles preserve seed draws, bounds, fern and litter UVs and
       for (let k = 0; k < 6; k++) random();
     }
   }
-  assert.equal(kit.near.litter.count, 3000);
+  // H moved 400 of the old 3000 sprays to the trunk bases (vegetation.ts root-litter).
+  assert.equal(kit.near.litter.count, NEAR_LITTER);
+  assert.equal(NEAR_LITTER, 2600);
   const uv = kit.frond.getAttribute('uv');
   assert.ok(uv.array.every(v => v >= 0 && v <= 0.5));
   assert.ok(kit.frond.getAttribute('aBlade').array.every(v => v === 0));
