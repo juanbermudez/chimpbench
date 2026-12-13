@@ -121,7 +121,7 @@ export interface FieldFruitUniform extends THREE.IUniform<THREE.Texture> {
 export function biomeEffects(search = typeof location === 'undefined' ? '' : location.search) {
   const ids = new URLSearchParams(search).get('biome')?.toLowerCase().split(',') ?? [];
   const on = (id: string) => ids.includes('all') || ids.includes(id);
-  return { wood: on('b4'), specularAA: on('b10'), relief: on('b12'), transmission: +on('b2'),
+  return { proxies: on('b1'), wood: on('b4'), specularAA: on('b10'), relief: on('b12'), transmission: +on('b2'),
     contact: +on('b7'), water: +on('b8'), pcss: +on('b9') };
 }
 

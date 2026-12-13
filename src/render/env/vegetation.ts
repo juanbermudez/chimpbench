@@ -3,6 +3,7 @@ import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometr
 import { simplex2d } from 'math/noise';
 import type { Quality, Tree, World } from '../../types';
 import type { DrawnAct } from '../creatures/drawn';
+import { hash01 } from '../creatures/util';
 import { biomeEffects, BARK_MEAN, MAX_FEED, WATER_LEVEL, HEIGHT_HALF, prefixUploader, ScalarUniform, Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
 import { FIELD_GROUND_HALF, type Terrain } from './terrain';
 import { createBarkTextures, createLeafAtlas, createLeafDetail, shootHull } from './textures';
@@ -304,9 +305,10 @@ export interface FeedSource {
 
 interface Limb { a: THREE.Vector3; b: THREE.Vector3; r: number; endRadius?: number }
 export interface RootFin { angle: number; amplitude: number; height: number }
+interface BoleSurface { heights: number[]; radii: Float32Array; sides: number }
 interface Bole {
   x: number; z: number; g: number; lx: number; lz: number; midY: number; topY: number; girth: number;
-  cr: number; cg: number; cb: number; fins: RootFin[];
+  cr: number; cg: number; cb: number; fins: RootFin[]; surface?: BoleSurface;
 }
 
 /** Taper and angular flare in metres. Mesh rings and contact queries
@@ -320,13 +322,31 @@ export function woodRadius(r: number, t: number, endRadius?: number, fins?: read
   return radius;
 }
 
+// Between the baked samples the surface is planar on each triangle. In
+// the basis of the two adjacent radial spokes, a horizontal slice goes
+// from the left edge through the sweepIndices diagonal to the right edge.
+function surfaceRadius({ heights, radii, sides }: BoleSurface, y: number, angle: number) {
+  let j = 0;
+  while (j+2 < heights.length && y > heights[j+1]) j++;
+  const t = THREE.MathUtils.clamp((y-heights[j])/(heights[j+1]-heights[j]),0,1);
+  const step = 2*Math.PI/sides, spoke = Math.floor(angle/step);
+  const k = j*(sides+1)+(spoke%sides+sides)%sides;
+  const l0 = radii[k], r0 = radii[k+1], l1 = radii[k+sides+1], r1 = radii[k+sides+2];
+  // Ray coefficients along those spokes. The diagonal crosses (t*l1, (1-t)*r0).
+  const theta = angle-spoke*step, a = Math.sin(step-theta), b = Math.sin(theta);
+  return Math.sin(step) * (b*t*l1 <= a*(1-t)*r0
+    ? ((1-t)*l0+t*l1)/(a+b*l0/r0)
+    : ((1-t)*r0+t*r1)/(b+a*r1/l1));
+}
+
 function boleAt(t: Bole, y: number, angle: number, out: THREE.Vector4) {
   const upper = y >= t.midY;
   const a = upper ? t.midY : t.g-0.5, b = upper ? t.topY : t.midY;
   const u = THREE.MathUtils.clamp((y-a)/(b-a),0,1);
   const k = upper ? 0.45+0.55*u : 0.45*u;
   const r = t.girth*(upper ? 0.7 : 1);
-  return out.set(t.x+t.lx*k,y,t.z+t.lz*k,woodRadius(r,u,0.7*r,t.fins,y-t.g,angle));
+  const radius = t.surface ? surfaceRadius(t.surface,y,angle) : woodRadius(r,u,0.7*r,t.fins,y-t.g,angle);
+  return out.set(t.x+t.lx*k,y,t.z+t.lz*k,radius);
 }
 
 interface Ring { centre: THREE.Vector3; radius: number }
@@ -378,6 +398,8 @@ function bakeSweep(sweep: Sweep, sides: number, data: Float32Array, first: numbe
   const axis = new THREE.Vector3(0,1,0), next = new THREE.Vector3(), rotation = new THREE.Quaternion();
   const side = new THREE.Vector3(1,0,0), binormal = new THREE.Vector3(0,0,1);
   const v = new THREE.Vector3(), section = new THREE.Vector4();
+  // Retain the same woodRadius samples for grips, including the seam.
+  const radii = bole ? new Float32Array(rings.length*row) : undefined;
   const wraps = barkWraps(bole?.girth ?? rings[1].radius);
   let bound = 0, arc = 0;
   for (let j = 0; j < rings.length; j++) {
@@ -394,12 +416,14 @@ function bakeSweep(sweep: Sweep, sides: number, data: Float32Array, first: numbe
     for (let i = 0; i <= sides; i++) {
       const angle = i%sides*2*Math.PI/sides;
       const radius = bole ? boleAt(bole,p.y,angle,section).w : ring.radius;
+      if (radii) radii[j*row+i] = radius;
       v.subVectors(p,origin).addScaledVector(side,Math.cos(angle)*radius).addScaledVector(binormal,Math.sin(angle)*radius);
       bound = Math.max(bound,v.lengthSq());
       const o = (first+j*row+i)*8;
       v.toArray(data,o); data[o+3] = wraps*i/sides; data[o+7] = arc*0.32;
     }
   }
+  if (bole && radii) bole.surface = { heights: rings.map(r => r.centre.y), radii, sides };
   bound = Math.sqrt(bound) || 1;
   matrix.makeScale(bound,bound,bound).setPosition(origin);
   const axial = new THREE.Vector3(), around = new THREE.Vector3();
@@ -472,7 +496,7 @@ export interface Vegetation {
   branchAnchor(treeId: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean;
   updateFeeding(world: World, source: FeedSource | null, focus: THREE.Vector3, dt: number, reducedMotion: boolean): void;
   /** Axis at y and bark radius in out.w. Angle runs from +X toward +Z.
-   * With no angle, use the closest posed grip or the +X meridian. */
+   * With no angle, prefer a posed grip, then a lone climber, then +X. */
   trunkAt(treeId: number, y: number, out: THREE.Vector4, angle?: number): boolean;
   /** Stage W11: the point on the axis of the tree's crown limbs nearest (x, y, z), with that limb's radius there in
    * out.w. False for a tree this forest does not draw, or one with no limbs. */
@@ -773,7 +797,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const limbsByTree = new Map<number, Limb[]>();
   // Two tapers and the seeded root profile for each simulated tree.
   const trunkByTree = new Map<number, Bole>();
-  const sweepWood = opts.sweptWood ?? biomeEffects().wood;
+  const effects = biomeEffects();
+  const sweepWood = opts.sweptWood ?? effects.wood;
   const boles: Sweep[] = [], knees: Sweep[] = [];
   const segments = new Map<number, Limb[]>();
   const trunks: Inst[] = []; const limbs: Inst[] = []; const fins: Inst[] = [];
@@ -1264,8 +1289,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   if (field) yield;
   // Cell culling (cells.ts): colour copies for the camera, shadow-only twins for the sun; pads cover wind sway.
   const rings = new Map<CulledKind, ReturnType<typeof shadowRings>>();
-  function register(kind: CulledKind, proxy: THREE.BufferGeometry) {
-    rings.set(kind,shadowRings(kind,culler,proxy,owner));
+  function register(kind: CulledKind, makeProxy: () => THREE.BufferGeometry) {
+    if (effects.proxies) rings.set(kind,shadowRings(kind,culler,makeProxy(),owner));
   }
   function woodProxy(sides: number, taper: number) {
     const r = Math.sqrt(2*Math.PI/(sides*Math.sin(2*Math.PI/sides)));
@@ -1299,25 +1324,27 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       if (field && i%96 === 95) yield;
     }
     group.add(mesh);
-    const proxy = new THREE.BufferGeometry();
-    proxy.setAttribute('position',geometry.attributes.position);
-    proxy.setIndex(sweepIndices(sides,name === 'boles' ? [0,3,5,6] : [0,3,6],2));
-    register(culler.add(mesh,{ pad: 0.15 }),proxy);
+    register(culler.add(mesh,{ pad: 0.15 }), () => {
+      const proxy = new THREE.BufferGeometry();
+      proxy.setAttribute('position',geometry.attributes.position);
+      proxy.setIndex(sweepIndices(sides,name === 'boles' ? [0,3,5,6] : [0,3,6],2));
+      return proxy;
+    });
   }
   yield* addSweeps(boles,20,'boles');
   yield* addSweeps(knees,8,'knees');
   // Alpha-tested foliage draws after opaque surfaces (Apple GPUs can defer hidden opaque fragments, not tested ones).
-  register(culler.add(trunkMesh, { pad: 0.5 }),woodProxy(8,0.7));
-  register(culler.add(limbMesh, { pad: 1 }),woodProxy(5,0.55));
-  register(culler.add(finMesh, { pad: 0.3 }),buttressGeometry(2));
+  register(culler.add(trunkMesh, { pad: 0.5 }), () => woodProxy(8,0.7));
+  register(culler.add(limbMesh, { pad: 1 }), () => woodProxy(5,0.55));
+  register(culler.add(finMesh, { pad: 0.3 }), () => buttressGeometry(2));
   if (field) yield;
   for (const [cell,mesh] of crownMeshes.entries()) {
-    register(culler.add(mesh, { pad: 1.56 }),shadowLobe(cell,5,shootCoverage(leafMaterial.map!,cell)));
+    register(culler.add(mesh, { pad: 1.56 }), () => shadowLobe(cell,5,shootCoverage(leafMaterial.map!,cell)));
     mesh.renderOrder = 1;
     if (field) yield;
   }
   const shrubKind = culler.add(shrubMesh, { pad: 1, maxDist: SHRUB_FAR });
-  register(shrubKind,shadowLobe(1,4,shootCoverage(shrubMaterial.map!,1)));
+  register(shrubKind, () => shadowLobe(1,4,shootCoverage(shrubMaterial.map!,1)));
   const shadowBatches = Array.from(rings.values());
   culler.add(frondMesh, { pad: 0.5, maxDist: PLANT_FAR });
   culler.add(herbMesh, { pad: 0.5, maxDist: PLANT_FAR });
@@ -1411,12 +1438,13 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   let canopyMean = 0;
   for (let i = 1; i < allLobes.length; i += 5) canopyMean += allLobes[i];
   canopyMean /= Math.max(1, allLobes.length/5);
-  let contactCamera: THREE.Camera | undefined;
+  let contactActive = false;
   let proxies: PoseSnapshot | undefined;
   const updateFeeding: Vegetation['updateFeeding'] = (worldNow, source, focus, dt, reducedMotion) => {
-    const pos = contactCamera?.position;
+    // The default close orbit puts the lens about 10 m from the subject.
+    // Keep the 6 m half-span centred on the rig's world-space target.
     proxies = source?.keptProxies?.();
-    kit.contacts.update(pos?.x ?? 0, pos?.z ?? 0, pos ? proxies : undefined, terrain.walkable);
+    kit.contacts.update(focus.x, focus.z, contactActive ? proxies : undefined, terrain.walkable);
     feed(worldNow, source, focus, dt, reducedMotion);
   };
 
@@ -1426,7 +1454,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   function update(worldNow: World, quality: Quality, daylight = 1, perspective = false, view?: FruitView) {
     if (view) for (const batch of shadowBatches) batch.update(view.camera,perspective);
     uniforms.uCanopyHeight.value = canopyMean;
-    contactCamera = perspective && quality === 'high' ? view?.camera : undefined;
+    contactActive = perspective && quality === 'high' && !!view;
     if (view && group.parent instanceof THREE.Scene) kit.contacts.attach(group.parent, view.camera);
     fruitGlow.value = 0.02 + daylight * 0.2;
     // E9: life-size clusters in perspective (the strategy view keeps them large enough to read as food).
@@ -1522,6 +1550,17 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
               best = d;
             }
           }
+        }
+      }
+      // Before the first pose, mirror placeGrounded's approach direction
+      // only if a single climber can be identified from the host tree.
+      if (angle === undefined && t.surface && y < t.g+2.4) {
+        for (let i = 0; i < world.chimps.length; i++) {
+          const c = world.chimps[i];
+          if (!c.alive || c.action !== 'climb' || c.targetId !== treeId) continue;
+          if (angle !== undefined) { angle = undefined; break; }
+          const dx = c.position[0]-t.x, dz = c.position[2]-t.z;
+          angle = dx*dx+dz*dz < 0.05**2 ? Math.PI/2-hash01(c.id,41)*2*Math.PI : Math.atan2(dz,dx);
         }
       }
       boleAt(t,y,angle ?? 0,out);

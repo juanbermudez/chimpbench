@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import { createCuller, createGrid } from '../src/render/env/cells';
-import { POINT } from '../src/render/env/camera-rules';
+import { POINT, type PoseSnapshot } from '../src/render/env/camera-rules';
 import { createOccluderTable } from '../src/render/env/occluders';
 import { createOverviewCanopy } from '../src/render/env/overview';
 import { Owner, biomeEffects, createSharedUniforms, patchMaterial } from '../src/render/env/shared';
@@ -25,6 +25,13 @@ function fixture() {
   const ground = createGroundMaterial(u,owner,{ albedo: t, normal: t, mean: new THREE.Vector4() },t);
   return { owner, t, u, kit, ground };
 }
+
+test('the lighter outer shadow casters require a B1 opt-in', () => {
+  assert.equal(biomeEffects('').proxies,false);
+  assert.equal(biomeEffects('?biome=b4,b7').proxies,false);
+  assert.equal(biomeEffects('?biome=b1').proxies,true);
+  assert.equal(biomeEffects('?biome=all').proxies,true);
+});
 
 test('outer lobes conserve estimated projected coverage on two perpendicular cards', () => {
   for (const [cell,cards,coverage] of [[0,5,0.24],[1,5,0.14],[1,4,0.1]]) {
@@ -105,7 +112,8 @@ test('root fins decay by their own scales and the knee bridges 0.55r to 0.70r', 
 test('actual swept rings agree with trunk and limb contacts, including UV seams and the five-argument perch', () => {
   const { owner, u, kit } = fixture(), culler = owner.own(createCuller());
   const tree: Tree = { id: 7, species: 'Ficus mucuso', common: 'fig', position: [0,0,0], height: 23, canopy: 5, fruit: 1, maxFruit: 1 };
-  const world = { trees: [tree], seed: 48 } as World;
+  const climber = { id: 2, alive: true, action: 'climb', targetId: tree.id, position: [0,0.5,-0.4] };
+  const world = { trees: [tree], seed: 48, chimps: [climber] } as unknown as World;
   const terrain = { height: () => 2, riverDistance: () => 0, river: { width: 4 }, trailAt: () => 0 } as unknown as Terrain;
   const veg = createVegetation(world,terrain,u,owner,createOccluderTable(),culler,{ kit, sweptWood: true });
   const hit = new THREE.Vector4(), centre = new THREE.Vector3(), perch = new THREE.Vector3();
@@ -131,11 +139,25 @@ test('actual swept rings agree with trunk and limb contacts, including UV seams 
           else assert.ok(veg.limbNear(tree.id,centre.x,centre.y,centre.z,hit));
           const actual = v.distanceTo(new THREE.Vector3(hit.x,hit.y,hit.z));
           assert.ok(Math.abs(actual-hit.w)<2e-5, `${name} ${j} ring ${ring}: ${actual} vs ${hit.w}`);
+          if (name === 'boles' && ring < 6) {
+            // Both face interiors on either side of the diagonal, including the UV seam.
+            const next = k+(sides+1)*8;
+            for (const corner of [k,next+8]) {
+              const sample = point(next).add(point(k+8)).add(point(corner)).multiplyScalar(1/3).applyMatrix4(m);
+              veg.trunkAt(tree.id,sample.y,hit,0);
+              const dx = sample.x-hit.x, dz = sample.z-hit.z;
+              veg.trunkAt(tree.id,sample.y,hit,Math.atan2(dz,dx));
+              assert.ok(Math.abs(Math.sqrt(dx*dx+dz*dz)-hit.w)<2e-5,`face ${ring}/${i}`);
+            }
+          }
         }
       }
     }
   }
   const expected = new THREE.Vector4(), points = new Float64Array(27);
+  veg.trunkAt(tree.id,2.35,expected,-Math.PI/2);
+  assert.ok(veg.trunkAt(tree.id,2.35,hit));
+  assert.deepEqual(hit,expected);
   veg.trunkAt(tree.id,2.35,expected,Math.PI/2);
   points.set([expected.x,expected.y,expected.z+expected.w],POINT.handL);
   const row = { id: 2, hostTree: tree.id, size: 1, ageS: 0, low: false, carried: false, points };
@@ -174,6 +196,35 @@ test('the pinned directional chunk gates leaf wrap and transmission with the key
   assert.ok(s.fragmentShader.includes('vogelDiskSample(j,8,phi)') && s.fragmentShader.includes('smoothstep(reach,reach+0.75'));
   u.uPcssWeight.value = 0;
   assert.equal(patched(ground).fragmentShader,s.fragmentShader);
+  owner.dispose();
+});
+
+test('close contact follows the subject even with another planted animal near the lens', () => {
+  const { owner, u, kit } = fixture(), culler = owner.own(createCuller());
+  const world = { trees: [], chimps: [], seed: 48 } as unknown as World;
+  const terrain = { height: () => 2, walkable: () => 2, riverDistance: () => 0, river: { width: 4 }, trailAt: () => 0 } as unknown as Terrain;
+  const veg = createVegetation(world,terrain,u,owner,createOccluderTable(),culler,{ kit });
+  const focus = new THREE.Vector3(-20.03,2.5,49.1), camera = new THREE.PerspectiveCamera();
+  camera.position.copy(focus).add(new THREE.Vector3(10.04,4.47,0));
+  const view = { camera, viewH: 900, on: false };
+  const pose = (id: number, pos: THREE.Vector3) => {
+    const points = new Float64Array(27);
+    points.set([pos.x,2,pos.z],POINT.origin);
+    points.set([pos.x-0.12,2.08,pos.z+0.19],POINT.footL);
+    return { id, hostTree: -1, size: 1, ageS: 0, low: false, carried: false, points };
+  };
+  const rows = [pose(1,camera.position),pose(2,focus)];
+  const source = { getPosition: () => false, keptProxies: () => ({ serial: 1, count: 2, rows }) };
+  veg.update(world,'high',1,true,view);
+  veg.updateFeeding(world,source,focus,0,false);
+  const rect = u.uContactRect.value, data = kit.contacts.mesh.instanceMatrix.array;
+  assert.equal(kit.contacts.mesh.count,1);
+  assert.ok(Math.abs(rect.x-focus.x) <= 12/512 && Math.abs(rect.y-focus.z) <= 12/512);
+  assert.ok(Math.abs(data[0]+rect.x-rows[1].points[POINT.footL]) < 1e-6);
+  assert.ok(Math.abs(data[1]+rect.y-rows[1].points[POINT.footL+2]) < 1e-6);
+  veg.update(world,'high',1,false,view);
+  veg.updateFeeding(world,source,focus,0,false);
+  assert.equal(kit.contacts.mesh.count,0);
   owner.dispose();
 });
 
@@ -257,15 +308,19 @@ if (process.env.MGOGO_BIOME_WEBGL === '1') test('warmed close, RTS and field pro
     executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     args: ['--use-angle=metal','--enable-gpu','--ignore-gpu-blocklist'] });
   try {
-    for (const params of ['view=close&advance=2','view=rts','view=rts&profile=field']) {
+    for (const params of ['view=close&advance=2&biome=all','view=rts&biome=all','view=rts&profile=field&biome=all','view=rts']) {
       const page = await browser.newPage({ viewport: { width: 760, height: 475 } });
       await page.route('http://biome.test/**', (route: { fulfill(options: object): Promise<void> }) =>
         route.fulfill({ contentType: 'text/html', body: '<div id="view" style="position:absolute;inset:0"></div><div id="hud"></div>' }));
-      await page.goto('http://biome.test/?biome=all&quality=high&auto=0&pause=1&hour=13&seed=48&'+params);
+      await page.goto('http://biome.test/?quality=high&auto=0&pause=1&hour=13&seed=48&'+params);
       await page.addScriptTag({ content: code });
       await page.waitForFunction('window.__scene?.getDiagnostics().triangles > 0');
-      const audit = await page.evaluate(() => {
-        type Handle = { renderer: THREE.WebGLRenderer; uniforms: ReturnType<typeof createSharedUniforms> };
+      const audit = await page.evaluate((point: typeof POINT) => {
+        type Handle = {
+          renderer: THREE.WebGLRenderer; scene: THREE.Scene; uniforms: ReturnType<typeof createSharedUniforms>;
+          rig: { camera: THREE.Camera; target: THREE.Vector3; subjectIds: number[] };
+          creatures: { keptProxies(): PoseSnapshot }; terrain: Terrain;
+        };
         const h = (document.querySelector('canvas') as HTMLCanvasElement & { __env: Handle }).__env;
         const gl = h.renderer.getContext() as WebGL2RenderingContext;
         const types: number[] = [gl.SAMPLER_2D, gl.SAMPLER_CUBE, gl.SAMPLER_2D_SHADOW, gl.SAMPLER_CUBE_SHADOW,
@@ -283,13 +338,42 @@ if (process.env.MGOGO_BIOME_WEBGL === '1') test('warmed close, RTS and field pro
           max = Math.max(max,count);
           programs++;
         }
-        return { max, programs, stamp: h.uniforms.uContactRect.value.w, pitch: h.uniforms.uShadowPitch.value, error: gl.getError() };
-      });
+        const rect = h.uniforms.uContactRect.value, target = h.rig.target, camera = h.rig.camera.position;
+        const orbit = Math.sqrt((target.x-camera.x)**2 + (target.z-camera.z)**2);
+        const offset = Math.max(Math.abs(target.x-rect.x),Math.abs(target.z-rect.y));
+        let print = 0;
+        if (rect.w) {
+          const poses = h.creatures.keptProxies();
+          const subject = poses.rows.slice(0,poses.count).find(row => row.id === h.rig.subjectIds[0]);
+          if (!subject) throw new Error('Missing followed pose');
+          const previous = h.renderer.getRenderTarget();
+          const rt = h.uniforms.uContactStamp.value.renderTarget as THREE.WebGLRenderTarget;
+          const rgba = new Uint8Array(4);
+          h.renderer.setRenderTarget(rt);
+          for (const k of [point.handL,point.handR,point.footL,point.footR,point.hips]) {
+            const p = subject.points, x = p[k], z = p[k+2];
+            const gap = (p[k+1]-h.terrain.walkable(x,z))/subject.size;
+            const ix = Math.floor(((x-rect.x)*rect.z+0.5)*rt.width);
+            const iz = Math.floor(((z-rect.y)*rect.z+0.5)*rt.height);
+            if (gap < -0.04 || gap > 0.205 || ix < 0 || iz < 0 || ix >= rt.width || iz >= rt.height) continue;
+            gl.readPixels(ix,iz,1,1,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
+            print = Math.max(print,rgba[0]);
+          }
+          h.renderer.setRenderTarget(previous);
+        }
+        const proxies = !!h.scene.getObjectByName('crowns-0-shadow-inner');
+        return { max, programs, stamp: rect.w, orbit, offset, print, proxies, pitch: h.uniforms.uShadowPitch.value, error: gl.getError() };
+      },POINT);
       console.log(params,audit);
       assert.ok(audit.programs > 0 && audit.max > 0 && audit.max <= 12);
       assert.equal(audit.error,0);
       assert.ok(audit.pitch > 0);
       assert.equal(audit.stamp,Number(params.startsWith('view=close')));
+      if (params.startsWith('view=close')) {
+        assert.ok(audit.orbit > 6.4 && audit.offset <= 12/512);
+        assert.ok(audit.print > 0,'no stamp at the followed animal');
+      }
+      assert.equal(audit.proxies,params.includes('biome=all'));
       await page.close();
     }
   } finally {
