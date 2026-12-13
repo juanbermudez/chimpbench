@@ -27,6 +27,7 @@ const SPLASH_MAX = { high: 2600, medium: 1600, low: 700 } as const;
 export interface Weather {
   group: THREE.Group;
   update(frame: EnvFrame): void;
+  suppressShafts(on: boolean): void;
   /** Field view: sun shafts move to the new window's canopy gaps (C5b). */
   setShafts(sites: THREE.Vector3[]): void;
 }
@@ -52,6 +53,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   rainGeometry.instanceCount = 0;
   const rainUniforms = {
     uTime: uniforms.uTime, uHeight: uniforms.uHeight, uHeightHalf: uniforms.uHeightHalf, uOrigin: uniforms.uOrigin,
+    uGround: uniforms.uGround, uGroundHalf: uniforms.uGroundHalf, uKeyDir: uniforms.uKeyDir, uKeyColor: uniforms.uKeyColor,
     uBoxCenter: { value: new THREE.Vector3() }, uBoxSize: { value: new THREE.Vector3(80, 40, 80) },
     uWindVec: { value: new THREE.Vector3() }, uFall: { value: 11 }, uLength: { value: 0.9 },
     uPixelWorld: new ScalarUniform(0.1), uOrtho: { value: 1 }, uViewDir: { value: new THREE.Vector3() },
@@ -63,7 +65,9 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       attribute vec4 aSeed;
       uniform float uTime; uniform vec3 uBoxCenter; uniform vec3 uBoxSize; uniform vec3 uWindVec;
       uniform float uFall; uniform float uLength; uniform float uPixelWorld; uniform float uOrtho; uniform vec3 uViewDir;
-      varying vec2 vQ; varying float vFade;
+      uniform sampler2D uGround; uniform float uGroundHalf;
+      uniform vec3 uKeyDir, uKeyColor, uColor;
+      varying vec2 vQ; varying float vFade; varying vec3 vColor;
       ${HEIGHT_GLSL}
       void main() {
         float fall = uFall * ( 0.85 + aSeed.w * 0.3 );
@@ -73,23 +77,49 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
         p.xz = uBoxCenter.xz + mod( p.xz - uBoxCenter.xz + uBoxSize.xz * 0.5, uBoxSize.xz ) - uBoxSize.xz * 0.5;
         p.y = uBoxCenter.y - uBoxSize.y * 0.35 + y;
         float ground = max( groundAt( p.xz ), ${WATER_LEVEL.toFixed(2)} );
+        vec2 q = ( p.xz - uOrigin ) / ( 2.0 * uGroundHalf );
+        // Match envSkyVisibility outside the ground tile instead of extending its edge texels.
+        float cover = all( lessThanEqual( abs( q ), vec2( 0.5 ) ) ) ? texture2D( uGround, q + 0.5 ).b : 0.75;
+        float below = 1.0 - smoothstep( 2.0, 17.0, p.y - ground );
+        float openSky = 1.0 - smoothstep( 0.25, 0.70, cover ) * below;
+        vec4 mv = viewMatrix * vec4( p, 1.0 );
+        vec4 head = projectionMatrix * mv;
+        float depth = uOrtho > 0.5 ? dot( p - uBoxCenter, uViewDir ) : -mv.z;
+        float haze = uOrtho > 0.5 ? smoothstep( 40.0, 100.0, depth )
+          : smoothstep( ${HAZE_START_PERSPECTIVE.toFixed(1)}, 44.0, depth );
+        float fade = openSky * ( 1.0 - haze ) * smoothstep( 0.0, 3.0, uBoxSize.y - y );
+        if ( head.w <= 0.0 || fade <= 0.0 || p.y <= ground ) {
+          gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+          return;
+        }
         vec3 dir = normalize( vec3( uWindVec.x, - fall, uWindVec.z ) );
         vec3 view = uOrtho > 0.5 ? uViewDir : normalize( p - cameraPosition );
-        float pix = uOrtho > 0.5 ? uPixelWorld : uPixelWorld * length( p - cameraPosition );
-        vec3 side = normalize( cross( dir, view ) ) * max( pix * ( uOrtho > 0.5 ? 0.8 : 0.9 ), 0.004 );
-        // Streak length varies per drop so the rain reads as a volume, not a regular hatch.
+        float phase = max( dot( view, uKeyDir ), 0.0 );
+        vColor = uColor * ( 0.78 + 0.65 * phase * phase ) + uKeyColor * ( 0.15 + 0.8 * phase * phase );
+        // Project the falling axis, including the change in clip W along it. Bound the far endpoint
+        // in pixels even for a drop moving toward the lens, then extrude perpendicular in view XY.
+        vec3 axis = mat3( viewMatrix ) * dir;
+        float dw = -axis.z * ( 1.0 - uOrtho );
+        vec2 slope = axis.xy - mv.xy * ( dw / head.w );
+        float span = max( length( slope ), 1e-5 );
+        float pix = uPixelWorld * head.w;
         float len = max( uLength, pix * ( uOrtho > 0.5 ? 9.0 : 12.0 ) ) * ( 0.45 + aSeed.w * 1.1 );
-        vec3 world = p + dir * position.y * len + side * position.x;
-        vFade = smoothstep( ground, ground + 0.6, world.y ) * smoothstep( 0.0, 3.0, uBoxSize.y - y );
+        len = min( len, 30.0 * pix / max( 1e-5, span - 30.0 * uPixelWorld * dw ) );
+        float along = position.y * len;
+        mv.xyz += axis * along;
+        float unit = uPixelWorld * ( head.w + dw * along );
+        float halfWidth = min( 1.15 * unit, max( unit * mix( 0.9, 0.8, uOrtho ), 0.004 ) );
+        mv.xy += vec2( -slope.y, slope.x ) / span * halfWidth * position.x;
+        vFade = fade * smoothstep( ground, ground + 0.6, p.y + dir.y * along );
         vQ = position.xy;
-        gl_Position = projectionMatrix * viewMatrix * vec4( world, 1.0 );
+        gl_Position = projectionMatrix * mv;
       }`,
     fragmentShader: /* glsl */`
-      uniform vec3 uColor; uniform float uOpacity;
-      varying vec2 vQ; varying float vFade;
+      uniform float uOpacity;
+      varying vec2 vQ; varying float vFade; varying vec3 vColor;
       void main() {
         float a = ( 1.0 - abs( vQ.x ) ) * smoothstep( 0.0, 0.25, vQ.y ) * ( 1.0 - smoothstep( 0.55, 1.0, vQ.y ) );
-        gl_FragColor = vec4( uColor, a * uOpacity * vFade );
+        gl_FragColor = vec4( vColor, a * uOpacity * vFade );
       }`,
     // Billboards are built from view-dependent axes, so either winding can face the camera.
     // Single pass: three draws transparent double-sided materials twice (back faces, then front) and flags the
@@ -118,7 +148,7 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
     vertexShader: /* glsl */`
       attribute vec4 aSeed;
       uniform float uTime; uniform vec3 uBoxCenter; uniform vec3 uBoxSize; uniform float uPixelWorld; uniform float uSpeck;
-      varying vec2 vQ; varying float vAge;
+      varying vec2 vQ; varying float vAge, vPhase;
       ${HEIGHT_GLSL}
       float h1( float n ) { return fract( sin( n ) * 43758.5453 ); }
       void main() {
@@ -128,17 +158,23 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
         vec2 xz = uBoxCenter.xz + ( vec2( h1( cycle * 1.7 + aSeed.x * 91.0 ), h1( cycle * 2.3 + aSeed.y * 57.0 ) ) - 0.5 ) * uBoxSize.xz * 0.8;
         float y = max( groundAt( xz ), ${WATER_LEVEL.toFixed(2)} ) + 0.03;
         float r = mix( 0.04 + vAge * 0.12, max( 0.05, uPixelWorld * 1.6 ), uSpeck );
-        vQ = position.xy * 2.0 - vec2( 0.0, 1.0 );
+        vQ = vec2( position.x, position.y * 2.0 - 1.0 );
+        vPhase = 6.2831853 * fract( aSeed.x + cycle * 0.618 );
         vec3 world = vec3( xz.x + position.x * r, y, xz.y + ( position.y * 2.0 - 1.0 ) * r );
         gl_Position = projectionMatrix * viewMatrix * vec4( world, 1.0 );
       }`,
     fragmentShader: /* glsl */`
       uniform vec3 uColor; uniform float uOpacity; uniform float uSpeck;
-      varying vec2 vQ; varying float vAge;
+      varying vec2 vQ; varying float vAge, vPhase;
       void main() {
         float d = length( vQ );
         // Close: a thin, quickly fading ring plus a splash crown. Strategy view: a soft speck (rings read as glyphs).
         float ring = smoothstep( 0.8, 0.9, d ) * ( 1.0 - smoothstep( 0.92, 1.0, d ) ) * ( 1.0 - uSpeck );
+        if ( ring > 0.0 ) {
+          float angle = atan( vQ.y, vQ.x );
+          float rim = sin( 7.0 * angle + vPhase ) + 0.6 * sin( 11.0 * angle - vPhase );
+          ring *= smoothstep( -0.9, -0.15, rim );
+        }
         float core = ( 1.0 - smoothstep( 0.0, 0.45, d ) ) * ( 1.0 - smoothstep( 0.0, 0.3, vAge ) );
         gl_FragColor = vec4( uColor, ( ring * 0.45 + core * 0.6 ) * ( 1.0 - vAge ) * ( 1.0 - vAge ) * uOpacity );
       }`,
@@ -255,8 +291,10 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
   group.add(shafts);
 
   const viewDir = new THREE.Vector3();
+  let shaftTarget = 1, shaftWeight = 1;
   return {
     group,
+    suppressShafts(on) { shaftTarget = on ? 0 : 1; },
     setShafts(next) {
       const n = Math.min(SHAFT_CAP, next.length);
       for (let i = 0; i < n; i++) {
@@ -296,8 +334,8 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       rainGeometry.instanceCount = Math.floor(RAIN_MAX[frame.quality] * Math.min(1, rainAmount * 1.2) * (ortho ? 0.6 : 1));
       rain.visible = rainGeometry.instanceCount > 0;
       const lit = 0.25 + env.daylight * 0.75 + env.flash * 2;
-      rainUniforms.uColor.value.setRGB(0.66, 0.72, 0.78).multiplyScalar(lit * (ortho ? 1.0 : 1.0));
-      rainUniforms.uOpacity.value = ortho ? 0.3 : 0.3;
+      rainUniforms.uColor.value.setRGB(0.66, 0.72, 0.78).multiplyScalar(lit);
+      rainUniforms.uOpacity.value = 0.3;
       splashGeometry.instanceCount = Math.floor(SPLASH_MAX[frame.quality] * Math.min(1, rainAmount * 1.3));
       splashes.visible = splashGeometry.instanceCount > 0;
       splashUniforms.uOpacity.value = ortho ? 0.35 : 0.32;
@@ -317,7 +355,9 @@ export function createWeather(uniforms: SharedUniforms, shaftSites: THREE.Vector
       const sunUp = THREE.MathUtils.smoothstep(env.sunAltitude, 0.05, 0.25);
       const lowSun = 1 - THREE.MathUtils.smoothstep(env.sunAltitude, 0.5, 1.2) * 0.6;
       const haze = 0.35 + env.humidity * 0.35 + Math.max(0, 1 - Math.abs(env.hour - 7.5) / 2.5) * 0.5;
-      const shaftLevel = vfx && frame.quality !== 'low' ? sunUp * lowSun * haze * Math.pow(1 - env.cloud, 1.5) * (1 - env.rain) : 0;
+      shaftWeight = THREE.MathUtils.damp(shaftWeight, shaftTarget, 12, Math.max(0, frame.dt));
+      if (Math.abs(shaftWeight - shaftTarget) < 0.001) shaftWeight = shaftTarget;
+      const shaftLevel = vfx && frame.quality !== 'low' ? shaftWeight * sunUp * lowSun * haze * Math.pow(1 - env.cloud, 1.5) * (1 - env.rain) : 0;
       shaftUniforms.uIntensity.value = shaftLevel * (ortho ? 0.05 : 0.09);
       shaftUniforms.uOrtho.value = ortho;
       shafts.visible = shaftLevel > 0.01;

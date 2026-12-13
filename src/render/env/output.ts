@@ -6,6 +6,48 @@ export const INTERNAL_RATIO = { high: 1.2, medium: 1.0, low: 0.85 } as const;
 export const HIGH_STEP_RATIO = 1.05;
 export const MAX_NATIVE_RATIO = 2;
 
+// Count rendered intervals (not raw rAF callbacks). Each interval belongs to the window in which it ends.
+function missWindow() {
+  return { ends: new Float64Array(4096), missed: new Uint8Array(4096), head: 0, count: 0, misses: 0 };
+}
+
+export function createMissTracker() {
+  return { recent: missWindow(), recovery: missWindow(), elapsed: 0, steppedAt: 0, missShare: 0, highStep: false };
+}
+
+function addInterval(w: ReturnType<typeof missWindow>, now: number, span: number, missed: number) {
+  const capacity = w.ends.length;
+  while (w.count && (w.count === capacity || w.ends[w.head] <= now - span + 1e-6)) {
+    w.misses -= w.missed[w.head];
+    w.head = (w.head + 1) % capacity;
+    w.count--;
+  }
+  const index = (w.head + w.count) % capacity;
+  w.ends[index] = now;
+  w.missed[index] = missed;
+  w.misses += missed;
+  return w.misses / ++w.count;
+}
+
+/** True recommends HIGH_STEP_RATIO. Recovery needs a full six seconds at the reduced scale. */
+export function recordFrameInterval(s: ReturnType<typeof createMissTracker>, dtMs: number, budgetMs = 17.5): boolean {
+  if (!(dtMs > 0 && Number.isFinite(dtMs))) return s.highStep;
+  const now = s.elapsed += dtMs;
+  const missed = dtMs > budgetMs ? 1 : 0;
+  s.missShare = addInterval(s.recent, now, 2000, missed);
+  if (!s.highStep) {
+    if (now >= 2000 - 1e-6 && s.missShare > 0.05) {
+      s.highStep = true;
+      s.steppedAt = now;
+      s.recovery.count = s.recovery.misses = 0;
+    }
+  } else {
+    const share = addInterval(s.recovery, now, 6000, missed);
+    if (now - s.steppedAt >= 6000 - 1e-6 && share <= 0.02 && s.missShare <= 0.05) s.highStep = false;
+  }
+  return s.highStep;
+}
+
 export interface OutputSizes { native: number; internal: number; fsr: boolean; nativeW: number; nativeH: number; internalW: number; internalH: number }
 
 /**

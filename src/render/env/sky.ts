@@ -86,6 +86,10 @@ export interface SkyRig {
   readonly sunColor: THREE.Color;
   sunIntensity: number;
   wetDay: number;
+  shadowVis: number;
+  shadowTarget: number;
+  shadowFrozenOK: boolean;
+  keySource: 'sun' | 'moon';
   sky: Sky; key: THREE.DirectionalLight; envTexture: THREE.Texture | null; hemi: THREE.HemisphereLight; flash: THREE.DirectionalLight;
   fog: THREE.Fog; exposure: number; fogColor: THREE.Color; keyIntensity: number; twilight: number;
   update(frame: EnvFrame, renderer: THREE.WebGLRenderer, scene: THREE.Scene, perspective: boolean): void;
@@ -98,6 +102,8 @@ export interface SkyRig {
 }
 
 export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
+  const shadowVis = (uniforms as { uShadowVis?: { value: number } }).uShadowVis;
+  if (shadowVis) shadowVis.value = 1;
   const slot = (uniforms as { uCanopyBounce?: { value: THREE.Vector4 } }).uCanopyBounce;
   const canopyBounce = slot?.value ?? new THREE.Vector4(0, 0, 0, 0);
   const bounceY = 0.2126 * 0.76 + 0.7152 * 1.12 + 0.0722 * 0.54;
@@ -233,6 +239,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
 
   const rig: SkyRig = {
     canopyBounce, sunColor, sunIntensity: 0, wetDay: 0,
+    shadowVis: 1, shadowTarget: 1, shadowFrozenOK: false, keySource: 'sun',
     sky, key, hemi, flash, fog, exposure: 1, fogColor, keyIntensity: 3, envTexture: null, twilight: 0,
     update(frame, renderer, scene, perspective) {
       const env = frame.env;
@@ -298,12 +305,14 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
 
       // Key light: the sun by day, the moon by night; both dim together at twilight so the swap never pops.
       ramp(env, SUN_COLOR, sunColor);
-      const clearness = 1 - 0.85 * Math.pow(cloud, 1.6);
+      const clearness = 1 - 0.85 * Math.pow(THREE.MathUtils.clamp(cloud, 0, 1), 1.6);
       // Golden hour: keep most of the sun's strength down to ~2° so the warm low light lasts through 18:30–18:50.
       const sunI = 3.4 * (THREE.MathUtils.smoothstep(altDeg, -3.5, 3) * 0.72 + THREE.MathUtils.smoothstep(altDeg, 3, 22) * 0.28) * clearness * (1 - rain * 0.35);
       rig.sunIntensity = sunI;
       const moonI = (perspective ? 0.95 : 0.7) * env.moonLight * (1 - cloud * 0.8) * env.night;
-      if (sunI >= moonI) { keyColor.copy(sunColor); key.intensity = sunI; uniforms.uKeyDir.value.copy(env.sunDir); }
+      const previousSource = rig.keySource;
+      rig.keySource = sunI >= moonI ? 'sun' : 'moon';
+      if (rig.keySource === 'sun') { keyColor.copy(sunColor); key.intensity = sunI; uniforms.uKeyDir.value.copy(env.sunDir); }
       else { keyColor.setRGB(0.55, 0.66, 1.0); key.intensity = moonI; uniforms.uKeyDir.value.copy(env.moonDir); }
       rig.keyIntensity = key.intensity;
       key.color.copy(keyColor);
@@ -324,6 +333,18 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       hemi.color.lerp(tmpA.setHex(0xd9a07a), golden * 0.35);
       const skyLight = THREE.MathUtils.lerp((0.45 + env.moonLight * 0.35) * (perspective ? 1.6 : 1), 0.75, skyLum) * (1 + overcast * 0.6) * (1 + twilight * 0.9) * (1 + 0.08 * wetDay);
       hemi.intensity = skyLight + flashLevel * 2.5;
+      // Use the actual key and fill in both projections. A source change always releases a frozen map.
+      const beam = THREE.MathUtils.smoothstep(clearness, 0.20, 0.40);
+      const fillLuma = hemi.intensity * luma(hemi.color);
+      const contrast = key.intensity / Math.max(1e-5, key.intensity + fillLuma);
+      rig.shadowTarget = beam * THREE.MathUtils.smoothstep(contrast, 0.05, 0.12);
+      const dt = Number.isFinite(frame.dt) ? Math.max(0, frame.dt) : 1 / 60;
+      rig.shadowVis += (rig.shadowTarget - rig.shadowVis) * (1 - Math.exp(-dt / 0.6));
+      key.shadow.intensity = rig.shadowVis;
+      if (shadowVis) shadowVis.value = rig.shadowVis;
+      if (rig.keySource !== previousSource || rig.shadowTarget > 0.06 || rig.shadowVis >= 0.06) rig.shadowFrozenOK = false;
+      else if (rig.shadowVis < 0.04 && rig.shadowTarget <= 0.04) rig.shadowFrozenOK = true;
+
       // Dome floor: the radiance of a white card under this sky light plus a share of the sun, in the sky light's hue.
       const floorL = (1 - env.night) * (luma(hemi.color) * skyLight + SKY_FLOOR_SUN * luma(sunColor) * sunI) / Math.PI;
       (skyU.uSkyFloor.value as THREE.Color).copy(hemi.color).multiplyScalar(floorL / Math.max(1e-4, luma(hemi.color)));
