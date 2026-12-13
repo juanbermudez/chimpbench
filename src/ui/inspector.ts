@@ -176,7 +176,7 @@ function relationshipRows(ctx: Ctx, c: Chimp): RelRow[] {
 /** Plain-language hover detail for one relationship row. */
 function relTitle(ctx: Ctx, row: RelRow): string {
   const w = ctx.world(), r = row.r;
-  const parts = [`Bond ${pct(row.bond)}${row.tension !== null ? ` · tension ${pct(row.tension)}${row.tension >= (row.r?.rivalAt ?? RIVAL_TENSION_FALLBACK) ? ' (rival level)' : ''}` : ''}`];
+  const parts = [`${row.o.name} · ${ageText(row.o)} · ${actionVerb(row.o.action)}`, `Bond ${pct(row.bond)}${row.tension !== null ? ` · tension ${pct(row.tension)}${row.tension >= (row.r?.rivalAt ?? RIVAL_TENSION_FALLBACK) ? ' (rival level)' : ''}` : ''}`];
   if (r?.lastIncident) parts.push(`last ${r.lastIncident.kind} ${r.lastIncident.direction} ${ago(w, r.lastIncident.time)}`);
   const m = r?.counts.month, bits: string[] = [];
   if (m) {
@@ -215,7 +215,8 @@ function socialHtml(ctx: Ctx, c: Chimp): string {
     ${ego ? `<section class="soc-net">${ego}${relationLegend()}</section>` : ''}
     <section><h3 class="eyebrow">Relationships <span class="muted">0–100${hasTension ? ` · rival at ${Math.round((rows.find(x => x.r)?.r?.rivalAt ?? RIVAL_TENSION_FALLBACK) * 100)} tension` : ''}</span></h3>${rows.length ? `<div class="bonds-head${hasTension ? ' t' : ''}" aria-hidden="true"><span>Individual</span><span></span><span>Bond</span>${hasTension ? '<span>Tension</span>' : ''}</div><ol class="bonds${hasTension ? ' t' : ''}">${rows.map(b => {
       const rel = ctx.deps.relationOf(w, c, b.o), rival = (b.tension ?? 0) >= (b.r?.rivalAt ?? RIVAL_TENSION_FALLBACK);
-      return `<li><button data-select="${b.o.id}" title="${esc(relTitle(ctx, b))}"><span class="b-name"><em>${b.o.sex === 'male' ? '♂' : '♀'}</em>${esc(b.o.name)}</span><span class="rel ${relationClass(rel)}">${RELATION_LABEL[rel]}</span><span class="b-val">${bar(b.bond, `rel-${relationClass(rel)}`, 'Bond')}<b class="mono">${pct(b.bond)}</b></span>${b.tension !== null ? `<span class="b-val tension${rival ? ' rival' : ''}">${bar(b.tension, rival ? 'bad' : 'tension', 'Tension')}<b class="mono">${pct(b.tension)}</b></span>` : ''}</button></li>`;
+      const preview = esc(relTitle(ctx, b));
+      return `<li><button data-select="${b.o.id}" data-tip="${preview}" aria-description="${preview}"><span class="b-name"><em>${b.o.sex === 'male' ? '♂' : '♀'}</em>${esc(b.o.name)}</span><span class="rel ${relationClass(rel)}">${RELATION_LABEL[rel]}</span><span class="b-val">${bar(b.bond, `rel-${relationClass(rel)}`, 'Bond')}<b class="mono">${pct(b.bond)}</b></span>${b.tension !== null ? `<span class="b-val tension${rival ? ' rival' : ''}">${bar(b.tension, rival ? 'bad' : 'tension', 'Tension')}<b class="mono">${pct(b.tension)}</b></span>` : ''}</button></li>`;
     }).join('')}</ol>` : '<p class="subtle">No bonds above the noise floor yet. Bonds grow through grooming, play and shared travel.</p>'}</section>
     <section class="soc-ctx">
       ${allies.length ? `<h3 class="eyebrow">Coalition allies</h3><div class="ally-row">${allies.map(a => `<button class="pal" data-select="${a.id}">${icon('link')}${esc(a.name)}${a.alive ? '' : ' †'}</button>`).join('')}</div>` : ''}
@@ -341,6 +342,7 @@ export function createChimpPanel(root: HTMLElement, ctx: Ctx) {
         // Stand-in for the snapshot: the unit chip (square male, circle female, community colour, monogram).
         setText(chipEl.firstElementChild!, c.name.slice(0, 2)); setAttr(chipEl, 'data-sex', c.sex); setAttr(chipEl, 'data-size', SIZE[c.stage] ?? 'ad');
         if (t) shot.style.setProperty('--c', t.color);
+        setAttr(shot, 'data-tip', `Focus on ${c.name} · ${now}`);
         setAttr(shot, 'aria-label', `Focus the camera on ${c.name} (F)`);
       }
       if (!open) return;   // collapsed: the strip above is all there is to keep fresh

@@ -237,6 +237,8 @@ export interface CreatureFrame {
   closeView: boolean;
   /** Render quality tier; gates contact planting (high: LOD0+1, medium: LOD0, low: off). Default 'high'. */
   quality?: Quality;
+  /** False on a held shadow map. Older callers always refresh membership. */
+  shadowUpdate?: boolean;
   /** Optional canopy lens (strategy view): centre x, y (NDC), radius z (NDC y units), strength w; aspect = width / height.
    * Animals inside it render without the x-ray fill (outline only where still occluded). */
   lens?: THREE.Vector4; aspect?: number;
@@ -254,6 +256,8 @@ export interface CreatureLayer {
   getScale(id: number): number;
   /** Optional: up to out.length ground animals nearest (x, z) as (x, z, radius, 0), for understory parting. */
   bendSources?(x: number, z: number, out: THREE.Vector4[]): number;
+  /** Drawn ground contacts, four floats each (world x, z, radius in metres, weight). Returns the count. */
+  getGroundContacts?(out: Float32Array, max: number): number;
   keptProxies?(): PoseSnapshot | undefined;
   /**
    * Optional (keep-clear camera, docs/graphics-camera-plan.md §2.2): every rendered animal as a protected-target
@@ -300,6 +304,15 @@ export function advanceLod(a: LodState, next: number, dt: number, fade: boolean)
   }
   a.lodT = fade ? Math.min(LOD_FADE, a.lodT + dt) : LOD_FADE;
   return a.lodT < LOD_FADE ? Math.max(0.001, 1 - a.lodT / LOD_FADE) : 0;
+}
+
+/** Signed Bayer threshold for the opaque skin. On close shots the meshes
+ * can differ by several pixels. Bring the incoming one fully in before
+ * dissolving the old one, so a silhouette mismatch never exposes the forest.
+ * Shell tips still use the complementary weights for the whole transition. */
+export function bodyLodFade(k: number, incoming: boolean, protect: boolean) {
+  if (!protect) return incoming ? -k : k;
+  return incoming ? Math.min(0, 1 - 2 * k) : Math.min(1, 2 * k);
 }
 
 export function shellBuffer() {
@@ -356,6 +369,56 @@ function transitionTime(from: string, to: string): number {
 }
 // Arm and leg base heights (unit space) of the ground stance: a contact counts as planted only near them.
 const CONTACT_BASE = [0.13, 0.13, 0.08, 0.08];
+
+/** Read final FK positions from the same immutable rows used by the camera. The
+ * vertical gate also rejects a lifted seat during blends and unreachable IK. */
+export function writeGroundContacts(list: readonly Pick<Anim, 'id' | 'slot' | 'visible' | 'fade' | 'elevated' | 'carry' | 'posture' | 'out' | 'planted' | 'locks' | 'transfer'>[],
+  rows: readonly ReturnType<typeof proxyRow>[], terrain: Pick<CreatureContext, 'groundHeight'>, out: Float32Array, max: number) {
+  const limit = Math.min(Math.floor(max), Math.floor(out.length / 4));
+  let n = 0;
+  for (let i = 0; i < list.length && n < limit; i++) {
+    const a = list[i], row = rows[a.slot];
+    if (!a.visible || a.fade > 0.5 || a.carry || a.elevated > 0.05 || row.id !== a.id || a.out.v[PI.ground] < 0.5) continue;
+    const p = row.points, s = row.size;
+    for (let limb = -1; limb < 4 && n < limit; limb++) {
+      const seat = limb < 0;
+      if (seat ? a.posture !== Posture.seated :
+          !a.planted || a.locks[limb].state !== 1 || a.transfer.mask & (1 << limb) || a.out.v[PI.contact + limb] <= 0.5) continue;
+      const j = seat ? POINT.hips : POINT.handL + limb * 3;
+      const x = p[j], z = p[j + 2];
+      const gap = (p[j + 1] - terrain.groundHeight(x, z)) / s - (seat ? 0.13 : CONTACT_BASE[limb]);
+      const weight = (1 - a.fade) * (1 - smoothstep(0.025, 0.09, Math.abs(gap)));
+      if (!(weight > 0)) continue;
+      const o = n++ * 4;
+      out[o] = x; out[o + 1] = z; out[o + 2] = (seat ? 0.19 : limb < 2 ? 0.078 : 0.105) * s; out[o + 3] = weight;
+    }
+  }
+  return n;
+}
+
+/** Test the caster in light space, including off-camera bodies that project into
+ * the receiver slice at low sun. The slot buffer only changes on membership changes. */
+export function packShadowSlots(list: readonly Pick<Anim, 'slot' | 'bx' | 'by' | 'bz' | 'morph' | 'fade' | 'visible' | 'px'>[],
+  slots: THREE.InstancedBufferAttribute, bounds: THREE.Frustum | null, sphere: THREE.Sphere) {
+  let count = 0, changed = false;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a.fade > 0.5) continue; // same threshold as the depth pass
+    if (bounds) {
+      const s = a.morph.size;
+      sphere.center.set(a.bx, a.by + 0.5 * s, a.bz);
+      sphere.radius = 1.35 * s;
+      if (!bounds.intersectsSphere(sphere)) continue;
+    } else if (!a.visible && a.px <= 4) continue;
+    if (slots.array[count] !== a.slot) {
+      slots.array[count] = a.slot;
+      changed = true;
+    }
+    count++;
+  }
+  if (changed) slots.needsUpdate = true;
+  return count;
+}
 
 /** Per-animal render + animation state. Exposed read-only to overlay modules. */
 export interface Anim {
@@ -500,15 +563,19 @@ const PASSIVE = new Set(['rest', 'groom', 'forage', 'travel', 'follow', 'consort
 const DEFEND_OK = new Set(['submit', 'flee', 'rest', 'forage', 'groom', 'attack', 'play', 'travel', 'follow', 'beg', 'share', 'display', 'charge', 'pant-grunt', 'alarm', 'guard', 'consort', 'shelter', 'nurse']);
 
 /** Retain the night fill floor. In daylight the sky and the shadowed key carry the coat. */
-export function setChimpLight(u: ReturnType<typeof createChimpMaterials>['uniforms'], day: number, close: number, rain: number) {
+export function setChimpLight(u: ReturnType<typeof createChimpMaterials>['uniforms'], day: number, close: number, rain: number, keyHeight = 1) {
   const rim = (0.02 + 0.05 * day) * (0.6 + 0.4 * close) * 0.5;
   u.uRim.value.setRGB(0.95 * rim, 0.94 * rim, 0.92 * rim);
   // The forest hemisphere already brightens under overcast. Remove the extra
   // day lift as rain sets in, independently of the slower wet-coat response.
   const clear = 1 - clamp(1.25 * rain, 0, 1);
-  const fill = (0.175 + 0.21 * day * clear) * (0.65 + 0.35 * close);
+  // Near the horizon the warm sky is still bright but the trunk and litter
+  // are already dark. Reserve the extra opening light for a high key.
+  const overhead = smoothstep(0.16, 0.58, keyHeight);
+  const fill = (0.175 + 0.21 * overhead * day * clear) * (0.65 + 0.35 * close);
   const skyglow = 0.17 * (1 - day) * close;
   u.uFill.value.setRGB(fill + 0.65 * skyglow, 0.97 * fill + 0.85 * skyglow, 0.92 * fill + skyglow);
+  u.uSkyBounce.value = day * overhead * (0.06 + 2.1 * close * clear);
   u.uExposure.value = 1.075 + 0.04 * close * (1 - day * (1 - clear));
 }
 
@@ -568,6 +635,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   makeLod(buildChimpGeometry(0.033, true).geometry, 2);
   // Shadows come from a low-LOD proxy of every visible animal: its colour pass is clipped away in
   // the vertex shader, so only the shadow map pays for it and fine LODs skip the shadow pass.
+  // The cell culler places this camera before creatures.update. Standalone
+  // harnesses without the forest key retain the conservative screen-size fallback.
+  const key = scene.getObjectByName('key-light');
+  const lightCamera = key instanceof THREE.DirectionalLight ? key.shadow.camera : null;
+  const lightBounds = new THREE.Frustum(), lightMatrix = new THREE.Matrix4();
   const shadowGeo = new THREE.BufferGeometry();
   for (const name of ['position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC']) shadowGeo.setAttribute(name, loGeometry.getAttribute(name));
   shadowGeo.setIndex(loGeometry.getIndex());
@@ -637,10 +709,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const viewObserver = new ResizeObserver(entries => { const box = entries[0]?.contentRect; if (box) { view.w = box.width || view.w; view.h = box.height || view.h; } });
   viewObserver.observe(ctx.container);
   const props = createProps(group);
-  const selection = createSelection(group, ctx);
   const social = createSocial(group, ctx);
-  const labels = createLabels(ctx.container);
   const fx = createFX(group, ctx);
+  const selection = createSelection(group, ctx);
+  const labels = createLabels(ctx.container);
   const nests = createNests(group, ctx);
   const remains = createRemains(group, ctx); // stage ED (deadBody 1): bones; draws nothing with the switch off
   const prey = createPrey(group, ctx);
@@ -693,7 +765,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     return { contacts, clip: a.clip, gait: a.gait, regime: a.gs.regime, stride: a.gs.stride, f: a.gs.f, speed: a.speed / a.morph.size, moving: a.moving, planted: a.planted, size: a.morph.size, heading: a.heading, ...a.dbg };
   };
   let animClock = 0;
-  const pw = new Pw();
   const groomTargets = Array.from({ length: CAPACITY }, groomSnapshot);
   const pctx: PoseCtx = {
     t: 0, time: 0, phase: 0, speedU: 0, freq: 0, seed: 0, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
@@ -1856,7 +1927,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       pctx.pairSeed = hash01(Math.min(a.id, partner.id) * 7 + Math.max(a.id, partner.id), 5); pctx.pairT = animClock + pctx.pairSeed * 40;
     } else { pctx.hasTarget = false; pctx.hasBones = false; pctx.tdist = 99; pctx.tsize = 1; pctx.tx = pctx.ty = pctx.tz = 0; pctx.pairT = pctx.time; pctx.pairSeed = pctx.seed; }
     if (clip === 'wrestle') pctx.pairT = a.cues.roll.time;
-    pw.bind(a.cur).reset();
+    const pw = a.w.bind(a.cur).reset();
     (CLIPS[clip] ?? CLIPS.stand)(pw, pctx);
     // Stage W6: the intention movement of the decision beat (creatures/intention.ts; stylization), laid over the clip
     // in the last second before the body starts the act: a half rise before walking off, a sit-up or a weight shift.
@@ -2257,7 +2328,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // thickness out from the bark. mask: bit per limb (armL 1, armR 2, legL 4, legR 8).
   const T4 = new THREE.Vector4(), T4b = new THREE.Vector4();
   function trunkPoint(tree: World['trees'][number], y: number, out: THREE.Vector4): boolean {
-    if (ctx.trunkAt && ctx.trunkAt(tree.id, y, out)) return true;
+    // Read the local bark profile at every grip height (including root flare).
+    if (ctx.trunkAt?.(tree.id, y, out) && out.w > 0 && Number.isFinite(out.x + out.z + out.w)) return true;
     out.set(tree.position[0], y, tree.position[2], trunkRadius(tree));
     return false;
   }
@@ -2642,7 +2714,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // (The body's part of a scratch that is letting go: its own place and side, not those of whatever the schedule holds now.)
     const letting = idle.kind !== IDLE.scratch && a.scratchK > 0;
     ICTX.site = letting ? a.scrSite : idle.site; ICTX.side = letting ? a.scrSide : idle.side; ICTX.letGo = letting ? a.scratchK : 0; ICTX.letT = a.scrT;
-    idleOverlay(pw, a.posture, ICTX);
+    idleOverlay(a.w, a.posture, ICTX);
   }
 
   /** The coat value as it is drawn close up: without the gain an animal small on screen gets (writeParams). */
@@ -2682,11 +2754,15 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
 
   function linkPalms(a: Anim, partner: Anim) {
-    if (a.clip !== 'groom' || a.partnerId !== partner.id || !groomTargets[a.slot].size) return;
+    if (a.clip !== 'groom' || a.partnerId !== partner.id || !groomTargets[a.slot].size || a.cues.rain.active || a.fade > 0.5) return;
     const i = (partner.slot * ROW_TEXELS + PARAM_TEXEL) * 4 + 27;
     // When two groomers share a receiver, one pair of hands drives its sheen.
     const slot = mats.data[i] - 1;
-    if (slot < 0 || a.id < proxies[slot].id) mats.data[i] = a.slot + 1;
+    if (slot >= 0 && a.id >= proxies[slot].id) return;
+    mats.data[i] = a.slot + 1;
+    // P7 follows the last evaluated pose, including when a small animal skips FK.
+    quat.rot(mats.data, i + 1, a.bodyQ, 0, a.w.combX, a.w.combY, 0);
+    mats.data[i + 4] = a.w.hold;
   }
 
   // Body frame from heading and terrain slope (quadrupeds align more than sitters).
@@ -2755,13 +2831,13 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           if (ctx.treeAnchor(tree.id, anchor)) crownTop = anchor.y + 1.5;
           // Hug the trunk, facing it; the rig climbs toward +Z. The rendered trunk (vegetation.trunkAt) gives the
           // axis and bark radius at the chest, so the hands sit on the bark instead of beside it.
+          y = Math.min(y, crownTop);
           const hasTrunk = trunkPoint(tree, y + 0.8 * a.morph.size, T4);
           const r = (hasTrunk ? T4.w : r0) + 0.15 * a.morph.size;
           const ax = hasTrunk ? T4.x : tree.position[0], az = hasTrunk ? T4.z : tree.position[2];
           x = ax + dx / dl * r; z = az + dz / dl * r;
           a.heading = Math.atan2(-dx, -dz);
           a.climbTree = tree.id;
-          y = Math.min(y, crownTop);
           a.seated = false;
           if (inNest) { x = a.nestX; y = a.nestY; z = a.nestZ; }
         } else {
@@ -3058,7 +3134,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       props.limb(a.gx, fy, a.gz, a.gx + ux * e1, fy + lift, a.gz + uz * e1, r, BARK);
       props.limb(a.gx, fy, a.gz, a.gx + ux * e0, fy + lift, a.gz + uz * e0, r, BARK);
       if (tree) {
-        const limb = !!ctx.limbNear && ctx.limbNear(tree.id, a.gx, fy, a.gz, T4);
+        const limb = !!ctx.limbNear?.(tree.id, a.gx, fy, a.gz, T4) && T4.w > 0 && Number.isFinite(T4.x + T4.y + T4.z + T4.w);
         trunkPoint(tree, fy, T4b);
         a.gJoin = boughStem(a.gx, fy, a.gz, r, limb, T4.x, T4.y, T4.z, T4.w, T4b.x, T4b.z, T4b.w, STEM);
         // (The stem grows in with the bough: its base radius follows the eased end margin.)
@@ -3106,7 +3182,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     mats.uniforms.uWet.value = damp(mats.uniforms.uWet.value, clamp(frame.rain * 1.25, 0, 1), 0.6, dt);
     mats.uniforms.uTime.value = now;
     closeK = damp(closeK, frame.closeView ? 1 : 0, 3, dt);
-    setChimpLight(mats.uniforms, clamp(frame.daylight, 0, 1), closeK, frame.rain);
+    const keyHeight = key instanceof THREE.DirectionalLight
+      ? (key.position.y - key.target.position.y) / Math.max(0.001, key.position.distanceTo(key.target.position)) : 1;
+    setChimpLight(mats.uniforms, clamp(frame.daylight, 0, 1), closeK, frame.rain, keyHeight);
 
     const a0 = perfNow();
     // Pairings from actions and targets.
@@ -3348,8 +3426,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (p.clipB === 'groom') linkPalms(p.b, p.a);
     }
 
-    // Pack instances into LOD meshes. A level change draws both meshes for LOD_FADE seconds with complementary dithers
-    // (G5 D7, after Unity's LOD cross-fade), so no switch pops.
+    // A level change draws both meshes for LOD_FADE seconds (G5 D7).
     snapshot.count = 0;
     for (let i = 0; i < CAPACITY; i++) {
       const row = proxies[i], a = anims.get(row.id);
@@ -3366,10 +3443,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (a.lod !== lod) { debug.lodSwitches++; if (debug.lodFade) debug.lodBlends++; }
       const k = advanceLod(a, lod, dt, debug.lodFade);
       slotAttrs[lod].array[counts[lod]] = a.slot;
-      fadeAttrs[lod].array[counts[lod]++] = k ? -k : 0;
+      const protect = frame.closeView || a.id === frame.selectedId;
+      fadeAttrs[lod].array[counts[lod]++] = k ? bodyLodFade(k, true, protect) : 0;
       if (k) {
         slotAttrs[a.lodFrom].array[counts[a.lodFrom]] = a.slot;
-        fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = k;
+        fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = bodyLodFade(k, false, protect);
       }
       packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView);
       if (a.px > 18) emitProps(a);
@@ -3381,12 +3459,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       batch.mesh.count = batch.buffer.count;
       if (batch.mesh.count) for (let j = 0; j < 3; j++) batch.attributes[j].needsUpdate = true;
     }
-    let sc = 0;
-    for (let i = 0; i < animList.length; i++) {
-      const a = animList[i];
-      if ((a.visible || a.px > 4) && a.fade < 0.999) (shadowSlots.array as Float32Array)[sc++] = a.slot;
+    if (frame.shadowUpdate !== false) {
+      if (lightCamera) lightBounds.setFromProjectionMatrix(lightMatrix.multiplyMatrices(lightCamera.projectionMatrix, lightCamera.matrixWorldInverse));
+      shadowProxy.count = packShadowSlots(animList, shadowSlots, lightCamera ? lightBounds : null, sphere);
     }
-    shadowProxy.count = sc; shadowSlots.needsUpdate = true;
     // RTS: every animal; close view: only the focal animal and its partner, as a fallback when foliage covers them.
     // Close view: the env cutaway handles foliage; the focal animal keeps a thin gold "seen-through"
     // outline behind anything else (logs, nests, other animals). (Stage W14: the outline alone. The fill was meant to be
@@ -3571,6 +3647,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     picks.length = 0; anims.clear(); animList.length = 0;
     void lastElapsed;
   }
-  return { picks, update, setOverlayPass: selection.setOverlayPass, renderOverlay: selection.renderOverlay,
+  function getGroundContacts(out: Float32Array, max: number) {
+    return disposed ? 0 : writeGroundContacts(animList, proxies, ctx, out, max);
+  }
+  return { picks, update, getGroundContacts, setOverlayPass: selection.setOverlayPass, renderOverlay: selection.renderOverlay,
     keptProxies: () => disposed || !snapshot.serial ? undefined : snapshot, getPosition, getScale, bendSources, keepClearCandidates, portrait, labelAt: labels.hitTest, nearestAt, drawnAct, dispose, debug } as CreatureLayer & { debug: typeof debug };
 }

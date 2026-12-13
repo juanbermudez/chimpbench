@@ -3,7 +3,7 @@ import type { Chimp, InterventionKind, Layer, ViewMode, World } from '../types';
 import { INSPECTOR_TABS, type InspectorTab, type OlderParamsView, type RightMode, type UiDeps, type UiState } from './contracts';
 import { icon } from './icons';
 import { actionVerb, cap, esc, hhmm, troopShort, type FeedCat } from './format';
-import { createHud } from './hud';
+import { createHud, mountGraphics } from './hud';
 import { createTimebar } from './timebar';
 import { createCommunityPanel, panelTroop } from './community-panel';
 import { createSocietySide } from './society-side';
@@ -225,7 +225,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
       requestAnimationFrame(() => (mode === 'communities' ? q('.viewport') : q(`[data-pane="${mode}"]`)).focus({ preventScroll: true }));
     },
     toggleSide(mode) { ctx.setSide(state.rightOpen && state.rightMode === mode ? 'communities' : mode); },
-    openSettings() { settings.open(); },
+    openSettings() { settings.open(); graphics.update(); },
     setSpeed(id) { endPrologue(false); deps.setSpeed(id); if (!deps.clock.playing) deps.setPlaying(true); ctx.refresh(); },
     setChimpPanel(open) {
       state.chimpOpen = open;
@@ -378,7 +378,9 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
   const society = createSociety(q('.society'), ctx);
   const experiments = createExperiments(q('[data-pane="experiments"]'), ctx);
   const modelPanel = createModelPanel(q('[data-pane="model"]'), ctx);
-  const settings = createSettings(q<HTMLDialogElement>('dialog.settings'), ctx);
+  const dialog = q<HTMLDialogElement>('dialog.settings');
+  const settings = createSettings(dialog, ctx);
+  const graphics = mountGraphics(dialog, q('#viewport'), ctx);
   const sims = createSimulations(q<HTMLDialogElement>('dialog.sims'), ctx);
   // Camera views and Reset camera live in one menu at the start of the map card's control row; choices are handled
   // by the delegated click handler below (data-viewmode, data-act). Every [data-tip] control shares one tooltip.
@@ -531,7 +533,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
   function applySceneState() {
     const s = deps.getScene(); if (!s) return;
     for (const l of LAYERS) s.setLayer(l.id, state.layers[l.id]);
-    s.setView(state.view); s.setQuality(state.quality);
+    s.setView(state.view); graphics.apply();
     lastInsets = ''; markLayout();
   }
 
@@ -612,6 +614,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's' && sims.available) { e.preventDefault(); void sims.saveNow(); return; }
     if (e.metaKey || e.ctrlKey || e.altKey || tgt.closest('input, textarea, select, [contenteditable]') || q<HTMLDialogElement>('dialog.settings').open || q<HTMLDialogElement>('dialog.sims').open) return;
     const k = e.key;
+    if (e.repeat && /^[rcv]$/i.test(k)) { e.preventDefault(); return; }
     // While the page "How close to the wild" is open, only its own keys, Escape, K and the clock's keys act.
     if (wildPage?.open && !(k === 'Escape' || k === ' ' || /^[1-9kK]$/.test(k))) return;
     if (k === 'Escape') {
@@ -678,7 +681,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
   }
   // The 4 Hz refresh is split into steps, one per animation frame, so no single frame pays for every panel.
   const STEPS: ((force: boolean) => void)[] = [
-    force => { if (force || visibility().bar) { hud.update(); if (timeOpen) timebar.update(); } },
+    force => { if (force || visibility().bar) { hud.update(); if (timeOpen) timebar.update(); } graphics.update(); },
     force => feed.update(visibility().left, force || !shown.left),
     () => { const v = visibility(); if (v.map) minimap.update(); shown.left = v.left; shown.map = v.map; },
     force => { const v = visibility().right; if (v) updateRight(force || !shown.right); shown.right = v; },

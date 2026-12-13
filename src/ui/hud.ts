@@ -1,6 +1,7 @@
+import type { Quality, SceneAPI } from '../types';
 import type { Ctx } from './app';
 import { icon } from './icons';
-import { calendar, esc, formatRate, hhmm, rainWord, weatherIcon, windWord } from './format';
+import { calendar, cap, esc, formatRate, hhmm, rainWord, weatherIcon, windWord } from './format';
 import { mountSoundButton } from './sound';
 import { setAttr, setText } from './morph';
 import { saveIndicator } from './simulations';
@@ -12,6 +13,77 @@ import { achievedSlot, achievedText, chipText, spanText, whoTitle } from './who-
 // sound · panels · settings · guide). Every changing readout sits in a fixed-width slot (see style.css),
 // so values never shift the bar. The skeleton is built once; values are patched in place
 // (text-node data, guarded attributes) so the 4 Hz refresh mutates only what changed.
+
+type GraphicsPreset = 'auto' | 'smooth' | Quality;
+type GraphicsScene = Pick<SceneAPI, 'setQuality' | 'setFrameCap' | 'getFrameCap'> & {
+  setSmoothMode?(on: boolean): void;
+  setAutoQuality?(on: boolean): void;
+};
+
+/** Upgrade the settings quality row after the shared dialog mounts. Keep diagnostics off the menu bar. */
+export function mountGraphics(dialog: HTMLDialogElement, viewport: HTMLElement, ctx: Ctx) {
+  const select = document.createElement('select'), note = document.createElement('i');
+  select.id = 'graphics-preset';
+  select.setAttribute('aria-label', 'Render quality');
+  select.setAttribute('aria-describedby', 'quality-note');
+  for (const preset of ['Auto', 'High', 'Smooth', 'Medium', 'Low']) {
+    select.add(new Option(preset === 'Smooth' ? 'Smooth (120 Hz)' : preset, preset.toLowerCase()));
+  }
+  note.id = 'quality-note';
+  dialog.querySelector('#quality-note')!.replaceWith(note);
+  dialog.querySelector('[data-quality]')!.parentElement!.replaceWith(select);
+  const caps = dialog.querySelectorAll<HTMLButtonElement>('[data-fpscap]');
+  const capNote = caps[0].closest('.set-row')!.querySelector('i')!, standard = capNote.textContent!;
+  // The renderer persists its own cap. Remember the user's preference *before*
+  // Smooth overrides it, including across reloads and scene replacements.
+  let previousCap: boolean | undefined;
+  try {
+    const preset = localStorage.getItem('mgogo:preset');
+    if (preset && Array.from(select.options).some(option => option.value === preset)) select.value = preset;
+    if (select.value === 'smooth') previousCap = localStorage.getItem('mgogo:previousCap') !== '0';
+  } catch { /* Storage blocked. Keep the controls usable for this page. */ }
+  function update() {
+    if (!dialog.open) return;
+    const scene = ctx.deps.getScene(), fps = scene?.getDiagnostics().fps;
+    const quality = scene?.getQuality?.() ?? ctx.state.quality;
+    setText(note, scene ? `${cap(quality)} · ${fps && fps > 0 ? Math.round(fps) + ' fps' : 'Measuring…'}` : 'Renderer unavailable');
+    const smooth = select.value === 'smooth', capped = scene?.getFrameCap?.() ?? !smooth;
+    setText(capNote, smooth ? 'Smooth uses the display refresh rate.' : standard);
+    for (const button of caps) {
+      if (button.disabled !== smooth) button.disabled = smooth;
+      setAttr(button, 'aria-checked', String((button.dataset.fpscap === '1') === capped));
+    }
+  }
+  function apply() {
+    const preset = select.value as GraphicsPreset, scene: GraphicsScene | null = ctx.deps.getScene();
+    ctx.state.quality = preset === 'auto' ? 'high' : preset === 'smooth' ? 'medium' : preset;
+    if (scene) {
+      const smooth = preset === 'smooth', auto = preset === 'auto';
+      if (scene.setAutoQuality) scene.setAutoQuality(auto);
+      else {
+        // The current renderer exposes its adaptive switch on the viewport canvas.
+        const canvas = viewport.querySelector<HTMLCanvasElement & { __env?: { debug?: { autoQuality: boolean } } }>('canvas');
+        if (canvas?.__env?.debug) canvas.__env.debug.autoQuality = auto;
+      }
+      if (smooth && previousCap === undefined) previousCap = scene.getFrameCap?.() ?? true;
+      try {
+        if (smooth) localStorage.setItem('mgogo:previousCap', previousCap ? '1' : '0');
+        localStorage.setItem('mgogo:preset', preset);
+        if (!smooth) localStorage.removeItem('mgogo:previousCap');
+      } catch { /* Same page-only fallback as the scene's frame cap. */ }
+      scene.setSmoothMode?.(smooth);
+      scene.setQuality(ctx.state.quality);
+      if (smooth) scene.setFrameCap?.(false);
+      else if (previousCap !== undefined) {
+        scene.setFrameCap?.(previousCap);
+        previousCap = undefined;
+      }
+    }
+    update();
+  }
+  select.addEventListener('change', apply);
+  return { apply, update };
+}
 
 export function modelChipState(ctx: Ctx): { tone: string; text: string } {
   const d = ctx.deps.decider, mode = ctx.world().modelPolicy.mode;

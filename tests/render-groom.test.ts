@@ -48,13 +48,34 @@ test('the groomer\'s hands travel over the partner and comb; picks to the mouth 
   assert.ok(s.min[1][2] > 0.5, 'the combing hand never comes back to the face');
 });
 
-test('grooming clears the frozen torso and shoulder capsules through full strokes and site changes', () => {
+test('comb pressure lifts on the return stroke and clears when grooming ends', () => {
+  const c = ctx({ hasTarget: true, hasBones: true, tz: 0.8, tdist: 0.8,
+    pb: new Float32Array([0, 0.15, 0.8, 0, 0.35, 0.8, 0, 0.56, 0.8, 0, 0.72, 0.8, 0, 0.9, 0.8, -0.2, 0.57, 0.8, 0.2, 0.57, 0.8]) });
+  let pull = 0, lift = 0, released = 0;
+  sweep(c, () => {
+    const pressure = Math.hypot(w.combX, w.combY);
+    assert.ok(pressure <= 1.00001 && w.hold >= 0 && w.hold <= 1);
+    if (w.combY < -0.99) pull++;
+    if (w.hold === 1 && pressure < 0.01) lift++;
+    if (w.hold === 0 && pressure === 0) released++;
+  }, 28);
+  assert.ok(pull > 20 && lift > 10 && released > 0, `${pull} pulls, ${lift} returns, ${released} site changes`);
+  run('stand', c);
+  assert.deepEqual([w.combX, w.combY, w.hold], [0, 0, 0]);
+});
+
+test('hold and comb wrists and palms clear the torso and shoulder capsules head-on and at both angles through full strokes', () => {
   const m = createMorph(), fk = createFK(), receiver = createFK();
   const q = new Float32Array(4), last = groomSnapshot(), tip = new Float32Array(3);
   const pt = new Vector3(), nearest = new Vector3(), eye = new Vector3();
   computeMorph({ age: 24, sex: 'male' } as Chimp, m);
   m.size = 1;
-  for (const [role, yaw] of [[GROOMEE.sit, 0], [GROOMEE.present, 0.6], [GROOMEE.prone, Math.PI / 2], [GROOMEE.side, 0], [1, Math.PI]]) {
+  // Rotate the same seated receiver both ways relative to the groomer. Changing
+  // the projection alone would leave the 3D contact solve unchanged.
+  for (const [role, yaw] of [
+    [GROOMEE.sit, 0], [GROOMEE.sit, 0.6], [GROOMEE.sit, -0.6],
+    [GROOMEE.present, 0.6], [GROOMEE.prone, Math.PI / 2], [GROOMEE.side, 0], [1, Math.PI],
+  ]) {
     run(role === 1 ? 'groom' : 'groomee', ctx({ role, seed: 0.7, pairT: 123.4, time: 55 }));
     solveFK(pose, m, receiver);
     quat.fromEuler(q, 0, 0, yaw, 0);
@@ -64,7 +85,7 @@ test('grooming clears the frozen torso and shoulder capsules through full stroke
     receiver.p.fill(NaN);
     const pb = last.joints.slice();
     for (let j = 2; j < pb.length; j += 3) pb[j] += tz;
-    checkStroke(ctx({ hasTarget: true, hasBones: true, pb, tz, tdist: tz, role: role === 1 ? 1 : 0 }), role);
+    checkStroke(ctx({ hasTarget: true, hasBones: true, pb, tz, tdist: tz, role: role === 1 ? 1 : 0 }), `${role} yaw ${yaw}`);
     assert.deepEqual(last.joints, saved);
   }
   // Frozen carryVentral joints from the harness (infant=0.7), in the mother's body space.
@@ -109,7 +130,10 @@ test('grooming clears the frozen torso and shoulder capsules through full stroke
         const where = `role ${role}, ${side ? 'comb' : 'hold'}, frame ${i}`;
         const palm = gap(pt.lerpVectors(wrist, knuckle, 0.5));
         for (const v of views) v.closest[side] = Math.min(v.closest[side], gap(v.project(eye.copy(pt)), v.coat));
-        assert.ok(gap(wrist) > 0.04 && palm > 0.025 && gap(knuckle) > 0.02, where);
+        const wristGap = gap(wrist);
+        assert.ok(wristGap > 0.04, `${where} wrist clearance ${wristGap}`);
+        assert.ok(palm > 0.025, `${where} palm clearance ${palm}`);
+        assert.ok(gap(knuckle) > 0.02, where);
         assert.ok(Math.min(gap(pt.fromArray(tip)), gap(bone(finger))) > 0.01, where);
         for (let j = 0; j < 10; j++) assert.ok(gap(pt.lerpVectors(elbow, wrist, j / 10)) > 0.04, where);
         closest[side] = Math.min(closest[side], palm);

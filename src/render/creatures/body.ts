@@ -11,7 +11,7 @@ import { B, BONE_COUNT, PARENT, abductArm, joint, type BoneName } from './rig';
 
 type V3 = [number, number, number];
 interface Prim {
-  kind: 0 | 1;              // 0 ellipsoid, 1 round cone
+  kind: 0 | 1 | 2;          // 0 ellipsoid, 1 round cone, 2 brow shelf
   sub: boolean;             // smooth subtraction
   bone: number;
   a: V3; b: V3; r: V3; ra: number; rb: number;
@@ -100,9 +100,11 @@ function buildPrims(lo: boolean): { prims: Prim[]; masks: Mask[] } {
   ell('head', [0, 1.172, 0.004], [0.066, 0.064, 0.078], { k: 0.03, shag: 0.004, sigma: 0.02 });
   ell('head', [0, 1.146, 0.064], [0.056, 0.054, 0.048], { k: 0.025, sigma: 0.015 });
   ell('head', [0.044, 1.128, 0.07], [0.027, 0.03, 0.032], { k: 0.02, skin: 0.35, sigma: 0.012 }, true);
-  // Supraorbital torus: a continuous bar that overhangs deep-set eyes, sweeping back at the temples.
-  cone('brow', [0, 1.186, 0.108], [0.03, 1.185, 0.106], 0.0165 * thin, 0.0165 * thin, { k: 0.012, skin: 1, sigma: 0.008 }, true);
-  cone('brow', [0.03, 1.185, 0.106], [0.053, 1.179, 0.088], 0.0165 * thin, 0.013 * thin, { k: 0.012, skin: 1, sigma: 0.008 }, true);
+  // One bilateral shelf. A smooth union of mirrored halves would fill the notch at x = 0.
+  const brow: V3 = [0, 1.185, 0.105];
+  add({ kind: 2, sub: false, bone: B.brow, a: brow, b: brow, r: [0.053, 0.013 * thin, 0.019 * thin],
+    ra: 0, rb: 0, rot: null, k: 0.012, skin: 1, eye: 0, lip: 0, shag: 0, sigma: 0.008,
+    min: [0, 0, 0], max: [0, 0, 0] }, false, 'brow');
   ell('head', [0.027, 1.158, 0.126], [0.0175, 0.013, 0.014], { sub: true, k: 0.006, sigma: 0.01 }, true);
   ell('head', EYE.c, [EYE.r * thin, EYE.r * thin, EYE.r], { k: 0.003, eye: 1, skin: 1, sigma: 0.004 }, true);
   // Narrow nose bridge dropping to a small, flat nose.
@@ -163,7 +165,7 @@ function buildPrims(lo: boolean): { prims: Prim[]; masks: Mask[] } {
   masks.push({ name: 'mouth', c: [0, 1.091, 0.142], r: [0.046, 0.02, 0.028], f: 0.006 });
   for (const p of prims) {
     const m = p.k + 0.03;
-    if (p.kind === 0) {
+    if (p.kind !== 1) {
       const rr = Math.max(p.r[0], p.r[1], p.r[2]);
       p.min = [p.a[0] - rr - m, p.a[1] - rr - m, p.a[2] - rr - m];
       p.max = [p.a[0] + rr + m, p.a[1] + rr + m, p.a[2] + rr + m];
@@ -187,6 +189,20 @@ function sdPrim(p: Prim, x: number, y: number, z: number): number {
     const k0 = Math.hypot(lx / p.r[0], ly / p.r[1], lz / p.r[2]);
     const k1 = Math.hypot(lx / (p.r[0] * p.r[0]), ly / (p.r[1] * p.r[1]), lz / (p.r[2] * p.r[2]));
     return k1 < 1e-9 ? -Math.min(p.r[0], p.r[1], p.r[2]) : k0 * (k0 - 1) / k1;
+  }
+  if (p.kind === 2) {
+    // Rounded rectangular section sweeping back and thinning at the temples. Drop the
+    // upper plane and recess its leading edge at the glabella, clear of the sockets.
+    const ax = Math.abs(x), u = Math.min(1, ax / 0.018);
+    const notch = 1 - u * u * (3 - 2 * u);
+    const sweep = Math.max(0, Math.min(1, (ax - 0.026) / (p.r[0] - 0.026)));
+    const taper = 1 - 0.27 * sweep;
+    const round = 0.007 * taper;
+    const dx = Math.max(0, ax - p.r[0]);
+    const dy = Math.abs(y - p.a[1] + 0.003 * notch + 0.006 * sweep) - p.r[1] * taper + 0.002 * notch + round;
+    const dz = Math.abs(z - p.a[2] + 0.008 * notch + 0.018 * sweep * sweep) - p.r[2] * taper + round;
+    return Math.sqrt(dx * dx + Math.max(0, dy) ** 2 + Math.max(0, dz) ** 2)
+      + Math.min(0, Math.max(ax - p.r[0], dy, dz)) - round;
   }
   // Round cone (Quilez).
   const bax = p.b[0] - p.a[0], bay = p.b[1] - p.a[1], baz = p.b[2] - p.a[2];
@@ -243,6 +259,16 @@ export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.Buf
   const t0 = performance.now();
   const { prims, masks } = buildPrims(lo);
   const min: V3 = [-0.45, -0.02, -0.2], max: V3 = [0.45, 1.3, 0.24];
+  // A coarse voxel spans the entire glabella. Center a cell on the midline
+  // and sample just inside the upper and forward faces of the shelf so the
+  // notch has its own vertex even on the shadow proxy. No added subdivisions.
+  if (h >= 0.03) {
+    const brow = prims.find(p => p.kind === 2)!;
+    const align = (origin: number, point: number) => point - Math.ceil((point - origin) / h) * h;
+    min[0] = align(min[0], 0.5 * h);
+    min[1] = align(min[1], brow.a[1] + h / 3);
+    min[2] = align(min[2], brow.a[2] + 0.03 - h / 3);
+  }
   const nx = Math.ceil((max[0] - min[0]) / h) + 1, ny = Math.ceil((max[1] - min[1]) / h) + 1, nz = Math.ceil((max[2] - min[2]) / h) + 1;
   const grid = new Float32Array(nx * ny * nz).fill(BIG);
   const gi = (i: number, j: number, k: number) => i + nx * (j + ny * k);

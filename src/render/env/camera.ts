@@ -203,7 +203,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   let obstacles = createObstacles(lobes, height);
   const controls = new OrbitControls<THREE.OrthographicCamera | THREE.PerspectiveCamera>(rts, dom);
   controls.enableDamping = true;
-  controls.dampingFactor = 0.09;
+  const dragTau = 0.065, coastTau = 0.115;
+  controls.dampingFactor = 1 - Math.exp(-1 / (60 * coastTau));
   controls.screenSpacePanning = false;
   // The rig's own wheel handler drives the zoom springs and the zoom-through; OrbitControls pans and rotates.
   controls.enableZoom = false;
@@ -331,8 +332,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     controls.update();
   }
 
-  function focusChimp(id: number) {
-    stopNavigation(); resetClose();
+  function focusChimp(id: number, switching = false) {
+    if (!switching) stopNavigation();
+    resetClose();
     const chimp = findChimp(id);
     if (!getPosition(id, pos)) {
       if (!chimp) return;
@@ -360,7 +362,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
 
   function follow(id: number, zoomIn = false) {
     if (mode === 'cinematic' || !findChimp(id)) return;
-    stopNavigation();
+    // The UI attaches the subject immediately after a close-view shortcut.
+    // A held pan must still receive its key-up and coast in the new view.
+    if (!(blending && mode === 'close' && followId === id && keys.size)) stopNavigation();
     followEvent({ type: 'attach', id });
     // A new attach ignores the tail of an earlier drag (the controls' damping can still carry it for a moment).
     panGrace = 0; dragPx = 0;
@@ -906,11 +910,22 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     if (dur <= 0) { blending = false; return; }
     capture(current, from);
     blendFromRts = current === rts || (blending && blendFromRts && blendU < 0.5);
+    // A second shortcut or a trackpad event can interrupt before the next
+    // animation frame. Expose the current lens and pose immediately.
+    blendCam.position.copy(current.position);
+    blendCam.quaternion.copy(from.quat);
+    blendCam.fov = fovForFrame(from.hf, from.d);
+    blendCam.near = current.near;
+    blendCam.far = current.far;
+    blendCam.updateProjectionMatrix();
+    blendCam.updateMatrixWorld();
     blendFocus.copy(from.focus); blendHf = from.hf;
     blendT = 0; blendDur = dur; blendU = 0; blending = true;
   }
   function updateBlend(dt: number) {
-    if (!blending) return;
+    // The director searches over multiple frames. Do not blend to its stale
+    // previous lens and then jump when the first shot finally resolves.
+    if (!blending || (mode === 'cinematic' && !shot)) return;
     blendT += dt;
     const t = Math.min(1, blendT / blendDur);
     blendU = wheelBlend ? t * t * (3 - 2 * t) : easeInOut(t);
@@ -1115,7 +1130,16 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       // Moved from outside the rig (a script set position/target): adopt it as the new orbit.
       orbit[0] = Math.log(dNow); orbit[1] = 0; orbitTarget = dNow; orbitMin = Math.min(ORBIT_MIN, dNow);
       userOffset = eNow - pitchForDistance(dNow); lift = 0; exact = true;
-    } else userOffset = exact ? userOffset + eNow - eSet : clampN(userOffset + eNow - eSet, -OFFSET_MAX, OFFSET_MAX);
+    } else {
+      userOffset += eNow - eSet;
+      // A placed or tilted camera may start outside the wheel pitch range.
+      // Ease back while preserving the point under the cursor instead of
+      // clamping the whole excess angle on the first notch.
+      if (!exact) {
+        const limit = clampN(userOffset, -OFFSET_MAX, OFFSET_MAX);
+        userOffset += (limit - userOffset) * (reduceMotion.matches ? 1 : 1 - Math.exp(-dt / 0.22));
+      }
+    }
     springStep(orbit, Math.log(orbitTarget), ZOOM_TAU, dt);
     const d = Math.exp(orbit[0]);
     const base = pitchForDistance(d) + userOffset;
@@ -1188,13 +1212,19 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
 
   function setView(next: ViewMode, selectedId: number | null) {
     if (next === mode) return;
-    stopNavigation();
+    if (next === 'cinematic' || !keys.size) stopNavigation();
+    else anchored = false;
     resetClose(); subjectHost = -1;
     const current = blending ? blendCam : modeCam;
     const prevFocus = pos.copy(focusOf(current));
     const az = azimuthOf(current, prevFocus);
     if (mode === 'rts') { rtsAzimuth = azimuthOf(rts, controls.target); rtsElevation = elevationOf(rts, controls.target); }
     beginBlend();
+    // Consume OrbitControls' residual pan/rotation on the old camera. Carrying
+    // an RTS drag measured in metres into a close orbit would throw it off target.
+    controls.enableDamping = false;
+    controls.update();
+    controls.enableDamping = !reduceMotion.matches;
     mode = next;
     if (mode === 'close') {
       modeCam = close; controls.object = close;
@@ -1203,7 +1233,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       userOffset = 0; lift = 0; exact = false; orbitMin = ORBIT_MIN;
       controls.target.copy(prevFocus);
       placeClose(az, pitchForDistance(CLOSE_DEFAULT), CLOSE_DEFAULT);
-      focusChimp(id);
+      focusChimp(id, true);
     } else if (mode === 'rts') {
       modeCam = rts; controls.object = rts;
       // The close view's followed animal stays followed (the strategy spring starts from the close focus).
@@ -1214,7 +1244,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     } else {
       modeCam = cine;
       shot = null; attempt = -1; retry = 0; resetRecovery(); lastPrimary = lastPartner = -1;
-      cine.position.copy(current.position); cine.quaternion.copy(current.quaternion); cineLook.copy(prevFocus);
+      const source = blending ? blendCam : current;
+      cine.position.copy(source.position); cine.quaternion.copy(source.quaternion); cineLook.copy(prevFocus);
+      if (source instanceof THREE.PerspectiveCamera) { cine.fov = source.fov; cine.updateProjectionMatrix(); }
       followEvent({ type: 'view', mode: 'cinematic' });
     }
     configureControls();
@@ -1359,6 +1391,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       hasSubject = false;
       subjectCount = 0;
       cutDip = Math.max(0, cutDip - dt / 0.35);
+      controls.enableDamping = !reduceMotion.matches;
+      controls.dampingFactor = 1 - Math.exp(-Math.min(0.1, dt) / (dragging ? dragTau : coastTau));
       if (mode !== 'cinematic') updatePan(dt);
       if (mode === 'cinematic') updateCinematic(dt, elapsed, selectedId);
       else if (mode === 'close') updateClose(dt, elapsed, selectedId, simRate);
@@ -1370,8 +1404,13 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
         else {
           const spring = mode === 'rts' ? rtsZoom : orbit;
           const goal = mode === 'rts' ? rtsZoomTarget : orbitTarget;
-          if (Math.abs(spring[1]) + Math.abs(spring[0] - Math.log(goal)) < 1e-5) anchored = false;
+          const settlingPitch = mode === 'close' && Math.abs(userOffset) > OFFSET_MAX + 1e-5;
+          if (!settlingPitch && Math.abs(spring[1]) + Math.abs(spring[0] - Math.log(goal)) < 1e-5) anchored = false;
         }
+      }
+      const drawn = blending ? blendCam : modeCam;
+      if (drawn instanceof THREE.PerspectiveCamera) {
+        drawn.focus = drawn.position.distanceTo(hasSubject ? subject : focusOf(drawn));
       }
       updateLens(dt, selectedId);
     },
