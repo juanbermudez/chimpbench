@@ -1,4 +1,5 @@
 import type { createScene, Scene } from '../../scene';
+import { restoreControls, type RecoveryState } from './scene-state';
 import { probeWebGPUSupport, wantsWebGPU } from './capability';
 
 export { probeWebGPUSupport, wantsWebGPU };
@@ -18,15 +19,19 @@ export async function createWebGPUSceneAdapter(search: string, fallback: Factory
       const adapter = first;
       first = undefined;
       let active: Scene, disposed = false, failed = false;
-      function recover(error: unknown) {
+      function recover(error: unknown, state: RecoveryState) {
         if (disposed || failed) return;
         failed = true;
         warn(error);
-        const view = active?.getZoom?.().view, quality = active?.getQuality?.();
-        active?.dispose();
-        active = fallback(...args);
-        if (quality) active.setQuality(quality);
-        if (view) active.setView(view);
+        active.dispose();
+        const [container, world, onSelect] = args;
+        // Seed the field around the live subject. Restore the view only after
+        // applying its controls, without replaying the original startup view.
+        active = fallback(container, world, onSelect, { focusId: state.followId ?? state.selectedId ?? undefined });
+        const canvas = container.querySelector<HTMLCanvasElement & {
+          __env: { debug: { autoQuality: boolean } };
+        }>('canvas')!;
+        restoreControls(active, canvas.__env.debug, state);
       }
       try { active = createSceneWebGPU(args, adapter, recover); }
       catch (error) { warn(error); return fallback(...args); }

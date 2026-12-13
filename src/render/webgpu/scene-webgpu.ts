@@ -7,7 +7,7 @@ import { perfEnd, perfNow } from '../../perf';
 import { createCreatures } from '../creatures';
 import { createCameraRig } from '../env/camera';
 import { createCuller } from '../env/cells';
-import { FIELD_START_ORBIT, FIELD_START_PITCH, FIELD_START_ZOOM, needsRecentre, partyFocus, runSteps, windowCentre } from '../env/field';
+import { FIELD_START_ORBIT, FIELD_START_PITCH, FIELD_START_ZOOM, partyFocus, runSteps, windowCentre } from '../env/field';
 import { createFieldEnv, type EnvWindow } from '../env/field-env';
 import { cameraFootprint } from '../env/footprint';
 import { createOccluderTable } from '../env/occluders';
@@ -16,12 +16,13 @@ import { createEnvState, createNoiseTexture, createSharedUniforms, Owner, readEn
 import { createTerrain } from '../env/terrain';
 import { createVegetation } from '../env/vegetation';
 import { createWater } from '../env/water';
+import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { probeWebGPUSupport } from './capability';
 import { createTemporalPass } from './traa';
 import { createMaterials, sourceTexture } from './tsl-materials';
 
 export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter: GPUAdapter | undefined,
-  recover: (error: unknown) => void): Scene {
+  onFailure: (error: unknown, state: RecoveryState) => void): Scene {
   const [container, world, select, opts = {}] = args;
   const owner = new Owner();
   const host = document.createElement('div');
@@ -46,14 +47,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const uniforms = createSharedUniforms(noise, noise, { proxies: false, wood: false, specularAA: true });
     const field = world.size > 1000 ? createFieldEnv(world, uniforms, owner) : null;
     const start = field && partyFocus(world, opts.focusId);
-    const seed = start ?? [0, 0];
+    const nextOrigin: [number, number] = [0, 0];
+    if (start) windowCentre(...start, 0, 0, nextOrigin, 0, world.size / 2);
     const layers = { canopy: true, fruit: true, labels: true, weather: true, social: false, territory: false, perception: false };
     let quality: Quality = 'high', smooth = false;
     function habitat(x: number, z: number): EnvWindow {
-      if (field) {
-        const center = windowCentre(x, z, 0, 0, [0, 0], 0, world.size / 2);
-        return runSteps(field.build(center[0], center[1]));
-      }
+      if (field) return runSteps(field.build(x, z));
       const occ = createOccluderTable(), culler = owner.own(createCuller());
       const terrain = createTerrain(world, uniforms, owner, occ, culler);
       const vegetation = createVegetation(world, terrain, uniforms, owner, occ, culler);
@@ -100,7 +99,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       vegetation.canopy.visible = layers.canopy;
       scene.add(terrain.group, vegetation.group, water.mesh);
     }
-    let win = habitat(seed[0], seed[1]);
+    let win = habitat(...nextOrigin);
     mount(win);
     const key = new T.DirectionalLight(), hemi = new T.HemisphereLight(0xd2e7ff, 0x857766);
     key.name = 'key-light';
@@ -183,10 +182,22 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const center = new T.Vector3();
     const footprint: CameraFootprint = { pts: new Float32Array(8), fx: 0, fz: 0, followId: -1, version: 0 };
     const insets = { left: 0, right: 0, top: 0, bottom: 0 };
-    let selected: number | null = null, cut = true, disposed = false;
+    let selected: number | null = opts.focusId ?? null, cut = true, disposed = false;
     let width = 1, height = 1, sizes = outputSizes(1,1,1,1);
     let renderer: T.WebGPURenderer | undefined, device: GPUDevice | undefined;
     const debug = { autoQuality: false, frameCap: true };
+    // The HUD writes this switch directly, even while requestDevice is pending.
+    const handle = { scene, rig, debug };
+    Object.assign(canvas, { __env: handle });
+    function recover(error: unknown) {
+      if (disposed) return;
+      const { x, z } = rig.target;
+      onFailure(error, {
+        followId: rig.followId, selectedId: selected, mode: rig.mode, x, z,
+        layers: { ...layers }, smooth, quality, frameCap: debug.frameCap,
+        autoQuality: debug.autoQuality, insets: { ...insets },
+      });
+    }
     const diagnostics = { drawCalls: 0, triangles: 0, points: 0, fps: 0 };
     function resize() {
       width = Math.max(1, host.clientWidth);
@@ -267,19 +278,19 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         height: sizes.internalH, nativeWidth: sizes.nativeW, nativeHeight: sizes.nativeH }, reset);
     }
     function update(frame: RenderFrame) {
+      selected = frame.selectedId;
       if (!renderer || disposed || replay) return;
       const now = performance.now(), elapsed = now-last;
       last = now;
       observeInterval(pace, elapsed);
       if (!shouldRender(pace,now,debug.frameCap,smooth)) return;
       const dt = Math.min(0.1, frame.dt || elapsed/1000);
-      selected = frame.selectedId;
       readEnvironment(world, env, dt, frame.elapsed, first);
       rig.update(dt,frame.elapsed,selected,frame.simRate);
       const camera = rig.camera, perspective = camera instanceof T.PerspectiveCamera;
       const t = rig.target;
-      if (field && needsRecentre(...win.origin,t.x,t.z)) {
-        const next = habitat(t.x,t.z);
+      if (field && nextWindowOrigin(win.origin, t.x, t.z, world.size / 2, nextOrigin)) {
+        const next = habitat(...nextOrigin);
         mount(next);
         scene.remove(win.terrain.group, win.vegetation.group, win.water.mesh);
         field.dispose(win);
@@ -376,7 +387,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       gpu.info.autoReset = false;
       renderer = gpu;
       resize();
-      Object.assign(canvas, { __env: { renderer, scene, rig, env, debug, batchMean, creatures, pass, device } });
+      Object.assign(handle, { renderer, env, batchMean, creatures, pass, device });
     }
     void init().catch(recover);
     return {
