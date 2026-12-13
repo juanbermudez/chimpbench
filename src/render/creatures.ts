@@ -59,6 +59,21 @@ import { hyp2, hyp3 } from './fastmath';
 export function proxyRow() {
   return { id: -1, hostTree: -1, size: 0, carried: false, low: false, ageS: Infinity, points: new Float64Array(27) };
 }
+
+const PAIR_BONES = [B.hips, B.spine, B.chest, B.neck, B.head];
+const GROOM_BONES = [...PAIR_BONES, B.uarmL, B.uarmR];
+export function groomSnapshot() {
+  return { x: 0, y: 0, z: 0, size: 0, joints: new Float32Array(3 * GROOM_BONES.length) };
+}
+/** Capture only grooming partners, before either side of a mutual pair moves.
+ * Store rotated offsets separately from the large world-space origin. */
+export function captureGroomPose(out: ReturnType<typeof groomSnapshot>, a: Pick<Anim, 'bx' | 'by' | 'bz' | 'morph' | 'bodyQ' | 'fk' | 'lift'>) {
+  out.x = a.bx; out.y = a.by; out.z = a.bz; out.size = a.morph.size;
+  for (let i = 0; i < GROOM_BONES.length; i++) {
+    const o = 3 * GROOM_BONES[i], p = a.fk.p;
+    quat.rot(out.joints, i * 3, a.bodyQ, 0, p[o], p[o + 1] + a.lift, p[o + 2]);
+  }
+}
 const proxyBones = [B.hips, B.spine, B.chest, B.head, B.handL, B.handR, B.footL, B.footR];
 const proxyP = new Float32Array(3), proxyQ = new Float32Array(4);
 
@@ -232,6 +247,9 @@ export interface CreatureFrame {
 export interface CreatureLayer {
   picks: THREE.Object3D[];                                  // raycast targets, userData.chimpId
   update(frame: CreatureFrame): void;
+  /** Opt in only when the post-DoF target retains the resolved scene depth. */
+  setOverlayPass?(postDof: boolean): void;
+  renderOverlay?(renderer: THREE.WebGLRenderer, camera: THREE.Camera): void;
   getPosition(id: number, out: THREE.Vector3): boolean;     // rendered position for camera follow
   getScale(id: number): number;
   /** Optional: up to out.length ground animals nearest (x, z) as (x, z, radius, 0), for understory parting. */
@@ -481,6 +499,19 @@ export interface Anim {
 const PASSIVE = new Set(['rest', 'groom', 'forage', 'travel', 'follow', 'consort', 'guard', 'share', 'beg', 'shelter', 'nurse', 'call', 'play']);
 const DEFEND_OK = new Set(['submit', 'flee', 'rest', 'forage', 'groom', 'attack', 'play', 'travel', 'follow', 'beg', 'share', 'display', 'charge', 'pant-grunt', 'alarm', 'guard', 'consort', 'shelter', 'nurse']);
 
+/** Retain the night fill floor. In daylight the sky and the shadowed key carry the coat. */
+export function setChimpLight(u: ReturnType<typeof createChimpMaterials>['uniforms'], day: number, close: number, rain: number) {
+  const rim = (0.02 + 0.05 * day) * (0.6 + 0.4 * close) * 0.5;
+  u.uRim.value.setRGB(0.95 * rim, 0.94 * rim, 0.92 * rim);
+  // The forest hemisphere already brightens under overcast. Remove the extra
+  // day lift as rain sets in, independently of the slower wet-coat response.
+  const clear = 1 - clamp(1.25 * rain, 0, 1);
+  const fill = (0.175 + 0.21 * day * clear) * (0.65 + 0.35 * close);
+  const skyglow = 0.17 * (1 - day) * close;
+  u.uFill.value.setRGB(fill + 0.65 * skyglow, 0.97 * fill + 0.85 * skyglow, 0.92 * fill + skyglow);
+  u.uExposure.value = 1.075 + 0.04 * close * (1 - day * (1 - clear));
+}
+
 export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const { scene, world } = ctxIn;
   const treeIndex = createTreeIndex(() => world);
@@ -663,12 +694,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   };
   let animClock = 0;
   const pw = new Pw();
+  const groomTargets = Array.from({ length: CAPACITY }, groomSnapshot);
   const pctx: PoseCtx = {
     t: 0, time: 0, phase: 0, speedU: 0, freq: 0, seed: 0, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
     vocal: null, hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.6, lapse: 0,
-    pb: new Float32Array(15), hasBones: false, pairT: 0, side: 1, settle: 0,
+    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0,
   };
-  const PAIR_BONES = [B.hips, B.spine, B.chest, B.neck, B.head];
   const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), Q3 = new THREE.Quaternion(), E = new THREE.Euler();
   const TP = new Float32Array(3), TQ4 = new Float32Array(4);
   const frustum = new THREE.Frustum(), projView = new THREE.Matrix4(), sphere = new THREE.Sphere();
@@ -834,8 +865,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     switch (act) {
       case 'groom':
-        // Groomer sits behind the groomee (or face to face when mutual) with a clear gap between bodies.
-        kind = 'groom'; sep = mutual ? 0.44 : 0.4;
+        // Keep the surface within bent-arm reach. Face-to-face pairs need more room for their knees.
+        kind = 'groom'; sep = mutual ? 0.39 : 0.36;
         // Stage W9 (stylization; poses.ts groomerRole): a partner with an infant on its body is groomed where the infant
         // is not. Face to face the hands stay on the shoulders and head of one holding an infant on the belly.
         if (mutual) { clipB = 'groom'; roleA = groomerRole(true, b.holdsBack, b.holds && !b.holdsBack); roleB = groomerRole(true, a.holdsBack, a.holds && !a.holdsBack); bHeading = Math.PI; }
@@ -1783,7 +1814,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // and ramps after a pause; using it here re-planned a reach while the arm was already moving.
     pctx.span = NEST_BUILD_S / curSetRate;
     const partner = a.partnerId >= 0 ? anims.get(a.partnerId) : undefined;
-    if (partner) {
+    if (partner && clip === 'groom') {
+      const last = groomTargets[a.slot];
+      pctx.hasTarget = pctx.hasBones = last.size > 0;
+      pctx.tsize = last.size > 0 ? last.size / s : 1;
+      pctx.tx = pctx.ty = pctx.tz = 0; pctx.tdist = 99;
+      if (pctx.hasBones) {
+        inverseBody(a, last.x, last.y, last.z);
+        pctx.tx = TVW[0]; pctx.ty = TVW[1]; pctx.tz = TVW[2]; pctx.tdist = hyp2(TVW[0], TVW[2]);
+        for (let j = 0; j < last.joints.length; j += 3) {
+          inverseBody(a, last.x + last.joints[j], last.y + last.joints[j + 1], last.z + last.joints[j + 2]);
+          pctx.pb.set(TVW, j);
+        }
+      }
+    } else if (partner) {
       // Partner root in this animal's body space (unit scale). Stage W9: an animal on a branch is drawn at its seat, not
       // at its simulated ground point (a.x, a.z), so its origin and its partner's are the drawn ones there: before, a
       // groomer in a crown aimed at the partner as if both sat at their simulated points. On the ground the two are
@@ -1795,9 +1839,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       pctx.hasTarget = true; pctx.tx = lx / s; pctx.tz = lz / s; pctx.ty = dy / s;
       pctx.tdist = hyp2(lx, lz) / s; pctx.tsize = partner.morph.size / s;
       // Partner's posed spine chain in our unit body space (it was evaluated earlier this frame when it receives).
-      // A carried partner's bones are no target (it rides on someone), except the infant this animal holds and grooms:
-      // those are last frame's (infants are posed after their carriers), a frame behind a body that moves with hers.
-      pctx.hasBones = (clip !== 'wrestle' || pctx.role === 0 && partner.posed === frameNo) && partner.lastSkinFrame >= 0 && (partner.carry === 0 || (role === GROOM_LAP && clip === 'groom' && partner.carrierId === a.id));
+      pctx.hasBones = (clip !== 'wrestle' || pctx.role === 0 && partner.posed === frameNo) && partner.lastSkinFrame >= 0 && partner.carry === 0;
       if (pctx.hasBones) for (let k = 0; k < 5; k++) {
         boneWorld(partner.fk, partner.bodyQ, partner.bx, partner.by, partner.bz, partner.lift, PAIR_BONES[k], TP, TQ4);
         if (clip === 'wrestle') {
@@ -1808,6 +1850,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         const bx = TP[0] - ax, bz = TP[2] - az;
         pctx.pb[k * 3] = (bx * ch + bz * sh) / s; pctx.pb[k * 3 + 1] = (TP[1] - a.by) / s; pctx.pb[k * 3 + 2] = (-bx * sh + bz * ch) / s;
       }
+    }
+    if (partner) {
       // (Stage W12: the pair's own hash is also the seed of its tempo, poses.ts PoseCtx.pairSeed.)
       pctx.pairSeed = hash01(Math.min(a.id, partner.id) * 7 + Math.max(a.id, partner.id), 5); pctx.pairT = animClock + pctx.pairSeed * 40;
     } else { pctx.hasTarget = false; pctx.hasBones = false; pctx.tdist = 99; pctx.tsize = 1; pctx.tx = pctx.ty = pctx.tz = 0; pctx.pairT = pctx.time; pctx.pairSeed = pctx.seed; }
@@ -1951,12 +1995,21 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (a.px > 40) aimEyes(a, dtReal); else { a.eye[0].x = a.eye[1].x = 0; }
     const ground = ov[PI.ground];
     const low = ground > 0 ? lowestPoint(a.fk, a.morph) : 0;
+    const priorLift = a.lift;
     a.lift = -low * ground;
+    // The target was converted with the previous lift. Keep its world height
+    // when the feet settle, without letting a low grooming stroke plant on soil.
+    const grooming = clip === 'groom' && pctx.hasBones && pctx.tdist < 2.4 && !a.cues.rain.active;
+    if (grooming && !blending && Math.abs(priorLift - a.lift) > 1e-4) {
+      const dy = (priorLift - a.lift) / s;
+      ov[PI.ik + 1] += dy; ov[PI.ik + 6] += dy;
+      solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
+    }
     a.planted = plant && ground > 0.5 && a.lapse < 0.5;
     // Climbing and drumming: hands (and climbing feet) go onto the bark of the rendered trunk.
     const bark = clip === 'climb' || clip === 'clingTrunk' ? a.climbTree : clip === 'drum' ? a.drumTree : -1;
     if (bark >= 0 && a.px > 25 && trunkContacts(a, bark, clip === 'drum' ? 3 : 15)) solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
-    if (plant && ground > 0 && a.lapse < 0.5 && plantContacts(a, dtReal)) {
+    if (plant && ground > 0 && a.lapse < 0.5 && plantContacts(a, dtReal, grooming)) {
       solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
       // A locked hand or foot the limb cannot reach: while walking it is dragged to the reachable point (a
       // centimetre or two at the end of a stance), standing it steps to a reachable spot next frame.
@@ -2393,11 +2446,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // they touch down and re-plant with a short step when the body has turned or moved away from them; the pelvis
   // drops onto a foot that stands lower than the body plane. Rewrites IK targets in a.out; true if any changed.
   const QI = new Float32Array(4), TVW = new Float32Array(3);
-  function plantContacts(a: Anim, dt: number): boolean {
+  function plantContacts(a: Anim, dt: number, grooming: boolean): boolean {
     const v = a.out.v, s = a.morph.size, q = a.bodyQ;
     QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
     let minDelta = 0, any = false;
     for (let l = 0; l < 4; l++) {
+      if (grooming && l < 2) { resetLock(a.locks[l]); continue; }
       if (a.transfer.mask & (1 << l) || l === 1 && (a.cues.pointing > 0 || a.cues.rain.active)) { resetLock(a.locks[l]); continue; }
       const o = PI.ik + l * 5;
       if (v[o + 3] < 0.5) { resetLock(a.locks[l]); continue; }
@@ -2620,10 +2674,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // an infant's eye reads large and dark in its pale face (stylization: no measured ratio; W3).
     d[o + 21] = 0.22 * (1 - smoothstep(3, 11, c.age ?? 20));
     // Stage W8. P5.z: the upper lid's droop (sleepiness). P6 (texel PARAM_TEXEL + 6, inside ROW_TEXELS): belly, flank
-    // and the signed breath. Still free: P6.w and the last texel of the row.
+    // and the signed breath. P6.w links the coat to a groomer's palms after all poses finish.
     d[o + 22] = lid;
     writeCover(d, a.slot, a.out);
     d[o + 24] = w8 ? held?.belly ?? ch.belly : 0; d[o + 25] = w8 ? held?.flank ?? ch.flank : 0; d[o + 26] = w8 ? ch.breath : 0;
+    d[o + 27] = 0;
+  }
+
+  function linkPalms(a: Anim, partner: Anim) {
+    if (a.clip !== 'groom' || a.partnerId !== partner.id || !groomTargets[a.slot].size) return;
+    const i = (partner.slot * ROW_TEXELS + PARAM_TEXEL) * 4 + 27;
+    // When two groomers share a receiver, one pair of hands drives its sheen.
+    const slot = mats.data[i] - 1;
+    if (slot < 0 || a.id < proxies[slot].id) mats.data[i] = a.slot + 1;
   }
 
   // Body frame from heading and terrain slope (quadrupeds align more than sitters).
@@ -3042,15 +3105,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     frame.viewW = view.w; frame.viewH = view.h;
     mats.uniforms.uWet.value = damp(mats.uniforms.uWet.value, clamp(frame.rain * 1.25, 0, 1), 0.6, dt);
     mats.uniforms.uTime.value = now;
-    // Creature lighting aids: stronger in close views and by day, never zero so night silhouettes read.
-    const day = clamp(frame.daylight, 0, 1);
     closeK = damp(closeK, frame.closeView ? 1 : 0, 3, dt);
-    // B8: halved (fill, exposure lift) and neutral; the hair highlight now carries form in shade.
-    const fill = (0.35 + 1.0 * day) * (0.65 + 0.35 * closeK) * 0.5;
-    mats.uniforms.uFill.value.setRGB(1.0 * fill, 0.97 * fill, 0.92 * fill);
-    const rim = (0.02 + 0.05 * day) * (0.6 + 0.4 * closeK);
-    mats.uniforms.uRim.value.setRGB(0.95 * rim, 0.94 * rim, 0.92 * rim);
-    mats.uniforms.uExposure.value = 1.075 + 0.075 * closeK;
+    setChimpLight(mats.uniforms, clamp(frame.daylight, 0, 1), closeK, frame.rain);
 
     const a0 = perfNow();
     // Pairings from actions and targets.
@@ -3201,6 +3257,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       }
     }
 
+    // Freeze the last drawn targets before any FK, placement or morph is advanced.
+    // On a cut or a new slot wait for a coherent frame instead of chasing stale bones.
+    for (let i = 0; i < animList.length; i++) {
+      const a = animList[i], last = groomTargets[a.slot];
+      last.size = 0;
+      if (!a.paired || (a.act !== 'groom' && a.pairClip !== 'groom') || frameCut || a.track.jumped) continue;
+      const b = anims.get(a.partnerId);
+      if (b && b.lastSkinFrame === frameNo - 1 && !b.track.jumped &&
+          (!b.carry || (a.role === GROOM_LAP && b.carrierId === a.id))) captureGroomPose(last, b);
+    }
+
     // Motion, LOD, pose, placement for non-carried animals; carried infants afterwards.
     // Receivers of a paired interaction are posed before their actors (A10), so an actor's hands can target the
     // receiver's bones as posed this frame; carried infants come after their mothers.
@@ -3272,6 +3339,13 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (ctx.ripple && !a.cues.rain.active && a.visible && a.moving && !carried && a.elevated < 0.5 && ctx.groundHeight(a.x, a.z) < 0.3 && Math.floor(animClock * 3 + a.id * 0.37) !== Math.floor((animClock - dtAnim) * 3 + a.id * 0.37)) ctx.ripple(a.x, a.z, 0.8);
         writeParams(a, now);
       }
+    }
+
+    for (let i = 0; i < pairCount; i++) {
+      const p = pairings[i];
+      if (p.kind !== 'groom' && p.kind !== 'lap') continue;
+      linkPalms(p.a, p.b);
+      if (p.clipB === 'groom') linkPalms(p.b, p.a);
     }
 
     // Pack instances into LOD meshes. A level change draws both meshes for LOD_FADE seconds with complementary dithers
@@ -3497,5 +3571,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     picks.length = 0; anims.clear(); animList.length = 0;
     void lastElapsed;
   }
-  return { picks, update, keptProxies: () => disposed || !snapshot.serial ? undefined : snapshot, getPosition, getScale, bendSources, keepClearCandidates, portrait, labelAt: labels.hitTest, nearestAt, drawnAct, dispose, debug } as CreatureLayer & { debug: typeof debug };
+  return { picks, update, setOverlayPass: selection.setOverlayPass, renderOverlay: selection.renderOverlay,
+    keptProxies: () => disposed || !snapshot.serial ? undefined : snapshot, getPosition, getScale, bendSources, keepClearCandidates, portrait, labelAt: labels.hitTest, nearestAt, drawnAct, dispose, debug } as CreatureLayer & { debug: typeof debug };
 }

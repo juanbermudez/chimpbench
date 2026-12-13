@@ -38,7 +38,7 @@ export interface PoseCtx {
   /** 0..1 a walker that has stopped: its swinging hand or foot comes down and stays on the ground until it moves again
    * (stage W1; it used to hold mid-stride with a limb in the air until the clip changed). Stylization. */
   settle: number;
-  /** Partner's hips, spine, chest, neck and head joints in this animal's unit body space (valid when hasBones). */
+  /** Partner's hips, spine, chest, neck and head in unit body space. Grooming also supplies both shoulders. */
   pb: Float32Array; hasBones: boolean;
   /** Clock shared by both animals of a pair (s), so blows, flinches and grooming strokes line up. */
   pairT: number;
@@ -277,6 +277,51 @@ const GROOM_SITES: readonly (readonly [number, number])[] = [[0.2, 0], [0.33, 0.
 function groomSite(c: PoseCtx, n: number, role: number): readonly [number, number] {
   const k = Math.abs((n * 7919 + Math.round(c.seed * 977)) % (role === 0 ? 7 : 3));
   return GROOM_SITES[role === 0 ? k : role === GROOM_LAP ? 10 + k : role === GROOM_HIGH ? 13 + k : 7 + k];
+}
+
+// Drawing envelopes in partner sizes. Indices are xyz offsets in pb. The shoulder
+// bar crosses the spine, so a hand must clear both, even between work sites.
+const GROOM_CAPSULES = [[0, 6, 0.17], [6, 9, 0.135], [15, 18, 0.09], [9, 12, 0.10]] as const;
+
+/** Project along the approach normal (0, ty, -tz). In the perpendicular
+ * plane find the nearest point of each segment, then account for its tilt
+ * toward the hand. Clamping u selects the round ends of the capsule. */
+function groomSurface(c: PoseCtx, x: number, y: number, z: number, ty: number, tz: number, pad: number) {
+  const p = c.pb;
+  let shift = -0.045;
+  for (let i = 0; i < GROOM_CAPSULES.length; i++) {
+    const [a, b, radius] = GROOM_CAPSULES[i];
+    if (b >= p.length) continue;
+    const r = radius * c.tsize + pad;
+    const ax = p[a] - x, ay = p[a + 1] - y, az = p[a + 2] - z;
+    const dx = p[b] - p[a], dy = p[b + 1] - p[a + 1], dz = p[b + 2] - p[a + 2];
+    const at = ay * tz + az * ty, dt = dy * tz + dz * ty, dn = dy * ty - dz * tz;
+    const span = dx * dx + dt * dt;
+    let u = dn > 0 ? 1 : 0;
+    if (span > 1e-8) {
+      const cross = ax * dt - at * dx;
+      const h2 = r * r * span - cross * cross;
+      if (h2 < 0) continue;
+      u = clamp((dn * Math.sqrt(h2 / (span + dn * dn)) - ax * dx - at * dt) / span, 0, 1);
+    }
+    const h2 = r * r - (ax + u * dx) ** 2 - (at + u * dt) ** 2;
+    if (h2 >= 0) shift = Math.max(shift, ay * ty - az * tz + u * dn + Math.sqrt(h2));
+  }
+  return shift;
+}
+
+// Lock the palm to the coat's tangent, fingers up a seated back or forward over
+// a prone one. Check the wrist, knuckles and curled tips before adding lift-off.
+function groomReach(w: Pw, c: PoseCtx, side: 0 | 1, x: number, y: number, z: number, tilt: number, lift: number, pull: number) {
+  const ny = sin(tilt), nz = -cos(tilt);
+  y += 0.065 * nz; z -= 0.065 * ny;
+  const shift = Math.max(
+    groomSurface(c, x, y, z, ny, -nz, 0.045),
+    groomSurface(c, x, y - 0.095 * nz, z + 0.095 * ny, ny, -nz, 0.03),
+    groomSurface(c, x, y - 0.18 * nz, z + 0.18 * ny, ny, -nz, 0.04),
+  ) + lift;
+  reach(w, side, x, y + shift * ny, z + shift * nz, tilt - Math.PI - 0.12);
+  grip(w, side, side ? 0.15 + 0.23 * pull : 0.14);
 }
 /** Head size for the body as rig.ts computeMorph sets it: 1 in adults, up to 1.75 in infants. */
 function headScale(age: number, male: boolean) { return Math.min(1.75, Math.pow(Math.cbrt(bodyMass(Math.max(0, age), male ? 'male' : 'female') / 45), -0.5)); }
@@ -1070,7 +1115,7 @@ export const CLIPS: Record<string, Clip> = {
     let lean = 0.5, yaw = 0, toMouth = 0;
     if (c.hasTarget && c.tdist < 2.4) {
       // A lying partner's spine is level: the hair is above the bones, not in front of them.
-      const lying = !lap && c.hasBones ? 1 - smooth((c.pb[13] - c.pb[1] - 0.1) / 0.2) : 0;
+      const lying = !lap && c.hasBones ? 1 - smooth(((c.pb[13] - c.pb[1]) / c.tsize - 0.1) / 0.2) : 0;
       // (Stage W12: how long a groomer stays at a site and how fast it combs are its own: 6.3 to 11.7 s, 1.1 to 1.9
       // strokes a second. Every groomer used to change site every 9 s and comb at 1.5 a second.)
       const S = GROOM_SITE_S * ownTempo(c.seed, 15, 0.3);
@@ -1091,12 +1136,23 @@ export const CLIPS: Record<string, Clip> = {
       // Parting hand: rests beside the site, shifting its hold every few seconds. With an infant on the belly it is
       // the supporting hand instead, under the infant's rump (its hips, or its root before its bones are known).
       const hold = sin(T * 0.45) * 0.02 + Math.pow(pulse(T * 0.85 + c.seed * 5), 8) * 0.03;
-      if (lap) reach(w, 0, (c.hasBones ? c.pb[0] : c.tx) + 0.08, (c.hasBones ? c.pb[1] : c.ty + 0.1 * c.tsize) + 0.01, (c.hasBones ? c.pb[2] : c.tz) + 0.05 * c.tsize, -0.9, 0, 1.3, 0.3);
-      else reach(w, 0, gx + 0.065 + hold, gy + 0.025, gz, -1.3, 0, 0.35, 0.35);
-      const sx = gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * 0.07, sy = gy + (0.5 - pull) * len * (1 - lying) + back * 0.02 * lying, sz = gz + 0.01 - back * 0.025 * (1 - lying) * off;
-      const mx = -0.04, my = 0.72 - 0.08 * lean, mz = 0.36 + 0.1 * lean;
-      reach(w, 1, sx + (mx - sx) * toMouth, sy + (my - sy) * toMouth, sz + (mz - sz) * toMouth, lap ? -1.1 : -1.35 - 0.6 * toMouth, 0, lap ? -0.9 : -0.35, 0.35);
-      grip(w, 0, lap ? 0.5 : 0.25); grip(w, 1, 0.45 + 0.4 * pull + 0.3 * toMouth);
+      if (c.hasBones && !toMouth) {
+        const y = pp[1] + lying * 0.1 * c.tsize, z = pp[2], tilt = lap ? Math.PI : 1.35 * lying;
+        // The lap hand supports from below. The other comes over the far side, fingers down.
+        if (lap) {
+          // Round the shoulders around the infant so the elbow poles stay outside its ribs.
+          w.a(B.clavL, 0, -0.65).a(B.clavR, 0, 0.65);
+          groomReach(w, c, 0, c.pb[0] + 0.045, c.pb[1], c.pb[2], 1.5 * Math.PI, 0, 0);
+        } else groomReach(w, c, 0, gx + 0.065 + hold, y + 0.025, z, tilt, hop, 0);
+        groomReach(w, c, 1, gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * len, y + (0.5 - pull) * len * (1 - lying), z, tilt, hop + back * 0.025, pull);
+      } else {
+        if (lap) reach(w, 0, (c.hasBones ? c.pb[0] : c.tx) + 0.08, (c.hasBones ? c.pb[1] : c.ty + 0.1 * c.tsize) + 0.01, (c.hasBones ? c.pb[2] : c.tz) + 0.05 * c.tsize, -0.9, 0, 1.3, 0.3);
+        else reach(w, 0, gx + 0.065 + hold, gy + 0.025, gz, -1.3, 0, 0.35, 0.35);
+        const sx = gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * 0.07, sy = gy + (0.5 - pull) * len * (1 - lying) + back * 0.02 * lying, sz = gz + 0.01 - back * 0.025 * (1 - lying) * off;
+        const mx = -0.04, my = 0.72 - 0.08 * lean, mz = 0.36 + 0.1 * lean;
+        reach(w, 1, sx + (mx - sx) * toMouth, sy + (my - sy) * toMouth, sz + (mz - sz) * toMouth, lap ? -1.1 : -1.35 - 0.6 * toMouth, 0, lap ? -0.9 : -0.35, 0.35);
+        grip(w, 0, lap ? 0.5 : 0.25); grip(w, 1, 0.45 + 0.4 * pull + 0.3 * toMouth);
+      }
     } else { reach(w, 0, 0.12, 0.38, 0.4, -1.3, 0, 0.3, 0.35); reach(w, 1, -0.06, 0.36, 0.42, -1.35, 0, -0.3, 0.35); }
     // The trunk leans a little toward a low or far site; the neck and head do most of it (the arms' elbow pole rides
     // with the chest: a chest pitched far forward sends the elbows up over the head) and lift for a pick taken to the mouth.

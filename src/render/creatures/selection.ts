@@ -15,43 +15,116 @@ const FAN_RINGS = 8;
 const MAX_MARKERS = 6;
 const LINE_MARKERS = 3;
 
-export function createSelection(parent: THREE.Object3D, ctx: CreatureContext) {
+// Compare the fragment's view ray at face depth with the head centre. A foreground
+// arc can cross the face even when the depth test correctly hides the far arc.
+const faceFade = /* glsl */`
+  varying vec3 vView;
+  uniform vec4 uFace;
+  uniform bool uPostDof;
+  float faceAlpha(vec4 face) {
+    if (face.w <= 0.0 || face.z >= 0.0) return 1.0;
+    vec2 offset = vView.xy * (face.z / min(vView.z, -0.001)) - face.xy;
+    return mix(0.18, 1.0, smoothstep(0.7, 1.6, length(offset) / face.w));
+  }`;
+
+// The grade pass writes display sRGB to both the screen and the FXAA/FSR input.
+// A second tone map or transfer here would change the gold depending on the target.
+const accentOutput = /* glsl */`
+  if (!uPostDof) {
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }`;
+
+export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContext, 'groundHeight'>) {
   const group = new THREE.Group();
   group.name = 'selection';
   parent.add(group);
+  const overlay = new THREE.Scene(), accents = new THREE.Group();
+  accents.name = 'selection-accents';
+  accents.visible = group.visible = false;
+  group.add(accents);
+  const uPostDof = { value: false };
+  const gold = preToneMapped('#e2bf79', new THREE.Color()), modelGold = preToneMapped('#efd6a3', new THREE.Color());
+  const displayGold = new THREE.Color('#e2bf79').convertLinearToSRGB(), displayModelGold = new THREE.Color('#efd6a3').convertLinearToSRGB();
+  const uColor = { value: gold }, uModelColor = { value: modelGold };
+  function setOverlayPass(postDof: boolean) {
+    uPostDof.value = postDof;
+    uColor.value = postDof ? displayGold : gold;
+    uModelColor.value = postDof ? displayModelGold : modelGold;
+    const dest = postDof ? overlay : group;
+    if (accents.parent !== dest) dest.add(accents);
+  }
+  // Run after grade writes the resolved scene depth and before FXAA or upscaling.
+  // Preserve that depth for both accents and any later UI.
+  function renderOverlay(renderer: THREE.WebGLRenderer, camera: THREE.Camera) {
+    if (accents.parent !== overlay || !group.visible || !parent.visible) return;
+    const clear = renderer.autoClear;
+    renderer.autoClear = false;
+    try { renderer.render(overlay, camera); }
+    finally { renderer.autoClear = clear; }
+  }
   const disposables: { dispose(): void }[] = [];
   const own = <T extends { dispose(): void }>(x: T) => { disposables.push(x); return x; };
 
   // Ring: a dashed outer circle, a thin inner circle and a slow pulse, drawn in a shader. The UI accent gold
   // (#e2bf79; #efd6a3 inside for model-controlled animals), pre-compensated for the ACES output pass.
-  const ringUniforms = { uTime: { value: 0 }, uColor: { value: preToneMapped('#e2bf79', new THREE.Color()) }, uModel: { value: 0 }, uModelColor: { value: preToneMapped('#efd6a3', new THREE.Color()) } };
+  const uFace = { value: new THREE.Vector4() }, uTarget = { value: new THREE.Vector4() };
+  const ringUniforms = { uFace, uPostDof, uTime: { value: 0 }, uColor, uModel: { value: 0 }, uModelColor };
   const ringGeo = own(new THREE.PlaneGeometry(2, 2));
   ringGeo.rotateX(-Math.PI / 2);
   const ring = new THREE.Mesh(ringGeo, own(new THREE.ShaderMaterial({
-    uniforms: ringUniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true,
+    uniforms: ringUniforms, transparent: true, depthTest: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
-    vertexShader: `varying vec2 vUv; void main(){ vUv = uv * 2.0 - 1.0; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    vertexShader: `varying vec2 vUv; varying vec3 vView;
+      void main(){
+        vUv = uv * 2.0 - 1.0;
+        vView = (modelViewMatrix * vec4(position, 1.0)).xyz;
+        gl_Position = projectionMatrix * vec4(vView, 1.0);
+      }`,
     fragmentShader: `uniform float uTime; uniform vec3 uColor; uniform float uModel; uniform vec3 uModelColor; varying vec2 vUv;
+      ${faceFade}
+      float band(float d, float halfWidth, float aa) {
+        return (1.0 - smoothstep(max(0.0, halfWidth - aa), halfWidth + aa, abs(d))) * min(1.0, halfWidth / aa);
+      }
       void main(){
         float r = length(vUv); float a = atan(vUv.y, vUv.x);
-        float outer = smoothstep(0.045, 0.0, abs(r - 0.9)) * (0.6 + 0.4 * step(0.45, fract(a / 6.2832 * 18.0 + uTime * 0.12)));
-        float inner = smoothstep(0.03, 0.0, abs(r - 0.72)) * 0.55;
-        float wave = smoothstep(0.03, 0.0, abs(r - 0.72 - fract(uTime * 0.45) * 0.26)) * (1.0 - fract(uTime * 0.45)) * 0.5;
+        float aa = max(0.0001, 0.5 * fwidth(r));
+        float dash = cos(a * 18.0 + (uTime * 0.12 - 0.725) * 6.283185);
+        float da = max(0.001, 0.5 * fwidth(dash));
+        float outer = band(r - 0.9, 0.0225, aa) * (0.6 + 0.4 * smoothstep(-0.156 - da, -0.156 + da, dash));
+        float inner = band(r - 0.72, 0.015, aa) * 0.55;
+        float wave = band(r - 0.72 - fract(uTime * 0.45) * 0.26, 0.015, aa) * (1.0 - fract(uTime * 0.45)) * 0.5;
         vec3 col = mix(uColor, uModelColor, uModel * step(r, 0.8));
         float alpha = outer + inner + wave;
         if (alpha < 0.01 || r > 1.0) discard;
-        gl_FragColor = vec4(col, alpha * 0.95);
+        gl_FragColor = vec4(col, min(1.0, alpha) * 0.95 * faceAlpha(uFace));
+        ${accentOutput}
       }`,
   })));
   ring.renderOrder = 18;
-  group.add(ring);
+  accents.add(ring);
   // Tether from the selected animal to its current target.
   const tetherGeo = own(new THREE.BufferGeometry());
   const tetherPos = new Float32Array(24 * 3);
   tetherGeo.setAttribute('position', new THREE.BufferAttribute(tetherPos, 3).setUsage(THREE.DynamicDrawUsage));
-  const tether = new THREE.Line(tetherGeo, own(new THREE.LineDashedMaterial({ color: preToneMapped('#e2bf79', new THREE.Color()), dashSize: 0.35, gapSize: 0.25, transparent: true, opacity: 0.7, depthTest: false, depthWrite: false })));
+  const tether = new THREE.Line(tetherGeo, own(new THREE.ShaderMaterial({
+    uniforms: { uColor, uFace, uTarget, uPostDof }, transparent: true, depthTest: true, depthWrite: false,
+    vertexShader: `attribute float lineDistance; varying float vDistance; varying vec3 vView;
+      void main(){
+        vDistance = lineDistance;
+        vView = (modelViewMatrix * vec4(position, 1.0)).xyz;
+        gl_Position = projectionMatrix * vec4(vView, 1.0);
+      }`,
+    fragmentShader: `uniform vec3 uColor; uniform vec4 uTarget; varying float vDistance;
+      ${faceFade}
+      void main(){
+        if (mod(vDistance, 0.6) > 0.35) discard;
+        gl_FragColor = vec4(uColor, 0.7 * min(faceAlpha(uFace), faceAlpha(uTarget)));
+        ${accentOutput}
+      }`,
+  })));
   tether.frustumCulled = false; tether.renderOrder = 17;
-  group.add(tether);
+  accents.add(tether);
 
   // Perception: vision fan (fill + edge) conforming to the terrain.
   const perception = new THREE.Group();
@@ -123,10 +196,14 @@ export function createSelection(parent: THREE.Object3D, ctx: CreatureContext) {
   let lastPX = Infinity, lastPZ = Infinity, lastH = Infinity;
   const picked: Memory[] = [];
 
+  function face(out: THREE.Vector4, a: Anim, frame: CreatureFrame) {
+    out.set(a.head.x, a.head.y, a.head.z, 1).applyMatrix4(frame.camera.matrixWorldInverse);
+    out.w = frame.closeView ? 0.15 * a.morph.size * a.morph.headScale : 0;
+  }
   function update(frame: CreatureFrame, anims: Map<number, Anim>, world: World, dt: number) {
     ringUniforms.uTime.value = frame.elapsed;
     const a = frame.selectedId == null ? undefined : anims.get(frame.selectedId);
-    group.visible = !!a && a.fade < 0.9;
+    group.visible = accents.visible = !!a && a.fade < 0.9;
     if (!a) return;
     const s = a.morph.size;
     const groundY = ctx.groundHeight(a.bx, a.bz);
@@ -135,11 +212,13 @@ export function createSelection(parent: THREE.Object3D, ctx: CreatureContext) {
     // ~40% smaller than before; depth-tested so the body hides the part of the ring behind its legs.
     const r = Math.max(0.46 * s, 0.55, 12 * upp);
     ring.position.set(a.bx, baseY + 0.05, a.bz); ring.scale.setScalar(r);
+    face(uFace.value, a, frame);
     // Gold for an animal the decision loop asks about; none while the rules decide for everyone (policy off, stage W4).
     ringUniforms.uModel.value = a.chimp.controller === 'model' && world.modelPolicy.mode !== 'off' ? 1 : 0;
     // Tether to the current target chimp.
     const target = a.chimp.targetId >= 0 ? anims.get(a.chimp.targetId) : undefined;
     if (target && target !== a && hyp2(target.x - a.x, target.z - a.z) > 0.8 * s) {
+      face(uTarget.value, target, frame);
       const n = 24;
       for (let i = 0; i < n; i++) {
         const t = i / (n - 1);
@@ -220,7 +299,7 @@ export function createSelection(parent: THREE.Object3D, ctx: CreatureContext) {
     void dt;
   }
   return {
-    update,
-    dispose() { parent.remove(group); markers.dispose(); disposables.forEach(d => d.dispose()); },
+    update, setOverlayPass, renderOverlay,
+    dispose() { accents.removeFromParent(); parent.remove(group); markers.dispose(); disposables.forEach(d => d.dispose()); },
   };
 }
