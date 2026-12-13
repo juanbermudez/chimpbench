@@ -134,7 +134,7 @@ function fieldGroundIndex(kit: TerrainKit): THREE.BufferAttribute {
 export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
   litter: { albedo: THREE.Texture; normal: THREE.Texture; mean: THREE.Vector4 }, rainAtlas: THREE.Texture) {
   const groundMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.92, metalness: 0 }));
-  patchMaterial(groundMaterial, uniforms, { cloud: true, wet: 1, forestAO: true });
+  patchMaterial(groundMaterial, uniforms, { ground: true, cloud: true, wet: 1, forestAO: true });
   const basePatch = groundMaterial.onBeforeCompile;
   groundMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(groundMaterial, shader, renderer);
@@ -195,6 +195,14 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         if (fine > 0.0) {
           gHexSetup(tileUv);
           gLN = mix(gLN, gHexSample( uLitterN, tileUv, tileDx, tileDy ), fine);
+          // A single bounded offset on the dominant albedo. Gradients
+          // and hex weights stay on the undistorted footprint.
+          vec3 ray = vEnvWorld-cameraPosition;
+          float dist = length(ray);
+          if (uBiome.y > 0.0 && !isOrthographic && dist < 4.0) {
+            float relief = (gLN.a-0.5)*0.012*(1.0-smoothstep(2.5,4.0,dist));
+            tileUv += ray.xz / max(dist,0.001) * (relief/2.4);
+          }
           lit1 = mix(lit1, gHexSample( uLitter, tileUv, tileDx, tileDy ).rgb, fine);
         }
         vec3 lit2 = texture2D( uLitter, vEnvWorld.xz / 6.1 + 0.37 ).rgb;
@@ -213,8 +221,13 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         vec3 soil = mix( vec3( 0.11, 0.075, 0.05 ), vec3( 0.19, 0.13, 0.08 ), mineral.a );
         vec3 mud = mix( vec3( 0.018, 0.014, 0.009 ), vec3( 0.034, 0.026, 0.015 ), mineral.r );
         vec3 rock = mix( vec3( 0.20, 0.20, 0.17 ), vec3( 0.32, 0.31, 0.26 ), mineral.g );
-        float gTrail = smoothstep( 0.1, 0.75, gd.g + ( n3.r - 0.5 ) * 0.35 );
-        float gMud = smoothstep( 0.3, 0.8, gd.r + ( n2.g - 0.5 ) * 0.3 );
+        // Only displace the material blend. Keep the walkable grid,
+        // vertex elevations and the underlying trail mask unchanged.
+        float breakup = dot(vec3(n1.g,n2.b,n3.a)-0.5,vec3(0.18,0.31,0.51));
+        float leaves = (gLN.a-uLitterMean.a)*fine;
+        float encroach = (0.46*leaves + 0.43*breakup) * uBiome.y;
+        float gTrail = smoothstep(0.1,0.75,gd.g + (n3.r-0.5)*0.35 - encroach*4.0*gd.g*(1.0-gd.g));
+        float gMud = smoothstep(0.3,0.8,gd.r + (n2.g-0.5)*0.3 - encroach*3.0*gd.r*(1.0-gd.r));
         float gRock = smoothstep( 0.42, 0.7, slope + ( n2.r - 0.5 ) * 0.25 ) * ( 1.0 - gd.a );
         float fringe = 0.6*smoothstep(0.2,0.5,gd.r)*(1.0-smoothstep(0.6,0.9,gd.r));
         float valley = 0.45*gd.a*(1.0-gd.r)*smoothstep(0.1,0.35,slope+n2.g*0.2);
@@ -231,17 +244,22 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         litter = mix(litter, mix(soil,moss,bank.b)*(0.75+0.50*bank.r),bankK);
         vec3 groundCol = w.x*litter*mix(0.85,1.1,n2.b) + w.y*moss*(m/max(p.y,1e-6)) + w.z*soil + w.w*mud;
         groundCol = mix( groundCol, rock, gRock );
-        float gPuddle = uWet * smoothstep( 0.62, 0.72, n1.b * 0.8 + gd.g * 0.25 + gd.r * 0.2 ) * ( 1.0 - smoothstep( 0.05, 0.15, slope ) );
+        float wetEdge = uBiome.z * (0.22*breakup - 0.18*leaves);
+        float damp = max(uWet, uBiome.z * gd.a * smoothstep(0.45,0.9,gd.r));
+        float gPuddle = damp * smoothstep(0.62,0.72,n1.b*0.8 + gd.g*0.25 + gd.r*0.2 + wetEdge)
+                      * (1.0-smoothstep(0.05,0.15,slope));
         // Submerged bed: brown silt and pebbles; the water's own absorption darkens it with depth, so shallows read
         // light and pools dark (the stream stops reading as a road from above).
         float gUnder = 1.0 - smoothstep( ${WATER_LEVEL.toFixed(2)} - 0.05, ${WATER_LEVEL.toFixed(2)} + 0.02, vEnvWorld.y );
         vec3 gSilt = mix( vec3( 0.09, 0.075, 0.05 ), vec3( 0.13, 0.11, 0.075 ), n3.g ) * ( 0.75 + 0.5 * smoothstep( 0.55, 0.75, n3.r ) );
         groundCol = mix( groundCol, gSilt, gUnder * 0.9 );
-        diffuseColor.rgb = groundCol * mix( 1.0, 0.55, gPuddle );
+        gPuddle *= 1.0 - uBiome.z*gUnder;
+        float contactK = envContact(vEnvWorld.xz);
+        diffuseColor.rgb = groundCol * mix(1.0,0.55,gPuddle) * (1.0 - 0.58*contactK);
       `)
       .replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
-        roughnessFactor = dot(w,vec4(0.95,0.90,0.95,0.86));
+        roughnessFactor = dot(w,vec4(0.95,0.90,0.95,0.86)) + (1.0-gLN.b)*0.10*uSpecularAA;
         // Puddles: glossy but never a mirror (a 0.04 roughness blew out into a white sun patch in rain).
         roughnessFactor = mix( roughnessFactor, 0.12, gPuddle );
       `)
@@ -274,6 +292,17 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         // open and cap the sun's highlight below the tone curve's shoulder.
         reflectedLight.directSpecular *= mix( 1.0, envSkyVisibility( vEnvWorld ), max( gPuddle, uWet ) );
         reflectedLight.directSpecular = min( reflectedLight.directSpecular, vec3( 0.35 ) );
+        if (uBiome.z > 0.0 && gPuddle > 0.5) {
+          vec3 eye = isOrthographic ? vec3(viewMatrix[0].z,viewMatrix[1].z,viewMatrix[2].z)
+                                    : normalize(cameraPosition-vEnvWorld);
+          vec3 R = reflect(-eye, transpose(mat3(viewMatrix))*normal);
+          vec2 q = gQ + R.xz*(25.0/max(0.15,R.y));
+          float horizon = smoothstep(0.15,0.45,R.y) * smoothstep(0.0,16.0,uGroundHalf-max(abs(q.x),abs(q.y)));
+          float cover = textureLod(uGround,q/(2.0*uGroundHalf)+0.5,1.6).b;
+          float gap = horizon * (1.0-smoothstep(0.07,0.72,cover));
+          vec3 mirror = mix(vec3(0.14,0.23,0.10),vec3(1.15),gap);
+          reflectedLight.indirectSpecular *= mix(vec3(1.0),mirror,smoothstep(0.5,0.95,gPuddle));
+        }
       `)
       .replace('#include <emissivemap_fragment>', /* glsl */`
         #include <emissivemap_fragment>
@@ -345,7 +374,7 @@ export function brokenLogGeometry(seed: number) {
 
 /** Ground, far-canopy, rock and log materials (and the rock and log geometries). */
 export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: Owner, field = false): TerrainKit {
-  const litter = createLitterTextures(seed + 5);
+  const litter = createLitterTextures(seed + 5, uniforms.uBiome.effects.specularAA);
   owner.own(litter.albedo); owner.own(litter.normal);
   const rainAtlas = owner.own(createRainAtlas(seed + 47));
   const waterSlopes = owner.own(createWaterSlopes(seed + 49));
@@ -379,7 +408,7 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
   rockMaterial.alphaToCoverage = true;
   patchMaterial(rockMaterial, uniforms, { cloud: true, wet: 1, moss: 0.3, forestAO: true, stone: true, fade: 'wood' });
 
-  const bark = createBarkTextures(seed + 3);
+  const bark = createBarkTextures(seed + 3, uniforms.uBiome.effects.specularAA);
   const barkTexture = owner.own(bark.albedo);
   const logGeometry = owner.own(brokenLogGeometry(seed + 79));
   const logMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#b0a590', vertexColors: true, map: barkTexture, normalMap: owner.own(bark.normal), roughness: 0.95 }));

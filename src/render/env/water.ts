@@ -148,12 +148,13 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         // (A pool's flow vector is almost nothing: its water is still.)
         float speed = ( 0.18 + 0.42 * riffle ) * ( 1.0 - 0.65 * min( 1.0, across * across ) ) * smoothstep( 0.0, 0.2, wDepth ) * min( 1.0, length( vFlow ) );
         // Ford stones: the flow bends round the nearest stone and speeds up beside it.
+        vec3 closestStone = vec3(0.0);
         float sd = 99.0; vec2 away = vec2( 0.0, 1.0 );
         for ( int i = 0; i < ${MAX_STONES}; i ++ ) {
           if ( i >= uStoneCount ) break;
           vec2 d = vEnvWorld.xz - uStones[ i ].xy;
           float l = length( d ), e = l - uStones[ i ].z;
-          if ( e < sd ) { sd = e; away = d / max( l, 1e-3 ); }
+          if ( e < sd ) { closestStone = uStones[i]; sd = e; away = d / max( l, 1e-3 ); }
         }
         float nearStone = 1.0 - smoothstep( 0.0, 0.9, sd );
         vec2 tang = vec2( - away.y, away.x );
@@ -191,6 +192,26 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         float path = wDepth / max( 0.25, Vw.y );
         float Tr = exp( - 2.4 * path );
         vec3 wCol = mix( mix( vec3( 0.075, 0.052, 0.022 ), vec3( 0.095, 0.07, 0.035 ), riffle ), vec3( 0.007, 0.009, 0.005 ), smoothstep( 0.2, 0.95, 1.0 - Tr ) );
+        // Only a ford has stepping stones. Reuse its nearest stone from
+        // the flow solve and intersect the refracted ray with the local bed.
+        if (uBiome.z > 0.0 && sd < 1.45 && length(vFlow) > 0.5 && wDepth > 0.0) {
+          vec3 ray = refract(-Vw,wN,0.7502);
+          float down = max(-ray.y,0.25);
+          vec2 hit = vEnvWorld.xz + ray.xz * (wDepth/down);
+          float floorY = textureLod(uHeight,(hit-uOrigin+uHeightHalf+0.5)/gridN,0.0).r;
+          float rockD = length(hit-closestStone.xy)-closestStone.z;
+          float rock = 1.0-smoothstep(-0.06,0.10,rockD);
+          float depth = max(0.0,vLevel-floorY);
+          depth = mix(depth,min(depth,max(0.0,0.07+rockD*0.6)),rock);
+          vec3 transmittance = exp(-vec3(2.25,2.75,4.1)*(depth/down));
+          float grain = textureLod(uNoise,hit*0.47,0.0).g;
+          vec3 bottom = mix(vec3(0.13,0.105,0.069),vec3(0.23,0.22,0.17),rock)*(0.65+0.7*grain);
+          vec3 refracted = mix(vec3(0.007,0.009,0.005),bottom,transmittance);
+          float ford = (1.0-smoothstep(0.55,1.45,sd))*smoothstep(0.0,0.08,wDepth);
+          wCol = mix(wCol,refracted,ford);
+          // Replace most of the straight-through bed only inside this patch.
+          Tr = mix(Tr,0.18*dot(transmittance,vec3(0.2126,0.7152,0.0722)),ford);
+        }
         // Foam: a thin animated lap at the waterline, collars round the ford stones, streaks on riffles.
         float edge = ( 1.0 - smoothstep( 0.0, 0.04, wDepth ) ) * step( 0.004, wDepth );
         float lap = edge * ( 0.55 + 0.45 * sin( uTime * 1.7 + dot( vEnvWorld.xz, vec2( 1.3, 0.7 ) ) * 2.0 ) );

@@ -123,3 +123,32 @@ test('field river and trails are deterministic and cover the map; heights are th
   assert.equal(h(-1264.5, 1040.25), h2(-1264.5, 1040.25));
   assert.ok(c(100, 100) > 10 && c(100, 100) < 30);
 });
+
+import { overviewRelief } from '../src/render/env/overview';
+import { Vector3 } from 'three';
+
+test('overview and cap share world-locked relief, valley shade, stream tint and edge fade', () => {
+  const river = [new Vector3(0,0,0)];
+  const flat = overviewRelief(8192,() => 3,river);
+  const hills = overviewRelief(8192,(x,z) => 3+Math.sin(x/56)*2+Math.cos(z/42),river);
+  const valley = overviewRelief(8192,(x,z) => x || z ? 5 : 1,[]);
+  const rgb = new Float32Array(3);
+  flat.sample(0,0,rgb,0);
+  assert.ok(rgb[0]<rgb[1] && rgb[1]<rgb[2]);
+  flat.sample(192,0,rgb,0);
+  assert.deepEqual([...rgb],[1,1,1]);
+  valley.sample(0,0,rgb,0);
+  assert.ok(rgb[1]<0.9);
+  hills.sample(4096,0,rgb,0);
+  assert.ok(Math.abs(rgb[1]-0.76)<1e-6);
+  const origin = (128*257+128)*3;
+  for (const [x,z] of [[0,0],[8,8],[24,24],[32,32]]) {
+    hills.sample(x,z,rgb,0);
+    const a = x/32, b = z/32;
+    for (let c = 0; c < 3; c++) {
+      const at = (i: number) => hills.colors[origin+i*3+c];
+      const expected = a+b <= 1 ? at(0)*(1-a-b)+at(1)*a+at(257)*b : at(258)*(a+b-1)+at(1)*(1-b)+at(257)*(1-a);
+      assert.ok(Math.abs(rgb[c]-expected)<1e-6);
+    }
+  }
+});

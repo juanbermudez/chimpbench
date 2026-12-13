@@ -117,7 +117,24 @@ export interface FieldFruitUniform extends THREE.IUniform<THREE.Texture> {
   readonly params: THREE.IUniform<THREE.Vector2>;
 }
 
+/** Per-effect A/B controls. Opt in with ?biome=all or a comma-separated list until the GPU budget is measured. */
+export function biomeEffects(search = typeof location === 'undefined' ? '' : location.search) {
+  const ids = new URLSearchParams(search).get('biome')?.toLowerCase().split(',') ?? [];
+  const on = (id: string) => ids.includes('all') || ids.includes(id);
+  return { proxies: on('b1'), wood: on('b4'), specularAA: on('b10'), relief: on('b12'), transmission: on('b2'),
+    contact: on('b7'), water: on('b8'), pcss: on('b9') };
+}
+export type BiomeEffects = Readonly<ReturnType<typeof biomeEffects>>;
+
 export interface SharedUniforms {
+  // The same construction settings feed streamed geometry, texture bakes and shader weights.
+  uBiome: THREE.IUniform<THREE.Vector3> & { readonly effects: BiomeEffects }; // transmission, floor, water
+  uSpecularAA: THREE.IUniform<number>;
+  uPcssWeight: THREE.IUniform<number>;
+  uCanopyHeight: THREE.IUniform<number>;
+  uShadowPitch: THREE.IUniform<number>;
+  uContactStamp: THREE.IUniform<THREE.Texture>;
+  uContactRect: THREE.IUniform<THREE.Vector4>; // centre XZ, inverse span, active
   uShadowVis: THREE.IUniform<number>;
   uCanopyBounce: THREE.IUniform<THREE.Vector4>;
   uFeed: THREE.IUniform<THREE.Vector4[]>;
@@ -199,8 +216,18 @@ vec3 territoryGlow( vec2 p ) {
 `;
 
 
-export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture): SharedUniforms {
+export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture, overrides?: Partial<BiomeEffects>): SharedUniforms {
+  const effects = biomeEffects();
+  if (overrides) {
+    for (const key of Object.keys(effects) as (keyof BiomeEffects)[]) {
+      const value = overrides[key];
+      if (typeof value === 'boolean') effects[key] = value;
+    }
+  }
   return {
+    uBiome: { effects, value: new THREE.Vector3(+effects.transmission, +effects.contact, +effects.water) },
+    uSpecularAA: { value: +effects.specularAA }, uPcssWeight: { value: +effects.pcss }, uCanopyHeight: { value: 0 }, uShadowPitch: { value: 0 },
+    uContactStamp: { value: height }, uContactRect: { value: new THREE.Vector4(0, 0, 0, 0) },
     uShadowVis: { value: 1 },
     uCanopyBounce: { value: new THREE.Vector4(0, 0, 0, 0) },
     uFeed: { value: Array.from({ length: MAX_FEED }, () => new THREE.Vector4(0, 0, 0, 0)) },
@@ -359,6 +386,7 @@ export function setAtmosphere(fog: THREE.Fog, density: number, start: number, mi
 // ---------------------------------------------------------------------------
 
 export interface PatchOptions {
+  ground?: boolean;
   leafDetail?: THREE.Texture;
   feed?: boolean;
   plantProfile?: boolean;
@@ -398,6 +426,17 @@ export interface PatchOptions {
   /** Near-field decals: every vertex sits on the terrain (height texture) 2.5 cm up, so flat cards follow slopes. */
   drape?: boolean;
 }
+
+const CONTACT_GLSL = /* glsl */`
+uniform sampler2D uContactStamp;
+uniform vec4 uContactRect;
+float envContact(vec2 xz) {
+  vec2 q = (xz - uContactRect.xy) * uContactRect.z;
+  float edge = max(abs(q.x),abs(q.y));
+  if (uContactRect.w == 0.0 || edge >= 0.5) return 0.0;
+  return textureLod(uContactStamp, q + 0.5, 0.0).r * (1.0-smoothstep(0.46,0.5,edge));
+}
+`;
 
 const COMMON_VERT_PARS = /* glsl */`
 uniform float uTime; uniform float uWind; uniform vec2 uWindDir; uniform sampler2D uNoise;
@@ -510,6 +549,7 @@ vec3 envWind( vec3 p, float flex, vec2 seed, float bendK ) {
 `;
 
 const COMMON_FRAG_PARS = /* glsl */`
+uniform vec3 uBiome; uniform float uSpecularAA;
 uniform vec4 uCanopyBounce; uniform float uShadowVis; uniform float uEnvCoverage;
 uniform float uTime; uniform float uWet; uniform float uRain;
 uniform float uCloudAmt; uniform vec2 uCloudOffset; uniform sampler2D uNoise;
@@ -683,17 +723,76 @@ const LEAF_NORMAL = /* glsl */`
         float nz = sqrt(max(1.0-dot(d,d),0.0));
         leafMix = k*q.a;
         leafThickness = q.b;
+        roughnessFactor += (1.0-q.a)*0.14*k*uSpecularAA;
         normal = normalize(normal*mix(1.0,nz,leafMix) + 0.55*leafMix*(d.x*T+d.y*B));
       }
     }
   }
 `;
 
+// Three unrolls the directional loop after onBeforeCompile. Keep the
+// comparison inside it so the sampler subscript remains a constant in WebGL2.
+const DIR_COMPARE = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
+
+const GROUND_SHADOW = /* glsl */`
+#if defined(USE_SHADOWMAP) && defined(SHADOWMAP_TYPE_PCF) && NUM_DIR_LIGHT_SHADOWS > 0
+uniform float uPcssWeight, uCanopyHeight, uShadowPitch;
+uniform int uKeepN;
+uniform vec4 uKeep[${MAX_KEEP}];
+float envGroundShadow(sampler2DShadow tex, vec2 size, float strength, float bias, float tight, vec4 coord) {
+  float weight = uPcssWeight * smoothstep(0.0, 0.25, strength);
+  if (weight > 0.0 && uShadowPitch > 0.0) {
+    float radius = clamp(0.00465 * max(0.0,uCanopyHeight-vEnvWorld.y) / uShadowPitch,1.5,8.0);
+    float cotAlt = length(uKeyDir.xz) / max(0.04,uKeyDir.y);
+    for (int j = 0; j < ${MAX_KEEP}; ++j) {
+      if (j >= uKeepN) break;
+      vec4 c = uKeep[j];
+      float reach = 0.5 + c.w + max(0.0,c.y+c.w-vEnvWorld.y)*cotAlt;
+      weight *= smoothstep(reach,reach+0.75,distance(c.xz,vEnvWorld.xz));
+    }
+    if (weight > 0.0 && radius > tight) {
+      vec3 q = coord.xyz / coord.w;
+      q.z += bias;
+      if (any(lessThan(q.xy,vec2(0.0))) || any(greaterThan(q,vec3(1.0)))) return 1.0;
+      float r = mix(tight,radius,weight)/size.x;
+      float phi = interleavedGradientNoise(gl_FragCoord.xy) * PI2;
+      float sum = 0.0;
+      for (int j = 0; j < 8; ++j)
+        sum += textureLod(tex,vec3(q.xy + vogelDiskSample(j,8,phi)*r,q.z),0.0);
+      return mix(1.0,sum*0.125,strength);
+    }
+  }
+  return getShadow(tex,size,strength,bias,tight,coord);
+}
+#else
+#define envGroundShadow getShadow
+#endif
+`;
+
+function directionalLights(opts: PatchOptions) {
+  const source = THREE.ShaderChunk.lights_fragment_begin;
+  const info = 'getDirectionalLightInfo( directionalLight, directLight );';
+  if (!source.includes(info) || !source.includes(DIR_COMPARE)) throw new Error('Three directional light chunk changed');
+  let compare = DIR_COMPARE;
+  if (opts.ground) compare = compare.replace('getShadow(', 'envGroundShadow(');
+  if (opts.foliage) compare = `
+        ${DIR_COMPARE.replace('directLight.color *=', 'envDirShadow =')}
+        directLight.color *= envDirShadow;
+        #if UNROLLED_LOOP_INDEX == 0
+          envKeyShadow = envDirShadow;
+        #endif`;
+  return source.replace(info, `
+        ${info}
+        #if UNROLLED_LOOP_INDEX == 0
+          directLight.color *= envKeyVisibility;
+        #endif`).replace(DIR_COMPARE, compare);
+}
+
 /** Injects shared wind / wetness / cloud-shadow / cutaway behaviour into a built-in material. */
 export function patchMaterial<T extends THREE.Material>(material: T, uniforms: SharedUniforms, opts: PatchOptions): T {
   if (Number(!!opts.stone) + Number(!!opts.log) + Number(!!opts.bark) > 1)
     throw new Error('Choose only one of stone, log or bark');
-  const key = `env-ws2-v2:env:${opts.wind ?? 'none'}:${opts.plantHeight ?? 0}:${opts.fade ?? '-'}:${opts.keep ?? 0}:${opts.far ?? 0}:${opts.wet ?? 0}:${opts.cloud ? 1 : 0}:${opts.foliage ? 1 : 0}:${opts.moss ?? 0}:${opts.bark ? 1 : 0}${(material as THREE.Material & { normalMap?: THREE.Texture | null }).normalMap ? 'n' : ''}:${opts.forestAO ? 1 : 0}:${opts.stone ? 1 : 0}:${opts.a2c ? 1 : 0}:${opts.nearField ? 1 : 0}:${opts.territory ? 1 : 0}:${opts.bend ? 1 : 0}:${opts.drape ? 1 : 0}:ld${opts.leafDetail ? 1 : 0}:feed${opts.feed ? 1 : 0}:plant${opts.plantProfile ? 1 : 0}:log${opts.log ? 1 : 0}`;
+  const key = `env-ws2-v2:env:${opts.wind ?? 'none'}:${opts.plantHeight ?? 0}:${opts.fade ?? '-'}:${opts.keep ?? 0}:${opts.far ?? 0}:${opts.wet ?? 0}:${opts.cloud ? 1 : 0}:${opts.foliage ? 1 : 0}:${opts.moss ?? 0}:${opts.bark ? 1 : 0}${(material as THREE.Material & { normalMap?: THREE.Texture | null }).normalMap ? 'n' : ''}:${opts.forestAO ? 1 : 0}:${opts.stone ? 1 : 0}:${opts.a2c ? 1 : 0}:${opts.nearField ? 1 : 0}:${opts.territory ? 1 : 0}:${opts.bend ? 1 : 0}:${opts.drape ? 1 : 0}:ld${opts.leafDetail ? 1 : 0}:feed${opts.feed ? 1 : 0}:plant${opts.plantProfile ? 1 : 0}:log${opts.log ? 1 : 0}:ground${opts.ground ? 1 : 0}`;
   const isDepth = (material as THREE.Material & { isMeshDepthMaterial?: boolean }).isMeshDepthMaterial
     || (material as THREE.Material & { isMeshDistanceMaterial?: boolean }).isMeshDistanceMaterial;
   material.customProgramCacheKey = () => key + (isDepth ? ':depth' : '');
@@ -721,7 +820,9 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           }`);
     }
     const motionScale = opts.plantProfile ? 'plantScale * ' : '';
-    shader.vertexShader = COMMON_VERT_PARS + (opts.plantProfile ? PLANT_GLSL : '') +
+    shader.vertexShader = COMMON_VERT_PARS +
+      (opts.nearField || opts.plantProfile ? CONTACT_GLSL : '') +
+      (opts.drape ? 'uniform vec3 uBiome;\n' : '') + (opts.plantProfile ? PLANT_GLSL : '') +
       (opts.log ? LOG_VARYINGS : '') +
       (opts.feed ? `uniform vec4 uFeed[${MAX_FEED}]; uniform int uFeedCount;\n` : '') +
       shader.vertexShader.replace('#include <project_vertex>', /* glsl */`
@@ -742,15 +843,25 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         vec4 gd = texture2D( uGround, guv );
         float fade = ( 1.0 - smoothstep( uNear.z * 0.3, uNear.z * 0.47, length( rel ) ) ) * uNear.w;
         fade *= step( ${WATER_LEVEL.toFixed(2)} + 0.12, gy ) * ( 1.0 - smoothstep( 0.15, 0.45, gd.g ) ) * smoothstep( 0.05, 0.35, aSeed.z + gd.b * 0.2 );
+        fade *= 1.0 - smoothstep(0.05, 0.55, envContact(xz));
         ${opts.plantProfile ? 'fade *= envCluster(xz, 1.0-aSeed.z); plantScale = fade;' : ''}
         envWorld.xyz = envWorld.xyz * fade + vec3( xz.x, gy - 0.03, xz.y );
         envNearXZ = xz; envNearY = gy;
-        ${opts.drape ? 'envWorld.y = texture2D( uHeight, ( envWorld.xz - uOrigin + uHeightHalf + 0.5 ) / ( uHeightHalf * 2.0 + 1.0 ) ).r + 0.025 * fade - 0.03 * ( 1.0 - fade );' : ''}
+        ${opts.drape ? `
+          float curl = uBiome.y * smoothstep(0.83,0.97,aSeed.w) * fade;
+          // Lift one corner across the quad diagonal and roll its normal about the midrib.
+          float tip = max(0.0, position.x - position.z);
+          envWorld.y = texture2D( uHeight, ( envWorld.xz - uOrigin + uHeightHalf + 0.5 ) / ( uHeightHalf * 2.0 + 1.0 ) ).r + 0.025 * fade - 0.03 * ( 1.0 - fade ) + 0.035 * curl * tip;
+          vec3 fold = normalize(instanceMatrix[0].xyz - instanceMatrix[2].xyz);
+          vEnvNormal = normalize(vEnvNormal - fold * (0.38 * curl * tip));
+          vNormal = mat3(viewMatrix) * vEnvNormal;
+        ` : ''}
       }
       #endif
       ${opts.plantProfile && !opts.nearField ? `
         vec3 root = (modelMatrix * vec4(instanceMatrix[3].xyz,1.0)).xyz;
         plantScale = envCluster(root.xz, float(envPlantHash(root.xz, 73u) >> 16u) / 65536.0);
+        plantScale *= 1.0 - smoothstep(0.05,0.55,envContact(root.xz));
         envWorld.xyz = mix(root, envWorld.xyz, plantScale);` : ''}
       #ifdef ENV_CROWN
         float envPacked = max(-aCrown.w, 0.0);
@@ -864,7 +975,7 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         vEnvNormal = normalize( mat3( modelMatrix ) * envN );`}
       }
     `);
-    let frag = COMMON_FRAG_PARS + shader.fragmentShader;
+    let frag = COMMON_FRAG_PARS + (opts.ground || opts.drape ? CONTACT_GLSL : '') + shader.fragmentShader;
     if (!isDepth && (opts.log || opts.stone)) {
       frag = frag.replace('void main() {', BIPLANAR_GLSL + (opts.log ? LOG_GLSL : '') + 'void main() {');
     }
@@ -919,6 +1030,10 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           #endif
         #endif`);
       frag = frag.replace('#include <normal_fragment_maps>', THREE.ShaderChunk.normal_fragment_maps
+        .replace('vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;', `
+          vec4 barkSample = texture2D(normalMap,vNormalMapUv);
+          vec3 mapN = barkSample.xyz * 2.0 - 1.0;
+          roughnessFactor += (1.0-barkSample.a)*0.13;`)
         .replace('mapN.xy *= normalScale;', 'mapN.xy *= normalScale * (1.0 - smoothstep(14.0,20.0,length(vEnvWorld-cameraPosition)));'));
     }
     if (!isDepth) {
@@ -926,9 +1041,13 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
       const moss = (opts.moss ?? 0).toFixed(2);
       frag = frag.replace('#include <color_fragment>', /* glsl */`
         #include <color_fragment>
-        ${opts.stone ? /* glsl */`{
+        ${opts.stone ? /* glsl */`
+        float stoneWet = 0.0;
+        {
           vec3 dx = dFdx(vEnvWorld), dy = dFdy(vEnvWorld);
           vec4 envS = envMineral(vEnvNormal,vEnvWorld,dx,dy);
+          float crack = 1.0-smoothstep(0.008,0.045+fwidth(envS.r-envS.g),abs(envS.r-envS.g));
+          diffuseColor.rgb *= 1.0 - uBiome.z*crack*(0.24+0.2*envS.b);
           diffuseColor.rgb *= 0.55 + envS.r * 0.6 + ( envS.g - 0.5 ) * 0.35;
           diffuseColor.rgb = mix( diffuseColor.rgb, diffuseColor.rgb * vec3( 1.1, 1.0, 0.85 ), envS.b );
         }` : ''}
@@ -947,12 +1066,18 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.16, 0.24, 0.07 ) * ( 0.7 + envN * 0.6 ), envMoss * ${moss} );
           ${opts.log || opts.stone ? `
           float band = abs(vEnvWorld.y - ${WATER_LEVEL.toFixed(2)} - 0.04 - (envN - 0.5) * 0.12);
+          ${opts.stone ? `
+          stoneWet = uBiome.z * smoothstep(0.3,0.85,bankWet) * (1.0-smoothstep(0.04,0.23,band));
+          float belt = stoneWet * smoothstep(0.30,0.66,envN);
+          diffuseColor.rgb = mix(diffuseColor.rgb,vec3(0.045,0.083,0.022),0.68*belt);` : ''}
           diffuseColor.rgb *= 1.0 - 0.26 * smoothstep(0.6, 0.95, bankWet) * (1.0 - smoothstep(0.03, 0.14, band));` : ''}
         }` : ''}
+        ${opts.drape ? 'diffuseColor.rgb *= 1.0 - 0.58 * envContact(vEnvWorld.xz);' : ''}
         diffuseColor.rgb *= 1.0 - uWet * ${wet} * 0.38;
       `);
       frag = frag.replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
+        ${opts.stone ? 'roughnessFactor = mix(roughnessFactor,0.48,stoneWet);' : ''}
         roughnessFactor = mix( roughnessFactor, roughnessFactor * 0.42, uWet * ${wet} );
       `);
       // Three sorts the shadow-casting key first. Leave the second light
@@ -962,22 +1087,24 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         float envSky = envSkyVisibility(vEnvWorld, localCover);` : `
         float envSky = 1.0;
         if (uShadowVis < 1.0) envSky = envSkyVisibility(vEnvWorld);`;
-      const begin = THREE.ShaderChunk.lights_fragment_begin.replace('getDirectionalLightInfo( directionalLight, directLight );', `
-        getDirectionalLightInfo( directionalLight, directLight );
-        #if UNROLLED_LOOP_INDEX == 0
-          directLight.color *= envKeyVisibility;
-        #endif`);
+      const begin = directionalLights(opts);
+      if (opts.ground) frag = frag.replace('#include <shadowmap_pars_fragment>', '#include <shadowmap_pars_fragment>' + GROUND_SHADOW);
       frag = frag.replace('#include <lights_fragment_begin>', /* glsl */`
         ${sky}
+        ${opts.foliage ? 'float envKeyShadow = 1.0, envDirShadow = 1.0;' : ''}
         float coverOcclusion = envSky;
         float envKeyVisibility = mix(coverOcclusion, 1.0, uShadowVis);
         ${begin}`);
       let lightTail = '';
+      // Warm under-canopy bounce on standing wood helps the shaded side
+      // retain its bark colour. Scale with daylight and local canopy cover.
+      const bounceTint = opts.fade !== 'wood' || opts.stone ? '' : opts.log
+        ? ' * vec3(0.94,0.76,0.91)' : ' * vec3(2.25,1.18,1.48)';
       if (opts.forestAO) lightTail += /* glsl */`
         {
           reflectedLight.indirectDiffuse *= envSky;
           reflectedLight.indirectSpecular *= envSky * envSky;
-          reflectedLight.indirectDiffuse += diffuseColor.rgb * uCanopyBounce.xyz * (uCanopyBounce.w * localCover)${opts.fade === 'wood' && !opts.stone ? ' * vec3(0.94,0.76,0.91)' : ''};
+          reflectedLight.indirectDiffuse += diffuseColor.rgb * uCanopyBounce.xyz * (uCanopyBounce.w * localCover)${bounceTint};
         }`;
       // Readability floor (moonlight/twilight in close views): added after occlusion so it never goes black.
       lightTail += /* glsl */`
@@ -990,13 +1117,19 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           float envAo = mix( 0.38, 1.0, smoothstep( 0.25, 1.0, vShell ) );
           reflectedLight.indirectDiffuse *= envAo;
           reflectedLight.directDiffuse *= mix( 0.55, 1.0, envAo );
-          vec3 envV = normalize( vEnvWorld - cameraPosition );
+          vec3 envV = isOrthographic ? -vec3(viewMatrix[0].z,viewMatrix[1].z,viewMatrix[2].z) : normalize( vEnvWorld - cameraPosition );
           float envBack = pow( max( dot( envV, uKeyDir ), 0.0 ), 3.0 );
           float envWrap = max( dot( normal, ( viewMatrix * vec4( uKeyDir, 0.0 ) ).xyz ) * 0.5 + 0.5, 0.0 );
+          // Reuse the key comparison for both lobes. Shell depth, cloud and
+          // thickness enter once here, independent of the indirect AO path.
           ${detail ? `
-          vec3 backRGB = 0.9*envBack*mix(vec3(1.0),vec3(1.10,1.07,0.68)*mix(1.65,0.55,leafThickness)*envAo*envCs,leafMix);
-          reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * envKeyVisibility * (backRGB + vec3(0.12*envWrap)) * envAo * max(uKeyDir.y,0.0);
-          ` : 'reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * envKeyVisibility * ( envBack * 0.9 + envWrap * 0.12 ) * envAo * max( uKeyDir.y, 0.0 );'}
+          float thin = mix(1.0, mix(1.65,0.55,leafThickness), leafMix);
+          vec3 tint = mix(vec3(1.0),vec3(1.10,1.07,0.68),leafMix);
+          vec3 oldBack = mix(vec3(1.0),vec3(1.10,1.07,0.68)*mix(1.65,0.55,leafThickness)*envAo*envCs,leafMix);
+          ` : 'float thin = 1.0; vec3 tint = vec3(1.0), oldBack = vec3(1.0);'}
+          vec3 transmission = (0.9*envBack*tint + 0.12*envWrap) * thin * envKeyShadow * envCs;
+          vec3 glow = mix(0.9*envBack*oldBack + 0.12*envWrap, transmission, uBiome.x);
+          reflectedLight.directDiffuse += diffuseColor.rgb * uKeyColor * envKeyVisibility * glow * envAo * max(uKeyDir.y,0.0);
         }`;
       frag = frag.replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n' + lightTail);
       if (opts.territory) frag = frag.replace('void main() {', TERRITORY_GLSL + '\nvoid main() {')
@@ -1041,17 +1174,17 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         }
       #endif` : '';
     if (opts.wind === 'crown') {
-      // The mip alpha is the fraction of a pixel covered. Stochastically
-      // round to the available sample count, including single-sample PCF
-      // depth. Stable per-card offsets avoid correlated holes in a clump.
+      // A fixed threshold per card preserves mip coverage across a clump
+      // without tying its silhouette to the camera or the shadow grid.
       shader.vertexShader = 'flat out float vCardPhase;\n' + shader.vertexShader.replace('void main() {', /* glsl */`
         void main() {
-          vCardPhase = dot(normal, vec3(2.3,5.1,7.7));
+          float cardPhase = dot(normal, vec3(2.3,5.1,7.7));
           #ifdef USE_INSTANCING
-            vCardPhase += fract(dot(instanceMatrix[3].xyz, vec3(0.37,0.57,0.81)));
-          #endif`);
+            cardPhase += dot(instanceMatrix[3].xyz, vec3(0.37,0.57,0.81));
+          #endif
+          vCardPhase = fract(cardPhase);`);
       frag = 'flat in float vCardPhase;\n' + frag.replace('#include <alphatest_fragment>', /* glsl */`
-        float jitter = fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(0.06711056,0.00583715))) + vCardPhase);
+        float jitter = vCardPhase;
         float sampleCount = 1.0;
         #if defined(ALPHA_TO_COVERAGE) && !defined(DEPTH_PACKING)
           if (uEnvCoverage > 0.5) sampleCount = 4.0;

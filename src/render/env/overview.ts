@@ -54,9 +54,53 @@ export interface OverviewReadout {
 const MAX_MARKERS = 256;
 const GRID = 256;
 
+// Bake once on the map lattice. The moving cap samples the same two
+// triangles as the canopy, including their shared diagonal at u+v=1.
+export function overviewRelief(size: number, base: (x: number, z: number) => number, river: readonly THREE.Vector3[]) {
+  const step = size/GRID, n = GRID+1, half = size/2;
+  const heights = new Float32Array(n*n), stream = new Float32Array(n*n);
+  const colors = new Float32Array(n*n*3);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++)
+    heights[j*n+i] = base(i*step-half,j*step-half);
+  // Stream points are 80 cm apart. Splat every eighth point into a
+  // 120 m corridor, taking the closest contribution even at meanders.
+  const reach = 120/step;
+  for (let k = 0; k < river.length; k += 8) {
+    const u = (river[k].x+half)/step, v = (river[k].z+half)/step;
+    for (let j = Math.max(0,Math.ceil(v-reach)); j <= Math.min(GRID,v+reach); j++)
+      for (let i = Math.max(0,Math.ceil(u-reach)); i <= Math.min(GRID,u+reach); i++) {
+        const d = ((i-u)**2 + (j-v)**2)/(reach*reach);
+        stream[j*n+i] = Math.max(stream[j*n+i],1-THREE.MathUtils.smoothstep(d,0,1));
+      }
+  }
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const k = j*n+i, l = heights[i ? k-1 : k], r = heights[i < GRID ? k+1 : k];
+    const t = heights[j ? k-n : k], b = heights[j < GRID ? k+n : k];
+    const nx = (l-r)*1.6/step, nz = (t-b)*1.6/step;
+    const light = (1-0.48*nx-0.35*nz)/Math.sqrt(1+nx*nx+nz*nz);
+    const valley = THREE.MathUtils.smoothstep((l+r+t+b)*0.25-heights[k],0.1,3.6);
+    const edge = THREE.MathUtils.smoothstep(Math.min(i,j,GRID-i,GRID-j)*step,0,240);
+    const shade = THREE.MathUtils.lerp(0.76,light*(1-0.18*valley),edge);
+    const wet = stream[k]*edge;
+    colors[k*3] = shade*(1-0.24*wet);
+    colors[k*3+1] = shade*(1-0.09*wet);
+    colors[k*3+2] = shade*(1+0.13*wet);
+  }
+  return { colors, heights, sample(x: number, z: number, out: Float32Array, offset: number) {
+    const u = THREE.MathUtils.clamp((x+half)/step,0,GRID), v = THREE.MathUtils.clamp((z+half)/step,0,GRID);
+    const i = Math.min(GRID-1,Math.floor(u)), j = Math.min(GRID-1,Math.floor(v));
+    const a = u-i, b = v-j, k = 3*(j*n+i);
+    for (let c = 0; c < 3; c++) {
+      const m = k+c;
+      out[offset+c] = a+b <= 1 ? colors[m]*(1-a-b)+colors[m+3]*a+colors[m+3*n]*b
+        : colors[m+3*(n+1)]*(a+b-1)+colors[m+3]*(1-b)+colors[m+3*n]*(1-a);
+    }
+  }};
+}
+
 export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
   holeU: THREE.IUniform<THREE.Vector3>, weightU: THREE.IUniform<number>, transparent: boolean) {
-  const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
+  const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, vertexColors: uniforms.uBiome.effects.relief, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
   patchMaterial(canopyMaterial, uniforms, { cloud: true, wet: 0.6 });
   const basePatch = canopyMaterial.onBeforeCompile;
   canopyMaterial.onBeforeCompile = (shader, renderer) => {
@@ -69,7 +113,7 @@ export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
         void main() {
           ${FIELD_FRUIT_UV}
           if ( uHole.z > 0.0 && length( vEnvWorld.xz - uHole.xy ) < uHole.z ) discard;`)
-      .replace('#include <color_fragment>', FIELD_CANOPY_COLOR + CANOPY_BROAD + FIELD_FRUIT_TINT + /* glsl */`
+      .replace('#include <color_fragment>', FIELD_CANOPY_COLOR + CANOPY_BROAD + '\n#include <color_fragment>\n' + FIELD_FRUIT_TINT + /* glsl */`
         // Community ranges (map overlay): a faint fill and an edge about 1.5 px wide at any zoom.
         vec3 ovEdge = vec3( 0.0 );
         if ( uOverviewW > 0.001 ) {
@@ -107,15 +151,17 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   const half = world.size / 2;
 
   // --- Canopy surface over the whole map (~31 m spacing).
+  const relief = uniforms.uBiome.effects.relief ? overviewRelief(world.size, baseHeight, river.points) : null;
   const positions = new Float32Array((GRID + 1) * (GRID + 1) * 3);
   const index: number[] = [];
   for (let j = 0; j <= GRID; j++) for (let i = 0; i <= GRID; i++) {
     const x = -half + i / GRID * world.size, z = -half + j / GRID * world.size, k = (j * (GRID + 1) + i) * 3;
-    positions[k] = x; positions[k + 1] = canopyTop(x, z); positions[k + 2] = z;
+    positions[k] = x; positions[k + 1] = relief ? relief.heights[k/3] - 1.5 + canopyHeight(x,z) : canopyTop(x,z); positions[k + 2] = z;
     if (i > 0 && j > 0) { const a = (j - 1) * (GRID + 1) + i - 1, b = a + 1, c = a + GRID + 1, d = c + 1; index.push(a, c, b, b, c, d); }
   }
   const canopyGeometry = owner.own(new THREE.BufferGeometry());
   canopyGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  if (relief) canopyGeometry.setAttribute('color', new THREE.BufferAttribute(relief.colors,3));
   canopyGeometry.setIndex(index);
   canopyGeometry.computeVertexNormals();
   const hole = { value: new THREE.Vector3(0, 0, 0) };
@@ -139,6 +185,8 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   const capGeometry = owner.own(new THREE.BufferGeometry());
   const capAttr = new THREE.BufferAttribute(capPositions, 3);
   capGeometry.setAttribute('position', capAttr);
+  const capColors = relief ? new THREE.BufferAttribute(new Float32Array(capPositions.length),3) : null;
+  if (capColors) capGeometry.setAttribute('color',capColors);
   capGeometry.setIndex(capIndex);
   const capMaterial = createOverviewCanopy(owner, uniforms, noHole, weightU, true);
   const cap = new THREE.Mesh(capGeometry, capMaterial);
@@ -155,9 +203,11 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
       const r = CAP_R * Math.pow(i / CAP_RINGS, 1.6);
       for (let j = 0; j <= CAP_AROUND; j++) {
         const a = j / CAP_AROUND * Math.PI * 2, x = ox + Math.cos(a) * r, z = oz + Math.sin(a) * r, k = (i * (CAP_AROUND + 1) + j) * 3;
+        if (capColors) relief!.sample(x,z,capColors.array as Float32Array,k);
         capPositions[k] = x; capPositions[k + 1] = Math.max(canopyTop(x, z), baseHeight(x, z) + 14) + 1; capPositions[k + 2] = z;
       }
     }
+    if (capColors) capColors.needsUpdate = true;
     capAttr.needsUpdate = true;
     capGeometry.computeVertexNormals();
   }
