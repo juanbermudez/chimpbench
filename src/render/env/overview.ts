@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { World } from '../../types';
-import { biomeEffects, MAX_TROOPS, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
+import { MAX_TROOPS, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
 import { CANOPY_BROAD, CANOPY_HASH, FIELD_CANOPY_COLOR, FIELD_FRUIT_PARS, FIELD_FRUIT_TINT, FIELD_FRUIT_UV, createBaseHeight, createCanopyHeight, type RiverInfo } from './terrain';
 import { approach, partyMarkerPx } from './field';
 import { hyp2 } from '../fastmath';
@@ -100,7 +100,7 @@ export function overviewRelief(size: number, base: (x: number, z: number) => num
 
 export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
   holeU: THREE.IUniform<THREE.Vector3>, weightU: THREE.IUniform<number>, transparent: boolean) {
-  const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, vertexColors: biomeEffects().relief, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
+  const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, vertexColors: uniforms.uBiome.effects.relief, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
   patchMaterial(canopyMaterial, uniforms, { cloud: true, wet: 0.6 });
   const basePatch = canopyMaterial.onBeforeCompile;
   canopyMaterial.onBeforeCompile = (shader, renderer) => {
@@ -151,7 +151,7 @@ export function createOverview(world: World, river: RiverInfo, uniforms: SharedU
   const half = world.size / 2;
 
   // --- Canopy surface over the whole map (~31 m spacing).
-  const relief = biomeEffects().relief ? overviewRelief(world.size, baseHeight, river.points) : null;
+  const relief = uniforms.uBiome.effects.relief ? overviewRelief(world.size, baseHeight, river.points) : null;
   const positions = new Float32Array((GRID + 1) * (GRID + 1) * 3);
   const index: number[] = [];
   for (let j = 0; j <= GRID; j++) for (let i = 0; i <= GRID; i++) {

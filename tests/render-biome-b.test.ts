@@ -33,6 +33,30 @@ test('the lighter outer shadow casters require a B1 opt-in', () => {
   assert.equal(biomeEffects('?biome=all').proxies,true);
 });
 
+test('typed scene settings control shader weights and overview geometry together', () => {
+  const owner = new Owner(), t = owner.own(new THREE.Texture());
+  const u = createSharedUniforms(t,t,{ transmission: true, contact: true, water: false, pcss: true, specularAA: true, relief: true });
+  assert.deepEqual(u.uBiome.value.toArray(),[1,1,0]);
+  assert.equal(u.uPcssWeight.value,1);
+  assert.equal(u.uSpecularAA.value,1);
+  assert.equal(createOverviewCanopy(owner,u,{ value: new THREE.Vector3() },{ value: 1 },false).vertexColors,true);
+  owner.dispose();
+});
+
+test('shadow and colour coverage stay fixed to each card as the camera and shadow grid move', () => {
+  const { owner,kit } = fixture();
+  for (const material of [kit.leafDepth,kit.leafMaterial,kit.shrubMaterial]) {
+    const { vertexShader,fragmentShader } = patched(material);
+    const phase = vertexShader.slice(vertexShader.indexOf('float cardPhase'),vertexShader.indexOf('vCardPhase = fract(cardPhase);'));
+    assert.match(phase,/dot\(normal,/);
+    assert.match(phase,/instanceMatrix\[3\]\.xyz/);
+    assert.doesNotMatch(phase,/cameraPosition|viewMatrix|uTime|gl_Position/);
+    assert.doesNotMatch(fragmentShader,/gl_FragCoord/);
+    assert.match(fragmentShader,/float jitter = vCardPhase;/);
+  }
+  owner.dispose();
+});
+
 test('outer lobes conserve estimated projected coverage on two perpendicular cards', () => {
   for (const [cell,cards,coverage] of [[0,5,0.24],[1,5,0.14],[1,4,0.1]]) {
     const geo = shadowLobe(cell,cards,coverage);
@@ -115,7 +139,8 @@ test('actual swept rings agree with trunk and limb contacts, including UV seams 
   const climber = { id: 2, alive: true, action: 'climb', targetId: tree.id, position: [0,0.5,-0.4] };
   const world = { trees: [tree], seed: 48, chimps: [climber] } as unknown as World;
   const terrain = { height: () => 2, riverDistance: () => 0, river: { width: 4 }, trailAt: () => 0 } as unknown as Terrain;
-  const veg = createVegetation(world,terrain,u,owner,createOccluderTable(),culler,{ kit, sweptWood: true });
+  const veg = createVegetation(world,terrain,u,owner,createOccluderTable(),culler,{ kit });
+  assert.ok(veg.group.getObjectByName('boles-shadow-inner'));
   const hit = new THREE.Vector4(), centre = new THREE.Vector3(), perch = new THREE.Vector3();
   for (const [name,sides] of [['boles',20],['knees',8]] as const) {
     const batch = culler.kinds.find(k => k.name === name)!;
@@ -199,13 +224,37 @@ test('the pinned directional chunk gates leaf wrap and transmission with the key
   owner.dispose();
 });
 
-test('close contact follows the subject even with another planted animal near the lens', () => {
+test('thin wood keeps a relative bark tint and fallen sprays stay small and muted', () => {
+  const { owner, u, kit } = fixture(), culler = owner.own(createCuller());
+  const tree: Tree = { id: 7, species: 'Ficus mucuso', common: 'fig', position: [0,0,0], height: 23, canopy: 5, fruit: 1, maxFruit: 1 };
+  const terrain = { height: () => 2, riverDistance: () => 0, river: { width: 4 }, trailAt: () => 0 } as unknown as Terrain;
+  const veg = createVegetation({ trees: [tree], seed: 48 } as World,terrain,u,owner,createOccluderTable(),culler,{ kit, sweptWood: false });
+  const limbs = culler.kinds.find(k => k.name === 'limbs')!;
+  const tints = limbs.streams.find(s => s.name === 'instanceColor')!.src;
+  assert.ok(tints.length > 0 && tints.every(c => c > 0.45 && c <= 1));
+  assert.equal(kit.lianaMaterial.normalMap,null);
+  assert.equal(kit.lianaMaterial.map,kit.barkMaterial.map);
+  assert.doesNotMatch(patched(kit.lianaMaterial).vertexShader,/aBarkUv/);
+  const litter = veg.group.getObjectByName('near-litter') as THREE.InstancedMesh;
+  const m = new THREE.Matrix4(), color = new THREE.Color(), hsl = { h: 0, s: 0, l: 0 };
+  for (let i = 0; i < litter.count; i++) {
+    litter.getMatrixAt(i,m);
+    litter.getColorAt(i,color);
+    assert.ok(m.getMaxScaleOnAxis() <= 0.451);
+    assert.ok(color.getHSL(hsl,THREE.SRGBColorSpace).s <= 0.401);
+  }
+  owner.dispose();
+});
+
+test('a tilted close camera stamps its subject 10.04 m ahead even with a planted animal near the lens', () => {
   const { owner, u, kit } = fixture(), culler = owner.own(createCuller());
   const world = { trees: [], chimps: [], seed: 48 } as unknown as World;
   const terrain = { height: () => 2, walkable: () => 2, riverDistance: () => 0, river: { width: 4 }, trailAt: () => 0 } as unknown as Terrain;
   const veg = createVegetation(world,terrain,u,owner,createOccluderTable(),culler,{ kit });
   const focus = new THREE.Vector3(-20.03,2.5,49.1), camera = new THREE.PerspectiveCamera();
   camera.position.copy(focus).add(new THREE.Vector3(10.04,4.47,0));
+  camera.lookAt(focus);
+  assert.ok(camera.getWorldDirection(new THREE.Vector3()).y < -0.4);
   const view = { camera, viewH: 900, on: false };
   const pose = (id: number, pos: THREE.Vector3) => {
     const points = new Float64Array(27);

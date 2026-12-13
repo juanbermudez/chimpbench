@@ -4,7 +4,7 @@ import { simplex2d } from 'math/noise';
 import type { Quality, Tree, World } from '../../types';
 import type { DrawnAct } from '../creatures/drawn';
 import { hash01 } from '../creatures/util';
-import { biomeEffects, BARK_MEAN, MAX_FEED, WATER_LEVEL, HEIGHT_HALF, prefixUploader, ScalarUniform, Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
+import { BARK_MEAN, MAX_FEED, WATER_LEVEL, HEIGHT_HALF, prefixUploader, ScalarUniform, Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
 import { FIELD_GROUND_HALF, type Terrain } from './terrain';
 import { createBarkTextures, createLeafAtlas, createLeafDetail, shootHull } from './textures';
 import { POINT, type PoseSnapshot } from './camera-rules';
@@ -573,8 +573,9 @@ export interface VegetationOptions {
 
 export function createVegetationKit(seed: number, uniforms: SharedUniforms, owner: Owner, fieldNear = false): VegetationKit {
   const atlas = owner.own(createLeafAtlas(seed + 11));
-  const leafDetail = owner.own(createLeafDetail(seed + 11));
-  const wood = createBarkTextures(seed + 13);
+  const { specularAA } = uniforms.uBiome.effects;
+  const leafDetail = owner.own(createLeafDetail(seed + 11, specularAA));
+  const wood = createBarkTextures(seed + 13, specularAA);
   const bark = owner.own(wood.albedo), barkNormal = owner.own(wood.normal);
   return vegetationFromTextures(seed, uniforms, owner, fieldNear, { atlas, leafDetail, bark, barkNormal });
 }
@@ -680,11 +681,11 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   patchMaterial(fallenMaterial, uniforms, { cloud: true, wet: 0.5, forestAO: true });
   const fallenKey = fallenMaterial.customProgramCacheKey;
   fallenMaterial.customProgramCacheKey = () => fallenKey.call(fallenMaterial) + ':fallen-v1';
-  // Own material for the lianas: sharing the instanced bark material with this plain mesh made three re-derive the
-  // program (instancing on/off) twice a frame. Same look, patched the same way.
-  const lianaMaterial = owner.own(barkMaterial.clone());
-  lianaMaterial.normalMap = null;
-  patchMaterial(lianaMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: BARK_MOSS_SHARE, bark: false, forestAO: true });
+  // Merged vines carry their own length UVs and have no instance tint or bark normal map.
+  const lianaMaterial = owner.own(new THREE.MeshStandardMaterial({
+    map: bark, color: new THREE.Color(1,0.94,0.81), roughness: 0.93, alphaToCoverage: true,
+  }));
+  patchMaterial(lianaMaterial, uniforms, { fade: 'wood', wet: 1, cloud: true, moss: 0.35, forestAO: true });
   const nearMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.66, alphaToCoverage: true }));
   patchMaterial(nearMaterial, uniforms, { wind: 'plant', plantProfile: true, plantHeight: 1, keep: 0.8, wet: 0.8, cloud: true, forestAO: true, a2c: true, nearField: true, bend: true });
   const litterMaterial = owner.own(new THREE.MeshStandardMaterial({ map: atlas, alphaTest: 0.5, roughness: 0.9, alphaToCoverage: true }));
@@ -753,10 +754,10 @@ function createNearField(kit: VegetationKit, random: () => number, owner: Owner)
     litterSeeds.set([random(), random(), 0.4 + random() * 0.6, random()], i * 4);
     dummy.position.set(0, 0, 0);
     dummy.rotation.set(0, random() * Math.PI * 2, 0);
-    dummy.scale.setScalar(0.25 + random() * 0.3);
+    dummy.scale.setScalar(0.21 + random() * 0.24);
     dummy.updateMatrix();
     litter.setMatrixAt(i, dummy.matrix);
-    color.setHSL(0.07 + random() * 0.05, 0.35 + random() * 0.15, 0.3 + random() * 0.14, THREE.SRGBColorSpace);
+    color.setHSL(0.065 + random() * 0.045, 0.26 + random() * 0.14, 0.3 + random() * 0.13, THREE.SRGBColorSpace);
     litter.setColorAt(i, color);
   }
   kit.litterGeo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(litterSeeds, 4));
@@ -797,7 +798,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const limbsByTree = new Map<number, Limb[]>();
   // Two tapers and the seeded root profile for each simulated tree.
   const trunkByTree = new Map<number, Bole>();
-  const effects = biomeEffects();
+  const effects = uniforms.uBiome.effects;
   const sweepWood = opts.sweptWood ?? effects.wood;
   const boles: Sweep[] = [], knees: Sweep[] = [];
   const segments = new Map<number, Limb[]>();
@@ -842,10 +843,12 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const branchList: Limb[] = [];
     if (simTree) limbsByTree.set(simTree.id, branchList);
     const trunkTop = new THREE.Vector3(x + lx, crownBase + (top - crownBase) * 0.25, z + lz);
-    // Pale fig boles and deeper cinnamon-brown understory bark.
+    // The map carries the bark albedo. Use a relative linear multiplier
+    // for species tint. Multiplying by another sRGB albedo crushed the
+    // aerial roots and shaded crown limbs under Neutral.
     const pale = arch.aerial * 0.055 + (arch.trunk - 1) * 0.05;
     color.setHSL(0.065 + arch.trunk * 0.016 + rand() * 0.02, 0.09 - pale + rand() * 0.08,
-      0.51 + pale + rand() * 0.18, THREE.SRGBColorSpace);
+      0.65 + pale + rand() * 0.23);
     const midY = g + (trunkTop.y - g) * 0.55;
     const bole: Bole = { x, z, g, lx, lz, midY, topY: trunkTop.y, girth, cr: color.r, cg: color.g, cb: color.b, fins: [] };
     if (simTree) trunkByTree.set(simTree.id, bole);
@@ -919,8 +922,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
 
     // Leaf clumps on each lobe's shell; tints vary per clump (old leaves, new flush, dappled).
     // Per-tree variation so neighbouring crowns of one species still read as individuals from above.
-    // Preserve species chroma and the bronze flush on the upper shell.
-    const base = new THREE.Color(arch.tint).offsetHSL((rand() - 0.5) * 0.055 + 0.006, -0.035 + (rand() - 0.5) * 0.08, -0.05 + (rand() - 0.5) * 0.08);
+    // Neutral retains strong greens. Leave room for the bronze flush on the upper shell.
+    const base = new THREE.Color(arch.tint).offsetHSL((rand() - 0.5) * 0.055 + 0.006, -0.11 + (rand() - 0.5) * 0.08, -0.05 + (rand() - 0.5) * 0.08);
     const leafSet = crowns[arch.leaf];
     for (const [i, lobe] of lobes.entries()) {
       limb.subVectors(branchList[i].b, branchList[i].a);
@@ -950,7 +953,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     // Buttresses: large figs and Pterygota flare into plank roots chimps drum on.
     if (flared) {
       const fins_ = 3 + Math.floor(rand() * 3 + arch.buttress * 2);
-      color.setHSL(0.08, 0.1, 0.48 + rand() * 0.14, THREE.SRGBColorSpace);
+      color.setHSL(0.08, 0.12, 0.62 + rand() * 0.18);
       const start = fins.length;
       let reachSum = 0, tallMax = 0;
       for (let i = 0; i < fins_; i++) {
@@ -975,7 +978,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     // Aerial roots curtain the trunk of strangler figs.
     if (arch.aerial > 0) {
       const count = Math.round(arch.aerial * (3 + rand() * 5));
-      color.setHSL(0.07, 0.2, 0.3, THREE.SRGBColorSpace);
+      color.setHSL(0.07, 0.28, 0.68);
       for (let i = 0; i < count; i++) {
         const lobe = lobes[Math.floor(rand() * lobes.length)];
         const rx = THREE.MathUtils.lerp(trunkTop.x, lobe.x, 0.3 + rand() * 0.6), rz = THREE.MathUtils.lerp(trunkTop.z, lobe.z, 0.3 + rand() * 0.6);

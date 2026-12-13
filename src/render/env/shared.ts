@@ -121,12 +121,14 @@ export interface FieldFruitUniform extends THREE.IUniform<THREE.Texture> {
 export function biomeEffects(search = typeof location === 'undefined' ? '' : location.search) {
   const ids = new URLSearchParams(search).get('biome')?.toLowerCase().split(',') ?? [];
   const on = (id: string) => ids.includes('all') || ids.includes(id);
-  return { proxies: on('b1'), wood: on('b4'), specularAA: on('b10'), relief: on('b12'), transmission: +on('b2'),
-    contact: +on('b7'), water: +on('b8'), pcss: +on('b9') };
+  return { proxies: on('b1'), wood: on('b4'), specularAA: on('b10'), relief: on('b12'), transmission: on('b2'),
+    contact: on('b7'), water: on('b8'), pcss: on('b9') };
 }
+export type BiomeEffects = Readonly<ReturnType<typeof biomeEffects>>;
 
 export interface SharedUniforms {
-  uBiome: THREE.IUniform<THREE.Vector3>; // transmission, floor, water
+  // The same construction settings feed streamed geometry, texture bakes and shader weights.
+  uBiome: THREE.IUniform<THREE.Vector3> & { readonly effects: BiomeEffects }; // transmission, floor, water
   uSpecularAA: THREE.IUniform<number>;
   uPcssWeight: THREE.IUniform<number>;
   uCanopyHeight: THREE.IUniform<number>;
@@ -214,10 +216,11 @@ vec3 territoryGlow( vec2 p ) {
 `;
 
 
-export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture, effects = biomeEffects()): SharedUniforms {
+export function createSharedUniforms(noise: THREE.Texture, height: THREE.Texture, overrides?: Partial<BiomeEffects>): SharedUniforms {
+  const effects = { ...biomeEffects(), ...overrides };
   return {
-    uBiome: { value: new THREE.Vector3(effects.transmission, effects.contact, effects.water) },
-    uSpecularAA: { value: +effects.specularAA }, uPcssWeight: { value: effects.pcss }, uCanopyHeight: { value: 0 }, uShadowPitch: { value: 0 },
+    uBiome: { effects, value: new THREE.Vector3(+effects.transmission, +effects.contact, +effects.water) },
+    uSpecularAA: { value: +effects.specularAA }, uPcssWeight: { value: +effects.pcss }, uCanopyHeight: { value: 0 }, uShadowPitch: { value: 0 },
     uContactStamp: { value: height }, uContactRect: { value: new THREE.Vector4(0, 0, 0, 0) },
     uShadowVis: { value: 1 },
     uCanopyBounce: { value: new THREE.Vector4(0, 0, 0, 0) },
@@ -1087,11 +1090,15 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         float envKeyVisibility = mix(coverOcclusion, 1.0, uShadowVis);
         ${begin}`);
       let lightTail = '';
+      // Warm under-canopy bounce on standing wood helps the shaded side
+      // retain its bark colour. Scale with daylight and local canopy cover.
+      const bounceTint = opts.fade !== 'wood' || opts.stone ? '' : opts.log
+        ? ' * vec3(0.94,0.76,0.91)' : ' * vec3(2.25,1.18,1.48)';
       if (opts.forestAO) lightTail += /* glsl */`
         {
           reflectedLight.indirectDiffuse *= envSky;
           reflectedLight.indirectSpecular *= envSky * envSky;
-          reflectedLight.indirectDiffuse += diffuseColor.rgb * uCanopyBounce.xyz * (uCanopyBounce.w * localCover)${opts.fade === 'wood' && !opts.stone ? ' * vec3(0.94,0.76,0.91)' : ''};
+          reflectedLight.indirectDiffuse += diffuseColor.rgb * uCanopyBounce.xyz * (uCanopyBounce.w * localCover)${bounceTint};
         }`;
       // Readability floor (moonlight/twilight in close views): added after occlusion so it never goes black.
       lightTail += /* glsl */`
@@ -1161,17 +1168,17 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         }
       #endif` : '';
     if (opts.wind === 'crown') {
-      // The mip alpha is the fraction of a pixel covered. Stochastically
-      // round to the available sample count, including single-sample PCF
-      // depth. Stable per-card offsets avoid correlated holes in a clump.
+      // A fixed threshold per card preserves mip coverage across a clump
+      // without tying its silhouette to the camera or the shadow grid.
       shader.vertexShader = 'flat out float vCardPhase;\n' + shader.vertexShader.replace('void main() {', /* glsl */`
         void main() {
-          vCardPhase = dot(normal, vec3(2.3,5.1,7.7));
+          float cardPhase = dot(normal, vec3(2.3,5.1,7.7));
           #ifdef USE_INSTANCING
-            vCardPhase += fract(dot(instanceMatrix[3].xyz, vec3(0.37,0.57,0.81)));
-          #endif`);
+            cardPhase += dot(instanceMatrix[3].xyz, vec3(0.37,0.57,0.81));
+          #endif
+          vCardPhase = fract(cardPhase);`);
       frag = 'flat in float vCardPhase;\n' + frag.replace('#include <alphatest_fragment>', /* glsl */`
-        float jitter = fract(52.982 * fract(dot(gl_FragCoord.xy, vec2(0.06711056,0.00583715))) + vCardPhase);
+        float jitter = vCardPhase;
         float sampleCount = 1.0;
         #if defined(ALPHA_TO_COVERAGE) && !defined(DEPTH_PACKING)
           if (uEnvCoverage > 0.5) sampleCount = 4.0;

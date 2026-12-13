@@ -374,7 +374,7 @@ export function brokenLogGeometry(seed: number) {
 
 /** Ground, far-canopy, rock and log materials (and the rock and log geometries). */
 export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: Owner, field = false): TerrainKit {
-  const litter = createLitterTextures(seed + 5);
+  const litter = createLitterTextures(seed + 5, uniforms.uBiome.effects.specularAA);
   owner.own(litter.albedo); owner.own(litter.normal);
   const rainAtlas = owner.own(createRainAtlas(seed + 47));
   const waterSlopes = owner.own(createWaterSlopes(seed + 49));
@@ -408,7 +408,7 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
   rockMaterial.alphaToCoverage = true;
   patchMaterial(rockMaterial, uniforms, { cloud: true, wet: 1, moss: 0.3, forestAO: true, stone: true, fade: 'wood' });
 
-  const bark = createBarkTextures(seed + 3);
+  const bark = createBarkTextures(seed + 3, uniforms.uBiome.effects.specularAA);
   const barkTexture = owner.own(bark.albedo);
   const logGeometry = owner.own(brokenLogGeometry(seed + 79));
   const logMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#b0a590', vertexColors: true, map: barkTexture, normalMap: owner.own(bark.normal), roughness: 0.95 }));

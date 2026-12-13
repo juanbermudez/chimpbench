@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { simplex4d } from 'math/noise';
-import { biomeEffects, rng } from './shared';
+import { rng } from './shared';
 
 // Procedural textures drawn once at startup. No image assets ship with the
 // app, so leaves, bark and forest-floor litter are painted on canvases and
@@ -344,11 +344,11 @@ export function filterNormals(texture: THREE.DataTexture, kind: 'leaf' | 'bark' 
   return texture;
 }
 
-export function createLeafDetail(seed: number): THREE.DataTexture {
+export function createLeafDetail(seed: number, specularAA = false): THREE.DataTexture {
   const c = paintLeaves(seed, 1, true);
   const pixels = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
   const detail = dataAtlas(packLeafDetail(pixels, c.width), c.width, false);
-  return biomeEffects().specularAA ? filterNormals(detail, 'leaf') : detail;
+  return specularAA ? filterNormals(detail, 'leaf') : detail;
 }
 
 // Two scrolling layers share a periodic height field. Increase the torus radius
@@ -428,7 +428,7 @@ export function createRainAtlas(seed: number): THREE.DataTexture {
 }
 
 /** Pale, lichen-flecked bark typical of Kibale canopy trees, tileable horizontally and vertically. */
-export function createBarkTextures(seed: number) {
+export function createBarkTextures(seed: number, specularAA = false) {
   const W = 256, H = 512;
   const [c, ctx] = canvas(W, H);
   const [, height] = canvas(W, H);
@@ -465,7 +465,7 @@ export function createBarkTextures(seed: number) {
     }
   }
   // Freeze the ridge height field here. Pale crust changes albedo only.
-  const normal = barkNormal(height.getImageData(0, 0, W, H));
+  const normal = barkNormal(height.getImageData(0, 0, W, H), specularAA);
   for (let i = 0; i < 60; i++) {
     const x = r() * W, y = r() * H, rad = 4 + r() * 16;
     const lichen = r() > 0.35, ry = rad * (0.6 + r()), angle = r() * 3;
@@ -481,7 +481,7 @@ export function createBarkTextures(seed: number) {
   return { albedo: texture, normal };
 }
 
-function barkNormal({ width: W, height: H, data: d }: ImageData, strength = 3.2): THREE.DataTexture {
+function barkNormal({ width: W, height: H, data: d }: ImageData, specularAA: boolean, strength = 3.2): THREE.DataTexture {
   const L = (x: number, y: number) => d[4 * (((y + H) % H) * W + ((x + W) % W))] / 255;
   const out = new Uint8Array(W * H * 4);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
@@ -497,11 +497,11 @@ function barkNormal({ width: W, height: H, data: d }: ImageData, strength = 3.2)
   normal.magFilter = THREE.LinearFilter;
   normal.anisotropy = 4;
   normal.needsUpdate = true;
-  return biomeEffects().specularAA ? filterNormals(normal, 'bark') : normal;
+  return specularAA ? filterNormals(normal, 'bark') : normal;
 }
 
 /** Leaf litter albedo (RGB) with a height channel (A) for detail normals; tiles seamlessly. */
-export function createLitterTextures(seed: number) {
+export function createLitterTextures(seed: number, specularAA = false) {
   const S = 512;
   const [c, ctx] = canvas(S, S);
   const [hc, hctx] = canvas(S, S);
@@ -548,7 +548,7 @@ export function createLitterTextures(seed: number) {
   normal.magFilter = THREE.LinearFilter;
   normal.needsUpdate = true;
   const rgb = ctx.getImageData(0, 0, S, S).data;
-  if (biomeEffects().specularAA) filterNormals(normal, 'ground');
+  if (specularAA) filterNormals(normal, 'ground');
   return { albedo, normal, mean: litterMean(rgb, nd) };
 }
 
