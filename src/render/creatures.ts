@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
 import { buildChimpGeometry } from './creatures/body';
+import { loadHeroChimpAsset } from './creatures/hero-gltf';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
 import { PORTRAIT_LAYER, type PortraitSubject } from './creatures/portrait';
 import {
@@ -288,6 +289,13 @@ export function selectLod(px: number, previous: number, ready: number) {
     return (ready & 8) && (px > 420 || (previous === 3 && px >= 380)) ? 3 : 0;
   }
   return (ready & 2) && (px > 55 || (previous !== 2 && px >= 45)) ? 1 : 2;
+}
+
+/** The body level the UI portrait is drawn from: the sculpted hero once it is the drawn hero (stage W6: its lids, nose
+ * and ears read even at 176 px), else the finest of the procedural levels 0..2 loaded so far (the procedural hero is
+ * finer than the picture needs and adds nothing it does not). */
+export function portraitLevel(ready: number, heroAsset: boolean): number {
+  return heroAsset && (ready & 8) ? 3 : ready & 1 ? 0 : ready & 2 ? 1 : 2;
 }
 
 type LodState = Pick<Anim, 'lod' | 'lodFrom' | 'lodT' | 'hadTips' | 'drainTips'>;
@@ -595,25 +603,79 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const counts = new Int32Array(4);
   let ready = 0;
   const lods: THREE.InstancedMesh[] = [];
+  type LodMesh = { mesh: THREE.InstancedMesh; slots: THREE.InstancedBufferAttribute; fades: THREE.InstancedBufferAttribute };
   const slotAttrs: THREE.InstancedBufferAttribute[] = [];
   const fadeAttrs: THREE.InstancedBufferAttribute[] = [];
   function makeLod(geometry: THREE.BufferGeometry, level: number) {
+    if (level === 3) { offerHero('procedural', geometry); return; }
+    const { mesh, slots, fades } = lodMesh(geometry, level);
+    fadeAttrs[level] = fades;
+    lods[level] = mesh; slotAttrs[level] = slots;
+    group.add(mesh);
+    ready |= 1 << level;
+    if (level < 2) bindShell(shells[level].mesh.geometry, geometry);
+  }
+  function lodMesh(geometry: THREE.BufferGeometry, level: number): LodMesh {
     const slots = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1);
     slots.setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute('aSlot', slots);
     // Cross-fade weight per instance (0 = solid; ±k complementary dithers while two levels overlap).
     const fades = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute('aLodFade', fades);
-    fadeAttrs[level] = fades;
     const mesh = new THREE.InstancedMesh(geometry, mats.material, CAPACITY);
     mesh.castShadow = false; mesh.receiveShadow = true;
     mesh.frustumCulled = false; // skinned in the vertex shader; bounds are per-animal
     mesh.count = 0;
     mesh.name = `chimps-lod${level}`;
-    lods[level] = mesh; slotAttrs[level] = slots;
-    group.add(mesh);
-    ready |= 1 << level;
-    if (level < 2) bindShell(shells[level].mesh.geometry, geometry);
+    return { mesh, slots, fades };
+  }
+  // --- Stage W6 (O): the hero level (3) from two sources. The procedural hero comes from the worker (or the main-thread
+  // fallback) as before; the sculpted asset (creatures/hero-gltf.ts, public/models/chimp-hero-adult.glb) is fetched
+  // alongside it and, once it has passed its checks, takes the slot. Either may arrive first; without the asset (Node,
+  // offline, a 404, a stale file) the procedural hero is drawn exactly as before. Both share the body material and
+  // its program, and the asset's channels are the procedural ones, so every individual difference (age, sex, pigment,
+  // swelling, tuft, graying, balding, blink, mouth, coat, grooming, wetness) draws on it unchanged and nothing compiles
+  // when it arrives. The switch: one frame drawn with no instances uploads the new buffers, then every animal at the
+  // hero level dissolves from the old surface into the new over LOD_FADE seconds (bodyLodFade, as at a level change;
+  // at once with lodFade off). The old surface's GPU buffers are then freed; its arrays stay for debug.hero.prefer.
+  const heroGeo: { procedural: THREE.BufferGeometry | null; asset: THREE.BufferGeometry | null } = { procedural: null, asset: null };
+  const heroMeshes = new Map<THREE.BufferGeometry, LodMesh>();
+  let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null, heroFadeT = LOD_FADE;
+  function offerHero(kind: 'procedural' | 'asset', geometry: THREE.BufferGeometry) {
+    if (disposed) { geometry.dispose(); return; }
+    heroGeo[kind] = geometry;
+    if (kind === 'procedural') pendingLods = pendingLods.filter(l => l !== 3);
+    if (!lods[3]) syncHero(true);   // the first hero is drawn at once, as before
+  }
+  /** Once a frame (and on the first arrival): moves the hero slot to the preferred surface. */
+  function syncHero(now = false) {
+    const want = debug.hero.prefer === 'procedural' ? heroGeo.procedural ?? heroGeo.asset : heroGeo.asset ?? heroGeo.procedural;
+    if (!want || lods[3]?.geometry === want) { heroNext = null; return; }
+    let next = heroMeshes.get(want);
+    if (!next) { next = lodMesh(want, 3); next.mesh.name = want === heroGeo.asset ? 'chimps-lod3-asset' : 'chimps-lod3'; heroMeshes.set(want, next); }
+    if (!now && heroNext !== next) {
+      // Upload frame: in the scene with no instances, so its buffers reach the GPU before any animal depends on them.
+      if (heroNext && heroNext !== heroOut) group.remove(heroNext.mesh);
+      heroNext = next; next.mesh.count = 0; group.add(next.mesh);
+      return;
+    }
+    heroNext = null;
+    if (heroOut) { group.remove(heroOut.mesh); heroOut.mesh.count = 0; heroOut.mesh.geometry.dispose(); }
+    heroOut = lods[3] ? { mesh: lods[3], slots: slotAttrs[3], fades: fadeAttrs[3] } : null;
+    heroFadeT = heroOut ? 0 : LOD_FADE;
+    lods[3] = next.mesh; slotAttrs[3] = next.slots; fadeAttrs[3] = next.fades;
+    next.mesh.count = 0; group.add(next.mesh);
+    ready |= 8;
+    debug.hero.drawn = want === heroGeo.asset ? 'asset' : 'procedural';
+    debug.hero.vertices = want.getAttribute('position').count;
+    debug.hero.swaps++;
+  }
+  if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    void loadHeroChimpAsset({ onFail: reason => { debug.hero.asset = `unavailable: ${reason}`; } }).then(g => {
+      if (!g) return;
+      debug.hero.asset = 'loaded';
+      offerHero('asset', g);
+    });
   }
   const borrowed = ['position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC'];
   function bindShell(g: THREE.BufferGeometry, source: THREE.BufferGeometry) {
@@ -692,7 +754,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     lodWorker = new Worker(new URL('./creatures/body.worker.ts', import.meta.url), { type: 'module' });
     lodWorker.onmessage = (event: MessageEvent<{ level: number; attributes: Record<string, { array: Float32Array; itemSize: number }>; index: Uint16Array | Uint32Array }>) => {
       const { level, attributes, index } = event.data;
-      if (disposed || lods[level]) return;
+      if (disposed || (level === 3 ? heroGeo.procedural : lods[level])) return;
       pendingLods = pendingLods.filter(l => l !== level);
       const geometry = new THREE.BufferGeometry();
       for (const [name, a] of Object.entries(attributes)) geometry.setAttribute(name, new THREE.BufferAttribute(a.array, a.itemSize));
@@ -753,7 +815,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     body?: (c: Chimp) => BodyPercept | null;
     /** Harness: forces the groomee posture (GROOMEE). */ groomee?: number; /** Harness: forces the resting posture in a crown (PERCH). */ perch?: number; anim?: (id: number) => Anim | undefined; feet?: (id: number) => unknown;
     /** Probe (stage W9): an animal's seat in its crown and how far its drawn body is from the bark. */ crown?: (id: number) => unknown; lodSwitches: number; lodBlends: number;
-  } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0 };
+    /** Stage W6 (O): which surface the hero level draws ('none' until one has arrived), the asset's load state, its
+     * vertex count and how often the slot changed; prefer 'procedural' to compare the two (an A/B for captures). */
+    hero: { drawn: 'none' | 'procedural' | 'asset'; asset: string; vertices: number; swaps: number; prefer: 'asset' | 'procedural' };
+  } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0,
+    hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset' } };
   // Harness probe (?debug=feet): ankle and wrist world points, stance flags, lock states and counters.
   const FEET = [B.handL, B.handR, B.footL, B.footR];
   debug.feet = (id: number) => {
@@ -3507,6 +3573,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (a && a.slot === i && a.fade <= 0.5 && a.posed >= 0) snapshot.rows[snapshot.count++] = row;
     }
     snapshot.serial++;
+    syncHero();
+    heroFadeT = debug.lodFade ? Math.min(LOD_FADE, heroFadeT + dt) : LOD_FADE;
+    const heroK = heroOut && heroFadeT < LOD_FADE ? Math.max(0.001, 1 - heroFadeT / LOD_FADE) : 0;
+    let heroOutCount = 0;
     counts.fill(0);
     shells[0].buffer.count = shells[1].buffer.count = 0;
     props.begin();
@@ -3522,12 +3592,22 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (k) {
         slotAttrs[a.lodFrom].array[counts[a.lodFrom]] = a.slot;
         fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = bodyLodFade(k, false, protect);
+      } else if (heroK && lod === 3 && heroOut) {
+        // W6: the hero surface changed under a settled animal; dissolve from the old one into the new.
+        fadeAttrs[3].array[counts[3] - 1] = bodyLodFade(heroK, true, protect);
+        heroOut.slots.array[heroOutCount] = a.slot;
+        heroOut.fades.array[heroOutCount++] = bodyLodFade(heroK, false, protect);
       }
       packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView);
       if (a.px > 18) emitProps(a);
     }
     props.end();
     for (let l = 0; l < 4; l++) if (lods[l]) { lods[l].count = counts[l]; slotAttrs[l].needsUpdate = true; fadeAttrs[l].needsUpdate = true; }
+    if (heroOut) {
+      heroOut.mesh.count = heroOutCount;
+      if (heroOutCount) { heroOut.slots.needsUpdate = true; heroOut.fades.needsUpdate = true; }
+      if (!heroK) { group.remove(heroOut.mesh); heroOut.mesh.geometry.dispose(); heroOut = null; }
+    }
     for (let i = 0; i < shells.length; i++) {
       const batch = shells[i];
       batch.mesh.count = batch.buffer.count;
@@ -3616,17 +3696,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // --- Portrait (creatures/portrait.ts): one instance of the finest body mesh loaded so far, on its own layer and
   // outside the creature group (which hides in the field overview). A wrapper geometry shares the LOD's vertex
   // buffers (never disposed here: they belong to the LOD) and adds a one-instance slot, so the body material's
-  // program and textures serve it unchanged. The hero mesh (LOD 3) is finer than a 176 px picture needs.
+  // program and textures serve it unchanged. Which level: portraitLevel (the sculpted hero when drawn, stage W6).
   const portraitSlot = new THREE.InstancedBufferAttribute(new Float32Array(1), 1).setUsage(THREE.DynamicDrawUsage);
   const portraitFade = new THREE.InstancedBufferAttribute(new Float32Array(1), 1);
-  let portraitMesh: THREE.InstancedMesh | null = null, portraitLevel = -1;
+  let portraitMesh: THREE.InstancedMesh | null = null, portraitSrc: THREE.BufferGeometry | null = null;
   const portraitQ = new THREE.Quaternion();
   function portrait(id: number, out: PortraitSubject): boolean {
     const a = anims.get(id);
     if (disposed || !a || a.lastSkinFrame < 0 || a.fade > 0.5) return false;
-    const level = lods[0] ? 0 : lods[1] ? 1 : 2;
-    if (level !== portraitLevel) {
-      const src = lods[level].geometry, g = new THREE.BufferGeometry();
+    const src = lods[portraitLevel(ready, debug.hero.drawn === 'asset')].geometry;
+    if (src !== portraitSrc) {
+      const g = new THREE.BufferGeometry();
       for (const name of ['position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC']) { const at = src.getAttribute(name); if (at) g.setAttribute(name, at); }
       g.setIndex(src.getIndex());
       g.setAttribute('aSlot', portraitSlot); g.setAttribute('aLodFade', portraitFade);
@@ -3638,7 +3718,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         portraitMesh.layers.set(PORTRAIT_LAYER);
         scene.add(portraitMesh);
       }
-      portraitLevel = level;
+      portraitSrc = src;
     }
     (portraitSlot.array as Float32Array)[0] = a.slot; portraitSlot.needsUpdate = true;
     // Stage W8: the picture is taken from an arm's length, whatever the main camera's distance, so the coat is drawn
@@ -3714,6 +3794,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       mesh.geometry.dispose(); mesh.dispose();
     }
     for (const m of lods) if (m) { m.geometry.dispose(); m.dispose(); }
+    for (const { mesh } of heroMeshes.values()) { mesh.geometry.dispose(); mesh.dispose(); }
+    heroMeshes.clear(); heroGeo.procedural?.dispose(); heroGeo.asset?.dispose(); heroGeo.procedural = heroGeo.asset = null; heroOut = heroNext = null;
     loGeometry.dispose(); shadowGeo.dispose(); clipMat.dispose(); shadowProxy.dispose(); xrayGeo.dispose(); xrayFill.dispose(); xrayLine.dispose(); xrayMesh.dispose(); xrayOutline.dispose();
     mats.material.dispose(); mats.shell.dispose(); mats.depth.dispose(); mats.texture.dispose();
     pickGeometry.dispose(); pickMaterial.dispose();

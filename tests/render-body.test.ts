@@ -15,6 +15,8 @@ import { preToneMapped } from '../src/render/creatures/util';
 import { EYE_FRONT, EYE_RIM, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
 import { CLIPS, Pw, type PoseCtx } from '../src/render/creatures/poses';
 import { B, BIND, BONE_COUNT, OFFSET, PARENT, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
+import { readFileSync } from 'node:fs';
+import { parseHeroChimpGlb } from '../src/render/creatures/hero-gltf';
 
 test('only the depth-tested ring and tether move after DoF, keeping the drawn height and renderer state', () => {
   const parent = new THREE.Group(), camera = new THREE.PerspectiveCamera();
@@ -345,19 +347,39 @@ test('hero portrait: a raised rim stands proud along the back and top of the sol
     m.material.dispose();
     return hit ? hit.point.clone().sub(new THREE.Vector3(...EAR.c)).dot(ax) : -1;
   };
-  let proud = 0;
-  for (const t of [0.15, 0.35, 0.5, 0.65, 0.85]) {
-    const rim = out('hero', t, HERO_FACE.helix.at) - out('fine', t, HERO_FACE.helix.at);
-    assert.ok(rim > -0.0005, `t ${t}: the hero rim never sinks below the plate (${(rim * 1000).toFixed(2)} mm)`);
-    proud += rim / 5;
+  for (const hero of ['hero', ASSET]) {
+    let proud = 0;
+    for (const t of [0.15, 0.35, 0.5, 0.65, 0.85]) {
+      const rim = out(hero, t, HERO_FACE.helix.at) - out('fine', t, HERO_FACE.helix.at);
+      assert.ok(rim > -0.0005, `${hero}, t ${t}: the hero rim never sinks below the plate (${(rim * 1000).toFixed(2)} mm)`);
+      proud += rim / 5;
+    }
+    assert.ok(proud > 0.001, `${hero}: the rim stands ${(proud * 1000).toFixed(2)} mm proud on average`);
   }
-  assert.ok(proud > 0.001, `the rim stands ${(proud * 1000).toFixed(2)} mm proud on average`);
-  // The middle of the plate is the same solid plate on both levels.
+  // The middle of the plate is the same solid plate on both levels; the asset's concha is a shallow hollow in it.
   assert.ok(Math.abs(out('hero', 0.5, 0) - out('fine', 0.5, 0)) < 0.0035, 'the plate centre is unchanged');
+  const hollow = out('fine', 0.5, 0) - out(ASSET, 0.5, 0);
+  assert.ok(hollow > 0.0005 && hollow < 0.0045, `asset concha ${(hollow * 1000).toFixed(2)} mm deep (a hollow, never through the plate)`);
 });
 
 const LEVELS: [name: string, spacing: number, lo: boolean][] = [['hero', 0.009, false], ['fine', 0.0125, false], ['mid', 0.019, true], ['coarse', 0.033, true], ['proxy', 0.045, true]];
 const built = new Map<string, BufferGeometry>();
+// Stage W6 (O): the sculpted hero asset (public/models/chimp-hero-adult.glb) as one more level, its compact attributes
+// widened to floats so every geometry check below reads it as it reads the procedural levels.
+const ASSET = 'asset';
+{
+  const file = readFileSync(new URL('../public/models/chimp-hero-adult.glb', import.meta.url));
+  const g = await parseHeroChimpGlb(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer);
+  const wide = new THREE.BufferGeometry();
+  for (const [name, a] of Object.entries(g.attributes)) {
+    const out = new Float32Array(a.count * a.itemSize);
+    for (let i = 0; i < a.count; i++) for (let k = 0; k < a.itemSize; k++) out[i * a.itemSize + k] = a.getComponent(i, k);
+    wide.setAttribute(name, new THREE.BufferAttribute(out, a.itemSize));
+  }
+  wide.setIndex(g.getIndex());
+  built.set(ASSET, wide);
+}
+const NEAR = [...LEVELS.map(l => l[0]), ASSET];
 const mesh = (name: string) => {
   let g = built.get(name);
   if (!g) { const [, h, lo] = LEVELS.find(l => l[0] === name)!; g = buildChimpGeometry(h, lo).geometry; built.set(name, g); }
@@ -365,7 +387,7 @@ const mesh = (name: string) => {
 };
 
 test('every LOD has two flat brow shelves and a recessed central notch', () => {
-  for (const [name] of LEVELS) {
+  for (const name of NEAR) {
     mesh(name);
     const face = new THREE.Mesh(built.get(name)!, new THREE.MeshBasicMaterial());
     const front = (x: number) => new THREE.Raycaster(new THREE.Vector3(x, 1.185, 0.2), new THREE.Vector3(0, 0, -1)).intersectObject(face)[0].point.z;
@@ -379,7 +401,7 @@ test('every LOD has two flat brow shelves and a recessed central notch', () => {
 });
 
 test('every mesh level is closed and wound one way: no triangle faces inward', () => {
-  for (const [name] of LEVELS) {
+  for (const name of NEAR) {
     const { pos, index } = mesh(name);
     // Each directed edge is matched by the same number of opposite ones (a closed surface with one winding), and the
     // enclosed volume is positive (that winding is outward).
@@ -400,7 +422,7 @@ test('every mesh level is closed and wound one way: no triangle faces inward', (
 
 test('ear: no line of sight onto the outer face sees into the mesh, and the plate is whole on the three near levels', () => {
   const ax = [Math.cos(EAR.rotY), 0, -Math.sin(EAR.rotY)], az = [Math.sin(EAR.rotY), 0, Math.cos(EAR.rotY)]; // plate-local x and z in bind space
-  for (const [name, , lo] of LEVELS) {
+  for (const [name, , lo] of [...LEVELS, [ASSET, 0, false] as const]) {
     const { pos, index } = mesh(name);
     let inward = 0, absent = 0, rays = 0;
     for (let i = -4; i <= 4; i++) for (let j = -4; j <= 4; j++) {
@@ -431,7 +453,7 @@ test('ear: no line of sight onto the outer face sees into the mesh, and the plat
     }
     assert.equal(rays, 49);
     assert.equal(inward, 0, `${name}: lines of sight that meet an inward-facing triangle first`);
-    if (name === 'hero' || name === 'fine' || name === 'mid') assert.equal(absent, 0, `${name}: lines of sight that meet no ear`);
+    if (name === 'hero' || name === 'fine' || name === 'mid' || name === ASSET) assert.equal(absent, 0, `${name}: lines of sight that meet no ear`);
   }
 });
 
@@ -447,7 +469,7 @@ function skinned(m: ReturnType<typeof createMorph>, pos: Float32Array, si: Float
 test('eye: the paint region (the eyeball sphere in bind space) is the nearest surface over most of the iris, at every age and level', () => {
   const young = (age: number, sex: 'male' | 'female') => ({ age, sex, appearance: { fur: 0.5, face: 0.5, build: 0.5, brow: 0.5, ears: 0.5 } }) as unknown as Chimp;
   const cover: string[] = [];
-  for (const name of ['hero', 'fine', 'mid', 'coarse']) {
+  for (const name of ['hero', 'fine', 'mid', 'coarse', ASSET]) {
     const { pos, index, regA, si, sw } = mesh(name);
     // The old gate: the per-vertex eye mask, a weight-normalised mean that never reaches one half on the eyeball.
     let maxMask = 0;
@@ -486,7 +508,7 @@ test('eye: the paint region (the eyeball sphere in bind space) is the nearest su
       cover.push(`${name} ${age}: ${(on / disc * 100).toFixed(0)}%`);
       // W3_PRINT=1 reports the coverage at each age. Coarse samples the brow
       // along its midline so it can retain the notch and both eyeballs.
-      const least = name === 'hero' || name === 'fine' ? 0.9 : name === 'mid' ? 0.6 : 0.45;
+      const least = name === 'hero' || name === 'fine' || name === ASSET ? 0.9 : name === 'mid' ? 0.6 : 0.45;
       assert.ok(on / disc > least, `${name}, ${age} y: ${(on / disc * 100).toFixed(0)}% of the iris disc is eye paint`);
     }
   }
@@ -496,7 +518,7 @@ test('eye: the paint region (the eyeball sphere in bind space) is the nearest su
 test('swelling faces backward at hip height and the tail tuft sits above it, in the knuckle-walking stance', () => {
   const th = 1.1, c = Math.cos(th), s = Math.sin(th); // hips pitch of poses.ts quadStance
   const J = [BIND[B.hips * 3], BIND[B.hips * 3 + 1], BIND[B.hips * 3 + 2]];
-  for (const name of ['hero', 'fine', 'mid']) {
+  for (const name of ['hero', 'fine', 'mid', ASSET]) {
     const { pos, nrm, regA, regB } = mesh(name);
     const centre = (arr: Float32Array, k: number) => {
       let sw = 0, cy = 0, cz = 0, ny = 0, nz = 0;
