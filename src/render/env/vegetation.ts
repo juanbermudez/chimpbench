@@ -1478,7 +1478,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     } else fruitMin.value.set(0, 0, 0, 1);
     for (let i = 0; i < nearMeshes.length; i++) nearMeshes[i].visible = perspective && !nearMeshes[i].userData.hide;
     const orthoCam = view?.camera as THREE.OrthographicCamera | undefined;
-    const orthoFar = !perspective && !!orthoCam?.isOrthographicCamera && (orthoCam.top - orthoCam.bottom) / orthoCam.zoom >= 55;
+    const orthoFar = !perspective && !!orthoCam?.isOrthographicCamera && (orthoCam.top - orthoCam.bottom) / orthoCam.zoom >= 60;
     shrubMesh.visible = frondMesh.visible = herbMesh.visible = !orthoFar;
     if (lianasMesh) lianasMesh.visible = !orthoFar;
     let dirty = culler.version !== fruitVersion;

@@ -469,7 +469,7 @@ export function createBarkTextures(seed: number, specularAA = false) {
     const x = r() * W, y = r() * H, h = 14 + r() * 48, w = 0.8 + r() * 1.6;
     const shade = r() > 0.5 ? 148 : 96;
     for (const dx of [0, -W, W]) for (const dy of [0, -H]) {
-      ctx.fillStyle = `rgba(${shade}, ${shade * 0.92}, ${shade * 0.8}, 0.14)`;
+      ctx.fillStyle = `rgba(${shade}, ${shade * 0.92}, ${shade * 0.8}, 0.18)`;
       ctx.fillRect(x + dx, y + dy, w, h);
       height.fillStyle = shade > 120 ? 'rgba(154,154,154,0.16)' : 'rgba(92,92,92,0.18)';
       height.fillRect(x + dx, y + dy, w, h);
@@ -478,10 +478,10 @@ export function createBarkTextures(seed: number, specularAA = false) {
   // Freeze the ridge height field here. Pale crust changes albedo only.
   const normal = barkNormal(height.getImageData(0, 0, W, H), specularAA);
   // Soft feathered lichen and moss flecks stretched along bark ridges (avoid circular spots).
-  for (let i = 0; i < 45; i++) {
-    const x = r() * W, y = r() * H, rad = 2 + r() * 5;
+  for (let i = 0; i < 55; i++) {
+    const x = r() * W, y = r() * H, rad = 3 + r() * 7;
     const lichen = r() > 0.38, stretchY = 1.2 + r() * 1.4, angle = (r() - 0.5) * 0.45;
-    const alpha = lichen ? 0.05 + r() * 0.08 : 0.06 + r() * 0.08;
+    const alpha = lichen ? 0.08 + r() * 0.11 : 0.09 + r() * 0.11;
     const rgb = lichen ? '176, 178, 158' : '68, 86, 44';
     for (let dab = 0; dab < 2; dab++) {
       const ox = (r() - 0.5) * rad * 0.8, oy = (r() - 0.5) * rad * stretchY * 0.8;

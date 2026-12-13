@@ -947,3 +947,19 @@ test('shaft march terminates at scene depth, fades outside the PCF frustum and p
   near(air(Infinity), 1);
   post.dispose();
 });
+
+test('setBloomSuppressed toggles bloom execution and uBloomOn without breaking quality state', () => {
+  const { post, render, draw } = fixture();
+  render();
+  assert.equal(post.debug.bloom.enabled, true);
+  assert.equal(draw('uBloomOn').values.uBloomOn, 1);
+  post.setBloomSuppressed(true);
+  render();
+  assert.equal(post.debug.bloom.enabled, false);
+  assert.equal(draw('uBloomOn').values.uBloomOn, 0);
+  post.setBloomSuppressed(false);
+  render();
+  assert.equal(post.debug.bloom.enabled, true);
+  assert.equal(draw('uBloomOn').values.uBloomOn, 1);
+  post.dispose();
+});

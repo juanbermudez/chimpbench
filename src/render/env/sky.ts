@@ -352,6 +352,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   let lastLightning = NaN;
   let fallbackNextFlash = 4;
   let prevElapsed = NaN;
+  let advancingFrames = 0;
 
   let requestedSize = key.shadow.mapSize.x;
   const fit = createShadowFit(key, uniforms.uKeyDir.value);
@@ -398,12 +399,17 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       skyU.uDome.value = dome;
       skyU.uOvercastColor.value = dome ? overcastDome : overcastIbl;
 
+      // Require consecutive real-time steps before triggering a flash so warm-up at elapsed=0
+      // jumping to a frozen harness timestamp (e.g. &t=5) never locks lightning at peak.
+      const elapsedStep = frame.elapsed - prevElapsed;
+      if (elapsedStep > 0 && elapsedStep <= 1.0) advancingFrames++;
+      else advancingFrames = 0;
       // Lightning: new strike time from the sim, or a fallback cadence in storms if the sim has no strikes.
       if (Number.isNaN(lastLightning)) lastLightning = env.lightningAt;   // don't flash for a strike older than the view
       else if (env.lightningAt !== lastLightning) {
-        if (env.lightningAt >= 0 && Number.isFinite(prevElapsed) && frame.elapsed > prevElapsed) flashStart = frame.elapsed;
+        if (env.lightningAt >= 0 && advancingFrames >= 2) flashStart = frame.elapsed;
         lastLightning = env.lightningAt;
-      } else if (env.lightningAt < 0 && env.weather === 'storm' && Number.isFinite(prevElapsed) && frame.elapsed > prevElapsed && frame.elapsed > fallbackNextFlash) {
+      } else if (env.lightningAt < 0 && env.weather === 'storm' && advancingFrames >= 2 && frame.elapsed > fallbackNextFlash) {
         flashStart = frame.elapsed;
         fallbackNextFlash = frame.elapsed + 6 + Math.random() * 14;
       }

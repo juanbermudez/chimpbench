@@ -324,7 +324,7 @@ class SceneTargetPass extends Pass {
       uHeightHalf: new ScalarUniform(0), uOrigin: { value: new THREE.Vector2() },
     });
     const pass = this;
-      this.effects = {
+    this.effects = {
       contact: true, rays: true,
       // Preserve the harness's 24/32 presets as standard/fine march quality.
       get taps() { return pass.rayTaps; },
@@ -906,7 +906,7 @@ const SMOOTH_FRAGMENT = /* glsl */`
 /** Luma (× 2, 0..2) range of the four nearest input pixels below which EASU is a plain bilinear blend (≈ 1.5% grey). */
 const FLAT_LUMA = 0.03;
 
-/** EASU from the internal-resolution image to native size, then RCAS (and vignette and grain) to the screen. */
+/** Upscale from internal resolution to native size: single-pass clamped sharpen by default, or EASU + RCAS when singlePass is false. */
 class FsrPass extends Pass {
   private easu = new THREE.ShaderMaterial({ name: 'MgogoFsrEasu', uniforms: { tInput: { value: null }, uCon0: { value: new THREE.Vector4() }, uInSize: { value: new THREE.Vector2(1, 1) }, uFlat: { value: FLAT_LUMA } }, vertexShader: FSR_VERTEX, fragmentShader: EASU_FRAGMENT, depthTest: false, depthWrite: false });
   /** Bilinear early-out in flat regions (luma × 2 range below FLAT_LUMA). */

@@ -1,6 +1,6 @@
 // Output resolution, FSR 1 constants and frame pacing (docs/graphics-camera-plan.md Stage G4). Pure: no three.js.
 
-/** Internal render scale per quality (device pixels per CSS pixel) before FSR 1 upscales to the display. */
+/** Internal render scale per quality (device pixels per CSS pixel) before upscaling to the display. */
 export const INTERNAL_RATIO = { high: 1.0, medium: 0.9, low: 0.8 } as const;
 /** The auto-quality step inside 'high' before it drops to 'medium'. */
 export const HIGH_STEP_RATIO = 0.90;

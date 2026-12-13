@@ -31,8 +31,8 @@ import { cameraFootprint, footprintMoved } from './render/env/footprint';
 
 // Shadow maps refresh every Nth frame below 'high' (wind sway and walking read fine at 30/20 Hz).
 const SHADOW_EVERY: Record<Quality, number> = { high: 1, medium: 2, low: 3 };
-// Shadow map by view (plan G3): the strategy view needs ~1 texel per screen pixel at every zoom (2048 over its fitted
-// extent); close and cinematic views fit a 50 m slice of the view frustum (3072, ≈2.5 cm texels). 'medium' halves.
+// Shadow map by view: High RTS uses 1024 over the fitted view extent; perspective High starts at 2048 over
+// a fitted slice (26–42 m, clamped further at grazing sun angles or in cinematic mode).
 const SHADOW_SIZE: Record<Quality, { rts: number; persp: number }> = { high: { rts: 1024, persp: 2048 }, medium: { rts: 1024, persp: 1536 }, low: { rts: 1024, persp: 1024 } };
 const SHADOW_SLICE = 50;
 const DOWNGRADE: Record<Quality, Quality | null> = { high: 'medium', medium: 'low', low: null };
@@ -613,7 +613,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     const slice = Math.min(
       debug.shadowSlice,
       rig.mode === 'cinematic'
-        ? Math.min(36, THREE.MathUtils.lerp(26, 36, THREE.MathUtils.smoothstep(sunY, 0.10, 0.28)))
+        ? THREE.MathUtils.lerp(26, 36, THREE.MathUtils.smoothstep(sunY, 0.10, 0.28))
         : THREE.MathUtils.lerp(26, 42, THREE.MathUtils.smoothstep(sunY, 0.10, 0.28)),
     );
     sky.setShadowSize(perspSize);

@@ -432,3 +432,32 @@ test('wet daylight lifts only perspective sky light and preserves exposure targe
   assert.equal(rig.sunIntensity, 0);
   assert.ok(uniforms.uKeyDir.value.equals(env.moonDir));
 });
+
+test('warm-up to frozen storm clock suppresses lightning flash while real-time advancement fires strikes', () => {
+  const { rig, env, renderer, scene, frame } = makeRig();
+  Object.assign(frame.env, { weather: 'storm', rain: 0.85, cloud: 0.98, lightningAt: -1 });
+  frame.weatherLayer = true;
+  // Warm-up update at elapsed=0 followed by frozen harness clock at t=5 (fallbackNextFlash defaults to 4).
+  rig.update({ ...frame, dt: 0, elapsed: 0 }, renderer, scene, true);
+  for (let i = 0; i < 6; i++) {
+    rig.update({ ...frame, dt: 1 / 60, elapsed: 5 }, renderer, scene, true);
+    assert.equal(env.flash, 0);
+    assert.equal(rig.flash.intensity, 0);
+  }
+  // Consecutive real-time steps unlock both fallback storm lightning and sim strike flashes.
+  let t = 5.25;
+  let fallbackFired = false;
+  for (; t <= 25; t += 0.25) {
+    rig.update({ ...frame, dt: 0.25, elapsed: t }, renderer, scene, true);
+    if (env.flash > 0) { fallbackFired = true; break; }
+  }
+  assert.ok(fallbackFired, 'fallback storm lightning should fire under advancing real time');
+  for (let i = 0; i < 6; i++) {
+    t += 0.25;
+    rig.update({ ...frame, dt: 0.25, elapsed: t }, renderer, scene, true);
+  }
+  assert.equal(env.flash, 0);
+  env.lightningAt = t + 0.05;
+  rig.update({ ...frame, dt: 0.25, elapsed: t + 0.25 }, renderer, scene, true);
+  assert.ok(env.flash > 0 && rig.flash.intensity > 0);
+});

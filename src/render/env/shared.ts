@@ -1046,9 +1046,9 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
         {
           vec3 dx = dFdx(vEnvWorld), dy = dFdy(vEnvWorld);
           vec4 envS = envMineral(vEnvNormal,vEnvWorld,dx,dy);
-          float crack = 1.0-smoothstep(0.008,0.045+fwidth(envS.r-envS.g),abs(envS.r-envS.g));
-          stoneH = envS.r - crack * 0.6;
-          diffuseColor.rgb *= 1.0 - uBiome.z*crack*(0.38+0.22*envS.b);
+          float crack = 1.0-smoothstep(0.008,0.045+2.0*fwidth(envS.r-envS.g),abs(envS.r-envS.g));
+          stoneH = envS.r;
+          diffuseColor.rgb *= 1.0 - uBiome.z*crack*(0.26+0.18*envS.b);
           diffuseColor.rgb *= 0.55 + envS.r * 0.6 + ( envS.g - 0.5 ) * 0.35;
           diffuseColor.rgb = mix( diffuseColor.rgb * vec3( 0.84, 0.88, 0.94 ), diffuseColor.rgb * vec3( 1.04, 0.98, 0.88 ), envS.b );
         }` : ''}
@@ -1093,7 +1093,7 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
       `);
       frag = frag.replace('#include <roughnessmap_fragment>', /* glsl */`
         #include <roughnessmap_fragment>
-        ${opts.stone ? 'roughnessFactor = mix(roughnessFactor,0.24,stoneWet);' : ''}
+        ${opts.stone ? 'roughnessFactor = mix(roughnessFactor,0.35,stoneWet);' : ''}
         roughnessFactor = mix( roughnessFactor, ${opts.foliage ? 'max( 0.52, roughnessFactor * 0.65 )' : 'roughnessFactor * 0.42'}, uWet * ${wet} );
       `);
       // Three sorts the shadow-casting key first. Leave the second light
