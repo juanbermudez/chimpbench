@@ -206,18 +206,29 @@ function kneeTexture(win: EnvWindow) {
 // Only the short, normalized knee sweeps are compacted. Leave tall boles,
 // their grip envelope and the WebGL2 generator in full precision. This runs
 // on the detached CPU window, before any upload or material construction.
-export function packKnees(win: EnvWindow) {
+export function* packKnees(win: EnvWindow) {
   const tex = kneeTexture(win);
   if (!tex || tex.type !== T.FloatType) return;
   const source = tex.image.data as Float32Array;
   // Native conversion on Chrome. On older runtimes choose the nearer
   // neighbor of three's truncating half conversion, including subnormals.
-  const Half = (globalThis as { Float16Array?: new (src: Float32Array) => ArrayBufferView }).Float16Array;
-  const half = Half ? new Uint16Array(new Half(source).buffer) : new Uint16Array(source.length);
-  if (!Half) for (let i=0; i<source.length; i++) {
-    const v = source[i], bits = T.DataUtils.toHalfFloat(v);
-    const a = T.DataUtils.fromHalfFloat(bits), b = T.DataUtils.fromHalfFloat(bits+1);
-    half[i] = Math.abs(v-b) < Math.abs(v-a) ? bits+1 : bits;
+  const Half = (globalThis as { Float16Array?: new (buffer: ArrayBuffer) => {
+    set(source: Float32Array, offset: number): void;
+  } }).Float16Array;
+  const half = new Uint16Array(source.length);
+  const target = Half && new Half(half.buffer);
+  // Conversion of a whole knee atlas can take several ms even in native
+  // code. Fill the final backing store in chunks and publish it only once.
+  const stride = target ? 32768 : 2048;
+  for (let first=0; first<source.length; first+=stride) {
+    const end = Math.min(first+stride,source.length);
+    if (target) target.set(source.subarray(first,end),first);
+    else for (let i=first; i<end; i++) {
+      const v = source[i], bits = T.DataUtils.toHalfFloat(v);
+      const a = T.DataUtils.fromHalfFloat(bits), b = T.DataUtils.fromHalfFloat(bits+1);
+      half[i] = Math.abs(v-b) < Math.abs(v-a) ? bits+1 : bits;
+    }
+    yield;
   }
   tex.image.data = half;
   tex.type = T.HalfFloatType;

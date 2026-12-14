@@ -53,10 +53,10 @@ export interface EnvPasses {
 }
 
 import * as T from 'three/webgpu';
-import { cameraPosition, float, fog, ivec2, mix, normalWorldGeometry, positionWorld, reference,
-  smoothstep, textureLoad, uniform, vec2, vec4, wgslFn } from 'three/tsl';
+import { Fn, cameraViewMatrix, float, mix, mrt, normalWorldGeometry, output, positionWorld, select,
+  smoothstep, texture, uniform, vec3, vec4 } from 'three/tsl';
 import type { World } from '../../types';
-import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, WATER_LEVEL,
+import { biomeEffects, createSharedUniforms, Owner, WATER_LEVEL,
   type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
 import { MAX_ACTORS, MAX_WATER } from '../env/env-contract';
 import { classify, FADE_WIDTH, FADE_CAPACITY, MAX_TARGETS, MARGIN_IN, nearRadius,
@@ -69,8 +69,24 @@ import { EnvOwner, FoliageTier, GpuInventory, Reservations, fieldInventory, pack
   windowInventory, type EnvLedger } from '../env/gpu-resources';
 export type { EnvLedger } from '../env/gpu-resources';
 import type { FeedSource } from '../env/vegetation';
-import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type SceneOutputs } from './tsl-env';
-import { bindWater } from './tsl-water';
+import {
+  CSM_CASCADES, CSM_DEPTH_PAD, CSM_KEY_DRIFT_DEG, CSM_LIGHT_MARGIN, CSM_MAP_SMOOTH,
+  CascadeFitter, CascadeUniforms, StaticCascadeCache, cascadeVisibility, createShadowTextures,
+  createSplitPlan, createTransform, keyVisibilityNode, pcssCascade, quantizeSpan,
+  restoreStaticDepth, scheduleCascade, shadowBytes, snapTexel, texelPitch,
+  type CacheInput, type CascadeStep, type CascadeTransform, type FitInput,
+} from './shadows-csm';
+import { GTAO_HEIGHT, GTAO_PHASES, GTAO_WIDTH, GtaoCompute, gtaoBytes, occlusionNode } from './gtao-compute';
+import {
+  SH_BUDGET_HIGH, SH_BUDGET_SMOOTH, ShVolumeGPU, irradianceEvaluator, shBytes,
+  type GridFrame, type ProbeLight, type ShSiteNodes,
+} from './gi-probes';
+import {
+  CloudSheet, FroxelFog, airEvaluator, froxelBytes,
+  type FogFrame, type FogSiteNodes,
+} from './froxel-fog';
+import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type EnvLightContext, type SceneOutputs, type V3 } from './tsl-env';
+import { bindWaterSteps, type WaterSync } from './tsl-water';
 import { createWebGPUSky } from './webgpu-sky';
 import { createWebGPUWeather } from './tsl-weather';
 import { bindOverview } from './tsl-overview';
@@ -107,6 +123,8 @@ export interface EnvOptions {
   unblendedWaterMotion?: boolean;
   sceneOutputs?: SceneOutputs;
   prepassOutputs?: (o: { normalWorld: Node<'vec3'>; roughness: Node<'float'> | number }) => Node;
+  /** Optional initial tier hint for standalone callers/tests (default false = High). */
+  smooth?: boolean;
 }
 
 // Reuse the WebGL2 capsule producer. Rasterize its bounded contact rectangles
@@ -142,6 +160,7 @@ function keepClear(u: SharedUniforms, owner: Owner) {
   const targets: KeepTarget[] = Array.from({length:MAX_TARGETS},()=>({x:0,y:0,z:0,r:0,host:-1}));
   const ids = new Array<number>(MAX_TARGETS), none: number[] = [];
   const fallback = {x:0,y:0,z:0,r:.6,host:-1}, p = new T.Vector3(), dir = new T.Vector3();
+  const keepCam = { cx:0, cy:0, cz:0, fx:0, fy:0, fz:0, ortho:false, pxK:0, near:0 };
   let last = -Infinity;
   return (frame: EnvFrame, poses: KineticSnapshot, view: EnvView, hf: number, reset: boolean) => {
     const camera = frame.camera, cam = camera.position, ortho = !!(camera as T.OrthographicCamera).isOrthographicCamera;
@@ -168,8 +187,11 @@ function keepClear(u: SharedUniforms, owner: Owner) {
     const pxK = (ortho ? hf : 2/camera.projectionMatrix.elements[5])/Math.max(1,view.viewH ?? frame.height);
     const rNear = ortho ? 0 : nearRadius(cam.distanceTo(view.target ?? p.set(fallback.x,fallback.y,fallback.z)));
     if (reset || frame.elapsed-last >= 1/30-1e-7) {
-      classify(frame.win.occ,targets,n,{cx:cam.x,cy:cam.y,cz:cam.z,fx:dir.x,fy:dir.y,fz:dir.z,
-        ortho,pxK,near:ortho ? 0 : (camera as T.PerspectiveCamera).near},rNear);
+      keepCam.cx=cam.x; keepCam.cy=cam.y; keepCam.cz=cam.z;
+      keepCam.fx=dir.x; keepCam.fy=dir.y; keepCam.fz=dir.z;
+      keepCam.ortho=ortho; keepCam.pxK=pxK;
+      keepCam.near=ortho ? 0 : (camera as T.PerspectiveCamera).near;
+      classify(frame.win.occ,targets,n,keepCam,rNear);
       last=frame.elapsed;
     }
     smooth(frame.win.occ,reset ? 10 : frame.dt);
@@ -191,94 +213,227 @@ function keepClear(u: SharedUniforms, owner: Owner) {
   };
 }
 
-const oct = wgslFn(`
-fn envOct(n: vec3f) -> vec2f {
-  let q=n.xy/max(.00001,abs(n.x)+abs(n.y)+abs(n.z));
-  let s=select(vec2f(-1),vec2f(1),q>=vec2f(0));
-  return .5+.5*select(q,(1.-abs(q.yx))*s,n.z<0.);
-}`);
+// Reverse-Z orthographic bias matrix matching shadows-csm.ts (u, v downward, reverse depth).
+const _orthoUp = new T.Vector3(0, 1, 0), _orthoAlt = new T.Vector3(0, 0, 1), _orthoZero = new T.Vector3();
+const _orthoDir = new T.Vector3(), _orthoOrient = new T.Matrix4(), _orthoOrientInv = new T.Matrix4();
+const _orthoCenter = new T.Vector3();
+const _orthoBias = new T.Matrix4().set(0.5, 0, 0, 0.5, 0, -0.5, 0, 0.5, 0, 0, 1, 0, 0, 0, 0, 1);
 
-function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSky>, owner: Owner): LightBridge {
+function fitOrthoShadow(target: T.Vector3, extent: number, mapSize: number, keyDir: T.Vector3, out: CascadeTransform) {
+  const span = quantizeSpan(Math.max(4, extent * 2));
+  const pitch = texelPitch(span, mapSize);
+  _orthoDir.copy(keyDir).negate();
+  _orthoOrient.lookAt(_orthoZero, _orthoDir, Math.abs(keyDir.y) > 0.999 ? _orthoAlt : _orthoUp);
+  _orthoOrientInv.copy(_orthoOrient).invert();
+  _orthoCenter.copy(target).applyMatrix4(_orthoOrientInv);
+  const cx = snapTexel(_orthoCenter.x, span, mapSize);
+  const cy = snapTexel(_orthoCenter.y, span, mapSize);
+  const lightFar = Math.max(420, CSM_LIGHT_MARGIN + 120 + 2 * CSM_DEPTH_PAD);
+  out.index = 0; out.mapSize = mapSize; out.span = span; out.pitch = pitch;
+  out.lightNear = 0; out.lightFar = lightFar;
+  out.center.set(cx, cy);
+  out.keyDir.copy(keyDir);
+  out.position.set(cx, cy, _orthoCenter.z + CSM_LIGHT_MARGIN + CSM_DEPTH_PAD).applyMatrix4(_orthoOrient);
+  out.view.copy(_orthoOrient).setPosition(out.position).invert();
+  const h = span / 2;
+  out.projection.makeOrthographic(-h, h, h, -h, 0, lightFar, T.WebGPUCoordinateSystem, true);
+  out.matrix.multiplyMatrices(_orthoBias, out.projection).multiply(out.view);
+}
+
+// Single-channel R16F height map scan (stride 1, sliced during prepareSteps).
+function* scanMinGroundSteps(win: EnvWindow): Generator<void, number, void> {
+  const tex = win.terrain.heightTexture;
+  const data = (tex.image as { data?: ArrayLike<number> } | null)?.data;
+  if (!data || !data.length) return 0;
+  const isHalf = tex.type === T.HalfFloatType;
+  let minY = Infinity;
+  for (let i = 0; i < data.length; i++) {
+    const v = isHalf ? T.DataUtils.fromHalfFloat(data[i]) : data[i];
+    if (Number.isFinite(v) && v < minY) minY = v;
+    if ((i & 32767) === 32767) yield;
+  }
+  return Number.isFinite(minY) ? minY : 0;
+}
+
+function scanMinGround(win: EnvWindow): number {
+  const it = scanMinGroundSteps(win);
+  let step = it.next();
+  while (!step.done) step = it.next();
+  return step.value;
+}
+
+function makeDepthOwner(depthTexture: T.DepthTexture): T.RenderTarget {
+  const img = depthTexture.image as { width: number; height: number };
+  return new T.RenderTarget(img.width, img.height, {
+    count: 0, depthBuffer: true, stencilBuffer: false, depthTexture, samples: 0, generateMipmaps: false,
+  });
+}
+
+type TextureSlotRef = { value: T.Texture };
+
+function collectShTextureNodes(root: T.Node, seed: T.Texture, live: T.Texture, out: Set<TextureSlotRef>) {
+  (root as unknown as { traverse(cb: (n: unknown) => void): void }).traverse(n => {
+    const texNode = n as {
+      isTextureNode?: boolean; value?: T.Texture;
+      referenceNode?: { value?: T.Texture } | null;
+      getBase?(): { value?: T.Texture };
+    } | null;
+    if (!texNode?.isTextureNode) return;
+    const base = typeof texNode.getBase === 'function' ? texNode.getBase() : null;
+    const ref = texNode.referenceNode ?? null;
+    if (texNode.value === seed || texNode.value === live) {
+      texNode.value = live;
+      out.add(texNode as TextureSlotRef);
+    }
+    if (base && (base.value === seed || base.value === live)) {
+      base.value = live;
+      out.add(base as TextureSlotRef);
+    }
+    if (ref && (ref.value === seed || ref.value === live)) {
+      ref.value = live;
+      out.add(ref as TextureSlotRef);
+    }
+  });
+}
+
+function texWidth(tex: T.Texture | null | undefined): number {
+  return ((tex?.image ?? null) as { width?: number } | null)?.width ?? 0;
+}
+function texHeight(tex: T.Texture | null | undefined): number {
+  return ((tex?.image ?? null) as { height?: number } | null)?.height ?? 0;
+}
+
+function hasVisibleShadowMesh(obj: T.Object3D, cam: T.Camera): boolean {
+  if (!obj.visible) return false;
+  if (obj instanceof T.Mesh && cam.layers.test(obj.layers)) return true;
+  const children = obj.children;
+  for (let i = 0; i < children.length; i++) {
+    if (hasVisibleShadowMesh(children[i], cam)) return true;
+  }
+  return false;
+}
+
+function resolvePrepassTarget(rt: EnvTargets | null | undefined, dw: number, dh: number): T.RenderTarget | null {
+  if (!rt?.depth || !rt.motionDepth) return null;
+  const preTarget = (rt.depth as T.DepthTexture & { renderTarget?: T.RenderTarget | null }).renderTarget ?? null;
+  if (!preTarget || preTarget.depthTexture !== rt.depth) return null;
+  // Scene MRT binds output on slot 0 and motionDepth/normals on slot 1; never admit slot 0 or detached attachments.
+  const textures = preTarget.textures;
+  if (!textures || textures.length < 2 || textures[1] !== rt.motionDepth || textures[0] === rt.motionDepth) return null;
+  if (preTarget.width !== dw || preTarget.height !== dh) return null;
+  return preTarget;
+}
+
+type FullLedger = EnvLedger & { capBytes?: number; used?(): number; trim?(name: string, bytes: number): void };
+type RenderCapableGpu = T.WebGPURenderer & {
+  isWebGPURenderer?: boolean;
+  hasInitialized?(): boolean;
+  reversedDepthBuffer?: boolean;
+  getRenderTarget?(): T.RenderTarget | null;
+  setRenderTarget?(rt: T.RenderTarget | null): void;
+  getMRT?(): T.MRTNode | null;
+  setMRT?(mrt: T.MRTNode | null): void;
+  getClearDepth?(): number;
+  setClearDepth?(depth: number): void;
+  getRenderObjectFunction?(): unknown;
+  setRenderObjectFunction?(fn: unknown): void;
+  renderObject?(...args: unknown[]): void;
+  autoClear?: boolean;
+  autoClearColor?: boolean;
+  autoClearDepth?: boolean;
+  autoClearStencil?: boolean;
+  shadowMap?: { enabled: boolean };
+};
+
+interface E2BridgeState {
+  readonly u: SharedUniforms;
+  readonly sky: ReturnType<typeof createWebGPUSky>;
+  readonly cloudSheet: CloudSheet;
+  readonly cascadeUniforms: CascadeUniforms;
+  readonly shadowSlots: ReturnType<typeof texture>[];
+  readonly shadowReady: Node<'float'>;
+  readonly gtaoResultSlot: ReturnType<typeof texture>;
+  readonly gtaoRawSlot: ReturnType<typeof texture>;
+  readonly gtaoSizeU: Node<'vec2'>;
+  readonly gtaoEnabled: Node<'float'>;
+  readonly dummyShAtlas: T.Storage3DTexture;
+  readonly shTextureNodes: Set<TextureSlotRef>;
+  readonly getLiveShAtlas: () => T.Texture;
+  readonly shMin: Node<'vec3'>;
+  readonly shReady: Node<'float'>;
+  readonly isSmoothTier: () => boolean;
+  readonly getFog: () => FroxelFog | null;
+}
+
+function lightingBridge(e2: E2BridgeState): LightBridge {
+  const { u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
+    gtaoSizeU, gtaoEnabled, dummyShAtlas, shTextureNodes, getLiveShAtlas, shMin, shReady, isSmoothTier, getFog } = e2;
   const { rig } = sky;
   const keyDir = uniform(u.uKeyDir.value);
   const keyRadiance = uniform(u.uKeyColor.value).rgb.mul(3.4);
-  const strength = uniform(1).onRenderUpdate(()=>rig.hemi.intensity);
+  const strength = uniform(1).onRenderUpdate(() => rig.hemi.intensity);
   const top = uniform(rig.hemi.color).mul(strength), ground = uniform(rig.hemi.groundColor).mul(strength);
-  const density = uniform(0).onRenderUpdate(()=>rig.fog.near);
-  const params = uniform(0).onRenderUpdate(()=>rig.fog.far);
-  const cloud = owner.own(u.uNoise.value.clone());
-  cloud.magFilter = cloud.minFilter = T.NearestFilter;
-  cloud.generateMipmaps=false; cloud.needsUpdate=true;
-  // WebGPUUtils would type an unowned depth texture using the portrait
-  // target's 4x sample count. This placeholder always has one sample.
-  const blank = owner.own(new T.RenderTarget(1,1,{depthBuffer:true}));
-  const raw = owner.own(new T.DepthTexture(1,1));
-  blank.depthTexture = raw;
-  raw.magFilter=raw.minFilter=T.NearestFilter;
-  raw.compareFunction=null;
+  const density = uniform(0).onRenderUpdate(() => rig.fog.near);
+  const params = uniform(0).onRenderUpdate(() => rig.fog.far);
+  const fogColorU = uniform(rig.fogColor);
+
+  // Terrain-cover shadow fallback past the last cascade split (uses uGround only, never adds uHeight).
+  const coverFallback = (p: V3) =>
+    smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1) as Node<'float'>;
+  const csmHigh = keyVisibilityNode(
+    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, keyDir, false, () => float(1), coverFallback);
+  const csmSmooth = keyVisibilityNode(
+    [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, keyDir, true, () => float(1), coverFallback);
+
+  // Dynamic half-res bounds allow GTAO upsampling to track reduced internal resolutions cleanly.
+  const gtaoProxy = {
+    width: gtaoSizeU.x, height: gtaoSizeU.y, result: gtaoResultSlot, raw: gtaoRawSlot,
+  } as unknown as GtaoCompute;
+
+  const skyIrradiance = (d: V3) => mix(ground, top, d.y.mul(.5).add(.5)) as V3;
+  const shEval = irradianceEvaluator(dummyShAtlas, shMin, skyIrradiance);
+  // Capture the evaluator's shared base Texture3DNode immediately so live atlas updates propagate before any build.
+  collectShTextureNodes(shEval(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+
+  const orthoAir = (p: V3) => {
+    const depth = cameraViewMatrix.mul(vec4(p, 1)).z.negate().sub(params.floor()).max(0);
+    const a = depth.mul(density).pow(2).negate().exp().oneMinus().clamp();
+    return vec4(fogColorU.mul(a), a);
+  };
+
   return {
     keyDir, keyRadiance,
-    keyVisibility(p,n) {
-      const q=p.xz.mul(.0042).add(uniform(u.uCloudOffset.value)).fract();
-      const noise=textureLoad(cloud,ivec2(q.mul((cloud.image as {width:number}).width))).r;
-      const light=smoothstep(.46,.66,noise).mul(scalar(u.uCloudAmt)).oneMinus();
-      const shadow=rig.key.shadow;
-      // The fitted frustum moves both biases every frame: read them live, as three's own shadow node does.
-      const bias=reference('bias','float',shadow) as Node<'float'>;
-      const pos=uniform(shadow.matrix).mul(vec4(p.add(n.mul(reference('normalBias','float',shadow) as Node<'float'>)),1));
-      const c=pos.xyz.div(pos.w);
-      // All four loads reference one single-sample depth binding. Explicit-UV
-      // texture loads have no update callback, so rebind via the enable uniform.
-      const depth=textureLoad(raw,ivec2(0,0));
-      const enabled = uniform(0).onRenderUpdate(()=>{
-        const map = shadow.map?.depthTexture;
-        depth.value = map ?? raw;
-        return map ? 1 : 0;
-      });
-      // Bilinear PCF in texel-centre space. Flip V for WebGPU's top-down
-      // rows and clamp each tap so the last texel never reads outside the map.
-      const size=uniform(shadow.mapSize);
-      const st=vec2(c.x,c.y.oneMinus()).mul(size).sub(.5);
-      const base=st.floor(), f=st.fract();
-      const reversed = uniform(0).onRenderUpdate(f=>+(f.renderer?.reversedDepthBuffer===true));
-      const tap=(x:number,y:number) => {
-        const ij=ivec2(base.add(vec2(x,y)).clamp(vec2(0),size.sub(1)));
-        const z=textureLoad(depth,ij).r;
-        // sky.ts supplies negative bias: move the receiver toward the light
-        // in either depth convention before comparing, then filter coverage.
-        const behind=reversed.greaterThan(.5).select(c.z.sub(bias).lessThan(z).and(c.z.greaterThan(0)),
-          c.z.add(bias).greaterThan(z).and(c.z.lessThan(1)));
-        return behind.select(float(1),float(0));
-      };
-      const coverage=mix(mix(tap(0,0),tap(1,0),f.x),mix(tap(0,1),tap(1,1),f.x),f.y);
-      const inside=c.xy.sub(.5).abs();
-      const weight=inside.x.max(inside.y).lessThan(.5).select(enabled.mul(scalar(u.uShadowVis)),float(0));
-      return light.mul(coverage.mul(weight).oneMinus());
+    keyVisibility(p, n) {
+      // Defer tier selection to WGSL build time so prewarmed windows prepared before setTier() bind the active tier.
+      return Fn(() => {
+        const fallback = coverFallback(p);
+        const csm = (isSmoothTier() ? csmSmooth : csmHigh)(p, n);
+        const shadowed = select(shadowReady.greaterThan(.5), csm, fallback);
+        return mix(float(1), shadowed, scalar(u.uShadowVis)).mul(cloudSheet.transmittance(p));
+      })() as Node<'float'>;
     },
-    occlusion: () => vec4(oct(normalWorldGeometry) as Node<'vec2'>,1,1),
-    irradiance(p,d) {
-      const skyWeight=d.y.mul(.5).add(.5);
-      const below=smoothstep(2,17,p.y.sub(heightAt(u,p.xz))).oneMinus();
-      const cover=groundAt(u,p.xz).b.mul(below);
-      const bounce=uniform(u.uCanopyBounce.value);
-      return mix(ground,top,skyWeight).mul(cover.mul(-.72).add(1)).add(bounce.xyz.mul(bounce.w).mul(cover));
+    occlusion() {
+      return Fn(() => occlusionNode(isSmoothTier() ? null : gtaoProxy, normalWorldGeometry, gtaoEnabled))() as Node<'vec4'>;
     },
-    reflection(r,roughness) {
-      const glint=r.dot(keyDir).max(0).pow(mix(float(500),float(3),roughness));
-      return mix(ground,top,r.y.mul(.5).add(.5)).add(keyRadiance.mul(glint).mul(roughness.oneMinus()));
+    irradiance(p, worldDir) {
+      const evaluated = shEval(p, worldDir);
+      collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+      return mix(skyIrradiance(worldDir), evaluated, shReady) as V3;
+    },
+    reflection(r, roughness) {
+      // Concretize roughness to f32 so compile-time constant roughness never emits abstract-only mix() in WGSL.
+      const r0 = float(roughness).toVar();
+      const glint = r.dot(keyDir).max(0).pow(mix(float(500), float(3), r0));
+      return mix(ground, top, r.y.mul(.5).add(.5)).add(keyRadiance.mul(glint).mul(r0.oneMinus()));
     },
     air(p) {
-      const depth=p.distance(cameraPosition).sub(params.floor()).max(0);
-      const edge=p.xz.sub(uniform(u.uOrigin.value)).abs();
-      const margin=edge.x.max(edge.y).negate().add(HEIGHT_HALF);
-      const h=heightAt(u,p.xz).max(WATER_LEVEL);
-      const y=mix(p.y,p.y.sub(h).max(0).add(.2).add(h.sub(.2).max(0).mul(.9)),smoothstep(0,12,margin));
-      const q=p.xz.mul(.021);
-      const bank=q.x.add(q.y.mul(1.3).sin().mul(1.7)).sin().mul(q.y.mul(.8).sub(q.x.mul(.7).sin().mul(1.3)).sin())
-        .mul(.25).add(q.x.mul(2.9).add(q.y.mul(2.3)).sin().mul(.2)).add(.55);
-      const mist=y.sub(.2).max(0).mul(-.42).exp().mul(bank).mul(params.fract()).mul(depth.mul(-.05).exp().oneMinus());
-      const a=depth.mul(density).pow(2).negate().exp().oneMinus().max(mist).clamp();
-      return vec4(uniform(rig.fogColor).mul(a),a);
+      return Fn(() => {
+        const activeFog = getFog();
+        const fallback = orthoAir(p);
+        if (!activeFog) return fallback;
+        const volumetric = airEvaluator(activeFog)(p);
+        return select(activeFog.uniforms.tail.y.greaterThan(.5), volumetric, fallback);
+      })() as Node<'vec4'>;
     },
   };
 }
@@ -291,6 +446,7 @@ export interface MountedEnvironment extends EnvPasses {
   ripple(x: number,z: number,strength: number): void;
   /** Binds a detached window's materials, so the scene can compile them before mount(). Idempotent. */
   prepare(win: EnvWindow): void;
+  prepareSteps(win: EnvWindow): Generator<void, void, void>;
   /** Detached window bytes, excluding the kit paid once by E1. Stable across prepare/mount. */
   windowGpuBytes(win: EnvWindow): number;
   claimWindow(win: EnvWindow, row: string): void;
@@ -309,8 +465,375 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const pixels = new Uint8Array(STAMP_SIZE*STAMP_SIZE);
   const stamp = owner.own(new T.DataTexture(pixels,STAMP_SIZE,STAMP_SIZE,T.RedFormat));
   u.uContactStamp.value = stamp; stamp.needsUpdate = true;
-  const sky = createWebGPUSky(scene,u,owner,rows), { rig } = sky;
-  const light = lightingBridge(u,sky,owner);
+
+  // E2 shared cloud sheet + 1-sample placeholder seeds for dynamic TextureNode bindings.
+  const cloudSheet = new CloudSheet(world.seed);
+  owner.own(cloudSheet.texture);
+  const dummyDepths: T.DepthTexture[] = [];
+  for (let i = 0; i < CSM_CASCADES; i++) {
+    const d = owner.own(new T.DepthTexture(1, 1, T.FloatType));
+    d.name = 'csm-dummy-' + i; d.minFilter = d.magFilter = T.NearestFilter;
+    d.compareFunction = null; d.generateMipmaps = false;
+    owner.own(makeDepthOwner(d));
+    dummyDepths.push(d);
+  }
+  const makeDummyRgba = (name: string) => {
+    const t = owner.own(new T.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1, T.RGBAFormat));
+    t.name = name; t.minFilter = t.magFilter = T.NearestFilter; t.generateMipmaps = false; t.needsUpdate = true;
+    return t;
+  };
+  const dummyGtaoResult = makeDummyRgba('gtao-dummy-res');
+  const dummyGtaoRaw = makeDummyRgba('gtao-dummy-raw');
+  const dummyShAtlas = owner.own(new T.Storage3DTexture(1, 1, 1));
+  dummyShAtlas.name = 'sh-dummy'; dummyShAtlas.type = T.HalfFloatType; dummyShAtlas.format = T.RGBAFormat;
+  dummyShAtlas.minFilter = dummyShAtlas.magFilter = T.LinearFilter; dummyShAtlas.generateMipmaps = false;
+  dummyShAtlas.wrapS = dummyShAtlas.wrapT = dummyShAtlas.wrapR = T.ClampToEdgeWrapping;
+
+  const sky = createWebGPUSky(scene,u,owner,rows,cloudSheet,true), { rig } = sky;
+
+  // E2 lighting subsystems state (all scratch objects preallocated for zero-GC frames).
+  const cascadeFitter = new CascadeFitter();
+  const staticCache = new StaticCascadeCache();
+  const cascadeUniforms = new CascadeUniforms();
+  const orthoTransform = createTransform(0);
+  const orthoPlan = createSplitPlan();
+  const fitInput: { camera: T.Camera & { near: number; far: number }; keyDir: T.Vector3; reversedDepth: boolean; single: boolean } = {
+    camera: new T.PerspectiveCamera(), keyDir: u.uKeyDir.value, reversedDepth: true, single: false,
+  };
+  const cacheInput: { fit: typeof cascadeFitter.fits[1]; keyDir: T.Vector3; epoch: number; cut: boolean; staticVersion: number } = {
+    fit: cascadeFitter.fits[1], keyDir: u.uKeyDir.value, epoch: 0, cut: true, staticVersion: 0,
+  };
+  const cascadeSteps: [CascadeStep, CascadeStep, CascadeStep] = [
+    { draw: false, redrawStatic: false, restore: false, group: 'all' },
+    { draw: false, redrawStatic: false, restore: false, group: 'all' },
+    { draw: false, redrawStatic: false, restore: false, group: 'all' },
+  ];
+  const usedTransforms: (CascadeTransform | null)[] = [null, null, null];
+  const publishedTransforms: (CascadeTransform | null)[] = [null, null, null];
+  const drawnCascades = [false, false, false];
+  const cascadeDrawnEver = [false, false, false];
+  const lastShadowKeyDir = new T.Vector3(0, 1, 0);
+  const shadowReady = uniform(0);
+
+  // Owned cascade depth pass state: shadow camera (layers 0 + 1 for proxies and actors), depth-only material, and caster-group filter.
+  const shadowCam = new T.OrthographicCamera();
+  shadowCam.matrixAutoUpdate = false;
+  shadowCam.layers.enable(1);
+  (shadowCam as T.OrthographicCamera & { coordinateSystem?: number; _reversedDepth?: boolean }).coordinateSystem = T.WebGPUCoordinateSystem;
+  (shadowCam as T.OrthographicCamera & { _reversedDepth?: boolean })._reversedDepth = true;
+  const cascadeShadowMat = owner.own(new T.NodeMaterial());
+  cascadeShadowMat.colorNode = vec4(0, 0, 0, 1);
+  (cascadeShadowMat as T.NodeMaterial & { isShadowPassMaterial?: boolean }).isShadowPassMaterial = true;
+  cascadeShadowMat.name = 'E2CascadeShadowMaterial';
+  cascadeShadowMat.blending = T.NoBlending;
+  cascadeShadowMat.fog = false;
+  const basePrepassOut = mrt({ output: vec4(0, 0, 0, 1) });
+  const prepassMRT = mrt({ output: vec4(0, 0, 0, 1), motionDepth: vec4(0.5, 0.5, 1, 0) });
+  const prepassMaterials = new Set<T.Material>();
+  const casterKind = new WeakMap<T.Object3D, 'static' | 'dynamic'>();
+  let activeCasterGroup: 'static' | 'dynamic' | 'all' = 'all';
+  let activeRenderGpu: RenderCapableGpu | null = null;
+  let cascadeCallbackInvoked = 0;
+  let prepassWritersSubmitted = 0;
+  const cascadeRenderObject = (
+    object: T.Object3D, sc: T.Scene, cam: T.Camera, geometry: T.BufferGeometry,
+    material: T.Material, group: unknown, lightsNode: unknown, clippingContext: unknown, passId: unknown,
+  ) => {
+    cascadeCallbackInvoked++;
+    if (!object.castShadow) return;
+    if (activeCasterGroup !== 'all') {
+      const kind = casterKind.get(object) ?? 'dynamic';
+      if (kind !== activeCasterGroup) return;
+    }
+    activeRenderGpu?.renderObject?.(object, sc, cam, geometry, material, group, lightsNode, clippingContext, passId);
+  };
+  const prepassRenderObject = (
+    object: T.Object3D, sc: T.Scene, cam: T.Camera, geometry: T.BufferGeometry,
+    material: T.Material, group: unknown, lightsNode: unknown, clippingContext: unknown, passId: unknown,
+  ) => {
+    if (!prepassMaterials.has(material) || object.userData.shadowOnly || object === sky.visible) return;
+    if (!cam.layers.test(object.layers)) return;
+    if (typeof activeRenderGpu?.renderObject !== 'function') return;
+    activeRenderGpu.renderObject(object, sc, cam, geometry, material, group, lightsNode, clippingContext, passId);
+    prepassWritersSubmitted++;
+  };
+
+  let tierSmooth = options.smooth ?? false;
+  let shadowTier: 'none' | 'smooth' | 'high' = 'none';
+  let shadowRowName = 'env:shadow-map';
+  let gtaoRowName = 'env:gtao';
+  let highBundleRow: string | null = null;
+  let highBundleSeq = 0;
+  function releaseRow(name: string | null) {
+    if (!name || name === highBundleRow) return;
+    rows.release(name);
+  }
+  function releaseHighBundle() {
+    const row = highBundleRow;
+    highBundleRow = null;
+    if (row) rows.release(row);
+  }
+  let activeShadowMaps: T.DepthTexture[] = [];
+  let shadowTargets: T.RenderTarget[] = [];
+  let shadowCacheTex: T.DepthTexture | null = null;
+  let shadowCacheTarget: T.RenderTarget | null = null;
+  let staticVersion = 0;
+
+  const shadowSlots = dummyDepths.map((seed, i) => {
+    const slot = texture(seed);
+    slot.onRenderUpdate(() => activeShadowMaps[i] ?? seed);
+    return slot;
+  });
+
+  let gtao: GtaoCompute | null = null;
+  let gtaoKernels: T.ComputeNode[] | null = null;
+  let gtaoDepthRef: T.DepthTexture | null = null;
+  let gtaoNormalsRef: T.Texture | null = null;
+  let gtaoPhase = 0;
+  // Verified post-draw prepass record: only populated after a completed prepass draw with >= 1 normal writer.
+  const prepassRecord = {
+    serial: -1,
+    target: null as T.RenderTarget | null,
+    depth: null as T.Texture | null,
+    normals: null as T.Texture | null,
+    width: 0,
+    height: 0,
+    writers: 0,
+  };
+  function clearPrepassRecord() {
+    prepassRecord.serial = -1;
+    prepassRecord.target = null;
+    prepassRecord.depth = null;
+    prepassRecord.normals = null;
+    prepassRecord.width = 0;
+    prepassRecord.height = 0;
+    prepassRecord.writers = 0;
+  }
+  const gtaoEnabled = uniform(0);
+  const gtaoSizeU = uniform(new T.Vector2(GTAO_WIDTH, GTAO_HEIGHT));
+  const gtaoResultSlot = texture(dummyGtaoResult);
+  gtaoResultSlot.onRenderUpdate(() => gtao?.result ?? dummyGtaoResult);
+  const gtaoRawSlot = texture(dummyGtaoRaw);
+  gtaoRawSlot.onRenderUpdate(() => gtao?.raw ?? dummyGtaoRaw);
+  const gtaoDepthIn = texture(dummyDepths[0]);
+  gtaoDepthIn.onRenderUpdate(() => gtaoDepthRef ?? dummyDepths[0]);
+  const gtaoNormalsIn = texture(dummyGtaoResult);
+  gtaoNormalsIn.onRenderUpdate(() => gtaoNormalsRef ?? dummyGtaoResult);
+
+  let sh: ShVolumeGPU | null = null;
+  let shTier: 'none' | 'smooth' | 'high' = 'none';
+  let shRowName = 'env:sh-gi';
+  let liveShAtlas: T.Texture = dummyShAtlas;
+  const shTextureNodes = new Set<TextureSlotRef>();
+  function syncShAtlas(next: T.Texture) {
+    liveShAtlas = next;
+    for (const slot of shTextureNodes) slot.value = next;
+  }
+  const shMin = uniform(new T.Vector3());
+  const shReady = uniform(0);
+  const gridFrame: GridFrame = { originX: 0, originZ: 0, minGround: 0 };
+  const probeLight: ProbeLight = {
+    zenith: new T.Color(), horizon: new T.Color(), keyRadiance: new T.Color(), keyDir: new T.Vector3(0, 1, 0),
+    leafAlbedo: new T.Color(.10, .17, .05), earthAlbedo: new T.Color(.14, .10, .06), wet: 0,
+  };
+  let activeMinGround = 0;
+  const minGroundCache = new WeakMap<EnvWindow, number>();
+
+  let fogObj: FroxelFog | null = null;
+  let fogKernels: [T.ComputeNode[], T.ComputeNode[]] | null = null;
+  let fogParity = 0;
+  let fogTier: 'none' | 'smooth' | 'high' = 'none';
+  let fogRowName = 'env:froxel-fog';
+  const fogCam = new T.PerspectiveCamera();
+  const prevCamPos = new T.Vector3();
+  const fogFrame: {
+    camera: T.PerspectiveCamera; previousViewProjection: T.Matrix4; serial: number; elapsed: number;
+    hourEAT: number; humidity: number; rain: number; wind: number; windDir: T.Vector2;
+    keyDir: T.Vector3; keyRadiance: T.Color; ambient: T.Color; moonDir: T.Vector3; moonRadiance: T.Color;
+    flash: T.Color; clearance: boolean; reset: boolean; cut: boolean; speed: number;
+  } = {
+    camera: fogCam, previousViewProjection: new T.Matrix4(), serial: 0, elapsed: 0,
+    hourEAT: 12, humidity: .8, rain: 0, wind: 0, windDir: new T.Vector2(1, 0),
+    keyDir: new T.Vector3(0, 1, 0), keyRadiance: new T.Color(), ambient: new T.Color(),
+    moonDir: new T.Vector3(0, -1, 0), moonRadiance: new T.Color(), flash: new T.Color(),
+    clearance: true, reset: true, cut: true, speed: 0,
+  };
+
+  const light = lightingBridge({
+    u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
+    gtaoSizeU, gtaoEnabled, dummyShAtlas, shTextureNodes,
+    getLiveShAtlas: () => liveShAtlas,
+    shMin, shReady,
+    isSmoothTier: () => tierSmooth,
+    getFog: () => fogObj,
+  });
+
+  const shSites: ShSiteNodes = {
+    ground: xz => heightAt(u, xz),
+    cover: xz => groundAt(u, xz).b,
+    visibility: p => select(
+      shadowReady.greaterThan(.5),
+      select(
+        cascadeUniforms.params[2].w.greaterThan(.5),
+        pcssCascade(shadowSlots[2] as unknown as T.DepthTexture, cascadeUniforms, 2, p, vec3(0, 1, 0), light.keyDir, true),
+        pcssCascade(shadowSlots[0] as unknown as T.DepthTexture, cascadeUniforms, 0, p, vec3(0, 1, 0), light.keyDir, true),
+      ),
+      smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1),
+    ) as Node<'float'>,
+  };
+  const makeFogSites = (smoothFog: boolean): FogSiteNodes => ({
+    ground: xz => heightAt(u, xz),
+    valley: xz => groundAt(u, xz).a,
+    visibility: p => mix(
+      float(1),
+      select(
+        shadowReady.greaterThan(.5),
+        cascadeVisibility(
+          (smoothFog ? [shadowSlots[0]] : shadowSlots) as unknown as T.DepthTexture[],
+          cascadeUniforms, p, vec3(0, 1, 0), light.keyDir, smoothFog,
+        ),
+        smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1),
+      ),
+      scalar(u.uShadowVis),
+    ) as Node<'float'>,
+    cloud: p => cloudSheet.transmittance(p),
+  });
+
+  const envLightContext: EnvLightContext = {
+    bridge: light,
+    cloud: p => cloudSheet.transmittance(p),
+    smooth: () => tierSmooth,
+    shReady,
+  };
+  history.light = envLightContext;
+
+  // Lambert sky/ground irradiance with a broad sky reflection for rough
+  // materials. These are the live rig colours, including twilight and rain.
+  const lambert = uniform(0).onRenderUpdate(()=>rig.hemi.intensity/Math.PI);
+  const ambient = uniform(0).onRenderUpdate(()=>scene.environmentIntensity);
+  history.strategy = {
+    sky:uniform(rig.hemi.color).mul(lambert).add(ambient.mul(1.32)),
+    floor:uniform(rig.hemi.groundColor).mul(lambert).add(ambient.mul(.58)),
+    reflection:ambient.mul(.055).mul(smoothstep(-.15,.18,scalar(u.uSunY))),
+    flash:uniform(rig.flash.color).mul(uniform(0).onRenderUpdate(()=>rig.flash.intensity/Math.PI)),
+    visibility:light.keyVisibility,
+  };
+  const makeSceneFogNode = () => Fn(() => {
+    const a = light.air(positionWorld).toVar();
+    return vec4(output.rgb.mul(a.a.oneMinus()).add(a.rgb), output.a);
+  })();
+
+  function syncShadowSlots() {
+    for (let i = 0; i < CSM_CASCADES; i++) shadowSlots[i].value = activeShadowMaps[i] ?? dummyDepths[i];
+  }
+  function disposeShadows() {
+    for (const rt of shadowTargets) rt.dispose();
+    shadowCacheTarget?.dispose();
+    for (const m of activeShadowMaps) m.dispose();
+    shadowCacheTex?.dispose();
+    shadowTargets = []; shadowCacheTarget = null; activeShadowMaps = []; shadowCacheTex = null;
+    staticCache.invalidate();
+    cascadeDrawnEver[0] = cascadeDrawnEver[1] = cascadeDrawnEver[2] = false;
+    shadowReady.value = 0;
+    shadowTier = 'none';
+    syncShadowSlots();
+  }
+  function allocateShadows(smoothMode: boolean, rowName = 'env:shadow-map') {
+    disposeShadows();
+    const { maps, cache } = createShadowTextures(smoothMode);
+    activeShadowMaps = maps;
+    shadowCacheTex = cache;
+    shadowTargets = maps.map(makeDepthOwner);
+    shadowCacheTarget = cache ? makeDepthOwner(cache) : null;
+    shadowRowName = rowName;
+    if (options.ledger?.own) {
+      for (const m of maps) options.ledger.own(rowName, 'env', m);
+      if (cache) options.ledger.own(rowName, 'env', cache);
+    }
+    shadowTier = smoothMode ? 'smooth' : 'high';
+    syncShadowSlots();
+  }
+  function allocateGtao(width = GTAO_WIDTH, height = GTAO_HEIGHT, rowName = gtaoRowName) {
+    gtao?.dispose();
+    gtao = new GtaoCompute({
+      depth: gtaoDepthIn as unknown as T.DepthTexture,
+      normals: gtaoNormalsIn as unknown as T.Texture,
+      normalEncoding: 'oct',
+      width,
+      height,
+    });
+    gtaoKernels = [gtao.horizon, gtao.denoise, gtao.guide];
+    gtaoResultSlot.value = gtao.result;
+    gtaoRawSlot.value = gtao.raw;
+    gtaoSizeU.value.set(width, height);
+    gtaoRowName = rowName;
+    options.ledger?.own?.(rowName, 'env', gtao.raw, gtao.result);
+  }
+  function disposeGtao() {
+    if (!gtao) return;
+    gtao.dispose();
+    gtao = null;
+    gtaoKernels = null;
+    gtaoResultSlot.value = dummyGtaoResult;
+    gtaoRawSlot.value = dummyGtaoRaw;
+    gtaoSizeU.value.set(GTAO_WIDTH, GTAO_HEIGHT);
+    gtaoEnabled.value = 0;
+    clearPrepassRecord();
+    releaseRow(gtaoRowName);
+    gtaoRowName = 'env:gtao';
+  }
+  function allocateSh(smoothMode: boolean, rowName = 'env:sh-gi') {
+    sh?.dispose();
+    sh = new ShVolumeGPU(shSites, smoothMode ? SH_BUDGET_SMOOTH : SH_BUDGET_HIGH);
+    shTier = smoothMode ? 'smooth' : 'high';
+    shRowName = rowName;
+    shReady.value = 0;
+    syncShAtlas(sh.atlas);
+    options.ledger?.own?.(rowName, 'env', sh.atlas);
+  }
+  function disposeSh() {
+    if (!sh) return;
+    sh.dispose();
+    sh = null;
+    shTier = 'none';
+    shReady.value = 0;
+    syncShAtlas(dummyShAtlas);
+    releaseRow(shRowName);
+    shRowName = 'env:sh-gi';
+  }
+  function allocateFog(smoothMode: boolean, rowName = 'env:froxel-fog') {
+    if (fogObj) {
+      fogObj.uniforms.tail.value.y = 0;
+      fogObj.dispose();
+      fogObj.integrated.image = { width: 1, height: 1, depth: 1 };
+      fogObj.integrated.needsUpdate = true;
+    }
+    fogObj = new FroxelFog(makeFogSites(smoothMode), smoothMode);
+    fogKernels = [
+      [fogObj.inject[0], fogObj.integrate[1]],
+      [fogObj.inject[1], fogObj.integrate[0]],
+    ];
+    fogParity = 0;
+    fogTier = smoothMode ? 'smooth' : 'high';
+    fogRowName = rowName;
+    options.ledger?.own?.(rowName, 'env', ...fogObj.volumes);
+    if (active) scene.fogNode = makeSceneFogNode();
+  }
+  function disposeFog() {
+    if (!fogObj) return;
+    fogObj.uniforms.tail.value.y = 0;
+    fogObj.dispose();
+    // Shrink retired integrated volume descriptor so any already-built material
+    // from the previous tier never re-allocates the old 3D volume on Smooth.
+    fogObj.integrated.image = { width: 1, height: 1, depth: 1 };
+    fogObj.integrated.needsUpdate = true;
+    fogObj = null;
+    fogKernels = null;
+    fogParity = 0;
+    fogTier = 'none';
+    releaseRow(fogRowName);
+    fogRowName = 'env:froxel-fog';
+  }
   const root = new T.Group(), windowGroup = new T.Group(), tile = new T.Group();
   root.add(windowGroup,tile); scene.add(root);
   const territory = createWebGPUTerritory(u,owner), markers = createWebGPUStimuli(owner);
@@ -334,13 +857,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (overview) shared.tree(overview.group);
     if (fruit) shared.tree(fruit.mesh);
     if (beliefs) shared.tree(beliefs.mesh);
-    // A detached compile can reach ShadowNode before the first begin().
-    if (!rows.reserve('env:shared',shared.bytes) || !rows.reserve('env:shadow-map',1024*1024*8)) {
+    // A detached compile can reach keyVisibility before the first setTier/begin().
+    if (!rows.reserve('env:shared',shared.bytes) || !rows.reserve('env:shadow-map',shadowBytes(true))) {
       scene.remove(root); owner.dispose(); rows.dispose();
       throw new RangeError('Environment GPU budget refused shared resources');
     }
     shared.claim(options.ledger,'env:shared');
-    rig.setShadowSize(1024);
+    allocateShadows(true);
     territory.curtains.addEventListener('childadded', ({child}) => {
       const strip = new GpuInventory();
       strip.tree(child);
@@ -350,8 +873,25 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     territory.curtains.addEventListener('childremoved', ({child}) => rows.release('env:territory:'+child.id));
   }
   const target = new T.Vector3();
-  let active: EnvWindow | undefined, epoch = -1, started = -1, computed = -1, finished = -1;
-  let state: LegacyFrame, reset = true, swapped = true, hf = 0, perspective = false, last = -Infinity;
+  let active: EnvWindow | undefined, epoch = -1, lastShEpoch = -1, shEpochKey = 0, shLastSerial = -1, started = -1, computed = -1, finished = -1;
+  let reset = true, swapped = true, hf = 0, perspective = false, last = -Infinity;
+  // Preallocated per-frame state & update option records (zero per-frame allocations in begin/compute/shadows/lighting).
+  const state: { -readonly [K in keyof LegacyFrame]: LegacyFrame[K] } = {
+    camera: fogCam, dt: 0, elapsed: 0, target, env: null as unknown as Readonly<EnvState>,
+    mode: 'close', quality: 'high', weatherLayer: true, pixelWorld: 0.01,
+  };
+  const vegOpts = { camera: fogCam as T.Camera, viewH: 1, on: true };
+  const overviewOpts = {
+    camera: fogCam as T.Camera, dt: 0, weight: 0, viewW: 1, viewH: 1,
+    selectedId: null as number | null, highlightTroopId: null as number | null,
+  };
+  const fruitOpts = {
+    camera: fogCam as T.Camera, viewW: 1, viewH: 1, on: true, hf: 1, perspective: true, daylight: 1,
+  };
+  const beliefOpts = {
+    camera: fogCam as T.Camera, viewW: 1, viewH: 1, on: true, mode: 'close' as 'close' | 'rts', dt: 0,
+    selectedId: null as number | null,
+  };
   let weather: ReturnType<typeof createWebGPUWeather> | undefined;
   let syncWater: () => void;
   // Keep separate materials so the renderer can cache both pipelines. A
@@ -368,11 +908,17 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       }));
       pre.positionNode = color.positionNode;
       pre.colorNode = color.colorNode;
+      pre.alphaTestNode = color.alphaTestNode;
       pre.opacityNode = color.opacityNode;
-      pre.mrtNode = prepassOutputs({
+      const rawMrt = prepassOutputs({
         normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
         roughness: color.roughnessNode as T.Node<'float'> ?? color.roughness,
       }) as T.MRTNode;
+      // Ensure every prepass material declares a complete two-slot MRT (output + motionDepth) so MRTNode never sees a sparse slot 0.
+      pre.mrtNode = typeof (rawMrt as { merge?: unknown })?.merge === 'function'
+        ? basePrepassOut.merge(rawMrt)
+        : rawMrt;
+      prepassMaterials.add(pre);
       passes.push({mesh:o,color,pre});
     });
   }
@@ -386,29 +932,57 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let currentPoses: KineticSnapshot | undefined;
   const defaults = {weather:true,canopy:true,fruit:true,territory:false};
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
-  const prepared = new WeakMap<EnvWindow,ReturnType<typeof bindWater>>();
+  const prepared = new WeakMap<EnvWindow,WaterSync>();
+  const installing = new WeakMap<EnvWindow,Generator<void,void,void>>();
   interface WindowCost {
     name: string; inventory: GpuInventory; release?: () => void;
   }
+  interface FoliageEntry {
+    readonly tier: FoliageTier;
+    readonly fullBytes: number;
+    readonly fullLevels: number;
+    readonly fullMip0: T.Texture['image'];
+    readonly fullMipmaps: T.Texture['mipmaps'];
+    highRow: string | null;
+  }
   const windows = new WeakMap<EnvWindow,WindowCost>();
-  const foliage = new Set<FoliageTier>();
-  let kit: GpuInventory | undefined, nextId = 0, shadowSize = options.ledger ? 1024 : 0;
+  const foliageList: FoliageEntry[] = [];
+  let kit: GpuInventory | undefined, nextId = 0;
+
+  function releaseFoliageEntry(entry: FoliageEntry) {
+    if (entry.highRow) {
+      entry.tier.texture.dispose();
+      releaseRow(entry.highRow);
+      entry.highRow = null;
+      entry.tier.texture.image = entry.fullMip0;
+      entry.tier.texture.mipmaps = entry.fullMipmaps;
+    } else {
+      entry.tier.release();
+    }
+  }
 
   function chargeFoliage(maps: Set<T.Texture>, name: string) {
-    const added: FoliageTier[] = [];
+    const added: FoliageEntry[] = [];
     function release() {
-      for (const tier of added) {
-        foliage.delete(tier);
-        tier.release();
+      for (let i = 0; i < added.length; i++) {
+        const entry = added[i];
+        const idx = foliageList.indexOf(entry);
+        if (idx >= 0) foliageList.splice(idx, 1);
+        releaseFoliageEntry(entry);
       }
     }
     for (const tex of maps) {
+      const fullMipmaps = tex.mipmaps.slice() as T.Texture['mipmaps'];
+      const fullMip0 = (fullMipmaps[0] ?? tex.image) as T.Texture['image'];
+      const fullLevels = fullMipmaps.length;
+      const fullBytes = (fullMipmaps as { width: number; height: number }[]).reduce((sum, lvl) => sum + lvl.width * lvl.height * 4, 0);
       const tier = new FoliageTier(tex,name+':leaf:'+tex.id,rows);
       if (!tier.set(true)) {
         release();
         throw new RangeError('Environment GPU budget refused base foliage');
       }
-      added.push(tier); foliage.add(tier);
+      const entry: FoliageEntry = { tier, fullBytes, fullLevels, fullMip0, fullMipmaps, highRow: null };
+      added.push(entry); foliageList.push(entry);
     }
     return release;
   }
@@ -457,46 +1031,377 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     }
   }
 
+  const markMaterialNeedsUpdate = (o: T.Object3D) => {
+    if (!(o instanceof T.Mesh)) return;
+    const m = o.material;
+    if (Array.isArray(m)) { for (let i = 0; i < m.length; i++) m[i].needsUpdate = true; }
+    else if (m) m.needsUpdate = true;
+  };
+  function invalidateTierMaterials() {
+    windowGroup.traverse(markMaterialNeedsUpdate);
+    tile.traverse(markMaterialNeedsUpdate);
+  }
+  function renderCascadePass(
+    rGpu: RenderCapableGpu | null, canRender: boolean,
+    rtTarget: T.RenderTarget | null, transform: CascadeTransform | null,
+    group: 'static' | 'dynamic' | 'all', loadExistingDepth: boolean, cascadeIdx: number,
+    drawCasters: (cascade: number, group: 'static' | 'dynamic' | 'all') => void,
+  ): boolean {
+    if (!canRender || !rGpu || !rtTarget || !transform) {
+      return (drawCasters(cascadeIdx, group) as unknown) === true;
+    }
+    shadowCam.matrixWorldInverse.copy(transform.view);
+    shadowCam.matrixWorld.copy(transform.view).invert();
+    shadowCam.projectionMatrix.copy(transform.projection);
+    shadowCam.projectionMatrixInverse.copy(transform.projection).invert();
+    const prevRT = rGpu.getRenderTarget?.() ?? null;
+    const prevMRT = rGpu.getMRT?.() ?? null;
+    const prevOverride = scene.overrideMaterial;
+    const prevFn = rGpu.getRenderObjectFunction?.();
+    const prevAutoClear = rGpu.autoClear;
+    const prevClearColor = rGpu.autoClearColor;
+    const prevClearDepth = rGpu.autoClearDepth;
+    const prevClearStencil = rGpu.autoClearStencil;
+    const isReversed = rGpu.reversedDepthBuffer === true;
+    // Three r186 setClearDepth takes logical depth while getClearDepth returns (1 - logical) under reversed depth.
+    // Physical clear 0 corresponds to logical 1 under reversed depth; never touch clear depth on load-only passes.
+    let savedLogicalDepth: number | undefined;
+    const prevShadowOn = rGpu.shadowMap?.enabled;
+    activeCasterGroup = group;
+    activeRenderGpu = rGpu;
+    cascadeCallbackInvoked = 0;
+    try {
+      if (rGpu.shadowMap) rGpu.shadowMap.enabled = false;
+      rGpu.setMRT?.(null);
+      rGpu.setRenderTarget?.(rtTarget);
+      if (loadExistingDepth) {
+        rGpu.autoClear = false;
+        rGpu.autoClearColor = false;
+        rGpu.autoClearDepth = false;
+        rGpu.autoClearStencil = false;
+      } else {
+        rGpu.autoClear = true;
+        rGpu.autoClearColor = false;
+        rGpu.autoClearDepth = true;
+        rGpu.autoClearStencil = false;
+        const prevPhys = rGpu.getClearDepth?.();
+        const prevLogical = prevPhys !== undefined ? (isReversed ? 1 - prevPhys : prevPhys) : undefined;
+        const wantLogical = isReversed ? 1 : 0;
+        if (prevLogical !== wantLogical) {
+          savedLogicalDepth = prevLogical;
+          rGpu.setClearDepth?.(wantLogical);
+        }
+      }
+      scene.overrideMaterial = cascadeShadowMat;
+      rGpu.setRenderObjectFunction?.(cascadeRenderObject);
+      rGpu.render(scene, shadowCam);
+      const isLiveWebGpu = rGpu.isWebGPURenderer === true && rGpu.hasInitialized?.() === true;
+      const drewByRenderer = isLiveWebGpu || cascadeCallbackInvoked > 0 ||
+        (typeof rGpu.setRenderObjectFunction === 'function' && typeof rGpu.renderObject === 'function' && !hasVisibleShadowMesh(scene, shadowCam));
+      const drewExternal = (drawCasters(cascadeIdx, group) as unknown) === true;
+      return drewByRenderer || drewExternal;
+    } finally {
+      activeRenderGpu = null;
+      activeCasterGroup = 'all';
+      scene.overrideMaterial = prevOverride;
+      if (rGpu.setRenderObjectFunction) rGpu.setRenderObjectFunction(prevFn ?? null);
+      if (savedLogicalDepth !== undefined) rGpu.setClearDepth?.(savedLogicalDepth);
+      if (prevAutoClear !== undefined) rGpu.autoClear = prevAutoClear;
+      if (prevClearColor !== undefined) rGpu.autoClearColor = prevClearColor;
+      if (prevClearDepth !== undefined) rGpu.autoClearDepth = prevClearDepth;
+      if (prevClearStencil !== undefined) rGpu.autoClearStencil = prevClearStencil;
+      if (rGpu.shadowMap && prevShadowOn !== undefined) rGpu.shadowMap.enabled = prevShadowOn;
+      rGpu.setRenderTarget?.(prevRT);
+      rGpu.setMRT?.(prevMRT);
+    }
+  }
+
+  function tagCasters(win: EnvWindow) {
+    win.terrain.group.traverse(o => { if (o instanceof T.Mesh) casterKind.set(o, 'static'); });
+    win.vegetation.group.traverse(o => {
+      if (!(o instanceof T.Mesh)) return;
+      const n = o.name;
+      const isRigidWood = n.startsWith('trunks') || n.startsWith('limbs') || n.startsWith('twigs') ||
+        n.startsWith('buttresses') || n.startsWith('boles') || n.startsWith('knees');
+      casterKind.set(o, isRigidWood ? 'static' : 'dynamic');
+    });
+  }
+
+  function isCompleteTier(smoothMode: boolean) {
+    const wanted: 'smooth' | 'high' = smoothMode ? 'smooth' : 'high';
+    if (shadowTier !== wanted || shTier !== wanted || fogTier !== wanted) return false;
+    if (smoothMode ? gtao !== null : gtao === null) return false;
+    for (let i = 0; i < foliageList.length; i++) {
+      const entry = foliageList[i];
+      if (smoothMode) {
+        if (entry.highRow !== null) return false;
+        if (entry.tier.texture.mipmaps.length !== Math.max(0, entry.fullLevels - 1)) return false;
+      } else {
+        if (entry.tier.texture.mipmaps.length !== entry.fullLevels) return false;
+      }
+    }
+    return true;
+  }
+
+  const fullLedger = options.ledger as FullLedger | undefined;
+  const stagedRows: string[] = [];
+  const stagedBytes: number[] = [];
+  const stagedLeafEntries: FoliageEntry[] = [];
+  const stagedLeafNames: string[] = [];
+  function abortStagedHigh() {
+    for (let i = stagedRows.length - 1; i >= 0; i--) {
+      const name = stagedRows[i], bytes = stagedBytes[i];
+      // Uncommitted forecast rows never materialized device allocations; trim to 0 before release so 0 B are fenced.
+      if (fullLedger && typeof fullLedger.trim === 'function' && bytes > 0) {
+        fullLedger.trim(name, bytes);
+      }
+      rows.release(name);
+    }
+    stagedRows.length = 0;
+    stagedBytes.length = 0;
+    stagedLeafEntries.length = 0;
+    stagedLeafNames.length = 0;
+  }
+
   function retireHigh() {
     // On downgrade retire ALL promoted resources before requesting any
     // replacement. After a cap drop, retaining even one can prevent the
     // others from ever fitting. C1 keeps their bytes until the GPU fence.
-    if (shadowSize > 1024) {
-      rig.key.shadow.map?.dispose();
-      rows.release('env:shadow-map');
-      shadowSize = 0;
+    if (shadowTier === 'high') {
+      const oldRow = shadowRowName;
+      disposeShadows();
+      releaseRow(oldRow);
+      shadowRowName = 'env:shadow-map';
     }
-    for (const tier of foliage) tier.retireHigh();
+    disposeGtao();
+    if (shTier === 'high') disposeSh();
+    if (fogTier === 'high') disposeFog();
+    for (let i = 0; i < foliageList.length; i++) {
+      const entry = foliageList[i];
+      if (entry.highRow) {
+        entry.tier.texture.dispose();
+        releaseRow(entry.highRow);
+        entry.highRow = null;
+        entry.tier.texture.image = entry.fullMip0;
+        entry.tier.texture.mipmaps = entry.fullMipmaps;
+      } else {
+        entry.tier.retireHigh();
+      }
+    }
+    releaseHighBundle();
   }
 
-  function setTier(smooth: boolean) {
-    const size = smooth ? 1024 : 2048;
-    if (smooth) retireHigh();
-    // Failed upgrades retain the working lower tier, including its map size.
-    if (size !== shadowSize && rows.reserve('env:shadow-map',size*size*8)) shadowSize = size;
-    if (!shadowSize) return false;
-    rig.setShadowSize(shadowSize);
-    for (const tier of foliage) if (!tier.set(smooth)) return false;
+  function setTier(smoothMode: boolean) {
+    if (tierSmooth === smoothMode && isCompleteTier(smoothMode)) return true;
+    const prevSmooth = tierSmooth;
+    if (smoothMode) {
+      tierSmooth = true;
+      retireHigh();
+      // Smooth allocates 0 B for GTAO; ensure shadow, SH GI, Smooth froxels and foliage fit.
+      if (shadowTier !== 'smooth') {
+        if (!rows.reserve('env:shadow-map', shadowBytes(true))) return false;
+        allocateShadows(true, 'env:shadow-map');
+      }
+      if (shTier !== 'smooth') {
+        if (!rows.reserve('env:sh-gi', shBytes(true))) return false;
+        allocateSh(true, 'env:sh-gi');
+      }
+      if (fogTier !== 'smooth') {
+        if (!rows.reserve('env:froxel-fog', froxelBytes(true))) return false;
+        allocateFog(true, 'env:froxel-fog');
+      }
+      for (let i = 0; i < foliageList.length; i++) {
+        if (!foliageList[i].tier.set(true)) return false;
+      }
+      if (prevSmooth !== tierSmooth) invalidateTierMaterials();
+      return true;
+    }
+
+    // Transactional High tier upgrade:
+    const smoothIntact = isCompleteTier(true);
+    const hasTrim = typeof fullLedger?.trim === 'function';
+    const needShadow = shadowTier !== 'high';
+    const needGtao = !gtao;
+    const needSh = shTier !== 'high';
+    const needFog = fogTier !== 'high';
+    let needed = 0;
+    if (needShadow) needed += shadowBytes(false);
+    if (needGtao) needed += gtaoBytes(false);
+    if (needSh) needed += shBytes(false);
+    if (needFog) needed += froxelBytes(false);
+    for (let i = 0; i < foliageList.length; i++) {
+      const entry = foliageList[i];
+      if (entry.fullLevels > 1 && entry.tier.texture.mipmaps.length < entry.fullLevels) needed += entry.fullBytes;
+    }
+
+    // 1) Pre-flight headroom when ledger exposes used()/capBytes (zero pending bytes on refusal).
+    if (fullLedger && typeof fullLedger.used === 'function' && typeof fullLedger.capBytes === 'number') {
+      if (fullLedger.used() + needed > fullLedger.capBytes) {
+        if (smoothIntact) {
+          tierSmooth = true;
+          if (prevSmooth !== tierSmooth) invalidateTierMaterials();
+          return true;
+        }
+        return false;
+      }
+    }
+
+    // 2) Reserve/release-only ledger (no trim) upgrading from complete Smooth: reserve one atomic High bundle
+    //    so refusal reserves 0 rows and fences 0 B, while acceptance commits all High resources atomically.
+    stagedRows.length = 0;
+    stagedBytes.length = 0;
+    stagedLeafEntries.length = 0;
+    stagedLeafNames.length = 0;
+    let shadowCand = smoothIntact && shadowRowName === 'env:shadow-map' ? 'env:shadow-map:high' : 'env:shadow-map';
+    let gtaoCand = 'env:gtao';
+    let shCand = smoothIntact && shRowName === 'env:sh-gi' ? 'env:sh-gi:high' : 'env:sh-gi';
+    let fogCand = smoothIntact && fogRowName === 'env:froxel-fog' ? 'env:froxel-fog:high' : 'env:froxel-fog';
+
+    if (!hasTrim && options.ledger && smoothIntact) {
+      const bundleRow = highBundleSeq === 0 ? 'env:high-bundle' : 'env:high-bundle:' + highBundleSeq;
+      if (!rows.reserve(bundleRow, needed)) {
+        tierSmooth = true;
+        if (prevSmooth !== tierSmooth) invalidateTierMaterials();
+        return true;
+      }
+      highBundleSeq++;
+      highBundleRow = bundleRow;
+      shadowCand = gtaoCand = shCand = fogCand = bundleRow;
+      for (let i = 0; i < foliageList.length; i++) {
+        const entry = foliageList[i];
+        if (entry.fullLevels > 1 && entry.tier.texture.mipmaps.length < entry.fullLevels) {
+          stagedLeafEntries.push(entry);
+          stagedLeafNames.push(bundleRow);
+        }
+      }
+    } else {
+      // Stage ALL High candidate rows BEFORE modifying or disposing ANY live Smooth resource or row.
+      // When aborting under a ledger with trim(), uncommitted forecasts trim to 0 before release (0 B fenced).
+      for (let i = 0; i < foliageList.length; i++) {
+        const entry = foliageList[i];
+        if (entry.fullLevels > 1 && entry.tier.texture.mipmaps.length < entry.fullLevels) {
+          const leafCand = entry.tier.name + ':high';
+          if (!rows.reserve(leafCand, entry.fullBytes)) {
+            abortStagedHigh();
+            if (smoothIntact) { tierSmooth = true; if (prevSmooth !== tierSmooth) invalidateTierMaterials(); return true; }
+            return false;
+          }
+          stagedRows.push(leafCand);
+          stagedBytes.push(entry.fullBytes);
+          stagedLeafEntries.push(entry);
+          stagedLeafNames.push(leafCand);
+        }
+      }
+      if (needSh) {
+        const bytes = shBytes(false);
+        if (!rows.reserve(shCand, bytes)) {
+          abortStagedHigh();
+          if (smoothIntact) { tierSmooth = true; if (prevSmooth !== tierSmooth) invalidateTierMaterials(); return true; }
+          return false;
+        }
+        stagedRows.push(shCand);
+        stagedBytes.push(bytes);
+      }
+      if (needFog) {
+        const bytes = froxelBytes(false);
+        if (!rows.reserve(fogCand, bytes)) {
+          abortStagedHigh();
+          if (smoothIntact) { tierSmooth = true; if (prevSmooth !== tierSmooth) invalidateTierMaterials(); return true; }
+          return false;
+        }
+        stagedRows.push(fogCand);
+        stagedBytes.push(bytes);
+      }
+      if (needGtao) {
+        const bytes = gtaoBytes(false);
+        if (!rows.reserve(gtaoCand, bytes)) {
+          abortStagedHigh();
+          if (smoothIntact) { tierSmooth = true; if (prevSmooth !== tierSmooth) invalidateTierMaterials(); return true; }
+          return false;
+        }
+        stagedRows.push(gtaoCand);
+        stagedBytes.push(bytes);
+      }
+      if (needShadow) {
+        const bytes = shadowBytes(false);
+        if (!rows.reserve(shadowCand, bytes)) {
+          abortStagedHigh();
+          if (smoothIntact) { tierSmooth = true; if (prevSmooth !== tierSmooth) invalidateTierMaterials(); return true; }
+          return false;
+        }
+        stagedRows.push(shadowCand);
+        stagedBytes.push(bytes);
+      }
+    }
+
+    // 3) Commit: ALL High reservations succeeded. Install High resources under their committed row names
+    //    and release superseded Smooth rows only after commit (genuine live releases remain fenced).
+    const prevShadowRow = shadowTier === 'smooth' ? shadowRowName : null;
+    const prevShRow = shTier === 'smooth' ? shRowName : null;
+    const prevFogRow = fogTier === 'smooth' ? fogRowName : null;
+    if (needShadow) allocateShadows(false, shadowCand);
+    if (needGtao) allocateGtao(GTAO_WIDTH, GTAO_HEIGHT, gtaoCand);
+    if (needSh) allocateSh(false, shCand);
+    if (needFog) allocateFog(false, fogCand);
+    for (let i = 0; i < stagedLeafEntries.length; i++) {
+      const entry = stagedLeafEntries[i], leafCand = stagedLeafNames[i];
+      entry.tier.release(); // releases old Smooth leaf row and restores full mipmaps/image on texture
+      entry.highRow = leafCand;
+      rows.claim(leafCand, entry.tier.texture);
+      entry.tier.texture.needsUpdate = true;
+    }
+    if (prevShadowRow && prevShadowRow !== shadowRowName) releaseRow(prevShadowRow);
+    if (prevShRow && prevShRow !== shRowName) releaseRow(prevShRow);
+    if (prevFogRow && prevFogRow !== fogRowName) releaseRow(prevFogRow);
+    stagedRows.length = 0;
+    stagedBytes.length = 0;
+    stagedLeafEntries.length = 0;
+    stagedLeafNames.length = 0;
+
+    if (!isCompleteTier(false)) return false;
+    tierSmooth = false;
+    if (prevSmooth !== tierSmooth) invalidateTierMaterials();
     return true;
   }
 
-  function prepare(win: EnvWindow) {
-    let sync = prepared.get(win);
+  function* install(win: EnvWindow) {
     reserveWindow(win);
-    if (!sync) {
-      if (options.ledger) packKnees(win);
-      for (const tex of [win.terrain.groundTexture,win.terrain.heightTexture]) {
-        tex.minFilter=tex.magFilter=T.NearestFilter;
-        tex.generateMipmaps=false;
-      }
-      const maps = windowMaps(win);
-      installSurfaces(win,maps,history,sceneOutputs);
-      sync = bindWater(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
-      prepared.set(win,sync);
-      // The first window binds before adoption, later windows after reservation.
-      rows.claim(describeWindow(win).name,sync.records);
+    yield;
+    if (options.ledger) yield* packKnees(win);
+    for (const tex of [win.terrain.groundTexture,win.terrain.heightTexture]) {
+      tex.minFilter=tex.magFilter=T.NearestFilter;
+      tex.generateMipmaps=false;
     }
-    return sync;
+    minGroundCache.set(win, yield* scanMinGroundSteps(win));
+    const maps = windowMaps(win);
+    yield;
+    yield* installSurfaces(win,maps,history,sceneOutputs);
+    const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion,envLightContext);
+    prepared.set(win,sync);
+    // The first window binds before adoption, later windows after reservation.
+    rows.claim(describeWindow(win).name,sync.records);
+  }
+
+  // One cursor per window, even if mount takes over a partially prepared
+  // window. A refused reservation may be retried after the outgoing fence.
+  function* prepareSteps(win: EnvWindow): Generator<void,void,void> {
+    if (prepared.has(win)) { reserveWindow(win); return; }
+    let cursor = installing.get(win);
+    if (!cursor) installing.set(win,cursor=install(win));
+    while (true) {
+      try {
+        if (cursor.next().done) { installing.delete(win); return; }
+      } catch (error) {
+        installing.delete(win);
+        throw error;
+      }
+      yield;
+    }
+  }
+
+  function prepare(win: EnvWindow) {
+    for (const _ of prepareSteps(win)) { /* synchronous adoption */ }
+    return prepared.get(win)!;
   }
   function check(f: EnvFrame) {
     if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
@@ -512,6 +1417,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (sync) rows.claim(row,sync.records);
     },
     ripple(x,z,strength) { active?.water.ripple(x,z,strength,u.uTime.value); },
+    prepareSteps,
     prepare(win) { prepare(win); },
     mount(win,nextEpoch) {
       if (active === win && epoch === nextEpoch) return;
@@ -540,7 +1446,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         });
         register(tile,owner);
         tilePasses=passes.length;
-        scene.fogNode=fog(uniform(rig.fogColor),light.air(positionWorld).a);
+        scene.fogNode=makeSceneFogNode();
       } else weather!.setShafts(vegetation.shaftSites);
       syncWater=sync;
       if (active) {
@@ -549,13 +1455,25 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         if (active!==win) windows.get(active)?.release?.();
       }
       windowGroup.add(...roots(win));
+      for (let i = tilePasses; i < passes.length; i++) prepassMaterials.delete(passes[i].pre);
       passes.length=tilePasses;
       register(terrain.group,win.owner); register(vegetation.group,win.owner);
+      tagCasters(win);
       active=win; epoch=nextEpoch; swapped=true;
+      activeMinGround=minGroundCache.get(win) ?? scanMinGround(win);
+      staticVersion++;
+      staticCache.invalidate();
+      cascadeDrawnEver[0] = cascadeDrawnEver[1] = cascadeDrawnEver[2] = false;
+      shadowReady.value = 0;
+      clearPrepassRecord();
       started=computed=finished=-1;
     },
     setPrepass(enabled) {
-      for (const pass of passes) pass.mesh.material=enabled ? pass.pre : pass.color;
+      // Material toggle only; never stamps prepass validity without an actual completed draw.
+      for (let i = 0; i < passes.length; i++) {
+        const pass = passes[i];
+        pass.mesh.material = enabled ? pass.pre : pass.color;
+      }
     },
     begin(frame,loads) {
       check(frame);
@@ -574,29 +1492,84 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       else target.set(frame.focusX,win.terrain.walkable(frame.focusX,frame.focusZ)+.6,frame.focusZ);
       hf=view.frameHeight ?? (perspective ? camera.position.distanceTo(target) : 1)*2/camera.projectionMatrix.elements[5];
       const viewH=view.viewH ?? frame.height, viewW=view.viewW ?? frame.width;
-      state={camera,dt,elapsed,target,env,mode:perspective?'close':'rts',quality:frame.smooth?'medium':'high',
-        weatherLayer:layers.weather,pixelWorld:(perspective ? 2/camera.projectionMatrix.elements[5] : hf)/viewH};
+      state.camera=camera; state.dt=dt; state.elapsed=elapsed; state.target=target; state.env=env;
+      state.mode=perspective?'close':'rts'; state.quality=frame.smooth?'medium':'high';
+      state.weatherLayer=layers.weather; state.pixelWorld=(perspective ? 2/camera.projectionMatrix.elements[5] : hf)/viewH;
       const weight=overview ? overviewWeight(hf,perspective) : 0;
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
-      if (perspective) rig.followShadowFitted(camera,target,48,win.terrain.height);
-      else rig.followShadow(target,Math.min(165,Math.max(15,hf*.8)));
+      cloudSheet.update(dt,env.windDir,u.uWind.value,env.cloud,env.daylight,u.uKeyDir.value);
+      u.uCloudAmt.value=env.cloud*env.daylight;
+      // Fit E2 reverse-Z cascades from this frame's unjittered camera, then fit
+      // the shared key shadow camera to cover the active CSM reach for culler.update.
+      const singleCascade = frame.smooth || !perspective || frame.farRTS || activeShadowMaps.length < CSM_CASCADES;
+      if (perspective) {
+        const cam = camera as T.PerspectiveCamera & { _reversedDepth?: boolean; reversedDepth?: boolean };
+        fitInput.camera = cam;
+        fitInput.keyDir = u.uKeyDir.value;
+        fitInput.reversedDepth = cam._reversedDepth === true || cam.reversedDepth === true;
+        fitInput.single = singleCascade;
+        const fits = cascadeFitter.fit(fitInput as FitInput);
+        for (let i = 0; i < CSM_CASCADES; i++) usedTransforms[i] = fits[i].empty ? null : fits[i];
+        const plan = cascadeFitter.plan;
+        const slice = rig.keySource === 'moon' ? 32 : 26+16*T.MathUtils.smoothstep(u.uKeyDir.value.y,.1,.28);
+        const csmReach = plan.active > 0 ? plan.far[plan.active - 1] : slice;
+        rig.followShadowFitted(camera,target,Math.max(slice,csmReach),win.terrain.height);
+        // Save unjittered perspective camera matrices for FroxelFog (before scene-webgpu jitters projection).
+        fogCam.near = cam.near; fogCam.far = cam.far;
+        fogCam.matrixWorld.copy(cam.matrixWorld);
+        fogCam.matrixWorldInverse.copy(cam.matrixWorldInverse);
+        fogCam.projectionMatrix.copy(cam.projectionMatrix);
+        fogCam.projectionMatrixInverse.copy(cam.projectionMatrixInverse);
+      } else {
+        const extent = Math.min(170,hf*viewW/viewH*.62);
+        rig.followShadow(target,extent);
+        const mapSize = activeShadowMaps[0] ? (activeShadowMaps[0].image as { width: number }).width : CSM_MAP_SMOOTH;
+        fitOrthoShadow(target,extent,mapSize,u.uKeyDir.value,orthoTransform);
+        const camDist = camera.position.distanceTo(target);
+        orthoPlan.active = 1;
+        orthoPlan.near[0] = Math.max(.1,camDist-extent-60);
+        orthoPlan.far[0] = camDist+extent+60;
+        orthoPlan.fitNear[0] = orthoPlan.near[0];
+        orthoPlan.fitFar[0] = orthoPlan.far[0];
+        orthoPlan.breaks[0] = 1;
+        usedTransforms[0] = orthoTransform; usedTransforms[1] = null; usedTransforms[2] = null;
+      }
+      // Only hard scene cuts/swaps invalidate C1 static cache; purely temporal resetHistory does not move rigid terrain/wood.
+      if (swapped || frame.cut) staticCache.invalidate();
       win.terrain.update();
       win.vegetation.setQuality(state.quality);
       win.culler.update(camera,rig.key,perspective,hf,true);
       win.water.envBoost.value=.45/Math.max(.02,scene.environmentIntensity);
       win.water.perspective.value=+perspective;
-      win.vegetation.canopy.visible=layers.canopy;
-      win.vegetation.update(world,state.quality,env.daylight,perspective,{camera,viewH,on:layers.fruit});
+      // Canopy visibility affects dynamic foliage casters only, never rigid C1 static geometry.
+      if (win.vegetation.canopy.visible !== layers.canopy) win.vegetation.canopy.visible = layers.canopy;
+      vegOpts.camera = camera; vegOpts.viewH = viewH; vegOpts.on = layers.fruit;
+      win.vegetation.update(world,state.quality,env.daylight,perspective,vegOpts);
       weather!.update(state);
+      u.uCloudOffset.value.copy(cloudSheet.offset.value);
       territory.update(world,dt,elapsed,layers.territory,view.highlightTroopId ?? null,env.daylight,win.terrain.height);
       markers.update(world,elapsed,win.terrain.walkable);
       windowGroup.visible=!field || weight<1;
       tile.visible=windowGroup.visible && perspective;
-      overview?.setHole(...win.origin,windowGroup.visible ? FIELD_RING_OUTER : 0);
-      overview?.update(world,{camera,dt,weight,viewW,viewH,selectedId:view.selectedId ?? null,highlightTroopId:view.highlightTroopId ?? null});
-      fruit?.update(world,{camera,viewW,viewH,on:layers.fruit,hf,perspective,daylight:env.daylight});
-      beliefs?.update(world,{camera,viewW,viewH,on:layers.fruit,mode:state.mode,dt,selectedId:view.selectedId ?? null});
+      overview?.setHole(win.origin[0],win.origin[1],windowGroup.visible ? FIELD_RING_OUTER : 0);
+      if (overview) {
+        overviewOpts.camera = camera; overviewOpts.dt = dt; overviewOpts.weight = weight;
+        overviewOpts.viewW = viewW; overviewOpts.viewH = viewH;
+        overviewOpts.selectedId = view.selectedId ?? null; overviewOpts.highlightTroopId = view.highlightTroopId ?? null;
+        overview.update(world,overviewOpts);
+      }
+      if (fruit) {
+        fruitOpts.camera = camera; fruitOpts.viewW = viewW; fruitOpts.viewH = viewH;
+        fruitOpts.on = layers.fruit; fruitOpts.hf = hf; fruitOpts.perspective = perspective; fruitOpts.daylight = env.daylight;
+        fruit.update(world,fruitOpts);
+      }
+      if (beliefs) {
+        beliefOpts.camera = camera; beliefOpts.viewW = viewW; beliefOpts.viewH = viewH;
+        beliefOpts.on = layers.fruit; beliefOpts.mode = state.mode; beliefOpts.dt = dt;
+        beliefOpts.selectedId = view.selectedId ?? null;
+        beliefs.update(world,beliefOpts);
+      }
     },
     compute(_gpu,frame,poses) {
       check(frame);
@@ -616,19 +1589,305 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       history.upload(u,frame.currVP,reset);
       computed=started;
     },
-    shadows(_gpu,frame,drawCasters) { check(frame); drawCasters(0,'all'); },
-    lighting(gpu,frame,_rt) { check(frame); sky.refresh(gpu,state,frame.cut); },
-    // E1 uses the forward air term. The detached HDR copy arrives with E2.
+    /**
+     * Render E2 cascade depth targets. When `gpu` supports render/setRenderTarget,
+     * env-passes binds each depth target + reversed-Z cascade camera, selects the
+     * caster group (`static` rigid terrain/wood vs `dynamic` foliage + actors vs `all`),
+     * clears reversed depth to 0 (or loads restored C1 static depth for `1:dynamic`),
+     * renders `scene`, and invokes `drawCasters(cascade, group)` while the target is bound
+     * for any Wave 2 scene-side proxy draws. On non-rendering mocks, a cascade is marked
+     * drawn only when `drawCasters` explicitly returns `true`; otherwise `shadowReady`
+     * stays 0 and `keyVisibility` falls back cleanly to cover + cloud transmittance.
+     */
+    shadows(gpu,frame,drawCasters) {
+      check(frame);
+      const rGpu = gpu as unknown as RenderCapableGpu | null;
+      const canRender = !!rGpu && typeof rGpu.render === 'function' && typeof rGpu.setRenderTarget === 'function';
+      const single = frame.smooth || !perspective || frame.farRTS || activeShadowMaps.length < CSM_CASCADES;
+      const plan = perspective ? cascadeFitter.plan : orthoPlan;
+      const keyDot = Math.min(1, Math.max(-1, lastShadowKeyDir.dot(u.uKeyDir.value)));
+      const keyDrifted = Math.acos(keyDot) * 180 / Math.PI >= CSM_KEY_DRIFT_DEG;
+      // Separate hard scene/sun invalidation from purely temporal resetHistory.
+      const staticInvalidated = swapped || frame.cut || keyDrifted;
+      if (staticInvalidated) {
+        lastShadowKeyDir.copy(u.uKeyDir.value);
+        // Invalidate prior cache & readiness immediately so any failure or throw never retains stale state.
+        staticCache.invalidate();
+        cascadeDrawnEver[0] = cascadeDrawnEver[1] = cascadeDrawnEver[2] = false;
+        shadowReady.value = 0;
+      }
+      const canCopy = typeof (gpu as { copyTextureToTexture?: unknown } | null)?.copyTextureToTexture === 'function';
+      drawnCascades[0] = drawnCascades[1] = drawnCascades[2] = false;
+      // Precompute schedule & clear readiness for all cascades required this frame so thrown draws never leave stale flags.
+      for (let i = 0; i < CSM_CASCADES; i++) {
+        const step = cascadeSteps[i];
+        if (i >= plan.active) {
+          step.draw = step.redrawStatic = step.restore = false;
+          step.group = 'all';
+          cascadeDrawnEver[i] = false;
+        } else if (i === 1 && !single) {
+          cacheInput.fit = cascadeFitter.fits[1];
+          cacheInput.keyDir = u.uKeyDir.value;
+          cacheInput.epoch = epoch;
+          cacheInput.cut = staticInvalidated;
+          cacheInput.staticVersion = staticVersion;
+          const dirty = staticCache.dirty(cacheInput as CacheInput);
+          scheduleCascade(1, frame.serial, staticInvalidated, dirty, false, step);
+          if (step.draw) cascadeDrawnEver[1] = false;
+        } else {
+          scheduleCascade(i, frame.serial, staticInvalidated, false, single, step);
+          if (step.draw) cascadeDrawnEver[i] = false;
+        }
+      }
+      try {
+        for (let i = 0; i < plan.active; i++) {
+          const step = cascadeSteps[i];
+          if (i === 1 && !single) {
+            if (step.redrawStatic) {
+              // Invalidate C1 cache BEFORE overwriting so a throwing or no-op static redraw never leaves stale cache valid.
+              staticCache.invalidate();
+              const drewStatic = renderCascadePass(rGpu, canRender, shadowCacheTarget, cascadeFitter.fits[1], 'static', false, 1, drawCasters);
+              if (drewStatic) staticCache.store(cacheInput as CacheInput);
+            }
+            let restored = false;
+            if (step.restore && staticCache.valid && shadowCacheTex && activeShadowMaps[1] && canCopy) {
+              try {
+                restoreStaticDepth(gpu, shadowCacheTex, activeShadowMaps[1]);
+                restored = true;
+              } catch (err) {
+                staticCache.invalidate();
+                throw err;
+              }
+            }
+            usedTransforms[1] = restored ? staticCache.rendered : cascadeFitter.fits[1];
+            if (step.draw) {
+              // Only load-only dynamic draw when static depth was actually restored; otherwise clear and draw all.
+              const group = restored ? step.group : 'all';
+              const drewDyn = renderCascadePass(rGpu, canRender, shadowTargets[1] ?? null, usedTransforms[1], group, restored, 1, drawCasters);
+              if (drewDyn) {
+                drawnCascades[1] = true;
+                cascadeDrawnEver[1] = true;
+              }
+            }
+          } else if (step.draw) {
+            const drew = renderCascadePass(rGpu, canRender, shadowTargets[i] ?? null, usedTransforms[i], step.group, false, i, drawCasters);
+            if (drew) {
+              drawnCascades[i] = true;
+              cascadeDrawnEver[i] = true;
+            }
+          }
+        }
+      } finally {
+        let allActiveReady = plan.active > 0;
+        for (let i = 0; i < CSM_CASCADES; i++) {
+          const ready = i < plan.active && cascadeDrawnEver[i];
+          publishedTransforms[i] = ready ? usedTransforms[i] : null;
+          if (i < plan.active && !ready) allActiveReady = false;
+        }
+        cascadeUniforms.update(publishedTransforms, frame.camera, plan, drawnCascades);
+        shadowReady.value = allActiveReady ? 1 : 0;
+      }
+    },
+    lighting(gpu,frame,rt) {
+      check(frame);
+      const rGpu = gpu as unknown as RenderCapableGpu | null;
+      const canRender = !!rGpu && typeof rGpu.render === 'function';
+      if (canRender && typeof (rGpu as { hasInitialized?: unknown }).hasInitialized === 'function') sky.refresh(gpu,state,frame.cut);
+
+      // Default GTAO disabled until a verified prepass + compute dispatch succeeds (including on throws).
+      gtaoEnabled.value = 0;
+
+      // GTAO requires a verified same-serial depth+normal prepass with matching even dimensions <= 1920x1200
+      // where depth and slot-1 motionDepth belong to the same RenderTarget and >= 1 registered normal writer drew.
+      const dw = texWidth(rt?.depth), dh = texHeight(rt?.depth);
+      const nw = texWidth(rt?.motionDepth), nh = texHeight(rt?.motionDepth);
+      const dimsValid = dw >= 2 && dh >= 2 && dw === nw && dh === nh &&
+        (dw & 1) === 0 && (dh & 1) === 0 && dw <= GTAO_WIDTH * 2 && dh <= GTAO_HEIGHT * 2;
+      const origRT = rGpu?.getRenderTarget?.() ?? null;
+      const origMRT = rGpu?.getMRT?.() ?? null;
+      try {
+        const preTarget = dimsValid ? resolvePrepassTarget(rt, dw, dh) : null;
+        if (gtao && !frame.smooth && perspective && preTarget && prepassOutputs &&
+            canRender && typeof rGpu.setRenderTarget === 'function' && passes.length > 0) {
+          const recordMatches =
+            prepassRecord.serial === frame.serial &&
+            prepassRecord.target === preTarget &&
+            prepassRecord.depth === rt.depth &&
+            prepassRecord.normals === rt.motionDepth &&
+            prepassRecord.width === dw &&
+            prepassRecord.height === dh &&
+            prepassRecord.writers >= 1;
+          if (!recordMatches) {
+            clearPrepassRecord();
+            const prevFn = rGpu.getRenderObjectFunction?.();
+            const prevAutoClear = rGpu.autoClear;
+            const prevClearColor = rGpu.autoClearColor;
+            const prevClearDepth = rGpu.autoClearDepth;
+            const prevClearStencil = rGpu.autoClearStencil;
+            const isReversed = rGpu.reversedDepthBuffer === true;
+            const prevPhys = rGpu.getClearDepth?.();
+            const prevLogical = prevPhys !== undefined ? (isReversed ? 1 - prevPhys : prevPhys) : undefined;
+            const wantLogical = isReversed ? 1 : 0;
+            let savedLogicalDepth: number | undefined;
+            const prevShadowOn = rGpu.shadowMap?.enabled;
+            activeRenderGpu = rGpu;
+            prepassWritersSubmitted = 0;
+            try {
+              if (rGpu.shadowMap) rGpu.shadowMap.enabled = false;
+              rGpu.setMRT?.(prepassMRT);
+              rGpu.setRenderTarget?.(preTarget);
+              rGpu.autoClear = true;
+              rGpu.autoClearColor = true;
+              rGpu.autoClearDepth = true;
+              rGpu.autoClearStencil = false;
+              if (prevLogical !== wantLogical) {
+                savedLogicalDepth = prevLogical;
+                rGpu.setClearDepth?.(wantLogical);
+              }
+              for (let i = 0; i < passes.length; i++) passes[i].mesh.material = passes[i].pre;
+              rGpu.setRenderObjectFunction?.(prepassRenderObject);
+              rGpu.render(scene, frame.camera);
+              if (prepassWritersSubmitted >= 1 && resolvePrepassTarget(rt, dw, dh) === preTarget) {
+                prepassRecord.serial = frame.serial;
+                prepassRecord.target = preTarget;
+                prepassRecord.depth = rt.depth;
+                prepassRecord.normals = rt.motionDepth;
+                prepassRecord.width = dw;
+                prepassRecord.height = dh;
+                prepassRecord.writers = prepassWritersSubmitted;
+              }
+            } finally {
+              activeRenderGpu = null;
+              for (let i = 0; i < passes.length; i++) passes[i].mesh.material = passes[i].color;
+              if (rGpu.setRenderObjectFunction) rGpu.setRenderObjectFunction(prevFn ?? null);
+              if (savedLogicalDepth !== undefined) rGpu.setClearDepth?.(savedLogicalDepth);
+              if (prevAutoClear !== undefined) rGpu.autoClear = prevAutoClear;
+              if (prevClearColor !== undefined) rGpu.autoClearColor = prevClearColor;
+              if (prevClearDepth !== undefined) rGpu.autoClearDepth = prevClearDepth;
+              if (prevClearStencil !== undefined) rGpu.autoClearStencil = prevClearStencil;
+              if (rGpu.shadowMap && prevShadowOn !== undefined) rGpu.shadowMap.enabled = prevShadowOn;
+              // Detach BOTH RT and MRT immediately after prepass so compute reads detached attachments.
+              rGpu.setRenderTarget?.(null);
+              rGpu.setMRT?.(null);
+            }
+          }
+        }
+
+        const verifiedTarget = dimsValid ? resolvePrepassTarget(rt, dw, dh) : null;
+        const prepassValid =
+          verifiedTarget !== null &&
+          prepassRecord.target === verifiedTarget &&
+          prepassRecord.serial === frame.serial &&
+          prepassRecord.depth === rt?.depth &&
+          prepassRecord.normals === rt?.motionDepth &&
+          prepassRecord.width === dw &&
+          prepassRecord.height === dh &&
+          prepassRecord.writers >= 1;
+        if (gtao && !frame.smooth && perspective && dimsValid && prepassValid &&
+            typeof (gpu as { compute?: unknown } | null)?.compute === 'function') {
+          const gw = dw >> 1, gh = dh >> 1;
+          if (gtao.width !== gw || gtao.height !== gh) allocateGtao(gw, gh);
+          gtaoDepthRef = rt.depth as T.DepthTexture;
+          gtaoNormalsRef = rt.motionDepth;
+          gtaoDepthIn.value = gtaoDepthRef;
+          gtaoNormalsIn.value = gtaoNormalsRef;
+          if (reset) gtaoPhase = 0;
+          rGpu?.setRenderTarget?.(null);
+          rGpu?.setMRT?.(null);
+          gtao.uniforms.update(frame.camera as T.PerspectiveCamera, u.uKeyDir.value, gtaoPhase, true);
+          gpu.compute(gtaoKernels!);
+          gtaoPhase = (gtaoPhase + 1) % GTAO_PHASES;
+          gtaoEnabled.value = 1;
+        } else {
+          if (reset) gtaoPhase = 0;
+          gtaoEnabled.value = 0;
+        }
+
+        if (sh && typeof (gpu as { compute?: unknown } | null)?.compute === 'function') {
+          rGpu?.setRenderTarget?.(null);
+          rGpu?.setMRT?.(null);
+          gridFrame.originX = frame.win.origin[0];
+          gridFrame.originZ = frame.win.origin[1];
+          gridFrame.minGround = activeMinGround;
+          const skyScale = rig.hemi.intensity / Math.PI;
+          probeLight.zenith.copy(rig.hemi.color).multiplyScalar(skyScale);
+          probeLight.horizon.copy(rig.hemi.color).lerp(rig.fogColor, .35).multiplyScalar(skyScale);
+          probeLight.keyRadiance.copy(rig.key.color).multiplyScalar(rig.key.intensity);
+          probeLight.keyDir.copy(u.uKeyDir.value);
+          probeLight.leafAlbedo.setRGB(.10, .17, .05);
+          probeLight.earthAlbedo.copy(rig.hemi.groundColor).multiplyScalar(.55).addScalar(.02);
+          probeLight.wet = frame.env.wet;
+          if (shLastSerial !== frame.serial) {
+            shLastSerial = frame.serial;
+            if (epoch !== lastShEpoch || frame.resetHistory) {
+              lastShEpoch = epoch;
+              shEpochKey++;
+            }
+          }
+          const regime = (rig.keySource === 'moon' ? 1 : 0) | ((frame.env.flash ?? 0) > .05 ? 2 : 0);
+          sh.update(gpu, gridFrame, probeLight, shEpochKey, regime, frame.elapsed);
+          shMin.value.copy(sh.uniforms.min.value);
+          shReady.value = 1;
+        }
+        if (fogObj) {
+          if (perspective) {
+            fogObj.uniforms.tail.value.y = 1;
+            fogFrame.camera = fogCam;
+            fogFrame.previousViewProjection = frame.prevVP;
+            fogFrame.serial = frame.serial;
+            fogFrame.elapsed = frame.elapsed;
+            fogFrame.hourEAT = frame.env.hour;
+            fogFrame.humidity = frame.env.humidity;
+            fogFrame.rain = (view.layers ?? defaults).weather ? frame.env.rain : 0;
+            fogFrame.wind = u.uWind.value;
+            fogFrame.windDir.copy(frame.env.windDir);
+            fogFrame.keyDir.copy(u.uKeyDir.value);
+            fogFrame.keyRadiance.copy(rig.key.color).multiplyScalar(rig.key.intensity);
+            fogFrame.ambient.copy(rig.fogColor).multiplyScalar(.32);
+            fogFrame.moonDir.copy(frame.env.moonDir);
+            fogFrame.moonRadiance.setRGB(.55, .66, 1).multiplyScalar(frame.env.moonLight * frame.env.night * (1 - frame.env.cloud * .8) * .6);
+            fogFrame.flash.copy(rig.flash.color).multiplyScalar(rig.flash.intensity * .25);
+            fogFrame.clearance = true;
+            fogFrame.reset = reset;
+            fogFrame.cut = frame.cut;
+            fogFrame.speed = reset || frame.dt <= 0 ? 0 : frame.camera.position.distanceTo(prevCamPos) / frame.dt;
+            fogObj.update(fogFrame as FogFrame);
+            if (fogKernels && typeof (gpu as { compute?: unknown } | null)?.compute === 'function') {
+              rGpu?.setRenderTarget?.(null);
+              rGpu?.setMRT?.(null);
+              gpu.compute(fogKernels[fogParity]);
+              fogParity = 1 - fogParity;
+            }
+          } else {
+            fogObj.uniforms.tail.value.y = 0;
+          }
+        }
+      } finally {
+        rGpu?.setRenderTarget?.(origRT);
+        rGpu?.setMRT?.(origMRT);
+      }
+    },
     afterOpaque(_gpu,frame,_rt) { check(frame); },
     finish(serial) {
       if (computed!==serial || finished===serial) return;
-      history.advance(); finished=serial; last=state.elapsed; swapped=false;
+      history.advance();
+      prevCamPos.copy(state.camera.position);
+      finished=serial; last=state.elapsed; swapped=false;
     },
     dispose() {
       scene.remove(root); scene.fogNode=originalFog;
+      const oldShadowRow = shadowTier !== 'none' ? shadowRowName : null;
+      disposeShadows();
+      releaseRow(oldShadowRow);
+      disposeGtao();
+      disposeSh();
+      disposeFog();
       for (const curtain of territory.curtains.children) if (curtain instanceof T.Mesh) curtain.geometry.dispose();
-      for (const tier of foliage) tier.release();
-      owner.dispose(); rows.dispose(); foliage.clear(); active=undefined; passes.length=0;
+      for (let i = 0; i < foliageList.length; i++) releaseFoliageEntry(foliageList[i]);
+      foliageList.length = 0;
+      releaseHighBundle();
+      prepassMaterials.clear();
+      owner.dispose(); rows.dispose(); active=undefined; passes.length=0;
     },
   };
 }

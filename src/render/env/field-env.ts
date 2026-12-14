@@ -64,15 +64,38 @@ export function createFieldEnv(world: World, uniforms: SharedUniforms, owner: Ow
     return out.sort((a, b) => a.id - b.id);
   }
 
+  // Build the initial spatial index with the kit, not in the first slice.
+  index();
   function* build(ox: number, oz: number): Generator<void, EnvWindow, void> {
     const wOwner = new Owner();
     const occ = createOccluderTable();
     const culler = createCuller(createGrid(160, 16, ox, oz));
     const coverTrees = treesNear(ox, oz, GROUND_HALF + 12);
+    yield;
     const terrain = yield* terrainSteps(world, uniforms, wOwner, occ, culler, { origin: [ox, oz], kit: terrainKit, field: { river, crossings, trails, trees: coverTrees, seed: world.seed } });
     const vegTrees = treesNear(ox, oz, FIELD_TREE_REACH + 2);
+    yield;
     const vegetation = yield* vegetationSteps(world, terrain, uniforms, wOwner, occ, culler, { origin: [ox, oz], kit: vegetationKit, field: { trees: vegTrees, seed: world.seed } });
-    const water = createWater(terrain, uniforms, wOwner, true, FIELD_GROUND_HALF - 4);
+    yield;
+    // Riffle strength depends on absolute arc length and local fords. Keep
+    // only the relevant spline interval, including every meander break.
+    // The window queries still see the complete, unmodified river.
+    const reach = FIELD_GROUND_HALF - 4;
+    let first = river.points.length, end = 0;
+    for (let i = 0; i < river.points.length; i++) {
+      const p = river.points[i];
+      if (Math.abs(p.x - ox) <= reach && Math.abs(p.z - oz) <= reach) {
+        first = Math.min(first,i);
+        end = i+1;
+      }
+      if ((i & 2047) === 2047) yield;
+    }
+    const local = {
+      width: river.width, points: river.points.slice(first,end), tangents: river.tangents.slice(first,end),
+      lengths: river.lengths.slice(first,end), halfWidth: river.halfWidth.slice(first,end),
+    };
+    yield;
+    const water = createWater({ ...terrain, river: local }, uniforms, wOwner, true, reach);
     yield;
     return { origin: [ox, oz], owner: wOwner, occ, culler, terrain, vegetation, water };
   }

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { runSteps } from './field';
 import { hyp3 } from '../fastmath';
 
 // Cell-culled instance compaction (docs/graphics-camera-plan.md §4.2 item 1, Stage G3). Every vegetation kind, rock
@@ -38,8 +39,15 @@ export function sortByCell(g: CellGrid, xs: ArrayLike<number>, zs: ArrayLike<num
 
 /** Reorders an array of `itemSize` floats per instance by `order`. */
 export function permute(src: Float32Array, itemSize: number, order: Uint32Array): Float32Array {
+  return runSteps(permuteSteps(src,itemSize,order));
+}
+
+function* permuteSteps(src: Float32Array, itemSize: number, order: Uint32Array): Generator<void,Float32Array,void> {
   const out = new Float32Array(order.length * itemSize);
-  for (let k = 0; k < order.length; k++) for (let e = 0; e < itemSize; e++) out[k * itemSize + e] = src[order[k] * itemSize + e];
+  for (let k = 0; k < order.length; k++) {
+    for (let e = 0; e < itemSize; e++) out[k * itemSize + e] = src[order[k] * itemSize + e];
+    if ((k & 1023) === 1023) yield;
+  }
   return out;
 }
 
@@ -115,6 +123,8 @@ export interface Culler {
   kinds: CulledKind[];
   /** Registers a built InstancedMesh (all instances written): sorts it by cell and adds its shadow-only twin to its parent. */
   add(mesh: THREE.InstancedMesh, opts?: CullOptions): CulledKind;
+  /** On a detached window only. Finish before updating or publishing the culler. */
+  addSteps(mesh: THREE.InstancedMesh, opts?: CullOptions): Generator<void,CulledKind,void>;
   /** Re-packs kinds whose visible cells changed. Call after the camera and the key light have been placed. */
   update(camera: THREE.Camera, light: THREE.DirectionalLight, perspective: boolean, frameHeight?: number, shadowUpdate?: boolean): void;
   /** Camera-visible cells (no distance limit), bumped `version` on change (fruit packs by it). */
@@ -173,7 +183,11 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
     for (let p = 0; p < 6; p++) { const pl = frustum.planes[p]; out[p * 4] = pl.normal.x; out[p * 4 + 1] = pl.normal.y; out[p * 4 + 2] = pl.normal.z; out[p * 4 + 3] = pl.constant; }
   }
 
-  function add(mesh: THREE.InstancedMesh, opts: CullOptions = {}): CulledKind {
+  function add(mesh: THREE.InstancedMesh, opts?: CullOptions) {
+    return runSteps(addSteps(mesh,opts));
+  }
+
+  function* addSteps(mesh: THREE.InstancedMesh, opts: CullOptions = {}): Generator<void,CulledKind,void> {
     const total = mesh.count, geo = mesh.geometry;
     if (!geo.boundingSphere) geo.computeBoundingSphere();
     const bs = geo.boundingSphere!, pad = opts.pad ?? 0;
@@ -190,11 +204,15 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
       zs[k] = (e[o + 2] * cx + e[o + 6] * cy + e[o + 10] * cz + e[o + 14]) * w;
       const sx = hyp3(e[o], e[o + 1], e[o + 2]), sy = hyp3(e[o + 4], e[o + 5], e[o + 6]), sz = hyp3(e[o + 8], e[o + 9], e[o + 10]);
       rad[k] = bs.radius * Math.max(sx, sy, sz) + pad;
+      if ((k & 511) === 511) yield;
     }
+    yield;
     const { order, start } = sortByCell(grid, xs, zs, total);
+    yield;
     const boxes = new Float32Array(cells * 6);
     for (let c = 0; c < cells; c++) boxes.set([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], c * 6);
     for (let c = 0; c < cells; c++) for (let q = start[c]; q < start[c + 1]; q++) {
+      if ((q & 1023) === 1023) yield;
       const k = order[q], o = c * 6;
       boxes[o] = Math.min(boxes[o], xs[k] - rad[k]); boxes[o + 1] = Math.min(boxes[o + 1], ys[k] - rad[k]); boxes[o + 2] = Math.min(boxes[o + 2], zs[k] - rad[k]);
       boxes[o + 3] = Math.max(boxes[o + 3], xs[k] + rad[k]); boxes[o + 4] = Math.max(boxes[o + 4], ys[k] + rad[k]); boxes[o + 5] = Math.max(boxes[o + 5], zs[k] + rad[k]);
@@ -204,6 +222,7 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
       allBoxes[o] = Math.min(allBoxes[o], boxes[o]); allBoxes[o + 1] = Math.min(allBoxes[o + 1], boxes[o + 1]); allBoxes[o + 2] = Math.min(allBoxes[o + 2], boxes[o + 2]);
       allBoxes[o + 3] = Math.max(allBoxes[o + 3], boxes[o + 3]); allBoxes[o + 4] = Math.max(allBoxes[o + 4], boxes[o + 4]); allBoxes[o + 5] = Math.max(allBoxes[o + 5], boxes[o + 5]);
     }
+    yield;
     // Streams: instance matrix, colour and every per-instance geometry attribute, sorted by cell.
     const streams: Stream[] = [];
     const casts = mesh.castShadow;
@@ -228,19 +247,20 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
       shadow.onAfterRender = () => { shadow!.count = held; };
       mesh.parent?.add(shadow);
     }
-    const addStream = (name: string, attr: THREE.BufferAttribute, shadowAttr: THREE.BufferAttribute | null) => {
-      const src = permute(attr.array as Float32Array, attr.itemSize, order);
+    function* addStream(name: string, attr: THREE.BufferAttribute, shadowAttr: THREE.BufferAttribute | null) {
+      yield;
+      const src = yield* permuteSteps(attr.array as Float32Array, attr.itemSize, order);
       (attr as THREE.BufferAttribute).setUsage(THREE.DynamicDrawUsage);
       streams.push({ name, itemSize: attr.itemSize, src, colour: attr, shadow: shadowAttr });
-    };
-    addStream('instanceMatrix', mesh.instanceMatrix, shadow ? shadow.instanceMatrix.setUsage(THREE.DynamicDrawUsage) : null);
-    if (mesh.instanceColor) addStream('instanceColor', mesh.instanceColor, null);
+    }
+    yield* addStream('instanceMatrix', mesh.instanceMatrix, shadow ? shadow.instanceMatrix.setUsage(THREE.DynamicDrawUsage) : null);
+    if (mesh.instanceColor) yield* addStream('instanceColor', mesh.instanceColor, null);
     for (const [name, attr] of Object.entries(geo.attributes)) {
       if (!(attr as THREE.InstancedBufferAttribute).isInstancedBufferAttribute) continue;
       // Wind in the depth pass reads aCrown; the clip twin needs nothing else.
       let sh: THREE.BufferAttribute | null = null;
       if (shadowGeo && name === 'aCrown') { sh = new THREE.InstancedBufferAttribute(new Float32Array((attr.array as Float32Array).length), attr.itemSize).setUsage(THREE.DynamicDrawUsage); shadowGeo.setAttribute(name, sh); }
-      addStream(name, attr as THREE.BufferAttribute, sh);
+      yield* addStream(name, attr as THREE.BufferAttribute, sh);
     }
     mesh.castShadow = false;
     mesh.frustumCulled = false;   // cells cull; the whole-map bounding sphere never rejected anything anyway
@@ -324,7 +344,7 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
   }
 
   return {
-    grid, kinds, add, update, cameraCells,
+    grid, kinds, add, addSteps, update, cameraCells,
     get version() { return state.version; },
     get enabled() { return state.enabled; }, set enabled(v) { state.enabled = v; },
     stats() {
