@@ -7,12 +7,10 @@ import { setAttr, setText } from './morph';
 import { saveIndicator } from './simulations';
 import { presetLabel } from './timebar';
 import { TICK_SECONDS } from '../simulation';
-import { achievedSlot, achievedText, chipText, spanText, whoTitle } from './who-decides';
+import { lockstepSlot, passProgressText, populationSummary } from './who-decides';
 
-// Menu bar: one opaque bar (brand · simulation · clock control · time · weather · population |
-// sound · panels · settings · guide). Every changing readout sits in a fixed-width slot (see style.css),
-// so values never shift the bar. The skeleton is built once; values are patched in place
-// (text-node data, guarded attributes) so the 4 Hz refresh mutates only what changed.
+// Menu bar: brand · simulation · clock control · population model status · time · weather · population |
+// sound · panels · settings · guide.
 
 type GraphicsPreset = 'auto' | 'smooth' | Quality;
 type GraphicsScene = Pick<SceneAPI, 'setQuality' | 'setFrameCap' | 'getFrameCap'> & {
@@ -86,11 +84,16 @@ export function mountGraphics(dialog: HTMLDialogElement, viewport: HTMLElement, 
 }
 
 export function modelChipState(ctx: Ctx): { tone: string; text: string } {
-  const d = ctx.deps.decider, mode = ctx.world().modelPolicy.mode;
-  if (mode === 'off') return { tone: 'off', text: 'Rules only' };
-  if (!d.ready) return d.phase === 'loading' ? { tone: 'loading', text: 'Model loading' } : { tone: 'warn', text: d.phase === 'unavailable' ? 'Model offline' : 'Model not ready' };
+  const d = ctx.deps.decider;
+  if (!d.ready) {
+    if (d.phase === 'loading') return { tone: 'loading', text: 'Model loading' };
+    return { tone: 'warn', text: d.phase === 'unavailable' ? 'Model offline' : 'Model paused' };
+  }
+  if (d.pausedReason) return { tone: 'warn', text: 'Model paused' };
+  if (d.pass && d.pass.total > 0) return { tone: 'wait', text: `Asking ${Math.min(d.pass.completed + 1, d.pass.total)} of ${d.pass.total}` };
   if (ctx.deps.clock.blockedByModel) return { tone: 'wait', text: 'Awaiting model' };
-  return { tone: d.busy ? 'busy' : 'ok', text: `${d.provider === 'jev' ? 'Jev' : 'GLiNER'} · ${mode}` };
+  const label = d.identity?.adapter ?? (d.provider === 'jev' ? 'Jev' : d.provider === 'r15' ? 'R15' : 'GLiNER');
+  return { tone: d.busy ? 'busy' : 'ok', text: `${label} · lockstep` };
 }
 
 export function createHud(root: HTMLElement, ctx: Ctx) {
@@ -111,8 +114,8 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
       <span class="tc-text"><span class="tc-speed" data-k="speed">1 min/s</span><span class="tc-achieved" data-k="achieved">—</span></span>${icon('chevron')}
     </button>
   </div>
-  <div class="bar-group bar-who" data-who hidden>
-    <button class="who-chip" data-act="who" aria-label="Who decides in the last simulated hour: open the time and model panel"><span class="who-k" data-k="whok">Who decides · last hour</span><span class="who-v" data-k="who">—</span></button>
+  <div class="bar-group bar-who" data-who>
+    <button class="who-chip" data-act="who" aria-label="Decision model status: open the Model panel (M)"><span class="who-k" data-k="whok">Population model · lockstep</span><span class="who-v" data-k="who">—</span></button>
   </div>
   <div class="bar-group bar-time" role="group" aria-label="Ecological time">
     <span class="clock-big" data-k="time" aria-live="off">08:00</span>
@@ -140,53 +143,39 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
     <button class="hud-btn icon-only" data-act="settings" aria-label="Settings" title="Settings">${icon('gear')}</button>
     <a class="hud-btn icon-only" href="${esc(ctx.deps.guideUrl)}" target="_blank" rel="noopener noreferrer" data-guide aria-label="About ChimpBench (opens in a new tab)" title="About ChimpBench (new tab)">${icon('help')}</a>
   </div>`;
+
   const k = (name: string) => root.querySelector<HTMLElement>(`[data-k="${name}"]`)!;
   const el = Object.fromEntries(['alive', 'births', 'deaths', 'day', 'time', 'date', 'season', 'sun', 'moon', 'wxicon', 'temp', 'wxword', 'rain', 'wind', 'play', 'speed', 'achieved'].map(n => [n, k(n)]));
   const weatherEl = root.querySelector<HTMLElement>('.weather')!;
   el.play.onclick = () => { ctx.deps.setPlaying(!ctx.deps.clock.playing); ctx.refresh(); };
   root.querySelector<HTMLButtonElement>('[data-act="time"]')!.onclick = () => ctx.toggleTimePanel();
-  // The mode "Model decides for every adult" (src/drive): the who-decides line beside the clock control, only in that mode.
   const whoGroup = root.querySelector<HTMLElement>('[data-who]')!, whoBtn = root.querySelector<HTMLButtonElement>('[data-act="who"]')!, whoText = k('who'), whoKey = k('whok');
-  whoBtn.onclick = () => ctx.toggleTimePanel();
-  let whoShown = false;
+  whoBtn.onclick = () => ctx.setSide('model');
   root.querySelector<HTMLButtonElement>('[data-act="experiments"]')!.onclick = () => ctx.toggleSide('experiments');
   root.querySelector<HTMLButtonElement>('[data-act="society"]')!.onclick = () => ctx.toggleSide('society');
   root.querySelector<HTMLButtonElement>('[data-act="settings"]')!.onclick = () => ctx.openSettings();
   root.querySelector<HTMLButtonElement>('[data-act="sims"]')!.onclick = () => ctx.openSimulations();
-  // Saved simulations are optional (absent in the synthetic preview): the name button and indicator hide with them.
   const persist = ctx.deps.persistence ?? null;
   if (!persist) root.querySelectorAll<HTMLElement>('[data-sim]').forEach(n => { n.hidden = true; });
   const simName = k('simname'), saveInd = k('saveind'), saveText = k('savetext');
   const soundButton = mountSoundButton(root.querySelector<HTMLElement>('[data-slot="sound"]')!, ctx);
   const podTime = root.querySelector<HTMLElement>('.bar-time')!, clockCtl = root.querySelector<HTMLElement>('.bar-clockctl')!;
   let lastIcon = '', moonDx = 99, playing: boolean | null = null;
-  // Sun / moon position, driven every animation frame (transform only; see frame()).
   let lastFrame = 0, sweep = -1, lastSun = '', lastMoon = '';
   const set = setText, attr = setAttr;
-  // The weather detail tooltip is only read on hover, so it is written then, not on every refresh.
+
   weatherEl.addEventListener('pointerenter', () => {
     const env = ctx.world().environment;
     attr(weatherEl, 'title', `Rain intensity ${Math.round(env.rain * 100)}% · cloud ${Math.round(env.cloud * 100)}% · humidity ${Math.round(env.humidity * 100)}% · wind ${Math.round(env.wind * 100)}% of scale · fruit index ${Math.round(env.fruitIndex * 100)}%`);
   });
 
   return {
-    /**
-     * Per animation frame: turn the sky dial. Sun and moon sit opposite each other on a circle whose upper half is
-     * the arc (sunrise 06:00 on the left, noon at the top, sunset 18:00 on the right); below the horizon they are
-     * clipped, so either body sets and rises continuously with no jump at dusk or dawn. The hour is interpolated
-     * with the clock's accrued sub-tick time. Faster than 1 day/s an exact dial would spin several turns a second
-     * (strobing), so it becomes a steady sweep of one day per second; the digits keep the exact time. Only two
-     * composited transforms change: no layout, no paint.
-     */
     frame(now: number) {
       const dt = lastFrame ? Math.min(0.1, (now - lastFrame) / 1000) : 0; lastFrame = now;
       const w = ctx.world(), clk = ctx.deps.clock, rate = clk.playing ? clk.effectiveRate : 0;
       const exact = (w.hour + (clk.playing ? (clk.accumulator ?? 0) / 3600 : 0)) % 24;
       const h = rate > 86400 ? (sweep = ((sweep < 0 ? exact : sweep) + dt * 24) % 24) : (sweep = exact);
       const a = Math.PI * (1 - (h - 6) / 12);
-      // Dial geometry in CSS px: the 96×44 viewBox drawn at 72×34 (scale .75): centre (36, 29), radius 30; discs 6 px.
-      // Positions go through --ax/--ay under a constant inline transform: rewriting an inline transform every frame
-      // makes Chrome's style recalc slower with each write until the next major GC.
       if (!lastSun) for (const d of [el.sun, el.moon]) d.style.transform = 'translate3d(var(--ax,0px),var(--ay,0px),0)';
       const x = (t: number) => `${(33 + Math.cos(t) * 30).toFixed(1)}px`, y = (t: number) => `${(26 - Math.sin(t) * 30).toFixed(1)}px`;
       const sx = x(a), sy = y(a), mx = x(a + Math.PI), my = y(a + Math.PI);
@@ -194,12 +183,11 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
       if (mx + my !== lastMoon) { lastMoon = mx + my; el.moon.style.setProperty('--ax', mx); el.moon.style.setProperty('--ay', my); }
     },
     update() {
-      const w = ctx.world(), env = w.environment;
-      const alive = w.chimps.reduce((n, c) => n + (c.alive ? 1 : 0), 0);
-      set(el.alive, String(alive)); set(el.births, String(w.stats?.births ?? w.births)); set(el.deaths, String(w.stats?.deaths ?? w.deaths));
+      const w = ctx.world(), env = w.environment, d = ctx.deps.decider;
+      const pop = populationSummary(d, w);
+      set(el.alive, String(pop.living)); set(el.births, String(w.stats?.births ?? w.births)); set(el.deaths, String(w.stats?.deaths ?? w.deaths));
       set(el.day, `Day ${w.day}`); set(el.time, hhmm(w.hour));
       set(el.date, calendar(env.dayOfYear)); set(el.season, `${env.season === 'wet' ? 'Wet' : 'Dry'} season`);
-      // Moon phase: a crescent shadow on the disc (0 new, .5 full); the disc itself moves in frame().
       const lit = 1 - Math.abs(env.moonPhase - 0.5) * 2, dx = Math.round((1 - lit) * 6) * (env.moonPhase < 0.5 ? -1 : 1);
       if (dx !== moonDx) { moonDx = dx; el.moon.style.setProperty('--moon-dx', `${dx}px`); }
       const h = w.hour;
@@ -210,7 +198,7 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
       set(el.wxword, env.weather === 'storm' ? 'Storm' : env.weather === 'rain' ? rainWord(env.rain) : env.weather === 'cloudy' ? 'Overcast' : env.daylight < 0.1 ? 'Clear night' : 'Clear');
       set(el.rain, `${Math.round(env.rain * 100)}%`); set(el.wind, windWord(env.wind));
       soundButton.update();
-      // Clock control: play state, the chosen preset and what the clock actually achieves.
+
       const clk = ctx.deps.clock, st = !clk.playing ? 'paused' : clk.blockedByModel ? 'blocked' : clk.limited ? 'limited' : 'ok';
       if (clk.playing !== playing) {
         playing = clk.playing; el.play.innerHTML = icon(playing ? 'pause' : 'play');
@@ -219,30 +207,27 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
       }
       const pre = ctx.deps.speedPresets.find(p => p.id === clk.speedId);
       set(el.speed, pre ? presetLabel(pre.ecoSecondsPerSecond, pre.label) : clk.speedId);
-      // Stage W1: at a speed this map's walk cannot be drawn at with real steps (deps.lapseRate) the line says "time-lapse"
-      // instead of repeating the chosen rate. A capped clock keeps its number, and so does one whose measured rate is
-      // under half the chosen one (slow frames; design assumption: a wide margin, so the line does not flicker). The
-      // time panel shows the measured rate at these speeds.
       const lapse = st === 'ok' && clk.ecoSecondsPerSecond > (ctx.deps.lapseRate?.() ?? Infinity) && clk.effectiveRate >= 0.5 * clk.ecoSecondsPerSecond;
-      // Below one tick a second (Real time, the watching speed) the measured rate swings by half between ticks although
-      // every tick lands on time: show the rate being kept.
       const kept = st === 'ok' && clk.ecoSecondsPerSecond < TICK_SECONDS ? clk.ecoSecondsPerSecond : clk.effectiveRate;
-      const drive = ctx.deps.drive?.() ?? null;
-      if (!!drive !== whoShown) { whoShown = !!drive; whoGroup.hidden = !drive; }
-      if (drive) {
-        // in the mode the clock waits for every answer: the line is the rate achieved over the last real minute with the
-        // waits (the clock's own rate, smoothed over half a second, swings between 0 in a pass and the full speed)
-        set(whoKey, `Who decides · ${spanText(drive)}`);
-        set(whoText, chipText(drive)); attr(whoBtn, 'title', whoTitle(drive)); attr(whoGroup, 'data-tone', drive.problem ? 'warn' : drive.dry ? 'dry' : 'ok');
-        const slot = achievedSlot(drive, st !== 'paused', Date.now());
-        set(el.achieved, slot.text);
-        attr(el.achieved, 'title', slot.state === 'blocked' ? 'The world waits while the model answers every adult asked in this pass (lockstep); the rules do not fill in'
-          : `Achieved ${achievedText(drive, st !== 'paused')}: simulated time gained per real second, the waits for every answer included (lockstep)`);
-        attr(clockCtl, 'data-state', slot.state);
-      } else {
-        set(el.achieved, st === 'paused' ? 'Paused' : st === 'blocked' ? 'Waiting on model' : lapse ? 'time-lapse' : `${formatRate(kept)}${st === 'limited' ? ' · capped' : ''}`);
-        attr(clockCtl, 'data-state', st);
-      }
+      const fallbackRate = lapse ? 'time-lapse' : `${formatRate(kept)}${st === 'limited' ? ' · capped' : ''}`;
+      const slot = lockstepSlot(d, clk.playing, ctx.deps.achievedRate?.() ?? null, clk.blockedByModel, fallbackRate, Date.now());
+      set(el.achieved, slot.text);
+      attr(clockCtl, 'data-state', slot.state);
+
+      // Population-wide model chip in top bar
+      const paused = !d.ready || Boolean(d.pausedReason);
+      const passLine = passProgressText(d);
+      set(whoKey, paused ? 'Decision provider paused' : `${d.providerLabel ?? d.provider ?? 'Model'} · lockstep`);
+      set(whoText, paused ? (d.phase === 'loading' ? 'Loading model…' : 'Paused · reconnect (M)') : (passLine || `${pop.controlled}/${pop.living} on model`));
+      attr(whoGroup, 'data-tone', paused ? 'warn' : d.dry ? 'dry' : 'ok');
+      attr(whoBtn, 'title', [
+        `Population-wide model control: ${pop.controlled} / ${pop.living} living chimps (lockstep)`,
+        `Provider: ${d.providerLabel ?? d.provider ?? ''} (${d.identity?.adapter ?? d.model})`,
+        d.latencyMs !== null ? `Last latency: ${Math.round(d.latencyMs)} ms` : '',
+        passLine,
+        d.pausedReason || d.lastError ? `Status: ${d.pausedReason || d.lastError}` : '',
+      ].filter(Boolean).join('\n'));
+
       if (persist) {
         const ps = persist.status(), ind = saveIndicator(ps);
         set(simName, ps.simId ? ps.simName : 'Unsaved world');

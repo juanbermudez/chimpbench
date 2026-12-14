@@ -15,7 +15,7 @@ export interface ProviderStatus {
   /** A stand-in that holds no model (a dry run's fake scorer); the interface says so on every readout. */
   dry?: boolean;
 }
-/** Providers choose only; the decision loop owns validation, freshness, fallback and application. */
+/** Providers choose only; the decision loop owns validation, freshness, fail-closed pausing and application. */
 export interface ProviderAnswer {
   choice?: unknown; index?: unknown; probabilities?: unknown; inputTokens?: unknown;
   latencyMs?: unknown; device?: unknown; model?: unknown; error?: unknown; phase?: unknown; identity?: unknown;

@@ -282,10 +282,6 @@ export function createChimpPanel(root: HTMLElement, ctx: Ctx) {
     const g = (e.target as HTMLElement).closest<HTMLElement>('g[data-select]');
     if (g && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); ctx.select(Number(g.dataset.select)); }
   });
-  root.addEventListener('change', e => {
-    const el = e.target as HTMLInputElement;
-    if (el.dataset.act === 'control') ctx.setModelControl(el.checked);
-  });
   const photo = q<HTMLCanvasElement>('.ch-photo');
   // What the renderer reports about the selected animal's drawn body (one record, reused at every refresh).
   const drawn: DrawnActView = { action: 'rest', targetId: -1, about: false, way: 0 };

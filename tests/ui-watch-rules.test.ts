@@ -32,21 +32,16 @@ test('with nobody asleep the fast-forward ends at once', () => {
   assert.deepEqual(wakeWatch(createWorld(7, { profile: 'field' }), undefined), []);
 });
 
-const at = (id: number, x: number, o: Partial<Chimp> = {}) => ({ id, alive: true, position: [x, 0, 0], troopId: 1, stage: 'adult', controller: 'rules', ...o }) as unknown as Chimp;
+const at = (id: number, x: number, o: Partial<Chimp> = {}) => ({ id, alive: true, position: [x, 0, 0], troopId: 1, stage: 'adult', controller: 'model', ...o }) as unknown as Chimp;
 
 test('an experiment keeps the selected animal when it reaches it', () => {
   const sel = at(4, 0), far = at(7, 690), alive = [sel, far];
-  // Storm: habitat-wide, model off. Before, the adult of the community nearest the stimulus (here 690 m away) took over.
-  assert.equal(experimentTarget({ scope: 'habitat', selected: sel, alive, at: [700, 0, 0], radius: 40, troopId: 1, modelOn: false, rosterSelected: false }), sel);
+  // Storm: habitat-wide — keeps the selected living animal.
+  assert.equal(experimentTarget({ scope: 'habitat', selected: sel, alive, at: [700, 0, 0], radius: 40, troopId: 1 }), sel);
   // A community experiment reaches the selected animal of that community.
-  assert.equal(experimentTarget({ scope: 'community', selected: sel, alive, at: [700, 0, 0], radius: 40, troopId: 1, modelOn: false, rosterSelected: false }), sel);
-  // A party experiment whose radius does not reach it picks, as before, the nearest adult of the community.
-  assert.equal(experimentTarget({ scope: 'party', selected: sel, alive, at: [690, 0, 0], radius: 40, troopId: 1, modelOn: false, rosterSelected: false }), far);
-  // With the model on, an animal the model does not drive gives way to the nearest one it does.
-  const driven = at(9, 600, { controller: 'model' } as Partial<Chimp>);
-  assert.equal(experimentTarget({ scope: 'habitat', selected: sel, alive: [sel, far, driven], at: [700, 0, 0], radius: 40, troopId: 1, modelOn: true, rosterSelected: false }), driven);
-  // The 'selected' roster hands the selected animal to the model: it stays.
-  assert.equal(experimentTarget({ scope: 'habitat', selected: sel, alive: [sel, far, driven], at: [700, 0, 0], radius: 40, troopId: 1, modelOn: true, rosterSelected: true }), sel);
-  // Nothing selected: as before.
-  assert.equal(experimentTarget({ scope: 'habitat', selected: undefined, alive, at: [700, 0, 0], radius: 40, troopId: 1, modelOn: false, rosterSelected: false }), far);
+  assert.equal(experimentTarget({ scope: 'community', selected: sel, alive, at: [700, 0, 0], radius: 40, troopId: 1 }), sel);
+  // A party experiment whose radius does not reach the selected animal picks the nearest living chimp in scope.
+  assert.equal(experimentTarget({ scope: 'party', selected: sel, alive, at: [690, 0, 0], radius: 40, troopId: 1 }), far);
+  // Nothing selected: picks nearest in scope.
+  assert.equal(experimentTarget({ scope: 'habitat', selected: undefined, alive, at: [700, 0, 0], radius: 40, troopId: 1 }), far);
 });

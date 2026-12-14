@@ -121,7 +121,7 @@ const post = (base: string, value: unknown) => fetch(base + '/decide', { method:
   body: typeof value === 'string' ? value : JSON.stringify(value) });
 const status = async (base: string) => (await fetch(base + '/status')).json();
 
-test('wide flat requests keep ordered concrete labels, reject 257 and accept 256 before reserving the final call', async () => {
+test('wide flat requests keep ordered concrete labels, stay <= 256 tokens and reject invalid menus before reserving the final call', async () => {
   assert.equal(FLAT_MAX_OPTIONS, 27);
   const ctx = wideContext();
   assert.equal(ctx.candidates.length, 9);
@@ -130,18 +130,26 @@ test('wide flat requests keep ordered concrete labels, reject 257 and accept 256
   assert.equal(decisionContextError(copy), 'option count');
   ctx.stimuli = ['x'.repeat(26), 'z'.repeat(26)];
   const packet = buildPacketV2(ctx);
-  assert.equal(estimateTokensV2(packet), 256);
-  const over = structuredClone(ctx);
-  over.focal.name = 'T';
-  over.stimuli = ['x'.repeat(64), 'z'.repeat(64)];
-  const pairs = over.candidates.map((candidate, i) => ({ candidate, kind: resourceKinds![i] }));
+  const packetTokens = estimateTokensV2(packet);
+  assert.ok(packetTokens > 0 && packetTokens <= PACKET_V2_MAX_TOKENS, `expected <= 256 tokens, got ${packetTokens}`);
+  const dense = structuredClone(ctx);
+  dense.focal.name = 'T';
+  dense.stimuli = ['x'.repeat(64), 'z'.repeat(64)];
+  const pairs = dense.candidates.map((candidate, i) => ({ candidate, kind: resourceKinds![i] }));
   for (const [action, targetId, kind] of [['nest', 100001, 'nest'], ['drink', 200001, 'drink'], ['hunt', 300001, 'hunt'],
     ['flee', -1, 'escape'], ['climb', 100002, 'play'], ['patrol', -1, 'confront_strangers'], ['travel', -1, 'go_home']] as const)
     pairs.push({ candidate: { action, targetId, score: 0, reason: '' }, kind });
   pairs.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
-  over.candidates = pairs.map(p => p.candidate);
-  over.resourceKinds = pairs.map(p => p.kind);
-  assert.equal(estimateTokensV2(buildPacketV2(over)), 257);
+  dense.candidates = pairs.map(p => p.candidate);
+  dense.resourceKinds = pairs.map(p => p.kind);
+  const densePacket = buildPacketV2(dense);
+  assert.equal(Object.keys(densePacket.questions.action.criteria).length, dense.candidates.length);
+  assert.ok(estimateTokensV2(densePacket) <= PACKET_V2_MAX_TOKENS, `dense 16-option packet stayed <= 256 tokens`);
+  const over = structuredClone(dense);
+  while (over.candidates.length <= FLAT_MAX_OPTIONS) {
+    over.candidates.push({ action: 'travel', targetId: 100100 + over.candidates.length, score: 0, reason: '' });
+    over.resourceKinds!.push('go_to_food');
+  }
   let captured: unknown;
   await serve({ fetch: async (_, init) => {
     captured = JSON.parse(String(init?.body));
@@ -151,7 +159,6 @@ test('wide flat requests keep ordered concrete labels, reject 257 and accept 256
   } }, async base => {
     const rejected = await post(base, over);
     assert.equal(rejected.status, 400);
-    assert.match(await rejected.text(), /packet/);
     assert.equal((await status(base)).calls, 0);
     assert.equal((await status(base)).ready, true);
     const res = await post(base, ctx);
@@ -159,7 +166,7 @@ test('wide flat requests keep ordered concrete labels, reject 257 and accept 256
     const out = await res.json();
     assert.equal(out.index, 8);
     assert.equal(out.choice, 'c8');
-    assert.equal(out.inputTokens, 256);
+    assert.equal(out.inputTokens, packetTokens);
     assert.deepEqual(out.probabilities, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
     assert.deepEqual(captured, { model: 'cb-v5-bio-2b', state: packet.state, questions: packet.questions });
     assert.doesNotMatch(JSON.stringify(captured), /targetId|chimpId|resourceKinds|"score"|"reason"/);

@@ -1,54 +1,49 @@
-import { newDecoder, type DecodeCall, type Decoder } from '../kernel/decoder';
-import { answerWaiting } from '../kernel/loop';
-import type { Kernel, KernelAnswer, KernelRequest, StepResult } from '../kernel/types';
+import { DRAW_SALT, drawUniform } from '../decide/policies';
 import { readAnswer } from '../kernel/answer';
-import { loopTap } from '../sim/decide';
+import { newDecoder, type DecodeCall, type Decoder } from '../kernel/decoder';
+import { KernelError, type Kernel, type KernelAnswer, type KernelEnv, type KernelRequest } from '../kernel/types';
+import { applyDecision, tickWorld } from '../simulation';
+import { decisionContextError } from '../sim/context-check';
+import { loopTap, secondRequest, settleAnswer } from '../sim/decide';
+import { buildRequest } from '../sim/request';
+import { hash01 } from '../sim/rng';
 import { index } from '../sim/state';
-import { tickWorld } from '../simulation';
 import type { DecisionContext, World } from '../types';
 import { DriveLedger, type Owner } from './ledger';
-import { DRIVE_DECODE, DRIVE_MIN_AGE, isDrivenAdult, setMembership } from './world';
+import { DRIVE_DECODE, DRIVE_MIN_AGE, isDrivenChimp, setMembership } from './world';
 
-// The per-tick protocol of the mode "Model decides for every adult": the one R16's day runner runs
-// (scripts/lib/r16-run.ts runDay16), on the same shared pieces, for the app and for tests:
-//
-//   before every tick   membership from age (every animal aged 8 or over on the model), the gate's tap on
-//   the tick            tickWorld; an animal on the model that reaches a decision point and is not held by the gate waits
-//   after the tick      the ledger's attribution (the rules for animals not on the model, the gate's holds)
-//   the pass            when anyone waits: src/kernel/loop.ts answerWaiting with the decoder of stage R9 (requests built
-//                       from one world, each asked in turn, applied in animal order; anything refused goes to the rules)
-//   then                the ledger closes the tick
-//
-// The clock runs no tick while a pass is under way or an answer is owed (lockstep): the app's clock asks `blocking()`.
-// tests/app-model-drives.test.ts runs this loop beside runDay16 on one world and holds the hashes and minutes equal.
+// Pure population-wide lockstep loop with ZERO silent resolveByRules() fallbacks:
+// - Every living chimp (minAge = 0 by default) has controller = 'model'.
+// - When options.length === 1 (and no multi-target Stage-2 choice exists),
+//   options[0] is applied directly via applyDecision() and recorded explicitly as
+//   'single-legal-option' — never routed through resolveByRules().
+// - On provider error, invalid answer, or engine rejection, pass() fails closed
+//   by throwing KernelError and leaving unanswered chimps parked so the clock pauses.
 
 /** One call as the pass saw it: the request's context, the kernel's odds, its own pick, time and tokens. */
 export interface CallSeen { stage: 'kind' | 'target'; context: DecisionContext; probabilities: number[]; kernelIndex: number; ms: number; tokens: number | null }
-/** One settled ask of a pass, for traces and counts. */
-export interface Settled { result: StepResult; calls: CallSeen[]; decoded: DecodeCall[] }
-export interface PassReport { settled: Settled[]; ms: number; calls: number }
 
-/** Why the rules decided an ask, in words for the readout ('' when the model's choice was applied). */
-export function fallbackReason(r: StepResult): string {
-  switch (r.refusal) {
-    case '': return '';
-    case 'fewer-than-two-options': return 'one option only';
-    case 'invalid-context': return 'request failed validation';
-    case 'kernel-error': return /no answer within/.test(r.detail) ? 'no answer in time' : /another adapter/.test(r.detail) ? 'answer from another adapter' : /stopped again/.test(r.detail) ? 'worker stopped again' : 'model error';
-    case 'invalid-answer': return 'answer did not fit the menu';
-    case 'not-applied': return 'choice no longer legal';
-  }
+export interface DriveStepResult {
+  chimpId: number;
+  kernel: Kernel['id'];
+  by: 'kernel' | 'single-legal-option';
+  index: number;
+  request: KernelRequest;
+  second?: KernelRequest;
+  calls: number;
 }
 
+/** One settled ask of a pass, for traces and counts. */
+export interface Settled { result: DriveStepResult; calls: CallSeen[]; decoded: DecodeCall[] }
+export interface PassReport { settled: Settled[]; ms: number; calls: number }
+
 export interface DriveStats {
-  passes: number; asks: number; byModel: number; calls: number; targetCalls: number; callMs: number;
-  /** Rules decisions for adults on the model, by reason (fallbackReason). */
-  fallbacks: Record<string, number>;
-  /** The pass under way: adults waiting at its start, calls made so far, the animal being asked (-1: none), how many adults
-   * have been asked so far (the one being asked included), and when it began (Date.now()). */
+  passes: number; asks: number; byModel: number; singleOptions: number; calls: number; targetCalls: number; callMs: number;
+  /** The pass under way: chimps waiting at its start, calls made so far, the animal being asked (-1: none), how many
+   * have been asked so far, and when it began (Date.now()). */
   pass: { waiting: number; calls: number; asking: number; asked: number; started: number } | null;
   last: { ms: number; asks: number; calls: number } | null;
-  /** Why the pass under way waits for the worker ('' when it does not): set by the kernel (src/drive/kernel.ts onWait). */
+  /** Why the pass under way waits for the worker ('' when it does not). */
   worker: string;
 }
 
@@ -56,38 +51,38 @@ export class DriveLoop {
   readonly ledger: DriveLedger;
   readonly decoder: Decoder;
   readonly minAge: number;
-  stats: DriveStats = { passes: 0, asks: 0, byModel: 0, calls: 0, targetCalls: 0, callMs: 0, fallbacks: {}, pass: null, last: null, worker: '' };
-  /** A tick whose ledger entry waits for its pass. */
+  stats: DriveStats = { passes: 0, asks: 0, byModel: 0, singleOptions: 0, calls: 0, targetCalls: 0, callMs: 0, pass: null, last: null, worker: '' };
   private open = false;
   private inFlight = false;
   private held: number[] = [];
   private before = new Map<number, number>();
-  /** `owners`: the ledger's owners as a saved simulation recorded them (src/persist/envelope.ts PersistedDecider.drive). */
+
   constructor(readonly world: World, owners?: Record<string, Owner>) {
     this.minAge = world.modelPolicy.drive?.minAge ?? DRIVE_MIN_AGE;
     this.ledger = new DriveLedger(world, this.minAge, owners);
     const d = world.modelPolicy.drive?.decode ?? DRIVE_DECODE;
     this.decoder = newDecoder({ mode: d.mode, salt: d.salt, hold: d.hold });
-    // a world saved between a tick and its pass (an autosave starts in the frame the tick ran) reopens with adults
-    // waiting: that tick's attribution and holds are in the saved owners, and its minutes are booked when the pass ends,
-    // as in the run that never stopped (second reading; without this the reopened ledger lost one tick)
+    setMembership(world, this.minAge);
     this.open = this.waiting() > 0;
   }
   get busy(): boolean { return this.inFlight; }
-  /** Animals on the model waiting at a decision point. */
+  /** Living chimps on the model waiting at a decision point. */
   waiting(): number { let n = 0; for (const c of this.world.chimps) if (c.alive && c.controller === 'model' && c.awaitingDecisionSince !== null) n++; return n; }
-  /** Lockstep: no tick while a pass runs or an answer is owed. */
+  /** Lockstep: no tick while a pass runs or any living chimp waits. */
   blocking(): boolean { return this.inFlight || this.waiting() > 0; }
 
-  /** One tick of the mode (the clock calls it in place of tickWorld). */
+  /** One tick in pure population-wide lockstep. */
   tick(w: World = this.world): void {
     if (w !== this.world) throw new Error('this drive loop belongs to another world');
-    if (this.open) this.closeTick();   // a tick whose waiting animals were all settled outside a pass (never by the app)
+    if (this.open && this.waiting() === 0) this.closeTick();
+    w.modelPolicy.mode = 'lockstep';
     setMembership(w, this.minAge);
     this.before.clear(); this.held.length = 0;
     for (const c of w.chimps) if (c.alive) this.before.set(c.id, c.decisionVersion);
     loopTap.gate = (c, verdict) => { if (verdict === 'kept' || verdict === 'arrived') this.held.push(c.id); };
     try { tickWorld(w); } finally { loopTap.gate = null; }
+    // Ensure newborn chimps immediately inherit model control before their first decision point.
+    setMembership(w, this.minAge);
     this.ledger.afterTick(w, this.before, index(w).byId);
     this.ledger.held(this.held);
     this.open = true;
@@ -96,52 +91,148 @@ export class DriveLoop {
   private closeTick(): void { this.ledger.close(this.world); this.open = false; }
 
   /**
-   * Answers every waiting animal on the model through `kernel` (one pass), settles the decoder, books the ledger and
-   * closes the tick. A kernel error, a refused answer or a choice no longer legal goes to the rules for that ask and is
-   * counted. `signal` aborts the calls still to come (they then go to the rules, as any error does).
+   * Answers every waiting living chimp through `kernel` (one lockstep pass).
+   * Forced single-legal-option cases are applied directly via applyDecision()
+   * and recorded as 'single-legal-option'. Any provider failure or invalid
+   * answer fails closed (throws KernelError; zero resolveByRules() fallbacks).
    */
   async pass(kernel: Kernel, signal?: AbortSignal): Promise<PassReport> {
     if (this.inFlight) throw new Error('a pass is already under way');
     const w = this.world, t0 = Date.now(), seen = new Map<number, CallSeen[]>();
     this.inFlight = true;
     this.stats.pass = { waiting: this.waiting(), calls: 0, asking: -1, asked: 0, started: t0 };
-    const watched: Kernel = { id: kernel.id, label: kernel.label, decide: async (request: KernelRequest, env) => {
-      const id = request.context.chimpId, stage = request.context.resourceChoice === 'target' ? 'target' : 'kind', c0 = Date.now();
+
+    const askOne = async (request: KernelRequest, env: KernelEnv): Promise<KernelAnswer> => {
+      const id = request.context.chimpId;
+      const stage = request.context.resourceChoice === 'target' ? 'target' : 'kind';
+      const c0 = Date.now();
       if (this.stats.pass!.asking !== id) this.stats.pass!.asked++;
       this.stats.pass!.asking = id;
       const answer: KernelAnswer = await kernel.decide(request, env);
-      // a wait for a stopped worker (src/drive/kernel.ts) is not the call's time
-      const waited = (answer as { waitedMs?: unknown }).waitedMs, read = readAnswer(answer, request.options.length), ms = Date.now() - c0 - (typeof waited === 'number' ? waited : 0);
-      this.stats.pass!.calls++; this.stats.calls++; this.stats.callMs += ms; if (stage === 'target') this.stats.targetCalls++;
+      const waited = (answer as { waitedMs?: unknown }).waitedMs;
+      const read = readAnswer(answer, request.options.length);
+      const ms = Date.now() - c0 - (typeof waited === 'number' ? waited : 0);
+      this.stats.pass!.calls++; this.stats.calls++; this.stats.callMs += ms;
+      if (stage === 'target') this.stats.targetCalls++;
       if (read) {
         const list = seen.get(id) ?? []; seen.set(id, list);
-        list.push({ stage, context: request.context, probabilities: read.probabilities, kernelIndex: read.index,
-          ms: typeof answer.latencyMs === 'number' ? answer.latencyMs : ms, tokens: typeof answer.inputTokens === 'number' ? answer.inputTokens : null });
+        list.push({
+          stage, context: request.context, probabilities: read.probabilities, kernelIndex: read.index,
+          ms: typeof answer.latencyMs === 'number' ? answer.latencyMs : ms,
+          tokens: typeof answer.inputTokens === 'number' ? answer.inputTokens : null,
+        });
       }
       return answer;
-    } };
-    try {
-      const results = await answerWaiting(w, c => isDrivenAdult(c, this.minAge) ? watched : null, { decode: this.decoder.step(w), signal });
-      const settled: Settled[] = results.map(r => ({ result: r, calls: seen.get(r.chimpId) ?? [], decoded: this.decoder.settleCalls(w, r) }));
-      this.ledger.settled(results);
-      this.stats.passes++;
-      for (const r of results) {
-        this.stats.asks++;
-        if (r.by === 'kernel') this.stats.byModel++;
-        else { const why = fallbackReason(r); this.stats.fallbacks[why] = (this.stats.fallbacks[why] ?? 0) + 1; }
-      }
-      const report = { settled, ms: Date.now() - t0, calls: this.stats.pass.calls };
-      this.stats.last = { ms: report.ms, asks: results.length, calls: report.calls };
-      if (this.open) this.closeTick();
-      return report;
-    } finally { this.inFlight = false; this.stats.pass = null; this.stats.worker = ''; }
-  }
+    };
 
-  /** Total rules decisions for adults on the model (every reason). */
-  fallbackCount(): number { return Object.values(this.stats.fallbacks).reduce((a, b) => a + b, 0); }
+    const decodeStep = this.decoder.step(w);
+    const applyDecode = (c: World['chimps'][number], req: KernelRequest, ans: KernelAnswer): KernelAnswer => {
+      const read = readAnswer(ans, req.options.length);
+      if (!read) return ans;
+      const idx = decodeStep(c, req, read);
+      return Number.isInteger(idx) && idx >= 0 && idx < req.options.length && idx !== read.index
+        ? { ...ans, index: idx, choice: `c${idx}` }
+        : ans;
+    };
+
+    try {
+      const settled: Settled[] = [];
+      // Process waiting living chimps sequentially in deterministic chimp order.
+      // Building each chimp's request right before asking ensures earlier chimps'
+      // applied actions (which may interrupt or bump decisionVersion of a partner
+      // in the same pass) are reflected immediately with zero stale refusals and
+      // zero resolveByRules() fallbacks.
+      for (let round = 0; round < 6; round++) {
+        const waitingList = w.chimps.filter(c => isDrivenChimp(c, this.minAge) && c.controller === 'model' && c.awaitingDecisionSince !== null);
+        if (waitingList.length === 0) break;
+
+        for (const c of waitingList) {
+          if (!c.alive || c.controller !== 'model' || c.awaitingDecisionSince === null) continue;
+          const req = buildRequest(w, c);
+          if (req.options.length === 0) {
+            throw new KernelError(`No legal options available for ${c.name}`);
+          }
+          if (req.options.length === 1) {
+            const forcedSecond = secondRequest(w, req, { index: 0, choice: 'c0', probabilities: [1] });
+            if (!forcedSecond) {
+              const ok = applyDecision(w, c.id, req.options[0], 'decide', req.context.version);
+              if (!ok) throw new KernelError(`Engine rejected sole legal option for ${c.name}`);
+              const result: DriveStepResult = { chimpId: c.id, kernel: kernel.id, by: 'single-legal-option', index: 0, request: req, calls: 0 };
+              settled.push({ result, calls: [], decoded: [] });
+              this.stats.asks++; this.stats.singleOptions++;
+              this.ledger.settledOne(c.id, 'model');
+              continue;
+            }
+            let n = 0;
+            const env: KernelEnv = {
+              random: () => n++ === 0 ? drawUniform(w.seed, c.id, c.decisionVersion) : hash01(w.seed, c.id, c.decisionVersion, DRAW_SALT + n - 1),
+              signal,
+            };
+            const a2 = applyDecode(c, forcedSecond, await askOne(forcedSecond, env));
+            const s = settleAnswer(w, c, forcedSecond, a2);
+            if (s.refusal !== '') throw new KernelError(`Model answer refused for ${c.name} (${s.refusal})`);
+            const result: DriveStepResult = { chimpId: c.id, kernel: kernel.id, by: 'kernel', index: s.index, request: req, second: forcedSecond, calls: 1 };
+            const decoded = this.decoder.settleCalls(w, { ...result, by: 'kernel', refusal: '', detail: '' });
+            settled.push({ result, calls: seen.get(c.id) ?? [], decoded });
+            seen.delete(c.id);
+            this.stats.asks++; this.stats.byModel++;
+            this.ledger.settledOne(c.id, 'model');
+            continue;
+          }
+
+          const ctxErr = decisionContextError(req.context);
+          if (ctxErr) throw new KernelError(`Invalid decision context for ${c.name}: ${ctxErr}`);
+          let n = 0;
+          const env: KernelEnv = {
+            random: () => n++ === 0 ? drawUniform(w.seed, c.id, c.decisionVersion) : hash01(w.seed, c.id, c.decisionVersion, DRAW_SALT + n - 1),
+            signal,
+          };
+          let finalReq = req;
+          let second: KernelRequest | undefined;
+          let answer = applyDecode(c, req, await askOne(req, env));
+          let calls = 1;
+          const next = secondRequest(w, req, answer);
+          if (next) {
+            second = next;
+            finalReq = next;
+            answer = applyDecode(c, next, await askOne(next, env));
+            calls = 2;
+          }
+
+          const s = settleAnswer(w, c, finalReq, answer);
+          if (s.refusal !== '') {
+            throw new KernelError(`Model answer refused for ${c.name} (${s.refusal})`);
+          }
+          const result: DriveStepResult = {
+            chimpId: c.id, kernel: kernel.id, by: 'kernel', index: s.index,
+            request: req, ...(second ? { second } : {}), calls,
+          };
+          const decoded = this.decoder.settleCalls(w, { ...result, by: 'kernel', refusal: '', detail: '' });
+          settled.push({ result, calls: seen.get(c.id) ?? [], decoded });
+          seen.delete(c.id);
+          this.stats.asks++; this.stats.byModel++;
+          this.ledger.settledOne(c.id, 'model');
+        }
+      }
+
+      if (this.waiting() > 0) {
+        throw new KernelError(`Lockstep pass left ${this.waiting()} waiting chimp(s) unsettled`);
+      }
+
+      this.stats.passes++;
+      const report: PassReport = { settled, ms: Date.now() - t0, calls: this.stats.pass.calls };
+      this.stats.last = { ms: report.ms, asks: settled.length, calls: report.calls };
+      if (this.open && this.waiting() === 0) this.closeTick();
+      return report;
+    } finally {
+      this.inFlight = false;
+      this.stats.pass = null;
+      this.stats.worker = '';
+    }
+  }
 }
 
-/** Headless: n ticks of the mode, each followed by its pass when anyone waits (tests and scripts). */
+/** Headless helper: n ticks in pure population-wide lockstep, each followed by its pass when anyone waits. */
 export async function runDriveTicks(loop: DriveLoop, kernel: Kernel, n: number): Promise<PassReport[]> {
   const out: PassReport[] = [];
   for (let k = 0; k < n; k++) { loop.tick(); if (loop.waiting() > 0) out.push(await loop.pass(kernel)); }

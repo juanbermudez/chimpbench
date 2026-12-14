@@ -3,7 +3,7 @@ import test from 'node:test';
 import { applyDecision, createWorld, tickWorld } from '../src/simulation';
 import type { Candidate, Chimp, World } from '../src/types';
 import type { DecisionTraceView } from '../src/ui/contracts';
-import { BASE_MODEL, BASE_MODEL_ONNX, RULES_ENGINE, belowTopNote, cardFromChimp, cardFromTrace, modelEngine, rowValue, targetName, traceIsCurrent } from '../src/ui/mind-card';
+import { BASE_MODEL, BASE_MODEL_ONNX, RULES_ENGINE, SINGLE_OPTION_ENGINE, belowTopNote, cardFromChimp, cardFromTrace, modelEngine, rowValue, targetName, traceIsCurrent } from '../src/ui/mind-card';
 import { DEFAULT_PROVIDER_CONFIG } from '../src/providers/config';
 import { ACTIVITY_KIND, DECISION_LOG_MAX, createDecisionLog, timeline, watchDecisions } from '../src/ui/decision-log';
 
@@ -109,13 +109,13 @@ test('a model trace ranks by the model’s probability, marks both picks and pri
   assert.equal(cardFromTrace(w, { ...tr, choiceIndex: 2 }).beaten, true);
 });
 
-test('a trace the rules stood in for is ranked by score and headed Rules', () => {
+test('a forced single-legal-option trace is headed Single legal option (never rules fallback)', () => {
   const w = morning(48, 300), c = w.chimps.find(x => x.alive)!;
-  const card = cardFromTrace(w, fakeTrace(w, c, { source: 'rules-fallback', probabilities: [], choiceIndex: 0, rulesIndex: 0, discardedReason: 'model unavailable' }));
-  assert.equal(card.by, 'score'); assert.equal(card.engine.id, 'rules-stand-in'); assert.equal(card.engine.label, 'Rules');
-  assert.match(card.engine.note, /model unavailable/);
-  assert.deepEqual(card.options.map(r => r.action), ['forage', 'patrol', 'groom', 'rest']);
-  assert.ok(card.options.every(r => r.probability === null));
+  const sole: Candidate[] = [{ action: 'rest', targetId: -1, score: 0.3, reason: 'Sit and rest nearby' }];
+  const card = cardFromTrace(w, fakeTrace(w, c, { source: 'single-legal-option', options: sole, probabilities: [1], choiceIndex: 0, rulesIndex: 0, note: 'only one legal option' }));
+  assert.equal(card.by, 'score'); assert.deepEqual(card.engine, SINGLE_OPTION_ENGINE);
+  assert.equal(card.pick?.action, 'rest');
+  assert.equal(card.options.length, 1);
 });
 
 test('targets are named: a chimp, a tree by its species, water', () => {

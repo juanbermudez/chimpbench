@@ -60,6 +60,44 @@ export const DEFAULT_HOMEOSTATIC_WEIGHTS: RewardWeights = {
 
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
+/** Live per-tick dominance tension (unacknowledged superior + adult male competitive arousal). */
+export function computeDominanceTerm(
+  world: World,
+  c: Chimp,
+  w: RewardWeights = DEFAULT_HOMEOSTATIC_WEIGHTS,
+  isDay?: boolean,
+  sleeping?: boolean,
+): number {
+  const P = paramsOf(world);
+  const x = ix(c);
+  const day = isDay ?? (daylightAt(world, world.time) >= 0.1);
+  const slp = sleeping ?? (c.action === 'nest' && (x.phase >= 2 || x.v !== 0));
+
+  let subTension = 0;
+  if (day && !slp && x.seen.length > 0) {
+    const idx = index(world);
+    const byId = idx.byId;
+    const troop = idx.troopById.get(c.troopId);
+    for (let i = 0; i < x.seen.length; i++) {
+      const o = byId.get(x.seen[i]);
+      if (!o || !o.alive || o.troopId !== c.troopId || o.sex !== 'male' || o.age < 12) continue;
+      if (!dominates(o, c)) continue;
+      const d = Math.hypot(o.position[0] - c.position[0], o.position[2] - c.position[2]);
+      if (d > 25) continue;
+      const greetedRecently = x.greet[o.id] !== undefined && (world.time - x.greet[o.id]) < P.pantGruntRepeatH;
+      if (greetedRecently) continue;
+      const urgent = troop?.alphaId === o.id || o.action === 'display' || o.action === 'charge';
+      subTension = Math.max(subTension, urgent ? 1.0 : 0.5);
+    }
+  }
+
+  const isRankedMale = c.sex === 'male' && c.age >= 10;
+  const rawArousal = isRankedMale && day && !slp ? clamp(x.arousal ?? 0, 0, 1) : 0;
+  const recentDisplayOrWin = (world.time - x.lastAgg) < 2.0 || (c.lastConflict?.won === true && (world.time - c.lastConflict.time) < 2.0);
+  const arousalTension = rawArousal > 0.15 ? rawArousal * (recentDisplayOrWin ? 0.2 : 1.0) : 0;
+  return w.subTension * subTension + w.arousal * arousalTension;
+}
+
 /** Compute a chimp's instantaneous physiological drive distance D(c) >= 0 from conserved body state. */
 export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = DEFAULT_HOMEOSTATIC_WEIGHTS): HomeostaticSnapshot {
   const P = paramsOf(world);
@@ -107,31 +145,7 @@ export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = D
   const sleeping = c.action === 'nest' && (x.phase >= 2 || x.v !== 0);
   const vigilanceDebt = isDay && !sleeping ? Math.exp(-Math.max(0, x.visibleOwn) / 2.5) : 0;
 
-  // v5 Biological Signal 2a: Unacknowledged-dominant subordination tension (relieved immediately by pant-grunt).
-  let subTension = 0;
-  if (isDay && !sleeping && x.seen.length > 0) {
-    const byId = index(world).byId;
-    const troop = index(world).troopById.get(c.troopId);
-    for (let i = 0; i < x.seen.length; i++) {
-      const o = byId.get(x.seen[i]);
-      if (!o || !o.alive || o.troopId !== c.troopId || o.sex !== 'male' || o.age < 12) continue;
-      if (!dominates(o, c)) continue;
-      const d = Math.hypot(o.position[0] - c.position[0], o.position[2] - c.position[2]);
-      if (d > 25) continue;
-      const greetedRecently = x.greet[o.id] !== undefined && (world.time - x.greet[o.id]) < P.pantGruntRepeatH;
-      if (greetedRecently) continue;
-      const urgent = troop?.alphaId === o.id || o.action === 'display' || o.action === 'charge';
-      subTension = Math.max(subTension, urgent ? 1.0 : 0.5);
-    }
-  }
-
-  // v5 Biological Signal 2b: Adult male competitive arousal tension (relieved by asserting status via display / winning contest;
-  // losing to a superior still hurts far more via injury + stress, teaching strong males to assert and weak males to greet).
-  const isRankedMale = c.sex === 'male' && c.age >= 10;
-  const rawArousal = isRankedMale && isDay && !sleeping ? clamp(x.arousal ?? 0, 0, 1) : 0;
-  const recentDisplayOrWin = (world.time - x.lastAgg) < 2.0 || (c.lastConflict?.won === true && (world.time - c.lastConflict.time) < 2.0);
-  const arousalTension = rawArousal > 0.15 ? rawArousal * (recentDisplayOrWin ? 0.2 : 1.0) : 0;
-  const dominanceTerm = w.subTension * subTension + w.arousal * arousalTension;
+  const dominanceTerm = computeDominanceTerm(world, c, w, isDay, sleeping);
 
   const drive =
     w.energy * energyDeficit

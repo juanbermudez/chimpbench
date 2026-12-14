@@ -150,8 +150,8 @@ test('untreated world remains byte-identical at tick 120', () => {
 });
 
 for (const [flat, count, transcript, world] of [
-  [false, 65, 'b39514895f5a31f01e6859c3da76c9009528382c8df5bbdddd4e645d7d9cba8f', 'a74f364c648760ff7eaa48bcaddd5fa9951dae175ec1b8c4c11a96ea9cf5be09'],
-  [true, 37, '819489d19682d8d3b0ddde0e1ab5833be507372c4f179e976da90dfd13d917d4', 'd331c1ea2549e634c02ee127795b3873372db573d44a846fe53bc37e21170ad1'],
+  [false, 99, 'bca2a5af393aca48dc4a1463a459dda29de7f7989cb8282bb525d02e14ae43b3', 'fa43b5ad628143259b1ec78d8f9d26e9e96f17cc78c854ff664d60188e978595'],
+  [true, 92, 'ccff107de350136fce231f1a3965dd31229e176242d4c7322473c6d41f867977', '9b2f475b69ffe660300b1ffe6f2c97860961713506b04fdec3e8a5a996387cf4'],
 ] as const) {
   test(`explicitly disabled ablations preserve every byte (flat=${flat})`, async t => {
     const original = rollout(flat);
@@ -334,7 +334,7 @@ test('periodic waits occur after physics, drain split targets, and never step th
 });
 
 test('periodic expiry, invalidation, interrupts, mixed controllers and a stale answer', () => {
-  const env = new VectorizedChimpEnv({ ...short, periodicPollingTicks: 3 });
+  const env = new VectorizedChimpEnv({ ...short, minAge: 8, periodicPollingTicks: 3 });
   const w = env['worlds'][0].world, [a, b, c, d] = w.chimps.filter(c => c.controller === 'model');
   ix(a).finished = true;
   ix(b).actEnd = w.time + TICK_HOURS;

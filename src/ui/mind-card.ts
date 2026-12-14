@@ -20,9 +20,10 @@ export const BASE_MODEL_ONNX = DEFAULT_PROVIDER_CONFIG.browser.model;
  * "untuned model on a rules menu" (the rules list the options and write each option's sentence; the model only
  * picks). "Model-driven" without a qualifier is not used.
  */
-export interface Engine { id: 'rules' | 'rules-stand-in' | 'untuned' | 'general' | 'other-model' | 'none'; label: string; note: string }
+export interface Engine { id: 'rules' | 'single-option' | 'untuned' | 'general' | 'other-model' | 'none'; label: string; note: string }
 
 export const RULES_ENGINE: Engine = { id: 'rules', label: 'Rules', note: 'The simulation’s own rules chose, from their own score for each option.' };
+export const SINGLE_OPTION_ENGINE: Engine = { id: 'single-option', label: 'Single legal option', note: 'Only one legal option was available at this decision point; applied directly without a model call or rules fallback.' };
 
 /** The name for a model that answered through the decision loop. The interface cannot tell an adapter from the base
  * model by itself, so anything that is not the published base or Jev is named by its own identifier. */
@@ -147,13 +148,15 @@ export function cardFromChimp(world: World, c: Chimp, decided: Engine = modelEng
 
 /** The same card from a decision-loop trace: the options offered, the model's probabilities when it answered, the pick. */
 export function cardFromTrace(world: World, tr: DecisionTraceView): DecisionCard {
-  const model = tr.source === 'model', probs = model && tr.probabilities.length === tr.options.length ? tr.probabilities : null;
+  const model = tr.source === 'model';
+  const single = tr.source === 'single-legal-option';
+  const probs = model && tr.probabilities.length === tr.options.length ? tr.probabilities : null;
   const by = probs ? 'probability' : 'score';
   const options = rank(rows(world, tr.options, tr.choiceIndex, tr.rulesIndex, probs, tr), by);
   const pick = options.find(r => r.chosen) ?? null, over = options.filter(r => !r.chosen).slice(0, 2);
   return {
     kind: 'trace',
-    engine: model ? modelEngine(tr.model, tr.provider) : { id: 'rules-stand-in', label: 'Rules', note: `The rules stood in: the model did not answer${tr.discardedReason ? ` (${tr.discardedReason})` : ''}.` },
+    engine: single ? SINGLE_OPTION_ENGINE : modelEngine(tr.model, tr.provider),
     time: tr.time, pick, over, beaten: beats(pick, over, by), by, options,
     action: pick?.action ?? 'rest', reason: pick?.reason ?? '', offMenu: false, waiting: false,
   };

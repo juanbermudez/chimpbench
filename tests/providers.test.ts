@@ -5,7 +5,7 @@ import { endorAvailable, DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerS
 import { httpProvider } from '../src/providers/http';
 import { PROVIDERS, type ProviderId, ProviderError, type DecisionProvider } from '../src/providers/types';
 import { encodeGliner, softmax } from '../src/providers/encoding';
-import { createDecisionController, setDecisionProvider, refreshDecideStatus, pumpDecisions, setPolicy, setRoster, startLocalModel, buildRequest } from '../src/decision';
+import { createDecisionController, enforcePopulationModel, setDecisionProvider, refreshDecideStatus, pumpDecisions, startLocalModel, buildRequest } from '../src/decision';
 import { createWorld, tickWorld } from '../src/simulation';
 import { jevHandler } from '../server/jev';
 import { endorHandler } from '../server/endor';
@@ -65,8 +65,9 @@ test('switching providers discards old readiness and pending model answers', asy
   let completeDecision!: (a: { index: number; probabilities: number[] }) => void;
   let aborted = false;
   next.decide = (_ctx, signal) => new Promise(resolve => { signal.addEventListener('abort', () => { aborted = true; }); completeDecision = resolve; });
-  setPolicy(controller, w, 'lockstep');
-  for (let n = 0; n < 120 && c.awaitingDecisionSince === null; n++) { pumpDecisions(controller, w, c.id); tickWorld(w); }
+  enforcePopulationModel(controller, w);
+  for (let n = 0; n < 120 && c.awaitingDecisionSince === null; n++) { tickWorld(w); }
+  for (const o of w.chimps) if (o.id !== c.id) o.awaitingDecisionSince = null;
   pumpDecisions(controller, w, c.id);
   assert.equal(controller.busy, true);
   const options = buildRequest(w, c).options;
@@ -143,8 +144,8 @@ function parked(provider = fakeProvider('endor')) {
   const d = createDecisionController(provider), w = createWorld(48, { profile: 'compressed' });
   for (let i = 0; i < 299; i++) tickWorld(w);
   const c = w.chimps.find(c => c.age >= 12)!;
-  setPolicy(d, w, 'lockstep');
-  setRoster(d, w, 'selected', c.id);
+  enforcePopulationModel(d, w);
+  for (const ch of w.chimps) ch.awaitingDecisionSince = null;
   c.awaitingDecisionSince = w.time;
   d.ready = true;
   const req = buildLegalRequest(w, c, { flat: true, phaseMenu: false });
@@ -157,7 +158,7 @@ function parked(provider = fakeProvider('endor')) {
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 
-test('compressed Endor application sends the exact flat menu once and contains invalid contexts locally', async () => {
+test('compressed Endor application sends the exact flat menu once and fails closed on invalid contexts', async () => {
   const { w, c, d, req, answer, provider } = parked();
   let sent: unknown;
   provider.decide = async ctx => { sent = ctx; return answer; };
@@ -166,25 +167,26 @@ test('compressed Endor application sends the exact flat menu once and contains i
   assert.deepEqual(sent, req.context);
   assert.equal(d.traces[0].rulesIndex, -1);
   assert.equal(d.traces[0].resourceCalls, undefined);
-  assert.deepEqual([d.calls, d.applied, d.agreement.total, d.backoffUntil], [1, 1, 0, 0]);
+  assert.deepEqual([d.calls, d.applied, d.backoffUntil], [1, 1, 0]);
   const pick = req.options[answer.index];
   assert.deepEqual([c.action, c.targetId], [pick.action, pick.targetId]);
 
   const other = parked();
-  const peer = other.w.chimps.find(ch => ch.id !== other.c.id)!;
-  setRoster(other.d, other.w, 'all', other.c.id);
+  const peer = other.w.chimps.find(ch => ch.id !== other.c.id && ch.alive)!;
   other.c.name = '';
   peer.awaitingDecisionSince = other.w.time;
   let network = 0;
   other.provider.decide = async () => { network++; return {}; };
   pumpDecisions(other.d, other.w, other.c.id);
-  assert.equal(other.c.awaitingDecisionSince, null);
+  // Fail-closed: invalid context pauses the controller instead of falling back to rules.
+  assert.equal(other.c.awaitingDecisionSince, other.w.time);
   assert.equal(peer.awaitingDecisionSince, other.w.time);
   assert.match(other.d.traces[0].discardedReason, /invalid flat context/);
-  assert.deepEqual([network, other.d.calls, other.d.backoffUntil, other.d.fallbacks], [0, 0, 0, 1]);
+  assert.match(other.d.pausedReason, /invalid flat context/);
+  assert.deepEqual([network, other.d.calls, other.d.backoffUntil, other.d.discarded], [0, 0, 0, 1]);
 });
 
-test('real local HTTP adapter, retry, one flat choice and exhausted proxy return to rules', async () => {
+test('real local HTTP adapter applies valid flat choice and fails closed when proxy budget exhausts', async () => {
   let attempts = 0;
   const handler = endorHandler({ enabled: true, apiKey: 'fake', model: 'test-model', maxCalls: 1, fetch: async (_, init) => {
     attempts++;
@@ -211,16 +213,22 @@ test('real local HTTP adapter, retry, one flat choice and exhausted proxy return
       c.awaitingDecisionSince = w.time;
       pumpDecisions(d, w, c.id);
       for (let j = 0; j < 100 && d.busy; j++) await new Promise(resolve => setTimeout(resolve, 5));
-      assert.equal(c.awaitingDecisionSince, null);
-      if (!i) assert.deepEqual([c.action, c.targetId], [req.options[answer.index].action, req.options[answer.index].targetId]);
+      if (!i) {
+        assert.equal(c.awaitingDecisionSince, null);
+        assert.deepEqual([c.action, c.targetId], [req.options[answer.index].action, req.options[answer.index].targetId]);
+      } else {
+        // Exhausted proxy pauses fail-closed with zero silent rules takeover.
+        assert.equal(c.awaitingDecisionSince, w.time);
+        assert.ok(d.pausedReason.length > 0);
+      }
     }
     assert.deepEqual(paths, ['POST /api/providers/endor/start', 'GET /api/providers/endor/status',
       'POST /api/providers/endor/decide', 'POST /api/providers/endor/decide']);
-    assert.deepEqual([attempts, d.calls, d.applied, d.fallbacks, d.ready], [1, 2, 1, 1, false]);
+    assert.deepEqual([attempts, d.calls, d.applied, d.ready], [1, 2, 1, false]);
   } finally { server.closeAllConnections(); server.close(); }
 });
 
-test('Endor refusal, invalid probabilities, inconsistent answer and timeout settle once', async () => {
+test('Endor refusal, invalid probabilities, inconsistent answer and timeout fail closed without rules fallback', async () => {
   for (const problem of [400, 429, 503, 'sum', 'conflict', 'timeout', 'disabled']) {
     const { w, c, d, provider, answer } = parked();
     let signal: AbortSignal | undefined;
@@ -230,7 +238,10 @@ test('Endor refusal, invalid probabilities, inconsistent answer and timeout sett
       if (problem === 'timeout') return new Promise(() => {});
       return problem === 'sum' ? { ...answer, probabilities: answer.probabilities.map(() => 1) } : { ...answer, choice: 'c0' };
     };
-    if (problem === 'disabled') d.ready = false;
+    if (problem === 'disabled') {
+      d.ready = false;
+      provider.status = async () => ({ ready: false, phase: 'stopped', error: 'Endor proxy disabled' });
+    }
     const now = Date.now();
     pumpDecisions(d, w, c.id, now);
     if (problem === 'timeout') {
@@ -238,32 +249,34 @@ test('Endor refusal, invalid probabilities, inconsistent answer and timeout sett
       assert.equal(signal?.aborted, true);
     }
     await flush();
-    pumpDecisions(d, w, c.id);
-    assert.deepEqual([c.awaitingDecisionSince, d.fallbacks, d.busy, d.applied], [null, 1, false, 0]);
+    pumpDecisions(d, w, c.id, now + 1);
+    assert.deepEqual([c.awaitingDecisionSince, d.busy, d.applied], [w.time, false, 0]);
     assert.equal(d.calls, problem === 'disabled' ? 0 : 1);
-    if (problem === 429) assert.ok(d.backoffUntil >= now + 10000);
+    if (problem === 429) {
+      assert.ok(d.backoffUntil >= now + 10000);
+    } else {
+      assert.ok(d.pausedReason.length > 0);
+    }
   }
 });
 
-test('Endor never retries an old version or applies across a roster, provider or world change', async () => {
-  for (const change of ['interrupt', 'roster', 'world', 'provider']) {
+test('Endor never retries an old version or applies across an interrupt, world or provider change', async () => {
+  for (const change of ['interrupt', 'world', 'provider']) {
     const { w, c, d, provider, answer } = parked();
     const gate = Promise.withResolvers<typeof answer>();
     provider.decide = () => gate.promise;
     pumpDecisions(d, w, c.id);
     if (change === 'interrupt') interrupt(w, c, 'test', true);
-    if (change === 'roster') setRoster(d, w, 'selected', -1);
     if (change === 'world') pumpDecisions(d, createWorld(7), c.id);
     if (change === 'provider') setDecisionProvider(d, fakeProvider());
     gate.resolve(answer);
     await flush();
     assert.deepEqual([d.applied, d.revalidated, d.busy], [0, 0, false]);
     if (change === 'interrupt') assert.equal(c.awaitingDecisionSince, w.time);
-    if (change === 'roster') assert.equal(c.awaitingDecisionSince, null);
   }
 });
 
-test('Endor applies the only concrete option without a provider submission', () => {
+test('Endor applies the only concrete option directly without a provider submission or rules fallback', () => {
   const w = createWorld(48, { profile: 'field', params: { ...workingBase, resourceTargets: 0 } });
   const [c, carer] = w.chimps;
   c.age = 0.4; c.motherId = -1; c.stage = 'infant'; c.memory = [];
@@ -273,10 +286,11 @@ test('Endor applies the only concrete option without a provider submission', () 
   carer.action = 'rest';
   const d = createDecisionController(fakeProvider('endor'));
   d.ready = true;
-  setPolicy(d, w, 'lockstep');
-  setRoster(d, w, 'selected', c.id);
+  enforcePopulationModel(d, w);
+  for (const ch of w.chimps) ch.awaitingDecisionSince = null;
   c.awaitingDecisionSince = w.time;
   pumpDecisions(d, w, c.id);
   assert.deepEqual([c.action, c.targetId, c.awaitingDecisionSince], ['follow', carer.id, null]);
-  assert.deepEqual([d.busy, d.calls, d.applied, d.agreement.total, d.fallbacks], [false, 0, 0, 0, 0]);
+  assert.deepEqual([d.busy, d.calls, d.applied, d.singleOptions], [false, 0, 1, 1]);
+  assert.equal(d.traces[0].source, 'single-legal-option');
 });

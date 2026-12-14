@@ -142,23 +142,33 @@ test('a blocked clock runs no ticks, stops mid-frame, and drops the time it wait
   assert.equal(api.advance(clock, world, 1 / 60, () => false, () => 0), 0);
 });
 
-test('lockstep: the clock halts on the exact tick a model chimp starts waiting', { skip }, async () => {
+test('lockstep: the clock halts on the exact tick a model chimp starts waiting and fails closed when unready', { skip }, async () => {
   const api = clockApi!;
   const decision = await import('../src/decision');
   const world = sim!.createWorld(11);
   const controller = decision.createDecisionController();
-  decision.setPolicy(controller, world, 'lockstep'); controller.ready = true;
-  const focal = world.chimps.find(c => c.alive && c.stage === 'adult')!;
-  decision.setRoster(controller, world, 'selected', focal.id);
+  decision.enforcePopulationModel(controller, world);
   const clock = api.createClock(); api.setSpeed(clock, '1d');
+  // Unready provider blocks the clock fail-closed from tick 0.
+  assert.equal(decision.isBlocking(controller, world), true);
+  assert.equal(api.advance(clock, world, 1 / 60, () => decision.isBlocking(controller, world), () => 0), 0);
+  assert.equal(world.tick, 0);
+  // Once provider is ready, ticks advance until the first living chimp reaches a decision point.
+  controller.ready = true;
   let ticks = 0;
-  for (let i = 0; i < 60 && focal.awaitingDecisionSince === null; i++) ticks += api.advance(clock, world, 1 / 60, () => decision.isBlocking(controller, world), () => 0);
-  assert.notEqual(focal.awaitingDecisionSince, null, `focal reached a decision point within ${ticks} ticks`);
-  assert.equal(clock.blockedByModel || decision.isBlocking(controller, world), true);
+  for (let i = 0; i < 60 && !world.chimps.some(c => c.alive && c.awaitingDecisionSince !== null); i++) {
+    ticks += api.advance(clock, world, 1 / 60, () => decision.isBlocking(controller, world), () => 0);
+  }
+  const waiting = world.chimps.filter(c => c.alive && c.awaitingDecisionSince !== null);
+  assert.ok(waiting.length > 0, `population reached a decision point within ${ticks} ticks`);
+  assert.equal(decision.isBlocking(controller, world), true);
   const tick = world.tick;
   assert.equal(api.advance(clock, world, 1 / 60, () => decision.isBlocking(controller, world), () => 0), 0);
   assert.equal(world.tick, tick);
-  assert.ok(sim!.resolveByRules(world, focal.id));
+  for (const c of waiting) {
+    const req = decision.buildRequest(world, c);
+    assert.ok(sim!.applyDecision(world, c.id, req.options[0], 'decide', req.context.version));
+  }
   assert.equal(decision.isBlocking(controller, world), false);
   assert.ok(api.advance(clock, world, 1 / 60, () => decision.isBlocking(controller, world), () => 0) > 0);
 });

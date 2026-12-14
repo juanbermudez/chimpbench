@@ -93,18 +93,18 @@ test('legacy Settings export (v0.2.0) opens through the same checks', () => {
   const w = run(world(48), 30);
   const legacy = { version: '0.2.0', savedAt: new Date().toISOString(), clock: { speedId: '10x' }, policy: w.modelPolicy, decider: { roster: 'focal-set' }, traces: [], world: w };
   const env = parseEnvelope(JSON.stringify(legacy));
-  assert.equal(env.world.tick, 30); assert.equal(env.decider.roster, 'focal-set'); assert.equal(env.session.clock.speedId, '10x'); assert.equal(env.session.clock.playing, false);
+  assert.equal(env.world.tick, 30); assert.equal(env.decider.calls, 0); assert.equal(env.session.clock.speedId, '10x'); assert.equal(env.session.clock.playing, false);
 });
 
 test('decider state round-trips; restored trace ids cannot collide with new ones', () => {
   const d = createDecisionController();
-  d.calls = 9; d.applied = 7; d.discarded = 2; d.fallbacks = 4; d.revalidated = 1; d.agreement = { same: 5, total: 7 }; d.roster = 'focal-set';
-  d.traces = Array.from({ length: 80 }, (_, i) => ({ id: `${i}-1-${i + 1}` }) as never);
+  d.calls = 9; d.applied = 7; d.discarded = 2; d.singleOptions = 3; d.revalidated = 1;
+  d.traces = Array.from({ length: 80 }, (_, i) => ({ id: `${i}-1-${i + 1}`, source: i % 5 === 0 ? 'single-legal-option' : 'model' }) as never);
   const saved = captureDecider(d);
   assert.equal(saved.traces.length, 50); assert.equal(saved.traces.at(-1)!.id, '79-1-80');
   const e = createDecisionController();
   restoreDecider(e, JSON.parse(JSON.stringify(saved)), 1_700_000_000_000);
-  assert.deepEqual([e.calls, e.applied, e.discarded, e.fallbacks, e.revalidated, e.agreement.same, e.agreement.total], [9, 7, 2, 4, 1, 5, 7]);
+  assert.deepEqual([e.calls, e.applied, e.discarded, e.singleOptions, e.revalidated], [9, 7, 2, 3, 1]);
   assert.ok(e.traces.every(t => /^s[0-9a-z]+:/.test(t.id)));
   // Already-prefixed ids keep their prefix across a second save/load.
   const f = createDecisionController(); restoreDecider(f, captureDecider(e), 1_800_000_000_000);

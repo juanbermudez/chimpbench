@@ -1,0 +1,365 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], .about-dark, .about-dark *));
+
+@theme inline {
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-background: var(--chart-background);
+  --color-chart-foreground: var(--chart-foreground);
+  --color-chart-foreground-muted: var(--chart-foreground-muted);
+  --color-chart-label: var(--chart-label);
+  --color-chart-grid: var(--chart-grid);
+  --color-chart-crosshair: var(--chart-crosshair);
+  --color-chart-tooltip-background: var(--chart-tooltip-background);
+  --color-chart-tooltip-foreground: var(--chart-tooltip-foreground);
+  --color-chart-tooltip-muted: var(--chart-tooltip-muted);
+  --color-legend: var(--legend);
+  --color-legend-foreground: var(--legend-foreground);
+  --color-legend-muted: var(--legend-muted);
+  --color-legend-muted-foreground: var(--legend-muted-foreground);
+  --color-legend-track: var(--legend-track);
+}
+
+:root {
+  color-scheme: dark;
+  scrollbar-gutter: stable;
+
+  /* Kibale surfaces & text (4.5:1+ verified pairs) */
+  --bg: #0a0a0b;
+  --surface: #101012;
+  --surface-2: #151517;
+  --well: #0c0c0d;
+  --ink: #f2f2f3;
+  --ink-2: #a9a9b0;
+  --ink-3: #87878e;
+  --line: rgba(255, 255, 255, 0.07);
+  --line-2: rgba(255, 255, 255, 0.1);
+  --line-3: rgba(255, 255, 255, 0.17);
+
+  /* Kibale accents */
+  --gold: #e2bf79;
+  --gold-2: #efd6a3;
+  --gold-3: #8f7747;
+  --west: #ea8b60;
+  --east: #77b6e1;
+  --north: #e28dae;
+  --rival: #ef7266;
+  --warn: #e9a557;
+  --rain: #9aadc2;
+
+  /* Field site & validation tokens */
+  --ngogo: #4f95e0;
+  --gombe: #c67e38;
+  --tai: #2ea57a;
+  --mine: #f2f2f3;
+  --f0: #17181a;
+  --f1: #1f2a17;
+  --f2: #2d4119;
+  --f3: #43601c;
+  --f4: #62861f;
+  --f5: #8bad2a;
+  --f6: #bcd35a;
+  --f7: #e6f0a6;
+  --v-pass: #e9e9ec;
+  --v-fail: var(--warn);
+  --v-unc: #6e6e77;
+
+  /* Typography */
+  --sans: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-mono: var(--mono);
+
+  /* Centralized motion tokens */
+  --motion-instant: 0ms;
+  --motion-feedback: 140ms;
+  --motion-enter: 220ms;
+  --motion-exit: 140ms;
+  --motion-lightbox-open: 340ms;
+  --motion-lightbox-close: 220ms;
+  --motion-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-press-scale: 0.97;
+
+  /* Semantic surface bridge */
+  --background: var(--bg);
+  --foreground: var(--ink);
+  --card: var(--surface);
+  --card-foreground: var(--ink);
+  --popover: #1b1b1e;
+  --popover-foreground: var(--ink);
+  --primary: var(--gold);
+  --primary-foreground: #0a0a0b;
+  --muted: var(--surface-2);
+  --muted-foreground: var(--ink-3);
+  --border: var(--line-2);
+  --ring: var(--ink);
+
+  /* @bklit/* chart token bridge */
+  --chart-1: var(--gold);
+  --chart-2: var(--east);
+  --chart-3: var(--west);
+  --chart-4: var(--tai);
+  --chart-5: var(--ink);
+  --chart-positive: var(--tai);
+  --chart-negative: var(--rival);
+  --chart-background: var(--surface);
+  --chart-foreground: var(--ink);
+  --chart-foreground-muted: var(--ink-3);
+  --chart-label: var(--ink-2);
+  --chart-grid: rgba(255, 255, 255, 0.07);
+  --chart-crosshair: rgba(226, 191, 121, 0.55);
+  --chart-line-primary: var(--gold);
+  --chart-line-secondary: var(--east);
+  --chart-brush-border: var(--line-3);
+  --chart-tooltip-background: #1b1b1e;
+  --chart-tooltip-foreground: var(--ink);
+  --chart-tooltip-muted: var(--ink-2);
+  --chart-marker-background: var(--surface-2);
+  --chart-marker-border: var(--line-3);
+  --chart-marker-foreground: var(--ink);
+  --chart-marker-badge-background: var(--ink);
+  --chart-marker-badge-foreground: var(--bg);
+  --chart-segment-background: rgba(226, 191, 121, 0.08);
+  --chart-segment-line: rgba(226, 191, 121, 0.35);
+  --chart-indicator-color: var(--gold);
+
+  /* @bklit/legend token bridge */
+  --legend: var(--surface);
+  --legend-foreground: var(--ink);
+  --legend-muted: var(--surface-2);
+  --legend-muted-foreground: var(--ink-2);
+  --legend-track: rgba(255, 255, 255, 0.1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-feedback: 0ms;
+    --motion-enter: 0ms;
+    --motion-exit: 0ms;
+    --motion-lightbox-open: 0ms;
+    --motion-lightbox-close: 0ms;
+    --motion-press-scale: 1;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+    scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+    background-color: var(--bg);
+    color: var(--ink);
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    overflow-x: clip;
+  }
+
+  ::selection {
+    background: rgba(226, 191, 121, 0.28);
+    color: var(--ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 3px;
+    border-radius: 6px;
+  }
+}
+
+/* Utilities and domain micro-primitives */
+.about-panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+
+.about-well {
+  background: var(--well);
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+}
+
+.about-btn {
+  transition: transform var(--motion-feedback) var(--motion-ease),
+    border-color var(--motion-feedback) var(--motion-ease),
+    background-color var(--motion-feedback) var(--motion-ease),
+    color var(--motion-feedback) var(--motion-ease);
+}
+
+.about-btn:active {
+  transform: scale(var(--motion-press-scale));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .about-btn-subtle:hover {
+    border-color: var(--line-3);
+    background-color: var(--surface-2);
+    color: var(--ink);
+  }
+  .about-btn-primary:hover {
+    background-color: #ffffff;
+  }
+  .about-link:hover {
+    color: var(--ink);
+    text-decoration-color: var(--ink-2);
+  }
+  .about-frame-zoom:hover .about-zoom-badge {
+    opacity: 1;
+  }
+}
+
+.about-cite {
+  color: var(--ink-3);
+  font-size: 0.9em;
+  text-decoration: underline;
+  text-decoration-color: var(--line-3);
+  text-underline-offset: 3px;
+  white-space: nowrap;
+  transition: color var(--motion-feedback) var(--motion-ease),
+    text-decoration-color var(--motion-feedback) var(--motion-ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .about-cite:hover {
+    color: var(--ink);
+    text-decoration-color: var(--ink-3);
+  }
+}
+
+/* Expand touch target to 44px without shifting layout */
+.touch-target-44 {
+  position: relative;
+}
+.touch-target-44::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+/* Validation scorecard cell patterns (never color alone) */
+.vg-cell {
+  position: relative;
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  transition: transform var(--motion-feedback) var(--motion-ease),
+    border-color var(--motion-feedback) var(--motion-ease);
+}
+.vg-cell:active {
+  transform: scale(0.92);
+}
+.vg-cell[aria-pressed="true"] {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+  z-index: 2;
+}
+.vg-cell-pass {
+  background: var(--v-pass);
+}
+.vg-cell-fail {
+  background: var(--v-fail);
+}
+.vg-cell-inconclusive {
+  background: var(--v-unc);
+}
+.vg-cell-nodata {
+  background: repeating-linear-gradient(
+    -45deg,
+    #18181b 0px,
+    #18181b 2px,
+    rgba(255, 255, 255, 0.16) 2px,
+    rgba(255, 255, 255, 0.16) 4px
+  );
+  border-color: var(--line-3);
+}
+.vg-cell-notbuilt {
+  background: transparent;
+  border: 1px dashed var(--line-3);
+}
+.vg-cell-unscored {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--line-2);
+}
+.vg-cell-weak::after {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 999px;
+  background: #0a0a0b;
+}
+
+/* Accessible lightbox dialog */
+dialog.about-lightbox {
+  max-width: min(94vw, 1360px);
+  max-height: 92vh;
+  width: auto;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line-3);
+  border-radius: 14px;
+  background: #0d0d0f;
+  color: var(--ink);
+  overflow: hidden;
+  box-shadow: 0 30px 90px -20px rgba(0, 0, 0, 0.95);
+}
+
+dialog.about-lightbox::backdrop {
+  background: rgba(6, 6, 8, 0.86);
+  backdrop-filter: blur(8px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.about-lightbox[open] {
+    animation: about-dialog-in var(--motion-lightbox-open) var(--motion-ease) both;
+  }
+}
+
+@keyframes about-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+}

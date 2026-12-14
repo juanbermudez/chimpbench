@@ -18,7 +18,7 @@ export function browserProvider(config: ProviderConfig['browser']): DecisionProv
       stop(); status = { ready: false, phase: 'loading', model: config.model };
       try { worker = new Worker(new URL('./browser.worker.ts', import.meta.url), { type: 'module' }); }
       catch (error) { fail(error instanceof Error ? error.message : 'Browser workers are unavailable'); return; }
-      // Design assumption: bounded load/inference waits; rules keep running throughout download.
+      // Bounded load wait; simulation stays paused fail-closed until the model is ready.
       timer = setTimeout(() => fail('Browser model load exceeded 5 minutes; retry to use the download cache'), 300000);
       worker.onerror = e => fail(e.message || 'Browser model worker failed');
       worker.onmessage = e => {

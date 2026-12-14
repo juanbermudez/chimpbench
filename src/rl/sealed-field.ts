@@ -7,6 +7,8 @@ import { optionKind } from '../sim/menu';
 import { buildPacketV2 } from '../kernel/packet-v2';
 import type { KernelRequest } from '../kernel/types';
 import { observeTensor } from './tensor';
+import { buildBioMeta } from './bio-meta';
+import { DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, type HomeostaticSnapshot } from './reward';
 import { TICKS_PER_DAY } from './vec-env';
 import { PROFILES, TARGET_FOLLOW } from '../field/config';
 import { patrolAccuracy } from '../field/classifiers';
@@ -42,10 +44,13 @@ interface InitCfg {
   flatMenu?: boolean;
   includeTensor?: boolean;
   includePacket?: boolean;
+  includeBioMeta?: boolean;
   maxBatchSize?: number;
   batchWindowTicks?: number;
   observerSeed?: number;
   rulesOnly?: boolean;
+  /** Minimum age (years) handed to the model. Default 8 preserves apples-to-apples comparability with historical v2-v10 sealed baselines; pass 0 for full-population sealed evaluation. */
+  minAge?: number;
 }
 
 interface PendingSlot {
@@ -66,9 +71,13 @@ interface SealedWorldSlot {
   mobs: Observer;
   startTick: number;
   endTick: number;
+  lastObservedTick: number;
   done: boolean;
   decisions: number;
   fallbacks: number;
+  waitingRestTicks: number;
+  totalControlledTicks: number;
+  lastSnap: Map<number, HomeostaticSnapshot>;
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
 
@@ -81,16 +90,18 @@ let tStart = 0;
 function initWorlds(raw: InitCfg): void {
   cfg = {
     seeds: raw.seeds,
-    burnInDays: raw.burnInDays ?? 0.5,
+    burnInDays: raw.burnInDays ?? 0,
     days: raw.days,
     phaseMenu: raw.phaseMenu ?? false,
     flatMenu: raw.flatMenu ?? false,
     includeTensor: raw.includeTensor ?? false,
     includePacket: raw.includePacket ?? true,
+    includeBioMeta: raw.includeBioMeta ?? false,
     maxBatchSize: raw.maxBatchSize ?? 512,
-    batchWindowTicks: raw.batchWindowTicks ?? 40,
+    batchWindowTicks: 0,
     observerSeed: raw.observerSeed ?? 1,
     rulesOnly: raw.rulesOnly ?? false,
+    minAge: raw.minAge ?? 0,
   };
   pending.clear();
   nextReqId = 1;
@@ -108,7 +119,7 @@ function initWorlds(raw: InitCfg): void {
       world.modelPolicy = { ...world.modelPolicy, mode: 'lockstep' };
       for (const c of world.chimps) {
         if (!c.alive) continue;
-        c.controller = c.age >= 8 ? 'model' : 'rules';
+        c.controller = c.age >= cfg!.minAge ? 'model' : 'rules';
       }
     }
 
@@ -126,12 +137,110 @@ function initWorlds(raw: InitCfg): void {
       mobs,
       startTick: world.tick,
       endTick: world.tick + horizonTicks,
+      lastObservedTick: world.tick,
       done: false,
       decisions: 0,
       fallbacks: 0,
+      waitingRestTicks: 0,
+      totalControlledTicks: 0,
+      lastSnap: new Map(),
       queuedStage2: [],
     };
   });
+}
+
+function syncModelMembership(s: SealedWorldSlot): void {
+  if (!cfg || cfg.rulesOnly) return;
+  for (const c of s.world.chimps) {
+    if (c.alive && c.age >= cfg.minAge && c.controller !== 'model') {
+      c.controller = 'model';
+    }
+  }
+}
+
+function flushObservedTick(s: SealedWorldSlot): void {
+  if (s.lastObservedTick >= s.world.tick) return;
+  s.lastObservedTick = s.world.tick;
+  observerStep(s.obs, s.world);
+  observerStep(s.pobs, s.world);
+  observerStep(s.mobs, s.world);
+  for (const c of s.world.chimps) {
+    if (!c.alive || c.controller !== 'model') continue;
+    s.totalControlledTicks++;
+    if (c.action === 'rest' && c.reason === 'Waiting for a decision') s.waitingRestTicks++;
+  }
+}
+
+function emitSealedItem(
+  s: SealedWorldSlot,
+  c: World['chimps'][number],
+  stage: 'kind' | 'target',
+  req: KernelRequest,
+  settleDelta: boolean,
+  out: Array<Record<string, unknown>>,
+): void {
+  const reqId = nextReqId++;
+  pending.set(reqId, {
+    reqId,
+    worldIdx: s.worldIdx,
+    chimpId: c.id,
+    stage,
+    request: req,
+    ...(stage === 'kind' ? { stage1Request: req } : {}),
+  });
+  let bioMeta: unknown = undefined;
+  if (cfg!.includeBioMeta) {
+    const curr = snapshotHomeostasis(s.world, c, DEFAULT_HOMEOSTATIC_WEIGHTS);
+    const prev = settleDelta ? s.lastSnap.get(c.id) : undefined;
+    if (settleDelta) s.lastSnap.set(c.id, curr);
+    bioMeta = buildBioMeta(s.world, c, req.context, req.options, curr, prev, undefined, req.groups);
+  }
+  out.push({
+    reqId,
+    worldIdx: s.worldIdx,
+    chimpId: c.id,
+    stage,
+    timeH: s.world.time,
+    numOptions: req.options.length,
+    ...(cfg!.includeTensor ? { tensor: observeTensor(req.context) } : {}),
+    ...(cfg!.includePacket ? { packet: buildPacketV2(req.context) } : {}),
+    ...(bioMeta ? { bioMeta } : {}),
+  });
+}
+
+function dispatchOneSealedWaiting(
+  s: SealedWorldSlot,
+  out: Array<Record<string, unknown>>,
+  busyWorlds: Set<number>,
+): boolean {
+  let guard = 0;
+  while (guard < 64 && out.length < cfg!.maxBatchSize) {
+    guard++;
+    const c = s.world.chimps.find(ch => ch.alive && ch.controller === 'model' && ch.awaitingDecisionSince !== null);
+    if (!c) return false;
+    const req = buildLegalRequest(s.world, c, { phaseMenu: cfg!.phaseMenu, flat: cfg!.flatMenu });
+    if (req.options.length === 0) {
+      resolveByRules(s.world, c.id);
+      s.fallbacks++;
+      continue;
+    }
+    if (req.options.length === 1) {
+      const req2 = legalTargetRequest(req, 0);
+      if (req2) {
+        emitSealedItem(s, c, 'target', req2, true, out);
+        busyWorlds.add(s.worldIdx);
+        return true;
+      }
+      const ok = applyDecision(s.world, c.id, req.options[0], 'decide', req.context.version);
+      if (!ok) { resolveByRules(s.world, c.id); s.fallbacks++; }
+      else s.decisions++;
+      continue;
+    }
+    emitSealedItem(s, c, 'kind', req, true, out);
+    busyWorlds.add(s.worldIdx);
+    return true;
+  }
+  return false;
 }
 
 function collectBatch(): Array<Record<string, unknown>> {
@@ -139,90 +248,65 @@ function collectBatch(): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   const busyWorlds = new Set<number>();
 
-  // 1. Drain Stage-2 first
+  // 1. Drain at most one queued Stage-2 per world first
   for (const s of slots) {
-    if (s.done) continue;
-    while (s.queuedStage2.length > 0 && out.length < cfg.maxBatchSize) {
-      const q = s.queuedStage2.shift()!;
-      const reqId = nextReqId++;
-      pending.set(reqId, { reqId, worldIdx: s.worldIdx, chimpId: q.chimpId, stage: 'target', request: q.request });
-      busyWorlds.add(s.worldIdx);
-      out.push({
-        reqId,
-        worldIdx: s.worldIdx,
-        chimpId: q.chimpId,
-        stage: 'target',
-        numOptions: q.request.options.length,
-        ...(cfg.includeTensor ? { tensor: observeTensor(q.request.context) } : {}),
-        ...(cfg.includePacket ? { packet: buildPacketV2(q.request.context) } : {}),
-      });
+    if (s.done || !s.queuedStage2.length) continue;
+    busyWorlds.add(s.worldIdx);
+    if (out.length >= cfg.maxBatchSize) continue;
+    const q = s.queuedStage2.shift()!;
+    const c = s.world.chimps.find(ch => ch.id === q.chimpId);
+    if (!c || !c.alive) continue;
+    emitSealedItem(s, c, 'target', q.request, false, out);
+  }
+  if (out.length >= cfg.maxBatchSize) return out;
+
+  // 2. Unconditionally step every non-busy active world to its next decision (preserves cross-world batching
+  //    even when other worlds emitted queued Stage-2 items in step 1).
+  const stepOneWorld = (s: SealedWorldSlot): void => {
+    if (cfg!.rulesOnly) {
+      while (s.world.tick < s.endTick) {
+        tickWorld(s.world);
+        flushObservedTick(s);
+      }
+      s.done = true;
+      return;
     }
-    if (s.queuedStage2.length > 0) busyWorlds.add(s.worldIdx);
+
+    let emitted = false;
+    while (!emitted && out.length < cfg!.maxBatchSize) {
+      if (s.world.chimps.some(c => c.alive && c.controller === 'model' && c.awaitingDecisionSince !== null)) {
+        if (dispatchOneSealedWaiting(s, out, busyWorlds)) {
+          emitted = true;
+          break;
+        }
+      }
+      flushObservedTick(s);
+      if (s.world.tick >= s.endTick) {
+        s.done = true;
+        break;
+      }
+      tickWorld(s.world);
+      syncModelMembership(s);
+      if (!s.world.chimps.some(c => c.alive && c.controller === 'model' && c.awaitingDecisionSince !== null)) {
+        flushObservedTick(s);
+      } else if (dispatchOneSealedWaiting(s, out, busyWorlds)) {
+        emitted = true;
+        break;
+      }
+    }
+  };
+
+  for (const s of slots) {
+    if (s.done || busyWorlds.has(s.worldIdx) || s.queuedStage2.length || out.length >= cfg.maxBatchSize) continue;
+    stepOneWorld(s);
   }
 
-  // 2. Step worlds forward until we have a batch or all worlds reach endTick
   let pass = 0;
   while (out.length === 0 && slots.some(s => !s.done && !busyWorlds.has(s.worldIdx)) && pass < 2000) {
     pass++;
     for (const s of slots) {
-      if (s.done || busyWorlds.has(s.worldIdx) || out.length >= cfg.maxBatchSize) continue;
-      if (cfg.rulesOnly) {
-        while (s.world.tick < s.endTick) {
-          tickWorld(s.world);
-          observerStep(s.obs, s.world);
-          observerStep(s.pobs, s.world);
-          observerStep(s.mobs, s.world);
-        }
-        s.done = true;
-        continue;
-      }
-
-      const getWaiting = () => s.world.chimps.filter(c => c.alive && c.controller === 'model' && c.awaitingDecisionSince !== null);
-      let waiting = getWaiting();
-      while (!waiting.length && s.world.tick < s.endTick) {
-        tickWorld(s.world);
-        observerStep(s.obs, s.world);
-        observerStep(s.pobs, s.world);
-        observerStep(s.mobs, s.world);
-        waiting = getWaiting();
-      }
-      if (waiting.length > 0 && cfg.batchWindowTicks > 0) {
-        let extra = 0;
-        while (extra < cfg.batchWindowTicks && s.world.tick < s.endTick && waiting.length < 48) {
-          tickWorld(s.world);
-          observerStep(s.obs, s.world);
-          observerStep(s.pobs, s.world);
-          observerStep(s.mobs, s.world);
-          extra++;
-          waiting = getWaiting();
-        }
-      }
-      if (s.world.tick >= s.endTick && !waiting.length) { s.done = true; continue; }
-
-      for (const c of waiting) {
-        if (out.length >= cfg.maxBatchSize) break;
-        const req = buildLegalRequest(s.world, c, { phaseMenu: cfg.phaseMenu, flat: cfg.flatMenu });
-        if (req.options.length <= 1) {
-          const ok = req.options.length === 1 && applyDecision(s.world, c.id, req.options[0], 'decide', req.context.version);
-          if (!ok) { resolveByRules(s.world, c.id); s.fallbacks++; }
-          else s.decisions++;
-          continue;
-        }
-        const reqId = nextReqId++;
-        pending.set(reqId, { reqId, worldIdx: s.worldIdx, chimpId: c.id, stage: 'kind', request: req, stage1Request: req });
-        out.push({
-          reqId,
-          worldIdx: s.worldIdx,
-          chimpId: c.id,
-          stage: 'kind',
-          numOptions: req.options.length,
-          ...(cfg.includeTensor ? { tensor: observeTensor(req.context) } : {}),
-          ...(cfg.includePacket ? { packet: buildPacketV2(req.context) } : {}),
-        });
-      }
-      if (s.world.tick >= s.endTick && getWaiting().length === 0 && s.queuedStage2.length === 0 && out.every(o => o.worldIdx !== s.worldIdx)) {
-        s.done = true;
-      }
+      if (s.done || busyWorlds.has(s.worldIdx) || s.queuedStage2.length || out.length >= cfg.maxBatchSize) continue;
+      stepOneWorld(s);
     }
   }
   return out;
@@ -307,6 +391,8 @@ function finishAndScore() {
 
   const fz = frozen();
   const curHash = protocolHash();
+  const totalWait = slots.reduce((a, s) => a + s.waitingRestTicks, 0);
+  const totalCtrl = slots.reduce((a, s) => a + s.totalControlledTicks, 0);
   return {
     protocolHash: curHash,
     frozenProtocolHash: fz.hash,
@@ -314,6 +400,7 @@ function finishAndScore() {
     summary: card.json.summary,
     decisions: slots.reduce((a, s) => a + s.decisions, 0),
     fallbacks: slots.reduce((a, s) => a + s.fallbacks, 0),
+    waitingRestShare: totalCtrl > 0 ? Math.round((totalWait / totalCtrl) * 10000) / 10000 : 0,
     deaths: results.reduce((a, r) => a + (r.counts.deaths ?? 0), 0),
     rows: card.json.rows,
   };
