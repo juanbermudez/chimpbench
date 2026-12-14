@@ -196,12 +196,15 @@ export function swingCurve(s: number, lift: number, sweep: number, out: SwingOff
   return out;
 }
 
+// (Hot functions below read private copies of their constants: under tsx, which the tests run on, a read of an
+// exported const inside a function is boxed on every call.)
+const K_REST = 0.3868, K_LEN = 0.098, B_Y = -0.057, B_Z = 0.152;
 /** The knuckle-walking hand's resting MCP extension (rad): poses.ts KNUCKLE_EXTEND. */
-export const KNUCKLE_REST = 0.3868;
+export const KNUCKLE_REST = K_REST;
 /** Wrist-to-knuckle length of the unit adult (metacarpal, rig.ts handL → fingL), body lengths. */
-export const KNUCKLE_LEN = 0.098;
+export const KNUCKLE_LEN = K_LEN;
 /** MCP extension through a stance: the hand rolls forward over its knuckles from 30% to 95% of the stance. */
-export function knuckleMcp(p: number): number { const t = p <= 0.3 ? 0 : p >= 0.95 ? 1 : (p - 0.3) / (0.95 - 0.3); return KNUCKLE_REST + 0.25 * (t * t * (3 - 2 * t)); }
+export function knuckleMcp(p: number): number { const t = p <= 0.3 ? 0 : p >= 0.95 ? 1 : (p - 0.3) / (0.95 - 0.3); return K_REST + 0.25 * (t * t * (3 - 2 * t)); }
 /** Knuckle roll at one moment of a stance: the hand's extra pitch, its MCP angle and where the wrist goes. */
 export interface KnuckleRoll { pitch: number; mcp: number; dy: number; dz: number; }
 /**
@@ -212,7 +215,7 @@ export interface KnuckleRoll { pitch: number; mcp: number; dy: number; dz: numbe
  * plan's formula. dz is the matching fore-aft move of the wrist; with both the contact point does not move.
  */
 export function knuckleRoll(p: number, len: number, out: KnuckleRoll, rest = 0): KnuckleRoll {
-  const mcp = knuckleMcp(p), pitch = mcp - KNUCKLE_REST, th = rest + pitch;
+  const mcp = knuckleMcp(p), pitch = mcp - K_REST, th = rest + pitch;
   out.mcp = mcp; out.pitch = pitch;
   out.dy = len * (Math.cos(th) - Math.cos(rest));
   out.dz = len * (Math.sin(th) - Math.sin(rest));
@@ -222,15 +225,15 @@ export function knuckleRoll(p: number, len: number, out: KnuckleRoll, rest = 0):
 /** Foot pitch at stance progress p: the heel rises over the last 40% of a stance (rad, + plantar flexion). */
 export function heelOff(p: number): number { const t = p <= 0.6 ? 0 : p >= 1 ? 1 : (p - 0.6) / (1 - 0.6); return 0.35 * (t * t * (3 - 2 * t)); }
 /** Ankle-to-ball vector of the unit adult foot in body space (rig.ts footL → toeL), body lengths. */
-export const BALL_Y = -0.057, BALL_Z = 0.152;
+export const BALL_Y = B_Y, BALL_Z = B_Z;
 /**
  * Where the ankle goes when the foot pitches by phi about the ball of the foot (the toes stay flat on the ground):
  * out.dy, out.dz in body lengths for the unit adult (scale with the foot's length).
  */
 export function heelOffAnkle(phi: number, out: SwingOffsets): SwingOffsets {
   const c = Math.cos(phi), s = Math.sin(phi);
-  out.dy = BALL_Y - (BALL_Y * c - BALL_Z * s);
-  out.dz = BALL_Z - (BALL_Y * s + BALL_Z * c);
+  out.dy = B_Y - (B_Y * c - B_Z * s);
+  out.dz = B_Z - (B_Y * s + B_Z * c);
   return out;
 }
 
@@ -250,7 +253,7 @@ export function stanceEnd(arm: boolean, inStance: boolean, sp: number, s: number
   const fade = f * k;
   if (!(fade > 0)) { out[0] = out[1] = out[2] = 0; return; }
   const q = inStance ? sp : 1;
-  if (arm) { knuckleRoll(q, KNUCKLE_LEN, ROLL); out[0] = ROLL.pitch * fade; out[1] = ROLL.dy * fade; out[2] = ROLL.dz * fade; return; }
+  if (arm) { knuckleRoll(q, K_LEN, ROLL); out[0] = ROLL.pitch * fade; out[1] = ROLL.dy * fade; out[2] = ROLL.dz * fade; return; }
   const h = q <= 0.6 ? 0 : q >= 1 ? 1 : (q - 0.6) / (1 - 0.6), phi = 0.35 * (h * h * (3 - 2 * h));
   heelOffAnkle(phi, ANKLE);
   out[0] = phi * fade; out[1] = ANKLE.dy * fade; out[2] = ANKLE.dz * fade;
@@ -284,8 +287,8 @@ export const SwingPlan = { none: 0, plant: 1, replan: 2 } as const;
 export type SwingPlan = typeof SwingPlan[keyof typeof SwingPlan];
 export const REPLAN_STEP = 0.22;
 export function planSwing(d: number, size: number): SwingPlan {
-  if (!(d >= -0.6 * size && d <= 0.35 * size)) return SwingPlan.none;
-  return Math.abs(d) > REPLAN_STEP * size ? SwingPlan.replan : SwingPlan.plant;
+  if (!(d >= -0.6 * size && d <= 0.35 * size)) return 0;
+  return Math.abs(d) > 0.22 * size ? 2 : 1;   // SwingPlan.replan, SwingPlan.plant (literals: see the note at K_REST)
 }
 /**
  * Height of a re-planned swing at progress s from lift-off height y0 to landing height y1 (m): the base moves with the

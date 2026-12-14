@@ -397,7 +397,7 @@ test('the C2 gait helpers allocate nothing per call; the end offset adds nothing
 const o = { dy: 0, dz: 0 }, r = { pitch: 0, mcp: 0, dy: 0, dz: 0 }, E = new Float64Array(3), A = new Float64Array(1), sink = new Float64Array(1);`;
   for (const call of ['G.swingCurve(s, 0.07, 0.4, o)', 'G.knuckleRoll(s, G.KNUCKLE_LEN, r)', 'G.heelOffAnkle(0.35 * s, o)', 'G.stanceEnd((i & 1) === 0, (i & 2) === 0, s, s, 1, E)',
     'G.stepAccelPitch(A, 0, s, 1 / 60)', 'acc += G.speedScale(s * 2)', 'acc += G.turnBank(s * 3, 1 - s)', 'acc += G.loadRoll(s, 1 - s)', 'acc += G.planSwing(s - 0.5, 1.45)',
-    'acc += G.replanSwing(s, 0, 0.4, 0.05)', 'acc += G.heelOff(s)']) {
+    'acc += G.replanSwing(s, 0, 0.4, 0.05)', 'acc += G.heelOff(s)', 'acc += G.knuckleMcp(s)']) {
     const per = allocPerCall(`${HEAD}\nfunction run(n) { let acc = 0; for (let i = 0; i < n; i++) { const s = (i % 997) / 997; ${call}; } sink[0] = acc; }`);
     // (A boxed number is 16 B, so anything under 1 B a call is the warm-up's own compilation spread over the calls.)
     assert.ok(per < 1, `${call}: ${per.toFixed(3)} B a call`);

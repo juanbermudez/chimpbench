@@ -412,19 +412,19 @@ export function crownTurn(prev: number, heading: number, dt: number, max = CROWN
 /** Bark plane in a climbing body's space (body lengths along +Z, the way the rig climbs). Mirrors creatures.ts. */
 export const CLIMB_BARK_Z = 0.15;
 /** Where the front of the chest is relative to the bark (body lengths, + into the bark) in poses.ts climbCycle's trunk
- * posture with its root at z = −0.02: measured through the rig and the body's chest ellipsoids (tests/render-perch). */
-export const CLIMB_CHEST_REST = -0.0928;
+ * posture with its root at z = −0.02. Measured through the rig and the body's chest ellipsoids for adults of both sexes
+ * (tests/render-perch; the female chest sits about 0.6 cm further from the bark than the male's), and set between
+ * them, so that both average inside 3 to 6 cm from the bark while climbing. */
+export const CLIMB_CHEST_REST = -0.0956;
 /**
  * How hard the arms pull at gait phase `phase` (0..1): the mean of the two arms, each sin² over its own stance (arm
  * phase as climbCycle: offset lp, the right arm half a cycle on), 0 while it swings. Mean over a cycle: duty / 2.
  */
 export function climbPull(phase: number, lp: number, duty: number): number {
-  let sum = 0;
-  for (let side = 0; side < 2; side++) {
-    const a = ((phase - lp - side * 0.5) % 1 + 1) % 1;
-    if (a < duty) { const s = Math.sin(Math.PI * a / duty); sum += s * s; }
-  }
-  return 0.5 * sum;
+  // (Both arms written out, no loop: small enough for V8 to inline, so the number it returns is not boxed.)
+  const l = ((phase - lp) % 1 + 1) % 1, r = ((phase - lp - 0.5) % 1 + 1) % 1;
+  const sl = l < duty ? Math.sin(Math.PI * l / duty) : 0, sr = r < duty ? Math.sin(Math.PI * r / duty) : 0;
+  return 0.5 * (sl * sl + sr * sr);
 }
 /** Chest-to-bark target (body lengths, signed: − outside the bark): −0.02 − 0.05 · pull. The chest comes off the bark
  * as the arms pull the body up and settles against it between pulls. */
@@ -432,15 +432,18 @@ export function climbChestTarget(pull: number): number { return -0.02 - 0.05 * p
 /** Vertical bob of a climbing body (body lengths, amplitude), twice per cycle. */
 export const CLIMB_BOB = 0.05;
 /** Seconds the limbs take to attach to the bark, and the most the IK weight may change in one frame. */
-export const ATTACH_S = 0.5, ATTACH_MAX_STEP = 0.2;
+// (Hot functions read private copies: under tsx a read of an exported const inside a function is boxed.)
+const ATTACH_SEC = 0.5, ATTACH_STEP = 0.2;
+export const ATTACH_S = ATTACH_SEC, ATTACH_MAX_STEP = ATTACH_STEP;
 /**
- * One frame of the climb attach weight w (0 free .. 1 on the bark): toward 1 while `on`, toward 0 otherwise, at
- * 1 / ATTACH_S a second and never more than ATTACH_MAX_STEP in one frame (a long frame does not snap the limbs on).
+ * One frame of the climb attach weight held in w[o] (0 free .. 1 on the bark): toward 1 while `on`, toward 0 otherwise,
+ * at 1 / ATTACH_S a second and never more than ATTACH_MAX_STEP in one frame (a long frame does not snap the limbs on).
+ * In place, per animal slot: nothing returned, nothing boxed.
  */
-export function stepAttach(w: number, on: boolean, dt: number): number {
-  if (!(dt > 0)) return w;
-  const step = Math.min(dt / ATTACH_S, ATTACH_MAX_STEP);
-  return on ? (w + step > 1 ? 1 : w + step) : (w - step < 0 ? 0 : w - step);
+export function stepAttach(w: Float64Array | Float32Array, o: number, on: boolean, dt: number): void {
+  if (!(dt > 0)) return;
+  const step = dt / ATTACH_SEC < ATTACH_STEP ? dt / ATTACH_SEC : ATTACH_STEP, v = w[o];
+  w[o] = on ? (v + step > 1 ? 1 : v + step) : (v - step < 0 ? 0 : v - step);
 }
 /** The attach weight eased for the IK (smoothstep): its frame-to-frame change is at most 1.5 × the raw weight's. */
 export function attachEase(w: number): number { const t = w < 0 ? 0 : w > 1 ? 1 : w; return t * t * (3 - 2 * t); }

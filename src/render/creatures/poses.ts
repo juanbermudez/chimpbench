@@ -840,7 +840,7 @@ function climbCycle(w: Pw, c: PoseCtx, moving: number) {
     // The root moves by what takes the chest front from where this trunk posture has it to the target. The hips lean
     // back and the spine curls a little more than before, so the belly stays off the bark while the chest is on it.
     w.root(0, 0.45, -0.02 + climbChestTarget(climbPull(ph, lp, duty) * moving) - CLIMB_CHEST_REST);
-    w.r(B.hips, -0.35).r(B.spine, 0.2).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
+    w.r(B.hips, -0.45).r(B.spine, 0.35).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
   } else {
     w.root(0, 0.45, -0.02);
     w.r(B.hips, -0.25).r(B.spine, 0.06).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
