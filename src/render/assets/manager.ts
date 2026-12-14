@@ -10,11 +10,13 @@
 //    manager or a swapped renderer turns late results into counted drops.
 //  - A failed load is tried once more, then its fallback is tried, then the asset is `failed`. Nothing is logged.
 //  - Deferred tier 2 lists (sub-manifests) are fetched once, when something asks for a group or an id they hold.
+//  - A texture array is whole or absent. It is built once every wanted layer has arrived, the layers are 0..n-1 and
+//    they agree in size and format. One layer never stands for the array, and a missing one is never filled in.
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-import type { GpuLedger } from '../webgpu/ledger';
+import { textureBytes, type GpuLedger } from '../webgpu/ledger';
 import type {
   ArtAssetManager, AssetEntry, AssetHandle, AssetKind, AssetManifest, AssetState, AssetStats, AssetSubManifest, Compression, Tier,
 } from './types';
@@ -27,7 +29,8 @@ const MAX_DOWNLOADS = 4;
 export interface AssetIO {
   load(url: string): Promise<ArrayBuffer>;
   now(): number;
-  decode(kind: AssetKind, bytes: ArrayBuffer, entry: AssetEntry): Promise<unknown>;
+  /** `colorSpace` is how the RGB of an image file is stored (imageColorSpace); the other kinds say it themselves. */
+  decode(kind: AssetKind, bytes: ArrayBuffer, entry: AssetEntry, colorSpace: THREE.ColorSpace): Promise<unknown>;
   /** GPU bytes the decoded value will occupy once uploaded. */
   gpuBytes(kind: AssetKind, value: unknown): number;
   /** Hands a value to the GPU now. Geometry uploads on its first draw instead. */
@@ -55,23 +58,49 @@ function subGroups(entry: AssetEntry): readonly string[] {
   return typeof g === 'string' ? g.split(',').filter(Boolean) : [];
 }
 
+/** A file to load, and the entry that lists it (null when a fallback is given as a bare file path). */
+export interface AssetSource { id: string | null; file: string; kind: AssetKind; fallback: boolean }
+type Lookup = (id: string) => AssetEntry | undefined;
+
 /**
  * The file to load for an entry on this device. A KTX2 file is replaced by its fallback when the device has no block
  * compression at all, and when it is ASTC-only and the file is ETC1S: three's transcoder expands ETC1S to RGBA32
  * there, four times the memory of the WebP sibling's source and no smaller on the GPU. UASTC transcodes to ASTC
  * directly and stays.
  */
-export function pickSource(entry: AssetEntry, c: Compression, lookup: (id: string) => AssetEntry | undefined): { file: string; kind: AssetKind; fallback: boolean } {
+export function pickSource(entry: AssetEntry, c: Compression, lookup: Lookup): AssetSource {
   if (entry.kind === 'ktx2' && entry.fallback) {
     const none = !c.bc && !c.etc2 && !c.astc, astcOnly = c.astc && !c.etc2 && !c.bc;
     if (none || (astcOnly && entry.meta?.codec === 'etc1s')) return fallbackSource(entry, lookup)!;
   }
-  return { file: entry.file, kind: entry.kind, fallback: false };
+  return { id: entry.id, file: entry.file, kind: entry.kind, fallback: false };
 }
-function fallbackSource(entry: AssetEntry, lookup: (id: string) => AssetEntry | undefined) {
+function fallbackSource(entry: AssetEntry, lookup: Lookup): AssetSource | null {
   if (!entry.fallback) return null;
   const other = lookup(entry.fallback);
-  return other ? { file: other.file, kind: other.kind, fallback: true } : { file: entry.fallback, kind: kindOfFile(entry.fallback), fallback: true };
+  return other ? { id: other.id, file: other.file, kind: other.kind, fallback: true } : { id: null, file: entry.fallback, kind: kindOfFile(entry.fallback), fallback: true };
+}
+/**
+ * True when the fallback of `entry` is one layer of an array named after it (a KTX2 array and its per-layer WebP
+ * files). The layers replace such an entry together (requestArray): one of them alone is a 2D texture where the
+ * shader declares an array.
+ */
+export function layeredFallback(entry: AssetEntry, lookup: Lookup): boolean {
+  return !!entry.fallback && lookup(entry.fallback)?.array?.name === entry.id;
+}
+/** Why a request ends when only a single layer could answer it. */
+export const LAYERED_REASON = 'one layer cannot stand for its array: ask with requestArray';
+
+/**
+ * How the RGB of an image entry is stored. An entry may say so itself (meta.colorSpace). A per-layer file has no meta
+ * of its own, so the entry its array is named after answers for it: channels AH (albedo, height) and AC (albedo,
+ * coverage) hold colour and are sRGB; NR, NT and ND hold vectors and are linear. Alpha is linear either way.
+ */
+export function imageColorSpace(entry: AssetEntry, lookup: Lookup): THREE.ColorSpace {
+  const own = entry.meta?.colorSpace;
+  if (own !== undefined) return own === 'srgb' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  const channels = entry.meta?.channels ?? (entry.array ? lookup(entry.array.name)?.meta?.channels : undefined);
+  return channels === 'AH' || channels === 'AC' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
 }
 
 /** Checks the shape the reader depends on. Returns what is wrong, or null. */
@@ -115,7 +144,13 @@ interface Decoded {
 }
 interface Sub { entry: AssetEntry; groups: readonly string[]; state: 'idle' | 'loading' | 'ready' | 'failed' }
 type ArrayTexture = THREE.CompressedArrayTexture | THREE.DataArrayTexture;
-interface ArrayRec extends AssetHandle<ArrayTexture> { state: AssetState; value: ArrayTexture | null; generation: number; wanted: boolean; bytes: number }
+interface ArrayRec extends AssetHandle<ArrayTexture> {
+  state: AssetState; value: ArrayTexture | null; generation: number; wanted: boolean; bytes: number;
+  /** Its layers have changed since pump() last looked at it. */
+  dirty: boolean;
+  /** Ledger use and cap when its reservation last failed (-1: not tried), as for a single asset. */
+  heldUsed: number; heldCap: number;
+}
 
 export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<string, string>>, compression: Compression,
   ledger: GpuLedger | null, options: AssetManagerOptions = {}): ArtAssetManager {
@@ -136,7 +171,8 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
   let downloads = 0, decoding = false, uploaded = false, disposed = false;
 
   const lookup = (id: string) => entries.get(id);
-  const urlOf = (file: string) => urls[file] ?? root + file;
+  // A published table names URLs by entry id; the shipped one, and a local checkout, by file.
+  const urlOf = (source: { id: string | null; file: string }) => (source.id !== null ? urls[source.id] : undefined) ?? urls[source.file] ?? root + source.file;
   const ledgerName = (id: string) => `asset:${id}`;
 
   function rec(id: string): Rec {
@@ -152,20 +188,23 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     r.token++; r.buffer = null;
     if (r.tries < 1) { r.tries++; r.state = 'queued'; return; }
     // One retry is spent. The fallback, when the entry has one and it is not what just failed, gets its own two tries.
-    if (!r.onFallback && r.entry && fallbackSource(r.entry, lookup)) { r.onFallback = true; r.tries = 0; r.state = 'queued'; return; }
+    if (!r.onFallback && r.entry && fallbackSource(r.entry, lookup) && !layeredFallback(r.entry, lookup)) { r.onFallback = true; r.tries = 0; r.state = 'queued'; return; }
     r.state = 'failed'; r.reason = reason; stats.failed++;
+    if (r.entry?.array) touch(r.entry.array.name);
     for (const fn of r.failed) fn(reason);
   }
   /** True when the result of a job started with (`token`, `at`) may still be used. */
   const current = (r: Rec, token: number, at: number) => !disposed && at === epoch && r.token === token && r.wanted;
 
   function startDownload(r: Rec) {
-    const entry = r.entry!, token = ++r.token, at = epoch;
+    const entry = r.entry!;
     const source = r.onFallback ? fallbackSource(entry, lookup)! : pickSource(entry, compression, lookup);
+    if (source.fallback && layeredFallback(entry, lookup)) { r.tries = 1; r.onFallback = true; fail(r, LAYERED_REASON); return; }
+    const token = ++r.token, at = epoch;
     r.state = 'loading'; r.kind = source.kind;
     if (source.fallback) r.onFallback = true;
     downloads++;
-    io.load(urlOf(source.file)).then(bytes => {
+    io.load(urlOf(source)).then(bytes => {
       downloads--;
       stats.loadedBytes += bytes.byteLength;
       if (!current(r, token, at)) { stats.dropped++; return; }
@@ -183,7 +222,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     const token = r.token, at = epoch, kind = r.kind, bytes = r.buffer!;
     r.buffer = null;
     decoding = true;
-    io.decode(kind, bytes, r.entry!).then(value => {
+    io.decode(kind, bytes, r.entry!, imageColorSpace(r.entry!, lookup)).then(value => {
       decoding = false;
       if (!current(r, token, at)) { stats.dropped++; io.discard(kind, value); return; }
       decoded.push({ rec: r, token, kind, value, bytes: io.gpuBytes(kind, value), heldUsed: -1, heldCap: 0 });
@@ -196,49 +235,84 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
   const ownerOf = (e: AssetEntry) => e.owner === 'env' ? 'env' as const : e.owner === 'char' ? 'char' as const : 'core' as const;
   function settle(d: Decoded) {
     const r = d.rec;
-    r.value = d.value; r.gpuBytes = d.bytes; r.state = 'ready'; r.generation++; r.tries = 0;
+    r.value = d.value; r.state = 'ready'; r.generation++; r.tries = 0;
     const layer = r.entry!.array;
-    if (layer) assemble(layer.name);
-    else { stats.residentBytes += d.bytes; io.upload(d.kind, d.value); }
+    // A layer stays on the CPU: the array it belongs to is what goes to the GPU, once, when all of it is here.
+    if (layer) { r.gpuBytes = 0; touch(layer.name); }
+    else { r.gpuBytes = d.bytes; stats.residentBytes += d.bytes; io.upload(d.kind, d.value); }
     for (const fn of r.ready) fn(r.value);
   }
 
-  // --- texture arrays: one GPU texture per name, rebuilt when a layer arrives or leaves. Its ledger row is named by
-  // generation, so the old texture stays counted until the frames that used it have finished.
+  // --- texture arrays: one GPU texture per name, rebuilt when the set of wanted layers changes and is whole again.
+  // Its ledger row is named by generation, so the old texture stays counted until the frames that used it have finished.
   function arrayRec(name: string): ArrayRec {
     let a = arrays.get(name);
-    if (!a) { a = { id: name, state: 'idle', value: null, generation: 0, wanted: false, bytes: 0 }; arrays.set(name, a); }
+    if (!a) { a = { id: name, state: 'idle', value: null, generation: 0, wanted: false, bytes: 0, dirty: false, heldUsed: -1, heldCap: 0 }; arrays.set(name, a); }
     return a;
   }
   const arrayRow = (name: string, generation: number) => `asset-array:${name}#${generation}`;
-  function layerCount(name: string) {
-    let layers = 0;
-    for (const e of entries.values()) if (e.array?.name === name) layers = Math.max(layers, e.array.layer + 1);
-    return layers;
+  /** A layer of `name` was asked for, arrived, failed or was let go. */
+  function touch(name: string) {
+    const a = arrayRec(name);
+    a.dirty = true; a.heldUsed = -1;
+    if (!a.value && a.state !== 'loading') a.state = 'loading';
   }
-  /** Reserves the next generation of an array at `bytes`. False when it does not fit: the array is left as it is. */
-  function reserveArray(name: string, bytes: number, entry: AssetEntry) {
-    return !ledger || ledger.reserve(arrayRow(name, arrayRec(name).generation + 1), bytes, ownerOf(entry));
-  }
-  function assemble(name: string) {
-    const a = arrayRec(name), layers = layerCount(name);
-    let first: THREE.Texture | null = null, pending = false;
-    const byLayer: (THREE.Texture | null)[] = [];
+  const need: { pending: boolean; failed: boolean; count: number; layers: THREE.Texture[]; owner: AssetEntry | null } = { pending: false, failed: false, count: 0, layers: [], owner: null };
+  /** Reads the wanted layers of `name` into `need`. True when they are a whole array: all here, layers 0..n-1, no layer twice. */
+  function wantedLayers(name: string): boolean {
+    need.pending = need.failed = false; need.count = 0; need.layers.length = 0; need.owner = null;
+    let twice = false;
     for (const e of entries.values()) {
       if (e.array?.name !== name) continue;
       const r = recs.get(e.id);
-      if (r?.state === 'ready') { byLayer[e.array.layer] = r.value as THREE.Texture; first ??= r.value as THREE.Texture; }
-      else if (r?.wanted && r.state !== 'failed') pending = true;
+      if (!r?.wanted) continue;
+      need.count++; need.owner ??= e;
+      if (r.state === 'failed') need.failed = true;
+      else if (r.state !== 'ready') need.pending = true;
+      else if (need.layers[e.array.layer]) twice = true;
+      else need.layers[e.array.layer] = r.value as THREE.Texture;
     }
-    const built = first ? buildArrayTexture(first, byLayer, layers) : null;
+    if (need.pending || need.failed || twice || !need.count || need.layers.length !== need.count) return false;
+    for (let i = 0; i < need.count; i++) if (!need.layers[i]) return false;
+    // The entry the array is named after may state how many layers the shader will index.
+    const stated = entries.get(name)?.meta?.layers;
+    return typeof stated !== 'number' || stated === need.count;
+  }
+  /**
+   * Brings a changed array in line with its wanted layers, inside this frame's upload slice (`room` bytes are left; a
+   * texture larger than a whole slice goes alone). Returns the bytes handed to the GPU, or -1 when it has to wait for
+   * room in the slice.
+   */
+  function refreshArray(name: string, a: ArrayRec, room: number): number {
+    // Refused by the ledger and nothing has moved since (a change of its layers clears the mark): still no room.
+    if (ledger && a.heldUsed >= 0 && ledger.used() >= a.heldUsed && ledger.capBytes === a.heldCap) return 0;
+    const whole = wantedLayers(name);
+    if (need.pending) { a.dirty = false; if (!a.value) a.state = 'loading'; return 0; }   // the last layer to land asks again
+    if (!need.count) {
+      // Nobody wants a layer any more: the texture goes.
+      a.dirty = false;
+      if (a.value) { retired.push(a.value); ledger?.release(arrayRow(name, a.generation)); a.value = null; a.generation++; }
+      stats.residentBytes -= a.bytes; a.bytes = 0; a.state = 'idle';
+      return 0;
+    }
+    const bytes = whole ? arrayTextureBytes(need.layers) : 0;
+    if (!bytes) {
+      // A layer failed, one is missing, or they disagree. What is on screen stays: the old texture, or the consumer's own.
+      a.dirty = false; a.state = a.value ? 'ready' : 'failed';
+      return 0;
+    }
+    if (bytes > room && room < UPLOAD_SLICE_BYTES) return -1;
+    if (ledger && !ledger.reserve(arrayRow(name, a.generation + 1), bytes, ownerOf(need.owner!))) {
+      a.heldUsed = ledger.used(); a.heldCap = ledger.capBytes;   // stays dirty: tried again once the ledger has moved
+      return 0;
+    }
+    const built = buildArrayTexture(need.layers[0], need.layers, need.count)!;
+    // The old generation's row is released here and stays counted until the GPU has finished the frames that read it.
     if (a.value) { retired.push(a.value); ledger?.release(arrayRow(name, a.generation)); }
-    stats.residentBytes -= a.bytes;
-    a.bytes = built ? gpuBytesOf('ktx2', built) : 0;
-    stats.residentBytes += a.bytes;
-    a.value = built; a.generation++;
-    a.state = built ? 'ready' : !first ? (pending ? 'loading' : 'idle') : 'failed';
-    if (built) io.upload('ktx2', built);
-    else ledger?.release(arrayRow(name, a.generation));
+    stats.residentBytes += bytes - a.bytes;
+    a.value = built; a.bytes = bytes; a.generation++; a.state = 'ready'; a.dirty = false; a.heldUsed = -1;
+    io.upload('ktx2', built);
+    return bytes;
   }
 
   // --- manifests
@@ -256,7 +330,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     for (const r of recs.values()) {
       if (!r.wanted || r.entry || r.state === 'failed') continue;
       const e = entries.get(r.id);
-      if (e) { r.entry = e; continue; }
+      if (e) { r.entry = e; if (e.array) touch(e.array.name); continue; }
       if (manifest !== 'ready') continue;
       // Unknown so far. A deferred list may hold it: lists that name a group the id sits under go first.
       const open = subs.filter(s => s.state === 'idle' || s.state === 'loading');
@@ -275,7 +349,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     if (s.state !== 'idle') return;
     s.state = 'loading';
     const at = epoch;
-    io.load(urlOf(s.entry.file)).then(bytes => {
+    io.load(urlOf(s.entry)).then(bytes => {
       stats.loadedBytes += bytes.byteLength;
       if (disposed || at !== epoch) { stats.dropped++; return; }
       const parsed = parseJson(bytes), problem = manifestProblem(parsed, false);
@@ -295,9 +369,11 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     manifestWaiters.clear();
   }
   function want(r: Rec, priority: number) {
+    const fresh = !r.wanted;
     r.wanted = true;
     if (priority > r.priority) r.priority = priority;
     if (r.state === 'idle') r.state = 'queued';
+    if (fresh && r.entry?.array) touch(r.entry.array.name);
   }
 
   return {
@@ -367,37 +443,45 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
       }
       // One upload slice: assets in arrival order until the slice is full or the time is spent. An asset larger than
       // a slice goes alone. Each reserves its bytes first; one that does not fit waits and lets the next one through.
+      // A layer of an array uploads nothing by itself and is taken at once.
       let slice = 0;
       for (let i = 0; i < decoded.length && io.now() - t0 < budgetMs; i++) {
         const d = decoded[i], entry = d.rec.entry!;
         if (d.rec.token !== d.token || !d.rec.wanted) { decoded.splice(i--, 1); stats.dropped++; io.discard(d.kind, d.value); continue; }
+        if (entry.array) { decoded.splice(i--, 1); settle(d); continue; }
         if (slice > 0 && slice + d.bytes > UPLOAD_SLICE_BYTES) break;
         if (ledger && d.heldUsed >= 0 && ledger.used() >= d.heldUsed && ledger.capBytes === d.heldCap) continue;
-        const fits = entry.array ? reserveArray(entry.array.name, d.bytes * layerCount(entry.array.name), entry)
-          : !ledger || ledger.reserve(ledgerName(d.rec.id), d.bytes, ownerOf(entry));
-        if (!fits) { d.heldUsed = ledger!.used(); d.heldCap = ledger!.capBytes; continue; }
+        if (ledger && !ledger.reserve(ledgerName(d.rec.id), d.bytes, ownerOf(entry))) { d.heldUsed = ledger.used(); d.heldCap = ledger.capBytes; continue; }
         decoded.splice(i--, 1);
         settle(d);
         slice += d.bytes;
         uploaded = true;
+      }
+      // Arrays whose layers changed, in the room the slice has left. Each is built and uploaded once, whole.
+      for (const [name, a] of arrays) {
+        if (!a.dirty) continue;
+        if (io.now() - t0 >= budgetMs) break;
+        const sent = refreshArray(name, a, UPLOAD_SLICE_BYTES - slice);
+        if (sent < 0) break;
+        if (sent > 0) { slice += sent; uploaded = true; }
       }
     },
     release(id) {
       const r = recs.get(id);
       if (!r || !r.wanted) return;
       r.wanted = false; r.token++; r.priority = 0; r.tries = 0; r.onFallback = false; r.buffer = null;
+      const layer = r.entry?.array;
       if (r.state === 'ready') {
-        const value = r.value, layer = r.entry?.array;
+        const value = r.value;
         r.value = null; r.generation++; r.state = 'idle';
-        if (layer) {
-          // The array is rebuilt without this layer when the smaller one fits; otherwise it keeps the old texture.
-          if (reserveArray(layer.name, r.gpuBytes * layerCount(layer.name), r.entry!)) assemble(layer.name);
-        } else { stats.residentBytes -= r.gpuBytes; ledger?.release(ledgerName(id)); }
+        if (!layer) { stats.residentBytes -= r.gpuBytes; ledger?.release(ledgerName(id)); }
         r.gpuBytes = 0;
         io.discard(r.kind, value);
       }
       if (r.state === 'failed') stats.failed--;
       r.state = 'idle'; r.reason = '';
+      // The next pump rebuilds the array from the layers still wanted, if they are a whole array; else it keeps its texture.
+      if (layer) touch(layer.name);
     },
     stats(): AssetStats {
       let pending = 0;
@@ -425,7 +509,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
         if (r.state === 'ready') { if (!r.entry?.array) ledger?.release(ledgerName(r.id)); io.discard(r.kind, r.value); }
         r.value = null; r.state = 'idle'; r.wanted = false; r.ready.clear(); r.failed.clear();
       }
-      for (const [name, a] of arrays) { if (a.value) { a.value.dispose(); ledger?.release(arrayRow(name, a.generation)); } a.value = null; a.state = 'idle'; a.bytes = 0; }
+      for (const [name, a] of arrays) { if (a.value) { a.value.dispose(); ledger?.release(arrayRow(name, a.generation)); } a.value = null; a.state = 'idle'; a.bytes = 0; a.dirty = false; }
       for (const t of retired) t.dispose();
       retired.length = 0;
       stats.residentBytes = 0;
@@ -440,24 +524,58 @@ function parseJson(bytes: ArrayBuffer): unknown {
 }
 
 type Mip = { data: Uint8Array; width: number; height: number };
-/**
- * One array texture from per-layer textures of equal size and format. A layer that has not arrived shows the first
- * ready layer's data until it does (zero bytes are not a valid block in every format). Null when the layers disagree.
- */
-export function buildArrayTexture(first: THREE.Texture, byLayer: readonly (THREE.Texture | null | undefined)[], layers: number): ArrayTexture | null {
-  const compressed = (first as THREE.CompressedTexture).isCompressedTexture === true;
-  const mipsOf = (t: THREE.Texture): Mip[] => compressed ? (t as THREE.CompressedTexture).mipmaps as unknown as Mip[]
-    : [{ data: (t.image as { data: Uint8Array }).data, width: (t.image as { width: number }).width, height: (t.image as { height: number }).height }];
-  const base = mipsOf(first);
+type Layers = readonly (THREE.Texture | null | undefined)[];
+const isCompressed = (t: THREE.Texture) => (t as THREE.CompressedTexture).isCompressedTexture === true;
+/** The levels a layer brings: every stored level of a compressed texture, the one image of a plain one. */
+function levelsOf(t: THREE.Texture): Mip[] {
+  if (isCompressed(t)) return (t as THREE.CompressedTexture).mipmaps as unknown as Mip[];
+  const image = t.image as { data: Uint8Array; width: number; height: number };
+  return [{ data: image.data, width: image.width, height: image.height }];
+}
+/** Levels of a full chain down to 1x1, as three allocates for a texture whose levels it generates. */
+const fullChain = (w: number, h: number) => Math.floor(Math.log2(Math.max(w, h, 1))) + 1;
+/** The first `n` layers, when all are there and share one format, size and level count. Null otherwise. */
+function agreeing(byLayer: Layers, n: number): Mip[] | null {
+  const first = byLayer[0];
+  if (!first || n < 1) return null;
+  const base = levelsOf(first);
   if (!base.length || !base[0].data) return null;
-  for (const t of byLayer) {
-    if (!t) continue;
-    const m = mipsOf(t);
-    if (t.format !== first.format || m.length !== base.length || m.some((level, i) => level.data.byteLength !== base[i].data.byteLength || level.width !== base[i].width)) return null;
+  for (let l = 1; l < n; l++) {
+    const t = byLayer[l];
+    if (!t || t.format !== first.format || t.type !== first.type || isCompressed(t) !== isCompressed(first)) return null;
+    const m = levelsOf(t);
+    if (m.length !== base.length) return null;
+    for (let i = 0; i < m.length; i++) {
+      if (!m[i].data || m[i].data.byteLength !== base[i].data.byteLength || m[i].width !== base[i].width || m[i].height !== base[i].height) return null;
+    }
   }
+  return base;
+}
+/**
+ * GPU bytes of the array texture buildArrayTexture makes of these layers, every level included. Compressed levels are
+ * counted as stored (whole blocks). A plain array has its levels generated, so the chain runs down to 1x1. Zero when
+ * the layers cannot share a texture.
+ */
+export function arrayTextureBytes(byLayer: Layers): number {
+  const base = agreeing(byLayer, byLayer.length);
+  if (!base) return 0;
+  const n = byLayer.length, w = base[0].width, h = base[0].height;
+  if (isCompressed(byLayer[0]!)) return base.reduce((sum, level) => sum + level.data.byteLength, 0) * n;
+  return textureBytes(w, h, n, 1, 1, base[0].data.byteLength / (w * h), fullChain(w, h));
+}
+/**
+ * One array texture from `layers` per-layer textures of equal size and format; `first` is layer 0. Null when a layer
+ * is missing or the layers disagree: an array is whole or it is not built (a layer is never filled in with another's
+ * data).
+ */
+export function buildArrayTexture(first: THREE.Texture, byLayer: Layers, layers: number): ArrayTexture | null {
+  if (byLayer[0] !== first) return null;
+  const base = agreeing(byLayer, layers);
+  if (!base) return null;
+  const compressed = isCompressed(first);
   const levels = base.map((level, i) => {
     const data = new Uint8Array(level.data.byteLength * layers);
-    for (let l = 0; l < layers; l++) data.set(mipsOf(byLayer[l] ?? first)[i].data, l * level.data.byteLength);
+    for (let l = 0; l < layers; l++) data.set(levelsOf(byLayer[l]!)[i].data, l * level.data.byteLength);
     return { data, width: level.width, height: level.height };
   });
   let out: ArrayTexture;
@@ -476,7 +594,10 @@ export function buildArrayTexture(first: THREE.Texture, byLayer: readonly (THREE
   return out;
 }
 
-/** GPU bytes of a decoded value: texture levels as stored, or the vertex and index data of a model. */
+/**
+ * GPU bytes of a decoded value: every level of a texture (stored levels as they are, generated ones down to 1x1), or
+ * the vertex and index data of a model.
+ */
 export function gpuBytesOf(kind: AssetKind, value: unknown): number {
   if (kind === 'bin' || !value) return 0;
   if (kind === 'glb') {
@@ -498,12 +619,16 @@ export function gpuBytesOf(kind: AssetKind, value: unknown): number {
     });
     return total;
   }
-  const t = value as THREE.CompressedTexture;
-  if (t.isCompressedTexture) return (t.mipmaps as unknown as Mip[]).reduce((sum, m) => sum + m.data.byteLength, 0);
-  const image = (value as THREE.Texture).image as { width?: number; height?: number; data?: ArrayBufferView } | undefined;
-  if (image?.data) return image.data.byteLength;
-  // An uploaded bitmap is RGBA8 with a full mip chain.
-  return Math.ceil((image?.width ?? 0) * (image?.height ?? 0) * 4 * 4 / 3);
+  const t = value as THREE.Texture;
+  // Compressed levels cannot be generated: what is stored is what is allocated, in whole blocks.
+  if (isCompressed(t)) return ((t as THREE.CompressedTexture).mipmaps as unknown as Mip[]).reduce((sum, m) => sum + m.data.byteLength, 0);
+  const image = t.image as { width?: number; height?: number; depth?: number; data?: ArrayBufferView } | undefined;
+  const w = image?.width ?? 0, h = image?.height ?? 0, layers = image?.depth ?? 1;
+  if (!w || !h) return 0;
+  // Raw pixels state their own size per texel; an uploaded bitmap is RGBA8. Generated levels run down to 1x1.
+  const texel = image?.data ? image.data.byteLength / (w * h * layers) : 4;
+  const levels = t.mipmaps?.length ? t.mipmaps.length : t.generateMipmaps ? fullChain(w, h) : 1;
+  return textureBytes(w, h, layers, 1, 1, texel, levels);
 }
 
 type RendererLike = { initTexture?(texture: THREE.Texture): void };
@@ -523,7 +648,7 @@ function browserIO(renderer: unknown, ktx2: KTX2Loader, root: () => string): Ass
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return response.arrayBuffer();
     },
-    async decode(kind, bytes, entry) {
+    async decode(kind, bytes, entry, colorSpace) {
       if (kind === 'bin') return bytes;
       if (kind === 'glb') {
         if (!gltf) { detect(); gltf = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).setKTX2Loader(ktx2); }
@@ -536,7 +661,6 @@ function browserIO(renderer: unknown, ktx2: KTX2Loader, root: () => string): Ass
         return new Promise((resolve, reject) => ktx2.parse(bytes, resolve, reject));
       }
       const bitmap = await createImageBitmap(new Blob([bytes]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
-      const srgb = entry.meta?.colorSpace === 'srgb';
       if (entry.array) {
         // A layer of an array has to be raw pixels: the array is assembled on the CPU.
         const canvas = new OffscreenCanvas(bitmap.width, bitmap.height), ctx = canvas.getContext('2d', { willReadFrequently: true })!;
@@ -544,12 +668,12 @@ function browserIO(renderer: unknown, ktx2: KTX2Loader, root: () => string): Ass
         const pixels = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
         bitmap.close();
         const layer = new THREE.DataTexture(new Uint8Array(pixels.data.buffer), pixels.width, pixels.height, THREE.RGBAFormat, THREE.UnsignedByteType);
-        layer.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        layer.colorSpace = colorSpace;
         return layer;
       }
       const texture = new THREE.Texture(bitmap);
       texture.flipY = false;
-      texture.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      texture.colorSpace = colorSpace;
       texture.needsUpdate = true;
       return texture;
     },
