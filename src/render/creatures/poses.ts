@@ -6,10 +6,11 @@
 // for distant animals) and crossfaded by the animator.
 import type { CallKind, LifeStage, Mood } from '../../types';
 import type { Cues } from './social';
-import { B, PI, LIMB, POSE_SIZE, bodyMass, createPose, blendPose, type Pose } from './rig';
+import { ARM_ABDUCT, B, PI, LIMB, POSE_SIZE, bodyMass, createPose, blendPose, type Pose } from './rig';
 import { hyp2 } from '../fastmath';
 import { Listen, PatrolRole } from './patrol';
-import { PERCH } from './perch';
+import { CLIMB_BOB, CLIMB_CHEST_REST, PERCH, climbChestTarget, climbPull } from './perch';
+import { loadRoll, smoothstep, speedScale, stanceEnd, swingCurve, type SwingOffsets } from './gait';
 
 export const PROP = { none: 0, fruit: 1, meat: 2, branch: 3, sponge: 4, leaves: 5 } as const;
 
@@ -61,6 +62,12 @@ export interface PoseCtx {
    * (perch.ts NEST_BUILD_S over the simulated seconds per real second). Under NEST_BRIEF_S the builder makes one or
    * two reaches and no more; absent, the building of stage W12. */
   span?: number;
+  /** Optional (C2, PLAN-FABLE-CHAR-MOTION §1.5): draw the refined gait of gait.ts — the early-peak swing, knuckle roll
+   * and heel-off about a contact that stays put (gait.ts stanceEnd), sway and bob scaled by speed, the chest rolled
+   * toward the loaded side, and a climb with the chest against the bark (perch.ts). Absent or false, every clip is
+   * drawn as before C2, bit for bit. The creature layer turns it on together with the contact pass that passes
+   * stanceEnd's offset to gait.ts stepLock (the lock then pins the contact, not the wrist or ankle). */
+  gaitV2?: boolean;
 }
 export type Clip = (w: Pw, c: PoseCtx) => void;
 
@@ -681,42 +688,98 @@ export function gaitFrequency(g: Gait, speedU: number) {
     default: return clamp(0.85 + speedU * 0.85, 0.85, 2.4);
   }
 }
-const cycle = { dz: 0, dy: 0, inStance: 0 };
-function limbCycle(phase: number, offset: number, duty: number, sweep: number, lift: number) {
+const cycle = { dz: 0, dy: 0, inStance: 0, sp: 0, s: 0 };
+const SWING: SwingOffsets = { dy: 0, dz: 0 };
+/** One limb's place in its cycle: stance sweeps back linearly (sp: stance progress 0..1); the swing (s: swing progress
+ * 0..1) follows gait.ts swingCurve with the C2 gait (early-peak lift, quintic reach), the cubic arc of before without. */
+function limbCycle(phase: number, offset: number, duty: number, sweep: number, lift: number, v2: boolean) {
   const p = ((phase - offset) % 1 + 1) % 1;
-  const s = (p - duty) / (1 - duty);
-  cycle.dz = sweep * (p < duty ? 0.5 - p / duty : -0.5 + s * s * (3 - 2 * s));
-  cycle.dy = p < duty ? 0 : lift * sin(Math.PI * s);
-  cycle.inStance = p < duty ? 1 : 0;
+  if (!v2) {
+    const s = (p - duty) / (1 - duty);
+    cycle.dz = sweep * (p < duty ? 0.5 - p / duty : -0.5 + s * s * (3 - 2 * s));
+    cycle.dy = p < duty ? 0 : lift * sin(Math.PI * s);
+    cycle.inStance = p < duty ? 1 : 0;
+    cycle.sp = p < duty ? p / duty : 1; cycle.s = p < duty ? 0 : s;
+    return cycle;
+  }
+  if (p < duty) { cycle.sp = p / duty; cycle.s = 0; cycle.dz = sweep * (0.5 - cycle.sp); cycle.dy = 0; cycle.inStance = 1; return cycle; }
+  cycle.sp = 1; cycle.s = (p - duty) / (1 - duty);
+  swingCurve(cycle.s, lift, sweep, SWING);
+  cycle.dz = SWING.dz; cycle.dy = SWING.dy; cycle.inStance = 0;
   return cycle;
+}
+/** Stance weight of a limb for the load roll: 1 through the stance, eased in and out over its first and last 8%. */
+function stanceLoad(inStance: number, sp: number, forced: boolean): number {
+  if (!inStance) return forced ? 1 : 0;
+  return smoothstep(0, 0.08, sp) * (1 - smoothstep(0.92, 1, sp));
+}
+const END = new Float64Array(3);   // gait.ts stanceEnd: end pitch, target dy, dz
+/**
+ * The knuckle-walking fingers of a hand pitched `pitch` about body X (its end lock), held at their stance orientation:
+ * the hand's frame is turned ARM_ABDUCT about Z (rig.ts ARM_FIX), so the counter-turn is about that tilted axis, not
+ * the finger's own X. Writes the MCP joint's Euler (XYZ, the rig's order: matrix Rx·Ry·Rz) of
+ * Rz(σA)·Rx(−pitch)·Rz(−σA)·Rx(−KNUCKLE_EXTEND), σ = +1 for the left hand.
+ */
+function rollFingers(w: Pw, side: 0 | 1, pitch: number) {
+  const a = side ? -ARM_ABDUCT : ARM_ABDUCT, ca = cos(a), sa = sin(a), c = cos(-pitch), s = sin(-pitch), k = 1 - c;
+  // Rotation by −pitch about n = (cos a, sin a, 0) (Rodrigues), then Rx(−KNUCKLE_EXTEND).
+  const r11 = c + k * ca * ca, r12 = k * ca * sa, r13 = s * sa, r22 = c + k * sa * sa, r23 = -s * ca, r32 = s * ca, r33 = c;
+  const cf = cos(-KNUCKLE_EXTEND), sf = sin(-KNUCKLE_EXTEND);
+  const m11 = r11, m12 = r12 * cf + r13 * sf, m13 = -r12 * sf + r13 * cf;
+  const m23 = -r22 * sf + r23 * cf, m33 = -r32 * sf + r33 * cf;
+  w.r(side ? B.fingR : B.fingL, Math.atan2(-m23, m33), Math.asin(clamp(m13, -1, 1)), Math.atan2(-m12, m11));
 }
 const WALK_OFF = new Float32Array(4);
 const GALLOP_OFF = new Float32Array([0.5, 0.6, 0, 0.1]); // transverse-like gallop (design assumption: no chimp-specific source)
-/** sway scales the walk's lateral sway and vertical bob (1 = the ordinary walk); liftK the swing height. */
-function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, liftK0 = 1) {
+/** sway scales the walk's lateral sway and vertical bob (1 = the ordinary walk); liftK the swing height; roll 0 for
+ * hands that grip what they step on (no knuckle roll; C2 gait only). */
+function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, liftK0 = 1, roll = 1) {
   const f = c.freq > 0 ? c.freq : gaitFrequency(gallop ? 'gallop' : sneak ? 'sneak' : 'walk', c.speedU);
   const duty = gallop ? 0.38 : sneak ? 0.66 : 0.62;
   // Stance sweep = stride × duty: with the phase driven by distance ÷ stride the planted limb moves back in body
   // space exactly as fast as the body moves forward (gait.ts).
   const sweep = c.stride > 0 ? c.stride * duty : clamp(c.speedU * duty / f, 0, gallop ? 0.62 : 0.48);
-  const ph = c.phase;
+  const ph = c.phase, v2 = c.gaitV2 === true;
   const lim = c.injury > 0.25 ? clamp((c.injury - 0.25) * 1.6, 0, 1) : 0; // limp on the right hind
   const low = sneak ? 0.35 : gallop ? 0.15 : 0;
   quadStance(w, c, low);
   // Walk footfalls from the individual limb phase (lateral or diagonal sequence) [M, Finestone et al. 2018].
   const off = gallop ? GALLOP_OFF : (WALK_OFF[0] = c.lp, WALK_OFF[1] = (c.lp + 0.5) % 1, WALK_OFF[2] = 0, WALK_OFF[3] = 0.5, WALK_OFF);
   const liftK = (1 - 0.4 * c.lapse) * liftK0 * (1 - c.settle); // time-lapse: lower, quicker swings; stopped: the swing comes down
+  let loadL = 0, loadR = 0;
   for (let l = 0; l < 4; l++) {
     let sw = sweep * (l < 2 ? 1 : 0.95);
     if (l === 3) sw *= 1 - lim * 0.55;
-    const { dz, dy, inStance } = limbCycle(ph, off[l], duty, sw, liftK * (gallop ? l < 2 ? 0.13 : 0.12 : l < 2 ? 0.075 : 0.07) * (l === 3 ? 1 - lim * 0.5 : 1));
-    const stance = inStance || c.settle > 0.9 ? 1 : 0; // a settled limb is on the ground wherever its swing had reached
+    const { dz, dy, inStance, sp, s } = limbCycle(ph, off[l], duty, sw, liftK * (gallop ? l < 2 ? 0.13 : 0.12 : l < 2 ? 0.075 : 0.07) * (l === 3 ? 1 - lim * 0.5 : 1), v2);
+    const forced = !inStance && c.settle > 0.9;
+    const stance = inStance || forced ? 1 : 0; // a settled limb is on the ground wherever its swing had reached
     const reachZ = gallop ? (l < 2 ? 0.08 : -0.04) : 0;
-    w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? 0.13 : 0.08) + dy, (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ, 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
+    if (!v2) {
+      w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? 0.13 : 0.08) + dy, (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ, 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
+      w.v[PI.contact + l] = stance;
+      if (l < 2 && !stance) w.r(l ? B.handR : B.handL, -dy * 3, 0, 0);
+      if (l >= 2 && !stance) w.r(l === 2 ? B.footL : B.footR, dy * 4, 0, 0);
+      continue;
+    }
+    // A standing animal plants flat: the roll and the heel-off go with the walk (and none on a limb set down mid-swing).
+    stanceEnd(l < 2, inStance === 1, sp, s, (1 - c.settle) * (l < 2 ? roll : 1) * (forced ? 0 : 1), END);
+    w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? 0.13 : 0.08) + dy + END[1], (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ + END[2], 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
     w.v[PI.contact + l] = stance;
-    if (l < 2 && !stance) w.r(l ? B.handR : B.handL, -dy * 3, 0, 0);
-    if (l >= 2 && !stance) w.r(l === 2 ? B.footL : B.footR, dy * 4, 0, 0);
+    if (l < 2) {
+      // The fingers stay flat on the ground while the hand rolls over them (the MCP extends by the hand's pitch).
+      w.a(l ? B.handR : B.handL, (stance ? 0 : -dy * 3) + END[0]);
+      if (END[0] !== 0 && roll > 0) rollFingers(w, l ? 1 : 0, END[0]);
+    } else {
+      // (No toes-down pitch through the swing as before C2: that put the toes of a swinging foot level with the planted
+      // soles a quarter of the way through the swing. The foot carries only its fading toe-off pitch.)
+      w.a(l === 2 ? B.footL : B.footR, END[0]);
+      if (END[0] !== 0) w.a(l === 2 ? B.toeL : B.toeR, -END[0]);
+    }
+    const ld = stanceLoad(inStance, sp, forced);
+    if (l % 2) loadR += 0.5 * ld; else loadL += 0.5 * ld;
   }
+  // Chest roll toward the side carrying more weight.
+  if (v2) w.a(B.chest, 0, 0, loadRoll(loadL, loadR));
   const s1 = sin(ph * TAU), c2 = cos(ph * TAU * 2);
   if (gallop) {
     // Bounding spine flexion, big vertical excursion, head low and forward.
@@ -724,7 +787,8 @@ function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, 
     w.a(B.hips, 0.2 * sin(ph * TAU)).a(B.spine, -0.12 * sin(ph * TAU)).a(B.chest, -0.1 * sin(ph * TAU + 0.5));
     w.a(B.neck, 0.1 + 0.1 * sin(ph * TAU)).a(B.head, 0.05);
   } else {
-    const s = s1 * sway, b = c2 * sway;
+    // C2: sway, bob and counter-rotation grow with speed (gait.ts speedScale): a slow walk is nearly level.
+    const k = v2 ? speedScale(c.speedU) : 1, s = s1 * sway * k, b = c2 * sway * k;
     w.v[PI.root + 1] += -0.012 * b - lim * 0.025 * Math.max(0, sin(ph * TAU + 1.6));
     w.v[PI.root] += 0.012 * s;
     w.a(B.hips, 0, 0, 0.05 * s + lim * 0.06).a(B.spine, 0, 0.05 * s, 0).a(B.chest, 0, -0.07 * s, 0.03 * s);
@@ -735,19 +799,28 @@ function bipedGait(w: Pw, c: PoseCtx, swagger: number) {
   const f = c.freq > 0 ? c.freq : gaitFrequency('biped', c.speedU);
   const duty = 0.6;
   const sweep = c.stride > 0 ? c.stride * duty : clamp(c.speedU * duty / f, 0, 0.36);
-  const ph = c.phase;
+  const ph = c.phase, v2 = c.gaitV2 === true;
   standBiped(w, c, 0.6);
   w.r(B.hips, 0.42).r(B.spine, 0.06).r(B.chest, 0.02);
   for (let i = 0; i < 2; i++) {
-    const { dz, dy, inStance } = limbCycle(ph, i * 0.5, duty, sweep, (0.09 + swagger * 0.04) * (1 - 0.4 * c.lapse) * (1 - c.settle));
-    w.ik(LIMB.legL + i, (i ? -0.12 : 0.12) * (1 + swagger * 0.4), 0.08 + dy, 0.02 + dz, 1, 1);
-    w.v[PI.contact + LIMB.legL + i] = inStance || c.settle > 0.9 ? 1 : 0;
+    const { dz, dy, inStance, sp, s } = limbCycle(ph, i * 0.5, duty, sweep, (0.09 + swagger * 0.04) * (1 - 0.4 * c.lapse) * (1 - c.settle), v2);
+    if (!v2) {
+      w.ik(LIMB.legL + i, (i ? -0.12 : 0.12) * (1 + swagger * 0.4), 0.08 + dy, 0.02 + dz, 1, 1);
+      w.v[PI.contact + LIMB.legL + i] = inStance || c.settle > 0.9 ? 1 : 0;
+      continue;
+    }
+    const forced = !inStance && c.settle > 0.9;
+    stanceEnd(false, inStance === 1, sp, s, forced ? 0 : 1 - c.settle, END);
+    w.ik(LIMB.legL + i, (i ? -0.12 : 0.12) * (1 + swagger * 0.4), 0.08 + dy + END[1], 0.02 + dz + END[2], 1, 1);
+    w.v[PI.contact + LIMB.legL + i] = inStance || forced ? 1 : 0;
+    if (END[0] !== 0) w.a(i ? B.footR : B.footL, END[0]).a(i ? B.toeR : B.toeL, -END[0]);
   }
-  const s1 = sin(ph * TAU);
-  // Swagger: shoulders hunched, arms held out and swung, whole body rocking.
-  w.v[PI.root] += s1 * (0.02 + swagger * 0.045);
-  w.v[PI.root + 1] += -0.015 * cos(ph * TAU * 2);
-  w.a(B.hips, 0, 0, s1 * (0.05 + swagger * 0.1)).a(B.chest, 0, -s1 * 0.15, -s1 * 0.05);
+  const s1 = sin(ph * TAU), k = v2 ? speedScale(c.speedU) : 1;
+  // Swagger: shoulders hunched, arms held out and swung, whole body rocking (C2: the swagger's own rocking is a display
+  // and keeps its size; the walk's sway and bob grow with speed).
+  w.v[PI.root] += s1 * (0.02 * k + swagger * 0.045);
+  w.v[PI.root + 1] += -0.015 * k * cos(ph * TAU * 2);
+  w.a(B.hips, 0, 0, s1 * (0.05 * k + swagger * 0.1)).a(B.chest, 0, -s1 * 0.15, -s1 * 0.05);
   w.r(B.clavL, 0, 0, 0.15 * swagger).r(B.clavR, 0, 0, -0.15 * swagger);
   w.r(B.uarmL, -s1 * (0.35 + swagger * 0.2) - 0.1, 0, 0.3 + swagger * 0.35).r(B.farmL, -0.5 - swagger * 0.2);
   w.r(B.uarmR, s1 * (0.35 + swagger * 0.2) - 0.1, 0, -0.3 - swagger * 0.35).r(B.farmR, -0.5 - swagger * 0.2);
@@ -760,11 +833,19 @@ function climbCycle(w: Pw, c: PoseCtx, moving: number) {
   // Vertical body hugging the trunk (at +Z). Lateral-sequence climbing with limb phase ~0.46, duty 0.63 (about 2.5
   // limbs holding on at once) [M, Neufuss et al. 2018]; the creature layer drives the phase by height climbed, so
   // descending runs the cycle backwards and the animal goes down feet first.
-  const ph = c.phase, duty = 0.63;
-  w.root(0, 0.45, -0.02);
-  w.r(B.hips, -0.25).r(B.spine, 0.06).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
-  const reachY = (c.stride > 0 ? c.stride : 0.55) * duty * moving;
+  const ph = c.phase, duty = 0.63, v2 = c.gaitV2 === true;
   const lp = 0.36 + 0.2 * c.seed; // 0.46 ± 0.1 by individual
+  if (v2) {
+    // C2: the chest against the bark (perch.ts climbChestTarget): off it while the arms pull, against it between pulls.
+    // The root moves by what takes the chest front from where this trunk posture has it to the target. The hips lean
+    // back and the spine curls a little more than before, so the belly stays off the bark while the chest is on it.
+    w.root(0, 0.45, -0.02 + climbChestTarget(climbPull(ph, lp, duty) * moving) - CLIMB_CHEST_REST);
+    w.r(B.hips, -0.45).r(B.spine, 0.35).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
+  } else {
+    w.root(0, 0.45, -0.02);
+    w.r(B.hips, -0.25).r(B.spine, 0.06).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
+  }
+  const reachY = (c.stride > 0 ? c.stride : 0.55) * duty * moving;
   for (let l = 0; l < 4; l++) {
     const arm = l < 2;
     const phase = ((ph - (arm ? lp : 0) - (l % 2) * 0.5) % 1 + 1) % 1;
@@ -778,7 +859,7 @@ function climbCycle(w: Pw, c: PoseCtx, moving: number) {
   w.r(B.handL, -1.4, 0, 0.4).r(B.handR, -1.4, 0, -0.4);
   w.r(B.footL, -0.9, 0.5, 0).r(B.footR, -0.9, -0.5, 0);
   grip(w, 0); grip(w, 1);
-  w.v[PI.root + 1] += sin(ph * TAU * 2) * 0.02 * moving;
+  w.v[PI.root + 1] += sin(ph * TAU * 2) * (v2 ? CLIMB_BOB : 0.02) * moving;
   w.a(B.hips, 0, 0, sin(ph * TAU) * 0.08 * moving).a(B.chest, 0, sin(ph * TAU) * 0.1 * moving);
 }
 
@@ -1007,7 +1088,7 @@ export const CLIPS: Record<string, Clip> = {
   // cycle by the distance moved), a little crouched, with hands and feet closed round what they step on instead of
   // the walk's knuckles and flat soles, and the head up to look where it goes.
   clamber(w, c) {
-    quadGait(w, c, false, false, 0.8, 1.25);
+    quadGait(w, c, false, false, 0.8, 1.25, 0);
     grip(w, 0, 0.85); grip(w, 1, 0.85); toeGrip(w);
     w.v[PI.root + 1] -= 0.03;
     w.a(B.neck, -0.14).a(B.head, -0.08);

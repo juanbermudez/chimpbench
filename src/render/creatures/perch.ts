@@ -4,6 +4,7 @@
 // wild chimpanzees arrange themselves on a branch, how long a resting posture lasts or how often each is taken (Hunt
 // 1992 there gives sitting and arm-hanging as postures that occur, not these shares). Render only: nothing reads or
 // writes the World.
+import { Vector3 } from 'three';
 import { hash01 } from './util';
 import { hashUnit } from './secondary';
 
@@ -403,4 +404,108 @@ export const CROWN_TURN_MAX = 3;
 export function crownTurn(prev: number, heading: number, dt: number, max = CROWN_TURN_MAX): number {
   const d = Math.atan2(Math.sin(heading - prev), Math.cos(heading - prev)), lim = max * Math.max(0, dt);
   return d > lim ? prev + lim : d < -lim ? prev - lim : heading;
+}
+
+// ---- Climbing against the bark (C2-C, PLAN-FABLE-CHAR-MOTION §1.5) ----
+// The creature layer puts a climbing body CLIMB_BARK_Z body lengths from the bark (creatures.ts: the trunk radius plus
+// 0.15 · size) and the hands and feet on the bark. These place the chest against it. Stylization: no source gives a
+// chimpanzee's chest-to-bark distance; the plan's figures are design values.
+/** Bark plane in a climbing body's space (body lengths along +Z, the way the rig climbs). Mirrors creatures.ts. */
+export const CLIMB_BARK_Z = 0.15;
+/** Where the front of the chest is relative to the bark (body lengths, + into the bark) in poses.ts climbCycle's trunk
+ * posture with its root at z = −0.02. Measured through the rig and the body's chest ellipsoids for adults of both sexes
+ * (tests/render-perch; the female chest sits about 0.6 cm further from the bark than the male's), and set between
+ * them, so that both average inside 3 to 6 cm from the bark while climbing. */
+export const CLIMB_CHEST_REST = -0.0956;
+/**
+ * How hard the arms pull at gait phase `phase` (0..1): the mean of the two arms, each sin² over its own stance (arm
+ * phase as climbCycle: offset lp, the right arm half a cycle on), 0 while it swings. Mean over a cycle: duty / 2.
+ */
+export function climbPull(phase: number, lp: number, duty: number): number {
+  // (Both arms written out, no loop: small enough for V8 to inline, so the number it returns is not boxed.)
+  const l = ((phase - lp) % 1 + 1) % 1, r = ((phase - lp - 0.5) % 1 + 1) % 1;
+  const sl = l < duty ? Math.sin(Math.PI * l / duty) : 0, sr = r < duty ? Math.sin(Math.PI * r / duty) : 0;
+  return 0.5 * (sl * sl + sr * sr);
+}
+/** Chest-to-bark target (body lengths, signed: − outside the bark): −0.02 − 0.05 · pull. The chest comes off the bark
+ * as the arms pull the body up and settles against it between pulls. */
+export function climbChestTarget(pull: number): number { return -0.02 - 0.05 * pull; }
+/** Vertical bob of a climbing body (body lengths, amplitude), twice per cycle. */
+export const CLIMB_BOB = 0.05;
+/** Seconds the limbs take to attach to the bark, and the most the IK weight may change in one frame. */
+// (Hot functions read private copies: under tsx a read of an exported const inside a function is boxed.)
+const ATTACH_SEC = 0.5, ATTACH_STEP = 0.2;
+export const ATTACH_S = ATTACH_SEC, ATTACH_MAX_STEP = ATTACH_STEP;
+/**
+ * One frame of the climb attach weight held in w[o] (0 free .. 1 on the bark): toward 1 while `on`, toward 0 otherwise,
+ * at 1 / ATTACH_S a second and never more than ATTACH_MAX_STEP in one frame (a long frame does not snap the limbs on).
+ * In place, per animal slot: nothing returned, nothing boxed.
+ */
+export function stepAttach(w: Float64Array | Float32Array, o: number, on: boolean, dt: number): void {
+  if (!(dt > 0)) return;
+  const step = dt / ATTACH_SEC < ATTACH_STEP ? dt / ATTACH_SEC : ATTACH_STEP, v = w[o];
+  w[o] = on ? (v + step > 1 ? 1 : v + step) : (v - step < 0 ? 0 : v - step);
+}
+/** The attach weight eased for the IK (smoothstep): its frame-to-frame change is at most 1.5 × the raw weight's. */
+export function attachEase(w: number): number { const t = w < 0 ? 0 : w > 1 ? 1 : w; return t * t * (3 - 2 * t); }
+
+// ---- The perch support frame with the environment's branch motion (C2-C; WoodQueries.branchOffset) ----
+/** Any {x, y, z} (three.js Vector3 fits). */
+export interface Vec3Like { x: number; y: number; z: number }
+/**
+ * E1's locked WoodQueries.branchOffset (env-contract.ts), so the environment's method is passed as it is: writes how far
+ * the branch has moved from rest at `u` along it into `out` (m) and how its tangent turned into `tangentDelta`, both
+ * with `.set()`, so they must be real Vector3s. `previous` true asks for the offset of the frame before instead of this
+ * frame's. Returns false, with out and tangentDelta zero, when the branch does not move.
+ */
+export type BranchOffset = (treeId: number, seed: number, out: Vector3, u?: number, previous?: boolean, tangentDelta?: Vector3) => boolean;
+/** A branch support frame (creatures.ts BranchFrame fits): rest centre on the axis, the seat on top, unit axis, normal
+ * and lateral, the radius in axisRadius.w, yaw and pitch of the axis. */
+export interface SupportFrame {
+  center: Vec3Like; top: Vec3Like; axis: Vec3Like; normal: Vec3Like; lateral: Vec3Like;
+  axisRadius: { w: number }; yaw: number; pitch: number;
+}
+/** Vector3s the offsets are read into, made once per caller and reused every frame: this frame's offset, the
+ * environment's offset of the frame before (zero when it has none or the branch is still) and the tangent change. */
+export interface BranchOffsetScratch { readonly off: Vector3; readonly prev: Vector3; readonly tan: Vector3 }
+export function branchOffsetScratch(): BranchOffsetScratch { return { off: new Vector3(), prev: new Vector3(), tan: new Vector3() }; }
+/**
+ * Applies the branch's motion to a valid support frame ONCE: the offset moves the rest centre, the tangent change turns
+ * the axis (renormalized), and normal, lateral, the seat on top (centre + normal · (r + 0.04)), yaw and pitch are
+ * recomputed from them. Call it once per frame after the rest frame is read (creatures.ts readBranch), before anything
+ * uses the frame. Absent hook: nothing is touched. A hook that returns false or a non-finite offset: the frame is
+ * untouched, bit for bit, and `s.prev` is zero. Otherwise `s.prev` is the environment's previous-frame offset (asked
+ * with previous = true; zero if it has none), for callers that want the branch's speed. Returns true when the frame
+ * moved. No allocation.
+ */
+export function applyBranchOffset(f: SupportFrame, tree: number, seed: number, u: number, offset: BranchOffset | undefined, s: BranchOffsetScratch): boolean {
+  if (!offset) return false;
+  const o = s.off, t = s.tan, p = s.prev;
+  // (Zeroed first: tangentDelta is optional in the contract, so a hook may leave it unwritten.)
+  o.set(0, 0, 0); t.set(0, 0, 0);
+  if (!offset(tree, seed, o, u, false, t) || !Number.isFinite(o.x + o.y + o.z + t.x + t.y + t.z)) { p.set(0, 0, 0); return false; }
+  p.set(0, 0, 0);
+  if (!offset(tree, seed, p, u, true) || !Number.isFinite(p.x + p.y + p.z)) p.set(0, 0, 0);
+  const { center: c, top, axis: a, normal: n, lateral: l } = f;
+  let ax = a.x + t.x, ay = a.y + t.y, az = a.z + t.z;
+  const al = Math.sqrt(ax * ax + ay * ay + az * az);
+  // A tangent change that cancels the axis (never from a real branch) keeps the rest axis.
+  if (al > 1e-9) { ax /= al; ay /= al; az /= al; } else { ax = a.x; ay = a.y; az = a.z; }
+  // The normal is "up" with its axial part removed; an axis this steep has no stable up (readBranch refuses > 0.9).
+  let nx = -ax * ay, ny = 1 - ay * ay, nz = -az * ay;
+  const nl = Math.sqrt(nx * nx + ny * ny + nz * nz);
+  if (!(nl > 0.2)) return false;
+  nx /= nl; ny /= nl; nz /= nl;
+  c.x += o.x; c.y += o.y; c.z += o.z;
+  a.x = ax; a.y = ay; a.z = az;
+  n.x = nx; n.y = ny; n.z = nz;
+  // lateral = normal × axis
+  let lx = ny * az - nz * ay, ly = nz * ax - nx * az, lz = nx * ay - ny * ax;
+  const ll = Math.sqrt(lx * lx + ly * ly + lz * lz) || 1;
+  lx /= ll; ly /= ll; lz /= ll;
+  l.x = lx; l.y = ly; l.z = lz;
+  const r = f.axisRadius.w + 0.04;
+  top.x = c.x + nx * r; top.y = c.y + ny * r; top.z = c.z + nz * r;
+  f.yaw = Math.atan2(ax, az); f.pitch = -Math.asin(ay < -1 ? -1 : ay > 1 ? 1 : ay);
+  return true;
 }
