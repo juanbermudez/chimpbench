@@ -5,7 +5,7 @@ import {
   vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import { EYE } from '../creatures/body';
-import { PARAM_TEXEL } from '../creatures/rig';
+import { ROW } from '../creatures/rig';
 import { GROUND_HALF, HEIGHT_HALF, Owner } from '../env/shared';
 import type { Terrain } from '../env/terrain';
 import type { createMotion } from './traa';
@@ -146,8 +146,8 @@ export function createMaterials(motion: ReturnType<typeof createMotion>, owner: 
       normalLocal.assign(matrix.mul(vec4(normalLocal, 0)).xyz.normalize());
       return matrix.mul(bind).xyz;
     })();
-    const param = (offset: number) => varying(textureLoad(bones, vec2(PARAM_TEXEL + offset, slot)));
-    const fur = param(0), bare = param(1), blink = param(3).z;
+    const param = (texel: number) => varying(textureLoad(bones, vec2(texel, slot)));
+    const fur = param(ROW.P0), bare = param(ROW.P1), blink = param(ROW.P3).z;
     const p = positionGeometry;
     const eyeDistance = vec3(p.x.abs(), p.y, p.z).distance(vec3(...EYE.c));
     const eye = smoothstep(EYE.r, EYE.r + 0.002, eyeDistance).oneMinus().mul(blink.oneMinus());

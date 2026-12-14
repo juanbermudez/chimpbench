@@ -7,7 +7,7 @@ import {
   RIDER_COAT, arousalOf, bellyOf, bellyUnder, bodyChannels, coatUnder, coatValue, createChannels, flankOf, gutOf, lidOf, scratchOf, yawnOf,
 } from '../src/render/creatures/bodystate';
 import { BODY_STATE, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
-import { B, createMorph, PARAM_TEXEL, ROW_TEXELS, PI, POSE_SIZE, createPose, blendPose, copyPose } from '../src/render/creatures/rig';
+import { B, createMorph, ROW, ROW_TEXELS, PI, POSE_SIZE, createPose, blendPose, copyPose } from '../src/render/creatures/rig';
 import { bodyStateOf, createWorld, tickWorld } from '../src/simulation';
 import { worldHash } from './fixtures/golden';
 import { buildChimpGeometry } from '../src/render/creatures/body';
@@ -193,13 +193,13 @@ test('daylight trims the camera fill, night retains a floor, and grazing scatter
 });
 
 test('the shader: the coat, belly, flanks and breath are in the vertex code every pass shares, and no texel was added', () => {
-  assert.equal(POSE_SIZE, 130);
-  assert.equal(ROW_TEXELS, 132, 'the row is as long as it was');
-  assert.ok(PARAM_TEXEL + 6 < ROW_TEXELS, 'the new parameter texel lies inside it');
+  assert.equal(POSE_SIZE, PI.upperTeethCover + 1);
+  assert.equal(ROW_TEXELS, ROW.ENV0 + 7, 'the row is as long as its layout says (rig.ts ROW)');
+  assert.ok(ROW.P6 < ROW.F0, 'the body-state parameter texel lies inside the parameter block');
   assert.ok(BODY_STATE.COAT_RAISE >= 0.03 && BODY_STATE.COAT_RAISE <= 0.08, 'several centimetres (it was 0.006 to 0.024)');
   const mats = createChimpMaterials(1);
   const xray = createSilhouetteMaterial(mats.texture, false, { uOpacity: { value: 1 }, uViewport: { value: new THREE.Vector2() }, uBias: { value: 0 }, uLine: { value: new THREE.Color() }, uFillK: { value: 1 } });
-  const terms = [`texelFetch(uBones, ivec2(${PARAM_TEXEL + 6}, cSlot), 0)`, 'float cCoatM = cFurM * max(', `* ${BODY_STATE.COAT_RAISE.toFixed(5)};`, 'float cBody = cBellyM * (', 'normal * (cCoat + cBody + '];
+  const terms = [`texelFetch(uBones, ivec2(${ROW.P6}, cSlot), 0)`, 'float cCoatM = cFurM * max(', `* ${BODY_STATE.COAT_RAISE.toFixed(5)};`, 'float cBody = cBellyM * (', 'normal * (cCoat + cBody + '];
   for (const [name, vs] of [['body', patched(mats.material, THREE.ShaderLib.standard).vertexShader], ['shell', patched(mats.shell, THREE.ShaderLib.standard).vertexShader],
     ['shadow', patched(mats.depth, THREE.ShaderLib.depth).vertexShader], ['x-ray', patched(xray, THREE.ShaderLib.basic).vertexShader]] as const)
     for (const term of terms) assert.ok(vs.includes(term), `${name} pass: vertex code lacks ${term}`);
@@ -215,7 +215,7 @@ test('grooming uses the supporting hand and active fingertip to bend the coat an
     assert.match(vs, /int groomer = int\(cP6.w\) - 1/);
     assert.equal(vs.match(/cBone\(groomer,/g)?.length, 2);
     assert.ok(vs.includes(`cBone(groomer, ${B.fingR2.toFixed(5)})`));
-    assert.ok(vs.includes(`texelFetch(uBones, ivec2(${PARAM_TEXEL + 7}, cSlot), 0)`));
+    assert.ok(vs.includes(`texelFetch(uBones, ivec2(${ROW.P7}, cSlot), 0)`));
     assert.ok(vs.includes('cT += sweep *'));
     assert.ok(vs.includes('vCoat = mix(vCoat, -0.65, tipCompression)'));
     assert.ok(vs.includes('aShell * (1.0 - 0.65 * tipCompression)'));
@@ -421,16 +421,16 @@ test('two full shell buffers retain complementary signs on reversal and drain on
 });
 
 test('play cover survives copy and blend, releases on vocal overrides and reuses P5.w', () => {
-  assert.equal(POSE_SIZE, 130); assert.equal(PI.upperTeethCover, 129);
+  assert.equal(PI.upperTeethCover, POSE_SIZE - 1);
   const p = createPose(), q = createPose(), out = createPose(), w = new Pw().bind(p);
   w.face(0.5, 0, 0, 1); copyPose(q, p); w.reset(); blendPose(out, p, q, 0.5);
-  const data = new Float32Array(528).fill(-1);
+  const cover = ROW.P5 * 4 + 3, data = new Float32Array(ROW_TEXELS * 4).fill(-1);
   writeCover(data, 0, out);
-  assert.deepEqual([...data.slice(518, 521)], [-1, 0.5, -1]);
+  assert.deepEqual([...data.slice(cover - 1, cover + 2)], [-1, 0.5, -1]);
   const inert = createInertia(POSE_SIZE); inert.coef.fill(1);
-  clearCover({ out, inert, outVel: new Float32Array(130), prevOut: new Float32Array(130) });
+  clearCover({ out, inert, outVel: new Float32Array(POSE_SIZE), prevOut: new Float32Array(POSE_SIZE) });
   writeCover(data, 0, out);
-  assert.equal(data[519], 0); assert.equal(inert.coef.at(-1), 0);
+  assert.equal(data[cover], 0); assert.equal(inert.coef.at(-1), 0);
   const voices: (CallKind | null)[] = ['laugh', 'scream', 'alarm-hoo', null];
   for (const voice of voices) {
     w.face(0.5, 0, 0, 1);
