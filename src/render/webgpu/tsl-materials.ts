@@ -1,14 +1,14 @@
+// Environment materials of the stand-in environment (env-bridge-stub.ts): sky, water, ground and foliage as node
+// materials over the data the WebGL2 environment already builds. Actor materials live in tsl-chimp.ts and
+// tsl-creatures-aux.ts.
 import * as T from 'three/webgpu';
 import {
-  Fn, attribute, cameraPosition, clamp, float, mix, modelWorldMatrix, mrt, normalLocal, normalView, positionViewDirection, positionGeometry,
-  positionLocal, positionWorld, smoothstep, texture, textureLoad, uniform, uv, varying, varyingProperty,
-  vec2, vec3, vec4, wgslFn,
+  Fn, attribute, cameraPosition, float, mix, modelWorldMatrix, mrt, positionLocal, positionWorld, smoothstep, texture, uniform, uv,
+  varyingProperty, vec2, vec3, vec4,
 } from 'three/tsl';
-import { EYE } from '../creatures/body';
-import { ROW } from '../creatures/rig';
 import { GROUND_HALF, HEIGHT_HALF, Owner } from '../env/shared';
 import type { Terrain } from '../env/terrain';
-import type { createMotion } from './traa';
+import { REACTIVE, sceneOutputs } from './webgpu-post';
 
 // These two source materials expose their generated data only in the uniform
 // binding hook. Read that binding once. No GLSL is compiled or used by WebGPU.
@@ -20,19 +20,7 @@ export function sourceTexture(material: T.Material, name: 'uLitter' | 'uBones') 
   return data as T.DataTexture;
 }
 
-const skin = wgslFn(`
-fn w7Skin(bones: texture_2d<f32>, slot: f32, indices: vec4f, weights: vec4f) -> mat4x4f {
-  var result = mat4x4f();
-  for (var i = 0; i < 4; i++) {
-    let x = i32(indices[i]+0.5)*4;
-    let y = i32(slot);
-    result += mat4x4f(textureLoad(bones,vec2i(x,y),0),textureLoad(bones,vec2i(x+1,y),0),
-                      textureLoad(bones,vec2i(x+2,y),0),textureLoad(bones,vec2i(x+3,y),0))*weights[i];
-  }
-  return result;
-}`);
-
-export function createMaterials(motion: ReturnType<typeof createMotion>, owner: Owner) {
+export function createMaterials(owner: Owner) {
   const wind = uniform(new T.Vector4()), lastWind = uniform(new T.Vector4());
   const horizon = uniform(new T.Color()), zenith = uniform(new T.Color());
   const light = uniform(new T.Vector3()), lightColor = uniform(new T.Color());
@@ -70,6 +58,8 @@ export function createMaterials(motion: ReturnType<typeof createMotion>, owner: 
     const bottom = mix(vec3(0.095, 0.069, 0.036), vec3(0.012, 0.049, 0.041), smoothstep(0, 0.5, depth));
     material.colorNode = bottom.mul(fresnel.oneMinus());
     material.emissiveNode = reflected.add(lightColor.mul(reflection.dot(light).max(0).pow(260))).mul(fresnel);
+    // The surface is still; what it reflects is not.
+    material.mrtNode = mrt({ motionDepth: sceneOutputs({ reactive: REACTIVE.water }) });
     return material;
   }
 
@@ -88,15 +78,16 @@ export function createMaterials(motion: ReturnType<typeof createMotion>, owner: 
     return material;
   }
 
-  function animated(material: T.MeshStandardNodeMaterial) {
+  /** Gives `material` a motion output from where the vertex was last frame; the caller assigns the returned varying. */
+  function animated(material: T.NodeMaterial, reactive: number) {
     const old = varyingProperty('vec3');
-    material.mrtNode = mrt({ motionDepth: motion.motion(old) });
+    material.mrtNode = mrt({ motionDepth: sceneOutputs({ previousWorldPosition: old, reactive }) });
     return old;
   }
 
   function foliage(map: T.Texture, crown: boolean, near?: Terrain, litter = false) {
     const m = new T.MeshStandardNodeMaterial({ side: T.DoubleSide, roughness: 0.79, alphaTest: 0.46 });
-    const old = animated(m);
+    const old = animated(m, crown ? REACTIVE.windTip : REACTIVE.cutoutInterior);
     // Lattice positions stay fixed until they wrap outside the faded tile.
     const local = Fn(() => {
       if (!near) return positionLocal;
@@ -133,33 +124,5 @@ export function createMaterials(motion: ReturnType<typeof createMotion>, owner: 
     return m;
   }
 
-  function body(bones: T.DataTexture, previous: T.DataTexture) {
-    const m = owner.own(new T.MeshStandardNodeMaterial());
-    const old = animated(m);
-    const slot = attribute('aSlot', 'float');
-    const pose = (data: T.Texture) => skin(texture(data), slot, attribute('aSkinIndex', 'vec4'),
-      attribute('aSkinWeight', 'vec4')) as T.Node<'mat4'>;
-    m.positionNode = Fn(() => {
-      const bind = vec4(positionGeometry, 1);
-      const matrix = pose(bones).toVar();
-      old.assign(pose(previous).mul(bind).xyz);
-      normalLocal.assign(matrix.mul(vec4(normalLocal, 0)).xyz.normalize());
-      return matrix.mul(bind).xyz;
-    })();
-    const param = (texel: number) => varying(textureLoad(bones, vec2(texel, slot)));
-    const fur = param(ROW.P0), bare = param(ROW.P1), blink = param(ROW.P3).z;
-    const p = positionGeometry;
-    const eyeDistance = vec3(p.x.abs(), p.y, p.z).distance(vec3(...EYE.c));
-    const eye = smoothstep(EYE.r, EYE.r + 0.002, eyeDistance).oneMinus().mul(blink.oneMinus());
-    const strands = p.dot(vec3(620, 43, 407)).sin().mul(0.18).add(1);
-    const coat = fur.rgb.mul(strands).add(vec3(0.008, 0.007, 0.006));
-    const skinColor = mix(coat, bare.rgb, clamp(attribute('aRegA', 'vec4').x, 0, 1));
-    m.colorNode = mix(skinColor, vec3(0.008, 0.004, 0.002), eye);
-    const fuzz = normalView.dot(positionViewDirection).abs().oneMinus().pow(3);
-    m.emissiveNode = vec3(0.042, 0.051, 0.064).mul(horizon).mul(fuzz.add(0.46)).mul(eye.oneMinus());
-    m.roughnessNode = mix(0.78, 0.1, eye);
-    return m;
-  }
-
-  return { sky, water, tile, clearance, ground, foliage, body, wind, lastWind, horizon, zenith, light, lightColor, focus };
+  return { sky, water, tile, clearance, ground, foliage, animated, wind, lastWind, horizon, zenith, light, lightColor, focus };
 }

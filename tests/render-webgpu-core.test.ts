@@ -8,6 +8,10 @@ import {
 import { LEDGER_CAP, chainPixels, coreRows, createGpuLedger, textureBytes } from '../src/render/webgpu/ledger';
 import { FRAME_TIMER_BYTES, FRAME_TIMER_RING, TIMER_SCOPES, createFrameTimer, percentile } from '../src/render/webgpu/frame-timer';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from '../src/render/webgpu/webgpu-field';
+import {
+  HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyStride, historyWeight, packRGB9E5, previousZBytes, sampleGain, targetBytes, unpackRGB9E5,
+} from '../src/render/webgpu/traa';
+import { BLOOM_LEVELS, HISTORY_FIXTURE, METER_BYTES, POST_FIXED_ROWS, bloomSizes, compareDisplayCodes, histogramPercentile, postRows } from '../src/render/webgpu/webgpu-post';
 
 const MiB = 1024 * 1024;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -199,35 +203,60 @@ test('texture sizes and the core rows are the formulas of the memory table', () 
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// frame-timer.ts, against a device that records timestamps from a clock the test moves.
+// frame-timer.ts, against a scripted device that behaves like a tile-based GPU: a pass records the times the test
+// plans for it (by default the moment its encoder is submitted), and a pass that does no work records nothing.
 
+type Stamp = { beginningOfPassWriteIndex?: number; endOfPassWriteIndex?: number };
 function timerDevice(features: string[] = ['timestamp-query'], autoMap = true) {
-  const queries = new BigUint64Array(FRAME_TIMER_RING * 8);
-  const state = { ns: 1_000_000n, submits: 0, created: 0, destroyed: 0 };
+  const queries = new BigUint64Array(FRAME_TIMER_RING * 16);
+  const state = { ns: 1_000_000n, submits: 0, created: 0, destroyed: 0, passes: 0 };
   const maps: (() => void)[] = [];
+  let planned: [bigint, bigint] | null = null;
+  const after = (ms: number) => state.ns + BigInt(Math.round(ms * 1e6));
   type Buffer = { data: ArrayBuffer };
   const device = {
     features: new Set(features),
     createQuerySet() { state.created++; return { destroy() { state.destroyed++; } }; },
+    createShaderModule: () => ({}),
+    createComputePipeline: () => ({}),
     createBuffer({ size }: { size: number }) {
       state.created++;
       const data = new ArrayBuffer(size);
-      return { data, mapAsync() { return autoMap ? Promise.resolve() : new Promise<void>(resolve => maps.push(resolve)); },
-        getMappedRange: () => data, unmap() {}, destroy() { state.destroyed++; } };
+      // As on a real device: only the range that was mapped can be read, and the default range is the whole buffer.
+      let mapped: [number, number] | null = null;
+      return { data,
+        mapAsync(_mode: number, offset = 0, length = size - offset) {
+          const done = () => { mapped = [offset, length]; };
+          return autoMap ? Promise.resolve().then(done) : new Promise<void>(resolve => maps.push(() => { done(); resolve(); }));
+        },
+        getMappedRange(offset = 0, length = size - offset) {
+          if (!mapped || offset < mapped[0] || offset + length > mapped[0] + mapped[1]) throw new Error(`getMappedRange(${offset}, ${length}) outside the mapped range`);
+          return data.slice(offset, offset + length);
+        },
+        unmap() { mapped = null; }, destroy() { state.destroyed++; } };
     },
     createCommandEncoder() {
       const ops: (() => void)[] = [];
+      const begin = (d: { timestampWrites?: Stamp }) => {
+        const stamp = d.timestampWrites ? { ...d.timestampWrites } : null, plan = planned;
+        planned = null; state.passes++;
+        let worked = false;
+        ops.push(() => {
+          if (!stamp) return;
+          const [start, end] = plan ?? [state.ns, state.ns];
+          if (stamp.beginningOfPassWriteIndex !== undefined) queries[stamp.beginningOfPassWriteIndex] = worked ? start : 0n;
+          if (stamp.endOfPassWriteIndex !== undefined) queries[stamp.endOfPassWriteIndex] = worked ? end : 0n;
+        });
+        return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() { worked = true; }, draw() { worked = true; }, end() {} };
+      };
       return {
-        beginComputePass(d: { timestampWrites: { beginningOfPassWriteIndex: number } }) {
-          const index = d.timestampWrites.beginningOfPassWriteIndex;
-          ops.push(() => { queries[index] = state.ns; });
-          return { end() {} };
-        },
+        beginComputePass: begin, beginRenderPass: begin,
         resolveQuerySet(_set: unknown, first: number, count: number, to: Buffer, offset: number) {
+          if (offset % 256 !== 0) throw new Error(`resolveQuerySet offset ${offset} is not a multiple of 256`);
           ops.push(() => new BigUint64Array(to.data, offset, count).set(queries.subarray(first, first + count)));
         },
-        copyBufferToBuffer(from: Buffer, at: number, to: Buffer, toAt: number, size: number) {
-          ops.push(() => new Uint8Array(to.data, toAt, size).set(new Uint8Array(from.data, at, size)));
+        copyBufferToBuffer(from: Buffer, fromAt: number, to: Buffer, toAt: number, size: number) {
+          ops.push(() => new Uint8Array(to.data, toAt, size).set(new Uint8Array(from.data, fromAt, size)));
         },
         finish: () => ops,
       };
@@ -235,7 +264,15 @@ function timerDevice(features: string[] = ['timestamp-query'], autoMap = true) {
     queue: { submit(buffers: (() => void)[][]) { state.submits++; for (const ops of buffers) for (const op of ops) op(); } },
   };
   const ms = (value: number) => { state.ns += BigInt(Math.round(value * 1e6)); };
-  return { device: device as unknown as GPUDevice, state, ms, maps };
+  /** The next pass begun records these times (ms from now on the test's clock) instead of the submit time. */
+  const plan = (start: number, end: number) => { planned = [after(start), after(end)]; };
+  /** One pass of the caller's, carrying `stamp`, on `encoder`. */
+  const pass = (encoder: GPUCommandEncoder, stamp: GPURenderPassTimestampWrites | undefined, compute: boolean, work = true) => {
+    const p = compute ? encoder.beginComputePass({ timestampWrites: stamp }) : encoder.beginRenderPass({ colorAttachments: [], timestampWrites: stamp });
+    if (work) { if (compute) (p as GPUComputePassEncoder).dispatchWorkgroups(1); else (p as GPURenderPassEncoder).draw(3); }
+    p.end();
+  };
+  return { device: device as unknown as GPUDevice, state, ms, maps, plan, pass };
 }
 
 test('without timestamp queries the timer does nothing and says UNVERIFIED', () => {
@@ -243,7 +280,9 @@ test('without timestamp queries the timer does nothing and says UNVERIFIED', () 
     const timer = createFrameTimer(device);
     assert.equal(timer.supported, false);
     assert.equal(timer.status, 'UNVERIFIED');
-    timer.begin(1); timer.scope('taau', 1); timer.end(1);
+    timer.begin(1);
+    assert.equal(timer.stamp('taau', 1), undefined, 'a pass begins without a mark');
+    timer.end(1);
     assert.equal(timer.drain(new Float64Array(4), new Uint32Array(4)), 0);
     timer.dispose();
   }
@@ -252,37 +291,64 @@ test('without timestamp queries the timer does nothing and says UNVERIFIED', () 
   assert.equal(d.state.created, 0, 'no query set or buffer is created');
 });
 
-test('a frame is one range from its first mark to its last, and each scope runs to the next mark', async () => {
+test('a frame runs from its earliest mark to its latest, and a stamped pass is charged the time it adds', async () => {
   const d = timerDevice(), ledger = createGpuLedger(MiB);
   const timer = createFrameTimer(d.device, ledger);
   assert.ok(timer.supported);
   assert.equal(timer.status, 'timestamp-query');
   assert.equal(ledger.rows().get('frame-timer'), FRAME_TIMER_BYTES, 'reserved before the query set exists');
+  assert.equal(FRAME_TIMER_BYTES, 240 * 16 * 8 + 16 * 8 + 4 * 16 * 8);
   assert.equal(FRAME_TIMER_RING, 240);
+  // One frame as a tile-based GPU runs it. The scene takes 5.2 ms. The meter reads only the scene, so it starts the
+  // moment the scene is done; the resolve's pixels and the depth copy then run side by side.
   timer.begin(41);
-  d.ms(5.2);                      // shadows, depth, lighting
-  timer.scope('taau', 41); d.ms(0.8);
-  timer.scope('exposure', 41); d.ms(0.07);
-  timer.scope('bloom', 41); d.ms(0.22);
-  timer.scope('present', 41); d.ms(0.36);
+  const before = d.state.submits, encoder = d.device.createCommandEncoder();
+  const exposure = timer.stamp('exposure', 41, true)!;
+  d.plan(5.2, 5.27); d.pass(encoder, exposure, true);
+  const taau = timer.stamp('taau', 41)!;
+  d.plan(0.1, 6.0); d.pass(encoder, taau, false);
+  d.plan(5.27, 5.5); d.pass(encoder, timer.stamp('taau', 41, true), true);
+  d.plan(0.1, 6.22); d.pass(encoder, timer.stamp('bloom', 41), false);
+  d.plan(0.1, 6.58); d.pass(encoder, timer.stamp('present', 41), false);
+  assert.equal(d.state.submits, before, 'a stamp submits nothing: the mark rides on the caller\'s pass');
+  assert.deepEqual(Object.keys(taau), ['querySet', 'endOfPassWriteIndex'], 'a render pass is timed by its end: its start is its vertex work, long before its pixels');
+  assert.deepEqual(Object.keys(exposure), ['querySet', 'beginningOfPassWriteIndex', 'endOfPassWriteIndex'], 'a compute pass by both ends');
+  d.device.queue.submit([encoder.finish()]);
+  // The end marker depends on nothing, so the GPU runs it long before the frame's last pixel.
+  d.ms(0.1);
   assert.equal(timer.end(41), undefined, 'end returns at once: nothing in a frame waits for the GPU');
+  assert.equal(timer.stamp('bloom', 41), undefined, 'a closed frame takes no more marks');
   const ms = new Float64Array(8), serials = new Uint32Array(8), scopes = new Float64Array(8 * TIMER_SCOPES.length);
   assert.equal(timer.drain(ms, serials, scopes), 0, 'the result is not there in the same task');
   await tick();
   assert.equal(timer.drain(ms, serials, scopes), 1);
   assert.equal(serials[0], 41);
-  assert.ok(Math.abs(ms[0] - 6.65) < 1e-9, `whole frame ${ms[0]}`);
+  assert.ok(Math.abs(ms[0] - 6.58) < 1e-9, `whole frame, first mark to the latest: ${ms[0]}`);
   assert.deepEqual([...TIMER_SCOPES], ['skin', 'taau', 'exposure', 'bloom', 'present']);
-  assert.ok(Number.isNaN(scopes[0]), 'a scope that was not marked has no value');
-  for (const [i, want] of [[1, 0.8], [2, 0.07], [3, 0.22], [4, 0.36]]) assert.ok(Math.abs(scopes[i] - want) < 1e-9, `${TIMER_SCOPES[i]} ${scopes[i]}`);
+  assert.ok(Number.isNaN(scopes[0]), 'a scope that was not stamped has no value');
+  // taau: the resolve moved the latest mark from 5.27 to 6.0; the depth copy ended before that and adds nothing.
+  for (const [i, want] of [[1, 0.73], [2, 0.07], [3, 0.22], [4, 0.36]]) assert.ok(Math.abs(scopes[i] - want) < 1e-9, `${TIMER_SCOPES[i]} ${scopes[i]}`);
+  assert.ok(Math.abs(scopes[1] + scopes[2] + scopes[3] + scopes[4] - (6.58 - 5.2)) < 1e-9, 'the scopes add up to the chain, never to more');
   assert.equal(timer.drain(ms, serials), 0, 'a result is handed out once');
-  // A frame with no scopes, and marks for a serial that was never begun.
-  timer.scope('taau', 99); timer.end(99);
+  // A frame with no stamps, and stamps for a serial that was never begun.
+  assert.equal(timer.stamp('taau', 99), undefined);
+  timer.end(99);
   timer.begin(42); d.ms(3); timer.end(42);
   await tick();
   assert.equal(timer.drain(ms, serials), 1);
   assert.deepEqual([serials[0], ms[0]], [42, 3]);
-  assert.equal(timer.dropped, 0);
+  assert.equal(timer.dropped, 1, 'the mark refused by the closed frame is counted');
+  // A stamped pass that does no work records nothing: its scope stays empty and the frame is still measured.
+  timer.begin(43);
+  const idle = d.device.createCommandEncoder();
+  d.pass(idle, timer.stamp('skin', 43, true), true, false);
+  d.plan(0, 2.5); d.pass(idle, timer.stamp('present', 43), false);
+  d.device.queue.submit([idle.finish()]);
+  timer.end(43);
+  await tick();
+  assert.equal(timer.drain(ms, serials, scopes), 1);
+  assert.ok(Number.isNaN(scopes[0]), `skin ${scopes[0]}`);
+  assert.ok(Math.abs(scopes[4] - 2.5) < 1e-9 && Math.abs(ms[0] - 2.5) < 1e-9, `present ${scopes[4]} of ${ms[0]}`);
   timer.dispose();
   assert.equal(ledger.used(), 0);
   assert.equal(d.state.destroyed, d.state.created, 'every GPU object is destroyed');
@@ -299,17 +365,23 @@ test('the timer keeps the last 240 frames and counts the ones it cannot read bac
   assert.equal(percentile(ms, 240, 0.5), ms[119], 'nearest rank on the sorted prefix');
   assert.ok(Math.abs(percentile(ms, 240, 0.95) - 2.88) < 1e-9, 'p95 of 0.61..3.00 ms is the 228th value');
   assert.ok(Number.isNaN(percentile(ms, 0, 0.5)));
-  // A scope marked twice is the sum of its stretches; a seventh scope mark does not fit and is counted.
-  timer.begin(500); d.ms(1);
-  timer.scope('skin', 500); d.ms(0.1); timer.scope('taau', 500); d.ms(0.5); timer.scope('skin', 500); d.ms(0.2);
-  timer.scope('exposure', 500); timer.scope('bloom', 500); timer.scope('present', 500);
-  timer.scope('present', 500);
+  // A scope stamped twice is the sum of its stretches. A frame holds fourteen marks besides its two markers: seven
+  // compute passes; the eighth is refused and counted.
+  timer.begin(500);
+  const encoder = d.device.createCommandEncoder();
+  d.plan(1, 1.1); d.pass(encoder, timer.stamp('skin', 500, true), true);
+  d.plan(1.1, 1.6); d.pass(encoder, timer.stamp('taau', 500, true), true);
+  d.plan(1.6, 1.8); d.pass(encoder, timer.stamp('skin', 500, true), true);
+  for (const name of ['exposure', 'bloom', 'present', 'present'] as const) d.pass(encoder, timer.stamp(name, 500, true), true);
+  assert.equal(timer.stamp('present', 500, true), undefined);
+  assert.equal(timer.stamp('present', 500), undefined, 'the last query is kept for the end marker');
+  d.device.queue.submit([encoder.finish()]);
   timer.end(500);
   await tick();
   const scopes = new Float64Array(TIMER_SCOPES.length);
   assert.equal(timer.drain(ms, serials, scopes), 1);
   assert.ok(Math.abs(scopes[0] - 0.3) < 1e-9, `skin ${scopes[0]}`);
-  assert.equal(timer.dropped, 1);
+  assert.equal(timer.dropped, 2);
   // Readbacks that have not come back: four buffers, so the fifth frame in a row is not measured.
   const slow = timerDevice(['timestamp-query'], false), held = createFrameTimer(slow.device);
   for (let serial = 1; serial <= 5; serial++) { held.begin(serial); slow.ms(1); held.end(serial); }
@@ -443,4 +515,96 @@ test('the new window is reserved before it is bound, and a swap that does not fi
   assert.equal(r.ledger!.rows().get('field-window#3'), 600);
   r.swap.cancel();
   assert.equal(r.ledger!.rows().has('field-window#3'), false);
+});
+
+// --- Temporal resolve and post chain: the parts that need no device.
+
+test('RGB9E5 words keep nine bits of the largest channel, clamp at the top and never go negative', () => {
+  const out = [0, 0, 0];
+  for (const [r, g, b] of [[1, 1, 1], [0.18, 0.18, 0.18], [6.1e-5, 3.05e-5, 1.5e-5], [1000, 0.5, 0.25], [0.7, 1.9, 0.2], [2 ** -16, 0, 0]]) {
+    unpackRGB9E5(packRGB9E5(r, g, b), out);
+    const step = 2 ** Math.floor(Math.log2(Math.max(r, g, b))) / 256;
+    for (const [i, v] of [r, g, b].entries()) assert.ok(Math.abs(out[i] - v) <= step / 2 + 1e-12, `${[r, g, b]} channel ${i}: ${out[i]}`);
+  }
+  // Powers of two and their small multiples are exact.
+  assert.deepEqual(unpackRGB9E5(packRGB9E5(2, 0.5, 0.25)), [2, 0.5, 0.25]);
+  assert.deepEqual(unpackRGB9E5(packRGB9E5(-1, Number.NaN, 0)), [0, 0, 0]);
+  assert.deepEqual(unpackRGB9E5(packRGB9E5(1e9, 1e9, 1e9)), [RGB9E5_MAX, RGB9E5_MAX, RGB9E5_MAX]);
+  // A mantissa that rounds up to 512 moves to the next exponent instead of spilling into the next channel.
+  assert.deepEqual(unpackRGB9E5(packRGB9E5(511.9 / 512, 0, 0)), [1, 0, 0]);
+  assert.equal(packRGB9E5(0, 0, 0) & 0x7ffffff, 0);
+});
+
+test('history and previous-depth bytes: the contract totals at 2880 wide, padded rows elsewhere', () => {
+  assert.equal(historyStride(2880), 2880);
+  assert.equal(historyStride(2881), 2944);
+  assert.equal(historyStride(1), 64);
+  assert.equal(historyBytes(2880, 1800), 41_472_000);
+  assert.equal(historyBytes(2874, 1800), (2874 + 2880) * 1800 * 4);
+  assert.equal(previousZBytes(1920, 1200), 4_608_000);
+  assert.equal(previousZBytes(1440, 900), 2_592_000);
+  assert.equal(previousZBytes(1921, 3), 961 * 3 * 4);
+  assert.equal(targetBytes(1920, 1200, 2880, 1800).total, 92_160_000);
+  assert.equal(targetBytes(1440, 900, 2880, 1800).total, 69_984_000);
+});
+
+test('the post chain reserves the rows the memory table lists', () => {
+  const high = postRows('rgb9e5', 1920, 1200, 2880, 1800, true), core = coreRows(1920, 1200, 2880, 1800, false);
+  assert.deepEqual(high, { history: core.history, 'previous-z': core.previousZ, bloom: core.bloom });
+  assert.equal(high.bloom, 1_534_800);
+  const smooth = postRows('rgb9e5', 1440, 900, 2880, 1800, false), smoothCore = coreRows(1440, 900, 2880, 1800, true);
+  assert.deepEqual(smooth, { history: smoothCore.history, 'previous-z': smoothCore.previousZ, bloom: 0 });
+  // The measured variant costs the same bytes; the reference costs twice the history and is never shipped.
+  assert.equal(postRows('rg11b10', 1920, 1200, 2880, 1800, true).history, high.history);
+  assert.equal(postRows('fp16', 1920, 1200, 2880, 1800, true).history, high.history * 2);
+  assert.equal(POST_FIXED_ROWS.metering, core.metering);
+  assert.equal(METER_BYTES, 272);
+  assert.deepEqual(bloomSizes(1920, 1200), [[480, 300], [240, 150], [120, 75], [60, 38], [30, 19]]);
+  assert.equal(bloomSizes(1920, 1200).length, BLOOM_LEVELS);
+  assert.equal(bloomSizes(1920, 1200).reduce((sum, [w, h]) => sum + w * h * 8, 0), high.bloom);
+});
+
+test('the fresh sample weighs 1 - HISTORY_WEIGHT on average at any upscale, more near the pixel centre', () => {
+  for (const scale of [1, 1.5, 2]) {
+    const gain = sampleGain(scale, scale), n = 200;
+    let sum = 0;
+    // The sample lies anywhere within half an internal pixel of the output pixel's centre, in output pixels.
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const dx = ((i + 0.5) / n - 0.5) * scale, dy = ((j + 0.5) / n - 0.5) * scale;
+      sum += 1 - historyWeight(dx, dy, gain, 0);
+    }
+    assert.ok(Math.abs(sum / (n * n) - (1 - HISTORY_WEIGHT)) < 2e-3, `scale ${scale}: ${sum / (n * n)}`);
+    assert.ok(historyWeight(0, 0, gain, 0) < historyWeight(scale / 2, scale / 2, gain, 0), `scale ${scale}: centre counts more`);
+  }
+  assert.equal(historyWeight(0.3, 0.1, sampleGain(1.5, 1.5), 1), 0);
+});
+
+test('an added plateau is a run the reference does not have, where the reference moves by two codes', () => {
+  const W = 64, row = (code: (x: number) => number) => {
+    const a = new Uint8Array(W * 4);
+    for (let x = 0; x < W; x++) { const c = code(x); a[x * 4] = a[x * 4 + 1] = a[x * 4 + 2] = c; a[x * 4 + 3] = 255; }
+    return a;
+  };
+  const ramp = row(x => 100 + (x >> 2));                       // one code every four pixels
+  const histogram = new Float64Array(256);
+  // The reference against itself: nothing.
+  assert.deepEqual(compareDisplayCodes(ramp, ramp, W, 1, histogram), { plateaus: 0, longest: 0, runs: 0 });
+  assert.equal(histogram[0], W);
+  // Every step one pixel late: the runs are the reference's own length, so nothing is added.
+  const late = row(x => 100 + ((x - 1) >> 2));
+  assert.equal(compareDisplayCodes(late, ramp, W, 1, new Float64Array(256)).plateaus, 0);
+  // A run two pixels longer than the reference's (one early, one late) is within the limit; it is still listed.
+  const slack = row(x => (x >= 19 && x < 25 ? 105 : 100 + (x >> 2)));
+  assert.deepEqual(compareDisplayCodes(slack, ramp, W, 1, new Float64Array(256)), { plateaus: 0, longest: 0, runs: 1 });
+  // History stuck on one code for 24 pixels while the reference climbs six codes: 20 pixels more than its own steps.
+  const stuck = row(x => (x >= 20 && x < 44 ? 107 : 100 + (x >> 2)));
+  const errors = new Float64Array(256);
+  assert.deepEqual(compareDisplayCodes(stuck, ramp, W, 1, errors), { plateaus: 1, longest: 20, runs: 1 });
+  // The stuck code is two above the reference where the run starts and three below it where it ends.
+  assert.equal(histogramPercentile(errors, 1), 3);
+  assert.equal(histogramPercentile(errors, 0.5), 0);
+  // A long flat run where the reference is flat too is the picture, not banding.
+  const flat = row(() => 50);
+  assert.deepEqual(compareDisplayCodes(flat, flat, W, 1, new Float64Array(256)), { plateaus: 0, longest: 0, runs: 0 });
+  assert.equal(HISTORY_FIXTURE.plateau, 4);
 });

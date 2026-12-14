@@ -9,6 +9,8 @@
 //    Reserving a live name again with a different size keeps the old size counted the same way: during a resize both
 //    textures really are resident.
 
+import { historyBytes, previousZBytes } from './traa';
+
 export type LedgerOwner = 'core' | 'char' | 'env';
 
 /** Peak GPU bytes per shipping tier: 210 MiB in High, 140 MiB in Smooth. */
@@ -57,15 +59,16 @@ export function chainPixels(w: number, h: number, levels: number): number {
  * size (history and the swapchain). These are the reservations scene-webgpu.ts makes, by name.
  *
  *  scene      two rgba16float attachments and depth32float: 20 B per internal pixel, one slot (no previous scene MRT)
- *  history    two banks of 4 B per output pixel (RGB9E5 words, or rg11b10ufloat texels: same bytes)
- *  previousZ  last frame's positive view Z as fp16, two per u32: 2 B per internal pixel
+ *  history    two images of 4 B per output pixel: the rgb9e5ufloat texture that is read and the buffer of words that
+ *             is written, its rows padded to 64 pixels (or two rg11b10ufloat targets: the same bytes at 2880 wide)
+ *  previousZ  last frame's positive view Z as fp16, two pixels of a row per u32, rows padded to an even width
  *  hiZ        r32float at half internal size, 5 levels, High only
  *  bloom      rgba16float, 5 levels from a quarter of the internal size, High only
  *  metering   the 64-bin histogram and the 16 B exposure record
  */
 export function coreRows(internalW: number, internalH: number, outputW: number, outputH: number, smooth: boolean) {
   const internal = internalW * internalH;
-  const scene = internal * 20, history = outputW * outputH * 4 * 2, previousZ = internal * 2;
+  const scene = internal * 20, history = historyBytes(outputW, outputH), previousZ = previousZBytes(internalW, internalH);
   return {
     scene, history, previousZ, temporalCore: scene + history + previousZ,
     hiZ: smooth ? 0 : chainPixels(internalW >> 1, internalH >> 1, 5) * 4,

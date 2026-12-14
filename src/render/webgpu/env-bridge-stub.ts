@@ -9,13 +9,12 @@
 // materials and light rig (one shadowed key light, a hemisphere term, distance fog) behind the same interface, so an
 // actor material lit through LightBridge draws the same way before and after the swap. Its passes do nothing.
 import * as T from 'three/webgpu';
-import {
-  Fn, abs, cameraPosition, float, mix, normalWorld, positionWorld, select, shadow, sign, smoothstep, texture, uniform, vec3, vec4,
-} from 'three/tsl';
+import { cameraPosition, mix, normalWorld, positionWorld, shadow, smoothstep, texture, uniform, vec4 } from 'three/tsl';
 import type { PoseSnapshot, PosedProxy } from '../env/camera-rules';
 import type { EnvWindow } from '../env/field-env';
 import type { EnvState, Owner } from '../env/shared';
 import type { createMaterials } from './tsl-materials';
+import { octEncode01 } from './webgpu-post';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Locked types (E/1.1). Do not change a field here without the same change on the environment side.
@@ -125,21 +124,6 @@ export function createEmptyKinetics(): KineticSnapshot {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Octahedral normal packing for occlusion().xy. The pole is +z; values are in [0, 1].
-
-export const octEncode01 = Fn(([n]: [T.Node<'vec3'>]) => {
-  const p = n.xy.div(abs(n.x).add(abs(n.y)).add(abs(n.z)));
-  const folded = float(1).sub(abs(p.yx)).mul(sign(p));
-  return select(n.z.greaterThanEqual(0), p, folded).mul(0.5).add(0.5);
-});
-export const octDecode01 = Fn(([e]: [T.Node<'vec2'>]) => {
-  const f = e.mul(2).sub(1);
-  const z = float(1).sub(abs(f.x)).sub(abs(f.y));
-  const t = z.negate().max(0);
-  return vec3(f.x.sub(sign(f.x).mul(t)), f.y.sub(sign(f.y).mul(t)), z).normalize();
-});
-
-// ---------------------------------------------------------------------------------------------------------------
 // The stand-in.
 
 /** Effects the stand-in's generic material binding can draw: no swept wood and no proxies (it has no decoder for them). */
@@ -184,7 +168,8 @@ export function createStubEnvPasses(mats: Mats, owner: Owner): StubEnvPasses {
 
   const light: LightBridge = {
     keyDir: mats.light, keyRadiance: mats.lightColor as unknown as T.Node<'vec3'>,
-    keyVisibility: () => keyShadow as unknown as T.Node<'float'>,
+    // three's shadow node is a colour (white where lit); one channel is the visibility.
+    keyVisibility: () => (keyShadow as unknown as T.Node<'vec3'>).r,
     occlusion: () => vec4(octEncode01(normalWorld), 1, 1),
     // three's hemisphere light, evaluated for the direction asked for.
     irradiance: (_p, dir) => mix(ground, sky, dir.y.mul(0.5).add(0.5)) as unknown as T.Node<'vec3'>,

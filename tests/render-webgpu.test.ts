@@ -3,7 +3,9 @@ import test from 'node:test';
 import * as T from 'three/webgpu';
 import { createWebGPUSceneAdapter, probeWebGPUSupport, wantsWebGPU } from '../src/render/webgpu';
 import { nextWindowOrigin, restoreControls, type RecoveryState } from '../src/render/webgpu/scene-state';
-import { createTemporalPass, halton, jitter, resetHistory, targetBytes, varianceClip } from '../src/render/webgpu/traa';
+import { createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
+import { JITTER, JITTER_PHASES, halton, jitter, jitterProjection, resetHistory, targetBytes, varianceClip } from '../src/render/webgpu/traa';
+import { createChimpBody } from '../src/render/webgpu/tsl-chimp';
 import { createMaterials, sourceTexture } from '../src/render/webgpu/tsl-materials';
 import { createChimpMaterials } from '../src/render/creatures/material';
 import { Owner } from '../src/render/env/shared';
@@ -57,57 +59,50 @@ test('history survives steady frames only within the same mode, window and resol
   assert.ok(resetHistory(undefined,key,false));
   assert.ok(!resetHistory(key,{ ...key },false));
   assert.ok(resetHistory(key,key,true));
-  for (const patch of [{mode:'rts'},{window:{}},{width:900},{height:450},{nativeWidth:1440},{nativeHeight:900}]) {
-    assert.ok(resetHistory(key,{ ...key, ...patch },false));
+  for (const patch of [{mode:'rts'},{window:{}},{width:900},{height:450},{nativeWidth:1440},{nativeHeight:900},{generation:1}]) {
+    assert.ok(resetHistory(key,{ ...key, ...patch },false), JSON.stringify(patch));
   }
-  assert.deepEqual(targetBytes(1440,900,2880,1800), { history:82944000, color:20736000, motionDepth:20736000, depth:10368000 });
+  // One scene slot, two 4 B history banks and last frame's depth: the High and Smooth totals of the frame contract.
+  assert.deepEqual(targetBytes(1920,1200,2880,1800), { scene:46080000, history:41472000, previousZ:4608000, total:92160000 });
+  assert.deepEqual(targetBytes(1440,900,2880,1800), { scene:25920000, history:41472000, previousZ:2592000, total:69984000 });
 });
 
-test('TRAA alternates native FP16 histories, jitters a private camera and restarts phase on cuts', () => {
-  const pass = createTemporalPass(), scene = new T.Scene();
-  const phases: number[][] = [], targets: (T.RenderTarget | null)[] = [];
-  const renderer = {
-    setRenderTarget(t: T.RenderTarget | null) { targets.push(t); },
-    setMRT() {},
-    render(object: T.Object3D, camera: T.Camera) {
-      if (object === scene) phases.push(camera.projectionMatrix.toArray());
-    },
-  } as unknown as T.WebGPURenderer;
-  for (const camera of [new T.PerspectiveCamera(), new T.OrthographicCamera()]) {
-    const original = camera.projectionMatrix.clone();
-    phases.length = targets.length = 0;
-    for (const cut of [true, false, true]) pass.render(renderer, scene, camera, key, cut);
-    assert.notDeepEqual(phases[0],phases[1]);
-    assert.deepEqual(phases[0],phases[2]);
-    assert.ok(camera.projectionMatrix.equals(original));
-    assert.equal(targets[1],pass.pair[0].history);
-    assert.equal(targets[4],pass.pair[1].history);
-    assert.equal(targets[7],pass.pair[0].history);
-    assert.equal(targets[8],null);
-    assert.equal(pass.pair[0].history.width,2880);
-    assert.equal(pass.pair[0].history.texture.type,T.HalfFloatType);
-    assert.equal(pass.pair[0].buffer.textures[1].name,'motionDepth');
-    assert.ok(pass.stages[0].reconstruction.fragmentNode?.isNode);
+test('the projection jitter moves the image by one phase of the sequence, right and down, for both camera kinds', () => {
+  const w = 1920, h = 1200;
+  for (const camera of [new T.PerspectiveCamera(40, w / h, 0.1, 500), new T.OrthographicCamera(-8, 8, 5, -5, 0.1, 500)]) {
+    camera.updateProjectionMatrix();
+    const perspective = camera instanceof T.PerspectiveCamera, point = new T.Vector3(0.7, -0.4, -12);
+    const still = point.clone().applyMatrix4(camera.projectionMatrix);
+    for (let phase = 0; phase < JITTER_PHASES; phase++) {
+      const jittered = camera.projectionMatrix.clone();
+      jitterProjection(jittered.elements, perspective, phase, w, h);
+      const moved = point.clone().applyMatrix4(jittered);
+      // Clip space is y up, pixels are y down.
+      const dx = (moved.x - still.x) * w / 2, dy = -(moved.y - still.y) * h / 2;
+      assert.ok(Math.abs(dx - JITTER[phase * 2]) < 1e-4, `phase ${phase} x ${dx}`);
+      assert.ok(Math.abs(dy - JITTER[phase * 2 + 1]) < 1e-4, `phase ${phase} y ${dy}`);
+      assert.ok(Math.abs(moved.z - still.z) < 1e-6, `phase ${phase} depth moved`);
+    }
   }
-  pass.dispose();
 });
 
-test('TSL canopy and four-bone skin use separate motion outputs and the real animal palette', () => {
-  const owner = new Owner(), pass = owner.own(createTemporalPass());
-  const materials = createMaterials(pass.motion,owner);
+test('TSL canopy and four-bone skin write their own motion and the real animal palette', () => {
+  const owner = new Owner();
+  const materials = createMaterials(owner);
+  const passes = owner.own(createStubEnvPasses(materials, owner));
   const source = createChimpMaterials(2);
   const bones = sourceTexture(source.material,'uBones');
   assert.equal(bones,source.texture);
   const prior = owner.own(new T.DataTexture());
-  const body = materials.body(bones,prior), leaves = owner.own(materials.foliage(new T.Texture(),true));
+  const body = owner.own(createChimpBody(bones,prior,passes.light)), leaves = owner.own(materials.foliage(new T.Texture(),true));
   assert.notEqual(materials.wind.value,materials.lastWind.value);
   for (const m of [body,leaves]) {
-    assert.ok(m.positionNode?.isNode);
-    assert.ok(m.mrtNode?.has('motionDepth'));
-    assert.ok(m.colorNode?.isNode);
+    assert.ok(m.positionNode?.isNode, 'position');
+    assert.ok(m.mrtNode?.has('motionDepth'), 'motion output');
+    assert.ok(m.colorNode?.isNode, 'colour');
   }
   assert.notEqual(body.mrtNode,leaves.mrtNode);
-  assert.ok(leaves.alphaTest > 0 && !leaves.transparent);
+  assert.ok(leaves.alphaTest > 0 && !leaves.transparent, 'cutout leaves');
   owner.dispose();
   source.material.dispose(); source.depth.dispose(); source.shell.dispose(); source.texture.dispose();
 });
@@ -222,8 +217,10 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
   type Viewport = HTMLCanvasElement & { __env: {
     device: GPUDevice; scene: T.Scene; debug: { autoQuality: boolean; frameCap: boolean };
     rig: import('../src/render/env/camera').CameraRig;
-    pass: ReturnType<typeof createTemporalPass>;
-    post?: { smoothActive: boolean; activeSampleCount: number };
+    // WebGPU: the frame record of the scheduler, the post chain and the field swap.
+    frame: { serial: number; epoch: number; cut: boolean; resetHistory: boolean; win: { origin: number[] } };
+    post?: { smoothActive?: boolean; activeSampleCount?: number; bank: number; render(...args: unknown[]): void };
+    swap: { maxSliceMs: number } | null;
   } };
   function readState() {
     const canvases = document.querySelectorAll<Viewport>('#viewport canvas');
@@ -267,8 +264,10 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
   for (const rejected of [false, true]) {
     if (rejected) await page.addInitScript(() => {
       if (!location.search.includes('reject=1')) return;
-      GPUAdapter.prototype.requestDevice = () => new Promise<GPUDevice>((_, reject) => {
-        window.addEventListener('reject-device', () => reject(new Error('W7 test rejection')), { once: true });
+      // The negotiation retries once on a fresh adapter, so every request after the signal is refused as well.
+      let refused = false;
+      GPUAdapter.prototype.requestDevice = () => refused ? Promise.reject(new Error('C1 test rejection')) : new Promise<GPUDevice>((_, reject) => {
+        window.addEventListener('reject-device', () => { refused = true; reject(new Error('C1 test rejection')); }, { once: true });
       });
     });
     await page.goto(url + 'compressed' + (rejected ? '&reject=1' : ''));
@@ -340,52 +339,45 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
   await ready();
   await page.keyboard.press('r');
   await page.waitForFunction(handle + '?.rig?.mode === "rts" && !' + handle + '.rig.blending');
-  type FrameSample = { origin: number[]; swapped: boolean; cut: boolean; slot: number };
-  const moves: FrameSample[][] = await page.evaluate(async () => {
-    const { rig, pass } = document.querySelector<Viewport>('#viewport canvas')!.__env;
-    const render = pass.render;
-    let previous = await new Promise<object>(resolve => {
-      pass.render = (...args) => {
-        render(...args);
-        pass.render = render;
-        resolve(args[3].window as object);
-      };
-    });
-    const results = [];
+  // A far pan asks for a new window. It is built a slice a frame and committed on one frame: that frame is a cut with
+  // a history reset, and the frames after it carry on in the new window with the history banks alternating.
+  type FrameSample = { origin: number[]; epoch: number; cut: boolean; reset: boolean; bank: number };
+  type Move = { waited: number; samples: FrameSample[]; maxSliceMs: number };
+  const moves: Move[] = await page.evaluate(async () => {
+    const { rig, post, frame, swap } = document.querySelector<Viewport>('#viewport canvas')!.__env;
+    const render = post!.render;
+    const results: Move[] = [];
     for (const [x, z] of [[3950, 0], [3950, 3950], [3200, 1600]]) {
-      const frames = await new Promise<FrameSample[]>(resolve => {
+      const from = frame.epoch;
+      const move = await new Promise<{ waited: number; samples: FrameSample[] }>(resolve => {
         const samples: FrameSample[] = [];
-        let slot = -1;
-        const stage = pass.stages.map(s => s.resolve.render);
-        pass.stages.forEach((s, i) => {
-          s.resolve.render = renderer => { slot = i; stage[i].call(s.resolve, renderer); };
-        });
-        pass.render = (...args) => {
+        let waited = 0;
+        post!.render = (...args: unknown[]) => {
           render(...args);
-          const win = args[3].window as { origin: number[] };
-          samples.push({ origin: win.origin, swapped: previous !== win, cut: args[4], slot });
-          previous = win;
+          if (frame.epoch === from) { waited++; return; }
+          samples.push({ origin: [...frame.win.origin], epoch: frame.epoch, cut: frame.cut, reset: frame.resetHistory, bank: post!.bank });
           if (samples.length === 8) {
-            pass.render = render;
-            pass.stages.forEach((s, i) => { s.resolve.render = stage[i]; });
-            resolve(samples);
+            post!.render = render;
+            resolve({ waited, samples });
           }
         };
         rig.panTo(x, z);
       });
-      results.push(frames);
+      results.push({ ...move, maxSliceMs: swap!.maxSliceMs });
     }
     return results;
   });
   const destinations = [[3850, 0], [3850, 3850], [3200, 1600]];
-  for (const [i, frames] of moves.entries()) {
-    t.diagnostic(JSON.stringify({ origin: frames[0].origin, swaps: frames.filter(f => f.swapped).length,
-      cuts: frames.filter(f => f.cut).length, slots: frames.map(f => f.slot) }));
+  for (const [i, move] of moves.entries()) {
+    const frames = move.samples;
+    t.diagnostic(JSON.stringify({ origin: frames[0].origin, waited: move.waited, maxSliceMs: move.maxSliceMs,
+      cuts: frames.filter(f => f.cut).length, banks: frames.map(f => f.bank) }));
     for (const [j, frame] of frames.entries()) {
       assert.deepEqual(frame.origin, destinations[i]);
-      assert.equal(frame.swapped, j === 0);
+      assert.equal(frame.epoch, frames[0].epoch);
       assert.equal(frame.cut, j === 0);
-      assert.equal(frame.slot, j % 2);
+      assert.equal(frame.reset, j === 0);
+      assert.equal(frame.bank, (frames[0].bank + j) % 2);
     }
   }
   await page.evaluate(() => document.querySelector<Viewport>('#viewport canvas')!.__env.device.destroy());
