@@ -20,7 +20,7 @@ import {
 import { attributeBytes, eachUnread, gpuObjects, threeTextureBytes } from '../src/render/webgpu/gpu-objects';
 import { tapDevice } from '../src/render/webgpu/gpu-tap';
 import {
-  FRAME_TIMER_BYTES, FRAME_TIMER_MARKS, FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createTimerFrames, percentile,
+  FRAME_TIMER_BYTES, FRAME_TIMER_MARKS, FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, TIMER_START, createFrameTimer, createTimerFrames, percentile,
   type FrameTimer, type TimerScope,
 } from '../src/render/webgpu/frame-timer';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from '../src/render/webgpu/webgpu-field';
@@ -732,6 +732,37 @@ test('a frame runs from the start of its first pass to its latest mark, and a pa
   timer.dispose();
   assert.equal(ledger.used(), 0);
   assert.equal(d.state.destroyed, d.state.created, 'every GPU object is destroyed');
+});
+
+test('the timer keeps the marks of the frame that resolved last, in the order its passes were encoded', async () => {
+  const d = timerDevice(), timer = createFrameTimer(d.device);
+  assert.equal(createFrameTimer(null).last.serial, -1, 'no clock, no marks');
+  assert.equal(timer.last.serial, -1, 'nothing has resolved yet');
+  // One submission: the shadow map, a pass that does no work, the scene 2.5 ms after the shadow map ended, the present.
+  timer.begin(7);
+  const encoder = d.device.createCommandEncoder();
+  d.plan(0, 1.5); d.pass(encoder, timer.stamp('shadow', 7, true), false);
+  d.pass(encoder, timer.stamp('skin', 7, true), true, false);
+  d.plan(4, 8); d.pass(encoder, timer.stamp('scene', 7, true), false);
+  d.plan(4, 8.5); d.pass(encoder, timer.stamp('present', 7), false);
+  d.device.queue.submit([encoder.finish()]);
+  d.ms(9);
+  timer.end(7);
+  await tick();
+  const { serial, marks, kinds, at } = timer.last;
+  assert.deepEqual([serial, marks], [7, 7]);
+  assert.deepEqual([...kinds.subarray(0, marks)], [TIMER_START, scopeAt('shadow'), TIMER_START, scopeAt('skin'), TIMER_START, scopeAt('scene'), scopeAt('present')]);
+  // In ms from the frame's first mark: where the GPU had nothing to run shows between one pass's end and the next start.
+  assert.deepEqual([...at.subarray(0, marks)].map(v => Math.round(v * 1e6) / 1e6), [0, 1.5, NaN, NaN, 4, 8, 8.5]);
+  // A frame that cannot be measured (its only pass has no start) leaves the last good one in place.
+  timer.begin(8);
+  const blind = d.device.createCommandEncoder();
+  d.plan(0, 2.5); d.pass(blind, timer.stamp('present', 8), false);
+  d.device.queue.submit([blind.finish()]);
+  d.ms(3);
+  timer.end(8);
+  await tick();
+  assert.deepEqual([timer.dropped, timer.last.serial], [1, 7]);
 });
 
 test('the timer keeps the last 240 frames and counts the ones it cannot measure', async () => {

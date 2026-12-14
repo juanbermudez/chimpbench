@@ -14,9 +14,9 @@
 // GPU has finished it, which is when released memory becomes reusable.
 //
 // Steps 2 to 5 are one timed range (frame-timer.ts): from the first pass the GPU runs for the serial to the present
-// pass, with every pass of three's and of the post chain stamped. The GPU's work reaches it in three submissions made
-// back to back once the scene is encoded (shadow maps, the scene, the post chain), so the range holds no wait for the
-// CPU: see holdShadows.
+// pass, with every pass of three's and of the post chain stamped. The GPU's work reaches it in one submission, made
+// once the scene is encoded (shadow maps, the scene, the post chain), so the range holds no wait for the CPU: see
+// submitFrame.
 import * as T from 'three/webgpu';
 import { mrt } from 'three/tsl';
 import type { CameraFootprint, RenderFrame, Scene, createScene } from '../../scene';
@@ -66,16 +66,11 @@ export type EnvKind = 'real' | 'stub';
 type NodeClock = { update(): void };
 type Internals = { _attributes?: { delete(attribute: object): void }; _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
 type GpuBackend = {
-  /** three's record of an object: a texture's GPU texture, a render target's cached pass descriptors (gone when it is disposed). */
-  get(object: object): { texture?: GPUTexture; descriptors?: object };
+  /** three's record of an object: a texture's GPU texture. */
+  get(object: object): { texture?: GPUTexture };
   /** three calls this with the descriptor of every pass it is about to begin (WebGPUBackend.js beginRender, beginCompute). */
   initTimestampQuery(type: string, uid: unknown, descriptor: { timestampWrites?: GPURenderPassTimestampWrites }): void;
-  /** Ends the pass of a render call and submits its commands. */
-  finishRender(context: object): void;
 };
-/** three's node that owns a light's shadow map and draws it (ShadowNode.js). */
-type ShadowPass = { shadowMap: T.RenderTarget | null; updateShadow(frame: { renderer: T.WebGPURenderer; scene: T.Scene; camera: T.Camera }): void };
-type ShadowLight = T.DirectionalLight & { shadow: T.LightShadow & { shadowNode?: ShadowPass } };
 /** What a serial was, for the timing that comes back later: a frame of the app's loop, of a burst or of a batch. */
 const PACED = 0, BURST = 1, BATCH = 2;
 const FRAME_KINDS = ['paced', 'burst', 'batch'] as const;
@@ -624,43 +619,19 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       inputs.color = color; inputs.motion = motion; inputs.depth = depth;
       return true;
     }
-    // Shadow maps the scheduler draws itself. three draws a light's map when it reaches the first surface that light
-    // falls on, early in the scene's encoding, and submits it there: the GPU then runs the map and waits for the CPU
-    // to encode the rest of the scene, about 4 ms in which the frame's range is open and nothing runs. Held back
-    // until the scene's own pass is about to be submitted (lateShadows, called from the backend's finishRender), the
-    // map is submitted next to the scene and the wait is gone. Its matrix is settled before the scene is encoded, so
-    // the scene samples the map with the projection the map is drawn with. ?shadows=early leaves three's order.
-    const deferShadows = flags.get('shadows') !== 'early';
-    const late: ShadowPass[] = [], shadowFrame = { renderer: null as unknown as T.WebGPURenderer, scene, camera: rig.camera as T.Camera };
-    let drawingLate = false;
-    function holdShadows() {
-      const backend = renderer!.backend as unknown as GpuBackend;
-      late.length = 0;
-      for (const object of scene.children) {
-        const light = object as ShadowLight;
-        const shadow = light.isLight && light.castShadow ? light.shadow : undefined, node = shadow?.shadowNode;
-        if (!shadow || !node) continue;
-        // three's own schedule three times: the map does not exist before the first material that reads it is built,
-        // a new size replaces the texture, and so does drawing a map that was disposed (given back on a tier
-        // change). The new texture has to exist before the scene's bind groups take it. A disposed map can look
-        // alive: a program compiled meanwhile makes a texture to sample in its place, which the map's first pass then
-        // replaces. What tells is three's record of the target, which holds pass descriptors once it has been drawn.
-        const map = node.shadowMap;
-        const ready = deferShadows && light.visible && !!map && map.width === shadow.mapSize.width && map.height === shadow.mapSize.height
-          && !!backend.get(map).descriptors;
-        shadow.autoUpdate = !ready;
-        if (!ready) continue;
-        shadow.needsUpdate = false;
-        light.updateMatrixWorld(); light.target.updateMatrixWorld();
-        shadow.updateMatrices(light);
-        late.push(node);
-      }
-    }
-    function lateShadows() {
-      if (late.length === 0 || drawingLate || renderer!.getRenderTarget() !== sceneRT) return;
-      drawingLate = true;
-      shadowFrame.renderer = renderer!; shadowFrame.camera = rig.camera;
-      try { for (const node of late) node.updateShadow(shadowFrame); } finally { drawingLate = false; late.length = 0; }
+    // One submission a frame. three draws a light's shadow map when it reaches the first surface that light falls
+    // on, early in the scene's encoding, and submits it there: the GPU ran the map (1.2 ms at High) and then had
+    // nothing until the CPU had encoded the rest of the scene, 2.1 ms idle inside every frame's range at High and
+    // 1.1 ms at Smooth. From the start of the scene's render to the end of the post chain, what three and the chain
+    // hand to the queue is kept, in order, and goes to the GPU together: shadow maps, the scene, the post chain.
+    // Nothing a kept pass reads is written again before it is submitted: three keeps the uniforms of every render
+    // target apart (the bind groups it shares are per render context), and the rest is uploaded once a frame.
+    const gathered: GPUCommandBuffer[] = [];
+    let gathering = false, submitNow: ((buffers: Iterable<GPUCommandBuffer>) => void) | null = null;
+    function submitFrame() {
+      gathering = false;
+      if (gathered.length === 0) return;
+      try { submitNow!(gathered); } finally { gathered.length = 0; }
     }
     /** The serial three's passes are stamped for, or -1 outside a timed frame. */
     let timing = -1;
@@ -694,11 +665,13 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       // would be given an output struct with nothing in it.
       gpu.setMRT(null);
       try { passes.lighting(gpu, envFrame, targets); } finally { gpu.setMRT(sceneMRT); }
-      holdShadows();
-      gpu.render(scene, camera);
-      passes.afterOpaque(gpu, envFrame, targets);
-      camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
-      if (sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), serial);
+      gathering = submitNow !== null;
+      try {
+        gpu.render(scene, camera);
+        passes.afterOpaque(gpu, envFrame, targets);
+        camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
+        if (sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), serial);
+      } finally { submitFrame(); }
       // The probe's extra picture is no part of the frame: it goes unstamped and shows in a batch's total.
       if (probe.portrait) { const held = timing; timing = -1; portrait?.redraw(); timing = held; }
       if (jitter) phase = (phase + 1) % JITTER_PHASES;
@@ -738,7 +711,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (p.exposureMode === EXPOSURE_MODE.cut) p.exposureMode = EXPOSURE_MODE.adapt;
       present(false, kind, timed);
     }
-    // Both environments have one shadow map, the key light's, and three draws it inside its own render (holdShadows).
+    // Both environments have one shadow map, the key light's, and three draws it inside its own render of the scene.
     // The real passes call this once for it; cascades drawn here come with a later wave.
     function drawCasters() {}
 
@@ -1003,8 +976,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         descriptor.timestampWrites = timing < 0 ? undefined
           : timer.stamp(type === 'compute' ? 'env' : gpu.getRenderTarget() === sceneRT ? 'scene' : 'shadow', timing, true);
       };
-      const finishRender = backend.finishRender.bind(backend);
-      backend.finishRender = context => { lateShadows(); finishRender(context); };
+      // What is submitted while the scene and the post chain are encoded waits for the frame's one submission.
+      const queue = device.queue, submit = queue.submit.bind(queue);
+      submitNow = submit;
+      queue.submit = buffers => { if (gathering) gathered.push(...buffers); else submit(buffers); };
       const wanted = flags.get('history') as HistoryKind | null;
       const chain = await createPost(device, ledger, frameTimer, { format, kind: wanted === 'rg11b10' || wanted === 'fp16' || wanted === 'rgb9e5' ? wanted : DEFAULT_HISTORY });
       if (disposed) { chain.dispose(); frameTimer.dispose(); gpu.dispose(); return; }

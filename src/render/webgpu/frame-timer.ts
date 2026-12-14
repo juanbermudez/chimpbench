@@ -38,7 +38,9 @@ export const POST_SCOPES: readonly TimerScope[] = ['taau', 'exposure', 'bloom', 
 export const FRAME_TIMER_RING = 240;
 /** Timestamps a frame may claim (two for a pass stamped at both ends), and frames whose queries exist at once. */
 export const FRAME_TIMER_MARKS = 64;
-const MARKS = FRAME_TIMER_MARKS, SLOTS = 64, MARK_BYTES = MARKS * 8, POOL = 4, START = 255;
+/** What a mark is when it is the start of a pass (its end is the next mark): FrameTimer.last. */
+export const TIMER_START = 255;
+const MARKS = FRAME_TIMER_MARKS, SLOTS = 64, MARK_BYTES = MARKS * 8, POOL = 4, START = TIMER_START;
 /** A span longer than this is a stall or a clock that was reset, not a frame time: the frame is counted as dropped. */
 const LONGEST_NS = 1e9;
 
@@ -85,11 +87,18 @@ export interface FrameTimer {
    * no mark of its own, no start (its first work was stamped at the end only), or a span past one second.
    */
   readonly dropped: number;
+  /**
+   * Probe: the marks of the frame that resolved last, in the order its passes were encoded. `kinds` says what each
+   * is: a TIMER_SCOPES index for the end of a pass, TIMER_START for the start of the pass whose end follows. `at` is
+   * when, in ms from the frame's first mark (NaN for a pass that did no work). Shows where in a frame the GPU had
+   * nothing to run.
+   */
+  readonly last: Readonly<{ serial: number; marks: number; kinds: Uint8Array; at: Float64Array }>;
   dispose(): void;
 }
 
 const NONE: FrameTimer = {
-  supported: false, status: 'UNVERIFIED', dropped: 0,
+  supported: false, status: 'UNVERIFIED', dropped: 0, last: { serial: -1, marks: 0, kinds: new Uint8Array(0), at: new Float64Array(0) },
   begin() {}, end() {}, stamp: () => undefined, drain: () => 0, dispose() {},
 };
 
@@ -111,6 +120,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   // Resolved results.
   const frames = createTimerFrames(FRAME_TIMER_RING);
   let head = 0, count = 0, dropped = 0, disposed = false, epoch = -1;
+  const last = { serial: -1, marks: 0, kinds: new Uint8Array(MARKS), at: new Float64Array(MARKS) };
   // Start of the last frame that resolved. A mark from before it is not this frame's: it is what a pass that did no
   // work left untouched in a query an older frame wrote.
   let floor = 0;
@@ -153,6 +163,8 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
           // Marks, and none of them after the last frame: the clock went back (a device reset). Start over from it.
           if (any) floor = 0;
         } else {
+          last.serial = entry.serial; last.marks = n; last.kinds.set(entry.kinds);
+          for (let k = 0; k < n; k++) { const v = at(k); last.at[k] = v > floor ? (v - lo) / 1e6 : NaN; }
           floor = lo;
           if (epoch < 0) epoch = lo;
           const w = (head + count) % FRAME_TIMER_RING;
@@ -181,7 +193,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   });
 
   return {
-    supported: true, status: 'timestamp-query',
+    supported: true, status: 'timestamp-query', last,
     get dropped() { return dropped; },
     begin(serial) {
       if (disposed) return;
