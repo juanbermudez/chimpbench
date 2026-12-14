@@ -115,7 +115,8 @@ export function webpDimensions(bytes: Buffer): [number, number] {
   return [bytes.readUInt16LE(26) & 0x3fff,bytes.readUInt16LE(28) & 0x3fff];
 }
 
-export function coverageAtCutoff(output: Image, previous: Image, columns: number, rows: number, minimum = 64): void {
+export function coverageAtCutoff(output: Image, previous: Image, columns: number, rows: number, minimum = 64,
+  countAtDestination = false): void {
   if (output.width < columns * 8 || output.height < rows * 8) return;
   for (let row = 0; row < rows; row++) for (let column = 0; column < columns; column++) {
     const slots = (frame: Image) => {
@@ -128,11 +129,12 @@ export function coverageAtCutoff(output: Image, previous: Image, columns: number
       return result;
     };
     const coveredBefore = slots(previous).subarray(128).reduce((a, b) => a + b, 0);
-    if (coveredBefore < minimum) continue;
     const target = coveredBefore * output.width * output.height / (previous.width * previous.height);
+    if ((countAtDestination ? Math.round(target) : coveredBefore) < minimum) continue;
     const distribution = slots(output);
     let lower = 0, upper = 4;
     let gain = 1, error = Infinity;
+    let fittedCoverage = 0;
     for (let i = 0; i < 16; i++) {
       const candidate = (lower + upper) / 2;
       const first = Math.min(256, Math.ceil(127.5 / candidate));
@@ -141,10 +143,12 @@ export function coverageAtCutoff(output: Image, previous: Image, columns: number
       if (distance < error || (distance === error && Math.abs(candidate - 1) < Math.abs(gain - 1))) {
         gain = candidate;
         error = distance;
+        fittedCoverage = covered;
       }
       if (covered < target) lower = candidate;
       else upper = candidate;
     }
+    if (countAtDestination && fittedCoverage < minimum) continue;
     for (let y = row * output.height / rows; y < (row + 1) * output.height / rows; y++) {
       for (let x = column * output.width / columns; x < (column + 1) * output.width / columns; x++) {
         const offset = (y * output.width + x) * 4 + 3;

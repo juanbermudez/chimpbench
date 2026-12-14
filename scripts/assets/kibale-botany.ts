@@ -298,7 +298,198 @@ export const boughSpecies = [
   { length: [.09, .23], width: [.32, .60], count: 14 },
 ] as const;
 
-function bough(shape: Shape, id: string, variant: number, lod: number, slot: number): void {
+type BoughSpray = [station: number, azimuth: number, rise: number, length: number, width: number,
+  fold: number, atlasWidth: number];
+
+// Envelope sprays fitted to the phyllotactic L0 meshes against raw and alpha-tested
+// projected area. Each variant lists L1 followed by L2, in boughSpecies order.
+const boughSprays: readonly (readonly [BoughSpray[], BoughSpray[]])[][] = [
+  [
+    [ // Ficus 0
+      [
+        [0.117841, 1.613555, 0.425837, 0.428888, 0.113562, 0.350894, 0.801461],
+        [0.234377, 2.738421, 0.157151, 0.38573, 0.240168, 0.04, 0.810575],
+        [0.552573, 4.87268, 0.384617, 0.36604, 0.406889, 0.402197, 0.693304],
+        [0.886583, 7.510452, 0.613507, 0.246609, 0.317041, 0.391225, 0.760078],
+        [0.132845, 2.040549, 0.269007, 0.214004, 0.154128, 0.234856, 0.979772],
+        [0.722884, 3.696409, 0.05, 0.142782, 0.065, 0.741111, 0.686448],
+      ],
+      [
+        [0.02, 1.499883, 0.304935, 0.393206, 0.23738, 0.32089, 0.957329],
+        [0.276687, 2.882012, 0.153212, 0.398366, 0.257305, 0.381058, 1],
+        [0.512554, 4.754579, 0.380581, 0.386007, 0.368304, 0.458997, 1],
+        [0.89, 7.563739, 0.461008, 0.418631, 0.264781, 0.379596, 1],
+      ],
+    ],
+    [ // Ficus 1
+      [
+        [0.217021, 0.664424, 0.248689, 0.269051, 0.190654, 0.698447, 0.638429],
+        [0.2096, 1.926427, 0.405488, 0.278964, 0.337063, 0.386076, 0.750076],
+        [0.554731, 4.862866, 0.426442, 0.259353, 0.189734, 0.369978, 0.543442],
+        [0.432013, 7.95849, 0.065273, 0.245981, 0.179537, 0.715177, 0.53],
+        [0.569245, 9.151466, 0.262661, 0.273267, 0.25151, 0.66785, 0.805078],
+        [0.774512, 12.315517, 0.380907, 0.275974, 0.209023, 0.077894, 0.813555],
+      ],
+      [
+        [0.252588, 0.257465, 0.05, 0.356219, 0.301488, 0.347192, 1],
+        [0.389381, 2.285618, 0.071723, 0.394059, 0.264915, 0.596296, 0.983747],
+        [0.504141, 4.472454, 0.221286, 0.4393, 0.268352, 0.638478, 0.686966],
+        [0.880551, 7.391698, 0.540742, 0.337439, 0.272866, 0.339029, 0.994446],
+      ],
+    ],
+    [ // Ficus 2
+      [
+        [0.1277, 0.288183, 0.091712, 0.411466, 0.262222, 0.338325, 0.83914],
+        [0.24279, 1.786874, 0.05, 0.35382, 0.299776, 0.244787, 0.750526],
+        [0.381801, 4.155799, 0.384392, 0.277406, 0.30336, 0.382204, 0.609342],
+        [0.65692, 6.807172, 0.569408, 0.364782, 0.327524, 0.361465, 0.636154],
+        [0.036037, 1.346757, 0.444182, 0.182465, 0.137783, 0.518134, 0.975136],
+        [0.833413, 3.681864, 0.134174, 0.141194, 0.120437, 0.77, 0.795312],
+      ],
+      [
+        [0.021153, 0.502351, 0.05, 0.42733, 0.2632, 0.283308, 0.982426],
+        [0.354849, 2.323659, 0.05, 0.39056, 0.322144, 0.359249, 0.925651],
+        [0.394922, 4.588966, 0.477243, 0.335027, 0.278686, 0.633183, 1],
+        [0.750751, 7.183842, 0.494816, 0.480084, 0.333609, 0.432744, 0.993907],
+      ],
+    ],
+    [ // Ficus 3
+      [
+        [0.139679, 0.913406, 0.05, 0.337651, 0.271685, 0.207771, 0.854656],
+        [0.195018, 3.196351, 0.05, 0.326703, 0.457798, 0.275021, 0.581447],
+        [0.630026, 5.319622, 0.372756, 0.267942, 0.276211, 0.444438, 0.597396],
+        [0.52293, 7.866513, 0.486128, 0.407498, 0.332099, 0.603371, 0.748363],
+        [0.164536, 2.286475, 0.677012, 0.174849, 0.174308, 0.380252, 0.869607],
+        [0.674761, 4.864766, 0.644843, 0.12, 0.067717, 0.254783, 0.927068],
+      ],
+      [
+        [0.074231, 0.799626, 0.05626, 0.404991, 0.2375, 0.371953, 0.914052],
+        [0.169691, 2.974748, 0.05, 0.395004, 0.450339, 0.332747, 1],
+        [0.652449, 5.140123, 0.391635, 0.288773, 0.329506, 0.454317, 0.993155],
+        [0.553622, 7.884523, 0.468528, 0.523936, 0.335783, 0.546722, 0.965426],
+      ],
+    ],
+  ],
+  [
+    [ // Mimusops 0
+      [
+        [0.095925, 0.085726, 0.22633, 0.208746, 0.065, 0.243835, 0.724093],
+        [0.0524, 2.528065, 0.153108, 0.248938, 0.142955, 0.434151, 0.798184],
+        [0.243701, 3.868192, 0.27092, 0.23298, 0.129474, 0.304819, 0.65127],
+        [0.412673, 7.906307, 0.219752, 0.181941, 0.112658, 0.065856, 0.761681],
+        [0.421422, 9.840604, 0.516036, 0.258313, 0.118315, 0.211781, 0.723829],
+        [0.528834, 12.296862, 0.634001, 0.214222, 0.115876, 0.170273, 0.742196],
+        [0.747623, 14.471214, 0.647422, 0.20866, 0.11867, 0.04, 0.657772],
+      ],
+      [
+        [0.291425, 0.204619, 0.05, 0.394722, 0.133608, 0.591098, 0.88634],
+        [0.3592, 3.150308, 0.411408, 0.315191, 0.128791, 0.293481, 0.963838],
+        [0.45558, 5.24807, 0.251743, 0.329752, 0.166172, 0.600985, 0.987493],
+        [0.866595, 7.222269, 0.209092, 0.380433, 0.134207, 0.266162, 1],
+      ],
+    ],
+    [ // Mimusops 1
+      [
+        [0.041311, 0.689657, 0.408943, 0.250675, 0.122618, 0.294896, 0.833382],
+        [0.087524, 2.698163, 0.366094, 0.212017, 0.119309, 0.292269, 0.76346],
+        [0.434101, 4.816272, 0.07399, 0.250339, 0.138204, 0.364184, 0.593467],
+        [0.475798, 7.691054, 0.05, 0.243846, 0.159688, 0.154654, 0.859896],
+        [0.627707, 9.503024, 0.332374, 0.245335, 0.132333, 0.634318, 0.808948],
+        [0.631519, 11.726448, 0.477682, 0.261612, 0.118868, 0.118923, 0.690362],
+      ],
+      [
+        [0.02, 0.773367, 0.05, 0.388536, 0.117488, 0.319264, 0.904115],
+        [0.151837, 2.700558, 0.05, 0.394694, 0.155267, 0.353694, 0.987089],
+        [0.421697, 4.84806, 0.312759, 0.352278, 0.135461, 0.551797, 1],
+        [0.848191, 7.526039, 0.358187, 0.43195, 0.145483, 0.414951, 1],
+      ],
+    ],
+    [ // Mimusops 2
+      [
+        [0.209408, 0.065155, 0.471288, 0.364416, 0.157347, 0.560181, 0.74498],
+        [0.214772, 2.159383, 0.053264, 0.307956, 0.132925, 0.412854, 0.942733],
+        [0.615385, 4.246726, 0.532977, 0.259984, 0.072377, 0.653229, 0.927271],
+        [0.752673, 7.100971, 0.05, 0.364172, 0.144309, 0.380649, 0.591957],
+        [0.18722, 1.712823, 0.198883, 0.254952, 0.081141, 0.77, 0.646554],
+        [0.45093, 3.102966, 0.11463, 0.20075, 0.069534, 0.417285, 0.997632],
+      ],
+      [
+        [0.15089, 0.000273, 0.346125, 0.373478, 0.16644, 0.598842, 0.996132],
+        [0.278517, 2.102746, 0.05, 0.331054, 0.189159, 0.519714, 1],
+        [0.545039, 4.21905, 0.406227, 0.279684, 0.144476, 0.529956, 0.857011],
+        [0.89, 7.354273, 0.214352, 0.454317, 0.151057, 0.424664, 0.988344],
+      ],
+    ],
+    [ // Mimusops 3
+      [
+        [0.169226, 0.745094, 0.41045, 0.250969, 0.139089, 0.28646, 0.930776],
+        [0.165965, 2.418042, 0.32561, 0.229332, 0.212489, 0.410025, 0.715886],
+        [0.173794, 4.802245, 0.510991, 0.398128, 0.167416, 0.511395, 0.733697],
+        [0.554143, 6.067311, 0.071669, 0.169464, 0.262768, 0.042562, 0.933016],
+        [0.163604, 1.263847, 0.311281, 0.23464, 0.19953, 0.263525, 0.646486],
+        [0.75632, 3.345001, 0.576769, 0.224782, 0.093529, 0.186141, 0.668343],
+      ],
+      [
+        [0.180402, 0.164873, 0.460603, 0.306135, 0.165892, 0.352335, 0.941823],
+        [0.198432, 2.662855, 0.402635, 0.350362, 0.217491, 0.411467, 1],
+        [0.268099, 4.908236, 0.442693, 0.460404, 0.167921, 0.532901, 0.97892],
+        [0.653156, 6.00559, 0.05, 0.310791, 0.242616, 0.098884, 0.931542],
+      ],
+    ],
+  ],
+  [
+    [ // Secondary 0
+      [
+        [0.256652, 0.256976, 0.058683, 0.173811, 0.065, 0.095896, 0.797245],
+        [0.446619, 3.118154, 0.390001, 0.301457, 0.138194, 0.140304, 0.851651],
+        [0.506159, 3.697958, 0.196103, 0.12, 0.074088, 0.710751, 0.775458],
+        [0.836377, 6.52384, 0.433309, 0.394474, 0.074259, 0.476992, 0.672406],
+        [0.171692, 1.242717, 0.308292, 0.164391, 0.101009, 0.14743, 0.555071],
+        [0.866727, 3.940366, 0.321992, 0.200713, 0.067123, 0.163463, 0.874324],
+      ],
+      [
+        [0.121281, 0.388806, 0.303545, 0.289179, 0.116901, 0.246073, 1],
+        [0.405933, 3.160765, 0.330698, 0.358217, 0.124469, 0.290528, 0.958858],
+        [0.506127, 4.649056, 0.346721, 0.209421, 0.122014, 0.476448, 0.960752],
+        [0.83568, 7.367619, 0.296049, 0.452945, 0.074129, 0.381859, 1],
+      ],
+    ],
+    [ // Secondary 1
+      [
+        [0.260156, 0.46744, 0.222458, 0.352873, 0.13077, 0.349411, 0.749263],
+        [0.326431, 2.966771, 0.269182, 0.226528, 0.108651, 0.360897, 0.925023],
+        [0.818884, 4.728192, 0.924707, 0.128352, 0.168313, 0.340371, 0.796871],
+        [0.78108, 7.545059, 0.404962, 0.408832, 0.065, 0.702273, 0.675583],
+        [0.141578, 1.961061, 0.05, 0.158646, 0.107713, 0.765444, 0.766124],
+        [0.790424, 2.916554, 0.215156, 0.12, 0.074098, 0.056613, 0.561181],
+      ],
+      [
+        [0.20626, 0.302876, 0.21611, 0.373798, 0.136462, 0.471412, 0.991775],
+        [0.249796, 2.933747, 0.265708, 0.338227, 0.14309, 0.32322, 0.996344],
+        [0.690083, 5.066735, 0.457688, 0.302489, 0.143167, 0.53736, 0.982107],
+        [0.735412, 7.966744, 0.536492, 0.366925, 0.065, 0.77, 0.980555],
+      ],
+    ],
+    [ // Secondary 2
+      [
+        [0.174305, 2.077128, 0.100017, 0.467702, 0.119934, 0.04, 0.744229],
+        [0.561284, 2.96194, 0.151841, 0.18678, 0.086856, 0.722837, 0.823067],
+        [0.564011, 4.489477, 0.05, 0.282568, 0.155512, 0.358938, 0.810015],
+        [0.816198, 7.782435, 0.903331, 0.222912, 0.065, 0.497053, 0.877683],
+        [0.229684, 1.411712, 0.186172, 0.175657, 0.065, 0.67376, 0.594318],
+        [0.733929, 3.684555, 0.174641, 0.208207, 0.107505, 0.59466, 0.571182],
+      ],
+      [
+        [0.037317, 1.300824, 0.05, 0.477047, 0.120311, 0.257887, 1],
+        [0.572523, 3.498019, 0.05, 0.354344, 0.149736, 0.434268, 0.979256],
+        [0.562676, 5.254877, 0.05, 0.284692, 0.185133, 0.422721, 0.976144],
+        [0.89, 7.50037, 0.461487, 0.376898, 0.067595, 0.626143, 0.969581],
+      ],
+    ],
+  ],
+];
+
+function boughSpine(id: string, variant: number) {
   const rng = seeded(id, variant, 'spine');
   const lean = mix(.085, .17, rng()) * (variant % 2 === 0 ? 1 : -1);
   const yaw = rng() * tau;
@@ -306,74 +497,49 @@ function bough(shape: Shape, id: string, variant: number, lod: number, slot: num
     const bend = .009 * Math.sin(Math.PI*s);
     return [lean*s*Math.cos(yaw)-bend*Math.sin(yaw),s,lean*s*Math.sin(yaw)+bend*Math.cos(yaw)];
   };
-  const { length, width, count } = boughSpecies[slot];
-  const transfer = [.55, .70, .82][lod];
-  // The four spray axes and their silhouette blades are shared landmarks at every LOD.
-  // The source blades sit behind the envelope blade in each spray. Overlap is local to
-  // an individual spray and leaves the gaps between the four axes open.
-  const total = count + 2 * variant;
-  if (lod === 0) {
-    tube(shape,{path, radius:s=>mix(.012,.003,s), sides:6, steps:4,slot:9,bends:true});
-  } else {
-    const tip = shape.vertex(path(1), [.5,0], 9, 1);
-    const radius = .017;
-    const base = [0,1,2].map(i => {
-      const a = Math.PI / 6 + i * tau / 3;
-      return shape.vertex([radius*Math.cos(a),0,radius*Math.sin(a)], [i*.38+.12,1], 9);
-    });
-    const cap = shape.indices.length;
-    shape.tri(base[0],base[1],base[2]);
-    shape.planar(cap);
-    for (let j=0;j<3;j++) shape.tri(base[(j+1)%3],base[j],tip);
+  const center = (station: number) => {
+    const interval = Math.min(3,Math.floor(station*4));
+    return lerp(path(interval/4),path((interval+1)/4),station*4-interval);
+  };
+  return {path,center,yaw};
+}
+
+function envelopeBough(shape: Shape, id: string, variant: number, lod: number, slot: number, sprays: BoughSpray[]) {
+  const {path,center,yaw}=boughSpine(id,variant);
+  const tip=shape.vertex(path(1),[.5,0],9,1);
+  const base=[0,1,2].map(i=>{
+    const a=Math.PI/6+i*tau/3;
+    return shape.vertex([.017*Math.cos(a),0,.017*Math.sin(a)],[i*.38+.12,1],9);
+  });
+  const cap=shape.indices.length;
+  shape.tri(base[0],base[1],base[2]);
+  shape.planar(cap);
+  for(let j=0;j<3;j++) shape.tri(base[(j+1)%3],base[j],tip);
+  for(const [t,azimuth,rise,length,width,fold,atlasWidth] of sprays){
+    const angle=yaw+azimuth;
+    blade(shape,{root:center(t),along:[Math.cos(angle),rise,Math.sin(angle)],crosswise:[-Math.sin(angle),0,Math.cos(angle)],
+      length,width,fold,bow:.12,twist:.12,joints:lod===2?1:2,slot,arc:t,transfer:lod===2?.82:.70,atlasWidth});
   }
-  for (let group = 0; group < 4; group++) {
-    const random = seeded(id, variant, `spray/${group}`);
-    const t = .18 + group * .238 + .025 * (random()-.5);
-    const angle = yaw + group * (137.5 / 180 * Math.PI) + mix(-.10,.10,random());
-    const along: Vec3 = [Math.cos(angle), mix(.22,.57,t), Math.sin(angle)];
-    const side: Vec3 = [-Math.sin(angle),.1,Math.cos(angle)];
-    const span = mix(length[0]*1.22,length[1],.89-.52*t);
-    const fitted = lod ? (slot === 1 ? 1.24 : slot === 2 ? (variant===1?1.215:1.19) : 1.14) : 1;
-    const breadth = span * mix(width[0],width[1],.66) * fitted;
-    const fold = mix(.19,.38,random()), bow = mix(.08,.14,random()), twist = mix(-.23,.23,random());
-    const twig = (s: number) => {
-      const interval=Math.min(3,Math.floor(s*4));
-      return lerp(path(interval/4),path((interval+1)/4),s*4-interval);
-    };
-    const firstOrdinal=group*Math.floor(total/4)+Math.min(group,total%4);
-    const phaseAt=(leaf:number,jitter:number)=>yaw+(firstOrdinal+leaf)*137.5*Math.PI/180+jitter;
-    const rootPhase=phaseAt(0,mix(-9,9,random())*Math.PI/180);
-    const root = add(twig(t),[.0018*Math.cos(rootPhase),0,.0018*Math.sin(rootPhase)]);
-    const fittedLength=lod ? (slot === 1 ? 1.055 : 1.035) : 1;
-    const atlasWidth=lod ? (slot===1?.86:slot===2?.93:.96) : 1;
-    blade(shape,{root,along,crosswise:side,length:span*fittedLength,width:breadth,fold,bow,twist,joints:1,slot,arc:t,transfer,atlasWidth});
-    const members = Math.floor(total / 4) + Number(group < total % 4);
-    const axis = unit(along);
-    const dorsal = unit(cross(side,axis));
-    for (let j = 1; j < (lod === 0 ? members : lod === 1 ? 2 : 1); j++) {
-      const r = seeded(id,variant,`spray/${group}/leaf/${j}`);
-      const subLength = Math.max(length[0], span * mix(.78,.88,r()));
-      const phase=phaseAt(j,mix(-9,9,r())*Math.PI/180);
-      const station = lod === 0 ? t + ((j+.5)/members-.5)*.016 : t;
-      const basePoint = twig(station);
-      // The petiole emerges at its own phyllotactic angle. The lamina turns
-      // toward the same canopy opening as the other members of this spray.
-      const offset = add(mul(axis,(span-subLength)*.43),[.007*Math.cos(phase),.0004*j,.007*Math.sin(phase)]);
-      const direction = add(along,mul(side,.135*Math.sin(phase-angle)));
-      const subWidth = subLength * mix(width[0],width[1],.49);
-      const attachment = add(basePoint,offset);
-      const first = shape.vertex(basePoint,[0,0],9,station);
-      const last = shape.vertex(attachment,[1,0],9,t);
-      const mid = lerp(basePoint,attachment,.45);
-      const ridge = shape.vertex(add(mid,mul(dorsal,.0012)),[.5,1],9,t);
-      const rib = shape.vertex(add(mid,mul(side,.001)),[.5,.5],9,t);
-      shape.tri(first,last,ridge);
-      shape.tri(first,rib,last);
-      shape.tri(first,ridge,rib);
-      shape.tri(last,rib,ridge);
-      blade(shape,{root:attachment,along:direction,crosswise:side,length:subLength,width:subWidth,
-        fold,bow,twist,joints:1,slot,arc:t,transfer});
-    }
+}
+
+function bough(shape: Shape, id: string, variant: number, lod: number, slot: number): void {
+  const {path,center,yaw}=boughSpine(id,variant);
+  const species=boughSpecies[slot], total=species.count+2*variant;
+  if(lod!==0){
+    envelopeBough(shape,id,variant,lod,slot,boughSprays[slot][variant][lod-1]);
+    return;
+  }
+  tube(shape,{path,radius:s=>mix(.012,.003,s),sides:6,steps:4,slot:9,bends:true});
+  for(let ordinal=0;ordinal<total;ordinal++){
+    const rng=seeded(id,variant,`leaf/${ordinal}`);
+    const t=mix(.085,.88,(ordinal+.18+.64*rng())/total);
+    const angle=yaw+ordinal*137.5*Math.PI/180+mix(-9,9,rng())*Math.PI/180;
+    const radial:Vec3=[Math.cos(angle),0,Math.sin(angle)], side:Vec3=[-radial[2],0,radial[0]];
+    const root=add(center(t),mul(radial,mix(.008,.0025,t)));
+    const length=mix(species.length[0],species.length[1],(.32+.53*rng())*(1-.38*t));
+    const width=length*mix(species.width[0],species.width[1],.28+.5*rng());
+    blade(shape,{root,along:add(radial,[0,mix(.15,.53,rng()),0]),crosswise:side,length,width,
+      fold:mix(.19,.38,rng()),bow:mix(.08,.14,rng()),twist:mix(-.23,.23,rng()),joints:1,slot,arc:t,transfer:.55});
   }
 }
 

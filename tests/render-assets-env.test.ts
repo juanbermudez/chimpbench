@@ -814,12 +814,20 @@ function projectedMask(faces: Vec3[][], yaw: number, pitch: number): Uint8Array 
   return pixels;
 }
 
-function boughAzimuths(geometry: BufferGeometry, range: DrawRange) {
+function decodedBoughPhyllotaxis(geometry: BufferGeometry, range: DrawRange) {
   const pos=geometry.getAttribute('position'), uv=geometry.getAttribute('uv'), bend=geometry.getAttribute('_bend');
   const index=geometry.getIndex()!, adjacency=new Map<string,Set<string>>(), ids=new Map<string,number>();
+  const point=(v:number):Vec3=>[pos.getX(v),pos.getY(v),pos.getZ(v)];
+  const stem=Array.from({length:5},()=>new Map<string,Vec3>());
   for(let j=range[3];j<range[3]+range[4];j+=3){
     const face=[0,1,2].map(c=>index.getX(j+c));
-    if(Math.round(bend.getW(face[0])*255)===9) continue;
+    if(Math.round(bend.getW(face[0])*255)===9){
+      for(const v of face){
+        const p=point(v);
+        stem[Math.round(p[1]*4)].set(p.join('/'),p);
+      }
+      continue;
+    }
     const names=face.map(v=>[pos.getX(v),pos.getY(v),pos.getZ(v)].join('/'));
     for(let c=0;c<3;c++){
       const name=names[c], next=adjacency.get(name)??new Set();
@@ -827,7 +835,7 @@ function boughAzimuths(geometry: BufferGeometry, range: DrawRange) {
       adjacency.set(name,next);ids.set(name,face[c]);
     }
   }
-  const azimuths=[], visited=new Set<string>();
+  const leaves=[], visited=new Set<string>();
   for(const start of adjacency.keys()){
     if(visited.has(start)) continue;
     const connected=[start];
@@ -837,24 +845,46 @@ function boughAzimuths(geometry: BufferGeometry, range: DrawRange) {
       visited.add(neighbor);
     }
     const indices=connected.map(key=>ids.get(key)!);
-    const root=indices.find(v=>uv.getY(v)===1), tip=indices.find(v=>uv.getY(v)===0);
-    assert.ok(root!==undefined&&tip!==undefined,range[0]);
-    azimuths.push((Math.atan2(pos.getZ(tip)-pos.getZ(root),pos.getX(tip)-pos.getX(root))*180/Math.PI+360)%360);
+    const root=indices.find(v=>uv.getY(v)===1),tip=indices.find(v=>uv.getY(v)===0);
+    const ridge=indices.find(v=>uv.getY(v)>0&&uv.getY(v)<1&&Math.abs(uv.getX(v)-.5)<1/65535);
+    assert.ok(root!==undefined&&tip!==undefined&&ridge!==undefined,range[0]);
+    leaves.push({root:point(root),tip:point(tip),ridge:point(ridge)});
   }
-  const distinct:number[]=[];
-  for(const angle of azimuths.sort((a,b)=>a-b)){
-    if(!distinct.some(other=>Math.min(Math.abs(angle-other),360-Math.abs(angle-other))<4)) distinct.push(angle);
+  const centers=stem.map(ring=>{
+    assert.ok(ring.size>=6,range[0]);
+    return [0,1,2].map(axis=>[...ring.values()].reduce((sum,p)=>sum+p[axis],0)/ring.size) as Vec3;
+  });
+  const variant=Number(/-v(\d+)-l0$/.exec(range[0])![1]);
+  const degrees=(v:Vec3)=>Math.atan2(v[2],v[0])*180/Math.PI;
+  const yaw=degrees(sub(centers[4],centers[0]))-180*(variant%2);
+  let last=0,minSpacing=Infinity,maxAttachment=0,maxRidge=0,maxTip=0;
+  const circularError=(delta:number)=>Math.abs(delta-360*Math.round(delta/360));
+  for(const [ordinal,{root,tip,ridge}] of leaves.sort((a,b)=>a.root[1]-b.root[1]).entries()){
+    const station=root[1], interval=Math.floor(station*4);
+    const center=centers[interval].map((v,axis)=>v+(centers[interval+1][axis]-v)*(station*4-interval)) as Vec3;
+    const radial=sub(root,center),expected=yaw+ordinal*137.5;
+    const attachment=circularError(degrees(radial)-expected);
+    const emerging=circularError(degrees(sub(ridge,root))-expected);
+    const delivered=circularError(degrees(sub(tip,root))-expected);
+    assert.ok(station-last>.010,`${range[0]} leaf ${ordinal} station ${station} after ${last}`);
+    assert.ok(Math.hypot(radial[0],radial[2])>=.002,`${range[0]} leaf ${ordinal} radial attachment`);
+    assert.ok(Math.max(attachment,emerging,delivered)<=9.1,
+      `${range[0]} leaf ${ordinal} phase errors ${attachment}/${emerging}/${delivered}`);
+    minSpacing=Math.min(minSpacing,station-last);
+    maxAttachment=Math.max(maxAttachment,attachment);
+    maxRidge=Math.max(maxRidge,emerging);
+    maxTip=Math.max(maxTip,delivered);
+    last=station;
   }
-  return { blades:azimuths.length, distinct:distinct.length };
+  return { blades:leaves.length,minSpacing,maxAttachment,maxRidge,maxTip };
 }
 
 test('all decoded bough LODs stay within 10% coverage across 108 views', async () => {
   const crown = (await loadedMeshes()).find(group => group.group === 'crown')!;
-  const sprays=crown.ranges.filter(range=>range[0].endsWith('-l0')).map(range=>boughAzimuths(crown.geometry,range));
-  assert.equal(sprays.reduce((total,spray)=>total+spray.blades,0),208);
-  const minimum=Math.min(...sprays.map(spray=>spray.distinct));
-  assert.ok(minimum>4,canonical(sprays));
-  console.log('Decoded L0 bough azimuth groups, minimum',minimum);
+  const sprays=crown.ranges.filter(range=>range[0].endsWith('-l0')).map(range=>decodedBoughPhyllotaxis(crown.geometry,range));
+  assert.deepEqual(sprays.map(spray=>spray.blades),[16,18,20,22,18,20,22,24,14,16,18]);
+  console.log('Decoded bough stations and max phyllotaxis errors',Math.min(...sprays.map(s=>s.minSpacing)),
+    ...(['maxAttachment','maxRidge','maxTip'] as const).map(key=>Math.max(...sprays.map(s=>s[key]))));
   await scratch(async directory => {
     const atlas = await transcodePixels(join('public', byId.get(qualified('leaf_1k_ac'))!.file),
       join(directory, 'bough-leaf.ktx2'), verifyTools());
@@ -1137,33 +1167,22 @@ test('walking strips keep matching decoded triangles within 2 mm and 5 mm across
   console.log('Decoded support samples (near/far) and deviations in mm', near, far, 1000*maxNear, 1000*maxFar);
 });
 
-test('support vertices and diagonals retain their previous content-addressed geometry', async () => {
-  const previous = readJson<AssetManifest>(join(inputs,'kibale.previous-manifest.json'));
-  const lookup = new Map(expandManifest(previous,process.cwd(),true).map(entry => [entry.id,entry]));
-  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
-  for (const { geometry, entry, ranges } of await loadedMeshes()) {
-    if (!ranges.some(range => range[17])) continue;
-    const before = lookup.get(entry.id)!;
-    verifyDigest(join('public',before.file),before.sha256);
-    const glb = readFileSync(join('public',before.file));
-    const parsed = await loader.parseAsync(Uint8Array.from(glb).buffer,'');
-    const document = readGlb(glb).json as Document;
-    const oldRanges = new Map(document.meshes[0].extras.kibale.ranges.map(range => [range[0],range]));
-    const triangles = (mesh: Mesh['geometry'], range: DrawRange) => {
-      const positions = mesh.getAttribute('position'), index = mesh.getIndex()!;
-      return Array.from({length:range[17]},(_,triangle) => {
+test('the 54 decoded support ranges retain the pinned vertices and diagonals', async () => {
+  const patches: Record<string, string[]> = {};
+  for (const { geometry, ranges } of await loadedMeshes()) {
+    const positions = geometry.getAttribute('position'), index = geometry.getIndex()!;
+    for (const range of ranges.filter(range => range[17])) {
+      patches[range[0]] = Array.from({length:range[17]},(_,triangle) => {
         const vertices = [0,1,2].map(c => {
           const v = index.getX(range[3]+3*triangle+c);
           return [positions.getX(v),positions.getY(v),positions.getZ(v)].join(',');
         });
         return vertices.map((_,i) => [...vertices.slice(i),...vertices.slice(0,i)].join(';')).sort()[0];
       }).sort();
-    };
-    for (const range of ranges.filter(range => range[17])) {
-      assert.deepEqual(triangles(geometry,range),triangles((parsed.scene.children[0] as Mesh).geometry,
-        oldRanges.get(range[0])!),range[0]);
     }
   }
+  assert.equal(Object.keys(patches).length,54);
+  assert.equal(sha256(canonical(patches)),'5c398b8fe22cbb900a93f4b6618a9c9aa9f818693e51c8b962e4427a44fd6a08');
 });
 
 test('crown atlas includes both hemispheres and preserves coverage across far tiers', async () => {
@@ -1235,6 +1254,57 @@ test('decoded crown visibility preserves normals at every rendered mip', async (
       }
       console.log('Decoded visible crown ND by mip',width,canonical(maxima));
     }
+  });
+});
+
+test('small crown mip cells keep the unscaled 2×2 alpha mean before encoding', async () => {
+  const jobs=impostorJobs(surfaces).jobs;
+  const high=jobs.find(job=>job.row[0]==='crown_384_ac')!;
+  await scratch(async directory=>{
+    const tools=verifyTools();
+    let small=0, examples=0, drift=0;
+    for(const width of [384,192]){
+      const id=`crown_${width}_ac`, job=jobs.find(job=>job.row[0]===id)!;
+      const decoded=await transcodePixels(join('public',byId.get(qualified(id))!.file),join(directory,id+'.ktx2'),tools);
+      for(let layer=0;layer<12;layer++) for(let mip=(width===384?1:0);mip<4;mip++){
+        const master=job.pyramid[layer][mip];
+        const parent=mip===0?high.pyramid[layer][0]:job.pyramid[layer][mip-1];
+        const candidate=job.correctedCoverage![layer][mip];
+        const actual=decoded.layer(layer,mip);
+        const tile=master.width/8;
+        for(let row=0;row<8;row++) for(let col=0;col<8;col++){
+          let before=0,covered=0,meanDelta=0;
+          const expected=[];
+          for(let y=row*tile;y<(row+1)*tile;y++) for(let x=col*tile;x<(col+1)*tile;x++){
+            const at=((y*2)*parent.width+x*2)*4+3;
+            const samples=[at,at+4,at+4*parent.width,at+4*parent.width+4].map(i=>parent.pixels[i]);
+            before+=samples.filter(a=>a>=128).length;
+            const offset=(y*master.width+x)*4+3;
+            const analytic=Math.round(255*(samples.reduce((sum,a)=>sum+a/255,0)/4));
+            covered+=Number(master.pixels[offset]>=128);
+            expected.push({offset,analytic});
+          }
+          if(Math.round(before/4)>=64&&covered>=64) continue;
+          for(const {offset,analytic} of expected){
+            const label=`${id} layer ${layer} mip ${mip} tile (${col},${row})`;
+            assert.equal(master.pixels[offset],analytic,label);
+            assert.equal(candidate.pixels[offset],analytic,label+' candidate');
+            meanDelta+=actual[offset]-analytic;
+          }
+          drift=Math.max(drift,Math.abs(meanDelta)/(255*tile*tile));
+          small++;
+          if(layer===1&&col===0&&row===4&&tile===12){
+            assert.equal(before,91);
+            assert.equal(covered,18);
+            assert.equal(expected.reduce((sum,value)=>sum+value.analytic,0),4907);
+            examples++;
+          }
+        }
+      }
+    }
+    assert.equal(examples,2);
+    assert.ok(small>3000);
+    console.log('Analytic crown alpha cells and worst decoded mean drift',small,drift);
   });
 });
 

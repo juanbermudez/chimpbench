@@ -197,10 +197,14 @@ function filteredNormals(ac: Image, nd: Image, eye: Vec3, block = 4): Image {
   return output;
 }
 
-function alphaForEncoding(source: Image, reference: number): Image {
+function coveredSamples(source: Image) {
+  return source.pixels.reduce((sum,value,i)=>sum+Number((i&3)===3&&value>=128),0);
+}
+
+function alphaForEncoding(source: Image, eligible: boolean): Image {
   const output = image(source.width, source.height);
   output.pixels.set(source.pixels);
-  if (reference < 64) return output;
+  if (!eligible) return output;
   for (let i = 3; i < output.pixels.length; i += 4) {
     const alpha = output.pixels[i];
     // Two separated alpha palettes keep the same cutoff classification after ETC1S.
@@ -210,11 +214,8 @@ function alphaForEncoding(source: Image, reference: number): Image {
   return output;
 }
 
-function matchCaptureCoverage(output: Image, high: Image) {
-  const covered = high.pixels.reduce((sum, value, i) => sum + Number((i & 3) === 3 && value >= 128),0);
-  const target = Math.round(covered/4);
-  if (target < 64) return;
-  coverageAtCutoff(output,high,1,1,256);
+function matchCaptureCoverage(output: Image, high: Image, target: number) {
+  coverageAtCutoff(output,high,1,1,64,true);
   // Multiple texels can land at the same quantized alpha. Resolve ties at the
   // cutoff in raster order so the coarse capture matches the fine footprint.
   const offsets = Array.from({length:output.width*output.height},(_,i)=>4*i+3);
@@ -243,21 +244,22 @@ export function impostorJobs(input: SurfaceInput) {
       for (let v = 0; v < 8; v++) for (let u = 0; u < 8; u++) {
         const eye = octDirection((u + 0.5) / 8, (v + 0.5) / 8);
         let [a,n] = rasterize(source,eye,48,4);
+        let target = coveredSamples(a);
         if (tile === 24) {
           const high = a;
           [a,n] = reduce(a,n);
-          matchCaptureCoverage(a,high);
+          target = Math.round(target/4);
+          if (target >= 64) matchCaptureCoverage(a,high,target);
         }
         for (let level = 0; level < 4; level++) {
           if (level > 0) {
             const previous = a;
+            target = Math.round(coveredSamples(previous)/4);
             [a, n] = reduce(a, n);
-            coverageAtCutoff(a, previous, 1, 1, 64);
+            coverageAtCutoff(a, previous, 1, 1, 64, true);
           }
           dilate(a, n);
-          let coverage = 0;
-          for (let i = 3; i < a.pixels.length; i += 4) coverage += Number(a.pixels[i] >= 128);
-          const encodedColor = alphaForEncoding(a, coverage);
+          const encodedColor = alphaForEncoding(a, target >= 64 && coveredSamples(a) >= 64);
           copyTile(a, color[level], u, v);
           copyTile(encodedColor, coverageCorrected[level], u, v);
           copyTile(filteredNormals(encodedColor, n, eye), data[level], u, v);
