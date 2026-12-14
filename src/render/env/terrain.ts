@@ -1,8 +1,9 @@
+import type { ContactSurface, GroundQueries, SurfaceKind } from './env-contract';
 import * as THREE from 'three';
 import { simplex2d } from 'math/noise';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Tree, World } from '../../types';
-import { BIPLANAR_GLSL, RAIN_GLSL, GROUND_HALF, HEIGHT_HALF, TERRITORY_GLSL, WATER_LEVEL, Owner, patchMaterial, rng, type SharedUniforms } from './shared';
+import { LITTER_TILE, BIPLANAR_GLSL, RAIN_GLSL, GROUND_HALF, HEIGHT_HALF, TERRITORY_GLSL, WATER_LEVEL, Owner, patchMaterial, rng, type SharedUniforms } from './shared';
 import { createWaterSlopes, createRainAtlas, createBarkTextures, createLitterTextures } from './textures';
 import { OBJ_LOG, OBJ_ROCK, addObject, type OccluderTable } from './occluders';
 import type { Culler } from './cells';
@@ -35,7 +36,7 @@ export const POOL_BANK_M = 3;
 /** A worn trail between two points (field view: precomputed for the whole map, stamped into each window). */
 export interface TrailSegment { ax: number; az: number; bx: number; bz: number; width: number; seed: number }
 
-export interface Terrain {
+export interface Terrain extends GroundQueries {
   rainAtlas?: THREE.DataTexture;
   waterSlopes?: THREE.DataTexture;
   surfaceAt?(x: number, z: number, out: THREE.Vector3): boolean;
@@ -120,12 +121,13 @@ export const FIELD_RING_INNER = 124, FIELD_RING_OUTER = 1300;
 /** Field view: half-extent of a window's ground mesh (m); the ring hides everything beyond ~150 m. */
 export const FIELD_GROUND_HALF = 168;
 /** The field ground grid's triangles (wound to face up), built once per kit and shared by every window. */
-function fieldGroundIndex(kit: TerrainKit): THREE.BufferAttribute {
+function* fieldGroundIndex(kit: TerrainKit): Generator<void,THREE.BufferAttribute,void> {
   if (kit.groundIndex) return kit.groundIndex;
   const n = FIELD_GROUND_HALF * 2, row = n + 1, idx = new Uint32Array(n * n * 6);
   let k = 0;
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
     const a = j * row + i, b = a + 1, c = a + row, d = c + 1;
+    if (i === 0 && j % 16 === 0) yield;
     idx[k++] = a; idx[k++] = c; idx[k++] = b; idx[k++] = b; idx[k++] = c; idx[k++] = d;
   }
   return kit.groundIndex = new THREE.BufferAttribute(idx, 1);
@@ -134,7 +136,7 @@ function fieldGroundIndex(kit: TerrainKit): THREE.BufferAttribute {
 export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
   litter: { albedo: THREE.Texture; normal: THREE.Texture; mean: THREE.Vector4 }, rainAtlas: THREE.Texture) {
   const groundMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.92, metalness: 0 }));
-  patchMaterial(groundMaterial, uniforms, { ground: true, cloud: true, wet: 1, forestAO: true });
+  patchMaterial(groundMaterial, uniforms, { ground: true, litter: { ...litter, rainAtlas }, cloud: true, wet: 1, forestAO: true });
   const basePatch = groundMaterial.onBeforeCompile;
   groundMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(groundMaterial, shader, renderer);
@@ -192,7 +194,7 @@ export function createGroundMaterial(uniforms: SharedUniforms, owner: Owner,
         float gTerrainY = texture2D( uHeight, ( gQ + uHeightHalf + 0.5 ) / ( uHeightHalf * 2.0 + 1.0 ) ).r;
         // Only discard the tile detail once BOTH footprint axes have
         // grown coarse. Preserve the macro layer and the bank projection.
-        vec2 tileUv = vEnvWorld.xz / 2.4, tileDx = gDx.xz / 2.4, tileDy = gDy.xz / 2.4;
+        vec2 tileUv = vEnvWorld.xz / ${LITTER_TILE}, tileDx = gDx.xz / ${LITTER_TILE}, tileDy = gDy.xz / ${LITTER_TILE};
         float area = abs(tileDx.x * tileDy.y - tileDx.y * tileDy.x);
         float major = sqrt(max(dot(tileDx,tileDx), dot(tileDy,tileDy)));
         float footprint = float(textureSize(uLitter,0).x) * area / max(major, 1e-8);
@@ -396,19 +398,11 @@ export function brokenLogGeometry(seed: number) {
   return g;
 }
 
-/** Ground, far-canopy, rock and log materials (and the rock and log geometries). */
-export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: Owner, field = false): TerrainKit {
-  const litter = createLitterTextures(seed + 5, uniforms.uBiome.effects.specularAA);
-  owner.own(litter.albedo); owner.own(litter.normal);
-  const rainAtlas = owner.own(createRainAtlas(seed + 47));
-  const waterSlopes = owner.own(createWaterSlopes(seed + 49));
-  const groundMaterial = createGroundMaterial(uniforms, owner, litter, rainAtlas);
-  const farMaterial = createCanopyMaterial(uniforms, owner, field);
-
+export function createRockGeometry(seed: number) {
   // Icosahedra are non-indexed; weld vertices so displaced boulders shade smoothly instead of faceted.
   const rockBase = new THREE.IcosahedronGeometry(1, 3);
   rockBase.deleteAttribute('normal'); rockBase.deleteAttribute('uv');
-  const rockGeometry = owner.own(mergeVertices(rockBase));
+  const rockGeometry = mergeVertices(rockBase);
   rockBase.dispose();
   const rp = rockGeometry.getAttribute('position');
   const rockNoise = simplex2d.create(seed + 77);
@@ -427,6 +421,19 @@ export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: 
     rp.setXYZ(i, v.x, v.y, v.z);
   }
   rockGeometry.computeVertexNormals();
+  return rockGeometry;
+}
+
+/** Ground, far-canopy, rock and log materials (and the rock and log geometries). */
+export function createTerrainKit(seed: number, uniforms: SharedUniforms, owner: Owner, field = false): TerrainKit {
+  const litter = createLitterTextures(seed + 5, uniforms.uBiome.effects.specularAA);
+  owner.own(litter.albedo); owner.own(litter.normal);
+  const rainAtlas = owner.own(createRainAtlas(seed + 47));
+  const waterSlopes = owner.own(createWaterSlopes(seed + 49));
+  const groundMaterial = createGroundMaterial(uniforms, owner, litter, rainAtlas);
+  const farMaterial = createCanopyMaterial(uniforms, owner, field);
+
+  const rockGeometry = owner.own(createRockGeometry(seed));
   const rockMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#6c7072', roughness: 0.82, flatShading: false }));
   // Rocks and logs are keep-clear objects (occluders.ts): they dissolve when they hide a protected animal.
   rockMaterial.alphaToCoverage = true;
@@ -508,7 +515,7 @@ export const CANOPY_HASH = /* glsl */`
 /** The far canopy's crown surface (Voronoi crowns, domed and tinted per species); `broad` adds the field map's mosaic. */
 export function createCanopyMaterial(uniforms: SharedUniforms, owner: Owner, broad = false): THREE.MeshStandardMaterial {
   const farMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9 }));
-  patchMaterial(farMaterial, uniforms, { cloud: true, wet: 0.6 });
+  patchMaterial(farMaterial, uniforms, { ring: broad, cloud: true, wet: 0.6 });
   const farPatch = farMaterial.onBeforeCompile;
   farMaterial.onBeforeCompile = (shader, renderer) => {
     farPatch.call(farMaterial, shader, renderer);
@@ -656,18 +663,21 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   yield;
 
   // --- Distance to the stream centreline (1 m grid), stamped from samples; beyond 18 m nothing depends on it.
+  let stamped = 0;
   const riverGrid = new Float32Array(GRID * GRID).fill(18);
   for (let s = 0; s < river.points.length; s++) {
     const p = river.points[s];
     const cx = Math.round(p.x - ox + HEIGHT_HALF), cz = Math.round(p.z - oz + HEIGHT_HALF);
+    if (field && (s & 511) === 511) yield;
     if (cx < -18 || cz < -18 || cx > GRID + 18 || cz > GRID + 18) continue;
     for (let z = Math.max(0, cz - 18); z <= Math.min(GRID - 1, cz + 18); z++) for (let x = Math.max(0, cx - 18); x <= Math.min(GRID - 1, cx + 18); x++) {
       const d = Math.hypot(x - HEIGHT_HALF + ox - p.x, z - HEIGHT_HALF + oz - p.z);
       const i = z * GRID + x;
       if (d < riverGrid[i]) riverGrid[i] = d;
     }
-    if (field && s % 200 === 199) yield;
+    if (field && ++stamped % 4 === 0) yield;
   }
+  if (field) yield;
   const sampleGrid = (grid: Float32Array, x: number, z: number, fallback: number) => {
     const gx = x - ox + HEIGHT_HALF, gz = z - oz + HEIGHT_HALF;
     if (gx < 0 || gz < 0 || gx >= GRID - 1 || gz >= GRID - 1) return fallback;
@@ -696,6 +706,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     return THREE.MathUtils.lerp(WATER_LEVEL + 0.34, base, THREE.MathUtils.smoothstep(d, hw + 1.4, hw + 11));
   };
   const heightGrid = new Float32Array(GRID * GRID);
+  if (field) yield;
   for (let z = 0; z < GRID; z++) {
     for (let x = 0; x < GRID; x++) {
       const wx = x - HEIGHT_HALF + ox, wz = z - HEIGHT_HALF + oz;
@@ -707,7 +718,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       }
       heightGrid[z * GRID + x] = h;
     }
-    if (field && z % 16 === 15) yield;
+    if (field) yield;
   }
   // --- Stage W14: pools. On the field map the simulation places most of its water sites in the forest, off the stream
   // ("pools and tree holes", sim/generation.ts), and about seven drinks in ten of a first day were drunk there; nothing was drawn,
@@ -797,12 +808,18 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   };
   if (field) {
     const reach = GROUND_HALF + 92;
+    let segments = 0, trees = 0;
     for (const s of field.trails) {
       if (Math.max(Math.abs(s.ax - ox), Math.abs(s.az - oz)) > reach || Math.max(Math.abs(s.bx - ox), Math.abs(s.bz - oz)) > reach) continue;
       trailLine(s.ax, s.az, s.bx, s.bz, s.width, s.seed);
+      if (++segments % 4 === 0) yield;
     }
     yield;
-    for (const t of field.trees) { stamp(cover, t.position[0], t.position[2], Math.max(3, t.canopy) * 1.25, 0.55, true); stampTree(t); }
+    for (const t of field.trees) {
+      stamp(cover, t.position[0], t.position[2], Math.max(3, t.canopy) * 1.25, 0.55, true);
+      stampTree(t);
+      if (++trees % 4 === 0) yield;
+    }
     yield;
   } else {
     const bigTrees = world.trees.filter(t => /ficus|pterygota|mimusops|chrysophyllum/i.test(t.species));
@@ -840,7 +857,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       // A: broad river valley (banks up to ~14 m out) — vegetated and never bare rock.
       groundData[k * 4 + 3] = (1 - THREE.MathUtils.smoothstep(riverDistance(x, z), halfWidthM + 6, halfWidthM + 15)) * 255;
     }
-    if (field && j % 32 === 31) yield;
+    if (field) yield;
   }
   const groundTexture = owner.own(new THREE.DataTexture(groundData, DETAIL, DETAIL, THREE.RGBAFormat));
   groundTexture.magFilter = THREE.LinearFilter;
@@ -850,7 +867,10 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
 
   // --- GPU height texture for particles that must sit on the ground (rain splashes, fireflies).
   const halfData = new Uint16Array(GRID * GRID);
-  for (let i = 0; i < halfData.length; i++) halfData[i] = THREE.DataUtils.toHalfFloat(heightGrid[i]);
+  for (let i = 0; i < halfData.length; i++) {
+    halfData[i] = THREE.DataUtils.toHalfFloat(heightGrid[i]);
+    if (field && (i & 8191) === 8191) yield;
+  }
   const heightTexture = owner.own(new THREE.DataTexture(halfData, GRID, GRID, THREE.RedFormat, THREE.HalfFloatType));
   heightTexture.magFilter = heightTexture.minFilter = THREE.LinearFilter;
   heightTexture.needsUpdate = true;
@@ -879,7 +899,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
         const x = ox - FIELD_GROUND_HALF + c, z = oz - FIELD_GROUND_HALF + j;
         pos[i * 3] = x; pos[i * 3 + 1] = height(x, z) - detailAt(trail, x, z) * 0.08; pos[i * 3 + 2] = z;
       }
-      if (j % 48 === 47) yield;
+      if (j % 8 === 7) yield;
     }
     // Central differences on the 1 m grid, in slices (computeVertexNormals is one ~20 ms call).
     const nrm = new Float32Array(count * 3);
@@ -889,12 +909,12 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       const u = pos[(Math.max(0, r - 1) * row + c) * 3 + 1], d = pos[(Math.min(row - 1, r + 1) * row + c) * 3 + 1];
       const nx = l - rr, nz = u - d, ny = 2, len = Math.hypot(nx, ny, nz);
       nrm[i * 3] = nx / len; nrm[i * 3 + 1] = ny / len; nrm[i * 3 + 2] = nz / len;
-      if (i % 32000 === 31999) yield;
+      if ((i & 2047) === 2047) yield;
     }
     groundGeometry = owner.own(new THREE.BufferGeometry());
     groundGeometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     groundGeometry.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-    groundGeometry.setIndex(fieldGroundIndex(kit));
+    groundGeometry.setIndex(yield* fieldGroundIndex(kit));
     groundGeometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(ox, 5, oz), FIELD_GROUND_HALF * 1.5);
   }
   const groundMaterial = kit.groundMaterial;
@@ -902,22 +922,24 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     // Far floor under the canopy ring (16 m grid out to the ring's edge, the window's ground cut out): a focus that runs
     // ahead of the rebuild (fast playback) walks on forest floor under the canopy instead of over nothing.
     const S = 16, R = Math.ceil(FIELD_RING_OUTER / S) * S, n = R * 2 / S, row = n + 1;
-    const fp = new Float32Array(row * row * 3), fi: number[] = [];
+    const fp = new Float32Array(row * row * 3), fi = new Uint16Array(n*n*6);
+    let cursor = 0;
     for (let j = 0; j < row; j++) for (let i = 0; i < row; i++) {
+      if (!i && j%6 === 0) yield;
       const x = ox - R + i * S, z = oz - R + j * S, k = (j * row + i) * 3;
       fp[k] = x; fp[k + 1] = Math.max(1.0, baseHeight(x, z)) - 0.06; fp[k + 2] = z;
       if (i < n && j < n) {
         const cx = -R + (i + 0.5) * S, cz = -R + (j + 0.5) * S;
         if (Math.abs(cx) < FIELD_GROUND_HALF - S / 2 && Math.abs(cz) < FIELD_GROUND_HALF - S / 2) continue;
         const a = j * row + i, b = a + 1, c = a + row, d = c + 1;
-        fi.push(a, c, b, b, c, d);
+        fi[cursor++]=a; fi[cursor++]=c; fi[cursor++]=b; fi[cursor++]=b; fi[cursor++]=c; fi[cursor++]=d;
       }
     }
     yield;
     const farGround = owner.own(new THREE.BufferGeometry());
     farGround.setAttribute('position', new THREE.BufferAttribute(fp, 3));
-    farGround.setIndex(fi);
-    farGround.computeVertexNormals();
+    farGround.setIndex(new THREE.BufferAttribute(fi.subarray(0,cursor),1));
+    yield* fieldNormals(farGround);
     // Explicit zeros: a missing attribute would read whatever generic value another program left at its location.
     farGround.setAttribute('aGroundAO', new THREE.BufferAttribute(new Float32Array(row * row), 1));
     const floor = new THREE.Mesh(farGround, groundMaterial);
@@ -938,26 +960,32 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   if (field) {
     const radial = 44, around = 200, inner = FIELD_RING_INNER, outer = FIELD_RING_OUTER + 2;
     const canopyHeight = createCanopyHeight(world.seed);
-    const farPositions: number[] = []; const farIndex: number[] = [];
+    const farPositions = new Float32Array((radial+1)*(around+1)*3);
+    const farIndex = new Uint16Array(radial*around*6);
+    let vi = 0, fi = 0;
     for (let i = 0; i <= radial; i++) {
       const r = inner * Math.pow(outer / inner, i / radial);
       for (let j = 0; j <= around; j++) {
         const a = j / around * Math.PI * 2;
         const x = ox + Math.cos(a) * r, z = oz + Math.sin(a) * r;
         const rise = rimRise(noise, x, z, r, inner);
-        farPositions.push(x, baseHeight(x, z) - 1.5 + rise * canopyHeight(x, z) + rimCrowns(noise, x, z, r, inner), z);
+        farPositions[vi++] = x;
+        farPositions[vi++] = baseHeight(x, z) - 1.5 + rise * canopyHeight(x, z) + rimCrowns(noise, x, z, r, inner);
+        farPositions[vi++] = z;
+        if (j === around / 2) yield;
         // Wound to face up (the strategy view sees it from above; the material is double-sided for views inside).
         if (i > 0 && j > 0) {
           const a0 = (i - 1) * (around + 1) + j - 1, a1 = a0 + 1, b0 = i * (around + 1) + j - 1, b1 = b0 + 1;
-          farIndex.push(a0, a1, b0, a1, b1, b0);
+          farIndex[fi++] = a0; farIndex[fi++] = a1; farIndex[fi++] = b0;
+          farIndex[fi++] = a1; farIndex[fi++] = b1; farIndex[fi++] = b0;
         }
       }
-      if (i % 11 === 10) yield;
+      yield;
     }
     const farGeometry = owner.own(new THREE.BufferGeometry());
-    farGeometry.setAttribute('position', new THREE.Float32BufferAttribute(farPositions, 3));
-    farGeometry.setIndex(farIndex);
-    farGeometry.computeVertexNormals();
+    farGeometry.setAttribute('position', new THREE.BufferAttribute(farPositions, 3));
+    farGeometry.setIndex(new THREE.BufferAttribute(farIndex, 1));
+    yield* fieldNormals(farGeometry);
     const far = new THREE.Mesh(farGeometry, kit.farMaterial);
     far.name = 'far-canopy';
     far.receiveShadow = true;
@@ -1044,6 +1072,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
     }
   }
   // Fords: a line of flat-topped stepping stones across the riffle.
+  const firstFord = placed;
   const fordStones: number[] = [];
   for (const c of crossings) if (c.kind === 'ford') {
     const r01 = field ? rng(tileSeed(field.seed, c.id, 0, 13)) : random;
@@ -1075,7 +1104,9 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   rocks.computeBoundingSphere();
   rocks.name = 'rocks';
   group.add(rocks);
-  culler.add(rocks);
+  const supports = new SupportGrid(field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz);
+  yield* supports.add(rocks, 2, firstFord);
+  yield* culler.addSteps(rocks);
   if (field) yield;
 
   // --- Fallen logs with moss cushions; they give the close camera scale cues.
@@ -1146,12 +1177,63 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   logs.computeBoundingSphere();
   logs.name = 'logs';
   group.add(logs);
-  culler.add(logs);
-  bakeGroundContact(groundGeometry, contactAt, field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz, !!field);
+  yield* supports.add(logs, 3);
+  yield* culler.addSteps(logs);
+  yield* bakeGroundContact(groundGeometry, contactAt, field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz, !!field);
 
   const surfaceAt = groundSurface(groundGeometry.getAttribute('position'), field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz);
+  const sample = new THREE.Vector3();
+  function contactSurface(x: number, z: number, out: ContactSurface): boolean {
+    if (!surfaceAt(x, z, sample)) {
+      out.y = out.solidY = out.nx = out.nz = out.kind = 0;
+      out.ny = 1; out.objectId = -1; out.waterY = -Infinity;
+      return false;
+    }
+    out.kind = 0; out.objectId = -1; out.waterY = -Infinity;
+    const len = 1 / Math.sqrt(1 + sample.y * sample.y + sample.z * sample.z);
+    out.solidY = sample.x;
+    out.nx = -sample.y * len; out.ny = len; out.nz = -sample.z * len;
+    supports.highest(x, z, out);
+    out.y = out.solidY;
+    if (sample.x < WATER_LEVEL || pools.length) waterContact(x, z, out);
+    return true;
+  }
+  function waterContact(x: number, z: number, out: ContactSurface) {
+    // Same wading floor as walkable. Accumulate it while testing the pool
+    // footprint so a swimmer doesn't pay for a second pass over the pools.
+    let cap = WATER_LEVEL - 0.2;
+    // Both scalar grids have the same origin and pitch. Resolve the cell
+    // once and keep both interpolated values local (no boxed grid returns).
+    const gx = x - ox + HEIGHT_HALF, gz = z - oz + HEIGHT_HALF;
+    if (gx >= GRID-1 || gz >= GRID-1) return;
+    const ix = Math.floor(gx), iz = Math.floor(gz), k = ix + iz*GRID;
+    const fx = gx - ix, fz = gz - iz, sx = 1 - fx, sz = 1 - fz;
+    const river = (riverGrid[k]*sx + riverGrid[k+1]*fx)*sz + (riverGrid[k+GRID]*sx + riverGrid[k+GRID+1]*fx)*fz;
+    if (sample.x < WATER_LEVEL && river <= halfWidthM + 1.4) out.waterY = WATER_LEVEL;
+    for (let i = 0; i < pools.length; i++) {
+      const p = pools[i], dx = x - p.x, dz = z - p.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < (p.r + POOL_HOLLOW_M) ** 2) cap = Math.max(cap, p.level - 0.2);
+      if (d2 <= p.r * p.r && sample.x < p.level) out.waterY = p.level;
+    }
+    if (out.kind === 0 && out.y < out.waterY) {
+      const bed = (heightGrid[k]*sx + heightGrid[k+1]*fx)*sz + (heightGrid[k+GRID]*sx + heightGrid[k+GRID+1]*fx)*fz;
+      const floor = Math.max(cap, bed);
+      if (floor > out.y) {
+        out.y = floor; out.kind = 4;
+        out.nx = out.nz = 0; out.ny = 1;
+      }
+    }
+  }
+  const puddle: ContactSurface = { y: 0, solidY: 0, waterY: -Infinity, nx: 0, ny: 1, nz: 0, kind: 0, objectId: -1 };
   return {
-    rainAtlas: kit.rainAtlas, waterSlopes: kit.waterSlopes, surfaceAt,
+    rainAtlas: kit.rainAtlas, waterSlopes: kit.waterSlopes, surfaceAt, contactSurface,
+    puddleDepth(x, z) {
+      if (!uniforms.uWet.value || !contactSurface(x, z, puddle) || puddle.kind || puddle.waterY > -Infinity) return 0;
+      const dip = (height(x-1,z) + height(x+1,z) + height(x,z-1) + height(x,z+1)) * 0.25 - puddle.y;
+      return 0.025 * uniforms.uWet.value * THREE.MathUtils.smoothstep(dip, 0.02, 0.1) *
+        (1 - THREE.MathUtils.smoothstep(1 - puddle.ny, 0.05, 0.15));
+    },
     height, walkable, riverDistance, fordStones, fordArc: crossings.filter(c => c.kind === 'ford').map(c => c.arc),
     pools, poolDistance,
     waterEdge(x, z, out, into) {
@@ -1203,33 +1285,131 @@ function rimCrowns(noise: ReturnType<typeof simplex2d.create>, x: number, z: num
   return fade * cluster * lobe * lobe * 5;
 }
 
+// Same indexed area-weighted accumulation, float32 rounding and final
+// normalization as BufferGeometry.computeVertexNormals. Stop between faces
+// rather than rebuilding normals independently on either side of a seam.
+function* fieldNormals(g: THREE.BufferGeometry) {
+  const p = g.getAttribute('position'), index = g.index!.array;
+  const normal = new THREE.BufferAttribute(new Float32Array(p.count*3),3);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const add = (i: number) => {
+    const data = normal.array;
+    data[3*i] += c.x; data[3*i+1] += c.y; data[3*i+2] += c.z;
+  };
+  for (let i = 0; i < index.length; i += 3) {
+    const ia = index[i], ib = index[i+1], ic = index[i+2];
+    a.fromBufferAttribute(p,ia); b.fromBufferAttribute(p,ib); c.fromBufferAttribute(p,ic);
+    c.sub(b).cross(a.sub(b));
+    add(ia); add(ib); add(ic);
+    if (i % 3072 === 3069) yield;
+  }
+  for (let i = 0; i < p.count; i++) {
+    a.fromBufferAttribute(normal,i).normalize();
+    normal.setXYZ(i,a.x,a.y,a.z);
+    if ((i & 2047) === 2047) yield;
+  }
+  g.setAttribute('normal',normal);
+}
+
 /** Writes the baked contact occlusion into the ground mesh (aGroundAO). A field window tapers it over its last 8 m,
  * where the far floor (no contact) takes over, so window edges never show a seam. */
-function bakeGroundContact(geometry: THREE.BufferGeometry, contactAt: (x: number, z: number) => number, half: number, ox: number, oz: number, field: boolean) {
+function* bakeGroundContact(geometry: THREE.BufferGeometry, contactAt: (x: number, z: number) => number, half: number, ox: number, oz: number, field: boolean) {
   const pos = geometry.getAttribute('position'), ao = new Float32Array(pos.count);
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i);
     const edge = field ? THREE.MathUtils.smoothstep(half - Math.max(Math.abs(x - ox), Math.abs(z - oz)), 0, 8) : 1;
     ao[i] = contactAt(x, z) * edge;
+    if (field && (i & 1023) === 1023) yield;
   }
   geometry.setAttribute('aGroundAO', new THREE.BufferAttribute(ao, 1));
 }
 
 export function groundSurface(pos: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, half: number, ox: number, oz: number) {
   const n = 2 * half, row = n + 1;
+  const interleaved = pos instanceof THREE.InterleavedBufferAttribute;
+  const stride = interleaved ? pos.data.stride : pos.itemSize;
+  const offset = interleaved ? pos.offset + 1 : 1;
+  const data = pos.array;
+
   return (x: number, z: number, out: THREE.Vector3) => {
     const u = x - ox + half, v = z - oz + half;
     if (!(u >= 0 && v >= 0 && u <= n && v <= n)) return false;
     const i = Math.min(n - 1, Math.floor(u)), j = Math.min(n - 1, Math.floor(v));
     const k = i + j * row, fx = u - i, fz = v - j;
-    const b = pos.getY(k + 1), c = pos.getY(k + row);
+    const start = k*stride+offset;
+    const b = pos.normalized ? pos.getY(k+1) : data[start+stride];
+    const c = pos.normalized ? pos.getY(k+row) : data[start+row*stride];
     if (fx + fz <= 1) {
-      const a = pos.getY(k);
+      const a = pos.normalized ? pos.getY(k) : data[start];
       out.set(a + fx * (b - a) + fz * (c - a), b - a, c - a);
     } else {
-      const d = pos.getY(k + row + 1);
+      const d = pos.normalized ? pos.getY(k+row+1) : data[start+(row+1)*stride];
       out.set(d + (1 - fx) * (c - d) + (1 - fz) * (b - d), d - c, d - b);
     }
     return true;
   };
+}
+
+// Two-metre cells with sparse 25 cm bins. Invert the projected triangles once,
+// before the first cull compacts the instance matrices and object slots.
+interface SupportFace {
+  x: number; y: number; z: number;
+  ux: number; uz: number; vx: number; vz: number; uy: number; vy: number;
+  nx: number; ny: number; nz: number; kind: SurfaceKind; id: number;
+}
+
+class SupportGrid {
+  private readonly cells: (SupportFace[][] | undefined)[];
+  constructor(private half: number, private ox: number, private oz: number) {
+    this.cells = new Array(half * half);
+  }
+
+  *add(mesh: THREE.InstancedMesh, kind: 2 | 3, firstFord = Infinity): Generator<void> {
+    const g = mesh.geometry, position = g.getAttribute('position'), objects = g.getAttribute('aObj');
+    const m = new THREE.Matrix4(), vertices = Array.from({ length: position.count }, () => new THREE.Vector3());
+    const indices = g.index?.array, n = indices?.length ?? position.count;
+    const ab = new THREE.Vector3(), ac = new THREE.Vector3(), normal = new THREE.Vector3();
+    const binX = (x: number) => Math.floor((x - this.ox + this.half) * 4);
+    const binZ = (z: number) => Math.floor((z - this.oz + this.half) * 4);
+    for (let i = 0; i < mesh.count; i++) {
+      mesh.getMatrixAt(i, m);
+      for (let j = 0; j < position.count; j++) vertices[j].fromBufferAttribute(position, j).applyMatrix4(m);
+      for (let j = 0; j < n; j += 3) {
+        if (j && j % 192 === 0) yield;
+        const a = vertices[indices?.[j] ?? j], b = vertices[indices?.[j+1] ?? j+1], c = vertices[indices?.[j+2] ?? j+2];
+        normal.crossVectors(ab.subVectors(b, a), ac.subVectors(c, a));
+        if (normal.y <= 0) continue;
+        const det = -normal.y;
+        normal.normalize();
+        if (normal.y < 0.55) continue;
+        const face: SupportFace = {
+          x: a.x, y: a.y, z: a.z, ux: ac.z/det, uz: -ac.x/det, vx: -ab.z/det, vz: ab.x/det, uy: ab.y, vy: ac.y,
+          nx: normal.x, ny: normal.y, nz: normal.z, kind: i >= firstFord ? 1 : kind, id: objects.getX(i),
+        };
+        const x0 = Math.max(0, binX(Math.min(a.x,b.x,c.x))), x1 = Math.min(8*this.half-1, binX(Math.max(a.x,b.x,c.x)));
+        const z0 = Math.max(0, binZ(Math.min(a.z,b.z,c.z))), z1 = Math.min(8*this.half-1, binZ(Math.max(a.z,b.z,c.z)));
+        for (let z = z0; z <= z1; z++) for (let x = x0; x <= x1; x++) {
+          const cell = this.cells[(z >> 3)*this.half + (x >> 3)] ??= new Array(64);
+          (cell[(z & 7)*8 + (x & 7)] ??= []).push(face);
+        }
+      }
+      yield;
+    }
+  }
+
+  highest(x: number, z: number, out: ContactSurface) {
+    const ix = Math.min(8*this.half-1, Math.floor((x - this.ox + this.half)*4));
+    const iz = Math.min(8*this.half-1, Math.floor((z - this.oz + this.half)*4));
+    const faces = this.cells[(iz >> 3)*this.half + (ix >> 3)]?.[(iz & 7)*8 + (ix & 7)];
+    if (!faces) return;
+    for (let i = 0; i < faces.length; i++) {
+      const f = faces[i], dx = x - f.x, dz = z - f.z;
+      const u = f.ux*dx + f.uz*dz, v = f.vx*dx + f.vz*dz;
+      if (u < -1e-9 || v < -1e-9 || u+v > 1+1e-9) continue;
+      const y = f.y + u*f.uy + v*f.vy;
+      if (y <= out.solidY + 0.0005) continue; // Earlier source wins submillimetre ties.
+      out.solidY = y; out.kind = f.kind; out.objectId = f.id;
+      out.nx = f.nx; out.ny = f.ny; out.nz = f.nz;
+    }
+  }
 }

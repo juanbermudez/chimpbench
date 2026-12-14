@@ -14,6 +14,8 @@ export async function createWebGPUSceneAdapter(search: string, fallback: Factory
     const support = await probeWebGPUSupport();
     if (!support.supported) { warn(support.reason); return fallback; }
     const { createSceneWebGPU } = await import('./scene-webgpu');
+    // The real environment passes draw the frame. ?env=stub keeps the stand-in, to tell the two apart.
+    const envKind = new URLSearchParams(search).get('env') === 'stub' ? 'stub' : 'real';
     let first: GPUAdapter | undefined = support.adapter;
     return (...args) => {
       const adapter = first;
@@ -33,7 +35,7 @@ export async function createWebGPUSceneAdapter(search: string, fallback: Factory
         }>('canvas')!;
         restoreControls(active, canvas.__env.debug, state, canvas.__env.rig);
       }
-      try { active = createSceneWebGPU(args, adapter, recover); }
+      try { active = createSceneWebGPU(args, adapter, recover, envKind); }
       catch (error) { warn(error); return fallback(...args); }
       // Late device loss must also redirect previously captured method references.
       return new Proxy(active, {

@@ -17,8 +17,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as THREE from 'three';
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js';
 import { EAR, EYE, HERO_SPACING, chimpField, polygonize, projectVertex, shadeChimpMesh, type ChimpField } from '../src/render/creatures/body.ts';
-import { B, BONE_COUNT, abductArm } from '../src/render/creatures/rig.ts';
-import { HERO_FORMAT, HERO_LIMITS, HERO_VERSION, heroMeshReport, parseHeroChimpGlb } from '../src/render/creatures/hero-gltf.ts';
+import { B, abductArm } from '../src/render/creatures/rig.ts';
+import { HERO_ABI, HERO_FORMAT, HERO_LIMITS, HERO_VERSION, heroMeshReport, parseHeroChimpGlb } from '../src/render/creatures/hero-gltf.ts';
 
 type V3 = [number, number, number];
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -224,7 +224,7 @@ export function buildHeroGeometry(): { geometry: THREE.BufferGeometry; stats: { 
     let total = 0, top = 0;
     for (let s = 0; s < 4; s++) {
       const w = sw[v * 4 + s], q = unorm8(w), b = si[v * 4 + s];
-      if (!Number.isInteger(b) || b < 0 || b >= BONE_COUNT) throw new Error(`vertex ${v}: bone ${b} outside the skeleton`);
+      if (!Number.isInteger(b) || b < 0 || b >= HERO_ABI[HERO_VERSION].boneCount) throw new Error(`vertex ${v}: bone ${b} outside the skeleton`);
       joints[v * 4 + s] = q > 0 ? b : 0; weights[v * 4 + s] = q; total += q;
       if (q > weights[v * 4 + top]) top = s;
     }
@@ -265,7 +265,7 @@ export async function buildHeroChimpGlb(): Promise<{ glb: Uint8Array; stats: Ret
     const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ name: 'chimp-hero', color: 0x2a2018, roughness: 0.8, metalness: 0 }));
     mesh.name = 'chimp-hero-adult';
     mesh.userData = { chimpbench: {
-      format: HERO_FORMAT, version: HERO_VERSION, boneCount: BONE_COUNT,
+      format: HERO_FORMAT, version: HERO_VERSION, boneCount: HERO_ABI[HERO_VERSION].boneCount,
       bind: 'adult male A-pose, bind metres, +Z forward, +Y up, +X the animal\'s left (rig.ts)',
       eye: { c: [...EYE.c], r: EYE.r }, ear: { c: [...EAR.c], r: [...EAR.r], rotY: EAR.rotY },
       baseSpacing: BASE_H, refine: HERO_REFINE.map(g => ({ c: g.c.map(v => +v.toFixed(5)), r: g.r, edge: g.edge })),

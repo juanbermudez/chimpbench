@@ -1,3 +1,4 @@
+import { WATER_SIGMA, WATER_DEEP, WATER_TEA, WATER_RIFFLE, WATER_FOAM } from './look';
 import * as THREE from 'three';
 import { createNeutralRainAtlas, createWaterSlopes } from './textures';
 import { RAIN_GLSL, HEIGHT_HALF, WATER_LEVEL, Owner, patchMaterial, type SharedUniforms } from './shared';
@@ -12,6 +13,10 @@ import { riffles } from './flow';
 // and pools go dark; reflections are the sky IBL times sky visibility under the crowns (no per-view boost).
 // Rain rings and up to 16 interaction ripples (drinkers, waders) perturb the surface.
 
+export const waterInputs = new WeakMap<THREE.Mesh, {
+  stones: THREE.Vector3[]; stoneCount: number; ripples: THREE.Vector4[];
+  slopes: THREE.Texture; rainAtlas: THREE.Texture;
+}>();
 export interface WaterSurface {
   mesh: THREE.Mesh;
   /** Scale that turns the diffuse-tuned scene IBL into a physically bright sky for reflections (1/intensity). */
@@ -199,7 +204,7 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         float cutBank = ( 1.0 - uPersp ) * dayMix * step( 0.5, length( vFlow ) ) * smoothstep( 0.0, 0.5, across * shift * 2.5 );
         path *= 1.0 + 4.0 * cutBank;
         float Tr = exp( - 2.4 * path );
-        vec3 wCol = mix( mix( vec3( 0.075, 0.052, 0.022 ), vec3( 0.095, 0.07, 0.035 ), riffle ), vec3( 0.007, 0.009, 0.005 ), smoothstep( 0.2, 0.95, 1.0 - Tr ) );
+        vec3 wCol = mix( mix( vec3( ${WATER_TEA.join(', ')} ), vec3( ${WATER_RIFFLE.join(', ')} ), riffle ), vec3( ${WATER_DEEP.join(', ')} ), smoothstep( 0.2, 0.95, 1.0 - Tr ) );
         // Only a ford has stepping stones. Reuse its nearest stone from
         // the flow solve and intersect the refracted ray with the local bed.
         if (uBiome.z > 0.0 && sd < 1.45 && length(vFlow) > 0.5 && wDepth > 0.0) {
@@ -211,7 +216,7 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
           float rock = 1.0-smoothstep(-0.06,0.10,rockD);
           float depth = max(0.0,vLevel-floorY);
           depth = mix(depth,min(depth,max(0.0,0.07+rockD*0.6)),rock);
-          vec3 transmittance = exp(-vec3(2.25,2.75,4.1)*(depth/down));
+          vec3 transmittance = exp(-vec3(${WATER_SIGMA.join(',')})*(depth/down));
           float grain = textureLod(uNoise,hit*0.47,0.0).g;
           vec3 bottom = mix(vec3(0.13,0.105,0.069),vec3(0.23,0.22,0.17),rock)*(0.65+0.7*grain);
           vec3 refracted = mix(vec3(0.007,0.009,0.005),bottom,transmittance);
@@ -236,7 +241,7 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
         // perspective it stays whole so the shallow edge remains legible.
         float lapK = mix( mix( 1.0, 0.35 + 0.65 * wBreak, dayMix ), 1.0, uPersp );
         float foam = clamp( lap * ( 0.2 + 0.25 * uPersp ) * lapK + collar * 0.75 + streak * 0.4 * smoothstep( 0.1, 0.3, wDepth ), 0.0, 0.8 );
-        diffuseColor.rgb = mix( wCol, vec3( 0.52, 0.53, 0.48 ), foam );
+        diffuseColor.rgb = mix( wCol, vec3( ${WATER_FOAM.join(', ')} ), foam );
         diffuseColor.a = max( ( 1.0 - Tr ) * 0.94 + 0.05, foam * 0.9 ) * smoothstep( 0.0, 0.03, wDepth );
         // (Stage W14: a pool's round edge, soft over its last 35 cm; vRiver.y is its radius. The stream's flow is a unit
         // vector, a pool's almost nothing.)
@@ -303,6 +308,7 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
   mesh.name = 'river';
   mesh.receiveShadow = true;
   mesh.renderOrder = 2;
+  waterInputs.set(mesh, { stones, stoneCount, ripples, slopes, rainAtlas });
   return {
     mesh, envBoost, perspective,
     ripple(x, z, strength, time) {

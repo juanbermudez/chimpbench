@@ -1,5 +1,6 @@
-import * as T from 'three/webgpu';
-import { mrt, output, positionWorld, sampler, texture, uniform, uv, vec2, vec4, wgsl, wgslFn } from 'three/tsl';
+// Temporal resolve, the parts that need no GPU: the jitter sequence, the history reset rule, scalar references of
+// what the resolve shader computes (variance clip, RGB9E5 words, blend weights) and the byte counts of its targets.
+// The shader and everything that touches the device live in webgpu-post.ts and are checked against these.
 
 export function halton(index: number, base: number): number {
   if (!Number.isSafeInteger(index) || index < 0 || !Number.isSafeInteger(base) || base < 2) throw new RangeError('Invalid Halton arguments');
@@ -12,9 +13,29 @@ export function halton(index: number, base: number): number {
   return value;
 }
 
+/** Jitter phases before the sequence repeats. */
+export const JITTER_PHASES = 16;
+/** Sub-pixel offsets in internal pixels, x then y per phase, each inside (-0.5, 0.5): Halton(2, 3). */
+export const JITTER = (() => {
+  const t = new Float32Array(JITTER_PHASES * 2);
+  for (let i = 0; i < JITTER_PHASES; i++) { t[i * 2] = halton(i + 1, 2) - 0.5; t[i * 2 + 1] = halton(i + 1, 3) - 0.5; }
+  return t;
+})();
+
 export function jitter(frame: number): [number, number] {
-  const i = frame % 16 + 1;
+  const i = frame % JITTER_PHASES + 1;
   return [halton(i, 2) - 0.5, halton(i, 3) - 0.5];
+}
+
+/**
+ * Moves the image of a projection by one phase of the sequence: JITTER[phase] internal pixels, x to the right and y
+ * down the screen. `elements` is a column-major 4×4 projection (three's Matrix4.elements) for a target of
+ * `width` × `height` internal pixels.
+ */
+export function jitterProjection(elements: number[] | Float32Array, perspective: boolean, phase: number, width: number, height: number): void {
+  const x = 2 * JITTER[phase * 2] / width, y = 2 * JITTER[phase * 2 + 1] / height;
+  // A perspective projection divides by -z, so the offset rides on the z column; an orthographic one adds it.
+  if (perspective) { elements[8] -= x; elements[9] += y; } else { elements[12] += x; elements[13] -= y; }
 }
 
 export interface HistoryKey {
@@ -24,178 +45,125 @@ export interface HistoryKey {
   height: number;
   nativeWidth: number;
   nativeHeight: number;
+  /** Anything else whose change makes old pixels meaningless: the history format, an asset generation. */
+  generation?: number;
 }
 
 export function resetHistory(old: HistoryKey | undefined, next: HistoryKey, cut: boolean) {
   return cut || !old || old.mode !== next.mode || old.window !== next.window ||
     old.width !== next.width || old.height !== next.height ||
-    old.nativeWidth !== next.nativeWidth || old.nativeHeight !== next.nativeHeight;
+    old.nativeWidth !== next.nativeWidth || old.nativeHeight !== next.nativeHeight ||
+    (old.generation ?? 0) !== (next.generation ?? 0);
 }
 
-const GAMMA = 1.25;
+/** Width of the YCoCg box in standard deviations. */
+export const CLIP_GAMMA = 1.25;
 // Scalar reference for a channel of the shader's YCoCg box.
 export function varianceClip(value: number, samples: number[]) {
   const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
   const variance = samples.reduce((a, b) => a + (b - mean) ** 2, 0) / samples.length;
-  const span = GAMMA * Math.sqrt(variance);
+  const span = CLIP_GAMMA * Math.sqrt(variance);
   return Math.max(mean - span, Math.min(mean + span, value));
 }
 
+/** Bytes of last frame's view depth: half floats, two pixels of a row to a word, rows padded to an even width. */
+export const previousZBytes = (w: number, h: number) => Math.ceil(w / 2) * h * 4;
+/**
+ * Bytes of RGB9E5 history: two buffers of one word per output pixel, rows end to end with no padding, the one that is
+ * read and the one that is written (webgpu-post.ts swaps them every frame).
+ */
+export const historyBytes = (outW: number, outH: number) => outW * outH * 4 * 2;
+
+/**
+ * Bytes of the temporal core: one scene slot (two rgba16float attachments and depth32float, 20 B per internal pixel),
+ * two history images of 4 B per output pixel, and last frame's view depth.
+ * 1920×1200 into 2880×1800 is 92,160,000 B; 1440×900 into the same output is 69,984,000 B.
+ */
 export function targetBytes(w: number, h: number, nativeW: number, nativeH: number) {
-  return { history: nativeW * nativeH * 8 * 2, color: w * h * 8 * 2, motionDepth: w * h * 8 * 2, depth: w * h * 4 * 2 };
+  const scene = w * h * 20, history = historyBytes(nativeW, nativeH), previousZ = previousZBytes(w, h);
+  return { scene, history, previousZ, total: scene + history + previousZ };
 }
 
-// Projection is unjittered here. z/w store positive current and predicted previous
-// view distances (metres), so a dolly doesn't reject the entire image.
-export function createMotion() {
-  const current = uniform(new T.Matrix4()), previous = uniform(new T.Matrix4());
-  const view = uniform(new T.Matrix4()), oldView = uniform(new T.Matrix4());
-  function motion(oldPosition: typeof positionWorld) {
-    const now = vec4(positionWorld, 1), old = vec4(oldPosition, 1);
-    const a = current.mul(now), b = previous.mul(old);
-    return vec4(a.xy.div(a.w).sub(b.xy.div(b.w.max(0.0001))).mul(vec2(0.5, -0.5)),
-      view.mul(now).z.negate(), oldView.mul(old).z.negate());
-  }
-  return {
-    motion,
-    targets: mrt({ output, motionDepth: motion(positionWorld) }),
-    begin(camera: T.Camera, reset: boolean) {
-      previous.value.copy(current.value);
-      oldView.value.copy(view.value);
-      current.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-      view.value.copy(camera.matrixWorldInverse);
-      if (reset) { previous.value.copy(current.value); oldView.value.copy(view.value); }
-    },
+/** History weight of an accepted, non-reactive pixel, averaged over the jitter sequence. */
+export const HISTORY_WEIGHT = 0.92;
+/** Width (in output pixels) of the Gaussian that weighs the frame's sample by its distance from the output pixel. */
+export const SAMPLE_SIGMA = 0.5;
+/** A predicted depth this far from the stored one is another surface: max(0.035 m, 1.2% of the depth). */
+export const Z_REJECT = [0.035, 0.012] as const;
+/** Motion of the nearest neighbour and of the pixel itself may differ by this many internal pixels. */
+export const FLOW_REJECT_PX = 4;
+/** View depth stored for sky pixels: the largest finite fp16. */
+export const SKY_Z = 65504;
+/**
+ * Written in place of a reactivity (the motion attachment's w) by a surface cut with a moving dither: a fade, a coat's
+ * halo. The depth under such a pixel changes with the pattern from frame to frame, so the resolve keeps the history
+ * of that pixel and of its neighbours without asking depth or flow, and the pattern averages into a blend.
+ */
+export const PARTIAL_COVER = -1;
+
+const erf = (x: number) => {
+  // Abramowitz and Stegun 7.1.26, absolute error under 1.5e-7.
+  const t = 1 / (1 + 0.3275911 * Math.abs(x));
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+  return x < 0 ? -y : y;
+};
+
+/**
+ * Weight of the frame's own sample at an output pixel, as a multiple of a Gaussian of the distance between the two
+ * (in output pixels). `scale` is output pixels per internal pixel on an axis. The factor returned makes the weight
+ * average 1 - HISTORY_WEIGHT over all sub-pixel positions, so upscaling keeps the same convergence rate as 1:1 while
+ * pixels close to this frame's sample take more of it and stay sharp.
+ */
+export function sampleGain(scaleX: number, scaleY: number): number {
+  const mean = (scale: number) => {
+    const half = scale / 2, s = SAMPLE_SIGMA * Math.SQRT2;
+    return Math.sqrt(Math.PI) * s * erf(half / s) / scale;   // mean of exp(-d² / 2σ²) for d uniform in ±half
   };
+  return (1 - HISTORY_WEIGHT) / (mean(scaleX) * mean(scaleY));
 }
 
-// Five bilinear taps: combine the two inner Catmull-Rom weights per axis,
-// omit four small corners, then renormalize to preserve a constant signal.
-const catmull = wgsl(`
-fn w7Catmull(h: texture_2d<f32>, s: sampler, coord: vec2f) -> vec3f {
-  let size = vec2f(textureDimensions(h));
-  let p = coord * size;
-  let c = floor(p - 0.5) + 0.5;
-  let f = p - c;
-  let a = -0.5*f*(1.0-f)*(1.0-f);
-  let d = -0.5*f*f*(1.0-f);
-  let b = 1.0 - a - d;
-  let mid = (c + (0.5*f + 2.0*f*f - 1.5*f*f*f)/b) / size;
-  let lo = (c - 1.0)/size;
-  let hi = (c + 2.0)/size;
-  let col = textureSampleLevel(h,s,mid,0.0).rgb * b.x*b.y
-    + textureSampleLevel(h,s,vec2f(lo.x,mid.y),0.0).rgb * a.x*b.y
-    + textureSampleLevel(h,s,vec2f(hi.x,mid.y),0.0).rgb * d.x*b.y
-    + textureSampleLevel(h,s,vec2f(mid.x,lo.y),0.0).rgb * b.x*a.y
-    + textureSampleLevel(h,s,vec2f(mid.x,hi.y),0.0).rgb * b.x*d.y;
-  return col / (b.x + b.y - b.x*b.y);
-}`);
+/** Scalar reference of the shader's blend: history weight for a sample `d` output pixels away, with reactivity. */
+export function historyWeight(dx: number, dy: number, gain: number, reactive: number): number {
+  const current = Math.min(1, gain * Math.exp(-(dx * dx + dy * dy) / (2 * SAMPLE_SIGMA * SAMPLE_SIGMA)));
+  return (1 - current) * (1 - reactive);
+}
 
-const resolve = wgslFn(`
-fn w7Resolve(src: texture_2d<f32>, flow: texture_2d<f32>, oldFlow: texture_2d<f32>,
-  history: texture_2d<f32>, bilinear: sampler, coord: vec2f, offsets: vec4f, valid: f32) -> vec4f {
-  let size = vec2f(textureDimensions(src));
-  let limit = vec2i(size) - 1;
-  let p = coord * size + offsets.xy;
-  let ip = clamp(vec2i(p),vec2i(0),limit);
-  let curr = textureSampleLevel(src,bilinear,p/size,0.0).rgb;
-  if (valid < 0.5) { return vec4f(curr,1.0); }
-  let v = textureLoad(flow, ip, 0);
-  let oldUV = coord - v.xy;
-  if (any(oldUV < vec2f(0.0)) || any(oldUV >= vec2f(1.0)) || v.w <= 0.0) { return vec4f(curr,1.0); }
-  let prior = textureLoad(oldFlow, clamp(vec2i(oldUV*size + offsets.zw),vec2i(0),limit),0);
-  let mismatch = length((v.xy-prior.xy)*size);
-  if (abs(prior.z-v.w) > max(0.035,0.012*v.w) || mismatch > 4.0) { return vec4f(curr,1.0); }
-  let yc = mat3x3f(vec3f(0.25,0.5,-0.25),vec3f(0.5,0.0,0.5),vec3f(0.25,-0.5,-0.25));
-  var sum = vec3f(0.0);
-  var sq = vec3f(0.0);
-  var spread = 0.0;
-  for(var y = -1; y <= 1; y++) {
-    for(var x = -1; x <= 1; x++) {
-      let q = clamp(ip+vec2i(x,y),vec2i(0),limit);
-      let c = yc * textureLoad(src,q,0).rgb;
-      sum += c;
-      sq += c*c;
-      spread = max(spread,length((textureLoad(flow,q,0).xy-v.xy)*size));
-    }
-  }
-  let mu = sum/9.0;
-  let sigma = sqrt(max(sq/9.0-mu*mu,vec3f(0.0)));
-  let span = ${GAMMA} * sigma;
-  let h = clamp(yc*w7Catmull(history,bilinear,oldUV),mu-span,mu+span);
-  let rgb = vec3f(h.x+h.y-h.z,h.x+h.z,h.x-h.y-h.z);
-  let edge = smoothstep(0.5,3.5,max(spread,mismatch));
-  let speed = smoothstep(0.0,16.0,length(v.xy*size));
-  let weight = mix(0.91,0.64,speed)*(1.0-0.65*edge);
-  // Favour the actual sample near a jittered pixel centre over bilinear blur.
-  let trust = 1.0-smoothstep(0.1,0.58,length(fract(p)-0.5));
-  let sampleColor = mix(curr,textureLoad(src,ip,0).rgb,trust);
-  return vec4f(max(mix(sampleColor,rgb,weight-0.09*trust),vec3f(0.0)),1.0);
-}`, [catmull]);
+// RGB9E5: three 9-bit mantissas sharing one 5-bit exponent (the shared-exponent format of OpenGL and WebGPU), kept in
+// a u32 so a compute pass can write it. Red in bits 0-8, green 9-17, blue 18-26, exponent 27-31.
+// value = mantissa * 2^(exponent - 24).
+export const RGB9E5_MAX = 65408;   // 511 / 512 * 2^16
 
-export function createTemporalPass() {
-  const motion = createMotion();
-  const valid = uniform(0), offsets = uniform(new T.Vector4());
-  function surface() {
-    const buffer = new T.RenderTarget(1, 1, { type: T.HalfFloatType, count: 2, depthTexture: new T.DepthTexture(1, 1, T.FloatType) });
-    buffer.textures[0].name = 'output';
-    buffer.textures[1].name = 'motionDepth';
-    const history = new T.RenderTarget(1, 1, { type: T.HalfFloatType, depthBuffer: false });
-    return { buffer, history };
-  }
-  const pair = [surface(), surface()];
-  const stages = pair.map(({ buffer, history }, i) => {
-    const prev = pair[1 - i];
-    const h = texture(prev.history.texture);
-    const reconstruction = new T.NodeMaterial();
-    reconstruction.fragmentNode = resolve(texture(buffer.texture), texture(buffer.textures[1]),
-      texture(prev.buffer.textures[1]), h, sampler(h), uv(), offsets, valid);
-    const display = new T.NodeMaterial();
-    display.fragmentNode = texture(history.texture, uv());
-    return { reconstruction, displayMaterial: display, resolve: new T.QuadMesh(reconstruction), display: new T.QuadMesh(display) };
-  });
-  let frame = 0, last: HistoryKey | undefined;
-  const perspective = new T.PerspectiveCamera(), ortho = new T.OrthographicCamera();
-  return {
-    motion, pair, stages,
-    render(renderer: T.WebGPURenderer, scene: T.Scene, source: T.Camera, key: HistoryKey, cut: boolean) {
-      const reset = resetHistory(last, key, cut);
-      if (reset) {
-        frame = 0;
-        for (const s of pair) {
-          s.buffer.setSize(key.width, key.height);
-          s.history.setSize(key.nativeWidth, key.nativeHeight);
-        }
-      }
-      // The rig, labels, picks and post-resolve overlays never see a jittered camera.
-      const camera = (source as T.PerspectiveCamera).isPerspectiveCamera
-        ? perspective.copy(source as T.PerspectiveCamera) : ortho.copy(source as T.OrthographicCamera);
-      camera.coordinateSystem = T.WebGPUCoordinateSystem;
-      camera.updateProjectionMatrix();
-      motion.begin(camera, reset);
-      const [x, y] = jitter(frame);
-      offsets.value.set(x, y, offsets.value.x, offsets.value.y);
-      valid.value = reset ? 0 : 1;
-      const e = camera.projectionMatrix.elements, i = camera === perspective ? 8 : 12;
-      const sign = camera === perspective ? -1 : 1;
-      e[i] += sign * 2 * x / key.width;
-      e[i + 1] -= sign * 2 * y / key.height;
-      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
-      const slot = frame % 2;
-      renderer.setRenderTarget(pair[slot].buffer);
-      renderer.setMRT(motion.targets);
-      renderer.render(scene, camera);
-      renderer.setMRT(null);
-      renderer.setRenderTarget(pair[slot].history);
-      stages[slot].resolve.render(renderer);
-      renderer.setRenderTarget(null);
-      stages[slot].display.render(renderer);
-      frame++;
-      last = key;
-    },
-    dispose() {
-      for (const s of pair) { s.buffer.dispose(); s.history.dispose(); }
-      for (const stage of stages) { stage.reconstruction.dispose(); stage.displayMaterial.dispose(); }
-    },
-  };
+/** Packs scene-linear RGB with the smallest exponent that holds the largest channel. Negatives and NaN become 0. */
+export function packRGB9E5(r: number, g: number, b: number): number {
+  const clampC = (x: number) => (x > 0 ? Math.min(x, RGB9E5_MAX) : 0);
+  r = clampC(r); g = clampC(g); b = clampC(b);
+  const max = Math.max(r, g, b);
+  let e = max > 0 ? Math.floor(Math.log2(max)) : -16;
+  // log2 can land on the wrong side of a power of two; settle it exactly.
+  while (max > 0 && 2 ** e > max) e--;
+  while (max > 0 && 2 ** (e + 1) <= max) e++;
+  let exponent = Math.max(-16, e) + 16;                 // biased by 15, plus one
+  let scale = 2 ** (exponent - 24);
+  if (Math.floor(max / scale + 0.5) === 512) { exponent++; scale *= 2; }
+  const q = (x: number) => Math.floor(x / scale + 0.5);
+  return (q(r) | (q(g) << 9) | (q(b) << 18) | (exponent << 27)) >>> 0;
+}
+
+export function unpackRGB9E5(word: number, out: Float32Array | number[] = [0, 0, 0]): Float32Array | number[] {
+  const scale = 2 ** ((word >>> 27) - 24);
+  out[0] = (word & 511) * scale; out[1] = ((word >>> 9) & 511) * scale; out[2] = ((word >>> 18) & 511) * scale;
+  return out;
+}
+
+/**
+ * One step of that storage for a pixel whose brightest channel is `peak`: all three channels of the pixel are kept
+ * in multiples of it. A 256th to a 512th of the peak, and 2^-24 where the exponent runs out. (A peak within half a
+ * step of the top of its octave is stored with the next octave's step, twice this.)
+ */
+export function rgb9e5Step(peak: number): number {
+  if (!(peak > 0)) return 2 ** -24;
+  let e = Math.floor(Math.log2(peak));
+  while (2 ** e > peak) e--;
+  while (2 ** (e + 1) <= peak) e++;
+  return 2 ** (Math.max(-16, e) - 8);
 }

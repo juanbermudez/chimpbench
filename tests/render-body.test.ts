@@ -14,9 +14,10 @@ import { EAR, EYE, HERO_FACE, HERO_SPACING, buildChimpGeometry } from '../src/re
 import { preToneMapped } from '../src/render/creatures/util';
 import { EYE_FRONT, EYE_RIM, createChimpMaterials, createSilhouetteMaterial } from '../src/render/creatures/material';
 import { CLIPS, Pw, type PoseCtx } from '../src/render/creatures/poses';
-import { B, BIND, BONE_COUNT, OFFSET, PARENT, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
+import { B, BIND, BONE_COUNT, OFFSET, PARENT, PI, ROW, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
 import { readFileSync } from 'node:fs';
 import { parseHeroChimpGlb } from '../src/render/creatures/hero-gltf';
+import { BODY_LEVELS, bodyLevel, geometryHash } from './helpers/rig-fixture';
 
 test('only the depth-tested ring and tether move after DoF, keeping the drawn height and renderer state', () => {
   const parent = new THREE.Group(), camera = new THREE.PerspectiveCamera();
@@ -620,4 +621,45 @@ test('material: the eye is gated on the eyeball sphere, not on the per-vertex ma
   assert.match(patched(xray, THREE.ShaderLib.basic).vertexShader, /wn = cSkinNormal\(mat3\(cSkin\), normal\)/);
   for (const [name, vs] of [['body', patched(mats.material, THREE.ShaderLib.standard).vertexShader], ['shadow', patched(mats.depth, THREE.ShaderLib.depth).vertexShader], ['x-ray', patched(xray, THREE.ShaderLib.basic).vertexShader]] as const)
     for (const term of raise) assert.ok(vs.includes(term), `${name} pass: vertex code lacks ${term}`);
+});
+
+// Rig ABI v2 (render-rig-abi.test.ts has the skeleton and the row). Reference values from the commit before it (5a8ece89).
+test('GR-3: every procedural body level is byte for byte the mesh it was before the skeleton grew', () => {
+  const V1: Record<string, [number, number, string]> = {
+    lod0: [12622, 25276, '33c91e53505f456a94ec60c79531f4488970f7cff6713a04136dfc8c100e913c'],
+    lod1: [5539, 11080, '7168f150ac592347e3eeb2e83b1806b81a31cfd246ddfaa22bed2c49e12d81c6'],
+    lod2: [1763, 3528, 'c0491cbc4a3a76d5f5156974d659aee95342ace6e2388ee58c64048f8f55424f'],
+    lod3: [24468, 48960, '314b48388b4bf4ec3da919e5abedda07610ad30a0d68c500e037bdfce18d39f4'],
+    proxy: [968, 1936, 'b21b12a47a8016c382fb17549d81bf4f289816db2a8a5c6d5ce84fcfb0cc8c5f'],
+  };
+  assert.deepEqual(BODY_LEVELS.map(l => l[0]).sort(), Object.keys(V1).sort());
+  for (const [name] of BODY_LEVELS) {
+    const g = bodyLevel(name), [vertices, triangles, sha] = V1[name];
+    assert.equal(g.getAttribute('position').count, vertices, `${name}: vertices`);
+    assert.equal(g.getIndex()!.count / 3, triangles, `${name}: triangles`);
+    // Every attribute and the index: positions, normals, regions, joints and weights.
+    assert.equal(geometryHash(g), sha, `${name}: attribute buffers`);
+    // No level is weighted to the shoulder blades yet (they sit at identity until the body builder uses SCAP_MASK).
+    let top = 0;
+    const joints = g.getAttribute('aSkinIndex').array;
+    for (let i = 0; i < joints.length; i++) if (joints[i] > top) top = joints[i];
+    assert.ok(top <= 30, `${name}: highest joint ${top}`);
+  }
+});
+
+test('GR-7: the chimp programs carry the cache keys of the v2 row, so no program compiled for the old row survives', () => {
+  const mats = createChimpMaterials(2);
+  const uniforms = { uOpacity: { value: 1 }, uViewport: { value: new THREE.Vector2() }, uBias: { value: 0 }, uLine: { value: new THREE.Color() }, uFillK: { value: 1 } };
+  const fill = createSilhouetteMaterial(mats.texture, false, uniforms), line = createSilhouetteMaterial(mats.texture, true, uniforms);
+  assert.equal(mats.material.customProgramCacheKey(), 'mgogo-chimp-v12');
+  assert.equal(mats.shell.customProgramCacheKey(), 'mgogo-chimp-shell-v9');
+  assert.equal(mats.depth.customProgramCacheKey(), 'mgogo-chimp-depth-v4');
+  assert.equal(fill.customProgramCacheKey(), 'mgogo-chimp-xray-v10-0');
+  assert.equal(line.customProgramCacheKey(), 'mgogo-chimp-xray-v10-1');
+  // The silhouette passes read the row through the same shared vertex code as the body (rig.ts ROW).
+  const shader = { uniforms: {} as Record<string, unknown>, vertexShader: THREE.ShaderLib.basic.vertexShader, fragmentShader: THREE.ShaderLib.basic.fragmentShader };
+  fill.onBeforeCompile(shader as unknown as THREE.WebGLProgramParametersWithUniforms, null as unknown as THREE.WebGLRenderer);
+  const texels = [...shader.vertexShader.matchAll(/texelFetch\(\s*uBones\s*,\s*ivec2\(\s*(\d+)\s*,\s*cSlot\s*\)/g)].map(m => Number(m[1]));
+  assert.deepEqual([...new Set(texels)].sort((a, b) => a - b), [ROW.P2, ROW.P3, ROW.P6]);
+  fill.dispose(); line.dispose(); mats.material.dispose(); mats.shell.dispose(); mats.depth.dispose(); mats.texture.dispose();
 });

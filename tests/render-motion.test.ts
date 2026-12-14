@@ -3,7 +3,8 @@ import test from 'node:test';
 import { JUMP2, TICK_HOURS, advancePlayback, createPlayback, createTrack, maxTickStep, pushSample, relocationJump2 } from '../src/render/creatures/playback';
 import { resolveParams } from '../src/sim/params';
 import { pchipTangent, sampleSmooth } from '../src/render/creatures/motion';
-import { constrainRider, riderEnvelope } from '../src/render/creatures/secondary';
+import { IDLE, constrainRider, riderEnvelope } from '../src/render/creatures/secondary';
+import { createStage, stageGolden } from './helpers/creature-stage';
 import { Line3, Vector3 } from 'three';
 
 test('the smooth path passes through every sim sample', () => {
@@ -110,4 +111,61 @@ test('posed rider clears both maternal capsules within 6 cm of its independent r
       assert.ok(new Vector3().fromArray(e.point).distanceTo(new Vector3().fromArray(e.reference)) <= 0.060);
     }
   }
+});
+
+// --- Rig ABI v2 on the whole layer: a headless stage of 49 scripted animals (tests/helpers/creature-stage.ts) --------
+test('the layer draws the same rows as before ABI v2: 600 frames of 49 animals hash to the value from the commit before it', async () => {
+  // Bones 0..30 and parameter texels P0..P7 of every animal, every frame (walk, climb, groom, carry, display, play,
+  // forced scratching), taken on 5a8ece89 with Node 22.19.0. The follow-up limb solves must not move a single bit.
+  const g = await stageGolden();
+  assert.deepEqual(g.lods, [9, 33, 6, 1], 'animals at every body level');
+  for (const clip of ['walk', 'climb', 'groom', 'groomee', 'carryDorsal', 'display', 'pantHoot', 'play', 'forage', 'rest']) assert.ok(g.clips.includes(clip), `${clip} on stage`);
+  assert.ok(g.scratching > 100, `${g.scratching} scratching samples`);
+  assert.equal(g.hash, '613db537e728f5cbe4f09c287f687d66823ab5b6e7af66d038c05023500bdebf');
+});
+
+test('GR-6: the whole skeleton is solved at most once per animal per frame; contact, grooming and scratch passes solve limbs only', async () => {
+  const stage = createStage();
+  await stage.ready();
+  stage.step(1 / 60); // the first frame takes the animals on
+  const anims = stage.ids.map(id => stage.anim(id)), n = anims.length;
+  const full = new Uint32Array(n), limb = new Uint32Array(n);
+  const kinds = ['walk', 'climb', 'groom', 'carry', 'scratch', 'display'] as const;
+  const seen: Record<string, { frames: number; whole: number; most: number; limbs: number }> = {};
+  for (const k of kinds) seen[k] = { frames: 0, whole: 0, most: 0, limbs: 0 };
+  const kindsOf = (a: (typeof anims)[number]) => {
+    const out: string[] = [];
+    if (a.clip === 'walk') out.push('walk');
+    if (a.clip === 'climb' || a.clip === 'clingTrunk') out.push('climb');
+    if (a.clip === 'groom') out.push('groom');
+    if (a.clip === 'carryDorsal' || a.carry > 0.5) out.push('carry');
+    if (a.scratchK > 0.01) out.push('scratch');
+    if (a.clip === 'display' || a.clip === 'swagger' || a.clip === 'pantHoot') out.push('display');
+    return out;
+  };
+  const run = (frames: number) => {
+    for (let f = 0; f < frames; f++) {
+      for (let i = 0; i < n; i++) { full[i] = anims[i].fk.solves[0]; limb[i] = anims[i].fk.solves[1]; }
+      stage.step(1 / 60);
+      for (let i = 0; i < n; i++) {
+        const a = anims[i], whole = a.fk.solves[0] - full[i], limbs = a.fk.solves[1] - limb[i];
+        assert.ok(whole <= 1, `frame ${f}: animal ${a.id} (${a.clip}) solved whole ${whole} times`);
+        assert.equal(a.fk.solves[2], 0, 'the trunk-only solve is not in the frame yet');
+        for (const k of kindsOf(a)) { const s = seen[k]; s.frames++; s.whole += whole; s.most = Math.max(s.most, whole); s.limbs += limbs; }
+      }
+    }
+  };
+  run(300);
+  stage.layer.debug.idleForce = { kind: IDLE.scratch };
+  run(240);
+  stage.layer.debug.idleForce = undefined;
+  for (const k of kinds) {
+    const s = seen[k];
+    assert.ok(s.frames > 200, `${k}: ${s.frames} animal-frames`);
+    assert.ok(s.whole > 0 && s.most === 1, `${k}: ${s.whole} whole solves, at most ${s.most} in a frame`);
+  }
+  // The passes that used to solve everything again now solve limbs: feet and knuckles on the ground, hands and feet
+  // on bark, the groomer's arms after the ground lift, the scratching arm.
+  for (const k of ['walk', 'climb', 'groom', 'scratch']) assert.ok(seen[k].limbs > 50, `${k}: ${seen[k].limbs} limb solves`);
+  stage.dispose();
 });

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CLIPS, FORAGE_BAR_S, GROOMEE, GROOM_FRONT, GROOM_HIGH, GROOM_LAP, NEST_BAR_S, NEST_BEAT, NEST_LOOK_SHARE, NEST_PRESS_SHARE, Pw, barProgress, nestArm, nestBar, nestBeat, ownClock, ownTempo, type PoseCtx } from '../src/render/creatures/poses';
 import { B, BONES, LIMB, PI, POSE_SIZE, createPose } from '../src/render/creatures/rig';
+import { BONE_COUNT, beginBendHint, createBendHint, createFK, solveFK, solveLimbs, solveTrunk, type FKState } from '../src/render/creatures/rig';
+import { mulberry32, seededSolve, type SeededSolve } from './helpers/rig-fixture';
 import { hash01 } from '../src/render/creatures/util';
 import { limbPhase } from '../src/render/creatures/gait';
 import { Listen } from '../src/render/creatures/patrol';
@@ -366,4 +368,119 @@ test('animals sheltering together each hold their own hunch', () => {
     least = Math.min(least, d);
   }
   assert.ok(least > 0.03, `the closest two of eight sheltering animals differ by ${least.toFixed(3)} in some joint (before: under 0.001)`);
+});
+
+// --- Rig ABI v2: one whole solve per frame, then only the limbs a pass moved (rig.ts solveLimbs, solveTrunk) ---------
+const CHAINS = [
+  [B.uarmL, B.farmL, B.handL, B.fingL, B.fingL2], [B.uarmR, B.farmR, B.handR, B.fingR, B.fingR2],
+  [B.thighL, B.shinL, B.footL, B.toeL], [B.thighR, B.shinR, B.footR, B.toeR],
+];
+const bytes = (a: Float32Array) => Buffer.from(a.buffer, a.byteOffset, a.byteLength);
+const sameBits = (a: Float32Array, b: Float32Array) => bytes(a).equals(bytes(b));
+/** New pose channels for the limbs in `mask` only: bone rotations, IK target, weight and end lock. */
+function moveLimbs(v: Float32Array, mask: number, rnd: () => number) {
+  for (let l = 0; l < 4; l++) {
+    if (!(mask & (1 << l))) continue;
+    for (const b of CHAINS[l]) for (let k = 0; k < 3; k++) if (rnd() < 0.5) v[b * 3 + k] = (rnd() - 0.5) * 1.6;
+    const o = PI.ik + l * 5, side = l % 2 ? -1 : 1, arm = l < 2;
+    v[o] = side * (arm ? rnd() * 0.5 : rnd() * 0.3); v[o + 1] = arm ? rnd() * 1.3 : rnd() * 0.5; v[o + 2] = (rnd() - 0.4) * 0.9;
+    const mode = rnd(), lock = rnd();
+    v[o + 3] = mode < 0.25 ? 0 : mode < 0.7 ? 1 : rnd();
+    v[o + 4] = lock < 0.4 ? 0 : lock < 0.8 ? 1 : rnd();
+  }
+}
+
+test('GR-5: solveLimbs on the limbs that changed gives the skeleton a whole solve gives, bit for bit, over 10,000 seeded poses', () => {
+  const ref = createFK(), bend = createBendHint(), bendRef = createBendHint();
+  let s: SeededSolve | undefined;
+  let limited = 0, free = 0, hinted = 0, partial = 0;
+  const masks = new Set<number>();
+  for (let k = 0; k < 10000; k++) {
+    // Last frame's skeleton, a new pose solved whole, then a pass moves some limbs' targets.
+    s = seededSolve(k, s);
+    const rnd = mulberry32(0x11b50000 + k), withBend = k % 2 === 0;
+    // (A short frame limits how far a bend plane may turn; a long one, 4 rad/s for 0.9 s, never does.)
+    if (withBend) { beginBendHint(bend, s.fk, k % 4 === 0 ? 1 / 240 + rnd() / 20 : 0.9); bendRef.axes.set(bend.axes); bendRef.dt = bend.dt; hinted++; }
+    moveLimbs(s.pose.v, 15, rnd);
+    const look = s.look, lag = s.lag ?? undefined, b = withBend ? bend : undefined, bRef = withBend ? bendRef : undefined;
+    solveFK(s.pose, s.morph, s.fk, look, b, lag);
+    const mask = 1 + Math.floor(rnd() * 15);
+    masks.add(mask);
+    if (mask !== 15) partial++;
+    moveLimbs(s.pose.v, mask, rnd);
+    const before = [s.fk.solves[0], s.fk.solves[1], s.fk.solves[2]];
+    solveLimbs(s.pose, s.morph, s.fk, mask, b);
+    assert.deepEqual([s.fk.solves[0], s.fk.solves[1], s.fk.solves[2]], [before[0], before[1] + 1, before[2]], 'counted as a limb solve');
+    solveFK(s.pose, s.morph, ref, look, bRef, lag);
+    if (!sameBits(s.fk.localQ, ref.localQ) || !sameBits(s.fk.q, ref.q) || !sameBits(s.fk.p, ref.p)) {
+      for (let i = 0; i < BONE_COUNT; i++) for (let j = 0; j < 4; j++) {
+        assert.ok(Object.is(s.fk.localQ[i * 4 + j], ref.localQ[i * 4 + j]), `pose ${k}, mask ${mask}: local rotation of ${BONES[i]}`);
+        assert.ok(Object.is(s.fk.q[i * 4 + j], ref.q[i * 4 + j]), `pose ${k}, mask ${mask}: rotation of ${BONES[i]}`);
+        if (j < 3) assert.ok(Object.is(s.fk.p[i * 3 + j], ref.p[i * 3 + j]), `pose ${k}, mask ${mask}: joint of ${BONES[i]}`);
+      }
+      assert.fail(`pose ${k}: skeletons differ`);
+    }
+    if (withBend) {
+      assert.equal(bend.limited, bendRef.limited, `pose ${k}, mask ${mask}: whether a bend plane was rate-limited`);
+      assert.equal(bend.limbs, bendRef.limbs, `pose ${k}, mask ${mask}: which limbs`);
+      assert.equal(bend.limited, bend.limbs !== 0);
+      if (bend.limited) limited++; else free++;
+    }
+  }
+  assert.equal(masks.size, 15, 'every set of limbs was solved');
+  assert.ok(partial > 9000 && hinted === 5000);
+  assert.ok(limited > 500 && free > 500, `bend planes limited in ${limited} poses, free in ${free}`);
+});
+
+test('GR-5: solveLimbs touches only the limbs it is given, and replaces what was written into them', () => {
+  const s = seededSolve(7), rnd = mulberry32(99);
+  const snapshot = (fk: FKState) => ({ localQ: fk.localQ.slice(), q: fk.q.slice(), p: fk.p.slice() });
+  for (let mask = 0; mask < 16; mask++) {
+    solveFK(s.pose, s.morph, s.fk, s.look, undefined, s.lag ?? undefined);
+    const whole = snapshot(s.fk);
+    // Scribble over the whole skeleton, then solve the masked limbs: they come back, the rest keeps the scribble.
+    s.fk.localQ.fill(0.25); s.fk.q.fill(0.5); s.fk.p.fill(0.75);
+    // (The masked limbs need their solved parents: restore the trunk the limbs hang from.)
+    for (const b of [B.hips, B.clavL, B.clavR]) { s.fk.q.set(whole.q.subarray(b * 4, b * 4 + 4), b * 4); s.fk.p.set(whole.p.subarray(b * 3, b * 3 + 3), b * 3); }
+    solveLimbs(s.pose, s.morph, s.fk, mask);
+    const inMask = new Set<number>();
+    for (let l = 0; l < 4; l++) if (mask & (1 << l)) for (const b of CHAINS[l]) inMask.add(b);
+    for (let i = 0; i < BONE_COUNT; i++) {
+      if (i === B.hips || i === B.clavL || i === B.clavR) continue;
+      const got = [...s.fk.localQ.subarray(i * 4, i * 4 + 4), ...s.fk.q.subarray(i * 4, i * 4 + 4), ...s.fk.p.subarray(i * 3, i * 3 + 3)];
+      const want = inMask.has(i) ? [...whole.localQ.subarray(i * 4, i * 4 + 4), ...whole.q.subarray(i * 4, i * 4 + 4), ...whole.p.subarray(i * 3, i * 3 + 3)] : [0.25, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75];
+      assert.deepEqual(got, want, `mask ${mask}: ${BONES[i]}`);
+    }
+    moveLimbs(s.pose.v, 15, rnd);
+  }
+  assert.equal(new Set(CHAINS.flat()).size, 18, 'eighteen limb bones');
+});
+
+test('GR-5: solveTrunk gives the trunk, both girdles and the shoulder and hip joints of a whole solve, bit for bit', () => {
+  const trunk = createFK(), TRUNK = [B.hips, B.spine, B.chest, B.clavL, B.clavR, B.scapL, B.scapR], JOINTS = [B.uarmL, B.uarmR, B.thighL, B.thighR];
+  let s: SeededSolve | undefined;
+  for (let k = 0; k < 10000; k++) {
+    s = seededSolve(k, s);
+    // The blades turn too, so their links are exercised.
+    const rnd = mulberry32(0x7ac00000 + k);
+    for (let j = 0; j < 3; j++) { s.pose.v[B.scapL * 3 + j] = (rnd() - 0.5) * 0.8; s.pose.v[B.scapR * 3 + j] = (rnd() - 0.5) * 0.8; }
+    solveFK(s.pose, s.morph, s.fk, s.look, undefined, s.lag ?? undefined);
+    trunk.localQ.fill(9); trunk.q.fill(9); trunk.p.fill(9);
+    solveTrunk(s.pose, s.morph, trunk);
+    for (const b of TRUNK) {
+      for (let j = 0; j < 4; j++) {
+        assert.ok(Object.is(trunk.localQ[b * 4 + j], s.fk.localQ[b * 4 + j]), `pose ${k}: local rotation of ${BONES[b]}`);
+        assert.ok(Object.is(trunk.q[b * 4 + j], s.fk.q[b * 4 + j]), `pose ${k}: rotation of ${BONES[b]}`);
+      }
+      for (let j = 0; j < 3; j++) assert.ok(Object.is(trunk.p[b * 3 + j], s.fk.p[b * 3 + j]), `pose ${k}: joint of ${BONES[b]}`);
+    }
+    for (const b of JOINTS) for (let j = 0; j < 3; j++) assert.ok(Object.is(trunk.p[b * 3 + j], s.fk.p[b * 3 + j]), `pose ${k}: ${BONES[b]} joint`);
+    // Nothing else is written: no head aim, no limb.
+    for (let i = 0; i < BONE_COUNT; i++) {
+      if (TRUNK.includes(i)) continue;
+      assert.equal(trunk.q[i * 4], 9, `pose ${k}: ${BONES[i]} rotation left alone`);
+      if (!JOINTS.includes(i)) assert.equal(trunk.p[i * 3], 9, `pose ${k}: ${BONES[i]} joint left alone`);
+    }
+  }
+  assert.deepEqual([...trunk.solves], [0, 0, 10000]);
 });

@@ -5,7 +5,7 @@
 // bind matrix is a pure translation and pose rotations are local Euler XYZ:
 // +X flexes a downward limb backward and leans the spine/head forward.
 import type { Chimp } from '../../types';
-import { hyp3, hyp4 } from '../fastmath';
+import { hyp3 } from '../fastmath';
 
 export const BONES = [
   'hips', 'spine', 'chest', 'neck', 'head', 'jaw', 'lipU', 'lipL', 'brow', 'earL', 'earR',
@@ -14,6 +14,9 @@ export const BONES = [
   'thighL', 'shinL', 'footL', 'toeL',
   'thighR', 'shinR', 'footR', 'toeR',
   'fingL2', 'fingR2',
+  // Skeleton v2 (append-only: every index above is the v1 index). The shoulder blades hang off the clavicles at the
+  // acromioclavicular pivot and carry nothing; the arm chain still runs clavicle to upper arm.
+  'scapL', 'scapR',
 ] as const;
 export type BoneName = typeof BONES[number];
 export const BONE_COUNT = BONES.length;
@@ -26,6 +29,7 @@ const PARENT_NAMES: Record<BoneName, BoneName | null> = {
   thighL: 'hips', shinL: 'thighL', footL: 'shinL', toeL: 'footL',
   thighR: 'hips', shinR: 'thighR', footR: 'shinR', toeR: 'footR',
   fingL2: 'fingL', fingR2: 'fingR',
+  scapL: 'clavL', scapR: 'clavR',
 };
 export const PARENT = Int8Array.from(BONES.map(name => PARENT_NAMES[name] === null ? -1 : B[PARENT_NAMES[name]!]));
 
@@ -40,6 +44,7 @@ const JOINTS: Record<BoneName, [number, number, number]> = {
   thighL: [0.085, 0.598, -0.02], shinL: [0.094, 0.334, 0.0], footL: [0.094, 0.085, -0.022], toeL: [0.094, 0.028, 0.13],
   thighR: [-0.085, 0.598, -0.02], shinR: [-0.094, 0.334, 0.0], footR: [-0.094, 0.085, -0.022], toeR: [-0.094, 0.028, 0.13],
   fingL2: [0.244, 0.308, -0.024], fingR2: [-0.244, 0.308, -0.024],
+  scapL: [0.150, 1.020, -0.045], scapR: [-0.150, 1.020, -0.045],
 };
 // Arms are abducted in the bind pose so the polygonized arm never fuses with the flank (which
 // would web the armpit when the arm moves). ARM_ABDUCT is undone in FK so a zero pose hangs vertically.
@@ -64,6 +69,13 @@ for (let i = 0; i < BONE_COUNT; i++) {
   for (let k = 0; k < 3; k++) OFFSET[i * 3 + k] = j[k] - (p >= 0 ? BIND[p * 3 + k] : 0);
 }
 export function joint(name: BoneName): [number, number, number] { return JOINTS[name]; }
+/**
+ * Where the shoulder blade's skin weights sit, in bind space on the left side (mirrored in x for the right): an
+ * ellipsoid with centre `c` and radii `r`, turned by `rotY` then `rotZ`. With rho the scaled distance from the centre,
+ * m = 1 - smoothstep(0.55, 1, rho) and the blade takes peak * m of the chest, clavicle and spine weights there, in
+ * proportion. Read by the body builder and the asset factory; no mesh is weighted to the blades until both do.
+ */
+export const SCAP_MASK = { c: [0.100, 0.935, -0.072], r: [0.072, 0.112, 0.045], rotY: -0.42, rotZ: 0.12, peak: 0.70 } as const;
 
 // ---------------------------------------------------------------------------
 // Pose buffer layout (unit adult-male space; FK scales by morph.size)
@@ -184,6 +196,8 @@ export function computeMorph(chimp: Chimp, out: Morph) {
   setScale(out, B.hips, girth * (male ? 0.97 : 1.03), 1, girth);
   setScale(out, B.spine, girth * (1 + 0.05 * (1 - adult)), 1, girth * (1 + 0.08 * (1 - adult)));
   setScale(out, B.chest, girth * shoulder, 1, girth);
+  // The blades lie on the ribcage and take its proportions.
+  setScale(out, B.scapL, girth * shoulder, 1, girth); setScale(out, B.scapR, girth * shoulder, 1, girth);
   out.len[B.clavL] = out.len[B.clavR] = shoulder;
   const limb = 1 + build * 0.05 + (male ? 0.05 : -0.02) * adult - elder * 0.05;
   const young = 1 - adult;
@@ -235,17 +249,6 @@ function qconjMul(out: Float32Array, o: number, a: Float32Array, ao: number, b: 
   T4[0] = -a[ao]; T4[1] = -a[ao + 1]; T4[2] = -a[ao + 2]; T4[3] = a[ao + 3];
   qmul(out, o, T4, 0, b, bo);
 }
-function qslerpInto(q: Float32Array, o: number, b: Float32Array, bo: number, t: number) {
-  // q = slerp(q, b, t) — normalized lerp is enough at these angles and far cheaper.
-  let dot = q[o] * b[bo] + q[o + 1] * b[bo + 1] + q[o + 2] * b[bo + 2] + q[o + 3] * b[bo + 3];
-  const sign = dot < 0 ? -1 : 1;
-  const s = 1 - t;
-  let len = 0;
-  for (let k = 0; k < 4; k++) { q[o + k] = q[o + k] * s + b[bo + k] * t * sign; len += q[o + k] * q[o + k]; }
-  len = 1 / Math.sqrt(len || 1);
-  for (let k = 0; k < 4; k++) q[o + k] *= len;
-  dot = 0; void dot;
-}
 /** Quaternion rotating unit vector a onto unit vector b. */
 function qFromTo(out: Float32Array, o: number, ax: number, ay: number, az: number, bx: number, by: number, bz: number) {
   const d = ax * bx + ay * by + az * bz;
@@ -261,8 +264,52 @@ function qFromTo(out: Float32Array, o: number, ax: number, ay: number, az: numbe
   const l = Math.sqrt(cx * cx + cy * cy + cz * cz + w * w);
   out[o] = cx / l; out[o + 1] = cy / l; out[o + 2] = cz / l; out[o + 3] = w / l;
 }
-/** Quaternion from an orthonormal basis given as columns (x, y, z axes). */
-function qFromBasis(out: Float32Array, o: number, m00: number, m10: number, m20: number, m01: number, m11: number, m21: number, m02: number, m12: number, m22: number) {
+const T4 = new Float32Array(4);
+const TQ = new Float32Array(16);
+const TV = new Float32Array(12);
+// Inside the solver a number never crosses a call as an argument or a return value: V8 boxes a double it passes to,
+// or gets back from, a function it has not inlined, and these calls run for every limb of every animal every frame
+// (hundreds of kilobytes a frame before this). SN carries them instead: [0..8] a vector, two vectors or a basis
+// (columns X, Y, Z); [9] a blend weight; [10] the head-aim weight. The helpers below are the quaternion helpers
+// above with their numbers read from an array; each does the same arithmetic in the same order as its original.
+const SN = new Float64Array(11);
+/** eulerToQuat with the angles read from v[vi..]. */
+function eulerAt(out: Float32Array, o: number, v: Float32Array, vi: number) {
+  const x = v[vi], y = v[vi + 1], z = v[vi + 2];
+  const c1 = Math.cos(x / 2), c2 = Math.cos(y / 2), c3 = Math.cos(z / 2);
+  const s1 = Math.sin(x / 2), s2 = Math.sin(y / 2), s3 = Math.sin(z / 2);
+  out[o] = s1 * c2 * c3 + c1 * s2 * s3;
+  out[o + 1] = c1 * s2 * c3 - s1 * c2 * s3;
+  out[o + 2] = c1 * c2 * s3 + s1 * s2 * c3;
+  out[o + 3] = c1 * c2 * c3 - s1 * s2 * s3;
+}
+/** qrot with the vector read from SN[0..2]. */
+function rotN(out: Float32Array, oo: number, q: Float32Array, qo: number) {
+  const x = SN[0], y = SN[1], z = SN[2], qx = q[qo], qy = q[qo + 1], qz = q[qo + 2], qw = q[qo + 3];
+  const tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x);
+  out[oo] = x + qw * tx + qy * tz - qz * ty;
+  out[oo + 1] = y + qw * ty + qz * tx - qx * tz;
+  out[oo + 2] = z + qw * tz + qx * ty - qy * tx;
+}
+/** qFromTo from the unit vector in SN[0..2] onto the one in SN[3..5]. */
+function fromToN(out: Float32Array, o: number) {
+  const ax = SN[0], ay = SN[1], az = SN[2], bx = SN[3], by = SN[4], bz = SN[5];
+  const d = ax * bx + ay * by + az * bz;
+  if (d < -0.999999) {
+    let px = 0, py = -az, pz = ay;
+    if (Math.abs(ax) < 0.9 && px * px + py * py + pz * pz < 1e-6) { px = -az; py = 0; pz = ax; }
+    const l = Math.sqrt(px * px + py * py + pz * pz) || 1;
+    out[o] = px / l; out[o + 1] = py / l; out[o + 2] = pz / l; out[o + 3] = 0;
+    return;
+  }
+  const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+  const w = 1 + d;
+  const l = Math.sqrt(cx * cx + cy * cy + cz * cz + w * w);
+  out[o] = cx / l; out[o + 1] = cy / l; out[o + 2] = cz / l; out[o + 3] = w / l;
+}
+/** Quaternion from the orthonormal basis in SN[0..8], given as columns (x, y, z axes). */
+function basisN(out: Float32Array, o: number) {
+  const m00 = SN[0], m10 = SN[1], m20 = SN[2], m01 = SN[3], m11 = SN[4], m21 = SN[5], m02 = SN[6], m12 = SN[7], m22 = SN[8];
   const trace = m00 + m11 + m22;
   if (trace > 0) {
     const s = 0.5 / Math.sqrt(trace + 1);
@@ -278,9 +325,16 @@ function qFromBasis(out: Float32Array, o: number, m00: number, m10: number, m20:
     out[o + 3] = (m10 - m01) / s; out[o] = (m02 + m20) / s; out[o + 1] = (m12 + m21) / s; out[o + 2] = 0.25 * s;
   }
 }
-const T4 = new Float32Array(4);
-const TQ = new Float32Array(16);
-const TV = new Float32Array(12);
+/** q = slerp(q, b, SN[9]). Normalized lerp is enough at these angles and far cheaper. */
+function slerpN(q: Float32Array, o: number, b: Float32Array, bo: number) {
+  const t = SN[9], dot = q[o] * b[bo] + q[o + 1] * b[bo + 1] + q[o + 2] * b[bo + 2] + q[o + 3] * b[bo + 3];
+  const sign = dot < 0 ? -1 : 1;
+  const s = 1 - t;
+  let len = 0;
+  for (let k = 0; k < 4; k++) { q[o + k] = q[o + k] * s + b[bo + k] * t * sign; len += q[o + k] * q[o + k]; }
+  len = 1 / Math.sqrt(len || 1);
+  for (let k = 0; k < 4; k++) q[o + k] *= len;
+}
 
 // ---------------------------------------------------------------------------
 // Forward kinematics (body space) with IK overrides
@@ -289,22 +343,27 @@ export interface FKState {
   localQ: Float32Array; // 4 per bone
   q: Float32Array;      // body-space rotation, 4 per bone
   p: Float32Array;      // body-space joint position, 3 per bone
+  /** How often this skeleton was solved: [0] whole (solveFK), [1] limbs only (solveLimbs), [2] trunk only (solveTrunk). */
+  solves: Uint32Array;
 }
-export function createFK(): FKState { return { localQ: new Float32Array(BONE_COUNT * 4), q: new Float32Array(BONE_COUNT * 4), p: new Float32Array(BONE_COUNT * 3) }; }
+export function createFK(): FKState { return { localQ: new Float32Array(BONE_COUNT * 4), q: new Float32Array(BONE_COUNT * 4), p: new Float32Array(BONE_COUNT * 3), solves: new Uint32Array(3) }; }
 
-/** Optional temporal bend-plane continuity for a caller's changing posture; ordinary IK stays stateless. */
-export interface BendHint { axes: Float32Array; dt: number; limited: boolean; }
-export function createBendHint(): BendHint { return { axes: new Float32Array(12), dt: 0, limited: false }; }
+/**
+ * Optional temporal bend-plane continuity for a caller's changing posture; ordinary IK stays stateless.
+ * `limbs` has a bit per limb whose bend plane was rate-limited in its latest solve; `limited` is whether any bit is set.
+ */
+export interface BendHint { axes: Float32Array; dt: number; limited: boolean; limbs: number; }
+export function createBendHint(): BendHint { return { axes: new Float32Array(12), dt: 0, limited: false, limbs: 0 }; }
 /** Capture once per pose evaluation, before any repeated contact solves overwrite the skeleton. */
 export function beginBendHint(h: BendHint, fk: FKState, dt: number): void {
-  h.dt = Math.max(0, dt); h.limited = false;
+  h.dt = Math.max(0, dt); h.limited = false; h.limbs = 0;
   const p = fk.p;
   for (let i = 0; i < LIMBS.length; i++) {
     const l = LIMBS[i], u = l.upper * 3, k = l.lower * 3, e = l.end * 3, o = i * 3;
     const ax = p[k] - p[u], ay = p[k + 1] - p[u + 1], az = p[k + 2] - p[u + 2];
     const bx = p[e] - p[u], by = p[e + 1] - p[u + 1], bz = p[e + 2] - p[u + 2];
     const x = ay * bz - az * by, y = az * bx - ax * bz, z = ax * by - ay * bx;
-    const n = Math.hypot(x, y, z);
+    const n = hyp3(x, y, z);
     h.axes[o] = n > 1e-6 ? x / n : 0; h.axes[o + 1] = n > 1e-6 ? y / n : 0; h.axes[o + 2] = n > 1e-6 ? z / n : 0;
   }
 }
@@ -314,15 +373,16 @@ export function beginBendHint(h: BendHint, fk: FKState, dt: number): void {
  * forward). IK targets are in unit space and scaled by morph.size.
  */
 export function solveFK(pose: Pose, m: Morph, fk: FKState, look: Float32Array | null = null, bend?: BendHint, lag?: Float32Array) {
-  if (bend) bend.limited = false;
+  if (bend) { bend.limited = false; bend.limbs = 0; }
   const v = pose.v, lq = fk.localQ, q = fk.q, p = fk.p, size = m.size;
-  for (let i = 0; i < BONE_COUNT; i++) eulerToQuat(lq, i * 4, v[i * 3], v[i * 3 + 1], v[i * 3 + 2]);
+  fk.solves[0]++;
+  for (let i = 0; i < BONE_COUNT; i++) eulerAt(lq, i * 4, v, i * 3);
   qmul(lq, B.uarmL * 4, lq, B.uarmL * 4, ARM_FIX_L, 0);
   qmul(lq, B.uarmR * 4, lq, B.uarmR * 4, ARM_FIX_R, 0);
   const lookW = look ? Math.min(1, v[PI.look]) : 0;
   for (let i = 0; i < BONE_COUNT; i++) {
     const par = PARENT[i];
-    if (i === B.neck && lookW > 0.01) aimHead(fk, m, look!, lookW);
+    if (i === B.neck && lookW > 0.01) { SN[10] = lookW; aimHead(fk, m, look!); }
     if (i === B.neck && lag) {
       const n = B.neck * 4, h = B.head * 4;
       qmul(TQ, 0, lq, n, lq, h);
@@ -338,43 +398,110 @@ export function solveFK(pose: Pose, m: Morph, fk: FKState, look: Float32Array | 
       continue;
     }
     const limb = LIMB_OF_UPPER[i];
-    if (limb >= 0) {
-      const o = PI.ik + limb * 5;
-      if (v[o + 3] > 0.001) solveLimb(pose, m, fk, LIMBS[limb], v[o] * size, v[o + 1] * size, v[o + 2] * size, Math.min(1, v[o + 3]), v[o + 4], bend, limb);
-    }
-    const ls = m.len[par] * size;
-    let ox = OFFSET[i * 3] * ls, oy = OFFSET[i * 3 + 1] * ls, oz = OFFSET[i * 3 + 2] * ls;
-    if (i === B.lipU || i === B.lipL) oz += v[PI.funnel] * 0.014 * size * m.headScale;
-    qrot(TV, 0, q, par * 4, ox, oy, oz);
-    p[i * 3] = p[par * 3] + TV[0]; p[i * 3 + 1] = p[par * 3 + 1] + TV[1]; p[i * 3 + 2] = p[par * 3 + 2] + TV[2];
-    qmul(q, i * 4, q, par * 4, lq, i * 4);
+    if (limb >= 0) reach(pose, m, fk, limb, bend);
+    link(v, m, fk, i);
+  }
+}
+
+/** One link of the chain: bone i's joint position and body-space rotation, from its parent's and its own local rotation. */
+function link(v: Float32Array, m: Morph, fk: FKState, i: number) {
+  const q = fk.q, p = fk.p, par = PARENT[i], size = m.size;
+  const ls = m.len[par] * size;
+  let oz = OFFSET[i * 3 + 2] * ls;
+  if (i === B.lipU || i === B.lipL) oz += v[PI.funnel] * 0.014 * size * m.headScale;
+  SN[0] = OFFSET[i * 3] * ls; SN[1] = OFFSET[i * 3 + 1] * ls; SN[2] = oz;
+  rotN(TV, 0, q, par * 4);
+  p[i * 3] = p[par * 3] + TV[0]; p[i * 3 + 1] = p[par * 3 + 1] + TV[1]; p[i * 3 + 2] = p[par * 3 + 2] + TV[2];
+  qmul(q, i * 4, q, par * 4, fk.localQ, i * 4);
+}
+/** A limb's two-bone IK, when its pose weight asks for it. Runs before the limb's own links, from its solved parent. */
+function reach(pose: Pose, m: Morph, fk: FKState, limb: number, bend: BendHint | undefined) {
+  if (pose.v[PI.ik + limb * 5 + 3] > 0.001) solveLimb(pose, m, fk, limb, bend);
+}
+
+// Every bone of each limb, root to tip: the limb's IK chain, then its digits.
+const LIMB_CHAIN = [
+  Int8Array.of(B.uarmL, B.farmL, B.handL, B.fingL, B.fingL2), Int8Array.of(B.uarmR, B.farmR, B.handR, B.fingR, B.fingR2),
+  Int8Array.of(B.thighL, B.shinL, B.footL, B.toeL), Int8Array.of(B.thighR, B.shinR, B.footR, B.toeR),
+];
+/**
+ * Solve again only the limbs in `mask` (bit per LIMB), from the pose and their already solved parents: local rotations
+ * from the pose, the IK and its end lock, then the limb's links down to its digits. For those bones the result is bit
+ * for bit what solveFK gives, and it leaves every other bone alone, so it replaces a whole solve whenever only the
+ * masked limbs' pose channels changed since the last one. Anything a caller wrote straight into the skeleton of a
+ * masked limb (a grasp) is replaced, as a whole solve would.
+ */
+export function solveLimbs(pose: Pose, m: Morph, fk: FKState, mask: number, bend?: BendHint) {
+  const v = pose.v, lq = fk.localQ;
+  fk.solves[1]++;
+  for (let limb = 0; limb < 4; limb++) {
+    if (!(mask & (1 << limb))) continue;
+    const chain = LIMB_CHAIN[limb];
+    for (let k = 0; k < chain.length; k++) { const b = chain[k]; eulerAt(lq, b * 4, v, b * 3); }
+    if (limb === LIMB.armL) qmul(lq, B.uarmL * 4, lq, B.uarmL * 4, ARM_FIX_L, 0);
+    else if (limb === LIMB.armR) qmul(lq, B.uarmR * 4, lq, B.uarmR * 4, ARM_FIX_R, 0);
+    if (bend) bend.limbs &= ~(1 << limb);
+    reach(pose, m, fk, limb, bend);
+    for (let k = 0; k < chain.length; k++) link(v, m, fk, chain[k]);
+  }
+  if (bend) bend.limited = bend.limbs !== 0;
+}
+
+// The trunk and both girdles, parents first.
+const TRUNK = Int8Array.of(B.spine, B.chest, B.clavL, B.clavR, B.scapL, B.scapR);
+const GIRDLE = Int8Array.of(B.uarmL, B.uarmR, B.thighL, B.thighR);
+/**
+ * Solve only the trunk: hips, spine, chest, clavicles and shoulder blades, and where the shoulder and hip joints
+ * then sit (the positions of the upper arms and thighs; their rotations are a limb's business). Bit for bit what
+ * solveFK gives for those values, with no head aim and no IK. For passes that need the girdles before the limbs.
+ */
+export function solveTrunk(pose: Pose, m: Morph, fk: FKState) {
+  const v = pose.v, lq = fk.localQ, q = fk.q, p = fk.p, size = m.size;
+  fk.solves[2]++;
+  eulerAt(lq, 0, v, 0);
+  p[0] = v[PI.root] * size; p[1] = v[PI.root + 1] * size; p[2] = v[PI.root + 2] * size;
+  for (let j = 0; j < 4; j++) q[j] = lq[j];
+  for (let k = 0; k < TRUNK.length; k++) {
+    const b = TRUNK[k];
+    eulerAt(lq, b * 4, v, b * 3);
+    link(v, m, fk, b);
+  }
+  for (let k = 0; k < GIRDLE.length; k++) {
+    const b = GIRDLE[k], par = PARENT[b], ls = m.len[par] * size;
+    SN[0] = OFFSET[b * 3] * ls; SN[1] = OFFSET[b * 3 + 1] * ls; SN[2] = OFFSET[b * 3 + 2] * ls;
+    rotN(TV, 0, q, par * 4);
+    p[b * 3] = p[par * 3] + TV[0]; p[b * 3 + 1] = p[par * 3 + 1] + TV[1]; p[b * 3 + 2] = p[par * 3 + 2] + TV[2];
   }
 }
 
 function residual(v: Float32Array, f: number) {
-  const r = hyp3(v[0], v[1], v[2]), half = r * f * 0.5;
+  const r = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), half = r * f * 0.5;
   const k = r < 1e-6 ? f * 0.5 : Math.sin(half) / r;
   TQ[4] = v[0] * k; TQ[5] = v[1] * k; TQ[6] = v[2] * k; TQ[7] = Math.cos(half);
 }
 
-function partialAim(t: number) {
-  const x = TQ[8] * t, y = TQ[9] * t, z = TQ[10] * t, w = 1 - t + TQ[11] * t;
-  const l = hyp4(x, y, z, w) || 1;
+/** The aim rotation in TQ[8..11] scaled to the fraction in SN[9], written to TQ[12..15]. */
+function partialAim() {
+  const t = SN[9], x = TQ[8] * t, y = TQ[9] * t, z = TQ[10] * t, w = 1 - t + TQ[11] * t;
+  const l = Math.sqrt(x * x + y * y + z * z + w * w) || 1;
   TQ[12] = x / l; TQ[13] = y / l; TQ[14] = z / l; TQ[15] = w / l;
 }
 
-/** Turn neck (40%) and head (60%) so the face points at a body-space target, limited to ~65°. */
-function aimHead(fk: FKState, m: Morph, look: Float32Array, weight: number) {
+/** Turn neck (40%) and head (60%) so the face points at a body-space target, limited to ~65°. The weight is in SN[10]. */
+function aimHead(fk: FKState, m: Morph, look: Float32Array) {
+  const weight = SN[10];
   const { q, p, localQ: lq } = fk;
   const chest = B.chest, neck = B.neck, head = B.head;
   const ls = m.len[chest] * m.size;
-  qrot(TV, 0, q, chest * 4, OFFSET[neck * 3] * ls, OFFSET[neck * 3 + 1] * ls, OFFSET[neck * 3 + 2] * ls);
+  SN[0] = OFFSET[neck * 3] * ls; SN[1] = OFFSET[neck * 3 + 1] * ls; SN[2] = OFFSET[neck * 3 + 2] * ls;
+  rotN(TV, 0, q, chest * 4);
   const nx = p[chest * 3] + TV[0], ny = p[chest * 3 + 1] + TV[1], nz = p[chest * 3 + 2] + TV[2];
   qmul(TQ, 0, q, chest * 4, lq, neck * 4);     // neck world
   qmul(TQ, 4, TQ, 0, lq, head * 4);            // head world
-  qrot(TV, 3, TQ, 4, 0, 0, 1);                  // current face direction
+  SN[0] = 0; SN[1] = 0; SN[2] = 1;
+  rotN(TV, 3, TQ, 4);                           // current face direction
   let dx = look[0] - nx, dy = look[1] - (ny + 0.08 * m.size), dz = look[2] - nz;
-  const dl = hyp3(dx, dy, dz);
+  const dl = Math.sqrt(dx * dx + dy * dy + dz * dz);
   if (dl < 1e-3) return;
   dx /= dl; dy /= dl; dz /= dl;
   // Limit the correction angle, then scale by weight.
@@ -383,39 +510,44 @@ function aimHead(fk: FKState, m: Morph, look: Float32Array, weight: number) {
   const maxA = 1.15;
   const k = ang > 1e-4 ? Math.min(ang, maxA) / ang * weight : 0;
   if (k <= 0) return;
-  qFromTo(TQ, 8, TV[3], TV[4], TV[5], dx, dy, dz);
-  partialAim(0.4 * k);
+  SN[0] = TV[3]; SN[1] = TV[4]; SN[2] = TV[5]; SN[3] = dx; SN[4] = dy; SN[5] = dz;
+  fromToN(TQ, 8);
+  SN[9] = 0.4 * k; partialAim();
   // new neck world = d40 * neckWorld; new head world = d100 * headWorld
   qmul(T16, 0, TQ, 12, TQ, 0);
-  partialAim(k);
+  SN[9] = k; partialAim();
   qmul(T16, 4, TQ, 12, TQ, 4);
   qconjMul(lq, neck * 4, q, chest * 4, T16, 0);
   qconjMul(lq, head * 4, T16, 0, T16, 4);
 }
 const T16 = new Float32Array(16);
 
-function solveLimb(pose: Pose, m: Morph, fk: FKState, limb: LimbDef, tx: number, ty: number, tz: number, weight: number, lock: number, bend?: BendHint, limbIndex = 0) {
+/** Two-bone IK of limb `limbIndex` toward its pose target (unit space, scaled by the body's size), by its pose weight and end lock. */
+function solveLimb(pose: Pose, m: Morph, fk: FKState, limbIndex: number, bend: BendHint | undefined) {
   const { q, p, localQ: lq } = fk;
-  const u = limb.upper, l = limb.lower, e = limb.end, par = PARENT[u];
-  const size = m.size;
+  const limb = LIMBS[limbIndex], u = limb.upper, l = limb.lower, e = limb.end, par = PARENT[u];
+  const size = m.size, v = pose.v, io = PI.ik + limbIndex * 5;
+  const tx = v[io] * size, ty = v[io + 1] * size, tz = v[io + 2] * size, weight = Math.min(1, v[io + 3]), lock = v[io + 4];
   // Root joint of the chain.
   const ls = m.len[par] * size;
-  qrot(TV, 0, q, par * 4, OFFSET[u * 3] * ls, OFFSET[u * 3 + 1] * ls, OFFSET[u * 3 + 2] * ls);
+  SN[0] = OFFSET[u * 3] * ls; SN[1] = OFFSET[u * 3 + 1] * ls; SN[2] = OFFSET[u * 3 + 2] * ls;
+  rotN(TV, 0, q, par * 4);
   const rx = p[par * 3] + TV[0], ry = p[par * 3 + 1] + TV[1], rz = p[par * 3 + 2] + TV[2];
   const l1x = OFFSET[l * 3], l1y = OFFSET[l * 3 + 1], l1z = OFFSET[l * 3 + 2];
   const l2x = OFFSET[e * 3], l2y = OFFSET[e * 3 + 1], l2z = OFFSET[e * 3 + 2];
-  const L1 = hyp3(l1x, l1y, l1z) * m.len[u] * size;
-  const L2 = hyp3(l2x, l2y, l2z) * m.len[l] * size;
+  const L1 = Math.sqrt(l1x * l1x + l1y * l1y + l1z * l1z) * m.len[u] * size;
+  const L2 = Math.sqrt(l2x * l2x + l2y * l2y + l2z * l2z) * m.len[l] * size;
   let dx = tx - rx, dy = ty - ry, dz = tz - rz;
-  let d = hyp3(dx, dy, dz) || 1e-4;
+  let d = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-4;
   const dClamped = Math.max(Math.abs(L1 - L2) + 1e-3, Math.min(L1 + L2 - 1e-3, d));
   dx /= d; dy /= d; dz /= d; d = dClamped;
   // Flex axis h = pole × dir: rotating about h moves the distal bone away from the pole.
   // Pole rides with the chain's parent (hips / clavicle) so lying or climbing bodies keep sensible knees and elbows.
-  qrot(TV, 9, q, par * 4, limb.pole[0], limb.pole[1], limb.pole[2]);
+  SN[0] = limb.pole[0]; SN[1] = limb.pole[1]; SN[2] = limb.pole[2];
+  rotN(TV, 9, q, par * 4);
   const px = TV[9], py = TV[10], pz = TV[11];
   let hx = py * dz - pz * dy, hy = pz * dx - px * dz, hz = px * dy - py * dx;
-  let hl = hyp3(hx, hy, hz);
+  let hl = Math.sqrt(hx * hx + hy * hy + hz * hz);
   const poleSingular = hl < 1e-4;
   if (poleSingular) { hx = 1; hy = 0; hz = 0; hl = 1; }
   hx /= hl; hy /= hl; hz /= hl;
@@ -423,20 +555,20 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limb: LimbDef, tx: number,
     const o = limbIndex * 3, ax = bend.axes[o], ay = bend.axes[o + 1], az = bend.axes[o + 2];
     const dot = ax * dx + ay * dy + az * dz;
     let bx = ax - dx * dot, by = ay - dy * dot, bz = az - dz * dot;
-    const n = hyp3(bx, by, bz);
+    const n = Math.sqrt(bx * bx + by * by + bz * bz);
     if (n > 1e-5) {
       bx /= n; by /= n; bz /= n;
       const cross = dx * (by * hz - bz * hy) + dy * (bz * hx - bx * hz) + dz * (bx * hy - by * hx);
       // Drawing assumption: a call bend plane turns at most 4 rad/s, including posture entry and exit.
       const angle = Math.atan2(cross, bx * hx + by * hy + bz * hz), max = 4 * bend.dt;
       if (poleSingular) {
-        hx = bx; hy = by; hz = bz; bend.limited = true;
+        hx = bx; hy = by; hz = bz; bend.limited = true; bend.limbs |= 1 << limbIndex;
       } else if (Math.abs(angle) > max + 1e-6) {
         const turn = Math.sign(angle) * max, c = Math.cos(turn), s = Math.sin(turn);
         hx = bx * c + (dy * bz - dz * by) * s;
         hy = by * c + (dz * bx - dx * bz) * s;
         hz = bz * c + (dx * by - dy * bx) * s;
-        bend.limited = true;
+        bend.limited = true; bend.limbs |= 1 << limbIndex;
       }
     }
   }
@@ -451,10 +583,10 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limb: LimbDef, tx: number,
   const kx = rx + ux * L1, ky = ry + uy * L1, kz = rz + uz * L1;
   let wx = tx - kx, wy = ty - ky, wz = tz - kz;
   // If the target was out of reach, aim the lower bone along the clamped direction.
-  const wl = hyp3(wx, wy, wz) || 1;
+  const wl = Math.sqrt(wx * wx + wy * wy + wz * wz) || 1;
   wx /= wl; wy /= wl; wz /= wl;
   // Upper bone world rotation: basis with local X = h, local -bindDir = -u.
-  const b1 = hyp3(l1x, l1y, l1z);
+  const b1 = Math.sqrt(l1x * l1x + l1y * l1y + l1z * l1z);
   const ex = l1x / b1, ey = l1y / b1, ez = l1z / b1; // bind direction of upper bone
   // Frame A (bind): X=(1,0,0), Y'=-e (up the bone), Z = X × Y'. Frame B (target): X=h, Y'=-u, Z = h × (-u).
   // Build quaternions from both bases and compose B * A^-1.
@@ -463,39 +595,46 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limb: LimbDef, tx: number,
   // orthogonalize X against Y'
   let dp = ax * ay_x + ay * ay_y + az * ay_z;
   ax -= ay_x * dp; ay -= ay_y * dp; az -= ay_z * dp;
-  let al = hyp3(ax, ay, az); ax /= al; ay /= al; az /= al;
+  let al = Math.sqrt(ax * ax + ay * ay + az * az); ax /= al; ay /= al; az /= al;
   const azx = ay * ay_z - az * ay_y, azy = az * ay_x - ax * ay_z, azz = ax * ay_y - ay * ay_x;
-  qFromBasis(TQ, 0, ax, ay, az, ay_x, ay_y, ay_z, azx, azy, azz);
+  SN[0] = ax; SN[1] = ay; SN[2] = az; SN[3] = ay_x; SN[4] = ay_y; SN[5] = ay_z; SN[6] = azx; SN[7] = azy; SN[8] = azz;
+  basisN(TQ, 0);
   let bx = hx * limb.flex, by = hy * limb.flex, bz = hz * limb.flex;
   const by_x = -ux, by_y = -uy, by_z = -uz;
   dp = bx * by_x + by * by_y + bz * by_z;
   bx -= by_x * dp; by -= by_y * dp; bz -= by_z * dp;
-  al = hyp3(bx, by, bz) || 1; bx /= al; by /= al; bz /= al;
+  al = Math.sqrt(bx * bx + by * by + bz * bz) || 1; bx /= al; by /= al; bz /= al;
   const bzx = by * by_z - bz * by_y, bzy = bz * by_x - bx * by_z, bzz = bx * by_y - by * by_x;
-  qFromBasis(TQ, 4, bx, by, bz, by_x, by_y, by_z, bzx, bzy, bzz);
+  SN[0] = bx; SN[1] = by; SN[2] = bz; SN[3] = by_x; SN[4] = by_y; SN[5] = by_z; SN[6] = bzx; SN[7] = bzy; SN[8] = bzz;
+  basisN(TQ, 4);
   // world = B * conj(A)
   T4[0] = -TQ[0]; T4[1] = -TQ[1]; T4[2] = -TQ[2]; T4[3] = TQ[3];
   qmul(TQ, 8, TQ, 4, T4, 0); // upper world rotation
   // local upper = conj(parentWorld) * upperWorld
   qconjMul(TQ, 12, q, par * 4, TQ, 8);
-  qslerpInto(lq, u * 4, TQ, 12, weight);
+  SN[9] = weight;
+  slerpN(lq, u * 4, TQ, 12);
   // Lower bone: rotate its current world direction onto w.
-  const b2 = hyp3(l2x, l2y, l2z);
-  qrot(TV, 3, TQ, 8, l2x / b2, l2y / b2, l2z / b2); // lower bind dir rotated by upper world (local rot = identity)
-  qFromTo(TQ, 4, TV[3], TV[4], TV[5], wx, wy, wz);
+  const b2 = Math.sqrt(l2x * l2x + l2y * l2y + l2z * l2z);
+  SN[0] = l2x / b2; SN[1] = l2y / b2; SN[2] = l2z / b2;
+  rotN(TV, 3, TQ, 8); // lower bind dir rotated by upper world (local rot = identity)
+  SN[0] = TV[3]; SN[1] = TV[4]; SN[2] = TV[5]; SN[3] = wx; SN[4] = wy; SN[5] = wz;
+  fromToN(TQ, 4);
   // lower world = fromTo * upperWorld ; local lower = conj(upperWorld) * lowerWorld
   qmul(TQ, 0, TQ, 4, TQ, 8);
   qconjMul(TQ, 4, TQ, 8, TQ, 0);
-  qslerpInto(lq, l * 4, TQ, 4, weight);
+  SN[9] = weight;
+  slerpN(lq, l * 4, TQ, 4);
   if (lock > 0.001) {
     // End bone keeps its pose Euler as a body-space orientation (e.g. flat foot, vertical knuckle hand).
     // Needs the blended lower world: recompute from the (possibly partial) locals.
     qmul(TQ, 8, q, par * 4, lq, u * 4);
     qmul(TQ, 12, TQ, 8, lq, l * 4);
-    eulerToQuat(TQ, 0, pose.v[e * 3], pose.v[e * 3 + 1], pose.v[e * 3 + 2]);
+    eulerAt(TQ, 0, v, e * 3);
     if (e === B.handL) qmul(TQ, 0, TQ, 0, ARM_FIX_L, 0); else if (e === B.handR) qmul(TQ, 0, TQ, 0, ARM_FIX_R, 0);
     qconjMul(TQ, 4, TQ, 12, TQ, 0);
-    qslerpInto(lq, e * 4, TQ, 4, Math.min(1, lock));
+    SN[9] = Math.min(1, lock);
+    slerpN(lq, e * 4, TQ, 4);
   }
 }
 
@@ -513,49 +652,92 @@ const PROBES: [number, number, number, number, number][] = [
 ];
 /** Lowest point of the posed body above the body-space ground plane (negative = below). */
 export function lowestPoint(fk: FKState, m: Morph): number {
+  lowestPointTo(fk, m, AT, 0);
+  return AT[0];
+}
+/** lowestPoint written to out[o]: the form for per-frame callers (a returned number is boxed unless the call is inlined). */
+export function lowestPointTo(fk: FKState, m: Morph, out: Float64Array, o: number): void {
   let min = Infinity;
   for (let i = 0; i < PROBES.length; i++) {
     const pr = PROBES[i], bone = pr[0], x = pr[1], y = pr[2], z = pr[3], r = pr[4]; // indexed: no iterator per probe
     const sx = m.scale[bone * 3] * m.size, sy = m.scale[bone * 3 + 1] * m.size, sz = m.scale[bone * 3 + 2] * m.size;
-    qrot(TV, 6, fk.q, bone * 4, x * sx, y * sy, z * sz);
+    SN[0] = x * sx; SN[1] = y * sy; SN[2] = z * sz;
+    rotN(TV, 6, fk.q, bone * 4);
     const yy = fk.p[bone * 3 + 1] + TV[7] - r * Math.max(sx, sz);
     if (yy < min) min = yy;
   }
-  return min;
+  out[o] = min;
 }
 
 /** Body-space world position of a point given in a bone's local (bind-aligned) frame, unit scale. */
 export function bonePoint(fk: FKState, m: Morph, bone: number, x: number, y: number, z: number, out: Float32Array, o = 0) {
   const s = m.size;
-  qrot(out, o, fk.q, bone * 4, x * s * m.scale[bone * 3], y * s * m.scale[bone * 3 + 1], z * s * m.scale[bone * 3 + 2]);
+  SN[0] = x * s * m.scale[bone * 3]; SN[1] = y * s * m.scale[bone * 3 + 1]; SN[2] = z * s * m.scale[bone * 3 + 2];
+  rotN(out, o, fk.q, bone * 4);
   out[o] += fk.p[bone * 3]; out[o + 1] += fk.p[bone * 3 + 1]; out[o + 2] += fk.p[bone * 3 + 2];
 }
 
 // ---------------------------------------------------------------------------
 // Skin matrices: world = body transform ∘ FK, packed as 4 RGBA texels per bone
 // ---------------------------------------------------------------------------
-export const PARAM_TEXEL = BONE_COUNT * 4; // first per-chimp parameter texel (P0..P7)
+// One row of the bone texture per animal, four floats to a texel. This is the row ABI: the layout below is the only
+// place a texel index is written. Shaders and the layer import ROW and never repeat a number.
+/** Version of the row layout. 2: 33 bones, 14 parameter texels, 7 expression texels, 7 reserved for the environment. */
+export const ROW_ABI = 2;
+/** First parameter texel: the bone matrices fill the texels before it, four per bone. */
+export const PARAM_TEXEL = BONE_COUNT * 4;
 /**
- * Texels per animal: 124 of bone matrices, then the parameter texels the creature layer writes (creatures.ts
- * writeParams) and material.ts reads. P0 fur colour and graying; P1 skin colour, mottle and grin; P2 coat (−1 sleek ..
- * 1 on end, stage W8), swelling or tail tuft, beard, bald; P3 dim, mouth, eyes closed, fade; P4 iris yaw and pitch,
- * brow, lip press; P5 hand and foot pigment, the young iris, the upper lid's droop (W8), upper teeth cover; P6 (texel
- * 130) belly, flank, breath, groomer slot + 1 (0 if none). P7 holds the world-space comb stroke scaled by
- * contact pressure and the supporting palm's pressure. Only read while linked.
+ * Texel of each block in a row. P0..P7 are what the creature layer has always written (creatures.ts writeParams) and
+ * material.ts reads: P0 fur colour and graying; P1 skin colour, mottle and grin; P2 coat (−1 sleek .. 1 on end),
+ * swelling or tail tuft, beard, bald; P3 dim, mouth, eyes closed, fade; P4 iris yaw and pitch, brow, lip press; P5 hand
+ * and foot pigment, the young iris, the upper lid's droop, upper teeth cover; P6 belly, flank, breath, groomer slot + 1
+ * (0 if none); P7 the world-space comb stroke scaled by contact pressure and the supporting palm's pressure, only read
+ * while linked. P8..P13 are new in ABI 2 and 0 until their writers land: P8 body-space acceleration and infant rock,
+ * P9 local wind and speed slip, P10 wet, mud, dust, P11 per-eye gaze, P12 pupils and tear film, P13 iris tone, sclera,
+ * elder, family. A shader term that reads one of them must be exactly neutral at 0. F0..F6 hold the FACS_COUNT
+ * expression weights, four to a texel. ENV0..ENV6 belong to the environment and are kept at 0 here.
  */
-export const ROW_TEXELS = 132;
+export const ROW = {
+  P0: PARAM_TEXEL, P1: PARAM_TEXEL + 1, P2: PARAM_TEXEL + 2, P3: PARAM_TEXEL + 3, P4: PARAM_TEXEL + 4, P5: PARAM_TEXEL + 5, P6: PARAM_TEXEL + 6, P7: PARAM_TEXEL + 7,
+  P8: PARAM_TEXEL + 8, P9: PARAM_TEXEL + 9, P10: PARAM_TEXEL + 10, P11: PARAM_TEXEL + 11, P12: PARAM_TEXEL + 12, P13: PARAM_TEXEL + 13,
+  F0: PARAM_TEXEL + 14,
+  ENV0: PARAM_TEXEL + 21,
+} as const;
+/** Expression weights in a row: 26 channels and 2 reserved, in F0..F6. */
+export const FACS_COUNT = 28;
+/** The expression channels in row order. This order is shared with the asset files, whose `facs` list must equal it. */
+export const FACS_NAMES = [
+  'AU01_02_browRaise', 'AU06_cheekRaise_L', 'AU06_cheekRaise_R', 'AU09_noseWrinkle', 'AU10_upperLipRaise_L', 'AU10_upperLipRaise_R',
+  'AU12_cornerPull_L', 'AU12_cornerPull_R', 'AU16_lowerLipDepress_L', 'AU16_lowerLipDepress_R', 'AU17_chinRaise', 'AU22_lipFunnel',
+  'AU24_lipPress', 'AU25_lipsPart', 'AU27_mouthStretch', 'AU28_lipSuck', 'AU160_lowerLipRelax', 'LID_blink_L', 'LID_blink_R',
+  'LID_sleepDroop_L', 'LID_sleepDroop_R', 'AU19_tongueProtrude', 'AU26_jawDrop', 'jawLateral', 'earFlick_L', 'earFlick_R',
+  'reserved', 'reserved',
+] as const;
+/** Texels per animal. */
+export const ROW_TEXELS = ROW.ENV0 + 7;
 
+// The body frame's origin and ground lift (x, y, z, lift) for the entry points below that take loose numbers.
+const AT = new Float64Array(4);
 /**
  * Write skin matrices for one animal into a float RGBA row.
  * bodyQ/bodyP: body frame in world; lift: vertical offset in body space (ground snap).
  */
 export function writeSkin(fk: FKState, m: Morph, bodyQ: Float32Array, bx: number, by: number, bz: number, lift: number, row: Float32Array, rowOffset: number, pose: Pose) {
-  const size = m.size;
+  AT[0] = bx; AT[1] = by; AT[2] = bz; AT[3] = lift;
+  writeSkinAt(fk, m, bodyQ, AT, row, rowOffset, pose);
+}
+/**
+ * writeSkin with the body's origin and lift read from `at` (x, y, z, lift). The form for per-frame callers: only
+ * arrays and integers cross the call, where four loose numbers would each be boxed on the way in.
+ */
+export function writeSkinAt(fk: FKState, m: Morph, bodyQ: Float32Array, at: Float64Array, row: Float32Array, rowOffset: number, pose: Pose) {
+  const size = m.size, bx = at[0], by = at[1], bz = at[2], lift = at[3];
   const v = pose.v;
   for (let i = 0; i < BONE_COUNT; i++) {
     qmul(TQ, 0, bodyQ, 0, fk.q, i * 4);
     const qx = TQ[0], qy = TQ[1], qz = TQ[2], qw = TQ[3];
-    qrot(TV, 0, bodyQ, 0, fk.p[i * 3], fk.p[i * 3 + 1] + lift, fk.p[i * 3 + 2]);
+    SN[0] = fk.p[i * 3]; SN[1] = fk.p[i * 3 + 1] + lift; SN[2] = fk.p[i * 3 + 2];
+    rotN(TV, 0, bodyQ, 0);
     const px = TV[0] + bx, py = TV[1] + by, pz = TV[2] + bz;
     let sx = m.scale[i * 3] * size, sy = m.scale[i * 3 + 1] * size, sz = m.scale[i * 3 + 2] * size;
     if (i === B.lipU || i === B.lipL) {
@@ -582,8 +764,14 @@ export function writeSkin(fk: FKState, m: Morph, bodyQ: Float32Array, bx: number
 
 /** World position + rotation of a bone after writeSkin-style body transform (for props, carry, labels). */
 export function boneWorld(fk: FKState, bodyQ: Float32Array, bx: number, by: number, bz: number, lift: number, bone: number, outP: Float32Array, outQ: Float32Array) {
-  qrot(outP, 0, bodyQ, 0, fk.p[bone * 3], fk.p[bone * 3 + 1] + lift, fk.p[bone * 3 + 2]);
-  outP[0] += bx; outP[1] += by; outP[2] += bz;
+  AT[0] = bx; AT[1] = by; AT[2] = bz; AT[3] = lift;
+  boneWorldAt(fk, bodyQ, AT, bone, outP, outQ);
+}
+/** boneWorld with the body's origin and lift read from `at` (x, y, z, lift): the form for per-frame callers, as writeSkinAt. */
+export function boneWorldAt(fk: FKState, bodyQ: Float32Array, at: Float64Array, bone: number, outP: Float32Array, outQ: Float32Array) {
+  SN[0] = fk.p[bone * 3]; SN[1] = fk.p[bone * 3 + 1] + at[3]; SN[2] = fk.p[bone * 3 + 2];
+  rotN(outP, 0, bodyQ, 0);
+  outP[0] += at[0]; outP[1] += at[1]; outP[2] += at[2];
   qmul(outQ, 0, bodyQ, 0, fk.q, bone * 4);
 }
 
@@ -616,7 +804,7 @@ function rotA(out: Float32Array, oo: number, q: Float32Array, qo: number, v: Flo
   out[oo + 1] = y + qw * ty + qz * tx - qx * tz;
   out[oo + 2] = z + qw * tz + qx * ty - qy * tx;
 }
-/** qFromBasis on the GD basis. */
+/** basisN on the GD basis. */
 function basisA(out: Float32Array, o: number) {
   const m00 = GD[0], m10 = GD[1], m20 = GD[2], m01 = GD[3], m11 = GD[4], m21 = GD[5], m02 = GD[6], m12 = GD[7], m22 = GD[8];
   const trace = m00 + m11 + m22;
@@ -634,7 +822,7 @@ function basisA(out: Float32Array, o: number) {
     out[o + 3] = (m10 - m01) / s; out[o] = (m02 + m20) / s; out[o + 1] = (m12 + m21) / s; out[o + 2] = 0.25 * s;
   }
 }
-/** qslerpInto with the weight read from t[to]. */
+/** Normalized lerp of q toward b by the weight in t[to]. */
 function nlerpA(q: Float32Array, o: number, b: Float32Array, bo: number, t: Float64Array, to: number) {
   const k = t[to], sign = q[o] * b[bo] + q[o + 1] * b[bo + 1] + q[o + 2] * b[bo + 2] + q[o + 3] * b[bo + 3] < 0 ? -k : k, s = 1 - k;
   const x = q[o] * s + b[bo] * sign, y = q[o + 1] * s + b[bo + 1] * sign, z = q[o + 2] * s + b[bo + 2] * sign, w = q[o + 3] * s + b[bo + 3] * sign;

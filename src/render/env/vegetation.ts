@@ -1,10 +1,12 @@
+import { casterSources } from './cells';
+import { MAX_VINES, MAX_FRUIT_DROPS, type DynamicsQueries, type WoodQueries, type VineAnchors, type FruitEvents } from './env-contract';
 import * as THREE from 'three';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { simplex2d } from 'math/noise';
 import type { Quality, Tree, World } from '../../types';
 import type { DrawnAct } from '../creatures/drawn';
 import { hash01 } from '../creatures/util';
-import { BARK_MEAN, MAX_FEED, WATER_LEVEL, HEIGHT_HALF, prefixUploader, ScalarUniform, Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
+import { surfaceOptions, BARK_MEAN, MAX_FEED, WATER_LEVEL, HEIGHT_HALF, prefixUploader, ScalarUniform, Owner, foliageDepthMaterial, patchMaterial, rng, type SharedUniforms } from './shared';
 import { FIELD_GROUND_HALF, type Terrain } from './terrain';
 import { createBarkTextures, createLeafAtlas, createLeafDetail, shootHull } from './textures';
 import { POINT, type PoseSnapshot } from './camera-rules';
@@ -183,6 +185,7 @@ export function shadowRings(kind: CulledKind, culler: Culler, proxy: THREE.Buffe
   near.frustumCulled = false;
   near.castShadow = true;
   near.userData.shadowOnly = true;
+  casterSources.set(near, kind.colour);
   near.customDepthMaterial = far.customDepthMaterial;
   near.count = 0;
   let held = 0;
@@ -340,7 +343,7 @@ export interface FeedSource {
   getPosition(id: number, out: THREE.Vector3): boolean;
 }
 
-interface Limb { a: THREE.Vector3; b: THREE.Vector3; r: number; endRadius?: number }
+interface Limb { lobeRadius?: number; a: THREE.Vector3; b: THREE.Vector3; r: number; endRadius?: number }
 export interface RootFin { angle: number; amplitude: number; height: number }
 interface BoleSurface { heights: number[]; radii: Float32Array; sides: number }
 interface Bole {
@@ -445,7 +448,19 @@ export function toeShear(terrain: GroundHeight, bx: number, bz: number, angle: n
 // Indexed rings store two RGBA texels per vertex (position/U, normal/V).
 // Only the vertex stage reads this immutable window-local buffer. aCrown
 // is the culler's shared depth tag stream, here a base vertex offset.
-const SWEEP_WIDTH = 1024;
+export const SWEEP_WIDTH = 1024;
+// Attributes and indices differ between colour, inner and sparse shadow twins.
+// Keep their common immutable source independent of material replacement.
+export interface SweepDescriptor {
+  readonly texture: THREE.DataTexture;
+  readonly stride: number;
+  readonly sides: number;
+  readonly bounds: THREE.Sphere;
+  readonly reduced: THREE.BufferAttribute;
+}
+const sweeps = new WeakMap<THREE.BufferGeometry, SweepDescriptor>();
+export function sweepDescriptor(geometry: THREE.BufferGeometry) { return sweeps.get(geometry); }
+
 function sweepIndices(sides: number, rings: number[], stride: number) {
   const indices: number[] = [];
   for (let j = 1; j < rings.length; j++) for (let i = 0; i < sides; i += stride) {
@@ -503,6 +518,7 @@ function bakeSweep(sweep: Sweep, sides: number, data: Float32Array, first: numbe
 
 function sweepMaterial<T extends THREE.MeshStandardMaterial | THREE.MeshDepthMaterial>(base: T, texture: THREE.DataTexture): T {
   const mat = base.clone() as T;
+  surfaceOptions.set(mat, surfaceOptions.get(base) ?? {});
   mat.customProgramCacheKey = () => base.customProgramCacheKey()+':sweep';
   mat.onBeforeCompile = (shader,renderer) => {
     base.onBeforeCompile(shader,renderer);
@@ -525,13 +541,21 @@ function sweepMaterial<T extends THREE.MeshStandardMaterial | THREE.MeshDepthMat
   return mat;
 }
 
+function branchIndex(treeId: number, seed: number, count: number) {
+  const h = Math.abs(Math.sin(seed * 12.9898 + treeId * 78.233) * 43758.5453) % 1;
+  return Math.floor(h * count) % count;
+}
+
+function branchFraction(treeId: number, seed: number) {
+  const h2 = Math.abs(Math.sin(seed * 39.3468 + treeId * 11.135) * 24634.6345) % 1;
+  return 0.45 + h2 * 0.4;
+}
+
 export function selectedBranch(list: readonly Limb[] | undefined, treeId: number, seed: number,
   out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean {
-  if (!list || !list.length) return false;
-  const h = Math.abs(Math.sin(seed * 12.9898 + treeId * 78.233) * 43758.5453) % 1;
-  const h2 = Math.abs(Math.sin(seed * 39.3468 + treeId * 11.135) * 24634.6345) % 1;
-  const limb = list[Math.floor(h * list.length) % list.length];
-  const t = 0.45 + h2 * 0.4;
+  if (!list?.length || !Number.isFinite(seed) || !Number.isFinite(treeId)) return false;
+  const limb = list[branchIndex(treeId, seed, list.length)];
+  const t = branchFraction(treeId, seed);
   out.copy(limb.a).lerp(limb.b, t);
   outCenter?.copy(out);
   out.y += limb.r + 0.04;
@@ -552,7 +576,9 @@ export function crownTag(slot: number, radius: number) {
   return -(4096 * slot + q);
 }
 
-export interface Vegetation {
+export interface Vegetation extends WoodQueries, DynamicsQueries {
+  readonly contacts: ContactStamp;
+  beginDynamics(serial: number, x: number, z: number, rate: number, reset: boolean): void;
   canopy: THREE.Group; group: THREE.Group;
   treeAnchor(treeId: number, out: THREE.Vector3): boolean;
   /** A point on top of one of the tree's crown limbs; seed (e.g. chimp id) picks the limb and spot. */
@@ -672,6 +698,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   cropTexture.generateMipmaps = false;
   cropTexture.needsUpdate = true;
   const fruitTint = new ScalarUniform(1);
+  surfaceOptions.set(leafMaterial, { ...surfaceOptions.get(leafMaterial), crop: { map: cropTexture, strength: fruitTint } });
   leafMaterial.onBeforeCompile = ((base) => (shader: THREE.WebGLProgramParametersWithUniforms, renderer: THREE.WebGLRenderer) => {
     base.call(leafMaterial, shader, renderer);
     shader.uniforms.uCrop = { value: cropTexture };
@@ -726,6 +753,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   const fruitGlow = new ScalarUniform(0.2);
   const fruitScale = new ScalarUniform(1);
   const fruitMin = { value: new THREE.Vector4(0, 0, 0, 1) };
+  surfaceOptions.set(fruitMaterial, { ...surfaceOptions.get(fruitMaterial), fruit: { glow: fruitGlow, scale: fruitScale, min: fruitMin } });
   fruitMaterial.onBeforeCompile = ((base) => (shader: THREE.WebGLProgramParametersWithUniforms, renderer: THREE.WebGLRenderer) => {
     base.call(fruitMaterial, shader, renderer);
     shader.uniforms.uFruitGlow = fruitGlow;
@@ -976,7 +1004,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     }
   }
 
-  function buildTree(x: number, z: number, heightM: number, canopyR: number, arch: Architecture, simTree: Tree | null): Placed {
+  function* buildTree(x: number, z: number, heightM: number, canopyR: number, arch: Architecture, simTree: Tree | null): Generator<void,Placed,void> {
     const g = terrain.height(x, z);
     const H = Math.max(5, heightM);
     const R = Math.max(1.8, canopyR * arch.width);
@@ -1000,6 +1028,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     if (simTree) trunkByTree.set(simTree.id, bole);
     allTrunks.push(x, z, girth, trunkTop.y);
 
+    if (field && simTree) yield;
     // Crown lobes by form.
     const lobes: Lobe[] = [];
     const n = arch.lobes;
@@ -1018,6 +1047,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     }
     if (arch.form !== 'column' && arch.form !== 'narrow') lobes.push({ x: trunkTop.x, y: crownBase + depth * (arch.form === 'umbrella' ? 0.8 : 0.72), z: trunkTop.z, r: R * 0.5, flat: arch.form === 'umbrella' ? 0.42 : 0.7 });
     for (const l of lobes) allLobes.push(l.x, l.y, l.z, l.r, l.flat);
+    if (field && simTree) yield;
     // Keep-clear object: trunk capsule base → crown base, crown bound from the lobes (flattened lobes count
     // part of their radius vertically).
     const lobeBound: number[] = [];
@@ -1035,6 +1065,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       cylinder(trunks, x + lx * 0.45, midY - 0.1, z + lz * 0.45, trunkTop.x, trunkTop.y, trunkTop.z, girth * 0.7, color, treeObj, girth, lower - 0.1);
     }
 
+    if (field && simTree) yield;
     // Limbs leave the upper bole at staggered heights, kink upward at a knee, then fork into the lobe.
     color.multiplyScalar(0.92);
     const axes = simTree && sweepWood ? [] as Limb[] : undefined;
@@ -1048,7 +1079,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       const kx = THREE.MathUtils.lerp(sx, lobe.x, 0.55), kz = THREE.MathUtils.lerp(sz, lobe.z, 0.55);
       const ky = THREE.MathUtils.lerp(sy, ly, 0.35) + depth * 0.06;
       const w = girth * (0.26 + 0.14 / Math.sqrt(n));
-      const arm = { a: new THREE.Vector3(kx,ky,kz), b: new THREE.Vector3(lobe.x,ly,lobe.z), r: w*0.7 };
+      const arm = { a: new THREE.Vector3(kx,ky,kz), b: new THREE.Vector3(lobe.x,ly,lobe.z), r: w*0.7, lobeRadius: lobe.r };
       branchList.push(arm);
       if (sweepWood) {
         const base = boleAt(bole,sy,0,new THREE.Vector4());
@@ -1070,6 +1101,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       }
     }
 
+    if (field && simTree) yield;
     // Leaf clumps on each lobe's shell; tints vary per clump (old leaves, new flush, dappled).
     // Per-tree variation so neighbouring crowns of one species still read as individuals from above.
     // Neutral retains strong greens. Leave room for the bronze flush on the upper shell.
@@ -1107,6 +1139,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     }
     terminals.length = 0;
 
+    if (field && simTree) yield;
     // Buttresses: large figs and Pterygota flare into plank roots chimps drum on.
     if (flared) {
       const fins_ = 3 + Math.floor(rand() * 3 + arch.buttress * 2);
@@ -1169,6 +1202,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       lianaCurves.push({ obj: treeObj, curve: new THREE.QuadraticBezierCurve3(new THREE.Vector3(a.x, ay, a.z), mid, new THREE.Vector3(b.x, by, b.z)), radius: 0.03 + rand() * 0.03 });
     }
 
+    if (field && simTree) yield;
     // Fruit slots: upper outer shell for legibility from above, trunk for cauliflorous species.
     if (simTree) {
       const start = fruitSlots.length;
@@ -1253,7 +1287,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     // --- Simulated food trees.
     for (const tree of world.trees) {
       const arch = architecture(tree.species);
-      const placed = buildTree(tree.position[0], tree.position[2], tree.height, tree.canopy, arch, tree);
+      const placed = yield* buildTree(tree.position[0], tree.position[2], tree.height, tree.canopy, arch, tree);
       anchors.set(tree.id, placed.anchor);
       occupied.push({ x: tree.position[0], z: tree.position[2], r: Math.max(2, tree.canopy * arch.width * 0.6) });
       for (let k = 0; k < 2; k++) {
@@ -1273,7 +1307,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       const h = inner ? 6 + random() * 9 : 14 + random() * 12;
       const c = inner ? 2 + random() * 2 : 3.5 + random() * 3.5;
       if (!free(x, z, c * 0.5)) continue;
-      buildTree(x, z, h, c, inner ? { ...arch, buttress: arch.buttress * 0.3 } : arch, null);
+      yield* buildTree(x, z, h, c, inner ? { ...arch, buttress: arch.buttress * 0.3 } : arch, null);
       occupied.push({ x, z, r: c * 0.5 });
       made++;
     }
@@ -1293,20 +1327,20 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       placeHerb(random, x, z);
     }
   } else {
+    yield;
     // --- Field window: simulated food trees within reach, each from its own id.
-    let n = 0;
     for (const tree of field.trees) {
       if (Math.hypot(tree.position[0] - ox, tree.position[2] - oz) > FIELD_TREE_REACH) continue;
       rand = rng(tileSeed(field.seed, tree.id, 7, 21));
       const arch = architecture(tree.species);
-      const placed = buildTree(tree.position[0], tree.position[2], tree.height, tree.canopy, arch, tree);
+      const placed = yield* buildTree(tree.position[0], tree.position[2], tree.height, tree.canopy, arch, tree);
       anchors.set(tree.id, placed.anchor);
       occupied.push({ x: tree.position[0], z: tree.position[2], r: Math.max(2, tree.canopy * arch.width * 0.6) });
       for (let k = 0; k < 2; k++) {
         const a = rand() * Math.PI * 2, d = tree.canopy * (0.3 + rand() * 0.7);
         shaftSites.push(new THREE.Vector3(tree.position[0] + Math.cos(a) * d, 0, tree.position[2] + Math.sin(a) * d));
       }
-      if (++n % 6 === 0) yield;
+      yield;
     }
     // Filler stand per 64 m tile: a midstory (~65%) and non-food canopy trees (design assumption: with the food trees
     // this gives ~120 stems per hectare that the camera reads as a closed forest, like the compressed map's stand).
@@ -1324,9 +1358,9 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         if (terrain.riverDistance(x, z) < terrain.river.width + 4 || terrain.trailAt(x, z) > 0.2) continue;
         if (!free(x, z, c * 0.5) || local.some(o => (o.x - x) ** 2 + (o.z - z) ** 2 <= (o.r + c * 0.5) ** 2)) continue;
         rand = r01;
-        buildTree(x, z, h, c, inner ? { ...arch, buttress: arch.buttress * 0.3 } : arch, null);
+        yield* buildTree(x, z, h, c, inner ? { ...arch, buttress: arch.buttress * 0.3 } : arch, null);
         local.push({ x, z, r: c * 0.5 });
-        if (local.length % 8 === 0) yield;
+        if (local.length % 2 === 0) yield;
       }
       yield;
     }
@@ -1336,16 +1370,19 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const inside = (x: number, z: number) => Math.abs(x - ox) <= FIELD_PLANT_REACH && Math.abs(z - oz) <= FIELD_PLANT_REACH;
     for (let tz = uz0; tz <= uz1; tz++) for (let tx = ux0; tx <= ux1; tx++) {
       for (let i = 0; i < 290; i++) {
+        if (i % 128 === 0) yield;
         const r01 = rng(tileSeed(field.seed, tx * 4096 + i, tz, 31));
         const x = (tx + r01()) * FIELD_TILE, z = (tz + r01()) * FIELD_TILE;
         if (inside(x, z)) placeShrub(r01, x, z);
       }
       for (let i = 0; i < 130; i++) {
+        if (i % 128 === 0) yield;
         const r01 = rng(tileSeed(field.seed, tx * 4096 + i, tz, 32));
         const x = (tx + r01()) * FIELD_TILE, z = (tz + r01()) * FIELD_TILE;
         if (inside(x, z)) placeFern(r01, x, z);
       }
       for (let i = 0; i < 430; i++) {
+        if (i % 128 === 0) yield;
         const r01 = rng(tileSeed(field.seed, tx * 4096 + i, tz, 33));
         const x = (tx + r01()) * FIELD_TILE, z = (tz + r01()) * FIELD_TILE;
         if (inside(x, z)) placeHerb(r01, x, z);
@@ -1411,9 +1448,13 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
 
   // --- Flush the scratch lists into instanced meshes (randomised order so quality trimming thins evenly).
   const shuffleRandom = field ? rng(tileSeed(field.seed, Math.round(ox), Math.round(oz), 24)) : random;
-  const shuffle = <T,>(list: T[]) => { for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(shuffleRandom() * (i + 1)); [list[i], list[j]] = [list[j], list[i]]; } return list; };
-  function instanced(geometry: THREE.BufferGeometry, material: THREE.Material, list: Inst[], name: string, cast: boolean, withCrown: boolean, shuffleIt: boolean) {
-    const items = shuffleIt ? shuffle(list) : list;
+  function* instanced(geometry: THREE.BufferGeometry, material: THREE.Material, items: Inst[], name: string, cast: boolean, withCrown: boolean, shuffleIt: boolean) {
+    if (shuffleIt) for (let i = items.length - 1; i > 0; i--) {
+      const j = Math.floor(shuffleRandom() * (i + 1));
+      [items[i], items[j]] = [items[j], items[i]];
+      if (field && (i & 1023) === 0) yield;
+    }
+    if (field) yield;
     const withObj = material === barkMaterial || material === leafMaterial;
     // Per-instance attributes live on the geometry, so tagged batches get their own copy.
     const geo = withCrown || withObj ? owner.own(geometry.clone()) : geometry;
@@ -1421,13 +1462,15 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const crownData = withCrown ? new Float32Array(Math.max(1, items.length) * 4) : null;
     const barkUv = material === barkMaterial ? new Float32Array(Math.max(1, items.length) * 2) : null;
     const objData = withObj ? new Float32Array(Math.max(1, items.length)) : null;
-    items.forEach((item, i) => {
+    for (let i = 0; i < items.length; i++) {
+      if (field && (i & 511) === 0) yield;
+      const item = items[i];
       mesh.setMatrixAt(i, item.m);
       mesh.setColorAt(i, item.c);
       if (crownData && item.crown) crownData.set(item.crown, i * 4);
       if (barkUv && item.barkUv) barkUv.set(item.barkUv, i * 2);
       if (objData) objData[i] = item.obj ?? 0;
-    });
+    }
     if (crownData) geo.setAttribute('aCrown', new THREE.InstancedBufferAttribute(crownData, 4));
     if (barkUv) geo.setAttribute('aBarkUv', new THREE.InstancedBufferAttribute(barkUv, 2));
     if (objData) geo.setAttribute('aObj', new THREE.InstancedBufferAttribute(objData, 1));
@@ -1436,28 +1479,39 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     mesh.count = items.length;
     mesh.castShadow = cast; mesh.receiveShadow = true;
     mesh.name = name;
-    mesh.computeBoundingSphere();
+    if (field) {
+      // Preserve Three's serial sphere union, including the float32
+      // transform round trip, while allowing large clump batches to pause.
+      if (!geo.boundingSphere) geo.computeBoundingSphere();
+      const sphere = new THREE.Sphere(), matrix = new THREE.Matrix4();
+      mesh.boundingSphere = new THREE.Sphere();
+      for (let i = 0; i < items.length; i++) {
+        if ((i & 511) === 0) yield;
+        mesh.getMatrixAt(i,matrix);
+        mesh.boundingSphere.union(sphere.copy(geo.boundingSphere!).applyMatrix4(matrix));
+      }
+    } else mesh.computeBoundingSphere();
     mesh.userData.total = items.length;
     return mesh;
   }
-  const trunkMesh = instanced(trunkGeometry, barkMaterial, trunks, 'trunks', true, false, false);
-  const limbMesh = instanced(limbGeometry, barkMaterial, limbs, 'limbs', true, false, false);
-  const twigMesh = instanced(kit.twigGeometry, barkMaterial, twigs, 'twigs', true, false, false);
-  const finMesh = instanced(finGeometry, barkMaterial, fins, 'buttresses', true, false, false);
+  const trunkMesh = yield* instanced(trunkGeometry, barkMaterial, trunks, 'trunks', true, false, false);
+  const limbMesh = yield* instanced(limbGeometry, barkMaterial, limbs, 'limbs', true, false, false);
+  const twigMesh = yield* instanced(kit.twigGeometry, barkMaterial, twigs, 'twigs', true, false, false);
+  const finMesh = yield* instanced(finGeometry, barkMaterial, fins, 'buttresses', true, false, false);
   if (field) yield;
   const crownMeshes: THREE.InstancedMesh[] = [];
   for (let i = 0; i < crowns.length; i++) {
-    const mesh = instanced(crownGeometries[i], leafMaterial, crowns[i], `crowns-${i}`, true, true, true);
+    const mesh = yield* instanced(crownGeometries[i], leafMaterial, crowns[i], `crowns-${i}`, true, true, true);
     mesh.customDepthMaterial = leafDepth;
     crownMeshes.push(mesh);
     if (field) yield;
   }
   // E: shrubs register colour-only, like ferns and herbs. Their caster was always hidden (quality setup), yet the
   // culler still built a shadow twin, its streams and a near/far split for it, and repacked them every view.
-  const shrubMesh = instanced(shrubGeometry, shrubMaterial, shrubs, 'shrubs', false, true, true);
-  const frondMesh = instanced(frond, plantMaterial, fronds, 'ferns', false, false, true);
-  const herbMesh = instanced(herb, plantMaterial, herbs, 'herbs', false, false, true);
-  const rootLitterMesh = instanced(kit.rootLitterGeo, kit.rootLitterMaterial, rootLitters, 'root-litter', false, false, false);
+  const shrubMesh = yield* instanced(shrubGeometry, shrubMaterial, shrubs, 'shrubs', false, true, true);
+  const frondMesh = yield* instanced(frond, plantMaterial, fronds, 'ferns', false, false, true);
+  const herbMesh = yield* instanced(herb, plantMaterial, herbs, 'herbs', false, false, true);
+  const rootLitterMesh = yield* instanced(kit.rootLitterGeo, kit.rootLitterMaterial, rootLitters, 'root-litter', false, false, false);
   group.add(trunkMesh, limbMesh, twigMesh, finMesh, shrubMesh, frondMesh, herbMesh, rootLitterMesh);
   canopy.add(...crownMeshes);
   if (field) yield;
@@ -1489,40 +1543,59 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     mesh.castShadow = mesh.receiveShadow = true;
     mesh.name = name;
     const m = new THREE.Matrix4();
+    if (field) yield;
     for (let i = 0; i < list.length; i++) {
       slots[i] = list[i].obj;
       offsets[i] = stride*i;
       bakeSweep(list[i],sides,data,offsets[i],m);
       mesh.setMatrixAt(i,m);
       mesh.setColorAt(i,list[i].tint);
-      if (field && i%96 === 95) yield;
+      if (field && (i === 0 || i%4 === 3)) yield;
     }
     group.add(mesh);
-    register(culler.add(mesh,{ pad: 0.15 }), () => {
+    const reduced = new THREE.Uint16BufferAttribute(sweepIndices(sides, sides === 20 ? [0,3,5,6] : [0,3,6], 2), 1);
+    const descriptor = { texture, stride, sides, bounds: geometry.boundingSphere, reduced };
+    if (field) yield;
+    const kind = yield* culler.addSteps(mesh, { pad: 0.15 });
+    if (field) yield;
+    sweeps.set(geometry, descriptor);
+    if (kind.shadow) sweeps.set(kind.shadow.geometry, descriptor);
+    register(kind, () => {
       const proxy = new THREE.BufferGeometry();
       proxy.setAttribute('position',geometry.attributes.position);
-      proxy.setIndex(sweepIndices(sides,name === 'boles' ? [0,3,5,6] : [0,3,6],2));
+      proxy.boundingSphere = descriptor.bounds;
+      proxy.setIndex(reduced);
+      sweeps.set(proxy, descriptor);
       return proxy;
     });
   }
   yield* addSweeps(boles,20,'boles');
   yield* addSweeps(knees,8,'knees');
   // Alpha-tested foliage draws after opaque surfaces (Apple GPUs can defer hidden opaque fragments, not tested ones).
-  register(culler.add(trunkMesh, { pad: 0.5 }), () => woodProxy(8,0.7));
-  register(culler.add(limbMesh, { pad: 1 }), () => woodProxy(5,0.55));
-  register(culler.add(twigMesh, { pad: 1 }), () => woodProxy(4,TWIG_TIP));
-  register(culler.add(finMesh, { pad: 0.3 }), () => buttressGeometry(2));
+  if (field) yield;
+  register(yield* culler.addSteps(trunkMesh, { pad: 0.5 }), () => woodProxy(8,0.7));
+  if (field) yield;
+  register(yield* culler.addSteps(limbMesh, { pad: 1 }), () => woodProxy(5,0.55));
+  if (field) yield;
+  register(yield* culler.addSteps(twigMesh, { pad: 1 }), () => woodProxy(4,TWIG_TIP));
+  if (field) yield;
+  register(yield* culler.addSteps(finMesh, { pad: 0.3 }), () => buttressGeometry(2));
   if (field) yield;
   for (const [cell,mesh] of crownMeshes.entries()) {
-    register(culler.add(mesh, { pad: 1.56 }), () => shadowLobe(cell,5,shootCoverage(leafMaterial.map!,cell)));
+    const kind = yield* culler.addSteps(mesh, { pad: 1.56 });
+    if (field) yield;
+    register(kind, () => shadowLobe(cell,5,shootCoverage(leafMaterial.map!,cell)));
     mesh.renderOrder = 1;
     if (field) yield;
   }
-  culler.add(shrubMesh, { pad: 1, maxDist: SHRUB_FAR });
+  yield* culler.addSteps(shrubMesh, { pad: 1, maxDist: SHRUB_FAR });
   const shadowBatches = Array.from(rings.values());
-  culler.add(frondMesh, { pad: 0.5, maxDist: PLANT_FAR });
-  culler.add(herbMesh, { pad: 0.5, maxDist: PLANT_FAR });
-  culler.add(rootLitterMesh, { pad: 0.3, maxDist: PLANT_FAR });
+  if (field) yield;
+  yield* culler.addSteps(frondMesh, { pad: 0.5, maxDist: PLANT_FAR });
+  if (field) yield;
+  yield* culler.addSteps(herbMesh, { pad: 0.5, maxDist: PLANT_FAR });
+  if (field) yield;
+  yield* culler.addSteps(rootLitterMesh, { pad: 0.3, maxDist: PLANT_FAR });
   for (const mesh of [shrubMesh, frondMesh, herbMesh, rootLitterMesh]) mesh.renderOrder = 1;
   if (field) yield;
 
@@ -1531,12 +1604,16 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   if (lianaCurves.length || field) {
     // Each vine is its own keep-clear part of its tree: a capsule end to end, wide enough to hold its sag.
     const P = new THREE.Vector3(), A = new THREE.Vector3(), B = new THREE.Vector3(), L = new THREE.Line3();
+    let vine = 0;
+    const nearest = new THREE.Vector3();
     for (const l of lianaCurves) {
+      if (field && ++vine % 32 === 0) yield;
       l.curve.getPoint(0, A); l.curve.getPoint(1, B); L.set(A, B);
       let dev = 0;
-      for (let k = 1; k < 8; k++) { l.curve.getPoint(k / 8, P); dev = Math.max(dev, L.closestPointToPoint(P, true, new THREE.Vector3()).distanceTo(P)); }
+      for (let k = 1; k < 8; k++) { l.curve.getPoint(k / 8, P); dev = Math.max(dev, L.closestPointToPoint(P, true, nearest).distanceTo(P)); }
       l.obj = addObject(occluders, OBJ_TREE, A.x, A.y, A.z, B.x, B.y, B.z, l.radius + dev, undefined, l.obj) + LIMB_FLAG;
     }
+    if (field) yield;
     const tubes: THREE.BufferGeometry[] = [];
     for (const l of lianaCurves) {
       const tube = new THREE.TubeGeometry(l.curve, 18, l.radius, 4, false);
@@ -1546,9 +1623,32 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       const n = tube.getAttribute('position').count;
       tube.setAttribute('aObj', new THREE.BufferAttribute(new Float32Array(n).fill(l.obj), 1));
       tubes.push(tube);
-      if (field && tubes.length % 40 === 0) yield;
+      if (field) yield;
     }
-    const merged = owner.own(tubes.length ? mergeGeometries(tubes)! : new THREE.BufferGeometry());
+    const merged = owner.own(tubes.length && !field ? mergeGeometries(tubes)! : new THREE.BufferGeometry());
+    if (field && tubes.length) {
+      // All tubes use the same segmentation. Copy whole attributes instead
+      // of BufferGeometryUtils' single synchronous per-element merge.
+      const size = tubes[0].getAttribute('position').count;
+      const indices = tubes[0].index!.array;
+      const count = tubes.length*size;
+      const index = count >= 65536 ? new Uint32Array(indices.length*tubes.length) : new Uint16Array(indices.length*tubes.length);
+      const attrs = Object.keys(tubes[0].attributes);
+      for (const key of attrs) {
+        const width = tubes[0].attributes[key].itemSize;
+        merged.setAttribute(key,new THREE.BufferAttribute(new Float32Array(count*width),width));
+      }
+      yield;
+      for (let i = 0; i < tubes.length; i++) {
+        for (const key of attrs) {
+          const dst = merged.attributes[key];
+          dst.array.set(tubes[i].attributes[key].array, i*size*dst.itemSize);
+        }
+        for (let j = 0; j < indices.length; j++) index[i*indices.length+j] = i*size + indices[j];
+        if ((i & 15) === 15) yield;
+      }
+      merged.setIndex(new THREE.BufferAttribute(index,1));
+    }
     if (!tubes.length) {
       merged.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
       merged.setAttribute('normal', new THREE.Float32BufferAttribute([], 3));
@@ -1568,6 +1668,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
 
   // Fruit: slots are fixed per tree; visible clusters are packed at the front of the instance range so
   // empty trees cost nothing (zero-scale instances would still be vertex-shaded).
+  if (field) yield;
   const fruitObjData = new Float32Array(Math.max(1, fruitSlots.length));
   const fruitObjAttr = new THREE.InstancedBufferAttribute(fruitObjData, 1).setUsage(THREE.DynamicDrawUsage);
   const fruitGeometry_ = field ? owner.own(fruitGeo.clone()) : fruitGeo;
@@ -1583,9 +1684,11 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const uploadMatrices = prefixUploader(fruitMesh.instanceMatrix);
   const uploadSlots = prefixUploader(fruitObjAttr);
   const uploadColours = prefixUploader(fruitMesh.instanceColor!);
+  if (field) yield;
   const trunkList = new Float32Array(allTrunks);
+  const dynamics = new PlantDynamics(lianaCurves);
   const feed = createFeeding(kit, group, uniforms, terrain, trunkList, objByTree, limbsByTree, trunkByTree,
-    field ? FIELD_GROUND_HALF : HEIGHT_HALF, world.seed);
+    field ? FIELD_GROUND_HALF : HEIGHT_HALF, world.seed, dynamics);
 
   // Near-field understory and litter: built here (after everything else draws from the shared random stream) on the
   // compressed map; shared across windows (and added to the scene by the field view) otherwise.
@@ -1598,6 +1701,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const nearMeshes = [...near.meshes, near.litter];
   const litter = near.litter;
 
+  if (field) yield;
   const lobeData = new Float32Array(allLobes);
   function setQuality(quality: Quality) {
     const keep = quality === 'high' ? 1 : quality === 'medium' ? 0.75 : 0.45;
@@ -1706,7 +1810,34 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   }
 
   return {
-    canopy, group, shaftSites,
+    canopy, group, shaftSites, contacts: kit.contacts,
+    beginDynamics(serial, x, z, rate, reset) { dynamics.begin(serial, x, z, rate, reset); },
+    vineAnchors(out) { dynamics.vineAnchors(out); },
+    fruitDrops(out) { dynamics.fruitDrops(out); },
+    fruitSettled(id, x, y, z) { dynamics.fruitSettled(id, x, y, z); },
+    limbInfo(treeId, seed, out) {
+      const list = limbsByTree.get(treeId);
+      const index = list?.length && Number.isFinite(seed) ? branchIndex(treeId, seed, list.length) : -1;
+      const limb = list?.[index];
+      if (!limb || !limb.lobeRadius || !(limb.a.distanceToSquared(limb.b) > 1e-12) ||
+          !Number.isFinite(limb.r + limb.lobeRadius + limb.a.lengthSq() + limb.b.lengthSq())) {
+        out.ax = out.ay = out.az = out.bx = out.by = out.bz = 0;
+        out.radius = out.lobeRadius = out.tipRadius = out.u = 0;
+        out.limbIndex = out.objSlot = -1;
+        return false;
+      }
+      out.ax = limb.a.x; out.ay = limb.a.y; out.az = limb.a.z;
+      out.bx = limb.b.x; out.by = limb.b.y; out.bz = limb.b.z;
+      out.radius = limb.r; out.tipRadius = woodRadius(limb.r, 1);
+      out.lobeRadius = limb.lobeRadius; out.limbIndex = index;
+      out.objSlot = objByTree.get(treeId) ?? -1;
+      out.u = branchFraction(treeId, seed);
+      return true;
+    },
+    branchOffset(_treeId, _seed, out, _u, _previous, tangentDelta) {
+      out.set(0, 0, 0); tangentDelta?.set(0, 0, 0);
+      return false;
+    },
     treeAnchor(treeId, out) {
       const a = anchors.get(treeId);
       if (!a) return false;
@@ -1845,7 +1976,7 @@ function feedIndex(entries: Feeds, count: number, id: number) {
 }
 
 function createScatter(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMaterial'>, group: THREE.Group,
-  terrain: ScatterTerrain, trunks: Float32Array, half: number, seed: number, slots: ReadonlyMap<number, number>) {
+  terrain: ScatterTerrain, trunks: Float32Array, half: number, seed: number, slots: ReadonlyMap<number, number>, dynamics?: PlantDynamics) {
   const offsets = new Map<number, Float64Array>();
   for (const id of slots.keys()) {
     const pieces = new Float64Array(6 * 4);
@@ -1885,10 +2016,15 @@ function createScatter(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMaterial'>,
     }
     for (let i = 0; i < count; i++) if (ids[i] !== last[i]) changed = true;
     if (!changed) return;
-    last.set(ids); lastCount = count; trees = world.trees;
+    dynamics?.startScatter(mesh);
+    const previousSize = lastCount;
+    lastCount = count; trees = world.trees;
     let n = 0;
     for (let i = 0; i < count; i++) {
       const t = treeById(trees, ids[i]), pieces = offsets.get(ids[i]);
+      const previous = last.indexOf(ids[i]);
+      const fresh = previous < 0 || previous >= previousSize;
+      const feeding = entries[feedIndex(entries, count, ids[i])];
       if (!t || !pieces) continue;
       let index = 0;
       while (index < FRUIT_COLOURS.length && !FRUIT_COLOURS[index][0].test(t.species)) index++;
@@ -1899,10 +2035,12 @@ function createScatter(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMaterial'>,
         matrix.elements[0] = matrix.elements[5] = matrix.elements[10] = radius;
         matrix.setPosition(point);
         mesh.setMatrixAt(n, matrix);
+        dynamics?.piece(n, ids[i], j, fresh, feeding.x, t.height + terrain.height(t.position[0],t.position[2]), feeding.z, radius);
         colour.copy(palette[index]).multiplyScalar(pieces[j + 3]);
         mesh.setColorAt(n++, colour);
       }
     }
+    last.set(ids);
     mesh.count = n;
     if (n) colours.needsUpdate = mesh.instanceMatrix.needsUpdate = true;
   };
@@ -1911,8 +2049,8 @@ function createScatter(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMaterial'>,
 export function createFeeding(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMaterial' | 'feedOwner'>, group: THREE.Group,
   uniforms: SharedUniforms, terrain: ScatterTerrain, trunks: Float32Array, slots: ReadonlyMap<number, number>,
   limbs: ReadonlyMap<number, readonly Limb[]>, bases: ReadonlyMap<number, { x: number; z: number; g: number }>,
-  half: number, seed: number): Vegetation['updateFeeding'] {
-  const scatter = createScatter(kit, group, terrain, trunks, half, seed, slots);
+  half: number, seed: number, dynamics?: PlantDynamics): Vegetation['updateFeeding'] {
+  const scatter = createScatter(kit, group, terrain, trunks, half, seed, slots, dynamics);
   const act: DrawnAct = { action: 'forage', targetId: -1, about: false, way: 0 };
   const position = new THREE.Vector3(), anchor = new THREE.Vector3();
   let current = feedEntries(), previous = feedEntries(), previousCount = 0;
@@ -1990,4 +2128,135 @@ export function createFeeding(kit: Pick<VegetationKit, 'fallenGeo' | 'fallenMate
     uniforms.uFeedCount.value = previousCount = used;
     const swap = current; current = previous; previous = swap;
   };
+}
+
+// Window-local visual effects. Until a consumer takes a drop the ordinary
+// scatter stays visible. Existing WebGL scenes need no dynamics subscriber.
+class PlantDynamics implements DynamicsQueries {
+  private serial = 0;
+  private x = 0;
+  private z = 0;
+  private active = false;
+  private readonly spans: { id: number; a: THREE.Vector3; b: THREE.Vector3; r: number; length: number }[];
+  private readonly nearest = new Int32Array(MAX_VINES);
+  private readonly distance = new Float64Array(MAX_VINES);
+  private readonly pieces = Array.from({ length: MAX_FRUIT_DROPS }, () => ({
+    id: -1, tree: -1, piece: -1, slot: -1, radius: 0, pos: new THREE.Vector3(), pending: false,
+  }));
+  private mesh?: THREE.InstancedMesh;
+  private next = 0;
+  dropped = 0;
+
+  constructor(curves: {curve: THREE.Curve<THREE.Vector3>; radius: number}[]) {
+    this.spans = curves.map(({curve, radius}) => {
+      const a = curve.getPoint(0), b = curve.getPoint(1);
+      return { id: Math.floor(placeHash(a.x, a.z, 85) * 0x7fffffff), a, b, r: radius, length: curve.getLength() };
+    });
+  }
+
+  begin(serial: number, x: number, z: number, rate: number, reset: boolean) {
+    this.serial = serial; this.x = x; this.z = z;
+    this.active = rate > 0 && rate <= 180;
+    if (!reset && rate <= 180) return;
+    for (let i = 0; i < this.pieces.length; i++) {
+      const p = this.pieces[i];
+      if (p.id >= 0 && p.slot >= 0) this.scale(p.slot, p.radius);
+      p.id = -1; p.pending = false;
+    }
+  }
+
+  vineAnchors(out: VineAnchors) {
+    out.serial = this.serial;
+    let count = 0;
+    for (let i = 0; this.active && i < this.spans.length; i++) {
+      const a = this.spans[i].a, b = this.spans[i].b;
+      const d = Math.min((a.x-this.x)**2 + (a.z-this.z)**2, (b.x-this.x)**2 + (b.z-this.z)**2);
+      if (d > 625) continue;
+      let j = count;
+      while (j && this.distance[j-1] > d) {
+        if (j < MAX_VINES) { this.distance[j] = this.distance[j-1]; this.nearest[j] = this.nearest[j-1]; }
+        j--;
+      }
+      if (j < MAX_VINES) {
+        this.nearest[j] = i; this.distance[j] = d;
+        count = Math.min(MAX_VINES, count + 1);
+      }
+    }
+    // The caller's retained slots survive a field-window change.
+    for (let i = 0; i < MAX_VINES; i++) {
+      let j = 0;
+      while (j < count && this.spans[this.nearest[j]].id !== out.ids[i]) j++;
+      if (j === count) out.ids[i] = -1;
+    }
+    out.count = count; out.ends.fill(0);
+    for (let k = 0; k < count; k++) {
+      const v = this.spans[this.nearest[k]];
+      let i = out.ids.indexOf(v.id);
+      if (i < 0) i = out.ids.indexOf(-1);
+      out.ids[i] = v.id;
+      v.a.toArray(out.ends, i*8); out.ends[i*8+3] = v.r;
+      v.b.toArray(out.ends, i*8+4); out.ends[i*8+7] = v.length;
+    }
+  }
+
+  startScatter(mesh: THREE.InstancedMesh) {
+    this.mesh = mesh;
+    for (const p of this.pieces) p.slot = -1;
+  }
+
+  piece(slot: number, tree: number, piece: number, fresh: boolean, x: number, y: number, z: number, radius: number) {
+    let free = -1;
+    for (let i = 0; i < this.pieces.length; i++) {
+      const p = this.pieces[i];
+      if (p.id < 0 && !p.pending) { free = i; continue; }
+      if (p.tree === tree && p.piece === piece) {
+        p.slot = slot;
+        if (p.id >= 0) this.scale(slot, 0);
+        return;
+      }
+    }
+    if (!fresh || !this.active) return;
+    if (free < 0) { this.dropped++; return; }
+    const p = this.pieces[free];
+    p.tree = tree; p.piece = piece; p.slot = slot; p.radius = radius;
+    p.pos.set(x, y, z); p.pending = true;
+  }
+
+  private scale(slot: number, radius: number) {
+    const attr = this.mesh!.instanceMatrix, a = attr.array, i = slot * 16;
+    a[i] = a[i+5] = a[i+10] = radius;
+    attr.needsUpdate = true;
+  }
+
+  fruitDrops(out: FruitEvents) {
+    out.count = 0;
+    for (let i = 0; i < this.pieces.length; i++) {
+      const p = this.pieces[i];
+      if (!p.pending) continue;
+      p.pending = false;
+      if (p.slot < 0 || !this.active) continue;
+      if (this.next >= 0x1000000) { this.dropped++; continue; }
+      const offset = 8*out.count++, data = out.data;
+      p.pos.toArray(data, offset);
+      data[offset+3] = p.radius;
+      data[offset+4] = 0.4 * (placeHash(p.tree, p.piece, 80) - 0.5);
+      data[offset+5] = 0; data[offset+6] = 0.4 * (placeHash(p.tree, p.piece, 81) - 0.5);
+      data[offset+7] = p.id = this.next++;
+      this.scale(p.slot, 0);
+    }
+  }
+
+  fruitSettled(id: number, x: number, y: number, z: number) {
+    if (id < 0 || !Number.isFinite(x+y+z)) return;
+    for (let i = 0; i < this.pieces.length; i++) {
+      const p = this.pieces[i];
+      if (p.id !== id) continue;
+      p.id = -1;
+      if (p.slot < 0) return;
+      const a = this.mesh!.instanceMatrix.array, j = p.slot * 16;
+      a[j+12] = x; a[j+13] = y; a[j+14] = z;
+      this.scale(p.slot, p.radius);
+      return;
+    }
+  }
 }
