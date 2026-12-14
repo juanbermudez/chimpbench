@@ -9,6 +9,8 @@
 // Scenario ids are <view>-<speed>-<time>: view rts|close|cinematic, speed 1x|10x|1h|6h|1d|max, time day|night|storm.
 // hero-orbit is the one named shot (wave C1, gate GP-3): the close view 1.6 m from the selected animal with the
 // sculpted hero drawn, clock paused. Run it with --gpuq --batch; the gate reads batch.medianMs.
+// With --query "backend=webgpu" the batch is one GPU timestamp range over its frames (status says whether the device
+// has timestamps), and the frame timer's paced frames and pass scopes are reported next to it (gpuTimer).
 // Needs ?perf=1 instrumentation (src/perf.ts). Frame intervals come from an injected rAF recorder;
 // a frame counts as dropped above 17.5 ms (one missed 60 Hz vsync) and as a double drop above 34 ms.
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -442,9 +444,18 @@ try {
         }
         if (!runs.length) return null;
         const means = runs.map(x => x.meanMs).sort((a, b) => a - b);
-        return { frames: runs[0].frames, runs: means.map(r2), medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid) };
+        return { frames: runs[0].frames, runs: means.map(r2), medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid),
+          ...(runs[0].status ? { status: runs[0].status } : {}) };
       };
-      if (id === 'hero-orbit') {
+      // The WebGPU scene draws its shadow map with every frame and times a batch with GPU timestamps.
+      const webgpu = await pg.evaluate(() => !!document.querySelector('canvas').__env?.device);
+      if (webgpu) {
+        r.batch = await batchOf(true);
+        if (r.batch) r.batch.shadow = 'every frame';
+        r.gpuTimer = await pg.evaluate(() => document.querySelector('canvas').__env.gpuTimes?.() ?? null);
+        if (r.gpuTimer) console.log(`  gpu timer (${r.gpuTimer.status}, paced frames, a span that includes the CPU's encoding) frame ${r2(r.gpuTimer.frame.p50)}/${r2(r.gpuTimer.frame.p95)} ms (n ${r.gpuTimer.frame.n}) ` +
+          Object.entries(r.gpuTimer.scopes).filter(([, v]) => v.n).map(([k, v]) => `${k} ${r2(v.p50)}/${r2(v.p95)}`).join(' '));
+      } else if (id === 'hero-orbit') {
         // The gate figure redraws the shadow map every frame, which is High's cadence while shadows show. Left to the
         // app, this overcast shot holds the map on some page loads and not on others (1.7 ms of the frame), so the
         // same build measured twice could differ by more than the change under test. The held figure is reported too.

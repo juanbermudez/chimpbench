@@ -203,9 +203,10 @@ test('field recentring requires both a threshold crossing and a new clamped orig
   assert.deepEqual(next, [3200, 1600]);
 });
 
-// MGOGO_WEBGPU_URL=http://127.0.0.1:5277 against the temporary Stage 3 build.
+// MGOGO_WEBGPU_URL=http://127.0.0.1:5277 against a served build or a model-free dev server (five page loads: allow
+// for an unbundled server's slower ones).
 const preview = process.env.MGOGO_WEBGPU_URL;
-if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 180000 }, async t => {
+if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 420000 }, async t => {
   const helper = '../scripts/lib/playwright.mjs';
   const { chromium } = await import(helper);
   const browser = await chromium.launch({ headless: true,
@@ -225,8 +226,9 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
     rig: import('../src/render/env/camera').CameraRig;
     // WebGPU: the frame record of the scheduler, the post chain and the field swap.
     frame: { serial: number; epoch: number; cut: boolean; resetHistory: boolean; win: { origin: number[] } };
-    post?: { smoothActive?: boolean; activeSampleCount?: number; bank: number; render(...args: unknown[]): void };
-    swap: { maxSliceMs: number } | null;
+    post?: { smoothActive?: boolean; activeSampleCount?: number; bank: number; kind?: string; render(...args: unknown[]): void };
+    swap: { maxSliceMs: number; vacates: number; longestStepMs: { build: number; reserve: number; mount: number } } | null;
+    ledger: { capBytes: number; used(): number; rows(): ReadonlyMap<string, number> };
   } };
   function readState() {
     const canvases = document.querySelectorAll<Viewport>('#viewport canvas');
@@ -343,23 +345,46 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
 
   await page.goto(url + 'field');
   await ready();
+  await page.waitForSelector('.loading.done', { state: 'attached' });
+  // The preset chosen on the earlier pages is remembered across loads: name the tier each part runs in.
+  const tier = async (preset: 'high' | 'smooth') => {
+    await page.evaluate((value: string) => {
+      const quality = document.querySelector<HTMLSelectElement>('#graphics-preset')!;
+      quality.value = value;
+      quality.dispatchEvent(new Event('change'));
+    }, preset);
+    const [cap, scene] = preset === 'high' ? [220_200_960, 1920 * 1200 * 20] : [146_800_640, 1440 * 900 * 20];
+    await page.waitForFunction(`${handle}?.ledger?.capBytes === ${cap} && ${handle}.ledger.rows().get("scene") === ${scene} && ${handle}.ledger.used() <= ${cap}`);
+  };
   await page.keyboard.press('r');
   await page.waitForFunction(handle + '?.rig?.mode === "rts" && !' + handle + '.rig.blending');
   // A far pan asks for a new window. It is built a slice a frame and committed on one frame: that frame is a cut with
-  // a history reset, and the frames after it carry on in the new window with the history banks alternating.
+  // a history reset, and the frames after it carry on in the new window. The raster history formats swap two banks a
+  // frame; RGB9E5 is written through one buffer into one texture.
   type FrameSample = { origin: number[]; epoch: number; cut: boolean; reset: boolean; bank: number };
-  type Move = { waited: number; samples: FrameSample[]; maxSliceMs: number };
-  const moves: Move[] = await page.evaluate(async () => {
-    const { rig, post, frame, swap } = document.querySelector<Viewport>('#viewport canvas')!.__env;
+  type Move = { waited: number; samples: FrameSample[]; maxSliceMs: number; longest: number[]; kind: string; longTasks: number[];
+    vacated: number; peak: number; cap: number; gapMs: number };
+  const pan = (targets: number[][]): Promise<Move[]> => page.evaluate(async (list: number[][]) => {
+    const { rig, post, frame, swap, ledger } = document.querySelector<Viewport>('#viewport canvas')!.__env;
     const render = post!.render;
     const results: Move[] = [];
-    for (const [x, z] of [[3950, 0], [3950, 3950], [3200, 1600]]) {
-      const from = frame.epoch;
+    // GP-9: no task of the main thread runs past 25 ms while a window is built and committed.
+    const long: number[] = [];
+    const observer = new PerformanceObserver(entries => { for (const entry of entries.getEntries()) long.push(Math.round(entry.duration)); });
+    observer.observe({ type: 'longtask' });
+    for (const [x, z] of list) {
+      const from = frame.epoch, vacates = swap!.vacates;
+      let peak = ledger.used(), gapMs = 0;
+      const sample = setInterval(() => { peak = Math.max(peak, ledger.used()); }, 4);
       const move = await new Promise<{ waited: number; samples: FrameSample[] }>(resolve => {
         const samples: FrameSample[] = [];
-        let waited = 0;
+        let waited = 0, last = performance.now();
         post!.render = (...args: unknown[]) => {
           render(...args);
+          const now = performance.now();
+          gapMs = Math.max(gapMs, now - last);
+          last = now;
+          peak = Math.max(peak, ledger.used());
           if (frame.epoch === from) { waited++; return; }
           samples.push({ origin: [...frame.win.origin], epoch: frame.epoch, cut: frame.cut, reset: frame.resetHistory, bank: post!.bank });
           if (samples.length === 8) {
@@ -369,23 +394,43 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
         };
         rig.panTo(x, z);
       });
-      results.push({ ...move, maxSliceMs: swap!.maxSliceMs });
+      clearInterval(sample);
+      for (const entry of observer.takeRecords()) long.push(Math.round(entry.duration));
+      const { build, reserve, mount } = swap!.longestStepMs;
+      results.push({ ...move, maxSliceMs: swap!.maxSliceMs, longest: [build, reserve, mount], kind: post!.kind ?? '', longTasks: long.splice(0),
+        vacated: swap!.vacates - vacates, peak, cap: ledger.capBytes, gapMs: Math.round(gapMs) });
     }
+    observer.disconnect();
     return results;
-  });
-  const destinations = [[3850, 0], [3850, 3850], [3200, 1600]];
-  for (const [i, move] of moves.entries()) {
-    const frames = move.samples;
-    t.diagnostic(JSON.stringify({ origin: frames[0].origin, waited: move.waited, maxSliceMs: move.maxSliceMs,
-      cuts: frames.filter(f => f.cut).length, banks: frames.map(f => f.bank) }));
-    for (const [j, frame] of frames.entries()) {
-      assert.deepEqual(frame.origin, destinations[i]);
-      assert.equal(frame.epoch, frames[0].epoch);
-      assert.equal(frame.cut, j === 0);
-      assert.equal(frame.reset, j === 0);
-      assert.equal(frame.bank, (frames[0].bank + j) % 2);
+  }, targets);
+  function committed(label: string, moves: Move[], destinations: number[][]) {
+    for (const [i, move] of moves.entries()) {
+      const frames = move.samples;
+      t.diagnostic(JSON.stringify({ label, origin: frames[0].origin, waited: move.waited, maxSliceMs: move.maxSliceMs, longestBuildReserveMount: move.longest,
+        longTasks: move.longTasks, cuts: frames.filter(f => f.cut).length, kind: move.kind, banks: frames.map(f => f.bank), vacated: move.vacated,
+        peak: move.peak, cap: move.cap, longestFrameGapMs: move.gapMs }));
+      for (const [j, frame] of frames.entries()) {
+        assert.deepEqual(frame.origin, destinations[i]);
+        assert.equal(frame.epoch, frames[0].epoch);
+        assert.equal(frame.cut, j === 0);
+        assert.equal(frame.reset, j === 0);
+        assert.equal(frame.bank, move.kind === 'rgb9e5' ? 0 : (frames[0].bank + j) % 2);
+      }
+      assert.ok(move.longTasks.every(ms => ms <= 25), `main-thread tasks over 25 ms during the swap: ${move.longTasks}`);
+      assert.ok(move.peak <= move.cap, `${label}: ${move.peak} B counted against a cap of ${move.cap} B`);
     }
   }
+  // High: the new window is prepared beside the one on screen.
+  await tier('high');
+  const high = await pan([[3950, 0], [3950, 3950], [3200, 1600]]);
+  committed('high', high, [[3850, 0], [3850, 3850], [3200, 1600]]);
+  assert.deepEqual(high.map(move => move.vacated), [0, 0, 0]);
+  // Smooth: two windows do not fit in 140 MiB. The one on screen leaves first, the last picture stays up meanwhile,
+  // and the swap still commits.
+  await tier('smooth');
+  const smooth = await pan([[1600, 3200]]);
+  committed('smooth', smooth, [[1600, 3200]]);
+  assert.deepEqual(smooth.map(move => move.vacated), [1]);
   await page.evaluate(() => document.querySelector<Viewport>('#viewport canvas')!.__env.device.destroy());
   await page.waitForFunction(handle + '?.renderer?.isWebGLRenderer && ' + drawn);
   const free = await page.evaluate(() => {
@@ -393,6 +438,6 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
     return { mode: rig.mode, followId: rig.followId, x: rig.target.x, z: rig.target.z };
   });
   t.diagnostic(JSON.stringify(free));
-  assert.deepEqual(free, { mode: 'rts', followId: null, x: 3200, z: 1600 });
+  assert.deepEqual(free, { mode: 'rts', followId: null, x: 1600, z: 3200 });
   assert.deepEqual(errors, []);
 });

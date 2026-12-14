@@ -327,18 +327,29 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
 
     // --- Field window swap: a few milliseconds a frame, committed on one frame.
+    // Two windows do not fit under the cap (Smooth on a field map): the one on screen leaves the GPU first. From then
+    // until the next one is committed the frame is held, so the last picture stays up and nothing else is created.
+    let windowOff = false;
+    function vacateWindow() {
+      scene.remove(win.terrain.group, win.vegetation.group, win.water.mesh);
+      field!.dispose(win);
+      windowOff = true;
+    }
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
       async next => {
         // Compiles the new window's programs against the scene's lights and targets while it is still detached.
         for (const root of [next.terrain.group, next.vegetation.group, next.water.mesh]) await renderer!.compileAsync(root, rig.camera, scene);
       },
-      ledger, { bytes: windowBytes, discard: w => field.dispose(w) }) : null;
+      ledger, { bytes: windowBytes, discard: w => field.dispose(w), vacate: vacateWindow }) : null;
     swap?.adopt(win);
     function commitWindow(next: EnvWindow) {
       show(next);
-      scene.remove(win.terrain.group, win.vegetation.group, win.water.mesh);
-      field!.dispose(win);
+      if (!windowOff) {
+        scene.remove(win.terrain.group, win.vegetation.group, win.water.mesh);
+        field!.dispose(win);
+      }
+      windowOff = false;
       win = next;
       passes.mount(win, ++epoch);
       rig.setObstacles(win.vegetation.lobes, win.vegetation.trunkList, ...win.origin);
@@ -451,6 +462,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         void device!.queue.onSubmittedWorkDone().then(() => { fence = false; retired = at; ledger.retire(at); }, () => { fence = false; });
       }
       if (!shouldRender(pace, now, debug.frameCap, smooth)) return;
+      // The window on screen has left to make room for the next (vacateWindow): only the swap runs until it is in.
+      if (windowOff) {
+        const next = swap!.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
+        if (!next) return;
+        commitWindow(next);
+      }
       if (sizeDirty && !applySize()) return;
       const dt = Math.min(0.1, frame.dt || elapsed / 1000);
 
@@ -466,6 +483,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         swapping = swap.pending;
         const next = swap.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
         if (next) commitWindow(next);
+        if (windowOff) return;
       }
       // Match the main renderer's mid-morning light during fast-forward.
       steady += (T.MathUtils.smoothstep(frame.simRate / 3600, 6, 20) - steady) * (1 - Math.exp(-1.5 * dt));
@@ -563,7 +581,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * (wall time until the queue is empty when the device has no timestamps, marked UNVERIFIED).
      */
     async function batchMean(n: number) {
-      if (!renderer || !post || !device || first || replay || sizeDirty || !Number.isSafeInteger(n) || n < 1) return null;
+      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !Number.isSafeInteger(n) || n < 1) return null;
       replay = true;
       try {
         await device.queue.onSubmittedWorkDone();
@@ -594,7 +612,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * time keeps a frame's passes from sharing the GPU with the next frame's, which is what a per-pass time needs.
      */
     async function burst(n: number, group = 1) {
-      if (!renderer || !post || !device || first || replay || sizeDirty || !Number.isSafeInteger(n) || n < 1) return false;
+      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !Number.isSafeInteger(n) || n < 1) return false;
       group = Math.min(3, Math.max(1, group | 0));
       replay = true;
       try {
@@ -705,7 +723,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // The creature layer gets its own materials back before it is disposed with the rest.
         aux.dispose();
         portrait?.dispose();
-        field?.dispose(win);
+        if (!windowOff) field?.dispose(win);
         post?.dispose();
         timer.dispose();
         owner.dispose();

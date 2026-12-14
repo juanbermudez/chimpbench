@@ -6,9 +6,12 @@
 // committed on a single frame.
 //
 // Memory: the new window's GPU bytes are reserved before anything of it reaches the GPU. If they do not fit, the
-// caller's evict() frees what it can and the reservation is tried once more; after that the swap holds (the old window
-// stays on screen) until the ledger has room. The previous window's row is released when the next one is handed over,
-// and the ledger keeps counting it until the frames that drew it have finished.
+// caller's evict() frees what it can and the reservation is tried once more. If the two windows can never be resident
+// together under the cap, and the new one fits once the old one is gone, the caller's vacate() takes the window on
+// screen off the GPU first: the new one is prepared when the frames that drew the old one have finished, and the
+// caller keeps its last picture up meanwhile. In every other case the swap holds (the old window stays on screen)
+// until the ledger has room. The previous window's row is released when the next one is handed over, and the ledger
+// keeps counting it until the frames that drew it have finished.
 import type { GpuLedger } from './ledger';
 
 /** Per-frame slice in milliseconds: High and Smooth. */
@@ -19,6 +22,8 @@ export interface FieldSwap<W> {
   readonly pending: boolean;
   /** True while the swap waits for GPU memory. */
   readonly held: boolean;
+  /** How many times the window on screen had to leave before the next one could be reserved. */
+  readonly vacates: number;
   /** Origin of the window to build. A request for a different origin cancels the one in flight. */
   request(x: number, z: number): void;
   /** Advances the swap for at most `budgetMs`. Returns the finished window exactly once, on the frame to commit it. */
@@ -28,6 +33,9 @@ export interface FieldSwap<W> {
   adopt(win: W): void;
   /** Longest single slice so far, in milliseconds. A generator step cannot be interrupted, so this can exceed the budget. */
   readonly maxSliceMs: number;
+  /** The longest single step of each phase so far, in milliseconds: the window's own build generator, the memory
+   * reservation, and the binding to this renderer's materials. Says whose step it is that overruns a slice. */
+  readonly longestStepMs: Readonly<{ build: number; reserve: number; mount: number }>;
 }
 
 export interface FieldSwapOptions<W> {
@@ -36,6 +44,12 @@ export interface FieldSwapOptions<W> {
   bytes?: (win: W) => number;
   /** Frees GPU memory that can be rebuilt (caches). Called once when the new window does not fit. */
   evict?: () => void;
+  /**
+   * Takes the window on screen off the GPU, now. Called when the next window cannot be resident beside it and fits
+   * without it. The caller must create nothing else on the GPU until the next window is handed over: the room is
+   * promised to it.
+   */
+  vacate?: () => void;
   /** Disposes a window that was built and will never be shown. */
   discard?: (win: W) => void;
 }
@@ -52,7 +66,8 @@ export function createFieldSwap<W>(
   let phase: Phase = 'idle', token = 0, rows = 0;
   let building: Generator<void, W, void> | null = null, mounting: Generator<void, void, void> | null = null;
   let win: W | null = null, row = '', shownRow = '';
-  let tx = NaN, tz = NaN, held = false, evicted = false, heldUsed = -1, heldCap = 0, maxSliceMs = 0;
+  let tx = NaN, tz = NaN, held = false, evicted = false, heldUsed = -1, heldCap = 0, maxSliceMs = 0, vacates = 0;
+  const longestStepMs = { build: 0, reserve: 0, mount: 0 };
 
   function drop() {
     token++;
@@ -73,6 +88,16 @@ export function createFieldSwap<W>(
     const name = `field-window#${rows + 1}`;
     let ok = ledger.reserve(name, bytes, 'env');
     if (!ok && !evicted && options.evict) { evicted = true; options.evict(); ok = ledger.reserve(name, bytes, 'env'); }
+    if (!ok && options.vacate && shownRow) {
+      // What stays counted once the frames in flight are done. Waiting is enough when the two windows fit then.
+      const settled = ledger.used() - ledger.pending(), shown = ledger.rows().get(shownRow) ?? 0;
+      if (shown > 0 && settled + bytes > ledger.capBytes && settled - shown + bytes <= ledger.capBytes) {
+        options.vacate();
+        ledger.release(shownRow);
+        shownRow = ''; vacates++;
+        ok = ledger.reserve(name, bytes, 'env');
+      }
+    }
     if (!ok) { held = true; heldUsed = ledger.used(); heldCap = ledger.capBytes; return false; }
     rows++; row = name; held = false; heldUsed = -1;
     return true;
@@ -81,7 +106,9 @@ export function createFieldSwap<W>(
   return {
     get pending() { return phase !== 'idle'; },
     get held() { return held; },
+    get vacates() { return vacates; },
     get maxSliceMs() { return maxSliceMs; },
+    longestStepMs,
     request(x, z) {
       if (phase !== 'idle' && x === tx && z === tz) return;
       drop();
@@ -99,8 +126,9 @@ export function createFieldSwap<W>(
         return out;
       }
       const start = now(), until = start + budgetMs;
-      let t = start;
-      while (t < until) {
+      let t = start, last = false;
+      while (t < until && !last) {
+        const stepped = phase as 'build' | 'reserve' | 'mount';
         if (phase === 'build') {
           const r = building!.next();
           if (r.done) { win = r.value; building = null; phase = 'reserve'; }
@@ -115,12 +143,14 @@ export function createFieldSwap<W>(
             // Compiling is asynchronous on the GPU process: nothing to slice, only to wait for. A failed compile still
             // shows the window; its programs then compile on first draw.
             const done = () => { if (mine === token && phase === 'warm') phase = 'ready'; };
+            // Whatever warm does before it first waits runs here, and is timed with this step.
             warm(win as W).then(done, done);
-            break;
+            last = true;
           }
         } else break;
         const after = now();
         if (after - t > maxSliceMs) maxSliceMs = after - t;
+        if (after - t > longestStepMs[stepped]) longestStepMs[stepped] = after - t;
         t = after;
       }
       return null;

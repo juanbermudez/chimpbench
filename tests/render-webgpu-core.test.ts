@@ -410,7 +410,7 @@ test('the timer keeps the last 240 frames and counts the ones it cannot read bac
 // webgpu-field.ts
 
 interface Win { id: string }
-function swapRig(opts: { buildSteps?: number; mountSteps?: number; stepMs?: number; bytes?: number; cap?: number } = {}) {
+function swapRig(opts: { buildSteps?: number; mountSteps?: number; stepMs?: number; bytes?: number; bytesOf?: (win: Win) => number; cap?: number; vacate?: boolean } = {}) {
   const log: string[] = [], clock = { t: 0 };
   const warms: { win: Win; resolve(): void; reject(e: Error): void }[] = [];
   const ledger = opts.cap ? createGpuLedger(opts.cap) : null;
@@ -427,7 +427,8 @@ function swapRig(opts: { buildSteps?: number; mountSteps?: number; stepMs?: numb
     for (let i = 0; i < (opts.mountSteps ?? 2); i++) { clock.t += stepMs; yield; }
   }
   const swap = createFieldSwap<Win>(build, mount, win => new Promise<void>((resolve, reject) => { log.push(`warm ${win.id}`); warms.push({ win, resolve, reject }); }), ledger, {
-    now: () => clock.t, bytes: () => opts.bytes ?? 0, evict: () => { log.push('evict'); }, discard: win => { log.push(`discard ${win.id}`); },
+    now: () => clock.t, bytes: win => opts.bytesOf?.(win) ?? opts.bytes ?? 0, evict: () => { log.push('evict'); }, discard: win => { log.push(`discard ${win.id}`); },
+    ...(opts.vacate ? { vacate: () => { log.push('vacate'); } } : {}),
   });
   return { swap, log, clock, warms, ledger };
 }
@@ -467,6 +468,25 @@ test('a window swap advances a slice per frame and hands the window over exactly
   s.warms[0].reject(new Error('lost'));
   await tick();
   assert.deepEqual(s.swap.step(1), { id: '0,0' });
+});
+
+test('the longest step is kept per phase, so a slice that overruns names whose step it was', async () => {
+  const clock = { t: 0 };
+  // A window whose own generator has one long step, a binding in short steps, and a warm-up that works before it waits.
+  function* build(): Generator<void, Win, void> { clock.t += 0.4; yield; clock.t += 8.6; yield; clock.t += 0.3; return { id: 'w' }; }
+  function* mount(): Generator<void, void, void> { clock.t += 0.7; yield; clock.t += 0.2; }
+  const swap = createFieldSwap<Win>(build, mount, () => { clock.t += 3; return Promise.resolve(); }, null, { now: () => clock.t });
+  assert.deepEqual(swap.longestStepMs, { build: 0, reserve: 0, mount: 0 });
+  swap.request(0, 0);
+  let frames = 0;
+  for (; frames < 20 && swap.step(FIELD_SWAP_BUDGET_MS.high) === null; frames++) await tick();
+  assert.ok(frames > 0 && frames < 20, `handed over (${frames} frames)`);
+  const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+  assert.ok(near(swap.longestStepMs.build, 8.6), `the generator's long step: ${swap.longestStepMs.build}`);
+  // The last binding step carries what the warm-up did before it first waited.
+  assert.ok(near(swap.longestStepMs.mount, 3.2), `binding and the start of the warm-up: ${swap.longestStepMs.mount}`);
+  assert.equal(swap.longestStepMs.reserve, 0);
+  assert.ok(near(swap.maxSliceMs, 8.6));
 });
 
 test('a newer request cancels the swap in flight; the same request does not restart it', async () => {
@@ -524,6 +544,112 @@ test('the new window is reserved before it is bound, and a swap that does not fi
   assert.equal(r.ledger!.rows().get('field-window#3'), 600);
   r.swap.cancel();
   assert.equal(r.ledger!.rows().has('field-window#3'), false);
+});
+
+test('two windows that can never fit together take turns: the one on screen leaves first, and the cap is never passed', async () => {
+  const r = swapRig({ bytes: 600, cap: 1000, vacate: true }), ledger = r.ledger!;
+  let peak = 0;
+  const step = () => { const out = r.swap.step(2); peak = Math.max(peak, ledger.used()); return out; };
+  r.swap.adopt({ id: 'first' });
+  ledger.submit(1);
+  assert.equal(r.swap.vacates, 0);
+  r.swap.request(100, 0);
+  for (let i = 0; i < 6; i++) assert.equal(step(), null);
+  assert.deepEqual(r.log.filter(l => l !== 'build 100,0 closed'), ['evict', 'vacate'], 'caches first, then the window on screen, and nothing bound yet');
+  assert.equal(r.swap.vacates, 1);
+  assert.ok(r.swap.held, 'a frame that drew the old window is still on the GPU');
+  assert.equal(ledger.rows().size, 0, 'no window row is live');
+  assert.equal(ledger.pending(), 600);
+  assert.equal(ledger.used(), 600);
+  for (let i = 0; i < 4; i++) assert.equal(step(), null);
+  assert.deepEqual(r.log.filter(l => l !== 'build 100,0 closed'), ['evict', 'vacate'], 'asked once, and still nothing bound');
+  // The frame finishes: the old window's bytes are back and the new one takes them.
+  ledger.retire(1);
+  while (!r.warms.length) assert.equal(step(), null);
+  assert.equal(r.swap.held, false);
+  assert.equal(ledger.rows().get('field-window#2'), 600);
+  assert.ok(r.log.indexOf('mount 100,0') > r.log.indexOf('vacate'));
+  r.warms[0].resolve();
+  await tick();
+  assert.deepEqual(step(), { id: '100,0' });
+  assert.deepEqual([...ledger.rows()], [['field-window#2', 600]]);
+  assert.equal(ledger.used(), 600);
+  assert.equal(peak, 600, 'one window at a time');
+
+  // No frame in flight: the bytes come back at once and the swap never holds.
+  const idle = swapRig({ bytes: 600, cap: 1000, vacate: true });
+  idle.swap.adopt({ id: 'first' });
+  idle.swap.request(100, 0);
+  let held = false;
+  while (!idle.warms.length) { idle.swap.step(2); held ||= idle.swap.held; }
+  assert.equal(held, false);
+  assert.equal(idle.swap.vacates, 1);
+  assert.deepEqual([...idle.ledger!.rows()], [['field-window#2', 600]]);
+});
+
+test('the window on screen stays when waiting is enough, and when the next one would not fit even alone', async () => {
+  // Bytes already on their way back make room for both: the swap waits for them.
+  const wait = swapRig({ bytes: 600, cap: 1300, vacate: true });
+  wait.swap.adopt({ id: 'first' });
+  assert.ok(wait.ledger!.reserve('other', 400, 'core'), 'reserved');
+  wait.ledger!.submit(1);
+  wait.ledger!.release('other');
+  wait.swap.request(100, 0);
+  for (let i = 0; i < 6; i++) wait.swap.step(2);
+  assert.ok(wait.swap.held);
+  assert.equal(wait.swap.vacates, 0);
+  assert.ok(!wait.log.includes('vacate'), 'the old window stays on screen');
+  wait.ledger!.retire(1);
+  while (!wait.warms.length) wait.swap.step(2);
+  assert.equal(wait.ledger!.used(), 1200, 'both windows resident while the new one is prepared');
+
+  // The next window is larger than the room the old one would leave: taking the old one off would show nothing for good.
+  const big = swapRig({ bytesOf: win => win.id === 'first' ? 300 : 600, cap: 1000, vacate: true });
+  big.swap.adopt({ id: 'first' });
+  assert.ok(big.ledger!.reserve('other', 500, 'core'), 'reserved');
+  big.swap.request(100, 0);
+  for (let i = 0; i < 8; i++) big.swap.step(2);
+  assert.ok(big.swap.held);
+  assert.equal(big.swap.vacates, 0);
+  assert.deepEqual(big.log.filter(l => l !== 'build 100,0 closed'), ['evict']);
+  assert.equal(big.ledger!.rows().get('field-window#1'), 300);
+  // Room appears: both fit, and the old one is released at the handover as usual.
+  big.ledger!.release('other');
+  while (!big.warms.length) big.swap.step(2);
+  assert.equal(big.swap.vacates, 0);
+  assert.equal(big.ledger!.used(), 900);
+  big.warms[0].resolve();
+  await tick();
+  assert.deepEqual(big.swap.step(2), { id: '100,0' });
+  assert.deepEqual([...big.ledger!.rows()], [['field-window#2', 600]]);
+});
+
+test('a swap that is redirected after the window left starts over with nothing on screen', async () => {
+  const r = swapRig({ bytes: 600, cap: 1000, vacate: true }), ledger = r.ledger!;
+  r.swap.adopt({ id: 'first' });
+  ledger.submit(1);
+  r.swap.request(100, 0);
+  for (let i = 0; i < 6; i++) r.swap.step(2);
+  assert.equal(r.swap.vacates, 1);
+  r.swap.request(200, 0);
+  assert.ok(r.log.includes('discard 100,0'), 'the window that never reached the GPU is dropped');
+  assert.equal(ledger.rows().size, 0);
+  ledger.retire(1);
+  assert.equal(ledger.used(), 0);
+  while (!r.warms.length) r.swap.step(2);
+  assert.equal(r.swap.vacates, 1, 'nothing is on screen to take off a second time');
+  r.warms[0].resolve();
+  await tick();
+  assert.deepEqual(r.swap.step(2), { id: '200,0' });
+  assert.deepEqual([...ledger.rows()], [['field-window#2', 600]]);
+  // The next swap finds a window on screen again and releases it at its own handover.
+  ledger.setCap(1300);
+  r.swap.request(300, 0);
+  while (r.warms.length < 2) r.swap.step(2);
+  r.warms[1].resolve();
+  await tick();
+  assert.deepEqual(r.swap.step(2), { id: '300,0' });
+  assert.deepEqual([...ledger.rows()], [['field-window#3', 600]]);
 });
 
 // --- Temporal resolve and post chain: the parts that need no device.
