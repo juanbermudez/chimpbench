@@ -136,7 +136,7 @@ export function computeEnergyPhysics(world: World, c: Chimp): EnergyPhysicsReado
       if (L.dm !== undefined && L.dm > 1e-3) gutDensity = Math.max(0, L.gut / L.dm);
       if (L.hind !== undefined && capH > 0) hindFill = clamp(L.hind / capH, 0, 1);
     }
-    const cBulk = Math.max(0, gutFill - 0.50) * Math.max(0, 1 - gutDensity / 1.25);
+    const cBulk = gutFill * Math.max(0, 1 - gutDensity / 1.26);
     const cHind = Math.max(0, hindFill - 0.70);
     return { relReserve, eDayEff, fastBufDays, cBuf, gutFill, gutDensity, cBulk, hindFill, cHind };
   }
