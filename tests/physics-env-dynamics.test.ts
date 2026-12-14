@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { getHeapStatistics } from 'node:v8';
 import test from 'node:test';
 import type { LimbInfo, PackedRows, SupportLoads } from '../src/render/env/env-contract';
@@ -9,11 +11,11 @@ import {
   WindWake, LocalBendSources, WIND_N, WIND_DISPATCH, WIND_KERNEL_WGSL, windOrigin, modPositive, bendBlade, bendPolyline, BEND_MAX,
   WavePDE, WAVE_N, WAVE_DX, WAVE_C, WAVE_DT, WAVE_DT_SMOOTH, WAVE_HEIGHT_MAX, WAVE_FLUX_MAX, pmlSigma, waveFade, STAMP_FLOATS,
   CascadePool, CanopyWeather, CASCADE_CAPACITY, PARTICLE_FLOATS, KIND_LEAF, KIND_DROPLET, KIND_CHIP, crownEdge, steamFocalFade,
-  ambientWind,
+  ambientWind, WATER_RING_SLOTS, WATER_RING_SECTORS, WATER_RING_REACH_M, chartSolid, type WaterMask,
 } from '../src/render/env/physics-env';
 import {
   createPhysicsEnv, ledgerTotal, PHYSICS_FIXED, PHYSICS_REMAINING, PHYSICS_BUDGET_BYTES, PHYSICS_REMAINING_BYTES, PHYSICS_KERNELS,
-  wgslSamplerCount, samplerBudgetOk, toHalf, type PhysicsGpu, type PhysicsFrameInput, type GpuResource,
+  wgslSamplerCount, samplerBudgetOk, toHalf, type PhysicsGpu, type PhysicsFrameInput, type GpuResource, type GpuFormat,
 } from '../src/render/webgpu/physics-env';
 
 // ---------------------------------------------------------------------------
@@ -372,9 +374,9 @@ test('toroidal recenter keeps the world-aligned overlap and clears exposed lanes
   const out = { x: 0, y: 0, z: 0, w: 0 };
   assert.equal(w.cell(10, 5, out).x, before.x, 'overlap retained');
   let cleared = 0, kept = 0;
-  for (let cz = w.oz; cz < w.oz + WIND_N; cz++) for (let cx = w.ox; cx < w.ox + WIND_N; cx++) {
+  for (let cz: number = w.oz; cz < w.oz + WIND_N; cz++) for (let cx: number = w.ox; cx < w.ox + WIND_N; cx++) {
     const fresh = cx >= -64 + WIND_N || cz < -64;
-    const v = w.cell(cx, cz, out).x;
+    const v: number = w.cell(cx, cz, out).x;
     if (fresh) { assert.equal(v, 0); cleared++; } else { assert.equal(v, 1); kept++; }
   }
   assert.equal(cleared, 128 * 128 - 118 * 121); assert.equal(kept, 118 * 121);
@@ -491,12 +493,12 @@ test('wind kernel: 8x8 groups dispatched 16x16 cover the 128^2 grid with no samp
 // Waves
 // ---------------------------------------------------------------------------
 
-const openMask = { blocked: () => false };
+const openMask: WaterMask = { blocked: () => false };
 const noCover = { coverPermille: () => 0 };
 const waveIn = (over: Record<string, unknown> = {}) => ({ focusX: 16, focusZ: 16, visible: true, riverDistance: 5, poolDistance: Infinity,
   smooth: false, rain: 0, elapsed: 0, ...over });
 
-function wave(mask = openMask) {
+function wave(mask: WaterMask = openMask) {
   const w = new WavePDE(mask, noCover), c = noGate();
   w.update(c.tracker.gate, waveIn());
   return { w, c };
@@ -788,19 +790,32 @@ test('steam: <=192 sunlit wisps on High only, never under moonlight, rain, cover
 // ---------------------------------------------------------------------------
 
 class FakeGpu implements PhysicsGpu {
-  dispatches: { kernel: string; x: number; y: number; z: number }[] = [];
-  writes: { label: string; bytes: number }[] = [];
+  dispatches: { kernel: string; x: number; y: number; z: number; bind: string[] }[] = [];
+  writes: { label: string; bytes: number; ints: Int32Array | null }[] = [];
   copies = 0;
   live = new Set<GpuResource>();
   createBuffer(label: string, bytes: number) { const r = { label, bytes }; this.live.add(r); return r; }
-  createTexture(label: string, w: number, h: number) { const r = { label, bytes: w * h * 8 }; this.live.add(r); return r; }
-  createKernel(label: string, wgsl: string) { assert.ok(wgsl.includes('@compute')); return { label }; }
-  writeBuffer(t: GpuResource, _d: ArrayBufferView, n: number) { this.writes.push({ label: t.label, bytes: n }); }
-  writeTexture(t: GpuResource, d: ArrayBufferView) { this.writes.push({ label: t.label, bytes: d.byteLength }); }
+  createTexture(label: string, w: number, h: number, format: GpuFormat) {
+    const r = { label, bytes: w * h * (format === 'r8unorm' ? 1 : 8) }; this.live.add(r); return r;
+  }
+  createKernel(label: string, wgsl: string) { assert.ok(wgsl.includes('@compute'), 'check 1'); return { label }; }
+  writeBuffer(t: GpuResource, d: ArrayBufferView, n: number) {
+    // Uniform bytes are copied, as a batching scheduler would see them at submit.
+    const ints = t.label.includes('Params') ? new Int32Array(d.buffer.slice(d.byteOffset, d.byteOffset + n)) : null;
+    this.writes.push({ label: t.label, bytes: n, ints });
+  }
+  writeTexture(t: GpuResource, d: ArrayBufferView) { this.writes.push({ label: t.label, bytes: d.byteLength, ints: null }); }
   copyTexture() { this.copies++; }
-  dispatch(k: { label: string }, _b: readonly GpuResource[], x: number, y: number, z: number) { this.dispatches.push({ kernel: k.label, x, y, z }); }
+  dispatch(k: { label: string }, b: readonly GpuResource[], x: number, y: number, z: number) {
+    this.dispatches.push({ kernel: k.label, x, y, z, bind: b.map(r => r.label) });
+  }
   destroy(r: GpuResource) { this.live.delete(r); }
   reset() { this.dispatches.length = 0; this.writes.length = 0; this.copies = 0; }
+  /** Int32 view of the last upload to a params buffer. */
+  params(label: string): Int32Array {
+    for (let i = this.writes.length - 1; i >= 0; i--) if (this.writes[i].label === label && this.writes[i].ints) return this.writes[i].ints as Int32Array;
+    throw new Error(`no upload to ${label}`);
+  }
 }
 
 function frameInput(over: Partial<PhysicsFrameInput> = {}): PhysicsFrameInput {
@@ -809,24 +824,53 @@ function frameInput(over: Partial<PhysicsFrameInput> = {}): PhysicsFrameInput {
 }
 const snapshot = () => ({ serial: 1, count: 0, rows: [], wakes: { count: 0, data: new Float32Array(64 * 8) },
   water: { count: 0, data: new Float32Array(32 * 8) }, bursts: { count: 0, data: new Float32Array(16 * 8) } });
+/** The two water records Astra used for the GPU repro. */
+const TWO_ROWS = [17, 17, 0.25, 0.32, 0.8, 0.2, 0.02, 0, 15, 18, 0.2, 0.32, 0, 0, -0.03, 1];
 
-test('GPU ledger fits 3.5 MiB exactly as specified, with no added samplers', () => {
-  assert.deepEqual({ ...PHYSICS_FIXED }, { wind: 262_144, wave: 1_572_864, flow: 524_288, cascade: 262_144 });
+/** A coordinator on the recording port, stepped by explicit display dt. */
+function rig(opts: Partial<Parameters<typeof createPhysicsEnv>[0]> = {}) {
+  const env = createPhysicsEnv({ tier: 'high', limbs: limbs(), mask: openMask, cover: noCover, ground: flat, ...opts });
+  const gpu = new FakeGpu(), L = loads(), poses = snapshot();
+  if (opts.tier !== 'webgl2') env.mount(gpu);
+  let t = 0;
+  const frame = (dt = 1 / 60, over: Partial<PhysicsFrameInput> = {}) => {
+    t += dt; gpu.reset(); poses.serial++;
+    env.begin(frameInput({ realDt: dt, elapsed: t, ...over }), L);
+    env.compute(poses);
+  };
+  return { env, gpu, poses, frame };
+}
+const waveDispatches = (gpu: FakeGpu) => gpu.dispatches.filter(d => d.kernel.startsWith('physics.wave'));
+
+test('GPU ledger fits 3.5 MiB with one shared chart, one R8 caustic tile and no added samplers', () => {
+  assert.deepEqual({ ...PHYSICS_FIXED }, { wind: 262_144, wave: 1_572_864, sharedChart: 524_288, caustics: 65_536, cascade: 262_144 });
   assert.equal(PHYSICS_BUDGET_BYTES, 3_670_016); assert.equal(PHYSICS_REMAINING_BYTES, 1_048_576);
   const { fixed, remaining, total } = ledgerTotal();
-  assert.equal(fixed, 2_621_440);
-  assert.ok(remaining <= 1_048_576, `${remaining}`); assert.ok(total <= 3_670_016);
+  assert.equal(fixed, 2_686_976);
+  assert.ok(remaining <= 1_048_576, `${remaining}`); assert.ok(total <= 3_670_016, `${total}`);
+  assert.equal(total, 2_966_272);
   assert.equal(PHYSICS_REMAINING.branches, 2048); assert.equal(PHYSICS_REMAINING.waveFlux, 256 * 256 * 4);
+  assert.equal(PHYSICS_REMAINING.streamBitset, 8192); assert.equal(PHYSICS_REMAINING.waveParams, 2 * 256);
+  assert.equal('caustics' in PHYSICS_REMAINING, false, 'no caustic storage buffer');
   for (const [name, src] of Object.entries(PHYSICS_KERNELS)) assert.equal(wgslSamplerCount(src), 0, name);
   assert.equal(wgslSamplerCount('@group(0) @binding(1) var s: sampler; @group(0) @binding(2) var c : sampler_comparison;'), 2);
   assert.equal(samplerBudgetOk(6), true); assert.equal(samplerBudgetOk(7), false);
-  const env = createPhysicsEnv({ tier: 'high', limbs: limbs(), mask: openMask, cover: noCover, ground: flat }), gpu = new FakeGpu();
-  env.mount(gpu);
+  // Unit isolation: a mask-filled fallback occupies the ledgered chart slot.
+  const { env, gpu } = rig();
   let bytes = 0;
   for (const r of gpu.live) bytes += r.bytes;
   assert.equal(env.bytesAllocated, bytes); assert.equal(bytes, total);
+  const labels = [...gpu.live].map(r => r.label);
+  assert.equal(labels.filter(l => l === 'physics.caustics').length, 1);
+  assert.ok(labels.includes('physics.chart.fallback'), 'check 2');
+  assert.ok(!labels.some(l => l === 'physics.flow' || l.includes('rainSeeds') || l.includes('compactedIds')), labels.join());
+  assert.equal(env.sharedResources()?.caustics.bytes, 65_536); assert.equal(env.sharedResources()?.streamBitset.bytes, 8192);
   env.dispose();
   assert.equal(gpu.live.size, 0);
+  // With E3's chart bound nothing duplicates it.
+  const shared = rig({ chart: { texture: { label: 'e3.chart', bytes: 524_288 }, originX: 0, originZ: 0 } });
+  assert.equal(shared.env.bytesAllocated, total - PHYSICS_FIXED.sharedChart);
+  assert.ok(![...shared.gpu.live].some(r => r.label.includes('chart')), 'no duplicate chart texture');
 });
 
 test('coordinator: wind every frame, wave work only while awake, zero wave work asleep', () => {
@@ -840,16 +884,16 @@ test('coordinator: wind every frame, wave work only while awake, zero wave work 
     env.compute(poses);
   };
   frame(); frame();
-  const wind = gpu.dispatches.filter(d => d.kernel === 'physics.wind');
+  const wind = gpu.dispatches.filter(d => d.kernel === 'physics.wind').map(({ kernel, x, y, z }) => ({ kernel, x, y, z }));
   assert.deepEqual(wind, [{ kernel: 'physics.wind', x: 16, y: 16, z: 1 }]);
   assert.equal(env.lastWaveDispatches, 2);
-  assert.deepEqual(gpu.dispatches.filter(d => d.kernel.startsWith('physics.wave')).map(d => [d.x, d.y, d.z]), [[32, 32, 1], [32, 32, 1]]);
+  assert.deepEqual(waveDispatches(gpu).map(d => [d.x, d.y, d.z]), [[32, 32, 1], [32, 32, 1]]);
   frame({ realDt: 0.05 });
   assert.equal(env.lastWaveDispatches, 4, 'two substeps');
   frame({ riverDistance: 40 });
   assert.equal(env.lastWaveDispatches, 0);
-  assert.equal(gpu.dispatches.filter(d => d.kernel.startsWith('physics.wave')).length, 0);
-  assert.equal(gpu.writes.filter(w => w.label.includes('wave') || w.label.includes('flow')).length, 0, 'no wave uploads asleep');
+  assert.equal(waveDispatches(gpu).length, 0);
+  assert.equal(gpu.writes.filter(w => w.label.includes('wave') || w.label.includes('chart')).length, 0, 'no wave uploads asleep');
   assert.equal(gpu.copies, 0);
   assert.equal(env.waveBinding(), null);
   frame({ simRate: 500, riverDistance: 5 });
@@ -857,10 +901,248 @@ test('coordinator: wind every frame, wave work only while awake, zero wave work 
   const webgl = createPhysicsEnv({ tier: 'webgl2', limbs: limbs(), mask: openMask, cover: noCover, ground: flat });
   assert.throws(() => webgl.mount(gpu));
   webgl.begin(frameInput(), L); webgl.compute(poses);
-  assert.ok(webgl.localBend && webgl.localBend.count <= 24);
+  assert.ok(webgl.localBend && webgl.localBend.count <= 24, 'check 3');
 });
 
-test('a warmed coordinator frame (wind, wave, cascade, uploads) allocates nothing', () => {
+test('published fields keep their own origin across skipped steps and pans; each substep has its own uniforms', () => {
+  const { env, gpu, poses, frame } = rig();
+  poses.water.data.set(TWO_ROWS);
+  frame(); // the first update is a reset: fresh history, rows of the cut frame dropped
+  let wv = env.waveBinding();
+  assert.ok(wv, 'first valid step publishes');
+  assert.equal(wv.previous, wv.current, 'previous = current on the first valid result');
+  assert.equal(wv.originX, 0); assert.equal(wv.previousOriginX, 0);
+  poses.water.count = 2;
+  frame();
+  wv = env.waveBinding();
+  assert.ok(wv && wv.previous.label === 'physics.wave.displayed' && wv.previous !== wv.current, 'check 4');
+  assert.ok(gpu.writes.some(w => w.label === 'physics.waveStamps' && w.bytes > 0), 'impulse uploaded');
+  // 1/240 s: no step. Previous aliases current and the origin stays.
+  poses.water.count = 0;
+  frame(1 / 240);
+  assert.equal(waveDispatches(gpu).length, 0);
+  wv = env.waveBinding();
+  assert.ok(wv && wv.previous === wv.current && wv.originX === 0 && wv.previousOriginX === 0, 'check 5');
+  // +1 m pan without a step: the tile origin is pending, the published one holds.
+  frame(1 / 240, { focusX: 17 });
+  assert.equal(env.wave.ox, 8, 'pending origin moved'); assert.equal(env.wave.shiftX, 8);
+  wv = env.waveBinding();
+  assert.ok(wv && wv.originX === 0 && wv.previous === wv.current, 'published origin waits for the pixels');
+  // The step that shifts pixels consumes the shift once and publishes both origins.
+  frame(1 / 120, { focusX: 17 });
+  assert.equal(waveDispatches(gpu).length, 2);
+  assert.equal(gpu.params('physics.waveParams0')[0], 8, 'shift applied by the first substep');
+  assert.equal(env.wave.shiftX, 0);
+  wv = env.waveBinding();
+  assert.ok(wv && wv.originX === 8 && wv.previousOriginX === 0 && wv.previous.label === 'physics.wave.displayed', 'check 6');
+  assert.equal(gpu.copies, 1, 'displayed field preserved once, before the first substep');
+  frame(1 / 60, { focusX: 17 });
+  assert.equal(gpu.params('physics.waveParams0')[0], 0, 'never consumed twice');
+  // Two substeps write and bind two different uniform buffers.
+  frame(1 / 30, { focusX: 17 });
+  const flux = gpu.dispatches.filter(d => d.kernel === 'physics.wave.flux');
+  assert.deepEqual(flux.map(d => d.bind[0]), ['physics.waveParams0', 'physics.waveParams1']);
+  assert.equal(gpu.params('physics.waveParams0')[10] & 2, 2, 'first substep flag');
+  assert.equal(gpu.params('physics.waveParams1')[10] & 2, 0, 'second substep sees its own bytes');
+  assert.equal(gpu.copies, 1);
+  // Wind: a zero-step frame keeps the field; previous aliases current.
+  frame(0, { frozen: true, focusX: 17 });
+  const wd = env.windBinding();
+  assert.equal(gpu.dispatches.filter(d => d.kernel === 'physics.wind').length, 0);
+  assert.ok(wd && wd.previous === wd.current && wd.previousOriginX === wd.originX, 'check 7');
+});
+
+test('cuts, resets, suppression and remount invalidate both histories and drop stale wakes', () => {
+  const { env, gpu, poses, frame } = rig();
+  poses.wakes.count = 1; poses.wakes.data.set([15, 15, 15.5, 15.2, 1, 0, 0.4, 0.8]);
+  poses.water.count = 2; poses.water.data.set(TWO_ROWS);
+  frame(); frame(); frame();
+  let wd = env.windBinding();
+  assert.ok(wd && wd.previous !== wd.current, 'normal wind history');
+  assert.ok(env.waveBinding(), 'check 8');
+  // Cut with no wave step: no stale wave field is exposed.
+  frame(1 / 240, { cut: true });
+  assert.equal(env.waveBinding(), null, 'flat/null until a fresh step');
+  wd = env.windBinding();
+  assert.ok(wd && wd.previous === wd.current && wd.previousOriginX === wd.originX, 'wind restarts with previous = current');
+  assert.equal(gpu.params('physics.windParams')[6] & 1, 0, 'wind reads no prior field');
+  assert.equal(gpu.params('physics.windParams')[5], 0, 'no wake injection on the cut frame');
+  assert.ok(!gpu.writes.some(w => w.label === 'physics.wakeEvents'), 'check 9');
+  frame();
+  const wv = env.waveBinding();
+  assert.ok(wv && wv.previous === wv.current, 'first valid wave result publishes previous = current');
+  assert.equal(gpu.params('physics.waveParams0')[10] & 1, 0, 'wave reads no prior field');
+  assert.equal(gpu.params('physics.windParams')[5], 1, 'wakes resume after the cut');
+  // Suppression: no work, no fields.
+  frame(1 / 60, { simRate: 181 });
+  assert.equal(gpu.dispatches.length, 0, 'nothing dispatched at 181x');
+  assert.equal(env.windBinding(), null); assert.equal(env.waveBinding(), null);
+  frame();
+  wd = env.windBinding();
+  assert.ok(wd && wd.previous === wd.current, 'fresh wind history after suppression');
+  assert.equal(gpu.params('physics.windParams')[6] & 1, 0);
+  // Hidden water and remount.
+  frame(1 / 60, { waterVisible: false });
+  assert.equal(env.waveBinding(), null); assert.equal(waveDispatches(gpu).length, 0);
+  env.mount(gpu);
+  assert.equal(env.windBinding(), null); assert.equal(env.waveBinding(), null);
+});
+
+test('the first water rows on a hidden -> visible frame reach the field immediately, once', () => {
+  const two = { count: 2, data: Float32Array.from(TWO_ROWS) };
+  const w = new WavePDE(openMask, noCover), c = noGate();
+  w.frame(c.tick(1 / 60, { focusX: 16 }), waveIn({ visible: false }), two);
+  assert.equal(w.awake, false); assert.equal(w.stampCount, 0);
+  w.frame(c.tick(1 / 60), waveIn(), two);
+  assert.ok(w.awake && w.energy() > 0, 'non-flat on the wake frame');
+  // Pending rows survive a zero-step frame and are consumed once.
+  assert.equal(w.frame(c.tick(1 / 240), waveIn(), two), 0);
+  assert.ok(w.stampCount > 0, 'rows queued on a no-step frame');
+  const queued = w.stampCount;
+  assert.equal(w.frame(c.tick(1 / 240), waveIn(), null), 0);
+  assert.equal(w.stampCount, queued, 'no rows, nothing added');
+  w.frame(c.tick(1 / 60), waveIn(), null);
+  assert.equal(w.stampCount, 0);
+  // Rows on a cut frame predate it; suppression clears everything.
+  w.frame(c.tick(1 / 60, { cut: true }), waveIn(), two);
+  assert.equal(w.energy(), 0, 'cut drops stale rows');
+  w.frame(c.tick(0, { frozen: true }), waveIn(), two);
+  w.frame(c.tick(1 / 60, { simRate: 181 }), waveIn(), null);
+  assert.equal(w.stampCount, 0); assert.equal(w.awake, false);
+  // Coordinator: hide one frame, then show it with two impulses.
+  const { env, gpu, poses, frame } = rig();
+  poses.water.data.set(TWO_ROWS);
+  frame(); frame();
+  frame(1 / 60, { riverDistance: 40 });
+  assert.equal(env.waveBinding(), null);
+  poses.water.count = 2;
+  frame();
+  assert.ok(gpu.writes.some(x => x.label === 'physics.waveStamps' && x.bytes >= 2 * 16), 'wake-frame rows uploaded');
+  assert.ok(gpu.params('physics.waveParams0')[9] > 0, 'and stamped by the first substep');
+  assert.ok(env.waveBinding(), 'published on the wake frame');
+});
+
+test('shared chart: B <= 0 is solid, B > 0 open, chart origin honoured, XY flow advects', () => {
+  const N = WAVE_N;
+  const chart = (fx: number, fz: number, solidCol = -1, bSolid = -0.5) => {
+    const c = new Float32Array(N * N * 4);
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const o = (j * N + i) * 4;
+      c[o] = fx; c[o + 1] = fz; c[o + 2] = i === solidCol ? bSolid : 1; c[o + 3] = 0.7;
+    }
+    return c;
+  };
+  assert.deepEqual([chartSolid(1), chartSolid(0.01), chartSolid(0), chartSolid(-1), chartSolid(NaN)], [false, false, true, true, true]);
+  // Negative signed metres block: nothing crosses the column.
+  const { w, c } = wave();
+  w.setChart(chart(0, 0, 150), 0, 0);
+  assert.equal(w.solid[10 * N + 150], 1); assert.equal(w.solid[10 * N + 149], 0);
+  assert.equal(w.flowActive, false);
+  pulse(w, 17, 16);
+  for (let i = 0; i < 200; i++) w.update(c.tick(WAVE_DT), waveIn());
+  assert.equal(w.energy(151, 0, 256, 256), 0, 'B < 0 reflects');
+  assert.ok(w.energy(0, 0, 150, 256) > 0, 'check 11');
+  // B = 0 is solid too; positive +1 m open water is not.
+  const z = wave();
+  z.w.setChart(chart(0, 0, 100, 0), 0, 0);
+  assert.equal(z.w.solid[100], 1); assert.equal(z.w.solid[101], 0);
+  // The chart may sit at its own origin: tile cell i reads chart texel i + (tile - chart origin).
+  z.w.setChart(chart(0, 0, 150), 8, 0);
+  assert.equal(z.w.solid[158], 1, 'shifted by the chart origin'); assert.equal(z.w.solid[150], 0);
+  assert.equal(z.w.solid[N - 1], 0); assert.equal(z.w.solid[3], 1, 'outside the chart is dry');
+  // Recenter re-reads the chart at the new origin and zeroes cells that turned solid.
+  z.w.update(z.c.tick(0, { frozen: true }), waveIn({ focusX: 17 }));
+  assert.equal(z.w.ox, 8); assert.equal(z.w.solid[150], 1);
+  // Nonzero XY flow carries the pulse: (0.5, 0.1) m/s for 1 s is (4, 0.8) cells.
+  const centroid = (fx: number, fz: number) => {
+    const r = wave();
+    r.w.setChart(chart(fx, fz), 0, 0);
+    pulse(r.w, 16, 16);
+    for (let i = 0; i < 60; i++) r.w.update(r.c.tick(WAVE_DT), waveIn());
+    let m = 0, mx = 0, mz = 0;
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const h = r.w.height(i, j); m += h; mx += h * i; mz += h * j; }
+    assert.ok(r.w.flowActive === (fx !== 0 || fz !== 0), 'check 12');
+    return [mx / m, mz / m];
+  };
+  const [x0, z0] = centroid(0, 0), [x1, z1] = centroid(0.5, 0.1);
+  assert.ok(Math.abs(x1 - x0 - 4) < 0.8, `x drift ${x1 - x0} cells`);
+  assert.ok(Math.abs(z1 - z0 - 0.8) < 0.3, `z drift ${z1 - z0} cells`);
+  // GPU kernels classify the shared chart the same way and read XY flow from it.
+  const flux = PHYSICS_KERNELS.waveFlux;
+  assert.match(flux, /!\(chartAt\(c\)\.z > 0\.0\)/);
+  assert.match(flux, /let flow = chartAt\(c\)\.xy/);
+  assert.match(flux, /fn waveFade\(c: vec2i\) -> f32/);
+  assert.doesNotMatch(flux, /flowMask/);
+});
+
+test('coordinator binds E3\'s chart view, syncs its origin before the first flux pass, falls back only in isolation', () => {
+  const chart = { texture: { label: 'e3.chart', bytes: 524_288 }, originX: -4, originZ: 2 };
+  const { env, gpu, frame } = rig({ chart });
+  frame();
+  const flux = gpu.dispatches.find(d => d.kernel === 'physics.wave.flux');
+  assert.equal(flux?.bind[2], 'e3.chart');
+  let p = gpu.params('physics.waveParams0');
+  assert.deepEqual([p[4], p[5]], [env.wave.ox + 4, env.wave.oz - 2], 'tile - chart origin');
+  assert.equal(p[10] & 4, 4, 'flow read from the chart');
+  assert.ok(!gpu.writes.some(w => w.label.includes('chart')), 'E4 never uploads E3\'s chart');
+  chart.originX = 0;
+  frame();
+  p = gpu.params('physics.waveParams0');
+  assert.equal(p[4], env.wave.ox, 'moved chart origin synced on the next step');
+  env.bindFlowChart(null);
+  assert.equal(env.waveBinding(), null, 'rebinding invalidates history');
+  frame();
+  assert.equal(gpu.dispatches.find(d => d.kernel === 'physics.wave.flux')?.bind[2], 'physics.chart.fallback');
+  assert.ok(gpu.writes.some(w => w.label === 'physics.chart.fallback'), 'fallback filled from the mask');
+  env.bindFlowChart(chart);
+  assert.ok(![...gpu.live].some(r => r.label === 'physics.chart.fallback'), 'fallback released');
+});
+
+test('WebGL2 ring adapter: 16 slots, once per serial, obstacle-masked, cleared on cuts, sleep and suppression', () => {
+  // A stone spanning x 17.5..18.0 m, z 15..17 m.
+  const stone: WaterMask = { blocked: (cx: number, cz: number) => cx >= 140 && cx < 144 && cz >= 120 && cz < 136 };
+  const { env, poses, frame } = rig({ tier: 'webgl2', mask: stone });
+  const rings = env.readWaterRings();
+  assert.ok(rings && rings.rings.length === WATER_RING_SLOTS * 4 && rings.reach.length === WATER_RING_SLOTS * WATER_RING_SECTORS, 'check 13');
+  assert.equal(createPhysicsEnv({ tier: 'high', limbs: limbs(), mask: openMask, cover: noCover, ground: flat }).readWaterRings(), null);
+  frame(); // reset frame
+  const put = (i: number, x: number, z: number, amp = 0.03) => poses.water.data.set([x, z, 0.25, 0.32, 0, 0, amp, 0], i * 8);
+  poses.water.data = new Float32Array(32 * 8);
+  for (let i = 0; i < 17; i++) put(i, 16 + 0.05 * i, 16);
+  poses.water.count = 17;
+  frame();
+  assert.equal(rings.forwarded, 17); assert.equal(rings.active(0.034), 16, 'capped at 16 live slots');
+  assert.equal(rings.next, 1); assert.ok(Math.abs(rings.rings[0] - (16 + 0.05 * 16)) < 1e-5, '17th overwrote the oldest');
+  assert.ok(Math.abs(rings.rings[3] - 0.03 / 0.045) < 1e-6, 'strength = |displacement| / 4.5 cm');
+  // The same snapshot serial is never forwarded twice.
+  rings.step(env.tracker.gate, { focusX: 16, focusZ: 16, visible: true, riverDistance: 5, poolDistance: Infinity, smooth: false, rain: 0, elapsed: 0 },
+    poses.water, poses.serial);
+  assert.equal(rings.forwarded, 17);
+  // Obstacle masking: rejected source, line of sight and sector reach.
+  poses.water.count = 2; put(0, 17.3, 16); put(1, 17.7, 16);
+  frame();
+  assert.equal(rings.forwarded, 18); assert.equal(rings.rejected, 1, 'source inside the stone');
+  const s = (rings.next + WATER_RING_SLOTS - 1) % WATER_RING_SLOTS;
+  assert.equal(rings.receiver(s, 16.6, 16), 1, 'open water receives');
+  assert.equal(rings.receiver(s, 18.1, 16), 0, 'masked behind the stone');
+  assert.equal(rings.receiver(s, 17.3 + WATER_RING_REACH_M + 0.1, 15), 0, 'beyond 0.875 m');
+  assert.ok(rings.reach[s * WATER_RING_SECTORS] < 0.2 && rings.reach[s * WATER_RING_SECTORS + 4] === WATER_RING_REACH_M,
+    `sector reach ${rings.reach[s * WATER_RING_SECTORS]} / ${rings.reach[s * WATER_RING_SECTORS + 4]}`);
+  // Cut, sleep and suppression clear every slot.
+  const idle = () => rings.active(1) === 0 && rings.rings[2] === -99 && rings.rings[3] === 0 && rings.next === 0;
+  put(0, 16, 16); poses.water.count = 1;
+  frame(1 / 60, { cut: true });
+  assert.ok(idle(), 'cut clears and drops its rows');
+  frame();
+  assert.equal(rings.active(rings.rings[2] + 0.1), 1);
+  frame(1 / 60, { simRate: 181 });
+  assert.ok(idle(), 'suppression clears');
+  frame();
+  frame(1 / 60, { riverDistance: 40 });
+  assert.ok(idle() && !rings.awake, 'sleep clears and forwards nothing');
+});
+
+test('a warmed coordinator frame (wind, wave, cascade, uploads) allocates nothing', (t) => {
   const r = (label: string, bytes: number) => ({ label, bytes });
   const gpu: PhysicsGpu = { createBuffer: r, createTexture: (l, w, h) => r(l, w * h * 8), createKernel: label => ({ label }),
     writeBuffer() {}, writeTexture() {}, copyTexture() {}, dispatch() {}, destroy() {} };
@@ -871,7 +1153,7 @@ test('a warmed coordinator frame (wind, wave, cascade, uploads) allocates nothin
   row(L, 0, 1, 1, 0, 1, 0.7, 30, 1, 1, 0.3); row(L, 1, 2, 1, 1, 4, 0.6, 20, 0, 1, 0.5);
   const poses = snapshot();
   poses.wakes.count = 2; poses.wakes.data.set([15, 15, 15.5, 15.2, 1, 0, 0.4, 0.8, 16, 16, 16, 16.5, 0, 1, 0.5, 1]);
-  poses.water.data.set([17, 17, 0.25, 0.32, 0.8, 0.2, 0.02, 0, 15, 18, 0.2, 0.32, 0, 0, -0.03, 1]);
+  poses.water.data.set(TWO_ROWS);
   poses.bursts.data.set([16, 8, 16, 4, 0.5, 0.2, 0, 0]);
   const input = frameInput({ rain: 0.6, focusX: 12, focusZ: 16 });
   // Clock in a typed array: a closure `let` holding a double is boxed on every
@@ -880,30 +1162,36 @@ test('a warmed coordinator frame (wind, wave, cascade, uploads) allocates nothin
   const frames = (n: number, moving: boolean, physics: boolean) => {
     for (let i = 0; i < n; i++) {
       clock[0] += 1 / 60; input.elapsed = clock[0]; input.focusX = moving ? 12 + 3 * Math.sin(clock[0] * 0.3) : 12;
-      L.serial = i; poses.bursts.count = moving && i % 30 === 0 ? 1 : 0; poses.water.count = moving ? 2 : 0;
+      L.serial = i; poses.serial = i; poses.bursts.count = moving && i % 30 === 0 ? 1 : 0; poses.water.count = moving ? 2 : 0;
       if (physics) { env.begin(input, L); env.compute(poses); }
     }
   };
-  const measure = (moving: boolean, physics: boolean) => {
-    for (let k = 0; k < 20; k++) frames(600, moving, physics);
-    const heap: number[] = [];
-    for (let k = 0; k < 5; k++) {
-      const before = getHeapStatistics().used_heap_size;
-      frames(600, moving, physics);
-      const delta = getHeapStatistics().used_heap_size - before;
-      if (delta >= 0) heap.push(delta);
-    }
-    return heap.length ? Math.min(...heap) : 0;
+  const growth = (moving: boolean, physics: boolean) => {
+    const before = getHeapStatistics().used_heap_size;
+    frames(600, moving, physics);
+    return getHeapStatistics().used_heap_size - before;
   };
-  // The harness itself boxes inputs; charge physics only the excess. Before the
-  // allocation work this frame cost ~3.2 KB (1.9 MB per 600 frames). Inner
+  // 40 warm-up blocks of 600 frames: the moving cascade/recenter paths tier up
+  // late, so prewarm them explicitly before sampling. Cold growth (the first
+  // block) is reported, never gated.
+  const measure = (moving: boolean, physics: boolean) => {
+    const cold = growth(moving, physics);
+    for (let k = 1; k < 40; k++) frames(600, moving, physics);
+    const heap: number[] = [];
+    for (let k = 0; k < 5; k++) { const d = growth(moving, physics); if (d >= 0) heap.push(d); }
+    return { cold, warm: heap.length ? Math.min(...heap) : 0 };
+  };
+  // The harness itself boxes inputs; charge physics only the excess. Inner
   // loops are allocation-free; what remains is V8 running once-per-frame glue
   // in a lower tier, about one boxed number per frame at worst.
-  const still = measure(false, true) - measure(false, false);
+  const stillP = measure(false, true), stillH = measure(false, false);
+  const still = stillP.warm - stillH.warm;
+  t.diagnostic(`steady: cold ${stillP.cold} B, warm ${stillP.warm} B, harness ${stillH.warm} B / 600 frames`);
   assert.ok(still < 16384, `steady frame heap growth ${still} B / 600 frames`);
-  // Moving focus recenters the wave tile and emits rare bursts; their cold
-  // paths may tier up late, but stay far below one allocation per frame.
-  const moving = measure(true, true) - measure(true, false);
+  // Moving focus recenters the wave tile, forwards water rows and emits bursts.
+  const movingP = measure(true, true), movingH = measure(true, false);
+  const moving = movingP.warm - movingH.warm;
+  t.diagnostic(`moving: cold ${movingP.cold} B, warm ${movingP.warm} B, harness ${movingH.warm} B / 600 frames`);
   assert.ok(moving < 32768, `moving frame heap growth ${moving} B / 600 frames`);
   assert.ok(env.cascade.live > 0 && env.wave.awake, 'the measured frames exercised cascade and waves');
 });
@@ -917,4 +1205,275 @@ test('physics sources contain no Math.random and toHalf rounds like IEEE binary1
     [0x3c00, 0xc000, 0x3800, 0x7bff, 0x7c00, 0, 0x3555]);
   assert.equal(toHalf(2 ** -24), 1, 'smallest subnormal');
   assert.equal(PARTICLE_FLOATS * 4, 64);
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in Chrome WebGPU check (E4_WEBGPU=1): compile and short readbacks only
+// ---------------------------------------------------------------------------
+
+const chromeBin = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const playwrightCore = homedir() + '/.cache/chimpbench/playwright/node_modules/playwright-core/index.mjs';
+
+// Browser entry, built in memory by Vite. It drives the committed PhysicsEnv
+// through a real WebGPU implementation of its port; every dispatch is its own
+// submit, so each sees its own uniform upload.
+const e4Entry = String.raw`
+import { createPhysicsEnv, toHalf } from '../src/render/webgpu/physics-env';
+import { WAVE_N, WIND_N, WAVE_DX, BRANCH_WGSL, AMBIENT_WIND_WGSL } from '../src/render/env/physics-env';
+
+const U = GPUBufferUsage, T = GPUTextureUsage;
+function fromHalf(h) {
+  const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023;
+  if (e === 0) return s * m * 2 ** -24;
+  if (e === 31) return m ? NaN : s * Infinity;
+  return s * (1 + m / 1024) * 2 ** (e - 15);
+}
+
+export async function probe() {
+  const problems = [], compile = [];
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) return { skip: 'no WebGPU adapter' };
+  const device = await adapter.requestDevice();
+  device.onuncapturederror = e => problems.push('uncaptured: ' + e.error.message);
+  const pipelines = new Map(), infos = [];
+  const checkModule = (label, m) => infos.push(m.getCompilationInfo().then(info => {
+    for (const msg of info.messages) if (msg.type === 'error') compile.push(label + ': ' + msg.message + ' @' + msg.lineNum);
+  }));
+  const gpu = {
+    createBuffer(label, bytes, usage) {
+      const buf = device.createBuffer({ label, size: Math.max(16, bytes), usage: (usage === 'uniform' ? U.UNIFORM : U.STORAGE) | U.COPY_DST | U.COPY_SRC });
+      return { label, bytes, buf };
+    },
+    createTexture(label, w, h, format) {
+      const tex = device.createTexture({ label, size: [w, h], format,
+        usage: T.TEXTURE_BINDING | T.COPY_DST | T.COPY_SRC | (format === 'rgba16float' ? T.STORAGE_BINDING : 0) });
+      return { label, bytes: w * h * (format === 'r8unorm' ? 1 : 8), tex, format, w };
+    },
+    createKernel(label, wgsl) {
+      const module = device.createShaderModule({ label, code: wgsl });
+      checkModule(label, module);
+      pipelines.set(label, device.createComputePipeline({ label, layout: 'auto', compute: { module, entryPoint: 'main' } }));
+      return { label };
+    },
+    writeBuffer(t, d, n) { if (n > 0) device.queue.writeBuffer(t.buf, 0, d.buffer, d.byteOffset, n); },
+    writeTexture(t, d, w, h) { device.queue.writeTexture({ texture: t.tex }, d, { bytesPerRow: w * (t.format === 'r8unorm' ? 1 : 8) }, [w, h]); },
+    copyTexture(src, dst) {
+      const e = device.createCommandEncoder();
+      e.copyTextureToTexture({ texture: src.tex }, { texture: dst.tex }, [src.w, src.w]);
+      device.queue.submit([e.finish()]);
+    },
+    dispatch(k, bindings, x, y, z) {
+      const p = pipelines.get(k.label);
+      const group = device.createBindGroup({ layout: p.getBindGroupLayout(0),
+        entries: bindings.map((r, i) => ({ binding: i, resource: r.buf ? { buffer: r.buf } : r.tex.createView() })) });
+      const e = device.createCommandEncoder(), pass = e.beginComputePass();
+      pass.setPipeline(p); pass.setBindGroup(0, group); pass.dispatchWorkgroups(x, y, z); pass.end();
+      device.queue.submit([e.finish()]);
+    },
+    destroy(r) { r.buf?.destroy(); r.tex?.destroy(); },
+  };
+  async function read(r) {
+    const w = r.w, bpr = w * 8, out = device.createBuffer({ size: bpr * w, usage: U.MAP_READ | U.COPY_DST });
+    const e = device.createCommandEncoder();
+    e.copyTextureToBuffer({ texture: r.tex }, { buffer: out, bytesPerRow: bpr }, [w, w]);
+    device.queue.submit([e.finish()]);
+    await out.mapAsync(GPUMapMode.READ);
+    const h = new Uint16Array(out.getMappedRange().slice(0));
+    out.unmap(); out.destroy();
+    return Float32Array.from(h, fromHalf);
+  }
+  const eta = f => { const n = f.length / 4, o = new Float32Array(n); for (let k = 0; k < n; k++) o[k] = f[4 * k] + f[4 * k + 1]; return o; };
+  const peak = a => { let m = 0, at = -1; for (let k = 0; k < a.length; k++) if (Math.abs(a[k]) > m) { m = Math.abs(a[k]); at = k; } return { m, at }; };
+  const finite = f => f.every(Number.isFinite);
+  const energy = f => { let e = 0; for (let k = 0; k < f.length; k += 4) { const h = f[k] + f[k + 1]; e += 0.5 * (2.7225 * h * h + f[k + 2] ** 2 + f[k + 3] ** 2); } return e; };
+
+  // Vertex evaluator: branch + ambient wind, compiled and validated once.
+  const vs = BRANCH_WGSL + AMBIENT_WIND_WGSL + [
+    '@group(0) @binding(0) var<storage, read> slot: BranchSlot;',
+    'struct VOut { @builtin(position) pos: vec4f, @location(0) v: vec4f }',
+    '@vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {',
+    '  let p = vec3f(f32(i) * 0.5, 0.0, 0.0);',
+    '  let o = branchOffset(slot, p, false) + branchTangentDelta(slot, p);',
+    '  let a = ambientWind(p.xz, 1.0, 0.3, AmbientWind(vec2f(1.0, 0.0), 0.5, 0.3));',
+    '  var out: VOut; out.pos = vec4f(0.0, 0.0, 0.0, 1.0); out.v = vec4f(o, 0.0) + a; return out;',
+    '}',
+    '@fragment fn fs(@location(0) v: vec4f) -> @location(0) vec4f { return v; }',
+  ].join('\n');
+  const vmod = device.createShaderModule({ label: 'branch+ambient vertex', code: vs });
+  checkModule('branch+ambient vertex', vmod);
+  device.pushErrorScope('validation');
+  device.createRenderPipeline({ layout: 'auto', vertex: { module: vmod, entryPoint: 'vs' },
+    fragment: { module: vmod, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] }, primitive: { topology: 'point-list' } });
+  const vErr = await device.popErrorScope();
+  if (vErr) problems.push('vertex pipeline: ' + vErr.message);
+
+  const limbs = { limbInfo: () => false, limbGeometry: () => false };
+  const open = { blocked: () => false }, none = { coverPermille: () => 0 }, ground = { groundMm: () => 0 };
+  const rig = (opts = {}) => {
+    const env = createPhysicsEnv({ tier: 'high', limbs, mask: open, cover: none, ground, ...opts });
+    if (opts.tier !== 'webgl2') env.mount(gpu);
+    const L = { serial: 0, count: 0, ids: new Int32Array(640), values: new Float32Array(1280) };
+    const poses = { serial: 0, count: 0, rows: [], wakes: { count: 0, data: new Float32Array(512) },
+      water: { count: 0, data: new Float32Array(256) }, bursts: { count: 0, data: new Float32Array(128) } };
+    let t = 0;
+    const frame = (dt = 1 / 60, over = {}) => {
+      t += dt; poses.serial++;
+      env.begin({ realDt: dt, elapsed: t, simRate: 1, focusX: 16, focusZ: 16, farRTS: false, reducedMotion: false, cut: false,
+        frozen: false, paused: false, suppressedPlayback: false, backgroundResume: false, windX: 1, windZ: 0, rain: 0,
+        daylight: 1, cover: 0.3, sunVisible: 1, waterVisible: true, riverDistance: 5, poolDistance: Infinity, ...over }, L);
+      env.compute(poses);
+    };
+    return { env, poses, frame };
+  };
+  const out = {};
+
+  // Origins: impulse, skipped step, pan without a step, then the shifting step.
+  {
+    const { env, poses, frame } = rig();
+    poses.water.data.set([17, 17, 0.25, 0.32, 0.8, 0.2, 0.02, 0, 15, 18, 0.2, 0.32, 0, 0, -0.03, 1]);
+    frame(); poses.water.count = 2; frame(); poses.water.count = 0;
+    const b0 = env.waveBinding(), p0 = peak(eta(await read(b0.current)));
+    frame(1 / 240);
+    const b1 = env.waveBinding(), skippedAlias = b1.previous === b1.current && b1.originX === 0;
+    frame(1 / 240, { focusX: 17 });
+    const b2 = env.waveBinding(), panHeld = b2.originX === 0 && b2.previous === b2.current;
+    frame(1 / 120, { focusX: 17 });
+    const b3 = env.waveBinding(), cur = await read(b3.current), prev = await read(b3.previous);
+    const p3 = peak(eta(cur)), pp = peak(eta(prev));
+    const worldX = (origin, k) => (origin + (k % WAVE_N) + 0.5) * WAVE_DX;
+    out.origin = { peak0: p0.at, peak3: p3.at, origin3: b3.originX, prevOrigin3: b3.previousOriginX, skippedAlias, panHeld,
+      worldShift: Math.abs(worldX(b3.originX, p3.at) - worldX(0, p0.at)), prevWorldShift: Math.abs(worldX(b3.previousOriginX, pp.at) - worldX(0, p0.at)),
+      amp: p0.m, finite: finite(cur) && finite(prev) };
+    // Cut: nothing stale is exposed; the first valid step publishes previous = current.
+    frame(1 / 240, { cut: true, focusX: 17 });
+    const cutNull = env.waveBinding() === null;
+    frame(1 / 60, { focusX: 17 });
+    const b4 = env.waveBinding(), c4 = peak(eta(await read(b4.current)));
+    out.cut = { cutNull, alias: b4.previous === b4.current, peakAfter: c4.m };
+    env.dispose();
+  }
+
+  // Wind wake injection, cut reset and suppression.
+  {
+    const { env, poses, frame } = rig();
+    poses.wakes.count = 1; poses.wakes.data.set([15, 15, 16, 16, 1, 0, 0.4, 0.8]);
+    frame(); frame();
+    const w0 = env.windBinding(), f0 = await read(w0.current);
+    let wake = 0; for (let k = 0; k < f0.length; k += 4) wake = Math.max(wake, Math.hypot(f0[k], f0[k + 1]));
+    frame(1 / 60, { cut: true });
+    const w1 = env.windBinding(), f1 = await read(w1.current);
+    out.wind = { wake, finite: finite(f0), cutAlias: w1.previous === w1.current, cutMax: Math.max(...f1.map(Math.abs)) };
+    frame(1 / 60, { simRate: 181 });
+    out.wind.suppressedNull = env.windBinding() === null;
+    env.dispose();
+  }
+
+  // E3's shared chart: flow (0.5, 0.1) m/s, B = +1 m open, a B = -0.5 m column at cell 145.
+  {
+    const chartTex = gpu.createTexture('e3.chart', WAVE_N, WAVE_N, 'rgba16float');
+    const half = new Uint16Array(WAVE_N * WAVE_N * 4);
+    for (let j = 0; j < WAVE_N; j++) for (let i = 0; i < WAVE_N; i++) {
+      const o = (j * WAVE_N + i) * 4;
+      half[o] = toHalf(0.5); half[o + 1] = toHalf(0.1); half[o + 2] = toHalf(i === 145 ? -0.5 : 1); half[o + 3] = toHalf(0.25);
+    }
+    gpu.writeTexture(chartTex, half, WAVE_N, WAVE_N);
+    const { env, poses, frame } = rig({ chart: { texture: chartTex, originX: 0, originZ: 0 } });
+    poses.water.data.set([17, 17, 0.25, 0.32, 0.8, 0.2, 0.02, 0, 15, 18, 0.2, 0.32, 0, 0, -0.03, 1]);
+    frame(); poses.water.count = 2; frame(); poses.water.count = 0;
+    for (let i = 0; i < 70; i++) frame();
+    const f = await read(env.waveBinding().current), e = eta(f);
+    let solidMax = 0, beyond = 0, open = 0;
+    for (let j = 0; j < WAVE_N; j++) for (let i = 0; i < WAVE_N; i++) {
+      const v = Math.abs(e[j * WAVE_N + i]);
+      if (i === 145) solidMax = Math.max(solidMax, v); else if (i > 145) beyond += v; else open = Math.max(open, v);
+    }
+    out.chart = { finite: finite(f), solidMax, beyond, open, bytes: env.bytesAllocated };
+    env.dispose(); gpu.destroy(chartTex);
+  }
+
+  // PML: a pulse launched inside the absorbing strip loses far more energy
+  // than the same pulse in the interior over the same 1.5 s.
+  {
+    const run = async x => {
+      const { env, frame } = rig();
+      frame();
+      env.wave.pushStamp(x, 16, 0.25, 0.04);
+      for (let i = 0; i < 90; i++) frame();
+      const f = await read(env.waveBinding().current);
+      env.dispose();
+      return { e: energy(f), finite: finite(f) };
+    };
+    const edge = await run(0.9), mid = await run(16);
+    out.pml = { ratio: edge.e / mid.e, finite: edge.finite && mid.finite };
+  }
+
+  // Forced WebGL2 tier: the 16-slot ring adapter.
+  {
+    const stone = { blocked: (cx, cz) => cx >= 140 && cx < 144 && cz >= 120 && cz < 136 };
+    const { env, poses, frame } = rig({ tier: 'webgl2', mask: stone });
+    const rings = env.readWaterRings();
+    frame();
+    for (let i = 0; i < 17; i++) poses.water.data.set([16 + 0.05 * i, 16, 0.25, 0.32, 0, 0, 0.03, 0], i * 8);
+    poses.water.count = 17; frame();
+    const capped = rings.active(rings.rings[2] + 0.01);
+    poses.water.data.set([17.3, 16, 0.25, 0.32, 0, 0, 0.03, 0], 0); poses.water.count = 1; frame();
+    const s = (rings.next + 15) % 16;
+    const masked = rings.receiver(s, 18.1, 16), visible = rings.receiver(s, 16.6, 16);
+    frame(1 / 60, { cut: true });
+    out.rings = { forwarded: rings.forwarded, capped, masked, visible, cleared: rings.active(1e3) === 0 && rings.rings[3] === 0 && rings.next === 0 };
+  }
+
+  await Promise.all(infos);
+  await device.queue.onSubmittedWorkDone();
+  return { problems, compile, ...out };
+}
+`;
+
+test('E4 WebGPU: kernels compile, origins, wakes, shared chart and PML read back; WebGL2 rings cap at 16', {
+  skip: process.env.E4_WEBGPU !== '1' ? 'set E4_WEBGPU=1 to run in Chrome'
+    : !(existsSync(chromeBin) && existsSync(playwrightCore)) && 'needs installed Chrome and cached Playwright',
+  timeout: 120_000,
+}, async t => {
+  const { build } = await import('vite');
+  const { chromium } = await import(pathToFileURL(playwrightCore).href);
+  const name = process.cwd() + '/tests/physics-env-webgpu-probe.ts';
+  const result = await build({
+    configFile: false, envDir: false, publicDir: false, logLevel: 'error',
+    plugins: [{ name: 'e4-webgpu', resolveId: (id: string) => id === name ? name : null, load: (id: string) => id === name ? e4Entry : null }],
+    build: { write: false, minify: false, lib: { entry: name, formats: ['es'] } },
+  });
+  if (!Array.isArray(result)) throw Error('Expected in-memory ESM output');
+  const js = result[0].output[0].code;
+  const browser = await chromium.launch({ executablePath: chromeBin, headless: true,
+    args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-unsafe-webgpu'] });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (e: Error) => errors.push(e.message));
+  page.on('console', (msg: { type(): string; text(): string }) => { if (msg.type() === 'error') errors.push(msg.text().slice(0, 500)); });
+  await page.route('**/*', (r: { request(): { url(): string }; fulfill(x: { contentType: string; body: string }): Promise<void> }) =>
+    r.request().url().endsWith('.js') ? r.fulfill({ contentType: 'text/javascript', body: js })
+      : r.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' }));
+  await page.goto('http://localhost/');
+  const d = await page.evaluate("import('/env.js').then(m=>m.probe())").catch((e: Error) => {
+    throw Error([e.message, ...errors.slice(0, 4)].join('\n'));
+  });
+  if (d.skip) { t.skip(d.skip); return; }
+  t.diagnostic(JSON.stringify({ origin: d.origin, cut: d.cut, wind: d.wind, chart: d.chart, pml: d.pml, rings: d.rings }));
+  assert.deepEqual([...d.compile, ...d.problems, ...errors].slice(0, 5), [], 'zero compiler or validation errors');
+  const o = d.origin;
+  assert.ok(o.finite && o.amp > 1e-3, `impulse ${o.amp}`);
+  assert.ok(o.skippedAlias && o.panHeld, 'skipped step aliases previous; a pan without a step keeps the origin');
+  assert.equal(o.origin3, 8, 'origin moves with the shifting step'); assert.equal(o.prevOrigin3, 0, 'previous keeps its own origin');
+  assert.ok(o.worldShift <= 0.25 && o.prevWorldShift <= 0.25, `peak world drift ${o.worldShift} / ${o.prevWorldShift} m`);
+  assert.ok(d.cut.cutNull && d.cut.alias, 'cut exposes nothing stale, then previous = current');
+  assert.ok(d.wind.finite && d.wind.wake > 0.1, `wake ${d.wind.wake}`);
+  assert.ok(d.wind.cutAlias && d.wind.cutMax === 0, `wind after cut ${d.wind.cutMax}`);
+  assert.ok(d.wind.suppressedNull, 'no wind field at 181x');
+  assert.ok(d.chart.finite && d.chart.solidMax === 0 && d.chart.beyond === 0 && d.chart.open > 1e-4,
+    `chart solid ${d.chart.solidMax} beyond ${d.chart.beyond} open ${d.chart.open}`);
+  assert.equal(d.chart.bytes, ledgerTotal().total - PHYSICS_FIXED.sharedChart, 'no duplicate chart allocation');
+  assert.ok(d.pml.finite && d.pml.ratio < 0.7, `PML energy ratio ${d.pml.ratio}`);
+  assert.equal(d.rings.forwarded, 18, 'forwarded once each'); assert.equal(d.rings.capped, 16, '17 events capped at 16 slots');
+  assert.ok(d.rings.masked === 0 && d.rings.visible === 1 && d.rings.cleared, 'masked receivers and reset');
 });
