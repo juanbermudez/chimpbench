@@ -1,9 +1,11 @@
 import * as T from 'three/webgpu';
 import {
   cameraPosition, dFdx, dFdy, float, instancedBufferAttribute, interleavedGradientNoise, mix,
-  positionGeometry, screenCoordinate, smoothstep, texture, varying, vec3, vec4, wgslFn,
+  positionGeometry, screenCoordinate, smoothstep, texture, varying, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import type { LightBridge } from './env-passes';
+import { tslSafeSurfaceNormal } from './tsl-specular-aa';
+import { tslTreeBend } from './tsl-wind-bend';
 
 // Wave E3 far crowns: 12 prebaked full-sphere octahedral archetypes drawn as
 // camera-facing billboards in the 60–140 m band. Each layer holds an 8 × 8 atlas
@@ -26,6 +28,25 @@ type V3 = T.Node<'vec3'>;
 type V4 = T.Node<'vec4'>;
 type F = T.Node<'float'>;
 type M4 = T.Node<'mat4'>;
+
+/** World-space trunk base (x, y, z), followed by total tree height. */
+export type TreeWindAnchor = readonly [number, number, number, number];
+export interface TreeWind {
+  readonly direction: V2;
+  readonly strength: F;
+}
+
+/** Both LODs sample the same samplerless gust at the trunk's world XZ. */
+export function windAtTrunk(root: V2, time: F, wind: TreeWind): V2 {
+  const strength = wind.strength.clamp(0,1);
+  const phase = root.dot(vec2(.071,.093)).add(time.mul(strength.mul(.35).add(.45)));
+  const gust = phase.sin().mul(.35).add(.65);
+  return wind.direction.mul(strength.mul(strength).mul(gust));
+}
+
+export function treeWindOffset(height: F, anchor: V4, time: F, wind: TreeWind): V3 {
+  return tslTreeBend(height.sub(anchor.y),anchor.w,windAtTrunk(anchor.xz,time,wind));
+}
 
 const MiB = 1_048_576;
 export type ImpostorTier = 'high' | 'smooth';
@@ -303,18 +324,18 @@ fn crownFrameUV(o: vec3f, r: vec3f, cell: vec2f, h: f32) -> vec4f {
 // camera, octahedral view coordinate. Local space is centred, divided by the
 // crown radius and unrotated by the tree's yaw so views stay tree-relative.
 const billboardFn = wgslFn(`
-fn crownBillboard(center: vec3f, radius: f32, cam: vec3f, corner: vec2f, yaw: f32, sway: f32) -> mat4x4f {
+fn crownBillboard(center: vec3f, radius: f32, cam: vec3f, corner: vec2f, yaw: f32) -> mat4x4f {
   let toCam=cam-center;
-  let v=normalize(toCam);
+  let ray=select(vec3f(0.,0.,1.),toCam,dot(toCam,toCam)>1e-12);
+  let v=normalize(ray);
   let up0=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),abs(v.y)>.999);
   let right=normalize(cross(up0,v));
   let up=cross(v,right);
-  let lift=corner.y*.5+.5;
-  let world=center+(right*corner.x+up*corner.y)*radius*1.05+vec3f(1.,0.,.6)*sway*radius*lift;
+  let world=center+(right*corner.x+up*corner.y)*radius*1.05;
   let c=cos(yaw);
   let s=sin(yaw);
   let lp=(world-center)/radius;
-  let lo=toCam/radius;
+  let lo=ray/radius;
   let pl=vec3f(c*lp.x-s*lp.z,lp.y,s*lp.x+c*lp.z);
   let ol=vec3f(c*lo.x-s*lo.z,lo.y,s*lo.x+c*lo.z);
   return mat4x4f(vec4f(world,1.),vec4f(pl,0.),vec4f(ol,0.),vec4f(crownOctEncode(normalize(ol)),0.,0.));
@@ -461,6 +482,7 @@ export interface CrownImpostorOptions {
   readonly maps: ImpostorMaps;
   readonly time: F;
   readonly capacity: number;
+  readonly wind?: TreeWind;
 }
 export interface CrownImpostors {
   readonly mesh: T.Mesh;
@@ -471,18 +493,19 @@ export interface CrownImpostors {
    * transformed by the tree. No allocation; call commit() after the last write.
    */
   setCrown(i: number, x: number, y: number, z: number, radius: number, yaw: number, archetype: number,
-           fade: number, phase: number, tintR: number, tintG: number, tintB: number, tintA: number): void;
+           fade: number, phase: number, tintR: number, tintG: number, tintB: number, tintA: number, anchor?: TreeWindAnchor): void;
   commit(count: number): void;
   dispose(): void;
 }
 
 /** Shade nodes for one crown pixel. Exposed so a shadow, prepass or readback variant can reuse the same coverage. */
 export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; time: F;
-  crown: V4; meta: V4; tint: V4 }) {
+  crown: V4; meta: V4; tint: V4; anchor?: V4; wind?: TreeWind }) {
   const { light, maps, crown, meta, tint } = o;
-  const center = crown.xyz, radius = crown.w, yaw = meta.x, layer = meta.y, fade = meta.z, phase = meta.w;
-  const sway = phase.mul(6.2832).add(o.time.mul(0.9)).sin().mul(0.015);
-  const bb = billboardFn({ center, radius, cam: cameraPosition, corner: positionGeometry.xy, yaw, sway }) as unknown as M4;
+  const radius = crown.w.max(.001), yaw = meta.x, layer = meta.y, fade = meta.z;
+  const anchor = o.anchor ?? vec4(crown.x,crown.y.sub(radius.mul(2)),crown.z,radius.mul(2));
+  const center = crown.xyz.add(treeWindOffset(crown.y,anchor,o.time,o.wind ?? { direction: vec2(1,.6), strength: float(.3) }));
+  const bb = billboardFn({ center, radius, cam: cameraPosition, corner: positionGeometry.xy, yaw }) as unknown as M4;
   const col = (i: number) => bb.mul(vec4(i === 0 ? 1 : 0, i === 1 ? 1 : 0, i === 2 ? 1 : 0, i === 3 ? 1 : 0));
   const world = col(0).xyz;
   const blend = viewBlendFn({ e: col(3).xy }) as unknown as M4;
@@ -495,7 +518,7 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const w2 = flat1(blend.mul(vec4(0, 0, 1, 0)).x);
   const oLocal = flat3(col(2).xyz), pLocal = varying(col(1).xyz) as unknown as V3;
   const fLayer = flat1(layer), fYaw = flat1(yaw), fRadius = flat1(radius), fCenter = flat3(center);
-  const r = pLocal.sub(oLocal).normalize() as V3;
+  const r = tslSafeSurfaceNormal(pLocal.sub(oLocal),vec3(0,0,-1));
   const cells: V2[] = [frames01.xy, frames01.zw, frames2w.xy];
   const weights: F[] = [frames2w.z, frames2w.w, w2];
   const tile = maps.tile, guard = maps.guard, inner = (tile - 2 * guard) / tile;
@@ -512,15 +535,17 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const toAtlas = (cell: V2, img: V2) => cell.add(toTile(img).clamp(margin, margin.oneMinus())).div(G);
   const fetch = (map: T.Texture, uv: V2) => texture(map, uv).depth(fLayer).grad(gx, gy) as unknown as V4;
   const albedoCoverage: V4[] = [], normalDepth: V4[] = [], heights: F[] = [], projection: F[] = [];
+  const validHeight = (h: F) => h.greaterThanEqual(MIN_DECODED_HEIGHT).and(h.lessThanEqual(MAX_DECODED_HEIGHT));
   for (let k = 0; k < 3; k++) {
     const first = k === 0 ? uv0 : frameUVFn({ o: oLocal, r, cell: cells[k], h: float(0) }) as unknown as V4;
     const h = fetch(maps.normalDepth, toAtlas(cells[k], first.xy)).z.mul(-2).add(1);
-    const second = frameUVFn({ o: oLocal, r, cell: cells[k], h }) as unknown as V4;
+    const second = frameUVFn({ o: oLocal, r, cell: cells[k], h: validHeight(h).select(h,float(0)) }) as unknown as V4;
     const atlas = toAtlas(cells[k], second.xy);
     albedoCoverage.push(fetch(maps.albedoCoverage, atlas));
     const n = fetch(maps.normalDepth, atlas);
     normalDepth.push(n);
-    heights.push(n.z.mul(-2).add(1));
+    // An invalid parallax tap cannot become a hit at a different depth.
+    heights.push(validHeight(h).select(n.z.mul(-2).add(1),float(INACTIVE_HEIGHT)));
     projection.push(weights[k].mul(second.z).mul(second.w));
   }
   // Keep cutout coverage tied to projection. Transparent texels carry
@@ -541,7 +566,7 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
     normal = normal.add((octDecodeFn({ e: n.xy }) as unknown as V3).mul(w));
     aoSum = aoSum.add(n.w.mul(w));
     const h = heights[k];
-    const usableHeight = w.greaterThan(0).and(h.greaterThanEqual(MIN_DECODED_HEIGHT)).and(h.lessThanEqual(MAX_DECODED_HEIGHT));
+    const usableHeight = w.greaterThan(0).and(validHeight(h));
     hSum = hSum.add(usableHeight.select(h, float(0)).mul(w));
   }
   const inv = float(1).div(wSum.max(MIN_WEIGHT_SUM));
@@ -549,8 +574,7 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const fruitMask = smoothstep(0.55, 0.85, height.mul(0.5).add(0.5)).mul(tint.w);
   const base = mix(albedo.mul(inv), varying(tint.xyz) as unknown as V3, fruitMask);
   // Rejected views can leave a zero sum: guard before normalizing so no fragment carries NaN.
-  const safeNormal = normal.length().greaterThan(1e-6).select(normal, vec3(0, 1, 0)).normalize();
-  const nWorld = (rotateYFn({ v: safeNormal, yaw: fYaw }) as unknown as V3).normalize();
+  const nWorld = rotateYFn({ v: tslSafeSurfaceNormal(normal), yaw: fYaw }) as unknown as V3;
   // Surface point along the ray at the blended front height, back in world metres.
   const toViewer = oLocal.normalize();
   const tSurf = height.sub(oLocal.dot(toViewer)).div(r.dot(toViewer).min(-0.02));
@@ -581,15 +605,19 @@ export function createCrownImpostors(options: CrownImpostorOptions): CrownImpost
   const crownAttr = new T.InstancedBufferAttribute(crownData, 4).setUsage(T.DynamicDrawUsage);
   const metaAttr = new T.InstancedBufferAttribute(metaData, 4).setUsage(T.DynamicDrawUsage);
   const tintAttr = new T.InstancedBufferAttribute(tintData, 4).setUsage(T.DynamicDrawUsage);
+  const anchorData = new Float32Array(capacity * 4);
+  const anchorAttr = new T.InstancedBufferAttribute(anchorData, 4).setUsage(T.DynamicDrawUsage);
   geometry.setAttribute('aCrown', crownAttr);
   geometry.setAttribute('aCrownMeta', metaAttr);
   geometry.setAttribute('aCrownTint', tintAttr);
+  geometry.setAttribute('aWindAnchor',anchorAttr);
   geometry.instanceCount = 0;
   const nodes = crownImpostorNodes({
-    light: options.light, maps, time: options.time,
+    light: options.light, maps, time: options.time, wind: options.wind,
     crown: instancedBufferAttribute(crownAttr) as unknown as V4,
     meta: instancedBufferAttribute(metaAttr) as unknown as V4,
     tint: instancedBufferAttribute(tintAttr) as unknown as V4,
+    anchor: instancedBufferAttribute(anchorAttr) as unknown as V4,
   });
   const material = new T.MeshBasicNodeMaterial();
   material.positionNode = nodes.position;
@@ -603,17 +631,22 @@ export function createCrownImpostors(options: CrownImpostorOptions): CrownImpost
   mesh.name = 'crown-impostors';
   return {
     mesh, material, capacity,
-    setCrown(i, x, y, z, radius, yaw, archetype, fade, phase, tr, tg, tb, ta) {
+    setCrown(i, x, y, z, radius, yaw, archetype, fade, phase, tr, tg, tb, ta, anchor) {
       if (i < 0 || i >= capacity) throw new RangeError(`crown ${i} outside capacity ${capacity}`);
       const k = i * 4;
       crownData[k] = x; crownData[k + 1] = y; crownData[k + 2] = z; crownData[k + 3] = radius;
       metaData[k] = yaw; metaData[k + 1] = Math.min(IMPOSTOR_ARCHETYPES - 1, Math.max(0, archetype | 0));
       metaData[k + 2] = fade; metaData[k + 3] = phase;
       tintData[k] = tr; tintData[k + 1] = tg; tintData[k + 2] = tb; tintData[k + 3] = ta;
+      if (anchor) anchorData.set(anchor,k);
+      else {
+        anchorData[k] = x; anchorData[k + 1] = y - 2 * radius;
+        anchorData[k + 2] = z; anchorData[k + 3] = 2 * radius;
+      }
     },
     commit(count) {
       geometry.instanceCount = Math.min(capacity, Math.max(0, count | 0));
-      crownAttr.needsUpdate = metaAttr.needsUpdate = tintAttr.needsUpdate = true;
+      crownAttr.needsUpdate = metaAttr.needsUpdate = tintAttr.needsUpdate = anchorAttr.needsUpdate = true;
     },
     dispose() { geometry.dispose(); plane.dispose(); material.dispose(); },
   };

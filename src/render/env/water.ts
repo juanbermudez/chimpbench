@@ -4,6 +4,10 @@ import { createNeutralRainAtlas, createWaterSlopes } from './textures';
 import { RAIN_GLSL, HEIGHT_HALF, WATER_LEVEL, Owner, patchMaterial, type SharedUniforms } from './shared';
 import type { Terrain } from './terrain';
 import { riffles } from './flow';
+import {
+  FLOW_CHART_CELL_M, FLOW_CHART_SIZE, FlowChart, flowChartOrigin,
+  type StreamObstacles, type StreamSpline,
+} from '../webgpu/stream-optics';
 
 // The stream: a ribbon along the river spline. Its UVs are ribbon coordinates (metres across, metres along), so
 // the surface pattern follows the channel without the radial smear of world-projected UVs at bends. Normals come
@@ -13,10 +17,52 @@ import { riffles } from './flow';
 // and pools go dark; reflections are the sky IBL times sky visibility under the crowns (no per-view boost).
 // Rain rings and up to 16 interaction ripples (drinkers, waders) perturb the surface.
 
-export const waterInputs = new WeakMap<THREE.Mesh, {
+interface WaterInputs {
   stones: THREE.Vector3[]; stoneCount: number; ripples: THREE.Vector4[];
   slopes: THREE.Texture; rainAtlas: THREE.Texture;
-}>();
+  terrain: Terrain; spline: StreamSpline;
+}
+export const waterInputs = new WeakMap<THREE.Mesh, WaterInputs>();
+
+/** Window-local optical inputs. The chart follows the patch of water in view. */
+export function createWaterChart(source: WaterInputs, owner: Owner) {
+  const { terrain, spline, stoneCount } = source;
+  const waterPools = terrain.pools ?? [];
+  const pools = Float32Array.from(waterPools.flatMap(p => [p.x, p.z, p.r, p.level]));
+  const obstacles: StreamObstacles = {
+    stones: Float32Array.from(terrain.fordStones), stoneCount,
+    pools: Float32Array.from(waterPools.flatMap(p => [p.x, p.z, p.r])), poolCount: waterPools.length,
+    logs: new Float32Array(0), logCount: 0,
+  };
+  const chart = owner.own(new FlowChart());
+  const depths = new Float32Array(FLOW_CHART_SIZE ** 2);
+  let layoutX = Infinity, layoutZ = Infinity;
+  // Recenter in 8 m steps so sub-cell camera motion never uploads the chart.
+  const update = (focusX: number, focusZ: number) => {
+    const ox = flowChartOrigin(Math.floor(focusX / 8) * 8 + 4);
+    const oz = flowChartOrigin(Math.floor(focusZ / 8) * 8 + 4);
+    if (ox === layoutX && oz === layoutZ) return false;
+    for (let j = 0; j < FLOW_CHART_SIZE; j++) {
+      const z = oz + (j + 0.5) * FLOW_CHART_CELL_M;
+      for (let i = 0; i < FLOW_CHART_SIZE; i++) {
+        const x = ox + (i + 0.5) * FLOW_CHART_CELL_M;
+        let level = WATER_LEVEL;
+        for (let k = 0; k < pools.length; k += 4) {
+          if ((x - pools[k]) ** 2 + (z - pools[k + 1]) ** 2 < pools[k + 2] ** 2) {
+            level = pools[k + 3];
+            break;
+          }
+        }
+        depths[j * FLOW_CHART_SIZE + i] = level - terrain.height(x, z);
+      }
+    }
+    chart.build(spline, obstacles, ox, oz, depths);
+    layoutX = ox; layoutZ = oz;
+    return true;
+  };
+  update(...terrain.origin);
+  return { chart, pools, update };
+}
 export interface WaterSurface {
   mesh: THREE.Mesh;
   /** Scale that turns the diffuse-tuned scene IBL into a physically bright sky for reflections (1/intensity). */
@@ -35,6 +81,8 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
   const riffle = riffles({ lengths, fords: terrain.fordArc, seed: 1049 });
   const positions: number[] = []; const uvs: number[] = []; const extra: number[] = []; const index: number[] = []; const levels: number[] = [];
   const frames: number[] = [], previous: number[] = [], spans: number[] = [];
+  const opticalX: number[] = [], opticalZ: number[] = [], opticalWidth: number[] = [], opticalSpeed: number[] = [];
+  const opticalConnections: number[] = [];
   let rows = 0;
   // The ribbon covers the height texture around the terrain's origin. The field view's 8 km stream can leave and
   // re-enter a window at a meander, so there each stretch inside becomes its own strip.
@@ -43,6 +91,9 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
     if (Math.abs(p.x - ox) > reach || Math.abs(p.z - oz) > reach) { if (rows && !field) break; joined = false; continue; }
+    if (rows) opticalConnections.push(+joined);
+    opticalX.push(p.x); opticalZ.push(p.z); opticalWidth.push(halfWidth[i]);
+    opticalSpeed.push(.18 + .42 * riffle[i]);
     const t = tangents[i];
     const nx = -t.z, nz = t.x;
     const w = halfWidth[i] + 2.2;
@@ -308,7 +359,12 @@ export function createWater(terrain: Terrain, uniforms: SharedUniforms, owner: O
   mesh.name = 'river';
   mesh.receiveShadow = true;
   mesh.renderOrder = 2;
-  waterInputs.set(mesh, { stones, stoneCount, ripples, slopes, rainAtlas });
+  const spline: StreamSpline = {
+    count: rows, x: Float32Array.from(opticalX), z: Float32Array.from(opticalZ),
+    halfWidth: Float32Array.from(opticalWidth), speed: Float32Array.from(opticalSpeed),
+    connected: Uint8Array.from(opticalConnections),
+  };
+  waterInputs.set(mesh, { stones, stoneCount, ripples, slopes, rainAtlas, terrain, spline });
   return {
     mesh, envBoost, perspective,
     ripple(x, z, strength, time) {

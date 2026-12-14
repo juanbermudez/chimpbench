@@ -1,6 +1,8 @@
 import { casterSources } from './cells';
 import { MAX_VINES, MAX_FRUIT_DROPS, type DynamicsQueries, type WoodQueries, type VineAnchors, type FruitEvents } from './env-contract';
 import * as THREE from 'three';
+import { EnvironmentNode, MeshStandardNodeMaterial, type LightsNode, type Node, type NodeBuilder } from 'three/webgpu';
+import { Fn, attribute, mix, modelWorldMatrix, modelWorldMatrixInverse, uniform, vec3, vec4 } from 'three/tsl';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { simplex2d } from 'math/noise';
 import type { Quality, Tree, World } from '../../types';
@@ -15,6 +17,8 @@ import { cellOf, compact, type CulledKind, type Culler } from './cells';
 import { FIELD_TILE, runSteps, tileRange, tileSeed } from './field';
 import { ORTHO_FAR_ENTER, ORTHO_FAR_EXIT, farStrategyView } from './output';
 import { FRUIT_COLOURS, FRUIT_COLOUR_DEFAULT, CLUSTER_MAX_SCALE_PERSPECTIVE, CLUSTER_MAX_SCALE_STRATEGY, CLUSTER_MIN_PX_PERSPECTIVE, CLUSTER_MIN_PX_STRATEGY, CLUSTER_RADIUS, CLUSTER_SCALE_PERSPECTIVE, CLUSTER_SCALE_STRATEGY, LOWER_SLOT_SHARE, TINT_PERSPECTIVE, TINT_STRATEGY, clusterColour, clusterLevel, clusterSize, clusterSlots, cropShare, crownTintByte, fruitColour, hexBytes, legacySlots, fallenUnit, treeById, tintColour, toHex } from './fruit';
+import { treeWindOffset, windAtTrunk, type TreeWind, type TreeWindAnchor } from '../webgpu/impostors';
+import { GRASS_REACH, TREE_REACH, TREE_REACH_BASE, tslGrassBend } from '../webgpu/tsl-wind-bend';
 
 // Multi-tier Kibale forest: emergent and canopy crowns built from lit,
 // alpha-to-coverage leaf cards, buttressed trunks, lianas and aerial fig
@@ -33,6 +37,70 @@ interface Architecture {
 
 /** Understory distance limits in perspective views (m); design assumption: herbs and ferns are sub-pixel beyond ~45 m. */
 const PLANT_FAR = 45, SHRUB_FAR = 70;
+
+/** Share these live weather nodes with the crown-impostor batch. */
+export function vegetationWind(u: SharedUniforms): TreeWind & { time: Node<'float'> } {
+  return {
+    direction: uniform(u.uWindDir.value),
+    strength: uniform(u.uWind.value).onRenderUpdate(() => u.uWind.value),
+    time: uniform(u.uTime.value).onRenderUpdate(() => u.uTime.value),
+  };
+}
+
+/** Keep the scene's hemispherical environment lobe without a CubeUV sampler. */
+function bindHemisphereEnvironment(material: MeshStandardNodeMaterial) {
+  const setup = material.setupEnvironment.bind(material);
+  material.setupEnvironment = builder => {
+    const { lightsNode } = builder as unknown as { lightsNode?: LightsNode };
+    const hemi = lightsNode?.getLights().find(o => o instanceof THREE.HemisphereLight);
+    const original = setup(builder);
+    if (!hemi || !original) return original;
+    const strength = uniform(hemi.intensity).onRenderUpdate(() => hemi.intensity);
+    const sky = uniform(hemi.color), floor = uniform(hemi.groundColor);
+    const env = Fn((_: [], envBuilder: NodeBuilder) => {
+      const { getUV } = envBuilder.context as { getUV: () => Node<'vec3'> };
+      return mix(floor,sky,getUV().y.mul(.5).add(.5)).mul(strength);
+    })();
+    return new EnvironmentNode(env);
+  };
+}
+
+// Surface installation and prepass swaps assign the mesh material after the
+// vegetation has been built. Decorate the installed colour and caster nodes
+// at assignment so detached compiles and prepass copies see the same motion.
+function bindWindMaterial(mesh: THREE.InstancedMesh, wind: ReturnType<typeof vegetationWind>,
+                          kind?: 'wood' | 'crown' | 'grass') {
+  let material = mesh.material;
+  const wired = new WeakSet<MeshStandardNodeMaterial>();
+  Object.defineProperty(mesh,'material',{
+    configurable: true, enumerable: true,
+    get: () => material,
+    set(next: typeof material) {
+      material = next;
+      if (!(next instanceof MeshStandardNodeMaterial) || !next.positionNode || wired.has(next)) return;
+      wired.add(next);
+      bindHemisphereEnvironment(next);
+      if (!kind) return;
+      const original = next.positionNode as Node<'vec3'>;
+      const anchor = attribute('aWindAnchor','vec4');
+      next.positionNode = Fn(() => {
+        const local = original.toVar();
+        const world = modelWorldMatrix.mul(vec4(local,1)).xyz;
+        const height = kind === 'crown' ? attribute('aCrown','vec4').y : world.y;
+        let offset: Node<'vec3'>;
+        if (kind === 'grass') {
+          const sway = windAtTrunk(anchor.xz,wind.time,wind);
+          const h = world.y.sub(anchor.y).clamp(0,anchor.w);
+          const angle = sway.length().mul(h.div(anchor.w.max(.01))).mul(Math.PI / 2);
+          offset = tslGrassBend(h,sway,angle,vec3(0,1,0)).offset;
+        } else {
+          offset = treeWindOffset(height,anchor,wind.time,wind).mul(anchor.w.greaterThan(0).select(1,0));
+        }
+        return local.add(modelWorldMatrixInverse.mul(vec4(offset,0)).xyz);
+      })();
+    },
+  });
+}
 /** Share of the daylight fruit glow kept in perspective views (A). */
 export const FRUIT_GLOW_PERSPECTIVE = 0.2;
 /** Orthographic frame height (m) at which the understory and lianas hide, and the lower height at which they return
@@ -599,6 +667,8 @@ export interface Vegetation extends WoodQueries, DynamicsQueries {
   trunkList: Float32Array;
   /** Keep-clear object slot of each trunkList entry (occluders.ts). */
   trunkObj: Int32Array;
+  /** Same trunk anchor used by the 3D wind shader, keyed by keep-clear slot. */
+  readonly windAnchor?: (slot: number) => TreeWindAnchor | undefined;
   /** Keep-clear object slot of a simulated tree, or −1. */
   objOfTree(treeId: number): number;
   /** Ground gap points under crowns where light shafts can land. */
@@ -916,6 +986,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   // Keep-clear object slot carried by every part of the tree being built (limbs add LIMB_FLAG: they follow the crown).
   let treeObj = -1;
   const trunkObjs: number[] = [];
+  const treeWindAnchors = new Map<number,TreeWindAnchor>();
+  let treeWindReach = 0;
   const objByTree = new Map<number, number>();
   const allLobes: number[] = [];
   const allTrunks: number[] = [];
@@ -1054,6 +1126,9 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     for (const l of lobes) lobeBound.push(l.x, l.y, l.z, l.r * (0.55 + 0.45 * l.flat));
     treeObj = addObject(occluders, OBJ_TREE, x, g - 0.5, z, trunkTop.x, trunkTop.y, trunkTop.z, girth * 1.05, lobeBound);
     trunkObjs.push(treeObj);
+    const windAnchor: TreeWindAnchor = [x,g,z,H];
+    treeWindAnchors.set(treeObj,windAnchor);
+    treeWindReach = Math.max(treeWindReach, (TREE_REACH_BASE + TREE_REACH * H) * 1.02);
     if (simTree) objByTree.set(simTree.id, treeObj);
     const flared = arch.buttress > 0 && H > 12 && (!!simTree || girth > 0.45);
     // H: on a slope the downhill ground drops below the trunk's origin; start the wood under the lowest ground around
@@ -1180,6 +1255,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         const ry = terrain.height(rx, rz) - 0.2, ex = rx + (rand() - 0.5) * 0.4, ey = lobe.y - lobe.r * lobe.flat * 0.5, ez = rz + (rand() - 0.5) * 0.4, rr = 0.035 + rand() * 0.05;
         // Each root is its own keep-clear part (it hangs metres from the trunk axis), fading with its tree too.
         const rootObj = addObject(occluders, OBJ_TREE, rx, ry, rz, ex, ey, ez, rr + 0.1, undefined, treeObj);
+        treeWindAnchors.set(rootObj,windAnchor);
         cylinder(limbs, rx, ry, rz, ex, ey, ez, rr, color, rootObj + LIMB_FLAG);
       }
     }
@@ -1456,12 +1532,14 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     }
     if (field) yield;
     const withObj = material === barkMaterial || material === leafMaterial;
+    const grass = material === plantMaterial;
     // Per-instance attributes live on the geometry, so tagged batches get their own copy.
-    const geo = withCrown || withObj ? owner.own(geometry.clone()) : geometry;
+    const geo = withCrown || withObj || grass ? owner.own(geometry.clone()) : geometry;
     const mesh = new THREE.InstancedMesh(geo, material, Math.max(1, items.length));
     const crownData = withCrown ? new Float32Array(Math.max(1, items.length) * 4) : null;
     const barkUv = material === barkMaterial ? new Float32Array(Math.max(1, items.length) * 2) : null;
     const objData = withObj ? new Float32Array(Math.max(1, items.length)) : null;
+    const windData = withObj || grass ? new Float32Array(Math.max(1, items.length) * 4) : null;
     for (let i = 0; i < items.length; i++) {
       if (field && (i & 511) === 0) yield;
       const item = items[i];
@@ -1470,10 +1548,20 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
       if (crownData && item.crown) crownData.set(item.crown, i * 4);
       if (barkUv && item.barkUv) barkUv.set(item.barkUv, i * 2);
       if (objData) objData[i] = item.obj ?? 0;
+      if (windData) {
+        if (grass) {
+          const e = item.m.elements;
+          windData.set([e[12],e[13],e[14],Math.hypot(e[4],e[5],e[6])],i * 4);
+        } else {
+          const anchor = treeWindAnchors.get((item.obj ?? -1) % LIMB_FLAG);
+          if (anchor) windData.set(anchor,i * 4);
+        }
+      }
     }
     if (crownData) geo.setAttribute('aCrown', new THREE.InstancedBufferAttribute(crownData, 4));
     if (barkUv) geo.setAttribute('aBarkUv', new THREE.InstancedBufferAttribute(barkUv, 2));
     if (objData) geo.setAttribute('aObj', new THREE.InstancedBufferAttribute(objData, 1));
+    if (windData) geo.setAttribute('aWindAnchor',new THREE.InstancedBufferAttribute(windData,4));
     if (!items.length) mesh.setColorAt(0, new THREE.Color());
     if (material === barkMaterial) mesh.customDepthMaterial = kit.barkDepth;
     mesh.count = items.length;
@@ -1518,6 +1606,18 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   // Cell culling (cells.ts): colour copies for the camera, shadow-only twins for the sun; pads cover wind sway.
   const rings = new Map<CulledKind, ReturnType<typeof shadowRings>>();
   function register(kind: CulledKind, makeProxy: () => THREE.BufferGeometry) {
+    const anchor = kind.streams.find(s => s.name === 'aWindAnchor');
+    if (anchor && kind.shadow) {
+      // The generic culler supplies a shadow stream for aCrown. Keep the
+      // trunk anchor in the same instance order for the two shadow rings.
+      const data = new Float32Array(anchor.src.length);
+      const attr = new THREE.InstancedBufferAttribute(data,4).setUsage(THREE.DynamicDrawUsage);
+      anchor.shadow = attr;
+      kind.shadow.geometry.setAttribute(anchor.name,attr);
+      if (culler.enabled) compact(anchor.src,4,kind.start,kind.visS,data,kind.colour.userData.keep);
+      else data.set(anchor.src);
+      prefixUploader(attr)(kind.shadow.count);
+    }
     if (effects.proxies) rings.set(kind,shadowRings(kind,culler,makeProxy(),owner));
   }
   function woodProxy(sides: number, taper: number) {
@@ -1535,9 +1635,11 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     geometry.setIndex(sweepIndices(sides,[0,1,2,3,4,5,6],1));
     geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(),1);
     const slots = new Float32Array(list.length), offsets = new Float32Array(list.length);
+    const windData = new Float32Array(list.length * 4);
     geometry.setAttribute('aObj',new THREE.InstancedBufferAttribute(slots,1));
     geometry.setAttribute('aCrown',new THREE.InstancedBufferAttribute(offsets,1));
     geometry.setAttribute('aBarkUv',new THREE.InstancedBufferAttribute(new Float32Array(list.length*2),2));
+    geometry.setAttribute('aWindAnchor',new THREE.InstancedBufferAttribute(windData,4));
     const mesh = new THREE.InstancedMesh(geometry,owner.own(sweepMaterial(barkMaterial,texture)),list.length);
     mesh.customDepthMaterial = owner.own(sweepMaterial(kit.barkDepth,texture));
     mesh.castShadow = mesh.receiveShadow = true;
@@ -1546,6 +1648,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     if (field) yield;
     for (let i = 0; i < list.length; i++) {
       slots[i] = list[i].obj;
+      const anchor = treeWindAnchors.get(list[i].obj % LIMB_FLAG);
+      if (anchor) windData.set(anchor,i * 4);
       offsets[i] = stride*i;
       bakeSweep(list[i],sides,data,offsets[i],m);
       mesh.setMatrixAt(i,m);
@@ -1556,7 +1660,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     const reduced = new THREE.Uint16BufferAttribute(sweepIndices(sides, sides === 20 ? [0,3,5,6] : [0,3,6], 2), 1);
     const descriptor = { texture, stride, sides, bounds: geometry.boundingSphere, reduced };
     if (field) yield;
-    const kind = yield* culler.addSteps(mesh, { pad: 0.15 });
+    const kind = yield* culler.addSteps(mesh, { pad: 0.15 + treeWindReach });
     if (field) yield;
     sweeps.set(geometry, descriptor);
     if (kind.shadow) sweeps.set(kind.shadow.geometry, descriptor);
@@ -1573,16 +1677,16 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   yield* addSweeps(knees,8,'knees');
   // Alpha-tested foliage draws after opaque surfaces (Apple GPUs can defer hidden opaque fragments, not tested ones).
   if (field) yield;
-  register(yield* culler.addSteps(trunkMesh, { pad: 0.5 }), () => woodProxy(8,0.7));
+  register(yield* culler.addSteps(trunkMesh, { pad: 0.5 + treeWindReach }), () => woodProxy(8,0.7));
   if (field) yield;
-  register(yield* culler.addSteps(limbMesh, { pad: 1 }), () => woodProxy(5,0.55));
+  register(yield* culler.addSteps(limbMesh, { pad: 1 + treeWindReach }), () => woodProxy(5,0.55));
   if (field) yield;
-  register(yield* culler.addSteps(twigMesh, { pad: 1 }), () => woodProxy(4,TWIG_TIP));
+  register(yield* culler.addSteps(twigMesh, { pad: 1 + treeWindReach }), () => woodProxy(4,TWIG_TIP));
   if (field) yield;
   register(yield* culler.addSteps(finMesh, { pad: 0.3 }), () => buttressGeometry(2));
   if (field) yield;
   for (const [cell,mesh] of crownMeshes.entries()) {
-    const kind = yield* culler.addSteps(mesh, { pad: 1.56 });
+    const kind = yield* culler.addSteps(mesh, { pad: 1.56 + treeWindReach });
     if (field) yield;
     register(kind, () => shadowLobe(cell,5,shootCoverage(leafMaterial.map!,cell)));
     mesh.renderOrder = 1;
@@ -1591,12 +1695,23 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   yield* culler.addSteps(shrubMesh, { pad: 1, maxDist: SHRUB_FAR });
   const shadowBatches = Array.from(rings.values());
   if (field) yield;
-  yield* culler.addSteps(frondMesh, { pad: 0.5, maxDist: PLANT_FAR });
+  yield* culler.addSteps(frondMesh, { pad: 0.5 + GRASS_REACH * 3, maxDist: PLANT_FAR });
   if (field) yield;
-  yield* culler.addSteps(herbMesh, { pad: 0.5, maxDist: PLANT_FAR });
+  yield* culler.addSteps(herbMesh, { pad: 0.5 + GRASS_REACH * 3, maxDist: PLANT_FAR });
   if (field) yield;
   yield* culler.addSteps(rootLitterMesh, { pad: 0.3, maxDist: PLANT_FAR });
   for (const mesh of [shrubMesh, frondMesh, herbMesh, rootLitterMesh]) mesh.renderOrder = 1;
+  const wind = vegetationWind(uniforms);
+  group.traverse(object => {
+    if (!(object instanceof THREE.InstancedMesh)) return;
+    if (!object.geometry.hasAttribute('aWindAnchor')) {
+      if (object === shrubMesh) bindWindMaterial(object,wind);
+      return;
+    }
+    const kind = object === frondMesh || object === herbMesh ? 'grass'
+      : object.geometry.getAttribute('aCrown')?.itemSize === 4 ? 'crown' : 'wood';
+    bindWindMaterial(object,wind,kind);
+  });
   if (field) yield;
 
   // Lianas: one merged tube mesh.
@@ -1905,6 +2020,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     lobes: lobeData,
     trunkList,
     trunkObj: new Int32Array(trunkObjs),
+    windAnchor: slot => treeWindAnchors.get(slot),
     objOfTree: treeId => objByTree.get(treeId) ?? -1,
     update, updateFeeding, setQuality,
     isOrthoFar: () => kit.orthoFar,
