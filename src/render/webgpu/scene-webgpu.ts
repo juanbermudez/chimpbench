@@ -51,15 +51,13 @@ import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
-import { EXPOSURE_MODE, EXPOSURE_RANGE, createPost, createSceneMRT, motionMatrices, runHistoryFixture, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
+import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
 /** Internal pixels per CSS pixel before the temporal upscale: 1920×1200 into 2880×1800 at High, 1440×900 at Smooth. */
 export const GPU_INTERNAL_RATIO = { high: 4 / 3, medium: 1.2, low: 16 / 15 } as const;
 export const GPU_SMOOTH_RATIO = 1;
 /** History storage of the temporal resolve unless ?history= says otherwise. */
 export const DEFAULT_HISTORY: HistoryKind = 'rgb9e5';
-/** Scene-linear exposure the look is authored at, before the metered gain: perspective views and the strategy view. */
-const EXPOSURE_BASE = { perspective: 1.5, strategy: 1.28 } as const;
 
 type Mats = ReturnType<typeof createMaterials>;
 /** Builds the environment side of the frame. The default is the stand-in; integration passes the real adapter. */
@@ -468,7 +466,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const nextKey: HistoryKey = { mode: '', window: win, width: 0, height: 0, nativeWidth: 0, nativeHeight: 0, generation: 0 };
     let hasKey = false, generation = 0;
     const reducedMotion = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
+    // Image gates: ?exposure=fixed develops every frame at the environment's exposure alone (metered gain exactly 1),
+    // ?tonemap=neutral with the WebGL2 renderer's curve, ?grain=0 without grain, and ?jitter=0 holds the sub-pixel
+    // jitter on its first phase, so a scene that stands still is drawn the same way every frame.
     const fixedExposure = flags.get('exposure') === 'fixed', tonemap = flags.get('tonemap') === 'neutral' ? 'neutral' : 'agx';
+    const grain = flags.get('grain') !== '0', jitter = flags.get('jitter') !== '0';
     const pace = createPace(), lastEye = new T.Vector3(), lastRotation = new T.Quaternion();
     let last = performance.now(), first = true, replay = false, lastCamera = rig.camera;
     let serial = 0, phase = 0, steady = 0, far = false, fence = false, retired = -1, frameEma = 1 / 60;
@@ -636,7 +638,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), serial);
       // The probe's extra picture is no part of the frame: it goes unstamped and shows in a batch's total.
       if (probe.portrait) { const held = timing; timing = -1; portrait?.redraw(); timing = held; }
-      phase = (phase + 1) % JITTER_PHASES;
+      if (jitter) phase = (phase + 1) % JITTER_PHASES;
     }
     /**
      * Steps 2 to 5 for the frame record as it stands, as serial `serial`: the environment's compute, shadows, the
@@ -715,12 +717,15 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         if (next) commitWindow(next);
         if (windowOff) return;
       }
-      // Match the main renderer's mid-morning light during fast-forward.
+      // Match the main renderer's mid-morning light during fast-forward: the sun, and with it everything the sky and
+      // the exposure are worked out from, or they would follow the clock through day and night several times a second.
       steady += (T.MathUtils.smoothstep(frame.simRate / 3600, 6, 20) - steady) * (1 - Math.exp(-1.5 * dt));
       if (steady > 0.001) {
         solarPosition(10, env.dayOfYear, solar);
         env.sunDir.lerp(directionFrom(solar.alt, solar.az, center), steady).normalize();
-        env.daylight = T.MathUtils.lerp(env.daylight, 1, steady);
+        env.sunAltitude = Math.asin(env.sunDir.y); env.sunAzimuth = Math.atan2(env.sunDir.x, -env.sunDir.z);
+        env.daylight = T.MathUtils.lerp(env.daylight, 1, steady); env.night = T.MathUtils.lerp(env.night, 0, steady);
+        env.moonLight *= 1 - steady; env.hour = T.MathUtils.lerp(env.hour, 10, steady);
       }
       cut ||= first || camera !== lastCamera || rig.cutDip > 0.05 || camera.position.distanceTo(lastEye) > Math.max(2, rig.frameHeight() * 0.3)
         || camera.quaternion.angleTo(lastRotation) > 0.35;
@@ -777,15 +782,17 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       } else mats.focus.value.w = 0;
       if (reset) { oldData.set(data); mats.lastWind.value.copy(mats.wind.value); }
 
-      // What steps 3 to 5 develop the picture with.
-      const night = 1 - T.MathUtils.clamp(env.daylight, 0, 1), flash = env.flash ?? 0, p = post.params;
+      // What steps 3 to 5 develop the picture with, from the same inputs as the WebGL2 renderer's grade (../env/post.ts)
+      // so the two can be compared: the exposure is the environment's, applied once, and the metered gain works to
+      // that renderer's comfort band, so in daylight it is 1.
+      const night = env.night, flash = env.flash ?? 0, p = post.params;
       p.dt = dt; p.time = frame.elapsed;
-      p.exposureBase = perspective ? EXPOSURE_BASE.perspective : EXPOSURE_BASE.strategy;
-      p.exposureLo = T.MathUtils.lerp(EXPOSURE_RANGE.night[0], EXPOSURE_RANGE.day[0], 1 - night);
-      p.exposureHi = T.MathUtils.lerp(EXPOSURE_RANGE.night[1], EXPOSURE_RANGE.day[1], 1 - night);
+      p.exposureBase = developedExposure(passes.sky?.rig.exposure ?? 1, flash, tonemap === 'neutral' && perspective ? night : 0);
+      p.bandLo = T.MathUtils.lerp(EXPOSURE_BAND.day[0], EXPOSURE_BAND.night[0], night);
+      p.bandHi = T.MathUtils.lerp(EXPOSURE_BAND.day[1], EXPOSURE_BAND.night[1], night);
       p.exposureMode = fixedExposure ? EXPOSURE_MODE.fixed : cut ? EXPOSURE_MODE.cut : EXPOSURE_MODE.adapt;
-      p.bloom = (0.18 + night * 0.3 + flash * 0.3) * 0.6; p.vignette = rig.mode === 'close' ? 0.2 : 0.3; p.grain = 0.018 + night * 0.02;
-      p.tonemap = tonemap; p.flash = flash;
+      p.bloom = (0.18 + night * 0.3 + flash * 0.3) * 0.6; p.vignette = perspective ? 0.2 : 0.3; p.grain = grain ? 0.018 + night * 0.02 : 0;
+      p.tonemap = tonemap; p.flash = flash * 2.5;
       const begin = perfNow();
       renderer.info.reset();
       // 2 to 5: compute, shadows, lighting, resolve.

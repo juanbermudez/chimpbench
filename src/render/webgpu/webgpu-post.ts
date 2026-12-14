@@ -5,8 +5,9 @@
 // Everything below reads those three textures and runs on the device directly, outside three's node system, so no
 // intermediate target is created that the memory table does not list:
 //
-//   meter      64-bin histogram of log luminance without the sky, reduced on the GPU to an exposure gain that eases
-//              toward its target. The gain stays on the GPU: nothing is read back.
+//   meter      64-bin histogram of log luminance, reduced on the GPU to the frame's log-average and a gain that is 1
+//              while that average is inside a comfort band and eases back to the band's edge outside it. The gain
+//              stays on the GPU: nothing is read back.
 //   resolve    internal -> output size. Reprojects last frame's picture by the motion attachment, rejects it where the
 //              depth it predicted is not the depth that was there, clips it to the neighbourhood's colour box and
 //              blends this frame's jittered sample in. History is 8 B per output pixel in all.
@@ -104,16 +105,40 @@ export const HISTORY_FORMAT = { rgb9e5: 'rgb9e5ufloat', rg11b10: 'rg11b10ufloat'
 /** Bytes per output pixel of one history image. Each kind keeps two: the one read and the one written. */
 export const HISTORY_BYTES = { rgb9e5: 4, rg11b10: 4, fp16: 8 } as const;
 export const BLOOM_LEVELS = 5;
-/** Histogram range in EV (log2 of scene-linear luminance) and its bin count. */
-export const METER = { bins: 64, minEV: -14, maxEV: 8, drop: [0.10, 0.05], grey: 0.18, stride: 4, brighter: 0.4, darker: 1.2, holdFrames: 4 } as const;
-/** Gain limits of the adapted exposure by day and at night. */
-export const EXPOSURE_RANGE = { day: [0.6, 2.0], night: [0.7, 1.3] } as const;
+/**
+ * Histogram range in EV (log2 of scene-linear luminance) and its bin count; the luminance added before the log, so
+ * black has one; every how many pixels a sample is taken; seconds to ease toward a higher and a lower gain.
+ */
+export const METER = { bins: 64, minEV: -14, maxEV: 8, floor: 1e-4, stride: 4, brighter: 0.4, darker: 1.2, holdFrames: 4 } as const;
+/**
+ * The log-average scene-linear luminance of a frame, sky and all, that is shown as the environment exposed it: by day
+ * and at night. These are the WebGL2 renderer's numbers (AdaptPass in ../env/post.ts), calibrated on its reference
+ * views: close views by day 0.014 to 0.023, the strategy view by day 0.05 to 0.07, night 0.008 to 0.010, a canopy at
+ * dusk 0.006. The floor drops at night so night stays night. Measured the same way on the same scene, both renderers
+ * then apply the same gain, which in daylight is 1.
+ */
+export const EXPOSURE_BAND = { day: [0.012, 0.55], night: [0.005, 0.55] } as const;
+/** Limits of the gain outside the band: a blown frame comes down one stop at most, a dark one up a stop and a half. */
+export const EXPOSURE_RANGE = [0.5, 2.83] as const;
+/** The gain the meter works toward for a frame's log-average luminance. The shader's rule, for tests and probes. */
+export function bandGain(lum: number, lo: number, hi: number): number {
+  const gain = lum < lo ? lo / lum : lum > hi ? hi / lum : 1;
+  return Math.min(EXPOSURE_RANGE[1], Math.max(EXPOSURE_RANGE[0], gain));
+}
+/**
+ * What the scene is multiplied by before the tone curve, the way the WebGL2 renderer does it: the exposure the sky is
+ * authored at, opened up by a lightning flash (0..1), and under the Neutral curve trimmed at night in perspective
+ * views (`neutralNight`: the night level there, 0 anywhere else).
+ */
+export function developedExposure(authored: number, flash: number, neutralNight: number): number {
+  return authored * (1 + flash * 0.6) * (1 - 0.15 * neutralNight);
+}
 export const METER_BYTES = METER.bins * 4 + 16;
 const UNIFORM_FLOATS = 56, UNIFORM_BYTES = UNIFORM_FLOATS * 4;
 // GPUBufferUsage, GPUTextureUsage: the globals do not exist outside a browser, and this module is imported there too.
 const BUF = { COPY_SRC: 0x4, COPY_DST: 0x8, UNIFORM: 0x40, STORAGE: 0x80, MAP_READ: 0x1 }, TEX = { COPY_SRC: 0x1, COPY_DST: 0x2, BINDING: 0x4, TARGET: 0x10 };
 
-/** adapt: ease toward the metered target. fixed: gain 1. snap: take the target at once. cut: hold for a few frames, then adapt. */
+/** adapt: ease toward the metered target. fixed: gain exactly 1. snap: take the target at once. cut: hold for a few frames, then adapt. */
 export const EXPOSURE_MODE = { adapt: 0, fixed: 1, snap: 2, cut: 3 } as const;
 export type ExposureMode = (typeof EXPOSURE_MODE)[keyof typeof EXPOSURE_MODE];
 
@@ -126,7 +151,14 @@ export interface PostParams {
   /** No usable history: the first frame, a cut, a new size, another window. */
   reset: boolean;
   dt: number; time: number;
-  exposureBase: number; exposureLo: number; exposureHi: number; exposureMode: ExposureMode;
+  /**
+   * What the picture is multiplied by before the tone curve, once, in the pass that presents it: the environment's
+   * exposure (developedExposure of its sky's). The metered gain multiplies it and is exactly 1 in the fixed mode.
+   */
+  exposureBase: number;
+  /** The log-average luminance the metered gain leaves alone: EXPOSURE_BAND for the hour. */
+  bandLo: number; bandHi: number;
+  exposureMode: ExposureMode;
   /** Bloom added to the picture, vignette depth, grain amplitude (display units). */
   bloom: number; vignette: number; grain: number;
   tonemap: 'agx' | 'neutral';
@@ -136,7 +168,9 @@ export interface PostParams {
   sharpenFloor: number;
   /** Display-space grade: c * gain + lift * (1 - c), then pow(1 / gamma), saturation, shadow and highlight tints. */
   readonly lift: T.Vector3; readonly gamma: T.Vector3; readonly gain: T.Vector3; saturation: number;
-  readonly shadowTint: T.Vector3; readonly highTint: T.Vector3; flash: number;
+  readonly shadowTint: T.Vector3; readonly highTint: T.Vector3;
+  /** What a lightning flash adds after the grade, in units of (0.04, 0.045, 0.06) display: the WebGL2 grade's uFlash. */
+  flash: number;
 }
 /** The scene's three attachments, as the device knows them. */
 export interface PostInputs { color: GPUTexture; motion: GPUTexture; depth: GPUTexture }
@@ -157,7 +191,10 @@ export interface Post {
   /** History image the last frame wrote (the raster kinds swap two; RGB9E5 has one), and how many passes it encoded. */
   readonly bank: number; readonly passes: number;
   readonly size: Readonly<{ inW: number; inH: number; outW: number; outH: number; bloom: boolean }>;
-  /** Debug: the exposure record (gain, target, frames of hold left, metered EV). Reads back; not for a frame loop. */
+  /**
+   * Debug: the exposure record (gain, target, frames of hold left, metered EV: log2 of the frame's log-average
+   * luminance, kept up to date in every mode). Reads back; not for a frame loop.
+   */
   readMeter(): Promise<Float32Array>;
   dispose(): void;
 }
@@ -416,46 +453,36 @@ const METER_WGSL = /* wgsl */`
 ${FRAME_WGSL}
 struct Meter { bins: array<atomic<u32>, ${METER.bins}>, gain: f32, goal: f32, hold: f32, ev: f32 }
 @group(0) @binding(1) var colorTex: texture_2d<f32>;
-@group(0) @binding(2) var depthTex: texture_depth_2d;
 @group(0) @binding(3) var<storage, read_write> meter: Meter;
-// Every fourth pixel on each axis. The sky is left out: it would otherwise set the exposure of the forest under it.
+// Every fourth pixel on each axis, the sky with the rest: the band the gain works to was measured on whole frames.
 @compute @workgroup_size(8, 8)
 fn accumulate(@builtin(global_invocation_id) id: vec3u) {
   let q = id.xy * ${METER.stride}u + ${METER.stride >> 1}u;
   if (any(q >= vec2u(frame.inSize))) { return; }
-  if (textureLoad(depthTex, q, 0) <= 0.0) { return; }
-  let ev = log2(max(luma(textureLoad(colorTex, q, 0).rgb), 1e-10));
+  let ev = log2(max(luma(textureLoad(colorTex, q, 0).rgb), 0.0) + ${f(METER.floor)});
   let bin = u32(clamp((ev - ${f(METER.minEV)}) * ${f(METER.bins / EV_SPAN)}, 0.0, ${f(METER.bins - 1)}));
   atomicAdd(&meter.bins[bin], 1u);
 }
-// One invocation: the trimmed mean EV, the gain that puts it on middle grey, and one step of adaptation.
+// One invocation: the frame's log-average luminance, the gain that brings it back to the band it is left alone in
+// (frame.expo.yz), and one step of adaptation. The average is kept in every mode, so a fixed exposure can be read
+// against the band too.
 @compute @workgroup_size(1)
 fn reduce() {
-  var counts: array<f32, ${METER.bins}>;
+  var sum = 0.0;
   var total = 0.0;
   for (var i = 0; i < ${METER.bins}; i++) {
-    counts[i] = f32(atomicExchange(&meter.bins[i], 0u));
-    total += counts[i];
+    let count = f32(atomicExchange(&meter.bins[i], 0u));
+    sum += count * ((f32(i) + 0.5) * ${f(EV_SPAN / METER.bins)} + ${f(METER.minEV)});
+    total += count;
   }
+  if (total > 0.0) { meter.ev = sum / total; }
   let mode = frame.expo.w;
   if (mode == 1.0) { meter.gain = 1.0; meter.goal = 1.0; meter.hold = 0.0; return; }
   if (total > 0.0) {
-    let lo = total * ${f(METER.drop[0])};
-    let hi = total * ${f(1 - METER.drop[1])};
-    var seen = 0.0;
-    var sum = 0.0;
-    var kept = 0.0;
-    for (var i = 0; i < ${METER.bins}; i++) {
-      let a = seen;
-      seen += counts[i];
-      let k = max(0.0, min(seen, hi) - max(a, lo));
-      sum += k * ((f32(i) + 0.5) * ${f(EV_SPAN / METER.bins)} + ${f(METER.minEV)});
-      kept += k;
-    }
-    if (kept > 0.0) {
-      meter.ev = sum / kept;
-      meter.goal = clamp(${f(METER.grey)} / (exp2(meter.ev) * frame.expo.x), frame.expo.y, frame.expo.z);
-    }
+    let lum = exp2(meter.ev);
+    var goal = 1.0;
+    if (lum < frame.expo.y) { goal = frame.expo.y / lum; } else if (lum > frame.expo.z) { goal = frame.expo.z / lum; }
+    meter.goal = clamp(goal, ${f(EXPOSURE_RANGE[0])}, ${f(EXPOSURE_RANGE[1])});
   }
   if (mode == 2.0) { meter.gain = meter.goal; meter.hold = 0.0; return; }
   if (mode == 3.0) { meter.hold = ${f(METER.holdFrames)}; }
@@ -654,7 +681,7 @@ export const POST_FIXED_ROWS = { metering: METER_BYTES, 'post-uniforms': UNIFORM
 function defaultParams(): PostParams {
   return {
     invProjection: new T.Matrix4(), phase: 0, reset: true, dt: 1 / 60, time: 0,
-    exposureBase: 1, exposureLo: EXPOSURE_RANGE.day[0], exposureHi: EXPOSURE_RANGE.day[1], exposureMode: EXPOSURE_MODE.snap,
+    exposureBase: 1, bandLo: EXPOSURE_BAND.day[0], bandHi: EXPOSURE_BAND.day[1], exposureMode: EXPOSURE_MODE.snap,
     bloom: 0, vignette: 0, grain: 0, tonemap: 'agx', sharpen: 0.84, sharpenFloor: SHARPEN_FLOOR,
     lift: new T.Vector3(), gamma: new T.Vector3(1, 1, 1), gain: new T.Vector3(1, 1, 1), saturation: 1,
     shadowTint: new T.Vector3(), highTint: new T.Vector3(), flash: 0,
@@ -726,6 +753,9 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   let bloomLevels: GPUTexture[] = [], bloomViews: GPUTextureView[] = [];
   let pending: { inW: number; inH: number; outW: number; outH: number; bloom: boolean } | null = null;
   let disposed = false, bank = 0, passes = 0, valid = false;
+  // The jitter phase the history and the previous depth were drawn with. Not always the one before this frame's: the
+  // scene can hold the jitter still, and a frame whose targets were not ready is not drawn.
+  let drawn = -1;
   const sizedRows = ['history', 'previous-z', 'bloom'] as const;
 
   function destroySized() {
@@ -749,7 +779,7 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     bloomLevels = bloom ? make('bloom', () => bloomSizes(inW, inH).map(([w, h]) => device.createTexture({ size: [w, h], format: 'rgba16float', usage: TEX.TARGET | TEX.BINDING }))) : [];
     bloomViews = bloomLevels.map(t => t.createView());
     Object.assign(size, { inW, inH, outW, outH, bloom });
-    groups = null; valid = false; bank = 0;
+    groups = null; valid = false; bank = 0; drawn = -1;
   }
   function reserveSized(rows: ReturnType<typeof postRows>): boolean {
     for (const row of sizedRows) {
@@ -812,7 +842,7 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     return {
       color: inputs.color, motion: inputs.motion, depth: inputs.depth, resolve,
       previousZ: group(previousZPipe, [uniformEntry, { binding: 1, resource: depth }, { binding: 2, resource: { buffer: previousZ! } }]),
-      accumulate: group(accumulatePipe, [uniformEntry, { binding: 1, resource: color }, { binding: 2, resource: depth }, { binding: 3, resource: { buffer: meter } }]),
+      accumulate: group(accumulatePipe, [uniformEntry, { binding: 1, resource: color }, { binding: 3, resource: { buffer: meter } }]),
       reduce: group(reducePipe, [uniformEntry, { binding: 3, resource: { buffer: meter } }]),
       prefilter: bloomOn ? [0, 1].map(i => group(prefilterPipe, [uniformEntry, history(i, 1)])) : [],
       down: bloomViews.slice(0, -1).map(view => group(downPipe, [{ binding: 0, resource: view }, { binding: 1, resource: linear }])),
@@ -836,12 +866,12 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   }
 
   function fill(seed: number) {
-    const p = params, j = p.phase % JITTER_PHASES, k = (p.phase + JITTER_PHASES - 1) % JITTER_PHASES;
+    const p = params, j = p.phase % JITTER_PHASES, k = drawn < 0 ? j : drawn;
     data.set(p.invProjection.elements, 0);
     data[16] = size.inW; data[17] = size.inH; data[18] = size.outW; data[19] = size.outH;
     data[20] = JITTER[j * 2]; data[21] = JITTER[j * 2 + 1]; data[22] = JITTER[k * 2]; data[23] = JITTER[k * 2 + 1];
     data[24] = p.reset || !valid ? 1 : 0; data[25] = p.dt; data[26] = p.time; data[27] = sampleGain(size.outW / size.inW, size.outH / size.inH);
-    data[28] = p.exposureBase; data[29] = p.exposureLo; data[30] = p.exposureHi; data[31] = valid || p.exposureMode === EXPOSURE_MODE.fixed ? p.exposureMode : EXPOSURE_MODE.snap;
+    data[28] = p.exposureBase; data[29] = p.bandLo; data[30] = p.bandHi; data[31] = valid || p.exposureMode === EXPOSURE_MODE.fixed ? p.exposureMode : EXPOSURE_MODE.snap;
     data[32] = size.bloom ? p.bloom : 0; data[33] = p.vignette; data[34] = p.grain; data[35] = p.tonemap === 'neutral' ? 1 : 0;
     data[36] = p.lift.x; data[37] = p.lift.y; data[38] = p.lift.z; data[39] = p.saturation;
     data[40] = 1 / p.gamma.x; data[41] = 1 / p.gamma.y; data[42] = 1 / p.gamma.z; data[43] = p.flash;
@@ -895,7 +925,7 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     }
     draw(encoder, clearPass, target, presentPipe, g.present[write], timer?.stamp('present', serial));
     device.queue.submit([encoder.finish()]);
-    bank = write; valid = true;
+    bank = write; valid = true; drawn = params.phase % JITTER_PHASES;
   }
 
   return {

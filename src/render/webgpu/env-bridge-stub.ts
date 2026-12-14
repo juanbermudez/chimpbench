@@ -96,6 +96,12 @@ export interface LightBridge {
 }
 export interface EnvPasses {
   readonly light: LightBridge;
+  /**
+   * The environment's sky rig, when it has one. Its exposure is what the look is authored at for the hour, the
+   * weather and the view, eased: what the WebGL2 renderer sets as its tone mapping exposure before a lightning
+   * flash. The frame loop develops the picture with it (PostParams.exposureBase); without a rig it uses 1.
+   */
+  readonly sky?: { readonly rig: { readonly exposure: number } };
   mount(win: EnvWindow, epoch: number): void;
   begin(frame: EnvFrame, loads: SupportLoads): void;
   /**
@@ -140,6 +146,7 @@ export interface StubView { focusY: number; perspective: boolean; shadowSpan: nu
 export interface StubEnvPasses extends EnvPasses {
   /** Marks the stand-in, for the choice of environment effect flags. */
   readonly stub: true;
+  readonly sky: { readonly rig: { readonly exposure: number } };
   /** Lights and the sky dome: add to the scene once. */
   readonly objects: readonly T.Object3D[];
   /** Distance fog for the environment's standard materials: set as scene.fog. Actors read the same fog through air(). */
@@ -150,6 +157,20 @@ export interface StubEnvPasses extends EnvPasses {
 }
 
 type Mats = ReturnType<typeof createMaterials>;
+
+/**
+ * The exposure the look is authored at, as the sky rig of the WebGL2 renderer works it out (update in ../env/sky.ts):
+ * more by night than by day and more in perspective views than in the strategy view, a little more under overcast
+ * and through twilight. `sunAltitude` is in radians.
+ */
+export function authoredExposure(sunAltitude: number, cloud: number, rain: number, perspective: boolean): number {
+  const degrees = T.MathUtils.radToDeg(sunAltitude), day = T.MathUtils.smoothstep(degrees, -8, 20);
+  const overcast = T.MathUtils.smoothstep(cloud, 0.55, 0.95) * 0.85 + rain * 0.15;
+  const twilight = T.MathUtils.smoothstep(degrees, -11, -2) * (1 - T.MathUtils.smoothstep(degrees, -2, 7));
+  return T.MathUtils.lerp(perspective ? 3.0 : 2.1, perspective ? 1.45 : 1.25, day) * (1 + overcast * 0.12) * (1 + twilight * 0.35);
+}
+/** Rate, per second, at which the sky rig's exposure eases toward its target. */
+export const EXPOSURE_EASE = 1.5;
 
 export function createStubEnvPasses(mats: Mats, owner: Owner): StubEnvPasses {
   const key = new T.DirectionalLight(), hemi = new T.HemisphereLight(0xd2e7ff, 0x857766);
@@ -170,6 +191,8 @@ export function createStubEnvPasses(mats: Mats, owner: Owner): StubEnvPasses {
   const sky = uniform(new T.Color()), ground = uniform(new T.Color()), fog = uniform(new T.Vector2(18, 156));
   const view: StubView = { focusY: 0, perspective: true, shadowSpan: 24, shadowSize: 2048, fogNear: 18, fogFar: 156, eyeFar: 1000 };
   const direction = new T.Vector3();
+  // 0: no frame yet. The first frame starts on the exposure of its hour; after that it eases, as the sky rig's does.
+  const rig = { exposure: 0 };
 
   const light: LightBridge = {
     keyDir: mats.light, keyRadiance: mats.lightColor as unknown as T.Node<'vec3'>,
@@ -229,10 +252,12 @@ export function createStubEnvPasses(mats: Mats, owner: Owner): StubEnvPasses {
   }
 
   return {
-    stub: true, light, objects: [key, key.target, hemi, dome], fog: sceneFog, view, bind,
+    stub: true, light, sky: { rig }, objects: [key, key.target, hemi, dome], fog: sceneFog, view, bind,
     mount() {},
     begin(frame) {
       const env = frame.env, day = env.daylight, low = T.MathUtils.smoothstep(env.sunDir.y, 0, 0.44), sun = env.sunDir.y > 0;
+      const exposure = authoredExposure(env.sunAltitude, env.cloud, env.rain, view.perspective);
+      rig.exposure = rig.exposure > 0 ? rig.exposure + (exposure - rig.exposure) * (1 - Math.exp(-frame.dt * EXPOSURE_EASE)) : exposure;
       direction.copy(sun ? env.sunDir : env.moonDir);
       direction.y = Math.max(0.12, direction.y);
       direction.normalize();

@@ -28,7 +28,8 @@ import {
   HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyStride, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
 } from '../src/render/webgpu/traa';
 import {
-  BLOOM_LEVELS, EXCESS_BINS, HISTORY_FIXTURE, METER_BYTES, POST_FIXED_ROWS, SHARPEN_FLOOR, bloomSizes, compareDisplayCodes, histogramPercentile, postRows,
+  BLOOM_LEVELS, EXCESS_BINS, EXPOSURE_BAND, EXPOSURE_RANGE, HISTORY_FIXTURE, METER, METER_BYTES, POST_FIXED_ROWS, SHARPEN_FLOOR, bandGain, bloomSizes,
+  compareDisplayCodes, developedExposure, histogramPercentile, postRows,
 } from '../src/render/webgpu/webgpu-post';
 
 const MiB = 1024 * 1024;
@@ -1110,6 +1111,34 @@ test('the post chain reserves the rows the memory table lists', () => {
   assert.deepEqual(bloomSizes(1920, 1200), [[480, 300], [240, 150], [120, 75], [60, 38], [30, 19]]);
   assert.equal(bloomSizes(1920, 1200).length, BLOOM_LEVELS);
   assert.equal(bloomSizes(1920, 1200).reduce((sum, [w, h]) => sum + w * h * 8, 0), high.bloom);
+});
+
+test('the metered gain is 1 inside the comfort band and brings a frame back to its edge outside, within its limits', () => {
+  const [lo, hi] = EXPOSURE_BAND.day, near = (got: number, want: number, what: string) => assert.ok(Math.abs(got - want) < 1e-9, `${what}: ${got}, not ${want}`);
+  // The WebGL2 renderer's reference views by day, close and strategy: shown as the environment exposed them.
+  for (const lum of [lo, 0.014, 0.023, 0.05, 0.07, hi]) assert.equal(bandGain(lum, lo, hi), 1, `daylight at ${lum}`);
+  near(bandGain(0.006, lo, hi), 2, 'a canopy at dusk comes up to the floor');
+  near(bandGain(0.00868, lo, hi), 0.012 / 0.00868, 'the hero shot as the WebGL2 renderer meters it');
+  near(bandGain(0.88, lo, hi), 0.625, 'a blown frame comes down to the ceiling');
+  // One stop down and a stop and a half up, at most.
+  assert.deepEqual([...EXPOSURE_RANGE], [0.5, 2.83]);
+  assert.equal(bandGain(METER.floor, lo, hi), 2.83, 'black');
+  assert.equal(bandGain(40, lo, hi), 0.5, 'a frame of sun');
+  // Night stays night: what the day band would lift, the night band leaves alone.
+  for (const lum of [0.008, 0.010]) {
+    assert.ok(bandGain(lum, lo, hi) >= 1.2, `by day ${lum} is lifted`);
+    assert.equal(bandGain(lum, ...EXPOSURE_BAND.night), 1, `at night ${lum} is not`);
+  }
+  assert.ok(EXPOSURE_BAND.night[0] < lo && EXPOSURE_BAND.night[1] === hi, 'only the floor drops at night');
+  // Black is inside the histogram: the luminance added before the log is its darkest bin.
+  assert.ok(Math.log2(METER.floor) > METER.minEV && Math.log2(METER.floor) < METER.minEV + (METER.maxEV - METER.minEV) / METER.bins * 3);
+});
+
+test('the picture is developed at the sky exposure, opened up by a flash and trimmed at night under the Neutral curve', () => {
+  assert.equal(developedExposure(1.45, 0, 0), 1.45, 'the exposure alone');
+  assert.ok(Math.abs(developedExposure(1.45, 1, 0) - 1.45 * 1.6) < 1e-12, 'a full flash opens it up by six tenths');
+  assert.ok(Math.abs(developedExposure(3, 0, 1) - 3 * 0.85) < 1e-12, 'Neutral, a perspective view, full night');
+  assert.ok(Math.abs(developedExposure(2, 0.5, 0.5) - 2 * 1.3 * 0.925) < 1e-12, 'both at once');
 });
 
 test('the fresh sample weighs 1 - HISTORY_WEIGHT on average at any upscale, more near the pixel centre', () => {

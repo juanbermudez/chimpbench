@@ -3,13 +3,14 @@ import test, { type TestContext } from 'node:test';
 import * as T from 'three/webgpu';
 import { createWebGPUSceneAdapter, probeWebGPUSupport, wantsWebGPU } from '../src/render/webgpu';
 import { nextWindowOrigin, restoreControls, type RecoveryState } from '../src/render/webgpu/scene-state';
-import { createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
+import { EXPOSURE_EASE, authoredExposure, createEmptyLoads, createEnvFrame, createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
 import { JITTER, JITTER_PHASES, halton, jitter, jitterProjection, resetHistory, targetBytes, varianceClip } from '../src/render/webgpu/traa';
-import { HISTORY_FIXTURE, type FixtureRow } from '../src/render/webgpu/webgpu-post';
+import { EXPOSURE_BAND, EXPOSURE_MODE, EXPOSURE_RANGE, HISTORY_FIXTURE, bandGain, type FixtureRow } from '../src/render/webgpu/webgpu-post';
 import { createChimpMaterials as createChimpLook } from '../src/render/webgpu/tsl-chimp';
 import { createMaterials } from '../src/render/webgpu/tsl-materials';
 import { createChimpMaterials } from '../src/render/creatures/material';
-import { Owner } from '../src/render/env/shared';
+import { Owner, createEnvState } from '../src/render/env/shared';
+import type { EnvWindow } from '../src/render/env/field-env';
 
 test('only a literal backend=webgpu requests the optional renderer', async () => {
   for (const query of ['', '?webgpu=1', '?backend=WebGPU', '?backend=webgpu2', '?backend=webgl2&backend=webgpu']) {
@@ -112,6 +113,33 @@ test('TSL canopy and the row-skinned chimp write their own motion', () => {
   assert.ok(leaves.alphaTest > 0 && !leaves.transparent, 'cutout leaves');
   owner.dispose();
   source.material.dispose(); source.depth.dispose(); source.shell.dispose(); source.texture.dispose();
+});
+
+test('the stand-in sky is exposed as the WebGL2 sky rig exposes it, and eases as that does', () => {
+  const zenith = Math.PI / 2, midnight = -Math.PI / 2;
+  assert.equal(authoredExposure(zenith, 0, 0, true), 1.45, 'a clear day, a perspective view');
+  assert.equal(authoredExposure(zenith, 0, 0, false), 1.25, 'a clear day, the strategy view');
+  assert.equal(authoredExposure(midnight, 0, 0, true), 3, 'night, a perspective view');
+  assert.equal(authoredExposure(midnight, 0, 0, false), 2.1, 'night, the strategy view');
+  assert.ok(Math.abs(authoredExposure(zenith, 1, 1, true) - 1.45 * 1.12) < 1e-12, 'full overcast with rain adds twelve hundredths');
+  // Seed 48 at 10:00 and at 19:00 (sun at 47.70253° and at -2.80028°, cloud 0.62, no rain): what the WebGL2 renderer
+  // reads back from its sky rig in the close view, to the five places it was read to.
+  assert.ok(Math.abs(authoredExposure(T.MathUtils.degToRad(47.70253), 0.62, 0, true) - 1.462) < 1e-5, 'mid-morning under cloud');
+  assert.ok(Math.abs(authoredExposure(T.MathUtils.degToRad(-2.80028), 0.62, 0, true) - 3.86975) < 1e-5, 'twilight under cloud');
+
+  const owner = new Owner(), passes = owner.own(createStubEnvPasses(createMaterials(owner), owner));
+  const env = createEnvState(), frame = createEnvFrame(null as unknown as EnvWindow, env, new T.PerspectiveCamera()), loads = createEmptyLoads();
+  Object.assign(env, { sunAltitude: zenith, cloud: 0, rain: 0 });
+  frame.dt = 1 / 60;
+  passes.begin(frame, loads);
+  assert.equal(passes.sky.rig.exposure, 1.45, 'the first frame starts on the exposure of its hour');
+  passes.view.perspective = false;
+  passes.begin(frame, loads);
+  const step = 1 - Math.exp(-EXPOSURE_EASE / 60);
+  assert.ok(Math.abs(passes.sky.rig.exposure - (1.45 + (1.25 - 1.45) * step)) < 1e-12, 'another view is eased into');
+  for (let i = 0; i < 600; i++) passes.begin(frame, loads);
+  assert.ok(Math.abs(passes.sky.rig.exposure - 1.25) < 1e-6, 'and reached within seconds');
+  owner.dispose();
 });
 
 test('recovery restores controls in order and distinguishes a live follow from a free pan', () => {
@@ -242,6 +270,142 @@ if (preview) test('Chrome history fixture: RGB9E5 shows the display codes of hal
     assert.ok(row.longestExcess <= HISTORY_FIXTURE.plateau, `${label}: a run ${row.longestExcess} px longer than the reference's`);
     assert.equal(row.pass, true, label);
   }
+  assert.deepEqual(errors, []);
+});
+
+// Exposure: the picture is developed at the environment's exposure, once, and the metered gain works to the WebGL2
+// renderer's comfort band, so in daylight it is 1. Seed 48 at 10:00 with the clock paused (a walking animal changes
+// what the meter reads), close on the selected animal from 1.6 m (the probe's hero-orbit framing), then the strategy
+// view; the full-quality tier and Smooth.
+if (preview) test('Chrome exposure: daylight is developed at the sky exposure with a gain of 1, the gain follows the band, and a fixed exposure is exactly that', { timeout: 300000 }, async t => {
+  const browser = await launchChrome(t);
+  const errors: string[] = [];
+  type Exposed = HTMLCanvasElement & { __env: {
+    device?: GPUDevice; frames(): number; env: { sunAltitude: number; cloud: number; rain: number; night: number };
+    rig: { camera: { isPerspectiveCamera?: boolean }; setOrbit(distance: number, pitch: number, azimuth: number, now: boolean): void };
+    passes: { sky: { rig: { exposure: number } } };
+    post: { readMeter(): Promise<Float32Array>; params: { exposureBase: number; bandLo: number; bandHi: number; exposureMode: number; grain: number; tonemap: string; phase: number } };
+  } };
+  type Reading = { gain: number; goal: number; ev: number; lum: number; base: number; band: [number, number]; mode: number; grain: number; tonemap: string;
+    rig: number; perspective: boolean; sun: number; cloud: number; rain: number; night: number; phases: number[] };
+  const open = async (query: string) => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+    page.on('pageerror', (error: Error) => errors.push(error.message));
+    // tsx keeps the names of functions defined inside an evaluated one with a helper the page does not have.
+    await page.addInitScript('globalThis.__name ??= value => value');
+    await page.goto(preview + PAGE + 'compressed' + query);
+    await page.waitForFunction(HANDLE + '?.device && ' + DRAWN);
+    await page.waitForSelector('.loading.done', { state: 'attached' });
+    await page.evaluate(() => { (document.activeElement as HTMLElement | null)?.blur?.(); });
+    const playing = () => page.evaluate(() => (window as unknown as { __MGOGO__: { snapshot(): { clock: { playing: boolean } } } }).__MGOGO__.snapshot().clock.playing);
+    for (let i = 0; i < 20 && await playing(); i++) { await page.keyboard.press('Space'); await page.waitForTimeout(80); }
+    assert.equal(await playing(), false, 'the clock is paused');
+    await page.evaluate(() => {
+      const perf = (window as unknown as { __MGOGO_PERF__: { skipHours(hours: number): number }; __MGOGO__: { snapshot(): { hour: number } } });
+      perf.__MGOGO_PERF__.skipHours(((10 - perf.__MGOGO__.snapshot().hour) % 24 + 24) % 24);
+    });
+    return page;
+  };
+  type Page = Awaited<ReturnType<typeof open>>;
+  const frames = (page: Page, more: number) => page.evaluate(() => document.querySelector<Exposed>('#viewport canvas')!.__env.frames())
+    .then((from: number) => page.waitForFunction(`${HANDLE}.frames() >= ${from + more}`));
+  // The phase is sampled on a few frames in a row: it steps through the sequence unless the jitter is held.
+  const read = (page: Page): Promise<Reading> => page.evaluate(async () => {
+    const env = document.querySelector<Exposed>('#viewport canvas')!.__env, p = env.post.params, phases: number[] = [];
+    for (let i = 0; i < 6; i++) { phases.push(p.phase); await new Promise(requestAnimationFrame); }
+    const m = await env.post.readMeter();
+    return { gain: m[0], goal: m[1], ev: m[3], lum: 2 ** m[3], base: p.exposureBase, band: [p.bandLo, p.bandHi], mode: p.exposureMode, grain: p.grain, tonemap: p.tonemap,
+      rig: env.passes.sky.rig.exposure, perspective: env.rig.camera.isPerspectiveCamera === true, sun: env.env.sunAltitude, cloud: env.env.cloud, rain: env.env.rain,
+      night: env.env.night, phases };
+  });
+  // The scene sets the band every frame; a test holds it elsewhere to put the frame outside it.
+  const hold = (page: Page, band: [number, number] | null) => page.evaluate((band: [number, number] | null) => {
+    const p = document.querySelector<Exposed>('#viewport canvas')!.__env.post.params;
+    for (const [i, name] of (['bandLo', 'bandHi'] as const).entries()) {
+      if (band) Object.defineProperty(p, name, { configurable: true, enumerable: true, get: () => band[i], set() {} });
+      else Object.defineProperty(p, name, { configurable: true, enumerable: true, writable: true, value: 0 });
+    }
+  }, band);
+  const close = async (page: Page) => {
+    await page.keyboard.press('c');
+    for (let i = 0; i < 2; i++) {
+      await page.evaluate(() => document.querySelector<Exposed>('#viewport canvas')!.__env.rig.setOrbit(1.6, 0.15, 0.8, true));
+      await page.waitForTimeout(2500);
+    }
+  };
+  const daylight = (label: string, r: Reading) => {
+    t.diagnostic(JSON.stringify({ label, gain: r.gain, goal: r.goal, luminance: r.lum, base: r.base, band: r.band, grain: r.grain, phases: r.phases }));
+    assert.equal(r.night, 0, `${label}: 10:00 is day`);
+    assert.deepEqual(r.band.map(Math.fround), [...EXPOSURE_BAND.day].map(Math.fround), `${label}: the day band`);
+    assert.ok(r.lum > r.band[0] && r.lum < r.band[1], `${label}: a log-average of ${r.lum} is inside the band`);
+    // One exposure, the environment's: what the WebGL2 sky rig is at for this sun, cloud and view.
+    assert.equal(r.base, r.rig, `${label}: developed at the sky exposure, nothing else`);
+    assert.ok(Math.abs(r.rig - authoredExposure(r.sun, r.cloud, r.rain, r.perspective)) < 2e-3, `${label}: a sky exposure of ${r.rig}`);
+  };
+
+  // 1. Metered: daylight is left as the environment exposed it, close and from above, at both tiers.
+  const page = await open('');
+  await close(page);
+  await frames(page, 240);
+  const high = await read(page);
+  daylight('High close', high);
+  assert.equal(high.mode, EXPOSURE_MODE.adapt);
+  assert.equal(high.goal, 1, 'High close: the meter asks for no gain');
+  assert.ok(Math.abs(high.gain - 1) < 1e-4, `High close: a gain of ${high.gain}`);
+  assert.ok(high.grain > 0 && new Set(high.phases).size > 3, 'grain and jitter are on unless asked off');
+
+  // 2. The device follows the band: a frame outside it is brought back to its edge, within the limits, and eased.
+  const rule = async (label: string, band: [number, number], settleMs: number) => {
+    await hold(page, band);
+    await frames(page, 8);
+    await page.waitForTimeout(settleMs);
+    const r = await read(page), want = bandGain(r.lum, band[0], band[1]);
+    t.diagnostic(JSON.stringify({ label, band, luminance: r.lum, goal: r.goal, want, gain: r.gain }));
+    assert.ok(Math.abs(r.goal - want) < 1e-4 * want, `${label}: the device asks for ${r.goal}, the rule for ${want}`);
+    if (settleMs) assert.ok(Math.abs(r.gain - r.goal) < 0.02, `${label}: the gain eased to ${r.gain} of ${r.goal}`);
+    return r;
+  };
+  // The gain comes up in about half a second and goes down in a second and a bit.
+  const lum = high.lum;
+  const lifted = await rule('a frame under the band', [lum * 1.5, 0.55], 4000);
+  assert.ok(lifted.goal > 1.4 && lifted.goal < 1.6, 'lifted to the floor');
+  assert.equal((await rule('a frame far under the band', [lum * 8, 0.9], 0)).goal, Math.fround(EXPOSURE_RANGE[1]), 'a stop and a half at most');
+  const lowered = await rule('a frame over the band', [lum / 16, lum * 0.75], 9000);
+  assert.ok(lowered.goal > 0.7 && lowered.goal < 0.8, 'lowered to the ceiling');
+  assert.equal((await rule('a frame far over the band', [lum / 64, lum / 8], 0)).goal, EXPOSURE_RANGE[0], 'one stop at most');
+  await hold(page, null);
+  await page.waitForTimeout(4000);
+
+  await page.evaluate(() => { const q = document.querySelector<HTMLSelectElement>('#graphics-preset')!; q.value = 'smooth'; q.dispatchEvent(new Event('change')); });
+  await frames(page, 120);
+  await page.waitForTimeout(3000);
+  const smooth = await read(page);
+  daylight('Smooth close', smooth);
+  assert.ok(smooth.goal === 1 && Math.abs(smooth.gain - 1) < 1e-3, `Smooth close: a gain of ${smooth.gain}`);
+
+  await page.keyboard.press('r');
+  await page.waitForTimeout(6500);
+  const above = await read(page);
+  daylight('Smooth from above', above);
+  assert.equal(above.perspective, false);
+  assert.ok(above.rig < smooth.rig - 0.15, 'the strategy view is exposed lower than a close one');
+  assert.ok(above.goal === 1 && Math.abs(above.gain - 1) < 1e-3, `from above: a gain of ${above.gain}`);
+  await page.close();
+
+  // 3. An image gate's page: one exposure and no gain at all, whatever the meter reads, no grain, the jitter held.
+  const gate = await open('&exposure=fixed&tonemap=neutral&grain=0&jitter=0');
+  await close(gate);
+  await frames(gate, 120);
+  const fixed = await read(gate);
+  daylight('fixed', fixed);
+  assert.deepEqual([fixed.mode, fixed.gain, fixed.goal], [EXPOSURE_MODE.fixed, 1, 1], 'fixed: a gain of exactly 1');
+  assert.deepEqual([fixed.tonemap, fixed.grain], ['neutral', 0]);
+  assert.deepEqual(fixed.phases, [0, 0, 0, 0, 0, 0], 'the jitter stays on its first phase');
+  await hold(gate, [fixed.lum * 2, 0.9]);
+  await frames(gate, 90);
+  const still = await read(gate);
+  assert.deepEqual([still.gain, still.goal], [1, 1], 'fixed: no gain for a frame outside the band either');
+  assert.ok(Math.abs(still.lum - fixed.lum) < 0.25 * fixed.lum, 'the frame is still metered');
   assert.deepEqual(errors, []);
 });
 

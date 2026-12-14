@@ -217,6 +217,23 @@ function heroState() {
     camera: [p.x, p.y, p.z].map(r2), animal: a ? [a.bx, a.by, a.bz].map(r2) : null, following: env.rig.followId ?? null, gliding: env.rig.followGliding ?? null };
 }
 
+// How the shot is developed, on either renderer: what the picture is multiplied by before the tone curve, the metered
+// gain on top of it, and the frame's log-average luminance that gain works from, with the band it is left alone in.
+// Two renderers that draw the same scene read the same here. One readback, after the timed frames.
+async function exposureState() {
+  const env = document.querySelector('canvas').__env, r5 = v => Math.round(v * 1e5) / 1e5;
+  if (env.device) {
+    if (!env.post?.readMeter) return null;
+    const m = await env.post.readMeter(), p = env.post.params;
+    return { base: r5(p.exposureBase), gain: r5(m[0]), goal: r5(m[1]), luminance: r5(2 ** m[3]), band: p.bandLo === undefined ? null : [r5(p.bandLo), r5(p.bandHi)],
+      fixed: p.exposureMode === 1, tonemap: p.tonemap, grain: r5(p.grain) };
+  }
+  const meter = env.post?.debug?.exposure;
+  if (!meter?.read) return null;
+  const [gain, luminance] = meter.read(env.renderer);
+  return { base: r5(env.renderer.toneMappingExposure), gain: r5(gain), luminance: r5(luminance), fixed: !meter.enabled };
+}
+
 // hero-orbit: every hook used here exists on 5a8ece89, so one probe measures the commit before wave C1 and after it.
 // The shot is pinned so both builds draw the same frame. The clock is paused at tick 0 (openApp, pauseFirst), so the
 // hours skipped below are the only ticks that run: seed 48 at tick 840, 10:00, where the selected animal sits in a
@@ -553,6 +570,8 @@ try {
           shotTriangles: body + shell, shotLimit: GP5.shot, shotPass: body + shell <= GP5.shot };
         console.log(`  GP-5 focal animal ${focal} of ${GP5.hero} tris (${r.gp5.focalPass ? 'ok' : 'OVER'}); whole shot ${body + shell} of ${GP5.shot} (${r.gp5.shotPass ? 'ok' : 'OVER'}): bodies ${body}, shells ${shell}` +
           (c ? `, shells withheld by the shot budget ${c.withheld}` : ''));
+        r.exposure = await pg.evaluate(exposureState);
+        if (r.exposure) console.log('  exposure', JSON.stringify(r.exposure));
       }
     }
     if (typeof shot === 'string' && shot) {
