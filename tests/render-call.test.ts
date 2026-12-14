@@ -493,3 +493,43 @@ test('second reading: once its pant-hoot is over a caller only listens (idle lif
     w.bind(pose).reset(); CLIPS.pantHoot(w, ctxOf(who, st.total - st.enter + 1.05, { callN, join })); assert.ok(pose.v[PI.mouth] < 0.06 && Object.is(pose.v[PI.look], 0));
   }
 });
+
+// ---------------------------------------------------------------------------
+// Wave C3-B: call and lip-smack envelopes for the expression solver (call.ts).
+// ---------------------------------------------------------------------------
+import { CALL_ATTACK_S, CALL_RELEASE_S, callEnvelope, callFace, lipSmackAt, lipSmackHz } from '../src/render/creatures/call';
+import { FD, createFACS, createFaceDrive, solveChimpFACS } from '../src/render/creatures/face';
+
+test('a call envelope rises over CALL_ATTACK_S, holds while the voice sounds and releases over CALL_RELEASE_S, with no step', () => {
+  for (const voice of [0.4, 2, 9]) {
+    let prev = 0, worst = 0;
+    for (let t = -0.2; t < voice + CALL_RELEASE_S + 0.3; t += 1 / 240) {
+      const e = callEnvelope(t, voice);
+      assert.ok(e >= 0 && e <= 1);
+      if (t <= 0 || t >= voice + CALL_RELEASE_S) assert.equal(e, 0, `voice ${voice}, t ${t.toFixed(3)}`);
+      if (t >= CALL_ATTACK_S && t <= voice) assert.equal(e, 1, `voice ${voice}, t ${t.toFixed(3)}: held`);
+      worst = Math.max(worst, Math.abs(e - prev)); prev = e;
+    }
+    // A smoothstep's steepest slope is 1.5 over its span.
+    assert.ok(worst <= 1.5 / Math.min(CALL_ATTACK_S, CALL_RELEASE_S) / 240 + 1e-9, `voice ${voice}: largest step ${worst.toFixed(4)} at 240 Hz`);
+  }
+});
+
+test('lip-smacks are smooth, one closure per cycle at the animal\'s own 4.5 to 6 a second, and reach the press channel', () => {
+  for (const seed of [0, 0.3, 1]) {
+    const hz = lipSmackHz(seed);
+    assert.ok(hz >= 4.5 && hz <= 6);
+    let closures = 0, prev = lipSmackAt(0, seed), rising = false;
+    assert.equal(prev, 0, 'a bout starts open');
+    for (let t = 1 / 1000; t <= 10; t += 1 / 1000) { const v = lipSmackAt(t, seed); if (v < prev && rising) closures++; rising = v > prev; prev = v; }
+    assert.ok(Math.abs(closures - 10 * hz) <= 1, `seed ${seed}: ${closures} closures in 10 s at ${hz} Hz`);
+  }
+  const d = createFaceDrive(), w = createFACS();
+  d[FD.mouth] = 0.1; d[FD.lipSmack] = lipSmackAt(0.5 / lipSmackHz(0.5), 0.5);
+  solveChimpFACS(d, w);
+  assert.ok(Math.abs(w[12] - 1) < 1e-6 && Math.abs(w[10] - 0.6) < 1e-6 && w[13] === 0, 'a full smack presses the lips shut over a slightly open jaw');
+  // A call face drawn outside a clip enters through its envelope.
+  d.fill(0); callFace(d, 0.5, 0.8, 0.2, 1);
+  solveChimpFACS(d, w);
+  assert.ok(Math.abs(w[22] - 0.4) < 1e-6 && Math.abs(w[11] - 0.1) < 1e-6 && Math.abs(w[4] - 0.5) < 1e-6);
+});

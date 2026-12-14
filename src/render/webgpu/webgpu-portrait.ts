@@ -10,10 +10,12 @@
 // scene calls busy (a field swap slice, an asset upload). The first picture of a mesh waits for its pipeline, which is
 // built off the frame.
 import * as T from 'three/webgpu';
-import { normalWorld, vec4 } from 'three/tsl';
+import { vec4 } from 'three/tsl';
+import { PORTRAIT_BUST_MAX_VERTICES, validatePortraitBust } from '../creatures/body-hero';
 import { PORTRAIT_LAYER, PORTRAIT_SIZE, develop, exposureGain, type PortraitSource, type PortraitSubject } from '../creatures/portrait';
 import type { LightBridge } from './env-bridge-stub';
-import { octEncode01 } from './webgpu-post';
+
+export { PORTRAIT_BUST_MAX_VERTICES };
 
 /** At most one picture in this many milliseconds. */
 export const PORTRAIT_INTERVAL_MS = 100;
@@ -35,7 +37,7 @@ export function portraitLight(light: LightBridge): LightBridge {
   return {
     keyDir: light.keyDir, keyRadiance: light.keyRadiance,
     keyVisibility: (p, n) => light.keyVisibility(p, n),
-    occlusion: () => vec4(octEncode01(normalWorld), 1, 1),
+    occlusion: () => vec4(0.5, 0.5, 1, 1),
     irradiance: (p, dir) => light.irradiance(p, dir),
     reflection: (r, roughness) => light.reflection(r, roughness),
     air: () => vec4(0, 0, 0, 0),
@@ -79,17 +81,58 @@ export function developPortrait(half: Uint16Array, stride: number, out: Uint8Cla
 /** What the picture needs of the renderer. */
 export type PortraitRenderer = Pick<T.WebGPURenderer, 'getRenderTarget' | 'setRenderTarget' | 'getClearColor' | 'getClearAlpha' | 'setClearColor'
   | 'render' | 'compileAsync' | 'readRenderTargetPixelsAsync'>;
-export interface PortraitHost {
+export type PortraitBustLedger =
+  | { reserveBust?: undefined; releaseBust?: undefined }
+  | {
+    /**
+     * Ledger reservation for a bust geometry when the host accounts bust bytes outside `bind()` (one owner per
+     * buffer). Must be paired with `releaseBust` for rejection, bust replacement, fallback retirement, and `dispose()`.
+     */
+    reserveBust: (bytes: number) => boolean;
+    /** Releases bytes previously reserved via `reserveBust`. */
+    releaseBust: (bytes: number) => void;
+  };
+
+export type PortraitHost = {
   renderer: PortraitRenderer;
   scene: T.Scene;
-  /** Gives the layer's portrait mesh this renderer's body material and buffers. False: it cannot be drawn now. */
+  /** Gives the layer's portrait hero mesh this renderer's body material and buffers. False: it cannot be drawn now. */
   bind(mesh: T.Mesh): boolean;
+  /**
+   * Optional distinct binding hook for dedicated `<6,000`-vertex portrait busts (e.g. assigning `createChimpBustStill`
+   * without hero LOD3 morph banks). Falls back to `bind(mesh)` when omitted; hero fallback always uses `bind(mesh)`.
+   */
+  bindBust?: (mesh: T.Mesh, bust: T.BufferGeometry) => boolean;
   /** Asked once, before the target exists, for PORTRAIT_BYTES. False: no picture now; asked again on the next request. */
   reserve(bytes: number): boolean;
   /** Runs what makes the picture's GPU resources (its target on the first draw, its readback buffer), so they are counted with it. */
   within?<R>(fn: () => R): R;
   /** Shadow maps the main frame has just drawn. The picture reads them as they are and never draws them again. */
   shadows?: readonly T.LightShadow[];
+  /**
+   * Optional dedicated `<6,000`-vertex portrait bust geometry provider (e.g. from `body-hero.ts`).
+   * Returning null/undefined, `>= 6,000` vertices, or an invalid geometry falls back silently to the
+   * creature layer's `chimp-portrait` hero mesh.
+   */
+  bust?: (id: number) => T.BufferGeometry | null | undefined;
+} & PortraitBustLedger;
+
+/** GPU vertex + index bytes of a bust geometry, deduplicating shared interleaved buffers. */
+export function portraitBustBytes(geometry: T.BufferGeometry): number {
+  let bytes = 0;
+  const seen = new Set<object>();
+  for (const attr of Object.values(geometry.attributes)) {
+    const interleaved = (attr as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+      ? (attr as T.InterleavedBufferAttribute).data
+      : null;
+    const holder = interleaved ?? attr;
+    if (seen.has(holder)) continue;
+    seen.add(holder);
+    bytes += (holder.array as ArrayBufferView).byteLength;
+  }
+  const idx = geometry.getIndex();
+  if (idx && !seen.has(idx)) bytes += (idx.array as ArrayBufferView).byteLength;
+  return bytes;
 }
 
 export function createGpuPortrait(host: PortraitHost) {
@@ -104,15 +147,111 @@ export function createGpuPortrait(host: PortraitHost) {
   let want: { id: number; canvas: HTMLCanvasElement } | null = null, busy = false, disposed = false, last = -Infinity;
   // The mesh whose pipeline for this target exists.
   let builtMaterial: T.Material | T.Material[] | null = null, builtGeometry: T.BufferGeometry | null = null;
-  const stats = { taken: 0, failed: 0, refused: 0, drawMs: 0, developMs: 0 };
+  // Optional <6,000-vertex dedicated bust path: one active wrapper & one ledger reservation at a time.
+  let activeBustRaw: T.BufferGeometry | null = null;
+  let activeBustWrap: T.BufferGeometry | null = null;
+  let activeBustBytes = 0;
+  let bustMesh: T.Mesh | null = null, bustInstanced = false;
+  let lastHeroMesh: T.Mesh | null = null, lastUsedBust = false;
+  const stats = { taken: 0, failed: 0, refused: 0, drawMs: 0, developMs: 0, bustDraws: 0, heroFallbacks: 0 };
+
+  function retireActiveBust() {
+    if (activeBustWrap) {
+      if (builtGeometry === activeBustWrap) builtGeometry = null;
+      activeBustWrap.dispose();
+      activeBustWrap = null;
+    }
+    if (activeBustBytes > 0) {
+      const bytes = activeBustBytes;
+      activeBustBytes = 0;
+      host.releaseBust?.(bytes);
+    }
+    activeBustRaw = null;
+  }
+
+  function syncBustWrapper(rawBust: T.BufferGeometry, heroMesh: T.Mesh): T.BufferGeometry {
+    if (activeBustRaw !== rawBust || !activeBustWrap) {
+      if (activeBustWrap) {
+        if (builtGeometry === activeBustWrap) builtGeometry = null;
+        activeBustWrap.dispose();
+      }
+      const wrap = new T.BufferGeometry();
+      for (const [name, attr] of Object.entries(rawBust.attributes)) wrap.setAttribute(name, attr);
+      wrap.setIndex(rawBust.getIndex());
+      activeBustRaw = rawBust;
+      activeBustWrap = wrap;
+    }
+    const wrap = activeBustWrap;
+    const slot = heroMesh.geometry.getAttribute('aSlot');
+    const fade = heroMesh.geometry.getAttribute('aLodFade');
+    if (slot && wrap.getAttribute('aSlot') !== slot) wrap.setAttribute('aSlot', slot);
+    if (fade && wrap.getAttribute('aLodFade') !== fade) wrap.setAttribute('aLodFade', fade);
+    return wrap;
+  }
+
+  function resolveBustMesh(id: number, heroMesh: T.Mesh): T.Mesh | null {
+    const rawBust = host.bust?.(id);
+    if (!rawBust) { retireActiveBust(); return null; }
+    const pos = rawBust.getAttribute('position');
+    if (!pos || pos.count === 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES) { retireActiveBust(); return null; }
+    if (validatePortraitBust(rawBust).length > 0) { retireActiveBust(); return null; }
+
+    const isNewRaw = activeBustRaw !== rawBust;
+    if (isNewRaw) {
+      retireActiveBust();
+      if (host.reserveBust) {
+        // Reject unpaired ledger callbacks at runtime: never reserve bust bytes without a paired releaseBust.
+        if (typeof host.releaseBust !== 'function') return null;
+        const bytes = portraitBustBytes(rawBust);
+        if (!host.reserveBust(bytes)) return null;
+        activeBustBytes = bytes;
+      }
+    }
+    const wrap = syncBustWrapper(rawBust, heroMesh);
+    const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
+    if (!bustMesh || bustInstanced !== isInstanced) {
+      if (bustMesh) {
+        bustMesh.removeFromParent();
+        if (bustInstanced) (bustMesh as T.InstancedMesh).dispose();
+      }
+      bustMesh = isInstanced
+        ? new T.InstancedMesh(wrap, heroMesh.material, 1)
+        : new T.Mesh(wrap, heroMesh.material);
+      bustMesh.name = 'chimp-portrait-bust';
+      bustMesh.castShadow = false;
+      bustMesh.receiveShadow = true;
+      bustMesh.frustumCulled = false;
+      bustMesh.layers.set(PORTRAIT_LAYER);
+      bustMesh.visible = false;
+      scene.add(bustMesh);
+      bustInstanced = isInstanced;
+    } else if (bustMesh.geometry !== wrap) {
+      bustMesh.geometry = wrap;
+    }
+    if (isInstanced) (bustMesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
+    const bound = host.bindBust ? host.bindBust(bustMesh, rawBust) : host.bind(bustMesh);
+    if (!bound) {
+      // Roll back reservation & dispose unused wrapper immediately on bind refusal.
+      retireActiveBust();
+      return null;
+    }
+    return bustMesh;
+  }
 
   /** Runs `fn` with the renderer pointed at the picture: its target, a clear to nothing, the shadow maps left alone. */
-  function aimed<R>(fn: () => R): R {
+  function aimed<R>(fn: () => R, heroMesh: T.Mesh | null = lastHeroMesh, useBust = lastUsedBust): R {
     const priorTarget = renderer.getRenderTarget(), priorAlpha = renderer.getClearAlpha(), priorBackground = scene.background;
+    const priorHeroVis = heroMesh?.visible ?? true, priorBustVis = bustMesh?.visible ?? false;
     renderer.getClearColor(clear);
     for (let i = 0; i < shadows.length; i++) {
       auto[i] = shadows[i].autoUpdate; stale[i] = shadows[i].needsUpdate;
       shadows[i].autoUpdate = false; shadows[i].needsUpdate = false;
+    }
+    if (useBust && bustMesh) {
+      if (heroMesh) heroMesh.visible = false;
+      bustMesh.visible = true;
+    } else if (bustMesh) {
+      bustMesh.visible = false;
     }
     scene.background = null;
     renderer.setRenderTarget(target);
@@ -121,6 +260,8 @@ export function createGpuPortrait(host: PortraitHost) {
       renderer.setRenderTarget(priorTarget);
       renderer.setClearColor(clear, priorAlpha);
       scene.background = priorBackground;
+      if (heroMesh) heroMesh.visible = priorHeroVis;
+      if (bustMesh) bustMesh.visible = priorBustVis;
       for (let i = 0; i < shadows.length; i++) { shadows[i].autoUpdate = auto[i]; shadows[i].needsUpdate = stale[i]; }
     }
   }
@@ -139,6 +280,8 @@ export function createGpuPortrait(host: PortraitHost) {
     stats, camera,
     /** Probe: the picture's target, null before the first request that could be drawn. */
     get target() { return target; },
+    /** Probe: true when the last portrait draw used the dedicated `<6,000`-vertex bust path. */
+    get usingBust() { return lastUsedBust; },
     /** UI: ask for a new picture of animal `id` in `canvas`. The latest request wins; false after dispose. */
     request(id: number, canvas: HTMLCanvasElement): boolean {
       if (disposed) return false;
@@ -160,22 +303,29 @@ export function createGpuPortrait(host: PortraitHost) {
       }
       const { id, canvas } = want;
       want = null;
-      const mesh = source?.portrait?.(id, subject) ? scene.getObjectByName('chimp-portrait') as T.Mesh | undefined : undefined;
-      if (!mesh || !host.bind(mesh)) { fail(canvas); return; }
+      const heroMesh = source?.portrait?.(id, subject) ? scene.getObjectByName('chimp-portrait') as T.Mesh | undefined : undefined;
+      if (!heroMesh) { fail(canvas); return; }
+      const activeBust = resolveBustMesh(id, heroMesh);
+      const useBust = activeBust !== null;
+      const drawMesh = useBust ? activeBust : heroMesh;
+      if (!useBust && !host.bind(heroMesh)) { fail(canvas); return; }
+      lastHeroMesh = heroMesh;
+      lastUsedBust = useBust;
       framePortrait(subject, camera);
-      if (mesh.material !== builtMaterial || mesh.geometry !== builtGeometry) {
+      if (drawMesh.material !== builtMaterial || drawMesh.geometry !== builtGeometry) {
         // New to this target: its pipeline is built off the frame and the picture is taken once it is there.
-        const { material, geometry } = mesh;
+        const { material, geometry } = drawMesh;
         busy = true;
-        aimed(() => renderer.compileAsync(mesh, camera, scene)).then(() => {
+        aimed(() => renderer.compileAsync(drawMesh, camera, scene), heroMesh, useBust).then(() => {
           busy = false; builtMaterial = material; builtGeometry = geometry;
           if (!disposed) want ??= { id, canvas };
         }, () => { busy = false; stats.failed++; });
         return;
       }
       last = now;
+      if (useBust) stats.bustDraws++; else stats.heroFallbacks++;
       const t0 = performance.now();
-      aimed(() => renderer.render(scene, camera));
+      aimed(() => renderer.render(scene, camera), heroMesh, useBust);
       stats.drawMs = performance.now() - t0;
       busy = true;
       counted(() => renderer.readRenderTargetPixelsAsync(target!, 0, 0, N, N)).then(pixels => {
@@ -190,10 +340,20 @@ export function createGpuPortrait(host: PortraitHost) {
     /** Probe: the picture's pass alone, drawn again for the last subject. False before the first picture. */
     redraw(): boolean {
       if (disposed || !target || !builtGeometry) return false;
-      aimed(() => renderer.render(scene, camera));
+      aimed(() => renderer.render(scene, camera), lastHeroMesh, lastUsedBust);
       return true;
     },
-    dispose() { disposed = true; want = null; target?.dispose(); target = null; },
+    dispose() {
+      disposed = true; want = null;
+      if (bustMesh) {
+        bustMesh.removeFromParent();
+        if (bustInstanced) (bustMesh as T.InstancedMesh).dispose();
+        bustMesh = null;
+      }
+      retireActiveBust();
+      lastHeroMesh = null; lastUsedBust = false;
+      target?.dispose(); target = null;
+    },
   };
 }
 export type GpuPortrait = ReturnType<typeof createGpuPortrait>;
