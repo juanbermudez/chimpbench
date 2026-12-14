@@ -16,11 +16,13 @@
 // So a pass is stamped at both ends where its start means something (a frame's first passes, and compute passes) and
 // at its end alone otherwise, and marks are never assumed to come back in the order they were encoded:
 //  - the frame is the span from its earliest mark to its latest,
-//  - passes are walked by the time they ended. Each is charged the time it added after everything that ended before
-//    it, counted from its own start when that is known and later. Work that overlaps earlier work is free, so the
-//    scopes of a frame add up to its busy time and never to more than the frame,
+//  - the busy time is the union of the passes' stretches: a pass runs from its start to its end, and one stamped at
+//    its end alone is taken to start where the pass that ended before it ended (its true start cannot be told),
+//  - passes are walked by the time they ended. Each is charged the part of its stretch that no pass ending before it
+//    covers. Work that overlaps earlier work is free, so the scopes of a frame add up to its busy time and never to
+//    more than the frame,
 //  - what is left of the span is the gap: the GPU had nothing stamped to run. Between two submissions of one frame
-//    that is the time the CPU took to hand over the next one.
+//    that is the time the CPU took to hand over the next one. A stretch a later-ending pass covers is no gap.
 //
 // Without the timestamp-query feature there is no GPU clock: `supported` is false, every call is a no-op and the
 // status reads UNVERIFIED. Wall-clock numbers must not be reported as GPU percentiles in that case.
@@ -87,6 +89,8 @@ export interface FrameTimer {
    * no mark of its own, no start (its first work was stamped at the end only), or a span past one second.
    */
   readonly dropped: number;
+  /** Copies the serials of the frames dropped since the last call into `out`, oldest first (the last 64 at most); returns how many. */
+  drainDropped(out: Uint32Array): number;
   /**
    * Probe: the marks of the frame that resolved last, in the order its passes were encoded. `kinds` says what each
    * is: a TIMER_SCOPES index for the end of a pass, TIMER_START for the start of the pass whose end follows. `at` is
@@ -99,7 +103,7 @@ export interface FrameTimer {
 
 const NONE: FrameTimer = {
   supported: false, status: 'UNVERIFIED', dropped: 0, last: { serial: -1, marks: 0, kinds: new Uint8Array(0), at: new Float64Array(0) },
-  begin() {}, end() {}, stamp: () => undefined, drain: () => 0, dispose() {},
+  begin() {}, end() {}, stamp: () => undefined, drain: () => 0, drainDropped: () => 0, dispose() {},
 };
 
 /** Bytes the timer holds on the GPU: the query set, one frame of resolved marks and the readback pool. */
@@ -124,12 +128,22 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   // Start of the last frame that resolved. A mark from before it is not this frame's: it is what a pass that did no
   // work left untouched in a query an older frame wrote.
   let floor = 0;
+  // Which frames were dropped, for whoever keeps a record by serial (drainDropped).
+  const lost = new Uint32Array(SLOTS);
+  let lostHead = 0, lostCount = 0;
+  function drop(serial: number) {
+    dropped++;
+    lost[(lostHead + lostCount) % SLOTS] = serial;
+    if (lostCount < SLOTS) lostCount++; else lostHead = (lostHead + 1) % SLOTS;
+  }
 
   // One descriptor per mark of a frame and per kind of stamp, so several passes of one encoder can each carry theirs.
   const ends = Array.from({ length: MARKS }, () => ({ querySet, endOfPassWriteIndex: 0 }));
   const pairs = Array.from({ length: MARKS }, () => ({ querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 0 }));
   // Scratch of one resolve: the passes of the frame, and the order they ended in.
   const begun = new Float64Array(MARKS), ended = new Float64Array(MARKS), scope = new Uint8Array(MARKS), order = new Uint8Array(MARKS);
+  // The stretches covered so far while a frame's passes are walked: apart from each other, in order.
+  const coverLo = new Float64Array(MARKS), coverHi = new Float64Array(MARKS);
 
   const pool = Array.from({ length: POOL }, () => {
     const buffer = make({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); // MAP_READ | COPY_DST
@@ -159,7 +173,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
           order[i] = passes - 1;
         }
         if (hi === 0 || !opened || hi - lo > LONGEST_NS) {
-          dropped++;
+          drop(entry.serial);
           // Marks, and none of them after the last frame: the clock went back (a device reset). Start over from it.
           if (any) floor = 0;
         } else {
@@ -171,15 +185,25 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
           if (count < FRAME_TIMER_RING) count++; else head = (head + 1) % FRAME_TIMER_RING;
           const row = w * TIMER_SCOPES.length;
           frames.scopes.fill(NaN, row, row + TIMER_SCOPES.length);
-          let done = lo, busy = 0;
+          let before = lo, busy = 0, covered = 0;
           for (let i = 0; i < passes; i++) {
-            const p = order[i];
-            if (begun[p] > done) done = begun[p];
+            const p = order[i], end = ended[p];
+            // A pass stamped at its end alone starts where the pass that ended before it ended.
+            const start = begun[p] > 0 && begun[p] <= end ? begun[p] : before;
+            // What of [start, end] no earlier-ending pass covers. Every stretch covered so far ends at or before
+            // `end`, so the ones this pass reaches are the last ones, and it joins them into one.
+            let own = end - start, from = start;
+            while (covered > 0 && coverHi[covered - 1] >= start) {
+              covered--;
+              own -= coverHi[covered] - Math.max(coverLo[covered], start);
+              if (coverLo[covered] < from) from = coverLo[covered];
+            }
+            coverLo[covered] = from; coverHi[covered] = end; covered++;
             // A scope stamped twice in one frame is the sum of its stretches.
-            const added = ended[p] > done ? (ended[p] - done) / 1e6 : 0, cell = row + scope[p];
+            const added = own / 1e6, cell = row + scope[p];
             frames.scopes[cell] = Number.isNaN(frames.scopes[cell]) ? added : frames.scopes[cell] + added;
             busy += added;
-            if (ended[p] > done) done = ended[p];
+            before = end;
           }
           frames.serial[w] = entry.serial; frames.ms[w] = (hi - lo) / 1e6; frames.busy[w] = busy;
           frames.start[w] = (lo - epoch) / 1e6; frames.end[w] = (hi - epoch) / 1e6;
@@ -187,7 +211,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
         entry.buffer.unmap();
         entry.busy = false;
       },
-      failed() { entry.busy = false; dropped++; },
+      failed() { entry.busy = false; drop(entry.serial); },
     };
     return entry;
   });
@@ -219,7 +243,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
       if (marks === 0) return;
       const free = short ? undefined : pool.find(p => !p.busy), n = marks;
       // A pass went without its mark, or four readbacks are still on their way: this frame is not measured.
-      if (!free) { dropped++; return; }
+      if (!free) { drop(serial); return; }
       const encoder = device.createCommandEncoder();
       encoder.resolveQuerySet(querySet, slot * MARKS, n, resolve, 0);
       encoder.copyBufferToBuffer(resolve, 0, free.buffer, 0, n * 8);
@@ -238,6 +262,12 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
       head = (head + n) % FRAME_TIMER_RING; count -= n;
       return n;
     },
+    drainDropped(out) {
+      const n = Math.min(lostCount, out.length);
+      for (let i = 0; i < n; i++) out[i] = lost[(lostHead + i) % SLOTS];
+      lostHead = (lostHead + n) % SLOTS; lostCount -= n;
+      return n;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -253,4 +283,119 @@ export function percentile(values: Float64Array, n: number, p: number): number {
   if (n <= 0) return NaN;
   const sorted = values.subarray(0, n).sort();
   return sorted[Math.min(n - 1, Math.max(0, Math.ceil(p * n) - 1))];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A probe's record of GPU frames: every timed frame handed over between start() and stop(), by serial.
+
+/** What a record holds of one kind of frame: handed over, timed, and lost by the timer. */
+export interface GpuLogCount { opened: number; timed: number; dropped: number }
+export interface GpuLogResult {
+  status: FrameTimer['status'];
+  /** The record's serials: the first handed over after start(), and the last before stop(). */
+  from: number; to: number;
+  /** Frames of the record: handed over, timed, and dropped by the timer. `by` has the same for each kind of frame. */
+  opened: number; timed: number; dropped: number;
+  by: Record<string, GpuLogCount>;
+  /** Serials that had neither come back nor been dropped when stop() gave up waiting. Empty when the record is whole. */
+  unresolved: number[];
+  /** The timed frames, in the order they came back. */
+  serial: number[]; tier: string[]; kind: string[]; ms: number[]; busy: number[]; cpu: number[];
+  scopes: Record<TimerScope, number[]>;
+}
+export interface GpuLog {
+  /** Opens a record whose first frame is `from`. A record that is still closing goes on to its own end. */
+  start(from: number): void;
+  /**
+   * Closes the record at serial `to`, the last frame handed over, and waits for its frames. The first call fixes
+   * the record; every later call returns the same result until the next start(). Null when nothing was started.
+   */
+  stop(to: number): Promise<GpuLogResult | null>;
+  /** A timed frame was handed over. */
+  opened(serial: number, kind: string, tier: string): void;
+  /** Its time came back: `scopes` holds TIMER_SCOPES.length values from `at`. */
+  frame(serial: number, ms: number, busy: number, cpu: number, scopes: Float64Array, at: number): void;
+  /** The timer dropped it. */
+  lost(serial: number): void;
+}
+export interface GpuLogOptions {
+  status: FrameTimer['status'];
+  /** Brings in what has come back since the last call: frame() for each timed frame, lost() for each dropped one. */
+  collect(): void;
+  /** Resolves when the GPU has finished everything handed over so far. */
+  fence(): Promise<unknown>;
+  /** Waits between two looks at what has come back. Default: a timer. */
+  wait?(ms: number): Promise<void>;
+}
+/** stop() looks this many times, GPU_LOG_WAIT_MS apart, before it reports what has not come back as unresolved. */
+export const GPU_LOG_WAITS = 25, GPU_LOG_WAIT_MS = 10;
+
+/**
+ * Frames are counted by serial, in the record whose serials they are: a frame handed over after stop(), or dropped
+ * by the timer for a reason that has nothing to do with the record, changes nothing in it. A record with no frame
+ * of its own reads 0 handed over, 0 timed, 0 dropped whatever else is submitted.
+ */
+export function createGpuLog(options: GpuLogOptions): GpuLog {
+  type Sent = { kind: string; tier: string };
+  type Rec = { result: GpuLogResult; waiting: Map<number, Sent> };
+  const wait = options.wait ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  // The record frames are being handed over into, the ones that wait for their last frames, and what stop() returned.
+  let open: Rec | null = null, last: Promise<GpuLogResult | null> | null = null;
+  const closing: Rec[] = [];
+  /** The record `serial` is waiting in, if any. */
+  function recordOf(serial: number): Rec | null {
+    if (open?.waiting.has(serial)) return open;
+    for (const rec of closing) if (rec.waiting.has(serial)) return rec;
+    return null;
+  }
+  return {
+    start(from) {
+      const scopes = Object.fromEntries(TIMER_SCOPES.map(name => [name, [] as number[]])) as Record<TimerScope, number[]>;
+      open = { waiting: new Map(), result: { status: options.status, from, to: Infinity, opened: 0, timed: 0, dropped: 0, by: {}, unresolved: [],
+        serial: [], tier: [], kind: [], ms: [], busy: [], cpu: [], scopes } };
+      last = null;
+    },
+    stop(to) {
+      if (last) return last;
+      const rec = open;
+      if (!rec) return Promise.resolve(null);
+      open = null;
+      rec.result.to = to;
+      closing.push(rec);
+      return last = (async () => {
+        await options.fence();
+        options.collect();
+        // The readbacks land a little after the work they read.
+        for (let waits = 0; waits < GPU_LOG_WAITS && rec.waiting.size > 0; waits++) {
+          await wait(GPU_LOG_WAIT_MS);
+          options.collect();
+        }
+        closing.splice(closing.indexOf(rec), 1);
+        rec.result.unresolved = [...rec.waiting.keys()];
+        return rec.result;
+      })();
+    },
+    opened(serial, kind, tier) {
+      if (!open || serial < open.result.from) return;
+      open.waiting.set(serial, { kind, tier });
+      open.result.opened++;
+      (open.result.by[kind] ??= { opened: 0, timed: 0, dropped: 0 }).opened++;
+    },
+    frame(serial, ms, busy, cpu, scopes, at) {
+      const rec = recordOf(serial);
+      if (!rec) return;
+      const r = rec.result, sent = rec.waiting.get(serial)!;
+      rec.waiting.delete(serial);
+      r.timed++; r.by[sent.kind].timed++;
+      r.serial.push(serial); r.tier.push(sent.tier); r.kind.push(sent.kind); r.ms.push(ms); r.busy.push(busy); r.cpu.push(cpu);
+      for (let j = 0; j < TIMER_SCOPES.length; j++) r.scopes[TIMER_SCOPES[j]].push(scopes[at + j]);
+    },
+    lost(serial) {
+      const rec = recordOf(serial);
+      if (!rec) return;
+      const sent = rec.waiting.get(serial)!;
+      rec.waiting.delete(serial);
+      rec.result.dropped++; rec.result.by[sent.kind].dropped++;
+    },
+  };
 }

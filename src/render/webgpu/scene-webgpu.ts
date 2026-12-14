@@ -42,7 +42,7 @@ import {
   STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv, type EnvPasses, type EnvTargets, type KineticProxy,
 } from './env-bridge-stub';
 import { createEnvPasses, createEnvUniforms, type EnvView, type MountedEnvironment } from './env-passes';
-import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
+import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createGpuLog, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
 import { tapDevice, type GpuTap } from './gpu-tap';
 import { LEDGER_CAP, createGpuLedger, type LedgerScope } from './ledger';
@@ -51,7 +51,7 @@ import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from '
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
-import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from './webgpu-field';
+import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, warmRoots } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
 import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
@@ -407,11 +407,15 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      */
     function applySize(): boolean {
       const { internalW: w, internalH: h, nativeW, nativeH } = sizes, tier = smooth ? 'Smooth' : quality;
-      const cap = smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high;
-      if (cap < ledger.capBytes) {
+      const cap = smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high, down = cap < ledger.capBytes;
+      // On the way down the window being prepared goes: it was reserved under the higher cap.
+      if (down && swap?.pending) swap.cancel();
+      // A cancelled warm-up is still compiling against these targets and under this cap (webgpu-field.ts). Both stay
+      // as they are until it has settled and its window is disposed.
+      if (swap?.draining) return false;
+      if (down) {
         // The last submitted High frame keeps its own cap until its targets
         // have retired. No Smooth allocation or draw may precede that fence.
-        if (swap?.pending) swap.cancel();
         vacateTargets();
         real?.retireHigh();
         if (ledger.pending() > 0) return false;
@@ -421,10 +425,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const envReady = real ? real.setTier(smooth) : stub?.setTier?.(smooth) ?? true;
       if (w !== sceneW || h !== sceneH || sceneHeld) {
         if (ledger.used() + w * h * 20 > cap || !ledger.reserve('scene', w * h * 20, 'core')) {
-          // The new slot does not fit beside what is there: the old picture's targets leave first, and with them a
-          // window that was being built for it. Then the frames that drew into them have to finish.
-          vacateTargets();
+          // The new slot does not fit beside what is there: a window that was being built for the old picture goes,
+          // and once nothing compiles against them any more the old picture's targets. Then the frames that drew
+          // into them have to finish.
           if (swap?.pending) swap.cancel();
+          if (swap?.draining) return false;
+          vacateTargets();
           if (ledger.pending() > 0) return false;
           if (!ledger.reserve('scene', w * h * 20, 'core')) throw new Error(`The ${tier} picture does not fit in GPU memory: its scene targets were refused`);
         }
@@ -484,7 +490,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       disposeWindow(w);
     }
     function vacateWindow() {
-      settleArrival();
+      arrival.cancel();
       leave(win);
       windowOff = true;
     }
@@ -498,59 +504,38 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // of those frames draws none of the window: it has the commit to pay for, and the first time the environment
     // begins a frame with it. Each one after lets the next share in, and begins once the GPU has finished the frame
     // before, so the page never waits on the GPU process. The first frame that is shown draws nothing for the first
-    // time.
-    let arriving: { parked: { object: T.Object3D; mask: number; weight: number }[]; next: number; share: number; frames: number; busy: boolean } | null = null;
-    /** Probe: the last arrival, as frames that were not shown and the longest of them on the main thread, in ms. */
-    const arrival = { frames: 0, longestMs: 0 };
+    // time. It also carries the cut: until it has gone out the post chain's history is the old window's, and no
+    // batch or burst may replay the state (webgpu-field.ts, createArrival).
+    const arrival = createArrival<T.Object3D>(ARRIVAL.frames);
+    const casters = new Set<T.Object3D>();
     function arrive(w: EnvWindow) {
-      settleArrival();
-      const parked: NonNullable<typeof arriving>['parked'] = [], seen = new Set<T.Material>();
-      let total = 0;
+      arrival.cancel();
+      const objects: T.Object3D[] = [], seen = new Set<T.Material>();
+      casters.clear();
       for (const root of [w.terrain.group, w.vegetation.group, w.water.mesh]) root.traverse(o => {
         const m = o as T.Mesh;
         if ((!m.isMesh && !(o as T.Line).isLine && !(o as T.Points).isPoints) || o.layers.mask === 0) return;
         // The shadow pass builds one program for each material its casters come with.
         const material = Array.isArray(m.material) ? m.material[0] : m.material;
-        const fresh = o.castShadow && !!material && !seen.has(material);
-        if (fresh) seen.add(material);
-        const weight = fresh ? ARRIVAL.caster : 1;
-        parked.push({ object: o, mask: o.layers.mask, weight });
-        total += weight;
-        o.layers.mask = 0;
+        if (o.castShadow && !!material && !seen.has(material)) { seen.add(material); casters.add(o); }
+        objects.push(o);
       });
-      arriving = { parked, next: 0, share: Math.ceil(total / (ARRIVAL.frames - 1)), frames: 0, busy: false };
-      arrival.frames = 0; arrival.longestMs = 0;
+      arrival.start(objects, o => (casters.has(o) ? ARRIVAL.caster : 1));
+      casters.clear();
     }
-    /** Lets what is left of an arriving window be drawn at once: it is leaving, or another has come. */
-    function settleArrival() {
-      if (!arriving) return;
-      for (let i = arriving.next; i < arriving.parked.length; i++) arriving.parked[i].object.layers.mask = arriving.parked[i].mask;
-      arriving = null;
-    }
-    /** Before an arriving window's frame: the objects it draws for the first time. */
-    function reveal() {
-      const a = arriving!;
-      if (a.frames++ === 0) return;
-      for (let left = a.share; a.next < a.parked.length && left > 0; a.next++) {
-        const p = a.parked[a.next];
-        p.object.layers.mask = p.mask;
-        left -= p.weight;
-      }
-    }
-    /** After it (the frame began at `started`): the next waits for the GPU, and after the last the window is shown. */
-    function revealed(started: number) {
-      const a = arriving!, last = a.next >= a.parked.length;
-      arrival.frames++; arrival.longestMs = Math.max(arrival.longestMs, performance.now() - started);
-      a.busy = true;
-      const free = () => { if (arriving !== a) return; if (last) arriving = null; else a.busy = false; };
-      void device!.queue.onSubmittedWorkDone().then(free, free);
-    }
+    // The scene's rule for where a focus wants its window (scene-state.ts), on this map.
+    const wantsOrigin = (origin: readonly [number, number], x: number, z: number, out: [number, number]) => nextWindowOrigin(origin, x, z, world.size / 2, out);
+    /**
+     * The camera's intent for this frame, before the swap is stepped (steerSwap). A window is bound with the tier's
+     * settings (the stand-in binds it to the quality), so one that was being prepared for another tier starts over.
+     */
+    function steer() { steerSwap(swap!, win.origin, windowOff, rig.target.x, rig.target.z, wantsOrigin, smooth ? 'smooth' : quality); }
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
-      async next => {
-        // Compiles the new window's programs against the scene's lights and targets while it is still detached.
-        for (const root of [next.terrain.group, next.vegetation.group, next.water.mesh]) await renderer!.compileAsync(root, rig.camera, scene);
-      },
+      // Compiles the new window's programs against the scene's lights and targets while it is still detached. A
+      // window that is cancelled meanwhile gets no further root compiled, and lives until the one under way is done.
+      (next, cancelled) => warmRoots([next.terrain.group, next.vegetation.group, next.water.mesh],
+        root => renderer!.compileAsync(root, rig.camera, scene), cancelled),
       ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: claimWindow,
         discard: disposeWindow, vacate: vacateWindow }) : null;
     swap?.adopt(win);
@@ -592,7 +577,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const fixedExposure = flags.get('exposure') === 'fixed', tonemap = flags.get('tonemap') === 'neutral' ? 'neutral' : 'agx';
     const grain = flags.get('grain') !== '0', jitter = flags.get('jitter') !== '0';
     const pace = createPace(), lastEye = new T.Vector3(), lastRotation = new T.Quaternion();
-    let last = performance.now(), first = true, replay = false, cutHeld = false, lastCamera = rig.camera;
+    let last = performance.now(), first = true, replay = false, lastCamera = rig.camera;
     let serial = 0, phase = 0, steady = 0, far = false, fence = false, retired = -1, frameEma = 1 / 60;
     // The serial the window on screen was first shown at, and how many of SETTLE_AFTER's checks it has had.
     let shownAt = 0, settled = 0;
@@ -610,8 +595,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // A batch is one range over many frames: the start of its first frame to the end of its last.
     let batchFirst = -1, batchLast = -1, batchStart = NaN, batchEnd = NaN;
     // The probe's record: every frame that comes back while it is open, by serial. The HUD's ring forgets after 240.
-    type GpuLog = { from: number; to: number; serial: number[]; tier: string[]; kind: string[]; ms: number[]; busy: number[]; cpu: number[]; scopes: number[][]; opened: number; dropped: number };
-    let log: GpuLog | null = null;
+    const log = createGpuLog({
+      get status() { return timer.status; },
+      collect: collectTimes,
+      fence: () => (device ? device.queue.onSubmittedWorkDone() : Promise.resolve()),
+    });
+    const lostSerials = new Uint32Array(64);
     function collectTimes() {
       const n = timer.drain(drained);
       for (let i = 0; i < n; i++) {
@@ -625,12 +614,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         if (timeCount < FRAME_TIMER_RING) timeCount++; else timeHead = (timeHead + 1) % FRAME_TIMER_RING;
         times.serial[w] = id; times.ms[w] = drained.ms[i]; times.busy[w] = drained.busy[i]; timeCpu[w] = cpu;
         for (let j = 0; j < SCOPES; j++) times.scopes[w * SCOPES + j] = drained.scopes[i * SCOPES + j];
-        if (log && id >= log.from && id <= log.to) {
-          log.serial.push(id); log.tier.push(TIERS[known ? sentTier[at] : 0]); log.kind.push(FRAME_KINDS[kind]);
-          log.ms.push(drained.ms[i]); log.busy.push(drained.busy[i]); log.cpu.push(cpu);
-          for (let j = 0; j < SCOPES; j++) log.scopes[j].push(drained.scopes[i * SCOPES + j]);
-        }
+        log.frame(id, drained.ms[i], drained.busy[i], cpu, drained.scopes, i * SCOPES);
       }
+      // What the timer dropped, by serial: a record counts a loss only if the frame is its own.
+      for (let lost = timer.drainDropped(lostSerials), i = 0; i < lost; i++) log.lost(lostSerials[i]);
     }
     /**
      * Median and nearest-rank p95 of the frames resolved since `since` (a serial): the whole frame (first pass to
@@ -659,33 +646,15 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         scopes: Object.fromEntries(TIMER_SCOPES.map((name, j) => [name, stat(scopes[j])])) };
     }
     /**
-     * Probe: keeps every frame handed over between start() and stop(), by serial, with its tier and kind. The record
-     * closes at the serial stop() is called on: stop() then waits for the frames still on the GPU, and a frame the
-     * app hands over during that wait is no part of the record, neither counted nor kept. `opened` counts the timed
-     * frames of the record and `dropped` the ones the timer lost, so what is missing is told apart from what was
-     * measured.
+     * Probe: keeps every timed frame handed over between start() and stop(), by serial, with its tier and kind
+     * (frame-timer.ts, createGpuLog). The record closes at the serial the first stop() is called on. stop() then
+     * waits for the frames still on the GPU; a frame handed over during that wait is no part of the record, and
+     * calling stop() again returns the same result. A frame is counted, timed or dropped in the record whose serial
+     * it is, per kind, and what had not come back when the wait ran out is listed as `unresolved`.
      */
     const gpuLog = {
-      start() {
-        collectTimes();
-        log = { from: serial + 1, to: Infinity, serial: [], tier: [], kind: [], ms: [], busy: [], cpu: [], scopes: TIMER_SCOPES.map(() => []), opened: 0, dropped: timer.dropped };
-      },
-      async stop() {
-        const done = log;
-        if (!done || !device) return null;
-        done.to = serial;
-        await device.queue.onSubmittedWorkDone();
-        // The readbacks land a little after the work they read: until every frame of the record is accounted for.
-        for (let waits = 0; waits < 25; waits++) {
-          await new Promise(resolve => setTimeout(resolve, 10));
-          collectTimes();
-          if (done.serial.length + timer.dropped - done.dropped >= done.opened) break;
-        }
-        if (log === done) log = null;
-        return { status: timer.status, opened: done.opened, timed: done.serial.length, dropped: timer.dropped - done.dropped,
-          serial: done.serial, tier: done.tier, kind: done.kind, ms: done.ms, busy: done.busy, cpu: done.cpu,
-          scopes: Object.fromEntries(TIMER_SCOPES.map((name, j) => [name, done.scopes[j]])) };
-      },
+      start() { collectTimes(); log.start(serial + 1); },
+      stop: () => log.stop(serial),
     };
 
     /** The GPU textures behind the scene slot. three creates them on first use and again after a resize. */
@@ -725,8 +694,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       envFrame.prevVP.copy(motionMatrices.previous); envFrame.currVP.copy(motionMatrices.current);
       passes.begin(envFrame, loads);
     }
-    /** Steps 3 to 5 for the state as it stands: shadows, the scene, and unless the frame is not `shown`, the post chain. */
-    function draw(reset: boolean, shown = true) {
+    /**
+     * Steps 3 to 5 for the state as it stands: shadows, the scene, and unless the frame is not `shown`, the post chain.
+     * True when the post chain's passes went to the GPU: the frame reached the canvas.
+     */
+    function draw(reset: boolean, shown = true): boolean {
       const gpu = renderer!, camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
       // Sub-pixel jitter for this frame only; the rig's own matrices come back after the draw.
       savedProjection.copy(camera.projectionMatrix); savedInverse.copy(camera.projectionMatrixInverse);
@@ -743,35 +715,39 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       gpu.setMRT(null);
       try { passes.lighting(gpu, envFrame, targets); } finally { gpu.setMRT(sceneMRT); }
       gathering = submitNow !== null;
+      let posted = false;
       try {
         gpu.render(scene, camera);
         passes.afterOpaque(gpu, envFrame, targets);
         camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
-        if (shown && sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), serial);
+        if (shown && sceneTextures()) { post!.render(inputs, context!.getCurrentTexture().createView(), serial); posted = true; }
       } finally { submitFrame(); }
       // The probe's extra picture is no part of the frame: it goes unstamped and shows in a batch's total.
       if (probe.portrait) { const held = timing; timing = -1; portrait?.redraw(); timing = held; }
       if (jitter) phase = (phase + 1) % JITTER_PHASES;
+      return posted;
     }
     /**
      * Steps 2 to 5 for the frame record as it stands, as serial `serial`: the environment's compute, shadows, the
      * scene and the post chain, timed as one range unless `timed` is false. A frame that is not `shown` stops short
-     * of the post chain: the canvas keeps its picture.
+     * of the post chain: the canvas keeps its picture. True when the frame reached the canvas.
      */
-    function present(reset: boolean, kind: number, timed = true, shown = true) {
+    function present(reset: boolean, kind: number, timed = true, shown = true): boolean {
       const at = serial % SENT, started = performance.now();
       sentSerial[at] = serial; sentKind[at] = kind; sentTier[at] = smooth ? 3 : quality === 'high' ? 0 : quality === 'medium' ? 1 : 2;
-      if (timed) { timer.begin(serial); timing = serial; if (log && serial <= log.to && kind !== BATCH && timer.supported) log.opened++; }
+      if (timed) { timer.begin(serial); timing = serial; if (kind !== BATCH && timer.supported) log.opened(serial, FRAME_KINDS[kind], TIERS[sentTier[at]]); }
+      let posted = false;
       try {
         // 2 Before draw.
         passes.compute(renderer!, envFrame, poses);
         // 3 to 5: shadows, lighting, resolve.
-        draw(reset, shown);
+        posted = draw(reset, shown);
       } finally { timing = -1; }
       if (timed) timer.end(serial);
       ledger.submit(serial);
       passes.finish(serial);
       sentCpu[at] = performance.now() - started;
+      return posted;
     }
     /**
      * A frame of a batch or a burst: the world and the camera as the last frame of the app's loop left them, and
@@ -810,25 +786,30 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       if (!shouldRender(pace, now, debug.frameCap, smooth)) return;
       // An arriving window's frame waits for the GPU to finish the one before it.
-      if (arriving?.busy) return;
-      // The window on screen has left to make room for the next (vacateWindow): only the swap runs until it is in.
-      if (windowOff) {
+      if (arrival.busy) return;
+      const dt = Math.min(0.1, frame.dt || elapsed / 1000);
+      // The window on screen has left to make room for the next (vacateWindow). Until one is in nothing is drawn,
+      // sized or created for anything else. The camera goes on (the rig reads nothing from the GPU), and the swap
+      // follows it: a focus that has gone elsewhere gets the window it wants now, not the one it left for.
+      const vacant = windowOff;
+      if (vacant) {
+        rig.update(dt, frame.elapsed, selected, frame.simRate);
+        steer();
         const next = swap!.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
         if (!next) return;
         commitWindow(next);
       }
       if (sizeDirty && !applySize()) return;
-      const dt = Math.min(0.1, frame.dt || elapsed / 1000);
 
       // 1 Begin.
       assetPump.begin();
       readEnvironment(world, env, dt, frame.elapsed, first);
-      rig.update(dt, frame.elapsed, selected, frame.simRate);
+      if (!vacant) rig.update(dt, frame.elapsed, selected, frame.simRate);
       const camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
       const t = rig.target;
       let swapping = false;
       if (swap) {
-        if (nextWindowOrigin(win.origin, t.x, t.z, world.size / 2, nextOrigin)) swap.request(nextOrigin[0], nextOrigin[1]);
+        steer();
         swapping = swap.pending;
         const next = swap.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
         if (next) commitWindow(next);
@@ -846,19 +827,20 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       cut ||= first || camera !== lastCamera || rig.cutDip > 0.05 || camera.position.distanceTo(lastEye) > Math.max(2, rig.frameHeight() * 0.3)
         || camera.quaternion.angleTo(lastRotation) > 0.35;
-      // A frame that is not shown cuts nothing: the cut waits for the first frame that is.
-      const hidden = arriving !== null;
-      if (hidden) { cutHeld ||= cut; cut = false; } else if (cutHeld) { cut = true; cutHeld = false; }
       nextKey.mode = rig.mode; nextKey.window = win; nextKey.width = sceneW; nextKey.height = sceneH;
       nextKey.nativeWidth = sizes.nativeW; nextKey.nativeHeight = sizes.nativeH; nextKey.generation = generation;
-      const reset = resetHistory(hasKey ? historyKey : undefined, nextKey, cut);
+      // A frame that is not shown cuts nothing. The cut, and a reset the history is owed, wait for the first frame
+      // that is shown, and stay owed until one has gone out through the post chain (arrival.shown below).
+      const hidden = arrival.hidden;
+      arrival.frame(cut, resetHistory(hasKey ? historyKey : undefined, nextKey, false));
+      const cutNow = arrival.cut, reset = arrival.reset;
       Object.assign(historyKey, nextKey); hasKey = true;
       far = farStrategyView(far, perspective, rig.frameHeight());
       const f = envFrame;
       if (settled < SETTLE_AFTER.length && serial - shownAt >= SETTLE_AFTER[settled]) { settled++; settleWindow(win); }
       f.serial = ++serial; f.epoch = epoch; f.win = win; f.camera = camera; f.dt = dt; f.elapsed = frame.elapsed; f.simRate = frame.simRate;
       f.focusX = t.x; f.focusZ = t.z; f.width = sceneW; f.height = sceneH; f.smooth = smooth; f.farRTS = far;
-      f.reducedMotion = reducedMotion?.matches === true; f.cut = cut; f.resetHistory = reset;
+      f.reducedMotion = reducedMotion?.matches === true; f.cut = cutNow; f.resetHistory = reset;
       rows.serial = serial; poses.serial = serial;
       if (stub) {
         const low = T.MathUtils.smoothstep(env.sunDir.y, 0, 0.44), v = stub.view;
@@ -923,15 +905,15 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       p.exposureBase = developedExposure((real ? real.sky.rig.exposure : stub?.sky?.rig.exposure) ?? 1, flash, tonemap === 'neutral' && perspective ? night : 0);
       p.bandLo = T.MathUtils.lerp(EXPOSURE_BAND.day[0], EXPOSURE_BAND.night[0], night);
       p.bandHi = T.MathUtils.lerp(EXPOSURE_BAND.day[1], EXPOSURE_BAND.night[1], night);
-      p.exposureMode = fixedExposure ? EXPOSURE_MODE.fixed : cut ? EXPOSURE_MODE.cut : EXPOSURE_MODE.adapt;
+      p.exposureMode = fixedExposure ? EXPOSURE_MODE.fixed : cutNow ? EXPOSURE_MODE.cut : EXPOSURE_MODE.adapt;
       p.bloom = (0.18 + night * 0.3 + flash * 0.3) * 0.6; p.vignette = perspective ? 0.2 : 0.3; p.grain = grain ? 0.018 + night * 0.02 : 0;
       p.tonemap = tonemap; p.flash = flash * 2.5;
       const begin = perfNow();
       renderer.info.reset();
-      if (hidden) reveal();
+      if (hidden) arrival.reveal();
       // 2 to 5: compute, shadows, lighting, resolve.
-      present(reset, PACED, !hidden, !hidden);
-      if (hidden) revealed(now);
+      if (present(reset, PACED, !hidden, !hidden)) arrival.shown();
+      if (hidden) arrival.revealed(performance.now() - now, device!.queue.onSubmittedWorkDone());
       assetPump.presented();
       updateFootprint();
       perfEnd('render', begin);
@@ -965,7 +947,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * queue is empty when the device has no timestamps, marked UNVERIFIED).
      */
     async function batchMean(n: number) {
-      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || arriving || !Number.isSafeInteger(n) || n < 1) return null;
+      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !arrival.settled || !Number.isSafeInteger(n) || n < 1) return null;
       replay = true;
       try {
         await device.queue.onSubmittedWorkDone();
@@ -992,7 +974,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * per-pass time needs.
      */
     async function burst(n: number, group = 1) {
-      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || arriving || !Number.isSafeInteger(n) || n < 1) return false;
+      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !arrival.settled || !Number.isSafeInteger(n) || n < 1) return false;
       group = Math.min(3, Math.max(1, group | 0));
       replay = true;
       try {
@@ -1019,66 +1001,88 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (disposed) { device.destroy(); return; }
       Object.assign(compression, caps.compression);
       const gpu = new T.WebGPURenderer({ canvas, device, alpha: false, antialias: false, reversedDepthBuffer: true, depth: false, stencil: false });
-      // From here on the ledger hears of every texture and buffer the device is asked for, three's own included.
-      tap = owner.own(tapDevice(device, ledger, gpu.backend, real ? {
-        ...SHADOW_LABELS, 'PMREM.cubeUv': { name: 'env:sky-pmrem', owner: 'env' },
-      } : SHADOW_LABELS));
-      gpu.onDeviceLost = () => {}; // The listener below also catches explicit device destruction.
-      void device.lost.then(info => {
-        if (!disposed) recover(`WebGPU device lost: ${info.reason} ${info.message}`);
-      });
-      device.addEventListener('uncapturederror', e => { e.preventDefault(); recover(e.error.message); });
-      await gpu.init();
-      if (disposed) { gpu.dispose(); return; }
-      if (!('isWebGPUBackend' in gpu.backend)) {
-        gpu.dispose();
-        throw new Error('Three WebGPU backend initialization failed');
-      }
-      // Tone mapping and the transfer function happen in the present pass. With neither set here and every draw going
-      // to the scene slot, three has no reason to create a native-size output target of its own.
-      gpu.toneMapping = T.NoToneMapping;
-      gpu.outputColorSpace = T.LinearSRGBColorSpace;
-      gpu.shadowMap.enabled = true;
-      gpu.shadowMap.type = T.PCFShadowMap;
-      gpu.info.autoReset = false;
-      gpu.setRenderTarget(sceneRT);
-      gpu.setMRT(sceneMRT);
-      const internals = gpu as unknown as Internals;
-      clock = internals._nodes?.nodeFrame;
-      if (!clock) throw new Error('Cannot drive the Three.js node clock');
-      internals._animation?.stop();
-      // The canvas belongs to the present pass.
-      const format = navigator.gpu.getPreferredCanvasFormat();
-      context = canvas.getContext('webgpu') as GPUCanvasContext | null;
-      if (!context) throw new Error('No WebGPU canvas context');
-      context.configure({ device, format, alphaMode: 'opaque', usage: 0x10 | 0x01 }); // RENDER_ATTACHMENT | COPY_SRC
-      const frameTimer = createFrameTimer(device, ledger);
-      // three's own passes carry the frame's marks too: the shadow maps and the scene are where a frame's GPU work
-      // begins. three asks its backend for a pass's timestamp writes and gets none (it is not tracking); here it gets
-      // the frame timer's. The field is set on every call because three keeps its descriptors.
-      const backend = gpu.backend as unknown as GpuBackend;
-      backend.initTimestampQuery = (type, _uid, descriptor) => {
-        descriptor.timestampWrites = timing < 0 ? undefined
-          : timer.stamp(type === 'compute' ? 'env' : gpu.getRenderTarget() === sceneRT ? 'scene' : 'shadow', timing, true);
+      // Setup that stops before the scene has its renderer, because a step failed or the scene was disposed while
+      // one waited, leaves nothing of its own behind: the post chain, the timer, the renderer, the queue's hook and
+      // the device's. Once the scene has them (`published`), dispose() below is what takes them down.
+      let initialized = false, published = false, frameTimer: FrameTimer | null = null, chain: Post | null = null;
+      const undo = () => {
+        chain?.dispose();
+        frameTimer?.dispose();
+        // three's dispose() first initializes a renderer that is not: one that never came up has nothing to dispose.
+        if (initialized) gpu.dispose();
+        if (submitNow) { delete (negotiated.device.queue as { submit?: unknown }).submit; submitNow = null; }
+        tap?.dispose();
       };
-      // What is submitted while the scene and the post chain are encoded waits for the frame's one submission.
-      const queue = device.queue, submit = queue.submit.bind(queue);
-      submitNow = submit;
-      queue.submit = buffers => { if (gathering) gathered.push(...buffers); else submit(buffers); };
-      const wanted = flags.get('history') as HistoryKind | null;
-      const chain = await createPost(device, ledger, frameTimer, { format, kind: wanted === 'rg11b10' || wanted === 'fp16' || wanted === 'rgb9e5' ? wanted : DEFAULT_HISTORY });
-      if (disposed) { chain.dispose(); frameTimer.dispose(); gpu.dispose(); return; }
-      timer = frameTimer; post = chain; renderer = gpu;
-      const keyLight = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
-      portrait = createGpuPortrait({ renderer: gpu, scene, bind: bindPortrait, reserve: bytes => ledger.reserve('portrait', bytes, 'char'),
-        within: fn => ledger.within('portrait', 'char', fn),
-        shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
-      resize();
-      Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, arrival, gpuTimes, gpuLog, portrait, probe,
-        frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
-        setHistory: async (kind: HistoryKind) => { const ok = await chain.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; },
-        // The history storage gate (amendment A1), on this device and under this ledger: every scale unless one is named.
-        historyFixture: (kinds?: HistoryKind[], scales?: number | number[]) => runHistoryFixture(negotiated.device, ledger, kinds, scales) });
+      try {
+        await setup(negotiated.device);
+      } catch (error) {
+        if (!published) undo();
+        throw error;
+      }
+      if (!published) undo();
+
+      /** Leaves `published` false when the scene was disposed while it waited. */
+      async function setup(device: GPUDevice) {
+        // From here on the ledger hears of every texture and buffer the device is asked for, three's own included.
+        tap = owner.own(tapDevice(device, ledger, gpu.backend, real ? {
+          ...SHADOW_LABELS, 'PMREM.cubeUv': { name: 'env:sky-pmrem', owner: 'env' },
+        } : SHADOW_LABELS));
+        gpu.onDeviceLost = () => {}; // The listener below also catches explicit device destruction.
+        void device.lost.then(info => {
+          if (!disposed) recover(`WebGPU device lost: ${info.reason} ${info.message}`);
+        });
+        device.addEventListener('uncapturederror', e => { e.preventDefault(); recover(e.error.message); });
+        await gpu.init();
+        initialized = true;
+        if (disposed) return;
+        if (!('isWebGPUBackend' in gpu.backend)) throw new Error('Three WebGPU backend initialization failed');
+        // Tone mapping and the transfer function happen in the present pass. With neither set here and every draw going
+        // to the scene slot, three has no reason to create a native-size output target of its own.
+        gpu.toneMapping = T.NoToneMapping;
+        gpu.outputColorSpace = T.LinearSRGBColorSpace;
+        gpu.shadowMap.enabled = true;
+        gpu.shadowMap.type = T.PCFShadowMap;
+        gpu.info.autoReset = false;
+        gpu.setRenderTarget(sceneRT);
+        gpu.setMRT(sceneMRT);
+        const internals = gpu as unknown as Internals;
+        clock = internals._nodes?.nodeFrame;
+        if (!clock) throw new Error('Cannot drive the Three.js node clock');
+        internals._animation?.stop();
+        // The canvas belongs to the present pass.
+        const format = navigator.gpu.getPreferredCanvasFormat();
+        context = canvas.getContext('webgpu') as GPUCanvasContext | null;
+        if (!context) throw new Error('No WebGPU canvas context');
+        context.configure({ device, format, alphaMode: 'opaque', usage: 0x10 | 0x01 }); // RENDER_ATTACHMENT | COPY_SRC
+        const measured = frameTimer = createFrameTimer(device, ledger);
+        // three's own passes carry the frame's marks too: the shadow maps and the scene are where a frame's GPU work
+        // begins. three asks its backend for a pass's timestamp writes and gets none (it is not tracking); here it gets
+        // the frame timer's. The field is set on every call because three keeps its descriptors.
+        const backend = gpu.backend as unknown as GpuBackend;
+        backend.initTimestampQuery = (type, _uid, descriptor) => {
+          descriptor.timestampWrites = timing < 0 ? undefined
+            : timer.stamp(type === 'compute' ? 'env' : gpu.getRenderTarget() === sceneRT ? 'scene' : 'shadow', timing, true);
+        };
+        // What is submitted while the scene and the post chain are encoded waits for the frame's one submission.
+        const queue = device.queue, submit = queue.submit.bind(queue);
+        submitNow = submit;
+        queue.submit = buffers => { if (gathering) gathered.push(...buffers); else submit(buffers); };
+        const wanted = flags.get('history') as HistoryKind | null;
+        const made = chain = await createPost(device, ledger, measured, { format, kind: wanted === 'rg11b10' || wanted === 'fp16' || wanted === 'rgb9e5' ? wanted : DEFAULT_HISTORY });
+        if (disposed) return;
+        timer = measured; post = made; renderer = gpu;
+        published = true;
+        const keyLight = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
+        portrait = createGpuPortrait({ renderer: gpu, scene, bind: bindPortrait, reserve: bytes => ledger.reserve('portrait', bytes, 'char'),
+          within: fn => ledger.within('portrait', 'char', fn),
+          shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
+        resize();
+        Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, arrival: arrival.stats, gpuTimes, gpuLog, portrait, probe,
+          frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
+          setHistory: async (kind: HistoryKind) => { const ok = await made.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; },
+          // The history storage gate (amendment A1), on this device and under this ledger: every scale unless one is named.
+          historyFixture: (kinds?: HistoryKind[], scales?: number | number[]) => runHistoryFixture(device, ledger, kinds, scales) });
+      }
     }
     void init().catch(recover);
     return {
@@ -1113,15 +1117,23 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         if (disposed) return;
         disposed = true;
         swap?.cancel();
-        // The creature layer gets its own materials back before it is disposed with the rest.
-        aux.dispose();
-        portrait?.dispose();
-        if (field && !windowOff) disposeWindow(win);
-        post?.dispose();
-        timer.dispose();
-        owner.dispose();
-        renderer?.dispose();
-        device?.destroy();
+        // Off the page at once, whatever still has to wait below.
+        host.remove();
+        const finish = () => {
+          // The creature layer gets its own materials back before it is disposed with the rest.
+          aux.dispose();
+          portrait?.dispose();
+          if (field && !windowOff) disposeWindow(win);
+          post?.dispose();
+          timer.dispose();
+          owner.dispose();
+          renderer?.dispose();
+          device?.destroy();
+        };
+        // A cancelled warm-up may still be compiling a window against the renderer, the scene and its targets: they
+        // outlive it. Its window is disposed first, when the compile settles (webgpu-field.ts).
+        if (swap?.draining) void swap.drained().then(finish, finish);
+        else finish();
       },
     };
   }

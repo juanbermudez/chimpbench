@@ -796,16 +796,35 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   const release = (row: string) => ledger?.release(name(row));
   /** Creates what `row` was reserved for: the ledger counts it there as the device makes it. */
   const make = <R>(row: string, fn: () => R): R => (ledger ? ledger.within(name(row), owner, fn) : fn());
-  for (const [row, bytes] of Object.entries(POST_FIXED_ROWS)) if (!reserve(row, bytes)) throw new Error(`No GPU memory for ${row}`);
-
+  // What setup has taken so far. Until it returns the chain there is nothing the caller could dispose: a refused
+  // row, a failed creation or a rejected pipeline gives back every row and destroys every resource before it throws.
+  const reserved: string[] = [], created: { destroy(): void }[] = [];
+  const undo = () => {
+    for (const resource of created) resource.destroy();
+    for (const row of reserved) release(row);
+  };
+  const keep = <R extends { destroy(): void }>(resource: R): R => { created.push(resource); return resource; };
+  function fixedResources() {
+    try {
+      for (const [row, bytes] of Object.entries(POST_FIXED_ROWS)) {
+        if (!reserve(row, bytes)) throw new Error(`No GPU memory for ${row}`);
+        reserved.push(row);
+      }
+      const ubo = keep(make('post-uniforms', () => device.createBuffer({ size: UNIFORM_BYTES, usage: BUF.UNIFORM | BUF.COPY_DST })));
+      const meter = keep(make('metering', () => device.createBuffer({ size: METER_BYTES, usage: BUF.STORAGE | BUF.COPY_SRC | BUF.COPY_DST })));
+      const start = new Float32Array(METER_BYTES / 4);
+      start[METER.bins] = 1; start[METER.bins + 1] = 1;
+      device.queue.writeBuffer(meter, 0, start);
+      const black = keep(make('post-black', () => device.createTexture({ size: [1, 1], format: 'rgba16float', usage: TEX.BINDING })));
+      return { ubo, meter, black, blackView: black.createView(), linear: device.createSampler({ magFilter: 'linear', minFilter: 'linear' }) };
+    } catch (error) {
+      undo();
+      throw error;
+    }
+  }
+  const { ubo, meter, black, blackView, linear } = fixedResources();
   const params = defaultParams();
   const data = new Float32Array(UNIFORM_FLOATS);
-  const ubo = make('post-uniforms', () => device.createBuffer({ size: UNIFORM_BYTES, usage: BUF.UNIFORM | BUF.COPY_DST }));
-  const meter = make('metering', () => device.createBuffer({ size: METER_BYTES, usage: BUF.STORAGE | BUF.COPY_SRC | BUF.COPY_DST }));
-  { const start = new Float32Array(METER_BYTES / 4); start[METER.bins] = 1; start[METER.bins + 1] = 1; device.queue.writeBuffer(meter, 0, start); }
-  const black = make('post-black', () => device.createTexture({ size: [1, 1], format: 'rgba16float', usage: TEX.BINDING }));
-  const blackView = black.createView();
-  const linear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
 
   // Pipelines. Layouts are derived from each shader, so every bind group below lists exactly what its pass reads.
   const module = (code: string) => device.createShaderModule({ code });
@@ -835,11 +854,15 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   }
   let kind = options.kind;
   if (kind !== 'rgb9e5' && kind !== 'fp16' && !device.features.has('rg11b10ufloat-renderable')) kind = 'rgb9e5';
-  const [previousZPipe, accumulatePipe, reducePipe, downPipe, upPipe, firstPipes] = await Promise.all([
+  const built = await (async () => Promise.all([
     compute(PREVZ_WGSL, 'main'), compute(METER_WGSL, 'accumulate'), compute(METER_WGSL, 'reduce'),
     raster(BLOOM_SCALE_WGSL, 'down', 'rgba16float'), raster(BLOOM_SCALE_WGSL, 'up', 'rgba16float', true),
     pipesFor(kind),
-  ]);
+  ]))().catch((error: unknown) => {
+    undo();
+    throw error;
+  });
+  const [previousZPipe, accumulatePipe, reducePipe, downPipe, upPipe, firstPipes] = built;
   let pipes = firstPipes;
 
   // Sized resources.

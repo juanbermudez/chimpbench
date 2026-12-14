@@ -69,12 +69,10 @@ export function varianceClip(value: number, samples: number[]) {
 /** Bytes of last frame's view depth: half floats, two pixels of a row to a word, rows padded to an even width. */
 export const previousZBytes = (w: number, h: number) => Math.ceil(w / 2) * h * 4;
 /**
- * Words per row of the buffer the RGB9E5 resolve writes. A buffer is copied into a texture in rows of a multiple of
- * 256 bytes, so rows are padded to 64 pixels. 2880 is already one.
+ * Bytes of RGB9E5 history: two buffers of one word per output pixel, rows end to end with no padding, the one that is
+ * read and the one that is written (webgpu-post.ts swaps them every frame).
  */
-export const historyStride = (outW: number) => Math.ceil(outW / 64) * 64;
-/** Bytes of RGB9E5 history: the texture that is read and the row-padded buffer that is written. */
-export const historyBytes = (outW: number, outH: number) => (outW + historyStride(outW)) * outH * 4;
+export const historyBytes = (outW: number, outH: number) => outW * outH * 4 * 2;
 
 /**
  * Bytes of the temporal core: one scene slot (two rgba16float attachments and depth32float, 20 B per internal pixel),

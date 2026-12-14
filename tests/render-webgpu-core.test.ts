@@ -2,6 +2,7 @@
 // bookkeeping (against a scripted device), the time-sliced field window swap, and the UI picture's scheduling,
 // framing and development (against a scripted renderer, held to the WebGL2 picture).
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import * as THREE from 'three';
 import * as T from 'three/webgpu';
@@ -20,16 +21,17 @@ import {
 import { attributeBytes, eachUnread, gpuObjects, threeTextureBytes } from '../src/render/webgpu/gpu-objects';
 import { tapDevice } from '../src/render/webgpu/gpu-tap';
 import {
-  FRAME_TIMER_BYTES, FRAME_TIMER_MARKS, FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, TIMER_START, createFrameTimer, createTimerFrames, percentile,
-  type FrameTimer, type TimerScope,
+  FRAME_TIMER_BYTES, FRAME_TIMER_MARKS, FRAME_TIMER_RING, GPU_LOG_WAITS, POST_SCOPES, TIMER_SCOPES, TIMER_START, createFrameTimer, createGpuLog,
+  createTimerFrames, percentile, type FrameTimer, type GpuLog, type TimerScope,
 } from '../src/render/webgpu/frame-timer';
-import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from '../src/render/webgpu/webgpu-field';
+import { nextWindowOrigin } from '../src/render/webgpu/scene-state';
+import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, warmRoots, type NextOrigin } from '../src/render/webgpu/webgpu-field';
 import {
-  HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyStride, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
+  HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
 } from '../src/render/webgpu/traa';
 import {
   BLOOM_LEVELS, EXCESS_BINS, EXPOSURE_BAND, EXPOSURE_RANGE, HISTORY_FIXTURE, METER, METER_BYTES, POST_FIXED_ROWS, SHARPEN_FLOOR, bandGain, bloomSizes,
-  compareDisplayCodes, developedExposure, histogramPercentile, postRows,
+  compareDisplayCodes, createPost, developedExposure, histogramPercentile, postRows,
 } from '../src/render/webgpu/webgpu-post';
 
 const MiB = 1024 * 1024;
@@ -851,6 +853,222 @@ test('the timer keeps the last 240 frames and counts the ones it cannot measure'
   assert.equal(rewound.dropped, 2);
 });
 
+// --- A frame's busy time is the union of its passes' stretches (the reviewed table: span / busy / gap).
+
+/** One frame of passes [start, end] in ms from now, each stamped at both ends. Reads it back. */
+async function stretches(d: ReturnType<typeof timerDevice>, timer: FrameTimer, serial: number, passes: [TimerScope, number, number][]) {
+  const out = createTimerFrames(1);
+  timer.begin(serial);
+  const encoder = d.device.createCommandEncoder();
+  for (const [name, start, end] of passes) { d.plan(start, end); d.pass(encoder, timer.stamp(name, serial, true), name === 'env'); }
+  d.device.queue.submit([encoder.finish()]);
+  d.ms(10);
+  timer.end(serial);
+  await tick();
+  assert.equal(timer.drain(out), 1, `frame ${serial} resolved`);
+  let sum = 0;
+  for (let j = 0; j < TIMER_SCOPES.length; j++) if (!Number.isNaN(out.scopes[j])) sum += out.scopes[j];
+  near(sum, out.busy[0], `frame ${serial}: the scopes add up to the busy time`);
+  return { span: out.ms[0], busy: out.busy[0], gap: out.ms[0] - out.busy[0], scope: (name: TimerScope) => out.scopes[scopeAt(name)] };
+}
+
+test('a pass that runs across two others fills the time between them: [0,1] [4,5] [0,6] is 6 ms busy with no gap', async () => {
+  const d = timerDevice(), timer = createFrameTimer(d.device);
+  const f = await stretches(d, timer, 1, [['shadow', 0, 1], ['skin', 4, 5], ['scene', 0, 6]]);
+  near(f.span, 6, 'span'); near(f.busy, 6, 'busy'); near(f.gap, 0, 'gap');
+  // Each stretch is charged once, to the pass that ends first on it: the long pass gets what the others leave.
+  near(f.scope('shadow'), 1, 'shadow'); near(f.scope('skin'), 1, 'skin'); near(f.scope('scene'), 4, 'scene');
+  // The same when the long pass is encoded first, when two passes overlap in part, and when one lies inside another.
+  const first = await stretches(d, timer, 2, [['scene', 0, 6], ['shadow', 0, 1], ['skin', 4, 5]]);
+  near(first.busy, 6, 'busy, long pass first'); near(first.gap, 0, 'gap, long pass first');
+  const partly = await stretches(d, timer, 3, [['shadow', 0, 3], ['scene', 2, 5]]);
+  near(partly.busy, 5, 'two passes that overlap by 1 ms'); near(partly.scope('shadow'), 3, 'shadow'); near(partly.scope('scene'), 2, 'scene');
+  const inside = await stretches(d, timer, 4, [['scene', 0, 6], ['skin', 1, 2]]);
+  near(inside.busy, 6, 'a pass inside another'); near(inside.scope('skin'), 1, 'skin'); near(inside.scope('scene'), 5, 'scene');
+  timer.dispose();
+});
+
+test('passes that only touch leave the time between the others idle: [0,1] [4,5] [5,6] is 3 ms busy and 3 ms gap', async () => {
+  const d = timerDevice(), timer = createFrameTimer(d.device);
+  const f = await stretches(d, timer, 1, [['shadow', 0, 1], ['skin', 4, 5], ['scene', 5, 6]]);
+  near(f.span, 6, 'span'); near(f.busy, 3, 'busy'); near(f.gap, 3, 'gap');
+  for (const name of ['shadow', 'skin', 'scene'] as const) near(f.scope(name), 1, name);
+  timer.dispose();
+});
+
+test('a pass of no length at a positive clock is a frame of 0 ms, 0 ms busy', async () => {
+  const d = timerDevice(), timer = createFrameTimer(d.device);
+  d.ms(250);
+  const f = await stretches(d, timer, 1, [['scene', 0, 0]]);
+  assert.deepEqual([f.span, f.busy, f.gap, f.scope('scene')], [0, 0, 0, 0]);
+  assert.equal(timer.dropped, 0, 'measured, not dropped');
+  timer.dispose();
+});
+
+// --- The probe's record of GPU frames (createGpuLog), on the real timer with readbacks the test lets land.
+
+function logRig() {
+  const d = timerDevice(['timestamp-query'], false), timer = createFrameTimer(d.device);
+  const out = createTimerFrames(FRAME_TIMER_RING), lost = new Uint32Array(64), S = TIMER_SCOPES.length;
+  // What stop() does while it waits: `onWait` runs once, at the first wait; readbacks land unless `land` is false.
+  const hooks = { onWait: null as (() => void) | null, land: true, waits: 0 };
+  /** The readbacks that are on their way land. */
+  const land = async () => { for (const done of d.maps.splice(0)) done(); await tick(); };
+  // The scene's collector: what came back goes to the record by serial, and so does what the timer dropped.
+  const log: GpuLog = createGpuLog({
+    status: timer.status,
+    collect() {
+      const n = timer.drain(out);
+      for (let i = 0; i < n; i++) log.frame(out.serial[i], out.ms[i], out.busy[i], NaN, out.scopes, i * S);
+      for (let n = timer.drainDropped(lost), i = 0; i < n; i++) log.lost(lost[i]);
+    },
+    fence: () => Promise.resolve(),
+    async wait() {
+      hooks.waits++;
+      const hook = hooks.onWait;
+      hooks.onWait = null;
+      hook?.();
+      if (hooks.land) await land(); else await tick();
+    },
+  });
+  let serial = 0;
+  /** A timed frame of `length` ms handed over as the scene does it: counted in the record, then drawn. */
+  const submit = (length = 2, kind = 'paced') => { log.opened(++serial, kind, 'high'); d.frame(timer, serial, length); return serial; };
+  /** A frame the timer cannot measure: its only mark is the end of a pass. */
+  const blind = (kind = 'paced') => {
+    log.opened(++serial, kind, 'high');
+    timer.begin(serial);
+    const encoder = d.device.createCommandEncoder();
+    d.plan(0, 2); d.pass(encoder, timer.stamp('present', serial), false);
+    d.device.queue.submit([encoder.finish()]);
+    d.ms(3);
+    timer.end(serial);
+    return serial;
+  };
+  return { d, timer, log, hooks, land, submit, blind, serial: () => serial };
+}
+const counts = (r: { opened: number; timed: number; dropped: number }) => [r.opened, r.timed, r.dropped];
+const upTo = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+
+test('GPU record row 1: an interval with no frame reads 0 / 0 / 0', async () => {
+  const r = logRig();
+  assert.equal(await r.log.stop(0), null, 'nothing was started');
+  r.log.start(1);
+  const got = (await r.log.stop(r.serial()))!;
+  assert.deepEqual(counts(got), [0, 0, 0]);
+  assert.deepEqual([got.serial, got.unresolved, got.by, got.status], [[], [], {}, 'timestamp-query']);
+  assert.equal(r.hooks.waits, 0, 'and there is nothing to wait for');
+});
+
+for (const [row, hz] of [[2, 60], [3, 120]] as const) {
+  test(`GPU record row ${row}: ${hz} frames at 1000/${hz} ms and one more during the drain read ${hz} / ${hz} / 0`, async () => {
+    const r = logRig(), length = 1000 / hz;
+    r.log.start(1);
+    for (let i = 1; i < hz; i++) { r.submit(length); await r.land(); }
+    // The last frame of the record is still on the GPU when it closes, and the app hands over another while stop() waits.
+    r.submit(length);
+    r.hooks.onWait = () => { r.submit(length); };
+    const got = (await r.log.stop(r.serial()))!;
+    assert.equal(r.serial(), hz + 1, 'the later frame was handed over');
+    assert.deepEqual(counts(got), [hz, hz, 0]);
+    assert.deepEqual([got.from, got.to], [1, hz]);
+    assert.deepEqual(got.serial, upTo(hz), `serials 1 to ${hz}, and not the later one`);
+    assert.equal(got.opened - got.timed - got.dropped, 0, 'missing');
+    assert.deepEqual(got.unresolved, []);
+    assert.deepEqual(got.by, { paced: { opened: hz, timed: hz, dropped: 0 } });
+    assert.equal(got.ms.every(ms => Math.abs(ms - length) < 1e-5), true, `every frame is ${length} ms`);
+    assert.deepEqual([got.tier.length, got.kind.length, got.busy.length, got.cpu.length, got.scopes.scene.length], [hz, hz, hz, hz, hz]);
+  });
+}
+
+test('GPU record rows 4 and 5: the first stop() fixes the record, and every later one returns the same result', async () => {
+  const r = logRig();
+  r.log.start(1);
+  r.submit();
+  const first = r.log.stop(r.serial());
+  // Row 5: a frame handed over after stop(), and stop() again before anything has come back.
+  r.submit();
+  const again = r.log.stop(r.serial());
+  assert.equal(again, first, 'the record that is closing, not a second one');
+  const got = (await first)!;
+  assert.deepEqual([got.from, got.to], [1, 1], 'the upper bound is the serial of the first stop()');
+  assert.deepEqual(counts(got), [1, 1, 0]);
+  assert.deepEqual(got.serial, [1], 'serial 2 is no part of it');
+  // Row 4: after it has completed, and whatever is handed over since.
+  r.submit(); await r.land();
+  assert.equal(await r.log.stop(r.serial()), got, 'the same result, not null');
+  assert.deepEqual(counts(got), [1, 1, 0]);
+  // A new start() opens a new record.
+  r.log.start(r.serial() + 1);
+  r.submit();
+  const next = (await r.log.stop(r.serial()))!;
+  assert.notEqual(next, got);
+  assert.deepEqual([counts(next), next.serial], [[1, 1, 0], [4]]);
+});
+
+test('GPU record row 6: a record that is still closing keeps its frame when the next record starts', async () => {
+  const r = logRig();
+  r.log.start(1);
+  r.submit();
+  const first = r.log.stop(r.serial());
+  r.log.start(r.serial() + 1);
+  r.submit();
+  const second = r.log.stop(r.serial());
+  assert.notEqual(second, first);
+  const [a, b] = [(await first)!, (await second)!];
+  assert.deepEqual([counts(a), a.serial, a.unresolved], [[1, 1, 0], [1], []]);
+  assert.deepEqual([counts(b), b.serial, b.unresolved], [[1, 1, 0], [2], []]);
+});
+
+test('GPU record row 7: frames dropped after an empty record closed leave it at 0 / 0 / 0', async () => {
+  const r = logRig();
+  r.log.start(1);
+  const closing = r.log.stop(r.serial());
+  // Five frames before any readback has landed: the timer reads four back at once and drops the fifth.
+  for (let i = 0; i < 5; i++) r.submit();
+  assert.equal(r.timer.dropped, 1);
+  const got = (await closing)!;
+  assert.deepEqual(counts(got), [0, 0, 0]);
+  assert.deepEqual([got.serial, got.unresolved], [[], []]);
+  await r.land();
+  // Nor does that drop reach the record that is opened next.
+  r.log.start(r.serial() + 1);
+  r.submit();
+  const next = (await r.log.stop(r.serial()))!;
+  assert.deepEqual(counts(next), [1, 1, 0]);
+});
+
+test('GPU record row 8: a frame dropped after stop() is not charged to the four the record is waiting for', async () => {
+  const r = logRig();
+  r.log.start(1);
+  for (let i = 0; i < 4; i++) r.submit();
+  const closing = r.log.stop(r.serial());
+  r.submit();
+  assert.equal(r.timer.dropped, 1, 'the fifth had no readback left');
+  const got = (await closing)!;
+  assert.deepEqual(counts(got), [4, 4, 0]);
+  assert.deepEqual([got.serial, got.unresolved], [[1, 2, 3, 4], []]);
+});
+
+test('a GPU record counts its own losses by kind and names what never came back', async () => {
+  const r = logRig();
+  r.log.start(1);
+  r.submit(2, 'burst'); await r.land();
+  r.blind(); await r.land();
+  assert.equal(r.timer.dropped, 1, 'a frame without a start cannot be measured');
+  // The third frame's readback never lands: stop() looks GPU_LOG_WAITS times and then says so.
+  r.submit();
+  r.hooks.land = false;
+  const got = (await r.log.stop(r.serial()))!;
+  assert.equal(r.hooks.waits, GPU_LOG_WAITS);
+  assert.deepEqual(counts(got), [3, 1, 1]);
+  assert.deepEqual(got.by, { burst: { opened: 1, timed: 1, dropped: 0 }, paced: { opened: 2, timed: 0, dropped: 1 } });
+  assert.deepEqual([got.serial, got.kind, got.unresolved], [[1], ['burst'], [3]]);
+  // Its late arrival changes nothing in a result that was already given.
+  await r.land();
+  assert.deepEqual(counts((await r.log.stop(r.serial()))!), [3, 1, 1]);
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // webgpu-field.ts
 
@@ -944,11 +1162,15 @@ test('a newer request cancels the swap in flight; the same request does not rest
   r.swap.request(200, 0);
   assert.deepEqual([...r.log], ['build 100,0 closed'], 'the half-built window is abandoned');
   while (!r.warms.length) r.swap.step(2);
-  // Cancelled while compiling: the built window is disposed, and its late compile is ignored.
+  // Cancelled while compiling: the compile goes on, so the window lives until it has settled. Then it is disposed,
+  // and it is never handed over.
   r.swap.request(300, 0);
-  assert.ok(r.log.includes('discard 200,0'));
+  assert.equal(r.log.includes('discard 200,0'), false, 'not while its compile is running');
+  assert.equal(r.swap.draining, true);
   r.warms[0].resolve();
   await tick();
+  assert.equal(r.log.includes('discard 200,0'), true, 'disposed once the compile has settled');
+  assert.equal(r.swap.draining, false);
   while (r.warms.length < 2) assert.equal(r.swap.step(2), null);
   r.warms[1].resolve();
   await tick();
@@ -984,11 +1206,14 @@ test('the new window is reserved before it is bound, and a swap that does not fi
   assert.equal(r.ledger!.used(), 1200, 'and still counted until the frames that drew it are done');
   r.ledger!.retire(1);
   assert.equal(r.ledger!.used(), 600);
-  // A cancelled swap gives its reservation back.
+  // A cancelled swap gives its reservation back: one that was compiling, when the compile has settled.
   r.swap.request(200, 0);
   while (!r.warms[1]) r.swap.step(2);
   assert.equal(r.ledger!.rows().get('field-window#3'), 600);
   r.swap.cancel();
+  assert.equal(r.ledger!.rows().has('field-window#3'), true, 'kept while the compile runs');
+  r.warms[1].resolve();
+  await tick();
   assert.equal(r.ledger!.rows().has('field-window#3'), false);
 });
 
@@ -1098,6 +1323,334 @@ test('a swap that is redirected after the window left starts over with nothing o
   assert.deepEqual([...ledger.rows()], [['field-window#3', 600]]);
 });
 
+// --- A cancelled warm-up. The compile is three roots, each waiting on the test as three's compileAsync waits on the
+// GPU process; what it touches of a window is written down with the state the window is in at that moment.
+
+interface Kit { id: string; disposed: boolean; row: string }
+function warmRig(cap = 1000) {
+  const base = createGpuLedger(cap), released: string[] = [], touched: string[] = [], discarded: string[] = [];
+  const ledger: typeof base = Object.assign(Object.create(base), { release(name: string) { released.push(name); base.release(name); } });
+  const gates: { win: Kit; root: string; resolve(): void; reject(e: Error): void }[] = [];
+  const touch = (win: Kit, what: string) => { touched.push(`${win.id} ${what} disposed=${win.disposed} row=${base.rows().has(win.row)}`); };
+  async function compile(win: Kit, root: string) {
+    touch(win, root);
+    await new Promise<void>((resolve, reject) => { gates.push({ win, root, resolve, reject }); });
+    // What three does after its wait: bindings and pipelines against the window's own resources.
+    touch(win, `${root} done`);
+  }
+  function* build(x: number, z: number): Generator<void, Kit, void> { yield; return { id: `${x},${z}`, disposed: false, row: '' }; }
+  function* mount(): Generator<void, void, void> { yield; }
+  const swap = createFieldSwap<Kit>(build, mount, (win, cancelled) => warmRoots(['terrain', 'vegetation', 'water'], root => compile(win, root), cancelled), ledger, {
+    bytes: () => 100, claimed: (win, row) => { win.row = row; },
+    discard: win => { assert.equal(win.disposed, false, `${win.id} is disposed once`); win.disposed = true; discarded.push(win.id); },
+  });
+  swap.adopt({ id: 'A', disposed: false, row: '' });
+  base.submit(1);
+  /** Steps the swap until `n` compiles are waiting. */
+  const until = (n: number) => { for (let i = 0; gates.length < n; i++) { assert.equal(i < 50, true, 'the swap reached its warm-up'); swap.step(2); } };
+  const of = (id: string) => touched.filter(t => t.startsWith(id));
+  return { swap, ledger: base, released, touched, discarded, gates, until, of };
+}
+const B_TERRAIN_ONLY = ['100,0 terrain disposed=false row=true', '100,0 terrain done disposed=false row=true'];
+
+test('redirected while its first root compiles, a window starts no other root and is disposed when that compile settles', async () => {
+  const r = warmRig();
+  r.swap.request(100, 0);
+  r.until(1);
+  // B to C.
+  r.swap.request(200, 0);
+  assert.equal(r.swap.draining, true, 'B is still compiling');
+  assert.deepEqual([r.discarded, r.released], [[], []], 'nothing of B is disposed or released meanwhile');
+  assert.equal(r.ledger.rows().get('field-window#2'), 100, 'B keeps its row');
+  // C is prepared beside it.
+  r.until(2);
+  assert.equal(r.gates[1].win.id, '200,0');
+  assert.equal(r.ledger.used(), 300, 'A, B and C');
+  r.gates[0].resolve();
+  await tick();
+  assert.deepEqual(r.of('100,0'), B_TERRAIN_ONLY, 'vegetation and water never start, and nothing is touched after disposal');
+  assert.deepEqual([r.discarded, r.released], [['100,0'], ['field-window#2']], 'disposed once, released once');
+  assert.equal(r.swap.draining, false);
+  assert.deepEqual([r.ledger.used(), r.ledger.pending()], [300, 100], 'released behind the fence of the frame in flight');
+  // Only C is handed over.
+  assert.equal(r.swap.step(2), null);
+  for (const at of [1, 2, 3]) { r.gates[at].resolve(); await tick(); }
+  assert.equal(r.swap.step(2)?.id, '200,0');
+  assert.deepEqual(r.of('200,0').length, 6, 'C compiled its three roots');
+  assert.deepEqual([r.discarded, r.released], [['100,0'], ['field-window#2', 'field-window#1']], 'and A was released at the handover');
+  r.ledger.retire(1);
+  assert.equal(r.ledger.used(), 100);
+});
+
+test('cancelled for a tier downgrade, a compiling window holds the cap and the targets until its compile settles', async () => {
+  const r = warmRig();
+  r.swap.request(100, 0);
+  r.until(1);
+  // What the scene does on the way down, every frame until it may go on.
+  r.swap.cancel();
+  assert.deepEqual([r.swap.pending, r.swap.draining], [false, true], 'nothing is being prepared, and the scene may not go on yet');
+  r.swap.cancel();
+  assert.equal(r.swap.step(2), null);
+  assert.deepEqual([r.discarded, r.released], [[], []]);
+  assert.equal(r.ledger.rows().get('field-window#2'), 100);
+  r.gates[0].resolve();
+  await tick();
+  assert.equal(r.swap.draining, false);
+  assert.deepEqual(r.of('100,0'), B_TERRAIN_ONLY);
+  assert.equal(r.gates.length, 1, 'vegetation and water never start');
+  assert.deepEqual([r.discarded, r.released], [['100,0'], ['field-window#2']]);
+  // The cap comes down only when the frames that could still read B are done.
+  assert.deepEqual([r.ledger.used(), r.ledger.pending()], [200, 100]);
+  r.ledger.retire(1);
+  assert.deepEqual([r.ledger.used(), r.ledger.pending()], [100, 0]);
+});
+
+test('a scene that ends while a window compiles is torn down after the compile has settled and the window is disposed', async () => {
+  const r = warmRig(), order: string[] = [];
+  await r.swap.drained();
+  r.swap.request(100, 0);
+  r.until(1);
+  r.swap.cancel();
+  void r.swap.drained().then(() => { order.push(`torn down, B disposed=${r.gates[0].win.disposed}`); });
+  void r.swap.drained().then(() => { order.push('second waiter'); });
+  await tick();
+  assert.deepEqual(order, [], 'the renderer and the device outlive the compile');
+  r.gates[0].resolve();
+  await tick();
+  assert.deepEqual(order, ['torn down, B disposed=true', 'second waiter']);
+  assert.deepEqual(r.of('100,0'), B_TERRAIN_ONLY);
+  assert.deepEqual([r.discarded, r.released], [['100,0'], ['field-window#2']]);
+  await r.swap.drained();
+});
+
+test('a cancelled compile that rejects is settled all the same: no other root, one disposal, one release', async () => {
+  const r = warmRig();
+  r.swap.request(100, 0);
+  r.until(1);
+  r.swap.request(200, 0);
+  r.gates[0].reject(new Error('device lost'));
+  await tick();
+  assert.deepEqual(r.of('100,0'), ['100,0 terrain disposed=false row=true'], 'nothing after the failure');
+  assert.deepEqual([r.discarded, r.released], [['100,0'], ['field-window#2']]);
+  assert.equal(r.swap.draining, false);
+  // Cancelled between two roots: the one under way finishes, the last never starts.
+  r.until(2);
+  r.gates[1].resolve();
+  await tick();
+  assert.equal(r.gates[2].root, 'vegetation');
+  r.swap.cancel();
+  r.gates[2].resolve();
+  await tick();
+  assert.deepEqual(r.of('200,0').map(t => t.split(' ')[1]), ['terrain', 'terrain', 'vegetation', 'vegetation'], 'no water');
+  assert.equal(r.of('200,0').every(t => t.includes('disposed=false row=true')), true, 'never touched after disposal');
+  assert.deepEqual([r.discarded, r.released], [['100,0', '200,0'], ['field-window#2', 'field-window#3']]);
+  // A warm-up that throws before it waits is a failed compile like any other: the window is still shown.
+  const thrown = createFieldSwap<Win>(function* () { return { id: 'w' }; }, function* () {}, () => { throw new Error('no renderer'); }, null);
+  thrown.request(0, 0);
+  let got: Win | null = null;
+  for (let i = 0; i < 10 && !got; i++) { got = thrown.step(2); await tick(); }
+  assert.deepEqual(got, { id: 'w' });
+});
+
+// --- The camera's intent, as the scene runs it each frame (scene-webgpu.ts, update): steerSwap with the scene's own
+// rule for where a window belongs (scene-state.ts), one slice of the swap, and the commit.
+
+function cameraRig(opts: { bytes?: number; cap?: number } = {}) {
+  const log: string[] = [], warms: { win: Win; resolve(): void }[] = [], committed: string[] = [];
+  const ledger = opts.cap ? createGpuLedger(opts.cap) : null;
+  const state = { shown: [0, 0] as [number, number], vacant: false, tier: 'high' };
+  function* build(x: number, z: number): Generator<void, Win, void> { log.push(`build ${x},${z} ${state.tier}`); yield; return { id: `${x},${z}` }; }
+  function* mount(): Generator<void, void, void> { yield; }
+  const swap = createFieldSwap<Win>(build, mount, win => new Promise<void>(resolve => { warms.push({ win, resolve }); }), ledger, {
+    bytes: () => opts.bytes ?? 0, discard: win => { log.push(`discard ${win.id}`); }, vacate: () => { log.push('vacate'); state.vacant = true; } });
+  swap.adopt({ id: '0,0' });
+  const wants: NextOrigin = (origin, x, z, out) => nextWindowOrigin(origin, x, z, 4000, out);
+  /** One frame with the focus at (x, z). */
+  function frame(x: number, z: number) {
+    steerSwap(swap, state.shown, state.vacant, x, z, wants, state.tier);
+    if (state.vacant) assert.equal(swap.pending, true, 'with nothing on screen a window is always on its way');
+    const win = swap.step(2);
+    if (!win) return;
+    committed.push(win.id);
+    state.shown = win.id.split(',').map(Number) as [number, number];
+    state.vacant = false;
+  }
+  /** Frames at (x, z) until `n` warm-ups have started. */
+  const until = (n: number, x: number, z: number) => { for (let i = 0; warms.length < n; i++) { assert.equal(i < 50, true, 'the swap reached its warm-up'); frame(x, z); } };
+  const builds = () => log.filter(l => l.startsWith('build'));
+  return { swap, log, warms, committed, ledger, state, frame, until, builds };
+}
+
+test('a focus that returns to the window on screen cancels the window it had left for: A, B, back to A', async () => {
+  const r = cameraRig();
+  r.frame(10, 0);
+  assert.equal(r.swap.pending, false, 'at home in A: nothing is prepared');
+  r.until(1, 100, 0);
+  assert.deepEqual(r.swap.target, [96, 0], 'B, where the focus went');
+  // Back in A while B compiles.
+  r.frame(0, 0);
+  assert.deepEqual([r.swap.pending, r.swap.target], [false, null], 'B is cancelled');
+  r.warms[0].resolve();
+  await tick();
+  for (let i = 0; i < 5; i++) r.frame(0, 0);
+  assert.deepEqual(r.committed, [], 'B is never handed over');
+  assert.deepEqual(r.log, ['build 96,0 high', 'discard 96,0'], 'and A is not asked for again: it never left');
+  // Even a window that is ready is not handed over once the focus is back.
+  r.until(2, 100, 0);
+  r.warms[1].resolve();
+  await tick();
+  r.frame(0, 0);
+  assert.deepEqual(r.committed, []);
+  assert.deepEqual(r.log.slice(2), ['build 96,0 high', 'discard 96,0']);
+  // A focus that stays away gets its window, and is then at home in it.
+  r.until(3, 100, 0);
+  r.warms[2].resolve();
+  await tick();
+  r.frame(100, 0);
+  assert.deepEqual([r.committed, r.state.shown], [['96,0'], [96, 0]]);
+  r.frame(100, 0);
+  assert.equal(r.swap.pending, false);
+});
+
+test('with the window gone to make room, the swap still follows the camera: vacated A, B, then C', async () => {
+  const r = cameraRig({ bytes: 600, cap: 1000 }), ledger = r.ledger!;
+  ledger.submit(1);
+  for (let i = 0; !r.state.vacant; i++) { assert.equal(i < 20, true, 'A leaves: the two do not fit'); r.frame(100, 0); }
+  assert.deepEqual(r.swap.target, [96, 0]);
+  // The focus wanders but is at home in B: B stays the one on its way.
+  r.frame(110, 0); r.frame(90, 0);
+  assert.deepEqual(r.builds(), ['build 96,0 high']);
+  // It goes on to C. Nothing is on screen, and nothing is drawn: the swap is redirected all the same.
+  r.frame(300, 0);
+  assert.deepEqual(r.swap.target, [304, 0]);
+  assert.equal(r.log.includes('discard 96,0'), true, 'B goes');
+  ledger.retire(1);
+  r.until(1, 300, 0);
+  assert.equal(r.warms[0].win.id, '304,0');
+  r.warms[0].resolve();
+  await tick();
+  r.frame(300, 0);
+  assert.deepEqual([r.committed, r.state.vacant, r.swap.vacates], [['304,0'], false, 1]);
+  assert.equal(ledger.used(), 600);
+
+  // Again, redirected while the window on its way compiles: D keeps its row until its compile settles, E waits for
+  // the room, and the scene is never without a window coming.
+  ledger.submit(2);
+  for (let i = 0; !r.state.vacant; i++) { assert.equal(i < 20, true, 'C leaves'); r.frame(600, 0); }
+  ledger.retire(2);
+  r.until(2, 600, 0);
+  assert.equal(r.warms[1].win.id, '608,0');
+  r.frame(900, 0);
+  assert.deepEqual([r.swap.target, r.swap.draining], [[896, 0], true]);
+  for (let i = 0; i < 5; i++) r.frame(900, 0);
+  assert.deepEqual([r.swap.held, ledger.used()], [true, 600], 'E waits: D is still counted');
+  r.warms[1].resolve();
+  await tick();
+  r.until(3, 900, 0);
+  r.warms[2].resolve();
+  await tick();
+  r.frame(900, 0);
+  assert.deepEqual(r.committed, ['304,0', '896,0']);
+  assert.equal(r.log.filter(l => l === 'discard 608,0').length, 1);
+  assert.equal(ledger.used() <= 1000, true, 'the cap is never passed');
+});
+
+test('with the window gone, a focus that comes home has its window built again, and a tier change starts the swap over', async () => {
+  const r = cameraRig({ bytes: 600, cap: 1000 }), ledger = r.ledger!;
+  ledger.submit(1);
+  for (let i = 0; !r.state.vacant; i++) { assert.equal(i < 20, true, 'A leaves'); r.frame(100, 0); }
+  ledger.retire(1);
+  // Back where A was: A is no longer on the GPU, so it is the window to build.
+  r.frame(0, 0);
+  assert.deepEqual(r.swap.target, [0, 0]);
+  // The tier changes while it is prepared: a window bound for the old tier is not handed over.
+  r.until(1, 0, 0);
+  r.state.tier = 'smooth';
+  r.frame(0, 0);
+  assert.deepEqual(r.builds(), ['build 96,0 high', 'build 0,0 high', 'build 0,0 smooth']);
+  r.warms[0].resolve();
+  await tick();
+  r.frame(0, 0);
+  assert.deepEqual(r.committed, [], 'the one bound for High is disposed, not shown');
+  r.until(2, 0, 0);
+  r.warms[1].resolve();
+  await tick();
+  r.frame(0, 0);
+  assert.deepEqual([r.committed, r.state.vacant], [['0,0'], false]);
+  assert.equal(r.log.filter(l => l === 'discard 0,0').length, 1);
+});
+
+// --- A committed window's hidden frames and the cut they owe (createArrival).
+
+test('from the last hidden fence until a shown frame has gone out, the cut stays owed and no batch or burst may replay', async () => {
+  type Thing = { layers: { mask: number } };
+  const things: Thing[] = Array.from({ length: 31 }, (_, i) => ({ layers: { mask: i === 30 ? 2 : 1 } }));
+  const arrival = createArrival<Thing>(5), drawn = () => things.filter(o => o.layers.mask !== 0).length;
+  // An ordinary frame owes its own cut only until it is out.
+  arrival.frame(true, false);
+  assert.deepEqual([arrival.cut, arrival.reset, arrival.settled], [true, true, false]);
+  arrival.shown();
+  arrival.frame(false, false);
+  assert.deepEqual([arrival.cut, arrival.reset], [false, false]);
+  arrival.shown();
+  assert.equal(arrival.settled, true);
+
+  // A window is committed: five frames that are not shown, each waiting for the GPU to finish the one before.
+  arrival.start(things, () => 1);
+  assert.equal(drawn(), 0);
+  const shares: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    assert.equal(arrival.hidden, true, `frame ${i + 1} is not shown`);
+    // The commit cuts, and the history's key changes with the window, on the first of them.
+    arrival.frame(i === 0, i === 0);
+    assert.deepEqual([arrival.cut, arrival.reset], [false, i === 0], 'a frame that is not shown cuts nothing');
+    arrival.reveal();
+    shares.push(drawn());
+    let finish!: () => void;
+    arrival.revealed(3 + i, new Promise<void>(resolve => { finish = resolve; }));
+    assert.deepEqual([arrival.busy, arrival.settled], [true, false]);
+    finish();
+    await tick();
+    assert.equal(arrival.busy, false);
+  }
+  assert.deepEqual(shares, [0, 8, 16, 24, 31], 'none of the window, then a quarter more each frame');
+  assert.equal(things[30].layers.mask, 2, 'every object is back on its own layers');
+  assert.deepEqual(arrival.stats, { frames: 5, longestMs: 7 });
+
+  // Right after the last hidden fence: nothing is arriving, the cut is owed. The scene's batchMean and burst both
+  // return at `!arrival.settled`, so neither may run, and asking changes nothing.
+  assert.deepEqual([arrival.hidden, arrival.owed, arrival.settled], [false, true, false]);
+  assert.deepEqual([arrival.hidden, arrival.owed, arrival.settled], [false, true, false], 'still owed');
+  // A shown frame whose post chain did not go out leaves it owed, and the next one cuts again.
+  arrival.frame(false, false);
+  assert.deepEqual([arrival.cut, arrival.reset, arrival.settled], [true, true, false]);
+  arrival.frame(false, false);
+  assert.deepEqual([arrival.cut, arrival.reset, arrival.settled], [true, true, false]);
+  // One shown frame through the post chain: replay may go on, and the frame after does not cut.
+  arrival.shown();
+  assert.deepEqual([arrival.owed, arrival.settled], [false, true]);
+  arrival.frame(false, false);
+  assert.deepEqual([arrival.cut, arrival.reset], [false, false]);
+
+  // A window that leaves while it arrives gets its objects back at once; what was owed stays owed.
+  arrival.shown();
+  arrival.start(things, () => 1);
+  arrival.frame(true, true);
+  arrival.reveal();
+  arrival.cancel();
+  assert.deepEqual([drawn(), arrival.hidden, arrival.settled], [31, false, false]);
+});
+
+test('the scene replays only a settled arrival, and marks it shown only when the post chain went out', () => {
+  // The scene itself needs a GPU. This holds its wiring to the unit above: both replay entries refuse on the same
+  // state, and nothing but a presented frame clears it.
+  const source = readFileSync(new URL('../src/render/webgpu/scene-webgpu.ts', import.meta.url), 'utf8');
+  const guard = (name: string) => source.slice(source.indexOf(`async function ${name}(`)).split('\n')[1];
+  for (const name of ['batchMean', 'burst']) assert.match(guard(name), /^\s*if \(.*\|\| !arrival\.settled \|\|.*\) return (null|false);$/, name);
+  assert.deepEqual(source.match(/arrival\.shown\(\)/g), ['arrival.shown()'], 'one place clears what is owed');
+  assert.match(source, /if \(present\(reset, PACED, !hidden, !hidden\)\) arrival\.shown\(\);/);
+});
+
 // --- Temporal resolve and post chain: the parts that need no device.
 
 test('RGB9E5 words keep nine bits of the largest channel, clamp at the top and never go negative', () => {
@@ -1116,12 +1669,11 @@ test('RGB9E5 words keep nine bits of the largest channel, clamp at the top and n
   assert.equal(packRGB9E5(0, 0, 0) & 0x7ffffff, 0);
 });
 
-test('history and previous-depth bytes: the contract totals at 2880 wide, padded rows elsewhere', () => {
-  assert.equal(historyStride(2880), 2880);
-  assert.equal(historyStride(2881), 2944);
-  assert.equal(historyStride(1), 64);
+test('history and previous-depth bytes: the contract totals at 2880 wide, and no padded rows at any width', () => {
   assert.equal(historyBytes(2880, 1800), 41_472_000);
-  assert.equal(historyBytes(2874, 1800), (2874 + 2880) * 1800 * 4);
+  // Two tight buffers of one word per pixel: an uneven width is not rounded up to 64 pixels.
+  assert.equal(historyBytes(2874, 1799), 41_362_608);
+  assert.equal(historyBytes(1, 1), 8);
   assert.equal(previousZBytes(1920, 1200), 4_608_000);
   assert.equal(previousZBytes(1440, 900), 2_592_000);
   assert.equal(previousZBytes(1921, 3), 961 * 3 * 4);
@@ -1138,11 +1690,58 @@ test('the post chain reserves the rows the memory table lists', () => {
   // The measured variant costs the same bytes; the reference costs twice the history and is never shipped.
   assert.equal(postRows('rg11b10', 1920, 1200, 2880, 1800, true).history, high.history);
   assert.equal(postRows('fp16', 1920, 1200, 2880, 1800, true).history, high.history * 2);
+  // At an uneven size too, the reference and the ledger's table are the bytes the chain reserves and creates.
+  const uneven = postRows('rgb9e5', 1917, 1199, 2874, 1799, true), unevenCore = coreRows(1917, 1199, 2874, 1799, false);
+  assert.deepEqual(uneven, { history: unevenCore.history, 'previous-z': unevenCore.previousZ, bloom: unevenCore.bloom });
+  assert.deepEqual([uneven.history, uneven['previous-z'], uneven.bloom], [41_362_608, 4_599_364, 1_528_568]);
+  assert.equal(targetBytes(1917, 1199, 2874, 1799).history, uneven.history);
   assert.equal(POST_FIXED_ROWS.metering, core.metering);
   assert.equal(METER_BYTES, 272);
   assert.deepEqual(bloomSizes(1920, 1200), [[480, 300], [240, 150], [120, 75], [60, 38], [30, 19]]);
   assert.equal(bloomSizes(1920, 1200).length, BLOOM_LEVELS);
   assert.equal(bloomSizes(1920, 1200).reduce((sum, [w, h]) => sum + w * h * 8, 0), high.bloom);
+});
+
+test('a post chain that cannot be set up gives back every row and destroys what it made', async () => {
+  // A device as far as the chain's setup goes. Its creators live on the prototype, as GPUDevice's do, so the tap
+  // counts what is made.
+  function rig(cap: number, failPipelines = false) {
+    type Made = { destroyed: number; destroy(): void; createView(): object };
+    const made: Made[] = [];
+    const resource = () => { const r: Made = { destroyed: 0, destroy() { r.destroyed++; }, createView: () => ({}) }; made.push(r); return r; };
+    const pipeline = () => ({ getBindGroupLayout: () => ({}) });
+    class Device {
+      features = new Set<string>();
+      queue = { writeBuffer() {}, submit() {} };
+      createTexture(_: GPUTextureDescriptor) { return resource(); }
+      createBuffer(_: GPUBufferDescriptor) { return resource(); }
+      createSampler() { return {}; }
+      createShaderModule() { return {}; }
+      createBindGroup() { return {}; }
+      createComputePipelineAsync() { return failPipelines ? Promise.reject(new Error('pipeline refused')) : Promise.resolve(pipeline()); }
+      createRenderPipelineAsync() { return Promise.resolve(pipeline()); }
+    }
+    const device = new Device() as unknown as GPUDevice, ledger = createGpuLedger(cap);
+    tapDevice(device, ledger);
+    return { device, ledger, made, create: () => createPost(device, ledger, null, { format: 'bgra8unorm', kind: 'rgb9e5' }) };
+  }
+  assert.deepEqual(POST_FIXED_ROWS, { metering: 272, 'post-uniforms': 224, 'post-black': 8 });
+  // 300 B: the meter's 272 B are reserved, the uniforms' 224 B are refused.
+  const tight = rig(300);
+  await assert.rejects(tight.create(), /No GPU memory for post-uniforms/);
+  assert.deepEqual([tight.ledger.used(), tight.ledger.live(), tight.made.length], [0, 0, 0]);
+  assert.equal(tight.ledger.rows().size, 0);
+  // A pipeline that fails after the rows are reserved and the three resources exist.
+  const broken = rig(MiB, true);
+  await assert.rejects(broken.create(), /pipeline refused/);
+  assert.deepEqual([broken.ledger.used(), broken.ledger.live()], [0, 0]);
+  assert.deepEqual(broken.made.map(r => r.destroyed), [1, 1, 1], 'the uniforms, the meter and the black texture');
+  assert.equal(broken.ledger.rows().size, 0);
+  // And a setup that succeeds holds exactly those rows until it is disposed.
+  const whole = rig(MiB), post = await whole.create();
+  assert.deepEqual([whole.ledger.used(), whole.ledger.live(), whole.made.length], [504, 504, 3]);
+  post.dispose();
+  assert.deepEqual([whole.ledger.used(), whole.ledger.live()], [0, 0]);
 });
 
 test('the metered gain is 1 inside the comfort band and brings a frame back to its edge outside, within its limits', () => {

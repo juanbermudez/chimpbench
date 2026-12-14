@@ -155,8 +155,8 @@ export function chainPixels(w: number, h: number, levels: number): number {
  * size (history and the swapchain). These are the reservations scene-webgpu.ts makes, by name.
  *
  *  scene      two rgba16float attachments and depth32float: 20 B per internal pixel, one slot (no previous scene MRT)
- *  history    two images of 4 B per output pixel: the rgb9e5ufloat texture that is read and the buffer of words that
- *             is written, its rows padded to 64 pixels (or two rg11b10ufloat targets: the same bytes at 2880 wide)
+ *  history    two images of 4 B per output pixel: the buffer of RGB9E5 words that is read and the one that is
+ *             written, rows end to end (or two rg11b10ufloat targets: the same bytes)
  *  previousZ  last frame's positive view Z as fp16, two pixels of a row per u32, rows padded to an even width
  *  hiZ        r32float at half internal size, 5 levels, High only
  *  bloom      rgba16float, 5 levels from a quarter of the internal size, High only

@@ -13,6 +13,13 @@
 // caller keeps its last picture up meanwhile. In every other case the swap holds (the old window stays on screen)
 // until the ledger has room. The previous window's row is released when the next one is handed over, and the ledger
 // keeps counting it until the frames that drew it have finished.
+//
+// Cancelling: a swap is dropped when the camera wants another window, the tier changes or the scene ends. A window
+// that is being built or bound is discarded there and then. One whose warm-up is compiling cannot be: the compile
+// goes on after its next wait and would meet a disposed window. The warm-up is told it is cancelled, so it starts
+// no further root, and the window keeps its row and everything it owns until the compile that had started settles,
+// resolved or rejected. Then it is discarded, once, and its row released. `draining` is true meanwhile: the caller
+// must not lower the cap, replace the targets the compile draws into or destroy the device before it is false.
 import type { GpuLedger } from './ledger';
 
 /** Per-frame slice in milliseconds: High and Smooth. */
@@ -23,10 +30,19 @@ export interface FieldSwap<W> {
   readonly pending: boolean;
   /** True while the swap waits for GPU memory. */
   readonly held: boolean;
+  /** Origin of the window being prepared, or null when none is. The same array every time: read it, do not keep it. */
+  readonly target: readonly [number, number] | null;
   /** How many times the window on screen had to leave before the next one could be reserved. */
   readonly vacates: number;
-  /** Origin of the window to build. A request for a different origin cancels the one in flight. */
-  request(x: number, z: number): void;
+  /** A cancelled warm-up is still compiling: its window is disposed when it settles (see the file comment). */
+  readonly draining: boolean;
+  /** Resolves when no cancelled warm-up is compiling any more. */
+  drained(): Promise<void>;
+  /**
+   * Origin of the window to build, and the tier it is built for (any string: a window is bound to the tier's
+   * materials). A request for a different origin or tier cancels the one in flight and starts over.
+   */
+  request(x: number, z: number, tier?: string): void;
   /** Advances the swap for at most `budgetMs`. Returns the finished window exactly once, on the frame to commit it. */
   step(budgetMs: number): W | null;
   cancel(): void;
@@ -61,7 +77,8 @@ export interface FieldSwapOptions<W> {
 export function createFieldSwap<W>(
   build: (x: number, z: number) => Generator<void, W, void>,
   mount: (win: W) => Generator<void, void, void>,
-  warm: (win: W) => Promise<void>,
+  /** Compiles the window's programs. `cancelled` turns true when the window is no longer wanted: start nothing more. */
+  warm: (win: W, cancelled: () => boolean) => Promise<void>,
   ledger: GpuLedger | null,
   options: FieldSwapOptions<W> = {},
 ): FieldSwap<W> {
@@ -71,18 +88,27 @@ export function createFieldSwap<W>(
   let phase: Phase = 'idle', token = 0, rows = 0;
   let building: Generator<void, W, void> | null = null, mounting: Generator<void, void, void> | null = null;
   let win: W | null = null, row = '', shownRow = '';
-  let tx = NaN, tz = NaN, held = false, evicted = false, heldUsed = -1, heldCap = 0, maxSliceMs = 0, vacates = 0;
+  let tx = NaN, tz = NaN, tier = '', held = false, evicted = false, heldUsed = -1, heldCap = 0, maxSliceMs = 0, vacates = 0;
   const longestStepMs = { build: 0, reserve: 0, mount: 0, warm: 0 };
+  // The warm-up of the window being prepared, while its compile has not settled; cancelled ones that have not, and
+  // who waits for them.
+  let warming: { cancelled: boolean } | null = null, draining = 0;
+  const waiters: (() => void)[] = [], target: [number, number] = [NaN, NaN];
 
   function drop() {
     token++;
     building?.return(undefined as never);
     mounting?.return();
-    if (win !== null) {
+    if (warming) {
+      // Its compile is still running: the window is discarded when that settles (the 'bound' step below).
+      warming.cancelled = true;
+      warming = null;
+      draining++;
+    } else if (win !== null) {
       if (row) ledger?.release(row);
       options.discard?.(win);
     }
-    building = mounting = null; win = null; row = ''; phase = 'idle'; held = evicted = false; heldUsed = -1; tx = tz = NaN;
+    building = mounting = null; win = null; row = ''; phase = 'idle'; held = evicted = false; heldUsed = -1; tx = tz = NaN; tier = '';
   }
   /** Reserves the built window. False: it does not fit yet. */
   function reserve() {
@@ -115,13 +141,16 @@ export function createFieldSwap<W>(
   return {
     get pending() { return phase !== 'idle'; },
     get held() { return held; },
+    get target() { return phase === 'idle' ? null : target; },
     get vacates() { return vacates; },
     get maxSliceMs() { return maxSliceMs; },
     longestStepMs,
-    request(x, z) {
-      if (phase !== 'idle' && x === tx && z === tz) return;
+    get draining() { return draining > 0; },
+    drained: () => (draining > 0 ? new Promise<void>(resolve => { waiters.push(resolve); }) : Promise.resolve()),
+    request(x, z, wanted = '') {
+      if (phase !== 'idle' && x === tx && z === tz && wanted === tier) return;
       drop();
-      tx = x; tz = z;
+      tx = target[0] = x; tz = target[1] = z; tier = wanted;
       building = build(x, z);
       phase = 'build';
     },
@@ -131,7 +160,7 @@ export function createFieldSwap<W>(
         const out = win as W;
         if (shownRow) ledger?.release(shownRow);
         shownRow = row;
-        win = null; row = ''; phase = 'idle'; tx = tz = NaN; evicted = false;
+        win = null; row = ''; phase = 'idle'; tx = tz = NaN; tier = ''; evicted = false;
         return out;
       }
       const start = now(), until = start + budgetMs;
@@ -149,12 +178,20 @@ export function createFieldSwap<W>(
           if (mounting!.next().done) { mounting = null; phase = 'bound'; last = true; }
         } else if (phase === 'bound') {
           phase = 'warm';
-          const mine = token;
+          const op = warming = { cancelled: false }, mine = win as W, mineRow = row;
           // Compiling is asynchronous on the GPU process: nothing to slice, only to wait for. A failed compile still
-          // shows the window; its programs then compile on first draw.
-          const done = () => { if (mine === token && phase === 'warm') phase = 'ready'; };
+          // shows the window; its programs then compile on first draw. A warm-up that was cancelled meanwhile has
+          // touched the window for the last time: only now is it discarded and its row released.
+          const settled = () => {
+            if (!op.cancelled) { warming = null; phase = 'ready'; return; }
+            if (mineRow) ledger?.release(mineRow);
+            options.discard?.(mine);
+            if (--draining === 0) for (const resolve of waiters.splice(0)) resolve();
+          };
           // Whatever warm does before it first waits runs here, alone in its slice, and is timed as the warm step.
-          warm(win as W).then(done, done);
+          let compiled: Promise<void>;
+          try { compiled = warm(mine, () => op.cancelled); } catch (error) { compiled = Promise.reject(error); }
+          compiled.then(settled, settled);
           last = true;
         } else break;
         const after = now();
@@ -171,5 +208,137 @@ export function createFieldSwap<W>(
       const name = `field-window#${++rows}`;
       if (ledger.reserve(name, bytes, 'env')) { shownRow = name; options.claimed?.(first, name); }
     },
+  };
+}
+
+/**
+ * Warms a window root by root. Once the window is cancelled no further root is started: the one that is compiling
+ * finishes (a compile cannot be interrupted), and the caller's promise settles with it.
+ */
+export async function warmRoots<R>(roots: readonly R[], compile: (root: R) => Promise<unknown>, cancelled: () => boolean): Promise<void> {
+  for (const root of roots) {
+    if (cancelled()) return;
+    await compile(root);
+  }
+}
+
+/** The scene's rule for where a window belongs (scene-state.ts): false when a focus at (x, z) is at home in the window at `origin`, else true with the origin it wants in `out`. */
+export type NextOrigin = (origin: readonly [number, number], x: number, z: number, out: [number, number]) => boolean;
+const wantedOrigin: [number, number] = [0, 0];
+
+/**
+ * One frame of the camera's intent, before the swap is stepped: where the focus (x, z) wants its window now decides
+ * what the swap prepares, so a window that stopped being wanted is never handed over.
+ *
+ * With a window on screen, at `shown`: while the focus is at home in it nothing else is prepared, and a swap in
+ * flight is cancelled (a focus that came back does not get the window it left for). Otherwise the swap is asked for
+ * the origin the focus wants.
+ *
+ * With none (`vacant`: the window left to make room, `shown` is where it was): the focus is judged against the window
+ * on its way. It stays the one while the focus is at home in it and is replaced when the focus has gone elsewhere.
+ * There is always a request, so the scene is never left without a window coming.
+ *
+ * `tier` is what the window is bound for: a swap in flight for another tier starts over for this one.
+ */
+export function steerSwap<W>(swap: FieldSwap<W>, shown: readonly [number, number], vacant: boolean, x: number, z: number, next: NextOrigin, tier = ''): void {
+  const base = vacant ? swap.target ?? shown : shown;
+  const wanted = next(base, x, z, wantedOrigin) ? wantedOrigin : base;
+  if (!vacant && wanted[0] === shown[0] && wanted[1] === shown[1]) { if (swap.pending) swap.cancel(); return; }
+  swap.request(wanted[0], wanted[1], tier);
+}
+
+/** What a window's arrival hides and shows: an object's layers, as three has them. */
+export interface Parked { layers: { mask: number } }
+export interface Arrival<O extends Parked> {
+  /** A window is arriving: its frames are drawn and not shown. */
+  readonly hidden: boolean;
+  /** The frame before has not left the GPU: no frame is drawn yet. */
+  readonly busy: boolean;
+  /** A cut or a history reset that no shown frame has carried yet. */
+  readonly owed: boolean;
+  /** Nothing is arriving and nothing is owed: the state on screen can be drawn again as it is (a replay). */
+  readonly settled: boolean;
+  /** Probe: the last arrival, as frames that were not shown and the longest of them on the main thread, in ms. */
+  readonly stats: { frames: number; longestMs: number };
+  /** What this frame is drawn with, set by frame(). */
+  readonly cut: boolean;
+  readonly reset: boolean;
+  /** A window was committed: `objects` wait on no layer, where no camera draws them. `weight` is what one counts for. */
+  start(objects: readonly O[], weight: (object: O) => number): void;
+  /** Lets what is left of an arriving window be drawn at once: it is leaving, or another has come. */
+  cancel(): void;
+  /**
+   * Before a frame, with the cut and the history reset it would make on its own. A frame that is not shown cuts
+   * nothing (its own reset still reaches what it draws); both are kept for the first frame that is shown.
+   */
+  frame(cut: boolean, reset: boolean): void;
+  /** Before an arriving window's frame is drawn: the objects it draws for the first time. */
+  reveal(): void;
+  /** After it: `ms` it took, and `fence` resolves when the GPU has finished it. The next waits for that. */
+  revealed(ms: number, fence: Promise<unknown>): void;
+  /** A frame went to the canvas through the post chain: what was owed has been carried. */
+  shown(): void;
+}
+
+/**
+ * A committed window's first frames (the caller says what they cost and why). It is drawn in parts over `frames`
+ * frames that are not shown. The first draws none of it; each one after lets the next share in, by weight, and waits
+ * for the GPU to finish the frame before. The cut the commit makes is owed until a frame is shown: while it is, the
+ * post chain's history is the old window's, and nothing may be drawn that would use it.
+ */
+export function createArrival<O extends Parked>(frames: number): Arrival<O> {
+  type Run = { parked: { object: O; mask: number; weight: number }[]; next: number; share: number; drawn: number; busy: boolean };
+  let run: Run | null = null, owedCut = false, owedReset = false, cut = false, reset = false;
+  const stats = { frames: 0, longestMs: 0 };
+  function cancel() {
+    if (!run) return;
+    for (let i = run.next; i < run.parked.length; i++) run.parked[i].object.layers.mask = run.parked[i].mask;
+    run = null;
+  }
+  return {
+    get hidden() { return run !== null; },
+    get busy() { return run?.busy === true; },
+    get owed() { return owedCut || owedReset; },
+    get settled() { return run === null && !owedCut && !owedReset; },
+    stats,
+    get cut() { return cut; },
+    get reset() { return reset; },
+    start(objects, weight) {
+      cancel();
+      const parked: Run['parked'] = [];
+      let total = 0;
+      for (const object of objects) {
+        const w = weight(object);
+        parked.push({ object, mask: object.layers.mask, weight: w });
+        total += w;
+        object.layers.mask = 0;
+      }
+      run = { parked, next: 0, share: Math.ceil(total / Math.max(1, frames - 1)), drawn: 0, busy: false };
+      stats.frames = 0; stats.longestMs = 0;
+    },
+    cancel,
+    frame(wantsCut, wantsReset) {
+      owedCut ||= wantsCut; owedReset ||= wantsCut || wantsReset;
+      if (run) { cut = false; reset = wantsReset; } else { cut = owedCut; reset = owedReset; }
+    },
+    reveal() {
+      const a = run;
+      if (!a || a.drawn++ === 0) return;
+      for (let left = a.share; a.next < a.parked.length && left > 0; a.next++) {
+        const p = a.parked[a.next];
+        p.object.layers.mask = p.mask;
+        left -= p.weight;
+      }
+    },
+    revealed(ms, fence) {
+      const a = run;
+      if (!a) return;
+      const last = a.next >= a.parked.length;
+      stats.frames++; stats.longestMs = Math.max(stats.longestMs, ms);
+      a.busy = true;
+      const free = () => { if (run !== a) return; if (last) run = null; else a.busy = false; };
+      void fence.then(free, free);
+    },
+    shown() { owedCut = owedReset = false; },
   };
 }
