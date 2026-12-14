@@ -450,20 +450,23 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // The real passes' shared nodes (their fog, their light) read the height and ground maps of the window on screen
     // through a texture they are handed with every draw. three seeds a draw's new bindings with the texture such a
     // node had when its shader was built, and uploads that one first. When it is the map of a window that has left,
-    // the disposed map is on the device again and nothing would take it off: one more with every swap. So the maps
-    // of the windows that left are disposed again when the next window is committed, and when it has settled
-    // (SETTLE_AFTER): what a later draw brings back of the last one stays, and no more than that.
-    const departed = new Set<WeakRef<T.Texture>>();
+    // the disposed map is on the device again and nothing would take it off: 1.4 MB that Smooth does not have, and
+    // more with every swap. So the maps of the windows that left are looked up after every frame and when a window
+    // is committed, and one that is on the device again is disposed again. No bind group that is drawn reads it:
+    // the binding has gone on to the map of the window on screen by then.
+    const departed: WeakRef<T.Texture>[] = [];
     /** Takes a window off the scene (the stand-in) or the real passes' own group, and off the GPU. */
     function leave(w: EnvWindow) {
       for (const root of [w.terrain.group, w.vegetation.group, w.water.mesh]) root.removeFromParent();
-      if (real) for (const map of [w.terrain.heightTexture, w.terrain.groundTexture]) departed.add(new WeakRef(map));
+      if (real) departed.push(new WeakRef(w.terrain.heightTexture), new WeakRef(w.terrain.groundTexture));
       field!.dispose(w);
     }
     function retireDeparted() {
-      for (const ref of departed) {
-        const map = ref.deref();
-        if (map) map.dispose(); else departed.delete(ref);
+      const backend = renderer!.backend as unknown as GpuBackend;
+      for (let i = departed.length - 1; i >= 0; i--) {
+        const map = departed[i].deref();
+        if (!map) departed.splice(i, 1);
+        else if (backend.get(map).texture) map.dispose();
       }
     }
     function vacateWindow() {
@@ -708,6 +711,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (timed) timer.end(serial);
       ledger.submit(serial);
       passes.finish(serial);
+      // What this frame's new bindings uploaded again of windows that have left.
+      retireDeparted();
       sentCpu[at] = performance.now() - started;
     }
     /**
@@ -787,7 +792,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       Object.assign(historyKey, nextKey); hasKey = true;
       far = farStrategyView(far, perspective, rig.frameHeight());
       const f = envFrame;
-      if (settled < SETTLE_AFTER.length && serial - shownAt >= SETTLE_AFTER[settled]) { settled++; settleWindow(win); retireDeparted(); }
+      if (settled < SETTLE_AFTER.length && serial - shownAt >= SETTLE_AFTER[settled]) { settled++; settleWindow(win); }
       f.serial = ++serial; f.epoch = epoch; f.win = win; f.camera = camera; f.dt = dt; f.elapsed = frame.elapsed; f.simRate = frame.simRate;
       f.focusX = t.x; f.focusZ = t.z; f.width = sceneW; f.height = sceneH; f.smooth = smooth; f.farRTS = far;
       f.reducedMotion = reducedMotion?.matches === true; f.cut = cut; f.resetHistory = reset;
