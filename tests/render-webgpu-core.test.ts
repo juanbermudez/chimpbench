@@ -893,7 +893,7 @@ test('a window swap advances a slice per frame and hands the window over exactly
     frames++;
     assert.ok(frames < 20);
   }
-  assert.equal(frames, 3, '7 build steps and 3 mount steps of 0.5 ms, four per 2 ms frame');
+  assert.equal(frames, 4, '7 build steps and 3 mount steps of 0.5 ms, four per 2 ms frame, and the warm-up starts in a frame of its own');
   assert.equal(r.swap.step(2), null, 'compiling: nothing to slice, and not ready');
   assert.ok(r.swap.pending);
   r.warms[0].resolve();
@@ -908,7 +908,7 @@ test('a window swap advances a slice per frame and hands the window over exactly
   s.swap.request(0, 0);
   let smoothFrames = 0;
   while (!s.warms.length) { s.swap.step(FIELD_SWAP_BUDGET_MS.smooth); smoothFrames++; }
-  assert.equal(smoothFrames, 5);
+  assert.equal(smoothFrames, 6);
   // A compile that fails still shows the window.
   s.warms[0].reject(new Error('lost'));
   await tick();
@@ -921,15 +921,16 @@ test('the longest step is kept per phase, so a slice that overruns names whose s
   function* build(): Generator<void, Win, void> { clock.t += 0.4; yield; clock.t += 8.6; yield; clock.t += 0.3; return { id: 'w' }; }
   function* mount(): Generator<void, void, void> { clock.t += 0.7; yield; clock.t += 0.2; }
   const swap = createFieldSwap<Win>(build, mount, () => { clock.t += 3; return Promise.resolve(); }, null, { now: () => clock.t });
-  assert.deepEqual(swap.longestStepMs, { build: 0, reserve: 0, mount: 0 });
+  assert.deepEqual(swap.longestStepMs, { build: 0, reserve: 0, mount: 0, warm: 0 });
   swap.request(0, 0);
   let frames = 0;
   for (; frames < 20 && swap.step(FIELD_SWAP_BUDGET_MS.high) === null; frames++) await tick();
   assert.ok(frames > 0 && frames < 20, `handed over (${frames} frames)`);
   const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
   assert.ok(near(swap.longestStepMs.build, 8.6), `the generator's long step: ${swap.longestStepMs.build}`);
-  // The last binding step carries what the warm-up did before it first waited.
-  assert.ok(near(swap.longestStepMs.mount, 3.2), `binding and the start of the warm-up: ${swap.longestStepMs.mount}`);
+  // What the warm-up did before it first waited is a step of its own, in a slice of its own: no binding step carries it.
+  assert.ok(near(swap.longestStepMs.mount, 0.7), `binding: ${swap.longestStepMs.mount}`);
+  assert.ok(near(swap.longestStepMs.warm, 3), `the start of the warm-up: ${swap.longestStepMs.warm}`);
   assert.equal(swap.longestStepMs.reserve, 0);
   assert.ok(near(swap.maxSliceMs, 8.6));
 });

@@ -89,6 +89,12 @@ const SHADOW_TEXEL_BYTES = 8;
 const SHADOW_LEAST = 256;
 /** Frames a window has been on screen when its forecast is checked against what was uploaded: early, and once more. */
 const SETTLE_AFTER = [120, 1200] as const;
+/**
+ * A committed window's first frames (arrive, below): how many frames it is drawn over before it is shown, and what an
+ * object counts for when its shadow program is still to be built (every caster with a material of its own) against
+ * one that only needs its buffers and bind groups.
+ */
+const ARRIVAL = { frames: 5, caster: 4 } as const;
 
 /** What the device will hold for a window, object by object: its meshes' buffers and the textures they sample. */
 function windowObjects(win: EnvWindow): Map<object, number> {
@@ -196,8 +202,13 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
     function* bindWindow(win: EnvWindow): Generator<void, void, void> {
       if (stub) yield* stub.bind(win, quality, layers.canopy);
-      // The real passes give a detached window the materials it is drawn with, so a compile warms those.
-      else real!.prepare(win);
+      // The real passes give a detached window the materials it is drawn with, so a compile warms those: a step at a
+      // time where the environment offers that, so the swap can spread it over frames.
+      else {
+        const steps = (real as MountedEnvironment & { prepareSteps?: (w: EnvWindow) => Generator<void, void, void> }).prepareSteps;
+        if (steps) yield* steps.call(real, win);
+        else real!.prepare(win);
+      }
     }
     /** The stand-in's windows hang from the scene. The real passes parent a window themselves when it is mounted. */
     function show(win: EnvWindow) { if (stub) scene.add(win.terrain.group, win.vegetation.group, win.water.mesh); }
@@ -473,8 +484,66 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       disposeWindow(w);
     }
     function vacateWindow() {
+      settleArrival();
       leave(win);
       windowOff = true;
+    }
+    // A committed window's first frames. The warm-up compiles what the camera's pass draws. Everything else three
+    // makes the first time it draws an object was left to the frame the window was committed on: the shadow pass's
+    // programs (three skips shadow maps while it compiles) and their pipelines, bind groups, vertex buffers. That
+    // frame took 19 to 25 ms on the main thread at High, and two frames later the page stood still for another 30 ms
+    // inside writeBuffer, until the GPU process had compiled the 33 pipelines the first frame had asked for at once.
+    // A committed window is now drawn in parts first, over ARRIVAL.frames frames that are not shown: the last picture
+    // stays up, as it does while a window is away. An object waits on no layer, where no camera draws it. The first
+    // of those frames draws none of the window: it has the commit to pay for, and the first time the environment
+    // begins a frame with it. Each one after lets the next share in, and begins once the GPU has finished the frame
+    // before, so the page never waits on the GPU process. The first frame that is shown draws nothing for the first
+    // time.
+    let arriving: { parked: { object: T.Object3D; mask: number; weight: number }[]; next: number; share: number; frames: number; busy: boolean } | null = null;
+    /** Probe: the last arrival, as frames that were not shown and the longest of them on the main thread, in ms. */
+    const arrival = { frames: 0, longestMs: 0 };
+    function arrive(w: EnvWindow) {
+      settleArrival();
+      const parked: NonNullable<typeof arriving>['parked'] = [], seen = new Set<T.Material>();
+      let total = 0;
+      for (const root of [w.terrain.group, w.vegetation.group, w.water.mesh]) root.traverse(o => {
+        const m = o as T.Mesh;
+        if ((!m.isMesh && !(o as T.Line).isLine && !(o as T.Points).isPoints) || o.layers.mask === 0) return;
+        // The shadow pass builds one program for each material its casters come with.
+        const material = Array.isArray(m.material) ? m.material[0] : m.material;
+        const fresh = o.castShadow && !!material && !seen.has(material);
+        if (fresh) seen.add(material);
+        const weight = fresh ? ARRIVAL.caster : 1;
+        parked.push({ object: o, mask: o.layers.mask, weight });
+        total += weight;
+        o.layers.mask = 0;
+      });
+      arriving = { parked, next: 0, share: Math.ceil(total / (ARRIVAL.frames - 1)), frames: 0, busy: false };
+      arrival.frames = 0; arrival.longestMs = 0;
+    }
+    /** Lets what is left of an arriving window be drawn at once: it is leaving, or another has come. */
+    function settleArrival() {
+      if (!arriving) return;
+      for (let i = arriving.next; i < arriving.parked.length; i++) arriving.parked[i].object.layers.mask = arriving.parked[i].mask;
+      arriving = null;
+    }
+    /** Before an arriving window's frame: the objects it draws for the first time. */
+    function reveal() {
+      const a = arriving!;
+      if (a.frames++ === 0) return;
+      for (let left = a.share; a.next < a.parked.length && left > 0; a.next++) {
+        const p = a.parked[a.next];
+        p.object.layers.mask = p.mask;
+        left -= p.weight;
+      }
+    }
+    /** After it (the frame began at `started`): the next waits for the GPU, and after the last the window is shown. */
+    function revealed(started: number) {
+      const a = arriving!, last = a.next >= a.parked.length;
+      arrival.frames++; arrival.longestMs = Math.max(arrival.longestMs, performance.now() - started);
+      a.busy = true;
+      const free = () => { if (arriving !== a) return; if (last) arriving = null; else a.busy = false; };
+      void device!.queue.onSubmittedWorkDone().then(free, free);
     }
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
@@ -487,6 +556,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     swap?.adopt(win);
     function commitWindow(next: EnvWindow) {
       const old = win;
+      arrive(next);
       show(next);
       win = next;
       shownAt = serial; settled = 0;
@@ -522,7 +592,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const fixedExposure = flags.get('exposure') === 'fixed', tonemap = flags.get('tonemap') === 'neutral' ? 'neutral' : 'agx';
     const grain = flags.get('grain') !== '0', jitter = flags.get('jitter') !== '0';
     const pace = createPace(), lastEye = new T.Vector3(), lastRotation = new T.Quaternion();
-    let last = performance.now(), first = true, replay = false, lastCamera = rig.camera;
+    let last = performance.now(), first = true, replay = false, cutHeld = false, lastCamera = rig.camera;
     let serial = 0, phase = 0, steady = 0, far = false, fence = false, retired = -1, frameEma = 1 / 60;
     // The serial the window on screen was first shown at, and how many of SETTLE_AFTER's checks it has had.
     let shownAt = 0, settled = 0;
@@ -655,8 +725,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       envFrame.prevVP.copy(motionMatrices.previous); envFrame.currVP.copy(motionMatrices.current);
       passes.begin(envFrame, loads);
     }
-    /** Steps 3 to 5 for the state as it stands: shadows, the scene, the post chain. */
-    function draw(reset: boolean) {
+    /** Steps 3 to 5 for the state as it stands: shadows, the scene, and unless the frame is not `shown`, the post chain. */
+    function draw(reset: boolean, shown = true) {
       const gpu = renderer!, camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
       // Sub-pixel jitter for this frame only; the rig's own matrices come back after the draw.
       savedProjection.copy(camera.projectionMatrix); savedInverse.copy(camera.projectionMatrixInverse);
@@ -677,7 +747,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         gpu.render(scene, camera);
         passes.afterOpaque(gpu, envFrame, targets);
         camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
-        if (sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), serial);
+        if (shown && sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), serial);
       } finally { submitFrame(); }
       // The probe's extra picture is no part of the frame: it goes unstamped and shows in a batch's total.
       if (probe.portrait) { const held = timing; timing = -1; portrait?.redraw(); timing = held; }
@@ -685,9 +755,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
     /**
      * Steps 2 to 5 for the frame record as it stands, as serial `serial`: the environment's compute, shadows, the
-     * scene and the post chain, timed as one range unless `timed` is false.
+     * scene and the post chain, timed as one range unless `timed` is false. A frame that is not `shown` stops short
+     * of the post chain: the canvas keeps its picture.
      */
-    function present(reset: boolean, kind: number, timed = true) {
+    function present(reset: boolean, kind: number, timed = true, shown = true) {
       const at = serial % SENT, started = performance.now();
       sentSerial[at] = serial; sentKind[at] = kind; sentTier[at] = smooth ? 3 : quality === 'high' ? 0 : quality === 'medium' ? 1 : 2;
       if (timed) { timer.begin(serial); timing = serial; if (log && serial <= log.to && kind !== BATCH && timer.supported) log.opened++; }
@@ -695,7 +766,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // 2 Before draw.
         passes.compute(renderer!, envFrame, poses);
         // 3 to 5: shadows, lighting, resolve.
-        draw(reset);
+        draw(reset, shown);
       } finally { timing = -1; }
       if (timed) timer.end(serial);
       ledger.submit(serial);
@@ -738,6 +809,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         void device!.queue.onSubmittedWorkDone().then(() => { fence = false; retired = at; ledger.retire(at); }, () => { fence = false; });
       }
       if (!shouldRender(pace, now, debug.frameCap, smooth)) return;
+      // An arriving window's frame waits for the GPU to finish the one before it.
+      if (arriving?.busy) return;
       // The window on screen has left to make room for the next (vacateWindow): only the swap runs until it is in.
       if (windowOff) {
         const next = swap!.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
@@ -773,6 +846,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       cut ||= first || camera !== lastCamera || rig.cutDip > 0.05 || camera.position.distanceTo(lastEye) > Math.max(2, rig.frameHeight() * 0.3)
         || camera.quaternion.angleTo(lastRotation) > 0.35;
+      // A frame that is not shown cuts nothing: the cut waits for the first frame that is.
+      const hidden = arriving !== null;
+      if (hidden) { cutHeld ||= cut; cut = false; } else if (cutHeld) { cut = true; cutHeld = false; }
       nextKey.mode = rig.mode; nextKey.window = win; nextKey.width = sceneW; nextKey.height = sceneH;
       nextKey.nativeWidth = sizes.nativeW; nextKey.nativeHeight = sizes.nativeH; nextKey.generation = generation;
       const reset = resetHistory(hasKey ? historyKey : undefined, nextKey, cut);
@@ -852,8 +928,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       p.tonemap = tonemap; p.flash = flash * 2.5;
       const begin = perfNow();
       renderer.info.reset();
+      if (hidden) reveal();
       // 2 to 5: compute, shadows, lighting, resolve.
-      present(reset, PACED);
+      present(reset, PACED, !hidden, !hidden);
+      if (hidden) revealed(now);
       assetPump.presented();
       updateFootprint();
       perfEnd('render', begin);
@@ -878,7 +956,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       diagnostics.fps += (1000 / Math.max(1, elapsed) - diagnostics.fps) * 0.1;
       frameEma += (Math.min(elapsed / 1000, 0.1) - frameEma) * 0.1;
       // The UI's picture, once the frame is out: never next to a swap slice or an upload.
-      portrait?.render(creatures, now, !swapping && !assets.uploaded);
+      portrait?.render(creatures, now, !swapping && !hidden && !assets.uploaded);
     }
 
     /**
@@ -887,7 +965,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * queue is empty when the device has no timestamps, marked UNVERIFIED).
      */
     async function batchMean(n: number) {
-      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !Number.isSafeInteger(n) || n < 1) return null;
+      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || arriving || !Number.isSafeInteger(n) || n < 1) return null;
       replay = true;
       try {
         await device.queue.onSubmittedWorkDone();
@@ -914,7 +992,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * per-pass time needs.
      */
     async function burst(n: number, group = 1) {
-      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !Number.isSafeInteger(n) || n < 1) return false;
+      if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || arriving || !Number.isSafeInteger(n) || n < 1) return false;
       group = Math.min(3, Math.max(1, group | 0));
       replay = true;
       try {
@@ -996,7 +1074,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         within: fn => ledger.within('portrait', 'char', fn),
         shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
       resize();
-      Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, gpuTimes, gpuLog, portrait, probe,
+      Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, arrival, gpuTimes, gpuLog, portrait, probe,
         frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
         setHistory: async (kind: HistoryKind) => { const ok = await chain.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; },
         // The history storage gate (amendment A1), on this device and under this ledger: every scale unless one is named.

@@ -656,6 +656,7 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
     frame: { serial: number; epoch: number; cut: boolean; resetHistory: boolean; win: { origin: number[] } };
     post?: { smoothActive?: boolean; activeSampleCount?: number; bank: number; kind?: string; render(...args: unknown[]): void };
     swap: { maxSliceMs: number; vacates: number; longestStepMs: { build: number; reserve: number; mount: number } } | null;
+    arrival: { frames: number; longestMs: number };
     ledger: { capBytes: number; used(): number; rows(): ReadonlyMap<string, number> };
   } };
   function readState() {
@@ -786,13 +787,15 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
   };
   await page.keyboard.press('r');
   await page.waitForFunction(handle + '?.rig?.mode === "rts" && !' + handle + '.rig.blending');
-  // A far pan asks for a new window. It is built a slice a frame and committed on one frame: that frame is a cut with
-  // a history reset, and the frames after it carry on in the new window. Every history format swaps two banks a frame.
+  // A far pan asks for a new window. It is built a slice a frame and committed on one frame, then drawn in parts over
+  // a few frames that are not shown (the chain is not run for them, so they are not sampled here). The first frame
+  // that is shown is a cut with a history reset, and the frames after it carry on in the new window. Every history
+  // format swaps two banks a frame.
   type FrameSample = { origin: number[]; epoch: number; cut: boolean; reset: boolean; bank: number };
   type Move = { waited: number; samples: FrameSample[]; maxSliceMs: number; longest: number[]; kind: string; longTasks: number[];
-    vacated: number; peak: number; cap: number; gapMs: number };
+    vacated: number; peak: number; cap: number; gapMs: number; arrival: { frames: number; longestMs: number } };
   const pan = (targets: number[][]): Promise<Move[]> => page.evaluate(async (list: number[][]) => {
-    const { rig, post, frame, swap, ledger } = document.querySelector<Viewport>('#viewport canvas')!.__env;
+    const { rig, post, frame, swap, ledger, arrival } = document.querySelector<Viewport>('#viewport canvas')!.__env;
     const render = post!.render;
     const results: Move[] = [];
     // GP-9: no task of the main thread runs past 25 ms while a window is built and committed.
@@ -825,7 +828,8 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
       for (const entry of observer.takeRecords()) long.push(Math.round(entry.duration));
       const { build, reserve, mount } = swap!.longestStepMs;
       results.push({ ...move, maxSliceMs: swap!.maxSliceMs, longest: [build, reserve, mount], kind: post!.kind ?? '', longTasks: long.splice(0),
-        vacated: swap!.vacates - vacates, peak, cap: ledger.capBytes, gapMs: Math.round(gapMs) });
+        vacated: swap!.vacates - vacates, peak, cap: ledger.capBytes, gapMs: Math.round(gapMs),
+        arrival: { frames: arrival.frames, longestMs: Math.round(arrival.longestMs * 10) / 10 } });
     }
     observer.disconnect();
     return results;
@@ -835,7 +839,7 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
       const frames = move.samples;
       t.diagnostic(JSON.stringify({ label, origin: frames[0].origin, waited: move.waited, maxSliceMs: move.maxSliceMs, longestBuildReserveMount: move.longest,
         longTasks: move.longTasks, cuts: frames.filter(f => f.cut).length, kind: move.kind, banks: frames.map(f => f.bank), vacated: move.vacated,
-        peak: move.peak, cap: move.cap, longestFrameGapMs: move.gapMs }));
+        peak: move.peak, cap: move.cap, longestFrameGapMs: move.gapMs, arrival: move.arrival }));
       for (const [j, frame] of frames.entries()) {
         assert.deepEqual(frame.origin, destinations[i]);
         assert.equal(frame.epoch, frames[0].epoch);
@@ -844,6 +848,9 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
         assert.equal(frame.bank, (frames[0].bank + j) % 2);
       }
       assert.ok(move.longTasks.every(ms => ms <= 25), `main-thread tasks over 25 ms during the swap: ${move.longTasks}`);
+      // The window's first draws are spread over frames of their own, and none of those holds the main thread long.
+      assert.ok(move.arrival.frames >= 2, `${label}: the new window was first drawn over ${move.arrival.frames} frames that were not shown`);
+      assert.ok(move.arrival.longestMs <= 25, `${label}: one of them took ${move.arrival.longestMs} ms of the main thread`);
       assert.ok(move.peak <= move.cap, `${label}: ${move.peak} B counted against a cap of ${move.cap} B`);
     }
   }

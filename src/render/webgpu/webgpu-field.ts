@@ -3,7 +3,8 @@
 // A field map is drawn as a window of detailed forest around the camera focus. When the focus leaves the window a new
 // one is built, bound to its materials, compiled and only then shown. Each of those steps used to run to completion
 // inside one frame. Here they advance a few milliseconds per frame, and the finished window is handed over once, to be
-// committed on a single frame.
+// committed on a single frame. The warm-up starts in a slice of its own, the frame after the binding ends: what it
+// does before it first waits cannot be cut short, and it used to be added to the last binding step.
 //
 // Memory: the new window's GPU bytes are reserved before anything of it reaches the GPU. If they do not fit, the
 // caller's evict() frees what it can and the reservation is tried once more. If the two windows can never be resident
@@ -34,8 +35,9 @@ export interface FieldSwap<W> {
   /** Longest single slice so far, in milliseconds. A generator step cannot be interrupted, so this can exceed the budget. */
   readonly maxSliceMs: number;
   /** The longest single step of each phase so far, in milliseconds: the window's own build generator, the memory
-   * reservation, and the binding to this renderer's materials. Says whose step it is that overruns a slice. */
-  readonly longestStepMs: Readonly<{ build: number; reserve: number; mount: number }>;
+   * reservation, the binding to this renderer's materials, and what the warm-up does before it first waits. Says
+   * whose step it is that overruns a slice. */
+  readonly longestStepMs: Readonly<{ build: number; reserve: number; mount: number; warm: number }>;
 }
 
 export interface FieldSwapOptions<W> {
@@ -64,12 +66,13 @@ export function createFieldSwap<W>(
   options: FieldSwapOptions<W> = {},
 ): FieldSwap<W> {
   const now = options.now ?? (() => performance.now());
-  type Phase = 'idle' | 'build' | 'reserve' | 'mount' | 'warm' | 'ready';
+  // 'bound': the binding is done and the warm-up starts with the next slice.
+  type Phase = 'idle' | 'build' | 'reserve' | 'mount' | 'bound' | 'warm' | 'ready';
   let phase: Phase = 'idle', token = 0, rows = 0;
   let building: Generator<void, W, void> | null = null, mounting: Generator<void, void, void> | null = null;
   let win: W | null = null, row = '', shownRow = '';
   let tx = NaN, tz = NaN, held = false, evicted = false, heldUsed = -1, heldCap = 0, maxSliceMs = 0, vacates = 0;
-  const longestStepMs = { build: 0, reserve: 0, mount: 0 };
+  const longestStepMs = { build: 0, reserve: 0, mount: 0, warm: 0 };
 
   function drop() {
     token++;
@@ -134,7 +137,7 @@ export function createFieldSwap<W>(
       const start = now(), until = start + budgetMs;
       let t = start, last = false;
       while (t < until && !last) {
-        const stepped = phase as 'build' | 'reserve' | 'mount';
+        const stepped = phase === 'bound' ? 'warm' : phase as 'build' | 'reserve' | 'mount';
         if (phase === 'build') {
           const r = building!.next();
           if (r.done) { win = r.value; building = null; phase = 'reserve'; }
@@ -143,16 +146,16 @@ export function createFieldSwap<W>(
           mounting = mount(win as W);
           phase = 'mount';
         } else if (phase === 'mount') {
-          if (mounting!.next().done) {
-            mounting = null; phase = 'warm';
-            const mine = token;
-            // Compiling is asynchronous on the GPU process: nothing to slice, only to wait for. A failed compile still
-            // shows the window; its programs then compile on first draw.
-            const done = () => { if (mine === token && phase === 'warm') phase = 'ready'; };
-            // Whatever warm does before it first waits runs here, and is timed with this step.
-            warm(win as W).then(done, done);
-            last = true;
-          }
+          if (mounting!.next().done) { mounting = null; phase = 'bound'; last = true; }
+        } else if (phase === 'bound') {
+          phase = 'warm';
+          const mine = token;
+          // Compiling is asynchronous on the GPU process: nothing to slice, only to wait for. A failed compile still
+          // shows the window; its programs then compile on first draw.
+          const done = () => { if (mine === token && phase === 'warm') phase = 'ready'; };
+          // Whatever warm does before it first waits runs here, alone in its slice, and is timed as the warm step.
+          warm(win as W).then(done, done);
+          last = true;
         } else break;
         const after = now();
         if (after - t > maxSliceMs) maxSliceMs = after - t;
