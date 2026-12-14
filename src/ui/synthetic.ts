@@ -35,14 +35,14 @@ export function syntheticWorld(): World {
       skills: { climbing: Math.min(1, age / 20), foraging: Math.min(1, age / 18) * (0.7 + rnd() * 0.3), hunting: sex === 'male' ? Math.min(1, age / 30) : 0.1, social: 0.3 + rnd() * 0.6 },
       bonds: {}, personality: { boldness: rnd(), sociability: rnd(), aggression: rnd(), playfulness: rnd() },
       appearance: { fur: rnd(), face: rnd(), build: rnd(), brow: rnd(), ears: rnd() },
-      memory: [], episodes: [], candidates: [], reason: 'Following the party toward a ripening fig', decisionSource: 'rules', decisionVersion: 0, nextDecision: 0,
-      controller: 'rules', awaitingDecisionSince: null, alive: true, pregnancy: 0, cooldown: 0, injury: 0,
+      memory: [], episodes: [], candidates: [], reason: 'Following the party toward a ripening fig', decisionSource: 'decide', decisionVersion: 0, nextDecision: 0,
+      controller: 'model', awaitingDecisionSince: null, alive: true, pregnancy: 0, cooldown: 0, injury: 0,
       swelling: 0, cycleDay: -1, lactating: false, carryingMeat: 0, nest: null, mood: pick(['calm', 'calm', 'excited', 'playful', 'fearful'] as const),
       vocal: null, vocalUntil: 0, partyId: troop.id * 10 + Math.floor(rnd() * 3), lastConflict: null, allies: [],
     };
     chimps.push(c); return c;
   };
-  const kill = (c: Chimp, yearsAgo: number, cause: string) => { c.alive = false; c.action = 'dead'; c.deathTime = now - yearsAgo * 24 * 365; c.causeOfDeath = cause; };
+  const kill = (c: Chimp, yearsAgo: number, cause: string) => { c.alive = false; c.controller = 'rules'; c.action = 'dead'; c.deathTime = now - yearsAgo * 24 * 365; c.causeOfDeath = cause; };
 
   for (const t of troops) {
     const males = [make(t, 'male', 31), make(t, 'male', 26), make(t, 'male', 22), make(t, 'male', 38), make(t, 'male', 17)];
@@ -157,7 +157,7 @@ export function syntheticWorld(): World {
     environment: { weather: 'rain', rain: 0.35, cloud: 0.7, wind: 0.42, humidity: 0.88, temperature: 21.4, lightningAt: -1, season: 'wet', dayOfYear: 101, daylight: 0.95, sunAltitude: 0.7, sunAzimuth: 1.2, moonPhase: 0.4, fruitIndex: 0.55 },
     rng: 1, nextId: id, births: 3, deaths: 7,
     stats: { births: 3, deaths: 7, conflicts: 41, injuries: 6, groomingBouts: 220, playBouts: 90, hunts: 5, huntSuccesses: 2, intergroupEncounters: 2, killings: 1, takeovers: 1, transfers: 2, reconciliations: 12 },
-    ageRate: 1, modelPolicy: { mode: 'async', asyncGraceMinutes: 10 },
+    ageRate: 1, modelPolicy: { mode: 'lockstep', asyncGraceMinutes: 10 },
   };
   return world;
 }
@@ -203,5 +203,6 @@ export function syntheticDecider(world: World): DeciderView {
     const total = sp.opts.reduce((a, o) => a + o[2], 0);
     traces.push({ id: `t${k}`, chimpId: alpha.id, chimpName: alpha.name, time: world.time - sp.dt, context, options: opts, probabilities: sp.opts.map(o => o[2] / total), choiceIndex: sp.choice, rulesIndex: sp.rules, applied: sp.applied, discardedReason: '', latencyMs: sp.lat, inputTokens: 612 + k * 23, source: 'model', note: k === 3 ? 'applied to newer state (still legal)' : '' });
   }
-  return { enabled: true, ready: true, busy: false, phase: 'ready', status: 'GLiNER2.5-Decide ready on mps · fp16', lastError: '', model: 'fastino/GLiNER2.5-Decide', device: 'mps', latencyMs: 224, inputTokens: 704, calls: 46, applied: 41, revalidated: 4, fallbacks: 2, waiting: 0, inflightChimpId: -1, discarded: 3, roster: 'selected', focalIds: [alpha.id], traces, agreement: { same: 33, total: 44 } };
+  const livingIds = world.chimps.filter(c => c.alive).map(c => c.id);
+  return { enabled: true, ready: true, busy: false, phase: 'ready', status: 'GLiNER2.5-Decide ready on mps · fp16', lastError: '', pausedReason: '', provider: 'server', providerLabel: 'Server GLiNER', model: 'fastino/GLiNER2.5-Decide', device: 'mps', latencyMs: 224, inputTokens: 704, calls: 46, applied: 45, revalidated: 4, singleOptions: 2, waiting: 0, inflightChimpId: -1, discarded: 1, focalIds: livingIds, living: livingIds.length, pass: null, traces };
 }

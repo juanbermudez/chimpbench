@@ -5,7 +5,7 @@ import { DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection } from 
 import { httpProvider } from '../src/providers/http';
 import { ProviderError, type DecisionProvider } from '../src/providers/types';
 import { encodeGliner, softmax } from '../src/providers/encoding';
-import { createDecisionController, setDecisionProvider, refreshDecideStatus, pumpDecisions, setPolicy, buildRequest } from '../src/decision';
+import { createDecisionController, enforcePopulationModel, setDecisionProvider, refreshDecideStatus, pumpDecisions, buildRequest } from '../src/decision';
 import { createWorld, tickWorld } from '../src/simulation';
 import { jevHandler } from '../server/jev';
 
@@ -60,8 +60,9 @@ test('switching providers discards old readiness and pending model answers', asy
   let completeDecision!: (a: { index: number; probabilities: number[] }) => void;
   let aborted = false;
   next.decide = (_ctx, signal) => new Promise(resolve => { signal.addEventListener('abort', () => { aborted = true; }); completeDecision = resolve; });
-  setPolicy(controller, w, 'lockstep');
-  for (let n = 0; n < 120 && c.awaitingDecisionSince === null; n++) { pumpDecisions(controller, w, c.id); tickWorld(w); }
+  enforcePopulationModel(controller, w);
+  for (let n = 0; n < 120 && c.awaitingDecisionSince === null; n++) { tickWorld(w); }
+  for (const o of w.chimps) if (o.id !== c.id) o.awaitingDecisionSince = null;
   pumpDecisions(controller, w, c.id);
   assert.equal(controller.busy, true);
   const options = buildRequest(w, c).options;

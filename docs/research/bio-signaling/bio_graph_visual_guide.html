@@ -1,0 +1,2034 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChimpBench v11 — Plain-English Visual Learning Guide &amp; Graph Tuning Studio</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-size: 14px;
+      line-height: 1.5;
+      background-color: var(--background);
+      color: var(--foreground);
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    input[type="range"] {
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+    .pill-active {
+      background-color: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .pill-idle {
+      background-color: var(--content);
+      color: var(--foreground);
+      border-color: var(--border);
+    }
+    .pill-idle:hover { border-color: var(--primary); }
+    .badge-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      line-height: 1.25;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background-color: var(--content);
+      color: var(--foreground);
+      white-space: nowrap;
+    }
+    .meter-track {
+      height: 10px;
+      border-radius: 999px;
+      background-color: var(--content);
+      border: 1px solid var(--card-border);
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 260ms ease-out, background-color 200ms ease-out;
+    }
+    .svg-flow-dash {
+      stroke-dasharray: 6 6;
+      animation: flowDash 1.5s linear infinite;
+    }
+    @keyframes flowDash {
+      to { stroke-dashoffset: -24; }
+    }
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background-color: color-mix(in srgb, var(--background) 70%, transparent);
+      z-index: 40;
+      display: none;
+    }
+    .drawer-backdrop.open { display: block; }
+    .glossary-drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(440px, 100vw);
+      z-index: 50;
+      transform: translateX(100%);
+      transition: transform 220ms ease-out;
+    }
+    .glossary-drawer.open { transform: translateX(0); }
+    .layer-box { cursor: pointer; transition: opacity 150ms ease; }
+    .layer-box:hover { opacity: 0.92; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased">
+  <div class="max-w-[1440px] mx-auto px-3 sm:px-5 py-4 space-y-4 min-w-0">
+
+    <!-- TOP HEADER & GLOBAL GLOSSARY LAUNCHER -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <h1 class="text-base sm:text-lg font-semibold tracking-tight text-[var(--foreground)]">
+              ChimpBench v11 — Plain-English Visual Learning Guide &amp; Graph Tuning Studio
+            </h1>
+            <span class="badge-chip font-mono">ASD-STE100</span>
+            <span class="badge-chip font-mono">v11.1.0 Spec Verified · v11a–d Pending</span>
+          </div>
+          <p class="text-xs text-[var(--muted-foreground)] max-w-3xl">
+            Understand how 50 score-blind biological nodes guide a simulated chimpanzee, step through real verified stories, test graph tuning levers against local stability limits, and steer future auto-research agents.
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+          <button id="btn-open-glossary" type="button" class="px-3 py-1.5 rounded-lg border text-xs font-medium pill-active transition">
+            Search Glossary (26 Terms)
+          </button>
+        </div>
+      </div>
+
+      <!-- QUICK SEARCHABLE GLOSSARY BAR (INLINE SHORTCUT) -->
+      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--card-border)]">
+        <input id="quick-glossary-input" type="search" placeholder="Quick lookup any term (e.g. LTP, SHY, SME, oxytocin, eigenvalue, SWS)..." class="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+        <div id="quick-glossary-result" class="text-xs text-[var(--muted-foreground)] flex-1 min-w-[220px]">
+          Type a word above or click <strong class="text-[var(--foreground)]">Search Glossary</strong> to browse all 26 ASD-100 terms.
+        </div>
+      </div>
+
+      <!-- 4-TAB NAVIGATION STRIP -->
+      <nav class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pt-1 no-scrollbar" aria-label="Learning Guide Sections">
+        <button type="button" data-main-tab="overview" class="main-tab-btn px-3.5 py-2 rounded-lg border text-xs font-semibold transition pill-active">
+          1. How It Came Together
+        </button>
+        <button type="button" data-main-tab="stories" class="main-tab-btn px-3.5 py-2 rounded-lg border text-xs font-semibold transition pill-idle">
+          2. Interactive Chimp Stories
+        </button>
+        <button type="button" data-main-tab="tuning" class="main-tab-btn px-3.5 py-2 rounded-lg border text-xs font-semibold transition pill-idle">
+          3. Graph Tuning Studio
+        </button>
+        <button type="button" data-main-tab="science" class="main-tab-btn px-3.5 py-2 rounded-lg border text-xs font-semibold transition pill-idle">
+          4. Published Science &amp; v11 Roadmap
+        </button>
+      </nav>
+    </header>
+
+    <!-- =================================================================== -->
+    <!-- TAB 1: HOW IT CAME TOGETHER (4-LAYER MAP + TEAMS + OPUS 5.5 FIXES)  -->
+    <!-- =================================================================== -->
+    <section id="tab-overview" class="space-y-4">
+      <!-- WHY V11 + 4-LAYER INTERACTIVE MAP -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">How the 4-Layer Constellation Fits Together</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Click any layer or chemical team below to read its plain-English role and exact member nodes.</p>
+          </div>
+          <span class="badge-chip">100% Score-Blind · 50 Nodes · 159 Edges</span>
+        </div>
+
+        <!-- INTERACTIVE 4-LAYER ARCHITECTURE SVG -->
+        <div id="arch-map-wrap" class="w-full overflow-x-auto bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3"></div>
+
+        <!-- 4 HORMONE TEAM QUICK SELECTOR PILLS -->
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="text-[var(--muted-foreground)] font-semibold">Inspect the 4 Layer-2 Chemical Teams:</span>
+          <button type="button" data-inspect-part="team1" class="part-btn px-2.5 py-1 rounded-md border pill-idle">Team 1: Fuel &amp; Water (5)</button>
+          <button type="button" data-inspect-part="team2" class="part-btn px-2.5 py-1 rounded-md border pill-idle">Team 2: Day/Night Clock (3)</button>
+          <button type="button" data-inspect-part="team3" class="part-btn px-2.5 py-1 rounded-md border pill-idle">Team 3: Danger, Status &amp; Bonding (9)</button>
+          <button type="button" data-inspect-part="team4" class="part-btn px-2.5 py-1 rounded-md border pill-idle">Team 4: Learning &amp; Memory Gates (4)</button>
+        </div>
+
+        <!-- SELECTED LAYER / TEAM ASD-100 EXPLAINER -->
+        <div id="arch-detail-card" class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3 text-xs"></div>
+      </div>
+
+      <!-- WHY V10 NEEDED V11 (4 SIMPLE LIMIT CARDS) -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3.5 space-y-1.5">
+          <div class="font-semibold text-[var(--foreground)]">1. Adaptive Learning Speed</div>
+          <p class="text-[var(--muted-foreground)]">v10 used one fixed learning rate in calm and scary moments. v11 uses dopamine, norepinephrine, cortisol, and BDNF to tune learning live.</p>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3.5 space-y-1.5">
+          <div class="font-semibold text-[var(--foreground)]">2. Close-Call Hazard Learning</div>
+          <p class="text-[var(--muted-foreground)]">Dodging a viper unhurt left v10's body delta near zero. v11 adds a score-blind threat signal (<span class="font-mono">delta_aversive</span>) so near-misses wire strong caution.</p>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3.5 space-y-1.5">
+          <div class="font-semibold text-[var(--foreground)]">3. True Relationship Analogies</div>
+          <p class="text-[var(--muted-foreground)]">v10 stored facts about single peers. v11 matches 1-to-1 relationship triangles so a chimp spots "my rival's ally" without fighting first.</p>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3.5 space-y-1.5">
+          <div class="font-semibold text-[var(--foreground)]">4. Five Primate Life Stages</div>
+          <p class="text-[var(--muted-foreground)]">v10 gave every age the same brain. v11 separates juveniles, sex-specific adolescents, prime adults, lactating mothers, and selective elders.</p>
+        </div>
+      </div>
+
+      <!-- OPUS 5.5 SCIENTIFIC REVIEW: BEFORE VS AFTER -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">How Independent Scientific Review (Opus 5.5) Made v11 Safer</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Click any review card to compare Draft 1 against the approved v11.1.0 specification.</p>
+          </div>
+          <span class="badge-chip font-mono" style="border-color:var(--success); color:var(--success);">6 Core Fixes Verified</span>
+        </div>
+        <div id="opus-upgrades-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs"></div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: INTERACTIVE CHIMP STORIES (STEP-BY-STEP WALKTHROUGH)         -->
+    <!-- =================================================================== -->
+    <section id="tab-stories" class="hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">4 Step-by-Step Chimp Stories (Real Numbers from verify_constellation.py)</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Pick a story and step through how hormones, brain hubs, and memories shift at each moment.</p>
+          </div>
+          <div class="flex items-center gap-2 text-xs">
+            <button id="btn-story-autoplay" type="button" class="px-3 py-1.5 rounded-lg border font-medium pill-idle">Auto-Play Steps</button>
+          </div>
+        </div>
+
+        <!-- STORY SELECTOR STRIP -->
+        <div id="story-selector-strip" class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1 no-scrollbar"></div>
+
+        <!-- ACTIVE STORYBOOK STAGE -->
+        <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] gap-4 items-start">
+          <!-- LEFT: STORY NARRATION + STEP CONTROLS -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span id="story-step-pill" class="badge-chip font-mono">Step 1 of 4</span>
+              <span id="story-clock-pill" class="badge-chip font-mono">11:00 AM · Calm Baseline</span>
+            </div>
+
+            <!-- STEP PROGRESS DOTS -->
+            <div id="story-step-dots" class="flex items-center gap-2"></div>
+
+            <div class="space-y-2">
+              <h3 id="story-step-title" class="text-base font-semibold text-[var(--foreground)]"></h3>
+              <p id="story-step-body" class="text-xs sm:text-sm text-[var(--foreground)] leading-relaxed"></p>
+            </div>
+
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1 text-xs">
+              <div class="font-semibold text-[var(--primary)]">Plain-English Takeaway</div>
+              <p id="story-step-takeaway" class="text-[var(--muted-foreground)] leading-relaxed"></p>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)]">
+              <button id="btn-story-prev" type="button" class="px-3.5 py-1.5 rounded-lg border text-xs font-medium pill-idle">&larr; Previous Step</button>
+              <button id="btn-story-next" type="button" class="px-3.5 py-1.5 rounded-lg border text-xs font-medium pill-active">Next Step &rarr;</button>
+            </div>
+          </div>
+
+          <!-- RIGHT: LIVE MINI-CONSTELLATION BARS & MEMORY NOTE -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-[var(--foreground)]">Live Mini-Constellation Readout</span>
+              <span id="story-arb-badge" class="badge-chip font-mono"></span>
+            </div>
+
+            <div id="story-bars-container" class="space-y-2.5"></div>
+
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1">
+              <div class="font-semibold text-[var(--foreground)]">What Writes to LadybugDB Memory Right Now</div>
+              <p id="story-memory-note" class="text-[var(--muted-foreground)] leading-relaxed"></p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- FIVE MEMORY ANALOGIES QUICK STRIP -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+        <h3 class="text-sm font-semibold text-[var(--foreground)]">Level 3 Cheat Sheet: How Memories Turn Into Habits &amp; Analogies</h3>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-xs">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">LTP &amp; LTD</div>
+            <p class="text-[var(--muted-foreground)]">Turn connection volume UP (LTP) or DOWN (LTD). Striatum splits "Go" (D1) and "No-Go" (D2) knobs.</p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">Synaptic Tagging (STC)</div>
+            <p class="text-[var(--muted-foreground)]">Quiet trail steps leave 1.5h sticky notes. A windfall or viper within &plusmn;2.5h supplies permanent ink.</p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">Fear Extinction Lid</div>
+            <p class="text-[var(--muted-foreground)]">Safe revisits build a calm prefrontal/eCB lid (<span class="font-mono">w_ext</span>) over <span class="font-mono">w_nogo</span>. Stress slips the lid open.</p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">Nighttime Filing Cabinet</div>
+            <p class="text-[var(--muted-foreground)]">SWS replays patterns, REM trims 35% raw panic, and our v11 SHY floor keeps 86% of viper warnings at 30 nights.</p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">SME Relationship Match</div>
+            <p class="text-[var(--muted-foreground)]">Matches 1-to-1 triangles like Rival C &rarr; Ally D (<span class="font-mono">1.00</span>) vs. Neutral E (<span class="font-mono">0.40</span>) even with zero prior contact.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: GRAPH TUNING STUDIO & TROUBLESHOOTING HANDBOOK               -->
+    <!-- =================================================================== -->
+    <section id="tab-tuning" class="hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-4 items-start">
+
+        <!-- LEFT: INTERACTIVE MINI TUNING STUDIO -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+          <div class="flex flex-wrap items-start justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
+            <div>
+              <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">Interactive Graph Tuning Studio</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">Move real levers from <span class="font-mono">bio_constellation_graph.json</span> to preview behavior changes and test local stability.</p>
+            </div>
+            <button id="btn-tuning-reset" type="button" class="px-2.5 py-1 rounded-md border text-xs pill-idle">Reset Defaults</button>
+          </div>
+
+          <!-- 5 TUNING LEVERS -->
+          <div class="space-y-3.5 text-xs">
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">1. Threat &amp; Near-Miss Sensitivity (<span class="font-mono">acute_threat &rarr; amyg</span> / <span class="font-mono">kappa_threat</span>)</span>
+                <span id="val-tune-threat" class="font-mono font-semibold text-[var(--primary)]">0.55 / 0.85</span>
+              </div>
+              <input id="sl-tune-threat" type="range" min="0.30" max="0.95" step="0.01" value="0.55" class="w-full" />
+              <div class="text-[var(--muted-foreground)]">Higher values make chimps dodge snakes faster and learn stronger No-Go from close calls; too high causes timid freezing.</div>
+            </div>
+
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">2. Stress Feedback Loop Gain (<span class="font-mono">cort &harr; allostatic_load</span> &amp; <span class="font-mono">amyg &rarr; cort</span>)</span>
+                <span id="val-tune-stressloop" class="font-mono font-semibold text-[var(--primary)]">1.00&times; (Default)</span>
+              </div>
+              <input id="sl-tune-stressloop" type="range" min="0.60" max="2.10" step="0.05" value="1.00" class="w-full" />
+              <div class="text-[var(--muted-foreground)]">Try sliding this above <span class="font-mono">1.65&times;</span> to watch the real linearized eigenvalue cross the <span class="font-mono">0.85</span> red safety line!</div>
+            </div>
+
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">3. Social Ally Stress Buffering (<span class="font-mono">oxytocin &rarr; allostatic_load</span> / <span class="font-mono">cortisol</span>)</span>
+                <span id="val-tune-buffer" class="font-mono font-semibold text-[var(--primary)]">-0.18 / -0.26</span>
+              </div>
+              <input id="sl-tune-buffer" type="range" min="0.05" max="0.45" step="0.01" value="0.18" class="w-full" />
+              <div class="text-[var(--muted-foreground)]">Stronger negative edges speed post-conflict recovery with bonded allies without blinding lethal predator reflexes.</div>
+            </div>
+
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">4. v11 Sleep Hazard Floor (Modeling Addition to SHY)</span>
+                <span id="val-tune-shy" class="font-mono font-semibold text-[var(--primary)]">60% floor</span>
+              </div>
+              <input id="sl-tune-shy" type="range" min="0" max="90" step="5" value="60" class="w-full" />
+              <div class="text-[var(--muted-foreground)]">Protects rare viper/ambush traces during 30 quiet nights while letting low-capture everyday clutter fade.</div>
+            </div>
+
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">5. Energy Deficit Setpoint &amp; Lifespan Stage Lens</span>
+                <span id="val-tune-reserve" class="font-mono font-semibold text-[var(--primary)]">0.55 threshold</span>
+              </div>
+              <input id="sl-tune-reserve" type="range" min="0.35" max="0.75" step="0.02" value="0.55" class="w-full" />
+              <div id="tune-stage-pills" class="flex flex-wrap items-center gap-1.5 pt-1"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT: LIVE LOCAL LINEARIZED STABILITY GAUGE + PREDICTIONS + PROMPT GENERATOR -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+          <div class="space-y-1 pb-2 border-b border-[var(--card-border)]">
+            <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">Live Local Linearized Stability Check</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Computed in-browser on the exact 36-node L2+L3 matrix and 5-node stress core. This is a <strong>local linearized check near resting balance</strong> (backed by recovery &amp; perturbation tests — not a global proof).</p>
+          </div>
+
+          <!-- EIGENVALUE GAUGE SVG -->
+          <div id="stability-gauge-wrap" class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3 space-y-2 text-xs"></div>
+
+          <!-- PREDICTED BEHAVIOR EFFECTS -->
+          <div class="space-y-2 text-xs">
+            <div class="font-semibold text-[var(--foreground)]">Live Predicted Behavioral Impact</div>
+            <div id="tuning-predictions-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
+          </div>
+
+          <!-- GENERATED AGENT GUIDANCE PROMPT -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3 space-y-2 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold text-[var(--foreground)]">Auto-Research Agent Guidance Prompt</span>
+              <button id="btn-copy-prompt" type="button" class="px-3 py-1 rounded-md border font-medium pill-active">Copy Guidance Prompt for Auto-Research Agent</button>
+            </div>
+            <label class="block space-y-1">
+              <span class="text-[var(--muted-foreground)]">Optional behavior note you observed:</span>
+              <input id="inp-observed-note" type="text" placeholder="e.g. chimps wandered too close to snake corridors on day 2" class="w-full px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] text-xs text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+            </label>
+            <textarea id="generated-prompt-box" rows="5" readonly class="w-full p-2.5 rounded-lg border border-[var(--border)] bg-[var(--card)] font-mono text-xs text-[var(--foreground)] leading-relaxed"></textarea>
+            <div id="copy-status-msg" class="text-xs font-medium" style="color:var(--success);"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- IF YOU SEE X -> TURN Y LEVER TROUBLESHOOTING CARDS -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-[var(--foreground)]">Practical Handbook: "If You See X Behavior &rarr; Adjust Y Lever"</h3>
+            <p class="text-xs text-[var(--muted-foreground)]">Click any scenario card to highlight its lever or test it in the studio above.</p>
+          </div>
+          <input id="troubleshoot-search" type="search" placeholder="Filter symptoms (e.g. snake, sleep, fight, elder)..." class="px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)] placeholder:text-[var(--placeholder)] w-64 max-w-full" />
+        </div>
+        <div id="troubleshoot-cards-grid" class="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs"></div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 4: PUBLISHED SCIENCE & V11 AUTO-RESEARCH AGENT ROADMAP          -->
+    <!-- =================================================================== -->
+    <section id="tab-science" class="hidden space-y-4">
+      <!-- PRIOR-ART TIMELINE & 4 RESEARCH TRADITIONS -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">30 Years of Published Science Behind ChimpBench v11</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Digital hormones, primate affective models, sleep replay, and relational memory graphs all stand on verified literature (38 citations in <span class="font-mono">06-prior-art-neurosymbolic-bio.md</span>).</p>
+          </div>
+          <span class="badge-chip font-mono">v9/v10 Evaluated · v11 Pending Integration</span>
+        </div>
+
+        <!-- INTERACTIVE SVG TIMELINE (1983 -> 2025) -->
+        <div id="science-timeline-wrap" class="w-full overflow-x-auto bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3"></div>
+
+        <!-- CROSS-TRADITION COMPARATIVE MATRIX -->
+        <div class="w-full overflow-x-auto">
+          <table class="w-full min-w-[780px] text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 pr-3 font-semibold">Research Tradition</th>
+                <th class="py-2 px-2 font-semibold">Landmark Verified Papers</th>
+                <th class="py-2 px-2 font-semibold">Hormone ODEs &amp; Stability</th>
+                <th class="py-2 px-2 font-semibold">Plasticity / Sleep</th>
+                <th class="py-2 px-2 font-semibold">Symbolic Graph / SME</th>
+                <th class="py-2 pl-2 font-semibold">RL &amp; Primate Ethology Status</th>
+              </tr>
+            </thead>
+            <tbody id="prior-art-matrix-body" class="divide-y divide-[var(--card-border)]"></tbody>
+          </table>
+        </div>
+
+        <!-- HONEST ESTABLISHED VS RARE VS PENDING AUDIT -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 space-y-1.5">
+            <div class="font-semibold" style="color:var(--chart-2);">Established Building Blocks</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">Hormonal robot control (Cañamero 1997; Neal &amp; Timmis 2003), primate dominance &amp; affective ABMs (Hemelrijk 1999 DomWorld; Evers et al. 2014 EMO-model), neuromodulatory RL (Doya 2002; Bach 2009 MicroPsi), tag-trigger STC (Clopath et al. 2008), sleep-like AI replay (Tadros et al. 2022), HRL (Keramati &amp; Gutkin 2014), SME (Falkenhainer et al. 1989), and temporal agent graphs (HippoRAG 2024; Zep 2025).</p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 space-y-1.5">
+            <div class="font-semibold" style="color:var(--primary);">Rare Integrative Contribution</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">Fusing a single-source-of-truth 21-signal Sapolsky primate ODE constellation (<span class="font-mono">max Re(&lambda;)=0.6674</span>, 5 lifespan profiles) directly onto a 4-tier LadybugDB SME analogy graph with STC, D1/D2, eCB fear renewal, and non-erasing SHY hazard protection — verified end-to-end by an executable suite.</p>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 space-y-1.5">
+            <div class="font-semibold" style="color:var(--warning);">Honest Status: Pending Integration</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed"><strong>v9/v10</strong> (`d1-Omni-2B` + LadybugDB) are implemented and evaluated. <strong>v11's bio/SME layer is specified and verified in isolation</strong>; exact numeric edge weights are calibrated modeling assumptions whose real RL payoff must be earned via staged <span class="font-mono">v11a &rarr; v11d</span> ablation.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- V11A -> V11D AUTO-RESEARCH AGENT PLAYBOOK & GUARDRAILS -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">v11 Auto-Research Agent Roadmap (v11a &rarr; v11d) &amp; Hard Guardrails</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">Operational contract from <span class="font-mono">07-LEARNING-AND-AUTORESEARCH-GUIDE.md</span> §7 for autonomous engineering and RL agents.</p>
+          </div>
+          <span class="badge-chip font-mono" style="border-color:var(--error); color:var(--error);">Zero Held-Out Leakage</span>
+        </div>
+
+        <div id="roadmap-stages-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs"></div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+          <!-- INTERACTIVE PRE-ROLLOUT CHECKLIST -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-[var(--foreground)]">Mandatory Pre-Rollout Checklist</span>
+              <span id="checklist-progress" class="font-mono text-[var(--primary)]">0 / 5 checked</span>
+            </div>
+            <div id="agent-checklist-rows" class="space-y-2"></div>
+          </div>
+
+          <!-- MUTABLE AXES VS HARD GUARDRAILS -->
+          <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 space-y-2.5">
+            <div class="font-semibold text-[var(--foreground)]">Mutable Search Space vs. Non-Negotiable Guardrails</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 space-y-1">
+                <div class="font-semibold" style="color:var(--success);">Allowed Single-Axis Edits</div>
+                <ul class="list-disc pl-4 space-y-1 text-[var(--muted-foreground)]">
+                  <li>Fusion caps <span class="font-mono">&lambda;_thr &isin; [0.5, 1.1]</span>, <span class="font-mono">&lambda;_delib &isin; [0, 0.45]</span></li>
+                  <li>Plasticity rates <span class="font-mono">&eta;_D1, &eta;_D2, &eta;_ext</span>, <span class="font-mono">kappa_threat</span></li>
+                  <li>SME threshold <span class="font-mono">&theta;_SME &isin; [0.65, 0.85]</span></li>
+                  <li>Bounded JSON edge tweaks passing <span class="font-mono">verify_constellation.py</span></li>
+                  <li>MPO LR, KL anchor, Ridge critic horizon <span class="font-mono">4–6h</span></li>
+                </ul>
+              </div>
+              <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 space-y-1">
+                <div class="font-semibold" style="color:var(--error);">Strictly Forbidden</div>
+                <ul class="list-disc pl-4 space-y-1 text-[var(--muted-foreground)]">
+                  <li>NEVER read held-out targets in <span class="font-mono">data/targets.json</span> (fitted allowlist: <span class="font-mono">T-ACT-2</span>, <span class="font-mono">T-PTY-1</span>)</li>
+                  <li>NEVER read <span class="font-mono">candidate.score</span> or <span class="font-mono">candidate.reason</span></li>
+                  <li>NEVER edit <span class="font-mono">src/sim/</span>, <span class="font-mono">src/field/</span>, or <span class="font-mono">src/compare/</span></li>
+                  <li>NEVER add hard-coded range multipliers or skip <span class="font-mono">max Re(&lambda;) &le; 0.85</span></li>
+                  <li>NEVER keep a degrading step (monotonic rollback + AdamW reset)</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FOOTER -->
+    <footer class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3.5 text-xs text-[var(--muted-foreground)] flex flex-wrap items-center justify-between gap-2">
+      <span>Source of truth: <span class="font-mono text-[var(--foreground)]">bio_constellation_graph.json</span> (v11.1.0), <span class="font-mono">06-prior-art-neurosymbolic-bio.md</span>, and <span class="font-mono">07-LEARNING-AND-AUTORESEARCH-GUIDE.md</span>.</span>
+      <span class="font-mono">Numerical weights are calibrated modeling assumptions graded by evidence_tier.</span>
+    </footer>
+  </div>
+
+  <!-- SLIDE-OVER SEARCHABLE ASD-100 GLOSSARY DRAWER -->
+  <div id="glossary-backdrop" class="drawer-backdrop"></div>
+  <aside id="glossary-drawer" class="glossary-drawer bg-[var(--card)] border-l border-[var(--border)] p-4 flex flex-col gap-3 shadow-2xl" aria-label="ASD-100 Plain-English Glossary">
+    <div class="flex items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
+      <div>
+        <h2 class="text-sm font-semibold text-[var(--foreground)]">ASD-100 Plain-English Glossary</h2>
+        <p class="text-xs text-[var(--muted-foreground)]">All 26 key biological, graph, and safety terms.</p>
+      </div>
+      <button id="btn-close-glossary" type="button" class="px-2.5 py-1 rounded-md border text-xs pill-idle">Close</button>
+    </div>
+
+    <input id="drawer-glossary-search" type="search" placeholder="Search 26 terms..." class="w-full px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)] placeholder:text-[var(--placeholder)]" />
+
+    <div class="flex flex-wrap items-center gap-1.5 text-xs">
+      <button type="button" data-gl-cat="all" class="gl-cat-btn px-2 py-0.5 rounded border pill-active">All (26)</button>
+      <button type="button" data-gl-cat="hormones" class="gl-cat-btn px-2 py-0.5 rounded border pill-idle">Hormones</button>
+      <button type="button" data-gl-cat="brain" class="gl-cat-btn px-2 py-0.5 rounded border pill-idle">Brain</button>
+      <button type="button" data-gl-cat="memory" class="gl-cat-btn px-2 py-0.5 rounded border pill-idle">Memory</button>
+      <button type="button" data-gl-cat="safety" class="gl-cat-btn px-2 py-0.5 rounded border pill-idle">Safety</button>
+    </div>
+
+    <div id="glossary-list-body" class="flex-1 overflow-y-auto space-y-2 pr-1 text-xs"></div>
+  </aside>
+
+  <script>
+  (function () {
+    "use strict";
+
+    // =========================================================================
+    // 1. EMBEDDED COMPACT GRAPH FOR REAL LIVE EIGENVALUE & TUNING MATH
+    // =========================================================================
+    const COMPACT_GRAPH = {"schema_version":"11.1.0","modeling_disclaimer":"All numerical edge weights, biases, thresholds, and lifespan parameter magnitudes in this file are calibrated modeling assumptions chosen to preserve published physiological directionality, timescale ordering, and linearized local stability (max Re(lambda) <= 0.85), NOT directly measured biochemical rate constants. Every node and edge carries an explicit evidence_tier indicating its empirical substrate.","nodes":[{"id":"energy_reserves","label":"Energy Reserves & Blood Glucose","layer":1,"category":"sensor","pillar":"metabolic","timescale":"mins","evidence_tier":"primate_field","decay_half_life_h":0.75,"plain_summary":"Tracks circulating blood glucose and slower fat/glycogen reserves that power foraging, travel, and survival."},{"id":"gut_fill","label":"Foregut & Hindgut Distension","layer":1,"category":"sensor","pillar":"metabolic","timescale":"mins","evidence_tier":"primate_lab","decay_half_life_h":1.25,"plain_summary":"Measures mechanical fullness of stomach and hindgut, capturing the Wrangham gut-ceiling bottleneck on bulky fibrous fallback leaves."},{"id":"plasma_osmolality","label":"Plasma Osmolality & Thermal/Volume Load","layer":1,"category":"sensor","pillar":"metabolic","timescale":"mins","evidence_tier":"primate_field","decay_half_life_h":0.5,"plain_summary":"Reflects cellular dehydration, midday heat loss, and fluid depletion; lowered by drinking water or eating juicy ripe fruit."},{"id":"circadian_light","label":"Daylight Irradiance (ipRGC)","layer":1,"category":"sensor","pillar":"metabolic","timescale":"hrs","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.25,"plain_summary":"Detects tropical daylight versus dusk and darkness to entrain the SCN circadian clock and acutely suppress pineal melatonin."},{"id":"sleep_wake_load","label":"Cumulative Wake Duration & Neural Load","layer":1,"category":"sensor","pillar":"metabolic","timescale":"hrs","evidence_tier":"rodent_mechanistic","decay_half_life_h":1.0,"plain_summary":"Tracks how long the chimpanzee has been awake and metabolically active since dawn, driving Process S adenosine buildup."},{"id":"acute_threat_cue","label":"Acute Threat, Predator & Injury Cues","layer":1,"category":"sensor","pillar":"stress_social","timescale":"1s","evidence_tier":"primate_field","decay_half_life_h":0.15,"plain_summary":"Captures immediate hazards like camouflaged vipers, predators, hostile border strangers, physical injury, and solitary vulnerability."},{"id":"social_bonding_cue","label":"Social Affiliation & Grooming Touch","layer":1,"category":"sensor","pillar":"stress_social","timescale":"mins","evidence_tier":"primate_field","decay_half_life_h":0.75,"plain_summary":"Senses comforting bonded allies, reciprocal grooming touch, food sharing, and post-conflict reconciliation or third-party consolation."},{"id":"hierarchy_challenge_cue","label":"Dominance Tension & Contest Cues","layer":1,"category":"sensor","pillar":"stress_social","timescale":"hrs","evidence_tier":"primate_field","decay_half_life_h":1.5,"plain_summary":"Tracks dominance hierarchy pressure: unacknowledged dominants, fights won or lost, alpha defense burden, and mating competition."},{"id":"novelty_rpe_cue","label":"Novelty & Drive-Reduction RPE","layer":1,"category":"sensor","pillar":"plasticity_memory","timescale":"1s","evidence_tier":"primate_lab","decay_half_life_h":0.1,"plain_summary":"Compares realized physiological relief to expectation — signaling unexpected fruit windfalls, surprise empty trees, or unfamiliar places and peers."},{"id":"reproductive_care_cue","label":"Lactation, Nursing & Infant Proximity","layer":1,"category":"sensor","pillar":"plasticity_memory","timescale":"days","evidence_tier":"primate_field","decay_half_life_h":6.0,"plain_summary":"Encodes active lactation, suckling, and dependent-infant carrying status, driving maternal prolactin/oxytocin and energetic demand."},{"id":"insulin","label":"Insulin","layer":2,"category":"hormone","pillar":"metabolic","timescale":"mins","evidence_tier":"primate_field","decay_half_life_h":0.75,"plain_summary":"Rises after eating sugary ripe fruit to store glucose and signal meal satiety; chronic allostatic load and sleep debt blunt its effectiveness."},{"id":"ghrelin","label":"Acyl-Ghrelin","layer":2,"category":"hormone","pillar":"metabolic","timescale":"hrs","evidence_tier":"rodent_mechanistic","decay_half_life_h":1.5,"plain_summary":"The stomach's hunger-initiation hormone: surges when the gut is empty and energy dips, firing up foraging urgency and food-seeking dopamine."},{"id":"leptin","label":"Leptin","layer":2,"category":"hormone","pillar":"metabolic","timescale":"days","evidence_tier":"rodent_mechanistic","decay_half_life_h":36.0,"plain_summary":"A slow multi-day gauge of stored fat reserves that keeps hunger calm when well-fed and amplifies foraging drive during lean periods or lactation."},{"id":"cck_glp1","label":"CCK & GLP-1 (Gut Satiety)","layer":2,"category":"hormone","pillar":"metabolic","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.6,"plain_summary":"Fast gut-wall satiety hormones that stop a meal once the stomach and hindgut fill up — explaining why bulky fallback leaves force a pause before energy recovers."},{"id":"avp_osmotic","label":"Systemic AVP (ADH) & RAAS Angiotensin II","layer":2,"category":"hormone","pillar":"metabolic","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.75,"plain_summary":"Systemic water-saving ADH and blood-volume RAAS hormones that conserve kidney water and drive hypovolemic thirst when dehydrated or injured (separate from social AVP)."},{"id":"melatonin","label":"Melatonin","layer":2,"category":"hormone","pillar":"metabolic","timescale":"hrs","evidence_tier":"primate_lab","decay_half_life_h":0.75,"plain_summary":"The biological darkness hormone suppressed rapidly by daylight and gated by the SCN at dusk to quiet daytime wakefulness and open the sleep gate."},{"id":"cortisol_acute","label":"Acute Cortisol (HPA Axis)","layer":2,"category":"hormone","pillar":"stress_social","timescale":"hrs","evidence_tier":"primate_field","decay_half_life_h":1.25,"plain_summary":"Follows a dawn awakening peak and surges during crises to mobilize glucose and sharpen emotional threat memory, self-limited by triple-tier GR feedback and social buffering."},{"id":"allostatic_load","label":"Chronic Allostatic Load","layer":2,"category":"state_integrator","pillar":"stress_social","timescale":"days","evidence_tier":"primate_field","decay_half_life_h":72.0,"plain_summary":"A slow multi-day stress wear-and-tear integrator (not a secreted hormone) that builds during prolonged unbuffered cortisol overload and recovers over days of safe sleep and ally bonding."},{"id":"oxytocin","label":"Oxytocin (Parochial Social)","layer":2,"category":"hormone","pillar":"stress_social","timescale":"mins","evidence_tier":"primate_field","decay_half_life_h":0.65,"plain_summary":"A context-gated social cohesion hormone: deepens grooming trust and buffers cortisol with allies, and during border threats rallies in-group solidarity while quieting internal squabbling."},{"id":"testosterone","label":"Testosterone (Challenge HPG)","layer":2,"category":"hormone","pillar":"stress_social","timescale":"hrs","evidence_tier":"primate_field","decay_half_life_h":6.0,"plain_summary":"Follows the Challenge Hypothesis: surges during rank instability, estrous competition, and wins (saturating via 1-T) and drops after defeats or high cortisol, amplifying context-appropriate status behavior."},{"id":"prolactin","label":"Prolactin (Maternal Care)","layer":2,"category":"hormone","pillar":"plasticity_memory","timescale":"days","evidence_tier":"rodent_mechanistic","decay_half_life_h":12.0,"plain_summary":"Driven by active lactation and nursing to sustain maternal care, heighten protective infant vigilance, and conserve energy by curbing risky exploration."},{"id":"orexin","label":"Orexin / Hypocretin","layer":2,"category":"neuromodulator","pillar":"metabolic","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.5,"plain_summary":"The master bridge between hunger, threat arousal, and daytime wakefulness: stabilizes waking alertness and mobilizes foraging travel."},{"id":"adenosine","label":"Extracellular Adenosine (Process S)","layer":2,"category":"neuromodulator","pillar":"metabolic","timescale":"hrs","evidence_tier":"rodent_mechanistic","decay_half_life_h":4.0,"plain_summary":"Chemical sleep pressure accumulating across waking hours via sleep_wake_load, dimming alertness and prefrontal control until cleared during overnight nest sleep."},{"id":"adrenaline_ne","label":"Adrenaline & LC-NE","layer":2,"category":"neuromodulator","pillar":"stress_social","timescale":"1s","evidence_tier":"primate_lab","decay_half_life_h":0.08,"plain_summary":"Fast fight-or-flight alarm and adaptive-gain signal: moderate tone sharpens focus, whereas sudden threat surges switch the brain from calm planning to instant survival reflexes."},{"id":"dopamine","label":"Dopamine (Tonic Wanting + Phasic RPE)","layer":2,"category":"neuromodulator","pillar":"plasticity_memory","timescale":"1s","evidence_tier":"primate_lab","decay_half_life_h":0.5,"plain_summary":"Encodes motivated 'wanting' (tonic) and surprise-based teaching errors (phasic RPE) — NEVER crude pleasure: bursts drive D1-Go LTP while dips drive D2-NoGo avoidance."},{"id":"serotonin","label":"Serotonin (5-HT)","layer":2,"category":"neuromodulator","pillar":"stress_social","timescale":"hrs","evidence_tier":"primate_lab","decay_half_life_h":3.0,"plain_summary":"The brain's impulse brake and social patience modulator: supports calm alliance-building and behavioral restraint, while chronic stress depletion fuels impulsive escalation."},{"id":"beta_endorphin","label":"Beta-Endorphin (Mu-Opioid)","layer":2,"category":"neuromodulator","pillar":"stress_social","timescale":"mins","evidence_tier":"primate_lab","decay_half_life_h":0.75,"plain_summary":"The social-touch comfort and hedonic 'liking' opioid: released by grooming, consolation, and sweet ripe fruit to soothe pain, buffer stress, and cement friendships."},{"id":"avp_social","label":"Central Limbic AVP (V1aR)","layer":2,"category":"neuromodulator","pillar":"stress_social","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":1.0,"plain_summary":"Central vasopressin acting opposite to oxytocin in the amygdala — ramping up territorial border vigilance, rival recognition, and mate or coalition guarding."},{"id":"acetylcholine","label":"Acetylcholine (ACh Switch)","layer":2,"category":"neuromodulator","pillar":"plasticity_memory","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.25,"plain_summary":"Acts like a memory read/write switch: stays high while awake to record fresh experiences, then drops during deep SWS sleep so the hippocampus can replay and generalize them."},{"id":"endocannabinoid","label":"Endocannabinoids (eCB / CB1)","layer":2,"category":"neuromodulator","pillar":"plasticity_memory","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.25,"plain_summary":"On-demand retrograde messengers that help the brain extinguish outdated fears during safe revisits or post-conflict reconciliation without erasing the underlying lesson."},{"id":"bdnf","label":"BDNF (Neurotrophic Gate)","layer":2,"category":"neuromodulator","pillar":"plasticity_memory","timescale":"days","evidence_tier":"rodent_mechanistic","decay_half_life_h":24.0,"plain_summary":"A biological fertilizer for synaptic growth setting how strongly new memories and schemas can be wired — highest in juveniles, lower in elders, and suppressed by chronic stress."},{"id":"arc_hypothalamus","label":"Arcuate Nucleus (AgRP vs. POMC)","layer":3,"category":"circuit","pillar":"metabolic","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.2,"plain_summary":"The central appetite balance beam weighing ghrelin and stress-recovery NPY cues against leptin, insulin, glucose, and gut-fill satiety brakes, dipping immediately upon sighting ripe fruit."},{"id":"sfo_ovlt_thirst","label":"SFO / OVLT / MnPO Thirst Hub","layer":3,"category":"circuit","pillar":"metabolic","timescale":"1s","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.05,"plain_summary":"Detects cellular dehydration, volume loss, and dusk SCN pre-sleep water need, then quenches thirst within seconds of drinking before gut absorption finishes."},{"id":"scn_clock","label":"SCN Circadian Pacemaker (Process C)","layer":3,"category":"circuit","pillar":"metabolic","timescale":"hrs","evidence_tier":"primate_lab","decay_half_life_h":1.0,"plain_summary":"The 24-hour endogenous biological clock entrained by daylight that drives daytime wakefulness, the dawn cortisol awakening surge, dusk anticipatory thirst, and nocturnal melatonin timing."},{"id":"vlpo_sleep_switch","label":"VLPO Sleep Flip-Flop Switch","layer":3,"category":"circuit","pillar":"metabolic","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.3,"plain_summary":"A bistable sleep switch flipping cleanly ON when dusk melatonin and Process S adenosine overcome daytime SCN, orexin, and threat arousal, triggering glymphatic cleanup and sleep replay."},{"id":"dlpfc_vmpfc","label":"dlPFC / vmPFC Executive Gate","layer":3,"category":"circuit","pillar":"integrative","timescale":"1s","evidence_tier":"primate_lab","decay_half_life_h":0.05,"plain_summary":"The reflective planner, impulse regulator, and extinction controller: shines under calm alertness to use relational analogies, but yields to amygdala/striatal reflexes under severe stress or sleep debt."},{"id":"amygdala_bla_cea","label":"Amygdala (BLA Salience & CeA Threat)","layer":3,"category":"circuit","pillar":"stress_social","timescale":"1s","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.05,"plain_summary":"The rapid danger detector and emotional highlighter: triggers instant escape reflexes and stamps unforgettable hazard tags even on zero-injury near-misses, while calmed by allies and prefrontal control."},{"id":"hippocampus","label":"Hippocampus (Episodic Maps & GR Brake)","layer":3,"category":"circuit","pillar":"plasticity_memory","timescale":"1s","evidence_tier":"primate_lab","decay_half_life_h":0.25,"plain_summary":"Builds flexible episodic and relational maps of trees, routes, and social allies — sharpened by moderate excitement, impaired by chronic stress, and acting as a critical glucocorticoid brake on cortisol."},{"id":"dorsal_striatum","label":"Dorsal Striatum (D1/D2 Habit & Stress Shift)","layer":3,"category":"circuit","pillar":"plasticity_memory","timescale":"1s","evidence_tier":"human","decay_half_life_h":0.25,"plain_summary":"Wires fast stimulus-response 'Go' and 'No-Go' habits — unlike the hippocampus, acute and chronic stress ENHANCE striatal habit dominance ('from thinking to doing')."},{"id":"hunger_foraging_drive","label":"Hunger & Fruit-Foraging Drive","layer":3,"category":"drive","pillar":"metabolic","timescale":"mins","evidence_tier":"primate_field","decay_half_life_h":0.5,"plain_summary":"Motivates purposeful travel to ripe fruit crowns and active feeding while diverting away from depleted crowns or low-yield fallback leaves hitting the gut ceiling."},{"id":"thirst_hydration_drive","label":"Thirst & Hydration Drive","layer":3,"category":"drive","pillar":"metabolic","timescale":"mins","evidence_tier":"rodent_mechanistic","decay_half_life_h":0.35,"plain_summary":"Drives urgent travel to streams or selection of juicy ripe fruit during midday heat and dry spells, plus pre-sleep dusk drinking."},{"id":"sleep_nesting_drive","label":"Dusk Nesting & Sleep Drive","layer":3,"category":"drive","pillar":"metabolic","timescale":"hrs","evidence_tier":"primate_field","decay_half_life_h":0.5,"plain_summary":"Builds sharply at dusk as darkness and sleep pressure converge, driving canopy nest building for safe, high-intensity overnight restoration."},{"id":"fear_vigilance_drive","label":"Fear, Escape & Vigilance Drive","layer":3,"category":"drive","pillar":"stress_social","timescale":"1s","evidence_tier":"primate_field","decay_half_life_h":0.2,"plain_summary":"Triggers immediate snake evasion, alert calls for ignorant allies, small-party retreat from strangers, and heightened maternal or solitary caution."},{"id":"affiliation_grooming_drive","label":"Affiliation, Coalition Cohesion & Reconciliation Drive","layer":3,"category":"drive","pillar":"stress_social","timescale":"mins","evidence_tier":"primate_field","decay_half_life_h":1.0,"plain_summary":"Motivates reciprocal grooming, consolation, reconciliation, and — during intergroup border threats — tight in-group party cohesion and ally solidarity."},{"id":"status_competition_drive","label":"Status Maintenance & Territorial Defense Drive","layer":3,"category":"drive","pillar":"stress_social","timescale":"hrs","evidence_tier":"primate_field","decay_half_life_h":1.5,"plain_summary":"Channels Challenge-Hypothesis testosterone and central AVP into status displays, mate guarding, or territorial defense — braked by serotonin and quieted within-group by out-group oxytocin."},{"id":"exploration_curiosity_drive","label":"Exploration & Novelty Ranging Drive","layer":3,"category":"drive","pillar":"plasticity_memory","timescale":"mins","evidence_tier":"primate_lab","decay_half_life_h":0.75,"plain_summary":"Powers search for unfamiliar fruiting trees and adolescent risk/dispersal ranging — narrowing naturally during lactation or elderhood without hard-coded range caps."},{"id":"mem_episode","label":"L4.1 Episode & BioStateSnapshot","layer":4,"category":"memory_layer","pillar":"plasticity_memory","timescale":"1s","evidence_tier":"rodent_mechanistic","decay_half_life_h":1.5,"plain_summary":"Fast waking snapshots recording what happened, where, with whom, and the full endocrine state (both da_tonic and da_phasic) — tagged briefly for retroactive +-2.5h STC capture."},{"id":"mem_entity","label":"L4.2 Entity & Relational Graph (Place / Peer)","layer":4,"category":"memory_layer","pillar":"plasticity_memory","timescale":"hrs","evidence_tier":"primate_lab","decay_half_life_h":24.0,"plain_summary":"Personal dossiers AND typed relational links among specific fruit trees, corridors, and peers (OUTRANKS, ALLIED_WITH, EN_ROUTE_TO) updated by experience and reconsolidation."},{"id":"mem_schema_analogy","label":"L4.3 Typed Relational Schema & SME Analogy","layer":4,"category":"memory_layer","pillar":"plasticity_memory","timescale":"days","evidence_tier":"modeling_assumption","decay_half_life_h":168.0,"plain_summary":"Typed relational motif blueprints extracted during SWS sleep (like 'rival's ally -> proxy retaliation risk') that align role-consistently onto brand-new individuals or corridors via Structure-Mapping."},{"id":"mem_policy_rule","label":"L4.4 PolicyRule Priors (Go/NoGo/Ext + SHY)","layer":4,"category":"memory_layer","pillar":"plasticity_memory","timescale":"hrs","evidence_tier":"modeling_assumption","decay_half_life_h":48.0,"plain_summary":"Context- and hormone-conditioned action preferences split into striatal Go/NoGo weights plus vmPFC extinction — updated by both RPEs and zero-injury near-misses, with non-erasing nightly SHY renormalization."}],"edges":[{"source":"energy_reserves","target":"insulin","sign":"+","weight":0.68,"gate":"linear","evidence_tier":"primate_field"},{"source":"energy_reserves","target":"ghrelin","sign":"-","weight":-0.52,"gate":"linear","evidence_tier":"human"},{"source":"energy_reserves","target":"leptin","sign":"+","weight":0.8,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"energy_reserves","target":"cortisol_acute","sign":"-","weight":-0.35,"gate":"energy_deficit_below_055","evidence_tier":"primate_field"},{"source":"energy_reserves","target":"arc_hypothalamus","sign":"-","weight":-0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"gut_fill","target":"energy_reserves","sign":"~","weight":0.55,"gate":"food_density_yield","evidence_tier":"primate_field"},{"source":"gut_fill","target":"cck_glp1","sign":"+","weight":0.85,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"gut_fill","target":"ghrelin","sign":"-","weight":-0.45,"gate":"linear","evidence_tier":"human"},{"source":"plasma_osmolality","target":"sfo_ovlt_thirst","sign":"+","weight":0.82,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"plasma_osmolality","target":"avp_osmotic","sign":"+","weight":0.8,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"circadian_light","target":"scn_clock","sign":"+","weight":0.65,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"circadian_light","target":"melatonin","sign":"-","weight":-0.6,"gate":"linear","evidence_tier":"human"},{"source":"circadian_light","target":"acetylcholine","sign":"+","weight":0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"sleep_wake_load","target":"adenosine","sign":"+","weight":0.72,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"vlpo_sleep_switch","target":"sleep_wake_load","sign":"-","weight":-0.8,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"reproductive_care_cue","target":"prolactin","sign":"+","weight":0.82,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"reproductive_care_cue","target":"oxytocin","sign":"+","weight":0.12,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"acute_threat_cue","target":"adrenaline_ne","sign":"+","weight":0.85,"gate":"linear","evidence_tier":"primate_lab"},{"source":"acute_threat_cue","target":"amygdala_bla_cea","sign":"+","weight":0.55,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"acute_threat_cue","target":"cortisol_acute","sign":"+","weight":0.55,"gate":"linear","evidence_tier":"primate_field"},{"source":"acute_threat_cue","target":"orexin","sign":"+","weight":0.22,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"acute_threat_cue","target":"oxytocin","sign":"~","weight":0.42,"gate":"out_group","evidence_tier":"primate_field"},{"source":"acute_threat_cue","target":"avp_social","sign":"+","weight":0.52,"gate":"out_group","evidence_tier":"rodent_mechanistic"},{"source":"social_bonding_cue","target":"oxytocin","sign":"+","weight":0.58,"gate":"in_group","evidence_tier":"primate_field"},{"source":"social_bonding_cue","target":"beta_endorphin","sign":"+","weight":0.72,"gate":"linear","evidence_tier":"primate_lab"},{"source":"social_bonding_cue","target":"serotonin","sign":"+","weight":0.22,"gate":"linear","evidence_tier":"primate_lab"},{"source":"social_bonding_cue","target":"endocannabinoid","sign":"+","weight":0.52,"gate":"safe_reexposure","evidence_tier":"rodent_mechanistic"},{"source":"hierarchy_challenge_cue","target":"testosterone","sign":"~","weight":0.38,"gate":"challenge_win_loss","evidence_tier":"primate_field"},{"source":"hierarchy_challenge_cue","target":"cortisol_acute","sign":"~","weight":0.42,"gate":"nonmonotonic_rank","evidence_tier":"primate_field"},{"source":"hierarchy_challenge_cue","target":"avp_social","sign":"+","weight":0.2,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"novelty_rpe_cue","target":"dopamine","sign":"+","weight":0.22,"gate":"linear","evidence_tier":"primate_lab"},{"source":"novelty_rpe_cue","target":"acetylcholine","sign":"+","weight":0.26,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"novelty_rpe_cue","target":"bdnf","sign":"+","weight":0.1,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"insulin","target":"energy_reserves","sign":"-","weight":-0.45,"gate":"linear","evidence_tier":"human"},{"source":"cck_glp1","target":"insulin","sign":"+","weight":0.25,"gate":"linear","evidence_tier":"human"},{"source":"ghrelin","target":"orexin","sign":"+","weight":0.35,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"ghrelin","target":"dopamine","sign":"+","weight":0.28,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"leptin","target":"orexin","sign":"-","weight":-0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"leptin","target":"dopamine","sign":"-","weight":-0.24,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"insulin","target":"dopamine","sign":"-","weight":-0.2,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"orexin","target":"adrenaline_ne","sign":"+","weight":0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"orexin","target":"dopamine","sign":"+","weight":0.22,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"orexin","target":"acetylcholine","sign":"+","weight":0.22,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"adenosine","target":"orexin","sign":"-","weight":-0.4,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"adenosine","target":"cortisol_acute","sign":"+","weight":0.2,"gate":"linear","evidence_tier":"human"},{"source":"adenosine","target":"insulin","sign":"-","weight":-0.15,"gate":"insulin_ir_term","evidence_tier":"human"},{"source":"adenosine","target":"serotonin","sign":"-","weight":-0.18,"gate":"linear","evidence_tier":"human"},{"source":"avp_osmotic","target":"plasma_osmolality","sign":"-","weight":-0.45,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"avp_osmotic","target":"cortisol_acute","sign":"+","weight":0.18,"gate":"threshold_035","evidence_tier":"rodent_mechanistic"},{"source":"adrenaline_ne","target":"energy_reserves","sign":"+","weight":0.4,"gate":"linear","evidence_tier":"human"},{"source":"adrenaline_ne","target":"insulin","sign":"-","weight":-0.32,"gate":"linear","evidence_tier":"human"},{"source":"cortisol_acute","target":"energy_reserves","sign":"+","weight":0.35,"gate":"linear","evidence_tier":"human"},{"source":"cortisol_acute","target":"cortisol_acute","sign":"-","weight":-0.35,"gate":"gr_self_feedback","evidence_tier":"primate_field"},{"source":"cortisol_acute","target":"allostatic_load","sign":"+","weight":0.55,"gate":"allostatic_excess_038","evidence_tier":"primate_field"},{"source":"cortisol_acute","target":"testosterone","sign":"-","weight":-0.42,"gate":"linear","evidence_tier":"primate_field"},{"source":"cortisol_acute","target":"arc_hypothalamus","sign":"+","weight":0.18,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"allostatic_load","target":"cortisol_acute","sign":"+","weight":0.12,"gate":"allostatic_excess","evidence_tier":"primate_field"},{"source":"allostatic_load","target":"bdnf","sign":"-","weight":-0.45,"gate":"allostatic_excess","evidence_tier":"rodent_mechanistic"},{"source":"allostatic_load","target":"insulin","sign":"-","weight":-0.35,"gate":"insulin_ir_term","evidence_tier":"human"},{"source":"allostatic_load","target":"serotonin","sign":"-","weight":-0.32,"gate":"allostatic_excess","evidence_tier":"primate_field"},{"source":"oxytocin","target":"cortisol_acute","sign":"-","weight":-0.26,"gate":"in_group_threat_attenuated","evidence_tier":"primate_field"},{"source":"oxytocin","target":"allostatic_load","sign":"-","weight":-0.18,"gate":"in_group","evidence_tier":"primate_field"},{"source":"beta_endorphin","target":"cortisol_acute","sign":"-","weight":-0.22,"gate":"threat_attenuated","evidence_tier":"primate_field"},{"source":"beta_endorphin","target":"allostatic_load","sign":"-","weight":-0.12,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"beta_endorphin","target":"adrenaline_ne","sign":"-","weight":-0.2,"gate":"threat_attenuated","evidence_tier":"primate_lab"},{"source":"testosterone","target":"avp_social","sign":"+","weight":0.4,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"testosterone","target":"dopamine","sign":"~","weight":0.18,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"prolactin","target":"oxytocin","sign":"+","weight":0.12,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"prolactin","target":"cortisol_acute","sign":"-","weight":-0.18,"gate":"threat_attenuated","evidence_tier":"rodent_mechanistic"},{"source":"endocannabinoid","target":"cortisol_acute","sign":"-","weight":-0.18,"gate":"threat_attenuated","evidence_tier":"rodent_mechanistic"},{"source":"endocannabinoid","target":"bdnf","sign":"+","weight":0.15,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"ghrelin","target":"arc_hypothalamus","sign":"+","weight":0.55,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"leptin","target":"arc_hypothalamus","sign":"-","weight":-0.42,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"insulin","target":"arc_hypothalamus","sign":"-","weight":-0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"cck_glp1","target":"arc_hypothalamus","sign":"-","weight":-0.55,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"avp_osmotic","target":"sfo_ovlt_thirst","sign":"+","weight":0.3,"gate":"hypovolemic_ang2","evidence_tier":"rodent_mechanistic"},{"source":"scn_clock","target":"sfo_ovlt_thirst","sign":"+","weight":0.22,"gate":"dusk_thirst","evidence_tier":"rodent_mechanistic"},{"source":"scn_clock","target":"cortisol_acute","sign":"+","weight":0.22,"gate":"dawn_car","evidence_tier":"primate_field"},{"source":"scn_clock","target":"melatonin","sign":"-","weight":-0.35,"gate":"linear","evidence_tier":"primate_lab"},{"source":"scn_clock","target":"orexin","sign":"+","weight":0.42,"gate":"linear","evidence_tier":"primate_lab"},{"source":"scn_clock","target":"vlpo_sleep_switch","sign":"-","weight":-0.55,"gate":"linear","evidence_tier":"primate_lab"},{"source":"melatonin","target":"scn_clock","sign":"-","weight":-0.22,"gate":"linear","evidence_tier":"human"},{"source":"melatonin","target":"vlpo_sleep_switch","sign":"+","weight":0.55,"gate":"linear","evidence_tier":"human"},{"source":"adenosine","target":"vlpo_sleep_switch","sign":"+","weight":0.65,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"orexin","target":"vlpo_sleep_switch","sign":"-","weight":-0.45,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"adrenaline_ne","target":"vlpo_sleep_switch","sign":"-","weight":-0.45,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"cortisol_acute","target":"vlpo_sleep_switch","sign":"-","weight":-0.22,"gate":"linear","evidence_tier":"human"},{"source":"vlpo_sleep_switch","target":"adenosine","sign":"-","weight":-0.75,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"vlpo_sleep_switch","target":"acetylcholine","sign":"~","weight":-0.65,"gate":"sws_ach_switch","evidence_tier":"rodent_mechanistic"},{"source":"vlpo_sleep_switch","target":"adrenaline_ne","sign":"-","weight":-0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"vlpo_sleep_switch","target":"allostatic_load","sign":"-","weight":-0.22,"gate":"linear","evidence_tier":"human"},{"source":"vlpo_sleep_switch","target":"cortisol_acute","sign":"-","weight":-0.18,"gate":"linear","evidence_tier":"human"},{"source":"adrenaline_ne","target":"dlpfc_vmpfc","sign":"~","weight":0.45,"gate":"inverted_u_pfc","evidence_tier":"primate_lab"},{"source":"cortisol_acute","target":"dlpfc_vmpfc","sign":"-","weight":-0.26,"gate":"linear","evidence_tier":"primate_lab"},{"source":"allostatic_load","target":"dlpfc_vmpfc","sign":"-","weight":-0.22,"gate":"allostatic_excess","evidence_tier":"rodent_mechanistic"},{"source":"serotonin","target":"dlpfc_vmpfc","sign":"+","weight":0.28,"gate":"linear","evidence_tier":"primate_lab"},{"source":"adenosine","target":"dlpfc_vmpfc","sign":"-","weight":-0.24,"gate":"linear","evidence_tier":"human"},{"source":"adrenaline_ne","target":"amygdala_bla_cea","sign":"+","weight":0.52,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"cortisol_acute","target":"amygdala_bla_cea","sign":"+","weight":0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"allostatic_load","target":"amygdala_bla_cea","sign":"+","weight":0.22,"gate":"allostatic_excess","evidence_tier":"rodent_mechanistic"},{"source":"oxytocin","target":"amygdala_bla_cea","sign":"-","weight":-0.28,"gate":"in_group_threat_attenuated","evidence_tier":"rodent_mechanistic"},{"source":"avp_social","target":"amygdala_bla_cea","sign":"+","weight":0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"adenosine","target":"amygdala_bla_cea","sign":"+","weight":0.16,"gate":"linear","evidence_tier":"human"},{"source":"dlpfc_vmpfc","target":"amygdala_bla_cea","sign":"-","weight":-0.32,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"amygdala_bla_cea","target":"dlpfc_vmpfc","sign":"-","weight":-0.24,"gate":"linear","evidence_tier":"primate_lab"},{"source":"amygdala_bla_cea","target":"cortisol_acute","sign":"+","weight":0.3,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"dlpfc_vmpfc","target":"cortisol_acute","sign":"-","weight":-0.22,"gate":"threat_attenuated","evidence_tier":"rodent_mechanistic"},{"source":"hippocampus","target":"cortisol_acute","sign":"-","weight":-0.28,"gate":"hipp_gr_brake","evidence_tier":"primate_lab"},{"source":"acetylcholine","target":"hippocampus","sign":"~","weight":0.4,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"bdnf","target":"hippocampus","sign":"+","weight":0.42,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"dopamine","target":"hippocampus","sign":"+","weight":0.25,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"cortisol_acute","target":"hippocampus","sign":"~","weight":0.22,"gate":"inverted_u_hipp","evidence_tier":"rodent_mechanistic"},{"source":"allostatic_load","target":"hippocampus","sign":"-","weight":-0.75,"gate":"allostatic_excess","evidence_tier":"rodent_mechanistic"},{"source":"amygdala_bla_cea","target":"hippocampus","sign":"+","weight":0.18,"gate":"inverted_u_hipp_scaled","evidence_tier":"rodent_mechanistic"},{"source":"dopamine","target":"dorsal_striatum","sign":"~","weight":0.5,"gate":"linear","evidence_tier":"primate_lab"},{"source":"cortisol_acute","target":"dorsal_striatum","sign":"+","weight":0.28,"gate":"linear","evidence_tier":"human"},{"source":"allostatic_load","target":"dorsal_striatum","sign":"+","weight":0.25,"gate":"allostatic_excess","evidence_tier":"rodent_mechanistic"},{"source":"adrenaline_ne","target":"dorsal_striatum","sign":"+","weight":0.22,"gate":"linear","evidence_tier":"human"},{"source":"endocannabinoid","target":"dorsal_striatum","sign":"+","weight":0.25,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"amygdala_bla_cea","target":"dorsal_striatum","sign":"+","weight":0.28,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"dlpfc_vmpfc","target":"dorsal_striatum","sign":"-","weight":-0.2,"gate":"linear","evidence_tier":"human"},{"source":"arc_hypothalamus","target":"hunger_foraging_drive","sign":"+","weight":0.72,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"dopamine","target":"hunger_foraging_drive","sign":"+","weight":0.28,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"amygdala_bla_cea","target":"hunger_foraging_drive","sign":"-","weight":-0.18,"gate":"linear","evidence_tier":"primate_field"},{"source":"sfo_ovlt_thirst","target":"thirst_hydration_drive","sign":"+","weight":0.85,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"vlpo_sleep_switch","target":"sleep_nesting_drive","sign":"+","weight":0.88,"gate":"linear","evidence_tier":"primate_field"},{"source":"amygdala_bla_cea","target":"fear_vigilance_drive","sign":"+","weight":0.78,"gate":"linear","evidence_tier":"primate_field"},{"source":"dorsal_striatum","target":"fear_vigilance_drive","sign":"+","weight":0.2,"gate":"linear","evidence_tier":"human"},{"source":"prolactin","target":"fear_vigilance_drive","sign":"+","weight":0.25,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"oxytocin","target":"affiliation_grooming_drive","sign":"+","weight":0.52,"gate":"linear","evidence_tier":"primate_field"},{"source":"beta_endorphin","target":"affiliation_grooming_drive","sign":"+","weight":0.44,"gate":"linear","evidence_tier":"primate_lab"},{"source":"serotonin","target":"affiliation_grooming_drive","sign":"+","weight":0.2,"gate":"linear","evidence_tier":"primate_lab"},{"source":"testosterone","target":"status_competition_drive","sign":"~","weight":0.65,"gate":"dual_hormone_status","evidence_tier":"primate_field"},{"source":"avp_social","target":"status_competition_drive","sign":"+","weight":0.42,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"oxytocin","target":"status_competition_drive","sign":"-","weight":-0.25,"gate":"out_group","evidence_tier":"primate_field"},{"source":"serotonin","target":"status_competition_drive","sign":"-","weight":-0.26,"gate":"linear","evidence_tier":"primate_lab"},{"source":"dopamine","target":"exploration_curiosity_drive","sign":"+","weight":0.46,"gate":"linear","evidence_tier":"primate_lab"},{"source":"orexin","target":"exploration_curiosity_drive","sign":"+","weight":0.26,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"dlpfc_vmpfc","target":"exploration_curiosity_drive","sign":"+","weight":0.2,"gate":"linear","evidence_tier":"primate_lab"},{"source":"fear_vigilance_drive","target":"exploration_curiosity_drive","sign":"-","weight":-0.38,"gate":"linear","evidence_tier":"primate_field"},{"source":"prolactin","target":"exploration_curiosity_drive","sign":"-","weight":-0.32,"gate":"linear","evidence_tier":"primate_field"},{"source":"hippocampus","target":"mem_episode","sign":"+","weight":0.55,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"amygdala_bla_cea","target":"mem_episode","sign":"+","weight":0.42,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"mem_episode","target":"mem_entity","sign":"+","weight":0.55,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"vlpo_sleep_switch","target":"mem_schema_analogy","sign":"+","weight":0.42,"gate":"linear","evidence_tier":"human"},{"source":"mem_entity","target":"mem_schema_analogy","sign":"+","weight":0.38,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_schema_analogy","target":"mem_entity","sign":"+","weight":0.3,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_entity","target":"mem_policy_rule","sign":"+","weight":0.35,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_schema_analogy","target":"mem_policy_rule","sign":"+","weight":0.38,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"dorsal_striatum","target":"mem_policy_rule","sign":"+","weight":0.42,"gate":"linear","evidence_tier":"primate_lab"},{"source":"dlpfc_vmpfc","target":"mem_policy_rule","sign":"~","weight":0.28,"gate":"linear","evidence_tier":"rodent_mechanistic"},{"source":"endocannabinoid","target":"mem_policy_rule","sign":"+","weight":0.25,"gate":"safe_reexposure","evidence_tier":"rodent_mechanistic"},{"source":"mem_policy_rule","target":"hunger_foraging_drive","sign":"~","weight":0.16,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_policy_rule","target":"fear_vigilance_drive","sign":"~","weight":0.18,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_policy_rule","target":"affiliation_grooming_drive","sign":"~","weight":0.16,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_policy_rule","target":"thirst_hydration_drive","sign":"~","weight":0.14,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_policy_rule","target":"sleep_nesting_drive","sign":"~","weight":0.14,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_policy_rule","target":"status_competition_drive","sign":"~","weight":0.16,"gate":"linear","evidence_tier":"modeling_assumption"},{"source":"mem_policy_rule","target":"exploration_curiosity_drive","sign":"~","weight":0.14,"gate":"linear","evidence_tier":"modeling_assumption"}],"lifespan_stages":[{"id":"juvenile","label":"Juvenile (Infancy & Childhood)","age_range_y":"0 – 7 years","summary":"Peak BDNF synaptic plasticity, strong maternal oxytocin attachment, and highest observational learning gain; travels closely with mother while rapidly acquiring foraging skills.","hormone_baselines":{"bdnf":0.95,"dopamine":0.52,"testosterone_male":0.08,"testosterone_female":0.06,"oxytocin":0.55,"prolactin":0.1,"cortisol_acute":0.16,"allostatic_load":0.06,"melatonin_amp":1.05,"serotonin":0.55},"plasticity_modifiers":{"bdnf_ceiling":0.95,"d1_go_gain":1.15,"d2_nogo_gain":0.85,"schema_inertia":0.15,"observational_learning_gain":0.75},"circuit_gating":{"pfc_control_w":0.52,"amygdala_gain":0.85,"gr_feedback_integrity":1.0,"diurnal_cortisol_slope":1.0,"novelty_explore_gain":1.15,"social_selectivity":0.8,"metabolic_water_draw":1.15,"carry_locomotor_cost_mult":1.0},"sex_specific_modifiers":null},{"id":"adolescent","label":"Adolescent (Sex-Specific Dispersal & Risk Profile)","age_range_y":"8 – 13 years","summary":"Chimpanzee-specific adolescent profile: near-adult intertemporal control (smaller PFC myelination gap than humans) paired with heightened risk-seeking, emotional reactivity, and sex-divergent dispersal vs. philopatry.","hormone_baselines":{"bdnf":0.84,"dopamine":0.62,"testosterone_male":0.5,"testosterone_female":0.2,"oxytocin":0.35,"prolactin":0.12,"cortisol_acute":0.22,"allostatic_load":0.12,"melatonin_amp":1.0,"serotonin":0.5},"plasticity_modifiers":{"bdnf_ceiling":0.84,"d1_go_gain":1.32,"d2_nogo_gain":0.82,"schema_inertia":0.3,"observational_learning_gain":0.45},"circuit_gating":{"pfc_control_w":0.68,"amygdala_gain":1.22,"gr_feedback_integrity":0.96,"diurnal_cortisol_slope":1.0,"novelty_explore_gain":1.4,"social_selectivity":0.35,"metabolic_water_draw":1.05,"carry_locomotor_cost_mult":1.0},"sex_specific_modifiers":{"female":{"dispersal_emigration_bias":0.7,"resident_male_protection_affinity":0.6,"status_challenge_bias":0.25,"mechanism":"Adolescent female chimpanzees disperse from their natal community (Stumpf et al., 2009) and associate with resident males as a counterstrategy against resident female aggression (Kahlenberg et al., 2008)."},"male":{"dispersal_emigration_bias":0.05,"philopatry_border_affinity":0.65,"status_challenge_bias":0.75,"mechanism":"Adolescent male chimpanzees remain philopatric in their natal community, gradually entering adult male dominance hierarchies via peripheral contests and pubertal testosterone reactivity (Muller & Wrangham, 2004)."}}},{"id":"prime_adult","label":"Prime Adult","age_range_y":"14 – 34 years","summary":"Fully myelinated dlPFC-amygdala arbitration, balanced D1/D2 plasticity, rapid Tse schema assimilation, and Challenge-Hypothesis testosterone reactivity.","hormone_baselines":{"bdnf":0.72,"dopamine":0.45,"testosterone_male":0.35,"testosterone_female":0.15,"oxytocin":0.3,"prolactin":0.15,"cortisol_acute":0.25,"allostatic_load":0.15,"melatonin_amp":1.0,"serotonin":0.55},"plasticity_modifiers":{"bdnf_ceiling":0.72,"d1_go_gain":1.0,"d2_nogo_gain":1.0,"schema_inertia":0.65,"observational_learning_gain":0.25},"circuit_gating":{"pfc_control_w":0.88,"amygdala_gain":1.0,"gr_feedback_integrity":0.94,"diurnal_cortisol_slope":1.0,"novelty_explore_gain":1.0,"social_selectivity":0.55,"metabolic_water_draw":1.0,"carry_locomotor_cost_mult":1.0},"sex_specific_modifiers":null},{"id":"lactating_mother","label":"Lactating Mother","age_range_y":"Reproductive adult females with dependent infant","summary":"Sustained prolactin and oxytocin remodel maternal circuits for protective infant care while +32% lactational energy/water draw and infant-carrying cost naturally favor high-efficiency foraging.","hormone_baselines":{"bdnf":0.7,"dopamine":0.42,"testosterone_male":0.1,"testosterone_female":0.1,"oxytocin":0.62,"prolactin":0.85,"cortisol_acute":0.26,"allostatic_load":0.18,"melatonin_amp":0.95,"serotonin":0.58},"plasticity_modifiers":{"bdnf_ceiling":0.7,"d1_go_gain":0.9,"d2_nogo_gain":1.18,"schema_inertia":0.72,"observational_learning_gain":0.25},"circuit_gating":{"pfc_control_w":0.84,"amygdala_gain":1.12,"gr_feedback_integrity":0.92,"diurnal_cortisol_slope":0.95,"novelty_explore_gain":0.6,"social_selectivity":0.75,"metabolic_water_draw":1.32,"carry_locomotor_cost_mult":1.22},"sex_specific_modifiers":null},{"id":"elder","label":"Elder (Senescence & Crystallized Social Selectivity)","age_range_y":"35+ years","summary":"Declining BDNF, dopamine, melatonin amplitude, and flattened diurnal cortisol slope are offset by crystallized relational schemas and positive mutual-ally social selectivity — keeping calm elders clearly PFC-dominant and low-aggression.","hormone_baselines":{"bdnf":0.52,"dopamine":0.34,"testosterone_male":0.18,"testosterone_female":0.1,"oxytocin":0.4,"prolactin":0.15,"cortisol_acute":0.38,"allostatic_load":0.34,"melatonin_amp":0.72,"serotonin":0.56},"plasticity_modifiers":{"bdnf_ceiling":0.52,"d1_go_gain":0.78,"d2_nogo_gain":0.75,"schema_inertia":0.9,"observational_learning_gain":0.15},"circuit_gating":{"pfc_control_w":0.84,"amygdala_gain":0.92,"gr_feedback_integrity":0.76,"diurnal_cortisol_slope":0.45,"novelty_explore_gain":0.52,"social_selectivity":0.92,"metabolic_water_draw":1.0,"carry_locomotor_cost_mult":1.05},"sex_specific_modifiers":null}]};
+
+    // =========================================================================
+    // 2. STANDALONE BROWSER FALLBACK (INACTIVE WHEN HOST THEME TOKENS PRESENT)
+    // =========================================================================
+    function ensureStandaloneThemeIfMissing() {
+      const rootStyle = getComputedStyle(document.documentElement);
+      if (rootStyle.getPropertyValue("--background").trim()) return;
+      const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const palette = dark ? {
+        "--background": "#0b101b",
+        "--content": "#111827",
+        "--card": "#151e30",
+        "--sidebar": "#101726",
+        "--border": "#263248",
+        "--card-border": "#1f2a3e",
+        "--foreground": "#e8eef9",
+        "--muted-foreground": "#98a6be",
+        "--placeholder": "#6d7d96",
+        "--code-foreground": "#93c5fd",
+        "--primary": "#38bdf8",
+        "--primary-foreground": "#07131e",
+        "--secondary": "#233047",
+        "--secondary-foreground": "#e2e8f0",
+        "--accent": "#818cf8",
+        "--link": "#60a5fa",
+        "--success": "#34d399",
+        "--warning": "#fbbf24",
+        "--error": "#fb7185",
+        "--chart-1": "#38bdf8",
+        "--chart-2": "#34d399",
+        "--chart-3": "#fbbf24",
+        "--chart-4": "#818cf8",
+        "--chart-5": "#fb7185",
+        "--chart-6": "#c084fc"
+      } : {
+        "--background": "#f6f8fc",
+        "--content": "#edf1f8",
+        "--card": "#ffffff",
+        "--sidebar": "#f1f5fb",
+        "--border": "#d2dbe8",
+        "--card-border": "#e1e8f2",
+        "--foreground": "#111827",
+        "--muted-foreground": "#526075",
+        "--placeholder": "#7a879b",
+        "--code-foreground": "#1d4ed8",
+        "--primary": "#0284c7",
+        "--primary-foreground": "#ffffff",
+        "--secondary": "#e2e8f0",
+        "--secondary-foreground": "#0f172a",
+        "--accent": "#4f46e5",
+        "--link": "#0369a1",
+        "--success": "#059669",
+        "--warning": "#d97706",
+        "--error": "#dc2626",
+        "--chart-1": "#0284c7",
+        "--chart-2": "#059669",
+        "--chart-3": "#d97706",
+        "--chart-4": "#4f46e5",
+        "--chart-5": "#e11d48",
+        "--chart-6": "#9333ea"
+      };
+      for (const [k, v] of Object.entries(palette)) {
+        document.body.style.setProperty(k, v);
+      }
+    }
+    ensureStandaloneThemeIfMissing();
+
+    function escapeHtml(s) {
+      return String(s === undefined || s === null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function clip(v, lo, hi) {
+      return v < lo ? lo : v > hi ? hi : v;
+    }
+
+    // =========================================================================
+    // 3. REAL LINEARIZED EIGENVALUE SOLVER (HESSENBERG + DOUBLE-SHIFT QR)
+    //    Reproduces numpy.linalg.eigvals(W) on L2+L3 (36x36) & stress_5 (5x5)!
+    // =========================================================================
+    function maxRealEigenvalue(matrix) {
+      const n = matrix.length;
+      if (n === 0) return 0;
+      const H = matrix.map(row => row.slice());
+
+      // Step 1: Householder reduction to Upper Hessenberg form
+      const ort = new Array(n).fill(0);
+      for (let m = 1; m <= n - 2; m++) {
+        let scale = 0.0;
+        for (let i = m; i < n; i++) scale += Math.abs(H[i][m - 1]);
+        if (scale !== 0.0) {
+          let h = 0.0;
+          for (let i = n - 1; i >= m; i--) {
+            ort[i] = H[i][m - 1] / scale;
+            h += ort[i] * ort[i];
+          }
+          let g = Math.sqrt(h);
+          if (ort[m] > 0) g = -g;
+          h -= ort[m] * g;
+          ort[m] -= g;
+
+          for (let j = m; j < n; j++) {
+            let f = 0.0;
+            for (let i = n - 1; i >= m; i--) f += ort[i] * H[i][j];
+            f /= h;
+            for (let i = m; i < n; i++) H[i][j] -= f * ort[i];
+          }
+          for (let i = 0; i < n; i++) {
+            let f = 0.0;
+            for (let j = n - 1; j >= m; j--) f += ort[j] * H[i][j];
+            f /= h;
+            for (let j = m; j < n; j++) H[i][j] -= f * ort[j];
+          }
+          ort[m] = scale * ort[m];
+          H[m][m - 1] = scale * g;
+        }
+      }
+
+      // Step 2: Francis Implicit Double-Shift QR on Upper Hessenberg H
+      const eps = 2.220446049250313e-16;
+      const d = new Array(n).fill(0);
+      let norm = 0.0;
+      for (let i = 0; i < n; i++) {
+        for (let j = Math.max(i - 1, 0); j < n; j++) norm += Math.abs(H[i][j]);
+      }
+
+      let nn = n - 1;
+      let exshift = 0.0;
+      let p = 0, q = 0, r = 0, s = 0, z = 0, w = 0, x = 0, y = 0;
+      let iter = 0;
+      let totalIter = 0;
+
+      while (nn >= 0 && totalIter < 2500) {
+        totalIter++;
+        let l = nn;
+        while (l > 0) {
+          s = Math.abs(H[l - 1][l - 1]) + Math.abs(H[l][l]);
+          if (s === 0.0) s = norm;
+          if (Math.abs(H[l][l - 1]) < eps * s) {
+            H[l][l - 1] = 0.0;
+            break;
+          }
+          l--;
+        }
+
+        if (l === nn) {
+          d[nn] = H[nn][nn] + exshift;
+          nn--;
+          iter = 0;
+        } else if (l === nn - 1) {
+          w = H[nn][nn - 1] * H[nn - 1][nn];
+          p = (H[nn - 1][nn - 1] - H[nn][nn]) / 2.0;
+          q = p * p + w;
+          z = Math.sqrt(Math.abs(q));
+          H[nn][nn] += exshift;
+          H[nn - 1][nn - 1] += exshift;
+          x = H[nn][nn];
+          if (q >= 0) {
+            z = p >= 0 ? p + z : p - z;
+            d[nn - 1] = x + z;
+            d[nn] = z !== 0.0 ? x - w / z : d[nn - 1];
+          } else {
+            d[nn - 1] = x + p;
+            d[nn] = x + p;
+          }
+          nn -= 2;
+          iter = 0;
+        } else {
+          x = H[nn][nn];
+          y = 0.0;
+          w = 0.0;
+          if (l < nn) {
+            y = H[nn - 1][nn - 1];
+            w = H[nn][nn - 1] * H[nn - 1][nn];
+          }
+          if (iter === 10) {
+            exshift += x;
+            for (let i = 0; i <= nn; i++) H[i][i] -= x;
+            s = Math.abs(H[nn][nn - 1]) + Math.abs(H[nn - 1][nn - 2]);
+            x = y = 0.75 * s;
+            w = -0.4375 * s * s;
+          }
+          if (iter === 30) {
+            s = (y - x) / 2.0;
+            s = s * s + w;
+            if (s > 0) {
+              s = Math.sqrt(s);
+              if (y < x) s = -s;
+              s = x - w / ((y - x) / 2.0 + s);
+              for (let i = 0; i <= nn; i++) H[i][i] -= s;
+              exshift += s;
+              x = y = w = 0.964;
+            }
+          }
+          iter++;
+
+          let m = nn - 2;
+          while (m >= l) {
+            z = H[m][m];
+            r = x - z;
+            s = y - z;
+            p = (r * s - w) / H[m + 1][m] + H[m][m + 1];
+            q = H[m + 1][m + 1] - z - r - s;
+            r = H[m + 2][m + 1];
+            s = Math.abs(p) + Math.abs(q) + Math.abs(r);
+            p /= s; q /= s; r /= s;
+            if (m === l) break;
+            if (Math.abs(H[m][m - 1]) * (Math.abs(q) + Math.abs(r)) <
+                eps * (Math.abs(p) * (Math.abs(H[m - 1][m - 1]) + Math.abs(z) + Math.abs(H[m + 1][m + 1])))) {
+              break;
+            }
+            m--;
+          }
+
+          for (let i = m + 2; i <= nn; i++) {
+            H[i][i - 2] = 0.0;
+            if (i > m + 2) H[i][i - 3] = 0.0;
+          }
+
+          for (let k = m; k <= nn - 1; k++) {
+            const notlast = k !== nn - 1;
+            if (k !== m) {
+              p = H[k][k - 1];
+              q = H[k + 1][k - 1];
+              r = notlast ? H[k + 2][k - 1] : 0.0;
+              x = Math.abs(p) + Math.abs(q) + Math.abs(r);
+              if (x !== 0.0) { p /= x; q /= x; r /= x; }
+            }
+            if (x === 0.0) break;
+            s = Math.sqrt(p * p + q * q + r * r);
+            if (p < 0) s = -s;
+            if (s !== 0) {
+              if (k !== m) H[k][k - 1] = -s * x;
+              else if (l !== m) H[k][k - 1] = -H[k][k - 1];
+              p += s;
+              x = p / s; y = q / s; z = r / s;
+              q /= p; r /= p;
+              for (let j = k; j < n; j++) {
+                p = H[k][j] + q * H[k + 1][j];
+                if (notlast) {
+                  p += r * H[k + 2][j];
+                  H[k + 2][j] -= p * z;
+                }
+                H[k][j] -= p * x;
+                H[k + 1][j] -= p * y;
+              }
+              for (let i = 0; i <= Math.min(nn, k + 3); i++) {
+                p = x * H[i][k] + y * H[i][k + 1];
+                if (notlast) {
+                  p += z * H[i][k + 2];
+                  H[i][k + 2] -= p * r;
+                }
+                H[i][k] -= p;
+                H[i][k + 1] -= p * q;
+              }
+            }
+          }
+        }
+      }
+      let mx = -Infinity;
+      for (let i = 0; i < n; i++) if (d[i] > mx) mx = d[i];
+      return Number.isFinite(mx) ? mx : 0;
+    }
+
+    function computeCoupledEigenvalues(overrides) {
+      const l23Ids = COMPACT_GRAPH.nodes.filter(n => n.layer === 2 || n.layer === 3).map(n => n.id);
+      const stress5Ids = ["cortisol_acute", "amygdala_bla_cea", "dlpfc_vmpfc", "allostatic_load", "hippocampus"];
+
+      function buildW(subset) {
+        const idx = {};
+        subset.forEach((id, i) => { idx[id] = i; });
+        const W = Array.from({ length: subset.length }, () => new Array(subset.length).fill(0));
+        for (const e of COMPACT_GRAPH.edges) {
+          if (e.source in idx && e.target in idx) {
+            let w = Number(e.weight);
+            const key = e.source + "->" + e.target;
+            if (overrides && key in overrides) w = overrides[key];
+            W[idx[e.target]][idx[e.source]] += w;
+          }
+        }
+        return W;
+      }
+
+      return {
+        l23: maxRealEigenvalue(buildW(l23Ids)),
+        stress5: maxRealEigenvalue(buildW(stress5Ids))
+      };
+    }
+
+    // =========================================================================
+    // 4. ASD-STE100 CONTENT DATA (SYNCED TO 06 & 07 APPROVED DOCS)
+    // =========================================================================
+    const ARCH_PARTS = {
+      l1: {
+        title: "Layer 1 — Body & Forest Sensors (10 Nodes)",
+        analogy: "Think of Layer 1 as the dashboard meters and eyes of the chimpanzee.",
+        color: "var(--chart-1)",
+        summary: "Layer 1 reads strictly factual body states and forest sights. It never sees hidden simulator scores or test targets.",
+        items: [
+          ["energy_reserves", "Tracks blood sugar and multi-day body fat reserves."],
+          ["gut_fill", "Measures stomach and hindgut stretch, creating the Wrangham leaf gut-ceiling."],
+          ["plasma_osmolality", "Measures cellular dehydration, midday heat loss, and fluid volume drop."],
+          ["circadian_light", "Detects tropical daylight versus dusk darkness through retinal cells."],
+          ["sleep_wake_load", "Counts waking hours and active neural work that build sleep pressure."],
+          ["acute_threat_cue", "Flags vipers, predators, hostile border strangers, injury, and solo risk."],
+          ["social_bonding_cue", "Senses grooming touch, food sharing, trusted allies, and reconciliation."],
+          ["hierarchy_challenge_cue", "Tracks dominance fights, rank tension, alpha burden, and mating rivalry."],
+          ["novelty_rpe_cue", "Measures unexpected physiological relief (RPE) and unfamiliar trees or peers."],
+          ["reproductive_care_cue", "Detects active nursing and carrying a dependent infant."]
+        ]
+      },
+      l2: {
+        title: "Layer 2 — Hormone & Neuromodulator Constellation (21 Nodes)",
+        analogy: "Think of Layer 2 as four chemical teams sending fast and slow messages across the body and brain.",
+        color: "var(--chart-2)",
+        summary: "Signals run across Sapolsky's timescales: seconds (adrenaline, phasic dopamine), minutes (insulin, oxytocin), hours (cortisol, melatonin, testosterone), and days (leptin, BDNF, allostatic load). Click any Team button above to inspect its exact members.",
+        items: [
+          ["Team 1 — Fuel & Water (5)", "ghrelin, insulin, leptin, cck_glp1, avp_osmotic"],
+          ["Team 2 — Day/Night Clock (3)", "melatonin, orexin, adenosine"],
+          ["Team 3 — Danger, Status & Bonding (9)", "adrenaline_ne, cortisol_acute, allostatic_load [state_integrator], oxytocin, avp_social, beta_endorphin, testosterone, serotonin, prolactin"],
+          ["Team 4 — Learning & Memory Gates (4)", "dopamine (da_tonic + da_phasic), acetylcholine, endocannabinoid, bdnf"]
+        ]
+      },
+      team1: {
+        title: "Team 1 — The Fuel & Water Team (5 Hormones)",
+        analogy: "Think of Team 1 as the kitchen timer, fuel gauge, and water-saving valve.",
+        color: "var(--chart-2)",
+        summary: "These five hormones balance high-sugar fruit feasts, bulky fibrous fallback leaves, and dry-season dehydration.",
+        items: [
+          ["ghrelin (Empty-Stomach Bell)", "Rises when the gut is empty and energy drops. Wakes up foraging search."],
+          ["insulin (Sugar-Storage Guard)", "Rises after ripe fruit to store glucose and quiet hunger. Chronic stress weakens it."],
+          ["leptin (Long-Term Fat Gauge)", "Tracks stored fat over days (36h half-life). High leptin keeps foraging calm."],
+          ["cck_glp1 (Full-Belly Brake)", "Fires fast when bulky leaves fill the stomach, stopping meals before energy recovers."],
+          ["avp_osmotic (Water Guard)", "Conserves kidney water (ADH) and signals severe fluid-volume loss via RAAS Angiotensin II."]
+        ]
+      },
+      team2: {
+        title: "Team 2 — The Day/Night Clock Team (3 Signals)",
+        analogy: "Think of Team 2 as an alarm clock, a wakefulness anchor, and a sleep-debt sandglass.",
+        color: "var(--chart-3)",
+        summary: "These three signals lock daytime travel to tropical light and flip the brain cleanly into safe canopy sleep at dusk.",
+        items: [
+          ["melatonin (Darkness Gate)", "Daylight shuts it off in minutes. Dusk lifts it so the sleep switch can open."],
+          ["orexin (Wake Stabilizer)", "Links the body clock, hunger, and danger into alert foraging travel."],
+          ["adenosine (Sleep-Debt Sandglass)", "Builds during waking hours and clears in sleep via enzymes and reuptake. Separately, deep NREM sleep widens brain fluid space ~60% (shown in mice; Xie et al., 2013) to flush metabolic waste."]
+        ]
+      },
+      team3: {
+        title: "Team 3 — The Danger, Status & Bonding Team (9 Signals)",
+        analogy: "Think of Team 3 as the emergency alarm, the social glue, and the status referee.",
+        color: "var(--error)",
+        summary: "Zero pop-science myths: oxytocin is context-gated, testosterone follows the Challenge Hypothesis, and allostatic_load is a slow wear counter — not a secreted hormone.",
+        items: [
+          ["adrenaline_ne (Alarm & Focus)", "Moderate (~0.35) sharpens focus; spikes (>0.65) turn off slow planning for fast escape."],
+          ["cortisol_acute (Alert Mobilizer)", "Peaks at dawn and surges in crises; restrained by triple-tier negative feedback."],
+          ["allostatic_load (Wear Counter)", "Slow state_integrator (not a hormone) tracking multi-day unbuffered stress wear."],
+          ["oxytocin (Us-vs-Them Social)", "Calms fear with allies; rallies group unity and suppresses internal squabbles near borders."],
+          ["avp_social (Border Guard)", "Acts opposite to oxytocin inside the amygdala to raise territorial vigilance."],
+          ["beta_endorphin (Comfort / Liking)", "Natural opioid released by grooming and sweet fruit; carries true hedonic 'liking'."],
+          ["testosterone (Status Amplifier)", "Challenge Hypothesis: rises on contests/wins, drops on losses; gated by low cortisol."],
+          ["serotonin (Impulse Brake)", "Supports calm alliances and brakes reckless fights against stronger rivals."],
+          ["prolactin (Mother-Care Signal)", "Driven by nursing; boosts infant vigilance and curbs risky long-distance travel."]
+        ]
+      },
+      team4: {
+        title: "Team 4 — The Learning & Memory-Gate Team (4 Neuromodulators)",
+        analogy: "Think of Team 4 as the highlighter pen, the record/replay switch, the calm lid, and brain growth fertilizer.",
+        color: "var(--chart-6)",
+        summary: "These four signals decide WHICH experiences lock into LadybugDB and WHICH fade away during sleep.",
+        items: [
+          ["dopamine (Wanting + Surprise)", "NOT simple pleasure! Slow da_tonic fuels 'wanting'; fast da_phasic signals positive/negative surprise (RPE)."],
+          ["acetylcholine (Read/Write Switch)", "High while awake to record fresh snapshots; drops low in deep SWS sleep to replay them."],
+          ["endocannabinoid (Calm-Reset)", "Fires during safe reunions to help prefrontal circuits place an extinction lid over old fears."],
+          ["bdnf (Growth Fertilizer)", "Sets structural plasticity ceiling — highest in juveniles, lower in elders, reduced by chronic stress."]
+        ]
+      },
+      l3: {
+        title: "Layer 3 — Brain Circuits (8) & Emergent Drives (7)",
+        analogy: "Think of Layer 3 as two tug-of-war seesaws that turn body chemistry into clear urges.",
+        color: "var(--chart-4)",
+        summary: "Eight brain hubs translate hormone levels into seven clear behavioral urges: Hunger, Thirst, Sleep/Nest, Fear, Affiliation, Status, and Exploration.",
+        items: [
+          ["dlPFC/vmPFC vs. Amygdala (Arnsten Seesaw)", "Calm alertness keeps slow relational planning in charge; acute panic flips control to instant escape."],
+          ["Hippocampus vs. Dorsal Striatum (Schwabe-Wolf Shift)", "Calm states use flexible cognitive maps; chronic stress shifts control to fast, rigid habits."],
+          ["SCN Clock vs. VLPO Sleep Switch", "Separate 24h pacemaker (dawn CAR, dusk thirst) and crisp bistable sleep-onset switch."],
+          ["ARC Hypothalamus & SFO/OVLT Thirst", "Balance hunger against gut fill (fruit sighting dips AgRP) and quench thirst fast upon drinking."]
+        ]
+      },
+      l4: {
+        title: "Layer 4 — 4-Tier LadybugDB Memory & Analogy Graph",
+        analogy: "Think of Layer 4 as sticky notes that sleep sorts into personal dossiers, relationship maps, and action rules.",
+        color: "var(--chart-6)",
+        summary: "Upgrades v10 scalar memory into four linked tiers with dual-channel synaptic tagging, D1/D2/eCB policy weights, non-erasing SHY sleep, and 1-to-1 SME relational analogies.",
+        items: [
+          ["L4.1 Episode & BioStateSnapshot", "Fast waking snapshots stamped with a 1.5h synaptic tag waiting for ±2.5h PRP capture."],
+          ["L4.2 Entity & REL_LINK Graph", "Place and Peer dossiers PLUS typed binary edges (OUTRANKS, ALLIED_WITH, LOST_CONFLICT_TO)."],
+          ["L4.3 Typed Relational Schema (SME)", "Abstract relationship triangles matching brand-new peers (e.g. rival's ally) via 1-to-1 alignment."],
+          ["L4.4 PolicyRule (w_go, w_nogo, w_ext)", "Decomposed Go/No-Go/Extinction priors protected against erasing rare snake hazards (86% at 30 nights)."]
+        ]
+      }
+    };
+
+    const OPUS_UPGRADES = [
+      {
+        title: "1. Runaway Stress Lock-In",
+        before: "Draft 1 stress loops had local eigenvalue 1.035 (> 1.0). Chronic stress could latch forever.",
+        after: "Added hippocampal & prefrontal brakes plus sleep/ally recovery. Max Re(λ) dropped to 0.6674 (<= 0.85).",
+        impact: "In the model, a chronically stressed chimp heals in 5 safe days (real primates recover over weeks)."
+      },
+      {
+        title: "2. Erasing Rare Snake Warnings",
+        before: "Naive 0.90 nightly decay shrank an unused snake path warning to 4% after 30 quiet nights.",
+        after: "Nightly SHY now trims only daytime gains, and our v11 modeling addition sets a 60% hazard floor.",
+        impact: "A single Gaboon viper warning keeps 86.0% strength after 30 nights while weak clutter gets pruned."
+      },
+      {
+        title: "3. Fake Trait Analogies",
+        before: "Draft 1 compared simple lists of traits (unary cosine), which Gentner calls mere-appearance matching.",
+        after: "Upgraded to typed REL_LINK graphs and 1-to-1 Structure-Mapping Engine (SME) alignment.",
+        impact: "Scores Rival C's unfamiliar Ally D at 1.00 vs. identical Neutral Peer E at 0.40 (< 0.70)."
+      },
+      {
+        title: "4. Merged Map & Habit Hub",
+        before: "Hippocampus and striatum were combined in one node, hiding stress-induced habit takeover.",
+        after: "Split hippocampus (inverted-U maps + cortisol brake) from dorsal_striatum (stress-enhanced habits).",
+        impact: "Chronic stress shifts control cleanly from cognitive maps (0.60) to rigid habits (0.98)."
+      },
+      {
+        title: "5. Missing 24h Clock & Melatonin Sign",
+        before: "Clock and sleep switch sat together; adrenaline wrongly suppressed pineal melatonin.",
+        after: "Added separate scn_clock (dawn CAR, dusk thirst) and removed wrong NE ⊣ melatonin edge.",
+        impact: "Daylight, dusk anticipatory drinking, dawn cortisol, and dark-triggered sleep work accurately."
+      },
+      {
+        title: "6. Target Leakage & Range Shortcuts",
+        before: "Draft 1 cited held-out target IDs and used a hard-coded range scale for nursing mothers.",
+        after: "Purged all held-out IDs & range shortcuts; strict regex scan guards 4 files (allowlist: T-ACT-2, T-PTY-1).",
+        impact: "Compact maternal ranging emerges naturally from +32% metabolic/water draw, carry cost, and vigilance."
+      }
+    ];
+
+    const STORIES = [
+      {
+        id: "viper",
+        label: "1. Seeing a Viper in the Path",
+        steps: [
+          {
+            clock: "11:00 AM · Calm Baseline",
+            title: "Calm Morning Foraging Before Danger",
+            body: "An adult chimp forages calmly with trusted allies in bright morning light. Adrenaline is low (0.15) and cortisol sits at resting level (0.21). Slow prefrontal planning (dlPFC 0.69) easily leads over the alarm hub (Amygdala 0.05).",
+            takeaway: "Under calm alertness, the brain uses flexible cognitive maps and relational schemas to pick productive fruit trees.",
+            arb: "dlPFC Planner Leads (69% vs 5%)",
+            arbColor: "var(--chart-4)",
+            bars: [
+              { label: "Adrenaline / LC-NE", val: 0.15, color: "var(--chart-3)" },
+              { label: "Acute Cortisol", val: 0.21, color: "var(--warning)" },
+              { label: "dlPFC Planner", val: 0.69, color: "var(--chart-4)" },
+              { label: "Amygdala Alarm", val: 0.05, color: "var(--error)" },
+              { label: "Dorsal Striatum Habits", val: 0.43, color: "var(--chart-5)" },
+              { label: "Near-Miss Signal (δ_av)", val: 0.02, color: "var(--chart-6)" }
+            ],
+            memNote: "High waking acetylcholine records calm trail episodes with weak fading sticky notes (synaptic_tag)."
+          },
+          {
+            clock: "11:15 AM · 0.25h Viper Crisis Peak",
+            title: "Sudden Gaboon Viper Triggers the Arnsten Seesaw",
+            body: "A camouflaged viper appears on the path (acute threat 0.92). Within seconds, adrenaline surges to 0.85. The Arnsten seesaw flips: Amygdala jumps to 0.86 while slow dlPFC planning drops to 0.43. Fast striatal habits climb to 0.56.",
+            takeaway: "You do not want slow daydreaming when facing a viper. High adrenaline hands control to instant evasion and alarm calls.",
+            arb: "Amygdala Takeover (86% vs 43%)",
+            arbColor: "var(--error)",
+            bars: [
+              { label: "Adrenaline / LC-NE", val: 0.85, color: "var(--chart-3)" },
+              { label: "Acute Cortisol", val: 0.26, color: "var(--warning)" },
+              { label: "dlPFC Planner", val: 0.43, color: "var(--chart-4)" },
+              { label: "Amygdala Alarm", val: 0.86, color: "var(--error)" },
+              { label: "Dorsal Striatum Habits", val: 0.56, color: "var(--chart-5)" },
+              { label: "Near-Miss Signal (δ_av)", val: 0.54, color: "var(--chart-6)" }
+            ],
+            memNote: "BLA threat gain climbs to 0.69. Even before any physical bite, emergency threat tagging activates."
+          },
+          {
+            clock: "11:20 AM · Zero-Injury Close Call",
+            title: "Learning Strong Avoidance Without Getting Bitten",
+            body: "The chimp leaps clear and warns ignorant groupmates without getting hurt. Because no injury occurred, body-change surprise is zero (da_phasic = 0.00). Yet our score-blind threat teaching signal fires strongly (delta_aversive = 0.54).",
+            takeaway: "In v10, a painless close call taught almost nothing. In v11, delta_aversive wires a durable D2 No-Go warning and captures ±2.5h trail sticky notes.",
+            arb: "Near-Miss Avoidance Wiring",
+            arbColor: "var(--warning)",
+            bars: [
+              { label: "Phasic DA (Body RPE)", val: 0.00, color: "var(--chart-2)" },
+              { label: "Score-Blind δ_aversive", val: 0.54, color: "var(--error)" },
+              { label: "BLA Plasticity (G_amyg)", val: 0.69, color: "var(--error)" },
+              { label: "Hippocampal Gate (G_hipp)", val: 0.56, color: "var(--chart-6)" },
+              { label: "Striatal Gate (G_str)", val: 0.70, color: "var(--warning)" },
+              { label: "30-Night Hazard Retained", val: 0.86, color: "var(--success)" }
+            ],
+            memNote: "Writes hazard-tagged Episode & PolicyRule w_nogo; protected by our v11 60% SHY floor so it keeps 86.0% strength after 30 quiet nights."
+          },
+          {
+            clock: "2:00 PM · +3.0h Safe Recovery",
+            title: "Clean Recovery Back to Calm Planning (No Lock-In)",
+            body: "The party moves well clear of the snake zone. Fast adrenaline clearance, triple glucocorticoid brakes, and ally proximity calm the system. By 2:00 PM, adrenaline drops to 0.17, cortisol settles to 0.14, and dlPFC (0.72) leads cleanly over Amygdala (0.05).",
+            takeaway: "Healthy fear turns on fast and turns off cleanly once safe — proving our bounded stress brakes prevent panic latch-up.",
+            arb: "dlPFC Restored (72% vs 5%)",
+            arbColor: "var(--success)",
+            bars: [
+              { label: "Adrenaline / LC-NE", val: 0.17, color: "var(--chart-3)" },
+              { label: "Acute Cortisol", val: 0.14, color: "var(--warning)" },
+              { label: "dlPFC Planner", val: 0.72, color: "var(--chart-4)" },
+              { label: "Amygdala Alarm", val: 0.05, color: "var(--error)" },
+              { label: "Dorsal Striatum Habits", val: 0.42, color: "var(--chart-5)" },
+              { label: "Allostatic Load", val: 0.20, color: "var(--chart-1)" }
+            ],
+            memNote: "Calm planning resumes while the ambush corridor warning stays safely stored in LadybugDB for future trips."
+          }
+        ]
+      },
+      {
+        id: "fruit",
+        label: "2. Ripe Figs vs. Empty Tree & Leaves",
+        steps: [
+          {
+            clock: "10:00 AM · Hungry Approach",
+            title: "Spotting a Loaded Fig Crown (Anticipatory Reset)",
+            body: "A hungry chimp travels toward a fruiting fig tree while empty-stomach ghrelin drives search vigor. The moment it spots the loaded crown, brain appetite neurons (ARC AgRP) dip immediately before the first bite.",
+            takeaway: "The brain predicts relief ahead of eating (allostasis), switching smoothly from long-range search to feeding.",
+            arb: "Foraging Search Focused",
+            arbColor: "var(--chart-2)",
+            bars: [
+              { label: "Ghrelin (Hunger Bell)", val: 0.56, color: "var(--warning)" },
+              { label: "Tonic DA ('Wanting')", val: 0.52, color: "var(--chart-3)" },
+              { label: "Orexin Wake Drive", val: 0.74, color: "var(--chart-1)" },
+              { label: "dlPFC Planner", val: 0.69, color: "var(--chart-4)" },
+              { label: "Gut Distension", val: 0.30, color: "var(--chart-5)" }
+            ],
+            memNote: "Active waking acetylcholine opens Episode recording as the chimp enters the fruiting patch."
+          },
+          {
+            clock: "10:30 AM · Ripe Fruit Windfall",
+            title: "Wanting vs. Surprise vs. Opioid 'Liking'",
+            body: "Sugary, water-rich figs (~75% water) lift blood sugar and insulin while quenching thirst. Getting full calms slow 'wanting' (da_tonic = 0.40). Yet the unexpected feast fires a huge positive surprise (da_phasic = +0.85), while sharing figs lifts oxytocin (0.71) and beta-endorphin ('liking').",
+            takeaway: "Dopamine is NOT pleasure! Slow dopamine drops as you get full, fast dopamine teaches 'Go back here!', and opioids carry enjoyment.",
+            arb: "Calm Feast & Bonding",
+            arbColor: "var(--success)",
+            bars: [
+              { label: "Tonic DA ('Wanting' calm)", val: 0.40, color: "var(--chart-3)" },
+              { label: "Phasic DA (+0.85 RPE!)", val: 0.85, color: "var(--success)" },
+              { label: "Oxytocin (Ally Sharing)", val: 0.71, color: "var(--chart-2)" },
+              { label: "β-Endorphin ('Liking')", val: 0.75, color: "var(--chart-6)" },
+              { label: "BDNF Plasticity", val: 0.84, color: "var(--chart-1)" },
+              { label: "dlPFC Planner", val: 0.68, color: "var(--chart-4)" }
+            ],
+            memNote: "Positive da_phasic (+0.85) drives D1-Go LTP on this Place and releases hippocampal P_hipp ink to capture recent approach steps."
+          },
+          {
+            clock: "1:00 PM · Disappointment",
+            title: "Contrast: Walking to an Empty Depleted Tree",
+            body: "Later, the chimp visits another tree expecting ripe figs, only to find a larger group already stripped it bare. Expected relief fails, dropping phasic dopamine sharply below zero (da_phasic < 0).",
+            takeaway: "Negative surprise turns the D2 'No-Go' knob UP and updates the relational schema 'contested_resource_depletion'.",
+            arb: "D2 No-Go Diversion",
+            arbColor: "var(--warning)",
+            bars: [
+              { label: "Phasic DA Dip (Negative)", val: 0.15, color: "var(--error)" },
+              { label: "D2-NoGo Avoidance LTP", val: 0.72, color: "var(--error)" },
+              { label: "Tonic DA Search Vigor", val: 0.56, color: "var(--chart-3)" },
+              { label: "Exploration Drive", val: 0.52, color: "var(--chart-5)" },
+              { label: "dlPFC Re-Planning", val: 0.66, color: "var(--chart-4)" }
+            ],
+            memNote: "Records empty_hits on Place plus REL_LINK (CROWN)-[DEPLETED_AFTER]->(PARTY) so the chimp diverts next time."
+          },
+          {
+            clock: "1:30 PM · Midday Heat & Fallback Leaves",
+            title: "The Wrangham Gut-Ceiling Bottleneck",
+            body: "Forced to eat bulky fibrous leaves in midday heat, a lactating mother fills her stomach (gut_fill = 0.82) while energy stays low (0.28) and dehydration climbs (0.88). Fast CCK/GLP-1 fires the full-belly brake before calories recover, while systemic AVP spikes thirst.",
+            takeaway: "Bulky fallback leaves jam the gut before curing hunger — pushing the chimp to pause, drink at a stream, and seek ripe fruit later.",
+            arb: "Thirst First · Gut Brake ON",
+            arbColor: "var(--warning)",
+            bars: [
+              { label: "Gut Fill (Wrangham Ceiling)", val: 0.82, color: "var(--warning)" },
+              { label: "CCK / GLP-1 Satiety Brake", val: 0.78, color: "var(--chart-2)" },
+              { label: "Energy Reserves (Still Low)", val: 0.28, color: "var(--error)" },
+              { label: "Systemic AVP / Osmolality", val: 0.88, color: "var(--chart-1)" },
+              { label: "Oxytocin (Headroom <0.95)", val: 0.79, color: "var(--chart-6)" }
+            ],
+            memNote: "Negative fallback RPE (-0.30) turns D2-NoGo UP on poor leaf patches and prioritizes known waterholes."
+          }
+        ]
+      },
+      {
+        id: "conflict",
+        label: "3. Fight Loss, Ally Grooming & Chronic Stress",
+        steps: [
+          {
+            clock: "3:00 PM · Lost Dominance Contest",
+            title: "Defeat Triggers the Loser Effect & No-Go Caution",
+            body: "A male loses a status clash against dominant Rival C (challenge cue 0.78, phasic dopamine -0.55). Acute cortisol rises to 0.45 and the Loser Effect drops testosterone to 0.04, lowering the odds of a costly rematch.",
+            takeaway: "Testosterone is a status amplifier that backs down after defeat — protecting the loser from severe injury.",
+            arb: "Status Retreat & Learning",
+            arbColor: "var(--warning)",
+            bars: [
+              { label: "Testosterone (Loser Drop)", val: 0.04, color: "var(--chart-3)" },
+              { label: "Acute Cortisol", val: 0.45, color: "var(--warning)" },
+              { label: "Adrenaline / LC-NE", val: 0.38, color: "var(--chart-3)" },
+              { label: "Amygdala Vigilance", val: 0.43, color: "var(--error)" },
+              { label: "dlPFC Control", val: 0.54, color: "var(--chart-4)" }
+            ],
+            memNote: "Writes LOST_CONFLICT_TO(SELF, C) into REL_LINK and boosts D2-NoGo caution against direct contest with Rival C."
+          },
+          {
+            clock: "3:20 PM · Consolation & Reconciliation",
+            title: "Allies & Grooming Release Oxytocin, Opioids & eCBs",
+            body: "A bonded ally consoles the loser, and safe reconciliation grooming begins (social bonding 0.82). Oxytocin climbs to 0.68 alongside beta-endorphin and endocannabinoids (eCB). These messengers brake cortisol and calm the amygdala.",
+            takeaway: "Social touch is biological medicine: grooming builds an extinction lid (w_ext) so peaceful group life resumes.",
+            arb: "Social Buffering Active",
+            arbColor: "var(--success)",
+            bars: [
+              { label: "Oxytocin (In-Group Calm)", val: 0.68, color: "var(--chart-2)" },
+              { label: "β-Endorphin Consolation", val: 0.71, color: "var(--chart-6)" },
+              { label: "Endocannabinoid (eCB)", val: 0.61, color: "var(--success)" },
+              { label: "BDNF Plasticity", val: 0.84, color: "var(--chart-1)" },
+              { label: "dlPFC > Amygdala", val: 0.54, color: "var(--chart-4)" }
+            ],
+            memNote: "Safe reunion boosts eCB * PFC_eff extinction (w_ext) so fear calms down without erasing who outranks whom."
+          },
+          {
+            clock: "3:30 PM · Inverted-U Sweet Spot",
+            title: "Moderate Arousal Peaks Relational Analogy Memory",
+            body: "Because allies prevented panic, arousal sits right near the Yerkes-Dodson peak (u ≈ 0.41 vs. peak 0.45). Hippocampal learning hits its highest score across all scenarios (G_hipp = 0.57)!",
+            takeaway: "Moderate stress sharpens flexible memory. The chimp remembers Rival C AND flags Rival C's ally D via SME relational analogy (score 1.00).",
+            arb: "Peak Relational Learning",
+            arbColor: "var(--chart-6)",
+            bars: [
+              { label: "Hippocampal LTP (G_hipp)", val: 0.57, color: "var(--chart-6)" },
+              { label: "Hippocampus Map", val: 0.95, color: "var(--chart-6)" },
+              { label: "Striatal Gate (G_str)", val: 0.81, color: "var(--warning)" },
+              { label: "SME Match: Rival's Ally D", val: 1.00, color: "var(--success)" },
+              { label: "SME Match: Neutral Peer E", val: 0.40, color: "var(--muted-foreground)" }
+            ],
+            memNote: "SME aligns {RIVAL:C, PROXY:D} at 1.00 — warning the chimp about Peer D even with zero prior encounters!"
+          },
+          {
+            clock: "Contrast · 14 Days Isolated Subordination",
+            title: "What Happens Without Allies — And Reversible Recovery",
+            body: "Without allies for 14 days of harassment, allostatic_load climbs to 0.63, cortisol hits 1.00, and BDNF drops to 0.56. Control flips from flexible maps (Hippocampus 0.60, dlPFC 0.10) to rigid habits (Striatum 0.98, Amygdala 0.95). Once safe sleep and allies return, allostatic_load recovers below 0.30 (0.29) in 5 days in the model (real primates recover over weeks).",
+            takeaway: "Chronic stress flips 'thinking to doing' — yet safe sleep and social support reverse the wear without permanent lock-in.",
+            arb: "Day 14: Habit Takeover -> Reversible",
+            arbColor: "var(--error)",
+            bars: [
+              { label: "Allostatic Load (Day 14)", val: 0.63, color: "var(--error)" },
+              { label: "BDNF (Suppressed)", val: 0.56, color: "var(--chart-6)" },
+              { label: "Hippocampus Map (Down)", val: 0.60, color: "var(--chart-6)" },
+              { label: "Dorsal Striatum (Habit!)", val: 0.98, color: "var(--warning)" },
+              { label: "dlPFC Planner (Collapsed)", val: 0.10, color: "var(--chart-4)" },
+              { label: "Allostatic Load (+5d Safe)", val: 0.29, color: "var(--success)" }
+            ],
+            memNote: "Low PFC_eff (0.10) during chronic stress unmasks dormant w_nogo fears (fear renewal) until safe recovery restores dlPFC."
+          }
+        ]
+      },
+      {
+        id: "lifespan",
+        label: "4. Five Life Stages on the Same Morning",
+        steps: [
+          {
+            clock: "Stage 1 · Juvenile (0–7 years)",
+            title: "Peak Growth Fertilizer & Learning by Watching Mom",
+            body: "During the exact same calm morning walk, a juvenile runs on peak BDNF (1.00), warm maternal oxytocin (0.68), and the highest observational learning gain (0.75). Its schema library is still young and flexible (0.36).",
+            takeaway: "Young chimps absorb foraging skills fast by watching trusted adults rather than relying on rigid old habits.",
+            arb: "Peak Plasticity & Observation",
+            arbColor: "var(--chart-1)",
+            bars: [
+              { label: "BDNF Growth Ceiling", val: 1.00, color: "var(--chart-6)" },
+              { label: "Oxytocin Attachment", val: 0.68, color: "var(--chart-2)" },
+              { label: "Observational Gain", val: 0.75, color: "var(--chart-1)" },
+              { label: "dlPFC Planner", val: 0.42, color: "var(--chart-4)" },
+              { label: "Crystallized Schemas", val: 0.36, color: "var(--chart-3)" }
+            ],
+            memNote: "Lonsdorf observational channel writes Episodes directly when the mother or a trusted ally finishes a visible foraging action."
+          },
+          {
+            clock: "Stage 2 · Adolescent (8–13 years)",
+            title: "Peak Curiosity With Chimpanzee-Specific Patience",
+            body: "Adolescents show the highest tonic dopamine (0.69) and exploration drive (0.69), plus slightly higher amygdala reactivity (0.10). Unlike human teens, chimpanzee cortical myelination matures early, so patience stays near-adult (pfc_control_w = 0.68). Females disperse to new groups and seek male protection; males stay home and enter the rank ladder.",
+            takeaway: "Grounded in Rosati et al. (2023) & Miller et al. (2012): high risk/novelty exploration paired with sex-specific dispersal.",
+            arb: "Peak Exploration & Sex-Specific Path",
+            arbColor: "var(--chart-3)",
+            bars: [
+              { label: "Tonic DA ('Wanting' Peak)", val: 0.69, color: "var(--chart-3)" },
+              { label: "Exploration Drive (Peak)", val: 0.69, color: "var(--chart-5)" },
+              { label: "BDNF Plasticity", val: 0.89, color: "var(--chart-6)" },
+              { label: "dlPFC Control", val: 0.52, color: "var(--chart-4)" },
+              { label: "Amygdala Reactivity", val: 0.10, color: "var(--error)" }
+            ],
+            memNote: "Elevated D1-Go gain (1.32) fuels bold discovery of new fruiting trees and emigration territories."
+          },
+          {
+            clock: "Stage 3 · Prime Adult (14–34 years)",
+            title: "Balanced Strategic Planner & Coalition Politics",
+            body: "Prime adults serve as the balanced reference anchor: strong dlPFC planning (0.69), calm amygdala (0.05), steady exploration (0.47), and solid schema memory (0.60). Males exhibit full Challenge-Hypothesis testosterone responsiveness.",
+            takeaway: "Prime adults smoothly combine fresh episodic updating with mature relational analogies for complex coalition politics.",
+            arb: "Balanced Planner Anchor",
+            arbColor: "var(--chart-4)",
+            bars: [
+              { label: "dlPFC Planner", val: 0.69, color: "var(--chart-4)" },
+              { label: "BDNF Plasticity", val: 0.77, color: "var(--chart-6)" },
+              { label: "Tonic Dopamine", val: 0.52, color: "var(--chart-3)" },
+              { label: "Exploration Drive", val: 0.47, color: "var(--chart-5)" },
+              { label: "Crystallized Schemas", val: 0.60, color: "var(--chart-2)" }
+            ],
+            memNote: "Balanced D1/D2 gains (1.00/1.00) and rapid Tse schema assimilation support strategic multi-tree foraging."
+          },
+          {
+            clock: "Stage 4 · Lactating Mother",
+            title: "Emergent Maternal Caution — Zero Hard-Coded Range Cap",
+            body: "Active nursing lifts prolactin (0.80) and maternal oxytocin (0.89, with clean headroom below 1.00). Extra +32% energy/water demand and +22% infant-carrying cost naturally lower risky wandering (Explore = 0.09) while dlPFC stays sharp (0.71).",
+            takeaway: "Opus 5.5 removed hard-coded range shortcuts. Compact maternal travel now emerges honestly from biology and infant care.",
+            arb: "Protective & Energy-Smart",
+            arbColor: "var(--chart-2)",
+            bars: [
+              { label: "Prolactin (Nursing Care)", val: 0.80, color: "var(--chart-2)" },
+              { label: "Oxytocin (Headroom <0.95)", val: 0.89, color: "var(--chart-2)" },
+              { label: "dlPFC Planner", val: 0.71, color: "var(--chart-4)" },
+              { label: "Exploration (Naturally Low)", val: 0.09, color: "var(--chart-5)" },
+              { label: "Crystallized Schemas", val: 0.64, color: "var(--chart-6)" }
+            ],
+            memNote: "Higher D2-NoGo gain (1.18) and protective vigilance prioritize safe, high-energy fruit patches and trusted kin."
+          },
+          {
+            clock: "Stage 5 · Elder (35+ years)",
+            title: "Crystallized Wisdom & Rosati Social Selectivity",
+            body: "Elders carry lower BDNF (0.58), lower dopamine (0.39), a flatter dawn cortisol slope, and higher age baseline load (0.35). Yet calm elders stay firmly planner-led and peaceful (dlPFC 0.65 >> Amygdala 0.05), backed by their deepest schema library (0.71) and selective grooming of mutual friends (0.92).",
+            takeaway: "Grounded in Rosati et al. (2020) & Emery Thompson et al. (2020): wisdom and trusted friendships offset slower new learning.",
+            arb: "Wisdom & Selective Allies (65% vs 5%)",
+            arbColor: "var(--chart-6)",
+            bars: [
+              { label: "Crystallized Schemas (Peak)", val: 0.71, color: "var(--chart-6)" },
+              { label: "Social Selectivity (Rosati)", val: 0.92, color: "var(--chart-2)" },
+              { label: "dlPFC Planner (Intact!)", val: 0.65, color: "var(--chart-4)" },
+              { label: "Amygdala (Calm & Low)", val: 0.05, color: "var(--error)" },
+              { label: "BDNF Growth Ceiling", val: 0.58, color: "var(--chart-1)" },
+              { label: "Age Baseline Load", val: 0.35, color: "var(--warning)" }
+            ],
+            memNote: "Highest schema_inertia (0.90) protects decades of forest maps and reliable mutual grooming alliances."
+          }
+        ]
+      }
+    ];
+
+    const TROUBLESHOOT_ITEMS = [
+      { see: "Chimps ignore snakes or wander too close to hazards", lever: "kappa_threat (0.85) or acute_threat -> amygdala (0.55)", dir: "Increase (+0.05 to +0.10)", warn: "Too high makes chimps freeze or abandon food at minor noises.", preset: { threat: 0.65 } },
+      { see: "Chimps stay fearful too long after a brief scare", lever: "adrenaline_ne half-life (0.08h) or cortisol GR brake (-0.35)", dir: "Shorten t½ or strengthen GR brake", warn: "Never weaken the GR brake; verify Test (ii) recovers within <= 3 h.", preset: { stressloop: 0.85 } },
+      { see: "Chimps stay stuck in chronic stress even with allies", lever: "oxytocin -> allostatic_load (-0.18) or vlpo -> allostatic_load (-0.22)", dir: "Strengthen negative recovery edges", warn: "Keep cort <-> allostatic_load small so max Re(λ) <= 0.85.", preset: { buffer: 0.28 } },
+      { see: "Chimps sit eating low-calorie leaves instead of fruit", lever: "gut_fill -> cck_glp1 (0.85) or ghrelin -> dopamine (0.28)", dir: "Keep gut brake firm; raise ghrelin->DA", warn: "Too high ghrelin->DA causes restless travel without finishing meals.", preset: { reserve: 0.61 } },
+      { see: "Chimps drink repeatedly at a stream in loops", lever: "sfo_ovlt_thirst anticipatory quench (tau = 0.25h)", dir: "Keep quench pulse active on drink", warn: "Removing quench causes drinking oscillation before absorption (15–30 min).", preset: null },
+      { see: "Chimps stay awake too late instead of nesting at dusk", lever: "melatonin -> vlpo (0.55) or adenosine -> vlpo (0.65)", dir: "Increase slightly (+0.05)", warn: "Keep cortisol -> vlpo (-0.22) weaker than adenosine + melatonin.", preset: null },
+      { see: "Chimps start reckless fights with stronger males", lever: "serotonin -> status_competition (-0.26) or 5-HT baseline (0.55)", dir: "Strengthen 5-HT brake", warn: "Do not zero out testosterone; preserve Challenge-Hypothesis dynamics.", preset: null },
+      { see: "Chimps forget rare snake paths over multi-week runs", lever: "v11 SHY high-capture / hazard floor (0.60 * w_peak)", dir: "Maintain at >= 55%", warn: "Confirm Test (iv) retains >= 50% at 30 nights while pruning weak noise.", preset: { shy: 65 } },
+      { see: "Elders act overly anxious or aggressive when calm", lever: "elder pfc_control_w (0.84) & amygdala_gain (0.92)", dir: "Keep calm elder PFC > AMYG", warn: "Never double-count elder baseline allostatic_load.", preset: { stage: "elder" } },
+      { see: "Teenagers look either too timid or wildly reckless", lever: "adolescent d1_go_gain (1.32) & novelty_explore_gain (1.40)", dir: "Tune risk gain, keep pfc_control_w (0.68)", warn: "Keep chimp-specific split: high risk curiosity with near-adult patience.", preset: { stage: "adolescent" } }
+    ];
+
+    const GLOSSARY = [
+      { term: "Allostasis", cat: "hormones", def: "Adjusting body systems ahead of expected needs, not just reacting after damage happens." },
+      { term: "Allostatic Load (allostatic_load)", cat: "hormones", def: "Multi-day wear-and-tear from prolonged unbuffered stress; a slow counter (state_integrator), not a secreted hormone." },
+      { term: "Amygdala (amygdala_bla_cea)", cat: "brain", def: "The brain's fast alarm detector and emotional highlighter for threats and salient events." },
+      { term: "Arnsten Seesaw", cat: "brain", def: "The rapid stress switch where rising adrenaline turns slow prefrontal planning off and fast threat reflexes on." },
+      { term: "BDNF (bdnf)", cat: "hormones", def: "A growth protein that sets how strongly new memories and analogies can wire into brain circuits." },
+      { term: "Beta-Endorphin (beta_endorphin)", cat: "hormones", def: "A natural opioid released by grooming and sweet food that creates calm comfort and true 'liking'." },
+      { term: "Challenge Hypothesis", cat: "hormones", def: "The biological rule that testosterone rises during status contests to amplify rank-defending behavior, not blind aggression." },
+      { term: "Cortisol Awakening Response (CAR)", cat: "hormones", def: "The normal morning cortisol rise timed by the body clock to mobilize waking energy." },
+      { term: "D1 'Go' vs. D2 'No-Go'", cat: "memory", def: "Two opposing striatal action pathways where dopamine bursts strengthen 'Go' and dips strengthen 'No-Go'." },
+      { term: "dlPFC / vmPFC (dlpfc_vmpfc)", cat: "brain", def: "The brain's reflective planner, impulse brake, and calm lid over extinguished fears." },
+      { term: "Dopamine (da_tonic / da_phasic)", cat: "hormones", def: "A dual messenger encoding motivated 'wanting' (da_tonic) and surprise learning errors (da_phasic), not simple pleasure." },
+      { term: "Dorsal Striatum (dorsal_striatum)", cat: "brain", def: "The brain's fast habit engine that takes over from flexible planning under high stress." },
+      { term: "Eigenvalue Stability (max Re(λ) <= 0.85)", cat: "safety", def: "A local linearized check near resting balance, backed by recovery and perturbation tests (not a global proof)." },
+      { term: "Endocannabinoids (endocannabinoid)", cat: "hormones", def: "Retrograde brain signals that help calm circuits put an extinction lid over outdated fears." },
+      { term: "Extinction & Fear Renewal", cat: "memory", def: "Covering an old fear with a calm prefrontal lid that can slip open again under sudden stress or sleep debt." },
+      { term: "Gut Ceiling (Wrangham)", cat: "hormones", def: "The physical limit where bulky fibrous leaves fill the stomach before delivering enough calories." },
+      { term: "Hippocampus (hippocampus)", cat: "brain", def: "The flexible map-maker for places, episodes, and relationships that also brakes cortisol release." },
+      { term: "Inverted-U Curve (Yerkes–Dodson)", cat: "brain", def: "A bell-shaped response where moderate alertness works best, while too little or too much hurts performance." },
+      { term: "LTP / LTD", cat: "memory", def: "Turning a memory connection's strength up (Long-Term Potentiation) or down (Long-Term Depression)." },
+      { term: "Oxytocin (oxytocin)", cat: "hormones", def: "A context-gated social hormone that buffers stress with allies and rallies group unity during outside threats." },
+      { term: "REM (Rapid Eye Movement Sleep)", cat: "memory", def: "A late-night sleep phase with high acetylcholine and silent adrenaline that trims raw panic while keeping factual maps." },
+      { term: "Score-Blindness", cat: "safety", def: "A strict rule forbidding the agent from ever seeing simulator answer scores or held-out evaluation targets." },
+      { term: "SHY (Synaptic Homeostasis)", cat: "memory", def: "Nighttime sleep cleanup that trims daytime gains (Tononi & Cirelli, 2014); our v11 model adds a 60% floor to protect rare hazards." },
+      { term: "SME Relational Analogy", cat: "memory", def: "Matching a 1-to-1 triangle of relationships (like 'rival's ally') rather than superficial personal traits." },
+      { term: "SWS (Slow-Wave Sleep)", cat: "memory", def: "Deep early-night sleep with low acetylcholine when the hippocampus replays daily snapshots to extract general patterns." },
+      { term: "Synaptic Tagging & Capture (STC)", cat: "memory", def: "Temporary sticky notes on recent events that lock into long-term memory if a big surprise occurs within ±2.5 hours." }
+    ];
+
+    const PRIOR_ART_ROWS = [
+      {
+        tradition: "1. Artificial Endocrine Systems & Primate ABMs",
+        papers: "Cañamero (1997); Hemelrijk (1999, DomWorld); Neal & Timmis (2003); Avila-García & Cañamero (2004); Vargas et al. (2005); Parisi & Petrosino (2010); Lones et al. (2014); Evers et al. (2014, EMO-model); Lewis & Cañamero (2016)",
+        ode: "Partial (1–6 hormones, 2 affective axes, or evolved ODEs; rare eigenvalue audit)",
+        plast: "Basic gain modulation (no STC/SHY/extinction)",
+        graph: "No (dyadic bookkeeping only)",
+        rl: "No deep RL; primate social ABMs (DomWorld/EMO) & robot arenas"
+      },
+      {
+        tradition: "2. Neuromodulated Neurorobots, MicroPsi & Consolidation",
+        papers: "Doya (2002); Dörner (2003); Clopath et al. (2008, STC); Krichmar (2008, 2013); Soltoggio et al. (2008); Bach (2009, MicroPsi); Tadros et al. (2022, Sleep Replay)",
+        ode: "Partial (4 fast neuromodulators or abstract Psi modulators)",
+        plast: "Yes (3-factor Hebbian, Tag-Trigger-Consolidation, sleep-like replay)",
+        graph: "Partial (MicroPsi node-net; no 1-to-1 SME)",
+        rl: "Partial (ANN continual learning in Tadros 2022); no primate ethology"
+      },
+      {
+        tradition: "3. Homeostatic RL, Emotion-in-RL & Active Inference",
+        papers: "Konidaris & Barto (2006); Sterling (2012); Keramati & Gutkin (2014); Pezzulo et al. (2015); Seth & Friston (2016); Barrett (2017); Moerland et al. (2018); Juechems & Summerfield (2019)",
+        ode: "Minimal (direct deficit -> reward or mostly low-dimensional models)",
+        plast: "Standard TD / affective shaping / variational updates",
+        graph: "No symbolic entity/analogy DB",
+        rl: "Partial (tabular/small deep RL; rodent/human lab tasks)"
+      },
+      {
+        tradition: "4. Cognitive Maps, SME & Agent Memory Graphs",
+        papers: "Gentner (1983); Falkenhainer et al. (1989, SME); Behrens et al. (2018); Whittington et al. (2020, TEM); Garcez & Lamb (2023); Park et al. (2023); Gutiérrez et al. (2024, HippoRAG); Rasmussen et al. (2025, Zep)",
+        ode: "No endocrine ODEs (heuristic decay)",
+        plast: "Minimal (indexing / LLM importance; no DA/NE/eCB/SHY)",
+        graph: "Yes (formal 1-to-1 SME, TEM, temporal KGs)",
+        rl: "LLM prompting / RAG; text/human sandboxes"
+      },
+      {
+        tradition: "ChimpBench v11 (Spec Verified; Integration Pending v11a–d)",
+        papers: "Synthesizes all 4 traditions + Sapolsky (2017) & wild primatology (Rosati et al., 2020; Wittig et al., 2016; Muller & Wrangham, 2004)",
+        ode: "Verified in spec (21 L2 signals, max Re(λ)=0.6674, 5 lifespan stages)",
+        plast: "Verified in spec (D1/D2, STC, eCB renewal, SWS/REM/SHY 60% floor)",
+        graph: "Verified in spec (4-tier LadybugDB + REL_LINK + 1-to-1 SME)",
+        rl: "v9/v10 implemented & evaluated; v11 bio/SME layer pending integration (v11a–d)",
+        highlight: true
+      }
+    ];
+
+    const ROADMAP_STAGES = [
+      {
+        id: "v11a",
+        title: "v11a · L2 Bio Engine",
+        files: "src/rl/bio-meta.ts, training/v2/bio_signaling.py",
+        goal: "Expose factual Chimp/BodyPercept fields (never candidate.score) and load bio_constellation_graph.json at dt_sub <= 0.035h (<0.5ms/step target).",
+        gate: "100% numeric parity with verify_constellation.py; zero regression with bio_feel toggle."
+      },
+      {
+        id: "v11b",
+        title: "v11b · L3 Arbitration",
+        files: "training/v2/d1_omni_backend.py",
+        goal: "Replace binary threat_fusion with continuous sigmoid arbitration λ_threat(amyg, str) and deliberative λ_delib(pfc, schema_inertia), bounded |ψ| <= 1.4.",
+        gate: "Match/beat v10 live threats (>=68.4% snake, 100% small-party retreat, >=92.3% large-party confront), 0 deaths."
+      },
+      {
+        id: "v11c",
+        title: "v11c · L4 LadybugDB + SME",
+        files: "training/v2/ladybug_memory.py",
+        goal: "Add BioStateSnapshot, REL_LINK, Schema/SME, D1/D2/eCB extinction, near-miss delta_aversive, Lonsdorf observation, and 3-stage dawn consolidate_sleep().",
+        gate: "Measurable 2d Dev Tier-1 gain & persistent multi-day snake-sector memory."
+      },
+      {
+        id: "v11d",
+        title: "v11d · Lifespan + MPO RL",
+        files: "training/v2/d1_rl.py",
+        goal: "Activate all 5 life stages from factual stage/sex/lactating; co-train d1-Omni-2B LoRA with v9.2 Ridge critic, Champion-Anchored KL, and AdamW rollback reset.",
+        gate: "Freeze winning Dev champion, then run ONE-SHOT 7d eval-sealed (protocolHashMatch = true)."
+      }
+    ];
+
+    const AGENT_CHECKLIST = [
+      "Run python3 docs/research/bio-signaling/verify_constellation.py -> exit 0, local max Re(λ) <= 0.85, and 0 disallowed T-* tokens across 4 files (allowlist: T-ACT-2, T-PTY-1).",
+      "Run score-blindness grep & unit test on src/rl/bio-meta.ts and training/v2/ -> 0 access to candidate.score or candidate.reason.",
+      "Log exact git diff and single-axis hypothesis before launching a rollout.",
+      "Evaluate on DEV_SEEDS [48, 7, 13, 29] + eval-threats; execute monotonic KEEP/DISCARD rollback + AdamW reset on any regression or death.",
+      "Keep data/targets.json sealed; run 7-day eval-sealed (SEALED_SEEDS_7D) strictly ONCE after v11a–v11d freeze."
+    ];
+
+    // =========================================================================
+    // 5. STATE
+    // =========================================================================
+    const ui = {
+      mainTab: "overview",
+      archPart: "l2",
+      storyId: "viper",
+      storyStep: 0,
+      autoPlayTimer: null,
+      glossaryCat: "all",
+      glossaryQuery: "",
+      tuning: {
+        threat: 0.55,
+        stressloop: 1.00,
+        buffer: 0.18,
+        shy: 60,
+        reserve: 0.55,
+        stage: "prime_adult"
+      },
+      checklist: AGENT_CHECKLIST.map(() => false)
+    };
+
+    // =========================================================================
+    // 6. TAB 1 RENDERERS (4-LAYER INTERACTIVE SVG + OPUS 5.5 CARDS)
+    // =========================================================================
+    function renderArchMap() {
+      const active = ui.archPart;
+      const isL2 = active === "l2" || active.startsWith("team");
+      const boxes = [
+        { id: "l1", x: 16, y: 20, w: 185, h: 108, title: "Layer 1: Sensors", sub1: "10 Body & Forest Inputs", sub2: "100% Score-Blind", color: "var(--chart-1)", sel: active === "l1" },
+        { id: "l2", x: 236, y: 20, w: 215, h: 108, title: "Layer 2: 21 Signals", sub1: "4 Chemical Teams", sub2: "1s -> mins -> hrs -> days", color: "var(--chart-2)", sel: isL2 },
+        { id: "l3", x: 486, y: 20, w: 200, h: 108, title: "Layer 3: Brain & Drives", sub1: "8 Circuits · 7 Urges", sub2: "Planner vs. Alarm Seesaw", color: "var(--chart-4)", sel: active === "l3" },
+        { id: "l4", x: 721, y: 20, w: 205, h: 108, title: "Layer 4: LadybugDB", sub1: "4 Memory Tiers", sub2: "Episodes -> SME -> Rules", color: "var(--chart-6)", sel: active === "l4" }
+      ];
+
+      document.getElementById("arch-map-wrap").innerHTML = `
+        <svg viewBox="0 0 944 172" class="w-full min-w-[680px] h-auto" role="img" aria-label="4-Layer Interactive Architecture Map">
+          <defs>
+            <marker id="arr-arch" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)" />
+            </marker>
+            <marker id="arr-fb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-6)" />
+            </marker>
+          </defs>
+          <!-- Forward flow arrows -->
+          <line x1="201" y1="74" x2="232" y2="74" stroke="var(--primary)" stroke-width="2.5" class="svg-flow-dash" marker-end="url(#arr-arch)" />
+          <line x1="451" y1="74" x2="482" y2="74" stroke="var(--primary)" stroke-width="2.5" class="svg-flow-dash" marker-end="url(#arr-arch)" />
+          <line x1="686" y1="74" x2="717" y2="74" stroke="var(--primary)" stroke-width="2.5" class="svg-flow-dash" marker-end="url(#arr-arch)" />
+          <!-- Feedback & sleep consolidation loop -->
+          <path d="M 822 128 Q 705 166 586 128" fill="none" stroke="var(--chart-6)" stroke-width="2.2" class="svg-flow-dash" marker-end="url(#arr-fb)" />
+          <text x="705" y="162" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Memory Priors Guide Choices &amp; Overnight Sleep Filing</text>
+          <!-- Safety brake self-loop on L2 -->
+          <path d="M 300 128 Q 344 156 388 128" fill="none" stroke="var(--success)" stroke-width="2" stroke-dasharray="4 4" />
+          <text x="344" y="162" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">Cross-Talk &amp; Safety Brakes (Re(&lambda;) = 0.667)</text>
+          ${boxes.map(b => `
+            <g class="layer-box" data-svg-part="${b.id}">
+              <rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="12"
+                fill="var(--card)" stroke="${b.sel ? "var(--primary)" : b.color}" stroke-width="${b.sel ? "3.2" : "2"}" />
+              <text x="${b.x + 14}" y="${b.y + 30}" font-size="13" font-weight="700" fill="${b.color}">${b.title}</text>
+              <text x="${b.x + 14}" y="${b.y + 56}" font-size="12" font-weight="600" fill="var(--foreground)">${b.sub1}</text>
+              <text x="${b.x + 14}" y="${b.y + 80}" font-size="12" fill="var(--muted-foreground)">${b.sub2}</text>
+              <text x="${b.x + b.w - 12}" y="${b.y + 98}" text-anchor="end" font-size="12" fill="var(--primary)">${b.sel ? "Selected" : "Click to inspect"}</text>
+            </g>
+          `).join("")}
+        </svg>
+      `;
+
+      document.querySelectorAll("[data-svg-part]").forEach(el => {
+        el.addEventListener("click", () => {
+          ui.archPart = el.getAttribute("data-svg-part");
+          renderArchMap();
+          renderArchDetail();
+        });
+      });
+
+      document.querySelectorAll(".part-btn").forEach(btn => {
+        btn.className = "part-btn px-2.5 py-1 rounded-md border " + (btn.dataset.inspectPart === ui.archPart ? "pill-active" : "pill-idle");
+      });
+    }
+
+    function renderArchDetail() {
+      const p = ARCH_PARTS[ui.archPart] || ARCH_PARTS.l2;
+      document.getElementById("arch-detail-card").innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold" style="color:${p.color};">${escapeHtml(p.title)}</h3>
+          <span class="badge-chip">${escapeHtml(p.analogy)}</span>
+        </div>
+        <p class="text-[var(--foreground)] leading-relaxed">${escapeHtml(p.summary)}</p>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+          ${p.items.map(([k, v]) => `
+            <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 space-y-0.5">
+              <div class="font-semibold text-[var(--foreground)] font-mono">${escapeHtml(k)}</div>
+              <div class="text-[var(--muted-foreground)] leading-relaxed">${escapeHtml(v)}</div>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+
+    function renderOpusUpgrades() {
+      document.getElementById("opus-upgrades-grid").innerHTML = OPUS_UPGRADES.map(u => `
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 space-y-2">
+          <div class="font-semibold text-[var(--foreground)]">${escapeHtml(u.title)}</div>
+          <div class="space-y-1">
+            <div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">
+              <span class="font-semibold" style="color:var(--error);">Before:</span>
+              <span class="text-[var(--muted-foreground)]"> ${escapeHtml(u.before)}</span>
+            </div>
+            <div class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">
+              <span class="font-semibold" style="color:var(--success);">After:</span>
+              <span class="text-[var(--foreground)]"> ${escapeHtml(u.after)}</span>
+            </div>
+          </div>
+          <p class="text-[var(--muted-foreground)] leading-relaxed"><strong class="text-[var(--foreground)]">Why it matters:</strong> ${escapeHtml(u.impact)}</p>
+        </div>
+      `).join("");
+    }
+
+    // =========================================================================
+    // 7. TAB 2 RENDERERS (INTERACTIVE CHIMP STORIES)
+    // =========================================================================
+    function renderStorySelector() {
+      const host = document.getElementById("story-selector-strip");
+      host.innerHTML = STORIES.map(s => `
+        <button type="button" data-story-id="${escapeHtml(s.id)}" class="story-btn px-3 py-1.5 rounded-lg border text-xs font-medium transition ${s.id === ui.storyId ? "pill-active" : "pill-idle"}">
+          ${escapeHtml(s.label)}
+        </button>
+      `).join("");
+      host.querySelectorAll(".story-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          stopStoryAutoplay();
+          ui.storyId = btn.dataset.storyId;
+          ui.storyStep = 0;
+          renderStorySelector();
+          renderStoryStage();
+        });
+      });
+    }
+
+    function renderStoryStage() {
+      const story = STORIES.find(s => s.id === ui.storyId) || STORIES[0];
+      if (ui.storyStep >= story.steps.length) ui.storyStep = 0;
+      const st = story.steps[ui.storyStep];
+
+      document.getElementById("story-step-pill").textContent = `Step ${ui.storyStep + 1} of ${story.steps.length}`;
+      document.getElementById("story-clock-pill").textContent = st.clock;
+      document.getElementById("story-step-title").textContent = st.title;
+      document.getElementById("story-step-body").textContent = st.body;
+      document.getElementById("story-step-takeaway").textContent = st.takeaway;
+      document.getElementById("story-memory-note").textContent = st.memNote;
+
+      const arbEl = document.getElementById("story-arb-badge");
+      arbEl.textContent = st.arb;
+      arbEl.style.borderColor = st.arbColor;
+      arbEl.style.color = st.arbColor;
+
+      document.getElementById("story-step-dots").innerHTML = story.steps.map((s, idx) => `
+        <button type="button" data-step-idx="${idx}" class="flex-1 h-2 rounded-full transition" style="background:${idx === ui.storyStep ? "var(--primary)" : idx < ui.storyStep ? "var(--chart-2)" : "var(--border)"};" aria-label="Go to step ${idx + 1}"></button>
+      `).join("");
+      document.querySelectorAll("[data-step-idx]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          ui.storyStep = Number(btn.dataset.stepIdx);
+          renderStoryStage();
+        });
+      });
+
+      document.getElementById("story-bars-container").innerHTML = st.bars.map(b => {
+        const pct = Math.round(clip(b.val, 0, 1) * 100);
+        return `
+          <div class="space-y-1">
+            <div class="flex items-center justify-between font-mono">
+              <span class="text-[var(--foreground)]">${escapeHtml(b.label)}</span>
+              <span class="font-semibold" style="color:${b.color};">${b.val.toFixed(2)} (${pct}%)</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" style="width:${pct}%; background:${b.color};"></div></div>
+          </div>
+        `;
+      }).join("");
+
+      const prevBtn = document.getElementById("btn-story-prev");
+      const nextBtn = document.getElementById("btn-story-next");
+      prevBtn.disabled = ui.storyStep === 0;
+      prevBtn.style.opacity = ui.storyStep === 0 ? "0.45" : "1";
+      nextBtn.textContent = ui.storyStep === story.steps.length - 1 ? "Restart Story ↻" : "Next Step →";
+    }
+
+    function stopStoryAutoplay() {
+      if (ui.autoPlayTimer) {
+        clearInterval(ui.autoPlayTimer);
+        ui.autoPlayTimer = null;
+        const b = document.getElementById("btn-story-autoplay");
+        b.textContent = "Auto-Play Steps";
+        b.className = "px-3 py-1.5 rounded-lg border font-medium pill-idle";
+      }
+    }
+
+    // =========================================================================
+    // 8. TAB 3 RENDERERS (TUNING STUDIO + LIVE EIGENVALUE GAUGE + PROMPT)
+    // =========================================================================
+    function renderTuningStudio() {
+      const t = ui.tuning;
+      const kappa = clip(0.85 * (t.threat / 0.55), 0.45, 1.35);
+      const cortToA = 0.55 * t.stressloop;
+      const aToCort = 0.12 * t.stressloop;
+      const amygToCort = 0.30 * t.stressloop;
+      const otToCort = -0.26 * (t.buffer / 0.18);
+
+      document.getElementById("val-tune-threat").textContent = `${t.threat.toFixed(2)} / κ=${kappa.toFixed(2)}`;
+      document.getElementById("val-tune-stressloop").textContent = `${t.stressloop.toFixed(2)}× (A↔C ${cortToA.toFixed(2)}/${aToCort.toFixed(2)})`;
+      document.getElementById("val-tune-buffer").textContent = `-${t.buffer.toFixed(2)} / ${otToCort.toFixed(2)}`;
+      document.getElementById("val-tune-shy").textContent = `${t.shy}% floor`;
+      document.getElementById("val-tune-reserve").textContent = `${t.reserve.toFixed(2)} threshold`;
+
+      // Sync slider DOM values
+      document.getElementById("sl-tune-threat").value = String(t.threat);
+      document.getElementById("sl-tune-stressloop").value = String(t.stressloop);
+      document.getElementById("sl-tune-buffer").value = String(t.buffer);
+      document.getElementById("sl-tune-shy").value = String(t.shy);
+      document.getElementById("sl-tune-reserve").value = String(t.reserve);
+
+      // Lifespan stage buttons
+      const stageWrap = document.getElementById("tune-stage-pills");
+      stageWrap.innerHTML = COMPACT_GRAPH.lifespan_stages.map(s => `
+        <button type="button" data-tune-stage="${escapeHtml(s.id)}" class="tune-st-btn px-2 py-0.5 rounded border ${s.id === t.stage ? "pill-active" : "pill-idle"}">
+          ${escapeHtml(s.label.split("(")[0].trim())}
+        </button>
+      `).join("");
+      stageWrap.querySelectorAll(".tune-st-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          ui.tuning.stage = btn.dataset.tuneStage;
+          renderTuningStudio();
+        });
+      });
+
+      // Compute REAL linearized eigenvalues on 36x36 L2+L3 & 5x5 stress core!
+      const overrides = {
+        "cortisol_acute->allostatic_load": cortToA,
+        "allostatic_load->cortisol_acute": aToCort,
+        "amygdala_bla_cea->cortisol_acute": amygToCort,
+        "oxytocin->allostatic_load": -t.buffer,
+        "oxytocin->cortisol_acute": otToCort
+      };
+      const eig = computeCoupledEigenvalues(overrides);
+      const maxEig = eig.l23;
+      const safe = maxEig <= 0.78;
+      const warn = maxEig > 0.78 && maxEig <= 0.85;
+      const danger = maxEig > 0.85;
+      const gaugeColor = danger ? "var(--error)" : warn ? "var(--warning)" : "var(--success)";
+      const statusText = danger
+        ? "REJECTED (> 0.85 Red Line — Risk of Stress Latch-Up!)"
+        : warn
+          ? "CAUTION (0.78–0.85 — Near Stability Margin)"
+          : "PASS (<= 0.85 Local Linearized Stability Margin)";
+
+      const markerX = clip((maxEig / 1.25) * 340, 6, 336);
+      const redLineX = (0.85 / 1.25) * 340;
+
+      document.getElementById("stability-gauge-wrap").innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold text-[var(--foreground)]">L2+L3 Local Max Re(&lambda;) = <span class="font-mono text-sm" style="color:${gaugeColor};">${maxEig.toFixed(4)}</span></span>
+          <span class="font-mono text-[var(--muted-foreground)]">Stress Core: ${eig.stress5.toFixed(4)}</span>
+        </div>
+        <svg viewBox="0 0 360 66" class="w-full h-auto" role="img" aria-label="Local Linearized Stability Eigenvalue Gauge">
+          <rect x="10" y="18" width="340" height="16" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.2" />
+          <rect x="10" y="18" width="${(0.78 / 1.25 * 340).toFixed(1)}" height="16" rx="8" fill="var(--success)" opacity="0.25" />
+          <rect x="${(0.78 / 1.25 * 340 + 10).toFixed(1)}" y="18" width="${(0.07 / 1.25 * 340).toFixed(1)}" height="16" fill="var(--warning)" opacity="0.35" />
+          <rect x="${(redLineX + 10).toFixed(1)}" y="18" width="${(340 - redLineX).toFixed(1)}" height="16" rx="4" fill="var(--error)" opacity="0.28" />
+          <line x1="${(redLineX + 10).toFixed(1)}" y1="10" x2="${(redLineX + 10).toFixed(1)}" y2="42" stroke="var(--error)" stroke-width="2" stroke-dasharray="3 2" />
+          <circle cx="${(markerX + 10).toFixed(1)}" cy="26" r="7" fill="${gaugeColor}" stroke="var(--card)" stroke-width="2" />
+          <text x="10" y="58" font-size="12" fill="var(--muted-foreground)">0.00</text>
+          <text x="${(redLineX + 10).toFixed(1)}" y="58" text-anchor="middle" font-size="12" font-weight="700" fill="var(--error)">0.85 Limit</text>
+          <text x="350" y="58" text-anchor="end" font-size="12" fill="var(--muted-foreground)">1.25</text>
+        </svg>
+        <div class="font-semibold" style="color:${gaugeColor};">${statusText}</div>
+      `;
+
+      // Simulate 30-night SHY retention at current stage & floor
+      const stObj = COMPACT_GRAPH.lifespan_stages.find(s => s.id === t.stage) || COMPACT_GRAPH.lifespan_stages[2];
+      const rhoEff = 0.90 + 0.10 * stObj.plasticity_modifiers.schema_inertia * 0.70;
+      let wHaz = 1.20, wCons = 1.20;
+      const floorFrac = t.shy / 100.0;
+      for (let n = 0; n < 30; n++) {
+        const wAfter = wCons + rhoEff * (wHaz - wCons);
+        wHaz = Math.max(floorFrac * 1.20, 0.995 * wAfter);
+        wCons = wHaz;
+      }
+      const shyRetPct = (100 * wHaz / 1.20).toFixed(1);
+      const shyOk = Number(shyRetPct) >= 50.0;
+
+      const viperDeltaAv = clip(kappa * 0.92 * clip(0.62 + (t.threat - 0.55) * 0.5, 0.4, 1.15), 0, 1.25);
+      const calmRatio = `${stObj.circuit_gating.pfc_control_w.toFixed(2)} / ${stObj.circuit_gating.amygdala_gain.toFixed(2)}`;
+
+      document.getElementById("tuning-predictions-grid").innerHTML = `
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-2.5 space-y-0.5">
+          <div class="text-[var(--muted-foreground)]">Viper Near-Miss Teaching (&delta;_av)</div>
+          <div class="font-mono font-semibold text-sm" style="color:${viperDeltaAv > 0.45 ? "var(--success)" : "var(--warning)"};">${viperDeltaAv.toFixed(2)} ${viperDeltaAv > 0.75 ? "(Very Cautious)" : viperDeltaAv >= 0.45 ? "(Strong Escape)" : "(Weak Warning)"}</div>
+        </div>
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-2.5 space-y-0.5">
+          <div class="text-[var(--muted-foreground)]">30-Night Snake Warning Kept</div>
+          <div class="font-mono font-semibold text-sm" style="color:${shyOk ? "var(--success)" : "var(--error)"};">${shyRetPct}% ${shyOk ? "(Passes >=50%)" : "(Fails Test iv!)"}</div>
+        </div>
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-2.5 space-y-0.5">
+          <div class="text-[var(--muted-foreground)]">Stress Recovery &amp; Ally Calm</div>
+          <div class="font-mono font-semibold text-sm" style="color:${danger ? "var(--error)" : "var(--chart-2)"};">${danger ? "Slow / Latch Risk" : t.buffer >= 0.22 ? "Fast Ally Recovery" : "Standard (~5d model)"}</div>
+        </div>
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-2.5 space-y-0.5">
+          <div class="text-[var(--muted-foreground)]">${escapeHtml(stObj.label.split("(")[0].trim())} PFC / Amyg Gate</div>
+          <div class="font-mono font-semibold text-sm text-[var(--chart-4)]">${calmRatio} · BDNF ${stObj.plasticity_modifiers.bdnf_ceiling.toFixed(2)}</div>
+        </div>
+      `;
+
+      // Generate copyable Agent Guidance Prompt
+      const diffs = [];
+      if (Math.abs(t.threat - 0.55) > 0.005) diffs.push(`acute_threat_cue->amygdala_bla_cea to ${t.threat.toFixed(2)} and kappa_threat to ${kappa.toFixed(2)}`);
+      if (Math.abs(t.stressloop - 1.00) > 0.01) diffs.push(`stress feedback scale to ${t.stressloop.toFixed(2)}x (cortisol->allostatic_load=${cortToA.toFixed(2)}, allostatic_load->cortisol=${aToCort.toFixed(2)})`);
+      if (Math.abs(t.buffer - 0.18) > 0.005) diffs.push(`oxytocin->allostatic_load to -${t.buffer.toFixed(2)} and oxytocin->cortisol_acute to ${otToCort.toFixed(2)}`);
+      if (t.shy !== 60) diffs.push(`v11 SHY high-capture/hazard retention floor to ${(t.shy / 100).toFixed(2)} * w_peak`);
+      if (Math.abs(t.reserve - 0.55) > 0.005) diffs.push(`energy_deficit_below_055 threshold to ${t.reserve.toFixed(2)}`);
+
+      const obs = (document.getElementById("inp-observed-note").value || "").trim() || "improving simulated chimpanzee survival and realism on dev seeds";
+      const changeList = diffs.length > 0 ? diffs.join("; ") : "keep default v11.1.0 baseline parameters for a single-axis ablation";
+      const promptText =
+        `Adjust ${changeList} in docs/research/bio-signaling/bio_constellation_graph.json (focusing on stage: ${t.stage}) because I observed: "${obs}". ` +
+        `STRICT GUARDRAILS: Do NOT touch src/sim/, src/field/, src/compare/, or data/targets.json, and NEVER read candidate.score or held-out targets. ` +
+        `First run \`python3 docs/research/bio-signaling/verify_constellation.py\` and confirm exit code 0 with local max Re(lambda) <= 0.85 (previewed: ${maxEig.toFixed(4)}) and 0 disallowed T-* tokens before running any single-axis dev rollout.`;
+      document.getElementById("generated-prompt-box").value = promptText;
+    }
+
+    function renderTroubleshootCards(filterText) {
+      const q = (filterText || "").toLowerCase().trim();
+      const filtered = TROUBLESHOOT_ITEMS.filter(it =>
+        !q || (it.see + " " + it.lever + " " + it.warn).toLowerCase().includes(q)
+      );
+      const host = document.getElementById("troubleshoot-cards-grid");
+      host.innerHTML = filtered.map((it, idx) => `
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1.5 flex flex-col justify-between">
+          <div class="space-y-1">
+            <div class="font-semibold text-[var(--foreground)]">If you see: ${escapeHtml(it.see)}</div>
+            <div class="font-mono text-[var(--primary)]">Lever: ${escapeHtml(it.lever)} (${escapeHtml(it.dir)})</div>
+            <div class="text-[var(--muted-foreground)]">Watch out: ${escapeHtml(it.warn)}</div>
+          </div>
+          ${it.preset ? `<div class="pt-1"><button type="button" data-apply-preset="${idx}" class="px-2.5 py-1 rounded border text-xs pill-idle">Load in Tuning Studio</button></div>` : ""}
+        </div>
+      `).join("");
+
+      host.querySelectorAll("[data-apply-preset]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const item = filtered[Number(btn.dataset.applyPreset)];
+          if (item && item.preset) {
+            Object.assign(ui.tuning, item.preset);
+            document.getElementById("inp-observed-note").value = item.see;
+            renderTuningStudio();
+          }
+        });
+      });
+    }
+
+    // =========================================================================
+    // 9. TAB 4 RENDERERS (TIMELINE SVG, MATRIX, ROADMAP & CHECKLIST)
+    // =========================================================================
+    function renderScienceTab() {
+      const milestones = [
+        { yr: 1983, x: 48, label: "Gentner", sub: "SME Analogy", color: "var(--chart-6)" },
+        { yr: 1997, x: 145, label: "Cañamero", sub: "Hormonal Animats", color: "var(--chart-2)" },
+        { yr: 1999, x: 242, label: "Hemelrijk", sub: "DomWorld ABM", color: "var(--chart-2)" },
+        { yr: 2002, x: 339, label: "Doya", sub: "DA/5HT/NE/ACh RL", color: "var(--chart-3)" },
+        { yr: 2008, x: 436, label: "Clopath/Bach", sub: "STC & MicroPsi", color: "var(--chart-3)" },
+        { yr: 2014, x: 538, label: "Keramati/Evers", sub: "HRL & EMO-model", color: "var(--chart-1)" },
+        { yr: 2020, x: 642, label: "Whittington", sub: "TEM Cognitive Map", color: "var(--chart-6)" },
+        { yr: 2022, x: 740, label: "Tadros", sub: "Sleep-Replay AI", color: "var(--chart-4)" },
+        { yr: 2025, x: 842, label: "HippoRAG/Zep", sub: "LLM Agent Graphs", color: "var(--chart-6)" },
+        { yr: 2026, x: 938, label: "v11 Spec", sub: "Pending v11a–d", color: "var(--primary)" }
+      ];
+
+      document.getElementById("science-timeline-wrap").innerHTML = `
+        <svg viewBox="0 0 990 124" class="w-full min-w-[740px] h-auto" role="img" aria-label="Published Science Timeline 1983 to 2026">
+          <line x1="36" y1="62" x2="956" y2="62" stroke="var(--border)" stroke-width="2.5" />
+          ${milestones.map((m, idx) => {
+            const top = idx % 2 === 0;
+            const yText1 = top ? 22 : 92;
+            const yText2 = top ? 38 : 109;
+            return `
+              <line x1="${m.x}" y1="62" x2="${m.x}" y2="${top ? 46 : 78}" stroke="${m.color}" stroke-width="1.8" />
+              <circle cx="${m.x}" cy="62" r="6" fill="${m.color}" stroke="var(--card)" stroke-width="2" />
+              <text x="${m.x}" y="${yText1}" text-anchor="middle" font-size="12" font-weight="700" fill="var(--foreground)">${m.yr} ${m.label}</text>
+              <text x="${m.x}" y="${yText2}" text-anchor="middle" font-size="12" fill="var(--muted-foreground)">${m.sub}</text>
+            `;
+          }).join("")}
+        </svg>
+      `;
+
+      document.getElementById("prior-art-matrix-body").innerHTML = PRIOR_ART_ROWS.map(r => `
+        <tr class="${r.highlight ? "bg-[var(--content)] font-medium" : ""}">
+          <td class="py-2.5 pr-3 font-semibold ${r.highlight ? "text-[var(--primary)]" : "text-[var(--foreground)]"}">${escapeHtml(r.tradition)}</td>
+          <td class="py-2.5 px-2 text-[var(--muted-foreground)]">${escapeHtml(r.papers)}</td>
+          <td class="py-2.5 px-2">${escapeHtml(r.ode)}</td>
+          <td class="py-2.5 px-2">${escapeHtml(r.plast)}</td>
+          <td class="py-2.5 px-2">${escapeHtml(r.graph)}</td>
+          <td class="py-2.5 pl-2">${escapeHtml(r.rl)}</td>
+        </tr>
+      `).join("");
+
+      document.getElementById("roadmap-stages-grid").innerHTML = ROADMAP_STAGES.map(st => `
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3.5 space-y-2">
+          <div class="font-semibold text-[var(--primary)]">${escapeHtml(st.title)}</div>
+          <div class="font-mono text-[var(--code-foreground)] break-words">${escapeHtml(st.files)}</div>
+          <p class="text-[var(--foreground)] leading-relaxed">${escapeHtml(st.goal)}</p>
+          <div class="pt-1.5 border-t border-[var(--card-border)] text-[var(--muted-foreground)]"><strong class="text-[var(--foreground)]">Gate:</strong> ${escapeHtml(st.gate)}</div>
+        </div>
+      `).join("");
+
+      renderChecklist();
+    }
+
+    function renderChecklist() {
+      const doneCount = ui.checklist.filter(Boolean).length;
+      document.getElementById("checklist-progress").textContent = `${doneCount} / ${AGENT_CHECKLIST.length} checked`;
+      document.getElementById("agent-checklist-rows").innerHTML = AGENT_CHECKLIST.map((item, idx) => `
+        <label class="flex items-start gap-2.5 p-2 rounded-lg border border-[var(--border)] bg-[var(--card)] cursor-pointer">
+          <input type="checkbox" data-chk-idx="${idx}" ${ui.checklist[idx] ? "checked" : ""} class="mt-0.5 accent-[var(--primary)] shrink-0" />
+          <span class="${ui.checklist[idx] ? "line-through text-[var(--muted-foreground)]" : "text-[var(--foreground)]"} leading-relaxed">${escapeHtml(item)}</span>
+        </label>
+      `).join("");
+
+      document.querySelectorAll("[data-chk-idx]").forEach(inp => {
+        inp.addEventListener("change", () => {
+          ui.checklist[Number(inp.dataset.chkIdx)] = inp.checked;
+          renderChecklist();
+        });
+      });
+    }
+
+    // =========================================================================
+    // 10. GLOSSARY DRAWER & QUICK LOOKUP BAR
+    // =========================================================================
+    function renderGlossaryList() {
+      const q = ui.glossaryQuery.toLowerCase().trim();
+      const items = GLOSSARY.filter(g => {
+        if (ui.glossaryCat !== "all" && g.cat !== ui.glossaryCat) return false;
+        if (q && !(g.term + " " + g.def).toLowerCase().includes(q)) return false;
+        return true;
+      });
+      document.getElementById("glossary-list-body").innerHTML = items.length === 0
+        ? `<div class="text-[var(--muted-foreground)] py-4 text-center">No matching terms found.</div>`
+        : items.map(g => `
+            <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3 space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">${escapeHtml(g.term)}</span>
+                <span class="badge-chip">${escapeHtml(g.cat)}</span>
+              </div>
+              <p class="text-[var(--muted-foreground)] leading-relaxed">${escapeHtml(g.def)}</p>
+            </div>
+          `).join("");
+    }
+
+    function openGlossaryDrawer(prefill) {
+      if (prefill !== undefined) {
+        ui.glossaryQuery = prefill;
+        document.getElementById("drawer-glossary-search").value = prefill;
+      }
+      renderGlossaryList();
+      document.getElementById("glossary-backdrop").classList.add("open");
+      document.getElementById("glossary-drawer").classList.add("open");
+    }
+
+    function closeGlossaryDrawer() {
+      document.getElementById("glossary-backdrop").classList.remove("open");
+      document.getElementById("glossary-drawer").classList.remove("open");
+    }
+
+    // =========================================================================
+    // 11. WIRE EVENTS & LIVE THEMECHANGE SYNC
+    // =========================================================================
+    function switchMainTab(tabId) {
+      ui.mainTab = tabId;
+      stopStoryAutoplay();
+      document.querySelectorAll(".main-tab-btn").forEach(b => {
+        b.className = "main-tab-btn px-3.5 py-2 rounded-lg border text-xs font-semibold transition " +
+          (b.dataset.mainTab === tabId ? "pill-active" : "pill-idle");
+      });
+      ["overview", "stories", "tuning", "science"].forEach(id => {
+        document.getElementById("tab-" + id).classList.toggle("hidden", id !== tabId);
+      });
+    }
+
+    function wireEvents() {
+      document.querySelectorAll(".main-tab-btn").forEach(btn => {
+        btn.addEventListener("click", () => switchMainTab(btn.dataset.mainTab));
+      });
+
+      document.querySelectorAll(".part-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          ui.archPart = btn.dataset.inspectPart;
+          renderArchMap();
+          renderArchDetail();
+        });
+      });
+
+      // Story controls
+      document.getElementById("btn-story-prev").addEventListener("click", () => {
+        stopStoryAutoplay();
+        if (ui.storyStep > 0) { ui.storyStep--; renderStoryStage(); }
+      });
+      document.getElementById("btn-story-next").addEventListener("click", () => {
+        stopStoryAutoplay();
+        const story = STORIES.find(s => s.id === ui.storyId) || STORIES[0];
+        ui.storyStep = (ui.storyStep + 1) % story.steps.length;
+        renderStoryStage();
+      });
+      document.getElementById("btn-story-autoplay").addEventListener("click", (ev) => {
+        if (ui.autoPlayTimer) {
+          stopStoryAutoplay();
+        } else {
+          ev.currentTarget.textContent = "Pause Auto-Play";
+          ev.currentTarget.className = "px-3 py-1.5 rounded-lg border font-medium pill-active";
+          ui.autoPlayTimer = setInterval(() => {
+            const story = STORIES.find(s => s.id === ui.storyId) || STORIES[0];
+            ui.storyStep = (ui.storyStep + 1) % story.steps.length;
+            renderStoryStage();
+          }, 3600);
+        }
+      });
+
+      // Tuning Studio sliders
+      document.getElementById("sl-tune-threat").addEventListener("input", e => { ui.tuning.threat = parseFloat(e.target.value); renderTuningStudio(); });
+      document.getElementById("sl-tune-stressloop").addEventListener("input", e => { ui.tuning.stressloop = parseFloat(e.target.value); renderTuningStudio(); });
+      document.getElementById("sl-tune-buffer").addEventListener("input", e => { ui.tuning.buffer = parseFloat(e.target.value); renderTuningStudio(); });
+      document.getElementById("sl-tune-shy").addEventListener("input", e => { ui.tuning.shy = parseInt(e.target.value, 10); renderTuningStudio(); });
+      document.getElementById("sl-tune-reserve").addEventListener("input", e => { ui.tuning.reserve = parseFloat(e.target.value); renderTuningStudio(); });
+      document.getElementById("inp-observed-note").addEventListener("input", renderTuningStudio);
+      document.getElementById("btn-tuning-reset").addEventListener("click", () => {
+        ui.tuning = { threat: 0.55, stressloop: 1.00, buffer: 0.18, shy: 60, reserve: 0.55, stage: "prime_adult" };
+        document.getElementById("inp-observed-note").value = "";
+        renderTuningStudio();
+      });
+      document.getElementById("btn-copy-prompt").addEventListener("click", () => {
+        const box = document.getElementById("generated-prompt-box");
+        const status = document.getElementById("copy-status-msg");
+        const text = box.value;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => {
+            status.textContent = "Copied agent guidance prompt to clipboard!";
+            setTimeout(() => { status.textContent = ""; }, 2600);
+          }).catch(() => {
+            box.select();
+            status.textContent = "Prompt highlighted — press Cmd/Ctrl+C to copy.";
+          });
+        } else {
+          box.select();
+          status.textContent = "Prompt highlighted — press Cmd/Ctrl+C to copy.";
+        }
+      });
+      document.getElementById("troubleshoot-search").addEventListener("input", e => renderTroubleshootCards(e.target.value));
+
+      // Glossary bar + drawer
+      document.getElementById("btn-open-glossary").addEventListener("click", () => openGlossaryDrawer());
+      document.getElementById("btn-close-glossary").addEventListener("click", closeGlossaryDrawer);
+      document.getElementById("glossary-backdrop").addEventListener("click", closeGlossaryDrawer);
+      document.getElementById("drawer-glossary-search").addEventListener("input", e => {
+        ui.glossaryQuery = e.target.value;
+        renderGlossaryList();
+      });
+      document.querySelectorAll(".gl-cat-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          ui.glossaryCat = btn.dataset.glCat;
+          document.querySelectorAll(".gl-cat-btn").forEach(b => {
+            b.className = "gl-cat-btn px-2 py-0.5 rounded border " + (b.dataset.glCat === ui.glossaryCat ? "pill-active" : "pill-idle");
+          });
+          renderGlossaryList();
+        });
+      });
+
+      document.getElementById("quick-glossary-input").addEventListener("input", e => {
+        const q = e.target.value.trim().toLowerCase();
+        const resEl = document.getElementById("quick-glossary-result");
+        if (!q) {
+          resEl.innerHTML = 'Type a word above or click <strong class="text-[var(--foreground)]">Search Glossary</strong> to browse all 26 ASD-100 terms.';
+          return;
+        }
+        const match = GLOSSARY.find(g => g.term.toLowerCase().includes(q) || g.def.toLowerCase().includes(q));
+        if (match) {
+          resEl.innerHTML = `<strong class="text-[var(--primary)]">${escapeHtml(match.term)}:</strong> <span class="text-[var(--foreground)]">${escapeHtml(match.def)}</span>`;
+        } else {
+          resEl.textContent = "No direct glossary match — try LTP, SHY, SME, oxytocin, SWS, or REM.";
+        }
+      });
+
+      // Live Antigravity Theme Sync
+      window.addEventListener("themechange", () => {
+        renderArchMap();
+        renderTuningStudio();
+        renderScienceTab();
+      });
+    }
+
+    // =========================================================================
+    // 12. BOOTSTRAP
+    // =========================================================================
+    wireEvents();
+    renderArchMap();
+    renderArchDetail();
+    renderOpusUpgrades();
+    renderStorySelector();
+    renderStoryStage();
+    renderTuningStudio();
+    renderTroubleshootCards("");
+    renderScienceTab();
+    renderGlossaryList();
+  })();
+  </script>
+</body>
+</html>

@@ -105,10 +105,20 @@ def compute_bout_advantages(
 
     returns = [0.0] * len(transitions)
     for (w_idx, _c_id), idxs in by_agent.items():
+        # Group consecutive same-time_h transitions (2-stage kind + target) so both stages
+        # share the un-split bout reward with a single gamma discount step per bout.
+        groups: list[list[int]] = []
+        for idx in idxs:
+            if groups and abs(float(transitions[idx].time_h) - float(transitions[groups[-1][0]].time_h)) < 1e-6:
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
         g = float(world_bonuses.get(w_idx, 0.0)) if world_bonuses else 0.0
-        for i in reversed(idxs):
-            g = transitions[i].reward + gamma * g
-            returns[i] = g
+        for grp in reversed(groups):
+            bout_r = sum(float(transitions[i].reward) for i in grp)
+            g = bout_r + gamma * g
+            for i in grp:
+                returns[i] = g
 
     def _standardize(indices: list[int], out: list[float]) -> None:
         vals = [returns[i] for i in indices]
@@ -139,13 +149,20 @@ def mpo_soft_target(
     min_prob: float = 1e-4,
     base_probs: list[float] | None = None,
     kl_alpha: float = 0.0,
+    q_values: list[float] | None = None,
+    residual_advantage: float = 0.0,
 ) -> list[float]:
     """
-    KL-regularized Maximum a Posteriori Policy Optimisation (MPO) / mirror-descent target:
+    KL-regularized MPO soft target with full-menu Q(s, a) E-step and zero-Jensen-drift fallback:
       prior(a) proportional to p_old(a)^(1 - kl_alpha) * p_base(a)^kl_alpha
-      q(a)     proportional to prior(a) * exp(eta * advantage * I[a == chosen_idx])
-    Strictly valid simplex (all entries > 0, sum == 1.0) for BOTH positive and negative advantages,
-    compatible with Endor's cross_entropy soft-label contract and weight >= 0 constraint.
+      - When menu-wide `q_values` are provided (option-conditioned Q-critic):
+          q_E(a) proportional to prior(a) * exp(clip(eta * (Q(s, a) - E_prior[Q]), -4, 4))
+        optionally followed by an unbiased linear simplex step on `residual_advantage`.
+      - When `q_values` is None (single-action fallback):
+          q(i) = prior(i) + clip(eta * prior(a) * A, -m_a, +m_a) * (I[i == a] - prior(i))
+        with symmetric simplex bound `m_a`, eliminating second-order Jensen entropy drift toward
+        uniform under zero-mean advantage noise while matching MPO's first-order step size.
+    Strictly valid simplex (all entries > 0, sum == 1.0) for BOTH positive and negative advantages.
     """
     k = len(probs)
     if k < 2:
@@ -153,13 +170,13 @@ def mpo_soft_target(
     if not (0 <= chosen_idx < k):
         raise ValueError(f"chosen_idx {chosen_idx} out of range for {k} options")
 
-    old = [max(min_prob, float(p)) for p in probs]
+    old = [max(min_prob, float(p) if math.isfinite(float(p)) else min_prob) for p in probs]
     s_old = sum(old)
     old = [p / s_old for p in old]
 
     alpha = max(0.0, min(0.95, float(kl_alpha)))
     if base_probs is not None and len(base_probs) == k and alpha > 0.0:
-        bp = [max(min_prob, float(p)) for p in base_probs]
+        bp = [max(min_prob, float(p) if math.isfinite(float(p)) else min_prob) for p in base_probs]
         s_bp = sum(bp)
         bp = [p / s_bp for p in bp]
         prior = [(p ** (1.0 - alpha)) * (b ** alpha) for p, b in zip(old, bp)]
@@ -168,10 +185,39 @@ def mpo_soft_target(
     else:
         prior = old
 
-    tilt = max(-4.0, min(4.0, eta * float(advantage)))
-    unnorm = [p * (math.exp(tilt) if i == chosen_idx else 1.0) for i, p in enumerate(prior)]
-    total = sum(unnorm)
-    q = [u / total for u in unnorm]
+    def _linear_simplex_step(base_p: list[float], a: int, adv_val: float) -> list[float]:
+        adv_f = float(adv_val)
+        if not math.isfinite(adv_f) or abs(adv_f) <= 1e-12 or abs(float(eta)) <= 1e-12:
+            return list(base_p)
+        # State-uniform symmetric simplex bound across all actions (avoids p_a^2 action-weighting sign flips
+        # where a rare best action loses mass in expectation while keeping exact zero drift on symmetric noise).
+        min_p = min(base_p)
+        eps = min(min_prob, 0.5 * min_p)
+        m_state = max(
+            0.0,
+            min(
+                0.95,
+                (min_p - eps) / max(1e-9, 1.0 - min_p),
+                1.0 - eps / max(1e-9, min_p),
+            ),
+        )
+        s = max(-m_state, min(m_state, float(eta) * adv_f))
+        return [p + s * ((1.0 if i == a else 0.0) - p) for i, p in enumerate(base_p)]
+
+    if q_values is not None and len(q_values) == k:
+        qv = [float(v) if math.isfinite(float(v)) else 0.0 for v in q_values]
+        q_bar = sum(p * v for p, v in zip(prior, qv))
+        tilts = [max(-4.0, min(4.0, float(eta) * (v - q_bar))) for v in qv]
+        m_tilt = max(tilts)
+        unnorm = [p * math.exp(t - m_tilt) for p, t in zip(prior, tilts)]
+        total = sum(unnorm)
+        q = [max(min_prob * 0.1, u / total) for u in unnorm]
+        s_q = sum(q)
+        q = [x / s_q for x in q]
+        if abs(float(residual_advantage)) > 1e-12:
+            q = _linear_simplex_step(q, chosen_idx, residual_advantage)
+    else:
+        q = _linear_simplex_step(prior, chosen_idx, advantage)
 
     drift = 1.0 - sum(q)
     q[chosen_idx] = max(0.0, q[chosen_idx] + drift)

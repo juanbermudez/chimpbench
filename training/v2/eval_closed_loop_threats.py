@@ -27,8 +27,9 @@ def run_closed_loop_threats(
     policy: str,
     seeds: list[int],
     duration_ticks: int = 60,
-    batch_window_ticks: int = 2,
-    flat_menu: bool = True,
+    batch_window_ticks: int = 0,
+    flat_menu: bool = False,
+    control_min_age: float = 0.0,
     model: str | None = None,
     mlp_ckpt: Path | None = None,
     temperature: float = 0.0,
@@ -99,8 +100,9 @@ def run_closed_loop_threats(
             "config": {
                 "seeds": seeds,
                 "durationTicks": duration_ticks,
-                "batchWindowTicks": batch_window_ticks,
+                "batchWindowTicks": 0,
                 "flatMenu": flat_menu,
+                "controlMinAge": control_min_age,
                 "includePacket": policy == "endor",
                 "includeTensor": policy == "mlp",
                 "rulesOnly": policy == "rules",
@@ -161,20 +163,21 @@ def run_closed_loop_threats(
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Closed-loop 15-min field-experiment trajectory benchmark")
-    p.add_argument("--seeds", type=str, default="48,7,13,29,101,107")
+    p.add_argument("--seeds", type=str, default="48,7,13,29,31,37,41,43,53,59,61,67,71,73,79,83")
     p.add_argument("--models", type=str, default="mapika/decider-2b,cb-v5-bio-2b")
     p.add_argument("--mlp-ckpt", type=Path, default=Path("artifacts/v2/micro-mlp-hyp2/micro_mlp_best.pt"))
     p.add_argument("--temperature", type=float, default=0.8)
+    p.add_argument("--flat-menu", action="store_true")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     seeds = [int(x.strip()) for x in a.seeds.split(",") if x.strip()]
 
     results: dict[str, Any] = {}
-    results["rules"] = run_closed_loop_threats(policy="rules", seeds=seeds)
+    results["rules"] = run_closed_loop_threats(policy="rules", seeds=seeds, flat_menu=a.flat_menu)
     if a.mlp_ckpt.exists():
-        results["micro_mlp_60k"] = run_closed_loop_threats(policy="mlp", seeds=seeds, mlp_ckpt=a.mlp_ckpt, temperature=a.temperature)
+        results["micro_mlp_60k"] = run_closed_loop_threats(policy="mlp", seeds=seeds, mlp_ckpt=a.mlp_ckpt, temperature=a.temperature, flat_menu=a.flat_menu)
     for m in [x.strip() for x in a.models.split(",") if x.strip()]:
-        results[m] = run_closed_loop_threats(policy="endor", model=m, seeds=seeds, temperature=a.temperature, flat_menu=True)
+        results[m] = run_closed_loop_threats(policy="endor", model=m, seeds=seeds, temperature=a.temperature, flat_menu=a.flat_menu)
 
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(results, indent=2) + "\n")

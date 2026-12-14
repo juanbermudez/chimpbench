@@ -1,5 +1,5 @@
 import type { World } from '../types';
-import type { DecisionController, DecisionTrace, Roster } from '../decision';
+import type { DecisionController, DecisionTrace } from '../decision';
 import { newSimState, newX, OPTIONAL_SIM, OPTIONAL_X } from '../sim/state';
 import { REGISTRY_HASH } from '../sim/params';
 
@@ -21,10 +21,12 @@ export const STATE_VERSION = 1;
 export const SNAPSHOT_TRACES = 50;
 
 export interface PersistedDecider {
-  roster: Roster; agreement: { same: number; total: number };
-  calls: number; applied: number; revalidated: number; discarded: number; fallbacks: number;
+  calls: number; applied: number; revalidated: number; discarded: number; singleOptions?: number;
   traces: DecisionTrace[];
-  /** The mode "Model decides for every adult" only (src/drive): who set each animal's act in progress (the ledger's owners). */
+  /** Legacy fields tolerated on older saves; never written in pure population-wide lockstep mode. */
+  roster?: string;
+  agreement?: { same: number; total: number };
+  fallbacks?: number;
   drive?: { owners: Record<string, 'model' | 'held' | 'rules'> };
 }
 export interface PersistedSession {
@@ -107,8 +109,14 @@ export function worldShapeProblem(world: World): string {
 }
 
 export function captureDecider(d: DecisionController, maxTraces = SNAPSHOT_TRACES): PersistedDecider {
-  return { roster: d.roster, agreement: { ...d.agreement }, calls: d.calls, applied: d.applied, revalidated: d.revalidated,
-    discarded: d.discarded, fallbacks: d.fallbacks, traces: d.traces.slice(-maxTraces) };
+  return {
+    calls: d.calls,
+    applied: d.applied,
+    revalidated: d.revalidated,
+    singleOptions: d.singleOptions,
+    discarded: d.discarded,
+    traces: d.traces.slice(-maxTraces),
+  };
 }
 
 /**
@@ -117,10 +125,15 @@ export function captureDecider(d: DecisionController, maxTraces = SNAPSHOT_TRACE
  */
 export function restoreDecider(d: DecisionController, saved: PersistedDecider, savedAt: number): void {
   const prefix = `s${savedAt.toString(36)}:`;
-  d.agreement = { same: saved.agreement?.same ?? 0, total: saved.agreement?.total ?? 0 };
-  d.calls = saved.calls ?? 0; d.applied = saved.applied ?? 0; d.revalidated = saved.revalidated ?? 0;
-  d.discarded = saved.discarded ?? 0; d.fallbacks = saved.fallbacks ?? 0;
-  d.traces = (saved.traces ?? []).map(t => (/^s[0-9a-z]+:/.test(t.id) ? t : { ...t, id: prefix + t.id }));
+  d.calls = saved.calls ?? 0;
+  d.applied = saved.applied ?? 0;
+  d.revalidated = saved.revalidated ?? 0;
+  d.singleOptions = saved.singleOptions ?? 0;
+  d.discarded = saved.discarded ?? 0;
+  // Filter out any legacy non-model/non-single-option traces only by normalizing cleanly if needed, keeping valid traces.
+  d.traces = (saved.traces ?? [])
+    .filter(t => t && (t.source === 'model' || t.source === 'single-legal-option'))
+    .map(t => (/^s[0-9a-z]+:/.test(t.id) ? t : { ...t, id: prefix + t.id }));
 }
 
 /**
@@ -187,20 +200,20 @@ export function parseEnvelope(text: string): SaveEnvelope {
   if (!compat.ok) throw new SaveError(`Cannot open this save: ${compat.reason}`, 'incompatible');
   const problem = worldShapeProblem(env.world);
   if (problem) throw new SaveError(`Cannot open this save: ${problem}`, 'incompatible');
-  env.decider ??= { roster: 'selected', agreement: { same: 0, total: 0 }, calls: 0, applied: 0, revalidated: 0, discarded: 0, fallbacks: 0, traces: [] };
+  env.decider ??= { calls: 0, applied: 0, revalidated: 0, singleOptions: 0, discarded: 0, traces: [] };
   env.session ??= { clock: { speedId: '1x', playing: false }, ui: null };
   return env;
 }
 
 /** Settings › Export (v0.2.0) JSON: { version, clock, policy, decider, traces, world }. */
-interface LegacyExport { version: string; world: World; traces?: DecisionTrace[]; decider?: { roster?: Roster; agreement?: { same: number; total: number } }; clock?: { speedId?: string } }
+interface LegacyExport { version: string; world: World; traces?: DecisionTrace[]; decider?: { roster?: string; agreement?: { same: number; total: number } }; clock?: { speedId?: string } }
 function isLegacy(v: unknown): v is LegacyExport {
   return !!v && typeof v === 'object' && typeof (v as LegacyExport).version === 'string' && !!(v as LegacyExport).world && (v as SaveEnvelope).format === undefined;
 }
 /** Legacy exports carry no stamp; they are stamped as current and then must pass the structural world check. */
 function fromLegacy(v: LegacyExport): SaveEnvelope {
   return { format: SAVE_FORMAT, app: v.version, stateVersion: STATE_VERSION, stateShape: STATE_SHAPE, savedAt: Date.now(), world: v.world,
-    decider: { roster: v.decider?.roster ?? 'selected', agreement: v.decider?.agreement ?? { same: 0, total: 0 }, calls: 0, applied: 0, revalidated: 0, discarded: 0, fallbacks: 0, traces: (v.traces ?? []).slice(-SNAPSHOT_TRACES) },
+    decider: { calls: 0, applied: 0, revalidated: 0, singleOptions: 0, discarded: 0, traces: (v.traces ?? []).slice(-SNAPSHOT_TRACES) },
     session: { clock: { speedId: v.clock?.speedId ?? '1x', playing: false }, ui: null } };
 }
 

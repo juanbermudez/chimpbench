@@ -50,7 +50,6 @@ export interface Ctx {
   setSide(mode: RightMode): void; toggleSide(mode: RightMode): void;
   openSettings(): void;
   fireExperiment(kind: InterventionKind): void;
-  setModelControl(on: boolean): void;
   cycle(dir: 1 | -1): void;
   /** User-initiated speed change (ends the dawn prologue). */
   setSpeed(id: string): void;
@@ -141,6 +140,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     <div class="scalebar" role="img" hidden data-occluder><i class="sb-rule" aria-hidden="true"></i><span class="sb-label" aria-hidden="true"></span></div>
     <div class="fruitkey" role="note" aria-label="Key to the Food layer's map overlays" hidden data-occluder><span class="fk-fruit" hidden><i class="fk-d" aria-hidden="true"></i><span class="fk-fruit-text"></span></span><span class="fk-mem" hidden><i class="fk-d fk-hollow" aria-hidden="true"></i><span>tree <b class="fk-mem-name"></b> remembers</span></span><em>map overlay</em></div>
     <div class="prologue" hidden data-occluder><b>Dawn in Kibale</b><span>Fast-forwarding at 10 min/s until 07:15</span></div>
+    <div class="model-paused" role="status" aria-live="polite" hidden data-occluder><span class="mpb-dot" aria-hidden="true"></span><span class="mpb-text"><b data-k="mpb-title">Simulation paused</b><span data-k="mpb-detail"></span></span><button class="btn" data-act="banner-retry">Retry provider</button><button class="btn" data-act="banner-model">Model panel</button></div>
     <div class="mobile-bar" data-occluder><button data-mobile="left" aria-pressed="false">${icon('history')}<span>Field log</span></button><button data-mobile="right" aria-pressed="false">${icon('users')}<span>Communities</span></button></div>
     <div class="toasts" aria-live="polite"></div>
     <div class="society" hidden data-occluder></div>
@@ -259,18 +259,6 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     },
     setPicking(on) { state.picking = on; syncPanels(); experiments.update(); },
     fireExperiment(kind) { fire(kind); },
-    setModelControl(on) {
-      const w = deps.getWorld(), c = ctx.selected();
-      if (on) {
-        if (w.modelPolicy.mode === 'off') deps.setPolicy('async');
-        if (c && c.controller !== 'model') deps.setRoster('selected', c.id);
-        ctx.notify({ text: `The selected provider now decides for ${c?.name ?? 'the selected chimp'} (${w.modelPolicy.mode}).`, cat: 'model' });
-      } else {
-        deps.setPolicy('off');
-        ctx.notify({ text: 'Model off — rules decide for every chimp.', cat: 'model' });
-      }
-      ctx.refresh();
-    },
     cycle(dir) {
       const w = deps.getWorld(), c = ctx.selected(); if (!c) return;
       const order = memberOrder(w, c.troopId).map(x => x.id);
@@ -528,12 +516,10 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     // Who the Mind tab watches (watch-rules.ts): the selected animal when the experiment reaches it, else the most
     // affected model-controlled chimp nearest the stimulus, else the nearest adult of the target community.
     const at = stim?.position ?? position, radius = stim?.radius ?? 40, tId = stim?.troopId ?? troopId;
-    const target = experimentTarget({ scope: spec.scope, selected: sel, alive: w.chimps.filter(c => c.alive), at, radius, troopId: tId,
-      modelOn: w.modelPolicy.mode !== 'off', rosterSelected: deps.decider.roster === 'selected' });
+    const target = experimentTarget({ scope: spec.scope, selected: sel, alive: w.chimps.filter(c => c.alive), at, radius, troopId: tId });
     if (target) {
       const before = tracesFor(ctx, target.id).at(-1);
       state.experiment = { kind, label: spec.label, time: w.time, chimpId: target.id, troopId: tId, beforeTraceId: before?.id ?? '' };
-      if (deps.decider.roster === 'selected' && target.id !== state.selectedId) deps.setRoster('selected', target.id);
       ctx.select(target.id, { tab: 'mind', focus: true });
     }
     // The sidebar stays on Experiments (it lists the active stimuli); on phones its sheet closes so the forest and
@@ -556,6 +542,8 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     if (el.closest('[data-act="collapse-right"]')) { ctx.setRight(false); return; }
     if (el.closest('[data-act="open-sidebar"]')) { ctx.setSidebar(true); return; }
     if (el.closest('[data-act="reset-camera"]')) { ctx.setView('rts'); deps.getScene()?.resetCamera(); return; }
+    if (el.closest('[data-act="banner-retry"]')) { void deps.retryModel().then(() => ctx.refresh()); ctx.refresh(); return; }
+    if (el.closest('[data-act="banner-model"]')) { ctx.setSide('model'); return; }
     if (el.closest('.tdrop [data-act="model"]')) { ctx.toggleTimePanel(false); ctx.toggleSide('model'); return; }
     if (el.closest('[data-act="collapse-sidebar"]')) { ctx.setSidebar(false); return; }
     const m = el.closest<HTMLElement>('[data-mobile]');
@@ -655,7 +643,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
       const w = deps.getWorld();
       if (state.society.open) society.update(force);
       if (wildPage?.open) wildPage.update(force);
-      // (Stage W14: the dawn fast-forward's end is checked every frame, in tick: checkPrologue.)
+      syncPausedBanner();
       updateCaption();
       syncPanels();
     },
@@ -675,6 +663,23 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     else if (state.rightMode === 'society') societySide.update(f);
     else if (state.rightMode === 'experiments') experiments.update();
     else modelPanel.update();
+  }
+  let bannerKey = '';
+  function syncPausedBanner() {
+    const d = deps.decider;
+    const el = q('.model-paused');
+    const detail = d.pausedReason || (!d.ready ? (d.lastError || d.status) : '');
+    const show = Boolean(detail) && state.view !== 'cinematic' && !state.society.open && !wildPage?.open;
+    const k = `${show}|${d.phase}|${detail}`;
+    if (k === bannerKey) return;
+    bannerKey = k;
+    el.hidden = !show;
+    if (!show) return;
+    setText(q('[data-k="mpb-title"]'), d.phase === 'loading' ? 'Decision model loading · simulation paused' : 'Decision provider paused');
+    setText(q('[data-k="mpb-detail"]'), detail);
+    const retryBtn = q<HTMLButtonElement>('[data-act="banner-retry"]');
+    retryBtn.disabled = d.phase === 'loading';
+    setText(retryBtn, d.phase === 'loading' ? 'Loading…' : d.provider === 'browser' ? 'Load model' : 'Retry provider');
   }
   // "Following …" over the forest while the camera follows an animal (read from the scene each frame, written on change).
   let followShown = -2;

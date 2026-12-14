@@ -51,9 +51,14 @@ export class DriveLedger {
   }
   /** The gate kept or began an act for these animals inside the tick, without asking. */
   held(ids: readonly number[]): void { for (const id of ids) { const a = this.animals.get(id); if (a) a.owner = 'held'; } }
-  /** A pass settled these asks: the model's choice applied, or the rules for anything refused. */
-  settled(results: readonly StepResult[]): void {
-    for (const r of results) { const a = this.animals.get(r.chimpId); if (a) a.owner = r.by === 'kernel' ? 'model' : 'rules'; }
+  /** A pass settled these asks: model or single-legal-option choices credit the model's account. */
+  settled(results: readonly { chimpId: number; by: string }[]): void {
+    for (const r of results) this.settledOne(r.chimpId, r.by === 'rules' ? 'rules' : 'model');
+  }
+  /** Settles a single animal's owner in the ledger. */
+  settledOne(chimpId: number, owner: Owner): void {
+    const a = this.animals.get(chimpId);
+    if (a) a.owner = owner;
   }
   /** The tick is over (after its pass, if it had one): every living animal adds a tick's minutes to the owner of its act. */
   close(world: World): void {

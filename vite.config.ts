@@ -1,4 +1,6 @@
 import { defineConfig, loadEnv, searchForWorkspaceRoot, type Plugin } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 import { resolve } from 'node:path';
 import { readFileSync, realpathSync } from 'node:fs';
 import { setupDecideMiddleware } from './server/decide.ts';
@@ -29,8 +31,9 @@ export default defineConfig(({ mode }) => {
   };
   return {
     // MGOGO_NO_MODEL=1 skips the resident GLiNER worker, for extra dev servers used in visual checks.
-    plugins: [...(process.env.MGOGO_NO_MODEL || process.env.MGOGO_R15_ENABLED === '1' ? [] : [{ name: 'local-decide-bridge', configureServer: setupDecideMiddleware }]),
+    plugins: [react(), tailwindcss(), ...(process.env.MGOGO_NO_MODEL || process.env.MGOGO_R15_ENABLED === '1' ? [] : [{ name: 'local-decide-bridge', configureServer: setupDecideMiddleware }]),
       { name: 'r15-bridge', configureServer: setupR15Middleware }, { name: 'jev-gateway', configureServer: setupJevMiddleware }, { name: 'endor-gateway', configureServer: setupEndorMiddleware }, researchNote, hostedGuide],
+    resolve: { alias: { '@': resolve(process.cwd(), 'src/about') } },
     build: { rollupOptions: { input: { main: resolve(process.cwd(), 'index.html'), about: resolve(process.cwd(), 'about.html'), sources: resolve(process.cwd(), 'docs/sources.html'), guide: resolve(process.cwd(), 'docs/decision-guide.html') } } },
     // Saved simulations (src/persist): SQLite WASM must not be pre-bundled (that breaks its sqlite3.wasm URL), and
     // the store runs as a module worker. opfs-sahpool needs no COOP/COEP headers.

@@ -23,9 +23,7 @@ const deps: UiDeps = {
   getWorld: () => world, clock, speedPresets: presets, decider, getScene: () => null,
   setSpeed(id) { const p = presets.find(x => x.id === id)!; clock.speedId = id; clock.ecoSecondsPerSecond = p.ecoSecondsPerSecond; clock.limited = !Number.isFinite(p.ecoSecondsPerSecond); clock.effectiveRate = Number.isFinite(p.ecoSecondsPerSecond) ? p.ecoSecondsPerSecond : 51000; clock.ticksPerSecond = clock.effectiveRate / 15; },
   setPlaying(p) { clock.playing = p; },
-  setPolicy(mode) { world.modelPolicy.mode = mode; decider.enabled = mode !== 'off'; },
-  setRoster(roster, selectedId) { decider.roster = roster; const ids = roster === 'all' ? world.chimps.filter(c => c.alive).map(c => c.id) : roster === 'focal-set' ? [selectedId, ...world.troops.map(t => t.alphaId)] : [selectedId]; decider.focalIds = ids; for (const c of world.chimps) c.controller = ids.includes(c.id) ? 'model' : 'rules'; },
-  async retryModel() { decider.phase = 'loading'; setTimeout(() => { decider.phase = 'ready'; decider.ready = true; }, 1500); },
+  async retryModel() { decider.phase = 'loading'; decider.pausedReason = ''; setTimeout(() => { decider.phase = 'ready'; decider.ready = true; }, 1500); },
   applyIntervention(kind: InterventionKind, o) {
     const s: Stimulus = { id: nextStim++, kind, position: o.position ?? [0, 0, 0], radius: kind === 'remove-alpha' ? 0 : 30, start: world.time, end: world.time + 2, troopId: o.troopId ?? 1, label: kind };
     world.stimuli.push(s); world.events.push({ time: world.time, kind: 'system', text: `Experiment: ${kind}`, actors: [], troopId: s.troopId, severity: 2 }); return s;

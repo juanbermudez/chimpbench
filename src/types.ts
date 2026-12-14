@@ -399,21 +399,21 @@ export interface WorldStats {
 }
 
 export interface ModelPolicy {
-  /** off: rules decide for everyone. async: rules fill in when the model is late. lockstep: the clock waits for the model. */
+  /** lockstep: the clock waits for the model at every decision point (off/async kept in type for frozen sim & legacy saves). */
   mode: 'off' | 'async' | 'lockstep';
-  /** In async mode, ecological minutes a model-controlled chimp waits before rules decide. */
+  /** Legacy async grace parameter (unused in pure lockstep app mode). */
   asyncGraceMinutes: number;
   /**
-   * The app mode "Model decides for every adult" (src/drive; docs/staging/app-model-drives.md). Absent on every world
-   * but one created in that mode, so a default world's JSON and hashes are unchanged.
+   * Optional population-drive metadata (adapter binding, packet contract, decode settings).
+   * Absent on plain worlds so default world JSON and hashes stay unchanged.
    */
   drive?: DriveSpec;
 }
 
-/** How a world in the mode "Model decides for every adult" is driven (src/drive/world.ts). Plain data, saved with the world. */
+/** How a population-driven world records its adapter binding and decode settings (src/drive/world.ts). Plain data, saved with the world. */
 export interface DriveSpec {
-  /** Every living animal aged `minAge` or over decides through the trained two-stage path; younger ones stay on the rules. */
-  who: 'adults'; minAge: number;
+  /** 'all': every living animal decides through the model; 'adults' kept for legacy save parsing. */
+  who: 'all' | 'adults'; minAge: number;
   /** The packet contract the world's menu serves (R15's, `resource-targets-v1`); an adapter of another contract is refused. */
   contract: string;
   /** Simulated days of the rules' burn-in the world was settled with before the model took over. */

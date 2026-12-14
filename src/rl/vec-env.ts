@@ -6,9 +6,12 @@ import { createWorld, tickWorld } from '../simulation';
 import { rulesChoice } from '../sim/candidates';
 import { applyDecision, resolveByRules } from '../sim/decide';
 import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
+import { deficitDrive, digestaCaps, energyNeed, ledgerOf, massOf } from '../sim/energy';
 import { optionKind, same } from '../sim/menu';
-import { TICK_HOURS } from '../sim/state';
-import { computeHomeostaticReward, DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, type HomeostaticSnapshot, type RewardWeights } from './reward';
+import { paramsOf } from '../sim/params';
+import { isTreeId, ix, TICK_HOURS } from '../sim/state';
+import { computeDominanceTerm, computeHomeostaticReward, DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, type HomeostaticSnapshot, type RewardWeights } from './reward';
+import { buildBioMeta, buildTerminalBioMeta, type BioDecisionMeta, type BoutIntegralMeta } from './bio-meta';
 import { observeTensor, type TensorObservation } from './tensor';
 
 // Vectorized multi-world rollout engine for ChimpBench v2.
@@ -36,6 +39,8 @@ export interface VecEnvConfig {
   includeTensor?: boolean;
   /** Include canonical <= 256-token v2 Endor packets (default false for fast MLP runs). */
   includePacket?: boolean;
+  /** Opt-in ChimpBench v8: attach score-blind biological deltas & entity metadata for Ladybug world-model graphs. */
+  includeBioMeta?: boolean;
   /** Apply dusk/night phase menu gating (default false in v2 so chimps learn night nesting from light + sleep pressure). */
   phaseMenu?: boolean;
   /** ChimpBench v3 single-stage flat concrete menu (eliminates blind Stage-1 + Stage-2 round-trips). */
@@ -60,11 +65,21 @@ export interface PendingDecisionItem {
   rulesAction?: number;
   tensor?: TensorObservation;
   packet?: EndorDecisionPacket;
+  bioMeta?: BioDecisionMeta;
 }
 
 export interface ActionSubmission {
   reqId: number;
   index: number;
+}
+
+export interface DeathDetail {
+  chimpId: number;
+  name: string;
+  age: number;
+  stage: string;
+  cause: string;
+  timeH: number;
 }
 
 export interface WorldEpisodeStats {
@@ -74,18 +89,70 @@ export interface WorldEpisodeStats {
   aliveStart: number;
   aliveEnd: number;
   deaths: number;
+  deathDetails: DeathDetail[];
   decisions: number;
   stage2Decisions: number;
   fallbacks: number;
+  waitingRestShare: number;
   meanReward: number;
   meanDailyKm: number;
   pathStraightness: number;
   nightNestShare: number;
+  fruitShare: number;
+  meanPartySize: number;
   meanEnergyDeficit: number;
   meanWaterDeficit: number;
   tier1Score: number;
-  daytimeShares: { forage: number; travel: number; groom: number; restInclGroom: number };
+  daytimeShares: { forage: number; travel: number; groom: number; restOnly: number; restInclGroom: number };
   actionShares: Record<string, number>;
+}
+
+interface BoutAcc {
+  ticks: number;
+  energyDefH: number;
+  deficitH: number;
+  needKcalH: number;
+  hindFillH: number;
+  waterDefH: number;
+  sleepDebtH: number;
+  thermalDebtH: number;
+  injuryH: number;
+  lonelinessH: number;
+  stressH: number;
+  vigilanceH: number;
+  dominanceH: number;
+  nightExposedH: number;
+  sleepH: number;
+}
+
+function emptyBoutAcc(): BoutAcc {
+  return {
+    ticks: 0, energyDefH: 0, deficitH: 0, needKcalH: 0, hindFillH: 0, waterDefH: 0, sleepDebtH: 0, thermalDebtH: 0,
+    injuryH: 0, lonelinessH: 0, stressH: 0, vigilanceH: 0, dominanceH: 0, nightExposedH: 0, sleepH: 0,
+  };
+}
+
+function finalizeBoutAcc(acc: BoutAcc | undefined): BoutIntegralMeta | undefined {
+  if (!acc || acc.ticks <= 0) return undefined;
+  const r4 = (v: number) => Math.round(v * 10000) / 10000;
+  return {
+    dtH: r4(acc.ticks * TICK_HOURS),
+    ticks: acc.ticks,
+    energyDefH: r4(acc.energyDefH),
+    deficitH: r4(acc.deficitH),
+    needKcalH: r4(acc.needKcalH),
+    hindFillH: r4(acc.hindFillH),
+    waterDefH: r4(acc.waterDefH),
+    sleepDebtH: r4(acc.sleepDebtH),
+    thermalDebtH: r4(acc.thermalDebtH),
+    injuryH: r4(acc.injuryH),
+    lonelinessH: r4(acc.lonelinessH),
+    stressH: r4(acc.stressH),
+    vigilanceH: r4(acc.vigilanceH),
+    dominanceH: r4(acc.dominanceH),
+    nightExposedH: r4(acc.nightExposedH),
+    sleepH: r4(acc.sleepH),
+  };
 }
 
 interface PendingSlot {
@@ -104,6 +171,7 @@ interface WorldSlot {
   world: World;
   startTick: number;
   endTick: number;
+  lastObservedTick: number;
   done: boolean;
   aliveStart: number;
   decisions: number;
@@ -113,19 +181,26 @@ interface WorldSlot {
   rewardCount: number;
   /** Per-chimp last homeostatic snapshot for bout-level drive-reduction credit assignment. */
   lastSnap: Map<number, HomeostaticSnapshot>;
+  /** Per-chimp per-tick physiological bout integral accumulator (semi-MDP critic fix). */
+  boutAcc: Map<number, BoutAcc>;
   /** Per-chimp cumulative distance moved (metres) across the rollout. */
   distM: Map<number, number>;
   /** Per-chimp last tracked position for cheap ranging readout. */
   lastPos: Map<number, [number, number]>;
-  /** Action-tick counts across controlled adults for cheap activity-budget readout. */
+  /** Action-tick counts across controlled chimps for cheap activity-budget readout. */
   actionTicks: Map<Action, number>;
   totalControlledTicks: number;
-  /** Daytime-only ticks (daylight >= 0.1) for T-ACT-1..4 Tier-1 dev tracking. */
+  waitingRestTicks: number;
+  /** Daytime-only ticks (daylight >= 0.1) for T-ACT-1..4, T-FOOD-2, T-PTY-1 fitted dev tracking. */
   dayTicks: number;
   dayForageTicks: number;
+  dayFruitForageTicks: number;
   dayTravelTicks: number;
   dayGroomTicks: number;
+  dayRestOnlyTicks: number;
   dayRestTicks: number;
+  dayPartySum: number;
+  dayPartyCount: number;
   /** Dark ticks (daylight < 0.1) spent nesting or resting — measures learned nocturnal rhythm without phaseMenu. */
   darkTicks: number;
   darkNestOrRestTicks: number;
@@ -160,14 +235,15 @@ export class VectorizedChimpEnv {
     if (!config.seeds.length) throw new Error('VecEnvConfig requires at least one seed');
     this.cfg = {
       seeds: [...config.seeds],
-      burnInDays: config.burnInDays ?? 1,
+      burnInDays: config.burnInDays ?? 0,
       horizonDays: config.horizonDays ?? 3,
-      minAge: config.minAge ?? 8,
+      minAge: config.minAge ?? 0,
       maxBatchSize: config.maxBatchSize ?? 256,
       maxTicksPerSweep: config.maxTicksPerSweep ?? 64,
-      batchWindowTicks: config.batchWindowTicks ?? 0,
+      batchWindowTicks: 0,
       includeTensor: config.includeTensor ?? true,
       includePacket: config.includePacket ?? false,
+      includeBioMeta: config.includeBioMeta ?? false,
       phaseMenu: config.phaseMenu ?? false,
       flatMenu: config.flatMenu ?? false,
       includeRulesAction: config.includeRulesAction ?? false,
@@ -200,6 +276,7 @@ export class VectorizedChimpEnv {
     world.modelPolicy = { ...world.modelPolicy, mode: 'lockstep' };
     let aliveStart = 0;
     const lastSnap = new Map<number, HomeostaticSnapshot>();
+    const boutAcc = new Map<number, BoutAcc>();
     const lastPos = new Map<number, [number, number]>();
     const distM = new Map<number, number>();
     const segStart = new Map<number, [number, number]>();
@@ -211,6 +288,7 @@ export class VectorizedChimpEnv {
         c.controller = 'model';
         aliveStart++;
         lastSnap.set(c.id, snapshotHomeostasis(world, c, this.cfg.rewardWeights));
+        boutAcc.set(c.id, emptyBoutAcc());
         lastPos.set(c.id, [c.position[0], c.position[2]]);
         distM.set(c.id, 0);
         segStart.set(c.id, [c.position[0], c.position[2]]);
@@ -228,6 +306,7 @@ export class VectorizedChimpEnv {
       world,
       startTick,
       endTick,
+      lastObservedTick: startTick,
       done: false,
       aliveStart,
       decisions: 0,
@@ -236,15 +315,21 @@ export class VectorizedChimpEnv {
       rewardSum: 0,
       rewardCount: 0,
       lastSnap,
+      boutAcc,
       distM,
       lastPos,
       actionTicks: new Map(),
       totalControlledTicks: 0,
+      waitingRestTicks: 0,
       dayTicks: 0,
       dayForageTicks: 0,
+      dayFruitForageTicks: 0,
       dayTravelTicks: 0,
       dayGroomTicks: 0,
+      dayRestOnlyTicks: 0,
       dayRestTicks: 0,
+      dayPartySum: 0,
+      dayPartyCount: 0,
       darkTicks: 0,
       darkNestOrRestTicks: 0,
       segStart,
@@ -255,12 +340,47 @@ export class VectorizedChimpEnv {
     };
   }
 
+  private syncModelMembership(slot: WorldSlot): void {
+    for (const c of slot.world.chimps) {
+      if (!c.alive) continue;
+      if (c.age >= this.cfg.minAge && c.controller !== 'model') {
+        c.controller = 'model';
+        if (!slot.lastSnap.has(c.id)) {
+          slot.lastSnap.set(c.id, snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights));
+        }
+        if (!slot.boutAcc.has(c.id)) {
+          slot.boutAcc.set(c.id, emptyBoutAcc());
+        }
+        if (!slot.lastPos.has(c.id)) {
+          slot.lastPos.set(c.id, [c.position[0], c.position[2]]);
+        }
+        if (!slot.distM.has(c.id)) {
+          slot.distM.set(c.id, 0);
+        }
+        if (!slot.segStart.has(c.id)) {
+          slot.segStart.set(c.id, [c.position[0], c.position[2]]);
+        }
+        if (!slot.segPathM.has(c.id)) {
+          slot.segPathM.set(c.id, 0);
+        }
+      }
+    }
+  }
+
+  private flushTickTelemetry(slot: WorldSlot): void {
+    if (slot.lastObservedTick >= slot.world.tick) return;
+    slot.lastObservedTick = slot.world.tick;
+    this.recordTickTelemetry(slot);
+  }
+
   private recordTickTelemetry(slot: WorldSlot): void {
     const daylight = slot.world.environment.daylight;
     const isDay = daylight >= 0.1;
     const isSegEnd = (slot.world.tick - slot.startTick) % 120 === 0; // 120 * 15s = 30 min
+    const P = this.cfg.includeBioMeta ? paramsOf(slot.world) : null;
     for (const c of slot.world.chimps) {
       if (!c.alive || c.controller !== 'model') continue;
+      const x = ix(c);
       const prev = slot.lastPos.get(c.id);
       let stepM = 0;
       if (prev) {
@@ -285,33 +405,114 @@ export class VectorizedChimpEnv {
         slot.segPathM.set(c.id, 0);
       }
 
+      if (c.action === 'rest' && c.reason === 'Waiting for a decision') {
+        slot.waitingRestTicks++;
+      }
       slot.actionTicks.set(c.action, (slot.actionTicks.get(c.action) ?? 0) + 1);
       slot.totalControlledTicks++;
       if (isDay) {
         slot.dayTicks++;
-        if (c.action === 'forage') slot.dayForageTicks++;
-        else if (c.action === 'travel' || c.action === 'follow' || c.action === 'patrol') slot.dayTravelTicks++;
-        else if (c.action === 'groom') { slot.dayGroomTicks++; slot.dayRestTicks++; }
-        else if (c.action === 'rest' || c.action === 'shelter' || c.action === 'nest') slot.dayRestTicks++;
+        slot.dayPartySum += 1 + Math.max(0, x.visibleOwn);
+        slot.dayPartyCount++;
+        if (c.action === 'forage') {
+          slot.dayForageTicks++;
+          if (isTreeId(c.targetId)) slot.dayFruitForageTicks++;
+        } else if (c.action === 'travel' || c.action === 'follow' || c.action === 'patrol') {
+          slot.dayTravelTicks++;
+        } else if (c.action === 'groom') {
+          slot.dayGroomTicks++;
+          slot.dayRestTicks++;
+        } else if (c.action === 'rest' || c.action === 'shelter' || c.action === 'nest') {
+          slot.dayRestOnlyTicks++;
+          slot.dayRestTicks++;
+        }
       } else {
         slot.darkTicks++;
         if (c.action === 'nest' || c.action === 'rest' || c.action === 'shelter') slot.darkNestOrRestTicks++;
       }
+
+      if (P) {
+        let acc = slot.boutAcc.get(c.id);
+        if (!acc) { acc = emptyBoutAcc(); slot.boutAcc.set(c.id, acc); }
+        acc.ticks++;
+        const dt = TICK_HOURS;
+        const kg = Math.max(2, massOf(c, P));
+        let enDef = Math.max(0, Math.min(1, c.hunger) - 0.35);
+        let defDrv = 0;
+        let needKcal = 0;
+        let hindFill = 0;
+        if (P.energyLedger === 1) {
+          const L = ledgerOf(c, P);
+          const usable = Math.max(100, kg * P.ledgerReserveKcalPerKg);
+          const relRes = Math.max(-1.2, Math.min(1.0, L.res / usable));
+          enDef = Math.max(0, -relRes) + 0.18 * Math.max(0, Math.min(1, c.hunger) - 0.35);
+          if (P.ledgerDrive === 1 && L.eAvg !== undefined) {
+            const dd = deficitDrive(c, P);
+            if (Number.isFinite(dd)) defDrv = Math.max(0, dd);
+            const nk = energyNeed(c, P);
+            if (Number.isFinite(nk)) needKcal = Math.max(0, nk);
+          }
+          if (L.hind !== undefined && P.ledgerDigesta === 1) {
+            const hCap = digestaCaps(c, P)[1];
+            if (hCap > 0) hindFill = Math.max(0, Math.min(1, L.hind / hCap));
+          }
+        }
+        let watDef = Math.max(0, Math.min(1, c.thirst));
+        if (P.waterLedger === 1 && x.wat) {
+          watDef = Math.max(0, Math.min(2.0, Math.max(0, x.wat.def) / (kg * 10) / 3.0));
+        }
+        const slp = x.slp ?? (1 - c.energy);
+        const slpEx = Math.max(0, (slp - 0.30) / 0.70);
+        const sleepDebt = 0.4 * slpEx + 0.6 * slpEx * slpEx;
+        const heatEx = Math.max(0, Math.abs(x.heat ?? 0) - 0.15);
+        const thermalDebt = 0.5 * heatEx + 0.5 * heatEx * heatEx;
+        const sleeping = c.action === 'nest' && (x.phase >= 2 || x.v !== 0);
+        const vig = isDay && !sleeping ? Math.exp(-Math.max(0, x.visibleOwn) / 2.5) : 0;
+        const lon = Math.max(0, (1 - Math.max(0, Math.min(1, c.social))) - 0.15);
+        const domTerm = computeDominanceTerm(slot.world, c, this.cfg.rewardWeights, isDay, sleeping);
+        acc.energyDefH += enDef * dt;
+        acc.deficitH += defDrv * dt;
+        acc.needKcalH += needKcal * dt;
+        acc.hindFillH += hindFill * dt;
+        acc.waterDefH += watDef * dt;
+        acc.sleepDebtH += sleepDebt * dt;
+        acc.thermalDebtH += thermalDebt * dt;
+        acc.injuryH += Math.max(0, Math.min(1, c.injury)) * dt;
+        acc.lonelinessH += lon * dt;
+        acc.stressH += Math.max(0, Math.min(1, c.stress)) * dt;
+        acc.vigilanceH += vig * dt;
+        acc.dominanceH += domTerm * dt;
+        const isNight = daylight <= 0.03;
+        const isRestingAtNight = c.action === 'nest' || c.action === 'rest' || c.action === 'shelter';
+        if (isNight && !isRestingAtNight) acc.nightExposedH += dt;
+        if ((!isDay && isRestingAtNight) || sleeping) acc.sleepH += dt;
+      }
     }
   }
 
-  private settleReward(slot: WorldSlot, c: Chimp): number {
+  private settleReward(slot: WorldSlot, c: Chimp): { reward: number; prev?: HomeostaticSnapshot; curr: HomeostaticSnapshot; boutIntegral?: BoutIntegralMeta } {
     const curr = snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights);
     const prev = slot.lastSnap.get(c.id);
     slot.lastSnap.set(c.id, curr);
-    if (!prev) return 0;
+    const boutIntegral = this.cfg.includeBioMeta ? finalizeBoutAcc(slot.boutAcc.get(c.id)) : undefined;
+    if (this.cfg.includeBioMeta) slot.boutAcc.set(c.id, emptyBoutAcc());
+    if (!prev) return { reward: 0, curr, boutIntegral };
     const r = computeHomeostaticReward(prev, curr, this.cfg.rewardWeights);
     slot.rewardSum += r;
     slot.rewardCount++;
-    return r;
+    return { reward: r, prev, curr, boutIntegral };
   }
 
-  private makeItem(slot: WorldSlot, c: Chimp, stage: 'kind' | 'target', req: KernelRequest, prevReward: number): PendingDecisionItem {
+  private makeItem(
+    slot: WorldSlot,
+    c: Chimp,
+    stage: 'kind' | 'target',
+    req: KernelRequest,
+    prevReward: number,
+    currSnap?: HomeostaticSnapshot,
+    prevSnap?: HomeostaticSnapshot,
+    boutIntegral?: BoutIntegralMeta,
+  ): PendingDecisionItem {
     const reqId = this.nextReqId++;
     this.activePending.set(reqId, {
       reqId,
@@ -342,6 +543,10 @@ export class VectorizedChimpEnv {
     }
     if (this.cfg.includeTensor) item.tensor = observeTensor(req.context);
     if (this.cfg.includePacket) item.packet = buildPacketV2(req.context);
+    if (this.cfg.includeBioMeta) {
+      const curr = currSnap ?? snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights);
+      item.bioMeta = buildBioMeta(slot.world, c, req.context, req.options, curr, prevSnap, boutIntegral, req.groups);
+    }
     return item;
   }
 
@@ -354,8 +559,48 @@ export class VectorizedChimpEnv {
   }
 
   /**
-   * Advance all non-done worlds until either every active world has waiting decision(s),
-   * maxBatchSize is reached, or all worlds complete their horizon.
+   * Dispatch at most ONE pending inference item for `slot` from its currently waiting chimps
+   * (resolving any 1-option waiting chimps immediately with fresh decisionVersions).
+   * Returns true if an inference item was pushed into `batch`.
+   */
+  private dispatchOneWaiting(slot: WorldSlot, batch: PendingDecisionItem[], busyWorlds: Set<number>): boolean {
+    let guard = 0;
+    while (guard < 64 && batch.length < this.cfg.maxBatchSize) {
+      guard++;
+      const waiting = this.waitingChimps(slot.world);
+      if (!waiting.length) return false;
+      const c = waiting[0];
+      const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
+      if (req.options.length === 0) {
+        resolveByRules(slot.world, c.id);
+        slot.fallbacks++;
+        continue;
+      }
+      if (req.options.length === 1) {
+        const stage2 = legalTargetRequest(req, 0);
+        if (stage2) {
+          const { reward, prev, curr, boutIntegral } = this.settleReward(slot, c);
+          batch.push(this.makeItem(slot, c, 'target', stage2, reward, curr, prev, boutIntegral));
+          busyWorlds.add(slot.worldIdx);
+          return true;
+        }
+        const ok = applyDecision(slot.world, c.id, req.options[0], 'decide', req.context.version);
+        if (!ok) { resolveByRules(slot.world, c.id); slot.fallbacks++; }
+        else slot.decisions++;
+        continue;
+      }
+      const { reward, prev, curr, boutIntegral } = this.settleReward(slot, c);
+      batch.push(this.makeItem(slot, c, 'kind', req, reward, curr, prev, boutIntegral));
+      busyWorlds.add(slot.worldIdx);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Advance all non-done worlds until each active world has at most ONE waiting inference decision
+   * (batching strictly across parallel worlds to eliminate wait-rest inflation and intra-batch
+   * decisionVersion collisions), maxBatchSize is reached, or all worlds complete their horizon.
    */
   collectBatch(): PendingDecisionItem[] {
     if (this.activePending.size > 0) {
@@ -364,73 +609,55 @@ export class VectorizedChimpEnv {
     const batch: PendingDecisionItem[] = [];
     const busyWorlds = new Set<number>();
 
-    // 1. Drain any immediately queued Stage-2 requests first (and mark those worlds busy so they do not tick!).
+    // 1. Drain at most one queued Stage-2 request per world first (marking those worlds busy so they do not tick!).
     for (const slot of this.worlds) {
       if (slot.done || !slot.queuedStage2.length) continue;
       busyWorlds.add(slot.worldIdx);
-      while (slot.queuedStage2.length && batch.length < this.cfg.maxBatchSize) {
-        const q = slot.queuedStage2.shift()!;
-        const c = slot.world.chimps.find(ch => ch.id === q.chimpId);
-        if (!c || !c.alive) continue;
-        batch.push(this.makeItem(slot, c, 'target', q.request, 0));
-      }
+      if (batch.length >= this.cfg.maxBatchSize) continue;
+      const q = slot.queuedStage2.shift()!;
+      const c = slot.world.chimps.find(ch => ch.id === q.chimpId);
+      if (!c || !c.alive) continue;
+      batch.push(this.makeItem(slot, c, 'target', q.request, 0));
     }
     if (batch.length >= this.cfg.maxBatchSize) return batch;
 
-    // 2. Sweep worlds forward until each active world hits a decision point or completes.
+    // 2. Sweep worlds forward until each active world emits at most one decision or completes.
+    const stepWorldForOneDecision = (slot: WorldSlot): boolean => {
+      let progressed = false;
+      let ticks = 0;
+      while (ticks < this.cfg.maxTicksPerSweep && batch.length < this.cfg.maxBatchSize) {
+        // First drain any already-waiting chimps on the current tick BEFORE advancing the clock!
+        if (this.waitingChimps(slot.world).length > 0) {
+          if (this.dispatchOneWaiting(slot, batch, busyWorlds)) return true;
+          // All waiting chimps on this tick resolved immediately (single-option)
+        }
+        // Current tick now has zero waiting chimps -> record telemetry for this resolved tick
+        this.flushTickTelemetry(slot);
+        if (slot.world.tick >= slot.endTick) {
+          slot.done = true;
+          return progressed;
+        }
+        tickWorld(slot.world);
+        this.syncModelMembership(slot);
+        ticks++;
+        progressed = true;
+        if (this.waitingChimps(slot.world).length === 0) {
+          this.flushTickTelemetry(slot);
+        } else if (this.dispatchOneWaiting(slot, batch, busyWorlds)) {
+          return true;
+        }
+      }
+      if (slot.world.tick >= slot.endTick && this.waitingChimps(slot.world).length === 0 && slot.queuedStage2.length === 0 && !busyWorlds.has(slot.worldIdx)) {
+        this.flushTickTelemetry(slot);
+        slot.done = true;
+      }
+      return progressed;
+    };
+
     for (const slot of this.worlds) {
       if (slot.done || batch.length >= this.cfg.maxBatchSize) continue;
       if (busyWorlds.has(slot.worldIdx) || slot.queuedStage2.length) continue;
-
-      let ticks = 0;
-      let waiting = this.waitingChimps(slot.world);
-      while (!waiting.length && slot.world.tick < slot.endTick && ticks < this.cfg.maxTicksPerSweep) {
-        tickWorld(slot.world);
-        this.recordTickTelemetry(slot);
-        ticks++;
-        waiting = this.waitingChimps(slot.world);
-      }
-      // Optional short accumulation window so multiple chimps per world flush together in one fat Endor batch.
-      if (waiting.length > 0 && this.cfg.batchWindowTicks > 0) {
-        let extra = 0;
-        while (extra < this.cfg.batchWindowTicks && slot.world.tick < slot.endTick && waiting.length < 32) {
-          tickWorld(slot.world);
-          this.recordTickTelemetry(slot);
-          extra++;
-          waiting = this.waitingChimps(slot.world);
-        }
-      }
-
-      if (slot.world.tick >= slot.endTick && !waiting.length) {
-        slot.done = true;
-        continue;
-      }
-
-      for (const c of waiting) {
-        if (batch.length >= this.cfg.maxBatchSize) break;
-        // Skip if already pending in this batch
-        const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
-        if (req.options.length === 0) {
-          resolveByRules(slot.world, c.id);
-          slot.fallbacks++;
-          continue;
-        }
-        if (req.options.length === 1) {
-          // Only one legal kind: check if it has multiple Stage-2 targets, else apply immediately.
-          const stage2 = legalTargetRequest(req, 0);
-          if (stage2) {
-            const reward = this.settleReward(slot, c);
-            batch.push(this.makeItem(slot, c, 'target', stage2, reward));
-          } else {
-            const ok = applyDecision(slot.world, c.id, req.options[0], 'decide', req.context.version);
-            if (!ok) { resolveByRules(slot.world, c.id); slot.fallbacks++; }
-            else slot.decisions++;
-          }
-          continue;
-        }
-        const reward = this.settleReward(slot, c);
-        batch.push(this.makeItem(slot, c, 'kind', req, reward));
-      }
+      stepWorldForOneDecision(slot);
     }
 
     // If sweep hit maxTicksPerSweep before any world parked, keep stepping active worlds until a decision or completion.
@@ -438,40 +665,7 @@ export class VectorizedChimpEnv {
       let progressed = false;
       for (const slot of this.worlds) {
         if (slot.done || busyWorlds.has(slot.worldIdx) || slot.queuedStage2.length) continue;
-        let waiting = this.waitingChimps(slot.world);
-        let ticks = 0;
-        while (!waiting.length && slot.world.tick < slot.endTick && ticks < this.cfg.maxTicksPerSweep) {
-          tickWorld(slot.world);
-          this.recordTickTelemetry(slot);
-          ticks++;
-          progressed = true;
-          waiting = this.waitingChimps(slot.world);
-        }
-        if (slot.world.tick >= slot.endTick && !waiting.length) {
-          slot.done = true;
-          continue;
-        }
-        for (const c of waiting) {
-          if (batch.length >= this.cfg.maxBatchSize) break;
-          const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
-          if (req.options.length <= 1) {
-            const stage2 = req.options.length === 1 ? legalTargetRequest(req, 0) : null;
-            if (stage2) {
-              const reward = this.settleReward(slot, c);
-              batch.push(this.makeItem(slot, c, 'target', stage2, reward));
-            } else if (req.options.length === 1) {
-              const ok = applyDecision(slot.world, c.id, req.options[0], 'decide', req.context.version);
-              if (!ok) { resolveByRules(slot.world, c.id); slot.fallbacks++; }
-              else slot.decisions++;
-            } else {
-              resolveByRules(slot.world, c.id);
-              slot.fallbacks++;
-            }
-          } else {
-            const reward = this.settleReward(slot, c);
-            batch.push(this.makeItem(slot, c, 'kind', req, reward));
-          }
-        }
+        if (stepWorldForOneDecision(slot)) progressed = true;
       }
       if (!progressed && batch.length === 0) break;
     }
@@ -514,13 +708,22 @@ export class VectorizedChimpEnv {
   }
 
   /** Settle terminal bout rewards for every model-controlled chimp once worlds complete their horizon. */
-  collectTerminalRewards(): Array<{ worldIdx: number; chimpId: number; reward: number; alive: boolean }> {
-    const out: Array<{ worldIdx: number; chimpId: number; reward: number; alive: boolean }> = [];
+  collectTerminalRewards(): Array<{ worldIdx: number; chimpId: number; reward: number; alive: boolean; boutIntegral?: BoutIntegralMeta; bioMeta?: BioDecisionMeta; timeH: number }> {
+    const out: Array<{ worldIdx: number; chimpId: number; reward: number; alive: boolean; boutIntegral?: BoutIntegralMeta; bioMeta?: BioDecisionMeta; timeH: number }> = [];
     for (const slot of this.worlds) {
       for (const c of slot.world.chimps) {
         if (c.controller !== 'model') continue;
-        const reward = this.settleReward(slot, c);
-        out.push({ worldIdx: slot.worldIdx, chimpId: c.id, reward, alive: c.alive });
+        const { reward, curr, boutIntegral } = this.settleReward(slot, c);
+        const bioMeta = (this.cfg.includeBioMeta && c.alive) ? buildTerminalBioMeta(slot.world, c, curr) : undefined;
+        out.push({
+          worldIdx: slot.worldIdx,
+          chimpId: c.id,
+          reward,
+          alive: c.alive,
+          timeH: c.alive ? slot.world.time : (c.deathTime ?? slot.world.time),
+          ...(boutIntegral ? { boutIntegral } : {}),
+          ...(bioMeta ? { bioMeta } : {}),
+        });
       }
     }
     return out;
@@ -531,6 +734,7 @@ export class VectorizedChimpEnv {
     return this.worlds.map(slot => {
       const daysSimulated = Math.max(1e-6, (slot.world.tick - slot.startTick) / TICKS_PER_DAY);
       let aliveEnd = 0, enSum = 0, watSum = 0, kmSum = 0, kmCount = 0;
+      const deathDetails: DeathDetail[] = [];
       for (const c of slot.world.chimps) {
         if (c.controller !== 'model') continue;
         if (c.alive) {
@@ -540,6 +744,15 @@ export class VectorizedChimpEnv {
           watSum += snap.waterDeficit;
           kmSum += (slot.distM.get(c.id) ?? 0) / 1000 / daysSimulated;
           kmCount++;
+        } else {
+          deathDetails.push({
+            chimpId: c.id,
+            name: c.name,
+            age: Math.round(c.age * 10) / 10,
+            stage: c.stage,
+            cause: c.causeOfDeath ?? 'unknown',
+            timeH: Math.round((c.deathTime ?? slot.world.time) * 100) / 100,
+          });
         }
       }
       const actionShares: Record<string, number> = {};
@@ -553,22 +766,30 @@ export class VectorizedChimpEnv {
       const meanWaterDeficit = aliveEnd > 0 ? watSum / aliveEnd : 1;
       const pathStraightness = slot.straightCount > 0 ? slot.straightSum / slot.straightCount : 0;
       const nightNestShare = slot.darkTicks > 0 ? slot.darkNestOrRestTicks / slot.darkTicks : 1;
+      const waitingRestShare = slot.totalControlledTicks > 0 ? slot.waitingRestTicks / slot.totalControlledTicks : 0;
       const dt = Math.max(1, slot.dayTicks);
       const dayForage = slot.dayForageTicks / dt;
       const dayTravel = slot.dayTravelTicks / dt;
       const dayGroom = slot.dayGroomTicks / dt;
+      const dayRestOnly = slot.dayRestOnlyTicks / dt;
       const dayRestIncl = slot.dayRestTicks / dt;
+      const fruitShare = slot.dayForageTicks > 0 ? slot.dayFruitForageTicks / slot.dayForageTicks : 0;
+      const meanPartySize = slot.dayPartyCount > 0 ? slot.dayPartySum / slot.dayPartyCount : 1;
 
-      // Tier-1 composite Dev Score S_dev (strictly over fast fitted targets T-ACT-1..4 + T-RNG-4 + physiology; zero held-out targets)
+      // Tier-1 composite Dev Score S_dev (strictly over fast fitted targets T-ACT-1..4 [non-double-counted],
+      // T-RNG-4, T-FOOD-2, T-PTY-1 + physiology; zero held-out targets)
       const bandDist = (v: number, lo: number, hi: number) => (v < lo ? (lo - v) / (hi - lo) : v > hi ? (v - hi) / (hi - lo) : 0);
       const weightedBand = (
         1.5 * bandDist(dayForage, 0.33, 0.50)
         + 1.2 * bandDist(dayTravel, 0.12, 0.25)
         + 1.2 * bandDist(dayGroom, 0.08, 0.18)
-        + 1.0 * bandDist(dayRestIncl, 0.30, 0.47)
+        + 1.0 * bandDist(dayRestOnly, 0.18, 0.34)
         + 1.5 * bandDist(meanDailyKm, 1.5, 3.5)
-      ) / 6.4;
-      const tier1Score = -weightedBand - 0.5 * meanEnergyDeficit - 0.5 * meanWaterDeficit - (slot.aliveStart - aliveEnd) * 2.0;
+        + 1.5 * bandDist(fruitShare, 0.60, 0.78)
+        + 1.2 * bandDist(meanPartySize, 4.5, 9.2)
+      ) / 9.1;
+      const deaths = deathDetails.length;
+      const tier1Score = -weightedBand - 0.5 * meanEnergyDeficit - 0.5 * meanWaterDeficit - deaths * 2.0;
 
       return {
         worldIdx: slot.worldIdx,
@@ -576,14 +797,18 @@ export class VectorizedChimpEnv {
         daysSimulated: Math.round(daysSimulated * 1000) / 1000,
         aliveStart: slot.aliveStart,
         aliveEnd,
-        deaths: Math.max(0, slot.aliveStart - aliveEnd),
+        deaths,
+        deathDetails,
         decisions: slot.decisions,
         stage2Decisions: slot.stage2Decisions,
         fallbacks: slot.fallbacks,
+        waitingRestShare: Math.round(waitingRestShare * 10000) / 10000,
         meanReward: slot.rewardCount > 0 ? Math.round((slot.rewardSum / slot.rewardCount) * 10000) / 10000 : 0,
         meanDailyKm: Math.round(meanDailyKm * 1000) / 1000,
         pathStraightness: Math.round(pathStraightness * 1000) / 1000,
         nightNestShare: Math.round(nightNestShare * 1000) / 1000,
+        fruitShare: Math.round(fruitShare * 1000) / 1000,
+        meanPartySize: Math.round(meanPartySize * 1000) / 1000,
         meanEnergyDeficit: Math.round(meanEnergyDeficit * 1000) / 1000,
         meanWaterDeficit: Math.round(meanWaterDeficit * 1000) / 1000,
         tier1Score: Math.round(tier1Score * 10000) / 10000,
@@ -591,6 +816,7 @@ export class VectorizedChimpEnv {
           forage: Math.round(dayForage * 1000) / 1000,
           travel: Math.round(dayTravel * 1000) / 1000,
           groom: Math.round(dayGroom * 1000) / 1000,
+          restOnly: Math.round(dayRestOnly * 1000) / 1000,
           restInclGroom: Math.round(dayRestIncl * 1000) / 1000,
         },
         actionShares,

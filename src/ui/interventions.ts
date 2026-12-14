@@ -28,11 +28,11 @@ export function createExperiments(root: HTMLElement, ctx: Ctx) {
     <span class="exp-ic">${icon(x.ic)}</span><span class="exp-name">${x.label}</span><span class="exp-scope">${x.scope}</span>
     <span class="exp-desc">${x.line}${x.cite ? ` After ${x.cite}.` : ''} ${SCOPE_NOTE[x.scope]}</span></button></li>`).join('')}</ul>
   <div class="exp-active"></div>
-  <p class="honest">Interventions are simulated analogues of field protocols; responses come from the simulation rules and, for model-controlled chimps, from the selected provider. After firing, the chimp panel opens the Mind tab of the most affected model-controlled chimp.</p>`;
+  <p class="honest">Interventions are simulated analogues of field protocols; every living chimpanzee responds through the active decision model in lockstep. After firing, the chimp panel opens the Mind tab of the most affected chimp.</p>`;
   const target = root.querySelector<HTMLElement>('.exp-target')!, note = root.querySelector<HTMLElement>('.exp-note')!, active = root.querySelector<HTMLElement>('.exp-active')!;
   root.addEventListener('click', e => {
     const el = e.target as HTMLElement;
-    if (el.closest('[data-act="async"]')) { ctx.deps.setPolicy('async'); ctx.refresh(); return; }
+    if (el.closest('[data-act="open-model"]')) { ctx.setSide('model'); return; }
     if (el.closest('[data-act="pick"]')) { ctx.setPicking(!ctx.state.picking); return; }
     const tt = el.closest<HTMLElement>('[data-target-troop]');
     if (tt) { const id = anchorOf(Number(tt.dataset.targetTroop)); if (id >= 0) ctx.select(id, { focus: true }); return; }
@@ -52,14 +52,14 @@ export function createExperiments(root: HTMLElement, ctx: Ctx) {
       const w = ctx.world(), c = ctx.selected(), t = c ? troopOf(w, c.troopId) : undefined;
       const party = c ? w.parties.find(p => p.id === c.partyId) : undefined;
       const picking = ctx.state.picking;
-      const k = [c?.id, c?.partyId, party?.members.length, picking, w.troops.map(tt => tt.id + tt.color).join(), w.modelPolicy.mode, w.stimuli.map(s => `${s.id}:${Math.ceil((s.end - w.time) * 4)}`).join(',')].join('|');
+      const d = ctx.deps.decider;
+      const paused = !d.ready || Boolean(d.pausedReason);
+      const k = [c?.id, c?.partyId, party?.members.length, picking, w.troops.map(tt => tt.id + tt.color).join(), paused, d.phase, w.stimuli.map(s => `${s.id}:${Math.ceil((s.end - w.time) * 4)}`).join(',')].join('|');
       if (k === key) return; key = k;
-      // Target = the selected chimp's party (party experiments) and community (community experiments). The
-      // community buttons re-aim at that community's alpha; "Pick on map" arms the next click on any chimp.
       morph(target, `<div class="et-row"><span class="eyebrow">Target</span><span class="seg et-troops" role="radiogroup" aria-label="Target community">${w.troops.map(tt => `<button type="button" role="radio" data-target-troop="${tt.id}" aria-checked="${tt.id === t?.id}" style="--c:${esc(tt.color)}"><i class="tdot"></i>${esc(troopShort(tt))}</button>`).join('')}</span></div>
         <div class="et-row et-who">${c && t ? `<span>Party of <b>${party?.members.length ?? 1}</b> around <b>${esc(c.name)}</b></span>` : '<span class="muted">No chimp selected</span>'}<button type="button" class="btn et-pick" data-act="pick" aria-pressed="${picking}">${icon('target')}${picking ? 'Picking…' : 'Pick on map'}</button></div>
         ${picking ? '<p class="et-hint">Click any chimp in the forest or on the range map. Esc cancels.</p>' : ''}`);
-      morph(note, w.modelPolicy.mode === 'off' ? `<p class="warn-note">${icon('info')}<span>The model is off, so only the rules will respond. <button class="lnk" data-act="async">Turn on Async</button></span></p>` : '');
+      morph(note, paused ? `<p class="warn-note">${icon('info')}<span>Simulation paused until the decision provider is ready. <button class="lnk" data-act="open-model">Open Model panel</button></span></p>` : '');
       morph(active, w.stimuli.length ? `<h3 class="eyebrow">Active stimuli</h3><ul>${w.stimuli.map(s => { const tt = troopOf(w, s.troopId); return `<li>${icon(EXPERIMENTS.find(x => x.kind === s.kind)?.ic ?? 'flask')}<span>${esc(s.label)}${tt ? ` · ${esc(troopShort(tt))}` : ''}</span><span class="mono muted">${s.end > w.time ? `${duration(s.end - w.time)} left` : 'ending'}</span></li>`; }).join('')}</ul>` : '');
       root.querySelectorAll<HTMLButtonElement>('[data-kind]').forEach(b => { b.disabled = !c && EXPERIMENTS.find(x => x.kind === b.dataset.kind)?.scope !== 'habitat'; });
     },

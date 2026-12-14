@@ -28,6 +28,15 @@ class Transition:
     obs: list[float] | None = None
     options: list[list[float]] | None = None
     packet: dict[str, Any] | None = None
+    bio_meta: dict[str, Any] | None = None
+    neural_probs: list[float] | None = None
+    behavior_probs: list[float] | None = None
+    sym_prior: list[float] | None = None
+    neural_salience: float | None = None
+    terminal_bout_integral: dict[str, Any] | None = None
+    terminal_bio_meta: dict[str, Any] | None = None
+    terminal_alive: bool = True
+    terminal_time_h: float | None = None
 
 
 @dataclass
@@ -150,23 +159,35 @@ def collect_rollout(
         if len(decisions) != len(batch):
             raise ValueError(f"policy_fn returned {len(decisions)} decisions for batch of {len(batch)}")
 
+        batch_recs = getattr(policy_fn, "last_batch_records", None)
         actions: list[dict[str, int]] = []
-        for item, (chosen_idx, probs) in zip(batch, decisions):
+        for idx_in_batch, (item, (chosen_idx, probs)) in enumerate(zip(batch, decisions)):
             key = (int(item["worldIdx"]), int(item["chimpId"]))
+            item_stage = str(item["stage"])
+            item_time_h = float(item["timeH"])
+            prev_open = last_open.get(key)
+            is_stage2_continuation = bool(
+                item_stage == "target"
+                and prev_open
+                and transitions[prev_open[-1]].stage == "kind"
+                and abs(transitions[prev_open[-1]].time_h - item_time_h) < 1e-6
+            )
             prev_reward = float(item.get("prevReward", 0.0))
-            if prev_reward != 0.0 and key in last_open:
-                # Assign realized bout reward evenly across the 1-or-2 decisions that initiated that bout
-                share = prev_reward / len(last_open[key])
-                for t_idx in last_open[key]:
-                    transitions[t_idx].reward += share
+            if not is_stage2_continuation and prev_open:
+                if prev_reward != 0.0:
+                    # Assign realized bout reward evenly across the 1-or-2 decisions that initiated that bout
+                    share = prev_reward / len(prev_open)
+                    for t_idx in prev_open:
+                        transitions[t_idx].reward += share
                 last_open[key] = []
 
             ten = item.get("tensor")
+            rec = batch_recs[idx_in_batch] if (isinstance(batch_recs, list) and idx_in_batch < len(batch_recs)) else None
             tr = Transition(
                 world_idx=key[0],
                 chimp_id=key[1],
-                stage=str(item["stage"]),
-                time_h=float(item["timeH"]),
+                stage=item_stage,
+                time_h=item_time_h,
                 num_options=int(item["numOptions"]),
                 chosen_idx=int(chosen_idx),
                 probs=[float(p) for p in probs],
@@ -175,13 +196,18 @@ def collect_rollout(
                 obs=ten["obs"] if ten else None,
                 options=ten["options"] if ten else None,
                 packet=item.get("packet"),
+                bio_meta=item.get("bioMeta"),
+                neural_probs=[float(p) for p in rec["neural_probs"]] if (rec and rec.get("neural_probs") is not None) else None,
+                behavior_probs=[float(p) for p in rec["behavior_probs"]] if (rec and rec.get("behavior_probs") is not None) else None,
+                sym_prior=[float(x) for x in rec["sym_prior"]] if (rec and rec.get("sym_prior") is not None) else None,
+                neural_salience=float(rec["neural_salience"]) if (rec and rec.get("neural_salience") is not None) else None,
             )
             transitions.append(tr)
             t_idx = len(transitions) - 1
-            if item["stage"] == "kind":
-                last_open[key] = [t_idx]
+            if is_stage2_continuation:
+                last_open[key].append(t_idx)
             else:
-                last_open.setdefault(key, []).append(t_idx)
+                last_open[key] = [t_idx]
 
             actions.append({"reqId": int(item["reqId"]), "index": int(chosen_idx)})
 
@@ -189,13 +215,20 @@ def collect_rollout(
         batch = resp.get("batch", [])
         done = bool(resp.get("done", False))
 
-    # Assign terminal bout rewards at horizon end
+    # Assign terminal bout rewards & terminal bout integrals at horizon end
     for term in resp.get("terminalRewards", []):
         key = (int(term["worldIdx"]), int(term["chimpId"]))
         if key in last_open and last_open[key]:
             share = float(term["reward"]) / len(last_open[key])
             for t_idx in last_open[key]:
                 transitions[t_idx].reward += share
+                transitions[t_idx].terminal_alive = bool(term.get("alive", True))
+                if term.get("boutIntegral") is not None:
+                    transitions[t_idx].terminal_bout_integral = term["boutIntegral"]
+                if term.get("bioMeta") is not None:
+                    transitions[t_idx].terminal_bio_meta = term["bioMeta"]
+                if term.get("timeH") is not None:
+                    transitions[t_idx].terminal_time_h = float(term["timeH"])
 
     stats = resp.get("stats") or bridge.stats()
     return RolloutResult(transitions=transitions, stats=stats, batches=batches)

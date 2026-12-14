@@ -101,13 +101,12 @@ export function createWildPage(root: HTMLElement, ctx: Ctx, ui: WildUi) {
     const { w, id, life, arm } = n;
     const model = Object.keys(id.overrides).length ? `a model with ${Object.keys(id.overrides).length} settings changed from today’s defaults` : 'today’s model';
     const map = id.profile === 'field' ? 'Field map' : 'The 160 m map';
+    const living = w.chimps.filter(c => c.alive).length;
     const deciders = w.chimps.filter(c => c.alive && c.controller === 'model').length;
-    // A model decides only while it is loaded and answering (decision.ts usable): with it unavailable the rules decide
-    // for the animals on its roster too (review, 19 October: a no-model server read "untuned model … decides for 1").
-    const dec = ctx.deps.decider, up = dec.enabled && dec.ready;
-    const who = w.modelPolicy.mode === 'off' || !deciders ? 'The rules decide for every animal now.'
-      : !up ? 'The rules decide for every animal now (the model is not loaded).'
-      : `Now ${esc(modelEngine(dec.model, dec.provider).label.toLowerCase())} decides for ${deciders} animal${deciders === 1 ? '' : 's'}; animals under 8 are always on the rules.`;
+    const dec = ctx.deps.decider;
+    const who = !dec.ready || dec.pausedReason
+      ? `Simulation paused — waiting for ${esc(dec.providerLabel ?? dec.provider ?? 'the decision provider')} (${deciders} of ${living} living animals assigned to the model).`
+      : `Now ${esc(modelEngine(dec.model, dec.provider).label.toLowerCase())} decides for all ${deciders} of ${living} living animals in population lockstep.`;
     const days = Math.max(1, dayOf(w.time));
     const exp = w.stimuli.length ? ` An experiment is under way (${esc(w.stimuli.map(s => s.label).join(', '))}).` : '';
     return `${map}, seed ${w.seed}, ${model} (patrols from ${id.patrols === 'hazard' ? 'a tuned hazard' : 'the males’ own decision'}). ${who} Who decided before now is not recorded in this build.${exp}

@@ -1,0 +1,2446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChimpBench — Reconciled Physiology, Bio-Plasticity &amp; Two-Stage Lockstep Studio</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      /* Centralized motion tokens (design skill) */
+      --motion-feedback: 140ms;
+      --motion-enter: 220ms;
+      --motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --press-scale: 0.97;
+      --gutter-w: 138px;
+      margin: 0;
+      background-color: var(--background);
+      color: var(--foreground);
+      font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    @media (min-width: 520px) { body { --gutter-w: 162px; } }
+    @media (min-width: 768px) { body { --gutter-w: 196px; } }
+    .tabular { font-variant-numeric: tabular-nums; }
+    .eyebrow {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      letter-spacing: 0.10em;
+      text-transform: uppercase;
+      color: var(--cb-gold, var(--primary));
+      margin: 0;
+    }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      height: 30px; padding: 0 10px;
+      border: 1px solid var(--border); border-radius: 8px;
+      background: transparent; color: var(--muted-foreground);
+      font-size: 12.5px; font-weight: 500; white-space: nowrap; cursor: pointer;
+      transition: color var(--motion-feedback) var(--motion-ease-out),
+        border-color var(--motion-feedback) var(--motion-ease-out),
+        background-color var(--motion-feedback) var(--motion-ease-out),
+        transform var(--motion-feedback) var(--motion-ease-out);
+    }
+    .btn:active { transform: scale(var(--press-scale)); }
+    .btn[aria-pressed="true"] {
+      color: var(--foreground);
+      border-color: var(--foreground);
+      background-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+    }
+    .btn-ink { background: var(--foreground); color: var(--background); border-color: var(--foreground); }
+    .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .seg > button {
+      height: 28px; padding: 0 8px; border: 0; background: transparent;
+      color: var(--muted-foreground); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+      transition: color var(--motion-feedback) var(--motion-ease-out),
+        background-color var(--motion-feedback) var(--motion-ease-out);
+    }
+    @media (min-width: 520px) { .seg > button { padding: 0 9px; font-size: 12.5px; } }
+    .seg > button + button { border-left: 1px solid var(--border); }
+    .seg > button[aria-pressed="true"] {
+      color: var(--foreground);
+      background-color: color-mix(in srgb, var(--foreground) 9%, transparent);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .btn:hover { color: var(--foreground); border-color: var(--muted-foreground); }
+      .btn-ink:hover { color: var(--background); border-color: var(--foreground); opacity: 0.88; }
+      .seg > button:hover { color: var(--foreground); }
+      .trace-btn:hover { color: var(--foreground); }
+    }
+    :focus-visible { outline: 2px solid var(--foreground); outline-offset: 2px; border-radius: 6px; }
+    select.field {
+      height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--background); color: var(--foreground); font-size: 12.5px;
+    }
+    .figure {
+      position: relative; width: 100%; height: 236px;
+      border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+    }
+    @media (min-width: 640px) { .figure { height: 268px; } }
+    #gutter { position: relative; }
+    .gutter-row { position: absolute; left: 0; right: 0; padding-right: 12px; }
+    .gutter-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; height: 18px; }
+    .trace-btn {
+      display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; column-gap: 6px;
+      width: 100%; height: 18px; padding: 0; border: 0; background: transparent;
+      color: var(--muted-foreground); font-size: 12px; text-align: left; cursor: pointer; border-radius: 4px;
+      transition: color var(--motion-feedback) var(--motion-ease-out), opacity var(--motion-feedback) var(--motion-ease-out);
+    }
+    .trace-btn[aria-pressed="true"] { color: var(--foreground); font-weight: 500; }
+    .trace-btn[data-dim="true"] { opacity: 0.42; }
+    .trace-row {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; height: 18px;
+      align-items: center; font-size: 12px; color: var(--muted-foreground);
+    }
+    .trace-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .trace-val { color: var(--foreground); font-size: 12px; white-space: nowrap; }
+    #stack-canvas { display: block; max-width: 100%; touch-action: pan-y; cursor: crosshair; }
+    #brush-stage { position: relative; height: 40px; max-width: 100%; touch-action: none; user-select: none; }
+    .dec-row {
+      display: grid; grid-template-columns: 128px minmax(0, 1fr) 36px 60px; align-items: center; column-gap: 8px;
+      height: 25px; font-size: 12px; color: var(--muted-foreground);
+    }
+    @media (min-width: 520px) {
+      .dec-row { grid-template-columns: 162px minmax(0, 1fr) 42px 70px; column-gap: 10px; font-size: 12.5px; }
+    }
+    .dec-row[data-win="true"] { color: var(--foreground); font-weight: 500; }
+    .dec-row[data-stripped="true"] { opacity: 0.48; }
+    .dec-row[data-stripped="true"] .trace-label { text-decoration: line-through; }
+    .dec-track { height: 4px; border-radius: 999px; background: color-mix(in srgb, var(--foreground) 9%, transparent); overflow: hidden; }
+    .dec-fill {
+      display: block; height: 100%; width: 0; border-radius: 999px; background: var(--muted-foreground);
+      transition: width var(--motion-enter) var(--motion-ease-out);
+    }
+    .dec-row[data-win="true"] .dec-fill { background: var(--cb-gold, var(--primary)); }
+    .dec-pct, .dec-delta { text-align: right; font-size: 12px; }
+    .dec-delta { color: var(--muted-foreground); font-weight: 400; }
+    .dec-row[data-stripped="true"] .dec-delta { color: var(--cb-conflict, var(--error)); font-weight: 500; }
+    .kv { display: grid; grid-template-columns: 112px minmax(0, 1fr); column-gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); font-size: 12.5px; }
+    .kv dt { color: var(--muted-foreground); }
+    .kv dd { margin: 0; min-width: 0; }
+    .chain-step { color: var(--muted-foreground); }
+    #xhair-pill {
+      position: absolute; pointer-events: none; transform: translateX(-50%);
+      padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border);
+      background: var(--background); color: var(--foreground); font-size: 12px; white-space: nowrap;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px;
+      border: 1px solid var(--border); border-radius: 999px; font-size: 12px; color: var(--muted-foreground);
+      font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .badge::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--muted-foreground); }
+    .badge[data-live="true"]::before { background: var(--cb-canopy, var(--success)); }
+    .badge[data-live="false"] { color: var(--foreground); border-color: var(--cb-gold, var(--primary)); }
+    .badge[data-live="false"]::before { background: var(--cb-gold, var(--primary)); }
+    .pill-mini {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px; line-height: 1.3; color: var(--muted-foreground);
+      max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+    }
+    .pill-mini[data-tone="ok"] { color: var(--cb-canopy, var(--success)); border-color: color-mix(in srgb, var(--cb-canopy, var(--success)) 45%, var(--border)); }
+    .pill-mini[data-tone="warn"] { color: var(--cb-conflict, var(--error)); border-color: color-mix(in srgb, var(--cb-conflict, var(--error)) 45%, var(--border)); }
+    .pill-mini[data-tone="gold"] { color: var(--cb-gold, var(--primary)); border-color: color-mix(in srgb, var(--cb-gold, var(--primary)) 45%, var(--border)); }
+    .pkt-code {
+      margin-top: 6px; padding: 8px 10px; border-radius: 8px;
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--foreground) 3%, transparent);
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px; line-height: 1.5; color: var(--foreground);
+      overflow-wrap: anywhere;
+    }
+    /* Offline-safe structural layout fallbacks (so layout stays crisp even without Tailwind CDN) */
+    main { max-width: 1160px; margin-left: auto; margin-right: auto; padding: 32px 16px 48px; min-width: 0; }
+    @media (min-width: 640px) { main { padding-left: 24px; padding-right: 24px; } }
+    .studio-header { display: grid; gap: 12px; max-width: 790px; }
+    .studio-toolbar { margin-top: 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .studio-stimbar { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+    .studio-stim-group { display: flex; flex-wrap: wrap; gap: 6px; }
+    .studio-cf-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
+    .studio-profile-lbl { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted-foreground); }
+    @media (min-width: 640px) { .studio-profile-lbl, .studio-cf-group { margin-left: auto; } }
+    .studio-stack-sec { margin-top: 44px; border-top: 1px solid var(--border); padding-top: 36px; }
+    .studio-stack-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 16px; }
+    .studio-stack-grid { margin-top: 24px; display: grid; grid-template-columns: var(--gutter-w) minmax(0, 1fr); }
+    .studio-readout-sec { margin-top: 40px; border-top: 1px solid var(--border); padding-top: 32px; display: grid; gap: 40px; }
+    @media (min-width: 1024px) { .studio-readout-sec { grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); } }
+    .studio-row-flex { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .studio-inline-flex { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .font-mono { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .arch-strip {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+      margin-top: 20px; font-size: 12px;
+    }
+    .arch-cell { padding: 10px 12px 10px 0; }
+    @media (min-width: 768px) {
+      .arch-cell + .arch-cell { padding-left: 14px; border-left: 1px solid var(--border); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+      .btn:active, .seg > button:active { transform: none; }
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased">
+  <main class="max-w-[1160px] mx-auto px-4 sm:px-6 pt-8 pb-12 min-w-0">
+
+    <header class="studio-header grid gap-3 max-w-[790px]">
+      <p class="eyebrow">Reconciled ChimpBench architecture · direct src/sim/ physiology + 4 slow plasticity states + 2-stage lockstep</p>
+      <h1 class="m-0 font-medium tracking-[-0.03em] text-[var(--foreground)]" style="font-size: clamp(1.7rem, 3.6vw, 2.5rem); line-height: 1.08;">How a stimulus becomes a two-stage choice</h1>
+      <p class="m-0 max-w-[68ch] text-[15px] leading-[1.6] text-[var(--muted-foreground)]">
+        Expose a ChimpBench chimpanzee to a forest event and trace it down five synchronized layers: the world,
+        conserved <span class="font-mono text-[13px] text-[var(--foreground)]">src/sim/</span> body physics, the simulator's four coupled
+        endocrine states, the four slow bio-plasticity states plus LadybugDB entity/species/SME memory, and the
+        untruncated two-stage lockstep choice. Zero shadow 50-node Python ODE; zero hardcoded threat overrides.
+      </p>
+    </header>
+
+    <div class="mt-5 arch-strip text-[12px]">
+      <div class="arch-cell">
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em]" style="color:var(--cb-canopy);">Frozen src/sim/</div>
+        <div class="text-[var(--muted-foreground)] mt-0.5"><span class="text-[var(--foreground)]">energyLedger</span> · <span class="text-[var(--foreground)]">hindFill</span> · Forger circadian + Process S · <span class="text-[var(--foreground)]">waterLedger</span> · 4-state <span class="text-[var(--foreground)]">endocrine.ts</span></div>
+      </div>
+      <div class="arch-cell">
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em]" style="color:var(--cb-gold);">4 Agent Slow States</div>
+        <div class="text-[var(--muted-foreground)] mt-0.5"><span class="text-[var(--foreground)]">allostatic_load</span> · <span class="text-[var(--foreground)]">da_phasic</span> + <span class="text-[var(--foreground)]">δ_av</span> · eCB <span class="text-[var(--foreground)]">w_ext</span> · continuous dlPFC vs amygdala</div>
+      </div>
+      <div class="arch-cell">
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em]" style="color:var(--cb-life);">Entity / Species / SME</div>
+        <div class="text-[var(--muted-foreground)] mt-0.5"><span class="text-[var(--foreground)]">Species</span> phenology · Euclidean <span class="text-[var(--foreground)]">kcalH</span> · observable 3rd-party SME · hazard-only SHY</div>
+      </div>
+      <div class="arch-cell">
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em]" style="color:var(--cb-social);">Pure Lockstep</div>
+        <div class="text-[var(--muted-foreground)] mt-0.5"><span class="text-[var(--foreground)]">49/49</span> chimps (<span class="text-[var(--foreground)]">minAge=0</span>) · 2-stage <span class="text-[var(--foreground)]">flatMenu=false</span> · explicit <span class="text-[var(--foreground)]">single-legal-option</span> · fail-closed, 0 rules fallback</div>
+      </div>
+    </div>
+
+    <div class="studio-toolbar mt-6 flex flex-wrap items-center gap-2" role="toolbar" aria-label="Playback controls">
+      <span id="hdr-clock" class="font-mono tabular text-[13px] text-[var(--foreground)] mr-2">Day 1 · 09:30 · Day</span>
+      <button id="btn-play" class="btn" type="button" aria-pressed="true">Pause</button>
+      <div class="seg" role="group" aria-label="Simulation speed">
+        <button type="button" class="speed-btn font-mono" data-speed="1" aria-pressed="true">1×</button>
+        <button type="button" class="speed-btn font-mono" data-speed="4" aria-pressed="false">4×</button>
+        <button type="button" class="speed-btn font-mono" data-speed="16" aria-pressed="false">16×</button>
+      </div>
+      <button id="btn-step-15m" class="btn" type="button" aria-label="Advance 15 simulated minutes">+15 min</button>
+      <button id="btn-step-6h" class="btn" type="button" aria-label="Advance 6 simulated hours to inspect diurnal cycle">+6 h</button>
+      <button id="btn-reset" class="btn" type="button">Reset</button>
+      <label class="studio-profile-lbl sm:ml-auto inline-flex items-center gap-2 text-[12.5px] text-[var(--muted-foreground)]">
+        Focal chimp
+        <select id="profile-select" class="field" aria-label="Focal chimpanzee"></select>
+      </label>
+    </div>
+
+    <figure class="mt-4 mb-0 mx-0">
+      <div class="figure" id="forest-stage">
+        <canvas id="forest-canvas" class="block w-full h-full" role="img" aria-label="Kibale forest clearing with the focal chimpanzee, its posture and coat reflecting its src/sim/ physiology, and any active stimulus"></canvas>
+      </div>
+      <figcaption class="studio-row-flex mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[12.5px] text-[var(--muted-foreground)]">
+        <span id="fig-caption" aria-live="polite">Calm morning foraging</span>
+        <span id="fig-inspect" class="badge" data-live="true">Live</span>
+      </figcaption>
+    </figure>
+
+    <div class="studio-stimbar mt-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+      <span class="text-[12.5px] text-[var(--muted-foreground)]">Stimulus</span>
+      <div class="studio-stim-group flex flex-wrap gap-1.5" role="group" aria-label="Expose the chimp to a stimulus">
+        <button type="button" class="btn stim-btn" data-event="viper" aria-pressed="false">Viper · 5 m</button>
+        <button type="button" class="btn stim-btn" data-event="safe_trail_revisit" aria-pressed="false">Safe trail</button>
+        <button type="button" class="btn stim-btn" data-event="ripe_fig" aria-pressed="false">Ripe Ficus · 540 m</button>
+        <button type="button" class="btn stim-btn" data-event="empty_fig" aria-pressed="false">Empty Ficus</button>
+        <button type="button" class="btn stim-btn" data-event="swollen_female" aria-pressed="false">Swollen female</button>
+        <button type="button" class="btn stim-btn" data-event="rival_loss" aria-pressed="false">Rival + ally (SME)</button>
+        <button type="button" class="btn stim-btn" data-event="ally_groom" aria-pressed="false">Ally grooms</button>
+        <button type="button" class="btn stim-btn" data-event="border_small" aria-pressed="false">Border · 2M</button>
+        <button type="button" class="btn stim-btn" data-event="border_patrol" aria-pressed="false">Border · 4M</button>
+        <button type="button" class="btn stim-btn" data-event="midday_heat" aria-pressed="false">Midday heat</button>
+        <button type="button" class="btn stim-btn" data-event="night_sleep" aria-pressed="false">Night / Dawn SHY</button>
+      </div>
+      <div class="studio-cf-group sm:ml-auto flex flex-wrap items-center gap-2 max-w-full">
+        <div class="seg max-w-full" role="group" aria-label="Architecture mode comparison">
+          <button type="button" class="cf-btn" data-cf-mode="full" aria-pressed="true">Reconciled v11</button>
+          <button type="button" class="cf-btn" data-cf-mode="no_memory" aria-pressed="false">Sim bio</button>
+          <button type="button" class="cf-btn" data-cf-mode="legacy_v10" aria-pressed="false">v10 flatMenu</button>
+        </div>
+        <button id="btn-execute" class="btn btn-ink" type="button">Execute</button>
+      </div>
+    </div>
+
+    <section class="studio-stack-sec mt-11 border-t border-[var(--border)] pt-9" aria-labelledby="h-stack">
+      <div class="studio-stack-head flex flex-wrap items-end justify-between gap-4">
+        <div class="grid gap-2 max-w-[690px]">
+          <p class="eyebrow">Causal stack · upstream → downstream</p>
+          <h2 id="h-stack" class="m-0 text-[22px] font-medium tracking-[-0.02em]">Five layers on one clock</h2>
+          <p class="m-0 max-w-[66ch] text-[14px] leading-[1.6] text-[var(--muted-foreground)]">
+            Layers 1 and 2 read frozen <span class="font-mono text-[12.5px] text-[var(--foreground)]">src/sim/</span> physiology directly
+            (no parallel 50-node shadow ODE). Layer 3 plots all four missing slow bio-plasticity states (<span class="font-mono text-[12.5px] text-[var(--foreground)]">allostatic_load</span>,
+            <span class="font-mono text-[12.5px] text-[var(--foreground)]">da_phasic</span> + <span class="font-mono text-[12.5px] text-[var(--foreground)]">δ_av</span>,
+            eCB <span class="font-mono text-[12.5px] text-[var(--foreground)]">w_ext</span>, and continuous dlPFC vs amygdala arbitration) alongside LadybugDB weights.
+            Layer 4 shows the untruncated two-stage choice. Hover, or focus and press arrow keys, to inspect any instant; click a trace name to solo it.
+          </p>
+        </div>
+        <div class="studio-inline-flex flex flex-wrap items-center gap-2">
+          <span id="win-label" class="font-mono tabular text-[12px] text-[var(--muted-foreground)]">Live · 6.0 h</span>
+          <div class="seg" role="group" aria-label="Time window">
+            <button type="button" class="zoom-btn font-mono" data-hours="1" aria-pressed="false">1 h</button>
+            <button type="button" class="zoom-btn font-mono" data-hours="6" aria-pressed="true">6 h</button>
+            <button type="button" class="zoom-btn font-mono" data-hours="all" aria-pressed="false">All</button>
+          </div>
+          <button id="btn-follow-live" class="btn" type="button" aria-pressed="true">Follow live</button>
+        </div>
+      </div>
+
+      <div class="studio-stack-grid mt-6 grid" style="grid-template-columns: var(--gutter-w) minmax(0, 1fr);">
+        <div id="gutter" role="group" aria-label="Layer legend with values at the inspected moment"></div>
+        <div id="stack-plot" class="relative min-w-0">
+          <canvas id="stack-canvas" tabindex="0" role="img" aria-label="Causal timeline with five aligned layers. Use the left and right arrow keys to inspect moments, Shift for larger steps, Escape to return to live."></canvas>
+          <div id="xhair-pill" class="font-mono tabular" hidden></div>
+        </div>
+        <div class="mt-3 pr-3 flex flex-col justify-center text-[12px] text-[var(--muted-foreground)]">
+          <span>Range</span>
+          <span id="history-count-label" class="font-mono tabular">0 / 1200</span>
+        </div>
+        <div id="brush-stage" class="mt-3" tabindex="0" role="slider" aria-label="History range. Left and right arrows pan, up and down arrows zoom, End follows live." aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+          <canvas id="brush-canvas" class="block w-full h-full"></canvas>
+        </div>
+      </div>
+
+      <p class="mt-4 mb-0 text-[12px] leading-[1.55] text-[var(--muted-foreground)] max-w-[88ch]">
+        All traces are normalized to [0, 1] (memory weights drawn as w ÷ 2; <span class="font-mono">DA RPE</span> centered at 0.50 with signed gutter readout;
+        water deficit normalized to 2.5% body mass). In Layer 3, a faint red fill marks amygdala takeover over dlPFC. Dotted vertical lines mark
+        fast-forwarded skips. Gold ticks above the ethogram mark instants where Reconciled v11 shifts the choice away from Sim-bio-only or Legacy v10 flatMenu.
+      </p>
+    </section>
+
+    <section class="studio-readout-sec mt-10 border-t border-[var(--border)] pt-8 grid gap-10 lg:grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)]" aria-label="Two-stage decision and causal readout">
+      <div class="min-w-0">
+        <div class="studio-row-flex flex flex-wrap items-center justify-between gap-2">
+          <div class="studio-inline-flex flex items-center gap-2">
+            <p class="eyebrow">Two-stage menu</p>
+            <span id="stage-route-pill" class="pill-mini" data-tone="gold">Stage 1: Forage → Stage 2: Ficus #14</span>
+          </div>
+          <span id="decision-badge" class="badge" data-live="true">Live</span>
+        </div>
+        <ol id="decision-list" class="mt-3 mb-0 p-0 list-none"></ol>
+        <p id="decision-footnote" class="mt-2 mb-0 text-[12px] text-[var(--muted-foreground)]">
+          Probability under the selected architecture. Right column shows percentage-point delta vs Sim-bio-only (or flags options silently stripped by Legacy v10 flatMenu).
+        </p>
+      </div>
+      <dl class="min-w-0 m-0">
+        <div class="kv" style="border-top: 0; padding-top: 0;"><dt>Causal chain</dt><dd id="causal-summary" class="text-[var(--foreground)]" aria-live="polite"></dd></div>
+        <div class="kv"><dt>Counterfactual</dt><dd id="cf-strip"></dd></div>
+        <div class="kv"><dt>LadybugDB L4</dt><dd id="l4-list" class="font-mono tabular text-[12px] leading-[1.65]"></dd></div>
+        <div class="kv">
+          <dt>Packet &amp; Lock</dt>
+          <dd>
+            <div class="studio-inline-flex flex flex-wrap items-center gap-1.5" id="lockstep-pills"></div>
+            <div class="pkt-code" id="packet-preview"></div>
+          </dd>
+        </div>
+        <div class="kv"><dt>Mechanism</dt><dd id="asd-explanation" class="text-[var(--muted-foreground)]"></dd></div>
+      </dl>
+    </section>
+
+    <p class="mt-10 mb-0 font-mono text-[12px] text-[var(--muted-foreground)]">
+      Reconciled ChimpBench design · frozen src/sim/ physics untouched (protocolHash intact) · Forger 1999 + Process S · 4-state endocrine.ts (M6-W50 active + optional E4d diurnal curve; continuous affil, no rodent lactational clamp) · 4 slow plasticity states · Species/Spatial/SME LadybugDB · hazard-only SHY · minAge=0 pure lockstep (explicit single-legal-option, fail-closed)
+    </p>
+  </main>
+
+  <script>
+  (function () {
+    "use strict";
+
+    function applyStandaloneThemeIfNoHost() {
+      const rootStyle = getComputedStyle(document.documentElement);
+      const hasHostBg = Boolean(rootStyle.getPropertyValue("--background").trim());
+      if (hasHostBg) {
+        for (const k of ["--background","--content","--card","--border","--card-border","--foreground","--muted-foreground","--primary","--primary-foreground","--success","--warning","--error"]) {
+          document.body.style.removeProperty(k);
+        }
+        return;
+      }
+      const dark = !(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+      const palette = dark ? {
+        "--background": "#0a0a0b",
+        "--content": "#101012",
+        "--card": "#101012",
+        "--border": "rgba(255,255,255,0.10)",
+        "--card-border": "rgba(255,255,255,0.07)",
+        "--foreground": "#f2f2f3",
+        "--muted-foreground": "#8f8f97",
+        "--primary": "#e2bf79",
+        "--primary-foreground": "#0a0a0b",
+        "--success": "#2ea57a",
+        "--warning": "#e9a557",
+        "--error": "#ef7266"
+      } : {
+        "--background": "#fafaf9",
+        "--content": "#f4f4f2",
+        "--card": "#ffffff",
+        "--border": "rgba(24,24,27,0.14)",
+        "--card-border": "rgba(24,24,27,0.09)",
+        "--foreground": "#18181b",
+        "--muted-foreground": "#5d5d66",
+        "--primary": "#8a6a22",
+        "--primary-foreground": "#ffffff",
+        "--success": "#1f8a63",
+        "--warning": "#b26f16",
+        "--error": "#c4453b"
+      };
+      for (const [k, v] of Object.entries(palette)) document.body.style.setProperty(k, v);
+    }
+    applyStandaloneThemeIfNoHost();
+
+    const probeCanvas = document.createElement("canvas");
+    probeCanvas.width = 1; probeCanvas.height = 1;
+    const probeCtx = probeCanvas.getContext("2d", { willReadFrequently: true });
+    let rgbCache = {};
+    let THEME = {};
+    const reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+    function parseCssColor(cssStr) {
+      if (!cssStr) return [128, 128, 128];
+      if (rgbCache[cssStr]) return rgbCache[cssStr];
+      try {
+        probeCtx.clearRect(0, 0, 1, 1);
+        probeCtx.fillStyle = "#808080";
+        probeCtx.fillStyle = cssStr;
+        probeCtx.fillRect(0, 0, 1, 1);
+        const d = probeCtx.getImageData(0, 0, 1, 1).data;
+        const out = [d[0], d[1], d[2]];
+        rgbCache[cssStr] = out;
+        return out;
+      } catch (_e) {
+        return [128, 128, 128];
+      }
+    }
+
+    function rgba(tok, alpha) {
+      const c = THEME.rgb[tok] || [128, 128, 128];
+      return `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+    }
+
+    const CB_DATA_PALETTE = {
+      dark: {
+        "--cb-gold": "#e2bf79",
+        "--cb-conflict": "#ef7266",
+        "--cb-territory": "#ea8b60",
+        "--cb-warn": "#e9a557",
+        "--cb-life": "#74b9f2",
+        "--cb-social": "#e79bbd",
+        "--cb-hierarchy": "#b39af5",
+        "--cb-weather": "#9aadc2",
+        "--cb-canopy": "#2ea57a",
+        "--cb-food": "#a3a3a9"
+      },
+      light: {
+        "--cb-gold": "#9a7325",
+        "--cb-conflict": "#c8463b",
+        "--cb-territory": "#c25c2d",
+        "--cb-warn": "#a96a1c",
+        "--cb-life": "#2b72b5",
+        "--cb-social": "#b24e7c",
+        "--cb-hierarchy": "#7254c2",
+        "--cb-weather": "#586f88",
+        "--cb-canopy": "#1e825e",
+        "--cb-food": "#6c6c73"
+      }
+    };
+
+    function refreshTheme() {
+      applyStandaloneThemeIfNoHost();
+      rgbCache = {};
+      const cs0 = getComputedStyle(document.body);
+      const bgRgb = parseCssColor(cs0.getPropertyValue("--background").trim() || "#0a0a0b");
+      const lum = (0.2126 * bgRgb[0] + 0.7152 * bgRgb[1] + 0.0722 * bgRgb[2]) / 255;
+      const isLight = lum > 0.5 || document.documentElement.classList.contains("light");
+      const cbSet = isLight ? CB_DATA_PALETTE.light : CB_DATA_PALETTE.dark;
+      for (const [k, v] of Object.entries(cbSet)) document.body.style.setProperty(k, v);
+
+      const cs = getComputedStyle(document.body);
+      const keys = [
+        "--background", "--content", "--card", "--border", "--card-border",
+        "--foreground", "--muted-foreground", "--primary", "--primary-foreground",
+        "--success", "--warning", "--error",
+        "--cb-gold", "--cb-conflict", "--cb-territory", "--cb-warn", "--cb-life",
+        "--cb-social", "--cb-hierarchy", "--cb-weather", "--cb-canopy", "--cb-food"
+      ];
+      const raw = {}, rgb = {};
+      for (const k of keys) {
+        const v = cs.getPropertyValue(k).trim() || "#808080";
+        raw[k] = v; rgb[k] = parseCssColor(v);
+      }
+      THEME = { raw, rgb, isLight };
+    }
+    refreshTheme();
+
+    function escapeHtml(s) {
+      return String(s === undefined || s === null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+    function clip(v, lo, hi) {
+      if (lo === undefined) lo = 0.0;
+      if (hi === undefined) hi = 1.0;
+      return v < lo ? lo : v > hi ? hi : v;
+    }
+    function sigmoid(z) { return 1.0 / (1.0 + Math.exp(-Math.max(-25.0, Math.min(25.0, z)))); }
+    function drawRoundRect(ctx, x, y, w, h, r) {
+      const rr = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + rr, y);
+      ctx.arcTo(x + w, y, x + w, y + h, rr);
+      ctx.arcTo(x + w, y + h, x, y + h, rr);
+      ctx.arcTo(x, y + h, x, y, rr);
+      ctx.arcTo(x, y, x + w, y, rr);
+      ctx.closePath();
+    }
+
+    const FORGER = {
+      tauH: 24.2, mu: 0.23, G: 33.75, k: 0.55, sens: 0.4,
+      alpha0: 0.05, beta: 0.0075, I0: 9500, p: 0.5,
+      hUpper: 0.67, hLower: 0.17, amp: 0.12, sleepDriveShift: 0.0654,
+      riseH: 18.2, decayH: 4.2, entrainD: 20
+    };
+
+    function sunAltitudeDeg(hour) {
+      const hh = ((hour % 24) + 24) % 24;
+      if (hh <= 6.0 || hh >= 18.0) return -15;
+      return 78 * Math.sin(((hh - 6.0) / 12.0) * Math.PI);
+    }
+
+    function tropicalDaylight(h) {
+      const hh = ((h % 24) + 24) % 24;
+      if (hh < 5.75 || hh > 18.5) return 0.0;
+      if (hh < 7.25) return 0.92 * Math.sin(((hh - 5.75) / 1.5) * (Math.PI / 2));
+      if (hh <= 17.0) return 0.92 + 0.08 * Math.sin(((hh - 7.25) / 9.75) * Math.PI);
+      return 0.92 * Math.cos(((hh - 17.0) / 1.5) * (Math.PI / 2));
+    }
+
+    function canopyLuxAt(hour, asleep) {
+      if (asleep) return 0;
+      const alt = sunAltitudeDeg(hour);
+      if (alt <= 0) return 0;
+      return 2675 * Math.pow(Math.sin((alt * Math.PI) / 180), 1.15);
+    }
+
+    function forgerStep(osc, lux, dtH) {
+      const a = lux > 0 ? FORGER.alpha0 * Math.pow(lux / FORGER.I0, FORGER.p) : 0;
+      const r = 60 * (a + FORGER.beta);
+      const nInf = r > 0 ? (60 * a) / r : 0;
+      osc.n = nInf + (osc.n - nInf) * Math.exp(-r * dtH);
+      const B = FORGER.G * (1 - osc.n) * a * (1 - FORGER.sens * osc.x) * (1 - FORGER.sens * osc.xc);
+      const f = 24 / (0.99669 * FORGER.tauH);
+      const w = Math.PI / 12;
+      const x = osc.x, xc = osc.xc;
+      osc.x = x + w * (xc + B) * dtH;
+      osc.xc = xc + w * (FORGER.mu * (xc - (4 * xc * xc * xc) / 3) - x * (f * f + FORGER.k * B)) * dtH;
+    }
+
+    function sleepThresholds(cx) {
+      const lo = FORGER.hLower - FORGER.sleepDriveShift + FORGER.amp * cx;
+      const hi = FORGER.hUpper - FORGER.sleepDriveShift + FORGER.amp * cx;
+      return [lo, hi];
+    }
+
+    function sleepinessFromSim(S, cx, latch) {
+      if (latch) return 1.0;
+      const [lo, hi] = sleepThresholds(cx);
+      return clip((S - lo) / Math.max(0.05, hi - lo), 0, 1);
+    }
+
+    const ENTRAIN_CACHE = {};
+    function entrainCircadianToHour(targetHour) {
+      const key = String(Math.round(targetHour * 4));
+      if (ENTRAIN_CACHE[key]) {
+        const c = ENTRAIN_CACHE[key];
+        return { osc: { x: c.osc.x, xc: c.osc.xc, n: c.osc.n }, S: c.S, latch: c.latch };
+      }
+      const osc = { x: 1.0, xc: 0.0, n: 0.0 };
+      let S = 0.28, latch = false;
+      const dt = 1 / 12;
+      const totalH = FORGER.entrainD * 24 + targetHour;
+      const steps = Math.round(totalH / dt);
+      for (let i = 0; i < steps; i++) {
+        const h = (i * dt) % 24;
+        const lux = canopyLuxAt(h, latch);
+        forgerStep(osc, lux, dt);
+        S = latch ? S * Math.exp(-dt / FORGER.decayH) : 1 - (1 - S) * Math.exp(-dt / FORGER.riseH);
+        const [lo, hi] = sleepThresholds(osc.x);
+        if (!latch && S >= hi) latch = true;
+        else if (latch && S <= lo) latch = false;
+      }
+      ENTRAIN_CACHE[key] = { osc: { x: osc.x, xc: osc.xc, n: osc.n }, S, latch };
+      return { osc, S, latch };
+    }
+
+    const PROFILES = [
+      {
+        id: "tavuni", name: "Tavuni", rank: "#3", role: "Prime Adult Male · 18 y", stage: "adult", sex: "male", age: 18,
+        lactating: false, partyMales: 4, scale: 1.00, gray: false, infant: false, tailTuft: false,
+        metMult: 1.00, stressFloor: 0.14, diurnalDecline: 1.00, pfcCap: 0.90, amygGain: 0.88,
+        d1Gain: 1.00, d2Gain: 1.00, schemaInertia: 0.72, aloadBase: 0.14
+      },
+      {
+        id: "dembiri", name: "Dembiri", rank: "#8", role: "Adolescent Male · 11 y", stage: "adolescent", sex: "male", age: 11,
+        lactating: false, partyMales: 4, scale: 0.88, gray: false, infant: false, tailTuft: false,
+        metMult: 1.06, stressFloor: 0.16, diurnalDecline: 1.00, pfcCap: 0.78, amygGain: 1.04,
+        d1Gain: 1.15, d2Gain: 0.96, schemaInertia: 0.56, aloadBase: 0.12
+      },
+      {
+        id: "sanaki", name: "Sanaki", rank: "#6", role: "Lactating Mother · 16 y (w/infant)", stage: "adult", sex: "female", age: 16,
+        lactating: true, partyMales: 2, scale: 0.92, gray: false, infant: true, tailTuft: false,
+        metMult: 1.32, stressFloor: 0.21, diurnalDecline: 0.94, pfcCap: 0.86, amygGain: 0.96,
+        d1Gain: 0.96, d2Gain: 1.08, schemaInertia: 0.76, aloadBase: 0.20
+      },
+      {
+        id: "fumbira", name: "Fumbira", rank: "#14", role: "Juvenile · 4 y (minAge=0 lockstep)", stage: "juvenile", sex: "male", age: 4,
+        lactating: false, partyMales: 2, scale: 0.72, gray: false, infant: false, tailTuft: true,
+        metMult: 0.90, stressFloor: 0.15, diurnalDecline: 1.02, pfcCap: 0.66, amygGain: 1.08,
+        d1Gain: 1.22, d2Gain: 1.04, schemaInertia: 0.40, aloadBase: 0.08
+      },
+      {
+        id: "nkeru", name: "Nkeru", rank: "#5", role: "Elder Male · 34 y (Cort 08h > 18h)", stage: "elder", sex: "male", age: 34,
+        lactating: false, partyMales: 3, scale: 0.96, gray: true, infant: false, tailTuft: false,
+        metMult: 0.94, stressFloor: 0.22, diurnalDecline: 0.68, pfcCap: 0.84, amygGain: 0.82,
+        d1Gain: 0.82, d2Gain: 0.92, schemaInertia: 0.90, aloadBase: 0.28
+      }
+    ];
+
+    const ACTIONS = [
+      { id: "forage_ficus", stage1: "Forage", stage2: "Ficus #14 · 540 m", short: "Ficus 540m", long: "Forage · Ficus 540m", verb: "foraging Ficus #14", basePrior: 0.18, color: "--cb-canopy", distM: 540, kcalH: 1480 },
+      { id: "eat_leaves", stage1: "Forage", stage2: "Ground leaves · 0 m", short: "Leaves", long: "Eat fallback leaves", verb: "eating leaves", basePrior: 0.13, color: "--cb-food", distM: 0, kcalH: 310 },
+      { id: "drink", stage1: "Drink", stage2: "Shaded stream · 180 m", short: "Drink", long: "Drink · stream", verb: "drinking at stream", basePrior: 0.10, color: "--cb-life", distM: 180, kcalH: 0 },
+      { id: "groom", stage1: "Social", stage2: "Groom · Abelu", short: "Groom", long: "Groom · ally Abelu", verb: "grooming Abelu", basePrior: 0.12, color: "--cb-social", distM: 4, kcalH: 0 },
+      { id: "court", stage1: "Social", stage2: "Court · swollen F", short: "Court", long: "Court · swollen F", verb: "courting swollen female", basePrior: 0.06, color: "--cb-hierarchy", distM: 12, kcalH: 0 },
+      { id: "appease", stage1: "Social", stage2: "Appease · proxy", short: "Appease", long: "Appease · rival proxy", verb: "appeasing rival proxy", basePrior: 0.07, color: "--cb-gold", distM: 10, kcalH: 0 },
+      { id: "flee", stage1: "Escape", stage2: "Flee · spatial >8 m", short: "Flee", long: "Flee · spatial >8m", verb: "fleeing clear of hazard", basePrior: 0.08, color: "--cb-conflict", distM: 14, kcalH: 0 },
+      { id: "alarm", stage1: "Escape", stage2: "Alarm · stationary 0 m", short: "Alarm", long: "Alarm · stationary", verb: "alarm-calling in place", basePrior: 0.06, color: "--cb-warn", distM: 0, kcalH: 0 },
+      { id: "confront", stage1: "Border", stage2: "Confront · 4M push", short: "Confront", long: "Confront · coalition", verb: "confronting strangers", basePrior: 0.07, color: "--cb-territory", distM: 28, kcalH: 0 },
+      { id: "nest", stage1: "Rest", stage2: "Nest · canopy", short: "Nest", long: "Build canopy nest", verb: "nesting in canopy", basePrior: 0.13, color: "--cb-weather", distM: 8, kcalH: 0 }
+    ];
+
+    function defaultLadybugState() {
+      return {
+        speciesFicusPrior: 0.72,
+        ficus14: { w_go: 0.74, w_nogo: 0.10, w_ext: 0.00, w_cons_go: 0.74, w_cons_nogo: 0.10, w_peak_nogo: 0.10, hazard: false, meals: 2, emptyHits: 0 },
+        trailHazard: { w_go: 0.24, w_nogo: 0.08, w_ext: 0.00, w_cons_go: 0.24, w_cons_nogo: 0.08, w_peak_nogo: 0.08, hazard: false, tag: "none" },
+        socialGroom: { w_go: 0.64, w_nogo: 0.06, w_ext: 0.00, w_cons_go: 0.64, w_cons_nogo: 0.06, w_peak_nogo: 0.06 },
+        coreDangerZones: 0,
+        smeTriples: [],
+        smeProxyMatch: 0.0,
+        openTripPending: false,
+        eatFruitCredits: 2,
+        nightCount: 0
+      };
+    }
+
+    function softmaxLogits(logitsObj, maskObj) {
+      let mx = -Infinity;
+      for (const a of ACTIONS) {
+        if (maskObj && maskObj[a.id]) continue;
+        if (logitsObj[a.id] > mx) mx = logitsObj[a.id];
+      }
+      let sum = 0; const exps = {};
+      for (const a of ACTIONS) {
+        if (maskObj && maskObj[a.id]) { exps[a.id] = 0; continue; }
+        exps[a.id] = Math.exp(logitsObj[a.id] - mx);
+        sum += exps[a.id];
+      }
+      const probs = {};
+      for (const a of ACTIONS) probs[a.id] = sum > 0 ? exps[a.id] / sum : 0;
+      return probs;
+    }
+
+    function computeRouting(simBody, slow, env, prof, lb) {
+      const aExcess = Math.max(0, slow.allostatic - prof.aloadBase);
+      const invU = Math.exp(-3.8 * Math.pow(simBody.fast - 0.22, 2)) * (1 - 0.45 * simBody.stress * simBody.stress);
+      const arbPfc = clip(prof.pfcCap * invU * (1 - 0.34 * simBody.sleepP - 0.38 * aExcess), 0.08, 0.96);
+      const arbAmyg = clip(prof.amygGain * (0.14 + 0.56 * simBody.fast + 0.36 * simBody.stress + 0.30 * env.acuteThreat + 0.26 * aExcess - 0.24 * simBody.affil * (1 - 0.45 * env.acuteThreat)), 0.06, 0.98);
+      const lambdaDelib = 0.48 * arbPfc * prof.schemaInertia;
+      const lambdaThreat = 0.95 * sigmoid(5.5 * (arbAmyg - arbPfc + 0.10));
+
+      const isOut = env.socialContext === "out_group";
+      const daylightNow = tropicalDaylight(state.hour);
+      // nestLightDecide + Forger Process S: daylight strongly suppresses premature nesting until dusk/sleepLatch!
+      const sleepGate = simBody.sleepLatch ? 1.0 : Math.pow(simBody.sleepiness, 2.2) * (1 - 0.65 * daylightNow);
+      const kcalAdvantage = clip((env.ficusCrop > 0.15 ? 1480 : 120) / 1480, 0, 1);
+
+      const canCoalitionConfront = prof.sex === "male" && prof.age >= 10 && !prof.lactating;
+      const simLogits = {
+        forage_ficus:
+          3.4 * simBody.deficit + 1.9 * kcalAdvantage - 1.5 * simBody.hindFill - 1.4 * simBody.gutFill -
+          2.6 * sleepGate - 2.3 * env.acuteThreat + (env.ficusCrop > 0.6 ? 1.15 : env.ficusCrop < 0.15 ? -1.4 : 0.1),
+        eat_leaves:
+          2.9 * simBody.deficit + 0.55 * (1 - kcalAdvantage) - 2.3 * simBody.hindFill - 1.5 * simBody.gutFill -
+          2.4 * sleepGate - 2.1 * env.acuteThreat + (env.ficusCrop < 0.15 ? 1.25 : -0.55),
+        drink:
+          4.8 * simBody.waterPct + 1.2 * simBody.heat - 2.0 * sleepGate - 1.8 * env.acuteThreat,
+        groom:
+          2.2 * simBody.affil + 1.9 * env.allyNear * (isOut ? 0.25 : 1.0) + 1.4 * env.companyVal -
+          1.3 * simBody.deficit - 2.4 * env.acuteThreat - 2.5 * sleepGate,
+        court:
+          (prof.sex === "male" && prof.age >= 10 && env.swelling > 0.5 ? 3.5 * env.swelling + 2.8 * simBody.arousal + 1.3 * env.companyVal : -2.6) -
+          1.4 * simBody.stress - 2.2 * sleepGate - 2.4 * env.acuteThreat,
+        appease:
+          3.4 * env.hierarchyCue * (isOut ? 0.15 : 1.0) + 1.6 * simBody.stress - 2.0 * sleepGate - (env.acuteThreat > 0.72 ? 1.8 : 0),
+        flee:
+          (env.acuteThreat > 0.35 ? 3.8 * env.acuteThreat + 2.8 * simBody.fast + 1.6 * simBody.stress : -0.9) +
+          (isOut && (env.partyMales < 3 || !canCoalitionConfront) ? 2.6 + 0.9 * simBody.affil : 0) -
+          (isOut && env.partyMales >= 3 && canCoalitionConfront && env.acuteThreat < 0.72 ? 2.1 : 0) - 1.6 * sleepGate,
+        alarm:
+          (env.acuteThreat > 0.45 ? 1.8 * env.acuteThreat + 1.0 * simBody.fast : -1.0) +
+          (env.partyMales >= 2 && env.acuteThreat > 0.5 ? 0.35 : 0) - 1.6 * sleepGate,
+        confront:
+          (isOut && canCoalitionConfront ? 2.6 : -2.4) + (isOut && env.partyMales >= 3 && canCoalitionConfront ? 3.2 + 1.5 * simBody.arousal + 1.4 * simBody.affil : -2.6) -
+          1.8 * sleepGate - (!canCoalitionConfront ? 3.4 : 0),
+        nest:
+          5.6 * sleepGate + 1.8 * (simBody.sleepLatch ? 1.0 : 0.0) - 3.2 * env.acuteThreat - 1.2 * daylightNow
+      };
+
+      const effTrailNoGo = Math.max(0, lb.trailHazard.w_nogo - arbPfc * lb.trailHazard.w_ext);
+      const effSocNoGo = Math.max(0, lb.socialGroom.w_nogo - arbPfc * lb.socialGroom.w_ext);
+      const memLogits = {
+        forage_ficus: (0.75 + lambdaDelib) * (0.65 * lb.ficus14.w_go + 0.45 * lb.speciesFicusPrior - 1.15 * lb.ficus14.w_nogo - 0.85 * effTrailNoGo),
+        eat_leaves: 0.35 * lb.ficus14.w_nogo - 0.30 * lb.ficus14.w_go,
+        drink: 0.35 * (simBody.waterPct > 0.35 ? 0.8 : 0.1),
+        groom: (0.60 + 0.5 * lambdaDelib) * (lb.socialGroom.w_go - effSocNoGo) + 0.65 * (env.safeReexposure ? slow.ecb : 0),
+        court: 0.45 * lambdaDelib * (env.swelling > 0.5 && prof.sex === "male" ? 1.0 : 0),
+        appease: lb.smeProxyMatch > 0 && env.hierarchyCue > 0.25 ? (0.95 + 1.2 * lambdaDelib) * lb.smeProxyMatch : 0.0,
+        flee: lambdaThreat * (0.95 * effTrailNoGo + 0.85 * slow.deltaAversive + 0.35 * arbAmyg) * (env.acuteThreat > 0.20 ? 1.1 : 0.25),
+        alarm: 0.20 * lambdaThreat * env.acuteThreat,
+        confront: isOut && env.partyMales >= 3 && canCoalitionConfront ? 0.55 * (simBody.affil + 0.5 * simBody.arousal) : -0.35,
+        nest: 0.30 * (simBody.sleepP > 0.62 ? 1.0 : 0.0)
+      };
+
+      const legacyStrip = {
+        forage_ficus: true,
+        flee: env.stimulus === "viper" || env.acuteThreat > 0.70,
+        court: true
+      };
+      const lNoMem = {}, lFull = {}, lLegacy = {};
+      for (const a of ACTIONS) {
+        const b = Math.log(Math.max(1e-4, a.basePrior));
+        lNoMem[a.id] = b + simLogits[a.id];
+        lFull[a.id] = b + simLogits[a.id] + memLogits[a.id];
+        let leg = b + simLogits[a.id];
+        if (a.id === "alarm" && env.acuteThreat > 0.45) leg += 1.05 * 0.85 + 1.4;
+        if (a.id === "eat_leaves") leg += 0.55;
+        if (a.id === "confront" && isOut && env.partyMales >= 3 && canCoalitionConfront) leg += 0.55 * 0.85;
+        lLegacy[a.id] = leg;
+      }
+
+      const probs = {
+        no_memory: softmaxLogits(lNoMem, null),
+        full: softmaxLogits(lFull, null),
+        legacy_v10: softmaxLogits(lLegacy, legacyStrip)
+      };
+      const top = p => ACTIONS.reduce((best, a) => (p[a.id] > p[best.id] ? a : best), ACTIONS[0]);
+      return {
+        arbPfc, arbAmyg, lambdaThreat, lambdaDelib, legacyStrip,
+        probs,
+        winners: {
+          no_memory: top(probs.no_memory),
+          full: top(probs.full),
+          legacy_v10: top(probs.legacy_v10)
+        }
+      };
+    }
+
+    function phaseName(h) {
+      const hh = ((h % 24) + 24) % 24;
+      return (hh >= 18.75 || hh < 5.75) ? "Night" : hh < 7.5 ? "Dawn" : hh >= 17.0 ? "Dusk" : "Day";
+    }
+    function formatClockStr(day, hour) {
+      const hh = Math.floor(((hour % 24) + 24) % 24);
+      const mm = Math.floor((hour - Math.floor(hour)) * 60) % 60;
+      return `Day ${day} · ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")} · ${phaseName(hour)}`;
+    }
+    function formatShortTime(hour) {
+      const hh = Math.floor(((hour % 24) + 24) % 24);
+      const mm = Math.floor((hour - Math.floor(hour)) * 60) % 60;
+      return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+    }
+
+    const MAX_HISTORY = 1200;
+    const state = {
+      profileId: "tavuni",
+      day: 1,
+      hour: 9.5,
+      playing: true,
+      speed: 1,
+      cfMode: "full",
+      dawnConsolidatedDay: 1,
+      simBody: {},
+      slow: {},
+      env: {},
+      lb: defaultLadybugState(),
+      routing: null,
+      activeStimulus: "calm",
+      stimulusLabel: "Calm morning foraging",
+      lastExplanation: "",
+      chimpPos: { x: 0.40, y: 0.74 },
+      history: [],
+      baselineSnap: null,
+      brushStart: 0.0,
+      brushEnd: 1.0,
+      followLive: true,
+      liveSpanH: 6,
+      solo: null,
+      brushDragMode: null,
+      brushDragAnchor: 0,
+      brushOrigStart: 0,
+      brushOrigEnd: 1,
+      hoverSnapIdx: null
+    };
+
+    function profileById(id) { return PROFILES.find(p => p.id === id) || PROFILES[0]; }
+    function currentProfile() { return profileById(state.profileId); }
+
+    function buildPacketSummary(prof, simBody, slow, env, lb, routing, cfMode) {
+      const win = routing.winners[cfMode];
+      const legacy = cfMode === "legacy_v10";
+      const singleOpt = !legacy && Boolean(simBody.sleepLatch);
+      const me = `${prof.name}, ${prof.stage} ${prof.sex[0].toUpperCase()}, ${prof.rank}${prof.lactating ? ", lact w/infant" : ""}`;
+      const body = legacy
+        ? `res ${(simBody.relReserve >= 0 ? "+" : "")}${(simBody.relReserve * 100).toFixed(1)}%, gut ${Math.round(simBody.gutFill * 100)}%, wat -${simBody.waterDeficitPct.toFixed(1)}% [hindFill/clock/kcalH stripped]`
+        : `def ${Math.round(simBody.deficit * 100)}%, hind ${Math.round(simBody.hindFill * 100)}%, wat -${simBody.waterDeficitPct.toFixed(1)}%, slp ${Math.round(simBody.sleepP * 100)}%, clk ${simBody.clock.toFixed(2)}, str ${Math.round(simBody.stress * 100)}%, aff ${Math.round(simBody.affil * 100)}%, arous ${Math.round(simBody.arousal * 100)}%`;
+      const opt = legacy
+        ? (env.stimulus === "viper" ? "c0: Alarm (0m) [Flee stripped by kCap=1!]" : "c0: Leaves (310 kcal/h) [540m Ficus stripped!]")
+        : singleOpt
+          ? `single-legal-option: Nest (sleepLatch ON → applyDecision directly, 0 model calls)`
+          : `S1:${win.stage1} → S2:${win.stage2}${win.kcalH ? ` (${win.kcalH} kcal/h)` : ""}${env.companyVal > 0.2 ? ` (co +${env.companyVal.toFixed(2)})` : ""}`;
+      const mem = cfMode === "full"
+        ? `Ficus(sp=${lb.speciesFicusPrior.toFixed(2)},#14=${lb.ficus14.w_go.toFixed(2)})${lb.trailHazard.hazard ? ", trail=viper" : ""}${lb.smeProxyMatch > 0 ? ", SME(Rival→Proxy)" : ""}`
+        : (legacy ? "ctx_key=calm|day|group [post-trim overflow!]" : "off");
+      const text = `me: ${me} | body: ${body} | opt: ${opt} | mem: ${mem}`;
+      const tokens = legacy ? Math.max(264, Math.round(text.length / 1.95) + 148) : singleOpt ? 0 : Math.min(248, Math.round(text.length / 2.25) + 84);
+      return { text, tokens, ok: tokens <= 256, singleOpt };
+    }
+
+    function stepPhysiology(dtH, opts) {
+      const holdStim = Boolean(opts && opts.holdStimuli);
+      const prof = currentProfile();
+      const b = state.simBody, sl = state.slow, e = state.env;
+      const nSub = Math.max(1, Math.ceil(dtH / 0.04));
+      const dt = dtH / nSub;
+      const startHour = (opts && typeof opts.startHour === "number") ? opts.startHour : (state.hour - dtH);
+      const relax = (v, tgt, tau) => v + (1 - Math.exp(-dt / tau)) * (tgt - v);
+
+      for (let s = 0; s < nSub; s++) {
+        const hh = (((startHour + (s + 0.5) * dt) % 24) + 24) % 24;
+        const lux = canopyLuxAt(hh, b.sleepLatch);
+        forgerStep(b.osc, lux, dt);
+        b.clock = clip((b.osc.x + 1) * 0.5, 0, 1);
+
+        const sleeping = b.sleepLatch;
+        b.sleepP = sleeping
+          ? b.sleepP * Math.exp(-dt / FORGER.decayH)
+          : 1 - (1 - b.sleepP) * Math.exp(-dt / FORGER.riseH);
+        const [lo, hi] = sleepThresholds(b.osc.x);
+        if (!b.sleepLatch && b.sleepP >= hi && e.acuteThreat < 0.35) b.sleepLatch = true;
+        else if (b.sleepLatch && b.sleepP <= lo) {
+          b.sleepLatch = false;
+          if (state.dawnConsolidatedDay < state.day && hh >= 5.0 && hh < 12.0) {
+            state.dawnConsolidatedDay = state.day;
+            runHazardOnlySHY();
+          }
+        }
+        b.sleepiness = sleepinessFromSim(b.sleepP, b.osc.x, b.sleepLatch);
+
+        if (!b.sleepLatch) {
+          const eqRes = prof.lactating ? 0.002 : 0.007;
+          b.relReserve = clip(relax(b.relReserve, eqRes - 0.004 * (prof.metMult - 1), 16.0), -0.025, 0.025);
+          b.gutFill = clip(relax(b.gutFill, 0.34, 4.5), 0.12, 0.96);
+          b.hindFill = clip(relax(b.hindFill, 0.22, 6.0), 0.12, 0.96);
+          const heatLoad = (hh >= 11.5 && hh <= 15.5) ? 0.25 + 0.55 * e.heatWave : 0.05;
+          b.heat = relax(b.heat, heatLoad, 0.65);
+          if (e.heatWave > 0.1) {
+            b.waterDeficitPct = clip(b.waterDeficitPct + (0.08 * prof.metMult + 0.18 * b.heat) * dt, 0.0, 2.5);
+          } else {
+            const calmWatEq = prof.lactating ? 0.52 : 0.34;
+            b.waterDeficitPct = clip(relax(b.waterDeficitPct, calmWatEq + 0.32 * b.heat, 4.5), 0.05, 2.5);
+          }
+        } else {
+          b.gutFill = clip(b.gutFill - 0.05 * dt, 0.10, 0.96);
+          b.hindFill = clip(b.hindFill - 0.04 * dt, 0.10, 0.96);
+          b.heat = relax(b.heat, 0.02, 0.6);
+          b.waterDeficitPct = clip(relax(b.waterDeficitPct, prof.lactating ? 0.45 : 0.30, 8.0), 0.05, 2.5);
+        }
+        b.deficit = clip(0.46 - b.relReserve * 10.0 - 0.22 * b.gutFill + 0.07 * (prof.lactating ? 1 : 0), 0.08, 0.94);
+        b.waterPct = clip(b.waterDeficitPct / 2.5, 0, 1);
+
+        if (!holdStim) {
+          e.acuteThreat = clip(relax(e.acuteThreat, 0.04, 0.55), 0.02, 1.0);
+          e.hierarchyCue = clip(relax(e.hierarchyCue, 0.08, 1.4), 0.02, 1.0);
+          e.heatWave = clip(relax(e.heatWave, 0.0, 1.8), 0.0, 1.0);
+          e.swelling = clip(relax(e.swelling, 0.08, 2.6), 0.0, 1.0);
+          sl.daPhasic = relax(sl.daPhasic, 0.0, 0.35);
+          sl.deltaAversive = relax(sl.deltaAversive, 0.0, 0.40);
+        }
+
+        b.fast = clip(relax(b.fast, 0.05 + 0.88 * e.acuteThreat, 0.14), 0.03, 1.0);
+
+        const affilTgt = clip(0.18 + 0.68 * e.allyNear + (e.socialContext === "out_group" && e.partyMales >= 2 ? 0.24 : 0), 0.08, 0.96);
+        b.affil = clip(relax(b.affil, affilTgt, 1.15), 0.05, 1.0);
+
+        b.hpaActh = clip(relax(b.hpaActh, 0.06 + 0.84 * e.acuteThreat + 0.34 * e.hierarchyCue, 0.26), 0.04, 1.0);
+        // Optional E4d diurnal cortisol curve (0 in frozen M6-W50): healthy morning peak (~07:30-08:00) declining through 18:00; elders flatten afternoon without inverting slope!
+        const diurnalCurve = 0.22 * prof.diurnalDecline * Math.exp(-Math.pow((hh - 7.6) / 3.6, 2));
+        const sleepRhythmBoost = b.sleepLatch ? 0.20 * prof.diurnalDecline : 0.0;
+        const elderAfternoonFlat = prof.stage === "elder" ? 0.055 * clip((hh - 10) / 8, 0, 1) : 0;
+        const stressTarget = clip(
+          prof.stressFloor + sleepRhythmBoost + diurnalCurve + elderAfternoonFlat +
+          0.10 * b.deficit + 0.56 * b.hpaActh + (e.socialContext === "out_group" ? 0.16 : 0),
+          0.08, 0.96
+        );
+        const stressTau = b.stress > stressTarget ? 1.35 / (1 + 1.15 * b.affil) : 0.38;
+        b.stress = clip(relax(b.stress, stressTarget, stressTau), 0.08, 0.96);
+
+        if (prof.sex === "male" && prof.age >= 10) {
+          const arousalBase = prof.stage === "elder" ? 0.28 : 0.36;
+          const wakeDrive = clip(arousalBase + 0.48 * e.swelling + 0.28 * e.hierarchyCue + (e.socialContext === "out_group" && e.partyMales >= 3 ? 0.22 : 0) - 0.14 * Math.max(0, b.stress - 0.45), 0.14, 0.96);
+          const arousalTgt = b.sleepLatch ? clip(arousalBase + 0.22, 0.20, 0.85) : wakeDrive;
+          b.arousal = clip(relax(b.arousal, arousalTgt, 1.8), 0.14, 0.96);
+        } else {
+          b.arousal = clip(relax(b.arousal, 0.09, 2.0), 0.06, 0.18);
+        }
+
+        const excessStress = Math.max(0, b.stress - 0.36);
+        const recForce = (b.sleepLatch ? 0.24 : 0.05) + 0.20 * b.affil;
+        const aloadTgt = clip(prof.aloadBase + 1.35 * excessStress - 0.28 * recForce, 0.05, 0.95);
+        sl.allostatic = clip(relax(sl.allostatic, aloadTgt, b.stress > 0.36 ? 18.0 : 36.0), 0.05, 0.95);
+
+        const ecbTgt = e.safeReexposure ? clip(0.76 * (1 - 0.5 * e.acuteThreat), 0.1, 0.9) : 0.14;
+        sl.ecb = clip(relax(sl.ecb, ecbTgt, 0.45), 0.08, 0.92);
+      }
+    }
+
+    function runHazardOnlySHY() {
+      const lb = state.lb;
+      lb.nightCount += 1;
+      const rho = 0.90;
+      lb.ficus14.w_go = clip(0.94 * (lb.ficus14.w_cons_go + rho * (lb.ficus14.w_go - lb.ficus14.w_cons_go)), 0.05, 2.0);
+      lb.ficus14.w_nogo = clip(0.94 * (lb.ficus14.w_cons_nogo + rho * (lb.ficus14.w_nogo - lb.ficus14.w_cons_nogo)), 0.04, 2.0);
+      lb.ficus14.w_cons_go = lb.ficus14.w_go;
+      lb.ficus14.w_cons_nogo = lb.ficus14.w_nogo;
+
+      const trailNoGoInc = lb.trailHazard.w_cons_nogo + rho * (lb.trailHazard.w_nogo - lb.trailHazard.w_cons_nogo);
+      lb.trailHazard.w_nogo = lb.trailHazard.hazard
+        ? Math.max(0.60 * lb.trailHazard.w_peak_nogo, 0.99 * trailNoGoInc)
+        : clip(0.95 * trailNoGoInc, 0.04, 2.0);
+      lb.trailHazard.w_cons_nogo = lb.trailHazard.w_nogo;
+      lb.speciesFicusPrior = clip(0.50 + 0.88 * (lb.speciesFicusPrior - 0.50), 0.10, 0.95);
+    }
+
+    function recomputeRouting() {
+      state.routing = computeRouting(state.simBody, state.slow, state.env, currentProfile(), state.lb);
+    }
+
+    function captureSnapshot(eventMarker) {
+      const r = state.routing, b = state.simBody, sl = state.slow, e = state.env, lb = state.lb, prof = currentProfile();
+      const tAbs = (state.day - 1) * 24 + state.hour;
+      let dAbs = 0, gap = 0;
+      if (state.history.length > 0) {
+        const prev = state.history[state.history.length - 1];
+        const dt = Math.max(0, tAbs - prev.tAbs);
+        if (dt > 1.2) { gap = dt; dAbs = prev.dAbs + 0.18; }
+        else dAbs = prev.dAbs + Math.max(0.004, dt);
+      }
+      const pkt = buildPacketSummary(prof, b, sl, e, lb, r, state.cfMode);
+      const snap = {
+        profileId: prof.id,
+        day: state.day, hour: state.hour, tAbs, dAbs, gap,
+        phase: phaseName(state.hour),
+        light: tropicalDaylight(state.hour),
+        event: eventMarker || null,
+        stimulus: state.activeStimulus,
+        stimulusLabel: state.stimulusLabel,
+        partyMales: e.partyMales,
+        socialContext: e.socialContext,
+        companyVal: e.companyVal,
+        swelling: e.swelling,
+        ficusCrop: e.ficusCrop,
+        relReserve: b.relReserve,
+        deficit: b.deficit,
+        hindFill: b.hindFill,
+        gutFill: b.gutFill,
+        waterPct: b.waterPct,
+        waterDeficitPct: b.waterDeficitPct,
+        sleepP: b.sleepP,
+        clock: b.clock,
+        sleepLatch: b.sleepLatch,
+        fast: b.fast,
+        stress: b.stress,
+        affil: b.affil,
+        arousal: b.arousal,
+        arbPfc: r.arbPfc,
+        arbAmyg: r.arbAmyg,
+        aload: sl.allostatic,
+        daPhasic: sl.daPhasic,
+        daRpe: clip(0.5 + 0.5 * sl.daPhasic, 0, 1),
+        deltaAv: clip(sl.deltaAversive, 0, 1),
+        wgo: clip(lb.ficus14.w_go / 2.0, 0, 1),
+        wnogo: clip(lb.trailHazard.w_nogo / 2.0, 0, 1),
+        wext: clip(lb.trailHazard.w_ext / 2.0, 0, 1),
+        probs: {
+          no_memory: Object.assign({}, r.probs.no_memory),
+          full: Object.assign({}, r.probs.full),
+          legacy_v10: Object.assign({}, r.probs.legacy_v10)
+        },
+        winners: {
+          no_memory: r.winners.no_memory.id,
+          full: r.winners.full.id,
+          legacy_v10: r.winners.legacy_v10.id
+        },
+        legacyStrip: Object.assign({}, r.legacyStrip),
+        l4: {
+          speciesFicus: lb.speciesFicusPrior,
+          ficusGo: lb.ficus14.w_go,
+          trailNoGo: lb.trailHazard.w_nogo,
+          trailHazard: lb.trailHazard.hazard,
+          trailExt: lb.trailHazard.w_ext,
+          coreDangerZones: lb.coreDangerZones,
+          smeProxy: lb.smeProxyMatch,
+          eatFruitCredits: lb.eatFruitCredits,
+          nightCount: lb.nightCount
+        },
+        pkt,
+        explanation: state.lastExplanation
+      };
+      state.history.push(snap);
+      if (state.history.length > MAX_HISTORY) {
+        state.history.shift();
+        if (state.hoverSnapIdx !== null) state.hoverSnapIdx = Math.max(0, state.hoverSnapIdx - 1);
+      }
+      if (!state.baselineSnap) state.baselineSnap = snap;
+    }
+
+    function initStateForProfile(prof) {
+      const ent = entrainCircadianToHour(state.hour);
+      state.simBody = {
+        relReserve: 0.008,
+        deficit: prof.lactating ? 0.44 : 0.34,
+        gutFill: 0.34,
+        hindFill: 0.24,
+        waterDeficitPct: prof.lactating ? 0.42 : 0.26,
+        waterPct: prof.lactating ? 0.17 : 0.10,
+        heat: 0.10,
+        osc: ent.osc,
+        clock: clip((ent.osc.x + 1) * 0.5, 0, 1),
+        sleepP: ent.S,
+        sleepLatch: ent.latch,
+        sleepiness: sleepinessFromSim(ent.S, ent.osc.x, ent.latch),
+        fast: 0.08,
+        hpaActh: 0.12,
+        stress: prof.stressFloor + 0.11 * prof.diurnalDecline,
+        affil: 0.54,
+        arousal: (prof.sex === "male" && prof.age >= 10) ? (prof.stage === "elder" ? 0.30 : 0.38) : 0.09
+      };
+      state.slow = {
+        allostatic: prof.aloadBase,
+        daPhasic: 0.0,
+        deltaAversive: 0.0,
+        ecb: 0.16
+      };
+      state.env = {
+        stimulus: "calm",
+        socialContext: "in_group",
+        partyMales: prof.partyMales,
+        acuteThreat: 0.04,
+        hierarchyCue: 0.08,
+        allyNear: 0.62,
+        companyVal: 0.28,
+        swelling: 0.08,
+        ficusCrop: 0.78,
+        heatWave: 0.0,
+        safeReexposure: false
+      };
+    }
+
+    function resetSimulation() {
+      const prof = currentProfile();
+      state.day = 1;
+      state.hour = 9.5;
+      state.dawnConsolidatedDay = 1;
+      state.lb = defaultLadybugState();
+      state.activeStimulus = "calm";
+      state.stimulusLabel = "Calm morning foraging";
+      initStateForProfile(prof);
+      stepPhysiology(0.20);
+      recomputeRouting();
+      state.lastExplanation = `${prof.name} (${prof.role}) starts cleanly awake on Forger + Process S (slp ${Math.round(state.simBody.sleepP * 100)}%, latch off). Direct src/sim/ physiology feeds 4 slow bio-plasticity states and an untruncated two-stage menu.`;
+      state.history = [];
+      state.baselineSnap = null;
+      state.brushStart = 0.0;
+      state.brushEnd = 1.0;
+      state.followLive = true;
+      state.hoverSnapIdx = null;
+
+      const savedHour = state.hour;
+      const ent730 = entrainCircadianToHour(7.5);
+      state.hour = 7.5;
+      state.simBody.osc = ent730.osc;
+      state.simBody.sleepP = ent730.S;
+      state.simBody.sleepLatch = ent730.latch;
+      state.simBody.stress = prof.stressFloor + 0.16 * prof.diurnalDecline;
+      for (let i = 0; i < 40; i++) {
+        stepPhysiology(0.05);
+        state.hour = 7.5 + ((i + 1) / 40) * 2.0;
+        recomputeRouting();
+        captureSnapshot(null);
+      }
+      state.hour = savedHour;
+      syncAllUI();
+    }
+
+    function applyProfile(profileId) {
+      const prof = PROFILES.find(p => p.id === profileId) || PROFILES[0];
+      state.profileId = prof.id;
+      initStateForProfile(prof);
+      stepPhysiology(0.25);
+      recomputeRouting();
+      state.lastExplanation = prof.stage === "juvenile"
+        ? `Switched to ${prof.name} (age 4): pure population lockstep (DRIVE_MIN_AGE = 0) keeps every infant and juvenile on the decision model with zero rules fallback.`
+        : prof.lactating
+          ? `Switched to ${prof.name} (lactating mother): +32% energy/water draw runs inside src/sim/ energyLedger & waterLedger only (no shadow double-counting, no rodent cortisol clamp to 0.10).`
+          : prof.stage === "elder"
+            ? `Switched to ${prof.name} (elder male): elevated afternoon HPA tone flattens the diurnal curve while preserving morning cortisol > evening cortisol.`
+            : `Switched focal chimp to ${prof.name} (${prof.role}).`;
+      captureSnapshot(prof.name);
+      syncAllUI();
+    }
+
+    function advanceSim(dtH) {
+      state.hour += dtH;
+      while (state.hour >= 24.0) { state.hour -= 24.0; state.day += 1; }
+      stepPhysiology(dtH);
+      recomputeRouting();
+    }
+
+    function bumpClock(dtH) {
+      state.hour += dtH;
+      while (state.hour >= 24.0) { state.hour -= 24.0; state.day += 1; }
+    }
+
+    function triggerEvent(eventId) {
+      const prof = currentProfile();
+      const b = state.simBody, sl = state.slow, e = state.env, lb = state.lb;
+      state.activeStimulus = eventId;
+      e.stimulus = eventId;
+      let marker = "";
+
+      if (eventId === "viper") {
+        bumpClock(0.15);
+        marker = "Viper 5m"; state.stimulusLabel = "Gaboon Viper at 5 m (Flee vs Alarm)";
+        e.socialContext = "in_group"; e.safeReexposure = false; e.acuteThreat = 0.94; e.hierarchyCue = 0.08;
+        b.sleepLatch = false;
+        b.fast = clip(b.fast + 0.88 * (1 - b.fast), 0, 1);
+        b.hpaActh = clip(b.hpaActh + 0.78 * (1 - b.hpaActh), 0, 1);
+        stepPhysiology(0.35, { holdStimuli: true });
+        recomputeRouting();
+        const gAmyg = clip(0.25 + 0.75 * b.fast * (0.55 + 0.45 * b.stress), 0, 1.25);
+        sl.deltaAversive = clip(0.85 * e.acuteThreat * gAmyg, 0, 1.2);
+        lb.trailHazard.w_nogo = clip(lb.trailHazard.w_nogo + 0.95 * prof.d2Gain * gAmyg * sl.deltaAversive * (1 - lb.trailHazard.w_nogo / 2), 0, 2);
+        lb.trailHazard.w_peak_nogo = Math.max(lb.trailHazard.w_peak_nogo, lb.trailHazard.w_nogo);
+        lb.trailHazard.hazard = true;
+        lb.trailHazard.tag = "viper";
+        recomputeRouting();
+        state.lastExplanation = `Viper at 5 m spiked x.fast (${b.fast.toFixed(2)}) and CRH/ACTH-lagged stress (${b.stress.toFixed(2)}); zero-injury near-miss δ_av=${sl.deltaAversive.toFixed(2)} stamped trail hazard w_nogo=${lb.trailHazard.w_nogo.toFixed(2)}. Two-stage menu keeps spatial Flee legal (Legacy v10 flatMenu stripped Flee and trapped chimps in 0m Alarm).`;
+      } else if (eventId === "safe_trail_revisit") {
+        bumpClock(0.20);
+        marker = "Safe trail"; state.stimulusLabel = "Safe Trail Revisit (eCB Extinction Lid)";
+        e.socialContext = "in_group"; e.safeReexposure = true; e.acuteThreat = 0.04; e.allyNear = 0.70;
+        b.sleepLatch = false;
+        stepPhysiology(0.80, { holdStimuli: true });
+        recomputeRouting();
+        lb.trailHazard.w_ext = clip(lb.trailHazard.w_ext + 0.65 * sl.ecb * state.routing.arbPfc * Math.max(0, lb.trailHazard.w_nogo - lb.trailHazard.w_ext), 0, lb.trailHazard.w_nogo);
+        recomputeRouting();
+        state.lastExplanation = `Safe revisit raised eCB (${sl.ecb.toFixed(2)}) while calm dlPFC (${state.routing.arbPfc.toFixed(2)}) built extinction lid w_ext=${lb.trailHazard.w_ext.toFixed(2)} over trail w_nogo=${lb.trailHazard.w_nogo.toFixed(2)} without erasing it (future stress snaps the lid open).`;
+      } else if (eventId === "ripe_fig") {
+        bumpClock(0.15);
+        marker = "Ficus 540m"; state.stimulusLabel = "Ripe Ficus #14 Crown (540 m · 1480 kcal/h)";
+        e.socialContext = "in_group"; e.safeReexposure = false; e.acuteThreat = 0.04; e.ficusCrop = 0.94; e.swelling = 0.08; e.hierarchyCue = 0.08;
+        b.sleepLatch = false;
+        b.relReserve = -0.014; b.gutFill = 0.24; b.hindFill = 0.20;
+        sl.daPhasic = 0.82;
+        stepPhysiology(0.30, { holdStimuli: true });
+        lb.ficus14.w_go = clip(lb.ficus14.w_go + 0.55 * prof.d1Gain * 0.82 * (1 - lb.ficus14.w_go / 2), 0, 2);
+        lb.ficus14.w_nogo = clip(lb.ficus14.w_nogo * 0.45, 0.04, 2);
+        lb.speciesFicusPrior = clip(lb.speciesFicusPrior + 0.16 * (1 - lb.speciesFicusPrior), 0, 0.96);
+        recomputeRouting();
+        state.lastExplanation = `Two-stage menu preserves all 8 distance-stratified trees and exposes OptionValue.kcalH (1480 kcal/h) for Ficus #14 at 540 m. Positive RPE (+0.82) updates both Place #14 and Species:Ficus (${lb.speciesFicusPrior.toFixed(2)}) so conspecific crowns generalize. Toggle v10 flatMenu to see flatMenu slice this 540 m tree off.`;
+      } else if (eventId === "empty_fig") {
+        bumpClock(0.15);
+        marker = "Empty Ficus"; state.stimulusLabel = "Depleted Ficus #14 (Clean Decay, Not SHY-Locked)";
+        e.socialContext = "in_group"; e.acuteThreat = 0.05; e.ficusCrop = 0.06; e.swelling = 0.08; e.hierarchyCue = 0.08;
+        b.sleepLatch = false;
+        b.relReserve = -0.018; b.gutFill = 0.20;
+        sl.daPhasic = -0.76;
+        stepPhysiology(0.35, { holdStimuli: true });
+        lb.ficus14.w_go = clip(lb.ficus14.w_go * 0.36, 0.08, 2);
+        lb.ficus14.w_nogo = clip(lb.ficus14.w_nogo + 0.85 * prof.d2Gain * (1 - lb.ficus14.w_nogo / 2), 0, 2);
+        lb.ficus14.emptyHits += 1;
+        lb.speciesFicusPrior = clip(lb.speciesFicusPrior - 0.18, 0.12, 0.95);
+        recomputeRouting();
+        state.lastExplanation = `Stripped Ficus #14 triggered negative RPE (-0.76), cutting w_go to ${lb.ficus14.w_go.toFixed(2)} and nudging Species:Ficus down to ${lb.speciesFicusPrior.toFixed(2)}. Because our reconciled SHY floor protects hazard w_nogo only, stale depleted crowns decay cleanly instead of staying locked.`;
+      } else if (eventId === "swollen_female") {
+        bumpClock(0.15);
+        marker = "Swollen F"; state.stimulusLabel = "Maximally Swollen Parous Female in Party";
+        e.socialContext = "in_group"; e.acuteThreat = 0.04; e.swelling = 0.96; e.companyVal = 0.68; e.allyNear = 0.64; e.hierarchyCue = 0.20;
+        b.sleepLatch = false; b.relReserve = 0.012; b.gutFill = 0.56;
+        stepPhysiology(0.75, { holdStimuli: true });
+        recomputeRouting();
+        state.lastExplanation = prof.sex === "male" && prof.age >= 10
+          ? `Swelling (${Math.round(e.swelling * 100)}%) exposed in bio-meta.ts drives src/sim/endocrine.ts male x.arousal (${b.arousal.toFixed(2)}) and OptionValue.company (+${e.companyVal.toFixed(2)}), lifting Court and mixed-sex party cohesion (T-PTY-1).`
+          : `Maximally swollen female raised party company (+${e.companyVal.toFixed(2)}) and social grouping; male-only x.arousal stays flat in ${prof.name} (${prof.role}).`;
+      } else if (eventId === "rival_loss") {
+        bumpClock(0.15);
+        marker = "Rival+Proxy"; state.stimulusLabel = "3rd-Party SME: Rival #1 Allied with Proxy #4";
+        e.socialContext = "in_group"; e.safeReexposure = false; e.acuteThreat = 0.26; e.hierarchyCue = 0.92; e.allyNear = 0.35; e.swelling = 0.08;
+        b.sleepLatch = false;
+        b.fast = clip(b.fast + 0.45 * (1 - b.fast), 0, 1);
+        b.hpaActh = clip(b.hpaActh + 0.55 * (1 - b.hpaActh), 0, 1);
+        stepPhysiology(0.50, { holdStimuli: true });
+        lb.smeTriples = ["(Rival#1)-[ALLIED_WITH]->(Proxy#4) [seen]"];
+        lb.smeProxyMatch = 1.0;
+        lb.socialGroom.w_nogo = clip(lb.socialGroom.w_nogo + 0.38, 0, 2);
+        recomputeRouting();
+        state.lastExplanation = `Observable local 3rd-party tuple (Rival#1, SUPPORTED, Proxy#4) inside x.seen triggered SME analogy (1.00 → Appease). Crucially, intraspecific fights no longer tag core foraging sectors as "danger" (core danger zones: 0 vs 21 in v10).`;
+      } else if (eventId === "ally_groom") {
+        bumpClock(0.15);
+        marker = "Ally groom"; state.stimulusLabel = "Ally Abelu Grooming & Reconciliation";
+        e.socialContext = "in_group"; e.safeReexposure = true; e.acuteThreat = 0.04; e.hierarchyCue = 0.06; e.allyNear = 0.96; e.companyVal = 0.58; e.swelling = 0.08;
+        b.sleepLatch = false; b.relReserve = 0.012; b.gutFill = 0.54;
+        b.affil = clip(b.affil + 0.38 * (1 - b.affil), 0, 1);
+        stepPhysiology(0.80, { holdStimuli: true });
+        lb.socialGroom.w_go = clip(lb.socialGroom.w_go + 0.28, 0, 2);
+        lb.socialGroom.w_ext = clip(lb.socialGroom.w_ext + 0.55 * sl.ecb * state.routing.arbPfc * Math.max(0, lb.socialGroom.w_nogo - lb.socialGroom.w_ext), 0, lb.socialGroom.w_nogo);
+        recomputeRouting();
+        state.lastExplanation = `Grooming with ally Abelu lifted x.affil (${b.affil.toFixed(2)}), accelerating c.stress recovery via continuous (1 + K·affil) buffering and trimming slow allostatic_load (${sl.allostatic.toFixed(2)}).`;
+      } else if (eventId === "border_small") {
+        bumpClock(0.15);
+        marker = "2M Border"; state.stimulusLabel = "Border: 2 Allies vs 3 Strangers (Outnumbered)";
+        e.socialContext = "out_group"; e.partyMales = 2; e.acuteThreat = 0.68; e.hierarchyCue = 0.48; e.allyNear = 0.72;
+        b.sleepLatch = false;
+        b.fast = clip(b.fast + 0.58 * (1 - b.fast), 0, 1);
+        b.hpaActh = clip(b.hpaActh + 0.52 * (1 - b.hpaActh), 0, 1);
+        stepPhysiology(0.45, { holdStimuli: true });
+        recomputeRouting();
+        state.lastExplanation = `Outnumbered 2 vs 3 at territory edge: continuous x.affil (${b.affil.toFixed(2)}) stays active (fixing v11.1's binary out-group oxytocin cutoff!) while numerical disadvantage drives spatial Flee.`;
+      } else if (eventId === "border_patrol") {
+        bumpClock(0.15);
+        const canConfront = prof.sex === "male" && prof.age >= 10 && !prof.lactating;
+        marker = "4M Border"; state.stimulusLabel = prof.lactating ? "Border Alert (Maternal Protection)" : prof.stage === "juvenile" ? "Border Alert (Juvenile Retreat)" : "Border: 4M Coalition vs 3 Strangers";
+        e.socialContext = "out_group"; e.partyMales = 4; e.acuteThreat = 0.54; e.hierarchyCue = 0.66; e.allyNear = 0.80;
+        b.sleepLatch = false;
+        b.fast = clip(b.fast + 0.46 * (1 - b.fast), 0, 1);
+        stepPhysiology(0.55, { holdStimuli: true });
+        recomputeRouting();
+        state.lastExplanation = prof.lactating
+          ? `${prof.name} carries a dependent infant: maternal caution overrides border confrontation → Flee.`
+          : !canConfront
+            ? `${prof.name} (age ${prof.age}, juvenile) stays out of adult-male border clashes (pure minAge=0 lockstep still decides via the model) → Flee.`
+            : `4 vs 3 coalition: concurrent urinary-like x.affil (${b.affil.toFixed(2)}, Samuni 2017) + x.arousal (${b.arousal.toFixed(2)}) support cohesive net approach (Confront; real threat scoring requires deltaDistM <= -5 m).`;
+      } else if (eventId === "midday_heat") {
+        marker = "Midday heat"; state.stimulusLabel = "Midday Evaporative Heat (waterLedger)";
+        if (state.hour >= 13.5) state.day += 1;
+        state.hour = 13.5;
+        e.socialContext = "in_group"; e.acuteThreat = 0.05; e.heatWave = 1.0;
+        b.sleepLatch = false;
+        b.waterDeficitPct = clip(Math.max(b.waterDeficitPct, 1.95), 0, 2.5);
+        stepPhysiology(0.75, { holdStimuli: true });
+        recomputeRouting();
+        state.lastExplanation = `Midday heat drove waterLedger evaporative loss to -${b.waterDeficitPct.toFixed(2)}% body mass (waterPct ${b.waterPct.toFixed(2)}), steering cleanly to Drink at stream.`;
+      } else if (eventId === "night_sleep") {
+        marker = "Night→Dawn"; state.stimulusLabel = "Night Nest (Forger + Process S) → Dawn SHY";
+        if (state.hour >= 20.5) state.day += 1;
+        state.hour = 21.0;
+        e.socialContext = "in_group"; e.acuteThreat = 0.03; e.hierarchyCue = 0.04; e.heatWave = 0.0;
+        b.sleepP = 0.72; b.sleepLatch = true;
+        stepPhysiology(0.80, { holdStimuli: true });
+        recomputeRouting();
+        state.lastExplanation = `Process S (${b.sleepP.toFixed(2)}) crossed Forger circadian upper threshold and latched sleep ON → Nest. Click Execute · Nest to sleep through dawn and run hazard-only SHY consolidation.`;
+      }
+
+      captureSnapshot(marker);
+      syncAllUI();
+    }
+
+    function executeChosenAction() {
+      const win = state.routing.winners[state.cfMode];
+      const prof = currentProfile(), b = state.simBody, sl = state.slow, e = state.env, lb = state.lb;
+      const memActive = state.cfMode === "full";
+      if (win.id === "forage_ficus") {
+        b.relReserve = clip(b.relReserve + 0.014, -0.025, 0.025);
+        b.gutFill = clip(b.gutFill + 0.30, 0, 0.94);
+        b.hindFill = clip(b.hindFill + 0.14, 0, 0.94);
+        b.waterDeficitPct = clip(b.waterDeficitPct - 0.55, 0, 2.5);
+        sl.daPhasic = 0.48;
+        if (memActive) {
+          lb.eatFruitCredits += 1;
+          lb.ficus14.meals += 1;
+          lb.ficus14.w_go = clip(lb.ficus14.w_go + 0.24 * prof.d1Gain * (1 - lb.ficus14.w_go / 2), 0, 2);
+          lb.speciesFicusPrior = clip(lb.speciesFicusPrior + 0.08 * (1 - lb.speciesFicusPrior), 0, 0.96);
+          state.lastExplanation = `Executed Forage · Ficus #14 (loopGate → forage:full): fixed _open_trip credited eat_fruit #${lb.eatFruitCredits} (+kcal, +fruit water, modest hindFill ${Math.round(b.hindFill * 100)}%) and lifted Species:Ficus prior.`;
+        } else {
+          state.lastExplanation = `Executed Forage · Ficus #14 in Sim-bio-only mode: src/sim/ energyLedger & waterLedger updated (+kcal, +fruit water, hindFill ${Math.round(b.hindFill * 100)}%) with LadybugDB memory disabled.`;
+        }
+      } else if (win.id === "eat_leaves") {
+        b.relReserve = clip(b.relReserve + 0.003, -0.025, 0.025);
+        b.gutFill = clip(b.gutFill + 0.36, 0, 0.96);
+        b.hindFill = clip(b.hindFill + 0.34, 0, 0.96);
+        sl.daPhasic = -0.16;
+        state.lastExplanation = `Executed Eat leaves: Wrangham gut ceiling spiked hindFill to ${Math.round(b.hindFill * 100)}% while energy deficit barely budged (low kcal/h fallback food).`;
+      } else if (win.id === "drink") {
+        b.waterDeficitPct = clip(b.waterDeficitPct - 1.6, 0, 2.5);
+        sl.daPhasic = 0.38;
+        e.heatWave = 0.0;
+        state.activeStimulus = "calm"; state.stimulusLabel = "Hydrated at Stream";
+        state.lastExplanation = `Drank at stream: waterLedger deficit cleared to -${b.waterDeficitPct.toFixed(2)}% body mass.`;
+      } else if (win.id === "groom") {
+        b.affil = clip(b.affil + 0.25 * (1 - b.affil), 0, 1);
+        e.acuteThreat = clip(e.acuteThreat * 0.5, 0.03, 1);
+        e.safeReexposure = true;
+        if (memActive) {
+          lb.socialGroom.w_ext = clip(lb.socialGroom.w_ext + 0.35 * sl.ecb * state.routing.arbPfc * Math.max(0, lb.socialGroom.w_nogo - lb.socialGroom.w_ext), 0, lb.socialGroom.w_nogo);
+        }
+        state.lastExplanation = `Groomed ally Abelu: x.affil (${b.affil.toFixed(2)}) accelerated stress & allostatic recovery.`;
+      } else if (win.id === "court") {
+        b.arousal = clip(b.arousal + 0.14 * (1 - b.arousal), 0, 0.96);
+        b.affil = clip(b.affil + 0.12 * (1 - b.affil), 0, 1);
+        sl.daPhasic = 0.34;
+        state.lastExplanation = `Courted swollen female: ovarian-driven male arousal and party company reinforced mixed-sex grouping.`;
+      } else if (win.id === "appease") {
+        e.hierarchyCue = clip(e.hierarchyCue * 0.35, 0.06, 1);
+        e.acuteThreat = clip(e.acuteThreat * 0.55, 0.04, 1);
+        state.activeStimulus = "calm"; state.stimulusLabel = "De-escalated via SME Proxy Caution";
+        state.lastExplanation = `Pant-grunted and appeased Rival #1's proxy without injury; zero false spatial "danger" zones created.`;
+      } else if (win.id === "flee") {
+        e.acuteThreat = clip(e.acuteThreat * 0.18, 0.04, 1);
+        e.socialContext = "in_group";
+        state.activeStimulus = "calm"; state.stimulusLabel = "Spatial Evasion Cleared (+14 m)";
+        state.lastExplanation = `Fled +14 m clear of hazard (meets honest threat criterion maxDistM >= start + 8 m). Hazard w_nogo stays intact in LadybugDB.`;
+      } else if (win.id === "alarm") {
+        e.acuteThreat = clip(e.acuteThreat * 0.82, 0.04, 1);
+        state.lastExplanation = `Emitted stationary Alarm at 0 m displacement: chimp remains inside strike range (exposes why Legacy v10 flatMenu's 68.4% snake metric at 0.071 m movement was an artifact).`;
+      } else if (win.id === "confront") {
+        e.acuteThreat = clip(e.acuteThreat * 0.40, 0.05, 1);
+        b.arousal = clip(b.arousal + 0.18 * (1 - b.arousal), 0, 0.96);
+        e.socialContext = "in_group";
+        state.activeStimulus = "calm"; state.stimulusLabel = "4M Coalition Repelled Strangers (-12 m approach)";
+        state.lastExplanation = `4M coalition advanced (-12 m net approach) and repelled intruders while x.affil buffered ally HPA load.`;
+      } else if (win.id === "nest") {
+        state.day += 1;
+        state.hour = 7.0;
+        const ent7 = entrainCircadianToHour(7.0);
+        b.osc = ent7.osc;
+        b.clock = clip((ent7.osc.x + 1) * 0.5, 0, 1);
+        b.sleepP = ent7.S;
+        b.sleepLatch = false;
+        b.sleepiness = sleepinessFromSim(b.sleepP, b.osc.x, false);
+        b.stress = clip(prof.stressFloor + 0.18 * prof.diurnalDecline, 0.12, 0.65);
+        sl.allostatic = clip(sl.allostatic - 0.08 * (1 + 0.5 * b.affil), 0.05, 0.95);
+        state.dawnConsolidatedDay = state.day;
+        if (memActive) runHazardOnlySHY();
+        state.activeStimulus = "calm"; state.stimulusLabel = "07:00 Dawn Wake · Hazard-Only SHY Complete";
+        state.lastExplanation = memActive
+          ? `Slept to 07:00: Forger + Process S unlatched cleanly awake (slp ${Math.round(b.sleepP * 100)}%, NO 08:00 melatonin=0.81 bug!). Night #${lb.nightCount} SHY protected trail hazard w_nogo >= 60% while letting depleted Ficus w_go decay cleanly.`
+          : `Slept to 07:00: Forger + Process S unlatched cleanly awake (slp ${Math.round(b.sleepP * 100)}%); LadybugDB SHY skipped in ${state.cfMode} mode.`;
+      }
+
+      stepPhysiology(0.25);
+      recomputeRouting();
+      captureSnapshot(win.id === "nest" ? "Dawn SHY" : "Act:" + win.short);
+      syncAllUI();
+    }
+
+    const forestStage = document.getElementById("forest-stage");
+    const forestCanvas = document.getElementById("forest-canvas");
+    const fCtx = forestCanvas.getContext("2d");
+    let fW = 1000, fH = 268, bW = 900, bH = 40, dpr = 1;
+    const FONT_SANS = "'Instrument Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif";
+    const FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+
+    function drawChimpSprite(ctx, cx, cy, opts) {
+      const sc = opts.scale || 1.0;
+      const pilo = clip(opts.pilo || 0, -0.4, 1.0);
+      const belly = clip(opts.belly || 0.3, 0, 1);
+      const breath = opts.breath || 0;
+      const posture = opts.posture || "forage";
+      const facing = opts.facing || 1;
+      const isFocal = Boolean(opts.isFocal);
+      const ringColor = opts.ringColor || "#e2bf79";
+
+      if (posture !== "nest") {
+        ctx.save();
+        ctx.strokeStyle = ringColor;
+        ctx.lineWidth = isFocal ? 2.4 : 1.5;
+        ctx.globalAlpha = isFocal ? 0.92 : 0.65;
+        ctx.beginPath(); ctx.ellipse(cx, cy + 4 * sc, 26 * sc, 9 * sc, 0, 0, Math.PI * 2); ctx.stroke();
+        if (isFocal) {
+          ctx.lineWidth = 1.2; ctx.globalAlpha = 0.42;
+          ctx.beginPath(); ctx.ellipse(cx, cy + 4 * sc, 34 * sc, 12 * sc, 0, 0, Math.PI * 2); ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(facing * sc, sc);
+      const coatDark = opts.night ? "#131822" : "#1c1917";
+      const coatHighlight = opts.gray ? "#8b8f99" : (opts.night ? "#232a38" : "#362f2b");
+      const skinTone = opts.night ? "#5c4a3f" : "#9c755d";
+
+      if (posture === "nest") {
+        ctx.fillStyle = coatDark;
+        ctx.beginPath(); ctx.ellipse(0, -8 + breath * 1.4, 20, 11 + breath * 0.7, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = coatHighlight;
+        ctx.beginPath(); ctx.ellipse(-3, -11 + breath * 1.2, 12, 6, -0.15, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = coatDark;
+        ctx.beginPath(); ctx.arc(13, -10, 8, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        return;
+      }
+
+      const upright = posture === "confront" || posture === "flee" || posture === "alarm";
+      const crouched = posture === "appease" || posture === "drink" || posture === "eat_leaves";
+      const bodyTilt = upright ? -0.12 : crouched ? 0.45 : 0.22;
+      const shoulderLift = pilo > 0.15 ? pilo * 5.0 : 0;
+
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      ctx.beginPath(); ctx.ellipse(0, 3, 21, 6, 0, 0, Math.PI * 2); ctx.fill();
+
+      ctx.strokeStyle = coatDark; ctx.lineWidth = 7; ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(-10, -14); ctx.lineTo(-14, 1);
+      ctx.moveTo(4, -15); ctx.lineTo(10, 1);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.translate(-2, upright ? -28 : crouched ? -16 : -21);
+      ctx.rotate(bodyTilt);
+      const rx = 14 + belly * 3.5 + shoulderLift * 0.55 + breath * 0.9;
+      const ry = (upright ? 19 : 15) + shoulderLift * 0.45;
+      ctx.fillStyle = coatDark;
+      ctx.beginPath(); ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = coatHighlight;
+      ctx.beginPath(); ctx.ellipse(-4, -3, rx * 0.58, ry * 0.55, -0.2, 0, Math.PI * 2); ctx.fill();
+
+      if (pilo > 0.18) {
+        const tuftLen = 3.5 + pilo * 7.5;
+        ctx.strokeStyle = coatDark; ctx.lineWidth = 2.4;
+        for (let a = -2.4; a <= -0.45; a += 0.28) {
+          const bx = Math.cos(a) * rx * 0.9, by = Math.sin(a) * ry * 0.9;
+          ctx.beginPath(); ctx.moveTo(bx, by); ctx.lineTo(bx + Math.cos(a) * tuftLen, by + Math.sin(a) * tuftLen); ctx.stroke();
+        }
+      }
+      if (opts.swollen) {
+        ctx.fillStyle = "#e79bbd";
+        ctx.beginPath(); ctx.ellipse(-rx - 1, 3, 5.5, 6.5, 0.1, 0, Math.PI * 2); ctx.fill();
+      }
+      if (opts.tailTuft) {
+        ctx.fillStyle = "#e8e4dc";
+        ctx.beginPath(); ctx.arc(-rx + 1, 5, 3.2, 0, Math.PI * 2); ctx.fill();
+      }
+      if (opts.infant) {
+        ctx.fillStyle = "#2b2421";
+        ctx.beginPath(); ctx.ellipse(-2, 6, 6.5, 5, 0.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = skinTone;
+        ctx.beginPath(); ctx.arc(4, 3, 3.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#e8e4dc";
+        ctx.beginPath(); ctx.arc(-8, 8, 2.2, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.strokeStyle = coatDark; ctx.lineWidth = 5.5;
+      ctx.beginPath();
+      if (posture === "confront") {
+        const wave = reducedMotion ? 0 : Math.sin(opts.tSec * 11) * 5;
+        ctx.moveTo(5, -36); ctx.lineTo(20, -48 + wave);
+        ctx.moveTo(-4, -36); ctx.lineTo(-16, -46 - wave);
+        ctx.stroke();
+        ctx.strokeStyle = "#3f6212"; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(14, -46 + wave); ctx.lineTo(30, -56 + wave); ctx.stroke();
+      } else if (posture === "groom" || posture === "court") {
+        const reach = reducedMotion ? 0 : Math.sin(opts.tSec * 4.2) * 3;
+        ctx.moveTo(6, -24); ctx.lineTo(22, -22 + reach);
+        ctx.stroke();
+      } else if (posture === "drink") {
+        ctx.moveTo(8, -16); ctx.lineTo(18, -2);
+        ctx.stroke();
+      } else if (posture === "flee" || posture === "alarm") {
+        ctx.moveTo(6, -30); ctx.lineTo(18, -16);
+        ctx.moveTo(-6, -30); ctx.lineTo(-17, -14);
+        ctx.stroke();
+      } else {
+        ctx.moveTo(7, -23); ctx.lineTo(15, -3);
+        ctx.stroke();
+      }
+
+      const hx = upright ? 4 : crouched ? 12 : 9;
+      const hy = upright ? -46 : crouched ? -24 : -34;
+      ctx.fillStyle = coatDark;
+      ctx.beginPath(); ctx.arc(hx, hy, 9.5 + shoulderLift * 0.25, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = skinTone;
+      ctx.beginPath(); ctx.arc(hx - 7.5, hy - 1, 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(hx + 4.5, hy + 2, 5.5, 5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#0a0908";
+      ctx.beginPath(); ctx.arc(hx + 5.5, hy - 1, 1.5, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    function drawForestViewport(nowMs) {
+      const tSec = nowMs * 0.001;
+      const snap = isInspecting() ? state.history[state.hoverSnapIdx] : null;
+      const h = (((snap ? snap.hour : state.hour) % 24) + 24) % 24;
+      const daylight = snap ? snap.light : tropicalDaylight(state.hour);
+      const stim = snap ? snap.stimulus : state.activeStimulus;
+      const partyM = snap ? snap.partyMales : state.env.partyMales;
+      const socCtx = snap ? snap.socialContext : state.env.socialContext;
+      const waterVal = snap ? snap.waterPct : state.simBody.waterPct;
+      const gutVal = snap ? snap.gutFill : state.simBody.gutFill;
+      const fastVal = snap ? snap.fast : state.simBody.fast;
+      const stressVal = snap ? snap.stress : state.simBody.stress;
+      const arousalVal = snap ? snap.arousal : state.simBody.arousal;
+      const affilVal = snap ? snap.affil : state.simBody.affil;
+
+      const isNight = daylight < 0.15;
+      const isDawnDusk = daylight >= 0.15 && daylight < 0.72;
+      const isHeat = stim === "midday_heat" || (h >= 12.0 && h <= 15.0 && waterVal > 0.55);
+
+      fCtx.save();
+      fCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      fCtx.clearRect(0, 0, fW, fH);
+
+      const skyGrad = fCtx.createLinearGradient(0, 0, 0, fH * 0.62);
+      if (isNight) { skyGrad.addColorStop(0, "#0b101d"); skyGrad.addColorStop(1, "#151e33"); }
+      else if (isDawnDusk) { skyGrad.addColorStop(0, "#513847"); skyGrad.addColorStop(0.55, "#9c6345"); skyGrad.addColorStop(1, "#455235"); }
+      else if (isHeat) { skyGrad.addColorStop(0, "#628ea6"); skyGrad.addColorStop(0.55, "#9bb591"); skyGrad.addColorStop(1, "#476335"); }
+      else { skyGrad.addColorStop(0, "#2d5241"); skyGrad.addColorStop(0.55, "#426845"); skyGrad.addColorStop(1, "#324d2d"); }
+      fCtx.fillStyle = skyGrad; fCtx.fillRect(0, 0, fW, fH);
+
+      if (isNight) {
+        fCtx.fillStyle = "rgba(226,238,255,0.58)";
+        for (let i = 0; i < 22; i++) {
+          const sx = ((i * 137.5) % 100) * 0.01 * fW, sy = ((i * 53.1) % 34) * 0.01 * fH + 8;
+          fCtx.beginPath(); fCtx.arc(sx, sy, (i % 3 === 0) ? 1.3 : 0.85, 0, Math.PI * 2); fCtx.fill();
+        }
+      }
+
+      const floorY = fH * 0.56;
+      const floorGrad = fCtx.createLinearGradient(0, floorY, 0, fH);
+      if (isNight) { floorGrad.addColorStop(0, "#121f1b"); floorGrad.addColorStop(1, "#0a1210"); }
+      else if (isDawnDusk) { floorGrad.addColorStop(0, "#48532c"); floorGrad.addColorStop(1, "#28301b"); }
+      else { floorGrad.addColorStop(0, "#496534"); floorGrad.addColorStop(1, "#2c3f20"); }
+      fCtx.fillStyle = floorGrad; fCtx.fillRect(0, floorY, fW, fH - floorY);
+
+      fCtx.fillStyle = isNight ? "rgba(56,47,38,0.42)" : isDawnDusk ? "rgba(132,100,68,0.58)" : "rgba(142,115,82,0.52)";
+      fCtx.beginPath();
+      fCtx.moveTo(0, fH * 0.84);
+      fCtx.quadraticCurveTo(fW * 0.35, fH * 0.67, fW * 0.68, fH * 0.72);
+      fCtx.quadraticCurveTo(fW * 0.85, fH * 0.75, fW, fH * 0.66);
+      fCtx.lineTo(fW, fH * 0.78);
+      fCtx.quadraticCurveTo(fW * 0.78, fH * 0.88, fW * 0.45, fH * 0.84);
+      fCtx.quadraticCurveTo(fW * 0.22, fH * 0.83, 0, fH * 0.96);
+      fCtx.closePath(); fCtx.fill();
+
+      fCtx.fillStyle = isNight ? "#1a1714" : "#473628";
+      fCtx.beginPath();
+      fCtx.moveTo(fW * 0.05, fH * 0.86); fCtx.lineTo(fW * 0.08, fH * 0.20);
+      fCtx.lineTo(fW * 0.13, fH * 0.20); fCtx.lineTo(fW * 0.16, fH * 0.88);
+      fCtx.closePath(); fCtx.fill();
+
+      fCtx.strokeStyle = isNight ? "#1e1a17" : "#4a392a"; fCtx.lineWidth = 10; fCtx.lineCap = "round";
+      fCtx.beginPath(); fCtx.moveTo(fW * 0.11, fH * 0.34); fCtx.quadraticCurveTo(fW * 0.20, fH * 0.26, fW * 0.29, fH * 0.29); fCtx.stroke();
+
+      fCtx.fillStyle = isNight ? "#102018" : isDawnDusk ? "#2a3e22" : "#2b5027";
+      for (const [cx, cy, r] of [[0.08, 0.16, 60], [0.17, 0.14, 56], [0.25, 0.20, 46], [0.02, 0.26, 42]]) {
+        fCtx.beginPath(); fCtx.arc(fW * cx, fH * cy, r, 0, Math.PI * 2); fCtx.fill();
+      }
+      fCtx.fillStyle = isNight ? "#223423" : "#466333";
+      fCtx.beginPath(); fCtx.ellipse(fW * 0.22, fH * 0.27, 27, 9.5, 0.05, 0, Math.PI * 2); fCtx.fill();
+
+      if (stim !== "empty_fig") {
+        const abundant = stim === "ripe_fig";
+        const pts = abundant ? [[0.09,0.22],[0.13,0.18],[0.17,0.24],[0.21,0.19],[0.11,0.28],[0.16,0.14],[0.23,0.24],[0.07,0.17]] : [[0.11,0.22],[0.17,0.20],[0.21,0.23]];
+        for (const [fx, fy] of pts) {
+          fCtx.fillStyle = abundant ? "#ea8b60" : "#b8643a";
+          fCtx.beginPath(); fCtx.arc(fW * fx, fH * fy, abundant ? 4.8 : 3.6, 0, Math.PI * 2); fCtx.fill();
+          if (abundant) {
+            fCtx.fillStyle = "rgba(226,191,121,0.34)";
+            fCtx.beginPath(); fCtx.arc(fW * fx, fH * fy, 8.8, 0, Math.PI * 2); fCtx.fill();
+          }
+        }
+      }
+
+      const streamGrad = fCtx.createLinearGradient(fW * 0.68, fH * 0.80, fW * 0.96, fH);
+      streamGrad.addColorStop(0, isNight ? "#12263b" : "#296987");
+      streamGrad.addColorStop(1, isNight ? "#0b1826" : "#569fc4");
+      fCtx.fillStyle = streamGrad;
+      fCtx.beginPath();
+      fCtx.moveTo(fW * 0.66, fH); fCtx.quadraticCurveTo(fW * 0.74, fH * 0.84, fW * 0.88, fH * 0.82);
+      fCtx.lineTo(fW, fH * 0.80); fCtx.lineTo(fW, fH); fCtx.closePath(); fCtx.fill();
+
+      fCtx.save();
+      fCtx.strokeStyle = socCtx === "out_group" ? "rgba(239,114,102,0.72)" : "rgba(255,255,255,0.20)";
+      fCtx.lineWidth = 1.6; fCtx.setLineDash([5, 5]);
+      fCtx.beginPath(); fCtx.moveTo(fW * 0.77, fH * 0.56); fCtx.lineTo(fW * 0.81, fH * 0.79); fCtx.stroke();
+      fCtx.restore();
+
+      const drawStimTag = (tx, ty, label, col) => {
+        fCtx.save();
+        fCtx.font = `500 12px ${FONT_SANS}`;
+        const tw = fCtx.measureText(label).width + 14;
+        const bx = clip(tx - tw / 2, 8, fW - tw - 8);
+        fCtx.fillStyle = "rgba(10, 10, 11, 0.80)";
+        fCtx.strokeStyle = col; fCtx.lineWidth = 1;
+        drawRoundRect(fCtx, bx, ty - 10, tw, 20, 10); fCtx.fill(); fCtx.stroke();
+        fCtx.fillStyle = "#f2f2f3"; fCtx.textAlign = "center"; fCtx.textBaseline = "middle";
+        fCtx.fillText(label, bx + tw / 2, ty + 0.5);
+        fCtx.restore();
+      };
+
+      if (stim === "viper") {
+        const vx = fW * 0.53, vy = fH * 0.76;
+        const pulse = reducedMotion || snap ? 21 : 17 + Math.sin(tSec * 5.5) * 4;
+        fCtx.strokeStyle = "rgba(239,114,102,0.85)"; fCtx.lineWidth = 1.8;
+        fCtx.beginPath(); fCtx.ellipse(vx, vy, pulse, pulse * 0.42, 0, 0, Math.PI * 2); fCtx.stroke();
+        fCtx.strokeStyle = "#854d0e"; fCtx.lineWidth = 5; fCtx.lineCap = "round";
+        fCtx.beginPath(); fCtx.arc(vx, vy, 9, 0.2, Math.PI * 1.85); fCtx.stroke();
+        fCtx.strokeStyle = "#e2bf79"; fCtx.lineWidth = 1.5; fCtx.setLineDash([2, 3]);
+        fCtx.beginPath(); fCtx.arc(vx, vy, 9, 0.2, Math.PI * 1.85); fCtx.stroke();
+        fCtx.setLineDash([]);
+        drawStimTag(vx, vy + 24, "Gaboon viper · 5 m", "#ef7266");
+      } else if (stim === "safe_trail_revisit") {
+        const sx = fW * 0.53, sy = fH * 0.76;
+        fCtx.strokeStyle = "rgba(46,165,122,0.85)"; fCtx.lineWidth = 1.8;
+        fCtx.beginPath(); fCtx.ellipse(sx, sy, 21, 8.5, 0, 0, Math.PI * 2); fCtx.stroke();
+        drawStimTag(sx, sy + 24, "Clear trail (eCB w_ext)", "#2ea57a");
+      } else if (stim === "swollen_female") {
+        const fx2 = fW * 0.56, fy2 = fH * 0.74;
+        drawChimpSprite(fCtx, fx2, fy2, { scale: 0.90, pilo: 0.0, belly: 0.35, posture: "forage", facing: -1, ringColor: "#b39af5", swollen: true, night: isNight, tSec });
+        drawStimTag(fx2, fy2 - 58, "Swollen parous F", "#b39af5");
+      } else if (stim === "ally_groom") {
+        const ax = fW * 0.54, ay = fH * 0.74;
+        drawChimpSprite(fCtx, ax, ay, { scale: 0.90, pilo: -0.2, belly: 0.4, posture: "groom", facing: -1, ringColor: "#e79bbd", night: isNight, tSec });
+        drawStimTag(ax, ay - 58, "Ally Abelu", "#e79bbd");
+      } else if (stim === "rival_loss") {
+        drawChimpSprite(fCtx, fW * 0.64, fH * 0.71, { scale: 1.04, pilo: 0.90, belly: 0.4, posture: "confront", facing: -1, ringColor: "#e2bf79", night: isNight, tSec });
+        drawChimpSprite(fCtx, fW * 0.54, fH * 0.76, { scale: 0.92, pilo: 0.45, belly: 0.38, posture: "forage", facing: -1, ringColor: "#e9a557", night: isNight, tSec });
+        drawStimTag(fW * 0.59, fH * 0.71 - 66, "Rival #1 → Proxy #4 (SME)", "#e2bf79");
+      } else if (stim === "border_small" || stim === "border_patrol") {
+        const alliedCount = partyM >= 3 ? 3 : 1;
+        const allyOffsets = [[-0.08, -0.05], [-0.14, 0.04], [-0.06, 0.09]];
+        for (let i = 0; i < alliedCount; i++) {
+          drawChimpSprite(fCtx, fW * (0.56 + allyOffsets[i][0]), fH * (0.71 + allyOffsets[i][1]), {
+            scale: 0.88, pilo: 0.72, belly: 0.4, posture: partyM >= 3 ? "confront" : "flee",
+            facing: partyM >= 3 ? 1 : -1, ringColor: "#e2bf79", night: isNight, tSec
+          });
+        }
+        for (const [sx, sy] of [[0.84, 0.67], [0.90, 0.73], [0.87, 0.80]]) {
+          drawChimpSprite(fCtx, fW * sx, fH * sy, { scale: 0.90, pilo: 0.85, belly: 0.4, posture: "confront", facing: -1, ringColor: "#ef7266", night: isNight, tSec });
+        }
+        drawStimTag(fW * 0.87, fH * 0.67 - 56, "3 strangers", "#ef7266");
+      }
+
+      const prof = snap && snap.profileId ? profileById(snap.profileId) : currentProfile();
+      const activeWin = displayedWinner();
+      const targetSpots = {
+        forage_ficus: { x: 0.24, y: 0.74, facing: -1 },
+        eat_leaves: { x: 0.34, y: 0.82, facing: 1 },
+        drink: { x: 0.68, y: 0.84, facing: 1 },
+        groom: { x: 0.43, y: 0.74, facing: 1 },
+        court: { x: 0.46, y: 0.74, facing: 1 },
+        appease: { x: 0.44, y: 0.76, facing: 1 },
+        flee: { x: stim === "viper" ? 0.27 : 0.35, y: 0.75, facing: -1 },
+        alarm: { x: stim === "viper" ? 0.48 : 0.45, y: 0.75, facing: 1 },
+        confront: { x: 0.64, y: 0.72, facing: 1 },
+        nest: { x: 0.22, y: 0.28, facing: 1 }
+      };
+      const tgt = targetSpots[activeWin.id] || { x: 0.40, y: 0.74, facing: 1 };
+      const lerpAmt = reducedMotion ? 1.0 : snap ? 0.30 : 0.09;
+      state.chimpPos.x += (tgt.x - state.chimpPos.x) * lerpAmt;
+      state.chimpPos.y += (tgt.y - state.chimpPos.y) * lerpAmt;
+
+      const fx = fW * state.chimpPos.x, fy = fH * state.chimpPos.y;
+      const piloVal = clip(0.62 * fastVal + 0.36 * stressVal + 0.24 * arousalVal - 0.34 * affilVal, -0.4, 1.0);
+      const breathWave = reducedMotion || snap ? 0 : Math.sin(tSec * Math.PI * 2 * (0.28 + fastVal * 1.1));
+      const postureMap = {
+        forage_ficus: "forage", eat_leaves: "eat_leaves", drink: "drink", groom: "groom",
+        court: "court", appease: "appease", flee: "flee", alarm: "alarm", confront: "confront", nest: "nest"
+      };
+      drawChimpSprite(fCtx, fx, fy, {
+        scale: prof.scale, pilo: piloVal, belly: gutVal, breath: breathWave,
+        posture: postureMap[activeWin.id] || "forage", facing: tgt.facing,
+        isFocal: true, ringColor: "#e2bf79", gray: prof.gray, infant: prof.infant,
+        tailTuft: prof.tailTuft, night: isNight, tSec
+      });
+
+      const plateText = `✦ ${prof.name} ${prof.rank} · ${activeWin.verb}`;
+      fCtx.font = `500 12px ${FONT_SANS}`;
+      const pw = fCtx.measureText(plateText).width + 18;
+      const px = clip(fx - pw / 2, 10, fW - pw - 10);
+      const py = activeWin.id === "nest" ? Math.max(24, fy - 40) : Math.max(24, fy - 64 * prof.scale);
+      fCtx.fillStyle = "rgba(10, 10, 11, 0.82)";
+      fCtx.strokeStyle = "rgba(226, 191, 121, 0.78)"; fCtx.lineWidth = 1;
+      drawRoundRect(fCtx, px, py, pw, 22, 11); fCtx.fill(); fCtx.stroke();
+      fCtx.fillStyle = "#f2f2f3"; fCtx.textAlign = "center"; fCtx.textBaseline = "middle";
+      fCtx.fillText(plateText, px + pw / 2, py + 11.5);
+
+      fCtx.font = `500 12px ${FONT_SANS}`;
+      fCtx.fillStyle = "rgba(242,242,243,0.72)";
+      fCtx.textAlign = "left"; fCtx.textBaseline = "alphabetic";
+      fCtx.fillText("Ficus #14 (540 m) & nest", 12, fH - 10);
+      fCtx.textAlign = "right";
+      fCtx.fillText("Stream (180 m) & border", fW - 12, fH - 10);
+      if (isHeat && !isNight) { fCtx.fillStyle = "rgba(226, 191, 121, 0.08)"; fCtx.fillRect(0, 0, fW, fH); }
+      fCtx.restore();
+    }
+
+    const LAYERS = [
+      { id: "L0", title: "World & lockstep", scale: "stimuli", h: 62, kind: "rail" },
+      { id: "L1", title: "src/sim/ body", scale: "conserved", h: 122, series: [
+        { key: "deficit", label: "Energy deficit", tok: "--cb-territory" },
+        { key: "hindFill", label: "Hindgut fiber", tok: "--cb-canopy" },
+        { key: "waterPct", label: "Water deficit", tok: "--cb-life" },
+        { key: "sleepP", label: "Process S slp", tok: "--cb-weather" },
+        { key: "clock", label: "Forger clock", tok: "--cb-weather", dash: [4, 3] }
+      ] },
+      { id: "L2", title: "src/sim/ endocrine", scale: "4 states", h: 108, series: [
+        { key: "fast", label: "x.fast (SAM)", tok: "--cb-conflict" },
+        { key: "stress", label: "c.stress (HPA)", tok: "--cb-gold" },
+        { key: "affil", label: "x.affil (OT)", tok: "--cb-social" },
+        { key: "arousal", label: "x.arousal (T)", tok: "--cb-hierarchy" }
+      ] },
+      { id: "L3", title: "4 slow + Ladybug", scale: "plasticity", h: 184, series: [
+        { key: "arbPfc", label: "dlPFC arb", tok: "--foreground" },
+        { key: "arbAmyg", label: "Amygdala arb", tok: "--cb-conflict" },
+        { key: "aload", label: "Allostatic load", tok: "--cb-hierarchy", dash: [4, 3] },
+        { key: "daRpe", label: "DA RPE (±)", tok: "--cb-gold", rawKey: "daPhasic", signed: true },
+        { key: "deltaAv", label: "δ_av near-miss", tok: "--cb-territory" },
+        { key: "wgo", label: "Ficus w_go ÷2", tok: "--cb-canopy", dash: [2, 3], step: true },
+        { key: "wnogo", label: "Hazard w_nogo ÷2", tok: "--cb-warn", dash: [2, 3], step: true },
+        { key: "wext", label: "eCB w_ext ÷2", tok: "--cb-life", dash: [2, 3], step: true }
+      ] },
+      { id: "L4", title: "2-stage choice", scale: "minAge 0", h: 52, kind: "ethogram" }
+    ];
+    const BAND_GAP = 14, AXIS_H = 26, PAD_L = 6, PAD_R = 24;
+    let stackW = 900, stackH = 0;
+    (function layoutBands() {
+      let y = 0;
+      for (const L of LAYERS) { L.y = y; y += L.h + BAND_GAP; }
+      stackH = y - BAND_GAP + AXIS_H;
+    })();
+
+    const ACTION_BY_ID = {};
+    for (const a of ACTIONS) ACTION_BY_ID[a.id] = a;
+
+    const stackPlot = document.getElementById("stack-plot");
+    const stackCanvas = document.getElementById("stack-canvas");
+    const kCtx = stackCanvas.getContext("2d");
+    const gutterEl = document.getElementById("gutter");
+    const xhairPill = document.getElementById("xhair-pill");
+    const brushStage = document.getElementById("brush-stage");
+    const brushCanvas = document.getElementById("brush-canvas");
+    const bCtx = brushCanvas.getContext("2d");
+
+    function isActionMarker(ev) { return typeof ev === "string" && ev.indexOf("Act:") === 0; }
+    function fmtHours(h) { return h >= 1 ? `${h.toFixed(1)} h` : `${Math.round(h * 60)} min`; }
+    function fmt2(v) { return (v === undefined || v === null || isNaN(v)) ? "–" : Number(v).toFixed(2); }
+
+    function lowerBound(H, d) {
+      let a = 0, b = H.length;
+      while (a < b) { const m = (a + b) >> 1; if (H[m].dAbs < d) a = m + 1; else b = m; }
+      return a;
+    }
+
+    function getSlice() {
+      const H = state.history, n = H.length;
+      if (n < 2) return { i0: 0, i1: Math.max(0, n - 1), lo: 0, hi: 1, d0: 0, range: 1 };
+      const d0 = H[0].dAbs, dN = H[n - 1].dAbs, range = Math.max(1e-6, dN - d0);
+      if (state.followLive) {
+        state.brushEnd = 1.0;
+        state.brushStart = state.liveSpanH ? clip(1.0 - state.liveSpanH / range, 0, 1) : 0.0;
+      }
+      let lo = d0 + state.brushStart * range, hi = d0 + state.brushEnd * range;
+      if (hi - lo < 0.2) lo = Math.max(d0, hi - 0.2);
+      if (hi - lo < 1e-6) hi = lo + 0.2;
+      const i0 = Math.max(0, lowerBound(H, lo) - 1);
+      const i1 = Math.min(n - 1, lowerBound(H, hi));
+      return { i0, i1, lo, hi, d0, range };
+    }
+
+    function xOf(d, sl) { return PAD_L + ((d - sl.lo) / (sl.hi - sl.lo)) * (stackW - PAD_L - PAD_R); }
+    function bandY(L, v) { const pt = 8, pb = 8; return L.y + pt + (1 - clip(v, 0, 1)) * (L.h - pt - pb); }
+    function displayIdx() {
+      const n = state.history.length;
+      if (state.hoverSnapIdx !== null && state.hoverSnapIdx >= 0 && state.hoverSnapIdx < n) return state.hoverSnapIdx;
+      return n - 1;
+    }
+    function isInspecting() { return state.hoverSnapIdx !== null && state.hoverSnapIdx < state.history.length; }
+    function displayedWinner() {
+      if (isInspecting()) {
+        const id = state.history[state.hoverSnapIdx].winners[state.cfMode];
+        return ACTION_BY_ID[id] || state.routing.winners[state.cfMode];
+      }
+      return state.routing.winners[state.cfMode];
+    }
+
+    function drawStack() {
+      const c = kCtx;
+      c.save();
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.clearRect(0, 0, stackW, stackH);
+      const H = state.history;
+      if (H.length < 2) { c.restore(); return; }
+      const sl = getSlice();
+      const plotR = stackW - PAD_R;
+      const axisY = stackH - AXIS_H;
+      const L0 = LAYERS[0];
+
+      c.lineWidth = 1;
+      for (let li = 1; li < LAYERS.length; li++) {
+        const y = Math.round(LAYERS[li].y - BAND_GAP / 2) + 0.5;
+        c.strokeStyle = rgba("--foreground", 0.07);
+        c.beginPath(); c.moveTo(0, y); c.lineTo(stackW, y); c.stroke();
+      }
+
+      for (let i = sl.i0; i <= sl.i1; i++) {
+        const s = H[i];
+        if (!s.gap && (!s.event || isActionMarker(s.event))) continue;
+        const x = Math.round(xOf(s.dAbs, sl)) + 0.5;
+        if (x < PAD_L - 1 || x > plotR + 1) continue;
+        c.save();
+        if (s.gap) { c.setLineDash([2, 3]); c.strokeStyle = rgba("--foreground", 0.24); }
+        else c.strokeStyle = rgba("--cb-gold", 0.24);
+        c.beginPath(); c.moveTo(x, L0.y + L0.h - 4); c.lineTo(x, axisY); c.stroke();
+        c.restore();
+      }
+
+      drawRail(c, sl);
+      for (const L of LAYERS) if (L.series) drawSeriesBand(c, L, sl);
+      drawEthogram(c, LAYERS[LAYERS.length - 1], sl);
+      drawAxis(c, sl, axisY);
+      drawCrosshair(c, sl, axisY);
+      c.restore();
+    }
+
+    function drawRail(c, sl) {
+      const L = LAYERS[0], H = state.history;
+      const ry = L.y + L.h - 16, rh = 12, rw = stackW - PAD_L - PAD_R;
+      c.save();
+      drawRoundRect(c, PAD_L, ry, rw, rh, 4); c.clip();
+      c.fillStyle = rgba("--foreground", 0.04); c.fillRect(PAD_L, ry, rw, rh);
+      for (let i = sl.i0; i < sl.i1; i++) {
+        const a = H[i], b = H[i + 1];
+        if (b.gap) continue;
+        const x0 = xOf(a.dAbs, sl), x1 = xOf(b.dAbs, sl);
+        if (x1 < PAD_L || x0 > stackW - PAD_R) continue;
+        const lt = a.light || 0;
+        c.fillStyle = lt > 0.04 ? rgba("--cb-gold", 0.10 + 0.26 * lt) : rgba("--cb-weather", 0.24);
+        c.fillRect(x0, ry, Math.max(1, x1 - x0 + 0.6), rh);
+      }
+      c.restore();
+
+      c.font = `500 12px ${FONT_SANS}`;
+      c.textBaseline = "middle"; c.textAlign = "center";
+      let lastRight = -1e9;
+      for (let i = sl.i0; i <= sl.i1; i++) {
+        const s = H[i];
+        if (!s.event && !s.gap) continue;
+        const x = xOf(s.dAbs, sl);
+        if (x < PAD_L || x > stackW - PAD_R) continue;
+        if (!s.gap && isActionMarker(s.event)) {
+          c.fillStyle = rgba("--foreground", 0.45);
+          c.beginPath(); c.arc(x, ry - 5, 1.6, 0, Math.PI * 2); c.fill();
+          continue;
+        }
+        const label = (s.gap && s.event && !isActionMarker(s.event)) ? `${s.event} (+${fmtHours(s.gap)})` : s.gap ? `+${fmtHours(s.gap)}` : s.event;
+        const tw = c.measureText(label).width + 14;
+        const bx = clip(x - tw / 2, PAD_L, stackW - PAD_R - tw);
+        if (bx < lastRight + 4) {
+          c.fillStyle = s.gap ? rgba("--foreground", 0.4) : rgba("--cb-gold", 0.9);
+          c.fillRect(Math.round(x) - 0.5, ry - 7, 1, 6);
+          continue;
+        }
+        const py = L.y + 4, ph = 20;
+        c.strokeStyle = s.gap ? rgba("--foreground", 0.25) : rgba("--cb-gold", 0.55);
+        c.beginPath(); c.moveTo(Math.round(x) + 0.5, py + ph); c.lineTo(Math.round(x) + 0.5, ry); c.stroke();
+        c.fillStyle = rgba("--card", 1);
+        drawRoundRect(c, bx + 0.5, py + 0.5, tw - 1, ph - 1, 10); c.fill();
+        c.strokeStyle = s.gap ? rgba("--foreground", 0.20) : rgba("--cb-gold", 0.68); c.stroke();
+        c.fillStyle = s.gap ? rgba("--muted-foreground", 1) : rgba("--foreground", 0.95);
+        c.fillText(label, bx + tw / 2, py + ph / 2 + 0.5);
+        lastRight = bx + tw;
+      }
+    }
+
+    function drawSeriesBand(c, L, sl) {
+      const H = state.history;
+      c.save();
+      c.beginPath(); c.rect(PAD_L - 2, L.y - 3, stackW - PAD_L - PAD_R + 4, L.h + 6); c.clip();
+      for (const v of [0, 0.5, 1]) {
+        const y = Math.round(bandY(L, v)) + 0.5;
+        c.strokeStyle = rgba("--foreground", v === 0.5 ? 0.05 : 0.08);
+        c.setLineDash(v === 0.5 ? [2, 4] : []);
+        c.beginPath(); c.moveTo(PAD_L, y); c.lineTo(stackW - PAD_R, y); c.stroke();
+      }
+      c.setLineDash([]);
+      c.restore();
+
+      c.save();
+      c.font = `11.5px ${FONT_MONO}`; c.fillStyle = rgba("--muted-foreground", 0.65);
+      c.textAlign = "right"; c.textBaseline = "middle";
+      c.fillText("1", stackW - 4, bandY(L, 1));
+      c.fillText("0", stackW - 4, bandY(L, 0));
+      c.restore();
+
+      c.save();
+      c.beginPath(); c.rect(PAD_L - 2, L.y - 3, stackW - PAD_L - PAD_R + 4, L.h + 6); c.clip();
+      if (L.id === "L3") {
+        c.fillStyle = rgba("--cb-conflict", 0.13);
+        c.beginPath();
+        for (let i = sl.i0; i < sl.i1; i++) {
+          const a = H[i], b = H[i + 1];
+          if (b.gap) continue;
+          const da = a.arbAmyg - a.arbPfc, db = b.arbAmyg - b.arbPfc;
+          if (da <= 0 && db <= 0) continue;
+          const x0 = xOf(a.dAbs, sl), x1 = xOf(b.dAbs, sl);
+          if (da >= 0 && db >= 0) {
+            c.moveTo(x0, bandY(L, a.arbAmyg)); c.lineTo(x1, bandY(L, b.arbAmyg));
+            c.lineTo(x1, bandY(L, b.arbPfc)); c.lineTo(x0, bandY(L, a.arbPfc)); c.closePath();
+          } else {
+            const t = da / (da - db);
+            const xc = x0 + t * (x1 - x0), yc = bandY(L, a.arbPfc + t * (b.arbPfc - a.arbPfc));
+            if (da > 0) { c.moveTo(x0, bandY(L, a.arbAmyg)); c.lineTo(xc, yc); c.lineTo(x0, bandY(L, a.arbPfc)); c.closePath(); }
+            else { c.moveTo(xc, yc); c.lineTo(x1, bandY(L, b.arbAmyg)); c.lineTo(x1, bandY(L, b.arbPfc)); c.closePath(); }
+          }
+        }
+        c.fill();
+      }
+
+      const soloKey = state.solo && L.series.some(s => s.key === state.solo) ? state.solo : null;
+      const order = L.series.slice().sort((a, b) => (a.key === soloKey ? 1 : 0) - (b.key === soloKey ? 1 : 0));
+      const showEnd = state.followLive && !isInspecting();
+      for (const s of order) {
+        const dim = soloKey && s.key !== soloKey;
+        c.strokeStyle = rgba(s.tok, dim ? 0.16 : 0.95);
+        c.lineWidth = s.key === soloKey ? 2.25 : 1.75;
+        c.lineJoin = "round"; c.lineCap = "round";
+        c.setLineDash(s.dash || []);
+        c.beginPath();
+        let started = false, prevY = 0;
+        for (let i = sl.i0; i <= sl.i1; i++) {
+          const p = H[i], v = p[s.key];
+          if (v === undefined || v === null || isNaN(v)) { started = false; continue; }
+          const x = xOf(p.dAbs, sl), y = bandY(L, v);
+          if (!started || p.gap) { c.moveTo(x, y); started = true; }
+          else if (s.step) { c.lineTo(x, prevY); c.lineTo(x, y); }
+          else c.lineTo(x, y);
+          prevY = y;
+        }
+        c.stroke(); c.setLineDash([]);
+        if (showEnd && !dim) {
+          const p = H[sl.i1];
+          if (p && p[s.key] !== undefined) {
+            c.fillStyle = rgba(s.tok, 1);
+            c.beginPath(); c.arc(xOf(p.dAbs, sl), bandY(L, p[s.key]), 2.2, 0, Math.PI * 2); c.fill();
+          }
+        }
+      }
+      c.restore();
+    }
+
+    function drawEthogram(c, L, sl) {
+      const H = state.history, mode = state.cfMode;
+      const y = L.y + 12, h = L.h - 16;
+      c.save();
+      c.beginPath(); c.rect(PAD_L, L.y - 6, stackW - PAD_L - PAD_R, L.h + 6); c.clip();
+      c.font = `500 12px ${FONT_SANS}`; c.textBaseline = "middle"; c.textAlign = "left";
+      const flush = (iA, iB, id) => {
+        const x0 = Math.max(PAD_L, xOf(H[iA].dAbs, sl));
+        const x1 = Math.min(stackW - PAD_R, xOf(H[iB].dAbs, sl));
+        if (x1 - x0 < 0.75) return;
+        const act = ACTION_BY_ID[id];
+        c.fillStyle = rgba((act && act.color) || "--muted-foreground", 0.28);
+        drawRoundRect(c, x0 + 0.5, y, Math.max(1, x1 - x0 - 1), h, 5); c.fill();
+        const label = (act && act.short) || id;
+        if (x1 - x0 > c.measureText(label).width + 14) {
+          c.fillStyle = rgba("--foreground", 0.94);
+          c.fillText(label, x0 + 7, y + h / 2 + 0.5);
+        }
+      };
+      let runStart = sl.i0, cur = H[sl.i0].winners[mode];
+      for (let i = sl.i0 + 1; i <= sl.i1; i++) {
+        const id = H[i].winners[mode];
+        if (H[i].gap) { flush(runStart, i - 1, cur); runStart = i; cur = id; continue; }
+        if (id !== cur) { flush(runStart, i, cur); runStart = i; cur = id; }
+      }
+      flush(runStart, sl.i1, cur);
+
+      c.fillStyle = rgba("--cb-gold", 0.92);
+      for (let i = sl.i0; i < sl.i1; i++) {
+        const s = H[i];
+        if ((s.winners.full === s.winners.legacy_v10 && s.winners.full === s.winners.no_memory) || H[i + 1].gap) continue;
+        const x0 = xOf(s.dAbs, sl), x1 = xOf(H[i + 1].dAbs, sl);
+        c.fillRect(x0, y - 5, Math.max(1, x1 - x0 + 0.4), 2);
+      }
+      c.restore();
+    }
+
+    function drawAxis(c, sl, axisY) {
+      const H = state.history, spanH = sl.hi - sl.lo;
+      const step = spanH <= 1.5 ? 0.25 : spanH <= 4 ? 0.5 : spanH <= 10 ? 1 : spanH <= 30 ? 3 : 6;
+      c.strokeStyle = rgba("--foreground", 0.12);
+      c.beginPath(); c.moveTo(PAD_L, axisY + 0.5); c.lineTo(stackW - PAD_R, axisY + 0.5); c.stroke();
+      c.font = `12px ${FONT_MONO}`; c.fillStyle = rgba("--muted-foreground", 1);
+      c.textAlign = "center"; c.textBaseline = "top";
+      let lastBucket = null, lastX = -1e9;
+      for (let i = sl.i0; i <= sl.i1; i++) {
+        const s = H[i], b = Math.floor(s.tAbs / step + 1e-9);
+        if (lastBucket === null || s.gap) { lastBucket = b; continue; }
+        if (b === lastBucket) continue;
+        lastBucket = b;
+        const x = xOf(s.dAbs, sl);
+        if (x < PAD_L + 18 || x > stackW - PAD_R - 18 || x - lastX < 58) continue;
+        c.strokeStyle = rgba("--foreground", 0.18);
+        c.beginPath(); c.moveTo(Math.round(x) + 0.5, axisY); c.lineTo(Math.round(x) + 0.5, axisY + 4); c.stroke();
+        c.fillText(formatShortTime(((b * step) % 24 + 24) % 24), x, axisY + 7);
+        lastX = x;
+      }
+    }
+
+    function drawCrosshair(c, sl, axisY) {
+      if (!isInspecting()) { xhairPill.hidden = true; return; }
+      const H = state.history, s = H[state.hoverSnapIdx];
+      const x = xOf(s.dAbs, sl);
+      if (x < PAD_L - 1 || x > stackW - PAD_R + 1) { xhairPill.hidden = true; return; }
+      const xr = Math.round(x) + 0.5;
+      c.strokeStyle = rgba("--cb-gold", 0.58); c.lineWidth = 1;
+      c.beginPath(); c.moveTo(xr, 0); c.lineTo(xr, axisY); c.stroke();
+      for (const L of LAYERS) {
+        if (!L.series) continue;
+        for (const ser of L.series) {
+          const v = s[ser.key];
+          if (v === undefined || v === null || isNaN(v)) continue;
+          if (state.solo && L.series.some(q => q.key === state.solo) && ser.key !== state.solo) continue;
+          c.fillStyle = rgba("--background", 1); c.strokeStyle = rgba(ser.tok, 1); c.lineWidth = 1.5;
+          c.beginPath(); c.arc(x, bandY(L, v), 3, 0, Math.PI * 2); c.fill(); c.stroke();
+        }
+      }
+      let label = `Day ${s.day} · ${formatShortTime(s.hour)}`;
+      if (s.event && !isActionMarker(s.event)) label += ` · ${s.event}`;
+      xhairPill.textContent = label; xhairPill.hidden = false;
+      const half = Math.min(120, (xhairPill.offsetWidth || 120) / 2);
+      xhairPill.style.left = `${clip(x, half, Math.max(half, stackW - half))}px`;
+      xhairPill.style.top = `${axisY + 3}px`;
+    }
+
+    function buildGutter() {
+      gutterEl.style.height = `${stackH}px`;
+      gutterEl.innerHTML = LAYERS.map(L => {
+        const head = `<div class="gutter-head"><span class="text-[12.5px] font-medium text-[var(--foreground)] truncate">${escapeHtml(L.title)}</span><span class="font-mono text-[11px] text-[var(--muted-foreground)] whitespace-nowrap">${escapeHtml(L.scale)}</span></div>`;
+        let body = "";
+        if (L.series) {
+          body = L.series.map(s => {
+            const dash = s.dash ? ` stroke-dasharray="${s.dash.join(" ")}"` : "";
+            return `<button type="button" class="trace-btn" data-key="${s.key}" aria-pressed="false" title="Solo ${escapeHtml(s.label)}">` +
+              `<svg width="16" height="8" aria-hidden="true"><line x1="0" y1="4" x2="16" y2="4" stroke="var(${s.tok})" stroke-width="2"${dash}/></svg>` +
+              `<span class="trace-label">${escapeHtml(s.label)}</span><span class="trace-val font-mono tabular" id="val-${s.key}">–</span></button>`;
+          }).join("");
+        } else if (L.kind === "rail") {
+          body = `<div class="trace-row"><span class="trace-label">Light</span><span class="trace-val font-mono tabular" id="val-light">–</span></div>` +
+            `<div class="trace-row"><span class="trace-label">Event</span><span class="trace-val" id="val-event">–</span></div>`;
+        } else {
+          body = `<div class="trace-row"><span class="trace-label">Winner</span><span class="trace-val" id="val-action">–</span></div>`;
+        }
+        return `<div class="gutter-row" style="top:${L.y}px;height:${L.h}px">${head}<div class="mt-1">${body}</div></div>`;
+      }).join("");
+      gutterEl.querySelectorAll(".trace-btn").forEach(b => b.addEventListener("click", () => {
+        state.solo = state.solo === b.dataset.key ? null : b.dataset.key;
+        syncTracePressed(); drawStack();
+      }));
+    }
+
+    function syncTracePressed() {
+      for (const L of LAYERS) {
+        if (!L.series) continue;
+        const soloHere = state.solo && L.series.some(s => s.key === state.solo);
+        for (const s of L.series) {
+          const btn = gutterEl.querySelector(`.trace-btn[data-key="${s.key}"]`);
+          if (!btn) continue;
+          btn.setAttribute("aria-pressed", String(state.solo === s.key));
+          btn.setAttribute("data-dim", String(Boolean(soloHere && state.solo !== s.key)));
+        }
+      }
+    }
+
+    function setText(id, txt) { const el = document.getElementById(id); if (el && el.textContent !== txt) el.textContent = txt; }
+    function lastEventBefore(idx) {
+      for (let j = idx; j >= 0; j--) if (state.history[j].event && !isActionMarker(state.history[j].event)) return state.history[j];
+      return null;
+    }
+
+    function buildDecisionList() {
+      document.getElementById("decision-list").innerHTML = ACTIONS.map(a =>
+        `<li class="dec-row" id="dec-${a.id}" data-win="false" data-stripped="false"><span class="trace-label">${escapeHtml(a.long)}</span>` +
+        `<span class="dec-track"><span class="dec-fill" id="decfill-${a.id}"></span></span>` +
+        `<span class="dec-pct font-mono tabular" id="decpct-${a.id}">0%</span>` +
+        `<span class="dec-delta font-mono tabular" id="decdelta-${a.id}">±0 pp</span></li>`
+      ).join("");
+    }
+
+    function causalChain(idx) {
+      const H = state.history, s = H[idx], base = state.baselineSnap || H[0];
+      let ev = null;
+      for (let j = idx; j >= 0 && s.tAbs - H[j].tAbs <= 3.0; j--) {
+        if (H[j].event && !isActionMarker(H[j].event)) { ev = H[j]; break; }
+      }
+      const cands = [
+        { k: "fast", l: "x.fast" }, { k: "stress", l: "c.stress" }, { k: "affil", l: "x.affil" }, { k: "arousal", l: "x.arousal" },
+        { k: "waterPct", l: "waterDef" }, { k: "deficit", l: "deficit" }, { k: "hindFill", l: "hindFill" }, { k: "sleepP", l: "Process S" }
+      ].map(o => ({ ...o, v: s[o.k], d: s[o.k] - base[o.k] }))
+        .filter(o => Math.abs(o.d) >= 0.05)
+        .sort((a, b) => Math.abs(b.d) - Math.abs(a.d)).slice(0, 2);
+      const simStr = cands.length ? cands.map(o => `${o.l} ${o.v.toFixed(2)} ${o.d > 0 ? "↑" : "↓"}`).join(", ") : "near baseline";
+      const arb = s.arbAmyg > s.arbPfc
+        ? `amygdala ${s.arbAmyg.toFixed(2)} > dlPFC ${s.arbPfc.toFixed(2)}`
+        : `dlPFC ${s.arbPfc.toFixed(2)} > amygdala ${s.arbAmyg.toFixed(2)}`;
+      const wId = s.winners[state.cfMode];
+      const act = ACTION_BY_ID[wId];
+      const pct = Math.round((s.probs[state.cfMode][wId] || 0) * 100);
+      return { input: ev ? ev.event : "Diurnal drift", simStr, arb, action: `${act ? act.short : wId} ${pct}%` };
+    }
+
+    function renderReadout() {
+      const idx = displayIdx(), s = state.history[idx];
+      if (!s) return;
+      const inspecting = isInspecting();
+      for (const L of LAYERS) if (L.series) for (const ser of L.series) {
+        if (ser.signed && ser.rawKey) {
+          const rv = Number(s[ser.rawKey] || 0);
+          setText(`val-${ser.key}`, `${rv > 0.005 ? "+" : rv < -0.005 ? "−" : ""}${Math.abs(rv).toFixed(2)}`);
+        } else {
+          setText(`val-${ser.key}`, fmt2(s[ser.key]));
+        }
+      }
+      setText("val-light", `${Math.round((s.light || 0) * 100)}% · ${s.phase}`);
+      const ev = lastEventBefore(idx);
+      setText("val-event", ev ? `${ev.event} · ${fmtHours(Math.max(0, s.tAbs - ev.tAbs))} ago` : "none");
+      const mode = state.cfMode, winId = s.winners[mode], winAct = ACTION_BY_ID[winId];
+      setText("val-action", winAct ? winAct.short : "–");
+
+      const badgeTxt = inspecting ? `Inspecting · Day ${s.day} · ${formatShortTime(s.hour)}` : "Live";
+      for (const id of ["decision-badge", "fig-inspect"]) {
+        const el = document.getElementById(id);
+        el.textContent = badgeTxt; el.setAttribute("data-live", String(!inspecting));
+      }
+
+      const prof = s.profileId ? profileById(s.profileId) : currentProfile();
+      const pilo = clip(0.62 * s.fast + 0.36 * s.stress + 0.24 * s.arousal - 0.34 * s.affil, -0.4, 1.0);
+      setText("fig-caption", `${prof.name} (${prof.role}) · ${s.stimulusLabel} · coat ${pilo > 0.35 ? "bristled" : pilo > 0.12 ? "raised" : "sleek"} · sleepLatch ${s.sleepLatch ? "ON" : "OFF"}`);
+
+      const routePill = document.getElementById("stage-route-pill");
+      if (mode === "legacy_v10") {
+        routePill.textContent = `Legacy flatMenu · ${winAct.short} (truncated!)`;
+        routePill.setAttribute("data-tone", "warn");
+      } else if (s.sleepLatch) {
+        routePill.textContent = `single-legal-option · Nest (direct applyDecision)`;
+        routePill.setAttribute("data-tone", "ok");
+      } else {
+        routePill.textContent = `Stage 1: ${winAct.stage1} → Stage 2: ${winAct.stage2}`;
+        routePill.setAttribute("data-tone", "gold");
+      }
+
+      const probs = s.probs[mode], ref = s.probs.no_memory;
+      for (const a of ACTIONS) {
+        const stripped = mode === "legacy_v10" && Boolean(s.legacyStrip && s.legacyStrip[a.id]);
+        const p = probs[a.id] || 0, dpp = Math.round((p - (ref[a.id] || 0)) * 100);
+        document.getElementById(`decfill-${a.id}`).style.width = `${(p * 100).toFixed(1)}%`;
+        setText(`decpct-${a.id}`, stripped ? "0%" : `${Math.round(p * 100)}%`);
+        setText(`decdelta-${a.id}`, stripped ? "stripped" : mode === "no_memory" ? "baseline" : `${dpp > 0 ? "+" : dpp < 0 ? "−" : "±"}${Math.abs(dpp)} pp`);
+        const row = document.getElementById(`dec-${a.id}`);
+        row.setAttribute("data-win", String(a.id === winId));
+        row.setAttribute("data-stripped", String(stripped));
+      }
+
+      const ch = causalChain(idx);
+      document.getElementById("causal-summary").innerHTML =
+        `<span class="chain-step">World</span> ${escapeHtml(ch.input)} → ` +
+        `<span class="chain-step">src/sim/</span> ${escapeHtml(ch.simStr)} → ` +
+        `<span class="chain-step">arbitration</span> ${escapeHtml(ch.arb)} → ` +
+        `<span class="chain-step">2-stage</span> ${escapeHtml(ch.action)}`;
+
+      const cfPart = (m, label) => {
+        const id = s.winners[m], act = ACTION_BY_ID[id];
+        const strong = m === mode ? "text-[var(--foreground)] font-medium" : "text-[var(--muted-foreground)]";
+        return `<span class="${strong}">${label}: ${escapeHtml(act ? act.short : id)} <span class="font-mono tabular">${Math.round((s.probs[m][id] || 0) * 100)}%</span></span>`;
+      };
+      document.getElementById("cf-strip").innerHTML =
+        `${cfPart("legacy_v10", "v10 flatMenu")} <span class="text-[var(--muted-foreground)]">→</span> ${cfPart("no_memory", "Sim bio")} <span class="text-[var(--muted-foreground)]">→</span> ${cfPart("full", "Reconciled v11")}`;
+
+      const l4 = s.l4;
+      const daSigned = `${s.daPhasic > 0.005 ? "+" : s.daPhasic < -0.005 ? "−" : ""}${Math.abs(s.daPhasic || 0).toFixed(2)}`;
+      document.getElementById("l4-list").innerHTML = [
+        `Slow plasticity: allostatic ${s.aload.toFixed(2)} · DA RPE ${daSigned} · near-miss δ_av ${(s.deltaAv || 0).toFixed(2)}`,
+        `Species:Ficus prior ${l4.speciesFicus.toFixed(2)} · Place:Ficus#14 w_go ${l4.ficusGo.toFixed(2)} (clean decay)`,
+        `Trail hazard w_nogo ${l4.trailNoGo.toFixed(2)}${l4.trailHazard ? " · viper-only, ≥60% SHY floor" : ""} · eCB w_ext ${l4.trailExt.toFixed(2)}`,
+        `loopGate eat_fruit credits ${l4.eatFruitCredits} · Intraspecific core danger zones: ${l4.coreDangerZones} (fixed)`,
+        `3rd-party SME (x.seen): ${l4.smeProxy > 0 ? "1.00 (Rival#1→Proxy#4)" : "idle"} · Dawn SHY nights: ${l4.nightCount}`
+      ].map(t => `<div>${escapeHtml(t)}</div>`).join("");
+
+      const pkt = buildPacketSummary(prof, s, { allostatic: s.aload, ecb: 0.2 }, {
+        stimulus: s.stimulus, companyVal: typeof s.companyVal === "number" ? s.companyVal : (s.swelling > 0.5 ? 0.64 : 0.28), ficusCrop: s.ficusCrop
+      }, {
+        speciesFicusPrior: l4.speciesFicus, ficus14: { w_go: l4.ficusGo },
+        trailHazard: { hazard: l4.trailHazard }, smeProxyMatch: l4.smeProxy
+      }, { winners: { [mode]: winAct } }, mode);
+      const tokTone = pkt.ok ? "ok" : "warn";
+      document.getElementById("lockstep-pills").innerHTML =
+        `<span class="pill-mini" data-tone="${tokTone}">${pkt.singleOpt ? "0 tok · single-legal-option ✓" : `${pkt.tokens} / 256 tok ${pkt.ok ? "✓" : "OVERFLOW"}`}</span>` +
+        `<span class="pill-mini" data-tone="${mode === "legacy_v10" ? "warn" : "ok"}">${mode === "legacy_v10" ? "minAge=8 · 3.4% fallback" : "49/49 lockstep · minAge=0 · fail-closed · 0 fallback"}</span>` +
+        `<span class="pill-mini" data-tone="gold">${mode === "legacy_v10" ? "flatMenu=true" : pkt.singleOpt ? "source: single-legal-option" : "2-stage flatMenu=false"}</span>`;
+      setText("packet-preview", pkt.text);
+      setText("asd-explanation", s.explanation || "");
+    }
+
+    function syncAllUI() {
+      setText("hdr-clock", formatClockStr(state.day, state.hour));
+      const sel = document.getElementById("profile-select");
+      if (sel.value !== state.profileId) sel.value = state.profileId;
+      const winActive = state.routing.winners[state.cfMode];
+      setText("btn-execute", `Execute · ${winActive.short}`);
+
+      document.querySelectorAll(".speed-btn").forEach(b => b.setAttribute("aria-pressed", String(Number(b.dataset.speed) === state.speed)));
+      document.querySelectorAll(".cf-btn").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.cfMode === state.cfMode)));
+      document.querySelectorAll(".stim-btn").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.event === state.activeStimulus)));
+      document.querySelectorAll(".zoom-btn").forEach(b => {
+        const hrs = b.dataset.hours;
+        const on = state.followLive && ((hrs === "all" && !state.liveSpanH) || (hrs !== "all" && state.liveSpanH === Number(hrs)));
+        b.setAttribute("aria-pressed", String(on));
+      });
+      document.getElementById("btn-follow-live").setAttribute("aria-pressed", String(state.followLive));
+
+      const sl = getSlice();
+      setText("win-label", `${state.followLive ? "Live" : "Pinned"} · ${(sl.hi - sl.lo).toFixed(1)} h`);
+      setText("history-count-label", `${state.history.length} / ${MAX_HISTORY}`);
+      brushStage.setAttribute("aria-valuenow", String(Math.round(state.brushEnd * 100)));
+      renderReadout();
+    }
+
+    function setBrushWindow(start, end) {
+      const minSpan = 0.03;
+      const s = clip(start, 0.0, 1.0 - minSpan);
+      const e = clip(end, s + minSpan, 1.0);
+      state.brushStart = s; state.brushEnd = e; state.followLive = e >= 0.995;
+      const H = state.history, range = H.length > 1 ? H[H.length - 1].dAbs - H[0].dAbs : 1;
+      state.liveSpanH = state.followLive && s > 0.001 ? (e - s) * range : null;
+      syncAllUI(); drawStack(); drawBrush();
+    }
+    function inspectIndex(i) {
+      const sl = getSlice();
+      state.hoverSnapIdx = Math.max(sl.i0, Math.min(sl.i1, i));
+      renderReadout(); drawStack(); drawForestViewport(performance.now());
+    }
+    function clearInspect() {
+      state.hoverSnapIdx = null;
+      renderReadout(); drawStack(); drawForestViewport(performance.now());
+    }
+    function inspectAtClientX(clientX) {
+      const rect = stackCanvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      if (x < PAD_L || x > stackW - PAD_R || state.history.length < 2) { clearInspect(); return; }
+      const sl = getSlice(), d = sl.lo + ((x - PAD_L) / (stackW - PAD_L - PAD_R)) * (sl.hi - sl.lo), H = state.history;
+      let i = lowerBound(H, d);
+      if (i >= H.length) i = H.length - 1;
+      if (i > 0 && Math.abs(H[i - 1].dAbs - d) <= Math.abs(H[i].dAbs - d)) i -= 1;
+      inspectIndex(i);
+    }
+
+    stackCanvas.addEventListener("pointermove", ev => inspectAtClientX(ev.clientX));
+    stackCanvas.addEventListener("pointerdown", ev => inspectAtClientX(ev.clientX));
+    stackCanvas.addEventListener("pointerleave", ev => { if (ev.pointerType === "mouse") clearInspect(); });
+    stackCanvas.addEventListener("keydown", ev => {
+      const n = state.history.length; if (n < 2) return;
+      const cur = isInspecting() ? state.hoverSnapIdx : n - 1, stepN = ev.shiftKey ? 10 : 1;
+      if (ev.key === "ArrowLeft") { ev.preventDefault(); inspectIndex(cur - stepN); }
+      else if (ev.key === "ArrowRight") { ev.preventDefault(); inspectIndex(cur + stepN); }
+      else if (ev.key === "Home") { ev.preventDefault(); inspectIndex(getSlice().i0); }
+      else if (ev.key === "End" || ev.key === "Escape") { ev.preventDefault(); clearInspect(); }
+    });
+
+    function brushFracAt(clientX) {
+      const rect = brushCanvas.getBoundingClientRect(), w = bW - PAD_L - PAD_R;
+      return { sx: clientX - rect.left, frac: clip((clientX - rect.left - PAD_L) / w, 0, 1), w };
+    }
+    brushCanvas.addEventListener("pointerdown", ev => {
+      const { sx, frac, w } = brushFracAt(ev.clientX); getSlice();
+      const x0 = PAD_L + state.brushStart * w, x1 = PAD_L + state.brushEnd * w;
+      if (Math.abs(sx - x0) <= 10) state.brushDragMode = "left";
+      else if (Math.abs(sx - x1) <= 10) state.brushDragMode = "right";
+      else if (sx > x0 && sx < x1) state.brushDragMode = "move";
+      else { const half = (state.brushEnd - state.brushStart) * 0.5, ns = clip(frac - half, 0, 1 - half * 2); setBrushWindow(ns, ns + half * 2); state.brushDragMode = "move"; }
+      state.brushDragAnchor = frac; state.brushOrigStart = state.brushStart; state.brushOrigEnd = state.brushEnd;
+      brushCanvas.setPointerCapture(ev.pointerId);
+    });
+    brushCanvas.addEventListener("pointermove", ev => {
+      const { sx, frac, w } = brushFracAt(ev.clientX);
+      if (!state.brushDragMode) {
+        const x0 = PAD_L + state.brushStart * w, x1 = PAD_L + state.brushEnd * w;
+        brushCanvas.style.cursor = (Math.abs(sx - x0) <= 10 || Math.abs(sx - x1) <= 10) ? "ew-resize" : (sx > x0 && sx < x1) ? "grab" : "pointer";
+        return;
+      }
+      const delta = frac - state.brushDragAnchor;
+      if (state.brushDragMode === "left") setBrushWindow(Math.min(state.brushOrigEnd - 0.03, state.brushOrigStart + delta), state.brushOrigEnd);
+      else if (state.brushDragMode === "right") setBrushWindow(state.brushOrigStart, Math.max(state.brushOrigStart + 0.03, state.brushOrigEnd + delta));
+      else { const span = state.brushOrigEnd - state.brushOrigStart, ns = clip(state.brushOrigStart + delta, 0, 1 - span); setBrushWindow(ns, ns + span); }
+    });
+    brushCanvas.addEventListener("pointerup", () => { state.brushDragMode = null; });
+    brushCanvas.addEventListener("pointercancel", () => { state.brushDragMode = null; });
+    brushStage.addEventListener("keydown", ev => {
+      getSlice(); const span = state.brushEnd - state.brushStart, mid = (state.brushStart + state.brushEnd) * 0.5;
+      if (ev.key === "ArrowLeft") { ev.preventDefault(); const ns = clip(state.brushStart - 0.05, 0, 1 - span); setBrushWindow(ns, ns + span); }
+      else if (ev.key === "ArrowRight") { ev.preventDefault(); const ns = clip(state.brushStart + 0.05, 0, 1 - span); setBrushWindow(ns, ns + span); }
+      else if (ev.key === "ArrowUp" || ev.key === "+") { ev.preventDefault(); const nsp = Math.max(0.04, span * 0.78), ns = clip(mid - nsp / 2, 0, 1 - nsp); setBrushWindow(ns, ns + nsp); }
+      else if (ev.key === "ArrowDown" || ev.key === "-") { ev.preventDefault(); const nsp = Math.min(1, span * 1.28), ns = clip(mid - nsp / 2, 0, 1 - nsp); setBrushWindow(ns, ns + nsp); }
+      else if (ev.key === "End") { ev.preventDefault(); setBrushWindow(Math.max(0, 1 - span), 1); }
+    });
+
+    function drawBrush() {
+      const c = bCtx;
+      c.save(); c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, bW, bH);
+      const H = state.history, w = bW - PAD_L - PAD_R;
+      c.fillStyle = rgba("--foreground", 0.03);
+      drawRoundRect(c, PAD_L + 0.5, 0.5, w - 1, bH - 1, 6); c.fill();
+      c.strokeStyle = rgba("--foreground", 0.10); c.lineWidth = 1; c.stroke();
+      if (H.length < 2) { c.restore(); return; }
+      const d0 = H[0].dAbs, range = Math.max(1e-6, H[H.length - 1].dAbs - d0);
+      const xb = d => PAD_L + ((d - d0) / range) * w;
+
+      c.save(); drawRoundRect(c, PAD_L + 0.5, 0.5, w - 1, bH - 1, 6); c.clip();
+      c.fillStyle = rgba("--cb-weather", 0.14);
+      for (let i = 0; i < H.length - 1; i++) {
+        if ((H[i].light || 0) < 0.04 && !H[i + 1].gap) c.fillRect(xb(H[i].dAbs), 0, Math.max(1, xb(H[i + 1].dAbs) - xb(H[i].dAbs) + 0.5), bH);
+      }
+      for (const [key, tok] of [["stress", "--cb-gold"], ["arbAmyg", "--cb-conflict"]]) {
+        c.strokeStyle = rgba(tok, 0.80); c.lineWidth = 1; c.beginPath();
+        for (let i = 0; i < H.length; i++) {
+          const x = xb(H[i].dAbs), y = 5 + (1 - clip(H[i][key], 0, 1)) * (bH - 10);
+          if (i === 0 || H[i].gap) c.moveTo(x, y); else c.lineTo(x, y);
+        }
+        c.stroke();
+      }
+      c.fillStyle = rgba("--cb-gold", 0.85);
+      for (const s of H) if (s.event && !isActionMarker(s.event)) c.fillRect(Math.round(xb(s.dAbs)) - 0.5, bH - 6, 1, 5);
+      c.restore();
+
+      const sl = getSlice(), xs = clip(xb(sl.lo), PAD_L, PAD_L + w), xe = clip(xb(sl.hi), PAD_L, PAD_L + w);
+      c.fillStyle = rgba("--background", 0.58);
+      c.fillRect(PAD_L, 0, Math.max(0, xs - PAD_L), bH);
+      c.fillRect(xe, 0, Math.max(0, PAD_L + w - xe), bH);
+      c.strokeStyle = rgba("--foreground", 0.55);
+      c.strokeRect(xs + 0.5, 0.5, Math.max(1, xe - xs - 1), bH - 1);
+      c.fillStyle = rgba("--foreground", 0.85);
+      drawRoundRect(c, xs - 2, bH / 2 - 9, 4, 18, 2); c.fill();
+      drawRoundRect(c, xe - 2, bH / 2 - 9, 4, 18, 2); c.fill();
+      c.restore();
+    }
+
+    function resizeCanvases() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rf = forestStage.getBoundingClientRect();
+      fW = Math.max(300, Math.floor(rf.width)); fH = Math.max(200, Math.floor(rf.height));
+      forestCanvas.width = Math.floor(fW * dpr); forestCanvas.height = Math.floor(fH * dpr);
+      forestCanvas.style.width = fW + "px"; forestCanvas.style.height = fH + "px";
+
+      const rs = stackPlot.getBoundingClientRect();
+      stackW = Math.max(180, Math.floor(rs.width));
+      stackCanvas.width = Math.floor(stackW * dpr); stackCanvas.height = Math.floor(stackH * dpr);
+      stackCanvas.style.width = stackW + "px"; stackCanvas.style.height = stackH + "px";
+
+      const rb = brushStage.getBoundingClientRect();
+      bW = Math.max(180, Math.floor(rb.width)); bH = Math.max(32, Math.floor(rb.height));
+      brushCanvas.width = Math.floor(bW * dpr); brushCanvas.height = Math.floor(bH * dpr);
+      brushCanvas.style.width = bW + "px"; brushCanvas.style.height = bH + "px";
+    }
+
+    function wireControls() {
+      const sel = document.getElementById("profile-select");
+      sel.innerHTML = PROFILES.map(p => `<option value="${p.id}">${escapeHtml(p.name)} · ${escapeHtml(p.role)}</option>`).join("");
+      sel.addEventListener("change", () => applyProfile(sel.value));
+
+      document.getElementById("btn-play").addEventListener("click", ev => {
+        state.playing = !state.playing;
+        ev.currentTarget.textContent = state.playing ? "Pause" : "Play";
+        ev.currentTarget.setAttribute("aria-pressed", String(state.playing));
+      });
+      document.querySelectorAll(".speed-btn").forEach(b => b.addEventListener("click", () => { state.speed = Number(b.dataset.speed); syncAllUI(); }));
+      document.getElementById("btn-step-15m").addEventListener("click", () => { advanceSim(0.25); captureSnapshot(null); syncAllUI(); });
+      document.getElementById("btn-step-6h").addEventListener("click", () => {
+        for (let i = 0; i < 24; i++) { advanceSim(0.25); captureSnapshot(null); }
+        syncAllUI();
+      });
+      document.getElementById("btn-reset").addEventListener("click", () => { resetSimulation(); state.liveSpanH = 6; syncAllUI(); });
+      document.getElementById("btn-execute").addEventListener("click", executeChosenAction);
+      document.querySelectorAll(".stim-btn").forEach(b => b.addEventListener("click", () => triggerEvent(b.dataset.event)));
+      document.querySelectorAll(".cf-btn").forEach(b => b.addEventListener("click", () => { state.cfMode = b.dataset.cfMode; syncAllUI(); drawStack(); }));
+      document.querySelectorAll(".zoom-btn").forEach(b => b.addEventListener("click", () => {
+        const hrs = b.dataset.hours;
+        state.followLive = true; state.liveSpanH = hrs === "all" ? null : Number(hrs);
+        getSlice(); syncAllUI(); drawStack(); drawBrush();
+      }));
+      document.getElementById("btn-follow-live").addEventListener("click", () => {
+        state.followLive = true; if (state.liveSpanH === undefined) state.liveSpanH = 6; state.hoverSnapIdx = null;
+        syncAllUI(); drawStack(); drawBrush();
+      });
+
+      const redrawAll = () => { refreshTheme(); drawForestViewport(performance.now()); drawStack(); drawBrush(); };
+      window.addEventListener("themechange", redrawAll);
+      if (window.matchMedia) {
+        const mqLight = window.matchMedia("(prefers-color-scheme: light)");
+        if (mqLight.addEventListener) mqLight.addEventListener("change", redrawAll);
+      }
+      if (typeof MutationObserver !== "undefined") {
+        new MutationObserver(redrawAll).observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+      }
+      window.addEventListener("resize", () => { resizeCanvases(); redrawAll(); });
+    }
+
+    let lastMs = performance.now(), snapAcc = 0, uiAcc = 0;
+    function tick(nowMs) {
+      const dtSec = Math.min(0.08, (nowMs - lastMs) * 0.001);
+      lastMs = nowMs;
+      if (state.playing) {
+        advanceSim(dtSec * 0.10 * state.speed);
+        snapAcc += dtSec; uiAcc += dtSec;
+        if (snapAcc >= 0.22) { snapAcc = 0; captureSnapshot(null); }
+        if (uiAcc >= 0.32) { uiAcc = 0; syncAllUI(); }
+      }
+      drawForestViewport(nowMs);
+      drawStack();
+      drawBrush();
+      requestAnimationFrame(tick);
+    }
+
+    window.__bioStudio = {
+      state, PROFILES, ACTIONS, LAYERS, triggerEvent, executeChosenAction, applyProfile,
+      resetSimulation, advanceSim, captureSnapshot, getSlice, inspectIndex, clearInspect,
+      setBrushWindow, displayedWinner, causalChain, entrainCircadianToHour, runHazardOnlySHY
+    };
+
+    wireControls();
+    buildGutter();
+    buildDecisionList();
+    resizeCanvases();
+    resetSimulation();
+    requestAnimationFrame(tick);
+  })();
+  </script>
+</body>
+</html>

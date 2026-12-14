@@ -28,12 +28,13 @@ def run_sealed_eval(
     policy: str,
     seeds: list[int],
     days: float,
-    burn_in_days: float = 0.5,
+    burn_in_days: float = 0.0,
+    min_age: float = 0.0,
     model: str | None = None,
     mlp_ckpt: Path | None = None,
     temperature: float = 0.0,
     flat_menu: bool = False,
-    batch_window_ticks: int = 8,
+    batch_window_ticks: int = 0,
     seed: int = 42,
 ) -> dict[str, Any]:
     node = os.environ.get("CHIMPBENCH_NODE") or shutil.which("node")
@@ -102,9 +103,10 @@ def run_sealed_eval(
                 "seeds": seeds,
                 "burnInDays": burn_in_days,
                 "days": days,
+                "minAge": min_age,
                 "phaseMenu": False,
                 "flatMenu": flat_menu,
-                "batchWindowTicks": batch_window_ticks,
+                "batchWindowTicks": 0,
                 "includeTensor": policy == "mlp",
                 "includePacket": policy == "endor",
                 "maxBatchSize": 512,
@@ -177,12 +179,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--policy", choices=["rules", "mlp", "endor"], required=True)
     p.add_argument("--model", type=str, default=None)
     p.add_argument("--mlp-ckpt", type=Path, default=Path("artifacts/v2/micro-mlp-hyp2/micro_mlp_best.pt"))
-    p.add_argument("--seeds", type=str, default="101,107,113")
+    p.add_argument("--seeds", type=str, default="211,223,227,229,233,239,241,251,257,263")
     p.add_argument("--days", type=float, default=7.0)
-    p.add_argument("--burn-in-days", type=float, default=0.5)
+    p.add_argument("--burn-in-days", type=float, default=0.0)
+    p.add_argument("--min-age", type=float, default=0.0)
     p.add_argument("--temperature", type=float, default=0.0)
-    p.add_argument("--flat-menu", action="store_true", help="ChimpBench v3 single-stage flat concrete menu")
-    p.add_argument("--batch-window-ticks", type=int, default=8, help="Max ticks to wait for batching (8 ticks = 2 forest min)")
+    p.add_argument("--flat-menu", action="store_true", help="Legacy ChimpBench v3 single-stage flat concrete menu (default: two-stage parity)")
+    p.add_argument("--batch-window-ticks", type=int, default=0, help="Deprecated (enforced 0 to prevent waiting-rest inflation & version collisions)")
     p.add_argument("--out", type=Path, required=True)
     return p.parse_args()
 
@@ -195,6 +198,7 @@ if __name__ == "__main__":
         seeds=seeds,
         days=a.days,
         burn_in_days=a.burn_in_days,
+        min_age=a.min_age,
         model=a.model,
         mlp_ckpt=a.mlp_ckpt,
         temperature=a.temperature,

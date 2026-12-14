@@ -1,0 +1,2089 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChimpBench — A Multi-Timescale Field Guide to the Mind, Body &amp; Code</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      --font-display: 'Fraunces', 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, serif;
+      --font-sans: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --motion-feedback: 140ms;
+      --motion-enter: 220ms;
+      --motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --press-scale: 0.97;
+      margin: 0;
+      background-color: var(--background);
+      color: var(--foreground);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      overflow-x: clip;
+    }
+    .font-display { font-family: var(--font-display); }
+    .font-mono { font-family: var(--font-mono); }
+    .tabular { font-variant-numeric: tabular-nums; }
+    ::selection { background: color-mix(in srgb, var(--cb-gold, var(--primary)) 28%, transparent); }
+    :focus-visible { outline: 2px solid var(--foreground); outline-offset: 2px; border-radius: 6px; }
+
+    /* Top reading bar */
+    .topbar {
+      position: sticky; top: 0; z-index: 30;
+      background: color-mix(in srgb, var(--background) 92%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .progress-rail {
+      position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
+      background: color-mix(in srgb, var(--foreground) 6%, transparent);
+    }
+    .progress-fill {
+      height: 100%; width: 14.28%;
+      background: var(--cb-gold, var(--primary));
+      transition: width var(--motion-enter) var(--motion-ease-out);
+    }
+
+    /* Editorial typography */
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+      color: var(--cb-gold, var(--primary));
+      margin: 0;
+    }
+    .chapter-title {
+      font-family: var(--font-display);
+      font-weight: 500;
+      letter-spacing: -0.025em;
+      line-height: 1.09;
+      font-size: clamp(1.95rem, 4.2vw, 2.95rem);
+      color: var(--foreground);
+      margin: 0;
+      text-wrap: balance;
+    }
+    .section-h {
+      font-family: var(--font-display);
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      font-size: clamp(1.3rem, 2.4vw, 1.65rem);
+      color: var(--foreground);
+      margin: 0;
+    }
+    .prose p {
+      margin: 0 0 1.1em 0;
+      max-width: 66ch;
+      color: var(--prose-body);
+      text-wrap: pretty;
+    }
+    .prose p.lead {
+      font-size: 17.5px;
+      line-height: 1.68;
+      color: var(--foreground);
+    }
+    .prose strong { color: var(--foreground); font-weight: 600; }
+    .prose em { font-family: var(--font-display); font-style: italic; }
+    .prose code {
+      font-family: var(--font-mono);
+      font-size: 0.84em;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: color-mix(in srgb, var(--foreground) 6%, transparent);
+      color: var(--foreground);
+    }
+
+    /* Sapolsky "Wait — why?" margin aside */
+    details.sapolsky-aside {
+      margin: 1.35rem 0;
+      max-width: 66ch;
+      border-left: 2px solid var(--cb-gold, var(--primary));
+      padding: 0.45rem 0 0.45rem 1rem;
+      background: color-mix(in srgb, var(--cb-gold, var(--primary)) 4%, transparent);
+      border-radius: 0 10px 10px 0;
+    }
+    details.sapolsky-aside > summary {
+      cursor: pointer; list-style: none; user-select: none;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      font-size: 14px; font-weight: 500; color: var(--foreground);
+    }
+    details.sapolsky-aside > summary::-webkit-details-marker { display: none; }
+    details.sapolsky-aside > summary::after {
+      content: "+";
+      font-family: var(--font-mono); font-size: 14px; color: var(--cb-gold, var(--primary));
+      flex-shrink: 0;
+    }
+    details.sapolsky-aside[open] > summary::after { content: "−"; }
+    details.sapolsky-aside .aside-body {
+      margin-top: 0.65rem; font-size: 14.5px; line-height: 1.65; color: var(--muted-foreground);
+    }
+    details.sapolsky-aside .aside-body p { margin: 0 0 0.65rem 0; color: var(--muted-foreground); }
+    details.sapolsky-aside .aside-body p:last-child { margin-bottom: 0; }
+
+    /* Interactive figure / diagram surfaces */
+    .lab-card {
+      margin: 1.75rem 0;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      background: var(--card);
+      overflow: hidden;
+    }
+    .lab-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .lab-body { padding: 18px; }
+    .lab-foot {
+      padding: 10px 18px;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--muted-foreground);
+      background: color-mix(in srgb, var(--foreground) 2%, transparent);
+    }
+
+    /* Controls */
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      min-height: 32px; padding: 4px 11px;
+      border: 1px solid var(--border); border-radius: 8px;
+      background: transparent; color: var(--muted-foreground);
+      font-size: 12.5px; font-weight: 500; cursor: pointer;
+      transition: color var(--motion-feedback) var(--motion-ease-out),
+        border-color var(--motion-feedback) var(--motion-ease-out),
+        background-color var(--motion-feedback) var(--motion-ease-out),
+        transform var(--motion-feedback) var(--motion-ease-out);
+    }
+    .btn:active { transform: scale(var(--press-scale)); }
+    .btn[aria-pressed="true"] {
+      color: var(--foreground);
+      border-color: var(--cb-gold, var(--primary));
+      background: color-mix(in srgb, var(--cb-gold, var(--primary)) 12%, transparent);
+    }
+    .btn-ink { background: var(--foreground); color: var(--background); border-color: var(--foreground); }
+    .seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .seg > button {
+      min-height: 30px; padding: 3px 10px; border: 0; background: transparent;
+      color: var(--muted-foreground); font-size: 12.5px; font-weight: 500; cursor: pointer;
+      transition: color var(--motion-feedback) var(--motion-ease-out), background-color var(--motion-feedback) var(--motion-ease-out);
+    }
+    .seg > button + button { border-left: 1px solid var(--border); }
+    .seg > button[aria-pressed="true"] {
+      color: var(--foreground);
+      background: color-mix(in srgb, var(--foreground) 10%, transparent);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .btn:hover { color: var(--foreground); border-color: var(--muted-foreground); }
+      .btn-ink:hover { opacity: 0.88; color: var(--background); }
+      .seg > button:hover { color: var(--foreground); }
+      .toc-btn:hover { color: var(--foreground); }
+      .arch-node:hover { filter: brightness(1.12); }
+    }
+
+    /* Desktop sticky chapter rail (About page pattern) */
+    .toc-rail {
+      position: sticky; top: 74px; align-self: start;
+      border-left: 1px solid var(--border);
+    }
+    .toc-btn {
+      display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 6px; align-items: baseline;
+      width: 100%; padding: 8px 8px 8px 14px; margin-left: -1px;
+      border: 0; border-left: 2px solid transparent; background: transparent;
+      text-align: left; cursor: pointer; font-size: 13px; line-height: 1.35;
+      color: var(--muted-foreground);
+      transition: color var(--motion-feedback) var(--motion-ease-out), border-color var(--motion-feedback) var(--motion-ease-out);
+    }
+    .toc-btn[aria-current="page"] {
+      border-left-color: var(--cb-gold, var(--primary));
+      color: var(--foreground);
+      font-weight: 500;
+    }
+    .toc-num { font-family: var(--font-mono); font-size: 11px; color: var(--muted-foreground); }
+    .toc-btn[aria-current="page"] .toc-num { color: var(--cb-gold, var(--primary)); }
+
+    /* Offline-safe structural layout fallbacks (so layout stays crisp even without Tailwind CDN) */
+    .guide-topbar-inner { max-width: 1160px; margin: 0 auto; padding: 0 16px; height: 54px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    @media (min-width: 640px) { .guide-topbar-inner { padding: 0 24px; } }
+    .guide-brand-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .guide-brand-sub { display: none; color: var(--muted-foreground); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    @media (min-width: 640px) { .guide-brand-sub { display: inline; } }
+    .guide-topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .guide-shell { max-width: 1160px; margin: 0 auto; padding: 32px 16px 64px; }
+    @media (min-width: 640px) { .guide-shell { padding-left: 24px; padding-right: 24px; } }
+    .guide-layout { display: grid; grid-template-columns: minmax(0, 1fr); }
+    .mobile-toc { display: block; margin-bottom: 24px; border-radius: 10px; border: 1px solid var(--border); background: var(--card); }
+    .mobile-toc > summary { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; cursor: pointer; list-style: none; font-size: 13.5px; font-weight: 500; color: var(--foreground); }
+    .mobile-toc > summary::-webkit-details-marker { display: none; }
+    .mobile-toc-grid { display: grid; gap: 4px; padding: 0 8px 8px; }
+    @media (min-width: 640px) { .mobile-toc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .toc-rail { display: none; }
+    .toc-rail ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; }
+    @media (min-width: 1280px) {
+      .mobile-toc { display: none; }
+      .toc-rail { display: block; }
+      .guide-layout { grid-template-columns: 214px minmax(0, 1fr); gap: 56px; }
+    }
+    .lab-grid-2 { display: grid; gap: 20px; align-items: start; }
+    @media (min-width: 1024px) { .lab-grid-2 { grid-template-columns: minmax(0, 1.22fr) minmax(0, 1fr); } }
+    .lab-grid-equal { display: grid; gap: 16px; }
+    @media (min-width: 768px) { .lab-grid-equal { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .forensic-grid-fallback { display: grid; gap: 12px; }
+    @media (min-width: 768px) { .forensic-grid-fallback { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (min-width: 1024px) { .forensic-grid-fallback { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    .page-turn-nav { margin-top: 48px; padding-top: 24px; border-top: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .lid-meter { position: relative; height: 16px; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); background: var(--background); }
+    .lid-bar { position: absolute; top: 0; bottom: 0; left: 0; }
+    .lid-bar-cap { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--cb-warn); opacity: 0.85; }
+
+    /* Page visibility */
+    .guide-page { display: none; scroll-margin-top: 72px; }
+    .guide-page.active { display: block; animation: pageFade var(--motion-enter) var(--motion-ease-out); }
+    body.scroll-all .guide-page {
+      display: block;
+      padding-bottom: 3.5rem;
+      margin-bottom: 3.5rem;
+      border-bottom: 1px solid var(--border);
+    }
+    body.scroll-all .page-turn-nav { display: none; }
+    @keyframes pageFade { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+
+    /* Pill tags & meters */
+    .tag {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 11px; color: var(--muted-foreground); white-space: nowrap;
+    }
+    .tag[data-tone="gold"] { color: var(--cb-gold); border-color: color-mix(in srgb, var(--cb-gold) 45%, var(--border)); }
+    .tag[data-tone="ok"] { color: var(--cb-canopy); border-color: color-mix(in srgb, var(--cb-canopy) 45%, var(--border)); }
+    .tag[data-tone="bad"] { color: var(--cb-conflict); border-color: color-mix(in srgb, var(--cb-conflict) 45%, var(--border)); }
+    .tag[data-tone="life"] { color: var(--cb-life); border-color: color-mix(in srgb, var(--cb-life) 45%, var(--border)); }
+    .meter-track { height: 7px; border-radius: 999px; background: color-mix(in srgb, var(--foreground) 9%, transparent); overflow: hidden; }
+    .meter-fill { height: 100%; border-radius: 999px; transition: width var(--motion-enter) var(--motion-ease-out); }
+    input[type="range"] { accent-color: var(--cb-gold, var(--primary)); cursor: pointer; }
+
+    /* Interactive SVG clickable zones */
+    .svg-hit { cursor: pointer; transition: opacity 150ms ease, stroke 150ms ease; }
+    .svg-hit:focus-visible { outline: 2px solid var(--foreground); }
+
+    /* Flip / Audit cards */
+    .audit-card {
+      border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+      background: color-mix(in srgb, var(--foreground) 2%, transparent);
+      cursor: pointer; text-align: left; width: 100%;
+      transition: border-color var(--motion-feedback) var(--motion-ease-out), background-color var(--motion-feedback) var(--motion-ease-out);
+    }
+    .audit-card[aria-expanded="true"] {
+      border-color: var(--cb-gold, var(--primary));
+      background: color-mix(in srgb, var(--cb-gold, var(--primary)) 5%, transparent);
+    }
+    .kv-mini { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px; padding: 7px 0; border-top: 1px solid var(--border); font-size: 13px; }
+    .kv-mini:first-child { border-top: 0; padding-top: 0; }
+    .kv-mini dt { color: var(--muted-foreground); font-family: var(--font-mono); font-size: 11.5px; }
+    .kv-mini dd { margin: 0; color: var(--foreground); overflow-wrap: anywhere; }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+      .btn:active { transform: none; }
+    }
+    @media print {
+      .topbar, .toc-rail, .mobile-toc, .page-turn-nav { display: none !important; }
+      .guide-page { display: block !important; page-break-after: always; }
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased">
+
+  <!-- STICKY TOP BOOK CHROME -->
+  <header class="topbar">
+    <div class="guide-topbar-inner max-w-[1160px] mx-auto px-4 sm:px-6 h-[54px] flex items-center justify-between gap-3">
+      <div class="guide-brand-row flex items-center gap-3 min-w-0">
+        <span class="font-display font-semibold tracking-[0.12em] text-[13px] uppercase text-[var(--foreground)] whitespace-nowrap">ChimpBench</span>
+        <span class="guide-brand-sub hidden sm:inline text-[var(--muted-foreground)] text-[13px] truncate">A Multi-Timescale Guide to the Biology, Memory &amp; Code</span>
+      </div>
+      <div class="guide-topbar-actions flex items-center gap-2 shrink-0">
+        <span id="hdr-page-pill" class="font-mono tabular text-[12px] text-[var(--muted-foreground)]">Page 1 / 7</span>
+        <button id="btn-mode-toggle" type="button" class="btn" aria-pressed="false" title="Toggle between chapter-by-chapter book pages and full scrollable book">All pages</button>
+      </div>
+    </div>
+    <div class="progress-rail" aria-hidden="true"><div id="progress-fill" class="progress-fill"></div></div>
+  </header>
+
+  <div class="guide-shell max-w-[1160px] mx-auto px-4 sm:px-6 pt-8 pb-16">
+    <!-- MOBILE CHAPTER SWITCHER -->
+    <details id="mobile-toc" class="mobile-toc xl:hidden mb-6 rounded-[10px] border border-[var(--border)] bg-[var(--card)]">
+      <summary class="flex items-center justify-between px-3.5 py-2.5 cursor-pointer list-none text-[13.5px] font-medium text-[var(--foreground)]">
+        <span id="mobile-toc-label">Page 1 of 7 · Prologue: One Second Before a Choice</span>
+        <span class="font-mono text-[12px] text-[var(--cb-gold)]">Chapters ▾</span>
+      </summary>
+      <div id="mobile-toc-list" class="mobile-toc-grid grid sm:grid-cols-2 gap-1 p-2 pt-0"></div>
+    </details>
+
+    <div class="guide-layout grid grid-cols-1 xl:grid-cols-[214px_minmax(0,1fr)] xl:gap-14">
+      <!-- DESKTOP STICKY CHAPTER RAIL -->
+      <nav aria-label="Guide chapters" class="toc-rail hidden xl:block">
+        <div class="pl-3.5 pb-2 font-mono text-[11px] uppercase tracking-[0.10em] text-[var(--muted-foreground)]">Seven Chapters</div>
+        <ol id="desktop-toc-list" class="m-0 p-0 list-none grid gap-0.5"></ol>
+        <div class="mt-6 pl-3.5 pr-2 pt-4 border-t border-[var(--border)] text-[11.5px] leading-[1.5] text-[var(--muted-foreground)]">
+          Use <kbd class="font-mono px-1 py-0.5 rounded border border-[var(--border)] text-[10.5px]">←</kbd> <kbd class="font-mono px-1 py-0.5 rounded border border-[var(--border)] text-[10.5px]">→</kbd> to turn pages, or click any diagram to inspect live code &amp; physiology.
+        </div>
+      </nav>
+
+      <!-- MAIN MULTI-PAGE CONTENT -->
+      <main id="guide-main" class="min-w-0">
+
+        <!-- =============================================================== -->
+        <!-- PAGE 1: PROLOGUE — ONE SECOND BEFORE A CHOICE                   -->
+        <!-- =============================================================== -->
+        <article class="guide-page active" data-page="1" data-title="Prologue: One Second Before a Choice" aria-labelledby="p1-h">
+          <p class="eyebrow">Chapter I · Orientation · Biology Meets Systems Architecture</p>
+          <h1 id="p1-h" class="chapter-title mt-3">One second before a chimpanzee makes a choice</h1>
+          <p class="mt-4 font-display italic text-[17px] text-[var(--muted-foreground)] max-w-[62ch]">
+            In which an adult male named Tavuni meets a Gaboon viper on the trail to a fig tree, and we zoom backward from a millisecond neural firing to a 256-token JSON packet.
+          </p>
+
+          <div class="prose mt-7">
+            <p class="lead">
+              Picture Kibale Forest, Uganda, at 9:30 in the morning. Light filters through twenty-five meters of canopy onto the mossy floor. Tavuni—an eighteen-year-old male chimpanzee, rank #3 in the West community—steps around a root buttress on his way toward a fruiting <em>Ficus</em> crown 540 meters east. Five meters ahead of his knuckles, camouflaged in leaf litter, sits a coiled Gaboon viper.
+            </p>
+            <p>
+              In the next half-second, Tavuni does something deceptively ordinary: he leaps back, clears strike range, and emits a sharp <em>alert-hoo</em> to warn the three allies behind him. Why did that happen? If you ask a neurobiologist, the honest answer is always the same three words: <strong>it depends—and you have to look across timescales.</strong>
+            </p>
+            <p>
+              One second before he jumped, visual cues fired his basolateral amygdala and dumped sympathetic catecholamines into his bloodstream. Minutes earlier, his gut was relatively empty while a ripe fig tree five hundred meters away promised 1,480 kilocalories per hour. Three hours earlier, sunlight hitting his retina entrained his circadian pacemaker and turned off sleep pressure cleanly at dawn. Weeks earlier, social grooming with bonded allies kept his chronic stress wear low enough that his prefrontal cortex hadn't shriveled under glucocorticoid toxicity. And years earlier, he grew up watching older males navigate snakes, politics, and seasonal figs.
+            </p>
+            <p>
+              Now ask the software engineer sitting beside the biologist: <em>how on earth do you build a digital chimpanzee like that without faking it?</em> Most simulations cheat in one of two ways. Either they write thousands of brittle <code>if (snake) flee()</code> rules that merely mimic primatology textbooks, or they drop a massive language model into a sandbox and burn ten seconds of verbose chain-of-thought prose per step while making up fake forest physics.
+            </p>
+            <p>
+              ChimpBench splits the universe cleanly down the middle with an immutable cryptographic wall (<code>protocolHash()</code>). On one side lives <strong>Frozen Ecological Reality</strong> (<code>src/sim/</code>): conservation-checked calories, water milliliters, a real light-entrained circadian pacemaker, four coupled hormones, demography, and the exact menu of moves physically possible right here and now—with every rule score <em>stripped out</em>. On the other side lives <strong>The Learned Mind</strong>: a single-pass neural decision model (<code>LiquidAI/d1-Omni-2B</code>), exactly <strong>four</strong> slow bio-plasticity states that the simulator doesn't track, and a personal <strong>LadybugDB</strong> graph memory—running in pure lockstep across all <strong>49 living chimpanzees</strong> from age zero, with zero silent rule fallbacks.
+            </p>
+
+            <details class="sapolsky-aside">
+              <summary>Wait — what does "score-blind" actually mean, and why is it sacred?</summary>
+              <div class="aside-body">
+                <p>Inside frozen <code>src/sim/</code>, there is a handcrafted baseline heuristic that scores every candidate move ("foraging this fig tree is worth 0.78, grooming Abelu is worth 0.41"). If you let a neural network see those scores, it doesn't learn primate ecology—it just learns to pick the biggest number, the behavioral equivalent of copying off the smart kid's exam.</p>
+                <p>So ChimpBench deletes <code>candidate.score</code> and <code>candidate.reason</code> before a single byte crosses into the decision packet. The model sees only what a real chimp could sense: its own body state, nearby trees and peers, recent vocal calls, and its own LadybugDB memory. Even the reinforcement-learning reward never peeks at the 150 field-primatology benchmark targets—it measures only the chimp's own internal homeostatic suffering.</p>
+              </div>
+            </details>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 1: SYSTEM ARCHITECTURE BLUEPRINT -->
+          <div class="lab-card" aria-label="Interactive ChimpBench architecture map">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Interactive Blueprint · Click Any Subsystem</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Two halves separated by the frozen <span class="font-mono text-[13px]">protocolHash()</span> boundary</div>
+              </div>
+              <span class="tag" data-tone="gold">6 interactive modules</span>
+            </div>
+            <div class="lab-body lab-grid-2 grid gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] items-start">
+              <div class="min-w-0">
+                <svg id="arch-svg" viewBox="0 0 640 436" class="w-full h-auto block" role="img" aria-label="Architecture diagram showing the Learned Mind above the protocolHash boundary and Frozen Reality below it">
+                  <defs>
+                    <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--cb-gold)" />
+                    </marker>
+                    <marker id="arr-canopy" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--cb-canopy)" />
+                    </marker>
+                    <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+                    </marker>
+                  </defs>
+
+                  <!-- Top band label: Controllable Mind -->
+                  <rect x="8" y="8" width="624" height="162" rx="12" fill="color-mix(in srgb, var(--cb-gold) 4%, transparent)" stroke="var(--border)" />
+                  <text x="22" y="28" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="10.5" letter-spacing="1.2">CONTROLLABLE AGENT &amp; RL LAYER (LEARNED MIND)</text>
+
+                  <!-- Mind modules -->
+                  <g class="svg-hit arch-node" data-mod="policy" tabindex="0" role="button" aria-label="Inspect d1-Omni-2B Policy">
+                    <rect x="22" y="42" width="186" height="114" rx="10" fill="var(--background)" stroke="var(--cb-gold)" stroke-width="1.6" />
+                    <text x="36" y="64" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="10">NEURAL CORTEX</text>
+                    <text x="36" y="84" fill="var(--foreground)" font-size="14" font-weight="600">d1-Omni-2B LoRA</text>
+                    <text x="36" y="103" fill="var(--muted-foreground)" font-size="11.5">Single-pass choice head</text>
+                    <text x="36" y="120" fill="var(--muted-foreground)" font-size="11.5">Shared across 49 chimps</text>
+                    <text x="36" y="140" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="10">Off-policy-safe MPO</text>
+                  </g>
+
+                  <g class="svg-hit arch-node" data-mod="slow4" tabindex="0" role="button" aria-label="Inspect 4 Slow Bio-Plasticity States">
+                    <rect x="227" y="42" width="186" height="114" rx="10" fill="var(--background)" stroke="var(--border)" stroke-width="1.4" />
+                    <text x="241" y="64" fill="var(--cb-hierarchy)" font-family="var(--font-mono)" font-size="10">4 MISSING SLOW STATES</text>
+                    <text x="241" y="84" fill="var(--foreground)" font-size="14" font-weight="600">Bio-Plasticity</text>
+                    <text x="241" y="103" fill="var(--muted-foreground)" font-size="11.5">allostatic · da + δ_av</text>
+                    <text x="241" y="120" fill="var(--muted-foreground)" font-size="11.5">eCB w_ext · PFC/Amyg</text>
+                    <text x="241" y="140" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10">Zero shadow 50-node ODE</text>
+                  </g>
+
+                  <g class="svg-hit arch-node" data-mod="ladybug" tabindex="0" role="button" aria-label="Inspect LadybugDB Memory">
+                    <rect x="432" y="42" width="186" height="114" rx="10" fill="var(--background)" stroke="var(--border)" stroke-width="1.4" />
+                    <text x="446" y="64" fill="var(--cb-life)" font-family="var(--font-mono)" font-size="10">EPISODIC GRAPH</text>
+                    <text x="446" y="84" fill="var(--foreground)" font-size="14" font-weight="600">LadybugDB + SME</text>
+                    <text x="446" y="103" fill="var(--muted-foreground)" font-size="11.5">Species · Place(x,z) · Peer</text>
+                    <text x="446" y="120" fill="var(--muted-foreground)" font-size="11.5">3rd-party SME · Hazard SHY</text>
+                    <text x="446" y="140" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10">Zero score_threat rules</text>
+                  </g>
+
+                  <!-- Middle Lockstep Bus + Protocol Hash Fence -->
+                  <g class="svg-hit arch-node" data-mod="lockstep" tabindex="0" role="button" aria-label="Inspect Lockstep Bus and Packet">
+                    <rect x="22" y="190" width="596" height="50" rx="10" fill="var(--card)" stroke="var(--cb-social)" stroke-width="1.4" />
+                    <text x="38" y="210" fill="var(--cb-social)" font-family="var(--font-mono)" font-size="10.2">PURE LOCKSTEP BUS · src/decision.ts · src/drive/loop.ts · packet-v2.ts</text>
+                    <text x="38" y="228" fill="var(--foreground)" font-size="11.2">49/49 chimps (minAge=0) · 2-stage flatMenu=false · ≤256 tok · fail-closed · 0 rules fallback</text>
+                  </g>
+
+                  <!-- Accurate directional arrows across bridge -->
+                  <!-- Policy chosen action DOWN to bus -> simbody -->
+                  <line x1="88" y1="156" x2="88" y2="188" stroke="var(--cb-gold)" stroke-width="1.6" marker-end="url(#arr-gold)" />
+                  <line x1="88" y1="240" x2="88" y2="318" stroke="var(--cb-gold)" stroke-width="1.6" marker-end="url(#arr-gold)" />
+                  <text x="96" y="177" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="8.8">action ↓</text>
+                  <text x="96" y="255" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="8.8">applyDecision ↓</text>
+
+                  <!-- Percepts & bioDelta UP from simbody -> bus -> slow4 & ladybug -->
+                  <line x1="255" y1="320" x2="255" y2="242" stroke="var(--cb-canopy)" stroke-width="1.6" marker-end="url(#arr-canopy)" />
+                  <text x="263" y="284" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="8.8">BodyPercept + menu ↑</text>
+                  <line x1="320" y1="190" x2="320" y2="158" stroke="var(--cb-canopy)" stroke-width="1.5" marker-end="url(#arr-canopy)" />
+                  <line x1="525" y1="190" x2="525" y2="158" stroke="var(--cb-canopy)" stroke-width="1.5" marker-end="url(#arr-canopy)" />
+                  <text x="328" y="177" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="8.8">bioDelta ↑</text>
+                  <text x="533" y="177" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="8.8">entities / x.seen ↑</text>
+
+                  <!-- Horizontal context arrows: LadybugDB -> 4 Slow States -> Policy -->
+                  <line x1="432" y1="99" x2="415" y2="99" stroke="var(--muted-foreground)" stroke-width="1.4" marker-end="url(#arr-muted)" />
+                  <line x1="227" y1="99" x2="210" y2="99" stroke="var(--cb-gold)" stroke-width="1.4" marker-end="url(#arr-gold)" />
+
+                  <!-- Immutable fence line -->
+                  <line x1="8" y1="264" x2="632" y2="264" stroke="var(--cb-conflict)" stroke-width="1.2" stroke-dasharray="5 4" />
+                  <rect x="216" y="255" width="208" height="18" rx="9" fill="var(--background)" stroke="var(--cb-conflict)" />
+                  <text x="320" y="267" text-anchor="middle" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="10">IMMUTABLE protocolHash() WALL</text>
+
+                  <!-- Bottom band: Frozen Simulator -->
+                  <rect x="8" y="292" width="624" height="136" rx="12" fill="color-mix(in srgb, var(--cb-canopy) 4%, transparent)" stroke="var(--border)" />
+                  <text x="22" y="310" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="10.2" letter-spacing="1.1">FROZEN REALITY (src/sim/ · src/field/ · data/targets.json — UNTOUCHED)</text>
+
+                  <g class="svg-hit arch-node" data-mod="simbody" tabindex="0" role="button" aria-label="Inspect Frozen Simulator Physiology">
+                    <rect x="22" y="320" width="286" height="94" rx="10" fill="var(--background)" stroke="var(--border)" stroke-width="1.4" />
+                    <text x="36" y="341" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="10">CONSERVED PHYSIOLOGY &amp; ENDOCRINE</text>
+                    <text x="36" y="361" fill="var(--foreground)" font-size="14" font-weight="600">src/sim/ Body &amp; Forest</text>
+                    <text x="36" y="380" fill="var(--muted-foreground)" font-size="11.5">energyLedger · hindFill · waterLedger</text>
+                    <text x="36" y="397" fill="var(--muted-foreground)" font-size="11.5">Forger 1999 + Process S · 4-state endocrine.ts</text>
+                  </g>
+
+                  <!-- Simbody telemetry -> Eval -->
+                  <line x1="308" y1="367" x2="328" y2="367" stroke="var(--muted-foreground)" stroke-width="1.4" marker-end="url(#arr-muted)" />
+
+                  <g class="svg-hit arch-node" data-mod="eval" tabindex="0" role="button" aria-label="Inspect Frozen Field Benchmark">
+                    <rect x="330" y="320" width="288" height="94" rx="10" fill="var(--background)" stroke="var(--border)" stroke-width="1.4" />
+                    <text x="344" y="341" fill="var(--cb-territory)" font-family="var(--font-mono)" font-size="10">SEALED ETHOLOGY AUDIT</text>
+                    <text x="344" y="361" fill="var(--foreground)" font-size="14" font-weight="600">150 Wild Field Targets</text>
+                    <text x="344" y="380" fill="var(--muted-foreground)" font-size="11.5">Ngogo · Kanyawara · Gombe · Taï bands</text>
+                    <text x="344" y="397" fill="var(--muted-foreground)" font-size="11.5">One-shot n≥8–10 seeds · spatial threat checks</text>
+                  </g>
+                </svg>
+              </div>
+              <div id="arch-dossier" class="rounded-[10px] border border-[var(--border)] p-4 bg-[var(--background)]"></div>
+            </div>
+            <div class="lab-foot">
+              Click any box in the diagram to inspect its exact biological analog, code files, and hard invariants.
+            </div>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 2: SAPOLSKY TIMESCALE SCRUBBER -->
+          <div class="lab-card" aria-label="Sapolsky five-timescale correspondence">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">The Sapolsky Lens · Five Timescales, One Architecture</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Rewind the clock from 1 second before a choice to an entire lifetime</div>
+              </div>
+              <div class="seg" role="group" aria-label="Choose timescale">
+                <button type="button" class="ts-btn" data-ts="1s" aria-pressed="true">1 second</button>
+                <button type="button" class="ts-btn" data-ts="mins" aria-pressed="false">Minutes</button>
+                <button type="button" class="ts-btn" data-ts="hrs" aria-pressed="false">Hours</button>
+                <button type="button" class="ts-btn" data-ts="days" aria-pressed="false">Days–Weeks</button>
+                <button type="button" class="ts-btn" data-ts="life" aria-pressed="false">Lifespan</button>
+              </div>
+            </div>
+            <div class="lab-body" id="ts-stage"></div>
+          </div>
+        </article>
+
+        <!-- =============================================================== -->
+        <!-- PAGE 2: THE BODY ALREADY LIVES IN THE FOREST                    -->
+        <!-- =============================================================== -->
+        <article class="guide-page" data-page="2" data-title="The Body Already Lives in the Forest" aria-labelledby="p2-h">
+          <p class="eyebrow">Chapter II · Frozen src/sim/ Physiology · Subtract Before You Add</p>
+          <h1 id="p2-h" class="chapter-title mt-3">The body already lives in the forest</h1>
+          <p class="mt-4 font-display italic text-[17px] text-[var(--muted-foreground)] max-w-[62ch]">
+            How we nearly built a 50-node parallel endocrine brain in Python, why it accidentally produced a chimpanzee who slept until noon, and why subtracting it saved the biology.
+          </p>
+
+          <div class="prose mt-7">
+            <p class="lead">
+              Here is a confession every computational biologist makes eventually: there is something dangerously intoxicating about drawing a fifty-node box-and-arrow diagram of the endocrine system. Look at all those hormones! Insulin, ghrelin, leptin, CCK, melatonin, orexin, prolactin, vasopressin, cortisol—159 hand-calibrated edges humming away in Python. It looks glorious on a slide.
+            </p>
+            <p>
+              There was just one tiny problem. When our two independent critics opened frozen <code>src/sim/</code> and ran read-only probes against our own simulator preset (<code>M6-W50.json</code>), they uncovered something mortifyingly obvious: <strong>the simulated chimpanzee already had a conservation-checked body running in TypeScript!</strong>
+            </p>
+            <p>
+              Look under the hood of <code>src/sim/</code>. <code>energy.ts</code> already runs an exact caloric ledger (<code>energyLedger</code>), separate foregut dry matter and slow hindgut fiber fermentation (<code>ledgerDigesta</code>—capturing Richard Wrangham's famous gut-ceiling constraint on bulky fallback leaves!), lactational gut hypertrophy, milk synthesis, and infant carrying cost. <code>water.ts</code> already balances milliliters of preformed fruit water, metabolic water, insensible respiratory loss, milk export, and evaporative heat. <code>circadian.ts</code> already integrates a full three-state <strong>Forger, Jewett &amp; Kronauer (1999)</strong> light-entrained van der Pol circadian pacemaker coupled to <strong>Borbély's Process S</strong> sleep pressure and a bistable sleep latch. And <code>endocrine.ts</code> already integrates four coupled hormone states: cortisol-like <code>c.stress</code>, adult-male testosterone-like <code>x.arousal</code> (driven by maximally swollen parous females and close-rank rivals!), oxytocin-like <code>x.affil</code>, and rapid catecholamine-like <code>x.fast</code>.
+            </p>
+            <p>
+              Building a second 50-node ODE in Python on top of that didn't give our chimp a body—it gave our chimp <strong>a hallucinated shadow body</strong> that couldn't change a single calorie of actual digestion or a single tick of sleep latching, while quietly double-counting lactation costs and drifting wildly out of phase with the sun!
+            </p>
+
+            <details class="sapolsky-aside">
+              <summary>Wait — how did the 50-node draft pass its own verification tests if it slept until noon?</summary>
+              <div class="aside-body">
+                <p>Ah—classic bench-science trap! The old verification script (<code>verify_constellation.py</code>) only ran steady-state checks at three <em>pinned</em> clock hours (11:00, 14:00, and 22:00). It never let the sun rise and set continuously for 72 hours.</p>
+                <p>The moment our critics integrated the 50-node ODE over a continuous 72-hour light-dark cycle, the wheels came off: on Day 3 at 08:00 AM—more than an hour after tropical sunrise—the prime adult still had <code>melatonin = 0.807</code> and <code>vlpo_sleep_switch = 0.967</code> (still <code>0.860</code> at 10:00 AM and <code>0.539</code> at noon!). Even worse, because <code>dawn_car</code> multiplied by <code>scn_clock</code> (which sat at its trough around dawn), elders ended up with <em>higher</em> cortisol at 6:00 PM (<code>0.220</code>) than at 8:00 AM (<code>0.180</code>)—inverting the real primate diurnal slope documented by Emery Thompson et al. (2020) in <em>PNAS</em>.</p>
+              </div>
+            </details>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 1: 72-HOUR DIURNAL COMPARISON SVG -->
+          <div class="lab-card" aria-label="72-hour circadian and cortisol comparison">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Continuous 72-Hour Audit · Measured Probe Data</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Day 3 Diurnal Sleep &amp; Cortisol: Shadow ODE vs. Reconciled <span class="font-mono text-[13px]">src/sim/</span></div>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <div class="seg" role="group" aria-label="Select physiology model">
+                  <button type="button" class="diu-model-btn" data-m="reconciled" aria-pressed="true">Reconciled src/sim/</button>
+                  <button type="button" class="diu-model-btn" data-m="old_ode" aria-pressed="false">Old 50-node shadow ODE</button>
+                </div>
+                <div class="seg" role="group" aria-label="Select age profile">
+                  <button type="button" class="diu-age-btn" data-a="prime" aria-pressed="true">Prime Adult</button>
+                  <button type="button" class="diu-age-btn" data-a="elder" aria-pressed="false">Elder Male</button>
+                </div>
+              </div>
+            </div>
+            <div class="lab-body">
+              <svg id="diurnal-svg" viewBox="0 0 720 250" class="w-full h-auto block" role="img" aria-label="24-hour Day 3 trace of sleep state and cortisol comparing the old shadow ODE against reconciled src/sim/ physiology"></svg>
+              <div id="diurnal-verdict" class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[13px]"></div>
+            </div>
+          </div>
+
+          <div class="prose mt-6">
+            <h2 class="section-h mb-3">Six biological myths our audit caught and retired</h2>
+            <p>
+              When you copy edge weights out of rodent neuroscience papers and paste them onto wild African apes, biology bites back. Nearly half of the old 159 edges (<code>77/159 = 48.4%</code>) came from rodent lab experiments rather than primate field data (<code>15.7%</code>). Click any card below to inspect what went wrong—and what real primatology says instead.
+            </p>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 2: 6 BIOLOGICAL MYTH AUDIT CARDS -->
+          <div id="myths-grid" class="lab-grid-equal grid grid-cols-1 md:grid-cols-2 gap-3 my-5"></div>
+        </article>
+
+        <!-- =============================================================== -->
+        <!-- PAGE 3: THE FOUR SLOW PLASTICITY STATES                         -->
+        <!-- =============================================================== -->
+        <article class="guide-page" data-page="3" data-title="The Four Slow Plasticity States" aria-labelledby="p3-h">
+          <p class="eyebrow">Chapter III · Agent Bio-Plasticity · Only What's Truly Missing</p>
+          <h1 id="p3-h" class="chapter-title mt-3">Four slow gears the forest doesn't turn</h1>
+          <p class="mt-4 font-display italic text-[17px] text-[var(--muted-foreground)] max-w-[62ch]">
+            Once we stopped duplicating the body, four genuinely missing slow mechanisms stood out in crystal relief—allostatic wear, near-miss prediction error, the endocannabinoid extinction lid, and the prefrontal–amygdala seesaw.
+          </p>
+
+          <div class="prose mt-7">
+            <p class="lead">
+              If frozen <code>src/sim/</code> already tracks fuel, water, sleep, and acute hormones, why do we need any biological state in the agent layer at all? Because evolution doesn't just keep a short-term thermostat; it lets <em>history sculpt the circuitry</em>. And right now, the frozen simulator's hormones decay over minutes to hours. Four crucial slower processes are absent:
+            </p>
+            <p>
+              <strong>1. Allostatic Load (Chronic Wear &amp; Tear).</strong> Stress isn't bad—if a leopard leaps from a branch, glucocorticoids and catecholamines save your life. Stress becomes toxic only when the alarm never turns off. Bruce McEwen called this cumulative multi-day toll <em>allostatic load</em>. In our reconciled design (<code>bio_memory.py</code>), excess cortisol above baseline slowly accumulates into <code>allostatic_load</code> over days, and recovers continuously through sleep and bonded ally affiliation (<code>x.affil</code>)—with <em>no</em> binary out-group shutoff.
+            </p>
+            <p>
+              <strong>2. Phasic Dopamine &amp; Near-Miss Aversion (<code>da_phasic</code> + <code>δ_aversive</code>).</strong> Here is one of neuroscience's favorite distinctions: dopamine is not about <em>liking</em> a ripe fig—it's about <em>wanting</em> and <em>surprise</em> (Reward Prediction Error: did reality beat expectation?). Just as vital, what happens when Tavuni spots a Gaboon viper and jumps away completely uninjured? His physical injury delta is zero! Without a score-blind near-miss teaching signal (<code>delta_aversive</code>), the agent would shrug and forget the viper ever existed.
+            </p>
+            <p>
+              <strong>3. The Endocannabinoid Extinction Lid (<code>w_ext</code>).</strong> Walk back down that viper trail three calm mornings in a row and see no snake. Do you <em>erase</em> the fear synapse? No! Evolution is far too paranoid for that. Instead, calm prefrontal circuits paired with endocannabinoids build an inhibitory <em>lid</em> (<code>w_ext</code>) on top of the intact fear trace (<code>w_nogo</code>). Your effective fear becomes <code>max(0, w_nogo − dlPFC · w_ext)</code>. Now watch the Sapolsky twist: the moment a rival attacks you or exhaustion hits, your dlPFC drops offline, the lid snaps open, and the old fear rushes back (<em>stress-induced renewal</em>).
+            </p>
+            <p>
+              <strong>4. Continuous dlPFC vs. Amygdala Arbitration.</strong> Amy Arnsten showed that prefrontal executive control follows an <strong>inverted-U</strong>: too drowsy, and you're foggy; moderate catecholamines, and your dlPFC shines—capable of weighing 540-meter fruit routes and third-party politics. Flood the system with terror or chronic stress, and dlPFC crashes while the amygdala climbs monotonically, handing control to fast defensive reflexes.
+            </p>
+
+            <details class="sapolsky-aside">
+              <summary>Wait — didn't the old draft wire the dorsal striatum into fear only?</summary>
+              <div class="aside-body">
+                <p>Yes! And our critique caught it: in the old 50-node graph, <code>dorsal_striatum</code> pushed <code>+0.20</code> exclusively into <code>fear_vigilance_drive</code>. In real mammals (Schwabe &amp; Wolf, 2013, <em>Trends Cogn Sci</em>), stress doesn't make the dorsal striatum a "fear node"—it shifts control from flexible, goal-directed planning toward cached stimulus–response <em>habits</em> across every behavioral domain. Our continuous dlPFC–amygdala arbitration handles that shift cleanly without fake L4-to-L3 noise.</p>
+              </div>
+            </details>
+          </div>
+
+          <!-- INTERACTIVE VISUAL: 4-STATE BIO-PLASTICITY WORKBENCH -->
+          <div class="lab-card" aria-label="Interactive 4-state bio-plasticity workbench">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Interactive Workbench · Live Equations</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Drag the levers or click a scenario to watch the Arnsten curve &amp; extinction lid respond</div>
+              </div>
+              <div class="flex flex-wrap gap-1.5">
+                <button type="button" class="btn plast-preset" data-preset="calm" aria-pressed="true">Calm morning</button>
+                <button type="button" class="btn plast-preset" data-preset="viper" aria-pressed="false">Viper near-miss</button>
+                <button type="button" class="btn plast-preset" data-preset="safe" aria-pressed="false">Safe revisits (lid)</button>
+                <button type="button" class="btn plast-preset" data-preset="renewal" aria-pressed="false">Stress renewal!</button>
+              </div>
+            </div>
+            <div class="lab-body lab-grid-equal grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
+              <!-- Sliders -->
+              <div class="grid gap-4 content-start">
+                <div>
+                  <div class="flex justify-between text-[13px] mb-1"><span>Acute threat / catecholamine (<code>x.fast</code>)</span><span id="pv-fast" class="font-mono tabular text-[var(--cb-conflict)]">0.20</span></div>
+                  <input id="sl-fast" type="range" min="0.02" max="0.98" step="0.02" value="0.20" class="w-full" />
+                </div>
+                <div>
+                  <div class="flex justify-between text-[13px] mb-1"><span>Chronic stress days (drives <code>allostatic_load</code>)</span><span id="pv-days" class="font-mono tabular text-[var(--cb-hierarchy)]">0 d</span></div>
+                  <input id="sl-days" type="range" min="0" max="14" step="1" value="0" class="w-full" />
+                </div>
+                <div>
+                  <div class="flex justify-between text-[13px] mb-1"><span>Bonded ally affiliation (<code>x.affil</code>, continuous)</span><span id="pv-affil" class="font-mono tabular text-[var(--cb-social)]">0.65</span></div>
+                  <input id="sl-affil" type="range" min="0.05" max="0.95" step="0.05" value="0.65" class="w-full" />
+                </div>
+                <div>
+                  <div class="flex justify-between text-[13px] mb-1"><span>Safe trail revisits (builds eCB <code>w_ext</code> lid)</span><span id="pv-safe" class="font-mono tabular text-[var(--cb-life)]">0</span></div>
+                  <input id="sl-safe" type="range" min="0" max="5" step="1" value="0" class="w-full" />
+                </div>
+
+                <!-- 4 live numerical readouts -->
+                <div class="pt-3 border-t border-[var(--border)] grid gap-2.5 text-[12.5px]">
+                  <div>
+                    <div class="flex justify-between mb-1"><span class="text-[var(--muted-foreground)]">1. Allostatic Load (chronic wear)</span><span id="ro-aload" class="font-mono tabular">0.14</span></div>
+                    <div class="meter-track"><div id="bar-aload" class="meter-fill" style="background:var(--cb-hierarchy); width:14%;"></div></div>
+                  </div>
+                  <div>
+                    <div class="flex justify-between mb-1"><span class="text-[var(--muted-foreground)]">2. Near-Miss Signal (<code>delta_aversive</code>)</span><span id="ro-dav" class="font-mono tabular">0.08</span></div>
+                    <div class="meter-track"><div id="bar-dav" class="meter-fill" style="background:var(--cb-conflict); width:8%;"></div></div>
+                  </div>
+                  <div>
+                    <div class="flex justify-between mb-1"><span class="text-[var(--muted-foreground)]">3. Effective Fear = <code>max(0, w_nogo − dlPFC·w_ext)</code></span><span id="ro-eff" class="font-mono tabular">0.90</span></div>
+                    <div class="lid-meter relative h-[16px] rounded-full overflow-hidden border border-[var(--border)] bg-[var(--background)]">
+                      <div id="bar-wnogo" class="lid-bar absolute inset-y-0 left-0" style="background:color-mix(in srgb, var(--cb-warn) 24%, transparent); width:60%;"></div>
+                      <div id="bar-eff" class="lid-bar absolute inset-y-0 left-0" style="background:var(--cb-warn); width:60%; transition:width 180ms ease;"></div>
+                      <div id="bar-lid" class="lid-bar absolute inset-y-0" style="left:60%; width:0%; background:color-mix(in srgb, var(--cb-life) 62%, transparent); border-left:1.5px solid var(--cb-life); transition:left 180ms ease, width 180ms ease;"></div>
+                      <div id="bar-wnogo-cap" class="lid-bar-cap absolute inset-y-0" style="left:60%;" title="Intact viper w_nogo = 1.20 (never erased)"></div>
+                    </div>
+                    <div id="lid-caption" class="text-[11.5px] text-[var(--muted-foreground)] mt-1">Intact viper trace w_nogo = 1.20; safe revisits build an eCB lid pressed down by dlPFC.</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Arnsten Inverted-U SVG -->
+              <div class="min-w-0">
+                <svg id="arnsten-svg" viewBox="0 0 420 260" class="w-full h-auto block" role="img" aria-label="Arnsten inverted-U dlPFC curve versus monotonic amygdala curve as catecholamines and stress increase"></svg>
+                <div id="arnsten-note" class="mt-2 text-[13px] text-[var(--muted-foreground)] leading-[1.55]"></div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- =============================================================== -->
+        <!-- PAGE 4: HOW A CHIMPANZEE REMEMBERS (LADYBUGDB)                  -->
+        <!-- =============================================================== -->
+        <article class="guide-page" data-page="4" data-title="How a Chimpanzee Remembers" aria-labelledby="p4-h">
+          <p class="eyebrow">Chapter IV · Episodic Graph Memory · LadybugDB, Phenology &amp; Sleep</p>
+          <h1 id="p4-h" class="chapter-title mt-3">How a chimpanzee remembers trees, snakes, and politics</h1>
+          <p class="mt-4 font-display italic text-[17px] text-[var(--muted-foreground)] max-w-[62ch]">
+            Why a 2-billion-parameter policy needs a personal graph notebook, how a single missing string threw away 42% of our fruit meals, and why sleep must forgive empty trees while never forgetting a viper.
+          </p>
+
+          <div class="prose mt-7">
+            <p class="lead">
+              Here is an engineering fact that evolution figured out fifty million years before transformers: <strong>do not store yesterday's gossip inside your permanent synaptic weights.</strong> A shared <code>d1-Omni-2B</code> LoRA policy drives all 49 chimpanzees in Kibale, yet every individual chimp lives a different life. Tavuni knows that <em>Ficus #14</em> was stripped bare an hour ago, that Abelu groomed him for twenty minutes this morning, and that Rival #1 just charged in tandem with Proxy #4.
+            </p>
+            <p>
+              That is why each chimp owns a private partition inside an embedded <strong>LadybugDB</strong> property graph. Yet when our critics audited the saved v9 and v10 databases (<code>chimp_world_model.lbdb</code>), they found four jaw-dropping bugs hiding inside our first-generation memory:
+            </p>
+            <p>
+              First, <strong>we were throwing away 42% of every fruit meal!</strong> Under <code>kernelGate = 1</code>, when a chimp walked to a tree via <code>go_to_food(tree)</code>, <code>loopGate()</code> automatically converted arrival into <code>forage(tree)</code> until satiated (<code>ended = 'full'</code>). Meanwhile, <code>ladybug_memory.py</code> had a guard that only closed an open trip if <code>ended</code> wasn't in <code>('crop-finished', 'not-possible', 'lost')</code>—forgetting <code>'full'</code>! So every single successful fruit meal hit <code>if trip_arrived: return</code> and vanished into thin air. Both saved 7-day databases contained <strong>literally zero <code>eat_fruit</code> episodes</strong>, and <code>go_to_food</code> carried a miserable mean valence of <strong>−0.736</strong> because only failed trips ever got recorded!
+            </p>
+            <p>
+              Second, <strong>intraspecific fights were poisoning home feeding grounds.</strong> Because line 640 tagged spatial sectors as <code>"danger"</code> on <code>got_injured</code>, routine social squabbles during resting or leaf-eating created <strong>21 false "danger" core sectors</strong>—causing chimps to flee their own living room! Third, <code>context_key_of()</code> crushed rich physiology into a single brittle string (<code>thirsty|day|group</code>), erasing hunger and social tension whenever mild thirst crossed a threshold. And fourth, wild chimpanzees don't treat every tree as an isolated serial number—Janmaat, Ban &amp; Boesch (2013) showed they generalize fruiting across <em>conspecific botanical species</em> and navigate via Euclidean distance maps, while Wittig et al. (2014) showed they track <em>third-party</em> social bonds (who groomed or backed up whom when neither animal was ME!).
+            </p>
+
+            <details class="sapolsky-aside">
+              <summary>Wait — how can SME (Structure-Mapping Engine) spot "my rival's ally" if frozen observe.ts hides third-party targets?</summary>
+              <div class="aside-body">
+                <p>What a catch! Frozen <code>SocialPercept</code> exposes whether a nearby peer is grooming or charging, and whether <code>toMe</code> is true—never <em>which third chimp</em> they are targeting. Without <code>(actorId, action, targetId)</code> tuples, our v11 <code>coalition_proxy_hazard</code> SME rule would starve on zero input edges.</p>
+                <p>The clean fix respects the frozen wall completely: <code>src/rl/bio-meta.ts</code> reads strictly local visible pairs where <em>both</em> actor and target sit inside the focal chimp's own line-of-sight array <code>x.seen</code>—zero omniscience, zero edits to <code>src/sim/</code>, and suddenly LadybugDB gets real <code>[:GROOMED]</code>, <code>[:SUPPORTED]</code>, and <code>[:CHARGED]</code> edges for SME triangle matching!</p>
+              </div>
+            </details>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 1: LADYBUGDB PROPERTY GRAPH EXPLORER -->
+          <div class="lab-card" aria-label="Interactive LadybugDB property graph explorer">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Redesigned LadybugDB Schema · Click Any Node</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Species phenology, Euclidean maps, hazard-only zones &amp; observable 3rd-party SME</div>
+              </div>
+              <button id="btn-show-relics" type="button" class="btn" aria-pressed="false">Show subtracted v10 relics</button>
+            </div>
+            <div class="lab-body lab-grid-2 grid gap-5 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] items-start">
+              <svg id="lb-svg" viewBox="0 0 600 310" class="w-full h-auto block" role="img" aria-label="LadybugDB property graph showing Species, Place, Hazard Zone, and Peer third-party SME triangle"></svg>
+              <div id="lb-detail" class="rounded-[10px] border border-[var(--border)] p-4 bg-[var(--background)]"></div>
+            </div>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 2: 30-NIGHT SHY SIMULATOR + LOOPGATE FIX -->
+          <div class="lab-card" aria-label="30-night sleep homeostasis and loopGate debugger">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Overnight Sleep Consolidation · Tononi &amp; Cirelli SHY</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Why SHY must protect viper hazards (≥60% floor) while letting depleted fig trees fade</div>
+              </div>
+              <div class="seg" role="group" aria-label="SHY mode">
+                <button type="button" class="shy-mode-btn" data-mode="hazard_only" aria-pressed="true">Reconciled: Hazard-only SHY</button>
+                <button type="button" class="shy-mode-btn" data-mode="uniform" aria-pressed="false">Old Draft: Uniform SHY (bug)</button>
+              </div>
+            </div>
+            <div class="lab-body lab-grid-2 grid gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] items-center">
+              <div>
+                <div class="flex items-center justify-between text-[13px] mb-2">
+                  <span>Quiet nights elapsed since encounter</span>
+                  <span id="shy-night-lbl" class="font-mono tabular text-[var(--cb-gold)]">Night 15</span>
+                </div>
+                <input id="sl-shy-nights" type="range" min="0" max="30" step="1" value="15" class="w-full mb-3" />
+                <svg id="shy-svg" viewBox="0 0 460 190" class="w-full h-auto block" role="img" aria-label="30-night decay curve comparing hazard w_nogo retention versus depleted Ficus w_go decay"></svg>
+              </div>
+              <div class="rounded-[10px] border border-[var(--border)] p-4 bg-[var(--background)] text-[13px] space-y-3">
+                <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-[var(--cb-canopy)]">Fixed _open_trip × loopGate() Meal Credit</div>
+                <div class="space-y-2 text-[var(--muted-foreground)] leading-[1.5]">
+                  <div><strong class="text-[var(--foreground)]">1.</strong> Chimp chooses <code>go_to_food(Ficus #14)</code>.</div>
+                  <div><strong class="text-[var(--foreground)]">2.</strong> On arrival, <code>loopGate()</code> silently starts <code>forage</code> until satiated (<code>ended = 'full'</code>).</div>
+                  <div class="p-2 rounded bg-[color-mix(in_srgb,var(--cb-conflict)_8%,transparent)] border border-[color-mix(in_srgb,var(--cb-conflict)_30%,transparent)]">
+                    <strong style="color:var(--cb-conflict);">Old v9/v10 bug:</strong> <code>'full'</code> omitted → <code>if trip_arrived: return</code> discarded <strong>42–43%</strong> of fruit meals → <strong>0</strong> <code>eat_fruit</code> rows, <code>−0.736</code> mean valence.
+                  </div>
+                  <div class="p-2 rounded bg-[color-mix(in_srgb,var(--cb-canopy)_8%,transparent)] border border-[color-mix(in_srgb,var(--cb-canopy)_30%,transparent)]">
+                    <strong style="color:var(--cb-canopy);">Reconciled fix:</strong> Credit open tree trip on <code>endedAction == 'forage'</code>, <code>ended == 'full'</code>, or <code>d_energy &gt; 0.01</code>, and require <code>t_kind == 'tree'</code> so ground herbs never miscredit a prior tree.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- =============================================================== -->
+        <!-- PAGE 5: INSIDE THE SILICON CORTEX                               -->
+        <!-- =============================================================== -->
+        <article class="guide-page" data-page="5" data-title="Inside the Silicon Cortex" aria-labelledby="p5-h">
+          <p class="eyebrow">Chapter V · Software Engineering · Menus, Tokens &amp; Pure Lockstep</p>
+          <h1 id="p5-h" class="chapter-title mt-3">Inside the silicon cortex: how software broke—and fixed—survival</h1>
+          <p class="mt-4 font-display italic text-[17px] text-[var(--muted-foreground)] max-w-[62ch]">
+            All the neuroendocrinology in Africa won't help a chimpanzee if a single array slice quietly deletes the "run away from the snake" button.
+          </p>
+
+          <div class="prose mt-7">
+            <p class="lead">
+              If there is one humbling lesson from ChimpBench v8 through v10, it is that subtle systems-engineering bugs masquerade effortlessly as biological mysteries. For weeks we wondered why our trained chimpanzees rarely walked more than 120 meters between fruit trees, ate only 28.5% fruit (wild band: 60–78%), and stood motionless seven centimeters from Gaboon vipers while scoring "68.4% safe."
+            </p>
+            <p>
+              The culprit wasn't a missing neuropeptide. It was <strong><code>flatMenu = true</code></strong>. To speed up RL training into one inference call per decision, v8–v10 flattened the two-stage menu (<code>Kind</code> → <code>Target</code>) into a single short list. Look at what <code>src/sim/legal.ts</code> quietly did under that flag:
+            </p>
+            <p>
+              First, on snakes, <code>facts.ts</code> maps <em>both</em> <code>alarm</code> (standing still at distance 0 m) and <code>flee</code> (running clear of the viper at 4–6 m) into <code>kind = 'escape'</code>. Under <code>flatMenu</code>, <code>escape</code> has a cap of <code>kCap = 1</code>, sorted nearest-first! Zero meters beats five meters every time—so <strong><code>flatMenu</code> silently deleted <code>flee</code> on 8 out of 9 chimps!</strong> Combined with hardcoded <code>score_threat</code> boosting <code>escape</code>, our chimps stood glued to the ground screaming <code>alarm</code> (<code>0.071 m</code> movement!) while our threat script cheerfully awarded them a passing grade.
+            </p>
+            <p>
+              Second, on foraging, <code>resourceTargetsFor()</code> samples eight fruiting trees across four distance bands (<code>&lt;150 m</code> to <code>&gt;1000 m</code>)—and then sorts them nearest-first. <code>flatMenu</code> sliced <code>res.slice(0, 3)</code>, chopping off every distant high-yield crown! Median offered tree distance collapsed from <code>581 m</code> down to <code>322 m</code> (and <code>196 m</code> in live rollouts), starving ranging and fruit share in one stroke.
+            </p>
+            <p>
+              Meanwhile, in production (<code>src/decision.ts</code> and <code>src/drive/loop.ts</code>), we refactored the live simulation to <strong>Pure Population-Wide Lockstep</strong>: 100% of living chimpanzees (<code>DRIVE_MIN_AGE = 0</code>, <code>DRIVE_BURN_IN_DAYS = 0</code>—infants and juveniles included!) run on the untruncated <strong>two-stage menu</strong> (<code>flatMenu = false</code>, <code>activityFirst = 2</code>), settled sequentially so earlier chimps' moves never trigger stale <code>decisionVersion</code> collisions, with forced one-option states handled explicitly as <code>single-legal-option</code>, <strong>zero <code>resolveByRules()</code> fallbacks</strong>, and a <strong>fail-closed clock pause</strong> if the provider ever disconnects.
+            </p>
+
+            <details class="sapolsky-aside">
+              <summary>Wait — why does a 4-year-old juvenile or a sleeping infant need pure lockstep from age zero?</summary>
+              <div class="aside-body">
+                <p>Think of <code>flatMenu</code> deleting <code>flee</code> as an accidental lesion study that severs the brainstem's escape motor output while sparing the vocal alarm pathway—the animal knows there's a viper, screams its lungs out, and never moves its feet. Leaving 22.4% of the community (every juvenile and infant under age 8) on handcrafted rules was a subtler lesion: a society where adults are learned agents while children are rule-driven puppets.</p>
+                <p>Under pure lockstep (<code>DRIVE_MIN_AGE = 0</code>), every living ape enters the exact same decision loop from tick 0. Whenever an infant riding its mother or a chimp latched asleep has literally only one physically legal move, <code>src/decision.ts</code> and <code>src/drive/loop.ts</code> apply <code>options[0]</code> directly and stamp it transparently as <code>single-legal-option</code>—never sneaking a rule heuristic in through the back door.</p>
+              </div>
+            </details>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 1: FLATMENU AUTOPSY LAB -->
+          <div class="lab-card" aria-label="Interactive flatMenu vs two-stage autopsy lab">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Forensic Software Autopsy · Live Menu Inspector</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Compare Legacy v10 <span class="font-mono text-[13px]">flatMenu=true</span> vs. Reconciled Two-Stage <span class="font-mono text-[13px]">flatMenu=false</span></div>
+              </div>
+              <div class="seg" role="group" aria-label="Choose autopsy case">
+                <button type="button" class="menu-case-btn" data-case="snake" aria-pressed="true">Case A: Gaboon Viper (5 m)</button>
+                <button type="button" class="menu-case-btn" data-case="trees" aria-pressed="false">Case B: 8 Stratified Fruit Trees</button>
+              </div>
+            </div>
+            <div class="lab-body" id="menu-autopsy-stage"></div>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 2: <=256 TOKEN PACKET + PURE LOCKSTEP PIPELINE -->
+          <div class="lab-card" aria-label="Packet budget and pure population lockstep">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Packet Hygiene &amp; Lockstep Control · src/decision.ts · src/drive/loop.ts</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">≤256-Token Post-Memory Guard &amp; Zero-Fallback Population Lockstep</div>
+              </div>
+              <div class="seg" role="group" aria-label="Toggle packet/runtime version">
+                <button type="button" class="lock-mode-btn" data-lm="new" aria-pressed="true">Reconciled Pure Lockstep</button>
+                <button type="button" class="lock-mode-btn" data-lm="old" aria-pressed="false">Legacy v10 Wrapper</button>
+              </div>
+            </div>
+            <div class="lab-body" id="lockstep-stage"></div>
+          </div>
+        </article>
+
+        <!-- =============================================================== -->
+        <!-- PAGE 6: TEACHING WITHOUT CHEATING (HOMEOSTATIC RL)              -->
+        <!-- =============================================================== -->
+        <article class="guide-page" data-page="6" data-title="Teaching Without Cheating" aria-labelledby="p6-h">
+          <p class="eyebrow">Chapter VI · Machine Learning · Homeostatic RL, Critics &amp; MPO</p>
+          <h1 id="p6-h" class="chapter-title mt-3">Teaching without cheating: how a chimp learns from its own body</h1>
+          <p class="mt-4 font-display italic text-[17px] text-[var(--muted-foreground)] max-w-[62ch]">
+            When your reward function is homeostasis, every statistical leak in your critic becomes a distortion in natural selection—from cheating cross-validation folds to asking a chimp for seventy-five days of fat.
+          </p>
+
+          <div class="prose mt-7">
+            <p class="lead">
+              How do you teach a two-billion-parameter neural network to survive in Kibale Forest without ever showing it a rule score or a benchmark target? You use the oldest reward signal on planet Earth: <strong>homeostasis</strong> (Keramati &amp; Gutkin, 2014). Every hour of future hunger, dehydration, sleep debt, thermal strain, injury, or fear hurts. Good actions reduce future physiological suffering relative to what was expected from your starting state.
+            </p>
+            <p>
+              In v8, we hit a famous mathematical landmine: <strong>potential-difference telescoping</strong>. Using raw step reward <code>D(s<sub>t−1</sub>) − D(s<sub>t</sub>)</code> telescopes over an episode to <code>+D(s<sub>t−1</sub>) − future</code>—which correlated <code>+0.374</code> with initial misery! In plain English, a starving, dehydrated chimp received a glowing positive advantage no matter how foolish its action was, while a healthy chimp got penalized for staying healthy.
+            </p>
+            <p>
+              In v9, replacing that with a continuous-time Ridge state-value critic drove initial-state confounding to zero. Terrific—until our Round 2 forensic audit looked closely inside <code>compute_critic_advantages()</code> and caught <strong>four subtle ML bugs</strong> quietly sabotaging v10:
+            </p>
+            <p>
+              First, <strong>modulo-5 cross-validation leakage</strong>: splitting folds by <code>arange(n) % 5</code> dropped adjacent transitions <code>t−1, t, t+1</code> of the exact same chimp—with overlapping 4-to-6-hour return windows!—into training and validation simultaneously, artificially inflating <code>R²</code> to <code>0.55–0.80</code>. Second, <strong>an impossible reserve target</strong>: setting <code>reserve_target = 0.75</code> on a 50,700 kcal reserve where real <code>relReserve</code> lives in <code>[−0.003, +0.013]</code> demanded <em>75 consecutive days of surplus</em>, turning <code>gut_bloat</code> into a flat penalty on every full stomach—ripe figs included! Third, <strong>omitted demographic covariates</strong>: hiding <code>lactating</code>, <code>sex</code>, <code>age</code>, and <code>acute_threat</code> from the critic meant nursing mothers (who burn 32% more energy/water) got systematically penalized with negative advantages! And fourth, <strong>variable-duration semi-MDP distortion</strong>: evaluating cost only at decision endpoints broke 11-hour overnight sleep bouts and diluted <code>death_pen = 12.0</code> by up to 100× on short pre-death steps.
+            </p>
+
+            <details class="sapolsky-aside">
+              <summary>Wait — what was wrong with MPO's tr.probs and rare_action_boost?</summary>
+              <div class="aside-body">
+                <p>Three classic off-policy RL mistakes stacked together: (1) <code>MemoryAugmentedPolicy</code> saved post-fusion, un-tempered <code>final_probs</code> into <code>tr.probs</code>, leaking symbolic priors straight into neural KL targets; (2) <code>max_train_samples = 2048</code> threw away 65–74% of freshly collected transitions, then <code>rare_action_boost</code> oversampled transitions conditioned on the <em>chosen</em> action with uniform weights <code>1.0</code> and zero importance sampling—biasing the policy gradient; and (3) <code>d1-Omni-2B</code> ran micro-batch size 1 in a Python loop, burning hours on an RTX 4090 when batching <code>≥ 8</code> cuts step time by 3–5×!</p>
+              </div>
+            </details>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 1: MODULO-5 LEAKAGE VS GROUPED CV + RESERVE RULER -->
+          <div class="lab-card" aria-label="Interactive CV leakage and reserve scale debugger">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Interactive ML Debugger · Critic Hygiene</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">1. Time-Series CV Leakage &amp; 2. The Impossible <span class="font-mono text-[13px]">0.75</span> Reserve Target</div>
+              </div>
+              <div class="seg" role="group" aria-label="Cross-validation split strategy">
+                <button type="button" class="cv-btn" data-cv="grouped" aria-pressed="true">Fixed: Grouped (world, chimp) CV</button>
+                <button type="button" class="cv-btn" data-cv="mod5" aria-pressed="false">Buggy v10: Modulo-5 CV</button>
+              </div>
+            </div>
+            <div class="lab-body grid gap-6">
+              <div>
+                <svg id="cv-svg" viewBox="0 0 680 155" class="w-full h-auto block" role="img" aria-label="Cross validation fold visualization comparing leaky modulo-5 splits against clean grouped splits"></svg>
+                <div id="cv-caption" class="mt-2 text-[13px] text-[var(--muted-foreground)]"></div>
+              </div>
+              <div class="pt-5 border-t border-[var(--border)]">
+                <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-[var(--cb-territory)] mb-2">Energy Reserve Scale Reality Check (50,700 kcal Adult Male Store)</div>
+                <svg viewBox="0 0 680 96" class="w-full h-auto block" role="img" aria-label="Scale ruler comparing actual relReserve band -0.003 to +0.013 against the impossible v10 reserve_target of 0.75">
+                  <line x1="32" y1="48" x2="648" y2="48" stroke="var(--border)" stroke-width="2" />
+                  <!-- Actual relReserve sliver -->
+                  <rect x="34" y="34" width="22" height="28" rx="4" fill="var(--cb-canopy)" />
+                  <line x1="45" y1="30" x2="45" y2="18" stroke="var(--cb-canopy)" stroke-width="1.5" />
+                  <text x="34" y="13" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="11">REAL M6-W50 relReserve: −0.003 .. +0.013 (~1%/day)</text>
+                  <!-- Impossible 0.75 target -->
+                  <circle cx="622" cy="48" r="6" fill="var(--cb-conflict)" />
+                  <line x1="622" y1="56" x2="622" y2="74" stroke="var(--cb-conflict)" stroke-width="1.5" />
+                  <text x="646" y="88" text-anchor="end" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="11">v10 reserve_target = 0.75 (+38,000 kcal ≈ 75 straight days surplus!)</text>
+                  <!-- Gap brace -->
+                  <line x1="62" y1="48" x2="612" y2="48" stroke="var(--cb-warn)" stroke-width="2.5" stroke-dasharray="4 4" />
+                  <text x="336" y="40" text-anchor="middle" fill="var(--cb-warn)" font-family="var(--font-mono)" font-size="11">res_gap pinned at ~0.74 → gut_bloat punished ripe figs &amp; leaves alike</text>
+                </svg>
+              </div>
+            </div>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 2: MPO & TRAINING PIPELINE UPGRADES -->
+          <div class="lab-card" aria-label="RL pipeline v10 vs reconciled v11 comparison">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Off-Policy-Safe MPO &amp; Training Stack · d1_rl.py · d1_omni_backend.py</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Five surgical fixes that align training with pure lockstep reality</div>
+              </div>
+            </div>
+            <div class="lab-body overflow-x-auto">
+              <table class="w-full min-w-[540px] border-collapse text-left text-[13px]">
+                <thead>
+                  <tr class="border-b border-[var(--border)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted-foreground)]">
+                    <th class="py-2 pr-3">Component</th>
+                    <th class="py-2 px-3">Legacy v10 Defect</th>
+                    <th class="py-2 pl-3">Reconciled Design Fix</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-[var(--border)]">
+                  <tr>
+                    <td class="py-2.5 pr-3 font-medium text-[var(--foreground)]">Critic Features &amp; Bout Integral</td>
+                    <td class="py-2.5 px-3 text-[var(--muted-foreground)]">Omitted <code>lactating</code>, <code>sex</code>, <code>age</code>, <code>acute_threat</code>; endpoint-only sum broke sleep bouts &amp; diluted <code>death_pen</code>.</td>
+                    <td class="py-2.5 pl-3 text-[var(--foreground)]">Add demographic/threat covariates + <code>hindFill</code>; integrate physiological cost <strong>per tick</strong> inside <code>vec-env.ts</code> with terminal bootstrap.</td>
+                  </tr>
+                  <tr>
+                    <td class="py-2.5 pr-3 font-medium text-[var(--foreground)]">MPO Action Distribution</td>
+                    <td class="py-2.5 px-3 text-[var(--muted-foreground)]">Stored un-tempered post-fusion <code>final_probs</code> in <code>tr.probs</code>; tilted single sampled action only.</td>
+                    <td class="py-2.5 pl-3 text-[var(--foreground)]">Store unfused, tempered neural <code>n_probs</code> for clean off-policy-safe KL anchoring; zero symbolic leakage into gradients.</td>
+                  </tr>
+                  <tr>
+                    <td class="py-2.5 pr-3 font-medium text-[var(--foreground)]">Data Retention &amp; Propensity</td>
+                    <td class="py-2.5 px-3 text-[var(--muted-foreground)]"><code>max_train_samples=2048</code> threw away 65–74% of data; unweighted action-conditioned <code>rare_action_boost</code>.</td>
+                    <td class="py-2.5 pl-3 text-[var(--foreground)]">Delete action-conditioned oversampling; train over full rollout transitions (or apply explicit inverse-propensity weights).</td>
+                  </tr>
+                  <tr>
+                    <td class="py-2.5 pr-3 font-medium text-[var(--foreground)]">Rollback &amp; GPU Batching</td>
+                    <td class="py-2.5 px-3 text-[var(--muted-foreground)]"><code>0.020</code> deadband kept degraded steps; batch-size-1 loop burned 4.7 GPU-h per short campaign.</td>
+                    <td class="py-2.5 pl-3 text-[var(--foreground)]">Tighten rollback deadband to <code>0.002</code>; batch <code>_forward_2b_logits</code> (<code>bs ≥ 8</code>) for ≥3× RTX 4090 speedup.</td>
+                  </tr>
+                  <tr>
+                    <td class="py-2.5 pr-3 font-medium text-[var(--foreground)]">Demographic Coverage</td>
+                    <td class="py-2.5 px-3 text-[var(--muted-foreground)]">Trained on <code>minAge=8</code>, leaving 22.4% (infants/juveniles) untrained on <code>nurse</code> &amp; maternal <code>follow</code>.</td>
+                    <td class="py-2.5 pl-3 text-[var(--foreground)]">Train with <code>minAge=0</code> &amp; <code>burnInDays=0</code> matching production pure lockstep (plus audit the <code>seed 29</code> mortality cliff).</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </article>
+
+        <!-- =============================================================== -->
+        <!-- PAGE 7: HONEST SCIENCE & THE ROAD AHEAD                         -->
+        <!-- =============================================================== -->
+        <article class="guide-page" data-page="7" data-title="Honest Science &amp; The Road Ahead" aria-labelledby="p7-h">
+          <p class="eyebrow">Chapter VII · Epilogue · Explain the Number &amp; Subtract–Fix–Build</p>
+          <h1 id="p7-h" class="chapter-title mt-3">Honest science, frozen cages, and what comes next</h1>
+          <p class="mt-4 font-display italic text-[17px] text-[var(--muted-foreground)] max-w-[62ch]">
+            Every scientist's most humbling duty is separating a genuine discovery from a measurement artifact—and separating bugs in the brain from limits of the cage.
+          </p>
+
+          <div class="prose mt-7">
+            <p class="lead">
+              If Robert Sapolsky were standing at the chalkboard at the end of a long semester on behavioral biology, he would smile crookedly, put down the chalk, and say: <em>"And now, before you publish a press release claiming your digital chimpanzee has mastered primate warfare, go check the denominator."</em>
+            </p>
+            <p>
+              In ChimpBench, checking the denominator changed everything. It showed us that v10's shining Dev score (<code>−0.1161</code>) actually <em>regressed</em> on the 7-day sealed exam (from <code>8P/11F</code> down to <code>6P/12F</code>) because <code>tier1Score</code> double-counted grooming and gave zero weight to fruit share or party size, while raising sampling temperature from <code>0.85</code> to <code>0.92</code> generated most of the Dev bump zero-shot. It showed us that testing three seeds (<code>[101, 107, 113]</code>) repeatedly—while overlapping two of them inside <code>THREAT_SEEDS</code>—blew up confidence intervals by <code>t = 4.303</code> and eroded held-out validity. And it taught us to distinguish what our <strong>controllable agent</strong> can fix right now from the <strong>structural ceilings</strong> baked into frozen <code>src/sim/</code> and <code>M6-W50.json</code>.
+            </p>
+            <p>
+              Click any headline number below to read the forensic autopsy, then browse the strictly ordered <strong>Subtract → Fix → Build</strong> roadmap that governs everything we ship next.
+            </p>
+
+            <details class="sapolsky-aside">
+              <summary>Wait — why does n = 3 seeds fail so spectacularly when wild field studies also watch small troops?</summary>
+              <div class="aside-body">
+                <p>Ask any primatologist who spent a decade in Gombe or Kibale: when your sample size is three social worlds, the Student-<em>t</em> multiplier explodes to <code>t<sub>0.975, 2</sub> = 4.303</code>! A real 15% lift disappears into statistical fog ("inconclusive"), while a lucky fluke on one seed masquerades as genius. Moving to a fresh, one-shot sealed split of <code>n = 8–10</code> unseen seeds cuts confidence-interval width by <strong>3.47×</strong>—turning coin flips back into falsifiable science.</p>
+              </div>
+            </details>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 1: "EXPLAIN THE NUMBER" FORENSIC SCORECARD -->
+          <div class="my-6">
+            <div class="eyebrow mb-2">Interactive Forensic Scorecard · Click Any Headline Metric</div>
+            <div id="forensic-grid" class="forensic-grid-fallback grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+          </div>
+
+          <!-- INTERACTIVE VISUAL 2: SUBTRACT -> FIX -> BUILD ROADMAP + FROZEN CEILINGS -->
+          <div class="lab-card" aria-label="Prioritized three-phase roadmap and frozen boundary ceilings">
+            <div class="lab-head">
+              <div>
+                <div class="eyebrow">Reconciled Engineering Roadmap · Zero Frozen Edits</div>
+                <div class="text-[14.5px] font-medium text-[var(--foreground)] mt-0.5">Strictly ordered: Subtract First → Fix Broken Mechanics → Build High-Impact Additions</div>
+              </div>
+              <div class="seg" role="group" aria-label="Filter roadmap phase">
+                <button type="button" class="rm-btn" data-phase="all" aria-pressed="true">All</button>
+                <button type="button" class="rm-btn" data-phase="p1" aria-pressed="false">1. Subtract</button>
+                <button type="button" class="rm-btn" data-phase="p2" aria-pressed="false">2. Fix</button>
+                <button type="button" class="rm-btn" data-phase="p3" aria-pressed="false">3. Build</button>
+                <button type="button" class="rm-btn" data-phase="frozen" aria-pressed="false">Frozen Ceilings</button>
+              </div>
+            </div>
+            <div class="lab-body" id="roadmap-stage"></div>
+          </div>
+
+          <div class="prose mt-7 pt-6 border-t border-[var(--border)]">
+            <h2 class="section-h mb-3">Coda: Watch the whole cascade breathe</h2>
+            <p>
+              Science is rarely a straight march from ignorance to perfection; it is mostly the unglamorous, joyful work of discovering where your beautiful theory doesn't match the animal in front of you—and having the discipline to strip away what doesn't belong. What remains in ChimpBench is leaner, truer to wild chimpanzees, and far more honest: one conserved body in <code>src/sim/</code>, four slow plasticity states that actually earn their keep, an entity-and-species graph that remembers fruit trees and third-party alliances without faking threat rules, an untruncated two-stage menu that never deletes <code>flee</code>, and forty-nine chimpanzees walking through Kibale together in pure lockstep.
+            </p>
+            <p class="text-[14px] text-[var(--muted-foreground)]">
+              Want to poke Tavuni, Sanaki, Fumbira, or Nkeru yourself and watch all five layers move on one live clock? Open the companion interactive studio: <code>bio_stripchart_chimp_studio.html</code>.
+            </p>
+          </div>
+        </article>
+
+        <!-- PAGE-TURN BOOK FOOTER -->
+        <nav class="page-turn-nav mt-12 pt-6 border-t border-[var(--border)] flex items-center justify-between gap-4" aria-label="Chapter pagination">
+          <button id="btn-prev-page" type="button" class="btn">← Previous</button>
+          <span id="foot-page-indicator" class="font-mono tabular text-[12px] text-[var(--muted-foreground)]">Chapter 1 of 7</span>
+          <button id="btn-next-page" type="button" class="btn btn-ink">Next Chapter →</button>
+        </nav>
+
+      </main>
+    </div>
+  </div>
+
+  <script>
+  (function () {
+    "use strict";
+
+    // =========================================================================
+    // 1. STANDALONE THEME & KIBALE DATA PALETTE (DARK + LIGHT + HOST-SAFE)
+    // =========================================================================
+    const colorProbe = document.createElement("canvas");
+    colorProbe.width = 1; colorProbe.height = 1;
+    const colorProbeCtx = colorProbe.getContext("2d", { willReadFrequently: true });
+    function cssColorLuminance(cssStr) {
+      try {
+        colorProbeCtx.clearRect(0, 0, 1, 1);
+        colorProbeCtx.fillStyle = "#0a0a0b";
+        colorProbeCtx.fillStyle = cssStr;
+        colorProbeCtx.fillRect(0, 0, 1, 1);
+        const d = colorProbeCtx.getImageData(0, 0, 1, 1).data;
+        return (0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2]) / 255;
+      } catch (_e) {
+        return 0.05;
+      }
+    }
+
+    function applyThemeTokens() {
+      const rootStyle = getComputedStyle(document.documentElement);
+      const hasHostBg = Boolean(rootStyle.getPropertyValue("--background").trim());
+      if (!hasHostBg) {
+        const dark = !(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+        const base = dark ? {
+          "--background": "#0a0a0b", "--card": "#101012", "--border": "rgba(255,255,255,0.10)",
+          "--foreground": "#f2f2f3", "--muted-foreground": "#94949c", "--prose-body": "#cbcbd1",
+          "--primary": "#e2bf79", "--primary-foreground": "#0a0a0b"
+        } : {
+          "--background": "#fafaf9", "--card": "#ffffff", "--border": "rgba(24,24,27,0.14)",
+          "--foreground": "#18181b", "--muted-foreground": "#575760", "--prose-body": "#2e2e34",
+          "--primary": "#8a6a22", "--primary-foreground": "#ffffff"
+        };
+        for (const [k, v] of Object.entries(base)) document.body.style.setProperty(k, v);
+      } else {
+        for (const k of ["--background", "--card", "--border", "--foreground", "--muted-foreground", "--primary", "--primary-foreground"]) {
+          document.body.style.removeProperty(k);
+        }
+      }
+      const cs = getComputedStyle(document.body);
+      const bg = cs.getPropertyValue("--background").trim() || "#0a0a0b";
+      const isLight = cssColorLuminance(bg) > 0.5 || document.documentElement.classList.contains("light");
+      if (hasHostBg) {
+        document.body.style.setProperty("--prose-body", isLight ? "#2e2e34" : "#cbcbd1");
+      }
+      const cb = isLight ? {
+        "--cb-gold": "#9a7325", "--cb-conflict": "#c8463b", "--cb-territory": "#c25c2d", "--cb-warn": "#a96a1c",
+        "--cb-life": "#2b72b5", "--cb-social": "#b24e7c", "--cb-hierarchy": "#7254c2", "--cb-weather": "#586f88", "--cb-canopy": "#1e825e"
+      } : {
+        "--cb-gold": "#e2bf79", "--cb-conflict": "#ef7266", "--cb-territory": "#ea8b60", "--cb-warn": "#e9a557",
+        "--cb-life": "#74b9f2", "--cb-social": "#e79bbd", "--cb-hierarchy": "#b39af5", "--cb-weather": "#9aadc2", "--cb-canopy": "#2ea57a"
+      };
+      for (const [k, v] of Object.entries(cb)) document.body.style.setProperty(k, v);
+    }
+    applyThemeTokens();
+    if (window.matchMedia) {
+      const mqLight = window.matchMedia("(prefers-color-scheme: light)");
+      if (mqLight.addEventListener) mqLight.addEventListener("change", applyThemeTokens);
+    }
+    if (typeof MutationObserver !== "undefined") {
+      new MutationObserver(applyThemeTokens).observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+    }
+
+    function esc(s) {
+      return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    // =========================================================================
+    // 2. MULTI-PAGE BOOK NAVIGATION (7 CHAPTERS + SCROLL-ALL MODE)
+    // =========================================================================
+    const PAGES = Array.from(document.querySelectorAll(".guide-page")).map(el => ({
+      num: Number(el.dataset.page),
+      title: el.dataset.title,
+      el
+    }));
+    const ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII"];
+    let currentPage = 1;
+    let scrollAll = false;
+
+    function buildToc() {
+      const desk = document.getElementById("desktop-toc-list");
+      const mob = document.getElementById("mobile-toc-list");
+      desk.innerHTML = PAGES.map(p =>
+        `<li><button type="button" class="toc-btn" data-go="${p.num}" aria-current="${p.num === 1 ? "page" : "false"}">` +
+        `<span class="toc-num">${ROMAN[p.num]}</span><span>${esc(p.title)}</span></button></li>`
+      ).join("");
+      mob.innerHTML = PAGES.map(p =>
+        `<button type="button" class="btn justify-start text-left w-full" data-go="${p.num}" aria-pressed="${p.num === 1}">` +
+        `<span class="font-mono text-[11px] text-[var(--cb-gold)]">${ROMAN[p.num]}</span><span class="truncate">${esc(p.title)}</span></button>`
+      ).join("");
+      document.querySelectorAll("[data-go]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const n = Number(btn.dataset.go);
+          if (scrollAll) {
+            setCurrentPage(n, false);
+            PAGES[n - 1].el.scrollIntoView({ behavior: "smooth", block: "start" });
+          } else {
+            setCurrentPage(n, true);
+          }
+          document.getElementById("mobile-toc").open = false;
+        });
+      });
+    }
+
+    function setCurrentPage(num, scrollTop) {
+      currentPage = Math.max(1, Math.min(PAGES.length, num));
+      for (const p of PAGES) p.el.classList.toggle("active", p.num === currentPage);
+      document.querySelectorAll("#desktop-toc-list .toc-btn").forEach(b => {
+        const on = Number(b.dataset.go) === currentPage;
+        b.setAttribute("aria-current", on ? "page" : "false");
+      });
+      document.querySelectorAll("#mobile-toc-list [data-go]").forEach(b => {
+        b.setAttribute("aria-pressed", String(Number(b.dataset.go) === currentPage));
+      });
+      const active = PAGES[currentPage - 1];
+      document.getElementById("hdr-page-pill").textContent = scrollAll ? "Full Book · 7 Chapters" : `Page ${currentPage} / ${PAGES.length}`;
+      document.getElementById("mobile-toc-label").textContent = `Page ${currentPage} of ${PAGES.length} · ${active.title}`;
+      document.getElementById("progress-fill").style.width = `${(currentPage / PAGES.length) * 100}%`;
+      document.getElementById("foot-page-indicator").textContent = `Chapter ${ROMAN[currentPage]} of ${ROMAN[PAGES.length]}`;
+
+      const prevBtn = document.getElementById("btn-prev-page");
+      const nextBtn = document.getElementById("btn-next-page");
+      if (currentPage === 1) {
+        prevBtn.disabled = true; prevBtn.style.opacity = "0.4"; prevBtn.textContent = "← Start of Guide";
+      } else {
+        prevBtn.disabled = false; prevBtn.style.opacity = "1"; prevBtn.textContent = `← ${PAGES[currentPage - 2].title}`;
+      }
+      if (currentPage === PAGES.length) {
+        nextBtn.textContent = "Back to Chapter I ↺";
+      } else {
+        nextBtn.textContent = `Next: ${PAGES[currentPage].title} →`;
+      }
+
+      if (history.replaceState) history.replaceState(null, "", `#page-${currentPage}`);
+      if (scrollTop && !scrollAll) window.scrollTo({ top: 0, behavior: "instant" });
+    }
+
+    document.getElementById("btn-prev-page").addEventListener("click", () => { if (currentPage > 1) setCurrentPage(currentPage - 1, true); });
+    document.getElementById("btn-next-page").addEventListener("click", () => {
+      setCurrentPage(currentPage === PAGES.length ? 1 : currentPage + 1, true);
+    });
+    document.getElementById("btn-mode-toggle").addEventListener("click", ev => {
+      scrollAll = !scrollAll;
+      document.body.classList.toggle("scroll-all", scrollAll);
+      ev.currentTarget.setAttribute("aria-pressed", String(scrollAll));
+      ev.currentTarget.textContent = scrollAll ? "Page view" : "All pages";
+      setCurrentPage(currentPage, false);
+    });
+    window.addEventListener("keydown", ev => {
+      const tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
+      if (scrollAll || tag === "input" || tag === "textarea" || tag === "select") return;
+      if (ev.key === "ArrowRight" && currentPage < PAGES.length) { ev.preventDefault(); setCurrentPage(currentPage + 1, true); }
+      else if (ev.key === "ArrowLeft" && currentPage > 1) { ev.preventDefault(); setCurrentPage(currentPage - 1, true); }
+    });
+
+    // =========================================================================
+    // 3. PAGE 1 INTERACTIVES: ARCHITECTURE BLUEPRINT + TIMESCALE SCRUBBER
+    // =========================================================================
+    const ARCH_MODS = {
+      policy: {
+        badge: "Neural Cortex", tone: "gold", title: "LiquidAI/d1-Omni-2B LoRA Policy",
+        bio: "Analogous to fast cortical decision integration: evaluates the concrete legal options in one parallel pass rather than spinning in slow verbal chain-of-thought.",
+        files: "training/v2/d1_omni_backend.py · training/v2/d1_rl.py",
+        contract: "Reads ≤256-token chimp-v2 packet; outputs softmax probabilities over legal options. Parameter-shared across all 49 living chimps (minAge=0).",
+        forbidden: "NEVER sees candidate.score, candidate.reason, or held-out field validation targets."
+      },
+      slow4: {
+        badge: "4 Missing Slow States", tone: "life", title: "Lean Bio-Plasticity Layer (No 50-Node Shadow ODE)",
+        bio: "Tracks ONLY the four cumulative brain/plasticity states absent from frozen src/sim/: allostatic_load, da_phasic + delta_aversive (near-miss learning), eCB w_ext extinction lid, and continuous dlPFC-vs-amygdala arbitration.",
+        files: "src/rl/bio-meta.ts · proposed training/v2/bio_memory.py",
+        contract: "Reads BodyPercept directly from src/sim/—zero duplicate metabolic, circadian, or osmotic ODEs.",
+        forbidden: "NEVER duplicates src/sim/ physiology or double-counts maternal lactation costs."
+      },
+      ladybug: {
+        badge: "Episodic Graph", tone: "life", title: "Per-Chimp LadybugDB (Species · Space · Observable SME)",
+        bio: "Private autobiographical memory per chimp: botanical Species phenology (Janmaat 2013), Euclidean (x,z) route-rate maps, hazard-only spatial zones, observable third-party SME coalition triangles, and hazard-only overnight SHY.",
+        files: "training/v2/ladybug_memory.py",
+        contract: "Fixes _open_trip × loopGate() fruit credit; injects bounded summaries BEFORE the 256-token cap.",
+        forbidden: "ZERO hardcoded score_threat logit overrides, ZERO 1D context_key_of buckets, ZERO intraspecific fight 'danger' tags."
+      },
+      lockstep: {
+        badge: "Pure Lockstep Bus", tone: "ok", title: "Population-Wide Two-Stage Lockstep",
+        bio: "Ensures every single living individual—infants, juveniles, mothers, elders—chooses through the model at the exact same ecological clock tick, without silent rule puppets stepping in.",
+        files: "src/decision.ts · src/drive/loop.ts · src/drive/world.ts · src/kernel/packet-v2.ts",
+        contract: "DRIVE_MIN_AGE = 0, DRIVE_BURN_IN_DAYS = 0, two-stage flatMenu = false (keeps 8 trees + separates Flee from Alarm), explicit single-legal-option handling.",
+        forbidden: "ZERO resolveByRules() fallbacks: provider disconnects or errors pause the simulation clock fail-closed."
+      },
+      simbody: {
+        badge: "Frozen Reality", tone: "ok", title: "src/sim/ Conserved Physiology & Ecology",
+        bio: "Owns real metabolic conservation (energyLedger + Wrangham hindFill), waterLedger, Forger (1999) light-entrained circadian pacemaker + Borbély Process S latch, and 4 coupled endocrine states (stress, arousal, affil, fast).",
+        files: "src/sim/energy.ts · water.ts · circadian.ts · endocrine.ts · observe-state.ts",
+        contract: "Enforces physical consequences, interrupts bouts on rival charges or storms, and exposes score-blind BodyPercept + OptionValue (kcalH, company).",
+        forbidden: "STRICTLY FROZEN under protocolHash()—zero edits permitted during agent training or evaluation."
+      },
+      eval: {
+        badge: "Sealed Ethology Audit", tone: "bad", title: "150 Wild Chimpanzee Field Bands & Threat Trials",
+        bio: "Published empirical ranges from Ngogo, Kanyawara, Gombe, and Taï covering activity budgets, fruit share, party size, ranging, dominance steepness, grooming reciprocity, and threat responses.",
+        files: "data/targets.json · src/compare/ · src/rl/closed-loop-threats.ts",
+        contract: "Fresh one-shot n≥8–10 sealed seed set (zero overlap with dev/threats), spatial escape >= +8 m on snakes, net approach <= -5 m on large-party playbacks.",
+        forbidden: "NEVER inspected iteratively to tune hyperparameters or leaked into RL rewards."
+      }
+    };
+
+    function renderArchDossier(modId) {
+      const m = ARCH_MODS[modId] || ARCH_MODS.policy;
+      document.querySelectorAll("#arch-svg .arch-node rect").forEach(r => { r.setAttribute("stroke-width", "1.4"); });
+      const activeNode = document.querySelector(`#arch-svg .arch-node[data-mod="${modId}"] rect`);
+      if (activeNode) activeNode.setAttribute("stroke-width", "2.6");
+      document.getElementById("arch-dossier").innerHTML = `
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <span class="tag" data-tone="${m.tone}">${esc(m.badge)}</span>
+          <span class="font-mono text-[11px] text-[var(--muted-foreground)]">selected module</span>
+        </div>
+        <h3 class="m-0 font-display text-[18px] font-medium text-[var(--foreground)]">${esc(m.title)}</h3>
+        <p class="mt-2 mb-3 text-[13.5px] leading-[1.6] text-[var(--muted-foreground)]">${esc(m.bio)}</p>
+        <dl class="m-0">
+          <div class="kv-mini"><dt>Files</dt><dd class="font-mono text-[12px]">${esc(m.files)}</dd></div>
+          <div class="kv-mini"><dt>Contract</dt><dd>${esc(m.contract)}</dd></div>
+          <div class="kv-mini"><dt>Hard Rule</dt><dd style="color:var(--cb-conflict);">${esc(m.forbidden)}</dd></div>
+        </dl>
+      `;
+    }
+    document.querySelectorAll("#arch-svg .arch-node").forEach(g => {
+      g.addEventListener("click", () => renderArchDossier(g.dataset.mod));
+      g.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); renderArchDossier(g.dataset.mod); } });
+    });
+    renderArchDossier("policy");
+
+    const TIMESCALES = {
+      "1s": {
+        sapolsky: "One second before the leap",
+        bio: "Visual recognition of the Gaboon viper at 5 meters triggers the sensory thalamus and basolateral amygdala. Sympathetic catecholamines (<code>x.fast</code>) surge instantly; dlPFC yields to reflexive survival arbitration; zero-injury near-miss firing stamps <code>delta_aversive</code> onto the trail.",
+        code: "<code>src/sim/observe.ts</code> emits the viper stimulus; <code>src/sim/endocrine.ts</code> fires <code>endoKick()</code>; <code>src/drive/loop.ts</code> builds an untruncated two-stage menu preserving both <code>Flee</code> and <code>Alarm</code>; <code>d1-Omni-2B</code> selects spatial evasion in a single forward pass."
+      },
+      mins: {
+        sapolsky: "Minutes before the encounter",
+        bio: "Gut stretch (<code>gutFill</code>) and slow hindgut fiber load (<code>hindFill</code>) tell the chimp whether bulky leaves are choking digestion; preformed water in ripe figs hydrates plasma osmolality; CRH → ACTH → adrenal synthesis peaks cortisol 15–30 minutes after an acute scare; grooming lifts <code>x.affil</code>.",
+        code: "<code>src/sim/energy.ts</code> and <code>water.ts</code> conserve calories and milliliters per 15-second tick; <code>packet-v2.ts</code> exposes <code>OptionValue.kcalH</code>, <code>company</code>, and <code>hindFill</code> inside ≤256 tokens; fixed <code>_open_trip</code> credits completed <code>loopGate()</code> fruit meals."
+      },
+      hrs: {
+        sapolsky: "Hours before (the diurnal clock & sleep)",
+        bio: "Canopy-filtered sunlight entrains the Forger (1999) circadian pacemaker (<code>cx</code>), keeping Borbély Process S sleep pressure low all morning and flipping the sleep latch cleanly ON at dusk. In wild primates (and <code>endocrine.ts</code>'s optional stage-E4d <code>endoRhythm</code> switch, currently <code>0</code> in frozen <code>M6-W50</code>), cortisol peaks around waking and declines smoothly through afternoon. Overnight SHY sweeps away noise while protecting hazard traces.",
+        code: "<code>src/sim/circadian.ts</code> runs Forger + Process S (zero broken Python 08:00 melatonin=0.81); <code>ladybug_memory.py</code> runs overnight Cypher sleep consolidation with a ≥60% floor strictly on hazard <code>w_nogo</code>."
+      },
+      days: {
+        sapolsky: "Days to weeks before (allostasis & phenology)",
+        bio: "Repeated unresolved stress accumulates slowly into <code>allostatic_load</code> (remodeling dlPFC/hippocampal brakes) while continuous sleep and ally affiliation unwind it. Safe trail revisits layer an endocannabinoid extinction lid (<code>w_ext</code>) over intact fear. Botanical <em>Ficus</em> crops ripen and deplete across conspecific crowns.",
+        code: "<code>bio_memory.py</code> integrates <code>allostatic_load</code> and <code>w_ext</code>; LadybugDB links <code>Place → [:BELONGS_TO] → Species</code> for phenological generalization and matches observable third-party <code>Peer</code> edges via SME."
+      },
+      life: {
+        sapolsky: "Years before (ontogeny, lactation & aging)",
+        bio: "Juveniles learn by following mothers and nursing; adolescent males experience surging arousal; maximally swollen parous females drive male testosterone and large mixed-sex parties; lactating mothers pay a real +32% caloric/water draw (without rodent cortisol flattening); elders keep morning &gt; evening cortisol with a gentler afternoon decline.",
+        code: "<code>src/drive/world.ts</code> enforces <code>DRIVE_MIN_AGE = 0</code> (49/49 chimps on model from tick 0); <code>bio-meta.ts</code> exports <code>age</code>, <code>sex</code>, <code>lactating</code>, <code>swelling</code>, and <code>rankOrder</code> to both the policy and the grouped-CV critic."
+      }
+    };
+
+    function renderTimescale(k) {
+      const t = TIMESCALES[k] || TIMESCALES["1s"];
+      document.querySelectorAll(".ts-btn").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.ts === k)));
+      document.getElementById("ts-stage").innerHTML = `
+        <div class="font-display italic text-[17px] text-[var(--cb-gold)] mb-3">"${esc(t.sapolsky)}…"</div>
+        <div class="lab-grid-equal grid gap-4 md:grid-cols-2 text-[14px] leading-[1.65]">
+          <div class="p-3.5 rounded-[10px] border border-[var(--border)] bg-[var(--background)]">
+            <div class="font-mono text-[11px] uppercase tracking-[0.08em] mb-1.5" style="color:var(--cb-canopy);">Biological Reality</div>
+            <div class="text-[var(--prose-body)]">${t.bio}</div>
+          </div>
+          <div class="p-3.5 rounded-[10px] border border-[var(--border)] bg-[var(--background)]">
+            <div class="font-mono text-[11px] uppercase tracking-[0.08em] mb-1.5" style="color:var(--cb-life);">Software &amp; ML Machinery</div>
+            <div class="text-[var(--prose-body)]">${t.code}</div>
+          </div>
+        </div>
+      `;
+    }
+    document.querySelectorAll(".ts-btn").forEach(b => b.addEventListener("click", () => renderTimescale(b.dataset.ts)));
+    renderTimescale("1s");
+
+    // =========================================================================
+    // 4. PAGE 2 INTERACTIVES: 72-HOUR DIURNAL SVG + 6 BIOLOGICAL MYTHS
+    // =========================================================================
+    let diuModel = "reconciled", diuAge = "prime";
+    function renderDiurnalChart() {
+      const svg = document.getElementById("diurnal-svg");
+      const padL = 44, padR = 20, padT = 22, padB = 34, W = 720, H = 250;
+      const pw = W - padL - padR, ph = H - padT - padB;
+      const xOf = h => padL + (h / 24) * pw;
+      const yOf = v => padT + (1 - v) * ph;
+
+      const hrs = [];
+      for (let h = 0; h <= 24; h += 0.5) hrs.push(h);
+
+      const sleepPts = [], cortPts = [];
+      for (const h of hrs) {
+        let slp, cort;
+        if (diuModel === "old_ode") {
+          // Measured Day-3 continuous probe of bio_constellation_graph.json!
+          if (h < 6) slp = 0.98;
+          else if (h <= 8) slp = 0.98 - 0.013 * (h - 6) / 2;       // 0.967 at 08:00!
+          else if (h <= 10) slp = 0.967 - 0.107 * (h - 8) / 2;     // 0.860 at 10:00!
+          else if (h <= 12) slp = 0.860 - 0.321 * (h - 10) / 2;    // 0.539 at 12:00!
+          else if (h <= 15) slp = 0.539 - 0.39 * (h - 12) / 3;
+          else if (h <= 19) slp = 0.15 + 0.08 * (h - 15) / 4;
+          else slp = 0.23 + 0.74 * Math.min(1, (h - 19) / 2.2);
+
+          if (diuAge === "elder") {
+            // Inverted elder diurnal slope: 0.180 at 08:00 < 0.220 at 18:00!
+            cort = 0.175 + 0.045 * Math.sin(Math.max(0, (h - 6) / 14) * Math.PI * 0.68);
+          } else {
+            // Suppressed dawn CAR (~0.145 at 08:00)
+            cort = 0.140 + 0.055 * Math.exp(-Math.pow((h - 14) / 5.5, 2));
+          }
+        } else {
+          // Reconciled src/sim/ Forger (1999) + Process S + endoRhythm
+          if (h < 6.2) slp = 0.92;
+          else if (h < 6.6) slp = 0.92 - 0.82 * (h - 6.2) / 0.4;
+          else if (h < 19.8) slp = 0.10 + 0.42 * ((h - 6.6) / 13.2);
+          else if (h < 20.5) slp = 0.52 + 0.42 * ((h - 19.8) / 0.7);
+          else slp = 0.94;
+
+          if (diuAge === "elder") {
+            // Emery Thompson 2020: higher afternoon floor, flatter decline, STILL 08:00 > 18:00!
+            cort = 0.31 + 0.17 * Math.exp(-Math.pow((h - 7.6) / 3.8, 2)) + 0.04 * Math.max(0, Math.min(1, (h - 10) / 8)) * (h < 20 ? 1 : 0.2);
+          } else {
+            // Crisp dawn awakening peak (~0.42 at 07:30-08:00) declining smoothly to ~0.22 at 18:00
+            cort = 0.20 + 0.24 * Math.exp(-Math.pow((h - 7.6) / 3.4, 2));
+          }
+        }
+        sleepPts.push(`${xOf(h).toFixed(1)},${yOf(slp).toFixed(1)}`);
+        cortPts.push(`${xOf(h).toFixed(1)},${yOf(cort).toFixed(1)}`);
+      }
+
+      const bugAnnot = diuModel === "old_ode" ? `
+        <circle cx="${xOf(8)}" cy="${yOf(0.967)}" r="5" fill="var(--cb-conflict)" />
+        <text x="${xOf(8) + 8}" y="${yOf(0.967) + 4}" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="10.5">08:00 VLPO=0.967 (still asleep!)</text>
+        <circle cx="${xOf(12)}" cy="${yOf(0.539)}" r="4" fill="var(--cb-conflict)" />
+        <text x="${xOf(12) + 8}" y="${yOf(0.539) + 4}" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="10">12:00 VLPO=0.539</text>
+        ${diuAge === "elder"
+          ? `<text x="${xOf(18)}" y="${yOf(0.22) - 10}" text-anchor="end" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="10.5">Elder inverted: 08h (0.18) &lt; 18h (0.22)!</text>`
+          : `<text x="${xOf(8) + 8}" y="${yOf(0.145) - 8}" fill="var(--cb-warn)" font-family="var(--font-mono)" font-size="10.5">Dawn CAR crushed (~90% lost)</text>`}
+      ` : `
+        <circle cx="${xOf(7.2)}" cy="${yOf(0.12)}" r="4.5" fill="var(--cb-canopy)" />
+        <line x1="${xOf(7.2)}" y1="${yOf(0.12) + 5}" x2="${xOf(8.2)}" y2="${yOf(0.03) - 4}" stroke="var(--cb-canopy)" stroke-width="1" opacity="0.7" />
+        <text x="${xOf(8.4)}" y="${yOf(0.03) + 1}" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="10.2">07:15 cleanly awake (Forger + Process S, M6-W50)</text>
+        <text x="${xOf(8.2)}" y="${yOf(diuAge === "elder" ? 0.62 : 0.56)}" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="10">${diuAge === "elder" ? "Elder target 08h (0.48) > 18h (0.35) · flatter slope ✓" : "Prime target 08h (0.44) > 18h (0.21) · healthy CAR ✓"}</text>
+      `;
+
+      svg.innerHTML = `
+        <!-- Night shading -->
+        <rect x="${xOf(0)}" y="${padT}" width="${xOf(6) - xOf(0)}" height="${ph}" fill="color-mix(in srgb, var(--cb-weather) 12%, transparent)" />
+        <rect x="${xOf(18.5)}" y="${padT}" width="${xOf(24) - xOf(18.5)}" height="${ph}" fill="color-mix(in srgb, var(--cb-weather) 12%, transparent)" />
+        <!-- Grid -->
+        ${[0, 0.5, 1].map(v => `<line x1="${padL}" y1="${yOf(v)}" x2="${W - padR}" y2="${yOf(v)}" stroke="var(--border)" stroke-dasharray="${v === 0.5 ? "3 4" : ""}" />
+          <text x="${padL - 8}" y="${yOf(v) + 4}" text-anchor="end" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10.5">${v.toFixed(1)}</text>`).join("")}
+        ${[0, 6, 8, 12, 18, 24].map(h => `<line x1="${xOf(h)}" y1="${padT}" x2="${xOf(h)}" y2="${H - padB}" stroke="var(--border)" opacity="0.45" />
+          <text x="${xOf(h)}" y="${H - 12}" text-anchor="middle" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10.5">${String(h).padStart(2, "0")}:00</text>`).join("")}
+        <!-- Curves -->
+        <polyline points="${sleepPts.join(" ")}" fill="none" stroke="var(--cb-weather)" stroke-width="2.2" stroke-linejoin="round" />
+        <polyline points="${cortPts.join(" ")}" fill="none" stroke="var(--cb-gold)" stroke-width="2.4" stroke-linejoin="round" />
+        ${bugAnnot}
+        <!-- Legend -->
+        <g font-family="var(--font-mono)" font-size="10.5">
+          <line x1="${padL}" y1="11" x2="${padL + 16}" y2="11" stroke="var(--cb-weather)" stroke-width="2.2" />
+          <text x="${padL + 22}" y="14" fill="var(--foreground)">Sleep latch / VLPO</text>
+          <line x1="${padL + 165}" y1="11" x2="${padL + 181}" y2="11" stroke="var(--cb-gold)" stroke-width="2.4" />
+          <text x="${padL + 187}" y="14" fill="var(--foreground)">Cortisol / c.stress</text>
+        </g>
+      `;
+
+      document.getElementById("diurnal-verdict").innerHTML = diuModel === "old_ode"
+        ? `<span class="tag" data-tone="bad">FAILS 72-HOUR CONTINUOUS DIURNAL CHECK</span><span class="text-[var(--muted-foreground)]">Pinned-hour checks hid daylight melatonin=0.81 and inverted elder cortisol.</span>`
+        : `<span class="tag" data-tone="ok">PASSES 72-HOUR DIURNAL &amp; AGING CHECK</span><span class="text-[var(--muted-foreground)]">Frozen M6-W50 Forger (1999) + Process S sleep latch + healthy primate diurnal cortisol target (optional E4d endoRhythm in endocrine.ts; 0 duplicate Python ODE).</span>`;
+    }
+    document.querySelectorAll(".diu-model-btn").forEach(b => b.addEventListener("click", () => {
+      diuModel = b.dataset.m;
+      document.querySelectorAll(".diu-model-btn").forEach(x => x.setAttribute("aria-pressed", String(x.dataset.m === diuModel)));
+      renderDiurnalChart();
+    }));
+    document.querySelectorAll(".diu-age-btn").forEach(b => b.addEventListener("click", () => {
+      diuAge = b.dataset.a;
+      document.querySelectorAll(".diu-age-btn").forEach(x => x.setAttribute("aria-pressed", String(x.dataset.a === diuAge)));
+      renderDiurnalChart();
+    }));
+    renderDiurnalChart();
+
+    const MYTHS = [
+      {
+        title: "1. Six dead feedback edges",
+        tag: "Dead code",
+        myth: "The 50-node draft claimed glycemic clamping and Wrangham fruit yield via 6 edges targeting Layer-1 sensors.",
+        reality: "Layer-1 sensors overwrite every tick and were excluded from dynamic_ids! All 6 edges (including food_density_yield and insulin → energy_reserves) literally never executed. Frozen src/sim/energy.ts & water.ts own those conserved loops."
+      },
+      {
+        title: "2. Inverted insulin resistance",
+        tag: "Endocrinology",
+        myth: "insulin_ir multiplied circulating insulin DOWN under stress and sleep debt.",
+        reality: "Glucocorticoid and sleep-debt insulin resistance impairs receptor signaling and provokes compensatory hyperinsulinemia—NOT hypoinsulinemia (Rizza et al., 1982; Spiegel et al., 1999)."
+      },
+      {
+        title: "3. The sedated rodent mother",
+        tag: "Rodent trap",
+        myth: "Calm lactating_mother cortisol hit the hard floor 0.10—lower than prime adults (0.21) and juveniles (0.17).",
+        reality: "That imported rodent lactational HPA suppression. Wild lactating chimpanzees carry heavy energetic costs with normal or elevated urinary cortisol (Emery Thompson et al., 2010, Horm Behav)—and their +32% draw is already paid in src/sim/energy.ts."
+      },
+      {
+        title: "4. Binary 'hug hormone' oxytocin",
+        tag: "Social biology",
+        myth: "Binary is_in = 0 zeroed ally oxytocin stress buffering during intergroup border conflict.",
+        reality: "Wild chimpanzees show concurrent urinary oxytocin surges AND ally HPA buffering during border patrols (Samuni et al., 2017, PNAS; Wittig et al., 2016, Nat Commun). Buffering is continuous."
+      },
+      {
+        title: "5. Blood-brain barrier & AVP conflation",
+        tag: "Citations",
+        myth: "Cited Raleigh (1984) whole-blood platelet 5-HT for brain serotonin, and conflated osmotic ADH with stress AVP.",
+        reality: "Over 95% of whole-blood 5-HT is gut platelet serotonin that cannot cross the blood-brain barrier! And systemic osmotic AVP (magnocellular) is anatomically distinct from HPA ACTH-synergizing parvocellular PVN AVP (Bourque, 2008)."
+      },
+      {
+        title: "6. Missing ovarian swellings & mating",
+        tag: "Missing driver",
+        myth: "Zero estradiol, progesterone, or swelling cues—even though src/sim/endocrine.ts already computes oestrus!",
+        reality: "Maximally swollen parous females are the #1 trigger of wild male testosterone surges, dominance contests (T-SOC-5), and large mixed-sex parties (T-PTY-1; Muller & Wrangham, 2004). Reconciled bio-meta.ts now exports swelling directly."
+      }
+    ];
+
+    function buildMyths() {
+      const grid = document.getElementById("myths-grid");
+      grid.innerHTML = MYTHS.map((m, idx) => `
+        <button type="button" class="audit-card" data-myth="${idx}" aria-expanded="${idx < 2 ? "true" : "false"}">
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-medium text-[14px] text-[var(--foreground)]">${esc(m.title)}</span>
+            <span class="tag" data-tone="gold">${esc(m.tag)}</span>
+          </div>
+          <p class="mt-2 mb-0 text-[13px] text-[var(--muted-foreground)] leading-[1.55]"><strong style="color:var(--cb-conflict);">Draft assumption:</strong> ${esc(m.myth)}</p>
+          <div class="myth-detail mt-2.5 pt-2.5 border-t border-[var(--border)] text-[13px] leading-[1.58] text-[var(--foreground)]" ${idx < 2 ? "" : "hidden"}>
+            <strong style="color:var(--cb-canopy);">Reconciled biology:</strong> ${esc(m.reality)}
+          </div>
+        </button>
+      `).join("");
+      grid.querySelectorAll(".audit-card").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const open = btn.getAttribute("aria-expanded") === "true";
+          btn.setAttribute("aria-expanded", String(!open));
+          btn.querySelector(".myth-detail").hidden = open;
+        });
+      });
+    }
+    buildMyths();
+
+    // =========================================================================
+    // 5. PAGE 3 INTERACTIVE: 4-STATE BIO-PLASTICITY WORKBENCH + ARNSTEN SVG
+    // =========================================================================
+    const slFast = document.getElementById("sl-fast");
+    const slDays = document.getElementById("sl-days");
+    const slAffil = document.getElementById("sl-affil");
+    const slSafe = document.getElementById("sl-safe");
+
+    function updatePlasticityBench() {
+      const fast = Number(slFast.value);
+      const days = Number(slDays.value);
+      const affil = Number(slAffil.value);
+      const safeN = Number(slSafe.value);
+
+      document.getElementById("pv-fast").textContent = fast.toFixed(2);
+      document.getElementById("pv-days").textContent = `${days} d`;
+      document.getElementById("pv-affil").textContent = affil.toFixed(2);
+      document.getElementById("pv-safe").textContent = String(safeN);
+
+      const aload = Math.max(0.08, Math.min(0.95, 0.14 + days * 0.058 * (1 - 0.42 * affil)));
+      const stress = Math.max(0.15, Math.min(0.96, 0.20 + 0.58 * fast + 0.25 * (aload - 0.14)));
+      const aExcess = Math.max(0, aload - 0.14);
+      const pfc = Math.max(0.08, Math.min(0.94, 0.90 * Math.exp(-3.8 * Math.pow(fast - 0.24, 2)) * (1 - 0.45 * stress * stress) * (1 - 0.42 * aExcess)));
+      const amyg = Math.max(0.08, Math.min(0.98, 0.14 + 0.56 * fast + 0.34 * stress + 0.26 * aExcess - 0.22 * affil * (1 - 0.45 * fast)));
+      const gAmyg = Math.min(1.25, 0.25 + 0.75 * fast * (0.55 + 0.45 * stress));
+      const dAv = Math.min(1.15, 0.85 * fast * gAmyg);
+
+      const wNoGo = 1.20;
+      const wExt = Math.min(wNoGo, safeN * 0.23);
+      const lidSuppress = pfc * wExt;
+      const effAvoid = Math.max(0, wNoGo - lidSuppress);
+
+      document.getElementById("ro-aload").textContent = aload.toFixed(2);
+      document.getElementById("bar-aload").style.width = `${(aload * 100).toFixed(0)}%`;
+      document.getElementById("ro-dav").textContent = dAv.toFixed(2);
+      document.getElementById("bar-dav").style.width = `${Math.min(100, dAv * 85).toFixed(0)}%`;
+      document.getElementById("ro-eff").textContent = `${effAvoid.toFixed(2)} (w_nogo ${wNoGo.toFixed(2)}, lid −${lidSuppress.toFixed(2)})`;
+      document.getElementById("bar-wnogo").style.width = `${(wNoGo / 2) * 100}%`;
+      document.getElementById("bar-eff").style.width = `${(effAvoid / 2) * 100}%`;
+      const lidEl = document.getElementById("bar-lid");
+      const covered = Math.max(0, wNoGo - effAvoid);
+      lidEl.style.left = `${(effAvoid / 2) * 100}%`;
+      lidEl.style.width = `${(covered / 2) * 100}%`;
+      lidEl.style.display = covered > 0.005 ? "block" : "none";
+      const capEl = document.getElementById("bar-wnogo-cap");
+      if (capEl) capEl.style.left = `${(wNoGo / 2) * 100}%`;
+
+      document.getElementById("lid-caption").textContent = safeN === 0
+        ? "No safe revisits yet: raw viper avoidance w_nogo = 1.20 is fully exposed."
+        : pfc < 0.35
+          ? `STRESS RENEWAL! Safe revisits built w_ext = ${wExt.toFixed(2)}, but acute threat dropped dlPFC to ${pfc.toFixed(2)}—snapping the extinction lid open (effective fear rebounds to ${effAvoid.toFixed(2)})!`
+          : `Calm dlPFC (${pfc.toFixed(2)}) holds the eCB extinction lid (w_ext = ${wExt.toFixed(2)}) firmly down, quieting fear to ${effAvoid.toFixed(2)} without erasing w_nogo.`;
+
+      // Draw Arnsten Inverted-U SVG
+      const svg = document.getElementById("arnsten-svg");
+      const padL = 38, padR = 16, padT = 22, padB = 34, W = 420, H = 260;
+      const pw = W - padL - padR, ph = H - padT - padB;
+      const xOf = v => padL + v * pw, yOf = v => padT + (1 - v) * ph;
+
+      const pfcPts = [], amygPts = [];
+      for (let i = 0; i <= 40; i++) {
+        const u = i / 40;
+        const stU = Math.min(0.96, 0.20 + 0.58 * u + 0.25 * aExcess);
+        const pfU = Math.max(0.06, Math.min(0.95, 0.90 * Math.exp(-3.8 * Math.pow(u - 0.24, 2)) * (1 - 0.45 * stU * stU) * (1 - 0.42 * aExcess)));
+        const amU = Math.max(0.06, Math.min(0.98, 0.14 + 0.56 * u + 0.34 * stU + 0.26 * aExcess - 0.22 * affil * (1 - 0.45 * u)));
+        pfcPts.push(`${xOf(u).toFixed(1)},${yOf(pfU).toFixed(1)}`);
+        amygPts.push(`${xOf(u).toFixed(1)},${yOf(amU).toFixed(1)}`);
+      }
+
+      const takeover = amyg > pfc;
+      svg.innerHTML = `
+        <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" rx="6" fill="var(--background)" stroke="var(--border)" />
+        ${[0, 0.5, 1].map(v => `<line x1="${padL}" y1="${yOf(v)}" x2="${W - padR}" y2="${yOf(v)}" stroke="var(--border)" stroke-dasharray="${v === 0.5 ? "2 4" : ""}" />
+          <text x="${padL - 7}" y="${yOf(v) + 4}" text-anchor="end" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10">${v.toFixed(1)}</text>`).join("")}
+        <polyline points="${pfcPts.join(" ")}" fill="none" stroke="var(--foreground)" stroke-width="2.4" />
+        <polyline points="${amygPts.join(" ")}" fill="none" stroke="var(--cb-conflict)" stroke-width="2.4" />
+        <!-- Current vertical cursor -->
+        <line x1="${xOf(fast)}" y1="${padT}" x2="${xOf(fast)}" y2="${H - padB}" stroke="var(--cb-gold)" stroke-width="1.3" stroke-dasharray="3 3" />
+        <circle cx="${xOf(fast)}" cy="${yOf(pfc)}" r="5" fill="var(--background)" stroke="var(--foreground)" stroke-width="2.4" />
+        <circle cx="${xOf(fast)}" cy="${yOf(amyg)}" r="5" fill="var(--background)" stroke="var(--cb-conflict)" stroke-width="2.4" />
+        <text x="${W / 2}" y="${H - 8}" text-anchor="middle" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10.5">Acute threat / catecholamine drive (x.fast)</text>
+        <g font-family="var(--font-mono)" font-size="10.5">
+          <line x1="${padL + 6}" y1="12" x2="${padL + 22}" y2="12" stroke="var(--foreground)" stroke-width="2.4" />
+          <text x="${padL + 28}" y="15" fill="var(--foreground)">dlPFC (${pfc.toFixed(2)})</text>
+          <line x1="${padL + 138}" y1="12" x2="${padL + 154}" y2="12" stroke="var(--cb-conflict)" stroke-width="2.4" />
+          <text x="${padL + 160}" y="15" fill="var(--cb-conflict)">Amygdala (${amyg.toFixed(2)})</text>
+        </g>
+      `;
+
+      document.getElementById("arnsten-note").innerHTML = takeover
+        ? `<strong style="color:var(--cb-conflict);">Amygdala takeover (${amyg.toFixed(2)} &gt; dlPFC ${pfc.toFixed(2)}):</strong> Reflexive survival dominates. Spatial Flee and hazard priors override calm long-range planning.`
+        : `<strong style="color:var(--cb-canopy);">dlPFC leads (${pfc.toFixed(2)} &gt; amygdala ${amyg.toFixed(2)}):</strong> Reflective executive control is online—capable of weighing 540 m Ficus kcal/h routes, Species phenology, and third-party SME alliances.`;
+    }
+
+    const PLAST_PRESETS = {
+      calm: { fast: 0.22, days: 0, affil: 0.70, safe: 0 },
+      viper: { fast: 0.90, days: 0, affil: 0.55, safe: 0 },
+      safe: { fast: 0.20, days: 1, affil: 0.75, safe: 4 },
+      renewal: { fast: 0.86, days: 5, affil: 0.25, safe: 4 }
+    };
+    document.querySelectorAll(".plast-preset").forEach(b => b.addEventListener("click", () => {
+      const p = PLAST_PRESETS[b.dataset.preset];
+      slFast.value = p.fast; slDays.value = p.days; slAffil.value = p.affil; slSafe.value = p.safe;
+      document.querySelectorAll(".plast-preset").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+      updatePlasticityBench();
+    }));
+    [slFast, slDays, slAffil, slSafe].forEach(s => s.addEventListener("input", updatePlasticityBench));
+    updatePlasticityBench();
+
+    // =========================================================================
+    // 6. PAGE 4 INTERACTIVES: LADYBUGDB GRAPH + 30-NIGHT SHY SIMULATOR
+    // =========================================================================
+    let showRelics = false, activeLbNode = "species";
+    const LB_NODES = {
+      species: {
+        title: "Species: Ficus spp.", tag: "Phenology Generalizer", tone: "ok",
+        body: "Wild chimpanzees generalize fruit ripening across conspecific trees (Janmaat et al., 2013). When Tavuni feasts on Ficus #14, the [:BELONGS_TO] edge updates Species:Ficus, lifting expectations for unseen conspecific Ficus #22 with recency decay."
+      },
+      place: {
+        title: "Place: Ficus #14 (x, z)", tag: "Euclidean Spatial Map", tone: "ok",
+        body: "Stores Euclidean (x, z) coordinates for route/distance rate scoring alongside fixed _open_trip × loopGate() meal credit (recording eat_fruit on ended='full'). When stripped bare, w_go decays cleanly overnight—never locked by SHY!"
+      },
+      hazard: {
+        title: "Hazard Zone: Trail Sector", tag: "Viper / Stranger Only", tone: "bad",
+        body: "Tagged strictly from _parse_hazard_tag(stimuli) (viper, predator, border strangers)—NEVER from routine intraspecific fights (eliminating v10's 21 false core 'danger' zones!). Protected by the ≥60% hazard-only SHY sleep floor."
+      },
+      sme: {
+        title: "Observable 3rd-Party SME Triangle", tag: "Wittig 2014 + Gentner SME", tone: "gold",
+        body: "src/rl/bio-meta.ts extracts strictly local visible pairs (actorId, action, targetId) when both sit inside x.seen. LadybugDB stores [:GROOMED | :SUPPORTED | :CHARGED] edges so SME matches (Rival #1)-[ALLIED_WITH]->(Proxy #4) without ever fighting Proxy #4 first."
+      }
+    };
+
+    function renderLadybugGraph() {
+      const svg = document.getElementById("lb-svg");
+      const relics = showRelics ? `
+        <g opacity="0.65">
+          <rect x="10" y="236" width="282" height="56" rx="8" fill="color-mix(in srgb, var(--cb-conflict) 10%, transparent)" stroke="var(--cb-conflict)" stroke-dasharray="4 3" />
+          <text x="20" y="257" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="9.1" text-decoration="line-through">DELETED: context_key_of("thirsty|day|group")</text>
+          <text x="20" y="276" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="9.1" text-decoration="line-through">DELETED: score_threat zero-shot +1.05 rules</text>
+          <rect x="302" y="236" width="288" height="56" rx="8" fill="color-mix(in srgb, var(--cb-conflict) 10%, transparent)" stroke="var(--cb-conflict)" stroke-dasharray="4 3" />
+          <text x="312" y="257" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="9.1" text-decoration="line-through">DELETED: 21 fight-poisoned core "danger" zones</text>
+          <text x="312" y="276" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="9.1" text-decoration="line-through">DELETED: uniform +0.16 L4→L3 drive noise</text>
+        </g>
+      ` : "";
+
+      svg.innerHTML = `
+        <defs>
+          <marker id="lb-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+          </marker>
+          <marker id="lb-arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--cb-gold)" />
+          </marker>
+        </defs>
+
+        <!-- Phenology & Spatial Edges -->
+        <line x1="87" y1="132" x2="87" y2="83" stroke="var(--cb-canopy)" stroke-width="1.6" marker-end="url(#lb-arr)" />
+        <text x="95" y="111" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="9">BELONGS_TO</text>
+        <line x1="164" y1="49" x2="184" y2="49" stroke="var(--cb-canopy)" stroke-width="1.3" stroke-dasharray="3 2" marker-end="url(#lb-arr)" />
+        <text x="242" y="92" text-anchor="middle" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="8.8">generalizes phenology</text>
+
+        <!-- Clickable Nodes -->
+        <g class="svg-hit lb-node" data-lb="species" tabindex="0" role="button" aria-label="Inspect Species Ficus phenology node">
+          <rect x="14" y="18" width="150" height="62" rx="10" fill="var(--background)" stroke="${activeLbNode === "species" ? "var(--cb-canopy)" : "var(--border)"}" stroke-width="${activeLbNode === "species" ? 2.4 : 1.4}" />
+          <text x="26" y="39" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="9.2">SPECIES NODE</text>
+          <text x="26" y="59" fill="var(--foreground)" font-size="13" font-weight="600">Ficus spp. (0.78)</text>
+        </g>
+
+        <!-- Unseen conspecific tree prior -->
+        <g opacity="0.88">
+          <rect x="188" y="25" width="116" height="48" rx="8" fill="var(--background)" stroke="var(--cb-canopy)" stroke-dasharray="4 3" stroke-width="1.2" />
+          <text x="198" y="44" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="8.8">UNSEEN CROWN</text>
+          <text x="198" y="61" fill="var(--foreground)" font-size="11.5" font-weight="500">Ficus #22 prior</text>
+        </g>
+
+        <g class="svg-hit lb-node" data-lb="place" tabindex="0" role="button" aria-label="Inspect Place Ficus #14 Euclidean spatial node">
+          <rect x="14" y="132" width="148" height="74" rx="10" fill="var(--background)" stroke="${activeLbNode === "place" ? "var(--cb-canopy)" : "var(--border)"}" stroke-width="${activeLbNode === "place" ? 2.4 : 1.4}" />
+          <text x="26" y="153" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="9.2">PLACE (x, z)</text>
+          <text x="26" y="172" fill="var(--foreground)" font-size="12.5" font-weight="600">Ficus #14 · 540 m</text>
+          <text x="26" y="191" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="9.2">eat_fruit ✓ · clean decay</text>
+        </g>
+
+        <g class="svg-hit lb-node" data-lb="hazard" tabindex="0" role="button" aria-label="Inspect Hazard Zone Viper Trail node">
+          <rect x="172" y="132" width="134" height="74" rx="10" fill="var(--background)" stroke="${activeLbNode === "hazard" ? "var(--cb-conflict)" : "var(--border)"}" stroke-width="${activeLbNode === "hazard" ? 2.4 : 1.4}" />
+          <text x="184" y="153" fill="var(--cb-conflict)" font-family="var(--font-mono)" font-size="9.2">HAZARD ZONE</text>
+          <text x="184" y="172" fill="var(--foreground)" font-size="12.5" font-weight="600">Viper Trail</text>
+          <text x="184" y="191" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="9.2">SHY ≥60% · eCB w_ext</text>
+        </g>
+
+        <g class="svg-hit lb-node" data-lb="sme" tabindex="0" role="button" aria-label="Inspect Observable 3rd-Party SME Triangle">
+          <rect x="318" y="18" width="270" height="188" rx="12" fill="color-mix(in srgb, var(--cb-gold) 4%, transparent)" stroke="${activeLbNode === "sme" ? "var(--cb-gold)" : "var(--border)"}" stroke-width="${activeLbNode === "sme" ? 2.2 : 1.3}" />
+          <text x="332" y="38" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="9.2">OBSERVABLE 3RD-PARTY SME TRIANGLE</text>
+          <!-- Internal triangle edges -->
+          <text x="453" y="57" text-anchor="middle" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="8.8">SUPPORTED (x.seen)</text>
+          <line x1="416" y1="84" x2="486" y2="84" stroke="var(--cb-gold)" stroke-width="1.7" marker-end="url(#lb-arr-gold)" />
+          <line x1="374" y1="104" x2="424" y2="146" stroke="var(--cb-conflict)" stroke-width="1.4" stroke-dasharray="3 3" />
+          <line x1="532" y1="104" x2="482" y2="146" stroke="var(--cb-gold)" stroke-width="1.4" stroke-dasharray="3 3" />
+          <!-- Triangle peer nodes -->
+          <rect x="332" y="65" width="84" height="38" rx="8" fill="var(--background)" stroke="var(--cb-conflict)" />
+          <text x="374" y="88" text-anchor="middle" fill="var(--foreground)" font-size="12" font-weight="600">Rival #1</text>
+          <rect x="490" y="65" width="84" height="38" rx="8" fill="var(--background)" stroke="var(--cb-gold)" />
+          <text x="532" y="88" text-anchor="middle" fill="var(--foreground)" font-size="12" font-weight="600">Proxy #4</text>
+          <rect x="399" y="146" width="108" height="46" rx="8" fill="var(--background)" stroke="var(--cb-life)" />
+          <text x="453" y="167" text-anchor="middle" fill="var(--foreground)" font-size="12" font-weight="600">SELF (Tavuni)</text>
+          <text x="453" y="182" text-anchor="middle" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="9.2">SME match 1.00</text>
+        </g>
+        ${relics}
+      `;
+      svg.querySelectorAll(".lb-node").forEach(n => {
+        const selectNode = (restoreFocus) => {
+          activeLbNode = n.dataset.lb;
+          renderLadybugGraph();
+          if (restoreFocus) {
+            const nextEl = svg.querySelector(`.lb-node[data-lb="${activeLbNode}"]`);
+            if (nextEl) nextEl.focus();
+          }
+        };
+        n.addEventListener("click", () => selectNode(false));
+        n.addEventListener("keydown", ev => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            selectNode(true);
+          }
+        });
+      });
+
+      const info = LB_NODES[activeLbNode];
+      document.getElementById("lb-detail").innerHTML = `
+        <span class="tag" data-tone="${info.tone}">${esc(info.tag)}</span>
+        <h3 class="mt-2 mb-2 font-display text-[17px] font-medium text-[var(--foreground)]">${esc(info.title)}</h3>
+        <p class="m-0 text-[13.5px] leading-[1.6] text-[var(--muted-foreground)]">${esc(info.body)}</p>
+      `;
+    }
+    document.getElementById("btn-show-relics").addEventListener("click", ev => {
+      showRelics = !showRelics;
+      ev.currentTarget.setAttribute("aria-pressed", String(showRelics));
+      ev.currentTarget.textContent = showRelics ? "Hide subtracted v10 relics" : "Show subtracted v10 relics";
+      renderLadybugGraph();
+    });
+    renderLadybugGraph();
+
+    let shyMode = "hazard_only";
+    const slShy = document.getElementById("sl-shy-nights");
+    function renderShyChart() {
+      const N = Number(slShy.value);
+      document.getElementById("shy-night-lbl").textContent = `Night ${N}`;
+      const svg = document.getElementById("shy-svg");
+      const padL = 36, padR = 16, padT = 20, padB = 28, W = 460, H = 190;
+      const pw = W - padL - padR, ph = H - padT - padB;
+      const xOf = n => padL + (n / 30) * pw, yOf = v => padT + (1 - v / 1.5) * ph;
+
+      const hazPts = [], figPts = [];
+      let wHaz = 1.25, wFig = 1.15;
+      const peakHaz = 1.25, peakFig = 1.15;
+      let curHaz = wHaz, curFig = wFig;
+      for (let i = 0; i <= 30; i++) {
+        hazPts.push(`${xOf(i).toFixed(1)},${yOf(wHaz).toFixed(1)}`);
+        figPts.push(`${xOf(i).toFixed(1)},${yOf(wFig).toFixed(1)}`);
+        if (i === N) { curHaz = wHaz; curFig = wFig; }
+        wHaz = Math.max(0.60 * peakHaz, wHaz * 0.96);
+        wFig = shyMode === "uniform" ? Math.max(0.60 * peakFig, wFig * 0.92) : Math.max(0.08, wFig * 0.91);
+      }
+
+      svg.innerHTML = `
+        <rect x="${padL}" y="${padT}" width="${pw}" height="${ph}" rx="6" fill="var(--background)" stroke="var(--border)" />
+        <line x1="${padL}" y1="${yOf(0.60 * peakHaz)}" x2="${W - padR}" y2="${yOf(0.60 * peakHaz)}" stroke="var(--cb-warn)" stroke-dasharray="3 3" opacity="0.6" />
+        <text x="${W - padR - 4}" y="${yOf(0.60 * peakHaz) - 5}" text-anchor="end" fill="var(--cb-warn)" font-family="var(--font-mono)" font-size="9.5">60% SHY floor</text>
+        <polyline points="${hazPts.join(" ")}" fill="none" stroke="var(--cb-warn)" stroke-width="2.4" />
+        <polyline points="${figPts.join(" ")}" fill="none" stroke="var(--cb-canopy)" stroke-width="2.4" stroke-dasharray="${shyMode === "uniform" ? "5 3" : ""}" />
+        <line x1="${xOf(N)}" y1="${padT}" x2="${xOf(N)}" y2="${H - padB}" stroke="var(--cb-gold)" stroke-dasharray="2 2" />
+        <circle cx="${xOf(N)}" cy="${yOf(curHaz)}" r="4.5" fill="var(--cb-warn)" />
+        <circle cx="${xOf(N)}" cy="${yOf(curFig)}" r="4.5" fill="var(--cb-canopy)" />
+        <text x="${padL}" y="${H - 8}" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10">Night 0</text>
+        <text x="${W - padR}" y="${H - 8}" text-anchor="end" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10">Night 30</text>
+        <text x="${padL + 6}" y="13" fill="var(--cb-warn)" font-family="var(--font-mono)" font-size="10">Viper w_nogo: ${curHaz.toFixed(2)}</text>
+        <text x="${W - padR}" y="13" text-anchor="end" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="10">Depleted Ficus w_go: ${curFig.toFixed(2)}${shyMode === "uniform" ? " (STUCK!)" : " (clean fade)"}</text>
+      `;
+    }
+    document.querySelectorAll(".shy-mode-btn").forEach(b => b.addEventListener("click", () => {
+      shyMode = b.dataset.mode;
+      document.querySelectorAll(".shy-mode-btn").forEach(x => x.setAttribute("aria-pressed", String(x.dataset.mode === shyMode)));
+      renderShyChart();
+    }));
+    slShy.addEventListener("input", renderShyChart);
+    renderShyChart();
+
+    // =========================================================================
+    // 7. PAGE 5 INTERACTIVES: FLATMENU AUTOPSY + PURE LOCKSTEP INSPECTOR
+    // =========================================================================
+    let menuCase = "snake";
+    function renderMenuAutopsy() {
+      const stage = document.getElementById("menu-autopsy-stage");
+      if (menuCase === "snake") {
+        stage.innerHTML = `
+          <div class="lab-grid-equal grid gap-4 md:grid-cols-2 text-[13.5px]">
+            <div class="p-4 rounded-[10px] border border-[color-mix(in_srgb,var(--cb-conflict)_45%,var(--border))] bg-[color-mix(in_srgb,var(--cb-conflict)_5%,transparent)]">
+              <div class="flex items-center justify-between mb-2">
+                <strong style="color:var(--cb-conflict);">Legacy v10 · flatMenu = true</strong>
+                <span class="tag" data-tone="bad">kCap = 1 for 'escape'</span>
+              </div>
+              <p class="m-0 mb-3 text-[var(--muted-foreground)] leading-[1.55]">Both <code>alarm</code> (0 m) and <code>flee</code> (5 m) map to <code>kind='escape'</code>. Nearest-first sort puts 0 m ahead of 5 m—so <code>flatMenu</code> deletes <code>flee</code>!</p>
+              <div class="space-y-1.5 font-mono text-[12px]">
+                <div class="p-2 rounded border border-[var(--cb-warn)] bg-[var(--background)]">c0: Alarm (0 m) ← <span style="color:var(--cb-warn);">+1.05 score_threat override</span></div>
+                <div class="p-2 rounded border border-[var(--border)] opacity-50 line-through">c1: Flee (5 m) — SILENTLY DELETED</div>
+              </div>
+              <div class="mt-3 text-[12px] font-mono" style="color:var(--cb-conflict);">Measured result: 0.071 m movement · scored "68.4% safe"!</div>
+            </div>
+            <div class="p-4 rounded-[10px] border border-[color-mix(in_srgb,var(--cb-canopy)_45%,var(--border))] bg-[color-mix(in_srgb,var(--cb-canopy)_5%,transparent)]">
+              <div class="flex items-center justify-between mb-2">
+                <strong style="color:var(--cb-canopy);">Reconciled · Two-Stage (flatMenu = false)</strong>
+                <span class="tag" data-tone="ok">Zero src/sim/ edits</span>
+              </div>
+              <p class="m-0 mb-3 text-[var(--muted-foreground)] leading-[1.55]">Stage 1 selects activity kind (<code>Escape</code>). Stage 2 presents every legal target separately—keeping spatial <code>flee</code> 100% available alongside <code>alarm</code>.</p>
+              <div class="space-y-1.5 font-mono text-[12px]">
+                <div class="p-2 rounded border border-[var(--cb-canopy)] bg-[var(--background)]">Stage 2 · c0: Flee (spatial evasion &gt; +8 m) ✓</div>
+                <div class="p-2 rounded border border-[var(--border)] bg-[var(--background)]">Stage 2 · c1: Alarm (warning call · 0 m)</div>
+              </div>
+              <div class="mt-3 text-[12px] font-mono" style="color:var(--cb-canopy);">Matches production src/drive/loop.ts (activityFirst = 2) 100%.</div>
+            </div>
+          </div>
+        `;
+      } else {
+        const trees = [
+          { name: "Tree A (sparse)", d: 95, kcal: 420, kept: true },
+          { name: "Tree B (sparse)", d: 140, kcal: 510, kept: true },
+          { name: "Tree C (medium)", d: 245, kcal: 780, kept: true },
+          { name: "Ficus #14 (ripe!)", d: 540, kcal: 1480, kept: false },
+          { name: "Mimusops #22", d: 680, kcal: 1390, kept: false },
+          { name: "Ficus #31 (huge)", d: 920, kcal: 1620, kept: false },
+          { name: "Drupe #40", d: 1180, kcal: 1290, kept: false },
+          { name: "Ficus #55", d: 1410, kcal: 1510, kept: false }
+        ];
+        stage.innerHTML = `
+          <div class="lab-grid-equal grid gap-4 md:grid-cols-2 text-[13px]">
+            <div>
+              <div class="font-mono text-[11px] uppercase tracking-[0.06em] mb-2" style="color:var(--cb-conflict);">Legacy flatMenu slices res.slice(0, 3) after nearest-first sort</div>
+              <div class="space-y-1 font-mono text-[11.5px]">
+                ${trees.map(t => `<div class="flex justify-between px-2.5 py-1.5 rounded border ${t.kept ? "border-[var(--border)] bg-[var(--background)]" : "border-[color-mix(in_srgb,var(--cb-conflict)_35%,transparent)] opacity-50 line-through"}">
+                  <span>${esc(t.name)}</span><span>${t.d} m · ${t.kcal} kcal/h</span></div>`).join("")}
+              </div>
+            </div>
+            <div class="p-4 rounded-[10px] border border-[var(--border)] bg-[var(--background)] flex flex-col justify-between gap-3">
+              <div>
+                <div class="font-mono text-[11px] uppercase tracking-[0.08em]" style="color:var(--cb-canopy);">Measured Impact of Menu Truncation</div>
+                <p class="mt-2 mb-0 text-[13.5px] leading-[1.6] text-[var(--muted-foreground)]">
+                  <code>resourceTargetsFor()</code> carefully sampled 8 trees across 4 distance bands, then sorted nearest-first. Slicing the first 3 under <code>flatMenu</code> cut median offered tree distance from <strong>581 m → 322 m</strong> (and <strong>471 m → 196 m</strong> in full rollouts), removing every tree ≥300 m for <strong>35–37%</strong> of chimps!
+                </p>
+              </div>
+              <div class="grid grid-cols-3 gap-2 pt-3 border-t border-[var(--border)] font-mono text-center">
+                <div><div class="text-[16px] text-[var(--cb-conflict)]">28.5%</div><div class="text-[10.5px] text-[var(--muted-foreground)]">T-FOOD-2 fruit</div></div>
+                <div><div class="text-[16px] text-[var(--cb-conflict)]">7.3%</div><div class="text-[10.5px] text-[var(--muted-foreground)]">T-ACT-2 travel</div></div>
+                <div><div class="text-[16px] text-[var(--cb-conflict)]">121.9m</div><div class="text-[10.5px] text-[var(--muted-foreground)]">T-FOOD-7 dist</div></div>
+              </div>
+              <div class="text-[12.5px] text-[var(--cb-canopy)]">Switching RL &amp; sealed eval to <code>flatMenu=false</code> + exposing <code>kcalH</code> &amp; <code>company</code> restores all 8 distance bands with zero <code>src/sim/</code> edits.</div>
+            </div>
+          </div>
+        `;
+      }
+    }
+    document.querySelectorAll(".menu-case-btn").forEach(b => b.addEventListener("click", () => {
+      menuCase = b.dataset.case;
+      document.querySelectorAll(".menu-case-btn").forEach(x => x.setAttribute("aria-pressed", String(x.dataset.case === menuCase)));
+      renderMenuAutopsy();
+    }));
+    renderMenuAutopsy();
+
+    let lockMode = "new";
+    function renderLockstepStage() {
+      const el = document.getElementById("lockstep-stage");
+      if (lockMode === "new") {
+        el.innerHTML = `
+          <div class="space-y-4">
+            <svg viewBox="0 0 680 86" class="w-full h-auto block" role="img" aria-label="Pure population lockstep tick diagram: Tick pauses clock, settles single-legal-option directly, asks waiting chimps sequentially via two-stage model, and halts fail-closed on provider error">
+              <defs>
+                <marker id="lk-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--cb-gold)" />
+                </marker>
+              </defs>
+              <rect x="4" y="14" width="128" height="58" rx="8" fill="var(--background)" stroke="var(--border)" />
+              <text x="14" y="34" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="9">1. SIM TICK</text>
+              <text x="14" y="51" fill="var(--foreground)" font-size="11.5" font-weight="600">49/49 on model</text>
+              <text x="14" y="64" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="8.8">minAge=0 · burnIn=0</text>
+              <line x1="132" y1="43" x2="152" y2="43" stroke="var(--cb-gold)" stroke-width="1.5" marker-end="url(#lk-arr)" />
+
+              <rect x="154" y="14" width="156" height="58" rx="8" fill="var(--background)" stroke="var(--cb-life)" />
+              <text x="164" y="34" fill="var(--cb-life)" font-family="var(--font-mono)" font-size="9">2. FORCED 1-OPTION</text>
+              <text x="164" y="51" fill="var(--foreground)" font-size="11.5" font-weight="600">single-legal-option</text>
+              <text x="164" y="64" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="8.8">direct applyDecision()</text>
+              <line x1="310" y1="43" x2="330" y2="43" stroke="var(--cb-gold)" stroke-width="1.5" marker-end="url(#lk-arr)" />
+
+              <rect x="332" y="14" width="166" height="58" rx="8" fill="var(--background)" stroke="var(--cb-gold)" />
+              <text x="342" y="34" fill="var(--cb-gold)" font-family="var(--font-mono)" font-size="9">3. SEQUENTIAL PASS</text>
+              <text x="342" y="51" fill="var(--foreground)" font-size="11.5" font-weight="600">2-Stage Model Call</text>
+              <text x="342" y="64" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="8.8">fresh version · 0 stale</text>
+              <line x1="498" y1="43" x2="518" y2="43" stroke="var(--cb-gold)" stroke-width="1.5" marker-end="url(#lk-arr)" />
+
+              <rect x="520" y="14" width="156" height="58" rx="8" fill="var(--background)" stroke="var(--cb-canopy)" />
+              <text x="530" y="34" fill="var(--cb-canopy)" font-family="var(--font-mono)" font-size="9">4. CLOCK GATE</text>
+              <text x="530" y="51" fill="var(--foreground)" font-size="11.5" font-weight="600">Fail-Closed Pause</text>
+              <text x="530" y="64" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="8.8">0 resolveByRules()</text>
+            </svg>
+            <div class="lab-grid-equal grid gap-4 lg:grid-cols-2 text-[13px]">
+              <div class="space-y-2.5">
+                <div class="flex items-center justify-between">
+                  <span class="font-medium text-[var(--foreground)]">Post-Ladybug Token Budget (Hard Cap: 256)</span>
+                  <span class="tag" data-tone="ok">214 / 256 tok · 0/38 overflow</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" style="width:83.5%; background:var(--cb-canopy);"></div></div>
+                <div class="p-3 rounded-[8px] border border-[var(--border)] bg-[var(--background)] font-mono text-[11.5px] leading-[1.55] text-[var(--foreground)]">
+                  me: Tavuni, adult M, #3 | body: def 34%, <span style="color:var(--cb-canopy);">hind 22%, clk 0.78, awake 5.4h</span>, wat -0.3%, str 24%, aff 66% | opt: Ficus #14 (540m, <span style="color:var(--cb-gold);">1480 kcal/h, co +0.42</span>) | mem: Species:Ficus(0.78)
+                </div>
+                <p class="m-0 text-[12.5px] text-[var(--muted-foreground)]"><code>estimateTokensV2()</code> runs <strong>after</strong> Ladybug memory injection so options never get clipped on 512-token encoders.</p>
+              </div>
+              <div class="p-3.5 rounded-[10px] border border-[var(--border)] bg-[var(--background)] space-y-2">
+                <div class="font-mono text-[11px] uppercase tracking-[0.08em]" style="color:var(--cb-social);">Pure Population Lockstep (src/drive/loop.ts)</div>
+                <ul class="m-0 pl-4 space-y-1.5 text-[var(--prose-body)]">
+                  <li><strong>49/49 living chimps</strong> on model from tick 0 (<code>DRIVE_MIN_AGE = 0</code>, <code>burnInDays = 0</code>).</li>
+                  <li><strong>Zero <code>batchWindowTicks</code> wait-rest inflation:</strong> batch across parallel worlds, never across interacting chimps inside one world.</li>
+                  <li><strong>Single-legal-option</strong> applied directly via <code>applyDecision()</code> and labeled explicitly.</li>
+                  <li><strong>Fail-closed:</strong> provider error or timeout pauses the clock instead of calling <code>resolveByRules()</code> (<strong>0.00%</strong> fallback).</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        `;
+      } else {
+        el.innerHTML = `
+          <div class="lab-grid-equal grid gap-4 lg:grid-cols-2 text-[13px]">
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between">
+                <span class="font-medium text-[var(--foreground)]">Legacy v10 Token Budget (Injected AFTER Trim!)</span>
+                <span class="tag" data-tone="bad">278 / 256 tok · 31/38 (81.6%) OVERFLOW</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="width:100%; background:var(--cb-conflict);"></div></div>
+              <div class="p-3 rounded-[8px] border border-[color-mix(in_srgb,var(--cb-conflict)_40%,transparent)] bg-[var(--background)] font-mono text-[11.5px] leading-[1.55] text-[var(--muted-foreground)]">
+                body: res +0.9%, gut 34% <span style="color:var(--cb-conflict);">[hindFill, clock, kcalH, company ALL stripped!]</span> + post-trim graph_mem + [mem: ...] appended with zero budget check!
+              </div>
+              <p class="m-0 text-[12.5px] text-[var(--muted-foreground)]">81.6% of adult packets overflowed 256 tokens after Ladybug injection, risking silent truncation of action markers.</p>
+            </div>
+            <div class="p-3.5 rounded-[10px] border border-[color-mix(in_srgb,var(--cb-conflict)_40%,transparent)] bg-[var(--background)] space-y-2">
+              <div class="font-mono text-[11px] uppercase tracking-[0.08em]" style="color:var(--cb-conflict);">Legacy v10 Wrapper Defects (Measured)</div>
+              <ul class="m-0 pl-4 space-y-1.5 text-[var(--muted-foreground)]">
+                <li><strong>22.4%</strong> of chimps (11/49 aged &lt; 8; 28.6% in threats) left on handcrafted rules.</li>
+                <li><code>batchWindowTicks = 8</code> parked waiting chimps in forced <code>rest</code> for <strong>5.15%</strong> of all ticks!</li>
+                <li>Intra-world batching caused <strong>3.40%</strong> (<code>1,292 / 38,011</code>) silent <code>resolveByRules()</code> fallbacks from stale <code>decisionVersion</code> bumps.</li>
+              </ul>
+            </div>
+          </div>
+        `;
+      }
+    }
+    document.querySelectorAll(".lock-mode-btn").forEach(b => b.addEventListener("click", () => {
+      lockMode = b.dataset.lm;
+      document.querySelectorAll(".lock-mode-btn").forEach(x => x.setAttribute("aria-pressed", String(x.dataset.lm === lockMode)));
+      renderLockstepStage();
+    }));
+    renderLockstepStage();
+
+    // =========================================================================
+    // 8. PAGE 6 INTERACTIVE: MODULO-5 VS GROUPED CV VISUALIZER
+    // =========================================================================
+    let cvMode = "grouped";
+    function renderCvSvg() {
+      const svg = document.getElementById("cv-svg");
+      const chimps = ["Tavuni (W0)", "Sanaki (W0)", "Nkeru (W1)"];
+      const cols = 12, x0 = 104, cw = 44, ch = 28, gapY = 12;
+      let cells = "";
+      for (let r = 0; r < 3; r++) {
+        const y = 26 + r * (ch + gapY);
+        cells += `<text x="94" y="${y + 18}" text-anchor="end" fill="var(--foreground)" font-family="var(--font-mono)" font-size="11">${chimps[r]}</text>`;
+        for (let c = 0; c < cols; c++) {
+          const idx = r * cols + c;
+          const isVal = cvMode === "mod5" ? (idx % 5 === 0) : (r === 2);
+          const x = x0 + c * (cw + 3);
+          const fill = isVal ? "color-mix(in srgb, var(--cb-gold) 30%, transparent)" : "color-mix(in srgb, var(--cb-life) 18%, transparent)";
+          const stroke = isVal ? "var(--cb-gold)" : "var(--cb-life)";
+          cells += `<rect x="${x}" y="${y}" width="${cw}" height="${ch}" rx="5" fill="${fill}" stroke="${stroke}" stroke-width="1.2" />`;
+          cells += `<text x="${x + cw / 2}" y="${y + 18}" text-anchor="middle" fill="var(--foreground)" font-family="var(--font-mono)" font-size="10">${isVal ? "VAL" : "TRN"}</text>`;
+          if (cvMode === "mod5" && isVal && c < cols - 1) {
+            // Highlight overlap leak into adjacent training step!
+            cells += `<line x1="${x + cw}" y1="${y + 14}" x2="${x + cw + 3}" y2="${y + 14}" stroke="var(--cb-conflict)" stroke-width="3" />`;
+          }
+        }
+      }
+      svg.innerHTML = `
+        <text x="${x0}" y="14" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10">Time step t → (each return window spans 4–6 overlapping hours!)</text>
+        ${cells}
+      `;
+      document.getElementById("cv-caption").innerHTML = cvMode === "mod5"
+        ? `<strong style="color:var(--cb-conflict);">Temporal leakage!</strong> <code>(arange(n) % 5) == f</code> places every VAL transition right next to TRN transitions from the exact same chimp whose 6-hour return windows overlap—faking <code>R² = 0.55–0.80</code> (Roberts et al., 2017).`
+        : `<strong style="color:var(--cb-canopy);">Clean out-of-sample generalization:</strong> Grouping folds strictly by <code>(world_idx, chimp_id)</code> (or <code>world_idx</code>) ensures validation measures real predictive accuracy on unseen chimpanzees.`;
+    }
+    document.querySelectorAll(".cv-btn").forEach(b => b.addEventListener("click", () => {
+      cvMode = b.dataset.cv;
+      document.querySelectorAll(".cv-btn").forEach(x => x.setAttribute("aria-pressed", String(x.dataset.cv === cvMode)));
+      renderCvSvg();
+    }));
+    renderCvSvg();
+
+    // =========================================================================
+    // 9. PAGE 7 INTERACTIVES: "EXPLAIN THE NUMBER" + 3-PHASE ROADMAP
+    // =========================================================================
+    const FORENSICS = [
+      {
+        num: "68.4%", label: "v10 Live Snake Safety", tone: "bad",
+        illusion: "Looked like 3× learned snake ecology over v8b (22.4%).",
+        truth: "Zero-shot hardcoded score_threat (+1.05) + flatMenu deleting flee! Subjects moved 0.071 m total—standing frozen spamming alarm. Fix: delete score_threat, use flatMenu=false, require maxDistM >= start + 8 m or flee."
+      },
+      {
+        num: "92.3%", label: "v10 Large-Party Confront", tone: "bad",
+        illusion: "Looked like textbook Wilson (2001) coalition defense.",
+        truth: "Only 3 episodes (n = 13 subjects), and subjects actually RETREATED +124.5 m (+353.4 m in v9) with 38.5% fleeing! Fix: require net approach deltaDistM <= −5 m and !fled across ≥20 episodes."
+      },
+      {
+        num: "−0.1161", label: "v10 Dev vs. 6P/12F Sealed", tone: "bad",
+        illusion: "Dev Tier-1 hit a new record over v9 (−0.1403).",
+        truth: "+0.0183 came zero-shot from raising T (0.85 → 0.92), 4/5 hill-climb iters were worse, and 7-day sealed passes DROPPED from 8P/11F to 6P/12F (2P/7F held-out). tier1Score double-counted grooming and ignored T-FOOD-2 & T-PTY-1."
+      },
+      {
+        num: "t = 4.303", label: "n = 3 Reused Sealed Seeds", tone: "gold",
+        illusion: "Treated [101, 107, 113] as an untouched held-out exam.",
+        truth: "101 and 107 sat inside THREAT_SEEDS! Reusing 3 seeds across v8–v10 broke held-out guarantees and pushed 10–11 in-band targets into 'inconclusive'. Fix: fresh one-shot n ≥ 8–10 sealed split (cuts CI width 3.47×!)."
+      },
+      {
+        num: "18 / 150", label: "Scorable Targets in 7 Days", tone: "life",
+        illusion: "Easy to assume the 7-day scorecard tests all 150 targets.",
+        truth: "Only 12% resolve to pass/fail in 7 days (demography/patrols need 60–365 d). Also T-RNG-4 is forced heldAsFail:true in frozen targets.json, while T-COM-6 passes identically for every model via hardcoded sim drumming."
+      },
+      {
+        num: "4 / 4", label: "Dev Deaths on Seed 29", tone: "bad",
+        illusion: "4-seed averages smoothed over single-world crashes.",
+        truth: "Every single Dev death across v9 and v10 hit seed 29 (−2.13 to −2.16)—revealing a specific dehydration or maternal-energy survival cliff that must be diagnosed before scaling minAge=0 training."
+      }
+    ];
+
+    function buildForensics() {
+      const grid = document.getElementById("forensic-grid");
+      grid.innerHTML = FORENSICS.map((f, i) => `
+        <button type="button" class="audit-card" data-f="${i}" aria-expanded="${i < 3 ? "true" : "false"}">
+          <div class="flex items-baseline justify-between gap-2">
+            <span class="font-mono text-[22px] font-medium tabular" style="color:var(--cb-${f.tone === "bad" ? "conflict" : f.tone === "gold" ? "gold" : "life"});">${esc(f.num)}</span>
+            <span class="tag" data-tone="${f.tone}">inspect</span>
+          </div>
+          <div class="font-medium text-[13.5px] text-[var(--foreground)] mt-1">${esc(f.label)}</div>
+          <p class="mt-1.5 mb-0 text-[12.5px] text-[var(--muted-foreground)]">${esc(f.illusion)}</p>
+          <div class="f-truth mt-2.5 pt-2.5 border-t border-[var(--border)] text-[12.5px] leading-[1.55] text-[var(--foreground)]" ${i < 3 ? "" : "hidden"}>
+            <strong style="color:var(--cb-gold);">Reality:</strong> ${esc(f.truth)}
+          </div>
+        </button>
+      `).join("");
+      grid.querySelectorAll(".audit-card").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const open = btn.getAttribute("aria-expanded") === "true";
+          btn.setAttribute("aria-expanded", String(!open));
+          btn.querySelector(".f-truth").hidden = open;
+        });
+      });
+    }
+    buildForensics();
+
+    const ROADMAP = [
+      { phase: "p1", label: "Phase 1 · Subtract", tone: "bad", title: "Drop the 50-node shadow Python ODE", detail: "Read conserved physiology directly from src/sim/ BodyPercept. Delete the 6 dead sensor-targeted edges and 7 uniform L4→L3 drive noise edges.", check: "0 duplicate ODE states maintained in Python." },
+      { phase: "p1", label: "Phase 1 · Subtract", tone: "bad", title: "Delete score_threat overrides & context_key_of buckets", detail: "Remove deterministic threat logit hacks and 1D priority string aliasing so neural RL learns threat ecology directly.", check: "0.0 logit shift on unseen threats at 0 episodes." },
+      { phase: "p1", label: "Phase 1 · Subtract", tone: "bad", title: "Remove batchWindowTicks wait-rest, unweighted rare_action_boost & 2048 cap", detail: "Set batchWindowTicks = 0 and batch strictly across parallel worlds; keep full transitions or explicit IPW.", check: "fallbacks → 0.00%, waiting-rest → 0.00%." },
+      { phase: "p2", label: "Phase 2 · Fix", tone: "gold", title: "Fix _open_trip × loopGate() meal credit & fight-zone danger poisoning", detail: "Credit tree trips on forage:full / d_energy > 0.01; restrict 'danger' tags strictly to viper/stranger/predator.", check: ">0 eat_fruit rows, positive tree valence, 0 fight-tagged core danger zones." },
+      { phase: "p2", label: "Phase 2 · Fix", tone: "gold", title: "Switch RL/eval to two-stage flatMenu=false & expose kcalH + company + hindFill", detail: "Preserves all 8 distance-stratified trees, separates Flee from Alarm, and enforces ≤256 tokens AFTER Ladybug injection.", check: "Median tree dist >500 m; 100% snake Flee offered; 0/38 token overflows." },
+      { phase: "p2", label: "Phase 2 · Fix", tone: "gold", title: "Repair critic (grouped CV, covariates, per-tick integral), MPO, 2B batching & minAge=0", detail: "Replace 0.75 reserve target; store unfused tempered n_probs; rollback deadband 0.002; batch ≥8; diagnose seed 29.", check: "Lactating residual ≈0; 2B step ≥3× faster; 0 infant deaths in minAge=0 lockstep." },
+      { phase: "p2", label: "Phase 2 · Fix", tone: "gold", title: "Repair threat scoring & freeze a fresh one-shot n ≥ 8–10 sealed seed set", detail: "Require spatial evasion (+8 m) on snakes and net approach (−5 m) on large-party playbacks; remove 101/107 overlap.", check: "0 seed overlap; CI width tightened 3.47×." },
+      { phase: "p3", label: "Phase 3 · Build", tone: "ok", title: "Add ONLY the 4 missing slow bio-plasticity states", detail: "allostatic_load (continuous sleep+ally recovery), da_phasic + delta_aversive, eCB w_ext extinction lid, and continuous dlPFC-vs-amygdala arbitration.", check: "Single-axis ablation beats no-bio-memory baseline on ≥6 seeds with 0 deaths." },
+      { phase: "p3", label: "Phase 3 · Build", tone: "ok", title: "Species phenology, Euclidean maps, hazard-only SHY & observable 3rd-party SME", detail: "Add Species BELONGS_TO edges, extract visible (actor, action, target) pairs inside x.seen, and protect hazard w_nogo only during sleep.", check: "Lift on T-FOOD-4/5, T-PTY-1, and T-SOC-5/6 on unseen multi-day seeds." },
+      { phase: "frozen", label: "Frozen Ceiling", tone: "life", title: "Structural limits inside frozen src/sim/ & M6-W50.json (untouched until next freeze)", detail: "snakeFleeM = 6 m < snakeAlarmRangeM = 20 m (no flee legal in 6–20 m band); >=3 adult-male gate deadlocks patrols/hunts in small parties; weanOutcome = 0; fissionOn = 0; T-RNG-4 heldAsFail:true.", check: "Documented honestly; protocolHash() stays 100% intact." }
+    ];
+
+    let rmPhase = "all";
+    function renderRoadmap() {
+      const items = rmPhase === "all" ? ROADMAP : ROADMAP.filter(r => r.phase === rmPhase);
+      document.getElementById("roadmap-stage").innerHTML = `<div class="grid gap-2.5">${items.map(r => `
+        <div class="p-3.5 rounded-[10px] border border-[var(--border)] bg-[var(--background)] grid gap-1.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-medium text-[14px] text-[var(--foreground)]">${esc(r.title)}</span>
+            <span class="tag" data-tone="${r.tone}">${esc(r.label)}</span>
+          </div>
+          <p class="m-0 text-[13px] leading-[1.58] text-[var(--muted-foreground)]">${esc(r.detail)}</p>
+          <div class="font-mono text-[11.5px] text-[var(--cb-canopy)]">Falsifiable check: ${esc(r.check)}</div>
+        </div>
+      `).join("")}</div>`;
+    }
+    document.querySelectorAll(".rm-btn").forEach(b => b.addEventListener("click", () => {
+      rmPhase = b.dataset.phase;
+      document.querySelectorAll(".rm-btn").forEach(x => x.setAttribute("aria-pressed", String(x.dataset.phase === rmPhase)));
+      renderRoadmap();
+    }));
+    renderRoadmap();
+
+    // =========================================================================
+    // 10. INITIALIZE & READ HASH
+    // =========================================================================
+    buildToc();
+    const syncFromHash = () => {
+      const m = /^#page-(\d+)$/.exec(window.location.hash || "");
+      setCurrentPage(m ? Number(m[1]) : 1, false);
+    };
+    syncFromHash();
+    window.addEventListener("hashchange", syncFromHash);
+
+    window.addEventListener("themechange", applyThemeTokens);
+    window.__chimpGuide = { setCurrentPage, renderDiurnalChart, updatePlasticityBench, renderLadybugGraph, renderShyChart, renderMenuAutopsy, renderLockstepStage, renderCvSvg, renderRoadmap, getPage: () => currentPage };
+  })();
+  </script>
+</body>
+</html>

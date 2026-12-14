@@ -3,20 +3,14 @@ import { adapterIdentity } from '../providers/http';
 import { ProviderError, type AdapterIdentity, type DecisionProvider } from '../providers/types';
 import { DRIVE_CALL_MS } from './world';
 
-// The kernel of the mode "Model decides for every adult" in the browser: the R15 route on the local server
-// (server/r15.ts; its worker and scorer check the adapter's manifest, weights, preflight and data before it is ready, and
-// build the packet from the context the loop sends). Like R16's recorded kernel it returns the model's odds and their
-// first maximum; the loop's decoder draws. An answer from any adapter but the one the world is bound to is refused, and
-// a call past R16's watchdog (30 s) is refused: either goes to the rules for that one ask and is counted.
+// Browser kernel for the local R15 route (server/r15.ts). An answer from any
+// adapter other than the bound adapter, a call past the watchdog timeout, or a
+// repeated worker stop fails closed (throws KernelError so the lockstep loop
+// pauses the clock rather than falling back to rules).
 //
-// A worker that is busy or has stopped is waited for, not answered by the rules (second reading, docs/staging/
-// app-model-drives.md §6): the route has no queue and its worker stops on any failed score (server/r15-worker.ts), so
-// without this one stalled or dead worker sent every remaining ask of the pass to the rules (34 of 34 in the probe).
-// Busy (HTTP 429, a call still scoring) is asked again within the call's own 30 s. A worker that stopped, or a server
-// that serves another adapter or does not answer, is waited for until it serves the bound adapter again (a person
-// starts it in the model panel; `onWait` says why meanwhile, and main.ts pauses the clock), then the same call is asked
-// once more, as R16's supervisor asks a stalled packet once more; if the worker stops again on that call, it goes to the
-// rules and is counted.
+// While a worker is momentarily busy (HTTP 429) or stopped once, the kernel
+// waits for the bound adapter to become ready again (`onWait` reports why so
+// the UI pauses the clock) and retries the same call.
 
 export interface DriveKernelOptions {
   /** One call's limit, ms (R16's watchdog). */
