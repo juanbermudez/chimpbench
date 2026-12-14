@@ -1,0 +1,424 @@
+import { join } from 'node:path';
+import { invariant } from './canonical.ts';
+import { cachedMember, membersOf, type SourceInput } from './kibale-intake.ts';
+import { seeded } from './kibale-botany.ts';
+import { clamp, mix, type Vec3 } from './pack-glb.ts';
+import { byte, downsample, image, linear, mipChain, readScan, srgb, type Image, type Pyramid, type TextureRecipe } from './pack-textures.ts';
+import type { Tools } from './verify.ts';
+
+type Surface = [name: string, source: string, secondary: string | null, weight: number, repeatM: number,
+  color: Vec3, dry: number, wet: number, pore: number, reliefMm: number];
+
+export interface SurfaceInput {
+  schemaVersion: 1;
+  pack: 'kibale';
+  seed: 48;
+  ground: Surface[];
+  woodStone: Surface[];
+  atlasCells: string[];
+  hotPairs: Record<string, number[]>;
+  cold: [string, number][];
+  textures: TextureRecipe[];
+  codecs: Record<string, string[]>;
+  coldMaxBytes: number;
+  extendedMaxBytes: number;
+  pagesFileMaxBytes: number;
+}
+
+export interface TextureJob { row: TextureRecipe; pyramid: Pyramid[]; tier: 1 | 2; group: string }
+const size = 2048;
+const pixels = size * size;
+const mask = size - 1;
+const lin16 = Float32Array.from({ length: 65536 }, (_, i) => linear(i / 65535));
+const rgb = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+const lutSize = 4096;
+
+const aliases: Record<string, string> = {
+  Color: 'color', Diffuse: 'color', Displacement: 'height', nor_gl: 'normal', NormalGL: 'normal',
+  Rough: 'rough', Roughness: 'rough', AO: 'ao', AmbientOcclusion: 'ao', Alpha: 'alpha',
+};
+type Scan = ReturnType<typeof readScan>;
+interface Scans { color: Scan; height: Scan; normal: Scan; rough: Scan; ao?: Scan; alpha?: Scan }
+
+function percentile(sorted: Uint32Array, fraction: number): number {
+  const count = sorted.reduce((a, b) => a + b, 0);
+  let remaining = fraction * count;
+  for (let i = 0; i < sorted.length; i++) {
+    remaining -= sorted[i];
+    if (remaining <= 0) return i / (sorted.length - 1);
+  }
+  return 1;
+}
+
+function histogram(values: Float32Array, from = 0, to = 1): Uint32Array {
+  const buckets = new Uint32Array(lutSize);
+  for (const value of values) buckets[Math.round(clamp((value - from) / (to - from)) * (lutSize - 1))]++;
+  return buckets;
+}
+
+function blur(values: Float32Array, radius: number): Float32Array {
+  const pass = (from: Float32Array, to: Float32Array, stride: number, lineStride: number) => {
+    const width = 2 * radius + 1;
+    for (let i = 0; i < size; i++) {
+      const base = i * lineStride;
+      let total = 0;
+      for (let j = -radius; j <= radius; j++) total += from[base + (j & mask) * stride];
+      for (let j = 0; j < size; j++) {
+        to[base + j * stride] = total / width;
+        total += from[base + ((j + radius + 1) & mask) * stride] - from[base + ((j - radius) & mask) * stride];
+      }
+    }
+  };
+  const tmp = new Float32Array(pixels), result = new Float32Array(pixels);
+  // Three symmetric periodic box passes approximate the Gaussian at the stated sigma.
+  pass(values, tmp, 1, size);
+  pass(tmp, result, size, 1);
+  for (let i = 0; i < 2; i++) {
+    pass(result, tmp, 1, size);
+    pass(tmp, result, size, 1);
+  }
+  return result;
+}
+
+function pixelOffset(scan: Scan, x: number, y: number): number {
+  return (Math.floor(y * scan.height / size) * scan.width + Math.floor(x * scan.width / size)) * 4;
+}
+
+function scalar(scan: Scan, x: number, y: number): number {
+  return scan.pixels[pixelOffset(scan, x, y)] / 65535;
+}
+
+interface Prepared extends Scans {
+  disp: Float32Array;
+  local: Float32Array;
+  aoValues: Float32Array;
+  exposure: number;
+  clip: number;
+  decorrelate: boolean;
+}
+
+function prepare(scans: Scans): Prepared {
+  const lum = new Float32Array(pixels);
+  const heights = new Float32Array(pixels);
+  const aoValues = new Float32Array(pixels);
+  for (let i = 0; i < pixels; i++) {
+    const x = i & mask, y = i >> 11;
+    const j = pixelOffset(scans.color, x, y);
+    const color = scans.color.pixels;
+    lum[i] = rgb(lin16[color[j]], lin16[color[j + 1]], lin16[color[j + 2]]);
+    heights[i] = scalar(scans.height, x, y);
+    if (scans.ao) aoValues[i] = scalar(scans.ao, x, y);
+  }
+  const heightsHistogram = histogram(heights);
+  const low = percentile(heightsHistogram, 0.02), high = percentile(heightsHistogram, 0.98);
+  invariant(high - low > 0.001, 'Flat displacement input');
+  for (let i = 0; i < pixels; i++) heights[i] = clamp((heights[i] - low) / (high - low));
+  if (!scans.ao) {
+    const average = blur(heights, 8);
+    for (let i = 0; i < pixels; i++) aoValues[i] = clamp(1 - 0.6 * Math.max(0, average[i] - heights[i]), 0.65);
+  }
+  let sumY = 0, sumA = 0, sumYY = 0, sumAA = 0, sumYA = 0;
+  const logLum = new Float32Array(pixels);
+  for (let i = 0; i < pixels; i++) {
+    const y = lum[i], a = aoValues[i];
+    sumY += y; sumA += a; sumYY += y * y; sumAA += a * a; sumYA += y * a;
+    logLum[i] = Math.log(Math.max(y, 0.01));
+  }
+  const correlation = (sumYA - sumY * sumA / pixels) /
+    Math.sqrt((sumYY - sumY * sumY / pixels) * (sumAA - sumA * sumA / pixels));
+  const local = blur(logLum, 64);
+  const exposure = mix(-5, 0, percentile(histogram(local, -5, 0), 0.5));
+  const clipped = percentile(histogram(lum), 0.999);
+  return { ...scans, disp: heights, aoValues, local, exposure, clip: clipped, decorrelate: correlation > 0.30 };
+}
+
+function sourceColor(source: Prepared, x: number, y: number, result: Float32Array): void {
+  const offset = pixelOffset(source.color, x, y);
+  const values = source.color.pixels;
+  const r = lin16[values[offset]], g = lin16[values[offset + 1]], b = lin16[values[offset + 2]];
+  const i = y * size + x;
+  const gain = clamp(Math.exp(source.exposure - source.local[i]), 0.8, 1.25);
+  const direct = source.decorrelate ? Math.max(0.8, 0.55 + 0.45 * source.aoValues[i]) : 1;
+  const k = Math.min(gain / direct, 1.35, source.clip / Math.max(rgb(r, g, b), 1e-5));
+  result[0] = r * k;
+  result[1] = g * k;
+  result[2] = b * k;
+}
+
+const normalX = (scan: Scan, offset: number) => scan.pixels[offset] / 32767.5 - 1;
+
+function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
+  const [name, , , secondaryWeight, , target, dry, , , relief] = row;
+  const color = new Float32Array(pixels * 3);
+  const rough = new Float32Array(pixels);
+  const heights = new Float32Array(pixels);
+  const nr = image(size);
+  const ah = image(size);
+  const p = new Float32Array(3), q = new Float32Array(3);
+  const distribution = Array.from({ length: 4 }, () => new Uint32Array(lutSize));
+  const ridgeRng = seeded('roots', 0, 'surface');
+  const ridges = Array.from({ length: 6 }, (_, i) => ({
+    row: i / 6 + ridgeRng() * 0.065, phase: ridgeRng() * Math.PI * 2,
+    spread: mix(0.008, 0.026, ridgeRng()) / row[4], height: mix(4, 12, ridgeRng()) / relief,
+  }));
+  const litterRng = seeded('litter', 0, 'scatter');
+  const litter = Array.from({ length: Math.round(18 * row[4] ** 2) }, () => ({
+    x: litterRng(), y: litterRng(), angle: litterRng() * Math.PI * 2, length: mix(0.05, 0.11, litterRng()) / row[4],
+  })).map(leaf => ({ ...leaf, cos: Math.cos(leaf.angle), sin: Math.sin(leaf.angle) }));
+  for (let i = 0; i < pixels; i++) {
+    const x = i & mask, y = i >> 11;
+    const u = (y + 758) & mask, v = (1249 - x) & mask;
+    const j = v * size + u;
+    let root = 0;
+    if (name === 'roots') for (const ridge of ridges) {
+      const center = ridge.row + 0.036 * Math.sin(x / size * Math.PI * 2 + ridge.phase);
+      const distance = y / size - center;
+      root = Math.max(root, ridge.height * Math.exp(-0.5 * ((distance - Math.round(distance)) / ridge.spread) ** 2));
+    }
+    const weight = name === 'roots' ? secondaryWeight * clamp(root * 2.1) : secondaryWeight;
+    sourceColor(primary, x, y, p);
+    if (secondary) sourceColor(secondary, u, v, q);
+    let leaf = 0;
+    if (name === 'litter') for (const shape of litter) {
+      const x0 = x / size - shape.x, y0 = y / size - shape.y;
+      const dx = x0 - Math.round(x0), dy = y0 - Math.round(y0);
+      const axial = (dx * shape.cos + dy * shape.sin) * 2 / shape.length;
+      const across = (-dx * shape.sin + dy * shape.cos) * 6 / shape.length;
+      leaf = Math.max(leaf, clamp((1 - axial * axial - Math.abs(across)) * 8));
+    }
+    const lum = rgb(p[0], p[1], p[2]);
+    const tint = name === 'litter' && p[0] > p[1] && p[1] > 1.4 * p[2] ? 0.65 : 0;
+    for (let lane = 0; lane < 3; lane++) {
+      let value = mix(p[lane], name === 'moss' && secondary ? p[lane] + q[lane] *
+        (1 - Math.exp(secondary.local[j] - secondary.exposure)) : q[lane], weight);
+      if (tint) value = mix(value, lum * [1.26, 0.86, 0.55][lane], tint);
+      if (leaf) value *= 1 + leaf * [0.08, -0.09, -0.20][lane];
+      if (name === 'laterite') value = Math.min(value, lum > 0.35 ? 0.34 : 1);
+      if (name === 'pale' && Math.sin(x * 0.057) * Math.sin(y * 0.109) > 0.994) value *= 0.82;
+      color[i * 3 + lane] = value;
+      distribution[lane][Math.round(clamp(value) * (lutSize - 1))]++;
+    }
+    const a = pixelOffset(primary.normal, x, y);
+    let nx = normalX(primary.normal, a), ny = normalX(primary.normal, a + 1);
+    let r = scalar(primary.rough, x, y), ao = primary.aoValues[i], h = primary.disp[i];
+    if (secondary) {
+      const b = pixelOffset(secondary.normal, u, v);
+      nx = mix(nx, -normalX(secondary.normal, b + 1), weight);
+      ny = mix(ny, normalX(secondary.normal, b), weight);
+      r = mix(r, scalar(secondary.rough, u, v), weight);
+      ao = mix(ao, secondary.aoValues[j], weight);
+      h = mix(h, secondary.disp[j], weight);
+    }
+    rough[i] = r;
+    distribution[3][Math.round(clamp(r) * (lutSize - 1))]++;
+    heights[i] = clamp(h * (1 - 0.35 * root) + 0.62 * root + 0.065 * leaf);
+    const normalStrength = name === 'gravel' ? 0.78 : 1;
+    nr.pixels[i * 4] = byte(0.5 + 0.5 * nx * normalStrength);
+    nr.pixels[i * 4 + 1] = byte(0.5 + 0.5 * ny * normalStrength);
+    nr.pixels[i * 4 + 3] = byte(ao);
+  }
+  const medians = distribution.map(buckets => percentile(buckets, 0.5));
+  const filteredHeight = name === 'laterite' || name === 'mud' ? blur(heights, 8) : undefined;
+  for (let i = 0; i < pixels; i++) {
+    for (let lane = 0; lane < 3; lane++) ah.pixels[i * 4 + lane] =
+      byte(srgb(clamp(target[lane] + 0.85 * (color[i * 3 + lane] - medians[lane]), 0.03, 0.75)));
+    const height = filteredHeight ? mix(heights[i], filteredHeight[i], 0.75) : heights[i];
+    ah.pixels[i * 4 + 3] = byte(filteredHeight ? mix(0.5, height, 0.77) : height);
+    nr.pixels[i * 4 + 2] = byte(clamp(dry + clamp(rough[i] - medians[3], -0.13, 0.13), 0.35, 0.97));
+    if (name === 'roots') {
+      const x = i & mask;
+      const left = (i - x) + ((x - 1) & mask), right = (i - x) + ((x + 1) & mask);
+      const dx = heights[right] - heights[left];
+      const dz = heights[(i + size) & (pixels - 1)] - heights[(i - size) & (pixels - 1)];
+      const nx = nr.pixels[i * 4] / 127.5 - 1 - dx * relief * 0.15;
+      const ny = nr.pixels[i * 4 + 1] / 127.5 - 1 + dz * relief * 0.15;
+      const scale = Math.max(1, Math.hypot(nx, ny));
+      nr.pixels[i * 4] = byte(0.5 + nx / (2 * scale));
+      nr.pixels[i * 4 + 1] = byte(0.5 + ny / (2 * scale));
+    }
+  }
+  // Balance the high-frequency residual against the projected median before baking the delivery tiers.
+  // Keep the master within the grade tolerance while correcting skew introduced by area filtering.
+  let reference = ah;
+  while (reference.width > 256) reference = downsample(reference, 'AH');
+  const projected = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  for (let i = 0; i < reference.pixels.length; i += 4) {
+    for (let c = 0; c < 3; c++) projected[c][reference.pixels[i + c]]++;
+  }
+  const shift = projected.map((bins, c) => clamp(target[c] - linear(percentile(bins, 0.5)), -0.018, 0.018));
+  const adjust = shift.map(offset => Uint8Array.from({ length: 256 }, (_, i) =>
+    byte(srgb(clamp(linear(i / 255) + offset, 0.03, 0.75)))));
+  for (let i = 0; i < ah.pixels.length; i += 4) {
+    for (let c = 0; c < 3; c++) ah.pixels[i + c] = adjust[c][ah.pixels[i + c]];
+  }
+  return { AH: mipChain(ah, 'AH', 12), NR: mipChain(nr, 'NR', 12) };
+}
+
+function fernIsland(scan: Scan) {
+  const side = 512, half = side / 2;
+  const alpha = new Uint8Array(side * side);
+  for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+    if (Math.abs(x - half) > 8 && scalar(scan, x * 4, y * 4) > 0.5) alpha[y * side + x] = 1;
+  }
+  const queue = new Int32Array(side * side);
+  let bestCount = 0, best = [0, 0, side, side];
+  for (let start = 0; start < alpha.length; start++) {
+    if (!alpha[start]) continue;
+    alpha[start] = 0;
+    let end = 1;
+    queue[0] = start;
+    const bounds = [side, side, 0, 0];
+    for (let cursor = 0; cursor < end; cursor++) {
+      const index = queue[cursor], x = index % side, y = index >> 9;
+      bounds[0] = Math.min(x, bounds[0]); bounds[1] = Math.min(y, bounds[1]);
+      bounds[2] = Math.max(x, bounds[2]); bounds[3] = Math.max(y, bounds[3]);
+      for (const next of [x ? index - 1 : -1, x < side - 1 ? index + 1 : -1, index - side, index + side]) {
+        if (alpha[next]) { alpha[next] = 0; queue[end++] = next; }
+      }
+    }
+    const w = bounds[2] - bounds[0], h = bounds[3] - bounds[1];
+    if (end > bestCount && w >= 4 && h >= 4 && w * h < side * side / 7) {
+      bestCount = end;
+      best = bounds;
+    }
+  }
+  invariant(bestCount > 0, 'No isolated fern pinna');
+  return best.map(value => value * 4);
+}
+
+const bladeWidths = [0.74, 0.52, 0.63, 0.50, 0.82, 0.60, 0.40, 0.59];
+
+function atlas(scans: Scans) {
+  invariant(scans.alpha, 'Missing fern coverage');
+  const ac = image(size), nt = image(size);
+  const box = fernIsland(scans.alpha);
+  const hulls: number[][][] = [];
+  for (let cell = 0; cell < 8; cell++) {
+    const w = 512, h = 1024;
+    const startX = (cell % 4) * w, startY = (cell >> 2) * h;
+    const base = cell === 1 ? [0.045, 0.096, 0.032] : cell === 7 ? [0.139, 0.089, 0.033] : [0.065, 0.155, 0.041];
+    const width = bladeWidths[cell];
+    const hull = [[0.5, 0.94]];
+    for (const sign of [1, -1]) {
+      const steps = sign > 0 ? [0.12, 0.30, 0.50, 0.70, 0.88] : [0.88, 0.70, 0.50, 0.30, 0.12];
+      for (const t of steps) hull.push([0.5 + sign * width * 0.5 * Math.sin(Math.PI * t) ** 0.86, 0.94 - t * 0.86]);
+      if (sign > 0) hull.push([0.5, 0.08]);
+    }
+    hulls.push(hull);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const t = (0.94 - (y + 0.5) / h) / 0.86;
+      const side = (x + 0.5) / w - 0.5;
+      const widthHere = width * 0.5 * Math.sin(Math.PI * clamp(t)) ** 0.86;
+      const waviness = (0.003 + (cell % 3) * 0.0014) * Math.sin(t * 95 + cell + 7 * side);
+      let coverage = t > 0 && t < 1 ? clamp((widthHere + waviness - Math.abs(side)) * w + 0.5) : 0;
+      const midrib = Math.exp(-Math.abs(side) * (cell === 6 ? 121 : 190));
+      const veins = (0.5 + 0.5 * Math.cos(t * 112 + Math.abs(side) * 32 + 2 * Math.sin(t * 7))) ** 19;
+      const detail = 0.5 * Math.sin(x * 0.27 + y * 0.19) + 0.5 * Math.cos(x * 0.121 - y * 0.083);
+      let gain = 0.86 + 0.17 * Math.sin(t * 6) + 0.34 * midrib + 0.085 * veins + 0.027 * detail;
+      let nx = -Math.sign(side) * 0.15 + 0.05 * detail, ny = 0.026 * Math.cos(t * 112 + Math.abs(side) * 32);
+      if (cell === 3) {
+        const sx = Math.floor(mix(box[0], box[2], clamp((x - 16) / (w - 32))));
+        const sy = Math.floor(mix(box[1], box[3], clamp((y - 16) / (h - 32))));
+        const offset = pixelOffset(scans.color, sx, sy);
+        const values = scans.color.pixels;
+        const luma = rgb(lin16[values[offset]], lin16[values[offset + 1]], lin16[values[offset + 2]]);
+        const alpha = scalar(scans.alpha, sx, sy);
+        if (alpha > 0.5) {
+          gain = mix(gain, clamp(luma / 0.16, 0.72, 1.25), 0.5);
+          const source = pixelOffset(scans.normal, sx, sy);
+          nx = mix(nx, normalX(scans.normal, source), 0.64);
+          ny = mix(ny, normalX(scans.normal, source + 1), 0.64);
+        }
+        coverage *= 0.88 + 0.12 * alpha;
+      }
+      const i = ((startY + y) * size + startX + x) * 4;
+      ac.pixels[i] = byte(srgb(base[0] * gain));
+      ac.pixels[i + 1] = byte(srgb(base[1] * gain));
+      ac.pixels[i + 2] = byte(srgb(base[2] * gain));
+      ac.pixels[i + 3] = byte(coverage);
+      nt.pixels[i] = byte(0.5 + 0.5 * nx);
+      nt.pixels[i + 1] = byte(0.5 + 0.5 * ny);
+      nt.pixels[i + 2] = byte(0.37 + 0.25 * midrib + 0.04 * veins);
+      nt.pixels[i + 3] = byte(0.57 + 0.07 * (cell % 3) - 0.08 * midrib);
+    }
+  }
+  return { AC: mipChain(ac, 'AC', 12, [4, 2]), NT: mipChain(nt, 'NT', 12), hulls, fernRegion: box };
+}
+
+export async function surfaceJobs(input: SurfaceInput, sources: SourceInput, tools: Tools, cache: string) {
+  const prepared = new Map<string, Prepared>();
+  async function scans(id: string): Promise<Scans> {
+    const results: Record<string, Scan> = {};
+    for (const row of sources.downloads.filter(source => source.id === id)) {
+      for (const member of membersOf(row)) {
+        invariant(aliases[member.role], `Unexpected texture channel ${member.role}`);
+        const bytes = await cachedMember(cache, member);
+        results[aliases[member.role]] = readScan(bytes, join(cache, member.sha256), tools.ffmpeg);
+      }
+    }
+    invariant(results.color && results.height && results.normal && results.rough, `Incomplete surface scans for ${id}`);
+    return results as unknown as Scans;
+  }
+  async function surface(id: string): Promise<Prepared> {
+    const previous = prepared.get(id);
+    if (previous) {
+      prepared.delete(id);
+      prepared.set(id, previous);
+      return previous;
+    }
+    if (prepared.size >= 3) prepared.delete(prepared.keys().next().value!);
+    const next = prepare(await scans(id));
+    // Packed preparation keeps only the source channels it still samples.
+    prepared.set(id, next);
+    return next;
+  }
+  async function materials(rows: Surface[]) {
+    const output: ReturnType<typeof grade>[] = [];
+    for (const row of rows) output.push(grade(row, await surface(row[1]), row[2] ? await surface(row[2]) : undefined));
+    return output;
+  }
+  const ground = await materials(input.ground);
+  const wood = await materials(input.woodStone);
+  prepared.clear();
+  const leaf = atlas(await scans('fern_02'));
+  const jobs: TextureJob[] = [];
+
+  function add(row: TextureRecipe, pyramids: Pyramid[], tier: 1 | 2, group: string) {
+    const first = 11 - Math.log2(row[2]);
+    invariant(Number.isInteger(first), 'Expected a power-of-two surface size');
+    jobs.push({ row, pyramid: pyramids.map(chain => chain.slice(first, first + row[3])), tier, group });
+  }
+  input.textures.forEach((row, index) => {
+    const [stem, , , , channels] = row;
+    if (stem.startsWith('crown_')) return;
+    const tier = index < 6 ? 1 : 2;
+    if (channels === 'AC' || channels === 'NT') {
+      add(row, [leaf[channels]], tier, tier === 1 ? 'leaf' : 'leaf-hot');
+    } else if (channels === 'AH' || channels === 'NR') {
+      if (stem.includes('{pair}')) {
+        for (const [name, layers] of Object.entries(input.hotPairs)) {
+          add([stem.replace('{pair}', name), ...row.slice(1)] as TextureRecipe,
+            layers.map(layer => ground[layer][channels]), tier, `ground-${name}`);
+        }
+      } else if (stem.includes('{id}')) {
+        input.woodStone.forEach(([name], layer) => add([stem.replace('{id}', name), ...row.slice(1)] as TextureRecipe,
+          [wood[layer][channels]], tier, `wood-${name}`));
+      } else {
+        const groundRow = stem.startsWith('ground_');
+        add(row, (groundRow ? ground : wood).map(material => material[channels]), tier, groundRow ? 'ground' : 'woodstone');
+      }
+    }
+  });
+  return {
+    jobs, metadata: {
+      version: 1, ground: input.ground.map(([id, , , , repeatM, , dry, wet, pore, reliefMm]) =>
+        ({ id, repeatM, dry, wet, pore, reliefMm })),
+      woodStone: input.woodStone.map(([id, , , , repeatM, , dry, wet, pore, reliefMm]) =>
+        ({ id, repeatM, dry, wet, pore, reliefMm })),
+      atlas: input.atlasCells.map((id, i) => ({
+        id, rect: [(i % 4) / 4, (i >> 2) / 2, 0.25, 0.5], hull: leaf.hulls[i],
+        stem: [0.5, 0.94], tip: [0.5, 0.08],
+      })), fernRegion: leaf.fernRegion,
+    },
+  };
+}

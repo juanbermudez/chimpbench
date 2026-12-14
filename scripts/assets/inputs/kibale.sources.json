@@ -1,0 +1,667 @@
+{
+  "schemaVersion": 1,
+  "pack": "kibale",
+  "retrievedOn": "2026-12-13",
+  "licenseId": "CC0-1.0",
+  "providers": {
+    "ph": {
+      "catalog": "https://polyhaven.com/a/",
+      "licenseUrl": "https://polyhaven.com/license",
+      "api": "https://api.polyhaven.com/files/"
+    },
+    "acg": {
+      "catalog": "https://ambientcg.com/view?id=",
+      "licenseUrl": "https://docs.ambientcg.com/license/",
+      "api": "https://ambientcg.com/api/v3/assets?include=downloads&id="
+    }
+  },
+  "downloads": [
+    {
+      "id": "Bark001",
+      "provider": "acg",
+      "author": "ambientCG",
+      "role": "zip",
+      "bytes": 35669404,
+      "sha256": "99e4e2879ab1b3c2dbbd55cb1bfe95b028efc96cd89c77248e5e14fd639c22b5",
+      "url": "https://ambientcg.com/get?file=Bark001_2K-PNG.zip",
+      "members": [
+        {
+          "role": "Color",
+          "path": "Bark001_2K-PNG_Color.png",
+          "bytes": 4454002,
+          "sha256": "ac495013ee25b023a34fc3776f2cb90d6a486e4f8b6c7b74a2b1a975ad044b06"
+        },
+        {
+          "role": "Displacement",
+          "path": "Bark001_2K-PNG_Displacement.png",
+          "bytes": 3803519,
+          "sha256": "13a64998e6dfc7d9836c61ebe680793e2f958ef4dffb4112261d0011020590aa"
+        },
+        {
+          "role": "NormalGL",
+          "path": "Bark001_2K-PNG_NormalGL.png",
+          "bytes": 12248045,
+          "sha256": "d4c4677067dbc1aecd693aec7a9f76ff585a2bcc15e35c03d3e790ffa95bc944"
+        },
+        {
+          "role": "Roughness",
+          "path": "Bark001_2K-PNG_Roughness.png",
+          "bytes": 1362040,
+          "sha256": "1d68f160cf42810bcaf6c1783e27f3f905069bf7ea803f6e5237df19bf1c1ecf"
+        }
+      ]
+    },
+    {
+      "id": "Ground037",
+      "provider": "acg",
+      "author": "ambientCG",
+      "role": "zip",
+      "bytes": 72439572,
+      "sha256": "d36d714948dcb1eb075785f207132b333d8b4a508f539e20d981d53946c4dfed",
+      "url": "https://ambientcg.com/get?file=Ground037_2K-PNG.zip",
+      "members": [
+        {
+          "role": "AmbientOcclusion",
+          "path": "Ground037_2K-PNG_AmbientOcclusion.png",
+          "bytes": 1769581,
+          "sha256": "9fd7b6f6a73c2b4615d9e78f30373f78c2c2aea8be676d3c3cf2d852f3d8e597"
+        },
+        {
+          "role": "Color",
+          "path": "Ground037_2K-PNG_Color.png",
+          "bytes": 10683243,
+          "sha256": "d8422045bc369dc1f113bfe3ee9a91faebeb65f074259770bc9bfd96357bfa85"
+        },
+        {
+          "role": "Displacement",
+          "path": "Ground037_2K-PNG_Displacement.png",
+          "bytes": 6670586,
+          "sha256": "4b2bb93973390c7be7a32b774a3c03726860bf753006ff0b177854bb64c9b395"
+        },
+        {
+          "role": "NormalGL",
+          "path": "Ground037_2K-PNG_NormalGL.png",
+          "bytes": 24384109,
+          "sha256": "50d0027364638eecf4c5b4f4c42bfe2a191b4a3affc6309403df0aa4f6a21e8b"
+        },
+        {
+          "role": "Roughness",
+          "path": "Ground037_2K-PNG_Roughness.png",
+          "bytes": 2916727,
+          "sha256": "2b627a44ef1321d464f0eb6a0728617f97ab996be68bd9f7dd3bbb9e84c8b037"
+        }
+      ]
+    },
+    {
+      "id": "ScatteredLeaves008",
+      "provider": "acg",
+      "author": "ambientCG",
+      "role": "zip",
+      "bytes": 67370470,
+      "sha256": "4d0fca40681f362fc1a01ad8f9d0d5310dba017c9406283cb16ed467264c3e1a",
+      "url": "https://ambientcg.com/get?file=ScatteredLeaves008_2K-PNG.zip",
+      "members": [
+        {
+          "role": "AmbientOcclusion",
+          "path": "ScatteredLeaves008_2K-PNG_AmbientOcclusion.png",
+          "bytes": 2790134,
+          "sha256": "dc792f368a531f71622989e0105e3f44c6b7d0afaa5d9d65b8bcf85a13ac74e2"
+        },
+        {
+          "role": "Color",
+          "path": "ScatteredLeaves008_2K-PNG_Color.png",
+          "bytes": 7929857,
+          "sha256": "9c2537f4629c3bc414c0a2c2ffa3686d0f7de5630d8c3060378be813121b3229"
+        },
+        {
+          "role": "Displacement",
+          "path": "ScatteredLeaves008_2K-PNG_Displacement.png",
+          "bytes": 6917788,
+          "sha256": "c5a1a779f7251a9b8d48851edef69f6f2807dbf97b922832cfe40aa5d0f440ce"
+        },
+        {
+          "role": "NormalGL",
+          "path": "ScatteredLeaves008_2K-PNG_NormalGL.png",
+          "bytes": 22896521,
+          "sha256": "8797f43ac81a26b75acc4dcae978b34a044a755470af4839715ea4ebd7620d2c"
+        },
+        {
+          "role": "Roughness",
+          "path": "ScatteredLeaves008_2K-PNG_Roughness.png",
+          "bytes": 2285314,
+          "sha256": "866d20f7e67b818a3904bbf74a1524e7e7595ce5f9d3bee7623fcd5ceb1f9f12"
+        }
+      ]
+    },
+    {
+      "id": "bark_brown_02",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "AO",
+      "bytes": 3912373,
+      "sha256": "ec1bb5a63f0aa9866e7ccf7a29b2c15b8e8ca780ad5d3327bd060dbf4b5df9b0",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/bark_brown_02/bark_brown_02_ao_2k.png",
+      "md5": "9a0cbce89e0749733589dd2faba4618a"
+    },
+    {
+      "id": "bark_brown_02",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Diffuse",
+      "bytes": 8514206,
+      "sha256": "e2c2563e4149bf06386f8e8db590d5c2d7e8f2459e3e08132fe616acb2d07085",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/bark_brown_02/bark_brown_02_diff_2k.png",
+      "md5": "c2d57e5293da1d365ac395cae19b1d9b"
+    },
+    {
+      "id": "bark_brown_02",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Displacement",
+      "bytes": 6555476,
+      "sha256": "9428b672837475fac8fbd4377e5b10a8b344fa3f2a5ee8fed66cccff9c0e67d8",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/bark_brown_02/bark_brown_02_disp_2k.png",
+      "md5": "8bc0ca06214c073060c7bafee313214d"
+    },
+    {
+      "id": "bark_brown_02",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Rough",
+      "bytes": 2827131,
+      "sha256": "e36caff0fcb15dc78998d83fae32b83c5afe711a086e342af34b417d8104ac76",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/bark_brown_02/bark_brown_02_rough_2k.png",
+      "md5": "27383735fba1354d912e35046985acc3"
+    },
+    {
+      "id": "bark_brown_02",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "nor_gl",
+      "bytes": 9323032,
+      "sha256": "d37078fc9b058f60b9445e53f8fef7c74caf8065b325a07521152b6033229456",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/bark_brown_02/bark_brown_02_nor_gl_2k.png",
+      "md5": "24bbfca9cae988a4a753cb42123cab3f"
+    },
+    {
+      "id": "brown_mud_leaves_01",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "AO",
+      "bytes": 7914785,
+      "sha256": "244b086e90529d36a0c3af003cd117c1749b49ea490783d5d87f756f78212568",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/brown_mud_leaves_01/brown_mud_leaves_01_ao_2k.png",
+      "md5": "dc2d8209a9f54e0e2e90b240bc9b2abd"
+    },
+    {
+      "id": "brown_mud_leaves_01",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Diffuse",
+      "bytes": 23451754,
+      "sha256": "2c60338dd2c83276b7b6b93abb637c6fe88660d7fe034ce26ce1bbce79466071",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/brown_mud_leaves_01/brown_mud_leaves_01_diff_2k.png",
+      "md5": "6809afc11a51c4ace20963aa530884b1"
+    },
+    {
+      "id": "brown_mud_leaves_01",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Displacement",
+      "bytes": 6888729,
+      "sha256": "a6d41eee4c01717b7b0b71e6fbd9a46b903312ee440c3ada3d3c013cafc65263",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/brown_mud_leaves_01/brown_mud_leaves_01_disp_2k.png",
+      "md5": "5b89fee9ce8ca0bab40a8e049b70ab6a"
+    },
+    {
+      "id": "brown_mud_leaves_01",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Rough",
+      "bytes": 7334734,
+      "sha256": "2814ae484902295dd2b0be31662aada136350874862ec387a7b8aeb2f0454ef2",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/brown_mud_leaves_01/brown_mud_leaves_01_rough_2k.png",
+      "md5": "dd5b4d14072667d7dc6877aa05aff9b8"
+    },
+    {
+      "id": "brown_mud_leaves_01",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "nor_gl",
+      "bytes": 24179463,
+      "sha256": "1737073d6e4af451ed7f818c12644d7eb197bfadec14ba6ea00d17c9e043db49",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/brown_mud_leaves_01/brown_mud_leaves_01_nor_gl_2k.png",
+      "md5": "73448334bcd661e663f6c8b264ff2067"
+    },
+    {
+      "id": "fern_02",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "AO",
+      "bytes": 2672286,
+      "sha256": "cfd6f722b954986b17eeac960c7113522bfb2596741e1f41f3ba135150d41c38",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/2k/fern_02/fern_02_ao_2k.png",
+      "md5": "4e642c237d1ea9ff8cb649c6453ac6d9"
+    },
+    {
+      "id": "fern_02",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "Alpha",
+      "bytes": 230089,
+      "sha256": "f51eb9b8f9f4b25a882f8fe12d1ef53ba69448bac7e71396ec1f05b684e9ea75",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/2k/fern_02/fern_02_alpha_2k.png",
+      "md5": "ff18f7e8e869c58eac8f9c7d7c519f4a"
+    },
+    {
+      "id": "fern_02",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "Diffuse",
+      "bytes": 6422277,
+      "sha256": "25168368e55d56e1d4eb97aaf72b1ea7c59b61aa75d64ebca86150a34762a583",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/2k/fern_02/fern_02_diff_2k.png",
+      "md5": "3cf4791cc57bafa48df0026ddace3b7b"
+    },
+    {
+      "id": "fern_02",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "Displacement",
+      "bytes": 2576755,
+      "sha256": "c84f70be0b7e5d4c4f144c6936e45e91255c7bafe20ffbfb603f1670b71869b9",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/2k/fern_02/fern_02_disp_2k.png",
+      "md5": "2ec64ddd8c69e12b384e6f980f49b831"
+    },
+    {
+      "id": "fern_02",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "Rough",
+      "bytes": 1338982,
+      "sha256": "ab0f177eb54647de5bd6b889b9be7a3e7d427b1a9bd5135412eb8a6c0e1a586f",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/2k/fern_02/fern_02_rough_2k.png",
+      "md5": "bb4e43e2ff20a3e1d7fde7bb6680c54b"
+    },
+    {
+      "id": "fern_02",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "nor_gl",
+      "bytes": 10596774,
+      "sha256": "0f66d392641b547bc4e5a2254f93177db2b28dadbe03c8eaac92ff8e8cb5def9",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/2k/fern_02/fern_02_nor_gl_2k.png",
+      "md5": "f7f25f0b4e0ae7ef9b8c39789a4a94dc"
+    },
+    {
+      "id": "forest_floor",
+      "provider": "ph",
+      "author": "eye-candy.xyz",
+      "role": "AO",
+      "bytes": 10202287,
+      "sha256": "c8db2039efbef1abfb41beb7e7c1ac21b89947bc841109182202a13af7e94b00",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/forest_floor/forest_floor_ao_2k.png",
+      "md5": "5aa14e8a01d5a2d2aaa50f8ef50ec88e"
+    },
+    {
+      "id": "forest_floor",
+      "provider": "ph",
+      "author": "eye-candy.xyz",
+      "role": "Diffuse",
+      "bytes": 24377183,
+      "sha256": "57ae7f196120cde2089950a867030eb44ded2772085a5901ae4eff1c6d371326",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/forest_floor/forest_floor_diff_2k.png",
+      "md5": "ea908c7f5af9a73708c5fbac2087da50"
+    },
+    {
+      "id": "forest_floor",
+      "provider": "ph",
+      "author": "eye-candy.xyz",
+      "role": "Displacement",
+      "bytes": 9688528,
+      "sha256": "29210ea1d71937d4e7054db9a9e3b7f9606786c9ca37b4645d9715b5ecd88259",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/forest_floor/forest_floor_disp_2k.png",
+      "md5": "e466bdb1b2cb48286086b4e95c9374ed"
+    },
+    {
+      "id": "forest_floor",
+      "provider": "ph",
+      "author": "eye-candy.xyz",
+      "role": "Rough",
+      "bytes": 10360146,
+      "sha256": "c252f41ecbf590172fa182ebe0ffcc450eaff6742f66cb8bc0c9dd3725cf283d",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/forest_floor/forest_floor_rough_2k.png",
+      "md5": "2c0541d9f67b4e6e2b5be7dad7f668c5"
+    },
+    {
+      "id": "forest_floor",
+      "provider": "ph",
+      "author": "eye-candy.xyz",
+      "role": "nor_gl",
+      "bytes": 23895148,
+      "sha256": "4f9b2fe02a1ac0193dbea0ba9db621764636832e64631ca6c0de40ca662217a6",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/forest_floor/forest_floor_nor_gl_2k.png",
+      "md5": "b459fac402021286c10cb98b0f708e2c"
+    },
+    {
+      "id": "kloofendal_48d_partly_cloudy_puresky",
+      "provider": "ph",
+      "author": "Greg Zaal, Jarod Guest",
+      "role": "hdri",
+      "bytes": 20062163,
+      "sha256": "e56997073870b6c1afec424cbc7f9fc307dd96ac70b975defacac091926a03e6",
+      "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/exr/2k/kloofendal_48d_partly_cloudy_puresky_2k.exr",
+      "md5": "299976fb6e389e5349fabe80cf746b48"
+    },
+    {
+      "id": "metasequoia_bark",
+      "provider": "ph",
+      "author": "Charlotte Baglioni",
+      "role": "AO",
+      "bytes": 7166312,
+      "sha256": "dd24279d185e38fdd55fc983e2019484d7855dfd670a059e3e1e75e9b9f1d885",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metasequoia_bark/metasequoia_bark_ao_2k.png",
+      "md5": "881e59c7ee428738d8d7ec698d8f2f56"
+    },
+    {
+      "id": "metasequoia_bark",
+      "provider": "ph",
+      "author": "Charlotte Baglioni",
+      "role": "Diffuse",
+      "bytes": 22287848,
+      "sha256": "138cfd19deaa9b01e859d9fcb8a4a43659f250f785ec7adfc400f3fd35a7a9ba",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metasequoia_bark/metasequoia_bark_diff_2k.png",
+      "md5": "a75e2d37b25b3f27221d20bcda1a38a6"
+    },
+    {
+      "id": "metasequoia_bark",
+      "provider": "ph",
+      "author": "Charlotte Baglioni",
+      "role": "Displacement",
+      "bytes": 5597571,
+      "sha256": "11c3cee98fdc4921c7c1ac40525341430494ab3cf8bfc6fc4150585a6da0eff1",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metasequoia_bark/metasequoia_bark_disp_2k.png",
+      "md5": "d13593b983b05776ff840e58d80a19d3"
+    },
+    {
+      "id": "metasequoia_bark",
+      "provider": "ph",
+      "author": "Charlotte Baglioni",
+      "role": "Rough",
+      "bytes": 6201528,
+      "sha256": "f157d36b2013e882231bab7d64cdaf7e95ea65b42561ee1673b498e6626f269b",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metasequoia_bark/metasequoia_bark_rough_2k.png",
+      "md5": "3bd4a2d8cefd392063d5e360da942356"
+    },
+    {
+      "id": "metasequoia_bark",
+      "provider": "ph",
+      "author": "Charlotte Baglioni",
+      "role": "nor_gl",
+      "bytes": 22790585,
+      "sha256": "d85fbb974ec0e73956f1636fa57ec4236046ce4930e1979f442f95eca8dccacb",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/metasequoia_bark/metasequoia_bark_nor_gl_2k.png",
+      "md5": "fd95d9e632ffad06eee2501c3e121074"
+    },
+    {
+      "id": "moss_wood",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "AO",
+      "bytes": 2970341,
+      "sha256": "41af947868439742bab61e3349c5aa98e23af57c09a04615ca216c7604016398",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/moss_wood/moss_wood_ao_2k.png",
+      "md5": "423c257f42bfed465ca0e6923a4b4281"
+    },
+    {
+      "id": "moss_wood",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Diffuse",
+      "bytes": 9296699,
+      "sha256": "18dc75d985c5c78ed7d5cc3473913b979e7bbfcd8906fd32e2376abd2939adcb",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/moss_wood/moss_wood_diff_2k.png",
+      "md5": "54a29e2a9aefb4d5e3acb83fb13ccfa7"
+    },
+    {
+      "id": "moss_wood",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Displacement",
+      "bytes": 7560657,
+      "sha256": "fb63ba272243ddb872b5067c798c1e0f988f8091b9d3df0693bc0f83f6836ff7",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/moss_wood/moss_wood_disp_2k.png",
+      "md5": "47d4a7b02ae1e5c00f91864258dec44f"
+    },
+    {
+      "id": "moss_wood",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Rough",
+      "bytes": 7575631,
+      "sha256": "97e1c2520a5e5e1fe5d30a187397c6a463c9af2fdb0e23a383cd6e3bc7a9de19",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/moss_wood/moss_wood_rough_2k.png",
+      "md5": "55fa40590934a8c49bbb2a81f5f7c7df"
+    },
+    {
+      "id": "moss_wood",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "nor_gl",
+      "bytes": 7954821,
+      "sha256": "fd2eca01c5982606abc40b2960e64a1518c2480784db2a66761172fd548f3286",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/moss_wood/moss_wood_nor_gl_2k.png",
+      "md5": "8d018f1a2b87a1725bceaf582aadff82"
+    },
+    {
+      "id": "mossy_rock",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "AO",
+      "bytes": 3561661,
+      "sha256": "f84d8732bbf3f0507cf9c557f1fe3e52a0fe76b30f1bb503c77101e8a7c6a5bc",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/mossy_rock/mossy_rock_ao_2k.png",
+      "md5": "d1f52f2c2129601cb3400f7df04c376f"
+    },
+    {
+      "id": "mossy_rock",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Diffuse",
+      "bytes": 9204163,
+      "sha256": "7a5cf7886fb46f71ff76d822939b0eb4169f7d29ef504918fe7526f948511302",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/mossy_rock/mossy_rock_diff_2k.png",
+      "md5": "8df6ca9f9ca64ab7279c52618a5ebc04"
+    },
+    {
+      "id": "mossy_rock",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Displacement",
+      "bytes": 6906485,
+      "sha256": "3ee19ec26fa8ecf27b1fc961902e0656321d37f3d66a5c4fd809303db858ff7c",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/mossy_rock/mossy_rock_disp_2k.png",
+      "md5": "2ec6243afcf5345fd329ee7b3535fd1d"
+    },
+    {
+      "id": "mossy_rock",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "Rough",
+      "bytes": 3022971,
+      "sha256": "4a47fba6710e48e7ef2cfac2dd32e2e900e5d4bdf0c2b372b3d5d599831681c6",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/mossy_rock/mossy_rock_rough_2k.png",
+      "md5": "97add42f4d4314103082668313420a1f"
+    },
+    {
+      "id": "mossy_rock",
+      "provider": "ph",
+      "author": "Rob Tuytel",
+      "role": "nor_gl",
+      "bytes": 8716359,
+      "sha256": "b72a20fb7101bd962150c1061cd1d798c2b2d77815092543593eb23d3f0f1735",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/mossy_rock/mossy_rock_nor_gl_2k.png",
+      "md5": "b5385cc9f6239f4720a43e0acbed6015"
+    },
+    {
+      "id": "rainforest_trail",
+      "provider": "ph",
+      "author": "Dimitrios Savva, Jarod Guest",
+      "role": "hdri",
+      "bytes": 24298547,
+      "sha256": "2df660416c073ac11fc2442a2584e2cbcf89235efbf1ddbb300a09b3f635e313",
+      "url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/exr/2k/rainforest_trail_2k.exr",
+      "md5": "88bfd491ee41b81fb3c9ee2fec343f66"
+    },
+    {
+      "id": "red_laterite_soil_stones",
+      "provider": "ph",
+      "author": "Amal Kumar",
+      "role": "AO",
+      "bytes": 6202377,
+      "sha256": "f1beb894d81046403be5dde205afe05bac01dbec94697bc756070d26d617cb90",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/red_laterite_soil_stones/red_laterite_soil_stones_ao_2k.png",
+      "md5": "d8fd114f1b9e17aa4b665c899c645caa"
+    },
+    {
+      "id": "red_laterite_soil_stones",
+      "provider": "ph",
+      "author": "Amal Kumar",
+      "role": "Diffuse",
+      "bytes": 25341229,
+      "sha256": "5c307a4a880ac51cf0c637ded61cd6d40d51c1d5b6cb968d3a8a60505b4d49b5",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/red_laterite_soil_stones/red_laterite_soil_stones_diff_2k.png",
+      "md5": "875102b355e5b4835a7e7550df03dda4"
+    },
+    {
+      "id": "red_laterite_soil_stones",
+      "provider": "ph",
+      "author": "Amal Kumar",
+      "role": "Displacement",
+      "bytes": 7184249,
+      "sha256": "3f0369cd6cc03ae4974e0053683818800dc775823f042767e780246998480793",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/red_laterite_soil_stones/red_laterite_soil_stones_disp_2k.png",
+      "md5": "5546baeb9a18bc9a8c36f4fbb1bfa1bb"
+    },
+    {
+      "id": "red_laterite_soil_stones",
+      "provider": "ph",
+      "author": "Amal Kumar",
+      "role": "Rough",
+      "bytes": 7520168,
+      "sha256": "344fc3da861599c68d9e107a78f6ccbeb51f68a7c721af6a7a72c4deb340e8c6",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/red_laterite_soil_stones/red_laterite_soil_stones_rough_2k.png",
+      "md5": "e65462c673d4ea36948b0b325dcaa9a3"
+    },
+    {
+      "id": "red_laterite_soil_stones",
+      "provider": "ph",
+      "author": "Amal Kumar",
+      "role": "nor_gl",
+      "bytes": 28210638,
+      "sha256": "7a0f2bf1099a1e07b5f063109ba43dfe3d62b12e98888cc8ae95ee56ed8d2524",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/red_laterite_soil_stones/red_laterite_soil_stones_nor_gl_2k.png",
+      "md5": "f204f49e8d3eb64247656ed963f8c008"
+    },
+    {
+      "id": "river_small_rocks",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "AO",
+      "bytes": 4047674,
+      "sha256": "aa0179e0031ffffd79d1889407845687490afde17d8a8a85daa858e4a9178a0a",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/river_small_rocks/river_small_rocks_ao_2k.png",
+      "md5": "d40f4ef9965d162ab2e29f70e6447069"
+    },
+    {
+      "id": "river_small_rocks",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "Diffuse",
+      "bytes": 8256127,
+      "sha256": "b634294c3ead442fa9e06ddd6f0a17aa7a2b41493bda7432552aaa30315094ed",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/river_small_rocks/river_small_rocks_diff_2k.png",
+      "md5": "cb07f63cb064de016cdfe4af2c56020e"
+    },
+    {
+      "id": "river_small_rocks",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "Displacement",
+      "bytes": 7757746,
+      "sha256": "32216ca0d31a15489cb166afff2756ff90c6cac77bb6af0c30bfdebbe2c676bc",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/river_small_rocks/river_small_rocks_disp_2k.png",
+      "md5": "6fe1428e2d0cdfd6a8465dde2e688dc9"
+    },
+    {
+      "id": "river_small_rocks",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "Rough",
+      "bytes": 2598463,
+      "sha256": "6e068529c49f6529b189490b0793cfed7496588f227516a4fd97c77f9ff5b7ad",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/river_small_rocks/river_small_rocks_rough_2k.png",
+      "md5": "ca17412be3be5ee7cbf6343ee75bc860"
+    },
+    {
+      "id": "river_small_rocks",
+      "provider": "ph",
+      "author": "Rob Tuytel, Rico Cilliers",
+      "role": "nor_gl",
+      "bytes": 9673468,
+      "sha256": "d26daa3b79a4b71649d082da975648b88dfc72d426130adeae199a5de5149f39",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/river_small_rocks/river_small_rocks_nor_gl_2k.png",
+      "md5": "4c7c11e5be495f63fe10c0a1e6418e54"
+    },
+    {
+      "id": "rock_boulder_cracked",
+      "provider": "ph",
+      "author": "Dario Barresi, Dimitrios Savva",
+      "role": "AO",
+      "bytes": 7021523,
+      "sha256": "c77df26d5a0b39f227b55daa97bd6b7a19d208257939fd9b193655c6ff0f83a2",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/rock_boulder_cracked/rock_boulder_cracked_ao_2k.png",
+      "md5": "f1acf29254db830c947a73a046c57858"
+    },
+    {
+      "id": "rock_boulder_cracked",
+      "provider": "ph",
+      "author": "Dario Barresi, Dimitrios Savva",
+      "role": "Diffuse",
+      "bytes": 22871553,
+      "sha256": "4cbb4b82b00f54074762f2b2fcc85d4c6b156e065adee3c1a74164fc5a0828d5",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/rock_boulder_cracked/rock_boulder_cracked_diff_2k.png",
+      "md5": "fdde61ecf8ee3327e8c3077a19983e71"
+    },
+    {
+      "id": "rock_boulder_cracked",
+      "provider": "ph",
+      "author": "Dario Barresi, Dimitrios Savva",
+      "role": "Displacement",
+      "bytes": 5691525,
+      "sha256": "57d1a87355a85a5171e5e9d2f14013c03ee89878863b70bd8b380fad1c1fca2d",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/rock_boulder_cracked/rock_boulder_cracked_disp_2k.png",
+      "md5": "0c3c829a32f13eb6051a020536ad65d6"
+    },
+    {
+      "id": "rock_boulder_cracked",
+      "provider": "ph",
+      "author": "Dario Barresi, Dimitrios Savva",
+      "role": "Rough",
+      "bytes": 9428568,
+      "sha256": "a695205492f1fe3df36c1e97d7b372347388de90e04d20c4cf3e206b34cc4f10",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/rock_boulder_cracked/rock_boulder_cracked_rough_2k.png",
+      "md5": "03ade5a48fa848ae422bbf6dfb5c649b"
+    },
+    {
+      "id": "rock_boulder_cracked",
+      "provider": "ph",
+      "author": "Dario Barresi, Dimitrios Savva",
+      "role": "nor_gl",
+      "bytes": 22853083,
+      "sha256": "46d354286488b5421313a2ff1948e6ab3c81778b7c1cbe332627206ee5c3b09a",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/2k/rock_boulder_cracked/rock_boulder_cracked_nor_gl_2k.png",
+      "md5": "39681886fbb02dd7a897f72f56aa2092"
+    }
+  ]
+}

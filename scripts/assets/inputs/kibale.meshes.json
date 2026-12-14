@@ -1,0 +1,253 @@
+{
+  "schemaVersion": 1,
+  "pack": "kibale",
+  "format": "kibale-mesh/1",
+  "seed": 48,
+  "units": "m",
+  "basis": [
+    "+X east",
+    "+Y up",
+    "-Z north"
+  ],
+  "stride": 32,
+  "groups": {
+    "crown": 105000,
+    "understory": 125000,
+    "wood": 190000,
+    "stone": 140000,
+    "details": 90000
+  },
+  "fields": [
+    "id",
+    "group",
+    "variants",
+    "tri0",
+    "tri1",
+    "tri2",
+    "material",
+    "pivot",
+    "sizeRule"
+  ],
+  "rows": [
+    [
+      "ficus-bough",
+      "crown",
+      4,
+      260,
+      70,
+      20,
+      "leaf.0",
+      "base",
+      "+Y length 0.85..1.30"
+    ],
+    [
+      "mimusops-bough",
+      "crown",
+      4,
+      260,
+      70,
+      20,
+      "leaf.1",
+      "base",
+      "+Y length 0.65..1.15"
+    ],
+    [
+      "secondary-bough",
+      "crown",
+      3,
+      228,
+      66,
+      20,
+      "leaf.2",
+      "base",
+      "+Y length 0.70..1.10"
+    ],
+    [
+      "fern",
+      "understory",
+      4,
+      900,
+      160,
+      28,
+      "leaf.3",
+      "base",
+      "arc 0.60..1.40"
+    ],
+    [
+      "marantaceae",
+      "understory",
+      3,
+      144,
+      48,
+      12,
+      "leaf.4",
+      "base",
+      "height 0.45..1.55"
+    ],
+    [
+      "aframomum",
+      "understory",
+      3,
+      144,
+      48,
+      12,
+      "leaf.5",
+      "base",
+      "height 0.60..1.80"
+    ],
+    [
+      "palm",
+      "understory",
+      2,
+      2500,
+      600,
+      72,
+      "leaf.6",
+      "base",
+      "stem 1..4"
+    ],
+    [
+      "epiphyte",
+      "understory",
+      2,
+      216,
+      60,
+      12,
+      "leaf.3",
+      "fork",
+      "span 0.25..0.65"
+    ],
+    [
+      "plank",
+      "wood",
+      3,
+      300,
+      60,
+      16,
+      "wood.0",
+      "heel",
+      "+X reach 0.80..2.60"
+    ],
+    [
+      "liana",
+      "wood",
+      3,
+      480,
+      144,
+      36,
+      "wood.1",
+      "top",
+      "arc 2..12"
+    ],
+    [
+      "nurse-log",
+      "wood",
+      6,
+      1800,
+      500,
+      96,
+      "wood.2",
+      "mid",
+      "+X length 4..13 or bridge span"
+    ],
+    [
+      "boulder",
+      "stone",
+      6,
+      1300,
+      320,
+      80,
+      "wood.3",
+      "center",
+      "radius 0.30..1.80"
+    ],
+    [
+      "ford-stone",
+      "stone",
+      6,
+      400,
+      120,
+      40,
+      "wood.3",
+      "center",
+      "radius 0.38..0.56"
+    ],
+    [
+      "nest",
+      "details",
+      3,
+      960,
+      280,
+      56,
+      "wood.1",
+      "fork",
+      "diameter 0.85..1.35"
+    ],
+    [
+      "fruit-cluster",
+      "details",
+      9,
+      360,
+      96,
+      24,
+      "fruit",
+      "stem",
+      "extent 0.06..0.25"
+    ],
+    [
+      "fallen-fruit",
+      "details",
+      9,
+      80,
+      20,
+      8,
+      "fruit",
+      "center",
+      "diameter 0.018..0.085"
+    ],
+    [
+      "twig",
+      "details",
+      4,
+      48,
+      16,
+      4,
+      "wood.2",
+      "mid",
+      "length 0.08..0.36"
+    ],
+    [
+      "pod",
+      "details",
+      3,
+      64,
+      20,
+      8,
+      "wood.2",
+      "center",
+      "length 0.04..0.14"
+    ],
+    [
+      "cast-leaf",
+      "details",
+      5,
+      24,
+      8,
+      4,
+      "leaf.7",
+      "mid",
+      "length 0.07..0.31"
+    ],
+    [
+      "pebble",
+      "details",
+      4,
+      48,
+      16,
+      8,
+      "wood.3",
+      "center",
+      "radius 0.009..0.040"
+    ]
+  ]
+}
