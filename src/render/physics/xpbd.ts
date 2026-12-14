@@ -219,6 +219,25 @@ export function predictChain(core: XpbdCore, slot: number, node0: number, n: num
   for (let k = node0 * 2; k < (node0 + n) * 2; k++) core.lambda[k] = 0;
 }
 
+const F32_MAX = 3.4028234663852886e38;
+
+/** Validates and writes a `ContactSurface` into the per-node contact cache, preserving dry `waterY = -Infinity`. */
+export function cacheContact(c: Float32Array, o: number, x: number, z: number, out: ContactSurface): boolean {
+  const sy = out.solidY;
+  let nx = out.nx, ny = out.ny, nz = out.nz;
+  const n2 = nx * nx + ny * ny + nz * nz;
+  if (!(sy >= -F32_MAX && sy <= F32_MAX && n2 > 1e-12 && n2 <= 1e38 && ny > 0)) { c[o] = 0; return false; }
+  if (n2 < 0.999999 || n2 > 1.000001) {
+    const invN = 1 / Math.sqrt(n2);
+    nx *= invN; ny *= invN; nz *= invN;
+  }
+  const wy = out.waterY;
+  c[o] = 1; c[o + 1] = x; c[o + 2] = sy; c[o + 3] = z;
+  c[o + 4] = nx; c[o + 5] = ny; c[o + 6] = nz;
+  c[o + 7] = wy <= F32_MAX ? wy : -Infinity;
+  return true;
+}
+
 /** Refreshes the ground cache of free nodes from `contactSurface` at their predicted XZ. */
 export function queryGround(core: XpbdCore, ground: GroundQueries, node0: number, n: number): void {
   const p = core.banks.current, c = core.contact, out = core.surface, sc = core.scratch;
@@ -230,9 +249,8 @@ export function queryGround(core: XpbdCore, ground: GroundQueries, node0: number
     let hit: boolean;
     if (useAt) { sc[S.qx] = x; sc[S.qz] = z; hit = ground.contactSurfaceAt!(sc, S.qx, out); }
     else hit = ground.contactSurface(x, z, out);
-    if (!hit || !(out.solidY === out.solidY) || !(out.ny > 0)) { c[o] = 0; continue; }
-    c[o] = 1; c[o + 1] = x; c[o + 2] = out.solidY; c[o + 3] = z;
-    c[o + 4] = out.nx; c[o + 5] = out.ny; c[o + 6] = out.nz; c[o + 7] = out.waterY;
+    if (!hit) { c[o] = 0; continue; }
+    cacheContact(c, o, x, z, out);
   }
 }
 
@@ -287,8 +305,10 @@ export function collideGround(core: XpbdCore, i: number): void {
   const p = core.banks.current, q = i * NODE_STRIDE, r = p[q + 3];
   const c = core.contact, o = i * CONTACT_STRIDE;
   if (!(c[o] > 0)) return;
-  const nx = c[o + 4], ny = c[o + 5], nz = c[o + 6];
-  const d = (p[q] - c[o + 1]) * nx + (p[q + 1] - c[o + 2]) * ny + (p[q + 2] - c[o + 3]) * nz;
+  const sy = c[o + 2], nx = c[o + 4], ny = c[o + 5], nz = c[o + 6];
+  const n2 = nx * nx + ny * ny + nz * nz;
+  if (sy - sy !== 0 || n2 - n2 !== 0 || n2 <= 1e-12 || !(ny > 0)) return;
+  const d = (p[q] - c[o + 1]) * nx + (p[q + 1] - sy) * ny + (p[q + 2] - c[o + 3]) * nz;
   if (d >= r) return;
   const k = r - d;
   p[q] += nx * k; p[q + 1] += ny * k; p[q + 2] += nz * k;

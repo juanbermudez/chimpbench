@@ -12,9 +12,10 @@ import {
   type DynamicsQueries, type FruitEvents, type GroundQueries, type TrunkCapsules,
   FRUIT_ID_MAX, FRUIT_ROW, NODE_STRIDE, WATER_KIND_FRUIT, WATER_ROW, XPBD, createFruitEvents,
 } from './banks';
-import { CONTACT_STRIDE, S, type XpbdCore, collideNode, queryContactSurface } from './xpbd';
+import { CONTACT_STRIDE, S, type XpbdCore, cacheContact, collideNode, queryContactSurface } from './xpbd';
 
 const SLOTS = XPBD.fruit.slots;
+const F32_MAX = 3.4028234663852886e38;
 
 export const FRUIT = {
   density: 900, // kg/m³
@@ -96,6 +97,11 @@ export function readFruit(state: FruitState, queries: DynamicsQueries): void {
   queries.fruitDrops(state.drops);
 }
 
+function emitSettled(queries: DynamicsQueries, id: number, sp: Float32Array): void {
+  if (queries.fruitSettledAt !== undefined) queries.fruitSettledAt(id, sp, 0);
+  else queries.fruitSettled(id, sp[0], sp[1], sp[2]);
+}
+
 function settle(core: XpbdCore, state: FruitState, queries: DynamicsQueries, k: number, lost: boolean): void {
   const node = XPBD.fruit.node0 + k, q = node * NODE_STRIDE, o = node * 3;
   const p = core.banks.current, prev = core.banks.previous, id = state.ids[k], sp = state.settlePos;
@@ -110,8 +116,7 @@ function settle(core: XpbdCore, state: FruitState, queries: DynamicsQueries, k: 
   core.touched[node] = 0;
   core.invMass[node] = 0;
   state.stats.settled++;
-  if (queries.fruitSettledAt) queries.fruitSettledAt(id, sp, 0);
-  else queries.fruitSettled(id, sp[0], sp[1], sp[2]);
+  emitSettled(queries, id, sp);
   if (lost && queries.onFruitLost) queries.onFruitLost(id, sp, 0);
 }
 
@@ -128,12 +133,18 @@ function reconcileLost(core: XpbdCore, state: FruitState, ground: GroundQueries,
   let z = pz - pz === 0 ? pz : oz;
   const sc = core.scratch, out = core.surface;
   sc[S.qx] = x; sc[S.qz] = z;
-  if (queryContactSurface(core, ground) && out.solidY - out.solidY === 0) {
-    y = out.solidY + r;
+  const hit1 = queryContactSurface(core, ground);
+  const sy1 = out.solidY, n1x = out.nx, n1y = out.ny, n1z = out.nz;
+  const n12 = n1x * n1x + n1y * n1y + n1z * n1z;
+  if (hit1 && sy1 >= -F32_MAX && sy1 <= F32_MAX && n12 > 1e-12 && n12 <= 1e38 && n1y > 0) {
+    y = sy1 + r;
   } else {
     sc[S.qx] = ox; sc[S.qz] = oz;
-    if (queryContactSurface(core, ground) && out.solidY - out.solidY === 0) {
-      x = ox; y = out.solidY + r; z = oz;
+    const hit2 = queryContactSurface(core, ground);
+    const sy2 = out.solidY, n2x = out.nx, n2y = out.ny, n2z = out.nz;
+    const n22 = n2x * n2x + n2y * n2y + n2z * n2z;
+    if (hit2 && sy2 >= -F32_MAX && sy2 <= F32_MAX && n22 > 1e-12 && n22 <= 1e38 && n2y > 0) {
+      x = ox; y = sy2 + r; z = oz;
     } else {
       const minY = oy - FRUIT.maxLostDrop;
       if (y < minY) y = minY;
@@ -201,7 +212,7 @@ export function spawnFruit(core: XpbdCore, state: FruitState, queries: DynamicsQ
 /** Suppression: this update's releases and every fruit in flight settle at once on the ground below them. */
 export function flushFruit(core: XpbdCore, state: FruitState, ground: GroundQueries, queries: DynamicsQueries): void {
   const d = state.drops.data, n = state.drops.count < SLOTS ? state.drops.count : SLOTS, p = core.banks.current, prev = core.banks.previous, sp = state.settlePos;
-  const out = core.surface, sc = core.scratch, useAt = ground.contactSurfaceAt !== undefined, useSettledAt = queries.fruitSettledAt !== undefined;
+  const out = core.surface, sc = core.scratch, useAt = ground.contactSurfaceAt !== undefined;
   for (let e = 0; e < n; e++) {
     const o = e * FRUIT_ROW;
     const x = d[o], y = d[o + 1], z = d[o + 2], rawId = d[o + 7];
@@ -216,10 +227,11 @@ export function flushFruit(core: XpbdCore, state: FruitState, ground: GroundQuer
     let hit: boolean;
     if (useAt) { sc[S.qx] = x; sc[S.qz] = z; hit = ground.contactSurfaceAt!(sc, S.qx, out); }
     else hit = ground.contactSurface(x, z, out);
-    const sy = hit && out.solidY - out.solidY === 0 && out.solidY + r < y ? out.solidY + r : y;
+    const fsy = out.solidY, fnx = out.nx, fny = out.ny, fnz = out.nz;
+    const fn2 = fnx * fnx + fny * fny + fnz * fnz;
+    const sy = hit && fsy >= -F32_MAX && fsy <= F32_MAX && fn2 > 1e-12 && fn2 <= 1e38 && fny > 0 && fsy + r < y ? fsy + r : y;
     sp[0] = x; sp[1] = sy; sp[2] = z; sp[3] = r;
-    if (useSettledAt) queries.fruitSettledAt!(id, sp, 0);
-    else queries.fruitSettled(id, sp[0], sp[1], sp[2]);
+    emitSettled(queries, id, sp);
   }
   state.drops.count = 0;
   for (let k = 0; k < SLOTS; k++) {
@@ -230,7 +242,9 @@ export function flushFruit(core: XpbdCore, state: FruitState, ground: GroundQuer
     let hit: boolean;
     if (useAt) { sc[S.qx] = x; sc[S.qz] = z; hit = ground.contactSurfaceAt!(sc, S.qx, out); }
     else hit = ground.contactSurface(x, z, out);
-    const sy = hit && out.solidY - out.solidY === 0 && out.solidY + r < y ? out.solidY + r : y;
+    const fsy = out.solidY, fnx = out.nx, fny = out.ny, fnz = out.nz;
+    const fn2 = fnx * fnx + fny * fny + fnz * fnz;
+    const sy = hit && fsy >= -F32_MAX && fsy <= F32_MAX && fn2 > 1e-12 && fn2 <= 1e38 && fny > 0 && fsy + r < y ? fsy + r : y;
     sp[0] = x; sp[1] = sy; sp[2] = z; sp[3] = r;
     state.ids[k] = -1;
     core.banks.active[XPBD.fruit.slot0 + k] = 0;
@@ -243,15 +257,14 @@ export function flushFruit(core: XpbdCore, state: FruitState, ground: GroundQuer
     core.invMass[node] = 0;
     state.stats.flushed++;
     state.stats.settled++;
-    if (useSettledAt) queries.fruitSettledAt!(id, sp, 0);
-    else queries.fruitSettled(id, sp[0], sp[1], sp[2]);
+    emitSettled(queries, id, sp);
   }
 }
 
 /** One substep of every fruit in flight. Water rows take the simulation-rate fade in `core.scratch[S.gain]`. */
 export function stepFruit(core: XpbdCore, state: FruitState, ground: GroundQueries, trunks: TrunkCapsules, queries: DynamicsQueries, h: number): void {
   const p = core.banks.current, prev = core.banks.previous, vel = core.vel, c = core.contact, out = core.surface, sc = core.scratch, sp = state.settlePos;
-  const useAt = ground.contactSurfaceAt !== undefined, useSettledAt = queries.fruitSettledAt !== undefined;
+  const useAt = ground.contactSurfaceAt !== undefined;
   for (let k = 0; k < SLOTS; k++) {
     const id = state.ids[k];
     if (id < 0) continue;
@@ -270,17 +283,16 @@ export function stepFruit(core: XpbdCore, state: FruitState, ground: GroundQueri
     let hit: boolean;
     if (useAt) { sc[S.qx] = p[q]; sc[S.qz] = p[q + 2]; hit = ground.contactSurfaceAt!(sc, S.qx, out); }
     else hit = ground.contactSurface(p[q], p[q + 2], out);
-    if (hit && out.solidY - out.solidY === 0 && out.ny > 0) {
-      c[co] = 1; c[co + 1] = p[q]; c[co + 2] = out.solidY; c[co + 3] = p[q + 2];
-      c[co + 4] = out.nx; c[co + 5] = out.ny; c[co + 6] = out.nz; c[co + 7] = out.waterY;
-      if (y0 > out.waterY && p[q + 1] <= out.waterY) {
+    if (hit && cacheContact(c, co, p[q], p[q + 2], out)) {
+      const wy = c[co + 7];
+      if (y0 > wy && p[q + 1] <= wy) {
         vel[o] = vx; vel[o + 1] = vy; vel[o + 2] = vz;
         if (state.waterCount >= FRUIT.maxWater) {
           state.waterDropped++;
         } else {
           const wo = state.waterCount++ * WATER_ROW, wb = state.water, down = vy < 0 ? -vy : 0;
           const mag = 0.012 + 0.010 * down, rad = 8 * r;
-          wb[wo] = p[q]; wb[wo + 1] = p[q + 2]; wb[wo + 2] = rad < 0.18 ? 0.18 : rad > 0.32 ? 0.32 : rad; wb[wo + 3] = out.waterY;
+          wb[wo] = p[q]; wb[wo + 1] = p[q + 2]; wb[wo + 2] = rad < 0.18 ? 0.18 : rad > 0.32 ? 0.32 : rad; wb[wo + 3] = wy;
           wb[wo + 4] = vx; wb[wo + 5] = vz; wb[wo + 6] = -(mag < 0.008 ? 0.008 : mag > 0.045 ? 0.045 : mag) * sc[S.gain];
           wb[wo + 7] = WATER_KIND_FRUIT;
         }
@@ -313,8 +325,7 @@ export function stepFruit(core: XpbdCore, state: FruitState, ground: GroundQueri
       core.touched[i] = 0;
       core.invMass[i] = 0;
       state.stats.settled++;
-      if (useSettledAt) queries.fruitSettledAt!(id, sp, 0);
-      else queries.fruitSettled(id, sp[0], sp[1], sp[2]);
+      emitSettled(queries, id, sp);
       continue;
     }
     if (state.sinceContact[k] >= FRUIT.maxFlight - 1e-6) {

@@ -98,9 +98,66 @@ class Queries implements DynamicsQueries {
   free(s: number): void { this.ids[s] = -1; for (let k = 0; k < VINE_ROW; k++) this.ends[s * VINE_ROW + k] = 0; }
 }
 
-interface Rig { d: Dynamics; q: Queries; g: Ground; env: DynamicsEnv }
-function rig(): Rig {
-  const d = createDynamics(), q = new Queries(), g = new Ground(), trunks = createTrunkCapsules();
+class GroundScalar implements GroundQueries {
+  slope = 0;
+  contactSurface(x: number, z: number, out: ContactSurface): boolean {
+    if (!(Math.abs(x) <= 200 && Math.abs(z) <= 200)) { out.y = 0; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = 0; return false; }
+    out.kind = 0; out.objectId = -1; out.nz = 0;
+    if (this.slope !== 0) {
+      const k = 1 / Math.sqrt(1 + this.slope * this.slope);
+      out.solidY = this.slope * x; out.y = out.solidY; out.nx = -this.slope * k; out.ny = k; out.waterY = -Infinity;
+      return true;
+    }
+    const wet = x >= 5 && x <= 8;
+    out.solidY = 0; out.nx = 0; out.ny = 1;
+    out.waterY = wet ? 0.32 : -Infinity;
+    out.y = wet ? 0.32 : 0;
+    if (wet) out.kind = 4;
+    return true;
+  }
+}
+
+class QueriesScalar implements DynamicsQueries {
+  readonly ids = new Int32Array(32).fill(-1);
+  readonly ends = new Float32Array(32 * VINE_ROW);
+  readonly drops = new Float32Array(64 * FRUIT_ROW);
+  dropCount = 0;
+  serial = 0;
+  settledTotal = 0;
+  readonly settledCount = new Uint8Array(1 << 16);
+  readonly lastSettle = new Float64Array(4);
+  vineAnchors(out: VineAnchors): void {
+    out.serial = ++this.serial;
+    let c = 0;
+    for (let s = 0; s < 32; s++) { out.ids[s] = this.ids[s]; if (this.ids[s] >= 0) c++; }
+    out.count = c;
+    out.ends.set(this.ends);
+  }
+  fruitDrops(out: FruitEvents): void {
+    out.count = this.dropCount;
+    for (let k = 0; k < this.dropCount * FRUIT_ROW; k++) out.data[k] = this.drops[k];
+    this.dropCount = 0;
+  }
+  fruitSettled(id: number, x: number, y: number, z: number): void {
+    this.settledTotal++;
+    this.settledCount[id & 0xffff]++;
+    this.lastSettle[0] = id; this.lastSettle[1] = x; this.lastSettle[2] = y; this.lastSettle[3] = z;
+  }
+  drop(id: number, x: number, y: number, z: number, r = 0.02, vx = 0, vy = 0, vz = 0): void {
+    const o = this.dropCount++ * FRUIT_ROW, d = this.drops;
+    d[o] = x; d[o + 1] = y; d[o + 2] = z; d[o + 3] = r; d[o + 4] = vx; d[o + 5] = vy; d[o + 6] = vz; d[o + 7] = id;
+  }
+  vine(s: number, id: number, ax: number, ay: number, az: number, r: number, bx: number, by: number, bz: number, arc: number): void {
+    this.ids[s] = id;
+    const o = s * VINE_ROW, e = this.ends;
+    e[o] = ax; e[o + 1] = ay; e[o + 2] = az; e[o + 3] = r; e[o + 4] = bx; e[o + 5] = by; e[o + 6] = bz; e[o + 7] = arc;
+  }
+  free(s: number): void { this.ids[s] = -1; for (let k = 0; k < VINE_ROW; k++) this.ends[s * VINE_ROW + k] = 0; }
+}
+
+interface Rig { d: Dynamics; q: QueriesScalar; g: GroundScalar; env: DynamicsEnv }
+function rig(packed = true): Rig {
+  const d = createDynamics(), q = packed ? new Queries() : new QueriesScalar(), g = packed ? new Ground() : new GroundScalar(), trunks = createTrunkCapsules();
   return { d, q, g, env: { ground: g, queries: q, trunks } };
 }
 function addTrunk(r: Rig, ax: number, ay: number, az: number, bx: number, by: number, bz: number, radius: number): void {
@@ -164,8 +221,8 @@ function runScript(r: Rig, from: number, to: number): void { for (let f = from; 
 
 // The probe's frames, all synchronous inside ordinary functions: top-level module code that awaits is compiled
 // differently and would charge its own boxing to the dynamics.
-function probeFrames(collect: () => void): { growth: number; t0: number; t1: number; r: Rig } {
-  const r = rig();
+function probeFrames(collect: () => void, packed: boolean): { growth: number; t0: number; t1: number; r: Rig } {
+  const r = rig(packed);
   stage(r);
   runScript(r, 0, 3000);
   // Tier-up: cuts, releases, splashes, settles and flushes are rare in the script, and code V8 has not compiled boxes
@@ -204,17 +261,18 @@ function probeFrames(collect: () => void): { growth: number; t0: number; t1: num
   return { growth: newSpace() - before - overhead, t0, t1, r };
 }
 
-if (process.env.XPBD_ALLOC_PROBE === '1') {
+if (process.env.XPBD_ALLOC_PROBE === '1' || process.env.XPBD_ALLOC_PROBE === 'scalar') {
+  const packed = process.env.XPBD_ALLOC_PROBE !== 'scalar';
   const collect = (globalThis as { gc?: () => void }).gc;
   if (!collect) throw new Error('the probe needs --expose-gc');
   const at: number[] = [];
   const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) at.push(e.startTime); });
   obs.observe({ entryTypes: ['gc'] });
-  const { growth, t0, t1, r } = probeFrames(collect);
+  const { growth, t0, t1, r } = probeFrames(collect, packed);
   await new Promise(res => setTimeout(res, 50)); // gc entries are delivered on a later turn
   obs.disconnect();
   const gc = at.filter(t => t >= t0 && t <= t1).length;
-  process.stdout.write(JSON.stringify({ frames: 10000, gc, growth, settled: r.q.settledTotal, inFlight: fruitInFlight(r.d.fruit) }) + '\n');
+  process.stdout.write(JSON.stringify({ mode: packed ? 'packed' : 'scalar', frames: 10000, gc, growth, settled: r.q.settledTotal, inFlight: fruitInFlight(r.d.fruit) }) + '\n');
 } else {
 
 test('banks: fixed layout (32×8 vines, 16×5 rods, 64 fruit) in 1,600-float slot-major banks', () => {
@@ -537,15 +595,89 @@ test('fruit lost > 12 s: reconciles onto clamped ground and fires fruitSettled o
   assert.ok(Math.abs(r.q.lastSettle[2] - 0.025) < 1e-4, `clamped onto solidY + r (${r.q.lastSettle[2]})`);
 });
 
-test('GD-1: 10,000 frames of the full stage allocate nothing (0 collections, new space growth < 16 KiB)', () => {
+test('rodImpulse / rodImpulseAt: rejects out-of-range rod, non-integral node, short span and nonfinite float32 without touching fruit bank', () => {
+  const r = rig();
+  setRod(r.d.core, r.d.rods, 0, 0, 2, 0, 1, 0, 0, 1.2, 0.025, true);
+  // Activate fruit 0 with unit inverse mass and zero velocity (neighbor bank: slot 48, node 336).
+  const fNode = XPBD.fruit.node0;
+  r.d.banks.active[XPBD.fruit.slot0] = 1;
+  r.d.core.invMass[fNode] = 1;
+  r.d.core.vel[fNode * 3] = 0; r.d.core.vel[fNode * 3 + 1] = 0; r.d.core.vel[fNode * 3 + 2] = 0;
+  r.d.core.scratch[S.gain] = 1;
+
+  // Out-of-range rod index 16 would previously map to fruit slot 48 / node 336!
+  assert.equal(rodImpulseAt(r.d.rods, 16, 0, new Float32Array([1, 2, 3]), 0), false);
+  assert.equal(rodImpulse(r.d.rods, 16, 0, 1, 2, 3), false);
+  assert.equal(rodImpulse(r.d.rods, -1, 0, 1, 2, 3), false);
+  assert.equal(rodImpulse(r.d.rods, 1.5, 0, 1, 2, 3), false);
+  assert.equal(rodImpulse(r.d.rods, NaN, 0, 1, 2, 3), false);
+  assert.equal(r.d.rods.impulseCount, 0);
+  flushRodImpulses(r.d.core, r.d.rods);
+  assert.deepEqual(Array.from(r.d.core.vel.subarray(fNode * 3, fNode * 3 + 3)), [0, 0, 0], 'fruit 0 velocity untouched');
+
+  // Bad node indices, short spans, bad offsets, NaN, Infinity, and float32-overflowing doubles all rejected.
+  assert.equal(rodImpulseAt(r.d.rods, 0, 0, new Float32Array([1, 2]), 0), false);
+  assert.equal(rodImpulseAt(r.d.rods, 0, 0, new Float32Array([1, 2, 3]), 1), false);
+  assert.equal(rodImpulseAt(r.d.rods, 0, 0, new Float32Array([1, 2, 3]), -1), false);
+  assert.equal(rodImpulseAt(r.d.rods, 0, 0, new Float32Array([1, 2, 3]), 0.5), false);
+  assert.equal(rodImpulseAt(r.d.rods, 0, 0, new Float32Array([NaN, 0, 0]), 0), false);
+  assert.equal(rodImpulseAt(r.d.rods, 0, 0, new Float32Array([Infinity, 0, 0]), 0), false);
+  assert.equal(rodImpulseAt(r.d.rods, 0, 0, new Float64Array([1e40, 0, 0]), 0), false);
+  assert.equal(rodImpulse(r.d.rods, 0, -1, 1, 0, 0), false);
+  assert.equal(rodImpulse(r.d.rods, 0, 1.5, 1, 0, 0), false);
+  assert.equal(rodImpulse(r.d.rods, 0, NaN, 1, 0, 0), false);
+  assert.equal(rodImpulse(r.d.rods, 0, 4, NaN, 0, 0), false);
+  assert.equal(rodImpulse(r.d.rods, 0, 4, Infinity, 0, 0), false);
+  assert.equal(rodImpulse(r.d.rods, 0, 4, 1e40, 0, 0), false);
+  assert.equal(r.d.rods.impulseCount, 0);
+  step(r);
+  assert.ok(allFinite(r.d.banks.current) && allFinite(r.d.core.vel), 'no nonfinite bank components after rejected impulses');
+
+  // Valid positive integer node > 4 clamps to tip node 4.
+  r.d.core.vel.fill(0);
+  assert.equal(rodImpulseAt(r.d.rods, 0, 9, new Float32Array([0, 0, 2]), 0), true);
+  r.d.core.scratch[S.gain] = 1;
+  flushRodImpulses(r.d.core, r.d.rods);
+  const tip = rodNode0(0) + 4;
+  assert.ok(r.d.core.vel[tip * 3 + 2] > 0, 'valid node > 4 clamps to tip node 4');
+});
+
+test('malformed ContactSurface: rejects nonfinite solidY, nonfinite normals and zero-length normals while keeping dry waterY = -Infinity', () => {
+  const cases: Array<{ name: string; mutate: (out: ContactSurface) => void }> = [
+    { name: 'nx=NaN', mutate: out => { out.solidY = 0; out.nx = NaN; out.ny = 1; out.nz = 0; out.waterY = -Infinity; } },
+    { name: 'solidY=+Infinity', mutate: out => { out.solidY = Infinity; out.nx = 0; out.ny = 1; out.nz = 0; out.waterY = -Infinity; } },
+    { name: 'solidY=NaN', mutate: out => { out.solidY = NaN; out.nx = 0; out.ny = 1; out.nz = 0; out.waterY = -Infinity; } },
+    { name: 'zero-normal', mutate: out => { out.solidY = 0; out.nx = 0; out.ny = 0; out.nz = 0; out.waterY = -Infinity; } },
+    { name: 'tiny-normal', mutate: out => { out.solidY = 0; out.nx = 0; out.ny = 1e-8; out.nz = 0; out.waterY = -Infinity; } },
+  ];
+  for (const tc of cases) {
+    const d = createDynamics(), q = new Queries(), trunks = createTrunkCapsules();
+    q.vine(0, 1, 0, 5, 0, 0.012, 1, 5, 0, 2.5);
+    setRod(d.core, d.rods, 0, 0, 1, 0, 1, 0, 0, 1.2, 0.025, true);
+    q.drop(1, 0, 2, 0, 0.02);
+    const badGround: GroundQueries = {
+      contactSurface(_x, _z, out) { tc.mutate(out); out.y = out.solidY; out.kind = 0; out.objectId = -1; return true; },
+      contactSurfaceAt(_q, _o, out) { tc.mutate(out); out.y = out.solidY; out.kind = 0; out.objectId = -1; return true; },
+    };
+    const fr = { dt: 1 / 60, simRate: 1, serial: 0, epoch: 1, cut: false };
+    for (let f = 0; f < 10; f++) { fr.serial = f + 1; updateDynamics(d, fr, { ground: badGround, queries: q, trunks }); }
+    assert.ok(allFinite(d.banks.current) && allFinite(d.core.vel), `${tc.name} must never poison banks`);
+  }
+});
+
+test('GD-1: 10,000 frames of the full stage allocate nothing (0 GC, < 16 KiB) for both packed and locked scalar callbacks', () => {
   const file = fileURLToPath(import.meta.url);
-  const res = spawnSync(process.execPath, ['--expose-gc', '--import', 'tsx', file], { encoding: 'utf8', timeout: 300000, env: { ...process.env, XPBD_ALLOC_PROBE: '1' } });
-  assert.equal(res.status, 0, res.stderr.slice(-2000));
-  const p = JSON.parse(res.stdout.trim().split('\n').pop()!) as { frames: number; gc: number; growth: number; settled: number };
-  assert.equal(p.frames, 10000);
-  assert.equal(p.gc, 0, `${p.gc} garbage collections in 10,000 frames`);
-  assert.ok(p.growth < 16 * 1024, `new space grew ${p.growth} B`);
-  assert.ok(p.settled > 100, 'fruit flowed through the measured frames');
+  for (const mode of ['1', 'scalar'] as const) {
+    const res = spawnSync(process.execPath, ['--expose-gc', '--no-concurrent-recompilation', '--import', 'tsx', file], {
+      encoding: 'utf8', timeout: 300000, env: { ...process.env, XPBD_ALLOC_PROBE: mode },
+    });
+    assert.equal(res.status, 0, res.stderr.slice(-2000));
+    const p = JSON.parse(res.stdout.trim().split('\n').pop()!) as { mode: string; frames: number; gc: number; growth: number; settled: number };
+    assert.equal(p.frames, 10000);
+    assert.equal(p.gc, 0, `${p.mode}: ${p.gc} garbage collections in 10,000 frames`);
+    assert.ok(p.growth < 16 * 1024, `${p.mode}: new space grew ${p.growth} B`);
+    assert.ok(p.settled > 100, `${p.mode}: fruit flowed through the measured frames`);
+  }
 });
 
 }

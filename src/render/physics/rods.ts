@@ -109,19 +109,45 @@ export function resetRods(core: XpbdCore, state: RodState): void {
   for (let i = 0; i < SLOTS; i++) if (core.banks.active[rodSlot(i)]) placeRod(core, state, i);
 }
 
-/** Queues an impulse (N·s) on a rod node from a display shake or a drag. False when the queue is full. */
+function rejectFull(state: RodState, jx: number, jy: number, jz: number): false {
+  const s = Math.fround(jx) + Math.fround(jy) + Math.fround(jz);
+  if (s - s === 0) state.impulseDropped++;
+  return false;
+}
+
+function rejectFullAt(state: RodState, j: Float32Array | Float64Array, offset: number): false {
+  if (offset + 3 <= j.length) {
+    const s = Math.fround(j[offset]) + Math.fround(j[offset + 1]) + Math.fround(j[offset + 2]);
+    if (s - s === 0) state.impulseDropped++;
+  }
+  return false;
+}
+
+/** Queues an impulse (N·s) on a rod node from a display shake or a drag. False when invalid or full. */
 export function rodImpulse(state: RodState, i: number, node: number, jx: number, jy: number, jz: number): boolean {
-  if (state.impulseCount >= ROD.maxImpulses) { state.impulseDropped++; return false; }
-  const o = state.impulseCount++ * IMPULSE_ROW, im = state.impulses;
-  im[o] = i; im[o + 1] = node < 0 ? 0 : node > LINKS ? LINKS : node; im[o + 2] = jx; im[o + 3] = jy; im[o + 4] = jz;
+  if (i !== (i & 15) || node !== (node >>> 0)) return false;
+  const n = state.impulseCount;
+  if (n >= 32) return rejectFull(state, jx, jy, jz);
+  const im = state.impulses, o = n * 5;
+  im[o] = i; im[o + 1] = node > 4 ? 4 : node;
+  im[o + 2] = jx; im[o + 3] = jy; im[o + 4] = jz;
+  const s = im[o + 2] + im[o + 3] + im[o + 4];
+  if (s - s !== 0) return false;
+  state.impulseCount = n + 1;
   return true;
 }
 
 /** Zero-boxing variant of `rodImpulse`: reads `(jx, jy, jz)` from `j[offset..offset+2]`. */
 export function rodImpulseAt(state: RodState, i: number, node: number, j: Float32Array | Float64Array, offset: number): boolean {
-  if (state.impulseCount >= ROD.maxImpulses) { state.impulseDropped++; return false; }
-  const o = state.impulseCount++ * IMPULSE_ROW, im = state.impulses;
-  im[o] = i; im[o + 1] = node < 0 ? 0 : node > LINKS ? LINKS : node; im[o + 2] = j[offset]; im[o + 3] = j[offset + 1]; im[o + 4] = j[offset + 2];
+  if (i !== (i & 15) || node !== (node >>> 0) || offset !== (offset >>> 0)) return false;
+  const n = state.impulseCount;
+  if (n >= 32) return rejectFullAt(state, j, offset);
+  const im = state.impulses, o = n * 5 + 2;
+  im[o - 2] = i; im[o - 1] = node > 4 ? 4 : node;
+  let s = 0;
+  for (let k = 0; k < 3; k++) { im[o + k] = j[offset + k]; s += im[o + k]; }
+  if (s - s !== 0) return false;
+  state.impulseCount = n + 1;
   return true;
 }
 
@@ -130,11 +156,16 @@ export function flushRodImpulses(core: XpbdCore, state: RodState): void {
   const im = state.impulses, gain = core.scratch[S.gain];
   if (gain > 0) {
     for (let k = 0; k < state.impulseCount; k++) {
-      const o = k * IMPULSE_ROW, i = im[o];
+      const o = k * IMPULSE_ROW, rawI = im[o], rawN = im[o + 1];
+      if ((rawI | 0) !== rawI || rawI < 0 || rawI >= SLOTS) continue;
+      if ((rawN | 0) !== rawN || rawN < 0 || rawN >= N) continue;
+      const i = rawI | 0, ni = rawN | 0;
       if (!core.banks.active[rodSlot(i)]) continue;
-      const node = rodNode0(i) + im[o + 1], w = core.invMass[node] * gain, v = node * 3;
+      const jx = im[o + 2], jy = im[o + 3], jz = im[o + 4];
+      if (jx - jx !== 0 || jy - jy !== 0 || jz - jz !== 0) continue;
+      const node = rodNode0(i) + ni, w = core.invMass[node] * gain, v = node * 3;
       if (w <= 0) continue;
-      core.vel[v] += im[o + 2] * w; core.vel[v + 1] += im[o + 3] * w; core.vel[v + 2] += im[o + 4] * w;
+      core.vel[v] += jx * w; core.vel[v + 1] += jy * w; core.vel[v + 2] += jz * w;
     }
   }
   state.impulseCount = 0;

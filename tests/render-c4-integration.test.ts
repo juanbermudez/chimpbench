@@ -85,35 +85,14 @@ function runTrunkProbe(collect: () => void): { growth: number; t0: number; t1: n
   const trunks = createTrunkCapsules();
   const focus = new Float64Array(2);
   // Warm both the inner loop and the function entry / perf clock across several invocations before measuring.
-  for (let w = 0; w < 4; w++) runTrunkBatch(source, focus, trunks, w * 1000, (w + 1) * 1000);
-  performance.now();
+  for (let w = 0; w < 6; w++) runTrunkBatch(source, focus, trunks, w * 1000, (w + 1) * 1000);
+  for (let i = 0; i < 20; i++) { newSpace(); performance.now(); }
   collect(); collect();
   const p0 = newSpace(), p1 = newSpace(), overhead = p1 - p0;
   const before = newSpace(), t0 = performance.now();
-  const total = runTrunkBatch(source, focus, trunks, 4000, 14000);
+  const total = runTrunkBatch(source, focus, trunks, 6000, 16000);
   const t1 = performance.now();
   return { growth: newSpace() - before - overhead, t0, t1, total };
-}
-
-if (process.env.C4_TRUNK_ALLOC_PROBE === '1') {
-  const collect = (globalThis as { gc?: () => void }).gc;
-  if (!collect) throw new Error('probe requires --expose-gc');
-  const at: number[] = [];
-  const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) at.push(e.startTime); });
-  obs.observe({ entryTypes: ['gc'] });
-  const { growth, t0, t1, total } = runTrunkProbe(collect);
-  await new Promise(res => setTimeout(res, 50));
-  obs.disconnect();
-  process.stdout.write(JSON.stringify({ calls: 10000, gc: at.filter(t => t >= t0 && t <= t1).length, growth, total }) + '\n');
-} else {
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Shared Node helpers (no Chrome / no Math.random)
-// ---------------------------------------------------------------------------------------------------------------------
-
-function lcg(seed: number) {
-  let s = seed >>> 0;
-  return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
 }
 
 function realEnvFixture() {
@@ -131,6 +110,107 @@ function realEnvFixture() {
   const kit = vegetationFromTextures(48, u, owner, false, { atlas, leafDetail: atlas, bark: atlas, barkNormal: atlas });
   const vegetation = createVegetation(world, terrain, u, owner, occ, culler, { kit });
   return { owner, world, terrain, vegetation, culler };
+}
+
+function runRealE1TrunkProbe(collect: () => void): {
+  bakedGrowth: number; bakedT0: number; bakedT1: number; bakedTotal: number;
+  realTerrainGrowth: number; flatControlGrowth: number; flatT0: number; flatT1: number;
+} {
+  const env = realEnvFixture();
+  const source = createTrunkSource(env.vegetation, env.world.trees, env.terrain.height, 48);
+  const trunks = createTrunkCapsules();
+  const focus = new Float64Array(2);
+
+  // 1. Real seed-48 vegetation baked fillTrunkCapsulesAt over 10,000 calls (hot frame-loop path).
+  for (let w = 0; w < 6; w++) runTrunkBatch(source, focus, trunks, w * 1000, (w + 1) * 1000);
+  for (let i = 0; i < 20; i++) { newSpace(); performance.now(); }
+  collect(); collect();
+  const p0 = newSpace(), p1 = newSpace(), ov = p1 - p0;
+  const b0 = newSpace(), t0 = performance.now();
+  const bakedTotal = runTrunkBatch(source, focus, trunks, 6000, 16000);
+  const t1 = performance.now();
+  const bakedGrowth = newSpace() - b0 - ov;
+
+  // 2. Real seed-48 terrain.contactSurface vs flat scalar terrain control over 2,000 frames with E1 PlantDynamics.
+  const runGroundBench = (ground: GroundQueries) => {
+    const dyn = createDynamics();
+    setRod(dyn.core, dyn.rods, 0, 2, 2, 0, 1, 0, 0, 1.2, 0.025, true);
+    const fr = { dt: 1 / 60, simRate: 1, serial: 0, epoch: 1, cut: false };
+    const envObj = { ground, queries: env.vegetation, trunks };
+    const batch = (n: number) => {
+      for (let f = 0; f < n; f++) {
+        fr.serial++;
+        env.vegetation.beginDynamics(fr.serial, 0, 0, 1, false);
+        updateDynamics(dyn, fr, envObj);
+      }
+    };
+    for (let w = 0; w < 6; w++) batch(500);
+    for (let i = 0; i < 20; i++) { newSpace(); performance.now(); }
+    collect(); collect();
+    const q0 = newSpace(), q1 = newSpace(), qov = q1 - q0;
+    const s0 = newSpace(), gt0 = performance.now();
+    batch(2000);
+    const gt1 = performance.now();
+    return { growth: newSpace() - s0 - qov, t0: gt0, t1: gt1 };
+  };
+
+  const flatGround: GroundQueries = {
+    contactSurface(_x, _z, out) {
+      out.y = 0; out.solidY = 0; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity;
+      return true;
+    },
+  };
+  const flatRes = runGroundBench(flatGround);
+  const realRes = runGroundBench(env.terrain);
+  env.owner.dispose();
+  return {
+    bakedGrowth,
+    bakedT0: t0,
+    bakedT1: t1,
+    bakedTotal,
+    realTerrainGrowth: realRes.growth,
+    flatControlGrowth: flatRes.growth,
+    flatT0: flatRes.t0,
+    flatT1: flatRes.t1,
+  };
+}
+
+if (process.env.C4_TRUNK_ALLOC_PROBE === '1') {
+  const collect = (globalThis as { gc?: () => void }).gc;
+  if (!collect) throw new Error('probe requires --expose-gc');
+  const at: number[] = [];
+  const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) at.push(e.startTime); });
+  obs.observe({ entryTypes: ['gc'] });
+  const { growth, t0, t1, total } = runTrunkProbe(collect);
+  await new Promise(res => setTimeout(res, 50));
+  obs.disconnect();
+  process.stdout.write(JSON.stringify({ calls: 10000, gc: at.filter(t => t >= t0 && t <= t1).length, growth, total }) + '\n');
+} else if (process.env.C4_E1_ALLOC_PROBE === '1') {
+  const collect = (globalThis as { gc?: () => void }).gc;
+  if (!collect) throw new Error('probe requires --expose-gc');
+  const at: number[] = [];
+  const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) at.push(e.startTime); });
+  obs.observe({ entryTypes: ['gc'] });
+  const res = runRealE1TrunkProbe(collect);
+  await new Promise(resWait => setTimeout(resWait, 50));
+  obs.disconnect();
+  process.stdout.write(JSON.stringify({
+    bakedGrowth: res.bakedGrowth,
+    bakedGc: at.filter(t => t >= res.bakedT0 && t <= res.bakedT1).length,
+    bakedTotal: res.bakedTotal,
+    realTerrainGrowth: res.realTerrainGrowth,
+    flatControlGrowth: res.flatControlGrowth,
+    flatControlGc: at.filter(t => t >= res.flatT0 && t <= res.flatT1).length,
+  }) + '\n');
+} else {
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shared Node helpers (no Chrome / no Math.random)
+// ---------------------------------------------------------------------------------------------------------------------
+
+function lcg(seed: number) {
+  let s = seed >>> 0;
+  return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
 }
 
 function fakeRenderer() {
@@ -226,17 +306,66 @@ test('C4-A trunks: fillTrunkCapsules collects <= 32 nearest active capsules from
   const env = realEnvFixture();
   t.after(() => env.owner.dispose());
   const source = createTrunkSource(env.vegetation, env.world.trees, env.terrain.height, 64);
-  const realCount = fillTrunkCapsules(source, 0, 0, out);
-  assert.ok(realCount > 0 && realCount <= MAX_TRUNKS, `collected ${realCount} real Kibale trunks`);
-  for (let i = 0; i < realCount; i++) {
+  const baked = source.baked;
+  assert.ok(baked, 'createTrunkSource bakes static window trunks at mount');
+  assert.equal(baked.simulatedCount, 240, 'all 240 seed-48 simulated trees baked');
+  assert.equal(baked.decorativeCount, 460, 'all 460 ID-less decorative trunks baked distinctly');
+  assert.equal(baked.count, 700);
+
+  // Verify every simulated baked capsule matches E1 trunkTop.y (no 75%-height overhang!) and IDs stay distinct.
+  const tl = env.vegetation.trunkList;
+  const nList = tl.length / 4;
+  let worstExcessTop = 0;
+  for (let i = 0; i < baked.count; i++) {
+    const rowId: number = baked.ids[i];
     const o = i * TRUNK_ROW;
-    assert.ok(out.data[o + 4] > out.data[o + 1], 'real trunk capsule top > base');
-    assert.ok(out.data[o + 6] > 0.05 && out.data[o + 6] < 3, `plausible bark radius ${out.data[o + 6]}`);
-    assert.equal(out.data[o + 7], 0);
+    const rx = baked.rankXZ[i * 2], rz = baked.rankXZ[i * 2 + 1];
+    assert.ok(baked.data[o + 4] > baked.data[o + 1], 'baked trunk top > base');
+    assert.ok(baked.data[o + 6] > 0.05 && baked.data[o + 6] < 3);
+    assert.equal(baked.data[o + 7], 0);
+    if (i < baked.simulatedCount) {
+      assert.ok(rowId >= 0, 'simulated trees carry non-negative integer IDs');
+      let matchedTop = NaN;
+      for (let j = 0; j < nList; j++) {
+        if (Math.abs(tl[j * 4] - rx) <= 1e-3 && Math.abs(tl[j * 4 + 1] - rz) <= 1e-3) { matchedTop = tl[j * 4 + 3]; break; }
+      }
+      assert.ok(Number.isFinite(matchedTop), 'simulated tree matched E1 trunkList');
+      worstExcessTop = Math.max(worstExcessTop, Math.abs(baked.data[o + 4] - matchedTop));
+    } else {
+      assert.ok(rowId < 0, 'ID-less decorative trunks carry distinct negative keys');
+    }
   }
-  // Fallback using win.vegetation.trunkList directly when `trees` is omitted.
-  const listCount = fillTrunkCapsules(env.vegetation, 0, 0, out);
+  assert.ok(worstExcessTop <= 1e-3, `simulated trunk tops match E1 trunkTop.y within 1 mm (got ${worstExcessTop.toFixed(6)} m)`);
+
+  // Verify baked vs live parity across 100 focuses (15 sin i, 15 cos i): identical 32-row set & exact order.
+  const liveOut = createTrunkCapsules();
+  const focusBuf = new Float64Array(2);
+  for (let i = 0; i < 100; i++) {
+    focusBuf[0] = 15 * Math.sin(i);
+    focusBuf[1] = 15 * Math.cos(i);
+    const nBaked = fillTrunkCapsulesAt(source, focusBuf, 0, out);
+    const nLive = fillTrunkCapsulesAt(env.vegetation, focusBuf, 0, liveOut, {
+      trees: env.world.trees,
+      trunkList: env.vegetation.trunkList,
+      groundHeight: env.terrain.height,
+      maxRadius: 64,
+    });
+    assert.equal(nBaked, nLive, `focus ${i}: baked and live counts match`);
+    assert.deepEqual(
+      Array.from(out.data.subarray(0, nBaked * TRUNK_ROW)),
+      Array.from(liveOut.data.subarray(0, nLive * TRUNK_ROW)),
+      `focus ${i}: baked and live rows & order match bit-for-bit`,
+    );
+  }
+
+  // List-only fallback with terrain base Y (not hardcoded 0).
+  const listCount = fillTrunkCapsules(env.vegetation, 0, 0, out, { groundHeight: env.terrain.height });
   assert.ok(listCount > 0 && listCount <= MAX_TRUNKS, `trunkList fallback collected ${listCount} trunks`);
+  for (let i = 0; i < listCount; i++) {
+    const o = i * TRUNK_ROW;
+    const expectedBase = Math.fround(env.terrain.height(out.data[o], out.data[o + 2]));
+    assert.ok(Math.abs(out.data[o + 1] - expectedBase) <= 1e-4, 'list fallback uses terrain base Y');
+  }
 
   // Collision proof: a fruit dropped onto a trunk capsule collected via fillTrunkCapsules deflects sideways.
   const dyn = createDynamics();
@@ -269,7 +398,51 @@ test('C4-A trunks: fillTrunkCapsules collects <= 32 nearest active capsules from
   assert.ok(settled[0][1] >= 0.52, `fruit deflected outside trunk radius 0.53 m, landed at x=${settled[0][1].toFixed(3)}`);
 });
 
-test('C4-A trunks: 10,000 fillTrunkCapsulesAt calls allocate nothing (0 GC, <= 16 KiB growth)', () => {
+test('C4-A trunks: rejects duplicate IDs, NaN/non-int IDs, duplicate list rows and malformed trunkList geometry', () => {
+  // 33 distinct trees at x = 0, 0.5, ..., 16 with tree 0 repeated + NaN/fractional/negative bad IDs.
+  const trees: TrunkTreeLike[] = [
+    { id: 0, position: [0, 0, 0], height: 10 },
+    { id: 0, position: [0, 0, 0], height: 10 }, // duplicate ID 0
+    { id: NaN, position: [0.1, 0, 0], height: 10 }, // NaN must NOT alias tree 0
+    { id: 1.5, position: [0.2, 0, 0], height: 10 },
+    { id: -2, position: [0.3, 0, 0], height: 10 },
+  ];
+  for (let i = 1; i < 33; i++) trees.push({ id: i, position: [i * 0.5, 0, 0], height: 10 });
+  const trunkAt = (id: number, y: number, out: Vec4Like) => {
+    if (!Number.isInteger(id) || id < 0 || id >= 33) return false;
+    out.set(id * 0.5, y, 0, 0.3);
+    return true;
+  };
+  const outLive = createTrunkCapsules(), outBaked = createTrunkCapsules();
+  const nLive = fillTrunkCapsules(trunkAt, 0, 0, outLive, { trees, maxRadius: 40 });
+  const src = createTrunkSource({ trunkAt }, trees, undefined, 40);
+  const nBaked = fillTrunkCapsules(src, 0, 0, outBaked);
+  assert.equal(nLive, MAX_TRUNKS);
+  assert.equal(nBaked, MAX_TRUNKS);
+  // Last retained X must be 15.5 (trees 0..31), never 15.0 (which would mean duplicate 0 crowded out 31).
+  assert.equal(outLive.data[(MAX_TRUNKS - 1) * TRUNK_ROW], 15.5);
+  assert.equal(outBaked.data[(MAX_TRUNKS - 1) * TRUNK_ROW], 15.5);
+  const xs = new Set<number>();
+  for (let i = 0; i < MAX_TRUNKS; i++) xs.add(outBaked.data[i * TRUNK_ROW]);
+  assert.equal(xs.size, MAX_TRUNKS, '32 distinct trunks retained');
+
+  // Duplicate and malformed trunkList rows (NaN/negative/too-low topY or bad radius) rejected cleanly.
+  const listRows: number[] = [
+    0, 0, 0.3, 8,     // valid row 0
+    0, 0, 0.3, 8,     // duplicate row 0
+    0.1, 0, 0.3, NaN, // malformed topY (must NOT invent a 6 m segment!)
+    0.2, 0, 0.3, -4,  // negative topY below base 0
+    0.3, 0, 0.3, 0,   // zero height span
+    0.4, 0, 0, 8,     // non-positive radius
+  ];
+  for (let i = 1; i < 33; i++) listRows.push(i * 0.5, 0, 0.3, 8);
+  const outList = createTrunkCapsules();
+  const nList = fillTrunkCapsules({ trunkAt, trunkList: new Float32Array(listRows) }, 0, 0, outList, { maxRadius: 40 });
+  assert.equal(nList, MAX_TRUNKS);
+  assert.equal(outList.data[(MAX_TRUNKS - 1) * TRUNK_ROW], 15.5, 'duplicate & malformed rows did not crowd out 15.5');
+});
+
+test('C4-A trunks & real E1 allocation boundary: 10,000 baked fills are 0 GC / < 16 KiB on synthetic and real seed-48 E1', () => {
   const file = fileURLToPath(import.meta.url);
   const res = spawnSync(process.execPath, ['--expose-gc', '--no-concurrent-recompilation', '--import', 'tsx', file], {
     encoding: 'utf8', timeout: 120_000, env: { ...process.env, C4_TRUNK_ALLOC_PROBE: '1' },
@@ -277,9 +450,26 @@ test('C4-A trunks: 10,000 fillTrunkCapsulesAt calls allocate nothing (0 GC, <= 1
   assert.equal(res.status, 0, res.stderr.slice(-2000));
   const p = JSON.parse(res.stdout.trim().split('\n').pop()!) as { calls: number; gc: number; growth: number; total: number };
   assert.equal(p.calls, 10000);
-  assert.equal(p.gc, 0, `${p.gc} GC events in 10,000 trunk fills`);
-  assert.ok(p.growth <= 16 * 1024, `new space grew ${p.growth} B`);
+  assert.equal(p.gc, 0, `${p.gc} GC events in 10,000 synthetic baked trunk fills`);
+  assert.ok(p.growth < 16 * 1024, `synthetic baked trunk growth ${p.growth} B`);
   assert.equal(p.total, 10000 * MAX_TRUNKS);
+
+  // Real seed-48 E1 probe: proves baked seed-48 trunks + flat control stay 0 GC / < 16 KiB while
+  // honestly observing upstream E1 scalar terrain.contactSurface allocation without masking it.
+  const resE1 = spawnSync(process.execPath, ['--expose-gc', '--no-concurrent-recompilation', '--import', 'tsx', file], {
+    encoding: 'utf8', timeout: 180_000, env: { ...process.env, C4_E1_ALLOC_PROBE: '1' },
+  });
+  assert.equal(resE1.status, 0, resE1.stderr.slice(-2000));
+  const e1 = JSON.parse(resE1.stdout.trim().split('\n').pop()!) as {
+    bakedGrowth: number; bakedGc: number; bakedTotal: number;
+    realTerrainGrowth: number; flatControlGrowth: number; flatControlGc: number;
+  };
+  assert.equal(e1.bakedGc, 0, `seed-48 baked trunks GC: ${e1.bakedGc}`);
+  assert.ok(e1.bakedGrowth < 16 * 1024, `seed-48 baked trunks growth ${e1.bakedGrowth} B`);
+  assert.ok(e1.bakedTotal > 0, 'seed-48 baked trunks returned active capsules');
+  assert.equal(e1.flatControlGc, 0, `flat terrain + real PlantDynamics control GC: ${e1.flatControlGc}`);
+  assert.ok(e1.flatControlGrowth < 16 * 1024, `flat control + real PlantDynamics growth ${e1.flatControlGrowth} B`);
+  assert.ok(Number.isFinite(e1.realTerrainGrowth), 'real seed-48 terrain allocation observed transparently');
 });
 
 test('C4-A lost-fruit 12 s reconciliation: clamps resting position, fires fruitSettled once, prevents E1 pool leak', () => {
@@ -377,6 +567,49 @@ test('C4-A lost-fruit 12 s reconciliation: clamps resting position, fires fruitS
     assert.equal(fruitInFlight(dyn.fruit), 0);
     assert.equal(dyn.fruit.stats.lost, 64);
     assert.equal(dyn.fruit.stats.settled, 64);
+  }
+
+  // Case E: wrapDynamicsQueries preserves `onFruitLost` (and `this` binding) across all 3 recovery branches,
+  // firing 1 settle + 1 onFruitLost and 0 repeats across 200 extra post-settle ticks.
+  for (const branch of ['currentXZ', 'originXZ', 'voidClamp'] as const) {
+    const dyn = createDynamics(), trunks = createTrunkCapsules();
+    class ScalarReceiver implements DynamicsQueries {
+      dropped = false;
+      readonly settled: Array<[number, number, number, number]> = [];
+      readonly lost: Array<[number, number, number, number]> = [];
+      vineAnchors(a: VineAnchors) { a.count = 0; a.ids.fill(-1); }
+      fruitDrops(ev: FruitEvents) {
+        if (!this.dropped) {
+          this.dropped = true;
+          ev.count = 1;
+          const vx = branch === 'originXZ' ? 20 : 1;
+          const x = branch === 'originXZ' ? 4.5 : 3.0;
+          ev.data.set([x, 1000, -4, 0.02, vx, 0, 0, 707], 0);
+        } else ev.count = 0;
+      }
+      fruitSettled(id: number, x: number, y: number, z: number) { this.settled.push([id, x, y, z]); }
+      onFruitLost(id: number, p: Float32Array, o: number) { this.lost.push([id, p[o], p[o + 1], p[o + 2]]); }
+    }
+    const receiver = new ScalarReceiver();
+    const wrapped = wrapDynamicsQueries(receiver);
+    const ground: GroundQueries = {
+      contactSurface(x, z, out) {
+        if (branch === 'voidClamp') return false;
+        if (branch === 'originXZ' && (Math.abs(x) > 5 || Math.abs(z) > 5)) return false;
+        out.y = 1.25; out.solidY = 1.25; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity;
+        return true;
+      },
+    };
+    const fr = { dt: 1 / 60, simRate: 1, serial: 0, epoch: 1, cut: false };
+    for (let f = 0; f < 940; f++) { fr.serial = f + 1; updateDynamics(dyn, fr, { ground, queries: wrapped, trunks }); }
+    assert.equal(receiver.settled.length, 1, `${branch}: settled once through wrapDynamicsQueries`);
+    assert.equal(receiver.lost.length, 1, `${branch}: onFruitLost preserved and fired once through wrapDynamicsQueries`);
+    assert.deepEqual(receiver.lost[0], receiver.settled[0], `${branch}: lost pos matches settled pos`);
+    if (branch === 'currentXZ' || branch === 'originXZ') {
+      assert.ok(Math.abs(receiver.settled[0][2] - 1.27) < 1e-4, `${branch}: clamped to solidY + r`);
+    } else {
+      assert.ok(Math.abs(receiver.settled[0][2] - (1000 - FRUIT.maxLostDrop)) < 1e-3, `${branch}: clamped to oy - maxLostDrop`);
+    }
   }
 });
 
@@ -544,11 +777,12 @@ test('C4-D driver: anchor setView/cut stays within 0.0004 mm (full rig) and pres
   assert.deepEqual([...recFix.subarray(4, 7)], [Math.fround(FIELD[0] - W1[0]), Math.fround(FIELD[1]), Math.fround(FIELD[2] - W1[1])]);
   assert.deepEqual([...recFix.subarray(8, 11)], [Math.fround(FIELD[0] - W0[0]), Math.fround(FIELD[1]), Math.fround(FIELD[2] - W0[1])]);
 
-  // Verify full-rig viewPosition anchored at W1 matches double-precision truth within 0.0004 mm (4e-7 m)!
+  // Verify full-rig viewPosition (near W1) <= 0.0004 mm AND previousViewPosition / stationary world drift across
+  // the 50 m recentering <= 0.004 mm (single float32 ULP at 50 m is 0.003815 mm, > 12x below 0.05 mm GD-5 gate).
   const recRig = anchors.subarray(rigJob.index * ANCHOR_FLOATS, (rigJob.index + 1) * ANCHOR_FLOATS);
   const aRig = new Float64Array(6);
   driver.skinning.jobAnchor(rigJob, aRig);
-  let worstLocalMm = 0, worstRecenterMm = 0;
+  let worstCurrentMm = 0, worstPreviousMm = 0, worstRecenterMm = 0;
   for (let i = 0; i < nRig; i++) {
     const curLocal = poolVec(pool, rigJob.poolBase + i, curBank);
     const prevLocal = poolVec(pool, rigJob.poolBase + i, prevBank);
@@ -556,13 +790,16 @@ test('C4-D driver: anchor setView/cut stays within 0.0004 mm (full rig) and pres
     const viewNow = [Math.fround(curLocal[0] + recRig[4]), Math.fround(curLocal[1] + recRig[5]), Math.fround(curLocal[2] + recRig[6])];
     const viewLast = [Math.fround(prevLocal[0] + recRig[8]), Math.fround(prevLocal[1] + recRig[9]), Math.fround(prevLocal[2] + recRig[10])];
     const truthNow = [curLocal[0] + aRig[0], curLocal[1] + aRig[1], curLocal[2] + aRig[2]];
+    const truthPrev = [prevLocal[0] + aRig[3], prevLocal[1] + aRig[4], prevLocal[2] + aRig[5]];
     const worldNow = [viewNow[0] + W1[0], viewNow[1], viewNow[2] + W1[1]];
     const worldLast = [viewLast[0] + W0[0], viewLast[1], viewLast[2] + W0[1]];
-    worstLocalMm = Math.max(worstLocalMm, dist3(worldNow, truthNow) * 1000);
+    worstCurrentMm = Math.max(worstCurrentMm, dist3(worldNow, truthNow) * 1000);
+    worstPreviousMm = Math.max(worstPreviousMm, dist3(worldLast, truthPrev) * 1000);
     worstRecenterMm = Math.max(worstRecenterMm, dist3(worldNow, worldLast) * 1000);
   }
-  assert.ok(worstLocalMm <= 0.0004, `W1 viewPosition error ${worstLocalMm.toFixed(6)} mm > 0.0004 mm`);
-  assert.ok(worstRecenterMm <= 0.004, `50 m recentering drift ${worstRecenterMm.toFixed(6)} mm`);
+  assert.ok(worstCurrentMm <= 0.0004, `W1 current viewPosition error ${worstCurrentMm.toFixed(6)} mm > 0.0004 mm`);
+  assert.ok(worstPreviousMm <= 0.004, `W0 previousViewPosition error at 50 m ${worstPreviousMm.toFixed(6)} mm > 0.004 mm (1 float32 ULP = 0.003815 mm)`);
+  assert.ok(worstRecenterMm <= 0.004, `50 m recentering drift ${worstRecenterMm.toFixed(6)} mm > 0.004 mm (GD-5 gate = 0.05 mm)`);
 
   // Frame 4: real camera cut + teleport -> both anchors & both banks equalized (0 mm motion).
   const TELEPORT = [3200.5, 0.4, -1500.25] as const;
@@ -624,11 +861,26 @@ test('C4-D driver: enforces single-pyramid pass order (skin -> cull -> prepass -
   trace.length = 0;
   const f4 = driver.runFrame(gpu, { serial: 4, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.36), cut: false, depth }, hooks);
   assert.equal(f4.occlusionActive, true);
+  assert.equal(f4.retestPending, false, 'drawRetest consumed phase-2 survivors');
   assert.ok(trace.includes('cull-retest:actors') && trace.includes('retest-draw'));
+
+  // drawRetest consumption contract: omitting drawRetest in High mode without externalRetestDraw throws;
+  // explicit externalRetestDraw: true succeeds and sets retestPending: true.
+  assert.throws(
+    () => driver.runFrame(gpu, { serial: 5, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.37), cut: false, depth }, { drawPrepass() {} }),
+    /hooks\.drawRetest/,
+  );
+  const fExt = driver.runFrame(
+    gpu,
+    { serial: 6, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.38), cut: false, depth },
+    { drawPrepass() {}, externalRetestDraw: true },
+  );
+  assert.equal(fExt.occlusionActive, true);
+  assert.equal(fExt.retestPending, true, 'externalRetestDraw signals caller to consume culler.retestView');
 
   // Strict phase-order guards throw on invalid call order.
   assert.throws(() => driver.cullPrevious(gpu), /out of order/);
-  driver.beginFrame({ serial: 5, origin: [0, 0], viewProj: IDENTITY, cut: false, depth });
+  driver.beginFrame({ serial: 7, origin: [0, 0], viewProj: IDENTITY, cut: false, depth });
   assert.throws(() => driver.buildHiZ(gpu, depth), /out of order/);
   assert.throws(() => driver.cullRetest(gpu), /out of order/);
   driver.cullPrevious(gpu);
@@ -655,7 +907,7 @@ test('C4-D driver: resize (1920x1200 <-> 1440x900 <-> custom) invalidates Hi-Z, 
   const initialHiZ = driver.hiZ.slice();
   assert.equal(initialHiZ.length, 5);
   const gpu = { compute() {} } as unknown as T.WebGPURenderer;
-  const hooks = { drawPrepass() {} };
+  const hooks = { drawPrepass() {}, drawRetest() {} };
 
   // Warm at 1920x1200.
   driver.runFrame(gpu, { serial: 1, origin: [0, 0], viewProj: IDENTITY, cut: true, depth }, hooks);
@@ -723,20 +975,58 @@ test('C4-D driver: EnvTargets.hiZ exposure (High vs Smooth) and E1 CPU vegetatio
   assert.equal(high.isCpuCulled('chimps-lod0'), false);
   // Registering an E1 CPU-culled window kind on the GPU culler is rejected (no double culling).
   assert.throws(() => high.registerCullKind(testKind(cpuKindName, 64)), /already culled on the CPU/);
+  // Handing off a kind while it STILL lives in the mounted window's CPU culler MUST throw!
+  assert.throws(() => high.handoffCpuKind(cpuKindName), /remains active in mounted win\.culler\.kinds/);
+  assert.equal(high.isCpuCulled(cpuKindName), true);
   // Registering an actor kind succeeds cleanly.
   const actorHandle = high.registerCullKind(testKind('chimps-lod0', 160));
   assert.equal(actorHandle.cullKind.name, 'chimps-lod0');
-  // Explicit handoff unlocks GPU registration for a migrated kind.
-  high.handoffCpuKind(cpuKindName);
+  // Removing the kind from the mounted window's CPU culler list and re-syncing unlocks GPU registration.
+  const remainingKinds = env.culler.kinds.filter(k => k.name !== cpuKindName);
+  high.syncCpuCulledWindow({ culler: { kinds: remainingKinds } });
   assert.equal(high.isCpuCulled(cpuKindName), false);
   const migratedHandle = high.registerCullKind(testKind(cpuKindName, 64, { owner: 'env' }));
   assert.equal(migratedHandle.cullKind.name, cpuKindName);
+  // Failed sync while GPU handle is live MUST throw AND preserve previous windowCpuKinds state!
+  assert.throws(
+    () => high.syncCpuCulledWindow({ culler: { kinds: [{ name: cpuKindName }, { name: 'new-window-only' }] } }),
+    /overlaps live GPU cull kind/,
+  );
+  assert.equal(high.isCpuCulled(cpuKindName), false, 'failed sync did not corrupt active ownership');
+  assert.equal(high.isCpuCulled('new-window-only'), false, 'failed sync did not leak partial list');
+  if (remainingKinds.length > 0) {
+    assert.equal(high.isCpuCulled(remainingKinds[0].name), true, 'failed sync preserved prior window CPU kinds');
+  }
+  // Dispose GPU handle, unmount (sync null), remount with cpuKindName back -> authoritative CPU ownership restored!
+  migratedHandle.dispose();
+  high.syncCpuCulledWindow(null);
+  high.syncCpuCulledWindow({ culler: env.culler });
+  assert.equal(high.isCpuCulled(cpuKindName), true);
+  assert.throws(() => high.registerCullKind(testKind(cpuKindName, 64)), /already culled on the CPU/);
   high.dispose();
 
-  // Reverse-order guard: GPU kind registered first, then window mounted with overlapping CPU kind -> throws!
+  // Mount-scoped handoff on static cpuCulledKinds expires after sync(null) -> remount!
+  const scoped = createC4GpuDriver({ bones: bonesTexture(1), smooth: true, cpuCulledKinds: ['rocks'] });
+  assert.equal(scoped.isCpuCulled('rocks'), true);
+  scoped.handoffCpuKind('rocks');
+  assert.equal(scoped.isCpuCulled('rocks'), false, 'handed off for current mount generation');
+  scoped.syncCpuCulledWindow(null);
+  assert.equal(scoped.isCpuCulled('rocks'), true, 'handoff expired on sync(null)');
+  scoped.syncCpuCulledWindow({ culler: { kinds: [{ name: 'rocks' }] } });
+  assert.equal(scoped.isCpuCulled('rocks'), true, 'remount containing rocks stays CPU-owned');
+  assert.throws(() => scoped.registerCullKind(testKind('rocks', 32)), /already culled on the CPU/);
+  scoped.dispose();
+
+  // Reverse-order guard + failed-sync state preservation.
   const guardDriver = createC4GpuDriver({ bones: bonesTexture(1), smooth: true });
+  guardDriver.syncCpuCulledWindow({ culler: { kinds: [{ name: 'ferns' }] } });
   guardDriver.registerCullKind(testKind('rocks', 32));
-  assert.throws(() => guardDriver.syncCpuCulledWindow({ culler: { kinds: [{ name: 'rocks' }] } }), /overlaps live GPU cull kind/);
+  assert.throws(
+    () => guardDriver.syncCpuCulledWindow({ culler: { kinds: [{ name: 'rocks' }, { name: 'palms' }] } }),
+    /overlaps live GPU cull kind/,
+  );
+  assert.equal(guardDriver.isCpuCulled('ferns'), true, 'prior window kind preserved after failed sync');
+  assert.equal(guardDriver.isCpuCulled('palms'), false, 'rejected window kind not applied');
   guardDriver.dispose();
 
   // Smooth mode: frustum-only, empty hiZ array, 0 B hiZ row.

@@ -1,5 +1,18 @@
 // Zero-allocation adapters bridging E1 environment queries (`win.terrain`, `win.vegetation`, `world.trees`)
-// to C4-A visual dynamics (`src/render/physics/**`) without per-frame heap allocations or float boxing.
+// to C4-A visual dynamics (`src/render/physics/**`).
+//
+// Allocation boundary:
+//  - Hot per-frame trunk path (0 GC, < 1 KiB / 10k fills): build a `TrunkSource` once per window mount via
+//    `createTrunkSource(win.vegetation, world.trees, win.terrain.height)` (which calls `bakeTrunkCapsules`) and
+//    call `fillTrunkCapsulesAt(source, focusBuf, 0, out)` each frame.
+//  - Cold / mount-time trunk path: calling `fillTrunkCapsules` / `fillTrunkCapsulesAt` without a baked
+//    `TrunkSource` invokes scalar `trunkAt(treeId, y, out, 0)` per candidate and will box `y` in V8; do not use
+//    live `trunkAt` sampling in the per-frame render loop.
+//  - Contact/fruit query wrappers (`wrapGroundQueries`, `wrapDynamicsQueries`) are compatibility bridges for locked
+//    scalar E1 providers; they preserve locked semantics (including `onFruitLost`), but cannot eliminate boxing
+//    inside an upstream non-inlinable scalar provider such as `terrain.ts:contactSurface`. Zero-allocation contact
+//    and settlement in the frame loop requires native `contactSurfaceAt` / `fruitSettledAt` (via
+//    `createPackedGroundQueries` / `createPackedDynamicsQueries` or direct methods).
 import type { Vector4 } from 'three';
 import {
   type ContactSurface, type DynamicsQueries, type FruitEvents, type GroundQueries,
@@ -30,10 +43,21 @@ export interface TrunkTreeLike {
   readonly height: number;
 }
 
-/** Pre-sampled static trunk capsules for one window (zero per-frame callbacks or float boxing). */
+/**
+ * Pre-sampled static trunk capsules for one mounted window (zero per-frame callbacks or float boxing).
+ * Simulated trees carry their non-negative integer `tree.id` in `ids[i]`; ID-less decorative trunks from
+ * `trunkList` carry distinct negative keys `-(listIndex + 1)` so both populations stay cleanly separated.
+ */
 export interface BakedTrunks {
   readonly count: number;
+  /** Number of simulated trees (`ids[i] >= 0`) included in this baked set. */
+  readonly simulatedCount: number;
+  /** Number of ID-less decorative `trunkList` trunks (`ids[i] < 0`) included in this baked set. */
+  readonly decorativeCount: number;
+  /** Distinct sort/identity key per entry (`>= 0` simulated `tree.id`, `< 0` decorative `-(listIdx + 1)`). */
   readonly ids: Int32Array;
+  /** Canonical base `(x, z)` per entry (`2` doubles each), matching the live path's exact XZ ranking key. */
+  readonly rankXZ: Float64Array;
   /** Packed rows (`TRUNK_ROW = 8` floats each): `ax, ay, az, bx, by, bz, radius, 0`. */
   readonly data: Float32Array;
 }
@@ -44,13 +68,15 @@ export interface TrunkSource {
   /** Optional zero-boxing `trunkAt` entry point when querying live without baking. */
   readonly trunkAtAt?: TrunkAtPackedFn;
   readonly trees?: readonly TrunkTreeLike[];
-  /** Optional `win.vegetation.trunkList` fallback `(x, z, baseRadius, topY)` when `trees` is absent. */
+  /** Optional `win.vegetation.trunkList` `(x, z, girth, trunkTop.y)` used to cap tops and include decorative trunks. */
   readonly trunkList?: Float32Array;
-  /** Optional ground height query `(x, z) => y` (e.g. `win.terrain.height`). */
+  /** Optional ground height query `(x, z) => y` (e.g. `win.terrain.height`). Supply for real windows. */
   readonly groundHeight?: (x: number, z: number) => number;
   /** Max horizontal distance from focus (m). Defaults to `TRUNK_SEARCH_RADIUS`. */
   readonly maxRadius?: number;
-  /** Optional pre-sampled static window capsules (built once per window mount via `createTrunkSource` / `bakeTrunkCapsules`). */
+  /** Include unmatched ID-less decorative rows from `trunkList` alongside `trees`. Defaults to `true`. */
+  readonly includeDecorative?: boolean;
+  /** Pre-sampled static window capsules (built once per window mount via `createTrunkSource` / `bakeTrunkCapsules`). */
   readonly baked?: BakedTrunks;
 }
 
@@ -59,6 +85,7 @@ export interface TrunkQueryOptions {
   readonly trunkList?: Float32Array;
   readonly groundHeight?: (x: number, z: number) => number;
   readonly maxRadius?: number;
+  readonly includeDecorative?: boolean;
 }
 
 /** Backed by a Float64Array so mutating x/y/z/w inside `trunkAt` never allocates HeapNumber fields. */
@@ -87,71 +114,239 @@ const TRUNK_KEY = new Int32Array(MAX_TRUNKS);
 const FOCUS_SCRATCH = new Float64Array(2);
 const Y_SCRATCH = new Float64Array(2);
 
+/** Minimum vertical span (m) for a physically valid trunk capsule. */
+const MIN_TRUNK_SPAN = 0.05;
+/** Tolerance (m) when matching float64 `tree.position` XZ against float32 `win.vegetation.trunkList` XZ. */
+const LIST_MATCH_TOL = 1e-3;
+
+// Bounded preallocated deduplication & list-match scratch (O(1) reset per call, zero heap allocations).
+const SEEN_CAP = 4096;
+const SEEN_MASK = SEEN_CAP - 1;
+const SEEN_ID_STAMP = new Int32Array(SEEN_CAP);
+const SEEN_ID_KEY = new Int32Array(SEEN_CAP);
+let seenIdStamp = 1;
+
+const SEEN_XZ_STAMP = new Int32Array(SEEN_CAP);
+const SEEN_XZ_X = new Float32Array(SEEN_CAP);
+const SEEN_XZ_Z = new Float32Array(SEEN_CAP);
+let seenXzStamp = 1;
+
+const LIST_MATCH_CAP = 4096;
+const LIST_MATCH_STAMP = new Int32Array(LIST_MATCH_CAP);
+let listMatchStamp = 1;
+
+function resetSeenIds(): void {
+  if (++seenIdStamp >= 0x7ffffff0) { SEEN_ID_STAMP.fill(0); seenIdStamp = 1; }
+}
+
+/** Returns true if `id` was already seen in the current pass; otherwise records it and returns false. */
+function markTreeIdSeen(id: number, retainedCount: number): boolean {
+  let slot = (Math.imul(id ^ (id >>> 16), 0x45d9f3b) & SEEN_MASK);
+  for (let p = 0; p < 64; p++) {
+    if (SEEN_ID_STAMP[slot] !== seenIdStamp) {
+      SEEN_ID_STAMP[slot] = seenIdStamp;
+      SEEN_ID_KEY[slot] = id;
+      return false;
+    }
+    if (SEEN_ID_KEY[slot] === id) return true;
+    slot = (slot + 1) & SEEN_MASK;
+  }
+  for (let i = 0; i < retainedCount; i++) if (TRUNK_KEY[i] === id) return true;
+  return false;
+}
+
+function resetSeenXz(): void {
+  if (++seenXzStamp >= 0x7ffffff0) { SEEN_XZ_STAMP.fill(0); seenXzStamp = 1; }
+}
+
+/** Returns true if float32 `(ftx, ftz)` was already seen in the current pass; otherwise records it. */
+function markXzSeen(ftx: number, ftz: number): boolean {
+  const ix = Math.round(ftx * 1024) | 0;
+  const iz = Math.round(ftz * 1024) | 0;
+  let slot = (Math.imul(ix, 73856093) ^ Math.imul(iz, 19349663)) & SEEN_MASK;
+  for (let p = 0; p < 64; p++) {
+    if (SEEN_XZ_STAMP[slot] !== seenXzStamp) {
+      SEEN_XZ_STAMP[slot] = seenXzStamp;
+      SEEN_XZ_X[slot] = ftx;
+      SEEN_XZ_Z[slot] = ftz;
+      return false;
+    }
+    if (SEEN_XZ_X[slot] === ftx && SEEN_XZ_Z[slot] === ftz) return true;
+    slot = (slot + 1) & SEEN_MASK;
+  }
+  return false;
+}
+
+function resetListMatched(): void {
+  if (++listMatchStamp >= 0x7ffffff0) { LIST_MATCH_STAMP.fill(0); listMatchStamp = 1; }
+}
+
+/** Finds the closest `trunkList` row matching `(tx, tz)` within `LIST_MATCH_TOL`, returning its row index or `-1`. */
+function findMatchingListIndex(trunkList: Float32Array, tx: number, tz: number): number {
+  const n = (trunkList.length / 4) | 0;
+  let bestIdx = -1;
+  let bestD2 = LIST_MATCH_TOL * LIST_MATCH_TOL;
+  for (let i = 0; i < n; i++) {
+    const o = i * 4;
+    const dx = trunkList[o] - tx;
+    if (dx > LIST_MATCH_TOL || dx < -LIST_MATCH_TOL) continue;
+    const dz = trunkList[o + 1] - tz;
+    if (dz > LIST_MATCH_TOL || dz < -LIST_MATCH_TOL) continue;
+    const d2 = dx * dx + dz * dz;
+    if (d2 <= bestD2) { bestD2 = d2; bestIdx = i; }
+  }
+  return bestIdx;
+}
+
 /**
- * Samples every active rendered trunk from `trunkAt` once on window mount into a compact typed array.
- * Because window trunks are static for the window's epoch, per-frame `fillTrunkCapsules` / `fillTrunkCapsulesAt`
- * reads directly from `BakedTrunks` with 0 callbacks, 0 float boxing, and 0 B heap growth.
+ * Mount-time baker: samples every active rendered trunk from `trunkAt` once on window mount into a compact typed
+ * array, capping each mapped tree at E1's true rendered `trunkTop.y` from `trunkList` when available and keeping
+ * unmatched ID-less decorative trunks from `trunkList` cleanly distinct (`ids[i] < 0`).
+ *
+ * Per-frame `fillTrunkCapsulesAt` reads directly from `BakedTrunks` with 0 callbacks, 0 float boxing, and 0 GC.
  */
 export function bakeTrunkCapsules(
   trunkAt: TrunkAtFn,
   trees: readonly TrunkTreeLike[],
   groundHeight?: (x: number, z: number) => number,
+  trunkList?: Float32Array,
+  includeDecorative = true,
 ): BakedTrunks {
-  const cap = trees.length;
-  const ids = new Int32Array(cap);
-  const data = new Float32Array(cap * TRUNK_ROW);
+  const nList = trunkList && trunkList.length >= 4 ? (trunkList.length / 4) | 0 : 0;
+  const maxCap = trees.length + (includeDecorative ? nList : 0);
+  const ids = new Int32Array(maxCap);
+  const rankXZ = new Float64Array(maxCap * 2);
+  const data = new Float32Array(maxCap * TRUNK_ROW);
+  const seenIds = new Set<number>();
+  const matchedList = nList > 0 ? new Uint8Array(nList) : null;
   let count = 0;
-  for (let i = 0; i < cap; i++) {
-    const tree = trees[i], pos = tree.position;
+  let simulatedCount = 0;
+  let decorativeCount = 0;
+
+  // Pass 1: simulated trees (non-negative integer IDs), lean-sampled via trunkAt and capped at E1 trunkTop.y.
+  for (let i = 0; i < trees.length; i++) {
+    const tree = trees[i];
+    const rawId = tree.id;
+    if (rawId - rawId !== 0 || rawId < 0 || rawId > 0x7fffffff || (rawId | 0) !== rawId) continue;
+    const id = rawId | 0;
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const pos = tree.position;
     const tx = pos[0], tz = pos[2];
     if (tx - tx !== 0 || tz - tz !== 0) continue;
     const rawY = groundHeight ? groundHeight(tx, tz) : pos[1];
-    const yA = rawY - rawY === 0 ? rawY : 0;
-    const h = tree.height - tree.height === 0 && tree.height > 0.5 ? tree.height : 5;
-    const yB = yA + Math.max(2, h * 0.75);
-    const id = tree.id | 0;
+    if (rawY - rawY !== 0) continue;
+    const yA = rawY;
+
+    let yB: number;
+    let listIdx = -1;
+    if (trunkList && nList > 0) {
+      listIdx = findMatchingListIndex(trunkList, tx, tz);
+      if (listIdx >= 0) {
+        const listedTop = trunkList[listIdx * 4 + 3];
+        if (listedTop - listedTop !== 0 || !(listedTop > yA + MIN_TRUNK_SPAN)) continue;
+        yB = listedTop;
+      } else {
+        const h = tree.height;
+        if (h - h !== 0 || !(h > MIN_TRUNK_SPAN)) continue;
+        yB = yA + Math.min(h, Math.max(Math.min(h, 2), h * 0.75));
+      }
+    } else {
+      const h = tree.height;
+      if (h - h !== 0 || !(h > MIN_TRUNK_SPAN)) continue;
+      yB = yA + Math.min(h, Math.max(Math.min(h, 2), h * 0.75));
+    }
+
     if (!trunkAt(id, yA, VEC_A_OUT, 0) || !trunkAt(id, yB, VEC_B_OUT, 0)) continue;
     const a = VEC_A.v, b = VEC_B.v;
     const ax = a[0], ay = a[1], az = a[2], rA = a[3];
     const bx = b[0], by = b[1], bz = b[2], rB = b[3];
     if (ax - ax !== 0 || ay - ay !== 0 || az - az !== 0 || bx - bx !== 0 || by - by !== 0 || bz - bz !== 0) continue;
-    if (rA - rA !== 0 || rB - rB !== 0 || !(rA > 0) || !(rB > 0)) continue;
+    if (rA - rA !== 0 || rB - rB !== 0 || !(rA > 0) || !(rB > 0) || !(by > ay + MIN_TRUNK_SPAN)) continue;
+    if (listIdx >= 0) matchedList![listIdx] = 1;
+
     const o = count * TRUNK_ROW;
     ids[count] = id;
+    rankXZ[count * 2] = tx;
+    rankXZ[count * 2 + 1] = tz;
     data[o] = ax; data[o + 1] = ay; data[o + 2] = az;
     data[o + 3] = bx; data[o + 4] = by; data[o + 5] = bz;
     data[o + 6] = 0.5 * (rA + rB); data[o + 7] = 0;
     count++;
+    simulatedCount++;
   }
+
+  // Pass 2: unmatched ID-less decorative trunks from E1 trunkList (keyed negatively: -(listIdx + 1)).
+  if (includeDecorative && trunkList && nList > 0) {
+    resetSeenXz();
+    // Seed seen XZ with simulated tree positions so a duplicate list entry at a simulated trunk is never repeated.
+    for (let i = 0; i < simulatedCount; i++) markXzSeen(Math.fround(rankXZ[i * 2]), Math.fround(rankXZ[i * 2 + 1]));
+    for (let i = 0; i < nList; i++) {
+      if (matchedList![i]) continue;
+      const lo = i * 4;
+      const tx = trunkList[lo], tz = trunkList[lo + 1], r = trunkList[lo + 2], topY = trunkList[lo + 3];
+      if (tx - tx !== 0 || tz - tz !== 0 || r - r !== 0 || topY - topY !== 0 || !(r > 0)) continue;
+      if (markXzSeen(Math.fround(tx), Math.fround(tz))) continue;
+      const rawY = groundHeight ? groundHeight(tx, tz) : 0;
+      if (rawY - rawY !== 0 || !(topY > rawY + MIN_TRUNK_SPAN)) continue;
+      const o = count * TRUNK_ROW;
+      ids[count] = -(i + 1);
+      rankXZ[count * 2] = tx;
+      rankXZ[count * 2 + 1] = tz;
+      data[o] = tx; data[o + 1] = rawY; data[o + 2] = tz;
+      data[o + 3] = tx; data[o + 4] = topY; data[o + 5] = tz;
+      data[o + 6] = r; data[o + 7] = 0;
+      count++;
+      decorativeCount++;
+    }
+  }
+
   return {
     count,
-    ids: count === cap ? ids : ids.subarray(0, count),
-    data: count === cap ? data : data.subarray(0, count * TRUNK_ROW),
+    simulatedCount,
+    decorativeCount,
+    ids: count === maxCap ? ids : ids.subarray(0, count),
+    rankXZ: count === maxCap ? rankXZ : rankXZ.subarray(0, count * 2),
+    data: count === maxCap ? data : data.subarray(0, count * TRUNK_ROW),
   };
 }
 
 /**
  * Builds a reusable per-window `TrunkSource` from E1's `win.vegetation`, `world.trees`, and `win.terrain.height`.
- * Pre-samples `trunkAt` once into `baked` when `trees` is provided so per-frame `fillTrunkCapsules` is 0-alloc.
+ * Pre-samples `trunkAt` once into `baked` on window mount so per-frame `fillTrunkCapsulesAt` runs with 0 GC.
  */
 export function createTrunkSource(
   vegetation: { readonly trunkAt: TrunkAtFn; readonly trunkList?: Float32Array },
   trees?: readonly TrunkTreeLike[],
   groundHeight?: (x: number, z: number) => number,
   maxRadius?: number,
+  includeDecorative = true,
 ): TrunkSource {
   const boundTrunkAt: TrunkAtFn = (treeId, y, out, angle) => vegetation.trunkAt(treeId, y, out, angle);
-  const baked = trees && trees.length > 0 ? bakeTrunkCapsules(boundTrunkAt, trees, groundHeight) : undefined;
+  const hasTrees = trees !== undefined && trees.length > 0;
+  const hasList = vegetation.trunkList !== undefined && vegetation.trunkList.length >= 4;
+  const baked = hasTrees
+    ? bakeTrunkCapsules(boundTrunkAt, trees, groundHeight, vegetation.trunkList, includeDecorative)
+    : hasList
+      ? bakeTrunkCapsules(boundTrunkAt, [], groundHeight, vegetation.trunkList, true)
+      : undefined;
   return {
     trunkAt: boundTrunkAt,
     trees,
     trunkList: vegetation.trunkList,
     groundHeight,
     maxRadius,
+    includeDecorative,
     baked,
   };
 }
 
+/**
+ * Cold / mount-time live trunk collector: invokes scalar `trunkAt(treeId, y, out, 0)` per nearby candidate.
+ * Matches the baked path's exact XZ distance key, E1 `trunkTop.y` capping, deduplication, and decorative handling,
+ * but is NOT zero-boxing when calling scalar `trunkAt`; use a baked `TrunkSource` (`createTrunkSource`) per frame.
+ */
 function fillTrunkCapsulesLive(
   source: TrunkSource | TrunkAtFn,
   focus: Float64Array | Float32Array,
@@ -166,32 +361,59 @@ function fillTrunkCapsulesLive(
   const trunkList = options?.trunkList ?? srcObj?.trunkList;
   const groundHeight = options?.groundHeight ?? srcObj?.groundHeight;
   const maxRadius = options?.maxRadius ?? srcObj?.maxRadius ?? TRUNK_SEARCH_RADIUS;
+  const includeDecorative = options?.includeDecorative ?? srcObj?.includeDecorative ?? true;
   if (fx - fx !== 0 || fz - fz !== 0 || !(maxRadius > 0)) {
     out.count = 0;
     return 0;
   }
   const maxR2 = maxRadius * maxRadius;
   const outData = out.data;
+  const nList = trunkList && trunkList.length >= 4 ? (trunkList.length / 4) | 0 : 0;
   let count = 0;
+
+  resetSeenIds();
+  resetSeenXz();
+  resetListMatched();
 
   if (trees && trees.length > 0) {
     const packedAt = srcObj?.trunkAtAt;
     for (let i = 0; i < trees.length; i++) {
       const tree = trees[i];
+      const rawId = tree.id;
+      if (rawId - rawId !== 0 || rawId < 0 || rawId > 0x7fffffff || (rawId | 0) !== rawId) continue;
+      const key = rawId | 0;
+      if (markTreeIdSeen(key, count)) continue;
+
       const pos = tree.position;
       const tx = pos[0], tz = pos[2];
       if (tx - tx !== 0 || tz - tz !== 0) continue;
+
       const dx = tx - fx, dz = tz - fz, d2 = dx * dx + dz * dz;
       if (d2 > maxR2) continue;
-      const key = tree.id | 0;
+      const listIdx = trunkList && nList > 0 ? findMatchingListIndex(trunkList, tx, tz) : -1;
       if (count === MAX_TRUNKS) {
         const worst = TRUNK_DIST2[MAX_TRUNKS - 1];
-        if (d2 > worst || (d2 === worst && key >= TRUNK_KEY[MAX_TRUNKS - 1])) continue;
+        if (d2 > worst || (d2 === worst && key >= TRUNK_KEY[MAX_TRUNKS - 1])) {
+          // Even when farther than the 32nd retained trunk, mark its matched list entry so Pass 2 won't treat it as decorative.
+          if (listIdx >= 0 && listIdx < LIST_MATCH_CAP) LIST_MATCH_STAMP[listIdx] = listMatchStamp;
+          continue;
+        }
       }
+
       const rawY = groundHeight ? groundHeight(tx, tz) : pos[1];
-      const yA = rawY - rawY === 0 ? rawY : 0;
-      const h = tree.height - tree.height === 0 && tree.height > 0.5 ? tree.height : 5;
-      const yB = yA + Math.max(2, h * 0.75);
+      if (rawY - rawY !== 0) continue;
+      const yA = rawY;
+      let yB: number;
+      if (listIdx >= 0 && trunkList) {
+        const listedTop = trunkList[listIdx * 4 + 3];
+        if (listedTop - listedTop !== 0 || !(listedTop > yA + MIN_TRUNK_SPAN)) continue;
+        yB = listedTop;
+      } else {
+        const h = tree.height;
+        if (h - h !== 0 || !(h > MIN_TRUNK_SPAN)) continue;
+        yB = yA + Math.min(h, Math.max(Math.min(h, 2), h * 0.75));
+      }
+
       let okA: boolean, okB: boolean;
       if (packedAt !== undefined) {
         Y_SCRATCH[0] = yA; Y_SCRATCH[1] = yB;
@@ -209,7 +431,10 @@ function fillTrunkCapsulesLive(
       const ax = a[0], ay = a[1], az = a[2], rA = a[3];
       const bx = b[0], by = b[1], bz = b[2], rB = b[3];
       if (ax - ax !== 0 || ay - ay !== 0 || az - az !== 0 || bx - bx !== 0 || by - by !== 0 || bz - bz !== 0) continue;
-      if (rA - rA !== 0 || rB - rB !== 0 || !(rA > 0) || !(rB > 0)) continue;
+      if (rA - rA !== 0 || rB - rB !== 0 || !(rA > 0) || !(rB > 0) || !(by > ay + MIN_TRUNK_SPAN)) continue;
+      if (listIdx >= 0 && listIdx < LIST_MATCH_CAP) LIST_MATCH_STAMP[listIdx] = listMatchStamp;
+      markXzSeen(Math.fround(tx), Math.fround(tz));
+
       let j = count;
       while (j > 0 && (TRUNK_DIST2[j - 1] > d2 || (TRUNK_DIST2[j - 1] === d2 && TRUNK_KEY[j - 1] > key))) {
         if (j < MAX_TRUNKS) {
@@ -230,23 +455,27 @@ function fillTrunkCapsulesLive(
         if (count < MAX_TRUNKS) count++;
       }
     }
-  } else if (trunkList && trunkList.length >= 4) {
-    const n = (trunkList.length / 4) | 0;
-    for (let i = 0; i < n; i++) {
+  }
+
+  // Unmatched ID-less decorative rows (or list-only fallback when `trees` is absent).
+  if (trunkList && nList > 0 && (!trees || trees.length === 0 || includeDecorative)) {
+    for (let i = 0; i < nList; i++) {
+      if (i < LIST_MATCH_CAP && LIST_MATCH_STAMP[i] === listMatchStamp) continue;
       const o = i * 4;
       const tx = trunkList[o], tz = trunkList[o + 1], r = trunkList[o + 2], topY = trunkList[o + 3];
-      if (tx - tx !== 0 || tz - tz !== 0 || r - r !== 0 || !(r > 0)) continue;
+      if (tx - tx !== 0 || tz - tz !== 0 || r - r !== 0 || topY - topY !== 0 || !(r > 0)) continue;
+      if (markXzSeen(Math.fround(tx), Math.fround(tz))) continue;
       const dx = tx - fx, dz = tz - fz, d2 = dx * dx + dz * dz;
       if (d2 > maxR2) continue;
+      const key = -(i + 1);
       if (count === MAX_TRUNKS) {
         const worst = TRUNK_DIST2[MAX_TRUNKS - 1];
-        if (d2 > worst || (d2 === worst && i >= TRUNK_KEY[MAX_TRUNKS - 1])) continue;
+        if (d2 > worst || (d2 === worst && key >= TRUNK_KEY[MAX_TRUNKS - 1])) continue;
       }
       const rawY = groundHeight ? groundHeight(tx, tz) : 0;
-      const yA = rawY - rawY === 0 ? rawY : 0;
-      const yB = topY - topY === 0 && topY > yA + 0.25 ? topY : yA + 6;
+      if (rawY - rawY !== 0 || !(topY > rawY + MIN_TRUNK_SPAN)) continue;
       let j = count;
-      while (j > 0 && (TRUNK_DIST2[j - 1] > d2 || (TRUNK_DIST2[j - 1] === d2 && TRUNK_KEY[j - 1] > i))) {
+      while (j > 0 && (TRUNK_DIST2[j - 1] > d2 || (TRUNK_DIST2[j - 1] === d2 && TRUNK_KEY[j - 1] > key))) {
         if (j < MAX_TRUNKS) {
           TRUNK_DIST2[j] = TRUNK_DIST2[j - 1];
           TRUNK_KEY[j] = TRUNK_KEY[j - 1];
@@ -257,10 +486,10 @@ function fillTrunkCapsulesLive(
       }
       if (j < MAX_TRUNKS) {
         TRUNK_DIST2[j] = d2;
-        TRUNK_KEY[j] = i;
+        TRUNK_KEY[j] = key;
         const dst = j * TRUNK_ROW;
-        outData[dst] = tx; outData[dst + 1] = yA; outData[dst + 2] = tz;
-        outData[dst + 3] = tx; outData[dst + 4] = yB; outData[dst + 5] = tz;
+        outData[dst] = tx; outData[dst + 1] = rawY; outData[dst + 2] = tz;
+        outData[dst + 3] = tx; outData[dst + 4] = topY; outData[dst + 5] = tz;
         outData[dst + 6] = r; outData[dst + 7] = 0;
         if (count < MAX_TRUNKS) count++;
       }
@@ -272,9 +501,10 @@ function fillTrunkCapsulesLive(
 }
 
 /**
- * Zero-allocation variant reading `(focusX, focusZ)` from `focus[offset..offset+1]`.
- * Collects up to 32 (`MAX_TRUNKS`) active nearby trunk capsules (`ax, ay, az, bx, by, bz, radius, 0`),
- * sorted nearest-first around focus, from pre-baked `trunkAt` capsules, live `trunkAt`, or `trunkList`.
+ * Hot per-frame zero-allocation trunk collector reading `(focusX, focusZ)` from `focus[offset..offset+1]`.
+ * Uses the mount-time `source.baked` typed arrays with 0 callbacks, 0 GC, and exact XZ ranking parity with the
+ * cold live path. Falls back to cold live sampling only when `source` is a bare function, unbaked, or overridden
+ * by `options.trees` / `options.trunkList` / `options.groundHeight`.
  */
 export function fillTrunkCapsulesAt(
   source: TrunkSource | TrunkAtFn,
@@ -283,7 +513,16 @@ export function fillTrunkCapsulesAt(
   out: TrunkCapsules,
   options?: TrunkQueryOptions,
 ): number {
-  if (typeof source === 'function' || source.baked === undefined || (options !== undefined && options.trees !== undefined)) {
+  if (
+    typeof source === 'function'
+    || source.baked === undefined
+    || (options !== undefined && (
+      options.trees !== undefined
+      || options.trunkList !== undefined
+      || options.groundHeight !== undefined
+      || options.includeDecorative !== undefined
+    ))
+  ) {
     return fillTrunkCapsulesLive(source, focus, offset, out, options);
   }
   const fx = focus[offset], fz = focus[offset + 1];
@@ -294,11 +533,11 @@ export function fillTrunkCapsulesAt(
     return 0;
   }
   const maxR2 = mr * mr;
-  const baked = source.baked, bData = baked.data, bIds = baked.ids, n = baked.count, outData = out.data;
+  const baked = source.baked, bData = baked.data, bIds = baked.ids, bRank = baked.rankXZ, n = baked.count, outData = out.data;
   let count = 0;
   for (let i = 0; i < n; i++) {
-    const bo = i * TRUNK_ROW;
-    const dx = bData[bo] - fx, dz = bData[bo + 2] - fz, d2 = dx * dx + dz * dz;
+    const ro = i * 2;
+    const dx = bRank[ro] - fx, dz = bRank[ro + 1] - fz, d2 = dx * dx + dz * dz;
     if (d2 > maxR2) continue;
     const key = bIds[i];
     if (count === MAX_TRUNKS) {
@@ -318,7 +557,7 @@ export function fillTrunkCapsulesAt(
     if (j < MAX_TRUNKS) {
       TRUNK_DIST2[j] = d2;
       TRUNK_KEY[j] = key;
-      const dst = j * TRUNK_ROW;
+      const bo = i * TRUNK_ROW, dst = j * TRUNK_ROW;
       for (let k = 0; k < TRUNK_ROW; k++) outData[dst + k] = bData[bo + k];
       if (count < MAX_TRUNKS) count++;
     }
@@ -328,8 +567,8 @@ export function fillTrunkCapsulesAt(
 }
 
 /**
- * Collects up to 32 (`MAX_TRUNKS`) active nearby trunk capsules (`ax, ay, az, bx, by, bz, radius, 0`)
- * from `win.vegetation.trunkAt(...)` around `(focusX, focusZ)` into `out` with zero allocations.
+ * Convenience wrapper around `fillTrunkCapsulesAt` taking scalar `(focusX, focusZ)`.
+ * For the zero-allocation frame loop, pass a mount-time `createTrunkSource(...)` to `fillTrunkCapsulesAt`.
  */
 export function fillTrunkCapsules(
   trunkAt: TrunkSource | TrunkAtFn,
@@ -344,7 +583,7 @@ export function fillTrunkCapsules(
 }
 
 // ---------------------------------------------------------------------------
-// Zero-boxing typed-array query wrappers alongside locked scalar methods
+// Compatibility wrappers and native packed query constructors
 // ---------------------------------------------------------------------------
 
 export interface FastGroundQueries extends GroundQueries {
@@ -355,7 +594,11 @@ export interface FastDynamicsQueries extends DynamicsQueries {
   fruitSettledAt(fruitId: number, p: Float32Array, o: number): void;
 }
 
-/** Ensures a `GroundQueries` provider exposes `contactSurfaceAt` alongside its locked scalar `contactSurface`. */
+/**
+ * Compatibility adapter: exposes `contactSurfaceAt` on a locked scalar `GroundQueries` provider.
+ * Note: forwarding to a non-inlinable scalar `contactSurface(x, z, out)` still boxes at that scalar boundary;
+ * use `createPackedGroundQueries` (or a native `contactSurfaceAt` provider) for zero-boxing hot paths.
+ */
 export function wrapGroundQueries(ground: GroundQueries): FastGroundQueries {
   if (ground.contactSurfaceAt) return ground as FastGroundQueries;
   return {
@@ -385,9 +628,19 @@ export function createPackedGroundQueries(
   };
 }
 
-/** Ensures a `DynamicsQueries` provider exposes `fruitSettledAt` alongside its locked scalar `fruitSettled`. */
+/**
+ * Compatibility adapter: exposes `fruitSettledAt` on a locked scalar `DynamicsQueries` provider while
+ * preserving any optional `onFruitLost` timeout handler bound to the original receiver.
+ * Note: forwarding to a non-inlinable scalar `fruitSettled` still boxes at that scalar boundary; use
+ * `createPackedDynamicsQueries` (or a native `fruitSettledAt` provider) for zero-boxing hot paths.
+ */
 export function wrapDynamicsQueries(queries: DynamicsQueries): FastDynamicsQueries {
   if (queries.fruitSettledAt) return queries as FastDynamicsQueries;
+  const onFruitLost = queries.onFruitLost
+    ? (fruitId: number, p: Float32Array, o: number): void => {
+      queries.onFruitLost!(fruitId, p, o);
+    }
+    : undefined;
   return {
     vineAnchors(out: VineAnchors): void { queries.vineAnchors(out); },
     fruitDrops(out: FruitEvents): void { queries.fruitDrops(out); },
@@ -397,6 +650,7 @@ export function wrapDynamicsQueries(queries: DynamicsQueries): FastDynamicsQueri
     fruitSettledAt(fruitId: number, p: Float32Array, o: number): void {
       queries.fruitSettled(fruitId, p[o], p[o + 1], p[o + 2]);
     },
+    onFruitLost,
   };
 }
 

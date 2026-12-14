@@ -3,7 +3,10 @@
 // Bridges `compute-skinning.ts` and `gpu-culler.ts` behind a single-call lifecycle aligned with
 // `scene-webgpu.ts` and `env-passes.ts`:
 //  - Maintains double-precision view origins (`setView(origin, previousOrigin)`) across 50 m field
-//    recenterings without spurious cuts, and issues `cut()` + equalized origins on real cuts/swaps.
+//    recenterings without spurious cuts (keeping current local reconstruction <= 0.0004 mm near the
+//    current origin and previous-frame / stationary world drift <= 0.004 mm at 50 m, honoring the
+//    0.003815 mm float32 ULP at 50 m and staying > 12× below the 0.05 mm GD-5 gate), and issues
+//    `cut()` + equalized origins on real cuts/swaps.
 //  - Enforces the single-pyramid two-phase culling order:
 //      skin -> cull(previousHiZ) -> prepass -> buildHiZ -> cull(retest) -> drawRetest
 //  - Exposes the 5-level reverse-Z Hi-Z pyramid (`EnvTargets.hiZ`, 3,069,120 B at High, [] at Smooth).
@@ -85,8 +88,17 @@ export interface C4FrameInput {
 export interface C4FrameHooks {
   /** Renders the depth prepass using the primary camera visible lists (view `0`) and skinned vertex pool. */
   drawPrepass(gpu: T.WebGPURenderer, culler: GpuCullerRuntime): void;
-  /** Draws retest survivors (view `culler.retestView`) when two-phase occlusion recovered hidden groups. */
+  /**
+   * Draws retest survivors (view `culler.retestView`) when High-tier two-phase occlusion runs.
+   * Required in High mode unless `externalRetestDraw: true` is set to signal external consumption.
+   */
   drawRetest?(gpu: T.WebGPURenderer, culler: GpuCullerRuntime): void;
+  /**
+   * Set `true` when the caller consumes `culler.retestView` outside `runFrame` instead of providing `drawRetest`.
+   * When omitted/false in High mode and phase-2 retest runs, omitting `drawRetest` throws so recovered groups
+   * cannot be dropped silently.
+   */
+  readonly externalRetestDraw?: boolean;
 }
 
 export interface C4FrameResult {
@@ -94,6 +106,8 @@ export interface C4FrameResult {
   readonly cut: boolean;
   readonly cullCut: boolean;
   readonly occlusionActive: boolean;
+  /** True when phase-2 retest dispatched and `drawRetest` was deferred via `externalRetestDraw: true`. */
+  readonly retestPending: boolean;
   readonly hiZRebuilt: boolean;
   readonly hiZLevels: number;
   readonly skinBank: number;
@@ -134,13 +148,18 @@ export interface C4GpuDriver {
    */
   registerCullKind(kind: CullKind): CullHandleRuntime;
   /**
-   * Synchronizes the set of E1 CPU-culled window kinds on window mount/swap. Throws if any live
-   * GPU cull handle overlaps an active CPU-culled window kind.
+   * Synchronizes the authoritative set of E1 CPU-culled window kinds on window mount/swap.
+   * Validates the full proposed kind list against live GPU cull handles BEFORE mutating state
+   * (preserving previous ownership state on failure) and resets mount-scoped handoffs.
    */
   syncCpuCulledWindow(win: CpuCulledWindowLike | null): void;
-  /** Explicitly hands off a kind name from E1's CPU culler so it may be registered on the GPU culler. */
+  /**
+   * Releases a static `cpuCulledKinds` fallback entry for the current mount generation ONLY after
+   * the active window's CPU culler no longer contains `name`. Throws if `name` is still listed in
+   * the active mounted window's `win.culler.kinds`. Cleared automatically on the next `syncCpuCulledWindow`.
+   */
   handoffCpuKind(name: string): void;
-  /** True while `name` is owned by E1's CPU culler (`win.culler.update`). */
+  /** True while `name` is owned by E1's CPU culler (`win.culler.update` or an un-handed-off static default). */
   isCpuCulled(name: string): boolean;
   /**
    * Propagates viewport/depth resize (`1920×1200 <-> 1440×900 <-> custom`) into Hi-Z invalidation
@@ -224,9 +243,12 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   }
 
   // Ownership separation between E1 CPU culling (`win.culler`) and GPU culling (`gpu-culler.ts`).
+  // `windowCpuKinds` is authoritative for the active window mount; `mountHandoffs` is strictly scoped to
+  // the current window generation (`windowGen`) and can never override an active `windowCpuKinds` member.
   const baseCpuKinds = new Set<string>(options.cpuCulledKinds ?? []);
-  const windowCpuKinds = new Set<string>();
-  const handedOffKinds = new Set<string>();
+  let windowCpuKinds = new Set<string>();
+  const mountHandoffs = new Set<string>();
+  let windowGen = 0;
   const liveHandles = new Set<CullHandleRuntime>();
   const liveSkinKinds: number[] = [];
 
@@ -258,6 +280,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   let frameSerial = 0;
   let frameCut = false;
   let frameCullCut = false;
+  let frameRetestPending = false;
   let frameHiZRebuilt = false;
   let frameRotation = 0;
 
@@ -272,8 +295,9 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   }
 
   function isCpuCulled(name: string): boolean {
-    if (handedOffKinds.has(name)) return false;
-    return baseCpuKinds.has(name) || windowCpuKinds.has(name);
+    // Active mounted window CPU list is strictly authoritative: E1 processes every listed kind.
+    if (windowCpuKinds.has(name)) return true;
+    return baseCpuKinds.has(name) && !mountHandoffs.has(name);
   }
 
   function preflightDepth(depth: T.Texture): boolean {
@@ -360,6 +384,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     frameSerial = frame.serial;
     frameCut = skinCut;
     frameCullCut = cullCut;
+    frameRetestPending = false;
     frameHiZRebuilt = depthChanged || hiZRebuiltPending;
     hiZRebuiltPending = false;
     frameRotation = rotation;
@@ -422,6 +447,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     assertAlive();
     assertPhase('hizBuilt', 'cullRetest');
     culler.cull(gpu, 'retest');
+    frameRetestPending = culler.occlusionActive;
     phase = 'retested';
     return culler.occlusionActive;
   }
@@ -442,6 +468,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       cut: frameCut,
       cullCut: frameCullCut,
       occlusionActive: culler.occlusionActive,
+      retestPending: frameRetestPending,
       hiZRebuilt: frameHiZRebuilt,
       hiZLevels: culler.hiZ.length,
       skinBank: skinning.bank,
@@ -459,7 +486,17 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       markPrepassComplete();
       buildHiZ(gpu, frame.depth);
       const needsRetest = cullRetest(gpu);
-      if (needsRetest) hooks.drawRetest?.(gpu, culler);
+      if (needsRetest) {
+        if (hooks.drawRetest) {
+          hooks.drawRetest(gpu, culler);
+          frameRetestPending = false;
+        } else if (!hooks.externalRetestDraw) {
+          throw new Error(
+            'C4 GPU driver: High-tier two-phase occlusion dispatched retest survivors without hooks.drawRetest; '
+            + 'supply drawRetest or set externalRetestDraw: true if consuming culler.retestView externally',
+          );
+        }
+      }
       return endFrame();
     } finally {
       if (phase !== 'idle') phase = 'idle';
@@ -517,19 +554,31 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
 
     syncCpuCulledWindow(win) {
       assertAlive();
-      windowCpuKinds.clear();
-      if (!win) return;
-      for (const k of win.culler.kinds) windowCpuKinds.add(k.name);
+      const nextWindowKinds = new Set<string>();
+      if (win) {
+        for (const k of win.culler.kinds) nextWindowKinds.add(k.name);
+      }
+      // Validate the full proposed state BEFORE mutating active ownership or clearing mount handoffs.
       for (const h of liveHandles) {
-        if (isCpuCulled(h.cullKind.name)) {
-          throw new Error(`Window CPU culler overlaps live GPU cull kind "${h.cullKind.name}"; instances must not be culled twice`);
+        const name = h.cullKind.name;
+        if (nextWindowKinds.has(name) || baseCpuKinds.has(name)) {
+          throw new Error(`Window CPU culler overlaps live GPU cull kind "${name}"; instances must not be culled twice`);
         }
       }
+      windowCpuKinds = nextWindowKinds;
+      mountHandoffs.clear();
+      windowGen++;
     },
 
     handoffCpuKind(name) {
       assertAlive();
-      handedOffKinds.add(name);
+      if (windowCpuKinds.has(name)) {
+        throw new Error(
+          `Cannot hand off CPU-culled kind "${name}" while it remains active in mounted win.culler.kinds (mount #${windowGen}); `
+          + 'remove it from the window CPU culler and call syncCpuCulledWindow first',
+        );
+      }
+      mountHandoffs.add(name);
     },
 
     isCpuCulled,
@@ -616,6 +665,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       liveHandles.clear();
       liveSkinKinds.length = 0;
       windowCpuKinds.clear();
+      mountHandoffs.clear();
       lastDepth = null;
       lastDepthW = 0;
       lastDepthH = 0;
