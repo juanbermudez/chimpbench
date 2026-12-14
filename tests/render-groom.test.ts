@@ -309,3 +309,109 @@ test('grooming hands are never planted, so the branch grasp (rig.ts graspSupport
     assert.equal(planted, 0, `inTree ${inTree}: a grooming hand is flagged as planted`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Wave C2-D: a groomer's fingertip rests on the partner's own surface. The surface is the body mesh's signed distance
+// field (body.ts chimpField), in bind space; the solver takes a point near the posed partner into the bind space of the
+// bone it lies along, projects it onto the zero level and brings it back. These tests re-derive every contact from
+// the bone and the field independently and hold it to the surface: no floating offset, no penetration.
+// ---------------------------------------------------------------------------
+import { chimpField, fieldDistance } from '../src/render/creatures/body';
+import { BIND, BONES } from '../src/render/creatures/rig';
+import { GC, GROOM_CONTACT, GROOM_PAD, groomContact } from '../src/render/creatures/idle';
+
+const FIELD = chimpField(0.02);
+const surface = (x: number, y: number, z: number) => fieldDistance(FIELD, x, y, z);
+/** The bind-space point of posed point p carried by `bone` (rig.ts bonePoint inverted), written out here on its own. */
+function bindOf(fk: ReturnType<typeof createFK>, m: ReturnType<typeof createMorph>, bone: number, p: ArrayLike<number>): number[] {
+  const q = fk.q.subarray(bone * 4, bone * 4 + 4), inv = new Float32Array([-q[0], -q[1], -q[2], q[3]]), out = new Float32Array(3);
+  quat.rot(out, 0, inv, 0, p[0] - fk.p[bone * 3], p[1] - fk.p[bone * 3 + 1], p[2] - fk.p[bone * 3 + 2]);
+  return [0, 1, 2].map(k => BIND[bone * 3 + k] + out[k] / (m.size * m.scale[bone * 3 + k]));
+}
+
+test('a fingertip rests on the partner\'s surface: the contact is on the field\'s zero level and the pad sits GROOM_PAD out', () => {
+  const morphs = [createMorph(), createMorph()];
+  computeMorph({ age: 22, sex: 'female', id: 4, appearance: { fur: 0.5, face: 0.5, build: 0.3, brow: 0.5, ears: 0.5 } } as unknown as Chimp, morphs[1]);
+  // Where a groomer works (rig.ts bone, a point in its bind-aligned frame, unit metres): the back, both flanks, the
+  // nape, a shoulder, the crown, a thigh; each asked from 4 cm outside and from 1 cm inside the coat.
+  const sites: [number, number, number, number][] = [
+    [B.chest, 0, 0.06, -0.12], [B.spine, 0.13, 0.02, -0.02], [B.spine, -0.13, 0.02, -0.02], [B.neck, 0, 0.03, -0.07],
+    [B.uarmL, 0.05, -0.08, -0.03], [B.head, 0, 0.1, -0.03], [B.thighR, -0.06, -0.12, 0], [B.hips, 0, 0.02, -0.12],
+  ];
+  const out = new Float64Array(GROOM_CONTACT), at = new Float32Array(3);
+  for (const [k, m] of morphs.entries()) for (const role of [GROOMEE.sit, GROOMEE.prone, GROOMEE.side]) {
+    const pose = createPose(), fk = createFK(), w2 = new Pw();
+    w2.bind(pose).reset(); CLIPS.groomee(w2, ctx({ role, hasTarget: true, tz: 0.8, tdist: 0.8 }));
+    solveFK(pose, m, fk);
+    for (const [bone, x, y, z] of sites) for (const reachOut of [0.04, -0.01]) {
+      const len = Math.hypot(x, y, z), k2 = (len + reachOut) / len;
+      bonePoint(fk, m, bone, x * k2, y * k2, z * k2, at);
+      const tag = `morph ${k}, role ${role}, ${BONES[bone]} ${reachOut > 0 ? 'outside' : 'inside'}`;
+      const left = groomContact(fk, m, surface, at[0], at[1], at[2], out);
+      assert.ok(Math.abs(left) < 1e-6 && out[GC.residual] === left, `${tag}: field left at the contact ${left}`);
+      const b = out[GC.bone], c = bindOf(fk, m, b, [out[GC.x], out[GC.y], out[GC.z]]);
+      const d = surface(c[0], c[1], c[2]);
+      assert.ok(Math.abs(d) < 1e-5, `${tag}: re-derived contact is ${(d * 1000).toFixed(3)} mm off the surface`);
+      const nl = Math.hypot(out[GC.nx], out[GC.ny], out[GC.nz]);
+      assert.ok(Math.abs(nl - 1) < 1e-6, `${tag}: unit normal`);
+      // The normal points out of the body: a millimetre along it is outside, a millimetre against it inside.
+      const o1 = bindOf(fk, m, b, [out[GC.x] + 1e-3 * out[GC.nx], out[GC.y] + 1e-3 * out[GC.ny], out[GC.z] + 1e-3 * out[GC.nz]]);
+      const i1 = bindOf(fk, m, b, [out[GC.x] - 1e-3 * out[GC.nx], out[GC.y] - 1e-3 * out[GC.ny], out[GC.z] - 1e-3 * out[GC.nz]]);
+      assert.ok(surface(o1[0], o1[1], o1[2]) > 0 && surface(i1[0], i1[1], i1[2]) < 0, `${tag}: normal points outward`);
+      // The fingertip's axis is GROOM_PAD (scaled) out along the normal; its skin touches the coat without a gap.
+      const pad = Math.hypot(out[GC.px] - out[GC.x], out[GC.py] - out[GC.y], out[GC.pz] - out[GC.z]);
+      assert.ok(Math.abs(pad - GROOM_PAD * m.size) < 1e-6, `${tag}: pad ${pad}`);
+      const pb2 = bindOf(fk, m, b, [out[GC.px], out[GC.py], out[GC.pz]]), dp = surface(pb2[0], pb2[1], pb2[2]);
+      assert.ok(dp > 0.5 * GROOM_PAD && dp < 1.6 * GROOM_PAD, `${tag}: the pad's axis is ${(dp * 1000).toFixed(2)} mm out (pad ${(GROOM_PAD * 1000).toFixed(1)} mm)`);
+      // The contact is where the hand was asked to go, not across the body.
+      const moved = Math.hypot(out[GC.x] - at[0], out[GC.y] - at[1], out[GC.z] - at[2]);
+      assert.ok(moved < 0.08 * m.size, `${tag}: moved ${(moved * 100).toFixed(1)} cm`);
+    }
+  }
+});
+
+test('the contact solver is deterministic and leaves its inputs alone', () => {
+  const m = createMorph(), pose = createPose(), fk = createFK(), w2 = new Pw();
+  w2.bind(pose).reset(); CLIPS.groomee(w2, ctx({ role: GROOMEE.sit }));
+  solveFK(pose, m, fk);
+  const p0 = fk.p.slice(), q0 = fk.q.slice(), a = new Float32Array(GROOM_CONTACT), b = new Float32Array(GROOM_CONTACT), at = new Float32Array(3);
+  bonePoint(fk, m, B.chest, 0.02, 0.05, -0.16, at);
+  groomContact(fk, m, surface, at[0], at[1], at[2], a);
+  groomContact(fk, m, surface, at[0], at[1], at[2], b);
+  assert.deepEqual(a, b, 'same input, same contact');
+  assert.deepEqual(fk.p, p0, 'positions untouched'); assert.deepEqual(fk.q, q0, 'rotations untouched');
+  assert.ok([B.spine, B.chest, B.neck].includes(a[GC.bone]), `the back of the chest is reached through the trunk, not ${BONES[a[GC.bone]]}`);
+});
+
+test('a contact found once stays on the same spot of the coat as the partner moves (groomPlace), allocating nothing', async () => {
+  const { GC: G, groomPlace } = await import('../src/render/creatures/idle');
+  const m = createMorph(), pose = createPose(), fk = createFK(), w2 = new Pw(), c = new Float64Array(GROOM_CONTACT), at = new Float32Array(3);
+  w2.bind(pose).reset(); CLIPS.groomee(w2, ctx({ role: GROOMEE.sit, time: 0 }));
+  solveFK(pose, m, fk);
+  bonePoint(fk, m, B.chest, 0.05, 0.04, -0.17, at);
+  groomContact(fk, m, surface, at[0], at[1], at[2], c);
+  const spot = [c[G.bx], c[G.by], c[G.bz]];
+  // The partner shifts its seat over 20 s: the same spot, re-posed, is still on the surface and the normal still points out.
+  for (let t = 0; t < 20; t += 0.5) {
+    w2.bind(pose).reset(); CLIPS.groomee(w2, ctx({ role: GROOMEE.sit, time: t, t }));
+    pose.v[B.chest * 3 + 1] += 0.3 * Math.sin(t); pose.v[B.spine * 3] += 0.2 * Math.sin(0.7 * t);
+    solveFK(pose, m, fk);
+    groomPlace(fk, m, c);
+    const b = bindOf(fk, m, c[G.bone], [c[G.x], c[G.y], c[G.z]]);
+    assert.ok(Math.hypot(b[0] - spot[0], b[1] - spot[1], b[2] - spot[2]) < 1e-5, `t ${t}: the same spot of the coat`);
+    assert.ok(Math.abs(surface(b[0], b[1], b[2])) < 1e-5, `t ${t}: on the surface`);
+    const o = bindOf(fk, m, c[G.bone], [c[G.x] + 1e-3 * c[G.nx], c[G.y] + 1e-3 * c[G.ny], c[G.z] + 1e-3 * c[G.nz]]);
+    assert.ok(surface(o[0], o[1], o[2]) > 0, `t ${t}: normal points out`);
+  }
+  // Placing is the per-frame path: it allocates nothing once warm.
+  const v8 = await import('node:v8'), vm = await import('node:vm');
+  v8.setFlagsFromString('--expose-gc');
+  const gc = vm.runInNewContext('gc') as () => void, young = () => v8.getHeapSpaceStatistics().find(s => s.space_name === 'new_space')!.space_used_size;
+  for (let i = 0; i < 200000; i++) groomPlace(fk, m, c);
+  gc();
+  const prof = new v8.GCProfiler(); prof.start();
+  const a = young();
+  for (let i = 0; i < 200000; i++) groomPlace(fk, m, c);
+  const grew = young() - a, gcs = prof.stop()?.statistics.length ?? 0;
+  assert.ok(gcs === 0 && grew < 16 * 1024, `groomPlace allocated ${grew} B (${gcs} collections) over 200,000 calls`);
+});
