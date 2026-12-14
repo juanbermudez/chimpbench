@@ -200,5 +200,5 @@ test('GP-1 (girdle): 10,000 shoulder rhythm evaluations allocate nothing', () =>
     shoulderRhythm(v, st, i & 1, (i >> 3) & 1, 1, DT);
   `);
   assert.equal(r.gc, 0, `${r.gc} collections`);
-  assert.ok(r.growth <= 1024, `new space grew ${r.growth} B over ${r.iterations} iterations (measurement baseline ${r.baseline} B)`);
+  assert.ok(r.growth <= 1024, `new space grew ${r.growth} B over ${r.iterations} iterations (windows ${r.rounds.join(', ')}; measurement baseline ${r.baseline} B)`);
 });

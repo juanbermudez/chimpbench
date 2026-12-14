@@ -47,12 +47,16 @@ const HUM_X = 0.040 / HUM_LEN, HUM_Y = -0.276 / HUM_LEN, HUM_Z = -0.015 / HUM_LE
 const clamp = (x: number, a: number, b: number) => (x < a ? a : x > b ? b : x);
 const LN2x2 = 2 * Math.LN2;
 
+/** Inputs of springAt, in order: goal, half-life (s), dt (s). */
+export const SPRING_IN = { goal: 0, halfLife: 1, dt: 2 } as const;
 /**
- * Critically damped spring on s[i] (x) and s[i + 1] (v) toward goal; exact for any dt (same solution as
- * secondary.ts springStep). Shared with contact.ts.
+ * Critically damped spring on s[i] (x) and s[i + 1] (v) toward k[0] with half-life k[1] over k[2] seconds; exact for
+ * any dt (the solution of secondary.ts springStep). The numbers come in an array so none crosses the call (shared with
+ * contact.ts).
  */
-export function springAt(s: Float32Array, i: number, goal: number, halfLife: number, dt: number): void {
-  const y = LN2x2 / (halfLife + 1e-5);
+export function springAt(s: Float32Array, i: number, k: Float64Array): void {
+  const goal = k[0], dt = k[2];
+  const y = LN2x2 / (k[1] + 1e-5);
   const j0 = s[i] - goal, j1 = s[i + 1] + j0 * y;
   const e = Math.exp(-y * dt);
   s[i] = e * (j0 + j1 * dt) + goal;
@@ -63,6 +67,7 @@ export function springAt(s: Float32Array, i: number, goal: number, halfLife: num
 // [16..18] vector in, [19..21] vector out, [22..24] glenohumeral joint.
 const S = new Float64Array(32);
 const ANG = new Float64Array(5);
+const SPK = new Float64Array(3);
 const AIN = new Float64Array(3);
 
 /** S[o..o+3] = quaternion of the local Euler XYZ angles v[vi..vi+2] (the rig's eulerToQuat). */
@@ -166,8 +171,9 @@ function humerus(v: Float32Array, l: number) {
  */
 export function shoulderRhythm(v: Float32Array, st: GirdleState, contactL: number, contactR: number, ground: number, dt: number): void {
   const s = st.s;
-  springAt(s, G.loadL, contactL * ground, LOAD_HALF_LIFE, dt);
-  springAt(s, G.loadR, contactR * ground, LOAD_HALF_LIFE, dt);
+  SPK[1] = LOAD_HALF_LIFE; SPK[2] = dt;
+  SPK[0] = contactL * ground; springAt(s, G.loadL, SPK);
+  SPK[0] = contactR * ground; springAt(s, G.loadR, SPK);
   for (let l = 0; l < 2; l++) {
     humerus(v, l);
     AIN[0] = Math.acos(clamp(-S[20], -1, 1));
