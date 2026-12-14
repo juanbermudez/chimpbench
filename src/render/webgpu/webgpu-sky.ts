@@ -63,13 +63,12 @@ function skyTarget() {
   return target;
 }
 
-export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner, rows?: Reservations, cloud?: CloudSheet) {
+export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner, rows?: Reservations, cloud?: CloudSheet, externalShadows = false) {
   // The shared rig is the CPU authority for sun/moon selection, multipulse
   // lightning, haze, exposure, matte and fitted shadow projection on both APIs.
-  // E2 owns cascaded D32 shadow maps directly, so disable three's legacy
-  // single-map ShadowNode to avoid duplicate shadow residency and comparison samplers.
+  // Only disable three's legacy ShadowNode when the caller owns cascade depth rendering.
   const rig = createSky(u,owner);
-  rig.key.castShadow = false;
+  if (externalShadows) rig.key.castShadow = false;
   const x = (rig.sky.material as T.ShaderMaterial).uniforms;
   const overcast = uniform(new T.Color());
   function dome(probe: boolean) {
@@ -123,7 +122,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
     sky.material.colorNode = vec4(mix(shoulder,uniform(u.uOverviewMatte.value),scalar(x.uOverview)),1);
     return sky;
   }
-  const visible = dome(false), probe = dome(true), isolated = new T.Scene();
+  const visible = dome(false), probe = dome(true), domes = [visible,probe] as const, isolated = new T.Scene();
   isolated.add(probe);
   rig.key.shadow.camera.layers.set(1);
   scene.add(visible,rig.key,rig.key.target,rig.hemi,rig.flash);
@@ -145,7 +144,8 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
       rig.update(frame,null,scene,perspective);
       visible.position.copy(frame.camera.position);
       overcast.value.copy(x.uOvercastColor.value);
-      for (const sky of [visible,probe]) {
+      for (let i = 0; i < domes.length; i++) {
+        const sky = domes[i];
         sky.sunPosition.value.copy(x.sunPosition.value);
         sky.rayleigh.value = x.rayleigh.value; sky.turbidity.value = x.turbidity.value;
         sky.mieCoefficient.value = x.mieCoefficient.value; sky.mieDirectionalG.value = x.mieDirectionalG.value;

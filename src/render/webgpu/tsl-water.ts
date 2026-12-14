@@ -157,7 +157,10 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
   const sun = uniform(u.uKeyDir.value), key = uniform(u.uKeyColor.value), alignment = reflection.dot(sun).max(0);
   const glint = alignment.pow(900).mul(18).mul(smoothstep(.55,.8,waterH(lp.mul(.9).add(time.mul(.05)))));
   const sheen = alignment.pow(20).mul(.35).mul(smoothstep(.5,.85,waterH(advected.mul(vec2(.3,.12))))).mul(perspective.mul(-.6).add(1));
+  // keyVisibility defers tier selection to shader-build time via Fn(), so prewarmed
+  // windows prepared before setTier() still bind the active tier's cascade count.
   const keyVis = envLight ? envLight.bridge.keyVisibility(p,n).toVar() : cloudShade(u,q);
+  if (envLight) m.customProgramCacheKey = () => envLight.smooth() ? 'water-s' : 'water-h';
   const light = key.mul(sun.y.max(0)).mul(glint.add(sheen)).mul(keyVis);
   const dayK = sun.y.max(0).mul(key.rgb.dot(vec3(.3,.59,.11)));
   const bank = vec3(.03,.035,.03).mul(edge).mul(overhead).mul(sun.y.max(.2)).mul(mix(float(1),breakup.mul(.4).add(.3),dayMix));

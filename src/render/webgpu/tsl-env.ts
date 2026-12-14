@@ -401,6 +401,7 @@ fn envTerritory(rows: texture_2d<f32>, p: vec2f, overview: f32, px: f32) -> vec3
 function territoryGlowUniform(rows: EnvHistory['territory'], p: V2, overview: F, px: F): V3 {
   const rowAt = (idx: T.Node<'int'>) => rows.element(idx) as unknown as T.Node<'vec4'>;
   return Fn(() => {
+    const pxVal = px.toVar();
     const t = rowAt(TSLInt(0));
     const glow = vec3(0).toVar();
     const active = t.x.greaterThanEqual(.5).and(t.y.notEqual(0).or(overview.notEqual(0)));
@@ -418,7 +419,7 @@ function territoryGlowUniform(rows: EnvHistory['territory'], p: V2, overview: F,
         const edge = s.mul(-1.6).exp().add(s.mul(-.35).exp().mul(.25));
         const line = smoothstep(0,.7,s).oneMinus().mul(dash.mul(1.1).add(.7));
         const fill = smoothstep(-2,0,sd).oneMinus().mul(troop.w.mul(.12).add(.07));
-        const ov = smoothstep(.35,1.5,s.div(px.max(.001))).oneMinus().mul(.5).add(fill.mul(.5));
+        const ov = smoothstep(.35,1.5,s.div(pxVal.max(.001))).oneMinus().mul(.5).add(fill.mul(.5));
         const body = edge.mul(.6).add(line.mul(1.6)).add(fill).mul(t.y);
         glow.addAssign(rgb.mul(mix(body,ov,overview)).mul(troop.w.mul(.9).add(.55)));
         const k = smoothstep(-.5,.5,sd).oneMinus();
@@ -799,6 +800,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const tint = o.fade !== 'wood' || o.stone ? vec3(1) : o.log ? vec3(.94,.76,.91) : vec3(2.25,1.18,1.48);
   const localCover = smoothstep(.15,.7,gd.b).mul(smoothstep(2,17,altitude).oneMinus());
   const fill = uniform(u.uFill.value).rgb;
+  if (envLight) m.customProgramCacheKey = () => envLight.smooth() ? 'env-s' : 'env-h';
   adjustLighting(m, l => {
     if (envLight) {
       const smoothTier = envLight.smooth();
