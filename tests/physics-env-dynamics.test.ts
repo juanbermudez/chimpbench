@@ -11,7 +11,7 @@ import {
   WindWake, LocalBendSources, WIND_N, WIND_DISPATCH, WIND_KERNEL_WGSL, windOrigin, modPositive, bendBlade, bendPolyline, BEND_MAX,
   WavePDE, WAVE_N, WAVE_DX, WAVE_C, WAVE_DT, WAVE_DT_SMOOTH, WAVE_HEIGHT_MAX, WAVE_FLUX_MAX, pmlSigma, waveFade, STAMP_FLOATS,
   CascadePool, CanopyWeather, CASCADE_CAPACITY, PARTICLE_FLOATS, KIND_LEAF, KIND_DROPLET, KIND_CHIP, crownEdge, steamFocalFade,
-  ambientWind, WATER_RING_SLOTS, WATER_RING_SECTORS, WATER_RING_REACH_M, chartSolid, type WaterMask,
+  ambientWind, WATER_RING_SLOTS, WATER_RING_SECTORS, WATER_RING_REACH_M, chartSolid, WebGL2RingAdapter, type WaterMask,
 } from '../src/render/env/physics-env';
 import {
   createPhysicsEnv, ledgerTotal, PHYSICS_FIXED, PHYSICS_REMAINING, PHYSICS_BUDGET_BYTES, PHYSICS_REMAINING_BYTES, PHYSICS_KERNELS,
@@ -1126,7 +1126,7 @@ test('WebGL2 ring adapter: 16 slots, once per serial, obstacle-masked, cleared o
   assert.equal(rings.receiver(s, 16.6, 16), 1, 'open water receives');
   assert.equal(rings.receiver(s, 18.1, 16), 0, 'masked behind the stone');
   assert.equal(rings.receiver(s, 17.3 + WATER_RING_REACH_M + 0.1, 15), 0, 'beyond 0.875 m');
-  assert.ok(rings.reach[s * WATER_RING_SECTORS] < 0.2 && rings.reach[s * WATER_RING_SECTORS + 4] === WATER_RING_REACH_M,
+  assert.ok(rings.reach[s * WATER_RING_SECTORS] <= 0.2 + 1e-6 && rings.reach[s * WATER_RING_SECTORS + 4] === WATER_RING_REACH_M,
     `sector reach ${rings.reach[s * WATER_RING_SECTORS]} / ${rings.reach[s * WATER_RING_SECTORS + 4]}`);
   // Cut, sleep and suppression clear every slot.
   const idle = () => rings.active(1) === 0 && rings.rings[2] === -99 && rings.rings[3] === 0 && rings.next === 0;
@@ -1140,6 +1140,74 @@ test('WebGL2 ring adapter: 16 slots, once per serial, obstacle-masked, cleared o
   frame();
   frame(1 / 60, { riverDistance: 40 });
   assert.ok(idle() && !rings.awake, 'sleep clears and forwards nothing');
+});
+
+/** One forwarded ring at (x, z) on a fresh adapter over `mask` (slot 0). */
+function ringAt(mask: WaterMask, x: number, z: number): WebGL2RingAdapter {
+  const a = new WebGL2RingAdapter(mask), c = noGate();
+  a.step(c.tick(), waveIn(), { count: 1, data: Float32Array.of(x, z, 0.25, 0.32, 0, 0, 0.03, 0) }, 1);
+  assert.equal(a.forwarded, 1, `ring at (${x}, ${z}) forwarded`);
+  return a;
+}
+/** Wet where a cell centre lies inside any disc (x, z, radius); everything else is dry. */
+function pools(...discs: [number, number, number][]): WaterMask {
+  return { blocked: (cx: number, cz: number) => {
+    const x = (cx + 0.5) * WAVE_DX, z = (cz + 0.5) * WAVE_DX;
+    return !discs.some(([px, pz, r]) => (x - px) ** 2 + (z - pz) ** 2 < r * r);
+  } };
+}
+
+test('WebGL2 rings: an exact cell walk stops diagonal rings at dry gaps, small stones and corner ties', () => {
+  // Astra's repro: two 0.30 m pools at (-0.25,-0.25) and (0.25,0.25) with a
+  // 0.107 m dry gap. The 45 degree ray enters dry cell (0,-1) at 0.282843 m and
+  // leaves at 0.296985 m, between two 0.0625 m march samples. Mirrored into
+  // every quadrant: +45, +135, -135 and -45 degrees use sectors 1, 3, 5, 7.
+  for (const [a, b, sector] of [[1, 1, 1], [-1, 1, 3], [-1, -1, 5], [1, -1, 7]] as const) {
+    const mask = pools([-0.25 * a, -0.25 * b, 0.3], [0.25 * a, 0.25 * b, 0.3]);
+    // Mirror (x, z) -> (a x, b z); the dry gap cell (0,-1) maps with it.
+    const rings = ringAt(mask, -0.2 * a, -0.21 * b);
+    const gx = a > 0 ? 0 : -1, gz = b > 0 ? -1 : 0;
+    assert.equal(mask.blocked(gx, gz), true, 'the gap cell is dry');
+    assert.equal(rings.receiver(0, 0.2 * a, 0.19 * b), 0, `receiver across the gap (${a}, ${b})`);
+    const reach = rings.reach[sector];
+    assert.ok(reach <= 0.282843 && reach > 0.27, `sector ${sector} reach ${reach} stops at the gap`);
+    assert.equal(rings.receiver(0, -0.15 * a, -0.15 * b), 1, 'open water in the same pool still receives');
+  }
+  // A single 0.10 m stone (B = -0.10 in E3's chart) in an open stream: only
+  // cell (2,2) is dry. Diagonal rays grazing its corner must stop before it.
+  const stone: WaterMask = { blocked: (cx: number, cz: number) => Math.abs(cz) > 8 || (cx === 2 && cz === 2) };
+  for (const [sx, sz] of [[0, 0.07], [0.07, 0], [0.01, 0.0]]) {
+    const rings = ringAt(stone, sx, sz);
+    // 45 degrees from (sx, sz) enters cell (2,2) where x or z first reaches 0.25.
+    const enter = Math.max(0.25 - sx, 0.25 - sz) * Math.SQRT2;
+    assert.equal(rings.receiver(0, sx + 0.5, sz + 0.5), 0, `ray from (${sx}, ${sz}) blocked by the stone`);
+    assert.ok(rings.reach[1] <= enter + 1e-6 && rings.reach[1] > enter - 1e-6, `stone sector reach ${rings.reach[1]} vs ${enter}`);
+    assert.equal(rings.reach[5], WATER_RING_REACH_M, 'the opposite sector is clear');
+  }
+  // Exact corner tie: the ray from cell (0,0)'s centre passes through the
+  // corner (0.125, 0.125). With side cell (1,0) dry it may not slip through
+  // to (1,1), even though it never crosses (1,0)'s interior.
+  const corner = (dry: [number, number]): WaterMask => ({ blocked: (cx: number, cz: number) => cx === dry[0] && cz === dry[1] });
+  for (const dry of [[1, 0], [0, 1]] as [number, number][]) {
+    const rings = ringAt(corner(dry), 0.0625, 0.0625);
+    assert.equal(rings.receiver(0, 0.1875, 0.1875), 0, `corner tie with (${dry}) dry`);
+    assert.ok(Math.abs(rings.reach[1] - 0.0625 * Math.SQRT2) < 1e-6, `corner reach ${rings.reach[1]}`);
+  }
+  // A diagonal pair of dry cells touching only at a corner is a barrier too.
+  const pair: WaterMask = { blocked: (cx: number, cz: number) => (cx === 1 && cz === 0) || (cx === 0 && cz === 1) };
+  assert.equal(ringAt(pair, 0.0625, 0.0625).receiver(0, 0.3, 0.3), 0, 'no tunnelling between touching corners');
+  // Negative control: an open channel keeps full reach and every receiver.
+  const open = ringAt(openMask, 0.03, -0.04);
+  assert.ok(open.reach.subarray(0, WATER_RING_SECTORS).every(r => r === WATER_RING_REACH_M), 'full reach in open water');
+  for (let k = 0; k < 16; k++) {
+    const th = (k * Math.PI) / 8;
+    assert.equal(open.receiver(0, 0.03 + 0.8 * Math.cos(th), -0.04 + 0.8 * Math.sin(th)), 1, `open receiver at ${k * 22.5} deg`);
+  }
+  assert.equal(open.receiver(0, 0.03, -0.04), 1, 'receiver at the source');
+  // The endpoint cell itself is checked.
+  const dryEnd: WaterMask = { blocked: (cx: number, cz: number) => cx === 4 && cz === 0 };
+  assert.equal(ringAt(dryEnd, 0.0625, 0.0625).receiver(0, 0.55, 0.0625), 0, 'dry endpoint');
+  assert.equal(ringAt(dryEnd, 0.0625, 0.0625).receiver(0, 0.45, 0.0625), 1, 'wet endpoint short of it');
 });
 
 test('a warmed coordinator frame (wind, wave, cascade, uploads) allocates nothing', (t) => {

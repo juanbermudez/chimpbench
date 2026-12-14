@@ -678,7 +678,8 @@ export const WATER_RING_REACH_M = WATER_RING_SPEED * WATER_RING_LIFE;
 export const WATER_RING_SECTORS = 8;
 /** water.ts parks unused slots far away with an expired start time. */
 const RING_IDLE_XZ = 1e4, RING_IDLE_T = -99;
-const RING_MARCH = WAVE_DX * 0.5;
+/** Corner tie tolerance for the cell walk, in metres along the ray. */
+const RING_TIE = 1e-9;
 const SECTOR_DIRS = Float64Array.from({ length: WATER_RING_SECTORS * 2 }, (_, k) =>
   (k & 1 ? Math.sin : Math.cos)(((k >> 1) * 2 * Math.PI) / WATER_RING_SECTORS));
 
@@ -688,7 +689,9 @@ const SECTOR_DIRS = Float64Array.from({ length: WATER_RING_SECTORS * 2 }, (_, k)
  * forwarded once while the water is awake, never across a cut or suppression.
  * Sources inside blocked cells are rejected; `reach` holds each ring's clear
  * radius per sector so rings stop at stones, banks and separate pools, and
- * receiver() is the exact line-of-sight check. The 17th live event overwrites
+ * receiver() is the exact line-of-sight check. Both use one exact 2D cell walk
+ * (Amanatides-Woo), so no cell a ray crosses can be skipped, however short
+ * the chord; at a corner tie both side cells must be open. The 17th live event overwrites
  * the oldest slot, as water.ts does.
  */
 export class WebGL2RingAdapter {
@@ -703,6 +706,8 @@ export class WebGL2RingAdapter {
   rejected = 0;
   private lastSerial = Number.NaN;
   private live = 0;
+  /** Cell walk in/out: source x, z, unit direction x, z, max distance; [5] = clear distance. */
+  private readonly ray = new Float64Array(6);
 
   constructor(private mask: WaterMask) { this.clear(); }
 
@@ -740,13 +745,11 @@ export class WebGL2RingAdapter {
       if (this.mask.blocked(Math.floor(x / WAVE_DX), Math.floor(z / WAVE_DX))) { this.rejected++; continue; }
       const s = this.next, r = s * WATER_RING_FLOATS;
       this.rings[r] = x; this.rings[r + 1] = z; this.rings[r + 2] = input.elapsed; this.rings[r + 3] = strength;
+      const ray = this.ray;
       for (let k = 0; k < WATER_RING_SECTORS; k++) {
-        const dx = SECTOR_DIRS[2 * k], dz = SECTOR_DIRS[2 * k + 1];
-        let clear = WATER_RING_REACH_M;
-        for (let t = RING_MARCH; t <= WATER_RING_REACH_M; t += RING_MARCH) {
-          if (this.mask.blocked(Math.floor((x + dx * t) / WAVE_DX), Math.floor((z + dz * t) / WAVE_DX))) { clear = t - RING_MARCH; break; }
-        }
-        this.reach[s * WATER_RING_SECTORS + k] = clear;
+        ray[0] = x; ray[1] = z; ray[2] = SECTOR_DIRS[2 * k]; ray[3] = SECTOR_DIRS[2 * k + 1]; ray[4] = WATER_RING_REACH_M;
+        this.walk();
+        this.reach[s * WATER_RING_SECTORS + k] = ray[5];
       }
       this.next = (s + 1) % WATER_RING_SLOTS;
       if (this.live < WATER_RING_SLOTS) this.live++;
@@ -774,10 +777,39 @@ export class WebGL2RingAdapter {
     const sx = this.rings[o], sz = this.rings[o + 1], dx = x - sx, dz = z - sz;
     const d = Math.sqrt(dx * dx + dz * dz);
     if (d > WATER_RING_REACH_M) return 0;
-    for (let t = 0; t <= d; t += RING_MARCH) {
-      const f = d > 0 ? t / d : 0;
-      if (this.mask.blocked(Math.floor((sx + dx * f) / WAVE_DX), Math.floor((sz + dz * f) / WAVE_DX))) return 0;
+    if (this.mask.blocked(Math.floor(x / WAVE_DX), Math.floor(z / WAVE_DX))) return 0;
+    if (d === 0) return this.mask.blocked(Math.floor(sx / WAVE_DX), Math.floor(sz / WAVE_DX)) ? 0 : 1;
+    const ray = this.ray;
+    ray[0] = sx; ray[1] = sz; ray[2] = dx / d; ray[3] = dz / d; ray[4] = d;
+    this.walk();
+    return ray[5] < d ? 0 : 1;
+  }
+
+  /**
+   * Exact cell walk from ray[0..1] along unit ray[2..3] up to ray[4] metres.
+   * Writes to ray[5] the distance at which the ray enters its first blocked
+   * cell (0 if it starts in one), or ray[4] when every crossed cell is open.
+   * At a corner tie both side cells are checked before the diagonal one, so
+   * a ray cannot slip between two diagonally touching blocked cells. Inputs
+   * and output go through the typed array so no double is boxed.
+   */
+  private walk(): void {
+    const r = this.ray, sx = r[0], sz = r[1], ux = r[2], uz = r[3], max = r[4], m = this.mask;
+    let cx = Math.floor(sx / WAVE_DX), cz = Math.floor(sz / WAVE_DX);
+    if (m.blocked(cx, cz)) { r[5] = 0; return; }
+    const stepX = ux > 0 ? 1 : ux < 0 ? -1 : 0, stepZ = uz > 0 ? 1 : uz < 0 ? -1 : 0;
+    let tMaxX = stepX > 0 ? ((cx + 1) * WAVE_DX - sx) / ux : stepX < 0 ? (cx * WAVE_DX - sx) / ux : Infinity;
+    let tMaxZ = stepZ > 0 ? ((cz + 1) * WAVE_DX - sz) / uz : stepZ < 0 ? (cz * WAVE_DX - sz) / uz : Infinity;
+    const dX = stepX !== 0 ? WAVE_DX / Math.abs(ux) : Infinity, dZ = stepZ !== 0 ? WAVE_DX / Math.abs(uz) : Infinity;
+    for (;;) {
+      const t = tMaxX < tMaxZ ? tMaxX : tMaxZ;
+      if (t > max) { r[5] = max; return; }
+      if (stepX !== 0 && stepZ !== 0 && Math.abs(tMaxX - tMaxZ) <= RING_TIE) {
+        if (m.blocked(cx + stepX, cz) || m.blocked(cx, cz + stepZ)) { r[5] = t; return; }
+        cx += stepX; cz += stepZ; tMaxX += dX; tMaxZ += dZ;
+      } else if (tMaxX < tMaxZ) { cx += stepX; tMaxX += dX; }
+      else { cz += stepZ; tMaxZ += dZ; }
+      if (m.blocked(cx, cz)) { r[5] = t; return; }
     }
-    return this.mask.blocked(Math.floor(x / WAVE_DX), Math.floor(z / WAVE_DX)) ? 0 : 1;
   }
 }
