@@ -73,7 +73,7 @@ import {
   CSM_CASCADES, CSM_DEPTH_PAD, CSM_KEY_DRIFT_DEG, CSM_LIGHT_MARGIN, CSM_MAP_SMOOTH,
   CascadeFitter, CascadeUniforms, StaticCascadeCache, cascadeVisibility, createShadowTextures,
   createSplitPlan, createTransform, keyVisibilityNode, pcssCascade, quantizeSpan,
-  restoreStaticDepth, scheduleCascade, shadowBytes, snapTexel, texelPitch,
+  restoreStaticDepth, scheduleCascade, shadowTargetTotalBytes, snapTexel, texelPitch,
   type CacheInput, type CascadeStep, type CascadeTransform, type FitInput,
 } from './shadows-csm';
 import { GTAO_HEIGHT, GTAO_PHASES, GTAO_WIDTH, GtaoCompute, gtaoBytes, occlusionNode } from './gtao-compute';
@@ -264,9 +264,22 @@ function scanMinGround(win: EnvWindow): number {
 
 function makeDepthOwner(depthTexture: T.DepthTexture): T.RenderTarget {
   const img = depthTexture.image as { width: number; height: number };
-  return new T.RenderTarget(img.width, img.height, {
-    count: 0, depthBuffer: true, stencilBuffer: false, depthTexture, samples: 0, generateMipmaps: false,
+  // Three r186 Textures.updateRenderTarget sizes targets from textures[0], so every shadow target carries a 1 B/texel
+  // r8unorm companion color attachment with colorWrite disabled on shadow override materials (never count: 0).
+  const rt = new T.RenderTarget(img.width, img.height, {
+    count: 1,
+    format: T.RedFormat,
+    type: T.UnsignedByteType,
+    minFilter: T.NearestFilter,
+    magFilter: T.NearestFilter,
+    depthBuffer: true,
+    stencilBuffer: false,
+    depthTexture,
+    samples: 0,
+    generateMipmaps: false,
   });
+  rt.texture.name = `${depthTexture.name || 'csm'}-color`;
+  return rt;
 }
 
 type TextureSlotRef = { value: T.Texture };
@@ -335,6 +348,8 @@ type RenderCapableGpu = T.WebGPURenderer & {
   setMRT?(mrt: T.MRTNode | null): void;
   getClearDepth?(): number;
   setClearDepth?(depth: number): void;
+  clearDepth?(): void;
+  clear?(color?: boolean, depth?: boolean, stencil?: boolean): void;
   getRenderObjectFunction?(): unknown;
   setRenderObjectFunction?(fn: unknown): void;
   renderObject?(...args: unknown[]): void;
@@ -523,6 +538,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   (shadowCam as T.OrthographicCamera & { _reversedDepth?: boolean })._reversedDepth = true;
   const cascadeShadowMat = owner.own(new T.NodeMaterial());
   cascadeShadowMat.colorNode = vec4(0, 0, 0, 1);
+  cascadeShadowMat.colorWrite = false;
   (cascadeShadowMat as T.NodeMaterial & { isShadowPassMaterial?: boolean }).isShadowPassMaterial = true;
   cascadeShadowMat.name = 'E2CascadeShadowMaterial';
   cascadeShadowMat.blending = T.NoBlending;
@@ -577,6 +593,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let shadowTargets: T.RenderTarget[] = [];
   let shadowCacheTex: T.DepthTexture | null = null;
   let shadowCacheTarget: T.RenderTarget | null = null;
+  let c1TargetInitialized = false;
   let staticVersion = 0;
 
   const shadowSlots = dummyDepths.map((seed, i) => {
@@ -732,6 +749,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     for (const m of activeShadowMaps) m.dispose();
     shadowCacheTex?.dispose();
     shadowTargets = []; shadowCacheTarget = null; activeShadowMaps = []; shadowCacheTex = null;
+    c1TargetInitialized = false;
     staticCache.invalidate();
     cascadeDrawnEver[0] = cascadeDrawnEver[1] = cascadeDrawnEver[2] = false;
     shadowReady.value = 0;
@@ -745,10 +763,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     shadowCacheTex = cache;
     shadowTargets = maps.map(makeDepthOwner);
     shadowCacheTarget = cache ? makeDepthOwner(cache) : null;
+    c1TargetInitialized = false;
     shadowRowName = rowName;
     if (options.ledger?.own) {
-      for (const m of maps) options.ledger.own(rowName, 'env', m);
-      if (cache) options.ledger.own(rowName, 'env', cache);
+      for (let i = 0; i < maps.length; i++) options.ledger.own(rowName, 'env', maps[i], shadowTargets[i].texture);
+      if (cache && shadowCacheTarget) options.ledger.own(rowName, 'env', cache, shadowCacheTarget.texture);
     }
     shadowTier = smoothMode ? 'smooth' : 'high';
     syncShadowSlots();
@@ -858,7 +877,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (fruit) shared.tree(fruit.mesh);
     if (beliefs) shared.tree(beliefs.mesh);
     // A detached compile can reach keyVisibility before the first setTier/begin().
-    if (!rows.reserve('env:shared',shared.bytes) || !rows.reserve('env:shadow-map',shadowBytes(true))) {
+    if (!rows.reserve('env:shared',shared.bytes) || !rows.reserve('env:shadow-map',shadowTargetTotalBytes(true))) {
       scene.remove(root); owner.dispose(); rows.dispose();
       throw new RangeError('Environment GPU budget refused shared resources');
     }
@@ -1048,6 +1067,40 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     windowGroup.traverse(markMaterialNeedsUpdate);
     tile.traverse(markMaterialNeedsUpdate);
   }
+  function initializeShadowTarget(rGpu: RenderCapableGpu, target: T.RenderTarget): boolean {
+    const hasClear = typeof rGpu.clearDepth === 'function' || typeof rGpu.clear === 'function';
+    if (!hasClear || typeof rGpu.setRenderTarget !== 'function') return false;
+    const prevRT = rGpu.getRenderTarget?.() ?? null;
+    const prevMRT = rGpu.getMRT?.() ?? null;
+    const prevAutoClear = rGpu.autoClear;
+    const prevClearColor = rGpu.autoClearColor;
+    const prevClearDepth = rGpu.autoClearDepth;
+    const prevClearStencil = rGpu.autoClearStencil;
+    const isReversed = rGpu.reversedDepthBuffer === true;
+    const prevPhys = rGpu.getClearDepth?.();
+    const prevLogical = prevPhys !== undefined ? (isReversed ? 1 - prevPhys : prevPhys) : undefined;
+    const wantLogical = isReversed ? 1 : 0;
+    let savedLogicalDepth: number | undefined;
+    try {
+      rGpu.setMRT?.(null);
+      rGpu.setRenderTarget?.(target);
+      if (prevLogical !== wantLogical) {
+        savedLogicalDepth = prevLogical;
+        rGpu.setClearDepth?.(wantLogical);
+      }
+      if (typeof rGpu.clearDepth === 'function') rGpu.clearDepth();
+      else rGpu.clear!(false, true, false);
+      return true;
+    } finally {
+      if (savedLogicalDepth !== undefined) rGpu.setClearDepth?.(savedLogicalDepth);
+      if (prevAutoClear !== undefined) rGpu.autoClear = prevAutoClear;
+      if (prevClearColor !== undefined) rGpu.autoClearColor = prevClearColor;
+      if (prevClearDepth !== undefined) rGpu.autoClearDepth = prevClearDepth;
+      if (prevClearStencil !== undefined) rGpu.autoClearStencil = prevClearStencil;
+      rGpu.setRenderTarget?.(prevRT);
+      rGpu.setMRT?.(prevMRT);
+    }
+  }
   function renderCascadePass(
     rGpu: RenderCapableGpu | null, canRender: boolean,
     rtTarget: T.RenderTarget | null, transform: CascadeTransform | null,
@@ -1206,7 +1259,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       retireHigh();
       // Smooth allocates 0 B for GTAO; ensure shadow, SH GI, Smooth froxels and foliage fit.
       if (shadowTier !== 'smooth') {
-        if (!rows.reserve('env:shadow-map', shadowBytes(true))) return false;
+        if (!rows.reserve('env:shadow-map', shadowTargetTotalBytes(true))) return false;
         allocateShadows(true, 'env:shadow-map');
       }
       if (shTier !== 'smooth') {
@@ -1232,7 +1285,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     const needSh = shTier !== 'high';
     const needFog = fogTier !== 'high';
     let needed = 0;
-    if (needShadow) needed += shadowBytes(false);
+    if (needShadow) needed += shadowTargetTotalBytes(false);
     if (needGtao) needed += gtaoBytes(false);
     if (needSh) needed += shBytes(false);
     if (needFog) needed += froxelBytes(false);
@@ -1330,7 +1383,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         stagedBytes.push(bytes);
       }
       if (needShadow) {
-        const bytes = shadowBytes(false);
+        const bytes = shadowTargetTotalBytes(false);
         if (!rows.reserve(shadowCand, bytes)) {
           abortStagedHigh();
           if (smoothIntact) { tierSmooth = true; if (prevSmooth !== tierSmooth) invalidateTierMaterials(); return true; }
@@ -1655,6 +1708,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
             let restored = false;
             if (step.restore && staticCache.valid && shadowCacheTex && activeShadowMaps[1] && canCopy) {
               try {
+                // Initialize cold/recreated C1 target through the renderer before copying static depth so r186
+                // Textures.updateRenderTarget and Renderer._renderScene do not recreate or clearDepth() the copy.
+                if (!c1TargetInitialized && canRender && rGpu && shadowTargets[1]) {
+                  if (initializeShadowTarget(rGpu, shadowTargets[1])) {
+                    c1TargetInitialized = true;
+                  }
+                }
                 restoreStaticDepth(gpu, shadowCacheTex, activeShadowMaps[1]);
                 restored = true;
               } catch (err) {
@@ -1668,6 +1728,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
               const group = restored ? step.group : 'all';
               const drewDyn = renderCascadePass(rGpu, canRender, shadowTargets[1] ?? null, usedTransforms[1], group, restored, 1, drawCasters);
               if (drewDyn) {
+                if (!restored && canRender && shadowTargets[1]) c1TargetInitialized = true;
                 drawnCascades[1] = true;
                 cascadeDrawnEver[1] = true;
               }

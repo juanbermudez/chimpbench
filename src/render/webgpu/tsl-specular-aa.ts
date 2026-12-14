@@ -6,23 +6,49 @@ import { dFdx, dFdy, float, fwidth, positionView, smoothstep, vec3, wgslFn } fro
 export const SPECULAR_AA_MOST = 0.18;
 const DEPTH_GUARD_START_M = 0.01;
 const DEPTH_GUARD_END_M = 0.05;
-const NORMAL_MIN_LENGTH_SQUARED = 1e-12;
+const NORMAL_MIN_LENGTH = 1e-6;
 const WORLD_UP = [0, 1, 0] as const;
 type Normal = readonly [number, number, number];
 type V3 = Node<'vec3'>;
 
-export function safeSurfaceNormal(n: Normal, surfaceNormal: Normal = WORLD_UP): Normal {
-  const usable = ([x, y, z]: Normal) => x * x + y * y + z * z > NORMAL_MIN_LENGTH_SQUARED;
-  const [x, y, z] = usable(n) ? n : usable(surfaceNormal) ? surfaceNormal : WORLD_UP;
+function normalizeFiniteNormal(v: Normal): Normal | null {
+  const [x, y, z] = v;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
   const length = Math.hypot(x, y, z);
-  return [x / length, y / length, z / length];
+  if (Number.isFinite(length) && length > NORMAL_MIN_LENGTH) {
+    return [x / length, y / length, z / length];
+  }
+  const peak = Math.max(Math.abs(x), Math.abs(y), Math.abs(z));
+  if (peak <= 0) return null;
+  const sx = x / peak, sy = y / peak, sz = z / peak;
+  const scaledLen = Math.hypot(sx, sy, sz);
+  if (!(Math.min(peak, 1) * scaledLen > NORMAL_MIN_LENGTH)) return null;
+  return [sx / scaledLen, sy / scaledLen, sz / scaledLen];
+}
+
+export function safeSurfaceNormal(n: Normal, surfaceNormal: Normal = WORLD_UP): Normal {
+  return normalizeFiniteNormal(n) ?? normalizeFiniteNormal(surfaceNormal) ?? WORLD_UP;
 }
 
 export const safeSurfaceNormalWGSL = wgslFn(`
 fn envSafeSurfaceNormal(n: vec3f, surfaceNormal: vec3f) -> vec3f {
-  let fallback = select(vec3f(0.0, 1.0, 0.0), surfaceNormal, dot(surfaceNormal, surfaceNormal) > ${NORMAL_MIN_LENGTH_SQUARED});
-  let usable = select(fallback, n, dot(n, n) > ${NORMAL_MIN_LENGTH_SQUARED});
-  return normalize(usable);
+  let nBits = bitcast<vec3<u32>>(n);
+  let nFinite = all((nBits & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u));
+  let nClean = select(vec3f(0.0), n, nFinite);
+  let nPeak = max(abs(nClean.x), max(abs(nClean.y), abs(nClean.z)));
+  let nScaled = nClean / max(nPeak, 1e-30);
+  let nUsable = nFinite && (min(nPeak, 1.0) * length(nScaled) > ${NORMAL_MIN_LENGTH});
+
+  let sBits = bitcast<vec3<u32>>(surfaceNormal);
+  let sFinite = all((sBits & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u));
+  let sClean = select(vec3f(0.0), surfaceNormal, sFinite);
+  let sPeak = max(abs(sClean.x), max(abs(sClean.y), abs(sClean.z)));
+  let sScaled = sClean / max(sPeak, 1e-30);
+  let sUsable = sFinite && (min(sPeak, 1.0) * length(sScaled) > ${NORMAL_MIN_LENGTH});
+
+  let fallback = select(vec3f(0.0, 1.0, 0.0), sScaled, sUsable);
+  let chosen = select(fallback, nScaled, nUsable);
+  return normalize(chosen);
 }`);
 
 export function tslSafeSurfaceNormal(n: V3, surfaceNormal: V3 = vec3(...WORLD_UP)): V3 {

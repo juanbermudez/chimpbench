@@ -91,6 +91,19 @@ test('wetness, specular AA and mud choose a finite unit normal for cancelling or
     close(Math.hypot(...bumped), 1);
   }
   assert.deepEqual(contactMudNormal(opposing, [0, 0]), opposing);
+
+  // R1 Finding 4: non-finite (NaN, +Infinity, -Infinity), invalid fallback, and extreme finite f32 inputs.
+  for (const bad of [[NaN, 0, 0], [Infinity, 1, 0], [-Infinity, 1, 0], [0, -Infinity, 0], [1, NaN, 0]] as const) {
+    assert.deepEqual(safeSurfaceNormal(bad, [0, 0, 2]), [0, 0, 1], `valid fallback for ${bad}`);
+    assert.deepEqual(safeSurfaceNormal(bad, [NaN, 1, 0]), up, `world up for invalid candidate ${bad} and invalid fallback`);
+    assert.deepEqual(safeSurfaceNormal(bad, [Infinity, 0, 0]), up, `world up for invalid candidate ${bad} and infinite fallback`);
+    assert.deepEqual(safeSurfaceNormal(bad, zero), up);
+  }
+  assert.deepEqual(safeSurfaceNormal([1e20, 0, 0], up), [1, 0, 0], 'extreme finite f32 scales without squared overflow');
+  const nearMax = safeSurfaceNormal([3e38, 4e38, 0], up);
+  close(nearMax[0], 0.6); close(nearMax[1], 0.8); assert.equal(nearMax[2], 0);
+  close(Math.hypot(...nearMax), 1);
+  assert.deepEqual(safeSurfaceNormal(zero, [0, 1e20, 0]), [0, 1, 0], 'extreme finite fallback scales without overflow');
 });
 
 test('the capillary fringe reaches farther into porous banks and cavities retain more moisture', () => {
@@ -191,14 +204,15 @@ test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samp
     return shader;
   };
 
-  // Exercise both the default view-space Z and an explicit displaced depth.
+  // Exercise both the default view-space Z and an explicit displaced depth, plus extreme finite normal.
   material.fragmentNode = vec4(vec3(tslSpecularAA(normalWorld, float(0.23)),
-    tslSpecularAA(vec3(0), float(0.31), positionView.z.add(0.1), vec3(0, 0, 1)), 0), 1);
+    tslSpecularAA(vec3(0), float(0.31), positionView.z.add(0.1), vec3(0, 0, 1)),
+    tslSpecularAA(vec3(1e20, 0, 0), float(0.25), positionView.z, vec3(0, 1, 0))), 1);
   const spec = build('specular AA');
   assert.match(spec.fragment, /dpdx\(/);
   assert.match(spec.fragment, /dpdy\(/);
   assert.match(spec.fragment, /fwidth\(/);
-  const safeNormal = /let fallback = select\([^;]+dot\(surfaceNormal, surfaceNormal\) > 1e-12\);\s*let usable = select\(fallback, n, dot\(n, n\) > 1e-12\);\s*return normalize\(usable\);/;
+  const safeNormal = /bitcast<vec3<u32>>\(n\)[\s\S]*?0x7f800000u[\s\S]*?bitcast<vec3<u32>>\(surfaceNormal\)[\s\S]*?0x7f800000u[\s\S]*?return normalize\(chosen\);/;
   assert.match(spec.fragment, safeNormal);
   assert.match(spec.fragment, /envSafeSurfaceNormal\([^;]*vec3<f32>\( 0\.0?, 0\.0?, 0\.0? \)/);
   assert.ok(spec.fragment.lastIndexOf('envSafeSurfaceNormal(') < spec.fragment.lastIndexOf('dpdy('));

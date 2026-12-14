@@ -43,10 +43,20 @@ export const CONTACT_STEP_M = 0.25;
 export const CONTACT_RANGE_M = 15;
 
 const D32 = 4;
+const R8 = 1;
 /** Depth-only D32 bytes. High counts the three cascades plus the C1 static copy. */
 export function shadowBytes(smooth: boolean): number {
   if (smooth) return CSM_MAP_SMOOTH * CSM_MAP_SMOOTH * D32;
   return [...CSM_MAPS_HIGH, CSM_CACHE_HIGH].reduce((sum, n) => sum + n * n * D32, 0);
+}
+/** Companion r8unorm color attachment bytes required by Three r186 Textures.updateRenderTarget. */
+export function shadowColorAttachmentBytes(smooth: boolean): number {
+  if (smooth) return CSM_MAP_SMOOTH * CSM_MAP_SMOOTH * R8;
+  return [...CSM_MAPS_HIGH, CSM_CACHE_HIGH].reduce((sum, n) => sum + n * n * R8, 0);
+}
+/** Total shadow RenderTarget bytes (D32 depth + r8unorm color attachment). */
+export function shadowTargetTotalBytes(smooth: boolean): number {
+  return shadowBytes(smooth) + shadowColorAttachmentBytes(smooth);
 }
 
 /** Reverse-Z blocker test from the brief. Off-map taps count as lit. */

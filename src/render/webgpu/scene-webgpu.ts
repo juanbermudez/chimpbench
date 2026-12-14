@@ -202,8 +202,7 @@ export function createSceneCasterDrawer(
       gpu.autoClearColor = false;
       gpu.autoClearDepth = false;
       gpu.autoClearStencil = false;
-      cam.layers.enable(0);
-      cam.layers.enable(1);
+      cam.layers.mask = 3; // layers 0 and 1 exclusively
       gpu.setRenderObjectFunction?.(filterCaster);
       gpu.render(scene, cam);
       return submitted > 0;
@@ -218,6 +217,32 @@ export function createSceneCasterDrawer(
       if (prevClearStencil !== undefined) gpu.autoClearStencil = prevClearStencil;
     }
   };
+}
+
+/**
+ * Applies sub-pixel jitter for the frame's passes while unconditionally restoring both `camera.projectionMatrix` and
+ * `camera.projectionMatrixInverse` in `finally` — even when shadows, sky refresh, prepass, lighting, or forward draw throws.
+ */
+export function withJitteredProjection<R>(
+  camera: T.Camera,
+  perspective: boolean,
+  phase: number,
+  width: number,
+  height: number,
+  savedProjection: T.Matrix4,
+  savedInverse: T.Matrix4,
+  fn: () => R,
+): R {
+  savedProjection.copy(camera.projectionMatrix);
+  savedInverse.copy(camera.projectionMatrixInverse);
+  try {
+    jitterProjection(camera.projectionMatrix.elements, perspective, phase, width, height);
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+    return fn();
+  } finally {
+    camera.projectionMatrix.copy(savedProjection);
+    camera.projectionMatrixInverse.copy(savedInverse);
+  }
 }
 
 export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter: GPUAdapter | undefined,
@@ -818,32 +843,31 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      */
     function draw(reset: boolean, shown = true): boolean {
       const gpu = renderer!, camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
-      // Sub-pixel jitter for this frame only; the rig's own matrices come back after the draw.
-      savedProjection.copy(camera.projectionMatrix); savedInverse.copy(camera.projectionMatrixInverse);
-      jitterProjection(camera.projectionMatrix.elements, perspective, phase, sceneW, sceneH);
-      camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
-      const p = post!.params;
-      p.invProjection.copy(camera.projectionMatrixInverse);
-      p.phase = phase; p.reset = reset;
-      // One serial advances the node clock once; three's own animation loop is stopped.
-      clock!.update();
-      passes.shadows(gpu, envFrame, drawCasters);
-      // Sky PMREM refreshes in a single CubeUV pass with one output, and E2 prepass/GTAO binds its own 2-slot
-      // prepassMRT before detaching RT/MRT for compute. Restore the scene target and forward MRT unconditionally.
-      const lightingTargets = hasValidPrepassTargets(targets, sceneRT, sceneW, sceneH, sceneHeld) ? targets : disabledPrepassTargets;
-      gpu.setRenderTarget(sceneRT);
-      gpu.setMRT(null);
-      try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
-      // Gather the forward scene pass and post chain into one queue submission. Shadow cascades update their shared
-      // cascade camera between passes, so they stay ahead of gathering.
-      gathering = submitNow !== null;
-      let posted = false;
-      try {
-        gpu.render(scene, camera);
-        passes.afterOpaque(gpu, envFrame, targets);
-        camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
-        if (shown && sceneTextures()) { post!.render(inputs, context!.getCurrentTexture().createView(), serial); posted = true; }
-      } finally { submitFrame(); }
+      // Sub-pixel jitter for this frame only; both projection matrices are unconditionally restored on throw.
+      const posted = withJitteredProjection(camera, perspective, phase, sceneW, sceneH, savedProjection, savedInverse, () => {
+        const p = post!.params;
+        p.invProjection.copy(camera.projectionMatrixInverse);
+        p.phase = phase; p.reset = reset;
+        // One serial advances the node clock once; three's own animation loop is stopped.
+        clock!.update();
+        passes.shadows(gpu, envFrame, drawCasters);
+        // Sky PMREM refreshes in a single CubeUV pass with one output, and E2 prepass/GTAO binds its own 2-slot
+        // prepassMRT before detaching RT/MRT for compute. Restore the scene target and forward MRT unconditionally.
+        const lightingTargets = hasValidPrepassTargets(targets, sceneRT, sceneW, sceneH, sceneHeld) ? targets : disabledPrepassTargets;
+        gpu.setRenderTarget(sceneRT);
+        gpu.setMRT(null);
+        try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
+        // Gather the forward scene pass and post chain into one queue submission. Shadow cascades update their shared
+        // cascade camera between passes, so they stay ahead of gathering.
+        gathering = submitNow !== null;
+        try {
+          gpu.render(scene, camera);
+          passes.afterOpaque(gpu, envFrame, targets);
+          camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
+          if (shown && sceneTextures()) { post!.render(inputs, context!.getCurrentTexture().createView(), serial); return true; }
+          return false;
+        } finally { submitFrame(); }
+      });
       // The probe's extra picture is no part of the frame: it goes unstamped and shows in a batch's total.
       if (probe.portrait) { const held = timing; timing = -1; portrait?.redraw(); timing = held; }
       if (jitter) phase = (phase + 1) % JITTER_PHASES;

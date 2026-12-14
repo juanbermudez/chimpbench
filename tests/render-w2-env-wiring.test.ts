@@ -18,8 +18,9 @@ import { Reservations, type EnvLedger } from '../src/render/env/gpu-resources';
 import { createEnvPasses, type EnvFrame, type EnvTargets } from '../src/render/webgpu/env-passes';
 import {
   classifyShadowCaster, createSceneCasterDrawer, createSceneEnvOutputs,
-  hasValidPrepassTargets, syncSceneDepthTargetSize,
+  hasValidPrepassTargets, syncSceneDepthTargetSize, withJitteredProjection,
 } from '../src/render/webgpu/scene-webgpu';
+import { shadowBytes, shadowColorAttachmentBytes, shadowTargetTotalBytes } from '../src/render/webgpu/shadows-csm';
 import { SPECULAR_AA_MOST, safeSurfaceNormal, specularAARoughness } from '../src/render/webgpu/tsl-specular-aa';
 import {
   SKY_PMREM_BYTES, SKY_PMREM_HEIGHT, SKY_PMREM_WIDTH,
@@ -639,4 +640,215 @@ test('W2-ENV 3: single-pass CubeUV sky PMREM (1 draw call, 0 PMREMGenerator.from
   assert.equal(probeDue(sun, sun, 0, 0, 1, -Infinity, false), true);
   assert.equal(probeDue(sun, sun, 0, 0, 1, 0, false), false);
   assert.equal(probeDue(sun, sun, 0, 0, 0.5, 0, false, true), true);
+});
+
+test('W2-ENV R1-1 & R1-2: real Three r186 Textures.updateRenderTarget on all 5 shadow targets + cold C1 sentinel depth survival across first use, retry & retier', async t => {
+  installCanvasStub();
+  assert.equal(shadowBytes(false), 15_335_424, 'depth-only High shadowBytes unchanged');
+  assert.equal(shadowBytes(true), 4_194_304, 'depth-only Smooth shadowBytes unchanged');
+  assert.equal(shadowColorAttachmentBytes(false), 3_833_856, 'High r8unorm color attachment bytes');
+  assert.equal(shadowColorAttachmentBytes(true), 1_048_576, 'Smooth r8unorm color attachment bytes');
+  assert.equal(shadowTargetTotalBytes(false), 19_169_280, 'High total shadow target bytes');
+  assert.equal(shadowTargetTotalBytes(true), 5_242_880, 'Smooth total shadow target bytes');
+
+  // Initialize a REAL Three 0.186.1 WebGPURenderer with scripted backend storage so we execute real
+  // Textures.updateRenderTarget, Renderer.clearDepth, Renderer.copyTextureToTexture, and Renderer._renderScene depthInitialized!
+  const g = globalThis as unknown as { self?: unknown };
+  const prevSelf = g.self;
+  g.self = { requestAnimationFrame: () => 0, cancelAnimationFrame() {} };
+  t.after(() => { g.self = prevSelf; });
+
+  const canvas = { style: {}, width: 4, height: 4, addEventListener() {}, removeEventListener() {}, getContext: () => null } as unknown as HTMLCanvasElement;
+  const realGpu = new T.WebGPURenderer({ canvas, reversedDepthBuffer: true, antialias: false });
+  const storage = new Map<T.Texture, { val: number; w: number; h: number; creates: number }>();
+  const initializedTargets = new Map<string, T.RenderTarget>();
+  let throwNextClear = false;
+  let throwNextCopy = false;
+
+  Object.assign(realGpu.backend, {
+    device: { limits: { maxUniformBufferBindingSize: 65536 }, features: new Set<string>() },
+    async init() {},
+    getMaxAnisotropy: () => 1,
+    hasFeature: () => false,
+    getClearColor: () => ({ r: 0, g: 0, b: 0, a: 1 }),
+    getDrawingBufferSize: () => ({ width: 4, height: 4 }),
+    createTexture(tex: T.Texture, opts: { width: number; height: number }) {
+      const prev = storage.get(tex);
+      storage.set(tex, { val: 0, w: opts.width, h: opts.height, creates: (prev?.creates ?? 0) + 1 });
+    },
+    destroyTexture(tex: T.Texture) { storage.delete(tex); },
+    createDefaultTexture(tex: T.Texture) { storage.set(tex, { val: 0, w: 1, h: 1, creates: 1 }); },
+    updateTexture() {},
+    clear(_c: boolean, depth: boolean, _s: boolean, rc: { depthTexture?: T.Texture | null; clearDepthValue?: number } | null) {
+      if (throwNextClear) { throwNextClear = false; throw new Error('Injected clearDepth throw'); }
+      if (depth && rc?.depthTexture && storage.has(rc.depthTexture)) {
+        storage.get(rc.depthTexture)!.val = rc.clearDepthValue ?? 0;
+      }
+    },
+    copyTextureToTexture(src: T.Texture, dst: T.Texture) {
+      if (throwNextCopy) { throwNextCopy = false; throw new Error('Injected copy throw'); }
+      const s = storage.get(src), d = storage.get(dst);
+      assert.ok(s && d, 'both src and dst storage must exist during copyTextureToTexture');
+      d.val = s.val;
+    },
+  });
+  await realGpu.init();
+  const internals = realGpu as unknown as {
+    _animation: { stop(): void };
+    _textures: {
+      updateRenderTarget(rt: T.RenderTarget, mip?: number): void;
+      get(rt: T.RenderTarget): { depthInitialized?: boolean; width?: number; height?: number };
+    };
+  };
+  internals._animation.stop();
+
+  const SENTINEL_STATIC_DEPTH = 22;
+  const c1DepthAfterDyn: number[] = [];
+  let c1ForcedClears = 0;
+
+  // Patch render() directly on realGpu so setRenderTarget/clearDepth/copyTextureToTexture share realGpu's state
+  // and execute Three r186's exact Textures.updateRenderTarget + Renderer._renderScene depthInitialized gate!
+  (realGpu as unknown as { render(sc: T.Scene, cam: T.Camera): void }).render = (_sc: T.Scene, _cam: T.Camera) => {
+    const rt = realGpu.getRenderTarget();
+    if (!rt) return;
+    // 1) Real Three 0.186.1 Textures.updateRenderTarget (previously threw on count: 0 targets!).
+    internals._textures.updateRenderTarget(rt);
+    assert.equal(rt.textures.length, 1, 'shadow target must carry 1 r8unorm color attachment');
+    assert.equal(rt.textures[0].format, T.RedFormat);
+    assert.equal(rt.textures[0].type, T.UnsignedByteType);
+    const name = rt.depthTexture?.name ?? 'unknown';
+    initializedTargets.set(name, rt);
+
+    // 2) Exact Three 0.186.1 Renderer._renderScene:1711-1726 depthInitialized check!
+    if (rt.depthBuffer === true) {
+      const rtData = internals._textures.get(rt);
+      if (rtData.depthInitialized !== true) {
+        if (realGpu.autoClear === false || (realGpu.autoClear === true && realGpu.autoClearDepth === false)) {
+          c1ForcedClears++;
+          realGpu.clearDepth();
+        }
+        rtData.depthInitialized = true;
+      }
+    }
+    // Simulate clear when autoClearDepth is true, static write of sentinel 22 on csm-cache-1,
+    // and observe surviving depth on csm-1 dynamic pass.
+    const depthSlot = rt.depthTexture ? storage.get(rt.depthTexture) : undefined;
+    if (depthSlot) {
+      if (realGpu.autoClear && realGpu.autoClearDepth) depthSlot.val = realGpu.getClearDepth();
+      if (name === 'csm-cache-1') depthSlot.val = SENTINEL_STATIC_DEPTH;
+      if (name === 'csm-1' && !realGpu.autoClear) c1DepthAfterDyn.push(depthSlot.val);
+    }
+  };
+  const scriptedGpu = realGpu;
+
+  const owner = new Owner();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const win = makeWindow(world, u);
+  owner.own(win.owner);
+
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const bridge = createEnvPasses({ scene, world, uniforms: u, ledger, smooth: false, ...createSceneEnvOutputs() });
+  t.after(() => { bridge.dispose(); owner.dispose(); });
+  assert.equal(bridge.setTier(false), true);
+  assert.equal(ledger.rows().get('env:shadow-map'), shadowTargetTotalBytes(false));
+  bridge.mount(win, 1);
+
+  const camera = makeReversedCamera(true);
+  const env = createEnvState();
+  readEnvironment(world, env, 1 / 60, 1, true);
+  const vp = camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse);
+  const emptyRows = { count: 0, data: new Float32Array(0) };
+  const loads: SupportLoads = { serial: 0, count: 0, ids: new Int32Array(0), values: new Float32Array(0) };
+  const poses: KineticSnapshot = { serial: 0, count: 0, rows: [], wakes: emptyRows, water: emptyRows, bursts: emptyRows };
+
+  const runShadows = (serial: number, smooth: boolean, cut = false) => {
+    const frame: EnvFrame = {
+      serial, epoch: 1, win, camera, env, prevVP: vp, currVP: vp, dt: 1 / 60, elapsed: serial / 60, simRate: 1,
+      focusX: 0, focusZ: 0, width: 1920, height: 1200, smooth, farRTS: false, reducedMotion: false,
+      cut, resetHistory: cut,
+    };
+    (loads as { serial: number }).serial = serial;
+    (poses as { serial: number }).serial = serial;
+    bridge.begin(frame, loads);
+    bridge.compute(scriptedGpu, frame, poses);
+    bridge.shadows(scriptedGpu, frame, () => true);
+    bridge.finish(serial);
+  };
+
+  // 1) Cold first High frame: all 4 High targets pass Textures.updateRenderTarget AND C1 dynamic sees sentinel 22 (0 forced clears)!
+  runShadows(1, false, true);
+  for (const name of ['csm-0', 'csm-cache-1', 'csm-1', 'csm-2']) {
+    const rt = initializedTargets.get(name);
+    assert.ok(rt, `High target ${name} must pass real Textures.updateRenderTarget`);
+    assert.equal(ledger.rowOf(rt.texture)?.name, 'env:shadow-map', `${name} r8unorm texture owned by env:shadow-map`);
+    assert.equal(ledger.rowOf(rt.depthTexture!)?.name, 'env:shadow-map', `${name} depth texture owned by env:shadow-map`);
+  }
+  assert.equal(c1ForcedClears, 0, 'cold C1 initialized before copy so _renderScene performs 0 forced clears');
+  assert.deepEqual(c1DepthAfterDyn, [SENTINEL_STATIC_DEPTH], 'cold first C1 dynamic pass preserves sentinel depth 22');
+
+  // 2) Retry after injected clearDepth throw and copy throw on a recreated High target (High -> Smooth -> High retier)!
+  assert.equal(bridge.setTier(true), true);
+  assert.equal(ledger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true));
+  runShadows(2, true, true);
+  const smoothRt = initializedTargets.get('csm-smooth');
+  assert.ok(smoothRt, 'csm-smooth passes real Textures.updateRenderTarget');
+  assert.equal(ledger.rowOf(smoothRt.texture)?.name, 'env:shadow-map');
+  assert.equal(ledger.rowOf(smoothRt.depthTexture!)?.name, 'env:shadow-map');
+
+  // Retier back to High: fresh C1 target must re-initialize cleanly, survive injected throw + retry, and preserve sentinel 22!
+  assert.equal(bridge.setTier(false), true);
+  c1DepthAfterDyn.length = 0;
+  throwNextClear = true;
+  assert.throws(() => runShadows(3, false, true), /Injected clearDepth throw/);
+  assert.equal(c1DepthAfterDyn.length, 0);
+  // Retry after failed clearDepth: initializes fresh C1 target and preserves 22!
+  runShadows(4, false, false);
+  assert.equal(c1ForcedClears, 0, 'recreated C1 target has 0 forced clears after retier + retry');
+  assert.deepEqual(c1DepthAfterDyn, [SENTINEL_STATIC_DEPTH], 'retiered C1 dynamic pass preserves sentinel depth 22');
+
+  // Inject copy throw, then retry: next frame re-copies into initialized C1 and preserves 22!
+  throwNextCopy = true;
+  assert.throws(() => runShadows(5, false, false), /Injected copy throw/);
+  c1DepthAfterDyn.length = 0;
+  runShadows(6, false, false);
+  assert.equal(c1ForcedClears, 0);
+  assert.deepEqual(c1DepthAfterDyn, [SENTINEL_STATIC_DEPTH], 'post-copy-throw retry preserves sentinel depth 22');
+
+  bridge.dispose();
+  owner.dispose();
+  assert.equal(ledger.usedBy('env'), 0, 'disposal releases both depth and r8unorm shadow bytes with 0 B leaked');
+});
+
+test('W2-ENV R1-3: camera projectionMatrix and projectionMatrixInverse are restored immediately after throws in shadows, sky refresh, and prepass', () => {
+  const camera = makeReversedCamera(true) as T.PerspectiveCamera;
+  const origProj = camera.projectionMatrix.clone();
+  const origInv = camera.projectionMatrixInverse.clone();
+  const savedProj = new T.Matrix4();
+  const savedInv = new T.Matrix4();
+
+  for (const stage of ['shadows', 'sky.refresh', 'prepass'] as const) {
+    assert.throws(() => {
+      withJitteredProjection(camera, true, 3, 1920, 1200, savedProj, savedInv, () => {
+        // Confirm camera IS actually jittered during the pass!
+        assert.equal(camera.projectionMatrix.equals(origProj), false, `${stage}: projection must be jittered inside pass`);
+        assert.equal(camera.projectionMatrixInverse.equals(origInv), false, `${stage}: inverse must be jittered inside pass`);
+        throw new Error(`Injected ${stage} failure`);
+      });
+    }, new RegExp(`Injected ${stage} failure`));
+    // Immediately after throw (before any camera/rig update): exact matrix equality!
+    assert.equal(camera.projectionMatrix.equals(origProj), true, `${stage}: projectionMatrix restored on throw`);
+    assert.equal(camera.projectionMatrixInverse.equals(origInv), true, `${stage}: projectionMatrixInverse restored on throw`);
+  }
+
+  // Happy path also restores both matrices cleanly.
+  const ok = withJitteredProjection(camera, true, 5, 1920, 1200, savedProj, savedInv, () => {
+    assert.equal(camera.projectionMatrix.equals(origProj), false);
+    return 42;
+  });
+  assert.equal(ok, 42);
+  assert.equal(camera.projectionMatrix.equals(origProj), true);
+  assert.equal(camera.projectionMatrixInverse.equals(origInv), true);
 });

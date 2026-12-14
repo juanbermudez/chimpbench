@@ -20,7 +20,7 @@ import { createEnvPasses, type EnvFrame, type EnvLedger, type EnvTargets } from 
 import { LEDGER_CAP, coreRows, createGpuLedger } from '../src/render/webgpu/ledger';
 import { portraitLight } from '../src/render/webgpu/webgpu-portrait';
 import { prepassOutputs, sceneOutputs } from '../src/render/webgpu/webgpu-post';
-import { shadowBytes } from '../src/render/webgpu/shadows-csm';
+import { shadowBytes, shadowColorAttachmentBytes, shadowTargetTotalBytes } from '../src/render/webgpu/shadows-csm';
 import { gtaoBytes } from '../src/render/webgpu/gtao-compute';
 import { SH_ATLAS_DEPTH, SH_CALLS_HIGH, SH_CALLS_SMOOTH, SH_NX, SH_NY, shBytes } from '../src/render/webgpu/gi-probes';
 import { cloudBytes, cloudSpeed, froxelBytes } from '../src/render/webgpu/froxel-fog';
@@ -479,13 +479,13 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
 });
 
 test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under active fence, foliage refusal and dispose', t => {
-  // Finding #4 Case A: Initial low cap (4,727,367 B) — High upgrade must NOT return true with incomplete shared+shadow only.
+  // Finding #4 Case A: Initial low cap — High upgrade must NOT return true with incomplete shared+shadow only.
   {
-    const tinyLedger = createGpuLedger(4_727_367);
+    const tinyLedger = createGpuLedger(4_727_367 + shadowColorAttachmentBytes(true));
     const { owner, bridge } = createWiredFixture(false, tinyLedger);
     try {
-      assert.equal(bridge.setTier(false), false, 'initial High at 4.7 MB cap must refuse instead of claiming incomplete tier');
-      assert.equal(tinyLedger.rows().get('env:shadow-map'), shadowBytes(true), 'existing Smooth shadow row stays intact');
+      assert.equal(bridge.setTier(false), false, 'initial High at tight Smooth cap must refuse instead of claiming incomplete tier');
+      assert.equal(tinyLedger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'existing Smooth shadow row stays intact');
       assert.equal(tinyLedger.pending(), 0, 'transactional refusal leaves 0 pending bytes');
     } finally {
       owner.dispose();
@@ -494,24 +494,24 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     assert.equal(tinyLedger.usedBy('env'), 0);
   }
 
-  // Finding #4 Case B: Complete Smooth -> submit(1) -> cap 21,354,055 B -> High refusal must NOT drop Smooth shadow under fence.
+  // Finding #4 Case B: Complete Smooth -> submit(1) -> cap too low for High -> High refusal must NOT drop Smooth shadow under fence.
   {
     const fenceLedger = createGpuLedger(LEDGER_CAP.smooth);
     const { owner, bridge } = createWiredFixture(true, fenceLedger);
     try {
       assert.equal(bridge.setTier(true), true, 'complete Smooth fits');
       fenceLedger.submit(1);
-      fenceLedger.setCap(21_354_055);
+      fenceLedger.setCap(21_354_055 + shadowColorAttachmentBytes(true));
       const beforeUsed = fenceLedger.used();
       assert.equal(bridge.setTier(false), true, 'retains complete Smooth fallback cleanly');
       assert.equal(fenceLedger.pending(), 0, 'transactional pre-flight never drops or fences live Smooth shadow');
       assert.equal(fenceLedger.used(), beforeUsed, 'Smooth footprint unchanged on refused High upgrade');
-      assert.equal(fenceLedger.rows().get('env:shadow-map'), shadowBytes(true), 'Smooth shadow stays live');
+      assert.equal(fenceLedger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'Smooth shadow stays live');
       assert.equal(fenceLedger.rows().get('env:sh-gi'), shBytes(true), 'Smooth SH stays live');
       assert.equal(fenceLedger.rows().get('env:froxel-fog'), froxelBytes(true), 'Smooth fog stays live');
       assert.equal(fenceLedger.rows().has('env:gtao'), false);
       fenceLedger.retire(1);
-      assert.equal(fenceLedger.rows().get('env:shadow-map'), shadowBytes(true), 'Smooth shadow still live after retirement');
+      assert.equal(fenceLedger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'Smooth shadow still live after retirement');
     } finally {
       owner.dispose();
       bridge.dispose();
@@ -528,12 +528,12 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       bridge.mount(win, 1);
       assert.equal(bridge.setTier(true), true);
       leafLedger.submit(1);
-      // Cap allows High shadow + GTAO + SH + fog (~26.5 MB), but NOT the extra 512x512 leaf mip pyramid upgrade (~1.4 MB).
-      const coreUpgrade = shadowBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false);
+      // Cap allows High shadow + GTAO + SH + fog, but NOT the extra 512x512 leaf mip pyramid upgrade (~1.4 MB).
+      const coreUpgrade = shadowTargetTotalBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false);
       leafLedger.setCap(leafLedger.used() + coreUpgrade + 1024);
       assert.equal(bridge.setTier(false), true, 'foliage shortfall keeps complete Smooth intact');
       assert.equal(leafLedger.pending(), 0, 'no partial E2 rows were created or fenced on foliage refusal');
-      assert.equal(leafLedger.rows().get('env:shadow-map'), shadowBytes(true));
+      assert.equal(leafLedger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true));
       assert.equal(leafLedger.rows().has('env:gtao'), false);
     } finally {
       owner.dispose();
@@ -555,18 +555,18 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       assert.equal(bridge.setTier(true), true);
       const smoothUsed = base.used();
       base.submit(1);
-      base.setCap(25_962_055);
+      base.setCap(25_962_055 + shadowColorAttachmentBytes(true));
       for (let attempt = 0; attempt < 4; attempt++) {
         assert.equal(bridge.setTier(false), true, 'retains complete Smooth under reserve/release-only cap shortfall');
         assert.equal(base.pending(), 0, 'reserve/release-only refusal adds 0 B to pending before retirement');
         assert.equal(base.used(), smoothUsed, 'reserve/release-only refusal leaves used unchanged before retirement');
       }
-      assert.equal(base.rows().get('env:shadow-map'), shadowBytes(true), 'live Smooth shadow row never dropped');
+      assert.equal(base.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'live Smooth shadow row never dropped');
       assert.equal(base.rows().get('env:sh-gi'), shBytes(true), 'live Smooth SH row never dropped');
       assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true), 'live Smooth fog row never dropped');
       assert.equal(base.rows().has('env:gtao'), false);
       // Raising cap to exact Smooth + High candidates BEFORE retiring serial 1 now commits cleanly!
-      const highUpgradeTotal = shadowBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false);
+      const highUpgradeTotal = shadowTargetTotalBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false);
       base.setCap(smoothUsed + highUpgradeTotal);
       assert.equal(bridge.setTier(false), true, 'atomic bundle commits once cap covers Smooth + High');
       assert.equal(base.rows().has('env:high-bundle'), true);
@@ -731,7 +731,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     const faultLedger: EnvLedger & { trim(n: string, b: number): void } = {
       reserve(n, b, k) {
         if (denyKind === 'fog' && b === froxelBytes(false)) return false;
-        if (denyKind === 'shadow' && b === shadowBytes(false)) return false;
+        if (denyKind === 'shadow' && b === shadowTargetTotalBytes(false)) return false;
         if (denyKind === 'sh' && b === shBytes(false)) return false;
         return base.reserve(n, b, k);
       },
@@ -760,7 +760,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       assert.equal(bridge.setTier(false), true, 'SH refusal retains complete Smooth');
       assert.equal(base.pending(), 0, '0 B pending after SH refusal before retirement');
       assert.equal(base.used(), smoothUsed, 'unchanged used after SH refusal before retirement');
-      assert.equal(base.rows().get('env:shadow-map'), shadowBytes(true), 'Smooth shadow row untouched');
+      assert.equal(base.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'Smooth shadow row untouched');
       assert.equal(base.rows().get('env:sh-gi'), shBytes(true), 'Smooth SH row untouched');
       assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true), 'Smooth fog row untouched');
       assert.equal(base.rows().has('env:gtao'), false);
@@ -796,7 +796,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       assert.equal(bridge.setTier(false), true, 'leaf refusal retains complete Smooth');
       assert.equal(base.pending(), 0, 'foliage staged first => 0 B pending on leaf refusal');
       assert.equal(base.used(), smoothUsed, 'unchanged used on leaf refusal before retirement');
-      assert.equal(base.rows().get('env:shadow-map'), shadowBytes(true), 'must stay on Smooth shadow, never High with compact leaf');
+      assert.equal(base.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'must stay on Smooth shadow, never High with compact leaf');
       assert.equal(base.rows().has('env:gtao'), false);
     } finally {
       owner.dispose();
@@ -822,7 +822,8 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     bridge.mount(win, 1);
     assert.equal(bridge.setTier(false), true, 'High tier fits');
     const highRows = ledger.rows();
-    assert.equal(highRows.get('env:shadow-map'), shadowBytes(false), 'High CSM D32 bytes');
+    assert.equal(highRows.get('env:shadow-map'), shadowTargetTotalBytes(false), 'High CSM D32 + r8unorm color bytes');
+    assert.equal(shadowBytes(false), 15_335_424, 'depth-only shadowBytes unchanged');
     assert.equal(highRows.get('env:gtao'), gtaoBytes(false), 'High GTAO bytes');
     assert.equal(highRows.get('env:sh-gi'), shBytes(false), 'High SH GI bytes');
     assert.equal(highRows.get('env:froxel-fog'), froxelBytes(false), 'High Froxel bytes');
@@ -847,7 +848,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     assert.ok(ledger.reserve('previous-z', smoothCore.previousZ, 'core'));
     assert.equal(bridge.setTier(true), true, 'Smooth tier fits under 140 MiB');
     const smoothRows = ledger.rows();
-    assert.equal(smoothRows.get('env:shadow-map'), shadowBytes(true));
+    assert.equal(smoothRows.get('env:shadow-map'), shadowTargetTotalBytes(true));
     assert.equal(smoothRows.has('env:gtao'), false);
     assert.equal(gtaoBytes(true), 0);
     assert.equal(smoothRows.get('env:sh-gi'), shBytes(true));
