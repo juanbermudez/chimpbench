@@ -9,6 +9,9 @@
 //          turned by the clavicle and upper-arm rotations.
 //   elev   acos(-h.y): 0 hanging, PI/2 horizontal, PI overhead.   fwd = h.z.
 //   load   contact * ground through a critically damped spring (half-life 0.08 s) so contact steps do not pop.
+//   swing  the sagittal excursion: sine of the angle from the arm's slow mean sagittal direction (half-life 0.8 s,
+//          longer than a stride) to h, positive forward. The cross product of the two (-h.y, h.z) vectors, so it has
+//          no branch cut overhead and fades to 0 when the arm points sideways.
 // and adds scapular upward rotation (2:1 after a 30 degree setting phase), protraction and retraction, elevation,
 // tilt and winging to the clavicle and scapula channels, with a first-order counter-rotation on FK upper arms so the
 // hand does not swing with the girdle. Signs are pinned by tests/render-girdle.test.ts (gate GK-1).
@@ -21,22 +24,30 @@ export const G = {
   planeH: 8, planePitch: 10, planeRoll: 12, // support plane height, pitch, roll (contact.ts supportPlane)
   planeInit: 14,               // 1 once the support plane springs hold a value (0 snaps on the next sample)
   girdleInit: 15,              // 1 once the two-girdle springs hold a value
+  meanL: 16, meanR: 18,        // slow mean sagittal humerus direction (-h.y, h.z) per arm (this module)
+  meanInit: 20,                // 1 once the means hold a value (0 snaps them to the arm on the next frame)
 } as const;
-export const GIRDLE_FLOATS = 16;
+export const GIRDLE_FLOATS = 21;
 
 export interface GirdleState { readonly s: Float32Array }
 export function createGirdle(): GirdleState { return { s: new Float32Array(GIRDLE_FLOATS) }; }
-/** Back to rest: no load, no drop, no pitch, support plane uninitialized (snaps on its next sample). Call on cuts. */
+/** Back to rest: no load, no drop, no pitch, support plane and stride means uninitialized (snap on their next sample). Call on cuts. */
 export function resetGirdle(st: GirdleState): void { st.s.fill(0); }
 
 /** Half-life of the load spring (s). */
 export const LOAD_HALF_LIFE = 0.08;
 /** Scapulothoracic setting phase: no upward rotation until the humerus is 30 degrees from hanging. */
 export const SETTING_PHASE = 0.52;
+/** Half-life of the per-arm mean sagittal direction (s): several strides, so the mean is the posture, not the swing. */
+export const SWING_HALF_LIFE = 0.8;
+/** Share of the section 1.4 reach term in protraction (the rest of the range is left to the swing). */
+export const PROT_REACH = 0.5;
+/** Protraction per unit of sagittal swing (rad). */
+export const PROT_SWING = 0.3;
 /** Indices of the outputs written by rhythmAngles. */
 export const RHYTHM = { up: 0, prot: 1, shrug: 2, tilt: 3, wing: 4 } as const;
 /** Inputs read by rhythmAngles. */
-export const RHYTHM_IN = { elev: 0, fwd: 1, load: 2 } as const;
+export const RHYTHM_IN = { elev: 0, fwd: 1, load: 2, swing: 3 } as const;
 
 const HALF_PI = Math.PI / 2;
 // Bind humerus of the left arm, upper-arm joint to forearm joint with the bind abduction undone (the FK applies
@@ -68,7 +79,7 @@ export function springAt(s: Float32Array, i: number, k: Float64Array): void {
 const S = new Float64Array(32);
 const ANG = new Float64Array(5);
 const SPK = new Float64Array(3);
-const AIN = new Float64Array(3);
+const AIN = new Float64Array(4);
 
 /** S[o..o+3] = quaternion of the local Euler XYZ angles v[vi..vi+2] (the rig's eulerToQuat). */
 function eulerS(o: number, v: Float32Array, vi: number) {
@@ -106,13 +117,17 @@ function addOffsetS(bone: number, q: number) {
 }
 
 /**
- * The five girdle angles (radians) from the inputs in inp (RHYTHM_IN: elev, fwd, load), written to out (RHYTHM).
- * The section 1.4 equations, verbatim.
+ * The five girdle angles (radians) from the inputs in inp (RHYTHM_IN: elev, fwd, load, swing), written to out (RHYTHM).
+ * The section 1.4 equations, except protraction: PROT_REACH of the section 1.4 reach term (a static forward reach still
+ * protracts) plus PROT_SWING times the sagittal swing about the stride mean, within the same -0.14 to 0.24 range. On
+ * the knuckle walk the trunk pitch keeps the humerus forward in the chest frame all stride, where the reach term sits
+ * at its flat top; the swing term is what moves the shoulder fore and aft (gate GK-2).
  */
 export function rhythmAngles(inp: Float64Array, out: Float64Array): void {
-  const elev = inp[0], fwd = inp[1], load = inp[2];
+  const elev = inp[0], fwd = inp[1], load = inp[2], swing = inp[3];
   const e = Math.sin(Math.min(elev, HALF_PI));
-  const prot = clamp(0.24 * Math.max(0, fwd) * e - 0.14 * Math.max(0, -fwd) * e, -0.14, 0.24);
+  const reach = 0.24 * Math.max(0, fwd) * e - 0.14 * Math.max(0, -fwd) * e;
+  const prot = Math.min(0.24, Math.max(-0.14, PROT_REACH * reach + PROT_SWING * swing));
   out[0] = clamp(0.33 * Math.max(0, elev - SETTING_PHASE), 0, 0.70);
   out[1] = prot;
   out[2] = clamp(0.10 * load + 0.18 * Math.max(0, elev - 1.05), 0, 0.30);
@@ -174,21 +189,32 @@ export function shoulderRhythm(v: Float32Array, st: GirdleState, contactL: numbe
   SPK[1] = LOAD_HALF_LIFE; SPK[2] = dt;
   SPK[0] = contactL * ground; springAt(s, G.loadL, SPK);
   SPK[0] = contactR * ground; springAt(s, G.loadR, SPK);
+  // First-order low-pass toward the current direction, exact for any dt; a fresh state (keep 0) snaps, branch-free.
+  const keep = s[G.meanInit], a = keep * (1 - Math.exp(-dt * Math.LN2 / SWING_HALF_LIFE)) + (1 - keep);
   for (let l = 0; l < 2; l++) {
     humerus(v, l);
+    const m = l ? G.meanR : G.meanL;
+    s[m] += (-S[20] - s[m]) * a; s[m + 1] += (S[21] - s[m + 1]) * a;
     AIN[0] = Math.acos(clamp(-S[20], -1, 1));
     AIN[1] = S[21];
     AIN[2] = clamp(s[l ? G.loadR : G.loadL], 0, 1);
+    AIN[3] = s[m] * S[21] + s[m + 1] * S[20];   // mean x current in the sagittal plane: (-y, z) cross (-y', z')
     rhythmAngles(AIN, ANG);
     writeRhythm(v, l ? -1 : 1, ANG, v[PI.ik + l * 5 + 3] > 0.5 ? 0 : 1);
   }
+  s[G.meanInit] = 1;
 }
 
-/** Reads the last computed humerus inputs (tests): elev, fwd and load of arm l into out[0..2], angles into out[3..7]. */
+/**
+ * Reads the humerus inputs of arm l without advancing the state (tests): elev, fwd and load into out[0..2], angles into
+ * out[3..7], swing about the stored mean into out[8] (0 while the means are uninitialized).
+ */
 export function probeRhythm(v: Float32Array, st: GirdleState, l: number, out: Float64Array): void {
+  const s = st.s, m = l ? G.meanR : G.meanL;
   humerus(v, l);
-  out[0] = Math.acos(clamp(-S[20], -1, 1)); out[1] = S[21]; out[2] = clamp(st.s[l ? G.loadR : G.loadL], 0, 1);
-  AIN[0] = out[0]; AIN[1] = out[1]; AIN[2] = out[2];
+  out[0] = Math.acos(clamp(-S[20], -1, 1)); out[1] = S[21]; out[2] = clamp(s[l ? G.loadR : G.loadL], 0, 1);
+  out[8] = s[G.meanInit] * (s[m] * S[21] + s[m + 1] * S[20]);
+  AIN[0] = out[0]; AIN[1] = out[1]; AIN[2] = out[2]; AIN[3] = out[8];
   rhythmAngles(AIN, ANG);
   for (let k = 0; k < 5; k++) out[3 + k] = ANG[k];
 }

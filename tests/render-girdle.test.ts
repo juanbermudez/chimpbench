@@ -3,14 +3,14 @@
 // the chest frame; the load spring; shoulder travel through the real walk clip at 1.2 m/s; and no allocation.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { G, RHYTHM, SETTING_PHASE, createGirdle, probeRhythm, resetGirdle, rhythmAngles, shoulderRhythm, writeRhythm } from '../src/render/creatures/girdle';
+import { G, PROT_REACH, PROT_SWING, RHYTHM, SETTING_PHASE, SWING_HALF_LIFE, createGirdle, probeRhythm, resetGirdle, rhythmAngles, shoulderRhythm, writeRhythm } from '../src/render/creatures/girdle';
 import { B, LIMB, PI, bonePoint, createFK, createMorph, createPose, quat, solveFK, type FKState, type Pose } from '../src/render/creatures/rig';
 import { CLIPS, Pw, gaitFrequency, type PoseCtx } from '../src/render/creatures/poses';
 import { limbPhase } from '../src/render/creatures/gait';
 import { allocProbe } from './helpers/ground-fixture';
 
 const morph = createMorph();   // adult-male bind scale: size 1, unit lengths
-const TV = new Float32Array(3), TQ = new Float32Array(4);
+const TQ = new Float32Array(4);
 
 /** Position of `bone`'s joint in the chest frame (relative to the chest joint), into out. */
 function inChest(fk: FKState, bone: number, out: Float32Array) {
@@ -74,15 +74,27 @@ test('the FK counter-rotation keeps the hand from swinging with the girdle', () 
 });
 
 test('the rhythm: no upward rotation in the 30 degree setting phase, then 1 rad of scapula per 3 rad of humerus, capped at 0.70', () => {
-  const inp = new Float64Array(3), out = new Float64Array(5);
+  const inp = new Float64Array(4), out = new Float64Array(5);
   for (const elev of [0, 0.2, SETTING_PHASE]) { inp[0] = elev; rhythmAngles(inp, out); assert.equal(out[RHYTHM.up], 0, `elev ${elev}`); }
   inp[0] = 1.0; rhythmAngles(inp, out); const u1 = out[RHYTHM.up];
   inp[0] = 2.0; rhythmAngles(inp, out); const u2 = out[RHYTHM.up];
   assert.ok(Math.abs((u2 - u1) - 0.33) < 1e-9, `slope ${u2 - u1}`);
   inp[0] = Math.PI; rhythmAngles(inp, out); assert.ok(Math.abs(out[RHYTHM.up] - 0.70) < 1e-12, `overhead up ${out[RHYTHM.up]}`);
-  // Protraction: forward reach protracts (capped 0.24), reaching back retracts (capped -0.14), winging follows.
-  inp[0] = Math.PI / 2; inp[1] = 1; rhythmAngles(inp, out); assert.ok(Math.abs(out[RHYTHM.prot] - 0.24) < 1e-12 && Math.abs(out[RHYTHM.wing] - 0.35 * 0.24) < 1e-12, `prot ${out[RHYTHM.prot]} wing ${out[RHYTHM.wing]}`);
-  inp[1] = -1; rhythmAngles(inp, out); assert.ok(Math.abs(out[RHYTHM.prot] + 0.14) < 1e-12, `retraction ${out[RHYTHM.prot]}`);
+  // Protraction: a still forward reach protracts by PROT_REACH of the section 1.4 term, reaching back retracts,
+  // winging follows.
+  inp[0] = Math.PI / 2; inp[1] = 1; rhythmAngles(inp, out);
+  assert.ok(Math.abs(out[RHYTHM.prot] - PROT_REACH * 0.24) < 1e-12 && Math.abs(out[RHYTHM.wing] - 0.35 * PROT_REACH * 0.24) < 1e-12, `prot ${out[RHYTHM.prot]} wing ${out[RHYTHM.wing]}`);
+  inp[1] = -1; rhythmAngles(inp, out); assert.ok(Math.abs(out[RHYTHM.prot] + PROT_REACH * 0.14) < 1e-12, `retraction ${out[RHYTHM.prot]}`);
+  // The sagittal swing adds PROT_SWING per unit, forward protracting, and the sum keeps the -0.14 to 0.24 range.
+  inp[1] = 0; inp[3] = 0.2; rhythmAngles(inp, out); assert.ok(Math.abs(out[RHYTHM.prot] - PROT_SWING * 0.2) < 1e-12, `swing ${out[RHYTHM.prot]}`);
+  inp[1] = 1; inp[3] = 1; rhythmAngles(inp, out); assert.equal(out[RHYTHM.prot], 0.24);
+  inp[1] = -1; inp[3] = -1; rhythmAngles(inp, out); assert.equal(out[RHYTHM.prot], -0.14);
+  // Monotone in fwd and in swing.
+  let last = -Infinity;
+  for (let k = -10; k <= 10; k++) { inp[1] = k / 10; inp[3] = 0; rhythmAngles(inp, out); assert.ok(out[RHYTHM.prot] >= last, `fwd ${k / 10}`); last = out[RHYTHM.prot]; }
+  last = -Infinity;
+  for (let k = -10; k <= 10; k++) { inp[1] = 0.5; inp[3] = k / 10; rhythmAngles(inp, out); assert.ok(out[RHYTHM.prot] >= last, `swing ${k / 10}`); last = out[RHYTHM.prot]; }
+  inp[3] = 0;
   // Elevation from load and overhead reach, tilt posterior overhead and anterior under load, all clamped.
   inp[0] = 0; inp[1] = 0; inp[2] = 1; rhythmAngles(inp, out);
   assert.ok(Math.abs(out[RHYTHM.shrug] - 0.10) < 1e-12 && Math.abs(out[RHYTHM.tilt] - 0.06) < 1e-12, `loaded shrug ${out[RHYTHM.shrug]} tilt ${out[RHYTHM.tilt]}`);
@@ -91,18 +103,42 @@ test('the rhythm: no upward rotation in the 30 degree setting phase, then 1 rad 
 });
 
 test('an FK arm raised overhead rotates the scapula upward; hanging, it does not', () => {
-  const st = createGirdle(), o = new Float64Array(8);
+  const st = createGirdle(), o = new Float64Array(9);
   const hang = standing(); probeRhythm(hang.v, st, 0, o);
   // The bind humerus leans 0.154 rad out of vertical (its forearm joint sits forward and outward of the shoulder).
   assert.ok(o[0] < 0.16 && o[3 + RHYTHM.up] === 0, `hanging elev ${o[0]}`);
   const raised = standing(); raised.v[B.uarmL * 3] = -2.6; probeRhythm(raised.v, st, 0, o);  // +X swings a hanging arm back
   assert.ok(o[0] > 2.4 && o[3 + RHYTHM.up] > 0.6, `raised elev ${o[0]}, up ${o[3 + RHYTHM.up]}`);
   const forward = standing(); forward.v[B.uarmR * 3] = -Math.PI / 2; probeRhythm(forward.v, st, 1, o);
-  assert.ok(Math.abs(o[0] - Math.PI / 2) < 0.1 && o[1] > 0.98 && o[3 + RHYTHM.prot] > 0.23, `forward elev ${o[0]} fwd ${o[1]}`);
+  assert.ok(Math.abs(o[0] - Math.PI / 2) < 0.1 && o[1] > 0.98, `forward elev ${o[0]} fwd ${o[1]}`);
+  // A fresh state has no stride mean yet: no swing, the reach term alone.
+  assert.ok(o[8] === 0 && o[3 + RHYTHM.prot] > PROT_REACH * 0.24 - 0.01, `forward swing ${o[8]}, prot ${o[3 + RHYTHM.prot]}`);
+});
+
+test('protraction follows the sagittal swing about the slow stride mean, then settles back to the reach term', () => {
+  const st = createGirdle(), o = new Float64Array(9), DT = 1 / 60;
+  // Hanging for 5 half-lives: the mean is the hanging arm.
+  for (let f = 0; f < 5 * SWING_HALF_LIFE / DT; f++) shoulderRhythm(standing().v, st, 0, 0, 1, DT);
+  const fwd = standing(); fwd.v[B.uarmL * 3] = -0.6; fwd.v[B.uarmR * 3] = 0.6;   // left swung forward, right back
+  probeRhythm(fwd.v, st, 0, o); const swingF = o[8], protF = o[3 + RHYTHM.prot];
+  probeRhythm(fwd.v, st, 1, o); const swingB = o[8], protB = o[3 + RHYTHM.prot];
+  assert.ok(swingF > 0.5 && swingB < -0.5, `swing forward ${swingF}, back ${swingB}`);
+  assert.ok(protF > 0.15 && protB < -0.1, `prot forward ${protF}, back ${protB}`);
+  // Held there, the mean catches up and only the reach term is left.
+  for (let f = 0; f < 10 * SWING_HALF_LIFE / DT; f++) { const p = standing(); p.v[B.uarmL * 3] = -0.6; p.v[B.uarmR * 3] = 0.6; shoulderRhythm(p.v, st, 0, 0, 1, DT); }
+  probeRhythm(fwd.v, st, 0, o);
+  assert.ok(Math.abs(o[8]) < 0.01 && o[3 + RHYTHM.prot] < protF - 0.1, `held forward: swing ${o[8]}, prot ${o[3 + RHYTHM.prot]}`);
+  // Raising the arm overhead in small steps never jumps the swing (no branch cut at the vertical).
+  resetGirdle(st); let prev = NaN;
+  for (let f = 0; f <= 300; f++) {
+    const p = standing(); p.v[B.uarmL * 3] = -Math.PI * f / 300;
+    probeRhythm(p.v, st, 0, o); if (f > 0) assert.ok(Math.abs(o[8] - prev) < 0.05, `step ${f}: swing ${prev} to ${o[8]}`);
+    prev = o[8]; shoulderRhythm(p.v, st, 0, 0, 1, DT);
+  }
 });
 
 test('an IK arm reads its humerus in the chest frame through the conjugate of the trunk rotation', () => {
-  const st = createGirdle(), o = new Float64Array(8), gh = new Float32Array(3), fwd = new Float32Array(3);
+  const st = createGirdle(), o = new Float64Array(9), gh = new Float32Array(3), fwd = new Float32Array(3);
   for (const pitch of [0, 0.6, 1.34]) {
     const p = standing();
     p.v[B.hips * 3] = pitch * 0.7; p.v[B.spine * 3] = pitch * 0.2; p.v[B.chest * 3] = pitch * 0.1; p.v[B.chest * 3 + 1] = 0.2;
@@ -174,17 +210,12 @@ test('GK-2 (vertical): walking at 1.2 m/s the shoulder joint travels at least 10
   }
 });
 
-test('GK-2 (fore and aft) is not met yet: the section 1.4 protraction saturates on the knuckle walk, and may not travel less than it does now', () => {
-  // The gate is at least 25 mm. The walk clip pitches the trunk 1.34 rad forward, so in the chest frame the humerus
-  // stays near horizontal and forward through the whole stride (elev 0.98 to 1.74, fwd 0.83 to 1.00), where
-  // prot = 0.24 fwd sin(min(elev, PI/2)) is at its flat top: it swings only 0.166 to 0.240 rad, about 12 mm of
-  // clavicle travel. The plan's "about 38 mm" assumes a humerus sweeping through fwd; meeting the gate needs a change
-  // to the equation (protraction from the sagittal swing about the stride's mean) or to the clip, not to this module.
-  // When this starts to fail the gate is met: replace it with the 25 mm assertion.
+test('GK-2 (fore and aft): walking at 1.2 m/s the shoulder joint travels at least 25 mm fore and aft relative to the chest', () => {
+  // The trunk pitch keeps the humerus forward in the chest frame all stride, so the reach term barely moves; the
+  // swing about the stride mean carries the travel.
   for (let l = 0; l < 2; l++) {
     const fore = travel.girdle[l * 2];
-    assert.ok(fore >= 10, `${l ? 'right' : 'left'} shoulder: ${fore.toFixed(1)} mm fore and aft, under the 10 mm floor`);
-    assert.ok(fore < 25, `${l ? 'right' : 'left'} shoulder now travels ${fore.toFixed(1)} mm: GK-2 is met, assert the gate itself`);
+    assert.ok(fore >= 25, `${l ? 'right' : 'left'} shoulder: ${fore.toFixed(1)} mm fore and aft (at least 25)`);
   }
 });
 
