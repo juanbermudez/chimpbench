@@ -1,15 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import v8 from 'node:v8';
+import vm from 'node:vm';
+import { build } from 'vite';
 import * as T from 'three/webgpu';
 import { float, ivec2, positionWorld, texture, textureLoad, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import {
-  IMPOSTOR_CAP_BYTES, IMPOSTOR_GRID, compressedArrayBytes, createCrownImpostors, createFallbackImpostorMaps,
-  fallbackImpostorBytes, foldOct01, frameDirection, frameUV, impostorActive, impostorBytes, impostorFade,
-  octDecodeY, octEncodeY, viewBlend,
+  IMPOSTOR_CAP_BYTES, IMPOSTOR_GRID, IMPOSTOR_GUARD, IMPOSTOR_POLE_Y, IMPOSTOR_SIZE, IMPOSTOR_TILE, compressedArrayBytes,
+  createCrownImpostors, createFallbackImpostorMaps, decodeHeight, fallbackImpostorBytes, foldCell, foldOct01, frameBasis,
+  frameDirection, frameUV, impostorActive, impostorBytes, impostorFade, octDecodeY, octEncodeY, tileUV, viewBlend,
 } from '../src/render/webgpu/impostors';
 import {
-  CAUSTIC_MAX, CAUSTIC_MIN, CAUSTIC_SIZE, CAUSTIC_TILE_BYTES, FLOW_CHART_BYTES, FLOW_CHART_CELL_M, FLOW_CHART_SIZE,
+  CAUSTIC_MAX, CAUSTIC_MIN, CAUSTIC_SIZE, CAUSTIC_TILE_BYTES, FLOW_CHART_BITS_BYTES, FLOW_CHART_BYTES, FLOW_CHART_CELL_M,
+  FLOW_CHART_SIZE, causticApply, flowChartOrigin,
   FLOW_SPEED_CAP, FlowChart, LAP_MAX_M, REFRACT_UV_CAP, SPECULAR_CAP, TANNIN_INSCATTER, WATER_F0,
   advectionWeights, buildCausticTile, capSpecular, causticFade, causticNode, causticRaw, clampRefractOffset,
   createCausticTexture, createOpaqueSnapshot, createStreamMaterial, createStreamSSR, decodeCaustic, fresnelWater,
@@ -72,33 +78,112 @@ test('octahedral poles and seams are exact and continuous', () => {
   }
 });
 
-test('8×8 view grid blends 3 neighbours with unit barycentric weights', () => {
-  const o = new Array(9).fill(0);
-  for (let i = 0; i <= 70; i++) for (let j = 0; j <= 70; j++) {
-    const u = i / 70, v = j / 70;
+// Read-only twin of Sol's bake (`scripts/assets/kibale-impostors.ts` octDirection, `kibale-botany.ts` basis).
+function solOctDirection(u: number, v: number): number[] {
+  const x = 2 * u - 1, z = 2 * v - 1, y = 1 - Math.abs(x) - Math.abs(z);
+  const p = y >= 0 ? [x, y, z] : [(1 - Math.abs(z)) * Math.sign(x || 1), y, (1 - Math.abs(x)) * Math.sign(z || 1)];
+  const l = Math.hypot(p[0], p[1], p[2]);
+  return [p[0] / l, p[1] / l, p[2] / l];
+}
+function solBasis(d: number[]): number[] {
+  const up0 = Math.abs(d[1]) > 0.9 ? [0, 0, 1] : [0, 1, 0];
+  const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const unit = (a: number[]) => { const l = Math.hypot(a[0], a[1], a[2]); return [a[0] / l, a[1] / l, a[2] / l]; };
+  const right = unit(cross(up0, d));
+  return [...right, ...unit(cross(d, right))];
+}
+const blendDirection = (u: number, v: number, out: number[]) => {
+  const o = new Array(9).fill(0), d = [0, 0, 0];
+  viewBlend(u, v, o);
+  out[0] = out[1] = out[2] = 0;
+  for (let k = 0; k < 3; k++) {
+    frameDirection(o[2 * k], o[2 * k + 1], d);
+    for (let c = 0; c < 3; c++) out[c] += o[6 + k] * d[c];
+  }
+  const l = Math.hypot(out[0], out[1], out[2]);
+  for (let c = 0; c < 3; c++) out[c] /= l;
+  return out;
+};
+
+test('all 64 view centres match the Sol bake: direction, basis and unit weight', () => {
+  const o = new Array(9).fill(0), d = [0, 0, 0], b = [0, 0, 0, 0, 0, 0];
+  let upper = 0, lower = 0, equator = 0, poles = 0;
+  for (let iy = 0; iy < IMPOSTOR_GRID; iy++) for (let ix = 0; ix < IMPOSTOR_GRID; ix++) {
+    const u = (ix + 0.5) / 8, v = (iy + 0.5) / 8, sol = solOctDirection(u, v);
+    frameDirection(ix, iy, d);
+    const err = Math.acos(Math.min(1, d[0] * sol[0] + d[1] * sol[1] + d[2] * sol[2]));
+    assert.ok(err <= 1e-6, `centre ${ix},${iy} direction error ${err}`);
+    frameBasis(d[0], d[1], d[2], b);
+    const sb = solBasis(sol);
+    for (let c = 0; c < 6; c++) close(b[c], sb[c], 1e-9, `centre ${ix},${iy} basis ${c}`);
     viewBlend(u, v, o);
-    const sum = o[6] + o[7] + o[8];
-    close(sum, 1, 1e-12, 'Σw');
-    let ru = 0, rv = 0;
+    assert.equal(o[0], ix, `centre ${ix},${iy} column`); assert.equal(o[1], iy, `centre ${ix},${iy} row`);
+    close(o[6], 1, 1e-12, `centre ${ix},${iy} has full weight`);
+    if (sol[1] > 1e-12) upper++; else if (sol[1] < -1e-12) lower++; else equator++;
+    if (Math.abs(sol[1]) > IMPOSTOR_POLE_Y) poles++;
+    // An on-axis ray through the centre lands mid-image, −up is image +y.
+    const out = [0, 0, 0, 0];
+    frameUV(d[0] * 5 + b[3] * 0.2, d[1] * 5 + b[4] * 0.2, d[2] * 5 + b[5] * 0.2, -d[0], -d[1], -d[2], ix, iy, 0, out);
+    close(out[0], 0.5, 1e-9, 'image u'); close(out[1], 0.4, 1e-9, 'image v runs along −up');
+    assert.equal(out[2], 1, 'valid'); assert.equal(out[3], 1, 'inside');
+    frameUV(-d[0] * 5, -d[1] * 5, -d[2] * 5, d[0], d[1], d[2], ix, iy, 0, out);
+    assert.equal(out[2], 0, 'ray leaving the view face is an invalid back projection');
+  }
+  assert.deepEqual([upper, equator, lower], [24, 16, 24], 'both hemispheres and the equator ring');
+  assert.ok(poles > 0, 'some centres take the pole basis');
+});
+
+test('view blend folds over octahedral edges and corners with unit weights', () => {
+  const o = new Array(9).fill(0), f = [0, 0];
+  for (let i = 0; i <= 64; i++) for (let j = 0; j <= 64; j++) {
+    const u = i / 64, v = j / 64;
+    viewBlend(u, v, o);
+    close(o[6] + o[7] + o[8], 1, 1e-12, 'Σw');
     for (let k = 0; k < 3; k++) {
       assert.ok(o[6 + k] >= -1e-12, 'non-negative weight');
-      assert.ok(o[2 * k] >= 0 && o[2 * k] < IMPOSTOR_GRID && o[2 * k + 1] >= 0 && o[2 * k + 1] < IMPOSTOR_GRID, 'in grid');
-      ru += o[6 + k] * o[2 * k] / 7; rv += o[6 + k] * o[2 * k + 1] / 7;
+      assert.ok(Number.isInteger(o[2 * k]) && o[2 * k] >= 0 && o[2 * k] < 8 && o[2 * k + 1] >= 0 && o[2 * k + 1] < 8, 'folded into grid');
     }
-    close(ru, u, 1e-12, 'barycentric u'); close(rv, v, 1e-12, 'barycentric v');
+  }
+  assert.deepEqual(foldCell(-1, 2, f), [0, 5], 'left edge reflects and reverses the row');
+  assert.deepEqual(foldCell(8, 6, f), [7, 1], 'right edge');
+  assert.deepEqual(foldCell(3, -1, f), [4, 0], 'top edge reflects and reverses the column');
+  assert.deepEqual(foldCell(-1, -1, f), [7, 7], 'corner folds both axes');
+  assert.deepEqual(foldCell(8, 8, f), [0, 0], 'opposite corner');
+  // Paired seam approaches: (0, v) and (0, 1 − v) are one direction, and so is the blend.
+  const a = [0, 0, 0], b = [0, 0, 0], c = [0, 0, 0];
+  for (const v of [0.03, 0.2, 0.41, 0.5, 0.66, 0.97]) for (const [x0, x1] of [[0, 0], [1, 1]]) {
+    blendDirection(x0, v, a); blendDirection(x1, 1 - v, b);
+    for (let k = 0; k < 3; k++) close(a[k], b[k], 1e-9, `seam u=${x0} v=${v}`);
+    blendDirection(Math.abs(x0 - 1e-7), v, c);
+    for (let k = 0; k < 3; k++) close(a[k], c[k], 1e-5, `seam approach u=${x0} v=${v}`);
+    blendDirection(v, x0, a); blendDirection(1 - v, x1, b);
+    for (let k = 0; k < 3; k++) close(a[k], b[k], 1e-9, `seam v=${x0} u=${v}`);
+  }
+  // Both hemispheres blend continuously across the equator diamond.
+  const e = [0, 0];
+  for (const ph of [0.2, 1.9, 3.3, 5.1]) {
+    octEncodeY(Math.cos(ph), 1e-7, Math.sin(ph), e); blendDirection(e[0], e[1], a);
+    octEncodeY(Math.cos(ph), -1e-7, Math.sin(ph), e); blendDirection(e[0], e[1], b);
+    for (let k = 0; k < 3; k++) close(a[k], b[k], 1e-5, `equator ${ph}`);
   }
 });
 
-test('frame projection centres on-axis rays and rejects back projections', () => {
-  const d = [0, 0, 0], out = [0, 0, 0, 0];
-  for (const [ix, iy] of [[3, 4], [0, 3], [7, 7], [5, 1]]) {
-    frameDirection(ix, iy, d);
-    frameUV(d[0] * 5, d[1] * 5, d[2] * 5, -d[0], -d[1], -d[2], ix, iy, 0, 0.01, out);
-    close(out[0], 0.5, 1e-9, 'u'); close(out[1], 0.5, 1e-9, 'v');
-    assert.equal(out[2], 1, 'valid'); assert.equal(out[3], 1, 'inside');
-    frameUV(-d[0] * 5, -d[1] * 5, -d[2] * 5, d[0], d[1], d[2], ix, iy, 0, 0.01, out);
-    assert.equal(out[2], 0, 'ray leaving the frame face is an invalid back projection');
+test('tile mapping keeps the inner image and every sampled mip inside its guard', () => {
+  for (const tier of ['high', 'smooth'] as const) {
+    const tile = IMPOSTOR_TILE[tier], guard = IMPOSTOR_GUARD[tier];
+    assert.equal(IMPOSTOR_SIZE[tier], tile * 8);
+    close(tileUV(0.5, tile, guard, 0), 0.5, 1e-12, `${tier} centre`);
+    close(tileUV(0, tile, guard, 0), guard / tile, 1e-12, `${tier} image edge sits on the guard`);
+    close(tileUV(1, tile, guard, 0), 1 - guard / tile, 1e-12, `${tier} far image edge`);
+    for (let lod = 0; lod <= 3; lod += 0.25) {
+      const level = Math.ceil(lod), texels = tile >> level, half = 0.5 / texels;
+      for (const img of [-0.2, 0, 1, 1.3]) {
+        const t = tileUV(img, tile, guard, lod);
+        assert.ok(t >= half - 1e-12 && t <= 1 - half + 1e-12, `${tier} lod ${lod} stays half a mip-${level} texel inside`);
+      }
+    }
   }
+  assert.equal(decodeHeight(0.5), 0); assert.equal(decodeHeight(0), 1); assert.equal(decodeHeight(1), -1);
 });
 
 test('impostor ledger, band and fallback maps', () => {
@@ -140,6 +225,7 @@ const obstacles: StreamObstacles = {
   logs: new Float32Array([6, -1.5, 6.5, -0.5, 0.15]), logCount: 1,
   pools: new Float32Array(0), poolCount: 0,
 };
+const noObstacles: StreamObstacles = { stones: new Float32Array(0), stoneCount: 0, logs: new Float32Array(0), logCount: 0, pools: new Float32Array(0), poolCount: 0 };
 const ORIGIN = -16;
 const texel = (chart: FlowChart, x: number, z: number) => {
   const i = Math.floor((x - ORIGIN) / FLOW_CHART_CELL_M), j = Math.floor((z - ORIGIN) / FLOW_CHART_CELL_M);
@@ -191,6 +277,73 @@ test('flow chart wake streaks downstream, pressure upstream, deterministic and a
   for (const k of [near.k, far.k, up.k]) for (let c = 0; c < 4; c++) assert.equal(half[k + c], T.DataUtils.toHalfFloat(data[k + c]));
   assert.equal(chart.texture.type, T.HalfFloatType);
   assert.equal(FLOW_CHART_BYTES, 524_288);
+  chart.dispose();
+});
+
+test('flow chart caps open channel ends, keeps disconnected spans and marks dry beds', () => {
+  const chart = new FlowChart();
+  // Audit case: one segment x −1..+1, half-width 0.5 m. (15.0625, 0.0625) must be dry, not +0.4375 m wet.
+  const short: StreamSpline = { count: 2, x: new Float32Array([-1, 1]), z: new Float32Array(2), halfWidth: new Float32Array([0.5, 0.5]), speed: new Float32Array([1, 1]) };
+  chart.build(short, noObstacles, ORIGIN, ORIGIN);
+  const far = texel(chart, 15.0625, 0.0625);
+  assert.ok(far.sd <= 0 && far.vx === 0 && far.vz === 0, `beyond the open end is dry (${far.sd})`);
+  close(texel(chart, 1.3125, 0.0625).sd, 0.5 - Math.hypot(0.3125, 0.0625), 1e-6, 'round cap distance');
+  assert.ok(texel(chart, 0.0625, 0.0625).sd > 0.4, 'centre stays wet');
+  // Two spans with no channel between samples 1 and 2.
+  const spans: StreamSpline = { count: 4, x: new Float32Array([-12, -6, 6, 12]), z: new Float32Array(4), halfWidth: new Float32Array(4).fill(1),
+    speed: new Float32Array(4).fill(0.5), connected: new Uint8Array([1, 0, 1]) };
+  chart.build(spans, noObstacles, ORIGIN, ORIGIN);
+  assert.ok(texel(chart, 0.0625, 0.0625).sd <= 0, 'gap between disconnected spans is dry');
+  assert.ok(texel(chart, -9.0625, 0.0625).sd > 0 && texel(chart, 9.0625, 0.0625).sd > 0, 'both spans wet');
+  // A depth grid shallower than 1.5 cm forces the bed dry.
+  const depth = new Float32Array(FLOW_CHART_SIZE * FLOW_CHART_SIZE).fill(0.3);
+  const t = texel(chart, -9.0625, 0.0625);
+  depth[t.k / 4] = 0.01;
+  chart.build(spans, noObstacles, ORIGIN, ORIGIN, depth);
+  assert.ok(chart.data[t.k + 2] <= 0, 'shallow bed is dry');
+  assert.ok(texel(chart, -9.1875, 0.0625).sd > 0, 'neighbour stays wet');
+  chart.dispose();
+});
+
+test('stream bitset separates channel water from pools', () => {
+  const chart = new FlowChart();
+  const pool: StreamObstacles = { ...noObstacles, pools: new Float32Array([0, 0, 8]), poolCount: 1 };
+  const poolStone: StreamObstacles = { ...obstacles, pools: pool.pools, poolCount: 1 };
+  const none: StreamSpline = { count: 0, x: new Float32Array(0), z: new Float32Array(0), halfWidth: new Float32Array(0), speed: new Float32Array(0) };
+  chart.build(none, pool, ORIGIN, ORIGIN);
+  let wet = 0, members = 0;
+  for (let k = 0; k < chart.data.length; k += 4) wet += +(chart.data[k + 2] > 0);
+  for (const w of chart.bits) members += w;
+  assert.ok(wet > 10_000, `pool-only chart has open water (${wet})`);
+  assert.equal(members, 0, 'pool-only chart has no stream members');
+  assert.equal(chart.bits.byteLength, FLOW_CHART_BITS_BYTES);
+  assert.equal(FLOW_CHART_BITS_BYTES, 8192);
+  chart.build(straightStream(0.8), poolStone, ORIGIN, ORIGIN);
+  const i = (x: number) => Math.floor((x - ORIGIN) / FLOW_CHART_CELL_M);
+  assert.equal(chart.isStream(i(-12), i(0.06)), true, 'channel texel is stream');
+  assert.equal(chart.isStream(i(0.06), i(5.06)), false, 'pool texel off the channel is not stream');
+  assert.ok(texel(chart, 0.06, 5.06).sd > 0, 'pool texel is still open water');
+  assert.equal(chart.isStream(i(0.06), i(0.06)), false, 'stone footprint is not stream');
+  assert.equal(chart.isStream(-1, 3), false, 'outside the chart');
+  assert.equal(flowChartOrigin(0), -16);
+  assert.equal(flowChartOrigin(5.01), (40 - 128) * 0.125, 'E4 absolute lattice');
+  chart.dispose();
+});
+
+test('flow chart rebuilds only on change and allocates nothing when warm', () => {
+  const chart = new FlowChart(), spline = straightStream(0.8);
+  assert.equal(chart.update(spline, obstacles, ORIGIN, ORIGIN, 1), true);
+  assert.equal(chart.update(spline, obstacles, ORIGIN, ORIGIN, 1), false, 'same origin and geometry skips');
+  assert.equal(chart.update(spline, obstacles, ORIGIN + 0.125, ORIGIN, 1), true, 'new origin rebuilds');
+  assert.equal(chart.update(spline, obstacles, ORIGIN + 0.125, ORIGIN, 2), true, 'new geometry version rebuilds');
+  v8.setFlagsFromString('--expose-gc');
+  const gc = vm.runInNewContext('gc') as () => void;
+  for (let n = 0; n < 40; n++) chart.build(spline, obstacles, ORIGIN, ORIGIN);
+  gc();
+  const before = process.memoryUsage().heapUsed;
+  for (let n = 0; n < 6; n++) chart.build(spline, obstacles, ORIGIN, ORIGIN);
+  const grown = process.memoryUsage().heapUsed - before;
+  assert.ok(grown < 256 * 1024, `warm rebuilds grew the heap by ${grown} B over 6 builds`);
   chart.dispose();
 });
 
@@ -262,6 +415,16 @@ test('caustic tile is periodic, unit mean and clamped', () => {
   assert.equal(causticFade(0), 0);
   close(causticFade(0.08), 1, 1e-12, 'full at 8 cm');
   assert.equal(causticFade(0.85), 0);
+});
+
+test('caustics: dry support returns exactly 1 and the gate applies once', () => {
+  assert.equal(causticApply(1.6, 0.08, 1, 0), 1, 'dry 8 cm bed is untouched');
+  assert.equal(causticApply(0.3, 0.3, 1, 0), 1, 'dry at any depth');
+  assert.equal(causticApply(1.6, 0, 1, 1), 1, 'zero depth');
+  assert.equal(causticApply(1.6, 0.3, 0, 1), 1, 'fully shadowed');
+  const lit = causticApply(1.6, 0.3, 1, 1), half = causticApply(1.6, 0.3, 0.5, 1);
+  assert.ok(lit > 1 && lit <= CAUSTIC_MAX, `lit caustic ${lit}`);
+  close(half - 1, (lit - 1) * 0.5, 1e-12, 'gate scales the blend linearly, once');
 });
 
 test('SSR hit words pack two 16-bit UVs and reserve all ones for a miss', () => {
@@ -356,7 +519,7 @@ test('WGSL builder keeps every E3 stage within 6 samplers and 16 textures', () =
   const ssrTarget = new T.RenderTarget(960, 600, { type: T.UnsignedByteType, magFilter: T.NearestFilter, minFilter: T.NearestFilter });
   const slopes = new T.DataTexture(new Uint8Array(16 * 16 * 4), 16, 16);
   slopes.magFilter = T.LinearFilter; slopes.minFilter = T.LinearFilter; slopes.wrapS = slopes.wrapT = T.RepeatWrapping;
-  const chart = new FlowChart(), caustics = createCausticTexture();
+  const chart = new FlowChart(), caustics = createCausticTexture(), waterSamplers: number[] = [];
   for (const tier of ['high', 'smooth'] as const) {
     const { material } = createStreamMaterial({ light, tier, snapshot: snapshot.texture, slopes, chart,
       ssr: tier === 'high' ? ssrTarget.texture : null, time: float(1), level: float(0.32), bedHeight: float(0.1),
@@ -364,7 +527,9 @@ test('WGSL builder keeps every E3 stage within 6 samplers and 16 textures', () =
       fallbackDistance: float(1), poolMask: float(1), sheltered: float(0), canopyVisibility: float(0.6), caustics });
     const water = bindings(renderer, new T.Mesh(new T.PlaneGeometry(), material), material);
     within(water.vertex, `water ${tier} vertex`); within(water.fragment, `water ${tier} fragment`);
-    assert.equal(water.fragment.samplers, 5, `water ${tier}: snapshot, slope, flow, PMREM, fog`);
+    assert.equal(water.fragment.samplers, tier === 'high' ? 6 : 5,
+      `water ${tier}: snapshot, slope, flow, PMREM, fog${tier === 'high' ? ', bridge SH' : ''}`);
+    waterSamplers.push(water.fragment.samplers);
   }
   const ssr = createStreamSSR({ tier: 'high', width: 1920, height: 1200, snapshot: snapshot.texture, chart, level: 0.32 })!;
   const ssrStage = bindings(renderer, new T.QuadMesh(ssr.material), ssr.material);
@@ -373,22 +538,310 @@ test('WGSL builder keeps every E3 stage within 6 samplers and 16 textures', () =
   const snap = createOpaqueSnapshot({ width: 1920, height: 1200, reversedDepth: true });
   const snapStage = bindings(renderer, new T.QuadMesh(snap.material), snap.material);
   within(snapStage.fragment, 'snapshot fragment');
-  assert.equal(snapStage.fragment.samplers, 0, 'snapshot downsample is load-only');
+  assert.equal(snapStage.fragment.samplers, 0, 'snapshot downsample is load-only with nearest placeholders');
+  const scene = new T.RenderTarget(1920, 1200, { type: T.HalfFloatType, depthTexture: new T.DepthTexture(1920, 1200) });
+  snap.setSources(scene.texture, scene.depthTexture!);
+  const boundStage = bindings(renderer, new T.QuadMesh(snap.material), snap.material);
+  within(boundStage.fragment, 'snapshot fragment (bound)');
+  assert.ok(boundStage.fragment.samplers <= 1, `bound linear source adds at most one sampler (${boundStage.fragment.samplers})`);
   assert.equal(snap.bytes, 4_608_000);
   const cm = new T.MeshBasicNodeMaterial();
   cm.colorNode = vec3(causticNode({ tile: caustics, bed: positionWorld, depth: float(0.3), keyDir: light.keyDir,
-    slope: vec2(0, 0), time: float(0), gate: float(1), tier: 'high' }));
+    slope: vec2(0, 0), time: float(0), gate: float(1), wet: float(1), tier: 'high' }));
   const causticStage = bindings(renderer, new T.Mesh(new T.PlaneGeometry(), cm), cm);
   assert.equal(causticStage.fragment.samplers, 0, 'caustic projection is samplerless');
   console.log(`[e3-optics] samplers/textures: impostor ${crown.fragment.samplers}/${crown.fragment.textures}, ` +
-    `ssr ${ssrStage.fragment.samplers}/${ssrStage.fragment.textures}, snapshot ${snapStage.fragment.samplers}/${snapStage.fragment.textures}, ` +
+    `water high/smooth ${waterSamplers.join('/')}, ssr ${ssrStage.fragment.samplers}/${ssrStage.fragment.textures}, ` +
+    `snapshot ${snapStage.fragment.samplers}→${boundStage.fragment.samplers} bound, ` +
     `caustic ${causticStage.fragment.samplers}/${causticStage.fragment.textures}`);
   crowns.dispose(); maps.albedoCoverage.dispose(); maps.normalDepth.dispose();
-  snapshot.dispose(); ssrTarget.dispose(); ssr.dispose(); snap.dispose(); chart.dispose(); caustics.dispose(); slopes.dispose();
+  snapshot.dispose(); scene.dispose(); ssrTarget.dispose(); ssr.dispose(); snap.dispose(); chart.dispose(); caustics.dispose(); slopes.dispose();
 });
 
 test('E3 optics sources use no Math.random', () => {
   for (const file of ['src/render/webgpu/impostors.ts', 'src/render/webgpu/stream-optics.ts']) {
     assert.doesNotMatch(readFileSync(new URL('../' + file, import.meta.url), 'utf8'), /Math\.random/, file);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Opt-in Chrome WebGPU check (E3_WEBGPU=1): compile every E3 module and run
+// short functional readbacks. No timing loops.
+// ---------------------------------------------------------------------------
+
+const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const playwright = homedir() + '/.cache/chimpbench/playwright/node_modules/playwright-core/index.mjs';
+
+const gpuEntry = `
+import * as T from 'three/webgpu';
+import { float, ivec2, screenCoordinate, texture, textureLoad, uniform, vec2, vec3, vec4 } from 'three/tsl';
+import { createCrownImpostors, createFallbackImpostorMaps, crownImpostorNodes, crownWGSL, octDecodeY,
+  productionImpostorMaps } from '../src/render/webgpu/impostors';
+import { FlowChart, causticNode, createCausticTexture, createOpaqueSnapshot, createStreamMaterial, createStreamSSR,
+  sampleFlowChart, streamMember } from '../src/render/webgpu/stream-optics';
+
+function bridge() {
+  const make = (filter) => {
+    const t = new T.DataTexture(new Uint8Array(16 * 16 * 4).fill(160), 16, 16);
+    t.magFilter = filter; t.minFilter = filter; t.needsUpdate = true;
+    return t;
+  };
+  const sh = make(T.LinearFilter), pmrem = make(T.LinearFilter), fog = make(T.LinearFilter), cloud = make(T.NearestFilter);
+  return {
+    keyDir: uniform(new T.Vector3(0.3, 0.8, 0.2).normalize()), keyRadiance: uniform(new T.Vector3(3, 3, 2.8)),
+    keyVisibility: (p) => textureLoad(cloud, ivec2(p.xz.fract().mul(15))).x,
+    occlusion: () => vec4(0.5, 0.5, 1, 1),
+    irradiance: (_p, d) => texture(sh, d.xz.mul(0.5).add(0.5)).xyz,
+    reflection: (r) => texture(pmrem, r.xz.mul(0.5).add(0.5)).xyz,
+    air: (p) => vec4(texture(fog, p.xz.mul(0.01)).xyz.mul(0.02), 0.05),
+  };
+}
+const f32 = (a) => new Float32Array(a);
+const noObstacles = { stones: f32(0), stoneCount: 0, logs: f32(0), logCount: 0, pools: f32(0), poolCount: 0 };
+const line = (hw, x0 = -50, x1 = 50) => ({ count: 2, x: f32([x0, x1]), z: f32(2), halfWidth: f32([hw, hw]), speed: f32([0.6, 0.6]) });
+
+async function read(renderer, target, w, h) {
+  const px = await renderer.readRenderTargetPixelsAsync(target, 0, 0, w, h);
+  return Array.from(px);
+}
+function floatTarget(w, h) {
+  return new T.RenderTarget(w, h, { type: T.FloatType, format: T.RGBAFormat, depthBuffer: true,
+    magFilter: T.NearestFilter, minFilter: T.NearestFilter, generateMipmaps: false });
+}
+function quadInto(renderer, target, colorNode) {
+  const m = new T.NodeMaterial(); m.fragmentNode = colorNode;
+  const q = new T.QuadMesh(m);
+  renderer.setRenderTarget(target); q.render(renderer); renderer.setRenderTarget(null);
+  return m;
+}
+function sceneInto(renderer, target, scene, camera) {
+  renderer.setRenderTarget(target); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+}
+
+export async function probe() {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw Error('Chrome did not expose a WebGPU adapter');
+  const device = await adapter.requestDevice();
+  const problems = [], pending = [], counts = [], layouts = [];
+  device.onuncapturederror = e => { problems.push(e.error.message); };
+  const compile = device.createShaderModule.bind(device);
+  const layout = device.createPipelineLayout.bind(device), bind = device.createBindGroupLayout.bind(device);
+  const entries = new WeakMap();
+  device.createBindGroupLayout = d => { const r = bind(d); entries.set(r, d.entries); return r; };
+  device.createPipelineLayout = d => {
+    const slots = d.bindGroupLayouts.flatMap(g => entries.get(g) || []);
+    const vis = slots.filter(s => (s.visibility & GPUShaderStage.FRAGMENT) !== 0);
+    const samplers = vis.filter(s => s.sampler).length, sampled = vis.filter(s => s.texture).length;
+    layouts.push([samplers, sampled]);
+    if (samplers > 6 || sampled > 16) problems.push('fragment layout ' + samplers + ' samplers / ' + sampled + ' textures');
+    return layout(d);
+  };
+  device.createShaderModule = d => {
+    const code = d.code;
+    const samplers = (code.match(/:\\s*sampler(?:_comparison)?\\s*;/g) || []).length;
+    counts.push([d.label || '', samplers]);
+    const m = compile(d);
+    pending.push(m.getCompilationInfo().then(info => {
+      for (const msg of info.messages) if (msg.type === 'error') problems.push(msg.message + ' | ' + code.split('\\n')[msg.lineNum - 1]);
+    }));
+    return m;
+  };
+  const renderer = new T.WebGPURenderer({ device, antialias: false });
+  await renderer.init();
+  renderer.setSize(64, 64, false);
+  const light = bridge(), out = {};
+
+  // crown-64-center: octDecode and viewBlend at every cell centre. Float targets
+  // are 16 texels wide so each row meets WebGPU's 256-byte readback alignment.
+  const t8 = floatTarget(16, 8);
+  const uv8 = screenCoordinate.xy.floor().add(0.5).div(8);
+  quadInto(renderer, t8, vec4(crownWGSL.octDecode({ e: uv8 }), uv8.x));
+  const a = await read(renderer, t8, 16, 8);
+  const blend = crownWGSL.viewBlend({ e: uv8 });
+  quadInto(renderer, t8, vec4(uv8.y, blend.element(0).x, blend.element(0).y, blend.element(1).z));
+  const b = await read(renderer, t8, 16, 8);
+  let dirErr = 0, cellErr = 0, wErr = 0; const seen = new Set(); const d = [0, 0, 0];
+  for (let k = 0; k < 128; k++) {
+    if (k % 16 >= 8) continue;
+    const u = a[k * 4 + 3], v = b[k * 4];
+    octDecodeY(u, v, d);
+    dirErr = Math.max(dirErr, Math.hypot(a[k * 4] - d[0], a[k * 4 + 1] - d[1], a[k * 4 + 2] - d[2]));
+    cellErr = Math.max(cellErr, Math.abs(b[k * 4 + 1] - (u * 8 - 0.5)), Math.abs(b[k * 4 + 2] - (v * 8 - 0.5)));
+    wErr = Math.max(wErr, Math.abs(b[k * 4 + 3] - 1));
+    seen.add(b[k * 4 + 1] + ',' + b[k * 4 + 2]);
+  }
+  out.crown64 = { dirErr, cellErr, wErr, cells: seen.size };
+
+  // Crown compile (High and Smooth descriptors) and normal-NaN at eye offset (24, -70, 12).
+  const fb = createFallbackImpostorMaps(64);
+  const cam = new T.PerspectiveCamera(30, 1, 0.1, 500);
+  const centre = new T.Vector3(3, 20, -4);
+  cam.position.copy(centre).add(new T.Vector3(24, -70, 12)); cam.lookAt(centre); cam.updateMatrixWorld();
+  const t32 = floatTarget(32, 32);
+  for (const tier of ['high', 'smooth']) {
+    const crowns = createCrownImpostors({ light, maps: productionImpostorMaps(tier, fb.albedoCoverage, fb.normalDepth), time: float(1), capacity: 2 });
+    crowns.setCrown(0, centre.x, centre.y, centre.z, 6, 0.4, 3, 1, 0.2, 0.6, 0.2, 0.1, 0.5); crowns.commit(1);
+    const s = new T.Scene(); s.add(crowns.mesh); sceneInto(renderer, t32, s, cam); crowns.dispose();
+  }
+  const nodes = crownImpostorNodes({ light, maps: fb, time: float(1),
+    crown: uniform(new T.Vector4(centre.x, centre.y, centre.z, 6)), meta: uniform(new T.Vector4(0.4, 3, 1, 0.2)),
+    tint: uniform(new T.Vector4(0.6, 0.2, 0.1, 0.5)) });
+  // Raw fragment output: a colour node would clamp the downward (negative y) normals.
+  const nm = new T.NodeMaterial();
+  nm.positionNode = nodes.position; nm.fragmentNode = vec4(nodes.normal, nodes.weight.max(1e-3)); nm.side = T.DoubleSide;
+  const ns = new T.Scene(), nq = new T.Mesh(new T.PlaneGeometry(2, 2), nm); nq.frustumCulled = false; ns.add(nq);
+  sceneInto(renderer, t32, ns, cam);
+  const n = await read(renderer, t32, 32, 32);
+  let covered = 0, bad = 0;
+  for (let k = 0; k < 32 * 32; k++) {
+    if (n[k * 4 + 3] <= 0) continue;
+    covered++;
+    const len = Math.hypot(n[k * 4], n[k * 4 + 1], n[k * 4 + 2]);
+    if (!Number.isFinite(len) || Math.abs(len - 1) > 1e-3) { if (bad < 4) out.badSamples = [...(out.badSamples || []), n.slice(k * 4, k * 4 + 4)]; bad++; }
+  }
+  out.normals = { covered, bad };
+
+  // dry: caustics on dry support are exactly 1; wet support is lit.
+  const caustics = createCausticTexture(), t4 = floatTarget(16, 4);
+  const bed = vec3(screenCoordinate.x.mul(0.37), 0, screenCoordinate.y.mul(0.41));
+  const co = { tile: caustics, bed, keyDir: light.keyDir, slope: vec2(0, 0), time: float(2), gate: float(1), tier: 'high' };
+  quadInto(renderer, t4, vec4(causticNode({ ...co, depth: float(0.08), wet: float(0) }),
+    causticNode({ ...co, depth: float(0.3), wet: float(1) }), causticNode({ ...co, depth: float(0.3), wet: float(0) }), 1));
+  const c = await read(renderer, t4, 16, 4);
+  let dryOff = 0, wetMin = 9, wetMax = 0;
+  for (let k = 0; k < 64; k++) {
+    dryOff = Math.max(dryOff, Math.abs(c[k * 4] - 1), Math.abs(c[k * 4 + 2] - 1));
+    wetMin = Math.min(wetMin, c[k * 4 + 1]); wetMax = Math.max(wetMax, c[k * 4 + 1]);
+  }
+  out.dry = { dryOff, wetMin, wetMax };
+
+  // channel-end: the GPU chart and stream bitset agree that an open end is dry.
+  const chart = new FlowChart();
+  chart.build({ count: 2, x: f32([-1, 1]), z: f32(2), halfWidth: f32([0.5, 0.5]), speed: f32([1, 1]) }, noObstacles, -16, -16);
+  const farQ = vec2(15.0625, 0.0625), midQ = vec2(0.0625, 0.0625);
+  quadInto(renderer, t4, vec4(sampleFlowChart(chart, farQ, vec2(0, 0), float(-1)).distance, streamMember(chart, farQ),
+    sampleFlowChart(chart, midQ, vec2(0, 0), float(-1)).distance, streamMember(chart, midQ)));
+  const e = await read(renderer, t4, 16, 4);
+  out.channelEnd = { far: e[0], farMember: e[1], mid: e[2], midMember: e[3] };
+
+  // Snapshot pass (bound linear source) and a constant Z = 7 snapshot for SSR and refraction.
+  const view = new T.PerspectiveCamera(50, 128 / 96, 0.1, 100);
+  view.position.set(0, 2, 5); view.lookAt(0, 0.32, 0); view.updateMatrixWorld(); view.updateProjectionMatrix();
+  const sceneRT = new T.RenderTarget(128, 96, { type: T.HalfFloatType, depthTexture: new T.DepthTexture(128, 96) });
+  sceneInto(renderer, sceneRT, new T.Scene(), view);
+  const snapPass = createOpaqueSnapshot({ width: 128, height: 96, reversedDepth: false });
+  snapPass.setSources(sceneRT.texture, sceneRT.depthTexture);
+  snapPass.render(renderer, view);
+  const snap = new T.RenderTarget(64, 48, { type: T.HalfFloatType, depthBuffer: false, magFilter: T.LinearFilter, minFilter: T.LinearFilter });
+  quadInto(renderer, snap, vec4(0.3, 0.25, 0.2, 7));
+
+  // pool-only: an open pool with no registered SSR pool and no stream bits misses everywhere.
+  const pool = { ...noObstacles, pools: f32([0, 0, 8]), poolCount: 1 };
+  chart.build({ count: 0, x: f32(0), z: f32(0), halfWidth: f32(0), speed: f32(0) }, pool, -16, -16);
+  const ssr = createStreamSSR({ tier: 'high', width: 128, height: 96, snapshot: snap.texture, chart, level: 0.32 });
+  const hits = async () => {
+    ssr.render(renderer, view, 1);
+    const w = await read(renderer, ssr.target, 64, 48);
+    let h = 0;
+    for (let k = 0; k < 64 * 48; k++) if (!(w[k * 4] === 255 && w[k * 4 + 1] === 255 && w[k * 4 + 2] === 255 && w[k * 4 + 3] === 255)) h++;
+    return h;
+  };
+  const poolHits = await hits();
+  chart.build(line(3), noObstacles, -16, -16);
+  out.ssr = { poolHits, streamHits: await hits() };
+
+  // Water High (SH) and Smooth, plus refraction mode at the screen centre.
+  const slopes = new T.DataTexture(new Uint8Array(16 * 16 * 4).fill(128), 16, 16);
+  slopes.magFilter = slopes.minFilter = T.LinearFilter; slopes.wrapS = slopes.wrapT = T.RepeatWrapping; slopes.needsUpdate = true;
+  const plane = new T.PlaneGeometry(40, 40); plane.rotateX(-Math.PI / 2); plane.translate(0, 0.32, 0);
+  const t3 = floatTarget(32, 32);
+  const water = (tier, mode) => {
+    const { material, nodes } = createStreamMaterial({ light, tier, snapshot: snap.texture, slopes, chart,
+      ssr: tier === 'high' ? ssr.target.texture : null, time: float(1), level: float(0.32), bedHeight: float(0.1),
+      bedDirect: vec3(0.1, 0.08, 0.05), bedAmbient: vec3(0.02, 0.02, 0.02), fallbackFlow: vec2(0.3, 0),
+      fallbackDistance: float(1), poolMask: float(1), sheltered: float(0), canopyVisibility: float(0.6), caustics });
+    if (mode) material.colorNode = vec4(nodes.refractMode, nodes.caustic, 0, 1);
+    const s = new T.Scene(), m = new T.Mesh(plane, material); m.frustumCulled = false; s.add(m);
+    sceneInto(renderer, t3, s, view);
+    return read(renderer, t3, 32, 32);
+  };
+  const finite = (px) => { let f = 0, all = 0; for (let k = 0; k < px.length; k += 4) if (px[k + 3] > 0) { all++; if ([0, 1, 2].every(i => Number.isFinite(px[k + i]) && px[k + i] >= 0)) f++; } return [f, all]; };
+  out.water = { high: finite(await water('high', false)), smooth: finite(await water('smooth', false)) };
+  const centreMode = (px) => px[(16 * 32 + 16) * 4];
+  chart.build(line(3), noObstacles, -16, -16);
+  const wide = centreMode(await water('high', true));
+  chart.build(line(0.3), noObstacles, -16, -16);
+  const narrow = centreMode(await water('high', true));
+  out.refract = { wide, narrow };
+
+  await device.queue.onSubmittedWorkDone();
+  await Promise.all(pending);
+  out.peakFragmentSamplers = Math.max(...layouts.map(l => l[0]));
+  out.peakFragmentTextures = Math.max(...layouts.map(l => l[1]));
+  out.modules = counts.length;
+  out.problems = problems;
+  renderer.dispose();
+  return out;
+}
+`;
+
+test('E3 WebGPU modules compile and pass functional readbacks in Chrome (E3_WEBGPU=1)', {
+  skip: process.env.E3_WEBGPU !== '1' ? 'set E3_WEBGPU=1 to run the Chrome WebGPU check'
+    : !(existsSync(chrome) && existsSync(playwright)) && 'needs installed Chrome and cached Playwright',
+  timeout: 180_000,
+}, async t => {
+  const { chromium } = await import(pathToFileURL(playwright).href);
+  const name = process.cwd() + '/tests/render-env-e3-optics-fixture.ts';
+  const result = await build({
+    configFile: false, envDir: false, publicDir: false, logLevel: 'error',
+    plugins: [{ name: 'e3-webgpu', resolveId: (id: string) => id === name ? name : null, load: (id: string) => id === name ? gpuEntry : null }],
+    build: { write: false, minify: false, lib: { entry: name, formats: ['es'] } },
+  });
+  if (!Array.isArray(result)) throw Error('Expected in-memory ESM output');
+  const js = (result[0].output[0] as { code: string }).code;
+  const browser = await chromium.launch({ executablePath: chrome, headless: true,
+    args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-unsafe-webgpu'] });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (e: Error) => errors.push(e.message));
+  page.on('console', (msg: { type(): string; text(): string }) => { if (msg.type() === 'error') errors.push(msg.text().slice(0, 500)); });
+  await page.route('**/*', (r: { request(): { url(): string }; fulfill(x: { contentType: string; body: string }): Promise<void> }) =>
+    r.request().url().endsWith('.js') ? r.fulfill({ contentType: 'text/javascript', body: js })
+      : r.fulfill({ contentType: 'text/html', body: '<!doctype html><body></body>' }));
+  await page.goto('http://localhost/');
+  type Out = {
+    crown64: { dirErr: number; cellErr: number; wErr: number; cells: number };
+    normals: { covered: number; bad: number };
+    dry: { dryOff: number; wetMin: number; wetMax: number };
+    channelEnd: { far: number; farMember: number; mid: number; midMember: number };
+    ssr: { poolHits: number; streamHits: number };
+    water: { high: [number, number]; smooth: [number, number] };
+    refract: { wide: number; narrow: number };
+    peakFragmentSamplers: number; peakFragmentTextures: number; modules: number; problems: string[];
+  };
+  const r: Out = await page.evaluate("import('/e3.js').then(m=>m.probe())").catch((e: Error) => {
+    throw Error([e.message, ...errors.slice(0, 4)].join('\n'));
+  });
+  t.diagnostic(JSON.stringify(r));
+  t.diagnostic(errors.slice(0, 6).join(' || '));
+  assert.deepEqual([...r.problems, ...errors].slice(0, 5), [], 'zero compiler and validation errors');
+  assert.ok(r.modules >= 10, `compiled ${r.modules} shader modules`);
+  assert.ok(r.peakFragmentSamplers <= 6 && r.peakFragmentTextures <= 16, `peak ${r.peakFragmentSamplers} samplers / ${r.peakFragmentTextures} textures`);
+  assert.equal(r.crown64.cells, 64, 'all 64 cells');
+  assert.ok(r.crown64.dirErr <= 1e-5 && r.crown64.cellErr <= 1e-4 && r.crown64.wErr <= 1e-5, `crown centres ${JSON.stringify(r.crown64)}`);
+  assert.ok(r.normals.covered > 20 && r.normals.bad === 0, `crown normals ${JSON.stringify(r.normals)}`);
+  assert.equal(r.dry.dryOff, 0, 'dry caustic is exactly 1');
+  assert.ok(r.dry.wetMin >= 0.6 && r.dry.wetMax <= 1.65 && r.dry.wetMax > 1, `wet caustic ${JSON.stringify(r.dry)}`);
+  assert.ok(r.channelEnd.far <= 0 && r.channelEnd.farMember === 0 && r.channelEnd.mid > 0.4 && r.channelEnd.midMember === 1,
+    `channel end ${JSON.stringify(r.channelEnd)}`);
+  assert.equal(r.ssr.poolHits, 0, 'pool-only chart with no registered pool never hits');
+  assert.ok(r.ssr.streamHits > 0, `stream chart hits (${r.ssr.streamHits})`);
+  for (const tier of ['high', 'smooth'] as const) {
+    const [ok, all] = r.water[tier];
+    assert.ok(all > 0 && ok === all, `water ${tier} finite ${ok}/${all}`);
+  }
+  assert.ok(r.refract.wide > 0, `wide channel refracts the snapshot (mode ${r.refract.wide})`);
+  assert.equal(r.refract.narrow, 0, 'narrow channel rejects the dry bank sample and uses the analytic bed');
 });

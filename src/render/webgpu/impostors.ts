@@ -7,11 +7,19 @@ import type { LightBridge } from './env-passes';
 
 // Wave E3 far crowns: 12 prebaked full-sphere octahedral archetypes drawn as
 // camera-facing billboards in the 60–140 m band. Each layer holds an 8 × 8 atlas
-// of views. A pixel ray-casts into the three views around the instance's view
-// direction, parallax-corrects with the baked depth and blends them. Lighting is
-// dynamic through the LightBridge; nothing in the bake carries sun, ground or
-// lens holes. Samplers per fragment: two (albedo/coverage, normal/depth) plus
-// whatever the bridge binds, which the E/1.1 lock caps at SH + PMREM.
+// of views baked by Sol's `scripts/assets/kibale-impostors.ts`; every sign, fold
+// and channel here follows that bake:
+//   view (u, v) is centred on octDecode((u + 0.5) / 8, (v + 0.5) / 8), Y pole;
+//   basis: right = cross(|d.y| > 0.9 ? +Z : +Y, d), up = cross(d, right);
+//   image x runs along right, image y along −up (row-down);
+//   the unit image fills the inner 40/48 (High) or 20/24 (Smooth) texels of
+//   each tile, the rest is dilated guard;
+//   AC = albedo (sRGB-encoded, sampled linear) + straight coverage;
+//   ND = RG octahedral crown-local normal, B = 0.5 − h/2 (h = front height
+//   toward the viewer in crown radii), A = baked AO.
+// A pixel ray-casts into the three views around the instance's view direction,
+// parallax-corrects with the baked height and blends them. Lighting is dynamic
+// through the LightBridge. Fragment samplers: AC + ND, plus the bridge's own.
 
 type V2 = T.Node<'vec2'>;
 type V3 = T.Node<'vec3'>;
@@ -30,13 +38,19 @@ export const IMPOSTOR_NEAR_M = 60;
 export const IMPOSTOR_FAR_M = 140;
 export const IMPOSTOR_HYSTERESIS = 0.1;
 export const IMPOSTOR_SIZE: Readonly<Record<ImpostorTier, number>> = { high: 384, smooth: 192 };
+/** Texels per view tile and dilated guard texels on each side (Sol bake). */
+export const IMPOSTOR_TILE: Readonly<Record<ImpostorTier, number>> = { high: 48, smooth: 24 };
+export const IMPOSTOR_GUARD: Readonly<Record<ImpostorTier, number>> = { high: 4, smooth: 2 };
 export const IMPOSTOR_CAP_BYTES: Readonly<Record<ImpostorTier, number>> = { high: 4.5 * MiB, smooth: 1.5 * MiB };
 /** Uncompressed procedural fallback edge. 128² RGBA8 × 24 layers, one mip, fits the Smooth cap exactly. */
 export const IMPOSTOR_FALLBACK_SIZE = 128;
-/** Guard band in frame texels so bilinear and the coarsest mip never read a neighbouring view. */
-export const IMPOSTOR_GUARD_TEXELS = 1.5;
-/** Fraction of intercepted diffuse energy the wrapped back lobe may take (scaled by 1 − thickness). */
+export const IMPOSTOR_FALLBACK_GUARD = 1;
+/** Up-axis switch of the bake basis. */
+export const IMPOSTOR_POLE_Y = 0.9;
+/** Fraction of intercepted diffuse energy the wrapped back lobe may take, scaled by 1 − thickness. */
 export const CROWN_BACK_SHARE = 0.35;
+/** Backscatter thickness. Decoupled from ND.A, which is baked AO. */
+export const CROWN_THICKNESS = 0.45;
 export const CROWN_BACK_TINT = [1.12, 1.08, 0.62] as const;
 
 /** Σ ceil(w/4)·ceil(h/4)·blockBytes·layers over the mip chain (E/1 ledger rule). */
@@ -83,7 +97,7 @@ export function octDecodeY(u: number, v: number, out: Out): Out {
     px = (1 - Math.abs(pz)) * signNZ(ax);
     pz = (1 - Math.abs(ax)) * signNZ(pz);
   }
-  const l = Math.hypot(px, y, pz) || 1;
+  const l = Math.sqrt(px * px + y * y + pz * pz) || 1;
   out[0] = px / l; out[1] = y / l; out[2] = pz / l;
   return out;
 }
@@ -96,59 +110,85 @@ export function foldOct01(u: number, v: number, out: Out): Out {
   return out;
 }
 
+const G = IMPOSTOR_GRID, GM = IMPOSTOR_GRID - 1;
 /**
- * The 8 × 8 view grid puts frames at k/7. Find the cell triangle around (u, v)
- * and write [ix0, iy0, ix1, iy1, ix2, iy2, w0, w1, w2] with Σw = 1.
+ * Fold a neighbour index that left the 8 × 8 grid back over the octahedral
+ * edge: reflect it and reverse the other index. Corners fold both axes.
+ */
+export function foldCell(ix: number, iy: number, out: Out): Out {
+  if (ix < 0) { ix = -ix - 1; iy = GM - iy; } else if (ix > GM) { ix = 2 * G - 1 - ix; iy = GM - iy; }
+  if (iy < 0) { iy = -iy - 1; ix = GM - ix; } else if (iy > GM) { iy = 2 * G - 1 - iy; ix = GM - ix; }
+  out[0] = ix; out[1] = iy;
+  return out;
+}
+
+const blendFold = [0, 0];
+/**
+ * View centres sit at (k + 0.5)/8. Find the cell triangle around (u, v) with
+ * g = 8·uv − 0.5, fold out-of-grid corners, and write
+ * [ix0, iy0, ix1, iy1, ix2, iy2, w0, w1, w2] with Σw = 1 (w0 = 1 on a centre).
  */
 export function viewBlend(u: number, v: number, out: Out): Out {
-  const g = IMPOSTOR_GRID - 1;
-  const gx = Math.min(1, Math.max(0, u)) * g, gy = Math.min(1, Math.max(0, v)) * g;
-  const cx = Math.min(Math.floor(gx), g - 1), cy = Math.min(Math.floor(gy), g - 1);
-  const fx = gx - cx, fy = gy - cy;
-  if (fx + fy <= 1) {
-    out[0] = cx; out[1] = cy; out[2] = cx + 1; out[3] = cy; out[4] = cx; out[5] = cy + 1;
-    out[6] = 1 - fx - fy; out[7] = fx; out[8] = fy;
-  } else {
-    out[0] = cx + 1; out[1] = cy + 1; out[2] = cx + 1; out[3] = cy; out[4] = cx; out[5] = cy + 1;
-    out[6] = fx + fy - 1; out[7] = 1 - fy; out[8] = 1 - fx;
-  }
+  const gx = Math.min(1, Math.max(0, u)) * G - 0.5, gy = Math.min(1, Math.max(0, v)) * G - 0.5;
+  const cx = Math.floor(gx), cy = Math.floor(gy), fx = gx - cx, fy = gy - cy;
+  const lower = fx + fy <= 1;
+  const ax = lower ? cx : cx + 1, ay = lower ? cy : cy + 1;
+  foldCell(ax, ay, blendFold); out[0] = blendFold[0]; out[1] = blendFold[1];
+  foldCell(cx + 1, cy, blendFold); out[2] = blendFold[0]; out[3] = blendFold[1];
+  foldCell(cx, cy + 1, blendFold); out[4] = blendFold[0]; out[5] = blendFold[1];
+  out[6] = lower ? 1 - fx - fy : fx + fy - 1;
+  out[7] = lower ? fx : 1 - fy;
+  out[8] = lower ? fy : 1 - fx;
   return out;
 }
 export function frameDirection(ix: number, iy: number, out: Out): Out {
-  const g = IMPOSTOR_GRID - 1;
-  return octDecodeY(ix / g, iy / g, out);
+  return octDecodeY((ix + 0.5) / G, (iy + 0.5) / G, out);
 }
-/** Right then up for a view direction d (toward the viewer). The −Y corner frames switch up axis, as in WGSL. */
+/** Bake basis: right = cross(up0, d), up = cross(d, right), up0 = +Z when |d.y| > 0.9. Writes right then up. */
 export function frameBasis(dx: number, dy: number, dz: number, out: Out): Out {
-  const ux = 0, uy = Math.abs(dy) > 0.999 ? 0 : 1, uz = Math.abs(dy) > 0.999 ? 1 : 0;
+  const pole = Math.abs(dy) > IMPOSTOR_POLE_Y;
+  const ux = 0, uy = pole ? 0 : 1, uz = pole ? 1 : 0;
   let rx = uy * dz - uz * dy, ry = uz * dx - ux * dz, rz = ux * dy - uy * dx;
-  const l = Math.hypot(rx, ry, rz) || 1;
+  const l = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;
   rx /= l; ry /= l; rz /= l;
-  out[0] = rx; out[1] = ry; out[2] = rz;
-  out[3] = dy * rz - dz * ry; out[4] = dz * rx - dx * rz; out[5] = dx * ry - dy * rx;
+  let px = dy * rz - dz * ry, py = dz * rx - dx * rz, pz = dx * ry - dy * rx;
+  const m = Math.sqrt(px * px + py * py + pz * pz) || 1;
+  px /= m; py /= m; pz /= m;
+  out[0] = rx; out[1] = ry; out[2] = rz; out[3] = px; out[4] = py; out[5] = pz;
   return out;
 }
 
 const scratchDir = new Float64Array(3), scratchBasis = new Float64Array(6);
 /**
- * Cast the crown-local ray o + r·t into frame (ix, iy) at baked height h along
- * the frame direction. Writes [u, v, valid, inside]. Frames that face away from
- * the ray are invalid back projections and must get zero weight.
+ * Cast the crown-local ray o + r·t into view (ix, iy) at front height h (crown
+ * radii toward that view). Writes [imageU, imageV, valid, inside] in the unit
+ * image (x along right, y along −up). Views facing away from the ray are
+ * invalid back projections and must get zero weight.
  */
 export function frameUV(ox: number, oy: number, oz: number, rx: number, ry: number, rz: number,
-                        ix: number, iy: number, h: number, guard: number, out: Out): Out {
+                        ix: number, iy: number, h: number, out: Out): Out {
   const d = frameDirection(ix, iy, scratchDir), b = frameBasis(d[0], d[1], d[2], scratchBasis);
   const denom = rx * d[0] + ry * d[1] + rz * d[2];
   const t = (h - (ox * d[0] + oy * d[1] + oz * d[2])) / Math.min(denom, -0.02);
   const hx = ox + rx * t, hy = oy + ry * t, hz = oz + rz * t;
-  const u = (hx * b[0] + hy * b[1] + hz * b[2]) * 0.5 + 0.5;
-  const v = (hx * b[3] + hy * b[4] + hz * b[5]) * 0.5 + 0.5;
-  out[0] = Math.min(1 - guard, Math.max(guard, u));
-  out[1] = Math.min(1 - guard, Math.max(guard, v));
+  const u = 0.5 + 0.5 * (hx * b[0] + hy * b[1] + hz * b[2]);
+  const v = 0.5 - 0.5 * (hx * b[3] + hy * b[4] + hz * b[5]);
+  out[0] = u; out[1] = v;
   out[2] = denom < -0.02 ? 1 : 0;
   out[3] = u >= 0 && u <= 1 && v >= 0 && v <= 1 ? 1 : 0;
   return out;
 }
+/**
+ * Unit image coordinate → coordinate within the tile, kept inside the half-texel
+ * limit of the coarsest mip that a trilinear fetch at `lod` touches.
+ */
+export function tileUV(image: number, tile: number, guard: number, lod: number): number {
+  const inner = (tile - 2 * guard) / tile;
+  const margin = Math.max(guard, 0.5 * Math.pow(2, Math.ceil(Math.max(0, lod)))) / tile;
+  return Math.min(1 - margin, Math.max(margin, guard / tile + Math.min(1, Math.max(0, image)) * inner));
+}
+/** Height decode of ND.B, used by both parallax and hit reconstruction. */
+export const decodeHeight = (b: number) => 1 - 2 * b;
 
 /** 0 outside the band, 1 inside, with 10% hysteresis on both edges so a crown never flickers at a boundary. */
 export function impostorActive(distance: number, wasActive: boolean): boolean {
@@ -180,34 +220,43 @@ fn crownOctEncode(v: vec3f) -> vec2f {
   if(v.y<0.) { p=(1.-abs(p.yx))*select(vec2f(-1.),vec2f(1.),p>=vec2f(0.)); }
   return p*.5+.5;
 }`);
+const foldFn = wgslFn(`
+fn crownFold(c: vec2f) -> vec2f {
+  var x=c.x;
+  var y=c.y;
+  if(x<0.) { x=-x-1.; y=7.-y; } else if(x>7.) { x=15.-x; y=7.-y; }
+  if(y<0.) { y=-y-1.; x=7.-x; } else if(y>7.) { y=15.-y; x=7.-x; }
+  return vec2f(x,y);
+}`);
 // Columns: (ix0,iy0,ix1,iy1), (ix2,iy2,w0,w1), (w2,0,0,0).
 const viewBlendFn = wgslFn(`
 fn crownViewBlend(e: vec2f) -> mat4x4f {
-  let g=clamp(e,vec2f(0.),vec2f(1.))*7.;
-  let c=min(floor(g),vec2f(6.));
+  let g=clamp(e,vec2f(0.),vec2f(1.))*8.-.5;
+  let c=floor(g);
   let f=g-c;
+  let b=crownFold(c+vec2f(1.,0.));
+  let s=crownFold(c+vec2f(0.,1.));
   if(f.x+f.y<=1.) {
-    return mat4x4f(vec4f(c,c+vec2f(1.,0.)),vec4f(c+vec2f(0.,1.),1.-f.x-f.y,f.x),vec4f(f.y,0.,0.,0.),vec4f(0.));
+    return mat4x4f(vec4f(crownFold(c),b),vec4f(s,1.-f.x-f.y,f.x),vec4f(f.y,0.,0.,0.),vec4f(0.));
   }
-  return mat4x4f(vec4f(c+1.,c+vec2f(1.,0.)),vec4f(c+vec2f(0.,1.),f.x+f.y-1.,1.-f.y),vec4f(1.-f.x,0.,0.,0.),vec4f(0.));
-}`);
+  return mat4x4f(vec4f(crownFold(c+1.),b),vec4f(s,f.x+f.y-1.,1.-f.y),vec4f(1.-f.x,0.,0.,0.),vec4f(0.));
+}`, [foldFn as never]);
 const frameUVFn = wgslFn(`
-fn crownFrameUV(o: vec3f, r: vec3f, cell: vec2f, h: f32, guard: f32) -> vec4f {
-  let d=crownOctDecode(cell/7.);
-  let pole=abs(d.y)>.999;
-  let up0=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),pole);
+fn crownFrameUV(o: vec3f, r: vec3f, cell: vec2f, h: f32) -> vec4f {
+  let d=crownOctDecode((cell+.5)/8.);
+  let up0=select(vec3f(0.,1.,0.),vec3f(0.,0.,1.),abs(d.y)>.9);
   let right=normalize(cross(up0,d));
-  let up=cross(d,right);
+  let up=normalize(cross(d,right));
   let denom=dot(r,d);
   let t=(h-dot(o,d))/min(denom,-.02);
   let hit=o+r*t;
-  let raw=vec2f(dot(hit,right),dot(hit,up))*.5+.5;
-  let inside=select(0.,1.,all(raw>=vec2f(0.)) && all(raw<=vec2f(1.)));
-  return vec4f(clamp(raw,vec2f(guard),vec2f(1.-guard)),select(0.,1.,denom< -.02),inside);
+  let img=vec2f(.5+.5*dot(hit,right),.5-.5*dot(hit,up));
+  let inside=select(0.,1.,all(img>=vec2f(0.)) && all(img<=vec2f(1.)));
+  return vec4f(img,select(0.,1.,denom< -.02),inside);
 }`, [octDecodeFn as never]);
 // Spherical billboard. Columns: world corner, crown-local corner, crown-local
-// camera, octahedral view coordinate. Local space is centred, unscaled by radius
-// and unrotated by the tree's yaw so baked normals and views stay tree-relative.
+// camera, octahedral view coordinate. Local space is centred, divided by the
+// crown radius and unrotated by the tree's yaw so views stay tree-relative.
 const billboardFn = wgslFn(`
 fn crownBillboard(center: vec3f, radius: f32, cam: vec3f, corner: vec2f, yaw: f32, sway: f32) -> mat4x4f {
   let toCam=cam-center;
@@ -232,23 +281,34 @@ fn crownToWorld(v: vec3f, yaw: f32) -> vec3f {
   return vec3f(c*v.x+s*v.z,v.y,-s*v.x+c*v.z);
 }`);
 
+/** WGSL twins exposed for GPU functional readbacks. */
+export const crownWGSL = { octDecode: octDecodeFn, viewBlend: viewBlendFn, frameUV: frameUVFn };
+
 // ---------------------------------------------------------------------------
 // Maps
 // ---------------------------------------------------------------------------
 
 /**
- * Two array textures with the same 12-layer order. Production uses layered KTX2
- * as CompressedArrayTexture; the procedural fallback uses DataArrayTexture.
- * albedoCoverage: linear albedo RGB, A coverage. normalDepth (`crown_*_nd`):
- * RG Y-pole octahedral crown-local normal, B height toward the bake viewer
- * (0.5 + 0.5·h, h in crown radii), A thickness through the crown.
+ * Two array textures with the same 12-layer order. Production uses Sol's
+ * layered KTX2 (`crown_384_*` / `crown_192_*`) as CompressedArrayTexture, AC
+ * in sRGB so it samples linear; the procedural fallback uses DataArrayTexture.
  */
 export interface ImpostorMaps {
   readonly albedoCoverage: T.Texture;
   readonly normalDepth: T.Texture;
   /** Edge of one layer in texels at mip 0. */
   readonly size: number;
+  /** Texels per view tile at mip 0 (size / 8). */
+  readonly tile: number;
+  /** Dilated guard texels on each side of the unit image at mip 0. */
+  readonly guard: number;
+  readonly mips: number;
   readonly bytes: number;
+}
+/** Describe Sol's production arrays for a tier. */
+export function productionImpostorMaps(tier: ImpostorTier, albedoCoverage: T.Texture, normalDepth: T.Texture): ImpostorMaps {
+  return { albedoCoverage, normalDepth, size: IMPOSTOR_SIZE[tier], tile: IMPOSTOR_TILE[tier], guard: IMPOSTOR_GUARD[tier],
+    mips: IMPOSTOR_MIPS, bytes: impostorBytes(tier) };
 }
 
 function hash32(a: number, b: number, c: number): number {
@@ -270,64 +330,68 @@ export function archetypeShape(a: number) {
 }
 
 /**
- * Bake the procedural fallback by analytic ray casts into lumpy ellipsoids. The
- * same frame basis and projection as the runtime guarantee seam agreement.
+ * Bake the procedural fallback by analytic ray casts into lumpy ellipsoids,
+ * in Sol's layout and encoding so the runtime treats it like the real atlas.
  */
-export function createFallbackImpostorMaps(size = IMPOSTOR_FALLBACK_SIZE): ImpostorMaps {
-  const layers = IMPOSTOR_ARCHETYPES, cell = size / IMPOSTOR_GRID;
+export function createFallbackImpostorMaps(size = IMPOSTOR_FALLBACK_SIZE, guard = IMPOSTOR_FALLBACK_GUARD): ImpostorMaps {
+  const layers = IMPOSTOR_ARCHETYPES, tile = size / G, inner = tile - 2 * guard;
   const ac = new Uint8Array(size * size * 4 * layers), nd = new Uint8Array(size * size * 4 * layers);
-  const d = new Float64Array(3), b = new Float64Array(6), e = new Float64Array(2);
+  const d = new Float64Array(3), b = new Float64Array(6), e = new Float64Array(2), tt = new Float64Array(2);
   const intersect = (ox: number, oy: number, oz: number, dx: number, dy: number, dz: number,
-                     rx: number, ry: number, rz: number, out: Float64Array) => {
+                     rx: number, ry: number, rz: number) => {
     const px = ox / rx, py = oy / ry, pz = oz / rz, qx = dx / rx, qy = dy / ry, qz = dz / rz;
     const A = qx * qx + qy * qy + qz * qz, B = px * qx + py * qy + pz * qz, C = px * px + py * py + pz * pz - 1;
     const disc = B * B - A * C;
     if (disc < 0) return false;
     const s = Math.sqrt(disc);
-    out[0] = (-B - s) / A; out[1] = (-B + s) / A;
+    tt[0] = (-B - s) / A; tt[1] = (-B + s) / A;
     return true;
   };
-  const tt = new Float64Array(2);
   for (let a = 0; a < layers; a++) {
     const shape = archetypeShape(a);
-    for (let iy = 0; iy < IMPOSTOR_GRID; iy++) for (let ix = 0; ix < IMPOSTOR_GRID; ix++) {
+    for (let iy = 0; iy < G; iy++) for (let ix = 0; ix < G; ix++) {
       frameDirection(ix, iy, d);
       frameBasis(d[0], d[1], d[2], b);
-      for (let y = 0; y < cell; y++) for (let x = 0; x < cell; x++) {
-        const fu = ((x + 0.5) / cell) * 2 - 1, fv = ((y + 0.5) / cell) * 2 - 1;
+      octEncodeY(d[0], d[1], d[2], e);
+      const viewX = Math.round(e[0] * 255), viewY = Math.round(e[1] * 255);
+      for (let y = 0; y < tile; y++) for (let x = 0; x < tile; x++) {
+        const k = ((a * size + iy * tile + y) * size + ix * tile + x) * 4;
+        // Guard and empty texels: zero coverage, view-facing normal, back height, open AO (dilation stand-in).
+        ac[k] = Math.round(shape.tone[0] * 255); ac[k + 1] = Math.round(shape.tone[1] * 255);
+        ac[k + 2] = Math.round(shape.tone[2] * 255); ac[k + 3] = 0;
+        nd[k] = viewX; nd[k + 1] = viewY; nd[k + 2] = 255; nd[k + 3] = 255;
+        const sx = x - guard, sy = y - guard;
+        if (sx < 0 || sy < 0 || sx >= inner || sy >= inner) continue;
+        const fu = ((sx + 0.5) / inner) * 2 - 1, fv = 1 - ((sy + 0.5) / inner) * 2;
         const ox = b[0] * fu + b[3] * fv + d[0] * 2, oy = b[1] * fu + b[4] * fv + d[1] * 2, oz = b[2] * fu + b[5] * fv + d[2] * 2;
-        const k = ((a * size + iy * cell + y) * size + ix * cell + x) * 4;
-        let hit = intersect(ox, oy, oz, -d[0], -d[1], -d[2], shape.rx, shape.ry, shape.rz, tt);
+        let hit = intersect(ox, oy, oz, -d[0], -d[1], -d[2], shape.rx, shape.ry, shape.rz);
         let scale = 1;
         if (hit) {
           // One lump refinement: re-intersect with radii scaled by the lobe field at the first hit.
           const hx = ox - d[0] * tt[0], hy = oy - d[1] * tt[0], hz = oz - d[2] * tt[0];
-          const az = Math.atan2(hz, hx), el = Math.atan2(hy, Math.hypot(hx, hz));
+          const az = Math.atan2(hz, hx), el = Math.atan2(hy, Math.sqrt(hx * hx + hz * hz));
           scale = 1 + shape.lump * Math.sin(shape.lobes * az + shape.phase) * Math.cos(3 * el + shape.phase * 0.5);
-          hit = intersect(ox, oy, oz, -d[0], -d[1], -d[2], shape.rx * scale, shape.ry * scale, shape.rz * scale, tt);
+          hit = intersect(ox, oy, oz, -d[0], -d[1], -d[2], shape.rx * scale, shape.ry * scale, shape.rz * scale);
         }
-        if (!hit || tt[1] <= 0) {
-          ac[k] = ac[k + 1] = ac[k + 2] = ac[k + 3] = 0;
-          nd[k] = nd[k + 1] = 128; nd[k + 2] = 128; nd[k + 3] = 0;
-          continue;
-        }
+        if (!hit || tt[1] <= 0) continue;
         const hx = ox - d[0] * tt[0], hy = oy - d[1] * tt[0], hz = oz - d[2] * tt[0];
         const rx = shape.rx * scale, ry = shape.ry * scale, rz = shape.rz * scale;
         // Ellipsoid gradient, jittered per leaf clump so the crown reads as many facets.
         const j = hash32(a * 4096 + ix * 64 + iy, Math.floor((hx + 2) * 9), Math.floor((hy + 2) * 9) * 64 + Math.floor((hz + 2) * 9));
         let nx = hx / (rx * rx) + (j - 0.5) * 0.5, ny = hy / (ry * ry) + (hash32(j * 1e6, 3, 7) - 0.5) * 0.5, nz = hz / (rz * rz);
-        const nl = Math.hypot(nx, ny, nz) || 1;
+        const nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
         nx /= nl; ny /= nl; nz /= nl;
         octEncodeY(nx, ny, nz, e);
         const h = hx * d[0] + hy * d[1] + hz * d[2];
-        const shade = 0.78 + 0.22 * Math.max(0, ny) + 0.12 * (j - 0.5);
+        const shell = Math.min(1, Math.sqrt(hx * hx + hy * hy + hz * hz) / Math.max(rx, ry, rz));
+        const shade = 0.88 + 0.12 * (j - 0.5);
         ac[k] = Math.round(Math.min(1, shape.tone[0] * shade) * 255);
         ac[k + 1] = Math.round(Math.min(1, shape.tone[1] * shade) * 255);
         ac[k + 2] = Math.round(Math.min(1, shape.tone[2] * shade) * 255);
         ac[k + 3] = 255;
         nd[k] = Math.round(e[0] * 255); nd[k + 1] = Math.round(e[1] * 255);
-        nd[k + 2] = Math.round(Math.min(1, Math.max(0, 0.5 + 0.5 * h)) * 255);
-        nd[k + 3] = Math.round(Math.min(1, (tt[1] - tt[0]) * 0.5) * 255);
+        nd[k + 2] = Math.round(Math.min(1, Math.max(0, 0.5 - 0.5 * h)) * 255);
+        nd[k + 3] = Math.round((0.55 + 0.45 * shell) * 255);
       }
     }
   }
@@ -340,7 +404,7 @@ export function createFallbackImpostorMaps(size = IMPOSTOR_FALLBACK_SIZE): Impos
     t.needsUpdate = true;
     return t;
   };
-  return { albedoCoverage: make(ac), normalDepth: make(nd), size, bytes: fallbackImpostorBytes(size) };
+  return { albedoCoverage: make(ac), normalDepth: make(nd), size, tile, guard, mips: 1, bytes: fallbackImpostorBytes(size) };
 }
 
 // ---------------------------------------------------------------------------
@@ -357,14 +421,17 @@ export interface CrownImpostors {
   readonly mesh: T.Mesh;
   readonly material: T.MeshBasicNodeMaterial;
   readonly capacity: number;
-  /** Write one crown. No allocation; call commit() after the last write. */
+  /**
+   * Write one crown. Centre and radius are the bake layer's `center`/`radius`
+   * transformed by the tree. No allocation; call commit() after the last write.
+   */
   setCrown(i: number, x: number, y: number, z: number, radius: number, yaw: number, archetype: number,
            fade: number, phase: number, tintR: number, tintG: number, tintB: number, tintA: number): void;
   commit(count: number): void;
   dispose(): void;
 }
 
-/** Shade nodes for one crown pixel. Exposed so a shadow or prepass variant can reuse the same coverage. */
+/** Shade nodes for one crown pixel. Exposed so a shadow, prepass or readback variant can reuse the same coverage. */
 export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; time: F;
   crown: V4; meta: V4; tint: V4 }) {
   const { light, maps, crown, meta, tint } = o;
@@ -384,53 +451,62 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const oLocal = flat3(col(2).xyz), pLocal = varying(col(1).xyz) as unknown as V3;
   const fLayer = flat1(layer), fYaw = flat1(yaw), fRadius = flat1(radius), fCenter = flat3(center);
   const r = pLocal.sub(oLocal).normalize() as V3;
-  const guard = float(IMPOSTOR_GUARD_TEXELS * IMPOSTOR_GRID / maps.size);
   const cells: V2[] = [frames01.xy, frames01.zw, frames2w.xy];
   const weights: F[] = [frames2w.z, frames2w.w, w2];
-  // One gradient for every fetch: frame 0's projection is smooth across the
-  // quad, while per-frame UVs jump between views and would pick wrong mips.
-  const uv0 = frameUVFn({ o: oLocal, r, cell: cells[0], h: float(0), guard }) as unknown as V4;
-  const atlas0 = cells[0].add(uv0.xy).div(IMPOSTOR_GRID);
+  const tile = maps.tile, guard = maps.guard, inner = (tile - 2 * guard) / tile;
+  const toTile = (img: V2) => img.clamp(0, 1).mul(inner).add(guard / tile);
+  // One gradient for every fetch: view 0's projection is smooth across the
+  // quad, while per-view UVs jump between views and would pick wrong mips.
+  const uv0 = frameUVFn({ o: oLocal, r, cell: cells[0], h: float(0) }) as unknown as V4;
+  const atlas0 = cells[0].add(toTile(uv0.xy)).div(G);
   const gx = dFdx(atlas0), gy = dFdy(atlas0);
+  // Half-texel limit of the coarsest level a trilinear fetch at this LOD
+  // touches, in base texels, never inside the dilated guard.
+  const rho = gx.length().max(gy.length()).mul(maps.size);
+  const margin = rho.max(1e-6).log2().clamp(0, maps.mips - 1).ceil().exp2().mul(0.5).max(guard).div(tile);
+  const toAtlas = (cell: V2, img: V2) => cell.add(toTile(img).clamp(margin, margin.oneMinus())).div(G);
   const fetch = (map: T.Texture, uv: V2) => texture(map, uv).depth(fLayer).grad(gx, gy) as unknown as V4;
-  let wSum: F = float(0), cov: F = float(0), thick: F = float(0), hSum: F = float(0);
+  let wSum: F = float(0), cov: F = float(0), aoSum: F = float(0), hSum: F = float(0);
   let albedo: V3 = vec3(0, 0, 0), normal: V3 = vec3(0, 0, 0);
   for (let k = 0; k < 3; k++) {
-    const first = k === 0 ? uv0 : frameUVFn({ o: oLocal, r, cell: cells[k], h: float(0), guard }) as unknown as V4;
-    const h = fetch(maps.normalDepth, cells[k].add(first.xy).div(IMPOSTOR_GRID)).z.mul(2).sub(1);
-    const second = frameUVFn({ o: oLocal, r, cell: cells[k], h, guard }) as unknown as V4;
-    const atlas = cells[k].add(second.xy).div(IMPOSTOR_GRID);
+    const first = k === 0 ? uv0 : frameUVFn({ o: oLocal, r, cell: cells[k], h: float(0) }) as unknown as V4;
+    const h = fetch(maps.normalDepth, toAtlas(cells[k], first.xy)).z.mul(-2).add(1);
+    const second = frameUVFn({ o: oLocal, r, cell: cells[k], h }) as unknown as V4;
+    const atlas = toAtlas(cells[k], second.xy);
     const a = fetch(maps.albedoCoverage, atlas), n = fetch(maps.normalDepth, atlas);
     const w = weights[k].mul(second.z).mul(second.w);
     wSum = wSum.add(w);
     cov = cov.add(a.w.mul(w));
     albedo = albedo.add(a.xyz.mul(w));
     normal = normal.add((octDecodeFn({ e: n.xy }) as unknown as V3).mul(w));
-    thick = thick.add(n.w.mul(w));
-    hSum = hSum.add(n.z.mul(2).sub(1).mul(w));
+    aoSum = aoSum.add(n.w.mul(w));
+    hSum = hSum.add(n.z.mul(-2).add(1).mul(w));
   }
   const inv = float(1).div(wSum.max(1e-4));
-  const coverage = cov.mul(inv), thickness = thick.mul(inv), height = hSum.mul(inv);
+  const coverage = cov.mul(inv), ao = aoSum.mul(inv), height = hSum.mul(inv);
   const fruitMask = smoothstep(0.55, 0.85, height.mul(0.5).add(0.5)).mul(tint.w);
   const base = mix(albedo.mul(inv), varying(tint.xyz) as unknown as V3, fruitMask);
-  const nWorld = (rotateYFn({ v: normal.normalize(), yaw: fYaw }) as unknown as V3).normalize();
-  // Surface point along the ray at the blended height, back in world metres.
+  // Rejected views can leave a zero sum: guard before normalizing so no fragment carries NaN.
+  const safeNormal = normal.length().greaterThan(1e-6).select(normal, vec3(0, 1, 0)).normalize();
+  const nWorld = (rotateYFn({ v: safeNormal, yaw: fYaw }) as unknown as V3).normalize();
+  // Surface point along the ray at the blended front height, back in world metres.
   const toViewer = oLocal.normalize();
   const tSurf = height.sub(oLocal.dot(toViewer)).div(r.dot(toViewer).min(-0.02));
   const local = oLocal.add(r.mul(tSurf.max(0)));
   const pWorld = fCenter.add((rotateYFn({ v: local, yaw: fYaw }) as unknown as V3).mul(fRadius));
   const nl = nWorld.dot(light.keyDir);
   const vis = light.keyVisibility(pWorld, nWorld);
-  const backShare = thickness.oneMinus().mul(CROWN_BACK_SHARE);
+  const backShare = CROWN_BACK_SHARE * (1 - CROWN_THICKNESS);
   const direct = light.keyRadiance.mul(vis);
-  const front = direct.mul(nl.max(0)).mul(backShare.oneMinus());
+  const front = direct.mul(nl.max(0)).mul(1 - backShare);
   const back = direct.mul(nl.negate().max(0)).mul(backShare).mul(vec3(...CROWN_BACK_TINT));
-  const lit = base.mul(1 / Math.PI).mul(front.add(back).add(light.irradiance(pWorld, nWorld)));
+  const indirect = light.irradiance(pWorld, nWorld).mul(ao);
+  const lit = base.mul(1 / Math.PI).mul(front.add(back).add(indirect));
   const air = light.air(pWorld);
   const color = lit.mul(air.w.oneMinus()).add(air.xyz);
   const dither = interleavedGradientNoise(screenCoordinate.xy);
   const keep = coverage.greaterThanEqual(0.5).and(wSum.greaterThan(1e-3)).and(dither.lessThan(flat1(fade)));
-  return { position: world, color, coverage, normal: nWorld, opacity: keep.select(float(1), float(0)) };
+  return { position: world, color, coverage, normal: nWorld, weight: wSum, opacity: keep.select(float(1), float(0)) };
 }
 
 export function createCrownImpostors(options: CrownImpostorOptions): CrownImpostors {
