@@ -6,6 +6,7 @@
 //        [--seconds 8] [--pop 0] [--dpr 2] [--out artifacts/perf/run.json] [--profile] [--trace] [--startup] [--soak 300]
 //        [--gpuq] [--batch] (fence intervals and optional uncapped batchMean hook)
 //        [--heroShells] (hero-orbit only: draws the hero's full-body shell layers again, the rule before wave C1)
+//        [--shot dir] (after each scenario: dir/<id>.png, the canvas alone with the interface hidden, for image gates)
 // Scenario ids are <view>-<speed>-<time>: view rts|close|cinematic, speed 1x|10x|1h|6h|1d|max, time day|night|storm.
 // hero-orbit is the one named shot (wave C1, gate GP-3): the close view 1.6 m from the selected animal with the
 // sculpted hero drawn, clock paused. Run it with --gpuq --batch; the gate reads batch.medianMs.
@@ -27,6 +28,7 @@ const out = opt('out', '');
 const motion = opt('motion', false);
 const hitches = opt('hitches', false);
 const gpuq = opt('gpuq', false), batch = opt('batch', false), heroShells = opt('heroShells', false);
+const shot = opt('shot', '');
 const doProfile = opt('profile', false), doTrace = opt('trace', false), doStartup = opt('startup', false), soak = Number(opt('soak', 0));
 const width = Number(opt('width', 1440)), height = Number(opt('height', 900));
 const quality = String(opt('quality', 'high')); // 'auto' keeps the app's auto-downgrade
@@ -466,6 +468,13 @@ try {
       } else r.batch = await batchOf();
       console.log('  batch', r.batch === null ? 'batchMean unavailable' : JSON.stringify(r.batch));
       if (id === 'hero-orbit') { r.hero = await pg.evaluate(heroState); console.log('  hero', JSON.stringify(r.hero)); }
+    }
+    if (typeof shot === 'string' && shot) {
+      mkdirSync(shot, { recursive: true });
+      await pg.addStyleTag({ content: '* { visibility: hidden !important } #viewport canvas { visibility: visible !important }' });
+      await pg.waitForTimeout(500);
+      r.shot = `${shot}/${id}.png`;
+      await pg.screenshot({ path: r.shot });
     }
     if (ctx.errors.length) r.errors = ctx.errors.slice(0, 10);
     results.scenarios[id] = r;
