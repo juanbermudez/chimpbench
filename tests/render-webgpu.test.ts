@@ -278,9 +278,10 @@ if (preview) test('Chrome history fixture: RGB9E5 shows the display codes of hal
 
 // Uploads (webgpu-field.ts, uploadOnChange): a batch draws the frame the app's loop left again and again, so nothing in
 // it changes. three's own cache would send every dynamic instance stream on each of its passes all the same, about
-// 16 MB a frame in this view, and the batch would run at the speed of those copies. `asked` is how often a dynamic
-// attribute came up for an update in the batch, `sent` how many of those reached the GPU.
-if (preview) test('Chrome uploads: frames in which nothing changed send no instance stream', { timeout: 300000 }, async t => {
+// 16 MB a frame in this view, and the batch would run at the speed of those copies. What the loop had changed just
+// before the batch is still owed once, so the rule is that no attribute is sent twice: `asked` is how often a
+// dynamic attribute came up for an update in the batch, `repeated` how many were sent more than once.
+if (preview) test('Chrome uploads: over frames in which nothing changes, no instance stream is sent a second time', { timeout: 300000 }, async t => {
   const browser = await launchChrome(t);
   const errors: string[] = [];
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
@@ -296,21 +297,25 @@ if (preview) test('Chrome uploads: frames in which nothing changed send no insta
     } }).__env;
     const cache = env.renderer._attributes, backend = env.renderer.backend, update = cache.update, send = backend.updateAttribute;
     const dynamic = (a: Source) => (a.isInterleavedBufferAttribute ? a.data! : a).usage === 35048; // THREE.DynamicDrawUsage
-    let asked = 0, sent = 0;
+    let asked = 0;
+    const sent = new Map<Source, number>();
     cache.update = function (a, type) { if (dynamic(a)) asked++; update.call(this, a, type); };
-    backend.updateAttribute = function (a) { if (dynamic(a)) sent++; send.call(this, a); };
+    backend.updateAttribute = function (a) { if (dynamic(a)) sent.set(a, (sent.get(a) ?? 0) + 1); send.call(this, a); };
     try {
       // A batch is refused while the first window is still arriving.
       for (let i = 0; i < 300; i++) {
-        asked = sent = 0;
+        asked = 0; sent.clear();
         const batch = await env.batchMean(8);
-        if (batch) return { frames: batch.frames, valid: batch.valid, drew: asked > 0, sent };
+        if (batch) return { frames: batch.frames, valid: batch.valid, asked, sent: sent.size, repeated: [...sent.values()].filter(times => times > 1).length };
         await new Promise(resolve => setTimeout(resolve, 100));
       }
       return null;
     } finally { cache.update = update; backend.updateAttribute = send; }
   });
-  assert.deepEqual(got, { frames: 8, valid: true, drew: true, sent: 0 });
+  t.diagnostic(JSON.stringify(got));
+  // Eight frames of two passes each: three alone sends every one of them each time it is asked.
+  assert.equal(got !== null && got.frames === 8 && got.valid && got.asked >= 16, true, 'the batch drew dynamic streams');
+  assert.equal(got!.repeated, 0, `${got!.repeated} of ${got!.sent} attributes sent more than once`);
   assert.deepEqual(errors, []);
 });
 
