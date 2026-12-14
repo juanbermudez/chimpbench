@@ -4,6 +4,7 @@ import { cameraPosition, float, mix, pmremTexture, positionWorld, smoothstep, un
 import type { Reservations } from '../env/gpu-resources';
 import { createSky } from '../env/sky';
 import { MOUNTAIN_TINT, SKY_LUMA, SKY_CEILING, SUN_DISC_CEILING, type EnvFrame, type Owner, type SharedUniforms } from '../env/shared';
+import { CLOUD_HEIGHT, type CloudSheet } from './froxel-fog';
 import { scalar, type V3 } from './tsl-env';
 
 const starHash = wgslFn(`
@@ -62,10 +63,12 @@ function skyTarget() {
   return target;
 }
 
-export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner, rows?: Reservations) {
+export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner, rows?: Reservations, cloud?: CloudSheet, externalShadows = false) {
   // The shared rig is the CPU authority for sun/moon selection, multipulse
   // lightning, haze, exposure, matte and fitted shadow projection on both APIs.
+  // Only disable three's legacy ShadowNode when the caller owns cascade depth rendering.
   const rig = createSky(u,owner);
+  if (externalShadows) rig.key.castShadow = false;
   const x = (rig.sky.material as T.ShaderMaterial).uniforms;
   const overcast = uniform(new T.Color());
   function dome(probe: boolean) {
@@ -95,6 +98,17 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
     const stars = firmament(dir,sun,uniform(x.uMoonDir.value as T.Vector3),night,scalar(x.cloudCoverage),
       moon,scalar(u.uTime),scalar(x.uMountain).mul(scalar(x.uDome))) as T.Node<'vec4'>;
     col = mix(col.add(stars.rgb),flat,scalar(x.uOvercast));
+    if (cloud) {
+      // Sample the shared drifting 900 m world cloud sheet where the sky ray
+      // meets the deck (p.y == CLOUD_HEIGHT => zero sun projection offset),
+      // keeping sky cloud breaks coherent with ground/canopy/froxel shadows.
+      const reach = float(CLOUD_HEIGHT).sub(cameraPosition.y).max(0).div(dir.y.max(.1)).min(4000);
+      const deckPos = vec3(cameraPosition.x.add(dir.x.mul(reach)),float(CLOUD_HEIGHT),cameraPosition.z.add(dir.z.mul(reach)));
+      const cloudVis = cloud.transmittance(deckPos);
+      const deckMask = smoothstep(.02,.18,dir.y).mul(scalar(x.uDome)).mul(night.oneMinus());
+      const cloudTint = mix(flat.max(vec3(.02)),col,cloudVis.mul(.45).add(.55));
+      col = mix(col,cloudTint,deckMask.mul(cloudVis.oneMinus()));
+    }
     const floor = uniform(x.uSkyFloor.value as T.Color).mul(up.mul(-.4).add(1.1)).mul(scalar(x.uDome));
     const y = vec3(...SKY_LUMA), l = col.dot(y), f = floor.dot(y);
     col = col.add(floor.mul(l.pow(4).add(f.pow(4)).pow(.25).sub(l).div(f.max(.00001))));
@@ -108,7 +122,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
     sky.material.colorNode = vec4(mix(shoulder,uniform(u.uOverviewMatte.value),scalar(x.uOverview)),1);
     return sky;
   }
-  const visible = dome(false), probe = dome(true), isolated = new T.Scene();
+  const visible = dome(false), probe = dome(true), domes = [visible,probe] as const, isolated = new T.Scene();
   isolated.add(probe);
   rig.key.shadow.camera.layers.set(1);
   scene.add(visible,rig.key,rig.key.target,rig.hemi,rig.flash);
@@ -130,7 +144,8 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
       rig.update(frame,null,scene,perspective);
       visible.position.copy(frame.camera.position);
       overcast.value.copy(x.uOvercastColor.value);
-      for (const sky of [visible,probe]) {
+      for (let i = 0; i < domes.length; i++) {
+        const sky = domes[i];
         sky.sunPosition.value.copy(x.sunPosition.value);
         sky.rayleigh.value = x.rayleigh.value; sky.turbidity.value = x.turbidity.value;
         sky.mieCoefficient.value = x.mieCoefficient.value; sky.mieDirectionalG.value = x.mieDirectionalG.value;
