@@ -14,7 +14,7 @@ import {
   B, LIMB, PI, OFFSET, POSE_SIZE, ROW, ROW_TEXELS, boneWorldAt, computeMorph, copyPose, createFK, createMorph, createPose,
   beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPointTo, quat, solveFK, solveLimbs, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
-import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, callOver, cradle, cradleFor, gaitFrequency, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
+import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
 import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
 import { LIMB_TIP, createProps } from './creatures/props';
@@ -318,6 +318,20 @@ export const LOD_FADE = 0.25;           // seconds two LOD meshes overlap after 
 export const HERO_ENTER_PX = 420, HERO_EXIT_PX = 380, HERO_STEAL = 1.25, HERO_STEAL_S = 0.5;
 /** Load priority of the close-up model in the asset manager: ahead of detail (tier 2) art, behind nothing a first look needs. */
 export const HERO_ASSET_PRIORITY = 50;
+/**
+ * GP-5 is two limits on the colour triangles the layer submits (bodies and shell layers; shadows, props and the
+ * portrait are not in it).
+ *
+ * Per focal animal: the one hero mesh, HERO_TRIANGLE_BUDGET. The version 1 model is 100,998; the version 2 model
+ * (53,536 with its cards) lowers this in wave C3.
+ *
+ * Per shot: everything drawn while the hero mesh is on screen, HERO_SHOT_TRIANGLE_BUDGET. That is the hero's budget
+ * once more for all that surrounds it: three level-0 neighbours (75,828), or a level-0 partner with its three shell
+ * layers (101,104). Bodies are never dropped to meet it. Shell layers are what it is met with: the focal animal is
+ * given its layers first, then its partner, as many as fit. The other neighbours share what is left, every one the
+ * same number of layers, so theirs are the first to go and no one of them is singled out.
+ */
+export const HERO_TRIANGLE_BUDGET = 102_000, HERO_SHOT_TRIANGLE_BUDGET = 204_000;
 /** allowHero false caps the animal at level 0 (wave C1: one hero in the world, so a close group costs one hero mesh,
  * not one per animal). */
 export function selectLod(px: number, previous: number, ready: number, allowHero = true) {
@@ -443,15 +457,35 @@ function emitShell(b: ShellBuffer, slot: number, n: number, sign: number) {
   }
 }
 
-/** heroShells false (the layer's default since wave C1) packs the full-body shell layers for level 0 only: the hero
- * mesh carries its own coat detail, and three more fur passes over an animal that fills the screen were the largest
- * single cost of a close orbit. */
-export function packShells(a: LodState & Pick<Anim, 'slot' | 'visible' | 'fade' | 'carry' | 'px'>,
-  fine: ShellBuffer, mid: ShellBuffer, k: number, q: Quality, close: boolean, heroShells = true) {
+type ShellSubject = LodState & Pick<Anim, 'slot' | 'visible' | 'fade' | 'carry' | 'px'>;
+/** Full-body shell layers an animal asks for this frame (`k`: its level change, 0 when settled): none while it fades
+ * out, rides or the quality is Low, three on High and one otherwise. heroShells false (the layer's default since wave
+ * C1) asks for them at level 0 only: the hero mesh carries its own coat detail, and three more fur passes over an
+ * animal that fills the screen were the largest single cost of a close orbit. */
+export function shellLayersWanted(a: ShellSubject, k: number, q: Quality, heroShells = true): number {
+  if (!a.visible || a.fade >= 0.01 || a.carry || q === 'low') return 0;
+  const now = a.lod === 0 || (heroShells && a.lod === 3), from = k > 0 && (a.lodFrom === 0 || (heroShells && a.lodFrom === 3));
+  return now || from ? (q === 'high' ? 3 : 1) : 0;
+}
+
+/**
+ * Whose shell layers a shot with a hero keeps first: 0 the focal animal (the hero or the selected animal), 1 an
+ * animal paired with it (its partner in a groom, a lap, a play bout: the two are looked at together), 2 anyone else.
+ */
+export function shellRank(a: Pick<Anim, 'id' | 'partnerId'>, heroId: number, selectedId: number, heroPartner: number, selectedPartner: number): 0 | 1 | 2 {
+  if (a.id === heroId || a.id === selectedId) return 0;
+  if (a.id === heroPartner || a.id === selectedPartner) return 1;
+  return a.partnerId >= 0 && (a.partnerId === heroId || a.partnerId === selectedId) ? 1 : 2;
+}
+
+/** `layers` caps the body layers (the shot budget's grant). `cut` thins them out on their way to none or back
+ * (0 whole, 1 gone), with the dither a level change gives the mesh that leaves, so a coat never pops. */
+export function packShells(a: ShellSubject, fine: ShellBuffer, mid: ShellBuffer, k: number, q: Quality, close: boolean, heroShells = true, layers = 3, cut = 0) {
   a.hadTips = false;
   if (!a.visible || a.fade >= 0.01 || a.carry || q === 'low') { a.drainTips = false; return; }
   const now = a.lod === 0 || (heroShells && a.lod === 3), from = k > 0 && (a.lodFrom === 0 || (heroShells && a.lodFrom === 3));
-  if (now || from) emitShell(fine, a.slot, q === 'high' ? 3 : 1, now && from || !k ? 0 : now ? -k : k);
+  const n = Math.min(q === 'high' ? 3 : 1, layers);
+  if ((now || from) && n > 0 && cut < 1) emitShell(fine, a.slot, n, now && from || !k ? (cut > 0 ? 1 - cut : 0) : now ? -k : k);
   if (!close || q !== 'high') { a.drainTips = false; return; }
   if (a.lod === 1 && a.px > 250) {
     emitShell(mid, a.slot, 3, k ? -k : 0);
@@ -618,6 +652,8 @@ export interface Anim {
   lodFrom: number; lodT: number;   // LOD cross-fade (G5 D7): previous mesh and seconds since the switch
   head: THREE.Vector3; top: number; troopColor: string;
   pick: THREE.Mesh; partnerId: number; look: Float32Array; hasLook: boolean;
+  /** How far the shot budget has taken this animal's shell layers away: 0 all of them, 1 none (eased over LOD_FADE). */
+  shellCut: number;
   paired: boolean; pairClip: string | null;
   onBranch: boolean;               // sitting on an environment-provided crown limb (no prop branch needed)
   /** Stage W9 (creatures/perch.ts; layoutCrowns): its seat off the ground. up: it sits in a crown this frame (not on
@@ -825,6 +861,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     group.add(mesh);
     return { mesh, buffer, attributes };
   });
+  // GP-5 scratch, by slot: each animal's level change this frame, its rank in the shot (shellRank) and the shell layers
+  // the shot budget grants the focal animal and its partner.
+  const shellK = new Float32Array(CAPACITY), shellGrant = new Uint8Array(CAPACITY), shellRanks = new Uint8Array(CAPACITY);
+  /** Triangles of one instance of a mesh; 0 for a level that has not arrived. */
+  const trianglesOf = (mesh: THREE.InstancedMesh | undefined) => mesh ? (mesh.geometry.index ? mesh.geometry.index.count : mesh.geometry.attributes.position.count) / 3 : 0;
   makeLod(buildChimpGeometry(0.033, true).geometry, 2);
   // Shadows come from a low-LOD proxy of every visible animal: its colour pass is clipped away in
   // the vertex shader, so only the shadow map pays for it and fine LODs skip the shadow pass.
@@ -948,9 +989,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
      * vertex count and how often the slot changed; prefer 'procedural' to compare the two (an A/B for captures). */
     hero: { drawn: 'none' | 'procedural' | 'asset'; asset: string; vertices: number; swaps: number; prefer: 'asset' | 'procedural';
       /** Wave C1: the animal holding the one hero level (-1 none). */ id: number };
-    /** Wave C1 A/B: true draws the full-body shell layers over the hero again, as before the wave. */ heroShells: boolean;
+    /** Wave C1 A/B: true draws the full-body shell layers over the hero again and budgets nothing, as before the wave. */ heroShells: boolean;
+    /** GP-5: the whole-shot budget in force while a hero mesh is drawn (Infinity: none, for an A/B). */ shotBudget: number;
+    /** GP-5: colour triangles submitted this frame. body is every level's mesh (hero is the hero meshes' share of it),
+     * shell the layers drawn, withheld the layers the shot budget keeps back once their fade has ended. */
+    triangles: { body: number; shell: number; hero: number; withheld: number };
   } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0,
-    hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset', id: -1 }, heroShells: false };
+    hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset', id: -1 }, heroShells: false,
+    shotBudget: HERO_SHOT_TRIANGLE_BUDGET, triangles: { body: 0, shell: 0, hero: 0, withheld: 0 } };
   // Harness probe (?debug=feet): ankle and wrist world points, stance flags, lock states and counters.
   const FEET = [B.handL, B.handR, B.footL, B.footR];
   // Limb sets for rig.ts solveLimbs, one bit per LIMB.
@@ -1006,7 +1052,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0,
       bristle: 0, dim: 0, fade: 0, blinkAt: hash01(chimp.id, 9) * 4, mouth: 0, grin: 0, appearanceAt: -1, deadAt: null,
       px: 0, visible: true, lod: 2, hadTips: false, drainTips: false, lodFrom: 2, lodT: 99, poseAccum: 99, lastSkinFrame: -1, head: new THREE.Vector3(), top: 1, troopColor: '#cccccc',
-      pick, partnerId: -1, look: new Float32Array(3), hasLook: false, paired: false, pairClip: null, onBranch: false,
+      pick, partnerId: -1, shellCut: 0, look: new Float32Array(3), hasLook: false, paired: false, pairClip: null, onBranch: false,
       up: false, seatHost: -1, seatX: 0, seatY: 0, seatZ: 0, seatFace: NaN, sx: 0, sy: 0, sz: 0, seated: false, glide: 0, perchRole: 0, lies: false,
       gFrame: -1, gx: 0, gy: 0, gz: 0, gyaw: 0, gt0: 0, gt1: 0, gOn: false, wasHost: false, g0: 0, g1: 0, gm: 0, gr: 0.1, gJoin: -1, nursed: false, holdsBack: false,
       ownFrame: -1, ownX: 0, ownY: 0, ownZ: 0, ownYaw: 0, ownLimb: false, ownTop: Infinity, ownSrc: -1, ownCut: -1,
@@ -3753,10 +3799,48 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         heroOut.slots.array[heroOutCount] = a.slot;
         heroOut.fades.array[heroOutCount++] = bodyLodFade(heroK, false, protect);
       }
-      packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView, debug.heroShells);
+      shellK[a.slot] = k;
       if (a.px > 18) emitProps(a);
     }
     props.end();
+    // GP-5: the bodies are what they are. Shell layers come out of what the shot's budget has left: the focal animal's
+    // first, then its partner's, then the same number for every other neighbour.
+    const tri = debug.triangles, layerTriangles = trianglesOf(shells[0].mesh);
+    tri.hero = counts[3] * trianglesOf(lods[3]) + (heroOut ? heroOutCount * trianglesOf(heroOut.mesh) : 0);
+    tri.body = tri.hero + counts[0] * trianglesOf(lods[0]) + counts[1] * trianglesOf(lods[1]) + counts[2] * trianglesOf(lods[2]);
+    const budgeted = tri.hero > 0 && !debug.heroShells && layerTriangles > 0;
+    let room = budgeted ? Math.max(0, debug.shotBudget - tri.body) : Infinity, others = 0, withheld = 0;
+    if (budgeted) {
+      const selectedId = frame.selectedId ?? -1;
+      const heroPartner = heroId >= 0 ? anims.get(heroId)?.partnerId ?? -1 : -1, selectedPartner = selectedId >= 0 ? anims.get(selectedId)?.partnerId ?? -1 : -1;
+      for (let index = 0; index < animList.length; index++) {
+        const a = animList[index], rank = shellRanks[a.slot] = shellRank(a, heroId, selectedId, heroPartner, selectedPartner);
+        if (rank === 2 && shellLayersWanted(a, shellK[a.slot], q, false)) others++;
+      }
+      for (let rank = 0; rank < 2; rank++) {
+        for (let index = 0; index < animList.length; index++) {
+          const a = animList[index];
+          if (!a.visible || shellRanks[a.slot] !== rank) continue;
+          const grant = Math.min(shellLayersWanted(a, shellK[a.slot], q, false), Math.floor(room / layerTriangles));
+          shellGrant[a.slot] = grant; room -= grant * layerTriangles;
+        }
+      }
+    }
+    const each = others ? Math.floor(room / (others * layerTriangles)) : 0;
+    const ease = debug.lodFade ? dt / LOD_FADE : 1;
+    for (let index = 0; index < animList.length; index++) {
+      const a = animList[index], rank = budgeted ? shellRanks[a.slot] : 0;
+      // Out of view nothing eases: the animal comes back as the budget has it, not with a coat that then thins out.
+      if (!a.visible) { a.shellCut = budgeted && rank === 2 && each === 0 ? 1 : 0; continue; }
+      const k = shellK[a.slot], want = shellLayersWanted(a, k, q, debug.heroShells);
+      const grant = !budgeted ? want : rank < 2 ? shellGrant[a.slot] : Math.min(want, each);
+      withheld += want - grant;
+      // Taken away or given back over the length of a level change. While they thin out the animal draws all it asked for.
+      a.shellCut = want > 0 && grant === 0 ? Math.min(1, a.shellCut + ease) : Math.max(0, a.shellCut - ease);
+      packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView, debug.heroShells, grant > 0 ? grant : want, a.shellCut);
+    }
+    tri.withheld = withheld * layerTriangles;
+    tri.shell = shells[0].buffer.count * layerTriangles + shells[1].buffer.count * trianglesOf(shells[1].mesh);
     for (let l = 0; l < 4; l++) if (lods[l]) { lods[l].count = counts[l]; slotAttrs[l].needsUpdate = true; fadeAttrs[l].needsUpdate = true; }
     if (heroOut) {
       heroOut.mesh.count = heroOutCount;

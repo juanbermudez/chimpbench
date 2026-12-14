@@ -1,14 +1,19 @@
 // Wave C1, the hero orbit fix: one animal in the world is drawn with the hero mesh, and the hero carries no full-body
 // shell layers. The rules are tested alone (pickHero, selectLod, packShells, heroLevelHeld) and then on the layer itself,
 // headless, with the committed hero asset: a close group never draws two hero meshes, and an orbit on one animal
-// submits the hero's triangles and nothing on top of them (GP-5).
+// submits the hero's triangles and nothing on top of them (GP-5, per focal animal).
+//
+// GP-5 has a second limit, per shot: with the hero on screen everything the layer submits stays inside
+// HERO_SHOT_TRIANGLE_BUDGET. The named shot (hero-orbit) frames a party of four, so it is pinned here as four animals:
+// bodies are never dropped, the focal animal's partner keeps the shell layers that fit, and the other neighbours share
+// what is left, all alike.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type * as THREE from 'three';
 import {
-  HERO_ENTER_PX, HERO_EXIT_PX, HERO_STEAL, HERO_STEAL_S, LOD_FADE,
-  advanceLod, createHeroPick, heroLevelHeld, packShells, pickHero, selectLod, shellBuffer,
+  HERO_ENTER_PX, HERO_EXIT_PX, HERO_SHOT_TRIANGLE_BUDGET, HERO_STEAL, HERO_STEAL_S, HERO_TRIANGLE_BUDGET, LOD_FADE,
+  advanceLod, createHeroPick, heroLevelHeld, packShells, pickHero, selectLod, shellBuffer, shellLayersWanted, shellRank,
 } from '../src/render/creatures';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { BUILTIN_MANIFEST, LEGACY_HERO_FILE, createArtAssetManager, startAssets, type AssetEntry, type AssetIO } from '../src/render/assets';
@@ -138,6 +143,54 @@ test('packShells: without hero shells the hero level packs no body layers, and l
   assert.equal(medium.count, 1, 'one layer on the middle quality tier');
 });
 
+test('packShells: a grant caps the layers, and a cut thins them out with the dither of a mesh that leaves', () => {
+  type ShellAnimal = Parameters<typeof packShells>[0];
+  const state = (lod: number, lodFrom = lod, patch: Partial<ShellAnimal> = {}): ShellAnimal => ({ lod, lodFrom, lodT: LOD_FADE, hadTips: false, drainTips: false, slot: 5, visible: true, fade: 0, carry: 0, px: 600, ...patch });
+  const pack = (a: ShellAnimal, k: number, layers?: number, cut?: number, q: 'high' | 'medium' = 'high') => {
+    const fine = shellBuffer();
+    packShells(a, fine, shellBuffer(), k, q, true, false, layers, cut);
+    return { n: fine.count, depth: [...fine.depth.subarray(0, fine.count)].map(d => +d.toFixed(3)), sign: fine.count ? +fine.fades[0].toFixed(3) : NaN };
+  };
+  assert.deepEqual(pack(state(0), 0), { n: 3, depth: [0.333, 0.667, 1], sign: 0 }, 'no grant given: all three, as before');
+  assert.deepEqual(pack(state(0), 0, 3, 0), { n: 3, depth: [0.333, 0.667, 1], sign: 0 });
+  assert.deepEqual(pack(state(0), 0, 1), { n: 1, depth: [1], sign: 0 }, 'a grant of one is the middle tier\'s single layer');
+  assert.deepEqual(pack(state(0), 0, 2), { n: 2, depth: [0.5, 1], sign: 0 });
+  assert.deepEqual(pack(state(0), 0, 0), { n: 0, depth: [], sign: NaN }, 'a grant of none');
+  assert.deepEqual(pack(state(0), 0, 3, 0, 'medium'), { n: 1, depth: [1], sign: 0 }, 'never more than the quality tier draws');
+  // The cut: coverage 1 - cut with the outgoing dither (a positive weight keeps the pixels under it), none at 1.
+  assert.deepEqual(pack(state(0), 0, 3, 0.25), { n: 3, depth: [0.333, 0.667, 1], sign: 0.75 });
+  assert.deepEqual(pack(state(0), 0, 3, 0.999), { n: 3, depth: [0.333, 0.667, 1], sign: 0.001 });
+  assert.deepEqual(pack(state(0), 0, 3, 1), { n: 0, depth: [], sign: NaN });
+  // An animal that is changing level itself keeps that change's own weights.
+  assert.deepEqual(pack(state(0, 1), 0.5, 3, 0.25).sign, -0.5);
+
+  // What an animal asks for, which the grant is taken from.
+  assert.equal(shellLayersWanted(state(0), 0, 'high', false), 3);
+  assert.equal(shellLayersWanted(state(0), 0, 'medium', false), 1);
+  assert.equal(shellLayersWanted(state(0), 0, 'low', false), 0);
+  assert.equal(shellLayersWanted(state(3), 0, 'high', false), 0, 'a settled hero asks for none');
+  assert.equal(shellLayersWanted(state(3), 0, 'high', true), 3, 'unless the rule before the wave is switched back on');
+  assert.equal(shellLayersWanted(state(3, 0), 0.5, 'high', false), 3, 'entering the hero level, the level-0 layers are still leaving');
+  assert.equal(shellLayersWanted(state(1), 0, 'high', false), 0);
+  assert.equal(shellLayersWanted(state(0, 0, { visible: false }), 0, 'high', false), 0);
+  assert.equal(shellLayersWanted(state(0, 0, { carry: 1 }), 0, 'high', false), 0);
+  assert.equal(shellLayersWanted(state(0, 0, { fade: 0.5 }), 0, 'high', false), 0);
+});
+
+test('shellRank: the focal animal, then whoever is paired with it, then everyone else', () => {
+  const a = (id: number, partnerId = -1) => ({ id, partnerId });
+  // Hero 1 (paired with 2), selected animal 5 (paired with 6).
+  const rank = (who: { id: number; partnerId: number }) => shellRank(who, 1, 5, 2, 6);
+  assert.equal(rank(a(1, 2)), 0, 'the hero');
+  assert.equal(rank(a(5, 6)), 0, 'the selected animal, when it is not the hero');
+  assert.equal(rank(a(2, 1)), 1, 'the hero\'s partner');
+  assert.equal(rank(a(6)), 1, 'named by the selected animal only');
+  assert.equal(rank(a(7, 1)), 1, 'an animal that is acting on the hero');
+  assert.equal(rank(a(8, 9)), 2, 'a pair of their own');
+  assert.equal(rank(a(9)), 2);
+  assert.equal(shellRank(a(3), -1, -1, -1, -1), 2, 'no focal animal: nobody is paired with it');
+});
+
 // The layer's own level rules in a loop, as update() runs them: a crowd of animals whose sizes cross each other.
 test('the level rules never put two animals on the hero mesh, through any change of hero', () => {
   interface A { id: number; visible: boolean; px: number; lod: number; lodFrom: number; lodT: number; hadTips: boolean; drainTips: boolean }
@@ -192,7 +245,8 @@ function heroSlots(stage: Stage) {
   }
   return slots;
 }
-type HeroDebug = { hero: { drawn: string; asset: string; id: number; vertices: number }; heroShells: boolean };
+type HeroDebug = { hero: { drawn: string; asset: string; id: number; vertices: number }; heroShells: boolean; shotBudget: number;
+  triangles: { body: number; shell: number; hero: number; withheld: number } };
 const debugOf = (stage: Stage) => stage.layer.debug as unknown as HeroDebug;
 async function withAssetHero(stage: Stage) {
   await stage.ready();
@@ -207,7 +261,7 @@ function frame(stage: Stage, id: number, distance: number, dirX: number, dirZ: n
   stage.camera.updateMatrixWorld();
 }
 
-test('GP-5: an orbit on one animal draws the hero mesh alone, at most 102,000 creature colour triangles', async () => {
+test('GP-5, per focal animal: an orbit on one animal draws the hero mesh alone, at most 102,000 creature colour triangles', async () => {
   const stage = createStage();
   // The shot the gate is defined on has one animal in view. A resting adult is stood well clear of the group (the
   // stage's world is a script, not the simulation), and the camera stays on the group's side of it, looking away.
@@ -235,7 +289,9 @@ test('GP-5: an orbit on one animal draws the hero mesh alone, at most 102,000 cr
   assert.equal(stage.anim(subject).lod, 3);
   const now = colourTriangles(stage);
   assert.deepEqual(now, { body: 100998, shell: 0, total: 100998 }, 'the v1 hero and no shell layers');
-  assert.ok(orbit(240, 60) <= 102000, 'never above the gate along the orbit');
+  assert.equal(HERO_TRIANGLE_BUDGET, 102000);
+  assert.ok(orbit(240, 60) <= HERO_TRIANGLE_BUDGET, 'never above the gate along the orbit');
+  assert.deepEqual(debugOf(stage).triangles, { body: 100998, shell: 0, hero: 100998, withheld: 0 }, 'the layer reports the same counts');
 
   // The switch that restores the rule before the wave: three shell layers of the level-0 body over the hero.
   debugOf(stage).heroShells = true;
@@ -244,6 +300,154 @@ test('GP-5: an orbit on one animal draws the hero mesh alone, at most 102,000 cr
   debugOf(stage).heroShells = false;
   orbit(30, 330);
   assert.equal(colourTriangles(stage).total, 100998);
+  stage.dispose();
+});
+
+const LOD0 = 25276, HERO = 100998;
+const FADE_FRAMES = Math.ceil(LOD_FADE * 60) + 2;
+/** Puts an animal of the scripted world somewhere else. */
+function place(stage: Stage, id: number, x: number, z: number) {
+  const c = stage.world.chimps.find(c => c.id === id)!;
+  c.position[0] = x; c.position[2] = z;
+}
+const adultsAtRest = (stage: Stage) => stage.roles.rest.filter(id => stage.world.chimps.find(c => c.id === id)!.age >= 15);
+const inView = (stage: Stage) => stage.ids.filter(id => stage.anim(id).visible);
+
+test('GP-5, per shot: hero-orbit as a party of four stays inside the shot budget, by its neighbours\' shell layers alone', async () => {
+  assert.equal(HERO_SHOT_TRIANGLE_BUDGET, 204000);
+  const stage = createStage(), debug = debugOf(stage);
+  // The shot the probe times (seed 48, tick 840): the selected animal at 1.6 m with three neighbours around it, all
+  // four large enough for the hero level. Pinned here with four resting adults stood clear of the rest of the stage.
+  const [subject, ...neighbours] = adultsAtRest(stage).slice(0, 4);
+  place(stage, subject, 30, 0); place(stage, neighbours[0], 30.2, -1); place(stage, neighbours[1], 31.1, 0.15); place(stage, neighbours[2], 30.3, 1);
+  stage.step(1 / 60);
+  stage.frame.selectedId = subject;
+  frame(stage, subject, 1.6, 1, 0);
+  await withAssetHero(stage);
+  const hold = (frames: number, check?: (f: number) => void) => {
+    for (let f = 0; f < frames; f++) {
+      const ang = 0.4 * Math.sin(f / 90);   // the orbit swings a little: every neighbour stays in the picture
+      frame(stage, subject, 1.6, Math.cos(ang), Math.sin(ang));
+      stage.step(1 / 60);
+      check?.(f);
+    }
+  };
+  hold(60);
+  assert.deepEqual(inView(stage).sort((a, b) => a - b), [subject, ...neighbours].sort((a, b) => a - b), 'four animals in view, and no fifth');
+  for (const id of inView(stage)) assert.ok(stage.anim(id).px > HERO_ENTER_PX, `animal ${id} is large enough for the hero level (${stage.anim(id).px.toFixed(0)} px)`);
+  assert.deepEqual([subject, ...neighbours].map(id => stage.anim(id).lod), [3, 0, 0, 0], 'one hero, three level-0 neighbours');
+
+  // High: the bodies, and none of the nine layers the neighbours ask for.
+  assert.deepEqual(colourTriangles(stage), { body: HERO + 3 * LOD0, shell: 0, total: 176826 });
+  assert.deepEqual(debug.triangles, { body: 176826, shell: 0, hero: HERO, withheld: 9 * LOD0 }, 'bodies and shells reported apart, with what was held back');
+  assert.ok(debug.triangles.hero <= HERO_TRIANGLE_BUDGET, 'the per-animal limit holds inside the shot');
+  hold(240, f => {
+    const now = colourTriangles(stage);
+    assert.ok(now.total <= HERO_SHOT_TRIANGLE_BUDGET, `frame ${f}: ${now.total} triangles`);
+    assert.equal(now.body, 176826, `frame ${f}: every body is drawn (${inView(stage).length} animals)`);
+  });
+
+  // Without the budget the same shot is what the audit traced: nine layers on High, three on Smooth's middle tier.
+  debug.shotBudget = Infinity;
+  hold(1);
+  assert.ok(colourTriangles(stage).shell > 0, 'the layers come back');
+  assert.ok(meshes(stage, ['chimps-shells'])[0].geometry.getAttribute('aLodFade').array[0] > 0, 'thin at first, not at once');
+  hold(FADE_FRAMES);
+  assert.deepEqual(colourTriangles(stage), { body: 176826, shell: 9 * LOD0, total: 404310 });
+  assert.deepEqual(debug.triangles, { body: 176826, shell: 227484, hero: HERO, withheld: 0 });
+  stage.frame.quality = 'medium';
+  hold(2);
+  assert.equal(colourTriangles(stage).total, 252654);
+  // Back under the budget: the layers thin out over a level change's length, then they are gone, on both tiers.
+  debug.shotBudget = HERO_SHOT_TRIANGLE_BUDGET;
+  hold(1);
+  assert.equal(colourTriangles(stage).shell, 3 * LOD0, 'still drawn on the frame the budget takes hold');
+  const fade = meshes(stage, ['chimps-shells'])[0].geometry.getAttribute('aLodFade').array[0];
+  assert.ok(fade > 0 && fade < 1, `at a part of their coverage (${fade})`);
+  hold(FADE_FRAMES);
+  assert.deepEqual(colourTriangles(stage), { body: 176826, shell: 0, total: 176826 }, 'Smooth');
+  stage.frame.quality = 'high';
+  hold(FADE_FRAMES);
+  assert.deepEqual(colourTriangles(stage), { body: 176826, shell: 0, total: 176826 }, 'High');
+
+  // More neighbours than the budget has room for: every one of them is still drawn. Only shell layers are budgeted.
+  const more = adultsAtRest(stage).slice(4, 6);
+  place(stage, more[0], 31.0, -0.9); place(stage, more[1], 31.2, 1.0);
+  hold(FADE_FRAMES + 30);
+  assert.equal(inView(stage).length, 6);
+  assert.deepEqual(colourTriangles(stage), { body: HERO + 5 * LOD0, shell: 0, total: 227378 }, 'over the budget by its bodies: none is hidden');
+  assert.ok(colourTriangles(stage).total > HERO_SHOT_TRIANGLE_BUDGET);
+  stage.dispose();
+});
+
+test('GP-5, per shot: the focal animal\'s partner keeps its shell layers, as many as the budget has room for', async () => {
+  const stage = createStage(), debug = debugOf(stage);
+  // A grooming pair, the groomer selected, stood clear of the rest of the stage: one hero and its level-0 partner
+  // (the locked pair-groom shot's composition).
+  const groomer = stage.roles.groom[0], partner = stage.roles.groomee[0];
+  place(stage, groomer, 30, 0); place(stage, partner, 30.9, 0.3);
+  stage.step(1 / 60);
+  stage.frame.selectedId = groomer;
+  const look = () => {
+    const a = stage.anim(groomer), b = stage.anim(partner);
+    const mx = (a.bx + b.bx) / 2, mz = (a.bz + b.bz) / 2, s = a.morph.size;
+    stage.camera.position.set(mx, a.by + 0.6 * s, mz + 1.25);
+    stage.camera.lookAt(mx, a.by + 0.4 * s, mz);
+    stage.camera.updateMatrixWorld();
+  };
+  const hold = (frames: number) => { for (let f = 0; f < frames; f++) { look(); stage.step(1 / 60); } };
+  const sizes = () => inView(stage).map(id => `${id}: ${stage.anim(id).px.toFixed(0)} px`).join(', ');
+  look();
+  await withAssetHero(stage);
+  hold(60);
+  assert.deepEqual(inView(stage).sort((a, b) => a - b), [groomer, partner].sort((a, b) => a - b), `the pair alone (${sizes()})`);
+  assert.deepEqual([stage.anim(groomer).lod, stage.anim(partner).lod], [3, 0]);
+  assert.equal(stage.anim(partner).partnerId, groomer, 'the layer has them as a pair');
+  assert.deepEqual(colourTriangles(stage), { body: HERO + LOD0, shell: 3 * LOD0, total: 202102 }, 'all three of the partner\'s layers');
+  assert.deepEqual(debug.triangles, { body: 126274, shell: 75828, hero: HERO, withheld: 0 }, 'nothing is held back from the pair');
+  assert.ok(colourTriangles(stage).total <= HERO_SHOT_TRIANGLE_BUDGET);
+  assert.equal(meshes(stage, ['chimps-shells'])[0].geometry.getAttribute('aLodFade').array[0], 0, 'at full coverage');
+
+  // Two more adults sit down behind them. Their bodies take room: the partner keeps the layer that still fits and the
+  // newcomers, with nothing left to share, draw none.
+  const [left, right] = adultsAtRest(stage);
+  place(stage, left, 29.9, -1.1); place(stage, right, 31.0, -1.0);
+  hold(FADE_FRAMES + 30);
+  assert.equal(inView(stage).length, 4, `four in view (${sizes()})`);
+  assert.deepEqual([left, right].map(id => stage.anim(id).lod), [0, 0], sizes());
+  assert.deepEqual(colourTriangles(stage), { body: HERO + 3 * LOD0, shell: LOD0, total: 202102 });
+  assert.deepEqual(debug.triangles, { body: 176826, shell: LOD0, hero: HERO, withheld: 8 * LOD0 });
+  const shells = meshes(stage, ['chimps-shells'])[0];
+  assert.equal(shells.count, 1);
+  assert.equal(shells.geometry.getAttribute('aSlot').array[0], stage.anim(partner).slot, 'the one layer is the partner\'s');
+  assert.ok(colourTriangles(stage).total <= HERO_SHOT_TRIANGLE_BUDGET);
+  stage.dispose();
+});
+
+test('GP-5, per shot: neighbours that are not the focal animal\'s partner share what is left, all alike', async () => {
+  const stage = createStage(), debug = debugOf(stage);
+  const [subject, one, two] = adultsAtRest(stage);
+  place(stage, subject, 30, 0); place(stage, one, 30.2, -1);
+  stage.step(1 / 60);
+  stage.frame.selectedId = subject;
+  const hold = (frames: number) => { for (let f = 0; f < frames; f++) { frame(stage, subject, 1.6, 1, 0); stage.step(1 / 60); } };
+  hold(1);
+  await withAssetHero(stage);
+  hold(60);
+  // One neighbour: its three layers fit beside the hero, so it keeps them, partner or not.
+  assert.equal(inView(stage).length, 2);
+  assert.equal(stage.anim(one).partnerId, -1, 'not a pair');
+  assert.deepEqual(colourTriangles(stage), { body: HERO + LOD0, shell: 3 * LOD0, total: 202102 });
+  assert.equal(debug.triangles.withheld, 0);
+  // Two: one layer each fits, three each do not.
+  place(stage, two, 30.3, 1);
+  hold(FADE_FRAMES + 30);
+  assert.equal(inView(stage).length, 3);
+  assert.deepEqual(colourTriangles(stage), { body: HERO + 2 * LOD0, shell: 2 * LOD0, total: 202102 });
+  assert.deepEqual(debug.triangles, { body: 151550, shell: 2 * LOD0, hero: HERO, withheld: 4 * LOD0 });
+  const shells = meshes(stage, ['chimps-shells'])[0], slots = [...shells.geometry.getAttribute('aSlot').array.slice(0, shells.count)].sort((a, b) => a - b);
+  assert.deepEqual(slots, [stage.anim(one).slot, stage.anim(two).slot].sort((a, b) => a - b), 'one layer on each of them');
+  assert.ok(colourTriangles(stage).total <= HERO_SHOT_TRIANGLE_BUDGET);
   stage.dispose();
 });
 
