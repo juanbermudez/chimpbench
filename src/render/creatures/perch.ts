@@ -4,6 +4,7 @@
 // wild chimpanzees arrange themselves on a branch, how long a resting posture lasts or how often each is taken (Hunt
 // 1992 there gives sitting and arm-hanging as postures that occur, not these shares). Render only: nothing reads or
 // writes the World.
+import { Vector3 } from 'three';
 import { hash01 } from './util';
 import { hashUnit } from './secondary';
 
@@ -452,33 +453,39 @@ export function attachEase(w: number): number { const t = w < 0 ? 0 : w > 1 ? 1 
 /** Any {x, y, z} (three.js Vector3 fits). */
 export interface Vec3Like { x: number; y: number; z: number }
 /**
- * WoodQueries.branchOffset (E/1): how far the branch an animal sits on has moved from rest at `u` along it (out, m)
- * and how its tangent turned (tangentDelta). `previous` is the offset of the frame before (for the environment's own
- * continuity). Returns false, with out and tangentDelta exactly zero, when the branch does not move.
+ * E1's locked WoodQueries.branchOffset (env-contract.ts), so the environment's method is passed as it is: writes how far
+ * the branch has moved from rest at `u` along it into `out` (m) and how its tangent turned into `tangentDelta`, both
+ * with `.set()`, so they must be real Vector3s. `previous` true asks for the offset of the frame before instead of this
+ * frame's. Returns false, with out and tangentDelta zero, when the branch does not move.
  */
-export type BranchOffset = (treeId: number, seed: number, out: Vec3Like, u: number, previous: Vec3Like, tangentDelta: Vec3Like) => boolean;
+export type BranchOffset = (treeId: number, seed: number, out: Vector3, u?: number, previous?: boolean, tangentDelta?: Vector3) => boolean;
 /** A branch support frame (creatures.ts BranchFrame fits): rest centre on the axis, the seat on top, unit axis, normal
  * and lateral, the radius in axisRadius.w, yaw and pitch of the axis. */
 export interface SupportFrame {
   center: Vec3Like; top: Vec3Like; axis: Vec3Like; normal: Vec3Like; lateral: Vec3Like;
   axisRadius: { w: number }; yaw: number; pitch: number;
 }
-/** Scratch the offset is read into (one per caller; reused every frame). */
-export interface BranchOffsetScratch { off: Vec3Like; prev: Vec3Like; tan: Vec3Like }
-export function branchOffsetScratch(): BranchOffsetScratch { return { off: { x: 0, y: 0, z: 0 }, prev: { x: 0, y: 0, z: 0 }, tan: { x: 0, y: 0, z: 0 } }; }
+/** Vector3s the offsets are read into, made once per caller and reused every frame: this frame's offset, the
+ * environment's offset of the frame before (zero when it has none or the branch is still) and the tangent change. */
+export interface BranchOffsetScratch { readonly off: Vector3; readonly prev: Vector3; readonly tan: Vector3 }
+export function branchOffsetScratch(): BranchOffsetScratch { return { off: new Vector3(), prev: new Vector3(), tan: new Vector3() }; }
 /**
  * Applies the branch's motion to a valid support frame ONCE: the offset moves the rest centre, the tangent change turns
  * the axis (renormalized), and normal, lateral, the seat on top (centre + normal · (r + 0.04)), yaw and pitch are
  * recomputed from them. Call it once per frame after the rest frame is read (creatures.ts readBranch), before anything
- * uses the frame. Absent hook, or a hook that returns false: the frame is untouched, bit for bit (a false hook's offset
- * is exactly zero, so `prev` becomes zero). Returns true when the frame moved. No allocation.
+ * uses the frame. Absent hook: nothing is touched. A hook that returns false or a non-finite offset: the frame is
+ * untouched, bit for bit, and `s.prev` is zero. Otherwise `s.prev` is the environment's previous-frame offset (asked
+ * with previous = true; zero if it has none), for callers that want the branch's speed. Returns true when the frame
+ * moved. No allocation.
  */
 export function applyBranchOffset(f: SupportFrame, tree: number, seed: number, u: number, offset: BranchOffset | undefined, s: BranchOffsetScratch): boolean {
   if (!offset) return false;
-  const o = s.off, t = s.tan;
-  o.x = o.y = o.z = 0; t.x = t.y = t.z = 0;
-  if (!offset(tree, seed, o, u, s.prev, t)) { s.prev.x = s.prev.y = s.prev.z = 0; return false; }
-  if (!Number.isFinite(o.x + o.y + o.z + t.x + t.y + t.z)) return false;
+  const o = s.off, t = s.tan, p = s.prev;
+  // (Zeroed first: tangentDelta is optional in the contract, so a hook may leave it unwritten.)
+  o.set(0, 0, 0); t.set(0, 0, 0);
+  if (!offset(tree, seed, o, u, false, t) || !Number.isFinite(o.x + o.y + o.z + t.x + t.y + t.z)) { p.set(0, 0, 0); return false; }
+  p.set(0, 0, 0);
+  if (!offset(tree, seed, p, u, true) || !Number.isFinite(p.x + p.y + p.z)) p.set(0, 0, 0);
   const { center: c, top, axis: a, normal: n, lateral: l } = f;
   let ax = a.x + t.x, ay = a.y + t.y, az = a.z + t.z;
   const al = Math.sqrt(ax * ax + ay * ay + az * az);
@@ -500,6 +507,5 @@ export function applyBranchOffset(f: SupportFrame, tree: number, seed: number, u
   const r = f.axisRadius.w + 0.04;
   top.x = c.x + nx * r; top.y = c.y + ny * r; top.z = c.z + nz * r;
   f.yaw = Math.atan2(ax, az); f.pitch = -Math.asin(ay < -1 ? -1 : ay > 1 ? 1 : ay);
-  s.prev.x = o.x; s.prev.y = o.y; s.prev.z = o.z;
   return true;
 }

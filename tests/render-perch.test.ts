@@ -459,7 +459,7 @@ test('branch adapter keeps legacy seats, resets malformed metadata and follows t
   const f = branchFrame();
   type Anchor = NonNullable<CreatureContext['branchAnchor']>;
   const read = (provider: Anchor, dx = 0) => readBranch({ branchAnchor: provider }, f, 10, 7, Math.PI / 2, dx, 0, 0);
-  const full: Anchor = (tree, seed, out, axis, center) => {
+  const full: Anchor = (_tree, _seed, out, axis, center) => {
     out.set(1, 2, 3); axis?.set(4, 3, 0, 0.16); center?.set(1, 1, 1);
     return true;
   };
@@ -473,7 +473,7 @@ test('branch adapter keeps legacy seats, resets malformed metadata and follows t
   read(full, -1); assert.ok(f.axis.x < 0);
   read(full, 0); assert.ok(f.axis.x < 0);
   const malformed: Anchor[] = [
-    (tree, seed, out) => !!out.set(1, 2, 3),
+    (_tree, _seed, out) => !!out.set(1, 2, 3),
     (t, s, p, a, c) => { full(t, s, p, a, c); a?.set(0, 0, 0, 0); return true; },
     (t, s, p, a, c) => { full(t, s, p, a, c); if (c) c.x = NaN; return true; },
     (t, s, p, a, c) => { full(t, s, p, a, c); a?.set(0, 1, 0, 1); return true; },
@@ -725,30 +725,44 @@ test('branchOffset: absent or inactive, the perch frame is untouched bit for bit
   assert.equal(f.valid, true);
   assert.equal(applyBranchOffset(f, 4, 11, 0.5, undefined, sc), false);
   assert.deepEqual(frameValues(f), frameValues(ref));
-  sc.prev.x = 0.3;
-  const still: BranchOffset = (_t, _s, out, _u, _p, tan) => { out.x = out.y = out.z = 0; tan.x = tan.y = tan.z = 0; return false; };
+  // vegetation.ts's own still branch, verbatim: .set() on both outputs (a plain {x, y, z} would throw here).
+  sc.prev.set(0.3, -0.1, 0.2);
+  const still: BranchOffset = (_t, _s, out, _u, _p, tan) => { out.set(0, 0, 0); tan?.set(0, 0, 0); return false; };
   assert.equal(applyBranchOffset(f, 4, 11, 0.5, still, sc), false);
   assert.deepEqual(frameValues(f), frameValues(ref));
-  assert.equal(sc.prev.x, 0, 'an inactive branch has no offset to remember');
+  assert.deepEqual(sc.prev.toArray(), [0, 0, 0], 'an inactive branch has no offset to remember');
+  // A non-finite offset is refused the same way.
+  sc.prev.set(0.3, 0, 0);
+  const broken: BranchOffset = (_t, _s, out, _u, prev, tan) => { out.set(prev ? 0 : NaN, 0, 0); tan?.set(0, 0, 0); return true; };
+  assert.equal(applyBranchOffset(f, 4, 11, 0.5, broken, sc), false);
+  assert.deepEqual(frameValues(f), frameValues(ref));
+  assert.deepEqual(sc.prev.toArray(), [0, 0, 0]);
+  // The scratch is real Vector3s, reused.
+  assert.ok(sc.off instanceof Vector3 && sc.prev instanceof Vector3 && sc.tan instanceof Vector3);
 });
 
 test('branchOffset: applied once to the rest centre and the seat, with the axis renormalized and the frame rebuilt', () => {
   const f = branchFrame(), sc = branchOffsetScratch(), rest = branchFrame();
   readBranch(boughCtx, rest, 4, 11, 0.3, 1, 0, 0);
-  let calls = 0, seenPrev = -1;
+  // Like vegetation.ts: .set() on the outputs, and previous = true answers with last frame's offset (none on the first).
+  let current = 0, previous = 0, frameNo = 0;
   const sway: BranchOffset = (tree, seed, out, u, prev, tan) => {
-    calls++; seenPrev = prev.y;
     assert.equal(tree, 4); assert.equal(seed, 11); assert.equal(u, 0.62);
-    out.x = 0.01; out.y = -0.035; out.z = 0.02; tan.x = 0; tan.y = -0.03; tan.z = 0.05;
+    if (prev) { previous++; if (frameNo === 0) return false; out.set(0.01, -0.035 + 0.001 * (frameNo - 1), 0.02); return true; }
+    current++;
+    out.set(0.01, -0.035 + 0.001 * frameNo, 0.02); tan?.set(0, -0.03, 0.05);
     return true;
   };
   for (let frame = 0; frame < 3; frame++) {
+    frameNo = frame;
     readBranch(boughCtx, f, 4, 11, 0.3, 1, 0, 0);       // the rest frame, read every frame
     assert.equal(applyBranchOffset(f, 4, 11, 0.62, sway, sc), true);
-    assert.equal(calls, frame + 1);
-    assert.equal(seenPrev, frame ? -0.035 : 0, 'the hook sees the offset of the frame before');
+    assert.equal(current, frame + 1, 'one query for this frame');
+    assert.equal(previous, frame + 1, 'one query for the frame before');
+    assert.deepEqual(sc.prev.toArray(), frame ? [0.01, -0.035 + 0.001 * (frame - 1), 0.02] : [0, 0, 0], 'prev is the environment\'s previous offset');
+    const oy = -0.035 + 0.001 * frame;
     // Centre moved by exactly the offset, once.
-    assert.ok(Math.abs(f.center.x - (rest.center.x + 0.01)) < 1e-12 && Math.abs(f.center.y - (rest.center.y - 0.035)) < 1e-12 && Math.abs(f.center.z - (rest.center.z + 0.02)) < 1e-12);
+    assert.ok(Math.abs(f.center.x - (rest.center.x + 0.01)) < 1e-12 && Math.abs(f.center.y - (rest.center.y + oy)) < 1e-12 && Math.abs(f.center.z - (rest.center.z + 0.02)) < 1e-12);
     // Axis: the rest axis plus the tangent change, unit.
     const a = new Vector3(rest.axis.x, rest.axis.y - 0.03, rest.axis.z + 0.05).normalize();
     assert.ok(f.axis.distanceTo(a) < 1e-12 && Math.abs(f.axis.length() - 1) < 1e-12);
@@ -761,7 +775,7 @@ test('branchOffset: applied once to the rest centre and the seat, with the axis 
     assert.ok(Math.abs(f.yaw - Math.atan2(f.axis.x, f.axis.z)) < 1e-12 && Math.abs(f.pitch + Math.asin(f.axis.y)) < 1e-12);
   }
   // A tangent change that would stand the branch up is refused: the frame stays at rest.
-  const steep: BranchOffset = (_t, _s, out, _u, _p, tan) => { out.x = 1; out.y = out.z = 0; tan.x = -Math.cos(0.2); tan.y = 2; tan.z = 0; return true; };
+  const steep: BranchOffset = (_t, _s, out, _u, _p, tan) => { out.set(1, 0, 0); tan?.set(-Math.cos(0.2), 2, 0); return true; };
   readBranch(boughCtx, f, 4, 11, 0.3, 1, 0, 0);
   assert.equal(applyBranchOffset(f, 4, 11, 0.5, steep, sc), false);
   assert.deepEqual(frameValues(f), frameValues(rest));
@@ -779,11 +793,13 @@ test('the climb and branch-offset helpers allocate nothing per call', () => {
   const HEAD = `const P = await import('./src/render/creatures/perch.ts');
 const v = () => ({ x: 0, y: 0, z: 0 });
 const f = { center: v(), top: v(), axis: v(), normal: v(), lateral: v(), axisRadius: { w: 0.09 }, yaw: 0, pitch: 0 }, sc = P.branchOffsetScratch(), sink = new Float64Array(1), A = new Float64Array(8);
-const hook = (t, s, out, u, prev, tan) => { out.x = 0.01 * u; out.y = -0.02 * u; out.z = 0; tan.x = 0; tan.y = 0.01 * u; tan.z = 0; return true; };
+// Shaped like vegetation.ts's hook: .set() on Vector3s, previous = true answers last frame's offset.
+const hook = (t, s, out, u, prev, tan) => { if (prev) { out.set(0.012, -0.02, 0); return true; } out.set(0.01, -0.02, 0); if (tan) tan.set(0, 0.01, 0); return true; };
+const still = (t, s, out, u, prev, tan) => { out.set(0, 0, 0); if (tan) tan.set(0, 0, 0); return false; };
 function rest() { f.center.x = 2; f.center.y = 9; f.center.z = 1; f.axis.x = 0.98; f.axis.y = 0.2; f.axis.z = 0; }`;
   // (u is a constant here: a number computed in the loop and handed to a call V8 does not inline is boxed by the caller,
   // as for any number argument; the function itself must add nothing.)
-  for (const call of ['rest(); P.applyBranchOffset(f, 4, 11, 0.62, hook, sc)', 'acc += P.climbPull(s, 0.42, 0.63)', 'acc += P.climbChestTarget(s)', 'P.stepAttach(A, i & 7, (i & 8) === 0, 1 / 60)', 'acc += P.attachEase(s)']) {
+  for (const call of ['rest(); P.applyBranchOffset(f, 4, 11, 0.62, hook, sc)', 'P.applyBranchOffset(f, 4, 11, 0.62, still, sc)', 'acc += P.climbPull(s, 0.42, 0.63)', 'acc += P.climbChestTarget(s)', 'P.stepAttach(A, i & 7, (i & 8) === 0, 1 / 60)', 'acc += P.attachEase(s)']) {
     const per = allocPerCall(`${HEAD}\nfunction run(n) { let acc = 0; for (let i = 0; i < n; i++) { const s = (i % 997) / 997; ${call}; } sink[0] = acc; }`);
     assert.ok(per < 1, `${call}: ${per.toFixed(3)} B a call`);
   }
