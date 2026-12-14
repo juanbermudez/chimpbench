@@ -54,13 +54,34 @@ export function createInertia(n: number): Inertia { return { n, coef: new Float3
  * at its start). mask(i) = false leaves channel i out of the blend (e.g. IK targets of a limb that was not
  * under IK). Chains cleanly: src should be the current blended output.
  */
+const SI_DUR = new Float64Array(1);
 export function startInertia(s: Inertia, src: Float32Array, srcVel: Float32Array, dst: Float32Array, duration: number, skip?: Uint8Array): void {
+  SI_DUR[0] = duration;
+  startInertiaAt(s, src, srcVel, dst, SI_DUR, 0, skip);
+}
+export function startInertiaAt(s: Inertia, src: Float32Array, srcVel: Float32Array, dst: Float32Array, durArr: Float64Array, durIdx: number, skip?: Uint8Array): void {
+  const duration = durArr[durIdx];
   let end = 0;
-  for (let i = 0; i < s.n; i++) {
+  const coef = s.coef, n = s.n;
+  for (let i = 0; i < n; i++) {
     const o = i * 7;
-    if (skip && skip[i]) { for (let k = 0; k < 7; k++) s.coef[o + k] = 0; continue; }
-    inertCoeffs(src[i] - dst[i], srcVel[i], duration, s.coef, o);
-    if (s.coef[o + 6] > end) end = s.coef[o + 6];
+    if (skip && skip[i]) { for (let k = 0; k < 7; k++) coef[o + k] = 0; continue; }
+    const x0 = src[i] - dst[i], v0 = srcVel[i];
+    const sgn = x0 < 0 ? -1 : 1, x = x0 * sgn;
+    let v = v0 * sgn;
+    if (v > 0) v = 0;
+    let T = duration;
+    if (v < 0) { const tCap = -5 * x / v; if (tCap < T) T = tCap; }
+    if (!(T > 1e-4) || x < 1e-7) { for (let k = 0; k < 7; k++) coef[o + k] = 0; continue; }
+    const T2 = T * T, T3 = T2 * T, a = (-8 * v * T - 20 * x) / T2;
+    coef[o] = sgn * -(a * T2 + 6 * v * T + 12 * x) / (2 * T3 * T2);
+    coef[o + 1] = sgn * (3 * a * T2 + 16 * v * T + 30 * x) / (2 * T2 * T2);
+    coef[o + 2] = sgn * -(3 * a * T2 + 12 * v * T + 20 * x) / (2 * T3);
+    coef[o + 3] = sgn * a / 2;
+    coef[o + 4] = sgn * v;
+    coef[o + 5] = sgn * x;
+    coef[o + 6] = T;
+    if (T > end) end = T;
   }
   s.t = 0; s.end = end;
 }
@@ -138,11 +159,20 @@ export function blinkAt(b: Blink, id: number, t: number, dur = 0.13): number {
 /** Allocation-free blinkAt reading [t, dur] from args[0..1], writing closure 0..1 to args[2] (GP-1). */
 export function blinkAtArr(b: Blink, id: number, args: Float64Array): void {
   const t = args[0], dur = args[1];
+  const idMix = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39);
   while (t > b.next + dur + 0.01) {
     b.count++;
-    const r = _hashUnit(id, 7 + b.count);
+    let h = idMix ^ Math.imul(((7 + b.count) | 0) + 0x632be5ab, 0x85ebca6b);
+    h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+    const r = (h >>> 0) / 4294967296;
     const dNext = dur + 0.05;
-    b.next += r < 0.15 ? (0.28 > dNext ? 0.28 : dNext) : 2 + 8 * _hashUnit(id, 1009 + b.count);
+    if (r < 0.15) {
+      b.next += 0.28 > dNext ? 0.28 : dNext;
+    } else {
+      h = idMix ^ Math.imul(((1009 + b.count) | 0) + 0x632be5ab, 0x85ebca6b);
+      h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+      b.next += 2 + 8 * ((h >>> 0) / 4294967296);
+    }
   }
   const u = (t - b.next) / dur;
   args[2] = u > 0 && u < 1 ? Math.sin(Math.PI * u) : 0;
@@ -314,52 +344,69 @@ export function idleStep(s: Idle, id: number, dt: number, rate: number, allow: n
   }
   return true;
 }
-/** Cold path of idleStepAt (only runs when an idle event starts, ends, cancels, or allow===0). */
-function idleStepSlow(s: Idle, id: number, allow: number, args: Float64Array): boolean {
-  const scratchK = args[2], yawnK = args[3], nodK = args[4];
-  if (s.kind !== 0) {
-    if (!(allow & (1 << s.kind))) { s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean; s.next = s.clock + 2; return false; }
-    s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean;
-    s.next = s.clock + _idleGap(id, s.n, scratchK, yawnK, nodK);
-    return false;
-  }
-  if (allow === 0) { const wait = 3 + 9 * _hashUnit(id, 8001 + s.n); if (s.next < s.clock + wait) s.next = s.clock + wait; return false; }
-  const n = s.n++;
-  const w1 = 0.22 * scratchK, w2 = 0.06 * yawnK, w3 = 0.34, w4 = 0.38, w5 = 0.3 * (nodK > 0 ? nodK : 0);
-  let r = _hashUnit(id, 4001 + n) * (w1 + w2 + w3 + w4 + w5);
-  let kind: number = (r -= w1) < 0 ? 1 : (r -= w2) < 0 ? 2 : (r -= w3) < 0 ? 3 : (r -= w4) < 0 || w5 <= 0 ? 4 : 5;
-  if (!(allow & (1 << kind))) kind = allow & (1 << 4) ? 4 : allow & (1 << 3) ? 3 : 0;
-  if (kind === 0) { s.next = s.clock + _idleGap(id, n, scratchK, yawnK, nodK); return false; }
-  const h = _hashUnit(id, 5001 + n);
-  s.kind = kind; s.t = 0;
-  const siteR = Math.floor(_hashUnit(id, 6001 + n) * 3);
-  s.site = siteR < 2 ? siteR : 2; s.side = _hashUnit(id, 7001 + n) > 0.5 ? 1 : 0;
-  s.dur = kind === 1 ? 2.2 + 1.4 * h : kind === 2 ? 2.7 + 0.6 * h : kind === 3 ? 1.4 : kind === 4 ? 1.2 + 1.4 * h : 3.6;
-  if (kind === 3) {
-    let to = (Math.floor(h * 5) - 2) * 0.5;
-    if (to === s.lean) to = to >= 1 ? -0.5 : to + 0.5;
-    s.leanFrom = s.lean; s.lean = to;
-  }
-  return true;
-}
-/** Allocation-free idleStep reading [dt, rate, scratchK, yawnK, nodK] from args[0..4] (GP-1). Small hot path for immediate TurboFan tier-up. */
+/** Allocation-free idleStep reading [dt, rate, scratchK, yawnK, nodK] from args[0..4] (GP-1). Single self-contained function so TurboFan compiles all paths with 0 calls/boxing. */
 export function idleStepAt(s: Idle, id: number, allow: number, args: Float64Array): boolean {
   const dt = args[0];
   s.clock += dt * args[1];
   if (!(args[4] > 0)) allow &= ~(1 << 5);
   const k = s.kind;
+  const idMix = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39);
   if (k !== 0) {
-    if ((allow & (1 << k)) === 0) return idleStepSlow(s, id, allow, args);
+    if ((allow & (1 << k)) === 0) { s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean; s.next = s.clock + 2; return false; }
     s.t += dt;
-    return s.t < s.dur ? false : idleStepSlow(s, id, allow, args);
+    if (s.t < s.dur) return false;
+    s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean;
+    const sc = args[2], yw = args[3], nd = args[4];
+    let h = idMix ^ Math.imul(((3001 + s.n) | 0) + 0x632be5ab, 0x85ebca6b);
+    h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+    const total = 0.22 * sc + 0.06 * yw + 0.72 + 0.3 * (nd > 0 ? nd : 0);
+    s.next = s.clock + (6 + 14 * ((h >>> 0) / 4294967296)) / (total > 0.4 ? total : 0.4);
+    return false;
   }
   if (allow === 0) {
-    if (s.waitN !== s.n) { s.waitN = s.n; s.wait = 3 + 9 * _hashUnit(id, 8001 + s.n); }
+    if (s.waitN !== s.n) {
+      s.waitN = s.n;
+      let h = idMix ^ Math.imul(((8001 + s.n) | 0) + 0x632be5ab, 0x85ebca6b);
+      h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+      s.wait = 3 + 9 * ((h >>> 0) / 4294967296);
+    }
     const tgt = s.clock + s.wait;
     if (s.next < tgt) s.next = tgt;
     return false;
   }
-  return s.clock >= s.next ? idleStepSlow(s, id, allow, args) : false;
+  if (s.clock < s.next) return false;
+  const scratchK = args[2], yawnK = args[3], nodK = args[4];
+  const n = s.n++;
+  const w1 = 0.22 * scratchK, w2 = 0.06 * yawnK, w3 = 0.34, w4 = 0.38, w5 = 0.3 * (nodK > 0 ? nodK : 0);
+  let h = idMix ^ Math.imul(((4001 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+  let r = ((h >>> 0) / 4294967296) * (w1 + w2 + w3 + w4 + w5);
+  let kind: number = (r -= w1) < 0 ? 1 : (r -= w2) < 0 ? 2 : (r -= w3) < 0 ? 3 : (r -= w4) < 0 || w5 <= 0 ? 4 : 5;
+  if (!(allow & (1 << kind))) kind = allow & (1 << 4) ? 4 : allow & (1 << 3) ? 3 : 0;
+  if (kind === 0) {
+    h = idMix ^ Math.imul(((3001 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+    h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+    const total = w1 + w2 + 0.72 + w5;
+    s.next = s.clock + (6 + 14 * ((h >>> 0) / 4294967296)) / (total > 0.4 ? total : 0.4);
+    return false;
+  }
+  h = idMix ^ Math.imul(((5001 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+  const hv = (h >>> 0) / 4294967296;
+  h = idMix ^ Math.imul(((6001 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+  const siteR = Math.floor(((h >>> 0) / 4294967296) * 3);
+  h = idMix ^ Math.imul(((7001 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+  s.kind = kind; s.t = 0;
+  s.site = siteR < 2 ? siteR : 2; s.side = ((h >>> 0) / 4294967296) > 0.5 ? 1 : 0;
+  s.dur = kind === 1 ? 2.2 + 1.4 * hv : kind === 2 ? 2.7 + 0.6 * hv : kind === 3 ? 1.4 : kind === 4 ? 1.2 + 1.4 * hv : 3.6;
+  if (kind === 3) {
+    let to = (Math.floor(hv * 5) - 2) * 0.5;
+    if (to === s.lean) to = to >= 1 ? -0.5 : to + 0.5;
+    s.leanFrom = s.lean; s.lean = to;
+  }
+  return true;
 }
 /** Idle seconds from the end of event n to the next: the hash gap, shortened as the drives raise the total rate. */
 export function idleGap(id: number, n: number, scratchK = 1, yawnK = 1, nodK = 0): number {
@@ -396,9 +443,14 @@ export function selectAttention(s: Attention, cands: AttnCand[], count: number, 
   if (t < s.until && present && (bestPri <= s.pri || bestPri < 2)) return false;
   if (t < s.until && present && bestKey === s.key) return false;
   s.n++;
-  const idle = bestPri <= 1 && t >= s.until && _hashUnit(id, 311 + s.n) < 0.45;
+  const idMix = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39);
+  let h0 = idMix ^ Math.imul(((311 + s.n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h0 ^= h0 >>> 15; h0 = Math.imul(h0, 0x2c1b3c6d); h0 ^= h0 >>> 12; h0 = Math.imul(h0, 0x297a2d39); h0 ^= h0 >>> 15;
+  let h1 = idMix ^ Math.imul(((97 + s.n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h1 ^= h1 >>> 15; h1 = Math.imul(h1, 0x2c1b3c6d); h1 ^= h1 >>> 12; h1 = Math.imul(h1, 0x297a2d39); h1 ^= h1 >>> 15;
+  const idle = bestPri <= 1 && t >= s.until && ((h0 >>> 0) / 4294967296) < 0.45;
   s.key = idle ? -1 : bestKey; s.pri = idle ? 0 : bestPri;
-  s.until = t + 1.5 + 4.5 * _hashUnit(id, 97 + s.n);
+  s.until = t + 1.5 + 4.5 * ((h1 >>> 0) / 4294967296);
   return true;
 }
 /** Allocation-free selectAttention reading t from tArr[tIdx] (GP-1). */
@@ -412,9 +464,14 @@ export function selectAttentionAt(s: Attention, cands: AttnCand[], count: number
   if (t < s.until && present && (bestPri <= s.pri || bestPri < 2)) return false;
   if (t < s.until && present && bestKey === s.key) return false;
   s.n++;
-  const idle = bestPri <= 1 && t >= s.until && _hashUnit(id, 311 + s.n) < 0.45;
+  const idMix = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39);
+  let h0 = idMix ^ Math.imul(((311 + s.n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h0 ^= h0 >>> 15; h0 = Math.imul(h0, 0x2c1b3c6d); h0 ^= h0 >>> 12; h0 = Math.imul(h0, 0x297a2d39); h0 ^= h0 >>> 15;
+  let h1 = idMix ^ Math.imul(((97 + s.n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h1 ^= h1 >>> 15; h1 = Math.imul(h1, 0x2c1b3c6d); h1 ^= h1 >>> 12; h1 = Math.imul(h1, 0x297a2d39); h1 ^= h1 >>> 15;
+  const idle = bestPri <= 1 && t >= s.until && ((h0 >>> 0) / 4294967296) < 0.45;
   s.key = idle ? -1 : bestKey; s.pri = idle ? 0 : bestPri;
-  s.until = t + 1.5 + 4.5 * _hashUnit(id, 97 + s.n);
+  s.until = t + 1.5 + 4.5 * ((h1 >>> 0) / 4294967296);
   return true;
 }
 /**
@@ -430,8 +487,13 @@ export function headLook(clip: number, attention: number): number {
 }
 /** Idle-scan direction for choice n: yaw offset from the heading (rad) and pitch (rad). */
 export function scanAngles(id: number, n: number, out: { yaw: number; pitch: number }): void {
-  out.yaw = (hashUnit(id, 503 + n) - 0.5) * 2.2;
-  out.pitch = (hashUnit(id, 601 + n) - 0.6) * 0.5;
+  const idMix = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39);
+  let h0 = idMix ^ Math.imul(((503 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h0 ^= h0 >>> 15; h0 = Math.imul(h0, 0x2c1b3c6d); h0 ^= h0 >>> 12; h0 = Math.imul(h0, 0x297a2d39); h0 ^= h0 >>> 15;
+  let h1 = idMix ^ Math.imul(((601 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+  h1 ^= h1 >>> 15; h1 = Math.imul(h1, 0x2c1b3c6d); h1 ^= h1 >>> 12; h1 = Math.imul(h1, 0x297a2d39); h1 ^= h1 >>> 15;
+  out.yaw = ((h0 >>> 0) / 4294967296 - 0.5) * 2.2;
+  out.pitch = ((h1 >>> 0) / 4294967296 - 0.6) * 0.5;
 }
 
 export function createHeadLag() {

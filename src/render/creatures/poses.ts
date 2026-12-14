@@ -6,7 +6,7 @@
 // for distant animals) and crossfaded by the animator.
 import type { CallKind, LifeStage, Mood } from '../../types';
 import type { Cues } from './social';
-import { ARM_ABDUCT, B, PI, LIMB, POSE_SIZE, bodyMass, createPose, blendPose, type Pose } from './rig';
+import { ARM_ABDUCT, B, PI, LIMB, POSE_SIZE, createPose, blendPose, type Pose } from './rig';
 import { Listen, PatrolRole } from './patrol';
 import { CLIMB_BOB, CLIMB_CHEST_REST, PERCH, climbPullAt } from './perch';
 import { stanceEndAt } from './gait';
@@ -17,6 +17,7 @@ const K_PI_ROOT = PI.root, K_PI_IK = PI.ik, K_PI_CONTACT = PI.contact, K_PI_GROU
 const K_B_HIPS = B.hips, K_B_SPINE = B.spine, K_B_CHEST = B.chest, K_B_NECK = B.neck, K_B_HEAD = B.head;
 const K_B_CLAVL = B.clavL, K_B_CLAVR = B.clavR, K_B_UARML = B.uarmL, K_B_UARMR = B.uarmR, K_B_FARML = B.farmL, K_B_FARMR = B.farmR;
 const K_B_HANDL = B.handL, K_B_HANDR = B.handR, K_B_FINGL = B.fingL, K_B_FINGR = B.fingR, K_B_FINGL2 = B.fingL2, K_B_FINGR2 = B.fingR2;
+const K_B_THIGHL = B.thighL, K_B_THIGHR = B.thighR, K_B_SHINL = B.shinL, K_B_SHINR = B.shinR;
 const K_B_FOOTL = B.footL, K_B_FOOTR = B.footR, K_B_TOEL = B.toeL, K_B_TOER = B.toeR;
 const K_B_EARL = B.earL, K_B_EARR = B.earR;
 const ST_ARGS = new Float64Array(3), CL_ARGS = new Float64Array(4);
@@ -183,7 +184,10 @@ function earFlick(w: Pw, c: PoseCtx) {
 }
 
 /** Knuckle-walking stance: sloping back, knuckles and flat feet planted. */
-function quadStance(w: Pw, c: PoseCtx, low = 0) {
+const QS_IO = new Float64Array(1);
+function quadStance(w: Pw, c: PoseCtx, low = 0) { QS_IO[0] = low; quadStanceAt(w, c); }
+function quadStanceAt(w: Pw, c: PoseCtx) {
+  const low = QS_IO[0];
   const v = w.v, ik = K_PI_IK, ct = K_PI_CONTACT;
   v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.53 - low * 0.12; v[K_PI_ROOT + 2] = -0.2;
   v[K_B_HIPS * 3] = 1.1 + low * 0.15; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
@@ -379,6 +383,12 @@ export function groomeePosture(pick: number, ground: boolean, holds: boolean, se
   const role = forced ?? (pick < 0.4 ? GROOMEE.sit : pick < 0.6 || !ground ? GROOMEE.present : pick < 0.82 ? GROOMEE.prone : GROOMEE.side);
   return (!ground || holds) && (role === GROOMEE.prone || role === GROOMEE.side) ? GROOMEE.present : role;
 }
+export function groomeePostureAt(arr: Float64Array, i: number, ground: boolean, holds: boolean, seated: boolean, forced?: number): number {
+  if (seated) return GROOMEE.sit;
+  const pick = arr[i];
+  const role = forced !== undefined ? forced : (pick < 0.4 ? GROOMEE.sit : pick < 0.6 || !ground ? GROOMEE.present : pick < 0.82 ? GROOMEE.prone : GROOMEE.side);
+  return (!ground || holds) && (role === GROOMEE.prone || role === GROOMEE.side) ? GROOMEE.present : role;
+}
 /** Seconds the groomer works one site before moving on, and the move's duration. */
 const GROOM_SITE_S = 9, GROOM_MOVE_S = 1.4;
 /** Picks taken to the mouth every 6–10 s. Off: with the trunk hunched forward the arm's elbow pole (rig.ts LIMBS, it
@@ -456,10 +466,6 @@ function groomReachAt(w: Pw, c: PoseCtx, side: 0 | 1) {
   v[f1] = 0.7 * g; v[f1 + 1] = 0; v[f1 + 2] = 0;
   v[f2] = 1.3 * g; v[f2 + 1] = 0; v[f2 + 2] = 0;
 }
-/** Head size for the body as rig.ts computeMorph sets it: 1 in adults, up to 1.75 in infants. */
-function headScale(age: number, male: boolean) { return Math.min(1.75, Math.pow(Math.cbrt(bodyMass(Math.max(0, age), male ? 'male' : 'female') / 45), -0.5)); }
-/** The seated receiver's slow lean (a step of 0.12 rad, five positions by bout number and individual). */
-function groomeeLean(k: number, seed: number) { return (((k * 7919 + Math.round(seed * 1000)) % 5) - 2) * 0.12; }
 /**
  * Lying on the belly, the forearms folded on the ground in front of the face, the legs loose behind (stylization, as
  * the rest of the choreography). The limbs are
@@ -861,7 +867,8 @@ function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, 
   const limRaw = c.injury > 0.25 ? (c.injury - 0.25) * 1.6 : 0;
   const lim = limRaw < 0 ? 0 : limRaw > 1 ? 1 : limRaw;
   const low = sneak ? 0.35 : gallop ? 0.15 : 0;
-  quadStance(w, c, low);
+  QS_IO[0] = low;
+  quadStanceAt(w, c);
   const off = gallop ? GALLOP_OFF : (WALK_OFF[0] = c.lp, WALK_OFF[1] = (c.lp + 0.5) % 1, WALK_OFF[2] = 0, WALK_OFF[3] = 0.5, WALK_OFF);
   const liftK = (1 - 0.4 * c.lapse) * liftK0 * (1 - c.settle);
   const v = w.v;
@@ -1129,12 +1136,11 @@ function hootFaceAt(w: Pw, st: CallStyle): void {
 const SCR_A = new Pw().bind(createPose()), SCR_B = new Pw().bind(createPose());
 /** Where the feet stand in the seat, on all fours and upright (z, body lengths: sitBase, quadStance, standBiped). */
 const HOOT_FEET_SEAT_Z = 0.27, HOOT_FEET_QUAD_Z = -0.12, HOOT_FEET_UP_Z = 0.015;
-/** Moves a whole pose along the body's axis: the hips and the four limb targets. */
-function shiftPose(o: Pw, dz: number): void { o.v[PI.root + 2] += dz; for (let l = 0; l < 4; l++) o.v[PI.ik + l * 5 + 2] += dz; }
-/** w becomes w + (o - w) * k in every channel; the hand props are o's from half way. */
-function mixPose(w: Pw, o: Pw, k: number): void {
-  const a = w.v, b = o.v;
-  for (let i = 0; i < POSE_SIZE; i++) a[i] += (b[i] - a[i]) * k;
+const HOOT_IO = new Float64Array(4); // [0]=tau, [1]=dz, [2]=k
+function shiftPoseAt(o: Pw): void { const dz = HOOT_IO[1]; o.v[K_PI_ROOT + 2] += dz; for (let l = 0; l < 4; l++) o.v[K_PI_IK + l * 5 + 2] += dz; }
+function mixPoseAt(w: Pw, o: Pw): void {
+  const k = HOOT_IO[2], a = w.v, b = o.v;
+  for (let i = 0; i < K_POSE_SIZE; i++) a[i] += (b[i] - a[i]) * k;
   if (k > 0.5) { w.pose.propL = o.pose.propL; w.pose.propR = o.pose.propR; w.pose.propMouth = o.pose.propMouth; }
 }
 /** A caller's seat, its own: how far it hunches and leans, how wide its knees are, and where each hand rests (the
@@ -1164,23 +1170,25 @@ export function callOverAt(c: PoseCtx, tArr: Float64Array, tIdx: number): boolea
 /** Height of the wrist of a seated caller's hand that rests its knuckles on the ground (body lengths). */
 const HOOT_KNUCKLE_Y = 0.16;
 /** A caller on all fours, the head up; an adult male of some vigour may slap the ground with one hand through the climax. */
-function hootQuad(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
-  quadStance(w, c, 0);
+function hootQuad(w: Pw, c: PoseCtx, st: CallStyle): void {
+  const tau = HOOT_IO[0];
+  QS_IO[0] = 0; quadStanceAt(w, c);
   const s = c.seed, C = HE.climax, on = HE.on;
   // (The front comes up a little with the call, the weight back over the feet.)
-  w.v[PI.root + 1] += 0.015 * on * HE.build; w.a(B.hips, -0.07 * on * (0.4 * HE.build + 0.6 * C)).a(B.neck, 0.12).a(B.head, 0.1);
+  w.v[K_PI_ROOT + 1] += 0.015 * on * HE.build; w.a(B.hips, -0.07 * on * (0.4 * HE.build + 0.6 * C)).a(B.neck, 0.12).a(B.head, 0.1);
   if (st.act === CALL_ACT.slap && C > 0) {
-    const side: 0 | 1 = cyc01(0, s, 173) < 0.5 ? 0 : 1, o = PI.ik + (side ? LIMB.armR : LIMB.armL) * 5, lift = C * pulse(TAU * (1.4 + 0.4 * cyc01(0, s, 174)) * tau);
-    w.v[o + 1] += 0.13 * lift; w.v[o + 2] += 0.04 * lift; w.v[PI.contact + (side ? LIMB.armR : LIMB.armL)] = lift > 0.05 ? 0 : 1;
+    const side: 0 | 1 = cyc01(0, s, 173) < 0.5 ? 0 : 1, o = K_PI_IK + (side ? LIMB.armR : LIMB.armL) * 5, lift = C * pulse(TAU * (1.4 + 0.4 * cyc01(0, s, 174)) * tau);
+    w.v[o + 1] += 0.13 * lift; w.v[o + 2] += 0.04 * lift; w.v[K_PI_CONTACT + (side ? LIMB.armR : LIMB.armL)] = lift > 0.05 ? 0 : 1;
     w.a(B.chest, 0, (side ? 1 : -1) * 0.08 * lift, 0);
   }
 }
 /** An adult male upright at the climax: on two legs with the shoulders hunched and the arms hanging out from the
  * body (never raised), swaying from foot to foot or stamping, at its own rate. */
-function hootUpright(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
+function hootUpright(w: Pw, c: PoseCtx, st: CallStyle): void {
+  const tau = HOOT_IO[0];
   standBiped(w, c, 1);
   const s = c.seed, f = 1.3 + 0.6 * cyc01(0, s, 170), sw = sin(TAU * f * tau + 6 * cyc01(0, s, 171)), k = st.act === CALL_ACT.sway ? 1 : 0.35;
-  w.v[PI.root] += 0.05 * k * sw;
+  w.v[K_PI_ROOT] += 0.05 * k * sw;
   w.a(B.hips, 0, 0, 0.1 * k * sw).a(B.chest, 0.06, -0.14 * k * sw, -0.05 * k * sw).a(B.neck, 0.1).a(B.head, 0.06);
   w.r(B.clavL, 0, 0, 0.15).r(B.clavR, 0, 0, -0.15);
   w.r(B.uarmL, -0.2 - 0.25 * k * sw, 0, 0.5).r(B.farmL, -0.6).r(B.uarmR, -0.2 + 0.25 * k * sw, 0, -0.5).r(B.farmR, -0.6);
@@ -1189,14 +1197,15 @@ function hootUpright(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
   grip(w, 0, 0.5); grip(w, 1, 0.5);
   if (st.act === CALL_ACT.stamp) {
     const r = 1.8 + 0.6 * cyc01(0, s, 172), a = pulse(TAU * r * tau), b = pulse(TAU * r * tau + Math.PI);
-    w.v[PI.ik + LIMB.legL * 5 + 1] += 0.1 * a; w.v[PI.ik + LIMB.legR * 5 + 1] += 0.1 * b;
-    w.v[PI.contact + LIMB.legL] = a > 0.05 ? 0 : 1; w.v[PI.contact + LIMB.legR] = b > 0.05 ? 0 : 1;
+    w.v[K_PI_IK + LIMB.legL * 5 + 1] += 0.1 * a; w.v[K_PI_IK + LIMB.legR * 5 + 1] += 0.1 * b;
+    w.v[K_PI_CONTACT + LIMB.legL] = a > 0.05 ? 0 : 1; w.v[K_PI_CONTACT + LIMB.legR] = b > 0.05 ? 0 : 1;
   }
 }
 /** A caller in a crown: seated on its limb with the toes round it and one hand holding on, on the limb in front or on
  * a branch overhead (arm-hanging occurs [M, Hunt 1992]); it does not rise. An adult male of some vigour shakes the
  * branch it holds through the climax [M, mullerWrangham2004b: "piloerection and branch shaking"]. */
-function hootLimb(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
+function hootLimb(w: Pw, c: PoseCtx, st: CallStyle): void {
+  const tau = HOOT_IO[0];
   const s = c.seed, side: 0 | 1 = s > 0.5 ? 1 : 0, sx = side ? -1 : 1, over = cyc01(0, s, 167) < 0.4;
   sitBase(w, c, over ? 0.1 : 0.05 + 0.25 * cyc01(0, s, 162), 0.5 * cyc01(0, s, 163));
   w.set('ground', 0);
@@ -1256,7 +1265,7 @@ export const CLIPS: Record<string, Clip> = {
   rest(w, c) {
     const v = (c.seed * 3 + c.role) % 3;
     if (c.energy < 0.25 || v > 2 - 0.5) { lieSide(w, c, c.seed > 0.5 ? 1 : -1, 0.8); w.set('eyes', 0.7); return; }
-    if (v > 1) { lieBack(w, c); w.set('eyes', 0.5); return; }
+    if (v > 1) { LB_IO[0] = 0; LB_IO[1] = c.t; lieBackAt(w, c); w.v[K_PI_EYES] = 0.5; return; }
     sitBase(w, c, 0.2);
     idleHead(w, c, 0.7);
     earFlick(w, c);
@@ -1457,31 +1466,92 @@ export const CLIPS: Record<string, Clip> = {
     v[K_PI_PRESS] = 0.7 * (sl1 > 0 ? sl1 : 0) * (1 - toMouth); v[K_PI_BROW] = 0.15; v[K_PI_LOOK] = 0.35;
   },
   groomee(w, c) {
-    if (c.role === 2) { lieProne(w, c); w.a(K_B_HEAD, 0.05 * sin(c.time * 0.31 * _ownTempo(c.seed, 41, 0.3) + c.seed * 7), 0.1 * sin(c.time * 0.13 * _ownTempo(c.seed, 42, 0.3) + c.seed * 3)); w.v[K_PI_EYES] = 0.85; w.v[K_PI_BROW] = 0.05; return; }
+    const v = w.v, ik = K_PI_IK, sd = c.seed;
+    if (c.role === 2) {
+      v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.115; v[K_PI_ROOT + 2] = -0.24;
+      v[K_B_HIPS * 3] = 1.5; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+      v[K_B_SPINE * 3] = 0.06; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+      v[K_B_CHEST * 3] = 0.04; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+      v[K_B_NECK * 3] = -0.5; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+      v[K_B_HEAD * 3] = -0.25; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = 0;
+      v[K_B_UARML * 3] = -0.65; v[K_B_UARML * 3 + 1] = -0.87; v[K_B_UARML * 3 + 2] = 1.8;
+      v[K_B_FARML * 3] = -2.05; v[K_B_FARML * 3 + 1] = 0; v[K_B_FARML * 3 + 2] = 0;
+      v[K_B_UARMR * 3] = -0.65; v[K_B_UARMR * 3 + 1] = 0.87; v[K_B_UARMR * 3 + 2] = -1.8;
+      v[K_B_FARMR * 3] = -2.19; v[K_B_FARMR * 3 + 1] = 0; v[K_B_FARMR * 3 + 2] = 0;
+      v[K_B_THIGHL * 3] = 0.05; v[K_B_THIGHL * 3 + 1] = 0; v[K_B_THIGHL * 3 + 2] = 0.28;
+      v[K_B_SHINL * 3] = 0.3; v[K_B_SHINL * 3 + 1] = 0; v[K_B_SHINL * 3 + 2] = 0;
+      v[K_B_THIGHR * 3] = 0.05; v[K_B_THIGHR * 3 + 1] = 0; v[K_B_THIGHR * 3 + 2] = -0.24;
+      v[K_B_SHINR * 3] = 0.2; v[K_B_SHINR * 3 + 1] = 0; v[K_B_SHINR * 3 + 2] = 0;
+      v[K_B_FOOTL * 3] = 1.3; v[K_B_FOOTL * 3 + 1] = 0; v[K_B_FOOTL * 3 + 2] = 0;
+      v[K_B_FOOTR * 3] = 1.3; v[K_B_FOOTR * 3 + 1] = 0; v[K_B_FOOTR * 3 + 2] = 0;
+      relaxHands(w);
+      const s78 = sd * 78.233;
+      const h0 = sin(s78 + 100 * 37.719) * 43758.5453;
+      const h41 = sin(s78 + 141 * 37.719) * 43758.5453;
+      const h42 = sin(s78 + 142 * 37.719) * 43758.5453;
+      const t0 = 1 + (2 * (h0 - Math.floor(h0)) - 1) * 0.2;
+      const t41 = 1 + (2 * (h41 - Math.floor(h41)) - 1) * 0.3;
+      const t42 = 1 + (2 * (h42 - Math.floor(h42)) - 1) * 0.3;
+      v[K_B_CHEST * 3] += sin(c.time * 1.2 * t0 + sd * 9) * 0.015;
+      v[K_B_HEAD * 3] += 0.05 * sin(c.time * 0.31 * t41 + sd * 7);
+      v[K_B_HEAD * 3 + 1] += 0.1 * sin(c.time * 0.13 * t42 + sd * 3);
+      v[K_PI_EYES] = 0.85; v[K_PI_BROW] = 0.05; return;
+    }
     if (c.role === 3) {
-      const sx = c.seed > 0.5 ? 1 : -1, down = sx > 0;
-      lieSide(w, c, sx, 0.55);
-      w.ik(LIMB.legL, 0, 0, 0, 0, 0).ik(LIMB.legR, 0, 0, 0, 0, 0);
-      w.r(down ? B.thighR : B.thighL, -1, 0, sx * 0.15).r(down ? B.shinR : B.shinL, 1.5);
-      w.r(down ? B.thighL : B.thighR, -1.3, 0, -sx * 0.25).r(down ? B.shinL : B.shinR, 1.3);
-      w.v[K_PI_EYES] = 0.8; w.v[K_PI_BROW] = 0.05; return;
+      const sx = sd > 0.5 ? 1 : -1, down = sx > 0;
+      const curl = 0.55;
+      v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.13; v[K_PI_ROOT + 2] = 0;
+      v[K_B_HIPS * 3] = 0.08 * curl; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = sx * 1.5;
+      v[K_B_SPINE * 3] = 0.3 * curl; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+      v[K_B_CHEST * 3] = 0.25 * curl; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+      v[K_B_NECK * 3] = 0.12 * curl; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+      v[K_B_HEAD * 3] = 0.2 * curl; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = -sx * 0.25;
+      v[ik] = -sx * 0.42; v[ik + 1] = 0.06; v[ik + 2] = 0.32; v[ik + 3] = 1; v[ik + 4] = 0.5;
+      v[ik + 5] = -sx * 0.3; v[ik + 6] = 0.05; v[ik + 7] = 0.33; v[ik + 8] = 1; v[ik + 9] = 0.5;
+      v[ik + 10] = 0; v[ik + 11] = 0; v[ik + 12] = 0; v[ik + 13] = 0; v[ik + 14] = 0;
+      v[ik + 15] = 0; v[ik + 16] = 0; v[ik + 17] = 0; v[ik + 18] = 0; v[ik + 19] = 0;
+      v[K_B_HANDL * 3] = 0.4; v[K_B_HANDL * 3 + 1] = 0; v[K_B_HANDL * 3 + 2] = -sx * 1.3;
+      v[K_B_HANDR * 3] = 0.4; v[K_B_HANDR * 3 + 1] = 0; v[K_B_HANDR * 3 + 2] = -sx * 1.3;
+      v[K_B_FOOTL * 3] = 0.3; v[K_B_FOOTL * 3 + 1] = 0; v[K_B_FOOTL * 3 + 2] = -sx * 1.2;
+      v[K_B_FOOTR * 3] = 0.3; v[K_B_FOOTR * 3 + 1] = 0; v[K_B_FOOTR * 3 + 2] = -sx * 1.2;
+      relaxHands(w);
+      const h0 = sin(sd * 78.233 + 100 * 37.719) * 43758.5453;
+      v[K_B_CHEST * 3] += sin(c.time * 1.1 * (1 + (2 * (h0 - Math.floor(h0)) - 1) * 0.2) + sd * 9) * 0.02;
+      const dt = (down ? K_B_THIGHR : K_B_THIGHL) * 3, ds = (down ? K_B_SHINR : K_B_SHINL) * 3;
+      const ut = (down ? K_B_THIGHL : K_B_THIGHR) * 3, us = (down ? K_B_SHINL : K_B_SHINR) * 3;
+      v[dt] = -1; v[dt + 1] = 0; v[dt + 2] = sx * 0.15; v[ds] = 1.5; v[ds + 1] = 0; v[ds + 2] = 0;
+      v[ut] = -1.3; v[ut + 1] = 0; v[ut + 2] = -sx * 0.25; v[us] = 1.3; v[us + 1] = 0; v[us + 2] = 0;
+      v[K_PI_EYES] = 0.8; v[K_PI_BROW] = 0.05; return;
     }
-    sitBase(w, c, 0.9, 0.1);
-    w.a(B.head, 0.35).a(B.neck, 0.1);
-    { const per = 20 + 40 * c.seed, n = Math.floor(c.pairT / per), u = smooth(((c.pairT / per) % 1) * per / 1.2);
-      const lean = groomeeLean(n - 1, c.seed) + (groomeeLean(n, c.seed) - groomeeLean(n - 1, c.seed)) * u;
-      w.a(B.spine, 0, lean, lean * 0.4).a(B.chest, lean * 0.5, lean * 0.6, 0); }
+    SB_IO[0] = 0.9; SB_IO[1] = 0.1; sitBaseAt(w, c);
+    v[K_B_HEAD * 3] += 0.35; v[K_B_NECK * 3] += 0.1;
+    const per = 20 + 40 * sd, n = Math.floor(c.pairT / per);
+    const ut0 = ((c.pairT / per) % 1) * per / 1.2, uc = ut0 < 0 ? 0 : ut0 > 1 ? 1 : ut0, u = uc * uc * (3 - 2 * uc);
+    const rSeed = Math.round(sd * 1000);
+    const l0 = ((((n - 1) * 7919 + rSeed) % 5) - 2) * 0.12;
+    const l1 = (((n * 7919 + rSeed) % 5) - 2) * 0.12;
+    const lean = l0 + (l1 - l0) * u;
+    v[K_B_SPINE * 3 + 1] += lean; v[K_B_SPINE * 3 + 2] += lean * 0.4;
+    v[K_B_CHEST * 3] += lean * 0.5; v[K_B_CHEST * 3 + 1] += lean * 0.6;
     if (c.role === 4) {
-      const side: 0 | 1 = c.seed > 0.5 ? 1 : 0, sx = side ? -1 : 1, hs = headScale(c.age, c.male);
-      reach(w, side, sx * (0.03 + 0.06 * hs), 0.58 + 0.11 * hs, 0.07 - 0.07 * hs, -2.6, 0, sx * 0.3, 0.2);
-      grip(w, side, 0.4);
-      w.a(B.chest, 0, 0, -sx * 0.12).a(B.head, 0, 0, -sx * 0.18);
+      const side: 0 | 1 = sd > 0.5 ? 1 : 0, sx = side ? -1 : 1;
+      const ag = c.age > 0 ? c.age : 0;
+      const mAdult = c.male ? 45 : 36;
+      const bm = 1.8 + (mAdult - 1.8) * (1 - Math.exp(-0.18 * ag));
+      const hs0 = Math.pow(Math.cbrt(bm / 45), -0.5);
+      const hs = hs0 < 1.75 ? hs0 : 1.75;
+      const o = ik + side * 5, uarm = (side ? K_B_UARMR : K_B_UARML) * 3, farm = (side ? K_B_FARMR : K_B_FARML) * 3;
+      v[o] = sx * (0.03 + 0.06 * hs); v[o + 1] = 0.58 + 0.11 * hs; v[o + 2] = 0.07 - 0.07 * hs; v[o + 3] = 1; v[o + 4] = 0;
+      v[uarm] = -2.6; v[uarm + 1] = 0; v[uarm + 2] = sx * 0.3; v[farm] = -0.2; v[farm + 1] = 0; v[farm + 2] = 0;
+      const f1 = (side ? K_B_FINGR : K_B_FINGL) * 3, f2 = (side ? K_B_FINGR2 : K_B_FINGL2) * 3;
+      v[f1] = 0.28; v[f1 + 1] = 0; v[f1 + 2] = 0; v[f2] = 0.52; v[f2 + 1] = 0; v[f2 + 2] = 0;
+      v[K_B_CHEST * 3 + 2] += -sx * 0.12; v[K_B_HEAD * 3 + 2] += -sx * 0.18;
     }
-    w.v[K_PI_EYES] = 0.65; w.v[K_PI_BROW] = 0.1;
+    v[K_PI_EYES] = 0.65; v[K_PI_BROW] = 0.1;
   },
   play(w, c) {
     const t = _ownClock(c.t, c.seed, 16, 9, 0.25);
-    if (c.seed > 0.5 || c.stage === 'infant') { lieBack(w, c, 1, t); w.a(B.hips, 0, 0, sin(t * 2.2) * 0.5); }
+    if (c.seed > 0.5 || c.stage === 'infant') { LB_IO[0] = 1; LB_IO[1] = t; lieBackAt(w, c); w.v[K_B_HIPS * 3 + 2] += sin(t * 2.2) * 0.5; }
     else {
       quadStance(w, c, 0.1);
       const b = pulse(t * 5);
@@ -1743,25 +1813,27 @@ export const CLIPS: Record<string, Clip> = {
     hootEnvAt(st);
     const on = HE.on, B_ = HE.build, C = HE.climax, D = HE.down, p = HE.pulse, vg = st.vigour;
     const cs = st.intro + st.build, ce = cs + st.climax;
-    if (c.inTree) hootLimb(w, c, st, tau);
+    HOOT_IO[0] = tau;
+    if (c.inTree) hootLimb(w, c, st);
     else {
       const quad = c.role === 1;
       const ease = smooth(c.t / K_CALL_SETTLE);
       const q0 = _callSquat(s, c.age) * ease, up = st.rise >= 1 ? Math.min(ease, smooth((tau - st.intro - 0.35 * st.build) / Math.max(1.1, 0.6 * st.build))) * (1 - smooth((tau - ce - 0.2) / 1.2)) : 0;
       const kQ = quad ? 1 : q0 + (1 - q0) * up;
       const kU = st.rise === 2 ? Math.min(ease, smooth((tau - cs + 0.55) / 1.0)) * (1 - smooth((tau - ce + 0.1) / 1.0)) : 0;
-      if (quad) hootQuad(w, c, st, tau);
+      if (quad) hootQuad(w, c, st);
       else {
         hootSeat(w, c);
-        if (kQ > 0) { hootQuad(SCR_A.reset(), c, st, tau); shiftPose(SCR_A, HOOT_FEET_SEAT_Z - HOOT_FEET_QUAD_Z); mixPose(w, SCR_A, kQ); }
+        if (kQ > 0) { hootQuad(SCR_A.reset(), c, st); HOOT_IO[1] = HOOT_FEET_SEAT_Z - HOOT_FEET_QUAD_Z; shiftPoseAt(SCR_A); HOOT_IO[2] = kQ; mixPoseAt(w, SCR_A); }
       }
-      if (kU > 0) { hootUpright(SCR_B.reset(), c, st, tau); shiftPose(SCR_B, (quad ? HOOT_FEET_QUAD_Z : HOOT_FEET_SEAT_Z) - HOOT_FEET_UP_Z); mixPose(w, SCR_B, kU); }
+      if (kU > 0) { hootUpright(SCR_B.reset(), c, st); HOOT_IO[1] = (quad ? HOOT_FEET_QUAD_Z : HOOT_FEET_SEAT_Z) - HOOT_FEET_UP_Z; shiftPoseAt(SCR_B); HOOT_IO[2] = kU; mixPoseAt(w, SCR_B); }
       if ((!quad && up > 0.02 && up < 0.98) || (kU > 0.02 && kU < 0.98)) { w.v[K_PI_CONTACT] = 0; w.v[K_PI_CONTACT + 1] = 0; }
       const rock = on * (0.3 + 0.7 * B_) * (1 - C) * (0.5 + vg) * (1 - 0.6 * D);
       w.v[K_PI_ROOT + 1] += K_CALL_LIFT * rock * p * (1 - kU);
       w.v[K_B_CHEST * 3] += -K_CALL_HEAVE * rock * p; w.v[K_B_SPINE * 3] += -0.1 * C * on * (1 - kQ);
     }
-    const raise = on * (0.5 + 0.3 * B_ + 0.25 * C - 0.25 * D) + 0.22 * HE.after, tilt = (cyc01(0, s, 166) - 0.5) * 0.2;
+    const h166 = sin(s * 78.233 + 166 * 37.719) * 43758.5453;
+    const raise = on * (0.5 + 0.3 * B_ + 0.25 * C - 0.25 * D) + 0.22 * HE.after, tilt = ((h166 - Math.floor(h166)) - 0.5) * 0.2;
     const nod = on * p * (1 - C) * (K_CALL_VK0 + (K_CALL_VK1 - K_CALL_VK0) * vg);
     w.v[K_B_NECK * 3] += -0.3 * raise - K_CALL_NOD0 * nod;
     w.v[K_B_HEAD * 3] += -0.28 * raise - K_CALL_NOD1 * nod; w.v[K_B_HEAD * 3 + 2] += tilt * on;

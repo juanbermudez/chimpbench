@@ -199,7 +199,12 @@ export function idleOverlay(w: Pw, posture: number, idle: IdleCtx): void {
     v[B_CHEST * 3 + 1] += -0.08 * l * k; v[B_CHEST * 3 + 2] += -0.045 * l * k;
     v[B_NECK * 3 + 2] += -0.015 * l * k;
   }
-  const reach = idle.kind === 1 ? smooth(idle.t / SCRATCH_IN) * (1 - smooth((idle.t - (idle.dur - SCRATCH_OUT)) / SCRATCH_OUT)) : idle.letGo;
+  let reach = idle.letGo;
+  if (idle.kind === 1) {
+    let u0 = idle.t / SCRATCH_IN; if (u0 < 0) u0 = 0; else if (u0 > 1) u0 = 1;
+    let u1 = (idle.t - (idle.dur - SCRATCH_OUT)) / SCRATCH_OUT; if (u1 < 0) u1 = 0; else if (u1 > 1) u1 = 1;
+    reach = u0 * u0 * (3 - 2 * u0) * (1 - u1 * u1 * (3 - 2 * u1));
+  }
   if (reach > 0.02) {
     const t = idle.kind === 1 ? idle.t : idle.letT, site = idle.site, side = idle.side;
     const sx = side ? -1 : 1, limb = side ? 1 : 0;
@@ -218,18 +223,27 @@ export function idleOverlay(w: Pw, posture: number, idle: IdleCtx): void {
   }
   switch (idle.kind) {
     case 2: {
-      const e = smooth(idle.t / 0.9) * (1 - smooth((idle.t - (idle.dur - 0.8)) / 0.8));
-      v[K_PI_MOUTH] = Math.max(v[K_PI_MOUTH], 0.95 * e); v[K_PI_GRIN] = Math.max(v[K_PI_GRIN], 0.3 * e); v[K_PI_FUNNEL] *= 1 - e; v[K_PI_PRESS] *= 1 - e;
-      v[K_PI_EYES] = Math.max(v[K_PI_EYES], 0.9 * smooth((e - 0.45) * 2.5));
-      if (Math.abs(v[K_PI_BROW]) < 0.4 * e) v[K_PI_BROW] = 0.4 * e;
+      let y0 = idle.t / 0.9; if (y0 < 0) y0 = 0; else if (y0 > 1) y0 = 1;
+      let y1 = (idle.t - (idle.dur - 0.8)) / 0.8; if (y1 < 0) y1 = 0; else if (y1 > 1) y1 = 1;
+      const e = y0 * y0 * (3 - 2 * y0) * (1 - y1 * y1 * (3 - 2 * y1));
+      const m = 0.95 * e; if (m > v[K_PI_MOUTH]) v[K_PI_MOUTH] = m;
+      const g = 0.3 * e; if (g > v[K_PI_GRIN]) v[K_PI_GRIN] = g;
+      v[K_PI_FUNNEL] *= 1 - e; v[K_PI_PRESS] *= 1 - e;
+      let ey0 = (e - 0.45) * 2.5; if (ey0 < 0) ey0 = 0; else if (ey0 > 1) ey0 = 1;
+      const ey = 0.9 * ey0 * ey0 * (3 - 2 * ey0); if (ey > v[K_PI_EYES]) v[K_PI_EYES] = ey;
+      const bv = v[K_PI_BROW]; if ((bv < 0 ? -bv : bv) < 0.4 * e) v[K_PI_BROW] = 0.4 * e;
       v[B_NECK * 3] -= 0.1 * e; v[B_HEAD * 3] -= 0.2 * e; v[B_CHEST * 3] -= 0.045 * e;
       break;
     }
     case 5: {
-      const d = idle.t < NOD_DOWN ? smooth(idle.t / NOD_DOWN) : 1 - smooth((idle.t - NOD_DOWN) / 0.45);
+      let d: number;
+      if (idle.t < NOD_DOWN) { let n0 = idle.t / NOD_DOWN; if (n0 < 0) n0 = 0; else if (n0 > 1) n0 = 1; d = n0 * n0 * (3 - 2 * n0); }
+      else { let n1 = (idle.t - NOD_DOWN) / 0.45; if (n1 < 0) n1 = 0; else if (n1 > 1) n1 = 1; d = 1 - n1 * n1 * (3 - 2 * n1); }
       v[B_NECK * 3] += 0.16 * d; v[B_HEAD * 3] += 0.3 * d; v[B_CHEST * 3] += 0.04 * d;
-      const nl = (NOD_LIDS + (1 - NOD_LIDS) * d) * smooth(idle.t / NOD_EDGE) * (1 - smooth((idle.t - (idle.dur - NOD_EDGE)) / NOD_EDGE));
-      v[K_PI_EYES] = Math.max(v[K_PI_EYES], nl);
+      let e0 = idle.t / NOD_EDGE; if (e0 < 0) e0 = 0; else if (e0 > 1) e0 = 1;
+      let e1 = (idle.t - (idle.dur - NOD_EDGE)) / NOD_EDGE; if (e1 < 0) e1 = 0; else if (e1 > 1) e1 = 1;
+      const nl = (NOD_LIDS + (1 - NOD_LIDS) * d) * e0 * e0 * (3 - 2 * e0) * (1 - e1 * e1 * (3 - 2 * e1));
+      if (nl > v[K_PI_EYES]) v[K_PI_EYES] = nl;
       break;
     }
     default: break;
@@ -357,159 +371,202 @@ export interface FieldPrim {
   min: readonly [number, number, number]; max: readonly [number, number, number];
   pts?: Float32Array;
 }
-const SDF_PT = new Float64Array(4);
-function sdfPrimsAt(prims: readonly FieldPrim[]): void {
-  const x = SDF_PT[0], y = SDF_PT[1], z = SDF_PT[2];
-  let d = 0.2;
-  for (let i = 0; i < prims.length; i++) {
-    const p = prims[i];
-    if (x < p.min[0] || x > p.max[0] || y < p.min[1] || y > p.max[1] || z < p.min[2] || z > p.max[2]) continue;
-    let di: number;
-    if (p.kind === 0) {
-      let lx = x - p.a[0], ly = y - p.a[1], lz = z - p.a[2];
-      if (p.rot) {
-        const r = p.rot;
-        const tx = r[0] * lx + r[1] * ly + r[2] * lz, ty = r[3] * lx + r[4] * ly + r[5] * lz, tz = r[6] * lx + r[7] * ly + r[8] * lz;
-        lx = tx; ly = ty; lz = tz;
-      }
-      const rx = p.r[0], ry = p.r[1], rz = p.r[2];
-      const ox = lx / rx, oy = ly / ry, oz = lz / rz;
-      const k0 = Math.sqrt(ox * ox + oy * oy + oz * oz);
-      const qx = ox / rx, qy = oy / ry, qz = oz / rz;
-      const k1 = Math.sqrt(qx * qx + qy * qy + qz * qz);
-      di = k1 < 1e-9 ? -(rx < ry ? (rx < rz ? rx : rz) : (ry < rz ? ry : rz)) : k0 * (k0 - 1) / k1;
-    } else if (p.kind === 2) {
-      const ax = x < 0 ? -x : x, u = ax / 0.018 < 1 ? ax / 0.018 : 1;
-      const notch = 1 - u * u * (3 - 2 * u);
-      const sw = (ax - 0.026) / (p.r[0] - 0.026);
-      const sweep = sw < 0 ? 0 : sw > 1 ? 1 : sw;
-      const taper = 1 - 0.27 * sweep;
-      const round = (p.ra || 0.007) * taper;
-      const dx = ax > p.r[0] ? ax - p.r[0] : 0;
-      const dy0 = y - p.a[1] + 0.003 * notch + 0.006 * sweep;
-      const dy = (dy0 < 0 ? -dy0 : dy0) - p.r[1] * taper + 0.002 * notch + round;
-      const dz0 = z - p.a[2] + 0.008 * notch + 0.018 * sweep * sweep;
-      const dz = (dz0 < 0 ? -dz0 : dz0) - p.r[2] * taper + round;
-      const py = dy > 0 ? dy : 0, pz = dz > 0 ? dz : 0;
-      const m0 = ax - p.r[0] > dy ? (ax - p.r[0] > dz ? ax - p.r[0] : dz) : (dy > dz ? dy : dz);
-      di = Math.sqrt(dx * dx + py * py + pz * pz) + (m0 < 0 ? m0 : 0) - round;
-    } else if (p.kind === 3) {
-      const q = p.pts!;
-      di = Infinity;
-      for (let j = 0; j + 4 < q.length; j += 4) {
-        const bax = q[j + 4] - q[j], bay = q[j + 5] - q[j + 1], baz = q[j + 6] - q[j + 2];
-        const l2 = bax * bax + bay * bay + baz * baz, ra = q[j + 3], rb = q[j + 7];
-        const rr = ra - rb, a2 = l2 - rr * rr, il2 = 1 / l2;
-        const pax = x - q[j], pay = y - q[j + 1], paz = z - q[j + 2];
-        const yy = pax * bax + pay * bay + paz * baz, zz = yy - l2;
-        const xvx = pax * l2 - bax * yy, xvy = pay * l2 - bay * yy, xvz = paz * l2 - baz * yy;
-        const x2 = xvx * xvx + xvy * xvy + xvz * xvz, y2 = yy * yy * l2, z2 = zz * zz * l2;
-        const k = (rr > 0 ? 1 : rr < 0 ? -1 : 0) * rr * rr * x2;
-        const dc = (zz > 0 ? 1 : zz < 0 ? -1 : 0) * a2 * z2 > k ? Math.sqrt(x2 + z2) * il2 - rb
-          : (yy > 0 ? 1 : yy < 0 ? -1 : 0) * a2 * y2 < k ? Math.sqrt(x2 + y2) * il2 - ra
-          : (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - ra;
-        if (dc < di) di = dc;
-      }
-    } else {
-      const bax = p.b[0] - p.a[0], bay = p.b[1] - p.a[1], baz = p.b[2] - p.a[2];
-      const l2 = bax * bax + bay * bay + baz * baz, ra = p.ra, rb = p.rb;
-      const rr = ra - rb, a2 = l2 - rr * rr, il2 = 1 / l2;
-      const pax = x - p.a[0], pay = y - p.a[1], paz = z - p.a[2];
-      const yy = pax * bax + pay * bay + paz * baz, zz = yy - l2;
-      const xvx = pax * l2 - bax * yy, xvy = pay * l2 - bay * yy, xvz = paz * l2 - baz * yy;
-      const x2 = xvx * xvx + xvy * xvy + xvz * xvz, y2 = yy * yy * l2, z2 = zz * zz * l2;
-      const k = (rr > 0 ? 1 : rr < 0 ? -1 : 0) * rr * rr * x2;
-      di = (zz > 0 ? 1 : zz < 0 ? -1 : 0) * a2 * z2 > k ? Math.sqrt(x2 + z2) * il2 - rb
-        : (yy > 0 ? 1 : yy < 0 ? -1 : 0) * a2 * y2 < k ? Math.sqrt(x2 + y2) * il2 - ra
-        : (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - ra;
-    }
-    const kk = p.k;
-    if (p.sub) {
-      const a = -d, b = di, df = a - b;
-      const h0 = kk - (df < 0 ? -df : df);
-      const h = h0 > 0 ? h0 / kk : 0;
-      d = -((a < b ? a : b) - h * h * kk * 0.25);
-    } else {
-      const df = d - di;
-      const h0 = kk - (df < 0 ? -df : df);
-      const h = h0 > 0 ? h0 / kk : 0;
-      d = (d < di ? d : di) - h * h * kk * 0.25;
-    }
+interface PackedPrims { n: number; meta: Int32Array; f: Float64Array; pts: Float64Array; }
+const PACKED_PRIMS = new WeakMap<readonly FieldPrim[], PackedPrims>();
+const PM_STRIDE = 5, PF_STRIDE = 27;
+function packPrims(prims: readonly FieldPrim[]): PackedPrims {
+  const cached = PACKED_PRIMS.get(prims);
+  if (cached) return cached;
+  const n = prims.length;
+  let ptsTotal = 0;
+  for (let i = 0; i < n; i++) if (prims[i].pts) ptsTotal += prims[i].pts!.length;
+  const meta = new Int32Array(n * PM_STRIDE), f = new Float64Array(n * PF_STRIDE), pts = new Float64Array(ptsTotal);
+  let ptsOff = 0;
+  for (let i = 0; i < n; i++) {
+    const p = prims[i], mo = i * PM_STRIDE, fo = i * PF_STRIDE;
+    meta[mo] = p.kind;
+    meta[mo + 1] = p.sub ? 1 : 0;
+    meta[mo + 2] = p.rot ? 1 : 0;
+    meta[mo + 3] = ptsOff;
+    if (p.pts) {
+      meta[mo + 4] = p.pts.length;
+      for (let j = 0; j < p.pts.length; j++) pts[ptsOff++] = p.pts[j];
+    } else meta[mo + 4] = 0;
+    f[fo] = p.min[0]; f[fo + 1] = p.min[1]; f[fo + 2] = p.min[2];
+    f[fo + 3] = p.max[0]; f[fo + 4] = p.max[1]; f[fo + 5] = p.max[2];
+    f[fo + 6] = p.a[0]; f[fo + 7] = p.a[1]; f[fo + 8] = p.a[2];
+    f[fo + 9] = p.b[0]; f[fo + 10] = p.b[1]; f[fo + 11] = p.b[2];
+    f[fo + 12] = p.r[0]; f[fo + 13] = p.r[1]; f[fo + 14] = p.r[2];
+    f[fo + 15] = p.ra; f[fo + 16] = p.rb; f[fo + 17] = p.k;
+    if (p.rot) for (let j = 0; j < 9; j++) f[fo + 18 + j] = p.rot[j];
   }
-  SDF_PT[3] = d;
-}
-function projectThroughPrims(fk: FKState, m: Morph, prims: readonly FieldPrim[], seg: number, pt: Float32Array | Float64Array, po: number): void {
-  const bone = ON[seg], b3 = bone * 3;
-  QV[3] = pt[po] - fk.p[b3]; QV[4] = pt[po + 1] - fk.p[b3 + 1]; QV[5] = pt[po + 2] - fk.p[b3 + 2];
-  qrotN(fk.q, bone * 4, -1);
-  const s = m.size, kx = s * m.scale[b3], ky = s * m.scale[b3 + 1], kz = s * m.scale[b3 + 2];
-  let x = BIND[b3] + QV[0] / kx, y = BIND[b3 + 1] + QV[1] / ky, z = BIND[b3 + 2] + QV[2] / kz;
-  let gx = 0, gy = 0, gz = 0, d = 0;
-  const e = 1e-4;
-  for (let it = 0; it < 16; it++) {
-    SDF_PT[0] = x; SDF_PT[1] = y; SDF_PT[2] = z; sdfPrimsAt(prims); d = SDF_PT[3];
-    if (it === 0) PR[7] = d;
-    SDF_PT[0] = x + e; SDF_PT[1] = y; SDF_PT[2] = z; sdfPrimsAt(prims); const gx1 = SDF_PT[3];
-    SDF_PT[0] = x - e; sdfPrimsAt(prims); gx = gx1 - SDF_PT[3];
-    SDF_PT[0] = x; SDF_PT[1] = y + e; sdfPrimsAt(prims); const gy1 = SDF_PT[3];
-    SDF_PT[1] = y - e; sdfPrimsAt(prims); gy = gy1 - SDF_PT[3];
-    SDF_PT[1] = y; SDF_PT[2] = z + e; sdfPrimsAt(prims); const gz1 = SDF_PT[3];
-    SDF_PT[2] = z - e; sdfPrimsAt(prims); gz = gz1 - SDF_PT[3];
-    let gl = Math.sqrt(gx * gx + gy * gy + gz * gz);
-    if (!(gl > 1e-12)) {
-      const o = seg * 6, ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], sx = SEG[o + 3] - ax, sy = SEG[o + 4] - ay, sz = SEG[o + 5] - az;
-      const u = clamp01(((x - ax) * sx + (y - ay) * sy + (z - az) * sz) / (sx * sx + sy * sy + sz * sz));
-      gx = x - ax - u * sx; gy = y - ay - u * sy; gz = z - az - u * sz; gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
-    }
-    gx /= gl; gy /= gl; gz /= gl;
-    if (d < 1e-7 && d > -1e-7) break;
-    const step = d > 0.05 ? 0.05 : d < -0.05 ? -0.05 : d;
-    x -= gx * step; y -= gy * step; z -= gz * step;
-  }
-  QV[3] = (x - BIND[b3]) * kx; QV[4] = (y - BIND[b3 + 1]) * ky; QV[5] = (z - BIND[b3 + 2]) * kz;
-  qrotN(fk.q, bone * 4, 1);
-  PR[0] = fk.p[b3] + QV[0]; PR[1] = fk.p[b3 + 1] + QV[1]; PR[2] = fk.p[b3 + 2] + QV[2];
-  QV[3] = gx / kx; QV[4] = gy / ky; QV[5] = gz / kz;
-  qrotN(fk.q, bone * 4, 1);
-  const nl = Math.sqrt(QV[0] * QV[0] + QV[1] * QV[1] + QV[2] * QV[2]) || 1;
-  PR[3] = QV[0] / nl; PR[4] = QV[1] / nl; PR[5] = QV[2] / nl;
-  SDF_PT[0] = x; SDF_PT[1] = y; SDF_PT[2] = z; sdfPrimsAt(prims); PR[6] = SDF_PT[3];
-  PR[8] = x; PR[9] = y; PR[10] = z; PR[11] = gx; PR[12] = gy; PR[13] = gz;
+  const packed: PackedPrims = { n, meta, f, pts };
+  PACKED_PRIMS.set(prims, packed);
+  return packed;
 }
 /**
  * Zero-allocation groomContact directly against ChimpField.prims, with the posed query point in pt[po..po+2]
  * (body space) and pad = GROOM_PAD. Writes GC into out.
+ * Evaluates a cached flat typed-array table of primitives with zero JS object reads inside the inner loop (GP-1).
  */
 export function groomContactPrims(fk: FKState, m: Morph, prims: readonly FieldPrim[], pt: Float32Array | Float64Array, po: number, out: Float32Array | Float64Array): void {
+  const packed = packPrims(prims);
+  const nPrims = packed.n, pMeta = packed.meta, pF = packed.f, pPts = packed.pts;
   const px = pt[po], py = pt[po + 1], pz = pt[po + 2], s = m.size;
   for (let k = 0; k < CAND; k++) { CB[k] = -1; CD[k] = Infinity; }
-  let startGap = 0;
   for (let i = 0; i < ON.length; i++) {
-    const bone = ON[i], b3 = bone * 3;
-    QV[3] = px - fk.p[b3]; QV[4] = py - fk.p[b3 + 1]; QV[5] = pz - fk.p[b3 + 2];
-    qrotN(fk.q, bone * 4, -1);
-    const bx = BIND[b3] + QV[0] / (s * m.scale[b3]), by = BIND[b3 + 1] + QV[1] / (s * m.scale[b3 + 1]), bz = BIND[b3 + 2] + QV[2] / (s * m.scale[b3 + 2]);
+    const bone = ON[i], b3 = bone * 3, q4 = bone * 4;
+    const vx = px - fk.p[b3], vy = py - fk.p[b3 + 1], vz = pz - fk.p[b3 + 2];
+    const qx = -fk.q[q4], qy = -fk.q[q4 + 1], qz = -fk.q[q4 + 2], qw = fk.q[q4 + 3];
+    const tx = 2 * (qy * vz - qz * vy), ty = 2 * (qz * vx - qx * vz), tz = 2 * (qx * vy - qy * vx);
+    const rx = vx + qw * tx + qy * tz - qz * ty, ry = vy + qw * ty + qz * tx - qx * tz, rz = vz + qw * tz + qx * ty - qy * tx;
+    const bx = BIND[b3] + rx / (s * m.scale[b3]), by = BIND[b3 + 1] + ry / (s * m.scale[b3 + 1]), bz = BIND[b3 + 2] + rz / (s * m.scale[b3 + 2]);
     const o = i * 6, ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], dx = SEG[o + 3] - ax, dy = SEG[o + 4] - ay, dz = SEG[o + 5] - az;
-    const u = clamp01(((bx - ax) * dx + (by - ay) * dy + (bz - az) * dz) / (dx * dx + dy * dy + dz * dz));
+    const u0 = ((bx - ax) * dx + (by - ay) * dy + (bz - az) * dz) / (dx * dx + dy * dy + dz * dz);
+    const u = u0 < 0 ? 0 : u0 > 1 ? 1 : u0;
     const ex = bx - ax - u * dx, ey = by - ay - u * dy, ez = bz - az - u * dz, d2 = ex * ex + ey * ey + ez * ez;
     for (let k = 0; k < CAND; k++) if (d2 < CD[k]) { for (let j = CAND - 1; j > k; j--) { CD[j] = CD[j - 1]; CB[j] = CB[j - 1]; } CD[k] = d2; CB[k] = i; break; }
   }
-  let best = Infinity;
+  const e = 1e-4;
+  let best = Infinity, startGap = 0;
   for (let k = 0; k < CAND; k++) {
-    if (CB[k] < 0) continue;
-    const lim = 1.25 * (startGap < 0 ? -startGap : startGap) * s + 0.002;
-    const near = GROOM_NEAR * s;
-    const thr = lim < near ? lim : near;
-    if (k === 1 && best < thr * thr) break;
-    projectThroughPrims(fk, m, prims, CB[k], pt, po);
-    const mx = PR[0] - px, my = PR[1] - py, mz = PR[2] - pz;
-    const score = mx * mx + my * my + mz * mz + (PR[6] > 1e-4 || PR[6] < -1e-4 ? 1e6 : 0);
+    const seg = CB[k];
+    if (seg < 0) continue;
+    if (k === 1) {
+      const lim = 1.25 * (startGap < 0 ? -startGap : startGap) * s + 0.002, near = GROOM_NEAR * s, thr = lim < near ? lim : near;
+      if (best < thr * thr) break;
+    }
+    const bone = ON[seg], b3 = bone * 3, q4 = bone * 4;
+    const qx0 = fk.q[q4], qy0 = fk.q[q4 + 1], qz0 = fk.q[q4 + 2], qw0 = fk.q[q4 + 3];
+    const ivx = px - fk.p[b3], ivy = py - fk.p[b3 + 1], ivz = pz - fk.p[b3 + 2];
+    const itx = 2 * (-qy0 * ivz + qz0 * ivy), ity = 2 * (-qz0 * ivx + qx0 * ivz), itz = 2 * (-qx0 * ivy + qy0 * ivx);
+    const irx = ivx + qw0 * itx - qy0 * itz + qz0 * ity, iry = ivy + qw0 * ity - qz0 * itx + qx0 * itz, irz = ivz + qw0 * itz - qx0 * ity + qy0 * itx;
+    const kx = s * m.scale[b3], ky = s * m.scale[b3 + 1], kz = s * m.scale[b3 + 2];
+    let x = BIND[b3] + irx / kx, y = BIND[b3 + 1] + iry / ky, z = BIND[b3 + 2] + irz / kz;
+    let gx = 0, gy = 0, gz = 0, d0 = 0, dRes = 0, dInit = 0;
+    for (let it = 0; it <= 16; it++) {
+      const nProbe = it === 16 ? 1 : 7;
+      let gx1 = 0, gy1 = 0, gz1 = 0;
+      for (let pr = 0; pr < nProbe; pr++) {
+        const qpx = pr === 1 ? x + e : pr === 2 ? x - e : x;
+        const qpy = pr === 3 ? y + e : pr === 4 ? y - e : y;
+        const qpz = pr === 5 ? z + e : pr === 6 ? z - e : z;
+        let d = 0.2;
+        for (let pi = 0; pi < nPrims; pi++) {
+          const fo = pi * PF_STRIDE;
+          if (qpx < pF[fo] || qpx > pF[fo + 3] || qpy < pF[fo + 1] || qpy > pF[fo + 4] || qpz < pF[fo + 2] || qpz > pF[fo + 5]) continue;
+          const mo = pi * PM_STRIDE, kind = pMeta[mo];
+          let di: number;
+          if (kind === 0) {
+            let lx = qpx - pF[fo + 6], ly = qpy - pF[fo + 7], lz = qpz - pF[fo + 8];
+            if (pMeta[mo + 2] !== 0) {
+              const rx0 = pF[fo + 18] * lx + pF[fo + 19] * ly + pF[fo + 20] * lz;
+              const ry0 = pF[fo + 21] * lx + pF[fo + 22] * ly + pF[fo + 23] * lz;
+              const rz0 = pF[fo + 24] * lx + pF[fo + 25] * ly + pF[fo + 26] * lz;
+              lx = rx0; ly = ry0; lz = rz0;
+            }
+            const rx = pF[fo + 12], ry = pF[fo + 13], rz = pF[fo + 14];
+            const ox = lx / rx, oy = ly / ry, oz = lz / rz;
+            const k0 = Math.sqrt(ox * ox + oy * oy + oz * oz);
+            const wx = ox / rx, wy = oy / ry, wz = oz / rz;
+            const k1 = Math.sqrt(wx * wx + wy * wy + wz * wz);
+            di = k1 < 1e-9 ? -(rx < ry ? (rx < rz ? rx : rz) : (ry < rz ? ry : rz)) : k0 * (k0 - 1) / k1;
+          } else if (kind === 2) {
+            const ax = qpx < 0 ? -qpx : qpx, u = ax / 0.018 < 1 ? ax / 0.018 : 1;
+            const notch = 1 - u * u * (3 - 2 * u);
+            const rx = pF[fo + 12], sw = (ax - 0.026) / (rx - 0.026);
+            const sweep = sw < 0 ? 0 : sw > 1 ? 1 : sw;
+            const taper = 1 - 0.27 * sweep;
+            const round = (pF[fo + 15] || 0.007) * taper;
+            const dx = ax > rx ? ax - rx : 0;
+            const dy0 = qpy - pF[fo + 7] + 0.003 * notch + 0.006 * sweep;
+            const dy = (dy0 < 0 ? -dy0 : dy0) - pF[fo + 13] * taper + 0.002 * notch + round;
+            const dz0 = qpz - pF[fo + 8] + 0.008 * notch + 0.018 * sweep * sweep;
+            const dz = (dz0 < 0 ? -dz0 : dz0) - pF[fo + 14] * taper + round;
+            const py0 = dy > 0 ? dy : 0, pz0 = dz > 0 ? dz : 0;
+            const m0 = ax - rx > dy ? (ax - rx > dz ? ax - rx : dz) : (dy > dz ? dy : dz);
+            di = Math.sqrt(dx * dx + py0 * py0 + pz0 * pz0) + (m0 < 0 ? m0 : 0) - round;
+          } else if (kind === 3) {
+            const p0 = pMeta[mo + 3], pEnd = p0 + pMeta[mo + 4];
+            di = Infinity;
+            for (let j = p0; j + 4 < pEnd; j += 4) {
+              const bax = pPts[j + 4] - pPts[j], bay = pPts[j + 5] - pPts[j + 1], baz = pPts[j + 6] - pPts[j + 2];
+              const l2 = bax * bax + bay * bay + baz * baz, ra = pPts[j + 3], rb = pPts[j + 7];
+              const rr = ra - rb, a2 = l2 - rr * rr, il2 = 1 / l2;
+              const pax = qpx - pPts[j], pay = qpy - pPts[j + 1], paz = qpz - pPts[j + 2];
+              const yy = pax * bax + pay * bay + paz * baz, zz = yy - l2;
+              const xvx = pax * l2 - bax * yy, xvy = pay * l2 - bay * yy, xvz = paz * l2 - baz * yy;
+              const x2 = xvx * xvx + xvy * xvy + xvz * xvz, y2 = yy * yy * l2, z2 = zz * zz * l2;
+              const ck = (rr > 0 ? 1 : rr < 0 ? -1 : 0) * rr * rr * x2;
+              const dc = (zz > 0 ? 1 : zz < 0 ? -1 : 0) * a2 * z2 > ck ? Math.sqrt(x2 + z2) * il2 - rb
+                : (yy > 0 ? 1 : yy < 0 ? -1 : 0) * a2 * y2 < ck ? Math.sqrt(x2 + y2) * il2 - ra
+                : (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - ra;
+              if (dc < di) di = dc;
+            }
+          } else {
+            const bax = pF[fo + 9] - pF[fo + 6], bay = pF[fo + 10] - pF[fo + 7], baz = pF[fo + 11] - pF[fo + 8];
+            const l2 = bax * bax + bay * bay + baz * baz, ra = pF[fo + 15], rb = pF[fo + 16];
+            const rr = ra - rb, a2 = l2 - rr * rr, il2 = 1 / l2;
+            const pax = qpx - pF[fo + 6], pay = qpy - pF[fo + 7], paz = qpz - pF[fo + 8];
+            const yy = pax * bax + pay * bay + paz * baz, zz = yy - l2;
+            const xvx = pax * l2 - bax * yy, xvy = pay * l2 - bay * yy, xvz = paz * l2 - baz * yy;
+            const x2 = xvx * xvx + xvy * xvy + xvz * xvz, y2 = yy * yy * l2, z2 = zz * zz * l2;
+            const ck = (rr > 0 ? 1 : rr < 0 ? -1 : 0) * rr * rr * x2;
+            di = (zz > 0 ? 1 : zz < 0 ? -1 : 0) * a2 * z2 > ck ? Math.sqrt(x2 + z2) * il2 - rb
+              : (yy > 0 ? 1 : yy < 0 ? -1 : 0) * a2 * y2 < ck ? Math.sqrt(x2 + y2) * il2 - ra
+              : (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - ra;
+          }
+          const kk = pF[fo + 17];
+          if (pMeta[mo + 1] !== 0) {
+            const a = -d, b = di, df = a - b, h0 = kk - (df < 0 ? -df : df), h = h0 > 0 ? h0 / kk : 0;
+            d = -((a < b ? a : b) - h * h * kk * 0.25);
+          } else {
+            const df = d - di, h0 = kk - (df < 0 ? -df : df), h = h0 > 0 ? h0 / kk : 0;
+            d = (d < di ? d : di) - h * h * kk * 0.25;
+          }
+        }
+        if (pr === 0) d0 = d;
+        else if (pr === 1) gx1 = d;
+        else if (pr === 2) gx = gx1 - d;
+        else if (pr === 3) gy1 = d;
+        else if (pr === 4) gy = gy1 - d;
+        else if (pr === 5) gz1 = d;
+        else gz = gz1 - d;
+      }
+      if (it === 16) { dRes = d0; break; }
+      if (it === 0) dInit = d0;
+      let gl = Math.sqrt(gx * gx + gy * gy + gz * gz);
+      if (!(gl > 1e-12)) {
+        const o = seg * 6, ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], sx = SEG[o + 3] - ax, sy = SEG[o + 4] - ay, sz = SEG[o + 5] - az;
+        const u0 = ((x - ax) * sx + (y - ay) * sy + (z - az) * sz) / (sx * sx + sy * sy + sz * sz);
+        const u = u0 < 0 ? 0 : u0 > 1 ? 1 : u0;
+        gx = x - ax - u * sx; gy = y - ay - u * sy; gz = z - az - u * sz; gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
+      }
+      gx /= gl; gy /= gl; gz /= gl;
+      if (d0 < 1e-7 && d0 > -1e-7) { dRes = d0; break; }
+      const step = d0 > 0.05 ? 0.05 : d0 < -0.05 ? -0.05 : d0;
+      x -= gx * step; y -= gy * step; z -= gz * step;
+    }
+    const px0 = (x - BIND[b3]) * kx, py0 = (y - BIND[b3 + 1]) * ky, pz0 = (z - BIND[b3 + 2]) * kz;
+    const ptx = 2 * (qy0 * pz0 - qz0 * py0), pty = 2 * (qz0 * px0 - qx0 * pz0), ptz = 2 * (qx0 * py0 - qy0 * px0);
+    const rx0 = fk.p[b3] + px0 + qw0 * ptx + qy0 * ptz - qz0 * pty;
+    const ry0 = fk.p[b3 + 1] + py0 + qw0 * pty + qz0 * ptx - qx0 * ptz;
+    const rz0 = fk.p[b3 + 2] + pz0 + qw0 * ptz + qx0 * pty - qy0 * ptx;
+    const mx = rx0 - px, my = ry0 - py, mz = rz0 - pz;
+    const score = mx * mx + my * my + mz * mz + (dRes > 1e-4 || dRes < -1e-4 ? 1e6 : 0);
     if (!(score < best)) continue;
     best = score;
-    if (k === 0) startGap = PR[7];
-    out[GC.x] = PR[0]; out[GC.y] = PR[1]; out[GC.z] = PR[2]; out[GC.nx] = PR[3]; out[GC.ny] = PR[4]; out[GC.nz] = PR[5];
-    out[GC.bone] = ON[CB[k]]; out[GC.residual] = PR[6];
-    out[GC.bx] = PR[8]; out[GC.by] = PR[9]; out[GC.bz] = PR[10]; out[GC.bnx] = PR[11]; out[GC.bny] = PR[12]; out[GC.bnz] = PR[13];
+    if (k === 0) startGap = dInit;
+    const ngx = gx / kx, ngy = gy / ky, ngz = gz / kz;
+    const ntx = 2 * (qy0 * ngz - qz0 * ngy), nty = 2 * (qz0 * ngx - qx0 * ngz), ntz = 2 * (qx0 * ngy - qy0 * ngx);
+    const rnx = ngx + qw0 * ntx + qy0 * ntz - qz0 * nty;
+    const rny = ngy + qw0 * nty + qz0 * ntx - qx0 * ntz;
+    const rnz = ngz + qw0 * ntz + qx0 * nty - qy0 * ntx;
+    const nl = Math.sqrt(rnx * rnx + rny * rny + rnz * rnz) || 1;
+    out[GC.x] = rx0; out[GC.y] = ry0; out[GC.z] = rz0;
+    out[GC.nx] = rnx / nl; out[GC.ny] = rny / nl; out[GC.nz] = rnz / nl;
+    out[GC.bone] = bone; out[GC.residual] = dRes;
+    out[GC.bx] = x; out[GC.by] = y; out[GC.bz] = z; out[GC.bnx] = gx; out[GC.bny] = gy; out[GC.bnz] = gz;
   }
   out[GC.px] = out[GC.x] + out[GC.nx] * GROOM_PAD * s; out[GC.py] = out[GC.y] + out[GC.ny] * GROOM_PAD * s; out[GC.pz] = out[GC.z] + out[GC.nz] * GROOM_PAD * s;
 }

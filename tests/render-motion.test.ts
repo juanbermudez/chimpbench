@@ -122,7 +122,7 @@ test('the layer draws deterministic rows with C2-E biomechanics: 600 frames of 4
   assert.deepEqual(g.lods, [9, 33, 6, 1], 'animals at every body level');
   for (const clip of ['walk', 'climb', 'groom', 'groomee', 'carryDorsal', 'display', 'pantHoot', 'play', 'forage', 'rest']) assert.ok(g.clips.includes(clip), `${clip} on stage`);
   assert.ok(g.scratching > 100, `${g.scratching} scratching samples`);
-  assert.equal(g.hash, 'caeac869f484a874f43ce89de910fa13006344a83d1f534b75067c70f3162d39');
+  assert.equal(g.hash, 'd545d82a1e04786cffe32bbdeb5c0a7cca98ca8a41c3ea20f17e1bd3a9a675cd');
 });
 
 test('GR-6: the whole skeleton and trunk are each solved at most once per animal per frame; post-FK passes solve limbs only', async () => {

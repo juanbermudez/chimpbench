@@ -336,14 +336,21 @@ export const CLAMBER_ON_M = 1.0, CLAMBER_OFF_M = 0.3;
 export const CROWN_JUMP_M = 14;
 /** Metres a second of real time the placement may move a body at playback rate `simRate` (simulated seconds a second). */
 export function clamberSpeed(simRate: number): number { return CLAMBER_MPS * (simRate > CLAMBER_REF_RATE ? simRate / CLAMBER_REF_RATE : 1); }
+export function clamberSpeedAt(arr: Float64Array, i: number): void { const r = arr[i]; arr[i] = CLAMBER_MPS * (r > CLAMBER_REF_RATE ? r / CLAMBER_REF_RATE : 1); }
 /**
  * The share of the way to its place (`dist` metres off) a body in a tree covers this frame, 0..1: at most
  * clamberSpeed × dt, plus `pathStep`, the distance its own drawn path moved in the frame (the simulated path as played
  * back: a body going down its trunk or carried along at 1 min/s is never held back from it).
  */
 export function crownStep(dist: number, dt: number, simRate: number, pathStep: number): number {
-  const may = clamberSpeed(simRate) * dt + pathStep;
+  const may = CLAMBER_MPS * (simRate > CLAMBER_REF_RATE ? simRate / CLAMBER_REF_RATE : 1) * dt + pathStep;
   return dist <= may ? 1 : may / dist;
+}
+/** Allocation-free crownStep: reads [dist, dt, simRate, pathStep] from args[0..3], writes result to args[0] (GP-1). */
+export function crownStepAt(args: Float64Array): void {
+  const dist = args[0], simRate = args[2];
+  const may = CLAMBER_MPS * (simRate > CLAMBER_REF_RATE ? simRate / CLAMBER_REF_RATE : 1) * args[1] + args[3];
+  args[0] = dist <= may ? 1 : may / dist;
 }
 /** No clambering above this playback rate, in simulated seconds a second (the limit of drawn.ts ABOUT_MAX_RATE: above
  * it every place is drawn at once, and a clip that lasts a few frames is a flicker). */

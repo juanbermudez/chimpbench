@@ -64,7 +64,13 @@ const PROBE_H = 1e-3;
  * set in the mask and its three Euler channels are marked in skip so the Euler inertialization leaves them alone.
  * Call it before startInertia with the same skip array. Bones whose channels skip already marks are left out.
  */
+const RI_DUR = new Float64Array(1);
 export function startRotInertia(st: RotInertia, src: Float32Array, srcVel: Float32Array, dst: Float32Array, duration: number, skip: Uint8Array | null): void {
+  RI_DUR[0] = duration;
+  startRotInertiaAt(st, src, srcVel, dst, RI_DUR, 0, skip);
+}
+export function startRotInertiaAt(st: RotInertia, src: Float32Array, srcVel: Float32Array, dst: Float32Array, durArr: Float64Array, durIdx: number, skip: Uint8Array | null): void {
+  const duration = durArr[durIdx];
   const off = st.offsets;
   st.mask[0] = st.mask[1] = 0;
   let end = 0;

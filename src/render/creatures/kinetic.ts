@@ -103,8 +103,9 @@ export interface KineticState extends KineticBank {
   readonly slotDt: Float64Array;
   /** Priority keys per table, one spare slot at the end for the candidate. */
   readonly wakeKeys: Keys; readonly waterKeys: Keys; readonly burstKeys: Keys;
-  /** Per slot, from RowInput: water surface (−Infinity dry), coat wetness, dry ground (0/1), burst strength. */
+  /** Per slot, from RowInput: water surface (−Infinity dry), coat wetness, dry ground (0/1), burst strength, charge rising/prev. */
   readonly slotWaterY: Float64Array; readonly slotWet: Float64Array; readonly slotDry: Uint8Array; readonly slotBurst: Float64Array;
+  readonly slotCharge: Uint8Array; readonly prevCharge: Uint8Array;
   /** One record written by a source and committed with commitWake / commitWater / commitBurst. */
   readonly scratch: Float32Array;
 }
@@ -142,6 +143,7 @@ export function createKineticBank(): KineticState {
     wakeKeys: keys(MAX_WAKES + 1), waterKeys: keys(MAX_WATER + 1), burstKeys: keys(MAX_BURSTS + 1),
     slotWaterY: new Float64Array(MAX_ACTORS).fill(-Infinity), slotWet: new Float64Array(MAX_ACTORS),
     slotDry: new Uint8Array(MAX_ACTORS), slotBurst: new Float64Array(MAX_ACTORS),
+    slotCharge: new Uint8Array(MAX_ACTORS), prevCharge: new Uint8Array(MAX_ACTORS),
     scratch: new Float32Array(RECORD_FLOATS),
   };
 }
@@ -153,12 +155,30 @@ export function createKineticBank(): KineticState {
 export function resetKinetic(bank: KineticState): void {
   bank.slotFrame.fill(-1);
   bank.wade.fill(0);
+  bank.prevLevel.fill(0);
+  bank.prevCharge.fill(0);
+  bank.slotCharge.fill(0);
   bank.slotDt.fill(0);
   for (let i = 0; i < MAX_ACTORS; i++) {
     const r = bank.slots[i];
     r.vx = r.vy = r.vz = r.releaseVX = r.releaseVY = r.releaseVZ = 0;
     r.eventFlags = 0;
   }
+}
+/** Forget a single slot's history (e.g. actor-local teleport/cut) without affecting any other slot. */
+export function invalidateSlot(bank: KineticState, slot: number): void {
+  if (!(slot >= 0 && slot < MAX_ACTORS) || (slot | 0) !== slot) return;
+  bank.slotFrame[slot] = -1;
+  bank.prevLevel[slot] = 0;
+  bank.prevCharge[slot] = 0;
+  bank.slotCharge[slot] = 0;
+  bank.slotDt[slot] = 0;
+  for (let k = 0; k < 4; k++) bank.wade[slot * 4 + k] = 0;
+  const row = bank.slots[slot];
+  row.vx = row.vy = row.vz = 0;
+  row.releaseVX = row.releaseVY = row.releaseVZ = 0;
+  row.limbContactMask = 0;
+  row.eventFlags = 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -280,12 +300,16 @@ export interface RowInput {
   dryGround: boolean;
   /** 0..1, where each burst's count sits within its kind's range. */
   burstStrength: number;
+  /** True when this actor had a local discontinuity (teleport, carrier/mode switch) this frame. */
+  cut?: boolean;
+  /** True when this actor is charging (triggers §3.1 dry-ground dust burst without synthesizing a drum event). */
+  charging?: boolean;
 }
 export function createRowInput(): RowInput {
   return {
     slot: 0, id: -1, hostTree: -1, size: 1, carried: false, low: false, ageS: 0, points: new Float64Array(27),
     relSize: 1, dt: 0, limbContactMask: 0, eventLevel: 0, branchSeed: -1, branchU: 0, rightHandConstrained: false,
-    waterY: -Infinity, wet: 0, dryGround: true, burstStrength: 0.5,
+    waterY: -Infinity, wet: 0, dryGround: true, burstStrength: 0.5, cut: false, charging: false,
   };
 }
 
@@ -321,8 +345,8 @@ export function publishRow(bank: KineticState, input: RowInput): KineticRow | nu
   if (!finite(input.size) || !finite(input.relSize) || !finite(input.branchU) || !finite(input.branchSeed)) { bank.rejected++; return null; }
   for (let k = 0; k < 27; k++) if (!finite(p[k])) { bank.rejected++; return null; }
   const row = bank.slots[slot], prev = bank.prevPoints, o = slot * 27, dt = input.dt;
-  // History: the same animal in this slot on the bank's previous frame, with no cut in between.
-  const historic = row.id === input.id && bank.slotFrame[slot] === bank.frame - 1;
+  // History: the same animal in this slot on the bank's previous frame, with no global or actor-local cut in between.
+  const historic = !input.cut && row.id === input.id && bank.slotFrame[slot] === bank.frame - 1;
   const moving = historic && finite(dt) && dt > 0;
   if (moving) {
     const inv = 1 / dt, r = POINT.origin, h = POINT.handR;
@@ -334,7 +358,7 @@ export function publishRow(bank: KineticState, input: RowInput): KineticRow | nu
     // No elapsed time: nothing moves this frame, but the last constrained release velocity is kept.
     row.vx = row.vy = row.vz = 0;
     if (!historic) {
-      // Cut, slot reuse or a gap: no history at all.
+      // Cut, actor teleport, slot reuse or a gap: no history at all.
       row.releaseVX = row.releaseVY = row.releaseVZ = 0;
       for (let k = 0; k < 4; k++) bank.wade[slot * 4 + k] = 0;
       if (row.id !== input.id) row.eventSerial = 0;
@@ -352,6 +376,9 @@ export function publishRow(bank: KineticState, input: RowInput): KineticRow | nu
   row.eventFlags = rising;
   row.eventSerial += popcount8(rising);
   bank.prevLevel[slot] = level;
+  const charge = input.charging ? 1 : 0;
+  bank.slotCharge[slot] = historic ? charge & ~bank.prevCharge[slot] : 0;
+  bank.prevCharge[slot] = charge;
   if (input.branchSeed < 0 || input.hostTree < 0) { row.branchSeed = -1; row.branchU = 0; }
   else { row.branchSeed = input.branchSeed; row.branchU = input.branchU; }
   bank.slotWaterY[slot] = input.waterY === -Infinity || finite(input.waterY) ? input.waterY : -Infinity;
@@ -423,6 +450,13 @@ function commit(bank: KineticState, which: number, id: number, limb: number): bo
 
 /** Commit the wake in bank.scratch (ax, az, bx, bz, vx, vz, radius, strength). No allocation. */
 export function commitWake(bank: KineticState, id: number, limb: number): boolean { return commit(bank, WAKES, id, limb); }
+/** Commit a slot-sourced wake (e.g. dragged branch) enforcing the same freshness & carry exclusions as emitWakes. */
+export function commitSlotWake(bank: KineticState, slot: number, limb: number): boolean {
+  if (!(slot >= 0 && slot < MAX_ACTORS) || (slot | 0) !== slot) return false;
+  const row = bank.slots[slot];
+  if (!sources(bank, row, slot)) return false;
+  return commit(bank, WAKES, row.id, limb);
+}
 /** Commit the water entry in bank.scratch (x, z, radius, surfaceY, vx, vz, signed displacement, kind). No allocation. */
 export function commitWater(bank: KineticState, id: number, limb: number): boolean { return commit(bank, WATER, id, limb); }
 /** Commit the burst in bank.scratch (x, y, z, count, vx, vy, vz, kind); the count is clamped to the kind's range. */
@@ -532,12 +566,13 @@ function burst(bank: KineticState, row: KineticRow, slot: number, kind: number, 
  */
 export function emitEventBursts(bank: KineticState, slot: number): void {
   const row = bank.slots[slot];
-  if (!sources(bank, row, slot) || !row.eventFlags) return;
-  const e = row.eventFlags;
+  if (!sources(bank, row, slot)) return;
+  const e = row.eventFlags, ch = bank.slotCharge[slot];
+  if (!e && !ch) return;
   if ((e & EVENT.landed && row.hostTree >= 0) || e & EVENT.shake) burst(bank, row, slot, BURST_KIND.leaf, POINT.chest, true);
   if (e & EVENT.shake && bank.slotWet[slot] > 0.3) burst(bank, row, slot, BURST_KIND.droplet, POINT.chest, true);
   if (e & EVENT.drag) burst(bank, row, slot, BURST_KIND.twig, POINT.handR, true);
-  if (e & EVENT.drum && bank.slotDry[slot]) burst(bank, row, slot, BURST_KIND.dust, POINT.origin, false);
+  if (((e & EVENT.drum) || ch) && bank.slotDry[slot]) burst(bank, row, slot, BURST_KIND.dust, POINT.origin, false);
 }
 
 /** End phase B: put each packed table in priority order. */

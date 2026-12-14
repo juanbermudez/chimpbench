@@ -8,11 +8,11 @@ import { branchFrame, createCreatures, readBranch, type Anim, type CreatureFrame
 import { createContactSurface } from '../src/render/creatures/contact';
 import { RELEASE_TAU } from '../src/render/creatures/gait';
 import { GC } from '../src/render/creatures/idle';
-import { EVENT, LOAD_IDS, LOAD_VALUES, massKg } from '../src/render/creatures/kinetic';
-import { B, ROW, ROW_TEXELS } from '../src/render/creatures/rig';
+import { EVENT, BURST_KIND, LOAD_IDS, LOAD_VALUES, RECORD_FLOATS, massKg } from '../src/render/creatures/kinetic';
+import { B, PI, ROW, ROW_TEXELS, boneWorldAt } from '../src/render/creatures/rig';
 import { createStage } from './helpers/creature-stage';
 import { installDom, stubContainer } from './helpers/dom-stub';
-import { slopeGround } from './helpers/ground-fixture';
+import { bumpGround, flatGround, fordGround, slopeGround, type GroundFixture } from './helpers/ground-fixture';
 
 type DebugLayer = CreatureLayer & { debug: { anim?: (id: number) => Anim | undefined; girdle?: boolean } };
 
@@ -103,7 +103,7 @@ test('GK-1..GK-19 end-to-end on the 49-animal stage: locks, girdle, rotInert, ga
   assert.ok(sawBank, 'turning walker produced non-zero turn bank (GK-10)');
   assert.ok(sawTrunkSolve, 'grounded walker ran pre-FK trunk solve for two-girdle drop (GK-18)');
   assert.ok(sawRotInert, 'clip transition activated rotation-vector inertialization (GK-11)');
-  assert.ok(sawGroomSdf, 'grooming pair resolved SDF surface contact on partner (GK-17)');
+  assert.ok(sawGroomSdf, 'grooming pair resolved SDF surface contact on partner (groom SDF)');
   assert.ok(sawCling, 'carried infant ran cling fur-hand coupling (GK-12)');
   assert.ok(stage.anim(climberId).fk.solves[1] > 10, 'climber ran bark limb solves (GK-13)');
 
@@ -126,7 +126,7 @@ test('GK-1..GK-19 end-to-end on the 49-animal stage: locks, girdle, rotInert, ga
   stage.dispose();
 });
 
-test('GK-3..GK-5 & contactSurfaceAt: walker on a 12-degree contactSurface slope pitches uphill and locks stance limbs', () => {
+test('GK-3..GK-5 & contactSurfaceAt: walker on a 12-degree contactSurface slope actually walks, pitches uphill and locks stance limbs', () => {
   installDom();
   const ground = slopeGround(12);
   const c = makeChimp(1, { position: [0, 0, -8], heading: 0, action: 'travel' });
@@ -146,19 +146,25 @@ test('GK-3..GK-5 & contactSurfaceAt: walker on a 12-degree contactSurface slope 
     dt: 1 / 60, elapsed: 0, selectedId: 1, simRate: 60, playbackRate: 60, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
     viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
   };
-  let plantedFrames = 0, lockedLimbs = 0;
-  for (let f = 0; f < 120; f++) {
-    world.time += 1 / 3600;
-    c.position[2] += 0.015;
-    c.heading = 0;
+  let plantedFrames = 0, lockedLimbs = 0, walkingFrames = 0;
+  for (let f = 0; f < 180; f++) {
+    // 1 tick = 15 eco s = 15/3600 h; at 60x simRate one tick arrives every 15 real frames (0.25 s) -> 0.25 m/tick = 1.0 m/s real walk.
+    if (f % 15 === 0) {
+      world.tick++;
+      world.time += 15 / 3600;
+      c.position[2] += 0.25;
+      c.heading = 0;
+    }
     frame.elapsed = (f + 1) / 60;
     layer.update(frame);
     const a = layer.debug.anim!(1)!;
+    if (a.moving && a.clip === 'walk') walkingFrames++;
     if (a.planted) plantedFrames++;
     for (let l = 0; l < 4; l++) if (a.locks[l].state === 1) lockedLimbs++;
   }
   const a = layer.debug.anim!(1)!;
   assert.ok(contactCalls > 100, `ctx.contactSurface queried ${contactCalls} times`);
+  assert.ok(walkingFrames > 60, `chimp actually walked for ${walkingFrames} frames`);
   assert.ok(plantedFrames > 60, `walker planted for ${plantedFrames} frames`);
   assert.ok(lockedLimbs > 60, `stance locks engaged ${lockedLimbs} limb-frames`);
   assert.ok(a.planePitch < -0.1, `uphill walker pitched nose-up: planePitch=${a.planePitch.toFixed(3)} rad`);
@@ -264,4 +270,352 @@ test('GK-14 & GK-20: WoodQueries.branchOffset sway, crown leap parabola + landin
     assert.ok(loads.ids[i * LOAD_IDS] > 0 && Number.isFinite(loads.values[i * LOAD_VALUES + 1]));
   }
   stage.dispose();
+});
+
+test('R1-1: Phase A collectSupports matches Phase B state (< 0.01 kg) across put-down, pickup, and bidirectional branch<->trunk transfers', () => {
+  installDom();
+  const tree: Tree = { id: 1, species: 'Ficus', common: 'fig', position: [0, 0, -6], height: 12, canopy: 5, fruit: 0.5, maxFruit: 1 };
+  const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
+  camera.position.set(0, 6, 4); camera.lookAt(0, 6, -6); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+  const baseFrame = (): CreatureFrame => ({
+    dt: 1 / 60, elapsed: 0, selectedId: 10, simRate: 60, playbackRate: 60, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
+    viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+  });
+
+  // 1a. Arboreal mother + infant put-down (f=50) -> completed -> pickup (f=120): Phase A vs Phase B parity every frame.
+  {
+    const mother = makeChimp(10, { sex: 'female', age: 22, position: [1.5, 6, -6], action: 'rest', targetId: 1 });
+    const infant = makeChimp(11, { sex: 'male', age: 1.2, stage: 'infant', position: [1.5, 6, -6], action: 'nurse', motherId: 10, targetId: 1 });
+    const world = makeWorld([mother, infant], [tree]);
+    const scene = new THREE.Scene();
+    const layer = createCreatures({
+      scene, world, container: stubContainer(1440, 900),
+      groundHeight: () => 0,
+      treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
+      trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
+      branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
+      limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
+    }) as DebugLayer;
+    const f = baseFrame();
+    let sawCarried = false, sawPutDown = false, sawPickedUp = false;
+    for (let i = 0; i < 200; i++) {
+      if (i % 15 === 0) { world.tick++; world.time += 15 / 3600; }
+      if (i === 50) { infant.action = 'forage'; infant.position[0] = 2.4; }
+      if (i === 120) { infant.action = 'nurse'; infant.position[0] = 1.5; }
+      f.elapsed = (i + 1) / 60;
+      const loads = layer.collectSupports(f);
+      layer.update(f);
+      const mA = layer.debug.anim!(10)!, iA = layer.debug.anim!(11)!;
+      const mKg = massKg(mA.morph), iKg = massKg(iA.morph);
+      let pubMotherKg = 0, pubInfantKg = 0;
+      for (let r = 0; r < loads.count; r++) {
+        const aid = loads.ids[r * LOAD_IDS], kg = loads.values[r * LOAD_VALUES + 1];
+        if (aid === 10) pubMotherKg += kg;
+        if (aid === 11) pubInfantKg += kg;
+      }
+      const carriedNow = iA.carry !== 0 && iA.carrierId === 10;
+      const expectMother = mKg + (carriedNow ? iKg : 0);
+      if (i > 5) {
+        assert.ok(Math.abs(pubMotherKg - expectMother) < 0.01, `f=${i}: Phase A mother kg ${pubMotherKg.toFixed(3)} vs Phase B ${expectMother.toFixed(3)} (carry=${iA.carry})`);
+        if (carriedNow) { assert.equal(pubInfantKg, 0, `f=${i}: carried infant has no standalone support row`); sawCarried = true; }
+        else if (i > 80 && i < 120) { assert.ok(Math.abs(pubInfantKg - iKg) < 0.01, `f=${i}: put-down infant publishes own mass ${pubInfantKg.toFixed(3)} vs ${iKg.toFixed(3)}`); sawPutDown = true; }
+        if (i > 150 && carriedNow) sawPickedUp = true;
+      }
+    }
+    assert.ok(sawCarried && sawPutDown && sawPickedUp, `observed carried=${sawCarried}, putDown=${sawPutDown}, pickedUp=${sawPickedUp}`);
+    layer.dispose();
+  }
+
+  // 1b. Real bidirectional branch -> trunk and trunk -> branch transfer: 2 rows during blend, weights sum to 1, mass conserved < 0.01 kg.
+  {
+    const c = makeChimp(20, { position: [1.5, 6, -6], action: 'rest', targetId: 1 });
+    const world = makeWorld([c], [tree]);
+    const scene = new THREE.Scene();
+    const layer = createCreatures({
+      scene, world, container: stubContainer(1440, 900),
+      groundHeight: () => 0,
+      treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
+      trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
+      branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
+      limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
+    }) as DebugLayer;
+    const f = baseFrame(); f.selectedId = 20; f.simRate = 15; f.playbackRate = 15;
+    let sawB2T = false, sawT2B = false, ecoClock = 0, ticks = 0;
+    for (let i = 0; i < 480; i++) {
+      ecoClock += (1 / 60) * 15;
+      while (ecoClock >= 15 - 1e-9) {
+        ecoClock = Math.max(0, ecoClock - 15); ticks++; world.tick = ticks; world.time += 15 / 3600;
+        if (ticks >= 2 && ticks < 5) { c.action = 'climb'; c.position[0] = 0.2; c.position[1] = Math.max(1.5, 6 - (ticks - 1) * 1.1); }
+        else if (ticks >= 5) { c.action = 'rest'; c.position[0] = 1.5; c.position[1] = 6; }
+      }
+      f.elapsed = (i + 1) / 60;
+      f.subTick = ecoClock / 15;
+      const loads = layer.collectSupports(f);
+      layer.update(f);
+      const a = layer.debug.anim!(20)!;
+      const kg = massKg(a.morph);
+      let wSum = 0, kgSum = 0, hasBranch = false, hasTrunk = false;
+      for (let r = 0; r < loads.count; r++) {
+        if (loads.ids[r * LOAD_IDS] !== 20) continue;
+        const limb = loads.ids[r * LOAD_IDS + 2];
+        if (limb === 0) hasTrunk = true; else if (limb === 3) hasBranch = true;
+        wSum += loads.values[r * LOAD_VALUES + 3];
+        kgSum += loads.values[r * LOAD_VALUES + 1];
+      }
+      if (loads.count > 0) {
+        assert.ok(Math.abs(wSum - 1) < 1e-4, `f=${i}: transfer weights sum to 1 (got ${wSum})`);
+        assert.ok(Math.abs(kgSum - kg) < 0.01, `f=${i}: mass conserved (${kgSum.toFixed(3)} vs ${kg.toFixed(3)})`);
+      }
+      if (hasBranch && hasTrunk) { if (ticks < 5) sawB2T = true; else sawT2B = true; }
+    }
+    assert.ok(sawB2T, 'branch -> trunk transfer split across two support rows');
+    assert.ok(sawT2B, 'trunk -> branch transfer split across two support rows');
+    layer.dispose();
+  }
+});
+
+test('R1-2: single-actor +12 m teleport resets only that actor kinetic history while neighbor keeps continuity', () => {
+  installDom();
+  const a1 = makeChimp(1, { position: [-2, 0, -6], heading: 0, action: 'travel' });
+  const a2 = makeChimp(2, { position: [2, 0, -6], heading: 0, action: 'travel' });
+  const world = makeWorld([a1, a2]);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
+  camera.position.set(0, 4, 8); camera.lookAt(0, 1, -6); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+  const layer = createCreatures({
+    scene, world, container: stubContainer(1440, 900),
+    groundHeight: () => 0, treeAnchor: () => false, trunkAt: () => false,
+  }) as DebugLayer;
+  const frame: CreatureFrame = {
+    dt: 1 / 60, elapsed: 0, selectedId: 1, simRate: 60, playbackRate: 60, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
+    viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+  };
+  let sawJumpFrame = false, ecoClock = 0, ticks = 0;
+  for (let f = 0; f < 180; f++) {
+    ecoClock += (1 / 60) * 60;
+    while (ecoClock >= 15) {
+      ecoClock -= 15;
+      ticks++;
+      world.tick = ticks;
+      world.time += 15 / 3600;
+      if (ticks === 8) a1.position[2] += 12; // single-actor +12 m teleport
+      else a1.position[2] += 0.25;
+      a2.position[2] += 0.25; // unaffected neighbor keeps walking smoothly
+    }
+    frame.elapsed = (f + 1) / 60;
+    frame.subTick = ecoClock / 15;
+    layer.collectSupports(frame);
+    layer.update(frame);
+    const snap = layer.kinetic.snapshot;
+    let r1: typeof snap.rows[number] | null = null, r2: typeof snap.rows[number] | null = null;
+    for (let r = 0; r < snap.count; r++) {
+      if (snap.rows[r].id === 1) r1 = snap.rows[r];
+      if (snap.rows[r].id === 2) r2 = snap.rows[r];
+    }
+    assert.ok(r1 && r2);
+    if (layer.debug.anim!(1)!.track.jumped) {
+      sawJumpFrame = true;
+      assert.equal(r1.vz, 0, `teleporting actor vz zeroed (got ${r1.vz})`);
+      assert.ok(Math.abs(r2.vz) > 0.1 && Math.abs(r2.vz) < 4, `unaffected neighbor keeps continuous vz=${r2.vz.toFixed(3)}`);
+    }
+    if (ticks >= 3) {
+      assert.ok(Math.abs(r1.vz) < 10 && Math.abs(r2.vz) < 10, `no velocity spike at tick=${ticks}: r1.vz=${r1.vz}, r2.vz=${r2.vz}`);
+    }
+  }
+  assert.ok(sawJumpFrame, 'observed single-actor teleport frame');
+  layer.dispose();
+});
+
+test('R1-3: concurrent two-actor rain display preserves per-actor drag endpoints, rain slap never sets fruit bit, dry charge emits dust without drum bit', () => {
+  installDom();
+  const d1 = makeChimp(1, { position: [-2, 0, -6], heading: 0, action: 'display', mood: 'aggressive' });
+  const d2 = makeChimp(2, { position: [2, 0, -6], heading: Math.PI / 2, action: 'display', mood: 'aggressive' });
+  const world = makeWorld([d1, d2]);
+  world.environment.rain = 0.85;
+  world.interactions.push(
+    { id: 1, kind: 'rain-display', actorId: 1, targetId: -1, participants: [1], start: world.time, end: null, position: [-2, 0, -6], intensity: 0.9, troopId: 0 },
+    { id: 2, kind: 'rain-display', actorId: 2, targetId: -1, participants: [2], start: world.time, end: null, position: [2, 0, -6], intensity: 0.9, troopId: 0 },
+  );
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
+  camera.position.set(0, 4, 8); camera.lookAt(0, 1, -6); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+  const layer = createCreatures({
+    scene, world, container: stubContainer(1440, 900),
+    groundHeight: () => 0, treeAnchor: () => false, trunkAt: () => false,
+  }) as DebugLayer;
+  const frame: CreatureFrame = {
+    dt: 1 / 60, elapsed: 0, selectedId: 1, simRate: 60, playbackRate: 60, camera, daylight: 1, rain: 0.85, highlightTroopId: null, subTick: 0,
+    viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+  };
+  let sawConcurrentDrags = false;
+  for (let f = 0; f < 420; f++) {
+    if (f % 15 === 0) {
+      world.tick++; world.time += 15 / 3600;
+      d1.position[2] += 0.25; d1.heading = 0;
+      d2.position[0] += 0.25; d2.heading = Math.PI / 2;
+    }
+    frame.elapsed = (f + 1) / 60;
+    layer.collectSupports(frame);
+    layer.update(frame);
+    const snap = layer.kinetic.snapshot;
+    // Rain slap must NEVER set EVENT.fruit (bit 128).
+    for (let r = 0; r < snap.count; r++) {
+      assert.equal(snap.rows[r].eventFlags & EVENT.fruit, 0, `f=${f}: rain display actor ${snap.rows[r].id} must not set EVENT.fruit`);
+    }
+    // Check concurrent ground-dragged prop wakes (radius ~ 0.08 * size, swept length > 0.5 m) for both actors.
+    const w = snap.wakes;
+    const a1 = layer.debug.anim!(1)!, a2 = layer.debug.anim!(2)!;
+    let w1End: [number, number] | null = null, w2End: [number, number] | null = null;
+    for (let i = 0; i < w.count; i++) {
+      const o = i * RECORD_FLOATS;
+      const rad = w.data[o + 6];
+      if (Math.abs(rad - 0.08 * a1.morph.size) > 0.012 && Math.abs(rad - 0.08 * a2.morph.size) > 0.012) continue;
+      const sx = w.data[o], sz = w.data[o + 1], ex = w.data[o + 2], ez = w.data[o + 3];
+      if (Math.hypot(ex - sx, ez - sz) < 0.5) continue;
+      const d1s = Math.hypot(sx - a1.bx, sz - a1.bz), d2s = Math.hypot(sx - a2.bx, sz - a2.bz);
+      if (d1s < d2s) w1End = [ex - sx, ez - sz]; else w2End = [ex - sx, ez - sz];
+    }
+    if (w1End && w2End) {
+      sawConcurrentDrags = true;
+      // Actor 1 heads +Z (0 rad -> branch trails -Z) and Actor 2 heads +X (pi/2 rad -> branch trails -X): orthogonal > 1 m apart.
+      const diff = Math.hypot(w1End[0] - w2End[0], w1End[1] - w2End[1]);
+      assert.ok(diff > 1.0, `f=${f}: concurrent drag endpoints distinct (diff=${diff.toFixed(3)} m)`);
+    }
+  }
+  assert.ok(sawConcurrentDrags, 'both simultaneous rain-display actors emitted distinct prop drag wakes');
+  layer.dispose();
+
+  // Dry charge emits BURST_KIND.dust (3) directly on the rising edge without synthesizing EVENT.drum (16).
+  {
+    const ch = makeChimp(3, { position: [0, 0, -6], heading: 0, action: 'rest', mood: 'aggressive' });
+    const wDry = makeWorld([ch]);
+    const sDry = new THREE.Scene();
+    const lDry = createCreatures({
+      scene: sDry, world: wDry, container: stubContainer(1440, 900),
+      groundHeight: () => 0, treeAnchor: () => false, trunkAt: () => false,
+    }) as DebugLayer;
+    const fDry: CreatureFrame = { ...frame, selectedId: 3, rain: 0, elapsed: 0 };
+    let sawDust = false, dryEco = 0, dryTicks = 0;
+    for (let f = 0; f < 180; f++) {
+      dryEco += (1 / 60) * 60;
+      while (dryEco >= 15) {
+        dryEco -= 15; dryTicks++; wDry.tick = dryTicks; wDry.time += 15 / 3600;
+        if (dryTicks >= 2) { ch.action = 'charge'; ch.position[2] += 0.65; }
+      }
+      fDry.elapsed = (f + 1) / 60;
+      fDry.subTick = dryEco / 15;
+      lDry.collectSupports(fDry);
+      lDry.update(fDry);
+      const snap = lDry.kinetic.snapshot;
+      for (let r = 0; r < snap.count; r++) assert.equal(snap.rows[r].eventFlags & EVENT.drum, 0, 'dry charge does not synthesize EVENT.drum');
+      for (let b = 0; b < snap.bursts.count; b++) {
+        if (snap.bursts.data[b * RECORD_FLOATS + 7] === BURST_KIND.dust) sawDust = true;
+      }
+    }
+    assert.ok(sawDust, 'dry charge emitted BURST_KIND.dust directly');
+    lDry.dispose();
+  }
+});
+
+function runCrossRateWalk(ground: GroundFixture, hz: number, durS: number) {
+  installDom();
+  const c = makeChimp(1, { position: [0, 0, -10], heading: 0, action: 'travel' });
+  const world = makeWorld([c]);
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
+  camera.position.set(16, 4, -4); camera.lookAt(0, 0, -4); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+  const tmpSurf = createContactSurface();
+  const layer = createCreatures({
+    scene, world, container: stubContainer(1440, 900),
+    groundHeight: (x, z) => { ground.contactSurface(x, z, tmpSurf); return tmpSurf.y; },
+    contactSurface: (x, z, out) => ground.contactSurface(x, z, out),
+    treeAnchor: () => false, trunkAt: () => false,
+  }) as DebugLayer;
+  const frame: CreatureFrame = {
+    dt: 1 / hz, elapsed: 0, selectedId: 1, simRate: 30, playbackRate: 30, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
+    viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+  };
+  const steps = Math.round(durS * hz);
+  const sampleEvery = Math.round(hz / 6); // 6 Hz common comparison timestamps (exact divisor of both 30 and 144)
+  const samples: { t: number; contacts: Float64Array; uarmQ: Float64Array }[] = [];
+  const FEET = [B.handL, B.handR, B.footL, B.footR], UARMS = [B.uarmL, B.uarmR, B.thighL, B.thighR];
+  const tp = new Float32Array(3), tq = new Float32Array(4), orig = new Float64Array(4);
+  const prevPos = new Float64Array(12), prevLocked = new Uint8Array(4), prevRep = new Int32Array(4);
+  let maxDrySkateMm = 0, maxWetSkateMm = 0;
+  let ecoClock = 0, ticks = 0;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / hz;
+    // simRate=30 => 15 eco s tick every 0.50 s (exact 15 frames at 30 Hz and 72 frames at 144 Hz).
+    ecoClock += (1 / hz) * 30;
+    while (ecoClock >= 15 - 1e-9) {
+      ecoClock = Math.max(0, ecoClock - 15);
+      ticks++;
+      world.tick = ticks;
+      world.time = 10 + ticks * (15 / 3600);
+      c.position[2] = -10 + ticks * 0.5;
+    }
+    frame.elapsed = t;
+    frame.subTick = ecoClock / 15;
+    layer.update(frame);
+    const a = layer.debug.anim!(1)!;
+    orig[0] = a.bx; orig[1] = a.by; orig[2] = a.bz; orig[3] = a.lift;
+    // Measure dry vs virtual-water (kind === 4) contact-lock skate (and 3D residual) during locked stance (state === 1).
+    if (t > 2) {
+      for (let l = 0; l < 4; l++) {
+        const lk = a.locks[l];
+        const locked = lk.state === 1 && a.cc.s[l * 16] > 0.5 && a.out.v[PI.contact + l] > 0.5 && a.out.v[PI.ik + l * 5 + 3] > 0.5;
+        if (locked) {
+          if (prevLocked[l] && lk.replants === prevRep[l]) {
+            const dMm = Math.hypot(lk.lx - prevPos[l * 3], lk.ly - prevPos[l * 3 + 1], lk.lz - prevPos[l * 3 + 2]) * 1000;
+            const kind = a.cc.s[l * 16 + 8];
+            if (kind === 4) { if (dMm > maxWetSkateMm) maxWetSkateMm = dMm; }
+            else { if (dMm > maxDrySkateMm) maxDrySkateMm = dMm; }
+          }
+          prevPos[l * 3] = lk.lx; prevPos[l * 3 + 1] = lk.ly; prevPos[l * 3 + 2] = lk.lz;
+          prevLocked[l] = 1; prevRep[l] = lk.replants;
+        } else prevLocked[l] = 0;
+      }
+    }
+    if (t > 2 && i % sampleEvery === 0) {
+      const contacts = new Float64Array(12), uarmQ = new Float64Array(16);
+      for (let l = 0; l < 4; l++) {
+        boneWorldAt(a.fk, a.bodyQ, orig, FEET[l], tp, tq);
+        contacts[l * 3] = tp[0]; contacts[l * 3 + 1] = tp[1]; contacts[l * 3 + 2] = tp[2];
+        const q4 = UARMS[l] * 4;
+        uarmQ[l * 4] = a.fk.q[q4]; uarmQ[l * 4 + 1] = a.fk.q[q4 + 1]; uarmQ[l * 4 + 2] = a.fk.q[q4 + 2]; uarmQ[l * 4 + 3] = a.fk.q[q4 + 3];
+      }
+      samples.push({ t, contacts, uarmQ });
+    }
+  }
+  layer.dispose();
+  return { samples, maxDrySkateMm, maxWetSkateMm };
+}
+
+test('R1-4 / GK-17: 30 Hz vs 144 Hz cross-rate parity on flat and bumps (<= 3 mm contact sep, <= 0.02 rad upper-limb quat) & ford dry/water skate separation', () => {
+  for (const [label, ground] of [['flat', flatGround()], ['bumps', bumpGround(0.04, 0.7)]] as const) {
+    const r30 = runCrossRateWalk(ground, 30, 12);
+    const r144 = runCrossRateWalk(ground, 144, 12);
+    assert.equal(r30.samples.length, r144.samples.length);
+    const seps: number[] = [], qDiffs: number[] = [];
+    for (let i = 0; i < r30.samples.length; i++) {
+      const a = r30.samples[i], b = r144.samples[i];
+      for (let l = 0; l < 4; l++) {
+        seps.push(Math.hypot(a.contacts[l * 3] - b.contacts[l * 3], a.contacts[l * 3 + 1] - b.contacts[l * 3 + 1], a.contacts[l * 3 + 2] - b.contacts[l * 3 + 2]) * 1000);
+        const dot = Math.min(1, Math.abs(
+          a.uarmQ[l * 4] * b.uarmQ[l * 4] + a.uarmQ[l * 4 + 1] * b.uarmQ[l * 4 + 1] +
+          a.uarmQ[l * 4 + 2] * b.uarmQ[l * 4 + 2] + a.uarmQ[l * 4 + 3] * b.uarmQ[l * 4 + 3],
+        ));
+        qDiffs.push(2 * Math.acos(dot));
+      }
+    }
+    seps.sort((x, y) => x - y); qDiffs.sort((x, y) => x - y);
+    const p99Sep = seps[Math.floor(seps.length * 0.99)];
+    const p99Q = qDiffs[Math.floor(qDiffs.length * 0.99)];
+    assert.ok(p99Sep <= 3.0, `GK-17 (${label}): p99 3D contact separation ${p99Sep.toFixed(2)} mm > 3.0 mm`);
+    assert.ok(p99Q <= 0.02, `GK-17 (${label}): p99 upper-limb quat angle ${p99Q.toFixed(4)} rad > 0.02 rad`);
+    assert.ok(r30.maxDrySkateMm < 1.0, `GK-17 (${label}): dry-ground skate ${r30.maxDrySkateMm.toFixed(2)} mm`);
+  }
+  const ford = runCrossRateWalk(fordGround(), 60, 14);
+  assert.ok(ford.maxDrySkateMm < 1.0, `ford dry-stone skate ${ford.maxDrySkateMm.toFixed(2)} mm`);
+  assert.ok(Number.isFinite(ford.maxWetSkateMm), `ford virtual-water skate tracked separately (${ford.maxWetSkateMm.toFixed(2)} mm)`);
 });

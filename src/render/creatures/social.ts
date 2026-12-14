@@ -38,7 +38,9 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
   const aDisc = new THREE.InstancedBufferAttribute(new Float32Array(CAP * 4), 4).setUsage(THREE.DynamicDrawUsage); // alpha, model, pulse, spare
   discGeo.setAttribute('aDisc', aDisc);
   // uGold: the UI accent #e2bf79 for model-controlled animals, pre-compensated for ACES (raw gold reads lime).
-  const discUniforms = { uMode: { value: 1 }, uGold: { value: preToneMapped('#e2bf79', new THREE.Color()) } };
+  // Dedicated Double-only shape for uMode so float writes never box on shared { value } maps (GP-1).
+  const uMode = { _d: 0, value: 1.5 }; uMode.value = 1;
+  const discUniforms = { uMode, uGold: { value: preToneMapped('#e2bf79', new THREE.Color()) } };
   const discMat = (xray: boolean) => own(new THREE.ShaderMaterial({
     transparent: true, depthWrite: false, depthFunc: xray ? THREE.GreaterDepth : THREE.LessEqualDepth,
     polygonOffset: !xray, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
@@ -102,9 +104,11 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
 
   const col = new THREE.Color();
   const KIN = new THREE.Color('#ff7fa6'), ALLY = new THREE.Color('#ffc233'), BOND = new THREE.Color('#3fd6c2');
-  // Mutable closure scalars in a typed array (0:mode, 1:bondCount, 2:bondAt, 3:partyAt, 4:partyVerts) so writes never box (GP-1).
-  const SN = new Float64Array(5);
+  // Mutable closure scalars in typed arrays (SN: 0:mode, 1:bondCount, 2:bondAt, 3:partyAt; SI: 0:partyVis, 1:partyVerts) so even Sparkplug fast-paths allocate zero HeapNumbers (GP-1).
+  const SN = new Float64Array(4);
   SN[0] = 1; SN[2] = -1; SN[3] = -1;
+  const SI = new Int32Array(2);
+  SI[0] = 1;
   const pulses = Array.from({ length: CAP }, () => ({ id: -1, version: 0, at: -99 }));
   const seen = new Uint8Array(CAP * CAP);
   const bondCache = Array.from({ length: CAP * 3 + 5 }, () => ({ a: -1, b: -1, w: 0, kind: 0 }));
@@ -199,12 +203,20 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     return v;
   }
 
-  function updateDiscs(frame: CreatureFrame, animList: Anim[], dt: number) {
+  const SDT = new Float64Array(1);
+  function updateDiscs(frame: CreatureFrame, animList: Anim[], dtArr: Float64Array, dtIdx: number) {
+    const dt = dtArr[dtIdx];
     const world = ctx.world;
     const modeTgt = frame.closeView ? 0 : 1;
-    const mode = SN[0] + (modeTgt - SN[0]) * (1 - Math.exp(-3 * dt));
-    SN[0] = mode;
-    discUniforms.uMode.value = mode;
+    const prevMode = SN[0];
+    let mode = prevMode;
+    if (prevMode !== modeTgt) {
+      mode = prevMode + (modeTgt - prevMode) * (1 - Math.exp(-3 * dt));
+      if (Math.abs(modeTgt - mode) < 1e-6) mode = modeTgt;
+      SN[0] = mode;
+      discUniforms.uMode.value = mode;
+    }
+    SI[0] = mode > 0.05 ? 1 : 0;
     let n = 0;
     const discA = aDisc.array as Float32Array;
     const im = discs.instanceMatrix.array as Float32Array;
@@ -229,7 +241,10 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
         nx = sy * sp * cr - cy * sr; ny = cp * cr; nz = cy * sp * cr + sy * sr;
       } else {
         const dc = a.slot * 6;
-        if (discCache[dc] !== a.bx || discCache[dc + 1] !== a.bz) {
+        const elev = a.elevated > 0.5;
+        const tol = elev ? 0.12 : 0;
+        const dcx = a.bx - discCache[dc], dcz = a.bz - discCache[dc + 1];
+        if (dcx > tol || dcx < -tol || dcz > tol || dcz < -tol || discCache[dc] !== discCache[dc]) {
           const e = 0.6;
           discCache[dc] = a.bx; discCache[dc + 1] = a.bz;
           discCache[dc + 2] = ctx.groundHeight(a.bx, a.bz);
@@ -242,7 +257,7 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
         } else {
           nx = discCache[dc + 3]; ny = discCache[dc + 4]; nz = discCache[dc + 5];
         }
-        y = a.elevated > 0.5 ? a.by + 0.02 : discCache[dc + 2] + 0.06;
+        y = elev ? a.by + 0.02 : discCache[dc + 2] + 0.06;
       }
       // Inline setFromUnitVectors((0,1,0), N) + compose(P, Qh, (r, 1, r)) directly into instanceMatrix (GP-1).
       let qx: number, qy: number, qz: number, qw: number;
@@ -276,11 +291,14 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     discs.instanceMatrix.needsUpdate = true;
     if (discs.instanceColor) discs.instanceColor.needsUpdate = true;
     aDisc.needsUpdate = true;
-    discsX.visible = mode > 0.05;
+    discsX.visible = SI[0] !== 0;
   }
   function updatePartyMesh(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>) {
-    const world = ctx.world, mode = SN[0], elapsed = frame.elapsed, hl = frame.highlightTroopId;
-    partyMesh.visible = mode > 0.05;
+    const world = ctx.world, vis = SI[0] !== 0;
+    partyMesh.visible = vis;
+    if (!vis && world.parties.length === 0 && SI[1] === 0) return;
+    const mode = SN[0];
+    const elapsed = frame.elapsed, hl = frame.highlightTroopId;
     const rebuild = elapsed - SN[3] > 0.2 || SN[3] < 0;
     if (!rebuild) return;
     updateParties(world, anims, frame); SN[3] = elapsed;
@@ -310,7 +328,7 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
         v += 6;
       }
     }
-    SN[4] = v;
+    SI[1] = v;
     partyGeo.setDrawRange(0, v);
     partyGeo.attributes.position.needsUpdate = true; partyGeo.attributes.color.needsUpdate = true;
   }
@@ -350,10 +368,11 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     linkGeo.attributes.position.needsUpdate = true; linkGeo.attributes.color.needsUpdate = true;
   }
   function update(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>, dt: number) {
-    updateDiscs(frame, animList, dt); updatePartyMesh(frame, animList, anims); updateBonds(frame, animList, anims);
+    SDT[0] = dt;
+    updateDiscs(frame, animList, SDT, 0); updatePartyMesh(frame, animList, anims); updateBonds(frame, animList, anims);
   }
   function updateAt(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>, dtArr: Float64Array, dtIdx: number) {
-    updateDiscs(frame, animList, dtArr[dtIdx]); updatePartyMesh(frame, animList, anims); updateBonds(frame, animList, anims);
+    updateDiscs(frame, animList, dtArr, dtIdx); updatePartyMesh(frame, animList, anims); updateBonds(frame, animList, anims);
   }
   return {
     update, updateAt, parties,
@@ -387,18 +406,33 @@ export type Cues = ReturnType<typeof createCues>;
 export function createRoll() {
   return { partner: -1, episode: -1, stamp: -1, time: 0, top: -1, r: 0, arc: 0, brace: 0, grip: 0, side: 1 };
 }
+const ROLL_DT = new Float64Array(1);
 export function stepRoll(r: ReturnType<typeof createRoll>, lo: number, hi: number, episode: number, frame: number, dt: number, cut: boolean) {
+  ROLL_DT[0] = dt;
+  stepRollAt(r, lo, hi, episode, frame, ROLL_DT, 0, cut);
+}
+export function stepRollAt(r: ReturnType<typeof createRoll>, lo: number, hi: number, episode: number, frame: number, dtArr: Float64Array, dtIdx: number, cut: boolean) {
   const seed = lo * 7 + hi;
   if (cut || r.stamp !== frame - 1 || r.partner !== hi || r.episode !== episode) r.time = 0;
-  else r.time += dt;
+  else r.time += dtArr[dtIdx];
   r.stamp = frame; r.partner = hi; r.episode = episode;
-  const cycle = r.time / (2.4 + 1.8 * hash01(seed, 3)), turn = Math.floor(cycle), u = cycle - turn;
-  r.r = smoothstep(0.18, 0.58, u);
-  r.arc = Math.sin(Math.PI * r.r);
-  r.brace = smoothstep(0, 0.18, u) * (1 - smoothstep(0.58, 0.78, u));
-  r.grip = 1 - smoothstep(0.30, 0.45, r.r) + smoothstep(0.55, 0.75, r.r);
-  r.side = (turn + Number(hash01(seed, 1) > 0.5)) % 2 ? 1 : -1;
-  r.top = (r.side > 0) === (r.r < 0.5) ? lo : hi;
+  let h3 = Math.imul((seed | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(3 + 0x632be5ab, 0xc2b2ae35);
+  h3 ^= h3 >>> 15; h3 = Math.imul(h3, 0x2c1b3c6d); h3 ^= h3 >>> 12; h3 = Math.imul(h3, 0x297a2d39); h3 ^= h3 >>> 15;
+  let h1 = Math.imul((seed | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(1 + 0x632be5ab, 0xc2b2ae35);
+  h1 ^= h1 >>> 15; h1 = Math.imul(h1, 0x2c1b3c6d); h1 ^= h1 >>> 12; h1 = Math.imul(h1, 0x297a2d39); h1 ^= h1 >>> 15;
+  const cycle = r.time / (2.4 + 1.8 * ((h3 >>> 0) / 4294967296)), turn = Math.floor(cycle), u = cycle - turn;
+  let t0 = (u - 0.18) / 0.40; t0 = t0 < 0 ? 0 : t0 > 1 ? 1 : t0;
+  const rr = t0 * t0 * (3 - 2 * t0);
+  r.r = rr;
+  r.arc = Math.sin(Math.PI * rr);
+  let tb0 = u / 0.18; tb0 = tb0 < 0 ? 0 : tb0 > 1 ? 1 : tb0;
+  let tb1 = (u - 0.58) / 0.20; tb1 = tb1 < 0 ? 0 : tb1 > 1 ? 1 : tb1;
+  r.brace = (tb0 * tb0 * (3 - 2 * tb0)) * (1 - tb1 * tb1 * (3 - 2 * tb1));
+  let tg0 = (rr - 0.30) / 0.15; tg0 = tg0 < 0 ? 0 : tg0 > 1 ? 1 : tg0;
+  let tg1 = (rr - 0.55) / 0.20; tg1 = tg1 < 0 ? 0 : tg1 > 1 ? 1 : tg1;
+  r.grip = 1 - tg0 * tg0 * (3 - 2 * tg0) + tg1 * tg1 * (3 - 2 * tg1);
+  r.side = (turn + ((h1 >>> 0) > 0x80000000 ? 1 : 0)) % 2 ? 1 : -1;
+  r.top = (r.side > 0) === (rr < 0.5) ? lo : hi;
 }
 
 export function resolveSnake(a: Anim, world: World, drawn: number, range: number, ground: CreatureContext['groundHeight']) {
@@ -432,8 +466,15 @@ function alpha(world: World, a: Anim) {
   return -1;
 }
 
+const CUE_ARGS = new Float64Array(3);
 export function collectCues(world: World, list: readonly Anim[], anims: ReadonlyMap<number, Anim>, drawn: number, dt: number,
   range: number, ground: CreatureContext['groundHeight'], cut: boolean, locks: boolean) {
+  CUE_ARGS[0] = drawn; CUE_ARGS[1] = dt; CUE_ARGS[2] = range;
+  collectCuesAt(world, list, anims, CUE_ARGS, ground, cut, locks);
+}
+export function collectCuesAt(world: World, list: readonly Anim[], anims: ReadonlyMap<number, Anim>, args: Float64Array,
+  ground: CreatureContext['groundHeight'], cut: boolean, locks: boolean) {
+  const drawn = args[0], dt = args[1], range = args[2];
   for (let i = 0; i < list.length; i++) {
     const a = list[i], c = a.cues;
     c.gaze = c.winner = -1; c.witness = c.glance = 0; c.directed = c.ally = c.fleeing = c.release = false;

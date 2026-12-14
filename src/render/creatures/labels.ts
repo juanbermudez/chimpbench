@@ -35,18 +35,12 @@ const MAX_BANNERS = 12;
 const FALLBACK_ACT: readonly [string, Cat, string] = ['—', 'rest', '—'];
 const RANK_STR: string[] = [''];
 for (let i = 1; i <= 256; i++) RANK_STR.push(`#${i}`);
-const PX_CACHE = new Array<string | undefined>(40001);
-function pxStr(rx: number): string {
-  const idx = Math.round(rx * 10) + 20000;
-  if (idx >= 0 && idx <= 40000) {
-    let s = PX_CACHE[idx];
-    if (s === undefined) { s = `${rx.toFixed(1)}px`; PX_CACHE[idx] = s; }
-    return s;
-  }
-  return `${rx.toFixed(1)}px`;
-}
-function opStr(op: number): string {
-  return op === 1 ? '1' : op === 0.86 ? '0.86' : op === 0.92 ? '0.92' : op === 0.35 ? '0.35' : op === 0.3 ? '0.3' : String(op);
+const PX_MIN = -400, PX_MAX = 4400; // -200.0 px .. +2200.0 px in 0.5 px steps (pre-populated once -> 0 runtime string allocs; GP-1)
+const PX_CACHE = new Array<string>(PX_MAX - PX_MIN + 1);
+for (let k = PX_MIN; k <= PX_MAX; k++) PX_CACHE[k - PX_MIN] = `${(k * 0.5).toFixed(1)}px`;
+function pxStrHalf(ih: number): string {
+  if (ih >= PX_MIN && ih <= PX_MAX) return PX_CACHE[ih - PX_MIN];
+  return `${(ih * 0.5).toFixed(1)}px`;
 }
 const KIND_TEXT: Record<string, string> = { foraging: 'foraging party', patrol: 'patrol', hunting: 'hunting party', nesting: 'nesting party', consort: 'consortship', social: 'social party', traveling: 'travelling party' };
 /** A patrol's published leg (Party.patrolPhase), shown in its banner. */
@@ -83,6 +77,11 @@ const MAP_LIFT_M = 22;
  * would cover the markers, which say the same in glyphs (design assumption). */
 const BANNER_MAX_FRAME_M = 2600;
 const CALL_TEXT: Record<CallKind, string> = { 'pant-hoot': 'pant-hoot', 'pant-grunt': 'pant-grunt', scream: 'scream', 'food-grunt': 'food grunt', bark: 'bark', 'alarm-hoo': 'alarm hoo', drum: 'drumming', whimper: 'whimper', laugh: 'laughing', 'travel-hoo': 'travel hoo', cough: 'coughing' };
+const ACT_HTML: Record<string, string> = {};
+for (const k in ACTION) { const info = ACTION[k as Action]; ACT_HTML[k] = `<svg viewBox="0 0 12 12">${CAT_ICON[info[1]]}</svg><span>${info[0]}</span>`; }
+const FALLBACK_ACT_HTML = `<svg viewBox="0 0 12 12">${CAT_ICON[FALLBACK_ACT[1]]}</svg><span>${FALLBACK_ACT[0]}</span>`;
+const VOC_HTML: Record<string, string> = {};
+for (const k in CALL_TEXT) VOC_HTML[k] = `<svg viewBox="0 0 12 12" fill="none" stroke-width="1.3" stroke-linecap="round"><path d="M3 4.5v3M5.5 3v6M8 2v8M10.5 4v4"/></svg>${CALL_TEXT[k as CallKind]}`;
 
 // Neutral near-black chrome matching the app's UI tokens (src/style.css :root): surfaces #141416/#18181b, hairline
 // borders in white at 7–18%, text #ececee / #b8b8bd / #85858b, and the gold accent #e2bf79 only for the focal
@@ -152,7 +151,6 @@ interface Banner {
 type Rect = { x0: number; y0: number; x1: number; y1: number };
 /** Constant inline transform; per-frame positions arrive as --lx/--ly (see place()). */
 const LABEL_TRANSFORM = 'translate3d(var(--lx,0px),var(--ly,0px),0) translate(-50%,-100%)';
-interface Cand { a: Anim; x: number; y: number; pri: number; d: number; detail: boolean }
 const AI_ICON = '<svg class="crl-ai" viewBox="0 0 10 10"><path d="M5 0l1.2 3.8L10 5 6.2 6.2 5 10 3.8 6.2 0 5l3.8-1.2Z"/></svg>';
 
 export function createLabels(container: HTMLElement) {
@@ -180,7 +178,7 @@ export function createLabels(container: HTMLElement) {
     el.append(chip, name, rank, act, voc);
     root.appendChild(el);
     slots.push({ el, chip, name, rank, act, voc, used: false, visible: false, pulseAt: -99, width: 0, h: 20, hov: false,
-      id: -1, name$: '', color: '', rank$: '', act$: '', vocal: '', sel: false, model: false, tx: NaN, ty: NaN, op: -1, way: 0 });
+      id: -1, name$: '', color: '', rank$: '', act$: '', vocal: '', sel: false, model: false, tx: -999999, ty: -999999, op: -1, way: 0 });
   }
   // The selected animal's reason line (stage W4): one element for the whole overlay, attached to whichever label is the
   // selected animal's, so the other labels keep their six children and their per-frame style cost. Its text is
@@ -194,7 +192,7 @@ export function createLabels(container: HTMLElement) {
     const el = document.createElement('div');
     el.className = 'crl-ban'; el.style.display = 'none'; el.style.transform = LABEL_TRANSFORM;
     root.appendChild(el);
-    banners.push({ el, key: '', visible: false, width: 0, tx: NaN, ty: NaN, op: -1, heard: false, pid: -1, count: 0, color: '', word: '', tree: -1, act: -1, model: false });
+    banners.push({ el, key: '', visible: false, width: 0, tx: -999999, ty: -999999, op: -1, heard: false, pid: -1, count: 0, color: '', word: '', tree: -1, act: -1, model: false });
   }
   // Label widths arrive from a ResizeObserver after layout (no forced synchronous layout in the frame).
   const sized = new Map<Element, Slot | Banner>();
@@ -226,14 +224,16 @@ export function createLabels(container: HTMLElement) {
   container.addEventListener('pointermove', onMove);
   container.addEventListener('pointerleave', onLeave);
   const PV = new THREE.Matrix4();
-  // Pools reused every frame: candidates, placed rectangles and chosen labels allocate nothing in steady state.
-  // Fixed-capacity arrays with integer lengths avoid V8 shrinking backing stores on `.length = 0` + `.push()` (GP-1).
-  const candPool: Cand[] = [];
-  const cand = new Array<Cand>(160);
-  const rectPool: Rect[] = [];
-  const placed = new Array<Rect>(64);
-  const chosen = new Array<Cand>(40);
-  const slotOf = new Map<number, Slot>();
+  // Pools reused every frame: flat typed arrays so per-frame candidate & rect updates never box floats (GP-1).
+  const candA = new Array<Anim>(160);
+  const candF = new Float64Array(160 * 4); // [x, y, pri, d]
+  const candDet = new Uint8Array(160);
+  const candOrd = new Int32Array(160);
+  const rectF = new Float64Array(256 * 4); // [x0, y0, x1, y1]
+  const placedIdx = new Int32Array(64);
+  const chosenIdx = new Int32Array(40);
+  const slotByAnim = new Array<Slot | null>(160).fill(null);
+  const slotOf = (a: Anim): Slot | null => { const s = slotByAnim[a.slot]; return s && s.id === a.id ? s : null; };
   const bannerWidth = new Map<string, number>();
   // UI panels that labels must avoid (the UI marks them with data-occluder), re-read every ~250 ms in a task
   // after the frame, when layout is clean, instead of forcing a layout inside the animation frame.
@@ -255,16 +255,25 @@ export function createLabels(container: HTMLElement) {
       n++;
     }
   };
-  const hits = (r: Rect, list: Rect[], len: number) => {
-    for (let i = 0; i < len; i++) { const p = list[i]; if (r.x0 < p.x1 && r.x1 > p.x0 && r.y0 < p.y1 && r.y1 > p.y0) return true; }
+  const hitsOcc = (ro: number, len: number) => {
+    const x0 = rectF[ro], y0 = rectF[ro + 1], x1 = rectF[ro + 2], y1 = rectF[ro + 3];
+    for (let i = 0; i < len; i++) { const p = occluders[i]; if (x0 < p.x1 && x1 > p.x0 && y0 < p.y1 && y1 > p.y0) return true; }
     return false;
   };
-  const PLACE_IN = new Float64Array(3);
-  function placeAt(t: { el: HTMLDivElement; tx: number; ty: number; op: number }) {
-    const rx = Math.round(PLACE_IN[0] * 10) / 10, ry = Math.round(PLACE_IN[1] * 10) / 10, op = PLACE_IN[2];
-    if (rx !== t.tx) { t.tx = rx; t.el.style.setProperty('--lx', pxStr(rx)); }
-    if (ry !== t.ty) { t.ty = ry; t.el.style.setProperty('--ly', pxStr(ry)); }
-    if (op !== t.op) { t.op = op; t.el.style.opacity = opStr(op); }
+  const hitsPlaced = (ro: number, len: number) => {
+    const x0 = rectF[ro], y0 = rectF[ro + 1], x1 = rectF[ro + 2], y1 = rectF[ro + 3];
+    for (let i = 0; i < len; i++) { const po = placedIdx[i]; if (x0 < rectF[po + 2] && x1 > rectF[po] && y0 < rectF[po + 3] && y1 > rectF[po + 1]) return true; }
+    return false;
+  };
+  const PLACE_IN = new Float64Array(2);
+  function placeAt(t: { el: HTMLDivElement; tx: number; ty: number; op: number }, opPct: number) {
+    const ix = Math.round(PLACE_IN[0] * 2) | 0, iy = Math.round(PLACE_IN[1] * 2) | 0;
+    if (ix !== t.tx) { t.tx = ix; t.el.style.setProperty('--lx', pxStrHalf(ix)); }
+    if (iy !== t.ty) { t.ty = iy; t.el.style.setProperty('--ly', pxStrHalf(iy)); }
+    if (opPct !== t.op) {
+      t.op = opPct;
+      t.el.style.opacity = opPct === 100 ? '1' : opPct === 86 ? '0.86' : opPct === 92 ? '0.92' : opPct === 35 ? '0.35' : '0.3';
+    }
   }
 
   // Stage W10: what each banner's party is doing (party-map.ts), and which parties have just heard a call: a small log
@@ -304,8 +313,10 @@ export function createLabels(container: HTMLElement) {
     const w = frame.viewW ?? 1440, h = frame.viewH ?? 800, now = frame.elapsed;
     if (!((now - ST[4] < 0.25 && ST[4] >= 0) || ST[5])) {
       ST[4] = now;
-      const occEls = document.querySelectorAll('[data-occluder]');
-      if (occEls.length === 0) occluders.length = 0;
+      const hasOcc = typeof document.querySelector === 'function'
+        ? document.querySelector('[data-occluder]') !== null
+        : document.body.children.length > 0 && document.querySelectorAll('[data-occluder]').length > 0;
+      if (!hasOcc) occluders.length = 0;
       else ST[5] = window.setTimeout(readOccTask, 0);
     }
     let placedLen = 0, rectN = 0;
@@ -332,11 +343,11 @@ export function createLabels(container: HTMLElement) {
       const iw = 1 / (e3 * fx + e7 * fy + e11 * fz + e15);
       const vx = (e0 * fx + e4 * fy + e8 * fz + e12) * iw, vy = (e1 * fx + e5 * fy + e9 * fz + e13) * iw, vz = (e2 * fx + e6 * fy + e10 * fz + e14) * iw;
       if (vz <= 1 && vx >= -1.1 && vx <= 1.1 && vy >= -1.1 && vy <= 1.1) {
-        const x = (vx * 0.5 + 0.5) * w, y = (-vy * 0.5 + 0.5) * h - mapW * focalPx, prev = slotOf.get(focal.id);
+        const x = (vx * 0.5 + 0.5) * w, y = (-vy * 0.5 + 0.5) * h - mapW * focalPx, prev = slotOf(focal);
         const bw = prev && prev.width ? prev.width : 216, bh = prev && prev.h > 19 ? prev.h : 19;
-        const r = rectPool[rectN] ?? (rectPool[rectN] = { x0: 0, y0: 0, x1: 0, y1: 0 });
-        rectN++; r.x0 = x - bw / 2; r.y0 = y - bh - 8; r.x1 = x + bw / 2; r.y1 = y;
-        if (!hits(r, occluders, occLen)) placed[placedLen++] = r;
+        const ro = rectN * 4;
+        rectN++; rectF[ro] = x - bw / 2; rectF[ro + 1] = y - bh - 8; rectF[ro + 2] = x + bw / 2; rectF[ro + 3] = y;
+        if (!hitsOcc(ro, occLen)) placedIdx[placedLen++] = ro;
       }
     }
     if (fieldMap && !frame.closeView) noteHeardParties(world, parties, anims, now);
@@ -371,18 +382,18 @@ export function createLabels(container: HTMLElement) {
         ? (same && slot.width ? slot.width : 46 + 6.8 * (word.length + (tree >= 0 ? 22 : 0)))
         : (same && slot.width ? slot.width : 22 + 7.2 * (troopName.length + kind.length + 4));
       let y = y0;
-      let r = rectPool[rectN] ?? (rectPool[rectN] = { x0: 0, y0: 0, x1: 0, y1: 0 });
-      rectN++; r.x0 = x - bw / 2; r.y0 = y - 18; r.x1 = x + bw / 2; r.y1 = y;
-      if (hits(r, occluders, occLen) || hits(r, placed, placedLen)) {
+      const ro = rectN * 4;
+      rectN++; rectF[ro] = x - bw / 2; rectF[ro + 1] = y - 18; rectF[ro + 2] = x + bw / 2; rectF[ro + 3] = y;
+      if (hitsOcc(ro, occLen) || hitsPlaced(ro, placedLen)) {
         if (!fieldMap) continue;
         const bx = p.x, by = p.y + 0.2 + MAP_LIFT_M * mapW, bz = p.z + p.r * (1 - mapW);
         const biw = 1 / (e3 * bx + e7 * by + e11 * bz + e15);
         const bvy = (e1 * bx + e5 * by + e9 * bz + e13) * biw;
         y = (-bvy * 0.5 + 0.5) * h + 24 + mapW * (partyMarkerPx(p.count) + 12);
-        r.x0 = x - bw / 2; r.y0 = y - 18; r.x1 = x + bw / 2; r.y1 = y;
-        if (hits(r, occluders, occLen) || hits(r, placed, placedLen)) { rectN--; continue; }
+        rectF[ro] = x - bw / 2; rectF[ro + 1] = y - 18; rectF[ro + 2] = x + bw / 2; rectF[ro + 3] = y;
+        if (hitsOcc(ro, occLen) || hitsPlaced(ro, placedLen)) { rectN--; continue; }
       }
-      placed[placedLen++] = r;
+      placedIdx[placedLen++] = ro;
       const b = banners[bi++];
       if (fieldMap) {
         if (!same) {
@@ -402,8 +413,8 @@ export function createLabels(container: HTMLElement) {
         b.width = 0;
       }
       const dimmed = frame.highlightTroopId != null && frame.highlightTroopId !== p.troopId;
-      PLACE_IN[0] = x; PLACE_IN[1] = y; PLACE_IN[2] = dimmed ? 0.3 : 0.92;
-      placeAt(b);
+      PLACE_IN[0] = x; PLACE_IN[1] = y;
+      placeAt(b, dimmed ? 30 : 92);
       if (!b.visible) { b.el.style.display = ''; b.visible = true; }
     }
     for (let i = bi; i < banners.length; i++) if (banners[i].visible) { banners[i].el.style.display = 'none'; banners[i].visible = false; banners[i].key = ''; banners[i].pid = -1; }
@@ -425,7 +436,7 @@ export function createLabels(container: HTMLElement) {
       if (md < hoverD) { hoverD = md; hovered = a; }
       let alpha = false;
       for (let ti = 0; ti < troopsLen; ti++) if (troops[ti].alphaId === a.id) { alpha = true; break; }
-      const retained = slotOf.has(a.id);
+      const retained = slotOf(a) !== null;
       const party = !!focal && a.chimp.partyId === focal.chimp.partyId && a.chimp.troopId === focal.chimp.troopId && focal.chimp.partyId >= 0;
       let pri = -1;
       if (sel) pri = 100;
@@ -435,71 +446,76 @@ export function createLabels(container: HTMLElement) {
       else if (md < 95 * 95) pri = 25 - Math.sqrt(md) * 0.1;
       if (retained && pri >= 0 && !sel) pri += 0.35;
       if (a.carry !== 0 && !sel) pri = pri < 5 ? pri : 5;
-      const c = candPool[candLen] ?? (candPool[candLen] = { a, x: 0, y: 0, pri: 0, d: 0, detail: false });
-      c.a = a; c.x = x; c.y = y; c.pri = pri; c.d = md; c.detail = sel || party;
-      cand[candLen++] = c;
+      const co = candLen * 4;
+      candA[candLen] = a; candF[co] = x; candF[co + 1] = y; candF[co + 2] = pri; candF[co + 3] = md;
+      candDet[candLen] = sel || party ? 1 : 0;
+      candOrd[candLen] = candLen;
+      candLen++;
     }
     if (frame.hoverId !== undefined) hovered = frame.hoverId >= 0 ? anims.get(frame.hoverId) ?? null : null;
     if (hovered) {
       for (let i = 0; i < candLen; i++) {
-        const c = cand[i];
-        if (c.a === hovered) { if (c.pri < 60) c.pri = 60; c.detail = true; }
+        if (candA[i] === hovered) { const po = i * 4 + 2; if (candF[po] < 60) candF[po] = 60; candDet[i] = 1; }
       }
     }
     // Stable in-place insertion sort descending by pri (zero allocations; replaces Array.prototype.sort).
     for (let i = 1; i < candLen; i++) {
-      const cur = cand[i], p = cur.pri;
+      const cur = candOrd[i], p = candF[cur * 4 + 2];
       let j = i - 1;
-      while (j >= 0 && cand[j].pri < p) { cand[j + 1] = cand[j]; j--; }
-      cand[j + 1] = cur;
+      while (j >= 0 && candF[candOrd[j] * 4 + 2] < p) { candOrd[j + 1] = candOrd[j]; j--; }
+      candOrd[j + 1] = cur;
     }
     for (let i = 0; i < slots.length; i++) slots[i].used = false;
     const cap = closeView ? 20 : 16;
     let chosenLen = 0;
     for (let i = 0; i < candLen; i++) {
-      const c = cand[i];
-      if (c.pri < 0 || chosenLen >= cap) break;
-      const prev = slotOf.get(c.a.id);
-      const measured = prev && !!prev.act$ === c.detail && prev.sel === (c.a === focal) ? prev.width : 0;
-      const bw = measured || (c.detail ? detailWidths : plainWidths).get(c.a.id) || (c.detail ? 170 : 96);
+      const ci = candOrd[i], co = ci * 4, pri = candF[co + 2];
+      if (pri < 0 || chosenLen >= cap) break;
+      const ca = candA[ci], cx = candF[co], cy = candF[co + 1], det = candDet[ci] !== 0;
+      const prev = slotOf(ca);
+      const measured = prev && !!prev.act$ === det && prev.sel === (ca === focal) ? prev.width : 0;
+      const bw = measured || (det ? detailWidths : plainWidths).get(ca.id) || (det ? 170 : 96);
       const prevH = prev ? prev.h : 0, bh = prevH > 20 ? prevH : 20;
-      const pad = prev || c.a === focal ? 0 : 4;
-      const r = rectPool[rectN] ?? (rectPool[rectN] = { x0: 0, y0: 0, x1: 0, y1: 0 });
-      rectN++; r.x0 = c.x - bw / 2 - pad; r.y0 = c.y - bh - 8 - pad; r.x1 = c.x + bw / 2 + pad; r.y1 = c.y - 6 + pad;
-      if (hits(r, occluders, occLen) || (c.pri < 100 && hits(r, placed, placedLen))) {
-        if (c.a !== hovered || c.a === focal) continue;
-        const half = (plainWidths.get(c.a.id) || 96) / 2;
-        r.x0 = c.x - half; r.x1 = c.x + half;
-        if (hits(r, occluders, occLen) || hits(r, placed, placedLen)) continue;
-        c.detail = false;
+      const pad = prev || ca === focal ? 0 : 4;
+      const ro = rectN * 4;
+      rectN++; rectF[ro] = cx - bw / 2 - pad; rectF[ro + 1] = cy - bh - 8 - pad; rectF[ro + 2] = cx + bw / 2 + pad; rectF[ro + 3] = cy - 6 + pad;
+      if (hitsOcc(ro, occLen) || (pri < 100 && hitsPlaced(ro, placedLen))) {
+        if (ca !== hovered || ca === focal) continue;
+        const half = (plainWidths.get(ca.id) || 96) / 2;
+        rectF[ro] = cx - half; rectF[ro + 2] = cx + half;
+        if (hitsOcc(ro, occLen) || hitsPlaced(ro, placedLen)) continue;
+        candDet[ci] = 0;
       }
-      if (c.a === hovered) { r.x0 -= 3; r.x1 += 3; r.y0 -= 3; }
-      placed[placedLen++] = r;
-      chosen[chosenLen++] = c;
+      if (ca === hovered) { rectF[ro] -= 3; rectF[ro + 2] += 3; rectF[ro + 1] -= 3; }
+      placedIdx[placedLen++] = ro;
+      chosenIdx[chosenLen++] = ci;
     }
-    for (let i = 0; i < chosenLen; i++) { const s = slotOf.get(chosen[i].a.id); if (s) s.used = true; }
+    for (let i = 0; i < chosenLen; i++) { const s = slotOf(candA[chosenIdx[i]]); if (s) s.used = true; }
     for (let i = 0; i < slots.length; i++) {
       const s = slots[i];
-      if (!s.used && s.id >= 0) { slotOf.delete(s.id); s.id = -1; }
+      if (!s.used && s.id >= 0) {
+        for (let k = 0; k < slotByAnim.length; k++) if (slotByAnim[k] === s) { slotByAnim[k] = null; break; }
+        s.id = -1;
+      }
     }
     let free = 0, whySeen = false;
     for (let i = 0; i < chosenLen; i++) {
-      const c = chosen[i];
-      let s = slotOf.get(c.a.id);
+      const ci = chosenIdx[i], co = ci * 4, a = candA[ci], det = candDet[ci] !== 0;
+      let s = slotOf(a);
       if (!s) {
         while (free < slots.length && slots[free].used) free++;
         if (free >= slots.length) break;
-        s = slots[free]; s.used = true; s.id = -1; slotOf.set(c.a.id, s);
+        s = slots[free]; s.used = true; s.id = -1; slotByAnim[a.slot] = s;
       }
-      const a = c.a, chimp = a.chimp;
+      const chimp = a.chimp;
       let isAlpha = false;
       for (let ti = 0; ti < troopsLen; ti++) if (troops[ti].id === chimp.troopId) { isAlpha = troops[ti].alphaId === chimp.id && chimp.alive; break; }
       const ro = chimp.rankOrder;
       const rank = isAlpha ? 'α' : ro > 0 ? (ro < RANK_STR.length ? RANK_STR[ro] : `#${ro}`) : '';
-      const vocal = c.detail && chimp.vocal && (chimp.vocalUntil ?? 0) >= world.time ? chimp.vocal : '';
-      const act = c.detail ? chimp.action : '';
+      const vocal = det && chimp.vocal && (chimp.vocalUntil ?? 0) >= world.time ? chimp.vocal : '';
+      const act = det ? chimp.action : '';
       const sel = a === focal, model = chimp.controller === 'model' && modelOn;
-      const wy = c.detail && way ? way(a) : Way.none, soon = wy !== Way.none;
+      const wy = det && way ? way(a) : Way.none, soon = wy !== Way.none;
       const why = sel && chimp.alive ? chimp.reason ?? '' : '';
       if (why) {
         whySeen = true;
@@ -515,9 +531,9 @@ export function createLabels(container: HTMLElement) {
         s.rank.textContent = rank;
         s.rank.className = isAlpha ? 'crl-rank alpha' : 'crl-rank';
         s.rank.style.display = rank ? '' : 'none';
-        s.act.innerHTML = c.detail ? `<svg viewBox="0 0 12 12">${CAT_ICON[info[1]]}</svg><span>${soon ? `<i>${WAY_WORDS[wy]}</i> ${wayVerb(chimp.action, wy, info[2])}` : info[0]}</span>` : '';
+        s.act.innerHTML = det ? (soon ? `<svg viewBox="0 0 12 12">${CAT_ICON[info[1]]}</svg><span><i>${WAY_WORDS[wy]}</i> ${wayVerb(chimp.action, wy, info[2])}</span>` : (ACT_HTML[chimp.action] ?? FALLBACK_ACT_HTML)) : '';
         s.act.className = soon ? 'crl-act soon' : 'crl-act';
-        s.voc.innerHTML = vocal ? `<svg viewBox="0 0 12 12" fill="none" stroke-width="1.3" stroke-linecap="round"><path d="M3 4.5v3M5.5 3v6M8 2v8M10.5 4v4"/></svg>${CALL_TEXT[vocal as CallKind]}` : '';
+        s.voc.innerHTML = vocal ? (VOC_HTML[vocal] ?? '') : '';
         s.el.classList.toggle('sel', sel);
         s.el.classList.toggle('model', model);
       }
@@ -528,8 +544,14 @@ export function createLabels(container: HTMLElement) {
       const hov = frame.hoverId !== undefined && a === hovered;
       if (hov !== s.hov) { s.hov = hov; s.el.classList.toggle('hov', hov); }
       const dimmed = frame.highlightTroopId != null && chimp.troopId !== frame.highlightTroopId;
-      PLACE_IN[0] = c.x; PLACE_IN[1] = c.y - 8; PLACE_IN[2] = dimmed && !hov ? 0.35 : c.pri >= 40 ? 1 : 0.86;
-      placeAt(s);
+      const ix = Math.round(candF[co] * 2) | 0, iy = Math.round((candF[co + 1] - 8) * 2) | 0;
+      const opPct = dimmed && !hov ? 35 : candF[co + 2] >= 40 ? 100 : 86;
+      if (ix !== s.tx) { s.tx = ix; s.el.style.setProperty('--lx', pxStrHalf(ix)); }
+      if (iy !== s.ty) { s.ty = iy; s.el.style.setProperty('--ly', pxStrHalf(iy)); }
+      if (opPct !== s.op) {
+        s.op = opPct;
+        s.el.style.opacity = opPct === 100 ? '1' : opPct === 86 ? '0.86' : '0.35';
+      }
       if (!s.visible) { s.el.style.display = ''; s.visible = true; }
     }
     if (!whySeen && whyOwner) { whyOwner.el.classList.remove('why'); whyEl.remove(); whyOwner = null; why$ = ''; }
@@ -543,10 +565,11 @@ export function createLabels(container: HTMLElement) {
   function hitTest(x: number, y: number): number {
     let best = -1, bestD = Infinity;
     for (const s of slots) {
-      if (!s.visible || s.id < 0 || !Number.isFinite(s.tx)) continue;
+      if (!s.visible || s.id < 0 || s.tx <= -999990) continue;
       const w = s.width || 96, h = s.h || 20;
-      if (!inLabelBox(x, y, s.tx, s.ty, w, h)) continue;
-      const d = Math.abs(x - s.tx) + Math.abs(y - (s.ty - h / 2));
+      const sx = s.tx * 0.5, sy = s.ty * 0.5;
+      if (!inLabelBox(x, y, sx, sy, w, h)) continue;
+      const d = Math.abs(x - sx) + Math.abs(y - (sy - h / 2));
       if (d < bestD) { bestD = d; best = s.id; }
     }
     return best;

@@ -7,7 +7,6 @@
 // The amounts below are design assumptions unless a source is named; none is in docs/research.md.
 // Pure: no three.js, every random choice a hashUnit draw, no allocation after create. State and outputs are typed arrays.
 import { ROW, ROW_TEXELS } from './rig';
-import { hashUnit } from './secondary';
 
 export const GAZE = {
   /** Head yaw (rad, from the body's heading) beyond which the trunk turns too, and the shares of the excess. */
@@ -125,7 +124,9 @@ export function stepGazeEyes(g: Gaze, id: number): Float32Array {
         const n = s[17] = s[17] + 1;
         s[13] = 0; s[14] = K_SAC_BASE + K_SAC_RAD * err;
         s[15] = ey - wantY; s[16] = ex - wantX;
-        if (err > K_BLINK_FROM && hashUnit(id, 0x5ac + n) < K_BLINK_P) s[18] = 0;
+        let hb = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39) ^ Math.imul(((0x5ac + n) | 0) + 0x632be5ab, 0x85ebca6b);
+        hb ^= hb >>> 15; hb = Math.imul(hb, 0x2c1b3c6d); hb ^= hb >>> 12; hb = Math.imul(hb, 0x297a2d39); hb ^= hb >>> 15;
+        if (err > K_BLINK_FROM && ((hb >>> 0) / 4294967296) < K_BLINK_P) s[18] = 0;
       } else {
         const k = 1 - Math.exp(-LN2 * dt / K_PURSUIT_HALF);
         ey += dy * k; ex += dx * k;

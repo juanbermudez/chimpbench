@@ -12,22 +12,22 @@ import { createChimpMaterials, createSilhouetteMaterial } from './creatures/mate
 import { PORTRAIT_LAYER, type PortraitSubject } from './creatures/portrait';
 import {
   B, LIMB, PI, OFFSET, POSE_SIZE, ROW, ROW_TEXELS, boneWorldAt, computeMorph, copyPose, createFK, createMorph, createPose,
-  beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPointTo, solveFK, solveLimbs, solveTrunk, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
+  createBendHint, GRASP_IN, graspSupport, lowestPointTo, solveFK, solveLimbs, solveTrunk, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
-import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, callOverAt, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlayAt, type Gait, type PoseCtx } from './creatures/poses';
+import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_LAP, PROP, Pw, callOverAt, cradle, cradleFor, groomeePostureAt, groomerRole, vocalOverlayAt, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
 import { linearRGB, mixRGB, preToneMapped, vividColor } from './creatures/util';
 import { LIMB_TIP, createProps } from './creatures/props';
 import { createSelection } from './creatures/selection';
-import { createCues, collectCues, stepRoll, createSocial } from './creatures/social';
+import { createCues, collectCuesAt, stepRollAt, createSocial } from './creatures/social';
 import { createLabels } from './creatures/labels';
 import { nearestOnScreen } from './creatures/pick';
 import { createFX } from './creatures/fx';
 import { createNests } from './creatures/nests';
 import { createRemains } from './creatures/remains';
 import { createPrey } from './creatures/prey';
-import { perfEnd, perfNow } from '../perf';
-import { HIST, TICK_HOURS, advancePlayback, createPlayback, createTrack, pushSample, relocationJump2, type Track } from './creatures/playback';
+import { perf, perfEnd, perfNow } from '../perf';
+import { HIST, TICK_HOURS, createPlayback, createTrack, relocationJump2, type Track } from './creatures/playback';
 import { ABOUT_MAX_RATE, ABOUT_TICKS, ARRIVED_M, BODY_SIGN, PATH_MOVING_MPS, SHUFFLE_SHARE, SKIP_TICKS, Way, actChanged, movingMps, createActTrack, pushAct, startUnseen, type ActTrack, type BodyState, type DrawnAct } from './creatures/drawn';
 import {
   DEPART_RADIUS_M, DEPART_WINDOW_TICKS, GONE_EPS, Gaze, Phase, THINK_SCAN_S, beatPhase, createBeat, deliberating, departFirst, departFollowers, departNearestFollower, departRank, firstMove,
@@ -35,23 +35,23 @@ import {
   realSeconds, restedBefore, runnerUp, startTime, stepLate, type Beat,
 } from './creatures/beat';
 import { Posture, intention, postureOf } from './creatures/intention';
-import { BR, GC, GROOM_CONTACT, Lie, SCRATCH_BELLY, SCRATCH_CUT_MOVING_S, SCRATCH_CUT_S, createBreath, createIdleCtx, groomContactPrims, groomPlace, handHolds, idleFace, idleOverlay, lieOf, mayScratch, scratchWristAt, seatIdles, stepBreath, writeBreathAt } from './creatures/idle';
+import { BR, GC, GROOM_CONTACT, SCRATCH_BELLY, SCRATCH_CUT_MOVING_S, SCRATCH_CUT_S, createBreath, createIdleCtx, groomContactPrims, groomPlace, handHolds, idleFace, idleOverlay, mayScratch, scratchWristAt, seatIdles, stepBreath, writeBreathAt } from './creatures/idle';
 import { LID_MAX, RIDER_COAT, bodyChannels, createChannels, type BodyChannels } from './creatures/bodystate';
 import { bodyStateOf } from '../simulation';
 import { paramsOf } from '../sim/params';
 import { sampleSmoothAt } from './creatures/motion';
-import { GAITS, RELEASE_TAU, Regime, advancePhaseAt, createLock, replanSwingAt, resetLock, solveClimb, solveGaitAt, stepAccelPitchAt, stepLockAt, type ContactLock, type GaitSolve } from './creatures/gait';
-import { clipHeld, referenceRate, smallMapPace } from './creatures/pace';
+import { GAITS, RELEASE_TAU, Regime, advancePhaseAt, createLock, replanSwingAt, resetLock, solveClimbAt, solveGaitAt, stepAccelPitchAt, stepLockAt, type ContactLock, type GaitSolve } from './creatures/gait';
+import { referenceRate, smallMapPace } from './creatures/pace';
 import {
   BLINK_SLOW, IDLE, SCRATCH, applyInertiaAt, blinkAtArr, createAttention, createBlink, createEarFlick, createIdle, createInertia, idleBit, idleCancel, idleLeanAt, idleSpend, idleStepAt,
   chestDriver, createHeadLag, stepHeadLagAt, riderEnvelope, constrainRider,
-  scanAngles, selectAttentionAt, springStepAt, startInertia, type AttnCand, type Attention, type Blink, type Idle, type Inertia,
+  scanAngles, selectAttentionAt, springStepAt, startInertiaAt, type AttnCand, type Attention, type Blink, type Idle, type Inertia,
 } from './creatures/secondary';
 import { POINT, type PoseSnapshot } from './env/camera-rules';
 import type { KeepCandidate } from './env/occluders';
 import type { LimbInfo, SupportLoads } from './env/env-contract';
 import { createTreeIndex, type TreeIndex } from './creatures/tree-index';
-import { CROWN_JUMP_M, NEST_BUILD_S, PERCH, applyBranchOffset, attachEase, boughStem, branchOffsetScratch, crownTurn, clamberSpeed, clambering, crownStep, nestArrive, nestProgress, nestTurnReset, nestTurnState, nestTurnStep, pairReach, perchBout, perchLies, perchPosture, seatAllowed, seatGroups, slewHeading, stepAttachAt, trunkBound, type BranchOffset, type BranchOffsetScratch, type NestTurnState, type SeatPairs } from './creatures/perch';
+import { CROWN_JUMP_M, NEST_BUILD_S, PERCH, applyBranchOffset, attachEase, boughStem, branchOffsetScratch, clamberSpeedAt, crownStepAt, nestArrive, nestProgress, nestTurnReset, nestTurnState, nestTurnStep, pairReach, perchBout, perchLies, perchPosture, seatAllowed, seatGroups, slewHeading, stepAttachAt, type BranchOffset, type BranchOffsetScratch, type NestTurnState, type SeatPairs } from './creatures/perch';
 import { endHeard, heardTakesHead, listening } from './creatures/heard';
 import {
   Listen, PatrolCode, RELEASE_BRISTLE_TAU, RELEASE_DRUM_REACH, RELEASE_WINDOW_H, backSide, createFileCue, createPatrolLook, fileCue, listenVariant,
@@ -60,15 +60,15 @@ import {
 import { createGirdle, resetGirdle, shoulderRhythmAt, type GirdleState } from './creatures/girdle';
 import {
   CS, CS_STRIDE, FRAME, GIRDLE_OUT, NORMAL_MAX, PLANE_OUT, PLANT, REACH, applyGirdleSolve, beginContactFrame, clearContacts,
-  createContactCache, createContactSurface, fallbackGround, liftOff, plantLimb, predictTouchdown, reachCheck, supportPlane, twoGirdle,
+  createContactCache, createContactSurface, liftOff, plantLimb, predictTouchdown, reachCheck, supportPlane, twoGirdle,
   type ContactCache, type ContactSurface, type GroundQueries,
 } from './creatures/contact';
-import { applyRotInertiaEuler, clearRotInertia, createRotInertia, rotActive, startRotInertia, stepRotInertiaAt, type RotInertia } from './creatures/rotinert';
+import { applyRotInertiaEuler, clearRotInertia, createRotInertia, rotActive, startRotInertiaAt, stepRotInertiaAt, type RotInertia } from './creatures/rotinert';
 import { clingRootAt, createCling, furTargetAt, resetCling, stepClingAt } from './creatures/cling';
 import { createLand, leapNeeded, leapPoint, startLanding, stepLandingAt } from './creatures/leap';
 import { GB, GE, GI, createGaze, resetGaze, stepGazeBody, stepGazeEyes, writeGaze, type Gaze as GazeState } from './creatures/gaze';
 import {
-  EVENT, NO_LIMB, beginLoads, beginSnapshot, commitWake, createKineticBank, createRowInput, createSnapshotInput, createSupportInput,
+  EVENT, NO_LIMB, beginLoads, beginSnapshot, commitSlotWake, createKineticBank, createRowInput, createSnapshotInput, createSupportInput,
   emitEventBursts, emitWakes, emitWater, finishSnapshot, publishRow, publishSupport, type KineticBank,
 } from './creatures/kinetic';
 
@@ -88,7 +88,6 @@ const K_LOD_FADE = 0.25, K_HERO_ENTER_PX = 420, K_HERO_EXIT_PX = 380, K_HERO_STE
 function _clamp(x: number, a: number, b: number): number { return x < a ? a : x > b ? b : x; }
 function _smoothstep(a: number, b: number, x: number): number { const t = _clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
 function _damp(c: number, t: number, r: number, dt: number): number { return c + (t - c) * (1 - Math.exp(-r * dt)); }
-function _dampAngle(c: number, t: number, r: number, dt: number): number { const d = Math.atan2(Math.sin(t - c), Math.cos(t - c)); return c + d * (1 - Math.exp(-r * dt)); }
 function _hash01(id: number, salt = 0): number {
   let h = Math.imul((id | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(salt + 0x632be5ab, 0xc2b2ae35);
   h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
@@ -112,7 +111,7 @@ export function proxyRow() {
 const PAIR_BONES = [B.hips, B.spine, B.chest, B.neck, B.head];
 const GROOM_BONES = [...PAIR_BONES, B.uarmL, B.uarmR];
 export function groomSnapshot() {
-  return { x: 0, y: 0, z: 0, size: 0, joints: new Float32Array(3 * GROOM_BONES.length) };
+  return { x: -0, y: -0, z: -0, size: -0, joints: new Float32Array(3 * GROOM_BONES.length) };
 }
 /** Capture only grooming partners, before either side of a mutual pair moves.
  * Store rotated offsets separately from the large world-space origin. */
@@ -445,7 +444,7 @@ function setHero(state: HeroPick, id: number) {
  * using the level keeps it unless one rival stays HERO_STEAL times its size for HERO_STEAL_S seconds: two animals
  * of similar size walking past each other do not trade the mesh back and forth.
  */
-function _pickHero(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: number, selected: number, dt: number): number {
+function _pickHeroAt(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: number, selected: number, dtArr: Float64Array, dtIdx: number): number {
   let holder: HeroCandidate | null = null, byHint: HeroCandidate | null = null, bySelect: HeroCandidate | null = null, largest: HeroCandidate | null = null;
   for (let i = 0; i < anims.length; i++) {
     const a = anims[i];
@@ -461,11 +460,13 @@ function _pickHero(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: numbe
   if (!holder || !wantsHero(holder, state.id)) return setHero(state, largest.id);
   if (largest === holder || largest.px < K_HERO_STEAL * holder.px) { state.rival = -1; state.rivalT = 0; return state.id; }
   if (state.rival !== largest.id) { state.rival = largest.id; state.rivalT = 0; }
-  state.rivalT += dt;
+  state.rivalT += dtArr[dtIdx];
   return state.rivalT >= K_HERO_STEAL_S ? setHero(state, largest.id) : state.id;
 }
+const HERO_DT = new Float64Array(1);
 export function pickHero(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: number, selected: number, dt: number): number {
-  return _pickHero(state, anims, hint, selected, dt);
+  HERO_DT[0] = dt;
+  return _pickHeroAt(state, anims, hint, selected, HERO_DT, 0);
 }
 
 /** True while an animal other than the hero is still drawn with the hero mesh (it holds the level or is fading out
@@ -708,10 +709,15 @@ export interface AnimAux {
   earFlick: Float64Array; earOut: Float32Array;
   breath: Float64Array; accelState: Float64Array; prevSpeed: number;
   stanceMask: number; stanceEnded: number; replanMask: number;
+  lastDPhase: number; stepDx: number; stepDz: number; prevLp: number; prevFlat: number;
   replanY0: Float64Array; replanY1: Float64Array;
   groomSiteN: number; groomPartner: number; groomValid: boolean;
   groomC0: Float64Array; groomC1: Float64Array;
   supTree: number; supLimb: number; supU: number;
+  supTree0: number; supLimb0: number; supU0: number; supW0: number;
+  supTree1: number; supLimb1: number; supU1: number; supW1: number;
+  transferStepFrame: number; transferStartFrame: number; cutFrame: number;
+  dragFrame: number; dragTipX: number; dragTipZ: number;
   relBristle: number; patrolAt: number;
   pIndex: number; pCount: number; pAhead: number; pBehind: number; pVariant: number; pSide: number;
   poseDt: number;
@@ -725,6 +731,7 @@ export interface AnimCache {
   gCacheG: number; gCacheP: number; gCacheR: number; gCacheW: number; gCacheSettled: boolean;
   limbSurfX: Float64Array; limbSurfZ: Float64Array; limbSurfY: Float64Array;
   appAge: number; appInj: number; appFur: number; appFace: number; appStage: string; appSex: string;
+  treeVer: number; treeGId: number; treeGY: number; treeTopY: number;
 }
 /** Per-animal render + animation state. Exposed read-only to overlay modules. Kept <= 127 own properties for V8 in-object fast fields (GP-1). */
 export interface Anim {
@@ -766,23 +773,30 @@ const PASSIVE = new Set(['rest', 'groom', 'forage', 'travel', 'follow', 'consort
 const DEFEND_OK = new Set(['submit', 'flee', 'rest', 'forage', 'groom', 'attack', 'play', 'travel', 'follow', 'beg', 'share', 'display', 'charge', 'pant-grunt', 'alarm', 'guard', 'consort', 'shelter', 'nurse']);
 
 /** Retain the night fill floor. In daylight the sky and the shadowed key carry the coat. */
+const CL_ARGS = new Float64Array(4);
 export function setChimpLight(u: ReturnType<typeof createChimpMaterials>['uniforms'], day: number, close: number, rain: number, keyHeight = 1) {
+  CL_ARGS[0] = day; CL_ARGS[1] = close; CL_ARGS[2] = rain; CL_ARGS[3] = keyHeight;
+  setChimpLightAt(u, CL_ARGS);
+}
+function setChimpLightAt(u: ReturnType<typeof createChimpMaterials>['uniforms'], arg: Float64Array, prev?: Float64Array) {
+  const day = arg[0], close = arg[1], rain = arg[2], keyHeight = arg[3];
+  if (prev && prev[0] === day && prev[1] === close && prev[2] === rain && prev[3] === keyHeight) return;
+  if (prev) { prev[0] = day; prev[1] = close; prev[2] = rain; prev[3] = keyHeight; }
   const rim = (0.02 + 0.05 * day) * (0.6 + 0.4 * close) * 0.5;
-  u.uRim.value.setRGB(0.95 * rim, 0.94 * rim, 0.92 * rim);
-  // The forest hemisphere already brightens under overcast. Remove the extra
-  // day lift as rain sets in, independently of the slower wet-coat response.
-  const clear = 1 - _clamp(1.25 * rain, 0, 1);
-  // Near the horizon the warm sky is still bright but the trunk and litter
-  // are already dark. Reserve the extra opening light for a high key.
-  const overhead = _smoothstep(0.16, 0.58, keyHeight);
+  const rc = u.uRim.value; rc.r = 0.95 * rim; rc.g = 0.94 * rim; rc.b = 0.92 * rim;
+  const cr0 = 1.25 * rain;
+  const clear = 1 - (cr0 < 0 ? 0 : cr0 > 1 ? 1 : cr0);
+  let oh = (keyHeight - 0.16) / (0.58 - 0.16); if (oh < 0) oh = 0; else if (oh > 1) oh = 1;
+  const overhead = oh * oh * (3 - 2 * oh);
   const fill = (0.175 + 0.21 * overhead * day * clear) * (0.65 + 0.35 * close);
   const skyglow = 0.17 * (1 - day) * close;
-  u.uFill.value.setRGB(fill + 0.65 * skyglow, 0.97 * fill + 0.85 * skyglow, 0.92 * fill + skyglow);
-  // (Stage AAA, L: under rain the overcast dome lights from every side, whatever the sun's height, so a share of the
-  // bounce stays up close and the dark wet coat keeps its upward planes. Dry light is unchanged.)
-  u.uSkyBounce.value = day * overhead * (0.06 + 2.1 * close * clear) + 0.35 * day * close * _smoothstep(0.2, 0.8, rain);
+  const fc = u.uFill.value; fc.r = fill + 0.65 * skyglow; fc.g = 0.97 * fill + 0.85 * skyglow; fc.b = 0.92 * fill + skyglow;
+  let rt = (rain - 0.2) / 0.6; if (rt < 0) rt = 0; else if (rt > 1) rt = 1;
+  u.uSkyBounce.value = day * overhead * (0.06 + 2.1 * close * clear) + 0.35 * day * close * (rt * rt * (3 - 2 * rt));
   u.uExposure.value = 1.075 + 0.04 * close * (1 - day * (1 - clear));
 }
+
+let kernelsWarmed = false;
 
 export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const { scene, world } = ctxIn;
@@ -794,6 +808,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
 
   // --- Body meshes: three LODs sharing one skinning texture and material.
   const mats = createChimpMaterials(CAPACITY);
+  // Dedicated Double-only uniform wrappers so per-frame float writes never box on shared { value } Tagged maps (GP-1).
+  {
+    const mkF = (init: number) => { const u = { _d: 0, value: 0.5 }; u.value = init; return u; };
+    mats.uniforms.uWet = mkF(mats.uniforms.uWet.value);
+    mats.uniforms.uTime = mkF(mats.uniforms.uTime.value);
+    mats.uniforms.uExposure = mkF(mats.uniforms.uExposure.value);
+    mats.uniforms.uSkyBounce = mkF(mats.uniforms.uSkyBounce.value);
+  }
   // Levels: 0 fine, 1 mid, 2 coarse, 3 hero (G5 D6: a finer surface for an animal filling much of the frame).
   const counts = new Int32Array(4);
   let ready = 0;
@@ -956,7 +978,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const xraySlots = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
   const xrayTint = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY * 3), 3).setUsage(THREE.DynamicDrawUsage);
   xrayGeo.setAttribute('aSlot', xraySlots); xrayGeo.setAttribute('aTint', xrayTint);
-  const xray = { uniforms: { uOpacity: { value: 0 }, uViewport: { value: new THREE.Vector2(1440, 900) }, uBias: { value: 0.9 }, uLine: { value: new THREE.Color(0.015, 0.02, 0.018) }, uFillK: { value: 1 }, uLens: { value: new THREE.Vector4() }, uLensAspect: { value: 1.6 } } };
+  const mkXF = (init: number) => { const u = { _d: 0, value: 0.5 }; u.value = init; return u; };
+  const xray = { uniforms: { uOpacity: mkXF(0), uViewport: { value: new THREE.Vector2(1440, 900) }, uBias: mkXF(0.9), uLine: { value: new THREE.Color(0.015, 0.02, 0.018) }, uFillK: mkXF(1), uLens: { value: new THREE.Vector4() }, uLensAspect: mkXF(1.6) } };
   const xrayFill = createSilhouetteMaterial(mats.texture, false, xray.uniforms);
   const xrayLine = createSilhouetteMaterial(mats.texture, true, xray.uniforms);
   const xrayMesh = new THREE.InstancedMesh(xrayGeo, xrayFill, CAPACITY);
@@ -1024,7 +1047,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   let frameCut = false;
   const treeById = new Map<number, World['trees'][number]>();
   const treeGroundY = new Map<number, number>();
-  let treesRef: World['trees'] | null = null;
+  let treesRef: World['trees'] | null = null, treesVer = 0;
   const waterById = new Map<number, World['water'][number]>();   // stage W6: where an animal going to drink looks
   let waterRef: World['water'] | null = null;
   const troopColor = new Map<number, string>();
@@ -1073,31 +1096,54 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     return { contacts, clip: a.clip, gait: a.gait, regime: a.gs.regime, stride: a.gs.stride, f: a.gs.f, speed: a.speed / a.morph.size, moving: a.moving, planted: a.planted, size: a.morph.size, heading: a.heading, ...a.ap.dbg };
   };
   const groomTargets = Array.from({ length: CAPACITY }, groomSnapshot);
+  // Flat per-slot [x, y, z, size] for groomTargets so per-frame captures never box on object fields (GP-1).
+  const groomMeta = new Float64Array(CAPACITY * 4);
+  let hasActiveNests = false, hasActiveRemains = false, hasActivePrey = false;
   const pctx: PoseCtx = {
     t: 0, time: 0, phase: 0, speedU: 0, freq: 0, seed: 0, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
     vocal: null, hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.6, lapse: 0,
-    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0, gaitV2: true,
+    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0, gaitV2: true, cues: undefined,
   };
-  // Wave C2 shared scratch & state banks (zero per-frame allocation).
+  // Monomorphic GroundQueries shape for both groundFullQ and groundPlaneQ so contact.ts probe inlines ctx.groundHeight.
   const zeroPuddle = () => 0;
+  const gh = ctx.groundHeight;
+  const lightPrev = new Float64Array([NaN, NaN, NaN, NaN]);
   const groundFullQ: GroundQueries = ctx.contactSurface
     ? {
       contactSurface: ctx.contactSurface,
       contactSurfaceAt(pt: Float64Array, o: number, out: ContactSurface): boolean { return ctx.contactSurface!(pt[o], pt[o + 2], out); },
       puddleDepth: ctx.puddleDepth ?? zeroPuddle,
     }
-    : fallbackGround(ctx.groundHeight);
+    : {
+      contactSurface(x: number, z: number, out: ContactSurface): boolean {
+        const y = gh(x, z);
+        if (y - y !== 0) return false;
+        const gx = (gh(x + 0.05, z) - gh(x - 0.05, z)) * 10, gz = (gh(x, z + 0.05) - gh(x, z - 0.05)) * 10;
+        const n = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+        out.y = y; out.nx = -gx * n; out.ny = n; out.nz = -gz * n; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
+        return true;
+      },
+      contactSurfaceAt(pt: Float64Array, o: number, out: ContactSurface): boolean {
+        const x = pt[o], z = pt[o + 2], y = gh(x, z);
+        if (y - y !== 0) return false;
+        const gx = (gh(x + 0.05, z) - gh(x - 0.05, z)) * 10, gz = (gh(x, z + 0.05) - gh(x, z - 0.05)) * 10;
+        const n = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+        out.y = y; out.nx = -gx * n; out.ny = n; out.nz = -gz * n; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
+        return true;
+      },
+      puddleDepth: zeroPuddle,
+    };
   const groundPlaneQ: GroundQueries = ctx.contactSurface
     ? groundFullQ
     : {
       contactSurface(x: number, z: number, out: ContactSurface): boolean {
-        const y = ctx.groundHeight(x, z);
+        const y = gh(x, z);
         if (y - y !== 0) return false;
         out.y = y; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
         return true;
       },
       contactSurfaceAt(pt: Float64Array, o: number, out: ContactSurface): boolean {
-        const y = ctx.groundHeight(pt[o], pt[o + 2]);
+        const y = gh(pt[o], pt[o + 2]);
         if (y - y !== 0) return false;
         out.y = y; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
         return true;
@@ -1114,12 +1160,70 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const land = createLand(CAPACITY);
   const attachW = new Float32Array(CAPACITY);
   const groomPrims = chimpField(0.0125, false).prims;
+  const BH_TBL = new Float64Array(4);
+  // One-time per-process JIT warmup of rare-event zero-alloc biomechanics kernels (groom SDF, scratch, groomee postures,
+  // idle transitions, touchdown replan, rotation-vector inertialization) on throwaway scratch so first-hit gameplay
+  // events never trigger Sparkplug GC spikes or cold-branch eager deopts (GP-1). Runs once in ~6 ms; touches no World.
+  if (!kernelsWarmed) {
+    kernelsWarmed = true;
+    const wFk = createFK(), wM = createMorph(), wP = createPose(), wP2 = createPose(), wW = new Pw().bind(wP);
+    solveFK(wP, wM, wFk);
+    const wPt = new Float64Array(3), wGc32 = new Float32Array(GROOM_CONTACT), wGc64 = new Float64Array(GROOM_CONTACT), wSw = new Float32Array(3), wT = new Float64Array(6);
+    for (let i = 0; i < groomPrims.length; i++) {
+      const p = groomPrims[i];
+      wPt[0] = (p.min[0] + p.max[0]) * 0.5; wPt[1] = (p.min[1] + p.max[1]) * 0.5; wPt[2] = (p.min[2] + p.max[2]) * 0.5;
+      groomContactPrims(wFk, wM, groomPrims, wPt, 0, (i & 7) === 0 ? wGc64 : wGc32);
+    }
+    wPt[0] = 1.5; wPt[1] = 0.5; wPt[2] = 1.5;
+    for (let i = 0; i < 4; i++) groomContactPrims(wFk, wM, groomPrims, wPt, 0, wGc32);
+    for (let i = 0; i < 2000; i++) {
+      wT[0] = (i & 31) * 0.08;
+      scratchWristAt(wFk, wM, i & 3, (i & 1) as 0 | 1, wT, 0, wSw);
+      handHolds(wP.v, (i & 1) as 0 | 1);
+    }
+    const wCues = createCues();
+    const wCtx: PoseCtx = {
+      t: 0.5, time: 1.5, phase: 0.25, speedU: 0, freq: 0, seed: 0.37, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
+      vocal: null, hasTarget: true, tx: 0, ty: 0, tz: 0.4, tdist: 0.4, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.55, lapse: 0,
+      pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 1.2, side: 1, settle: 0, gaitV2: true, cues: undefined,
+    };
+    for (let i = 0; i < 1500; i++) {
+      wCtx.cues = (i & 1) ? wCues : undefined;
+      wCtx.role = i & 3; wCtx.seed = (i & 1) ? 0.73 : 0.27; wCtx.t = 0.2 + (i & 15) * 0.1; wCtx.time = 1 + (i & 31) * 0.1;
+      CLIPS.groomee(wW.reset(), wCtx);
+      wT[0] = (i % 97) / 97; groomeePostureAt(wT, 0, (i & 1) === 0, (i & 2) !== 0, (i & 4) !== 0, undefined);
+      wCtx.cues = wCues; wCtx.role = i & 1; wCues.roll.partner = (i & 2) ? 2 : -1; wCues.roll.side = (i & 4) ? 1 : -1;
+      wCues.roll.brace = 0.5; wCues.roll.arc = 0.5; wCues.roll.r = 0.5; wCues.roll.grip = 0.5;
+      CLIPS.play(wW.reset(), wCtx);
+    }
+    const wIdle = createIdle(1);
+    for (let i = 0; i < 2000; i++) {
+      wT[0] = 0.35; wT[1] = 2; wT[2] = 1.5; wT[3] = 1.5; wT[4] = (i & 3) === 0 ? 0 : 1.5;
+      const al = (i % 19 === 0) ? 0 : (i % 17 === 0) ? (1 << 1) : 0x3e;
+      if (i % 23 === 0) wIdle.lean = (i & 1) ? 1 : -1;
+      idleStepAt(wIdle, (i & 7) + 1, al, wT);
+    }
+    const wCc = createContactCache(), wSurf = createContactSurface();
+    for (let i = 0; i < 1500; i++) {
+      wCc.tgt[0] = (i & 1) ? 2.5 : -2.5; wCc.tgt[1] = (i & 2) ? 0.45 : -0.15; wCc.tgt[2] = (i & 4) ? 2.5 : -2.5;
+      predictTouchdown(wCc, i & 3, groundFullQ, wSurf);
+      wT[0] = (i & 15) / 15; wT[1] = 0.05; wT[2] = (i & 1) ? 0.18 : -0.05; wT[3] = 0.12;
+      replanSwingAt(wT);
+    }
+    const wRi = createRotInertia(), wVel = new Float32Array(POSE_SIZE), wSkip = new Uint8Array(POSE_SIZE);
+    wP2.v[B.hips * 3] = 1.2; wP2.v[B.uarmL * 3] = -1.5;
+    for (let i = 0; i < 1200; i++) {
+      wT[0] = 0.3; startRotInertiaAt(wRi, wP.v, wVel, wP2.v, wT, 0, wSkip);
+      wT[0] = 0.05; stepRotInertiaAt(wRi, wT, 0);
+      applyRotInertiaEuler(wRi, wP2.v);
+    }
+  }
   const kinetic = createKineticBank();
   const supIn = createSupportInput(), rowIn = createRowInput(), snapIn = createSnapshotInput();
   const riderKgArr = new Float64Array(CAPACITY);
-  let curEpoch = 0, supportsSerial = -1;
+  let curEpoch = 0, supportsSerial = -1, phaseAPrepared = false, phaseAFrame = -1;
   const TAU = Math.PI * 2;
-  const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), Q3 = new THREE.Quaternion(), E = new THREE.Euler();
+  const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q3 = new THREE.Quaternion();
   const TP = new Float32Array(3), TQ4 = new Float32Array(4);
   const frustum = new THREE.Frustum(), projView = new THREE.Matrix4(), sphere = new THREE.Sphere();
   const anchor = new THREE.Vector3();
@@ -1146,7 +1250,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       landedFrame: -1, waterY: -Infinity,
     };
     const ap: AnimAux = {
-      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0,
+      fur: new Float32Array(3), skin: new Float32Array(3), gray: -0, beard: -0, bald: -0, tuft: -0, mottle: -0,
       blinkAt: _hash01(chimp.id, 9) * 4, appearanceAt: -1, deadAt: NaN,
       look: new Float32Array(3), hasLook: false,
       prevCur: new Float32Array(POSE_SIZE), skip: new Uint8Array(POSE_SIZE), hold: new Float32Array(12), holdMask: 0,
@@ -1160,10 +1264,15 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       earFlick: createEarFlick(chimp.id), earOut: new Float32Array(2),
       breath: createBreath(_hash01(chimp.id, 53), _hash01(chimp.id, 51)), accelState: new Float64Array(1), prevSpeed: 0,
       stanceMask: 0, stanceEnded: 0, replanMask: 0,
+      lastDPhase: 0, stepDx: 0, stepDz: 0, prevLp: 0.55, prevFlat: 0,
       replanY0: new Float64Array(4), replanY1: new Float64Array(4),
       groomSiteN: -1, groomPartner: -1, groomValid: false,
       groomC0: new Float64Array(GROOM_CONTACT), groomC1: new Float64Array(GROOM_CONTACT),
       supTree: -1, supLimb: -1, supU: 0.5,
+      supTree0: -1, supLimb0: -1, supU0: 0.5, supW0: 1,
+      supTree1: -1, supLimb1: -1, supU1: 0.5, supW1: 0,
+      transferStepFrame: -1, transferStartFrame: -1, cutFrame: -1,
+      dragFrame: -1, dragTipX: 0, dragTipZ: 0,
       relBristle: 0, patrolAt: -1e9,
       pIndex: 0, pCount: 0, pAhead: -1, pBehind: -1, pVariant: Listen.wait, pSide: 1,
       poseDt: 0,
@@ -1180,6 +1289,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       gCacheG: 0, gCacheP: 0, gCacheR: 0, gCacheW: -Infinity, gCacheSettled: false,
       limbSurfX: new Float64Array([NaN, NaN, NaN, NaN]), limbSurfZ: new Float64Array([NaN, NaN, NaN, NaN]), limbSurfY: new Float64Array(4),
       appAge: NaN, appInj: NaN, appFur: NaN, appFace: NaN, appStage: '', appSex: '',
+      treeVer: -1, treeGId: -1, treeGY: 0, treeTopY: Infinity,
     };
     const a: Anim = {
       id: chimp.id, slot, chimp, morph: createMorph(), fk: createFK(), cur: createPose(), out: createPose(), w: new Pw(), pick,
@@ -1193,7 +1303,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       moving: false, stillT: 0, fastGait: false, turnRate: 0, climbDy: 0, dist: 0, strides: 0,
       gs: { f: 0, stride: 0, regime: Regime.natural }, lapse: 0, locks: [createLock(RELEASE_TAU), createLock(RELEASE_TAU), createLock(RELEASE_TAU), createLock(RELEASE_TAU)], drop: 0, planted: false, bank: 0,
       inert: createInertia(POSE_SIZE), prevOut: new Float32Array(POSE_SIZE), outVel: new Float32Array(POSE_SIZE),
-      attn: createAttention(), lk: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }], lookW: 0, eye: [{ x: 0, v: 0 }, { x: 0, v: 0 }], blink: createBlink(chimp.id),
+      attn: createAttention(), lk: [{ x: -0, v: -0 }, { x: -0, v: -0 }, { x: -0, v: -0 }], lookW: -0, eye: [{ x: -0, v: -0 }, { x: -0, v: -0 }], blink: createBlink(chimp.id),
       branch: branchFrame(), transfer: createTransfer(), cues: createCues(),
       headLag: createHeadLag(), poseAge: 0, posed: -1,
       envelope: riderEnvelope(), rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
@@ -1275,7 +1385,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       for (const c of world.chimps) if (!anims.has(c.id)) addAnim(c);
     }
     if (treesRef !== world.trees || treeById.size !== world.trees.length) {
-      treesRef = world.trees; treeById.clear(); treeGroundY.clear();
+      treesRef = world.trees; treesVer++; treeById.clear(); treeGroundY.clear();
       for (const t of world.trees) { treeById.set(t.id, t); treeGroundY.set(t.id, ctx.groundHeight(t.position[0], t.position[2])); }
     }
     if (waterRef !== world.water || waterById.size !== world.water.length) {
@@ -1347,7 +1457,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         // rule, not a source): no receiver clip or posture for it; this groomer works on it where it sits.
         else if (groomsThird(b, a)) clipB = null;
         else if (PASSIVE.has(b.act)) {
-          clipB = 'groomee'; bHeading = a.ca.h21 > 0.35 ? 0 : 0.6 * (b.ca.h5 > 0.5 ? 1 : -1);
+          const bh5 = b.ca.h5;
+          const bSign = bh5 > 0.5 ? 1 : -1;
+          clipB = 'groomee';
+          const hBase = a.ca.h21 > 0.35 ? 0 : 0.6 * bSign;
+          BH_TBL[0] = hBase; BH_TBL[1] = hBase; BH_TBL[2] = bSign * (Math.PI * 0.5); BH_TBL[3] = 0;
           // Groomee posture (grooming v2; stylization, no source): one per pair and bout of 40–70 s. Lying postures
           // only on the ground; a prone receiver lies across the groomer's front, one on its side turns its back.
           const period = 40 + 30 * b.ca.h29;
@@ -1361,13 +1475,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           // pressed into the ground), and one cradling a dead infant, or groomed by the infant it holds, stays seated
           // (the cradling arm is the left one: no raised arm either). The harness override passes the same tests.
           const dead = (bc.carryingDeadId ?? -1) >= 0;
-          roleB = groomeePosture(pick, ground, dead || b.holds, dead || (a.carry !== 0 && a.carrierId === b.id), debug.groomee);
-          if (roleB === GROOMEE.prone) bHeading = (b.ca.h5 > 0.5 ? 1 : -1) * Math.PI / 2;
-          else if (roleB === GROOMEE.side) bHeading = 0;
+          G_ARGS[0] = pick;
+          roleB = groomeePostureAt(G_ARGS, 0, ground, dead || b.holds, dead || (a.carry !== 0 && a.carrierId === b.id), debug.groomee);
           // Stage W9: with an infant riding on its back the receiver turns to the groomer, who works on its front
           // (before this the hands combed through the infant). Not one cradling a dead infant: it keeps its seat.
           roleA = groomerRole(false, b.cr.holdsBack && !dead, false);
-          if (roleA === GROOM_FRONT) bHeading = Math.PI;
+          bHeading = roleA === 1 ? Math.PI : BH_TBL[roleB & 3];
         }
         else return;
         break;
@@ -1382,7 +1495,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         } else {
           if (!mutual || a.carry || b.carry || a.holds || b.holds || a.track.y > 0.3 || b.track.y > 0.3 || SC[SC_CUR_SIM_RATE] > K_ABOUT_MAX_RATE) return;
           const r = a.cues.roll;
-          stepRoll(r, a.id, b.id, a.cues.play.next, frameNo, SC[SC_CUR_DT], frameCut || a.track.jumped || b.track.jumped);
+          stepRollAt(r, a.id, b.id, a.cues.play.next, frameNo, SC, SC_CUR_DT, frameCut || a.track.jumped || b.track.jumped);
           const other = b.cues.roll;
           other.stamp = frameNo; other.partner = a.id; other.time = r.time; other.episode = r.episode; other.top = r.top;
           other.arc = r.arc; other.side = -r.side; other.grip = r.grip; other.brace = r.brace; other.r = r.r;
@@ -1434,7 +1547,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           const dx = b.tx - a.tx, dz = b.tz - a.tz;
           const min = 0.36 * (a.morph.size + b.morph.size);
           if (Math.abs(dx) > min || Math.abs(dz) > min) continue;
-          const d = _hyp2(dx, dz);
+          const d = Math.sqrt(dx * dx + dz * dz);
           if (d >= min) continue;
           if (contactPairs[a.slot * CAPACITY + b.slot]) continue;
           const ux = d > 1e-4 ? dx / d : Math.sin(a.id * 1.7), uz = d > 1e-4 ? dz / d : Math.cos(a.id * 1.7);
@@ -1776,7 +1889,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     return act === 'display' || act === 'charge' || (act === 'call' && (c.vocal === 'drum' || c.vocal === 'pant-hoot'));
   }
 
-  function quickGait(a: Anim, fast: number, enter: number) { return (a.fastGait = a.fastGait ? fast > enter * 0.8 : fast > enter); }
   // --- Clip choice from action, motion, pairing, carrying and height.
   // Stage W6: the act is the one the drawn body is in (a.act, drawn.ts): while its tag still reads "about to" or
   // "walking to", the body keeps the pose of the act before, sits up or rises in the last moments (the decision beat,
@@ -1860,7 +1972,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const pc = patrolClip(a.pCode, moving, a.ap.pVariant, PCLIP);
       if (pc) {
         if (!moving) { a.fastGait = false; a.ap.pVariant = pc.role; }
-        else if (a.pCode === PatrolCode.return && quickGait(a, fast, 3.2)) return choice('gallop', 0, 'gallop');
+        else if (a.pCode === PatrolCode.return && (a.fastGait = fast > (a.fastGait ? 3.2 * 0.8 : 3.2))) return choice('gallop', 0, 'gallop');
         return choice(pc.clip, pc.role, pc.gait);
       }
     }
@@ -1870,10 +1982,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       switch (about && !onWay ? act : c.action) {
         case 'charge': return choice('gallop', 1, 'gallop');
         case 'flee': case 'hunt': return choice('gallop', 0, 'gallop');
-        case 'play': return quickGait(a, fast, 1.2) ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
-        case 'display': return quickGait(a, fast, 2.2) ? choice('gallop', 2, 'gallop') : choice('swagger', 0, 'biped');
+        case 'play': a.fastGait = fast > (a.fastGait ? 1.2 * 0.8 : 1.2); return a.fastGait ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
+        case 'display': a.fastGait = fast > (a.fastGait ? 2.2 * 0.8 : 2.2); return a.fastGait ? choice('gallop', 2, 'gallop') : choice('swagger', 0, 'biped');
         case 'transfer': case 'patrol': return choice('sneak', 0, 'sneak');
-        default: return quickGait(a, fast, 3.2) ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
+        default: a.fastGait = fast > (a.fastGait ? 3.2 * 0.8 : 3.2); return a.fastGait ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
       }
     }
     a.fastGait = false;
@@ -2065,13 +2177,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   /** How long a beat is kept after its act was first seen, in drawn ticks (the wait of a trip, the look back). */
   const BEAT_KEEP_TICKS = 8;
   function interpolateAll() {
-    const subTick = SC[SC_SUB_TICK], dt = SC[SC_DT];
-    const fresh = advancePlayback(playback, world.time, subTick, PLAYBACK_LAG_TICKS);
+    const subTick = SC[SC_SUB_TICK], dt = SC[SC_DT], wt = world.time;
+    const stC = subTick < 0 ? 0 : subTick > 1 ? 1 : subTick;
+    const pbNow = wt + stC * K_TICK_HOURS;
+    if (pbNow < playback.lastNow - 1) playback.renderT = -Infinity;
+    playback.lastNow = pbNow;
+    const pbT = pbNow - K_TICK_HOURS * PLAYBACK_LAG_TICKS;
+    if (pbT > playback.renderT) playback.renderT = pbT;
+    const fresh = wt !== playback.lastSampleT;
+    playback.lastSampleT = wt;
     const rt = playback.renderT;
     const prevRT = SC[SC_LAST_RENDER_T];
     const step = Number.isFinite(prevRT) && Number.isFinite(rt) ? Math.max(0, rt - prevRT) : 0;
     SC[SC_LAST_RENDER_T] = rt;
-    if (dt > 0) SC[SC_PB_RATE] = step > 0.5 ? 0 : _damp(SC[SC_PB_RATE], step / dt, 10, dt); // a rewind or long gap resets
+    if (dt > 0) SC[SC_PB_RATE] = step > 0.5 ? 0 : SC[SC_PB_RATE] + (step / dt - SC[SC_PB_RATE]) * (1 - Math.exp(-10 * dt)); // a rewind or long gap resets
     // The beat runs on real seconds: the rate is that of the drawn time itself (smoothed; the clock's own figure
     // saw-tooths with the ticks). Off above the rate at which tags stop announcing (drawn.ts), and for carried animals.
     const rate = SC[SC_PB_RATE] * 3600, live = rate > 0 && SC[SC_CUR_SIM_RATE] <= K_ABOUT_MAX_RATE && step < 0.5;
@@ -2079,10 +2198,26 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       const c = a.chimp;
-      if (fresh || a.track.n === 0) pushSample(a.track, world.time, c.position[0], Math.max(0, c.position[1] ?? 0), c.position[2]);
+      if (fresh || a.track.n === 0) {
+        const tr = a.track, h = tr.hist;
+        if (!(tr.n > 0 && h[tr.head * 4] === wt)) {
+          tr.head = (tr.head + 1) % K_HIST;
+          const o = tr.head * 4, cy = c.position[1] ?? 0;
+          h[o] = wt; h[o + 1] = c.position[0]; h[o + 2] = cy > 0 ? cy : 0; h[o + 3] = c.position[2];
+          if (tr.n < K_HIST) tr.n++;
+        }
+      }
       // The act of each tick state (drawn.ts), and at once when a decision applied between ticks changes it.
-      const changed = actChanged(a.acts, c.action, c.targetId);
-      if (fresh || changed) pushAct(a.acts, world.time, c.action, c.targetId);
+      const actTr = a.acts;
+      const changed = actChanged(actTr, c.action, c.targetId);
+      if (changed || actTr.n === 0 || wt < actTr.t[actTr.head]) {
+        if (fresh || changed) pushAct(actTr, wt, c.action, c.targetId);
+      } else if (fresh && actTr.t[actTr.head] !== wt) {
+        const len = actTr.t.length;
+        actTr.head = (actTr.head + 1) % len;
+        actTr.t[actTr.head] = wt; actTr.action[actTr.head] = c.action; actTr.target[actTr.head] = c.targetId;
+        if (actTr.n < len) actTr.n++;
+      }
       if (changed) startBeat(a);
       const b = a.beat;
       if (!(b.since > -Infinity)) continue;
@@ -2120,7 +2255,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (b.since > -Infinity && b.rank > 0 && b.first >= 0) { const f = anims.get(b.first); if (f && f.beat.since > -Infinity) target = lateTarget(b.rank, b.moveT, f.beat.moveT, rt, rate, b.fromRest); }
       // (Set off: by its own drawn time of the frame before. A follower held at its own start is caught in the frame
       // its time first passes that start, a fraction of a frame late, and must not count as gone.)
-      a.late = step < 0.5 ? stepLate(a.late, target, step, b.since > -Infinity && b.moveT < Infinity && rt - step - a.late > b.moveT + GONE_EPS) : 0;
+      if (step >= 0.5 || (a.late === 0 && target === 0)) a.late = 0;
+      else a.late = stepLate(a.late, target, step, b.since > -Infinity && b.moveT < Infinity && rt - step - a.late > b.moveT + GONE_EPS);
       G_ARGS[0] = rt - a.late;
       sampleSmoothAt(a.track, G_ARGS);
       if (b.since > -Infinity) updateBeat(a, rt, rt - a.late, rate, dt); else { b.phase = Phase.none; b.gaze = Gaze.none; b.waiting = false; }
@@ -2167,7 +2303,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
 
   // --- Main per-animal update (ground animals first, carried infants after their mothers).
-  const TURN_TMP = { v: 0 };
   function updateMotion(a: Anim) {
     const dt = SC[SC_DT], pbRate = SC[SC_PB_RATE], curSimRate = SC[SC_CUR_SIM_RATE];
     const tr = a.track;
@@ -2180,16 +2315,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const nx = tr.x + a.ox, nz = tr.z + a.oz;
     const mdx = nx - a.x, mdz = nz - a.z;
     const moved = cut ? 0 : Math.sqrt(mdx * mdx + mdz * mdz);
+    a.ap.stepDx = cut ? 0 : mdx; a.ap.stepDz = cut ? 0 : mdz;
     if (!cut) a.climbDy += tr.y - a.y;
     a.x = nx; a.z = nz; a.y = tr.y; a.inited = true;
-    a.dist += moved;
+    if (cut) a.dist = 0; else a.dist += moved;
     // Rendered velocity: the path's analytic velocity × playback rate, plus the easing of layout offsets.
     const ex = dt > 0 && !cut ? (a.ox - ox0) / dt : 0, ez = dt > 0 && !cut ? (a.oz - oz0) / dt : 0;
     const vx = tr.vx * pbRate + ex, vz = tr.vz * pbRate + ez;
     const flat = Math.sqrt(vx * vx + vz * vz);
+    const flatMid = cut ? 0 : 0.5 * (a.ap.prevFlat + flat);
+    a.ap.prevFlat = flat;
     const k14 = dt > 0 ? 1 - Math.exp(-14 * dt) : 0, k8 = dt > 0 ? 1 - Math.exp(-8 * dt) : 0;
     const vyPb = tr.vy * pbRate;
-    a.speed = cut ? 0 : dt > 0 ? a.speed + (flat - a.speed) * k14 : a.speed;
+    a.speed = cut ? 0 : dt > 0 ? a.speed + (flatMid - a.speed) * k14 : a.speed;
     a.vel = cut ? 0 : dt > 0 ? a.vel + (Math.sqrt(flat * flat + vyPb * vyPb) - a.vel) * k8 : a.vel;
     const km = pbRate > refK ? pbRate : refK;
     const mvx = tr.vx * km + ex, mvz = tr.vz * km + ez;
@@ -2222,15 +2360,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // A nest approach turns once per frame: here while seated, in placement while clambering.
     else if (a.cr.nestSlew) { if (!a.cr.clamber) a.heading = slewHeading(a.cr.hs, a.heading, target, dt); }
     else if (a.cr.ownFrame === frameNo && a.branch.valid && a.headingTarget === a.branch.yaw) a.cr.hs.v = 0;
-    else { a.heading = _dampAngle(a.heading, target, a.moving ? 10 : 4.5, dt); a.cr.hs.v = 0; }
+    else {
+      const dh0 = Math.atan2(Math.sin(target - a.heading), Math.cos(target - a.heading));
+      a.heading += dh0 * (1 - Math.exp(-(a.moving ? 10 : 4.5) * dt));
+      a.cr.hs.v = 0;
+    }
     const dh = Math.atan2(Math.sin(a.heading - before), Math.cos(a.heading - before));
-    TURN_TMP.v = dt > 0 && !cut ? dh / dt : 0;
-    a.turnRate = _damp(a.turnRate, TURN_TMP.v, 10, dt);
+    const tv = dt > 0 && !cut ? dh / dt : 0;
+    a.turnRate += (tv - a.turnRate) * (1 - Math.exp(-10 * dt));
     // Bank into turns (GK-10): half the centripetal lean, clamped to ±0.18 rad, plus forward acceleration pitch.
-    const vEco = a.speed / Math.max(1, curSimRate / 60);
+    const vEco = a.speed / (curSimRate > 60 ? curSimRate / 60 : 1);
     const tbRaw = 0.5 * Math.atan(vEco * a.turnRate / 9.81);
     const tb = tbRaw < -0.18 ? -0.18 : tbRaw > 0.18 ? 0.18 : tbRaw;
-    a.bank = cut ? 0 : _damp(a.bank, a.elevated < 0.5 ? tb : 0, 6, dt);
+    a.bank = cut ? 0 : a.bank + ((a.elevated < 0.5 ? tb : 0) - a.bank) * (1 - Math.exp(-6 * dt));
     const accel = !cut && dt > 1e-4 && a.elevated < 0.5 ? (vEco - a.ap.prevSpeed) / dt : 0;
     a.ap.prevSpeed = vEco;
     if (cut) a.ap.accelState[0] = 0; else { G_ARGS[0] = accel; G_ARGS[1] = dt; stepAccelPitchAt(a.ap.accelState, 0, G_ARGS); }
@@ -2245,11 +2387,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // (Stage W11: a body clambering through a crown moves by the placement, not by its path: its gait reads that speed.)
     const u = (a.cr.clamber ? a.cr.clamberV : a.speed) / s;
     const wasMoving = a.moving;
-    // Moving state with hysteresis; a walker must also be still for 0.8 s before it stands (it pauses mid-stride:
-    // foragers stop and go every few ticks).
-    // (W1: the test reads moveSpeed, the walk at the reference rate or faster; see updateMotion. Stage W14: on the 160 m
-    // map too, where at 1 min/s and faster it is the drawn speed u.)
-    const um = refMode || !a.cr.clamber ? a.moveSpeed / s : u;
+    // Moving state with hysteresis; use analytic pathSpeed on startup so 30/60/144 Hz enter walk at the same instant (GK-17).
+    const pbRateM = SC[SC_PB_RATE], kmM = pbRateM > refK ? pbRateM : refK;
+    const pathSpdM = Math.sqrt(a.track.vx * a.track.vx + a.track.vz * a.track.vz) * kmM;
+    const um = refMode || !a.cr.clamber ? (pathSpdM > a.moveSpeed ? pathSpdM : a.moveSpeed) / s : u;
     if (a.carry !== 0) a.moving = false;
     else if (a.moving) { a.stillT = um > MOVE_EXIT ? 0 : a.stillT + dtReal; a.moving = a.stillT < 0.8; }
     else { a.moving = um > MOVE_ENTER; a.stillT = 0; }
@@ -2271,7 +2412,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const changed = clip !== a.clip || role !== a.role;
     // (Stage W14, second reader, pace.ts clipHeld: the dwell holds no body in a clip that does not move it once it has set
     // off across the ground; a body landing from its trunk at 1 min/s was held seated while it ran off at 20 m/s.)
-    if (changed && a.clip && clipHeld(a.clipT, CLIP_DWELL, URGENT.has(clip), a.gait, gait, a.moving, a.y <= 0.3)) { clip = a.clip; role = a.role; gait = a.gait; }
+    if (changed && a.clip && !URGENT.has(clip) && a.clipT < CLIP_DWELL && !(a.moving && a.y <= 0.3 && a.gait === null && gait !== null && gait !== 'climb')) { clip = a.clip; role = a.role; gait = a.gait; }
     const start = (clip !== a.clip || role !== a.role) && a.clip !== '';
     const prevClip = a.clip;
     if (clip !== a.clip || role !== a.role) { if (a.clip) a.ap.dbg.clipSwitches++; a.clip = clip; a.role = role; a.clipT = 0; }
@@ -2279,35 +2420,48 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.clipT += dtAnim;
     // Gait: phase advances by distance ÷ stride (natural and warped), or cadence × time in time-lapse.
     let freq = 0;
-    const dist = (a.cr.clamber ? a.cr.clamberD : a.dist) / s; a.dist = 0; a.cr.clamberD = 0;
+    a.ap.lastDPhase = 0;
     if (gait === 'climb') {
-      // Phase by height climbed (signed): stance hands and feet stay put on the bark; descending runs it backwards.
-      // W1: above the cadence cap the gait table names for climbing (GAITS.climb.fCap; at 1 min/s the limbs cycled 15 to
-      // 30 times a second) the climb is shown as time-lapse, as walking is: the cycle runs at the cap, in the direction climbed.
-      solveClimb(GAITS.climb, a.vel / s, a.gs.regime, a.gs);
+      const dist = (a.cr.clamber ? a.cr.clamberD : a.dist) / s; a.dist = 0; a.cr.clamberD = 0;
+      void dist;
+      G_ARGS[0] = a.vel / s;
+      solveClimbAt(GAITS.climb, G_ARGS, a.gs.regime, a.gs);
       const dy = a.climbDy / s; a.climbDy = 0;
       const p = a.phase + (a.gs.regime === Regime.timelapse ? Math.sign(dy) * a.gs.f * dtReal : Math.abs(dy) < 1 ? dy / a.gs.stride : 0);
       a.phase = p - Math.floor(p);
       freq = a.gs.f;
     } else if (gait) {
-      if (turning) { a.gs.f = 1.4; a.gs.stride = 0.22; a.gs.regime = Regime.natural; a.phase = (a.phase + dtReal * 1.4) % 1; }
+      const dist = (a.cr.clamber ? a.cr.clamberD : a.dist) / s; a.dist = 0; a.cr.clamberD = 0;
+      const before = a.phase;
+      if (turning) { a.gs.f = 1.4; a.gs.stride = 0.22; a.gs.regime = Regime.natural; a.phase = (a.phase + dtReal * 1.4) % 1; a.ap.lastDPhase = dtReal * 1.4; }
       else {
+        // Use frame-rate-independent analytic spline speed for stride when walking along the path so 30/60/144 Hz stay phase-locked (GK-17).
+        const pbRate = SC[SC_PB_RATE];
+        const pathSpd = Math.sqrt(a.track.vx * a.track.vx + a.track.vz * a.track.vz) * pbRate / s;
+        const gaitU = !a.cr.clamber && pathSpd > 0.05 ? pathSpd : u;
         // Shorter-legged juveniles (morph len < 1) take proportionally shorter strides at the same cadence.
-        G_ARGS[0] = u; G_ARGS[1] = a.morph.len[B.thighL];
+        G_ARGS[0] = gaitU; G_ARGS[1] = a.morph.len[B.thighL];
         solveGaitAt(GAITS[gait], G_ARGS, a.gs.regime, a.gs);
-        const before = a.phase;
         G_ARGS[0] = before; G_ARGS[1] = dist; G_ARGS[2] = dtReal;
         advancePhaseAt(G_ARGS, a.gs);
         a.phase = G_ARGS[0];
+        a.ap.lastDPhase = a.phase >= before ? a.phase - before : a.phase + 1 - before;
         if (a.phase < before) a.strides++;
       }
       freq = a.gs.f;
-    } else { a.gs.regime = Regime.natural; a.gs.stride = 0; }
+    } else {
+      a.gs.regime = Regime.natural; a.gs.stride = 0;
+      // Preserve travel distance while moving ramps up from a tick boundary so fast/slow frame rates don't discard different startup distances; clear only when truly stationary.
+      const pbRate = SC[SC_PB_RATE];
+      if (!a.cr.clamber && (a.track.vx * a.track.vx + a.track.vz * a.track.vz) * pbRate * pbRate < 1e-4) a.dist = 0;
+      a.cr.clamberD = 0;
+    }
     a.lapse += ((a.gs.regime === Regime.timelapse ? 1 : 0) - a.lapse) * (1 - Math.exp(-6 * dtReal));
     // Context.
     pctx.t = a.clipT; pctx.time = animClock + a.ca.h13; pctx.phase = a.phase; pctx.speedU = gait === 'climb' ? a.vel / s : u; pctx.freq = freq;
     pctx.stride = gait ? a.gs.stride : 0; pctx.lapse = a.lapse; pctx.settle = a.settle;
     pctx.lp = 0.45 + 0.25 * a.ca.h19 + 0.05 * Math.sin((a.strides + a.phase) * 0.37 + a.ca.h19 * 40);
+    a.ap.prevLp = pctx.lp;
     pctx.seed = a.ca.h17; pctx.stage = c.stage; pctx.male = c.sex === 'male'; pctx.age = c.age;
     pctx.injury = c.injury ?? 0; pctx.mood = c.mood ?? 'calm'; pctx.energy = c.energy ?? 1; pctx.vocal = c.vocal && (c.vocalUntil ?? 0) >= world.time ? c.vocal : null;
     pctx.cues = a.cues;
@@ -2321,7 +2475,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       a.ap.hootArousal = Math.max(0.3, a.tg.arousal); a.ap.hootJoin = callJoin(world.calls, c.id);
     } else a.ap.hootT += dtAnim;
     // (Its face over another act's clip comes in and goes out over a moment; over its own clip the clip draws it.)
-    a.ap.hootK = clip === 'pantHoot' ? 0 : _damp(a.ap.hootK, pctx.vocal === 'pant-hoot' ? 1 : 0, 6, dtReal);
+    a.ap.hootK = clip === 'pantHoot' ? 0 : a.ap.hootK + ((pctx.vocal === 'pant-hoot' ? 1 : 0) - a.ap.hootK) * (1 - Math.exp(-6 * dtReal));
     pctx.rank = c.rank ?? 0; pctx.arousal = a.ap.hootArousal; pctx.callN = a.ap.hootN; pctx.join = a.ap.hootJoin; pctx.enter = a.ap.hootT - a.clipT;
     // (Second reading: the simulation's voice lasts 45 simulated seconds and its call act up to 60; the drawn pant-hoot
     // is over in 6 to 16. For the rest the caller listens, and its idle life goes on: stepIdle. Filmed without it, a
@@ -2333,16 +2487,18 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     pctx.span = NEST_BUILD_S / curSetRate;
     const partner = a.partnerId >= 0 ? anims.get(a.partnerId) : undefined;
     if (partner && clip === 'groom') {
-      const last = groomTargets[a.slot];
-      pctx.hasTarget = pctx.hasBones = last.size > 0;
-      pctx.tsize = last.size > 0 ? last.size / s : 1;
+      const last = groomTargets[a.slot], gm = a.slot * 4, gSize = groomMeta[gm + 3];
+      pctx.hasTarget = pctx.hasBones = gSize > 0;
+      pctx.tsize = gSize > 0 ? gSize / s : 1;
       pctx.tx = pctx.ty = pctx.tz = 0; pctx.tdist = 99;
       if (pctx.hasBones) {
-        INV_IN[0] = last.x; INV_IN[1] = last.y; INV_IN[2] = last.z; inverseBodyAt(a);
-        pctx.tx = TVW[0]; pctx.ty = TVW[1]; pctx.tz = TVW[2]; pctx.tdist = _hyp2(TVW[0], TVW[2]);
-        for (let j = 0; j < last.joints.length; j += 3) {
-          INV_IN[0] = last.x + last.joints[j]; INV_IN[1] = last.y + last.joints[j + 1]; INV_IN[2] = last.z + last.joints[j + 2]; inverseBodyAt(a);
-          pctx.pb.set(TVW, j);
+        const lx = groomMeta[gm], ly = groomMeta[gm + 1], lz = groomMeta[gm + 2];
+        INV_IN[0] = lx; INV_IN[1] = ly; INV_IN[2] = lz; inverseBodyAt(a);
+        pctx.tx = TVW[0]; pctx.ty = TVW[1]; pctx.tz = TVW[2]; pctx.tdist = Math.sqrt(TVW[0] * TVW[0] + TVW[2] * TVW[2]);
+        const pb = pctx.pb, joints = last.joints;
+        for (let j = 0; j < joints.length; j += 3) {
+          INV_IN[0] = lx + joints[j]; INV_IN[1] = ly + joints[j + 1]; INV_IN[2] = lz + joints[j + 2]; inverseBodyAt(a);
+          pb[j] = TVW[0]; pb[j + 1] = TVW[1]; pb[j + 2] = TVW[2];
         }
       }
     } else if (partner) {
@@ -2355,7 +2511,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const ch = Math.cos(-a.heading), sh = Math.sin(-a.heading);
       const lx = dx * ch + dz * sh, lz = -dx * sh + dz * ch;
       pctx.hasTarget = true; pctx.tx = lx / s; pctx.tz = lz / s; pctx.ty = dy / s;
-      pctx.tdist = _hyp2(lx, lz) / s; pctx.tsize = partner.morph.size / s;
+      pctx.tdist = Math.sqrt(lx * lx + lz * lz) / s; pctx.tsize = partner.morph.size / s;
       // Partner's posed spine chain in our unit body space (it was evaluated earlier this frame when it receives).
       pctx.hasBones = (clip !== 'wrestle' || pctx.role === 0 && partner.posed === frameNo) && partner.lastSkinFrame >= 0 && partner.carry === 0;
       if (pctx.hasBones) for (let k = 0; k < 5; k++) {
@@ -2392,7 +2548,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // Once in, it holds until the body sets off (the drawn path leaves a rest with zero velocity: without the hold the
       // body sank back into its old pose for the instant between the end of the countdown and its first step).
       const bt = a.beat, on = (bt.phase === Phase.intent || (a.intent > 0.5 && bt.since > -Infinity && !bt.waiting)) && a.way === Way.soon && !a.moving && a.carry === 0 && c.alive;
-      a.intent = on || a.intent > 1e-3 ? _damp(a.intent, on ? 1 : 0, on ? 5 : 9, dtReal) : 0;
+      a.intent = on || a.intent > 1e-3 ? a.intent + ((on ? 1 : 0) - a.intent) * (1 - Math.exp(-(on ? 5 : 9) * dtReal)) : 0;
       if (a.intent > 0.01 && !LOCOMOTION.has(clip) && gait !== 'climb') {
         let yaw = 0;
         if (beatGoal(a, Gaze.goal)) { const dx = GOAL[0] - a.x, dz = GOAL[2] - a.z, ch = Math.cos(-a.heading), sh = Math.sin(-a.heading); yaw = Math.atan2(dx * ch + dz * sh, -dx * sh + dz * ch); }
@@ -2495,14 +2651,16 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // the bough or taking another hold, eased over up to 1.1 s (design assumption).
       const perchShift = clip === 'perch' && prevClip === 'perch';
       const dur = Math.min(perchShift || clip === 'pantHoot' || prevClip === 'pantHoot' ? 1.1 : 0.7, (perchShift ? 0.8 : clip === 'groomee' && prevClip === 'groomee' ? 0.55 : transitionTime(prevClip, clip)) * Math.max(1, 0.6 + 0.5 * big));
-      startRotInertia(a.rotInert, ov, a.outVel, cv, dur, a.ap.skip);
-      startInertia(a.inert, ov, a.outVel, cv, dur, a.ap.skip);
+      G_ARGS[0] = dur;
+      startRotInertiaAt(a.rotInert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip);
+      startInertiaAt(a.inert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip);
     }
     else if (pop) {
       a.ap.skip.fill(0); a.ap.holdMask = 0;
       a.ap.skip[K_PI_CONTACT] = a.ap.skip[K_PI_CONTACT + 1] = a.ap.skip[K_PI_CONTACT + 2] = a.ap.skip[K_PI_CONTACT + 3] = 1;
-      startRotInertia(a.rotInert, ov, a.outVel, cv, 0.25, a.ap.skip); a.rotInert.t = -dtAnim;
-      startInertia(a.inert, ov, a.outVel, cv, 0.25, a.ap.skip); a.inert.t = -dtAnim;
+      G_ARGS[0] = 0.25;
+      startRotInertiaAt(a.rotInert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip); a.rotInert.t = -dtAnim;
+      startInertiaAt(a.inert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip); a.inert.t = -dtAnim;
     }
     const eulerBlend = a.inert.t < a.inert.end, rotBlend = rotActive(a.rotInert), blending = eulerBlend || rotBlend;
     if (blending && a.ap.holdMask) for (let l = 0; l < 4; l++) if (a.ap.holdMask & (1 << l)) { const o = K_PI_IK + l * 5; cv[o] = a.ap.hold[l * 3]; cv[o + 1] = a.ap.hold[l * 3 + 1]; cv[o + 2] = a.ap.hold[l * 3 + 2]; }
@@ -2511,7 +2669,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (eulerBlend) { G_ARGS[0] = start ? 0 : dtAnim; applyInertiaAt(a.inert, ov, G_ARGS, 0); }
     if (rotBlend) { if (!start) { G_ARGS[0] = dtAnim; stepRotInertiaAt(a.rotInert, G_ARGS, 0); } applyRotInertiaEuler(a.rotInert, ov); }
     if (overrideFace || frameCut || a.track.jumped) clearCover(a);
-    else ov[K_PI_COVER] = _clamp(ov[K_PI_COVER], 0, 1);
+    else { const c0 = ov[K_PI_COVER]; ov[K_PI_COVER] = c0 < 0 ? 0 : c0 > 1 ? 1 : c0; }
     if (overrideFace && cv[K_PI_GRIN] >= 0.42 - 1e-5) ov[K_PI_GRIN] = Math.max(ov[K_PI_GRIN], cv[K_PI_GRIN]);
     if (pctx.vocal === 'alarm-hoo') { ov[K_PI_FUNNEL] = 0.9; ov[K_PI_GRIN] = 0; ov[K_PI_MOUTH] = 0.15; }
     if (dtAnim > 1e-4) for (let i = 0; i < K_POSE_SIZE; i++) a.outVel[i] = (ov[i] - a.prevOut[i]) / dtAnim;
@@ -2560,7 +2718,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const gain = ATTN_OFF.has(clip) ? 0 : (1 - 0.85 * a.lapse) * (clip === 'wrestle' || clip === 'tickle' ? 0.2 : 1) * alC;
     G_ARGS[0] = dtReal; G_ARGS[1] = gain;
     stepHeadLagAt(a.headLag, driver, G_ARGS, frameCut || a.track.jumped || a.cr.ownCut === frameNo);
-    if (bend) beginBendHint(bend, a.fk, dtReal);
+    if (bend) {
+      bend.dt = dtReal > 0 ? dtReal : 0; bend.limited = false; bend.limbs = 0;
+      const bp = a.fk.p;
+      for (let li = 0; li < 4; li++) {
+        const u = upper[li] * 3, k = lower[li] * 3, e = FEET[li] * 3, o = li * 3;
+        const ax = bp[k] - bp[u], ay = bp[k + 1] - bp[u + 1], az = bp[k + 2] - bp[u + 2];
+        const bx = bp[e] - bp[u], by = bp[e + 1] - bp[u + 1], bz = bp[e + 2] - bp[u + 2];
+        const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+        const n = Math.sqrt(cx * cx + cy * cy + cz * cz);
+        if (n > 1e-6) { bend.axes[o] = cx / n; bend.axes[o + 1] = cy / n; bend.axes[o + 2] = cz / n; }
+        else { bend.axes[o] = 0; bend.axes[o + 1] = 0; bend.axes[o + 2] = 0; }
+      }
+    }
     // Wave C2 locomotion kernel steps 4-7: solveTrunk -> pre-FK contact pass -> same-frame twoGirdle -> applyGirdleSolve
     // + root shift -> re-express locked targets in body space, all BEFORE the single full solveFK (step 8).
     const ground = ov[K_PI_GROUND];
@@ -2607,7 +2777,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     stepAttachAt(attachW, a.slot, climbing && bark >= 0, SC, SC_POSE_DT_REAL);
     trunkGrip = 0;
     const barkLimbs = clip === 'drum' ? ARMS : ALL_LIMBS;
-    if (bark >= 0 && a.px > 25 && trunkContacts(a, bark, barkLimbs, climbing ? attachW[a.slot] : 1)) solveLimbs(a.out, a.morph, a.fk, barkLimbs, bend);
+    if (bark >= 0 && a.px > 25 && trunkContacts(a, bark, barkLimbs, climbing)) solveLimbs(a.out, a.morph, a.fk, barkLimbs, bend);
     // Infant cling (GK-12): living carried infant's hands rest on mother's fur cylinder.
     if (a.carry !== 0 && a.carryBlend > 0.5 && c.alive) clingFurHands(a, bend);
     // Stage W8: the scratching hand goes to a place on the animal's own posed body (zero-alloc scratchWristAt).
@@ -2867,11 +3037,15 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // --- Trunk contact (A11): IK targets are projected onto the trunk cylinder at their own height, one hand's
   // thickness out from the bark. mask: bit per limb (armL 1, armR 2, legL 4, legR 8).
   const T4 = new THREE.Vector4(), T4b = new THREE.Vector4();
-  function trunkPoint(tree: World['trees'][number], y: number, out: THREE.Vector4): boolean {
-    // Read the local bark profile at every grip height (including root flare).
-    if (ctx.trunkAt?.(tree.id, y, out) && out.w > 0 && Number.isFinite(out.x + out.z + out.w)) return true;
-    out.set(tree.position[0], y, tree.position[2], trunkRadius(tree));
+  function trunkPointAt(tree: World['trees'][number], yArr: Float64Array, yIdx: number, out: THREE.Vector4): boolean {
+    const y = yArr[yIdx];
+    if (ctx.trunkAt && ctx.trunkAt(tree.id, y, out) && out.w > 0 && Number.isFinite(out.x + out.z + out.w)) return true;
+    out.x = tree.position[0]; out.y = y; out.z = tree.position[2]; out.w = trunkRadius(tree);
     return false;
+  }
+  function trunkPoint(tree: World['trees'][number], y: number, out: THREE.Vector4): boolean {
+    G_ARGS[6] = y;
+    return trunkPointAt(tree, G_ARGS, 6, out);
   }
   function inverseBodyAt(a: Anim) {
     const q = a.bodyQ, s = a.morph.size;
@@ -2962,10 +3136,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     gripMask = 0;
   }
-  function prepareTransfer(a: Anim, cut: boolean) {
-    const t = a.transfer, y = a.y;
-    const bark = a.cr.climbTree >= 0, seated = a.cr.seated && a.cr.glide < 0.30 && a.trunkK < 0.5 && !a.cr.clamber;
-    const tree = bark ? a.cr.climbTree : seated ? a.branch.tree : t.tree;
+  function stepTransferStateAt(a: Anim, cut: boolean, bark: boolean, seated: boolean, tree: number): boolean {
+    const y = G_ARGS[0];
+    const t = a.transfer;
     const next: Support = y < 0.28 ? 'ground' : y <= 0.32 && t.support !== 'unknown' ? t.support : bark ? 'trunk' : seated ? 'branch' : t.support;
     const dt = SC[SC_CUR_DT];
     const bad = cut || a.carry !== 0 || !a.chimp.alive || a.act === 'nest' || a.cr.clamber ||
@@ -2973,9 +3146,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (bad || next === 'unknown' || t.support === 'unknown' || (tree >= 0 && t.tree >= 0 && tree !== t.tree) ||
         (next !== t.support && next !== 'trunk' && t.support !== 'trunk')) {
       t.support = t.from = t.to = next; t.tree = tree; t.phase = 'idle'; t.mask = t.elapsed = t.load = t.weight = t.hold = 0;
-      return;
+      return false;
     }
-    if (dt <= 0) return;
+    if (dt <= 0) return false;
     if (tree >= 0) t.tree = tree;
     const start = next !== t.support;
     if (start) {
@@ -2985,7 +3158,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       t.mask = (1 << t.lead) | (1 << t.trail);
       t.duration = next === 'ground' ? 0.32 : t.from === 'ground' ? 0.36 : 0.44;
       t.elapsed = 0; t.phase = 'reach';
-    } else if (t.phase === 'idle') return;
+    } else if (t.phase === 'idle') return false;
     t.elapsed += dt;
     const u = t.elapsed / t.duration;
     t.phase = u >= 1 ? 'idle' : u < 0.30 ? 'reach' : u < 0.70 ? 'load' : 'release';
@@ -2997,8 +3170,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     t.hold = 1 - s2 * s2 * (3 - 2 * s2);
     t.load = s3 * s3 * (3 - 2 * s3) * t.hold;
     if (u >= 1) { t.mask = 0; if (next === 'ground') t.tree = -1; }
-    if (!start) return;
-    const row = proxies[a.slot], s = a.morph.size;
+    return start;
+  }
+  function initTransferTargets(a: Anim) {
+    const t = a.transfer, row = proxies[a.slot], s = a.morph.size, next = t.to, tree = t.tree;
     if (row.id !== a.id || row.ageS > 0.3 || a.fade > 0.5) { t.mask = 0; return; }
     for (let j = 0; j < 12; j++) t.outgoing[j] = row.points[POINT.handL + j];
     const l = t.lead, i = l * 3;
@@ -3012,10 +3187,22 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (!trunk) { t.mask = 0; return; }
       contact.y = a.by + (l < 2 ? 0.95 : 0.12) * s;
       trunkPoint(trunk, contact.y, T4);
-      const dx = a.bx - T4.x, dz = a.bz - T4.z, k = (T4.w + (l < 2 ? 0.05 : 0.06) * s) / Math.max(0.001, _hyp2(dx, dz));
+      const dx = a.bx - T4.x, dz = a.bz - T4.z, k = (T4.w + (l < 2 ? 0.05 : 0.06) * s) / Math.max(0.001, Math.sqrt(dx * dx + dz * dz));
       contact.x = T4.x + dx * k; contact.z = T4.z + dz * k;
     }
     contact.toArray(t.incoming, i);
+  }
+  function prepareTransfer(a: Anim, cut: boolean) {
+    if (a.ap.transferStepFrame === frameNo) {
+      if (a.ap.transferStartFrame === frameNo) initTransferTargets(a);
+      return;
+    }
+    const bark = a.cr.climbTree >= 0, seated = a.cr.seated && a.cr.glide < 0.30 && a.trunkK < 0.5 && !a.cr.clamber;
+    const tree = bark ? a.cr.climbTree : seated ? a.branch.tree : a.transfer.tree;
+    G_ARGS[0] = a.y;
+    const started = stepTransferStateAt(a, cut, bark, seated, tree);
+    a.ap.transferStepFrame = frameNo;
+    if (started) { a.ap.transferStartFrame = frameNo; initTransferTargets(a); }
   }
   /**
    * `stale`: limbs whose skeleton was solved from pose values that have since been put back (the scratching arm). When
@@ -3060,7 +3247,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           seat = true;
         } else continue;
         INV_IN[0] = contact.x; INV_IN[1] = contact.y; INV_IN[2] = contact.z; inverseBodyAt(a);
-        if (_hyp3(TVW[0] * s - p[j], TVW[1] * s - p[j + 1], TVW[2] * s - p[j + 2]) > a.ca.reach[l] * 0.999) {
+        const rx = TVW[0] * s - p[j], ry = TVW[1] * s - p[j + 1], rz = TVW[2] * s - p[j + 2];
+        const rMax = a.ca.reach[l] * 0.999;
+        if (rx * rx + ry * ry + rz * rz > rMax * rMax) {
           if (l === t.lead) t.mask = 0;
           else t.mask &= ~(1 << l);
           continue;
@@ -3075,9 +3264,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     v.set(t.save, PI.ik);
   }
 
-  function trunkContacts(a: Anim, treeId: number, mask: number, attachRaw = 1): boolean {
+  function trunkContacts(a: Anim, treeId: number, mask: number, useAttach = false): boolean {
     const tree = treeById.get(treeId);
     if (!tree) return false;
+    const attachRaw = useAttach ? attachW[a.slot] : 1;
     const v = a.out.v, s = a.morph.size, q = a.bodyQ;
     const aw = attachRaw >= 1 ? 1 : attachEase(attachRaw);
     QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
@@ -3089,9 +3279,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       ROT_IN[0] = v[o] * s; ROT_IN[1] = v[o + 1] * s + a.lift; ROT_IN[2] = v[o + 2] * s;
       _rotQ(q, TVW, 0);
       const wx = TVW[0] + a.bx, wy = TVW[1] + a.by, wz = TVW[2] + a.bz;
-      trunkPoint(tree, wy, T4b);
+      if (!(ctx.trunkAt && ctx.trunkAt(tree.id, wy, T4b) && T4b.w > 0 && Number.isFinite(T4b.x + T4b.z + T4b.w))) {
+        T4b.x = tree.position[0]; T4b.y = wy; T4b.z = tree.position[2]; T4b.w = trunkRadius(tree);
+      }
       let dx = wx - T4b.x, dz = wz - T4b.z;
-      const d = _hyp2(dx, dz);
+      const d = Math.sqrt(dx * dx + dz * dz);
       if (d > T4b.w + 0.7 * s) continue; // out of reach of this trunk
       if (d < 1e-4) { dx = Math.sin(a.heading + Math.PI); dz = Math.cos(a.heading + Math.PI); } else { dx /= d; dz /= d; }
       // The swing offset in the pose (hand leaving the bark) is kept: only stance limbs sit on the surface.
@@ -3170,8 +3362,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const v = a.out.v, s = a.morph.size, q = a.bodyQ, cc = a.cc, ground = v[K_PI_GROUND];
     QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
     const staticGround = !ctx.contactSurface;
-    let plantedLimbs = 0, stance = 0;
+    let plantedLimbs = 0, stance = 0, legLiftDt = dt, legLandAlpha = -1, legLandDrop = 0;
+    const lp = a.ap.prevLp, dPh = a.ap.lastDPhase;
+    const duty = a.gait === 'gallop' ? 0.38 : a.gait === 'sneak' ? 0.66 : 0.62;
     for (let l = 0; l < 4; l++) {
+      const bit = 1 << l, invBit = ~bit;
       const u = upper[l] * 3;
       ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
       _rotQ(q, TVW, 0);
@@ -3179,24 +3374,27 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       cc.joint[l * 3 + 1] = TVW[1] + a.baseBy - CONTACT_H[l] * s;
       cc.joint[l * 3 + 2] = TVW[2] + a.bz;
       cc.len[l] = a.ca.reach[l];
-      if ((grooming && l < 2) || (a.transfer.mask & (1 << l)) || (l === 1 && (a.cues.pointing > 0 || a.cues.rain.active))) {
-        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= ~(1 << l); a.ap.replanMask &= ~(1 << l); continue;
+      if ((grooming && l < 2) || (a.transfer.mask & bit) || (l === 1 && (a.cues.pointing > 0 || a.cues.rain.active))) {
+        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= invBit; a.ap.replanMask &= invBit; continue;
       }
       const o = K_PI_IK + l * 5;
       if (v[o + 3] < 0.5) {
-        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= ~(1 << l); a.ap.replanMask &= ~(1 << l); continue;
+        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= invBit; a.ap.replanMask &= invBit; continue;
       }
       const ty = v[o + 1], ey = a.w.endOff[l * 3 + 1], ez = a.w.endOff[l * 3 + 2];
       const tyBase = ty - ey;
       const limbGait = hasGait && (a.gait !== 'biped' || l >= 2);
       const nearGround = tyBase < CONTACT_BASE[l] + 0.16;
       if (!nearGround && !limbGait) {
-        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= ~(1 << l); a.ap.replanMask &= ~(1 << l); continue;
+        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= invBit; a.ap.replanMask &= invBit; continue;
       }
       // World-space stanceEnd wrist/ankle offset about the contact pivot (knuckle roll / heel-off).
       ROT_IN[0] = 0; ROT_IN[1] = ey * s; ROT_IN[2] = ez * s;
       _rotQ(q, END_WORLD, 0);
+      // Shift girdle joint by full 3D rolled wrist/ankle offset so twoGirdle constrains the actual 3D target OUT.
+      cc.joint[l * 3] -= END_WORLD[0];
       cc.joint[l * 3 + 1] -= END_WORLD[1];
+      cc.joint[l * 3 + 2] -= END_WORLD[2];
       let groundK = 1;
       if (!limbGait) {
         let gt = (tyBase - (CONTACT_BASE[l] + 0.03)) / 0.13;
@@ -3204,27 +3402,64 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         groundK = 1 - gt * gt * (3 - 2 * gt);
       }
       const hShift = (CONTACT_H[l] - CONTACT_BASE[l]) * s * groundK;
-      ROT_IN[0] = v[o] * s; ROT_IN[1] = ty * s + hShift; ROT_IN[2] = v[o + 2] * s;
+      const contactH = CONTACT_H[l] * s;
+      // Rotate the ground-contact pivot (body y ≈ 0 at touchdown) by bodyQ so planeRoll/planePitch do not introduce
+      // a height-dependent horizontal shift at touchdown (GK-17).
+      ROT_IN[0] = v[o] * s; ROT_IN[1] = ty * s + hShift - contactH - ey * s; ROT_IN[2] = (v[o + 2] - ez) * s;
       _rotQ(q, TVW, 0);
-      W[0] = TVW[0] + a.bx; W[1] = TVW[1] + a.baseBy; W[2] = TVW[2] + a.bz;
-      const cX = W[0] - END_WORLD[0], cZ = W[2] - END_WORLD[2], cY = W[1] - END_WORLD[1] - CONTACT_H[l] * s;
+      const cX = TVW[0] + a.bx, cY = TVW[1] + a.baseBy, cZ = TVW[2] + a.bz;
+      W[0] = cX + END_WORLD[0]; W[1] = cY + contactH + END_WORLD[1]; W[2] = cZ + END_WORLD[2];
       const poseContact = a.planted && v[K_PI_CONTACT + l] > 0.5 && tyBase < CONTACT_BASE[l] + 0.03;
-      if (!poseContact) a.ap.stanceEnded &= ~(1 << l);
-      let wantContact = poseContact && !(a.ap.stanceEnded & (1 << l));
+      if (!poseContact) a.ap.stanceEnded &= invBit;
+      let wantContact = poseContact && !(a.ap.stanceEnded & bit);
       const lock = a.locks[l], csO = l * K_CS_STRIDE;
+      const offL = a.gait === 'gallop' ? (l === 0 ? 0 : l === 1 ? 0.22 : l === 2 ? 0.5 : 0.72)
+        : (l === 0 ? lp : l === 1 ? (lp + 0.5) % 1 : l === 2 ? 0 : 0.5);
+      let lockDt = dt;
       if (wantContact) {
         if (lock.state === 2 && lock.t + dt / 0.22 >= 1) liftOff(cc, l);
         if (cc.s[csO + CS.locked] === 0) {
-          cc.tgt[l * 3] = lock.state === 0 ? cX + lock.ox : cX;
+          // Subframe touchdown crossing (GK-17): decay swing residual over the pre-crossing fraction of dt and back-project to crossing instant.
+          let plantX = cX, plantZ = cZ, landAlpha = -1;
+          if (limbGait && lock.state === 0 && dPh > 1e-6 && dt > 0) {
+            const pInto = ((a.phase - offL) % 1 + 1) % 1;
+            if (pInto > 0 && pInto <= dPh + 1e-5) {
+              const alpha = pInto < dPh ? pInto / dPh : 1;
+              landAlpha = alpha;
+              const dtSwing = dt * (1 - alpha);
+              if (dtSwing > 0) {
+                const kSw = Math.exp(-dtSwing / lock.tau);
+                lock.ox *= kSw; lock.oy *= kSw; lock.oz *= kSw;
+              }
+              if (l >= 2 && a.gs.stride > 0) {
+                const corr = 0.05 * a.gs.stride * s * pInto;
+                plantX -= Math.sin(a.heading) * corr;
+                plantZ -= Math.cos(a.heading) * corr;
+              }
+            }
+          }
+          cc.tgt[l * 3] = lock.state === 0 ? plantX + lock.ox : plantX;
           cc.tgt[l * 3 + 1] = cY;
-          cc.tgt[l * 3 + 2] = lock.state === 0 ? cZ + lock.oz : cZ;
+          cc.tgt[l * 3 + 2] = lock.state === 0 ? plantZ + lock.oz : plantZ;
           const code = plantLimb(cc, l, groundFullQ, SURF);
           if (code === PLANT.reject) {
             wantContact = false;
           } else {
             a.ca.gCacheEp = -1;
-            a.ap.replanMask &= ~(1 << l);
-            if (lock.state === 0) lock.oy = 0;
+            a.ap.replanMask &= invBit;
+            if (lock.state === 0) {
+              lock.oy = 0; W[0] = plantX + END_WORLD[0]; W[2] = plantZ + END_WORLD[2];
+              // Capture the deeper touchdown-instant girdle drop for a leg planting mid-frame so 30 Hz does not skip the dip (GK-17).
+              if (l >= 2 && landAlpha > 0 && landAlpha < 1) {
+                const jx0 = cc.joint[l * 3] - a.ap.stepDx * landAlpha;
+                const jz0 = cc.joint[l * 3 + 2] - a.ap.stepDz * landAlpha;
+                const ddx = cc.s[csO + CS.x] - jx0, ddz = cc.s[csO + CS.z] - jz0;
+                const rl = 0.97 * cc.len[l], hh = ddx * ddx + ddz * ddz;
+                const dmax0 = (cc.s[csO + CS.y] - cc.joint[l * 3 + 1]) + Math.sqrt(rl * rl > hh ? rl * rl - hh : 0);
+                const dClamp = dmax0 >= 0 ? 0 : dmax0 > -0.18 * s ? dmax0 : -0.18 * s;
+                if (dClamp < legLandDrop) { legLandDrop = dClamp; legLandAlpha = landAlpha; }
+              }
+            }
             W[1] = cc.s[csO + CS.y] + CONTACT_H[l] * s + END_WORLD[1];
           }
         } else {
@@ -3235,31 +3470,40 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           a.ap.replanY0[l] = cc.s[csO + CS.y];
           a.ca.gCacheEp = -1;
           liftOff(cc, l);
+          // Subframe lift-off crossing (GK-17): decay swing offset and release leg-girdle spring only for elapsed time since duty crossing.
+          if (limbGait && dPh > 1e-6 && dt > 0) {
+            const pOut = ((a.phase - offL - duty) % 1 + 1) % 1;
+            if (pOut > 0 && pOut <= dPh + 1e-5) {
+              const dtLift = dt * (pOut < dPh ? pOut / dPh : 1);
+              lockDt = dtLift;
+              if (l >= 2 && dtLift < legLiftDt) legLiftDt = dtLift;
+            }
+          }
         }
-        const swS = a.w.swingS[l], dLim = 0.2 * s;
+        const swS = a.w.swingS[l], dLim = 0.2 * s, negDLim = -dLim;
         if (limbGait && swS >= 0) {
           cc.tgt[l * 3] = cX; cc.tgt[l * 3 + 1] = cY; cc.tgt[l * 3 + 2] = cZ;
           const code = predictTouchdown(cc, l, groundPlaneQ, SURF);
-          if (code === PLANT.replan) { a.ap.replanMask |= 1 << l; a.ap.replanY1[l] = SURF.y; }
-          if (a.ap.replanMask & (1 << l)) {
+          if (code === PLANT.replan) { a.ap.replanMask |= bit; a.ap.replanY1[l] = SURF.y; }
+          if (a.ap.replanMask & bit) {
             G_ARGS[0] = swS; G_ARGS[1] = a.ap.replanY0[l]; G_ARGS[2] = a.ap.replanY1[l]; G_ARGS[3] = 0.08 * s;
             replanSwingAt(G_ARGS);
             W[1] = G_ARGS[4] + CONTACT_H[l] * s + END_WORLD[1];
           } else if (code === PLANT.locked) {
             const raw = SURF.y - cY;
-            W[1] += (raw < -dLim ? -dLim : raw > dLim ? dLim : raw) * groundK * ground;
+            W[1] += (raw < negDLim ? negDLim : raw > dLim ? dLim : raw) * groundK * ground;
           }
         } else if (staticGround && Math.abs(cX - a.ca.limbSurfX[l]) < 1e-4 && Math.abs(cZ - a.ca.limbSurfZ[l]) < 1e-4) {
           const raw = a.ca.limbSurfY[l] - cY;
-          W[1] += (raw < -dLim ? -dLim : raw > dLim ? dLim : raw) * groundK * ground;
-        } else if (groundPlaneQ.contactSurface(cX, cZ, SURF) && SURF.y - SURF.y === 0) {
+          W[1] += (raw < negDLim ? negDLim : raw > dLim ? dLim : raw) * groundK * ground;
+        } else if ((SURF_PT[0] = cX, SURF_PT[2] = cZ, groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF)) && SURF.y - SURF.y === 0) {
           if (staticGround) { a.ca.limbSurfX[l] = cX; a.ca.limbSurfZ[l] = cZ; a.ca.limbSurfY[l] = SURF.y; }
           const raw = SURF.y - cY;
-          W[1] += (raw < -dLim ? -dLim : raw > dLim ? dLim : raw) * groundK * ground;
+          W[1] += (raw < negDLim ? negDLim : raw > dLim ? dLim : raw) * groundK * ground;
         }
       }
       const before = lock.replants;
-      G_ARGS[0] = W[0]; G_ARGS[1] = W[1]; G_ARGS[2] = W[2]; G_ARGS[3] = dt;
+      G_ARGS[0] = W[0]; G_ARGS[1] = W[1]; G_ARGS[2] = W[2]; G_ARGS[3] = lockDt;
       G_ARGS[4] = (a.moving ? 0.14 : 0.055) * s; G_ARGS[5] = 0.05 * s;
       stepLockAt(lock, wantContact, G_ARGS, OUT, END_WORLD, 0);
       a.ap.dbg.replants += lock.replants - before;
@@ -3283,7 +3527,13 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       plantedLimbs |= 1 << l;
     }
     a.ap.stanceMask = stance;
-    cc.io[FRAME.dt] = dt;
+    if (legLandAlpha > 0 && legLandDrop < a.girdle.s[4] && dt > 0) {
+      // Pin the girdle spring at the exact touchdown-instant dip, then spring upward for the post-crossing fraction of dt.
+      a.girdle.s[4] = legLandDrop; a.girdle.s[5] = 0;
+      cc.io[FRAME.dt] = dt * legLandAlpha;
+    } else {
+      cc.io[FRAME.dt] = legLiftDt;
+    }
     twoGirdle(a.girdle, cc, stance, GIRDLE_RES);
     a.drop = GIRDLE_RES[GIRDLE_OUT.drop];
     applyGirdleSolve(v, GIRDLE_RES);
@@ -3298,16 +3548,41 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
   }
   function postFkReachCheck(a: Anim) {
-    const cc = a.cc, q = a.bodyQ, stance = a.ap.stanceMask;
+    const cc = a.cc, q = a.bodyQ, stance = a.ap.stanceMask, s = a.morph.size;
     if (!stance) return;
+    const maxRes2 = (0.008 * s) * (0.008 * s);
     for (let l = 0; l < 4; l++) {
       if (!(stance & (1 << l))) continue;
       const u = upper[l] * 3;
       ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
       _rotQ(q, TVW, 0);
-      cc.joint[l * 3] = TVW[0] + a.bx; cc.joint[l * 3 + 1] = TVW[1] + a.by; cc.joint[l * 3 + 2] = TVW[2] + a.bz;
-      const rc = reachCheck(cc, l, a.moving, a.locks[l]);
-      if (rc === REACH.ended) { a.ap.stanceEnded |= 1 << l; a.ap.stanceMask &= ~(1 << l); }
+      const jx = TVW[0] + a.bx, jy = TVW[1] + a.by, jz = TVW[2] + a.bz;
+      const o3 = l * 3;
+      const tx = WORLD_TGT[o3], ty = WORLD_TGT[o3 + 1], tz = WORLD_TGT[o3 + 2];
+      // Horizontal check against rolled target via reachCheck + exact 3D distance & solved 3D IK residual check.
+      cc.joint[o3] = jx - (tx - cc.s[l * K_CS_STRIDE + CS.x]);
+      cc.joint[o3 + 1] = jy;
+      cc.joint[o3 + 2] = jz - (tz - cc.s[l * K_CS_STRIDE + CS.z]);
+      let rc = reachCheck(cc, l, a.moving, a.locks[l]);
+      if (rc === REACH.ok) {
+        const dx3 = tx - jx, dy3 = ty - jy, dz3 = tz - jz;
+        const maxReach = 0.995 * cc.len[l];
+        let fail = dx3 * dx3 + dy3 * dy3 + dz3 * dz3 >= maxReach * maxReach;
+        if (!fail) {
+          boneWorldAt(a.fk, q, at(a), FEET[l], TP, TQ4);
+          const rx = TP[0] - tx, ry = TP[1] - ty, rz = TP[2] - tz;
+          if (rx * rx + ry * ry + rz * rz > maxRes2) fail = true;
+        }
+        if (fail) {
+          if (a.moving) { liftOff(cc, l); rc = REACH.ended; }
+          else { a.locks[l].force = true; rc = REACH.force; }
+        }
+      }
+      if (rc === REACH.ended) {
+        a.locks[l].state = 0;
+        a.ap.stanceEnded |= 1 << l;
+        a.ap.stanceMask &= ~(1 << l);
+      }
     }
   }
   function groomSurfaceContacts(a: Anim, partner: Anim, bend: BendHint | undefined) {
@@ -3381,14 +3656,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // --- Stage W8: the body's state and idle life (creatures/bodystate.ts, secondary.ts, creatures/idle.ts) -----------
   // Whether a Track E mechanism keeps body state the simulation can give (read once: the layer is rebuilt with the world).
   const trackE = (() => { const P = paramsOf(world); return P.energyLedger === 1 || P.rhythmSleep === 1 || P.endoStates === 1; })();
-  /** Reads the animal's state into its channel targets, about once a second (staggered by slot); never per frame. */
-  function readState(a: Anim) {
-    const c = a.chimp, tg = a.tg;
-    if (c.alive) bodyChannels(c, debug.body ? debug.body(c) : trackE ? bodyStateOf(world, c) : null, world.time, tg);
-    else { tg.arousal = 0; tg.fear = 0; tg.lid = 0; tg.sleepy = 0; tg.scratch = 1; tg.yawn = 1; }   // a body keeps the belly and flanks it had
-    if (a.ap.stateAt < 0) { const ch = a.ch; ch.belly = tg.belly; ch.flank = tg.flank; ch.lid = tg.lid; ch.arousal = tg.arousal; ch.fear = tg.fear; }
-    a.ap.stateAt = SC[SC_STATE_CLOCK] + 0.8 + 0.4 * _hash01(a.slot, 91);
-  }
   // Which idle events a stationary clip permits (a drawing rule; stylization). Everything: standing, sitting, resting
   // and perching. Feeding keeps its arm and mouth: a shift of weight or a glance. Nursing: the face and a shift. Being
   // groomed and sitting out rain: a yawn. Clinging to a trunk: a glance. A caller, once its pant-hoot is over and it
@@ -3445,9 +3712,21 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // on it: bodystate.ts bellyUnder.)
     const onBelly = (a.ap.bears & 1) !== 0;
     const targetBelly = onBelly && tg.belly > 0 ? 0 : tg.belly;
-    ch.belly = _damp(ch.belly, targetBelly, onBelly && ch.belly > 0 ? 3 : 0.6, dt); ch.flank = _damp(ch.flank, tg.flank, 0.6, dt); ch.lid = _damp(ch.lid, tg.lid, 0.8, dt);
-    ch.arousal = _damp(ch.arousal, tg.arousal, 1.5, dt); ch.fear = _damp(ch.fear, tg.fear, 2.5, dt);
-    const idle = a.idle, was = idle.kind, face = was === IDLE.yawn || was === IDLE.nod ? idleFace(was, idle.t, idle.dur) : 0;
+    const k06 = 1 - Math.exp(-0.6 * dt);
+    ch.belly += (targetBelly - ch.belly) * (onBelly && ch.belly > 0 ? 1 - Math.exp(-3 * dt) : k06);
+    ch.flank += (tg.flank - ch.flank) * k06;
+    ch.lid += (tg.lid - ch.lid) * (1 - Math.exp(-0.8 * dt));
+    ch.arousal += (tg.arousal - ch.arousal) * (1 - Math.exp(-1.5 * dt));
+    ch.fear += (tg.fear - ch.fear) * (1 - Math.exp(-2.5 * dt));
+    const idle = a.idle, was = idle.kind;
+    let face = 0;
+    if (was === IDLE.yawn) {
+      let y0 = idle.t / 0.9; if (y0 < 0) y0 = 0; else if (y0 > 1) y0 = 1;
+      let y1 = (idle.t - (idle.dur - 0.8)) / 0.8; if (y1 < 0) y1 = 0; else if (y1 > 1) y1 = 1;
+      face = y0 * y0 * (3 - 2 * y0) * (1 - y1 * y1 * (3 - 2 * y1));
+    } else if (was === IDLE.nod) {
+      face = idleFace(was, idle.t, idle.dur);
+    }
     if (debug.idle && debug.w8 && a.chimp.alive) stepIdle(a, clip);
     else { ch.breath = 0; a.scratchK = 0; a.ap.scrCut = -1; a.ap.leanK = 0; a.ap.glanceId = -1; if (idle.kind !== IDLE.none) idleCancel(idle); }
     idleCut = face > 0.05 && idle.kind !== was;
@@ -3457,7 +3736,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const c = a.chimp, ch = a.ch, tg = a.tg, idle = a.idle, v = a.cur.v;
     const dtIn = SC[SC_POSE_DT_REAL], curSimRate = SC[SC_CUR_SIM_RATE];
     const dt = dtIn < 0.25 ? dtIn : 0.25; // an animal's first evaluation, or one long out of view, carries a long step
-    const lying = a.posture === Posture.lying, lie = lying ? lieOf(v) : 0;
+    const lying = a.posture === Posture.lying;
+    const hp = v[K_B_HIPS * 3], hr = v[K_B_HIPS * 3 + 2];
+    const lie = lying ? ((hr < 0 ? -hr : hr) > 1 ? 1 : hp < -1.1 ? 2 : 3) : 0;
     // Breathing (wave C2-D idle.ts stepBreath): integrates rate from exertion, arousal, sleep and calling into P6.z.
     const br = a.ap.breath;
     br[BR.dt] = dt;
@@ -3506,12 +3787,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     if (started && idle.kind === 4) { a.ap.glanceId = neighbourOf(a, idle.n); if (a.ap.glanceId < 0) idleSpend(idle, a.id, rate, tg.scratch, tg.yawn, tg.lid > 0.2 ? 1 : 0); }
     if (started && idle.kind === 1) {
-      if (lie === Lie.side) idle.side = v[K_B_HIPS * 3 + 2] > 0 ? 0 : 1;
-      else if (lie === Lie.supine) idle.side = 1;
+      if (lie === 1) idle.side = v[K_B_HIPS * 3 + 2] > 0 ? 0 : 1;
+      else if (lie === 2) idle.side = 1;
       else if (armBusy(a.cur, idle.side)) idle.side = idle.side ? 0 : 1;
       if (armBusy(a.cur, idle.side)) idleCancel(idle);
-      else if (lie === Lie.supine) idle.site = SCRATCH_BELLY;
-      else if (lie === Lie.side && idle.site === SCRATCH.head) idle.site = SCRATCH.flank;
+      else if (lie === 2) idle.site = SCRATCH_BELLY;
+      else if (lie === 1 && idle.site === 2) idle.site = 0;
     }
     if (idle.kind !== 4) a.ap.glanceId = -1;
     if (idle.kind === 1) {
@@ -3533,7 +3814,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.ap.leanK += (leanGoal - a.ap.leanK) * (1 - Math.exp(-6 * dt));
     if (a.ap.leanK > -1e-4 && a.ap.leanK < 1e-4) a.ap.leanK = 0;
     ICTX.kind = idle.kind; ICTX.t = idle.t; ICTX.dur = idle.dur; ICTX.lean = a.ap.leanK;
-    const letting = idle.kind !== IDLE.scratch && a.scratchK > 0;
+    const letting = idle.kind !== 1 && a.scratchK > 0;
     ICTX.site = letting ? a.ap.scrSite : idle.site; ICTX.side = letting ? a.ap.scrSide : idle.side; ICTX.letGo = letting ? a.scratchK : 0; ICTX.letT = a.ap.scrT;
     idleOverlay(a.w, a.posture, ICTX);
   }
@@ -3596,7 +3877,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
 
   function linkPalms(a: Anim, partner: Anim) {
-    if (a.clip !== 'groom' || a.partnerId !== partner.id || !groomTargets[a.slot].size || a.cues.rain.active || a.fade > 0.5) return;
+    if (a.clip !== 'groom' || a.partnerId !== partner.id || !groomMeta[a.slot * 4 + 3] || a.cues.rain.active || a.fade > 0.5) return;
     const i = (partner.slot * K_ROW_TEXELS + K_ROW_P6) * 4 + 3, p7 = (partner.slot * K_ROW_TEXELS + ROW.P7) * 4;
     // When two groomers share a receiver, one pair of hands drives its sheen.
     const slot = mats.data[i] - 1;
@@ -3638,10 +3919,22 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.elevated += (1 - a.elevated) * ELEV_EASE;
     a.cr.waterY = -Infinity;
     const tree = treeFor(a);
-    const g = tree ? (treeGroundY.get(tree.id) ?? ctx.groundHeight(tree.position[0], tree.position[2])) : ctx.groundHeight(x, z);
+    let g = 0, cachedTop = Infinity;
+    if (tree) {
+      const ca = a.ca;
+      if (ca.treeGId !== tree.id || ca.treeVer !== treesVer) {
+        const gy0 = treeGroundY.get(tree.id);
+        ca.treeGY = gy0 !== undefined ? gy0 : ctx.groundHeight(tree.position[0], tree.position[2]);
+        ca.treeTopY = ctx.treeAnchor(tree.id, anchor) ? anchor.y + 1.5 : Infinity;
+        ca.treeGId = tree.id; ca.treeVer = treesVer;
+      }
+      g = ca.treeGY; cachedTop = ca.treeTopY;
+    } else {
+      g = ctx.groundHeight(x, z);
+    }
     let y = g + h, fx = NaN, fy = 0, fz = 0;
     const climbAct = c.action === 'climb', vy = Math.abs(a.track.vy) / 3600;
-    a.onTrunk = !!tree && !climbAct && a.carry === 0 && trunkBound(vy, a.onTrunk, PATH_MOVING_MPS);
+    a.onTrunk = !!tree && !climbAct && a.carry === 0 && vy > (a.onTrunk ? 0.4 : 1) * PATH_MOVING_MPS;
     a.trunkK = a.onTrunk && !wasUp && a.trunkK < 0.5 ? 1 : a.trunkK + ((a.onTrunk ? 1 : 0) - a.trunkK) * (1 - Math.exp(-5 * curDt));
     let inNest = false;
     if (a.act === 'nest') {
@@ -3649,7 +3942,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         const site = c.nest ? c.nest.treeId : a.cr.nestK < 1 && treeById.has(c.targetId) ? c.targetId : -1;
         const spot = site >= 0 ? nests.spotFor(site, c.nest ? c.nest.position : c.position, a.id, V2) : false;
         a.cr.nestOk = spot; if (spot) { a.cr.nestX = V2.x; a.cr.nestY = V2.y + 0.12 * a.morph.size; a.cr.nestZ = V2.z; }
-        if (spot && (a.cr.nestK < 1 || a.clip === 'sleep')) nests.build(a.id, site, c.nest ? c.nest.position : c.position, a.cr.nestK, world.time);
+        if (spot && (a.cr.nestK < 1 || a.clip === 'sleep')) { hasActiveNests = true; nests.build(a.id, site, c.nest ? c.nest.position : c.position, a.cr.nestK, world.time); }
       }
       const ndx = a.cr.nestX - a.x, ndz = a.cr.nestZ - a.z;
       inNest = a.cr.nestOk && (c.action === 'nest' || ndx * ndx + ndz * ndz < REMEMBERED_TREE_M * REMEMBERED_TREE_M);
@@ -3661,9 +3954,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (dl < 0.05) { const ang = a.ca.h41 * Math.PI * 2; dx = Math.sin(ang); dz = Math.cos(ang); dl = 1; }
       let crownTop = Infinity;
       if (climbAct) {
-        if (ctx.treeAnchor(tree.id, anchor)) crownTop = anchor.y + 1.5;
-        y = Math.min(y, crownTop);
-        const hasTrunk = trunkPoint(tree, y + 0.8 * a.morph.size, T4);
+        crownTop = cachedTop;
+        if (crownTop < y) y = crownTop;
+        const ty = y + 0.8 * a.morph.size;
+        const hasTrunk = !!ctx.trunkAt && ctx.trunkAt(tree.id, ty, T4) && T4.w > 0 && Number.isFinite(T4.x + T4.z + T4.w);
         const r = (hasTrunk ? T4.w : r0) + 0.15 * a.morph.size;
         const ax = hasTrunk ? T4.x : tree.position[0], az = hasTrunk ? T4.z : tree.position[2];
         x = ax + dx / dl * r; z = az + dz / dl * r;
@@ -3681,13 +3975,16 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (!a.cr.seated || a.track.jumped || a.cr.ownCut === frameNo || curSimRate > K_ABOUT_MAX_RATE || sdx * sdx + sdy * sdy + sdz * sdz > CROWN_JUMP_M * CROWN_JUMP_M) { a.cr.sx = x; a.cr.sy = y; a.cr.sz = z; }
         else if (a.cr.sx !== x || a.cr.sy !== y || a.cr.sz !== z) {
           const el = Math.sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
-          const k = Math.min(1 - Math.exp(-2.5 * curDt), el > 1e-6 ? clamberSpeed(curSimRate) * curDt / el : 1);
+          G_ARGS[0] = curSimRate; clamberSpeedAt(G_ARGS, 0);
+          const k = Math.min(1 - Math.exp(-2.5 * curDt), el > 1e-6 ? G_ARGS[0] * curDt / el : 1);
           if (el < 2e-3) { a.cr.sx = x; a.cr.sy = y; a.cr.sz = z; } else { a.cr.sx += sdx * k; a.cr.sy += sdy * k; a.cr.sz += sdz * k; a.cr.glide = el * (1 - k); }
         }
         a.cr.seated = true; x = a.cr.sx; y = a.cr.sy; z = a.cr.sz;
       }
       if (a.trunkK > 1e-3 && !climbAct) {
-        const yT = Math.min(g + h, crownTop), hasTrunk = trunkPoint(tree, yT + 0.8 * a.morph.size, T4);
+        const yT = g + h < crownTop ? g + h : crownTop;
+        const ty = yT + 0.8 * a.morph.size;
+        const hasTrunk = !!ctx.trunkAt && ctx.trunkAt(tree.id, ty, T4) && T4.w > 0 && Number.isFinite(T4.x + T4.z + T4.w);
         const r = (hasTrunk ? T4.w : r0) + 0.15 * a.morph.size;
         let lt = (h - 0.3) / 0.7; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
         const low = 1 - lt * lt * (3 - 2 * lt);
@@ -3697,10 +3994,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         const ks = kt * kt * (3 - 2 * kt), k = ks > low ? ks : low;
         x += (px - x) * k; z += (pz - z) * k; y += (py - y) * k;
         if (a.onTrunk || low > 0) { fx = px; fy = py; fz = pz; }
-        if (k > 0.5) { a.cr.onBranch = false; a.cr.climbTree = tree.id; if (!a.cr.clamber) a.heading = _dampAngle(a.heading, Math.atan2(-dx, -dz), 8, curDt); }
+        if (k > 0.5) {
+          a.cr.onBranch = false; a.cr.climbTree = tree.id;
+          if (!a.cr.clamber) { const dtgt = Math.atan2(-dx, -dz) - a.heading; a.heading += Math.atan2(Math.sin(dtgt), Math.cos(dtgt)) * (1 - Math.exp(-8 * curDt)); }
+        }
       } else if (!climbAct && a.speed < 0.3 * a.morph.size) {
         const turned = !a.cr.clamber && a.way === Way.soon && a.beat.phase >= Phase.look && beatGoal(a, Gaze.goal);
-        if (!a.cr.nestSlew && (turned || !a.branch.valid || a.cr.seatFace !== a.branch.yaw)) a.heading = _dampAngle(a.heading, turned ? Math.atan2(GOAL[0] - x, GOAL[2] - z) : Number.isFinite(a.cr.seatFace) ? a.cr.seatFace : SC[SC_PERCH_YAW] + (a.ca.h45 - 0.5) * 1.2 + (a.act === 'nest' ? a.cr.nt.h : 0), 3, 1 / 30);
+        if (!a.cr.nestSlew && (turned || !a.branch.valid || a.cr.seatFace !== a.branch.yaw)) {
+          const tgtH = turned ? Math.atan2(GOAL[0] - x, GOAL[2] - z) : Number.isFinite(a.cr.seatFace) ? a.cr.seatFace : SC[SC_PERCH_YAW] + (a.ca.h45 - 0.5) * 1.2 + (a.act === 'nest' ? a.cr.nt.h : 0);
+          const dtgt = tgtH - a.heading;
+          a.heading += Math.atan2(Math.sin(dtgt), Math.cos(dtgt)) * (1 - Math.exp(-0.1));
+        }
       }
     } else { a.cr.seated = false; if (inNest) { x = a.cr.nestX; y = a.cr.nestY; z = a.cr.nestZ; } }
     let steady = false;
@@ -3714,7 +4018,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           if (leapNeeded(gapXZ) && gapXZ <= CROWN_JUMP_M) {
             const gdy = fy - a.cr.cy, d3 = Math.sqrt(gdx * gdx + gdy * gdy + gdz * gdz);
             a.cr.leapActive = true; a.cr.leapT = 0;
-            a.cr.leapDur = Math.max(0.25, d3 / Math.max(0.1, clamberSpeed(curSimRate)));
+            G_ARGS[0] = curSimRate; clamberSpeedAt(G_ARGS, 0);
+            a.cr.leapDur = Math.max(0.25, d3 / Math.max(0.1, G_ARGS[0]));
             a.cr.leapX0 = a.cr.cx; a.cr.leapY0 = a.cr.cy; a.cr.leapZ0 = a.cr.cz;
             a.cr.leapX1 = fx; a.cr.leapY1 = fy; a.cr.leapZ1 = fz;
           }
@@ -3740,7 +4045,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           const dx = x - a.cr.cx, dy = y - a.cr.cy, dz = z - a.cr.cz, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
           if (d > 1e-6 && d <= CROWN_JUMP_M) {
             const qdx = tr.x - a.cr.qx, qdy = tr.y - a.cr.qy, qdz = tr.z - a.cr.qz;
-            const k = crownStep(d, curDt, curSimRate, Math.sqrt(qdx * qdx + qdy * qdy + qdz * qdz));
+            G_ARGS[0] = d; G_ARGS[1] = curDt; G_ARGS[2] = curSimRate; G_ARGS[3] = Math.sqrt(qdx * qdx + qdy * qdy + qdz * qdz);
+            crownStepAt(G_ARGS);
+            const k = G_ARGS[0];
             if (k < 1) { x = a.cr.cx + dx * k; y = a.cr.cy + dy * k; z = a.cr.cz + dz * k; }
             sx = x - a.cr.cx; sy = y - a.cr.cy; sz = z - a.cr.cz;
           }
@@ -3751,19 +4058,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const left = Number.isNaN(fx) ? 0 : Math.sqrt(ldx * ldx + ldy * ldy + ldz * ldz);
       a.cr.glide = left;
       const was = a.cr.clamber, step = Math.sqrt(sx * sx + sy * sy + sz * sz);
-      a.cr.clamber = a.carry === 0 && c.alive && clambering(was, left, curSimRate);
+      a.cr.clamber = a.carry === 0 && c.alive && curSimRate <= 120 && left > (was ? 0.3 : 1.0);
       if (a.cr.clamber) {
         a.cr.clamberD += step;
         if (curDt > 0) a.cr.clamberV = was ? a.cr.clamberV + (step / curDt - a.cr.clamberV) * (1 - Math.exp(-10 * curDt)) : step / curDt;
         if (step > 1e-4) {
           const yaw = Math.atan2(sx, sz), pRaw = Math.atan2(sy, Math.sqrt(sx * sx + sz * sz));
           const pitch = -(pRaw < -0.9 ? -0.9 : pRaw > 0.9 ? 0.9 : pRaw);
-          a.cr.clamberYaw = was ? _dampAngle(a.cr.clamberYaw, yaw, 8, curDt) : yaw;
+          if (was) { const dcy = yaw - a.cr.clamberYaw; a.cr.clamberYaw += Math.atan2(Math.sin(dcy), Math.cos(dcy)) * (1 - Math.exp(-8 * curDt)); }
+          else a.cr.clamberYaw = yaw;
           a.cr.clamberPitch = was ? a.cr.clamberPitch + (pitch - a.cr.clamberPitch) * (1 - Math.exp(-6 * curDt)) : pitch;
         } else if (!was) { a.cr.clamberYaw = a.heading; a.cr.clamberPitch = 0; }
         if (a.cr.nestSlew) {
           if (was) a.heading = slewHeading(a.cr.hs, a.heading, a.cr.clamberYaw, curDt);
-        } else a.heading = _dampAngle(a.heading, a.cr.clamberYaw, 8, curDt);
+        } else { const dhy = a.cr.clamberYaw - a.heading; a.heading += Math.atan2(Math.sin(dhy), Math.cos(dhy)) * (1 - Math.exp(-8 * curDt)); }
         a.cr.onBranch = true;
       } else { a.cr.clamberV = 0; a.cr.clamberD = 0; }
       a.cr.clamberK = a.cr.clamber || a.cr.clamberK > 1e-3 ? a.cr.clamberK + ((a.cr.clamber ? 1 : 0) - a.cr.clamberK) * (1 - Math.exp(-8 * curDt)) : 0;
@@ -3775,10 +4083,15 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       alignBranch = 1 - gt * gt * (3 - 2 * gt);
     }
     if (alignBranch) {
-      const target = _dampAngle(steady ? a.cr.crownH : a.heading, a.branch.yaw, 10, curDt);
+      const baseH = steady ? a.cr.crownH : a.heading, dby = a.branch.yaw - baseH;
+      const target = baseH + Math.atan2(Math.sin(dby), Math.cos(dby)) * (1 - Math.exp(-10 * curDt));
       a.heading += alignBranch * Math.atan2(Math.sin(target - a.heading), Math.cos(target - a.heading));
     }
-    if (steady && !a.cr.nestSlew) a.heading = crownTurn(a.cr.crownH, a.heading, curDt);
+    if (steady && !a.cr.nestSlew) {
+      const dc = Math.atan2(Math.sin(a.heading - a.cr.crownH), Math.cos(a.heading - a.cr.crownH));
+      const lim = 3 * (curDt > 0 ? curDt : 0);
+      a.heading = dc > lim ? a.cr.crownH + lim : dc < -lim ? a.cr.crownH - lim : a.heading;
+    }
     a.cr.crownH = a.heading;
     a.baseBy = y + LAND_OUT[0]; a.drop = 0; a.ap.stanceMask = 0;
     BF_IN[0] = x; BF_IN[1] = z; BF_IN[2] = a.baseBy; BF_IN[3] = 0;
@@ -3812,16 +4125,38 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     } else {
       SURF_PT[0] = x; SURF_PT[2] = z;
       const hasSurf = groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF) && SURF.y - SURF.y === 0;
-      const floorY = hasSurf ? SURF.y : ctx.groundHeight(x, z);
+      let floorY = 0;
+      if (hasSurf) floorY = SURF.y;
+      else floorY = ctx.groundHeight(x, z);
       let wy = hasSurf && Number.isFinite(SURF.waterY) ? SURF.waterY : -Infinity;
       if (!Number.isFinite(wy) && ctx.waterLevelAt) { const wl = ctx.waterLevelAt(x, z); if (Number.isFinite(wl)) wy = wl; }
       a.cr.waterY = wy;
       const io = a.cc.io;
-      io[FRAME.size] = a.morph.size; io[FRAME.dt] = curDt;
-      io[FRAME.bx] = x; io[FRAME.bz] = z;
+      io[FRAME.size] = a.morph.size;
       io[FRAME.fx] = Math.sin(a.heading); io[FRAME.fz] = Math.cos(a.heading);
       io[FRAME.floor] = floorY; io[FRAME.align] = align;
-      supportPlane(a.girdle, a.cc, groundPlaneQ, SURF, stMask, PLANE_RES);
+      const move2 = a.ap.stepDx * a.ap.stepDx + a.ap.stepDz * a.ap.stepDz;
+      const nSub = !frameCut && a.girdle.s[14] > 0 && curDt > 0.02 && move2 > 1e-6 ? Math.min(4, Math.ceil(curDt / 0.01)) : 1;
+      if (nSub === 1) {
+        io[FRAME.dt] = curDt; io[FRAME.bx] = x; io[FRAME.bz] = z;
+        supportPlane(a.girdle, a.cc, groundPlaneQ, SURF, stMask, PLANE_RES);
+      } else {
+        const subDt = curDt / nSub;
+        io[FRAME.dt] = subDt;
+        const x0 = x - a.ap.stepDx, z0 = z - a.ap.stepDz;
+        for (let k = 1; k <= nSub; k++) {
+          const f = k / nSub;
+          const sx = x0 + a.ap.stepDx * f, sz = z0 + a.ap.stepDz * f;
+          io[FRAME.bx] = sx; io[FRAME.bz] = sz;
+          if (k < nSub) {
+            SURF_PT[0] = sx; SURF_PT[2] = sz;
+            io[FRAME.floor] = groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF) && SURF.y - SURF.y === 0 ? SURF.y : floorY;
+          } else {
+            io[FRAME.floor] = floorY;
+          }
+          supportPlane(a.girdle, a.cc, groundPlaneQ, SURF, stMask, PLANE_RES);
+        }
+      }
       const pg = PLANE_RES[PLANE_OUT.g], pp = PLANE_RES[PLANE_OUT.pitch], pr = PLANE_RES[PLANE_OUT.roll];
       if (!ctx.contactSurface) {
         const same = ca.gCacheEp === a.cc.epoch && ca.gCacheSt === stMask && x === ca.gCacheX && z === ca.gCacheZ && a.heading === ca.gCacheH && align === ca.gCacheA;
@@ -3864,36 +4199,70 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       a.cr.qx = tr.x; a.cr.qy = tr.y; a.cr.qz = tr.z; a.cr.crownH = a.heading;   // (the crown's turn limit starts from the carried heading)
     } else { a.ox = a.bx - tr.x; a.oz = a.bz - tr.z; }
   }
-  const riderAxis = new THREE.Vector3();
+  const SQRT1_2 = Math.SQRT1_2;
   function placeCarried(a: Anim) {
     const dt = SC[SC_DT];
     const m = anims.get(a.carrierId);
     if (!m) { a.carry = 0; a.carryBlend = 0; a.carrierId = -1; placeGrounded(a); return; }
-    const ms = m.morph.size;
-    if (a.carry === 2) {
+    const ms = m.morph.size, dorsal = a.carry === 2;
+    let vy: number, vz: number;
+    if (dorsal) {
       boneWorldAt(m.fk, m.bodyQ, atLift(m), K_B_SPINE, motherP, motherQ);
-      V.set(0, 0.1 * ms, -0.1 * ms - 0.02 * a.morph.size);
-      E.set(-Math.PI / 2, 0, 0);
+      vy = 0.1 * ms; vz = -0.1 * ms - 0.02 * a.morph.size;
     } else {
       boneWorldAt(m.fk, m.bodyQ, atLift(m), K_B_CHEST, motherP, motherQ);
-      V.set(0, -0.06 * ms, 0.12 * ms + 0.05 * a.morph.size);
-      E.set(0, Math.PI, 0);
+      vy = -0.06 * ms; vz = 0.12 * ms + 0.05 * a.morph.size;
     }
-    Q.set(motherQ[0], motherQ[1], motherQ[2], motherQ[3]);
+    const qx = motherQ[0], qy = motherQ[1], qz = motherQ[2], qw = motherQ[3];
+    // Rotate (0, vy, vz) by motherQ.
+    const tx0 = 2 * (qy * vz - qz * vy), ty0 = 2 * (-qx * vz), tz0 = 2 * (qx * vy);
+    const vx = qw * tx0 + qy * tz0 - qz * ty0;
+    const vyW = vy + qw * ty0 + qz * tx0 - qx * tz0;
+    const vzW = vz + qw * tz0 + qx * ty0 - qy * tx0;
     const e = a.envelope;
-    V.applyQuaternion(Q);
-    riderAxis.set(0, 0, a.carry === 2 ? -1 : 1).applyQuaternion(Q).toArray(e.side);
-    riderAxis.set(1, 0, 0).applyQuaternion(Q).toArray(e.lateral);
-    Q.multiply(Q2.setFromEuler(E));
+    // Rotate (0, 0, +-1) and (1, 0, 0) by motherQ into e.side and e.lateral.
+    const sgn = dorsal ? -1 : 1;
+    e.side[0] = 2 * (qx * qz + qw * qy) * sgn;
+    e.side[1] = 2 * (qy * qz - qw * qx) * sgn;
+    e.side[2] = (1 - 2 * (qx * qx + qy * qy)) * sgn;
+    e.lateral[0] = 1 - 2 * (qy * qy + qz * qz);
+    e.lateral[1] = 2 * (qx * qy + qw * qz);
+    e.lateral[2] = 2 * (qx * qz - qw * qy);
+    // Multiply motherQ by Euler(-PI/2, 0, 0) = (-SQRT1_2, 0, 0, SQRT1_2) or Euler(0, PI, 0) = (0, 1, 0, 0).
+    let rx: number, ry: number, rz: number, rw: number;
+    if (dorsal) {
+      rx = (qx - qw) * SQRT1_2; ry = (qy - qz) * SQRT1_2; rz = (qz + qy) * SQRT1_2; rw = (qw + qx) * SQRT1_2;
+    } else {
+      rx = -qz; ry = qw; rz = qx; rw = -qy;
+    }
+    // Extract YXZ Euler angles (ex, ey, ez) directly from unit quaternion (rx, ry, rz, rw) matching THREE.Euler.
+    const m23 = 2 * (ry * rz - rw * rx);
+    const m11 = 1 - 2 * (ry * ry + rz * rz), m13 = 2 * (rx * rz + rw * ry);
+    const m21 = 2 * (rx * ry + rw * rz), m22 = 1 - 2 * (rx * rx + rz * rz);
+    const m31 = 2 * (rx * rz - rw * ry), m33 = 1 - 2 * (rx * rx + ry * ry);
+    const m23c = m23 < -1 ? -1 : m23 > 1 ? 1 : m23;
+    const ex = Math.asin(-m23c);
+    let ey: number, ez: number;
+    if (Math.abs(m23c) < 0.9999999) {
+      ey = Math.atan2(m13, m33);
+      ez = Math.atan2(m21, m22);
+    } else {
+      ey = Math.atan2(-m31, m11);
+      ez = 0;
+    }
     const k = a.carryBlend;
-    E.setFromQuaternion(Q, 'YXZ');
     if (k < 1 || frameCut || m.track.jumped || !a.headLag.valid) resetCling(cling, a.slot);
-    G_ARGS[0] = E.y; G_ARGS[1] = E.x; G_ARGS[2] = E.z; G_ARGS[3] = dt;
+    G_ARGS[0] = ey; G_ARGS[1] = ex; G_ARGS[2] = ez; G_ARGS[3] = dt;
     stepClingAt(cling, a.slot, G_ARGS);
     const co = a.slot * 3;
-    E.set(cling.out[co + 1], cling.out[co], cling.out[co + 2], 'YXZ');
-    Q.setFromEuler(E);
-    const ax0 = motherP[0] + V.x, ay0 = motherP[1] + V.y, az0 = motherP[2] + V.z;
+    // Compose YXZ quaternion from (cx=out[co+1], cy=out[co], cz=out[co+2]).
+    const hx = cling.out[co + 1] * 0.5, hy = cling.out[co] * 0.5, hz = cling.out[co + 2] * 0.5;
+    const c1 = Math.cos(hx), s1 = Math.sin(hx), c2 = Math.cos(hy), s2 = Math.sin(hy), c3 = Math.cos(hz), s3 = Math.sin(hz);
+    const q1x = s1 * c2 * c3 + c1 * s2 * s3;
+    const q1y = c1 * s2 * c3 - s1 * c2 * s3;
+    const q1z = c1 * c2 * s3 - s1 * s2 * c3;
+    const q1w = c1 * c2 * c3 + s1 * s2 * s3;
+    const ax0 = motherP[0] + vx, ay0 = motherP[1] + vyW, az0 = motherP[2] + vzW;
     G_ARGS[0] = ax0; G_ARGS[1] = ay0; G_ARGS[2] = az0;
     G_ARGS[3] = motherP[0]; G_ARGS[4] = motherP[1]; G_ARGS[5] = motherP[2]; G_ARGS[6] = cling.lag[co];
     clingRootAt(G_ARGS, CLING_OUT, 0);
@@ -3901,7 +4270,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     e.reference[0] = (a.bx - m.bx) * (1 - k) + ax0 * k;
     e.reference[1] = (a.by - m.by) * (1 - k) + ay0 * k;
     e.reference[2] = (a.bz - m.bz) * (1 - k) + az0 * k;
-    if (k < 1 || frameCut || m.track.jumped || !a.headLag.valid || _hyp3(a.rs[0].x - gx, a.rs[1].x - gy, a.rs[2].x - gz) > 0.4) { a.rs[0].x = gx; a.rs[1].x = gy; a.rs[2].x = gz; a.rs[0].v = a.rs[1].v = a.rs[2].v = 0; }
+    const ddx = a.rs[0].x - gx, ddy = a.rs[1].x - gy, ddz = a.rs[2].x - gz;
+    if (k < 1 || frameCut || m.track.jumped || !a.headLag.valid || ddx * ddx + ddy * ddy + ddz * ddz > 0.16) { a.rs[0].x = gx; a.rs[1].x = gy; a.rs[2].x = gz; a.rs[0].v = a.rs[1].v = a.rs[2].v = 0; }
     else {
       G_ARGS[2] = dt;
       G_ARGS[0] = gx; G_ARGS[1] = 0.04; springStepAt(a.rs[0], G_ARGS);
@@ -3910,13 +4280,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     const tx = m.bx + a.rs[0].x, ty = m.by + a.rs[1].x, tz = m.bz + a.rs[2].x;
     if (k < 1) {
+      Q.set(q1x, q1y, q1z, q1w);
       const q0 = Q3.set(a.bodyQ[0], a.bodyQ[1], a.bodyQ[2], a.bodyQ[3]);
       q0.slerp(Q, k);
       a.bx += (tx - a.bx) * k; a.by += (ty - a.by) * k; a.bz += (tz - a.bz) * k;
       a.bodyQ[0] = q0.x; a.bodyQ[1] = q0.y; a.bodyQ[2] = q0.z; a.bodyQ[3] = q0.w;
     } else {
       a.bx = tx; a.by = ty; a.bz = tz;
-      a.bodyQ[0] = Q.x; a.bodyQ[1] = Q.y; a.bodyQ[2] = Q.z; a.bodyQ[3] = Q.w;
+      a.bodyQ[0] = q1x; a.bodyQ[1] = q1y; a.bodyQ[2] = q1z; a.bodyQ[3] = q1w;
     }
     a.x = a.bx; a.z = a.bz; a.heading = m.heading;
   }
@@ -3940,16 +4311,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // Skin, head position, pick volume.
     writeSkinAt(a.fk, a.morph, a.bodyQ, at(a), mats.data, a.slot * K_ROW_TEXELS * 4, a.out);
     boneWorldAt(a.fk, a.bodyQ, at(a), K_B_HEAD, TP, TQ4);
-    a.head.set(TP[0], TP[1] + 0.07 * a.morph.size * a.morph.headScale, TP[2]);
+    const hx = TP[0], hy = TP[1] + 0.07 * a.morph.size * a.morph.headScale, hz = TP[2];
+    a.head.x = hx; a.head.y = hy; a.head.z = hz;
     boneWorldAt(a.fk, a.bodyQ, at(a), K_B_CHEST, TP, TQ4);
     const s = a.morph.size;
-    a.top = Math.max(a.head.y, TP[1] + 0.2 * s);
-    const px = (TP[0] + a.head.x) * 0.5, py = (TP[1] + a.head.y) * 0.5 - 0.05 * s, pz = (TP[2] + a.head.z) * 0.5;
+    const tpy = TP[1] + 0.2 * s;
+    a.top = hy > tpy ? hy : tpy;
+    const px = (TP[0] + hx) * 0.5, py = (TP[1] + hy) * 0.5 - 0.05 * s, pz = (TP[2] + hz) * 0.5;
     const sx = 0.42 * s, sy = 0.5 * s, pp = a.ca.pickPrev;
-    if (Math.abs(px - pp[0]) > 1e-4 || Math.abs(py - pp[1]) > 1e-4 || Math.abs(pz - pp[2]) > 1e-4 || sx !== pp[3] || sy !== pp[4]) {
+    const dx = px - pp[0], dy = py - pp[1], dz = pz - pp[2];
+    if (dx > 1e-4 || dx < -1e-4 || dy > 1e-4 || dy < -1e-4 || dz > 1e-4 || dz < -1e-4 || sx !== pp[3] || sy !== pp[4]) {
       pp[0] = px; pp[1] = py; pp[2] = pz; pp[3] = sx; pp[4] = sy;
-      a.pick.position.set(px, py, pz);
-      a.pick.scale.set(sx, sy, sx);
+      a.pick.position.x = px; a.pick.position.y = py; a.pick.position.z = pz;
+      a.pick.scale.x = sx; a.pick.scale.y = sy; a.pick.scale.z = sx;
       a.pick.updateMatrix(); a.pick.updateMatrixWorld();
     }
   }
@@ -3973,6 +4347,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       }
       d[1] += Math.max(0, surface(ctx, d[0] + dragAxis.x * len, d[2] + dragAxis.z * len) + 0.01 - d[1] - dragAxis.y * len);
       Q.setFromUnitVectors(downAxis, dragAxis).toArray(d, 3);
+      // Per-actor dragged tip from rotating (0, -len, 0) by this actor's own drop quaternion d[3..6].
+      const qx = d[3], qy = d[4], qz = d[5], qw = d[6];
+      a.ap.dragTipX = d[0] + 2 * (qw * qz - qx * qy) * len;
+      a.ap.dragTipZ = d[2] - 2 * (qy * qz + qw * qx) * len;
+      a.ap.dragFrame = frameNo;
     }
     boneWorldAt(a.fk, a.bodyQ, at(a), B.handR, TP, TQ4);
     rainEdge(c, a.id, TP[0], TP[1] - 0.055 * size, TP[2], size, ctx, a.visible);
@@ -4035,7 +4414,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const actorIds = new Uint8Array(CAPACITY), placedIds = new Uint8Array(CAPACITY);
   const order = new Array<Anim>(CAPACITY);
   let plantMinPx = 45;
-  function update(frame: CreatureFrame) {
+  /** Shared pre-env frame advance (Phase A when collectSupports runs, else Phase B update-only): timing, roster, paths, drawn act, carry & actor-local cut (ZERO FK, ZERO branchOffset). */
+  function beginFrameAndCarry(frame: CreatureFrame) {
     const dt = _clamp(frame.dt, 0, 0.1);
     SC[SC_CUR_SIM_RATE] = frame.simRate;
     SC[SC_CUR_SET_RATE] = frame.playbackRate;
@@ -4047,7 +4427,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     SC[SC_CUR_DAYLIGHT] = daylight;
     const q = frame.quality ?? 'high';
     plantMinPx = q === 'high' ? 45 : q === 'medium' ? 135 : 0;
-    if (disposed) return;
     frameNo++;
     const animRate = _clamp(Math.sqrt(Math.max(1, frame.simRate) / 60), 1, 3);
     const dtAnim = dt * animRate;
@@ -4061,6 +4440,39 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     SC[SC_LAST_ELAPSED] = now;
     SC[SC_STATE_CLOCK] += dt;
     syncRoster();
+    for (let i = 0; i < animList.length; i++) {
+      const a = animList[i];
+      if (a.ap.appearanceAt < 0) { updateAppearance(a); a.ap.appearanceAt = now; }
+    }
+    interpolateAll();
+    for (let index = 0; index < animList.length; index++) {
+      const a = animList[index];
+      readDrawnLocal(a);
+      const onWay = DRAWN.way >= Way.going;
+      a.act = onWay ? 'travel' : DRAWN.action; a.actTarget = onWay ? -1 : DRAWN.targetId;
+      a.way = DRAWN.way === Way.walking && a.fastGait ? Way.going : DRAWN.way;
+      a.tagWay = a.cr.clamber && a.way === Way.none && a.carry === 0 && a.cr.seatHost >= 0 && a.cr.seatHost !== a.id && BODY_SIGN[a.chimp.action] === 'stay' ? Way.going : a.way;
+    }
+    // Resolve carry state once per frame (used identically by Phase A SupportLoads and Phase B update).
+    const curSimRate = SC[SC_CUR_SIM_RATE];
+    for (let index = 0; index < animList.length; index++) {
+      const a = animList[index];
+      const mode = carryMode(a);
+      if (mode !== 0) { a.carry = mode; a.carryBlend = Math.min(1, a.carryBlend + dt / 0.4); a.putDown = false; }
+      else {
+        if (a.carry !== 0 && !a.putDown && a.chimp.alive && curSimRate <= K_ABOUT_MAX_RATE) startPutDown(a);
+        a.carryBlend = Math.max(0, a.carryBlend - dt / 0.4);
+        if (a.carryBlend <= 0) { a.carry = 0; a.carrierId = -1; a.putDown = false; }
+      }
+      if (frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry) a.ap.cutFrame = frameNo;
+    }
+  }
+  function update(frame: CreatureFrame) {
+    if (disposed) return;
+    const usedPhaseA = phaseAPrepared && phaseAFrame === frameNo && (frame.serial === undefined || frame.serial === supportsSerial);
+    phaseAPrepared = false;
+    if (!usedPhaseA) beginFrameAndCarry(frame);
+    const dt = SC[SC_DT], daylight = SC[SC_CUR_DAYLIGHT], now = SC[SC_NOW], q = frame.quality ?? 'high';
     const cam = frame.camera;
     {
       const cp = cam.position, cq = cam.quaternion, cs = cam.scale, pm = cam.projectionMatrix.elements;
@@ -4079,26 +4491,32 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     const viewH = view.h || 800;
     frame.viewW = view.w; frame.viewH = view.h;
-    mats.uniforms.uWet.value = _damp(mats.uniforms.uWet.value, _clamp(frame.rain * 1.25, 0, 1), 0.6, dt);
+    const rw = frame.rain * 1.25;
+    const wetTgt = rw < 0 ? 0 : rw > 1 ? 1 : rw;
+    const curWet = mats.uniforms.uWet.value;
+    if (curWet !== wetTgt) {
+      let nw = curWet + (wetTgt - curWet) * (1 - Math.exp(-0.6 * dt));
+      if (Math.abs(wetTgt - nw) < 1e-6) nw = wetTgt;
+      mats.uniforms.uWet.value = nw;
+    }
     mats.uniforms.uTime.value = now;
-    SC[SC_CLOSE_K] = _damp(SC[SC_CLOSE_K], frame.closeView ? 1 : 0, 3, dt);
+    const closeTgt = frame.closeView ? 1 : 0;
+    let ck = SC[SC_CLOSE_K];
+    if (ck !== closeTgt) {
+      ck += (closeTgt - ck) * (1 - Math.exp(-3 * dt));
+      if (Math.abs(closeTgt - ck) < 1e-6) ck = closeTgt;
+      SC[SC_CLOSE_K] = ck;
+    }
     const keyHeight = key instanceof THREE.DirectionalLight
       ? (key.position.y - key.target.position.y) / Math.max(0.001, key.position.distanceTo(key.target.position)) : 1;
-    setChimpLight(mats.uniforms, daylight, SC[SC_CLOSE_K], frame.rain, keyHeight);
+    if (lightPrev[0] !== daylight || lightPrev[1] !== ck || lightPrev[2] !== frame.rain || lightPrev[3] !== keyHeight) {
+      CL_ARGS[0] = daylight; CL_ARGS[1] = ck; CL_ARGS[2] = frame.rain; CL_ARGS[3] = keyHeight;
+      setChimpLightAt(mats.uniforms, CL_ARGS, lightPrev);
+    }
 
-    const a0 = perfNow();
+    const a0 = perf.on ? perfNow() : 0;
     // Pairings from actions and targets.
     pairCount = 0; receiver.fill(0);
-    interpolateAll();
-    // Stage W6: which act each drawn body is in, read once a frame (drawn.ts); pairings, poses and tags all use it.
-    for (let index = 0; index < animList.length; index++) {
-      const a = animList[index];
-      readDrawnLocal(a);
-      const onWay = DRAWN.way >= Way.going;
-      a.act = onWay ? 'travel' : DRAWN.action; a.actTarget = onWay ? -1 : DRAWN.targetId;
-      a.way = DRAWN.way === Way.walking && a.fastGait ? Way.going : DRAWN.way;
-      a.tagWay = a.cr.clamber && a.way === Way.none && a.carry === 0 && a.cr.seatHost >= 0 && a.cr.seatHost !== a.id && BODY_SIGN[a.chimp.action] === 'stay' ? Way.going : a.way;
-    }
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       a.paired = false;
@@ -4121,7 +4539,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (a.carry === 2) m.cr.holdsBack = true;
       if (a.chimp.alive && a.act === 'nurse') m.cr.nursed = true;
     }
-    collectCues(world, animList, anims, playback.renderT, dt, paramsOf(world).snakeAlarmRangeM, ctx.groundHeight, frameCut, SC[SC_CUR_SIM_RATE] <= K_ABOUT_MAX_RATE);
+    G_ARGS[0] = playback.renderT; G_ARGS[1] = dt; G_ARGS[2] = paramsOf(world).snakeAlarmRangeM;
+    collectCuesAt(world, animList, anims, G_ARGS, ctx.groundHeight, frameCut, SC[SC_CUR_SIM_RATE] <= K_ABOUT_MAX_RATE);
     for (let i = 0; i < animList.length; i++) pairingFor(animList[i]);
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
@@ -4140,7 +4559,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       const c = a.chimp;
-      a.cr.up = a.carry === 0 && c.alive && a.track.y > 0.3 && a.act !== 'climb' && a.act !== 'nest' && c.action !== 'climb' && c.action !== 'dead' && !a.onTrunk && !trunkBound(Math.abs(a.track.vy) / 3600, false, PATH_MOVING_MPS);
+      a.cr.up = a.carry === 0 && c.alive && a.track.y > 0.3 && a.act !== 'climb' && a.act !== 'nest' && c.action !== 'climb' && c.action !== 'dead' && !a.onTrunk && !(Math.abs(a.track.vy) / 3600 > PATH_MOVING_MPS);
     }
     for (let i = 0; i < pairCount; i++) {
       const p = pairings[i], a = p.a, b = p.b;
@@ -4203,26 +4622,24 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (bdx * bdx + bdz * bdz < 196) a.partnerId = b.id;
     }
 
-    // Carry state.
-    const curSimRate = SC[SC_CUR_SIM_RATE];
-    for (let index = 0; index < animList.length; index++) {
-      const a = animList[index];
-      const mode = carryMode(a);
-      if (mode !== 0) { a.carry = mode; a.carryBlend = Math.min(1, a.carryBlend + dt / 0.4); a.putDown = false; }
-      else {
-        if (a.carry !== 0 && !a.putDown && a.chimp.alive && curSimRate <= K_ABOUT_MAX_RATE) startPutDown(a);
-        a.carryBlend = Math.max(0, a.carryBlend - dt / 0.4); if (a.carryBlend <= 0) { a.carry = 0; a.carrierId = -1; a.putDown = false; }
-      }
-    }
+    // Carry state already resolved in beginFrameAndCarry().
 
     // Freeze the last drawn targets before any FK, placement or morph is advanced.
     for (let i = 0; i < animList.length; i++) {
-      const a = animList[i], last = groomTargets[a.slot];
-      last.size = 0;
+      const a = animList[i], gm = a.slot * 4;
+      groomMeta[gm + 3] = 0;
       if (!a.paired || (a.act !== 'groom' && a.pairClip !== 'groom') || frameCut || a.track.jumped) continue;
       const b = anims.get(a.partnerId);
       if (b && b.lastSkinFrame === frameNo - 1 && !b.track.jumped &&
-          (!b.carry || (a.role === GROOM_LAP && b.carrierId === a.id))) captureGroomPose(last, b);
+          (!b.carry || (a.role === GROOM_LAP && b.carrierId === a.id))) {
+        groomMeta[gm] = b.bx; groomMeta[gm + 1] = b.by; groomMeta[gm + 2] = b.bz; groomMeta[gm + 3] = b.morph.size;
+        const joints = groomTargets[a.slot].joints, bp = b.fk.p, bq = b.bodyQ, blift = b.lift;
+        for (let gi = 0; gi < GROOM_BONES.length; gi++) {
+          const bo = 3 * GROOM_BONES[gi];
+          ROT_IN[0] = bp[bo]; ROT_IN[1] = bp[bo + 1] + blift; ROT_IN[2] = bp[bo + 2];
+          _rotQ(bq, joints, gi * 3);
+        }
+      }
     }
 
     let nOrder = 0;
@@ -4249,7 +4666,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (a && a.slot === i && a.fade <= 0.5 && a.posed >= 0) snapshot.rows[snapshot.count++] = row;
     }
     snapshot.serial++;
-    publishKinetic(frame, cam);
+    publishKinetic(frame, cam, usedPhaseA);
     syncHero();
     SC[SC_HERO_FADE_T] = debug.lodFade ? Math.min(K_LOD_FADE, SC[SC_HERO_FADE_T] + dt) : K_LOD_FADE;
     const heroK = heroOut && SC[SC_HERO_FADE_T] < K_LOD_FADE ? Math.max(0.001, 1 - SC[SC_HERO_FADE_T] / K_LOD_FADE) : 0;
@@ -4258,7 +4675,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     shells[0].buffer.count = shells[1].buffer.count = 0;
     props.begin();
     // One hero in the world. It takes the level only once the last holder has left it.
-    const heroId = debug.hero.id = _pickHero(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, dt);
+    const heroId = debug.hero.id = _pickHeroAt(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, SC, SC_DT);
     const heroFree = !heroLevelHeld(animList, heroId);
     const doLodFade = debug.lodFade, heroFading = heroK > 0;
     for (let index = 0; index < animList.length; index++) {
@@ -4381,16 +4798,26 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // faint there, but each overlapping hidden part laid its 14% over the last and the hidden part of the selected
     // animal read as a solid orange plank across a bough or a slab on its mother's back; blended by maximum, as tried in
     // the stage's second run, it was still a flat brown block over dark fur.)
-    SC[SC_XRAY_STRENGTH] = _damp(SC[SC_XRAY_STRENGTH], frame.closeView ? 0.85 : 0.92, 4, dt);
-    const xrayStrength = SC[SC_XRAY_STRENGTH];
-    xray.uniforms.uOpacity.value = xrayStrength;
-    xray.uniforms.uBias.value = frame.closeView ? 1.2 : 0.9;
-    xray.uniforms.uFillK.value = frame.closeView ? 0.14 : 1;
+    const xrTgt = frame.closeView ? 0.85 : 0.92;
+    let xrayStrength = SC[SC_XRAY_STRENGTH];
+    if (xrayStrength !== xrTgt) {
+      xrayStrength += (xrTgt - xrayStrength) * (1 - Math.exp(-4 * dt));
+      if (Math.abs(xrTgt - xrayStrength) < 1e-6) xrayStrength = xrTgt;
+      SC[SC_XRAY_STRENGTH] = xrayStrength;
+    }
+    if (xray.uniforms.uOpacity.value !== xrayStrength) xray.uniforms.uOpacity.value = xrayStrength;
+    const xrBias = frame.closeView ? 1.2 : 0.9;
+    if (xray.uniforms.uBias.value !== xrBias) xray.uniforms.uBias.value = xrBias;
+    const xrFill = frame.closeView ? 0.14 : 1;
+    if (xray.uniforms.uFillK.value !== xrFill) xray.uniforms.uFillK.value = xrFill;
     if (frame.lens) xray.uniforms.uLens.value.copy(frame.lens); else xray.uniforms.uLens.value.w = 0;
-    xray.uniforms.uLensAspect.value = frame.aspect ?? 1.6;
+    const xrAsp = frame.aspect ?? 1.6;
+    if (xray.uniforms.uLensAspect.value !== xrAsp) xray.uniforms.uLensAspect.value = xrAsp;
     if (frame.closeView) xray.uniforms.uLine.value.copy(GOLD_LINE); else xray.uniforms.uLine.value.setRGB(0.015, 0.02, 0.018);
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    xray.uniforms.uViewport.value.set((view.w || 1440) * dpr, viewH * dpr);
+    const dpr0 = window.devicePixelRatio || 1, dpr = dpr0 < 1.5 ? dpr0 : 1.5;
+    const vpx = (view.w || 1440) * dpr, vpy = viewH * dpr;
+    const uv = xray.uniforms.uViewport.value;
+    if (uv.x !== vpx || uv.y !== vpy) { uv.x = vpx; uv.y = vpy; }
     let xc = 0;
     const focal = frame.selectedId != null ? anims.get(frame.selectedId) : undefined;
     if (xrayStrength > 0.02) for (let index = 0; index < animList.length; index++) {
@@ -4408,19 +4835,24 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     xrayOutline.count = xc; xrayMesh.count = frame.closeView ? 0 : xc; xraySlots.needsUpdate = true; xrayTint.needsUpdate = true;
     mats.texture.needsUpdate = true;
 
-    perfEnd('anim', a0);
-    // Overlays.
-    const o0 = perfNow();
-    nests.update(world, frame, dt);
-    remains.update(world, frame);
-    prey.update(world, frame, dt, SC[SC_ANIM_CLOCK]);
+    if (perf.on) perfEnd('anim', a0);
+    // Overlays (skip empty subsystems so Map.values/forEach never allocate when unused).
+    const o0 = perf.on ? perfNow() : 0;
+    if (!hasActiveNests) {
+      for (let i = 0; i < world.chimps.length; i++) if (world.chimps[i].nest !== null) { hasActiveNests = true; break; }
+    }
+    if (hasActiveNests) nests.update(world, frame, dt);
+    if (!hasActiveRemains && world.deaths > 0) hasActiveRemains = true;
+    if (hasActiveRemains) remains.update(world, frame);
+    if (!hasActivePrey && world.prey.length > 0) hasActivePrey = true;
+    if (hasActivePrey) prey.update(world, frame, dt, SC[SC_ANIM_CLOCK]);
     social.updateAt(frame, animList, anims, SC, SC_DT);
-    fx.update(frame, world, anims, dt, animList);
-    selection.update(frame, anims, world, dt);
-    perfEnd('overlays', o0);
-    const l0 = perfNow();
+    fx.updateAt(frame, world, anims, SC, SC_DT, animList);
+    selection.update(frame, anims, world);
+    if (perf.on) perfEnd('overlays', o0);
+    const l0 = perf.on ? perfNow() : 0;
     labels.update(frame, animList, anims, world, cam, social.parties, social.pulse, wayOf);
-    perfEnd('labels', l0);
+    if (perf.on) perfEnd('labels', l0);
   }
   function stepAnimals(frame: CreatureFrame, cam: THREE.Camera, nOrder: number, viewH: number) {
     const camIsOrtho = !!(cam as THREE.OrthographicCamera).isOrthographicCamera;
@@ -4436,8 +4868,47 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const a = order[i];
       const carried = a.carry !== 0;
       const c = a.chimp;
-      if (now - a.ap.appearanceAt > 2 || a.ap.appearanceAt < 0) { updateAppearance(a); a.ap.appearanceAt = now; }
-      if (stateClock >= a.ap.stateAt) readState(a);
+      if (now - a.ap.appearanceAt > 2 || a.ap.appearanceAt < 0) {
+        const ca = a.ca;
+        const fur = c.appearance ? c.appearance.fur : ca.h1;
+        const light = c.appearance ? c.appearance.face : ca.h2;
+        const age = c.age ?? 20, inj = c.injury ?? 0;
+        if (ca.appAge !== age || ca.appInj !== inj || ca.appFur !== fur || ca.appFace !== light || ca.appStage !== c.stage || ca.appSex !== c.sex) updateAppearance(a);
+        a.ap.appearanceAt = now;
+      }
+      if (stateClock >= a.ap.stateAt) {
+        const tg = a.tg;
+        if (c.alive) {
+          if (debug.body || trackE) bodyChannels(c, debug.body ? debug.body(c) : bodyStateOf(world, c), world.time, tg);
+          else {
+            const h0 = c.hunger ?? 0.3, fill = 1 - (h0 < 0 ? 0 : h0 > 1 ? 1 : h0);
+            const gut = fill >= 0.7 ? (fill - 0.7) / 0.3 : (fill - 0.7) / 0.7;
+            const pregD = c.pregnancy ?? 0;
+            let preg = 0;
+            if (pregD > 0) { let pt = (pregD / 227 - 0.25) / 0.75; if (pt < 0) pt = 0; else if (pt > 1) pt = 1; preg = 0.8 * pt * pt * (3 - 2 * pt); }
+            const b0 = gut + preg; tg.belly = b0 < -1 ? -1 : b0 > 1.8 ? 1.8 : b0;
+            const hp = ((c.health ?? 1) - 0.9) / 0.5, f0 = (hp < -1 ? -1 : hp > 0 ? 0 : hp) + 0.5 * gut;
+            tg.flank = f0 < -1 ? -1 : f0 > 1 ? 1 : f0;
+            const sl0 = 1 - (c.energy ?? 1); tg.sleepy = sl0 < 0 ? 0 : sl0 > 1 ? 1 : sl0;
+            let lt = (tg.sleepy - 0.45) / 0.40; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
+            tg.lid = K_LID_MAX * lt * lt * (3 - 2 * lt);
+            let st = ((c.stress ?? 0) - 0.3) / 0.5; if (st < 0) st = 0; else if (st > 1) st = 1;
+            const aState = 0.6 * st * st * (3 - 2 * st);
+            const aFloor = c.mood === 'aggressive' ? 0.6 : c.mood === 'excited' ? 0.3 : 0;
+            const ar = aState > aFloor ? aState : aFloor;
+            tg.arousal = ar < 0 ? 0 : ar > 1 ? 1 : ar;
+            tg.fear = c.mood === 'fearful' && c.action !== 'alarm' ? 1 : 0;
+            const lc = c.lastConflict, hsl = lc && !lc.won ? world.time - lc.time : -1;
+            tg.scratch = 1 + 2 * tg.arousal + (hsl >= 0 && hsl < 10 / 60 ? 2.5 : 0);
+            let yt = (tg.sleepy - 0.35) / 0.50; if (yt < 0) yt = 0; else if (yt > 1) yt = 1;
+            tg.yawn = 1 + 6 * yt * yt * (3 - 2 * yt);
+          }
+        } else { tg.arousal = 0; tg.fear = 0; tg.lid = 0; tg.sleepy = 0; tg.scratch = 1; tg.yawn = 1; }
+        if (a.ap.stateAt < 0) { const ch = a.ch; ch.belly = tg.belly; ch.flank = tg.flank; ch.lid = tg.lid; ch.arousal = tg.arousal; ch.fear = tg.fear; }
+        let hs = Math.imul((a.slot | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(91 + 0x632be5ab, 0xc2b2ae35);
+        hs ^= hs >>> 15; hs = Math.imul(hs, 0x2c1b3c6d); hs ^= hs >>> 12; hs = Math.imul(hs, 0x297a2d39); hs ^= hs >>> 15;
+        a.ap.stateAt = stateClock + 0.8 + 0.4 * ((hs >>> 0) / 4294967296);
+      }
       if (!carried || a.carryBlend < 1) updateMotion(a);
       if (!c.alive || c.action === 'dead') {
         const since = c.deathTime != null ? world.time - c.deathTime : (Number.isNaN(a.ap.deadAt) ? (a.ap.deadAt = world.time, 0) : world.time - a.ap.deadAt);
@@ -4451,7 +4922,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       a.troopColor = troopColor.get(c.troopId) ?? '#cccccc';
       const s = a.morph.size;
       const vx = a.lastSkinFrame >= 0 ? a.bx : a.x, vz = a.lastSkinFrame >= 0 ? a.bz : a.z;
-      const sy = (a.lastSkinFrame >= 0 ? a.by : ctx.groundHeight(vx, vz)) + 0.5 * s;
+      let sy = 0;
+      if (a.lastSkinFrame >= 0) sy = a.by + 0.5 * s;
+      else sy = ctx.groundHeight(vx, vz) + 0.5 * s;
       let vis = a.fade < 0.999;
       if (vis) {
         const nr = -1.2 * s;
@@ -4470,8 +4943,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const plant = !carried && vis && c.alive && a.elevated < 0.5 && plantMinPx > 0 && a.px > plantMinPx;
       const interval = !vis ? 0.25 : plant || a.px > 60 ? 0 : a.px > 25 ? 1 / 30 : a.moving && a.lapse < 0.5 ? 1 / 20 : 1 / 12;
       a.poseAccum += dt;
-      const cut = frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry;
+      const cut = a.ap.cutFrame === frameNo || frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry;
       if (cut) {
+        a.ap.cutFrame = frameNo;
         a.headLag.valid = false; clearCover(a);
         clearRotInertia(a.rotInert); resetGaze(a.gaze); a.ap.gazeYawInit = false;
         a.cr.leapActive = false; land.depth[a.slot] = 0; land.t[a.slot] = 0; a.ca.gCacheEp = -1;
@@ -4506,11 +4980,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       writeParams(a);
     }
   }
-  function publishKinetic(frame: CreatureFrame, cam: THREE.Camera) {
+  function publishKinetic(frame: CreatureFrame, cam: THREE.Camera, usedPhaseA: boolean) {
     const dt = SC[SC_DT];
     const focalId = frame.heroHint ?? frame.selectedId ?? -1;
     const focalA = focalId >= 0 ? anims.get(focalId) : undefined;
-    snapIn.serial = frame.serial ?? frameNo;
+    snapIn.serial = usedPhaseA ? supportsSerial : (frame.serial ?? frameNo);
     snapIn.focalId = focalId;
     snapIn.focusX = frame.focusX !== undefined ? frame.focusX : focalA ? focalA.bx : cam.position.x;
     snapIn.focusZ = frame.focusZ !== undefined ? frame.focusZ : focalA ? focalA.bz : cam.position.z;
@@ -4524,22 +4998,24 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (row.id !== a.id) continue;
       let lMask = 0;
       for (let l = 0; l < 4; l++) {
-        if (a.locks[l].state === 1 || (a.cr.climbTree >= 0 && a.out.v[K_PI_CONTACT + l] > 0.5) || (a.cr.seated && l >= 2)) lMask |= 1 << l;
+        const groundStance = (a.ap.stanceMask & (1 << l)) !== 0 && a.locks[l].state === 1;
+        if (groundStance || (a.cr.climbTree >= 0 && a.out.v[K_PI_CONTACT + l] > 0.5) || (a.cr.seated && l >= 2)) lMask |= 1 << l;
       }
       let ev = 0;
       if (a.cr.landedFrame === frameNo) ev |= EVENT.landed;
       if (a.transfer.phase !== 'idle') ev |= EVENT.transferred;
-      if (a.clip === 'display' || a.clip === 'charge') ev |= EVENT.shake;
-      const dragging = a.cues.rain.active && a.out.propR === PROP.branch && !a.cues.released;
+      if (a.clip === 'display') ev |= EVENT.shake;
+      const dragging = a.cues.rain.active && a.out.propR === PROP.branch && !a.cues.released && a.ap.dragFrame === frameNo;
       if (dragging) ev |= EVENT.drag;
       if (a.clip === 'drum') ev |= EVENT.drum;
       if (a.clip === 'drink') ev |= EVENT.drink;
       if (a.cues.rain.active && a.cues.released) ev |= EVENT.release;
-      if (a.cues.impact.pending) ev |= EVENT.fruit;
       rowIn.slot = a.slot; rowIn.id = a.id; rowIn.hostTree = row.hostTree; rowIn.size = row.size;
       rowIn.carried = row.carried; rowIn.low = row.low; rowIn.ageS = row.ageS;
       rowIn.points = row.points; rowIn.relSize = a.morph.relSize; rowIn.dt = dt;
       rowIn.limbContactMask = lMask; rowIn.eventLevel = ev;
+      rowIn.cut = a.ap.cutFrame === frameNo;
+      rowIn.charging = a.clip === 'charge' || (a.clip === 'gallop' && a.role === 1);
       const perched = row.hostTree >= 0 && a.cr.onBranch;
       rowIn.branchSeed = perched ? a.id : -1;
       rowIn.branchU = perched ? a.branch.u : 0;
@@ -4555,11 +5031,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       emitWater(kinetic, a.slot);
       emitEventBursts(kinetic, a.slot);
       if (dragging) {
-        const d = a.cues.drop, len = 0.925 * a.morph.size, sc = kinetic.scratch;
+        const d = a.cues.drop, sc = kinetic.scratch;
         const spd = Math.sqrt(pub.vx * pub.vx + pub.vz * pub.vz);
-        sc[0] = d[0]; sc[1] = d[2]; sc[2] = d[0] + dragAxis.x * len; sc[3] = d[2] + dragAxis.z * len;
+        sc[0] = d[0]; sc[1] = d[2]; sc[2] = a.ap.dragTipX; sc[3] = a.ap.dragTipZ;
         sc[4] = pub.vx; sc[5] = pub.vz; sc[6] = 0.08 * a.morph.size; sc[7] = spd >= 1.5 ? 1 : spd / 1.5;
-        commitWake(kinetic, a.id, NO_LIMB);
+        commitSlotWake(kinetic, a.slot, NO_LIMB);
       }
     }
     finishSnapshot(kinetic);
@@ -4757,35 +5233,52 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     props.dispose(); selection.dispose(); social.dispose(); labels.dispose(); fx.dispose(); nests.dispose(); remains.dispose(); prey.dispose();
     picks.length = 0; anims.clear(); animList.length = 0;
   }
-  /** Phase A (E/1, GK-20): publish SupportLoads before EnvPasses.begin without running FK. */
+  /** Phase A (E/1, GK-20): resolve carry & transfer state once and publish SupportLoads before EnvPasses.begin without running FK. */
   function collectSupports(frame: CreatureFrame): SupportLoads {
     if (disposed) return kinetic.loads;
-    syncRoster();
-    const serial = frame.serial ?? (frameNo + 1);
+    beginFrameAndCarry(frame);
+    const serial = frame.serial ?? frameNo;
+    const dt = SC[SC_DT];
     beginLoads(kinetic, serial);
-    for (let i = 0; i < animList.length; i++) {
-      const a = animList[i];
-      riderKgArr[a.slot] = 0;
-      if (a.ap.appearanceAt < 0) { updateAppearance(a); a.ap.appearanceAt = frame.elapsed; }
-    }
+    for (let i = 0; i < animList.length; i++) riderKgArr[animList[i].slot] = 0;
     // Fold carried infants' mass onto their carrier (a carried infant publishes no support row of its own).
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
-      const mode = a.lastSkinFrame >= 0 ? a.carry : carryMode(a);
-      if (mode === 0 || a.carrierId < 0) continue;
+      if (a.carry === 0 || a.carrierId < 0) continue;
       const m = anims.get(a.carrierId);
       if (m) { const r = a.morph.relSize; riderKgArr[m.slot] += 45 * r * r * r; }
     }
+    const trunkKDecay = 1 - Math.exp(-5 * dt);
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
-      if (!a.chimp.alive || a.fade > 0.5) continue;
-      const mode = a.lastSkinFrame >= 0 ? a.carry : carryMode(a);
-      if (mode !== 0) continue;
+      a.ap.supTree0 = -1; a.ap.supLimb0 = -1; a.ap.supU0 = 0.5; a.ap.supW0 = 1;
+      a.ap.supTree1 = -1; a.ap.supLimb1 = -1; a.ap.supU1 = 0.5; a.ap.supW1 = 0;
+      if (!a.chimp.alive || a.fade > 0.5 || a.carry !== 0) continue;
+      const ySim = a.track.n > 0 ? a.track.y : (a.chimp.position[1] ?? 0);
+      const tree = ySim > 0.3 || a.elevated > 0.5 || a.transfer.tree >= 0 ? treeFor(a) : null;
+      const climbAct = a.chimp.action === 'climb';
+      const vy = Math.abs(a.track.vy) / 3600;
+      const nextOnTrunk = !!tree && ySim > 0.3 && !climbAct && vy > (a.onTrunk ? 0.4 : 1) * PATH_MOVING_MPS;
+      const nextTrunkK = ySim > 0.3
+        ? (nextOnTrunk && !(a.elevated > 0.5) && a.trunkK < 0.5 ? 1 : a.trunkK + ((nextOnTrunk ? 1 : 0) - a.trunkK) * trunkKDecay)
+        : 0;
+      let lt = (ySim - 0.3) / 0.7; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
+      const low = 1 - lt * lt * (3 - 2 * lt);
+      let kt = nextTrunkK; if (kt < 0) kt = 0; else if (kt > 1) kt = 1;
+      const ks = kt * kt * (3 - 2 * kt), kBark = ks > low ? ks : low;
+      const bark = !!tree && ySim > 0.3 && (climbAct || (nextTrunkK > 1e-3 && kBark > 0.5));
+      const seated = !!tree && ySim > 0.3 && !climbAct && !bark && a.cr.glide < 0.30 && nextTrunkK < 0.5 && !a.cr.clamber;
+      const tid = tree ? tree.id : a.transfer.tree;
+      const cut = a.ap.cutFrame === frameNo;
+      G_ARGS[0] = ySim;
+      const started = stepTransferStateAt(a, cut, bark, seated, tid);
+      a.ap.transferStepFrame = frameNo;
+      if (started) a.ap.transferStartFrame = frameNo;
       let tree0 = -1, limb0 = -1, u0 = 0.5, weight0 = 1;
       let tree1 = -1, limb1 = -1, u1 = 0.5, weight1 = 0;
       const tr = a.transfer;
       if (tr.phase !== 'idle' && tr.tree >= 0) {
-        const uTr = tr.duration > 1e-4 ? _clamp(tr.elapsed / tr.duration, 0, 1) : 1;
+        const uTr = tr.duration > 1e-4 ? (tr.elapsed < 0 ? 0 : tr.elapsed > tr.duration ? 1 : tr.elapsed / tr.duration) : 1;
         const wTo = uTr * uTr * (3 - 2 * uTr), wFrom = 1 - wTo;
         let bLimb = a.branch.limbIndex >= 0 ? a.branch.limbIndex : 0, bU = a.branch.u;
         if (ctx.limbInfo?.(tr.tree, a.id, LIMB_INFO_SCRATCH)) { bLimb = LIMB_INFO_SCRATCH.limbIndex; bU = LIMB_INFO_SCRATCH.u; }
@@ -4795,19 +5288,16 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (tr.to === 'branch' || tr.to === 'trunk') {
           tree1 = tr.tree; limb1 = tr.to === 'branch' ? bLimb : 0; u1 = tr.to === 'branch' ? bU : 0; weight1 = wTo;
         }
-      } else {
-        const ySim = a.track.n > 0 ? a.track.y : (a.chimp.position[1] ?? 0);
-        if (ySim > 0.3 || a.elevated > 0.5) {
-          const tree = treeFor(a);
-          if (tree) {
-            tree0 = tree.id;
-            const onBark = a.cr.climbTree >= 0 || a.onTrunk || a.chimp.action === 'climb';
-            if (onBark) { limb0 = 0; u0 = 0; }
-            else if (ctx.limbInfo?.(tree.id, a.id, LIMB_INFO_SCRATCH)) { limb0 = LIMB_INFO_SCRATCH.limbIndex; u0 = LIMB_INFO_SCRATCH.u; }
-            else { limb0 = a.branch.limbIndex >= 0 ? a.branch.limbIndex : 0; u0 = a.branch.u; }
-          }
+      } else if (ySim > 0.3 || a.elevated > 0.5) {
+        if (tree) {
+          tree0 = tree.id;
+          if (bark) { limb0 = 0; u0 = 0; }
+          else if (ctx.limbInfo?.(tree.id, a.id, LIMB_INFO_SCRATCH)) { limb0 = LIMB_INFO_SCRATCH.limbIndex; u0 = LIMB_INFO_SCRATCH.u; }
+          else { limb0 = a.branch.limbIndex >= 0 ? a.branch.limbIndex : 0; u0 = a.branch.u; }
         }
       }
+      a.ap.supTree0 = tree0; a.ap.supLimb0 = limb0; a.ap.supU0 = u0; a.ap.supW0 = weight0;
+      a.ap.supTree1 = tree1; a.ap.supLimb1 = limb1; a.ap.supU1 = u1; a.ap.supW1 = weight1;
       a.ap.supTree = tree0 >= 0 ? tree0 : tree1;
       a.ap.supLimb = tree0 >= 0 ? limb0 : limb1;
       a.ap.supU = tree0 >= 0 ? u0 : u1;
@@ -4827,7 +5317,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       publishSupport(kinetic, supIn);
     }
     supportsSerial = serial;
-    void supportsSerial;
+    phaseAPrepared = true;
+    phaseAFrame = frameNo;
     return kinetic.loads;
   }
   function getGroundContacts(out: Float32Array, max: number) {

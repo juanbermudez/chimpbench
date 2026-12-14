@@ -150,6 +150,7 @@ export function beginContactFrame(c: ContactCache, epoch: number, cut: boolean):
   return reset;
 }
 
+const P_HELD = 0, P_LOCKED = 1, P_REPLAN = 2, P_REJECT = 3;
 /**
  * A2 classification of d = surfaceY - unconstrainedTargetY for a body of the given size: PLANT.reject outside the
  * inclusive band [-0.60 s, +0.35 s], PLANT.replan inside it with |d| > 0.22 s, else PLANT.locked.
@@ -158,8 +159,8 @@ export function classifyPlant(d: number, size: number): number { DK[0] = d; DK[1
 /** classifyPlant on DK[0] (d) and DK[1] (size), so no double crosses the call. */
 function classifyK(): number {
   const d = DK[0], size = DK[1];
-  if (!(d >= PLANT_BELOW * size && d <= PLANT_ABOVE * size)) return PLANT.reject;
-  return (d < 0 ? -d : d) > PLANT_REPLAN * size ? PLANT.replan : PLANT.locked;
+  if (!(d >= PLANT_BELOW * size && d <= PLANT_ABOVE * size)) return P_REJECT;
+  return (d < 0 ? -d : d) > PLANT_REPLAN * size ? P_REPLAN : P_LOCKED;
 }
 const DK = new Float64Array(2);
 
@@ -167,11 +168,11 @@ const DK = new Float64Array(2);
 function probe(c: ContactCache, l: number, g: GroundQueries, surf: ContactSurface): number {
   const s = c.s, o = l * CS_STRIDE, t = l * 3;
   const hit = g.contactSurfaceAt ? g.contactSurfaceAt(c.tgt, t, surf) : g.contactSurface(c.tgt[t], c.tgt[t + 2], surf);
-  if (!hit) { s[o + CS.d] = NaN; s[o + CS.status] = PLANT.reject; return PLANT.reject; }
-  const d = surf.y - c.tgt[t + 1];
-  DK[0] = d; DK[1] = c.io[FRAME.size];
-  const code = classifyK();
-  s[o + CS.d] = d; s[o + CS.status] = code; s[o + CS.replan] = code === PLANT.replan ? 1 : 0;
+  if (!hit) { s[o + 10] = NaN; s[o + 11] = P_REJECT; return P_REJECT; }
+  const d = surf.y - c.tgt[t + 1], size = c.io[0];
+  const code = !(d >= PLANT_BELOW * size && d <= PLANT_ABOVE * size) ? P_REJECT
+    : (d < 0 ? -d : d) > PLANT_REPLAN * size ? P_REPLAN : P_LOCKED;
+  s[o + 10] = d; s[o + 11] = code; s[o + 9] = code === P_REPLAN ? 1 : 0;
   return code;
 }
 
@@ -180,7 +181,7 @@ function probe(c: ContactCache, l: number, g: GroundQueries, surf: ContactSurfac
  * when |d| > 0.22 s (the swing should re-plan its height). An established lock is left alone (PLANT.held).
  */
 export function predictTouchdown(c: ContactCache, l: number, g: GroundQueries, surf: ContactSurface): number {
-  if (c.s[l * CS_STRIDE + CS.locked]) return PLANT.held;
+  if (c.s[l * CS_STRIDE]) return P_HELD;
   return probe(c, l, g, surf);
 }
 
@@ -192,13 +193,13 @@ export function predictTouchdown(c: ContactCache, l: number, g: GroundQueries, s
  */
 export function plantLimb(c: ContactCache, l: number, g: GroundQueries, surf: ContactSurface): number {
   const s = c.s, o = l * CS_STRIDE, t = l * 3;
-  if (s[o + CS.locked]) { s[o + CS.status] = PLANT.held; return PLANT.held; }
+  if (s[o]) { s[o + 11] = P_HELD; return P_HELD; }
   const code = probe(c, l, g, surf);
-  if (code === PLANT.reject) return code;
-  s[o + CS.locked] = 1;
-  s[o + CS.x] = c.tgt[t]; s[o + CS.y] = surf.y; s[o + CS.z] = c.tgt[t + 2];
-  s[o + CS.objectId] = surf.objectId; s[o + CS.kind] = surf.kind;
-  s[o + CS.waterY] = surf.waterY; s[o + CS.solidY] = surf.solidY;
+  if (code === P_REJECT) return code;
+  s[o] = 1;
+  s[o + 1] = c.tgt[t]; s[o + 2] = surf.y; s[o + 3] = c.tgt[t + 2];
+  s[o + 7] = surf.objectId; s[o + 8] = surf.kind;
+  s[o + 12] = surf.waterY; s[o + 13] = surf.solidY;
   limitNormal(s, o, surf);
   return code;
 }

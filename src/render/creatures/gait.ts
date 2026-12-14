@@ -78,6 +78,14 @@ export function solveClimb(spec: GaitSpec, v: number, prev: Regime, out: GaitSol
   else { out.regime = Regime.natural; out.f = f; }
   return out;
 }
+/** Allocation-free solveClimb: reads v from args[0] (GP-1). */
+export function solveClimbAt(spec: GaitSpec, args: Float64Array, prev: Regime, out: GaitSolve): void {
+  const v = args[0];
+  const f = (v < 0 ? -v : v) / spec.strideMax;
+  out.stride = spec.strideMax;
+  if (f > (prev === 2 ? spec.fCap * 0.88 : spec.fCap)) { out.regime = 2; out.f = spec.fCap; }
+  else { out.regime = 0; out.f = f; }
+}
 
 /** Advances a gait phase by distance d (body lengths) for a stride; in time-lapse by cadence × time instead. */
 export function advancePhase(phase: number, d: number, g: GaitSolve, dt: number): number {
