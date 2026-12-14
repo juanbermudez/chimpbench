@@ -4,6 +4,7 @@ import { cachedMember, membersOf, type SourceInput } from './kibale-intake.ts';
 import { seeded } from './kibale-botany.ts';
 import { clamp, mix, type Vec3 } from './pack-glb.ts';
 import { byte, downsample, image, linear, mipChain, readScan, srgb, type Image, type Pyramid, type TextureRecipe } from './pack-textures.ts';
+import { isYellow } from './texture-quality.ts';
 import type { Tools } from './verify.ts';
 
 type Surface = [name: string, source: string, secondary: string | null, weight: number, repeatM: number,
@@ -25,7 +26,35 @@ export interface SurfaceInput {
   pagesFileMaxBytes: number;
 }
 
-export interface TextureJob { row: TextureRecipe; pyramid: Pyramid[]; tier: 1 | 2; group: string }
+export interface TextureJob {
+  row: TextureRecipe;
+  pyramid: Pyramid[];
+  tier: 1 | 2;
+  group: string;
+  litter?: number;
+  masks?: Pyramid[];
+  grade?: Vec3[];
+}
+
+export function textureRows(input: SurfaceInput) {
+  return input.textures.flatMap((row, index) => {
+    const [stem] = row;
+    const tier: 1 | 2 = index < 6 ? 1 : 2;
+    const make = (id: string, group: string, layers: number[]) => ({
+      row: [id, row[1], row[2], row[3], row[4], row[5], row[6]] as TextureRecipe, group, layers, tier,
+    });
+    if (stem.includes('{pair}')) return Object.entries(input.hotPairs)
+      .map(([key, layers]) => make(stem.replace('{pair}', key), `ground-${key}`, layers));
+    if (stem.includes('{id}')) return input.woodStone
+      .map(([key], index) => make(stem.replace('{id}', key), `wood-${key}`, [index]));
+    if (stem.startsWith('ground_')) return [make(stem, 'ground', input.ground.map((_, i) => i))];
+    if (stem.startsWith('woodstone_')) return [make(stem, 'woodstone', input.woodStone.map((_, i) => i))];
+    if (stem.startsWith('leaf_')) return [make(stem, tier === 1 ? 'leaf' : 'leaf-hot', [0])];
+    if (stem.startsWith('crown_')) return [make(stem, stem.startsWith('crown_384_') ? 'crown-high' : 'crown-smooth',
+      Array.from({ length: row[1] }, (_, i) => i))];
+    throw new Error(`Unrecognized texture recipe: ${stem}`);
+  });
+}
 const size = 2048;
 const pixels = size * size;
 const mask = size - 1;
@@ -147,7 +176,44 @@ function sourceColor(source: Prepared, x: number, y: number, result: Float32Arra
 
 const normalX = (scan: Scan, offset: number) => scan.pixels[offset] / 32767.5 - 1;
 
-function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
+function desaturateLitter(r: number, g: number, b: number, guard = false): Vec3 {
+  const [R, G, B] = [srgb(r), srgb(g), srgb(b)];
+  if (!isYellow(R, G, B) && !(guard && isYellow(R + .011, G - .006, Math.max(0, B - .012)))) return [r, g, b];
+  const luminance = rgb(r, g, b);
+  const maximum = Math.max(R, G, B);
+  const reduced = [R, G, B].map(channel => linear(mix(maximum, channel, .35)));
+  const scale = luminance / Math.max(.0001, rgb(reduced[0], reduced[1], reduced[2]));
+  const tint: Vec3 = [1.52, .88, .59];
+  const umber = luminance / rgb(...tint);
+  return [mix(reduced[0] * scale, tint[0] * umber, .75),
+    mix(reduced[1] * scale, tint[1] * umber, .75),
+    mix(reduced[2] * scale, tint[2] * umber, .75)];
+}
+
+function filterNormalFootprint(texture: Image, height: Float32Array, strength: number) {
+  const data = texture.pixels;
+  const original = data.slice();
+  const samples = [-size, -1, 1, size];
+  for (let i = 0; i < pixels; i++) {
+    const center = i * 4;
+    let weight = 2, x = 2 * original[center], y = 2 * original[center + 1], ao = 2 * original[center + 3];
+    for (const delta of samples) {
+      const j = Math.abs(delta) === 1 ? (i & ~mask) | ((i + delta) & mask) : (i + delta) & (pixels - 1);
+      const offset = j * 4;
+      const w = 1 / (1 + 8 * Math.abs(height[i] - height[j]));
+      x += w * original[offset]; y += w * original[offset + 1]; ao += w * original[offset + 3];
+      weight += w;
+    }
+    const nx = x / weight / 127.5 - 1, ny = y / weight / 127.5 - 1;
+    const variance = Math.max(0, (original[center] - x / weight) ** 2 + (original[center + 1] - y / weight) ** 2) / 16384;
+    data[center] = byte(.5 + .5 * nx * strength);
+    data[center + 1] = byte(.5 + .5 * ny * strength);
+    data[center + 2] = byte(Math.sqrt(clamp((original[center + 2] / 255) ** 2 + .65 * variance)));
+    data[center + 3] = Math.round(mix(224, ao / weight, .92));
+  }
+}
+
+function grade(row: Surface, primary: Prepared, secondary: Prepared | undefined, stamp: Image) {
   const [name, , , secondaryWeight, , target, dry, , , relief] = row;
   const color = new Float32Array(pixels * 3);
   const rough = new Float32Array(pixels);
@@ -155,11 +221,13 @@ function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
   const nr = image(size);
   const ah = image(size);
   const p = new Float32Array(3), q = new Float32Array(3);
+  const mutedMud = name === 'mud' ? blur(primary.disp, 12) : undefined;
   const distribution = Array.from({ length: 4 }, () => new Uint32Array(lutSize));
   const ridgeRng = seeded('roots', 0, 'surface');
   const ridges = Array.from({ length: 6 }, (_, i) => ({
     row: i / 6 + ridgeRng() * 0.065, phase: ridgeRng() * Math.PI * 2,
     spread: mix(0.008, 0.026, ridgeRng()) / row[4], height: mix(4, 12, ridgeRng()) / relief,
+    fork: mix(.22, .66, ridgeRng()), sway: mix(.035, .09, ridgeRng()),
   }));
   const litterRng = seeded('litter', 0, 'scatter');
   const litter = Array.from({ length: Math.round(18 * row[4] ** 2) }, () => ({
@@ -172,8 +240,14 @@ function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
     let root = 0;
     if (name === 'roots') for (const ridge of ridges) {
       const center = ridge.row + 0.036 * Math.sin(x / size * Math.PI * 2 + ridge.phase);
+      const progress = x / size;
+      const fork = Math.sin(Math.PI * clamp((progress - ridge.fork) / (1 - ridge.fork)));
       const distance = y / size - center;
-      root = Math.max(root, ridge.height * Math.exp(-0.5 * ((distance - Math.round(distance)) / ridge.spread) ** 2));
+      const trunk = (distance - Math.round(distance)) / ridge.spread;
+      const split = distance - fork * ridge.sway;
+      const branch = (split - Math.round(split)) / (.62 * ridge.spread);
+      root = Math.max(root, ridge.height * Math.exp(-.5 * trunk ** 2),
+        ridge.height * fork * .72 * Math.exp(-.5 * branch ** 2));
     }
     const weight = name === 'roots' ? secondaryWeight * clamp(root * 2.1) : secondaryWeight;
     sourceColor(primary, x, y, p);
@@ -184,19 +258,26 @@ function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
       const dx = x0 - Math.round(x0), dy = y0 - Math.round(y0);
       const axial = (dx * shape.cos + dy * shape.sin) * 2 / shape.length;
       const across = (-dx * shape.sin + dy * shape.cos) * 6 / shape.length;
-      leaf = Math.max(leaf, clamp((1 - axial * axial - Math.abs(across)) * 8));
+      if (Math.abs(axial) >= 1 || Math.abs(across) >= 1) continue;
+      const sx = Math.floor((across + 1) * stamp.width / 8), sy = Math.floor((1 - axial) * stamp.height / 4);
+      leaf = Math.max(leaf, stamp.pixels[4 * ((stamp.height / 2 + sy) * stamp.width + stamp.width * .75 + sx) + 3] / 255);
     }
     const lum = rgb(p[0], p[1], p[2]);
-    const tint = name === 'litter' && p[0] > p[1] && p[1] > 1.4 * p[2] ? 0.65 : 0;
+    const mudLeaf = mutedMud ? clamp((p[0] - p[2]) * 8) * clamp((lum - .07) * 11) : 0;
+    const sample: Vec3 = [0, 0, 0];
     for (let lane = 0; lane < 3; lane++) {
       let value = mix(p[lane], name === 'moss' && secondary ? p[lane] + q[lane] *
         (1 - Math.exp(secondary.local[j] - secondary.exposure)) : q[lane], weight);
-      if (tint) value = mix(value, lum * [1.26, 0.86, 0.55][lane], tint);
+      if (mudLeaf) value = mix(value, lum * [1.19, .92, .76][lane], mudLeaf * .82);
       if (leaf) value *= 1 + leaf * [0.08, -0.09, -0.20][lane];
       if (name === 'laterite') value = Math.min(value, lum > 0.35 ? 0.34 : 1);
       if (name === 'pale' && Math.sin(x * 0.057) * Math.sin(y * 0.109) > 0.994) value *= 0.82;
-      color[i * 3 + lane] = value;
-      distribution[lane][Math.round(clamp(value) * (lutSize - 1))]++;
+      sample[lane] = value;
+    }
+    const corrected = name === 'litter' ? desaturateLitter(...sample) : sample;
+    for (let lane = 0; lane < 3; lane++) {
+      color[i * 3 + lane] = corrected[lane];
+      distribution[lane][Math.round(clamp(corrected[lane]) * (lutSize - 1))]++;
     }
     const a = pixelOffset(primary.normal, x, y);
     let nx = normalX(primary.normal, a), ny = normalX(primary.normal, a + 1);
@@ -209,6 +290,7 @@ function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
       ao = mix(ao, secondary.aoValues[j], weight);
       h = mix(h, secondary.disp[j], weight);
     }
+    if (mutedMud) h = mix(h, mutedMud[i], mudLeaf);
     rough[i] = r;
     distribution[3][Math.round(clamp(r) * (lutSize - 1))]++;
     heights[i] = clamp(h * (1 - 0.35 * root) + 0.62 * root + 0.065 * leaf);
@@ -218,12 +300,13 @@ function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
     nr.pixels[i * 4 + 3] = byte(ao);
   }
   const medians = distribution.map(buckets => percentile(buckets, 0.5));
-  const filteredHeight = name === 'laterite' || name === 'mud' ? blur(heights, 8) : undefined;
+  const filteredHeight = ['laterite', 'mud', 'litter', 'pale'].includes(name) ? blur(heights, 8) : undefined;
   for (let i = 0; i < pixels; i++) {
     for (let lane = 0; lane < 3; lane++) ah.pixels[i * 4 + lane] =
-      byte(srgb(clamp(target[lane] + 0.85 * (color[i * 3 + lane] - medians[lane]), 0.03, 0.75)));
-    const height = filteredHeight ? mix(heights[i], filteredHeight[i], 0.75) : heights[i];
-    ah.pixels[i * 4 + 3] = byte(filteredHeight ? mix(0.5, height, 0.77) : height);
+      byte(srgb(clamp(target[lane] + 0.85 * (color[i * 3 + lane] - medians[lane]), 0.038, 0.71)));
+    const height = filteredHeight ? mix(heights[i], filteredHeight[i], 0.68) : heights[i];
+    const damping = name === 'litter' || name === 'pale' ? .68 : .77;
+    ah.pixels[i * 4 + 3] = byte(filteredHeight ? mix(0.5, height, damping) : height);
     nr.pixels[i * 4 + 2] = byte(clamp(dry + clamp(rough[i] - medians[3], -0.13, 0.13), 0.35, 0.97));
     if (name === 'roots') {
       const x = i & mask;
@@ -246,12 +329,33 @@ function grade(row: Surface, primary: Prepared, secondary?: Prepared) {
     for (let c = 0; c < 3; c++) projected[c][reference.pixels[i + c]]++;
   }
   const shift = projected.map((bins, c) => clamp(target[c] - linear(percentile(bins, 0.5)), -0.018, 0.018));
-  const adjust = shift.map(offset => Uint8Array.from({ length: 256 }, (_, i) =>
-    byte(srgb(clamp(linear(i / 255) + offset, 0.03, 0.75)))));
+  const adjust = shift.map((offset, channel) => Uint8Array.from({ length: 256 }, (_, i) => {
+    const mossBlue = name === 'moss' && channel === 2;
+    const floor = mossBlue ? .066 : .061;
+    const pivot = Math.max(.061,target[channel]);
+    const slope = mix(.25,1,clamp((target[channel]-.05)/.075));
+    const value = linear(i/255)+offset;
+    return byte(srgb(clamp(value > pivot ? mix(pivot,value,slope) : value,floor,.66)));
+  }));
   for (let i = 0; i < ah.pixels.length; i += 4) {
     for (let c = 0; c < 3; c++) ah.pixels[i + c] = adjust[c][ah.pixels[i + c]];
   }
-  return { AH: mipChain(ah, 'AH', 12), NR: mipChain(nr, 'NR', 12) };
+  if (name === 'litter') for (let i = 0; i < ah.pixels.length; i += 4) {
+    const corrected = desaturateLitter(linear(ah.pixels[i]/255), linear(ah.pixels[i+1]/255), linear(ah.pixels[i+2]/255), true);
+    for (let c = 0; c < 3; c++) ah.pixels[i+c] = byte(srgb(clamp(corrected[c], .061, .66)));
+  }
+  const strength = ({ gravel: .83, laterite: .49, roots: .53, mud: .73, pale: .73 } as Record<string, number>)[name];
+  if (strength) filterNormalFootprint(nr, heights, strength);
+  const albedo = mipChain(ah, 'AH', 12);
+  if (name === 'moss') {
+    // The 512 px footprint needs an inward blue guard for BasisLZ. Recenter
+    // the lower-contrast 256 px footprint before generating the coarser mips.
+    const footprint = albedo[3];
+    const floor = byte(srgb(.055));
+    for (let i=2;i<footprint.pixels.length;i+=4) footprint.pixels[i] = Math.max(floor,footprint.pixels[i]-4);
+    albedo.splice(3,9,...mipChain(footprint,'AH',9));
+  }
+  return { AH: albedo, NR: mipChain(nr, 'NR', 12) };
 }
 
 function fernIsland(scan: Scan) {
@@ -261,7 +365,7 @@ function fernIsland(scan: Scan) {
     if (Math.abs(x - half) > 8 && scalar(scan, x * 4, y * 4) > 0.5) alpha[y * side + x] = 1;
   }
   const queue = new Int32Array(side * side);
-  let bestCount = 0, best = [0, 0, side, side];
+  let bestCount = 0, best = [0, 0, side, side], component = new Int32Array();
   for (let start = 0; start < alpha.length; start++) {
     if (!alpha[start]) continue;
     alpha[start] = 0;
@@ -280,10 +384,67 @@ function fernIsland(scan: Scan) {
     if (end > bestCount && w >= 4 && h >= 4 && w * h < side * side / 7) {
       bestCount = end;
       best = bounds;
+      component = queue.slice(0, end);
     }
   }
   invariant(bestCount > 0, 'No isolated fern pinna');
-  return best.map(value => value * 4);
+  const support = new Uint8Array(side * side);
+  for (const index of component) support[index] = 1;
+  return { box: best.map(value => value * 4), contains: (x: number, y: number) => support[(y >> 2) * side + (x >> 2)] === 1 };
+}
+
+function dilateLeaf(atlas: Image, left: number, top: number, w: number, h: number) {
+  const distance = new Int8Array(w*h).fill(-1);
+  const queue = new Int32Array(w*h);
+  const offset = (i: number) => ((top + Math.floor(i / w)) * atlas.width + left + i % w) * 4;
+  let end = 0;
+  for (let i = 0; i < distance.length; i++) if (atlas.pixels[offset(i)+3] >= 128) {
+    distance[i] = 0;
+    queue[end++] = i;
+  }
+  for (let cursor = 0; cursor < end; cursor++) {
+    const i = queue[cursor], x = i % w;
+    if (distance[i] === 16) continue;
+    for (const j of [x ? i-1 : -1, x < w-1 ? i+1 : -1, i-w, i+w]) {
+      if (distance[j] !== -1) continue;
+      distance[j] = distance[i] + 1;
+      queue[end++] = j;
+      atlas.pixels.copyWithin(offset(j), offset(i), offset(i)+3);
+    }
+  }
+}
+
+function conservativeHull(atlas: Image, left: number, top: number, w: number, h: number) {
+  const axes = Array.from({ length: 16 }, (_, i) => {
+    const angle = i * Math.PI / 8;
+    return [Math.cos(angle), Math.sin(angle)];
+  });
+  const bounds = axes.map(() => -Infinity);
+  for (let y = 0; y < h; y++) for (let sign = 0; sign < 2; sign++) {
+    for (let step = 0; step < w; step++) {
+      const x = sign ? w-1-step : step;
+      if (atlas.pixels[4 * ((top+y)*atlas.width + left+x)+3] < 128) continue;
+      axes.forEach(([a,b], i) => {
+        const codecMargin = 2 * Math.hypot(a/w,b/h);
+        bounds[i] = Math.max(bounds[i], a*(x+.5)/w + b*(y+.5)/h + codecMargin);
+      });
+      break;
+    }
+  }
+  invariant(bounds.every(Number.isFinite), 'Empty leaf contour');
+  let polygon = [[0,0],[1,0],[1,1],[0,1]];
+  for (const [i,[a,b]] of axes.entries()) {
+    const clipped = [];
+    for (let j = 0; j < polygon.length; j++) {
+      const p = polygon[j], q = polygon[(j+1)%polygon.length];
+      const f = a*p[0] + b*p[1] - bounds[i], g = a*q[0] + b*q[1] - bounds[i];
+      if (f <= 0) clipped.push(p);
+      if ((f <= 0) !== (g <= 0)) clipped.push([mix(p[0],q[0],f/(f-g)),mix(p[1],q[1],f/(f-g))]);
+    }
+    polygon = clipped;
+  }
+  invariant(polygon.length <= 16, 'Leaf hull cannot exceed 16 vertices');
+  return polygon;
 }
 
 const bladeWidths = [0.74, 0.52, 0.63, 0.50, 0.82, 0.60, 0.40, 0.59];
@@ -291,20 +452,14 @@ const bladeWidths = [0.74, 0.52, 0.63, 0.50, 0.82, 0.60, 0.40, 0.59];
 function atlas(scans: Scans) {
   invariant(scans.alpha, 'Missing fern coverage');
   const ac = image(size), nt = image(size);
-  const box = fernIsland(scans.alpha);
+  const island = fernIsland(scans.alpha);
+  const { box } = island;
   const hulls: number[][][] = [];
   for (let cell = 0; cell < 8; cell++) {
     const w = 512, h = 1024;
     const startX = (cell % 4) * w, startY = (cell >> 2) * h;
     const base = cell === 1 ? [0.045, 0.096, 0.032] : cell === 7 ? [0.139, 0.089, 0.033] : [0.065, 0.155, 0.041];
     const width = bladeWidths[cell];
-    const hull = [[0.5, 0.94]];
-    for (const sign of [1, -1]) {
-      const steps = sign > 0 ? [0.12, 0.30, 0.50, 0.70, 0.88] : [0.88, 0.70, 0.50, 0.30, 0.12];
-      for (const t of steps) hull.push([0.5 + sign * width * 0.5 * Math.sin(Math.PI * t) ** 0.86, 0.94 - t * 0.86]);
-      if (sign > 0) hull.push([0.5, 0.08]);
-    }
-    hulls.push(hull);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const t = (0.94 - (y + 0.5) / h) / 0.86;
       const side = (x + 0.5) / w - 0.5;
@@ -329,7 +484,7 @@ function atlas(scans: Scans) {
           nx = mix(nx, normalX(scans.normal, source), 0.64);
           ny = mix(ny, normalX(scans.normal, source + 1), 0.64);
         }
-        coverage *= 0.88 + 0.12 * alpha;
+        coverage = x >= 16 && x < w - 16 && y >= 16 && y < h - 16 && island.contains(sx, sy) ? alpha : 0;
       }
       const i = ((startY + y) * size + startX + x) * 4;
       ac.pixels[i] = byte(srgb(base[0] * gain));
@@ -341,6 +496,8 @@ function atlas(scans: Scans) {
       nt.pixels[i + 2] = byte(0.37 + 0.25 * midrib + 0.04 * veins);
       nt.pixels[i + 3] = byte(0.57 + 0.07 * (cell % 3) - 0.08 * midrib);
     }
+    dilateLeaf(ac, startX, startY, w, h);
+    hulls.push(conservativeHull(ac, startX, startY, w, h));
   }
   return { AC: mipChain(ac, 'AC', 12, [4, 2]), NT: mipChain(nt, 'NT', 12), hulls, fernRegion: box };
 }
@@ -372,15 +529,16 @@ export async function surfaceJobs(input: SurfaceInput, sources: SourceInput, too
     prepared.set(id, next);
     return next;
   }
+  const leaf = atlas(await scans('fern_02'));
+  const stamp = leaf.AC[2];
   async function materials(rows: Surface[]) {
     const output: ReturnType<typeof grade>[] = [];
-    for (const row of rows) output.push(grade(row, await surface(row[1]), row[2] ? await surface(row[2]) : undefined));
+    for (const row of rows) output.push(grade(row, await surface(row[1]), row[2] ? await surface(row[2]) : undefined, stamp));
     return output;
   }
   const ground = await materials(input.ground);
   const wood = await materials(input.woodStone);
   prepared.clear();
-  const leaf = atlas(await scans('fern_02'));
   const jobs: TextureJob[] = [];
 
   function add(row: TextureRecipe, pyramids: Pyramid[], tier: 1 | 2, group: string) {
@@ -388,27 +546,32 @@ export async function surfaceJobs(input: SurfaceInput, sources: SourceInput, too
     invariant(Number.isInteger(first), 'Expected a power-of-two surface size');
     jobs.push({ row, pyramid: pyramids.map(chain => chain.slice(first, first + row[3])), tier, group });
   }
-  input.textures.forEach((row, index) => {
+  for (const { row, tier, group, layers } of textureRows(input)) {
     const [stem, , , , channels] = row;
-    if (stem.startsWith('crown_')) return;
-    const tier = index < 6 ? 1 : 2;
-    if (channels === 'AC' || channels === 'NT') {
-      add(row, [leaf[channels]], tier, tier === 1 ? 'leaf' : 'leaf-hot');
-    } else if (channels === 'AH' || channels === 'NR') {
-      if (stem.includes('{pair}')) {
-        for (const [name, layers] of Object.entries(input.hotPairs)) {
-          add([stem.replace('{pair}', name), ...row.slice(1)] as TextureRecipe,
-            layers.map(layer => ground[layer][channels]), tier, `ground-${name}`);
-        }
-      } else if (stem.includes('{id}')) {
-        input.woodStone.forEach(([name], layer) => add([stem.replace('{id}', name), ...row.slice(1)] as TextureRecipe,
-          [wood[layer][channels]], tier, `wood-${name}`));
-      } else {
-        const groundRow = stem.startsWith('ground_');
-        add(row, (groundRow ? ground : wood).map(material => material[channels]), tier, groundRow ? 'ground' : 'woodstone');
+    if (stem.startsWith('crown_')) continue;
+    if (channels === 'AC' || channels === 'NT') add(row, [leaf[channels]], tier, group);
+    else if (channels === 'AH' || channels === 'NR') {
+      const groundMap = group.startsWith('ground');
+      add(row, layers.map(index => (groundMap ? ground : wood)[index][channels]), tier, group);
+      const job = jobs[jobs.length-1];
+      if (groundMap && channels === 'AH' && layers.includes(0)) job.litter = layers.indexOf(0);
+      if (stem === 'ground_512_ah' || stem === 'woodstone_512_ah') {
+        job.grade = layers.map(index => (groundMap ? input.ground : input.woodStone)[index][5]);
+        const firstCoarseMip = groundMap ? 4 : 2;
+        // Preserve each layer's mean as fine relief fades out over the cold mip footprints.
+        job.pyramid = job.pyramid.map(chain => chain.map((mip, level) => {
+          if (level < firstCoarseMip) return mip;
+          const output = image(mip.width,mip.height);
+          output.pixels.set(mip.pixels);
+          let sum = 0;
+          for (let i=3;i<mip.pixels.length;i+=4) sum += mip.pixels[i];
+          const mean = sum/(mip.width*mip.height);
+          for (let i=3;i<mip.pixels.length;i+=4) output.pixels[i] = Math.round(mix(mean,mip.pixels[i],.42));
+          return output;
+        }));
       }
     }
-  });
+  }
   return {
     jobs, metadata: {
       version: 1, ground: input.ground.map(([id, , , , repeatM, , dry, wet, pore, reliefMm]) =>

@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { copyFileSync, mkdirSync, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
-import { invariant, runTool, sha256 } from './canonical.ts';
+import { directRun, invariant, runTool, sha256 } from './canonical.ts';
 
 export const pagesLimit = 26_214_400;
 export const geometryLimit = 2_621_440;
@@ -100,3 +100,37 @@ export function checkTree(directory: string, { pagesStaging = false } = {}) {
   }
   return { files: files.length - excluded.length, bytes, largest, excluded };
 }
+
+export function stagePagesBuild(source: string, destination: string, builtAfter: number, entrypoints = ['index.html']) {
+  invariant(Number.isFinite(builtAfter) && builtAfter > 0 && !existsSync(destination), 'Delivery staging requires a build timestamp and fresh destination');
+  invariant(entrypoints.length > 0 && entrypoints.every(file => /^(?:[a-z0-9-]+\/)*[a-z0-9-]+\.html$/.test(file)),
+    'Delivery staging requires relative HTML entrypoints');
+  for (const file of entrypoints) {
+    const entry = join(source, file);
+    invariant(existsSync(entry) && statSync(entry).isFile() && statSync(entry).mtimeMs >= builtAfter,
+      `Missing or stale build entrypoint: ${entry}`);
+  }
+  const raw = checkTree(source, { pagesStaging: true });
+  invariant(raw.files > 0 && raw.excluded.length === 1, `Expected the single S3.2 exclusion in ${source}`);
+  const excluded = new Set(raw.excluded.map(entry => entry.file));
+  const files = walkFiles(source);
+  mkdirSync(destination);
+  for (const path of files) {
+    const file = relative(source, path);
+    if (excluded.has(file)) continue;
+    const output = join(destination, file);
+    mkdirSync(dirname(output), { recursive: true });
+    copyFileSync(path, output);
+  }
+  const staged = checkTree(destination);
+  invariant(staged.files === raw.files && staged.bytes === raw.bytes &&
+    [...excluded].every(file => !existsSync(join(destination, file))) &&
+    entrypoints.every(file => existsSync(join(destination, file))), 'Pages staging differs from validated files');
+  return { ...staged, excluded: raw.excluded };
+}
+
+directRun(import.meta.url, () => {
+  const [source, destination, builtAfter, ...entrypoints] = process.argv.slice(2);
+  invariant(source && destination && builtAfter, 'Usage: verify.ts BUILD_DIRECTORY STAGING_DIRECTORY BUILD_START_MS [HTML_ENTRYPOINT...]');
+  console.log(JSON.stringify(stagePagesBuild(source, destination, Number(builtAfter), entrypoints.length ? entrypoints : ['index.html'])));
+});

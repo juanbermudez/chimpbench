@@ -1,27 +1,34 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { DataUtils, Euler, Matrix4, Mesh, Quaternion, Vector3 } from 'three';
+import { runInNewContext } from 'node:vm';
+import { createRequire } from 'node:module';
+import { TextDecoder, TextEncoder } from 'node:util';
+import { DataUtils, Euler, Matrix4, Mesh, Quaternion, SkinnedMesh, Triangle, Vector3 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+import * as MikkTSpace from 'three/addons/libs/mikktspace.module.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { build as viteBuild } from 'vite';
 import { assetUrls } from '../src/render/assets/urls.generated.ts';
-import { budgets, urlTable, type AssetManifest } from '../scripts/assets/build.ts';
+import { budgets, expandManifest, legacyHeroId, packedAsset, publish, urlTable, verifyFragments, verifyViewBudgets, type AssetEntry, type AssetManifest, type PackFragment } from '../scripts/assets/build.ts';
 import { canonical, readJson, runTool, sha256 } from '../scripts/assets/canonical.ts';
 import { seeded } from '../scripts/assets/kibale-botany.ts';
-import { validateRecipes, meshAssets, type MeshInput } from '../scripts/assets/kibale-build.ts';
-import { octDirection } from '../scripts/assets/kibale-impostors.ts';
+import { validateRecipes, fruitJob, meshAssets, type MeshInput } from '../scripts/assets/kibale-build.ts';
+import { measureBoughHandoffs } from '../scripts/assets/geometry-quality.ts';
+import { impostorJobs, octDirection } from '../scripts/assets/kibale-impostors.ts';
 import { cachedMember, membersOf, selectedZipMembers, validateSourceInput, verifyMember, type SourceInput } from '../scripts/assets/kibale-intake.ts';
 import { lightingBytes, radianceSH } from '../scripts/assets/kibale-lighting.ts';
 import { fruitColors } from '../scripts/assets/kibale-props.ts';
-import type { SurfaceInput } from '../scripts/assets/kibale-surfaces.ts';
-import { cross, dot, meshExtensions, readGlb, sub, type DrawRange, type Vec3 } from '../scripts/assets/pack-glb.ts';
-import { decodeWebp, image, inspectKtx, linear, mipChain, packTexture } from '../scripts/assets/pack-textures.ts';
-import { checkTree, defaultCache, geometryLimit, pagesLimit, toolchainHash, verifyDigest, verifyTools, walkFiles, withinBytes } from '../scripts/assets/verify.ts';
+import { surfaceJobs, textureRows, type SurfaceInput } from '../scripts/assets/kibale-surfaces.ts';
+import { cross, dot, meshExtensions, meshoptEncoder, packCharacterGlb, readGlb, sub, type DrawRange, type Vec3 } from '../scripts/assets/pack-glb.ts';
+import { decodeWebp, image, inspectKtx, mipChain, packTexture, packTextureFormat, textureGpuBytes, type TextureFormat } from '../scripts/assets/pack-textures.ts';
+import { compareBitmap, qualityReport, transcodePixels, verifyTexture } from '../scripts/assets/texture-quality.ts';
+import { checkTree, defaultCache, geometryLimit, pagesLimit, stagePagesBuild, toolchainHash, verifyDigest, verifyTools, walkFiles, withinBytes } from '../scripts/assets/verify.ts';
 
 const inputs = 'scripts/assets/inputs';
 const manifest = readJson<AssetManifest>('public/assets/manifest.json');
@@ -29,9 +36,10 @@ const receipts = readJson<{ toolchainHash: string; sources: { id: string; licens
 const sources = readJson<SourceInput>(join(inputs, 'kibale.sources.json'));
 const surfaces = readJson<SurfaceInput>(join(inputs, 'kibale.surfaces.json'));
 const recipes = readJson<MeshInput>(join(inputs, 'kibale.meshes.json'));
-const byId = new Map(manifest.entries.map(entry => [entry.id, entry]));
+const entries = expandManifest(manifest);
+const byId = new Map(entries.map(entry => [entry.id, entry]));
 const data = (id: string) => readFileSync(join('public', byId.get(id)!.file));
-const env = manifest.entries.filter(entry => entry.owner === 'env');
+const env = entries.filter(entry => entry.owner === 'env');
 const ktxEntries = env.filter(entry => entry.kind === 'ktx2');
 const models = env.filter(entry => entry.kind === 'glb');
 const qualified = (id: string) => `kibale/${id}`;
@@ -95,9 +103,46 @@ test('canonical seeds, byte receipts and fresh native geometry agree across scra
   }
 });
 
+test('recipe receipt pins producers and resolves every dependency and route', () => {
+  const recipe = readJson<{ version: number; seed: number; hash: string; producers: Record<string,string>;
+    assets: { id: string; sourceIds: string[]; dependencies: string[] }[]; geometry: { id: string; group: string }[];
+    routes: { id: string; keys: string[]; maxBytes: number }[] }>(join(inputs, 'kibale.recipes.json'));
+  assert.equal(recipe.version, 1);
+  assert.equal(recipe.seed, 48);
+  const locked = readJson<{ recipeHashes: Record<string,string> }>('sources.lock.json');
+  assert.equal(recipe.hash, locked.recipeHashes.kibale);
+  for (const [path,digest] of Object.entries(recipe.producers)) verifyDigest(`scripts/assets/${path}.ts`,digest);
+  const hash = sha256(canonical({ inputs: [sources,surfaces,recipes], toolchainHash,
+    hashes: Object.entries(recipe.producers), notices: sha256(data(qualified('decoder-notices'))) }));
+  assert.equal(recipe.hash, hash);
+  assert.equal(recipe.geometry.length, 258);
+  const ids = recipe.assets.map(asset => asset.id);
+  assert.deepEqual(ids, ids.slice().sort());
+  assert.equal(new Set(ids).size, ids.length);
+  const edges = new Map(recipe.assets.map(asset => [asset.id,asset.dependencies]));
+  const idsInLock = new Set(receipts.sources.map(source => source.id));
+  for (const asset of recipe.assets) assert.ok(asset.sourceIds.every(id => idsInLock.has(id)), asset.id);
+  for (const route of recipe.routes) {
+    const seen = new Set<string>();
+    const walk = (id: string, path = new Set<string>()) => {
+      assert.ok(!path.has(id) && edges.has(id) && byId.has(id), `${route.id}/${id}`);
+      if (seen.has(id)) return;
+      for (const dependency of edges.get(id)!) walk(dependency,new Set([...path,id]));
+      seen.add(id);
+    };
+    route.keys.forEach(key => walk(key));
+    const digests = new Map([...seen].map(id => [byId.get(id)!.sha256,byId.get(id)!.bytes]));
+    withinBytes(route.id,[...digests.values()].reduce((sum,bytes)=>sum+bytes,0),route.maxBytes);
+  }
+  const astc = recipe.routes.find(route => route.id === 'cold-astc-only')!.keys;
+  assert.ok(astc.every(id => byId.get(id)!.meta?.codec !== 'etc1s'));
+  assert.ok(!astc.some(id => id.startsWith('kibale/crown_') || id === 'kibale/fruit_16_ac'));
+  assert.ok(astc.includes(qualified('kibale-materials')));
+});
+
 test('KTX2 DFD, physical mips, progressive layers and WebP coverage agree', async () => {
   const tools = verifyTools();
-  const jobs = new Map(surfaces.textures.filter(row => !row[0].includes('{')).map(row => [row[0], row]));
+  const jobs = new Map(textureRows(surfaces).map(({ row }) => [row[0], row]));
   assert.equal(ktxEntries.length, 29);
   for (const entry of ktxEntries) {
     const stem = basename(entry.id);
@@ -114,8 +159,8 @@ test('KTX2 DFD, physical mips, progressive layers and WebP coverage agree', asyn
     assert.equal(descriptor.transfer, color ? 2 : 1);
     assert.equal(descriptor.primaries, color ? 1 : 0);
     assert.equal(descriptor.flags, 0);
-    assert.equal(descriptor.model, entry.meta!.codec === 'C' ? 163 : 166);
-    assert.equal(descriptor.compression, entry.meta!.codec === 'C' ? 1 : 2);
+    assert.equal(descriptor.model, entry.meta!.codec === 'etc1s' ? 163 : 166);
+    assert.equal(descriptor.compression, entry.meta!.codec === 'etc1s' ? 1 : 2);
     for (let mip = 1; mip < descriptor.levels; mip++) {
       const [offset, length] = descriptor.levelIndex[mip];
       assert.ok(offset + length <= descriptor.levelIndex[mip - 1][0], `${stem} mip ${mip}`);
@@ -173,53 +218,337 @@ async function transcode(id: string, directory: string, ktx: string) {
   return { bytes, ...inspectKtx(bytes) };
 }
 
-function reconstructedNormal(x: number, y: number): Vec3 {
-  const a = x / 127.5 - 1, b = y / 127.5 - 1;
-  const z = Math.sqrt(Math.max(0, 1 - a * a - b * b));
-  const length = Math.hypot(a, b, z);
-  return [a / length, b / length, z / length];
+test('every shipped texture matches its authored layer and mip after decoding', async () => {
+  const tools = verifyTools();
+  const material = await surfaceJobs(surfaces, sources, tools, defaultCache());
+  const jobs = [...material.jobs, fruitJob(), ...impostorJobs(surfaces).jobs];
+  await scratch(async directory => {
+    const totals = new Map<string, ReturnType<typeof qualityReport>>();
+    for (const { row, pyramid, litter, masks } of jobs) {
+      const id = qualified(row[0]);
+      const palette = row[0] === 'ground_512_ah' ? surfaces.ground : row[0] === 'woodstone_512_ah' ? surfaces.woodStone : undefined;
+      const grade = palette?.map(material => material[5]);
+      const result = await verifyTexture(join('public', byId.get(id)!.file), join(directory, `${row[0]}-decoded.ktx2`),
+        row, pyramid, tools, { litter, masks, grade });
+      const key = row[0].startsWith('crown_') ? `${row[0].split('_')[1]}-${row[4]}` : row[4];
+      const max = totals.get(key) ?? qualityReport();
+      for (const field of Object.keys(max) as Array<keyof typeof max>) max[field] = Math.max(max[field],result[field]);
+      for (const entry of env.filter(entry => entry.array?.name === id)) {
+        const layer = entry.array!.layer, reference = pyramid[layer][1];
+        const decoded = decodeWebp(data(entry.id), reference.width, reference.height, tools.ffmpeg);
+        compareBitmap(`${entry.id} layer ${layer} mip 1`, row, reference, decoded, max, { litter: litter === layer });
+      }
+      totals.set(key,max);
+    }
+    const atlas = await transcodePixels(join('public',byId.get(qualified('leaf_2k_ac'))!.file),join(directory,'hulls.ktx2'),tools);
+    const bitmap = atlas.layer(0,0);
+    const meta = JSON.parse(data(qualified('kibale-materials')).toString('utf8'));
+    for (const [i, cell] of meta.atlas.entries() as Iterable<[number,{hull:number[][]}]>) {
+      assert.ok(cell.hull.length >= 3 && cell.hull.length <= 16);
+      let covered = 0;
+      for (let y = 0; y < 1024; y++) for (let x = 0; x < 512; x++) {
+        const offset = (((i>>2)*1024+y)*2048+(i%4)*512+x)*4+3;
+        if (bitmap[offset] < 128) continue;
+        covered++;
+        const px = (x+.5)/512, py=(y+.5)/1024;
+        for (let e=0;e<cell.hull.length;e++) {
+          const [ax,ay]=cell.hull[e], [bx,by]=cell.hull[(e+1)%cell.hull.length];
+          assert.ok((bx-ax)*(py-ay)-(by-ay)*(px-ax)>=-1e-8, `Leaf hull ${i} misses ${x}/${y}`);
+        }
+      }
+      assert.ok(covered>0);
+    }
+    console.log('Decoded texture maxima', canonical(Object.fromEntries(totals)));
+  });
+});
+
+const diffuseFormat: TextureFormat = { stem: 'diffusion', width: 128, height: 64, layers: 1, mipCount: 1,
+  channels: 'AC', pixelFormat: 'rgb', colorSpace: 'linear', profile: 'N', fallbackPolicy: 'same-size' };
+
+async function diffusion(directory: string) {
+  const bitmap = image(diffuseFormat.width, diffuseFormat.height);
+  for (let i = 0; i < bitmap.pixels.length; i += 4) {
+    bitmap.pixels.set([31 + (i / 4) % 128, 80 + (i / 512 | 0), 125, 255], i);
+  }
+  return { bitmap, ...await packTextureFormat(diffuseFormat, [[bitmap]], surfaces.codecs.N, verifyTools(), directory) };
 }
 
-function median(values: number[]): number { return values.sort((a, b) => a - b)[Math.floor(values.length / 2)]; }
-
-test('decoded ground and wood match normal, data and linear-color tolerances', async () => {
-  const tools = verifyTools();
+test('rectangular diffusion accepts a one-level same-size fallback', async () => {
   await scratch(async directory => {
-    for (const [prefix, materials] of [['ground', surfaces.ground], ['woodstone', surfaces.woodStone]] as const) {
-      const colorId = qualified(`${prefix}_512_ah`);
-      const normalsId = qualified(`${prefix}_256_nr`);
-      const albedo = await transcode(colorId, directory, tools.ktx);
-      const normal = await transcode(normalsId, directory, tools.ktx);
-      for (let layer = 0; layer < materials.length; layer++) {
-        const [label, , , , , target] = materials[layer];
-        const suffix = `.l${String(layer).padStart(2, '0')}`;
-        const base = decodeWebp(data(colorId + suffix), 256, 256, tools.ffmpeg);
-        const p = albedo.levelIndex[1][0] + layer * 256 * 256 * 4;
-        const rgb = [0, 1, 2].map(c => Array.from({ length: 256 * 256 }, (_, i) => linear(albedo.bytes[p + i * 4 + c] / 255)));
-        for (const [c, channel] of rgb.entries()) {
-          assert.ok(Math.abs(median(channel) - target[c]) <= 0.025, `${label} grade channel ${c}`);
-        }
-        let heightError = 0;
-        for (let i = 3; i < base.length; i += 4) heightError += Math.abs(base[i] - albedo.bytes[p + i]) / 255;
-        assert.ok(heightError / (256 * 256) <= 0.04, `${label} height MAE`);
-        const reference = decodeWebp(data(normalsId + suffix), 128, 128, tools.ffmpeg);
-        const n = normal.levelIndex[1][0] + layer * reference.length;
-        const angles = [];
-        let rough = 0, ao = 0;
-        for (let i = 0; i < reference.length; i += 4) {
-          const a = reconstructedNormal(reference[i], reference[i + 1]);
-          const b = reconstructedNormal(normal.bytes[n + i], normal.bytes[n + i + 1]);
-          angles.push(Math.acos(Math.max(-1, Math.min(1, dot(a, b)))) * 180 / Math.PI);
-          rough += Math.abs(reference[i + 2] - normal.bytes[n + i + 2]) / 255;
-          ao += Math.abs(reference[i + 3] - normal.bytes[n + i + 3]) / 255;
-        }
-        angles.sort((a, b) => a - b);
-        assert.ok(angles.reduce((sum, value) => sum + value, 0) / angles.length <= 5, `${label} mean normal`);
-        assert.ok(angles[Math.floor(0.95 * angles.length)] <= 12, `${label} p95 normal`);
-        assert.ok(rough / angles.length <= 0.04 && ao / angles.length <= 0.04, `${label} roughness / AO MAE`);
-      }
-    }
+    const { ktx, webp, bitmap } = await diffusion(directory);
+    const { width, height, levels, transfer } = inspectKtx(ktx);
+    assert.deepEqual([width, height, levels, transfer], [128, 64, 1, 1]);
+    assert.equal(webp.length, 1);
+    assert.deepEqual(decodeWebp(webp[0], 128, 64, verifyTools().ffmpeg), Buffer.from(bitmap.pixels));
+    const budget = textureGpuBytes(diffuseFormat, 'uastc');
+    assert.equal(budget.webp, 128 * 64 * 4);
+    const result = await basisCpu({ astcSupported: true })(ktx);
+    assert.equal(result.faces[0].mipmaps[0].data.byteLength, budget['astc-only']);
   });
+});
+
+interface BasisReply {
+  id: number;
+  type: string;
+  error?: string;
+  data: { format: number; hasAlpha: boolean; faces: { mipmaps: { data: Uint8Array }[] }[] };
+}
+
+function basisCpu(config: Record<string, boolean>) {
+  const require = createRequire(import.meta.url);
+  const base = join(dirname(dirname(require.resolve('three'))), 'examples/jsm/libs/basis');
+  const worker = KTX2Loader as unknown as Record<string, unknown>;
+  const fn = String(worker.BasisWorker);
+  const program = ['EngineFormat', 'EngineType', 'TranscoderFormat', 'BasisFormat']
+    .map(name => `let _${name} = ${JSON.stringify(worker[name])};`).join('\n') +
+    '\n' + readFileSync(join(base, 'basis_transcoder.js'), 'utf8') + '\n' + fn.slice(fn.indexOf('{') + 1, fn.lastIndexOf('}'));
+  let receive!: (event: { data: Record<string, unknown> }) => void;
+  let id = 0;
+  const pending = new Map<number, (reply: BasisReply) => void>();
+  runInNewContext(program, {
+    console, WebAssembly, TextDecoder, TextEncoder, setTimeout, clearTimeout,
+    self: {
+      location: { href: 'http://localhost/' },
+      addEventListener: (_event: string, callback: typeof receive) => { receive = callback; },
+      postMessage: (reply: BasisReply) => {
+        pending.get(reply.id)!(reply);
+        pending.delete(reply.id);
+      },
+    },
+  });
+  receive({ data: { type: 'init', config, transcoderBinary: Uint8Array.from(readFileSync(join(base, 'basis_transcoder.wasm'))).buffer } });
+  return (buffer: Buffer) => new Promise<BasisReply['data']>((resolve, reject) => {
+    const request = ++id;
+    pending.set(request, reply => reply.type === 'error' ? reject(new Error(reply.error)) : resolve(reply.data));
+    receive({ data: { type: 'transcode', id: request, buffer: Uint8Array.from(buffer).buffer } });
+  });
+}
+
+test('Three Basis CPU matrix matches declared per-target residency', async () => {
+  const matrix = {
+    bc: { bptcSupported: true, dxtSupported: true },
+    etc2: { etc2Supported: true },
+    'astc-etc2': { astcSupported: true, etc2Supported: true },
+    'astc-only': { astcSupported: true },
+  };
+  const producers = readJson<{ assets: { id: string; gpuBytesByFormat: Record<string, number> }[] }>(join(inputs, 'kibale.recipes.json'));
+  const declared = new Map(producers.assets.map(asset => [asset.id, asset.gpuBytesByFormat]));
+  const totals: Record<string, number> = {};
+  for (const format of Object.keys(matrix) as (keyof typeof matrix)[]) {
+    const transcode = basisCpu(matrix[format]);
+    for (const entry of ktxEntries) {
+      const decoded = await transcode(data(entry.id));
+      const size = decoded.faces.flatMap(face => face.mipmaps).reduce((n, mip) => n + mip.data.byteLength, 0);
+      assert.equal(size, declared.get(entry.id)?.[format], `${entry.id} ${format}`);
+      if (entry.tier !== 1) continue;
+      const fallback = format === 'astc-only' && entry.meta?.codec === 'etc1s';
+      totals[format] = (totals[format] ?? 0) + (fallback ? declared.get(entry.id)!.webp : size);
+    }
+  }
+  console.log('Mapped cold texture residency', canonical(totals));
+});
+
+async function skinnedFixture(directory: string) {
+  const vertices = Buffer.alloc(72), morph = Buffer.alloc(36), extra = Buffer.alloc(96);
+  const inverseBind = Buffer.alloc(64);
+  for (let i = 0; i < 16; i += 5) inverseBind.writeFloatLE(1,i*4);
+  inverseBind.writeFloatLE(-.0625,12*4);
+  vertices.writeFloatLE(1, 24);
+  vertices.writeFloatLE(1, 48 + 4);
+  morph.writeFloatLE(.125, 20);
+  for (let i = 0; i < 3; i++) {
+    vertices[i * 24 + 16] = 255;
+    vertices.copy(extra, i * 32, i * 24, i * 24 + 24);
+  }
+  const weights = { byteOffset: 16, normalized: true, componentType: 5121, type: 'VEC4', count: 3 };
+  const joints = { byteOffset: 12, componentType: 5121, type: 'VEC4', count: 3 };
+  const position = { componentType: 5126, type: 'VEC3', count: 3, min: [0,0,0], max: [1,1,0] };
+  const rigHash = sha256('test rig');
+  const glb = await packCharacterGlb({
+    accessors: [
+      { ...position, bufferView: 0 }, { ...joints, bufferView: 0 }, { ...weights, bufferView: 0 },
+      { ...position, min: [0,0,0], max: [0,0,.125], bufferView: 1 },
+      { bufferView: 2, componentType: 5123, count: 3, type: 'SCALAR' },
+      { ...position, bufferView: 3 }, { ...joints, bufferView: 3 }, { ...weights, bufferView: 3 },
+      { bufferView: 4, componentType: 5126, count: 1, type: 'MAT4' },
+    ],
+    meshes: [{ weights: [.5], primitives: [
+      { attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 }, indices: 4, targets: [{ POSITION: 3 }] },
+      { attributes: { POSITION: 5, JOINTS_0: 6, WEIGHTS_0: 7 }, indices: 4, targets: [{ POSITION: 3 }] },
+    ] }],
+    nodes: [{ mesh: 0, skin: 0 }, { name: 'joint' }], skins: [{ joints: [1], inverseBindMatrices: 8 }], scenes: [{ nodes: [0,1] }],
+  }, [
+    { data: vertices, stride: 24, target: 34962 }, { data: morph, stride: 12 },
+    { data: Buffer.from([0,0,1,0,2,0]), stride: 2, target: 34963 }, { data: extra, stride: 32, target: 34962 },
+    { data: inverseBind },
+  ], rigHash, meshoptEncoder(verifyTools(), directory));
+  return { glb, rigHash };
+}
+
+test('character GLB preserves two primitives, skin and morph data', async () => {
+  await scratch(async directory => {
+    const { glb, rigHash } = await skinnedFixture(directory);
+    assert.equal((readGlb(glb).json as { extras: { rigHash: string } }).extras.rigHash, rigHash);
+    const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+    const loaded = await loader.parseAsync(Uint8Array.from(glb).buffer, '');
+    let count = 0;
+    loaded.scene.traverse(object => {
+      if (!(object instanceof Mesh)) return;
+      assert.ok(object instanceof SkinnedMesh);
+      assert.equal(object.skeleton.boneInverses[0].elements[12], -.0625);
+      assert.deepEqual(object.morphTargetInfluences, [.5]);
+      assert.equal(object.geometry.getAttribute('position').getX(1), 1);
+      assert.equal(object.geometry.getAttribute('skinIndex').getX(1), 0);
+      assert.equal(object.geometry.getAttribute('skinWeight').getX(2), 1);
+      assert.equal(object.geometry.morphAttributes.position[0].getZ(1), .125);
+      count++;
+    });
+    assert.equal(count, 2);
+  });
+});
+
+function fragment(id: string, assets: PackFragment['assets']): PackFragment {
+  return { id, assets, views: [], sources: [], schemaVersion: 1, recipeHash: sha256(id), toolchainHash,
+    directories: [...new Set(assets.map(asset => dirname(asset.entry.file)))].sort() };
+}
+
+function envFixture(): PackFragment {
+  const assets = entries.filter(entry => (entry.owner === 'env' || entry.id === qualified('decoder-notices')) &&
+    entry.meta?.submanifest !== true).map(entry => {
+    const primary = entry.array ? byId.get(entry.array.name) : entry;
+    const descriptor = primary?.kind === 'ktx2' ? inspectKtx(data(primary.id)) : undefined;
+    const channels = primary?.meta?.channels as string;
+    const texture = descriptor ? { slot: entry.group, channels,
+      width: descriptor.width >> Number(entry.kind === 'image'), height: descriptor.height >> Number(entry.kind === 'image'),
+      layers: entry.kind === 'image' ? 1 : descriptor.layers, mipCount: descriptor.levels - Number(entry.kind === 'image'),
+      colorSpace: descriptor.transfer === 2 ? 'srgb' as const : 'linear' as const,
+      orientation: 'rd' as const, alphaMode: channels === 'AC' ? 'coverage' as const : 'data' as const } : undefined;
+    return { entry, data: data(entry.id), texture, fallbackOf: entry.array?.name, formatVersion: 1 as const,
+      bounds: null, variant: 'default', lod: 'all' as const, dependencies: [], sourceIds: [], gpuBytesByFormat: {} };
+  });
+  return fragment('kibale', assets);
+}
+
+async function characterFixture(directory: string): Promise<PackFragment> {
+  const [{ ktx, webp }, { glb, rigHash }] = await Promise.all([diffusion(directory), skinnedFixture(directory)]);
+  const assets: PackFragment['assets'] = [];
+  const shared = ['body-color', 'ocular-oral-color', 'body-normal', 'body-material', 'ocular-oral-detail',
+    'face-detail', 'body-flow', 'groom', 'diffusion'];
+  const slots: [string, number][] = [['albedo',0],['albedo',1],['normal',0],['material',0],['material',1],
+    ['material',2],['flow',0],['flow',1]];
+  for (const [i, name] of shared.entries()) {
+    const id = `chimp/shared/${name}`;
+    const tier = name === 'face-detail' ? 2 : 1;
+    const group = tier === 1 ? 'chimp/shared' : 'chimp/detail';
+    const array = slots[i] && { name: `chimp-${slots[i][0]}`, layer: slots[i][1] };
+    const fallback = i < 8 ? id + '.webp' : undefined;
+    const texture = { slot: name, channels: 'AC', width: 128, height: 64, layers: 1, mipCount: 1,
+      colorSpace: 'linear' as const, orientation: 'rd' as const, alphaMode: 'coverage' as const };
+    assets.push(packedAsset({ id, directory: 'textures/chimp', filename: name+'.ktx2', kind: 'ktx2',
+      tier, owner: 'char', group, ...(array ? { array } : {}), ...(fallback ? { fallback } : {}),
+      texture, meta: { channels: 'AC', codec: 'uastc' } }, ktx));
+    if (fallback) assets.push(packedAsset({ id: fallback, directory: 'textures/chimp', filename: name+'.webp',
+      kind: 'image', tier, owner: 'char', group: group+'-webp', array, fallbackOf: id, texture }, webp[0]));
+  }
+  for (const family of ['adult-male', 'adult-female', 'juvenile', 'infant']) for (const lod of [0,3]) {
+    assets.push(packedAsset({ id: `chimp/${family}/lod${lod}`, directory: 'models/chimp',
+      filename: `chimp-${family}-lod${lod}.glb`, kind: 'glb', tier: lod === 0 ? 1 : 2, owner: 'char',
+      group: lod === 0 ? 'chimp/lod0' : `chimp/${family}`, meta: { rigHash, vertices: 6, triangles: 2, decodedBytes: 210 },
+      mesh: { vertices: 6, triangles: 2, decodedBytes: 210, requiredExtensions: meshExtensions, rigHash } }, glb));
+  }
+  assets.push({ ...assets.at(-1)!, entry: byId.get(legacyHeroId)!, data: data(legacyHeroId) });
+  return fragment('chimp', assets);
+}
+
+async function publisherRoot(directory: string, name: string) {
+  const root = join(directory, name);
+  await mkdir(join(root, 'public/models'), { recursive: true });
+  await writeFile(join(root, 'public/models/chimp-hero-adult.glb'), data(legacyHeroId));
+  return root;
+}
+
+test('publisher merges both fragment orders, preserves foreign hashes, and retains one previous generation', async () => {
+  await scratch(async directory => {
+    const env = envFixture();
+    const char = await characterFixture(directory);
+    const [a, b, solo] = await Promise.all(['first', 'other', 'solo'].map(name => publisherRoot(directory, name)));
+    const path = 'public/assets/manifest.json';
+    const hero = char.assets.at(-1)!;
+    assert.throws(() => publish([{ ...char, assets: [...char.assets.slice(0,-1), {
+      ...hero, entry: { ...hero.entry, tier: 1 },
+    }] }], 'write', a), /Conflicting legacy hero/);
+    assert.throws(() => publish([{ ...char, assets: [...char.assets.slice(0,-1), {
+      ...hero, entry: { ...hero.entry, id: 'chimp/legacy/wrong' },
+    }] }], 'write', a), /Conflicting legacy hero/);
+    assert.equal(existsSync(join(a,path)),false);
+    assert.ok(publish([env, char], 'write', a));
+    assert.ok(publish([char, env], 'write', b));
+    assert.ok(publish([env], 'write', solo));
+    const combined = readFileSync(join(a, path)), soloBytes = readFileSync(join(solo, path));
+    assert.deepEqual(combined, readFileSync(join(b, path)));
+    assert.ok(combined.length <= 20_000);
+    assert.ok(soloBytes.length <= 20_000);
+    const original = readJson<AssetManifest>(join(a, path));
+    assert.equal(original.entries.filter(entry => entry.id === legacyHeroId).length, 1);
+    assert.equal(expandManifest(original, a).filter(entry => entry.owner === 'env' &&
+      entry.tier === 2 && entry.meta?.submanifest !== true).length, 22);
+    assert.ok(publish([env], 'check', a));
+    const first = env.assets.find(asset => asset.entry.id === qualified('ground_2k_floor_ah'))!;
+    const version = (n: number) => {
+      const { file: _, bytes: _size, sha256: _digest, ...entry } = first.entry;
+      const replacement = packedAsset({ ...entry, directory: dirname(first.entry.file),
+        filename: 'replacement.ktx2', texture: first.texture }, Buffer.concat([first.data, Buffer.from([n])]));
+      return { ...env, assets: env.assets.map(asset => asset === first ? replacement : asset) };
+    };
+    const two = version(2);
+    assert.ok(publish([two], 'write', a));
+    const prior = 'scripts/assets/inputs/kibale.previous-manifest.json';
+    assert.deepEqual(readJson<AssetManifest>(join(a, prior)), original);
+    verifyDigest(join(a, 'public', first.entry.file), first.entry.sha256);
+    for (const entry of expandManifest(original, a)) verifyDigest(join(a, 'public', entry.file), entry.sha256);
+    assert.ok(publish([two], 'check', a));
+    assert.ok(publish([version(3)], 'write', a));
+    assert.equal(existsSync(join(a, 'public', first.entry.file)), false);
+    for (const entry of original.entries.filter(entry => entry.owner === 'char')) {
+      assert.deepEqual(readJson<AssetManifest>(join(a, path)).entries.find(item => entry.id === item.id), entry);
+      verifyDigest(join(a, 'public', entry.file), entry.sha256);
+    }
+    console.log('Root manifests (solo, merged)', soloBytes.length, combined.length);
+  });
+});
+
+test('publisher rejects over-budget canonical views independently of supplied view labels', () => {
+  const descriptor = (id: string, owner: AssetEntry['owner'], bytes: number, tier: 1 | 2 = 1): AssetEntry =>
+    ({ id, owner, bytes, tier, kind: 'glb', sha256: sha256(id), file: id+'.glb', group: id });
+  assert.throws(() => verifyViewBudgets([descriptor('env', 'env', budgets.envColdBytes + 1)]), /Environment cold.*4440001/);
+  assert.throws(() => verifyViewBudgets([descriptor('char', 'char', budgets.charColdBytes + 1)]), /Character cold.*2860001/);
+  assert.throws(() => verifyViewBudgets([descriptor('common', 'common', budgets.commonBytes + 1)]), /Common cold.*680001/);
+  assert.throws(() => verifyViewBudgets([descriptor('chimp/a/lod3', 'char', 860_001, 2)]), /Focal LOD3.*860001/);
+  const focal = ['a','b','c','d'].map((name, index) => descriptor(`chimp/${name}/lod3`,'char',
+    index === 0 ? 760_001 : 750_000,2));
+  assert.throws(() => verifyViewBudgets(focal), /All focal LOD3 files.*3010001/);
+  const atCold = [descriptor('env', 'env', budgets.envColdBytes), descriptor('char', 'char', budgets.charColdBytes),
+    descriptor('common', 'common', budgets.commonBytes)];
+  assert.throws(() => verifyViewBudgets([...atCold, descriptor(legacyHeroId, 'char', 1, 2)]), /Combined cold.*7980001/);
+  assert.throws(() => verifyViewBudgets([...atCold, descriptor('detail', 'char', 2_450_001, 2)]), /Combined extended cold.*10430001/);
+});
+
+test('publisher rejects foreign fallback parents and mismatched lane contracts', () => {
+  const source = envFixture();
+  const primary = source.assets.find(asset => asset.entry.id === qualified('ground_512_ah'))!;
+  const first = source.assets.find(asset => asset.entry.id === primary.entry.fallback)!;
+  const testInvalid = (replace: Partial<typeof first>, error: RegExp) => {
+    const assets = source.assets.map(asset => asset === first ? { ...asset, ...replace } : asset);
+    assert.throws(() => verifyFragments([{ ...source, assets }]), error);
+  };
+  testInvalid({ fallbackOf: qualified('ground_256_nr') }, /Wrong logical fallback parent|Fallback dimensions or layers/);
+  testInvalid({ entry: { ...first.entry, group: 'other-webp' } }, /Fallback format mismatch/);
+  testInvalid({ entry: { ...first.entry, owner: 'char' } }, /Fallback format mismatch/);
+  testInvalid({ entry: { ...first.entry, kind: 'bin' } }, /Fallback format mismatch/);
+  testInvalid({ entry: { ...first.entry, tier: 2 } }, /Fallback format mismatch/);
+  testInvalid({ texture: { ...first.texture!, height: 254 } }, /Fallback dimensions or layers/);
+  testInvalid({ texture: { ...first.texture!, channels: 'NR' } }, /Fallback format mismatch/);
+  testInvalid({ entry: { ...first.entry, array: { ...first.entry.array!, layer: 2 } } }, /Fallback dimensions or layers|Fallback array mismatch/);
 });
 
 test('calibration contains two finite sun-removed HDR fields and unconvolved SH', () => {
@@ -264,7 +593,8 @@ test('calibration contains two finite sun-removed HDR fields and unconvolved SH'
 interface Document {
   meshes: { extras: { kibale: { ranges: DrawRange[]; stride: number; version: number } } }[];
   extensionsRequired: string[];
-  bufferViews: { byteStride?: number; extensions: { EXT_meshopt_compression: { byteOffset: number; filter: string } } }[];
+  bufferViews: { byteLength: number; byteStride?: number;
+    extensions: { EXT_meshopt_compression: { byteOffset: number; filter: string } } }[];
 }
 
 async function loadedMeshes() {
@@ -315,6 +645,7 @@ test('all 258 ranges round-trip through GLTFLoader with the packed interleaved l
       assert.equal(attr.normalized, i > 0);
     }
     const pos = geometry.getAttribute('position'), normal = geometry.getAttribute('normal');
+    const uv = geometry.getAttribute('uv');
     const tangent = geometry.getAttribute('tangent'), crown = geometry.getAttribute('_crown'), bend = geometry.getAttribute('_bend');
     const indices = geometry.getIndex()!;
     assert.ok(indices.array instanceof Uint16Array);
@@ -338,18 +669,29 @@ test('all 258 ranges round-trip through GLTFLoader with the packed interleaved l
         assert.ok(bend.getZ(v) >= 0.349 && Math.round(bend.getW(v) * 255) <= 12);
       }
       values.forEach((values, axis) => {
-        assert.equal(Math.min(...values), bounds[axis], name);
-        assert.equal(Math.max(...values), bounds[axis + 3], name);
+        const low = Math.min(...values) - bounds[axis], high = bounds[axis + 3] - Math.max(...values);
+        assert.ok(low >= 0 && low < 1.1e-6 && high >= 0 && high < 1.1e-6, `${name} conservative bounds`);
       });
       const edges = new Map<string, { count: number; direction: number }>();
+      const positions = new Float32Array(indicesCount*3), normals = new Float32Array(indicesCount*3);
+      const coords = new Float32Array(indicesCount*2);
+      const keyOf = (v: number) => `${pos.getX(v)}/${pos.getY(v)}/${pos.getZ(v)}`;
       for (let i = from; i < from + indicesCount; i += 3) {
         const ids = [indices.getX(i), indices.getX(i + 1), indices.getX(i + 2)];
         assert.ok(ids.every(v => start <= v && v < start + length), name);
         const [a, b, c] = ids.map(v => [pos.getX(v), pos.getY(v), pos.getZ(v)] as Vec3);
         assert.ok(Math.hypot(...cross(sub(b, a), sub(c, a))) > 1e-10, `${name} degenerate triangle`);
         assert.equal(new Set(ids.map(v => bend.getW(v))).size, 1, `${name} per-face material`);
+        for (let c = 0; c < 3; c++) {
+          const v = ids[c], offset = i-from+c;
+          positions.set([pos.getX(v),pos.getY(v),pos.getZ(v)],offset*3);
+          normals.set([normal.getX(v),normal.getY(v),normal.getZ(v)],offset*3);
+          coords.set([uv.getX(v),uv.getY(v)],offset*2);
+        }
+        const [u,v,s,t,p,q] = coords.subarray((i-from)*2,(i-from)*2+6);
+        assert.ok(Math.abs((s-u)*(q-v)-(t-v)*(p-u))>=1e-8, `${name} singular UV ${(i-from)/3}`);
         for (let edge = 0; edge < 3; edge++) {
-          const v = ids[edge], w = ids[(edge + 1) % 3];
+          const v = keyOf(ids[edge]), w = keyOf(ids[(edge + 1) % 3]);
           const key = v < w ? `${v}/${w}` : `${w}/${v}`;
           const seen = edges.get(key) ?? { count: 0, direction: 0 };
           seen.count++;
@@ -357,7 +699,15 @@ test('all 258 ranges round-trip through GLTFLoader with the packed interleaved l
           edges.set(key, seen);
         }
       }
-      const openSkin = group === 'crown' || group === 'understory' || name.startsWith('cast-leaf');
+      await MikkTSpace.ready;
+      const reference = MikkTSpace.generateTangents(positions,normals,coords);
+      for (let i=0; i<indicesCount; i++) {
+        const v = indices.getX(i+from);
+        const agreement = dot([tangent.getX(v),tangent.getY(v),tangent.getZ(v)], [reference[i*4],reference[i*4+1],reference[i*4+2]]);
+        assert.ok(agreement > 0, `${name} tangent direction at corner ${i}: ${agreement}`);
+        assert.equal(tangent.getW(v),-reference[i*4+3],`${name} tangent sign at corner ${i}`);
+      }
+      const openSkin = group === 'crown' || group === 'understory' || name.startsWith('cast-leaf') || name.startsWith('nest');
       for (const [key, { count, direction }] of edges) {
         assert.ok((count === 2 && direction === 0) || (openSkin && count === 1), `${name} edge ${key}`);
       }
@@ -367,7 +717,7 @@ test('all 258 ranges round-trip through GLTFLoader with the packed interleaved l
     count += ranges.length;
     assert.equal(vertices, pos.count);
     assert.equal(index, indices.count);
-    assert.equal(entry.meta!.decodedBytes, vertices * 32 + index * 2);
+    assert.deepEqual(document.bufferViews.map(view => view.byteLength), [vertices*32,index*2]);
     decodedBytes += vertices * 32 + index * 2;
     withinBytes(group, entry.bytes, recipes.groups[group]);
   }
@@ -401,20 +751,59 @@ function projectedMask(faces: Vec3[][], yaw: number, pitch: number): Uint8Array 
   return pixels;
 }
 
+test('all decoded bough LODs stay within 10% coverage across 108 views', async () => {
+  const crown = (await loadedMeshes()).find(group => group.group === 'crown')!;
+  await scratch(async directory => {
+    const atlas = await transcodePixels(join('public', byId.get(qualified('leaf_1k_ac'))!.file),
+      join(directory, 'bough-leaf.ktx2'), verifyTools());
+    const result = measureBoughHandoffs(crown.geometry, crown.ranges, { pixels: atlas.layer(0,0), width: 1024 });
+    assert.equal(result.comparisons, 2376);
+    assert.deepEqual(result.errors, []);
+    console.log('Decoded bough area maxima', result.maxRaw, result.maxMasked);
+  });
+});
+
 test('decoded plants are curved and anchored, liana tops are rigid, and mineral envelopes differ', async () => {
   const groups = await loadedMeshes();
   const names = new Set<string>();
   for (const { geometry, ranges, group } of groups) {
-    const position = geometry.getAttribute('position'), bend = geometry.getAttribute('_bend');
+    const position = geometry.getAttribute('position'), bend = geometry.getAttribute('_bend'), uv = geometry.getAttribute('uv');
+    const index = geometry.getIndex()!;
+    const point = (i: number) => new Vector3(position.getX(i), position.getY(i), position.getZ(i));
     for (const range of ranges) {
       names.add(range[0].slice(0, -3));
       if (group === 'crown' || group === 'understory') {
         let root = 0, bendable = 0;
+        const leaves = new Map<string, Vector3>(), stems: Triangle[] = [];
+        for (let i = range[3]; i < range[3]+range[4]; i += 3) {
+          const [a, b, c] = [index.getX(i),index.getX(i+1),index.getX(i+2)];
+          if (Math.round(bend.getW(a)*255) === 9) stems.push(new Triangle(point(a),point(b),point(c)));
+        }
+        const closest = new Vector3();
+        const pinnaTips: Vector3[] = [];
         for (let i = range[1]; i < range[1] + range[2]; i++) {
           if (Math.hypot(position.getX(i), position.getY(i), position.getZ(i)) < 0.05) root++;
           if (bend.getY(i) > 0) bendable++;
+          if (bend.getW(i) < 8/255 && Math.abs(uv.getX(i)-.5) < 1/65535 && uv.getY(i) === 1) {
+            const anchor = point(i);
+            leaves.set(anchor.toArray().join('/'),anchor);
+          }
+          if (range[0].startsWith('fern-') && Math.round(bend.getW(i)*255) === 3 &&
+              Math.abs(uv.getX(i)-.5) < 1/65535 && uv.getY(i) === 0) pinnaTips.push(point(i));
         }
         assert.ok(root > 0 && bendable > 0, `${range[0]} lacks plant anchor or bend`);
+        assert.ok(leaves.size > 0, `${range[0]} missing blade roots`);
+        if (range[0].startsWith('epiphyte') && range[0].endsWith('l0')) {
+          assert.equal(leaves.size, range[0].includes('v00') ? 5 : 7);
+        }
+        for (const anchor of leaves.values()) {
+          const attached = stems.length ? stems.some(stem => stem.closestPointToPoint(anchor,closest).distanceTo(anchor) <= .011) :
+            anchor.length() < 1e-6;
+          assert.ok(attached, `${range[0]} detached blade at ${anchor.toArray()}`);
+        }
+        for (const tip of pinnaTips) {
+          assert.ok([...leaves.values()].some(anchor => tip.distanceTo(anchor) <= .160001), `${range[0]} pinna exceeds 0.16 m`);
+        }
         const dimensions = [range[9] - range[6], range[10] - range[7], range[11] - range[8]];
         assert.ok(dimensions.every(value => value > 0.024), range[0]);
       }
@@ -424,6 +813,12 @@ test('decoded plants are curved and anchored, liana tops are rigid, and mineral 
             assert.equal(bend.getX(i), 0, range[0]);
             assert.equal(bend.getY(i), 0, range[0]);
           }
+        }
+      }
+      if (/^(nest|fallen-fruit|twig|pod|cast-leaf|pebble)-/.test(range[0])) {
+        for (let i = range[1]; i < range[1]+range[2]; i++) {
+          assert.equal(bend.getX(i),0,range[0]);
+          assert.equal(bend.getY(i),0,range[0]);
         }
       }
     }
@@ -437,6 +832,9 @@ test('decoded plants are curved and anchored, liana tops are rigid, and mineral 
     const positions = stone.geometry.getAttribute('position');
     const index = stone.geometry.getIndex()!;
     const triangles: Vec3[][] = [];
+    for (let i = range[1]; i < range[1]+range[2]; i++) {
+      assert.ok(Math.hypot(positions.getX(i),positions.getZ(i)) <= 1.000001, `${range[0]} radial envelope`);
+    }
     for (let i = range[3]; i < range[3] + range[4]; i += 3) {
       triangles.push([0, 1, 2].map(c => {
         const v = index.getX(i + c);
@@ -473,6 +871,7 @@ function heights(triangles: Vector3[][], x: number, z: number): number {
 test('walking strips keep matching decoded triangles within 2 mm and 5 mm across all LODs', async () => {
   const groups = await loadedMeshes();
   let near = 0, far = 0;
+  let maxNear = 0, maxFar = 0;
   for (const { geometry, ranges } of groups) {
     const pos = geometry.getAttribute('position'), indices = geometry.getIndex()!;
     for (let i = 0; i < ranges.length; i += 3) {
@@ -487,31 +886,65 @@ test('walking strips keep matching decoded triangles within 2 mm and 5 mm across
         const placement = new Matrix4().compose(new Vector3(lod === 2 ? -4010 : 0.35, -0.2, lod === 2 ? 3950 : 1.1), turn,
           new Vector3(sx, sy, sz));
         const faces = [];
-        for (let tri = 0; tri < range[17]; tri++) {
+        for (let tri = 0; tri < range[4]/3; tri++) {
           const p = [0, 1, 2].map(lane => {
             const index = indices.getX(range[3] + tri * 3 + lane);
             return new Vector3(pos.getX(index), pos.getY(index), pos.getZ(index)).applyMatrix4(placement);
           });
           const n = p[1].clone().sub(p[0]).cross(p[2].clone().sub(p[0])).normalize();
-          assert.ok(n.y > 0.6, range[0]);
+          if (tri < range[17]) assert.ok(n.y > 0.6, range[0]);
           if (lod === 2) p.forEach(v => v.add(new Vector3(4010.35, 0, -3948.9)));
           faces.push(p);
         }
         return faces;
       });
-      const flat = patches[0].flat();
+      const referenceFaces = patches[0].slice(0,reference[17]);
+      const flat = referenceFaces.flat();
       const minX = Math.min(...flat.map(p => p.x)), maxX = Math.max(...flat.map(p => p.x));
       const minZ = Math.min(...flat.map(p => p.z)), maxZ = Math.max(...flat.map(p => p.z));
       for (let x = minX; x <= maxX; x += 0.020) for (let z = minZ; z <= maxZ; z += 0.020) {
-        const y = heights(patches[0], x, z);
+        const y = heights(referenceFaces, x, z);
         if (!Number.isFinite(y)) continue;
-        assert.ok(Math.abs(y - heights(patches[1], x, z)) <= 0.002, `${reference[0]} near support`);
-        assert.ok(Math.abs(y - heights(patches[2], x, z)) <= 0.005, `${reference[0]} far support`);
+        const close = Math.max(Math.abs(y - heights(patches[0], x, z)),Math.abs(y - heights(patches[1], x, z)));
+        const distance = Math.abs(y - heights(patches[2], x, z));
+        assert.ok(close <= 0.002, `${reference[0]} near support ${close} m`);
+        assert.ok(distance <= 0.005, `${reference[0]} far support ${distance} m`);
+        maxNear = Math.max(maxNear,close); maxFar = Math.max(maxFar,distance);
         near++; far++;
       }
     }
   }
   assert.ok(near > 10000 && far > 10000);
+  console.log('Decoded support samples (near/far) and deviations in mm', near, far, 1000*maxNear, 1000*maxFar);
+});
+
+test('support vertices and diagonals retain their previous content-addressed geometry', async () => {
+  const previous = readJson<AssetManifest>(join(inputs,'kibale.previous-manifest.json'));
+  const lookup = new Map(expandManifest(previous).map(entry => [entry.id,entry]));
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+  for (const { geometry, entry, ranges } of await loadedMeshes()) {
+    if (!ranges.some(range => range[17])) continue;
+    const before = lookup.get(entry.id)!;
+    verifyDigest(join('public',before.file),before.sha256);
+    const glb = readFileSync(join('public',before.file));
+    const parsed = await loader.parseAsync(Uint8Array.from(glb).buffer,'');
+    const document = readGlb(glb).json as Document;
+    const oldRanges = new Map(document.meshes[0].extras.kibale.ranges.map(range => [range[0],range]));
+    const triangles = (mesh: Mesh['geometry'], range: DrawRange) => {
+      const positions = mesh.getAttribute('position'), index = mesh.getIndex()!;
+      return Array.from({length:range[17]},(_,triangle) => {
+        const vertices = [0,1,2].map(c => {
+          const v = index.getX(range[3]+3*triangle+c);
+          return [positions.getX(v),positions.getY(v),positions.getZ(v)].join(',');
+        });
+        return vertices.map((_,i) => [...vertices.slice(i),...vertices.slice(0,i)].join(';')).sort()[0];
+      }).sort();
+    };
+    for (const range of ranges.filter(range => range[17])) {
+      assert.deepEqual(triangles(geometry,range),triangles((parsed.scene.children[0] as Mesh).geometry,
+        oldRanges.get(range[0])!),range[0]);
+    }
+  }
 });
 
 test('crown atlas includes both hemispheres and preserves coverage across far tiers', async () => {
@@ -568,12 +1001,12 @@ test('manifest, local and nested URL delivery, layer ordering and budgets', asyn
   assert.deepEqual(manifest.budgets, budgets);
   assert.equal(readFileSync('public/assets/manifest.json', 'utf8'), canonical(manifest) + '\n');
   assert.deepEqual(manifest.entries.map(entry => entry.id), manifest.entries.map(entry => entry.id).sort());
-  assert.equal(byId.size, manifest.entries.length);
-  assert.deepEqual(readFileSync('src/render/assets/urls.generated.ts'), urlTable(manifest.entries));
-  assert.equal(Object.keys(assetUrls).length, manifest.entries.length + 1);
+  assert.equal(byId.size, entries.length);
+  assert.deepEqual(readFileSync('src/render/assets/urls.generated.ts'), urlTable(entries));
+  assert.equal(Object.keys(assetUrls).length, entries.length + 1);
   const sum = (items: typeof manifest.entries) => Array.from(new Map(items.map(entry => [entry.sha256, entry.bytes])).values())
     .reduce((a, b) => a + b, 0);
-  for (const entry of manifest.entries) {
+  for (const entry of entries) {
     const bytes = data(entry.id);
     assert.equal(sha256(bytes), entry.sha256);
     assert.equal(bytes.length, entry.bytes);
@@ -590,7 +1023,7 @@ test('manifest, local and nested URL delivery, layer ordering and budgets', asyn
   for (const fallback of [false, true]) {
     const delivery = cold.filter(entry => entry.kind !== (fallback ? 'ktx2' : 'image'));
     withinBytes('environment cold route', sum(delivery), budgets.envColdBytes);
-    withinBytes('manifest cold route with common reservation', sum(delivery) + byId.get('chimp-hero-adult')!.bytes +
+    withinBytes('manifest cold route with common reservation', sum(delivery) + byId.get(legacyHeroId)!.bytes +
       budgets.commonBytes, budgets.coldBytes);
   }
   withinBytes('Pages edge', 26_214_400, pagesLimit);
@@ -606,6 +1039,31 @@ test('manifest, local and nested URL delivery, layer ordering and budgets', asyn
     try { await lookalike.truncate(26_861_777); }
     finally { await lookalike.close(); }
     assert.throws(() => checkTree(directory, { pagesStaging: true }), /ort-wasm-lookalike\.wasm: 26861777 B exceeds/);
+    const staged = join(directory, 'staged');
+    assert.throws(() => stagePagesBuild(directory, staged, Date.now() - 2000), /Missing or stale build entrypoint/);
+    await writeFile(join(directory,'index.html'), '<!doctype html>');
+    assert.throws(() => stagePagesBuild(directory, staged, Date.now() + 5000), /Missing or stale build entrypoint/);
+    assert.throws(() => stagePagesBuild(directory, staged, Date.now() - 2000), /ort-wasm-lookalike\.wasm/);
+  });
+});
+
+test('delivery stages the pinned S3.2 exclusion physically and keeps all entrypoints', async () => {
+  const require = createRequire(import.meta.url);
+  const transformers = require.resolve('@huggingface/transformers');
+  const ort = dirname(createRequire(transformers).resolve('onnxruntime-web'));
+  const raw = readFileSync(join(ort, 'ort-wasm-simd-threaded.asyncify.wasm'));
+  const path = 'assets/ort-wasm-simd-threaded.asyncify-CxOG5pUO.wasm';
+  await scratch(async directory => {
+    const input = join(directory,'built'), output = join(directory,'staged');
+    const started = Date.now()-1000;
+    await mkdir(join(input,'assets'),{ recursive: true });
+    await writeFile(join(input,path),raw);
+    await writeFile(join(input,'index.html'),'<!doctype html>');
+    await writeFile(join(input,'about.html'),'<!doctype html>');
+    const proof = stagePagesBuild(input,output,started,['index.html','about.html']);
+    assert.deepEqual(proof.excluded,[{ file: path, bytes: 26_861_777 }]);
+    assert.equal(existsSync(join(output,path)),false);
+    assert.deepEqual(checkTree(output),{ files: 2, bytes: 30, largest: 15, excluded: [] });
   });
 });
 

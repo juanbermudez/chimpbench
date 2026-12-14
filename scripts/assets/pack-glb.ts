@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import * as MikkTSpace from 'three/addons/libs/mikktspace.module.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { canonical, invariant, runTool } from './canonical.ts';
 import type { Tools } from './verify.ts';
@@ -35,6 +36,7 @@ export interface MeshRange {
   vertices: Vertex[];
   indices: number[];
   supportTriangles: number;
+  charts?: ReadonlyMap<number, { uv: [number, number]; normal?: Vec3 }>;
   wind: number;
   scale: Vec3;
 }
@@ -204,6 +206,66 @@ function packVertex(out: Buffer, offset: number, vertex: Vertex): void {
   out.writeUInt8(slot, offset + 31);
 }
 
+function chartCorners(mesh: MeshRange) {
+  const raw = Buffer.alloc(mesh.indices.length * vertexStride);
+  for (const [i, index] of mesh.indices.entries()) {
+    const point = mesh.vertices[index];
+    invariant(point, `Index overflow: ${mesh.name}`);
+    const chart = mesh.charts?.get(i);
+    packVertex(raw, i * vertexStride, chart ? { ...point, uv: chart.uv, n: chart.normal ?? point.n } : point);
+  }
+  const positions = new Float32Array(mesh.indices.length * 3);
+  const normals = new Float32Array(positions.length);
+  const uvs = new Float32Array(mesh.indices.length * 2);
+  for (let i = 0; i < mesh.indices.length; i++) {
+    const offset = i * vertexStride;
+    for (let c = 0; c < 3; c++) {
+      positions[i * 3 + c] = raw.readFloatLE(offset + c * 4);
+      normals[i * 3 + c] = raw.readInt8(offset + 12 + c) / 127;
+    }
+    uvs[i*2] = raw.readUInt16LE(offset + 16) / 65535;
+    uvs[i*2+1] = raw.readUInt16LE(offset + 18) / 65535;
+  }
+  for (let face = 0; face < mesh.indices.length; face += 3) {
+    const [u, v, s, t, r, q] = uvs.subarray(face*2, face*2+6);
+    if (Math.abs((s-u)*(q-v)-(t-v)*(r-u)) >= 1e-8) continue;
+    const [i,j,k] = [face, face+1, face+2].map(c => mesh.vertices[mesh.indices[c]].p);
+    const x = unit(sub(j,i)), edge = sub(k,i);
+    const y = unit(cross(unit(cross(x,edge)),x));
+    const uv = [[0,0],[Math.hypot(...sub(j,i)),0],[dot(edge,x),dot(edge,y)]];
+    for (let lane = 0; lane < 2; lane++) {
+      const low = Math.min(...uv.map(p=>p[lane])), high = Math.max(...uv.map(p=>p[lane]));
+      for (let c = 0; c < 3; c++) {
+        const value = Math.round(65535 * (uv[c][lane]-low)/(high-low));
+        uvs[(face+c)*2+lane] = value/65535;
+        raw.writeUInt16LE(value,(face+c)*vertexStride+16+2*lane);
+      }
+    }
+    const [a,b,c,d,e,f] = uvs.subarray(face*2, face*2+6);
+    invariant(Math.abs((c-a)*(f-b)-(d-b)*(e-a)) >= 1e-8, `UV chart collapsed in ${mesh.name} face ${face/3}`);
+  }
+  const tangent = MikkTSpace.generateTangents(positions, normals, uvs);
+  const vertices: Buffer[] = [];
+  const records = new Map<string, number>();
+  const indices = mesh.indices.map((_, i) => {
+    const record = raw.subarray(i*vertexStride,(i+1)*vertexStride);
+    const n = unit([normals[3*i],normals[3*i+1],normals[3*i+2]]);
+    const t: Vec3 = [tangent[i*4],tangent[i*4+1],tangent[i*4+2]];
+    const ortho = unit(sub(t,mul(n,dot(t,n))));
+    invariant(dot(ortho,ortho) > .9, `MikkTSpace failed in ${mesh.name} corner ${i}`);
+    for (let c = 0; c < 3; c++) record.writeInt8(Math.round(127*clamp(ortho[c],-1,1)),20+c);
+    record.writeInt8(tangent[4*i+3] < 0 ? 127 : -127,23);
+    const key = record.toString('hex');
+    const existing = records.get(key);
+    if (existing !== undefined) return existing;
+    const next = vertices.length;
+    records.set(key,next);
+    vertices.push(record);
+    return next;
+  });
+  return { vertices: Buffer.concat(vertices), count: vertices.length, indices };
+}
+
 export function meshBounds(bytes: Buffer, first: number, count: number): [Vec3, Vec3] {
   const min: Vec3 = [Infinity, Infinity, Infinity];
   const max: Vec3 = [-Infinity, -Infinity, -Infinity];
@@ -218,7 +280,9 @@ export function meshBounds(bytes: Buffer, first: number, count: number): [Vec3, 
 }
 
 export async function packGlb(group: string, meshes: MeshRange[], encode: ReturnType<typeof meshoptEncoder>) {
-  const count = meshes.reduce((total, mesh) => total + mesh.vertices.length, 0);
+  await MikkTSpace.ready;
+  const packed = meshes.map(chartCorners);
+  const count = packed.reduce((total, mesh) => total + mesh.count, 0);
   const indexCount = meshes.reduce((total, mesh) => total + mesh.indices.length, 0);
   invariant(count <= 65535 && count > 0 && indexCount > 0 && indexCount % 3 === 0, 'Invalid aggregate mesh size');
   const vertices = Buffer.alloc(count * vertexStride);
@@ -226,17 +290,17 @@ export async function packGlb(group: string, meshes: MeshRange[], encode: Return
   let vertex = 0;
   let index = 0;
   const ranges: DrawRange[] = [];
-  for (const mesh of meshes) {
-    mesh.vertices.forEach((point, i) => packVertex(vertices, (vertex + i) * vertexStride, point));
-    mesh.indices.forEach((local, i) => {
-      invariant(Number.isInteger(local) && local >= 0 && local < mesh.vertices.length, `Index overflow: ${mesh.name}`);
-      indices.writeUInt16LE(vertex + local, (index + i) * 2);
-    });
-    const [min, max] = meshBounds(vertices, vertex, mesh.vertices.length);
-    ranges.push([mesh.name, vertex, mesh.vertices.length, index, mesh.indices.length, mesh.slot,
-      ...min, ...max, ...mesh.scale, mesh.wind, 0, mesh.supportTriangles]);
-    vertex += mesh.vertices.length;
-    index += mesh.indices.length;
+  for (const [m, mesh] of meshes.entries()) {
+    const part = packed[m];
+    part.vertices.copy(vertices, vertex * vertexStride);
+    part.indices.forEach((local, i) => indices.writeUInt16LE(vertex + local, (index+i)*2));
+    const [min, max] = meshBounds(vertices, vertex, part.count);
+    const [x0, y0, z0] = min.map(value => Math.floor(value * 1e6) / 1e6);
+    const [x1, y1, z1] = max.map(value => Math.ceil(value * 1e6) / 1e6);
+    ranges.push([mesh.name, vertex, part.count, index, part.indices.length, mesh.slot,
+      x0, y0, z0, x1, y1, z1, ...mesh.scale, mesh.wind, 0, mesh.supportTriangles]);
+    vertex += part.count;
+    index += part.indices.length;
   }
 
   const prepareHeader = Buffer.alloc(12 + ranges.length * 20);
@@ -327,4 +391,70 @@ export async function packGlb(group: string, meshes: MeshRange[], encode: Return
   }, bin);
   return { glb, ranges, vertices: count, triangles: indexCount / 3, decodedBytes: vertices.length + indices.length,
     bounds: [...min, ...max] };
+}
+
+export type CharacterStream =
+  | { data: Buffer; stride: 12 | 24 | 32; target?: 34962 }
+  | { data: Buffer; stride: 2; target: 34963 }
+  | { data: Buffer; stride?: undefined; target?: undefined };
+
+export interface CharacterDocument {
+  accessors: readonly object[];
+  meshes: readonly { primitives: readonly { attributes: Record<string, number>; indices?: number;
+    material?: number; targets?: readonly Record<string, number>[] }[]; weights?: readonly number[] }[];
+  nodes: readonly object[];
+  scenes: readonly object[];
+  skins?: readonly object[];
+  materials?: readonly object[];
+  animations?: readonly object[];
+  scene?: number;
+}
+
+export async function packCharacterGlb(document: CharacterDocument, streams: readonly CharacterStream[], rigHash: string,
+  encode: ReturnType<typeof meshoptEncoder>): Promise<Buffer> {
+  invariant(/^[a-f0-9]{64}$/.test(rigHash) && streams.length > 0, 'Character pack requires a rig digest and mesh streams');
+  const chunks: Buffer[] = [];
+  let byteOffset = 0, fallbackOffset = 0;
+  await MeshoptDecoder.ready;
+  const bufferViews = streams.map(({ data, stride, target }) => {
+    invariant(data.length > 0, 'Empty character mesh stream');
+    const append = (data: Buffer) => {
+      chunks.push(data, Buffer.alloc((4 - data.length % 4) % 4));
+      byteOffset += (data.length + 3) & ~3;
+    };
+    if (stride === undefined) {
+      const view = { buffer: 0, byteOffset, byteLength: data.length };
+      append(data);
+      return view;
+    }
+    const mode = target === 34963 ? 'TRIANGLES' : 'ATTRIBUTES';
+    invariant(data.length % stride === 0 && (mode !== 'TRIANGLES' || data.length % 6 === 0), 'Invalid character mesh stream');
+    const count = data.length / stride;
+    const encoded = encode(data, mode, stride === 2 ? vertexStride : stride);
+    const decoded = Buffer.alloc(data.length);
+    MeshoptDecoder.decodeGltfBuffer(decoded, count, stride, encoded, mode, 'NONE');
+    if (mode === 'ATTRIBUTES') invariant(decoded.equals(data), 'Character vertex or morph data changed during compression');
+    else for (let start = 0; start < data.length; start += 6) {
+      const before = [0,2,4].map(offset => data.readUInt16LE(start+offset));
+      const after = [0,2,4].map(offset => decoded.readUInt16LE(start+offset));
+      invariant(before.some((_, rotation)=>after.every((index,i)=>index===before[(i+rotation)%3])), 'Character triangle changed');
+    }
+    const view = {
+      buffer: 1, byteOffset: fallbackOffset, byteLength: data.length,
+      ...(stride !== 2 && { byteStride: stride }), ...(target && { target }),
+      extensions: { EXT_meshopt_compression: { buffer: 0, byteOffset, byteLength: encoded.length,
+        byteStride: stride, count, mode, filter: 'NONE' } },
+    };
+    append(encoded);
+    fallbackOffset += (data.length + 3) & ~3;
+    return view;
+  });
+  const buffer = Buffer.concat(chunks);
+  return writeGlb({
+    ...document, asset: { version: '2.0' }, extras: { rigHash },
+    extensionsUsed: meshExtensions, extensionsRequired: meshExtensions,
+    buffers: [{ byteLength: buffer.length }, { byteLength: fallbackOffset,
+      extensions: { EXT_meshopt_compression: { fallback: true } } }],
+    bufferViews,
+  }, buffer);
 }

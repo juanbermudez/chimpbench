@@ -27,6 +27,7 @@ export function basis(direction: Vec3): [Vec3, Vec3] {
 export class Shape {
   readonly vertices: Vertex[] = [];
   readonly indices: number[] = [];
+  readonly charts = new Map<number, { uv: [number, number]; normal?: Vec3 }>();
   supportTriangles = 0;
 
   vertex(p: Vec3, uv: [number, number], slot: number, arc = 0, flutter = 0, transfer = 0, ao = 1): number {
@@ -44,37 +45,40 @@ export class Shape {
     this.tri(a, c, d);
   }
 
-  finish(name: string, slot: number, scale: Vec3, wind: number): MeshRange {
-    const bitangents: Vec3[] = this.vertices.map(() => [0, 0, 0]);
-    for (let i = 0; i < this.indices.length; i += 3) {
-      const [ai, bi, ci] = this.indices.slice(i, i + 3);
-      const [a, b, c] = [ai, bi, ci].map(index => this.vertices[index]);
-      const ab = sub(b.p, a.p);
-      const ac = sub(c.p, a.p);
-      const normal = cross(ab, ac);
-      invariant(dot(normal, normal) > 1e-20, `Degenerate triangle in ${name}`);
-      const u = b.uv[0] - a.uv[0], v = b.uv[1] - a.uv[1];
-      const s = c.uv[0] - a.uv[0], t = c.uv[1] - a.uv[1];
-      const det = u * t - v * s;
-      const tangent = Math.abs(det) > 1e-9 ? unit(mul(sub(mul(ab, t), mul(ac, v)), 1 / det)) : unit(ab);
-      const bitangent = Math.abs(det) > 1e-9 ? unit(mul(sub(mul(ac, u), mul(ab, s)), 1 / det)) : unit(cross(normal, tangent));
-      for (const index of [ai, bi, ci]) {
-        const vertex = this.vertices[index];
-        vertex.n = add(vertex.n, normal);
-        vertex.tangent = add(vertex.tangent, tangent);
-        bitangents[index] = add(bitangents[index], bitangent);
-      }
+  seam(start: number, vertex: number, uv: [number, number]) {
+    for (let corner = start; corner < this.indices.length; corner++) {
+      if (this.indices[corner] === vertex) this.charts.set(corner, { uv });
     }
-    this.vertices.forEach((vertex, index) => {
-      const n = unit(vertex.n);
-      const tangent = sub(vertex.tangent, mul(n, dot(vertex.tangent, n)));
-      invariant(dot(n, n) > 0.9, `Undefined normal in ${name}`);
-      vertex.n = n;
-      vertex.tangent = dot(tangent, tangent) > 1e-12 ? unit(tangent) : basis(n)[0];
-      vertex.sign = dot(cross(n, vertex.tangent), bitangents[index]) < 0 ? -1 : 1;
+  }
+
+  planar(start: number, crease = true) {
+    const points = this.indices.slice(start).map(index => this.vertices[index].p);
+    const n = unit(cross(sub(points[1],points[0]),sub(points[2],points[0])));
+    const [u,v] = basis(n);
+    const coords = points.map(p => [dot(p,u), dot(p,v)]);
+    const lo = [Math.min(...coords.map(p=>p[0])), Math.min(...coords.map(p=>p[1]))];
+    const hi = [Math.max(...coords.map(p=>p[0])), Math.max(...coords.map(p=>p[1]))];
+    for (const [i,p] of coords.entries()) this.charts.set(start+i, {
+      uv: [(p[0]-lo[0])/(hi[0]-lo[0]),(p[1]-lo[1])/(hi[1]-lo[1])],
+      ...(crease ? { normal: n } : {}),
     });
+  }
+
+  finish(name: string, slot: number, scale: Vec3, wind: number): MeshRange {
+    for (let i = 0; i < this.indices.length; i += 3) {
+      const ids = this.indices.slice(i,i+3);
+      const [a,b,c] = ids.map(index => this.vertices[index]);
+      const normal = cross(sub(b.p,a.p),sub(c.p,a.p));
+      invariant(dot(normal,normal) > 1e-20,`Degenerate triangle in ${name}`);
+      for (const id of ids) this.vertices[id].n = add(this.vertices[id].n,normal);
+    }
+    for (const vertex of this.vertices) {
+      vertex.n = unit(vertex.n);
+      invariant(dot(vertex.n,vertex.n) > .9,`Undefined normal in ${name}`);
+    }
     bakeVisibility(this.vertices, this.indices, scale);
-    return { name, slot, vertices: this.vertices, indices: this.indices, supportTriangles: this.supportTriangles, wind, scale };
+    return { name, slot, vertices: this.vertices, indices: this.indices, charts: this.charts,
+      supportTriangles: this.supportTriangles, wind, scale };
   }
 }
 
@@ -200,16 +204,23 @@ export function tube(shape: Shape, options: TubeOptions): void {
   for (let i = 0; i < steps; i++) {
     for (let j = 0; j < sides; j++) {
       const k = (j + 1) % sides;
+      const start = shape.indices.length;
       shape.quad(rings[i][j], rings[i][k], rings[i + 1][k], rings[i + 1][j]);
+      if (k === 0) {
+        shape.seam(start, rings[i][0], [1, i/steps]);
+        shape.seam(start, rings[i+1][0], [1, (i+1)/steps]);
+      }
     }
   }
   for (const end of [0, steps]) {
+    const start = shape.indices.length;
     const apex = shape.vertex(centers[end], [0.5, end / steps], slot, bends ? end / steps : 0);
     for (let j = 0; j < sides; j++) {
       const a = rings[end][j], b = rings[end][(j + 1) % sides];
       if (end === 0) shape.tri(apex, b, a);
       else shape.tri(apex, a, b);
     }
+    shape.planar(start);
   }
 }
 
@@ -226,24 +237,38 @@ interface BladeOptions {
   slot: number;
   arc: number;
   transfer?: number;
+  rigid?: boolean;
+  ribbon?: boolean;
+  shapeEdge?: (along: number, side: number) => number;
 }
 
 export function blade(shape: Shape, options: BladeOptions): void {
-  const { root, along, crosswise, length, width, fold, bow, twist, joints, slot, arc, transfer = 0 } = options;
+  const { root, along, crosswise, length, width, fold, bow, twist, joints, slot, arc, transfer = 0, rigid = false } = options;
   const axis = unit(along);
   const side = unit(sub(crosswise, mul(axis, dot(crosswise, axis))));
   const dorsal = unit(cross(side, axis));
   const ridge = (t: number) => add(add(root, mul(axis, length * t)), mul(dorsal, -bow * length * t * t));
   const start = shape.vertex(root, [0.5, 1], slot, arc, 0, transfer);
+  if (options.ribbon) {
+    const mid = ridge(.44);
+    const bend = rigid ? 0 : mix(arc, 1, .44), flutter = rigid ? 0 : .45;
+    const a = shape.vertex(add(mid,mul(side,-width/2)),[0,.56],slot,bend,flutter,transfer);
+    const b = shape.vertex(add(add(mid,mul(side,width/2)),mul(dorsal,fold*width)),[1,.56],slot,bend,flutter,transfer);
+    const tip = shape.vertex(ridge(1),[.5,0],slot,rigid ? 0 : 1,rigid ? 0 : 1,transfer);
+    shape.tri(start,b,a);
+    shape.tri(a,b,tip);
+    return;
+  }
   let prev: number[] | undefined;
   for (let i = 1; i <= joints; i++) {
     const t = i / (joints + 1);
     const extent = width * 0.5 * Math.pow(Math.sin(Math.PI * t), 0.83);
     const mid = ridge(t);
     const ring = [-1, 0, 1].map(j => {
-      const p = add(add(mid, mul(side, j * extent)),
-        mul(dorsal, -Math.abs(j) * extent * fold + j * extent * twist * t));
-      return shape.vertex(p, [(j + 1) * 0.5, 1 - t], slot, mix(arc, 1, t), Math.abs(j) * t, transfer);
+      const edge = extent * (options.shapeEdge?.(t,j) ?? 1);
+      const p = add(add(mid, mul(side, j * edge)),
+        mul(dorsal, -Math.abs(j) * edge * fold + j * edge * twist * t));
+      return shape.vertex(p, [(j + 1) * 0.5, 1 - t], slot, rigid ? 0 : mix(arc, 1, t), rigid ? 0 : Math.abs(j) * t, transfer);
     });
     if (prev) {
       shape.quad(prev[0], prev[1], ring[1], ring[0]);
@@ -254,7 +279,7 @@ export function blade(shape: Shape, options: BladeOptions): void {
     }
     prev = ring;
   }
-  const tip = shape.vertex(ridge(1), [0.5, 0], slot, 1, 1, transfer);
+  const tip = shape.vertex(ridge(1), [0.5, 0], slot, rigid ? 0 : 1, rigid ? 0 : 1, transfer);
   invariant(prev, 'Blade requires an interior joint');
   shape.tri(prev[0], prev[1], tip);
   shape.tri(prev[1], prev[2], tip);
@@ -263,32 +288,70 @@ export function blade(shape: Shape, options: BladeOptions): void {
 const rank = (count: number, kept: number) => Array.from({ length: kept }, (_, i) =>
   kept === 1 ? Math.floor(count / 2) : Math.round(i * (count - 1) / (kept - 1)));
 
+export const boughSpecies = [
+  { length: [.14, .32], width: [.45, .68], count: 16 },
+  { length: [.12, .25], width: [.28, .46], count: 18 },
+  { length: [.09, .23], width: [.32, .60], count: 14 },
+] as const;
+
 function bough(shape: Shape, id: string, variant: number, lod: number, slot: number): void {
   const rng = seeded(id, variant, 'spine');
-  const lean = mix(-0.18, 0.18, rng());
-  const path = (s: number): Vec3 => [lean * s * s, s, -0.07 * Math.sin(Math.PI * s)];
-  const count = (slot === 0 ? 16 : slot === 1 ? 18 : 14) + 2 * variant;
-  if (lod < 2) tube(shape, { path, sides: lod === 0 ? 6 : 3, steps: lod === 0 ? 4 : 1,
-    slot: 9, radius: s => mix(0.012, 0.003, s), bends: true });
-  if (lod === 2) {
-    const a = shape.vertex([0, 0, 0], [0, 1], 9);
-    const b = shape.vertex([0.009, 0.12, 0.004], [1, 0.9], 9);
-    const c = shape.vertex([-0.008, 0.1, 0.005], [0, 0.9], 9);
-    const d = shape.vertex(path(0.87), [0.5, 0.13], 9, 0.87);
-    shape.tri(a, b, c);
-    shape.tri(a, d, b);
-    shape.tri(a, c, d);
-    shape.tri(b, d, c);
+  const lean = mix(.085, .17, rng()) * (variant % 2 === 0 ? 1 : -1);
+  const yaw = rng() * tau;
+  const path = (s: number): Vec3 => [lean * s * Math.cos(yaw), s, lean * s * Math.sin(yaw)];
+  const { length, width, count } = boughSpecies[slot];
+  const transfer = [.55, .70, .82][lod];
+  // The four spray axes and their silhouette blades are shared landmarks at every LOD.
+  // The source blades sit behind the envelope blade in each spray. Overlap is local to
+  // an individual spray and leaves the gaps between the four axes open.
+  const total = count + 2 * variant;
+  if (lod === 0) {
+    tube(shape,{path, radius:s=>mix(.012,.003,s), sides:6, steps:4,slot:9,bends:true});
+  } else {
+    const tip = shape.vertex(path(1), [.5,0], 9, 1);
+    const radius = .017;
+    const base = [0,1,2].map(i => {
+      const a = Math.PI / 6 + i * tau / 3;
+      return shape.vertex([radius*Math.cos(a),0,radius*Math.sin(a)], [i*.38+.12,1], 9);
+    });
+    const cap = shape.indices.length;
+    shape.tri(base[0],base[1],base[2]);
+    shape.planar(cap);
+    for (let j=0;j<3;j++) shape.tri(base[(j+1)%3],base[j],tip);
   }
-  for (const i of rank(count, [count, 7, 4][lod])) {
-    const random = seeded(id, variant, `blade/${i}`);
-    const t = 0.14 + 0.86 * (i + 1) / count;
-    const angle = i * (137.5 / 180 * Math.PI) + mix(-0.157, 0.157, random());
-    const length = mix(slot === 0 ? 0.14 : 0.10, slot === 0 ? 0.32 : 0.24, random()) * mix(1, 0.75, t);
-    blade(shape, { root: path(t), along: [Math.cos(angle), mix(0.12, 0.48, t), Math.sin(angle)],
-      crosswise: [-Math.sin(angle), 0.1, Math.cos(angle)], length, width: length * mix(slot === 1 ? 0.28 : 0.45, 0.66, random()),
-      fold: mix(0.18, 0.43, random()), bow: mix(0.06, 0.16, random()), twist: mix(-0.34, 0.34, random()),
-      joints: lod === 0 ? 2 : 1, slot, arc: t, transfer: [0.55, 0.70, 0.82][lod] });
+  for (let group = 0; group < 4; group++) {
+    const random = seeded(id, variant, `spray/${group}`);
+    const t = .18 + group * .238 + .025 * (random()-.5);
+    const angle = yaw + group * (137.5 / 180 * Math.PI) + mix(-.10,.10,random());
+    const along: Vec3 = [Math.cos(angle), mix(.22,.57,t), Math.sin(angle)];
+    const side: Vec3 = [-Math.sin(angle),.1,Math.cos(angle)];
+    const span = mix(length[0]*1.22,length[1],.89-.52*t);
+    const breadth = span * mix(width[0],width[1],.66);
+    const fold = mix(.19,.38,random()), bow = mix(.08,.14,random()), twist = mix(-.23,.23,random());
+    const root = path(t);
+    blade(shape,{root,along,crosswise:side,length:span,width:breadth,fold,bow,twist,joints:1,slot,arc:t,transfer});
+    const members = Math.floor(total / 4) + Number(group < total % 4);
+    const axis = unit(along);
+    const dorsal = unit(cross(side,axis));
+    for (let j = 1; j < (lod === 0 ? members : lod === 1 ? 2 : 1); j++) {
+      const r = seeded(id,variant,`spray/${group}/leaf/${j}`);
+      const subLength = Math.max(length[0], span * mix(.78,.88,r()));
+      const offset = add(mul(axis,(span-subLength)*.43),mul(dorsal,(j+1)*.00040));
+      const direction = add(along,mul(side,mix(-.008,.008,r())));
+      const subWidth = subLength * mix(width[0],width[1],.49);
+      const attachment = add(root,offset);
+      const first = shape.vertex(root,[0,0],9,t);
+      const last = shape.vertex(attachment,[1,0],9,t);
+      const mid = lerp(root,attachment,.45);
+      const ridge = shape.vertex(add(mid,mul(dorsal,.0012)),[.5,1],9,t);
+      const rib = shape.vertex(add(mid,mul(side,.001)),[.5,.5],9,t);
+      shape.tri(first,last,ridge);
+      shape.tri(first,rib,last);
+      shape.tri(first,ridge,rib);
+      shape.tri(last,rib,ridge);
+      blade(shape,{root:attachment,along:direction,crosswise:side,length:subLength,width:subWidth,
+        fold,bow,twist,joints:1,slot,arc:t,transfer});
+    }
   }
 }
 
@@ -301,16 +364,19 @@ function frond(shape: Shape, id: string, variant: number, lod: number, slot: num
   const path = (s: number): Vec3 => add(origin, add(mul(r, length * (palm ? s : s ** 1.5 * 0.76)),
     [0, length * (palm ? 0.50 : 0.78) * Math.sin(s * (palm ? 2.6 : 2.0)), 0]));
   const count = palm ? 10 + 2 * variant : 14 + 2 * variant;
-  tube(shape, { path, sides: lod === 0 && !palm ? 4 : 3, steps: lod === 0 ? (palm ? 5 : 16) : lod === 1 ? 2 : 1,
+  const steps = lod === 0 ? (palm ? 2 : 16) : lod === 1 ? 2 : 1;
+  tube(shape, { path, sides: lod === 0 && !palm ? 4 : 3, steps,
     radius: s => mix(palm ? 0.018 : 0.007, 0.002, s), slot: 9, bends: true });
   const retained = lod === 0 ? count : lod === 1 ? 4 : 2;
   for (const i of rank(count, retained)) {
     const t = mix(0.19, 0.96, (i + 1) / count);
     for (const sign of [-1, 1]) {
-      const extent = (palm ? 0.28 : 0.16) * Math.sin(Math.PI * t) ** 0.65 + 0.02;
-      blade(shape, { root: path(t), along: add(mul(side, sign), add(mul(r, 0.42), [0, -0.15, 0])),
+      const extent = (palm ? 0.28 : 0.138) * Math.sin(Math.PI * t) ** 0.65 + 0.02;
+      const segment = Math.min(steps-1,Math.floor(t*steps));
+      const root = lerp(path(segment/steps),path((segment+1)/steps),t*steps-segment);
+      blade(shape, { root, along: add(mul(side, sign), add(mul(r, 0.42), [0, -0.15, 0])),
         crosswise: r, length: extent, width: extent * (palm ? 0.22 : 0.48), fold: 0.28, bow: 0.15,
-        twist: sign * 0.18, joints: 1, slot, arc: t });
+        twist: sign * 0.18, joints: 1, slot, arc: t, ribbon: palm || lod === 0 });
     }
   }
 }
@@ -325,7 +391,7 @@ export function botany(shape: Shape, id: string, variant: number, lod: number, s
     return [[1, 1, 1], 0.15];
   }
   if (id === 'palm') {
-    const trunk = (s: number): Vec3 => [variant * 0.32 * s * s, s * (1.4 + variant * 0.26), 0];
+    const trunk = (s: number): Vec3 => [variant * Math.tan(Math.PI / 10) * 1.66 * s * s, s * (1.4 + variant * 0.26), 0];
     tube(shape, { path: trunk, sides: [8, 6, 3][lod], steps: [8, 3, 1][lod],
       radius: s => mix(0.076, 0.045, s) * (1 + 0.065 * Math.cos(s * 60)), slot: 9 });
     const count = 6 + variant * 2;
@@ -339,15 +405,15 @@ export function botany(shape: Shape, id: string, variant: number, lod: number, s
     }
     return [[1, 1, 1], 0.32];
   }
-  const count = (id === 'marantaceae' ? 4 : 5) + variant;
   const epiphyte = id === 'epiphyte';
+  const count = epiphyte ? 5 + variant * 2 : (id === 'marantaceae' ? 4 : 5) + variant;
   for (const i of rank(count, [count, 3, 3][lod])) {
     const random = seeded(id, variant, `blade/${i}`);
     const angle = i * 2.39996 + 0.5 * random();
     const outward: Vec3 = [Math.cos(angle), 0, Math.sin(angle)];
     const tip = add(mul(outward, epiphyte ? 0.055 : 0.12 + i * 0.025), [0, epiphyte ? 0.12 : 0.21 + i * 0.09, 0]);
     const length = epiphyte ? mix(0.18, 0.35, random()) : mix(0.33, 0.60, random());
-    if (lod === 0 || (lod === 1 && i === 0)) tube(shape, { path: s => lerp([0, 0, 0], tip, s), radius: s => mix(0.005, 0.002, s),
+    if (lod < 2) tube(shape, { path: s => lerp([0, 0, 0], tip, s), radius: s => mix(0.005, 0.002, s),
       sides: 3, steps: 1, slot: 9, bends: true });
     blade(shape, { root: lod === 2 ? [0, 0, 0] : tip, along: add(outward, [0, 0.8 + 0.4 * random(), 0]),
       crosswise: [-outward[2], 0, outward[0]], length: lod === 2 ? length + tip[1] * 0.5 : length,

@@ -4,6 +4,9 @@
     "sha256": "7697b094387e2918821fe7480c73f5d44543817096e9d5b5fafe58ecd6912569",
     "version": "7.1.1"
   },
+  "recipeHashes": {
+    "kibale": "0d6604696ae185b1a3873250ec2d9f042840daf73b99c07a7b42ad3952bddbd0"
+  },
   "schemaVersion": 1,
   "sources": [
     {

@@ -1,16 +1,18 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildMode, packedAsset, publish, type PackFragment, type PackedAsset } from './build.ts';
-import { canonical, directRun, invariant, jsonBytes, option, readJson, sha256 } from './canonical.ts';
+import { canonical, compare, directRun, invariant, jsonBytes, option, readJson, sha256 } from './canonical.ts';
 import { Shape, botany, type MeshRecipe } from './kibale-botany.ts';
 import { impostorJobs } from './kibale-impostors.ts';
 import { membersOf, sourceKey, validateSourceInput, type SourceInput } from './kibale-intake.ts';
 import { bakeLighting } from './kibale-lighting.ts';
 import { fruitColors, prop } from './kibale-props.ts';
 import { surfaceJobs, type SurfaceInput, type TextureJob } from './kibale-surfaces.ts';
-import { meshExtensions, meshoptEncoder, packGlb } from './pack-glb.ts';
-import { blockGpuBytes, image, isColor, mipChain, packTexture, type TextureRecipe } from './pack-textures.ts';
+import { meshExtensions, meshoptEncoder, packGlb, readGlb, vertexStride, type DrawRange, type Vec3 } from './pack-glb.ts';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { decodeWebp, image, isColor, kibaleTexture, mipChain, packTextureFormat, textureGpuBytes, type TextureRecipe } from './pack-textures.ts';
+import { compareBitmap, qualityReport, verifyTexture } from './texture-quality.ts';
 import { defaultCache, geometryLimit, pagesLimit, toolchainHash, verifyTools, withinBytes, type Tools } from './verify.ts';
 
 export interface MeshInput {
@@ -23,6 +25,63 @@ export interface MeshInput {
 }
 
 const environment = { owner: 'env' } as const;
+const metadataKey = 'kibale/kibale-materials';
+const producerModules = [
+  'build', 'canonical', 'kibale-botany', 'kibale-build', 'kibale-impostors', 'kibale-intake',
+  'kibale-lighting', 'kibale-props', 'kibale-surfaces', 'pack-glb', 'pack-textures', 'texture-quality', 'verify',
+];
+
+async function decoderNotices(input: string): Promise<Buffer> {
+  const dir = join(input, 'licenses');
+  const entries = (await readdir(dir)).sort();
+  const bodies = await Promise.all(entries.map(async file => `${file}\n\n${(await readFile(join(dir,file),'utf8')).trimEnd()}`));
+  return Buffer.from('Basis Universal / KTX-Software, meshoptimizer, libwebp and libsharpyuv\n\n' +
+    bodies.join('\n\n') + '\n');
+}
+
+async function recipeInventory(input: string, sources: SourceInput, surfaces: SurfaceInput, meshes: MeshInput,
+  assets: PackedAsset[], jobs: TextureJob[], routes: PackFragment['views'], notices: Buffer) {
+  const hashes = await Promise.all(producerModules.map(async module => [module,
+    sha256(await readFile(new URL(`./${module}.ts`,import.meta.url)))]));
+  const materials = new Map(jobs.map(({ row, group }) => [`kibale/${row[0]}`, { row, group }]));
+  const ordered = assets.slice().sort((a,b) => compare(a.entry.id,b.entry.id));
+  await MeshoptDecoder.ready;
+  const geometry = ordered.filter(asset => asset.mesh).flatMap(asset => {
+    const { json, bin } = readGlb(asset.data);
+    const document = json as { meshes: { extras: { kibale: { ranges: DrawRange[] } } }[];
+      bufferViews: { extensions: { EXT_meshopt_compression: { byteOffset: number; byteLength: number; count: number } } }[] };
+    const [mesh] = document.meshes;
+    const { byteOffset, byteLength, count } = document.bufferViews[0].extensions.EXT_meshopt_compression;
+    const vertices = Buffer.alloc(count*vertexStride);
+    MeshoptDecoder.decodeGltfBuffer(vertices,count,vertexStride,bin.subarray(byteOffset,byteOffset+byteLength),'ATTRIBUTES','NONE');
+    return mesh.extras.kibale.ranges.map(range => {
+      const family = range[0].replace(/-v\d+-l\d+$/, '');
+      const row = meshes.rows.find(item=>item[0]===family);
+      invariant(row, `Missing mesh recipe row: ${family}`);
+      let nearest: Vec3 = [Infinity,Infinity,Infinity], farthest: Vec3 = [0,0,0];
+      for (let v=range[1];v<range[1]+range[2];v++) {
+        const position = [0,4,8].map(offset => vertices.readFloatLE(v*vertexStride+offset)) as Vec3;
+        const distance = Math.hypot(...position);
+        if (distance < Math.hypot(...nearest)) nearest = position;
+        if (distance > Math.hypot(...farthest)) farthest = position;
+      }
+      return { id: range[0], group: asset.entry.id, material: row[6], pivot: row[7], sizeRule: row[8],
+        anchors: { origin: [0,0,0], pivotVertex: nearest, distal: farthest }, range, bounds: range.slice(6,12),
+        dimensions: [0,1,2].map(axis => (Number(range[9+axis])-Number(range[6+axis]))*Number(range[12+axis])), wind: range[15] };
+    });
+  });
+  const records = ordered.map(asset => ({
+    id: asset.entry.id, type: asset.entry.kind, group: asset.entry.group, dependencies: asset.dependencies,
+    gpuBytesByFormat: asset.gpuBytesByFormat,
+    sourceIds: asset.sourceIds, sourceRoles: [...new Set(sources.downloads.filter(source =>
+      asset.sourceIds.includes(sourceKey(source))).flatMap(source => membersOf(source).map(member=>member.role)))].sort(),
+    ...(asset.texture ? { texture: asset.texture } : {}), ...(asset.mesh ? { mesh: asset.mesh } : {}),
+    ...(materials.has(asset.entry.id) ? { recipe: materials.get(asset.entry.id)!.row } : {}),
+  }));
+  const hash = sha256(canonical({ inputs: [sources,surfaces,meshes], toolchainHash, hashes, notices: sha256(notices) }));
+  return { hash, bytes: jsonBytes({ version: 1, seed: meshes.seed, units: 'm', toolchainHash, hash,
+    producers: Object.fromEntries(hashes), assets: records, geometry, routes }, 2) };
+}
 const directories = ['models/kibale', 'textures/kibale', 'lighting/kibale'];
 const name = (stem: string) => `kibale/${stem}`;
 
@@ -66,7 +125,7 @@ export async function meshAssets(input: MeshInput, tools: Tools, scratch: string
     withinBytes(stem, mesh.glb.length, cap);
     decodedBytes += mesh.decodedBytes;
     output.push(packedAsset({ ...environment, id: name(stem), kind: 'glb', tier: 1, group: name(group),
-      filename: `${stem}.glb`, directory: directories[0], bounds: mesh.bounds,
+      filename: `${stem}.glb`, directory: directories[0], bounds: mesh.bounds, dependencies: [metadataKey],
       gpuBytesByFormat: { mesh: mesh.decodedBytes },
       mesh: { vertices: mesh.vertices, triangles: mesh.triangles, requiredExtensions: meshExtensions,
         decodedBytes: mesh.decodedBytes, rigHash: null },
@@ -79,7 +138,7 @@ export async function meshAssets(input: MeshInput, tools: Tools, scratch: string
   return output;
 }
 
-function fruitJob(): TextureJob {
+export function fruitJob(): TextureJob {
   const row: TextureRecipe = ['fruit_16_ac', 9, 16, 5, 'AC', 'C', 15_000];
   const pyramid = fruitColors.map(hex => {
     const bitmap = image(16);
@@ -113,26 +172,58 @@ async function textures(jobs: TextureJob[], surfaces: SurfaceInput, sources: Sou
         const group = name(job.group);
         const id = name(stem);
         const sourceIds = textureSources(surfaces, sources, job);
-        const encoded = await packTexture(job.row, job.pyramid, surfaces.codecs[profile], tools, scratch, job.tier === 1 && stem !== 'fruit_16_ac');
-        withinBytes(stem, encoded.ktx.length, cap);
+        const format = kibaleTexture(job.row, job.tier === 1 && stem !== 'fruit_16_ac' ? 'half-size' : 'none');
+        const codec = profile === 'C' ? 'etc1s' : 'uastc';
+        const settings = stem === 'crown_384_ac' ? ['--encode', 'basis-lz', '--clevel', '4', '--qlevel', '255',
+          '--no-endpoint-rdo', '--no-selector-rdo'] : surfaces.codecs[profile];
+        const candidates = [settings];
+        if (job.grade) for (const quality of [192,206,220]) {
+          candidates.push(['--encode','basis-lz','--clevel','4','--qlevel',String(quality)]);
+        }
+        let encoded: Awaited<ReturnType<typeof packTextureFormat>> | undefined;
+        const messages: string[] = [];
+        for (const candidate of candidates) {
+          try {
+            encoded = await packTextureFormat(format, job.pyramid, candidate, tools, scratch, async path => {
+              withinBytes(stem,(await stat(path)).size,cap);
+              const result = await verifyTexture(path, join(scratch, stem, 'decoded.ktx2'), job.row, job.pyramid, tools, job);
+              if (process.env.CHIMPBENCH_ASSET_PROGRESS === '1') console.log(`${stem} ${canonical(result)}`);
+            });
+            break;
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            messages.push(reason);
+            if (process.env.CHIMPBENCH_ASSET_PROGRESS === '1') console.log(`${stem} rejected: ${reason}`);
+          }
+        }
+        invariant(encoded,messages.join('\n'));
         withinBytes(`${stem} WebP alternative`, encoded.webp.reduce((sum, data) => sum + data.length, 0), cap);
         const fallbacks = encoded.webp.map((data, layer) => {
           const key = `${stem}.l${String(layer).padStart(2, '0')}`;
+          const authored = job.pyramid[layer][1];
+          compareBitmap(`${key} WebP layer ${layer} mip 1`, job.row, authored,
+            decodeWebp(data, authored.width, authored.height, tools.ffmpeg), qualityReport(), { litter: job.litter === layer });
           return packedAsset({ ...environment, id: name(key), tier: job.tier, kind: 'image', filename: `${key}.webp`,
-            directory: directories[1], group: `${group}-webp`, array: { name: id, layer }, sourceIds,
+            directory: directories[1], group: `${group}-webp`, array: { name: id, layer }, fallbackOf: id, sourceIds,
+            dependencies: [metadataKey],
+            texture: { slot: job.group, channels, width: width >> 1, height: width >> 1, layers: 1, mipCount: levels - 1,
+              colorSpace: format.colorSpace, alphaMode: channels === 'AC' ? 'coverage' : 'data', orientation: 'rd' },
+            meta: { width: width >> 1, height: width >> 1, channels },
             gpuBytesByFormat: { rgba8: Array.from({ length: levels - 1 }, (_, i) => 4 * Math.max(1, width >> (i + 1)) ** 2)
               .reduce((sum, bytes) => sum + bytes, 0) },
           }, data);
         });
         if (process.env.CHIMPBENCH_ASSET_PROGRESS === '1') console.log(`${stem} ${encoded.ktx.length} B KTX2, ${encoded.webp.reduce((sum, data) => sum + data.length, 0)} B WebP`);
-        const gpuBytes = blockGpuBytes(width, levels, layers);
+        const hasAlpha = job.pyramid.some(chain => chain.some(bitmap =>
+          bitmap.pixels.some((value, i) => (i & 3) === 3 && value !== 255)));
+        const gpu = textureGpuBytes({ ...format, pixelFormat: hasAlpha ? 'rgba' : 'rgb' }, codec);
         results[index] = [packedAsset({ ...environment, id, tier: job.tier, kind: 'ktx2', filename: `${stem}.ktx2`,
-          directory: directories[1], group, sourceIds, ...(fallbacks.length ? { fallback: fallbacks[0].entry.id } : {}),
-          meta: { channels, layers, codec: profile, ...(fallbacks.length ? { fallbackGroup: `${group}-webp` } : {}) },
+          directory: directories[1], group, sourceIds, dependencies: [metadataKey], ...(fallbacks.length ? { fallback: fallbacks[0].entry.id } : {}),
+          meta: { channels, layers, codec, width, height: width, ...(fallbacks.length ? { fallbackGroup: `${group}-webp` } : {}) },
           texture: { slot: job.group, channels, width, height: width, layers, mipCount: levels,
             colorSpace: isColor(channels) ? 'srgb' : 'linear', alphaMode: channels === 'AC' ? 'coverage' : 'data',
             orientation: 'rd' },
-          gpuBytesByFormat: { bc7: gpuBytes, etc2: gpuBytes, astc4x4: gpuBytes },
+          gpuBytesByFormat: gpu,
         }, encoded.ktx), ...fallbacks];
       } catch (error) { failures.push(error); }
     }
@@ -155,6 +246,9 @@ export async function buildKibale(input: string, cache: string, scratch: string,
   if (reverseJobs) jobs.reverse();
   const maps = await textures(jobs, surfaces, sources, tools, scratch);
   assets.push(...maps);
+  const notices = await decoderNotices(input);
+  assets.push(packedAsset({ owner: 'common', id: name('decoder-notices'), kind: 'bin', tier: 2,
+    filename: 'kibale-decoder-notices.txt', directory: directories[2], group: name('notices') }, notices));
   const calibrationSources = sources.downloads.filter(row => row.role === 'hdri').map(sourceKey).sort();
   const metadata = [
     ['kibale-ambient-v1.bin', lighting.bytes, 300000, calibrationSources],
@@ -167,15 +261,23 @@ export async function buildKibale(input: string, cache: string, scratch: string,
     assets.push(packedAsset({ ...environment, id: name(filename.split('.')[0]), kind: 'bin', tier: 1,
       group: name(filename.includes('materials') ? 'materials' : 'lighting'),
       filename, directory: directories[2], sourceIds,
+      dependencies: filename === 'kibale-lighting.json' ? [name('kibale-ambient-v1')] : [],
     }, data));
   }
   const cold = assets.filter(({ entry }) => entry.tier === 1 && entry.kind !== 'image');
   const common = cold.filter(({ entry }) => entry.kind !== 'ktx2');
   const coldWebp = [...common, ...assets.filter(({ entry }) => entry.tier === 1 && entry.kind === 'image')];
+  const astcOnly = assets.filter(({ entry }) => {
+    if (entry.tier !== 1) return false;
+    if (entry.kind === 'ktx2') return entry.meta?.codec === 'uastc';
+    if (entry.kind !== 'image') return true;
+    return cold.some(({ entry: primary }) => primary.id === entry.array?.name && primary.meta?.codec === 'etc1s');
+  });
   const keys = (items: PackedAsset[]) => items.map(({ entry }) => entry.id).sort();
   const views = [
     { id: 'cold', keys: keys(cold), maxBytes: 4440000 },
     { id: 'cold-webp', keys: keys(coldWebp), maxBytes: 4440000 },
+    { id: 'cold-astc-only', keys: keys(astcOnly), maxBytes: 4440000 },
   ];
   const groupBudget = new Map<string, number>();
   for (const job of [...material.jobs, ...impostors.jobs]) if (job.tier === 2) {
@@ -184,9 +286,10 @@ export async function buildKibale(input: string, cache: string, scratch: string,
   for (const [group, cap] of groupBudget) {
     views.push({ id: group, keys: keys(assets.filter(({ entry }) => entry.group === name(group))), maxBytes: cap });
   }
+  const recipes = await recipeInventory(input, sources, surfaces, meshes, assets, jobs, views, notices);
   return {
-    schemaVersion: 1, id: 'kibale', recipeHash: sha256(canonical([sources, surfaces, meshes])), toolchainHash,
-    assets, views, directories,
+    schemaVersion: 1, id: 'kibale', recipeHash: recipes.hash, toolchainHash,
+    assets, views, directories, recipes: recipes.bytes, notices,
     sources: sources.downloads.map(row => ({
       id: sourceKey(row), assetId: row.id, originUrl: sources.providers[row.provider].catalog + row.id,
       archiveUrl: row.url, author: row.author, licenseId: sources.licenseId, licenseUrl: sources.providers[row.provider].licenseUrl,

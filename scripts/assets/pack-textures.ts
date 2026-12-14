@@ -12,6 +12,20 @@ import type { Tools } from './verify.ts';
 export type Channels = 'AH' | 'NR' | 'AC' | 'NT' | 'ND';
 export type TextureRecipe = [stem: string, layers: number, width: number, levels: number,
   channels: Channels, profile: string, maxBytes: number];
+export type FallbackPolicy = 'none' | 'same-size' | 'half-size';
+export interface TextureFormat {
+  stem: string;
+  layers: number;
+  width: number;
+  height: number;
+  mipCount: number;
+  channels: Channels;
+  pixelFormat: 'rgb' | 'rgba';
+  colorSpace: 'srgb' | 'linear';
+  profile: string;
+  fallbackPolicy: FallbackPolicy;
+}
+
 export interface Image { width: number; height: number; pixels: Uint8Array }
 export type Pyramid = Image[];
 
@@ -30,7 +44,7 @@ export function image(width: number, height = width): Image {
   return { width, height, pixels: new Uint8Array(width * height * rgba) };
 }
 
-export function png({ width, height, pixels }: Image): Buffer {
+export function png({ width, height, pixels }: Image, pixelFormat: TextureFormat['pixelFormat'] = 'rgba'): Buffer {
   function chunk(type: string, data: Buffer): Buffer {
     const out = Buffer.alloc(data.length + 12);
     out.writeUInt32BE(data.length, 0);
@@ -42,15 +56,18 @@ export function png({ width, height, pixels }: Image): Buffer {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
-  header.set([8, 6], 8);
-  const lineBytes = width * rgba;
+  const components = pixelFormat === 'rgba' ? 4 : 3;
+  header.set([8, components === 4 ? 6 : 2], 8);
+  const lineBytes = width * components;
   const scanlines = Buffer.alloc((lineBytes + 1) * height);
   for (let y = 0; y < height; y++) {
-    const input = y * lineBytes;
+    const input = y * width * rgba;
     const output = y * (lineBytes + 1);
     scanlines[output] = 1; // Deterministic Sub filter preserves byte lanes exactly.
-    for (let i = 0; i < lineBytes; i++) scanlines[output + 1 + i] =
-      pixels[input + i] - (i < rgba ? 0 : pixels[input + i - rgba]);
+    for (let x = 0; x < width; x++) for (let c = 0; c < components; c++) {
+      const index = input + x * rgba + c;
+      scanlines[output + 1 + x * components + c] = pixels[index] - (x === 0 ? 0 : pixels[index - rgba]);
+    }
   }
   return Buffer.concat([pngMagic, chunk('IHDR', header), chunk('IDAT', deflateSync(scanlines, { level: 1 })),
     chunk('IEND', Buffer.alloc(0))]);
@@ -79,7 +96,24 @@ export function decodeWebp(bytes: Buffer, width: number, height: number, ffmpeg:
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
-function preserveCoverage(output: Image, previous: Image, columns: number, rows: number): void {
+export function webpDimensions(bytes: Buffer): [number, number] {
+  invariant(bytes.length >= 25 && bytes.toString('ascii',0,4) === 'RIFF' &&
+    bytes.toString('ascii',8,12) === 'WEBP' && bytes.readUInt32LE(4) + 8 === bytes.length, 'Invalid WebP container');
+  const format = bytes.toString('ascii',12,16);
+  if (format === 'VP8X') {
+    invariant(bytes.length >= 30 && (bytes[20] & 2) === 0, 'Invalid or animated extended WebP');
+    return [1+bytes.readUIntLE(24,3),1+bytes.readUIntLE(27,3)];
+  }
+  if (format === 'VP8L') {
+    invariant(bytes[20] === 0x2f, 'Invalid lossless WebP');
+    const dimensions = bytes.readUInt32LE(21);
+    return [1+(dimensions & 0x3fff),1+((dimensions >>> 14) & 0x3fff)];
+  }
+  invariant(format === 'VP8 ' && bytes.length >= 30 && bytes.readUIntLE(23,3) === 0x2a019d, 'Invalid lossy WebP');
+  return [bytes.readUInt16LE(26) & 0x3fff,bytes.readUInt16LE(28) & 0x3fff];
+}
+
+export function coverageAtCutoff(output: Image, previous: Image, columns: number, rows: number, minimum = 64): void {
   if (output.width < columns * 8 || output.height < rows * 8) return;
   for (let row = 0; row < rows; row++) for (let column = 0; column < columns; column++) {
     const slots = (frame: Image) => {
@@ -91,21 +125,24 @@ function preserveCoverage(output: Image, previous: Image, columns: number, rows:
       }
       return result;
     };
-    const target = slots(previous).subarray(128).reduce((a, b) => a + b, 0) / 4;
-    if (target < 16) continue;
+    const coveredBefore = slots(previous).subarray(128).reduce((a, b) => a + b, 0);
+    if (coveredBefore < minimum) continue;
+    const target = coveredBefore * output.width * output.height / (previous.width * previous.height);
     const distribution = slots(output);
-    let total = 0;
-    let lower = 0.25;
-    let upper = 4;
-    for (let alpha = 255; alpha > 0; alpha--) {
-      total += distribution[alpha];
-      if (total >= target) {
-        lower = clamp(127.5 / alpha, lower, upper);
-        upper = lower;
-        break;
+    let lower = 0, upper = 4;
+    let gain = 1, error = Infinity;
+    for (let i = 0; i < 16; i++) {
+      const candidate = (lower + upper) / 2;
+      const first = Math.min(256, Math.ceil(127.5 / candidate));
+      const covered = distribution.subarray(first).reduce((sum, count) => sum + count, 0);
+      const distance = Math.abs(covered - target);
+      if (distance < error || (distance === error && Math.abs(candidate - 1) < Math.abs(gain - 1))) {
+        gain = candidate;
+        error = distance;
       }
+      if (covered < target) lower = candidate;
+      else upper = candidate;
     }
-    const gain = (lower + upper) * 0.5;
     for (let y = row * output.height / rows; y < (row + 1) * output.height / rows; y++) {
       for (let x = column * output.width / columns; x < (column + 1) * output.width / columns; x++) {
         const offset = (y * output.width + x) * 4 + 3;
@@ -169,7 +206,7 @@ export function downsample(input: Image, channels: Channels, coverageGrid?: [num
     }
     to[offset + 3] = byte(a / 4);
   }
-  if (channels === 'AC' && coverageGrid) preserveCoverage(output, input, ...coverageGrid);
+  if (channels === 'AC' && coverageGrid) coverageAtCutoff(output, input, ...coverageGrid);
   return output;
 }
 
@@ -207,19 +244,47 @@ export function inspectKtx(bytes: Buffer) {
     orientation: keys.get('KTXorientation'), keys, levelIndex };
 }
 
-export function blockGpuBytes(width: number, levels: number, layers: number): number {
-  let bytes = 0;
-  for (let level = 0; level < levels; level++) bytes += Math.ceil(Math.max(1, width >> level) / 4) ** 2 * 16 * layers;
-  return bytes;
+export type GpuFormat = 'bc' | 'etc2' | 'astc-etc2' | 'astc-only' | 'webp';
+
+export function textureGpuBytes(format: TextureFormat, codec: 'etc1s' | 'uastc'): Record<GpuFormat, number> {
+  const { width, height, mipCount, layers, pixelFormat, fallbackPolicy } = format;
+  const stream = (level: number, block: number, bytes: number) => {
+    let sum = 0;
+    for (let i = level; i < mipCount; i++) {
+      sum += Math.ceil(Math.max(1, width >> i) / block) * Math.ceil(Math.max(1, height >> i) / block) * bytes * layers;
+    }
+    return sum;
+  };
+  return {
+    bc: stream(0, 4, 16),
+    etc2: stream(0, 4, pixelFormat === 'rgb' ? 8 : 16),
+    'astc-etc2': stream(0, 4, codec === 'etc1s' && pixelFormat === 'rgb' ? 8 : 16),
+    'astc-only': codec === 'etc1s' ? stream(0, 1, 4) : stream(0, 4, 16),
+    webp: fallbackPolicy === 'none' ? 0 : stream(fallbackPolicy === 'same-size' ? 0 : 1, 1, 4),
+  };
 }
 
-export async function packTexture(row: TextureRecipe, pyramid: Pyramid[], codec: string[], tools: Tools, scratch: string,
-  fallback = true): Promise<{ ktx: Buffer; webp: Buffer[] }> {
-  const [stem, layers, width, levels, channels] = row;
+export function kibaleTexture(row: TextureRecipe, fallbackPolicy: FallbackPolicy): TextureFormat {
+  const [stem, layers, width, mipCount, channels, profile] = row;
+  return { stem, layers, width, height: width, mipCount, channels, profile, pixelFormat: 'rgba',
+    colorSpace: isColor(channels) ? 'srgb' : 'linear', fallbackPolicy };
+}
+
+export function packTexture(row: TextureRecipe, pyramid: Pyramid[], codec: string[], tools: Tools, scratch: string,
+  fallback = true) {
+  return packTextureFormat(kibaleTexture(row, fallback ? 'half-size' : 'none'), pyramid, codec, tools, scratch);
+}
+
+export async function packTextureFormat(format: TextureFormat, pyramid: Pyramid[], codec: string[], tools: Tools,
+  scratch: string, validate?: (file: string) => Promise<void>): Promise<{ ktx: Buffer; webp: Buffer[] }> {
+  const { stem, layers, width, height, mipCount: levels, channels, pixelFormat, colorSpace, fallbackPolicy } = format;
+  invariant(/^[a-z0-9][a-z0-9_-]*$/.test(stem), `Invalid texture stem: ${stem}`);
+  invariant(fallbackPolicy !== 'half-size' || levels > 1, `Half-size fallback needs mip 1: ${stem}`);
   const directory = join(scratch, stem);
   await mkdir(directory);
-  const color = isColor(channels);
-  const argumentsForKtx = ['create', '--testrun', '--format', color ? 'R8G8B8A8_SRGB' : 'R8G8B8A8_UNORM',
+  const color = colorSpace === 'srgb';
+  const vkFormat = `${pixelFormat === 'rgba' ? 'R8G8B8A8' : 'R8G8B8'}_${color ? 'SRGB' : 'UNORM'}`;
+  const argumentsForKtx = ['create', '--testrun', '--format', vkFormat,
     '--assign-tf', color ? 'srgb' : 'linear', '--assign-primaries', color ? 'bt709' : 'none',
     '--assign-texcoord-origin', 'top-left', '--levels', String(levels), '--threads', '1', ...codec];
   if (layers > 1) argumentsForKtx.push('--layers', String(layers));
@@ -230,10 +295,9 @@ export async function packTexture(row: TextureRecipe, pyramid: Pyramid[], codec:
       const levelFiles: string[] = [];
       for (let layer = 0; layer < layers; layer++) {
         const bitmap = pyramid[layer][level];
-        const size = Math.max(1, width >> level);
-        invariant(bitmap.width === size && bitmap.height === size, `Wrong mip dimensions: ${stem}/${level}/${layer}`);
+        invariant(bitmap.width === Math.max(1, width >> level) && bitmap.height === Math.max(1, height >> level), `Wrong mip dimensions: ${stem}/${level}/${layer}`);
         const file = `${level}-${layer}.png`;
-        await writeFile(join(directory, file), png(bitmap));
+        await writeFile(join(directory, file), png(bitmap, pixelFormat));
         levelFiles.push(file);
         argumentsForKtx.push(file);
       }
@@ -247,12 +311,13 @@ export async function packTexture(row: TextureRecipe, pyramid: Pyramid[], codec:
     await invoke(tools.ktx, ['info', file]);
     const ktx = await readFile(join(directory, file));
     const info = inspectKtx(ktx);
-    invariant(info.width === width && info.height === width && info.layers === layers && info.levels === levels &&
+    invariant(info.width === width && info.height === height && info.layers === layers && info.levels === levels &&
       info.orientation === 'rd' && info.transfer === (color ? 2 : 1) &&
       info.primaries === (color ? 1 : 0) && info.flags === 0, `KTX2 channel metadata mismatch: ${stem}`);
+    if (validate) await validate(join(directory, file));
     const webp: Buffer[] = [];
-    if (fallback) {
-      for (const pngFile of slots[1]) {
+    if (fallbackPolicy !== 'none') {
+      for (const pngFile of slots[fallbackPolicy === 'same-size' ? 0 : 1]) {
         const output = `${pngFile}.webp`;
         const encode = channels === 'AH' ? ['-q', '88', '-m', '6', '-alpha_q', '100'] : ['-lossless', '-z', '9'];
         await invoke(tools.cwebp, [...encode, '-exact', '-metadata', 'none', pngFile, '-o', output]);

@@ -1,7 +1,7 @@
 import { blade, basis, seeded, Shape, tau } from './kibale-botany.ts';
 import { add, cross, dot, mix, mul, sub, unit, type Vec3 } from './pack-glb.ts';
-import { byte, image, linear, srgb, type Image, type Pyramid } from './pack-textures.ts';
-import type { SurfaceInput, TextureJob } from './kibale-surfaces.ts';
+import { byte, coverageAtCutoff, image, linear, srgb, type Image, type Pyramid } from './pack-textures.ts';
+import { textureRows, type SurfaceInput, type TextureJob } from './kibale-surfaces.ts';
 
 const archetypes = [
   ['ficus-mucuso', 0.40, 1.35, 7], ['ficus', 0.55, 1.15, 6], ['uvariopsis', 0.62, 0.80, 3],
@@ -14,7 +14,7 @@ export function octDirection(u: number, v: number): Vec3 {
   const x = 2 * u - 1, z = 2 * v - 1;
   const y = 1 - Math.abs(x) - Math.abs(z);
   if (y >= 0) return unit([x, y, z]);
-  return unit([(1 - Math.abs(z)) * Math.sign(x), y, (1 - Math.abs(x)) * Math.sign(z)]);
+  return unit([(1 - Math.abs(z)) * Math.sign(x || 1), y, (1 - Math.abs(x)) * Math.sign(z || 1)]);
 }
 
 function octNormal(n: Vec3): [number, number] {
@@ -50,7 +50,7 @@ function crown(index: number): Crown {
       const angle = r() * tau;
       const facing = add(mul(axis, Math.cos(angle)), mul(side, Math.sin(angle)));
       const along = unit(add(facing, mul(d, mix(-0.26, 0.58, r()))));
-      const widthFactor = index === 6 || index === 9 ? 0.53 : 0.76;
+      const widthFactor = index === 6 || index === 9 ? 0.43 : 0.58;
       const length = mix(0.15, 0.31, r()) * width;
       const shape = new Shape();
       blade(shape, { root, along, crosswise: cross(d, facing), length, width: widthFactor * length,
@@ -175,6 +175,56 @@ function reduce(ac: Image, nd: Image): [Image, Image] {
   return [a, n];
 }
 
+function filteredNormals(ac: Image, nd: Image, eye: Vec3): Image {
+  const output = image(nd.width, nd.height);
+  output.pixels.set(nd.pixels);
+  // Average object-space vectors before oct encoding. Each footprint stays inside its view tile.
+  for (let y0 = 0; y0 < nd.height; y0 += 4) for (let x0 = 0; x0 < nd.width; x0 += 4) {
+    let normal: Vec3 = [0, 0, 0];
+    for (let y = y0; y < Math.min(y0 + 4, nd.height); y++) for (let x = x0; x < Math.min(x0 + 4, nd.width); x++) {
+      const offset = (y * nd.width + x) * 4;
+      const weight = ac.pixels[offset + 3];
+      if (weight > 0) normal = add(normal, mul(octDirection(nd.pixels[offset] / 255, nd.pixels[offset + 1] / 255), weight));
+    }
+    const mean = dot(normal, normal) > 0 ? unit(normal) : eye;
+    const [nx, ny] = octNormal(mean).map(byte);
+    for (let y = y0; y < Math.min(y0 + 4, nd.height); y++) for (let x = x0; x < Math.min(x0 + 4, nd.width); x++) {
+      const offset = (y * nd.width + x) * 4;
+      output.pixels[offset] = nx;
+      output.pixels[offset + 1] = ny;
+    }
+  }
+  return output;
+}
+
+function alphaForEncoding(source: Image, reference: number): Image {
+  const output = image(source.width, source.height);
+  output.pixels.set(source.pixels);
+  if (reference < 64) return output;
+  for (let i = 3; i < output.pixels.length; i += 4) {
+    const alpha = output.pixels[i];
+    // Two separated alpha palettes keep the same cutoff classification after ETC1S.
+    output.pixels[i] = alpha >= 128 ? 255 : 0;
+  }
+  coverageAtCutoff(output, source, 1, 1, 64);
+  return output;
+}
+
+function matchCaptureCoverage(output: Image, high: Image) {
+  const covered = high.pixels.reduce((sum, value, i) => sum + Number((i & 3) === 3 && value >= 128),0);
+  const target = Math.round(covered/4);
+  if (target < 64) return;
+  coverageAtCutoff(output,high,1,1,256);
+  // Multiple texels can land at the same quantized alpha. Resolve ties at the
+  // cutoff in raster order so the coarse capture matches the fine footprint.
+  const offsets = Array.from({length:output.width*output.height},(_,i)=>4*i+3);
+  offsets.sort((a,b)=>output.pixels[b]-output.pixels[a] || a-b);
+  for (const [rank,offset] of offsets.entries()) {
+    if (rank < target) output.pixels[offset] = Math.max(128,output.pixels[offset]);
+    else output.pixels[offset] = Math.min(127,output.pixels[offset]);
+  }
+}
+
 function copyTile(from: Image, to: Image, column: number, row: number): void {
   for (let line = 0; line < from.height; line++) {
     const offset = ((row * from.height + line) * to.width + column * from.width) * 4;
@@ -192,19 +242,31 @@ export function impostorJobs(input: SurfaceInput) {
       const color = allocate(), data = allocate();
       for (let v = 0; v < 8; v++) for (let u = 0; u < 8; u++) {
         const eye = octDirection((u + 0.5) / 8, (v + 0.5) / 8);
-        let [a, n] = rasterize(source, eye, tile, tile / 12);
+        let [a,n] = rasterize(source,eye,48,4);
+        if (tile === 24) {
+          const high = a;
+          [a,n] = reduce(a,n);
+          matchCaptureCoverage(a,high);
+        }
         for (let level = 0; level < 4; level++) {
-          if (level > 0) [a, n] = reduce(a, n);
+          if (level > 0) {
+            const previous = a;
+            [a, n] = reduce(a, n);
+            coverageAtCutoff(a, previous, 1, 1, 64);
+          }
           dilate(a, n);
-          copyTile(a, color[level], u, v);
-          copyTile(n, data[level], u, v);
+          let coverage = 0;
+          for (let i = 3; i < a.pixels.length; i += 4) coverage += Number(a.pixels[i] >= 128);
+          const encodedColor = level === 0 ? alphaForEncoding(a, coverage) : a;
+          copyTile(encodedColor, color[level], u, v);
+          copyTile(filteredNormals(encodedColor, n, eye), data[level], u, v);
         }
       }
       ac.push(color); nd.push(data);
     }
-    const rows = input.textures.filter(row => row[0].startsWith(`crown_${tile * 8}_`));
-    jobs.push(...rows.map((row): TextureJob => ({
-      row, pyramid: row[4] === 'AC' ? ac : nd, tier: 2, group: tile === 48 ? 'crown-high' : 'crown-smooth',
+    const rows = textureRows(input).filter(({ row }) => row[0].startsWith(`crown_${tile * 8}_`));
+    jobs.push(...rows.map(({ row, tier, group }): TextureJob => ({
+      row, pyramid: row[4] === 'AC' ? ac : nd, tier, group, ...(row[4] === 'ND' ? { masks: ac } : {}),
     })));
   }
   return { jobs, metadata: { atlas: [8, 8], samplesPerPixel: 4, maxMip: 3, orientation: 'rd',
