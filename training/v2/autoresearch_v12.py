@@ -355,10 +355,10 @@ def build_v12_stage_plan(
             "critic_tau_h": 3.0 if core_only else 2.0,
             "critic_cost_weights": w_2a,
             "require_min_worlds_cv": 5,
-            "eta": 0.65 if core_only else 0.55,
-            "kl_alpha_start": 0.06 if core_only else 0.12,
+            "eta": 0.70 if core_only else 0.55,
+            "kl_alpha_start": 0.04 if core_only else 0.12,
             "kl_alpha_end": 0.02 if core_only else 0.04,
-            "lr": 1.2e-5 if core_only else 8.0e-6,
+            "lr": 9.0e-6 if core_only else 8.0e-6,
             "lr_end": 4.0e-6 if core_only else 3.0e-6,
             "seed": seed + 400,
         },
@@ -652,7 +652,17 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             f"\n--- Running Stage {st['stage_id']} [{sid}] (parent={champ_id}, champ_t1={champ_score:.4f}) ---",
             flush=True,
         )
-        backend.load_adapter(champ_dir)
+        warm_src = champ_dir
+        warm_parent = champ_id
+        if (
+            st["stage_id"] == "2a"
+            and not champ_v12_disambiguate
+            and (root / "v12-1b-fast-glycemic-cbuf-cbulk" / "best_stage_adapter").exists()
+        ):
+            warm_src = root / "v12-1b-fast-glycemic-cbuf-cbulk" / "best_stage_adapter"
+            warm_parent = "v12-1b-fast-glycemic-cbuf-cbulk(warm)"
+            print(f"  [2a] Warm-starting from Stage 1b adapted checkpoint {warm_src} (strict bar still champ_t1={champ_score:.4f})", flush=True)
+        backend.load_adapter(warm_src)
         stage_dir = root / sid
 
         # Optional 0-shot check on Stage 0b before 1-iter adaptation (skipped in core_only since iter 0 rollout is zero-shot)
@@ -799,7 +809,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "stage_id": st["stage_id"],
             "run_id": sid,
-            "parent_id": prev_champ,
+            "parent_id": warm_parent,
             "model": model_id,
             "axis": st["axis"],
             "hypothesis": st["hypothesis"],
