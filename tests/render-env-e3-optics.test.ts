@@ -10,7 +10,7 @@ import * as T from 'three/webgpu';
 import { float, ivec2, positionWorld, texture, textureLoad, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import {
   IMPOSTOR_CAP_BYTES, IMPOSTOR_GRID, IMPOSTOR_GUARD, IMPOSTOR_POLE_Y, IMPOSTOR_SIZE, IMPOSTOR_TILE, compressedArrayBytes,
-  createCrownImpostors, createFallbackImpostorMaps, decodeHeight, fallbackImpostorBytes, foldCell, foldOct01, frameBasis,
+  createCrownImpostors, createFallbackImpostorMaps, crownDepthWeights, decodeHeight, fallbackImpostorBytes, foldCell, foldOct01, frameBasis,
   frameDirection, frameUV, impostorActive, impostorBytes, impostorFade, octDecodeY, octEncodeY, tileUV, viewBlend,
 } from '../src/render/webgpu/impostors';
 import {
@@ -119,6 +119,7 @@ test('all 64 view centres match the Sol bake: direction, basis and unit weight',
     viewBlend(u, v, o);
     assert.equal(o[0], ix, `centre ${ix},${iy} column`); assert.equal(o[1], iy, `centre ${ix},${iy} row`);
     close(o[6], 1, 1e-12, `centre ${ix},${iy} has full weight`);
+    assert.deepEqual(crownDepthWeights([-0.8, 1, 0.7], [o[6], o[7], o[8]]), [1, 0, 0]);
     if (sol[1] > 1e-12) upper++; else if (sol[1] < -1e-12) lower++; else equator++;
     if (Math.abs(sol[1]) > IMPOSTOR_POLE_Y) poles++;
     // An on-axis ray through the centre lands mid-image, −up is image +y.
@@ -166,6 +167,19 @@ test('view blend folds over octahedral edges and corners with unit weights', () 
     octEncodeY(Math.cos(ph), -1e-7, Math.sin(ph), e); blendDirection(e[0], e[1], b);
     for (let k = 0; k < 3; k++) close(a[k], b[k], 1e-5, `equator ${ph}`);
   }
+});
+
+test('depth coherence preserves equal-depth unit weights and rejects inactive foregrounds', () => {
+  const validity = [0.5, 0.25, 0.25] as const;
+  assert.deepEqual(crownDepthWeights([-0.7, -0.7, -0.7], validity), validity);
+  assert.deepEqual(crownDepthWeights([-1, 0.2, 1], [0, 0, 0]), [0, 0, 0]);
+  const weights = crownDepthWeights([0.5, 1, -0.5], [0.5, 0, 0.5]);
+  assert.equal(weights[0], 0.5, 'inactive closer view cannot reduce the front weight');
+  assert.equal(weights[1], 0);
+  close(weights[2], 0.5 * (0.12 + 0.88 * Math.exp(-2.2)), 1e-12, 'rear weight');
+  assert.ok(weights[2] > 0.5 * 0.12 && weights[2] < 0.5);
+  const blendedHeight = (weights[0] * 0.5 - weights[2] * 0.5) / (weights[0] + weights[2]);
+  assert.ok(blendedHeight > 0.3 && blendedHeight < 0.5, 'the normalized hit moves toward the front layer');
 });
 
 test('tile mapping keeps the inner image and every sampled mip inside its guard', () => {
@@ -518,6 +532,7 @@ test('WGSL builder keeps every E3 stage within 6 samplers and 16 textures', () =
   assert.equal(crown.fragment.samplers, 4, 'impostor: albedo/coverage + normal/depth + bridge SH + fog');
   assert.match(crown.wgsl, /textureSampleGrad\(/, 'shared explicit gradients across views');
   assert.match(crown.wgsl, /texture_2d_array<f32>/, 'archetype arrays');
+  assert.match(crown.wgsl, /crownDepthWeights\(\s*vec3<f32>\(/, 'the crown fragment uses three-view depth weighting');
 
   const snapshot = new T.RenderTarget(960, 600, { type: T.HalfFloatType });
   const ssrTarget = new T.RenderTarget(960, 600, { type: T.UnsignedByteType, magFilter: T.NearestFilter, minFilter: T.NearestFilter });

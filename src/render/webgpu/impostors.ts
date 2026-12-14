@@ -190,6 +190,29 @@ export function tileUV(image: number, tile: number, guard: number, lod: number):
 /** Height decode of ND.B, used by both parallax and hit reconstruction. */
 export const decodeHeight = (b: number) => 1 - 2 * b;
 
+// Copyright (c) 2026 gokayfem, MIT License — gokayfem/shader-skills & gokayfem/glsl-studies
+// Depth-coherent octahedral blend adapted from glsl-studies' juniper views.
+const CROWN_DEPTH_FALLOFF = 2.2;
+const CROWN_DEPTH_FLOOR = 0.12;
+const CROWN_DEPTH_COHERENT_SHARE = 0.88;
+const INACTIVE_HEIGHT = -2; // ND.B decodes to [-1, 1].
+
+/** Reference for the three-view blend. Validity includes barycentric weight and projection tests. */
+export function crownDepthWeights(heights: readonly [number, number, number], validity: readonly [number, number, number]) {
+  const hMax = Math.max(...heights.map((h, i) => validity[i] > 0 ? h : INACTIVE_HEIGHT));
+  return heights.map((h, i) =>
+    validity[i] * (CROWN_DEPTH_FLOOR + CROWN_DEPTH_COHERENT_SHARE * Math.exp(-Math.max(0, hMax - h) * CROWN_DEPTH_FALLOFF)));
+}
+
+const depthWeightsFn = wgslFn(`
+fn crownDepthWeights(heights: vec3f, validity: vec3f) -> vec3f {
+  let activeHeights = select(vec3f(${INACTIVE_HEIGHT}.0), heights, validity > vec3f(0.0));
+  let hMax = max(activeHeights.x, max(activeHeights.y, activeHeights.z));
+  let depthCoh = exp(-max(vec3f(0.0), vec3f(hMax) - heights) * ${CROWN_DEPTH_FALLOFF});
+  return validity * (${CROWN_DEPTH_FLOOR} + ${CROWN_DEPTH_COHERENT_SHARE} * depthCoh);
+}`);
+
+
 /** 0 outside the band, 1 inside, with 10% hysteresis on both edges so a crown never flickers at a boundary. */
 export function impostorActive(distance: number, wasActive: boolean): boolean {
   const near = IMPOSTOR_NEAR_M * (wasActive ? 1 - IMPOSTOR_HYSTERESIS : 1 + IMPOSTOR_HYSTERESIS);
@@ -466,21 +489,32 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const margin = rho.max(1e-6).log2().clamp(0, maps.mips - 1).ceil().exp2().mul(0.5).max(guard).div(tile);
   const toAtlas = (cell: V2, img: V2) => cell.add(toTile(img).clamp(margin, margin.oneMinus())).div(G);
   const fetch = (map: T.Texture, uv: V2) => texture(map, uv).depth(fLayer).grad(gx, gy) as unknown as V4;
-  let wSum: F = float(0), cov: F = float(0), aoSum: F = float(0), hSum: F = float(0);
-  let albedo: V3 = vec3(0, 0, 0), normal: V3 = vec3(0, 0, 0);
+  const albedoCoverage: V4[] = [], normalDepth: V4[] = [], heights: F[] = [], validity: F[] = [];
   for (let k = 0; k < 3; k++) {
     const first = k === 0 ? uv0 : frameUVFn({ o: oLocal, r, cell: cells[k], h: float(0) }) as unknown as V4;
     const h = fetch(maps.normalDepth, toAtlas(cells[k], first.xy)).z.mul(-2).add(1);
     const second = frameUVFn({ o: oLocal, r, cell: cells[k], h }) as unknown as V4;
     const atlas = toAtlas(cells[k], second.xy);
-    const a = fetch(maps.albedoCoverage, atlas), n = fetch(maps.normalDepth, atlas);
-    const w = weights[k].mul(second.z).mul(second.w);
+    albedoCoverage.push(fetch(maps.albedoCoverage, atlas));
+    const n = fetch(maps.normalDepth, atlas);
+    normalDepth.push(n);
+    heights.push(n.z.mul(-2).add(1));
+    validity.push(weights[k].mul(second.z).mul(second.w));
+  }
+  const coherentWeights = depthWeightsFn({
+    heights: vec3(heights[0], heights[1], heights[2]), validity: vec3(validity[0], validity[1], validity[2]),
+  }) as unknown as V3;
+  const blendWeights = [coherentWeights.x, coherentWeights.y, coherentWeights.z];
+  let wSum: F = float(0), cov: F = float(0), aoSum: F = float(0), hSum: F = float(0);
+  let albedo: V3 = vec3(0, 0, 0), normal: V3 = vec3(0, 0, 0);
+  for (let k = 0; k < 3; k++) {
+    const a = albedoCoverage[k], n = normalDepth[k], w = blendWeights[k];
     wSum = wSum.add(w);
     cov = cov.add(a.w.mul(w));
     albedo = albedo.add(a.xyz.mul(w));
     normal = normal.add((octDecodeFn({ e: n.xy }) as unknown as V3).mul(w));
     aoSum = aoSum.add(n.w.mul(w));
-    hSum = hSum.add(n.z.mul(-2).add(1).mul(w));
+    hSum = hSum.add(heights[k].mul(w));
   }
   const inv = float(1).div(wSum.max(1e-4));
   const coverage = cov.mul(inv), ao = aoSum.mul(inv), height = hSum.mul(inv);
