@@ -283,3 +283,38 @@ test('the field simulation: the first step read from the position record is the 
   assert.ok(waited.length >= 1, `some initiators were kept standing for a tick or more after their trip was first seen (${waited.length})`);
   assert.ok(tails.length >= 1, `some trips were chosen as the act before took its last stride (${tails.length}): read as its own step, that stride would be the trip beginning`);
 });
+
+// ---------------------------------------------------------------------------
+// Wave C3-B: the face through a decision beat (beat.ts beatFace) is continuous across every phase edge.
+// ---------------------------------------------------------------------------
+import { BEAT_BROW, BEAT_PRESS, beatDrive, beatFace } from '../src/render/creatures/beat';
+import { FD, createFACS, createFaceDrive, solveChimpFACS } from '../src/render/creatures/face';
+
+test('the beat face rises with the beat, firms the lips for the intention, and never steps where the phase does', () => {
+  const out = new Float32Array(2);
+  for (const glance of [true, false]) {
+    const span = glance ? BEAT_S : INTENT_S + LOOK_S;
+    let prev: number[] | null = null, worst = 0, sawBrow = 0, sawPress = 0, phases = new Set<number>();
+    for (let tau = span + 0.5; tau >= -0.2; tau -= 1 / 240) {
+      beatFace(tau, glance, out);
+      phases.add(beatPhase(tau, glance));
+      if (prev) worst = Math.max(worst, Math.abs(out[0] - prev[0]), Math.abs(out[1] - prev[1]));
+      prev = [out[0], out[1]];
+      sawBrow = Math.max(sawBrow, out[0]); sawPress = Math.max(sawPress, out[1]);
+      if (tau > span || tau <= 0) assert.ok(out[0] === 0 && out[1] === 0, `glance ${glance}, tau ${tau.toFixed(3)}: no face outside the beat`);
+      if (beatPhase(tau, glance) === Phase.look && tau > INTENT_S + 0.2 && tau < span - 0.3) assert.ok(Math.abs(out[0] - BEAT_BROW) < 1e-6 && out[1] === 0, `look phase at ${tau.toFixed(3)}`);
+      if (tau < INTENT_S - 0.2 && tau > 0.3) assert.ok(Math.abs(out[1] - BEAT_PRESS) < 1e-6, `intent phase at ${tau.toFixed(3)}`);
+    }
+    assert.ok(worst < 0.01, `glance ${glance}: largest step ${worst.toFixed(4)} at 240 Hz`);
+    assert.ok(Math.abs(sawBrow - BEAT_BROW) < 1e-6 && Math.abs(sawPress - BEAT_PRESS) < 1e-6);
+    assert.ok(phases.has(Phase.intent) && phases.has(Phase.look) && phases.has(Phase.glance) === glance);
+  }
+  // Folded into a drive, the beat face only ever raises the brow and the press the clip wrote.
+  const d = createFaceDrive(), w = createFACS();
+  d[FD.brow] = 0.6; d[FD.press] = 0.1;
+  beatFace(INTENT_S / 2, true, out); beatDrive(d, out);
+  assert.ok(Math.abs(d[FD.brow] - 0.6) < 1e-6 && Math.abs(d[FD.press] - BEAT_PRESS) < 1e-6);
+  solveChimpFACS(d, w);
+  assert.ok(Math.abs(w[0] - 0.6) < 1e-6 && Math.abs(w[12] - BEAT_PRESS) < 1e-6);
+  assert.equal(GLANCE_S + LOOK_S + INTENT_S, BEAT_S);
+});
