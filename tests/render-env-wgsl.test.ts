@@ -23,7 +23,7 @@ import { EnvHistory, surfaceMaterial, sweepNode } from './src/render/webgpu/tsl-
 import { createEnvPasses } from './src/render/webgpu/env-passes';
 import { createEnvState, readEnvironment } from './src/render/env/shared';
 import { createFieldEnv } from './src/render/env/field-env';
-import { diffuseColor, mrt, output, positionWorld, normalWorldGeometry, float, vec2, vec3, vec4, Fn, uniform, varyingProperty, vertexIndex } from 'three/tsl';
+import { diffuseColor, mrt, output, positionWorld, positionViewDirection, normalWorldGeometry, float, vec2, vec3, vec4, Fn, uniform, varyingProperty, vertexIndex } from 'three/tsl';
 
 // C1's scene MRT, with a controlled pair of unjittered camera transforms.
 const curr = uniform(new T.Matrix4()), prev = uniform(new T.Matrix4()), view = uniform(new T.Matrix4());
@@ -126,9 +126,29 @@ async function readTints(renderer,u,counts) {
   expect(tinted,before.map((x,k)=>x*(1-amount)+hue[k]*gain*amount),'crop after tint');
   strength.value=0;
   expect((await read(crown,foliage))[0],before,'food overlay off');
+  // r186 caches one program across cameras. Read the same light input
+  // that DFG and the water PMREM use, without a recompile on projection cut.
+  const stock=owner.own(new T.MeshStandardMaterial());
+  const mirror = new T.Mesh(owner.own(new T.PlaneGeometry(10,6)),stock);
+  const surface = surfaceMaterial(mirror,stock,u,history,owner);
+  surface.outputNode=vec4(positionViewDirection.mul(.5).add(.5),1);
+  mirror.material=surface;
+  scene.add(mirror);
+  const orbit = new T.PerspectiveCamera(90,2,.1,5);
+  orbit.position.z=2;
+  const eye=[];
+  for(const cam of [camera,orbit,camera]){
+    renderer.render(scene,cam);
+    const data=await renderer.readRenderTargetPixelsAsync(target,0,0,64,32);
+    const rgb=new Float32Array(data.buffer,data.byteOffset,64*32*4);
+    const i=4*(16*64+48);
+    const v=cam===camera ? new T.Vector3(0,0,1) : new T.Vector3(-33/32,1/32,1).normalize();
+    const pixel=[rgb[i]*2-1,Math.abs(rgb[i+1]*2-1),rgb[i+2]*2-1];
+    expect(pixel,v.toArray(),'projection switch'); eye.push(pixel);
+  }
   renderer.setRenderTarget(null); owner.dispose();
   check(!mismatches.length,mismatches.join(' / '));
-  return {actual,vertex:vertexRef,tinted,linearError,maxError,stockSamplers,tintSamplers};
+  return {actual,vertex:vertexRef,tinted,eye,linearError,maxError,stockSamplers,tintSamplers};
 }
 
 // The portrait path passes keyVisibility straight through. Its FIRST draw is
@@ -573,7 +593,13 @@ export async function probe() {
   expectRefusal();
   ledger.retire(); ledger.fence=false;
   const index=next.water.mesh.geometry.index, version=index.version;
-  bridge.prepare(next);
+  const work=bridge.prepareSteps(next);
+  let slices=0;
+  for (let step=work.next(); !step.done; step=work.next()) {
+    slices++;
+    check(!next.water.mesh.parent && next.water.mesh.material===oldMaterial,'Partial window went live');
+  }
+  check(slices>=20 && bridge.prepareSteps(next).next().done,'Material install ignored slice boundaries');
   const material=next.water.mesh.material, bole=next.vegetation.group.getObjectByName('boles');
   const surface=bole.material;
   check(!next.water.mesh.parent && material!==oldMaterial && surface.isMeshStandardNodeMaterial &&
@@ -585,7 +611,7 @@ export async function probe() {
   check(next.water.mesh.material===material && bole.material===surface && index.version===version+1,'Double binding');
   const second=ledger.used();
   check(second===first-bridge.windowGpuBytes(win)+nextBytes && held.get('env:field-kit')===kit,'Kit counted twice');
-  const memory={first,second,firstWindow:bridge.windowGpuBytes(win),nextBytes,kit,peak:ledger.peak()};
+  const memory={first,second,slices,firstWindow:bridge.windowGpuBytes(win),nextBytes,kit,peak:ledger.peak()};
   ledger.cap=220200960;
   const atlas=field.vegetationKit.leafMaterial.map;
   check(atlas.image.width===1024 && bridge.setTier(false) && atlas.image.width===2048 &&
