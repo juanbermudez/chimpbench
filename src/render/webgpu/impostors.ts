@@ -195,7 +195,10 @@ export const decodeHeight = (b: number) => 1 - 2 * b;
 const CROWN_DEPTH_FALLOFF = 2.2;
 const CROWN_DEPTH_FLOOR = 0.12;
 const CROWN_DEPTH_COHERENT_SHARE = 0.88;
-const INACTIVE_HEIGHT = -2; // ND.B decodes to [-1, 1].
+// ND.B decodes to [-1, 1]. Use a lower sentinel when finding the frontmost hit.
+const MIN_DECODED_HEIGHT = -1;
+const MAX_DECODED_HEIGHT = 1;
+const INACTIVE_HEIGHT = -2;
 const MIN_WEIGHT_SUM = 1e-4;
 const MIN_HIT_SUM = 1e-3;
 const COVERAGE_CUTOFF = 0.5;
@@ -203,25 +206,33 @@ type ThreeViews = readonly [number, number, number];
 
 /** Reference for depth-coherent attributes. Validity includes triangle, projection and alpha. */
 export function crownDepthWeights(heights: ThreeViews, validity: ThreeViews) {
-  const activeHeights = heights.map((h, i) => validity[i] > 0 ? h : INACTIVE_HEIGHT);
+  const usable = heights.map((h, i) => validity[i] > 0 && h >= MIN_DECODED_HEIGHT && h <= MAX_DECODED_HEIGHT);
+  const activeHeights = heights.map((h, i) => usable[i] ? h : INACTIVE_HEIGHT);
   const hMax = Math.max(...activeHeights);
-  return activeHeights.map((h, i) =>
-    validity[i] * (CROWN_DEPTH_FLOOR + CROWN_DEPTH_COHERENT_SHARE * Math.exp(-Math.max(0, hMax - h) * CROWN_DEPTH_FALLOFF)));
+  return activeHeights.map((h, i) => usable[i]
+    ? validity[i] * (CROWN_DEPTH_FLOOR + CROWN_DEPTH_COHERENT_SHARE * Math.exp(-Math.max(0, hMax - h) * CROWN_DEPTH_FALLOFF))
+    : 0);
 }
 
-/** Reference for the dither-independent part of silhouette coverage and rejection. */
-export function crownCoverage(projection: ThreeViews, alpha: ThreeViews) {
-  const hitSum = projection[0] * alpha[0] + projection[1] * alpha[1] + projection[2] * alpha[2];
-  const coverage = hitSum / Math.max(projection[0] + projection[1] + projection[2], MIN_WEIGHT_SUM);
-  return { coverage, keep: coverage >= COVERAGE_CUTOFF && hitSum > MIN_HIT_SUM };
+/** Reference for the cutout before fade dither. Heights default to three equally deep hits. */
+export function crownCoverage(projection: ThreeViews, alpha: ThreeViews, heights: ThreeViews = [0, 0, 0]) {
+  const validity = [projection[0] * alpha[0], projection[1] * alpha[1], projection[2] * alpha[2]] as const;
+  const coverage = (validity[0] + validity[1] + validity[2]) / Math.max(projection[0] + projection[1] + projection[2], MIN_WEIGHT_SUM);
+  const [w0, w1, w2] = crownDepthWeights(heights, validity);
+  return { coverage, keep: coverage >= COVERAGE_CUTOFF && w0 + w1 + w2 > MIN_HIT_SUM };
 }
 
 const depthWeightsFn = wgslFn(`
 fn crownDepthWeights(heights: vec3f, validity: vec3f) -> vec3f {
-  let activeHeights = select(vec3f(${INACTIVE_HEIGHT}.0), heights, validity > vec3f(0.0));
+  let positive = validity > vec3f(0.0);
+  let lower = heights >= vec3f(${MIN_DECODED_HEIGHT}.0);
+  let upper = heights <= vec3f(${MAX_DECODED_HEIGHT}.0);
+  let usable = vec3<bool>(positive.x && lower.x && upper.x, positive.y && lower.y && upper.y, positive.z && lower.z && upper.z);
+  let activeWeights = select(vec3f(0.0), validity, usable);
+  let activeHeights = select(vec3f(${INACTIVE_HEIGHT}.0), heights, usable);
   let hMax = max(activeHeights.x, max(activeHeights.y, activeHeights.z));
   let depthCoh = exp(-max(vec3f(0.0), vec3f(hMax) - activeHeights) * ${CROWN_DEPTH_FALLOFF});
-  return validity * (${CROWN_DEPTH_FLOOR} + ${CROWN_DEPTH_COHERENT_SHARE} * depthCoh);
+  return activeWeights * (${CROWN_DEPTH_FLOOR} + ${CROWN_DEPTH_COHERENT_SHARE} * depthCoh);
 }`);
 
 /** 0 outside the band, 1 inside, with 10% hysteresis on both edges so a crown never flickers at a boundary. */
@@ -529,7 +540,9 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
     albedo = albedo.add(a.xyz.mul(w));
     normal = normal.add((octDecodeFn({ e: n.xy }) as unknown as V3).mul(w));
     aoSum = aoSum.add(n.w.mul(w));
-    hSum = hSum.add(w.greaterThan(0).select(heights[k], float(0)).mul(w));
+    const h = heights[k];
+    const usableHeight = w.greaterThan(0).and(h.greaterThanEqual(MIN_DECODED_HEIGHT)).and(h.lessThanEqual(MAX_DECODED_HEIGHT));
+    hSum = hSum.add(usableHeight.select(h, float(0)).mul(w));
   }
   const inv = float(1).div(wSum.max(MIN_WEIGHT_SUM));
   const ao = aoSum.mul(inv), height = hSum.mul(inv);
@@ -554,7 +567,7 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const air = light.air(pWorld);
   const color = lit.mul(air.w.oneMinus()).add(air.xyz);
   const dither = interleavedGradientNoise(screenCoordinate.xy);
-  const keep = coverage.greaterThanEqual(COVERAGE_CUTOFF).and(hitSum.greaterThan(MIN_HIT_SUM)).and(dither.lessThan(flat1(fade)));
+  const keep = coverage.greaterThanEqual(COVERAGE_CUTOFF).and(wSum.greaterThan(MIN_HIT_SUM)).and(dither.lessThan(flat1(fade)));
   return { position: world, color, coverage, normal: nWorld, weight: wSum, opacity: keep.select(float(1), float(0)) };
 }
 

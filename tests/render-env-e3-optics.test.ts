@@ -192,14 +192,36 @@ test('transparent crown texels cannot change a hit or the cutout as dilated dept
   for (const emptyHeight of [-1, -0.5, 0.5, 1, 999, NaN, Infinity, -Infinity]) {
     const heights = [-0.5, emptyHeight, NaN] as const;
     assert.deepEqual(crownDepthWeights(heights, validity), [0.6, 0, 0]);
-    assert.deepEqual(crownCoverage(projected, alpha), { coverage: 0.6, keep: true });
+    assert.deepEqual(crownCoverage(projected, alpha, heights), { coverage: 0.6, keep: true });
     assert.deepEqual(crownDepthWeights(heights, blank), blank);
-    assert.deepEqual(crownCoverage(projected, blank), { coverage: 0, keep: false });
+    assert.deepEqual(crownCoverage(projected, blank, heights), { coverage: 0, keep: false });
   }
   assert.deepEqual(crownCoverage(projected, [0.5, 0, 0]), { coverage: 0.3, keep: false });
   assert.deepEqual(crownCoverage(projected, [1, 1, 1]), { coverage: 1, keep: true });
   assert.deepEqual(crownCoverage(blank, [1, 1, 1]), { coverage: 0, keep: false });
   assert.deepEqual(crownCoverage([1e-3, 0, 0], alpha), { coverage: 1, keep: false });
+});
+
+test('malformed positive-weight crown hits never contribute to attributes or change silhouette coverage', () => {
+  const projected = [0.6, 0.4, 0] as const;
+  const opaque = [1, 1, 1] as const;
+  const invalidHeights = [NaN, Infinity, -Infinity, -1.01, 1.01];
+  for (const invalid of invalidHeights) {
+    const heights = [-0.5, invalid, 0] as const;
+    const weights = crownDepthWeights(heights, projected);
+    assert.ok(weights.every(Number.isFinite));
+    assert.deepEqual(weights, [0.6, 0, 0]);
+    assert.deepEqual(crownCoverage(projected, opaque, heights), { coverage: 1, keep: true });
+  }
+  for (const heights of [[NaN, Infinity, -Infinity], [-1.01, 1.01, 0]] as const) {
+    const weights = crownDepthWeights(heights, projected);
+    assert.ok(weights.every(Number.isFinite));
+    assert.deepEqual(weights, [0, 0, 0]);
+    assert.deepEqual(crownCoverage(projected, opaque, heights), { coverage: 1, keep: false });
+  }
+  assert.deepEqual(crownDepthWeights([-1, NaN, 1], [0.6, 0, 0.4]),
+    [0.6 * (0.12 + 0.88 * Math.exp(-4.4)), 0, 0.4], 'both decoded endpoints are usable');
+  assert.deepEqual(crownCoverage([0.6, 0.399, 0.001], opaque, [NaN, 1.01, -1]), { coverage: 1, keep: false });
 });
 
 test('tile mapping keeps the inner image and every sampled mip inside its guard', () => {
@@ -562,6 +584,10 @@ test('WGSL builder keeps every E3 stage within 6 samplers and 16 textures', () =
   assert.match(crown.wgsl, /textureSampleGrad\(/, 'shared explicit gradients across views');
   assert.match(crown.wgsl, /texture_2d_array<f32>/, 'archetype arrays');
   assert.match(crown.wgsl, /crownDepthWeights\(\s*vec3<f32>\(/, 'the crown fragment uses three-view depth weighting');
+  assert.match(crown.wgsl, /let lower = heights >= vec3f\(-1\.0\);/);
+  assert.match(crown.wgsl, /let upper = heights <= vec3f\(1\.0\);/);
+  assert.match(crown.wgsl, /let activeWeights = select\(vec3f\(0\.0\), validity, usable\);/);
+  assert.match(crown.wgsl, /let activeHeights = select\(vec3f\(-2\.0\), heights, usable\);/);
 
   const snapshot = new T.RenderTarget(960, 600, { type: T.HalfFloatType });
   const ssrTarget = new T.RenderTarget(960, 600, { type: T.UnsignedByteType, magFilter: T.NearestFilter, minFilter: T.NearestFilter });
@@ -625,6 +651,8 @@ const crownDepthCases = [
   { name: 'rear', heights: [0.5, 0, -0.5], validity: [0.5, 0.25, 0.25] },
   { name: 'inactive', heights: [-0.5, 1, 0.5], validity: [0.6, 0, 0] },
   { name: 'all rejected', heights: [-1, 0.2, 1], validity: [0, 0, 0] },
+  { name: 'one out of range', heights: [-0.5, 1.01, 0], validity: [0.6, 0.4, 0] },
+  { name: 'all out of range', heights: [-1.01, 1.01, 0], validity: [0.6, 0.4, 0] },
 ] as const;
 
 const gpuEntry = `
