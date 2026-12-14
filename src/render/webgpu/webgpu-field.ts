@@ -251,6 +251,27 @@ export function steerSwap<W>(swap: FieldSwap<W>, shown: readonly [number, number
   swap.request(wanted[0], wanted[1], tier);
 }
 
+/**
+ * What a window is bound for, as the swap's tier: the Smooth switch and the quality its binding is given. Both are
+ * in it. Under Smooth the picture's size does not follow the quality, but the stand-in still binds a window to it,
+ * so a quality that changes while a window is prepared has to start that window over like any other tier change.
+ */
+export function bindingTier(smooth: boolean, quality: 'low' | 'medium' | 'high'): string { return BINDING_TIERS[quality][smooth ? 1 : 0]; }
+// Made once: the scene asks every frame.
+const BINDING_TIERS = { low: ['low', 'smooth low'], medium: ['medium', 'smooth medium'], high: ['high', 'smooth high'] } as const;
+
+/**
+ * Before the scene's targets, tier or cap change. three compiles a window's warm-up against the scene targets as
+ * they are and goes on with it over several waits of its own, so nothing a compile draws into may be resized or
+ * destroyed under it: not on the way down, not on the way up, not for a resize within a tier, and not when the new
+ * size happens to fit beside the old. A window being prepared goes (it was built for the old picture), and one whose
+ * compile is still running is waited for. True when nothing compiles any more and the change may be made.
+ */
+export function settleSwap<W>(swap: FieldSwap<W> | null): boolean {
+  if (swap?.pending) swap.cancel();
+  return !swap?.draining;
+}
+
 /** What a window's arrival hides and shows: an object's layers, as three has them. */
 export interface Parked { layers: { mask: number } }
 export interface Arrival<O extends Parked> {

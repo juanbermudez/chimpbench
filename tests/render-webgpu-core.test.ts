@@ -24,8 +24,9 @@ import {
   FRAME_TIMER_BYTES, FRAME_TIMER_MARKS, FRAME_TIMER_RING, GPU_LOG_WAITS, POST_SCOPES, TIMER_SCOPES, TIMER_START, createFrameTimer, createGpuLog,
   createTimerFrames, percentile, type FrameTimer, type GpuLog, type TimerScope,
 } from '../src/render/webgpu/frame-timer';
+import { outputSizes } from '../src/render/env/output';
 import { nextWindowOrigin } from '../src/render/webgpu/scene-state';
-import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache, type NextOrigin } from '../src/render/webgpu/webgpu-field';
+import { FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache, type NextOrigin } from '../src/render/webgpu/webgpu-field';
 import {
   HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
 } from '../src/render/webgpu/traa';
@@ -524,7 +525,8 @@ type Stamp = { beginningOfPassWriteIndex?: number; endOfPassWriteIndex?: number 
 function timerDevice(features: string[] = ['timestamp-query'], autoMap = true) {
   let queries = new BigUint64Array(0);
   const state = { ns: 1_000_000n, submits: 0, created: 0, destroyed: 0, passes: 0, queries: 0 };
-  const maps: (() => void)[] = [];
+  // Readbacks on their way, oldest first (autoMap off): call one to let it land, or its refuse() to fail it.
+  const maps: ((() => void) & { refuse(): void })[] = [];
   let planned: [bigint, bigint] | null = null;
   const after = (ms: number) => state.ns + BigInt(Math.round(ms * 1e6));
   type Buffer = { data: ArrayBuffer };
@@ -544,7 +546,8 @@ function timerDevice(features: string[] = ['timestamp-query'], autoMap = true) {
       return { data,
         mapAsync(_mode: number, offset = 0, length = size - offset) {
           const done = () => { mapped = [offset, length]; };
-          return autoMap ? Promise.resolve().then(done) : new Promise<void>(resolve => maps.push(() => { done(); resolve(); }));
+          return autoMap ? Promise.resolve().then(done)
+            : new Promise<void>((resolve, reject) => maps.push(Object.assign(() => { done(); resolve(); }, { refuse: () => reject(new Error('map refused')) })));
         },
         getMappedRange(offset = 0, length = size - offset) {
           if (!mapped || offset < mapped[0] || offset + length > mapped[0] + mapped[1]) throw new Error(`getMappedRange(${offset}, ${length}) outside the mapped range`);
@@ -1020,6 +1023,99 @@ test('GPU record row 6: a record that is still closing keeps its frame when the 
   assert.deepEqual([counts(b), b.serial, b.unresolved], [[1, 1, 0], [2], []]);
 });
 
+test('GPU record row 6 with the maps back in reverse: each record keeps its own frame and nothing is dropped', async () => {
+  const r = logRig();
+  r.hooks.land = false;
+  r.log.start(1);
+  r.submit();
+  const first = r.log.stop(r.serial());
+  r.log.start(r.serial() + 1);
+  r.submit();
+  // The second frame's readback lands at the first look, the first frame's at the look after.
+  const [one, two] = r.d.maps.splice(0);
+  r.hooks.onWait = () => { two(); r.hooks.onWait = one; };
+  const second = r.log.stop(r.serial());
+  const [a, b] = [(await first)!, (await second)!];
+  assert.deepEqual([counts(a), a.serial, a.unresolved], [[1, 1, 0], [1], []]);
+  assert.deepEqual([counts(b), b.serial, b.unresolved], [[1, 1, 0], [2], []]);
+  assert.equal(r.timer.dropped, 0);
+  assert.equal(a.ms.concat(b.ms).every(ms => Math.abs(ms - 2) < 1e-5), true, 'both are the 2 ms they took');
+});
+
+test('readbacks are read in the order their frames were submitted, whatever order their maps come back in', async () => {
+  const d = timerDevice(['timestamp-query'], false), timer = createFrameTimer(d.device), out = createTimerFrames(FRAME_TIMER_RING);
+  for (const serial of [1, 2, 3]) d.frame(timer, serial, 2);
+  const [one, two, three] = d.maps.splice(0);
+  three(); await tick();
+  two(); await tick();
+  assert.equal(timer.drain(out), 0, 'the oldest is still on its way: the two behind it wait, mapped');
+  one(); await tick();
+  assert.equal(timer.drain(out), 3);
+  assert.deepEqual([[...out.serial.subarray(0, 3)], [...out.ms.subarray(0, 3)].map(ms => Math.round(ms * 1e5) / 1e5), timer.dropped], [[1, 2, 3], [2, 2, 2], 0]);
+  assert.equal(timer.last.serial, 3);
+  timer.dispose();
+});
+
+test('a readback whose map fails is dropped by itself: the ones behind it are read, and the ones ahead are not held up', async () => {
+  const d = timerDevice(['timestamp-query'], false), timer = createFrameTimer(d.device), out = createTimerFrames(FRAME_TIMER_RING), lost = new Uint32Array(8);
+  const read = () => { const n = timer.drain(out); return [...out.serial.subarray(0, n)]; };
+  for (const serial of [1, 2, 3]) d.frame(timer, serial, 2);
+  const [one, two, three] = d.maps.splice(0);
+  // The middle one fails first, then the newest lands: nothing is read or dropped ahead of the oldest.
+  two.refuse(); await tick();
+  three(); await tick();
+  assert.deepEqual([read(), timer.dropped], [[], 0]);
+  one(); await tick();
+  assert.deepEqual([read(), timer.dropped, timer.drainDropped(lost), lost[0]], [[1, 3], 1, 1, 2]);
+  // The oldest fails: the one behind it is read as soon as it lands.
+  for (const serial of [4, 5]) d.frame(timer, serial, 2);
+  const [four, five] = d.maps.splice(0);
+  four.refuse(); await tick();
+  five(); await tick();
+  assert.deepEqual([read(), timer.dropped, timer.drainDropped(lost), lost[0]], [[5], 2, 1, 4]);
+  // All four buffers are free again.
+  for (const serial of [6, 7, 8, 9]) d.frame(timer, serial, 2);
+  assert.equal(d.maps.length, 4);
+  for (const done of d.maps.splice(0)) done();
+  await tick();
+  assert.deepEqual([read(), timer.dropped], [[6, 7, 8, 9], 2]);
+  timer.dispose();
+});
+
+// Fix D of the R3 audit: no timer is returned from a construction that throws, so nothing could dispose of its parts.
+test('a frame timer that cannot be built destroys what it had made, once, and gives its row back', () => {
+  function rig(fail: 'nothing' | 'query set' | 'second readback') {
+    type Made = { what: string; destroyed: number; destroy(): void };
+    const made: Made[] = [];
+    const resource = (what: string) => { const r: Made = { what, destroyed: 0, destroy() { r.destroyed++; } }; made.push(r); return r; };
+    let buffers = 0;
+    // Its creators live on the prototype, as GPUDevice's do, so the tap counts what is made.
+    class Device {
+      features = new Set(['timestamp-query']);
+      createTexture(_: GPUTextureDescriptor) { return resource('texture'); }
+      createQuerySet() { if (fail === 'query set') throw new Error('query set refused'); return resource('query set'); }
+      // The resolve buffer, then the four readbacks.
+      createBuffer(_: GPUBufferDescriptor) { if (++buffers === 3 && fail === 'second readback') throw new Error('buffer refused'); return resource('buffer'); }
+    }
+    const device = new Device() as unknown as GPUDevice, ledger = createGpuLedger(MiB);
+    tapDevice(device, ledger);
+    return { ledger, made, create: () => createFrameTimer(device, ledger) };
+  }
+  const first = rig('query set');
+  assert.throws(first.create, /query set refused/);
+  assert.deepEqual([first.ledger.used(), first.ledger.live(), first.ledger.rows().size, first.made.length], [0, 0, 0, 0]);
+  const midway = rig('second readback');
+  assert.throws(midway.create, /buffer refused/);
+  assert.deepEqual(midway.made.map(r => `${r.what} ${r.destroyed}`), ['query set 1', 'buffer 1', 'buffer 1'], 'the query set, the resolve buffer and the first readback');
+  assert.deepEqual([midway.ledger.used(), midway.ledger.live(), midway.ledger.rows().size], [0, 0, 0]);
+  // And one that is built holds its row until it is disposed, and destroys each part once however often that is.
+  const whole = rig('nothing'), timer = whole.create();
+  assert.deepEqual([timer.supported, whole.ledger.used(), whole.ledger.live(), whole.made.length], [true, FRAME_TIMER_BYTES, 5 * 512, 6]);
+  timer.dispose(); timer.dispose();
+  assert.deepEqual(whole.made.map(r => r.destroyed), [1, 1, 1, 1, 1, 1]);
+  assert.deepEqual([whole.ledger.used(), whole.ledger.live()], [0, 0]);
+});
+
 test('GPU record row 7: frames dropped after an empty record closed leave it at 0 / 0 / 0', async () => {
   const r = logRig();
   r.log.start(1);
@@ -1072,7 +1168,7 @@ test('a GPU record counts its own losses by kind and names what never came back'
 // ---------------------------------------------------------------------------------------------------------------
 // webgpu-field.ts
 
-interface Win { id: string }
+interface Win { id: string; quality?: string }
 function swapRig(opts: { buildSteps?: number; mountSteps?: number; stepMs?: number; bytes?: number; bytesOf?: (win: Win) => number; cap?: number; vacate?: boolean } = {}) {
   const log: string[] = [], clock = { t: 0 };
   const warms: { win: Win; resolve(): void; reject(e: Error): void }[] = [];
@@ -1517,27 +1613,29 @@ test('an attribute that is not dynamic is sent as three sends it: when its versi
 function cameraRig(opts: { bytes?: number; cap?: number } = {}) {
   const log: string[] = [], warms: { win: Win; resolve(): void }[] = [], committed: string[] = [];
   const ledger = opts.cap ? createGpuLedger(opts.cap) : null;
-  const state = { shown: [0, 0] as [number, number], vacant: false, tier: 'high' };
-  function* build(x: number, z: number): Generator<void, Win, void> { log.push(`build ${x},${z} ${state.tier}`); yield; return { id: `${x},${z}` }; }
-  function* mount(): Generator<void, void, void> { yield; }
+  const state = { shown: [0, 0] as [number, number], vacant: false, smooth: false, quality: 'high' as 'low' | 'medium' | 'high' };
+  const handed: Win[] = [];
+  function* build(x: number, z: number): Generator<void, Win, void> { log.push(`build ${x},${z} ${bindingTier(state.smooth, state.quality)}`); yield; return { id: `${x},${z}` }; }
+  // The stand-in binds a window to the quality of the moment (env-bridge-stub.ts, bind).
+  function* mount(win: Win): Generator<void, void, void> { win.quality = state.quality; yield; }
   const swap = createFieldSwap<Win>(build, mount, win => new Promise<void>(resolve => { warms.push({ win, resolve }); }), ledger, {
     bytes: () => opts.bytes ?? 0, discard: win => { log.push(`discard ${win.id}`); }, vacate: () => { log.push('vacate'); state.vacant = true; } });
   swap.adopt({ id: '0,0' });
   const wants: NextOrigin = (origin, x, z, out) => nextWindowOrigin(origin, x, z, 4000, out);
   /** One frame with the focus at (x, z). */
   function frame(x: number, z: number) {
-    steerSwap(swap, state.shown, state.vacant, x, z, wants, state.tier);
+    steerSwap(swap, state.shown, state.vacant, x, z, wants, bindingTier(state.smooth, state.quality));
     if (state.vacant) assert.equal(swap.pending, true, 'with nothing on screen a window is always on its way');
     const win = swap.step(2);
     if (!win) return;
-    committed.push(win.id);
+    committed.push(win.id); handed.push(win);
     state.shown = win.id.split(',').map(Number) as [number, number];
     state.vacant = false;
   }
   /** Frames at (x, z) until `n` warm-ups have started. */
   const until = (n: number, x: number, z: number) => { for (let i = 0; warms.length < n; i++) { assert.equal(i < 50, true, 'the swap reached its warm-up'); frame(x, z); } };
   const builds = () => log.filter(l => l.startsWith('build'));
-  return { swap, log, warms, committed, ledger, state, frame, until, builds };
+  return { swap, log, warms, committed, handed, ledger, state, frame, until, builds };
 }
 
 test('a focus that returns to the window on screen cancels the window it had left for: A, B, back to A', async () => {
@@ -1624,9 +1722,9 @@ test('with the window gone, a focus that comes home has its window built again, 
   assert.deepEqual(r.swap.target, [0, 0]);
   // The tier changes while it is prepared: a window bound for the old tier is not handed over.
   r.until(1, 0, 0);
-  r.state.tier = 'smooth';
+  r.state.smooth = true;
   r.frame(0, 0);
-  assert.deepEqual(r.builds(), ['build 96,0 high', 'build 0,0 high', 'build 0,0 smooth']);
+  assert.deepEqual(r.builds(), ['build 96,0 high', 'build 0,0 high', 'build 0,0 smooth high']);
   r.warms[0].resolve();
   await tick();
   r.frame(0, 0);
@@ -1637,6 +1735,116 @@ test('with the window gone, a focus that comes home has its window built again, 
   r.frame(0, 0);
   assert.deepEqual([r.committed, r.state.vacant], [['0,0'], false]);
   assert.equal(r.log.filter(l => l === 'discard 0,0').length, 1);
+});
+
+// Fix B of the R3 audit. Under Smooth the picture's size does not follow the quality, so nothing else restarts a swap
+// when the quality changes: the key has to.
+for (const vacated of [false, true]) test(`under Smooth, a quality that changes while a window compiles starts it over${vacated ? ', with the window gone too' : ''}: Medium is handed over, not High`, async () => {
+  const r = vacated ? cameraRig({ bytes: 600, cap: 1000 }) : cameraRig();
+  r.state.smooth = true;
+  if (vacated) {
+    r.ledger!.submit(1);
+    for (let i = 0; !r.state.vacant; i++) { assert.equal(i < 20, true, 'A leaves'); r.frame(100, 0); }
+    r.ledger!.retire(1);
+  }
+  r.until(1, 100, 0);
+  assert.equal(r.warms[0].win.quality, 'high', 'B is bound for High and compiling');
+  r.state.quality = 'medium';
+  r.frame(100, 0);
+  assert.deepEqual(r.builds(), ['build 96,0 smooth high', 'build 96,0 smooth medium']);
+  r.warms[0].resolve();
+  await tick();
+  r.frame(100, 0);
+  assert.deepEqual(r.handed, [], 'the window bound for High is not handed over');
+  r.until(2, 100, 0);
+  r.warms[1].resolve();
+  await tick();
+  r.frame(100, 0);
+  assert.deepEqual([r.handed, r.state.vacant], [[{ id: '96,0', quality: 'medium' }], false]);
+  assert.equal(r.log.filter(l => l === 'discard 96,0').length, 1, 'and the High one is disposed, once');
+});
+
+test('the swap is keyed by the Smooth switch and the quality together, with one string per pair', () => {
+  const keys = [false, true].flatMap(smooth => (['low', 'medium', 'high'] as const).map(quality => bindingTier(smooth, quality)));
+  assert.deepEqual(keys, ['low', 'medium', 'high', 'smooth low', 'smooth medium', 'smooth high']);
+});
+
+// --- The scene's targets while a window compiles (scene-webgpu.ts, applySize). Fix A of the R3 audit: three goes on
+// compiling a warm-up against the scene targets after its own waits, and RenderTarget.setSize disposes the
+// attachments. With room under the cap nothing used to stop a tier change or a resize from doing that mid-compile.
+
+/**
+ * applySize as the scene orders it (the swap is settled before anything is sized), over the scene's own sizes and a
+ * render target of three's. `seen.disposals` counts the times its attachments were thrown away.
+ */
+async function sizeRig() {
+  const { GPU_INTERNAL_RATIO, GPU_SMOOTH_RATIO } = await import('../src/render/webgpu/scene-webgpu');
+  const r = warmRig(), target = new T.RenderTarget(1, 1, { count: 2, type: T.HalfFloatType });
+  const seen = { disposals: 0 }, applied: string[] = [];
+  target.addEventListener('dispose', () => { seen.disposals++; });
+  const asked = { css: 1440, smooth: false, quality: 'high' as 'low' | 'medium' | 'high' };
+  let dirty = true;
+  function applySize() {
+    if (!settleSwap(r.swap)) return false;
+    const sizes = outputSizes(asked.css, 900, 2, asked.smooth ? GPU_SMOOTH_RATIO : GPU_INTERNAL_RATIO[asked.quality]);
+    target.setSize(sizes.internalW, sizes.internalH);
+    applied.push(`${bindingTier(asked.smooth, asked.quality)} ${sizes.internalW}x${sizes.internalH}`);
+    dirty = false;
+    return true;
+  }
+  /** A frame of the scene: the sizes first, and nothing else while they wait. Then the camera's swap, towards B. */
+  const frame = () => { if (dirty && !applySize()) return; r.swap.request(100, 0, bindingTier(asked.smooth, asked.quality)); r.swap.step(2); };
+  const ask = (change: Partial<typeof asked>) => { Object.assign(asked, change); dirty = true; };
+  /** Frames until `n` compiles are waiting. */
+  const until = (n: number) => { for (let i = 0; r.gates.length < n; i++) { assert.equal(i < 50, true, 'the swap reached its warm-up'); frame(); } };
+  return { ...r, target, seen, applied, frame, ask, until };
+}
+
+for (const [name, first, change, was, now] of [
+  ['High to Medium', {}, { quality: 'medium' }, 'high 1920x1200', 'medium 1560x1080'],
+  ['Smooth to High', { smooth: true }, { smooth: false }, 'smooth high 1440x900', 'high 1733x1200'],
+  ['a resize within High, 1440 to 1380 wide', {}, { css: 1380 }, 'high 1920x1200', 'high 1733x1200'],
+] as const) test(`a window compiling when the picture changes (${name}) keeps the targets it is compiled against until it settles`, async () => {
+  const r = await sizeRig();
+  r.ask(first);
+  r.until(1);
+  const sized = r.seen.disposals;
+  assert.deepEqual([r.applied, r.ledger.used(), r.ledger.capBytes], [[was], 200, 1000], 'B compiles its first root with room to spare under the cap');
+  r.ask(change);
+  for (let i = 0; i < 3; i++) r.frame();
+  assert.deepEqual([r.swap.pending, r.swap.draining], [false, true], 'B is cancelled and still compiling');
+  assert.deepEqual([r.seen.disposals - sized, r.applied, `${r.target.width}x${r.target.height}`], [0, [was], was.split(' ').pop()], 'no attachment is disposed, and the tier and the sizes are as they were');
+  assert.deepEqual([r.discarded, r.gates.length], [[], 1], 'B is whole, and nothing else has started');
+  // What is asked changes again during the wait: what is applied in the end is what is asked then.
+  r.ask({ css: 1300 });
+  r.frame();
+  assert.equal(r.seen.disposals - sized, 0);
+  r.gates[0].resolve();
+  await tick();
+  assert.deepEqual([r.of('100,0'), r.discarded, r.seen.disposals - sized], [B_TERRAIN_ONLY, ['100,0'], 0], 'B was whole to the end of its compile, and is disposed before anything is sized');
+  r.frame();
+  assert.deepEqual([r.applied, r.seen.disposals - sized], [[was, now], 1]);
+  // And B is prepared again, for the new picture.
+  r.until(2);
+  assert.equal(r.gates[1].win.id, '100,0');
+});
+
+test('the scene settles the swap before it sizes anything, sizes nothing anywhere else, and keys the swap by what binds a window', () => {
+  // The scene itself needs a GPU. This holds its wiring to the rig above.
+  const source = readFileSync(new URL('../src/render/webgpu/scene-webgpu.ts', import.meta.url), 'utf8');
+  const from = source.indexOf('function applySize(): boolean {'), to = source.indexOf('const observer = new ResizeObserver(resize);');
+  assert.equal(from > 0 && to > from, true, 'applySize is where it was');
+  const statements = source.slice(from, to).split('\n').slice(1).map(line => line.trim()).filter(line => line !== '' && !line.startsWith('//'));
+  assert.equal(statements[0], 'if (!settleSwap(swap)) return false;');
+  // And the swap is keyed by what its binding reads.
+  assert.match(source, /yield\* stub\.bind\(win, quality, /);
+  assert.match(source, /steerSwap\(swap!, win\.origin, windowOff, rig\.target\.x, rig\.target\.z, wantsOrigin, bindingTier\(smooth, quality\)\);/);
+  // The cap, the environment's tier, the scene slot, the post chain's targets and the canvas.
+  for (const call of ['ledger.setCap(', '.setTier(smooth)', 'setTier?.(smooth)', 'sceneRT.setSize(', 'post!.resize(', 'renderer!.setSize(', ' vacateTargets();']) {
+    const at: number[] = [];
+    for (let i = source.indexOf(call); i >= 0; i = source.indexOf(call, i + 1)) at.push(i);
+    assert.equal(at.length > 0 && at.every(i => i > from && i < to), true, `${call} is called in applySize only`);
+  }
 });
 
 // --- A committed window's hidden frames and the cut they owe (createArrival).

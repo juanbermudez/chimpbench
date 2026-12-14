@@ -51,7 +51,7 @@ import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from '
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
-import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
+import { FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
 import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
@@ -406,13 +406,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * Throws when the picture does not fit with nothing left to wait for; the scene then falls back to WebGL2.
      */
     function applySize(): boolean {
+      // First, whatever is asked: a window being prepared goes, and while its warm-up is still compiling against
+      // these targets and under this cap (webgpu-field.ts) nothing here changes. The sizes stay dirty, and what is
+      // applied when the compile has settled is what is asked then.
+      if (!settleSwap(swap)) return false;
       const { internalW: w, internalH: h, nativeW, nativeH } = sizes, tier = smooth ? 'Smooth' : quality;
       const cap = smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high, down = cap < ledger.capBytes;
-      // On the way down the window being prepared goes: it was reserved under the higher cap.
-      if (down && swap?.pending) swap.cancel();
-      // A cancelled warm-up is still compiling against these targets and under this cap (webgpu-field.ts). Both stay
-      // as they are until it has settled and its window is disposed.
-      if (swap?.draining) return false;
       if (down) {
         // The last submitted High frame keeps its own cap until its targets
         // have retired. No Smooth allocation or draw may precede that fence.
@@ -425,11 +424,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const envReady = real ? real.setTier(smooth) : stub?.setTier?.(smooth) ?? true;
       if (w !== sceneW || h !== sceneH || sceneHeld) {
         if (ledger.used() + w * h * 20 > cap || !ledger.reserve('scene', w * h * 20, 'core')) {
-          // The new slot does not fit beside what is there: a window that was being built for the old picture goes,
-          // and once nothing compiles against them any more the old picture's targets. Then the frames that drew
+          // The new slot does not fit beside what is there: the old picture's targets go, and the frames that drew
           // into them have to finish.
-          if (swap?.pending) swap.cancel();
-          if (swap?.draining) return false;
           vacateTargets();
           if (ledger.pending() > 0) return false;
           if (!ledger.reserve('scene', w * h * 20, 'core')) throw new Error(`The ${tier} picture does not fit in GPU memory: its scene targets were refused`);
@@ -527,9 +523,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const wantsOrigin = (origin: readonly [number, number], x: number, z: number, out: [number, number]) => nextWindowOrigin(origin, x, z, world.size / 2, out);
     /**
      * The camera's intent for this frame, before the swap is stepped (steerSwap). A window is bound with the tier's
-     * settings (the stand-in binds it to the quality), so one that was being prepared for another tier starts over.
+     * settings (the stand-in binds it to the quality, under Smooth too), so one that was being prepared for another
+     * tier or another quality starts over.
      */
-    function steer() { steerSwap(swap!, win.origin, windowOff, rig.target.x, rig.target.z, wantsOrigin, smooth ? 'smooth' : quality); }
+    function steer() { steerSwap(swap!, win.origin, windowOff, rig.target.x, rig.target.z, wantsOrigin, bindingTier(smooth, quality)); }
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
       // Compiles the new window's programs against the scene's lights and targets while it is still detached. A

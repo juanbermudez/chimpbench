@@ -45,6 +45,8 @@ export const TIMER_START = 255;
 const MARKS = FRAME_TIMER_MARKS, SLOTS = 64, MARK_BYTES = MARKS * 8, POOL = 4, START = TIMER_START;
 /** A span longer than this is a stall or a clock that was reset, not a frame time: the frame is counted as dropped. */
 const LONGEST_NS = 1e9;
+/** A readback: its map is on its way, has come back, or was refused. */
+const WAITING = 0, MAPPED = 1, FAILED = 2;
 
 /** Resolved frames, as parallel arrays: createTimerFrames makes them, FrameTimer.drain fills them. */
 export interface TimerFrames {
@@ -112,11 +114,22 @@ export const FRAME_TIMER_BYTES = SLOTS * MARK_BYTES + MARK_BYTES + POOL * MARK_B
 export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: GpuLedger | null): FrameTimer {
   if (!device || !device.features.has('timestamp-query')) return NONE;
   if (ledger && !ledger.reserve('frame-timer', FRAME_TIMER_BYTES, 'core')) return NONE;
-  const querySet = device.createQuerySet({ type: 'timestamp', count: SLOTS * MARKS });
-  // One frame of resolved marks, always at offset 0 (a resolve offset must be a multiple of 256): each frame's copy
-  // into its readback buffer is encoded right after its resolve, so the next frame is free to overwrite it.
   const make = (descriptor: GPUBufferDescriptor) => (ledger ? ledger.within('frame-timer', 'core', () => device.createBuffer(descriptor)) : device.createBuffer(descriptor));
-  const resolve = make({ size: MARK_BYTES, usage: 0x0200 | 0x0004 }); // QUERY_RESOLVE | COPY_SRC
+  // Everything the timer holds on the GPU is made here, before anything else. A device that refuses one of them
+  // throws: what was made up to there is destroyed and the row given back, since no timer is returned to dispose of.
+  const made: { destroy(): void }[] = [], readbacks: GPUBuffer[] = [];
+  let querySet: GPUQuerySet, resolve: GPUBuffer;
+  try {
+    made.push(querySet = device.createQuerySet({ type: 'timestamp', count: SLOTS * MARKS }));
+    // One frame of resolved marks, always at offset 0 (a resolve offset must be a multiple of 256): each frame's copy
+    // into its readback buffer is encoded right after its resolve, so the next frame is free to overwrite it.
+    made.push(resolve = make({ size: MARK_BYTES, usage: 0x0200 | 0x0004 })); // QUERY_RESOLVE | COPY_SRC
+    for (let i = 0; i < POOL; i++) { const buffer = make({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); made.push(buffer); readbacks.push(buffer); } // MAP_READ | COPY_DST
+  } catch (error) {
+    for (const object of made) object.destroy();
+    ledger?.release('frame-timer');
+    throw error;
+  }
   // The open slot: which serial it holds, how many marks were claimed, what each mark is, and whether a pass went
   // without.
   const kinds = new Uint8Array(MARKS);
@@ -125,9 +138,13 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   const frames = createTimerFrames(FRAME_TIMER_RING);
   let head = 0, count = 0, dropped = 0, disposed = false, epoch = -1;
   const last = { serial: -1, marks: 0, kinds: new Uint8Array(MARKS), at: new Float64Array(MARKS) };
-  // Start of the last frame that resolved. A mark from before it is not this frame's: it is what a pass that did no
+  // Start of the last frame that was read. A mark from before it is not this frame's: it is what a pass that did no
   // work left untouched in a query an older frame wrote.
   let floor = 0;
+  // Readbacks are read in the order their frames were submitted, whatever order their maps come back in: the floor
+  // is the frame before, so a frame read ahead of an older one would put the older one's marks below it, and that
+  // frame would be taken for a clock that went back. `sent` numbers the readbacks, `due` is the next one to read.
+  let sent = 0, due = 0;
   // Which frames were dropped, for whoever keeps a record by serial (drainDropped).
   const lost = new Uint32Array(SLOTS);
   let lostHead = 0, lostCount = 0;
@@ -145,11 +162,12 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   // The stretches covered so far while a frame's passes are walked: apart from each other, in order.
   const coverLo = new Float64Array(MARKS), coverHi = new Float64Array(MARKS);
 
-  const pool = Array.from({ length: POOL }, () => {
-    const buffer = make({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); // MAP_READ | COPY_DST
-    const entry = { buffer, busy: false, serial: 0, marks: 0, kinds: new Uint8Array(MARKS),
-      mapped() {
-        if (disposed) return;
+  const pool = readbacks.map(buffer => {
+    const entry = { buffer, busy: false, serial: 0, marks: 0, kinds: new Uint8Array(MARKS), order: 0, state: WAITING,
+      mapped() { entry.state = MAPPED; settle(); },
+      failed() { entry.state = FAILED; settle(); },
+      /** The mapped marks become the frame's result, or the frame is dropped. */
+      read() {
         const n = entry.marks;
         // Nanoseconds as two words each: a double holds them exactly, and no BigInt is made per mark.
         const words = new Uint32Array(entry.buffer.getMappedRange(0, n * 8));
@@ -209,12 +227,27 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
           frames.start[w] = (lo - epoch) / 1e6; frames.end[w] = (hi - epoch) / 1e6;
         }
         entry.buffer.unmap();
-        entry.busy = false;
       },
-      failed() { entry.busy = false; drop(entry.serial); },
     };
     return entry;
   });
+  /**
+   * Reads every readback that is due: the oldest one submitted, while its map has come back. One whose map failed is
+   * dropped and the next is due. One that came back ahead of an older one stays mapped until that one has settled.
+   */
+  function settle() {
+    if (disposed) return;
+    for (let entry = oldest(); entry && entry.state !== WAITING; entry = oldest()) {
+      if (entry.state === MAPPED) entry.read(); else drop(entry.serial);
+      entry.busy = false;
+      due++;
+    }
+  }
+  /** The readback that is due, if there is one. */
+  function oldest() {
+    for (let i = 0; i < POOL; i++) if (pool[i].busy && pool[i].order === due) return pool[i];
+    return null;
+  }
 
   return {
     supported: true, status: 'timestamp-query', last,
@@ -248,7 +281,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
       encoder.resolveQuerySet(querySet, slot * MARKS, n, resolve, 0);
       encoder.copyBufferToBuffer(resolve, 0, free.buffer, 0, n * 8);
       device.queue.submit([encoder.finish()]);
-      free.busy = true; free.serial = serial; free.marks = n; free.kinds.set(kinds);
+      free.busy = true; free.serial = serial; free.marks = n; free.kinds.set(kinds); free.order = sent++; free.state = WAITING;
       free.buffer.mapAsync(0x0001, 0, n * 8).then(free.mapped, free.failed);
     },
     drain(out) {
@@ -271,8 +304,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
     dispose() {
       if (disposed) return;
       disposed = true;
-      querySet.destroy(); resolve.destroy();
-      for (const p of pool) p.buffer.destroy();
+      for (const object of made) object.destroy();
       ledger?.release('frame-timer');
     },
   };
