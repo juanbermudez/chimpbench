@@ -10,6 +10,7 @@ import { ROW_TEXELS } from '../src/render/creatures/rig';
 import { WAVE_DT } from '../src/render/env/physics-env';
 import { createPackedGroundQueries, fruitInFlight, type FruitEvents, type VineAnchors } from '../src/render/physics';
 import { ANCHOR, ANCHOR_FLOATS, POOL, POOL_WORDS, createBindBuffer, packBindVertex } from '../src/render/webgpu/compute-skinning';
+import { createC4GpuDriver, type C4FrameOutput, type CullHandleRuntime } from '../src/render/webgpu/c4-gpu-driver';
 import { INDIRECT, GROUP, packGroup } from '../src/render/webgpu/gpu-culler';
 import { createGpuLedger, type GpuLedger } from '../src/render/webgpu/ledger';
 import type { GpuFormat, GpuKernel, GpuResource, PhysicsFrameInput } from '../src/render/webgpu/physics-env';
@@ -20,6 +21,7 @@ import { createShaderBuilder, stageBindings } from './helpers/wgsl-build';
 const X = 1600.25, Z = 3200.75;
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const COUNT = 10_000;
+const WARM_FRAMES = 3_000;
 const CULL_KIND = { name: 'chimp', indexCount: 3, firstIndex: 0, baseVertex: 0, maxInstances: 2, occlusion: true, lightMask: 1 };
 
 class Port {
@@ -195,34 +197,62 @@ function skinOne(bridge: Bridge) {
 
 function loadGroups(bridge: Bridge, cpuOwned: boolean) {
   const handle = bridge.registerCullKind({ ...CULL_KIND, cpuOwned });
-  packGroup(handle.groups, 0, 0.5, 0.3, 0.5, 0.05, 0, 1, handle.kind, 0);
-  packGroup(handle.groups, 1, -2, 0.3, 0.5, 0.05, 1, 1, handle.kind, 0);
-  handle.setCounts(2, 2);
+  fillGroups(handle);
   return handle;
 }
 
-if (process.argv.includes('--w4-gp1')) {
+function fillGroups(handle: CullHandleRuntime): void {
+  packGroup(handle.groups, 0, 0.5, 0.3, 0.5, 0.05, 0, 1, handle.kind, 0);
+  packGroup(handle.groups, 1, -2, 0.3, 0.5, 0.05, 1, 1, handle.kind, 0);
+  handle.setCounts(2, 2);
+}
+
+if (process.argv.includes('--w4-gp1') || process.argv.includes('--w4-gp1-c4')) {
   const gc = global.gc;
   assert.ok(gc, 'GP-1 child needs --expose-gc');
   const f = makeFixture();
-  const bridge = createWave4Bridge(f.options);
-  skinOne(bridge);
-  loadGroups(bridge, false);
-  f.events();
-  f.enableVine();
-  f.setWater(0.5);
+  const standalone = process.argv.includes('--w4-gp1-c4');
+  const bridge = standalone ? null : createWave4Bridge(f.options);
+  const driver = standalone ? createC4GpuDriver(f.options.c4) : null;
   const frame = f.frame;
   const hooks = f.hooks;
-  function run(from: number, to: number) {
-    for (let i = from; i < to; i++) {
-      frame.c4.serial = i; frame.kinetic.serial = i; frame.loads.serial = i;
-      frame.physics.elapsed = i * WAVE_DT;
-      frame.physics.focusX = X + (i & 7) * 0.0625;
-      if (i % 120 === 0) f.drop(i, 0.75);
-      bridge.step(frame, hooks);
-    }
+  const renderer = f.options.gpu!.renderer;
+  const output: C4FrameOutput = {
+    serial: 0, cut: false, cullCut: false, occlusionActive: false, retestPending: false,
+    hiZRebuilt: false, hiZLevels: 0, skinBank: 0, rotation: 0,
+  };
+
+  if (bridge) {
+    skinOne(bridge);
+    loadGroups(bridge, false);
+    f.events();
+    f.enableVine();
+    f.setWater(0.5);
+  } else if (driver) {
+    const kind = driver.registerSkinKind({ name: 'probe', vertexCount: 1, bind: createBindBuffer(1).attribute, morphTargets: 0 });
+    assert.ok(driver.acquireSkinJob(0, kind));
+    fillGroups(driver.culler.register(CULL_KIND));
   }
-  for (let i = 1; i <= 3000; i += 500) run(i, i + 500);
+  function bridgeFrame(i: number) {
+    frame.c4.serial = i; frame.kinetic.serial = i; frame.loads.serial = i;
+    frame.physics.elapsed = i * WAVE_DT;
+    frame.physics.focusX = X + (i & 7) * 0.0625;
+    if (i % 120 === 0) f.drop(i, 0.75);
+    bridge!.step(frame, hooks);
+  }
+  function standaloneFrame(i: number) {
+    frame.c4.serial = i;
+    driver!.runFrame(renderer, frame.c4, hooks, output);
+  }
+  const runFrame = standalone ? standaloneFrame : bridgeFrame;
+  function run(from: number, to: number) {
+    for (let i = from; i < to; i++) runFrame(i);
+  }
+  for (let i = 1; i <= WARM_FRAMES; i += 50) run(i, i + 50);
+  // Let the renderer-independent compiler tasks and measurement helpers
+  // finish warm-up before starting the measured frame sequence.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  for (let i = 0; i < 20; i++) { getHeapStatistics(); performance.now(); }
   const gcTimes: number[] = [];
   const observer = new PerformanceObserver(entries => {
     for (const entry of entries.getEntries()) gcTimes.push(entry.startTime);
@@ -231,17 +261,18 @@ if (process.argv.includes('--w4-gp1')) {
   gc(); gc();
   const before = getHeapStatistics().used_heap_size;
   const begin = performance.now();
-  run(3001, 3001 + COUNT);
+  for (let i = WARM_FRAMES + 1; i <= WARM_FRAMES + COUNT; i += 50) run(i, i + 50);
   const end = performance.now();
   const growth = getHeapStatistics().used_heap_size - before;
   await new Promise(resolve => setTimeout(resolve, 40));
   const gcEntries = gcTimes.filter(time => time >= begin && time <= end).length;
   observer.disconnect();
   process.stdout.write(JSON.stringify({
-    growth, gcEntries, frames: bridge.dynamics.banks.serial - 3000, settled: f.settled,
-    waveDispatches: f.port.waveDispatches, c4Dispatches: f.c4Dispatches, trunks: bridge.trunks.count,
+    growth, gcEntries, frames: (bridge?.dynamics.banks.serial ?? output.serial) - WARM_FRAMES, settled: f.settled,
+    waveDispatches: f.port.waveDispatches, c4Dispatches: f.c4Dispatches, trunks: bridge?.trunks.count ?? 0,
   }));
-  bridge.dispose();
+  bridge?.dispose();
+  driver?.dispose();
 } else {
 
 test('E4 shares the 0.125 m chart, caustics and bitset, and gates cut, pause, remount and playback history', t => {
@@ -370,6 +401,97 @@ test('hidden to visible injects the wake, splash and footstep once on the same s
   f.advance(bridge, false);
   assert.equal(f.port.wakeUploads, 1);
   assert.equal(f.port.stampUploads, 1);
+});
+
+test('the final pose is read at cull and late cut or fast-forward events are retired in that frame', t => {
+  const f = makeFixture();
+  const bridge = createWave4Bridge(f.options);
+  t.after(bridge.dispose);
+  f.advance(bridge);
+  for (const mode of ['normal', 'cut', 'fast'] as const) {
+    f.frame.c4.cut = mode === 'cut';
+    f.frame.physics.simRate = mode === 'fast' ? 180 : 1;
+    f.frame.c4.serial++;
+    f.frame.loads.serial++;
+    const wakes = f.port.wakeUploads, stamps = f.port.stampUploads;
+    bridge.begin(f.frame);
+    assert.equal(f.port.wakeUploads, wakes);
+    if (mode !== 'normal') {
+      assert.equal(bridge.physics.windBinding(), null);
+      assert.equal(bridge.physics.waveBinding(), null);
+    }
+    f.events();
+    f.frame.kinetic.serial++;
+    bridge.cull();
+    bridge.prepass(f.hooks);
+    bridge.buildHiZ();
+    bridge.retest(f.hooks);
+    assert.equal(f.port.wakeUploads, wakes + +(mode === 'normal'));
+    assert.equal(f.port.stampUploads, stamps + +(mode === 'normal'));
+    f.frame.c4.cut = false;
+    f.frame.physics.simRate = 1;
+    f.advance(bridge, false);
+    assert.equal(f.port.wakeUploads, wakes + +(mode === 'normal'));
+    assert.equal(f.port.stampUploads, stamps + +(mode === 'normal'));
+  }
+  const wakes = f.port.wakeUploads;
+  bridge.step(f.frame, {
+    ...f.hooks,
+    publishPoses() {
+      assert.equal(bridge.phase, 'begun');
+      assert.equal(f.port.wakeUploads, wakes);
+      f.frame.kinetic.serial++;
+    },
+  });
+  assert.equal(f.port.wakeUploads, wakes + 1);
+});
+
+test('remount, dispose and GPU rollback settle an in-flight fruit once while its window owns it', () => {
+  for (const action of ['remount', 'dispose', 'register-refusal', 'write-refusal'] as const) {
+    const f = makeFixture();
+    const bridge = createWave4Bridge(f.options);
+    f.advance(bridge);
+    f.drop(77, 3);
+    f.advance(bridge);
+    assert.equal(fruitInFlight(bridge.dynamics.fruit), 1);
+    assert.equal(f.settled, 0);
+    switch (action) {
+      case 'remount':
+        bridge.remount(f.options.trunks, f.options.window!);
+        assert.equal(bridge.disposed, false);
+        for (let i = 0; i < 45; i++) f.advance(bridge, false);
+        break;
+      case 'dispose':
+        bridge.dispose();
+        break;
+      case 'register-refusal':
+        f.ledger.setCap(f.ledger.used());
+        assert.throws(() => loadGroups(bridge, false), /fit the GPU ledger/);
+        break;
+      case 'write-refusal':
+        f.port.failOnWrite = true;
+        assert.throws(() => f.advance(bridge), /ledger refused/);
+        break;
+    }
+    assert.equal(f.settled, 1, action);
+    assert.equal(f.settledId, 77, action);
+    assert.ok(Math.abs(f.settledY - 0.025) < 1e-8, action);
+    assert.equal(fruitInFlight(bridge.dynamics.fruit), 0, action);
+    assert.equal(f.port.stampUploads, 0, action);
+    bridge.dispose();
+    assert.equal(f.settled, 1, action);
+    assert.equal(f.ledger.used(), 0, action);
+  }
+
+  const f = makeFixture();
+  const bridge = createWave4Bridge(f.options);
+  f.advance(bridge);
+  f.drop(38, 3);
+  f.advance(bridge);
+  f.frame.epoch++;
+  f.advance(bridge);
+  bridge.dispose();
+  assert.equal(f.settled, 0, 'a new epoch must never receive an old fruit ID');
 });
 
 test('settled fruit uses the existing mud pixels and only finite water rows become splashes', t => {
@@ -582,18 +704,28 @@ test('ledger refusal unwinds partial mounts, registrations and in-frame residenc
   assert.equal(step.port.kernels.size, 0);
 });
 
-test('GP-1 combined E4, live XPBD and C4 for 10,000 frames after 3,000 warm-up frames', t => {
-  const receipt = JSON.parse(execFileSync(process.execPath, [
-    '--expose-gc', '--import', 'tsx', fileURLToPath(import.meta.url), '--w4-gp1',
-  ], { encoding: 'utf8', timeout: 120_000 }));
-  t.diagnostic(JSON.stringify(receipt));
-  assert.equal(receipt.frames, COUNT);
-  assert.equal(receipt.trunks, 32);
-  assert.ok(receipt.settled > 50);
-  assert.ok(receipt.waveDispatches >= 2 * COUNT);
-  assert.ok(receipt.c4Dispatches >= 9 * COUNT);
-  assert.equal(receipt.gcEntries, 0);
-  assert.ok(receipt.growth <= 65_536, `GP-1 grew by ${receipt.growth} B`);
-});
+for (const [mode, label] of [
+  ['--w4-gp1', 'combined E4, live XPBD and C4'],
+  ['--w4-gp1-c4', 'standalone C4'],
+] as const) {
+  test(`GP-1 ${label} for 10,000 frames after 3,000 warm-up frames`, t => {
+    // Complete V8 tier-up during the bounded warm-up. Late background compilation
+    // makes the measured heap depend on how busy the host is.
+    const receipt = JSON.parse(execFileSync(process.execPath, [
+      '--expose-gc', '--no-concurrent-recompilation', '--invocation-count-for-turbofan=1000',
+      '--import', 'tsx', fileURLToPath(import.meta.url), mode,
+    ], { encoding: 'utf8', timeout: 120_000 }));
+    t.diagnostic(JSON.stringify(receipt));
+    assert.equal(receipt.frames, COUNT);
+    assert.equal(receipt.c4Dispatches, 11 * (COUNT + WARM_FRAMES) - 2);
+    if (mode === '--w4-gp1') {
+      assert.equal(receipt.trunks, 32);
+      assert.ok(receipt.settled > 50);
+      assert.equal(receipt.waveDispatches, 2 * (COUNT + WARM_FRAMES - 1));
+    }
+    assert.equal(receipt.gcEntries, 0);
+    assert.ok(receipt.growth <= 65_536, `GP-1 grew by ${receipt.growth} B`);
+  });
+}
 
 }

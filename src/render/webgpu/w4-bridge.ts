@@ -5,7 +5,7 @@ import { SIMRATE_SUPPRESS } from '../env/physics-env';
 import type { SharedUniforms } from '../env/shared';
 import {
   FRUIT, WATER_KIND_FRUIT, WATER_ROW, createContactSurface, createDynamics, createPackedGroundQueries,
-  createTrunkCapsules, createTrunkSource, fillTrunkCapsulesAt, flushFruit, updateDynamics,
+  createTrunkCapsules, createTrunkSource, fillTrunkCapsulesAt, flushFruit, invalidateFruit, updateDynamics,
   type DynamicsEnv, type DynamicsFrame, type DynamicsQueries, type FastGroundQueries,
 } from '../physics';
 import {
@@ -75,7 +75,7 @@ export interface Wave4Options {
 export interface Wave4FrameInput {
   readonly physics: PhysicsFrameInput;
   readonly loads: SupportLoads;
-  /** Monotonic snapshot serial within the mounted epoch. */
+  /** Publish the monotonic snapshot for this epoch before calling cull(). */
   readonly kinetic: KineticSnapshot;
   readonly epoch: number;
   /** Matrices and cull groups share this view-relative origin. */
@@ -83,6 +83,8 @@ export interface Wave4FrameInput {
 }
 
 export interface Wave4FrameHooks {
+  /** Publish the final pose, bones and kinetic snapshot after the E4 bank is ready. */
+  publishPoses?(): void;
   /** Draw from the bridge's current skinning and culler outputs. */
   drawPrepass(): void;
   drawRetest?(): void;
@@ -186,7 +188,6 @@ export function createWave4Bridge(options: Wave4Options) {
     },
   };
   const dynamicsFrame: DynamicsFrame = { dt: 0, simRate: 1, serial: 0, epoch: 0, cut: true };
-  const envFrame = {} as PhysicsFrameInput;
   type Mutable<T> = { -readonly [K in keyof T]: T[K] };
   const gpuFrame = {} as Mutable<C4FrameInput>;
   const origin = new Float64Array(3), previousOrigin = new Float64Array(3);
@@ -201,6 +202,7 @@ export function createWave4Bridge(options: Wave4Options) {
   let needsFieldStep = true;
   let unlisten: (() => void) | undefined;
   let shared: ReturnType<typeof physics.sharedResources> = null;
+  let currentInput: Wave4FrameInput | undefined;
 
   // Isolate releases from other users of the shared device ledger. Some C4
   // reservations degrade silently, so remember every refusal before proceeding.
@@ -260,23 +262,34 @@ export function createWave4Bridge(options: Wave4Options) {
     } else if (!(baseStrength > 0)) stampPixels.set(basePixels);
   }
 
+  function settleFlights(): void {
+    collectImpacts = false;
+    dynamics.fruit.drops.count = 0;
+    flushFruit(dynamics.core, dynamics.fruit, ground, dynamicsEnv.queries);
+  }
+
   function dispose(): void {
     if (disposed) return;
     disposed = true;
     phase = 'idle';
-    unlisten?.();
-    undoStamp();
+    currentInput = undefined;
     try {
-      driver?.dispose();
+      settleFlights();
     } finally {
+      unlisten?.();
+      undoStamp();
       try {
-        physics.dispose();
-        if (device) for (const kernel of kernels) device.physics.destroyKernel(kernel);
+        driver?.dispose();
       } finally {
-        kernels.length = 0;
-        shared = null;
-        cpuKinds.length = 0;
-        for (const name of ownedRows) scopedLedger!.release(name);
+        try {
+          physics.dispose();
+          if (device) for (const kernel of kernels) device.physics.destroyKernel(kernel);
+        } finally {
+          kernels.length = 0;
+          shared = null;
+          cpuKinds.length = 0;
+          for (const name of ownedRows) scopedLedger!.release(name);
+        }
       }
     }
   }
@@ -299,10 +312,10 @@ export function createWave4Bridge(options: Wave4Options) {
           kernels.push(kernel);
           return kernel;
         },
-        writeBuffer: (target, data, bytes) => port.writeBuffer(target, data, bytes),
-        writeTexture: (target, data, width, height) => port.writeTexture(target, data, width, height),
-        copyTexture: (src, dst) => port.copyTexture(src, dst),
-        dispatch: (kernel, bindings, x, y, z) => port.dispatch(kernel, bindings, x, y, z),
+        writeBuffer: port.writeBuffer.bind(port),
+        writeTexture: port.writeTexture.bind(port),
+        copyTexture: port.copyTexture.bind(port),
+        dispatch: port.dispatch.bind(port),
         destroy(target) {
           if (target !== device.chart.streamBitset && target !== device.caustics) port.destroy(target);
         },
@@ -338,21 +351,20 @@ export function createWave4Bridge(options: Wave4Options) {
     }
   }
 
-  function updatePhysics(input: Wave4FrameInput): boolean {
+  function beginPhysics(input: Wave4FrameInput): boolean {
     const epochChanged = input.epoch !== dynamics.epoch;
-    const replacing = remounted || epochChanged;
+    // A new epoch's query provider must never receive the departing window's tokens.
+    if (epochChanged) invalidateFruit(dynamics.core, dynamics.fruit);
     undoStamp();
-    const p = input.physics;
-    envFrame.realDt = p.realDt; envFrame.elapsed = p.elapsed; envFrame.simRate = p.simRate;
-    envFrame.focusX = p.focusX; envFrame.focusZ = p.focusZ;
-    envFrame.farRTS = p.farRTS; envFrame.reducedMotion = p.reducedMotion; envFrame.backgroundResume = p.backgroundResume;
-    envFrame.frozen = p.frozen; envFrame.paused = p.paused;
-    envFrame.windX = p.windX; envFrame.windZ = p.windZ;
-    envFrame.rain = p.rain; envFrame.daylight = p.daylight; envFrame.cover = p.cover; envFrame.sunVisible = p.sunVisible;
-    envFrame.waterVisible = p.waterVisible; envFrame.riverDistance = p.riverDistance; envFrame.poolDistance = p.poolDistance;
-    envFrame.cut = p.cut || input.c4.cut || replacing;
-    envFrame.suppressedPlayback = p.suppressedPlayback || !(p.simRate < SIMRATE_SUPPRESS);
-    const gate = physics.begin(envFrame, input.loads);
+    const gate = physics.begin(input.physics, input.loads, input.c4.cut || remounted || epochChanged,
+      input.physics.simRate >= SIMRATE_SUPPRESS);
+    if (gate.reset || gate.suppressed) physics.invalidateHistory();
+    return gate.reset;
+  }
+
+  function computePhysics(input: Wave4FrameInput): void {
+    const gate = physics.tracker.gate;
+    const envFrame = input.physics;
     const reset = gate.reset || gate.suppressed;
     const fresh = input.kinetic.serial > lastSnapshot;
     const step = !reset && gate.dt > 0 && gate.impulseScale > 0;
@@ -362,13 +374,9 @@ export function createWave4Bridge(options: Wave4Options) {
     if (trunkSource.baked) fillTrunkCapsulesAt(trunkSource, focus, 0, trunks);
     else trunks.count = 0;
     impactCount = 0; impulseRows.count = 0;
+    // Retire the current window's tokens before XPBD clears cut history.
+    if (gate.reset) settleFlights();
     collectImpacts = step;
-    // XPBD invalidates tokens on a cut. Settle the current window's outstanding
-    // tokens first, so the contact producer can release their hidden instances.
-    if (gate.reset && !replacing) {
-      dynamics.fruit.drops.count = 0;
-      flushFruit(dynamics.core, dynamics.fruit, ground, dynamicsEnv.queries);
-    }
     dynamicsFrame.dt = envFrame.paused || reset ? 0 : gate.dt;
     dynamicsFrame.simRate = reset ? SIMRATE_SUPPRESS + 1 : envFrame.simRate;
     dynamicsFrame.cut = gate.reset;
@@ -411,13 +419,12 @@ export function createWave4Bridge(options: Wave4Options) {
     if (needsFieldStep) gate.suppressed = true;
     physics.compute(poses);
     checkLedger();
-    return gate.reset;
   }
 
   function begin(input: Wave4FrameInput): void {
     assertPhase('idle');
     try {
-      const cut = updatePhysics(input);
+      const cut = beginPhysics(input);
       if (renderer) {
         const frame = input.c4;
         gpuFrame.serial = frame.serial; gpuFrame.origin = frame.origin; gpuFrame.previousOrigin = frame.previousOrigin;
@@ -434,7 +441,7 @@ export function createWave4Bridge(options: Wave4Options) {
         if (cut) c4.skinning.cut();
       }
       // Borrow the input through cull/buildHiZ. No per-frame hook closures.
-      currentFrame = input.c4;
+      currentInput = input;
       checkLedger();
       phase = 'begun';
     } catch (error) {
@@ -442,18 +449,19 @@ export function createWave4Bridge(options: Wave4Options) {
       throw error;
     }
   }
-  let currentFrame: C4FrameInput;
 
   function cull(): void {
     assertPhase('begun');
     try {
+      const input = currentInput!;
+      computePhysics(input);
       if (renderer) {
         c4.runSkinning(renderer);
         c4.cullPrevious(renderer);
       } else {
         c4.skinning.runReference();
         for (let view = 0; view < c4.culler.views; view++) {
-          const matrix = view === 0 ? currentFrame.viewProj : currentFrame.lightViewProj?.[view - 1];
+          const matrix = view === 0 ? input.c4.viewProj : input.c4.lightViewProj?.[view - 1];
           if (matrix) copyProjection(projection, matrix);
           for (let i = 0; i < cpuKinds.length; i++) {
             const { handle, lists } = cpuKinds[i];
@@ -488,7 +496,7 @@ export function createWave4Bridge(options: Wave4Options) {
   function buildHiZ(): void {
     assertPhase('prepassed');
     try {
-      if (renderer) c4.buildHiZ(renderer, currentFrame.depth);
+      if (renderer) c4.buildHiZ(renderer, currentInput!.c4.depth);
       checkLedger();
       phase = 'hizBuilt';
     } catch (error) {
@@ -507,11 +515,12 @@ export function createWave4Bridge(options: Wave4Options) {
           else if (hooks.externalRetestDraw) pending = true;
           else throw new Error('Wave 4 retest survivors require a draw consumer');
         }
-        c4.endFrame();
+        c4.finishFrame();
       } else {
         previousOrigin.set(origin);
       }
       checkLedger();
+      currentInput = undefined;
       phase = 'idle';
       return pending;
     } catch (error) {
@@ -531,10 +540,12 @@ export function createWave4Bridge(options: Wave4Options) {
     get sharedResources() { return shared; },
     get disposed() { return disposed; },
     get phase() { return phase; },
+    /** Call while the departing window still owns any in-flight fruit tokens. */
     remount(trunkInputs: Wave4Options['trunks'], window: CpuCulledWindowLike | null) {
       assertPhase('idle');
       const source = createTrunkSource(...trunkInputs);
       c4.syncCpuCulledWindow(window);
+      settleFlights();
       trunkSource = source;
       remounted = true;
     },
@@ -571,6 +582,12 @@ export function createWave4Bridge(options: Wave4Options) {
     begin, cull, prepass, buildHiZ, retest,
     step(input: Wave4FrameInput, hooks: Wave4FrameHooks): boolean {
       begin(input);
+      try {
+        hooks.publishPoses?.();
+      } catch (error) {
+        dispose();
+        throw error;
+      }
       cull();
       prepass(hooks);
       buildHiZ();

@@ -71,16 +71,17 @@ export class GateTracker {
   private lastZ = NaN;
   private lastElapsed = NaN;
 
-  update(i: GateInput): EnvGate {
+  update(i: GateInput, forceCut = false, forceSuppression = false): EnvGate {
     const g = this.gate;
     const jump = Number.isFinite(this.lastX)
       ? Math.sqrt((i.focusX - this.lastX) ** 2 + (i.focusZ - this.lastZ) ** 2) > FOCUS_JUMP_M : true;
     const rewind = Number.isFinite(this.lastElapsed) && i.elapsed < this.lastElapsed;
-    const bad = !(i.realDt >= 0) || !Number.isFinite(i.realDt);
-    g.reset = i.cut || jump || rewind || i.backgroundResume || bad || i.realDt > RESET_DT;
-    g.dt = i.frozen || bad ? 0 : Math.min(MAX_PHYSICS_DT, Math.max(0, i.realDt));
+    const dt = i.realDt;
+    const bad = !(dt >= 0 && dt < Infinity);
+    g.reset = forceCut || i.cut || jump || rewind || i.backgroundResume || bad || dt > RESET_DT;
+    g.dt = i.frozen || bad ? 0 : Math.min(MAX_PHYSICS_DT, dt || 0);
     const rate = Number.isFinite(i.simRate) ? i.simRate : SIMRATE_SUPPRESS + 1;
-    g.suppressed = rate > SIMRATE_SUPPRESS || i.farRTS || i.suppressedPlayback;
+    g.suppressed = forceSuppression || rate > SIMRATE_SUPPRESS || i.farRTS || i.suppressedPlayback;
     const s = Math.min(1, Math.max(0, (rate - SIMRATE_FULL) / (SIMRATE_SUPPRESS - SIMRATE_FULL)));
     g.impulseScale = g.suppressed || i.paused || i.frozen ? 0 : 1 - s * s * (3 - 2 * s);
     g.speedCap = rate > SIMRATE_FULL ? SPEED_CAP_MS : Infinity;

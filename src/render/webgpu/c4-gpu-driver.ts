@@ -114,6 +114,8 @@ export interface C4FrameResult {
   readonly rotation: number;
 }
 
+export type C4FrameOutput = { -readonly [K in keyof C4FrameResult]: C4FrameResult[K] };
+
 export interface C4LedgerSnapshot {
   readonly skinPool: number;
   readonly skinJobs: number;
@@ -184,12 +186,15 @@ export interface C4GpuDriver {
   /** Step 3c: retests phase-1 occluded groups against the fresh pyramid. Returns true if retest draw is needed. */
   cullRetest(gpu: T.WebGPURenderer): boolean;
   /** Step 4: commits previous-frame origins and matrices and returns frame diagnostics. */
-  endFrame(): C4FrameResult;
+  endFrame(output?: C4FrameOutput): C4FrameResult;
+  /** Commits history when the caller already consumed the frame diagnostics it needs. */
+  finishFrame(): void;
   /**
    * Single-call frame lifecycle enforcing the exact order:
    * `beginFrame -> runSkinning -> cullPrevious -> drawPrepass -> buildHiZ -> cullRetest -> drawRetest -> endFrame`.
+   * Pass an existing output to reuse storage for the diagnostics.
    */
-  runFrame(gpu: T.WebGPURenderer, frame: C4FrameInput, hooks: C4FrameHooks): C4FrameResult;
+  runFrame(gpu: T.WebGPURenderer, frame: C4FrameInput, hooks: C4FrameHooks, output?: C4FrameOutput): C4FrameResult;
   /** Collects every active compute node (skin kernels, culler kernels, Hi-Z kernels) for WGSL inspection. */
   collectComputeNodes(depth?: T.Texture): Array<{ readonly name: string; readonly node: T.ComputeNode }>;
   /** Reports the driver's owned rows from the GPU ledger (zeros when disposed or no ledger is attached). */
@@ -215,11 +220,6 @@ function copyMatrix4(src: Matrix4Input, dst: Float32Array): void {
   const el = src instanceof T.Matrix4 ? src.elements : src;
   if (el.length < 16) throw new RangeError(`matrix must have 16 elements, got ${el.length}`);
   for (let i = 0; i < 16; i++) dst[i] = el[i];
-}
-
-function textureSize(tex: T.Texture): [number, number] {
-  const img = tex.image as { width?: number; height?: number } | undefined;
-  return [img?.width ?? 0, img?.height ?? 0];
 }
 
 export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
@@ -251,8 +251,6 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   const mountHandoffs = new Set<string>();
   let windowGen = 0;
   const liveHandles = new Set<CullHandleRuntime>();
-  const freshHandles = new Set<CullHandleRuntime>();
-  const frameRetestEligible = new Set<CullHandleRuntime>();
   const liveSkinKinds: number[] = [];
 
   // Preallocated per-frame state: zero heap allocations across steady-state frames.
@@ -264,6 +262,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   const prevViewMat = new Float32Array(16);
   const lightVPs: Float32Array[] = Array.from({ length: lightViews }, () => new Float32Array(16));
   const activeLightVPs: Float32Array[] = [];
+  const cullFrame = { viewProj: currVP, previousViewProj: prevVP, lightViewProj: activeLightVPs, cut: false, rotation: 0 };
 
   let phase: C4DriverPhase = 'idle';
   let disposed = false;
@@ -311,19 +310,16 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     const raw = rawRegister(kind);
     // Keep the real Handle instance so culler.kernels() and culler.reference() accept it directly.
     liveHandles.add(raw);
-    freshHandles.add(raw);
     const originalDispose = raw.dispose.bind(raw);
     raw.dispose = () => {
       liveHandles.delete(raw);
-      freshHandles.delete(raw);
-      frameRetestEligible.delete(raw);
       originalDispose();
     };
     return raw;
   }
 
   // Guarded culler facade exposed on both `driver.culler` and frame hook callbacks so every `.register(kind)`
-  // call passes through the same CPU-ownership check, handle/fresh tracking, and disposal cleanup.
+  // call passes through the same CPU-ownership check, handle tracking, and disposal cleanup.
   const culler: GpuCullerRuntime = {
     get views() { return rawCuller.views; },
     get hiZ() { return rawCuller.hiZ; },
@@ -344,7 +340,8 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   };
 
   function preflightDepth(depth: T.Texture): boolean {
-    const [dw, dh] = textureSize(depth);
+    const image = depth.image as { width?: number; height?: number } | undefined;
+    const dw = image?.width ?? 0, dh = image?.height ?? 0;
     const changed = depth !== lastDepth || dw !== lastDepthW || dh !== lastDepthH;
     if (!changed) return false;
     lastDepth = depth;
@@ -354,9 +351,9 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       viewportW = dw;
       viewportH = dh;
     }
-    if (!smooth && culler.hiZSize !== null) {
+    if (!smooth && rawCuller.hiZSize !== null) {
       // Preflight invalidates builtSerial and disposes superseded Hi-Z kernels BEFORE cull('previousHiZ').
-      culler.hiZKernels(depth);
+      rawCuller.hiZKernels(depth);
       hiZRebuiltPending = true;
     }
     resizeInvalidated = true;
@@ -416,19 +413,14 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       activeLightVPs[i] = lightVPs[i];
     }
 
-    culler.setFrame({
-      viewProj: currVP,
-      previousViewProj: prevVP,
-      lightViewProj: activeLightVPs,
-      cut: cullCut,
-      rotation,
-    });
+    cullFrame.cut = cullCut;
+    cullFrame.rotation = rotation;
+    rawCuller.setFrame(cullFrame);
 
     frameSerial = frame.serial;
     frameCut = skinCut;
     frameCullCut = cullCut;
     frameRetestPending = false;
-    frameRetestEligible.clear();
     frameHiZRebuilt = depthChanged || hiZRebuiltPending;
     hiZRebuiltPending = false;
     frameRotation = rotation;
@@ -455,19 +447,9 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   function cullPrevious(gpu: T.WebGPURenderer): boolean {
     assertAlive();
     assertPhase('begun', 'cullPrevious');
-    culler.cull(gpu, 'previousHiZ');
-    // Mirror gpu-culler.ts:722–731: culler.occlusionActive updates inside cull('previousHiZ'), and only
-    // non-fresh occlusion-enabled handles in High mode receive occlusionU=1 and can dispatch a retest pass.
-    frameRetestEligible.clear();
-    const primaryOcclusion = culler.occlusionActive && culler.hiZSize !== null;
-    for (const h of liveHandles) {
-      const wasFresh = freshHandles.delete(h);
-      if (primaryOcclusion && h.cullKind.occlusion && !wasFresh) {
-        frameRetestEligible.add(h);
-      }
-    }
+    rawCuller.cull(gpu, 'previousHiZ');
     phase = 'culled';
-    return culler.occlusionActive;
+    return rawCuller.occlusionActive;
   }
 
   function markPrepassComplete(): void {
@@ -479,7 +461,8 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   function buildHiZ(gpu: T.WebGPURenderer, depth: T.Texture): void {
     assertAlive();
     assertPhase('prepassed', 'buildHiZ');
-    const [dw, dh] = textureSize(depth);
+    const image = depth.image as { width?: number; height?: number } | undefined;
+    const dw = image?.width ?? 0, dh = image?.height ?? 0;
     if (depth !== lastDepth || dw !== lastDepthW || dh !== lastDepthH) {
       lastDepth = depth;
       lastDepthW = dw;
@@ -490,8 +473,8 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       }
       frameHiZRebuilt = true;
     }
-    if (!smooth && culler.hiZSize !== null) {
-      culler.buildHiZ(gpu, depth);
+    if (!smooth && rawCuller.hiZSize !== null) {
+      rawCuller.buildHiZ(gpu, depth);
     }
     resizeInvalidated = false;
     phase = 'hizBuilt';
@@ -500,25 +483,13 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   function cullRetest(gpu: T.WebGPURenderer): boolean {
     assertAlive();
     assertPhase('hizBuilt', 'cullRetest');
-    culler.cull(gpu, 'retest');
-    // Mirror gpu-culler.ts:736–743: retest only dispatches survivor work when occlusion is active and at least one
-    // eligible live handle has a nonempty group batch (groupCount > 0).
-    let dispatched = false;
-    if (culler.occlusionActive && culler.hiZSize !== null) {
-      for (const h of frameRetestEligible) {
-        if (liveHandles.has(h) && h.groupCount > 0) {
-          dispatched = true;
-          break;
-        }
-      }
-    }
-    frameRetestEligible.clear();
+    const dispatched = rawCuller.cull(gpu, 'retest');
     frameRetestPending = dispatched;
     phase = 'retested';
     return dispatched;
   }
 
-  function endFrame(): C4FrameResult {
+  function finishFrame(): void {
     assertAlive();
     assertPhase('retested', 'endFrame');
     prevOrigin.set(currOrigin);
@@ -529,20 +500,26 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     }
     hasFrame = true;
     phase = 'idle';
-    return {
-      serial: frameSerial,
-      cut: frameCut,
-      cullCut: frameCullCut,
-      occlusionActive: culler.occlusionActive,
-      retestPending: frameRetestPending,
-      hiZRebuilt: frameHiZRebuilt,
-      hiZLevels: culler.hiZ.length,
-      skinBank: skinning.bank,
-      rotation: frameRotation,
-    };
   }
 
-  function runFrame(gpu: T.WebGPURenderer, frame: C4FrameInput, hooks: C4FrameHooks): C4FrameResult {
+  function endFrame(output: C4FrameOutput = {
+    serial: 0, cut: false, cullCut: false, occlusionActive: false, retestPending: false,
+    hiZRebuilt: false, hiZLevels: 0, skinBank: 0, rotation: 0,
+  }): C4FrameResult {
+    finishFrame();
+    output.serial = frameSerial;
+    output.cut = frameCut;
+    output.cullCut = frameCullCut;
+    output.occlusionActive = rawCuller.occlusionActive;
+    output.retestPending = frameRetestPending;
+    output.hiZRebuilt = frameHiZRebuilt;
+    output.hiZLevels = rawCuller.hiZ.length;
+    output.skinBank = skinning.bank;
+    output.rotation = frameRotation;
+    return output;
+  }
+
+  function runFrame(gpu: T.WebGPURenderer, frame: C4FrameInput, hooks: C4FrameHooks, output?: C4FrameOutput): C4FrameResult {
     assertAlive();
     try {
       beginFrame(frame);
@@ -563,7 +540,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
           );
         }
       }
-      return endFrame();
+      return endFrame(output);
     } finally {
       if (phase !== 'idle') phase = 'idle';
     }
@@ -645,7 +622,8 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       viewportH = height;
       if (changed) resizeInvalidated = true;
       if (depth) {
-        const [dw, dh] = textureSize(depth);
+        const image = depth.image as { width?: number; height?: number } | undefined;
+        const dw = image?.width ?? 0, dh = image?.height ?? 0;
         if (depth !== lastDepth || dw !== lastDepthW || dh !== lastDepthH) {
           lastDepth = depth;
           lastDepthW = dw;
@@ -669,6 +647,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     buildHiZ,
     cullRetest,
     endFrame,
+    finishFrame,
     runFrame,
 
     collectComputeNodes(depth) {
@@ -715,8 +694,6 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       disposed = true;
       phase = 'idle';
       liveHandles.clear();
-      freshHandles.clear();
-      frameRetestEligible.clear();
       liveSkinKinds.length = 0;
       windowCpuKinds.clear();
       mountHandoffs.clear();

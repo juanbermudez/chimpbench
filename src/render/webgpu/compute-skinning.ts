@@ -711,7 +711,8 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
     let n = 0;
     for (let k = 0; k < kinds.length; k++) {
       kindFirst[k] = n; kindJobs[k] = 0;
-      for (const job of all) {
+      for (let i = 0; i < all.length; i++) {
+        const job = all[i];
         if (!job.live || job.kind !== k) continue;
         const kind = kinds[k], o = n * JOB_WORDS;
         writeAnchor(job);
@@ -726,7 +727,9 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
     }
     return n;
   }
-  function endFrame() { for (const job of all) if (job.live) job.fresh = false; }
+  function endFrame() {
+    for (let i = 0; i < all.length; i++) if (all[i].live) all[i].fresh = false;
+  }
 
   function release(job: SkinJob) {
     const j = job as Job;
@@ -758,6 +761,12 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
   const viewAnchor = (job: T.Node<'uint'>, which: number) =>
     asV4(anchorRead.element(job.mul(uint(ANCHOR_FLOATS / 4)).add(uint(which / 4)))).xyz;
 
+  const referenceInput: { -readonly [K in keyof SkinReferenceInput]: SkinReferenceInput[K] } = {
+    bones: bones.image.data as Float32Array, bonesWidth: bones.image.width,
+    bind: poolWords, jobs: jobWords, jobFirst: 0, jobCount: 0, vertexCount: 0,
+    morphPos: undefined, morphNrm: undefined, morphHeight: 1, morphLayers: 0,
+    pool: poolWords, bank: 0, anchors: anchorData,
+  };
   return {
     capacity,
     poolBytes: capacity * POOL_STRIDE_BYTES,
@@ -820,19 +829,21 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
       const count = writeJobs();
       if (count === 0) return;
       bankValue ^= 1; bank.value = bankValue;
-      const data = bones.image.data as Float32Array;
+      referenceInput.bones = bones.image.data as Float32Array;
+      referenceInput.bonesWidth = bones.image.width;
+      referenceInput.bank = bankValue;
       for (let k = 0; k < kinds.length; k++) {
         if (kindJobs[k] === 0) continue;
         const state = kinds[k], kind = state.kind;
-        skinReference({
-          bones: data, bonesWidth: bones.image.width, bind: kind.bind.array as Uint32Array, jobs: jobWords,
-          jobFirst: kindFirst[k], jobCount: kindJobs[k], vertexCount: kind.vertexCount,
-          morphPos: state.morphLayers > 0 ? kind.morphPos!.image.data as Uint16Array : undefined,
-          morphNrm: state.morphLayers > 0 ? kind.morphNrm!.image.data as unknown as Int8Array : undefined,
-          morphHeight: state.morphLayers > 0 ? kind.morphPos!.image.height : 1,
-          morphLayers: state.morphLayers > 0 ? kind.morphPos!.image.depth : 1,
-          pool: poolWords, bank: bankValue, anchors: anchorData,
-        });
+        referenceInput.bind = kind.bind.array as Uint32Array;
+        referenceInput.jobFirst = kindFirst[k];
+        referenceInput.jobCount = kindJobs[k];
+        referenceInput.vertexCount = kind.vertexCount;
+        referenceInput.morphPos = state.morphLayers > 0 ? kind.morphPos!.image.data as Uint16Array : undefined;
+        referenceInput.morphNrm = state.morphLayers > 0 ? kind.morphNrm!.image.data as unknown as Int8Array : undefined;
+        referenceInput.morphHeight = state.morphLayers > 0 ? kind.morphPos!.image.height : 1;
+        referenceInput.morphLayers = state.morphLayers;
+        skinReference(referenceInput);
       }
       endFrame();
     },
@@ -848,6 +859,9 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
       if (disposed) return;
       disposed = true;
       for (const job of all) job.live = false;
+      referenceInput.bind = poolWords;
+      referenceInput.morphPos = undefined;
+      referenceInput.morphNrm = undefined;
       // Owned: the kernels, pool, job and anchor buffers. Borrowed and left alone: bones, bind buffers, morph textures.
       // WebGPU keeps a destroyed buffer alive until the work already submitted with it has finished; the ledger rows
       // likewise return only once that frame retires.

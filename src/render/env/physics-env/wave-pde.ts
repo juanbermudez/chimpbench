@@ -222,18 +222,23 @@ export class WavePDE {
     if (!this.updateActivity(input.visible, input.riverDistance, input.poolDistance)) return false;
     if (gate.reset) { this.valid = false; this.stampCount = 0; this.acc = 0; }
     // Cheap drift check inline; the full recenter runs only when needed.
-    const dfx = Math.floor(input.focusX / WAVE_DX) - this.ox - N / 2, dfz = Math.floor(input.focusZ / WAVE_DX) - this.oz - N / 2;
-    if (!this.valid || dfx >= WAVE_RECENTER_CELLS || dfx <= -WAVE_RECENTER_CELLS ||
-        dfz >= WAVE_RECENTER_CELLS || dfz <= -WAVE_RECENTER_CELLS) this.recenterOn(input);
+    const dfx = input.focusX / WAVE_DX - this.ox - N / 2, dfz = input.focusZ / WAVE_DX - this.oz - N / 2;
+    // Compare directly against the boundaries of the integer cells.
+    if (!this.valid || dfx >= WAVE_RECENTER_CELLS || dfx < 1 - WAVE_RECENTER_CELLS ||
+        dfz >= WAVE_RECENTER_CELLS || dfz < 1 - WAVE_RECENTER_CELLS) this.recenterOn(input);
     return true;
   }
 
   private advance(gate: EnvGate, input: WaveInput): number {
     this.stepDt = input.smooth ? WAVE_DT_SMOOTH : WAVE_DT;
-    this.acc += gate.dt;
-    const n = Math.min(WAVE_MAX_SUBSTEPS, Math.floor(this.acc / this.stepDt + 1e-9));
-    // Discard whole steps of excess debt; keep the fraction.
-    this.acc = Math.max(0, this.acc - Math.floor(this.acc / this.stepDt + 1e-9) * this.stepDt);
+    let n = 1;
+    if (this.acc !== 0 || gate.dt !== this.stepDt) {
+      const elapsed = this.acc + gate.dt;
+      const whole = Math.floor(elapsed / this.stepDt + 1e-9);
+      n = Math.min(WAVE_MAX_SUBSTEPS, whole);
+      // Discard whole steps of excess debt; keep the fraction.
+      this.acc = Math.max(0, elapsed - whole * this.stepDt);
+    }
     if (input.rain > 0) this.enqueueRain(input);
     this.substeps = n;
     if (this.cpuSolve) {

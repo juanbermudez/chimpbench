@@ -74,6 +74,10 @@ export function tickClock(c: SubstepClock): number {
   const T = c.time, dt = T[CLOCK.dt];
   if (T[CLOCK.rate] > SUPPRESS_RATE) { T[CLOCK.acc] = 0; c.suppressed = true; return 0; }
   c.suppressed = false;
+  if (T[CLOCK.acc] === 0) {
+    if (dt === SUBSTEP) return 1;
+    if (dt === 2 * SUBSTEP) return 2;
+  }
   // Math.min, not a ternary: a select between a double and an exported module constant makes V8 box the double.
   let acc = T[CLOCK.acc] + (dt > 0 ? Math.min(dt, MAX_FRAME_DT) : 0);
   // The 1e-6 absorbs float error so a 1/60 s frame is exactly two 1/120 s substeps.
@@ -373,12 +377,14 @@ export function collideLink(core: XpbdCore, trunks: TrunkCapsules, a: number, b:
   const p = core.banks.current, t = trunks.data, qa = a * NODE_STRIDE, qb = b * NODE_STRIDE, r = 0.5 * (p[qa + 3] + p[qb + 3]);
   for (let k = 0; k < trunks.count; k++) {
     const o = k * TRUNK_ROW, R = t[o + 6] + r;
-    const ax = t[o], ay = t[o + 1], az = t[o + 2], vx = t[o + 3] - ax, vy = t[o + 4] - ay, vz = t[o + 5] - az;
-    const px = p[qa], py = p[qa + 1], pz = p[qa + 2], ex = p[qb] - px, ey = p[qb + 1] - py, ez = p[qb + 2] - pz;
-    // Bounding boxes first: most link–trunk pairs are far apart.
-    if (Math.min(px, px + ex) > Math.max(ax, ax + vx) + R || Math.max(px, px + ex) < Math.min(ax, ax + vx) - R) continue;
-    if (Math.min(py, py + ey) > Math.max(ay, ay + vy) + R || Math.max(py, py + ey) < Math.min(ay, ay + vy) - R) continue;
-    if (Math.min(pz, pz + ez) > Math.max(az, az + vz) + R || Math.max(pz, pz + ez) < Math.min(az, az + vz) - R) continue;
+    const ax = t[o], ay = t[o + 1], az = t[o + 2], bx = t[o + 3], by = t[o + 4], bz = t[o + 5];
+    const px = p[qa], py = p[qa + 1], pz = p[qa + 2], qx = p[qb], qy = p[qb + 1], qz = p[qb + 2];
+    // Compare endpoints before computing the closest points.
+    if (Math.min(px, qx) > Math.max(ax, bx) + R || Math.max(px, qx) < Math.min(ax, bx) - R) continue;
+    if (Math.min(py, qy) > Math.max(ay, by) + R || Math.max(py, qy) < Math.min(ay, by) - R) continue;
+    if (Math.min(pz, qz) > Math.max(az, bz) + R || Math.max(pz, qz) < Math.min(az, bz) - R) continue;
+    const vx = bx - ax, vy = by - ay, vz = bz - az;
+    const ex = qx - px, ey = qy - py, ez = qz - pz;
     const rx = px - ax, ry = py - ay, rz = pz - az;
     const aa = ex * ex + ey * ey + ez * ez, ee = vx * vx + vy * vy + vz * vz, f = vx * rx + vy * ry + vz * rz;
     let s = 0, u = 0;

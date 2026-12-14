@@ -386,6 +386,8 @@ export interface CullHandleRuntime extends CullHandle {
 }
 
 export interface GpuCullerRuntime extends GpuCuller {
+  /** Returns whether the retest phase queued work that requires a survivor draw. */
+  cull(gpu: T.WebGPURenderer, phase: 'previousHiZ' | 'retest'): boolean;
   register(kind: CullKind): CullHandleRuntime;
   /** Same as reference(), with a separate projection for the occlusion test (last frame's for the first phase). */
   reference(viewProj: Float32Array, hiZ: Float32Array | null, hiZW: number, hiZH: number, handle: CullHandle, out: Uint32Array, occlusionViewProj?: Float32Array): number;
@@ -423,6 +425,7 @@ class Handle implements CullHandleRuntime {
   instances = 0; groupCount = 0; fresh = true; live = true;
   dirtyMin = Infinity; dirtyMax = -1; groupsDirty = true; freshGroups = false;
   kernels: CullKernels | null = null;
+  private readonly recordRange = { start: 0, count: 0 };
 
   /** `kind` is unique for the culler's lifetime, so the ledger key `cull:<name>:<kind>` never names two live handles. */
   constructor(readonly kind: number, readonly cullKind: CullKind, readonly regions: number, private readonly onDispose: (h: Handle) => void) {
@@ -465,7 +468,17 @@ class Handle implements CullHandleRuntime {
   /** Uploads what changed since the last frame. */
   upload() {
     if (this.dirtyMax >= 0) {
-      this.recordBuffer.addUpdateRange(this.dirtyMin * RECORD_WORDS, (this.dirtyMax - this.dirtyMin) * RECORD_WORDS);
+      const ranges = this.recordBuffer.updateRanges, range = this.recordRange;
+      const start = this.dirtyMin * RECORD_WORDS, end = this.dirtyMax * RECORD_WORDS;
+      if (ranges.includes(range)) {
+        const pendingEnd = range.start + range.count;
+        range.start = Math.min(range.start, start);
+        range.count = Math.max(pendingEnd, end) - range.start;
+      } else {
+        range.start = start;
+        range.count = end - start;
+        ranges.push(range);
+      }
       this.recordBuffer.needsUpdate = true;
       this.dirtyMin = Infinity; this.dirtyMax = -1;
     }
@@ -530,7 +543,7 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
   const viewBuffer = new T.StorageBufferAttribute(viewData, 4);
   const fresh = uniform(0, 'uint') as unknown as UintUniform;
   const handles: Handle[] = [];
-  let serial = 0, builtSerial = -2, occlusionActive = false, frameCut = true, frameRotation = 0, disposed = false;
+  let serial = 0, builtSerial = -2, occlusionActive = false, disposed = false;
   let nextKind = 0, lastGpu: T.WebGPURenderer | null = null;
   // Level 0 bakes the depth size into its spans, so the cache key is the texture and its size.
   let depthSource: T.Texture | null = null, depthW = 0, depthH = 0, depthKernels: T.ComputeNode[] = [];
@@ -681,6 +694,7 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
   }
 
   const PHASES = new Int32Array(2);
+  const occlusionFrame = { hasHiZ: hiZSize !== null, previousValid: false, cut: true, rotation: 0 };
   return {
     views,
     retestView,
@@ -709,18 +723,21 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
     setFrame(frame) {
       viewData.set(frame.viewProj, 0);
       viewData.set(frame.previousViewProj, 16);
-      const lights = frame.lightViewProj ?? [];
-      for (let v = 0; v < Math.min(lights.length, lightViews); v++) viewData.set(lights[v], (v + 2) * 16);
+      const lights = frame.lightViewProj;
+      if (lights) for (let v = 0; v < Math.min(lights.length, lightViews); v++) viewData.set(lights[v], (v + 2) * 16);
       viewBuffer.needsUpdate = true;
-      frameCut = frame.cut; frameRotation = frame.rotation;
+      occlusionFrame.cut = frame.cut;
+      occlusionFrame.rotation = frame.rotation;
     },
     cull(gpu, phase) {
-      if (disposed) return;
+      if (disposed) return false;
       lastGpu = gpu;
       if (phase === 'previousHiZ') {
         serial++;
-        occlusionActive = occlusionAllowed({ hasHiZ: hiZSize !== null, previousValid: builtSerial === serial - 1, cut: frameCut, rotation: frameRotation });
-        for (const h of handles) {
+        occlusionFrame.previousValid = builtSerial === serial - 1;
+        occlusionActive = occlusionAllowed(occlusionFrame);
+        for (let i = 0; i < handles.length; i++) {
+          const h = handles[i];
           const k = kernelsOf(h);
           h.occlusionU.value = occlusionActive && h.cullKind.occlusion && !h.fresh ? 1 : 0;
           h.upload();
@@ -730,23 +747,27 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
           void gpu.compute(k.fixup);
           h.clearFresh();
         }
-        return;
+        return false;
       }
       fresh.value = builtSerial === serial ? 1 : 0;
-      if (!occlusionActive) return;     // nothing was hidden, so nothing to recover
-      for (const h of handles) {
+      if (!occlusionActive) return false;
+      let dispatched = false;
+      for (let i = 0; i < handles.length; i++) {
+        const h = handles[i];
         const k = kernelsOf(h);
         if (!k.retest || h.groupCount === 0 || h.occlusionU.value === 0) continue;
         k.retest.count = h.groupCount * GROUP_MAX_INSTANCES;
         void gpu.compute(k.retest);
         void gpu.compute(k.fixup);
+        dispatched = true;
       }
+      return dispatched;
     },
     buildHiZ(gpu, depth) {
       if (disposed || !hiZSize) return;
       lastGpu = gpu;
       const kernels = pyramidKernels(depth);
-      for (const k of kernels) void gpu.compute(k);
+      for (let i = 0; i < kernels.length; i++) void gpu.compute(kernels[i]);
       builtSerial = serial;     // valid only now that every level is queued
     },
     reference,
