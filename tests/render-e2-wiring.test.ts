@@ -336,20 +336,38 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
     const shImg = shAfter!.image as { width: number; height: number; depth: number };
     assert.deepEqual([shImg.width, shImg.height, shImg.depth], [SH_NX, SH_NY, SH_ATLAS_DEPTH]);
 
-    // Drive frames with a real owned prepass draw to capture and compile every E2 compute kernel.
+    // Drive frames with a faithful traversing renderer to capture both bound prepassMRT and every E2 compute kernel.
     const dispatched = new Set<T.ComputeNode>();
     let mockRT: T.RenderTarget | null = null, mockMRT: T.MRTNode | null = null;
+    let capturedPrepassMrt: T.MRTNode | null = null;
+    let mockRenderObj: ((...args: unknown[]) => void) | null = null;
     const mockGpu = {
       reversedDepthBuffer: true,
+      autoClear: true, autoClearColor: true, autoClearDepth: true, autoClearStencil: true,
+      shadowMap: { enabled: true },
       getRenderTarget: () => mockRT,
       setRenderTarget(r: T.RenderTarget | null) { mockRT = r; },
       getMRT: () => mockMRT,
       setMRT(m: T.MRTNode | null) { mockMRT = m; },
       getClearDepth: () => 0,
       setClearDepth() {},
-      render() {},
+      getRenderObjectFunction: () => mockRenderObj,
+      setRenderObjectFunction(fn: ((...args: unknown[]) => void) | null) { mockRenderObj = fn; },
+      renderObject() {},
+      render(sc: T.Scene, cam: T.Camera) {
+        if (mockMRT) capturedPrepassMrt = mockMRT;
+        if (mockRenderObj) {
+          sc.traverseVisible(o => {
+            if (o instanceof T.Mesh && cam.layers.test(o.layers)) {
+              mockRenderObj!(o, sc, cam, o.geometry, o.material, null, null, null, 0);
+            }
+          });
+        }
+      },
       copyTextureToTexture() {},
       compute(nodes: T.ComputeNode | T.ComputeNode[]) {
+        assert.equal(mockRT, null, `${tier} compute must run with detached RT`);
+        assert.equal(mockMRT, null, `${tier} compute must run with detached MRT`);
         for (const node of Array.isArray(nodes) ? nodes : [nodes]) dispatched.add(node);
       },
     } as unknown as T.WebGPURenderer;
@@ -374,6 +392,31 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
       bridge.lighting(mockGpu, frame, rt);
       bridge.afterOpaque(mockGpu, frame, rt);
       bridge.finish(serial);
+    }
+
+    // Also compile EVERY prepass material under the EXACT captured prepassMRT bound during owned prepass!
+    if (!smooth) {
+      assert.ok(capturedPrepassMrt !== null, 'High owned prepass must bind an explicit two-slot prepassMRT');
+      bridge.setPrepass(true);
+      const prevMrt = sb.renderer.getMRT();
+      sb.renderer.setMRT(capturedPrepassMrt);
+      let boundPreBuilt = 0;
+      try {
+        scene.traverse(o => {
+          if (!(o instanceof T.Mesh) || o.userData.shadowOnly) return;
+          const mat = o.material as T.Material & { mrtNode?: unknown };
+          if (!mat || !mat.mrtNode || mat.transparent) return;
+          const preOut = buildFull(o);
+          assert.doesNotMatch(preOut.fragment, /\b(?:undefined|NaN)\b/, `${tier} bound prepassMRT ${o.name}`);
+          const pv = stageBindings(preOut.vertex), pf = stageBindings(preOut.fragment);
+          assert.ok(pv.samplers <= 1 && pv.textures <= 5 && pf.samplers <= 6 && pf.textures <= 16);
+          boundPreBuilt++;
+        });
+      } finally {
+        sb.renderer.setMRT(prevMrt);
+        bridge.setPrepass(false);
+      }
+      assert.equal(boundPreBuilt, preBuilt, 'every prepass material compiles under exact captured prepassMRT');
     }
     assert.equal(dispatched.size, smooth ? 7 : 10, `${tier} unique compute kernels`);
     for (const node of dispatched) {
@@ -490,7 +533,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     assert.equal(leafLedger.usedBy('env'), 0);
   }
 
-  // Finding #3 Case D: Reserve/release-only wrapper at cap 25,962,055 B under submit(1) — live Smooth shadow & SH stay intact!
+  // Finding #3 Case D: Reserve/release-only wrapper (no trim/used/cap) under submit(1) — 0 B pending on refusal, atomic commit when headroom raised!
   {
     const base = createGpuLedger(LEDGER_CAP.smooth);
     const minimalWrapper: EnvLedger = {
@@ -503,14 +546,25 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       const smoothUsed = base.used();
       base.submit(1);
       base.setCap(25_962_055);
-      assert.equal(bridge.setTier(false), true, 'retains complete Smooth under reserve/release-only cap shortfall');
+      for (let attempt = 0; attempt < 4; attempt++) {
+        assert.equal(bridge.setTier(false), true, 'retains complete Smooth under reserve/release-only cap shortfall');
+        assert.equal(base.pending(), 0, 'reserve/release-only refusal adds 0 B to pending before retirement');
+        assert.equal(base.used(), smoothUsed, 'reserve/release-only refusal leaves used unchanged before retirement');
+      }
       assert.equal(base.rows().get('env:shadow-map'), shadowBytes(true), 'live Smooth shadow row never dropped');
       assert.equal(base.rows().get('env:sh-gi'), shBytes(true), 'live Smooth SH row never dropped');
       assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true), 'live Smooth fog row never dropped');
       assert.equal(base.rows().has('env:gtao'), false);
+      // Raising cap to exact Smooth + High candidates BEFORE retiring serial 1 now commits cleanly!
+      const highUpgradeTotal = shadowBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false);
+      base.setCap(smoothUsed + highUpgradeTotal);
+      assert.equal(bridge.setTier(false), true, 'atomic bundle commits once cap covers Smooth + High');
+      assert.equal(base.rows().has('env:high-bundle'), true);
+      assert.ok(base.pending() > 0, 'superseded live Smooth rows are still properly fenced on commit');
       base.retire(1);
-      assert.equal(base.used(), smoothUsed, 'full Smooth residency preserved after retirement');
-      assert.equal(base.rows().get('env:shadow-map'), shadowBytes(true));
+      assert.equal(base.pending(), 0);
+      assert.equal(bridge.setTier(true), true, 'downgrade from atomic High bundle restores Smooth cleanly');
+      assert.equal(base.used(), smoothUsed);
     } finally {
       owner.dispose();
       bridge.dispose();
@@ -519,16 +573,19 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     assert.equal(base.usedBy('env'), 0);
   }
 
-  // Finding #3 Case E: Fault-injected late High fog refusal (5,971,968 B) under submit(1) keeps live Smooth untouched without fencing shadow/GTAO.
+  // Finding #3 Case E: 12 repeated High fog refusals + 2 repeated final-shadow refusals + SH refusal under submit(1) add 0 B pending & 0 B used!
   {
     const base = createGpuLedger(LEDGER_CAP.high);
-    let denyHighFog = false;
-    const faultLedger: EnvLedger = {
+    let denyKind: 'none' | 'fog' | 'shadow' | 'sh' = 'none';
+    const faultLedger: EnvLedger & { trim(n: string, b: number): void } = {
       reserve(n, b, k) {
-        if (denyHighFog && b === froxelBytes(false)) return false;
+        if (denyKind === 'fog' && b === froxelBytes(false)) return false;
+        if (denyKind === 'shadow' && b === shadowBytes(false)) return false;
+        if (denyKind === 'sh' && b === shBytes(false)) return false;
         return base.reserve(n, b, k);
       },
       release: n => base.release(n),
+      trim: (n, b) => base.trim(n, b),
     };
     const { owner, win, bridge } = createWiredFixture(true, faultLedger, false, true);
     try {
@@ -536,13 +593,26 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       assert.equal(bridge.setTier(true), true);
       const smoothUsed = base.used();
       base.submit(1);
-      denyHighFog = true;
-      assert.equal(bridge.setTier(false), true, 'late fog refusal retains complete Smooth');
+      denyKind = 'fog';
+      for (let i = 0; i < 12; i++) {
+        assert.equal(bridge.setTier(false), true, `fog refusal #${i + 1} retains complete Smooth`);
+        assert.equal(base.pending(), 0, `0 B pending after fog refusal #${i + 1} before retirement`);
+        assert.equal(base.used(), smoothUsed, `unchanged used after fog refusal #${i + 1} before retirement`);
+      }
+      denyKind = 'shadow';
+      for (let i = 0; i < 2; i++) {
+        assert.equal(bridge.setTier(false), true, `final-shadow refusal #${i + 1} retains complete Smooth`);
+        assert.equal(base.pending(), 0, `0 B pending after final-shadow refusal #${i + 1} before retirement`);
+        assert.equal(base.used(), smoothUsed, `unchanged used after final-shadow refusal #${i + 1} before retirement`);
+      }
+      denyKind = 'sh';
+      assert.equal(bridge.setTier(false), true, 'SH refusal retains complete Smooth');
+      assert.equal(base.pending(), 0, '0 B pending after SH refusal before retirement');
+      assert.equal(base.used(), smoothUsed, 'unchanged used after SH refusal before retirement');
       assert.equal(base.rows().get('env:shadow-map'), shadowBytes(true), 'Smooth shadow row untouched');
       assert.equal(base.rows().get('env:sh-gi'), shBytes(true), 'Smooth SH row untouched');
       assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true), 'Smooth fog row untouched');
       assert.equal(base.rows().has('env:gtao'), false);
-      assert.ok(base.pending() < shadowBytes(false), `15.3 MB High shadow must not be reserved or fenced on early fog refusal (pending=${base.pending()})`);
       base.retire(1);
       assert.equal(base.used(), smoothUsed);
     } finally {
@@ -557,21 +627,24 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
   {
     const base = createGpuLedger(LEDGER_CAP.high);
     let denyHighLeaf = false;
-    const leafFault: EnvLedger = {
+    const leafFault: EnvLedger & { trim(n: string, b: number): void } = {
       reserve(n, b, k) {
         if (denyHighLeaf && n.includes(':leaf:')) return false;
         return base.reserve(n, b, k);
       },
       release: n => base.release(n),
+      trim: (n, b) => base.trim(n, b),
     };
     const { owner, win, bridge } = createWiredFixture(true, leafFault, false, true);
     try {
       bridge.mount(win, 1);
       assert.equal(bridge.setTier(true), true);
+      const smoothUsed = base.used();
       base.submit(1);
       denyHighLeaf = true;
       assert.equal(bridge.setTier(false), true, 'leaf refusal retains complete Smooth');
       assert.equal(base.pending(), 0, 'foliage staged first => 0 B pending on leaf refusal');
+      assert.equal(base.used(), smoothUsed, 'unchanged used on leaf refusal before retirement');
       assert.equal(base.rows().get('env:shadow-map'), shadowBytes(true), 'must stay on Smooth shadow, never High with compact leaf');
       assert.equal(base.rows().has('env:gtao'), false);
     } finally {
@@ -749,9 +822,10 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
   }
   const renderLogs: RenderLog[] = [];
   let copies = 0, dispatches = 0, setClearCalls = 0, allowCopy = true;
+  let throwOnTarget: string | null = null, throwOnCopy = false;
   let curRT: T.RenderTarget | null = null, curMRT: T.MRTNode | null = null;
   let curRenderObj: ((...args: unknown[]) => void) | null = null;
-  let rtDuringCompute: T.RenderTarget | null = null;
+  let computeSawBadRt = false, computeSawBadMrt = false;
   const fullGpu = {
     reversedDepthBuffer: true,
     autoClear: true, autoClearColor: true, autoClearDepth: true, autoClearStencil: true,
@@ -771,8 +845,10 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
       if (obj.name.startsWith('trunks') || obj.name === 'ground' || obj.name.startsWith('rocks')) lastLog.drewStatic = true;
     },
     render(sc: T.Scene, cam: T.Camera) {
+      const targetName = curRT?.depthTexture?.name ?? 'scene';
+      if (throwOnTarget && targetName === throwOnTarget) throw new Error(`Injected render throw on ${targetName}`);
       const log: RenderLog = {
-        target: curRT?.depthTexture?.name ?? 'scene',
+        target: targetName,
         w: curRT?.width ?? 0, h: curRT?.height ?? 0,
         clearDepth: fullGpu.autoClear && fullGpu.autoClearDepth,
         physClearVal: realReversed.getClearDepth(),
@@ -780,7 +856,7 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
       };
       lastLog = log;
       if (curRenderObj) {
-        sc.traverse(o => {
+        sc.traverseVisible(o => {
           // Real Three Renderer.js:3246 checks cam.layers.test(o.layers) BEFORE renderObjectFunction!
           if (o instanceof T.Mesh && cam.layers.test(o.layers)) {
             curRenderObj!(o, sc, cam, o.geometry, o.material, null, null, null, 0);
@@ -790,10 +866,15 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
       renderLogs.push(log);
     },
     get copyTextureToTexture() {
-      return allowCopy ? () => { copies++; } : undefined;
+      if (!allowCopy) return undefined;
+      return () => {
+        if (throwOnCopy) throw new Error('Injected copyTextureToTexture throw');
+        copies++;
+      };
     },
     compute(nodes: T.ComputeNode | T.ComputeNode[]) {
-      rtDuringCompute = curRT;
+      if (curRT !== null) computeSawBadRt = true;
+      if (curMRT !== null) computeSawBadMrt = true;
       dispatches += Array.isArray(nodes) ? nodes.length : 1;
     },
   };
@@ -829,11 +910,13 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
   curRT = rtFullTarget;
   curMRT = callerMRT;
   copies = dispatches = setClearCalls = 0;
+  computeSawBadRt = computeSawBadMrt = false;
   runFullFrame(3, { cut: true, resetHistory: false });
   assert.deepEqual(calls, ['0:all', '1:static', '1:dynamic', '2:all']);
   assert.equal(copies, 1, 'C1 restores populated static cache');
   assert.equal(dispatches, 7, 'verified same-serial prepass enables GTAO(3) + SH(2) + Fog(2)');
-  assert.equal(rtDuringCompute, null, 'render target must stay detached during GTAO compute');
+  assert.equal(computeSawBadRt, false, 'render target must stay detached during every compute dispatch');
+  assert.equal(computeSawBadMrt, false, 'MRT must stay detached during every compute dispatch');
   assert.equal(curRT, rtFullTarget, 'caller RT restored unconditionally even when origRT === preTarget');
   assert.equal(curMRT, callerMRT, 'caller MRT restored unconditionally');
   assert.equal(realReversed.getClearDepth(), 0, 'physical reversed clear depth stays 0 after exit');
@@ -863,11 +946,85 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
   realReversed.setClearDepth(1); // restore standard reversed default (physical 0)
   assert.equal(realReversed.getClearDepth(), 0);
 
-  // Finding #2: Depth from target A paired with equal-sized forward motion from target B must NOT run prepass or GTAO!
+  // Finding #2: Depth from target A paired with equal-sized forward motion from target B must NOT run prepass or GTAO (and must still detach BOTH RT & MRT during SH+Fog compute)!
   dispatches = 0;
+  computeSawBadRt = computeSawBadMrt = false;
+  curRT = rtFullTarget;
+  curMRT = callerMRT;
   const mismatchedRt: EnvTargets = { output: rtFull.output, motionDepth: rtOtherFull.motionDepth, depth: rtFull.depth, hiZ: [] };
   runFullFrame(6, { rt: mismatchedRt });
   assert.equal(dispatches, 4, 'mismatched target A depth + target B motionDepth must skip GTAO (SH(2)+Fog(2)=4)');
+  assert.equal(computeSawBadRt, false, 'skipped-prepass compute detaches RT');
+  assert.equal(computeSawBadMrt, false, 'skipped-prepass compute detaches MRT');
+  assert.equal(curRT, rtFullTarget);
+  assert.equal(curMRT, callerMRT);
+
+  // Finding #2 R3 regressions (all 4 invalid GTAO input paths):
+  // (a) A.output (slot 0) passed as A.motionDepth -> rejected by exact slot-1 identity check!
+  {
+    dispatches = 0;
+    const slot0AsNormals: EnvTargets = { output: rtFull.output, motionDepth: rtFull.output, depth: rtFull.depth, hiZ: [] };
+    runFullFrame(601, { rt: slot0AsNormals });
+    assert.equal(dispatches, 4, 'slot 0 (A.output) passed as motionDepth must NOT enable GTAO');
+  }
+  // (b) Camera layers excluding all registered normal writers -> 0 writers submitted -> GTAO disabled!
+  {
+    dispatches = 0;
+    const layer5Cam = camera.clone();
+    layer5Cam.layers.set(5);
+    runFullFrame(602, { camera: layer5Cam, rt: rtFull });
+    assert.equal(dispatches, 4, 'camera layers excluding all normal writers must NOT enable GTAO');
+  }
+  // (c) Unregistered-only opaque mesh (hide all registered prepass meshes before lighting so only unregisteredOpaque is visible) -> 0 writers -> GTAO disabled!
+  {
+    const frame603: EnvFrame = {
+      serial: 603, epoch: 1, win, camera, env, prevVP: vp, currVP: vp, dt: 1 / 60, elapsed: 603 / 60, simRate: 1,
+      focusX: 0, focusZ: 0, width: 1920, height: 1200, smooth: false, farRTS: false, reducedMotion: false,
+      cut: false, resetHistory: false,
+    };
+    (loads as { serial: number }).serial = 603;
+    (poses as { serial: number }).serial = 603;
+    bridge.begin(frame603, loads);
+    bridge.compute(gpu, frame603, poses);
+    bridge.shadows(gpu, frame603, () => {});
+    const hidden: T.Object3D[] = [];
+    scene.traverse(o => {
+      if (o instanceof T.Mesh && o !== unregisteredOpaque && o.visible) {
+        o.visible = false;
+        hidden.push(o);
+      }
+    });
+    try {
+      dispatches = 0;
+      bridge.lighting(gpu, frame603, rtFull);
+      assert.equal(dispatches, 4, 'unregistered-only opaque mesh with 0 normal writers must NOT enable GTAO');
+    } finally {
+      for (const o of hidden) o.visible = true;
+    }
+    bridge.afterOpaque(gpu, frame603, rtFull);
+    bridge.finish(603);
+  }
+  // (d) Replace normal attachment after successful prepass, reuse same serial & old rt -> rejected by current target ownership!
+  {
+    dispatches = 0;
+    runFullFrame(604, { rt: rtFull });
+    assert.equal(dispatches, 7, 'valid frame 604 enables GTAO');
+    const origNormalTex = rtFullTarget.textures[1];
+    const swappedNormalTex = owner.own(new T.DataTexture(new Uint8Array(4), 1920, 1200));
+    rtFullTarget.textures[1] = swappedNormalTex;
+    try {
+      dispatches = 0;
+      const reuseFrame: EnvFrame = {
+        serial: 604, epoch: 1, win, camera, env, prevVP: vp, currVP: vp, dt: 1 / 60, elapsed: 604 / 60, simRate: 1,
+        focusX: 0, focusZ: 0, width: 1920, height: 1200, smooth: false, farRTS: false, reducedMotion: false,
+        cut: false, resetHistory: false,
+      };
+      bridge.lighting(gpu, reuseFrame, rtFull);
+      assert.equal(dispatches, 4, 'same-serial reuse with detached/replaced normal attachment must NOT dispatch GTAO');
+    } finally {
+      rtFullTarget.textures[1] = origNormalTex;
+    }
+  }
 
   // Finding #1: C1 cache hit WITHOUT copyTextureToTexture must NOT run load-only 1:dynamic — must clear & draw 1:all!
   allowCopy = false;
@@ -904,8 +1061,18 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
   runFullFrame(11, { rt: rtFull });
   assert.deepEqual(calls, ['0:all', '1:static', '1:dynamic', '2:all']);
 
-  // Finding #1: Success followed by cut with NO renderer and void callback invalidates prior readiness cleanly!
+  // Finding #1 R3: No-op shadow render on a cut (has render/setRenderTarget but never invokes renderObjectFunction) invalidates C1 cache & readiness!
   {
+    const noopGpu = {
+      reversedDepthBuffer: true,
+      getRenderTarget: () => null,
+      setRenderTarget() {},
+      getMRT: () => null,
+      setMRT() {},
+      render() {},
+      copyTextureToTexture() { stubCopies++; },
+      compute() {},
+    } as unknown as T.WebGPURenderer;
     const cutFrame: EnvFrame = {
       serial: 12, epoch: 1, win, camera, env, prevVP: vp, currVP: vp, dt: 1 / 60, elapsed: 12 / 60, simRate: 1,
       focusX: 0, focusZ: 0, width: 1920, height: 1200, smooth: false, farRTS: false, reducedMotion: false,
@@ -915,12 +1082,63 @@ test('Owned cascade depth pass (real reversed clear, layer-1 proxies, readiness)
     (poses as { serial: number }).serial = 12;
     stubCopies = 0;
     bridge.begin(cutFrame, loads);
-    bridge.compute(stubGpu, cutFrame, poses);
-    bridge.shadows(stubGpu, cutFrame, () => {});
-    bridge.lighting(stubGpu, cutFrame, rtFull);
-    bridge.afterOpaque(stubGpu, cutFrame, rtFull);
+    bridge.compute(noopGpu, cutFrame, poses);
+    bridge.shadows(noopGpu, cutFrame, () => {});
+    bridge.lighting(noopGpu, cutFrame, rtFull);
+    bridge.afterOpaque(noopGpu, cutFrame, rtFull);
     bridge.finish(12);
-    assert.equal(stubCopies, 0, 'failed cut invalidates C1 cache and does not restore');
+    assert.equal(stubCopies, 0, 'no-op shadow render on cut must not claim C1 cache valid or restore');
+    // Next real frame MUST still see invalid C1 cache and redraw 1:static!
+    copies = 0;
+    runFullFrame(1201, { rt: rtFull });
+    assert.deepEqual(calls, ['0:all', '1:static', '1:dynamic'], 'invalidated C1 cache forces static redraw after no-op cut');
+    assert.equal(copies, 1);
+  }
+
+  // Finding #1 R3: Throwing C0 render, throwing C1 copyTextureToTexture, and throwing static redraw after key drift
+  // must clear affected published flags/cache cleanly before propagating (no stale cache valid, no dynamic load after failed copy).
+  {
+    // Stabilize on a full valid cut first (serial 1220, C0+C1+C2 all drawn).
+    runFullFrame(1220, { cut: true, rt: rtFull });
+    assert.deepEqual(calls, ['0:all', '1:static', '1:dynamic', '2:all']);
+
+    // (a) Throwing C0 render on non-C2 serial 1222: propagates error cleanly and restores renderer state.
+    throwOnTarget = 'csm-0';
+    curRT = rtFullTarget;
+    curMRT = callerMRT;
+    assert.throws(() => runFullFrame(1222, { rt: rtFull }), /Injected render throw on csm-0/);
+    throwOnTarget = null;
+    assert.equal(curRT, rtFullTarget, 'RT restored on thrown C0 render');
+    assert.equal(curMRT, callerMRT, 'MRT restored on thrown C0 render');
+    // Verify next non-throwing frame recovers cleanly.
+    runFullFrame(1223, { rt: rtFull });
+    assert.deepEqual(calls, ['0:all', '1:dynamic']);
+
+    // (b) Throwing C1 copyTextureToTexture on serial 1224: propagates error, no 1:dynamic load follows, C1 cache invalidated!
+    throwOnCopy = true;
+    calls.length = 0;
+    assert.throws(() => runFullFrame(1224, { rt: rtFull }), /Injected copyTextureToTexture throw/);
+    throwOnCopy = false;
+    assert.deepEqual(calls, ['0:all'], 'no 1:dynamic draw ran after thrown copyTextureToTexture');
+    // Next frame must redraw 1:static because C1 cache was invalidated on failed restore!
+    copies = 0;
+    runFullFrame(1225, { rt: rtFull });
+    assert.deepEqual(calls, ['0:all', '1:static', '1:dynamic'], 'C1 cache invalidated after thrown copy');
+    assert.equal(copies, 1);
+
+    // (c) Throwing C1 static redraw after key drift: old C1 cache MUST NOT remain valid!
+    env.sunDir.set(0.42, 0.78, 0.46).normalize();
+    env.sunAltitude = Math.asin(env.sunDir.y);
+    throwOnTarget = 'csm-cache-1';
+    calls.length = 0;
+    assert.throws(() => runFullFrame(1226, { rt: rtFull }), /Injected render throw on csm-cache-1/);
+    throwOnTarget = null;
+    assert.deepEqual(calls, ['0:all'], 'failed static redraw aborted before 1:dynamic');
+    // Next frame (same keyDir, no new drift) MUST still redraw 1:static — old cache was invalidated before overwrite!
+    copies = 0;
+    runFullFrame(1227, { rt: rtFull });
+    assert.deepEqual(calls, ['0:all', '1:static', '1:dynamic'], 'old C1 cache was invalidated BEFORE throwing static redraw');
+    assert.equal(copies, 1);
   }
 
   // Cloud sheet drift at cloudSpeed(wind) * dt and reducedMotion (0.3x wind).
