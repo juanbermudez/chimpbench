@@ -1,4 +1,3 @@
-import { hyp2 } from '../fastmath';
 // Gait timing and foot contact for rendered locomotion (visual plan §A2, §A3, §A5). Pure; no three.js.
 //
 // The gait phase advances by distance travelled ÷ stride, so a stance foot moves backward in body space exactly
@@ -42,12 +41,27 @@ export function solveGait(spec: GaitSpec, u: number, prev: Regime, out: GaitSolv
   const fNat = Math.min(spec.fMax, Math.max(spec.f0, spec.f0 + spec.fk * speed));
   const uWarp = fNat * strideMax;               // fastest speed at natural cadence
   const uCap = spec.fCap * strideMax;           // fastest speed the feet can truly cover
-  const enterLapse = prev === Regime.timelapse ? uCap * 0.88 : uCap;
-  if (speed > enterLapse) { out.regime = Regime.timelapse; out.f = spec.fCap; out.stride = strideMax; return out; }
-  if (speed > uWarp) { out.regime = Regime.warped; out.stride = strideMax; out.f = Math.min(spec.fCap, speed / strideMax); return out; }
+  const enterLapse = prev === 2 ? uCap * 0.88 : uCap;
+  if (speed > enterLapse) { out.regime = 2; out.f = spec.fCap; out.stride = strideMax; return out; }
+  if (speed > uWarp) { out.regime = 1; out.stride = strideMax; out.f = Math.min(spec.fCap, speed / strideMax); return out; }
   // Very slow walking shortens the stride only to a floor, then slows the cadence (f × stride = u always), so the
   // phase never races when a nearly stopped body creeps.
-  out.regime = Regime.natural; out.stride = Math.max(speed / fNat, STRIDE_MIN * strideMax); out.f = speed / out.stride;
+  out.regime = 0; out.stride = Math.max(speed / fNat, STRIDE_MIN * strideMax); out.f = speed / out.stride;
+  return out;
+}
+/** Allocation-free solveGait reading u = args[0], reach = args[1] (GP-1). */
+export function solveGaitAt(spec: GaitSpec, args: Float64Array, prev: Regime, out: GaitSolve): GaitSolve {
+  const u = args[0], speed = u > 0 ? u : 0;
+  const strideMax = spec.strideMax * args[1];
+  const fRaw = spec.f0 + spec.fk * speed;
+  const fNat = fRaw < spec.f0 ? spec.f0 : fRaw > spec.fMax ? spec.fMax : fRaw;
+  const uWarp = fNat * strideMax;
+  const uCap = spec.fCap * strideMax;
+  const enterLapse = prev === 2 ? uCap * 0.88 : uCap;
+  if (speed > enterLapse) { out.regime = 2; out.f = spec.fCap; out.stride = strideMax; return out; }
+  if (speed > uWarp) { out.regime = 1; out.stride = strideMax; const fs = speed / strideMax; out.f = fs < spec.fCap ? fs : spec.fCap; return out; }
+  out.regime = 0; const st = speed / fNat, stMin = STRIDE_MIN * strideMax;
+  out.stride = st > stMin ? st : stMin; out.f = speed / out.stride;
   return out;
 }
 
@@ -67,9 +81,15 @@ export function solveClimb(spec: GaitSpec, v: number, prev: Regime, out: GaitSol
 
 /** Advances a gait phase by distance d (body lengths) for a stride; in time-lapse by cadence × time instead. */
 export function advancePhase(phase: number, d: number, g: GaitSolve, dt: number): number {
-  const step = g.regime === Regime.timelapse || g.stride < 1e-4 ? g.f * dt : d / g.stride;
+  const step = g.regime === 2 || g.stride < 1e-4 ? g.f * dt : d / g.stride;
   const p = phase + step;
   return p - Math.floor(p);
+}
+/** Allocation-free advancePhase: reads phase=args[0], d=args[1], dt=args[2], writes new phase to args[0] (GP-1). */
+export function advancePhaseAt(args: Float64Array, g: GaitSolve): void {
+  const step = g.regime === 2 || g.stride < 1e-4 ? g.f * args[2] : args[1] / g.stride;
+  const p = args[0] + step;
+  args[0] = p - Math.floor(p);
 }
 
 /**
@@ -133,15 +153,12 @@ const REPLANT_S = 0.22;     // s: a re-plant step
  */
 export function stepLock(s: ContactLock, contact: boolean, px: number, py: number, pz: number, dt: number,
   replantDist: number, arc: number, out: Float64Array | Float32Array | number[], end?: Float64Array | Float32Array, eo = 0): void {
-  // The contact is the target less the offset; what is written is the contact's result plus it. (Written as x − e on
-  // the way in and x − (−e) on the way out, with e = +0 when there is none: x − 0 is x for every x, −0 included, so
-  // without an offset each result is bit for bit what it was.)
   const ex = end === undefined ? 0 : end[eo], ey = end === undefined ? 0 : end[eo + 1], ez = end === undefined ? 0 : end[eo + 2];
   const nx = end === undefined ? 0 : -ex, ny = end === undefined ? 0 : -ey, nz = end === undefined ? 0 : -ez;
   px = px - ex; py = py - ey; pz = pz - ez;
-  if (s.state === LockState.replant) {
+  if (s.state === 2) {
     s.t += dt / REPLANT_S;
-    if (s.t >= 1 || !contact) { s.state = contact ? LockState.locked : LockState.free; s.lx = px; s.ly = py; s.lz = pz; s.ox = s.oy = s.oz = 0; if (contact) s.plants++; }
+    if (s.t >= 1 || !contact) { s.state = contact ? 1 : 0; s.lx = px; s.ly = py; s.lz = pz; s.ox = s.oy = s.oz = 0; if (contact) s.plants++; }
     else {
       const k = 1 - s.t * s.t * (3 - 2 * s.t);
       out[0] = px + s.ox * k - nx; out[1] = py + s.oy * k + arc * Math.sin(Math.PI * s.t) - ny; out[2] = pz + s.oz * k - nz;
@@ -149,22 +166,53 @@ export function stepLock(s: ContactLock, contact: boolean, px: number, py: numbe
     }
   }
   if (contact) {
-    if (s.state === LockState.free) {
-      // Touch down where the foot actually is (pose target plus any release offset still decaying).
-      s.state = LockState.locked; s.lx = px + s.ox; s.ly = py + s.oy; s.lz = pz + s.oz; s.plants++;
+    if (s.state === 0) {
+      s.state = 1; s.lx = px + s.ox; s.ly = py + s.oy; s.lz = pz + s.oz; s.plants++;
     }
     const dx = s.lx - px, dz = s.lz - pz;
     if (s.force || dx * dx + dz * dz > replantDist * replantDist) {
-      s.cause = s.force ? 2 : 1; s.causeDrift = hyp2(dx, dz);
+      s.cause = s.force ? 2 : 1; s.causeDrift = Math.sqrt(dx * dx + dz * dz);
       s.force = false;
-      s.state = LockState.replant; s.t = 0; s.replants++;
+      s.state = 2; s.t = 0; s.replants++;
     }
     s.ox = dx; s.oy = s.ly - py; s.oz = dz;
     out[0] = s.lx - nx; out[1] = s.ly - ny; out[2] = s.lz - nz;
     return;
   }
-  // Lifted: let go and fade the remaining offset while the swing carries the foot forward.
-  s.state = LockState.free;
+  s.state = 0;
+  const k = Math.exp(-dt / s.tau);
+  s.ox *= k; s.oy *= k; s.oz *= k;
+  out[0] = px + s.ox - nx; out[1] = py + s.oy - ny; out[2] = pz + s.oz - nz;
+}
+/** Allocation-free stepLock reading [px, py, pz, dt, replantDist, arc] from args[0..5] (GP-1). */
+export function stepLockAt(s: ContactLock, contact: boolean, args: Float64Array, out: Float64Array | Float32Array | number[], end?: Float64Array | Float32Array, eo = 0): void {
+  const ex = end === undefined ? 0 : end[eo], ey = end === undefined ? 0 : end[eo + 1], ez = end === undefined ? 0 : end[eo + 2];
+  const nx = end === undefined ? 0 : -ex, ny = end === undefined ? 0 : -ey, nz = end === undefined ? 0 : -ez;
+  const px = args[0] - ex, py = args[1] - ey, pz = args[2] - ez, dt = args[3], replantDist = args[4], arc = args[5];
+  if (s.state === 2) {
+    s.t += dt / REPLANT_S;
+    if (s.t >= 1 || !contact) { s.state = contact ? 1 : 0; s.lx = px; s.ly = py; s.lz = pz; s.ox = s.oy = s.oz = 0; if (contact) s.plants++; }
+    else {
+      const k = 1 - s.t * s.t * (3 - 2 * s.t);
+      out[0] = px + s.ox * k - nx; out[1] = py + s.oy * k + arc * Math.sin(Math.PI * s.t) - ny; out[2] = pz + s.oz * k - nz;
+      return;
+    }
+  }
+  if (contact) {
+    if (s.state === 0) {
+      s.state = 1; s.lx = px + s.ox; s.ly = py + s.oy; s.lz = pz + s.oz; s.plants++;
+    }
+    const dx = s.lx - px, dz = s.lz - pz;
+    if (s.force || dx * dx + dz * dz > replantDist * replantDist) {
+      s.cause = s.force ? 2 : 1; s.causeDrift = Math.sqrt(dx * dx + dz * dz);
+      s.force = false;
+      s.state = 2; s.t = 0; s.replants++;
+    }
+    s.ox = dx; s.oy = s.ly - py; s.oz = dz;
+    out[0] = s.lx - nx; out[1] = s.ly - ny; out[2] = s.lz - nz;
+    return;
+  }
+  s.state = 0;
   const k = Math.exp(-dt / s.tau);
   s.ox *= k; s.oy *= k; s.oz *= k;
   out[0] = px + s.ox - nx; out[1] = py + s.oy - ny; out[2] = pz + s.oz - nz;
@@ -258,6 +306,24 @@ export function stanceEnd(arm: boolean, inStance: boolean, sp: number, s: number
   heelOffAnkle(phi, ANKLE);
   out[0] = phi * fade; out[1] = ANKLE.dy * fade; out[2] = ANKLE.dz * fade;
 }
+/** Allocation-free stanceEnd reading [sp, s, k] from args[0..2] (GP-1). */
+export function stanceEndAt(arm: boolean, inStance: boolean, args: Float64Array, out: Float64Array | Float32Array): void {
+  const sp = args[0], s = args[1], k = args[2];
+  let f = 1;
+  if (!inStance) { const u = s <= 0 ? 0 : s >= 0.35 ? 1 : s / 0.35; f = 1 - u * u * (3 - 2 * u); }
+  const fade = f * k;
+  if (!(fade > 0)) { out[0] = out[1] = out[2] = 0; return; }
+  const q = inStance ? sp : 1;
+  if (arm) {
+    const t = q <= 0.3 ? 0 : q >= 0.95 ? 1 : (q - 0.3) / (0.95 - 0.3);
+    const pitch = 0.25 * (t * t * (3 - 2 * t));
+    out[0] = pitch * fade; out[1] = K_LEN * (Math.cos(pitch) - 1) * fade; out[2] = K_LEN * Math.sin(pitch) * fade;
+    return;
+  }
+  const h = q <= 0.6 ? 0 : q >= 1 ? 1 : (q - 0.6) / (1 - 0.6), phi = 0.35 * (h * h * (3 - 2 * h));
+  const c = Math.cos(phi), sn = Math.sin(phi);
+  out[0] = phi * fade; out[1] = (B_Y - (B_Y * c - B_Z * sn)) * fade; out[2] = (B_Z - (B_Y * sn + B_Z * c)) * fade;
+}
 
 /** Speed scale on sway, bob and counter-rotation: k = clamp(speedU / 1.2, 0.3, 1.4). */
 export function speedScale(speedU: number): number { return clamp(speedU / 1.2, 0.3, 1.4); }
@@ -265,9 +331,9 @@ export function speedScale(speedU: number): number { return clamp(speedU / 1.2, 
 export function loadRoll(loadL: number, loadR: number): number { return 0.04 * (loadL - loadR); }
 /** Bank into a turn (rad): v the ecological speed (m/s), turnRate (rad/s). The lean that balances the turn's
  * centripetal acceleration, halved and bounded at ±0.18 rad. */
-export function turnBank(v: number, turnRate: number): number { return clamp(0.5 * Math.atan(v * turnRate / 9.81), -0.18, 0.18); }
+export function turnBank(v: number, turnRate: number): number { const x = 0.5 * Math.atan(v * turnRate / 9.81); return x < -0.18 ? -0.18 : x > 0.18 ? 0.18 : x; }
 /** Pitch target for a forward acceleration (m/s²; + nose down when speeding up), bounded at ±0.15 rad. */
-export function accelPitchTarget(accel: number): number { return clamp(0.6 * Math.atan(accel / 9.81), -0.15, 0.15); }
+export function accelPitchTarget(accel: number): number { const x = 0.6 * Math.atan(accel / 9.81); return x < -0.15 ? -0.15 : x > 0.15 ? 0.15 : x; }
 export const ACCEL_PITCH_HALF_LIFE = 0.12;
 const ACCEL_DECAY = Math.LN2 / ACCEL_PITCH_HALF_LIFE;
 /** One spring step of the acceleration pitch held in state[o] (rad), toward accelPitchTarget(accel), half-life
@@ -275,6 +341,13 @@ const ACCEL_DECAY = Math.LN2 / ACCEL_PITCH_HALF_LIFE;
 export function stepAccelPitch(state: Float64Array | Float32Array, o: number, accel: number, dt: number): void {
   if (!(dt > 0)) return;
   const a = 0.6 * Math.atan(accel / 9.81), target = a < -0.15 ? -0.15 : a > 0.15 ? 0.15 : a;
+  state[o] = target + (state[o] - target) * Math.exp(-ACCEL_DECAY * dt);
+}
+/** Allocation-free stepAccelPitch reading [accel, dt] from args[0..1] (GP-1). */
+export function stepAccelPitchAt(state: Float64Array | Float32Array, o: number, args: Float64Array): void {
+  const dt = args[1];
+  if (!(dt > 0)) return;
+  const a = 0.6 * Math.atan(args[0] / 9.81), target = a < -0.15 ? -0.15 : a > 0.15 ? 0.15 : a;
   state[o] = target + (state[o] - target) * Math.exp(-ACCEL_DECAY * dt);
 }
 
@@ -300,6 +373,14 @@ export function replanSwing(s: number, y0: number, y1: number, clear: number): n
   // The arc is scaled so that base + arc equals `top` exactly where the arc peaks (sk = 0.5, u = PEAK_U).
   const peakBase = y0 + (y1 - y0) * PEAK_E;
   return base + (top - peakBase) * Math.sin(Math.PI * sk);
+}
+/** Allocation-free replanSwing reading [s, y0, y1, clear] from args[0..3], writing height to args[4] (GP-1). */
+export function replanSwingAt(args: Float64Array): void {
+  const s = args[0], y0 = args[1], y1 = args[2], clear = args[3];
+  const u = s < 0 ? 0 : s > 1 ? 1 : s, sk = u * (1.6 - 0.6 * u), e = u * u * u * (10 - 15 * u + 6 * u * u);
+  const base = y0 + (y1 - y0) * e, top = (y0 > y1 ? y0 : y1) + clear;
+  const peakBase = y0 + (y1 - y0) * PEAK_E;
+  args[4] = base + (top - peakBase) * Math.sin(Math.PI * sk);
 }
 // smootherstep at the u where sk = 0.5: u = (1.6 − sqrt(1.6² − 2.4·0.5)) / 1.2.
 const PEAK_U = (1.6 - Math.sqrt(1.6 * 1.6 - 1.2)) / 1.2;

@@ -34,16 +34,17 @@ export function createGirdle(): GirdleState { return { s: new Float32Array(GIRDL
 /** Back to rest: no load, no drop, no pitch, support plane and stride means uninitialized (snap on their next sample). Call on cuts. */
 export function resetGirdle(st: GirdleState): void { st.s.fill(0); }
 
+const K_LOAD_HL = 0.08, K_SETTING = 0.52, K_SWING_HL = 0.8, K_PROT_R = 0.5, K_PROT_S = 0.3;
 /** Half-life of the load spring (s). */
-export const LOAD_HALF_LIFE = 0.08;
+export const LOAD_HALF_LIFE = K_LOAD_HL;
 /** Scapulothoracic setting phase: no upward rotation until the humerus is 30 degrees from hanging. */
-export const SETTING_PHASE = 0.52;
+export const SETTING_PHASE = K_SETTING;
 /** Half-life of the per-arm mean sagittal direction (s): several strides, so the mean is the posture, not the swing. */
-export const SWING_HALF_LIFE = 0.8;
+export const SWING_HALF_LIFE = K_SWING_HL;
 /** Share of the section 1.4 reach term in protraction (the rest of the range is left to the swing). */
-export const PROT_REACH = 0.5;
+export const PROT_REACH = K_PROT_R;
 /** Protraction per unit of sagittal swing (rad). */
-export const PROT_SWING = 0.3;
+export const PROT_SWING = K_PROT_S;
 /** Indices of the outputs written by rhythmAngles. */
 export const RHYTHM = { up: 0, prot: 1, shrug: 2, tilt: 3, wing: 4 } as const;
 /** Inputs read by rhythmAngles. */
@@ -125,13 +126,17 @@ function addOffsetS(bone: number, q: number) {
  */
 export function rhythmAngles(inp: Float64Array, out: Float64Array): void {
   const elev = inp[0], fwd = inp[1], load = inp[2], swing = inp[3];
-  const e = Math.sin(Math.min(elev, HALF_PI));
-  const reach = 0.24 * Math.max(0, fwd) * e - 0.14 * Math.max(0, -fwd) * e;
-  const prot = Math.min(0.24, Math.max(-0.14, PROT_REACH * reach + PROT_SWING * swing));
-  out[0] = clamp(0.33 * Math.max(0, elev - SETTING_PHASE), 0, 0.70);
+  const e = Math.sin(elev < HALF_PI ? elev : HALF_PI);
+  const reach = 0.24 * (fwd > 0 ? fwd : 0) * e - 0.14 * (fwd < 0 ? -fwd : 0) * e;
+  const pRaw = K_PROT_R * reach + K_PROT_S * swing;
+  const prot = pRaw < -0.14 ? -0.14 : pRaw > 0.24 ? 0.24 : pRaw;
+  const upRaw = 0.33 * (elev > K_SETTING ? elev - K_SETTING : 0);
+  out[0] = upRaw < 0 ? 0 : upRaw > 0.70 ? 0.70 : upRaw;
   out[1] = prot;
-  out[2] = clamp(0.10 * load + 0.18 * Math.max(0, elev - 1.05), 0, 0.30);
-  out[3] = clamp(-0.12 * Math.max(0, elev - 1.2) + 0.06 * load, -0.17, 0.06);
+  const shRaw = 0.10 * load + 0.18 * (elev > 1.05 ? elev - 1.05 : 0);
+  out[2] = shRaw < 0 ? 0 : shRaw > 0.30 ? 0.30 : shRaw;
+  const tRaw = -0.12 * (elev > 1.2 ? elev - 1.2 : 0) + 0.06 * load;
+  out[3] = tRaw < -0.17 ? -0.17 : tRaw > 0.06 ? 0.06 : tRaw;
   out[4] = 0.35 * prot;
 }
 
@@ -185,24 +190,31 @@ function humerus(v: Float32Array, l: number) {
  * Run on the freshly evaluated pose of the frame (it adds to the channels, it does not set them).
  */
 export function shoulderRhythm(v: Float32Array, st: GirdleState, contactL: number, contactR: number, ground: number, dt: number): void {
-  const s = st.s;
-  SPK[1] = LOAD_HALF_LIFE; SPK[2] = dt;
-  SPK[0] = contactL * ground; springAt(s, G.loadL, SPK);
-  SPK[0] = contactR * ground; springAt(s, G.loadR, SPK);
-  // First-order low-pass toward the current direction, exact for any dt; a fresh state (keep 0) snaps, branch-free.
-  const keep = s[G.meanInit], a = keep * (1 - Math.exp(-dt * Math.LN2 / SWING_HALF_LIFE)) + (1 - keep);
+  SH_ARGS[0] = contactL; SH_ARGS[1] = contactR; SH_ARGS[2] = ground; SH_ARGS[3] = dt;
+  shoulderRhythmAt(v, st, SH_ARGS);
+}
+const SH_ARGS = new Float64Array(4);
+/** Allocation-free shoulderRhythm reading [contactL, contactR, ground, dt] from args[0..3] (GP-1). */
+export function shoulderRhythmAt(v: Float32Array, st: GirdleState, args: Float64Array): void {
+  const s = st.s, ground = args[2], dt = args[3];
+  SPK[1] = K_LOAD_HL; SPK[2] = dt;
+  SPK[0] = args[0] * ground; springAt(s, 0, SPK);
+  SPK[0] = args[1] * ground; springAt(s, 2, SPK);
+  const keep = s[20], a = keep * (1 - Math.exp(-dt * Math.LN2 / K_SWING_HL)) + (1 - keep);
   for (let l = 0; l < 2; l++) {
     humerus(v, l);
-    const m = l ? G.meanR : G.meanL;
+    const m = l ? 18 : 16;
     s[m] += (-S[20] - s[m]) * a; s[m + 1] += (S[21] - s[m + 1]) * a;
-    AIN[0] = Math.acos(clamp(-S[20], -1, 1));
+    const ny = -S[20];
+    AIN[0] = Math.acos(ny < -1 ? -1 : ny > 1 ? 1 : ny);
     AIN[1] = S[21];
-    AIN[2] = clamp(s[l ? G.loadR : G.loadL], 0, 1);
-    AIN[3] = s[m] * S[21] + s[m + 1] * S[20];   // mean x current in the sagittal plane: (-y, z) cross (-y', z')
+    const lv = s[l ? 2 : 0];
+    AIN[2] = lv < 0 ? 0 : lv > 1 ? 1 : lv;
+    AIN[3] = s[m] * S[21] + s[m + 1] * S[20];
     rhythmAngles(AIN, ANG);
     writeRhythm(v, l ? -1 : 1, ANG, v[PI.ik + l * 5 + 3] > 0.5 ? 0 : 1);
   }
-  s[G.meanInit] = 1;
+  s[20] = 1;
 }
 
 /**

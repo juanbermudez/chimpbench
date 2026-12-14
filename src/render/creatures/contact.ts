@@ -31,6 +31,7 @@ export interface ContactSurface {
 }
 export interface GroundQueries {
   contactSurface(x: number, z: number, out: ContactSurface): boolean
+  contactSurfaceAt?(pt: Float64Array, o: number, out: ContactSurface): boolean
   puddleDepth(x: number, z: number): number
 }
 
@@ -45,16 +46,18 @@ export function createContactSurface(): ContactSurface {
  */
 export function fallbackGround(height: (x: number, z: number) => number, eps = 0.05): GroundQueries {
   const inv = 1 / (2 * eps);
+  function sample(x: number, z: number, out: ContactSurface): boolean {
+    const y = height(x, z);
+    if (y - y !== 0) return false;
+    const gx = (height(x + eps, z) - height(x - eps, z)) * inv, gz = (height(x, z + eps) - height(x, z - eps)) * inv;
+    const n = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+    out.y = y; out.nx = -gx * n; out.ny = n; out.nz = -gz * n;
+    out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
+    return true;
+  }
   return {
-    contactSurface(x: number, z: number, out: ContactSurface): boolean {
-      const y = height(x, z);
-      if (!Number.isFinite(y)) return false;
-      const gx = (height(x + eps, z) - height(x - eps, z)) * inv, gz = (height(x, z + eps) - height(x, z - eps)) * inv;
-      const n = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
-      out.y = y; out.nx = -gx * n; out.ny = n; out.nz = -gz * n;
-      out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
-      return true;
-    },
+    contactSurface: sample,
+    contactSurfaceAt(pt: Float64Array, o: number, out: ContactSurface): boolean { return sample(pt[o], pt[o + 2], out); },
     puddleDepth(): number { return 0; },
   };
 }
@@ -163,7 +166,8 @@ const DK = new Float64Array(2);
 /** Query the surface under limb l's target and classify it; writes d and status. Returns the PLANT code. */
 function probe(c: ContactCache, l: number, g: GroundQueries, surf: ContactSurface): number {
   const s = c.s, o = l * CS_STRIDE, t = l * 3;
-  if (!g.contactSurface(c.tgt[t], c.tgt[t + 2], surf)) { s[o + CS.d] = NaN; s[o + CS.status] = PLANT.reject; return PLANT.reject; }
+  const hit = g.contactSurfaceAt ? g.contactSurfaceAt(c.tgt, t, surf) : g.contactSurface(c.tgt[t], c.tgt[t + 2], surf);
+  if (!hit) { s[o + CS.d] = NaN; s[o + CS.status] = PLANT.reject; return PLANT.reject; }
   const d = surf.y - c.tgt[t + 1];
   DK[0] = d; DK[1] = c.io[FRAME.size];
   const code = classifyK();
@@ -243,6 +247,7 @@ export function reachCheck(c: ContactCache, l: number, moving: boolean, lock: { 
 // ---------------------------------------------------------------------------
 const H4 = new Float64Array(4);
 const SPK = new Float64Array(3);
+const FP_PT = new Float64Array(3);
 
 /**
  * Ground height, pitch and roll under the body from its four footprints (FOOTPRINT, in units of size, placed by the
@@ -264,7 +269,9 @@ export function supportPlane(st: GirdleState, c: ContactCache, g: GroundQueries,
     const lx = FOOTPRINT[l * 2] * size, lz = FOOTPRINT[l * 2 + 1] * size;
     // Body +X (left) is (fz, -fx) in world XZ when forward is (fx, fz).
     // y - y is 0 for a finite y and NaN for NaN or an infinity (a builtin call here would box y).
-    if (g.contactSurface(bx + fz * lx + fx * lz, bz - fx * lx + fz * lz, surf) && surf.y - surf.y === 0) { H4[l] = surf.y; sum += H4[l]; valid++; }
+    const px = bx + fz * lx + fx * lz, pz = bz - fx * lx + fz * lz;
+    const hit = g.contactSurfaceAt ? (FP_PT[0] = px, FP_PT[2] = pz, g.contactSurfaceAt(FP_PT, 0, surf)) : g.contactSurface(px, pz, surf);
+    if (hit && surf.y - surf.y === 0) { H4[l] = surf.y; sum += H4[l]; valid++; }
     else H4[l] = NaN;
   }
   const ss = st.s;

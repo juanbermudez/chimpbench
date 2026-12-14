@@ -1,5 +1,4 @@
-import { hyp3, hyp4 } from '../fastmath';
-import { B, quat } from './rig';
+import { B } from './rig';
 
 // Secondary animation primitives (visual plan §A4, §A7, §A8). Pure; no three.js.
 // - Inertialization (Bollo, GDC 2018): on a clip change the new pose plays at once and the difference from the
@@ -70,7 +69,23 @@ export function applyInertia(s: Inertia, dst: Float32Array, dt: number): boolean
   if (s.t >= s.end) return false;
   s.t += dt;
   if (s.t >= s.end) return false;
-  for (let i = 0; i < s.n; i++) { const o = i * 7; if (s.coef[o + 6] > 0) dst[i] += inertEval(s.coef, o, s.t); }
+  const t = s.t, c = s.coef, n = s.n;
+  for (let i = 0; i < n; i++) {
+    const o = i * 7, T = c[o + 6];
+    if (T > 0 && t < T) dst[i] += ((((c[o] * t + c[o + 1]) * t + c[o + 2]) * t + c[o + 3]) * t + c[o + 4]) * t + c[o + 5];
+  }
+  return true;
+}
+/** Allocation-free applyInertia reading dt from dtArr[dtIdx] (GP-1). */
+export function applyInertiaAt(s: Inertia, dst: Float32Array, dtArr: Float64Array, dtIdx: number): boolean {
+  if (s.t >= s.end) return false;
+  s.t += dtArr[dtIdx];
+  if (s.t >= s.end) return false;
+  const t = s.t, c = s.coef, n = s.n;
+  for (let i = 0; i < n; i++) {
+    const o = i * 7, T = c[o + 6];
+    if (T > 0 && t < T) dst[i] += ((((c[o] * t + c[o + 1]) * t + c[o + 2]) * t + c[o + 3]) * t + c[o + 4]) * t + c[o + 5];
+  }
   return true;
 }
 
@@ -86,29 +101,51 @@ export function springStep(s: { x: number; v: number }, goal: number, halflife: 
   s.x = e * (j0 + j1 * dt) + goal;
   s.v = e * (s.v - j1 * y * dt);
 }
+/** Allocation-free springStep reading [goal, halflife, dt] from args[0..2] (GP-1). */
+export function springStepAt(s: { x: number; v: number }, args: Float64Array): void {
+  const goal = args[0], dt = args[2];
+  const y = LN2x4 / (args[1] + 1e-5) / 2;
+  const j0 = s.x - goal, j1 = s.v + j0 * y;
+  const e = Math.exp(-y * dt);
+  s.x = e * (j0 + j1 * dt) + goal;
+  s.v = e * (s.v - j1 * y * dt);
+}
 
 // ---------------------------------------------------------------------------
 // Blinks: irregular, per-individual, deterministic (hash of id and blink count). Intervals 2–10 s with 15%
 // double blinks (design assumption; rates vary widely with arousal in primates).
 // ---------------------------------------------------------------------------
-export function hashUnit(id: number, salt: number): number {
+function _hashUnit(id: number, salt: number): number {
   let h = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39) ^ Math.imul((salt | 0) + 0x632be5ab, 0x85ebca6b);
   h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
   return (h >>> 0) / 4294967296;
 }
+export function hashUnit(id: number, salt: number): number { return _hashUnit(id, salt); }
 export interface Blink { next: number; count: number; }
-export function createBlink(id: number): Blink { return { next: hashUnit(id, 1) * 6, count: 0 }; }
+export function createBlink(id: number): Blink { return { next: _hashUnit(id, 1) * 6, count: 0 }; }
 /** Eyelid closure 0..1 at time t (s); advances the schedule. A blink closes for ~0.13 s; `dur` lengthens it (stage W8:
  * a sleepy animal blinks slowly, up to BLINK_SLOW; a stylization). With the default `dur` the schedule is what it was. */
 export function blinkAt(b: Blink, id: number, t: number, dur = 0.13): number {
   while (t > b.next + dur + 0.01) {
     b.count++;
-    const r = hashUnit(id, 7 + b.count);
+    const r = _hashUnit(id, 7 + b.count);
     // (A double blink follows after 0.28 s; a slow blink is given the time to end first.)
-    b.next += r < 0.15 ? Math.max(0.28, dur + 0.05) : 2 + 8 * hashUnit(id, 1009 + b.count);
+    b.next += r < 0.15 ? Math.max(0.28, dur + 0.05) : 2 + 8 * _hashUnit(id, 1009 + b.count);
   }
   const u = (t - b.next) / dur;
   return u > 0 && u < 1 ? Math.sin(Math.PI * u) : 0;
+}
+/** Allocation-free blinkAt reading [t, dur] from args[0..1], writing closure 0..1 to args[2] (GP-1). */
+export function blinkAtArr(b: Blink, id: number, args: Float64Array): void {
+  const t = args[0], dur = args[1];
+  while (t > b.next + dur + 0.01) {
+    b.count++;
+    const r = _hashUnit(id, 7 + b.count);
+    const dNext = dur + 0.05;
+    b.next += r < 0.15 ? (0.28 > dNext ? 0.28 : dNext) : 2 + 8 * _hashUnit(id, 1009 + b.count);
+  }
+  const u = (t - b.next) / dur;
+  args[2] = u > 0 && u < 1 ? Math.sin(Math.PI * u) : 0;
 }
 /** Seconds a blink lasts at full sleepiness (design assumption). */
 export const BLINK_SLOW = 0.42;
@@ -119,49 +156,42 @@ export const BLINK_SLOW = 0.42;
 // are independent draws. Each flick takes one ear or both (by hash), snaps back over the first EAR_SNAP of its
 // length and settles over the rest, at a strength of its own. Gaps, lengths and shares are design assumptions.
 // ---------------------------------------------------------------------------
-export const EAR_GAP = [3, 15] as const;
+const K_EAR_GAP0 = 3, K_EAR_GAP1 = 15, K_EAR_S = 0.24, K_EAR_SNAP = 0.3, K_EAR_RAD = 0.25;
+export const EAR_GAP = [K_EAR_GAP0, K_EAR_GAP1] as const;
 /** Seconds a flick lasts, the share of it spent snapping back, and the yaw (rad) of a full flick on the ear bone. */
-export const EAR_FLICK_S = 0.24, EAR_SNAP = 0.3, EAR_FLICK_RAD = 0.25;
+export const EAR_FLICK_S = K_EAR_S, EAR_SNAP = K_EAR_SNAP, EAR_FLICK_RAD = K_EAR_RAD;
 const EAR_SALT = 9101;
 /** Seconds from the start of flick n − 1 to the start of flick n. */
-export function earFlickGap(id: number, n: number): number { return EAR_GAP[0] + (EAR_GAP[1] - EAR_GAP[0]) * hashUnit(id, EAR_SALT + n); }
+export function earFlickGap(id: number, n: number): number { return K_EAR_GAP0 + (K_EAR_GAP1 - K_EAR_GAP0) * _hashUnit(id, EAR_SALT + n); }
 /** Schedule slots: the start (s) and number of the current flick, the time (s) to evaluate at (earFlickStep), the start
  * of the next flick, and the current flick's strength and side draw (drawn once, when the flick is scheduled). */
 export const EF = { start: 0, n: 1, t: 2, next: 3, k: 4, side: 5 } as const;
-/**
- * hashUnit(id, salt) into out[slot]. The scheduling branch below runs once a flick, and an optimizing compiler does not
- * inline calls on so cold a path; a call that returns a number would then box it. This one returns nothing and takes
- * an integer salt, so it boxes nothing, and hashUnit inside it is on its hot path.
- */
-function hashTo(out: Float64Array, slot: number, id: number, salt: number): void { out[slot] = hashUnit(id, salt); }
-/** Schedule state (EF). Flick 0 comes within the first gap; until then there is no current flick. */
 export function createEarFlick(id: number): Float64Array {
   const e = new Float64Array(6);
-  e[EF.start] = -Infinity; e[EF.n] = -1; e[EF.next] = earFlickGap(id, 0) * hashUnit(id, EAR_SALT - 1);
+  e[0] = -Infinity; e[1] = -1; e[3] = earFlickGap(id, 0) * _hashUnit(id, EAR_SALT - 1);
   return e;
 }
-/**
- * Writes the left and right ear's flick weight (0..1) at time e[EF.t] (s) into out[o], out[o + 1] and advances the
- * schedule. Time must not run backward (as blinkAt); a long jump skips the flicks in between. Allocation-free once
- * optimized: the time comes through the state array, and the scheduling is written out in this function (salts as
- * integers, draws through hashTo) so it is compiled with the step that runs every frame.
- */
 export function earFlickStep(e: Float64Array, id: number, out: Float32Array, o = 0): void {
-  const t = e[EF.t];
-  // The current flick is the latest one that has started by t; each is drawn once, when it becomes current.
-  while (t >= e[EF.next]) {
-    const n = e[EF.n] + 1, start = e[EF.next];
-    e[EF.start] = start; e[EF.n] = n;
-    hashTo(e, EF.next, id, (EAR_SALT + n + 1) | 0);
-    e[EF.next] = start + EAR_GAP[0] + (EAR_GAP[1] - EAR_GAP[0]) * e[EF.next];   // earFlickGap(id, n + 1)
-    hashTo(e, EF.k, id, (EAR_SALT + 50000 + n) | 0);
-    e[EF.k] = 0.6 + 0.4 * e[EF.k];
-    hashTo(e, EF.side, id, (EAR_SALT + 70000 + n) | 0);
+  const t = e[2];
+  if (t >= e[3]) {
+    const idMix = Math.imul((id | 0) ^ 0x2c1b3c6d, 0x297a2d39);
+    while (t >= e[3]) {
+      const n = e[1] + 1, start = e[3];
+      e[0] = start; e[1] = n;
+      let h = idMix ^ Math.imul(((EAR_SALT + n + 1) | 0) + 0x632be5ab, 0x85ebca6b);
+      h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+      e[3] = start + K_EAR_GAP0 + (K_EAR_GAP1 - K_EAR_GAP0) * ((h >>> 0) / 4294967296);
+      h = idMix ^ Math.imul(((EAR_SALT + 50000 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+      h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+      e[4] = 0.6 + 0.4 * ((h >>> 0) / 4294967296);
+      h = idMix ^ Math.imul(((EAR_SALT + 70000 + n) | 0) + 0x632be5ab, 0x85ebca6b);
+      h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+      e[5] = (h >>> 0) / 4294967296;
+    }
   }
-  const u = (t - e[EF.start]) / EAR_FLICK_S;
+  const u = (t - e[0]) / K_EAR_S;
   if (u >= 0 && u < 1) {
-    const a = u < EAR_SNAP ? u / EAR_SNAP : 1 - (u - EAR_SNAP) / (1 - EAR_SNAP), f = e[EF.k] * a * a * (3 - 2 * a), side = e[EF.side];
-    // One ear (left or right, 35% each) or both (30%).
+    const a = u < K_EAR_SNAP ? u / K_EAR_SNAP : 1 - (u - K_EAR_SNAP) / (1 - K_EAR_SNAP), f = e[4] * a * a * (3 - 2 * a), side = e[5];
     out[o] = side < 0.65 ? f : 0; out[o + 1] = side >= 0.35 ? f : 0;
     return;
   }
@@ -215,9 +245,11 @@ export interface Idle {
   kind: number; site: number; side: 0 | 1; t: number; dur: number;
   /** Weight shift: the lean held now (−1 .. 1) and the one it came from. */
   lean: number; leanFrom: number;
+  /** Cached settle wait for event n (avoids re-hashing every frame while allow === 0; GP-1). */
+  waitN: number; wait: number;
 }
 export function createIdle(id: number): Idle {
-  return { clock: 0, next: 1.5 + hashUnit(id, 2003) * IDLE_GAP[1], n: 0, kind: 0, site: 0, side: 0, t: 0, dur: 0, lean: 0, leanFrom: 0 };
+  return { clock: 0, next: 1.5 + _hashUnit(id, 2003) * IDLE_GAP[1], n: 0, kind: 0, site: 0, side: 0, t: 0, dur: 0, lean: 0, leanFrom: 0, waitN: -1, wait: 0 };
 }
 /**
  * How much faster idle events come at a playback rate (ecological seconds per real second): 1 at Real time and at
@@ -247,51 +279,103 @@ export function idleSpend(s: Idle, id: number, rate: number, scratchK = 1, yawnK
  * permits now (idleBit; 0 = the animal is not idle); `scratchK`, `yawnK` ≥ 0 multiply the baseline rate of those
  * kinds (bodystate.ts) and `nodK` > 0 lets a sleepy seated animal nod. Returns true on the call in which an event starts.
  */
+function _idleGap(id: number, n: number, scratchK: number, yawnK: number, nodK: number): number {
+  const m = 0.22 * scratchK + 0.06 * yawnK + 0.34 + 0.38 + 0.3 * (nodK > 0 ? nodK : 0);
+  return (6 + 14 * _hashUnit(id, 3001 + n)) / (m > 1 ? m : 1);
+}
 export function idleStep(s: Idle, id: number, dt: number, rate: number, allow: number, scratchK = 1, yawnK = 1, nodK = 0): boolean {
   s.clock += dt * rate;
-  if (!(nodK > 0)) allow &= ~idleBit(IDLE.nod);
-  if (s.kind !== IDLE.none) {
-    if (!(allow & idleBit(s.kind))) { idleCancel(s); return false; }
+  if (!(nodK > 0)) allow &= ~(1 << 5);
+  if (s.kind !== 0) {
+    if (!(allow & (1 << s.kind))) { s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean; s.next = s.clock + 2; return false; }
     s.t += dt;
     if (s.t < s.dur) return false;
-    s.kind = IDLE.none; s.t = 0; s.dur = 0; s.leanFrom = s.lean;
-    s.next = s.clock + idleGap(id, s.n, scratchK, yawnK, nodK);
+    s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean;
+    s.next = s.clock + _idleGap(id, s.n, scratchK, yawnK, nodK);
     return false;
   }
-  // Not idle (walking, calling, asleep, in a decision beat): nothing starts, and nothing starts the moment it is idle again.
-  if (allow === 0) { const wait = idleSettle(id, s.n); if (s.next < s.clock + wait) s.next = s.clock + wait; return false; }
+  if (allow === 0) { const wait = 3 + 9 * _hashUnit(id, 8001 + s.n); if (s.next < s.clock + wait) s.next = s.clock + wait; return false; }
   if (s.clock < s.next) return false;
   const n = s.n++;
-  const w1 = IDLE_SHARE[1] * scratchK, w2 = IDLE_SHARE[2] * yawnK, w3 = IDLE_SHARE[3], w4 = IDLE_SHARE[4], w5 = NOD_SHARE * Math.max(0, nodK);
-  let r = hashUnit(id, 4001 + n) * (w1 + w2 + w3 + w4 + w5);
-  let kind: number = (r -= w1) < 0 ? IDLE.scratch : (r -= w2) < 0 ? IDLE.yawn : (r -= w3) < 0 ? IDLE.shift : (r -= w4) < 0 || w5 <= 0 ? IDLE.glance : IDLE.nod;
-  // A kind the pose does not permit gives way to a glance or, failing that, to a weight shift (the two that ask
-  // least of the body); where neither is permitted the turn is skipped. A scratch, a yawn or a nod only ever comes by
-  // its own draw, so a clip that permits nothing but a yawn does not yawn at every turn.
-  if (!(allow & idleBit(kind))) kind = allow & idleBit(IDLE.glance) ? IDLE.glance : allow & idleBit(IDLE.shift) ? IDLE.shift : IDLE.none;
-  if (kind === IDLE.none) { s.next = s.clock + idleGap(id, n, scratchK, yawnK, nodK); return false; }
-  const h = hashUnit(id, 5001 + n);
+  const w1 = 0.22 * scratchK, w2 = 0.06 * yawnK, w3 = 0.34, w4 = 0.38, w5 = 0.3 * (nodK > 0 ? nodK : 0);
+  let r = _hashUnit(id, 4001 + n) * (w1 + w2 + w3 + w4 + w5);
+  let kind: number = (r -= w1) < 0 ? 1 : (r -= w2) < 0 ? 2 : (r -= w3) < 0 ? 3 : (r -= w4) < 0 || w5 <= 0 ? 4 : 5;
+  if (!(allow & (1 << kind))) kind = allow & (1 << 4) ? 4 : allow & (1 << 3) ? 3 : 0;
+  if (kind === 0) { s.next = s.clock + _idleGap(id, n, scratchK, yawnK, nodK); return false; }
+  const h = _hashUnit(id, 5001 + n);
   s.kind = kind; s.t = 0;
-  s.site = Math.min(2, Math.floor(hashUnit(id, 6001 + n) * 3)); s.side = hashUnit(id, 7001 + n) > 0.5 ? 1 : 0;
-  s.dur = kind === IDLE.scratch ? 2.2 + 1.4 * h : kind === IDLE.yawn ? 2.7 + 0.6 * h : kind === IDLE.shift ? 1.4 : kind === IDLE.glance ? 1.2 + 1.4 * h : 3.6;
-  if (kind === IDLE.shift) {
-    // Five positions; never the one it is in.
+  const siteR = Math.floor(_hashUnit(id, 6001 + n) * 3);
+  s.site = siteR < 2 ? siteR : 2; s.side = _hashUnit(id, 7001 + n) > 0.5 ? 1 : 0;
+  s.dur = kind === 1 ? 2.2 + 1.4 * h : kind === 2 ? 2.7 + 0.6 * h : kind === 3 ? 1.4 : kind === 4 ? 1.2 + 1.4 * h : 3.6;
+  if (kind === 3) {
     let to = (Math.floor(h * 5) - 2) * 0.5;
     if (to === s.lean) to = to >= 1 ? -0.5 : to + 0.5;
     s.leanFrom = s.lean; s.lean = to;
   }
   return true;
 }
+/** Cold path of idleStepAt (only runs when an idle event starts, ends, cancels, or allow===0). */
+function idleStepSlow(s: Idle, id: number, allow: number, args: Float64Array): boolean {
+  const scratchK = args[2], yawnK = args[3], nodK = args[4];
+  if (s.kind !== 0) {
+    if (!(allow & (1 << s.kind))) { s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean; s.next = s.clock + 2; return false; }
+    s.kind = 0; s.t = 0; s.dur = 0; s.leanFrom = s.lean;
+    s.next = s.clock + _idleGap(id, s.n, scratchK, yawnK, nodK);
+    return false;
+  }
+  if (allow === 0) { const wait = 3 + 9 * _hashUnit(id, 8001 + s.n); if (s.next < s.clock + wait) s.next = s.clock + wait; return false; }
+  const n = s.n++;
+  const w1 = 0.22 * scratchK, w2 = 0.06 * yawnK, w3 = 0.34, w4 = 0.38, w5 = 0.3 * (nodK > 0 ? nodK : 0);
+  let r = _hashUnit(id, 4001 + n) * (w1 + w2 + w3 + w4 + w5);
+  let kind: number = (r -= w1) < 0 ? 1 : (r -= w2) < 0 ? 2 : (r -= w3) < 0 ? 3 : (r -= w4) < 0 || w5 <= 0 ? 4 : 5;
+  if (!(allow & (1 << kind))) kind = allow & (1 << 4) ? 4 : allow & (1 << 3) ? 3 : 0;
+  if (kind === 0) { s.next = s.clock + _idleGap(id, n, scratchK, yawnK, nodK); return false; }
+  const h = _hashUnit(id, 5001 + n);
+  s.kind = kind; s.t = 0;
+  const siteR = Math.floor(_hashUnit(id, 6001 + n) * 3);
+  s.site = siteR < 2 ? siteR : 2; s.side = _hashUnit(id, 7001 + n) > 0.5 ? 1 : 0;
+  s.dur = kind === 1 ? 2.2 + 1.4 * h : kind === 2 ? 2.7 + 0.6 * h : kind === 3 ? 1.4 : kind === 4 ? 1.2 + 1.4 * h : 3.6;
+  if (kind === 3) {
+    let to = (Math.floor(h * 5) - 2) * 0.5;
+    if (to === s.lean) to = to >= 1 ? -0.5 : to + 0.5;
+    s.leanFrom = s.lean; s.lean = to;
+  }
+  return true;
+}
+/** Allocation-free idleStep reading [dt, rate, scratchK, yawnK, nodK] from args[0..4] (GP-1). Small hot path for immediate TurboFan tier-up. */
+export function idleStepAt(s: Idle, id: number, allow: number, args: Float64Array): boolean {
+  const dt = args[0];
+  s.clock += dt * args[1];
+  if (!(args[4] > 0)) allow &= ~(1 << 5);
+  const k = s.kind;
+  if (k !== 0) {
+    if ((allow & (1 << k)) === 0) return idleStepSlow(s, id, allow, args);
+    s.t += dt;
+    return s.t < s.dur ? false : idleStepSlow(s, id, allow, args);
+  }
+  if (allow === 0) {
+    if (s.waitN !== s.n) { s.waitN = s.n; s.wait = 3 + 9 * _hashUnit(id, 8001 + s.n); }
+    const tgt = s.clock + s.wait;
+    if (s.next < tgt) s.next = tgt;
+    return false;
+  }
+  return s.clock >= s.next ? idleStepSlow(s, id, allow, args) : false;
+}
 /** Idle seconds from the end of event n to the next: the hash gap, shortened as the drives raise the total rate. */
 export function idleGap(id: number, n: number, scratchK = 1, yawnK = 1, nodK = 0): number {
-  const m = IDLE_SHARE[1] * scratchK + IDLE_SHARE[2] * yawnK + IDLE_SHARE[3] + IDLE_SHARE[4] + NOD_SHARE * Math.max(0, nodK);
-  return (IDLE_GAP[0] + (IDLE_GAP[1] - IDLE_GAP[0]) * hashUnit(id, 3001 + n)) / Math.max(1, m);
+  return _idleGap(id, n, scratchK, yawnK, nodK);
 }
 /** The lean drawn now: eased from the old position to the new one while a weight shift runs. */
 export function idleLean(s: Idle): number {
-  if (s.kind !== IDLE.shift || s.dur <= 0) return s.lean;
+  if (s.kind !== 3 || s.dur <= 0) return s.lean;
   const u = Math.min(1, s.t / s.dur), e = u * u * (3 - 2 * u);
   return s.leanFrom + (s.lean - s.leanFrom) * e;
+}
+/** Allocation-free idleLean writing into out[o] (GP-1). */
+export function idleLeanAt(s: Idle, out: Float64Array, o = 0): void {
+  if (s.kind !== 3 || s.dur <= 0) { out[o] = s.lean; return; }
+  const r = s.t / s.dur, u = r < 1 ? r : 1, e = u * u * (3 - 2 * u);
+  out[o] = s.leanFrom + (s.lean - s.leanFrom) * e;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,14 +393,28 @@ export function selectAttention(s: Attention, cands: AttnCand[], count: number, 
   const bestPri = best ? best.pri : 0, bestKey = best ? best.key : -1;
   let present = s.key < 0;
   for (let i = 0; i < count && !present; i++) if (cands[i].key === s.key) present = true;
-  // Inside the hold only an event (priority ≥ 2: a call, a threat, a partner) preempts the current target.
   if (t < s.until && present && (bestPri <= s.pri || bestPri < 2)) return false;
   if (t < s.until && present && bestKey === s.key) return false;
   s.n++;
-  // Past the hold, the idle scan can win over a lower-priority social glance half the time: animals look away.
-  const idle = bestPri <= 1 && t >= s.until && hashUnit(id, 311 + s.n) < 0.45;
+  const idle = bestPri <= 1 && t >= s.until && _hashUnit(id, 311 + s.n) < 0.45;
   s.key = idle ? -1 : bestKey; s.pri = idle ? 0 : bestPri;
-  s.until = t + 1.5 + 4.5 * hashUnit(id, 97 + s.n);
+  s.until = t + 1.5 + 4.5 * _hashUnit(id, 97 + s.n);
+  return true;
+}
+/** Allocation-free selectAttention reading t from tArr[tIdx] (GP-1). */
+export function selectAttentionAt(s: Attention, cands: AttnCand[], count: number, tArr: Float64Array, tIdx: number, id: number): boolean {
+  const t = tArr[tIdx];
+  let best: AttnCand | null = null;
+  for (let i = 0; i < count; i++) { const c = cands[i]; if (!best || c.pri > best.pri || (c.pri === best.pri && c.key < best.key)) best = c; }
+  const bestPri = best ? best.pri : 0, bestKey = best ? best.key : -1;
+  let present = s.key < 0;
+  for (let i = 0; i < count && !present; i++) if (cands[i].key === s.key) present = true;
+  if (t < s.until && present && (bestPri <= s.pri || bestPri < 2)) return false;
+  if (t < s.until && present && bestKey === s.key) return false;
+  s.n++;
+  const idle = bestPri <= 1 && t >= s.until && _hashUnit(id, 311 + s.n) < 0.45;
+  s.key = idle ? -1 : bestKey; s.pri = idle ? 0 : bestPri;
+  s.until = t + 1.5 + 4.5 * _hashUnit(id, 97 + s.n);
   return true;
 }
 /**
@@ -344,35 +442,77 @@ export type HeadLag = ReturnType<typeof createHeadLag>;
 const deltaQ = new Float32Array(4), rotated = new Float32Array(6);
 
 export function chestDriver(out: Float32Array, body: Float32Array, v: Float32Array) {
-  out.set(body);
+  out[0] = body[0]; out[1] = body[1]; out[2] = body[2]; out[3] = body[3];
   for (let i = B.hips * 3; i <= B.chest * 3; i += 3) {
-    quat.fromEuler(deltaQ, 0, v[i], v[i + 1], v[i + 2]);
-    quat.mul(out, 0, out, 0, deltaQ, 0);
+    const x = v[i] * 0.5, y = v[i + 1] * 0.5, z = v[i + 2] * 0.5;
+    const c1 = Math.cos(x), c2 = Math.cos(y), c3 = Math.cos(z);
+    const s1 = Math.sin(x), s2 = Math.sin(y), s3 = Math.sin(z);
+    const bx = s1 * c2 * c3 + c1 * s2 * s3, by = c1 * s2 * c3 - s1 * c2 * s3;
+    const bz = c1 * c2 * s3 + s1 * s2 * c3, bw = c1 * c2 * c3 - s1 * s2 * s3;
+    const ax = out[0], ay = out[1], az = out[2], aw = out[3];
+    out[0] = ax * bw + aw * bx + ay * bz - az * by;
+    out[1] = ay * bw + aw * by + az * bx - ax * bz;
+    out[2] = az * bw + aw * bz + ax * by - ay * bx;
+    out[3] = aw * bw - ax * bx - ay * by - az * bz;
   }
-  const norm = hyp4(out[0], out[1], out[2], out[3]);
-  for (let i = 0; i < 4; i++) out[i] /= norm;
+  const norm = Math.sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+  out[0] /= norm; out[1] /= norm; out[2] /= norm; out[3] /= norm;
 }
 
 export function stepHeadLag(state: HeadLag, driver: Float32Array, dt: number, gain: number, cut: boolean) {
-  const { axes, previous, lag } = state;
+  HL_ARGS[0] = dt; HL_ARGS[1] = gain;
+  stepHeadLagAt(state, driver, HL_ARGS, cut);
+}
+const HL_ARGS = new Float64Array(2);
+/** Allocation-free stepHeadLag reading [dt, gain] from args[0..1] (GP-1). */
+export function stepHeadLagAt(state: HeadLag, driver: Float32Array, args: Float64Array, cut: boolean) {
+  const dt = args[0], gain = args[1];
+  const axes = state.axes, previous = state.previous, lag = state.lag;
   if (cut || !state.valid || dt > 0.25 || gain <= 0) {
     for (let i = 0; i < 3; i++) axes[i].x = axes[i].v = lag[i] = 0;
-    previous.set(driver); state.valid = true;
+    previous[0] = driver[0]; previous[1] = driver[1]; previous[2] = driver[2]; previous[3] = driver[3];
+    state.valid = true;
     return;
   }
   if (dt <= 0) return;
-  quat.conjMul(deltaQ, 0, driver, 0, previous, 0);
-  previous.set(driver);
-  if (deltaQ[3] < 0) for (let i = 0; i < 4; i++) deltaQ[i] *= -1;
-  const r = hyp3(deltaQ[0], deltaQ[1], deltaQ[2]);
-  const k = Math.min(0.10 / Math.max(r, 1e-12), 0.045 * (r < 1e-6 ? 2 : 2 * Math.atan2(r, deltaQ[3]) / r) / dt);
-  quat.rot(rotated, 0, deltaQ, 0, axes[0].x, axes[1].x, axes[2].x);
-  quat.rot(rotated, 3, deltaQ, 0, axes[0].v, axes[1].v, axes[2].v);
-  for (let i = 0; i < 3; i++) {
-    axes[i].x = rotated[i]; axes[i].v = rotated[i + 3];
-    springStep(axes[i], deltaQ[i] * k, 0.055, dt);
+  const ax = -driver[0], ay = -driver[1], az = -driver[2], aw = driver[3];
+  const bx = previous[0], by = previous[1], bz = previous[2], bw = previous[3];
+  let qx = ax * bw + aw * bx + ay * bz - az * by;
+  let qy = ay * bw + aw * by + az * bx - ax * bz;
+  let qz = az * bw + aw * bz + ax * by - ay * bx;
+  let qw = aw * bw - ax * bx - ay * by - az * bz;
+  previous[0] = driver[0]; previous[1] = driver[1]; previous[2] = driver[2]; previous[3] = driver[3];
+  if (qw < 0) { qx = -qx; qy = -qy; qz = -qz; qw = -qw; }
+  const r = Math.sqrt(qx * qx + qy * qy + qz * qz);
+  const k0 = 0.10 / (r > 1e-12 ? r : 1e-12);
+  const k1 = 0.045 * (r < 1e-6 ? 2 : 2 * Math.atan2(r, qw) / r) / dt;
+  const k = k0 < k1 ? k0 : k1;
+  // Rotate axes.x and axes.v by deltaQ
+  {
+    const vx = axes[0].x, vy = axes[1].x, vz = axes[2].x;
+    const tx = 2 * (qy * vz - qz * vy), ty = 2 * (qz * vx - qx * vz), tz = 2 * (qx * vy - qy * vx);
+    rotated[0] = vx + qw * tx + qy * tz - qz * ty;
+    rotated[1] = vy + qw * ty + qz * tx - qx * tz;
+    rotated[2] = vz + qw * tz + qx * ty - qy * tx;
   }
-  const weight = gain * Math.min(1, 0.1 / Math.max(1e-9, hyp3(axes[0].x, axes[1].x, axes[2].x)));
+  {
+    const vx = axes[0].v, vy = axes[1].v, vz = axes[2].v;
+    const tx = 2 * (qy * vz - qz * vy), ty = 2 * (qz * vx - qx * vz), tz = 2 * (qx * vy - qy * vx);
+    rotated[3] = vx + qw * tx + qy * tz - qz * ty;
+    rotated[4] = vy + qw * ty + qz * tx - qx * tz;
+    rotated[5] = vz + qw * tz + qx * ty - qy * tx;
+  }
+  deltaQ[0] = qx; deltaQ[1] = qy; deltaQ[2] = qz;
+  const y = LN2x4 / (0.055 + 1e-5) / 2, e = Math.exp(-y * dt);
+  for (let i = 0; i < 3; i++) {
+    const goal = deltaQ[i] * k, x0 = rotated[i], v0 = rotated[i + 3];
+    const j0 = x0 - goal, j1 = v0 + j0 * y;
+    axes[i].x = e * (j0 + j1 * dt) + goal;
+    axes[i].v = e * (v0 - j1 * y * dt);
+  }
+  const al = Math.sqrt(axes[0].x * axes[0].x + axes[1].x * axes[1].x + axes[2].x * axes[2].x);
+  const w0 = 0.1 / (al > 1e-9 ? al : 1e-9);
+  const weight = gain * (w0 < 1 ? w0 : 1);
   for (let i = 0; i < 3; i++) lag[i] = axes[i].x * weight;
 }
 
@@ -383,45 +523,51 @@ export function riderEnvelope() {
 }
 type Envelope = ReturnType<typeof riderEnvelope>;
 
-function riderGap(e: Envelope, p: Float64Array, i: number, correct: boolean) {
+const RG_GAP = new Float64Array(2);
+function riderGapTo(e: Envelope, p: Float64Array, i: number, correct: boolean, outSlot: number): void {
   const a = e.axis, j = 3 * i;
   const ux = a[j + 3] - a[j], uy = a[j + 4] - a[j + 1], uz = a[j + 5] - a[j + 2];
-  const l2 = Math.max(1e-12, ux * ux + uy * uy + uz * uz);
-  const t = Math.min(1, Math.max(0, ((p[0] - a[j]) * ux + (p[1] - a[j + 1]) * uy + (p[2] - a[j + 2]) * uz) / l2));
+  const l2r = ux * ux + uy * uy + uz * uz, l2 = l2r > 1e-12 ? l2r : 1e-12;
+  let t = ((p[0] - a[j]) * ux + (p[1] - a[j + 1]) * uy + (p[2] - a[j + 2]) * uz) / l2;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
   const dx = p[0] - a[j] - ux * t, dy = p[1] - a[j + 1] - uy * t, dz = p[2] - a[j + 2] - uz * t;
-  const d = hyp3(dx, dy, dz), gap = d - e.radii[i];
-  if (!correct || gap >= 0) return gap;
+  const d = Math.sqrt(dx * dx + dy * dy + dz * dz), gap = d - e.radii[i];
+  RG_GAP[outSlot] = gap;
+  if (!correct || gap >= 0) return;
   let v = e.side, u = (ux * v[0] + uy * v[1] + uz * v[2]) / l2;
   let x = v[0] - u * ux, y = v[1] - u * uy, z = v[2] - u * uz;
-  if (hyp3(x, y, z) < 1e-6) {
+  if (Math.sqrt(x * x + y * y + z * z) < 1e-6) {
     v = e.lateral; u = (ux * v[0] + uy * v[1] + uz * v[2]) / l2;
     x = v[0] - u * ux; y = v[1] - u * uy; z = v[2] - u * uz;
     if (x * e.normal[0] + y * e.normal[1] + z * e.normal[2] < 0) { x *= -1; y *= -1; z *= -1; }
   }
   if (d > 1e-8 && x * dx + y * dy + z * dz > 0) { x = dx; y = dy; z = dz; }
-  const n = Math.max(1e-12, hyp3(x, y, z));
+  const lxyz = Math.sqrt(x * x + y * y + z * z), n = lxyz > 1e-12 ? lxyz : 1e-12;
   e.normal[0] = x / n; e.normal[1] = y / n; e.normal[2] = z / n;
-  const b = (x * dx + y * dy + z * dz) / n;
-  const shift = Math.sqrt(Math.max(0, b * b + (e.radii[i] + 0.0005) ** 2 - d * d)) - b;
-  for (let k = 0; k < 3; k++) p[k] += shift * e.normal[k];
-  return gap;
+  const b = (x * dx + y * dy + z * dz) / n, rad = e.radii[i] + 0.0005;
+  const rad2 = b * b + rad * rad - d * d;
+  const shift = Math.sqrt(rad2 > 0 ? rad2 : 0) - b;
+  p[0] += shift * e.normal[0]; p[1] += shift * e.normal[1]; p[2] += shift * e.normal[2];
 }
 
 function clearPelvis(e: Envelope, p: Float64Array) {
   for (let i = 0; i < 3; i++) {
-    const a = riderGap(e, p, 0, false), b = riderGap(e, p, 1, false);
-    if (Math.min(a, b) >= 0) return false;
-    riderGap(e, p, a < b ? 0 : 1, true);
+    riderGapTo(e, p, 0, false, 0); riderGapTo(e, p, 1, false, 1);
+    const a = RG_GAP[0], b = RG_GAP[1];
+    if ((a < b ? a : b) >= 0) return false;
+    riderGapTo(e, p, a < b ? 0 : 1, true, 0);
   }
-  if (Math.min(riderGap(e, p, 0, false), riderGap(e, p, 1, false)) < 0) {
+  riderGapTo(e, p, 0, false, 0); riderGapTo(e, p, 1, false, 1);
+  if ((RG_GAP[0] < RG_GAP[1] ? RG_GAP[0] : RG_GAP[1]) < 0) {
     let far = -Infinity;
     for (let i = 0; i < 9; i += 3) {
-      let dot = 0;
-      for (let k = 0; k < 3; k++) dot += (e.axis[i + k] - p[k]) * e.side[k];
-      far = Math.max(far, dot);
+      const dot = (e.axis[i] - p[0]) * e.side[0] + (e.axis[i + 1] - p[1]) * e.side[1] + (e.axis[i + 2] - p[2]) * e.side[2];
+      if (dot > far) far = dot;
     }
-    e.normal.set(e.side);
-    for (let k = 0; k < 3; k++) p[k] += e.side[k] * (far + Math.max(e.radii[0], e.radii[1]) + 0.0005);
+    e.normal[0] = e.side[0]; e.normal[1] = e.side[1]; e.normal[2] = e.side[2];
+    const rMax = e.radii[0] > e.radii[1] ? e.radii[0] : e.radii[1];
+    const push = far + rMax + 0.0005;
+    p[0] += e.side[0] * push; p[1] += e.side[1] * push; p[2] += e.side[2] * push;
     e.fallbacks++;
   }
   return true;
@@ -430,19 +576,21 @@ function clearPelvis(e: Envelope, p: Float64Array) {
 export function constrainRider(e: Envelope, springs: { v: number }[]) {
   const p = e.point, q = e.reference;
   clearPelvis(e, q);
-  const hit = riderGap(e, p, 0, false) < 0 || riderGap(e, p, 1, false) < 0;
-  if (hit) {
+  riderGapTo(e, p, 0, false, 0); riderGapTo(e, p, 1, false, 1);
+  if (RG_GAP[0] < 0 || RG_GAP[1] < 0) {
     clearPelvis(e, p);
-    let vn = 0;
-    for (let k = 0; k < 3; k++) vn += e.normal[k] * springs[k].v;
-    if (vn < 0) for (let k = 0; k < 3; k++) springs[k].v -= vn * e.normal[k];
+    const vn = e.normal[0] * springs[0].v + e.normal[1] * springs[1].v + e.normal[2] * springs[2].v;
+    if (vn < 0) { springs[0].v -= vn * e.normal[0]; springs[1].v -= vn * e.normal[1]; springs[2].v -= vn * e.normal[2]; }
   }
-  const d = hyp3(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  const dx0 = p[0] - q[0], dy0 = p[1] - q[1], dz0 = p[2] - q[2];
+  const d = Math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0);
   if (d <= 0.059) return;
-  for (let k = 0; k < 3; k++) p[k] = q[k] + (p[k] - q[k]) * 0.059 / d;
+  const k = 0.059 / d;
+  p[0] = q[0] + dx0 * k; p[1] = q[1] + dy0 * k; p[2] = q[2] + dz0 * k;
   for (let i = 0; i <= 4; i++) {
-    if (Math.min(riderGap(e, p, 0, false), riderGap(e, p, 1, false)) >= 0) return;
-    for (let k = 0; k < 3; k++) p[k] = (p[k] + q[k]) * 0.5;
+    riderGapTo(e, p, 0, false, 0); riderGapTo(e, p, 1, false, 1);
+    if ((RG_GAP[0] < RG_GAP[1] ? RG_GAP[0] : RG_GAP[1]) >= 0) return;
+    p[0] = (p[0] + q[0]) * 0.5; p[1] = (p[1] + q[1]) * 0.5; p[2] = (p[2] + q[2]) * 0.5;
   }
-  p.set(q);
+  p[0] = q[0]; p[1] = q[1]; p[2] = q[2];
 }

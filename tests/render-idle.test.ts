@@ -419,10 +419,10 @@ function bytesAllocated(fn: (i: number) => void, n = 200000): number {
   return gcs > 0 ? Infinity : b - a;
 }
 
-test('breathing at rest is the creature layer\'s: the same rate and depth formulas, read from creatures.ts', () => {
+test('breathing at rest uses idle.ts stepBreath/writeBreathAt in creatures.ts with the layer\'s rate and depth formulas', () => {
   const src = readIdleSource(new URL('../src/render/creatures.ts', import.meta.url), 'utf8');
-  assert.ok(src.includes('const hz = (0.26 + 0.1 * hash01(a.id, 51)) * (1 + 1.3 * a.exert + 0.5 * ch.arousal) * (1 - 0.25 * tg.sleepy);'), 'creatures.ts rate line');
-  assert.ok(src.includes('a.breathAmp = damp(a.breathAmp, (1 + 1.2 * a.exert) * (lying && !a.moving ? 1.6 : 1), 3, dt);'), 'creatures.ts depth line');
+  assert.ok(src.includes('stepBreath(br);'), 'creatures.ts steps idle.ts breath state');
+  assert.ok(src.includes('writeBreathAt(d, a.slot, a.ap.breath, w8);'), 'creatures.ts writes P6.z via writeBreathAt');
   for (const [seed, exert, arousal, sleepy] of [[0, 0, 0, 0], [0.5, 0.3, 0.2, 0.6], [1, 1, 1, 1]]) {
     assert.ok(Math.abs(breathRate(seed, exert, arousal, sleepy) - (0.26 + 0.1 * seed) * (1 + 1.3 * exert + 0.5 * arousal) * (1 - 0.25 * sleepy)) < 1e-12);
     assert.ok(Math.abs(breathDepth(exert, true) - (1 + 1.2 * exert) * 1.6) < 1e-12 && Math.abs(breathDepth(exert, false) - (1 + 1.2 * exert)) < 1e-12);

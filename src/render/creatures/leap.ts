@@ -59,5 +59,17 @@ export function stepLanding(s: LandState, slot: number, dt: number, out: Float64
   const t = s.t[slot] + (dt > 0 ? dt : 0);
   s.t[slot] = t;
   if (t > 1) { s.depth[slot] = 0; out[o] = 0; return; }
-  out[o] = landDip(t, d);
+  const wt = OMEGA * t;
+  out[o] = -d * Math.E * wt * Math.exp(-wt);
+}
+/** Allocation-free stepLanding reading dt from dtArr[dtIdx] (GP-1). */
+export function stepLandingAt(s: LandState, slot: number, dtArr: Float64Array, dtIdx: number, out: Float64Array | Float32Array, o = 0): void {
+  const d = s.depth[slot];
+  if (!(d > 0)) { out[o] = 0; return; }
+  const dt = dtArr[dtIdx];
+  const t = s.t[slot] + (dt > 0 ? dt : 0);
+  s.t[slot] = t;
+  if (t > 1) { s.depth[slot] = 0; out[o] = 0; return; }
+  const wt = OMEGA * t;
+  out[o] = -d * Math.E * wt * Math.exp(-wt);
 }

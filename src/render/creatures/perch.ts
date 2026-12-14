@@ -380,11 +380,11 @@ export const STEM_REACH_M = 3;
  */
 export function boughStem(fx: number, fy: number, fz: number, r: number, limb: boolean, lx: number, ly: number, lz: number, lr: number, tx: number, tz: number, tr: number, out: Float64Array): number {
   if (limb) {
-    const d = Math.hypot(lx - fx, ly - fy, lz - fz);
+    const ux = lx - fx, uy = ly - fy, uz = lz - fz, d = Math.sqrt(ux * ux + uy * uy + uz * uz);
     if (d <= lr + 0.5 * r) return 0;
     if (d <= STEM_REACH_M) { out[0] = lx; out[1] = ly; out[2] = lz; out[3] = Math.min(1.6 * r, lr); return 1; }
   }
-  let dx = fx - tx, dz = fz - tz, d = Math.hypot(dx, dz);
+  let dx = fx - tx, dz = fz - tz, d = Math.sqrt(dx * dx + dz * dz);
   if (d < 1e-6) { dx = 1; dz = 0; d = 1; }
   const run = Math.max(0, d - tr);
   out[0] = tx + dx / d * tr * 0.85; out[2] = tz + dz / d * tr * 0.85; out[1] = fy - Math.min(1.2, 0.5 * run); out[3] = Math.min(1.6 * r, 0.6 * tr);
@@ -422,10 +422,16 @@ export const CLIMB_CHEST_REST = -0.0956;
  * phase as climbCycle: offset lp, the right arm half a cycle on), 0 while it swings. Mean over a cycle: duty / 2.
  */
 export function climbPull(phase: number, lp: number, duty: number): number {
-  // (Both arms written out, no loop: small enough for V8 to inline, so the number it returns is not boxed.)
   const l = ((phase - lp) % 1 + 1) % 1, r = ((phase - lp - 0.5) % 1 + 1) % 1;
   const sl = l < duty ? Math.sin(Math.PI * l / duty) : 0, sr = r < duty ? Math.sin(Math.PI * r / duty) : 0;
   return 0.5 * (sl * sl + sr * sr);
+}
+/** Allocation-free climbPull reading [phase, lp, duty] from args[0..2], writing pull to args[3] (GP-1). */
+export function climbPullAt(args: Float64Array): void {
+  const phase = args[0], lp = args[1], duty = args[2];
+  const l = ((phase - lp) % 1 + 1) % 1, r = ((phase - lp - 0.5) % 1 + 1) % 1;
+  const sl = l < duty ? Math.sin(Math.PI * l / duty) : 0, sr = r < duty ? Math.sin(Math.PI * r / duty) : 0;
+  args[3] = 0.5 * (sl * sl + sr * sr);
 }
 /** Chest-to-bark target (body lengths, signed: − outside the bark): −0.02 − 0.05 · pull. The chest comes off the bark
  * as the arms pull the body up and settles against it between pulls. */
@@ -442,6 +448,13 @@ export const ATTACH_S = ATTACH_SEC, ATTACH_MAX_STEP = ATTACH_STEP;
  * In place, per animal slot: nothing returned, nothing boxed.
  */
 export function stepAttach(w: Float64Array | Float32Array, o: number, on: boolean, dt: number): void {
+  if (!(dt > 0)) return;
+  const step = dt / ATTACH_SEC < ATTACH_STEP ? dt / ATTACH_SEC : ATTACH_STEP, v = w[o];
+  w[o] = on ? (v + step > 1 ? 1 : v + step) : (v - step < 0 ? 0 : v - step);
+}
+/** Allocation-free stepAttach reading dt from dtArr[dtIdx] (GP-1). */
+export function stepAttachAt(w: Float64Array | Float32Array, o: number, on: boolean, dtArr: Float64Array, dtIdx: number): void {
+  const dt = dtArr[dtIdx];
   if (!(dt > 0)) return;
   const step = dt / ATTACH_SEC < ATTACH_STEP ? dt / ATTACH_SEC : ATTACH_STEP, v = w[o];
   w[o] = on ? (v + step > 1 ? 1 : v + step) : (v - step < 0 ? 0 : v - step);

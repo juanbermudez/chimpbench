@@ -9,10 +9,10 @@
 // scratch rate (bodystate.ts), not through anything here.
 // It reads the posture from the pose buffer, not from the clip's name, so a new or changed clip is covered without an
 // entry here. poses.ts is not touched by this file. Pure: no three.js, no allocation.
-import { B, BIND, LIMB, PI, ROW, ROW_TEXELS, bonePoint, type FKState, type Morph } from './rig';
+import { B, BIND, LIMB, PI, ROW, ROW_TEXELS, type FKState, type Morph } from './rig';
 import type { Pw } from './poses';
 import { Posture } from './intention';
-import { IDLE, SCRATCH } from './secondary';
+import { IDLE } from './secondary';
 
 const TAU = Math.PI * 2;
 const smooth = (x: number) => { const t = x < 0 ? 0 : x > 1 ? 1 : x; return t * t * (3 - 2 * t); };
@@ -89,43 +89,72 @@ export function scratchReach(t: number, dur: number): number { return smooth(t /
  */
 export const SCRATCH_CUT_S = 0.5, SCRATCH_CUT_MOVING_S = 0.25;
 export function scratchRelease(from: number, t: number, over: number = SCRATCH_CUT_S): number { return from * (1 - smooth(t / over)); }
+const SCR_HZ = 3.3, SCR_STROKE = 0.03, SCR_BELLY_I = 3;
 /** Strokes a second, and half their length in body lengths (about 3 cm either way on an adult): a look, not a measurement. */
-export const SCRATCH_HZ = 3.3, SCRATCH_STROKE = 0.03;
+export const SCRATCH_HZ = SCR_HZ, SCRATCH_STROKE = SCR_STROKE;
 /** A fourth place, for an animal on its back: the front of the belly (the layer picks it; the schedule draws 0..2). */
-export const SCRATCH_BELLY = 3;
+export const SCRATCH_BELLY = SCR_BELLY_I;
 /**
  * Where the fingers work, by site, as [bone of the left side, x outward, y, z, stroke along y, stroke along z] in the
  * bone's bind-aligned frame (unit adult metres; mirrored for the right side): the side of the belly, the outside of
  * the thigh, the front of the belly; for the crown the point is where the WRIST is held, a hand's width outside the
  * skull at the height of the crown, and the hand lies in over the head (HEAD_HAND).
  */
-export const SCRATCH_POINT: readonly (readonly [number, number, number, number, number, number])[] = [
+const SCR_PTS: readonly (readonly [number, number, number, number, number, number])[] = [
   [B.spine, 0.118, 0.01, 0.05, 1, 0],
   [B.thighL, 0.058, -0.13, 0.05, 1, 0],
   [B.head, 0.128, 0.1, -0.012, 0, 1],
   [B.spine, 0.03, 0.0, 0.118, 1, 0],
 ];
+export const SCRATCH_POINT = SCR_PTS;
 /** The hand over the crown, as a body-space orientation of the left hand (rig.ts end lock; the right is mirrored in y
  * and z): the fingers point in across the head and a little down. */
-export const HEAD_HAND = [0.5, 0, -1.4] as const;
-const SP = new Float32Array(3);
+const H_HAND = [0.5, 0, -1.4] as const;
+export const HEAD_HAND = H_HAND;
+const SW_T = new Float64Array(1);
+const B_THIGHL = B.thighL, B_THIGHR = B.thighR, B_UARML = B.uarmL, B_UARMR = B.uarmR;
+const B_FINGL = B.fingL, B_FINGR = B.fingR, B_FINGL2 = B.fingL2, B_FINGR2 = B.fingR2, B_HANDL = B.handL, B_HANDR = B.handR;
+const B_CHEST = B.chest, B_SPINE = B.spine, B_NECK = B.neck, B_HEAD = B.head, B_HIPS = B.hips, B_CLAVL = B.clavL, B_CLAVR = B.clavR;
+const K_PI_ROOT = PI.root, K_PI_CONTACT = PI.contact, K_PI_MOUTH = PI.mouth, K_PI_GRIN = PI.grin, K_PI_FUNNEL = PI.funnel, K_PI_PRESS = PI.press, K_PI_EYES = PI.eyes, K_PI_BROW = PI.brow;
+const K_ROW_TEXELS = ROW_TEXELS, K_ROW_P6 = ROW.P6;
 /**
  * The scratching arm's wrist target from the solved skeleton, in unit body space (out[0..2]): a hand's length short of
  * the place on the line from the shoulder, a little outward, raking along the body with time. `t` is seconds into the
  * scratch. The creature layer eases the arm's IK target to it by the reach and solves the skeleton again.
  */
 export function scratchWrist(fk: FKState, m: Morph, site: number, side: 0 | 1, t: number, out: Float32Array): void {
-  const P = SCRATCH_POINT[site] ?? SCRATCH_POINT[0], sx = side ? -1 : 1, s = m.size;
-  const bone = P[0] === B.thighL && side ? B.thighR : P[0];
-  const st = Math.sin(t * SCRATCH_HZ * TAU) * SCRATCH_STROKE;
-  bonePoint(fk, m, bone, sx * P[1], P[2] + st * P[4], P[3] + st * P[5], SP);
-  if (site === SCRATCH.head) { out[0] = SP[0] / s; out[1] = SP[1] / s; out[2] = SP[2] / s; return; }
-  const sh = (side ? B.uarmR : B.uarmL) * 3;
-  const dx = SP[0] - fk.p[sh], dy = SP[1] - fk.p[sh + 1], dz = SP[2] - fk.p[sh + 2], dl = Math.hypot(dx, dy, dz) || 1;
-  const back = 0.085 * s, front = site === SCRATCH_BELLY;
-  out[0] = (SP[0] - dx / dl * back + (front ? 0 : 0.03 * s * sx)) / s;
-  out[1] = (SP[1] - dy / dl * back) / s;
-  out[2] = (SP[2] - dz / dl * back + (front ? 0.03 * s : 0)) / s;
+  SW_T[0] = t;
+  scratchWristAt(fk, m, site, side, SW_T, 0, out);
+}
+const SCR_BONES = new Int8Array([B.spine, B.thighL, B.head, B.spine]);
+const SCR_FLAT = new Float64Array([
+  0.118, 0.01, 0.05, 1, 0,
+  0.058, -0.13, 0.05, 1, 0,
+  0.128, 0.1, -0.012, 0, 1,
+  0.03, 0.0, 0.118, 1, 0,
+]);
+/** scratchWrist with `t` read from `tin[to]`: zero float arguments across the call boundary (GP-1). */
+export function scratchWristAt(fk: FKState, m: Morph, site: number, side: 0 | 1, tin: Float64Array | Float32Array, to: number, out: Float32Array): void {
+  const si = site >= 0 && site < 4 ? site : 0, sx = side ? -1 : 1, s = m.size;
+  const b0 = SCR_BONES[si], bone = b0 === B_THIGHL && side ? B_THIGHR : b0;
+  const fo = si * 5;
+  const st = Math.sin(tin[to] * SCR_HZ * TAU) * SCR_STROKE;
+  const b3 = bone * 3, b4 = bone * 4, sc = m.scale, fp = fk.p, fq = fk.q;
+  const vx = sx * SCR_FLAT[fo] * s * sc[b3], vy = (SCR_FLAT[fo + 1] + st * SCR_FLAT[fo + 3]) * s * sc[b3 + 1], vz = (SCR_FLAT[fo + 2] + st * SCR_FLAT[fo + 4]) * s * sc[b3 + 2];
+  const qx = fq[b4], qy = fq[b4 + 1], qz = fq[b4 + 2], qw = fq[b4 + 3];
+  const tx = 2 * (qy * vz - qz * vy), ty = 2 * (qz * vx - qx * vz), tz = 2 * (qx * vy - qy * vx);
+  const px = fp[b3] + vx + qw * tx + qy * tz - qz * ty;
+  const py = fp[b3 + 1] + vy + qw * ty + qz * tx - qx * tz;
+  const pz = fp[b3 + 2] + vz + qw * tz + qx * ty - qy * tx;
+  const invS = 1 / s;
+  if (site === 2) { out[0] = px * invS; out[1] = py * invS; out[2] = pz * invS; return; }
+  const sh = (side ? B_UARMR : B_UARML) * 3;
+  const dx = px - fp[sh], dy = py - fp[sh + 1], dz = pz - fp[sh + 2];
+  const dl = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+  const back = 0.085 * s / dl, front = site === SCR_BELLY_I;
+  out[0] = (px - dx * back + (front ? 0 : 0.03 * s * sx)) * invS;
+  out[1] = (py - dy * back) * invS;
+  out[2] = (pz - dz * back + (front ? 0.03 * s : 0)) * invS;
 }
 
 /** Yawn envelope 0..1: opens over 0.9 s, holds, closes over the last 0.8 s. */
@@ -154,61 +183,56 @@ export function idleFace(kind: number, t: number, dur: number): number {
  * and only lets go of the ground contact of a scratching hand.
  */
 export function idleOverlay(w: Pw, posture: number, idle: IdleCtx): void {
-  const v = w.v, lying = posture === Posture.lying;
+  const v = w.v, lying = posture === 3;
   // Breathing: the ribcage lifts and the shoulders rise as it fills; the neck gives a little so the head stays level.
   const b = idle.breath * idle.breathAmp;
   if (b !== 0) {
-    w.a(B.chest, -0.02 * b).a(B.spine, 0.007 * b).a(B.neck, 0.011 * b);
-    w.a(B.clavL, 0, 0, 0.028 * b).a(B.clavR, 0, 0, -0.028 * b);
+    v[B_CHEST * 3] += -0.02 * b; v[B_SPINE * 3] += 0.007 * b; v[B_NECK * 3] += 0.011 * b;
+    v[B_CLAVL * 3 + 2] += 0.028 * b; v[B_CLAVR * 3 + 2] -= 0.028 * b;
   }
   // Weight shift: the trunk settles over one side and the chest counters it (seated, on all fours, or upright).
   if (!lying && idle.lean !== 0) {
-    const l = idle.lean, k = posture === Posture.seated ? 1 : 0.6;
-    v[PI.root] += 0.038 * l * k;
-    w.a(B.hips, 0, 0.06 * l * k, 0.12 * l * k).a(B.spine, 0, 0, -0.06 * l * k).a(B.chest, 0, -0.08 * l * k, -0.045 * l * k).a(B.neck, 0, 0, -0.015 * l * k);
+    const l = idle.lean, k = posture === 2 ? 1 : 0.6;
+    v[K_PI_ROOT] += 0.038 * l * k;
+    v[B_HIPS * 3 + 1] += 0.06 * l * k; v[B_HIPS * 3 + 2] += 0.12 * l * k;
+    v[B_SPINE * 3 + 2] += -0.06 * l * k;
+    v[B_CHEST * 3 + 1] += -0.08 * l * k; v[B_CHEST * 3 + 2] += -0.045 * l * k;
+    v[B_NECK * 3 + 2] += -0.015 * l * k;
   }
-  // The body's part in a scratch: while one runs, and while one that was cut short lets go (stage W11: it stopped in
-  // the frame of the cut, the head and the fingers back in one step).
-  const reach = idle.kind === IDLE.scratch ? scratchReach(idle.t, idle.dur) : idle.letGo;
-  if (reach > 0.02) scratchBody(w, lying, reach, idle.kind === IDLE.scratch ? idle.t : idle.letT, idle.site, idle.side);
+  const reach = idle.kind === 1 ? smooth(idle.t / SCRATCH_IN) * (1 - smooth((idle.t - (idle.dur - SCRATCH_OUT)) / SCRATCH_OUT)) : idle.letGo;
+  if (reach > 0.02) {
+    const t = idle.kind === 1 ? idle.t : idle.letT, site = idle.site, side = idle.side;
+    const sx = side ? -1 : 1, limb = side ? 1 : 0;
+    v[K_PI_CONTACT + limb] = 0;
+    const s0 = Math.sin(t * SCR_HZ * TAU);
+    const rake = 0.55 + 0.3 * (s0 > 0 ? s0 : 0);
+    const f1 = (side ? B_FINGR : B_FINGL) * 3, f2 = (side ? B_FINGR2 : B_FINGL2) * 3, h = (side ? B_HANDR : B_HANDL) * 3;
+    v[f1] += (0.7 * rake - v[f1]) * reach; v[f2] += (1.3 * rake - v[f2]) * reach;
+    if (site === 2) {
+      v[h] += (H_HAND[0] - v[h]) * reach; v[h + 1] += (sx * H_HAND[1] - v[h + 1]) * reach; v[h + 2] += (sx * H_HAND[2] - v[h + 2]) * reach;
+      v[B_HEAD * 3] += 0.08 * reach; v[B_HEAD * 3 + 2] -= sx * 0.2 * reach; v[B_NECK * 3 + 2] -= sx * 0.08 * reach;
+    } else {
+      v[h] += (0.45 - v[h]) * reach; v[h + 1] *= 1 - reach; v[h + 2] *= 1 - reach;
+      if (!lying) { v[B_CHEST * 3 + 1] += sx * 0.07 * reach; v[B_CHEST * 3 + 2] += sx * 0.05 * reach; v[B_HEAD * 3] += 0.1 * reach; v[B_HEAD * 3 + 1] += sx * 0.25 * reach; }
+    }
+  }
   switch (idle.kind) {
-    case IDLE.yawn: {
-      // Jaw wide, lips drawn back off the teeth, head tipped back, eyes closing at the peak.
-      const e = yawnAt(idle.t, idle.dur);
-      v[PI.mouth] = Math.max(v[PI.mouth], 0.95 * e); v[PI.grin] = Math.max(v[PI.grin], 0.3 * e); v[PI.funnel] *= 1 - e; v[PI.press] *= 1 - e;
-      v[PI.eyes] = Math.max(v[PI.eyes], 0.9 * smooth((e - 0.45) * 2.5));
-      if (Math.abs(v[PI.brow]) < 0.4 * e) v[PI.brow] = 0.4 * e;
-      w.a(B.neck, -0.1 * e).a(B.head, -0.2 * e).a(B.chest, -0.045 * e);
+    case 2: {
+      const e = smooth(idle.t / 0.9) * (1 - smooth((idle.t - (idle.dur - 0.8)) / 0.8));
+      v[K_PI_MOUTH] = Math.max(v[K_PI_MOUTH], 0.95 * e); v[K_PI_GRIN] = Math.max(v[K_PI_GRIN], 0.3 * e); v[K_PI_FUNNEL] *= 1 - e; v[K_PI_PRESS] *= 1 - e;
+      v[K_PI_EYES] = Math.max(v[K_PI_EYES], 0.9 * smooth((e - 0.45) * 2.5));
+      if (Math.abs(v[K_PI_BROW]) < 0.4 * e) v[K_PI_BROW] = 0.4 * e;
+      v[B_NECK * 3] -= 0.1 * e; v[B_HEAD * 3] -= 0.2 * e; v[B_CHEST * 3] -= 0.045 * e;
       break;
     }
-    case IDLE.nod: {
-      // Dozing off: the head sinks with the eyes closing, then comes back up.
-      const d = nodAt(idle.t);
-      w.a(B.neck, 0.16 * d).a(B.head, 0.3 * d).a(B.chest, 0.04 * d);
-      v[PI.eyes] = Math.max(v[PI.eyes], nodLids(idle.t, idle.dur));
+    case 5: {
+      const d = idle.t < NOD_DOWN ? smooth(idle.t / NOD_DOWN) : 1 - smooth((idle.t - NOD_DOWN) / 0.45);
+      v[B_NECK * 3] += 0.16 * d; v[B_HEAD * 3] += 0.3 * d; v[B_CHEST * 3] += 0.04 * d;
+      const nl = (NOD_LIDS + (1 - NOD_LIDS) * d) * smooth(idle.t / NOD_EDGE) * (1 - smooth((idle.t - (idle.dur - NOD_EDGE)) / NOD_EDGE));
+      v[K_PI_EYES] = Math.max(v[K_PI_EYES], nl);
       break;
     }
     default: break;
-  }
-}
-/** The body's part in a scratch at reach k (0..1), `t` seconds into it: the hand off the ground, the fingers raking,
- * the head and trunk giving to the hand. */
-function scratchBody(w: Pw, lying: boolean, k: number, t: number, site: number, side: 0 | 1): void {
-  const v = w.v, sx = side ? -1 : 1, limb = side ? LIMB.armR : LIMB.armL;
-  // The hand leaves the ground (the layer's contact lock lets go) and the fingers rake.
-  v[PI.contact + limb] = 0;
-  const rake = 0.55 + 0.3 * Math.max(0, Math.sin(t * SCRATCH_HZ * TAU));
-  const f1 = (side ? B.fingR : B.fingL) * 3, f2 = (side ? B.fingR2 : B.fingL2) * 3, h = (side ? B.handR : B.handL) * 3;
-  v[f1] += (0.7 * rake - v[f1]) * k; v[f2] += (1.3 * rake - v[f2]) * k;
-  // The body gives to the hand: the head tilts into a scratch of the crown (the hand is laid over it: HEAD_HAND,
-  // which the layer's end lock reads as a body-space orientation); the trunk bends toward a scratch of the flank or
-  // thigh and the head turns down to look.
-  if (site === SCRATCH.head) {
-    v[h] += (HEAD_HAND[0] - v[h]) * k; v[h + 1] += (sx * HEAD_HAND[1] - v[h + 1]) * k; v[h + 2] += (sx * HEAD_HAND[2] - v[h + 2]) * k;
-    w.a(B.head, 0.08 * k, 0, -sx * 0.2 * k).a(B.neck, 0, 0, -sx * 0.08 * k);
-  } else {
-    v[h] += (0.45 - v[h]) * k; v[h + 1] *= 1 - k; v[h + 2] *= 1 - k;
-    if (!lying) w.a(B.chest, 0, sx * 0.07 * k, sx * 0.05 * k).a(B.head, 0.1 * k, sx * 0.25 * k, 0);
   }
 }
 
@@ -235,11 +259,11 @@ export const BR = { phase: 0, depth: 1, dt: 2, seed: 3, exert: 4, arousal: 5, sl
 export const BREATH_SIZE = 14;
 /** Breaths a second and wanted depth from the inputs of b, into b[BR.rate] and b[BR.goal]. */
 function breathDrive(b: Float64Array): void {
-  const call = clamp01(b[BR.call]), exert = b[BR.exert];
-  const rate = (BREATH.restHz + BREATH.seedHz * b[BR.seed]) * (1 + BREATH.exertHz * exert + BREATH.arousalHz * b[BR.arousal]) * (1 - BREATH.sleepyHz * clamp01(b[BR.sleepy]));
-  b[BR.rate] = rate + (b[BR.callHz] - rate) * call;
-  const depth = (1 + BREATH.exertDepth * exert) * (b[BR.lying] > 0.5 ? BREATH.lyingDepth : 1) * (1 + BREATH.asleepDepth * clamp01(b[BR.asleep]));
-  b[BR.goal] = depth + (BREATH.callDepth - depth) * call;
+  const call = clamp01(b[9]), exert = b[4];
+  const rate = (0.26 + 0.1 * b[3]) * (1 + 1.3 * exert + 0.5 * b[5]) * (1 - 0.25 * clamp01(b[6]));
+  b[11] = rate + (b[10] - rate) * call;
+  const depth = (1 + 1.2 * exert) * (b[7] > 0.5 ? 1.6 : 1) * (1 + 0.25 * clamp01(b[8]));
+  b[12] = depth + (0.8 - depth) * call;
 }
 const BR_SCRATCH = new Float64Array(BREATH_SIZE);
 /** Breaths a second, as stepBreath computes it. */
@@ -262,16 +286,18 @@ export function createBreath(phase0: number, seed = 0): Float64Array {
  * P6.z) in b[BR.out]. A dt of 0 or less holds the phase and depth. */
 export function stepBreath(b: Float64Array): void {
   breathDrive(b);
-  const dt = b[BR.dt];
+  const dt = b[2];
   if (dt > 0) {
-    const ph = b[BR.phase] + dt * b[BR.rate];
-    b[BR.phase] = ph - Math.floor(ph);
-    b[BR.depth] += (b[BR.goal] - b[BR.depth]) * (1 - Math.exp(-BREATH.depthRate * dt));
+    const ph = b[0] + dt * b[11];
+    b[0] = ph - Math.floor(ph);
+    b[1] += (b[12] - b[1]) * (1 - Math.exp(-3 * dt));
   }
-  b[BR.out] = Math.sin(b[BR.phase] * Math.PI * 2) * b[BR.depth];
+  b[13] = Math.sin(b[0] * Math.PI * 2) * b[1];
 }
 /** Writes the signed breath into an animal's P6.z. */
-export function writeBreath(data: Float32Array, slot: number, breath: number): void { data[(slot * ROW_TEXELS + ROW.P6) * 4 + 2] = breath; }
+export function writeBreath(data: Float32Array, slot: number, breath: number): void { data[(slot * K_ROW_TEXELS + K_ROW_P6) * 4 + 2] = breath; }
+/** Allocation-free writeBreath reading breath from b[13] when on=1, else 0 (GP-1). */
+export function writeBreathAt(data: Float32Array, slot: number, b: Float64Array, on: boolean): void { data[(slot * K_ROW_TEXELS + K_ROW_P6) * 4 + 2] = on ? b[13] : 0; }
 
 // ---------------------------------------------------------------------------
 // Grooming contact (wave C2-D): where a groomer's fingertip rests on its partner. The partner's skin and coat is the
@@ -302,19 +328,190 @@ for (let i = 0; i < ON.length; i++) {
   if (TO[i] >= 0) { const b = TO[i] * 3; SEG[o + 3] = BIND[b]; SEG[o + 4] = BIND[b + 1]; SEG[o + 5] = BIND[b + 2]; }
   else { SEG[o + 3] = BIND[a]; SEG[o + 4] = BIND[a + 1] + 0.09; SEG[o + 5] = BIND[a + 2] + 0.03; }
 }
-const QV = new Float64Array(3), BP = new Float64Array(3);
-/** Rotates (x, y, z) by the unit quaternion q[o..o+3] (x, y, z, w), or by its conjugate when sign is −1, into QV. */
-function qrot(q: Float32Array, o: number, sign: number, x: number, y: number, z: number): void {
+const QV = new Float64Array(6), BP = new Float64Array(3);
+/** Rotates QV[3..5] by the unit quaternion q[o..o+3] (x, y, z, w), or by its conjugate when sign is −1, into QV[0..2]. */
+function qrotN(q: Float32Array, o: number, sign: number): void {
+  const x = QV[3], y = QV[4], z = QV[5];
   const qx = sign * q[o], qy = sign * q[o + 1], qz = sign * q[o + 2], qw = q[o + 3];
   const tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x);
   QV[0] = x + qw * tx + qy * tz - qz * ty; QV[1] = y + qw * ty + qz * tx - qx * tz; QV[2] = z + qw * tz + qx * ty - qy * tx;
 }
+/** Rotates (x, y, z) by the unit quaternion q[o..o+3] (x, y, z, w), or by its conjugate when sign is −1, into QV[0..2]. */
+function qrot(q: Float32Array, o: number, sign: number, x: number, y: number, z: number): void {
+  QV[3] = x; QV[4] = y; QV[5] = z;
+  qrotN(q, o, sign);
+}
 /** The bind-space point of posed point (x, y, z) carried by `bone`, into BP. */
 function toBind(fk: FKState, m: Morph, bone: number, x: number, y: number, z: number): void {
   const b3 = bone * 3;
-  qrot(fk.q, bone * 4, -1, x - fk.p[b3], y - fk.p[b3 + 1], z - fk.p[b3 + 2]);
+  QV[3] = x - fk.p[b3]; QV[4] = y - fk.p[b3 + 1]; QV[5] = z - fk.p[b3 + 2];
+  qrotN(fk.q, bone * 4, -1);
   const s = m.size;
   BP[0] = BIND[b3] + QV[0] / (s * m.scale[b3]); BP[1] = BIND[b3 + 1] + QV[1] / (s * m.scale[b3 + 1]); BP[2] = BIND[b3 + 2] + QV[2] / (s * m.scale[b3 + 2]);
+}
+/** Structural subset of body.ts Prim, so groomContactPrims evaluates ChimpField.prims with zero allocations. */
+export interface FieldPrim {
+  kind: 0 | 1 | 2 | 3; sub: boolean;
+  a: readonly [number, number, number]; b: readonly [number, number, number]; r: readonly [number, number, number];
+  ra: number; rb: number; rot: Float32Array | null; k: number;
+  min: readonly [number, number, number]; max: readonly [number, number, number];
+  pts?: Float32Array;
+}
+const SDF_PT = new Float64Array(4);
+function sdfPrimsAt(prims: readonly FieldPrim[]): void {
+  const x = SDF_PT[0], y = SDF_PT[1], z = SDF_PT[2];
+  let d = 0.2;
+  for (let i = 0; i < prims.length; i++) {
+    const p = prims[i];
+    if (x < p.min[0] || x > p.max[0] || y < p.min[1] || y > p.max[1] || z < p.min[2] || z > p.max[2]) continue;
+    let di: number;
+    if (p.kind === 0) {
+      let lx = x - p.a[0], ly = y - p.a[1], lz = z - p.a[2];
+      if (p.rot) {
+        const r = p.rot;
+        const tx = r[0] * lx + r[1] * ly + r[2] * lz, ty = r[3] * lx + r[4] * ly + r[5] * lz, tz = r[6] * lx + r[7] * ly + r[8] * lz;
+        lx = tx; ly = ty; lz = tz;
+      }
+      const rx = p.r[0], ry = p.r[1], rz = p.r[2];
+      const ox = lx / rx, oy = ly / ry, oz = lz / rz;
+      const k0 = Math.sqrt(ox * ox + oy * oy + oz * oz);
+      const qx = ox / rx, qy = oy / ry, qz = oz / rz;
+      const k1 = Math.sqrt(qx * qx + qy * qy + qz * qz);
+      di = k1 < 1e-9 ? -(rx < ry ? (rx < rz ? rx : rz) : (ry < rz ? ry : rz)) : k0 * (k0 - 1) / k1;
+    } else if (p.kind === 2) {
+      const ax = x < 0 ? -x : x, u = ax / 0.018 < 1 ? ax / 0.018 : 1;
+      const notch = 1 - u * u * (3 - 2 * u);
+      const sw = (ax - 0.026) / (p.r[0] - 0.026);
+      const sweep = sw < 0 ? 0 : sw > 1 ? 1 : sw;
+      const taper = 1 - 0.27 * sweep;
+      const round = (p.ra || 0.007) * taper;
+      const dx = ax > p.r[0] ? ax - p.r[0] : 0;
+      const dy0 = y - p.a[1] + 0.003 * notch + 0.006 * sweep;
+      const dy = (dy0 < 0 ? -dy0 : dy0) - p.r[1] * taper + 0.002 * notch + round;
+      const dz0 = z - p.a[2] + 0.008 * notch + 0.018 * sweep * sweep;
+      const dz = (dz0 < 0 ? -dz0 : dz0) - p.r[2] * taper + round;
+      const py = dy > 0 ? dy : 0, pz = dz > 0 ? dz : 0;
+      const m0 = ax - p.r[0] > dy ? (ax - p.r[0] > dz ? ax - p.r[0] : dz) : (dy > dz ? dy : dz);
+      di = Math.sqrt(dx * dx + py * py + pz * pz) + (m0 < 0 ? m0 : 0) - round;
+    } else if (p.kind === 3) {
+      const q = p.pts!;
+      di = Infinity;
+      for (let j = 0; j + 4 < q.length; j += 4) {
+        const bax = q[j + 4] - q[j], bay = q[j + 5] - q[j + 1], baz = q[j + 6] - q[j + 2];
+        const l2 = bax * bax + bay * bay + baz * baz, ra = q[j + 3], rb = q[j + 7];
+        const rr = ra - rb, a2 = l2 - rr * rr, il2 = 1 / l2;
+        const pax = x - q[j], pay = y - q[j + 1], paz = z - q[j + 2];
+        const yy = pax * bax + pay * bay + paz * baz, zz = yy - l2;
+        const xvx = pax * l2 - bax * yy, xvy = pay * l2 - bay * yy, xvz = paz * l2 - baz * yy;
+        const x2 = xvx * xvx + xvy * xvy + xvz * xvz, y2 = yy * yy * l2, z2 = zz * zz * l2;
+        const k = (rr > 0 ? 1 : rr < 0 ? -1 : 0) * rr * rr * x2;
+        const dc = (zz > 0 ? 1 : zz < 0 ? -1 : 0) * a2 * z2 > k ? Math.sqrt(x2 + z2) * il2 - rb
+          : (yy > 0 ? 1 : yy < 0 ? -1 : 0) * a2 * y2 < k ? Math.sqrt(x2 + y2) * il2 - ra
+          : (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - ra;
+        if (dc < di) di = dc;
+      }
+    } else {
+      const bax = p.b[0] - p.a[0], bay = p.b[1] - p.a[1], baz = p.b[2] - p.a[2];
+      const l2 = bax * bax + bay * bay + baz * baz, ra = p.ra, rb = p.rb;
+      const rr = ra - rb, a2 = l2 - rr * rr, il2 = 1 / l2;
+      const pax = x - p.a[0], pay = y - p.a[1], paz = z - p.a[2];
+      const yy = pax * bax + pay * bay + paz * baz, zz = yy - l2;
+      const xvx = pax * l2 - bax * yy, xvy = pay * l2 - bay * yy, xvz = paz * l2 - baz * yy;
+      const x2 = xvx * xvx + xvy * xvy + xvz * xvz, y2 = yy * yy * l2, z2 = zz * zz * l2;
+      const k = (rr > 0 ? 1 : rr < 0 ? -1 : 0) * rr * rr * x2;
+      di = (zz > 0 ? 1 : zz < 0 ? -1 : 0) * a2 * z2 > k ? Math.sqrt(x2 + z2) * il2 - rb
+        : (yy > 0 ? 1 : yy < 0 ? -1 : 0) * a2 * y2 < k ? Math.sqrt(x2 + y2) * il2 - ra
+        : (Math.sqrt(x2 * a2 * il2) + yy * rr) * il2 - ra;
+    }
+    const kk = p.k;
+    if (p.sub) {
+      const a = -d, b = di, df = a - b;
+      const h0 = kk - (df < 0 ? -df : df);
+      const h = h0 > 0 ? h0 / kk : 0;
+      d = -((a < b ? a : b) - h * h * kk * 0.25);
+    } else {
+      const df = d - di;
+      const h0 = kk - (df < 0 ? -df : df);
+      const h = h0 > 0 ? h0 / kk : 0;
+      d = (d < di ? d : di) - h * h * kk * 0.25;
+    }
+  }
+  SDF_PT[3] = d;
+}
+function projectThroughPrims(fk: FKState, m: Morph, prims: readonly FieldPrim[], seg: number, pt: Float32Array | Float64Array, po: number): void {
+  const bone = ON[seg], b3 = bone * 3;
+  QV[3] = pt[po] - fk.p[b3]; QV[4] = pt[po + 1] - fk.p[b3 + 1]; QV[5] = pt[po + 2] - fk.p[b3 + 2];
+  qrotN(fk.q, bone * 4, -1);
+  const s = m.size, kx = s * m.scale[b3], ky = s * m.scale[b3 + 1], kz = s * m.scale[b3 + 2];
+  let x = BIND[b3] + QV[0] / kx, y = BIND[b3 + 1] + QV[1] / ky, z = BIND[b3 + 2] + QV[2] / kz;
+  let gx = 0, gy = 0, gz = 0, d = 0;
+  const e = 1e-4;
+  for (let it = 0; it < 16; it++) {
+    SDF_PT[0] = x; SDF_PT[1] = y; SDF_PT[2] = z; sdfPrimsAt(prims); d = SDF_PT[3];
+    if (it === 0) PR[7] = d;
+    SDF_PT[0] = x + e; SDF_PT[1] = y; SDF_PT[2] = z; sdfPrimsAt(prims); const gx1 = SDF_PT[3];
+    SDF_PT[0] = x - e; sdfPrimsAt(prims); gx = gx1 - SDF_PT[3];
+    SDF_PT[0] = x; SDF_PT[1] = y + e; sdfPrimsAt(prims); const gy1 = SDF_PT[3];
+    SDF_PT[1] = y - e; sdfPrimsAt(prims); gy = gy1 - SDF_PT[3];
+    SDF_PT[1] = y; SDF_PT[2] = z + e; sdfPrimsAt(prims); const gz1 = SDF_PT[3];
+    SDF_PT[2] = z - e; sdfPrimsAt(prims); gz = gz1 - SDF_PT[3];
+    let gl = Math.sqrt(gx * gx + gy * gy + gz * gz);
+    if (!(gl > 1e-12)) {
+      const o = seg * 6, ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], sx = SEG[o + 3] - ax, sy = SEG[o + 4] - ay, sz = SEG[o + 5] - az;
+      const u = clamp01(((x - ax) * sx + (y - ay) * sy + (z - az) * sz) / (sx * sx + sy * sy + sz * sz));
+      gx = x - ax - u * sx; gy = y - ay - u * sy; gz = z - az - u * sz; gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
+    }
+    gx /= gl; gy /= gl; gz /= gl;
+    if (d < 1e-7 && d > -1e-7) break;
+    const step = d > 0.05 ? 0.05 : d < -0.05 ? -0.05 : d;
+    x -= gx * step; y -= gy * step; z -= gz * step;
+  }
+  QV[3] = (x - BIND[b3]) * kx; QV[4] = (y - BIND[b3 + 1]) * ky; QV[5] = (z - BIND[b3 + 2]) * kz;
+  qrotN(fk.q, bone * 4, 1);
+  PR[0] = fk.p[b3] + QV[0]; PR[1] = fk.p[b3 + 1] + QV[1]; PR[2] = fk.p[b3 + 2] + QV[2];
+  QV[3] = gx / kx; QV[4] = gy / ky; QV[5] = gz / kz;
+  qrotN(fk.q, bone * 4, 1);
+  const nl = Math.sqrt(QV[0] * QV[0] + QV[1] * QV[1] + QV[2] * QV[2]) || 1;
+  PR[3] = QV[0] / nl; PR[4] = QV[1] / nl; PR[5] = QV[2] / nl;
+  SDF_PT[0] = x; SDF_PT[1] = y; SDF_PT[2] = z; sdfPrimsAt(prims); PR[6] = SDF_PT[3];
+  PR[8] = x; PR[9] = y; PR[10] = z; PR[11] = gx; PR[12] = gy; PR[13] = gz;
+}
+/**
+ * Zero-allocation groomContact directly against ChimpField.prims, with the posed query point in pt[po..po+2]
+ * (body space) and pad = GROOM_PAD. Writes GC into out.
+ */
+export function groomContactPrims(fk: FKState, m: Morph, prims: readonly FieldPrim[], pt: Float32Array | Float64Array, po: number, out: Float32Array | Float64Array): void {
+  const px = pt[po], py = pt[po + 1], pz = pt[po + 2], s = m.size;
+  for (let k = 0; k < CAND; k++) { CB[k] = -1; CD[k] = Infinity; }
+  let startGap = 0;
+  for (let i = 0; i < ON.length; i++) {
+    const bone = ON[i], b3 = bone * 3;
+    QV[3] = px - fk.p[b3]; QV[4] = py - fk.p[b3 + 1]; QV[5] = pz - fk.p[b3 + 2];
+    qrotN(fk.q, bone * 4, -1);
+    const bx = BIND[b3] + QV[0] / (s * m.scale[b3]), by = BIND[b3 + 1] + QV[1] / (s * m.scale[b3 + 1]), bz = BIND[b3 + 2] + QV[2] / (s * m.scale[b3 + 2]);
+    const o = i * 6, ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], dx = SEG[o + 3] - ax, dy = SEG[o + 4] - ay, dz = SEG[o + 5] - az;
+    const u = clamp01(((bx - ax) * dx + (by - ay) * dy + (bz - az) * dz) / (dx * dx + dy * dy + dz * dz));
+    const ex = bx - ax - u * dx, ey = by - ay - u * dy, ez = bz - az - u * dz, d2 = ex * ex + ey * ey + ez * ez;
+    for (let k = 0; k < CAND; k++) if (d2 < CD[k]) { for (let j = CAND - 1; j > k; j--) { CD[j] = CD[j - 1]; CB[j] = CB[j - 1]; } CD[k] = d2; CB[k] = i; break; }
+  }
+  let best = Infinity;
+  for (let k = 0; k < CAND; k++) {
+    if (CB[k] < 0) continue;
+    const lim = 1.25 * (startGap < 0 ? -startGap : startGap) * s + 0.002;
+    const near = GROOM_NEAR * s;
+    const thr = lim < near ? lim : near;
+    if (k === 1 && best < thr * thr) break;
+    projectThroughPrims(fk, m, prims, CB[k], pt, po);
+    const mx = PR[0] - px, my = PR[1] - py, mz = PR[2] - pz;
+    const score = mx * mx + my * my + mz * mz + (PR[6] > 1e-4 || PR[6] < -1e-4 ? 1e6 : 0);
+    if (!(score < best)) continue;
+    best = score;
+    if (k === 0) startGap = PR[7];
+    out[GC.x] = PR[0]; out[GC.y] = PR[1]; out[GC.z] = PR[2]; out[GC.nx] = PR[3]; out[GC.ny] = PR[4]; out[GC.nz] = PR[5];
+    out[GC.bone] = ON[CB[k]]; out[GC.residual] = PR[6];
+    out[GC.bx] = PR[8]; out[GC.by] = PR[9]; out[GC.bz] = PR[10]; out[GC.bnx] = PR[11]; out[GC.bny] = PR[12]; out[GC.bnz] = PR[13];
+  }
+  out[GC.px] = out[GC.x] + out[GC.nx] * GROOM_PAD * s; out[GC.py] = out[GC.y] + out[GC.ny] * GROOM_PAD * s; out[GC.pz] = out[GC.z] + out[GC.nz] * GROOM_PAD * s;
 }
 const CAND = 3, CB = new Int32Array(CAND), CD = new Float64Array(CAND), PR = new Float64Array(14);
 /**
@@ -402,9 +599,11 @@ export function groomContact(fk: FKState, m: Morph, field: SurfaceField, px: num
  */
 export function groomPlace(fk: FKState, m: Morph, c: Float32Array | Float64Array, pad = GROOM_PAD): void {
   const bone = c[GC.bone], b3 = bone * 3, s = m.size, kx = s * m.scale[b3], ky = s * m.scale[b3 + 1], kz = s * m.scale[b3 + 2];
-  qrot(fk.q, bone * 4, 1, (c[GC.bx] - BIND[b3]) * kx, (c[GC.by] - BIND[b3 + 1]) * ky, (c[GC.bz] - BIND[b3 + 2]) * kz);
+  QV[3] = (c[GC.bx] - BIND[b3]) * kx; QV[4] = (c[GC.by] - BIND[b3 + 1]) * ky; QV[5] = (c[GC.bz] - BIND[b3 + 2]) * kz;
+  qrotN(fk.q, bone * 4, 1);
   c[GC.x] = fk.p[b3] + QV[0]; c[GC.y] = fk.p[b3 + 1] + QV[1]; c[GC.z] = fk.p[b3 + 2] + QV[2];
-  qrot(fk.q, bone * 4, 1, c[GC.bnx] / kx, c[GC.bny] / ky, c[GC.bnz] / kz);
+  QV[3] = c[GC.bnx] / kx; QV[4] = c[GC.bny] / ky; QV[5] = c[GC.bnz] / kz;
+  qrotN(fk.q, bone * 4, 1);
   const nl = Math.sqrt(QV[0] * QV[0] + QV[1] * QV[1] + QV[2] * QV[2]) || 1;
   c[GC.nx] = QV[0] / nl; c[GC.ny] = QV[1] / nl; c[GC.nz] = QV[2] / nl;
   c[GC.px] = c[GC.x] + c[GC.nx] * pad * s; c[GC.py] = c[GC.y] + c[GC.ny] * pad * s; c[GC.pz] = c[GC.z] + c[GC.nz] * pad * s;

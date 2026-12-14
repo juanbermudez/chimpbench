@@ -32,6 +32,22 @@ import { arrivalDelay, createCallLog, logSlot, noteCalls } from '../callreach';
 
 const MAX_LABELS = 40;
 const MAX_BANNERS = 12;
+const FALLBACK_ACT: readonly [string, Cat, string] = ['—', 'rest', '—'];
+const RANK_STR: string[] = [''];
+for (let i = 1; i <= 256; i++) RANK_STR.push(`#${i}`);
+const PX_CACHE = new Array<string | undefined>(40001);
+function pxStr(rx: number): string {
+  const idx = Math.round(rx * 10) + 20000;
+  if (idx >= 0 && idx <= 40000) {
+    let s = PX_CACHE[idx];
+    if (s === undefined) { s = `${rx.toFixed(1)}px`; PX_CACHE[idx] = s; }
+    return s;
+  }
+  return `${rx.toFixed(1)}px`;
+}
+function opStr(op: number): string {
+  return op === 1 ? '1' : op === 0.86 ? '0.86' : op === 0.92 ? '0.92' : op === 0.35 ? '0.35' : op === 0.3 ? '0.3' : String(op);
+}
 const KIND_TEXT: Record<string, string> = { foraging: 'foraging party', patrol: 'patrol', hunting: 'hunting party', nesting: 'nesting party', consort: 'consortship', social: 'social party', traveling: 'travelling party' };
 /** A patrol's published leg (Party.patrolPhase), shown in its banner. */
 const PHASE_TEXT: Record<string, string> = { out: 'patrol, silent', listen: 'patrol, listening', incursion: 'patrol, in neighbour range', return: 'patrol, heading home' };
@@ -171,7 +187,7 @@ export function createLabels(container: HTMLElement) {
   // rewritten at most four times a second: at watching speeds decisions are seconds apart and it is immediate, at
   // 1 day/s the sentence would change every frame, unreadably, and each change is a layout.
   const whyEl = document.createElement('div'); whyEl.className = 'crl-why';
-  let whyOwner: Slot | null = null, why$ = '', whyAt = -1e9;
+  let whyOwner: Slot | null = null, why$ = '';
   const WHY_EVERY = 0.25;
   const banners: Banner[] = [];
   for (let i = 0; i < MAX_BANNERS; i++) {
@@ -197,64 +213,58 @@ export function createLabels(container: HTMLElement) {
   });
   for (const t of [...slots, ...banners]) { sized.set(t.el, t); sizeObserver.observe(t.el); }
   // Container origin for pointer hover, refreshed on resize and scroll rather than read on every pointer move.
-  let originX = 0, originY = 0;
-  const readOrigin = () => { const r = container.getBoundingClientRect(); originX = r.left; originY = r.top; };
+  // Mutable numeric closure state in a Float64Array (0:originX, 1:originY, 2:mouseX, 3:mouseY, 4:occAt, 5:occTimer, 6:whyAt, 7:rectN)
+  // so writes never allocate heap numbers (gate GP-1).
+  const ST = new Float64Array(8);
+  ST[2] = -1e4; ST[3] = -1e4; ST[4] = -1; ST[6] = -1e9;
+  const readOrigin = () => { const r = container.getBoundingClientRect(); ST[0] = r.left; ST[1] = r.top; };
   const originObserver = new ResizeObserver(readOrigin);
   originObserver.observe(container);
   window.addEventListener('scroll', readOrigin, { passive: true, capture: true });
-  let mouseX = -1e4, mouseY = -1e4;
-  const onMove = (e: PointerEvent) => { mouseX = e.clientX - originX; mouseY = e.clientY - originY; };
-  const onLeave = () => { mouseX = mouseY = -1e4; };
+  const onMove = (e: PointerEvent) => { ST[2] = e.clientX - ST[0]; ST[3] = e.clientY - ST[1]; };
+  const onLeave = () => { ST[2] = ST[3] = -1e4; };
   container.addEventListener('pointermove', onMove);
   container.addEventListener('pointerleave', onLeave);
-  const V = new THREE.Vector3();
+  const PV = new THREE.Matrix4();
   // Pools reused every frame: candidates, placed rectangles and chosen labels allocate nothing in steady state.
+  // Fixed-capacity arrays with integer lengths avoid V8 shrinking backing stores on `.length = 0` + `.push()` (GP-1).
   const candPool: Cand[] = [];
-  const cand: Cand[] = [];
+  const cand = new Array<Cand>(160);
   const rectPool: Rect[] = [];
-  let rectN = 0;
-  const placed: Rect[] = [];
-  const chosen: Cand[] = [];
+  const placed = new Array<Rect>(64);
+  const chosen = new Array<Cand>(40);
   const slotOf = new Map<number, Slot>();
   const bannerWidth = new Map<string, number>();
-  const dropUnused = (s: Slot, id: number) => { if (!s.used) { slotOf.delete(id); s.id = -1; } };
-  const byPri = (p: Cand, q: Cand) => q.pri - p.pri;
-  const rect = (x0: number, y0: number, x1: number, y1: number): Rect => {
-    const r = rectPool[rectN] ?? (rectPool[rectN] = { x0: 0, y0: 0, x1: 0, y1: 0 });
-    rectN++; r.x0 = x0; r.y0 = y0; r.x1 = x1; r.y1 = y1; return r;
-  };
   // UI panels that labels must avoid (the UI marks them with data-occluder), re-read every ~250 ms in a task
   // after the frame, when layout is clean, instead of forcing a layout inside the animation frame.
-  let occluders: Rect[] = [];
-  let occAt = -1, occTimer = 0;
-  function readOccluders(now: number) {
-    if ((now - occAt < 0.25 && occAt >= 0) || occTimer) return;
-    occAt = now;
-    occTimer = window.setTimeout(() => {
-      occTimer = 0;
-      const base = container.getBoundingClientRect();
-      const next: Rect[] = [];
-      document.querySelectorAll('[data-occluder]').forEach(el => {
-        const r = (el as HTMLElement).getBoundingClientRect();
-        if (r.width < 1 || r.height < 1) return;
-        next.push({ x0: r.left - base.left - 4, y0: r.top - base.top - 4, x1: r.right - base.left + 4, y1: r.bottom - base.top + 4 });
-      });
-      occluders = next;
-    }, 0);
-  }
-  const hits = (r: Rect, list: Rect[]) => {
-    for (let i = 0; i < list.length; i++) { const p = list[i]; if (r.x0 < p.x1 && r.x1 > p.x0 && r.y0 < p.y1 && r.y1 > p.y0) return true; }
+  const occluders: Rect[] = [];
+  const occPool: Rect[] = [];
+  const readOccTask = () => {
+    ST[5] = 0;
+    const els = document.querySelectorAll('[data-occluder]');
+    occluders.length = 0;
+    if (els.length === 0) return;
+    const base = container.getBoundingClientRect();
+    let n = 0;
+    for (let i = 0; i < els.length; i++) {
+      const r = (els[i] as HTMLElement).getBoundingClientRect();
+      if (r.width < 1 || r.height < 1) continue;
+      const o = occPool[n] ?? (occPool[n] = { x0: 0, y0: 0, x1: 0, y1: 0 });
+      o.x0 = r.left - base.left - 4; o.y0 = r.top - base.top - 4; o.x1 = r.right - base.left + 4; o.y1 = r.bottom - base.top + 4;
+      occluders.push(o);
+      n++;
+    }
+  };
+  const hits = (r: Rect, list: Rect[], len: number) => {
+    for (let i = 0; i < len; i++) { const p = list[i]; if (r.x0 < p.x1 && r.x1 > p.x0 && r.y0 < p.y1 && r.y1 > p.y0) return true; }
     return false;
   };
-  // Style writes only when the rounded value changes: unchanged labels stay clean for the style engine. The
-  // position goes through two custom properties under a constant transform: rewriting an inline transform every
-  // frame made Chrome's style recalc slower with every write until the next major GC (up to ~15 ms a frame at
-  // 1 day/s); custom-property writes cost the same each time.
-  function place(t: { el: HTMLDivElement; tx: number; ty: number; op: number }, x: number, y: number, op: number) {
-    const rx = Math.round(x * 10) / 10, ry = Math.round(y * 10) / 10;
-    if (rx !== t.tx) { t.tx = rx; t.el.style.setProperty('--lx', `${rx.toFixed(1)}px`); }
-    if (ry !== t.ty) { t.ty = ry; t.el.style.setProperty('--ly', `${ry.toFixed(1)}px`); }
-    if (op !== t.op) { t.op = op; t.el.style.opacity = String(op); }
+  const PLACE_IN = new Float64Array(3);
+  function placeAt(t: { el: HTMLDivElement; tx: number; ty: number; op: number }) {
+    const rx = Math.round(PLACE_IN[0] * 10) / 10, ry = Math.round(PLACE_IN[1] * 10) / 10, op = PLACE_IN[2];
+    if (rx !== t.tx) { t.tx = rx; t.el.style.setProperty('--lx', pxStr(rx)); }
+    if (ry !== t.ty) { t.ty = ry; t.el.style.setProperty('--ly', pxStr(ry)); }
+    if (op !== t.op) { t.op = op; t.el.style.opacity = opStr(op); }
   }
 
   // Stage W10: what each banner's party is doing (party-map.ts), and which parties have just heard a call: a small log
@@ -291,48 +301,59 @@ export function createLabels(container: HTMLElement) {
    * has not (drawn.ts Way: 0 it is in the act, 1 not set off, 2 to 5 on its way). */
   function update(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>, world: World, camera: THREE.Camera, parties: PartyView[], pulse: (id: number, t: number) => number, way?: (a: Anim) => number) {
     // No layout reads in the frame: the viewport size comes with the frame, widths from the ResizeObserver.
-    const w = frame.viewW ?? 1440, h = frame.viewH ?? 800;
-    readOccluders(frame.elapsed);
-    placed.length = 0; rectN = 0;
-    // Stage W10: the selected animal's tag comes first: its rectangle is reserved before any banner is placed, so no
-    // banner sits on it (banners used to be placed first and are later in the DOM, so they covered it).
+    const w = frame.viewW ?? 1440, h = frame.viewH ?? 800, now = frame.elapsed;
+    if (!((now - ST[4] < 0.25 && ST[4] >= 0) || ST[5])) {
+      ST[4] = now;
+      const occEls = document.querySelectorAll('[data-occluder]');
+      if (occEls.length === 0) occluders.length = 0;
+      else ST[5] = window.setTimeout(readOccTask, 0);
+    }
+    let placedLen = 0, rectN = 0;
+    const occLen = occluders.length;
     const focal = frame.selectedId != null ? anims.get(frame.selectedId) : undefined;
     const fieldMap = world.size > 1000;
     if (fieldMap !== rootW10) { rootW10 = fieldMap; root.classList.toggle('w10', fieldMap); }
     const cam = camera as THREE.OrthographicCamera;
-    // 0..1: how far the view has become the map, where a party is drawn as a marker above the canopy (overview.ts).
-    // There a name tag stands above its animal's party marker instead of on it: lifted by the marker's height over
-    // the ground and by its radius on screen (the selected animal's party; 14 px for the others).
     const mapW = fieldMap && cam.isOrthographicCamera ? overviewWeight((cam.top - cam.bottom) / cam.zoom, false) : 0;
     let focalPx = 14;
-    if (mapW > 0 && focal) for (const q of world.parties) if (q.id === focal.chimp.partyId && q.troopId === focal.chimp.troopId) { focalPx = partyMarkerPx(q.members.length) + 4; break; }
-    if (fieldMap && focal && focal.visible && focal.fade <= 0.6) {
-      V.set(focal.head.x, focal.top + 0.18 * focal.morph.size + MAP_LIFT_M * mapW, focal.head.z).project(camera);
-      if (V.z <= 1 && Math.abs(V.x) <= 1.1 && Math.abs(V.y) <= 1.1) {
-        const x = (V.x * 0.5 + 0.5) * w, y = (-V.y * 0.5 + 0.5) * h - mapW * focalPx, prev = slotOf.get(focal.id);
-        const bw = prev && prev.width ? prev.width : 216, bh = prev && prev.h > 19 ? prev.h : 19;
-        const r = rect(x - bw / 2, y - bh - 8, x + bw / 2, y);
-        if (!hits(r, occluders)) placed.push(r);
+    if (mapW > 0 && focal) {
+      const wps = world.parties;
+      for (let i = 0; i < wps.length; i++) {
+        const q = wps[i];
+        if (q.id === focal.chimp.partyId && q.troopId === focal.chimp.troopId) { focalPx = partyMarkerPx(q.members.length) + 4; break; }
       }
     }
-    // Party banners (RTS): they anchor the scene's social structure. Collisions are tested with the banner's measured
-    // width (estimated from its text until it has been shown once), and a banner element is only written when its
-    // party is actually placed.
-    if (fieldMap && !frame.closeView) noteHeardParties(world, parties, anims, frame.elapsed);
+    PV.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const pe = PV.elements;
+    const e0 = pe[0], e1 = pe[1], e2 = pe[2], e3 = pe[3], e4 = pe[4], e5 = pe[5], e6 = pe[6], e7 = pe[7];
+    const e8 = pe[8], e9 = pe[9], e10 = pe[10], e11 = pe[11], e12 = pe[12], e13 = pe[13], e14 = pe[14], e15 = pe[15];
+    if (fieldMap && focal && focal.visible && focal.fade <= 0.6) {
+      const fx = focal.head.x, fy = focal.top + 0.18 * focal.morph.size + MAP_LIFT_M * mapW, fz = focal.head.z;
+      const iw = 1 / (e3 * fx + e7 * fy + e11 * fz + e15);
+      const vx = (e0 * fx + e4 * fy + e8 * fz + e12) * iw, vy = (e1 * fx + e5 * fy + e9 * fz + e13) * iw, vz = (e2 * fx + e6 * fy + e10 * fz + e14) * iw;
+      if (vz <= 1 && vx >= -1.1 && vx <= 1.1 && vy >= -1.1 && vy <= 1.1) {
+        const x = (vx * 0.5 + 0.5) * w, y = (-vy * 0.5 + 0.5) * h - mapW * focalPx, prev = slotOf.get(focal.id);
+        const bw = prev && prev.width ? prev.width : 216, bh = prev && prev.h > 19 ? prev.h : 19;
+        const r = rectPool[rectN] ?? (rectPool[rectN] = { x0: 0, y0: 0, x1: 0, y1: 0 });
+        rectN++; r.x0 = x - bw / 2; r.y0 = y - bh - 8; r.x1 = x + bw / 2; r.y1 = y;
+        if (!hits(r, occluders, occLen)) placed[placedLen++] = r;
+      }
+    }
+    if (fieldMap && !frame.closeView) noteHeardParties(world, parties, anims, now);
     const modelOn = world.modelPolicy.mode !== 'off';
     const farMap = fieldMap && cam.isOrthographicCamera && (cam.top - cam.bottom) / cam.zoom > BANNER_MAX_FRAME_M;
     let bi = 0;
-    if (!frame.closeView) for (const p of parties) {
+    if (!frame.closeView) for (let pi = 0; pi < parties.length; pi++) {
+      const p = parties[pi];
       if (bi >= banners.length) break;
       if (farMap && !(focal && focal.chimp.partyId === p.id && focal.chimp.troopId === p.troopId)) continue;
-      // The party's anchor on screen: the far edge of its outline in the strategy view, its marker on the map.
-      V.set(p.x, p.y + 1.5 + MAP_LIFT_M * mapW, p.z - p.r * (1 - mapW)).project(camera);
-      if (V.z > 1 || Math.abs(V.x) > 1.05 || Math.abs(V.y) > 1.05) continue;
-      const x = (V.x * 0.5 + 0.5) * w, y0 = (-V.y * 0.5 + 0.5) * h - mapW * (partyMarkerPx(p.count) + 8);
-      // What it says. Field map: an activity glyph, the size, the activity and the tree fed in; the banner the party
-      // would take is compared field by field, so nothing is built while it stays the same.
+      const px = p.x, py = p.y + 1.5 + MAP_LIFT_M * mapW, pz = p.z - p.r * (1 - mapW);
+      const iw = 1 / (e3 * px + e7 * py + e11 * pz + e15);
+      const vx = (e0 * px + e4 * py + e8 * pz + e12) * iw, vy = (e1 * px + e5 * py + e9 * pz + e13) * iw, vz = (e2 * px + e6 * py + e10 * pz + e14) * iw;
+      if (vz > 1 || vx < -1.05 || vx > 1.05 || vy < -1.05 || vy > 1.05) continue;
+      const x = (vx * 0.5 + 0.5) * w, y0 = (-vy * 0.5 + 0.5) * h - mapW * (partyMarkerPx(p.count) + 8);
       const slot = banners[bi];
-      let key = '', same = false, word = '', tree = -1, troopName = 'Community', kind = '';
+      let same = false, word = '', tree = -1, troopName = 'Community', kind = '';
       if (fieldMap) {
         const q = partyOf(world, p);
         members.length = 0;
@@ -342,21 +363,26 @@ export function createLabels(container: HTMLElement) {
         tree = SUM.activity === ACT_FEEDING ? SUM.feedTree : -1;
         same = slot.pid === p.id && slot.count === p.count && slot.color === p.color && slot.word === word && slot.tree === tree && slot.act === SUM.activity && slot.model === SUM.model;
       } else {
-        key = `${p.id}|${p.kind}|${p.phase ?? ''}|${p.count}|${p.color}`;
-        for (const t of world.troops) if (t.id === p.troopId) troopName = t.name;
+        for (let ti = 0; ti < world.troops.length; ti++) if (world.troops[ti].id === p.troopId) troopName = world.troops[ti].name;
         kind = (p.phase && PHASE_TEXT[p.phase]) || (KIND_TEXT[p.kind] ?? p.kind);
+        same = slot.pid === p.id && slot.count === p.count && slot.color === p.color && slot.word === kind && slot.tree === p.troopId;
       }
-      const bw = fieldMap ? (same && slot.width ? slot.width : 46 + 6.8 * (word.length + (tree >= 0 ? 22 : 0))) : bannerWidth.get(key) ?? 22 + 7.2 * (troopName.length + kind.length + 4);
-      let y = y0, r = rect(x - bw / 2, y - 18, x + bw / 2, y);
-      if (hits(r, occluders) || hits(r, placed)) {
+      const bw = fieldMap
+        ? (same && slot.width ? slot.width : 46 + 6.8 * (word.length + (tree >= 0 ? 22 : 0)))
+        : (same && slot.width ? slot.width : 22 + 7.2 * (troopName.length + kind.length + 4));
+      let y = y0;
+      let r = rectPool[rectN] ?? (rectPool[rectN] = { x0: 0, y0: 0, x1: 0, y1: 0 });
+      rectN++; r.x0 = x - bw / 2; r.y0 = y - 18; r.x1 = x + bw / 2; r.y1 = y;
+      if (hits(r, occluders, occLen) || hits(r, placed, placedLen)) {
         if (!fieldMap) continue;
-        // Second place: below the party (its near edge in the strategy view, under its marker on the map).
-        V.set(p.x, p.y + 0.2 + MAP_LIFT_M * mapW, p.z + p.r * (1 - mapW)).project(camera);
-        y = (-V.y * 0.5 + 0.5) * h + 24 + mapW * (partyMarkerPx(p.count) + 12);
-        rectN--; r = rect(x - bw / 2, y - 18, x + bw / 2, y);
-        if (hits(r, occluders) || hits(r, placed)) { rectN--; continue; }
+        const bx = p.x, by = p.y + 0.2 + MAP_LIFT_M * mapW, bz = p.z + p.r * (1 - mapW);
+        const biw = 1 / (e3 * bx + e7 * by + e11 * bz + e15);
+        const bvy = (e1 * bx + e5 * by + e9 * bz + e13) * biw;
+        y = (-bvy * 0.5 + 0.5) * h + 24 + mapW * (partyMarkerPx(p.count) + 12);
+        r.x0 = x - bw / 2; r.y0 = y - 18; r.x1 = x + bw / 2; r.y1 = y;
+        if (hits(r, occluders, occLen) || hits(r, placed, placedLen)) { rectN--; continue; }
       }
-      placed.push(r);
+      placed[placedLen++] = r;
       const b = banners[bi++];
       if (fieldMap) {
         if (!same) {
@@ -367,85 +393,98 @@ export function createLabels(container: HTMLElement) {
           b.el.innerHTML = `<svg viewBox="0 0 12 12">${CAT_ICON[ACTIVITY_CAT[SUM.activity]]}</svg>${SUM.model ? '<svg class="crl-ban-ai" viewBox="0 0 10 10"><path d="M5 0l1.2 3.8L10 5 6.2 6.2 5 10 3.8 6.2 0 5l3.8-1.2Z"/></svg>' : ''}<b>${p.count}</b><span>${species ? `${word} · ${species}` : word}</span>${SOUND_ICON}`;
           b.width = 0;
         }
-        const at = partyHeard.get(p.id), heard = at !== undefined && frame.elapsed >= at && frame.elapsed < at + HEARD_SHOW_S;
+        const at = partyHeard.get(p.id), heard = at !== undefined && now >= at && now < at + HEARD_SHOW_S;
         if (heard !== b.heard) { b.heard = heard; b.el.classList.toggle('heard', heard); }
-      } else if (key !== b.key) {
-        b.key = key;
+      } else if (!same) {
+        b.pid = p.id; b.count = p.count; b.color = p.color; b.word = kind; b.tree = p.troopId; b.key = '';
         b.el.style.background = p.color;
         b.el.innerHTML = `<b>${troopName}</b><span>${kind} · ${p.count}</span>`;
         b.width = 0;
       }
       const dimmed = frame.highlightTroopId != null && frame.highlightTroopId !== p.troopId;
-      place(b, x, y, dimmed ? 0.3 : 0.92);
+      PLACE_IN[0] = x; PLACE_IN[1] = y; PLACE_IN[2] = dimmed ? 0.3 : 0.92;
+      placeAt(b);
       if (!b.visible) { b.el.style.display = ''; b.visible = true; }
     }
     for (let i = bi; i < banners.length; i++) if (banners[i].visible) { banners[i].el.style.display = 'none'; banners[i].visible = false; banners[i].key = ''; banners[i].pid = -1; }
 
-    cand.length = 0;
+    let candLen = 0;
     let hovered: Anim | null = null, hoverD = 34 * 34;
-    for (const a of animList) {
+    const mouseX = ST[2], mouseY = ST[3], troops = world.troops, troopsLen = troops.length;
+    const layersLabels = frame.layers.labels, closeView = frame.closeView;
+    for (let ai = 0; ai < animList.length; ai++) {
+      const a = animList[ai];
       if (!a.visible || a.fade > 0.6) continue;
-      V.set(a.head.x, a.top + 0.18 * a.morph.size + MAP_LIFT_M * mapW, a.head.z).project(camera);
-      if (V.z > 1 || V.x < -1.1 || V.x > 1.1 || V.y < -1.1 || V.y > 1.1) continue;
+      const ax = a.head.x, ay = a.top + 0.18 * a.morph.size + MAP_LIFT_M * mapW, az = a.head.z;
+      const iw = 1 / (e3 * ax + e7 * ay + e11 * az + e15);
+      const vx = (e0 * ax + e4 * ay + e8 * az + e12) * iw, vy = (e1 * ax + e5 * ay + e9 * az + e13) * iw, vz = (e2 * ax + e6 * ay + e10 * az + e14) * iw;
+      if (vz > 1 || vx < -1.1 || vx > 1.1 || vy < -1.1 || vy > 1.1) continue;
       const sel = a === focal;
-      const x = (V.x * 0.5 + 0.5) * w, y = (-V.y * 0.5 + 0.5) * h - mapW * (sel ? focalPx : 14);
-      const md = (x - mouseX) ** 2 + (y - mouseY + 12) ** 2;
+      const x = (vx * 0.5 + 0.5) * w, y = (-vy * 0.5 + 0.5) * h - mapW * (sel ? focalPx : 14);
+      const dxm = x - mouseX, dym = y - mouseY + 12, md = dxm * dxm + dym * dym;
       if (md < hoverD) { hoverD = md; hovered = a; }
       let alpha = false;
-      for (const t of world.troops) if (t.alphaId === a.id) { alpha = true; break; }
+      for (let ti = 0; ti < troopsLen; ti++) if (troops[ti].alphaId === a.id) { alpha = true; break; }
       const retained = slotOf.has(a.id);
       const party = !!focal && a.chimp.partyId === focal.chimp.partyId && a.chimp.troopId === focal.chimp.troopId && focal.chimp.partyId >= 0;
       let pri = -1;
       if (sel) pri = 100;
       else if (party) pri = 50 + a.px * 0.02;
       else if (alpha) pri = 40;
-      else if (frame.layers.labels || frame.closeView) pri = (frame.closeView ? (a.px > (retained ? 24 : 27) ? 20 : -1) : 10) + a.px * 0.02;
+      else if (layersLabels || closeView) pri = (closeView ? (a.px > (retained ? 24 : 27) ? 20 : -1) : 10) + a.px * 0.02;
       else if (md < 95 * 95) pri = 25 - Math.sqrt(md) * 0.1;
-      // Keep incumbents ahead of near-ties without changing the selected/hovered priority tiers.
       if (retained && pri >= 0 && !sel) pri += 0.35;
-      if (a.carry !== 0 && !sel) pri = Math.min(pri, 5);
-      const c = candPool[cand.length] ?? (candPool[cand.length] = { a, x: 0, y: 0, pri: 0, d: 0, detail: false });
+      if (a.carry !== 0 && !sel) pri = pri < 5 ? pri : 5;
+      const c = candPool[candLen] ?? (candPool[candLen] = { a, x: 0, y: 0, pri: 0, d: 0, detail: false });
       c.a = a; c.x = x; c.y = y; c.pri = pri; c.d = md; c.detail = sel || party;
-      cand.push(c);
+      cand[candLen++] = c;
     }
-    // The scene's hover (what a click would select: label, body or nearest within the pick radius) overrides the
-    // label-anchor guess above, so the highlighted label is always the animal a click picks.
     if (frame.hoverId !== undefined) hovered = frame.hoverId >= 0 ? anims.get(frame.hoverId) ?? null : null;
-    for (const c of cand) if (c.a === hovered) { c.pri = Math.max(c.pri, 60); c.detail = true; }
-    cand.sort(byPri);
-    // Stable slots: an animal keeps the same DOM element while labelled, so content (and its measured
-    // width) only changes when the animal's state changes.
-    for (const s of slots) s.used = false;
-    const cap = frame.closeView ? 20 : 16;
-    let count = 0;
-    chosen.length = 0;
-    for (const c of cand) {
-      if (c.pri < 0 || count >= cap) break;
+    if (hovered) {
+      for (let i = 0; i < candLen; i++) {
+        const c = cand[i];
+        if (c.a === hovered) { if (c.pri < 60) c.pri = 60; c.detail = true; }
+      }
+    }
+    // Stable in-place insertion sort descending by pri (zero allocations; replaces Array.prototype.sort).
+    for (let i = 1; i < candLen; i++) {
+      const cur = cand[i], p = cur.pri;
+      let j = i - 1;
+      while (j >= 0 && cand[j].pri < p) { cand[j + 1] = cand[j]; j--; }
+      cand[j + 1] = cur;
+    }
+    for (let i = 0; i < slots.length; i++) slots[i].used = false;
+    const cap = closeView ? 20 : 16;
+    let chosenLen = 0;
+    for (let i = 0; i < candLen; i++) {
+      const c = cand[i];
+      if (c.pri < 0 || chosenLen >= cap) break;
       const prev = slotOf.get(c.a.id);
-      // The selected animal's label is taller (its reason line): others keep clear of its measured height.
       const measured = prev && !!prev.act$ === c.detail && prev.sel === (c.a === focal) ? prev.width : 0;
       const bw = measured || (c.detail ? detailWidths : plainWidths).get(c.a.id) || (c.detail ? 170 : 96);
-      const bh = Math.max(20, prev?.h ?? 0);
-      // Re-entry needs a few pixels of daylight. Once placed, allow the gap to close before hiding.
+      const prevH = prev ? prev.h : 0, bh = prevH > 20 ? prevH : 20;
       const pad = prev || c.a === focal ? 0 : 4;
-      const r = rect(c.x - bw / 2 - pad, c.y - bh - 8 - pad, c.x + bw / 2 + pad, c.y - 6 + pad);
-      if (hits(r, occluders) || (c.pri < 100 && hits(r, placed))) {
-        // Hover must never remove its own hit target when the action would run under a panel or banner.
+      const r = rectPool[rectN] ?? (rectPool[rectN] = { x0: 0, y0: 0, x1: 0, y1: 0 });
+      rectN++; r.x0 = c.x - bw / 2 - pad; r.y0 = c.y - bh - 8 - pad; r.x1 = c.x + bw / 2 + pad; r.y1 = c.y - 6 + pad;
+      if (hits(r, occluders, occLen) || (c.pri < 100 && hits(r, placed, placedLen))) {
         if (c.a !== hovered || c.a === focal) continue;
         const half = (plainWidths.get(c.a.id) || 96) / 2;
         r.x0 = c.x - half; r.x1 = c.x + half;
-        if (hits(r, occluders) || hits(r, placed)) continue;
+        if (hits(r, occluders, occLen) || hits(r, placed, placedLen)) continue;
         c.detail = false;
       }
       if (c.a === hovered) { r.x0 -= 3; r.x1 += 3; r.y0 -= 3; }
-      placed.push(r);
-      chosen.push(c);
-      count++;
+      placed[placedLen++] = r;
+      chosen[chosenLen++] = c;
     }
-    for (const c of chosen) { const s = slotOf.get(c.a.id); if (s) s.used = true; }
-    slotOf.forEach(dropUnused);
+    for (let i = 0; i < chosenLen; i++) { const s = slotOf.get(chosen[i].a.id); if (s) s.used = true; }
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s.used && s.id >= 0) { slotOf.delete(s.id); s.id = -1; }
+    }
     let free = 0, whySeen = false;
-    for (const c of chosen) {
+    for (let i = 0; i < chosenLen; i++) {
+      const c = chosen[i];
       let s = slotOf.get(c.a.id);
       if (!s) {
         while (free < slots.length && slots[free].used) free++;
@@ -453,47 +492,51 @@ export function createLabels(container: HTMLElement) {
         s = slots[free]; s.used = true; s.id = -1; slotOf.set(c.a.id, s);
       }
       const a = c.a, chimp = a.chimp;
-      const [verb, cat, toVerb] = ACTION[chimp.action] ?? ['—', 'rest', '—'];
       let isAlpha = false;
-      for (const t of world.troops) if (t.id === chimp.troopId) { isAlpha = t.alphaId === chimp.id && chimp.alive; break; }
-      const rank = isAlpha ? 'α' : chimp.rankOrder > 0 ? `#${chimp.rankOrder}` : '';
+      for (let ti = 0; ti < troopsLen; ti++) if (troops[ti].id === chimp.troopId) { isAlpha = troops[ti].alphaId === chimp.id && chimp.alive; break; }
+      const ro = chimp.rankOrder;
+      const rank = isAlpha ? 'α' : ro > 0 ? (ro < RANK_STR.length ? RANK_STR[ro] : `#${ro}`) : '';
       const vocal = c.detail && chimp.vocal && (chimp.vocalUntil ?? 0) >= world.time ? chimp.vocal : '';
       const act = c.detail ? chimp.action : '';
-      // The spark marks an animal the decision loop asks about: none while the rules decide for everyone (policy off).
-      const sel = a === focal, model = chimp.controller === 'model' && world.modelPolicy.mode !== 'off';
+      const sel = a === focal, model = chimp.controller === 'model' && modelOn;
       const wy = c.detail && way ? way(a) : Way.none, soon = wy !== Way.none;
       const why = sel && chimp.alive ? chimp.reason ?? '' : '';
       if (why) {
         whySeen = true;
-        const moved = whyOwner !== s || s.id !== chimp.id;   // another label, or this slot now names another animal
+        const moved = whyOwner !== s || s.id !== chimp.id;
         if (whyOwner !== s) { whyOwner?.el.classList.remove('why'); s.el.appendChild(whyEl); s.el.classList.add('why'); whyOwner = s; }
-        if (why$ !== why && (moved || frame.elapsed - whyAt >= WHY_EVERY)) { why$ = why; whyAt = frame.elapsed; whyEl.textContent = why; }
+        if (why$ !== why && (moved || now - ST[6] >= WHY_EVERY)) { why$ = why; ST[6] = now; whyEl.textContent = why; }
       }
       if (s.id !== chimp.id || s.name$ !== chimp.name || s.color !== a.troopColor || s.rank$ !== rank || s.act$ !== act || s.vocal !== vocal || s.sel !== sel || s.model !== model || s.way !== wy) {
+        const info = ACTION[chimp.action] ?? FALLBACK_ACT;
         s.id = chimp.id; s.name$ = chimp.name; s.color = a.troopColor; s.rank$ = rank; s.act$ = act; s.vocal = vocal; s.sel = sel; s.model = model; s.way = wy;
         s.chip.style.background = a.troopColor;
         s.name.textContent = chimp.name;
         s.rank.textContent = rank;
         s.rank.className = isAlpha ? 'crl-rank alpha' : 'crl-rank';
         s.rank.style.display = rank ? '' : 'none';
-        s.act.innerHTML = c.detail ? `<svg viewBox="0 0 12 12">${CAT_ICON[cat]}</svg><span>${soon ? `<i>${WAY_WORDS[wy]}</i> ${wayVerb(chimp.action, wy, toVerb)}` : verb}</span>` : '';
+        s.act.innerHTML = c.detail ? `<svg viewBox="0 0 12 12">${CAT_ICON[info[1]]}</svg><span>${soon ? `<i>${WAY_WORDS[wy]}</i> ${wayVerb(chimp.action, wy, info[2])}` : info[0]}</span>` : '';
         s.act.className = soon ? 'crl-act soon' : 'crl-act';
         s.voc.innerHTML = vocal ? `<svg viewBox="0 0 12 12" fill="none" stroke-width="1.3" stroke-linecap="round"><path d="M3 4.5v3M5.5 3v6M8 2v8M10.5 4v4"/></svg>${CALL_TEXT[vocal as CallKind]}` : '';
         s.el.classList.toggle('sel', sel);
         s.el.classList.toggle('model', model);
       }
-      // Pulse when a model decision has just landed.
-      const pk = pulse(a.id, frame.elapsed);
-      if (pk > 0.9 && frame.elapsed - s.pulseAt > 1) { const el = s.el; s.pulseAt = frame.elapsed; el.classList.remove('pulse'); el.classList.add('pulse'); window.setTimeout(() => el.classList.remove('pulse'), 1150); }
+      if ((chimp.decisionVersion ?? 0) > 0) {
+        const pk = pulse(a.id, now);
+        if (pk > 0.9 && now - s.pulseAt > 1) { const el = s.el; s.pulseAt = now; el.classList.remove('pulse'); el.classList.add('pulse'); window.setTimeout(() => el.classList.remove('pulse'), 1150); }
+      }
       const hov = frame.hoverId !== undefined && a === hovered;
       if (hov !== s.hov) { s.hov = hov; s.el.classList.toggle('hov', hov); }
       const dimmed = frame.highlightTroopId != null && chimp.troopId !== frame.highlightTroopId;
-      place(s, c.x, c.y - 8, dimmed && !hov ? 0.35 : c.pri >= 40 ? 1 : 0.86);
+      PLACE_IN[0] = c.x; PLACE_IN[1] = c.y - 8; PLACE_IN[2] = dimmed && !hov ? 0.35 : c.pri >= 40 ? 1 : 0.86;
+      placeAt(s);
       if (!s.visible) { s.el.style.display = ''; s.visible = true; }
     }
-    // No label for the selected animal this frame (off screen, dead, nobody selected): the reason line leaves the overlay.
     if (!whySeen && whyOwner) { whyOwner.el.classList.remove('why'); whyEl.remove(); whyOwner = null; why$ = ''; }
-    for (const s of slots) if (!s.used && s.visible) { s.el.style.display = 'none'; s.visible = false; s.id = -1; }
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s.used && s.visible) { s.el.style.display = 'none'; s.visible = false; s.id = -1; }
+    }
   }
   /** Chimp id whose label hit box (at least 32 px tall, padded) contains (x, y) in container CSS px, else −1. Labels
    * never take pointer events themselves (drag and wheel must reach the canvas), so the scene asks here on a click. */
@@ -513,7 +556,7 @@ export function createLabels(container: HTMLElement) {
     dispose() {
       container.removeEventListener('pointermove', onMove); container.removeEventListener('pointerleave', onLeave);
       window.removeEventListener('scroll', readOrigin, { capture: true });
-      sizeObserver.disconnect(); originObserver.disconnect(); window.clearTimeout(occTimer); root.remove();
+      sizeObserver.disconnect(); originObserver.disconnect(); window.clearTimeout(ST[5]); root.remove();
     },
   };
 }

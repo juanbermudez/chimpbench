@@ -56,7 +56,6 @@ export function stepCling(s: ClingState, slot: number, yaw: number, pitch: numbe
   const o = slot * 3, lag = s.lag, rate = s.rate, ref = s.ref;
   if (!s.live[slot]) { s.live[slot] = 1; lag[o] = lag[o + 1] = lag[o + 2] = 0; rate[o] = rate[o + 1] = rate[o + 2] = 0; }
   else {
-    // Each delta wrapped to −π..π inline (a number handed to a helper V8 does not inline is boxed).
     const dy = yaw - ref[o], dp = pitch - ref[o + 1], dr = roll - ref[o + 2];
     lag[o] -= dy - TAU * Math.floor((dy + Math.PI) * INV_TAU);
     lag[o + 1] -= dp - TAU * Math.floor((dp + Math.PI) * INV_TAU);
@@ -72,7 +71,32 @@ export function stepCling(s: ClingState, slot: number, yaw: number, pitch: numbe
     }
   }
   for (let k = o; k < o + 3; k++) {
-    // At the clamp the infant is carried round: the lag stops there and loses the rate that pushed it out.
+    if (lag[k] > CLAMP) { lag[k] = CLAMP; if (rate[k] > 0) rate[k] = 0; }
+    else if (lag[k] < -CLAMP) { lag[k] = -CLAMP; if (rate[k] < 0) rate[k] = 0; }
+  }
+  s.out[o] = yaw + lag[o]; s.out[o + 1] = pitch + lag[o + 1]; s.out[o + 2] = roll + lag[o + 2];
+}
+/** Allocation-free stepCling reading [yaw, pitch, roll, dt] from args[0..3] (GP-1). */
+export function stepClingAt(s: ClingState, slot: number, args: Float64Array): void {
+  const yaw = args[0], pitch = args[1], roll = args[2], dt = args[3];
+  const o = slot * 3, lag = s.lag, rate = s.rate, ref = s.ref;
+  if (!s.live[slot]) { s.live[slot] = 1; lag[o] = lag[o + 1] = lag[o + 2] = 0; rate[o] = rate[o + 1] = rate[o + 2] = 0; }
+  else {
+    const dy = yaw - ref[o], dp = pitch - ref[o + 1], dr = roll - ref[o + 2];
+    lag[o] -= dy - TAU * Math.floor((dy + Math.PI) * INV_TAU);
+    lag[o + 1] -= dp - TAU * Math.floor((dp + Math.PI) * INV_TAU);
+    lag[o + 2] -= dr - TAU * Math.floor((dr + Math.PI) * INV_TAU);
+  }
+  ref[o] = yaw; ref[o + 1] = pitch; ref[o + 2] = roll;
+  if (dt > 0) {
+    const e = Math.exp(-DECAY * dt), c = Math.cos(OMEGA_D * dt), sn = Math.sin(OMEGA_D * dt);
+    for (let k = o; k < o + 3; k++) {
+      const x0 = lag[k], v0 = rate[k], b = (v0 + DECAY * x0) / OMEGA_D;
+      lag[k] = e * (x0 * c + b * sn);
+      rate[k] = e * ((v0 + DECAY * x0) * c - x0 * OMEGA_D * sn) - DECAY * lag[k];
+    }
+  }
+  for (let k = o; k < o + 3; k++) {
     if (lag[k] > CLAMP) { lag[k] = CLAMP; if (rate[k] > 0) rate[k] = 0; }
     else if (lag[k] < -CLAMP) { lag[k] = -CLAMP; if (rate[k] < 0) rate[k] = 0; }
   }
@@ -84,10 +108,15 @@ export function stepCling(s: ClingState, slot: number, yaw: number, pitch: numbe
  * at the seat anchor (ax, ay, az). World metres; written to out[o..o+2]. The root stays within |anchor − grip| · lag of
  * the anchor.
  */
-export function clingRoot(ax: number, ay: number, az: number, gx: number, gy: number, gz: number, lagYaw: number, out: Float64Array | Float32Array, o = 0): void {
+export function clingRoot(ax: number, ay: number, az: number, gx: number, _gy: number, gz: number, lagYaw: number, out: Float64Array | Float32Array, o = 0): void {
   const c = Math.cos(lagYaw), sn = Math.sin(lagYaw), dx = ax - gx, dz = az - gz;
   // Rotation about +Y (yaw): x' = x cos + z sin, z' = −x sin + z cos.
   out[o] = gx + dx * c + dz * sn; out[o + 1] = ay; out[o + 2] = gz - dx * sn + dz * c;
+}
+/** Allocation-free clingRoot reading [ax, ay, az, gx, gy, gz, lagYaw] from args[0..6] (GP-1). */
+export function clingRootAt(args: Float64Array, out: Float64Array | Float32Array, o = 0): void {
+  const lagYaw = args[6], c = Math.cos(lagYaw), sn = Math.sin(lagYaw), dx = args[0] - args[3], dz = args[2] - args[5];
+  out[o] = args[3] + dx * c + dz * sn; out[o + 1] = args[1]; out[o + 2] = args[5] - dx * sn + dz * c;
 }
 
 /**
@@ -103,12 +132,28 @@ export function furTarget(hx: number, hy: number, hz: number, ax: number, ay: nu
   const px = ax + ux * t, py = ay + uy * t, pz = az + uz * t;
   let rx = hx - px, ry = hy - py, rz = hz - pz, rl = Math.sqrt(rx * rx + ry * ry + rz * rz);
   if (rl < 1e-9) {
-    // On the axis: out along the given side, made perpendicular to the axis.
     rx = sideX; ry = 0; rz = sideZ;
     if (L2 > 1e-12) { const d = (rx * ux + rz * uz) / L2; rx -= ux * d; ry -= uy * d; rz -= uz * d; }
     rl = Math.sqrt(rx * rx + ry * ry + rz * rz);
     if (rl < 1e-9) { rx = 1; ry = 0; rz = 0; rl = 1; }
   }
   const R = FUR_K * motherSize / rl;
+  out[o] = px + rx * R; out[o + 1] = py + ry * R; out[o + 2] = pz + rz * R;
+}
+/** Allocation-free furTarget reading [hx,hy,hz, ax,ay,az, bx,by,bz, motherSize, sideX, sideZ] from args[0..11] (GP-1). */
+export function furTargetAt(args: Float64Array, out: Float64Array | Float32Array, o = 0): void {
+  const hx = args[0], hy = args[1], hz = args[2], ax = args[3], ay = args[4], az = args[5];
+  const ux = args[6] - ax, uy = args[7] - ay, uz = args[8] - az, L2 = ux * ux + uy * uy + uz * uz;
+  let t = L2 > 1e-12 ? ((hx - ax) * ux + (hy - ay) * uy + (hz - az) * uz) / L2 : 0;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const px = ax + ux * t, py = ay + uy * t, pz = az + uz * t;
+  let rx = hx - px, ry = hy - py, rz = hz - pz, rl = Math.sqrt(rx * rx + ry * ry + rz * rz);
+  if (rl < 1e-9) {
+    rx = args[10]; ry = 0; rz = args[11];
+    if (L2 > 1e-12) { const d = (rx * ux + rz * uz) / L2; rx -= ux * d; ry -= uy * d; rz -= uz * d; }
+    rl = Math.sqrt(rx * rx + ry * ry + rz * rz);
+    if (rl < 1e-9) { rx = 1; ry = 0; rz = 0; rl = 1; }
+  }
+  const R = FUR_K * args[9] / rl;
   out[o] = px + rx * R; out[o + 1] = py + ry * R; out[o + 2] = pz + rz * R;
 }

@@ -14,9 +14,8 @@
 // pushWake, ...) are for tests and rare sources. Masses are render-only and never reach the simulation. No record
 // holding NaN or Infinity is ever published: it would reach WGSL.
 //
-// Types come from the WebGPU environment stand-in until the environment lane lands env/env-contract.ts with the same
-// E/1.1 definitions; only the import below changes then.
-import type { KineticSnapshot, SupportLoads } from '../webgpu/env-bridge-stub';
+// Types come from the locked environment contract (E/1.1 section 3).
+import type { KineticSnapshot, SupportLoads } from '../env/env-contract';
 import { POINT } from '../env/camera-rules';
 import type { Morph } from './rig';
 

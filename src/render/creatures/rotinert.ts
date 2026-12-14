@@ -13,9 +13,10 @@
 // mask has one bit per bone (bone b: mask[b >> 5] bit b & 31).
 import { BONE_COUNT } from './rig';
 
+const K_ROT_MIN = 0.5, K_ROT_STRIDE = 10, K_BONES = BONE_COUNT;
 /** Offsets above this angle (rad) blend as rotation vectors. */
-export const ROT_INERT_MIN = 0.5;
-export const ROT_STRIDE = 10;
+export const ROT_INERT_MIN = K_ROT_MIN;
+export const ROT_STRIDE = K_ROT_STRIDE;
 
 export interface RotInertia {
   readonly offsets: Float32Array;
@@ -34,7 +35,6 @@ export function rotActive(st: RotInertia): boolean { return (st.mask[0] | st.mas
 
 // Scratch (doubles): [0..3] q old, [4..7] q new, [8..11] offset, [12..15] probe, [16..19] work, [20..22] Euler angles.
 const S = new Float64Array(24);
-const COEF = new Float64Array(7);
 
 /** S[o..o+3] = eulerToQuat of the angles a[ai..ai+2] (array input, so no double crosses the call). */
 function eulerS(o: number, a: Float32Array | Float64Array, ai: number) {
@@ -56,31 +56,6 @@ function conjMulS(o: number, a: number, b: number) {
   S[o + 3] = aw * bw - ax * bx - ay * by - az * bz;
 }
 
-/**
- * Quintic of secondary.ts inertCoeffs (same arithmetic, same rules: the velocity never pushes the offset away from
- * zero, and the duration shortens so a fast approach cannot overshoot), written to out[o..o+6] from COEF inputs
- * COEF[0] = x0, COEF[1] = v0, COEF[2] = duration. Kept here so no double crosses a call.
- */
-function quinticAt(out: Float32Array, o: number) {
-  const x0 = COEF[0], v0 = COEF[1], t1 = COEF[2];
-  const sgn = x0 < 0 ? -1 : 1;
-  const x = x0 * sgn;
-  let v = v0 * sgn;
-  if (v > 0) v = 0;
-  let T = t1;
-  if (v < 0) T = Math.min(T, -5 * x / v);
-  if (!(T > 1e-4) || x < 1e-7) { for (let k = 0; k < 7; k++) out[o + k] = 0; return; }
-  const T2 = T * T, T3 = T2 * T;
-  const a = (-8 * v * T - 20 * x) / T2;
-  out[o] = sgn * -(a * T2 + 6 * v * T + 12 * x) / (2 * T3 * T2);
-  out[o + 1] = sgn * (3 * a * T2 + 16 * v * T + 30 * x) / (2 * T2 * T2);
-  out[o + 2] = sgn * -(3 * a * T2 + 12 * v * T + 20 * x) / (2 * T3);
-  out[o + 3] = sgn * a / 2;
-  out[o + 4] = sgn * v;
-  out[o + 5] = sgn * x;
-  out[o + 6] = T;
-}
-
 const PROBE_H = 1e-3;
 
 /**
@@ -93,9 +68,9 @@ export function startRotInertia(st: RotInertia, src: Float32Array, srcVel: Float
   const off = st.offsets;
   st.mask[0] = st.mask[1] = 0;
   let end = 0;
-  for (let b = 0; b < BONE_COUNT; b++) {
-    const i = b * 3, o = b * ROT_STRIDE;
-    for (let k = 0; k < ROT_STRIDE; k++) off[o + k] = 0;
+  for (let b = 0; b < K_BONES; b++) {
+    const i = b * 3, o = b * K_ROT_STRIDE;
+    for (let k = 0; k < K_ROT_STRIDE; k++) off[o + k] = 0;
     if (skip && (skip[i] || skip[i + 1] || skip[i + 2])) continue;
     eulerS(0, src, i);
     eulerS(4, dst, i);
@@ -103,7 +78,7 @@ export function startRotInertia(st: RotInertia, src: Float32Array, srcVel: Float
     if (S[11] < 0) { S[8] = -S[8]; S[9] = -S[9]; S[10] = -S[10]; S[11] = -S[11]; }
     const sn = Math.sqrt(S[8] * S[8] + S[9] * S[9] + S[10] * S[10]);
     const angle = 2 * Math.atan2(sn, S[11]);
-    if (!(angle > ROT_INERT_MIN)) continue;
+    if (!(angle > K_ROT_MIN)) continue;
     const ax = S[8] / sn, ay = S[9] / sn, az = S[10] / sn;
     // Offset velocity along the axis: where the old pose is a moment later, measured about the same axis (the part
     // of its angular velocity off the axis is dropped; the Euler path would drop none of it but leave the arc).
@@ -113,8 +88,24 @@ export function startRotInertia(st: RotInertia, src: Float32Array, srcVel: Float
     if (S[12] * S[8] + S[13] * S[9] + S[14] * S[10] + S[15] * S[11] < 0) { S[12] = -S[12]; S[13] = -S[13]; S[14] = -S[14]; S[15] = -S[15]; }
     const angle2 = 2 * Math.atan2(S[12] * ax + S[13] * ay + S[14] * az, S[15]);
     off[o] = ax; off[o + 1] = ay; off[o + 2] = az;
-    COEF[0] = angle; COEF[1] = (angle2 - angle) / PROBE_H; COEF[2] = duration;
-    quinticAt(off, o + 3);
+    // Inline quintic of secondary.ts inertCoeffs so no helper float-boxes on cold transitions (GP-1).
+    const qx0 = angle, qv0 = (angle2 - angle) / PROBE_H;
+    const sgn = qx0 < 0 ? -1 : 1, x = qx0 * sgn;
+    let v = qv0 * sgn;
+    if (v > 0) v = 0;
+    let T = duration;
+    if (v < 0) { const tCap = -5 * x / v; if (tCap < T) T = tCap; }
+    const qo = o + 3;
+    if (T > 1e-4 && x >= 1e-7) {
+      const T2 = T * T, T3 = T2 * T, a = (-8 * v * T - 20 * x) / T2;
+      off[qo] = sgn * -(a * T2 + 6 * v * T + 12 * x) / (2 * T3 * T2);
+      off[qo + 1] = sgn * (3 * a * T2 + 16 * v * T + 30 * x) / (2 * T2 * T2);
+      off[qo + 2] = sgn * -(3 * a * T2 + 12 * v * T + 20 * x) / (2 * T3);
+      off[qo + 3] = sgn * a / 2;
+      off[qo + 4] = sgn * v;
+      off[qo + 5] = sgn * x;
+      off[qo + 6] = T;
+    }
     if (off[o + 9] <= 0) continue;
     st.mask[b >> 5] |= 1 << (b & 31);
     if (skip) skip[i] = skip[i + 1] = skip[i + 2] = 1;
@@ -129,10 +120,16 @@ export function stepRotInertia(st: RotInertia, dt: number): boolean {
   if (st.t >= st.end) { st.mask[0] = st.mask[1] = 0; return false; }
   return (st.mask[0] | st.mask[1]) !== 0;
 }
+/** Allocation-free stepRotInertia reading dt from dtArr[dtIdx] (GP-1). */
+export function stepRotInertiaAt(st: RotInertia, dtArr: Float64Array, dtIdx: number): boolean {
+  st.t += dtArr[dtIdx];
+  if (st.t >= st.end) { st.mask[0] = st.mask[1] = 0; return false; }
+  return (st.mask[0] | st.mask[1]) !== 0;
+}
 
 /** Offset angle of bone b at the current time into S[16]; 0 past its end. */
 function angleS(st: RotInertia, b: number) {
-  const c = st.offsets, o = b * ROT_STRIDE + 3, t = st.t;
+  const c = st.offsets, o = b * K_ROT_STRIDE + 3, t = st.t;
   S[16] = t >= c[o + 6] ? 0 : ((((c[o] * t + c[o + 1]) * t + c[o + 2]) * t + c[o + 3]) * t + c[o + 4]) * t + c[o + 5];
 }
 
@@ -162,9 +159,9 @@ export function applyRotInertia(st: RotInertia, lq: Float32Array): void {
  */
 export function applyRotInertiaEuler(st: RotInertia, v: Float32Array): void {
   if ((st.mask[0] | st.mask[1]) === 0) return;
-  for (let b = 0; b < BONE_COUNT; b++) {
+  for (let b = 0; b < K_BONES; b++) {
     if (!(st.mask[b >> 5] & (1 << (b & 31)))) continue;
-    const i = b * 3, o = b * ROT_STRIDE;
+    const i = b * 3, o = b * K_ROT_STRIDE;
     angleS(st, b);
     eulerS(4, v, i);
     const h = S[16] * 0.5, sh = Math.sin(h);

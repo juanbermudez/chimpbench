@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import type { World } from '../../types';
 import type { Anim, CreatureContext, CreatureFrame } from '../creatures';
-import { hash01, smoothstep, clamp, damp, preToneMapped, vividColor } from './util';
+import { hash01, smoothstep, preToneMapped, vividColor } from './util';
 import { hyp2 } from '../fastmath';
 import { phaseCode } from './patrol';
 
@@ -100,16 +100,20 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
   links.frustumCulled = false; links.renderOrder = 15;
   group.add(links);
 
-  const M = new THREE.Matrix4(), P = new THREE.Vector3(), S = new THREE.Vector3(), Qh = new THREE.Quaternion(), N = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0);
   const col = new THREE.Color();
   const KIN = new THREE.Color('#ff7fa6'), ALLY = new THREE.Color('#ffc233'), BOND = new THREE.Color('#3fd6c2');
-  let mode = 1;
+  // Mutable closure scalars in a typed array (0:mode, 1:bondCount, 2:bondAt, 3:partyAt, 4:partyVerts) so writes never box (GP-1).
+  const SN = new Float64Array(5);
+  SN[0] = 1; SN[2] = -1; SN[3] = -1;
   const pulses = Array.from({ length: CAP }, () => ({ id: -1, version: 0, at: -99 }));
   const seen = new Uint8Array(CAP * CAP);
   const bondCache = Array.from({ length: CAP * 3 + 5 }, () => ({ a: -1, b: -1, w: 0, kind: 0 }));
-  let bondCount = 0, bondAt = -1, partyAt = -1, partyVerts = 0;
+  // Cached ground query per slot (lastX, lastZ, lastY, nx, ny, nz) for discs without a live supportPlane.
+  const discCache = new Float64Array(CAP * 6);
+  discCache.fill(NaN);
   function refreshBonds(list: Anim[], selectedId: number | null) {
-    seen.fill(0); bondCount = 0;
+    seen.fill(0);
+    let bc = 0;
     for (let i = 0; i < list.length; i++) {
       const a = list[i], c = a.chimp, selected = c.id === selectedId;
       if (!a.visible || !c.alive) continue;
@@ -124,10 +128,11 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
         }
         if (!target) break;
         seen[a.slot * CAP + target.slot] = seen[target.slot * CAP + a.slot] = 1;
-        const b = bondCache[bondCount++];
-        b.a = a.id; b.b = target.id; b.w = Math.min(1, best); b.kind = kind;
+        const b = bondCache[bc++];
+        b.a = a.id; b.b = target.id; b.w = best < 1 ? best : 1; b.kind = kind;
       }
     }
+    SN[1] = bc;
   }
 
   function updateParties(world: World, anims: Map<number, Anim>, frame: CreatureFrame) {
@@ -136,11 +141,14 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
       const p = world.parties[entryIndex];
       if (count >= MAX_PARTIES || !p.members || p.members.length < 2) continue;
       let sx = 0, sz = 0, n = 0, size = 1.4;
-      for (const id of p.members) { const a = anims.get(id); if (!a || !a.chimp.alive) continue; sx += a.bx; sz += a.bz; n++; size = Math.max(size, a.morph.size); }
+      for (let mi = 0; mi < p.members.length; mi++) { const a = anims.get(p.members[mi]); if (!a || !a.chimp.alive) continue; sx += a.bx; sz += a.bz; n++; if (a.morph.size > size) size = a.morph.size; }
       if (n < 2) continue;
       const cx = sx / n, cz = sz / n;
       let r = 0;
-      for (const id of p.members) { const a = anims.get(id); if (a && a.chimp.alive) r = Math.max(r, hyp2(a.bx - cx, a.bz - cz)); }
+      for (let mi = 0; mi < p.members.length; mi++) {
+        const a = anims.get(p.members[mi]);
+        if (a && a.chimp.alive) { const dx = a.bx - cx, dz = a.bz - cz, d = Math.sqrt(dx * dx + dz * dz); if (d > r) r = d; }
+      }
       const row = partyPool[count];
       row.id = p.id; row.troopId = p.troopId; row.kind = p.kind; row.count = n; row.x = cx; row.y = ctx.groundHeight(cx, cz); row.z = cz;
       row.r = r + 1.2 * size + 0.8; row.color = '#cccccc'; row.phase = p.patrolPhase; row.file = phaseCode(p.patrolPhase) ? p.members : undefined;
@@ -191,36 +199,75 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     return v;
   }
 
-  function update(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>, dt: number) {
+  function updateDiscs(frame: CreatureFrame, animList: Anim[], dt: number) {
     const world = ctx.world;
-    mode = damp(mode, frame.closeView ? 0 : 1, 3, dt);
+    const modeTgt = frame.closeView ? 0 : 1;
+    const mode = SN[0] + (modeTgt - SN[0]) * (1 - Math.exp(-3 * dt));
+    SN[0] = mode;
     discUniforms.uMode.value = mode;
     let n = 0;
     const discA = aDisc.array as Float32Array;
+    const im = discs.instanceMatrix.array as Float32Array;
+    const ic = discs.instanceColor ? discs.instanceColor.array as Float32Array : null;
+    const elapsed = frame.elapsed, hl = frame.highlightTroopId, closeView = frame.closeView, modelModeOn = world.modelPolicy.mode !== 'off';
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       const c = a.chimp;
-      // Decision pulse when a model decision lands (decisionSource 'decide' and a new decisionVersion).
       const pulse = pulses[a.slot];
-      if (pulse.id !== a.id) { pulse.id = a.id; pulse.version = c.decisionVersion ?? 0; pulse.at = -99; }
-      if ((c.decisionVersion ?? 0) !== pulse.version) { pulse.version = c.decisionVersion ?? 0; if (c.decisionSource === 'decide') pulse.at = frame.elapsed; }
+      const dv = c.decisionVersion ?? 0;
+      if (pulse.id !== a.id) { pulse.id = a.id; pulse.version = dv; pulse.at = -99; }
+      if (dv !== pulse.version) { pulse.version = dv; if (c.decisionSource === 'decide') pulse.at = elapsed; }
       if (!a.visible || a.carry !== 0 || n >= CAP || !c.alive) continue;
       const s = a.morph.size;
-      const y = a.elevated > 0.5 ? a.by + 0.02 : ctx.groundHeight(a.bx, a.bz) + 0.06;
-      const e = 0.6;
-      N.set(ctx.groundHeight(a.bx - e, a.bz) - ctx.groundHeight(a.bx + e, a.bz), 2 * e, ctx.groundHeight(a.bx, a.bz - e) - ctx.groundHeight(a.bx, a.bz + e)).normalize();
-      Qh.setFromUnitVectors(UP, N);
-      const upp = s / Math.max(1, a.px);
-      const r = frame.closeView ? Math.max(0.5 * s, 0.5) : Math.max(0.6 * s, 12 * upp);
-      P.set(a.bx, y, a.bz); S.set(r, 1, r);
-      M.compose(P, Qh, S);
-      discs.setMatrixAt(n, M);
+      let y: number, nx: number, ny: number, nz: number;
+      if (a.elevated <= 0.5 && a.cc && a.cc.epoch >= 0) {
+        y = a.planeG + 0.06;
+        // Direct YXZ Euler rotation of (0, 1, 0) without Euler/applyEuler allocation.
+        const sp = Math.sin(a.planePitch), cp = Math.cos(a.planePitch);
+        const sy = Math.sin(a.heading), cy = Math.cos(a.heading);
+        const sr = Math.sin(a.planeRoll), cr = Math.cos(a.planeRoll);
+        nx = sy * sp * cr - cy * sr; ny = cp * cr; nz = cy * sp * cr + sy * sr;
+      } else {
+        const dc = a.slot * 6;
+        if (discCache[dc] !== a.bx || discCache[dc + 1] !== a.bz) {
+          const e = 0.6;
+          discCache[dc] = a.bx; discCache[dc + 1] = a.bz;
+          discCache[dc + 2] = ctx.groundHeight(a.bx, a.bz);
+          const gx = ctx.groundHeight(a.bx - e, a.bz) - ctx.groundHeight(a.bx + e, a.bz);
+          const gy = 2 * e;
+          const gz = ctx.groundHeight(a.bx, a.bz - e) - ctx.groundHeight(a.bx, a.bz + e);
+          const gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
+          nx = gx / gl; ny = gy / gl; nz = gz / gl;
+          discCache[dc + 3] = nx; discCache[dc + 4] = ny; discCache[dc + 5] = nz;
+        } else {
+          nx = discCache[dc + 3]; ny = discCache[dc + 4]; nz = discCache[dc + 5];
+        }
+        y = a.elevated > 0.5 ? a.by + 0.02 : discCache[dc + 2] + 0.06;
+      }
+      // Inline setFromUnitVectors((0,1,0), N) + compose(P, Qh, (r, 1, r)) directly into instanceMatrix (GP-1).
+      let qx: number, qy: number, qz: number, qw: number;
+      if (ny < -0.999999) { qx = 1; qy = 0; qz = 0; qw = 0; }
+      else {
+        const w0 = 1 + ny, ql = Math.sqrt(nz * nz + nx * nx + w0 * w0) || 1;
+        qx = nz / ql; qy = 0; qz = -nx / ql; qw = w0 / ql;
+      }
+      const px = a.px > 1 ? a.px : 1, upp = s / px;
+      const r0 = closeView ? 0.5 * s : 0.6 * s, r1 = closeView ? 0.5 : 12 * upp;
+      const r = r0 > r1 ? r0 : r1;
+      const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+      const xx = qx * x2, xy = qx * y2, xz = qx * z2, yy = qy * y2, yz = qy * z2, zz = qz * z2;
+      const wx = qw * x2, wy = qw * y2, wz = qw * z2;
+      const mo = n * 16;
+      im[mo] = (1 - (yy + zz)) * r; im[mo + 1] = (xy + wz) * r; im[mo + 2] = (xz - wy) * r; im[mo + 3] = 0;
+      im[mo + 4] = xy - wz; im[mo + 5] = 1 - (xx + zz); im[mo + 6] = yz + wx; im[mo + 7] = 0;
+      im[mo + 8] = (xz + wy) * r; im[mo + 9] = (yz - wx) * r; im[mo + 10] = (1 - (xx + yy)) * r; im[mo + 11] = 0;
+      im[mo + 12] = a.bx; im[mo + 13] = y; im[mo + 14] = a.bz; im[mo + 15] = 1;
       vividColor(a.troopColor, col);
-      discs.setColorAt(n, col);
-      const hl = frame.highlightTroopId;
+      if (ic) { ic[n * 3] = col.r; ic[n * 3 + 1] = col.g; ic[n * 3 + 2] = col.b; } else discs.setColorAt(n, col);
       const focus = hl == null ? 1 : c.troopId === hl ? 1.2 : 0.25;
-      const model = c.controller === 'model' && world.modelPolicy.mode !== 'off' ? 1 : 0;   // as the name tag's spark (labels.ts)
-      const pk = clamp(1 - (frame.elapsed - pulse.at) / 1.2, 0, 1);
+      const model = c.controller === 'model' && modelModeOn ? 1 : 0;
+      const pkRaw = 1 - (elapsed - pulse.at) / 1.2;
+      const pk = pkRaw < 0 ? 0 : pkRaw > 1 ? 1 : pkRaw;
       discA[n * 4] = (0.2 + 0.8 * mode + (model ? 0.35 : 0) * (1 - mode)) * focus * (1 - a.fade);
       discA[n * 4 + 1] = model; discA[n * 4 + 2] = pk; discA[n * 4 + 3] = 0;
       n++;
@@ -230,31 +277,29 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     if (discs.instanceColor) discs.instanceColor.needsUpdate = true;
     aDisc.needsUpdate = true;
     discsX.visible = mode > 0.05;
-
-    // Party outlines (RTS only).
+  }
+  function updatePartyMesh(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>) {
+    const world = ctx.world, mode = SN[0], elapsed = frame.elapsed, hl = frame.highlightTroopId;
     partyMesh.visible = mode > 0.05;
-    const rebuild = frame.elapsed - partyAt > 0.2 || partyAt < 0;
-    if (rebuild) { updateParties(world, anims, frame); partyAt = frame.elapsed; }
-    let v = partyVerts;
-    // World units per pixel from any visible animal, so ribbons stay ~2 px wide at every zoom.
+    const rebuild = elapsed - SN[3] > 0.2 || SN[3] < 0;
+    if (!rebuild) return;
+    updateParties(world, anims, frame); SN[3] = elapsed;
     let upp = 0.1;
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       if (a.visible && a.px > 0) { upp = a.morph.size / a.px; break; }
     }
-    if (rebuild) v = 0;
-    if (partyMesh.visible && rebuild) for (let entryIndex = 0; entryIndex < parties.length; entryIndex++) {
+    let v = 0;
+    if (partyMesh.visible) for (let entryIndex = 0; entryIndex < parties.length; entryIndex++) {
       const p = parties[entryIndex];
-      if (p.file) { vividColor(p.color, col); const hl = frame.highlightTroopId; v = fileLine(p.file, anims, v, 0.6 * mode * (hl == null || hl === p.troopId ? 1 : 0.3), 1.1 * upp); continue; }
-      if (p.r > 30) continue; // a scattered "party" is not a legible group: banner only
+      if (p.file) { vividColor(p.color, col); v = fileLine(p.file, anims, v, 0.6 * mode * (hl == null || hl === p.troopId ? 1 : 0.3), 1.1 * upp); continue; }
+      if (p.r > 30) continue;
       vividColor(p.color, col);
-      const hl = frame.highlightTroopId;
       const alpha = 0.6 * mode * (hl == null || hl === p.troopId ? 1 : 0.3);
       const w = 1.1 * upp;
       for (let i = 0; i < PARTY_SEG; i++) {
-        if (i % 2 === 1) continue; // dashes
+        if (i % 2 === 1) continue;
         const a0 = i / PARTY_SEG * Math.PI * 2, a1 = (i + 1) / PARTY_SEG * Math.PI * 2;
-        // Two triangles per dash: (a0 in, a0 out, a1 out), (a0 in, a1 out, a1 in); written in place, no temporaries.
         for (let k = 0; k < 6; k++) {
           const ang = k === 0 || k === 1 || k === 3 ? a0 : a1;
           const rr = k === 0 || k === 3 || k === 5 ? p.r - w : p.r + w;
@@ -265,28 +310,28 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
         v += 6;
       }
     }
-    if (rebuild) {
-      partyVerts = v;
-      partyGeo.setDrawRange(0, v);
-      partyGeo.attributes.position.needsUpdate = true; partyGeo.attributes.color.needsUpdate = true;
-    }
-
-    // Bond arcs.
+    SN[4] = v;
+    partyGeo.setDrawRange(0, v);
+    partyGeo.attributes.position.needsUpdate = true; partyGeo.attributes.color.needsUpdate = true;
+  }
+  function updateBonds(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>) {
     links.visible = frame.layers.social;
     if (!frame.layers.social) return;
-    if (frame.elapsed - bondAt > 0.4 || bondAt < 0) { refreshBonds(animList, frame.selectedId); bondAt = frame.elapsed; }
+    const elapsed = frame.elapsed;
+    if (elapsed - SN[2] > 0.4 || SN[2] < 0) { refreshBonds(animList, frame.selectedId); SN[2] = elapsed; }
     let ln = 0;
-    for (let idx = 0; idx < bondCount; idx++) {
+    const bc = SN[1];
+    for (let idx = 0; idx < bc; idx++) {
       const b = bondCache[idx];
       if (ln >= MAX_LINKS) break;
       const A = anims.get(b.a), Bn = anims.get(b.b);
       if (!A || !Bn || !A.visible || !Bn.visible) continue;
       const selected = frame.selectedId === b.a || frame.selectedId === b.b;
       const base = b.kind === 0 ? KIN : b.kind === 1 ? ALLY : BOND;
-      const d = hyp2(A.bx - Bn.bx, A.bz - Bn.bz);
+      const dx = A.bx - Bn.bx, dz = A.bz - Bn.bz, d = Math.sqrt(dx * dx + dz * dz);
       const maxD = selected ? 60 : 28;
       if (d > maxD) continue;
-      const lift = Math.min(4, 0.6 + d * 0.12);
+      const l0 = 0.6 + d * 0.12, lift = l0 < 4 ? l0 : 4;
       const alpha = (selected ? 0.95 : 0.5) * (0.45 + 0.55 * b.w) * (frame.selectedId != null && !selected ? 0.3 : 1) * (1 - d / maxD) ** 0.7;
       for (let i = 0; i < SEG; i++) {
         for (let k = 0; k < 2; k++) {
@@ -304,10 +349,16 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
     linkGeo.setDrawRange(0, ln * SEG * 2);
     linkGeo.attributes.position.needsUpdate = true; linkGeo.attributes.color.needsUpdate = true;
   }
+  function update(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>, dt: number) {
+    updateDiscs(frame, animList, dt); updatePartyMesh(frame, animList, anims); updateBonds(frame, animList, anims);
+  }
+  function updateAt(frame: CreatureFrame, animList: Anim[], anims: Map<number, Anim>, dtArr: Float64Array, dtIdx: number) {
+    updateDiscs(frame, animList, dtArr[dtIdx]); updatePartyMesh(frame, animList, anims); updateBonds(frame, animList, anims);
+  }
   return {
-    update, parties,
+    update, updateAt, parties,
     /** 0..1 decision pulse for an animal (label accent). */
-    pulse(id: number, elapsed: number) { for (let i = 0; i < CAP; i++) if (pulses[i].id === id) return clamp(1 - (elapsed - pulses[i].at) / 1.2, 0, 1); return 0; },
+    pulse(id: number, elapsed: number) { for (let i = 0; i < CAP; i++) if (pulses[i].id === id) { const r = 1 - (elapsed - pulses[i].at) / 1.2; return r < 0 ? 0 : r > 1 ? 1 : r; } return 0; },
     dispose() { parent.remove(group); discs.dispose(); disposables.forEach(d => d.dispose()); },
   };
 }
@@ -393,7 +444,8 @@ export function collectCues(world: World, list: readonly Anim[], anims: Readonly
     }
     if (cut || a.track.jumped) { c.previous = drawn - a.late; c.impact.pending = false; c.caller = false; c.roll.stamp = -1; }
     const old = c.snake;
-    resolveSnake(a, world, drawn - a.late, a.act === 'alarm' ? range : 15, ground);
+    if (world.stimuli.length > 0) resolveSnake(a, world, drawn - a.late, a.act === 'alarm' ? range : 15, ground);
+    else c.snake = -1;
     const call = a.chimp.alive && a.act === 'alarm' && c.snake >= 0;
     c.alarmT = call && c.caller && old === c.snake ? c.alarmT + dt : 0;
     c.caller = call;

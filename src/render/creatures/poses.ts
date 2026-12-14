@@ -7,10 +7,19 @@
 import type { CallKind, LifeStage, Mood } from '../../types';
 import type { Cues } from './social';
 import { ARM_ABDUCT, B, PI, LIMB, POSE_SIZE, bodyMass, createPose, blendPose, type Pose } from './rig';
-import { hyp2 } from '../fastmath';
 import { Listen, PatrolRole } from './patrol';
-import { CLIMB_BOB, CLIMB_CHEST_REST, PERCH, climbChestTarget, climbPull } from './perch';
-import { loadRoll, smoothstep, speedScale, stanceEnd, swingCurve, type SwingOffsets } from './gait';
+import { CLIMB_BOB, CLIMB_CHEST_REST, PERCH, climbPullAt } from './perch';
+import { stanceEndAt } from './gait';
+import { EAR_FLICK_RAD, earFlickStep } from './secondary';
+
+const K_ARM_ABDUCT = ARM_ABDUCT, K_CLIMB_BOB = CLIMB_BOB, K_CLIMB_REST = CLIMB_CHEST_REST, K_EAR_RAD = EAR_FLICK_RAD, K_POSE_SIZE = POSE_SIZE;
+const K_PI_ROOT = PI.root, K_PI_IK = PI.ik, K_PI_CONTACT = PI.contact, K_PI_GROUND = PI.ground, K_PI_MOUTH = PI.mouth, K_PI_FUNNEL = PI.funnel, K_PI_GRIN = PI.grin, K_PI_COVER = PI.upperTeethCover, K_PI_BRISTLE = PI.bristle, K_PI_EYES = PI.eyes, K_PI_LOOK = PI.look, K_PI_BROW = PI.brow, K_PI_PRESS = PI.press;
+const K_B_HIPS = B.hips, K_B_SPINE = B.spine, K_B_CHEST = B.chest, K_B_NECK = B.neck, K_B_HEAD = B.head;
+const K_B_CLAVL = B.clavL, K_B_CLAVR = B.clavR, K_B_UARML = B.uarmL, K_B_UARMR = B.uarmR, K_B_FARML = B.farmL, K_B_FARMR = B.farmR;
+const K_B_HANDL = B.handL, K_B_HANDR = B.handR, K_B_FINGL = B.fingL, K_B_FINGR = B.fingR, K_B_FINGL2 = B.fingL2, K_B_FINGR2 = B.fingR2;
+const K_B_FOOTL = B.footL, K_B_FOOTR = B.footR, K_B_TOEL = B.toeL, K_B_TOER = B.toeR;
+const K_B_EARL = B.earL, K_B_EARR = B.earR;
+const ST_ARGS = new Float64Array(3), CL_ARGS = new Float64Array(4);
 
 export const PROP = { none: 0, fruit: 1, meat: 2, branch: 3, sponge: 4, leaves: 5 } as const;
 
@@ -68,6 +77,9 @@ export interface PoseCtx {
    * drawn as before C2, bit for bit. The creature layer turns it on together with the contact pass that passes
    * stanceEnd's offset to gait.ts stepLock (the lock then pins the contact, not the wrist or ankle). */
   gaitV2?: boolean;
+  /** Optional (C2-D, GK-16): animal id, ear-flick schedule state (secondary.ts EF), output buffer [left, right] and
+   * monotonic clock (s) for earFlickStep. Absent: ear flicks are skipped. */
+  id?: number; ear?: Float64Array; earOut?: Float32Array; earTime?: number;
 }
 export type Clip = (w: Pw, c: PoseCtx) => void;
 
@@ -81,22 +93,31 @@ export class Pw {
   pose!: Pose; v!: Float32Array;
   // Render-only contact for this clip sample, outside the inertialized pose.
   combX = 0; combY = 0; hold = 0;
+  /** Unit body-space wrist/ankle offset from stanceEnd (dy, dz per limb) for stepLock; zero outside C2 gait. */
+  readonly endOff = new Float32Array(12);
+  /** Swing progress 0..1 per limb during C2 gait swing, −1 in stance or outside gait (for A2 replanSwing). */
+  readonly swingS = new Float32Array(4);
+  /** Current grooming site index (−1 when not grooming a body) and lift-off hop (unit lengths). */
+  groomSite = -1; groomHop = 0;
   bind(p: Pose) { this.pose = p; this.v = p.v; return this; }
   reset() {
     this.combX = this.combY = this.hold = 0;
+    this.endOff.fill(0);
+    this.swingS.fill(-1);
+    this.groomSite = -1; this.groomHop = 0;
     this.v.fill(0);
-    this.v[PI.root + 1] = 0.62; this.v[PI.root + 2] = -0.02; this.v[PI.ground] = 1;
+    this.v[K_PI_ROOT + 1] = 0.62; this.v[K_PI_ROOT + 2] = -0.02; this.v[K_PI_GROUND] = 1;
     this.pose.propR = this.pose.propL = this.pose.propMouth = 0;
     return this;
   }
   r(bone: number, x: number, y = 0, z = 0) { const o = bone * 3; this.v[o] = x; this.v[o + 1] = y; this.v[o + 2] = z; return this; }
   a(bone: number, x: number, y = 0, z = 0) { const o = bone * 3; this.v[o] += x; this.v[o + 1] += y; this.v[o + 2] += z; return this; }
-  root(x: number, y: number, z: number) { this.v[PI.root] = x; this.v[PI.root + 1] = y; this.v[PI.root + 2] = z; return this; }
-  ik(limb: number, x: number, y: number, z: number, w = 1, lock = 1) { const o = PI.ik + limb * 5; this.v[o] = x; this.v[o + 1] = y; this.v[o + 2] = z; this.v[o + 3] = w; this.v[o + 4] = lock; return this; }
-  face(mouth: number, funnel = 0, grin = 0, cover = 0) { this.v[PI.upperTeethCover] = cover; this.v[PI.mouth] = mouth; this.v[PI.funnel] = funnel; this.v[PI.grin] = grin; return this; }
+  root(x: number, y: number, z: number) { this.v[K_PI_ROOT] = x; this.v[K_PI_ROOT + 1] = y; this.v[K_PI_ROOT + 2] = z; return this; }
+  ik(limb: number, x: number, y: number, z: number, w = 1, lock = 1) { const o = K_PI_IK + limb * 5; this.v[o] = x; this.v[o + 1] = y; this.v[o + 2] = z; this.v[o + 3] = w; this.v[o + 4] = lock; return this; }
+  face(mouth: number, funnel = 0, grin = 0, cover = 0) { this.v[K_PI_COVER] = cover; this.v[K_PI_MOUTH] = mouth; this.v[K_PI_FUNNEL] = funnel; this.v[K_PI_GRIN] = grin; return this; }
   set(key: 'upperTeethCover' | 'bristle' | 'eyes' | 'look' | 'ground' | 'brow' | 'press', value: number) { this.v[PI[key]] = value; return this; }
   /** Marks limbs (LIMB order) as planted: the creature layer may pin them in world space. */
-  contact(armL: number, armR: number, legL: number, legR: number) { const o = PI.contact; this.v[o] = armL; this.v[o + 1] = armR; this.v[o + 2] = legL; this.v[o + 3] = legR; return this; }
+  contact(armL: number, armR: number, legL: number, legR: number) { const o = K_PI_CONTACT; this.v[o] = armL; this.v[o + 1] = armR; this.v[o + 2] = legL; this.v[o + 3] = legR; return this; }
   get(key: 'upperTeethCover' | 'bristle' | 'eyes' | 'look' | 'mouth' | 'funnel' | 'grin') { return this.v[PI[key]]; }
 }
 
@@ -117,72 +138,151 @@ export class Pw {
  */
 const KNUCKLE_EXTEND = 0.3868, FINGER_LEVEL = Math.PI / 2 - 0.075;
 function fist(w: Pw, side: 0 | 1, curl = 1) {
-  w.r(side ? B.fingR : B.fingL, -KNUCKLE_EXTEND * curl).r(side ? B.fingR2 : B.fingL2, (FINGER_LEVEL + KNUCKLE_EXTEND) * curl);
+  const v = w.v, f1 = (side ? K_B_FINGR : K_B_FINGL) * 3, f2 = (side ? K_B_FINGR2 : K_B_FINGL2) * 3;
+  v[f1] = -KNUCKLE_EXTEND * curl; v[f1 + 1] = 0; v[f1 + 2] = 0;
+  v[f2] = (FINGER_LEVEL + KNUCKLE_EXTEND) * curl; v[f2 + 1] = 0; v[f2 + 2] = 0;
 }
-function grip(w: Pw, side: 0 | 1, g = 1) { w.r(side ? B.fingR : B.fingL, 0.7 * g).r(side ? B.fingR2 : B.fingL2, 1.3 * g); }
-function relaxHands(w: Pw) { w.r(B.fingL, 0.35).r(B.fingR, 0.35).r(B.fingL2, 0.55).r(B.fingR2, 0.55); }
-function breathe(w: Pw, c: PoseCtx, amt = 1) { w.a(B.chest, sin(c.time * 1.7 * ownTempo(c.seed, 0) + c.seed * 9) * 0.012 * amt); }
+function grip(w: Pw, side: 0 | 1, g = 1) {
+  const v = w.v, f1 = (side ? K_B_FINGR : K_B_FINGL) * 3, f2 = (side ? K_B_FINGR2 : K_B_FINGL2) * 3;
+  v[f1] = 0.7 * g; v[f1 + 1] = 0; v[f1 + 2] = 0;
+  v[f2] = 1.3 * g; v[f2 + 1] = 0; v[f2 + 2] = 0;
+}
+function relaxHands(w: Pw) {
+  const v = w.v;
+  v[K_B_FINGL * 3] = 0.35; v[K_B_FINGL * 3 + 1] = 0; v[K_B_FINGL * 3 + 2] = 0;
+  v[K_B_FINGR * 3] = 0.35; v[K_B_FINGR * 3 + 1] = 0; v[K_B_FINGR * 3 + 2] = 0;
+  v[K_B_FINGL2 * 3] = 0.55; v[K_B_FINGL2 * 3 + 1] = 0; v[K_B_FINGL2 * 3 + 2] = 0;
+  v[K_B_FINGR2 * 3] = 0.55; v[K_B_FINGR2 * 3 + 1] = 0; v[K_B_FINGR2 * 3 + 2] = 0;
+}
+function breathe(w: Pw, c: PoseCtx, amt = 1) {
+  const x0 = sin(c.seed * 78.233 + 100 * 37.719) * 43758.5453;
+  const tempo = 1 + (2 * (x0 - Math.floor(x0)) - 1) * 0.2;
+  w.v[K_B_CHEST * 3] += sin(c.time * 1.7 * tempo + c.seed * 9) * 0.012 * amt;
+}
 /** Residual head drift under the attention system (creatures.ts A8 moves the head between look targets). */
 function idleHead(w: Pw, c: PoseCtx, amt = 1) {
-  // (Stage W12: each of the four drifts at the animal's own tempo; they used to keep one tempo for every animal.)
-  const s = c.seed * 31, t = c.time, d = c.seed;
-  w.a(B.neck, sin(t * 0.23 * ownTempo(d, 1, 0.3) + s) * 0.012 * amt, sin(t * 0.17 * ownTempo(d, 2, 0.3) + s * 1.7) * 0.03 * amt, 0);
-  w.a(B.head, sin(t * 0.41 * ownTempo(d, 3, 0.3) + s) * 0.015 * amt, 0, sin(t * 0.27 * ownTempo(d, 4, 0.3) + s) * 0.03 * amt);
+  const s = c.seed * 31, t = c.time, d = c.seed, v = w.v;
+  const x1 = sin(d * 78.233 + 101 * 37.719) * 43758.5453, t1 = 1 + (2 * (x1 - Math.floor(x1)) - 1) * 0.3;
+  const x2 = sin(d * 78.233 + 102 * 37.719) * 43758.5453, t2 = 1 + (2 * (x2 - Math.floor(x2)) - 1) * 0.3;
+  const x3 = sin(d * 78.233 + 103 * 37.719) * 43758.5453, t3 = 1 + (2 * (x3 - Math.floor(x3)) - 1) * 0.3;
+  const x4 = sin(d * 78.233 + 104 * 37.719) * 43758.5453, t4 = 1 + (2 * (x4 - Math.floor(x4)) - 1) * 0.3;
+  v[K_B_NECK * 3] += sin(t * 0.23 * t1 + s) * 0.012 * amt;
+  v[K_B_NECK * 3 + 1] += sin(t * 0.17 * t2 + s * 1.7) * 0.03 * amt;
+  v[K_B_HEAD * 3] += sin(t * 0.41 * t3 + s) * 0.015 * amt;
+  v[K_B_HEAD * 3 + 2] += sin(t * 0.27 * t4 + s) * 0.03 * amt;
 }
-function earFlick(w: Pw, c: PoseCtx) { const f = Math.pow(pulse(c.time * 0.7 * ownTempo(c.seed, 5, 0.3) + c.seed * 40), 40) * 0.25; w.a(B.earL, 0, f, 0).a(B.earR, 0, -f * 0.5, 0); }
+const EAR_SCRATCH = new Float32Array(2);
+function earFlick(w: Pw, c: PoseCtx) {
+  const e = c.ear;
+  if (!e) return;
+  e[2] = c.earTime !== undefined ? c.earTime : c.time;
+  const out = c.earOut ?? EAR_SCRATCH;
+  earFlickStep(e, c.id ?? 0, out, 0);
+  if (out[0] !== 0) w.v[K_B_EARL * 3 + 1] += K_EAR_RAD * out[0];
+  if (out[1] !== 0) w.v[K_B_EARR * 3 + 1] -= K_EAR_RAD * out[1];
+}
 
 /** Knuckle-walking stance: sloping back, knuckles and flat feet planted. */
 function quadStance(w: Pw, c: PoseCtx, low = 0) {
-  w.root(0, 0.53 - low * 0.12, -0.2);
-  w.r(B.hips, 1.1 + low * 0.15).r(B.spine, 0.14 + low * 0.05).r(B.chest, 0.1 + low * 0.08);
-  w.r(B.neck, -0.55 - low * 0.2).r(B.head, -0.33 - low * 0.1);
-  w.ik(LIMB.armL, 0.2, 0.13, 0.17 - low * 0.03, 1, 1).ik(LIMB.armR, -0.2, 0.13, 0.17 - low * 0.03, 1, 1);
-  w.ik(LIMB.legL, 0.11, 0.08, -0.12 + low * 0.06, 1, 1).ik(LIMB.legR, -0.11, 0.08, -0.12 + low * 0.06, 1, 1);
+  const v = w.v, ik = K_PI_IK, ct = K_PI_CONTACT;
+  v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.53 - low * 0.12; v[K_PI_ROOT + 2] = -0.2;
+  v[K_B_HIPS * 3] = 1.1 + low * 0.15; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+  v[K_B_SPINE * 3] = 0.14 + low * 0.05; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+  v[K_B_CHEST * 3] = 0.1 + low * 0.08; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+  v[K_B_NECK * 3] = -0.55 - low * 0.2; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+  v[K_B_HEAD * 3] = -0.33 - low * 0.1; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = 0;
+  const az = 0.17 - low * 0.03, lz = -0.12 + low * 0.06;
+  v[ik] = 0.2; v[ik + 1] = 0.13; v[ik + 2] = az; v[ik + 3] = 1; v[ik + 4] = 1;
+  v[ik + 5] = -0.2; v[ik + 6] = 0.13; v[ik + 7] = az; v[ik + 8] = 1; v[ik + 9] = 1;
+  v[ik + 10] = 0.11; v[ik + 11] = 0.08; v[ik + 12] = lz; v[ik + 13] = 1; v[ik + 14] = 1;
+  v[ik + 15] = -0.11; v[ik + 16] = 0.08; v[ik + 17] = lz; v[ik + 18] = 1; v[ik + 19] = 1;
   fist(w, 0); fist(w, 1);
-  w.contact(1, 1, 1, 1);
+  v[ct] = 1; v[ct + 1] = 1; v[ct + 2] = 1; v[ct + 3] = 1;
   breathe(w, c);
 }
 /** Seated on the rump, knees up, hunched back. */
-function sitBase(w: Pw, c: PoseCtx, hunch = 0, spread = 0) {
-  w.root(0, 0.14, -0.04);
-  w.r(B.hips, -0.32).r(B.spine, 0.22 + hunch * 0.2).r(B.chest, 0.2 + hunch * 0.25).r(B.neck, -0.02 - hunch * 0.1).r(B.head, 0.05);
-  w.ik(LIMB.legL, 0.13 + spread * 0.06, 0.08, 0.27, 1, 1).ik(LIMB.legR, -0.13 - spread * 0.06, 0.08, 0.27, 1, 1);
-  w.r(B.footL, 0, 0.35).r(B.footR, 0, -0.35);
-  w.contact(0, 0, 1, 1);
+const SB_IO = new Float64Array(2);
+function sitBaseAt(w: Pw, c: PoseCtx) {
+  const hunch = SB_IO[0], spread = SB_IO[1];
+  const v = w.v, ik = K_PI_IK, ct = K_PI_CONTACT;
+  v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.14; v[K_PI_ROOT + 2] = -0.04;
+  v[K_B_HIPS * 3] = -0.32; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+  v[K_B_SPINE * 3] = 0.22 + hunch * 0.2; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+  v[K_B_CHEST * 3] = 0.2 + hunch * 0.25; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+  v[K_B_NECK * 3] = -0.02 - hunch * 0.1; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+  v[K_B_HEAD * 3] = 0.05; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = 0;
+  const lx = 0.13 + spread * 0.06;
+  v[ik + 10] = lx; v[ik + 11] = 0.08; v[ik + 12] = 0.27; v[ik + 13] = 1; v[ik + 14] = 1;
+  v[ik + 15] = -lx; v[ik + 16] = 0.08; v[ik + 17] = 0.27; v[ik + 18] = 1; v[ik + 19] = 1;
+  v[K_B_FOOTL * 3] = 0; v[K_B_FOOTL * 3 + 1] = 0.35; v[K_B_FOOTL * 3 + 2] = 0;
+  v[K_B_FOOTR * 3] = 0; v[K_B_FOOTR * 3 + 1] = -0.35; v[K_B_FOOTR * 3 + 2] = 0;
+  v[ct] = 0; v[ct + 1] = 0; v[ct + 2] = 1; v[ct + 3] = 1;
   // Arms rest: forearms over the knees.
-  w.ik(LIMB.armL, 0.15, 0.3, 0.33, 1, 0).ik(LIMB.armR, -0.15, 0.3, 0.33, 1, 0);
-  w.r(B.handL, 0.4, 0, -0.2).r(B.handR, 0.4, 0, 0.2);
+  v[ik] = 0.15; v[ik + 1] = 0.3; v[ik + 2] = 0.33; v[ik + 3] = 1; v[ik + 4] = 0;
+  v[ik + 5] = -0.15; v[ik + 6] = 0.3; v[ik + 7] = 0.33; v[ik + 8] = 1; v[ik + 9] = 0;
+  v[K_B_HANDL * 3] = 0.4; v[K_B_HANDL * 3 + 1] = 0; v[K_B_HANDL * 3 + 2] = -0.2;
+  v[K_B_HANDR * 3] = 0.4; v[K_B_HANDR * 3 + 1] = 0; v[K_B_HANDR * 3 + 2] = 0.2;
   relaxHands(w);
   breathe(w, c);
 }
+function sitBase(w: Pw, c: PoseCtx, hunch = 0, spread = 0) {
+  SB_IO[0] = hunch; SB_IO[1] = spread; sitBaseAt(w, c);
+}
 function lieSide(w: Pw, c: PoseCtx, side: number, curl = 1, limp = 0) {
   // On one side (side=+1: right side down, head toward -X, belly toward +Z); limbs rest on the ground via IK.
-  const sx = side;
-  w.root(0, 0.13, 0);
-  w.r(B.hips, 0.08 * curl, 0, sx * 1.5).r(B.spine, 0.3 * curl).r(B.chest, 0.25 * curl).r(B.neck, 0.12 * curl + limp * 0.25, 0, -sx * limp * 0.35).r(B.head, 0.2 * curl, 0, -sx * 0.25);
+  const sx = side, v = w.v, ik = K_PI_IK;
+  v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.13; v[K_PI_ROOT + 2] = 0;
+  v[K_B_HIPS * 3] = 0.08 * curl; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = sx * 1.5;
+  v[K_B_SPINE * 3] = 0.3 * curl; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+  v[K_B_CHEST * 3] = 0.25 * curl; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+  v[K_B_NECK * 3] = 0.12 * curl + limp * 0.25; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = -sx * limp * 0.35;
+  v[K_B_HEAD * 3] = 0.2 * curl; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = -sx * 0.25;
   const k = 1 - limp;
-  w.ik(LIMB.armL, -sx * (0.42 + 0.12 * limp), 0.06, 0.22 + 0.1 * k, 1, 0.5).ik(LIMB.armR, -sx * (0.3 - 0.05 * limp), 0.05, 0.33 - 0.25 * limp, 1, 0.5);
-  w.ik(LIMB.legL, sx * (0.12 + 0.18 * limp), 0.07, 0.3 - 0.05 * limp, 1, 0.4).ik(LIMB.legR, sx * (0.05 + 0.25 * limp), 0.06, 0.34 - 0.36 * limp, 1, 0.4);
-  w.r(B.handL, 0.4, 0, -sx * 1.3).r(B.handR, 0.4, 0, -sx * 1.3).r(B.footL, 0.3, 0, -sx * 1.2).r(B.footR, 0.3, 0, -sx * 1.2);
+  v[ik] = -sx * (0.42 + 0.12 * limp); v[ik + 1] = 0.06; v[ik + 2] = 0.22 + 0.1 * k; v[ik + 3] = 1; v[ik + 4] = 0.5;
+  v[ik + 5] = -sx * (0.3 - 0.05 * limp); v[ik + 6] = 0.05; v[ik + 7] = 0.33 - 0.25 * limp; v[ik + 8] = 1; v[ik + 9] = 0.5;
+  v[ik + 10] = sx * (0.12 + 0.18 * limp); v[ik + 11] = 0.07; v[ik + 12] = 0.3 - 0.05 * limp; v[ik + 13] = 1; v[ik + 14] = 0.4;
+  v[ik + 15] = sx * (0.05 + 0.25 * limp); v[ik + 16] = 0.06; v[ik + 17] = 0.34 - 0.36 * limp; v[ik + 18] = 1; v[ik + 19] = 0.4;
+  v[K_B_HANDL * 3] = 0.4; v[K_B_HANDL * 3 + 1] = 0; v[K_B_HANDL * 3 + 2] = -sx * 1.3;
+  v[K_B_HANDR * 3] = 0.4; v[K_B_HANDR * 3 + 1] = 0; v[K_B_HANDR * 3 + 2] = -sx * 1.3;
+  v[K_B_FOOTL * 3] = 0.3; v[K_B_FOOTL * 3 + 1] = 0; v[K_B_FOOTL * 3 + 2] = -sx * 1.2;
+  v[K_B_FOOTR * 3] = 0.3; v[K_B_FOOTR * 3 + 1] = 0; v[K_B_FOOTR * 3 + 2] = -sx * 1.2;
   relaxHands(w);
-  w.a(B.chest, sin(c.time * 1.1 * ownTempo(c.seed, 0) + c.seed * 9) * 0.02 * k);
+  v[K_B_CHEST * 3] += sin(c.time * 1.1 * _ownTempo(c.seed, 0, 0.2) + c.seed * 9) * 0.02 * k;
 }
-/** `t`: the clock the kicking runs on (stage W12: the caller's own or its pair's; the clip's clock by default). */
-function lieBack(w: Pw, c: PoseCtx, kick = 0, t = c.t) {
-  w.root(0, 0.14, 0);
-  w.r(B.hips, -1.45).r(B.spine, 0.12).r(B.chest, 0.1).r(B.neck, 0.35).r(B.head, 0.1);
+const LB_IO = new Float64Array(2);
+function lieBackAt(w: Pw, c: PoseCtx) {
+  const kick = LB_IO[0], t = LB_IO[1], v = w.v;
+  v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.14; v[K_PI_ROOT + 2] = 0;
+  v[K_B_HIPS * 3] = -1.45; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+  v[K_B_SPINE * 3] = 0.12; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+  v[K_B_CHEST * 3] = 0.1; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+  v[K_B_NECK * 3] = 0.35; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+  v[K_B_HEAD * 3] = 0.1; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = 0;
   if (kick) {
     const k = sin(t * 5) * 0.4 * kick;
-    w.r(B.thighL, -1.3 + k, 0, 0.35).r(B.thighR, -1.3 - k, 0, -0.35).r(B.shinL, 1.3 - k * 0.5).r(B.shinR, 1.3 + k * 0.5);
-    w.r(B.uarmL, -2.2 + k * 0.5, 0, 0.5).r(B.farmL, -1.0).r(B.uarmR, -2.2 - k * 0.5, 0, -0.5).r(B.farmR, -1.0);
+    v[B.thighL * 3] = -1.3 + k; v[B.thighL * 3 + 1] = 0; v[B.thighL * 3 + 2] = 0.35;
+    v[B.thighR * 3] = -1.3 - k; v[B.thighR * 3 + 1] = 0; v[B.thighR * 3 + 2] = -0.35;
+    v[B.shinL * 3] = 1.3 - k * 0.5; v[B.shinL * 3 + 1] = 0; v[B.shinL * 3 + 2] = 0;
+    v[B.shinR * 3] = 1.3 + k * 0.5; v[B.shinR * 3 + 1] = 0; v[B.shinR * 3 + 2] = 0;
+    v[K_B_UARML * 3] = -2.2 + k * 0.5; v[K_B_UARML * 3 + 1] = 0; v[K_B_UARML * 3 + 2] = 0.5;
+    v[K_B_FARML * 3] = -1.0; v[K_B_FARML * 3 + 1] = 0; v[K_B_FARML * 3 + 2] = 0;
+    v[K_B_UARMR * 3] = -2.2 - k * 0.5; v[K_B_UARMR * 3 + 1] = 0; v[K_B_UARMR * 3 + 2] = -0.5;
+    v[K_B_FARMR * 3] = -1.0; v[K_B_FARMR * 3 + 1] = 0; v[K_B_FARMR * 3 + 2] = 0;
   } else {
-    // Knees up with feet planted, one arm folded behind the head, the other resting on the belly.
-    w.ik(LIMB.legL, 0.15, 0.07, 0.3, 1, 0.8).ik(LIMB.legR, -0.12, 0.07, 0.34, 1, 0.8);
-    w.r(B.uarmL, -2.75, 0, 0.55).r(B.farmL, -1.9).r(B.uarmR, -0.35, 0, -0.15).r(B.farmR, -1.25);
+    const ik = K_PI_IK;
+    v[ik + 10] = 0.15; v[ik + 11] = 0.07; v[ik + 12] = 0.3; v[ik + 13] = 1; v[ik + 14] = 0.8;
+    v[ik + 15] = -0.12; v[ik + 16] = 0.07; v[ik + 17] = 0.34; v[ik + 18] = 1; v[ik + 19] = 0.8;
+    v[K_B_UARML * 3] = -2.75; v[K_B_UARML * 3 + 1] = 0; v[K_B_UARML * 3 + 2] = 0.55;
+    v[K_B_FARML * 3] = -1.9; v[K_B_FARML * 3 + 1] = 0; v[K_B_FARML * 3 + 2] = 0;
+    v[K_B_UARMR * 3] = -0.35; v[K_B_UARMR * 3 + 1] = 0; v[K_B_UARMR * 3 + 2] = -0.15;
+    v[K_B_FARMR * 3] = -1.25; v[K_B_FARMR * 3 + 1] = 0; v[K_B_FARMR * 3 + 2] = 0;
   }
   relaxHands(w);
-  w.a(B.chest, sin(c.time * 1.3 * ownTempo(c.seed, 0) + c.seed * 9) * 0.02);
+  const x0 = sin(c.seed * 78.233 + 100 * 37.719) * 43758.5453;
+  v[K_B_CHEST * 3] += sin(c.time * 1.3 * (1 + (2 * (x0 - Math.floor(x0)) - 1) * 0.2) + c.seed * 9) * 0.02;
 }
+/** `t`: the clock the kicking runs on (stage W12: the caller's own or its pair's; the clip's clock by default). */
+function lieBack(w: Pw, c: PoseCtx, kick = 0, t = c.t) { LB_IO[0] = kick; LB_IO[1] = t; lieBackAt(w, c); }
 function standBiped(w: Pw, c: PoseCtx, tall = 1) {
   w.root(0, 0.56 + tall * 0.04, -0.02);
   w.r(B.hips, 0.32 - tall * 0.1).r(B.spine, 0.05).r(B.chest, 0.02).r(B.neck, -0.2).r(B.head, -0.12);
@@ -193,7 +293,7 @@ function standBiped(w: Pw, c: PoseCtx, tall = 1) {
   relaxHands(w);
   breathe(w, c);
 }
-function crouch(w: Pw, c: PoseCtx) {
+function crouch(w: Pw, _c: PoseCtx) {
   w.root(0, 0.33, -0.12);
   w.r(B.hips, 1.25).r(B.spine, 0.3).r(B.chest, 0.28).r(B.neck, -0.75).r(B.head, -0.55);
   w.ik(LIMB.legL, 0.14, 0.08, -0.02, 1, 1).ik(LIMB.legR, -0.14, 0.08, -0.02, 1, 1);
@@ -203,34 +303,41 @@ function crouch(w: Pw, c: PoseCtx) {
 }
 /** Reach one hand toward a unit-space point with the palm oriented by a body-space Euler. */
 function reach(w: Pw, side: 0 | 1, x: number, y: number, z: number, hx = 0, hy = 0, hz = 0, lock = 1, weight = 1) {
-  w.ik(side ? LIMB.armR : LIMB.armL, x, y, z, weight, lock);
-  w.v[PI.contact + (side ? LIMB.armR : LIMB.armL)] = 0;
-  w.r(side ? B.handR : B.handL, hx, hy, hz);
+  const v = w.v, o = K_PI_IK + (side ? 5 : 0), hb = (side ? K_B_HANDR : K_B_HANDL) * 3;
+  v[o] = x; v[o + 1] = y; v[o + 2] = z; v[o + 3] = weight; v[o + 4] = lock;
+  v[K_PI_CONTACT + (side ? 1 : 0)] = 0;
+  v[hb] = hx; v[hb + 1] = hy; v[hb + 2] = hz;
 }
-const PB_H = [0.62, 0.73, 0.86, 1.035, 1.105]; // bind heights of hips, spine, chest, neck, head
-const PP: [number, number, number] = [0, 0, 0];
-/**
- * Unit-space partner surface point facing us at height fraction h of their size. With the partner's posed bones
- * (A10, receivers evaluated first) h walks up its spine chain (h 0.14 hips … 0.62 head, as for a seated partner),
- * so hands land on the body part whatever the partner's posture; otherwise it falls back to the partner's root.
- */
-function partnerPoint(c: PoseCtx, h: number, inset = 0.16, lateral = 0): readonly [number, number, number] {
+const PB_H = new Float64Array([0.62, 0.73, 0.86, 1.035, 1.105]); // bind heights of hips, spine, chest, neck, head
+const PP = new Float64Array(3), PP_IN = new Float64Array(3);
+function partnerPointAt(c: PoseCtx): Float64Array {
+  const h = PP_IN[0], inset = PP_IN[1], lateral = PP_IN[2];
   let px: number, py: number, pz: number;
   if (c.hasBones) {
     const hb = 0.62 + (h - 0.14) * (1.105 - 0.62) / (0.62 - 0.14);
     let k = 0;
     while (k < 3 && hb > PB_H[k + 1]) k++;
-    const u = clamp((hb - PB_H[k]) / (PB_H[k + 1] - PB_H[k]), 0, hb > 1.105 ? 1.6 : 1);
+    const lim = hb > 1.105 ? 1.6 : 1;
+    let u = (hb - PB_H[k]) / (PB_H[k + 1] - PB_H[k]);
+    if (u < 0) u = 0; else if (u > lim) u = lim;
     const b = c.pb, o0 = k * 3, o1 = (k + 1) * 3;
     px = b[o0] + (b[o1] - b[o0]) * u; py = b[o0 + 1] + (b[o1 + 1] - b[o0 + 1]) * u; pz = b[o0 + 2] + (b[o1 + 2] - b[o0 + 2]) * u;
   } else { px = c.tx; py = c.ty + h * c.tsize; pz = c.tz; }
-  const d = Math.max(0.05, hyp2(px, pz));
+  const d0 = Math.sqrt(px * px + pz * pz), d = d0 > 0.05 ? d0 : 0.05;
   const nx = px / d, nz = pz / d;
   const r = inset * c.tsize;
   PP[0] = px - nx * r - nz * lateral; PP[1] = py; PP[2] = pz - nz * r + nx * lateral;
   return PP;
 }
-const wrestleTarget = [0, 0.2, 0.35] as const;
+/**
+ * Unit-space partner surface point facing us at height fraction h of their size. With the partner's posed bones
+ * (A10, receivers evaluated first) h walks up its spine chain (h 0.14 hips … 0.62 head, as for a seated partner),
+ * so hands land on the body part whatever the partner's posture; otherwise it falls back to the partner's root.
+ */
+function partnerPoint(c: PoseCtx, h: number, inset = 0.16, lateral = 0): Float64Array {
+  PP_IN[0] = h; PP_IN[1] = inset; PP_IN[2] = lateral;
+  return partnerPointAt(c);
+}
 const tickleTarget = [0, 0.3, 0.45] as const;
 const submitTarget = [0.05, 0.4, 0.6] as const;
 const attackTarget = [0, 0.25, 0.45] as const;
@@ -291,18 +398,18 @@ function groomSite(c: PoseCtx, n: number, role: number): readonly [number, numbe
 
 // Drawing envelopes in partner sizes. Indices are xyz offsets in pb. The shoulder
 // bar crosses the spine, so a hand must clear both, even between work sites.
-const GROOM_CAPSULES = [[0, 6, 0.17], [6, 9, 0.135], [15, 18, 0.09], [9, 12, 0.10]] as const;
+const GROOM_CAPSULES = Float64Array.of(0, 6, 0.17, 6, 9, 0.135, 15, 18, 0.09, 9, 12, 0.10);
+const GS_IO = new Float64Array(7);
 
-/** Project along the approach normal (0, ty, -tz). In the perpendicular
- * plane find the nearest point of each segment, then account for its tilt
- * toward the hand. Clamping u selects the round ends of the capsule. */
-function groomSurface(c: PoseCtx, x: number, y: number, z: number, ty: number, tz: number, pad: number) {
-  const p = c.pb;
+/** Project along the approach normal (0, ty, -tz) reading [x, y, z, ty, tz, pad] from GS_IO[0..5], writing shift to GS_IO[6]. */
+function groomSurfaceAt(c: PoseCtx) {
+  const p = c.pb, plen = p.length, tsize = c.tsize;
+  const x = GS_IO[0], y = GS_IO[1], z = GS_IO[2], ty = GS_IO[3], tz = GS_IO[4], pad = GS_IO[5];
   let shift = -0.045;
-  for (let i = 0; i < GROOM_CAPSULES.length; i++) {
-    const [a, b, radius] = GROOM_CAPSULES[i];
-    if (b >= p.length) continue;
-    const r = radius * c.tsize + pad;
+  for (let i = 0; i < 12; i += 3) {
+    const a = GROOM_CAPSULES[i], b = GROOM_CAPSULES[i + 1], radius = GROOM_CAPSULES[i + 2];
+    if (b >= plen) continue;
+    const r = radius * tsize + pad;
     const ax = p[a] - x, ay = p[a + 1] - y, az = p[a + 2] - z;
     const dx = p[b] - p[a], dy = p[b + 1] - p[a + 1], dz = p[b + 2] - p[a + 2];
     const at = ay * tz + az * ty, dt = dy * tz + dz * ty, dn = dy * ty - dz * tz;
@@ -312,26 +419,42 @@ function groomSurface(c: PoseCtx, x: number, y: number, z: number, ty: number, t
       const cross = ax * dt - at * dx;
       const h2 = r * r * span - cross * cross;
       if (h2 < 0) continue;
-      u = clamp((dn * Math.sqrt(h2 / (span + dn * dn)) - ax * dx - at * dt) / span, 0, 1);
+      const ur = (dn * Math.sqrt(h2 / (span + dn * dn)) - ax * dx - at * dt) / span;
+      u = ur < 0 ? 0 : ur > 1 ? 1 : ur;
     }
-    const h2 = r * r - (ax + u * dx) ** 2 - (at + u * dt) ** 2;
-    if (h2 >= 0) shift = Math.max(shift, ay * ty - az * tz + u * dn + Math.sqrt(h2));
+    const ex = ax + u * dx, et = at + u * dt;
+    const h2 = r * r - ex * ex - et * et;
+    if (h2 >= 0) {
+      const s = ay * ty - az * tz + u * dn + Math.sqrt(h2);
+      if (s > shift) shift = s;
+    }
   }
-  return shift;
+  GS_IO[6] = shift;
 }
 
 // Lock the palm to the coat's tangent, fingers up a seated back or forward over
 // a prone one. Check the wrist, knuckles and curled tips before adding lift-off.
-function groomReach(w: Pw, c: PoseCtx, side: 0 | 1, x: number, y: number, z: number, tilt: number, lift: number, pull: number) {
+const GR_IO = new Float64Array(6);
+function groomReachAt(w: Pw, c: PoseCtx, side: 0 | 1) {
+  const x = GR_IO[0], tilt = GR_IO[3], lift = GR_IO[4], pull = GR_IO[5];
   const ny = sin(tilt), nz = -cos(tilt);
-  y += 0.065 * nz; z -= 0.065 * ny;
-  const shift = Math.max(
-    groomSurface(c, x, y, z, ny, -nz, 0.045),
-    groomSurface(c, x, y - 0.095 * nz, z + 0.095 * ny, ny, -nz, 0.03),
-    groomSurface(c, x, y - 0.18 * nz, z + 0.18 * ny, ny, -nz, 0.04),
-  ) + lift;
-  reach(w, side, x, y + shift * ny, z + shift * nz, tilt - Math.PI - 0.12);
-  grip(w, side, side ? 0.15 + 0.23 * pull : 0.14);
+  const y = GR_IO[1] + 0.065 * nz, z = GR_IO[2] - 0.065 * ny;
+  GS_IO[0] = x; GS_IO[1] = y; GS_IO[2] = z; GS_IO[3] = ny; GS_IO[4] = -nz; GS_IO[5] = 0.045;
+  groomSurfaceAt(c); let sh = GS_IO[6];
+  GS_IO[1] = y - 0.095 * nz; GS_IO[2] = z + 0.095 * ny; GS_IO[5] = 0.03;
+  groomSurfaceAt(c); if (GS_IO[6] > sh) sh = GS_IO[6];
+  GS_IO[1] = y - 0.18 * nz; GS_IO[2] = z + 0.18 * ny; GS_IO[5] = 0.04;
+  groomSurfaceAt(c); if (GS_IO[6] > sh) sh = GS_IO[6];
+  const shift = sh + lift;
+  const o = K_PI_IK + (side ? 1 : 0) * 5, v = w.v;
+  v[o] = x; v[o + 1] = y + shift * ny; v[o + 2] = z + shift * nz; v[o + 3] = 1; v[o + 4] = 1;
+  v[K_PI_CONTACT + (side ? 1 : 0)] = 0;
+  const hb = (side ? K_B_HANDR : K_B_HANDL) * 3;
+  v[hb] = tilt - Math.PI - 0.12; v[hb + 1] = 0; v[hb + 2] = 0;
+  const g = side ? 0.15 + 0.23 * pull : 0.14;
+  const f1 = (side ? K_B_FINGR : K_B_FINGL) * 3, f2 = (side ? K_B_FINGR2 : K_B_FINGL2) * 3;
+  v[f1] = 0.7 * g; v[f1 + 1] = 0; v[f1 + 2] = 0;
+  v[f2] = 1.3 * g; v[f2 + 1] = 0; v[f2 + 2] = 0;
 }
 /** Head size for the body as rig.ts computeMorph sets it: 1 in adults, up to 1.75 in infants. */
 function headScale(age: number, male: boolean) { return Math.min(1.75, Math.pow(Math.cbrt(bodyMass(Math.max(0, age), male ? 'male' : 'female') / 45), -0.5)); }
@@ -350,7 +473,7 @@ function lieProne(w: Pw, c: PoseCtx) {
   w.r(B.thighL, 0.05, 0, 0.28).r(B.shinL, 0.3).r(B.thighR, 0.05, 0, -0.24).r(B.shinR, 0.2);
   w.r(B.footL, 1.3).r(B.footR, 1.3);
   relaxHands(w);
-  w.a(B.chest, sin(c.time * 1.2 * ownTempo(c.seed, 0) + c.seed * 9) * 0.015);
+  w.a(K_B_CHEST, sin(c.time * 1.2 * _ownTempo(c.seed, 0, 0.2) + c.seed * 9) * 0.015);
 }
 
 // ---------------------------------------------------------------------------
@@ -372,19 +495,23 @@ function cyc01(n: number, seed: number, k: number) { const x = sin(n * 12.9898 +
 // apart still look mechanical. So a cyclic movement takes its tempo, its starting point and, where it has them, its
 // pauses and its choice of arm from the animal's seed (the hash of its id, creatures.ts) through cyc01 above. Pure:
 // the same animal moves the same way on every run, and nothing is allocated.
+function _ownTempo(seed: number, k: number, spread: number): number { return 1 + (2 * cyc01(0, seed, 100 + k) - 1) * spread; }
+function _ownClock(t: number, seed: number, k: number, span: number, spread: number): number { return t * _ownTempo(seed, k, spread) + span * cyc01(1, seed, 100 + k); }
+function _barProgress(u: number, P: number, D: number, seed: number, k: number): number {
+  const n = Math.floor(u / P), v = (u - n * P - cyc01(n, seed, k) * (P - D)) / D;
+  return v >= 0 && v < 1 ? v : -1;
+}
+function _barStart(n: number, P: number, J: number, seed: number, k: number): number { return (n + J * (2 * cyc01(n, seed, k) - 1)) * P; }
 /** The animal's own tempo for its movement number k: a factor between 1 - spread and 1 + spread. */
-export function ownTempo(seed: number, k: number, spread = 0.2): number { return 1 + (2 * cyc01(0, seed, 100 + k) - 1) * spread; }
+export function ownTempo(seed: number, k: number, spread = 0.2): number { return _ownTempo(seed, k, spread); }
 /** The clock `t` (s) as this animal keeps it for movement k: at its own tempo, from its own starting point (up to `span` s in). */
-export function ownClock(t: number, seed: number, k: number, span = 20, spread = 0.2): number { return t * ownTempo(seed, k, spread) + span * cyc01(1, seed, 100 + k); }
+export function ownClock(t: number, seed: number, k: number, span = 20, spread = 0.2): number { return _ownClock(t, seed, k, span, spread); }
 /**
  * An irregular beat. The clock `u` (s) is cut into bars of the animal's own length P (s); in bar n a movement of
  * length D (at most P) begins after a pause drawn for that bar, so the gap between one movement and the next differs
  * from bar to bar. Returns the movement's progress 0..1, or -1 in the pauses before and after it.
  */
-export function barProgress(u: number, P: number, D: number, seed: number, k: number): number {
-  const n = Math.floor(u / P), v = (u - n * P - cyc01(n, seed, k) * (P - D)) / D;
-  return v >= 0 && v < 1 ? v : -1;
-}
+export function barProgress(u: number, P: number, D: number, seed: number, k: number): number { return _barProgress(u, P, D, seed, k); }
 /**
  * Uneven bars (stage W13; a stylization like the rest). The moment bar n of an animal begins on a clock cut into bars of
  * mean length P (s) is (n + j) * P, with j drawn for that bar within +-J (J under a half). Bar n is then
@@ -392,14 +519,14 @@ export function barProgress(u: number, P: number, D: number, seed: number, k: nu
  * bars happen to be equal do not keep time (stage W12 gave each animal a bar of its own, constant length: about one
  * pair of builders in eight then kept nearly the same tempo, and two leaf-sponge drinkers dipped a moment apart).
  */
-export function barStart(n: number, P: number, J: number, seed: number, k: number): number { return (n + J * (2 * cyc01(n, seed, k) - 1)) * P; }
+export function barStart(n: number, P: number, J: number, seed: number, k: number): number { return _barStart(n, P, J, seed, k); }
 /** Where the clock `u` is in such bars: the bar's number, the seconds into it and its length (written here; nothing is allocated). */
 const BAR = { n: 0, x: 0, len: 0 };
 function ownBar(u: number, P: number, J: number, seed: number, k: number): void {
-  let n = Math.floor(u / P), b0 = barStart(n, P, J, seed, k);
-  if (u < b0) { n--; b0 = barStart(n, P, J, seed, k); }
-  let b1 = barStart(n + 1, P, J, seed, k);
-  if (u >= b1) { n++; b0 = b1; b1 = barStart(n + 1, P, J, seed, k); }
+  let n = Math.floor(u / P), b0 = _barStart(n, P, J, seed, k);
+  if (u < b0) { n--; b0 = _barStart(n, P, J, seed, k); }
+  let b1 = _barStart(n + 1, P, J, seed, k);
+  if (u >= b1) { n++; b0 = b1; b1 = _barStart(n + 1, P, J, seed, k); }
   BAR.n = n; BAR.x = u - b0; BAR.len = b1 - b0;
 }
 /**
@@ -501,7 +628,7 @@ export function feedHold(n: number, seed: number): 0 | 1 { return (n + (seed > 0
  * pause before each of the second to fifth pick (s; 0 for none). */
 export interface FeedPlan { kind: number; start: number; len: number; hold: 0 | 1; pull: number; pick: number; picks: number; gap: [number, number, number, number, number] }
 export function feedPlan(n: number, seed: number, out: FeedPlan = { kind: 0, start: 0, len: 0, hold: 0, pull: 0, pick: 0, picks: 0, gap: [0, 0, 0, 0, 0] }): FeedPlan {
-  const L = feedCycle(seed), start = barStart(n, L, FEED_JITTER, seed, 20), len = barStart(n + 1, L, FEED_JITTER, seed, 20) - start;
+  const L = feedCycle(seed), start = _barStart(n, L, FEED_JITTER, seed, 20), len = _barStart(n + 1, L, FEED_JITTER, seed, 20) - start;
   const pull = feedPull(seed), pick = feedPick(seed), room = len - FEED_CHEW_MIN_S, r = cyc01(n, seed, 23), g = out.gap;
   out.start = start; out.len = len; out.hold = feedHold(n, seed); out.pull = pull; out.pick = pick; g[0] = g[1] = g[2] = g[3] = g[4] = 0;
   // The animal's own shares of cycles that are a reach into the leaves (12 to 30%) and of looks round (7 to 15% of those short enough).
@@ -594,7 +721,7 @@ function crownFeed(w: Pw, c: PoseCtx) {
   // only a look round chews what is left for a few seconds.
   const chewing = eaten > 0 || (picking && (j > 0 || v > 0.66)) || picks === 0;
   const fade = clamp((len - u) / 1.5, 0, 1) * (picks === 0 ? clamp(1 - u / 3.5, 0, 1) : 1);
-  w.face(Math.max(0.5 * bite, chewing ? 0.04 + (0.03 + 0.16 * (0.5 + 0.5 * sin(T * 13.5 * ownTempo(seed, 6, 0.15)))) * fade : 0.04), 0.1 * (1 - bite));   // (W12: the chewing rate by animal)
+  w.face(Math.max(0.5 * bite, chewing ? 0.04 + (0.03 + 0.16 * (0.5 + 0.5 * sin(T * 13.5 * _ownTempo(seed, 6, 0.15)))) * fade : 0.04), 0.1 * (1 - bite));   // (W12: the chewing rate by animal)
   // Trunk and head: toward the leaves while reaching, down to the cluster while plucking, tipped to the hand at the
   // mouth (the angles MOUTH_ARM was solved for: nothing else turns the trunk then), level while chewing.
   const free = 1 - mouthK, look = picking && cluster ? smooth(v / 0.2) * (1 - smooth((v - 0.3) / 0.15)) : 0;
@@ -638,7 +765,7 @@ function perchRest(w: Pw, c: PoseCtx) {
     reach(w, side, sx * 0.09, 0.03, 0.16, 0.3, 0, 0, 0.3); grip(w, side, 0.9);
     w.r(side ? B.fingL : B.fingR, 0.35).r(side ? B.fingL2 : B.fingR2, 0.55);
     w.contact(0, 0, 0, 0);
-    w.a(B.chest, sin(c.time * 1.3 * ownTempo(c.seed, 0) + c.seed * 9) * 0.02);
+    w.a(B.chest, sin(c.time * 1.3 * _ownTempo(c.seed, 0, 0.2) + c.seed * 9) * 0.02);
     w.set('eyes', 0.45);
     return;
   }
@@ -679,7 +806,8 @@ function perchRest(w: Pw, c: PoseCtx) {
 // Locomotion
 // ---------------------------------------------------------------------------
 export type Gait = 'walk' | 'gallop' | 'biped' | 'sneak' | 'climb';
-export function gaitFrequency(g: Gait, speedU: number) {
+export function gaitFrequency(g: Gait, speedU: number) { return _gaitFrequency(g, speedU); }
+function _gaitFrequency(g: Gait, speedU: number) {
   switch (g) {
     case 'gallop': return clamp(2.0 + speedU * 0.3, 2.0, 3.8);
     case 'biped': return clamp(1.2 + speedU * 0.8, 1.2, 2.8);
@@ -688,179 +816,212 @@ export function gaitFrequency(g: Gait, speedU: number) {
     default: return clamp(0.85 + speedU * 0.85, 0.85, 2.4);
   }
 }
-const cycle = { dz: 0, dy: 0, inStance: 0, sp: 0, s: 0 };
-const SWING: SwingOffsets = { dy: 0, dz: 0 };
-/** One limb's place in its cycle: stance sweeps back linearly (sp: stance progress 0..1); the swing (s: swing progress
- * 0..1) follows gait.ts swingCurve with the C2 gait (early-peak lift, quintic reach), the cubic arc of before without. */
-function limbCycle(phase: number, offset: number, duty: number, sweep: number, lift: number, v2: boolean) {
-  const p = ((phase - offset) % 1 + 1) % 1;
+const CYC_IO = new Float64Array(10); // [0..4] in: phase, offset, duty, sweep, lift; [5..9] out: dz, dy, inStance, sp, s
+function limbCycleAt(v2: boolean) {
+  const duty = CYC_IO[2], sweep = CYC_IO[3], lift = CYC_IO[4];
+  const p = ((CYC_IO[0] - CYC_IO[1]) % 1 + 1) % 1;
   if (!v2) {
     const s = (p - duty) / (1 - duty);
-    cycle.dz = sweep * (p < duty ? 0.5 - p / duty : -0.5 + s * s * (3 - 2 * s));
-    cycle.dy = p < duty ? 0 : lift * sin(Math.PI * s);
-    cycle.inStance = p < duty ? 1 : 0;
-    cycle.sp = p < duty ? p / duty : 1; cycle.s = p < duty ? 0 : s;
-    return cycle;
+    CYC_IO[5] = sweep * (p < duty ? 0.5 - p / duty : -0.5 + s * s * (3 - 2 * s));
+    CYC_IO[6] = p < duty ? 0 : lift * sin(Math.PI * s);
+    CYC_IO[7] = p < duty ? 1 : 0;
+    CYC_IO[8] = p < duty ? p / duty : 1; CYC_IO[9] = p < duty ? 0 : s;
+    return;
   }
-  if (p < duty) { cycle.sp = p / duty; cycle.s = 0; cycle.dz = sweep * (0.5 - cycle.sp); cycle.dy = 0; cycle.inStance = 1; return cycle; }
-  cycle.sp = 1; cycle.s = (p - duty) / (1 - duty);
-  swingCurve(cycle.s, lift, sweep, SWING);
-  cycle.dz = SWING.dz; cycle.dy = SWING.dy; cycle.inStance = 0;
-  return cycle;
-}
-/** Stance weight of a limb for the load roll: 1 through the stance, eased in and out over its first and last 8%. */
-function stanceLoad(inStance: number, sp: number, forced: boolean): number {
-  if (!inStance) return forced ? 1 : 0;
-  return smoothstep(0, 0.08, sp) * (1 - smoothstep(0.92, 1, sp));
+  if (p < duty) { const sp = p / duty; CYC_IO[8] = sp; CYC_IO[9] = 0; CYC_IO[5] = sweep * (0.5 - sp); CYC_IO[6] = 0; CYC_IO[7] = 1; return; }
+  const s = (p - duty) / (1 - duty);
+  const u = s < 0 ? 0 : s > 1 ? 1 : s, sk = u * (1.6 - 0.6 * u);
+  CYC_IO[8] = 1; CYC_IO[9] = s;
+  CYC_IO[5] = sweep * (-0.5 + u * u * u * (10 - 15 * u + 6 * u * u));
+  CYC_IO[6] = lift * sin(Math.PI * sk);
+  CYC_IO[7] = 0;
 }
 const END = new Float64Array(3);   // gait.ts stanceEnd: end pitch, target dy, dz
-/**
- * The knuckle-walking fingers of a hand pitched `pitch` about body X (its end lock), held at their stance orientation:
- * the hand's frame is turned ARM_ABDUCT about Z (rig.ts ARM_FIX), so the counter-turn is about that tilted axis, not
- * the finger's own X. Writes the MCP joint's Euler (XYZ, the rig's order: matrix Rx·Ry·Rz) of
- * Rz(σA)·Rx(−pitch)·Rz(−σA)·Rx(−KNUCKLE_EXTEND), σ = +1 for the left hand.
- */
 function rollFingers(w: Pw, side: 0 | 1, pitch: number) {
-  const a = side ? -ARM_ABDUCT : ARM_ABDUCT, ca = cos(a), sa = sin(a), c = cos(-pitch), s = sin(-pitch), k = 1 - c;
-  // Rotation by −pitch about n = (cos a, sin a, 0) (Rodrigues), then Rx(−KNUCKLE_EXTEND).
+  const a = side ? -K_ARM_ABDUCT : K_ARM_ABDUCT, ca = cos(a), sa = sin(a), c = cos(-pitch), s = sin(-pitch), k = 1 - c;
   const r11 = c + k * ca * ca, r12 = k * ca * sa, r13 = s * sa, r22 = c + k * sa * sa, r23 = -s * ca, r32 = s * ca, r33 = c;
   const cf = cos(-KNUCKLE_EXTEND), sf = sin(-KNUCKLE_EXTEND);
   const m11 = r11, m12 = r12 * cf + r13 * sf, m13 = -r12 * sf + r13 * cf;
   const m23 = -r22 * sf + r23 * cf, m33 = -r32 * sf + r33 * cf;
-  w.r(side ? B.fingR : B.fingL, Math.atan2(-m23, m33), Math.asin(clamp(m13, -1, 1)), Math.atan2(-m12, m11));
+  const o = (side ? K_B_FINGR : K_B_FINGL) * 3, v = w.v;
+  v[o] = Math.atan2(-m23, m33);
+  v[o + 1] = Math.asin(m13 < -1 ? -1 : m13 > 1 ? 1 : m13);
+  v[o + 2] = Math.atan2(-m12, m11);
 }
 const WALK_OFF = new Float32Array(4);
 const GALLOP_OFF = new Float32Array([0.5, 0.6, 0, 0.1]); // transverse-like gallop (design assumption: no chimp-specific source)
 /** sway scales the walk's lateral sway and vertical bob (1 = the ordinary walk); liftK the swing height; roll 0 for
  * hands that grip what they step on (no knuckle roll; C2 gait only). */
 function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, liftK0 = 1, roll = 1) {
-  const f = c.freq > 0 ? c.freq : gaitFrequency(gallop ? 'gallop' : sneak ? 'sneak' : 'walk', c.speedU);
+  const f = c.freq > 0 ? c.freq : _gaitFrequency(gallop ? 'gallop' : sneak ? 'sneak' : 'walk', c.speedU);
   const duty = gallop ? 0.38 : sneak ? 0.66 : 0.62;
-  // Stance sweep = stride × duty: with the phase driven by distance ÷ stride the planted limb moves back in body
-  // space exactly as fast as the body moves forward (gait.ts).
-  const sweep = c.stride > 0 ? c.stride * duty : clamp(c.speedU * duty / f, 0, gallop ? 0.62 : 0.48);
+  const swMax = gallop ? 0.62 : 0.48, swRaw = c.speedU * duty / f;
+  const sweep = c.stride > 0 ? c.stride * duty : (swRaw < 0 ? 0 : swRaw > swMax ? swMax : swRaw);
   const ph = c.phase, v2 = c.gaitV2 === true;
-  const lim = c.injury > 0.25 ? clamp((c.injury - 0.25) * 1.6, 0, 1) : 0; // limp on the right hind
+  const limRaw = c.injury > 0.25 ? (c.injury - 0.25) * 1.6 : 0;
+  const lim = limRaw < 0 ? 0 : limRaw > 1 ? 1 : limRaw;
   const low = sneak ? 0.35 : gallop ? 0.15 : 0;
   quadStance(w, c, low);
-  // Walk footfalls from the individual limb phase (lateral or diagonal sequence) [M, Finestone et al. 2018].
   const off = gallop ? GALLOP_OFF : (WALK_OFF[0] = c.lp, WALK_OFF[1] = (c.lp + 0.5) % 1, WALK_OFF[2] = 0, WALK_OFF[3] = 0.5, WALK_OFF);
-  const liftK = (1 - 0.4 * c.lapse) * liftK0 * (1 - c.settle); // time-lapse: lower, quicker swings; stopped: the swing comes down
+  const liftK = (1 - 0.4 * c.lapse) * liftK0 * (1 - c.settle);
+  const v = w.v;
   let loadL = 0, loadR = 0;
+  CYC_IO[0] = ph; CYC_IO[2] = duty;
   for (let l = 0; l < 4; l++) {
     let sw = sweep * (l < 2 ? 1 : 0.95);
     if (l === 3) sw *= 1 - lim * 0.55;
-    const { dz, dy, inStance, sp, s } = limbCycle(ph, off[l], duty, sw, liftK * (gallop ? l < 2 ? 0.13 : 0.12 : l < 2 ? 0.075 : 0.07) * (l === 3 ? 1 - lim * 0.5 : 1), v2);
+    CYC_IO[1] = off[l]; CYC_IO[3] = sw;
+    CYC_IO[4] = liftK * (gallop ? (l < 2 ? 0.13 : 0.12) : (l < 2 ? 0.075 : 0.07)) * (l === 3 ? 1 - lim * 0.5 : 1);
+    limbCycleAt(v2);
+    const dz = CYC_IO[5], dy = CYC_IO[6], inStance = CYC_IO[7], sp = CYC_IO[8], s = CYC_IO[9];
     const forced = !inStance && c.settle > 0.9;
-    const stance = inStance || forced ? 1 : 0; // a settled limb is on the ground wherever its swing had reached
+    const stance = inStance || forced ? 1 : 0;
     const reachZ = gallop ? (l < 2 ? 0.08 : -0.04) : 0;
+    const io = K_PI_IK + l * 5;
     if (!v2) {
-      w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? 0.13 : 0.08) + dy, (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ, 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
-      w.v[PI.contact + l] = stance;
-      if (l < 2 && !stance) w.r(l ? B.handR : B.handL, -dy * 3, 0, 0);
-      if (l >= 2 && !stance) w.r(l === 2 ? B.footL : B.footR, dy * 4, 0, 0);
+      v[io] = (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11);
+      v[io + 1] = (l < 2 ? 0.13 : 0.08) + dy;
+      v[io + 2] = (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ;
+      v[io + 3] = 1; v[io + 4] = l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4;
+      v[K_PI_CONTACT + l] = stance;
+      if (l < 2 && !stance) { const hb = (l ? K_B_HANDR : K_B_HANDL) * 3; v[hb] = -dy * 3; v[hb + 1] = 0; v[hb + 2] = 0; }
+      if (l >= 2 && !stance) { const fb = (l === 2 ? K_B_FOOTL : K_B_FOOTR) * 3; v[fb] = dy * 4; v[fb + 1] = 0; v[fb + 2] = 0; }
       continue;
     }
-    // A standing animal plants flat: the roll and the heel-off go with the walk (and none on a limb set down mid-swing).
-    stanceEnd(l < 2, inStance === 1, sp, s, (1 - c.settle) * (l < 2 ? roll : 1) * (forced ? 0 : 1), END);
-    w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? 0.13 : 0.08) + dy + END[1], (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ + END[2], 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
-    w.v[PI.contact + l] = stance;
+    ST_ARGS[0] = sp; ST_ARGS[1] = s; ST_ARGS[2] = (1 - c.settle) * (l < 2 ? roll : 1) * (forced ? 0 : 1);
+    stanceEndAt(l < 2, inStance === 1, ST_ARGS, END);
+    w.endOff[l * 3 + 1] = END[1]; w.endOff[l * 3 + 2] = END[2];
+    w.swingS[l] = stance ? -1 : s;
+    v[io] = (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11);
+    v[io + 1] = (l < 2 ? 0.13 : 0.08) + dy + END[1];
+    v[io + 2] = (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ + END[2];
+    v[io + 3] = 1; v[io + 4] = l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4;
+    v[K_PI_CONTACT + l] = stance;
     if (l < 2) {
-      // The fingers stay flat on the ground while the hand rolls over them (the MCP extends by the hand's pitch).
-      w.a(l ? B.handR : B.handL, (stance ? 0 : -dy * 3) + END[0]);
+      v[(l ? K_B_HANDR : K_B_HANDL) * 3] += (stance ? 0 : -dy * 3) + END[0];
       if (END[0] !== 0 && roll > 0) rollFingers(w, l ? 1 : 0, END[0]);
     } else {
-      // (No toes-down pitch through the swing as before C2: that put the toes of a swinging foot level with the planted
-      // soles a quarter of the way through the swing. The foot carries only its fading toe-off pitch.)
-      w.a(l === 2 ? B.footL : B.footR, END[0]);
-      if (END[0] !== 0) w.a(l === 2 ? B.toeL : B.toeR, -END[0]);
+      v[(l === 2 ? K_B_FOOTL : K_B_FOOTR) * 3] += END[0];
+      if (END[0] !== 0) v[(l === 2 ? K_B_TOEL : K_B_TOER) * 3] -= END[0];
     }
-    const ld = stanceLoad(inStance, sp, forced);
+    let ld: number;
+    if (!inStance) ld = forced ? 1 : 0;
+    else {
+      const a0 = sp <= 0 ? 0 : sp >= 0.08 ? 1 : sp / 0.08;
+      const b0 = sp <= 0.92 ? 0 : sp >= 1 ? 1 : (sp - 0.92) / 0.08;
+      ld = (a0 * a0 * (3 - 2 * a0)) * (1 - b0 * b0 * (3 - 2 * b0));
+    }
     if (l % 2) loadR += 0.5 * ld; else loadL += 0.5 * ld;
   }
-  // Chest roll toward the side carrying more weight.
-  if (v2) w.a(B.chest, 0, 0, loadRoll(loadL, loadR));
+  if (v2) v[K_B_CHEST * 3 + 2] += 0.04 * (loadL - loadR);
   const s1 = sin(ph * TAU), c2 = cos(ph * TAU * 2);
   if (gallop) {
-    // Bounding spine flexion, big vertical excursion, head low and forward.
-    w.v[PI.root + 1] += 0.05 * sin(ph * TAU + 0.8);
-    w.a(B.hips, 0.2 * sin(ph * TAU)).a(B.spine, -0.12 * sin(ph * TAU)).a(B.chest, -0.1 * sin(ph * TAU + 0.5));
-    w.a(B.neck, 0.1 + 0.1 * sin(ph * TAU)).a(B.head, 0.05);
+    const s1a = sin(ph * TAU + 0.8), s1b = sin(ph * TAU + 0.5);
+    v[K_PI_ROOT + 1] += 0.05 * s1a;
+    v[K_B_HIPS * 3] += 0.2 * s1; v[K_B_SPINE * 3] += -0.12 * s1; v[K_B_CHEST * 3] += -0.1 * s1b;
+    v[K_B_NECK * 3] += 0.1 + 0.1 * s1; v[K_B_HEAD * 3] += 0.05;
   } else {
-    // C2: sway, bob and counter-rotation grow with speed (gait.ts speedScale): a slow walk is nearly level.
-    const k = v2 ? speedScale(c.speedU) : 1, s = s1 * sway * k, b = c2 * sway * k;
-    w.v[PI.root + 1] += -0.012 * b - lim * 0.025 * Math.max(0, sin(ph * TAU + 1.6));
-    w.v[PI.root] += 0.012 * s;
-    w.a(B.hips, 0, 0, 0.05 * s + lim * 0.06).a(B.spine, 0, 0.05 * s, 0).a(B.chest, 0, -0.07 * s, 0.03 * s);
-    w.a(B.neck, 0.02 * b + lim * 0.1 * Math.max(0, sin(ph * TAU + 1.6)), -0.04 * s).a(B.head, -0.02 * b);
+    const ks = c.speedU / 1.2, k = v2 ? (ks < 0.3 ? 0.3 : ks > 1.4 ? 1.4 : ks) : 1;
+    const s = s1 * sway * k, b = c2 * sway * k;
+    const sl0 = sin(ph * TAU + 1.6), sl = sl0 > 0 ? sl0 : 0;
+    v[K_PI_ROOT + 1] += -0.012 * b - lim * 0.025 * sl;
+    v[K_PI_ROOT] += 0.012 * s;
+    v[K_B_HIPS * 3 + 2] += 0.05 * s + lim * 0.06;
+    v[K_B_SPINE * 3 + 1] += 0.05 * s;
+    v[K_B_CHEST * 3 + 1] += -0.07 * s; v[K_B_CHEST * 3 + 2] += 0.03 * s;
+    v[K_B_NECK * 3] += 0.02 * b + lim * 0.1 * sl; v[K_B_NECK * 3 + 1] += -0.04 * s;
+    v[K_B_HEAD * 3] += -0.02 * b;
   }
 }
 function bipedGait(w: Pw, c: PoseCtx, swagger: number) {
-  const f = c.freq > 0 ? c.freq : gaitFrequency('biped', c.speedU);
+  const f = c.freq > 0 ? c.freq : _gaitFrequency('biped', c.speedU);
   const duty = 0.6;
-  const sweep = c.stride > 0 ? c.stride * duty : clamp(c.speedU * duty / f, 0, 0.36);
-  const ph = c.phase, v2 = c.gaitV2 === true;
+  const swRaw = c.speedU * duty / f;
+  const sweep = c.stride > 0 ? c.stride * duty : (swRaw < 0 ? 0 : swRaw > 0.36 ? 0.36 : swRaw);
+  const ph = c.phase, v2 = c.gaitV2 === true, v = w.v;
   standBiped(w, c, 0.6);
-  w.r(B.hips, 0.42).r(B.spine, 0.06).r(B.chest, 0.02);
+  v[K_B_HIPS * 3] = 0.42; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+  v[K_B_SPINE * 3] = 0.06; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+  v[K_B_CHEST * 3] = 0.02; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+  CYC_IO[0] = ph; CYC_IO[2] = duty; CYC_IO[3] = sweep; CYC_IO[4] = (0.09 + swagger * 0.04) * (1 - 0.4 * c.lapse) * (1 - c.settle);
   for (let i = 0; i < 2; i++) {
-    const { dz, dy, inStance, sp, s } = limbCycle(ph, i * 0.5, duty, sweep, (0.09 + swagger * 0.04) * (1 - 0.4 * c.lapse) * (1 - c.settle), v2);
+    CYC_IO[1] = i * 0.5;
+    limbCycleAt(v2);
+    const dz = CYC_IO[5], dy = CYC_IO[6], inStance = CYC_IO[7], sp = CYC_IO[8], s = CYC_IO[9];
+    const bl = 2 + i, io = K_PI_IK + bl * 5;
     if (!v2) {
-      w.ik(LIMB.legL + i, (i ? -0.12 : 0.12) * (1 + swagger * 0.4), 0.08 + dy, 0.02 + dz, 1, 1);
-      w.v[PI.contact + LIMB.legL + i] = inStance || c.settle > 0.9 ? 1 : 0;
+      v[io] = (i ? -0.12 : 0.12) * (1 + swagger * 0.4); v[io + 1] = 0.08 + dy; v[io + 2] = 0.02 + dz; v[io + 3] = 1; v[io + 4] = 1;
+      v[K_PI_CONTACT + bl] = inStance || c.settle > 0.9 ? 1 : 0;
       continue;
     }
     const forced = !inStance && c.settle > 0.9;
-    stanceEnd(false, inStance === 1, sp, s, forced ? 0 : 1 - c.settle, END);
-    w.ik(LIMB.legL + i, (i ? -0.12 : 0.12) * (1 + swagger * 0.4), 0.08 + dy + END[1], 0.02 + dz + END[2], 1, 1);
-    w.v[PI.contact + LIMB.legL + i] = inStance || forced ? 1 : 0;
-    if (END[0] !== 0) w.a(i ? B.footR : B.footL, END[0]).a(i ? B.toeR : B.toeL, -END[0]);
+    ST_ARGS[0] = sp; ST_ARGS[1] = s; ST_ARGS[2] = forced ? 0 : 1 - c.settle;
+    stanceEndAt(false, inStance === 1, ST_ARGS, END);
+    w.endOff[bl * 3 + 1] = END[1]; w.endOff[bl * 3 + 2] = END[2];
+    w.swingS[bl] = inStance || forced ? -1 : s;
+    v[io] = (i ? -0.12 : 0.12) * (1 + swagger * 0.4); v[io + 1] = 0.08 + dy + END[1]; v[io + 2] = 0.02 + dz + END[2]; v[io + 3] = 1; v[io + 4] = 1;
+    v[K_PI_CONTACT + bl] = inStance || forced ? 1 : 0;
+    if (END[0] !== 0) { v[(i ? K_B_FOOTR : K_B_FOOTL) * 3] += END[0]; v[(i ? K_B_TOER : K_B_TOEL) * 3] -= END[0]; }
   }
-  const s1 = sin(ph * TAU), k = v2 ? speedScale(c.speedU) : 1;
-  // Swagger: shoulders hunched, arms held out and swung, whole body rocking (C2: the swagger's own rocking is a display
-  // and keeps its size; the walk's sway and bob grow with speed).
-  w.v[PI.root] += s1 * (0.02 * k + swagger * 0.045);
-  w.v[PI.root + 1] += -0.015 * k * cos(ph * TAU * 2);
-  w.a(B.hips, 0, 0, s1 * (0.05 * k + swagger * 0.1)).a(B.chest, 0, -s1 * 0.15, -s1 * 0.05);
-  w.r(B.clavL, 0, 0, 0.15 * swagger).r(B.clavR, 0, 0, -0.15 * swagger);
-  w.r(B.uarmL, -s1 * (0.35 + swagger * 0.2) - 0.1, 0, 0.3 + swagger * 0.35).r(B.farmL, -0.5 - swagger * 0.2);
-  w.r(B.uarmR, s1 * (0.35 + swagger * 0.2) - 0.1, 0, -0.3 - swagger * 0.35).r(B.farmR, -0.5 - swagger * 0.2);
-  w.v[PI.ik + LIMB.armL * 5 + 3] = 0; w.v[PI.ik + LIMB.armR * 5 + 3] = 0;
-  w.r(B.neck, -0.15).r(B.head, -0.1);
+  const s1 = sin(ph * TAU), ks = c.speedU / 1.2, k = v2 ? (ks < 0.3 ? 0.3 : ks > 1.4 ? 1.4 : ks) : 1;
+  v[K_PI_ROOT] += s1 * (0.02 * k + swagger * 0.045);
+  v[K_PI_ROOT + 1] += -0.015 * k * cos(ph * TAU * 2);
+  v[K_B_HIPS * 3 + 2] += s1 * (0.05 * k + swagger * 0.1);
+  v[K_B_CHEST * 3 + 1] += -s1 * 0.15; v[K_B_CHEST * 3 + 2] += -s1 * 0.05;
+  v[K_B_CLAVL * 3] = 0; v[K_B_CLAVL * 3 + 1] = 0; v[K_B_CLAVL * 3 + 2] = 0.15 * swagger;
+  v[K_B_CLAVR * 3] = 0; v[K_B_CLAVR * 3 + 1] = 0; v[K_B_CLAVR * 3 + 2] = -0.15 * swagger;
+  v[K_B_UARML * 3] = -s1 * (0.35 + swagger * 0.2) - 0.1; v[K_B_UARML * 3 + 1] = 0; v[K_B_UARML * 3 + 2] = 0.3 + swagger * 0.35;
+  v[K_B_FARML * 3] = -0.5 - swagger * 0.2; v[K_B_FARML * 3 + 1] = 0; v[K_B_FARML * 3 + 2] = 0;
+  v[K_B_UARMR * 3] = s1 * (0.35 + swagger * 0.2) - 0.1; v[K_B_UARMR * 3 + 1] = 0; v[K_B_UARMR * 3 + 2] = -0.3 - swagger * 0.35;
+  v[K_B_FARMR * 3] = -0.5 - swagger * 0.2; v[K_B_FARMR * 3 + 1] = 0; v[K_B_FARMR * 3 + 2] = 0;
+  v[K_PI_IK + 3] = 0; v[K_PI_IK + 8] = 0;
+  v[K_B_NECK * 3] = -0.15; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+  v[K_B_HEAD * 3] = -0.1; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = 0;
   grip(w, 0, 0.6); grip(w, 1, 0.6);
 }
 function climbCycle(w: Pw, c: PoseCtx, moving: number) {
-  w.set('ground', 0);
-  // Vertical body hugging the trunk (at +Z). Lateral-sequence climbing with limb phase ~0.46, duty 0.63 (about 2.5
-  // limbs holding on at once) [M, Neufuss et al. 2018]; the creature layer drives the phase by height climbed, so
-  // descending runs the cycle backwards and the animal goes down feet first.
+  const v = w.v;
+  v[K_PI_GROUND] = 0;
   const ph = c.phase, duty = 0.63, v2 = c.gaitV2 === true;
-  const lp = 0.36 + 0.2 * c.seed; // 0.46 ± 0.1 by individual
+  const lp = 0.36 + 0.2 * c.seed;
   if (v2) {
-    // C2: the chest against the bark (perch.ts climbChestTarget): off it while the arms pull, against it between pulls.
-    // The root moves by what takes the chest front from where this trunk posture has it to the target. The hips lean
-    // back and the spine curls a little more than before, so the belly stays off the bark while the chest is on it.
-    w.root(0, 0.45, -0.02 + climbChestTarget(climbPull(ph, lp, duty) * moving) - CLIMB_CHEST_REST);
-    w.r(B.hips, -0.45).r(B.spine, 0.35).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
+    CL_ARGS[0] = ph; CL_ARGS[1] = lp; CL_ARGS[2] = duty;
+    climbPullAt(CL_ARGS);
+    const pull = CL_ARGS[3] * moving;
+    v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.45; v[K_PI_ROOT + 2] = -0.02 + (-0.02 - 0.05 * pull) - K_CLIMB_REST;
+    v[K_B_HIPS * 3] = -0.45; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+    v[K_B_SPINE * 3] = 0.35; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
   } else {
-    w.root(0, 0.45, -0.02);
-    w.r(B.hips, -0.25).r(B.spine, 0.06).r(B.chest, 0.05).r(B.neck, -0.25).r(B.head, -0.15);
+    v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.45; v[K_PI_ROOT + 2] = -0.02;
+    v[K_B_HIPS * 3] = -0.25; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+    v[K_B_SPINE * 3] = 0.06; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
   }
+  v[K_B_CHEST * 3] = 0.05; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+  v[K_B_NECK * 3] = -0.25; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+  v[K_B_HEAD * 3] = -0.15; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = 0;
   const reachY = (c.stride > 0 ? c.stride : 0.55) * duty * moving;
   for (let l = 0; l < 4; l++) {
     const arm = l < 2;
     const phase = ((ph - (arm ? lp : 0) - (l % 2) * 0.5) % 1 + 1) % 1;
     const swing = (phase - duty) / (1 - duty);
-    const rise = phase < duty ? 0.5 - phase / duty : smooth(swing) - 0.5;
-    const away = phase < duty ? 0 : Math.sin(Math.PI * swing) * 0.06 * moving;
-    w.ik(l, (l % 2 ? -1 : 1) * (arm ? 0.16 : 0.17), (arm ? 1.02 : 0.3) + rise * reachY,
-      (arm ? 0.17 : 0.15) - away, 1, arm ? 0.5 : 0.3);
-    w.v[PI.contact + l] = moving < 0.05 || phase < duty ? 1 : 0;
+    const swC = swing < 0 ? 0 : swing > 1 ? 1 : swing;
+    const rise = phase < duty ? 0.5 - phase / duty : swC * swC * (3 - 2 * swC) - 0.5;
+    const away = phase < duty ? 0 : sin(Math.PI * swing) * 0.06 * moving;
+    const io = K_PI_IK + l * 5;
+    v[io] = (l % 2 ? -1 : 1) * (arm ? 0.16 : 0.17);
+    v[io + 1] = (arm ? 1.02 : 0.3) + rise * reachY;
+    v[io + 2] = (arm ? 0.17 : 0.15) - away;
+    v[io + 3] = 1; v[io + 4] = arm ? 0.5 : 0.3;
+    v[K_PI_CONTACT + l] = moving < 0.05 || phase < duty ? 1 : 0;
   }
-  w.r(B.handL, -1.4, 0, 0.4).r(B.handR, -1.4, 0, -0.4);
-  w.r(B.footL, -0.9, 0.5, 0).r(B.footR, -0.9, -0.5, 0);
+  v[K_B_HANDL * 3] = -1.4; v[K_B_HANDL * 3 + 1] = 0; v[K_B_HANDL * 3 + 2] = 0.4;
+  v[K_B_HANDR * 3] = -1.4; v[K_B_HANDR * 3 + 1] = 0; v[K_B_HANDR * 3 + 2] = -0.4;
+  v[K_B_FOOTL * 3] = -0.9; v[K_B_FOOTL * 3 + 1] = 0.5; v[K_B_FOOTL * 3 + 2] = 0;
+  v[K_B_FOOTR * 3] = -0.9; v[K_B_FOOTR * 3 + 1] = -0.5; v[K_B_FOOTR * 3 + 2] = 0;
   grip(w, 0); grip(w, 1);
-  w.v[PI.root + 1] += sin(ph * TAU * 2) * (v2 ? CLIMB_BOB : 0.02) * moving;
-  w.a(B.hips, 0, 0, sin(ph * TAU) * 0.08 * moving).a(B.chest, 0, sin(ph * TAU) * 0.1 * moving);
+  v[K_PI_ROOT + 1] += sin(ph * TAU * 2) * (v2 ? K_CLIMB_BOB : 0.02) * moving;
+  v[K_B_HIPS * 3 + 2] += sin(ph * TAU) * 0.08 * moving;
+  v[K_B_CHEST * 3 + 1] += sin(ph * TAU) * 0.1 * moving;
 }
 
 // ---------------------------------------------------------------------------
@@ -896,70 +1057,73 @@ export const CALL_ACT = { none: 0, sway: 1, stamp: 2, slap: 3, shake: 4 } as con
 export const CALL_JOIN = { none: 0, joins: 1, answers: 2 } as const;
 /** Vigour from which an adult male stands upright at the climax, an animal rises to all fours, and a male slaps the
  * ground or shakes the branch it holds; added to the clip's clock, CALL_QUIET says "no voice: it only listens". */
-export const CALL_UPRIGHT_V = 0.78, CALL_ALLFOURS_V = 0.46, CALL_SLAP_V = 0.56, CALL_SHAKE_V = 0.6, CALL_QUIET = 999;
-/**
- * A caller's vigour for one call, 0..1: its class by age and sex, its standing if it is adult, its arousal above a calm
- * caller's 0.3, and a share of its own for this call (+-0.15). Never falls as rank or arousal rises.
- */
-export function callVigour(seed: number, male: boolean, age: number, rank: number, arousal: number, callN: number): number {
+const K_CALL_UPRIGHT = 0.78, K_CALL_ALLFOURS = 0.46, K_CALL_SLAP = 0.56, K_CALL_SHAKE = 0.6;
+export const CALL_UPRIGHT_V = K_CALL_UPRIGHT, CALL_ALLFOURS_V = K_CALL_ALLFOURS, CALL_SLAP_V = K_CALL_SLAP, CALL_SHAKE_V = K_CALL_SHAKE, CALL_QUIET = 999;
+function _callVigour(seed: number, male: boolean, age: number, rank: number, arousal: number, callN: number): number {
   const cls = age < 4 ? 0.05 : age < 8 ? 0.13 : male ? (age < 15 ? 0.36 : 0.5) : (age < 15 ? 0.2 : 0.26);
-  const standing = age >= 15 ? clamp(rank, 0, 1) : 0;
-  return clamp(cls + (male ? 0.24 : 0.1) * standing + 0.5 * Math.max(0, arousal - 0.3) + (cyc01(callN, seed, 140) - 0.5) * 0.3, 0, 1);
+  const rk = rank < 0 ? 0 : rank > 1 ? 1 : rank;
+  const standing = age >= 15 ? rk : 0;
+  const ar = arousal > 0.3 ? arousal - 0.3 : 0;
+  const r = cls + (male ? 0.24 : 0.1) * standing + 0.5 * ar + (cyc01(callN, seed, 140) - 0.5) * 0.3;
+  return r < 0 ? 0 : r > 1 ? 1 : r;
 }
-/** One call as it is drawn: the vigour, how far it rises and what it does at the climax, the length of each part (s)
- * and of the whole, where in the sequence it enters (s), and the rates of its hoos and its fastest pants (per second). */
+export function callVigour(seed: number, male: boolean, age: number, rank: number, arousal: number, callN: number): number {
+  return _callVigour(seed, male, age, rank, arousal, callN);
+}
 export interface CallStyle { vigour: number; rise: number; act: number; intro: number; build: number; climax: number; down: number; total: number; enter: number; hoo: number; pant: number }
 const CS: CallStyle = { vigour: 0, rise: 0, act: 0, intro: 0, build: 0, climax: 0, down: 0, total: 0, enter: 0, hoo: 0, pant: 0 };
-export function callStyle(c: PoseCtx, out: CallStyle = { vigour: 0, rise: 0, act: 0, intro: 0, build: 0, climax: 0, down: 0, total: 0, enter: 0, hoo: 0, pant: 0 }): CallStyle {
-  const n = c.callN ?? 0, s = c.seed, v = callVigour(s, c.male, c.age, c.rank ?? 0.3, c.arousal ?? 0.3, n), adultMale = c.male && c.age >= 15;
+function _callStyle(c: PoseCtx, out: CallStyle): CallStyle {
+  const n = c.callN ?? 0, s = c.seed, v = _callVigour(s, c.male, c.age, c.rank ?? 0.3, c.arousal ?? 0.3, n), adultMale = c.male && c.age >= 15;
   out.vigour = v;
-  // (Nobody under eight rises: an infant or a juvenile calls from where it sits, however worked up.)
-  out.rise = c.inTree || c.age < 8 ? CALL_RISE.none : adultMale && v >= CALL_UPRIGHT_V ? CALL_RISE.upright : v >= CALL_ALLFOURS_V ? CALL_RISE.allFours : CALL_RISE.none;
-  out.act = c.inTree ? (adultMale && v >= CALL_SHAKE_V ? CALL_ACT.shake : CALL_ACT.none)
-    : out.rise === CALL_RISE.upright ? (cyc01(n, s, 141) < 0.5 ? CALL_ACT.sway : CALL_ACT.stamp)
-      : adultMale && v >= CALL_SLAP_V && (out.rise === CALL_RISE.allFours || c.role === CALL_BASE.quad) && cyc01(n, s, 142) < 0.5 ? CALL_ACT.slap : CALL_ACT.none;
-  // Each part's length is drawn for the call: low hoos 1.5 to 5 s, the build-up 2.2 to 5.2 s, the climax 1 to 3.3 s
-  // (longer with vigour), the let-down 0.9 to 2.5 s: 6 to 16 s in all.
+  out.rise = c.inTree || c.age < 8 ? 0 : adultMale && v >= K_CALL_UPRIGHT ? 2 : v >= K_CALL_ALLFOURS ? 1 : 0;
+  out.act = c.inTree ? (adultMale && v >= K_CALL_SHAKE ? 4 : 0)
+    : out.rise === 2 ? (cyc01(n, s, 141) < 0.5 ? 1 : 2)
+      : adultMale && v >= K_CALL_SLAP && (out.rise === 1 || c.role === 1) && cyc01(n, s, 142) < 0.5 ? 3 : 0;
   out.intro = 1.5 + 3.5 * cyc01(n, s, 143); out.build = 2.2 + 3.0 * cyc01(n, s, 144); out.climax = 1.0 + 1.5 * cyc01(n, s, 145) * (0.5 + v); out.down = 0.9 + 1.6 * cyc01(n, s, 146);
   out.total = out.intro + out.build + out.climax + out.down;
-  // A caller that joins comes in between the last of the low hoos and six tenths of the build-up; one that answers
-  // gives a shortened introduction.
-  const j = c.join ?? CALL_JOIN.none;
-  out.enter = j === CALL_JOIN.joins ? out.intro * (0.6 + 0.4 * cyc01(n, s, 149)) + out.build * 0.6 * cyc01(n, s, 150) : j === CALL_JOIN.answers ? out.intro * (0.3 + 0.5 * cyc01(n, s, 149)) : 0;
+  const j = c.join ?? 0;
+  out.enter = j === 1 ? out.intro * (0.6 + 0.4 * cyc01(n, s, 149)) + out.build * 0.6 * cyc01(n, s, 150) : j === 2 ? out.intro * (0.3 + 0.5 * cyc01(n, s, 149)) : 0;
   out.hoo = 1.1 + 0.6 * cyc01(0, s, 147); out.pant = 4.2 + 1.6 * cyc01(0, s, 148);
   return out;
 }
-/** Where a pant-hoot is at `tau` seconds into its sequence: how much of it is on, how far the build-up has come, the
- * climax, the let-down, the listening afterwards (each 0..1), and the beat of the voice (0..1). Written here. */
+export function callStyle(c: PoseCtx, out: CallStyle = { vigour: 0, rise: 0, act: 0, intro: 0, build: 0, climax: 0, down: 0, total: 0, enter: 0, hoo: 0, pant: 0 }): CallStyle {
+  return _callStyle(c, out);
+}
 const HE = { on: 0, build: 0, climax: 0, down: 0, after: 0, pulse: 0 };
-function hootEnv(tau: number, st: CallStyle): void {
-  const cs = st.intro + st.build, ce = cs + st.climax;
-  HE.on = smooth(tau / 0.5) * (1 - smooth((tau - st.total) / 0.7));
-  HE.build = smooth((tau - st.intro) / st.build);
-  HE.climax = smooth((tau - cs + 0.25) / 0.5) * (1 - smooth((tau - ce + 0.15) / 0.5));
-  HE.down = smooth((tau - ce) / st.down);
-  HE.after = smooth((tau - st.total) / 1.0);
-  // The beat: low hoos at the animal's own rate, pants that quicken through the build-up, a tremor in the climax,
-  // pants that slow in the let-down. One running phase, so the mouth never skips.
+const HE_IN = new Float64Array(2); // [0]=tau, [1]=amount
+function hootEnvAt(st: CallStyle): void {
+  const tau = HE_IN[0], cs = st.intro + st.build, ce = cs + st.climax;
+  const s0 = tau / 0.5, a0 = s0 < 0 ? 0 : s0 > 1 ? 1 : s0;
+  const s1 = (tau - st.total) / 0.7, a1 = s1 < 0 ? 0 : s1 > 1 ? 1 : s1;
+  HE.on = a0 * a0 * (3 - 2 * a0) * (1 - a1 * a1 * (3 - 2 * a1));
+  const sb = (tau - st.intro) / st.build, ab = sb < 0 ? 0 : sb > 1 ? 1 : sb;
+  HE.build = ab * ab * (3 - 2 * ab);
+  const sc0 = (tau - cs + 0.25) / 0.5, ac0 = sc0 < 0 ? 0 : sc0 > 1 ? 1 : sc0;
+  const sc1 = (tau - ce + 0.15) / 0.5, ac1 = sc1 < 0 ? 0 : sc1 > 1 ? 1 : sc1;
+  HE.climax = ac0 * ac0 * (3 - 2 * ac0) * (1 - ac1 * ac1 * (3 - 2 * ac1));
+  const sd = (tau - ce) / st.down, ad = sd < 0 ? 0 : sd > 1 ? 1 : sd;
+  HE.down = ad * ad * (3 - 2 * ad);
+  const sa = tau - st.total, aa = sa < 0 ? 0 : sa > 1 ? 1 : sa;
+  HE.after = aa * aa * (3 - 2 * aa);
   const pb = st.hoo * st.intro, pc = pb + 2.2 * st.build + (st.pant - 2.2) * st.build / 2, pd = pc + 6.5 * st.climax, r0 = st.pant * 0.75;
   let ph: number;
   if (tau < st.intro) ph = st.hoo * tau;
   else if (tau < cs) { const x = tau - st.intro; ph = pb + 2.2 * x + (st.pant - 2.2) * x * x / (2 * st.build); }
   else if (tau < ce) ph = pc + 6.5 * (tau - cs);
-  else { const x = Math.min(tau - ce, st.down); ph = pd + r0 * x + (1.8 - r0) * x * x / (2 * st.down); }
+  else { const x = tau - ce < st.down ? tau - ce : st.down; ph = pd + r0 * x + (1.8 - r0) * x * x / (2 * st.down); }
   HE.pulse = 0.5 - 0.5 * cos(TAU * ph);
 }
-/** The mouth and the lips of the pant-hoot hootEnv was last asked about, `k` of it (1 in the clip): the lips pushed
- * forward and opening a little on each low hoo, wider and faster through the build-up, the mouth wide with the lips
- * drawn back at the climax (wider with vigour), the pants again in the let-down. Laid over what the pose holds. */
-function hootFace(w: Pw, st: CallStyle, k: number): void {
-  const E = HE.on * k, C = HE.climax, vg = clamp(st.vigour / 0.6, 0, 1), wide = 0.5 + 0.42 * vg;
+function hootFaceAt(w: Pw, st: CallStyle): void {
+  const E = HE.on * HE_IN[1], C = HE.climax, vgr = st.vigour / 0.6, vg = vgr < 0 ? 0 : vgr > 1 ? 1 : vgr, wide = 0.5 + 0.42 * vg;
   const pant = 0.07 + (0.12 + 0.2 * HE.build * (1 - HE.down)) * (0.6 + 0.4 * vg) * HE.pulse, v = w.v;
-  const mouth = E * mix(pant, wide * (0.94 + 0.06 * HE.pulse), C), funnel = E * mix(0.9 - 0.3 * HE.build * (1 - 0.5 * HE.down), 0.12, C), grin = E * C * (0.15 + 0.5 * st.vigour);
-  if (mouth > v[PI.mouth]) v[PI.mouth] = mouth;
-  if (funnel > v[PI.funnel]) v[PI.funnel] = funnel;
-  if (grin > v[PI.grin]) v[PI.grin] = grin;
-  browMax(v, E * (0.3 + 0.4 * Math.max(HE.pulse * (1 - C), C)));
+  const mouth = E * (pant + (wide * (0.94 + 0.06 * HE.pulse) - pant) * C);
+  const f0 = 0.9 - 0.3 * HE.build * (1 - 0.5 * HE.down), funnel = E * (f0 + (0.12 - f0) * C);
+  const grin = E * C * (0.15 + 0.5 * st.vigour);
+  if (mouth > v[K_PI_MOUTH]) v[K_PI_MOUTH] = mouth;
+  if (funnel > v[K_PI_FUNNEL]) v[K_PI_FUNNEL] = funnel;
+  if (grin > v[K_PI_GRIN]) v[K_PI_GRIN] = grin;
+  const pc = HE.pulse * (1 - C), bm = E * (0.3 + 0.4 * (pc > C ? pc : C));
+  if (Math.abs(bm) > Math.abs(v[K_PI_BROW])) v[K_PI_BROW] = bm;
 }
 // Two poses to work a second and a third posture out in, before they are mixed into the caller's (never allocated per frame).
 const SCR_A = new Pw().bind(createPose()), SCR_B = new Pw().bind(createPose());
@@ -989,20 +1153,14 @@ function hootSeat(w: Pw, c: PoseCtx): void {
 }
 /** How far a caller that does not rise is off its rump all the same (0 seated; up to 0.42 of the way to all fours: a
  * squat, the rump clear of the ground and the hands low in front). Four animals in ten squat; nobody under four years. */
-export function callSquat(seed: number, age: number): number { const h = cyc01(0, seed, 175); return age < 4 || h < 0.6 ? 0 : 0.24 + 0.45 * (h - 0.6); }
-/** Seconds over which a caller comes up into its squat (and a joiner into what it is already up by) when its call begins. */
-export const CALL_SETTLE_S = 1.4;
-/**
- * How far the voice moves the body (second reading; stylizations): the head's nod with each hoo and pant (rad, on the
- * neck and on the head, for a caller of middling vigour), the heave of the chest (rad) and the lift of the body (body
- * lengths) with each pant at the height of the build-up. They were 0.01, 0.02, 0.045 and 0.012: filmed from eight
- * metres, a quiet caller sat or stood without moving for the seven seconds of its low hoos and build-up, opened its
- * mouth for two seconds and was still again. A caller's vigour scales them (CALL_VOICE_K at none and at full).
- */
-export const CALL_NOD = [0.055, 0.075] as const, CALL_HEAVE = 0.125, CALL_LIFT = 0.026, CALL_VOICE_K = [0.7, 1.3] as const;
-/** Whether the pant-hoot a caller gives is over, `tau` seconds after the layer first drew it (creatures.ts Anim.hootT):
- * its sequence done and a second more. From then on it only listens, and idle life may go on (creatures.ts). */
-export function callOver(c: PoseCtx, tau: number): boolean { const st = callStyle(c, CS); return tau + st.enter > st.total + 1; }
+const K_CALL_SETTLE = 1.4, K_CALL_NOD0 = 0.055, K_CALL_NOD1 = 0.075, K_CALL_HEAVE = 0.125, K_CALL_LIFT = 0.026, K_CALL_VK0 = 0.7, K_CALL_VK1 = 1.3;
+function _callSquat(seed: number, age: number): number { const h = cyc01(0, seed, 175); return age < 4 || h < 0.6 ? 0 : 0.24 + 0.45 * (h - 0.6); }
+export function callSquat(seed: number, age: number): number { return _callSquat(seed, age); }
+export const CALL_SETTLE_S = K_CALL_SETTLE;
+export const CALL_NOD = [K_CALL_NOD0, K_CALL_NOD1] as const, CALL_HEAVE = K_CALL_HEAVE, CALL_LIFT = K_CALL_LIFT, CALL_VOICE_K = [K_CALL_VK0, K_CALL_VK1] as const;
+export function callOver(c: PoseCtx, tau: number): boolean { const st = _callStyle(c, CS); return tau + st.enter > st.total + 1; }
+/** Allocation-free callOver reading tau from tArr[tIdx] (GP-1). */
+export function callOverAt(c: PoseCtx, tArr: Float64Array, tIdx: number): boolean { const st = _callStyle(c, CS); return tArr[tIdx] + st.enter > st.total + 1; }
 /** Height of the wrist of a seated caller's hand that rests its knuckles on the ground (body lengths). */
 const HOOT_KNUCKLE_Y = 0.16;
 /** A caller on all fours, the head up; an adult male of some vigour may slap the ground with one hand through the climax. */
@@ -1110,39 +1268,70 @@ export const CLIPS: Record<string, Clip> = {
   forage(w, c) {
     // In a crown: a cluster held in one hand, picks from it with the other, then chewing (stage W9, crownFeed above).
     if (c.inTree) { crownFeed(w, c); return; }
-    // Reach and pluck, bring to the mouth, chew.
-    // Stage W12 (stylization): this was one loop of 3.4 s for every animal, each only at its own point in it. Now the
-    // animal keeps a bar of its own length (FORAGE_BAR_S) from its own starting point; the pick takes FORAGE_PICK_S of
-    // the bar and begins after a pause drawn for that bar; about one bar in seven it only chews; and now and then it
-    // picks with the other hand. The keyframes are the old loop's: its first 82% was the pick, the rest the hand at rest.
-    const P = FORAGE_BAR_S[0] + (FORAGE_BAR_S[1] - FORAGE_BAR_S[0]) * cyc01(0, c.seed, 110), u = c.t + P * cyc01(1, c.seed, 110), n = Math.floor(u / P);
-    const v = cyc01(n, c.seed, 111) < FORAGE_IDLE_SHARE ? -1 : barProgress(u, P, FORAGE_PICK_S, c.seed, 112);
-    const cyc = v < 0 ? 0.9 : v * 0.82;
-    sitBase(w, c, 0.15, 0.2);
-    const up = c.inTree ? 0.45 : 0.1;
-    const side: 0 | 1 = (c.seed > 0.5) === (cyc01(n, c.seed, 113) < FORAGE_MAIN_HAND) ? 1 : 0;
-    const sx = side ? -1 : 1;
-    // (Both hands rest in the picking hand's resting place, so nothing moves when the hand changes between bars.)
-    reach(w, 0, 0.14, 0.34, 0.32, 0.3, 0, 0, 0); grip(w, 0, 0.5); reach(w, 1, -0.14, 0.34, 0.32, 0.3, 0, 0, 0); grip(w, 1, 0.5);
-    const pickX = sx * (0.28 + 0.06 * sin(c.seed * 20)), pickY = c.inTree ? 1.15 : 0.13, pickZ = c.inTree ? 0.3 : 0.42;
-    // Keyframes: rest (on the knee) → pick → mouth → rest, each leg eased so the hand never jumps.
-    const restX = sx * 0.14, restY = 0.34, restZ = 0.32, mouthX = sx * 0.03, mouthZ = mouthPoint[2] + 0.04;
-    let t: number;
-    if (cyc < 0.3) { t = smooth(cyc / 0.3); reach(w, side, mix(restX, pickX, t), mix(restY, pickY, t), mix(restZ, pickZ, t), mix(0.3, -1.2 - up, t), 0, 0, 0.6 * t); grip(w, side, 0.5); }
-    else if (cyc < 0.45) { reach(w, side, pickX, pickY + sin(c.t * 18) * 0.01, pickZ, -1.2 - up, 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
-    else if (cyc < 0.7) { t = smooth((cyc - 0.45) / 0.25); reach(w, side, mix(pickX, mouthX, t), mix(pickY, mouthPoint[1], t), mix(pickZ, mouthZ, t), mix(-1.2 - up, -1.8, t), 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
-    else if (cyc < 0.82) { t = smooth((cyc - 0.7) / 0.12); reach(w, side, mix(mouthX, restX, t), mix(mouthPoint[1], restY, t), mix(mouthZ, restZ, t), mix(-1.8, 0.3, t), 0, 0, 0.6 * (1 - t)); grip(w, side, mix(1, 0.5, t)); }
-    else { reach(w, side, restX, restY, restZ, 0.3, 0, 0, 0); grip(w, side, 0.5); }
-    // In a crown the free arm often holds a branch overhead while feeding (arm-hanging, no brachiation)
-    // [M, Hunt 1992]; about half of individuals by seed.
-    if (c.inTree && c.seed > 0.45) { const o: 0 | 1 = side ? 0 : 1; reach(w, o, -sx * 0.14, 1.32, 0.1, -2.9, 0, -sx * 0.3, 0.4); grip(w, o, 1); w.a(B.chest, 0, 0, -sx * 0.08); }
-    // Look at the hand while picking, chew afterwards.
-    const chew = cyc > 0.62 ? 0.25 + 0.2 * sin(ownClock(c.t, c.seed, 11, 5, 0.15) * 9) : 0.05;
-    w.face(chew, 0.1);
-    // (W12: the head and chest go to the hand and come back over a moment; they used to step there in one frame.)
-    const look = smooth(cyc / 0.06) * (1 - smooth((cyc - 0.42) / 0.06));
-    w.a(B.head, mix(0.1, -0.2 - up * 0.5, look), sx * 0.35 * look, 0);
-    w.a(B.chest, 0.05 * look, sx * 0.2 * look, 0);
+    // Reach and pluck, bring to the mouth, chew (inline hashes/smooth/reach to stay zero-alloc under V8; GP-1).
+    const seed = c.seed, s78 = seed * 78.233;
+    const h0 = sin(s78 + 110 * 37.719) * 43758.5453, r0 = h0 - Math.floor(h0);
+    const h1 = sin(12.9898 + s78 + 110 * 37.719) * 43758.5453, r1 = h1 - Math.floor(h1);
+    const P = 3.2 + 1.6 * r0, u = c.t + P * r1, n = Math.floor(u / P);
+    const h2 = sin(n * 12.9898 + s78 + 111 * 37.719) * 43758.5453, r2 = h2 - Math.floor(h2);
+    let cyc = 0.9;
+    if (r2 >= 0.15) {
+      const h3 = sin(n * 12.9898 + s78 + 112 * 37.719) * 43758.5453, r3 = h3 - Math.floor(h3);
+      const pv = (u - n * P - r3 * (P - 2.75)) / 2.75;
+      if (pv >= 0 && pv < 1) cyc = pv * 0.82;
+    }
+    SB_IO[0] = 0.15; SB_IO[1] = 0.2; sitBaseAt(w, c);
+    const up = 0.1;
+    const h4 = sin(n * 12.9898 + s78 + 113 * 37.719) * 43758.5453, r4 = h4 - Math.floor(h4);
+    const side: 0 | 1 = (seed > 0.5) === (r4 < 0.85) ? 1 : 0;
+    const sx = side ? -1 : 1, v = w.v, ik = K_PI_IK, ct = K_PI_CONTACT;
+    // Both hands rest in the picking hand's resting place, so nothing moves when the hand changes between bars.
+    v[ik] = 0.14; v[ik + 1] = 0.34; v[ik + 2] = 0.32; v[ik + 3] = 1; v[ik + 4] = 0; v[ct] = 0;
+    v[K_B_HANDL * 3] = 0.3; v[K_B_HANDL * 3 + 1] = 0; v[K_B_HANDL * 3 + 2] = 0;
+    v[K_B_FINGL * 3] = 0.35; v[K_B_FINGL * 3 + 1] = 0; v[K_B_FINGL * 3 + 2] = 0;
+    v[K_B_FINGL2 * 3] = 0.65; v[K_B_FINGL2 * 3 + 1] = 0; v[K_B_FINGL2 * 3 + 2] = 0;
+    v[ik + 5] = -0.14; v[ik + 6] = 0.34; v[ik + 7] = 0.32; v[ik + 8] = 1; v[ik + 9] = 0; v[ct + 1] = 0;
+    v[K_B_HANDR * 3] = 0.3; v[K_B_HANDR * 3 + 1] = 0; v[K_B_HANDR * 3 + 2] = 0;
+    v[K_B_FINGR * 3] = 0.35; v[K_B_FINGR * 3 + 1] = 0; v[K_B_FINGR * 3 + 2] = 0;
+    v[K_B_FINGR2 * 3] = 0.65; v[K_B_FINGR2 * 3 + 1] = 0; v[K_B_FINGR2 * 3 + 2] = 0;
+    const pickX = sx * (0.28 + 0.06 * sin(seed * 20)), pickY = 0.13, pickZ = 0.42;
+    const restX = sx * 0.14, restY = 0.34, restZ = 0.32, mouthX = sx * 0.03, mouthY = 0.78, mouthZ = 0.40;
+    const so = ik + (side ? 5 : 0), hb = (side ? K_B_HANDR : K_B_HANDL) * 3;
+    const f1 = (side ? K_B_FINGR : K_B_FINGL) * 3, f2 = (side ? K_B_FINGR2 : K_B_FINGL2) * 3;
+    let rx = restX, ry = restY, rz = restZ, hx = 0.3, lk = 0, gr = 0.5;
+    if (cyc < 0.3) {
+      let s0 = cyc / 0.3; if (s0 < 0) s0 = 0; else if (s0 > 1) s0 = 1; const t = s0 * s0 * (3 - 2 * s0);
+      rx = restX + (pickX - restX) * t; ry = restY + (pickY - restY) * t; rz = restZ + (pickZ - restZ) * t;
+      hx = 0.3 + (-1.2 - up - 0.3) * t; lk = 0.6 * t;
+    } else if (cyc < 0.45) {
+      rx = pickX; ry = pickY + sin(c.t * 18) * 0.01; rz = pickZ; hx = -1.2 - up; lk = 0.6; gr = 1;
+      w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit;
+    } else if (cyc < 0.7) {
+      let s0 = (cyc - 0.45) / 0.25; if (s0 < 0) s0 = 0; else if (s0 > 1) s0 = 1; const t = s0 * s0 * (3 - 2 * s0);
+      rx = pickX + (mouthX - pickX) * t; ry = pickY + (mouthY - pickY) * t; rz = pickZ + (mouthZ - pickZ) * t;
+      hx = (-1.2 - up) + (-1.8 - (-1.2 - up)) * t; lk = 0.6; gr = 1;
+      w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit;
+    } else if (cyc < 0.82) {
+      let s0 = (cyc - 0.7) / 0.12; if (s0 < 0) s0 = 0; else if (s0 > 1) s0 = 1; const t = s0 * s0 * (3 - 2 * s0);
+      rx = mouthX + (restX - mouthX) * t; ry = mouthY + (restY - mouthY) * t; rz = mouthZ + (restZ - mouthZ) * t;
+      hx = -1.8 + (0.3 - -1.8) * t; lk = 0.6 * (1 - t); gr = 1 + (0.5 - 1) * t;
+    }
+    v[so] = rx; v[so + 1] = ry; v[so + 2] = rz; v[so + 3] = 1; v[so + 4] = lk;
+    v[hb] = hx; v[hb + 1] = 0; v[hb + 2] = 0;
+    v[f1] = 0.7 * gr; v[f1 + 1] = 0; v[f1 + 2] = 0;
+    v[f2] = 1.3 * gr; v[f2 + 1] = 0; v[f2 + 2] = 0;
+    let chew = 0.05;
+    if (cyc > 0.62) {
+      const hc0 = sin(s78 + 111 * 37.719) * 43758.5453, hc1 = sin(12.9898 + s78 + 111 * 37.719) * 43758.5453;
+      const oc = c.t * (1 + (2 * (hc0 - Math.floor(hc0)) - 1) * 0.15) + 5 * (hc1 - Math.floor(hc1));
+      chew = 0.25 + 0.2 * sin(oc * 9);
+    }
+    v[K_PI_COVER] = 0; v[K_PI_MOUTH] = chew; v[K_PI_FUNNEL] = 0.1; v[K_PI_GRIN] = 0;
+    let l0 = cyc / 0.06; if (l0 < 0) l0 = 0; else if (l0 > 1) l0 = 1;
+    let l1 = (cyc - 0.42) / 0.06; if (l1 < 0) l1 = 0; else if (l1 > 1) l1 = 1;
+    const look = (l0 * l0 * (3 - 2 * l0)) * (1 - l1 * l1 * (3 - 2 * l1));
+    v[K_B_HEAD * 3] += 0.1 + (-0.2 - up * 0.5 - 0.1) * look; v[K_B_HEAD * 3 + 1] += sx * 0.35 * look;
+    v[K_B_CHEST * 3] += 0.05 * look; v[K_B_CHEST * 3 + 1] += sx * 0.2 * look;
   },
   drink(w, c) {
     const s = c.seed;
@@ -1183,58 +1372,69 @@ export const CLIPS: Record<string, Clip> = {
     const D = 1.3 + 0.9 * cyc01(BAR.n, s, 44), v = (BAR.x - cyc01(BAR.n, s, 45) * (BAR.len - D)) / D;
     const up = v > 0 && v < 1 ? smooth(v / 0.3) * (1 - smooth((v - 0.62) / 0.38)) : 0, dir = cyc01(BAR.n, s, 47) < 0.5 ? -1 : 1;
     w.a(B.neck, -0.3 * up, 0.2 * dir * up, 0).a(B.head, -0.35 * up, 0.3 * dir * up, 0).a(B.chest, -0.05 * up);
-    w.face((0.08 + 0.06 * pulse(ownClock(c.t, c.seed, 12, 6, 0.25) * 5)) * (1 - 0.6 * up), 0.55 * (1 - up));   // (W12: the lips on the animal's own clock)
+    w.face((0.08 + 0.06 * pulse(_ownClock(c.t, c.seed, 12, 6, 0.25) * 5)) * (1 - 0.6 * up), 0.55 * (1 - up));   // (W12: the lips on the animal's own clock)
   },
   groom(w, c) {
-    // Groomer (v2, stylization: see GROOM_SITE_S above): seated close behind (or facing) the partner. The work site
-    // travels over the partner's body every ~9 s; the trunk leans and the head turns down to it; one hand holds the
-    // hair apart while the other combs in strokes of 0.07 body lengths, about 10 cm on an adult (picks taken to the
-    // mouth are written but off: GROOM_PICK_TO_MOUTH).
-    // Mother-and-infant variant (role GROOM_LAP; stage W5, stylization, no source): the infant she holds clings to her
-    // belly with its back outward; she sits more upright with her knees apart, one hand under its rump, and combs
-    // shorter strokes over its back, looking down at it.
-    // Stage W9: a partner faced one-way (GROOM_FRONT) or with an infant between the two (GROOM_HIGH) is worked on face to face.
     const mutual = c.role === 1 || c.role === GROOM_FRONT || c.role === GROOM_HIGH, lap = c.role === GROOM_LAP, T = c.pairT;
-    sitBase(w, c, lap ? 0.1 : 0.5, lap ? 0.9 : 0.25);
+    SB_IO[0] = lap ? 0.1 : 0.5; SB_IO[1] = lap ? 0.9 : 0.25; sitBaseAt(w, c);
+    const v = w.v, seed = c.seed, s78 = seed * 78.233;
     let lean = 0.5, yaw = 0, toMouth = 0;
     if (c.hasTarget && c.tdist < 2.4) {
-      // A lying partner's spine is level: the hair is above the bones, not in front of them.
-      const lying = !lap && c.hasBones ? 1 - smooth(((c.pb[13] - c.pb[1]) / c.tsize - 0.1) / 0.2) : 0;
-      // (Stage W12: how long a groomer stays at a site and how fast it combs are its own: 6.3 to 11.7 s, 1.1 to 1.9
-      // strokes a second. Every groomer used to change site every 9 s and comb at 1.5 a second.)
-      const S = GROOM_SITE_S * ownTempo(c.seed, 15, 0.3);
-      const n = Math.floor(T / S), u = smooth(((T / S) % 1) * S / GROOM_MOVE_S);
+      let ly0 = 0;
+      if (!lap && c.hasBones) {
+        let t = ((c.pb[13] - c.pb[1]) / c.tsize - 0.1) / 0.2;
+        if (t < 0) t = 0; else if (t > 1) t = 1;
+        ly0 = 1 - t * t * (3 - 2 * t);
+      }
+      const lying = ly0;
+      const hs15 = sin(s78 + 115 * 37.719) * 43758.5453;
+      const S = GROOM_SITE_S * (1 + (2 * (hs15 - Math.floor(hs15)) - 1) * 0.3);
+      const n = Math.floor(T / S);
+      let u0 = (((T / S) % 1) * S) / GROOM_MOVE_S; if (u0 < 0) u0 = 0; else if (u0 > 1) u0 = 1;
+      const u = u0 * u0 * (3 - 2 * u0);
       const s0 = groomSite(c, n - 1, c.role), s1 = groomSite(c, n, c.role);
-      // The held infant's back is its far side: the point is pushed outward instead of toward the groomer.
-      const pp = partnerPoint(c, s0[0] + (s1[0] - s0[0]) * u, lap ? -0.12 : 0.17 - 0.13 * lying, (s0[1] + (s1[1] - s0[1]) * u) * c.tsize);
-      // Hands lift off the hair while they move to the next site (off: toward the groomer, or away from her in the
-      // lap variant); len is the stroke length. The point is read out of partnerPoint's shared buffer at once.
+      PP_IN[0] = s0[0] + (s1[0] - s0[0]) * u; PP_IN[1] = lap ? -0.12 : 0.17 - 0.13 * lying; PP_IN[2] = (s0[1] + (s1[1] - s0[1]) * u) * c.tsize;
+      const pp = partnerPointAt(c);
       const hop = sin(Math.PI * u) * (u < 1 ? 0.05 : 0), off = lap ? -0.6 : 1, len = lap ? 0.045 : 0.07;
       const gx = pp[0], gy = pp[1] + lying * 0.1 * c.tsize + hop * lying, gz = pp[2] - hop * (1 - lying) * off;
-      // Comb stroke: a slow pull through the hair (down a seated back, along a lying body), a quick return off the hair.
-      const st = (T * 1.5 * ownTempo(c.seed, 14, 0.25)) % 1, pull = st < 0.72 ? smooth(st / 0.72) : 1 - smooth((st - 0.72) / 0.28), back = st < 0.72 ? 0 : sin(Math.PI * (st - 0.72) / 0.28);
-      const P = 6.5 + 4 * c.seed, m = (T + c.seed * 3) % P;
+      const hs14 = sin(s78 + 114 * 37.719) * 43758.5453;
+      const st = (T * 1.5 * (1 + (2 * (hs14 - Math.floor(hs14)) - 1) * 0.25)) % 1;
+      let pull: number, back: number;
+      if (st < 0.72) {
+        let p0 = st / 0.72; if (p0 < 0) p0 = 0; else if (p0 > 1) p0 = 1;
+        pull = p0 * p0 * (3 - 2 * p0); back = 0;
+      } else {
+        let p0 = (st - 0.72) / 0.28; if (p0 < 0) p0 = 0; else if (p0 > 1) p0 = 1;
+        pull = 1 - p0 * p0 * (3 - 2 * p0); back = sin(Math.PI * (st - 0.72) / 0.28);
+      }
+      const P = 6.5 + 4 * seed, m = (T + seed * 3) % P;
       toMouth = mutual || lap || !GROOM_PICK_TO_MOUTH ? 0 : m < 0.45 ? smooth(m / 0.45) : m < 0.95 ? 1 : m < 1.45 ? 1 - smooth((m - 0.95) / 0.5) : 0;
-      lean = lap ? 0.85 : clamp(0.5 + (0.6 - gy) * 1.2 + (gz - 0.55) * 0.8, 0, 1);
-      yaw = clamp(Math.atan2(gx, Math.max(0.1, gz)), -0.7, 0.7);
-      // Parting hand: rests beside the site, shifting its hold every few seconds. With an infant on the belly it is
-      // the supporting hand instead, under the infant's rump (its hips, or its root before its bones are known).
-      const hold = sin(T * 0.45) * 0.02 + Math.pow(pulse(T * 0.85 + c.seed * 5), 8) * 0.03;
+      const lr = lap ? 0.85 : 0.5 + (0.6 - gy) * 1.2 + (gz - 0.55) * 0.8;
+      lean = lr < 0 ? 0 : lr > 1 ? 1 : lr;
+      const yr = Math.atan2(gx, gz > 0.1 ? gz : 0.1);
+      yaw = yr < -0.7 ? -0.7 : yr > 0.7 ? 0.7 : yr;
+      const sp = sin(T * 0.85 + seed * 5), ps = sp > 0 ? sp : 0, ps2 = ps * ps, ps4 = ps2 * ps2;
+      const hold = sin(T * 0.45) * 0.02 + ps4 * ps4 * 0.03;
       if (c.hasBones && !toMouth) {
+        if (!lap) { w.groomSite = n; w.groomHop = hop; }
         const y = pp[1] + lying * 0.1 * c.tsize, z = pp[2], tilt = lap ? Math.PI : 1.35 * lying;
-        // Match the planned sweep even when the reach solver clips a wrist. Both hands
-        // release on site changes, only the comb lifts on the quick return.
-        w.hold = lap ? 1 : 1 - smooth(hop / 0.035);
-        const pressure = (1 - smooth((hop + back * 0.025) / 0.021)) / Math.hypot(lying, 1 - lying);
+        let h0 = hop / 0.035; if (h0 < 0) h0 = 0; else if (h0 > 1) h0 = 1;
+        w.hold = lap ? 1 : 1 - h0 * h0 * (3 - 2 * h0);
+        let p1 = (hop + back * 0.025) / 0.021; if (p1 < 0) p1 = 0; else if (p1 > 1) p1 = 1;
+        const pressure = (1 - p1 * p1 * (3 - 2 * p1)) / Math.sqrt(lying * lying + (1 - lying) * (1 - lying));
         w.combX = lying * pressure;
         w.combY = (lying - 1) * pressure;
-        // The lap hand supports from below. The other comes over the far side, fingers down.
         if (lap) {
-          // Round the shoulders around the infant so the elbow poles stay outside its ribs.
-          w.a(B.clavL, 0, -0.65).a(B.clavR, 0, 0.65);
-          groomReach(w, c, 0, c.pb[0] + 0.045, c.pb[1], c.pb[2], 1.5 * Math.PI, 0, 0);
-        } else groomReach(w, c, 0, gx + 0.065 + hold, y + 0.025, z, tilt, hop, 0);
-        groomReach(w, c, 1, gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * len, y + (0.5 - pull) * len * (1 - lying), z, tilt, hop + back * 0.025, pull);
+          v[K_B_CLAVL * 3 + 1] -= 0.65; v[K_B_CLAVR * 3 + 1] += 0.65;
+          GR_IO[0] = c.pb[0] + 0.045; GR_IO[1] = c.pb[1]; GR_IO[2] = c.pb[2]; GR_IO[3] = 1.5 * Math.PI; GR_IO[4] = 0; GR_IO[5] = 0;
+          groomReachAt(w, c, 0);
+        } else {
+          GR_IO[0] = gx + 0.065 + hold; GR_IO[1] = y + 0.025; GR_IO[2] = z; GR_IO[3] = tilt; GR_IO[4] = hop; GR_IO[5] = 0;
+          groomReachAt(w, c, 0);
+        }
+        GR_IO[0] = gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * len;
+        GR_IO[1] = y + (0.5 - pull) * len * (1 - lying); GR_IO[2] = z; GR_IO[3] = tilt; GR_IO[4] = hop + back * 0.025; GR_IO[5] = pull;
+        groomReachAt(w, c, 1);
       } else {
         if (lap) reach(w, 0, (c.hasBones ? c.pb[0] : c.tx) + 0.08, (c.hasBones ? c.pb[1] : c.ty + 0.1 * c.tsize) + 0.01, (c.hasBones ? c.pb[2] : c.tz) + 0.05 * c.tsize, -0.9, 0, 1.3, 0.3);
         else reach(w, 0, gx + 0.065 + hold, gy + 0.025, gz, -1.3, 0, 0.35, 0.35);
@@ -1244,110 +1444,120 @@ export const CLIPS: Record<string, Clip> = {
         grip(w, 0, lap ? 0.5 : 0.25); grip(w, 1, 0.45 + 0.4 * pull + 0.3 * toMouth);
       }
     } else { reach(w, 0, 0.12, 0.38, 0.4, -1.3, 0, 0.3, 0.35); reach(w, 1, -0.06, 0.36, 0.42, -1.35, 0, -0.3, 0.35); }
-    // The trunk leans a little toward a low or far site; the neck and head do most of it (the arms' elbow pole rides
-    // with the chest: a chest pitched far forward sends the elbows up over the head) and lift for a pick taken to the mouth.
-    // With an infant on the belly the trunk stays near the nursing posture (the infant hangs from the chest bone).
     const trunk = lap ? 0.3 : 1;
-    w.a(B.hips, 0.12 * (lean - 0.5) * trunk).a(B.spine, (0.18 + 0.08 * (lean - 0.5)) * trunk, yaw * 0.2).a(B.chest, (0.15 + 0.08 * (lean - 0.5)) * trunk, yaw * 0.25);
-    w.a(B.neck, 0.08 + 0.22 * lean - 0.1 * toMouth, yaw * 0.3).a(B.head, 0.4 + 0.25 * lean - 0.3 * toMouth, yaw * 0.3);
-    // Lip-smacking while grooming: quick lip presses with a slightly open jaw [M, Parr et al. 2007 action units].
-    // (Stage W12: on the groomer's own clock. On the clip's, every groomer that began in the same frame smacked in step.)
-    const lip = ownClock(c.t, c.seed, 13, 8, 0.2);
-    w.face(0.05 + 0.06 * pulse(lip * 5) + 0.22 * toMouth, 0.2);
-    w.set('press', 0.7 * pulse(lip * 5.5) * (1 - toMouth)).set('brow', 0.15);
-    w.set('look', 0.35);
+    v[K_B_HIPS * 3] += 0.12 * (lean - 0.5) * trunk;
+    v[K_B_SPINE * 3] += (0.18 + 0.08 * (lean - 0.5)) * trunk; v[K_B_SPINE * 3 + 1] += yaw * 0.2;
+    v[K_B_CHEST * 3] += (0.15 + 0.08 * (lean - 0.5)) * trunk; v[K_B_CHEST * 3 + 1] += yaw * 0.25;
+    v[K_B_NECK * 3] += 0.08 + 0.22 * lean - 0.1 * toMouth; v[K_B_NECK * 3 + 1] += yaw * 0.3;
+    v[K_B_HEAD * 3] += 0.4 + 0.25 * lean - 0.3 * toMouth; v[K_B_HEAD * 3 + 1] += yaw * 0.3;
+    const hl0 = sin(s78 + 113 * 37.719) * 43758.5453, hl1 = sin(12.9898 + s78 + 113 * 37.719) * 43758.5453;
+    const lip = c.t * (1 + (2 * (hl0 - Math.floor(hl0)) - 1) * 0.2) + 8 * (hl1 - Math.floor(hl1));
+    const sl0 = sin(lip * 5), sl1 = sin(lip * 5.5);
+    v[K_PI_COVER] = 0; v[K_PI_MOUTH] = 0.05 + 0.06 * (sl0 > 0 ? sl0 : 0) + 0.22 * toMouth; v[K_PI_FUNNEL] = 0.2; v[K_PI_GRIN] = 0;
+    v[K_PI_PRESS] = 0.7 * (sl1 > 0 ? sl1 : 0) * (1 - toMouth); v[K_PI_BROW] = 0.15; v[K_PI_LOOK] = 0.35;
   },
   groomee(w, c) {
-    // Receiver (v2, stylization): by role it sits hunched presenting the back, lies on its belly or side, or sits with
-    // one arm folded onto its head to present the flank. Seated postures shift every 20–60 s: a slow lean and turn, eased over a second.
-    if (c.role === GROOMEE.prone) { lieProne(w, c); w.a(B.head, 0.05 * sin(c.time * 0.31 * ownTempo(c.seed, 41, 0.3) + c.seed * 7), 0.1 * sin(c.time * 0.13 * ownTempo(c.seed, 42, 0.3) + c.seed * 3)); w.set('eyes', 0.85).set('brow', 0.05); return; }
-    if (c.role === GROOMEE.side) {
+    if (c.role === 2) { lieProne(w, c); w.a(K_B_HEAD, 0.05 * sin(c.time * 0.31 * _ownTempo(c.seed, 41, 0.3) + c.seed * 7), 0.1 * sin(c.time * 0.13 * _ownTempo(c.seed, 42, 0.3) + c.seed * 3)); w.v[K_PI_EYES] = 0.85; w.v[K_PI_BROW] = 0.05; return; }
+    if (c.role === 3) {
       const sx = c.seed > 0.5 ? 1 : -1, down = sx > 0;
       lieSide(w, c, sx, 0.55);
-      // Legs by joint angles, as in lieProne (stylization): under IK the knee of the leg underneath went 0.10 to 0.13
-      // body lengths through the ground (the leg pole rides with the rolled hips), and the body was lifted to stand on it.
       w.ik(LIMB.legL, 0, 0, 0, 0, 0).ik(LIMB.legR, 0, 0, 0, 0, 0);
       w.r(down ? B.thighR : B.thighL, -1, 0, sx * 0.15).r(down ? B.shinR : B.shinL, 1.5);
       w.r(down ? B.thighL : B.thighR, -1.3, 0, -sx * 0.25).r(down ? B.shinL : B.shinR, 1.3);
-      w.set('eyes', 0.8).set('brow', 0.05); return;
+      w.v[K_PI_EYES] = 0.8; w.v[K_PI_BROW] = 0.05; return;
     }
     sitBase(w, c, 0.9, 0.1);
     w.a(B.head, 0.35).a(B.neck, 0.1);
     { const per = 20 + 40 * c.seed, n = Math.floor(c.pairT / per), u = smooth(((c.pairT / per) % 1) * per / 1.2);
       const lean = groomeeLean(n - 1, c.seed) + (groomeeLean(n, c.seed) - groomeeLean(n - 1, c.seed)) * u;
       w.a(B.spine, 0, lean, lean * 0.4).a(B.chest, lean * 0.5, lean * 0.6, 0); }
-    if (c.role === GROOMEE.present) {
-      // One arm raised and folded, the hand on the back of the head: the flank and underarm are open to the groomer
-      // (stylization, no source). The hand's place is an offset from the seated head bone (about 0.03, 0.58, 0.07) that
-      // grows with the head: an infant's head is up to 1.75 times an adult's for its body (rig.ts computeMorph).
-      // As brought from the prototype the hand was held 0.4 body lengths above the head on a straight arm.
+    if (c.role === 4) {
       const side: 0 | 1 = c.seed > 0.5 ? 1 : 0, sx = side ? -1 : 1, hs = headScale(c.age, c.male);
       reach(w, side, sx * (0.03 + 0.06 * hs), 0.58 + 0.11 * hs, 0.07 - 0.07 * hs, -2.6, 0, sx * 0.3, 0.2);
       grip(w, side, 0.4);
       w.a(B.chest, 0, 0, -sx * 0.12).a(B.head, 0, 0, -sx * 0.18);
     }
-    w.set('eyes', 0.65).set('brow', 0.1);
+    w.v[K_PI_EYES] = 0.65; w.v[K_PI_BROW] = 0.1;
   },
   play(w, c) {
-    // Solo play: rolling on the back kicking, or bouncing with arm flails; relaxed open-mouth play face.
-    // (Stage W12: on the animal's own clock. On the clip's, every solo player kicked or bounced in step.)
-    const t = ownClock(c.t, c.seed, 16, 9, 0.25);
+    const t = _ownClock(c.t, c.seed, 16, 9, 0.25);
     if (c.seed > 0.5 || c.stage === 'infant') { lieBack(w, c, 1, t); w.a(B.hips, 0, 0, sin(t * 2.2) * 0.5); }
     else {
       quadStance(w, c, 0.1);
       const b = pulse(t * 5);
-      w.v[PI.root + 1] += b * 0.12;
+      w.v[K_PI_ROOT + 1] += b * 0.12;
       w.a(B.hips, -0.3 * b).a(B.neck, -0.2 * b);
-      w.v[PI.ik + LIMB.armL * 5 + 3] = 1 - b; w.v[PI.ik + LIMB.armR * 5 + 3] = 1 - b;
+      w.v[K_PI_IK + 3] = 1 - b; w.v[K_PI_IK + 8] = 1 - b;
       w.r(B.uarmL, -1.6 * b, 0, 0.5 * b).r(B.uarmR, -1.4 * b, 0, -0.6 * b);
     }
     w.face(0.45 + 0.15 * pulse(t * 6), 0, 0, 1);
   },
   wrestle(w, c) {
-    // Paired rough-and-tumble: role 0 on top grappling, role 1 on the back kicking; roles swap.
-    // (Stage W12: the two play with each other on their pair's clock at their pair's tempo. On the clip's clock every
-    // pair that began in the same frame wrestled in step.)
-    const top = c.role === 0, t = c.pairT * ownTempo(c.pairSeed ?? c.seed, 17, 0.25);
+    const top = c.role === 0, sd = c.pairSeed ?? c.seed;
+    const ht = sin(sd * 78.233 + 117 * 37.719) * 43758.5453;
+    const t = c.pairT * (1 + (2 * (ht - Math.floor(ht)) - 1) * 0.25);
+    const v = w.v, ik = K_PI_IK, ct = K_PI_CONTACT;
     if (top) {
-      crouch(w, c);
-      w.root(0, 0.38, -0.05);
-      const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.25, 0.05) : wrestleTarget;
-      reach(w, 0, px + 0.12, py + 0.05 + pulse(t * 4) * 0.08, pz, -1.3, 0, 0, 0.3);
-      reach(w, 1, px - 0.12, py + 0.05 + pulse(t * 4 + 2) * 0.08, pz, -1.3, 0, 0, 0.3);
-      grip(w, 0); grip(w, 1);
-      w.a(B.hips, 0, 0, sin(t * 3) * 0.2).a(B.neck, 0.3 + 0.2 * pulse(t * 3), 0, 0);
+      v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0.38; v[K_PI_ROOT + 2] = -0.05;
+      v[K_B_HIPS * 3] = 1.25; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = sin(t * 3) * 0.2;
+      v[K_B_SPINE * 3] = 0.3; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+      v[K_B_CHEST * 3] = 0.28; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+      const pn = sin(t * 3);
+      v[K_B_NECK * 3] = -0.45 + 0.2 * (pn > 0 ? pn : 0); v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+      v[K_B_HEAD * 3] = -0.55; v[K_B_HEAD * 3 + 1] = 0; v[K_B_HEAD * 3 + 2] = 0;
+      v[ik + 10] = 0.14; v[ik + 11] = 0.08; v[ik + 12] = -0.02; v[ik + 13] = 1; v[ik + 14] = 1;
+      v[ik + 15] = -0.14; v[ik + 16] = 0.08; v[ik + 17] = -0.02; v[ik + 18] = 1; v[ik + 19] = 1;
+      v[ct] = 0; v[ct + 1] = 0; v[ct + 2] = 1; v[ct + 3] = 1;
+      let px = 0, py = 0.2, pz = 0.35;
+      if (c.hasTarget) { PP_IN[0] = 0.25; PP_IN[1] = 0.05; PP_IN[2] = 0; partnerPointAt(c); px = PP[0]; py = PP[1]; pz = PP[2]; }
+      const p0 = sin(t * 4), p1 = sin(t * 4 + 2);
+      v[ik] = px + 0.12; v[ik + 1] = py + 0.05 + (p0 > 0 ? p0 : 0) * 0.08; v[ik + 2] = pz; v[ik + 3] = 1; v[ik + 4] = 0.3;
+      v[ik + 5] = px - 0.12; v[ik + 6] = py + 0.05 + (p1 > 0 ? p1 : 0) * 0.08; v[ik + 7] = pz; v[ik + 8] = 1; v[ik + 9] = 0.3;
+      v[K_B_HANDL * 3] = -1.3; v[K_B_HANDL * 3 + 1] = 0; v[K_B_HANDL * 3 + 2] = 0;
+      v[K_B_HANDR * 3] = -1.3; v[K_B_HANDR * 3 + 1] = 0; v[K_B_HANDR * 3 + 2] = 0;
+      v[K_B_FINGL * 3] = 0.7; v[K_B_FINGL * 3 + 1] = 0; v[K_B_FINGL * 3 + 2] = 0;
+      v[K_B_FINGL2 * 3] = 1.3; v[K_B_FINGL2 * 3 + 1] = 0; v[K_B_FINGL2 * 3 + 2] = 0;
+      v[K_B_FINGR * 3] = 0.7; v[K_B_FINGR * 3 + 1] = 0; v[K_B_FINGR * 3 + 2] = 0;
+      v[K_B_FINGR2 * 3] = 1.3; v[K_B_FINGR2 * 3 + 1] = 0; v[K_B_FINGR2 * 3 + 2] = 0;
     } else {
-      lieBack(w, c, 1, t);
-      w.a(B.hips, 0, 0, sin(t * 2.5) * 0.35);
-      if (c.hasTarget) { reach(w, 0, c.tx + 0.1, 0.45, c.tz, -2.2, 0, 0, 0, 0.7); reach(w, 1, c.tx - 0.1, 0.45, c.tz, -2.2, 0, 0, 0, 0.7); }
+      LB_IO[0] = 1; LB_IO[1] = t; lieBackAt(w, c);
+      v[K_B_HIPS * 3 + 2] += sin(t * 2.5) * 0.35;
+      if (c.hasTarget) {
+        v[ik] = c.tx + 0.1; v[ik + 1] = 0.45; v[ik + 2] = c.tz; v[ik + 3] = 0.7; v[ik + 4] = 0; v[ct] = 0;
+        v[ik + 5] = c.tx - 0.1; v[ik + 6] = 0.45; v[ik + 7] = c.tz; v[ik + 8] = 0.7; v[ik + 9] = 0; v[ct + 1] = 0;
+        v[K_B_HANDL * 3] = -2.2; v[K_B_HANDL * 3 + 1] = 0; v[K_B_HANDL * 3 + 2] = 0;
+        v[K_B_HANDR * 3] = -2.2; v[K_B_HANDR * 3 + 1] = 0; v[K_B_HANDR * 3 + 2] = 0;
+      }
     }
     const roll = c.cues?.roll;
     if (roll && roll.partner >= 0) {
-      const side = roll.side;
-      const arm = side > 0 ? LIMB.armL : LIMB.armR;
-      const o = PI.ik + arm * 5;
+      const side = roll.side, arm = side > 0 ? 0 : 1, o = ik + arm * 5;
       const brace = roll.brace * (1 - roll.arc);
-      w.v[o] += (side * 0.32 - w.v[o]) * brace;
-      w.v[o + 1] += (0.09 - w.v[o + 1]) * brace;
-      w.a(side > 0 ? B.thighR : B.thighL, -0.35 * brace);
+      v[o] += (side * 0.32 - v[o]) * brace;
+      v[o + 1] += (0.09 - v[o + 1]) * brace;
+      v[(side > 0 ? B.thighR : B.thighL) * 3] -= 0.35 * brace;
       lieSide(sidePose.reset(), c, side);
-      sidePose.root(0, 0.23, 0).r(B.hips, 0.08, 0, 1.25 * side);
-      blendPose(w.pose, w.pose, sidePose.pose, smooth(1 - Math.abs(2 * roll.r - 1)));
-      w.a(B.chest, 0, 0.28 * side * roll.arc);
-      for (let i = 0; i < 2; i++) {
-        const j = PI.ik + i * 5;
-        w.v[j] *= roll.grip; w.v[j] += sidePose.v[j] * (1 - roll.grip);
-        w.v[j + 1] = w.v[j + 1] * roll.grip + sidePose.v[j + 1] * (1 - roll.grip);
-        w.v[j + 2] = w.v[j + 2] * roll.grip + sidePose.v[j + 2] * (1 - roll.grip);
-      }
+      const sv = sidePose.v;
+      sv[K_PI_ROOT] = 0; sv[K_PI_ROOT + 1] = 0.23; sv[K_PI_ROOT + 2] = 0;
+      sv[K_B_HIPS * 3] = 0.08; sv[K_B_HIPS * 3 + 1] = 0; sv[K_B_HIPS * 3 + 2] = 1.25 * side;
+      const r2 = 2 * roll.r - 1;
+      let s0 = 1 - (r2 < 0 ? -r2 : r2); if (s0 < 0) s0 = 0; else if (s0 > 1) s0 = 1;
+      const bk = s0 * s0 * (3 - 2 * s0);
+      for (let i = 0; i < K_POSE_SIZE; i++) v[i] += (sv[i] - v[i]) * bk;
+      if (bk > 0.5) { w.pose.propL = sidePose.pose.propL; w.pose.propR = sidePose.pose.propR; w.pose.propMouth = sidePose.pose.propMouth; }
+      v[K_B_CHEST * 3 + 1] += 0.28 * side * roll.arc;
+      const rg = roll.grip, ig = 1 - rg;
+      v[ik] = v[ik] * rg + sv[ik] * ig; v[ik + 1] = v[ik + 1] * rg + sv[ik + 1] * ig; v[ik + 2] = v[ik + 2] * rg + sv[ik + 2] * ig;
+      v[ik + 5] = v[ik + 5] * rg + sv[ik + 5] * ig; v[ik + 6] = v[ik + 6] * rg + sv[ik + 6] * ig; v[ik + 7] = v[ik + 7] * rg + sv[ik + 7] * ig;
     }
-    const full = roll?.arc ?? 0;
-    w.face(0.55 + 0.2 * pulse(t * 5), 0, 0.42 * full, 1 - full);
+    const full = roll ? roll.arc : 0, pm = sin(t * 5);
+    v[K_PI_COVER] = 1 - full; v[K_PI_MOUTH] = 0.55 + 0.2 * (pm > 0 ? pm : 0); v[K_PI_FUNNEL] = 0; v[K_PI_GRIN] = 0.42 * full;
   },
   tickle(w, c) {
     sitBase(w, c, 0.4);
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.3, 0.1) : tickleTarget;
-    const t = c.pairT * ownTempo(c.pairSeed ?? c.seed, 18, 0.25);   // (W12: the pair's clock and tempo)
+    const pt = c.hasTarget ? partnerPoint(c, 0.3, 0.1) : tickleTarget;
+    const px = pt[0], py = pt[1], pz = pt[2];
+    const t = c.pairT * _ownTempo(c.pairSeed ?? c.seed, 18, 0.25);
     reach(w, 0, px + 0.05, py + pulse(t * 6) * 0.06, pz, -1.3, 0, 0, 0.2);
     reach(w, 1, px - 0.05, py + pulse(t * 6 + 1.5) * 0.06, pz, -1.3, 0, 0, 0.2);
     w.face(0.5, 0, 0, 1);
@@ -1356,7 +1566,7 @@ export const CLIPS: Record<string, Clip> = {
     // Stationary display: bipedal, bristled, rocking and swaying a branch overhead, stamping.
     standBiped(w, c, 1);
     // (Stage W12: at the animal's own tempo, from its own start. On the clip's clock two displayers rocked in step.)
-    const t = ownClock(c.t, c.seed, 19, 5, 0.18);
+    const t = _ownClock(c.t, c.seed, 19, 5, 0.18);
     const s = sin(t * 5.2), st = pulse(t * 2.6);
     w.v[PI.root] += s * 0.05;
     w.a(B.hips, 0, 0, s * 0.12).a(B.chest, 0, s * 0.25, 0);
@@ -1372,7 +1582,7 @@ export const CLIPS: Record<string, Clip> = {
   charge(w, c) {
     // End of a charge: slapping the ground with alternating hands, bristled, staring.
     quadStance(w, c, -0.1);
-    const t = ownClock(c.t, c.seed, 20, 3, 0.2), s1 = pulse(t * 7), s2 = pulse(t * 7 + Math.PI);   // (W12: its own tempo and start)
+    const t = _ownClock(c.t, c.seed, 20, 3, 0.2), s1 = pulse(t * 7), s2 = pulse(t * 7 + Math.PI);   // (W12: its own tempo and start)
     w.ik(LIMB.armL, 0.24, 0.13 + s1 * 0.22, 0.24, 1, 1).ik(LIMB.armR, -0.24, 0.13 + s2 * 0.22, 0.24, 1, 1);
     w.a(B.hips, -0.15).a(B.neck, -0.1);
     w.set('bristle', 1).face(0.3, 0.2, 0.2).set('look', 1);
@@ -1383,8 +1593,9 @@ export const CLIPS: Record<string, Clip> = {
     w.root(0, 0.42, -0.08);
     w.a(B.hips, -0.25).a(B.neck, 0.2);
     // (Stage W12: the blows at the pair's own tempo, the same expression as in 'defend'; the rest on the attacker's own clock.)
-    const hit = (c.pairT * 2.8 * ownTempo(c.pairSeed ?? c.seed, 21, 0.18)) % 1, lft = hit < 0.5, k = lft ? hit * 2 : (hit - 0.5) * 2, t = ownClock(c.t, c.seed, 22, 4, 0.2);
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.28, 0.02) : attackTarget;
+    const hit = (c.pairT * 2.8 * _ownTempo(c.pairSeed ?? c.seed, 21, 0.18)) % 1, lft = hit < 0.5, k = lft ? hit * 2 : (hit - 0.5) * 2, t = _ownClock(c.t, c.seed, 22, 4, 0.2);
+    const pt = c.hasTarget ? partnerPoint(c, 0.28, 0.02) : attackTarget;
+    const px = pt[0], py = pt[1], pz = pt[2];
     const up = k < 0.6 ? smooth(k / 0.6) : 1 - smooth((k - 0.6) / 0.4);
     reach(w, 0, px + 0.12, py + (lft ? up * 0.45 : 0.05), pz - (lft ? up * 0.15 : 0), -1.4, 0, 0, 0.2);
     reach(w, 1, px - 0.12, py + (!lft ? up * 0.45 : 0.05), pz - (!lft ? up * 0.15 : 0), -1.4, 0, 0, 0.2);
@@ -1397,9 +1608,9 @@ export const CLIPS: Record<string, Clip> = {
     // Victim of contact aggression: on the back or side, arms shielding, kicking, screaming. Flinches when the
     // attacker's blow lands (shared pair clock, blow apex at 60% of each half-cycle of the attack clip).
     // (Stage W12: the flinch at the pair's tempo, as the blows of 'attack'; the kicking and shielding on its own clock.)
-    const t = ownClock(c.t, c.seed, 23, 4, 0.2);
+    const t = _ownClock(c.t, c.seed, 23, 4, 0.2);
     lieBack(w, c, 1, t);
-    const hk = ((c.pairT * 2.8 * ownTempo(c.pairSeed ?? c.seed, 21, 0.18)) % 0.5) * 2, jolt = Math.exp(-(((hk - 0.66) / 0.08) ** 2));
+    const hk = ((c.pairT * 2.8 * _ownTempo(c.pairSeed ?? c.seed, 21, 0.18)) % 0.5) * 2, jolt = Math.exp(-(((hk - 0.66) / 0.08) ** 2));
     w.a(B.hips, 0, 0, 0.5 + sin(t * 3.3) * 0.4);
     w.a(B.chest, -0.25 * jolt, 0, 0).a(B.head, 0.3 * jolt, 0, 0.2 * jolt);
     w.v[PI.root + 1] -= 0.03 * jolt;
@@ -1410,8 +1621,9 @@ export const CLIPS: Record<string, Clip> = {
   submit(w, c) {
     // Crouch low, extend a hand toward the dominant, fear grin (lips retracted, teeth bared).
     crouch(w, c);
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.5, 0.35) : submitTarget;
-    const d = hyp2(px, pz) || 1, k = Math.min(1, 0.62 / d);
+    const pt = c.hasTarget ? partnerPoint(c, 0.5, 0.35) : submitTarget;
+    const px = pt[0], py = pt[1], pz = pt[2];
+    const d = Math.sqrt(px * px + pz * pz) || 1, k = Math.min(1, 0.62 / d);
     reach(w, 1, px * k, 0.32 + py * 0.2, pz * k, -1.35, 1.4, 0, 0.8);
     relaxHands(w);
     w.a(B.neck, -0.1).a(B.head, -0.25);
@@ -1423,7 +1635,7 @@ export const CLIPS: Record<string, Clip> = {
   pantGrunt(w, c) {
     // Approach bowing and bobbing toward the dominant with rapid breathy grunts.
     crouch(w, c);
-    const t = ownClock(c.t, c.seed, 24, 4, 0.2);   // (W12: its own tempo and start)
+    const t = _ownClock(c.t, c.seed, 24, 4, 0.2);   // (W12: its own tempo and start)
     const b = pulse(t * 2.6 * TAU / TAU * 1.0 * Math.PI / 1.2);
     w.v[PI.root + 1] += b * 0.08;
     w.a(B.hips, -0.12 * b).a(B.chest, 0.15 * b).a(B.neck, 0.15 * b).a(B.head, 0.15 * b);
@@ -1437,7 +1649,7 @@ export const CLIPS: Record<string, Clip> = {
     w.r(B.hips, -0.12).a(B.spine, 0.12).a(B.chest, 0.12);
     const console = c.role === 1;
     if (c.hasTarget && c.tdist < 2) {
-      const d = Math.max(0.05, hyp2(c.tx, c.tz)), nx = c.tx / d, nz = c.tz / d;
+      const d0 = Math.sqrt(c.tx * c.tx + c.tz * c.tz), d = d0 > 0.05 ? d0 : 0.05, nx = c.tx / d, nz = c.tz / d;
       const back = 0.1 * c.tsize, lat = 0.13 * c.tsize, hy = c.ty + 0.55 * c.tsize;
       // Behind the partner's shoulder blades, one hand higher than the other.
       reach(w, 0, c.tx + nx * back - nz * lat, hy + 0.06, c.tz + nz * back + nx * lat, -1.3, 0, 0.9, 0.2);
@@ -1461,7 +1673,7 @@ export const CLIPS: Record<string, Clip> = {
     sitBase(w, c, 0.1, 0.4);
     w.root(0, 0.3, -0.05);
     w.r(B.hips, 0.2).r(B.spine, 0.15).r(B.chest, 0.1);
-    w.v[PI.root + 2] += pulse(c.pairT * 15 * ownTempo(c.pairSeed ?? c.seed, 25, 0.2)) * 0.02;   // (W12: the pair's clock and tempo)
+    w.v[K_PI_ROOT + 2] += pulse(c.pairT * 15 * _ownTempo(c.pairSeed ?? c.seed, 25, 0.2)) * 0.02;   // (W12: the pair's clock and tempo)
     reach(w, 0, 0.14, 0.62, 0.42, -1.3, 0, 0, 0.3); reach(w, 1, -0.14, 0.62, 0.42, -1.3, 0, 0, 0.3);
     grip(w, 0, 0.7); grip(w, 1, 0.7);
     w.face(0.15, 0.2);
@@ -1480,7 +1692,7 @@ export const CLIPS: Record<string, Clip> = {
   share(w, c) {
     // Meat possessor: seated, chewing, meat in hand; tolerates or passes pieces toward the beggar.
     sitBase(w, c, 0.2);
-    const t = ownClock(c.t, c.seed, 26, 8, 0.25), cyc = (t * 0.25) % 1;   // (W12: its own tempo and start)
+    const t = _ownClock(c.t, c.seed, 26, 8, 0.25), cyc = (t * 0.25) % 1;   // (W12: its own tempo and start)
     const give = c.hasTarget && c.tdist < 2.2 && cyc > 0.6;
     if (give) reach(w, 1, c.tx * 0.45, 0.45, c.tz * 0.45, -1.4, 1.4, 0, 0.7);
     else reach(w, 1, -0.04, mouthPoint[1] - 0.04, mouthPoint[2] + 0.02, -2.0, 0, 0, 0.4);
@@ -1495,8 +1707,8 @@ export const CLIPS: Record<string, Clip> = {
     sitBase(w, c, 0.2);
     w.r(B.hips, -0.1).a(B.spine, 0.2);
     if (c.hasTarget) {
-      const [px, py, pz] = partnerPoint(c, 0.72, 0.12, 0);
-      reach(w, 1, px, py - 0.08, pz, -Math.PI / 2, Math.PI, 0, 0.9);
+      const pt = partnerPoint(c, 0.72, 0.12, 0);
+      reach(w, 1, pt[0], pt[1] - 0.08, pt[2], -Math.PI / 2, Math.PI, 0, 0.9);
     } else reach(w, 1, -0.05, 0.6, 0.5, -Math.PI / 2, Math.PI, 0, 0.9);
     relaxHands(w);
     w.r(B.fingR, 0.3).r(B.fingR2, 0.4);
@@ -1512,7 +1724,7 @@ export const CLIPS: Record<string, Clip> = {
     // hold the knees and which hand is higher are the animal's own (variants 176 to 179), and over a storm it sways a
     // little at its own slow tempo (movement 43). Stylizations.)
     const s = c.seed, deep = cyc01(0, s, 176) - 0.5, low = cyc01(0, s, 177) - 0.5, hold = cyc01(0, s, 178) - 0.5, turn = cyc01(0, s, 179) - 0.5;
-    const sway = sin(ownClock(c.time, s, 43, 60, 0.3) * 0.6);
+    const sway = sin(_ownClock(c.time, s, 43, 60, 0.3) * 0.6);
     sitBase(w, c, 1, 0);
     w.root(0, 0.14, -0.02);
     w.ik(LIMB.legL, 0.09, 0.08, 0.2, 1, 1).ik(LIMB.legR, -0.09, 0.08, 0.2, 1, 1);
@@ -1521,64 +1733,49 @@ export const CLIPS: Record<string, Clip> = {
     reach(w, 0, -0.02, 0.36 + hy + side, 0.44, -1.4, 0, 1.3, 0.2); reach(w, 1, 0.02, 0.33 + hy - side, 0.45, -1.4, 0, -1.3, 0.2);
     grip(w, 0, 0.8); grip(w, 1, 0.8);
     w.set('bristle', 0.25).set('eyes', 0.4);
-    w.a(B.chest, sin(c.time * 7 * ownTempo(c.seed, 27) + c.seed * 50) * 0.006); // shivering (W12: at its own tempo)
+    w.a(B.chest, sin(c.time * 7 * _ownTempo(c.seed, 27, 0.2) + c.seed * 50) * 0.006); // shivering (W12: at its own tempo)
     // In a crown (stage W9, stylization): the same huddle on the branch, feet gripping it.
     if (c.inTree) { w.set('ground', 0); toeGrip(w); }
   },
   pantHoot(w, c) {
-    // Stage W13: one pant-hoot, drawn by who gives it (the section "The pant-hoot" above). The clip used to be one
-    // loop of nine seconds for every caller: seated, then on its feet in one frame with both arms thrown up, five
-    // times in a call, whoever it was and wherever it sat.
-    const st = callStyle(c, CS), tau = c.t + st.enter + (c.enter ?? 0), s = c.seed;
-    hootEnv(tau, st);
+    const st = _callStyle(c, CS), tau = c.t + st.enter + (c.enter ?? 0), s = c.seed;
+    HE_IN[0] = tau; HE_IN[1] = 1;
+    hootEnvAt(st);
     const on = HE.on, B_ = HE.build, C = HE.climax, D = HE.down, p = HE.pulse, vg = st.vigour;
     const cs = st.intro + st.build, ce = cs + st.climax;
     if (c.inTree) hootLimb(w, c, st, tau);
     else {
-      // How far it is up on all fours (kQ) and on two legs (kU). An animal that was on all fours stays there; a seated
-      // one rises through the build-up if it rises at all and sits again in the let-down. Each change takes a second
-      // or more, so no joint moves faster than a rising animal's would.
-      const quad = c.role === CALL_BASE.quad;
-      // (Second reading: a caller's squat, and what a joiner that enters part-way is already up by, come in over the
-      // first CALL_SETTLE_S of the clip. Both were there in its first frame, so the blend out of the clip before
-      // brought them in a third of a second: a female that had been feeding went from her seat into a squat, the hips
-      // 12 cm up and the trunk 35 degrees forward, in 0.35 s as her call began. Filmed.)
-      const ease = smooth(c.t / CALL_SETTLE_S);
-      const q0 = callSquat(s, c.age) * ease, up = st.rise >= CALL_RISE.allFours ? Math.min(ease, smooth((tau - st.intro - 0.35 * st.build) / Math.max(1.1, 0.6 * st.build))) * (1 - smooth((tau - ce - 0.2) / 1.2)) : 0;
+      const quad = c.role === 1;
+      const ease = smooth(c.t / K_CALL_SETTLE);
+      const q0 = _callSquat(s, c.age) * ease, up = st.rise >= 1 ? Math.min(ease, smooth((tau - st.intro - 0.35 * st.build) / Math.max(1.1, 0.6 * st.build))) * (1 - smooth((tau - ce - 0.2) / 1.2)) : 0;
       const kQ = quad ? 1 : q0 + (1 - q0) * up;
-      const kU = st.rise === CALL_RISE.upright ? Math.min(ease, smooth((tau - cs + 0.55) / 1.0)) * (1 - smooth((tau - ce + 0.1) / 1.0)) : 0;
-      // The feet stay where they are: the pose it rises into is moved so that its feet are the seat's (or, from all
-      // fours, the standing ones), and the body comes up over them with the hands going down in front. Unmoved, the
-      // feet's targets slid 0.39 body lengths back under a rising body, and the layer's contact locks re-planted them
-      // in steps of 8 cm and more. A hand is marked planted only when the posture has stopped changing.
+      const kU = st.rise === 2 ? Math.min(ease, smooth((tau - cs + 0.55) / 1.0)) * (1 - smooth((tau - ce + 0.1) / 1.0)) : 0;
       if (quad) hootQuad(w, c, st, tau);
       else {
         hootSeat(w, c);
         if (kQ > 0) { hootQuad(SCR_A.reset(), c, st, tau); shiftPose(SCR_A, HOOT_FEET_SEAT_Z - HOOT_FEET_QUAD_Z); mixPose(w, SCR_A, kQ); }
       }
       if (kU > 0) { hootUpright(SCR_B.reset(), c, st, tau); shiftPose(SCR_B, (quad ? HOOT_FEET_QUAD_Z : HOOT_FEET_SEAT_Z) - HOOT_FEET_UP_Z); mixPose(w, SCR_B, kU); }
-      if ((!quad && up > 0.02 && up < 0.98) || (kU > 0.02 && kU < 0.98)) { w.v[PI.contact + LIMB.armL] = 0; w.v[PI.contact + LIMB.armR] = 0; }
-      // The pants rock the trunk; at the climax a seated caller straightens.
+      if ((!quad && up > 0.02 && up < 0.98) || (kU > 0.02 && kU < 0.98)) { w.v[K_PI_CONTACT] = 0; w.v[K_PI_CONTACT + 1] = 0; }
       const rock = on * (0.3 + 0.7 * B_) * (1 - C) * (0.5 + vg) * (1 - 0.6 * D);
-      w.v[PI.root + 1] += CALL_LIFT * rock * p * (1 - kU);
-      w.a(B.chest, -CALL_HEAVE * rock * p, 0, 0).a(B.spine, -0.1 * C * on * (1 - kQ), 0, 0);
+      w.v[K_PI_ROOT + 1] += K_CALL_LIFT * rock * p * (1 - kU);
+      w.v[K_B_CHEST * 3] += -K_CALL_HEAVE * rock * p; w.v[K_B_SPINE * 3] += -0.1 * C * on * (1 - kQ);
     }
-    // The head goes up with the hoos and back at the climax, and stays a little raised while it listens afterwards
-    // (three in four "inquiring" pant-hoots got a vocal reply [M, southern2025]). The clip holds the head against the
-    // look system through the build-up and the climax (a negative look weight, secondary.ts headLook); in the low
-    // hoos and afterwards a gaze may take it.
     const raise = on * (0.5 + 0.3 * B_ + 0.25 * C - 0.25 * D) + 0.22 * HE.after, tilt = (cyc01(0, s, 166) - 0.5) * 0.2;
-    // (Second reading: the head nods with each hoo and each pant, CALL_NOD; it stays back through the climax.)
-    const nod = on * p * (1 - C) * mix(CALL_VOICE_K[0], CALL_VOICE_K[1], vg);
-    w.a(B.neck, -0.3 * raise - CALL_NOD[0] * nod, 0, 0).a(B.head, -0.28 * raise - CALL_NOD[1] * nod, 0, tilt * on);
-    if (on > 0) w.set('look', -on * (0.25 + 0.75 * Math.max(B_ * (1 - D), C)));
-    hootFace(w, st, 1);
-    if (c.male && c.age >= 15 && vg > 0.5) w.set('bristle', Math.max(w.v[PI.bristle], on * C * Math.min(1, (vg - 0.5) / 0.35)));
+    const nod = on * p * (1 - C) * (K_CALL_VK0 + (K_CALL_VK1 - K_CALL_VK0) * vg);
+    w.v[K_B_NECK * 3] += -0.3 * raise - K_CALL_NOD0 * nod;
+    w.v[K_B_HEAD * 3] += -0.28 * raise - K_CALL_NOD1 * nod; w.v[K_B_HEAD * 3 + 2] += tilt * on;
+    if (on > 0) { const m0 = B_ * (1 - D); w.v[K_PI_LOOK] = -on * (0.25 + 0.75 * (m0 > C ? m0 : C)); }
+    hootFaceAt(w, st);
+    if (c.male && c.age >= 15 && vg > 0.5) {
+      const b0 = on * C * ((vg - 0.5) / 0.35 < 1 ? (vg - 0.5) / 0.35 : 1);
+      if (b0 > w.v[K_PI_BRISTLE]) w.v[K_PI_BRISTLE] = b0;
+    }
   },
   drum(w, c) {
     // Buttress drumming: bipedal, alternating stamps and hand slaps on a root in front.
     standBiped(w, c, 0.8);
-    const beat = ownClock(c.t, c.seed, 28, 3, 0.15) * 3.2;   // (W12: its own tempo and start)
+    const beat = _ownClock(c.t, c.seed, 28, 3, 0.15) * 3.2;   // (W12: its own tempo and start)
     const l = pulse(beat * Math.PI), r = pulse(beat * Math.PI + Math.PI);
     w.ik(LIMB.legL, 0.12, 0.08 + l * 0.2, 0.08 + l * 0.1, 1, 1).ik(LIMB.legR, -0.12, 0.08 + r * 0.2, 0.05 + r * 0.1, 1, 1);
     reach(w, 0, 0.18, 0.35 + r * 0.25, 0.42, -1.6, 0, 0, 0.3); reach(w, 1, -0.18, 0.35 + l * 0.25, 0.42, -1.6, 0, 0, 0.3);
@@ -1596,7 +1793,7 @@ export const CLIPS: Record<string, Clip> = {
       w.set('bristle', 0.85).face(0.15, 0.9).set('look', 1);
       return;
     }
-    const raise = pulse(ownClock(c.t, c.seed, 29, 10, 0.3) * 0.9) > 0.8;   // (W12: its own tempo and start)
+    const raise = pulse(_ownClock(c.t, c.seed, 29, 10, 0.3) * 0.9) > 0.8;   // (W12: its own tempo and start)
     if (raise) w.r(B.uarmR, -2.3, 0, -0.4).r(B.farmR, -0.6);
     w.set('bristle', 0.85).face(0.15, 0.9).set('look', 1);
   },
@@ -1622,7 +1819,7 @@ export const CLIPS: Record<string, Clip> = {
         w.root(0, 0.45, -0.22);
         w.ik(LIMB.armL, 0.2, 0.13, 0.1, 1, 1).ik(LIMB.armR, -0.2, 0.13, 0.1, 1, 1);
         w.r(B.hips, 1.25).a(B.spine, 0.12).a(B.chest, 0.18).r(B.neck, 0.2).r(B.head, 0.45);
-        const t = ownClock(c.t, c.seed, 30, 10, 0.3), burst = Math.pow(pulse(t * 0.9), 3);   // (W12: its own tempo and start)
+        const t = _ownClock(c.t, c.seed, 30, 10, 0.3), burst = Math.pow(pulse(t * 0.9), 3);   // (W12: its own tempo and start)
         w.a(B.head, 0.05 * burst * pulse(t * 12), 0.08 * sin(t * 0.7 + c.seed * 9), 0);
         break;
       }
@@ -1743,13 +1940,29 @@ export const CLIPS: Record<string, Clip> = {
   },
   carryDorsal(w, c) {
     // Jockey riding: body lying forward along the mother's back, hands gripping her shoulder hair.
-    w.set('ground', 0);
-    w.root(0, 0, 0);
-    w.r(B.hips, 0.95).r(B.spine, 0.25).r(B.chest, 0.15).r(B.neck, -0.75).r(B.head, -0.35, sin(c.time * 0.35 * ownTempo(c.seed, 40, 0.3) + c.seed * 9) * 0.45);
-    w.r(B.thighL, -1.1, 0, 0.95).r(B.shinL, 1.7).r(B.thighR, -1.1, 0, -0.95).r(B.shinR, 1.7);
-    w.r(B.footL, -0.6, 0.6).r(B.footR, -0.6, -0.6);
-    w.r(B.uarmL, -1.2, 0, 0.45).r(B.farmL, -0.9).r(B.uarmR, -1.2, 0, -0.45).r(B.farmR, -0.9);
-    grip(w, 0); grip(w, 1);
+    const v = w.v;
+    v[K_PI_GROUND] = 0;
+    v[K_PI_ROOT] = 0; v[K_PI_ROOT + 1] = 0; v[K_PI_ROOT + 2] = 0;
+    v[K_B_HIPS * 3] = 0.95; v[K_B_HIPS * 3 + 1] = 0; v[K_B_HIPS * 3 + 2] = 0;
+    v[K_B_SPINE * 3] = 0.25; v[K_B_SPINE * 3 + 1] = 0; v[K_B_SPINE * 3 + 2] = 0;
+    v[K_B_CHEST * 3] = 0.15; v[K_B_CHEST * 3 + 1] = 0; v[K_B_CHEST * 3 + 2] = 0;
+    v[K_B_NECK * 3] = -0.75; v[K_B_NECK * 3 + 1] = 0; v[K_B_NECK * 3 + 2] = 0;
+    const h0 = sin(c.seed * 78.233 + 140 * 37.719) * 43758.5453;
+    v[K_B_HEAD * 3] = -0.35; v[K_B_HEAD * 3 + 1] = sin(c.time * 0.35 * (1 + (2 * (h0 - Math.floor(h0)) - 1) * 0.3) + c.seed * 9) * 0.45; v[K_B_HEAD * 3 + 2] = 0;
+    v[B.thighL * 3] = -1.1; v[B.thighL * 3 + 1] = 0; v[B.thighL * 3 + 2] = 0.95;
+    v[B.shinL * 3] = 1.7; v[B.shinL * 3 + 1] = 0; v[B.shinL * 3 + 2] = 0;
+    v[B.thighR * 3] = -1.1; v[B.thighR * 3 + 1] = 0; v[B.thighR * 3 + 2] = -0.95;
+    v[B.shinR * 3] = 1.7; v[B.shinR * 3 + 1] = 0; v[B.shinR * 3 + 2] = 0;
+    v[K_B_FOOTL * 3] = -0.6; v[K_B_FOOTL * 3 + 1] = 0.6; v[K_B_FOOTL * 3 + 2] = 0;
+    v[K_B_FOOTR * 3] = -0.6; v[K_B_FOOTR * 3 + 1] = -0.6; v[K_B_FOOTR * 3 + 2] = 0;
+    v[K_B_UARML * 3] = -1.2; v[K_B_UARML * 3 + 1] = 0; v[K_B_UARML * 3 + 2] = 0.45;
+    v[K_B_FARML * 3] = -0.9; v[K_B_FARML * 3 + 1] = 0; v[K_B_FARML * 3 + 2] = 0;
+    v[K_B_UARMR * 3] = -1.2; v[K_B_UARMR * 3 + 1] = 0; v[K_B_UARMR * 3 + 2] = -0.45;
+    v[K_B_FARMR * 3] = -0.9; v[K_B_FARMR * 3 + 1] = 0; v[K_B_FARMR * 3 + 2] = 0;
+    v[K_B_FINGL * 3] = 0.7; v[K_B_FINGL * 3 + 1] = 0; v[K_B_FINGL * 3 + 2] = 0;
+    v[K_B_FINGL2 * 3] = 1.3; v[K_B_FINGL2 * 3 + 1] = 0; v[K_B_FINGL2 * 3 + 2] = 0;
+    v[K_B_FINGR * 3] = 0.7; v[K_B_FINGR * 3 + 1] = 0; v[K_B_FINGR * 3 + 2] = 0;
+    v[K_B_FINGR2 * 3] = 1.3; v[K_B_FINGR2 * 3 + 1] = 0; v[K_B_FINGR2 * 3 + 2] = 0;
   },
   // Resting in a crown (stage W9): five postures by role (creatures/perch.ts PERCH); role 0 is the plain seat.
   perch(w, c) { perchRest(w, c); },
@@ -1786,17 +1999,24 @@ function vocalFace(v: Float32Array, m: number, f: number, g: number) {
 }
 
 export function vocalOverlay(w: Pw, vocal: CallKind | null, t: number, mood: Mood, c?: PoseCtx, tau?: number, amount = 1) {
-  const v = w.v;
+  VO_IN[0] = t; VO_IN[1] = tau !== undefined ? tau : NaN; VO_IN[2] = amount;
+  vocalOverlayAt(w, vocal, mood, c, VO_IN);
+}
+const VO_IN = new Float64Array(3);
+/** Allocation-free vocalOverlay reading [t, tau (NaN if omitted), amount] from args[0..2] (GP-1). */
+export function vocalOverlayAt(w: Pw, vocal: CallKind | null, mood: Mood, c: PoseCtx | undefined, args: Float64Array) {
+  const v = w.v, t = args[0], tau = args[1], amount = args[2];
   const drawn = vocal === 'pant-hoot' && c !== undefined;
-  if (drawn && tau !== undefined && amount > 0) {
-    const st = callStyle(c, CS);
-    hootEnv(tau + st.enter, st);
-    hootFace(w, st, amount);
+  if (drawn && tau === tau && amount > 0) {
+    const st = _callStyle(c, CS);
+    HE_IN[0] = tau + st.enter; HE_IN[1] = amount;
+    hootEnvAt(st);
+    hootFaceAt(w, st);
     const raise = HE.on * amount * (0.5 + 0.3 * HE.build + 0.25 * HE.climax - 0.25 * HE.down) * 0.5;
-    w.a(B.neck, -0.3 * raise).a(B.head, -0.28 * raise);
+    v[K_B_NECK * 3] -= 0.3 * raise; v[K_B_HEAD * 3] -= 0.28 * raise;
   }
   switch (drawn ? null : vocal) {
-    case 'pant-hoot': vocalFace(v, 0.15 + 0.35 * pulse(t * 7), 0.85, 0); w.a(B.neck, -0.25).a(B.head, -0.2); break;
+    case 'pant-hoot': vocalFace(v, 0.15 + 0.35 * pulse(t * 7), 0.85, 0); v[K_B_NECK * 3] -= 0.25; v[K_B_HEAD * 3] -= 0.2; break;
     case 'scream': vocalFace(v, 0.85 + 0.1 * pulse(t * 9), 0, 1); break;
     case 'pant-grunt': vocalFace(v, 0.15 + 0.2 * pulse(t * 11), 0.35, 0.1); break;
     case 'laugh': vocalFace(v, 0.45 + 0.2 * pulse(t * 7), 0, 0); break;
@@ -1806,18 +2026,14 @@ export function vocalOverlay(w: Pw, vocal: CallKind | null, t: number, mood: Moo
     case 'food-grunt': vocalFace(v, 0.15 + 0.15 * pulse(t * 6), 0.2, 0); break;
     default: break;
   }
-  // Brow and lips by call (A9, after ChimpFACS categories [M, Parr et al. 2007]): screams and fear grins raise the
-  // brow, whimpers pout with a raised inner brow, the relaxed play face opens the jaw with the upper teeth covered
-  // and becomes the full play face (lower lip down) as laughing peaks; tension compresses the lips under a lowered
-  // brow. Intensities are stylized.
   switch (vocal) {
     case 'scream': browMax(v, 1); break;
     case 'whimper': browMax(v, 0.7); break;
     case 'laugh': {
       const full = smooth((pulse(t * 7) - 0.65) / 0.30);
       browMax(v, 0.35);
-      v[PI.upperTeethCover] = Math.min(v[PI.upperTeethCover], 1 - full);
-      v[PI.grin] = Math.max(v[PI.grin], 0.42 * full);
+      v[K_PI_COVER] = v[K_PI_COVER] < 1 - full ? v[K_PI_COVER] : 1 - full;
+      if (0.42 * full > v[K_PI_GRIN]) v[K_PI_GRIN] = 0.42 * full;
       break;
     }
     case 'alarm-hoo': browMax(v, 0.6); break;
@@ -1825,12 +2041,12 @@ export function vocalOverlay(w: Pw, vocal: CallKind | null, t: number, mood: Moo
     case 'bark': browMax(v, -0.6); break;
     default: break;
   }
-  if (vocal && vocal !== 'laugh' || mood === 'fearful') v[PI.upperTeethCover] = 0;
-  if (vocal === 'alarm-hoo') { w.face(0.15, 0.9); return; }
-  if (mood === 'fearful') { v[PI.grin] = Math.max(v[PI.grin], 0.5); v[PI.bristle] = Math.max(v[PI.bristle], 0.45); browMax(v, 0.8); }
-  else if (mood === 'aggressive') { v[PI.funnel] = Math.max(v[PI.funnel], 0.25); v[PI.bristle] = Math.max(v[PI.bristle], 0.6); browMax(v, -0.8); if (!vocal) v[PI.press] = Math.max(v[PI.press], 0.75); }
-  else if (mood === 'playful') { v[PI.mouth] = Math.max(v[PI.mouth], 0.2); browMax(v, 0.3); }
-  else if (mood === 'distressed') { v[PI.funnel] = Math.max(v[PI.funnel], 0.45); browMax(v, 0.7); }
+  if ((vocal && vocal !== 'laugh') || mood === 'fearful') v[K_PI_COVER] = 0;
+  if (vocal === 'alarm-hoo') { v[K_PI_COVER] = 0; v[K_PI_MOUTH] = 0.15; v[K_PI_FUNNEL] = 0.9; v[K_PI_GRIN] = 0; return; }
+  if (mood === 'fearful') { if (0.5 > v[K_PI_GRIN]) v[K_PI_GRIN] = 0.5; if (0.45 > v[K_PI_BRISTLE]) v[K_PI_BRISTLE] = 0.45; browMax(v, 0.8); }
+  else if (mood === 'aggressive') { if (0.25 > v[K_PI_FUNNEL]) v[K_PI_FUNNEL] = 0.25; if (0.6 > v[K_PI_BRISTLE]) v[K_PI_BRISTLE] = 0.6; browMax(v, -0.8); if (!vocal && 0.75 > v[K_PI_PRESS]) v[K_PI_PRESS] = 0.75; }
+  else if (mood === 'playful') { if (0.2 > v[K_PI_MOUTH]) v[K_PI_MOUTH] = 0.2; browMax(v, 0.3); }
+  else if (mood === 'distressed') { if (0.45 > v[K_PI_FUNNEL]) v[K_PI_FUNNEL] = 0.45; browMax(v, 0.7); }
 }
 
 const sidePose = new Pw().bind(createPose());

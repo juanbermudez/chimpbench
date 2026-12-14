@@ -32,12 +32,9 @@ export const GAZE = {
   pupilMin: 0.25, pupilMax: 0.6, pupilConstrict: 0.25, pupilDilate: 0.9,
 } as const;
 
-/** State slots of a Gaze (Float64Array). Springs keep (x, v) in consecutive slots; `goal` is a spring's scratch goal. */
-const S = {
-  init: 0, spineY: 1, chestY: 3, headY: 5, headX: 7,
-  eyeY: 9, eyeX: 10, prevHY: 11, prevHX: 12,
-  sacT: 13, sacDur: 14, sacOffY: 15, sacOffX: 16, sacN: 17, blinkT: 18, pupil: 19, goal: 20, pupilGoal: 21,
-} as const;
+/** State slots of a Gaze (Float64Array): 0=init, 1..2=spineY, 3..4=chestY, 5..6=headY, 7..8=headX,
+ * 9=eyeY, 10=eyeX, 11=prevHY, 12=prevHX, 13=sacT, 14=sacDur, 15=sacOffY, 16=sacOffX, 17=sacN,
+ * 18=blinkT, 19=pupil, 20=goal, 21=pupilGoal. */
 export const GAZE_STATE = 22;
 /**
  * The inputs of a step, written by the caller into Gaze.in (numbers pass through a typed array so a step boxes none).
@@ -71,114 +68,110 @@ export function gazeInput(g: Gaze, dt: number, tYaw: number, tPitch: number, hYa
 }
 
 const LN2 = Math.LN2;
-/** Critically damped spring on s[i] (x) and s[i + 1] (v) toward s[S.goal], as secondary.ts springStep: exact for any dt. */
-function spring(s: Float64Array, i: number, half: number, dt: number): void {
-  const y = 2 * LN2 / (half + 1e-5), goal = s[S.goal];
+const K_TORSO_FROM = 1.0, K_CHEST_K = 0.35, K_SPINE_K = 0.15, K_TORSO_HALF = 0.25;
+const K_HEAD_HALF = 0.12, K_NECK_SHARE = 0.4, K_HEAD_YM = 1.3, K_HEAD_PM = 0.6;
+const K_EYE_YM = 0.6, K_EYE_PM = 0.4, K_VOR = 0.95, K_PURSUIT_HALF = 0.04;
+const K_SAC_MIN = 0.08, K_SAC_BASE = 0.021, K_SAC_RAD = 0.126;
+const K_BLINK_FROM = 0.35, K_BLINK_P = 0.6, K_BLINK_S = 0.15, K_EYE_HALF = 0.0265;
+const K_PUPIL_MIN = 0.25, K_PUPIL_MAX = 0.6, K_PUPIL_CON = 0.25, K_PUPIL_DIL = 0.9;
+const K_ROW_TEXELS = ROW_TEXELS, K_ROW_P11 = ROW.P11, K_ROW_P12 = ROW.P12;
+const SP_ARGS = new Float64Array(2);
+/** Critically damped spring on s[i] (x) and s[i + 1] (v) toward s[20], reading [half, dt] from SP_ARGS (GP-1). */
+function spring(s: Float64Array, i: number): void {
+  const y = 2 * LN2 / (SP_ARGS[0] + 1e-5), dt = SP_ARGS[1], goal = s[20];
   const j0 = s[i] - goal, j1 = s[i + 1] + j0 * y, e = Math.exp(-y * dt);
   s[i] = e * (j0 + j1 * dt) + goal;
   s[i + 1] = e * (s[i + 1] - j1 * y * dt);
 }
 
-/**
- * Head and trunk toward a target at Gaze.in yaw, pitch (rad) from the body's heading, over Gaze.in dt. Writes g.body
- * (GB): what to add to the spine, chest, neck and head. The trunk turns by 0.35 and 0.15 of the yaw beyond
- * GAZE.torsoFrom on springs of half-life 0.25 s; the head turns on the trunk by what the trunk has not yet taken,
- * within its range, on a faster spring. A dt of 0 or less (a pause) holds everything.
- */
 export function stepGazeBody(g: Gaze): Float32Array {
-  const s = g.s, b = g.body, dt = g.in[GI.dt], yaw = g.in[GI.yaw], pitch = g.in[GI.pitch];
+  const s = g.s, b = g.body, dt = g.in[0], yaw = g.in[1], pitch = g.in[2];
   if (dt > 0) {
-    const ay = Math.abs(yaw), ex = ay > GAZE.torsoFrom ? Math.sign(yaw) * (ay - GAZE.torsoFrom) : 0;
-    s[S.goal] = GAZE.chestK * ex; spring(s, S.chestY, GAZE.torsoHalf, dt);
-    s[S.goal] = GAZE.spineK * ex; spring(s, S.spineY, GAZE.torsoHalf, dt);
-    s[S.goal] = Math.max(-GAZE.headYawMax, Math.min(GAZE.headYawMax, yaw - s[S.chestY] - s[S.spineY])); spring(s, S.headY, GAZE.headHalf, dt);
-    s[S.goal] = Math.max(-GAZE.headPitchMax, Math.min(GAZE.headPitchMax, pitch)); spring(s, S.headX, GAZE.headHalf, dt);
+    const ay = yaw < 0 ? -yaw : yaw, ex = ay > K_TORSO_FROM ? (yaw < 0 ? -(ay - K_TORSO_FROM) : ay - K_TORSO_FROM) : 0;
+    SP_ARGS[1] = dt;
+    SP_ARGS[0] = K_TORSO_HALF;
+    s[20] = K_CHEST_K * ex; spring(s, 3);
+    s[20] = K_SPINE_K * ex; spring(s, 1);
+    SP_ARGS[0] = K_HEAD_HALF;
+    const hy = yaw - s[3] - s[1];
+    s[20] = hy < -K_HEAD_YM ? -K_HEAD_YM : hy > K_HEAD_YM ? K_HEAD_YM : hy; spring(s, 5);
+    s[20] = pitch < -K_HEAD_PM ? -K_HEAD_PM : pitch > K_HEAD_PM ? K_HEAD_PM : pitch; spring(s, 7);
   }
-  const n = GAZE.neckShare;
-  b[GB.spineY] = s[S.spineY]; b[GB.chestY] = s[S.chestY];
-  b[GB.neckY] = n * s[S.headY]; b[GB.headY] = (1 - n) * s[S.headY];
-  b[GB.neckX] = n * s[S.headX]; b[GB.headX] = (1 - n) * s[S.headX];
+  b[0] = s[1]; b[1] = s[3];
+  b[2] = K_NECK_SHARE * s[5]; b[4] = (1 - K_NECK_SHARE) * s[5];
+  b[3] = K_NECK_SHARE * s[7]; b[5] = (1 - K_NECK_SHARE) * s[7];
   return b;
 }
 
-/**
- * The eyes for one frame, from Gaze.in (GI). Writes g.eyes (GE) and returns it.
- *
- * Fixation: the eye-in-head angle is the target minus the head. The reflex turns the eye against the head's motion of
- * this frame with gain GAZE.vorGain; pursuit closes what is left on a 0.04 s half-life. A larger error (a new target,
- * the head swinging past the eye's range) starts a saccade along a minimum-jerk path whose end keeps following the
- * head, so the reflex runs through it. Saccade n of animal `id` over GAZE.blinkFrom blinks if hashUnit(id, 0x5ac + n)
- * is under GAZE.blinkP.
- */
 export function stepGazeEyes(g: Gaze, id: number): Float32Array {
-  const s = g.s, e = g.eyes, inp = g.in, dt = inp[GI.dt], hYaw = inp[GI.hYaw], hPitch = inp[GI.hPitch];
-  const YM = GAZE.eyeYawMax, PM = GAZE.eyePitchMax;
-  // (The goal is held inside the eye's range: a target beyond it is fixated at the edge, not chased by saccade after saccade.)
-  const wantY = Math.max(-YM, Math.min(YM, inp[GI.tYaw] - hYaw)), wantX = Math.max(-PM, Math.min(PM, inp[GI.tPitch] - hPitch));
+  const s = g.s, e = g.eyes, inp = g.in, dt = inp[0], hYaw = inp[5], hPitch = inp[6];
+  const dyW = inp[3] - hYaw, dxW = inp[4] - hPitch;
+  const wantY = dyW < -K_EYE_YM ? -K_EYE_YM : dyW > K_EYE_YM ? K_EYE_YM : dyW;
+  const wantX = dxW < -K_EYE_PM ? -K_EYE_PM : dxW > K_EYE_PM ? K_EYE_PM : dxW;
   pupilTo(inp, s);
-  if (s[S.init] === 0) {
-    s[S.init] = 1; s[S.eyeY] = wantY; s[S.eyeX] = wantX; s[S.prevHY] = hYaw; s[S.prevHX] = hPitch;
-    s[S.sacDur] = 0; s[S.blinkT] = -1; s[S.pupil] = s[S.pupilGoal];
-  }
-  else if (dt > 0) {
-    let ey = s[S.eyeY] - GAZE.vorGain * (hYaw - s[S.prevHY]), ex = s[S.eyeX] - GAZE.vorGain * (hPitch - s[S.prevHX]);
-    if (s[S.sacDur] > 0) {
-      s[S.sacT] += dt;
-      // Minimum-jerk progress u³(10 − 15u + 6u²) toward a goal that moves with the head.
-      const u = Math.min(1, s[S.sacT] / s[S.sacDur]), k = 1 - u * u * u * (10 + u * (6 * u - 15));
-      ey = wantY + s[S.sacOffY] * k; ex = wantX + s[S.sacOffX] * k;
-      if (u >= 1) s[S.sacDur] = 0;
+  if (s[0] === 0) {
+    s[0] = 1; s[9] = wantY; s[10] = wantX; s[11] = hYaw; s[12] = hPitch;
+    s[14] = 0; s[18] = -1; s[19] = s[21];
+  } else if (dt > 0) {
+    let ey = s[9] - K_VOR * (hYaw - s[11]), ex = s[10] - K_VOR * (hPitch - s[12]);
+    if (s[14] > 0) {
+      s[13] += dt;
+      const r = s[13] / s[14], u = r < 1 ? r : 1, k = 1 - u * u * u * (10 + u * (6 * u - 15));
+      ey = wantY + s[15] * k; ex = wantX + s[16] * k;
+      if (u >= 1) s[14] = 0;
     } else {
       const dy = wantY - ey, dx = wantX - ex, err = Math.sqrt(dy * dy + dx * dx);
-      if (err > GAZE.saccadeMin) {
-        const n = s[S.sacN] = s[S.sacN] + 1;
-        s[S.sacT] = 0; s[S.sacDur] = GAZE.saccadeBase + GAZE.saccadePerRad * err;
-        s[S.sacOffY] = ey - wantY; s[S.sacOffX] = ex - wantX;
-        if (err > GAZE.blinkFrom && hashUnit(id, 0x5ac + n) < GAZE.blinkP) s[S.blinkT] = 0;
+      if (err > K_SAC_MIN) {
+        const n = s[17] = s[17] + 1;
+        s[13] = 0; s[14] = K_SAC_BASE + K_SAC_RAD * err;
+        s[15] = ey - wantY; s[16] = ex - wantX;
+        if (err > K_BLINK_FROM && hashUnit(id, 0x5ac + n) < K_BLINK_P) s[18] = 0;
       } else {
-        const k = 1 - Math.exp(-LN2 * dt / GAZE.pursuitHalf);
+        const k = 1 - Math.exp(-LN2 * dt / K_PURSUIT_HALF);
         ey += dy * k; ex += dx * k;
       }
     }
-    s[S.eyeY] = Math.max(-YM, Math.min(YM, ey)); s[S.eyeX] = Math.max(-PM, Math.min(PM, ex));
-    s[S.prevHY] = hYaw; s[S.prevHX] = hPitch;
-    if (s[S.blinkT] >= 0) { s[S.blinkT] += dt; if (s[S.blinkT] >= GAZE.blinkS) s[S.blinkT] = -1; }
-    const goal = s[S.pupilGoal], p = s[S.pupil];
-    s[S.pupil] = goal + (p - goal) * Math.exp(-LN2 * dt / (goal < p ? GAZE.pupilConstrict : GAZE.pupilDilate));
+    s[9] = ey < -K_EYE_YM ? -K_EYE_YM : ey > K_EYE_YM ? K_EYE_YM : ey;
+    s[10] = ex < -K_EYE_PM ? -K_EYE_PM : ex > K_EYE_PM ? K_EYE_PM : ex;
+    s[11] = hYaw; s[12] = hPitch;
+    if (s[18] >= 0) { s[18] += dt; if (s[18] >= K_BLINK_S) s[18] = -1; }
+    const goal = s[21], p = s[19];
+    s[19] = goal + (p - goal) * Math.exp(-LN2 * dt / (goal < p ? K_PUPIL_CON : K_PUPIL_DIL));
   }
-  // Vergence: each eye turns in by the angle under which half the eye spacing is seen from the target.
-  const size = inp[GI.size], dist = inp[GI.dist];
-  const v = Math.atan2(GAZE.eyeHalf * (size > 0 ? size : 1), dist > 0.05 ? dist : 0.05);
-  const y = s[S.eyeY], x = s[S.eyeX];
-  e[GE.eyeLY] = Math.max(-YM, y - v); e[GE.eyeRY] = Math.min(YM, y + v);
-  e[GE.eyeLX] = x; e[GE.eyeRX] = x;
-  e[GE.meanY] = 0.5 * (e[GE.eyeLY] + e[GE.eyeRY]); e[GE.meanX] = x;
-  e[GE.pupilL] = s[S.pupil]; e[GE.pupilR] = s[S.pupil];
-  const bt = s[S.blinkT];
-  e[GE.blink] = bt > 0 ? Math.sin(Math.PI * bt / GAZE.blinkS) : 0;
-  e[GE.saccade] = s[S.sacDur] > 0 ? 1 : 0;
-  e[GE.count] = s[S.sacN];
+  const size = inp[8], dist = inp[7];
+  const v = Math.atan2(K_EYE_HALF * (size > 0 ? size : 1), dist > 0.05 ? dist : 0.05);
+  const y = s[9], x = s[10];
+  const ly = y - v, ry = y + v;
+  e[0] = ly > -K_EYE_YM ? ly : -K_EYE_YM; e[2] = ry < K_EYE_YM ? ry : K_EYE_YM;
+  e[1] = x; e[3] = x;
+  e[7] = 0.5 * (e[0] + e[2]); e[8] = x;
+  e[4] = s[19]; e[5] = s[19];
+  const bt = s[18];
+  e[6] = bt > 0 ? Math.sin(Math.PI * bt / K_BLINK_S) : 0;
+  e[9] = s[14] > 0 ? 1 : 0;
+  e[10] = s[17];
   return e;
 }
 
-/** The pupil the light, arousal and near response of `inp` (GI) ask for, within [pupilMin, pupilMax], into s[S.pupilGoal]. */
 function pupilTo(inp: Float64Array, s: Float64Array): void {
-  const size = inp[GI.size], d = inp[GI.dist] / (size > 0 ? size : 1), near = d >= 2 ? 0 : d <= 0.3 ? 1 : (2 - d) / 1.7;
-  const light = Math.max(0, Math.min(1, inp[GI.light])), arousal = Math.max(0, Math.min(1, inp[GI.arousal]));
-  const k = Math.max(0, Math.min(1, 0.65 * (1 - light) + 0.35 * arousal - 0.25 * near + 0.15));
-  s[S.pupilGoal] = GAZE.pupilMin + (GAZE.pupilMax - GAZE.pupilMin) * k;
+  const size = inp[8], d = inp[7] / (size > 0 ? size : 1), near = d >= 2 ? 0 : d <= 0.3 ? 1 : (2 - d) / 1.7;
+  const l0 = inp[9], light = l0 < 0 ? 0 : l0 > 1 ? 1 : l0;
+  const a0 = inp[10], arousal = a0 < 0 ? 0 : a0 > 1 ? 1 : a0;
+  const k0 = 0.65 * (1 - light) + 0.35 * arousal - 0.25 * near + 0.15;
+  const k = k0 < 0 ? 0 : k0 > 1 ? 1 : k0;
+  s[21] = K_PUPIL_MIN + (K_PUPIL_MAX - K_PUPIL_MIN) * k;
 }
 const PG_IN = new Float64Array(GAZE_IN), PG_S = new Float64Array(GAZE_STATE);
 /** The pupil (ratio of the iris radius) for a target `dist` metres away, an animal of scale `size`, `light` and `arousal` 0..1. */
 export function pupilGoal(dist: number, size: number, light: number, arousal: number): number {
-  PG_IN[GI.dist] = dist; PG_IN[GI.size] = size; PG_IN[GI.light] = light; PG_IN[GI.arousal] = arousal;
+  PG_IN[7] = dist; PG_IN[8] = size; PG_IN[9] = light; PG_IN[10] = arousal;
   pupilTo(PG_IN, PG_S);
-  return PG_S[S.pupilGoal];
+  return PG_S[21];
 }
 
 /** Writes the eyes into an animal's row: P11 left yaw, left pitch, right yaw, right pitch; P12.x and .y the pupils. */
 export function writeGaze(data: Float32Array, slot: number, eyes: Float32Array): void {
-  const p11 = (slot * ROW_TEXELS + ROW.P11) * 4, p12 = (slot * ROW_TEXELS + ROW.P12) * 4;
-  data[p11] = eyes[GE.eyeLY]; data[p11 + 1] = eyes[GE.eyeLX]; data[p11 + 2] = eyes[GE.eyeRY]; data[p11 + 3] = eyes[GE.eyeRX];
-  data[p12] = eyes[GE.pupilL]; data[p12 + 1] = eyes[GE.pupilR];
+  const p11 = (slot * K_ROW_TEXELS + K_ROW_P11) * 4, p12 = (slot * K_ROW_TEXELS + K_ROW_P12) * 4;
+  data[p11] = eyes[0]; data[p11 + 1] = eyes[1]; data[p11 + 2] = eyes[2]; data[p11 + 3] = eyes[3];
+  data[p12] = eyes[4]; data[p12 + 1] = eyes[5];
 }

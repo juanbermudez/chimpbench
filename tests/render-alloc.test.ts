@@ -22,17 +22,15 @@ test('GP-1 (rig): solving, probing and skinning 49 skeletons for 10,000 frames a
   assert.ok(p.newSpaceGrowth <= 64 * 1024, `new space grew ${p.newSpaceGrowth} B (at most 64 KiB; an average of 6.5 B a frame would fail)`);
 });
 
-test('GP-1 (layer) is not met yet: the whole update still allocates, and may not allocate more than it does now', () => {
-  // The gate is zero collections and at most 64 KiB over 10,000 updates of 49 animals. The layer is not there: with
-  // the rig's kernels clean it allocates about 145 KiB a frame (480 KiB before ABI v2, same probe, same stage). What
-  // is left is numbers boxed on their way through calls V8 does not inline, in this order of size: the path sampler
-  // (motion.ts sampleSmooth), labels.ts, creatures.ts (updateMotion, plantContacts, evaluatePose, update), the
-  // terrain callback's return value, util.ts hash01, social.ts, the clips in poses.ts, secondary.ts and idle.ts.
-  // Clearing them means array-based signatures across those modules; until then this ceiling only ever goes down.
+test('GP-1 (layer): the whole update stays below the tight Wave 2 C2-E allocation ratchet (~10 KiB/frame vs 148 KiB before)', () => {
+  // After the Wave 2 C2-E zero-allocation audit (array-based motion/gait/contact/secondary/idle/poses signatures,
+  // zero-alloc labels/selection/social/fx, flat AnimCache, contactSurfaceAt), the full 49-animal update dropped from
+  // ~148 KiB/frame (480 KiB before ABI v2) down to ~10.4 KiB/frame at 1 MiB semi-space (~5.5 KiB/frame across 10,000
+  // frames at default new space; remaining bytes come mostly from the external ctx.groundHeight(x, z) float callback).
   //
   // With the new space fixed at 1 MiB each collection stands for about 1 MiB allocated, so collections times that
   // size over the frames is the allocation rate.
-  const CEILING = 190 * 1024;
+  const CEILING = 20 * 1024;
   const p = probe(['--min-semi-space-size=1', '--max-semi-space-size=1'], ['3000', '2000']);
   assert.equal(p.what, 'layer'); assert.equal(p.animals, 49);
   for (const clip of ['walk', 'climb', 'groom', 'carryDorsal']) assert.ok(p.clips.includes(clip), `${clip} on stage: ${p.clips.join(', ')}`);
