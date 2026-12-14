@@ -4,19 +4,19 @@ import { readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { SkinnedMesh } from 'three';
+import { SkinnedMesh, SRGBColorSpace } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { expandManifest, legacyHeroId, verifyViewBudgets, type AssetManifest } from '../scripts/assets/build.ts';
 import { canonical, readJson, runTool, sha256 } from '../scripts/assets/canonical.ts';
-import { mapRecipes } from '../scripts/assets/chimp-bakes.ts';
-import { faceTargets } from '../scripts/assets/chimp-facs.ts';
+import { groomMaxMip, mapRecipes } from '../scripts/assets/chimp-bakes.ts';
+import { facePoseRows, faceTargets, poseMorphWeights } from '../scripts/assets/chimp-facs.ts';
 import { families, morphHash, referenceMorph, rigHash } from '../scripts/assets/chimp-rig.ts';
 import { inspectKtx, webpDimensions } from '../scripts/assets/pack-textures.ts';
-import { readGlb } from '../scripts/assets/pack-glb.ts';
+import { add, cross, dot, mul, readGlb, sub, unit, type Vec3 } from '../scripts/assets/pack-glb.ts';
 import { transcodePixels } from '../scripts/assets/texture-quality.ts';
 import { checkTree, verifyTools } from '../scripts/assets/verify.ts';
-import { manifestProblem, pickSource } from '../src/render/assets/manager.ts';
+import { imageColorSpace, manifestProblem, pickSource } from '../src/render/assets/manager.ts';
 import { assetUrls } from '../src/render/assets/urls.generated.ts';
 import { B, BONES, FACS_NAMES, PARENT, joint } from '../src/render/creatures/rig.ts';
 
@@ -65,12 +65,45 @@ test('character manifest IDs, maintained legacy identity and all device cold rou
   checkTree('public');
 });
 
+type ChartTriangle = readonly [number,number][];
+function overlapsAtPackedPrecision(triangles: ChartTriangle[]) {
+  const bins = new Map<number,number[]>();
+  const comparisons = new Set<number>();
+  const axes = (triangle: ChartTriangle) => triangle.map(([x,y],i)=>{
+    const [u,v]=triangle[(i+1)%3];
+    return [v-y,x-u] as const;
+  });
+  const project = (triangle: ChartTriangle, [u,v]: readonly [number,number]) => triangle.map(([x,y])=>x*u+y*v);
+  for (const [i,a] of triangles.entries()) {
+    const x=a.map(p=>p[0]),y=a.map(p=>p[1]);
+    for(let row=Math.floor(Math.min(...y)/1024);row<=Math.floor(Math.max(...y)/1024);row++){
+      for(let col=Math.floor(Math.min(...x)/1024);col<=Math.floor(Math.max(...x)/1024);col++){
+        const cell=64*row+col, bin=bins.get(cell)??[];
+        for(const j of bin){
+          const pair=j*triangles.length+i;
+          if(comparisons.has(pair)) continue;
+          comparisons.add(pair);
+          const b=triangles[j];
+          const overlap=[...axes(a),...axes(b)].every(axis=>{
+            const p=project(a,axis),q=project(b,axis);
+            return Math.min(...p)<Math.max(...q)&&Math.min(...q)<Math.max(...p);
+          });
+          if(overlap)return [j,i];
+        }
+        bin.push(i);
+        bins.set(cell,bin);
+      }
+    }
+  }
+  return null;
+}
+
 interface FamilyExtras {
   format: string; version: number; boneCount: number; rowAbi: number; poseSize: number; rowTexels: number;
   rigHash: string; facs: string[]; lod: number; parts: string[];
   family: { id: number; refMorphHash: string };
   ranges: Record<string, { firstIndex: number; indexCount: number; vertexCount: number }>;
-  landmarks: Record<string, number | number[]>;
+  landmarks: Record<string, number | number[]>; quant:{scale:number; offset:Vec3};
 }
 
 interface FamilyDocument {
@@ -122,9 +155,10 @@ for (const family of families) test(`${family.name} GLBs decode on Skeleton v2 w
       assert.equal(uv.count, pos.count);
       assert.equal(tangent?.count ?? 0, lod === 3 ? pos.count : 0);
       const ring = new Set<string>();
-      const shell = lod === 3 && (mesh.name === 'body' || mesh.name === 'face');
+      const shell = mesh.name === 'body' || mesh.name === 'face';
       const positions = new Map<string, number>(), welded: number[] = [];
       const edges = new Map<string, number>();
+      const chartTriangles: ChartTriangle[] = [];
       for (let v = 0; v < pos.count; v++) {
         if (shell) {
           const key = [pos.getX(v), pos.getY(v), pos.getZ(v)].join(',');
@@ -153,7 +187,8 @@ for (const family of families) test(`${family.name} GLBs decode on Skeleton v2 w
       for (let i = 0; i < index.count; i += 3) {
         const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2);
         assert.ok(a !== b && a !== c && b !== c, `${id}/${mesh.name} degenerate index`);
-        if (shell) {
+        if (shell && (lod === 3 || [a,b,c].every(v => (part.getX(v)&255)<3))) {
+          chartTriangles.push([a,b,c].map(v=>[Math.round(uv.getX(v)*65535),Math.round(uv.getY(v)*65535)]));
           const du = uv.getX(b) - uv.getX(a), dv = uv.getY(b) - uv.getY(a);
           assert.ok(Math.abs(du * (uv.getY(c) - uv.getY(a)) - dv * (uv.getX(c) - uv.getX(a))) > 1e-10,
             `${id}/${mesh.name} collapsed UV triangle ${i / 3}`);
@@ -165,6 +200,7 @@ for (const family of families) test(`${family.name} GLBs decode on Skeleton v2 w
         }
       }
       assert.ok([...edges.values()].every(uses => uses <= 2), `${id}/${mesh.name} non-manifold edge`);
+      assert.equal(overlapsAtPackedPrecision(chartTriangles), null, `${id}/${mesh.name} positive-area UV overlap`);
       const names = document.meshes.find(part => part.name === mesh.name)?.extras?.targetNames ?? [];
       assert.deepEqual(names, lod !== 3 ? [] : mesh.name === 'face' ? faceTargets :
         mesh.name === 'oral' ? [FACS_NAMES[21]] : mesh.name === 'body' && family.id === 1 ? ['SWELL_MID', 'SWELL_PEAK'] : []);
@@ -182,7 +218,7 @@ for (const family of families) test(`${family.name} GLBs decode on Skeleton v2 w
       morphs += names.length;
     }
     if (lod === 3) {
-      assert.ok(seam[0].size >= 60);
+      assert.equal(seam[0].size,[96,96,88,80][family.id]);
       assert.deepEqual(seam[0], seam[1]);
       assert.ok(vertices - items.at(-1)!.geometry.getAttribute('position').count <= 28_000);
       assert.ok(triangles - items.at(-1)!.geometry.getIndex()!.count / 3 <= 52_000);
@@ -191,6 +227,141 @@ for (const family of families) test(`${family.name} GLBs decode on Skeleton v2 w
     } else if (lod === 0) assert.ok(file.length <= family.lod0Bytes);
     else assert.ok(vertices < 6000);
     console.log(`${id} ${file.length} B ${vertices} vertices ${triangles} triangles ${morphs} morphs`);
+  }
+});
+
+function decodedPoseMetrics(face: SkinnedMesh, meta: FamilyExtras) {
+  const g = face.geometry;
+  const pos = g.getAttribute('position'), index = g.getIndex()!;
+  const skin = g.getAttribute('skinIndex'), weight = g.getAttribute('skinWeight'), delta = g.morphAttributes.position!;
+  const vertex = (i: number): Vec3 => add(meta.quant.offset,mul([pos.getX(i),pos.getY(i),pos.getZ(i)],meta.quant.scale));
+  const points = Array.from({length:pos.count},(_,i)=>vertex(i));
+  const pivot = meta.landmarks.jawJoint as Vec3;
+  const rest: { a:number; b:number; c:number; normal:Vec3; area:number; edges:number[] }[] = [];
+  for (let i=0; i<index.count; i+=3) {
+    const a=index.getX(i),b=index.getX(i+1),c=index.getX(i+2);
+    const ab=sub(points[b],points[a]), ac=sub(points[c],points[a]), bc=sub(ac,ab);
+    const normal=cross(ab,ac), area=Math.hypot(...normal);
+    assert.ok(area>2e-10,'quantized face triangle area floor');
+    rest.push({a,b,c,normal,area,edges:[Math.hypot(...ab),Math.hypot(...ac),Math.hypot(...bc)]});
+  }
+  return facePoseRows.map(([name,jaw,weights])=>{
+    const terms = poseMorphWeights(jaw,weights);
+    const angle = jaw*.335, cs=Math.cos(angle), ss=Math.sin(angle);
+    const posed = points.map((p,i)=>{
+      let q = sub(p,pivot);
+      for(const [k,w] of terms) q=add(q,mul([delta[k].getX(i),delta[k].getY(i),delta[k].getZ(i)],w*meta.quant.scale));
+      let amount=0;
+      for(let slot=0;slot<4;slot++) if(skin.getComponent(i,slot)===B.jaw) amount+=weight.getComponent(i,slot);
+      const [x,y,z]=q;
+      return add(pivot,[x,y+amount*((cs-1)*y-ss*z),z+amount*((cs-1)*z+ss*y)]);
+    });
+    let folds=0, minArea=1, stretch=1;
+    for(const {a,b,c,normal,area,edges} of rest){
+      const ab=sub(posed[b],posed[a]),ac=sub(posed[c],posed[a]),bc=sub(ac,ab);
+      const n=cross(ab,ac);
+      folds+=Number(dot(normal,n)<=0);
+      minArea=Math.min(minArea,Math.hypot(...n)/area);
+      const warped=[ab,ac,bc];
+      for(let j=0;j<3;j++) stretch=Math.max(stretch,Math.hypot(...warped[j])/edges[j]);
+    }
+    return { name, folds, minArea, stretch };
+  });
+}
+
+/**
+ * Tooth-ID coverage in the offline audit views. Rasterize the decoded skin
+ * and oral shell into the same depth buffer so a hidden tooth counts zero.
+ */
+function visibleTeeth(meshes: SkinnedMesh[], meta: FamilyExtras, open: number, weights: Record<number,number>) {
+  const triangles: [Vec3,Vec3,Vec3,number][] = [];
+  const terms = poseMorphWeights(open,weights), pivot = meta.landmarks.jawJoint as Vec3;
+  const angle = open*.335, cs = Math.cos(angle), ss = Math.sin(angle);
+  for (const mesh of meshes) {
+    if (mesh.name === 'groom') continue;
+    const g = mesh.geometry, pos = g.getAttribute('position'), index = g.getIndex()!;
+    const skin = g.getAttribute('skinIndex'), weight = g.getAttribute('skinWeight'), part = g.getAttribute('_part');
+    const deltas = g.morphAttributes.position ?? [];
+    const points = Array.from({length:pos.count},(_,i):Vec3=>{
+      let p = sub(add(meta.quant.offset,mul([pos.getX(i),pos.getY(i),pos.getZ(i)],meta.quant.scale)),pivot);
+      if (mesh.name === 'face') for (const [k,w] of terms) {
+        p = add(p,mul([deltas[k].getX(i),deltas[k].getY(i),deltas[k].getZ(i)],w*meta.quant.scale));
+      }
+      let jaw=0;
+      for(let slot=0;slot<4;slot++) if(skin.getComponent(i,slot)===B.jaw)jaw+=weight.getComponent(i,slot);
+      const [x,y,z]=p;
+      return add(pivot,[x,y+jaw*((cs-1)*y-ss*z),z+jaw*((cs-1)*z+ss*y)]);
+    });
+    for(let j=0;j<index.count;j+=3){
+      const a=index.getX(j), b=index.getX(j+1), c=index.getX(j+2);
+      if(Math.max(points[a][1],points[b][1],points[c][1])<.95)continue;
+      const tag = (part.getX(a)&255)===5 ? (skin.getX(a)===B.jaw ? 2 : 1) : 0;
+      triangles.push([points[a],points[b],points[c],tag]);
+    }
+  }
+  const side = 512, depth = new Float32Array(side*side), tags = new Uint8Array(depth.length);
+  const centre:Vec3=[0,1.10,.075], coverage=[0,0,0], radians=Math.PI*(3-Math.sqrt(5));
+  for(let i=0;i<26;i++){
+    const z=i===0?1:(i-.5)/25, radius=Math.sqrt(1-z*z);
+    const view:Vec3=[radius*Math.cos(i*radians),radius*Math.sin(i*radians),z];
+    const right=unit(cross([0,1,0],view)), up=cross(view,right);
+    const screen = (p:Vec3):Vec3 => {
+      const v=sub(p,centre);
+      return [side*(.5+dot(v,right)/.32), side*(.5-dot(v,up)/.32),dot(v,view)];
+    };
+    depth.fill(-Infinity);
+    tags.fill(0);
+    for(const [a,b,c,tag] of triangles){
+      const p=screen(a), q=screen(b), r=screen(c);
+      const x1=q[0]-p[0], y1=q[1]-p[1], x2=r[0]-p[0], y2=r[1]-p[1], area=x1*y2-y1*x2;
+      if(Math.abs(area)<1e-7)continue;
+      const minX=Math.max(0,Math.floor(Math.min(p[0],q[0],r[0]))), maxX=Math.min(side-1,Math.ceil(Math.max(p[0],q[0],r[0])));
+      const minY=Math.max(0,Math.floor(Math.min(p[1],q[1],r[1]))), maxY=Math.min(side-1,Math.ceil(Math.max(p[1],q[1],r[1])));
+      for(let y=minY;y<=maxY;y++) for(let x=minX;x<=maxX;x++){
+        const xx=x+.5-p[0], yy=y+.5-p[1];
+        const u=(xx*y2-yy*x2)/area, v=(x1*yy-y1*xx)/area;
+        if(u<0||v<0||u+v>1)continue;
+        const h=p[2]+u*(q[2]-p[2])+v*(r[2]-p[2]), index=y*side+x;
+        if(h>depth[index]) { depth[index]=h; tags[index]=tag; }
+      }
+    }
+    for(const tag of tags) coverage[tag]++;
+  }
+  return { upper:coverage[1], lower:coverage[2] };
+}
+
+test('decoded jaw and morph limits across the fourteen authored expressions', async () => {
+  for (const family of families) {
+    const file=data(`chimp/${family.name}/lod3`);
+    const document=readGlb(file).json as FamilyDocument;
+    const meta=document.nodes[0].extras!.chimpbench;
+    const gltf=await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).parseAsync(Uint8Array.from(file).buffer,'');
+    const face=gltf.scene.getObjectByName('face') as SkinnedMesh;
+    const oral=gltf.scene.getObjectByName('oral') as SkinnedMesh;
+    const delta=face.geometry.morphAttributes.position![13];
+    const peak=Math.max(...Array.from({length:delta.count},(_,i)=>
+      Math.hypot(delta.getX(i),delta.getY(i),delta.getZ(i))*meta.quant.scale));
+    assert.ok(peak>=.0025,`${family.name} AU25 ${peak} m`);
+    const mouth=oral.geometry, tongue=mouth.morphAttributes.position![0], pos=mouth.getAttribute('position');
+    const part=mouth.getAttribute('_part');
+    let lead=-Infinity;
+    for(let i=0;i<tongue.count;i++){
+      assert.ok(Math.hypot(tongue.getX(i),tongue.getY(i),tongue.getZ(i))*meta.quant.scale<=.03);
+      if((part.getX(i)&255)===7) lead=Math.max(lead,meta.quant.offset[2]+meta.quant.scale*(pos.getZ(i)+tongue.getZ(i)));
+    }
+    lead -= (meta.landmarks.incisorL as Vec3)[2];
+    assert.ok(lead>=.008&&lead<=.014,`${family.name} AU19 tongue lead ${lead} m`);
+    const metrics = decodedPoseMetrics(face,meta);
+    const meshes: SkinnedMesh[] = [];
+    gltf.scene.traverse(node=>{if(node instanceof SkinnedMesh)meshes.push(node);});
+    const mouthDepth = Object.fromEntries(facePoseRows.filter(([name])=>name==='neutral'||name==='pout'||name==='playFull')
+      .map(([name,jaw,weights])=>[name,visibleTeeth(meshes,meta,jaw,weights)]));
+    assert.deepEqual(mouthDepth.neutral,{upper:0,lower:0},`${family.name} neutral tooth visibility`);
+    console.log('Tooth-ID coverage',family.name,JSON.stringify(mouthDepth));
+    for(const row of metrics){
+      assert.ok(row.stretch<=2.2&&row.minArea>=.15,`${family.name}/${row.name} area/stretch ${row.minArea}/${row.stretch}`);
+    }
+    console.log('Fitted face pose audit',family.name,JSON.stringify(metrics));
   }
 });
 
@@ -204,6 +375,13 @@ test('nine character sources and WebPs carry the agreed dimensions and color/dat
     assert.equal(primary.meta?.codec, recipe.codec);
     assert.deepEqual(primary.array, recipe.array);
     const fallback = byId.get(webpIds[i])!;
+    if (recipe.array?.name === 'chimp-albedo') {
+      const lookup = (id: string) => byId.get(id);
+      assert.equal(primary.meta?.colorSpace, 'srgb', primary.id);
+      assert.equal(fallback.meta?.colorSpace, 'srgb', fallback.id);
+      assert.equal(imageColorSpace(primary, lookup), SRGBColorSpace, primary.id);
+      assert.equal(imageColorSpace(fallback, lookup), SRGBColorSpace, fallback.id);
+    }
     assert.deepEqual(webpDimensions(data(fallback.id)), recipe.id === 'diffusion' ? [128, 64] : [format.width / 2, format.height / 2]);
     if (recipe.id !== 'face-detail') assert.deepEqual(primary.array, fallback.array);
     if (recipe.id === 'face-detail') assert.equal(primary.fallback, undefined);
@@ -239,6 +417,7 @@ test('decoded KTX2 groom retains comparable coverage per tile through usable mip
   const scratch = await mkdtemp(join(tmpdir(), 'chimpbench-character-test-'));
   try {
     const entry = byId.get('chimp/shared/groom')!;
+    assert.equal(entry.meta?.maxMip,groomMaxMip);
     const pixels = await transcodePixels(join('public', entry.file), join(scratch, 'groom.rgba.ktx2'), verifyTools());
     const coverage = (mip: number, tile: number) => {
       const level = pixels.layer(0, mip), w = 512 >> mip, h = 512 >> mip;
@@ -253,9 +432,14 @@ test('decoded KTX2 groom retains comparable coverage per tile through usable mip
     for (let tile = 0; tile < 8; tile++) {
       const base = coverage(0, tile);
       assert.ok(base > .12 && base < .65, `groom tile ${tile} alpha ${base}`);
-      for (let mip = 1; mip <= 4; mip++) {
+      for (let mip = 1; mip <= groomMaxMip; mip++) {
         assert.ok(Math.abs(coverage(mip, tile) - base) <= .02, `groom tile ${tile} mip ${mip}`);
       }
+      assert.equal(coverage(6,tile),Math.round(base*8)/8,`nearest representable coverage at mip 6, tile ${tile}`);
+    }
+    for(let mip=7;mip<pixels.info.levels;mip++){
+      const tail=pixels.layer(0,mip);
+      assert.ok(tail.every((byte,i)=>i%4!==3||byte<128),`groom tail mip ${mip} should be transparent`);
     }
   } finally { await rm(scratch, { recursive: true, force: true }); }
 });

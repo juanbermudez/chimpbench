@@ -1,4 +1,4 @@
-import { EYE, EAR, HERO_SCULPT, SWELL, chimpField, fieldDistance, polygonize, shadeChimpMesh,
+import { EYE, EAR, HERO_SCULPT, chimpField, fieldDistance, polygonize, shadeChimpMesh,
   type ChimpField } from '../../src/render/creatures/body.ts';
 import { B, abductArm, joint } from '../../src/render/creatures/rig.ts';
 // @ts-expect-error The r186 bundled simplifier has no declaration in @types/three.
@@ -6,7 +6,9 @@ import { MeshoptSimplifier } from 'three/addons/libs/meshopt_simplifier.module.j
 import { invariant } from './canonical.ts';
 import { add, clamp, cross, dot, mul, sub, unit, type Vec3 } from './pack-glb.ts';
 import { type Family, type Vertex, type UV, normalizedWeights, rigid, round, skinWeights } from './chimp-rig.ts';
-import { atlas, bodyChart, bodyProjection, faceUv, type Rect } from './chimp-uv.ts';
+import { projectSurface } from './chimp-surface-bake.ts';
+import { injectiveCharts } from './chimp-charts.ts';
+import { atlas, faceUv, snapChart, type Rect } from './chimp-uv.ts';
 
 export interface Part { name: string; vertices: Vertex[]; indices: number[] }
 export const seamFlag = 0x200;
@@ -93,6 +95,183 @@ export function compact(part: Part): Part {
   return { name: part.name, vertices, indices };
 }
 
+function triangleQuality(a: Vec3, b: Vec3, c: Vec3) {
+  const ab = sub(b, a), ac = sub(c, a), bc = sub(c, b);
+  const normal = cross(ab, ac);
+  const area = Math.hypot(...normal);
+  return { normal, ratio: Math.max(dot(ab, ab), dot(ac, ac), dot(bc, bc)) / Math.max(1e-18, area) };
+}
+
+/** Collapse the same boundary edge on both sides of the attachment. */
+function reduceSeam(parts: [Part, Part], target: number): [Part, Part] {
+  const vertices = parts[0].vertices;
+  const index = parts.map(part => part.indices.slice());
+  let count = vertices.reduce((n, v) => n + Number(Boolean(v.part & seamFlag)), 0);
+  while (count > target) {
+    const adjacency = new Map<number, Set<number>>();
+    const around = new Map<number, number[][]>();
+    const onFace = new Set<number[]>();
+    const neighbours = (v: number) => {
+      const list = adjacency.get(v) ?? new Set<number>();
+      adjacency.set(v, list);
+      return list;
+    };
+    for (const mesh of index) for (let step = 0; step < mesh.length; step += 3) {
+      const tri = mesh.slice(step, step + 3);
+      if (mesh === index[1]) onFace.add(tri);
+      for (const v of tri) {
+        if (!(vertices[v].part & seamFlag)) continue;
+        const list = around.get(v) ?? [];
+        around.set(v, list);
+        list.push(tri);
+        for (const next of tri) if (next !== v) neighbours(v).add(next);
+      }
+    }
+    let best = Infinity, drop = -1, keep = -1;
+    for (const [a, triangles] of around) for (const b of neighbours(a)) {
+      if (!(vertices[b].part & seamFlag)) continue;
+      const attached = triangles.filter(t => t.includes(b));
+      if (attached.length !== 2 || onFace.has(attached[0]) === onFace.has(attached[1]) || [...neighbours(a)].filter(v => neighbours(b).has(v)).length !== 2) continue;
+      // Preserve local orientation and avoid creating slivers at a ring corner.
+      let score = 480 * Math.hypot(...sub(vertices[b].p, vertices[a].p));
+      for (const t of triangles) {
+        if (t.includes(b)) continue;
+        const before = triangleQuality(...t.map(i => vertices[i].p) as [Vec3, Vec3, Vec3]);
+        const after = triangleQuality(...t.map(i => vertices[i === a ? b : i].p) as [Vec3, Vec3, Vec3]);
+        if (dot(before.normal, after.normal) <= 0) { score = Infinity; break; }
+        score = Math.max(score, after.ratio / Math.max(6, before.ratio));
+      }
+      if (score < best) { best = score; drop = a; keep = b; }
+    }
+    invariant(drop >= 0, `Cannot preserve the face ring at ${count} vertices`);
+    for (const mesh of index) {
+      let write = 0;
+      for (let i = 0; i < mesh.length; i += 3) {
+        const a = mesh[i] === drop ? keep : mesh[i];
+        const b = mesh[i + 1] === drop ? keep : mesh[i + 1];
+        const c = mesh[i + 2] === drop ? keep : mesh[i + 2];
+        if (a === b || b === c || c === a) continue;
+        mesh[write++] = a;
+        mesh[write++] = b;
+        mesh[write++] = c;
+      }
+      mesh.length = write;
+    }
+    count--;
+  }
+  return [{ ...parts[0], indices: index[0] }, { ...parts[1], indices: index[1] }];
+}
+
+/** Intrinsic diagonal flips preserve locked seams and the source-field vertices. */
+function improveDiagonals(part: Part, limit: number) {
+  const index = part.indices.slice(), { vertices } = part;
+  const next = (i: number) => i % 3 === 2 ? i - 2 : i + 1;
+  const key = (a: number, b: number) => Math.min(a, b) * vertices.length + Math.max(a, b);
+  for (let pass = 0; pass < 6; pass++) {
+    const edges = new Map<number, number[]>();
+    const changed = new Uint8Array(index.length / 3);
+    for (const [corner, a] of index.entries()) {
+      const edge = key(a, index[next(corner)]);
+      const incident = edges.get(edge) ?? [];
+      edges.set(edge, incident);
+      incident.push(corner);
+    }
+    let flips = 0;
+    for (const incident of edges.values()) {
+      if (incident.length !== 2) continue;
+      const [i,j] = incident;
+      const faceI = Math.floor(i / 3), faceJ = Math.floor(j / 3);
+      if (changed[faceI] || changed[faceJ]) continue;
+      const a = index[i], b = index[next(i)], c = index[next(next(i))], d = index[next(next(j))];
+      if (index[j] !== b || index[next(j)] !== a || c === d || edges.has(key(c,d))) continue;
+      const [pa,pb,pc,pd] = [a,b,c,d].map(v => vertices[v].p);
+      const beforeA = triangleQuality(pa,pb,pc), beforeB = triangleQuality(pb,pa,pd);
+      const before = Math.max(beforeA.ratio,beforeB.ratio);
+      if (before <= limit) continue;
+      const afterA = triangleQuality(pc,pd,pb), afterB = triangleQuality(pd,pc,pa);
+      if (Math.max(afterA.ratio,afterB.ratio) >= .92 * before ||
+        dot(add(beforeA.normal,beforeB.normal),afterA.normal) <= 0 ||
+        dot(add(beforeA.normal,beforeB.normal),afterB.normal) <= 0 ||
+        dot(beforeA.normal,beforeB.normal) < .38 * Math.hypot(...beforeA.normal) * Math.hypot(...beforeB.normal)) continue;
+      index[3 * faceI] = c; index[3 * faceI+1] = d; index[3 * faceI+2] = b;
+      index[3 * faceJ] = d; index[3 * faceJ+1] = c; index[3 * faceJ+2] = a;
+      edges.set(key(c,d), []);
+      changed[faceI] = changed[faceJ] = 1;
+      flips++;
+    }
+    if (!flips) break;
+  }
+  return { ...part, indices: index };
+}
+
+/** Collapse only interior links with two incident triangles and a valid vertex link. */
+function collapseSlivers(part: Part, limit: number): Part {
+  const { vertices } = part;
+  let { indices } = part;
+  for (let pass = 0; pass < 8; pass++) {
+    const count = vertices.length;
+    const rings = Array.from({length:count}, () => new Set<number>());
+    const incident = Array.from({length:count}, () => [] as number[]);
+    const edgeCounts = new Map<number, number>();
+    const key = (a:number,b:number) => Math.min(a,b)*count+Math.max(a,b);
+    const quality: number[] = [];
+    for (let i = 0; i < indices.length; i += 3) {
+      const [a,b,c] = [indices[i],indices[i+1],indices[i+2]];
+      quality.push(triangleQuality(vertices[a].p,vertices[b].p,vertices[c].p).ratio);
+      for (const [j,k] of [[a,b],[b,c],[c,a]]) {
+        incident[j].push(i);
+        rings[j].add(k);
+        rings[k].add(j);
+        edgeCounts.set(key(j,k),(edgeCounts.get(key(j,k)) ?? 0)+1);
+      }
+    }
+    const locked = Uint8Array.from(vertices, v=>Number(Boolean(v.part&seamFlag)));
+    for (const [edge, degree] of edgeCounts) if (degree !== 2) {
+      locked[Math.floor(edge/count)] = locked[edge%count] = 1;
+    }
+    const busy = new Uint8Array(count), replacements = new Map<number,number>();
+    const bad = quality.map((value,i)=>({ value, i:i*3 })).filter(face=>face.value>limit).sort((a,b)=>b.value-a.value || a.i-b.i);
+    for (const {i} of bad) {
+      const tri = indices.slice(i,i+3);
+      if (tri.some(v=>busy[v])) continue;
+      const options = tri.flatMap((a,j)=>tri.filter((_,k)=>k!==j).map(b=>[a,b] as const));
+      let best = Infinity, drop = -1, keep = -1;
+      for (const [a,b] of options) {
+        if (locked[a] || locked[b] || edgeCounts.get(key(a,b)) !== 2 ||
+          [...rings[a]].filter(v=>rings[b].has(v)).length !== 2) continue;
+        let worst = 0, before = 0, after = 0, valid = true;
+        for (const face of incident[a]) {
+          const [x,y,z] = [indices[face],indices[face+1],indices[face+2]];
+          before += Number(quality[face/3]>limit);
+          if (x === b || y === b || z === b) continue;
+          const prior = triangleQuality(vertices[x].p,vertices[y].p,vertices[z].p);
+          const next = triangleQuality(...[x,y,z].map(v=>vertices[v===a ? b : v].p) as [Vec3,Vec3,Vec3]);
+          if (dot(prior.normal,next.normal) <= .24 * dot(prior.normal,prior.normal)) { valid = false; break; }
+          worst = Math.max(worst,next.ratio);
+          after += Number(next.ratio>limit);
+        }
+        const score = worst + 25 * after;
+        if (valid && after < before && worst <= Math.max(12,quality[i/3]) && score < best) {
+          best = score; drop = a; keep = b;
+        }
+      }
+      if (drop < 0) continue;
+      replacements.set(drop,keep);
+      busy[drop] = busy[keep] = 1;
+      for (const neighbor of rings[drop]) busy[neighbor] = 1;
+      for (const neighbor of rings[keep]) busy[neighbor] = 1;
+    }
+    if (!replacements.size) break;
+    const next: number[] = [];
+    for (let i=0; i<indices.length; i+=3) {
+      const [a,b,c] = indices.slice(i,i+3).map(v=>replacements.get(v) ?? v);
+      if (a!==b && b!==c && c!==a) next.push(a,b,c);
+    }
+    indices = next;
+  }
+  return compact({ ...part, indices });
+}
+
 function simplify(part: Part, cap: number, error: number, keepSeam = false): Part {
   if (part.indices.length <= cap * 3) return compact(part);
   const positions = Float32Array.from(part.vertices.flatMap(vertex => vertex.p));
@@ -105,47 +284,11 @@ function simplify(part: Part, cap: number, error: number, keepSeam = false): Par
   return compact({ ...part, indices: [...indices] });
 }
 
-function chartBody(part: Part): Part {
-  const mapped = new Map<number, number>(), vertices: Vertex[] = [], indices: number[] = [];
-  const chartOf: number[] = [];
-  const frames = new Map<number, { rect: Rect; low: UV; high: UV }>();
-  for (let i = 0; i < part.indices.length; i += 3) {
-    const tri = part.indices.slice(i, i + 3);
-    const [a, b, c] = tri.map(index => part.vertices[index]);
-    const chart = bodyChart(mul(add(add(a.p, b.p), c.p), 1 / 3), unit(add(add(a.n, b.n), c.n)));
-    for (const vertex of tri) {
-      const key = vertex * 32 + chart;
-      let next = mapped.get(key);
-      if (next === undefined) {
-        next = vertices.length;
-        const v = part.vertices[vertex];
-        const [rect, uv] = bodyProjection(chart, v.p);
-        const frame = frames.get(chart) ?? { rect, low: [0, 0], high: [1, 1] };
-        for (const axis of [0, 1] as const) {
-          frame.low[axis] = Math.min(frame.low[axis], uv[axis]);
-          frame.high[axis] = Math.max(frame.high[axis], uv[axis]);
-        }
-        frames.set(chart, frame);
-        vertices.push({ ...v, uv, part: (v.part & ~255) | Number(v.fur < .25) });
-        chartOf.push(chart);
-        mapped.set(key, next);
-      }
-      indices.push(next);
-    }
-  }
-  for (const [i, vertex] of vertices.entries()) {
-    const frame = frames.get(chartOf[i])!;
-    const uv = vertex.uv.map((value, axis) => (value - frame.low[axis]) / (frame.high[axis] - frame.low[axis]));
-    vertex.uv = atlas(frame.rect, uv[0], uv[1]);
-  }
-  return { ...part, vertices, indices };
-}
-
 /**
  * At a closed saddle, separate the paired sheets along their shared edge.
  * Each pair gets its own midpoint, so its two original triangles remain joined.
  */
-function splitSaddles(part: Part): Part {
+function splitSaddles(part: Part, packedChart = false): Part {
   const next = (i: number) => i % 3 === 2 ? i - 2 : i + 1;
   const third = (i: number) => next(next(i));
   const edges = new Map<number, number[]>();
@@ -153,12 +296,19 @@ function splitSaddles(part: Part): Part {
   const vertices = part.vertices.slice();
   const index = part.indices;
   const vertex = (corner: number) => part.vertices[index[corner]];
+  const shared = new Map<string,number>();
+  const weld = vertices.map(({p}) => {
+    const key = p.map(value=>Math.round(value*(packedChart ? 40_000 : 100_000))).join(',');
+    let id = shared.get(key);
+    if (id === undefined) { id = shared.size; shared.set(key,id); }
+    return id;
+  });
   const normal = (corner: number) => {
     const a = vertex(corner).p, b = vertex(next(corner)).p, c = vertex(third(corner)).p;
     return unit(cross(sub(b, a), sub(c, a)));
   };
   for (const [i, a] of index.entries()) {
-    const b = index[next(i)], key = Math.min(a, b) * count + Math.max(a, b);
+    const x = weld[a], y = weld[index[next(i)]], key = Math.min(x,y)*count + Math.max(x,y);
     const incident = edges.get(key) ?? [];
     incident.push(i);
     edges.set(key, incident);
@@ -168,22 +318,22 @@ function splitSaddles(part: Part): Part {
     if (incident.length < 3) continue;
     const pending = new Set(incident);
     let pair = 0;
+    const first = incident[0];
+    const axis = unit(sub(vertex(next(first)).p,vertex(first).p));
+    const separator = unit(cross(axis,normal(first)));
     while (pending.size > 1) {
       const first = pending.values().next().value!;
       const a = vertex(first), b = vertex(next(first)), n = normal(first);
       pending.delete(first);
       let match = -1, agreement = -Infinity;
       for (const corner of pending) {
-        if (index[first] !== index[next(corner)]) continue;
+        if (weld[index[first]] !== weld[index[next(corner)]]) continue;
         const score = dot(n, normal(corner));
         if (score > agreement) { match = corner; agreement = score; }
       }
       if (match < 0) continue;
       pending.delete(match);
-      const orientation = unit(add(n, normal(match)));
-      const along = unit(sub(b.p, a.p));
-      const across = unit(cross(along, orientation));
-      const p = add(mul(add(a.p, b.p), .5), mul(across, pair++ % 2 ? -.00012 : .00012));
+      const p = add(mul(add(a.p, b.p), .5), mul(separator, pair++ % 2 ? -.00012 : .00012));
       const influences: [number, number][] = a.joints.map((bone, i) => [bone, a.weights[i]]);
       for (const [i, bone] of b.joints.entries()) {
         const existing = influences.find(influence => influence[0] === bone);
@@ -191,10 +341,15 @@ function splitSaddles(part: Part): Part {
         else influences.push([bone, b.weights[i]]);
       }
       const midpoint = vertices.length;
-      vertices.push({ ...a, p, n: unit(add(a.n, b.n)), uv: faceUv(p),
-        ...normalizedWeights(influences), ao: (a.ao + b.ao) * .5 });
+      const uvMid = (a: Vertex,b: Vertex): UV => [(a.uv[0]+b.uv[0])*.5,(a.uv[1]+b.uv[1])*.5];
+      const stitched: Vertex = { ...a, p, n: unit(add(a.n, b.n)), uv: packedChart ? uvMid(a,b) : faceUv(p),
+        ...normalizedWeights(influences), ao: (a.ao + b.ao) * .5 };
+      vertices.push(stitched);
       insert.set(first, midpoint);
-      insert.set(match, midpoint);
+      if (packedChart) {
+        insert.set(match,vertices.length);
+        vertices.push({...stitched,uv:uvMid(vertex(match),vertex(next(match)))});
+      } else insert.set(match, midpoint);
     }
   }
   const indices: number[] = [];
@@ -228,26 +383,48 @@ function openLipRim(part: Part): Part {
     if (existing !== undefined) return existing;
     const skin = new Map<number, number>();
     const bone = side > 0 ? B.head : B.jaw;
-    const opening = split ? smooth(1 - Math.abs(p[0]) / half) : 0;
-    const lip = split ? .95 * smooth((p[2] - .122) / .013) : 0;
+    const lip = split ? smooth((half - Math.abs(p[0])) / .012) : 0;
     for (const [v, scale] of [[q, 1 - t], [r, t]] as const) {
       for (let i = 0; i < 4; i++) skin.set(v.joints[i], (skin.get(v.joints[i]) ?? 0) + scale * v.weights[i] * (1 - lip));
     }
     if (split) skin.set(bone, (skin.get(bone) ?? 0) + lip * 255);
-    p[1] = lipY + .00014 * side * opening;
+    p[1] = lipY;
     const index = vertices.length;
-    vertices.push({ p, n: unit(add(mul(q.n, 1 - t), mul(r.n, t))), uv: faceUv(p),
+    vertices.push({ p, n: unit(add(mul(q.n, 1 - t), mul(r.n, t))), uv: [q.uv[0] + (r.uv[0]-q.uv[0])*t, q.uv[1] + (r.uv[1]-q.uv[1])*t],
       part: 2 | (p[0] > 0 ? leftFlag : 0), fur: 0, ao: q.ao * (1 - t) + r.ao * t,
-      ...normalizedWeights([...skin.entries()]) });
+      ...(split ? { lipSide: side } : {}), ...normalizedWeights([...skin.entries()]) });
     splits.set(key, index);
     return index;
   };
+  const eligible = (tri: number[]) => tri.every(id => !(vertices[id].part & seamFlag)) &&
+    tri.some(id => vertices[id].p[2] > .118 && Math.abs(vertices[id].p[0]) < half + .009);
+  const isAbove = (id: number) => vertices[id].p[1] >= lipY;
+  const edgeKey = (a: number, b: number) => Math.min(a,b) * part.vertices.length + Math.max(a,b);
+  const cutEdges = new Set<number>();
   for (let i = 0; i < part.indices.length; i += 3) {
     const tri = part.indices.slice(i, i + 3);
-    const above = tri.map(id => vertices[id].p[1] >= lipY);
-    const local = tri.every(id => !(vertices[id].part & seamFlag)) &&
-      tri.some(id => vertices[id].p[2] > .118 && Math.abs(vertices[id].p[0]) < half + .009);
-    if (!local || above.every(value => value === above[0])) { indices.push(...tri); continue; }
+    if (!eligible(tri)) continue;
+    for (let k = 0; k < 3; k++) {
+      const a = tri[k], b = tri[(k + 1) % 3];
+      if (isAbove(a) !== isAbove(b)) cutEdges.add(edgeKey(a,b));
+    }
+  }
+  for (let i = 0; i < part.indices.length; i += 3) {
+    const tri = part.indices.slice(i, i + 3);
+    const above = tri.map(isAbove);
+    if (!eligible(tri) && !above.every(value => value === above[0])) {
+      const [a,b,c] = tri;
+      const split = [cutEdges.has(edgeKey(a,b)),cutEdges.has(edgeKey(b,c)),cutEdges.has(edgeKey(c,a))];
+      const start = split.indexOf(true);
+      if (start < 0) { indices.push(...tri); continue; }
+      if (split.filter(Boolean).length === 1) {
+        const p = tri[start], q = tri[(start + 1) % 3], r = tri[(start + 2) % 3];
+        const cut = crossing(p,q,isAbove(p) ? 1 : -1);
+        indices.push(p,cut,r,cut,q,r);
+        continue;
+      }
+    }
+    if (above.every(value => value === above[0]) || !tri.some((a,k) => cutEdges.has(edgeKey(a,tri[(k+1)%3])))) { indices.push(...tri); continue; }
     for (const upper of [true, false]) {
       const polygon: number[] = [];
       for (let edge = 0; edge < 3; edge++) {
@@ -334,6 +511,11 @@ function splitSurfaceFans(pos: Float32Array, nrm: Float32Array, source: number[]
   return { pos: Float32Array.from(positions), nrm: Float32Array.from(normals), index };
 }
 
+function faceWeights([x,y,z]: Vec3) {
+  const jaw = smooth((z-.103)/.042)*smooth((.065-Math.abs(x))/.038)*smooth((lipY+.006-y)/.028);
+  return normalizedWeights([[B.head,1-jaw],[B.jaw,jaw]]);
+}
+
 function surfaceSource() {
   const field = chimpField(spacing, false, true);
   // The existing shell uses eyeball primitives for its procedural shader. The
@@ -360,11 +542,13 @@ function surfaceSource() {
     const bare = skin.getX(i);
     return { p, n: point(nrm, i), uv: faceUv(p), part: (p[0] > 0 ? leftFlag : 0) | seam | (onFace ? 2 : Number(bare > .65)),
       fur: onFace ? 0 : (1 - bare) * .82, ao: occlusion.getW(i),
-      ...skinWeights(p, Array.from(joints.slice(i * 4, i * 4 + 4)), Array.from(weights.slice(i * 4, i * 4 + 4)), !!onFace),
+      ...(onFace ? faceWeights(p) :
+        skinWeights(p, Array.from(joints.slice(i * 4, i * 4 + 4)), Array.from(weights.slice(i * 4, i * 4 + 4)), false)),
     };
   });
   shaded.dispose();
-  return { field, body: { name: 'body', vertices, indices: body }, face: { name: 'face', vertices, indices: face } };
+  const parts: [Part, Part] = [{ name: 'body', vertices, indices: body }, { name: 'face', vertices, indices: face }];
+  return { field, parts, rings: [96,88,80].map(target => reduceSeam(parts, target)) };
 }
 
 export async function makeSurface() {
@@ -375,10 +559,22 @@ export async function makeSurface() {
 export function shell(source: ReturnType<typeof surfaceSource>, family: Family, lod: 0 | 3) {
   const budgets = lod === 3 ? [family.bodyTriangles, family.faceTriangles] :
     [Math.floor(family.lod0Triangles * .83), Math.ceil(family.lod0Triangles * .17)];
-  return [source.body, source.face].map((part, i) => {
-    const reduced = simplify(part, budgets[i], lod === 3 ? .008 : .035, true);
-    const charted = i === 0 ? chartBody(reduced) : lod === 3 ? openLipRim(splitSaddles(reduced)) : reduced;
-    return { ...charted, vertices: charted.vertices.map(v => ({ ...v, p: sculptPoint(v.p, family) })) };
+  const ring = family.id < 2 ? 0 : family.id - 1;
+  return source.rings[ring].map((part, i) => {
+    const limit = 7;
+    const reduced = improveDiagonals(collapseSlivers(improveDiagonals(
+      simplify(part, budgets[i], lod === 3 ? .008 : .035, true),limit),limit),limit);
+    if (i === 1 && lod === 3) {
+      // Ring vertices are already direct samples of the shared field.
+      reduced.vertices = reduced.vertices.map(vertex => vertex.part&seamFlag ? vertex :
+        {...vertex,p:projectSurface(source.field,vertex.p,.0011)});
+    }
+    const patched = i === 0 ? reduced : splitSaddles(reduced);
+    const rims = i === 1 && lod === 3 ? openLipRim(patched) : patched;
+    const charted = injectiveCharts(rims,i===1);
+    const sculpted = { ...charted, vertices: charted.vertices.map(v => ({ ...v, p: sculptPoint(v.p, family) })) };
+    const stitched = lod === 0 && i === 1 ? splitSaddles(sculpted,true) : sculpted;
+    return { ...stitched, vertices: snapChart(stitched.vertices,stitched.indices) };
   });
 }
 
@@ -447,7 +643,7 @@ export function oral(family: Family, points: ReturnType<typeof landmarks>, lod: 
   const [, , front] = points.incisorU as Vec3;
   for (const upper of [true, false]) {
     const bone = upper ? B.head : B.jaw;
-    const z = upper ? front : front - .002;
+    const z = upper ? front - .015 : front - .007;
     const tip = upper ? -1 : 1;
     for (const sign of [1, -1]) for (let i = 0; i < (lod === 3 ? family.teeth / 4 : 2); i++) {
       const canine = i === 2;
@@ -455,14 +651,14 @@ export function oral(family: Family, points: ReturnType<typeof landmarks>, lod: 
       const length = canine ? (upper && family.id < 2 ? adultCanine : .011) : i < 2 ? .008 : .006;
       const x = sign * (.0044 + .008 * Math.min(3, i) + .001 * Math.max(0, i - 3));
       const toothZ = z - .0012 * i - .007 * Math.max(0, i - 2);
-      box([x, lipY - tip * (length / 2 - Number(canine) * .004), toothZ],
+      box([x, lipY - tip * (length / 2 - Number(canine) * .004) + (upper ? .0035 : -.0015), toothZ],
         [i < 3 ? .0039 : .0045, length / 2, i < 2 ? .0025 : .004], bone, 5,
         [(upper ? 0 : .5) + (sign < 0 ? .25 : 0) + i / 32, .25, 1 / 32, .25], 3, 6);
     }
     box([0, lipY - tip * .007, z - .022], [.032, .0045, .025], bone, 6,
       [upper ? 0 : .25, .5, .25, .5], 4, 12);
   }
-  box([0, lipY - .006, front - .025], [.0185, .0048, .022], B.jaw, 7, [.5, .5, .5, .375], 6, 12);
+  box([0, lipY - .007, front - .026], [.0185, .0048, .022], B.jaw, 7, [.5, .5, .5, .375], 6, 12);
   box([0, lipY, front - .037], [.028, .017, .018], B.jaw, 8, [.5, .875, .5, .125], 4, 12);
   return part;
 }

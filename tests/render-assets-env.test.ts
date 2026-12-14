@@ -16,7 +16,7 @@ import * as MikkTSpace from 'three/addons/libs/mikktspace.module.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { build as viteBuild } from 'vite';
 import { assetUrls } from '../src/render/assets/urls.generated.ts';
-import { budgets, expandManifest, legacyHeroId, packedAsset, publish, urlTable, verifyFragments, verifyViewBudgets, type AssetEntry, type AssetManifest, type PackFragment } from '../scripts/assets/build.ts';
+import { basisBytes, basisSupport, budgets, expandManifest, legacyHeroId, packedAsset, publish, urlTable, verifyFragments, verifyViewBudgets, type AssetEntry, type AssetManifest, type PackFragment } from '../scripts/assets/build.ts';
 import { canonical, readJson, runTool, sha256 } from '../scripts/assets/canonical.ts';
 import { seeded } from '../scripts/assets/kibale-botany.ts';
 import { validateRecipes, fruitJob, meshAssets, type MeshInput } from '../scripts/assets/kibale-build.ts';
@@ -564,13 +564,13 @@ test('publisher rejects over-budget canonical views independently of supplied vi
     ({ id, owner, bytes, tier, kind: 'glb', sha256: sha256(id), file: id+'.glb', group: id });
   assert.throws(() => verifyViewBudgets([descriptor('env', 'env', budgets.envColdBytes + 1)]), /Environment cold.*4440001/);
   assert.throws(() => verifyViewBudgets([descriptor('char', 'char', budgets.charColdBytes + 1)]), /Character cold.*2860001/);
-  assert.throws(() => verifyViewBudgets([descriptor('common', 'common', budgets.commonBytes + 1)]), /Common cold.*680001/);
+  assert.throws(() => verifyViewBudgets([descriptor('common', 'common', budgets.commonBytes - basisBytes + 1)]), /Common cold.*680001/);
   assert.throws(() => verifyViewBudgets([descriptor('chimp/a/lod3', 'char', 860_001, 2)]), /Focal LOD3.*860001/);
   const focal = ['a','b','c','d'].map((name, index) => descriptor(`chimp/${name}/lod3`,'char',
     index === 0 ? 760_001 : 750_000,2));
   assert.throws(() => verifyViewBudgets(focal), /All focal LOD3 files.*3010001/);
   const atCold = [descriptor('env', 'env', budgets.envColdBytes), descriptor('char', 'char', budgets.charColdBytes),
-    descriptor('common', 'common', budgets.commonBytes)];
+    descriptor('common', 'common', budgets.commonBytes - basisBytes)];
   assert.throws(() => verifyViewBudgets([...atCold, descriptor(legacyHeroId, 'char', 1, 2)]), /Combined cold.*7980001/);
   assert.throws(() => verifyViewBudgets([...atCold, descriptor('detail', 'char', 2_450_001, 2)]), /Combined extended cold.*10430001/);
   const lut = descriptor('chimp/shared/diffusion','char',20_000);
@@ -593,7 +593,7 @@ test('publisher rejects over-budget canonical views independently of supplied vi
   const heroes=families.map((family,i)=>descriptor(`chimp/${family}/lod3`,'char',i===1?860_000:600_000,2));
   assert.throws(()=>verifyViewBudgets([...lod0,...heroes,...maps(923_000,923_001,657_000,656_999)]),
     /Character cold-astc-only chimp\/adult-female\/lod3: 2860001/);
-  assert.throws(()=>verifyViewBudgets([descriptor('common','common',680_000)],1),/Common cold.*680001/);
+  assert.throws(()=>verifyViewBudgets([descriptor('common','common',budgets.commonBytes - basisBytes)],1),/Common cold.*680001/);
 });
 
 test('publisher rejects foreign fallback parents and mismatched lane contracts', () => {
@@ -1323,7 +1323,7 @@ test('manifest, local and nested URL delivery, layer ordering and budgets', asyn
   assert.deepEqual(manifest.entries.map(entry => entry.id), manifest.entries.map(entry => entry.id).sort());
   assert.equal(byId.size, entries.length);
   assert.deepEqual(readFileSync('src/render/assets/urls.generated.ts'), urlTable(entries));
-  assert.equal(Object.keys(assetUrls).length, entries.length + 1);
+  assert.equal(Object.keys(assetUrls).length, entries.length + 3);
   const sum = (items: typeof manifest.entries) => Array.from(new Map(items.map(entry => [entry.sha256, entry.bytes])).values())
     .reduce((a, b) => a + b, 0);
   for (const entry of entries) {
@@ -1406,7 +1406,8 @@ test('Vite emits the literal asset URL table with public copying disabled and re
     for (const [id, href] of Object.entries(emitted.assetUrls)) {
       const actual = href.startsWith('data:') ? Buffer.from(href.split(',')[1], 'base64') :
         await readFile(fileURLToPath(href));
-      const expected = id === 'manifest' ? readFileSync('public/assets/manifest.json') : data(id);
+      const expected = id === 'manifest' ? readFileSync('public/assets/manifest.json') :
+        basisSupport.some(([name]) => name === id) ? readFileSync(`public/basis/${id}`) : data(id);
       assert.equal(sha256(actual), sha256(expected), id);
     }
     assert.equal(Object.keys(emitted.assetUrls).length, Object.keys(assetUrls).length);

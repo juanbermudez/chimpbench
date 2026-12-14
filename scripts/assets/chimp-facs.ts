@@ -1,6 +1,6 @@
-import { FACS_NAMES } from '../../src/render/creatures/rig.ts';
+import { B, FACS_NAMES, joint } from '../../src/render/creatures/rig.ts';
 import { type Part, seamFlag } from './chimp-geometry.ts';
-import { clamp, cross, dot, mul, sub, unit, type Vec3 } from './pack-glb.ts';
+import { add, clamp, cross, dot, mul, sub, unit, type Vec3 } from './pack-glb.ts';
 import type { Vertex } from './chimp-rig.ts';
 
 const lipY = 1.0905;
@@ -19,7 +19,7 @@ interface Region {
 const pair = (centre: Vec3, radius: Vec3, mm: number, direction: Region['direction']): Region[] =>
   ([1, -1] as const).map(side => ({ centre, radius, mm, direction, side }));
 const fixed = (x: number, y: number, z: number) => (): Vec3 => [x, y, z];
-const lipSide = (y: number) => y >= lipY ? 1 : -1;
+const lipSide = (y: number) => clamp((y-lipY)/.005,-1,1);
 const mouth = ([x, y]: Vec3): Vec3 => [-.4 * x / .04, -.3 * (y - lipY) / .018, 1];
 
 const regions: Region[] = [
@@ -33,7 +33,7 @@ const regions: Region[] = [
   { centre: [0, lipY, .145], radius: [.052, .032, .041], mm: 14, direction: mouth },
   { centre: [0, lipY, .149], radius: [.046, .015, .030], mm: 3,
     direction: ([, y]) => [0, -.8 * lipSide(y), -.6] },
-  { centre: [0, lipY, .149], radius: [.045, .018, .028], mm: 2.5,
+  { centre: [0, lipY, .149], radius: [.046, .020, .035], mm: 3.1,
     direction: ([, y]) => [0, lipSide(y), .10] },
   { centre: [0, lipY, .127], radius: [.069, .048, .060], mm: 12,
     direction: ([x, y]) => [-x * 9, lipSide(y), .28] },
@@ -58,18 +58,125 @@ function facialDelta(v: Vertex, r: Region): Vec3 {
   const p: Vec3 = [v.p[0] * side, v.p[1], v.p[2]];
   const w = clamp(1 - Math.hypot(...p.map((value, i) => (value - r.centre[i]) / r.radius[i])) ** 2);
   const blend = r.side ? smooth((p[0] + .006) / .012) : 1;
-  const d = r.direction(p);
-  const magnitude = r.mm / 1000 * w * w * blend;
+  const directionPoint: Vec3 = [...p];
+  if (v.lipSide && Math.abs(p[0]) < .027) {
+    directionPoint[1] = lipY + v.lipSide*.005;
+  }
+  const d = r.direction(directionPoint);
+  const corner = smooth((.045-Math.abs(p[0]))/.021);
+  const rim = v.lipSide !== undefined;
+  const magnitude = r.mm / 1000 * w * w * blend * (rim ? corner : 1);
   // Blink intentionally moves the lower lid through only 1.5 mm.
   const amplitude = Math.min(1, Math.hypot(...d));
   return mul(unit([side * d[0], d[1], d[2]]), magnitude * amplitude);
 }
 
+export const facePoseRows: readonly (readonly [string, number, Record<number, number>])[] = [
+  ['neutral',0,{}], ['playRelaxed',.45,{13:.60,6:.35,7:.35,16:.40}],
+  ['playFull',.80,{14:.50,13:1,6:.50,7:.50}], ['hootBuild',.25,{11:.80,13:.30}],
+  ['hootClimax',.90,{14:.80,13:1,11:.20,6:.30,7:.30}],
+  ['scream',.85,{4:.9,5:.9,6:.9,7:.9,8:.8,9:.8,13:1,14:1}],
+  ['baredTeeth',.08,{4:.9,5:.9,6:.8,7:.8,8:.7,9:.7,13:1}],
+  ['displayPressed',0,{12:.90,10:.50}], ['pout',0,{11:.90,13:.20}],
+  ['yawn',1,{14:1,13:1,17:.6,18:.6}], ['blink',0,{17:1,18:1}],
+  ['drowsy',0,{19:1,20:1}], ['tongue',.30,{13:.6}], ['grin',1,{0:1,6:1,7:1,13:1}],
+];
+
+export function poseMorphWeights(jaw: number, weights: Readonly<Record<number, number>>) {
+  const [funnel,left,right,part,stretch] = [11,6,7,13,14].map(i=>weights[i] ?? 0);
+  const terms: [number,number][] = Object.entries(weights).map(([key,value])=>[Number(key),value]);
+  terms.push([21,jaw*(1-clamp(part+stretch))],[22,funnel*clamp(jaw+stretch)],[23,.5*(left+right)*stretch]);
+  return terms.filter(([,weight])=>weight>0);
+}
+
+type Target = { name: string; delta: Vec3[] };
+const pivot = joint('jaw');
+const transform = (c: number, s: number, [x,y,z]: Vec3): Vec3 => [x,c*y-s*z,s*y+c*z];
+
+/** Constrain authored targets on the skinned mesh, prioritizing the corrective bank. */
+function fitFacePoses(part: Part, targets: Target[]) {
+  const points: Vertex[] = [], source: number[] = [];
+  const keys = new Map<string,number>();
+  const remap = part.vertices.map((v,i) => {
+    const key = [...v.p.map(k=>Math.round(k*1e8)),v.lipSide ?? 0].join('/');
+    const old = keys.get(key);
+    if (old !== undefined) return old;
+    keys.set(key,points.length);
+    points.push(v);
+    source.push(i);
+    return points.length-1;
+  });
+  const rest = [];
+  for (let i=0; i<part.indices.length; i+=3) {
+    const [a,b,c] = part.indices.slice(i,i+3).map(v=>remap[v]);
+    const ab = sub(points[b].p,points[a].p), ac = sub(points[c].p,points[a].p);
+    const normal = cross(ab,ac), area = Math.hypot(...normal);
+    if (area >= 1e-10) rest.push({ triangle:[a,b,c], normal:mul(normal,1/area), area,
+      lengths:[Math.hypot(...ab),Math.hypot(...ac),Math.hypot(...sub(ac,ab))] });
+  }
+  const offsets = targets.map(t=>source.map(i=>[...t.delta[i]] as Vec3));
+  const jaw = points.map(v=>v.joints.reduce((sum,bone,i)=>sum+(bone===B.jaw ? v.weights[i]/255 : 0),0));
+  const flexible = points.map(v=>!(v.part&seamFlag) && v.p[1]<1.208);
+  for (let pass=0; pass<52; pass++) {
+    let constraints = 0;
+    for (const [,open,weights] of facePoseRows) {
+      const active = poseMorphWeights(open,weights).map(([k,w])=>({k,w,fit:k>=21 ? 1.7 : .48}));
+      if (!active.length) continue;
+      const angle = .335*open;
+      const cs = jaw.map(w=>1-w+w*Math.cos(angle)), ss = jaw.map(w=>w*Math.sin(angle));
+      const sum = active.reduce((a,{w,fit})=>a+w*w*fit,0);
+      const pose = points.map(({p},i)=>{
+        let q = sub(p,pivot);
+        for (const {k,w} of active) q = add(q,mul(offsets[k][i],w));
+        return add(pivot,transform(cs[i],ss[i],q));
+      });
+      const change = (i:number, gradient:Vec3, step:number) => {
+        if (!flexible[i]) return;
+        const delta = transform(cs[i],-ss[i],mul(gradient,step));
+        let actual: Vec3 = [0,0,0];
+        for (const {k,w,fit} of active) {
+          const prior = offsets[k][i];
+          let next = add(prior,mul(delta,w*fit));
+          const length = Math.hypot(...next), max = regions[k].mm*.001;
+          if (length > max) next = mul(next,max/length);
+          offsets[k][i] = next;
+          actual = add(actual,mul(sub(next,prior),w));
+        }
+        pose[i] = add(pose[i],transform(cs[i],ss[i],actual));
+      };
+      for (const {triangle,normal,area,lengths} of rest) {
+        const [a,b,c] = triangle, p = pose[a], q = pose[b], r = pose[c];
+        const current = dot(normal,cross(sub(q,p),sub(r,p)));
+        const floor = area*.35;
+        if (current < floor) {
+          const g = [cross(sub(q,r),normal),cross(sub(r,p),normal),cross(sub(p,q),normal)];
+          const mass = g.reduce((v,d,i)=>v+(flexible[triangle[i]] ? dot(d,d) : 0),0);
+          if (mass > 1e-16) {
+            const step = (floor-current)/(mass*sum);
+            triangle.forEach((vertex,i)=>change(vertex,g[i],step));
+            constraints++;
+          }
+        }
+        for (const [k,[from,to]] of [[a,b],[a,c],[b,c]].entries()) {
+          const edge = sub(pose[from],pose[to]), length = Math.hypot(...edge), cap = lengths[k]*2.06;
+          const movable = Number(flexible[from])+Number(flexible[to]);
+          if (length <= cap || !movable) continue;
+          const correction = mul(edge,(length-cap)/(length*movable*sum));
+          change(from,correction,-1); change(to,correction,1);
+          constraints++;
+        }
+      }
+    }
+    if (!constraints) break;
+  }
+  return targets.map(({name},k)=>({name,delta:remap.map(index=>offsets[k][index])}));
+}
+
 export function morphTargets(part: Part, swelling: boolean) {
-  if (part.name === 'face') return faceTargets.map((name, i) => ({ name, delta: part.vertices.map(v => facialDelta(v, regions[i])) }));
+  if (part.name === 'face') return fitFacePoses(part,faceTargets.map((name,i)=>({name,delta:part.vertices.map(v=>facialDelta(v,regions[i]))})));
   if (part.name === 'oral') {
     return [{ name: FACS_NAMES[21], delta: part.vertices.map((v): Vec3 =>
-      (v.part & 255) === 7 ? [0, -.001 * clamp((v.p[2] - .08) / .04), .030 * smooth((v.p[2] - .075) / .060)] : zero) }];
+      (v.part & 255) === 7 ? [0, 0, .014 * smooth((v.p[2] - .085) / .048)] : zero) }];
   }
   if (swelling && part.name === 'body') {
     return ['SWELL_MID', 'SWELL_PEAK'].map((name, i) => ({ name, delta: part.vertices.map((v): Vec3 => {

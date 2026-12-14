@@ -1,15 +1,52 @@
+/*
+ * Height and pigment recipes adapted from @gokayfem/glsl-studies, revision
+ * fbd8580b87b6b29578f3a4a0f9249128a7de64c9, and cutout preparation from
+ * @gokayfem/shader-skills, revision 6b5b79a60355a65126fede68501b22306bfc43be.
+ * https://github.com/gokayfem/glsl-studies
+ * https://github.com/gokayfem/shader-skills
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 gokayfem, MIT License — gokayfem/shader-skills & gokayfem/glsl-studies
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+import { join } from 'node:path';
+import { transcodePixels } from './texture-quality.ts';
 import type { PackFragment } from './build.ts';
 import { packedAsset } from './build.ts';
 import { type Skin, hash, iris, noise, relief, smooth } from './chimp-detail.ts';
-import { unit } from './pack-glb.ts';
+import { clamp, unit } from './pack-glb.ts';
 import { byte, coverageAtCutoff, downsample, image, packTextureFormat, textureGpuBytes, webpDimensions,
   type Image, type Pyramid, type TextureFormat } from './pack-textures.ts';
 import { invariant } from './canonical.ts';
+import { phase, type SurfaceMaster } from './chimp-surface-bake.ts';
 import { withinBytes, type Tools } from './verify.ts';
 
 const C = ['--encode', 'basis-lz', '--clevel', '4', '--qlevel', '180'];
 const H = ['--encode', 'uastc', '--uastc-quality', '3', '--uastc-rdo', '--uastc-rdo-l', '1.0', '--uastc-rdo-m', '--zstd', '18'];
 const U = ['--zstd', '18'];
+const color = ['--encode','basis-lz','--clevel','4','--qlevel','255'];
+const normalEncoding = H.map((setting,index)=>H[index-1]==='--uastc-rdo-l' ? '2.8' : setting);
+const precise = ['--encode','uastc','--uastc-quality','3','--zstd','18'];
+// Below L5 a decoded tile has too few samples to approximate 2% coverage.
+export const groomMaxMip = 5;
 type Codec = 'etc1s' | 'uastc' | 'rgba8';
 type MapId = 'body-color' | 'ocular-oral-color' | 'body-normal' | 'body-material' | 'ocular-oral-detail' |
   'body-flow' | 'groom' | 'diffusion' | 'face-detail';
@@ -144,11 +181,11 @@ function dilateCutout(frame: Image) {
 
 /** Resolve ties at the cutoff and leave a quantization guard on either side of it. */
 function guardCoverage(frame: Image, master: Image) {
-  if (frame.width < 16 || frame.height < 16) return;
+  if (frame.width < 8 || frame.height < 8) return;
   const w = frame.width / 2, h = frame.height / 4;
   // Tiny tiles share only a few UASTC blocks. Keep the mask even when their
   // endpoint fit moves alpha further than the fine mips' narrower margin.
-  const solid = frame.width <= 32 ? 200 : 148;
+  const solid = frame.width <= 8 ? 255 : frame.width <= 32 ? 208 : 148;
   const clear = 255 - solid;
   const masterW = master.width / 2, masterH = master.height / 4;
   for (let row = 0; row < 4; row++) for (let col = 0; col < 2; col++) {
@@ -178,17 +215,7 @@ function sample(id: MapId, u: number, v: number): RGBA {
     const tone = .5 + pattern;
     return [tone, tone - .004, tone - .009, 1];
   }
-  if (id === 'body-flow') {
-    const bare = skin === 'face' || skin === 'pad' || skin === 'swell';
-    const flow = .24 * Math.sin(6.28 * s) + .13 * Math.sin(9 * t);
-    const length = bare ? 0 : skin === 'ear' ? .18 * smooth(.35, .95, t) : .60 + .29 * smooth(.39, .81, v);
-    return [.5 + .5 * Math.sin(flow), .5 + .5 * Math.cos(flow), .37 + .28 * noise(s * 14, t * 9, 9), length];
-  }
   const shade = relief(s, t, skin);
-  if (id === 'body-material') {
-    const ambient = Math.exp(-1.43 * shade.cavity) * (skin === 'fur' ? .91 : 1);
-    return [ambient, shade.roughness + (skin === 'fur' ? .19 : 0), .5 + shade.height, skin === 'ear' ? .17 : .79];
-  }
   if (id === 'face-detail') {
     return [.5 + shade.height * 1.68, .5 - shade.cavity * .98 + shade.healed, .5 + (shade.roughness - .54) * 1.45,
       Math.exp(-1.43 * shade.cavity)];
@@ -217,51 +244,148 @@ function bake(recipe: MapRecipe): Pyramid {
       coverageAtCutoff(next, top, 2, 4, 0);
       guardCoverage(next, top);
     }
-    if (id === 'body-normal' || id === 'body-flow') {
-      for (let i = 0; i < next.pixels.length; i += 4) {
-        const x = next.pixels[i] / 127.5 - 1;
-        if (id === 'body-flow') {
-          const y = next.pixels[i + 1] / 127.5 - 1;
-          const flow = unit([x, y, 0]);
-          next.pixels[i] = byte(.5 + .5 * flow[0]);
-          next.pixels[i + 1] = byte(.5 + .5 * flow[1]);
-          const px = i / 4 % next.width, py = Math.floor(i / 4 / next.width);
-          next.pixels[i + 2] = previous.pixels[4 * (2 * py * previous.width + 2 * px) + 2];
-        } else {
-          const y = next.pixels[i + 3] / 127.5 - 1;
-          const z = Math.sqrt(Math.max(0, 1 - x * x - y * y));
-          const n = unit([x, y, z]);
-          next.pixels.fill(byte(.5 + .5 * n[0]), i, i + 3);
-          next.pixels[i + 3] = byte(.5 + .5 * n[1]);
-        }
-      }
+    if (id === 'groom' && next.width < 8) {
+      for (let i = 3; i < next.pixels.length; i += 4) next.pixels[i] = 0;
     }
     chain.push(next);
   }
   return chain;
 }
 
-export async function bakeMaps(tools: Tools, scratch: string) {
+function downsampleSurface(master: SurfaceMaster): SurfaceMaster {
+  const { samples, width, stride } = master;
+  const side = width / 2;
+  const down = new Float32Array(side*side*stride);
+  for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+    const p = (2*y*width+2*x)*stride, q = (y*side+x)*stride;
+    for (let k = 0; k < stride; k++) {
+      down[q+k] = .25*(samples[p+k]+samples[p+stride+k]+samples[p+width*stride+k]+samples[p+(width+1)*stride+k]);
+    }
+  }
+  return { width: side, samples: down, stride };
+}
+
+/** Box-filter full signed normals and comb directions before encoding into RGBA. */
+function surfacePyramids(master: SurfaceMaster) {
+  const normal: Pyramid = [], material: Pyramid = [], flow: Pyramid = [];
+  let level = downsampleSurface(master);
+  while (true) {
+    const { samples, width, stride } = level;
+    const n = image(width), m = image(width), f = image(width);
+    for (let y = 0; y < width; y++) for (let x = 0; x < width; x++) {
+      const offset = (y*width+x)*stride, dst = (y*width+x)*4;
+      const ox = samples[offset], oy = samples[offset+1], oz = samples[offset+2];
+      const length = Math.hypot(ox,oy,oz);
+      let v = unit([.30*ox,.30*oy,Math.max(.30,oz)]);
+      const u = (x+.5)/width, w = (y+.5)/width;
+      if (width >= 512) {
+        const detail = sample('body-normal',u,w);
+        v = unit([v[0]+2*detail[0]-1,v[1]+2*detail[3]-1,v[2]]);
+      }
+      const fx = samples[offset+7], fy = samples[offset+8];
+      const combLength = Math.hypot(fx,fy);
+      const comb = combLength > 1e-6 ? [fx/combLength, fy/combLength] : [0,1];
+      const skin = region(u,w);
+      const pigment = width >= 512 ? relief(skin[1],skin[2],skin[0]) : undefined;
+      const rough = clamp(samples[offset+4]+(pigment?.roughness ?? .54)-.54);
+      const variance = clamp(1-length);
+      n.pixels.fill(byte(.5+.5*v[0]),dst,dst+3);
+      n.pixels[dst+3] = byte(.5+.5*v[1]);
+      m.pixels[dst] = byte(samples[offset+3]*Math.exp(-1.43*(pigment?.cavity ?? 0)));
+      m.pixels[dst+1] = byte(Math.sqrt(rough*rough+variance));
+      m.pixels[dst+2] = byte(samples[offset+5]+(pigment?.height ?? 0)*.2);
+      m.pixels[dst+3] = byte(samples[offset+6]);
+      f.pixels[dst] = byte(.5+.5*comb[0]);
+      f.pixels[dst+1] = byte(.5+.5*comb[1]);
+      const step = 512/width;
+      f.pixels[dst+2] = byte(phase(x*step,y*step));
+      f.pixels[dst+3] = byte(samples[offset+9]);
+    }
+    normal.push(n);
+    material.push(m);
+    if (width <= 512) flow.push(f);
+    if (width === 1) break;
+    level = downsampleSurface(level);
+  }
+  return new Map<MapId,Pyramid>([['body-normal',normal],['body-material',material],['body-flow',flow]]);
+}
+
+/** At sub-block scales, retain the mean pigment/direction a 4x4 block can represent. */
+function filterBlockTail(id: MapId, pyramid: Pyramid) {
+  for (const level of pyramid) {
+    if (id === 'ocular-oral-color' ? level.width > 8 : level.width > 16) continue;
+    const {width,height,pixels} = level;
+    for (let y=0; y<height; y+=4) for (let x=0; x<width; x+=4) {
+      const rgb = [0,0,0], indices = [];
+      for (let Y=y; Y<Math.min(y+4,height); Y++) for (let X=x; X<Math.min(x+4,width); X++) {
+        const offset = 4*(Y*width+X);
+        indices.push(offset);
+        for (let k=0;k<3;k++) rgb[k]+=pixels[offset+k]/255;
+      }
+      const filtered = id === 'body-flow'
+        ? unit([rgb[0]/indices.length*2-1,rgb[1]/indices.length*2-1,0]).map(v=>.5+.5*v)
+        : rgb.map(v=>v/indices.length);
+      for (const offset of indices) for (let k=0;k<(id==='body-flow'?2:3);k++) pixels[offset+k]=byte(filtered[k]);
+    }
+  }
+}
+
+async function tailQuality(id: MapId, file: string, pyramid: Pyramid, tools: Tools, scratch: string) {
+  const decoded = await transcodePixels(file,join(scratch,id+'-qa.ktx2'),tools);
+  const report: { mip:number; psnr?:number; p99?:number }[] = [];
+  const range = id==='ocular-oral-color' ? [7,8,9] : [5,6,7];
+  for (const mip of range) {
+    const before = pyramid[mip].pixels, after = decoded.layer(0,mip);
+    let squared=0;
+    const error: number[]=[];
+    for (let i=0;i<before.length;i+=4) {
+      if(id==='body-flow'){
+        const a=unit([before[i]/127.5-1,before[i+1]/127.5-1,0]);
+        const b=unit([after[i]/127.5-1,after[i+1]/127.5-1,0]);
+        error.push(Math.acos(clamp(a[0]*b[0]+a[1]*b[1],-1,1))*180/Math.PI);
+      } else for(let k=0;k<3;k++) squared+=(before[i+k]-after[i+k])**2;
+    }
+    error.sort((a,b)=>a-b);
+    report.push(error.length ? {mip,p99:error[Math.ceil(.99*error.length)-1]} :
+      {mip,psnr: squared ? 10*Math.log10(65025/(squared/(3*before.length/4))) : 99});
+  }
+  console.log('Decoded mip tail',id,JSON.stringify(report));
+  invariant(report.every(level => level.psnr === undefined || level.psnr >= 36),
+    `Ocular–oral colour mip PSNR: ${JSON.stringify(report)}`);
+  invariant(report.every(level => level.p99 === undefined || level.p99 <= 6),
+    `Comb mip angular error: ${JSON.stringify(report)}`);
+}
+
+export async function bakeMaps(tools: Tools, scratch: string, master: SurfaceMaster) {
+  const surface = surfacePyramids(master);
   const jobs = mapRecipes.map(async recipe => {
     const { id, format, codec, array } = recipe;
     const detail = id === 'face-detail', tier = detail ? 2 : 1;
     const group = detail ? 'chimp/detail' : 'chimp/shared';
+    const stem = id === 'ocular-oral-color' ? 'eye-mouth-color' : id;
+    const colorMeta: Record<string, string> = format.colorSpace === 'srgb' ? { colorSpace: 'srgb' } : {};
     const fallback = `cw/${mapRecipes.indexOf(recipe)}`;
     const primary = `chimp/shared/${id}`;
     const texture = { slot: id, width: format.width, height: format.height, mipCount: format.mipCount, layers: 1,
       colorSpace: format.colorSpace, channels: format.channels, orientation: 'rd' as const,
       alphaMode: id === 'groom' ? 'coverage' as const : 'data' as const };
     const gpu = textureGpuBytes(format, codec);
-    const pyramid = bake(recipe);
-    const { ktx, webp } = await packTextureFormat(format, [pyramid], codec === 'etc1s' ? C : codec === 'uastc' ? H : U, tools, scratch);
+    const pyramid = surface.get(id) ?? bake(recipe);
+    const checkTail = id === 'ocular-oral-color' || id === 'body-flow';
+    if (checkTail) filterBlockTail(id,pyramid);
+    const settings = codec === 'etc1s' ? (id === 'ocular-oral-color' ? color : C) : codec === 'rgba8' ? U :
+      id === 'body-normal' ? normalEncoding : id === 'body-flow' ? precise : H;
+    const { ktx, webp } = await packTextureFormat(format, [pyramid], settings, tools, scratch,
+      checkTail ? file=>tailQuality(id,file,pyramid,tools,scratch) : undefined);
+    console.log('Encoded character map',id,ktx.length,webp[0].length);
     withinBytes(id, ktx.length, detail ? 300_000 : 1_600_000);
     const [w, h] = webpDimensions(webp[0]), factor = id === 'diffusion' ? 1 : 2;
     invariant(w === format.width / factor && h === format.height / factor, `Wrong fallback dimensions: ${id}`);
     const files: PackFragment['assets'] = [
-      packedAsset({ id: primary, filename: id + '.ktx2', owner: 'char', kind: 'ktx2', directory: 'textures/chimp',
-        group, tier, ...(array ? { array } : {}), ...(detail ? {} : { fallback }), texture, meta: { codec }, gpuBytesByFormat: gpu }, ktx),
-      packedAsset({ id: fallback, filename: id + '.l00.webp', owner: 'char', kind: 'image', directory: 'textures/chimp',
-        group: detail ? 'chimp/webp' : group + '-webp', tier, ...(format.colorSpace === 'srgb' ? { meta: { colorSpace: 'srgb' } } : {}), ...(array && !detail ? { array } : {}), ...(detail ? {} : { fallbackOf: primary }),
+      packedAsset({ id: primary, filename: stem + '.ktx2', owner: 'char', kind: 'ktx2', directory: 'textures/chimp',
+        group, tier, ...(array ? { array } : {}), ...(detail ? {} : { fallback }), texture, meta: { codec, ...colorMeta, ...(id === 'groom' ? { maxMip: groomMaxMip } : {}) }, gpuBytesByFormat: gpu }, ktx),
+      packedAsset({ id: fallback, filename: stem + '.webp', owner: 'char', kind: 'image', directory: 'textures/chimp',
+        group: detail ? 'chimp/webp' : group + '-webp', tier, ...(format.colorSpace === 'srgb' ? { meta: colorMeta } : {}), ...(array && !detail ? { array } : {}), ...(detail ? {} : { fallbackOf: primary }),
         texture: { ...texture, width: w, height: h, mipCount: format.mipCount - Number(factor === 2) },
         gpuBytesByFormat: { webp: gpu.webp } }, webp[0]),
     ];
