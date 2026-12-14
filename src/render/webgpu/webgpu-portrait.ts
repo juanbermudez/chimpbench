@@ -10,11 +10,10 @@
 // scene calls busy (a field swap slice, an asset upload). The first picture of a mesh waits for its pipeline, which is
 // built off the frame.
 import * as T from 'three/webgpu';
-import { normalWorld, vec4 } from 'three/tsl';
+import { vec4 } from 'three/tsl';
 import { PORTRAIT_BUST_MAX_VERTICES, validatePortraitBust } from '../creatures/body-hero';
 import { PORTRAIT_LAYER, PORTRAIT_SIZE, develop, exposureGain, type PortraitSource, type PortraitSubject } from '../creatures/portrait';
 import type { LightBridge } from './env-bridge-stub';
-import { octEncode01 } from './webgpu-post';
 
 export { PORTRAIT_BUST_MAX_VERTICES };
 
@@ -38,7 +37,7 @@ export function portraitLight(light: LightBridge): LightBridge {
   return {
     keyDir: light.keyDir, keyRadiance: light.keyRadiance,
     keyVisibility: (p, n) => light.keyVisibility(p, n),
-    occlusion: () => vec4(octEncode01(normalWorld), 1, 1),
+    occlusion: () => vec4(0.5, 0.5, 1, 1),
     irradiance: (p, dir) => light.irradiance(p, dir),
     reflection: (r, roughness) => light.reflection(r, roughness),
     air: () => vec4(0, 0, 0, 0),
@@ -95,12 +94,17 @@ export interface PortraitHost {
   shadows?: readonly T.LightShadow[];
   /**
    * Optional dedicated `<6,000`-vertex portrait bust geometry provider (e.g. from `body-hero.ts`).
-   * Returning null/undefined, an oversized (>6,000 vertices) or invalid geometry falls back silently to the
+   * Returning null/undefined, `>= 6,000` vertices, or an invalid geometry falls back silently to the
    * creature layer's `chimp-portrait` hero mesh.
    */
   bust?: (id: number) => T.BufferGeometry | null | undefined;
-  /** Optional ledger reservation for a bust geometry's vertex + index bytes before binding it. */
+  /**
+   * Optional ledger reservation for a bust geometry when the host accounts bust bytes outside `bind()` (one owner per
+   * buffer). Paired with `releaseBust` on rejection, bust replacement, fallback retirement, and `dispose()`.
+   */
   reserveBust?: (bytes: number) => boolean;
+  /** Releases bytes previously reserved via `reserveBust`. */
+  releaseBust?: (bytes: number) => void;
 }
 
 /** GPU vertex + index bytes of a bust geometry, deduplicating shared interleaved buffers. */
@@ -133,23 +137,41 @@ export function createGpuPortrait(host: PortraitHost) {
   let want: { id: number; canvas: HTMLCanvasElement } | null = null, busy = false, disposed = false, last = -Infinity;
   // The mesh whose pipeline for this target exists.
   let builtMaterial: T.Material | T.Material[] | null = null, builtGeometry: T.BufferGeometry | null = null;
-  // Optional <6,000-vertex dedicated bust path (reused mesh and per-geometry wrapper, zero per-frame allocations).
-  const bustWrappers = new WeakMap<T.BufferGeometry, T.BufferGeometry>();
-  const ownedBustWrappers = new Set<T.BufferGeometry>();
-  const reservedBusts = new WeakSet<T.BufferGeometry>();
+  // Optional <6,000-vertex dedicated bust path: one active wrapper & one ledger reservation at a time.
+  let activeBustRaw: T.BufferGeometry | null = null;
+  let activeBustWrap: T.BufferGeometry | null = null;
+  let activeBustBytes = 0;
   let bustMesh: T.Mesh | null = null, bustInstanced = false;
   let lastHeroMesh: T.Mesh | null = null, lastUsedBust = false;
   const stats = { taken: 0, failed: 0, refused: 0, drawMs: 0, developMs: 0, bustDraws: 0, heroFallbacks: 0 };
 
+  function retireActiveBust() {
+    if (activeBustWrap) {
+      if (builtGeometry === activeBustWrap) builtGeometry = null;
+      activeBustWrap.dispose();
+      activeBustWrap = null;
+    }
+    if (activeBustBytes > 0) {
+      const bytes = activeBustBytes;
+      activeBustBytes = 0;
+      host.releaseBust?.(bytes);
+    }
+    activeBustRaw = null;
+  }
+
   function syncBustWrapper(rawBust: T.BufferGeometry, heroMesh: T.Mesh): T.BufferGeometry {
-    let wrap = bustWrappers.get(rawBust);
-    if (!wrap) {
-      wrap = new T.BufferGeometry();
+    if (activeBustRaw !== rawBust || !activeBustWrap) {
+      if (activeBustWrap) {
+        if (builtGeometry === activeBustWrap) builtGeometry = null;
+        activeBustWrap.dispose();
+      }
+      const wrap = new T.BufferGeometry();
       for (const [name, attr] of Object.entries(rawBust.attributes)) wrap.setAttribute(name, attr);
       wrap.setIndex(rawBust.getIndex());
-      bustWrappers.set(rawBust, wrap);
-      ownedBustWrappers.add(wrap);
+      activeBustRaw = rawBust;
+      activeBustWrap = wrap;
     }
+    const wrap = activeBustWrap;
     const slot = heroMesh.geometry.getAttribute('aSlot');
     const fade = heroMesh.geometry.getAttribute('aLodFade');
     if (slot && wrap.getAttribute('aSlot') !== slot) wrap.setAttribute('aSlot', slot);
@@ -159,18 +181,27 @@ export function createGpuPortrait(host: PortraitHost) {
 
   function resolveBustMesh(id: number, heroMesh: T.Mesh): T.Mesh | null {
     const rawBust = host.bust?.(id);
-    if (!rawBust) return null;
+    if (!rawBust) { retireActiveBust(); return null; }
     const pos = rawBust.getAttribute('position');
-    if (!pos || pos.count === 0 || pos.count > PORTRAIT_BUST_MAX_VERTICES) return null;
-    if (validatePortraitBust(rawBust).length > 0) return null;
-    if (host.reserveBust && !reservedBusts.has(rawBust)) {
-      if (!host.reserveBust(portraitBustBytes(rawBust))) return null;
-      reservedBusts.add(rawBust);
+    if (!pos || pos.count === 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES) { retireActiveBust(); return null; }
+    if (validatePortraitBust(rawBust).length > 0) { retireActiveBust(); return null; }
+
+    const isNewRaw = activeBustRaw !== rawBust;
+    if (isNewRaw) {
+      retireActiveBust();
+      if (host.reserveBust) {
+        const bytes = portraitBustBytes(rawBust);
+        if (!host.reserveBust(bytes)) return null;
+        activeBustBytes = bytes;
+      }
     }
     const wrap = syncBustWrapper(rawBust, heroMesh);
     const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
     if (!bustMesh || bustInstanced !== isInstanced) {
-      bustMesh?.removeFromParent();
+      if (bustMesh) {
+        bustMesh.removeFromParent();
+        if (bustInstanced) (bustMesh as T.InstancedMesh).dispose();
+      }
       bustMesh = isInstanced
         ? new T.InstancedMesh(wrap, heroMesh.material, 1)
         : new T.Mesh(wrap, heroMesh.material);
@@ -182,11 +213,15 @@ export function createGpuPortrait(host: PortraitHost) {
       bustMesh.visible = false;
       scene.add(bustMesh);
       bustInstanced = isInstanced;
-    } else {
-      if (bustMesh.geometry !== wrap) bustMesh.geometry = wrap;
+    } else if (bustMesh.geometry !== wrap) {
+      bustMesh.geometry = wrap;
     }
     if (isInstanced) (bustMesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
-    if (!host.bind(bustMesh)) return null;
+    if (!host.bind(bustMesh)) {
+      // Roll back reservation & dispose unused wrapper immediately on bind refusal.
+      retireActiveBust();
+      return null;
+    }
     return bustMesh;
   }
 
@@ -302,8 +337,7 @@ export function createGpuPortrait(host: PortraitHost) {
         if (bustInstanced) (bustMesh as T.InstancedMesh).dispose();
         bustMesh = null;
       }
-      for (const wrap of ownedBustWrappers) wrap.dispose();
-      ownedBustWrappers.clear();
+      retireActiveBust();
       lastHeroMesh = null; lastUsedBust = false;
       target?.dispose(); target = null;
     },

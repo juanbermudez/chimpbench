@@ -136,13 +136,22 @@ export function solveChimpFACS(d: Float32Array, w: Float32Array): Float32Array {
   return w;
 }
 
-// Correctives (PLAN-FABLE §1.2). Never stored: both back ends derive them from the primaries with these lines.
-export function corrJawOpenLipSeal(w: Float32Array): number { return w[FACS.jawDrop] * (1 - clamp01(w[FACS.lipsPart] + w[FACS.mouthStretch])); }
-export function corrFunnelJawOpen(w: Float32Array): number { return w[FACS.lipFunnel] * clamp01(w[FACS.jawDrop] + w[FACS.mouthStretch]); }
-export function corrScreamCorners(w: Float32Array): number { return 0.5 * (w[FACS.cornerPullL] + w[FACS.cornerPullR]) * w[FACS.mouthStretch]; }
-/** The sexual swelling's two shape weights from P2.y: `p2y` > 0 is the swelling (s = max(P2.y, 0)). */
-export function swellMid(p2y: number): number { const s = p2y > 0 ? p2y : 0; return s <= 0.5 ? 2 * s : 2 - 2 * s; }
-export function swellPeak(p2y: number): number { const s = p2y > 0 ? p2y : 0; return s <= 0.5 ? 0 : 2 * s - 1; }
+// Correctives (PLAN-FABLE §1.2). Never stored: both back ends derive them from clamped [0, 1] primaries.
+export function corrJawOpenLipSeal(w: Float32Array): number {
+  const w22 = clamp01(w[FACS.jawDrop]), w13 = clamp01(w[FACS.lipsPart]), w14 = clamp01(w[FACS.mouthStretch]);
+  return w22 * (1 - clamp01(w13 + w14));
+}
+export function corrFunnelJawOpen(w: Float32Array): number {
+  const w11 = clamp01(w[FACS.lipFunnel]), w22 = clamp01(w[FACS.jawDrop]), w14 = clamp01(w[FACS.mouthStretch]);
+  return w11 * clamp01(w22 + w14);
+}
+export function corrScreamCorners(w: Float32Array): number {
+  const w6 = clamp01(w[FACS.cornerPullL]), w7 = clamp01(w[FACS.cornerPullR]), w14 = clamp01(w[FACS.mouthStretch]);
+  return 0.5 * (w6 + w7) * w14;
+}
+/** The sexual swelling's two shape weights from P2.y: `p2y` clamped to [0, 1] (`s = clamp(P2.y, 0, 1)`). */
+export function swellMid(p2y: number): number { const s = clamp01(p2y); return s <= 0.5 ? 2 * s : 2 - 2 * s; }
+export function swellPeak(p2y: number): number { const s = clamp01(p2y); return s <= 0.5 ? 0 : 2 * s - 1; }
 
 /** Writes w[0..27] into an animal's F0..F6 texels of a row texture (rig.ts ROW), four weights to a texel. */
 export function writeFACS(data: Float32Array, slot: number, w: Float32Array): void {
@@ -155,7 +164,7 @@ export function writeFACS(data: Float32Array, slot: number, w: Float32Array): vo
  * JAW_OPEN_MAX = 0.335 rad) into the target's sculpted range (default AU26_SCULPT_MAX = 0.70 rad -> scale 0.335 / 0.70).
  */
 export function bindAU26Weight(w22: number, sculptMaxRad = AU26_SCULPT_MAX): number {
-  const scale = sculptMaxRad > 1e-6 ? JAW_OPEN_MAX / sculptMaxRad : 1;
+  const scale = sculptMaxRad > 1e-6 ? Math.min(1, JAW_OPEN_MAX / sculptMaxRad) : 1;
   return clamp01(clamp01(w22) * scale);
 }
 
@@ -171,9 +180,24 @@ export function resolveFaceMorphWeights(w: Float32Array, out: Float32Array): Flo
   return out;
 }
 
-// Binding opcodes for arbitrary glTF morph target lists (resolved once at asset load, evaluated with zero allocations).
-// Opcode 0 = unbound target.
-const BIND_FACS = 1, BIND_AU26 = 2, BIND_CORR_SEAL = 3, BIND_CORR_FUNNEL = 4, BIND_CORR_SCREAM = 5, BIND_SWELL_MID = 6, BIND_SWELL_PEAK = 7;
+/** Binding opcodes shared by CPU morph evaluation and WGSL morph shader evaluation. */
+export const MORPH_BIND_OP = {
+  none: 0,
+  facs: 1,
+  au26: 2,
+  corrSeal: 3,
+  corrFunnel: 4,
+  corrScream: 5,
+  swellMid: 6,
+  swellPeak: 7,
+} as const;
+
+/** Minimum active morph weight evaluated by both CPU and WGSL paths. */
+export const MORPH_WEIGHT_EPS = 1e-5;
+
+const BIND_FACS = MORPH_BIND_OP.facs, BIND_AU26 = MORPH_BIND_OP.au26;
+const BIND_CORR_SEAL = MORPH_BIND_OP.corrSeal, BIND_CORR_FUNNEL = MORPH_BIND_OP.corrFunnel, BIND_CORR_SCREAM = MORPH_BIND_OP.corrScream;
+const BIND_SWELL_MID = MORPH_BIND_OP.swellMid, BIND_SWELL_PEAK = MORPH_BIND_OP.swellPeak;
 
 export interface FacsMorphBinding {
   readonly count: number;
@@ -218,30 +242,66 @@ export function createFacsMorphBinding(targetNames: readonly string[], sculptMax
 }
 
 /**
- * Evaluates a pre-compiled `FacsMorphBinding` from ChimpFACS weights `w` (28 floats in FACS_NAMES order) and swelling
- * scalar `p2y` into caller-owned `out` (`out.length >= binding.count`). Zero heap allocations.
+ * Evaluates a pre-compiled `FacsMorphBinding` reading `p2y` from a caller-owned typed array (`p2yBuf[p2yIndex]`),
+ * matching `rig.ts` `writeSkinAt`: only typed arrays and small integers cross the call boundary, eliminating V8
+ * `HeapNumber` float-parameter boxing in tight per-frame loops.
  */
-export function applyFacsMorphBinding(binding: FacsMorphBinding, w: Float32Array, p2y: number, out: Float32Array): Float32Array {
-  const { count, ops, channel, au26Scale } = binding;
+export function applyFacsMorphBindingAt(
+  binding: FacsMorphBinding,
+  w: Float32Array,
+  p2yBuf: Float32Array | Float64Array,
+  p2yIndex: number,
+  out: Float32Array,
+): Float32Array {
+  const count = binding.count, ops = binding.ops, channel = binding.channel, au26Scale = binding.au26Scale;
+  const w6 = clamp01(w[FACS.cornerPullL]), w7 = clamp01(w[FACS.cornerPullR]);
+  const w11 = clamp01(w[FACS.lipFunnel]), w13 = clamp01(w[FACS.lipsPart]);
+  const w14 = clamp01(w[FACS.mouthStretch]), w22 = clamp01(w[FACS.jawDrop]);
+  const s = clamp01(p2yBuf[p2yIndex]);
   for (let i = 0; i < count; i++) {
-    switch (ops[i]) {
-      case BIND_FACS: out[i] = clamp01(w[channel[i]]); break;
-      case BIND_AU26: out[i] = clamp01(w[FACS.jawDrop] * au26Scale); break;
-      case BIND_CORR_SEAL: out[i] = corrJawOpenLipSeal(w); break;
-      case BIND_CORR_FUNNEL: out[i] = corrFunnelJawOpen(w); break;
-      case BIND_CORR_SCREAM: out[i] = corrScreamCorners(w); break;
-      case BIND_SWELL_MID: out[i] = swellMid(p2y); break;
-      case BIND_SWELL_PEAK: out[i] = swellPeak(p2y); break;
-      default: out[i] = 0; break;
-    }
+    const op = ops[i];
+    if (op === BIND_FACS) out[i] = clamp01(w[channel[i]]);
+    else if (op === BIND_AU26) out[i] = clamp01(w22 * au26Scale);
+    else if (op === BIND_CORR_SEAL) out[i] = w22 * (1 - clamp01(w13 + w14));
+    else if (op === BIND_CORR_FUNNEL) out[i] = w11 * clamp01(w22 + w14);
+    else if (op === BIND_CORR_SCREAM) out[i] = 0.5 * (w6 + w7) * w14;
+    else if (op === BIND_SWELL_MID) out[i] = s <= 0.5 ? 2 * s : 2 - 2 * s;
+    else if (op === BIND_SWELL_PEAK) out[i] = s <= 0.5 ? 0 : 2 * s - 1;
+    else out[i] = 0;
   }
   return out;
+}
+
+const P2Y_SCRATCH = new Float32Array(1);
+/**
+ * Evaluates a pre-compiled `FacsMorphBinding` from ChimpFACS weights `w` (28 floats in FACS_NAMES order) and swelling
+ * scalar `p2y` into caller-owned `out` (`out.length >= binding.count`). For hot per-frame loops with varying Float32
+ * swelling scalars, prefer `applyFacsMorphBindingAt` (or `applyFacsMorphBindingFromRow`) so no float crosses the call.
+ */
+export function applyFacsMorphBinding(binding: FacsMorphBinding, w: Float32Array, p2y: number, out: Float32Array): Float32Array {
+  P2Y_SCRATCH[0] = p2y;
+  return applyFacsMorphBindingAt(binding, w, P2Y_SCRATCH, 0, out);
+}
+
+/**
+ * Evaluates a pre-compiled `FacsMorphBinding` reading `P2.y` directly from an animal's row texture buffer
+ * (`(slot * ROW_TEXELS + ROW.P2) * 4 + 1`). Zero float parameters, zero heap allocations.
+ */
+export function applyFacsMorphBindingFromRow(
+  binding: FacsMorphBinding,
+  w: Float32Array,
+  rowData: Float32Array,
+  slot: number,
+  out: Float32Array,
+): Float32Array {
+  return applyFacsMorphBindingAt(binding, w, rowData, (slot * ROW_TEXELS + ROW.P2) * 4 + 1, out);
 }
 
 /**
  * CPU reference morph target vertex & normal evaluation (ASSET-SPECS-CHAR-FABLE §3.1, GF-6):
  *   outPos[v] = basePos[v] + sum_k weights[k] * deltaPos[k][v]
  *   outNrm[v] = normalize(baseNrm[v] + sum_k weights[k] * deltaNrm[k][v])
+ * Uses identical small-weight threshold (`MORPH_WEIGHT_EPS = 1e-5`) and unit-normal fallback as WGSL.
  * Caller owns `outPos` and `outNrm`; allocates nothing per call.
  */
 export function evalMorphTargets(
@@ -260,7 +320,7 @@ export function evalMorphTargets(
   let anyNormal = false;
   for (let t = 0; t < targets; t++) {
     const wt = weights[t];
-    if (wt === 0) continue;
+    if (wt <= MORPH_WEIGHT_EPS) continue;
     const dp = deltaPos[t];
     const dn = t < deltaNrm.length ? deltaNrm[t] : null;
     const pLen = Math.min(floats, dp.length);
@@ -275,9 +335,20 @@ export function evalMorphTargets(
     for (let v = 0; v < vertexCount; v++) {
       const o = v * 3;
       const x = outNrm[o], y = outNrm[o + 1], z = outNrm[o + 2];
-      const l = Math.sqrt(x * x + y * y + z * z);
-      if (l > 1e-8) { const inv = 1 / l; outNrm[o] = x * inv; outNrm[o + 1] = y * inv; outNrm[o + 2] = z * inv; }
-      else { outNrm[o] = baseNrm[o]; outNrm[o + 1] = baseNrm[o + 1]; outNrm[o + 2] = baseNrm[o + 2]; }
+      const l2 = x * x + y * y + z * z;
+      if (l2 > 1e-12) {
+        const inv = 1 / Math.sqrt(l2);
+        outNrm[o] = x * inv; outNrm[o + 1] = y * inv; outNrm[o + 2] = z * inv;
+      } else {
+        const bx = baseNrm[o], by = baseNrm[o + 1], bz = baseNrm[o + 2];
+        const bl2 = bx * bx + by * by + bz * bz;
+        if (bl2 > 1e-12) {
+          const inv = 1 / Math.sqrt(bl2);
+          outNrm[o] = bx * inv; outNrm[o + 1] = by * inv; outNrm[o + 2] = bz * inv;
+        } else {
+          outNrm[o] = 0; outNrm[o + 1] = 1; outNrm[o + 2] = 0;
+        }
+      }
     }
   }
 }

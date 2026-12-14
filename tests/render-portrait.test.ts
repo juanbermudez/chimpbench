@@ -92,26 +92,37 @@ test('portrait level: the sculpted hero once it is the drawn hero, else the fine
   assert.equal(portraitLevel(L(2, 3), true), 3, 'the asset may arrive before the procedural levels');
 });
 
-test('WebGPU dedicated <6,000-vertex portrait bust path: draws bust, enforces PORTRAIT_BYTES, and falls back silently to hero', async () => {
+test('WebGPU dedicated <6,000-vertex portrait bust path: exclusive bound (5999/6000/6001), paired ledger release, and silent fallback', async () => {
   const lod0 = buildChimpGeometry(0.015).geometry;
   const bust = slicePortraitBustFromBody(lod0);
   if (!bust) assert.fail('sliced bust built from LOD0');
-  assert.ok(bust.getAttribute('position').count > 0 && bust.getAttribute('position').count <= PORTRAIT_BUST_MAX_VERTICES);
+  assert.ok(bust.getAttribute('position').count > 0 && bust.getAttribute('position').count < PORTRAIT_BUST_MAX_VERTICES);
   assert.deepEqual(validatePortraitBust(bust), []);
   assert.ok(portraitBustBytes(bust) > 0);
 
-  // Oversized bust (>6,000 vertices) must be rejected cleanly so portrait falls back to hero.
-  const oversized = new T.BufferGeometry();
-  const bigV = PORTRAIT_BUST_MAX_VERTICES + 1;
-  for (const [name, size] of [['position', 3], ['normal', 3], ['aSkinIndex', 4], ['aSkinWeight', 4], ['aRegA', 4], ['aRegB', 4], ['aRegC', 4]] as const) {
-    const arr = new Float32Array(bigV * size);
-    if (name === 'aSkinWeight') for (let i = 0; i < bigV; i++) arr[i * 4] = 1;
-    oversized.setAttribute(name, new T.Float32BufferAttribute(arr, size));
-  }
-  oversized.setIndex([0, 1, 2]);
-  assert.ok(validatePortraitBust(oversized).length > 0, 'oversized bust rejected');
+  // Exclusive < 6,000 vertex bound: 5,999 passes, 6,000 fails, 6,001 fails; zero-length normal also fails.
+  const makeSyntheticBust = (vCount: number, badNormal = false) => {
+    const g = new T.BufferGeometry();
+    for (const [name, size] of [['position', 3], ['normal', 3], ['aSkinIndex', 4], ['aSkinWeight', 4], ['aRegA', 4], ['aRegB', 4], ['aRegC', 4]] as const) {
+      const arr = new Float32Array(vCount * size);
+      if (name === 'normal' && !badNormal) for (let i = 0; i < vCount; i++) arr[i * 3 + 1] = 1;
+      if (name === 'aSkinWeight') for (let i = 0; i < vCount; i++) arr[i * 4] = 1;
+      g.setAttribute(name, new T.Float32BufferAttribute(arr, size));
+    }
+    g.setIndex([0, 1, 2]);
+    return g;
+  };
+  const bust5999 = makeSyntheticBust(PORTRAIT_BUST_MAX_VERTICES - 1);
+  const bust6000 = makeSyntheticBust(PORTRAIT_BUST_MAX_VERTICES);
+  const bust6001 = makeSyntheticBust(PORTRAIT_BUST_MAX_VERTICES + 1);
+  const badNormalBust = makeSyntheticBust(64, true);
+  assert.deepEqual(validatePortraitBust(bust5999), [], '5,999-vertex bust passes');
+  assert.ok(validatePortraitBust(bust6000).length > 0, '6,000-vertex bust rejected (exclusive < 6,000)');
+  assert.ok(validatePortraitBust(bust6001).length > 0, '6,001-vertex bust rejected');
+  assert.ok(validatePortraitBust(badNormalBust).length > 0, 'zero-length normal bust rejected');
 
-  // Scripted WebGPU portrait host verifying bust draw, hero visibility restoration, ledger discipline, and silent fallback.
+  // Scripted WebGPU portrait host verifying bust draw, hero visibility restoration, paired reserveBust/releaseBust,
+  // immediate wrapper retirement on bust swap or bind refusal, and silent fallback.
   const scene = new T.Scene();
   const heroMesh = new T.InstancedMesh(lod0 as unknown as T.BufferGeometry, new T.MeshBasicMaterial(), 1);
   heroMesh.name = 'chimp-portrait';
@@ -122,7 +133,7 @@ test('WebGPU dedicated <6,000-vertex portrait bust path: draws bust, enforces PO
 
   let currentBust: T.BufferGeometry | null = bust as unknown as T.BufferGeometry;
   let allowBustBind = true, allowBustReserve = true;
-  const reserved: number[] = [], bustReserved: number[] = [], boundNames: string[] = [];
+  const reserved: number[] = [], bustReserved: number[] = [], bustReleased: number[] = [], boundNames: string[] = [];
   const drawVisibility: { hero: boolean; bust: boolean }[] = [];
   const pixels = new Uint16Array(PORTRAIT_READBACK_BYTES / 2);
   for (let y = 0; y < PORTRAIT_SIZE; y++) for (let x = 0; x < PORTRAIT_SIZE; x++) {
@@ -158,7 +169,8 @@ test('WebGPU dedicated <6,000-vertex portrait bust path: draws bust, enforces PO
     },
     reserve: bytes => { reserved.push(bytes); return true; },
     bust: () => currentBust,
-    reserveBust: bytes => { bustReserved.push(bytes); return allowBustReserve; },
+    reserveBust: bytes => { if (!allowBustReserve) return false; bustReserved.push(bytes); return true; },
+    releaseBust: bytes => { bustReleased.push(bytes); },
   });
   const source = {
     portrait: (_id: number, out: PortraitSubject) => {
@@ -186,6 +198,7 @@ test('WebGPU dedicated <6,000-vertex portrait bust path: draws bust, enforces PO
   await take(1, 1000);
   assert.deepEqual(reserved, [PORTRAIT_BYTES], 'PORTRAIT_BYTES ledger discipline preserved');
   assert.equal(bustReserved.length, 1);
+  assert.equal(bustReleased.length, 0);
   assert.equal(portrait.usingBust, true);
   assert.equal(portrait.stats.bustDraws, 1);
   assert.equal(portrait.stats.heroFallbacks, 0);
@@ -195,29 +208,52 @@ test('WebGPU dedicated <6,000-vertex portrait bust path: draws bust, enforces PO
   assert.equal(portrait.redraw(), true);
   assert.deepEqual(drawVisibility[1], { hero: false, bust: true }, 'redraw uses active bust');
 
-  // 2. Bust absent -> silent fallback to hero mesh.
-  currentBust = null;
+  // 2. Swap to second valid bust (5,999 verts): immediately retires previous wrapper and releases previous bust bytes.
+  currentBust = bust5999;
   await take(2, 1500);
+  assert.equal(portrait.usingBust, true);
+  assert.equal(portrait.stats.bustDraws, 2);
+  assert.equal(bustWrapDisposed, 1, 'superseded bust wrapper retired immediately on swap');
+  assert.equal(bustReserved.length, 2);
+  assert.equal(bustReleased.length, 1, 'superseded bust reservation released immediately on swap');
+  assert.equal(bustReleased[0], bustReserved[0]);
+
+  // 3. Bust absent -> retires active bust immediately & falls back silently to hero mesh.
+  currentBust = null;
+  await take(3, 2000);
   assert.equal(portrait.usingBust, false);
   assert.equal(portrait.stats.heroFallbacks, 1);
-  assert.deepEqual(drawVisibility[2], { hero: true, bust: false }, 'hero drawn when bust absent');
+  assert.equal(bustWrapDisposed, 2, 'active bust wrapper retired on hero fallback');
+  assert.equal(bustReleased.length, 2, 'active bust reservation released on hero fallback');
+  assert.equal(bustReleased[1], bustReserved[1]);
 
-  // 3. Oversized (>6,000 vertices) bust -> silent fallback to hero mesh.
-  currentBust = oversized;
-  await take(3, 2000);
+  // 4. Exactly 6,000-vertex bust (exclusive upper bound) -> silent fallback to hero mesh.
+  currentBust = bust6000;
+  await take(4, 2500);
   assert.equal(portrait.usingBust, false);
   assert.equal(portrait.stats.heroFallbacks, 2);
 
-  // 4. Bust refused by bind() -> silent fallback to hero mesh.
-  currentBust = bust as unknown as T.BufferGeometry;
-  allowBustBind = false;
-  await take(4, 2500);
+  // 5. 6,001-vertex bust -> silent fallback to hero mesh.
+  currentBust = bust6001;
+  await take(5, 3000);
   assert.equal(portrait.usingBust, false);
   assert.equal(portrait.stats.heroFallbacks, 3);
-  assert.equal(boundNames.at(-1), 'chimp-portrait');
 
+  // 6. Bust refused by bind() -> immediately rolls back reserveBust & disposes unused wrapper.
+  currentBust = bust as unknown as T.BufferGeometry;
+  allowBustBind = false;
+  await take(6, 3500);
+  assert.equal(portrait.usingBust, false);
+  assert.equal(portrait.stats.heroFallbacks, 4);
+  assert.equal(boundNames.at(-1), 'chimp-portrait');
+  assert.equal(bustReserved.length, 3);
+  assert.equal(bustReleased.length, 3, 'bind refusal rolled back reserveBust immediately');
+  assert.equal(bustReleased[2], bustReserved[2]);
+  assert.equal(bustWrapDisposed, 3, 'unused bust wrapper disposed immediately on bind refusal');
+
+  const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
   portrait.dispose();
   assert.equal(scene.getObjectByName('chimp-portrait-bust'), undefined, 'bust mesh cleaned up on dispose');
-  assert.equal(bustWrapDisposed, 1, 'bust wrapper geometry disposed on portrait.dispose() for packer ledger release');
-  lod0.dispose(); bust.dispose(); oversized.dispose();
+  assert.equal(sum(bustReserved) - sum(bustReleased), 0, 'net bust ledger balance is 0 after dispose');
+  lod0.dispose(); bust.dispose(); bust5999.dispose(); bust6000.dispose(); bust6001.dispose(); badNormalBust.dispose();
 });

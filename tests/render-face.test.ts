@@ -11,9 +11,9 @@ import { IDLE } from '../src/render/creatures/secondary';
 import { Posture } from '../src/render/creatures/intention';
 import {
   AU26_RIG_SCALE, AU26_SCULPT_MAX, FACS, FACE_MORPH_COUNT, FACE_MORPH_NAMES, FD, FACE_DRIVE_SIZE, JAW_K, JAW_OPEN_MAX,
-  applyFacsMorphBinding, bindAU26Weight, corrFunnelJawOpen, corrJawOpenLipSeal, corrScreamCorners, createFACS,
-  createFaceDrive, createFacsMorphBinding, evalMorphTargets, faceDriveFromPose, jawAngle, resolveFaceMorphWeights,
-  solveChimpFACS, swellMid, swellPeak, writeFACS,
+  applyFacsMorphBinding, applyFacsMorphBindingAt, bindAU26Weight, corrFunnelJawOpen, corrJawOpenLipSeal,
+  corrScreamCorners, createFACS, createFaceDrive, createFacsMorphBinding, evalMorphTargets, faceDriveFromPose,
+  jawAngle, resolveFaceMorphWeights, solveChimpFACS, swellMid, swellPeak, writeFACS,
 } from '../src/render/creatures/face';
 import { mulberry32 } from './helpers/rig-fixture';
 
@@ -275,12 +275,40 @@ test('AU26 rig-binding calibration (0.335 / 0.70) and zero-allocation morph targ
   const nLen = Math.hypot(outNrm[0], outNrm[1], outNrm[2]);
   assert.ok(Math.abs(nLen - 1) < 1e-6 && outNrm[1] < 0, 'morphed normal is renormalized and pitched down');
 
-  // Zero per-frame allocation in morph weight binding + vertex/normal evaluation.
-  const morphBytes = allocated(i => {
-    d[FD.mouth] = (i & 15) / 15;
+  // Adversarial out-of-range inputs (e.g. w22 = 2, p2y = 2) clamp cleanly and identically across all helpers.
+  const advW = createFACS();
+  advW[FACS.jawDrop] = 2; advW[FACS.lipFunnel] = 2; advW[FACS.cornerPullL] = 2; advW[FACS.cornerPullR] = 2; advW[FACS.mouthStretch] = 0;
+  assert.ok(Math.abs(bindAU26Weight(2) - AU26_RIG_SCALE) < 1e-12, 'bindAU26Weight clamps w22=2 before scaling');
+  assert.equal(corrJawOpenLipSeal(advW), 1, 'corrJawOpenLipSeal clamps w22=2 to 1');
+  assert.equal(corrFunnelJawOpen(advW), 1, 'corrFunnelJawOpen clamps w11=2 and w22=2 to 1');
+  assert.equal(swellMid(2), 0, 'swellMid clamps p2y=2 to 1');
+  assert.equal(swellPeak(2), 1, 'swellPeak clamps p2y=2 to 1');
+  assert.equal(swellMid(-1), 0); assert.equal(swellPeak(-1), 0);
+  applyFacsMorphBinding(binding, advW, 2, outAll);
+  assert.ok(Math.abs(outAll[24] - AU26_RIG_SCALE) < 1e-6, 'applyFacsMorphBinding clamps w22=2 before AU26 scaling');
+  assert.equal(outAll[21], 1, 'applyFacsMorphBinding clamps CORR_jawOpenLipSeal to [0, 1]');
+  assert.equal(outAll[22], 1, 'applyFacsMorphBinding clamps CORR_funnelJawOpen to [0, 1]');
+  assert.equal(outAll[26], 0, 'applyFacsMorphBinding clamps SWELL_MID for p2y=2');
+  assert.equal(outAll[27], 1, 'applyFacsMorphBinding clamps SWELL_PEAK for p2y=2');
+
+  // Integrated varying-input solve -> write -> resolve -> applyAt (varying Float32 p2y) -> eval: zero GC & <= 64 B warm delta.
+  const rowBuf = new Float32Array(2 * ROW_TEXELS * 4);
+  const p2yTable = new Float32Array(64);
+  for (let i = 0; i < 64; i++) p2yTable[i] = i / 63;
+  const noopDelta = allocated(() => {});
+  const integratedDelta = allocated(i => {
+    const idx = i & 63;
+    d[FD.mouth] = idx / 63;
+    d[FD.grin] = ((idx * 7) & 63) / 63;
+    d[FD.funnel] = ((idx * 11) & 63) / 63;
+    d[FD.tongue] = ((idx * 13) & 63) / 63;
     solveChimpFACS(d, w);
-    applyFacsMorphBinding(binding, w, 0.5, outAll);
+    writeFACS(rowBuf, 0, w);
+    resolveFaceMorphWeights(w, out24);
+    applyFacsMorphBindingAt(binding, w, p2yTable, idx, outAll);
     evalMorphTargets(basePos, baseNrm, deltaPos, deltaNrm, outAll, outPos, outNrm);
   });
-  assert.ok(morphBytes < 16 * 1024, `morph binding + eval allocated ${morphBytes} B over 200,000 calls`);
+  const netIntegrated = integratedDelta - noopDelta;
+  assert.ok(Number.isFinite(integratedDelta) && netIntegrated <= 64,
+    `integrated varying-p2y FACS+morph path allocated net ${netIntegrated} B (raw ${integratedDelta} B, baseline ${noopDelta} B) over 200,000 calls`);
 });
