@@ -10,6 +10,9 @@
 //        [--preset high|smooth|medium|low] (the Settings preset, as a user picks it; Smooth is a preset, not a quality)
 //        [--runs 3] (each scenario on that many fresh pages; the gate reads the worst of them)
 //        [--gate] (exit code 3 when a gated figure misses)
+//        [--hz 120] (frames paced at that rate; a headless Chrome hands them out at 60. Smooth is the 120 Hz preset:
+//                    paced at 60 the GPU idles through most of each frame, and the same passes then read longer and
+//                    less steadily, so its frame gate is read at 120)
 // Scenario ids are <view>-<speed>-<time>: view rts|close|cinematic, speed 1x|10x|1h|6h|1d|max, time day|night|storm.
 // hero-orbit is the one named shot (wave C1, gate GP-3): the close view 1.6 m from the selected animal with the
 // sculpted hero drawn, clock paused. Run it with --gpuq --batch; the gate reads batch.medianMs.
@@ -18,9 +21,10 @@
 // it (gpuFrames): nearest-rank p50 and p95 of the frame (first pass to present), of the part the GPU spent in passes,
 // of the gap that is left, of the CPU's encoding and of the post chain, with the frames that never came back counted
 // apart. Warm-up frames are not in it: the record opens when the recording does. hero-orbit is gated on the worst
-// run's p95 and p50 and on every batch mean (GATES).
+// run's p95 and p50 and on every batch mean (GATES), High at the 60 Hz it is drawn at and Smooth with --hz 120.
 // Needs ?perf=1 instrumentation (src/perf.ts). Frame intervals come from an injected rAF recorder;
-// a frame counts as dropped above 17.5 ms (one missed 60 Hz vsync) and as a double drop above 34 ms.
+// a frame counts as dropped above 17.5 ms (one missed 60 Hz vsync) and as a double drop above 34 ms, both scaled
+// to the rate of --hz when it is given.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 const { chromium } = await import('./lib/playwright.mjs');
@@ -37,6 +41,7 @@ const hitches = opt('hitches', false);
 const gpuq = opt('gpuq', false), batch = opt('batch', false), heroShells = opt('heroShells', false);
 const preset = String(opt('preset', '') || ''), runs = Math.max(1, Number(opt('runs', 1)) || 1), gate = opt('gate', false);
 const shot = opt('shot', '');
+const hz = Number(opt('hz', 0)) || 0;
 const doProfile = opt('profile', false), doTrace = opt('trace', false), doStartup = opt('startup', false), soak = Number(opt('soak', 0));
 const width = Number(opt('width', 1440)), height = Number(opt('height', 900));
 const quality = String(opt('quality', 'high')); // 'auto' keeps the app's auto-downgrade
@@ -67,8 +72,25 @@ const GATES = { high: { p95: 11.0, p50: 9.5, batch: 11.0, post: 1.45 }, smooth: 
 const GP5 = { hero: 102_000, shot: 204_000 };
 const r1 = x => Math.round(x * 10) / 10, r2 = x => Math.round(x * 100) / 100;
 
-const INIT = () => {
+const INIT = hz => {
   const w = window;
+  if (hz > 0) {
+    // A display of that rate, without the display: Chrome is launched with no frame-rate limit and every frame waits
+    // for its slot. One slot serves all the callbacks of a frame (the app's loop, this recorder, the fence meter).
+    const native = w.requestAnimationFrame.bind(w), step = 1000 / hz, waiting = new Map();
+    let next = 0, id = 0, asked = false;
+    const run = () => {
+      asked = false;
+      let now = performance.now();
+      while (now < next) now = performance.now();
+      next = (now - next > step ? now : next) + step;   // a late frame starts a new grid, it does not hurry the next
+      const callbacks = [...waiting.values()];
+      waiting.clear();
+      for (const callback of callbacks) try { callback(now); } catch (error) { queueMicrotask(() => { throw error; }); }
+    };
+    w.requestAnimationFrame = callback => { waiting.set(++id, callback); if (!asked) { asked = true; native(run); } return id; };
+    w.cancelAnimationFrame = handle => { waiting.delete(handle); };
+  }
   w.__probe = { frames: [], longtasks: [], on: false };
   const loop = t => { if (w.__probe.on) w.__probe.frames.push(t); requestAnimationFrame(loop); };
   requestAnimationFrame(loop);
@@ -77,7 +99,8 @@ const INIT = () => {
 
 async function launch() {
   const browser = await chromium.launch({ headless: true, executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-precise-memory-info', '--disable-renderer-backgrounding', '--disable-background-timer-throttling'] });
+    args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-precise-memory-info', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+      ...(hz > 0 ? ['--disable-frame-rate-limit', '--disable-gpu-vsync'] : [])] });
   return browser;
 }
 
@@ -104,7 +127,7 @@ async function openApp(browser, extra = '', pauseFirst = false) {
   const errors = [];
   page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
   page.on('console', m => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
-  await page.addInitScript(INIT);
+  await page.addInitScript(INIT, hz);
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Performance.enable');
   const t0 = await navigate(page, extra);
@@ -356,7 +379,8 @@ async function record(page, cdp, secs) {
   const phases = {};
   const stats = arr => ({ mean: r2(mean(arr)), p95: r2(q(arr, 0.95)), max: r2(Math.max(0, ...arr)) });
   res.dump.phases.forEach((name, i) => { phases[name] = stats(res.dump.data[i]); });
-  const drop = r1(100 * iv.filter(x => x > 17.5).length / Math.max(1, iv.length));
+  const slot = 1000 / (hz || 60);   // 17.5 ms and 34 ms at 60 Hz
+  const drop = r1(100 * iv.filter(x => x > slot * 1.05).length / Math.max(1, iv.length));
   if (gpuq) {
     const samples = res.dump.gpuqSamples;
     phases.gpuq = { samples: samples.length, ...(samples.length ? stats(samples) : { mean: null, p95: null, max: null }) };
@@ -368,7 +392,7 @@ async function record(page, cdp, secs) {
   return {
     frames: iv.length, fps: r1(iv.length / secs),
     p50: r1(q(iv, 0.5)), p95: r1(q(iv, 0.95)), p99: r1(q(iv, 0.99)), max: r1(Math.max(0, ...iv)),
-    drop, drop2: r1(100 * iv.filter(x => x > 34).length / Math.max(1, iv.length)),
+    drop, drop2: r1(100 * iv.filter(x => x > slot * 2.04).length / Math.max(1, iv.length)),
     ...res.gpu,
     longtasksPerMin: r1(lt.length / secs * 60), longtaskMax: r1(Math.max(0, ...lt.map(l => l.dur))),
     heapMB: r1(res.heap / 1048576), heapGrowthMBps: r2((res.heap - heap0) / 1048576 / secs),
@@ -466,12 +490,12 @@ async function profile(cdp, page, secs) {
 }
 
 const browser = await launch();
-const results = { base, pop, dpr, width, height, seconds, when: new Date().toISOString(), scenarios: {} };
+const results = { base, pop, dpr, width, height, seconds, hz: hz || null, when: new Date().toISOString(), scenarios: {} };
 try {
   if (doStartup) {
     // Cold-ish start: new page, measure load → first rendered frame and long tasks in the first 6 s.
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: dpr });
-    await page.addInitScript(INIT);
+    await page.addInitScript(INIT, hz);
     const t0 = await navigate(page);
     const loadMs = Date.now() - t0;
     await page.evaluate(() => { window.__probe.on = true; });
@@ -547,7 +571,7 @@ try {
         r.batch = await batchOf(true);
         if (r.batch) r.batch.shadow = 'every frame';
         const g = r.gpuFrames;
-        if (g) console.log(`  gpu frames (${g.status}, ${g.tiers.join('+')}, paced, first pass to present) p50/p95 ${g.frame.p50}/${g.frame.p95} ms, in passes ${g.busy.p50}/${g.busy.p95}, gap ${g.gap.p50}/${g.gap.p95}, ` +
+        if (g) console.log(`  gpu frames (${g.status}, ${g.tiers.join('+')}, paced at ${r.fps} fps, first pass to present) p50/p95 ${g.frame.p50}/${g.frame.p95} ms, in passes ${g.busy.p50}/${g.busy.p95}, gap ${g.gap.p50}/${g.gap.p95}, ` +
           `cpu ${g.cpu.p50}/${g.cpu.p95}, post ${g.post.p50}/${g.post.p95} | handed over ${g.opened}, timed ${g.timed}, missing ${g.missing}, timer dropped ${g.dropped} | ` +
           Object.entries(g.scopes).map(([k, v]) => `${k} ${v.p50}/${v.p95}`).join(' '));
       } else if (id === 'hero-orbit') {
@@ -638,9 +662,11 @@ for (const [id, list] of Object.entries(results.runs ?? {})) {
     row('whole-shot creature triangles (GP-5)', worst(r => r.gp5?.shotTriangles), GP5.shot),
   ];
   const lost = list.reduce((sum, r) => sum + r.gpuFrames.missing, 0), timed = list.reduce((sum, r) => sum + r.gpuFrames.timed, 0);
-  (results.gate ??= {})[id] = { tier, runs: list.length, timed, missing: lost, rows, pass: rows.every(x => x.pass) };
-  console.log(`gate ${id} (${tier}, ${list.length} run${list.length > 1 ? 's' : ''}, ${timed} timed frames, ${lost} missing): ${rows.every(x => x.pass) ? 'PASS' : 'FAIL'}`);
+  const fps = list.map(r => r.fps);
+  (results.gate ??= {})[id] = { tier, runs: list.length, fps, timed, missing: lost, rows, pass: rows.every(x => x.pass) };
+  console.log(`gate ${id} (${tier}, paced at ${fps.join('/')} fps, ${list.length} run${list.length > 1 ? 's' : ''}, ${timed} timed frames, ${lost} missing): ${rows.every(x => x.pass) ? 'PASS' : 'FAIL'}`);
   for (const x of rows) console.log(`  ${x.pass ? 'ok  ' : 'MISS'} ${x.name}: ${x.value} (limit ${x.limit})`);
+  if (tier === 'smooth' && hz !== 120) console.log('  note: Smooth is the 120 Hz preset and these frames were not paced at 120. Read its frame gate with --hz 120.');
   if (!rows.every(x => x.pass)) failed = true;
 }
 if (out) { mkdirSync(dirname(out), { recursive: true }); writeFileSync(out, JSON.stringify(results, null, 1)); console.log('wrote', out); }
