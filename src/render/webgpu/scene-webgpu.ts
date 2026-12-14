@@ -18,6 +18,7 @@
 // back to back once the scene is encoded (shadow maps, the scene, the post chain), so the range holds no wait for the
 // CPU: see holdShadows.
 import * as T from 'three/webgpu';
+import { mrt } from 'three/tsl';
 import type { CameraFootprint, RenderFrame, Scene, createScene } from '../../scene';
 import type { Quality } from '../../types';
 import { zoomFromFrameHeight } from '../../audio/mix';
@@ -35,11 +36,12 @@ import { createEnvState, createNoiseTexture, createSharedUniforms, Owner, readEn
 import { createTerrain } from '../env/terrain';
 import { createVegetation } from '../env/vegetation';
 import { createWater } from '../env/water';
-import { SCENE_EFFECTS, actorsEnabled, createAssetPump, sceneFlags } from '../shared-scene-controller';
+import { actorsEnabled, createAssetPump, sceneFlags } from '../shared-scene-controller';
 import { negotiateDevice, probeWebGPUSupport, type GpuCaps } from './capability';
 import {
-  STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv, type EnvPasses, type EnvTargets,
+  STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv, type EnvPasses, type EnvTargets, type KineticProxy,
 } from './env-bridge-stub';
+import { createEnvPasses, createEnvUniforms, type EnvView, type MountedEnvironment } from './env-passes';
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
 import { tapDevice } from './gpu-tap';
@@ -51,7 +53,7 @@ import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
-import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
+import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
 /** Internal pixels per CSS pixel before the temporal upscale: 1920×1200 into 2880×1800 at High, 1440×900 at Smooth. */
 export const GPU_INTERNAL_RATIO = { high: 4 / 3, medium: 1.2, low: 16 / 15 } as const;
@@ -59,9 +61,8 @@ export const GPU_SMOOTH_RATIO = 1;
 /** History storage of the temporal resolve unless ?history= says otherwise. */
 export const DEFAULT_HISTORY: HistoryKind = 'rgb9e5';
 
-type Mats = ReturnType<typeof createMaterials>;
-/** Builds the environment side of the frame. The default is the stand-in; integration passes the real adapter. */
-export type EnvFactory = (mats: Mats, owner: Owner) => EnvPasses;
+/** The environment side of the frame: the real passes (env-passes.ts), or the stand-in with ?env=stub. */
+export type EnvKind = 'real' | 'stub';
 type NodeClock = { update(): void };
 type Internals = { _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
 type GpuBackend = {
@@ -100,7 +101,7 @@ function windowObjects(win: EnvWindow): Map<object, number> {
 }
 
 export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter: GPUAdapter | undefined,
-  onFailure: (error: unknown, state: RecoveryState) => void, envFactory: EnvFactory = createStubEnvPasses): Scene {
+  onFailure: (error: unknown, state: RecoveryState) => void, envKind: EnvKind = 'real'): Scene {
   const [container, world, select, opts = {}] = args;
   const owner = new Owner();
   const host = document.createElement('div');
@@ -122,21 +123,30 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     host.append(canvas);
     const scene = new T.Scene(), env = createEnvState();
     const mats = createMaterials(owner);
-    const passes = envFactory(mats, owner);
-    owner.own(passes);
-    const stub = isStubEnv(passes) ? passes : null;
+    // The ledger comes before the environment: the real passes reserve their rows in it as they are created.
+    const ledger = createGpuLedger(LEDGER_CAP.high);
     const noise = owner.own(createNoiseTexture(world.seed + 3));
-    // The stand-in's generic binding has no decoder for swept wood or proxies; a real adapter draws the scene defaults.
-    const uniforms = createSharedUniforms(noise, noise, stub ? STUB_EFFECTS : flags.has('biome') ? undefined : SCENE_EFFECTS);
+    // The stand-in's generic binding has no decoder for swept wood or proxies; the real passes draw the scene defaults.
+    const uniforms = envKind === 'stub' ? createSharedUniforms(noise, noise, STUB_EFFECTS) : createEnvUniforms(noise, noise);
     const field = world.size > 1000 ? createFieldEnv(world, uniforms, owner) : null;
     const start = field && partyFocus(world, opts.focusId);
     const nextOrigin: [number, number] = [0, 0];
     if (start) windowCentre(...start, 0, 0, nextOrigin, 0, world.size / 2);
     const layers = { canopy: true, fruit: true, labels: true, weather: true, social: false, territory: false, perception: false };
     let quality: Quality = 'high', smooth = false;
+    // What the real passes read of the view, filled before each begin. The stand-in has a view record of its own.
+    const subjects: number[] = [];
+    const view: EnvView = { layers, subjects };
+    const passes: EnvPasses = owner.own(envKind === 'stub' ? createStubEnvPasses(mats, owner) : createEnvPasses({
+      scene, uniforms, world, field, container: host, view, ledger,
+      // A field window's bytes are reserved by the swap (createFieldSwap below), before the passes prepare it.
+      fieldSwapOwnsWindows: !!field,
+      sceneOutputs: o => mrt({ motionDepth: sceneOutputs(o) }),
+    }));
+    const stub = isStubEnv(passes) ? passes : null;
+    const real = stub ? null : passes as MountedEnvironment;
 
     // --- Memory, timing and the device-side state that exists before the device does.
-    const ledger = createGpuLedger(LEDGER_CAP.high);
     let renderer: T.WebGPURenderer | undefined, device: GPUDevice | undefined, caps: GpuCaps | undefined;
     let post: Post | undefined, timer: FrameTimer = createFrameTimer(null), context: GPUCanvasContext | null = null, clock: NodeClock | undefined;
     // The asset manager is created before the device so the creature layer can ask for its model at once. It reads
@@ -189,13 +199,17 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
     function* bindWindow(win: EnvWindow): Generator<void, void, void> {
       if (stub) yield* stub.bind(win, quality, layers.canopy);
+      // The real passes give a detached window the materials it is drawn with, so a compile warms those.
+      else real!.prepare(win);
     }
-    function show(win: EnvWindow) { scene.add(win.terrain.group, win.vegetation.group, win.water.mesh); }
+    /** The stand-in's windows hang from the scene. The real passes parent a window themselves when it is mounted. */
+    function show(win: EnvWindow) { if (stub) scene.add(win.terrain.group, win.vegetation.group, win.water.mesh); }
     let win = habitat(...nextOrigin), epoch = 1;
     runSteps(bindWindow(win));
     // The one habitat of a compressed map is reserved here, before anything else is; a field map's first window is
-    // adopted by the swap below. Nothing can be shown in its place: without it the scene falls back to WebGL2.
-    if (!field) {
+    // adopted by the swap below. Nothing can be shown in its place: without it the scene falls back to WebGL2. The
+    // real passes have reserved theirs already, when they prepared it (env:win:1 and its foliage): not a second time.
+    if (!field && stub) {
       if (!ledger.reserve('habitat', windowBytes(win), 'env')) throw new Error('The habitat does not fit in GPU memory');
       claimWindow(win, 'habitat');
     }
@@ -216,6 +230,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         for (const p of t.pools) if ((p.x - x) ** 2 + (p.z - z) ** 2 < p.r ** 2 && h < p.level) return p.level;
         return h < WATER_LEVEL && t.riverDistance(x, z) <= t.river.width ? WATER_LEVEL : NaN;
       },
+      // Drinking lips and wading limbs ring the water of the window on screen. The stand-in's water has no rings.
+      ripple: (x, z, strength) => real?.ripple(x, z, strength),
     }));
     const actors = scene.getObjectByName('creatures')!;
     // ?actors=0: the frame without the creature layer, so its GPU cost reads as a difference.
@@ -250,9 +266,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       return true;
     }, id => ledger.release(`chimp-mesh:${id}`));
-    // Everything else the layer draws: props, nests, remains, colobus and the overlays. The stand-in's shadow camera
-    // draws layer 1; a real adapter draws casters itself.
-    const aux = createAuxActors(actors, passes.light, stub ? 1 : null, (bytes, objects) => {
+    // Everything else the layer draws: props, nests, remains, colobus and the overlays. The key light's shadow camera
+    // draws layer 1, the stand-in's and the real passes' alike.
+    const aux = createAuxActors(actors, passes.light, 1, (bytes, objects) => {
       const ok = ledger.reserve('actors-aux', bytes, 'char');
       // Also by their arrays: an instanced mesh's matrices reach the device in a buffer three wraps around them.
       if (ok) for (const object of objects) ledger.own('actors-aux', 'char', object, (object as { array?: object }).array);
@@ -295,6 +311,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const [x, y, z] = chimp.position;
       out.set(x, groundHeight(x, z) + Math.max(y, 0), z);
       return true;
+    };
+    // What the real passes ask of the creature layer: where an animal is drawn, and the act its body is in.
+    view.feed = {
+      getPosition: position,
+      drawnAct: (id, out) => creatures.drawnAct?.(id, out) ?? false,
+      keptProxies: () => creatures.keptProxies?.(),
     };
     const rig = owner.own(createCameraRig(canvas, world, groundHeight, position, win.vegetation.lobes,
       win.vegetation.trunkList, { mapSize: world.size, keptProxies: () => creatures.keptProxies?.() }));
@@ -379,7 +401,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const { internalW: w, internalH: h, nativeW, nativeH } = sizes, tier = smooth ? 'Smooth' : quality;
       ledger.setCap(smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high);
       // The environment goes first: on the way down what it held for the higher tier leaves before anything is sized.
-      const envReady = passes.setTier?.(smooth) ?? true;
+      const envReady = real ? real.setTier(smooth) : stub?.setTier?.(smooth) ?? true;
       if (w !== sceneW || h !== sceneH || sceneHeld) {
         if (!ledger.reserve('scene', w * h * 20, 'core')) {
           // The new slot does not fit beside what is there: the old picture's targets leave first, and with them a
@@ -425,9 +447,27 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // Two windows do not fit under the cap (Smooth on a field map): the one on screen leaves the GPU first. From then
     // until the next one is committed the frame is held, so the last picture stays up and nothing else is created.
     let windowOff = false;
+    // The real passes' shared nodes (their fog, their light) read the height and ground maps of the window on screen
+    // through a texture they are handed with every draw. three seeds a draw's new bindings with the texture such a
+    // node had when its shader was built, and uploads that one first. When it is the map of a window that has left,
+    // the disposed map is on the device again and nothing would take it off: one more with every swap. So the maps
+    // of the windows that left are disposed again when the next window is committed, and when it has settled
+    // (SETTLE_AFTER): what a later draw brings back of the last one stays, and no more than that.
+    const departed = new Set<WeakRef<T.Texture>>();
+    /** Takes a window off the scene (the stand-in) or the real passes' own group, and off the GPU. */
+    function leave(w: EnvWindow) {
+      for (const root of [w.terrain.group, w.vegetation.group, w.water.mesh]) root.removeFromParent();
+      if (real) for (const map of [w.terrain.heightTexture, w.terrain.groundTexture]) departed.add(new WeakRef(map));
+      field!.dispose(w);
+    }
+    function retireDeparted() {
+      for (const ref of departed) {
+        const map = ref.deref();
+        if (map) map.dispose(); else departed.delete(ref);
+      }
+    }
     function vacateWindow() {
-      scene.remove(win.terrain.group, win.vegetation.group, win.water.mesh);
-      field!.dispose(win);
+      leave(win);
       windowOff = true;
     }
     const swap = field ? createFieldSwap<EnvWindow>(
@@ -436,26 +476,34 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // Compiles the new window's programs against the scene's lights and targets while it is still detached.
         for (const root of [next.terrain.group, next.vegetation.group, next.water.mesh]) await renderer!.compileAsync(root, rig.camera, scene);
       },
-      ledger, { bytes: windowBytes, claimed: claimWindow, discard: w => field.dispose(w), vacate: vacateWindow }) : null;
+      // The real passes say what a window costs beside the kit they hold once (env:field-kit), and its row stays a
+      // forecast by name: claiming the window's objects would count the kit's shared buffers and textures in it too.
+      ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: stub ? claimWindow : undefined,
+        discard: w => field.dispose(w), vacate: vacateWindow }) : null;
     swap?.adopt(win);
     function commitWindow(next: EnvWindow) {
+      const old = win;
       show(next);
-      if (!windowOff) {
-        scene.remove(win.terrain.group, win.vegetation.group, win.water.mesh);
-        field!.dispose(win);
-      }
-      windowOff = false;
       win = next;
       shownAt = serial; settled = 0;
+      // Mounted before the old window is disposed: the real passes still reset its dynamics, take its roots off
+      // their group and release what they reserved for it.
       passes.mount(win, ++epoch);
+      if (!windowOff) leave(old);
+      windowOff = false;
+      // What the new window's compile uploaded again of the one that left: the shared nodes still read its maps then.
+      retireDeparted();
       rig.setObstacles(win.vegetation.lobes, win.vegetation.trunkList, ...win.origin);
       cut = true;
     }
 
     // --- Per-frame records, all reused.
-    const envFrame = createEnvFrame(win, env, rig.camera), loads = createEmptyLoads(), kinetics = createEmptyKinetics();
+    const envFrame = createEnvFrame(win, env, rig.camera), loads = createEmptyLoads(), empty = createEmptyKinetics();
+    // The creature layer's kept proxies of the frame, as the environment's compute reads them: the rows it poses and
+    // no more yet (their velocities and contacts, and the wakes, water and bursts, come with C2).
+    const poses = { ...empty };
     // The publications carry the serial of the frame they are for, also while they are empty (before C2).
-    const rows = loads as { serial: number }, poses = kinetics as { serial: number };
+    const rows = loads as { serial: number };
     const creatureFrame: CreatureFrame = {
       dt: 0, elapsed: 0, selectedId: null, simRate: 0, playbackRate: 0, subTick: 0, camera: rig.camera, daylight: 1, rain: 0, highlightTroopId: null,
       layers: { labels: true, social: false, perception: false }, closeView: false, quality: 'high', shadowUpdate: true, aspect: 1, heroHint: -1,
@@ -630,7 +678,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       // One serial advances the node clock once; three's own animation loop is stopped.
       clock!.update();
       passes.shadows(gpu, envFrame, drawCasters);
-      passes.lighting(gpu, envFrame, targets);
+      // What the environment draws for its lighting (the sky probe) has one output: built against the scene's two it
+      // would be given an output struct with nothing in it.
+      gpu.setMRT(null);
+      try { passes.lighting(gpu, envFrame, targets); } finally { gpu.setMRT(sceneMRT); }
       holdShadows();
       gpu.render(scene, camera);
       passes.afterOpaque(gpu, envFrame, targets);
@@ -650,7 +701,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (timed) { timer.begin(serial); timing = serial; if (log && kind !== BATCH && timer.supported) log.opened++; }
       try {
         // 2 Before draw.
-        passes.compute(renderer!, envFrame, kinetics);
+        passes.compute(renderer!, envFrame, poses);
         // 3 to 5: shadows, lighting, resolve.
         draw(reset);
       } finally { timing = -1; }
@@ -675,7 +726,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (p.exposureMode === EXPOSURE_MODE.cut) p.exposureMode = EXPOSURE_MODE.adapt;
       present(false, kind, timed);
     }
-    // The stand-in draws its one shadow map inside three's render; a real adapter calls this once per cascade.
+    // Both environments have one shadow map, the key light's, and three draws it inside its own render (holdShadows).
+    // The real passes call this once for it; cascades drawn here come with a later wave.
     function drawCasters() {}
 
     function update(frame: RenderFrame) {
@@ -735,7 +787,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       Object.assign(historyKey, nextKey); hasKey = true;
       far = farStrategyView(far, perspective, rig.frameHeight());
       const f = envFrame;
-      if (settled < SETTLE_AFTER.length && serial - shownAt >= SETTLE_AFTER[settled]) { settled++; settleWindow(win); }
+      if (settled < SETTLE_AFTER.length && serial - shownAt >= SETTLE_AFTER[settled]) { settled++; settleWindow(win); retireDeparted(); }
       f.serial = ++serial; f.epoch = epoch; f.win = win; f.camera = camera; f.dt = dt; f.elapsed = frame.elapsed; f.simRate = frame.simRate;
       f.focusX = t.x; f.focusZ = t.z; f.width = sceneW; f.height = sceneH; f.smooth = smooth; f.farRTS = far;
       f.reducedMotion = reducedMotion?.matches === true; f.cut = cut; f.resetHistory = reset;
@@ -760,13 +812,23 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         v.fogNear = perspective ? 18 : Math.max(1, camera.position.distanceTo(t) - 50);
         v.fogFar = v.fogNear + (perspective ? 138 + 100 * low : 265);
       }
+      if (real) {
+        view.target = t; view.frameHeight = rig.frameHeight(); view.selectedId = selected; view.highlightTroopId = frame.highlightTroopId;
+        view.lens = rig.lens; view.viewW = width; view.viewH = height;
+        // The camera's subjects are kept clear in perspective views only.
+        subjects.length = perspective ? rig.subjectCount : 0;
+        for (let i = 0; i < subjects.length; i++) subjects[i] = rig.subjectIds[i];
+      }
       passes.begin(f, loads);
       const forward = camera.getWorldDirection(center);
       mats.tile.value.set(camera.position.x + forward.x * 15, camera.position.z + forward.z * 15);
       mats.wind.value.set(frame.elapsed, env.windDir.x, env.windDir.y, env.wind);
-      const key = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
-      if (key) win.culler.update(camera, key, perspective, rig.frameHeight(), true);
-      win.vegetation.update(world, quality, env.daylight, perspective, { camera, viewH: height, on: layers.fruit });
+      // The real passes cull and update their window in begin.
+      if (stub) {
+        const key = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
+        if (key) win.culler.update(camera, key, perspective, rig.frameHeight(), true);
+        win.vegetation.update(world, quality, env.daylight, perspective, { camera, viewH: height, on: layers.fruit });
+      }
       oldData.set(data);
       previous.needsUpdate = true;
       const cf = creatureFrame;
@@ -777,6 +839,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       cf.heroHint = rig.mode !== 'cinematic' && rig.followId !== null ? rig.followId : -1;
       creatures.update(cf);
       bindActors();
+      const kept = creatures.keptProxies?.();
+      poses.count = kept?.count ?? 0;
+      poses.rows = (kept?.rows ?? empty.rows) as readonly KineticProxy[];
       if (selected !== null && position(selected, center)) {
         mats.focus.value.set(center.x, center.y + 0.6, center.z, rig.mode === 'close' ? 1 : 0);
       } else mats.focus.value.w = 0;
@@ -787,7 +852,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       // that renderer's comfort band, so in daylight it is 1.
       const night = env.night, flash = env.flash ?? 0, p = post.params;
       p.dt = dt; p.time = frame.elapsed;
-      p.exposureBase = developedExposure(passes.sky?.rig.exposure ?? 1, flash, tonemap === 'neutral' && perspective ? night : 0);
+      p.exposureBase = developedExposure((real ? real.sky.rig.exposure : stub?.sky?.rig.exposure) ?? 1, flash, tonemap === 'neutral' && perspective ? night : 0);
       p.bandLo = T.MathUtils.lerp(EXPOSURE_BAND.day[0], EXPOSURE_BAND.night[0], night);
       p.bandHi = T.MathUtils.lerp(EXPOSURE_BAND.day[1], EXPOSURE_BAND.night[1], night);
       p.exposureMode = fixedExposure ? EXPOSURE_MODE.fixed : cut ? EXPOSURE_MODE.cut : EXPOSURE_MODE.adapt;
