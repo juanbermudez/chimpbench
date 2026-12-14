@@ -7,11 +7,18 @@
 //        [--gpuq] [--batch] (fence intervals and optional uncapped batchMean hook)
 //        [--heroShells] (hero-orbit only: draws the hero's full-body shell layers again, the rule before wave C1)
 //        [--shot dir] (after each scenario: dir/<id>.png, the canvas alone with the interface hidden, for image gates)
+//        [--preset high|smooth|medium|low] (the Settings preset, as a user picks it; Smooth is a preset, not a quality)
+//        [--runs 3] (each scenario on that many fresh pages; the gate reads the worst of them)
+//        [--gate] (exit code 3 when a gated figure misses)
 // Scenario ids are <view>-<speed>-<time>: view rts|close|cinematic, speed 1x|10x|1h|6h|1d|max, time day|night|storm.
 // hero-orbit is the one named shot (wave C1, gate GP-3): the close view 1.6 m from the selected animal with the
 // sculpted hero drawn, clock paused. Run it with --gpuq --batch; the gate reads batch.medianMs.
 // With --query "backend=webgpu" the batch is one GPU timestamp range over its frames (status says whether the device
-// has timestamps), and the frame timer's paced frames and pass scopes are reported next to it (gpuTimer).
+// has timestamps), and every paced frame the frame timer returned during the recording is reported by serial next to
+// it (gpuFrames): nearest-rank p50 and p95 of the frame (first pass to present), of the part the GPU spent in passes,
+// of the gap that is left, of the CPU's encoding and of the post chain, with the frames that never came back counted
+// apart. Warm-up frames are not in it: the record opens when the recording does. hero-orbit is gated on the worst
+// run's p95 and p50 and on every batch mean (GATES).
 // Needs ?perf=1 instrumentation (src/perf.ts). Frame intervals come from an injected rAF recorder;
 // a frame counts as dropped above 17.5 ms (one missed 60 Hz vsync) and as a double drop above 34 ms.
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -28,6 +35,7 @@ const out = opt('out', '');
 const motion = opt('motion', false);
 const hitches = opt('hitches', false);
 const gpuq = opt('gpuq', false), batch = opt('batch', false), heroShells = opt('heroShells', false);
+const preset = String(opt('preset', '') || ''), runs = Math.max(1, Number(opt('runs', 1)) || 1), gate = opt('gate', false);
 const shot = opt('shot', '');
 const doProfile = opt('profile', false), doTrace = opt('trace', false), doStartup = opt('startup', false), soak = Number(opt('soak', 0));
 const width = Number(opt('width', 1440)), height = Number(opt('height', 900));
@@ -49,6 +57,14 @@ scenarios = scenarios === 'matrix' ? MATRIX : scenarios === 'quick' ? QUICK : sc
 
 const q = (arr, p) => { if (!arr.length) return 0; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * (s.length - 1) + 0.5))]; };
 const mean = arr => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+/** Nearest rank: the smallest value with at least p of the sample at or below it. */
+const rank = (arr, p) => { if (!arr.length) return null; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1))]; };
+const r3 = x => x == null ? null : Math.round(x * 1000) / 1000;
+// Wave C1 gates on hero-orbit at DPR 2 (GP-3, G10): GPU ms a frame may take, by tier. `batch` holds every one of the
+// three 120-frame batch means. GP-6 is the post chain's share. GP-5 is two limits: the focal animal's own mesh, and
+// everything the creature layer hands the colour pass in the shot.
+const GATES = { high: { p95: 11.0, p50: 9.5, batch: 11.0, post: 1.45 }, smooth: { p95: 6.5, batch: 6.5, post: 1.12 } };
+const GP5 = { hero: 102_000, shot: 204_000 };
 const r1 = x => Math.round(x * 10) / 10, r2 = x => Math.round(x * 100) / 100;
 
 const INIT = () => {
@@ -92,16 +108,22 @@ async function openApp(browser, extra = '', pauseFirst = false) {
   const cdp = await page.context().newCDPSession(page);
   await cdp.send('Performance.enable');
   const t0 = await navigate(page, extra);
-  // Ready = frames are being rendered (warm-up compile finished).
-  await page.waitForFunction(() => { const p = window.__MGOGO_PERF__; if (!p) return false; const d = p.dump(); const i = d.phases.indexOf('render'); return d.data[i].some(v => v > 0); }, null, { timeout: 60000 });
   // A pinned shot pauses the clock while the start-up screen still holds it at tick 0: ticks that run live take their
-  // decisions as they arrive, so the world they leave differs from one page load to the next.
-  if (pauseFirst) {
+  // decisions as they arrive, so the world they leave differs from one page load to the next. The pause goes in the
+  // moment the app's inspection hook exists. Waiting for the first rendered frames first let three ticks through.
+  const paused = async () => {
     await page.evaluate(() => { document.activeElement?.blur?.(); });
     for (let i = 0; i < 20 && await page.evaluate(() => window.__MGOGO__.snapshot().clock.playing); i++) await press(page, 'Space');
     const at = await page.evaluate(() => { const s = window.__MGOGO__.snapshot(); return { playing: s.clock.playing, tick: s.tick }; });
     if (at.playing || at.tick !== 0) throw new Error(`perf-probe: the clock could not be paused before the first tick (${JSON.stringify(at)})`);
+  };
+  if (pauseFirst) {
+    await page.waitForFunction(() => !!window.__MGOGO__, null, { timeout: 60000 });
+    await paused();
   }
+  // Ready = frames are being rendered (warm-up compile finished).
+  await page.waitForFunction(() => { const p = window.__MGOGO_PERF__; if (!p) return false; const d = p.dump(); const i = d.phases.indexOf('render'); return d.data[i].some(v => v > 0); }, null, { timeout: 60000 });
+  if (pauseFirst) await paused();
   // Ensure simulation is not paused behind the browser-model download screen (which freezes ticks and weather).
   const contBtn = page.getByRole('button', { name: /continue with rules/i });
   if (await contBtn.count()) {
@@ -109,7 +131,31 @@ async function openApp(browser, extra = '', pauseFirst = false) {
     await page.waitForFunction(() => window.__MGOGO__.snapshot().model.phase !== 'loading', null, { timeout: 15000 }).catch(() => {});
   }
   if (quality !== 'auto') await page.evaluate(q => window.__MGOGO_PERF__.quality(q), quality);
+  if (preset) await pickPreset(page, preset);
   return { page, cdp, errors, loadMs: Date.now() - t0 };
+}
+
+/**
+ * Picks a Settings preset the way a user does and waits until the renderer runs it. Smooth is not a quality:
+ * quality('medium') alone leaves the renderer's Smooth mode off, at High's internal size and cap.
+ */
+async function pickPreset(page, value) {
+  const found = await page.evaluate(value => {
+    const select = document.querySelector('#graphics-preset');
+    if (!select || !Array.from(select.options).some(o => o.value === value)) return false;
+    select.value = value;
+    select.dispatchEvent(new Event('change'));
+    return true;
+  }, value);
+  if (!found) throw new Error(`perf-probe: this build has no "${value}" preset`);
+  const tier = () => page.evaluate(() => {
+    const env = document.querySelector('canvas').__env;
+    // WebGPU: the scene slot's size. WebGL2: the post chain's Smooth switch.
+    return { internal: env.sizes?.().internalW ?? null, native: env.sizes?.().nativeW ?? null, smooth: env.post?.smoothActive ?? null, quality: window.__MGOGO__.snapshot().ui?.quality?.effective ?? null };
+  });
+  const want = t => value === 'smooth' ? (t.internal !== null ? t.internal * 2 === t.native : t.smooth === true) : t.quality === value && t.smooth !== true;
+  for (let i = 0; i < 100; i++) { if (want(await tier())) return; await page.waitForTimeout(100); }
+  throw new Error(`perf-probe: the renderer never reached the "${value}" preset: ${JSON.stringify(await tier())}`);
 }
 
 async function metrics(cdp) { const { metrics } = await cdp.send('Performance.getMetrics'); return Object.fromEntries(metrics.map(m => [m.name, m.value])); }
@@ -162,8 +208,12 @@ function heroState() {
     else if (/^chimps-shells/.test(o.name)) shell += triangles;
   });
   const p = env.rig.camera.position, r2 = v => Math.round(v * 100) / 100;
+  // Since wave C1 round 1 the layer counts what it submits itself: bodies, shell layers, the focal animal's own mesh,
+  // and the shell triangles the shot budget withheld. Older builds have only the meshes to count.
+  const counted = debug.triangles ? { ...debug.triangles } : null;
   return { selectedId: snap.selectedId, tick: snap.tick, playing: snap.clock.playing, drawn: debug.hero?.drawn ?? null, heroId: debug.hero?.id ?? null, heroShells: debug.heroShells ?? null,
     lod: a?.lod ?? null, settled: a ? a.lodT >= 0.25 : false, px: a ? Math.round(a.px) : null, heroes, bodyTriangles: body, shellTriangles: shell, creatureTriangles: body + shell,
+    counted, shotBudget: debug.shotBudget ?? null,
     camera: [p.x, p.y, p.z].map(r2), animal: a ? [a.bx, a.by, a.bz].map(r2) : null, following: env.rig.followId ?? null, gliding: env.rig.followGliding ?? null };
 }
 
@@ -270,11 +320,14 @@ async function record(page, cdp, secs) {
   const m0 = await metrics(cdp);
   const heap0 = await page.evaluate(() => performance.memory?.usedJSHeapSize ?? 0);
   const { tStart, before } = await page.evaluate(startRecording, { gpuq, legacy: legacyGpuq });
+  // WebGPU: every frame the timer returns from here on, by serial. Nothing drawn before this is in it.
+  await page.evaluate(() => document.querySelector('canvas').__env?.gpuLog?.start());
   await page.waitForTimeout(secs * 1000);
-  const res = await page.evaluate(() => {
+  const res = await page.evaluate(async () => {
     window.__probe.on = false;
     const env = document.querySelector('canvas').__env;
-    return { gpu: window.__probe.stopGpu?.(), frames: window.__probe.frames.slice(), longtasks: window.__probe.longtasks.slice(),
+    return { gpuLog: await env?.gpuLog?.stop() ?? null,
+      gpu: window.__probe.stopGpu?.(), frames: window.__probe.frames.slice(), longtasks: window.__probe.longtasks.slice(),
       dump: window.__MGOGO_PERF__.dump(), info: window.__MGOGO_PERF__.info(), heap: performance.memory?.usedJSHeapSize ?? 0,
       snap: (({ clock, renderer, ui, hour, environment }) => ({ clock, renderer, ui, hour, environment }))(window.__MGOGO__.snapshot()),
       shadowFrozenOK: env?.sky?.shadowFrozenOK ?? null, raysActive: env?.post?.effects?.raysActive ?? null };
@@ -304,7 +357,27 @@ async function record(page, cdp, secs) {
     heapMB: r1(res.heap / 1048576), heapGrowthMBps: r2((res.heap - heap0) / 1048576 / secs),
     cdp: { scriptMs: r1(d('ScriptDuration') * 1000), layoutMs: r1(d('LayoutDuration') * 1000), styleMs: r1(d('RecalcStyleDuration') * 1000), taskMs: r1(d('TaskDuration') * 1000), layouts: d('LayoutCount'), styles: d('RecalcStyleCount') },
     phases, info: res.info, clock: res.snap.clock, quality: res.snap.ui?.quality,
+    ...(res.gpuLog ? { gpuFrames: frameStats(res.gpuLog) } : {}),
     endState: { hour: r1(res.snap.hour), weather: res.snap.environment.weather, shadowFrozenOK: res.shadowFrozenOK, raysActive: res.raysActive },
+  };
+}
+
+// Every paced frame of a recording, from the scene's own record (gpuLog): how many were handed over, how many came
+// back, and the nearest-rank figures of the ones that did. A frame that did not come back is missing, never a zero.
+function frameStats(g) {
+  const paced = g.serial.map((_, i) => i).filter(i => g.kind[i] === 'paced');
+  const of = a => paced.map(i => a[i]).filter(v => v != null && !Number.isNaN(v));
+  const stat = a => ({ n: a.length, p50: r3(rank(a, 0.5)), p95: r3(rank(a, 0.95)), max: r3(a.length ? Math.max(...a) : null) });
+  const names = Object.keys(g.scopes), post = ['taau', 'exposure', 'bloom', 'present'].filter(name => names.includes(name));
+  const ms = of(g.ms), busy = of(g.busy);
+  return {
+    status: g.status, tiers: [...new Set(paced.map(i => g.tier[i]))], opened: g.opened, timed: paced.length, missing: Math.max(0, g.opened - paced.length), dropped: g.dropped,
+    serials: paced.length ? [g.serial[paced[0]], g.serial[paced[paced.length - 1]]] : null,
+    frame: stat(ms), busy: stat(busy), gap: stat(paced.map(i => g.ms[i] - g.busy[i])), cpu: stat(of(g.cpu)),
+    // The post chain of a frame is the sum of its own scopes: the median of sums, not the sum of medians.
+    post: stat(paced.map(i => post.reduce((sum, name) => sum + (Number.isNaN(g.scopes[name][i]) || g.scopes[name][i] == null ? 0 : g.scopes[name][i]), 0))),
+    scopes: Object.fromEntries(names.map(name => [name, stat(of(g.scopes[name]))]).filter(([, v]) => v.n)),
+    raw: { serial: paced.map(i => g.serial[i]), ms: paced.map(i => r3(g.ms[i])), busy: paced.map(i => r3(g.busy[i])), cpu: paced.map(i => r3(g.cpu[i])) },
   };
 }
 
@@ -421,8 +494,8 @@ try {
     }
   }
   let last = null;
-  for (const id of scenarios) {
-    // One page per scenario: two live WebGL pages in one headless browser would share the GPU.
+  for (const id of scenarios) for (let run = 0; run < runs; run++) {
+    // One page per scenario and per run: two live WebGL pages in one headless browser would share the GPU.
     if (last) await last.page.close();
     const ctx = await openApp(browser, '', id === 'hero-orbit');
     const pg = ctx.page, c = ctx.cdp;
@@ -446,7 +519,9 @@ try {
         }
         if (!runs.length) return null;
         const means = runs.map(x => x.meanMs).sort((a, b) => a - b);
-        return { frames: runs[0].frames, runs: means.map(r2), medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid),
+        // `raw` is the three means as measured, in the order they ran; the gate reads the worst of them.
+        return { frames: runs[0].frames, runs: means.map(r2), raw: runs.map(x => x.meanMs), worstMs: means[means.length - 1],
+          medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid),
           ...(runs[0].status ? { status: runs[0].status } : {}) };
       };
       // The WebGPU scene draws its shadow map with every frame and times a batch with GPU timestamps.
@@ -454,9 +529,10 @@ try {
       if (webgpu) {
         r.batch = await batchOf(true);
         if (r.batch) r.batch.shadow = 'every frame';
-        r.gpuTimer = await pg.evaluate(() => document.querySelector('canvas').__env.gpuTimes?.() ?? null);
-        if (r.gpuTimer) console.log(`  gpu timer (${r.gpuTimer.status}, paced frames, a span that includes the CPU's encoding) frame ${r2(r.gpuTimer.frame.p50)}/${r2(r.gpuTimer.frame.p95)} ms (n ${r.gpuTimer.frame.n}) ` +
-          Object.entries(r.gpuTimer.scopes).filter(([, v]) => v.n).map(([k, v]) => `${k} ${r2(v.p50)}/${r2(v.p95)}`).join(' '));
+        const g = r.gpuFrames;
+        if (g) console.log(`  gpu frames (${g.status}, ${g.tiers.join('+')}, paced, first pass to present) p50/p95 ${g.frame.p50}/${g.frame.p95} ms, in passes ${g.busy.p50}/${g.busy.p95}, gap ${g.gap.p50}/${g.gap.p95}, ` +
+          `cpu ${g.cpu.p50}/${g.cpu.p95}, post ${g.post.p50}/${g.post.p95} | handed over ${g.opened}, timed ${g.timed}, missing ${g.missing}, timer dropped ${g.dropped} | ` +
+          Object.entries(g.scopes).map(([k, v]) => `${k} ${v.p50}/${v.p95}`).join(' '));
       } else if (id === 'hero-orbit') {
         // The gate figure redraws the shadow map every frame, which is High's cadence while shadows show. Left to the
         // app, this overcast shot holds the map on some page loads and not on others (1.7 ms of the frame), so the
@@ -467,7 +543,17 @@ try {
         console.log('  batch (shadow held)', r.batchShadowHeld === null ? 'batchMean unavailable' : JSON.stringify(r.batchShadowHeld));
       } else r.batch = await batchOf();
       console.log('  batch', r.batch === null ? 'batchMean unavailable' : JSON.stringify(r.batch));
-      if (id === 'hero-orbit') { r.hero = await pg.evaluate(heroState); console.log('  hero', JSON.stringify(r.hero)); }
+      if (id === 'hero-orbit') {
+        r.hero = await pg.evaluate(heroState);
+        console.log('  hero', JSON.stringify(r.hero));
+        // GP-5, both limits, from what the layer says it submitted (older builds: from the meshes).
+        const h = r.hero, c = h.counted, body = c?.body ?? h.bodyTriangles, shell = c?.shell ?? h.shellTriangles;
+        const focal = c?.hero ?? (h.heroes ? Math.round(await pg.evaluate(() => { let t = 0; document.querySelector('canvas').__env.scene.traverse(o => { if (o.isInstancedMesh && /^chimps-lod3/.test(o.name) && o.geometry.index) t = o.geometry.index.count / 3; }); return t; })) : 0);
+        r.gp5 = { focalTriangles: focal, focalLimit: GP5.hero, focalPass: focal <= GP5.hero, bodyTriangles: body, shellTriangles: shell, withheldShellTriangles: c?.withheld ?? null,
+          shotTriangles: body + shell, shotLimit: GP5.shot, shotPass: body + shell <= GP5.shot };
+        console.log(`  GP-5 focal animal ${focal} of ${GP5.hero} tris (${r.gp5.focalPass ? 'ok' : 'OVER'}); whole shot ${body + shell} of ${GP5.shot} (${r.gp5.shotPass ? 'ok' : 'OVER'}): bodies ${body}, shells ${shell}` +
+          (c ? `, shells withheld by the shot budget ${c.withheld}` : ''));
+      }
     }
     if (typeof shot === 'string' && shot) {
       mkdirSync(shot, { recursive: true });
@@ -478,6 +564,7 @@ try {
     }
     if (ctx.errors.length) r.errors = ctx.errors.slice(0, 10);
     results.scenarios[id] = r;
+    ((results.runs ??= {})[id] ??= []).push(r);
     const ph = r.phases;
     if (gpuq) console.log(`  gpuq ${ph.gpuq.mean}/${ph.gpuq.p95} ms (${ph.gpuq.samples} samples) presented ${r.presented} submitted ${r.submitted} missed vsync ${r.missedVsyncPct}% shadows ${r.shadowRefreshes} PMREM ${r.pmremRebuilds} program delta ${r.programDelta}`);
     console.log(`${id.padEnd(22)} fps ${String(r.fps).padStart(5)} p50 ${r.p50} p95 ${r.p95} p99 ${r.p99} max ${r.max} drop% ${r.drop}/${r.drop2} LT/min ${r.longtasksPerMin} heap ${r.heapMB}MB (+${r.heapGrowthMBps}/s) ` +
@@ -514,4 +601,28 @@ try {
 } finally {
   await browser.close();
 }
+// The gate of the named shot on WebGPU: the worst run's nearest-rank p95 (and p50 where the tier has one), every batch
+// mean, the post chain's median, and the two triangle limits. A figure that could not be measured does not pass.
+let failed = false;
+for (const [id, list] of Object.entries(results.runs ?? {})) {
+  if (id !== 'hero-orbit' || !list.some(r => r.gpuFrames)) continue;
+  const tier = list[0].gpuFrames?.tiers?.[0], limit = GATES[tier];
+  if (!limit || list.some(r => r.gpuFrames?.tiers?.length !== 1 || r.gpuFrames.tiers[0] !== tier)) { console.log(`gate ${id}: no single gated tier in ${JSON.stringify(list.map(r => r.gpuFrames?.tiers))}`); failed = true; continue; }
+  const worst = (pick) => { const v = list.map(pick); return v.some(x => x == null || Number.isNaN(x)) ? null : Math.max(...v); };
+  const row = (name, value, max) => ({ name, value: r3(value), limit: max, pass: value != null && value <= max });
+  const rows = [
+    row('frame p95, worst run', worst(r => r.gpuFrames.frame.p95), limit.p95),
+    ...(limit.p50 ? [row('frame p50, worst run', worst(r => r.gpuFrames.frame.p50), limit.p50)] : []),
+    row('batch mean, worst of every run', worst(r => r.batch?.status === 'timestamp-query' ? r.batch.worstMs : null), limit.batch),
+    row('post chain p50, worst run (GP-6)', worst(r => r.gpuFrames.post.p50), limit.post),
+    row('focal animal triangles (GP-5)', worst(r => r.gp5?.focalTriangles), GP5.hero),
+    row('whole-shot creature triangles (GP-5)', worst(r => r.gp5?.shotTriangles), GP5.shot),
+  ];
+  const lost = list.reduce((sum, r) => sum + r.gpuFrames.missing, 0), timed = list.reduce((sum, r) => sum + r.gpuFrames.timed, 0);
+  (results.gate ??= {})[id] = { tier, runs: list.length, timed, missing: lost, rows, pass: rows.every(x => x.pass) };
+  console.log(`gate ${id} (${tier}, ${list.length} run${list.length > 1 ? 's' : ''}, ${timed} timed frames, ${lost} missing): ${rows.every(x => x.pass) ? 'PASS' : 'FAIL'}`);
+  for (const x of rows) console.log(`  ${x.pass ? 'ok  ' : 'MISS'} ${x.name}: ${x.value} (limit ${x.limit})`);
+  if (!rows.every(x => x.pass)) failed = true;
+}
 if (out) { mkdirSync(dirname(out), { recursive: true }); writeFileSync(out, JSON.stringify(results, null, 1)); console.log('wrote', out); }
+if (gate && failed) process.exitCode = 3;

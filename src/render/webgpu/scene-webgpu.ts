@@ -8,10 +8,15 @@
 //   4 lighting   the scene, drawn once at the internal size into one slot: colour, motion and depth
 //   5 resolve    the post chain (webgpu-post.ts) straight into the canvas, then the environment's finish
 //
-// three draws only step 4 (and its own shadow map inside it). It never draws to the canvas, so it never creates the
+// three draws only step 4 (and its own shadow map with it). It never draws to the canvas, so it never creates the
 // native-size output target it would otherwise need for tone mapping. Every texture and buffer this file creates is
 // reserved in the ledger first; a frame's serial is handed to the ledger when it is submitted and retired when the
 // GPU has finished it, which is when released memory becomes reusable.
+//
+// Steps 2 to 5 are one timed range (frame-timer.ts): from the first pass the GPU runs for the serial to the present
+// pass, with every pass of three's and of the post chain stamped. The GPU's work reaches it in three submissions made
+// back to back once the scene is encoded (shadow maps, the scene, the post chain), so the range holds no wait for the
+// CPU: see holdShadows.
 import * as T from 'three/webgpu';
 import type { CameraFootprint, RenderFrame, Scene, createScene } from '../../scene';
 import type { Quality } from '../../types';
@@ -35,7 +40,7 @@ import { negotiateDevice, probeWebGPUSupport, type GpuCaps } from './capability'
 import {
   STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv, type EnvPasses, type EnvTargets,
 } from './env-bridge-stub';
-import { FRAME_TIMER_RING, TIMER_SCOPES, createFrameTimer, percentile, type FrameTimer } from './frame-timer';
+import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { LEDGER_CAP, createGpuLedger } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
@@ -59,7 +64,21 @@ type Mats = ReturnType<typeof createMaterials>;
 export type EnvFactory = (mats: Mats, owner: Owner) => EnvPasses;
 type NodeClock = { update(): void };
 type Internals = { _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
-type GpuBackend = { get(object: object): { texture?: GPUTexture } };
+type GpuBackend = {
+  get(object: object): { texture?: GPUTexture };
+  /** three calls this with the descriptor of every pass it is about to begin (WebGPUBackend.js beginRender, beginCompute). */
+  initTimestampQuery(type: string, uid: unknown, descriptor: { timestampWrites?: GPURenderPassTimestampWrites }): void;
+  /** Ends the pass of a render call and submits its commands. */
+  finishRender(context: object): void;
+};
+/** three's node that owns a light's shadow map and draws it (ShadowNode.js). */
+type ShadowPass = { shadowMap: T.RenderTarget | null; updateShadow(frame: { renderer: T.WebGPURenderer; scene: T.Scene; camera: T.Camera }): void };
+type ShadowLight = T.DirectionalLight & { shadow: T.LightShadow & { shadowNode?: ShadowPass } };
+/** What a serial was, for the timing that comes back later: a frame of the app's loop, of a burst or of a batch. */
+const PACED = 0, BURST = 1, BATCH = 2;
+const FRAME_KINDS = ['paced', 'burst', 'batch'] as const;
+/** Simulated time a replayed frame advances the environment by. */
+const REPLAY_DT = 1 / 60;
 
 /** GPU bytes a window's meshes and textures occupy, from the CPU data that is uploaded as is. */
 function windowBytes(win: EnvWindow): number {
@@ -358,6 +377,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
 
     // --- Per-frame records, all reused.
     const envFrame = createEnvFrame(win, env, rig.camera), loads = createEmptyLoads(), kinetics = createEmptyKinetics();
+    // The publications carry the serial of the frame they are for, also while they are empty (before C2).
+    const rows = loads as { serial: number }, poses = kinetics as { serial: number };
     const creatureFrame: CreatureFrame = {
       dt: 0, elapsed: 0, selectedId: null, simRate: 0, playbackRate: 0, subTick: 0, camera: rig.camera, daylight: 1, rain: 0, highlightTroopId: null,
       layers: { labels: true, social: false, perception: false }, closeView: false, quality: 'high', shadowUpdate: true, aspect: 1, heroHint: -1,
@@ -375,36 +396,87 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // Probes: the picture's pass drawn with every frame, so its GPU time reads as a difference of two batches.
     const probe = { portrait: false };
 
-    // GPU times as they come back, for the HUD and the probes: the last 240 frames and their scopes.
-    const drained = new Float64Array(FRAME_TIMER_RING), drainedSerials = new Uint32Array(FRAME_TIMER_RING);
-    const drainedScopes = new Float64Array(FRAME_TIMER_RING * TIMER_SCOPES.length);
-    const times = new Float64Array(FRAME_TIMER_RING), timeSerials = new Uint32Array(FRAME_TIMER_RING);
-    const scopeTimes = new Float64Array(FRAME_TIMER_RING * TIMER_SCOPES.length);
-    let timeHead = 0, timeCount = 0, batchSerial = -1, batchMs = NaN;
+    // GPU times as they come back, for the HUD and the probes: the last 240 frames, their scopes and the CPU's side.
+    const SCOPES = TIMER_SCOPES.length, POST = POST_SCOPES.map(name => TIMER_SCOPES.indexOf(name));
+    const drained = createTimerFrames(FRAME_TIMER_RING), times = createTimerFrames(FRAME_TIMER_RING), timeCpu = new Float64Array(FRAME_TIMER_RING);
+    let timeHead = 0, timeCount = 0;
+    // What the scheduler knew when it handed a serial over, kept until that serial's GPU time comes back: the tier,
+    // the kind of frame, and how long the CPU took from the first command of steps 2 to 5 to the last submission.
+    const SENT = 256, sentSerial = new Float64Array(SENT).fill(-1), sentTier = new Uint8Array(SENT), sentKind = new Uint8Array(SENT), sentCpu = new Float64Array(SENT);
+    const TIERS = ['high', 'medium', 'low', 'smooth'] as const;
+    // A batch is one range over many frames: the start of its first frame to the end of its last.
+    let batchFirst = -1, batchLast = -1, batchStart = NaN, batchEnd = NaN;
+    // The probe's record: every frame that comes back while it is open, by serial. The HUD's ring forgets after 240.
+    type GpuLog = { from: number; serial: number[]; tier: string[]; kind: string[]; ms: number[]; busy: number[]; cpu: number[]; scopes: number[][]; opened: number; dropped: number };
+    let log: GpuLog | null = null;
     function collectTimes() {
-      const n = timer.drain(drained, drainedSerials, drainedScopes);
+      const n = timer.drain(drained);
       for (let i = 0; i < n; i++) {
-        // A batch is one range over many frames: its total is not a frame time and its scopes mean nothing.
-        if (drainedSerials[i] === batchSerial) { batchMs = drained[i]; continue; }
-        const w = (timeHead + timeCount) % FRAME_TIMER_RING;
+        const id = drained.serial[i], at = id % SENT, known = sentSerial[at] === id, kind = known ? sentKind[at] : PACED;
+        if (kind === BATCH) {
+          if (id === batchFirst) batchStart = drained.start[i];
+          if (id === batchLast) batchEnd = drained.end[i];
+          continue;
+        }
+        const w = (timeHead + timeCount) % FRAME_TIMER_RING, cpu = known ? sentCpu[at] : NaN;
         if (timeCount < FRAME_TIMER_RING) timeCount++; else timeHead = (timeHead + 1) % FRAME_TIMER_RING;
-        times[w] = drained[i]; timeSerials[w] = drainedSerials[i];
-        for (let j = 0; j < TIMER_SCOPES.length; j++) scopeTimes[w * TIMER_SCOPES.length + j] = drainedScopes[i * TIMER_SCOPES.length + j];
+        times.serial[w] = id; times.ms[w] = drained.ms[i]; times.busy[w] = drained.busy[i]; timeCpu[w] = cpu;
+        for (let j = 0; j < SCOPES; j++) times.scopes[w * SCOPES + j] = drained.scopes[i * SCOPES + j];
+        if (log && id >= log.from) {
+          log.serial.push(id); log.tier.push(TIERS[known ? sentTier[at] : 0]); log.kind.push(FRAME_KINDS[kind]);
+          log.ms.push(drained.ms[i]); log.busy.push(drained.busy[i]); log.cpu.push(cpu);
+          for (let j = 0; j < SCOPES; j++) log.scopes[j].push(drained.scopes[i * SCOPES + j]);
+        }
       }
     }
-    /** Median and nearest-rank p95 of the frames resolved since `since` (a serial), whole frame and per scope. Allocates: for probes. */
+    /**
+     * Median and nearest-rank p95 of the frames resolved since `since` (a serial): the whole frame (first pass to
+     * present), the part of it the GPU spent in passes, the gap that is left, the CPU's time to encode and submit it,
+     * the post chain (the sum of its scopes, frame by frame) and each scope. Allocates: for probes.
+     */
     function gpuTimes(since = 0) {
       collectTimes();
-      const frame: number[] = [], scopes = TIMER_SCOPES.map(() => [] as number[]);
+      const frame: number[] = [], busy: number[] = [], gap: number[] = [], cpu: number[] = [], post: number[] = [], scopes = TIMER_SCOPES.map(() => [] as number[]);
       for (let i = 0; i < timeCount; i++) {
         const r = (timeHead + i) % FRAME_TIMER_RING;
-        if (timeSerials[r] < since) continue;
-        frame.push(times[r]);
-        for (let j = 0; j < TIMER_SCOPES.length; j++) { const v = scopeTimes[r * TIMER_SCOPES.length + j]; if (!Number.isNaN(v)) scopes[j].push(v); }
+        if (times.serial[r] < since) continue;
+        frame.push(times.ms[r]); busy.push(times.busy[r]); gap.push(times.ms[r] - times.busy[r]);
+        if (!Number.isNaN(timeCpu[r])) cpu.push(timeCpu[r]);
+        let chain = 0;
+        for (let j = 0; j < SCOPES; j++) {
+          const v = times.scopes[r * SCOPES + j];
+          if (Number.isNaN(v)) continue;
+          scopes[j].push(v);
+          if (POST.includes(j)) chain += v;
+        }
+        post.push(chain);
       }
       const stat = (a: number[]) => { const f = Float64Array.from(a); return { n: a.length, p50: percentile(f, a.length, 0.5), p95: percentile(f, a.length, 0.95) }; };
-      return { status: timer.status, dropped: timer.dropped, frame: stat(frame), scopes: Object.fromEntries(TIMER_SCOPES.map((name, j) => [name, stat(scopes[j])])) };
+      return { status: timer.status, dropped: timer.dropped, frame: stat(frame), busy: stat(busy), gap: stat(gap), cpu: stat(cpu), post: stat(post),
+        scopes: Object.fromEntries(TIMER_SCOPES.map((name, j) => [name, stat(scopes[j])])) };
     }
+    /**
+     * Probe: keeps every frame handed over between start() and stop(), by serial, with its tier and kind. stop()
+     * waits for the frames still on the GPU. `opened` counts the timed frames handed over meanwhile and `dropped` the
+     * ones the timer lost, so what is missing is told apart from what was measured.
+     */
+    const gpuLog = {
+      start() {
+        collectTimes();
+        log = { from: serial + 1, serial: [], tier: [], kind: [], ms: [], busy: [], cpu: [], scopes: TIMER_SCOPES.map(() => []), opened: 0, dropped: timer.dropped };
+      },
+      async stop() {
+        const done = log;
+        if (!done || !device) return null;
+        await device.queue.onSubmittedWorkDone();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        collectTimes();
+        log = null;
+        return { status: timer.status, opened: done.opened, timed: done.serial.length, dropped: timer.dropped - done.dropped,
+          serial: done.serial, tier: done.tier, kind: done.kind, ms: done.ms, busy: done.busy, cpu: done.cpu,
+          scopes: Object.fromEntries(TIMER_SCOPES.map((name, j) => [name, done.scopes[j]])) };
+      },
+    };
 
     /** The GPU textures behind the scene slot. three creates them on first use and again after a resize. */
     function sceneTextures(): boolean {
@@ -414,8 +486,43 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       inputs.color = color; inputs.motion = motion; inputs.depth = depth;
       return true;
     }
-    /** Steps 3 to 5 for the state as it stands: shadows, the scene, the post chain. `stamp` is the serial the timer charges, or -1. */
-    function draw(reset: boolean, stamp: number) {
+    // Shadow maps the scheduler draws itself. three draws a light's map when it reaches the first surface that light
+    // falls on, early in the scene's encoding, and submits it there: the GPU then runs the map and waits for the CPU
+    // to encode the rest of the scene, about 4 ms in which the frame's range is open and nothing runs. Held back
+    // until the scene's own pass is about to be submitted (lateShadows, called from the backend's finishRender), the
+    // map is submitted next to the scene and the wait is gone. Its matrix is settled before the scene is encoded, so
+    // the scene samples the map with the projection the map is drawn with. ?shadows=early leaves three's order.
+    const deferShadows = flags.get('shadows') !== 'early';
+    const late: ShadowPass[] = [], shadowFrame = { renderer: null as unknown as T.WebGPURenderer, scene, camera: rig.camera as T.Camera };
+    let drawingLate = false;
+    function holdShadows() {
+      late.length = 0;
+      for (const object of scene.children) {
+        const light = object as ShadowLight;
+        const shadow = light.isLight && light.castShadow ? light.shadow : undefined, node = shadow?.shadowNode;
+        if (!shadow || !node) continue;
+        // three's own schedule twice: the map does not exist before the first material that reads it is built, and a
+        // new size replaces the texture, which has to happen before the scene's bind groups take it.
+        const map = node.shadowMap;
+        const ready = deferShadows && light.visible && !!map && map.width === shadow.mapSize.width && map.height === shadow.mapSize.height;
+        shadow.autoUpdate = !ready;
+        if (!ready) continue;
+        shadow.needsUpdate = false;
+        light.updateMatrixWorld(); light.target.updateMatrixWorld();
+        shadow.updateMatrices(light);
+        late.push(node);
+      }
+    }
+    function lateShadows() {
+      if (late.length === 0 || drawingLate || renderer!.getRenderTarget() !== sceneRT) return;
+      drawingLate = true;
+      shadowFrame.renderer = renderer!; shadowFrame.camera = rig.camera;
+      try { for (const node of late) node.updateShadow(shadowFrame); } finally { drawingLate = false; late.length = 0; }
+    }
+    /** The serial three's passes are stamped for, or -1 outside a timed frame. */
+    let timing = -1;
+    /** Steps 3 to 5 for the state as it stands: shadows, the scene, the post chain. */
+    function draw(reset: boolean) {
       const gpu = renderer!, camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
       // three switches a camera to the device's clip space on first use, which would discard the jitter below.
       const c = camera as T.Camera & { _reversedDepth?: boolean };
@@ -436,12 +543,49 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       clock!.update();
       passes.shadows(gpu, envFrame, drawCasters);
       passes.lighting(gpu, envFrame, targets);
+      holdShadows();
       gpu.render(scene, camera);
       passes.afterOpaque(gpu, envFrame, targets);
       camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
-      if (sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), stamp);
-      if (probe.portrait) portrait?.redraw();
+      if (sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), serial);
+      // The probe's extra picture is no part of the frame: it goes unstamped and shows in a batch's total.
+      if (probe.portrait) { const held = timing; timing = -1; portrait?.redraw(); timing = held; }
       phase = (phase + 1) % JITTER_PHASES;
+    }
+    /**
+     * Steps 2 to 5 for the frame record as it stands, as serial `serial`: the environment's compute, shadows, the
+     * scene and the post chain, timed as one range unless `timed` is false.
+     */
+    function present(reset: boolean, kind: number, timed = true) {
+      const at = serial % SENT, started = performance.now();
+      sentSerial[at] = serial; sentKind[at] = kind; sentTier[at] = smooth ? 3 : quality === 'high' ? 0 : quality === 'medium' ? 1 : 2;
+      if (timed) { timer.begin(serial); timing = serial; if (log && kind !== BATCH && timer.supported) log.opened++; }
+      try {
+        // 2 Before draw.
+        passes.compute(renderer!, envFrame, kinetics);
+        // 3 to 5: shadows, lighting, resolve.
+        draw(reset);
+      } finally { timing = -1; }
+      if (timed) timer.end(serial);
+      ledger.submit(serial);
+      passes.finish(serial);
+      sentCpu[at] = performance.now() - started;
+    }
+    /**
+     * A frame of a batch or a burst: the world and the camera as the last frame of the app's loop left them, and
+     * everything a frame does on the GPU done again under a serial of its own. The environment begins and computes,
+     * the row textures are uploaded, the node clock, the jitter and the history advance.
+     */
+    function replayFrame(kind: number, timed: boolean) {
+      const f = envFrame, p = post!.params;
+      f.serial = ++serial; f.dt = REPLAY_DT; f.elapsed += REPLAY_DT; f.cut = false; f.resetHistory = false;
+      rows.serial = serial; poses.serial = serial;
+      passes.begin(f, loads);
+      oldData.set(data);
+      previous.needsUpdate = true; bones.needsUpdate = true;
+      p.dt = REPLAY_DT; p.time = f.elapsed;
+      if (p.exposureMode === EXPOSURE_MODE.cut) p.exposureMode = EXPOSURE_MODE.adapt;
+      present(false, kind, timed);
     }
     // The stand-in draws its one shadow map inside three's render; a real adapter calls this once per cascade.
     function drawCasters() {}
@@ -503,6 +647,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       f.serial = ++serial; f.epoch = epoch; f.win = win; f.camera = camera; f.dt = dt; f.elapsed = frame.elapsed; f.simRate = frame.simRate;
       f.focusX = t.x; f.focusZ = t.z; f.width = sceneW; f.height = sceneH; f.smooth = smooth; f.farRTS = far;
       f.reducedMotion = reducedMotion?.matches === true; f.cut = cut; f.resetHistory = reset;
+      rows.serial = serial; poses.serial = serial;
       if (stub) {
         const low = T.MathUtils.smoothstep(env.sunDir.y, 0, 0.44), v = stub.view;
         v.focusY = t.y; v.perspective = perspective; v.eyeFar = (camera as T.PerspectiveCamera).far;
@@ -536,10 +681,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       } else mats.focus.value.w = 0;
       if (reset) { oldData.set(data); mats.lastWind.value.copy(mats.wind.value); }
 
-      // 2 Before draw.
-      passes.compute(renderer, f, kinetics);
-
-      // 3 to 5: shadows, lighting, resolve.
+      // What steps 3 to 5 develop the picture with.
       const night = 1 - T.MathUtils.clamp(env.daylight, 0, 1), flash = env.flash ?? 0, p = post.params;
       p.dt = dt; p.time = frame.elapsed;
       p.exposureBase = perspective ? EXPOSURE_BASE.perspective : EXPOSURE_BASE.strategy;
@@ -550,11 +692,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       p.tonemap = tonemap; p.flash = flash;
       const begin = perfNow();
       renderer.info.reset();
-      timer.begin(serial);
-      draw(reset, serial);
-      timer.end(serial);
-      ledger.submit(serial);
-      passes.finish(serial);
+      // 2 to 5: compute, shadows, lighting, resolve.
+      present(reset, PACED);
       assetPump.presented();
       updateFootprint();
       perfEnd('render', begin);
@@ -577,53 +716,44 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
 
     /**
-     * Draws the current state `n` times back to back and reports the GPU time of the whole batch from one timer range
-     * (wall time until the queue is empty when the device has no timestamps, marked UNVERIFIED).
+     * Replays the current state as `n` frames back to back (replayFrame) and reports the GPU time of the whole batch:
+     * from the first pass of its first frame to the present pass of its last, on the GPU's clock (wall time until the
+     * queue is empty when the device has no timestamps, marked UNVERIFIED).
      */
     async function batchMean(n: number) {
       if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !Number.isSafeInteger(n) || n < 1) return null;
       replay = true;
       try {
         await device.queue.onSubmittedWorkDone();
-        oldData.set(data);
-        previous.needsUpdate = true;
-        const before = renderer.info.render.calls, id = ++serial;
-        const t0 = performance.now();
-        batchSerial = id; batchMs = NaN;
-        timer.begin(id);
-        // Only the last frame is stamped: a frame's marks are kept for one frame's passes.
-        for (let i = 0; i < n; i++) draw(false, i === n - 1 ? id : -1);
-        timer.end(id);
-        ledger.submit(id);
+        collectTimes();
+        const before = renderer.info.render.calls, t0 = performance.now();
+        batchFirst = serial + 1; batchLast = serial + n; batchStart = batchEnd = NaN;
+        // Only the two ends are timed: four readbacks can be on their way at once, and the frames between need none.
+        for (let i = 0; i < n; i++) replayFrame(BATCH, i === 0 || i === n - 1);
         await device.queue.onSubmittedWorkDone();
         const wallMs = performance.now() - t0;
         const passesDrawn = renderer.info.render.calls - before;
-        for (let tries = 0; tries < 50 && timer.supported && Number.isNaN(batchMs); tries++) {
+        for (let tries = 0; tries < 50 && timer.supported && (Number.isNaN(batchStart) || Number.isNaN(batchEnd)); tries++) {
           await new Promise(resolve => setTimeout(resolve, 4));
           collectTimes();
         }
-        const gpuMs = batchMs, totalMs = Number.isNaN(gpuMs) ? wallMs : gpuMs;
+        const gpuMs = batchEnd - batchStart, totalMs = Number.isNaN(gpuMs) ? wallMs : gpuMs;
         return { frames: n, totalMs, meanMs: totalMs / n, wallMs, passes: passesDrawn, status: Number.isNaN(gpuMs) ? 'UNVERIFIED' as const : timer.status, valid: !disposed };
-      } finally { replay = false; last = performance.now(); }
+      } finally { replay = false; batchFirst = batchLast = -1; last = performance.now(); }
     }
     /**
-     * Probe: draws the current state `n` times with the GPU kept busy, each frame timed on its own (read the result
-     * with gpuTimes). Frames go out `group` at a time, three at most because the timer reads back four at once. One at a
-     * time keeps a frame's passes from sharing the GPU with the next frame's, which is what a per-pass time needs.
+     * Probe: replays the current state as `n` frames with the GPU kept busy, each frame timed on its own (read the
+     * result with gpuTimes or gpuLog). Frames go out `group` at a time, three at most because the timer reads back four
+     * at once. One at a time keeps a frame's passes from sharing the GPU with the next frame's, which is what a
+     * per-pass time needs.
      */
     async function burst(n: number, group = 1) {
       if (!renderer || !post || !device || first || replay || sizeDirty || windowOff || !Number.isSafeInteger(n) || n < 1) return false;
       group = Math.min(3, Math.max(1, group | 0));
       replay = true;
       try {
-        oldData.set(data);
-        previous.needsUpdate = true;
         for (let i = 0; i < n; i++) {
-          const id = ++serial;
-          timer.begin(id);
-          draw(false, id);
-          timer.end(id);
-          ledger.submit(id);
+          replayFrame(BURST, true);
           if (i % group === group - 1) { await device.queue.onSubmittedWorkDone(); collectTimes(); }
         }
         await device.queue.onSubmittedWorkDone();
@@ -675,6 +805,16 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (!context) throw new Error('No WebGPU canvas context');
       context.configure({ device, format, alphaMode: 'opaque', usage: 0x10 | 0x01 }); // RENDER_ATTACHMENT | COPY_SRC
       const frameTimer = createFrameTimer(device, ledger);
+      // three's own passes carry the frame's marks too: the shadow maps and the scene are where a frame's GPU work
+      // begins. three asks its backend for a pass's timestamp writes and gets none (it is not tracking); here it gets
+      // the frame timer's. The field is set on every call because three keeps its descriptors.
+      const backend = gpu.backend as unknown as GpuBackend;
+      backend.initTimestampQuery = (type, _uid, descriptor) => {
+        descriptor.timestampWrites = timing < 0 ? undefined
+          : timer.stamp(type === 'compute' ? 'env' : gpu.getRenderTarget() === sceneRT ? 'scene' : 'shadow', timing, true);
+      };
+      const finishRender = backend.finishRender.bind(backend);
+      backend.finishRender = context => { lateShadows(); finishRender(context); };
       const wanted = flags.get('history') as HistoryKind | null;
       const chain = await createPost(device, ledger, frameTimer, { format, kind: wanted === 'rg11b10' || wanted === 'fp16' || wanted === 'rgb9e5' ? wanted : DEFAULT_HISTORY });
       if (disposed) { chain.dispose(); frameTimer.dispose(); gpu.dispose(); return; }
@@ -683,7 +823,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       portrait = createGpuPortrait({ renderer: gpu, scene, bind: bindPortrait, reserve: bytes => ledger.reserve('portrait', bytes, 'char'),
         shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
       resize();
-      Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, gpuTimes, portrait, probe,
+      Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, gpuTimes, gpuLog, portrait, probe,
         frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
         setHistory: async (kind: HistoryKind) => { const ok = await chain.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; } });
     }

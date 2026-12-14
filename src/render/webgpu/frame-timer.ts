@@ -1,52 +1,89 @@
-// GPU frame timer: for each frame serial, the GPU time from its first command to its last, and the time of each pass
-// that is timed on its own. Results come back through mapped buffers some frames later; nothing in a frame waits on
-// them.
+// GPU frame timer: for each frame serial, the GPU time from the start of its first pass to the end of its last, how
+// much of that the GPU spent in passes, and the time of each group of passes (a scope). Results come back through
+// mapped buffers some frames later; nothing in a frame waits on them.
+//
+// The timer submits no pass of its own. Every mark rides on a pass the frame draws anyway (stamp), so a frame begins
+// with its first real GPU work. A marker pass submitted ahead of the frame would run at once, while the CPU is still
+// encoding the frame's commands, and that wait would be counted as GPU time.
 //
 // What a timestamp means depends on the GPU. A tile-based one (Apple's) runs the vertex work of every render pass
 // early, pixel work and compute work side by side, and passes that do not depend on each other in any order.
 // Measured on it:
-//  - a pass with no draw and no dispatch records nothing (zero),
+//  - a pass with no draw and no dispatch records nothing: its queries keep what an older frame left in them,
 //  - the start of a render pass is the start of its vertex work, long before its pixels,
 //  - a compute pass starts when everything it reads is finished, and ends when it really ends,
 //  - a render pass ends when its last pixel is written, which is after everything it reads.
-// So the timer takes the end of render passes and both ends of compute passes, carried by the caller's own passes
-// (stamp), and never assumes that marks come back in the order they were encoded:
+// So a pass is stamped at both ends where its start means something (a frame's first passes, and compute passes) and
+// at its end alone otherwise, and marks are never assumed to come back in the order they were encoded:
 //  - the frame is the span from its earliest mark to its latest,
-//  - walking the marks in encoding order, a stamped pass is charged the time by which it moved the latest mark so
-//    far. Work that overlaps earlier work is free, so the scopes of a frame never add up to more than the frame.
-// A frame's last pass must be stamped: a marker submitted after it would not wait for it.
+//  - passes are walked by the time they ended. Each is charged the time it added after everything that ended before
+//    it, counted from its own start when that is known and later. Work that overlaps earlier work is free, so the
+//    scopes of a frame add up to its busy time and never to more than the frame,
+//  - what is left of the span is the gap: the GPU had nothing stamped to run. Between two submissions of one frame
+//    that is the time the CPU took to hand over the next one.
 //
 // Without the timestamp-query feature there is no GPU clock: `supported` is false, every call is a no-op and the
 // status reads UNVERIFIED. Wall-clock numbers must not be reported as GPU percentiles in that case.
 import type { GpuLedger } from './ledger';
 
-export const TIMER_SCOPES = ['skin', 'taau', 'exposure', 'bloom', 'present'] as const;
+/**
+ * env: the environment's compute passes. shadow: shadow maps. scene: the scene slot. skin: the creature layer's own
+ * GPU work. The last four are the post chain.
+ */
+export const TIMER_SCOPES = ['env', 'shadow', 'scene', 'skin', 'taau', 'exposure', 'bloom', 'present'] as const;
 export type TimerScope = (typeof TIMER_SCOPES)[number];
-/** Frames kept: both the GPU query ring and the resolved results. */
+/** The post chain's scopes: their sum per frame is what the post budget is held to. */
+export const POST_SCOPES: readonly TimerScope[] = ['taau', 'exposure', 'bloom', 'present'];
+/** Resolved frames kept until they are drained. */
 export const FRAME_TIMER_RING = 240;
-/** Timestamps per serial: the begin and end markers and fourteen for stamped passes (one per render pass, two per compute pass). */
-const MARKS = 16, MARK_BYTES = MARKS * 8, POOL = 4, START = 253, BEGIN = 254, END = 255;
+/** Timestamps a frame may claim (two for a pass stamped at both ends), and frames whose queries exist at once. */
+export const FRAME_TIMER_MARKS = 64;
+const MARKS = FRAME_TIMER_MARKS, SLOTS = 64, MARK_BYTES = MARKS * 8, POOL = 4, START = 255;
+/** A span longer than this is a stall or a clock that was reset, not a frame time: the frame is counted as dropped. */
+const LONGEST_NS = 1e9;
+
+/** Resolved frames, as parallel arrays: createTimerFrames makes them, FrameTimer.drain fills them. */
+export interface TimerFrames {
+  readonly serial: Uint32Array;
+  /** First mark to last, in ms. */
+  readonly ms: Float64Array;
+  /** The part of it spent in stamped passes, in ms. `ms - busy` is the gap. */
+  readonly busy: Float64Array;
+  /** First and last mark on the GPU's clock, in ms from the timer's first mark: frames of one timer can be compared. */
+  readonly start: Float64Array;
+  readonly end: Float64Array;
+  /** TIMER_SCOPES.length values per frame, in ms; NaN where the frame stamped nothing of that scope. */
+  readonly scopes: Float64Array;
+}
+export function createTimerFrames(capacity: number): TimerFrames {
+  return {
+    serial: new Uint32Array(capacity), ms: new Float64Array(capacity), busy: new Float64Array(capacity),
+    start: new Float64Array(capacity), end: new Float64Array(capacity), scopes: new Float64Array(capacity * TIMER_SCOPES.length),
+  };
+}
 
 export interface FrameTimer {
   /** False without timestamp-query: GPU percentiles are UNVERIFIED. */
   readonly supported: boolean;
   readonly status: 'timestamp-query' | 'UNVERIFIED';
-  /** Before the first pass of the serial. */
+  /** Opens the serial for marks. Submits nothing. */
   begin(serial: number): void;
   /** After the last pass of the serial has been submitted. Starts the readback; never waits for it. */
   end(serial: number): void;
   /**
    * Times the pass the caller is about to begin as part of `name`: put the result in that pass descriptor's
-   * `timestampWrites`. `compute` says which kind of pass it is. Stamp the last pass of a scope that spans several.
-   * Undefined without the feature or when the frame has no mark left: begin the pass without.
+   * `timestampWrites`. `both` stamps the start of the pass as well as its end: for a compute pass, and for a render
+   * pass that may be the first work of the frame. Stamp the last pass of a scope that spans several.
+   * Undefined without the feature, for a serial that is not open, or when the frame has no mark left: begin the pass
+   * without.
    */
-  stamp(name: TimerScope, serial: number, compute?: boolean): GPURenderPassTimestampWrites | undefined;
+  stamp(name: TimerScope, serial: number, both?: boolean): GPURenderPassTimestampWrites | undefined;
+  /** Copies resolved frames, oldest first, into `out`; returns how many. Each result is handed out once. */
+  drain(out: TimerFrames): number;
   /**
-   * Copies resolved whole-frame ranges, oldest first, into `out` (ms) and `serials`; returns how many. Each result is
-   * handed out once. With `scopes` (5 per frame, in TIMER_SCOPES order) the per-scope ms too, NaN where unmarked.
+   * Frames that were opened and stamped and whose timing was lost: no free readback buffer, more passes than marks,
+   * no mark of its own, no start (its first work was stamped at the end only), or a span past one second.
    */
-  drain(out: Float64Array, serials: Uint32Array, scopes?: Float64Array): number;
-  /** Frames whose timing was lost: no free readback buffer, a rewound clock, a marker that recorded nothing, or a stamp past the last mark. */
   readonly dropped: number;
   dispose(): void;
 }
@@ -57,81 +94,82 @@ const NONE: FrameTimer = {
 };
 
 /** Bytes the timer holds on the GPU: the query set, one frame of resolved marks and the readback pool. */
-export const FRAME_TIMER_BYTES = FRAME_TIMER_RING * MARK_BYTES + MARK_BYTES + POOL * MARK_BYTES;
+export const FRAME_TIMER_BYTES = SLOTS * MARK_BYTES + MARK_BYTES + POOL * MARK_BYTES;
 
 export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: GpuLedger | null): FrameTimer {
   if (!device || !device.features.has('timestamp-query')) return NONE;
   if (ledger && !ledger.reserve('frame-timer', FRAME_TIMER_BYTES, 'core')) return NONE;
-  const querySet = device.createQuerySet({ type: 'timestamp', count: FRAME_TIMER_RING * MARKS });
+  const querySet = device.createQuerySet({ type: 'timestamp', count: SLOTS * MARKS });
   // One frame of resolved marks, always at offset 0 (a resolve offset must be a multiple of 256): each frame's copy
   // into its readback buffer is encoded right after its resolve, so the next frame is free to overwrite it.
   const resolve = device.createBuffer({ size: MARK_BYTES, usage: 0x0200 | 0x0004 }); // QUERY_RESOLVE | COPY_SRC
-  // The begin and end markers dispatch one invocation of nothing: a pass that does no work records no time.
-  const marker = device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code: '@compute @workgroup_size(1) fn main() {}' }), entryPoint: 'main' } });
-  // Per ring slot: which serial it holds, how many marks were claimed and what each mark is.
-  const slotSerial = new Float64Array(FRAME_TIMER_RING).fill(-1), slotMarks = new Uint8Array(FRAME_TIMER_RING);
-  const kinds = new Uint8Array(FRAME_TIMER_RING * MARKS);
-  // Resolved results, a ring of the same length.
-  const frameMs = new Float64Array(FRAME_TIMER_RING), frameSerial = new Uint32Array(FRAME_TIMER_RING);
-  const scopeMs = new Float64Array(FRAME_TIMER_RING * TIMER_SCOPES.length);
-  let head = 0, count = 0, slot = -1, dropped = 0, disposed = false;
+  // The open slot: which serial it holds, how many marks were claimed, what each mark is, and whether a pass went
+  // without.
+  const kinds = new Uint8Array(MARKS);
+  let slot = -1, open = -1, marks = 0, short = false;
+  // Resolved results.
+  const frames = createTimerFrames(FRAME_TIMER_RING);
+  let head = 0, count = 0, dropped = 0, disposed = false, epoch = -1;
+  // Start of the last frame that resolved. A mark from before it is not this frame's: it is what a pass that did no
+  // work left untouched in a query an older frame wrote.
+  let floor = 0;
 
-  const write = { querySet, beginningOfPassWriteIndex: 0 };
-  const pass = { timestampWrites: write };
-  // One descriptor per mark of a frame and per kind of pass, so several passes of one encoder can each carry theirs.
-  const renderStamps = Array.from({ length: MARKS }, () => ({ querySet, endOfPassWriteIndex: 0 }));
-  const computeStamps = Array.from({ length: MARKS }, () => ({ querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 0 }));
-  /** Claims the next `n` queries of the frame, the last of them of `kind`; -1 when the frame is not open or is full. */
-  function claim(kind: number, serial: number, n: number): number {
-    if (slot < 0 || slotSerial[slot] !== serial) return -1;
-    const at = slotMarks[slot], base = slot * MARKS;
-    // The last query of a slot is kept for the end marker, and a frame is closed once it has one.
-    if (at + n > (kind === END ? MARKS : MARKS - 1) || (at > 0 && kinds[base + at - 1] === END)) return -1;
-    for (let i = 0; i < n - 1; i++) kinds[base + at + i] = START;
-    kinds[base + at + n - 1] = kind;
-    slotMarks[slot] = at + n;
-    return at;
-  }
-  function mark(kind: number, serial: number): GPUCommandEncoder | null {
-    const at = claim(kind, serial, 1);
-    if (at < 0) return null;
-    write.beginningOfPassWriteIndex = slot * MARKS + at;
-    const encoder = device!.createCommandEncoder();
-    const p = encoder.beginComputePass(pass);
-    p.setPipeline(marker); p.dispatchWorkgroups(1); p.end();
-    return encoder;
-  }
+  // One descriptor per mark of a frame and per kind of stamp, so several passes of one encoder can each carry theirs.
+  const ends = Array.from({ length: MARKS }, () => ({ querySet, endOfPassWriteIndex: 0 }));
+  const pairs = Array.from({ length: MARKS }, () => ({ querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 0 }));
+  // Scratch of one resolve: the passes of the frame, and the order they ended in.
+  const begun = new Float64Array(MARKS), ended = new Float64Array(MARKS), scope = new Uint8Array(MARKS), order = new Uint8Array(MARKS);
 
   const pool = Array.from({ length: POOL }, () => {
     const buffer = device.createBuffer({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); // MAP_READ | COPY_DST
-    const entry = { buffer, busy: false, slot: 0, serial: 0, marks: 0,
+    const entry = { buffer, busy: false, serial: 0, marks: 0, kinds: new Uint8Array(MARKS),
       mapped() {
         if (disposed) return;
-        const n = entry.marks, at = entry.slot * MARKS;
-        const t = new BigUint64Array(entry.buffer.getMappedRange(0, n * 8));
-        const first = t[0], last = t[n - 1];
-        // A marker that recorded nothing, or a clock a device reset rewound: such a frame has no meaning.
-        if (first === 0n || last === 0n || last < first) dropped++;
-        else {
+        const n = entry.marks;
+        // Nanoseconds as two words each: a double holds them exactly, and no BigInt is made per mark.
+        const words = new Uint32Array(entry.buffer.getMappedRange(0, n * 8));
+        const at = (k: number) => words[k * 2 + 1] * 4294967296 + words[k * 2];
+        let lo = Infinity, hi = 0, passes = 0, any = false, opened = false;
+        for (let k = 0; k < n; k++) {
+          const v = at(k);
+          if (v > 0) any = true;
+          if (v <= floor) continue;
+          // The frame starts at its earliest mark, and only the start of a pass says when work began.
+          if (v < lo) { lo = v; opened = entry.kinds[k] === START; }
+          else if (v === lo && entry.kinds[k] === START) opened = true;
+          if (v > hi) hi = v;
+          if (entry.kinds[k] === START) continue;
+          // A pass that recorded its end did its work. Its start counts when it was stamped and is this frame's.
+          const b = k > 0 && entry.kinds[k - 1] === START ? at(k - 1) : 0;
+          begun[passes] = b > floor ? b : 0; ended[passes] = v; scope[passes] = entry.kinds[k];
+          // Insertion by end time: a frame has a few dozen passes at most.
+          let i = passes++;
+          for (; i > 0 && ended[order[i - 1]] > v; i--) order[i] = order[i - 1];
+          order[i] = passes - 1;
+        }
+        if (hi === 0 || !opened || hi - lo > LONGEST_NS) {
+          dropped++;
+          // Marks, and none of them after the last frame: the clock went back (a device reset). Start over from it.
+          if (any) floor = 0;
+        } else {
+          floor = lo;
+          if (epoch < 0) epoch = lo;
           const w = (head + count) % FRAME_TIMER_RING;
           if (count < FRAME_TIMER_RING) count++; else head = (head + 1) % FRAME_TIMER_RING;
           const row = w * TIMER_SCOPES.length;
-          scopeMs.fill(NaN, row, row + TIMER_SCOPES.length);
-          let lo = first, hi = first;
-          for (let k = 1; k < n; k++) {
-            const v = t[k], kind = kinds[at + k];
-            // A stamp whose pass was never begun, or did no work.
-            if (v === 0n) continue;
-            if (v < lo) lo = v;
-            if (kind < TIMER_SCOPES.length) {
-              // A scope stamped twice in one frame is the sum of its two stretches.
-              const ms = v > hi ? Number(v - hi) / 1e6 : 0;
-              scopeMs[row + kind] = Number.isNaN(scopeMs[row + kind]) ? ms : scopeMs[row + kind] + ms;
-            }
-            if (v > hi) hi = v;
+          frames.scopes.fill(NaN, row, row + TIMER_SCOPES.length);
+          let done = lo, busy = 0;
+          for (let i = 0; i < passes; i++) {
+            const p = order[i];
+            if (begun[p] > done) done = begun[p];
+            // A scope stamped twice in one frame is the sum of its stretches.
+            const added = ended[p] > done ? (ended[p] - done) / 1e6 : 0, cell = row + scope[p];
+            frames.scopes[cell] = Number.isNaN(frames.scopes[cell]) ? added : frames.scopes[cell] + added;
+            busy += added;
+            if (ended[p] > done) done = ended[p];
           }
-          frameMs[w] = Number(hi - lo) / 1e6;
-          frameSerial[w] = entry.serial;
+          frames.serial[w] = entry.serial; frames.ms[w] = (hi - lo) / 1e6; frames.busy[w] = busy;
+          frames.start[w] = (lo - epoch) / 1e6; frames.end[w] = (hi - epoch) / 1e6;
         }
         entry.buffer.unmap();
         entry.busy = false;
@@ -146,38 +184,43 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
     get dropped() { return dropped; },
     begin(serial) {
       if (disposed) return;
-      slot = (slot + 1) % FRAME_TIMER_RING;
-      slotSerial[slot] = serial; slotMarks[slot] = 0;
-      const encoder = mark(BEGIN, serial);
-      if (encoder) device.queue.submit([encoder.finish()]);
+      slot = (slot + 1) % SLOTS;
+      open = serial; marks = 0; short = false;
     },
-    stamp(name, serial, compute = false) {
-      if (disposed) return undefined;
-      const at = claim(TIMER_SCOPES.indexOf(name), serial, compute ? 2 : 1);
-      if (at < 0) { if (slot >= 0 && slotSerial[slot] === serial) dropped++; return undefined; }
+    stamp(name, serial, both = false) {
+      if (disposed || serial !== open) return undefined;
+      const n = both ? 2 : 1, at = marks;
+      if (at + n > MARKS) { short = true; return undefined; }
+      if (both) kinds[at] = START;
+      kinds[at + n - 1] = TIMER_SCOPES.indexOf(name);
+      marks = at + n;
       const index = slot * MARKS + at;
-      if (!compute) { renderStamps[at].endOfPassWriteIndex = index; return renderStamps[at]; }
-      computeStamps[at].beginningOfPassWriteIndex = index; computeStamps[at].endOfPassWriteIndex = index + 1;
-      return computeStamps[at];
+      if (!both) { ends[at].endOfPassWriteIndex = index; return ends[at]; }
+      pairs[at].beginningOfPassWriteIndex = index; pairs[at].endOfPassWriteIndex = index + 1;
+      return pairs[at];
     },
     end(serial) {
-      if (disposed) return;
-      const encoder = mark(END, serial);
-      if (!encoder) return;
-      const free = pool.find(p => !p.busy), n = slotMarks[slot];
-      if (!free) { device.queue.submit([encoder.finish()]); dropped++; return; }
+      if (disposed || serial !== open) return;
+      open = -1;
+      // A frame that stamped nothing has nothing to measure.
+      if (marks === 0) return;
+      const free = short ? undefined : pool.find(p => !p.busy), n = marks;
+      // A pass went without its mark, or four readbacks are still on their way: this frame is not measured.
+      if (!free) { dropped++; return; }
+      const encoder = device.createCommandEncoder();
       encoder.resolveQuerySet(querySet, slot * MARKS, n, resolve, 0);
       encoder.copyBufferToBuffer(resolve, 0, free.buffer, 0, n * 8);
       device.queue.submit([encoder.finish()]);
-      free.busy = true; free.slot = slot; free.serial = serial; free.marks = n;
+      free.busy = true; free.serial = serial; free.marks = n; free.kinds.set(kinds);
       free.buffer.mapAsync(0x0001, 0, n * 8).then(free.mapped, free.failed);
     },
-    drain(out, serials, scopes) {
-      const n = Math.min(count, out.length, serials.length, scopes ? Math.floor(scopes.length / TIMER_SCOPES.length) : count);
+    drain(out) {
+      const n = Math.min(count, out.serial.length), S = TIMER_SCOPES.length;
       for (let i = 0; i < n; i++) {
         const r = (head + i) % FRAME_TIMER_RING;
-        out[i] = frameMs[r]; serials[i] = frameSerial[r];
-        if (scopes) for (let j = 0; j < TIMER_SCOPES.length; j++) scopes[i * TIMER_SCOPES.length + j] = scopeMs[r * TIMER_SCOPES.length + j];
+        out.serial[i] = frames.serial[r]; out.ms[i] = frames.ms[r]; out.busy[i] = frames.busy[r];
+        out.start[i] = frames.start[r]; out.end[i] = frames.end[r];
+        for (let j = 0; j < S; j++) out.scopes[i * S + j] = frames.scopes[r * S + j];
       }
       head = (head + n) % FRAME_TIMER_RING; count -= n;
       return n;
