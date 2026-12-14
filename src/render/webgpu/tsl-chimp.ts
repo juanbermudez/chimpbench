@@ -629,9 +629,10 @@ function skinned(rows: T.Texture) {
   return { map, slot, regA, regB, regC, indices, weights, bones, p2, p3, p6, raise, bind, world, normal };
 }
 
-function shaded(rows: T.Texture, previous: T.Texture, light: LightBridge, look: ChimpLook, shell: boolean, smooth: boolean) {
+/** `previous` null: a still, for a target that keeps no motion (the portrait). The vertex stage then skins once. */
+function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge, look: ChimpLook, shell: boolean, smooth: boolean) {
   const m = new T.NodeMaterial();
-  m.name = shell ? 'chimp-shell' : 'chimp-body';
+  m.name = shell ? 'chimp-shell' : previous ? 'chimp-body' : 'chimp-still';
   m.fog = false; // the bridge's air() below is the only fog
   const tag = shell ? 'Shell' : 'Body';
   const vA = varyingProperty('vec4', `vChimp${tag}A`), vB = varyingProperty('vec4', `vChimp${tag}B`), vC = varyingProperty('vec4', `vChimp${tag}C`);
@@ -651,9 +652,11 @@ function shaded(rows: T.Texture, previous: T.Texture, light: LightBridge, look: 
       layer = attribute('aShell', 'float');
       world = s.world.add(s.normal.mul(shellReach(layer, stroke.w, s.regA, s.p2, s.raise.y, wet, s.bones) as unknown as F1)).toVar();
     }
-    // Where this vertex was last frame: last frame's bones on this frame's raised bind position.
-    const before = skinMatrix(texture(previous), s.slot, s.indices, s.weights) as unknown as M4;
-    vOld.assign(before.mul(vec4(s.bind, 1)).xyz.add(world.sub(s.world)));
+    if (previous) {
+      // Where this vertex was last frame: last frame's bones on this frame's raised bind position.
+      const before = skinMatrix(texture(previous), s.slot, s.indices, s.weights) as unknown as M4;
+      vOld.assign(before.mul(vec4(s.bind, 1)).xyz.add(world.sub(s.world)));
+    }
     normalLocal.assign(s.normal);
     vA.assign(s.regA); vB.assign(s.regB); vC.assign(s.regC);
     vBind.assign(vec4(positionGeometry, attribute('aLodFade', 'float')));
@@ -679,7 +682,7 @@ function shaded(rows: T.Texture, previous: T.Texture, light: LightBridge, look: 
   })() as unknown as V4).toVar();
   const air = light.air(positionWorld);
   m.outputNode = vec4(lit.rgb.mul(air.a.oneMinus()).add(air.rgb), 1);
-  m.mrtNode = mrt({ motionDepth: sceneOutputs({ previousWorldPosition: vOld, reactive: lit.a }) });
+  if (previous) m.mrtNode = mrt({ motionDepth: sceneOutputs({ previousWorldPosition: vOld, reactive: lit.a }) });
   return m;
 }
 
@@ -743,6 +746,11 @@ export function createChimpMaterials(rows: T.Texture, previous: T.Texture, light
   const body = shaded(rows, previous, light, look, false, smooth), shell = shaded(rows, previous, light, look, true, smooth);
   const shadow = caster(rows), xrayFill = silhouette(rows, xray, false), xrayLine = silhouette(rows, xray, true);
   return { body, shell, shadow, xrayFill, xrayLine, dispose() { for (const m of [body, shell, shadow, xrayFill, xrayLine]) m.dispose(); } };
+}
+
+/** The body as a still: the same surface with no motion output, for the UI's picture (webgpu-portrait.ts). */
+export function createChimpStill(rows: T.Texture, light: LightBridge, look: ChimpLook): T.NodeMaterial {
+  return shaded(rows, null, light, look, false, false);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

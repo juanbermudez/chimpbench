@@ -39,10 +39,11 @@ import { FRAME_TIMER_RING, TIMER_SCOPES, createFrameTimer, percentile, type Fram
 import { LEDGER_CAP, createGpuLedger } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
-import { createBodyPacker, createChimpMaterials, type ChimpMaterials } from './tsl-chimp';
+import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from './webgpu-field';
+import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
 import { EXPOSURE_MODE, EXPOSURE_RANGE, createPost, createSceneMRT, motionMatrices, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
 /** Internal pixels per CSS pixel before the temporal upscale: 1920×1200 into 2880×1800 at High, 1440×900 at Smooth. */
@@ -189,6 +190,14 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // Everything else the layer draws: props, nests, remains, colobus and the overlays. The stand-in's shadow camera
     // draws layer 1; a real adapter draws casters itself.
     const aux = createAuxActors(actors, passes.light, stub ? 1 : null, bytes => ledger.reserve('actors-aux', bytes, 'char'));
+    // The UI's picture of one animal (webgpu-portrait.ts): the layer's portrait instance with a still of the body, lit
+    // for a view of its own. Both exist from the first request on.
+    let portrait: GpuPortrait | null = null, still: T.NodeMaterial | null = null;
+    function bindPortrait(mesh: T.Mesh): boolean {
+      still ??= owner.own(createChimpStill(bones, portraitLight(passes.light), look!.look));
+      if (mesh.material !== still) mesh.material = still;
+      return packer.bind(mesh);
+    }
     /**
      * After the creature layer's update, every frame: its meshes get this renderer's materials. Finer levels and the
      * close-up model arrive later, and the shells move to a finer level's buffers when one does.
@@ -351,7 +360,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const fixedExposure = flags.get('exposure') === 'fixed', tonemap = flags.get('tonemap') === 'neutral' ? 'neutral' : 'agx';
     const pace = createPace(), lastEye = new T.Vector3(), lastRotation = new T.Quaternion();
     let last = performance.now(), first = true, replay = false, lastCamera = rig.camera;
-    let serial = 0, phase = 0, steady = 0, far = false, fence = false, retired = -1;
+    let serial = 0, phase = 0, steady = 0, far = false, fence = false, retired = -1, frameEma = 1 / 60;
+    // Probes: the picture's pass drawn with every frame, so its GPU time reads as a difference of two batches.
+    const probe = { portrait: false };
 
     // GPU times as they come back, for the HUD and the probes: the last 240 frames and their scopes.
     const drained = new Float64Array(FRAME_TIMER_RING), drainedSerials = new Uint32Array(FRAME_TIMER_RING);
@@ -418,6 +429,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       passes.afterOpaque(gpu, envFrame, targets);
       camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
       if (sceneTextures()) post!.render(inputs, context!.getCurrentTexture().createView(), stamp);
+      if (probe.portrait) portrait?.redraw();
       phase = (phase + 1) % JITTER_PHASES;
     }
     // The stand-in draws its one shadow map inside three's render; a real adapter calls this once per cascade.
@@ -448,8 +460,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       rig.update(dt, frame.elapsed, selected, frame.simRate);
       const camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
       const t = rig.target;
+      let swapping = false;
       if (swap) {
         if (nextWindowOrigin(win.origin, t.x, t.z, world.size / 2, nextOrigin)) swap.request(nextOrigin[0], nextOrigin[1]);
+        swapping = swap.pending;
         const next = swap.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
         if (next) commitWindow(next);
       }
@@ -539,6 +553,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       diagnostics.triangles = info.triangles;
       diagnostics.points = info.points;
       diagnostics.fps += (1000 / Math.max(1, elapsed) - diagnostics.fps) * 0.1;
+      frameEma += (Math.min(elapsed / 1000, 0.1) - frameEma) * 0.1;
+      // The UI's picture, once the frame is out: never next to a swap slice or an upload.
+      portrait?.render(creatures, now, !swapping && !assets.uploaded);
     }
 
     /**
@@ -644,8 +661,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const chain = await createPost(device, ledger, frameTimer, { format, kind: wanted === 'rg11b10' || wanted === 'fp16' || wanted === 'rgb9e5' ? wanted : DEFAULT_HISTORY });
       if (disposed) { chain.dispose(); frameTimer.dispose(); gpu.dispose(); return; }
       timer = frameTimer; post = chain; renderer = gpu;
+      const keyLight = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
+      portrait = createGpuPortrait({ renderer: gpu, scene, bind: bindPortrait, reserve: bytes => ledger.reserve('portrait', bytes, 'char'),
+        shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
       resize();
-      Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, gpuTimes,
+      Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, gpuTimes, portrait, probe,
         frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
         setHistory: async (kind: HistoryKind) => { const ok = await chain.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; } });
     }
@@ -675,13 +695,16 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       getFootprint: () => footprint,
       cineSubject: () => rig.shotSubject,
       drawnAct: (id, out) => creatures.drawnAct?.(id, out) ?? false,
-      portrait: { request: () => false },
+      // As on WebGL2: no picture at the lowest quality or in the cinematic view, and a refresh waits while frames run long.
+      portrait: { request: (id, canvas, refresh = false) => !!portrait && !!creatures.portrait && quality !== 'low' && rig.mode !== 'cinematic'
+        && !(refresh && frameEma > 0.024) && portrait.request(id, canvas) },
       dispose() {
         if (disposed) return;
         disposed = true;
         swap?.cancel();
         // The creature layer gets its own materials back before it is disposed with the rest.
         aux.dispose();
+        portrait?.dispose();
         field?.dispose(win);
         post?.dispose();
         timer.dispose();

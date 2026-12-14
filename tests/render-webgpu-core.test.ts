@@ -1,7 +1,16 @@
 // The WebGPU core that runs without a GPU: device negotiation, the memory ledger and its rows, the frame timer's
-// bookkeeping (against a scripted device), and the time-sliced field window swap.
+// bookkeeping (against a scripted device), the time-sliced field window swap, and the UI picture's scheduling,
+// framing and development (against a scripted renderer, held to the WebGL2 picture).
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
+import * as T from 'three/webgpu';
+import { PORTRAIT_LAYER, PORTRAIT_SIZE, createPortrait, type PortraitSubject } from '../src/render/creatures/portrait';
+import type { LightBridge } from '../src/render/webgpu/env-bridge-stub';
+import {
+  PORTRAIT_BYTES, PORTRAIT_INTERVAL_MS, PORTRAIT_READBACK_BYTES, PORTRAIT_ROW, createGpuPortrait, developPortrait, framePortrait, portraitLight,
+  type PortraitRenderer,
+} from '../src/render/webgpu/webgpu-portrait';
 import {
   CORE_OPTIONAL, EXTRA_OPTIONAL, REQUIRED_LIMITS, checkLimits, negotiateDevice, planFeatures,
 } from '../src/render/webgpu/capability';
@@ -607,4 +616,300 @@ test('an added plateau is a run the reference does not have, where the reference
   const flat = row(() => 50);
   assert.deepEqual(compareDisplayCodes(flat, flat, W, 1, new Float64Array(256)), { plateaus: 0, longest: 0, runs: 0 });
   assert.equal(HISTORY_FIXTURE.plateau, 4);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// webgpu-portrait.ts
+
+const PN = PORTRAIT_SIZE;
+/** A canvas as far as a picture needs one: its size, its hidden flag, and the bytes last put into it. */
+function fakeCanvas() {
+  const canvas = { width: 0, height: 0, hidden: true, dataset: {} as Record<string, string>, put: null as Uint8ClampedArray | null,
+    getContext: () => ({
+      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+      putImageData: (image: { data: Uint8ClampedArray }) => { canvas.put = image.data.slice(); },
+    }) };
+  return canvas;
+}
+const asCanvas = (c: ReturnType<typeof fakeCanvas>) => c as unknown as HTMLCanvasElement;
+/** A deterministic picture, top row first: an animal (dark fur, a lighter face, a soft edge) on nothing. */
+function picture(x: number, y: number): [number, number, number, number] {
+  const dx = (x - 88) / 70, dy = (y - 96) / 80, d = Math.hypot(dx, dy);
+  const cover = Math.min(1, Math.max(0, (1 - d) * 12));
+  const face = Math.max(0, 1 - Math.hypot((x - 92) / 26, (y - 80) / 30));
+  const grain = ((x * 73 + y * 151) % 17) / 17;
+  return [(0.02 + 0.5 * face + 0.01 * grain) * cover, (0.018 + 0.36 * face + 0.008 * grain) * cover, (0.016 + 0.27 * face) * cover, cover];
+}
+const subjectOf = (out: PortraitSubject) => {
+  out.head.set(31.2, 4.7, -12.9); out.face.set(0.36, -0.48, 0.8).normalize(); out.size = 0.83;
+  // Any upright not along the face, made square to it.
+  out.up.set(0.1, 1, 0.2).addScaledVector(out.face, -out.face.dot(new THREE.Vector3(0.1, 1, 0.2))).normalize();
+  return true;
+};
+
+test('the picture reserves its target and its copy: 2,004,864 B, read back in 192-texel rows', () => {
+  assert.equal(PORTRAIT_ROW, 192, '176 half-float texels are 1,408 B, padded to 1,536');
+  assert.equal(PORTRAIT_READBACK_BYTES, 175 * 1536 + 1408);
+  // Four colour samples, the resolved colour and four depth samples a pixel, and the copy.
+  assert.equal(PORTRAIT_BYTES, 176 * 176 * (32 + 8 + 16) + 270_208);
+  assert.equal(PORTRAIT_BYTES, 2_004_864);
+  assert.equal(PORTRAIT_INTERVAL_MS, 100);
+});
+
+test('the picture is framed and developed as the WebGL2 picture is', async () => {
+  // The WebGL2 picture, driven with a scripted renderer: the camera it draws with and the bytes it paints.
+  const N = PN, half = new Uint16Array(N * N * 4), padded = new Uint16Array(PORTRAIT_READBACK_BYTES / 2).fill(0x7bff);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const texel = picture(x, y).map(v => THREE.DataUtils.toHalfFloat(v));
+    half.set(texel, ((N - 1 - y) * N + x) * 4);   // GL rows run bottom-up
+    padded.set(texel, (y * PORTRAIT_ROW + x) * 4);  // a copy out of a texture: top row first, rows padded
+  }
+  let drawn: THREE.PerspectiveCamera | null = null;
+  const gl = {
+    autoClear: true, getRenderTarget: () => null, getClearAlpha: () => 1, getClearColor: () => {}, setRenderTarget() {}, setClearColor() {}, clear() {},
+    render(_: THREE.Scene, camera: THREE.PerspectiveCamera) { drawn = camera.clone(); },
+    readRenderTargetPixelsAsync: async (...a: unknown[]) => { (a[5] as Uint16Array).set(half); },
+  };
+  const reference = createPortrait(gl as unknown as THREE.WebGLRenderer, new THREE.Scene(), []);
+  const old = fakeCanvas();
+  reference.request(7, asCanvas(old));
+  reference.render({ portrait: (_id, out) => subjectOf(out) });
+  await tick();
+  assert.ok(drawn && old.put && !old.hidden, 'the WebGL2 picture was taken');
+  const want = drawn as THREE.PerspectiveCamera;
+
+  const subject: PortraitSubject = { head: new THREE.Vector3(), face: new THREE.Vector3(), up: new THREE.Vector3(), size: 1 };
+  subjectOf(subject);
+  const camera = new T.PerspectiveCamera(want.fov, 1, want.near, want.far);
+  framePortrait(subject, camera);
+  assert.ok(camera.position.distanceTo(want.position) < 1e-9, 'the same place');
+  assert.ok(camera.quaternion.angleTo(want.quaternion) < 1e-9, 'the same direction, the head upright');
+  // An arm's length: a frame 0.52 body sizes tall at 26 degrees.
+  assert.ok(Math.abs(camera.position.distanceTo(subject.head) - 0.52 * 0.83 * 0.5 / Math.tan(13 * Math.PI / 180) * Math.hypot(1, 0.08)) < 1e-9);
+
+  const out = new Uint8ClampedArray(N * N * 4), lin = new Float32Array(N * N * 4), lum = new Float32Array(N * N);
+  assert.equal(developPortrait(padded, PORTRAIT_ROW, out, lin, lum), true);
+  assert.deepEqual(out, old.put, 'byte for byte the WebGL2 picture');
+  // Fur stays dark, the face keeps its lightness, the outside stays clear.
+  const at = (x: number, y: number) => [...out.subarray((y * N + x) * 4, (y * N + x) * 4 + 4)];
+  assert.ok(at(92, 80)[0] > 150 && at(40, 120)[0] < 110 && at(92, 80)[3] === 255, `face ${at(92, 80)}, fur ${at(40, 120)}`);
+  assert.deepEqual(at(2, 2), [0, 0, 0, 0]);
+
+  // Too little of the animal in frame is not a picture: under 3% of the pixels covered.
+  const sliver = new Uint16Array(padded.length);
+  for (let y = 0; y < 20; y++) for (let x = 0; x < 40; x++) sliver.set([0x3c00, 0x3c00, 0x3c00, 0x3c00], (y * PORTRAIT_ROW + x) * 4);
+  assert.equal(developPortrait(sliver, PORTRAIT_ROW, out, lin, lum), false);
+});
+
+/** A renderer that records what the picture asks of it, with promises the test settles. */
+function scriptedRenderer(scene: T.Scene, shadows: T.LightShadow[]) {
+  const main = new T.RenderTarget(4, 4);
+  const log: string[] = [], draws: { target: unknown; mask: number; background: unknown; auto: boolean[]; stale: boolean[]; clear: [number, number] }[] = [];
+  let target: T.RenderTarget | null = main, color = 0x336699, alpha = 1;
+  let compiled: { resolve(): void; reject(e: unknown): void } | null = null, read: { resolve(v: Uint16Array): void; reject(e: unknown): void } | null = null;
+  const seen = (camera: T.Camera) => draws.push({ target, mask: camera.layers.mask, background: scene.background, auto: shadows.map(s => s.autoUpdate),
+    stale: shadows.map(s => s.needsUpdate), clear: [color, alpha] });
+  const renderer = {
+    getRenderTarget: () => target, setRenderTarget: (t: T.RenderTarget | null) => { target = t; },
+    getClearColor: (c: T.Color) => c.setHex(color), getClearAlpha: () => alpha,
+    setClearColor: (c: T.Color | number, a = 1) => { color = typeof c === 'number' ? c : c.getHex(); alpha = a; },
+    render: (_: T.Scene, camera: T.Camera) => { log.push('render'); seen(camera); },
+    compileAsync: (_: T.Object3D, camera: T.Camera) => { log.push('compile'); seen(camera); return new Promise<void>((resolve, reject) => { compiled = { resolve, reject }; }); },
+    readRenderTargetPixelsAsync: (t: T.RenderTarget, x: number, y: number, w: number, h: number) => {
+      log.push(`read ${t.width}x${t.height} ${x},${y} ${w}x${h}`);
+      return new Promise<Uint16Array>((resolve, reject) => { read = { resolve, reject }; });
+    },
+  };
+  return { renderer: renderer as unknown as PortraitRenderer, main, log, draws, state: () => ({ target, color, alpha }),
+    compiled: () => compiled!, read: () => read! };
+}
+function portraitStage(reserve: (bytes: number) => boolean = () => true) {
+  const scene = new T.Scene();
+  scene.background = new T.Color(0x123456);
+  const mesh = new T.Mesh(new T.BufferGeometry(), new T.MeshBasicMaterial());
+  mesh.name = 'chimp-portrait';
+  scene.add(mesh);
+  const shadow = new T.DirectionalLight().shadow;
+  shadow.autoUpdate = true; shadow.needsUpdate = true;
+  const gpu = scriptedRenderer(scene, [shadow]);
+  const bound: T.Mesh[] = [], asked: number[] = [];
+  let bindable = true, drawable = true;
+  const portrait = createGpuPortrait({ renderer: gpu.renderer, scene, shadows: [shadow],
+    bind: m => { bound.push(m); return bindable; }, reserve: bytes => { asked.push(bytes); return reserve(bytes); } });
+  const source = { portrait: (_id: number, out: PortraitSubject) => drawable && subjectOf(out) };
+  const pixels = new Uint16Array(PORTRAIT_READBACK_BYTES / 2);
+  for (let y = 0; y < PN; y++) for (let x = 0; x < PN; x++) pixels.set(picture(x, y).map(v => THREE.DataUtils.toHalfFloat(v)), (y * PORTRAIT_ROW + x) * 4);
+  return { scene, mesh, shadow, gpu, portrait, source, pixels, bound, asked, set: (b: boolean, d: boolean) => { bindable = b; drawable = d; } };
+}
+
+test('a picture waits for its pipeline, is drawn into its own target, and leaves the renderer as it found it', async () => {
+  const s = portraitStage(), canvas = fakeCanvas();
+  assert.ok(s.portrait.request(3, asCanvas(canvas)));
+  assert.equal(s.portrait.target, null, 'nothing exists before the scene offers a frame');
+  s.portrait.render(s.source, 1000, true);
+  // First: reserved, bound, and the pipeline asked for with the renderer aimed at the picture. No draw yet.
+  assert.deepEqual(s.asked, [PORTRAIT_BYTES]);
+  assert.deepEqual(s.bound, [s.mesh]);
+  assert.deepEqual(s.gpu.log, ['compile']);
+  const target = s.portrait.target!;
+  assert.deepEqual([target.width, target.height, target.samples, target.texture.type, target.texture.name, target.depthBuffer, target.stencilBuffer],
+    [176, 176, 4, T.HalfFloatType, 'output', true, false]);
+  assert.ok(!target.storeMultisampledColorBuffer && !target.storeMultisampledDepthBuffer, 'only the resolved colour outlives the pass');
+  assert.equal(s.portrait.camera.layers.mask, 1 << PORTRAIT_LAYER, 'the camera sees the portrait layer alone');
+  const during = s.gpu.draws[0];
+  assert.deepEqual([during.target, during.mask, during.background, during.auto, during.stale, during.clear], [target, 1 << PORTRAIT_LAYER, null, [false], [false], [0, 0]]);
+  // And afterwards everything is back: the scene's target, its clear colour, its background, the shadow's flags.
+  const restored = () => assert.deepEqual([s.gpu.state(), s.scene.background, s.shadow.autoUpdate, s.shadow.needsUpdate],
+    [{ target: s.gpu.main, color: 0x336699, alpha: 1 }, new T.Color(0x123456), true, true]);
+  restored();
+  // Frames pass while the pipeline is built: nothing is drawn.
+  s.portrait.render(s.source, 1016, true);
+  assert.deepEqual(s.gpu.log, ['compile']);
+  s.gpu.compiled().resolve();
+  await tick();
+  s.portrait.render(s.source, 1033, true);
+  assert.deepEqual(s.gpu.log, ['compile', 'render', 'read 176x176 0,0 176x176']);
+  assert.deepEqual([s.gpu.draws[1].target, s.gpu.draws[1].auto, s.gpu.draws[1].stale, s.gpu.draws[1].clear], [target, [false], [false], [0, 0]], 'the shadow map is not drawn again for the picture');
+  restored();
+  assert.equal(canvas.hidden, true, 'not shown until the pixels are back');
+  s.gpu.read().resolve(s.pixels);
+  await tick();
+  assert.deepEqual([canvas.hidden, canvas.dataset.chimp, canvas.width, canvas.height, s.portrait.stats.taken, s.portrait.stats.failed], [false, '3', 176, 176, 1, 0]);
+  const out = new Uint8ClampedArray(PN * PN * 4);
+  developPortrait(s.pixels, PORTRAIT_ROW, out, new Float32Array(PN * PN * 4), new Float32Array(PN * PN));
+  assert.deepEqual(canvas.put, out);
+  assert.deepEqual(s.asked, [PORTRAIT_BYTES], 'reserved once');
+});
+
+test('at most one picture in 100 ms, none while one is on its way back, and never on a busy frame', async () => {
+  const s = portraitStage(), canvas = fakeCanvas(), other = fakeCanvas();
+  const draws = () => s.gpu.log.filter(l => l === 'render').length;
+  s.portrait.request(1, asCanvas(canvas));
+  // A frame with a swap slice or an upload takes no picture, and does not start its pipeline either.
+  s.portrait.render(s.source, 0, false);
+  assert.deepEqual(s.gpu.log, []);
+  s.portrait.render(s.source, 16, true);
+  s.gpu.compiled().resolve();
+  await tick();
+  s.portrait.render(s.source, 33, false);
+  assert.equal(draws(), 0, 'busy frame');
+  s.portrait.render(s.source, 50, true);
+  assert.equal(draws(), 1);
+  // The next request waits for the copy that is out, however long it takes.
+  s.portrait.request(1, asCanvas(canvas));
+  s.portrait.render(s.source, 400, true);
+  assert.equal(draws(), 1, 'a readback is out');
+  s.gpu.read().resolve(s.pixels);
+  await tick();
+  s.portrait.render(s.source, 100, true);
+  assert.equal(draws(), 1, '50 ms after the last picture');
+  s.portrait.render(s.source, 149, true);
+  assert.equal(draws(), 1, '99 ms after it');
+  s.portrait.render(s.source, 150, false);
+  assert.equal(draws(), 1, 'due, on a busy frame');
+  s.portrait.render(s.source, 166, true);
+  assert.equal(draws(), 2, 'the first quiet frame after 100 ms');
+  s.gpu.read().resolve(s.pixels);
+  await tick();
+  // The latest request wins.
+  s.portrait.request(1, asCanvas(canvas));
+  s.portrait.request(2, asCanvas(other));
+  s.portrait.render(s.source, 400, true);
+  s.gpu.read().resolve(s.pixels);
+  await tick();
+  assert.deepEqual([canvas.dataset.chimp, other.dataset.chimp, s.portrait.stats.taken], ['1', '2', 3]);
+  // No request, no work.
+  s.portrait.render(s.source, 900, true);
+  assert.equal(draws(), 3);
+});
+
+test('a picture that cannot be taken hides the canvas: no memory, no animal, a refused buffer, a failed copy', async () => {
+  let grant = false;
+  const s = portraitStage(() => grant), canvas = fakeCanvas();
+  canvas.hidden = false;
+  s.portrait.request(4, asCanvas(canvas));
+  s.portrait.render(s.source, 0, true);
+  assert.deepEqual([canvas.hidden, s.portrait.stats.refused, s.portrait.target, s.gpu.log.length], [true, 1, null, 0], 'the ledger refused the target');
+  // Asked again with the next request.
+  grant = true;
+  for (const [bindable, drawable] of [[true, false], [false, true]] as const) {
+    s.set(bindable, drawable);
+    canvas.hidden = false;
+    s.portrait.request(4, asCanvas(canvas));
+    s.portrait.render(s.source, 1000, true);
+    assert.equal(canvas.hidden, true, drawable ? 'its buffer was refused' : 'the animal is not drawn');
+    assert.equal(s.gpu.log.length, 0);
+  }
+  assert.equal(s.asked.length, 2, 'the target is reserved once it fits');
+  s.set(true, true);
+  s.portrait.request(4, asCanvas(canvas));
+  s.portrait.render(s.source, 2000, true);
+  s.gpu.compiled().resolve();
+  await tick();
+  s.portrait.render(s.source, 2016, true);
+  const failed = s.portrait.stats.failed;
+  s.gpu.read().reject(new Error('device lost'));
+  await tick();
+  assert.equal(s.portrait.stats.failed, failed + 1);
+  // The copy that failed does not hold the next picture back.
+  s.portrait.request(4, asCanvas(canvas));
+  s.portrait.render(s.source, 3000, true);
+  s.gpu.read().resolve(s.pixels);
+  await tick();
+  assert.deepEqual([canvas.hidden, s.portrait.stats.taken], [false, 1]);
+
+  // After dispose: no request is taken and a copy that arrives late paints nothing.
+  s.portrait.request(4, asCanvas(canvas));
+  s.portrait.render(s.source, 4000, true);
+  const late = s.gpu.read();
+  canvas.put = null;
+  s.portrait.dispose();
+  late.resolve(s.pixels);
+  await tick();
+  assert.deepEqual([canvas.put, s.portrait.request(4, asCanvas(canvas)), s.portrait.target, s.portrait.redraw()], [null, false, null, false]);
+});
+
+test('a new body mesh or material gets its pipeline before its first picture; the probe redraws the last one', async () => {
+  const s = portraitStage(), canvas = fakeCanvas();
+  assert.equal(s.portrait.redraw(), false, 'nothing to draw again yet');
+  const take = async (now: number) => {
+    s.portrait.request(5, asCanvas(canvas));
+    s.portrait.render(s.source, now, true);
+    if (s.gpu.log.at(-1) === 'compile') { s.gpu.compiled().resolve(); await tick(); s.portrait.render(s.source, now + 16, true); }
+    s.gpu.read().resolve(s.pixels);
+    await tick();
+  };
+  await take(0);
+  await take(1000);
+  assert.deepEqual(s.gpu.log.filter(l => l !== 'render' && !l.startsWith('read')), ['compile'], 'the same mesh again: no second build');
+  // A finer level arrived: the layer gave the instance a new geometry.
+  s.mesh.geometry = new T.BufferGeometry();
+  await take(2000);
+  s.mesh.material = new T.MeshBasicMaterial();
+  await take(3000);
+  assert.equal(s.gpu.log.filter(l => l === 'compile').length, 3);
+  assert.equal(s.portrait.stats.taken, 4);
+  const before = s.gpu.log.length;
+  assert.equal(s.portrait.redraw(), true);
+  assert.deepEqual(s.gpu.log.slice(before), ['render'], 'the pass alone, no copy');
+});
+
+test('the picture is lit as its own view: no screen occlusion, no air, the rest of the bridge as it is', () => {
+  const calls: string[] = [];
+  const node = (name: string) => ({ name }) as unknown as T.Node<'vec3'>;
+  const bridge: LightBridge = {
+    keyDir: node('dir'), keyRadiance: node('radiance'),
+    keyVisibility: (p, n) => { calls.push(`visibility ${(p as unknown as { name: string }).name} ${(n as unknown as { name: string }).name}`); return node('v') as unknown as T.Node<'float'>; },
+    occlusion: () => { calls.push('occlusion'); return node('o') as unknown as T.Node<'vec4'>; },
+    irradiance: (p, d) => { calls.push(`irradiance ${(d as unknown as { name: string }).name}`); return node('i'); },
+    reflection: (r, k) => { calls.push(`reflection ${(k as unknown as { name: string }).name}`); return node('r'); },
+    air: () => { calls.push('air'); return node('a') as unknown as T.Node<'vec4'>; },
+  };
+  const light = portraitLight(bridge);
+  assert.equal(light.keyDir, bridge.keyDir);
+  assert.equal(light.keyRadiance, bridge.keyRadiance);
+  light.keyVisibility(node('p'), node('n')); light.irradiance(node('p'), node('up')); light.reflection(node('r'), node('rough') as unknown as T.Node<'float'>);
+  const occlusion = light.occlusion() as unknown as { isNode?: boolean }, air = light.air(node('p')) as unknown as { isNode?: boolean };
+  assert.deepEqual(calls, ['visibility p n', 'irradiance up', 'reflection rough'], 'the main view\'s occlusion and air are never asked');
+  assert.ok(occlusion.isNode && air.isNode);
 });

@@ -8,9 +8,10 @@ import { Owner } from '../src/render/env/shared';
 import { PARAM_TEXEL, ROW, ROW_TEXELS } from '../src/render/creatures/rig';
 import { createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
 import { PARTIAL_COVER } from '../src/render/webgpu/traa';
-import { BODY_ATTRIBUTES, BODY_STRIDE, createBodyPacker, createChimpMaterials, packBody, type ChimpMaterials, type PackedBody } from '../src/render/webgpu/tsl-chimp';
+import { BODY_ATTRIBUTES, BODY_STRIDE, createBodyPacker, createChimpMaterials, createChimpStill, packBody, type ChimpMaterials, type PackedBody } from '../src/render/webgpu/tsl-chimp';
 import { UNTRACKED_REACTIVE, auxKind, createAuxActors, type AuxActors, type AuxKind } from '../src/render/webgpu/tsl-creatures-aux';
 import { createMaterials } from '../src/render/webgpu/tsl-materials';
+import { portraitLight } from '../src/render/webgpu/webgpu-portrait';
 import { REACTIVE, createSceneMRT } from '../src/render/webgpu/webgpu-post';
 import { createStage, type Stage } from './helpers/creature-stage';
 import { createShaderBuilder, interStage, reservedNames, stageBindings, vertexInputNames, vertexInputs, type BuiltShader, type Drawable } from './helpers/wgsl-build';
@@ -79,6 +80,14 @@ function fixture(): Promise<Fixture> {
       const other = chimpMaterial(smooth, o.name);
       if (other) add(o, other, `${other.name}:smooth`);
     });
+    // The UI picture's still of the body, drawn into a target of its own that takes the colour output alone.
+    const single = new T.RenderTarget(4, 4, { type: T.HalfFloatType, samples: 4, depthBuffer: true });
+    single.texture.name = 'output';
+    const slot = shaders.renderer.getRenderTarget();
+    shaders.renderer.setRenderTarget(single);
+    add(actors.children.find(o => o.name.startsWith('chimps-lod')) as T.Mesh, owner.own(createChimpStill(rows, portraitLight(passes.light), look.look)), 'chimp-still');
+    shaders.renderer.setRenderTarget(slot);
+    single.dispose();
     shaders.dispose();
     return { stage, actors, scene, camera, owner, light: passes.light, high, smooth, aux, kinds, built };
   })();
@@ -113,6 +122,10 @@ test('GP-10: no actor shader declares more than six samplers in a stage, and the
     assert.deepEqual([stageBindings(s.vertex).samplers, stageBindings(s.fragment).samplers], [0, 1], name);
     assert.ok(stageBindings(s.vertex).textures >= 1, `${name} reads the row texture in the vertex stage`);
   }
+  // The picture's still skins once: it has no use for last frame's rows.
+  const still = named(f, 'chimp-still').shader, body = named(f, 'chimp-body').shader;
+  assert.deepEqual([stageBindings(still.vertex).samplers, stageBindings(still.fragment).samplers], [0, 1], 'chimp-still');
+  assert.equal(stageBindings(still.vertex).textures, stageBindings(body.vertex).textures - 1, 'one row texture less in the vertex stage');
   assert.equal(stageBindings(named(f, 'prop-perch').shader.fragment).samplers, 2, 'perch: bark and the shadow map');
   for (const name of ['nests', 'remains', 'prop-fruit', 'prey']) assert.equal(stageBindings(named(f, name).shader.fragment).samplers, 1, name);
   for (const name of ['chimp-shadow', 'chimp-xray', 'chimp-xray-outline', 'social-disc', 'social-disc-hidden', 'fx-ring', 'fx-blip', 'fx-particle',
@@ -142,12 +155,13 @@ test('actor shaders stay inside the device defaults: values between stages, vert
   for (const [attribute] of BODY_ATTRIBUTES) assert.ok(inputs.includes(attribute), `the shell reads ${attribute}`);
   assert.equal(new Set(BODY_ATTRIBUTES.map(([attribute]) => (shell.mesh.geometry.getAttribute(attribute) as T.InterleavedBufferAttribute).data)).size, 1);
   assert.equal(interStage(named(f, 'chimp-body').shader.fragment), 10, 'the body passes ten values down');
+  assert.equal(interStage(named(f, 'chimp-still').shader.fragment), 9, 'the still leaves out where the vertex was last frame');
 });
 
 test('the chimp shaders read parameter texels by the row layout, and nothing outside a row', async () => {
   const f = await fixture();
   const parameters = new Set<number>(Object.values(ROW));
-  for (const name of ['chimp-body', 'chimp-shell', 'chimp-shadow', 'chimp-xray', 'chimp-xray-outline']) {
+  for (const name of ['chimp-body', 'chimp-shell', 'chimp-still', 'chimp-shadow', 'chimp-xray', 'chimp-xray-outline']) {
     const { vertex, fragment } = named(f, name).shader, code = vertex + fragment;
     // Texels asked for by number: through the row helper, or loaded directly in the surface function.
     const asked = [...code.matchAll(/chimpRow\s*\(\s*\w+\s*,\s*[\w.]+\s*,\s*(\d+)\s*\)/g), ...code.matchAll(/textureLoad\(\s*rows\s*,\s*vec2i\(\s*(\d+)\s*,/g)].map(m => Number(m[1]));
@@ -188,6 +202,9 @@ test('overlays leave the motion attachment to what is behind them; lit actors wr
     assert.match(entry.shader.fragment, /output\.m1 = /, name);
     assert.ok(!entry.material.transparent, `${name} is opaque`);
   }
+  // The picture's target has no motion attachment and its still writes none.
+  assert.doesNotMatch(named(f, 'chimp-still').shader.fragment, /output\.m1/);
+  assert.match(named(f, 'chimp-still').shader.fragment, /output\.m0 = /);
   // The attachment blends the way the material does, which is what makes zero alpha mean "keep".
   const blend = createSceneMRT().getBlendMode('motionDepth') as { blending: number } | null;
   assert.equal(blend?.blending, T.MaterialBlending);
