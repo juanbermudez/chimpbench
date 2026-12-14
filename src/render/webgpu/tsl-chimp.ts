@@ -114,12 +114,12 @@ const LOOKDEV_CONSTS = wgsl(lookdevWGSL());
 const NOISE = wgsl(/* wgsl */`
 fn chimpSafeNorm(v: vec3f, fallback: vec3f) -> vec3f {
   let len2 = dot(v, v);
-  if (len2 > 1.0e-12) { return v * inverseSqrt(len2); }
+  if (len2 > 1.0e-12 && len2 < 1.0e30) { return v * inverseSqrt(len2); }
   return fallback;
 }
 fn chimpSafeNorm2(v: vec2f, fallback: vec2f) -> vec2f {
   let len2 = dot(v, v);
-  if (len2 > 1.0e-12) { return v * inverseSqrt(len2); }
+  if (len2 > 1.0e-12 && len2 < 1.0e30) { return v * inverseSqrt(len2); }
   return fallback;
 }
 fn chimpHash(q: vec3f) -> f32 {
@@ -798,8 +798,9 @@ ${hasDetail ? /* wgsl */`
   var tFrame = across;
   var tSign = 1.0;
   let tanProj = detTan.xyz - n0 * dot(n0, detTan.xyz);
-  if (dot(tanProj, tanProj) > 1.0e-8) {
-    tFrame = tanProj * inverseSqrt(dot(tanProj, tanProj));
+  let tanLen2 = dot(tanProj, tanProj);
+  if (tanLen2 > 1.0e-8 && tanLen2 < 1.0e30) {
+    tFrame = tanProj * inverseSqrt(tanLen2);
     tSign = select(1.0, -1.0, detTan.w < 0.0);
   }
   let bFrame = chimpSafeNorm(cross(n0, tFrame) * tSign, chimpPerp(n0));
@@ -820,7 +821,7 @@ ${hasDetail ? /* wgsl */`
   let flowXY = detFlow.xy * 2.0 - vec2f(1.0);
   let flowTanRaw = across * flowXY.x + cross(hairN, across) * flowXY.y;
   let flowLen2 = dot(flowTanRaw, flowTanRaw);
-  if (!isGroomPart && flowLen2 > 1.0e-6) {
+  if (!isGroomPart && flowLen2 > 1.0e-6 && flowLen2 < 1.0e30) {
     var flowDir = flowTanRaw * inverseSqrt(flowLen2);
     if (dot(flowDir, hairT) < 0.0) { flowDir = -flowDir; }
     hairT = chimpSafeNorm(mix(hairT, flowDir, clamp(detMix, 0.0, 1.0) * 0.7), hairT);
@@ -887,8 +888,9 @@ export const BRDF = wgsl(/* wgsl */`
 // The specular lobe of a dielectric (F0 0.04), as three's physical material evaluates it.
 fn chimpGGX(l: vec3f, v: vec3f, n: vec3f, roughness: f32) -> f32 {
   var h = l + v;
-  if (dot(h, h) < 1e-8) { return 0.0; }
-  h = normalize(h);
+  let h2 = dot(h, h);
+  if (!(h2 >= 1e-8 && h2 < 1.0e30)) { return 0.0; }
+  h = h * inverseSqrt(h2);
   let alpha = roughness * roughness;
   let a2 = alpha * alpha;
   let nl = clamp(dot(n, l), 0.0, 1.0);
@@ -973,8 +975,9 @@ ${hasDiffusion ? /* wgsl */`
   let wetFresnel = (LD_GUARD_HAIR_WET_FRESNEL_F0 + (1.0 - LD_GUARD_HAIR_WET_FRESNEL_F0) * pow(max(0.0, 1.0 - nv), LD_GUARD_HAIR_WET_FRESNEL_POW)) * s.sheenAmt;
   var hairSpec = vec3f(0.0);
   var h = keyDir + view;
-  if (s.hairK >= 0.01 && dot(h, h) >= 1e-8) {
-    h = normalize(h);
+  let h2 = dot(h, h);
+  if (s.hairK >= 0.01 && h2 >= 1e-8 && h2 < 1.0e30) {
+    h = h * inverseSqrt(h2);
     let betaHair = mix(LD_GUARD_HAIR_BETA_DRY, LD_GUARD_HAIR_BETA_WET, s.sheenAmt);
     // Specular AA stabilization of wet coat & guard-hair longitudinal width so TAAU never shimmers.
     let betaAA = chimpSpecularAA(betaHair, s.aaVar * 0.5);
@@ -1015,7 +1018,7 @@ ${hasDiffusion ? /* wgsl */`
   if (s.cornea > 0.0) {
     // A small key lobe integrated over a pixel, stabilized by Specular AA variance, and the sky in the cornea.
     let variance = 0.0025 + 0.25 / (s.eyePx * s.eyePx) + min(s.aaVar * 0.5, LD_SPECULAR_AA_MOST * 0.25);
-    let halfKey = (view + keyDir) * inverseSqrt(max(1e-8, dot(view + keyDir, view + keyDir)));
+    let halfKey = chimpSafeNorm(view + keyDir, vec3f(0.0, 0.0, 1.0));
     let miss = max(0.0, 1.0 - dot(s.corneaN, halfKey));
     color += key * (0.0015 / variance) * exp(-miss / variance) * s.cornea * dimK;
     color += skyLight * (0.030 * s.cornea * dimK) * smoothstep(0.88, 1.0, reflect(-view, s.corneaN).y);
@@ -1171,8 +1174,10 @@ function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge,
     }
     if (vTan) {
       const tAttr = attribute('tangent', 'vec4');
-      const tWorld = safeUnit3(s.bones.mul(vec4(tAttr.xyz, 0)).xyz, vec3(1, 0, 0)) as unknown as V3;
-      vTan.assign(vec4(tWorld, tAttr.w));
+      const tSafe = safeUnit3(tAttr.xyz, vec3(1, 0, 0)) as unknown as V3;
+      const tWorld = safeUnit3(s.bones.mul(vec4(tSafe, 0)).xyz, vec3(1, 0, 0)) as unknown as V3;
+      const tSign = step(float(0), tAttr.w).mul(2).sub(1);
+      vTan.assign(vec4(tWorld, tSign));
     }
     return world;
   })();

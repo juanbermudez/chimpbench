@@ -11,9 +11,11 @@
 // built off the frame.
 import * as T from 'three/webgpu';
 import { vec4 } from 'three/tsl';
-import { PORTRAIT_BUST_MAX_VERTICES, validatePortraitBust } from '../creatures/body-hero';
+import { PORTRAIT_BUST_MAX_VERTICES, isPortraitBustValid } from '../creatures/body-hero';
 import { PORTRAIT_LAYER, PORTRAIT_SIZE, develop, exposureGain, type PortraitSource, type PortraitSubject } from '../creatures/portrait';
 import type { LightBridge } from './env-bridge-stub';
+import { attributeBytes } from './gpu-objects';
+import { BODY_ATTRIBUTES, BODY_STRIDE } from './tsl-chimp';
 
 export { PORTRAIT_BUST_MAX_VERTICES };
 
@@ -87,10 +89,11 @@ export type PortraitBustLedger =
     /**
      * Ledger reservation for a bust geometry when the host accounts bust bytes outside `bind()` (one owner per
      * buffer). Must be paired with `releaseBust` for rejection, bust replacement, fallback retirement, and `dispose()`.
+     * Optional `token` ties each reservation to a monotonic generation so stale releases never touch a successor row.
      */
-    reserveBust: (bytes: number) => boolean;
-    /** Releases bytes previously reserved via `reserveBust`. */
-    releaseBust: (bytes: number) => void;
+    reserveBust: (bytes: number, token?: number) => boolean;
+    /** Releases bytes previously reserved via `reserveBust` for the matching reservation `token`. */
+    releaseBust: (bytes: number, token?: number) => void;
   };
 
 export type PortraitHost = {
@@ -105,6 +108,13 @@ export type PortraitHost = {
   bindBust?: (mesh: T.Mesh, bust: T.BufferGeometry) => boolean;
   /** Asked once, before the target exists, for PORTRAIT_BYTES. False: no picture now; asked again on the next request. */
   reserve(bytes: number): boolean;
+  /** Optional release hook for the portrait target reservation (`PORTRAIT_BYTES`), called when the target retires. */
+  release?: () => void;
+  /**
+   * Optional GPU completion fence hook: runs `fn` once previously submitted frames finish (e.g. `ledger.retire`),
+   * or immediately when no frame is in flight. Prevents destroying previously drawn wrappers/targets before completion.
+   */
+  deferDispose?: (fn: () => void) => void;
   /** Runs what makes the picture's GPU resources (its target on the first draw, its readback buffer), so they are counted with it. */
   within?<R>(fn: () => R): R;
   /** Shadow maps the main frame has just drawn. The picture reads them as they are and never draws them again. */
@@ -117,69 +127,218 @@ export type PortraitHost = {
   bust?: (id: number) => T.BufferGeometry | null | undefined;
 } & PortraitBustLedger;
 
-/** GPU vertex + index bytes of a bust geometry, deduplicating shared interleaved buffers. */
+const BODY_ATTR_SET = /*@__PURE__*/ new Set<string>(BODY_ATTRIBUTES.map(([name]) => name));
+const padded4 = (bytes: number): number => (bytes + 3) & ~3;
+
+/**
+ * Exact GPU vertex + index buffer bytes Three's WebGPU backend allocates for a packed bust geometry:
+ * predicts the packed Float32 interleaved body buffer (`BODY_STRIDE` = 26 floats/vert) plus deduplicated
+ * `attributeBytes` for remaining per-vertex attributes (`uv`, `aPart`, `tangent`) and widened `index`
+ * (`Uint16` -> `Uint32` per Three `WebGPUAttributeUtils.js`), excluding shared per-instance attributes.
+ * Invariant before and after Three widens index buffers in place.
+ */
 export function portraitBustBytes(geometry: T.BufferGeometry): number {
   let bytes = 0;
   const seen = new Set<object>();
-  for (const attr of Object.values(geometry.attributes)) {
-    const interleaved = (attr as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+  const pos = geometry.getAttribute('position') as T.BufferAttribute | T.InterleavedBufferAttribute | undefined;
+  const hasAllBodyAttrs = !!pos && BODY_ATTRIBUTES.every(([name, size]) => {
+    const a = geometry.getAttribute(name);
+    return !!a && a.itemSize === size && a.count === pos.count;
+  });
+  if (hasAllBodyAttrs && pos) {
+    bytes += padded4(pos.count * BODY_STRIDE * 4);
+    for (const [name] of BODY_ATTRIBUTES) {
+      const a = geometry.getAttribute(name) as T.BufferAttribute | T.InterleavedBufferAttribute;
+      const holder = (a as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+        ? (a as T.InterleavedBufferAttribute).data
+        : a;
+      seen.add(holder);
+    }
+  }
+  for (const [name, rawAttr] of Object.entries(geometry.attributes)) {
+    if (hasAllBodyAttrs && BODY_ATTR_SET.has(name)) continue;
+    const attr = rawAttr as T.BufferAttribute | T.InterleavedBufferAttribute;
+    if ((attr as { isInstancedBufferAttribute?: boolean }).isInstancedBufferAttribute) continue;
+    const holder = (attr as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
       ? (attr as T.InterleavedBufferAttribute).data
-      : null;
-    const holder = interleaved ?? attr;
+      : attr;
     if (seen.has(holder)) continue;
     seen.add(holder);
-    bytes += (holder.array as ArrayBufferView).byteLength;
+    bytes += attributeBytes(attr);
   }
   const idx = geometry.getIndex();
-  if (idx && !seen.has(idx)) bytes += (idx.array as ArrayBufferView).byteLength;
+  if (idx && !seen.has(idx)) bytes += attributeBytes(idx);
   return bytes;
+}
+
+const STAMP_ATTR_NAMES = [
+  'position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC', 'uv', 'aPart', 'tangent',
+] as const;
+
+function attrHolder(attr: T.BufferAttribute | T.InterleavedBufferAttribute | undefined): object | null {
+  if (!attr) return null;
+  return (attr as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+    ? (attr as T.InterleavedBufferAttribute).data
+    : attr;
+}
+
+function attrVersion(attr: T.BufferAttribute | T.InterleavedBufferAttribute | undefined): number {
+  if (!attr) return -1;
+  return (attr as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+    ? (attr as T.InterleavedBufferAttribute).data.version
+    : (attr as T.BufferAttribute).version;
+}
+
+function sanitizeBustTangent(
+  tan: T.BufferAttribute | T.InterleavedBufferAttribute,
+): T.BufferAttribute | T.InterleavedBufferAttribute {
+  if ((tan as T.InterleavedBufferAttribute).isInterleavedBufferAttribute) return tan;
+  const arr = (tan as T.BufferAttribute).array;
+  if (!(arr instanceof Float32Array)) return tan;
+  const n = tan.count;
+  let needsFix = false;
+  for (let v = 0; v < n; v++) {
+    const o = v * 4;
+    const tx = arr[o], ty = arr[o + 1], tz = arr[o + 2], tw = arr[o + 3];
+    const l2 = tx * tx + ty * ty + tz * tz;
+    if (Math.abs(l2 - 1) > 1e-4 || (tw !== 1 && tw !== -1)) { needsFix = true; break; }
+  }
+  if (!needsFix) return tan;
+  const clean = new Float32Array(n * 4);
+  for (let v = 0; v < n; v++) {
+    const o = v * 4;
+    const tx = arr[o], ty = arr[o + 1], tz = arr[o + 2], tw = arr[o + 3];
+    const l2 = tx * tx + ty * ty + tz * tz;
+    if (Number.isFinite(l2) && l2 > 1e-12 && l2 < 1e30) {
+      const inv = 1 / Math.sqrt(l2);
+      clean[o] = tx * inv; clean[o + 1] = ty * inv; clean[o + 2] = tz * inv;
+      clean[o + 3] = tw < 0 ? -1 : 1;
+    } else {
+      clean[o] = 1; clean[o + 1] = 0; clean[o + 2] = 0; clean[o + 3] = 1;
+    }
+  }
+  return new T.BufferAttribute(clean, 4);
 }
 
 export function createGpuPortrait(host: PortraitHost) {
   const { renderer, scene } = host, shadows = host.shadows ?? [];
   const counted = <R>(fn: () => R): R => (host.within ? host.within(fn) : fn());
+  const defer = (fn: () => void): void => { if (host.deferDispose) host.deferDispose(fn); else fn(); };
   const camera = new T.PerspectiveCamera(FOV, 1, 0.05, 60);
   camera.layers.set(PORTRAIT_LAYER);
   const subject: PortraitSubject = { head: new T.Vector3(), face: new T.Vector3(0, 0, 1), up: new T.Vector3(0, 1, 0), size: 1 };
   const lin = new Float32Array(N * N * 4), lum = new Float32Array(N * N), clear = new T.Color();
   const auto = shadows.map(() => true), stale = shadows.map(() => false);
-  let target: T.RenderTarget | null = null, image: ImageData | null = null;
+  let target: T.RenderTarget | null = null, targetDrawn = false, image: ImageData | null = null;
   let want: { id: number; canvas: HTMLCanvasElement } | null = null, busy = false, disposed = false, last = -Infinity;
   // The mesh whose pipeline for this target exists.
   let builtMaterial: T.Material | T.Material[] | null = null, builtGeometry: T.BufferGeometry | null = null;
-  // Optional <6,000-vertex dedicated bust path: one active wrapper & one ledger reservation at a time.
+  // Optional <6,000-vertex dedicated bust path: one active wrapper & one token-scoped ledger reservation at a time.
   let activeBustRaw: T.BufferGeometry | null = null;
   let activeBustWrap: T.BufferGeometry | null = null;
   let activeBustBytes = 0;
+  let activeBustToken = 0;
+  let activeBustDrawn = false;
+  let nextBustToken = 1;
   let bustMesh: T.Mesh | null = null, bustInstanced = false;
   let lastHeroMesh: T.Mesh | null = null, lastUsedBust = false;
+  // All live wrappers (active + queued for fenced disposal) so retiring a wrapper never destroys buffers still in use.
+  const liveWraps = new Set<T.BufferGeometry>();
+  // Pre-allocated flat attribute reference & version stamp for the active raw bust (zero allocations on check).
+  const stampRefs: (object | null)[] = new Array(STAMP_ATTR_NAMES.length + 1).fill(null);
+  const stampVers = new Int32Array(STAMP_ATTR_NAMES.length + 1).fill(-1);
   const stats = { taken: 0, failed: 0, refused: 0, drawMs: 0, developMs: 0, bustDraws: 0, heroFallbacks: 0 };
 
-  function retireActiveBust() {
-    if (activeBustWrap) {
-      if (builtGeometry === activeBustWrap) builtGeometry = null;
-      activeBustWrap.dispose();
-      activeBustWrap = null;
-    }
-    if (activeBustBytes > 0) {
-      const bytes = activeBustBytes;
-      activeBustBytes = 0;
-      host.releaseBust?.(bytes);
-    }
-    activeBustRaw = null;
+  function clearActiveStamp(): void {
+    for (let i = 0; i < stampRefs.length; i++) { stampRefs[i] = null; stampVers[i] = -1; }
   }
 
-  function syncBustWrapper(rawBust: T.BufferGeometry, heroMesh: T.Mesh): T.BufferGeometry {
-    if (activeBustRaw !== rawBust || !activeBustWrap) {
-      if (activeBustWrap) {
-        if (builtGeometry === activeBustWrap) builtGeometry = null;
-        activeBustWrap.dispose();
+  function recordActiveStamp(rawBust: T.BufferGeometry): void {
+    for (let i = 0; i < STAMP_ATTR_NAMES.length; i++) {
+      const a = rawBust.getAttribute(STAMP_ATTR_NAMES[i]) as T.BufferAttribute | T.InterleavedBufferAttribute | undefined;
+      stampRefs[i] = a ?? null;
+      stampVers[i] = attrVersion(a);
+    }
+    const idx = rawBust.getIndex();
+    stampRefs[STAMP_ATTR_NAMES.length] = idx ?? null;
+    stampVers[STAMP_ATTR_NAMES.length] = idx ? idx.version : -1;
+  }
+
+  function matchesActiveStamp(rawBust: T.BufferGeometry): boolean {
+    for (let i = 0; i < STAMP_ATTR_NAMES.length; i++) {
+      const a = rawBust.getAttribute(STAMP_ATTR_NAMES[i]) as T.BufferAttribute | T.InterleavedBufferAttribute | undefined;
+      if ((a ?? null) !== stampRefs[i] || attrVersion(a) !== stampVers[i]) return false;
+    }
+    const idx = rawBust.getIndex();
+    return (idx ?? null) === stampRefs[STAMP_ATTR_NAMES.length] && (idx ? idx.version : -1) === stampVers[STAMP_ATTR_NAMES.length];
+  }
+
+  function detachSharedAndDispose(wrap: T.BufferGeometry): void {
+    // Never dispose per-instance attributes borrowed from heroMesh.
+    wrap.deleteAttribute('aSlot');
+    wrap.deleteAttribute('aLodFade');
+    if (liveWraps.size > 0) {
+      const shared = new Set<object>();
+      for (const other of liveWraps) {
+        if (other === wrap) continue;
+        for (const a of Object.values(other.attributes)) {
+          const h = attrHolder(a as T.BufferAttribute | T.InterleavedBufferAttribute);
+          if (h) shared.add(h);
+        }
+        const oi = other.getIndex();
+        if (oi) shared.add(oi);
       }
+      for (const name of Object.keys(wrap.attributes)) {
+        const h = attrHolder(wrap.attributes[name] as T.BufferAttribute | T.InterleavedBufferAttribute);
+        if (h && shared.has(h)) wrap.deleteAttribute(name);
+      }
+      const wi = wrap.getIndex();
+      if (wi && shared.has(wi)) wrap.setIndex(null);
+    }
+    wrap.dispose();
+  }
+
+  function retireActiveBust(forceImmediate = false): void {
+    const wrap = activeBustWrap;
+    const wasDrawn = activeBustDrawn;
+    const bytes = activeBustBytes;
+    const token = activeBustToken;
+    activeBustWrap = null;
+    activeBustRaw = null;
+    activeBustDrawn = false;
+    activeBustBytes = 0;
+    activeBustToken = 0;
+    clearActiveStamp();
+    if (wrap) {
+      if (builtGeometry === wrap) builtGeometry = null;
+      if (forceImmediate || !wasDrawn) {
+        liveWraps.delete(wrap);
+        detachSharedAndDispose(wrap);
+      } else {
+        defer(() => {
+          liveWraps.delete(wrap);
+          detachSharedAndDispose(wrap);
+        });
+      }
+    }
+    if (bytes > 0) {
+      host.releaseBust?.(bytes, token);
+    }
+  }
+
+  function syncBustWrapper(rawBust: T.BufferGeometry, heroMesh: T.Mesh, forceNew: boolean): T.BufferGeometry {
+    if (forceNew || activeBustRaw !== rawBust || !activeBustWrap) {
       const wrap = new T.BufferGeometry();
-      for (const [name, attr] of Object.entries(rawBust.attributes)) wrap.setAttribute(name, attr);
+      for (const [name, attr] of Object.entries(rawBust.attributes)) {
+        const typed = attr as T.BufferAttribute | T.InterleavedBufferAttribute;
+        wrap.setAttribute(name, name === 'tangent' ? sanitizeBustTangent(typed) : typed);
+      }
       wrap.setIndex(rawBust.getIndex());
       activeBustRaw = rawBust;
       activeBustWrap = wrap;
+      activeBustDrawn = false;
+      recordActiveStamp(rawBust);
+      liveWraps.add(wrap);
     }
     const wrap = activeBustWrap;
     const slot = heroMesh.geometry.getAttribute('aSlot');
@@ -190,51 +349,81 @@ export function createGpuPortrait(host: PortraitHost) {
   }
 
   function resolveBustMesh(id: number, heroMesh: T.Mesh): T.Mesh | null {
-    const rawBust = host.bust?.(id);
-    if (!rawBust) { retireActiveBust(); return null; }
+    let rawBust: T.BufferGeometry | null | undefined;
+    try {
+      rawBust = host.bust?.(id);
+    } catch {
+      stats.refused++;
+      retireActiveBust(false);
+      return null;
+    }
+    if (!rawBust) { retireActiveBust(false); return null; }
     const pos = rawBust.getAttribute('position');
-    if (!pos || pos.count === 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES) { retireActiveBust(); return null; }
-    const isNewRaw = activeBustRaw !== rawBust;
-    if (isNewRaw && validatePortraitBust(rawBust).length > 0) { retireActiveBust(); return null; }
+    if (!pos || pos.count === 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES || !isPortraitBustValid(rawBust)) {
+      retireActiveBust(false);
+      return null;
+    }
+
+    const isNewRaw = activeBustRaw !== rawBust || !matchesActiveStamp(rawBust);
     if (isNewRaw) {
-      retireActiveBust();
+      retireActiveBust(false);
       if (host.reserveBust) {
         // Reject unpaired ledger callbacks at runtime: never reserve bust bytes without a paired releaseBust.
         if (typeof host.releaseBust !== 'function') return null;
         const bytes = portraitBustBytes(rawBust);
-        if (!host.reserveBust(bytes)) {
+        const token = nextBustToken++;
+        let reserved = false;
+        try {
+          reserved = host.reserveBust(bytes, token);
+        } catch {
+          reserved = false;
+        }
+        if (!reserved) {
           stats.refused++;
           return null;
         }
         activeBustBytes = bytes;
+        activeBustToken = token;
       }
     }
-    const wrap = syncBustWrapper(rawBust, heroMesh);
-    const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
-    if (!bustMesh || bustInstanced !== isInstanced) {
-      if (bustMesh) {
-        bustMesh.removeFromParent();
-        if (bustInstanced) (bustMesh as T.InstancedMesh).dispose();
+
+    // Atomic transaction for wrapper creation, mesh setup, and binding: any false result or thrown exception rolls
+    // back unused wrappers immediately (or fences previously drawn ones), releases the reservation once, and falls
+    // back cleanly to the hero path with 0 B live bust retention.
+    let bound = false;
+    try {
+      const wrap = syncBustWrapper(rawBust, heroMesh, isNewRaw);
+      const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
+      if (!bustMesh || bustInstanced !== isInstanced) {
+        if (bustMesh) {
+          const oldMesh = bustMesh;
+          const oldInstanced = bustInstanced;
+          oldMesh.removeFromParent();
+          if (oldInstanced) defer(() => (oldMesh as T.InstancedMesh).dispose());
+        }
+        bustMesh = isInstanced
+          ? new T.InstancedMesh(wrap, heroMesh.material, 1)
+          : new T.Mesh(wrap, heroMesh.material);
+        bustMesh.name = 'chimp-portrait-bust';
+        bustMesh.castShadow = false;
+        bustMesh.receiveShadow = true;
+        bustMesh.frustumCulled = false;
+        bustMesh.layers.set(PORTRAIT_LAYER);
+        bustMesh.visible = false;
+        scene.add(bustMesh);
+        bustInstanced = isInstanced;
+      } else if (bustMesh.geometry !== wrap) {
+        bustMesh.geometry = wrap;
       }
-      bustMesh = isInstanced
-        ? new T.InstancedMesh(wrap, heroMesh.material, 1)
-        : new T.Mesh(wrap, heroMesh.material);
-      bustMesh.name = 'chimp-portrait-bust';
-      bustMesh.castShadow = false;
-      bustMesh.receiveShadow = true;
-      bustMesh.frustumCulled = false;
-      bustMesh.layers.set(PORTRAIT_LAYER);
-      bustMesh.visible = false;
-      scene.add(bustMesh);
-      bustInstanced = isInstanced;
-    } else if (bustMesh.geometry !== wrap) {
-      bustMesh.geometry = wrap;
+      if (isInstanced) (bustMesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
+      bound = host.bindBust ? host.bindBust(bustMesh, rawBust) : host.bind(bustMesh);
+    } catch {
+      bound = false;
     }
-    if (isInstanced) (bustMesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
-    const bound = host.bindBust ? host.bindBust(bustMesh, rawBust) : host.bind(bustMesh);
+
     if (!bound) {
-      // Roll back reservation & dispose unused wrapper immediately on bind refusal.
-      retireActiveBust();
+      stats.refused++;
+      retireActiveBust(!activeBustDrawn);
       return null;
     }
     return bustMesh;
@@ -302,6 +491,7 @@ export function createGpuPortrait(host: PortraitHost) {
           // Only the resolved colour is read: the samples themselves need not outlive the pass.
           storeMultisampledColorBuffer: false, storeMultisampledDepthBuffer: false });
         target.texture.name = 'output'; // the scene's colour output, by the name its outputs are routed by
+        targetDrawn = false;
       }
       const { id, canvas } = want;
       want = null;
@@ -310,7 +500,11 @@ export function createGpuPortrait(host: PortraitHost) {
       const activeBust = resolveBustMesh(id, heroMesh);
       const useBust = activeBust !== null;
       const drawMesh = useBust ? activeBust : heroMesh;
-      if (!useBust && !host.bind(heroMesh)) { fail(canvas); return; }
+      if (!useBust) {
+        let heroBound = false;
+        try { heroBound = host.bind(heroMesh); } catch { heroBound = false; }
+        if (!heroBound) { fail(canvas); return; }
+      }
       lastHeroMesh = heroMesh;
       lastUsedBust = useBust;
       framePortrait(subject, camera);
@@ -325,7 +519,8 @@ export function createGpuPortrait(host: PortraitHost) {
         return;
       }
       last = now;
-      if (useBust) stats.bustDraws++; else stats.heroFallbacks++;
+      if (useBust) { stats.bustDraws++; activeBustDrawn = true; } else stats.heroFallbacks++;
+      targetDrawn = true;
       const t0 = performance.now();
       aimed(() => renderer.render(scene, camera), heroMesh, useBust);
       stats.drawMs = performance.now() - t0;
@@ -342,19 +537,37 @@ export function createGpuPortrait(host: PortraitHost) {
     /** Probe: the picture's pass alone, drawn again for the last subject. False before the first picture. */
     redraw(): boolean {
       if (disposed || !target || !builtGeometry) return false;
+      targetDrawn = true;
+      if (lastUsedBust && activeBustWrap) activeBustDrawn = true;
       aimed(() => renderer.render(scene, camera), lastHeroMesh, lastUsedBust);
       return true;
     },
     dispose() {
+      if (disposed) return;
       disposed = true; want = null;
+      const wasBustDrawn = activeBustDrawn;
+      retireActiveBust(false);
       if (bustMesh) {
-        bustMesh.removeFromParent();
-        if (bustInstanced) (bustMesh as T.InstancedMesh).dispose();
+        const bm = bustMesh;
+        const wasInstanced = bustInstanced;
         bustMesh = null;
+        bustInstanced = false;
+        bm.removeFromParent();
+        if (wasInstanced) {
+          if (wasBustDrawn) defer(() => (bm as T.InstancedMesh).dispose());
+          else (bm as T.InstancedMesh).dispose();
+        }
       }
-      retireActiveBust();
       lastHeroMesh = null; lastUsedBust = false;
-      target?.dispose(); target = null;
+      if (target) {
+        const oldTarget = target;
+        const wasTargetDrawn = targetDrawn;
+        target = null;
+        targetDrawn = false;
+        host.release?.();
+        if (wasTargetDrawn) defer(() => oldTarget.dispose());
+        else oldTarget.dispose();
+      }
     },
   };
 }

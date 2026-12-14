@@ -482,17 +482,29 @@ function extractMorphDeltas(
     const dp = new Float32Array(vertexCount * 3), dn = new Float32Array(vertexCount * 3);
     const pn = Math.min(vertexCount, pa.count);
     for (let v = 0; v < pn; v++) {
-      dp[v * 3] = pa.getX(v) * posScale;
-      dp[v * 3 + 1] = pa.getY(v) * posScale;
-      dp[v * 3 + 2] = pa.getZ(v) * posScale;
+      const dx = pa.getX(v) * posScale;
+      const dy = pa.getY(v) * posScale;
+      const dz = pa.getZ(v) * posScale;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) {
+        throw new Error(`extractMorphDeltas: non-finite POSITION delta at target ${t}, vertex ${v}`);
+      }
+      dp[v * 3] = dx;
+      dp[v * 3 + 1] = dy;
+      dp[v * 3 + 2] = dz;
     }
     if (na) {
       const nn = Math.min(vertexCount, na.count);
       for (let v = 0; v < nn; v++) {
         // NORMAL morph deltas stay unscaled (normalized [-1, 1] deltas in canonical bind space).
-        dn[v * 3] = na.getX(v);
-        dn[v * 3 + 1] = na.getY(v);
-        dn[v * 3 + 2] = na.getZ(v);
+        const nx = na.getX(v);
+        const ny = na.getY(v);
+        const nz = na.getZ(v);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz)) {
+          throw new Error(`extractMorphDeltas: non-finite NORMAL delta at target ${t}, vertex ${v}`);
+        }
+        dn[v * 3] = nx;
+        dn[v * 3 + 1] = ny;
+        dn[v * 3 + 2] = nz;
       }
     }
     deltaPos.push(dp);
@@ -611,18 +623,38 @@ function copyOwnedFloatAttr(src: THREE.BufferAttribute | THREE.InterleavedBuffer
   return out;
 }
 
+function isFloatArray(arr: ArrayLike<number>): boolean {
+  return arr instanceof Float32Array || arr instanceof Float64Array;
+}
+
 function isIntegerPositionAttr(attr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): boolean {
   if (attr.normalized) return true;
-  const arr = attr.array;
-  return !(arr instanceof Float32Array || arr instanceof Float64Array);
+  return !isFloatArray(attr.array);
+}
+
+function assertValidPositionEncoding(
+  attr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute,
+  quant: V2Quant | null,
+  label: string,
+): void {
+  const isFloat = isFloatArray(attr.array);
+  if (!quant && isIntegerPositionAttr(attr)) {
+    throw new Error(`${label}: integer or normalized POSITION requires valid extras.quant`);
+  }
+  if (isFloat && attr.normalized) {
+    throw new Error(`${label}: float POSITION must not be marked normalized`);
+  }
+  if (!isFloat && !attr.normalized) {
+    throw new Error(`${label}: integer POSITION must be declared normalized: true for extras.quant reconstruction`);
+  }
 }
 
 /**
  * Normalizes a v2 mesh primitive into owned float attributes (`position` reconstructed in canonical metres via
  * `offset + scale * normPos` when `quant` is present, `normal`, `aSkinIndex`, `aSkinWeight`, `aRegA/B/C`, plus
  * `uv`, `tangent`, and `aPart` when present) so runtime skinning and v2 surface shading operate directly in metres.
- * Rejects integer/normalized `POSITION` attributes that lack valid `extras.quant` (while allowing genuine
- * unnormalized float metre-space geometry without `extras.quant`).
+ * Rejects integer `POSITION` attributes that lack valid `extras.quant` or omit `normalized: true` (while allowing
+ * genuine unnormalized float metre-space geometry without `extras.quant`).
  */
 export function normalizeV2Geometry(
   src: THREE.BufferGeometry,
@@ -633,9 +665,7 @@ export function normalizeV2Geometry(
   const g = new THREE.BufferGeometry();
   const pos = src.getAttribute('position');
   if (!pos) throw new Error('v2 mesh missing position attribute');
-  if (!quant && isIntegerPositionAttr(pos)) {
-    throw new Error('v2 mesh with integer or normalized POSITION requires valid extras.quant');
-  }
+  assertValidPositionEncoding(pos, quant, 'v2 mesh');
   const n = pos.count;
 
   // Reconstruct canonical bind metres before any merging, slicing, or skinning (ASSET-SPECS-CHAR-FABLE §1.5).
@@ -683,16 +713,23 @@ export function normalizeV2Geometry(
   if (uvOut) g.setAttribute('uv', new THREE.BufferAttribute(uvOut, 2));
 
   const tanAttr = src.getAttribute('tangent');
-  if (tanAttr && tanAttr.itemSize === 4) {
+  if (tanAttr) {
+    if (tanAttr.itemSize !== 4 || tanAttr.count !== n) {
+      throw new Error(`v2 mesh malformed tangent attribute (itemSize=${tanAttr.itemSize}, count=${tanAttr.count}, expected 4/${n})`);
+    }
     const tanOut = copyOwnedFloatAttr(tanAttr, 4, n);
     for (let v = 0; v < n; v++) {
       const o = v * 4;
-      const tx = tanOut[o], ty = tanOut[o + 1], tz = tanOut[o + 2];
+      const tx = tanOut[o], ty = tanOut[o + 1], tz = tanOut[o + 2], tw = tanOut[o + 3];
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz) || !Number.isFinite(tw)) {
+        // Leave non-finite components intact so validateV2Geometry / validatePortraitBust explicitly rejects them.
+        continue;
+      }
       const l2 = tx * tx + ty * ty + tz * tz;
       if (Number.isFinite(l2) && l2 > 1e-12) {
         const inv = 1 / Math.sqrt(l2);
         tanOut[o] = tx * inv; tanOut[o + 1] = ty * inv; tanOut[o + 2] = tz * inv;
-        tanOut[o + 3] = tanOut[o + 3] < 0 ? -1 : 1;
+        tanOut[o + 3] = tw < 0 ? -1 : 1;
       } else {
         tanOut[o] = 1; tanOut[o + 1] = 0; tanOut[o + 2] = 0; tanOut[o + 3] = 1;
       }
@@ -771,7 +808,7 @@ export function normalizeV2Geometry(
 // ---------------------------------------------------------------------------------------------------------------
 // Dedicated <6,000-vertex portrait bust validation and extraction (exclusive upper bound: 1..5,999).
 
-/** Validates a dedicated portrait bust geometry (strictly < PORTRAIT_BUST_MAX_VERTICES = 6,000 vertices). */
+/** Validates a dedicated portrait bust geometry (strictly < PORTRAIT_BUST_MAX_VERTICES = 6,000 vertices), including optional uv/aPart/tangent attributes. */
 export function validatePortraitBust(g: THREE.BufferGeometry, boneCount = BONE_COUNT): string[] {
   const problems: string[] = [];
   const pos = g.getAttribute('position');
@@ -785,6 +822,12 @@ export function validatePortraitBust(g: THREE.BufferGeometry, boneCount = BONE_C
     if (!a) problems.push(`bust missing attribute ${name}`);
     else if (a.itemSize !== size || a.count !== n) problems.push(`bust attribute ${name} shape mismatch`);
   }
+  const uv = g.getAttribute('uv');
+  if (uv && (uv.itemSize !== 2 || uv.count !== n)) problems.push('bust attribute uv shape mismatch');
+  const part = g.getAttribute('aPart');
+  if (part && (part.itemSize !== 1 || part.count !== n)) problems.push('bust attribute aPart shape mismatch');
+  const tan = g.getAttribute('tangent');
+  if (tan && (tan.itemSize !== 4 || tan.count !== n)) problems.push('bust attribute tangent shape mismatch');
   const index = g.getIndex();
   if (!index || index.count < 3 || index.count % 3 !== 0) problems.push('bust missing or invalid triangle index');
   if (problems.length) return problems;
@@ -795,6 +838,7 @@ export function validatePortraitBust(g: THREE.BufferGeometry, boneCount = BONE_C
   }
   const nrm = g.getAttribute('normal');
   const si = g.getAttribute('aSkinIndex'), sw = g.getAttribute('aSkinWeight');
+  const regA = g.getAttribute('aRegA'), regB = g.getAttribute('aRegB'), regC = g.getAttribute('aRegC');
   for (let v = 0; v < n; v++) {
     if (!Number.isFinite(pos.getX(v)) || !Number.isFinite(pos.getY(v)) || !Number.isFinite(pos.getZ(v))) {
       problems.push('bust position not finite'); break;
@@ -812,9 +856,84 @@ export function validatePortraitBust(g: THREE.BufferGeometry, boneCount = BONE_C
       }
       wSum += w;
     }
-    if (v < n && Math.abs(wSum - 1) > 0.005) { problems.push('bust skin weights do not sum to 1'); break; }
+    if (v >= n) break;
+    if (Math.abs(wSum - 1) > 0.005) { problems.push('bust skin weights do not sum to 1'); break; }
+    for (let k = 0; k < 4; k++) {
+      if (!Number.isFinite(regA.getComponent(v, k)) || !Number.isFinite(regB.getComponent(v, k)) || !Number.isFinite(regC.getComponent(v, k))) {
+        problems.push('bust region weights not finite'); v = n; break;
+      }
+    }
+    if (v >= n) break;
+    if (uv && (!Number.isFinite(uv.getX(v)) || !Number.isFinite(uv.getY(v)))) {
+      problems.push('bust uv not finite'); break;
+    }
+    if (part && !Number.isFinite(part.getX(v))) {
+      problems.push('bust aPart not finite'); break;
+    }
+    if (tan) {
+      const tx = tan.getX(v), ty = tan.getY(v), tz = tan.getZ(v), tw = tan.getW(v);
+      const tl2 = tx * tx + ty * ty + tz * tz;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz) || !Number.isFinite(tw)
+        || !Number.isFinite(tl2) || tl2 <= 1e-12 || Math.abs(tw) < 0.5 || Math.abs(tw) > 1.05) {
+        problems.push('bust tangent invalid, non-finite, or zero-length'); break;
+      }
+    }
   }
   return problems;
+}
+
+/**
+ * Zero-allocation boolean validation counterpart to `validatePortraitBust` for hot portrait/binding paths (`GP-1`).
+ * Checks identical vertex/index/skin/normal/region/optional-attribute invariants without allocating error arrays.
+ */
+export function isPortraitBustValid(g: THREE.BufferGeometry, boneCount = BONE_COUNT): boolean {
+  const pos = g.getAttribute('position');
+  if (!pos || pos.itemSize !== 3) return false;
+  const n = pos.count;
+  if (n <= 0 || n >= PORTRAIT_BUST_MAX_VERTICES) return false;
+  const nrm = g.getAttribute('normal');
+  const si = g.getAttribute('aSkinIndex'), sw = g.getAttribute('aSkinWeight');
+  const regA = g.getAttribute('aRegA'), regB = g.getAttribute('aRegB'), regC = g.getAttribute('aRegC');
+  if (!nrm || nrm.itemSize !== 3 || nrm.count !== n) return false;
+  if (!si || si.itemSize !== 4 || si.count !== n || !sw || sw.itemSize !== 4 || sw.count !== n) return false;
+  if (!regA || regA.itemSize !== 4 || regA.count !== n || !regB || regB.itemSize !== 4 || regB.count !== n || !regC || regC.itemSize !== 4 || regC.count !== n) return false;
+  const uv = g.getAttribute('uv');
+  if (uv && (uv.itemSize !== 2 || uv.count !== n)) return false;
+  const part = g.getAttribute('aPart');
+  if (part && (part.itemSize !== 1 || part.count !== n)) return false;
+  const tan = g.getAttribute('tangent');
+  if (tan && (tan.itemSize !== 4 || tan.count !== n)) return false;
+  const index = g.getIndex();
+  if (!index || index.count < 3 || index.count % 3 !== 0) return false;
+  for (let i = 0; i < index.count; i++) {
+    const k = index.getX(i);
+    if (!Number.isInteger(k) || k < 0 || k >= n) return false;
+  }
+  for (let v = 0; v < n; v++) {
+    if (!Number.isFinite(pos.getX(v)) || !Number.isFinite(pos.getY(v)) || !Number.isFinite(pos.getZ(v))) return false;
+    const nx = nrm.getX(v), ny = nrm.getY(v), nz = nrm.getZ(v);
+    const nl2 = nx * nx + ny * ny + nz * nz;
+    if (!Number.isFinite(nl2) || nl2 <= 1e-12) return false;
+    let wSum = 0;
+    for (let k = 0; k < 4; k++) {
+      const b = si.getComponent(v, k), w = sw.getComponent(v, k);
+      if (!Number.isInteger(b) || b < 0 || b >= boneCount || !Number.isFinite(w) || w < 0 || w > 1) return false;
+      wSum += w;
+    }
+    if (Math.abs(wSum - 1) > 0.005) return false;
+    for (let k = 0; k < 4; k++) {
+      if (!Number.isFinite(regA.getComponent(v, k)) || !Number.isFinite(regB.getComponent(v, k)) || !Number.isFinite(regC.getComponent(v, k))) return false;
+    }
+    if (uv && (!Number.isFinite(uv.getX(v)) || !Number.isFinite(uv.getY(v)))) return false;
+    if (part && !Number.isFinite(part.getX(v))) return false;
+    if (tan) {
+      const tx = tan.getX(v), ty = tan.getY(v), tz = tan.getZ(v), tw = tan.getW(v);
+      const tl2 = tx * tx + ty * ty + tz * tz;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz) || !Number.isFinite(tw)
+        || !Number.isFinite(tl2) || tl2 <= 1e-12 || Math.abs(tw) < 0.5 || Math.abs(tw) > 1.05) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -996,6 +1115,10 @@ function validateV2Geometry(g: THREE.BufferGeometry, boneCount: number): string[
   if (!si || si.count !== n || !sw || sw.count !== n) problems.push('v2 part missing skin attributes');
   const idx = g.getIndex();
   if (!idx || idx.count < 3 || idx.count % 3 !== 0) problems.push('v2 part missing index');
+  const uv = g.getAttribute('uv');
+  if (uv && (uv.itemSize !== 2 || uv.count !== n)) problems.push('v2 part uv shape mismatch');
+  const tan = g.getAttribute('tangent');
+  if (tan && (tan.itemSize !== 4 || tan.count !== n)) problems.push('v2 part tangent shape mismatch');
   if (problems.length) return problems;
   for (let i = 0; i < idx!.count; i++) {
     const k = idx!.getX(i);
@@ -1019,6 +1142,17 @@ function validateV2Geometry(g: THREE.BufferGeometry, boneCount: number): string[
       wSum += w;
     }
     if (v < n && Math.abs(wSum - 1) > 0.005) { problems.push('v2 part skin weights do not sum to 1'); break; }
+    if (v < n && uv && (!Number.isFinite(uv.getX(v)) || !Number.isFinite(uv.getY(v)))) {
+      problems.push('v2 part non-finite uv'); break;
+    }
+    if (v < n && tan) {
+      const tx = tan.getX(v), ty = tan.getY(v), tz = tan.getZ(v), tw = tan.getW(v);
+      const tl2 = tx * tx + ty * ty + tz * tz;
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(tz) || !Number.isFinite(tw)
+        || !Number.isFinite(tl2) || tl2 <= 1e-12) {
+        problems.push('v2 part invalid or non-finite tangent'); break;
+      }
+    }
   }
   return problems;
 }
@@ -1163,13 +1297,34 @@ export function parseHeroFamilyScene(
   const zones = parseZones(extras.zones);
   const posDeltaScale = quant ? quant.scale : 1;
 
-  const resolvedFamily: ChimpFamily =
-    typeof extras.family?.name === 'string' && (CHIMP_FAMILIES as readonly string[]).includes(extras.family.name)
-      ? (extras.family.name as ChimpFamily)
-      : typeof extras.family?.id === 'number' && Number.isInteger(extras.family.id)
-          && extras.family.id >= 0 && extras.family.id < CHIMP_FAMILIES.length
-        ? CHIMP_FAMILIES[extras.family.id]
-        : family;
+  const assetKeyMatch = /^chimp\/([^/]+)\/lod[03]$/.exec(id);
+  const expectedFromAssetKey: ChimpFamily | null =
+    assetKeyMatch && (CHIMP_FAMILIES as readonly string[]).includes(assetKeyMatch[1])
+      ? (assetKeyMatch[1] as ChimpFamily)
+      : null;
+
+  let nameFamily: ChimpFamily | null = null;
+  if (extras.family?.name !== undefined) {
+    if (typeof extras.family.name !== 'string' || !(CHIMP_FAMILIES as readonly string[]).includes(extras.family.name)) {
+      throw new Error(`v2 hero asset rejected: invalid extras.family.name ${String(extras.family.name)}`);
+    }
+    nameFamily = extras.family.name as ChimpFamily;
+  }
+  let idFamily: ChimpFamily | null = null;
+  if (extras.family?.id !== undefined) {
+    const rawId = extras.family.id;
+    if (typeof rawId !== 'number' || !Number.isInteger(rawId) || rawId < 0 || rawId >= CHIMP_FAMILIES.length) {
+      throw new Error(`v2 hero asset rejected: invalid extras.family.id ${String(rawId)}`);
+    }
+    idFamily = CHIMP_FAMILIES[rawId];
+  }
+  if (nameFamily !== null && idFamily !== null && nameFamily !== idFamily) {
+    throw new Error(`v2 hero asset rejected: extras.family.name (${nameFamily}) disagrees with extras.family.id (${idFamily})`);
+  }
+  const resolvedFamily: ChimpFamily = nameFamily ?? idFamily ?? expectedFromAssetKey ?? family;
+  if (expectedFromAssetKey !== null && resolvedFamily !== expectedFromAssetKey) {
+    throw new Error(`v2 hero asset rejected: resolved family ${resolvedFamily} mismatches fetched asset ${id} (expected ${expectedFromAssetKey})`);
+  }
   const sculptMaxRad = typeof extras.jawOpenMaxRad === 'number' && extras.jawOpenMaxRad > 0 ? extras.jawOpenMaxRad : AU26_SCULPT_MAX;
 
   const parts: Partial<Record<V2PartName, THREE.BufferGeometry>> = {};
@@ -1178,8 +1333,11 @@ export function parseHeroFamilyScene(
 
   for (const mesh of meshes) {
     const partName = (V2_PART_NAMES as readonly string[]).includes(mesh.name) ? (mesh.name as V2PartName) : 'body';
-    if (!quant && mesh.geometry.morphAttributes.position?.some(isIntegerPositionAttr)) {
-      throw new Error(`v2 part ${partName}: integer or normalized morph POSITION requires valid extras.quant`);
+    const morphPosAttrs = mesh.geometry.morphAttributes.position;
+    if (morphPosAttrs) {
+      for (let t = 0; t < morphPosAttrs.length; t++) {
+        assertValidPositionEncoding(morphPosAttrs[t], quant, `v2 part ${partName} morph[${t}]`);
+      }
     }
     const norm = normalizeV2Geometry(mesh.geometry, quant, zones, DEFAULT_PART_ID[partName]);
     const partProblems = validateV2Geometry(norm, abi.boneCount);

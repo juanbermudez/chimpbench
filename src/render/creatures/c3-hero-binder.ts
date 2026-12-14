@@ -9,7 +9,7 @@ import type * as T from 'three/webgpu';
 import {
   CHIMP_FAMILIES, CHIMP_SHARED_TEXTURE_IDS, CHIMP_TEXTURE_ARRAYS, FAMILY_ID, PORTRAIT_BUST_ASSET_ID,
   PORTRAIT_BUST_MAX_VERTICES, V2_TIER_DISSOLVE_S, createHeroFamilyBinder, evaluateMultiPartMorphBankCPU,
-  familyHeroAssetId, familyLod0AssetId, selectChimpFamily, validatePortraitBust,
+  familyHeroAssetId, familyLod0AssetId, isPortraitBustValid, selectChimpFamily,
   type ChimpDetailTextures, type ChimpFamily, type HeroFamilyBinder, type HeroFamilyBinderOptions,
   type ResolvedHeroAsset,
 } from './body-hero';
@@ -321,9 +321,48 @@ export function createC3HeroBinder(options: C3HeroBinderOptions): C3HeroBinder {
   const bustBindingSlot: MutableV2Bindings = makeMutableBindings(tierMix);
   const driveScratch = createFaceDrive();
   const facsScratch = createFACS();
-  const validatedBusts = new WeakSet<THREE.BufferGeometry>();
+  const bustStamps = new WeakMap<THREE.BufferGeometry, { refs: (object | null)[]; vers: Int32Array }>();
   const familyAu26Scale = new Float64Array(CHIMP_FAMILIES.length).fill(AU26_RIG_SCALE);
   let morphScratch = new Float32Array(32);
+
+  const BUST_STAMP_ATTRS = [
+    'position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC', 'uv', 'aPart', 'tangent',
+  ] as const;
+
+  function bustStampMatches(b: THREE.BufferGeometry): boolean {
+    const stamp = bustStamps.get(b);
+    if (!stamp) return false;
+    const idx = b.getIndex();
+    if ((idx ?? null) !== stamp.refs[BUST_STAMP_ATTRS.length] || (idx ? idx.version : -1) !== stamp.vers[BUST_STAMP_ATTRS.length]) {
+      return false;
+    }
+    for (let i = 0; i < BUST_STAMP_ATTRS.length; i++) {
+      const a = b.getAttribute(BUST_STAMP_ATTRS[i]) as THREE.BufferAttribute | THREE.InterleavedBufferAttribute | undefined;
+      const v = !a ? -1 : (a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute
+        ? (a as THREE.InterleavedBufferAttribute).data.version
+        : (a as THREE.BufferAttribute).version;
+      if ((a ?? null) !== stamp.refs[i] || v !== stamp.vers[i]) return false;
+    }
+    return true;
+  }
+
+  function recordBustStamp(b: THREE.BufferGeometry): void {
+    let stamp = bustStamps.get(b);
+    if (!stamp) {
+      stamp = { refs: new Array(BUST_STAMP_ATTRS.length + 1), vers: new Int32Array(BUST_STAMP_ATTRS.length + 1) };
+      bustStamps.set(b, stamp);
+    }
+    for (let i = 0; i < BUST_STAMP_ATTRS.length; i++) {
+      const a = b.getAttribute(BUST_STAMP_ATTRS[i]) as THREE.BufferAttribute | THREE.InterleavedBufferAttribute | undefined;
+      stamp.refs[i] = a ?? null;
+      stamp.vers[i] = !a ? -1 : (a as THREE.InterleavedBufferAttribute).isInterleavedBufferAttribute
+        ? (a as THREE.InterleavedBufferAttribute).data.version
+        : (a as THREE.BufferAttribute).version;
+    }
+    const idx = b.getIndex();
+    stamp.refs[BUST_STAMP_ATTRS.length] = idx ?? null;
+    stamp.vers[BUST_STAMP_ATTRS.length] = idx ? idx.version : -1;
+  }
 
   function syncFamilyAu26Scale(family: ChimpFamily): void {
     const active = raw.active(family);
@@ -461,9 +500,12 @@ export function createC3HeroBinder(options: C3HeroBinderOptions): C3HeroBinder {
       if (!b) return null;
       const pos = b.getAttribute('position');
       if (!pos || pos.count <= 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES) return null;
-      if (!validatedBusts.has(b)) {
-        if (validatePortraitBust(b).length > 0) return null;
-        validatedBusts.add(b);
+      if (!bustStampMatches(b)) {
+        if (!isPortraitBustValid(b)) {
+          bustStamps.delete(b);
+          return null;
+        }
+        recordBustStamp(b);
       }
       return b;
     },

@@ -19,8 +19,8 @@ import {
 import { buildChimpGeometry } from '../src/render/creatures/body';
 import {
   CHIMP_FAMILIES, PORTRAIT_BUST_ASSET_ID, PORTRAIT_BUST_MAX_VERTICES, V2_TIER_DISSOLVE_S,
-  familyHeroAssetId, familyLod0AssetId, parseHeroFamilyScene, selectChimpFamily, validatePortraitBust,
-  type ChimpFamily,
+  familyHeroAssetId, familyLod0AssetId, isPortraitBustValid, parseHeroFamilyScene, selectChimpFamily,
+  validatePortraitBust, type ChimpFamily,
 } from '../src/render/creatures/body-hero';
 import {
   AU26_RIG_SCALE, AU26_SCULPT_MAX, C3_LOOKDEV_IN, C3_LOOKDEV_IN_SIZE, C3_LOOKDEV_OUT, C3_LOOKDEV_OUT_SIZE,
@@ -33,7 +33,7 @@ import { PORTRAIT_LAYER, PORTRAIT_SIZE, type PortraitSubject } from '../src/rend
 import { PI, POSE_SIZE, ROW, ROW_TEXELS } from '../src/render/creatures/rig';
 import { Owner, createNoiseTexture } from '../src/render/env/shared';
 import {
-  PORTRAIT_BUST_LEDGER_ROW, createC3GpuPortrait, createC3PortraitHost,
+  PORTRAIT_BUST_LEDGER_ROW, PORTRAIT_LEDGER_ROW, createC3GpuPortrait, createC3PortraitHost,
 } from '../src/render/webgpu/c3-bust-host';
 import { createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
 import { createEnvPasses, createEnvUniforms } from '../src/render/webgpu/env-passes';
@@ -41,7 +41,7 @@ import { LEDGER_CAP, createGpuLedger } from '../src/render/webgpu/ledger';
 import { createChimpMaterials, createChimpStill } from '../src/render/webgpu/tsl-chimp';
 import { createMaterials } from '../src/render/webgpu/tsl-materials';
 import {
-  PORTRAIT_BYTES, PORTRAIT_READBACK_BYTES, PORTRAIT_ROW, portraitBustBytes,
+  PORTRAIT_BYTES, PORTRAIT_READBACK_BYTES, PORTRAIT_ROW, createGpuPortrait, portraitBustBytes,
   type PortraitRenderer,
 } from '../src/render/webgpu/webgpu-portrait';
 import { createWorld } from '../src/simulation';
@@ -687,8 +687,11 @@ test('createC3PortraitHost adversarial ledger controls: reserveBust refusal, bin
     ledger.retire(50);
 
     assert.equal(wired.host.bustLedgerBytes(), 0, 'exact 0 B bust ledger balance after teardown');
+    assert.equal(wired.host.portraitLedgerBytes(), 0, 'exact 0 B portrait target row after teardown');
     assert.equal(ledger.rows().get(PORTRAIT_BUST_LEDGER_ROW), undefined);
+    assert.equal(ledger.rows().get(PORTRAIT_LEDGER_ROW), undefined);
     assert.equal(ledger.pending(), 0, 'zero fenced pending bytes after retire');
+    assert.equal(wired.host.pendingDisposals(), 0, 'all fenced disposals drained after retire');
     assert.equal(wired.host.stats.reserves, wired.host.stats.releases, '1:1 reserve/release parity');
     assert.ok(wired.host.stats.doubleReleasesPrevented >= 1, 'adversarial double-release blocked');
 
@@ -878,4 +881,780 @@ test('C3 asset ID helpers cover all 4 families + standalone bust', () => {
     assert.equal(familyLod0AssetId(fam), `chimp/${fam}/lod0`);
   }
   assert.equal(PORTRAIT_BUST_ASSET_ID, 'chimp/portrait-bust');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. R1 Audit Regressions (All 6 Blockers from review-w3-c3e-astra-high.md)
+
+function mutateGlbJson(glb: Buffer, mutate: (json: Record<string, unknown>) => void): ArrayBuffer {
+  const copy = Buffer.from(glb);
+  const jsonLen = copy.readUInt32LE(12);
+  const jsonType = copy.readUInt32LE(16);
+  assert.equal(jsonType, 0x4e4f534a, 'expected JSON chunk');
+  const rawStr = copy.subarray(20, 20 + jsonLen).toString('utf8');
+  const parsed = JSON.parse(rawStr) as Record<string, unknown>;
+  mutate(parsed);
+  const nextStr = JSON.stringify(parsed);
+  const nextBuf = Buffer.from(nextStr, 'utf8');
+  assert.ok(nextBuf.length <= jsonLen, `mutated JSON (${nextBuf.length} B) must fit inside original chunk (${jsonLen} B)`);
+  nextBuf.copy(copy, 20);
+  copy.fill(0x20, 20 + nextBuf.length, 20 + jsonLen);
+  return Uint8Array.from(copy).buffer;
+}
+
+test('R1 Fix 1: throwing allowBustBind and throwing host.bindBust roll back atomically to hero fallback with 0 B bust leak before teardown', async () => {
+  const owner = new Owner();
+  const rows = owner.own(new T.DataTexture(new Float32Array(4 * ROW_TEXELS * 4), ROW_TEXELS, 4, T.RGBAFormat, T.FloatType));
+  const look = {
+    uWet: { value: 0.2 }, uFill: { value: new T.Color(0.2, 0.2, 0.2) },
+    uRim: { value: new T.Color(0.3, 0.3, 0.3) }, uExposure: { value: 1 }, uSkyBounce: { value: 0.3 },
+  };
+  const stub = owner.own(createStubEnvPasses(createMaterials(owner), owner));
+  const pixels = makePortraitPixels();
+  const source = makePortraitSource();
+  const env = await createRealP1AssetEnv({ bc: true, etc2: false, astc: false });
+  const binder = createC3HeroBinder({ assets: env.manager, compression: { bc: true, etc2: false, astc: false } });
+  binder.requestAllFamilies();
+  await env.pump(140);
+  binder.promoteAll(false);
+  binder.step(V2_TIER_DISSOLVE_S);
+  const femaleBust = binder.portraitBust('adult-female') as unknown as T.BufferGeometry;
+  const lod0 = buildChimpGeometry(0.015).geometry;
+
+  const makeHeroScene = () => {
+    const scene = new T.Scene();
+    const heroGeo = lod0.clone() as unknown as T.BufferGeometry;
+    heroGeo.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([0]), 1));
+    heroGeo.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+    const heroMesh = new T.InstancedMesh(heroGeo, new T.NodeMaterial(), 1);
+    heroMesh.name = 'chimp-portrait';
+    heroMesh.layers.set(PORTRAIT_LAYER);
+    scene.add(heroMesh);
+    return { scene, heroGeo };
+  };
+  const makeStubRenderer = () => {
+    let rt: T.RenderTarget | null = null;
+    return {
+      getRenderTarget: () => rt, setRenderTarget: (t: T.RenderTarget | null) => { rt = t; },
+      getClearColor: (c: T.Color) => c.setHex(0), getClearAlpha: () => 1, setClearColor() {},
+      compileAsync: async () => {}, render() {}, readRenderTargetPixelsAsync: async () => pixels,
+    } as unknown as PortraitRenderer;
+  };
+
+  // 1A: Throwing allowBustBind gate inside createC3GpuPortrait.
+  {
+    const { scene, heroGeo } = makeHeroScene();
+    const ledger = createGpuLedger(LEDGER_CAP.high);
+    let wrapDisposed = 0;
+    const seen = new Set<T.BufferGeometry>();
+    const wired = createC3GpuPortrait({
+      renderer: makeStubRenderer(),
+      scene,
+      ledger,
+      rows,
+      light: stub.light,
+      look,
+      bust: () => femaleBust,
+      v2Bindings: () => binder.v2Bindings('adult-female'),
+      allowBustBind: (mesh) => {
+        if (!seen.has(mesh.geometry)) {
+          seen.add(mesh.geometry);
+          mesh.geometry.addEventListener('dispose', () => { wrapDisposed++; });
+        }
+        throw new Error('simulated allowBustBind throw');
+      },
+    });
+    const { canvas } = makeStubPortraitCanvas();
+    assert.doesNotThrow(() => {
+      wired.portrait.request(1, canvas);
+      wired.portrait.render(source, 1000, true);
+    });
+    await new Promise(r => setTimeout(r, 0));
+    assert.doesNotThrow(() => {
+      wired.portrait.render(source, 1016, true);
+    });
+    await new Promise(r => setTimeout(r, 0));
+
+    // Must already be 0 B live BEFORE teardown, with hero fallback rendered!
+    assert.equal(wired.portrait.usingBust, false);
+    assert.equal(wired.portrait.stats.heroFallbacks, 1);
+    assert.ok(wired.portrait.stats.refused >= 1);
+    assert.ok(wired.host.stats.bustBindRefusals >= 1);
+    assert.equal(wired.host.bustLedgerBytes(), 0, '0 B bust leak BEFORE teardown on allowBustBind throw');
+    assert.equal(wired.host.stats.reserves, wired.host.stats.releases, '1:1 reserve/release rollback');
+    assert.ok(wrapDisposed >= 1, 'unused wrapper disposed immediately on throw');
+
+    wired.dispose();
+    heroGeo.dispose();
+  }
+
+  // 1B: Throwing host.bindBust directly on createGpuPortrait.
+  {
+    const { scene, heroGeo } = makeHeroScene();
+    let reserves = 0, releases = 0, heroBinds = 0, wrapDisposed = 0;
+    const seen = new Set<T.BufferGeometry>();
+    const portrait = createGpuPortrait({
+      renderer: makeStubRenderer(),
+      scene,
+      bind: () => { heroBinds++; return true; },
+      bindBust: (mesh) => {
+        if (!seen.has(mesh.geometry)) {
+          seen.add(mesh.geometry);
+          mesh.geometry.addEventListener('dispose', () => { wrapDisposed++; });
+        }
+        throw new Error('simulated host.bindBust throw');
+      },
+      reserve: () => true,
+      bust: () => femaleBust,
+      reserveBust: () => { reserves++; return true; },
+      releaseBust: () => { releases++; },
+    });
+    const { canvas } = makeStubPortraitCanvas();
+    assert.doesNotThrow(() => {
+      portrait.request(1, canvas);
+      portrait.render(source, 1000, true);
+    });
+    await new Promise(r => setTimeout(r, 0));
+    assert.doesNotThrow(() => {
+      portrait.render(source, 1016, true);
+    });
+    await new Promise(r => setTimeout(r, 0));
+
+    assert.equal(portrait.usingBust, false);
+    assert.equal(portrait.stats.heroFallbacks, 1);
+    assert.ok(portrait.stats.refused >= 1);
+    assert.ok(heroBinds >= 1);
+    assert.equal(reserves, releases, 'throwing host.bindBust released reservation before teardown');
+    assert.ok(wrapDisposed >= 1, 'throwing host.bindBust disposed unused wrapper immediately');
+    portrait.dispose();
+    heroGeo.dispose();
+  }
+
+  lod0.dispose();
+  binder.dispose();
+  env.manager.dispose();
+  owner.dispose();
+});
+
+test('R1 Fix 2: portraitBustBytes matches exact WebGPU device descriptors (Uint16->Uint32 widening invariant) with 0 shortfalls under narrow cap', async () => {
+  const owner = new Owner();
+  const rows = owner.own(new T.DataTexture(new Float32Array(4 * ROW_TEXELS * 4), ROW_TEXELS, 4, T.RGBAFormat, T.FloatType));
+  const look = {
+    uWet: { value: 0.2 }, uFill: { value: new T.Color(0.2, 0.2, 0.2) },
+    uRim: { value: new T.Color(0.3, 0.3, 0.3) }, uExposure: { value: 1 }, uSkyBounce: { value: 0.3 },
+  };
+  const stub = owner.own(createStubEnvPasses(createMaterials(owner), owner));
+  const pixels = makePortraitPixels();
+  const source = makePortraitSource();
+  const env = await createRealP1AssetEnv({ bc: true, etc2: false, astc: false });
+  const binder = createC3HeroBinder({ assets: env.manager, compression: { bc: true, etc2: false, astc: false } });
+  binder.requestAllFamilies();
+  await env.pump(140);
+  binder.promoteAll(false);
+  binder.step(V2_TIER_DISSOLVE_S);
+
+  // Independently verify exact device descriptor bytes for all 5 P1 busts (interleaved 26*4 + uv 8 + aPart 4 + widened Uint32 index 4).
+  const expectedDeviceBytes: readonly [string, T.BufferGeometry, number][] = [
+    ['adult-male', binder.portraitBust('adult-male') as unknown as T.BufferGeometry, 329364],
+    ['adult-female', binder.portraitBust('adult-female') as unknown as T.BufferGeometry, 330364],
+    ['juvenile', binder.portraitBust('juvenile') as unknown as T.BufferGeometry, 219868],
+    ['infant', binder.portraitBust('infant') as unknown as T.BufferGeometry, 171100],
+    ['standalone', binder.standalonePortraitBust() as unknown as T.BufferGeometry, 329364],
+  ];
+  for (const [label, bust, expected] of expectedDeviceBytes) {
+    const verts = bust.getAttribute('position').count;
+    const indices = bust.getIndex()!.count;
+    const independent = verts * (26 * 4 + 2 * 4 + 1 * 4) + indices * 4;
+    assert.equal(independent, expected, `${label}: independent device math`);
+    assert.equal(portraitBustBytes(bust), expected, `${label}: portraitBustBytes matches exact WebGPU device size`);
+  }
+
+  // Simulate Three WebGPUAttributeUtils widening index from Uint16Array -> Uint32Array in place: size stays invariant!
+  const femaleClone = (binder.portraitBust('adult-female') as unknown as T.BufferGeometry).clone();
+  const beforeWiden = portraitBustBytes(femaleClone);
+  const oldIdx = femaleClone.getIndex()!;
+  assert.ok(oldIdx.array instanceof Uint16Array, 'source bust starts with Uint16 index');
+  (oldIdx as { array: ArrayBufferView }).array = Uint32Array.from(oldIdx.array as Uint16Array);
+  const afterWiden = portraitBustBytes(femaleClone);
+  assert.equal(beforeWiden, 330364);
+  assert.equal(afterWiden, beforeWiden, 'portraitBustBytes is invariant across Uint16 -> Uint32 widening');
+  femaleClone.dispose();
+
+  const femaleBust = binder.portraitBust('adult-female') as unknown as T.BufferGeometry;
+  const exactFemaleBytes = portraitBustBytes(femaleBust);
+  const lod0 = buildChimpGeometry(0.015).geometry;
+  const makeStubRenderer = () => {
+    let rt: T.RenderTarget | null = null;
+    return {
+      getRenderTarget: () => rt, setRenderTarget: (t: T.RenderTarget | null) => { rt = t; },
+      getClearColor: (c: T.Color) => c.setHex(0), getClearAlpha: () => 1, setClearColor() {},
+      compileAsync: async () => {}, render() {}, readRenderTargetPixelsAsync: async () => pixels,
+    } as unknown as PortraitRenderer;
+  };
+  const makeHeroScene = () => {
+    const scene = new T.Scene();
+    const heroGeo = lod0.clone() as unknown as T.BufferGeometry;
+    heroGeo.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([0]), 1));
+    heroGeo.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+    const heroMesh = new T.InstancedMesh(heroGeo, new T.NodeMaterial(), 1);
+    heroMesh.name = 'chimp-portrait';
+    heroMesh.layers.set(PORTRAIT_LAYER);
+    scene.add(heroMesh);
+    return { scene, heroGeo };
+  };
+
+  // Narrow cap = PORTRAIT_BYTES + exactFemaleBytes -> succeeds with 0 shortfall callbacks when device buffers upload!
+  {
+    const { scene, heroGeo } = makeHeroScene();
+    const ledger = createGpuLedger(PORTRAIT_BYTES + exactFemaleBytes);
+    const shortfalls: string[] = [];
+    ledger.onShortfall((name, bytes) => shortfalls.push(`${name}:${bytes}`));
+    const wired = createC3GpuPortrait({
+      renderer: makeStubRenderer(),
+      scene,
+      ledger,
+      rows,
+      light: stub.light,
+      look,
+      bindHeroMesh: () => true,
+      bust: () => femaleBust,
+      v2Bindings: () => binder.v2Bindings('adult-female'),
+    });
+    const { canvas } = makeStubPortraitCanvas();
+    wired.portrait.request(1, canvas);
+    wired.portrait.render(source, 1000, true);
+    await new Promise(r => setTimeout(r, 0));
+    wired.portrait.render(source, 1016, true);
+    await new Promise(r => setTimeout(r, 0));
+
+    assert.equal(wired.portrait.usingBust, true);
+    // Simulate tapped WebGPU device allocations matching the 4 buffers (packed body + uv + aPart + Uint32 index).
+    const verts = femaleBust.getAttribute('position').count;
+    const indices = femaleBust.getIndex()!.count;
+    const t0 = ledger.created(PORTRAIT_BUST_LEDGER_ROW, 'char', verts * 26 * 4);
+    const t1 = ledger.created(PORTRAIT_BUST_LEDGER_ROW, 'char', verts * 8);
+    const t2 = ledger.created(PORTRAIT_BUST_LEDGER_ROW, 'char', verts * 4);
+    const t3 = ledger.created(PORTRAIT_BUST_LEDGER_ROW, 'char', indices * 4);
+    assert.deepEqual(shortfalls, [], 'zero shortfalls on exact narrow cap');
+    assert.ok(ledger.used() <= ledger.capBytes, `used ${ledger.used()} <= cap ${ledger.capBytes}`);
+    ledger.destroyed(t0); ledger.destroyed(t1); ledger.destroyed(t2); ledger.destroyed(t3);
+    wired.dispose();
+    heroGeo.dispose();
+  }
+
+  // Narrow cap = PORTRAIT_BYTES + exactFemaleBytes - 1 -> cleanly refused, hero fallback, 0 B bust leak!
+  {
+    const { scene, heroGeo } = makeHeroScene();
+    const ledger = createGpuLedger(PORTRAIT_BYTES + exactFemaleBytes - 1);
+    const wired = createC3GpuPortrait({
+      renderer: makeStubRenderer(),
+      scene,
+      ledger,
+      rows,
+      light: stub.light,
+      look,
+      bindHeroMesh: () => true,
+      bust: () => femaleBust,
+      v2Bindings: () => binder.v2Bindings('adult-female'),
+    });
+    const { canvas } = makeStubPortraitCanvas();
+    wired.portrait.request(1, canvas);
+    wired.portrait.render(source, 1000, true);
+    await new Promise(r => setTimeout(r, 0));
+    wired.portrait.render(source, 1016, true);
+    await new Promise(r => setTimeout(r, 0));
+
+    assert.equal(wired.portrait.usingBust, false, 'exactFemaleBytes - 1 refused cleanly');
+    assert.equal(wired.portrait.stats.heroFallbacks, 1);
+    assert.ok(wired.portrait.stats.refused >= 1);
+    assert.equal(wired.host.bustLedgerBytes(), 0);
+    wired.dispose();
+    heroGeo.dispose();
+  }
+
+  lod0.dispose();
+  binder.dispose();
+  env.manager.dispose();
+  owner.dispose();
+});
+
+test('R1 Fix 3 & 4: fenced disposal order across 5 draws + host target release + token-scoped releaseBust against delayed duplicates', async () => {
+  const owner = new Owner();
+  const rows = owner.own(new T.DataTexture(new Float32Array(4 * ROW_TEXELS * 4), ROW_TEXELS, 4, T.RGBAFormat, T.FloatType));
+  const look = {
+    uWet: { value: 0.2 }, uFill: { value: new T.Color(0.2, 0.2, 0.2) },
+    uRim: { value: new T.Color(0.3, 0.3, 0.3) }, uExposure: { value: 1 }, uSkyBounce: { value: 0.3 },
+  };
+  const stub = owner.own(createStubEnvPasses(createMaterials(owner), owner));
+  const pixels = makePortraitPixels();
+  const source = makePortraitSource();
+  const env = await createRealP1AssetEnv({ bc: true, etc2: false, astc: false });
+  const binder = createC3HeroBinder({ assets: env.manager, compression: { bc: true, etc2: false, astc: false } });
+  binder.requestAllFamilies();
+  await env.pump(140);
+  binder.promoteAll(false);
+  binder.step(V2_TIER_DISSOLVE_S);
+
+  const maleBust = binder.portraitBust('adult-male') as unknown as T.BufferGeometry;
+  const femaleBust = binder.portraitBust('adult-female') as unknown as T.BufferGeometry;
+  const juvBust = binder.portraitBust('juvenile') as unknown as T.BufferGeometry;
+  const infantBust = binder.portraitBust('infant') as unknown as T.BufferGeometry;
+  const standaloneBust = binder.standalonePortraitBust() as unknown as T.BufferGeometry;
+  const lod0 = buildChimpGeometry(0.015).geometry;
+
+  // Part A: 5 sequential draws with withheld retire(1..5) until AFTER double teardown.
+  {
+    const scene = new T.Scene();
+    const heroGeo = lod0.clone() as unknown as T.BufferGeometry;
+    heroGeo.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([0]), 1));
+    heroGeo.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+    const heroMesh = new T.InstancedMesh(heroGeo, new T.NodeMaterial(), 1);
+    heroMesh.name = 'chimp-portrait';
+    heroMesh.layers.set(PORTRAIT_LAYER);
+    scene.add(heroMesh);
+
+    const ledger = createGpuLedger(LEDGER_CAP.high);
+    let rt: T.RenderTarget | null = null;
+    const renderer = {
+      getRenderTarget: () => rt, setRenderTarget: (t: T.RenderTarget | null) => { rt = t; },
+      getClearColor: (c: T.Color) => c.setHex(0), getClearAlpha: () => 1, setClearColor() {},
+      compileAsync: async () => {}, render() {}, readRenderTargetPixelsAsync: async () => pixels,
+    } as unknown as PortraitRenderer;
+
+    const draws: readonly [string, ChimpFamily, T.BufferGeometry][] = [
+      ['male', 'adult-male', maleBust],
+      ['female', 'adult-female', femaleBust],
+      ['juvenile', 'juvenile', juvBust],
+      ['infant', 'infant', infantBust],
+      ['standalone', 'adult-male', standaloneBust],
+    ];
+    let currentBust: T.BufferGeometry = maleBust;
+    let currentFam: ChimpFamily = 'adult-male';
+    const disposedWraps: string[] = [];
+    let bufferDestroys = 0;
+    const trackedWraps = new Set<T.BufferGeometry>();
+
+    const wired = createC3GpuPortrait({
+      renderer,
+      scene,
+      ledger,
+      rows,
+      light: stub.light,
+      look,
+      bindHeroMesh: () => true,
+      bust: () => currentBust,
+      v2Bindings: () => binder.v2Bindings(currentFam),
+      allowBustBind: (mesh) => {
+        const wrap = mesh.geometry;
+        if (!trackedWraps.has(wrap)) {
+          trackedWraps.add(wrap);
+          const tag = draws.find(d => d[2] === currentBust)?.[0] ?? 'unknown';
+          wrap.addEventListener('dispose', () => {
+            disposedWraps.push(tag);
+            // Count live GPU attributes still attached (packed body, uv, aPart, index -> 4 per bust; aSlot/aLodFade must be detached).
+            assert.equal(wrap.getAttribute('aSlot'), undefined, 'borrowed hero aSlot detached before dispose');
+            assert.equal(wrap.getAttribute('aLodFade'), undefined, 'borrowed hero aLodFade detached before dispose');
+            const holders = new Set<object>();
+            for (const a of Object.values(wrap.attributes)) {
+              const h = (a as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+                ? (a as T.InterleavedBufferAttribute).data
+                : a;
+              holders.add(h);
+            }
+            if (wrap.getIndex()) holders.add(wrap.getIndex()!);
+            bufferDestroys += holders.size;
+          });
+        }
+        return true;
+      },
+    });
+    const { canvas } = makeStubPortraitCanvas();
+    const take = async (id: number, now: number) => {
+      wired.portrait.request(id, canvas);
+      wired.portrait.render(source, now, true);
+      await new Promise(r => setTimeout(r, 0));
+      wired.portrait.render(source, now + 16, true);
+      await new Promise(r => setTimeout(r, 0));
+    };
+
+    let t = 1000;
+    let targetDisposed = 0;
+    let bustMatDisposed = 0;
+    for (let i = 0; i < draws.length; i++) {
+      currentFam = draws[i][1];
+      currentBust = draws[i][2];
+      await take(i + 1, t);
+      if (i === 0) {
+        wired.portrait.target!.addEventListener('dispose', () => { targetDisposed++; });
+        wired.host.bustMaterial!.addEventListener('dispose', () => { bustMatDisposed++; });
+      }
+      // Submit frame serial i+1 AFTER draw (matching real frame submission) without retiring yet!
+      ledger.submit(i + 1);
+      t += 400;
+    }
+
+    // Double teardown BEFORE any retire(serial) -> ZERO wrapper disposals, ZERO buffer destroys, ZERO target/material disposals!
+    wired.portrait.dispose();
+    wired.portrait.dispose();
+    wired.host.dispose();
+    wired.host.dispose();
+
+    assert.deepEqual(disposedWraps, [], '0 wrapper disposals before retire(1)');
+    assert.equal(bufferDestroys, 0, '0 GPU buffer destroys before retire(1)');
+    assert.equal(targetDisposed, 0, '0 target disposals before retire(5)');
+    assert.equal(bustMatDisposed, 0, '0 material disposals before retire(5)');
+    assert.equal(wired.host.bustLedgerBytes(), 0, 'bust row released');
+    assert.equal(wired.host.portraitLedgerBytes(), 0, 'host portrait target row (2,004,864 B) released');
+
+    // Step retire(1..5): each wrapper disposes ONCE in exact completion order!
+    ledger.retire(1);
+    assert.deepEqual(disposedWraps, ['male']);
+    assert.equal(bufferDestroys, 4);
+    ledger.retire(2);
+    assert.deepEqual(disposedWraps, ['male', 'female']);
+    assert.equal(bufferDestroys, 8);
+    ledger.retire(3);
+    assert.deepEqual(disposedWraps, ['male', 'female', 'juvenile']);
+    assert.equal(bufferDestroys, 12);
+    ledger.retire(4);
+    assert.deepEqual(disposedWraps, ['male', 'female', 'juvenile', 'infant']);
+    assert.equal(bufferDestroys, 16);
+    assert.equal(targetDisposed, 0);
+    ledger.retire(5);
+    assert.deepEqual(disposedWraps, ['male', 'female', 'juvenile', 'infant', 'standalone']);
+    assert.equal(bufferDestroys, 20);
+    assert.equal(targetDisposed, 1, 'portrait target disposed once on retire(5)');
+    assert.equal(bustMatDisposed, 1, 'bust material disposed once on retire(5)');
+    assert.equal(wired.host.pendingDisposals(), 0);
+    assert.equal(ledger.pending(), 0);
+    assert.equal(ledger.usedBy('char'), 0, '0 B char ledger balance after retire(5)');
+
+    // Repeated retire(5) is a strict no-op.
+    ledger.retire(5);
+    assert.equal(disposedWraps.length, 5);
+    assert.equal(bufferDestroys, 20);
+    assert.equal(targetDisposed, 1);
+    heroGeo.dispose();
+  }
+
+  // Part B (Fix 4): Token-scoped & byte-guarded releaseBust ignores delayed duplicates across unequal AND equal-sized swaps!
+  {
+    const scene = new T.Scene();
+    const heroGeo = lod0.clone() as unknown as T.BufferGeometry;
+    heroGeo.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([0]), 1));
+    heroGeo.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+    const heroMesh = new T.InstancedMesh(heroGeo, new T.NodeMaterial(), 1);
+    heroMesh.name = 'chimp-portrait';
+    heroMesh.layers.set(PORTRAIT_LAYER);
+    scene.add(heroMesh);
+    const ledger = createGpuLedger(LEDGER_CAP.high);
+    let rt: T.RenderTarget | null = null;
+    const renderer = {
+      getRenderTarget: () => rt, setRenderTarget: (t: T.RenderTarget | null) => { rt = t; },
+      getClearColor: (c: T.Color) => c.setHex(0), getClearAlpha: () => 1, setClearColor() {},
+      compileAsync: async () => {}, render() {}, readRenderTargetPixelsAsync: async () => pixels,
+    } as unknown as PortraitRenderer;
+
+    let currentBust: T.BufferGeometry = maleBust;
+    const wired = createC3GpuPortrait({
+      renderer, scene, ledger, rows, light: stub.light, look,
+      bindHeroMesh: () => true,
+      bust: () => currentBust,
+      v2Bindings: () => binder.v2Bindings('adult-male'),
+    });
+    const { canvas } = makeStubPortraitCanvas();
+    const take = async (id: number, now: number) => {
+      wired.portrait.request(id, canvas);
+      wired.portrait.render(source, now, true);
+      await new Promise(r => setTimeout(r, 0));
+      wired.portrait.render(source, now + 16, true);
+      await new Promise(r => setTimeout(r, 0));
+    };
+
+    // Draw male (329,364 B), then replace with female (330,364 B).
+    await take(1, 1000);
+    const maleBytes = portraitBustBytes(maleBust);
+    const maleToken = wired.host.activeBustToken;
+    assert.ok(maleToken > 0);
+    assert.equal(wired.host.bustLedgerBytes(), maleBytes);
+
+    currentBust = femaleBust;
+    await take(2, 1500);
+    const femaleBytes = portraitBustBytes(femaleBust);
+    const femaleToken = wired.host.activeBustToken;
+    assert.notEqual(femaleToken, maleToken);
+    assert.equal(wired.host.bustLedgerBytes(), femaleBytes);
+
+    // Delayed duplicate release of male (by bytes alone, by bytes+staleToken, or by femaleBytes+staleToken) MUST NOT touch female!
+    wired.host.releaseBust(maleBytes);
+    wired.host.releaseBust(maleBytes, maleToken);
+    wired.host.releaseBust(femaleBytes, maleToken);
+    assert.equal(wired.host.bustLedgerBytes(), femaleBytes, 'live female row preserved against stale male releases');
+    assert.equal(wired.portrait.usingBust, true);
+
+    // Swap back to equal-sized standalone bust (329,364 B == maleBytes, new token!).
+    currentBust = standaloneBust;
+    await take(3, 2000);
+    const standaloneToken = wired.host.activeBustToken;
+    assert.equal(portraitBustBytes(standaloneBust), maleBytes);
+    assert.notEqual(standaloneToken, maleToken);
+    assert.equal(wired.host.bustLedgerBytes(), maleBytes);
+
+    // Delayed male release with IDENTICAL byte size (both with stale token and tokenless) MUST NOT free live standalone row!
+    wired.host.releaseBust(maleBytes, maleToken);
+    wired.host.releaseBust(maleBytes);
+    assert.equal(wired.host.bustLedgerBytes(), maleBytes, 'equal-sized live standalone row protected by ownership token');
+    assert.ok(wired.host.stats.staleReleasesIgnored >= 5);
+
+    wired.dispose();
+    assert.equal(wired.host.bustLedgerBytes(), 0);
+    assert.equal(wired.host.portraitLedgerBytes(), 0);
+    heroGeo.dispose();
+  }
+
+  lod0.dispose();
+  binder.dispose();
+  env.manager.dispose();
+  owner.dispose();
+});
+
+test('R1 Fix 5: reject unnormalized integer base/morph POSITION and family metadata/key mismatches on byte-preserved mutated GLBs', async () => {
+  await MeshoptDecoder.ready;
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  const manifest = JSON.parse(readPublic('assets/manifest.json').toString('utf8')) as AssetManifest;
+  const femL3Entry = manifest.entries.find(e => e.id === familyHeroAssetId('adult-female'))!;
+  const femL0Entry = manifest.entries.find(e => e.id === familyLod0AssetId('adult-female'))!;
+  const femL3Raw = readPublic(femL3Entry.file);
+  const femL0Raw = readPublic(femL0Entry.file);
+
+  // 5A: Removing `normalized: true` from female body POSITION accessor -> rejected (never inflates to Y = 20,084 m).
+  const unnormBaseGlb = mutateGlbJson(femL3Raw, json => {
+    const meshes = json.meshes as { name: string; primitives: { attributes: { POSITION: number } }[] }[];
+    const bodyMesh = meshes.find(m => m.name === 'body')!;
+    const accIdx = bodyMesh.primitives[0].attributes.POSITION;
+    const accessors = json.accessors as { normalized?: boolean }[];
+    delete accessors[accIdx].normalized;
+  });
+  assert.equal(unnormBaseGlb.byteLength, femL3Raw.byteLength, 'byte-preserved mutated GLB');
+  const unnormBaseScene = await loader.parseAsync(unnormBaseGlb, '');
+  assert.throws(
+    () => parseHeroFamilyScene(unnormBaseScene.scene, 'adult-female', femL3Entry.id, unnormBaseGlb.byteLength),
+    /normalized: true/i,
+    'unnormalized integer base POSITION rejected',
+  );
+
+  // 5B: Removing `normalized: true` from a morph target POSITION accessor -> rejected.
+  const unnormMorphGlb = mutateGlbJson(femL3Raw, json => {
+    const meshes = json.meshes as { name: string; primitives: { targets?: { POSITION: number }[] }[] }[];
+    const faceMesh = meshes.find(m => m.name === 'face')!;
+    const accIdx = faceMesh.primitives[0].targets![0].POSITION;
+    const accessors = json.accessors as { normalized?: boolean }[];
+    delete accessors[accIdx].normalized;
+  });
+  const unnormMorphScene = await loader.parseAsync(unnormMorphGlb, '');
+  assert.throws(
+    () => parseHeroFamilyScene(unnormMorphScene.scene, 'adult-female', femL3Entry.id, unnormMorphGlb.byteLength),
+    /normalized: true/i,
+    'unnormalized integer morph POSITION rejected',
+  );
+
+  // 5C: Contradictory family ID (id=3 infant under chimp/adult-female/lod3) & out-of-range id=999 & name/id conflict -> all rejected.
+  const wrongIdGlb = mutateGlbJson(femL3Raw, json => {
+    const nodes = json.nodes as { extras?: { chimpbench?: { family?: { id?: number; name?: string } } } }[];
+    nodes[0].extras!.chimpbench!.family!.id = 3;
+    delete nodes[0].extras!.chimpbench!.family!.name;
+  });
+  const wrongIdScene = await loader.parseAsync(wrongIdGlb, '');
+  assert.throws(
+    () => parseHeroFamilyScene(wrongIdScene.scene, 'adult-female', femL3Entry.id, wrongIdGlb.byteLength),
+    /mismatches fetched asset/i,
+    'infant-labelled GLB under female key rejected',
+  );
+
+  const badIdGlb = mutateGlbJson(femL3Raw, json => {
+    const nodes = json.nodes as { extras?: { chimpbench?: { family?: { id?: number; name?: string } } } }[];
+    nodes[0].extras!.chimpbench!.family!.id = 999;
+    delete nodes[0].extras!.chimpbench!.family!.name;
+  });
+  const badIdScene = await loader.parseAsync(badIdGlb, '');
+  assert.throws(
+    () => parseHeroFamilyScene(badIdScene.scene, 'adult-female', femL3Entry.id, badIdGlb.byteLength),
+    /invalid extras\.family\.id/i,
+    'out-of-range family ID 999 rejected',
+  );
+
+  const conflictGlb = mutateGlbJson(femL3Raw, json => {
+    const nodes = json.nodes as { extras?: { chimpbench?: { family?: { id?: number; name?: string } } } }[];
+    nodes[0].extras!.chimpbench!.family!.id = 0;
+    nodes[0].extras!.chimpbench!.family!.name = 'adult-female';
+  });
+  const conflictScene = await loader.parseAsync(conflictGlb, '');
+  assert.throws(
+    () => parseHeroFamilyScene(conflictScene.scene, 'adult-female', femL3Entry.id, conflictGlb.byteLength),
+    /disagrees with extras\.family\.id/i,
+    'conflicting family name/id rejected',
+  );
+
+  // 5D: Through ArtAssetManager + createC3HeroBinder: corrupted female LOD3 & mismatched female LOD0 are rejected
+  // before queueing or registering bust, while intentional borrowed adult-male fallback succeeds cleanly!
+  const wrongLod0Glb = mutateGlbJson(femL0Raw, json => {
+    const nodes = json.nodes as { extras?: { chimpbench?: { family?: { id?: number; name?: string } } } }[];
+    nodes[0].extras!.chimpbench!.family!.id = 3;
+  });
+  const io: AssetIO = {
+    now: () => performance.now(),
+    async load(url) {
+      if (url.endsWith(femL3Entry.file)) return wrongIdGlb.slice(0);
+      if (url.endsWith(femL0Entry.file)) return wrongLod0Glb.slice(0);
+      const buf = readPublic(url);
+      return Uint8Array.from(buf).buffer;
+    },
+    async decode(kind, bytes, entry, colorSpace) {
+      if (kind === 'glb') {
+        const gltf = await loader.parseAsync(bytes, '');
+        return { scene: gltf.scene, byteLength: bytes.byteLength };
+      }
+      const w = entry.id.includes('diffusion') ? 128 : 16;
+      const h = entry.id.includes('diffusion') ? 64 : 16;
+      const tex = new THREE.DataTexture(new Uint8Array(w * h * 4), w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+      tex.colorSpace = colorSpace;
+      return tex;
+    },
+    gpuBytes: () => 4096,
+    upload() {},
+    discard(_k, v) { if (v && typeof (v as { dispose?: () => void }).dispose === 'function') (v as { dispose: () => void }).dispose(); },
+  };
+  const mgr = createArtAssetManager(null, {}, { bc: false, etc2: false, astc: false }, null, { io, root: '/' });
+  mgr.init('/assets/manifest.json');
+  const binder = createC3HeroBinder({ assets: mgr, compression: { bc: false, etc2: false, astc: false } });
+  binder.requestFamily('adult-female');
+  for (let i = 0; i < 120; i++) { mgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+  assert.equal(binder.promote('adult-female', false), true);
+  // Intentional borrowed adult-male fallback accepted cleanly!
+  const promoted = binder.active('adult-female');
+  assert.ok(promoted && promoted.kind === 'v2' && promoted.family === 'adult-male', 'mismatched female GLB rejected; borrowed adult-male fallback succeeded');
+  // Mismatched female LOD0 bust (2552 verts) was NOT registered; standalone bust (2544 verts) serves portraits instead.
+  const bust = binder.portraitBust('adult-female');
+  assert.ok(bust && bust.getAttribute('position').count === 2544, 'mismatched female LOD0 bust rejected before registration');
+  binder.dispose();
+  mgr.dispose();
+});
+
+test('R1 Fix 6: non-finite optional tangent rejected at intake, WGSL upper-bounds inverseSqrt, and in-place normal zeroing invalidates bust cache', async () => {
+  const owner = new Owner();
+  const rows = owner.own(new T.DataTexture(new Float32Array(4 * ROW_TEXELS * 4), ROW_TEXELS, 4, T.RGBAFormat, T.FloatType));
+  const look = {
+    uWet: { value: 0.2 }, uFill: { value: new T.Color(0.2, 0.2, 0.2) },
+    uRim: { value: new T.Color(0.3, 0.3, 0.3) }, uExposure: { value: 1 }, uSkyBounce: { value: 0.3 },
+  };
+  const stub = owner.own(createStubEnvPasses(createMaterials(owner), owner));
+  const pixels = makePortraitPixels();
+  const source = makePortraitSource();
+  const env = await createRealP1AssetEnv({ bc: true, etc2: false, astc: false });
+  const binder = createC3HeroBinder({ assets: env.manager, compression: { bc: true, etc2: false, astc: false } });
+  binder.requestAllFamilies();
+  await env.pump(140);
+  binder.promoteAll(false);
+  binder.step(V2_TIER_DISSOLVE_S);
+
+  const realMaleBust = binder.portraitBust('adult-male') as unknown as T.BufferGeometry;
+
+  // 6A: +Infinity tangent on external bust rejected by validatePortraitBust, isPortraitBustValid, setPortraitBust, and C3GpuPortrait.
+  const infTanBust = realMaleBust.clone();
+  const n = infTanBust.getAttribute('position').count;
+  const badTan = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) { badTan[i * 4] = 1; badTan[i * 4 + 3] = 1; }
+  badTan[0] = Number.POSITIVE_INFINITY;
+  infTanBust.setAttribute('tangent', new T.BufferAttribute(badTan, 4));
+  assert.ok(validatePortraitBust(infTanBust).length > 0, '+Infinity tangent rejected by validatePortraitBust');
+  assert.equal(isPortraitBustValid(infTanBust), false, '+Infinity tangent rejected by isPortraitBustValid');
+  assert.equal(binder.setPortraitBust('adult-male', infTanBust), false, '+Infinity tangent rejected by setPortraitBust');
+
+  // Also reject zero-handedness (w=0) and zero-length tangent.
+  badTan[0] = 1; badTan[3] = 0;
+  assert.equal(isPortraitBustValid(infTanBust), false, 'w=0 tangent handedness rejected');
+  badTan[0] = 0; badTan[3] = 1;
+  assert.equal(isPortraitBustValid(infTanBust), false, 'zero-length tangent rejected');
+  infTanBust.dispose();
+
+  // 6B: Verify WGSL bounds squared length ABOVE (< 1.0e30) as well as below before inverseSqrt.
+  const sb = createShaderBuilder();
+  const femaleAsset = binder.active('adult-female')!;
+  const heroGeo = femaleAsset.geometry.clone() as unknown as T.BufferGeometry;
+  heroGeo.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([0]), 1));
+  heroGeo.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+  const heroMesh = new T.InstancedMesh(heroGeo, new T.NodeMaterial(), 1);
+  const stillMat = createChimpStill(rows, stub.light, look, binder.v2Bindings('adult-female'));
+  const wgslOut = sb.build(heroMesh, new T.Scene(), new T.PerspectiveCamera(), stillMat);
+  assert.ok(wgslOut.vertex.includes('len2 < 1.0e30') || wgslOut.fragment.includes('len2 < 1.0e30'), 'WGSL chimpSafeNorm upper-bounds len2 before inverseSqrt');
+  assert.ok(wgslOut.fragment.includes('tanLen2 < 1.0e30'), 'WGSL detTan upper-bounds tanLen2 before inverseSqrt');
+  assert.ok(wgslOut.fragment.includes('h2 < 1.0e30'), 'WGSL BRDF half-vector upper-bounds h2 before inverseSqrt');
+  stillMat.dispose();
+  heroGeo.dispose();
+
+  // 6C: Same-object in-place mutation invalidates validation & packing caches (both WITH and WITHOUT needsUpdate = true).
+  const mutableBust = realMaleBust.clone();
+  const scene = new T.Scene();
+  const lod0 = buildChimpGeometry(0.015).geometry;
+  const hGeo = lod0.clone() as unknown as T.BufferGeometry;
+  hGeo.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([0]), 1));
+  hGeo.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+  const hMesh = new T.InstancedMesh(hGeo, new T.NodeMaterial(), 1);
+  hMesh.name = 'chimp-portrait';
+  hMesh.layers.set(PORTRAIT_LAYER);
+  scene.add(hMesh);
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  let rt: T.RenderTarget | null = null;
+  const renderer = {
+    getRenderTarget: () => rt, setRenderTarget: (t: T.RenderTarget | null) => { rt = t; },
+    getClearColor: (c: T.Color) => c.setHex(0), getClearAlpha: () => 1, setClearColor() {},
+    compileAsync: async () => {}, render() {}, readRenderTargetPixelsAsync: async () => pixels,
+  } as unknown as PortraitRenderer;
+  const wired = createC3GpuPortrait({
+    renderer, scene, ledger, rows, light: stub.light, look,
+    bindHeroMesh: () => true,
+    bust: () => mutableBust,
+    v2Bindings: () => binder.v2Bindings('adult-male'),
+  });
+  const { canvas } = makeStubPortraitCanvas();
+  const take = async (id: number, now: number) => {
+    wired.portrait.request(id, canvas);
+    wired.portrait.render(source, now, true);
+    await new Promise(r => setTimeout(r, 0));
+    wired.portrait.render(source, now + 16, true);
+    await new Promise(r => setTimeout(r, 0));
+  };
+
+  // First draw succeeds with valid bust.
+  await take(1, 1000);
+  assert.equal(wired.portrait.usingBust, true);
+  assert.equal(wired.host.bustLedgerBytes(), portraitBustBytes(mutableBust));
+
+  // Mutate normal[0] to zero IN PLACE WITHOUT setting needsUpdate = true -> must immediately invalidate & fall back!
+  const nAttr = mutableBust.getAttribute('normal') as T.BufferAttribute;
+  const nArr = nAttr.array as Float32Array;
+  const savedX = nArr[0], savedY = nArr[1], savedZ = nArr[2];
+  nArr[0] = 0; nArr[1] = 0; nArr[2] = 0;
+  await take(2, 1500);
+  assert.equal(wired.portrait.usingBust, false, 'in-place normal zeroing (even without needsUpdate) invalidates bust');
+  assert.equal(wired.host.bustLedgerBytes(), 0, 'invalidated bust retired to 0 B');
+
+  // Restore valid normal and bump version (needsUpdate = true) -> bust accepted again; then zero + needsUpdate -> bindBust rejects!
+  nArr[0] = savedX; nArr[1] = savedY; nArr[2] = savedZ;
+  nAttr.needsUpdate = true;
+  await take(3, 2000);
+  assert.equal(wired.portrait.usingBust, true, 'restored bust re-accepted after version bump');
+  nArr[0] = 0; nArr[1] = 0; nArr[2] = 0;
+  nAttr.needsUpdate = true;
+  const bustMesh = scene.getObjectByName('chimp-portrait-bust') as T.Mesh;
+  assert.equal(wired.host.bindBust(bustMesh, mutableBust), false, 'version-bumped zero normal rejected directly by host.bindBust');
+
+  wired.dispose();
+  mutableBust.dispose();
+  hGeo.dispose();
+  lod0.dispose();
+  binder.dispose();
+  env.manager.dispose();
+  owner.dispose();
 });

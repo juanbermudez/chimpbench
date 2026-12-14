@@ -1,11 +1,20 @@
 // Wave 3 C3-E: Dedicated <6,000-vertex portrait bust host adapter connecting webgpu-portrait.ts (`PortraitHost`)
-// to `GpuLedger` (`reserveBust`/`releaseBust` on `'portrait-bust'`), `createChimpBustStill` (0 morph loads, 0 vertex
+// to `GpuLedger` (`reserveBust`/`releaseBust` on `'portrait-bust'`, target release on `'portrait'`, serial-fenced
+// disposal queue driven by `ledger.submit`/`ledger.retire`), `createChimpBustStill` (0 morph loads, 0 vertex
 // samplers, <= 5 fragment samplers), and silent fallback to the hero portrait path (`bind(mesh)`).
+//
+// Lifetime notes:
+// - Host-owned `'portrait'` target reservation (`PORTRAIT_BYTES`) and `'portrait-bust'` reservations are released
+//   when retired/disposed, with previously drawn wrappers, target, and materials disposed only once their submitted
+//   GPU serial completes in `ledger.retire(serial)`.
+// - When `bindHeroMesh` is omitted, the fallback `createBodyPacker` reserves `chimp-portrait-hero:<id>` rows tied to
+//   the caller's external hero `BufferGeometry` lifetime (released when the caller disposes that hero geometry,
+//   matching `tsl-chimp.ts:1415-1455`).
 //
 // Strictly read-only with respect to World; never allocates per steady-state portrait frame.
 import * as T from 'three/webgpu';
 import {
-  PORTRAIT_BUST_ASSET_ID, PORTRAIT_BUST_MAX_VERTICES, validatePortraitBust,
+  PORTRAIT_BUST_ASSET_ID, PORTRAIT_BUST_MAX_VERTICES, isPortraitBustValid,
 } from '../creatures/body-hero';
 import type { LightBridge } from './env-bridge-stub';
 import { attributeBytes } from './gpu-objects';
@@ -38,7 +47,8 @@ export interface C3PortraitHostOptions {
   readonly look: ChimpLook;
   /**
    * Optional hero mesh binder (e.g. `scene-webgpu.ts` `packer.bind`). When omitted, an internal `createBodyPacker`
-   * backed by `ledger` (`chimp-portrait-hero:<id>` rows, owner `'char'`) binds hero fallback meshes.
+   * backed by `ledger` (`chimp-portrait-hero:<id>` rows, owner `'char'`) binds hero fallback meshes; those rows
+   * release when the caller disposes the external hero `BufferGeometry`.
    */
   readonly bindHeroMesh?: (mesh: T.Mesh) => boolean;
   /** Main-frame shadow maps preserved untouched during the portrait pass. */
@@ -56,8 +66,8 @@ export interface C3PortraitHostOptions {
    */
   readonly v2Bindings?: (id: number) => ChimpV2Bindings | undefined;
   /**
-   * Optional host gate checked inside `bindBust` before accepting a bust draw. Returning `false` triggers immediate
-   * `retireActiveBust()` rollback (`releaseBust` + wrapper `.dispose()`) and silent hero fallback.
+   * Optional host gate checked inside `bindBust` before accepting a bust draw. Returning `false` (or throwing)
+   * triggers immediate rollback (`releaseBust` + unused wrapper `.dispose()`) and silent hero fallback.
    */
   readonly allowBustBind?: (mesh: T.Mesh, bust: T.BufferGeometry) => boolean;
 }
@@ -67,16 +77,23 @@ export interface C3PortraitLedgerStats {
   releases: number;
   refused: number;
   doubleReleasesPrevented: number;
+  staleReleasesIgnored: number;
   activeBustBytes: number;
   bustBinds: number;
   bustBindRefusals: number;
   heroBinds: number;
+  deferredDisposals: number;
+  drainedDisposals: number;
 }
 
 export type C3PortraitHost = PortraitHost & {
   bindBust(mesh: T.Mesh, bust: T.BufferGeometry): boolean;
-  reserveBust(bytes: number): boolean;
-  releaseBust(bytes: number): void;
+  reserveBust(bytes: number, token?: number): boolean;
+  releaseBust(bytes: number, token?: number): void;
+  release(): void;
+  deferDispose(fn: () => void): void;
+  /** Active reservation ownership token (0 when no bust reservation is held). */
+  readonly activeBustToken: number;
   /** Current cached dedicated bust still material (0 morph loads), or null before first bust bind / after dispose. */
   readonly bustMaterial: T.NodeMaterial | null;
   /** Current cached hero fallback still material, or null before first hero bind / after dispose. */
@@ -85,7 +102,11 @@ export type C3PortraitHost = PortraitHost & {
   readonly stats: Readonly<C3PortraitLedgerStats>;
   /** Current reserved bytes on the `'portrait-bust'` ledger row (exact 0 when released or absent). */
   bustLedgerBytes(): number;
-  /** Disposes cached materials and guarantees `'portrait-bust'` is released back to 0 B. */
+  /** Current reserved bytes on the `'portrait'` target ledger row (exact 0 when released or absent). */
+  portraitLedgerBytes(): number;
+  /** Number of fenced disposal callbacks still waiting on `ledger.retire(serial)`. */
+  pendingDisposals(): number;
+  /** Disposes cached materials (fenced if frames are in flight) and releases portrait/bust rows cleanly. */
   dispose(): void;
 };
 
@@ -118,6 +139,23 @@ interface HeroMaterialKey extends BustMaterialKey {
   au26Scale: number;
 }
 
+interface BustAttrStamp {
+  readonly refs: (object | null)[];
+  readonly vers: Int32Array;
+  posRef: object | null;
+}
+
+const STAMP_ATTRS = [
+  'position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC', 'uv', 'aPart', 'tangent',
+] as const;
+
+function attrVersion(a: T.BufferAttribute | T.InterleavedBufferAttribute | undefined): number {
+  if (!a) return -1;
+  return (a as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+    ? (a as T.InterleavedBufferAttribute).data.version
+    : (a as T.BufferAttribute).version;
+}
+
 function makeEmptyHeroKey(): HeroMaterialKey {
   return {
     hasV2: false,
@@ -141,25 +179,86 @@ function makeEmptyHeroKey(): HeroMaterialKey {
 }
 
 /**
- * Builds a complete Wave 3 C3-E `PortraitHost` wiring `GpuLedger` (`portrait` + paired `'portrait-bust'`
- * `reserveBust`/`releaseBust`), dedicated `<6,000`-vertex bust rendering via `createChimpBustStill` (0 morph loads,
- * 0 vertex samplers, <= 5 fragment samplers), and automatic silent fallback to `bind(mesh)`.
+ * Builds a complete Wave 3 C3-E `PortraitHost` wiring `GpuLedger` (`portrait` + token-scoped `'portrait-bust'`
+ * `reserveBust`/`releaseBust` + serial-fenced `deferDispose` driven by `ledger.submit`/`ledger.retire`), dedicated
+ * `<6,000`-vertex bust rendering via `createChimpBustStill` (0 morph loads, 0 vertex samplers, <= 5 fragment
+ * samplers), and automatic silent fallback to `bind(mesh)`.
  */
 export function createC3PortraitHost(options: C3PortraitHostOptions): C3PortraitHost {
   const { renderer, scene, ledger, rows, look } = options;
   const pLight = portraitLight(options.light);
   const bustPackCache = new WeakMap<object, PackedBody>();
-  const validatedBusts = new WeakSet<T.BufferGeometry>();
+  const bustStamps = new WeakMap<T.BufferGeometry, BustAttrStamp>();
   const stats: C3PortraitLedgerStats = {
     reserves: 0,
     releases: 0,
     refused: 0,
     doubleReleasesPrevented: 0,
+    staleReleasesIgnored: 0,
     activeBustBytes: 0,
     bustBinds: 0,
     bustBindRefusals: 0,
     heroBinds: 0,
+    deferredDisposals: 0,
+    drainedDisposals: 0,
   };
+
+  // Serial-indexed completion fence driven by `ledger.submit`/`ledger.retire`. Kept attached past `dispose()` until
+  // every queued disposal callback drains on completion, even when no other ledger rows remain pending.
+  const retirementQueue: { fence: number; fn: () => void }[] = [];
+  let submittedSerial = -1;
+  let retiredSerial = -1;
+  let disposed = false;
+  let hooksInstalled = true;
+  const origSubmit = ledger.submit;
+  const origRetire = ledger.retire;
+
+  function maybeRestoreLedgerHooks(): void {
+    if (!hooksInstalled || !disposed || retirementQueue.length > 0) return;
+    hooksInstalled = false;
+    ledger.submit = origSubmit;
+    ledger.retire = origRetire;
+  }
+
+  function drainRetired(upToSerial: number): void {
+    if (retirementQueue.length === 0) {
+      maybeRestoreLedgerHooks();
+      return;
+    }
+    let kept = 0;
+    const ready: (() => void)[] = [];
+    for (let i = 0; i < retirementQueue.length; i++) {
+      const item = retirementQueue[i];
+      if (item.fence <= upToSerial) ready.push(item.fn);
+      else retirementQueue[kept++] = item;
+    }
+    retirementQueue.length = kept;
+    for (let i = 0; i < ready.length; i++) {
+      stats.drainedDisposals++;
+      ready[i]();
+    }
+    maybeRestoreLedgerHooks();
+  }
+
+  ledger.submit = (serial: number) => {
+    origSubmit.call(ledger, serial);
+    if (serial > submittedSerial) submittedSerial = serial;
+  };
+  ledger.retire = (serial: number) => {
+    origRetire.call(ledger, serial);
+    if (serial > retiredSerial) retiredSerial = Math.min(serial, submittedSerial);
+    drainRetired(retiredSerial);
+  };
+
+  function deferDispose(fn: () => void): void {
+    if (submittedSerial > retiredSerial) {
+      retirementQueue.push({ fence: submittedSerial, fn });
+      stats.deferredDisposals++;
+    } else {
+      stats.drainedDisposals++;
+      fn();
+    }
+  }
 
   const fallbackHeroPacker = options.bindHeroMesh
     ? null
@@ -176,8 +275,11 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     );
   const heroMeshBinder = options.bindHeroMesh ?? ((mesh: T.Mesh) => fallbackHeroPacker!.bind(mesh));
 
-  let disposed = false;
+  let targetReserved = false;
   let activeBustBytes = 0;
+  let activeBustToken = 0;
+  let activeBustHasExternalToken = false;
+  let localTokenGen = 1;
   let lastPortraitId = 0;
   let lastOwnedBustGeo: T.BufferGeometry | null = null;
 
@@ -198,6 +300,50 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
   let heroMat: T.NodeMaterial | null = null;
   let heroKeyReady = false;
   const heroKey: HeroMaterialKey = makeEmptyHeroKey();
+
+  let lastStampOldPosRef: object | null = null;
+  function matchAndUpdateStamp(rawBust: T.BufferGeometry): boolean {
+    lastStampOldPosRef = null;
+    let stamp = bustStamps.get(rawBust);
+    const idx = rawBust.getIndex();
+    const idxVer = idx ? idx.version : -1;
+    if (stamp) {
+      let same = (idx ?? null) === stamp.refs[STAMP_ATTRS.length] && idxVer === stamp.vers[STAMP_ATTRS.length];
+      if (same) {
+        for (let i = 0; i < STAMP_ATTRS.length; i++) {
+          const a = rawBust.getAttribute(STAMP_ATTRS[i]) as T.BufferAttribute | T.InterleavedBufferAttribute | undefined;
+          if ((a ?? null) !== stamp.refs[i] || attrVersion(a) !== stamp.vers[i]) { same = false; break; }
+        }
+      }
+      if (same) return true;
+      lastStampOldPosRef = stamp.posRef;
+      for (let i = 0; i < STAMP_ATTRS.length; i++) {
+        const a = rawBust.getAttribute(STAMP_ATTRS[i]) as T.BufferAttribute | T.InterleavedBufferAttribute | undefined;
+        stamp.refs[i] = a ?? null;
+        stamp.vers[i] = attrVersion(a);
+      }
+      stamp.refs[STAMP_ATTRS.length] = idx ?? null;
+      stamp.vers[STAMP_ATTRS.length] = idxVer;
+      stamp.posRef = rawBust.getAttribute('position') ?? null;
+      return false;
+    }
+    const refs: (object | null)[] = new Array(STAMP_ATTRS.length + 1);
+    const vers = new Int32Array(STAMP_ATTRS.length + 1);
+    for (let i = 0; i < STAMP_ATTRS.length; i++) {
+      const a = rawBust.getAttribute(STAMP_ATTRS[i]) as T.BufferAttribute | T.InterleavedBufferAttribute | undefined;
+      refs[i] = a ?? null;
+      vers[i] = attrVersion(a);
+    }
+    refs[STAMP_ATTRS.length] = idx ?? null;
+    vers[STAMP_ATTRS.length] = idxVer;
+    stamp = { refs, vers, posRef: rawBust.getAttribute('position') ?? null };
+    bustStamps.set(rawBust, stamp);
+    return false;
+  }
+
+  function deferMaterialDispose(mat: T.NodeMaterial): void {
+    deferDispose(() => mat.dispose());
+  }
 
   function ensureBustMaterial(v2: ChimpV2Bindings | undefined, rawBust: T.BufferGeometry): T.NodeMaterial {
     // Only bind UV-sampled detail maps when the bust geometry carries a `uv` attribute (all P1 v2 busts do;
@@ -229,7 +375,7 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
       return bustMat;
     }
 
-    bustMat?.dispose();
+    if (bustMat) deferMaterialDispose(bustMat);
     bustMat = createChimpBustStill(rows, pLight, look, hasV2 ? effV2 : undefined, rawBust);
     bustKey.hasV2 = hasV2;
     bustKey.albedo = albedo;
@@ -308,7 +454,7 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
       return heroMat;
     }
 
-    heroMat?.dispose();
+    if (heroMat) deferMaterialDispose(heroMat);
     const finalV2 = hasV2 ? { ...effV2!, hasTangent, hasPart } : undefined;
     heroMat = createChimpStill(rows, pLight, look, finalV2);
     heroKey.hasV2 = hasV2;
@@ -332,39 +478,60 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     return heroMat;
   }
 
-  function reserveBust(bytes: number): boolean {
+  function releaseTarget(): void {
+    if (!targetReserved) return;
+    targetReserved = false;
+    ledger.release(PORTRAIT_LEDGER_ROW);
+  }
+
+  function releaseActiveBustInternal(): void {
+    if (activeBustBytes <= 0) return;
+    activeBustBytes = 0;
+    activeBustToken = 0;
+    activeBustHasExternalToken = false;
+    stats.activeBustBytes = 0;
+    stats.releases++;
+    lastOwnedBustGeo = null;
+    ledger.release(PORTRAIT_BUST_LEDGER_ROW);
+  }
+
+  function reserveBust(bytes: number, token?: number): boolean {
     if (disposed || !Number.isSafeInteger(bytes) || bytes <= 0) {
       stats.refused++;
       return false;
     }
-    if (activeBustBytes > 0) {
-      // Defensive: ensure a stale reservation is never orphaned before reserving a replacement.
-      activeBustBytes = 0;
-      stats.activeBustBytes = 0;
-      stats.releases++;
-      lastOwnedBustGeo = null;
-      ledger.release(PORTRAIT_BUST_LEDGER_ROW);
-    }
+    if (activeBustBytes > 0) releaseActiveBustInternal();
     if (!ledger.reserve(PORTRAIT_BUST_LEDGER_ROW, bytes, 'char')) {
       stats.refused++;
       return false;
     }
+    const hasExtToken = typeof token === 'number' && Number.isSafeInteger(token) && token > 0;
     activeBustBytes = bytes;
+    activeBustToken = hasExtToken ? token : ++localTokenGen;
+    activeBustHasExternalToken = hasExtToken;
     stats.activeBustBytes = bytes;
     stats.reserves++;
     return true;
   }
 
-  function releaseBust(_bytes: number): void {
+  function releaseBust(bytes: number, token?: number): void {
     if (activeBustBytes <= 0) {
       stats.doubleReleasesPrevented++;
       return;
     }
-    activeBustBytes = 0;
-    stats.activeBustBytes = 0;
-    stats.releases++;
-    lastOwnedBustGeo = null;
-    ledger.release(PORTRAIT_BUST_LEDGER_ROW);
+    // Reject mismatched byte counts and mismatched/missing tokens for external-token reservations so a delayed
+    // duplicate release from a superseded bust can never free a live replacement row (even equal-sized ones).
+    if (bytes !== activeBustBytes) {
+      stats.staleReleasesIgnored++;
+      stats.doubleReleasesPrevented++;
+      return;
+    }
+    if ((token !== undefined && token !== activeBustToken) || (activeBustHasExternalToken && token === undefined)) {
+      stats.staleReleasesIgnored++;
+      stats.doubleReleasesPrevented++;
+      return;
+    }
+    releaseActiveBustInternal();
   }
 
   function bindBust(mesh: T.Mesh, rawBust: T.BufferGeometry): boolean {
@@ -372,57 +539,66 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
       stats.bustBindRefusals++;
       return false;
     }
-    const pos = rawBust.getAttribute('position');
-    if (!pos || pos.count <= 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES) {
-      stats.bustBindRefusals++;
-      return false;
-    }
-    if (!validatedBusts.has(rawBust)) {
-      if (validatePortraitBust(rawBust).length > 0) {
+    try {
+      const pos = rawBust.getAttribute('position');
+      if (!pos || pos.count <= 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES) {
         stats.bustBindRefusals++;
         return false;
       }
-      validatedBusts.add(rawBust);
-    }
-    if (options.allowBustBind && !options.allowBustBind(mesh, rawBust)) {
-      stats.bustBindRefusals++;
-      return false;
-    }
-    try {
+      const matched = matchAndUpdateStamp(rawBust);
+      if (!matched) {
+        // Invalidate stale packed buffers on attribute reference or version mutation before re-validating & repacking.
+        if (lastStampOldPosRef) bustPackCache.delete(lastStampOldPosRef);
+        bustPackCache.delete(pos);
+        if (lastOwnedBustGeo === mesh.geometry) lastOwnedBustGeo = null;
+        if (!isPortraitBustValid(rawBust)) {
+          bustStamps.delete(rawBust);
+          stats.bustBindRefusals++;
+          return false;
+        }
+      }
+      if (options.allowBustBind && !options.allowBustBind(mesh, rawBust)) {
+        stats.bustBindRefusals++;
+        return false;
+      }
       packBody(mesh.geometry, bustPackCache);
+      if (lastOwnedBustGeo !== mesh.geometry) {
+        const packedPos = mesh.geometry.getAttribute('position') as T.InterleavedBufferAttribute | undefined;
+        const packedBuf = packedPos?.isInterleavedBufferAttribute ? packedPos.data : packedPos;
+        ledger.own(
+          PORTRAIT_BUST_LEDGER_ROW,
+          'char',
+          packedBuf,
+          mesh.geometry.getIndex(),
+          mesh.geometry.getAttribute('uv'),
+          mesh.geometry.getAttribute('aPart'),
+          mesh.geometry.getAttribute('tangent'),
+        );
+        lastOwnedBustGeo = mesh.geometry;
+      }
+      const v2 = options.v2Bindings?.(lastPortraitId);
+      const mat = ensureBustMaterial(v2, rawBust);
+      if (mesh.material !== mat) mesh.material = mat;
+      stats.bustBinds++;
+      return true;
     } catch {
       stats.bustBindRefusals++;
       return false;
     }
-    if (lastOwnedBustGeo !== mesh.geometry) {
-      const packedPos = mesh.geometry.getAttribute('position') as T.InterleavedBufferAttribute | undefined;
-      const packedBuf = packedPos?.isInterleavedBufferAttribute ? packedPos.data : packedPos;
-      ledger.own(
-        PORTRAIT_BUST_LEDGER_ROW,
-        'char',
-        packedBuf,
-        mesh.geometry.getIndex(),
-        mesh.geometry.getAttribute('uv'),
-        mesh.geometry.getAttribute('aPart'),
-        mesh.geometry.getAttribute('tangent'),
-      );
-      lastOwnedBustGeo = mesh.geometry;
-    }
-    const v2 = options.v2Bindings?.(lastPortraitId);
-    const mat = ensureBustMaterial(v2, rawBust);
-    if (mesh.material !== mat) mesh.material = mat;
-    stats.bustBinds++;
-    return true;
   }
 
   function bind(mesh: T.Mesh): boolean {
     if (disposed) return false;
-    const v2 = options.v2Bindings?.(lastPortraitId);
-    const mat = ensureHeroMaterial(v2, mesh);
-    if (mesh.material !== mat) mesh.material = mat;
-    const ok = heroMeshBinder(mesh);
-    if (ok) stats.heroBinds++;
-    return ok;
+    try {
+      const v2 = options.v2Bindings?.(lastPortraitId);
+      const mat = ensureHeroMaterial(v2, mesh);
+      if (mesh.material !== mat) mesh.material = mat;
+      const ok = heroMeshBinder(mesh);
+      if (ok) stats.heroBinds++;
+      return ok;
+    } catch {
+      return false;
+    }
   }
 
   function bust(id: number): T.BufferGeometry | null | undefined {
@@ -436,6 +612,7 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     scene,
     shadows: options.shadows,
     stats,
+    get activeBustToken() { return activeBustToken; },
     get bustMaterial() { return bustMat; },
     get heroMaterial() { return heroMat; },
     bind,
@@ -443,8 +620,12 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     bust,
     reserve(bytes: number): boolean {
       if (disposed || !Number.isSafeInteger(bytes) || bytes <= 0) return false;
-      return ledger.reserve(PORTRAIT_LEDGER_ROW, bytes, 'char');
+      const ok = ledger.reserve(PORTRAIT_LEDGER_ROW, bytes, 'char');
+      if (ok) targetReserved = true;
+      return ok;
     },
+    release: releaseTarget,
+    deferDispose,
     within<R>(fn: () => R): R {
       return ledger.within(PORTRAIT_LEDGER_ROW, 'char', fn);
     },
@@ -453,17 +634,31 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     bustLedgerBytes(): number {
       return ledger.rows().get(PORTRAIT_BUST_LEDGER_ROW) ?? 0;
     },
+    portraitLedgerBytes(): number {
+      return ledger.rows().get(PORTRAIT_LEDGER_ROW) ?? 0;
+    },
+    pendingDisposals(): number {
+      return retirementQueue.length;
+    },
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      if (activeBustBytes > 0) releaseBust(activeBustBytes);
-      bustMat?.dispose();
-      bustMat = null;
-      bustKeyReady = false;
-      heroMat?.dispose();
-      heroMat = null;
-      heroKeyReady = false;
+      releaseActiveBustInternal();
+      releaseTarget();
+      if (bustMat) {
+        const oldBustMat = bustMat;
+        bustMat = null;
+        bustKeyReady = false;
+        deferDispose(() => oldBustMat.dispose());
+      }
+      if (heroMat) {
+        const oldHeroMat = heroMat;
+        heroMat = null;
+        heroKeyReady = false;
+        deferDispose(() => oldHeroMat.dispose());
+      }
       lastOwnedBustGeo = null;
+      maybeRestoreLedgerHooks();
     },
   };
 }
