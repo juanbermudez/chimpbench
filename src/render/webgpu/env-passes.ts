@@ -1,0 +1,434 @@
+import type { Camera, Matrix4, Node, Texture, WebGPURenderer } from 'three/webgpu'
+import type { EnvWindow } from '../env/field-env'
+import type { EnvState } from '../env/shared'
+import type { KineticSnapshot, SupportLoads } from '../env/env-contract'
+
+export interface EnvFrame {
+  readonly serial: number
+  readonly epoch: number
+  readonly win: EnvWindow
+  readonly env: Readonly<EnvState>
+  readonly camera: Camera
+  readonly prevVP: Matrix4
+  readonly currVP: Matrix4
+  readonly dt: number
+  readonly elapsed: number
+  readonly simRate: number
+  readonly focusX: number
+  readonly focusZ: number
+  readonly width: number
+  readonly height: number
+  readonly smooth: boolean
+  readonly farRTS: boolean
+  readonly reducedMotion: boolean
+  readonly cut: boolean
+  readonly resetHistory: boolean
+}
+export interface EnvTargets {
+  readonly output: Texture
+  readonly motionDepth: Texture
+  readonly depth: Texture
+  readonly hiZ: readonly Texture[]
+}
+export interface LightBridge {
+  readonly keyDir: Node<'vec3'>
+  readonly keyRadiance: Node<'vec3'>
+  keyVisibility(p: Node<'vec3'>, n: Node<'vec3'>): Node<'float'>
+  occlusion(): Node<'vec4'>
+  irradiance(p: Node<'vec3'>, worldDir: Node<'vec3'>): Node<'vec3'>
+  reflection(r: Node<'vec3'>, roughness: Node<'float'>): Node<'vec3'>
+  air(p: Node<'vec3'>): Node<'vec4'>
+}
+export interface EnvPasses {
+  readonly light: LightBridge
+  mount(win: EnvWindow, epoch: number): void
+  begin(frame: EnvFrame, loads: SupportLoads): void
+  compute(gpu: WebGPURenderer, frame: EnvFrame, poses: KineticSnapshot): void
+  shadows(gpu: WebGPURenderer, frame: EnvFrame,
+          drawCasters: (cascade: number, group: 'static' | 'dynamic' | 'all') => void): void
+  lighting(gpu: WebGPURenderer, frame: EnvFrame, rt: EnvTargets): void
+  afterOpaque(gpu: WebGPURenderer, frame: EnvFrame, rt: EnvTargets): void
+  finish(serial: number): void
+  dispose(): void
+}
+
+import * as T from 'three/webgpu';
+import { cameraPosition, float, fog, ivec2, mix, normalWorldGeometry, positionWorld,
+  smoothstep, textureLoad, uniform, vec2, vec3, vec4, wgslFn } from 'three/tsl';
+import type { World } from '../../types';
+import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, WATER_LEVEL,
+  type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
+import { MAX_ACTORS, MAX_WATER } from '../env/env-contract';
+import { classify, FADE_WIDTH, FADE_CAPACITY, MAX_TARGETS, MARGIN_IN, nearRadius,
+  selectTargets, smooth, STAMP_SIZE, STAMP_STEP, writeFade, type KeepCandidate, type KeepTarget } from '../env/occluders';
+import { overviewWeight } from '../env/field';
+import { FIELD_RING_OUTER } from '../env/terrain';
+import { createOverview, createFruitLayer, type Overview } from '../env/overview';
+import type { FieldEnv } from '../env/field-env';
+import type { FeedSource } from '../env/vegetation';
+import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, surfaceMaterial, surfaceNormals, type SceneOutputs } from './tsl-env';
+import { bindWater } from './tsl-water';
+import { createWebGPUSky } from './webgpu-sky';
+import { createWebGPUWeather } from './tsl-weather';
+import { bindOverview } from './tsl-overview';
+import { createWebGPUStimuli, createWebGPUTerritory, createWebGPUBeliefs } from './tsl-overlays';
+
+export function createEnvUniforms(noise: Texture, placeholder: Texture,
+                                 search = typeof location === 'undefined' ? '' : location.search) {
+  return createSharedUniforms(noise,placeholder,biomeEffects(new URLSearchParams(search).has('biome') ? search : '?biome=all'));
+}
+
+export interface EnvView {
+  target?: T.Vector3;
+  frameHeight?: number;
+  selectedId?: number | null;
+  highlightTroopId?: number | null;
+  subjects?: readonly number[];
+  lens?: { x: number; y: number; r: number; w: number; focusY: number };
+  layers?: { canopy: boolean; weather: boolean; fruit: boolean; territory: boolean };
+  viewW?: number;
+  viewH?: number;
+  feed?: FeedSource;
+}
+export interface EnvOptions {
+  scene: T.Scene;
+  uniforms: SharedUniforms;
+  world: World;
+  field?: FieldEnv | null;
+  container?: HTMLElement;
+  view?: EnvView;
+  sceneOutputs?: SceneOutputs;
+  prepassOutputs?: (o: { normalWorld: Node<'vec3'>; roughness: Node<'float'> | number }) => Node;
+}
+
+// Reuse the WebGL2 capsule producer. Rasterize its bounded contact rectangles
+// with the same max equation into a single samplerless R8 texture.
+function updateStamp(win: EnvWindow, u: SharedUniforms, stamp: T.DataTexture, pixels: Uint8Array) {
+  const mesh = win.vegetation.contacts.mesh, data = mesh.instanceMatrix.array;
+  u.uContactRect.value.w = +(mesh.count > 0);
+  if (!mesh.count) return;
+  pixels.fill(0);
+  for (let i=0;i<mesh.count;i++) {
+    const j = i*16, x = data[j]/STAMP_STEP + STAMP_SIZE/2 - .5, z = data[j+1]/STAMP_STEP + STAMP_SIZE/2 - .5;
+    const ax = data[j+2], az = data[j+3], r = data[j+4]/STAMP_STEP, h = data[j+5]/STAMP_STEP;
+    const span = r+h;
+    for (let b=Math.max(0,Math.ceil(z-span)); b<=z+span && b<STAMP_SIZE; b++) {
+      for (let a=Math.max(0,Math.ceil(x-span)); a<=x+span && a<STAMP_SIZE; a++) {
+        const along = Math.max(0,Math.abs((a-x)*ax+(b-z)*az)-h), across = (b-z)*ax-(a-x)*az;
+        const alpha = 1-T.MathUtils.smoothstep((along*along+across*across)/(r*r),.04,1);
+        const k = b*STAMP_SIZE+a;
+        pixels[k] = Math.max(pixels[k],Math.round(alpha*255));
+      }
+    }
+  }
+  stamp.needsUpdate = true;
+}
+
+function keepClear(u: SharedUniforms, owner: Owner) {
+  const bytes = new Uint8Array(FADE_CAPACITY*4);
+  const fade = owner.own(new T.DataTexture(bytes,FADE_WIDTH,FADE_CAPACITY/FADE_WIDTH));
+  u.uFade.value = fade;
+  const candidates: KeepCandidate[] = Array.from({length:MAX_ACTORS},()=>({
+    id:0,x:0,y:0,z:0,r:0,host:-1,hostTree:-1,visible:false,sx:0,sy:0,
+  }));
+  const targets: KeepTarget[] = Array.from({length:MAX_TARGETS},()=>({x:0,y:0,z:0,r:0,host:-1}));
+  const ids = new Array<number>(MAX_TARGETS), none: number[] = [];
+  const fallback = {x:0,y:0,z:0,r:.6,host:-1}, p = new T.Vector3(), dir = new T.Vector3();
+  let last = -Infinity;
+  return (frame: EnvFrame, poses: KineticSnapshot, view: EnvView, hf: number, reset: boolean) => {
+    const camera = frame.camera, cam = camera.position, ortho = !!(camera as T.OrthographicCamera).isOrthographicCamera;
+    let count = 0, bends = 0;
+    for (let i=0;i<poses.count && count<MAX_ACTORS;i++) {
+      const row = poses.rows[i];
+      if (row.ageS>.3 || row.size<=0) continue;
+      const v = candidates[count++], points = row.points;
+      v.id=row.id; v.hostTree=row.hostTree; v.host=frame.win.vegetation.objOfTree(row.hostTree);
+      v.x=points[6]; v.y=points[7]; v.z=points[8]; v.r=Math.max(.18,.56*row.size);
+      p.set(v.x,v.y,v.z).applyMatrix4(frame.currVP);
+      v.sx=p.x; v.sy=p.y; v.visible=Math.abs(p.x)<=1 && Math.abs(p.y)<=1 && p.z>=0 && p.z<=1;
+      if (!ortho && !row.carried && bends<24 && Math.abs(v.x-cam.x)<32 && Math.abs(v.z-cam.z)<32) {
+        u.uBend.value[bends++].set(points[24],points[26],.82*row.size,0);
+      }
+    }
+    u.uBendCount.value = bends;
+    fallback.x=frame.focusX; fallback.z=frame.focusZ;
+    fallback.y=frame.win.terrain.walkable(frame.focusX,frame.focusZ)+.6;
+    const subjects = view.subjects ?? none;
+    const n = ortho && hf>=60 ? 0 : selectTargets(candidates,count,view.selectedId ?? null,subjects,
+      ortho ? 0 : subjects.length,!ortho && hf<40,ortho ? null : fallback,targets,ids);
+    camera.getWorldDirection(dir);
+    const pxK = (ortho ? hf : 2/camera.projectionMatrix.elements[5])/Math.max(1,view.viewH ?? frame.height);
+    const rNear = ortho ? 0 : nearRadius(cam.distanceTo(view.target ?? p.set(fallback.x,fallback.y,fallback.z)));
+    if (reset || frame.elapsed-last >= 1/30-1e-7) {
+      classify(frame.win.occ,targets,n,{cx:cam.x,cy:cam.y,cz:cam.z,fx:dir.x,fy:dir.y,fz:dir.z,
+        ortho,pxK,near:ortho ? 0 : (camera as T.PerspectiveCamera).near},rNear);
+      last=frame.elapsed;
+    }
+    smooth(frame.win.occ,reset ? 10 : frame.dt);
+    if (reset) bytes.fill(0);
+    if (writeFade(frame.win.occ,bytes) || reset) fade.needsUpdate=true;
+    for(let i=0;i<n;i++) {
+      const t=targets[i];
+      u.uKeep.value[i].set(t.x,t.y,t.z,t.r);
+    }
+    u.uKeepN.value=n; u.uKeepView.value.set(dir.x,dir.y,dir.z,+ortho);
+    u.uKeepMargin.value=MARGIN_IN*pxK; u.uNearR.value=rNear;
+    u.uCutCam.value.copy(cam);
+    if(!ortho && n) u.uCut.value.copy(u.uKeep.value[0]); else u.uCut.value.w=0;
+    u.uNear.value.set(cam.x+dir.x*18,cam.z+dir.z*18,64,+!ortho);
+    const lens=view.lens;
+    if (lens && ortho && view.layers?.canopy !== false) u.uLens.value.set(lens.x,lens.y,lens.r*2,lens.w);
+    else u.uLens.value.w=0;
+    u.uLensK.value.set(frame.width/frame.height,lens?.focusY ?? 0,0,0);
+  };
+}
+
+const oct = wgslFn(`
+fn envOct(n: vec3f) -> vec2f {
+  let q=n.xy/max(.00001,abs(n.x)+abs(n.y)+abs(n.z));
+  let s=select(vec2f(-1),vec2f(1),q>=vec2f(0));
+  return .5+.5*select(q,(1.-abs(q.yx))*s,n.z<0.);
+}`);
+
+function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSky>, owner: Owner): LightBridge {
+  const { rig } = sky;
+  const keyDir = uniform(u.uKeyDir.value);
+  const keyRadiance = uniform(u.uKeyColor.value).rgb.mul(3.4);
+  const strength = uniform(1).onRenderUpdate(()=>rig.hemi.intensity);
+  const top = uniform(rig.hemi.color).mul(strength), ground = uniform(rig.hemi.groundColor).mul(strength);
+  const density = uniform(0).onRenderUpdate(()=>rig.fog.near);
+  const params = uniform(0).onRenderUpdate(()=>rig.fog.far);
+  const cloud = owner.own(u.uNoise.value.clone());
+  cloud.magFilter = cloud.minFilter = T.NearestFilter;
+  cloud.generateMipmaps=false; cloud.needsUpdate=true;
+  const raw = owner.own(new T.DepthTexture(1,1));
+  raw.magFilter=raw.minFilter=T.NearestFilter;
+  raw.compareFunction=null;
+  return {
+    keyDir, keyRadiance,
+    keyVisibility(p,n) {
+      const q=p.xz.mul(.0042).add(uniform(u.uCloudOffset.value)).fract();
+      const noise=textureLoad(cloud,ivec2(q.mul((cloud.image as {width:number}).width))).r;
+      const light=smoothstep(.46,.66,noise).mul(scalar(u.uCloudAmt)).oneMinus();
+      const shadow=rig.key.shadow;
+      const pos=uniform(shadow.matrix).mul(vec4(p.add(n.mul(shadow.normalBias)),1));
+      const c=pos.xyz.div(pos.w);
+      const z=textureLoad(raw,ivec2(c.xy.mul(uniform(shadow.mapSize))));
+      z.onRenderUpdate(()=>shadow.map?.depthTexture ?? raw);
+      const enabled = uniform(0).onRenderUpdate(()=>shadow.map?.depthTexture ? 1 : 0);
+      const inside=c.xy.sub(.5).abs();
+      const hit=c.z.add(shadow.bias).greaterThan(z.r).and(inside.x.max(inside.y).lessThan(.5)).and(c.z.lessThan(1));
+      return light.mul(hit.select(enabled.mul(scalar(u.uShadowVis)).oneMinus(),float(1)));
+    },
+    occlusion: () => vec4(oct(normalWorldGeometry) as Node<'vec2'>,1,1),
+    irradiance(p,d) {
+      const skyWeight=d.y.mul(.5).add(.5);
+      const below=smoothstep(2,17,p.y.sub(heightAt(u,p.xz))).oneMinus();
+      const cover=groundAt(u,p.xz).b.mul(below);
+      const bounce=uniform(u.uCanopyBounce.value);
+      return mix(ground,top,skyWeight).mul(cover.mul(-.72).add(1)).add(bounce.xyz.mul(bounce.w).mul(cover));
+    },
+    reflection(r,roughness) {
+      const glint=r.dot(keyDir).max(0).pow(mix(float(500),float(3),roughness));
+      return mix(ground,top,r.y.mul(.5).add(.5)).add(keyRadiance.mul(glint).mul(roughness.oneMinus()));
+    },
+    air(p) {
+      const depth=p.distance(cameraPosition).sub(params.floor()).max(0);
+      const edge=p.xz.sub(uniform(u.uOrigin.value)).abs();
+      const margin=edge.x.max(edge.y).negate().add(HEIGHT_HALF);
+      const h=heightAt(u,p.xz).max(WATER_LEVEL);
+      const y=mix(p.y,p.y.sub(h).max(0).add(.2).add(h.sub(.2).max(0).mul(.9)),smoothstep(0,12,margin));
+      const q=p.xz.mul(.021);
+      const bank=q.x.add(q.y.mul(1.3).sin().mul(1.7)).sin().mul(q.y.mul(.8).sub(q.x.mul(.7).sin().mul(1.3)).sin())
+        .mul(.25).add(q.x.mul(2.9).add(q.y.mul(2.3)).sin().mul(.2)).add(.55);
+      const mist=y.sub(.2).max(0).mul(-.42).exp().mul(bank).mul(params.fract()).mul(depth.mul(-.05).exp().oneMinus());
+      const a=depth.mul(density).pow(2).negate().exp().oneMinus().max(mist).clamp();
+      return vec4(uniform(rig.fogColor).mul(a),a);
+    },
+  };
+}
+
+export interface MountedEnvironment extends EnvPasses {
+  readonly view: EnvView;
+  readonly overview?: Overview;
+  readonly sky: ReturnType<typeof createWebGPUSky>;
+  /** Prebound, so the actor emitter always targets the active window. */
+  ripple(x: number,z: number,strength: number): void;
+  setPrepass(active: boolean): void;
+}
+
+export function createEnvPasses(options: EnvOptions): MountedEnvironment {
+  const { scene, world, uniforms:u, field, container, sceneOutputs, prepassOutputs } = options;
+  const owner = new Owner(), history = owner.own(new EnvHistory());
+  const view = options.view ?? {}, keep = keepClear(u,owner);
+  const pixels = new Uint8Array(STAMP_SIZE*STAMP_SIZE);
+  const stamp = owner.own(new T.DataTexture(pixels,STAMP_SIZE,STAMP_SIZE,T.RedFormat));
+  u.uContactStamp.value = stamp; stamp.needsUpdate = true;
+  const sky = createWebGPUSky(scene,u,owner), { rig } = sky;
+  const light = lightingBridge(u,sky,owner);
+  const root = new T.Group(), windowGroup = new T.Group(), tile = new T.Group();
+  root.add(windowGroup,tile); scene.add(root);
+  const territory = createWebGPUTerritory(u,owner), markers = createWebGPUStimuli(owner);
+  root.add(territory.curtains,markers.group);
+  const fruit = field ? createFruitLayer(world,owner,u.uFieldFruit) : null;
+  const overview = field && container ? owner.own(createOverview(world,field.river,u,owner,container)) : undefined;
+  if (overview) { bindOverview(overview.group,u,history,owner); root.add(overview.group); }
+  if (fruit) { bindOverview(fruit.mesh,u,history,owner); root.add(fruit.mesh); }
+  const position = (id: number,out: T.Vector3) => view.feed?.getPosition(id,out) ?? false;
+  const beliefs = container ? owner.own(createWebGPUBeliefs(world,owner,container,position)) : undefined;
+  if (beliefs) root.add(beliefs.mesh);
+  const terrainTile = field?.vegetationKit.near;
+  if (terrainTile) tile.add(...terrainTile.meshes,terrainTile.litter);
+  const target = new T.Vector3();
+  let active: EnvWindow | undefined, epoch = -1, started = -1, computed = -1, finished = -1;
+  let state: LegacyFrame, reset = true, swapped = true, hf = 0, perspective = false, last = -Infinity;
+  let weather: ReturnType<typeof createWebGPUWeather> | undefined;
+  let syncWater: () => void;
+  // Keep separate materials so the renderer can cache both pipelines. A
+  // mutable mrtNode on the colour material would reuse the first pipeline.
+  const passes: { mesh: T.Mesh; color: T.MeshStandardNodeMaterial; pre: T.MeshBasicNodeMaterial }[] = [];
+  function register(root: T.Object3D, resources: Owner) {
+    if (!prepassOutputs) return;
+    root.traverse(o=>{
+      if (!(o instanceof T.Mesh) || o.userData.shadowOnly) return;
+      const color = o.material;
+      if (!(color instanceof T.MeshStandardNodeMaterial) || color.transparent) return;
+      const pre = resources.own(new T.MeshBasicNodeMaterial({
+        side: color.side, alphaTest: color.alphaTest, opacity: color.opacity, fog: false, toneMapped: false,
+      }));
+      pre.positionNode = color.positionNode;
+      pre.colorNode = color.colorNode;
+      pre.opacityNode = color.opacityNode;
+      pre.mrtNode = prepassOutputs({
+        normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
+        roughness: color.roughnessNode as T.Node<'float'> ?? color.roughness,
+      }) as T.MRTNode;
+      passes.push({mesh:o,color,pre});
+    });
+  }
+  let tilePasses = 0;
+  const originalFog = scene.fogNode;
+  const feed: FeedSource = {
+    getPosition: position,
+    drawnAct: (id,out) => view.feed?.drawnAct?.(id,out) ?? false,
+    keptProxies: () => currentPoses,
+  };
+  let currentPoses: KineticSnapshot | undefined;
+  const defaults = {weather:true,canopy:true,fruit:true,territory:false};
+  const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
+  function check(f: EnvFrame) {
+    if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
+  }
+  return {
+    view, sky, light, overview,
+    ripple(x,z,strength) { active?.water.ripple(x,z,strength,u.uTime.value); },
+    mount(win,nextEpoch) {
+      if (active === win && epoch === nextEpoch) return;
+      if (active && nextEpoch<=epoch) throw Error('Window epoch must increase');
+      const {terrain,vegetation}=win;
+      u.uOrigin.value.set(...win.origin);
+      u.uGround.value=terrain.groundTexture;
+      u.uHeight.value=terrain.heightTexture;
+      for (const tex of [terrain.groundTexture,terrain.heightTexture]) {
+        tex.minFilter=tex.magFilter=T.NearestFilter;
+        tex.generateMipmaps=false;
+      }
+      if (!active) {
+        weather=createWebGPUWeather(u,vegetation.shaftSites,world.seed,owner);
+        weather.setLitRain(true,rig);
+        root.add(weather.group);
+        tile.traverse(o=>{
+          if (o instanceof T.Mesh) o.material=surfaceMaterial(o,o.material,u,history,owner,sceneOutputs);
+        });
+        register(tile,owner);
+        tilePasses=passes.length;
+        scene.fogNode=fog(uniform(rig.fogColor),light.air(positionWorld).a);
+      } else weather!.setShafts(vegetation.shaftSites);
+      installSurfaces(win,u,history,sceneOutputs);
+      syncWater=bindWater(win.water,u,win.owner,sceneOutputs);
+      if (active) {
+        active.vegetation.beginDynamics(started,0,0,0,true);
+        windowGroup.remove(...roots(active));
+      }
+      windowGroup.add(...roots(win));
+      passes.length=tilePasses;
+      register(terrain.group,win.owner); register(vegetation.group,win.owner);
+      active=win; epoch=nextEpoch; swapped=true;
+      started=computed=finished=-1;
+    },
+    setPrepass(enabled) {
+      for (const pass of passes) pass.mesh.material=enabled ? pass.pre : pass.color;
+    },
+    begin(frame,loads) {
+      check(frame);
+      if (loads.serial!==frame.serial || loads.count>MAX_ACTORS) throw Error('Invalid same-frame supports');
+      if (started===frame.serial) return;
+      const { win, camera, env, elapsed, dt }=frame;
+      const layers=view.layers ?? defaults;
+      reset=swapped || frame.cut || frame.resetHistory || elapsed<last;
+      started=frame.serial; computed=finished=-1;
+      win.vegetation.beginDynamics(started,frame.focusX,frame.focusZ,frame.simRate,reset);
+      u.uTime.value=elapsed; u.uWet.value=env.wet; u.uRain.value=layers.weather ? env.rain : 0;
+      u.uWind.value=env.wind*(frame.reducedMotion ? .3 : 1); u.uWindDir.value.copy(env.windDir);
+      perspective=!!(camera as T.PerspectiveCamera).isPerspectiveCamera;
+      if (view.target) target.copy(view.target);
+      else target.set(frame.focusX,win.terrain.walkable(frame.focusX,frame.focusZ)+.6,frame.focusZ);
+      hf=view.frameHeight ?? (perspective ? camera.position.distanceTo(target) : 1)*2/camera.projectionMatrix.elements[5];
+      const viewH=view.viewH ?? frame.height, viewW=view.viewW ?? frame.width;
+      state={camera,dt,elapsed,target,env,mode:perspective?'close':'rts',quality:frame.smooth?'medium':'high',
+        weatherLayer:layers.weather,pixelWorld:(perspective ? 2/camera.projectionMatrix.elements[5] : hf)/viewH};
+      const weight=overview ? overviewWeight(hf,perspective) : 0;
+      rig.setOverviewWeight(weight);
+      sky.update(state,perspective);
+      rig.setShadowSize(frame.smooth ? 1024 : 2048);
+      if (perspective) rig.followShadowFitted(camera,target,48,win.terrain.height);
+      else rig.followShadow(target,Math.min(165,Math.max(15,hf*.8)));
+      win.terrain.update();
+      win.vegetation.setQuality(state.quality);
+      win.culler.update(camera,rig.key,perspective,hf,true);
+      win.water.envBoost.value=.45/Math.max(.02,scene.environmentIntensity);
+      win.water.perspective.value=+perspective;
+      win.vegetation.canopy.visible=layers.canopy;
+      win.vegetation.update(world,state.quality,env.daylight,perspective,{camera,viewH,on:layers.fruit});
+      weather!.update(state);
+      territory.update(world,dt,elapsed,layers.territory,view.highlightTroopId ?? null,env.daylight,win.terrain.height);
+      markers.update(world,elapsed,win.terrain.walkable);
+      windowGroup.visible=!field || weight<1;
+      tile.visible=windowGroup.visible && perspective;
+      overview?.setHole(...win.origin,windowGroup.visible ? FIELD_RING_OUTER : 0);
+      overview?.update(world,{camera,dt,weight,viewW,viewH,selectedId:view.selectedId ?? null,highlightTroopId:view.highlightTroopId ?? null});
+      fruit?.update(world,{camera,viewW,viewH,on:layers.fruit,hf,perspective,daylight:env.daylight});
+      beliefs?.update(world,{camera,viewW,viewH,on:layers.fruit,mode:state.mode,dt,selectedId:view.selectedId ?? null});
+    },
+    compute(_gpu,frame,poses) {
+      check(frame);
+      if (started!==frame.serial || poses.serial!==started) throw Error('Stale environment poses');
+      if (computed===started) return;
+      keep(frame,poses,view,hf,reset);
+      currentPoses=poses;
+      try { frame.win.vegetation.updateFeeding(world,feed,target,frame.dt,frame.reducedMotion); }
+      finally { currentPoses=undefined; }
+      updateStamp(frame.win,u,stamp,pixels);
+      const { water }=poses;
+      if (!reset && frame.simRate<=180) for (let i=0;i<Math.min(water.count,MAX_WATER);i++) {
+        const j=8*i, d=water.data;
+        frame.win.water.ripple(d[j],d[j+1],Math.abs(d[j+6])*12,frame.elapsed);
+      }
+      syncWater();
+      history.upload(u,frame.currVP,reset);
+      computed=started;
+    },
+    shadows(_gpu,frame,drawCasters) { check(frame); drawCasters(0,'all'); },
+    lighting(gpu,frame,_rt) { check(frame); sky.refresh(gpu,state,frame.cut); },
+    // E1 uses the forward air term. The detached HDR copy arrives with E2.
+    afterOpaque(_gpu,frame,_rt) { check(frame); },
+    finish(serial) {
+      if (computed!==serial || finished===serial) return;
+      history.advance(); finished=serial; last=state.elapsed; swapped=false;
+    },
+    dispose() {
+      scene.remove(root); scene.fogNode=originalFog;
+      owner.dispose(); active=undefined; passes.length=0;
+    },
+  };
+}

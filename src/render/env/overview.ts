@@ -105,7 +105,7 @@ export function overviewRelief(size: number, base: (x: number, z: number) => num
 export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
   holeU: THREE.IUniform<THREE.Vector3>, weightU: THREE.IUniform<number>, transparent: boolean, mapHalf = 0) {
   const canopyMaterial = owner.own(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.9, vertexColors: uniforms.uBiome.effects.relief, side: THREE.DoubleSide, transparent, depthWrite: !transparent }));
-  patchMaterial(canopyMaterial, uniforms, { cloud: true, wet: 0.6 });
+  patchMaterial(canopyMaterial, uniforms, { overview: { hole: holeU, weight: weightU, half: mapHalf }, cloud: true, wet: 0.6 });
   const basePatch = canopyMaterial.onBeforeCompile;
   canopyMaterial.onBeforeCompile = (shader, renderer) => {
     basePatch.call(canopyMaterial, shader, renderer);

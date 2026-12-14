@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
-import { BLOOM_THRESHOLD, HAZE_START_PERSPECTIVE, OVERVIEW_MATTE, Owner, setAtmosphere, type EnvFrame, type EnvState, type SharedUniforms } from './shared';
+import { MOUNTAIN_TINT, SKY_LUMA, SKY_CEILING, SUN_DISC_CEILING, HAZE_START_PERSPECTIVE, OVERVIEW_MATTE, Owner, setAtmosphere, type EnvFrame, type EnvState, type SharedUniforms } from './shared';
 
 // Sky, sun, moon and ambient light as one rig driven by EnvState. The
 // Preetham sky from three/addons is extended in place with overcast,
@@ -15,8 +15,8 @@ import { BLOOM_THRESHOLD, HAZE_START_PERSPECTIVE, OVERVIEW_MATTE, Owner, setAtmo
  * leaves a glow a few degrees wide. Both are far past the tone curve's shoulder at every exposure the rig uses, so the
  * sky itself looks the same. Stylization: display limits, not a sky model.
  */
-const SKY_CEILING = BLOOM_THRESHOLD * 0.85;
-const SUN_DISC_CEILING = 40;
+
+
 /**
  * One horizon colour (stage W2). Distance fades to the fog colour, so the fog colour is also what the sky must be
  * where it meets the land. Before, the dome came from the Preetham model and a separate overcast grey while the fog
@@ -50,8 +50,8 @@ const SKY_FLOOR_SUN = 0.08;
  * the horizon band. It fades out under cloud (from 50% cover) and rain, when a range that far away cannot be seen.
  * Stylization: the outline is noise, not the range's real profile.
  */
-const MOUNTAIN_TINT = '0.74, 0.79, 0.86';
-const luma = (c: THREE.Color) => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+const [LR, LG, LB] = SKY_LUMA;
+const luma = (c: THREE.Color) => LR * c.r + LG * c.g + LB * c.b;
 /** Skyglow floor for the strategy view at night (linear irradiance multiplier on albedo). */
 const NIGHT_FLOOR_RTS = 0.08;
 const tmpA = new THREE.Color(); const tmpB = new THREE.Color();
@@ -406,6 +406,7 @@ export interface SkyRig {
   setOverviewWeight(weight: number): void;
   readonly terrain: Pick<SharedUniforms, 'uHeight' | 'uHeightHalf' | 'uOrigin'>;
   readonly canopyBounce: THREE.Vector4;
+  readonly overcastIbl: THREE.Color;
   readonly sunColor: THREE.Color;
   sunIntensity: number;
   wetDay: number;
@@ -415,7 +416,7 @@ export interface SkyRig {
   keySource: 'sun' | 'moon';
   sky: Sky; key: THREE.DirectionalLight; envTexture: THREE.Texture | null; hemi: THREE.HemisphereLight; flash: THREE.DirectionalLight;
   fog: THREE.Fog; exposure: number; fogColor: THREE.Color; keyIntensity: number; twilight: number;
-  update(frame: EnvFrame, renderer: THREE.WebGLRenderer, scene: THREE.Scene, perspective: boolean): void;
+  update(frame: EnvFrame, renderer: THREE.WebGLRenderer | null, scene: THREE.Scene, perspective: boolean): void;
   followShadow(target: THREE.Vector3, extent: number): void;
   followShadowFitted(camera: THREE.Camera, target: THREE.Vector3, maxSlice: number, groundYAt?: (x: number, z: number) => number): void;
   /** Extrusion cap (m) for followShadowFitted. Diagnostic knob for low-sun caster-reach checks. */
@@ -634,7 +635,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       float s2 = skyL * skyL, f2 = floorL * floorL;
       col += skyFloor * ( ( sqrt( sqrt( s2 * s2 + f2 * f2 ) ) - skyL ) / max( floorL, 1e-5 ) );
       // The massif: the sky behind it (capped, so without the sun's disc), darker and cooler.
-      col = mix( col, min( col, vec3( uSkyCeil ) ) * vec3( ${MOUNTAIN_TINT} ), massif );
+      col = mix( col, min( col, vec3( uSkyCeil ) ) * vec3( ${MOUNTAIN_TINT.join(', ')} ), massif );
       col += vec3( 0.55, 0.6, 0.8 ) * uFlash * ( 0.3 + 0.7 * smoothstep( -0.05, 0.4, direction.y ) );
       // One horizon colour (stage W2): the lowest band of the dome is the fog colour, so haze and sky meet without a seam.
       col = mix( col, uHorizon, uDome * ( 1.0 - smoothstep( 0.0, uHorizonBand, direction.y ) ) );
@@ -686,6 +687,7 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   const stats = diagnostics();
   const fit = createShadowFit(key, uniforms.uKeyDir.value, stats.reach);
   const rig: SkyRig = {
+    overcastIbl,
     diagnostics: stats,
     shadowReachCap: SHADOW_REACH_CAP,
     trackShadows(renderer, scene) {
@@ -856,13 +858,13 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       // Under-canopy perspective views need more day-for-night lift than the open strategy view.
       const exposureTarget = THREE.MathUtils.lerp(perspective ? 3.0 : 2.1, perspective ? 1.45 : 1.25, dayLevel) * (1 + overcast * 0.12) * (1 + rig.twilight * 0.35);
       rig.exposure += (exposureTarget - rig.exposure) * (1 - Math.exp(-frame.dt * 1.5));
-      renderer.toneMappingExposure = rig.exposure * (1 + flashLevel * 0.6);
+      if (renderer) renderer.toneMappingExposure = rig.exposure * (1 + flashLevel * 0.6);
       // The Preetham sky is very bright in these units; IBL stays mostly a specular source (wet leaves, water).
       scene.environmentIntensity = THREE.MathUtils.lerp(0.05, 0.13, dayLevel) * (1 + overcast * 0.5);
 
       // Refresh IBL when sun or cloud changes enough (a few ms each, at most every 1.5 s).
       const moved = Math.abs(env.sunDir.y - lastEnv.y) + Math.abs(env.sunDir.x - lastEnv.x) + Math.abs(cloud - lastEnv.z) * 2 + Math.abs(overcast - lastEnv.w);
-      if ((moved > 0.02 && frame.elapsed - lastEnvTime > 1.5) || !envTarget) {
+      if (renderer && ((moved > 0.02 && frame.elapsed - lastEnvTime > 1.5) || !envTarget)) {
         pmrem ??= new THREE.PMREMGenerator(renderer);
         // The sun disc must stay out of the IBL: the key light already carries it. The bloom guard is lifted for
         // this render, so reflections (water, wet leaves) keep the sky's full range as before.
