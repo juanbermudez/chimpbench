@@ -385,6 +385,10 @@ test('malformed morph pairs are rejected at registration; well-formed ones regis
   assert.doesNotThrow(kind(ok.pos, ok.nrm, 2), 'control');
   assert.doesNotThrow(kind(ok.pos, ok.nrm, 1, 26), 'control: the last target');
   assert.doesNotThrow(kind(undefined, undefined, 0), 'control: no morphs');
+  assert.doesNotThrow(kind(undefined, undefined, 0, MORPH_TARGET_COUNT), 'control: the empty range at the end');
+  assert.throws(kind(undefined, undefined, 0, MORPH_TARGET_COUNT + 1), /exceed/);
+  assert.throws(kind(ok.pos, ok.nrm, 0, MORPH_TARGET_COUNT + 1), /exceed/);
+  assert.throws(kind(undefined, undefined, 0, 28), /exceed/, 'morphFirst 28, no targets, no textures');
   assert.throws(kind(ok.pos, short.nrm, 2), /differ/, '128x2x2 vs 128x1x2');
   assert.throws(kind(ok.pos, shallow.nrm, 1), /differ/, '128x2x2 vs 128x2x1');
   assert.throws(kind(ok.pos, undefined, 0), /pair/);

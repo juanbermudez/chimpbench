@@ -583,6 +583,8 @@ function checkMorphs(kind: SkinKind): number {
   const fail = (why: string) => { throw new RangeError(`skin kind ${kind.name}: ${why}`); };
   if (!Number.isInteger(targets) || targets < 0) fail(`morphTargets ${targets} is not a count`);
   if (!Number.isInteger(first) || first < 0) fail(`morphFirst ${first} is not a target index`);
+  // Checked before the no-texture return so an out-of-range morphFirst fails even with zero targets.
+  if (first + targets > MORPH_TARGET_COUNT) fail(`morph targets ${first}..${first + targets} exceed ${MORPH_TARGET_COUNT}`);
   if (!kind.morphPos !== !kind.morphNrm) fail('position and normal morph textures come as a pair');
   if (!kind.morphPos || !kind.morphNrm) {
     if (targets !== 0) fail(`${targets} morph targets without morph textures`);
@@ -594,7 +596,6 @@ function checkMorphs(kind: SkinKind): number {
   if (kind.morphPos.type !== T.HalfFloatType || kind.morphPos.format !== T.RGBAFormat) fail('position deltas are not rgba16float');
   if (kind.morphNrm.type !== T.ByteType || kind.morphNrm.format !== T.RGBAFormat) fail('normal deltas are not rgba8snorm');
   if (targets > p.depth) fail(`${targets} targets in ${p.depth} layers`);
-  if (first + targets > MORPH_TARGET_COUNT) fail(`morph targets ${first}..${first + targets} exceed ${MORPH_TARGET_COUNT}`);
   return targets;
 }
 
