@@ -117,6 +117,14 @@ export function rodImpulse(state: RodState, i: number, node: number, jx: number,
   return true;
 }
 
+/** Zero-boxing variant of `rodImpulse`: reads `(jx, jy, jz)` from `j[offset..offset+2]`. */
+export function rodImpulseAt(state: RodState, i: number, node: number, j: Float32Array | Float64Array, offset: number): boolean {
+  if (state.impulseCount >= ROD.maxImpulses) { state.impulseDropped++; return false; }
+  const o = state.impulseCount++ * IMPULSE_ROW, im = state.impulses;
+  im[o] = i; im[o + 1] = node < 0 ? 0 : node > LINKS ? LINKS : node; im[o + 2] = j[offset]; im[o + 3] = j[offset + 1]; im[o + 4] = j[offset + 2];
+  return true;
+}
+
 /** Applies and clears the queue with the simulation-rate gain in `core.scratch[S.gain]`. */
 export function flushRodImpulses(core: XpbdCore, state: RodState): void {
   const im = state.impulses, gain = core.scratch[S.gain];

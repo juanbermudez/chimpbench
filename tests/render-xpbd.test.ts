@@ -9,9 +9,9 @@ import { PerformanceObserver, performance } from 'node:perf_hooks';
 import v8 from 'node:v8';
 import {
   type ContactSurface, type Dynamics, type DynamicsEnv, type DynamicsQueries, type FruitEvents, type GroundQueries, type VineAnchors,
-  FRUIT_ROW, MAX_SUBSTEPS, NODE_COUNT, NODE_STRIDE, SLOT_COUNT, SUBSTEP, TRUNK_ROW, VINE_ROW, WATER_KIND_FRUIT, WATER_ROW, XPBD,
-  CLOCK, S, advanceClock, createClock, createDynamics, createTrunkCapsules, flushRodImpulses, fruitInFlight, impulseScale, kineticEnergy,
-  rodImpulse, rodNode0, rodStretch, setRod, slotNode0, slotNodes, updateDynamics, vineStretch,
+  FRUIT, FRUIT_ID_MAX, FRUIT_ROW, MAX_SUBSTEPS, NODE_COUNT, NODE_STRIDE, SLOT_COUNT, SUBSTEP, TRUNK_ROW, VINE_ROW, WATER_KIND_FRUIT, WATER_ROW, XPBD,
+  CLOCK, S, advanceClock, createClock, createDynamics, createTrunkCapsules, flushRodImpulses, fruitInFlight, impulseScale, isValidFruitId, kineticEnergy,
+  rodImpulse, rodImpulseAt, rodNode0, rodStretch, setRod, slotNode0, slotNodes, updateDynamics, vineStretch,
 } from '../src/render/physics';
 
 // ---------------------------------------------------------------------------
@@ -30,6 +30,22 @@ class Ground implements GroundQueries {
     }
     // Flat ground stores only constants: a computed double stored in an object field allocates, and this fixture
     // must not charge garbage to the dynamics in the allocation probe.
+    const wet = x >= 5 && x <= 8;
+    out.solidY = 0; out.nx = 0; out.ny = 1;
+    out.waterY = wet ? 0.32 : -Infinity;
+    out.y = wet ? 0.32 : 0;
+    if (wet) out.kind = 4;
+    return true;
+  }
+  contactSurfaceAt(q: Float64Array, o: number, out: ContactSurface): boolean {
+    const x = q[o], z = q[o + 1];
+    if (!(Math.abs(x) <= 200 && Math.abs(z) <= 200)) { out.y = 0; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = 0; return false; }
+    out.kind = 0; out.objectId = -1; out.nz = 0;
+    if (this.slope !== 0) {
+      const k = 1 / Math.sqrt(1 + this.slope * this.slope);
+      out.solidY = this.slope * x; out.y = out.solidY; out.nx = -this.slope * k; out.ny = k; out.waterY = -Infinity;
+      return true;
+    }
     const wet = x >= 5 && x <= 8;
     out.solidY = 0; out.nx = 0; out.ny = 1;
     out.waterY = wet ? 0.32 : -Infinity;
@@ -64,6 +80,11 @@ class Queries implements DynamicsQueries {
     this.settledTotal++;
     this.settledCount[id & 0xffff]++;
     this.lastSettle[0] = id; this.lastSettle[1] = x; this.lastSettle[2] = y; this.lastSettle[3] = z;
+  }
+  fruitSettledAt(id: number, p: Float32Array, o: number): void {
+    this.settledTotal++;
+    this.settledCount[id & 0xffff]++;
+    this.lastSettle[0] = id; this.lastSettle[1] = p[o]; this.lastSettle[2] = p[o + 1]; this.lastSettle[3] = p[o + 2];
   }
   drop(id: number, x: number, y: number, z: number, r = 0.02, vx = 0, vy = 0, vz = 0): void {
     const o = this.dropCount++ * FRUIT_ROW, d = this.drops;
@@ -117,6 +138,8 @@ function step(r: Rig, dt = 1 / 60, simRate = 1, opts?: { epoch?: number; cut?: b
 const node = (r: Rig, i: number) => { const q = i * NODE_STRIDE, p = r.d.banks.current; return [p[q], p[q + 1], p[q + 2], p[q + 3]]; };
 const allFinite = (a: Float32Array) => { for (let k = 0; k < a.length; k++) if (!Number.isFinite(a[k])) return false; return true; };
 
+const ROD_IMP = new Float32Array([0, 0, 1.5, 0.2, 0, 0]);
+
 // Scripted run shared by the determinism test and the allocation probe: fruit releases, shakes, drags, rate changes
 // through the fade and the suppression band, and epoch changes. Allocation-free once warm.
 function script(r: Rig, f: number): void {
@@ -126,8 +149,8 @@ function script(r: Rig, f: number): void {
     d[o] = (f % 7 < 3 ? 6.5 : 1) + (f % 5) * 0.1; d[o + 1] = 7 + (f % 3); d[o + 2] = 2 + (f % 4) * 0.2; d[o + 3] = 0.015 + (f % 3) * 0.005;
     d[o + 4] = 0.5; d[o + 5] = 0; d[o + 6] = -0.3; d[o + 7] = f & 0xffff;
   }
-  if (f % 7 === 0) rodImpulse(r.d.rods, f % 8, 4, 0, 0, 1.5);
-  if (f % 11 === 0) rodImpulse(r.d.rods, 8 + (f % 8), 4, 0.2, 0, 0);
+  if (f % 7 === 0) rodImpulseAt(r.d.rods, f % 8, 4, ROD_IMP, 0);
+  if (f % 11 === 0) rodImpulseAt(r.d.rods, 8 + (f % 8), 4, ROD_IMP, 3);
   const phase = f % 900;
   const rate = phase < 600 ? 1 : phase < 700 ? 120 : phase < 760 ? 240 : 4;
   stepInt(r, f % 13 === 0, rate, 1 + ((f / 2500) | 0), f % 3000 === 2999);
@@ -146,17 +169,31 @@ function probeFrames(collect: () => void): { growth: number; t0: number; t1: num
   stage(r);
   runScript(r, 0, 3000);
   // Tier-up: cuts, releases, splashes, settles and flushes are rare in the script, and code V8 has not compiled boxes
-  // every number it touches. Run them often here so the measured frames see compiled code, not to skip them: the
-  // measured frames still contain all of them.
-  for (let f = 0; f < 4000; f++) {
-    for (let k = 0; k < 3; k++) {
-      const o = r.q.dropCount++ * FRUIT_ROW, d = r.q.drops;
-      d[o] = 5.2 + k; d[o + 1] = 0.5; d[o + 2] = 2 + k * 0.1; d[o + 3] = 0.02; d[o + 4] = 0; d[o + 5] = -2; d[o + 6] = 0; d[o + 7] = 50000 + ((f * 3 + k) % 9000);
+  // every number it touches. Warm (a) full release -> splash -> settle waves (no cuts interrupting settleTime) and
+  // (b) cuts, epoch changes and suppression flushes so every branch reaches TurboFan before the measured 10,000 frames
+  // (the measured frames still contain all of them).
+  for (let f = 0; f < 3600; f++) {
+    if (f % 30 === 0) {
+      for (let k = 0; k < 56; k++) {
+        const o = r.q.dropCount++ * FRUIT_ROW, d = r.q.drops;
+        d[o] = k < 36 ? 5.2 + (k % 3) : 1.0 + (k % 3) * 0.2; d[o + 1] = 0.36; d[o + 2] = 2 + (k % 8) * 0.1; d[o + 3] = 0.02;
+        d[o + 4] = 0; d[o + 5] = -4; d[o + 6] = 0; d[o + 7] = 50000 + ((f * 64 + k) % 9000);
+      }
     }
-    stepInt(r, false, f % 50 === 49 ? 400 : 1, 1000 + ((f / 400) | 0), f % 25 === 24);
+    stepInt(r, false, 1, 1000, false);
+  }
+  for (let f = 0; f < 1500; f++) {
+    for (let k = 0; k < 6; k++) {
+      const o = r.q.dropCount++ * FRUIT_ROW, d = r.q.drops;
+      d[o] = 5.2 + (k % 3); d[o + 1] = 1.5; d[o + 2] = 2 + k * 0.1; d[o + 3] = 0.02;
+      d[o + 4] = 0; d[o + 5] = -2; d[o + 6] = 0; d[o + 7] = 50000 + ((f * 6 + k) % 9000);
+    }
+    stepInt(r, false, f % 5 === 2 ? 400 : 1, 1100 + ((f / 10) | 0), f % 5 === 4);
   }
   for (let f = 0; f < 600; f++) stepInt(r, false, 1, 99, false);
-  runScript(r, 3000, 15000);
+  for (let w = 0; w < 6; w++) runScript(r, 3000 + w * 2000, 5000 + w * 2000);
+  // Warm the probe's own measurement helpers so their first-call compilation is not charged to the dynamics.
+  for (let i = 0; i < 20; i++) { newSpace(); performance.now(); }
   // Two collections (the first can leave the new space half-promoted), then what reading the statistics costs by
   // itself, so it is not charged to the dynamics. Same method as tests/helpers/alloc-probe.ts.
   collect(); collect();
@@ -486,14 +523,28 @@ test('determinism: the same script gives bit-identical banks and the same settle
   assert.ok(a.settled > 50, `${a.settled} fruit settled in the script`);
 });
 
-test('GD-1: 10,000 frames of the full stage allocate nothing (0 collections, new space growth ≤ 64 KiB)', () => {
+test('fruit lost > 12 s: reconciles onto clamped ground and fires fruitSettled once; ID bounds check 0..16,777,215', () => {
+  assert.equal(isValidFruitId(0), true);
+  assert.equal(isValidFruitId(FRUIT_ID_MAX), true);
+  assert.equal(isValidFruitId(FRUIT_ID_MAX + 1), false);
+  assert.equal(isValidFruitId(-1), false);
+  const r = rig();
+  r.q.drop(77, 1, 1000, 1, 0.025);
+  for (let f = 0; f < Math.ceil((FRUIT.maxFlight + 0.5) * 60); f++) step(r);
+  assert.equal(fruitInFlight(r.d.fruit), 0);
+  assert.equal(r.d.fruit.stats.lost, 1);
+  assert.equal(r.q.settledCount[77], 1, 'lost fruit reconciles and notifies fruitSettled once');
+  assert.ok(Math.abs(r.q.lastSettle[2] - 0.025) < 1e-4, `clamped onto solidY + r (${r.q.lastSettle[2]})`);
+});
+
+test('GD-1: 10,000 frames of the full stage allocate nothing (0 collections, new space growth < 16 KiB)', () => {
   const file = fileURLToPath(import.meta.url);
   const res = spawnSync(process.execPath, ['--expose-gc', '--import', 'tsx', file], { encoding: 'utf8', timeout: 300000, env: { ...process.env, XPBD_ALLOC_PROBE: '1' } });
   assert.equal(res.status, 0, res.stderr.slice(-2000));
   const p = JSON.parse(res.stdout.trim().split('\n').pop()!) as { frames: number; gc: number; growth: number; settled: number };
   assert.equal(p.frames, 10000);
   assert.equal(p.gc, 0, `${p.gc} garbage collections in 10,000 frames`);
-  assert.ok(p.growth <= 64 * 1024, `new space grew ${p.growth} B`);
+  assert.ok(p.growth < 16 * 1024, `new space grew ${p.growth} B`);
   assert.ok(p.settled > 100, 'fruit flowed through the measured frames');
 });
 

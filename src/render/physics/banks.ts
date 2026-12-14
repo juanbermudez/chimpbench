@@ -83,6 +83,8 @@ export interface ContactSurface {
 }
 export interface GroundQueries {
   contactSurface(x: number, z: number, out: ContactSurface): boolean;
+  /** Optional zero-boxing entry point: reads query `(x, z)` from `q[o], q[o + 1]`. */
+  contactSurfaceAt?(q: Float64Array, o: number, out: ContactSurface): boolean;
 }
 export interface VineAnchors {
   serial: number;
@@ -98,6 +100,10 @@ export interface DynamicsQueries {
   vineAnchors(out: VineAnchors): void;
   fruitDrops(out: FruitEvents): void;
   fruitSettled(fruitId: number, x: number, y: number, z: number): void;
+  /** Optional zero-boxing entry point: reads resting `(x, y, z)` from `p[o..o+2]`. */
+  fruitSettledAt?(fruitId: number, p: Float32Array, o: number): void;
+  /** Optional timeout notification emitted alongside `fruitSettled` when a fruit exceeds `FRUIT.maxFlight`. */
+  onFruitLost?(fruitId: number, p: Float32Array, o: number): void;
 }
 
 /** Floats per vine anchor row: ax, ay, az, radius, bx, by, bz, restLength (the vine's whole arc length, m). */
@@ -106,6 +112,11 @@ export const VINE_ROW = 8;
 export const FRUIT_ROW = 8;
 /** Largest fruit id the contract allows (exact integers 0..2^24−1, unique per epoch). */
 export const FRUIT_ID_MAX = 16_777_215;
+
+/** True when `id` is a non-negative integer representable without precision loss in Float32Array (0..16,777,215). */
+export function isValidFruitId(id: number): boolean {
+  return Number.isInteger(id) && id >= 0 && id <= FRUIT_ID_MAX && Math.fround(id) === id;
+}
 
 export function createContactSurface(): ContactSurface {
   return { y: 0, nx: 0, ny: 1, nz: 0, kind: 0, objectId: -1, waterY: -Infinity, solidY: 0 };

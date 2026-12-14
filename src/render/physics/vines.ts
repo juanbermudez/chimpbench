@@ -8,7 +8,7 @@ import {
   type DynamicsQueries, type GroundQueries, type TrunkCapsules, type VineAnchors,
   NODE_STRIDE, VINE_ROW, XPBD, clearSlot, createTrunkCapsules, createVineAnchors,
 } from './banks';
-import { S, SUBSTEP, type XpbdCore, finishChain, markFresh, predictChain, queryGround, restNodes, solveChain } from './xpbd';
+import { S, SUBSTEP, type XpbdCore, finishChain, markFresh, predictChain, queryContactSurface, queryGround, restNodes, solveChain } from './xpbd';
 
 const N = XPBD.vines.nodes, LINKS = N - 1, SLOTS = XPBD.vines.slots;
 
@@ -57,8 +57,6 @@ export function createVines(): VineState {
 /** Reads the anchors from the env into the reused buffer. */
 export function readVines(state: VineState, queries: DynamicsQueries): void { queries.vineAnchors(state.anchors); }
 
-const finite = (v: number) => v === v && v !== Infinity && v !== -Infinity;
-
 // Positions-only passes that settle a freshly placed vine onto its links and out of the ground before it goes live,
 // so placement error never turns into velocity on the first substep.
 const RELAX_PASSES = 4;
@@ -87,13 +85,16 @@ function placeVine(core: XpbdCore, ground: GroundQueries | null, slot: number, n
     s = trial;
     if (len < arc) lo = trial; else hi = trial;
   }
-  const p = core.banks.current;
+  const p = core.banks.current, sc = core.scratch;
   for (let k = 0; k < N; k++) {
     const t = k / LINKS, q = (node0 + k) * NODE_STRIDE;
     p[q] = ax + (bx - ax) * t; p[q + 1] = ay + (by - ay) * t - 4 * s * t * (1 - t); p[q + 2] = az + (bz - az) * t; p[q + 3] = r;
-    if (ground && k > 0 && k < LINKS && ground.contactSurface(p[q], p[q + 2], core.surface) && finite(core.surface.solidY)) {
-      const floor = core.surface.solidY + r;
-      if (p[q + 1] < floor) p[q + 1] = floor;
+    if (ground && k > 0 && k < LINKS) {
+      sc[S.qx] = p[q]; sc[S.qz] = p[q + 2];
+      if (queryContactSurface(core, ground) && core.surface.solidY - core.surface.solidY === 0) {
+        const floor = core.surface.solidY + r;
+        if (p[q + 1] < floor) p[q + 1] = floor;
+      }
     }
   }
   restNodes(core, node0, N);
@@ -120,16 +121,16 @@ export function syncVines(core: XpbdCore, state: VineState, force = false, groun
     const slot = XPBD.vines.slot0 + s, node0 = XPBD.vines.node0 + s * N, o = s * VINE_ROW;
     const id = a.ids[s];
     const ax = e[o], ay = e[o + 1], az = e[o + 2], bx = e[o + 4], by = e[o + 5], bz = e[o + 6];
-    const ok = id >= 0 && finite(ax) && finite(ay) && finite(az) && finite(bx) && finite(by) && finite(bz);
+    const ok = id >= 0 && ax - ax === 0 && ay - ay === 0 && az - az === 0 && bx - bx === 0 && by - by === 0 && bz - bz === 0;
     if (!ok) {
       if (state.slotId[s] >= 0 || b.active[slot]) { clearSlot(b, slot); restNodes(core, node0, N); for (let k = 0; k < N; k++) core.invMass[node0 + k] = 0; }
       state.slotId[s] = -1;
       continue;
     }
     occupied++;
-    const r = finite(e[o + 3]) ? Math.max(e[o + 3], VINE.minRadius) : VINE.minRadius;
+    const er = e[o + 3], r = er - er === 0 ? Math.max(er, VINE.minRadius) : VINE.minRadius;
     const cx = bx - ax, cy = by - ay, cz = bz - az, chord = Math.sqrt(cx * cx + cy * cy + cz * cz);
-    const arc = finite(e[o + 7]) && e[o + 7] > 0 ? e[o + 7] : chord;
+    const ea = e[o + 7], arc = ea - ea === 0 && ea > 0 ? ea : chord;
     // Material and pins, refreshed every frame from the authored row.
     const link = arc / LINKS, m = VINE.density * Math.PI * r * r * link;
     core.link[slot] = link;

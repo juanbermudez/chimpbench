@@ -22,6 +22,7 @@ export * from './vines';
 export * from './rods';
 export * from './fruit';
 export * from './springs';
+export * from './adapters';
 
 export interface DynamicsFrame {
   /** Real frame time (s). */

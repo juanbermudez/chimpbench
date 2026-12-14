@@ -94,7 +94,7 @@ export function tickClock(c: SubstepClock): number {
 // Solver state
 // ---------------------------------------------------------------------------
 /** Slots of XpbdCore.scratch. */
-export const S = { invH2: 0, ax: 1, ay: 2, az: 3, gain: 4, out: 5, r: 6, arc: 7 } as const;
+export const S = { invH2: 0, ax: 1, ay: 2, az: 3, gain: 4, out: 5, r: 6, arc: 7, qx: 8, qz: 9, h: 10 } as const;
 /** Per-node cached contact: valid, query x, solidY, query z, nx, ny, nz, waterY. */
 export const CONTACT_STRIDE = 8;
 
@@ -138,6 +138,8 @@ export interface XpbdCore {
 }
 
 export function createCore(banks: Banks): XpbdCore {
+  const scratch = new Float64Array(16);
+  scratch[S.h] = SUBSTEP;
   return {
     banks,
     vel: new Float32Array(NODE_COUNT * 3),
@@ -156,7 +158,7 @@ export function createCore(banks: Banks): XpbdCore {
     lambda: new Float32Array(NODE_COUNT * 2),
     fresh: new Uint8Array(SLOT_COUNT),
     surface: createContactSurface(),
-    scratch: new Float64Array(16),
+    scratch,
     gravity: GRAVITY,
     iterations: ITERATIONS,
   };
@@ -192,6 +194,13 @@ export function applyImpulse(core: XpbdCore, node: number, jx: number, jy: numbe
 /** Bending stiffness EI (N·m²) of a solid round section of radius r (m) and Young's modulus E (Pa). */
 export function roundEI(E: number, r: number): number { return E * Math.PI * r * r * r * r * 0.25; }
 
+/** Queries `ground` at `(core.scratch[S.qx], core.scratch[S.qz])` using `contactSurfaceAt` when available to avoid float boxing. */
+export function queryContactSurface(core: XpbdCore, ground: GroundQueries): boolean {
+  const sc = core.scratch;
+  if (ground.contactSurfaceAt) return ground.contactSurfaceAt(sc, S.qx, core.surface);
+  return ground.contactSurface(sc[S.qx], sc[S.qz], core.surface);
+}
+
 // ---------------------------------------------------------------------------
 // Substep phases for a chain slot (vines and rods)
 // ---------------------------------------------------------------------------
@@ -212,12 +221,16 @@ export function predictChain(core: XpbdCore, slot: number, node0: number, n: num
 
 /** Refreshes the ground cache of free nodes from `contactSurface` at their predicted XZ. */
 export function queryGround(core: XpbdCore, ground: GroundQueries, node0: number, n: number): void {
-  const p = core.banks.current, c = core.contact, out = core.surface;
+  const p = core.banks.current, c = core.contact, out = core.surface, sc = core.scratch;
+  const useAt = ground.contactSurfaceAt !== undefined;
   for (let i = node0; i < node0 + n; i++) {
     const o = i * CONTACT_STRIDE, q = i * NODE_STRIDE;
     if (core.invMass[i] <= 0) { c[o] = 0; continue; }
     const x = p[q], z = p[q + 2];
-    if (!ground.contactSurface(x, z, out) || !(out.solidY === out.solidY) || !(out.ny > 0)) { c[o] = 0; continue; }
+    let hit: boolean;
+    if (useAt) { sc[S.qx] = x; sc[S.qz] = z; hit = ground.contactSurfaceAt!(sc, S.qx, out); }
+    else hit = ground.contactSurface(x, z, out);
+    if (!hit || !(out.solidY === out.solidY) || !(out.ny > 0)) { c[o] = 0; continue; }
     c[o] = 1; c[o + 1] = x; c[o + 2] = out.solidY; c[o + 3] = z;
     c[o + 4] = out.nx; c[o + 5] = out.ny; c[o + 6] = out.nz; c[o + 7] = out.waterY;
   }
@@ -302,7 +315,15 @@ export function collideNode(core: XpbdCore, trunks: TrunkCapsules, i: number): v
     if (d < 1e-9) { dx = 1; dy = 0; dz = 0; d = 1; }
     const nx = dx / d, ny = dy / d, nz = dz / d;
     p[q] = ax + s * ux + nx * R; p[q + 1] = ay + s * uy + ny * R; p[q + 2] = az + s * uz + nz * R;
-    core.touched[i] = 1; core.normal[i * 3] = nx; core.normal[i * 3 + 1] = ny; core.normal[i * 3 + 2] = nz;
+    const no = i * 3;
+    if (core.touched[i]) {
+      // Combine simultaneous ground + trunk normals so a fruit at a trunk base arrests both downward and inward speed.
+      const sx = core.normal[no] + nx, sy = core.normal[no + 1] + ny, sz = core.normal[no + 2] + nz;
+      const sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
+      if (sl > 1e-9) { core.normal[no] = sx / sl; core.normal[no + 1] = sy / sl; core.normal[no + 2] = sz / sl; }
+    } else {
+      core.touched[i] = 1; core.normal[no] = nx; core.normal[no + 1] = ny; core.normal[no + 2] = nz;
+    }
   }
 }
 
