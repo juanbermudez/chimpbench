@@ -51,7 +51,7 @@ import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from '
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
-import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, warmRoots } from './webgpu-field';
+import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
 import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
@@ -64,7 +64,7 @@ export const DEFAULT_HISTORY: HistoryKind = 'rgb9e5';
 /** The environment side of the frame: the real passes (env-passes.ts), or the stand-in with ?env=stub. */
 export type EnvKind = 'real' | 'stub';
 type NodeClock = { update(): void };
-type Internals = { _attributes?: { delete(attribute: object): void }; _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
+type Internals = { _attributes?: AttributeCache & { delete(attribute: object): void }; _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
 type GpuBackend = {
   /** three's record of an object: a texture's GPU texture. */
   get(object: object): { texture?: GPUTexture };
@@ -714,6 +714,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       // would be given an output struct with nothing in it.
       gpu.setMRT(null);
       try { passes.lighting(gpu, envFrame, targets); } finally { gpu.setMRT(sceneMRT); }
+      // The probe's draws are submitted as three makes them, 26 submissions on a frame that refreshes it (about one
+      // frame in 500), and must be: its six faces share one camera buffer, written between them, so held back for
+      // the frame's submission all six would be drawn with the last face's camera. The frame's span opens with the
+      // first of them, and the GPU can stand idle for a few milliseconds between the last and the frame's own
+      // passes: the gap such a frame reports.
       gathering = submitNow !== null;
       let posted = false;
       try {
@@ -1049,6 +1054,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         clock = internals._nodes?.nodeFrame;
         if (!clock) throw new Error('Cannot drive the Three.js node clock');
         internals._animation?.stop();
+        // An instance stream is sent when it changes, not on every pass that draws it.
+        if (internals._attributes) uploadOnChange(internals._attributes);
         // The canvas belongs to the present pass.
         const format = navigator.gpu.getPreferredCanvasFormat();
         context = canvas.getContext('webgpu') as GPUCanvasContext | null;

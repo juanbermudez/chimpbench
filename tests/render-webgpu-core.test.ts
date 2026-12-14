@@ -25,7 +25,7 @@ import {
   createTimerFrames, percentile, type FrameTimer, type GpuLog, type TimerScope,
 } from '../src/render/webgpu/frame-timer';
 import { nextWindowOrigin } from '../src/render/webgpu/scene-state';
-import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, warmRoots, type NextOrigin } from '../src/render/webgpu/webgpu-field';
+import { FIELD_SWAP_BUDGET_MS, createArrival, createFieldSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache, type NextOrigin } from '../src/render/webgpu/webgpu-field';
 import {
   HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
 } from '../src/render/webgpu/traa';
@@ -1450,6 +1450,65 @@ test('a cancelled compile that rejects is settled all the same: no other root, o
   let got: Win | null = null;
   for (let i = 0; i < 10 && !got; i++) { got = thrown.step(2); await tick(); }
   assert.deepEqual(got, { id: 'w' });
+});
+
+// --- Uploads follow changes (webgpu-field.ts, uploadOnChange), against three's own attribute cache. Its backend is
+// stood in for: `sent` is every attribute handed to updateAttribute, `made` every one handed to createAttribute.
+const VERTEX = 1; // AttributeType.VERTEX, three/src/renderers/common/Constants.js
+async function uploadRig(gated: boolean) {
+  const path = 'three/src/renderers/common/Attributes.js';
+  const { default: Attributes } = await import(path) as { default: new (backend: object, info: object) => AttributeCache };
+  const sent: object[] = [], made: object[] = [];
+  const cache = new Attributes(
+    { createAttribute: (a: object) => made.push(a), updateAttribute: (a: object) => sent.push(a), destroyAttribute() {} },
+    { createAttribute() {}, destroyAttribute() {} });
+  if (gated) uploadOnChange(cache);
+  /** One pass drawing the attribute: three updates it once for each render object that uses it. */
+  const pass = (attribute: object) => cache.update(attribute, VERTEX);
+  return { sent, made, pass };
+}
+const stream = (usage: T.Usage) => new T.InstancedBufferAttribute(new Float32Array(32), 16).setUsage(usage);
+
+test('three sends a dynamic attribute again on every pass that draws it: the reason for uploadOnChange', async () => {
+  const { sent, pass } = await uploadRig(false), a = stream(T.DynamicDrawUsage);
+  for (let i = 0; i < 4; i++) pass(a);
+  // The first pass creates it. If this ever reads 0, three uploads on change by itself and the gate can go.
+  assert.equal(sent.length, 3);
+});
+
+test('a dynamic attribute nobody changed is sent by no pass after the one that created it', async () => {
+  const { sent, made, pass } = await uploadRig(true), a = stream(T.DynamicDrawUsage);
+  for (let i = 0; i < 4; i++) pass(a);
+  assert.deepEqual([made.length, sent.length], [1, 0]);
+});
+
+test('a dynamic attribute marked changed is sent once, by the next pass that draws it', async () => {
+  const { sent, pass } = await uploadRig(true), a = stream(T.DynamicDrawUsage);
+  pass(a);
+  a.needsUpdate = true;
+  for (let i = 0; i < 3; i++) pass(a);
+  a.needsUpdate = true;
+  pass(a); pass(a);
+  assert.deepEqual(sent, [a, a]);
+});
+
+test('a view of an instance buffer is judged by the buffer: every view follows a change, none repeats it', async () => {
+  const { sent, made, pass } = await uploadRig(true);
+  const buffer = new T.InstancedInterleavedBuffer(new Float32Array(32), 16, 1).setUsage(T.DynamicDrawUsage);
+  const views = [0, 4, 8, 12].map(offset => new T.InterleavedBufferAttribute(buffer, 4, offset));
+  for (let i = 0; i < 3; i++) for (const view of views) pass(view);
+  const idle = sent.length;
+  buffer.needsUpdate = true;
+  for (let i = 0; i < 3; i++) for (const view of views) pass(view);
+  assert.deepEqual([made.length, idle, sent], [4, 0, views]);
+});
+
+test('an attribute that is not dynamic is sent as three sends it: when its version moves', async () => {
+  const { sent, made, pass } = await uploadRig(true), a = stream(T.StaticDrawUsage);
+  pass(a); pass(a);
+  a.needsUpdate = true;
+  pass(a); pass(a);
+  assert.deepEqual([made.length, sent], [1, [a]]);
 });
 
 // --- The camera's intent, as the scene runs it each frame (scene-webgpu.ts, update): steerSwap with the scene's own

@@ -276,6 +276,44 @@ if (preview) test('Chrome history fixture: RGB9E5 shows the display codes of hal
   assert.deepEqual(errors, []);
 });
 
+// Uploads (webgpu-field.ts, uploadOnChange): a batch draws the frame the app's loop left again and again, so nothing in
+// it changes. three's own cache would send every dynamic instance stream on each of its passes all the same, about
+// 16 MB a frame in this view, and the batch would run at the speed of those copies. `asked` is how often a dynamic
+// attribute came up for an update in the batch, `sent` how many of those reached the GPU.
+if (preview) test('Chrome uploads: frames in which nothing changed send no instance stream', { timeout: 300000 }, async t => {
+  const browser = await launchChrome(t);
+  const errors: string[] = [];
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  page.on('pageerror', (error: Error) => errors.push(error.message));
+  await page.addInitScript('globalThis.__name ??= value => value');
+  await page.goto(preview + PAGE + 'compressed');
+  await page.waitForFunction(HANDLE + '?.device && ' + DRAWN);
+  const got = await page.evaluate(async () => {
+    type Source = { usage?: number; isInterleavedBufferAttribute?: boolean; data?: { usage: number } };
+    const env = (document.querySelector('#viewport canvas') as HTMLCanvasElement & { __env: {
+      renderer: { _attributes: { update(a: Source, type: number): void }; backend: { updateAttribute(a: Source): void } };
+      batchMean(n: number): Promise<{ frames: number; valid: boolean } | null>;
+    } }).__env;
+    const cache = env.renderer._attributes, backend = env.renderer.backend, update = cache.update, send = backend.updateAttribute;
+    const dynamic = (a: Source) => (a.isInterleavedBufferAttribute ? a.data! : a).usage === 35048; // THREE.DynamicDrawUsage
+    let asked = 0, sent = 0;
+    cache.update = function (a, type) { if (dynamic(a)) asked++; update.call(this, a, type); };
+    backend.updateAttribute = function (a) { if (dynamic(a)) sent++; send.call(this, a); };
+    try {
+      // A batch is refused while the first window is still arriving.
+      for (let i = 0; i < 300; i++) {
+        asked = sent = 0;
+        const batch = await env.batchMean(8);
+        if (batch) return { frames: batch.frames, valid: batch.valid, drew: asked > 0, sent };
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      return null;
+    } finally { cache.update = update; backend.updateAttribute = send; }
+  });
+  assert.deepEqual(got, { frames: 8, valid: true, drew: true, sent: 0 });
+  assert.deepEqual(errors, []);
+});
+
 // Exposure: the picture is developed at the environment's exposure, once, and the metered gain works to the WebGL2
 // renderer's comfort band, so in daylight it is 1. Seed 48 at 10:00 with the clock paused (a walking animal changes
 // what the meter reads), close on the selected animal from 1.6 m (the probe's hero-orbit framing), then the strategy

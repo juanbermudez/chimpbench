@@ -20,6 +20,10 @@
 // no further root, and the window keeps its row and everything it owns until the compile that had started settles,
 // resolved or rejected. Then it is discarded, once, and its row released. `draining` is true meanwhile: the caller
 // must not lower the cap, replace the targets the compile draws into or destroy the device before it is false.
+//
+// Uploads: the window's instance streams are most of what a frame could upload. uploadOnChange keeps three from
+// sending them again on every pass.
+import { DynamicDrawUsage } from 'three/webgpu';
 import type { GpuLedger } from './ledger';
 
 /** Per-frame slice in milliseconds: High and Smooth. */
@@ -340,5 +344,35 @@ export function createArrival<O extends Parked>(frames: number): Arrival<O> {
       void fence.then(free, free);
     },
     shown() { owedCut = owedReset = false; },
+  };
+}
+
+/** A vertex attribute as three's cache judges it: an interleaved attribute by the buffer it is a view of. */
+export interface UploadSource { isInterleavedBufferAttribute?: boolean; data?: { version: number; usage: number }; version?: number; usage?: number }
+/** What is used here of three's attribute cache (renderers/common/Attributes.js). */
+export interface AttributeCache {
+  /** The record of an attribute, made on first sight. `version` is the one last sent, undefined before the first. */
+  get(attribute: object): { version?: number };
+  update(attribute: UploadSource, type: number): void;
+}
+/**
+ * Makes three's WebGPU attribute cache send a DynamicDrawUsage attribute only when its version has moved.
+ *
+ * As shipped (r186) the cache sends one on every update() call, changed or not: once for each render object in each
+ * pass, and the whole array when no update range is set. The vegetation's instance streams are dynamic and are drawn
+ * by the shadow pass and by the scene pass, so a frame in which nothing moved sent about 16 MB again (Smooth, hero
+ * view), and frames drawn back to back went at the speed of those copies and not of the GPU. Every writer here
+ * marks what it changes (needsUpdate), which is all the WebGL2 renderer has ever uploaded on, and three carries the
+ * version on to the wrappers it makes for instance matrices and colours.
+ */
+export function uploadOnChange(cache: AttributeCache): void {
+  const update = cache.update;
+  cache.update = function (attribute, type) {
+    const source = attribute.isInterleavedBufferAttribute ? attribute.data! : attribute;
+    if (source.usage === DynamicDrawUsage) {
+      const sent = cache.get(attribute).version;
+      if (sent !== undefined && sent >= source.version!) return;
+    }
+    update.call(cache, attribute, type);
   };
 }
