@@ -15,6 +15,8 @@ import { createBeliefMarkers, createMarkers, type BeliefFrame } from './render/e
 import { createCameraRig } from './render/env/camera';
 import { createPost } from './render/env/post';
 import { createCreatures, type CreatureFrame, type CreatureLayer } from './render/creatures';
+import { createDefaultAssets, webglCompression } from './render/assets';
+import { SCENE_EFFECTS, createAssetPump } from './render/shared-scene-controller';
 import { createCuller } from './render/env/cells';
 import { closeViewRatio, farBloomSuppressed, gpuQueueStats, HIGH_STEP_RATIO, INTERNAL_RATIO, SMOOTH_RATIO, createMissTracker, createPace, observeInterval, outputSizes, recordFrameInterval, shouldRender } from './render/env/output';
 import { FADE_CAPACITY, FADE_WIDTH, MARGIN_IN, MAX_TARGETS, classify, createOccluderTable, nearRadius, selectTargets, smooth, writeFade, type KeepCandidate, type KeepTarget, type OccView } from './render/env/occluders';
@@ -95,9 +97,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const noise = owner.own(createNoiseTexture(world.seed + 3));
   const placeholder = owner.own(new THREE.DataTexture(new Uint8Array(4), 1, 1));
   const hasBiomeQuery = typeof location !== 'undefined' && new URLSearchParams(location.search).has('biome');
-  const uniforms = createSharedUniforms(noise, placeholder, hasBiomeQuery ? undefined : {
-    proxies: true, transmission: true, wood: true, contact: true, water: true, pcss: true, specularAA: true, relief: true,
-  });
+  const uniforms = createSharedUniforms(noise, placeholder, hasBiomeQuery ? undefined : SCENE_EFFECTS);
   const env = createEnvState();
   const territory = createTerritory(uniforms, owner);
   // Keep-clear objects (trees, buttress flares, rocks, logs) with their smoothed fades (docs/graphics-camera-plan.md G1).
@@ -153,9 +153,12 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   // --- Creatures
   // Animals, selection, perception, social links, labels, FX, nests and colobus all live in the creature layer.
   let creatures: CreatureLayer | null = null;
+  // Art assets (the close-up model today) load through one manager, started only after the first frame is presented.
+  const assets = createDefaultAssets(renderer, webglCompression(name => renderer.extensions.has(name)), null);
+  const assetPump = createAssetPump(assets);
   // Built as a variable (not an inline literal) so the optional branchAnchor extension stays additive to the contract.
   // Delegates, so a field window swap (new terrain and vegetation) needs nothing from the creature layer.
-  const creatureContext = { scene, world, container,
+  const creatureContext = { scene, world, container, assets,
     groundHeight: (x: number, z: number) => terrain.walkable(x, z),
     treeAnchor: (id: number, out: THREE.Vector3) => vegetation.treeAnchor(id, out),
     branchAnchor: (id: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3) =>
@@ -517,6 +520,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       creatures?.setOverlayPass?.(wantOverlay);
       post.setAfterDofOverlay(wantOverlay ? overlayRender : null);
     }
+    assetPump.begin();
     if (creatures) {
       creatureFrame.dt = dt; creatureFrame.elapsed = frame.elapsed; creatureFrame.selectedId = frame.selectedId; creatureFrame.simRate = frame.simRate; creatureFrame.playbackRate = frame.playbackRate; creatureFrame.subTick = frame.subTick ?? 0;
       creatureFrame.camera = camera; creatureFrame.daylight = env.daylight; creatureFrame.rain = env.rain; creatureFrame.highlightTroopId = frame.highlightTroopId;
@@ -577,6 +581,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     post.render(dt);
     gpuFence?.endFrame();
     gpuTimer?.end();
+    assetPump.presented();
     frameEma += (Math.min(dt, 0.1) - frameEma) * 0.1;
     portrait.render(creatures);
     perfEnd('render', r0);
@@ -954,6 +959,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
     renderer.domElement.removeEventListener('contextmenu', onContextMenu);
     portrait.dispose();
     creatures?.dispose();
+    assets.dispose();
     overview?.dispose();
     beliefs.dispose();
     if (fieldEnv && win) { if (pendingDispose) fieldEnv.dispose(pendingDispose); fieldEnv.dispose(win); }

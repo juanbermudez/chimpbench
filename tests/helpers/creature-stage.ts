@@ -10,6 +10,7 @@ import type { Action, CallKind, Chimp, Interaction, InteractionKind, LifeStage, 
 import { createCreatures, type Anim, type CreatureFrame, type CreatureLayer } from '../../src/render/creatures';
 import { PARAM_TEXEL, ROW_TEXELS } from '../../src/render/creatures/rig';
 import { IDLE } from '../../src/render/creatures/secondary';
+import type { ArtAssetManager } from '../../src/render/assets';
 import { installDom, stubContainer } from './dom-stub';
 
 // The part of an animal's row that every row layout has: the 31 first bones (16 floats each), then the eight first
@@ -43,7 +44,7 @@ const rnd = (seed: number) => { const x = Math.sin(seed * 12.9898) * 43758.5453;
 interface Mover { c: Chimp; cx: number; cz: number; r: number; speed: number; ang: number; vertical: boolean }
 interface ChimpOpts { age: number; sex: Sex; x: number; z: number; action: Action; heading?: number; target?: number; y?: number; mood?: Mood; vocal?: CallKind | null; mother?: number; rank?: number }
 
-export function createStage(opts: { rate?: number; width?: number; height?: number } = {}): Stage {
+export function createStage(opts: { rate?: number; width?: number; height?: number; assets?: ArtAssetManager } = {}): Stage {
   installDom();
   const rate = opts.rate ?? 60, width = opts.width ?? 1440, height = opts.height ?? 900;
   const troops: Troop[] = [{ id: 0, name: 'Ngogo Central', color: '#f0a64a', emblem: 'C', center: [0, 0, 0], radius: 60, alphaId: -1, alphaSince: 0, maleHierarchy: [], femaleHierarchy: [], alphaHistory: [], adultMales: 0 }];
@@ -130,7 +131,7 @@ export function createStage(opts: { rate?: number; width?: number; height?: numb
   const camera = new THREE.PerspectiveCamera(40, width / height, 0.05, 400);
   camera.position.set(0, 2.6, 0); camera.lookAt(0, 0.4, -10); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
   const layer = createCreatures({
-    scene, world, container: stubContainer(width, height), groundHeight,
+    scene, world, container: stubContainer(width, height), groundHeight, assets: opts.assets,
     treeAnchor(id, out) { const t = treeById.get(id); if (!t) return false; out.set(t.position[0], groundHeight(t.position[0], t.position[2]) + t.height * 0.95, t.position[2]); return true; },
     trunkAt(id, y, out) { const t = treeById.get(id); if (!t) return false; const r = 0.28 + t.height * 0.017, g = groundHeight(t.position[0], t.position[2]); out.set(t.position[0], y, t.position[2], r * (1 - 0.3 * Math.min(1, Math.max(0, (y - g) / t.height)))); return true; },
     barkColor(_id, out) { out.setRGB(0.1, 0.07, 0.04); return true; },

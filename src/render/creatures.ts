@@ -6,7 +6,8 @@
 import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
 import { buildChimpGeometry } from './creatures/body';
-import { loadHeroChimpAsset } from './creatures/hero-gltf';
+import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
+import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
 import { PORTRAIT_LAYER, type PortraitSubject } from './creatures/portrait';
 import {
@@ -138,6 +139,10 @@ export interface CreatureContext {
   ripple?(x: number, z: number, strength: number): void;
   /** Filled in by the layer: bucketed nearest-tree lookups (the field profile has ~43,000 trees). */
   trees?: TreeIndex;
+  /** Optional: the art asset manager. With it the close-up model comes through the manifest: a version 2 family file
+   * when there is one, the version 1 file only otherwise. Without it (a standalone host such as the lookdev harness)
+   * the version 1 file is fetched directly. */
+  assets?: ArtAssetManager;
 }
 type SupportQuery = Pick<CreatureContext, 'groundHeight' | 'waterLevelAt'>;
 function surface(ctx: SupportQuery, x: number, z: number) {
@@ -304,6 +309,8 @@ export const LOD_FADE = 0.25;           // seconds two LOD meshes overlap after 
  * (pickHero): a rival takes the role from a hero that is neither followed nor selected only after it has been
  * HERO_STEAL times the hero's size for HERO_STEAL_S seconds. */
 export const HERO_ENTER_PX = 420, HERO_EXIT_PX = 380, HERO_STEAL = 1.25, HERO_STEAL_S = 0.5;
+/** Load priority of the close-up model in the asset manager: ahead of detail (tier 2) art, behind nothing a first look needs. */
+export const HERO_ASSET_PRIORITY = 50;
 /** allowHero false caps the animal at level 0 (wave C1: one hero in the world, so a close group costs one hero mesh,
  * not one per animal). */
 export function selectLod(px: number, previous: number, ready: number, allowHero = true) {
@@ -768,8 +775,25 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     debug.hero.vertices = want.getAttribute('position').count;
     debug.hero.swaps++;
   }
-  if (typeof window !== 'undefined' && typeof fetch === 'function') {
-    void loadHeroChimpAsset({ onFail: reason => { debug.hero.asset = `unavailable: ${reason}`; } }).then(g => {
+  const heroUnavailable = (reason: string) => { debug.hero.asset = `unavailable: ${reason}`; };
+  let stopHero: (() => void) | null = null;
+  if (ctx.assets) {
+    // The manager hands over a parsed scene once its manifest is read and the file has been through its queue. A file
+    // this build cannot draw is refused here, and the manager then tries the version 1 model.
+    stopHero = requestHero(ctx.assets, HERO_ASSET_PRIORITY, value => {
+      const model = value as { scene: THREE.Object3D; byteLength?: number };
+      try {
+        const g = heroGeometryFromScene(model.scene, model.byteLength);
+        debug.hero.asset = 'loaded';
+        offerHero('asset', g);
+        return true;
+      } catch (error) {
+        heroUnavailable(error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    }, heroUnavailable);
+  } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    void loadHeroChimpAsset({ onFail: heroUnavailable }).then(g => {
       if (!g) return;
       debug.hero.asset = 'loaded';
       offerHero('asset', g);
@@ -3906,6 +3930,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
   function dispose() {
     disposed = true;
+    stopHero?.();
     viewObserver.disconnect();
     window.clearTimeout(lodTimer);
     lodWorker?.terminate(); lodWorker = null;

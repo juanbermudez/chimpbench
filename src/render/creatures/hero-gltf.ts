@@ -159,22 +159,30 @@ export function heroMeshReport(g: THREE.BufferGeometry) {
   return { vertices: n, triangles: index.count / 3, boundaryEdges, unpairedEdges, pinchedEdges, volume };
 }
 
-/** Parses the asset's bytes into the hero geometry, or throws with what is wrong with them. */
-export async function parseHeroChimpGlb(data: ArrayBuffer): Promise<THREE.BufferGeometry> {
-  if (data.byteLength > HERO_LIMITS.maxBytes) throw new Error(`hero asset is ${data.byteLength} bytes`);
-  const gltf = await new GLTFLoader().parseAsync(data, '');
+/**
+ * The hero geometry of a parsed glTF scene (the first mesh in it, attributes renamed to the material's), or throws with
+ * what is wrong with it. `bytes` is the file's size when known. The source material is freed; the scene is not kept.
+ */
+export function heroGeometryFromScene(scene: THREE.Object3D, bytes?: number): THREE.BufferGeometry {
   let mesh: THREE.Mesh | null = null;
-  gltf.scene.traverse(o => { if (!mesh && (o as THREE.Mesh).isMesh) mesh = o as THREE.Mesh; });
+  scene.traverse(o => { if (!mesh && (o as THREE.Mesh).isMesh) mesh = o as THREE.Mesh; });
   if (!mesh) throw new Error('hero asset holds no mesh');
   const found = mesh as THREE.Mesh;
   const src = found.geometry, g = new THREE.BufferGeometry();
   for (const [from, { name }] of Object.entries(HERO_ATTRIBUTES)) { const a = src.getAttribute(from); if (a) g.setAttribute(name, a); }
   g.setIndex(src.getIndex());
-  const problems = validateHeroGeometry(g, (found.userData as { chimpbench?: HeroExtras }).chimpbench, data.byteLength);
+  const problems = validateHeroGeometry(g, (found.userData as { chimpbench?: HeroExtras }).chimpbench, bytes);
   (found.material as THREE.Material).dispose();
   if (problems.length) throw new Error(`hero asset rejected: ${problems.join('; ')}`);
   g.computeBoundingSphere();
   return g;
+}
+
+/** Parses the asset's bytes into the hero geometry, or throws with what is wrong with them. */
+export async function parseHeroChimpGlb(data: ArrayBuffer): Promise<THREE.BufferGeometry> {
+  if (data.byteLength > HERO_LIMITS.maxBytes) throw new Error(`hero asset is ${data.byteLength} bytes`);
+  const gltf = await new GLTFLoader().parseAsync(data, '');
+  return heroGeometryFromScene(gltf.scene, data.byteLength);
 }
 
 /**

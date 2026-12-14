@@ -10,14 +10,17 @@ import {
   HERO_ENTER_PX, HERO_EXIT_PX, HERO_STEAL, HERO_STEAL_S, LOD_FADE,
   advanceLod, createHeroPick, heroLevelHeld, packShells, pickHero, selectLod, shellBuffer,
 } from '../src/render/creatures';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { BUILTIN_MANIFEST, LEGACY_HERO_FILE, createArtAssetManager, startAssets, type AssetEntry, type AssetIO } from '../src/render/assets';
 import { createStage, type Stage } from './helpers/creature-stage';
 
 // The layer asks for the sculpted hero as soon as it is built. Serve the committed file to it.
 const HERO_GLB = readFileSync(new URL('../public/models/chimp-hero-adult.glb', import.meta.url));
 const realFetch = globalThis.fetch;
+let directFetches = 0;
 globalThis.fetch = (async (input: unknown, init?: unknown) => {
   const url = String(input);
-  if (url.endsWith('models/chimp-hero-adult.glb')) return new Response(new Uint8Array(HERO_GLB), { status: 200 });
+  if (url.endsWith('models/chimp-hero-adult.glb')) { directFetches++; return new Response(new Uint8Array(HERO_GLB), { status: 200 }); }
   return realFetch(input as Parameters<typeof fetch>[0], init as Parameters<typeof fetch>[1]);
 }) as typeof fetch;
 
@@ -289,4 +292,54 @@ test('a close group draws one hero mesh: the selected animal, then whoever the s
   run(180);
   assert.ok((stage.layer.debug as unknown as { lodSwitches: number }).lodSwitches - before <= 2, 'the hero level is not traded back and forth');
   stage.dispose();
+});
+
+// With an asset manager in its context the layer asks the manager for the close-up model and fetches nothing itself.
+function diskAssets(entries: readonly AssetEntry[] = BUILTIN_MANIFEST.entries) {
+  const loads: string[] = [];
+  const io: AssetIO = {
+    now: () => performance.now(),
+    async load(url) {
+      loads.push(url);
+      if (!url.endsWith(LEGACY_HERO_FILE)) throw new Error('HTTP 404');
+      return HERO_GLB.buffer.slice(HERO_GLB.byteOffset, HERO_GLB.byteOffset + HERO_GLB.byteLength) as ArrayBuffer;
+    },
+    async decode(_kind, bytes) { return Object.assign(await new GLTFLoader().parseAsync(bytes, ''), { byteLength: bytes.byteLength }); },
+    gpuBytes: () => 0, upload() {}, discard() {},
+  };
+  return { loads, assets: createArtAssetManager(null, {}, { bc: false, etc2: true, astc: true }, null, { io, builtin: { ...BUILTIN_MANIFEST, entries }, root: '/' }) };
+}
+async function settle(stage: Stage, assets: { pump(ms: number): void }, frames: number) {
+  for (let i = 0; i < frames; i++) { assets.pump(1); stage.step(1 / 60); await new Promise(r => setTimeout(r, 5)); }
+}
+
+test('the layer draws the procedural hero until the asset manager has started, then the manifest model', async () => {
+  const { assets, loads } = diskAssets(), before = directFetches;
+  const stage = createStage({ assets });
+  await stage.ready();
+  await settle(stage, assets, 40);
+  assert.equal(debugOf(stage).hero.drawn, 'procedural', 'no art before the manager is started');
+  assert.deepEqual(loads, [], 'forty frames without init load nothing');
+  assert.equal(directFetches, before, 'and the layer does not fetch the file behind the manager\'s back');
+  startAssets(assets);
+  for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
+  assert.equal(debugOf(stage).hero.drawn, 'asset', debugOf(stage).hero.asset);
+  assert.deepEqual(loads, [`/${LEGACY_HERO_FILE}`], 'one request, for the version 1 model');
+  assert.equal(debugOf(stage).hero.vertices > 20000, true);
+  assert.equal(directFetches, before);
+  stage.dispose();
+  assets.dispose();
+});
+
+test('a version 2 family file that cannot be had falls back to the version 1 model, and only then', async () => {
+  const v2: AssetEntry = { id: 'chimp/male/lod3', kind: 'glb', tier: 1, bytes: 800000, sha256: '0'.repeat(64), file: 'assets/chimp/male-lod3.glb', owner: 'char', group: 'chimp/male' };
+  const { assets, loads } = diskAssets([...BUILTIN_MANIFEST.entries, v2]);
+  const stage = createStage({ assets });
+  await stage.ready();
+  startAssets(assets);
+  for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
+  assert.equal(debugOf(stage).hero.drawn, 'asset', debugOf(stage).hero.asset);
+  assert.deepEqual(loads, ['/assets/chimp/male-lod3.glb', '/assets/chimp/male-lod3.glb', `/${LEGACY_HERO_FILE}`], 'the family file and its one retry come first');
+  stage.dispose();
+  assets.dispose();
 });
