@@ -8,6 +8,7 @@ import { waterInputs } from './water';
 export interface EnvLedger {
   reserve(name: string, bytes: number, owner: 'core' | 'char' | 'env'): boolean;
   release(name: string): void;
+  own?(name: string, owner: 'env', ...objects: object[]): void;
 }
 
 export const WATER_RECORDS = 40;
@@ -37,6 +38,18 @@ export class GpuInventory {
   readonly foliage = new Set<T.Texture>();
   bytes = 0;
   constructor(private readonly shared?: GpuInventory) {}
+
+  /** Bind precisely the objects counted here. In particular, neither kit
+   * objects nor the separately tiered foliage belong to a field window. */
+  claim(ledger: EnvLedger | undefined, name: string) {
+    if (!ledger?.own) return;
+    for (const object of this.seen) {
+      if (object instanceof T.Texture && this.foliage.has(object)) continue;
+      ledger.own(name,'env',object);
+      // Three wraps instance colours and vertex streams using the same array.
+      if (object instanceof T.InstancedBufferAttribute) ledger.own(name,'env',object.array);
+    }
+  }
 
   private add(key: object, bytes: number) {
     if (this.seen.has(key) || this.shared?.seen.has(key)) return;
@@ -161,6 +174,10 @@ export class Reservations {
   private readonly rows = new Map<string, number>();
   constructor(private readonly ledger?: EnvLedger) {}
 
+  claim(name: string, texture: T.Texture) {
+    this.ledger?.own?.(name,'env',texture);
+  }
+
   reserve(name: string, bytes: number) {
     if (!this.ledger || this.rows.get(name) === bytes) return true;
     if (!this.ledger.reserve(name,bytes,'env')) return false;
@@ -237,6 +254,7 @@ export class FoliageTier {
     const bytes = levels.reduce((sum,level) => sum + level.width*level.height*4,0);
     // An optional upgrade can be denied. Keep the resident compact pyramid.
     if (!this.rows.reserve(this.name,bytes)) return !smooth && this.first === 1;
+    this.rows.claim(this.name,this.texture);
     if (this.first >= 0) this.texture.dispose();
     this.texture.image = levels[0];
     this.texture.mipmaps = levels;

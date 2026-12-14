@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import {
   Fn, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
-  instancedBufferAttribute, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse,
+  instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, storage,
   normalWorldGeometry, positionLocal, positionGeometry, positionWorld, smoothstep,
   texture, textureLoad, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
 } from 'three/tsl';
@@ -81,12 +81,10 @@ export function sweepNode(desc: SweepDescriptor, matrix: T.Node<'mat4'>, coord: 
 
 function instanceTransform(mesh: T.InstancedMesh) {
   const a = mesh.instanceMatrix;
-  const buf = new T.InstancedInterleavedBuffer(a.array, 16, 1);
-  const col = (offset: number) => instancedBufferAttribute(buf, 'vec4', 16, offset) as T.Node<'vec4'>;
-  const m = mat4(col(0), col(4), col(8), col(12));
-  // A cell repack changes the same array in place. Do not snapshot it at mount.
-  m.onObjectUpdate(() => { buf.version = a.version; });
-  return m;
+  // r186 storage() promotes the original attribute in place. Three's instance()
+  // then reads this same buffer for position and normal, including in shadow
+  // passes. Cell repacks still dirty the original attribute and its ranges.
+  return storage(a, 'mat4', Math.max(1,a.count)).toReadOnly().element(instanceIndex);
 }
 
 const deform = wgslFn(`
@@ -186,10 +184,43 @@ fn envBilinear(tex: texture_2d<f32>, q: vec2f) -> vec4f {
   return mix(mix(textureLoad(tex,a,0),textureLoad(tex,vec2i(b.x,a.y),0),k.x),
              mix(textureLoad(tex,vec2i(a.x,b.y),0),textureLoad(tex,b,0),k.x),k.y);
 }`);
-function windowMap(src: { value: T.Texture }, q: V2) {
-  const binding = texture(src.value);
-  binding.onRenderUpdate(() => src.value);
-  return bilinear(binding,q) as T.Node<'vec4'>;
+type MapSlot = { value: T.Texture };
+function windowBinding(src: MapSlot, seed: T.Texture) {
+  const node = texture(seed);
+  node.onRenderUpdate(() => src.value);
+  return node;
+}
+const bindings = new WeakMap<MapSlot,ReturnType<typeof windowBinding>>();
+
+// Three clones a shader's initial texture into new bind groups. Keep a small,
+// distinct identity for each format so those clones cannot revive an old map.
+export function seedWindowMaps(u: SharedUniforms, owner: Owner) {
+  const seed = (slot: MapSlot, tex: T.DataTexture) => {
+    tex.needsUpdate = true;
+    bindings.set(slot,windowBinding(slot,owner.own(tex)));
+    return tex;
+  };
+  const height = seed(u.uHeight,new T.DataTexture(new Uint16Array(1),1,1,T.RedFormat,T.HalfFloatType));
+  const ground = seed(u.uGround,new T.DataTexture(new Uint8Array(4),1,1,T.RGBAFormat));
+  seed(u.uContactStamp,new T.DataTexture(new Uint8Array(1),1,1,T.RedFormat));
+  return (win: EnvWindow) => {
+    // A detached compile can run before mount. Its own nodes read its maps,
+    // while shared nodes (fog, weather, near tile) stay on the visible window.
+    const maps = { ...u, uHeight:{value:win.terrain.heightTexture}, uGround:{value:win.terrain.groundTexture} };
+    bindings.set(maps.uHeight,windowBinding(maps.uHeight,height));
+    bindings.set(maps.uGround,windowBinding(maps.uGround,ground));
+    win.owner.own({ dispose() {
+      // onRenderUpdate also changes the node's value. Reset both references
+      // before another compile, including a swap without an active window.
+      if (u.uHeight.value === maps.uHeight.value) u.uHeight.value = bindings.get(u.uHeight)!.value = height;
+      if (u.uGround.value === maps.uGround.value) u.uGround.value = bindings.get(u.uGround)!.value = ground;
+    } });
+    return maps;
+  };
+}
+
+function windowMap(src: MapSlot, q: V2) {
+  return bilinear(bindings.get(src) ?? windowBinding(src,src.value),q) as T.Node<'vec4'>;
 }
 export function heightAt(u: SharedUniforms, p: V2) {
   const q = p.sub(uniform(u.uOrigin.value)).add(HEIGHT_HALF + .5).div(2*HEIGHT_HALF+1);

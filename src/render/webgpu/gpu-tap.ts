@@ -17,6 +17,8 @@ type Destroyable = { destroy(): void };
 const UNCLAIMED: LedgerScope = { name: UNCLAIMED_ROW, owner: 'core' };
 
 export interface GpuTap {
+  /** The actual r186 backend attribute, including wrappers created by instance(). */
+  instanceAttribute(array: object): object | undefined;
   /** Puts the device and the backend back as they were. What exists stays counted. */
   dispose(): void;
 }
@@ -27,6 +29,7 @@ export interface GpuTap {
  */
 export function tapDevice(device: GPUDevice, ledger: GpuLedger, backend: object | null = null, labels: Readonly<Record<string, LedgerScope>> = {}): GpuTap {
   let current: object | null = null;
+  const instances = new WeakMap<object,object>();
   // A resource dropped without destroy() leaves the device when it is collected.
   const collected = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry<number>(ticket => ledger.destroyed(ticket)) : null;
   function counted<R extends Destroyable>(bytes: number, label: string | undefined, make: () => R): R {
@@ -60,10 +63,13 @@ export function tapDevice(device: GPUDevice, ledger: GpuLedger, backend: object 
       const outer = current;
       // An interleaved attribute's buffer belongs to the data it is a view of.
       current = (object as { isInterleavedBufferAttribute?: boolean; data?: object }).isInterleavedBufferAttribute ? (object as { data: object }).data : object;
+      const stream = current as { isInstancedBufferAttribute?: boolean; isInstancedInterleavedBuffer?: boolean; array?: object };
+      if (stream.array && (stream.isInstancedBufferAttribute || stream.isInstancedInterleavedBuffer)) instances.set(stream.array,object);
       try { return (original as Maker).call(this, object, ...rest); } finally { current = outer; }
     };
   }
   return {
+    instanceAttribute: array => instances.get(array),
     dispose() {
       // Deleting the own property uncovers the prototype's method again.
       delete (device as { createTexture?: unknown }).createTexture;

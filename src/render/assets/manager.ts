@@ -614,10 +614,11 @@ export function buildArrayTexture(first: THREE.Texture, byLayer: Layers, layers:
  * GPU bytes of a decoded value: every level of a texture (stored levels as they are, generated ones down to 1x1), or
  * the vertex and index data of a model.
  */
-export function gpuBytesOf(kind: AssetKind, value: unknown): number {
+export function gpuBytesOf(kind: AssetKind, value: unknown, webgpu = false): number {
   if (kind === 'bin' || !value) return 0;
   if (kind === 'glb') {
     const seen = new Set<ArrayBufferLike>();
+    const indices = new Set<THREE.BufferAttribute>();
     let total = 0;
     const count = (a: { array?: ArrayBufferView } | null | undefined) => {
       const view = a?.array;
@@ -632,6 +633,12 @@ export function gpuBytesOf(kind: AssetKind, value: unknown): number {
         count((a as THREE.InterleavedBufferAttribute).data ?? a as THREE.BufferAttribute);
       }
       count(g.index);
+      // WebGPUAttributeUtils widens a narrow index before upload. Its CPU
+      // backing store was counted above. Charge the extra bytes once per index.
+      if (webgpu && g.index && !indices.has(g.index)) {
+        indices.add(g.index);
+        total += Math.max(0, 4 - g.index.array.BYTES_PER_ELEMENT) * g.index.array.length;
+      }
     });
     return total;
   }
@@ -647,7 +654,7 @@ export function gpuBytesOf(kind: AssetKind, value: unknown): number {
   return textureBytes(w, h, layers, 1, 1, texel, levels);
 }
 
-type RendererLike = { initTexture?(texture: THREE.Texture): void };
+type RendererLike = { isWebGPURenderer?: boolean; initTexture?(texture: THREE.Texture): void };
 function browserIO(renderer: unknown, ktx2: KTX2Loader, root: () => string): AssetIO {
   let gltf: GLTFLoader | null = null, detected = false;
   function detect() {
@@ -693,7 +700,7 @@ function browserIO(renderer: unknown, ktx2: KTX2Loader, root: () => string): Ass
       texture.needsUpdate = true;
       return texture;
     },
-    gpuBytes: gpuBytesOf,
+    gpuBytes: (kind, value) => gpuBytesOf(kind, value, (renderer as RendererLike).isWebGPURenderer === true),
     upload(kind, value) {
       if (kind === 'ktx2' || kind === 'image') (renderer as RendererLike).initTexture?.(value as THREE.Texture);
     },

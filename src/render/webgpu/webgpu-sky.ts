@@ -1,6 +1,6 @@
 import * as T from 'three/webgpu';
 import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
-import { cameraPosition, float, mix, positionWorld, smoothstep, uniform, vec3, vec4, wgslFn } from 'three/tsl';
+import { cameraPosition, float, mix, pmremTexture, positionWorld, smoothstep, uniform, vec3, vec4, wgslFn } from 'three/tsl';
 import type { Reservations } from '../env/gpu-resources';
 import { createSky } from '../env/sky';
 import { MOUNTAIN_TINT, SKY_LUMA, SKY_CEILING, SUN_DISC_CEILING, type EnvFrame, type Owner, type SharedUniforms } from '../env/shared';
@@ -112,8 +112,11 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
   const lastSun = new T.Vector3();
   let lastCloud = -1, lastTime = -Infinity, lastRain = 0, lastNight = 0, lastMoon = 0;
   let pmrem: T.PMREMGenerator | undefined, active: T.RenderTarget | undefined, spare: T.RenderTarget | undefined;
+  const previousNode = scene.environmentNode;
+  let ibl: ReturnType<typeof pmremTexture> | undefined;
   owner.own({ dispose() {
     scene.remove(visible,rig.key,rig.key.target,rig.hemi,rig.flash);
+    if (scene.environmentNode === ibl) scene.environmentNode = previousNode;
     if (scene.environment === active?.texture) scene.environment = null;
     active?.dispose(); spare?.dispose(); pmrem?.dispose();
     rows?.release('env:sky-pmrem');
@@ -148,6 +151,10 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
         const next = pmrem.fromScene(isolated,0,.1,1000,{size:128,renderTarget:spare});
         spare = active; active = next;
         scene.environment = rig.envTexture = next.texture;
+        // The environment node is part of every lit render object's cache key.
+        // Keep it stable when publishing the other half of the probe pair.
+        if (ibl) ibl.value = next.texture;
+        else scene.environmentNode = ibl = pmremTexture(next.texture);
         lastSun.copy(sunDir); lastCloud = cloud; lastTime = frame.elapsed;
         lastRain = rain; lastNight = night; lastMoon = night*moonLight;
       } finally {

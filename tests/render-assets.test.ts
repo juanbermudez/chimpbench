@@ -16,6 +16,15 @@ import { assetUrls } from '../src/render/assets/urls.generated';
 import { createGpuLedger } from '../src/render/webgpu/ledger';
 
 const MiB = 1024 * 1024;
+test('WebGPU forecasts widened GLB indices once, even when two meshes share them', () => {
+  const scene = new THREE.Scene(), geometry = new THREE.BufferGeometry();
+  geometry.setIndex([0,1,2,2,3,0]);
+  scene.add(new THREE.Mesh(geometry), new THREE.Mesh(geometry));
+  assert.equal(gpuBytesOf('glb',{scene}),12);
+  assert.equal(gpuBytesOf('glb',{scene},true),24);
+  geometry.setIndex(new THREE.Uint32BufferAttribute([0,1,2,2,3,0],1));
+  assert.equal(gpuBytesOf('glb',{scene},true),24);
+});
 const ALL: Compression = { bc: true, etc2: true, astc: true };
 const ASTC_ONLY: Compression = { bc: false, etc2: false, astc: true }, NONE: Compression = { bc: false, etc2: false, astc: false };
 const entry = (id: string, patch: Partial<AssetEntry> = {}): AssetEntry => ({

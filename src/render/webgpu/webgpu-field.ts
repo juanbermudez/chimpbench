@@ -88,8 +88,11 @@ export function createFieldSwap<W>(
     // Tried again only when the ledger has moved since the last refusal.
     if (heldUsed >= 0 && ledger.used() >= heldUsed && ledger.capBytes === heldCap) return false;
     const name = `field-window#${rows + 1}`;
-    let ok = ledger.reserve(name, bytes, 'env');
-    if (!ok && !evicted && options.evict) { evicted = true; options.evict(); ok = ledger.reserve(name, bytes, 'env'); }
+    // A claimed window is wholly additional. Plan the eviction before requesting
+    // its row, rather than signalling a budget failure to the other producers.
+    const attempt = () => (!options.claimed || ledger.used() + bytes <= ledger.capBytes) && ledger.reserve(name, bytes, 'env');
+    let ok = attempt();
+    if (!ok && !evicted && options.evict) { evicted = true; options.evict(); ok = attempt(); }
     if (!ok && options.vacate && shownRow) {
       // What stays counted once the frames in flight are done. Waiting is enough when the two windows fit then.
       const settled = ledger.used() - ledger.pending(), shown = ledger.rows().get(shownRow) ?? 0;
@@ -97,7 +100,7 @@ export function createFieldSwap<W>(
         options.vacate();
         ledger.release(shownRow);
         shownRow = ''; vacates++;
-        ok = ledger.reserve(name, bytes, 'env');
+        ok = attempt();
       }
     }
     if (!ok) { held = true; heldUsed = ledger.used(); heldCap = ledger.capBytes; return false; }

@@ -44,7 +44,7 @@ import {
 import { createEnvPasses, createEnvUniforms, type EnvView, type MountedEnvironment } from './env-passes';
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
-import { tapDevice } from './gpu-tap';
+import { tapDevice, type GpuTap } from './gpu-tap';
 import { LEDGER_CAP, createGpuLedger, type LedgerScope } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
@@ -64,7 +64,7 @@ export const DEFAULT_HISTORY: HistoryKind = 'rgb9e5';
 /** The environment side of the frame: the real passes (env-passes.ts), or the stand-in with ?env=stub. */
 export type EnvKind = 'real' | 'stub';
 type NodeClock = { update(): void };
-type Internals = { _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
+type Internals = { _attributes?: { delete(attribute: object): void }; _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
 type GpuBackend = {
   /** three's record of an object: a texture's GPU texture, a render target's cached pass descriptors (gone when it is disposed). */
   get(object: object): { texture?: GPUTexture; descriptors?: object };
@@ -148,6 +148,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
 
     // --- Memory, timing and the device-side state that exists before the device does.
     let renderer: T.WebGPURenderer | undefined, device: GPUDevice | undefined, caps: GpuCaps | undefined;
+    let tap: GpuTap | undefined;
     let post: Post | undefined, timer: FrameTimer = createFrameTimer(null), context: GPUCanvasContext | null = null, clock: NodeClock | undefined;
     // The asset manager is created before the device so the creature layer can ask for its model at once. It reads
     // these two only when its first request is processed, which is after the first presented frame.
@@ -170,7 +171,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     /** Row `row` has been reserved for `w`: what the device makes for the window's objects is counted in it. */
     const windowRow = new WeakMap<EnvWindow, string>(), trimmed = new WeakMap<object, string>();
     function claimWindow(w: EnvWindow, row: string) {
-      ledger.own(row, 'env', ...windowObjects(w).keys());
+      if (real) real.claimWindow(w, row);
+      else ledger.own(row, 'env', ...windowObjects(w).keys());
       windowRow.set(w, row);
     }
     /**
@@ -178,7 +180,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * (three uploads an attribute only when a shader asks for it) is given back, each buffer once.
      */
     function settleWindow(w: EnvWindow) {
-      const row = windowRow.get(w);
+      const row = windowRow.get(w) ?? ledger.rowOf(w.terrain.heightTexture)?.name;
       if (!row) return;
       let bytes = 0;
       eachUnread([w.terrain.group, w.vegetation.group, w.water.mesh], ledger.resident, (buffer, size) => {
@@ -399,11 +401,20 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      */
     function applySize(): boolean {
       const { internalW: w, internalH: h, nativeW, nativeH } = sizes, tier = smooth ? 'Smooth' : quality;
-      ledger.setCap(smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high);
+      const cap = smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high;
+      if (cap < ledger.capBytes) {
+        // The last submitted High frame keeps its own cap until its targets
+        // have retired. No Smooth allocation or draw may precede that fence.
+        if (swap?.pending) swap.cancel();
+        vacateTargets();
+        real?.retireHigh();
+        if (ledger.pending() > 0) return false;
+      }
+      ledger.setCap(cap);
       // The environment goes first: on the way down what it held for the higher tier leaves before anything is sized.
       const envReady = real ? real.setTier(smooth) : stub?.setTier?.(smooth) ?? true;
       if (w !== sceneW || h !== sceneH || sceneHeld) {
-        if (!ledger.reserve('scene', w * h * 20, 'core')) {
+        if (ledger.used() + w * h * 20 > cap || !ledger.reserve('scene', w * h * 20, 'core')) {
           // The new slot does not fit beside what is there: the old picture's targets leave first, and with them a
           // window that was being built for it. Then the frames that drew into them have to finish.
           vacateTargets();
@@ -447,27 +458,24 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // Two windows do not fit under the cap (Smooth on a field map): the one on screen leaves the GPU first. From then
     // until the next one is committed the frame is held, so the last picture stays up and nothing else is created.
     let windowOff = false;
-    // The real passes' shared nodes (their fog, their light) read the height and ground maps of the window on screen
-    // through a texture they are handed with every draw. three seeds a draw's new bindings with the texture such a
-    // node had when its shader was built, and uploads that one first. When it is the map of a window that has left,
-    // the disposed map is on the device again and nothing would take it off: 1.4 MB that Smooth does not have, and
-    // more with every swap. So the maps of the windows that left are looked up after every frame and when a window
-    // is committed, and one that is on the device again is disposed again. No bind group that is drawn reads it:
-    // the binding has gone on to the map of the window on screen by then.
-    const departed: WeakRef<T.Texture>[] = [];
-    /** Takes a window off the scene (the stand-in) or the real passes' own group, and off the GPU. */
+    function disposeWindow(w: EnvWindow) {
+      field!.dispose(w);
+      // r186 ties node attributes to the first render object of a geometry.
+      // The kit keeps that geometry, but each window owns new instance streams.
+      // Release only those streams, including three's private colour wrappers.
+      const cache = (renderer as Internals | undefined)?._attributes;
+      if (!cache || !tap) return;
+      for (const root of [w.terrain.group, w.vegetation.group]) root.traverse(o => {
+        if (!(o instanceof T.InstancedMesh)) return;
+        for (const a of [o.instanceMatrix, o.instanceColor]) {
+          const stream = a && tap!.instanceAttribute(a.array);
+          if (stream) cache.delete(stream);
+        }
+      });
+    }
     function leave(w: EnvWindow) {
       for (const root of [w.terrain.group, w.vegetation.group, w.water.mesh]) root.removeFromParent();
-      if (real) departed.push(new WeakRef(w.terrain.heightTexture), new WeakRef(w.terrain.groundTexture));
-      field!.dispose(w);
-    }
-    function retireDeparted() {
-      const backend = renderer!.backend as unknown as GpuBackend;
-      for (let i = departed.length - 1; i >= 0; i--) {
-        const map = departed[i].deref();
-        if (!map) departed.splice(i, 1);
-        else if (backend.get(map).texture) map.dispose();
-      }
+      disposeWindow(w);
     }
     function vacateWindow() {
       leave(win);
@@ -479,10 +487,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // Compiles the new window's programs against the scene's lights and targets while it is still detached.
         for (const root of [next.terrain.group, next.vegetation.group, next.water.mesh]) await renderer!.compileAsync(root, rig.camera, scene);
       },
-      // The real passes say what a window costs beside the kit they hold once (env:field-kit), and its row stays a
-      // forecast by name: claiming the window's objects would count the kit's shared buffers and textures in it too.
-      ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: stub ? claimWindow : undefined,
-        discard: w => field.dispose(w), vacate: vacateWindow }) : null;
+      ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: claimWindow,
+        discard: disposeWindow, vacate: vacateWindow }) : null;
     swap?.adopt(win);
     function commitWindow(next: EnvWindow) {
       const old = win;
@@ -494,8 +500,6 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       passes.mount(win, ++epoch);
       if (!windowOff) leave(old);
       windowOff = false;
-      // What the new window's compile uploaded again of the one that left: the shared nodes still read its maps then.
-      retireDeparted();
       rig.setObstacles(win.vegetation.lobes, win.vegetation.trunkList, ...win.origin);
       cut = true;
     }
@@ -660,9 +664,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
     /** The serial three's passes are stamped for, or -1 outside a timed frame. */
     let timing = -1;
-    /** Steps 3 to 5 for the state as it stands: shadows, the scene, the post chain. */
-    function draw(reset: boolean) {
-      const gpu = renderer!, camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
+    /** Advance once, before begin/compute consume this serial's unjittered pair. */
+    function beginFrame(reset: boolean) {
+      const camera = envFrame.camera;
       // three switches a camera to the device's clip space on first use, which would discard the jitter below.
       const c = camera as T.Camera & { _reversedDepth?: boolean };
       if (c.coordinateSystem !== T.WebGPUCoordinateSystem || c._reversedDepth !== true) {
@@ -671,6 +675,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       setMotionCamera(camera, reset);
       envFrame.prevVP.copy(motionMatrices.previous); envFrame.currVP.copy(motionMatrices.current);
+      passes.begin(envFrame, loads);
+    }
+    /** Steps 3 to 5 for the state as it stands: shadows, the scene, the post chain. */
+    function draw(reset: boolean) {
+      const gpu = renderer!, camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
       // Sub-pixel jitter for this frame only; the rig's own matrices come back after the draw.
       savedProjection.copy(camera.projectionMatrix); savedInverse.copy(camera.projectionMatrixInverse);
       jitterProjection(camera.projectionMatrix.elements, perspective, phase, sceneW, sceneH);
@@ -711,8 +720,6 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (timed) timer.end(serial);
       ledger.submit(serial);
       passes.finish(serial);
-      // What this frame's new bindings uploaded again of windows that have left.
-      retireDeparted();
       sentCpu[at] = performance.now() - started;
     }
     /**
@@ -724,7 +731,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const f = envFrame, p = post!.params;
       f.serial = ++serial; f.dt = REPLAY_DT; f.elapsed += REPLAY_DT; f.cut = false; f.resetHistory = false;
       rows.serial = serial; poses.serial = serial;
-      passes.begin(f, loads);
+      beginFrame(false);
       oldData.set(data);
       previous.needsUpdate = true; bones.needsUpdate = true;
       p.dt = REPLAY_DT; p.time = f.elapsed;
@@ -824,7 +831,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         subjects.length = perspective ? rig.subjectCount : 0;
         for (let i = 0; i < subjects.length; i++) subjects[i] = rig.subjectIds[i];
       }
-      passes.begin(f, loads);
+      beginFrame(reset);
       const forward = camera.getWorldDirection(center);
       mats.tile.value.set(camera.position.x + forward.x * 15, camera.position.z + forward.z * 15);
       mats.wind.value.set(frame.elapsed, env.windDir.x, env.windDir.y, env.wind);
@@ -876,7 +883,13 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       lastRotation.copy(camera.quaternion);
       mats.lastWind.value.copy(mats.wind.value);
       // After the first frame is out: the pipelines of what starts hidden, built without holding a frame.
-      if (first) { const gpu = renderer; void aux.warm(node => gpu.compileAsync(node, rig.camera, scene)).catch(recover); }
+      if (first) {
+        const gpu = renderer;
+        // Warm-up spans several frames. Compiling into the vacated target
+        // would recreate the old attachments while the tier fence is pending.
+        void aux.warm(node => sceneHeld || sizeDirty || windowOff
+          ? Promise.resolve() : gpu.compileAsync(node, rig.camera, scene)).catch(recover);
+      }
       first = cut = false;
       const info = renderer.info.render;
       diagnostics.drawCalls = info.drawCalls;
@@ -949,7 +962,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       Object.assign(compression, caps.compression);
       const gpu = new T.WebGPURenderer({ canvas, device, alpha: false, antialias: false, reversedDepthBuffer: true, depth: false, stencil: false });
       // From here on the ledger hears of every texture and buffer the device is asked for, three's own included.
-      owner.own(tapDevice(device, ledger, gpu.backend, SHADOW_LABELS));
+      tap = owner.own(tapDevice(device, ledger, gpu.backend, real ? {
+        ...SHADOW_LABELS, 'PMREM.cubeUv': { name: 'env:sky-pmrem', owner: 'env' },
+      } : SHADOW_LABELS));
       gpu.onDeviceLost = () => {}; // The listener below also catches explicit device destruction.
       void device.lost.then(info => {
         if (!disposed) recover(`WebGPU device lost: ${info.reason} ${info.message}`);
@@ -1041,7 +1056,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // The creature layer gets its own materials back before it is disposed with the rest.
         aux.dispose();
         portrait?.dispose();
-        if (!windowOff) field?.dispose(win);
+        if (field && !windowOff) disposeWindow(win);
         post?.dispose();
         timer.dispose();
         owner.dispose();

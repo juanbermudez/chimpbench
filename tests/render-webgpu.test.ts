@@ -254,7 +254,10 @@ const DRAWN = 'window.__MGOGO__?.snapshot().renderer?.drawCalls > 0';
 if (preview) test('Chrome history fixture: RGB9E5 shows the display codes of half-float history at 1.5× and 2×', { timeout: 300000 }, async t => {
   const browser = await launchChrome(t);
   const errors: string[] = [];
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  // Leave room for the fixture's simultaneous FP16 reference and readbacks.
+  // Its own targets are fixed at 1024×256 at both ratios, independent of CSS.
+  // The full 2880×1800 production chain is measured separately below.
+  const page = await browser.newPage({ viewport: { width: 960, height: 600 }, deviceScaleFactor: 2 });
   page.on('pageerror', (error: Error) => errors.push(error.message));
   await page.goto(preview + PAGE + 'compressed');
   await page.waitForFunction(HANDLE + '?.device && ' + DRAWN);
@@ -468,17 +471,42 @@ function tapGpu() {
     }
     return total;
   };
-  // Every animation frame, also the ones the renderer holds: the least the ledger read above the device, and the
-  // most it read above its cap after growing. (A cap that has just come down is below what is held until the higher
-  // tier's targets have left; what must not happen is that anything is added meanwhile.)
-  const watch = { least: Infinity, overCap: 0, frames: 0, last: 0 };
+  // Include every frame held across a fence. The outgoing frame retains its tier.
+  const watch = { least: Infinity, overCap: 0, frames: 0, faults: [] as string[] };
+  let installed = false;
+  type Handle = {
+    ledger: import('../src/render/webgpu/ledger').GpuLedger;
+    passes: import('../src/render/webgpu/env-passes').EnvPasses;
+  };
+  const monitor = ({ ledger, passes }: Handle) => {
+    installed = true;
+    const record = (message: string) => { if (watch.faults.length < 5) watch.faults.push(message); };
+    ledger.onShortfall((name, bytes) => record('refused ' + name + ' ' + bytes));
+    const created = ledger.created;
+    ledger.created = (name, ...args) => {
+      if (name.startsWith('field-window#') && !ledger.rows().has(name)) record('revived ' + name);
+      return created(name, ...args);
+    };
+    const begin = passes.begin.bind(passes);
+    let last: T.Matrix4 | undefined, serial = -1;
+    passes.begin = (frame, loads) => {
+      const { camera, currVP, prevVP, resetHistory } = frame;
+      const expected = camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse);
+      if (serial === frame.serial || !expected.equals(currVP)) record('stale current VP at ' + frame.serial);
+      if (last && !(resetHistory ? currVP : last).equals(prevVP)) record('stale previous VP at ' + frame.serial);
+      last = expected;
+      serial = frame.serial;
+      begin(frame, loads);
+    };
+  };
   const tick = () => {
-    const ledger = (document.querySelector('#viewport canvas') as { __env?: { ledger?: { used(): number; capBytes: number; table?: unknown } } } | null)?.__env?.ledger;
-    if (ledger?.table) {
+    const handle = (document.querySelector('#viewport canvas') as { __env?: Handle } | null)?.__env;
+    const ledger = handle?.ledger;
+    if (handle && ledger) {
+      if (!installed) monitor(handle);
       const used = ledger.used();
       watch.least = Math.min(watch.least, used - bytes());
-      if (used > watch.last) watch.overCap = Math.max(watch.overCap, used - ledger.capBytes);
-      watch.last = used;
+      watch.overCap = Math.max(watch.overCap, used - ledger.capBytes);
       watch.frames++;
     }
     requestAnimationFrame(tick);
@@ -489,7 +517,7 @@ function tapGpu() {
 /** Bytes the ledger may read above the device once a view has settled: forecasts of buffers that view has not drawn yet. */
 const LEDGER_SLACK = 8_000_000;
 
-if (preview) test('Chrome GPU ledger: the device never holds more than the ledger counts, settled or changing tier or window', { timeout: 420000 }, async t => {
+if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame history, changing tier and window, ' + (stub ? 'stub' : 'real'), { timeout: 420000 }, async t => {
   const browser = await launchChrome(t);
   const errors: string[] = [];
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
@@ -503,16 +531,16 @@ if (preview) test('Chrome GPU ledger: the device never holds more than the ledge
     swap: { vacates: number; pending: boolean } | null;
     ledger: { capBytes: number; used(): number; pending(): number; live(): number; pooled(): number; table(): Line[]; rows(): ReadonlyMap<string, number> };
   } };
-  type Tap = { bytes(label?: RegExp): number; unknown: string[]; watch: { least: number; overCap: number; frames: number; last: number } };
+  type Tap = { bytes(label?: RegExp): number; unknown: string[]; watch: { least: number; overCap: number; frames: number; faults: string[] } };
   type Reading = { used: number; pending: number; live: number; counted: number; cap: number; pooled: number; shadow: number; frames: number;
-    least: number; overCap: number; watched: number; unknown: string[]; table: Line[] };
+    least: number; overCap: number; watched: number; unknown: string[]; faults: string[]; table: Line[] };
   // A reading starts the watch again, so `least` and `overCap` cover the stretch between two readings.
   const read = (): Promise<Reading> => page.evaluate(() => {
     const { ledger, frames } = document.querySelector<Ledgered>('#viewport canvas')!.__env, tap = (window as unknown as { __gpuTap: Tap }).__gpuTap;
     const { least, overCap, frames: watched } = tap.watch;
     Object.assign(tap.watch, { least: Infinity, overCap: 0, frames: 0 });
     return { used: ledger.used(), pending: ledger.pending(), live: tap.bytes(), counted: ledger.live(), cap: ledger.capBytes, pooled: ledger.pooled(),
-      shadow: tap.bytes(/^Shadow(Map|DepthTexture)$/), frames: frames(), least, overCap, watched, unknown: tap.unknown, table: ledger.table() };
+      shadow: tap.bytes(/^Shadow(Map|DepthTexture)$/), frames: frames(), least, overCap, watched, unknown: tap.unknown, faults: tap.watch.faults, table: ledger.table() };
   });
   const row = (r: Reading, name: string) => r.table.find(line => line.name === name) ?? { name, owner: '', reserved: 0, created: 0 };
   /** Draws `frames` more frames, then waits until the ledger's own count of what is live is the tap's. */
@@ -530,7 +558,10 @@ if (preview) test('Chrome GPU ledger: the device never holds more than the ledge
     assert.ok(r.used - r.live <= slack, `${label}: the ledger reads ${r.used - r.live} B above the device, more than the ${slack} B a settled view may`);
     assert.ok(r.watched > 30 && r.least >= 0, `${label}: on some frame since the last reading the ledger read ${-r.least} B below the device (${r.watched} frames watched)`);
     assert.ok(r.overCap <= 0 && r.used <= r.cap, `${label}: grew to ${r.overCap} B past the cap of ${r.cap} B, and reads ${r.used} B now`);
-    assert.equal(r.pooled, 0, `${label}: every row of the core is counted by what the device made for it`);
+    assert.deepEqual(r.faults, [], label);
+    const dormant = r.table.filter(line => line.name.startsWith('env:territory:') && !line.created);
+    assert.equal(r.pooled, stub ? 0 : dormant.reduce((sum,line) => sum + line.reserved, 0), label);
+    if (!stub) assert.ok(!r.table.some(line => line.name === 'released' && line.owner === 'env'), 'no departed window waits on GC');
     // The shadow map as three makes it: an RGBA8 target and the depth it samples, both in the row reserved for them.
     const shadow = row(r, 'env:shadow-map'), side = Math.sqrt(shadow.reserved / 8);
     assert.ok([1024, 1280, 2048].includes(side), `${label}: a shadow map of ${shadow.reserved} B`);
@@ -553,14 +584,19 @@ if (preview) test('Chrome GPU ledger: the device never holds more than the ledge
   };
 
   // 1. The compressed map: one habitat, a close view on the hero.
-  await page.goto(preview + PAGE + 'compressed');
+  const url = preview + (stub ? PAGE.replace('?', '?env=stub&') : PAGE);
+  await page.goto(url + 'compressed');
   await page.waitForFunction(HANDLE + '?.device && ' + DRAWN);
   await page.waitForSelector('.loading.done', { state: 'attached' });
   await preset('high');
   await page.keyboard.press('c');
   await settle(200);
   const high = await covered('compressed High, settled');
-  assert.ok(row(high, 'habitat').reserved > 30_000_000 && row(high, 'habitat').created > 30_000_000, 'the one habitat of a compressed map has a row, and the device made it');
+  const habitat = row(high, stub ? 'habitat' : 'env:win:1');
+  const hero = row(high, 'asset:chimp/legacy/hero-v1');
+  assert.deepEqual([hero.reserved,hero.created], [1_211_976,1_211_976], 'forecast the widened hero index');
+  if (!stub) assert.equal(row(high,'env:sky-pmrem').created,4_718_592);
+  assert.ok(habitat.reserved > 30_000_000 && habitat.created > 30_000_000, 'the one habitat of a compressed map has a row, and the device made it');
   assert.ok(high.used - high.live <= 2_000_000, `settled on a close view the ledger is within 2 MB of the device: ${high.used - high.live} B`);
   await preset('smooth');
   await settle(60);
@@ -573,7 +609,7 @@ if (preview) test('Chrome GPU ledger: the device never holds more than the ledge
   await covered('compressed High again');
 
   // 2. A field map: windows come and go.
-  await page.goto(preview + PAGE + 'field');
+  await page.goto(url + 'field');
   await page.waitForFunction(HANDLE + '?.device && ' + DRAWN);
   await page.waitForSelector('.loading.done', { state: 'attached' });
   await page.keyboard.press('r');
@@ -592,14 +628,17 @@ if (preview) test('Chrome GPU ledger: the device never holds more than the ledge
   };
   const before = await pan(3950, 0, [3850, 0]);
   const moved = await covered('field High, through a window swap and settled');
-  assert.equal(before, 0, 'in High the next window is built beside the one on screen');
+  assert.equal(before, stub ? 0 : 1, 'only the stand-in fits a second window beside High');
   assert.equal(windows(moved).length, 1, 'the window that left has no row');
   assert.notEqual(windows(moved)[0].name, windows(field)[0].name);
   await preset('smooth');
   await settle(60);
   await covered('field Smooth, through the change and settled');
-  assert.equal(await pan(1600, 3200, [1600, 3200]), 1, 'in Smooth the window on screen leaves first');
-  await covered('field Smooth, through a window swap and settled');
+  assert.equal(await pan(1600, 3200, [1600, 3200]), before + 1, 'in Smooth the window on screen leaves first');
+  const after = await covered('field Smooth, through a window swap and settled');
+  // The stand-in charges the persistent kit to its first window. Subsequent
+  // releases must add nothing. E1 claims the kit separately from the start.
+  if (stub) assert.equal(row(after,'released').created, row(moved,'released').created);
   assert.deepEqual(errors, []);
 });
 
@@ -809,11 +848,11 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
       assert.ok(move.peak <= move.cap, `${label}: ${move.peak} B counted against a cap of ${move.cap} B`);
     }
   }
-  // High: the new window is prepared beside the one on screen.
+  // Real High also has to vacate first. The stand-in case is covered by the ledger test.
   await tier('high');
   const high = await pan([[3950, 0], [3950, 3950], [3200, 1600]]);
   committed('high', high, [[3850, 0], [3850, 3850], [3200, 1600]]);
-  assert.deepEqual(high.map(move => move.vacated), [0, 0, 0]);
+  assert.deepEqual(high.map(move => move.vacated), [1, 1, 1]);
   // Smooth: two windows do not fit in 140 MiB. The one on screen leaves first, the last picture stays up meanwhile,
   // and the swap still commits.
   await tier('smooth');

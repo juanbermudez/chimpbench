@@ -577,7 +577,9 @@ export async function probe() {
   const material=next.water.mesh.material, bole=next.vegetation.group.getObjectByName('boles');
   const surface=bole.material;
   check(!next.water.mesh.parent && material!==oldMaterial && surface.isMeshStandardNodeMaterial &&
-    index.version===version+1 && u.uHeight.value===win.terrain.heightTexture,'Premature activation');
+    index.version===version+1 && u.uHeight.value.image.width===1 && u.uGround.value.image.width===1 &&
+    u.uHeight.value.type===T.HalfFloatType && u.uGround.value.format===T.RGBAFormat &&
+    u.uHeight.value!==u.uGround.value,'Detached window captured a departed or incoming map');
   bridge.prepare(next);
   bridge.mount(next,2);
   check(next.water.mesh.material===material && bole.material===surface && index.version===version+1,'Double binding');

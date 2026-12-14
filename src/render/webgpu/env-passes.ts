@@ -69,7 +69,7 @@ import { EnvOwner, FoliageTier, GpuInventory, Reservations, fieldInventory, pack
   windowInventory, type EnvLedger } from '../env/gpu-resources';
 export type { EnvLedger } from '../env/gpu-resources';
 import type { FeedSource } from '../env/vegetation';
-import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, surfaceMaterial, surfaceNormals, type SceneOutputs } from './tsl-env';
+import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type SceneOutputs } from './tsl-env';
 import { bindWater } from './tsl-water';
 import { createWebGPUSky } from './webgpu-sky';
 import { createWebGPUWeather } from './tsl-weather';
@@ -293,6 +293,8 @@ export interface MountedEnvironment extends EnvPasses {
   prepare(win: EnvWindow): void;
   /** Detached window bytes, excluding the kit paid once by E1. Stable across prepare/mount. */
   windowGpuBytes(win: EnvWindow): number;
+  claimWindow(win: EnvWindow, row: string): void;
+  retireHigh(): void;
   /** Call before lowering the shared ceiling. On false, retry after C1 retires the outgoing frame. */
   setTier(smooth: boolean): boolean;
   setPrepass(active: boolean): void;
@@ -302,6 +304,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const { scene, world, uniforms:u, field, container, sceneOutputs, prepassOutputs } = options;
   const rows = new Reservations(options.ledger);
   const owner = new EnvOwner(), history = owner.own(new EnvHistory());
+  const windowMaps = seedWindowMaps(u,owner);
   const view = options.view ?? {}, keep = keepClear(u,owner);
   const pixels = new Uint8Array(STAMP_SIZE*STAMP_SIZE);
   const stamp = owner.own(new T.DataTexture(pixels,STAMP_SIZE,STAMP_SIZE,T.RedFormat));
@@ -336,11 +339,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       scene.remove(root); owner.dispose(); rows.dispose();
       throw new RangeError('Environment GPU budget refused shared resources');
     }
+    shared.claim(options.ledger,'env:shared');
     rig.setShadowSize(1024);
     territory.curtains.addEventListener('childadded', ({child}) => {
       const strip = new GpuInventory();
       strip.tree(child);
       rows.require('env:territory:'+child.id,strip.bytes);
+      strip.claim(options.ledger,'env:territory:'+child.id);
     });
     territory.curtains.addEventListener('childremoved', ({child}) => rows.release('env:territory:'+child.id));
   }
@@ -381,9 +386,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let currentPoses: KineticSnapshot | undefined;
   const defaults = {weather:true,canopy:true,fruit:true,territory:false};
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
-  const prepared = new WeakMap<EnvWindow,()=>void>();
+  const prepared = new WeakMap<EnvWindow,ReturnType<typeof bindWater>>();
   interface WindowCost {
-    name: string; bytes: number; foliage: Set<T.Texture>; release?: () => void;
+    name: string; inventory: GpuInventory; release?: () => void;
   }
   const windows = new WeakMap<EnvWindow,WindowCost>();
   const foliage = new Set<FoliageTier>();
@@ -415,13 +420,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const inventory = fieldInventory(field);
       if (options.ledger) {
         rows.require('env:field-kit',inventory.bytes);
+        inventory.claim(options.ledger,'env:field-kit');
         try { chargeFoliage(inventory.foliage,'env:field-kit'); }
         catch (error) { rows.release('env:field-kit'); throw error; }
       }
       kit = inventory;
     }
-    const {bytes,foliage:maps} = windowInventory(win,kit,!!options.ledger);
-    const data = {name:'env:win:'+(++nextId),bytes,foliage:maps};
+    const inventory = windowInventory(win,kit,!!options.ledger);
+    const data = {name:'env:win:'+(++nextId),inventory};
     windows.set(win,data);
     return data;
   }
@@ -429,11 +435,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   function reserveWindow(win: EnvWindow) {
     const data = describeWindow(win);
     if (data.release || !options.ledger) return;
-    const {name,bytes} = data;
+    const {name,inventory} = data;
     const external = field && options.fieldSwapOwnsWindows;
-    if (!external) rows.require(name,bytes);
+    if (!external) {
+      rows.require(name,inventory.bytes);
+      inventory.claim(options.ledger,name);
+    }
     try {
-      const releaseMaps = chargeFoliage(data.foliage,name);
+      const releaseMaps = chargeFoliage(inventory.foliage,name);
       const release = () => {
         if (data.release !== release) return;
         releaseMaps();
@@ -448,19 +457,21 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     }
   }
 
-  function setTier(smooth: boolean) {
+  function retireHigh() {
     // On downgrade retire ALL promoted resources before requesting any
     // replacement. After a cap drop, retaining even one can prevent the
     // others from ever fitting. C1 keeps their bytes until the GPU fence.
-    const size = smooth ? 1024 : 2048;
-    if (smooth) {
-      if (shadowSize > size) {
-        rig.key.shadow.map?.dispose();
-        rows.release('env:shadow-map');
-        shadowSize = 0;
-      }
-      for (const tier of foliage) tier.retireHigh();
+    if (shadowSize > 1024) {
+      rig.key.shadow.map?.dispose();
+      rows.release('env:shadow-map');
+      shadowSize = 0;
     }
+    for (const tier of foliage) tier.retireHigh();
+  }
+
+  function setTier(smooth: boolean) {
+    const size = smooth ? 1024 : 2048;
+    if (smooth) retireHigh();
     // Failed upgrades retain the working lower tier, including its map size.
     if (size !== shadowSize && rows.reserve('env:shadow-map',size*size*8)) shadowSize = size;
     if (!shadowSize) return false;
@@ -478,12 +489,12 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         tex.minFilter=tex.magFilter=T.NearestFilter;
         tex.generateMipmaps=false;
       }
-      // A detached compile must see its own texture identities. The global
-      // placeholders can alias noise, and three coalesces uniforms by UUID.
-      const maps = { ...u, uHeight:{value:win.terrain.heightTexture}, uGround:{value:win.terrain.groundTexture} };
+      const maps = windowMaps(win);
       installSurfaces(win,maps,history,sceneOutputs);
       sync = bindWater(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
       prepared.set(win,sync);
+      // The first window binds before adoption, later windows after reservation.
+      rows.claim(describeWindow(win).name,sync.records);
     }
     return sync;
   }
@@ -491,8 +502,15 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
   }
   return {
-    view, sky, light, overview, setTier,
-    windowGpuBytes: win => describeWindow(win).bytes,
+    view, sky, light, overview, setTier, retireHigh,
+    windowGpuBytes: win => describeWindow(win).inventory.bytes,
+    claimWindow(win,row) {
+      const cost = describeWindow(win);
+      cost.name = row;
+      cost.inventory.claim(options.ledger,row);
+      const sync = prepared.get(win);
+      if (sync) rows.claim(row,sync.records);
+    },
     ripple(x,z,strength) { active?.water.ripple(x,z,strength,u.uTime.value); },
     prepare(win) { prepare(win); },
     mount(win,nextEpoch) {
@@ -513,6 +531,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
           weatherOwner.dispose();
           throw new RangeError('Environment GPU budget refused weather');
         }
+        particles.claim(options.ledger,'env:weather');
         owner.own(weatherOwner);
         weather.setLitRain(true,rig);
         root.add(weather.group);

@@ -145,5 +145,5 @@ export function bindWater(surface: WaterSurface, u: SharedUniforms, owner: Owner
     m.mrtNode = outputs({ previousWorldPosition: p, reactive }) as T.MRTNode;
   }
   mesh.material = m;
-  return sync;
+  return Object.assign(sync,{ records: map });
 }
