@@ -6,7 +6,7 @@ import {
 import { WATER_SIGMA, GROUND_HALF, WATER_TEA, WATER_DEEP, WATER_RIFFLE, WATER_FOAM, type Owner, type SharedUniforms } from '../env/shared';
 import { WATER_RECORDS } from '../env/gpu-resources';
 import { waterInputs, type WaterSurface } from '../env/water';
-import { cloudShade, groundAt, heightAt, rainSlope, scalar, type SceneOutputs, type V2 } from './tsl-env';
+import { adjustLighting, cloudShade, groundAt, heightAt, rainSlope, scalar, type SceneOutputs, type V2 } from './tsl-env';
 
 // Returns two columns of the local frame and the channel and obstacle data.
 // The ribbon's parameter uses the cross-sections, independent of its diagonal.
@@ -27,12 +27,13 @@ fn envChannel(q: vec2f, frame: vec4f, prev: vec4f, span: vec4f, end: vec2f, ribb
   let downstream=flow/max(length(flow),.00001);
   let side=vec2f(-downstream.y,downstream.x);
   var dist=99.;
+  var closest=q;
   var away=vec2f(0,1);
   for(var i=0;i<i32(count);i++) {
     let stone=textureLoad(records,vec2i(i,0),0);
     let d=q-stone.xy;
     let r=length(d);
-    if(r-stone.z<dist) { dist=r-stone.z; away=d/max(.001,r); }
+    if(r-stone.z<dist) { closest=stone.xy; dist=r-stone.z; away=d/max(.001,r); }
   }
   let k=1.-smoothstep(0.,.9,dist);
   let across=lp.x/max(river.y,.5);
@@ -41,7 +42,7 @@ fn envChannel(q: vec2f, frame: vec4f, prev: vec4f, span: vec4f, end: vec2f, ribb
   let fw=raw/max(length(raw),.00001);
   let speed=(.18+.42*river.x)*(1.-.65*min(1.,across*across))*smoothstep(0.,.2,depth)*min(1.,length(flow))*(1.+k*.7);
   let fr=vec2f(dot(fw,side),dot(fw,downstream))*speed;
-  return mat4x4f(vec4f(lp,fr),vec4f(side,downstream),vec4f(river.x,k,dist,dot(away,downstream)),vec4f(fw,speed,across));
+  return mat4x4f(vec4f(lp,fr),vec4f(side,downstream),vec4f(river.x,k,dist,dot(away,downstream)),vec4f(closest,speed,across));
 }`);
 
 const rings = wgslFn(`
@@ -59,8 +60,10 @@ fn envRipples(records: texture_2d<f32>, p: vec2f, time: f32) -> vec2f {
   return slope;
 }`);
 
-export function bindWater(surface: WaterSurface, u: SharedUniforms, owner: Owner, outputs?: SceneOutputs,
-                          unblendedMotion = false) {
+export type WaterSync = (() => void) & { records: T.DataTexture };
+
+export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner: Owner, outputs?: SceneOutputs,
+                                unblendedMotion = false): Generator<void,WaterSync,void> {
   const mesh = surface.mesh, source = waterInputs.get(mesh);
   if (!source) throw new Error('Missing water window records');
   const { stones, stoneCount, slopes, rainAtlas, ripples } = source;
@@ -80,6 +83,7 @@ export function bindWater(surface: WaterSurface, u: SharedUniforms, owner: Owner
     indices.setX(i+2,indices.getX(i+1)).setX(i+1,indices.getX(i)).setX(i,end);
   }
   indices.needsUpdate = true;
+  yield;
   const m = owner.own(new T.MeshStandardNodeMaterial({ side: T.FrontSide, transparent: true, depthWrite: !!outputs }));
   const p = positionWorld, q = p.xz, time = scalar(u.uTime);
   const depth = attribute('aLevel','float').sub(heightAt(u,q)).max(0);
@@ -103,39 +107,85 @@ export function bindWater(surface: WaterSurface, u: SharedUniforms, owner: Owner
   const view = mix(uniform(u.uKeepView.value).xyz.negate(),cameraPosition.sub(p).normalize(),perspective);
   const pool = frame.zw.length().lessThan(.5);
   const shift = field.y.mul(.043).add(1.7).sin().mul(.32).add(field.y.mul(.11).sin().mul(.12));
-  const cut = smoothstep(0,.5,motion.w.mul(shift).mul(2.5)).mul(smoothstep(.05,.3,scalar(u.uSunY)))
-    .mul(perspective.oneMinus()).mul(pool.select(0,1));
+  const dayMix = smoothstep(.05,.3,scalar(u.uSunY)), overhead = perspective.oneMinus();
+  const stream = pool.select(float(0),float(1));
+  const cut = smoothstep(0,.5,motion.w.mul(shift).mul(2.5)).mul(dayMix).mul(overhead).mul(stream);
   const path = depth.div(view.y.max(.25)).mul(cut.mul(4).add(1));
-  const tr = vec3(...WATER_SIGMA).mul(path.negate()).exp();
-  const grain = texture(u.uNoise.value,q.mul(.83)).g;
-  const bottom = mix(vec3(.13,.105,.069),vec3(.23,.22,.17),stone.y).mul(grain.mul(.7).add(.65));
-  const dark = vec3(...WATER_DEEP), tea = mix(vec3(...WATER_TEA),vec3(...WATER_RIFFLE),stone.x);
-  const ford = smoothstep(.8,2.5,stone.z).oneMinus().mul(uniform(u.uBiome.value).z);
-  const bed = mix(dark,mix(tea,bottom,ford),tr);
-  const edge = smoothstep(.02,.13,depth).oneMinus();
-  const collar = smoothstep(.01,.19,stone.z.abs()).oneMinus().mul(stone.w.mul(-.35).add(.65));
-  const flecks = texture(u.uNoise.value,field.xy.mul(.42).sub(field.zw.mul(time.mul(.2)))).r;
-  const foam = edge.mul(perspective.mul(.25).add(.2)).add(collar.mul(.75))
-    .add(smoothstep(.57,.77,flecks).mul(stone.x).mul(.4).mul(smoothstep(.1,.3,depth))).clamp(0,.8);
+  const through = path.mul(-2.4).exp();
+  const tea = mix(vec3(...WATER_TEA),vec3(...WATER_RIFFLE),stone.x);
+  const water = mix(tea,vec3(...WATER_DEEP),smoothstep(.2,.95,through.oneMinus()));
+  const luma = vec3(.2126,.7152,.0722);
+  // Refract to the same grid as the bed. motion.xy is the closest stone's
+  // centre. Recover its radius from the signed distance at the surface.
+  const ray = view.negate().refract(n,.7502), down = ray.y.negate().max(.25);
+  const hit = q.add(ray.xz.mul(depth.div(down)));
+  const rockD = hit.distance(motion.xy).sub(q.distance(motion.xy)).add(stone.z);
+  const rock = smoothstep(-.06,.10,rockD).oneMinus();
+  const floor = attribute('aLevel','float').sub(heightAt(u,hit)).max(0);
+  const distance = mix(floor,floor.min(rockD.mul(.6).add(.07).max(0)),rock).div(down);
+  const tr = vec3(...WATER_SIGMA).mul(distance.negate()).exp();
+  const grain = texture(u.uNoise.value,hit.mul(.47)).level(float(0)).g;
+  const bottom = mix(vec3(.13,.105,.069),vec3(.23,.22,.17),rock).mul(grain.mul(.7).add(.65));
+  const ford = smoothstep(.55,1.45,stone.z).oneMinus().mul(smoothstep(0,.08,depth)).mul(uniform(u.uBiome.value).z).mul(stream);
+  const bed = mix(water,mix(vec3(.007,.009,.005),bottom,tr),ford);
+  const transmittance = mix(through,tr.dot(luma).mul(.18),ford);
+  yield;
+
+  const waterH = (at: V2) => texture(u.uNoise.value,at).r.mul(.65)
+    .add(texture(u.uNoise.value,at.mul(2.3).add(.31)).g.mul(.35));
+  const lp = field.xy, advect = field.zw.mul(time), advected = lp.sub(advect);
+  const edge = smoothstep(0,.04,depth).oneMinus().mul(depth.greaterThanEqual(.004).select(1,0));
+  const lap = edge.mul(time.mul(1.7).add(q.dot(vec2(1.3,.7)).mul(2)).sin().mul(.45).add(.55));
+  const breakup = smoothstep(.4,.7,waterH(lp.mul(vec2(.6,.15)).sub(advect.mul(vec2(.5,.12)))));
+  const collarN = waterH(lp.mul(.8).sub(advect.mul(.6)));
+  const downstream = smoothstep(-.1,.7,stone.w).max(stone.w.abs().oneMinus().mul(.8));
+  const collar = smoothstep(0,collarN.mul(.1).add(.16),stone.z).oneMinus().mul(smoothstep(.05,.15,depth))
+    .mul(mix(float(1),smoothstep(.48,.74,collarN),downstream));
+  const streak = smoothstep(.72,.9,waterH(advected.mul(vec2(.45,.07)))).mul(stone.x.mul(.8).add(stone.y));
+  const lapK = mix(float(1),breakup.mul(.65).add(.35),dayMix.mul(overhead));
+  const foam = lap.mul(perspective.mul(.25).add(.2)).mul(lapK).add(collar.mul(.75))
+    .add(streak.mul(.4).mul(smoothstep(.1,.3,depth))).clamp(0,.8);
   const reflection = view.negate().reflect(n), canopy = q.add(reflection.xz.mul(float(25).div(reflection.y.max(.15))));
   const margin = canopy.sub(uniform(u.uOrigin.value)).abs();
   const coverage = smoothstep(0,16,margin.x.max(margin.y).negate().add(GROUND_HALF)).mul(smoothstep(.15,.45,reflection.y));
-  const gap = smoothstep(.07,.72,groundAt(u,canopy).b).oneMinus().mul(coverage);
-  const sun = uniform(u.uKeyDir.value), alignment = reflection.dot(sun).max(0);
-  const glint = alignment.pow(900).mul(18).mul(smoothstep(.55,.8,grain));
-  const sheen = alignment.pow(20).mul(.35).mul(smoothstep(.5,.85,flecks)).mul(perspective.mul(-.6).add(1));
+  const cover = groundAt(u,canopy).b, gap = smoothstep(.07,.72,cover).oneMinus().mul(coverage);
+  const leaves = mix(vec3(.075,.105,.052),vec3(.032,.055,.028),mix(float(.75),cover,coverage));
   const cloud = cloudShade(u,q), nonFoam = foam.oneMinus();
-  const light = uniform(u.uKeyColor.value).mul(sun.y.max(0)).mul(glint.add(sheen)).mul(cloud);
-  const current = vec3(.03,.075,.08).mul(motion.z).mul(gap).mul(perspective.oneMinus()).mul(sun.y.max(0));
+  const filter = mix(leaves,vec3(.68),gap).mul(nonFoam).mul(scalar(surface.envBoost));
+  yield;
+
+  const sun = uniform(u.uKeyDir.value), key = uniform(u.uKeyColor.value), alignment = reflection.dot(sun).max(0);
+  const glint = alignment.pow(900).mul(18).mul(smoothstep(.55,.8,waterH(lp.mul(.9).add(time.mul(.05)))));
+  const sheen = alignment.pow(20).mul(.35).mul(smoothstep(.5,.85,waterH(advected.mul(vec2(.3,.12))))).mul(perspective.mul(-.6).add(1));
+  const light = key.mul(sun.y.max(0)).mul(glint.add(sheen)).mul(cloud);
+  const dayK = sun.y.max(0).mul(key.rgb.dot(vec3(.3,.59,.11)));
+  const bank = vec3(.03,.035,.03).mul(edge).mul(overhead).mul(sun.y.max(.2)).mul(mix(float(1),breakup.mul(.4).add(.3),dayMix));
+  const broken = smoothstep(.52,.78,waterH(advected.mul(vec2(.22,.09)))).mul(smoothstep(.2,.6,depth));
+  const thalweg = smoothstep(0,.6,motion.w.sub(shift).abs()).oneMinus().mul(smoothstep(.15,.5,depth)).mul(stream);
+  const current = vec3(.03,.075,.08).mul(thalweg).mul(broken.mul(.9).add(.45)).mul(dayMix)
+    .add(vec3(.022,.028,.03).mul(broken)).mul(overhead).mul(dayK);
+  const fres = view.dot(n).clamp().oneMinus().pow(5).mul(.96).add(.04);
+  const fill = uniform(u.uFill.value);
+  const glow = fill.mul(fres.mul(1.2).add(.22)).mul(waterH(lp.mul(.4).sub(time.mul(.02))).mul(.3).add(.7));
   const debug = scalar(u.uDebugFlow).greaterThan(.5);
   const outline = pool.select(smoothstep(river.y.sub(.35),river.y,uv().length()).oneMinus(),float(1));
-  m.colorNode = mix(bed,vec3(...WATER_FOAM),foam).mul(cloud);
-  m.opacityNode = path.mul(-2.4).exp().oneMinus().mul(.94).add(.05).max(foam.mul(.9)).mul(smoothstep(0,.03,depth)).mul(outline);
+  m.colorNode = mix(bed,vec3(...WATER_FOAM),foam);
+  m.opacityNode = transmittance.oneMinus().mul(.94).add(.05).max(foam.mul(.9)).mul(smoothstep(0,.03,depth)).mul(outline);
   m.alphaTest = .001;
   m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz;
   m.roughnessNode = mix(stone.x.mul(.04).add(.035),float(.5),foam);
-  m.aoNode = gap.mul(.62).add(.06).mul(nonFoam).mul(scalar(surface.envBoost));
-  m.emissiveNode = debug.select(vec3(motion.xy.mul(.5).add(.5),motion.z),current.add(light).mul(nonFoam));
+  // Attenuate only the reflected sky. Material AO also darkens the bed
+  // and applies three's nonlinear specular occlusion at grazing angles.
+  adjustLighting(m, l => {
+    l.directDiffuse.mulAssign(cloud);
+    l.directSpecular.mulAssign(cloud);
+    l.indirectSpecular.mulAssign(filter);
+    const intensity = l.indirectSpecular.dot(luma);
+    l.indirectSpecular.assign(mix(vec3(1,1.04,.86).mul(intensity),l.indirectSpecular,.35));
+  });
+  const fw = axes.xy.mul(field.z).add(axes.zw.mul(field.w)).div(motion.z.max(.00001));
+  m.emissiveNode = debug.select(vec3(fw.mul(.5).add(.5),motion.z.div(1.02).clamp()),
+    current.add(light).add(glow).mul(nonFoam).add(bank).add(m.colorNode.rgb.mul(fill)));
   if (outputs) {
     // r186 takes the blend mode from the renderer MRT, not this material's
     // mrtNode. With C1 MaterialBlending, motionDepth.a must replace the bed

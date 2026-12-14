@@ -53,8 +53,8 @@ export interface EnvPasses {
 }
 
 import * as T from 'three/webgpu';
-import { cameraPosition, float, fog, ivec2, mix, normalWorldGeometry, positionWorld, reference,
-  smoothstep, textureLoad, uniform, vec2, vec4, wgslFn } from 'three/tsl';
+import { Fn, If, cameraViewMatrix, float, fog, ivec2, mix, normalWorldGeometry, positionWorld, reference,
+  smoothstep, texture, textureLoad, uniform, vec2, vec4, wgslFn } from 'three/tsl';
 import type { World } from '../../types';
 import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, WATER_LEVEL,
   type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
@@ -70,7 +70,7 @@ import { EnvOwner, FoliageTier, GpuInventory, Reservations, fieldInventory, pack
 export type { EnvLedger } from '../env/gpu-resources';
 import type { FeedSource } from '../env/vegetation';
 import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type SceneOutputs } from './tsl-env';
-import { bindWater } from './tsl-water';
+import { bindWaterSteps, type WaterSync } from './tsl-water';
 import { createWebGPUSky } from './webgpu-sky';
 import { createWebGPUWeather } from './tsl-weather';
 import { bindOverview } from './tsl-overview';
@@ -268,7 +268,7 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
       return mix(ground,top,r.y.mul(.5).add(.5)).add(keyRadiance.mul(glint).mul(roughness.oneMinus()));
     },
     air(p) {
-      const depth=p.distance(cameraPosition).sub(params.floor()).max(0);
+      const depth=cameraViewMatrix.mul(vec4(p,1)).z.negate().sub(params.floor()).max(0);
       const edge=p.xz.sub(uniform(u.uOrigin.value)).abs();
       const margin=edge.x.max(edge.y).negate().add(HEIGHT_HALF);
       const h=heightAt(u,p.xz).max(WATER_LEVEL);
@@ -277,7 +277,11 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
       const bank=q.x.add(q.y.mul(1.3).sin().mul(1.7)).sin().mul(q.y.mul(.8).sub(q.x.mul(.7).sin().mul(1.3)).sin())
         .mul(.25).add(q.x.mul(2.9).add(q.y.mul(2.3)).sin().mul(.2)).add(.55);
       const mist=y.sub(.2).max(0).mul(-.42).exp().mul(bank).mul(params.fract()).mul(depth.mul(-.05).exp().oneMinus());
-      const a=depth.mul(density).pow(2).negate().exp().oneMinus().max(mist).clamp();
+      const a=Fn(()=>{
+        const amount=depth.mul(density).pow(2).negate().exp().oneMinus().toVar();
+        If(params.fract().greaterThan(0),()=>{ amount.assign(amount.max(mist)); });
+        return amount.clamp();
+      })();
       return vec4(uniform(rig.fogColor).mul(a),a);
     },
   };
@@ -291,6 +295,7 @@ export interface MountedEnvironment extends EnvPasses {
   ripple(x: number,z: number,strength: number): void;
   /** Binds a detached window's materials, so the scene can compile them before mount(). Idempotent. */
   prepare(win: EnvWindow): void;
+  prepareSteps(win: EnvWindow): Generator<void, void, void>;
   /** Detached window bytes, excluding the kit paid once by E1. Stable across prepare/mount. */
   windowGpuBytes(win: EnvWindow): number;
   claimWindow(win: EnvWindow, row: string): void;
@@ -310,7 +315,28 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const stamp = owner.own(new T.DataTexture(pixels,STAMP_SIZE,STAMP_SIZE,T.RedFormat));
   u.uContactStamp.value = stamp; stamp.needsUpdate = true;
   const sky = createWebGPUSky(scene,u,owner,rows), { rig } = sky;
+  // Use a stable PCF footprint in the single-sample scene. The stock
+  // per-pixel disk rotation shimmers over small moving cutout shadows.
+  Object.assign(rig.key.shadow, {
+    filterNode({depthTexture,shadowCoord:q}: {depthTexture:T.DepthTexture;shadowCoord:Node<'vec3'>}) {
+      const step = vec2(.75).div(uniform(rig.key.shadow.mapSize)).mul(reference('radius','float',rig.key.shadow));
+      const tap = (x:number, y:number) => texture(depthTexture,q.xy.add(step.mul(vec2(x,y)))).compare(q.z) as unknown as Node<'float'>;
+      const row = (y:number) => tap(-1,y).add(tap(0,y)).add(tap(1,y));
+      return row(-1).add(row(0)).add(row(1)).div(9);
+    },
+  });
   const light = lightingBridge(u,sky,owner);
+  // Lambert sky/ground irradiance with a broad sky reflection for rough
+  // materials. These are the live rig colours, including twilight and rain.
+  const lambert = uniform(0).onRenderUpdate(()=>rig.hemi.intensity/Math.PI);
+  const ambient = uniform(0).onRenderUpdate(()=>scene.environmentIntensity);
+  history.strategy = {
+    sky:uniform(rig.hemi.color).mul(lambert).add(ambient.mul(1.32)),
+    floor:uniform(rig.hemi.groundColor).mul(lambert).add(ambient.mul(.58)),
+    reflection:ambient.mul(.055).mul(smoothstep(-.15,.18,scalar(u.uSunY))),
+    flash:uniform(rig.flash.color).mul(uniform(0).onRenderUpdate(()=>rig.flash.intensity/Math.PI)),
+    visibility:light.keyVisibility,
+  };
   const root = new T.Group(), windowGroup = new T.Group(), tile = new T.Group();
   root.add(windowGroup,tile); scene.add(root);
   const territory = createWebGPUTerritory(u,owner), markers = createWebGPUStimuli(owner);
@@ -368,6 +394,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       }));
       pre.positionNode = color.positionNode;
       pre.colorNode = color.colorNode;
+      pre.alphaTestNode = color.alphaTestNode;
       pre.opacityNode = color.opacityNode;
       pre.mrtNode = prepassOutputs({
         normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
@@ -386,7 +413,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let currentPoses: KineticSnapshot | undefined;
   const defaults = {weather:true,canopy:true,fruit:true,territory:false};
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
-  const prepared = new WeakMap<EnvWindow,ReturnType<typeof bindWater>>();
+  const prepared = new WeakMap<EnvWindow,WaterSync>();
+  const installing = new WeakMap<EnvWindow,Generator<void,void,void>>();
   interface WindowCost {
     name: string; inventory: GpuInventory; release?: () => void;
   }
@@ -480,23 +508,43 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     return true;
   }
 
-  function prepare(win: EnvWindow) {
-    let sync = prepared.get(win);
+  function* install(win: EnvWindow) {
     reserveWindow(win);
-    if (!sync) {
-      if (options.ledger) packKnees(win);
-      for (const tex of [win.terrain.groundTexture,win.terrain.heightTexture]) {
-        tex.minFilter=tex.magFilter=T.NearestFilter;
-        tex.generateMipmaps=false;
-      }
-      const maps = windowMaps(win);
-      installSurfaces(win,maps,history,sceneOutputs);
-      sync = bindWater(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
-      prepared.set(win,sync);
-      // The first window binds before adoption, later windows after reservation.
-      rows.claim(describeWindow(win).name,sync.records);
+    yield;
+    if (options.ledger) yield* packKnees(win);
+    for (const tex of [win.terrain.groundTexture,win.terrain.heightTexture]) {
+      tex.minFilter=tex.magFilter=T.NearestFilter;
+      tex.generateMipmaps=false;
     }
-    return sync;
+    const maps = windowMaps(win);
+    yield;
+    yield* installSurfaces(win,maps,history,sceneOutputs);
+    const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
+    prepared.set(win,sync);
+    // The first window binds before adoption, later windows after reservation.
+    rows.claim(describeWindow(win).name,sync.records);
+  }
+
+  // One cursor per window, even if mount takes over a partially prepared
+  // window. A refused reservation may be retried after the outgoing fence.
+  function* prepareSteps(win: EnvWindow): Generator<void,void,void> {
+    if (prepared.has(win)) { reserveWindow(win); return; }
+    let cursor = installing.get(win);
+    if (!cursor) installing.set(win,cursor=install(win));
+    while (true) {
+      try {
+        if (cursor.next().done) { installing.delete(win); return; }
+      } catch (error) {
+        installing.delete(win);
+        throw error;
+      }
+      yield;
+    }
+  }
+
+  function prepare(win: EnvWindow) {
+    for (const _ of prepareSteps(win)) { /* synchronous adoption */ }
+    return prepared.get(win)!;
   }
   function check(f: EnvFrame) {
     if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
@@ -512,6 +560,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (sync) rows.claim(row,sync.records);
     },
     ripple(x,z,strength) { active?.water.ripple(x,z,strength,u.uTime.value); },
+    prepareSteps,
     prepare(win) { prepare(win); },
     mount(win,nextEpoch) {
       if (active === win && epoch === nextEpoch) return;
@@ -579,8 +628,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const weight=overview ? overviewWeight(hf,perspective) : 0;
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
-      if (perspective) rig.followShadowFitted(camera,target,48,win.terrain.height);
-      else rig.followShadow(target,Math.min(165,Math.max(15,hf*.8)));
+      if (perspective) {
+        const slice = rig.keySource === 'moon' ? 32 : 26+16*T.MathUtils.smoothstep(u.uKeyDir.value.y,.1,.28);
+        rig.followShadowFitted(camera,target,slice,win.terrain.height);
+      } else rig.followShadow(target,Math.min(170,hf*viewW/viewH*.62));
       win.terrain.update();
       win.vegetation.setQuality(state.quality);
       win.culler.update(camera,rig.key,perspective,hf,true);

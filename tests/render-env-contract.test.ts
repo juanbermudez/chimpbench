@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import * as T from 'three';
 import { createWorld } from '../src/simulation';
-import { createCuller } from '../src/render/env/cells';
+import { createCuller, sortByCell } from '../src/render/env/cells';
 import { createOccluderTable } from '../src/render/env/occluders';
 import { Owner, createSharedUniforms, biomeEffects } from '../src/render/env/shared';
 import { createRockGeometry, brokenLogGeometry, createTerrain } from '../src/render/env/terrain';
@@ -124,7 +124,15 @@ test('compressed preparation reserves before binding and releases abandoned GPU 
     assert.equal(water.mesh.material,before);
     assert.equal(tex.type,T.FloatType);
     denyWindow=false;
+    const partial = bridge.prepareSteps(win);
+    assert.equal(partial.next().done,false);
+    assert.equal(water.mesh.material,before);
+    assert.equal(tex.type,T.FloatType);
+    const index = water.mesh.geometry.index!, generation = index.version;
     bridge.prepare(win);
+    assert.equal(partial.next().done,true);
+    assert.equal(bridge.prepareSteps(win).next().done,true);
+    assert.equal(index.version,generation+1);
     const after = water.mesh.material;
     bridge.prepare(win);
     assert.notEqual(after,before);
@@ -139,6 +147,45 @@ test('compressed preparation reserves before binding and releases abandoned GPU 
     bridge.dispose();
   }
   assert.equal(rows.size,0);
+});
+
+test('sliced crown registration retains stable cell order and aligned color, transform and caster streams', () => {
+  const n=4099, culler=createCuller();
+  const g=new T.PlaneGeometry(1,1), material=new T.MeshStandardMaterial();
+  const tree=new T.InstancedMesh(g,material,n);
+  const x=new Float32Array(n), z=new Float32Array(n), crown=new Float32Array(n*4);
+  const matrix=new T.Matrix4(), rgb=new T.Color();
+  for (let i=0;i<n;i++) {
+    x[i]=i*29%157-78; z[i]=i*53%139-69;
+    tree.setMatrixAt(i,matrix.makeTranslation(x[i],i,z[i]));
+    tree.setColorAt(i,rgb.setRGB(i/n,1,0));
+    crown.set([x[i],i,z[i],2],4*i);
+  }
+  g.setAttribute('aCrown',new T.InstancedBufferAttribute(crown,4));
+  tree.castShadow=true;
+  const {order,start}=sortByCell(culler.grid,x,z,n);
+  const steps=culler.addSteps(tree,{pad:1.56});
+  let step=steps.next(), slices=0;
+  while (!step.done) {
+    assert.equal(culler.kinds.length,0);
+    slices++;
+    step=steps.next();
+  }
+  assert.ok(slices>n/512);
+  const kind=step.value;
+  assert.equal(culler.kinds.length,1);
+  assert.equal(kind.colour,tree);
+  assert.equal(kind.total,n);
+  assert.deepEqual(kind.start,start);
+  assert.ok(kind.shadow);
+  const [matrices,colors,centres]=kind.streams;
+  assert.equal(centres.shadow,kind.shadow.geometry.getAttribute('aCrown'));
+  for (let i=0;i<n;i++) {
+    assert.equal(matrices.src[16*i+13],order[i]);
+    assert.equal(colors.src[3*i],Math.fround(order[i]/n));
+    assert.equal(centres.src[4*i+1],order[i]);
+  }
+  culler.dispose(); tree.dispose(); material.dispose(); g.dispose();
 });
 
 test('all 18 camera fixtures have a locked schema, timing and camera path', () => {

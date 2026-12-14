@@ -1,8 +1,8 @@
 import * as T from 'three/webgpu';
 import {
-  Fn, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
+  Fn, If, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
   instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, storage,
-  normalWorldGeometry, positionLocal, positionGeometry, positionWorld, smoothstep,
+  normalWorldGeometry, positionLocal, positionGeometry, positionWorld, positionView, positionViewDirection, cameraProjectionMatrix, smoothstep,
   texture, textureLoad, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
 } from 'three/tsl';
 import {
@@ -11,6 +11,7 @@ import {
 } from '../env/shared';
 import { SWEEP_WIDTH, sweepDescriptor, type SweepDescriptor } from '../env/vegetation';
 import { CLUSTER_RADIUS } from '../env/fruit';
+import { runSteps } from '../env/field';
 import { casterSources } from '../env/cells';
 import type { EnvWindow } from '../env/field-env';
 import { canopyNodes } from './tsl-overview';
@@ -26,6 +27,10 @@ export function scalar(u: { value: number }) {
 // Two immutable-at-draw rows. Slots 0..23 bends, 24..31 feeding trees, 32..39
 // sight capsules, 40..47 frame state, 48..63 territory. Advance only on finish.
 export class EnvHistory {
+  strategy?: {
+    sky: V3; floor: V3; flash: V3; reflection: F;
+    visibility(p: V3, normal: V3): F;
+  };
   readonly data = new Float32Array(64 * 2 * 4);
   readonly map = new T.DataTexture(this.data, 64, 2, T.RGBAFormat, T.FloatType);
   readonly vp = uniform(new T.Matrix4());
@@ -134,6 +139,7 @@ fn envThin(rows: texture_2d<f32>, c: vec3f, r: f32, h: f32, kind: f32,
   let lens=textureLoad(rows,vec2i(44,row),0);
   let lk=textureLoad(rows,vec2i(45,row),0);
   let ortho=view.w>.5;
+  if (ortho && kind==1. && params.z<.5 && cam.w==0. && lens.w==0.) { return 1.; }
   let dl=length((clip.xy/max(clip.w,.0001)-lens.xy)*vec2f(lk.x,1))/max(lens.z,.0001);
   let hole=(1.-smoothstep(.75,1.,dl))*smoothstep(lk.y-1.,lk.y+1.5,c.y)*lens.w;
   if(kind==2.) { return 1.-smoothstep(.1,.8,max(fade,hole)); }
@@ -168,7 +174,7 @@ fn envThin(rows: texture_2d<f32>, c: vec3f, r: f32, h: f32, kind: f32,
   }
   if(kind==0.) { return 1.-smoothstep(.1,.9,f); }
   let hash=.1+.75*fract(sin(dot(c,vec3f(12.9898,78.233,37.719)))*43758.5453);
-  return smoothstep(hash-.12,hash+.12,1.-max(max(fade,hole),max(f,smoothstep(.1,.9,cap))));
+  return smoothstep(hash-.12,hash+.12,1.-max(hole,max(f,smoothstep(.1,.9,cap))));
 }`);
 
 // Explicit bilinear loads keep the two window maps samplerless even on
@@ -269,7 +275,7 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
   const addr = slot.max(0).mod(4096);
   const texel = ivec2(TSLInt(addr.mod(64)),TSLInt(addr.div(64)));
   const fade = !shadow && o.fade ? textureLoad(u.uFade.value,texel) : vec4(0);
-  const crown = o.wind === 'crown' ? attribute('aCrown','vec4') : vec4(0);
+  const crown = g.hasAttribute('aCrown') && (o.foliage || o.wind === 'crown') ? attribute('aCrown','vec4') : vec4(0);
   const packed = crown.w.negate().max(0), q = packed.mod(4096);
   const radius = crown.w.lessThan(0).select(q.mul(4).div(q.negate().add(4095).max(.001)),crown.w).max(.1);
   const feedSlot = crown.w.lessThan(0).select(packed.div(4096).floor(),float(-1));
@@ -347,6 +353,7 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
 export const territoryGlow = wgslFn(`
 fn envTerritory(rows: texture_2d<f32>, p: vec2f, overview: f32, px: f32) -> vec3f {
   let t=textureLoad(rows,vec2i(47,0),0);
+  if(t.x<.5 || (t.y==0. && overview==0.)) { return vec3f(0); }
   var glow=vec3f(0);
   var overlap=vec3f(0);
   var inside=0.;
@@ -387,10 +394,16 @@ export function rainSlope(atlas: T.Texture, u: SharedUniforms, q: V2) {
     const gain = w.mul(.35).mul(a.r).mul(w.mul(.8).add(.2).sub(age).clamp()).mul(front.mul(Math.PI).sin());
     slope = slope.add(vec2(a.g,a.b).mul(255).sub(128).div(127).clamp(-1,1).mul(gain));
   }
-  return slope.mul(smoothstep(2,6,dx.length().max(dy.length()).mul(256)).oneMinus());
+  const sum = slope;
+  return Fn(() => {
+    const v = vec2(0).toVar();
+    const weight = smoothstep(2,6,dx.length().max(dy.length()).mul(256)).oneMinus();
+    If(rain.greaterThan(0).and(weight.greaterThan(0)),()=>{ v.assign(sum.mul(weight)); });
+    return v;
+  })();
 }
 
-function hexTile(q: V2) {
+function hexTile(q: V2, footprintDx: V2, footprintDy: V2) {
   const sk = vec2(q.x,q.y.mul(1.15470054).sub(q.x.mul(.57735027))).mul(3.4641016);
   const t = sk.fract(), z = t.x.add(t.y).oneMinus(), s = z.lessThanEqual(0).select(float(1),float(0)), sign = s.mul(2).sub(1);
   const w = vec3(z.negate().mul(sign),s.sub(t.y.mul(sign)),s.sub(t.x.mul(sign))).max(0).pow(5);
@@ -400,19 +413,33 @@ function hexTile(q: V2) {
     return vec2(x.dot(vec2(127.1,311.7)),x.dot(vec2(269.5,183.3))).sin().mul(43758.5453).fract();
   };
   const x = hash(vec2(s)), y = hash(vec2(s,s.oneMinus())), z0 = hash(vec2(s.oneMinus(),s));
-  const dx = dFdx(q), dy = dFdy(q);
+  // Reuse the footprint gradients evaluated before the nonuniform fine-detail branch.
+  const dx = footprintDx.mul(2), dy = footprintDy.mul(2);
   return (map: T.Texture, p: V2) => texture(map,p.add(x)).grad(dx,dy).mul(a.x)
     .add(texture(map,p.add(y)).grad(dx,dy).mul(a.y)).add(texture(map,p.add(z0)).grad(dx,dy).mul(a.z));
 }
 
-function groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms) {
+function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms) {
   const p = positionWorld, ray = cameraPosition.sub(p), dist = ray.length(), n = normalWorldGeometry;
-  const gd = groundAt(u,p.xz), q = p.xz.div(LITTER_TILE), hex = hexTile(q);
-  const h = hex(o.normal,q), detail = smoothstep(16,38,dist).oneMinus();
+  const gd = groundAt(u,p.xz), q = p.xz.div(LITTER_TILE);
+  const dx = dFdx(q), dy = dFdy(q);
+  const hex = hexTile(q,dx,dy);
+  const major = dx.dot(dx).max(dy.dot(dy)).sqrt().max(1e-8);
+  const footprint = dx.x.mul(dy.y).sub(dx.y.mul(dy.x)).abs().mul((o.albedo.image as { width: number }).width).div(major);
+  const fine = smoothstep(12,28,footprint).oneMinus();
+  const mean = uniform(o.mean);
+  const filtered = Fn(() => {
+    const h = vec4(.5,.5,1,mean.w).toVar(), albedo = mean.xyz.toVar();
+    If(fine.greaterThan(0),()=>{
+      h.assign(mix(h,hex(o.normal,q),fine));
+      const relief = h.a.sub(.5).mul(.012/LITTER_TILE).mul(smoothstep(2.5,4,dist).oneMinus()).mul(uniform(u.uBiome.value).y);
+      albedo.assign(mix(albedo,hex(o.albedo,q.sub(ray.xz.div(dist.max(.001)).mul(relief))).rgb,fine));
+    });
+    return mat4(h,vec4(albedo,1),vec4(0),vec4(0));
+  })();
+  const h = filtered.mul(vec4(1,0,0,0)), albedo = filtered.mul(vec4(0,1,0,0));
   const biome = uniform(u.uBiome.value);
-  const offset = h.a.sub(.5).mul(.012/LITTER_TILE).mul(smoothstep(2.5,4,dist).oneMinus()).mul(biome.y);
-  const albedo = hex(o.albedo,q.add(ray.xz.div(dist.max(.001)).mul(offset)));
-  const litter = mix(albedo.rgb,texture(o.albedo,p.xz.div(6.1).add(.37)).rgb,.4);
+  const litter = mix(albedo.rgb,texture(o.albedo,p.xz.div(6.1).add(.37)).bias(float(1)).rgb,.4);
   const noise = (k: number) => texture(u.uNoise.value,p.xz.mul(k));
   const a = noise(.011), b = noise(.057), c = noise(.23), slope = n.y.oneMinus();
   const mask = smoothstep(.5,.72,a.g.mul(.65).add(b.r.mul(.35)).add(gd.b.sub(.5).mul(-.25)));
@@ -420,33 +447,55 @@ function groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms) 
   const soil = mix(vec3(.11,.075,.05),vec3(.19,.13,.08),c.a);
   const mud = mix(vec3(.024,.018,.011),vec3(.046,.034,.02),c.r);
   const rock = mix(vec3(.20,.20,.17),vec3(.32,.31,.26),c.g);
-  const breakup = vec3(a.g,b.b,c.a).sub(.5).dot(vec3(.18,.31,.51)), leaves = h.a.sub(o.mean.w).mul(detail);
+  const breakup = vec3(a.g,b.b,c.a).sub(.5).dot(vec3(.18,.31,.51)), leaves = h.a.sub(o.mean.w).mul(fine);
   const encroach = leaves.mul(.46).add(breakup.mul(.43)).mul(biome.y);
   const feather = leaves.mul(.55).add(breakup.mul(.35)).add(encroach).mul(gd.g).mul(gd.g.oneMinus()).mul(4);
   const trail = smoothstep(.08,.8,gd.g.add(c.r.sub(.5).mul(.35)).sub(feather));
-  const bank = smoothstep(.3,.8,gd.r.add(b.g.sub(.5).mul(.3)).add(a.r.sub(.5).mul(.22).mul(gd.r))
+  const mudEdge = smoothstep(.3,.8,gd.r.add(b.g.sub(.5).mul(.3)).add(a.r.sub(.5).mul(.22).mul(gd.r))
     .sub(encroach.mul(gd.r).mul(gd.r.oneMinus()).mul(3)));
   const stone = smoothstep(.42,.7,slope.add(b.r.sub(.5).mul(.25))).mul(gd.a.oneMinus());
-  const base = mix(mix(mix(vec4(1,0,0,0),vec4(0,1,0,0),mask.mul(.85)),vec4(0,0,1,0),trail.mul(.9)),vec4(0,0,0,1),bank);
+  const bank = mudEdge.mul(mix(float(1),smoothstep(.32,.62,b.r.add(breakup.mul(.3))),smoothstep(.85,.98,gd.r).oneMinus().mul(.7)));
+  const fringe = smoothstep(.2,.5,gd.r).mul(.6).mul(smoothstep(.6,.9,gd.r).oneMinus());
+  const valley = gd.a.mul(.45).mul(gd.r.oneMinus()).mul(smoothstep(.1,.35,slope.add(b.g.mul(.2))));
+  yield;
+  const mossLayer = vec4(0,1,0,0);
+  const cover = mix(mix(vec4(1,0,0,0),mossLayer,mask.mul(.85)),vec4(0,0,1,0),trail.mul(.9));
+  const base = mix(mix(mix(cover,mossLayer,fringe),vec4(0,0,0,1),bank),mossLayer,valley);
+  const mossK = mix(mix(cover.y,float(.8),fringe).mul(bank.oneMinus()),float(.85),valley);
   const score = base.add(vec4(h.a,c.b.mul(.6).add(h.a.oneMinus().mul(.4)),c.a,c.r.mul(.35)).mul(.35));
   const peak = score.x.max(score.y).max(score.z).max(score.w);
   const weights = base.mul(score.sub(peak).add(.2).max(0));
   const w = weights.div(weights.dot(vec4(1)).max(.00001));
-  const splat = litter.mul(w.x).add(moss.mul(w.y)).add(soil.mul(w.z)).add(mud.mul(w.w));
+  const splat = litter.mul(w.x).mul(b.b.mul(.25).add(.85)).add(moss.mul(w.y).mul(mossK.div(base.y.max(1e-6)))).add(soil.mul(w.z)).add(mud.mul(w.w));
   const under = smoothstep(WATER_LEVEL-.05,WATER_LEVEL+.02,p.y).oneMinus();
   const damp = scalar(u.uWet).max(gd.a.mul(smoothstep(.45,.9,gd.r)).mul(biome.z));
   const puddle = damp.mul(smoothstep(.62,.72,a.b.mul(.8).add(gd.g.mul(.25)).add(gd.r.mul(.2))
     .add(biome.z.mul(breakup.mul(.22).sub(leaves.mul(.18)))))).mul(smoothstep(.05,.15,slope).oneMinus()).mul(under.mul(biome.z).oneMinus());
-  const root = attribute('aGroundAO','float'), contact = stamp(u,p.xz).max(root.mul(.3));
-  const silt = mix(vec3(.09,.075,.05),vec3(.13,.11,.075),c.g);
-  const caustic = texture(u.uNoise.value,p.xz.mul(.65).add(scalar(u.uTime).mul(.035))).g.sub(.5).abs().mul(-28).exp();
-  const color = mix(mix(splat,rock,stone),silt,under.mul(.9)).mul(damp.mul(-.4).add(1))
-    .mul(puddle.mul(-.45).add(1)).mul(contact.mul(-.58).add(1)).mul(caustic.mul(under).mul(biome.z).mul(.42).add(1));
-  const layer = (k: number, offset: number) => texture(o.normal,p.xz.div(k).add(offset)).xy.mul(2).sub(1);
-  const dn = h.xy.mul(2).sub(1).add(layer(.6,.21).mul(.6)).add(layer(.17,.63).mul(.35))
-    .mul(puddle.oneMinus()).mul(detail).mul(.48).add(rainSlope(o.rainAtlas,u,p.xz.div(4)).mul(puddle));
-  const normal = n.add(vec3(dn.x,0,dn.y)).normalize();
-  return { color, normal, rough: mix(damp.mul(-.28).add(.92),float(.12),puddle), ao: root.mul(-.52).add(1) };
+  const root = attribute('aGroundAO','float').clamp().mul(under.oneMinus()), contact = stamp(u,p.xz).max(root.mul(.3));
+  const silt = mix(vec3(.09,.075,.05),vec3(.13,.11,.075),c.g).mul(smoothstep(.55,.75,c.r).mul(.5).add(.75));
+  const color = mix(mix(splat,rock,stone),silt,under.mul(.9)).mul(scalar(u.uWet).mul(-.3).add(1))
+    .mul(puddle.mul(-.45).add(1)).mul(contact.mul(-.58).add(1));
+  yield;
+  const time = scalar(u.uTime), cp = p.xz.mul(.55), depth = p.y.negate().add(WATER_LEVEL);
+  const shallow = smoothstep(0,.06,depth).mul(smoothstep(.25,.7,depth).oneMinus());
+  const c1 = texture(u.uNoise.value,cp.add(vec2(.021,.013).mul(time))).r;
+  const c2 = texture(u.uNoise.value,cp.mul(1.3).sub(vec2(.017,-.02).mul(time)).add(.5)).g;
+  const caustic = c1.sub(c2).abs().oneMinus().pow(12).mul(shallow).mul(under)
+    .mul(uniform(u.uKeyDir.value).y.max(0)).mul(1.6);
+  const layer = (k: number, offset: number) => texture(o.normal,p.xz.div(k).add(offset))
+    .grad(dx.mul(2*LITTER_TILE/k),dy.mul(2*LITTER_TILE/k)).xy.mul(2).sub(1);
+  const dn = Fn(() => {
+    const d = h.xy.mul(2).sub(1).toVar();
+    const near = fine.mul(smoothstep(6,12,dist).oneMinus());
+    const grit = fine.mul(smoothstep(2.5,4,dist).oneMinus());
+    If(near.greaterThan(.01),()=>{ d.addAssign(layer(.6,.21).mul(.6).mul(near)); });
+    If(grit.greaterThan(.01),()=>{ d.addAssign(layer(.17,.63).mul(.35).mul(grit)); });
+    return d.mul(puddle.oneMinus()).mul(w.dot(vec4(1,.65,.5,.4))).mul(.85);
+  })();
+  const rain = rainSlope(o.rainAtlas,u,p.xz.div(4)).mul(puddle);
+  const normal = n.add(vec3(dn.x,0,dn.y.negate())).normalize().add(vec3(rain.x,0,rain.y)).normalize();
+  const rough = w.dot(vec4(.95,.9,.95,.86)).add(h.b.oneMinus().mul(.10).mul(scalar(u.uSpecularAA)));
+  return { color, normal, caustic, puddle, rough: mix(mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao: root.mul(-.5).add(1) };
 }
 
 // Two largest projection planes. The same gradients feed albedo and normal.
@@ -457,10 +506,40 @@ function biplanar(p: V3, n: V3, map: T.Texture) {
   return tap(p.yz).mul(t.x).add(tap(p.zx).mul(t.y)).add(tap(p.xy).mul(t.z));
 }
 
+type LightTerms = { directDiffuse: V3; directSpecular: V3; indirectDiffuse: V3; indirectSpecular: V3 };
+
+/** r186 finishes the four light sums in indirect(), before combining them
+ * into outgoingLight. Match GL lights_fragment_end at that boundary. */
+export function adjustLighting(m: T.MeshStandardNodeMaterial, apply: (light: LightTerms) => void) {
+  // r186 specializes positionViewDirection for the first camera that
+  // compiles this material, but reuses its program on ortho/orbit switches.
+  // Select the eye ray from the live projection before DFG, GGX and PMREM.
+  const variants = m.setupVariants.bind(m);
+  m.setupVariants = builder => {
+    variants(builder);
+    positionViewDirection.assign(cameraProjectionMatrix.mul(vec4(0,0,0,1)).w.equal(1)
+      .select(vec3(0,0,1),positionView.negate().normalize()));
+  };
+  const setup = m.setupLightingModel.bind(m);
+  m.setupLightingModel = () => {
+    const model = setup(), indirect = model.indirect.bind(model);
+    model.indirect = builder => {
+      indirect(builder);
+      apply((builder.context as { reflectedLight: LightTerms }).reflectedLight);
+    };
+    return model;
+  };
+}
+
 export const surfaceNormals = new WeakMap<T.MeshStandardNodeMaterial,V3>();
 
 export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
                                 history: EnvHistory, owner: Owner, outputs?: SceneOutputs) {
+  return runSteps(surfaceSteps(mesh,src,u,history,owner,outputs));
+}
+
+function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
+                       history: EnvHistory, owner: Owner, outputs?: SceneOutputs) {
   const shadow = !!mesh.userData.shadowOnly, o = surfaceOptions.get(src) ?? {};
   const m = owner.own(new T.MeshStandardNodeMaterial({
     side: src.side, vertexColors: src.vertexColors, roughness: src.roughness ?? .9,
@@ -468,12 +547,22 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
     alphaTest: src.alphaTest, opacity: src.opacity,
   }));
   const v = positions(mesh,u,history,o,shadow), sweep = sweepDescriptor(mesh.geometry);
+  // Median of GL's four alpha-to-coverage thresholds (k-phase)/4.
+  // Use the full phase range for a single-sample shadow caster.
+  const crownCard = o.wind === 'crown' && !!src.map;
+  const phase = crownCard ? varying(attribute('normal','vec3').dot(vec3(2.3,5.1,7.7))
+    .add(v.localCenter.dot(vec3(.37,.57,.81))).fract()).setInterpolation('flat') : null;
   m.positionNode = v.position;
   if (shadow) {
-    if (src.alphaTest && src.map) { m.map = src.map; m.alphaTest = src.alphaTest; }
+    // r186 copies alphaTest but not alphaTestNode into the depth override.
+    if (phase && src.map) {
+      m.colorNode = vec4(0,0,0,texture(src.map,uv()).a.add(phase).greaterThanEqual(1).select(1,0));
+      m.alphaTest = .5;
+    } else if (src.alphaTest && src.map) m.map = src.map;
     return m;
   }
 
+  yield;
   const p = positionWorld, gd = groundAt(u,p.xz), wet = scalar(u.uWet).mul(o.wet ?? 0);
   const altitude = p.y.sub(o.ground ? p.y : heightAt(u,p.xz));
   const sky = smoothstep(2,17,altitude).oneMinus()
@@ -485,7 +574,9 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
     const length = varying(v.axial) as F;
     coord = bark.x.greaterThan(0).select(vec2(coord.x.mul(bark.x),coord.y.mul(length).add(bark.y).mul(.32)),coord);
   }
-  const tex = src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map) : texture(src.map,coord)) : vec4(1);
+  // Prefilter the sub-pixel patterns at the reconstruction footprint.
+  const tex = src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
+    : texture(src.map,coord).bias(float(phase ? .75 : o.bark ? 1.25 : .5))) : vec4(1);
   const base = tex.rgb.mul(uniform(src.color ?? new T.Color()));
   // r186 setupDiffuseColor multiplies colorNode by vertexColor and instanceColor
   // in working space. Start the GL color_fragment layers from that product so
@@ -495,10 +586,24 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
     ((src.vertexColors && mesh.geometry.hasAttribute('color')) || (instanced.isInstancedMesh && !!instanced.instanceColor));
   let color: V3 = tintFirst ? diffuseColor.rgb : base;
   let rough: F = float(src.roughness ?? .9).mul(wet.mul(-.52).add(1));
+  // One depth sample selects a whole clump. In perspective bias the
+  // median toward the interior by 1/5 sample to leave pinholes open.
+  const threshold = phase ? phase.mul(-.25).add(.625).add(uniform(u.uKeepView.value).w.oneMinus().mul(.05))
+    : float(src.alphaTest);
+  if (phase) m.alphaTestNode = threshold;
+  let shell: F = float(1), puddle: F = float(0);
+  let macroNormal = n;
+  let leafLight: V3 = vec3(0);
   let glow: V3 = vec3(0), opacity: F = tex.a, ao: F = float(1);
+  if (src.map && !phase && (o.a2c || o.foliage)) {
+    const st = coord.mul((src.map.image as { width: number } | null)?.width ?? 1);
+    const x = dFdx(st), y = dFdy(st);
+    opacity = opacity.mul(x.dot(x).max(y.dot(y)).max(1).log2().mul(.11).add(1));
+  }
   if (o.litter) {
-    const g = groundNodes(o.litter,u);
-    color = g.color; n = g.normal; rough = g.rough; ao = g.ao;
+    const g = yield* groundNodes(o.litter,u);
+    color = g.color; n = g.normal; rough = g.rough; ao = g.ao; puddle = g.puddle;
+    glow = color.mul(uniform(u.uKeyColor.value)).mul(g.caustic).mul(sky).mul(cloudShade(u,p.xz));
   } else if (o.ring !== undefined || o.overview) {
     const c = canopyNodes(u,o);
     color = c.color; opacity = c.opacity; n = c.normal;
@@ -537,7 +642,9 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
       color = mix(color,vec3(.16,.24,.07).mul(lichen.mul(.6).add(.7)),moss.mul(o.moss ?? 0));
     }
     if (src.normalMap) {
-      const nm = (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord)).xy.mul(2).sub(1);
+      const sample = o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord).bias(float(1));
+      const nm = sample.xy.mul(2).sub(1).mul(smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
+      if (o.bark) rough = rough.add(sample.a.oneMinus().mul(.13));
       const axis = n.cross(vec3(.001,1,0)).normalize();
       n = n.add(axis.mul(nm.x.mul(.52))).add(n.cross(axis).mul(nm.y.mul(.52))).normalize();
     }
@@ -553,8 +660,13 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
         const host = varying(v.fade.a) as F;
         opacity = opacity.mul(overhead.mul(host).oneMinus());
       }
-      const radial = p.sub(v.crown.xyz).normalize();
-      n = mix(n,radial,.72).normalize();
+      const radial = p.sub(v.crown.xyz).div(v.radius);
+      const shellDepth = varying(radial.mul(vec3(1,1.4,1)).length());
+      shell = smoothstep(.25,1,shellDepth).mul(.62).add(.38);
+      const shifted = radial.add(vec3(0,.35,0));
+      const outward = shifted.dot(shifted).greaterThan(1e-12).select(shifted,normalWorldGeometry).normalize();
+      n = varying(mix(normalWorldGeometry,outward,.82).normalize()).normalize();
+      macroNormal = n;
       if (o.crop) {
         // Match vegetation.ts: one crop texel per clump, stronger on the
         // sunward shell. Preserve the shaded leaf's contribution to luminance.
@@ -586,13 +698,22 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
       const back = light.dot(view).negate().max(0).pow(3).mul(.9);
       const thin = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
       const tint = mix(vec3(1),vec3(1.10,1.07,.68),blend);
-      ao = radial.y.mul(.2).add(.8);
-      const scatter = tint.mul(back).add(wrap).mul(thin).mul(cloudShade(u,p.xz));
-      const rim = mix(vec3(back.add(wrap)),scatter,uniform(u.uBiome.value).x);
-      glow = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(rim).mul(ao).mul(light.y.max(0)).mul(perspective);
+
+      // Use the same filtered key visibility as the front face. The
+      // renderer supplies a scalar for the opaque shadow atlas.
+      const shadowFactor = float(1).toVar();
+      // r186's declaration omits the visibility argument to this hook.
+      m.receivedShadowNode = ((visibility: F) => shadowFactor.assign(visibility)) as unknown as () => F;
+      const visible = cloudShade(u,p.xz).mul(shadowFactor);
+      const transmitted = tint.mul(back).add(wrap).mul(thin).mul(visible);
+      const rim = mix(vec3(back.add(wrap)),transmitted,uniform(u.uBiome.value).x);
+      leafLight = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(rim).mul(shell).mul(light.y.max(0)).mul(perspective);
       const beads = texture(u.uNoise.value,coord.mul(12)).b;
-      const glint = light.add(view).normalize().dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
-      glow = glow.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
+      const half = light.add(view);
+      // Opposing directions have no half-vector and should produce no glint.
+      const h = half.dot(half).greaterThan(1e-12).select(half,n.negate()).normalize();
+      const glint = h.dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
+      leafLight = leafLight.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
     }
     if (o.fade === 'wood') {
       const fade = varying(v.slot.greaterThanEqual(4096).select(v.fade.g.max(v.fade.b),v.fade.g));
@@ -604,19 +725,54 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
       m.alphaTest = .5;
     }
   }
+  yield;
+  let overlay: V3 = vec3(0);
   if (o.ground || o.territory || o.overview) {
     const territory = territoryGlow(texture(history.map),p.xz,o.overview ? scalar(o.overview.weight) : float(0),dFdx(p.xz).length()) as V3;
-    glow = glow.add(territory.mul(o.territory ? .32 : 1));
+    overlay = o.territory ? territory.mul(diffuseColor.rgb).mul(.9) : territory;
+    glow = glow.add(overlay);
   }
-  if (o.cloud) color = color.mul(cloudShade(u,p.xz));
-  if (o.forestAO) {
-    ao = ao.mul(sky.mul(.68).add(.32));
-    const bounce = uniform(u.uCanopyBounce.value);
-    glow = glow.add(diffuseColor.rgb.mul(bounce.xyz.mul(bounce.w).mul(sky.oneMinus()).add(uniform(u.uFill.value))));
-  }
+  const cloud = o.cloud ? cloudShade(u,p.xz) : float(1);
+  const bounce = uniform(u.uCanopyBounce.value);
+  const tint = o.fade !== 'wood' || o.stone ? vec3(1) : o.log ? vec3(.94,.76,.91) : vec3(2.25,1.18,1.48);
+  const localCover = smoothstep(.15,.7,gd.b).mul(smoothstep(2,17,altitude).oneMinus());
+  const fill = uniform(u.uFill.value).rgb;
+  adjustLighting(m, l => {
+    if (o.forestAO) {
+      l.indirectDiffuse.mulAssign(sky);
+      l.indirectSpecular.mulAssign(sky.mul(sky));
+      l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint));
+    }
+    l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(fill));
+    if (o.cloud) {
+      l.directDiffuse.mulAssign(cloud);
+      l.directSpecular.mulAssign(cloud);
+    }
+    if (o.foliage) {
+      l.indirectDiffuse.mulAssign(shell);
+      l.directDiffuse.mulAssign(shell.mul(.45).add(.55));
+      // Emissive is evaluated before the shadow receiver in r186. Accumulate
+      // transmission only after direct(), when the filtered mask is live.
+      l.directDiffuse.addAssign(leafLight);
+    }
+    if (o.ground) {
+      const damp = scalar(u.uWet);
+      l.directSpecular.assign(l.directSpecular.mul(mix(float(1),sky,puddle.max(damp))).min(.35));
+      l.indirectSpecular.mulAssign(damp.mul(.75).mul(puddle.oneMinus()).mul(-.35).add(1));
+      If(puddle.greaterThan(.5).and(uniform(u.uBiome.value).z.greaterThan(0)),()=>{
+        const r = cameraViewMatrix.transpose().mul(vec4(positionViewDirection.negate(),0)).xyz.reflect(n);
+        const hit = p.xz.add(r.xz.mul(float(25).div(r.y.max(.15))));
+        const q = hit.sub(uniform(u.uOrigin.value)).abs();
+        const gap = smoothstep(.15,.45,r.y).mul(smoothstep(0,16,q.x.max(q.y).negate().add(GROUND_HALF)))
+          .mul(smoothstep(.07,.72,groundAt(u,hit).b).oneMinus());
+        const mirror = mix(vec3(.14,.23,.10),vec3(1.15),gap);
+        l.indirectSpecular.mulAssign(mix(vec3(1),mirror,smoothstep(.5,.95,puddle)));
+      });
+    }
+  });
   if (u.uBiome.effects.specularAA) rough = rough.pow(2).add(dFdx(n).length().add(dFdy(n).length()).mul(.12).min(.22)).sqrt().min(1);
   if (outputs) {
-    const edge = opacity.sub(src.alphaTest).abs().lessThan(.14);
+    const edge = opacity.sub(threshold).abs().lessThan(.14);
     const interior = o.wind ? .35 : .12;
     m.mrtNode = outputs({ previousWorldPosition: v.prev,
       reactive: o.foliage || o.a2c ? edge.select(float(.55),float(interior)) : 0 }) as T.MRTNode;
@@ -632,24 +788,72 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
   }
   m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz.normalize();
   m.roughnessNode = rough;
-  m.aoNode = ao;
+  if (o.ground) m.aoNode = ao;
   m.emissiveNode = glow;
+
+  // In the strategy view the canopy is a diffuse layer. Preserve shell
+  // occlusion, key PCF, weather, tint and overlays, but don't integrate a
+  // per-leaf microfacet lobe and two CubeUV lookups behind every cutout.
+  const strategy = history.strategy;
+  if (strategy && (o.foliage || o.fade === 'wood' || o.ground || o.ring !== undefined)) {
+    const lit = m.setupLighting.bind(m);
+    const eye = cameraProjectionMatrix.mul(vec4(0,0,0,1)).w;
+    if (!o.foliage) macroNormal = n;
+    m.setupLighting = builder => {
+      const physical = lit(builder) as V3;
+      return Fn(() => {
+        const result = vec3(0).toVar();
+        If(eye.equal(1),()=>{
+          const v = macroNormal;
+          let hemi = mix(strategy.floor,strategy.sky,v.y.mul(.5).add(.5));
+          if (o.forestAO) {
+            hemi = hemi.mul(sky).add(bounce.rgb.mul(bounce.w).mul(localCover).mul(tint));
+          }
+          const ambient = hemi.add(fill).mul(shell).mul(ao);
+          const sunlight = v.dot(uniform(u.uKeyDir.value)).max(0).mul(3.4/Math.PI)
+            .mul(strategy.visibility(p,v)).mul(shell.mul(.45).add(.55));
+          const direct = uniform(u.uKeyColor.value).mul(sunlight).add(strategy.flash);
+          // Rough dielectrics still return a broad sky lobe and a
+          // low-contrast sun highlight. Attenuate both below the canopy.
+          const skyVis = o.forestAO ? sky.mul(sky) : float(1);
+          const reflected = strategy.reflection.mul(skyVis).mul(v.y.mul(.3).add(.7));
+          const specular = direct.mul(.012).add(reflected);
+          result.assign(diffuseColor.rgb.mul(ambient.add(direct)).add(specular).add(o.foliage ? overlay : glow));
+        }).Else(()=>{
+          if (crownCard) {
+            // Resolve the sub-pixel sun/shade mix toward the whole crown
+            // as individual leaves disappear. An upward ray sees more sky
+            // through the gaps. Keep the species colour and the live sky.
+            const ray = p.sub(cameraPosition);
+            const gaps = smoothstep(-.1,.25,ray.normalize().y);
+            const cluster = strategy.sky.mul(vec3(.085,.13,.055)).mul(gaps.add(1));
+            const share = smoothstep(5,22,ray.length()).mul(.35);
+            result.assign(mix(physical,cluster.add(overlay),share));
+          } else result.assign(physical);
+        });
+        return result;
+      })();
+    };
+  }
   return m;
 }
 
-export function installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs) {
+export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs) {
+  const meshes: T.Mesh[] = [];
   const originals = new Map<T.Mesh, T.MeshStandardMaterial>();
   for (const group of [win.terrain.group,win.vegetation.group]) group.traverse(obj => {
-    if (obj instanceof T.Mesh && !obj.userData.shadowOnly && obj.material.isMeshStandardMaterial) originals.set(obj,obj.material);
-  });
-  for (const group of [win.terrain.group,win.vegetation.group]) group.traverse(obj => {
     if (!(obj instanceof T.Mesh)) return;
+    meshes.push(obj);
+    if (!obj.userData.shadowOnly && obj.material.isMeshStandardMaterial) originals.set(obj,obj.material);
+  });
+  for (const obj of meshes) {
     const src = originals.get(casterSources.get(obj) ?? obj);
-    if (!src) return;
+    if (!src) continue;
     if (obj.userData.shadowOnly) {
       obj.layers.set(1);
       obj.onBeforeRender = obj.onAfterRender = () => {};
     }
-    obj.material = surfaceMaterial(obj,src,u,history,win.owner,outputs);
-  });
+    obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
+    yield;
+  }
 }

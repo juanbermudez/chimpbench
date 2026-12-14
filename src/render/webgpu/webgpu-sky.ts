@@ -76,6 +76,9 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
     sky.frustumCulled = false;
     sky.renderOrder = -10;
     sky.showSunDisc.value = probe ? 0 : 1;
+    // SkyMesh multiplies its speed by three's clock (seconds); the shared
+    // sky uses simulation elapsed milliseconds, including pause and replay.
+    sky.cloudSpeed.onRenderUpdate(frame=>frame.time>0 ? x.cloudSpeed.value*x.time.value/frame.time : 0);
     const base = sky.material.colorNode as T.Node<'vec4'>;
     const dir = positionWorld.sub(cameraPosition).normalize();
     const night = scalar(x.uNight), moon = scalar(x.uMoonLight);
@@ -132,7 +135,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
         sky.rayleigh.value = x.rayleigh.value; sky.turbidity.value = x.turbidity.value;
         sky.mieCoefficient.value = x.mieCoefficient.value; sky.mieDirectionalG.value = x.mieDirectionalG.value;
         sky.cloudCoverage.value = x.cloudCoverage.value; sky.cloudDensity.value = x.cloudDensity.value;
-        sky.cloudSpeed.value = x.cloudSpeed.value; sky.cloudElevation.value = x.cloudElevation.value;
+        sky.cloudElevation.value = x.cloudElevation.value;
       }
     },
     refresh(gpu: T.WebGPURenderer, frame: EnvFrame, cut: boolean) {
