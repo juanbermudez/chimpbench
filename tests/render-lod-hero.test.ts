@@ -1,0 +1,292 @@
+// Wave C1, the hero orbit fix: one animal in the world is drawn with the hero mesh, and the hero carries no full-body
+// shell layers. The rules are tested alone (pickHero, selectLod, packShells, heroLevelHeld) and then on the layer itself,
+// headless, with the committed hero asset: a close group never draws two hero meshes, and an orbit on one animal
+// submits the hero's triangles and nothing on top of them (GP-5).
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import type * as THREE from 'three';
+import {
+  HERO_ENTER_PX, HERO_EXIT_PX, HERO_STEAL, HERO_STEAL_S, LOD_FADE,
+  advanceLod, createHeroPick, heroLevelHeld, packShells, pickHero, selectLod, shellBuffer,
+} from '../src/render/creatures';
+import { createStage, type Stage } from './helpers/creature-stage';
+
+// The layer asks for the sculpted hero as soon as it is built. Serve the committed file to it.
+const HERO_GLB = readFileSync(new URL('../public/models/chimp-hero-adult.glb', import.meta.url));
+const realFetch = globalThis.fetch;
+globalThis.fetch = (async (input: unknown, init?: unknown) => {
+  const url = String(input);
+  if (url.endsWith('models/chimp-hero-adult.glb')) return new Response(new Uint8Array(HERO_GLB), { status: 200 });
+  return realFetch(input as Parameters<typeof fetch>[0], init as Parameters<typeof fetch>[1]);
+}) as typeof fetch;
+
+type Candidate = { id: number; visible: boolean; px: number; lod: number };
+const animal = (id: number, px: number, lod = 0, visible = true): Candidate => ({ id, visible, px, lod });
+
+test('the published thresholds are the ones the level rule uses', () => {
+  assert.deepEqual([HERO_ENTER_PX, HERO_EXIT_PX, HERO_STEAL, HERO_STEAL_S], [420, 380, 1.25, 0.5]);
+  assert.equal(selectLod(HERO_ENTER_PX + 1, 0, 15), 3);
+  assert.equal(selectLod(HERO_ENTER_PX, 0, 15), 0, 'entry is above the threshold, not at it');
+  assert.equal(selectLod(HERO_EXIT_PX, 3, 15), 3, 'a hero keeps the level down to the exit size');
+  assert.equal(selectLod(HERO_EXIT_PX - 1, 3, 15), 0);
+});
+
+test('selectLod: the fourth argument caps an animal at level 0 and changes nothing else', () => {
+  let capped = 0;
+  for (const ready of [0, 1, 2, 3, 9, 11, 15]) {
+    for (let previous = 0; previous < 4; previous++) {
+      for (let px = 0; px <= 900; px += 2.5) {
+        const before = selectLod(px, previous, ready), allowed = selectLod(px, previous, ready, true), held = selectLod(px, previous, ready, false);
+        assert.equal(allowed, before, `allowHero true is the three-argument rule (px ${px}, from ${previous}, ready ${ready})`);
+        assert.equal(held, before === 3 ? 0 : before, `allowHero false only turns the hero level into level 0 (px ${px}, from ${previous}, ready ${ready})`);
+        if (before === 3) capped++;
+      }
+    }
+  }
+  assert.ok(capped > 500, `the sweep reaches the hero level (${capped} cases)`);
+});
+
+test('pickHero: followed animal, then selected animal, then the largest on screen', () => {
+  const crowd = [animal(7, 500), animal(3, 640), animal(9, 640), animal(4, 450)];
+  assert.equal(pickHero(createHeroPick(), [], -1, -1, 1 / 60), -1, 'nothing on screen, no hero');
+  assert.equal(pickHero(createHeroPick(), crowd, -1, -1, 1 / 60), 3, 'the largest, and the lower id on a tie');
+  assert.equal(pickHero(createHeroPick(), crowd, -1, 4, 1 / 60), 4, 'the selected animal before a larger neighbour');
+  assert.equal(pickHero(createHeroPick(), crowd, 7, 4, 1 / 60), 7, 'the followed animal before the selected one');
+  assert.equal(pickHero(createHeroPick(), crowd, 99, 98, 1 / 60), 3, 'ids that are not on screen are ignored');
+  assert.equal(pickHero(createHeroPick(), [animal(1, 900, 0, false), animal(2, 200)], 1, 1, 1 / 60), 2, 'an animal out of view never holds the role');
+});
+
+test('pickHero: a followed or selected animal too small for the hero level leaves it to a large neighbour', () => {
+  const state = createHeroPick();
+  const followed = animal(1, 300), neighbour = animal(2, 600);
+  assert.equal(pickHero(state, [followed, neighbour], 1, 1, 1 / 60), 2);
+  followed.px = HERO_ENTER_PX + 1;
+  assert.equal(pickHero(state, [followed, neighbour], 1, -1, 1 / 60), 1, 'once it is large enough it takes the role at once');
+  // It holds the level now; it keeps the role through its own hysteresis band and loses it below.
+  followed.lod = 3; followed.px = HERO_EXIT_PX;
+  assert.equal(pickHero(state, [followed, neighbour], 1, -1, 1 / 60), 1);
+  followed.px = HERO_EXIT_PX - 1;
+  assert.equal(pickHero(state, [followed, neighbour], 1, -1, 1 / 60), 2);
+  // A holder inside the band that never reached the level is not using it and does not block the neighbour.
+  const waiting = createHeroPick(); waiting.id = 1;
+  assert.equal(pickHero(waiting, [animal(1, 400, 0), animal(2, 600)], 1, -1, 1 / 60), 2);
+});
+
+test('pickHero: a rival takes the role only after HERO_STEAL times the size for HERO_STEAL_S seconds', () => {
+  const dt = 1 / 60, state = createHeroPick();
+  const hero = animal(1, 500, 3), rival = animal(2, 500), other = animal(3, 500);
+  const all = [hero, rival, other];
+  assert.equal(pickHero(state, all, -1, -1, dt), 1);
+  // Just under the factor: never.
+  rival.px = HERO_STEAL * hero.px - 1;
+  for (let f = 0; f < 240; f++) assert.equal(pickHero(state, all, -1, -1, dt), 1, `frame ${f}: under the factor the hero stays`);
+  // At the factor: after half a second, not before.
+  rival.px = HERO_STEAL * hero.px;
+  let frames = 0;
+  while (pickHero(state, all, -1, -1, dt) === 1) { frames++; assert.ok(frames < 120, 'the rival takes over'); }
+  assert.ok(Math.abs(frames * dt - HERO_STEAL_S) <= dt + 1e-9, `taken after ${(frames * dt).toFixed(3)} s`);
+  assert.equal(state.id, 2);
+  // An interrupted challenge starts again from zero, and so does a change of rival.
+  const again = createHeroPick(); again.id = 1;
+  for (let f = 0; f < 20; f++) pickHero(again, all, -1, -1, dt);
+  assert.equal(again.rival, 2); assert.ok(again.rivalT > 0.3);
+  rival.px = 500;
+  pickHero(again, all, -1, -1, dt);
+  assert.deepEqual([again.id, again.rival, again.rivalT], [1, -1, 0], 'the challenge lapses when the rival shrinks');
+  rival.px = 700;
+  for (let f = 0; f < 20; f++) pickHero(again, all, -1, -1, dt);
+  other.px = 800;
+  pickHero(again, all, -1, -1, dt);
+  assert.equal(again.rival, 3, 'a larger rival replaces the first');
+  assert.ok(again.rivalT <= dt + 1e-12, 'and starts its own half second');
+  assert.equal(again.id, 1);
+});
+
+test('heroLevelHeld: true while another animal is drawn with the hero mesh', () => {
+  const settled = { id: 1, visible: true, lod: 3, lodFrom: 3, lodT: LOD_FADE };
+  const leaving = { id: 2, visible: true, lod: 0, lodFrom: 3, lodT: 0.1 };
+  const left = { id: 3, visible: true, lod: 0, lodFrom: 3, lodT: LOD_FADE };
+  assert.equal(heroLevelHeld([settled], 1), false, 'the hero itself does not block');
+  assert.equal(heroLevelHeld([settled], 2), true);
+  assert.equal(heroLevelHeld([leaving], 9), true, 'an animal part way out of the level still draws it');
+  assert.equal(heroLevelHeld([left], 9), false);
+  assert.equal(heroLevelHeld([{ ...settled, visible: false }], 9), false, 'out of view nothing is drawn');
+});
+
+test('packShells: without hero shells the hero level packs no body layers, and level 0 packs them as before', () => {
+  type ShellAnimal = Parameters<typeof packShells>[0];
+  const state = (lod: number, lodFrom = lod, lodT = LOD_FADE): ShellAnimal => ({ lod, lodFrom, lodT, hadTips: false, drainTips: false, slot: 5, visible: true, fade: 0, carry: 0, px: 600 });
+  const pack = (a: ShellAnimal, k: number, heroShells?: boolean) => {
+    const fine = shellBuffer(), mid = shellBuffer();
+    if (heroShells === undefined) packShells(a, fine, mid, k, 'high', true); else packShells(a, fine, mid, k, 'high', true, heroShells);
+    return { n: fine.count, sign: fine.count ? fine.fades[0] : NaN, mid: mid.count };
+  };
+  assert.deepEqual(pack(state(3), 0), { n: 3, sign: 0, mid: 0 }, 'six arguments: the hero keeps its three layers (the rule before wave C1)');
+  assert.deepEqual(pack(state(3), 0, true), { n: 3, sign: 0, mid: 0 }, 'heroShells true is the same');
+  assert.deepEqual(pack(state(3), 0, false), { n: 0, sign: NaN, mid: 0 }, 'heroShells false: none on a settled hero');
+  assert.deepEqual(pack(state(0), 0, false), { n: 3, sign: 0, mid: 0 }, 'level 0 keeps its three layers');
+  // Into the hero level the layers leave with the level-0 body, out of it they return with it.
+  assert.deepEqual(pack(state(3, 0, 0.125), 0.5, false), { n: 3, sign: 0.5, mid: 0 }, 'entering: the layers fade out with the old body');
+  assert.deepEqual(pack(state(0, 3, 0.125), 0.5, false), { n: 3, sign: -0.5, mid: 0 }, 'leaving: the layers fade in with the new body');
+  assert.deepEqual(pack(state(3, 0, 0.125), 0.5, true), { n: 3, sign: 0, mid: 0 }, 'with hero shells both ends carry them, so they do not fade');
+  const medium = shellBuffer();
+  packShells(state(0), medium, shellBuffer(), 0, 'medium', true, false);
+  assert.equal(medium.count, 1, 'one layer on the middle quality tier');
+});
+
+// The layer's own level rules in a loop, as update() runs them: a crowd of animals whose sizes cross each other.
+test('the level rules never put two animals on the hero mesh, through any change of hero', () => {
+  interface A { id: number; visible: boolean; px: number; lod: number; lodFrom: number; lodT: number; hadTips: boolean; drainTips: boolean }
+  const dt = 1 / 60, ready = 15, state = createHeroPick();
+  const crowd: A[] = Array.from({ length: 6 }, (_, i) => ({ id: i + 1, visible: true, px: 0, lod: 2, lodFrom: 2, lodT: 99, hadTips: false, drainTips: false }));
+  let heroFrames = 0, changes = 0, last = -1, most = 0;
+  for (let f = 0; f < 3600; f++) {
+    const t = f * dt;
+    // Sizes swing between about 150 and 950 px on different periods; one animal leaves the view now and then.
+    crowd.forEach((a, i) => { a.px = 550 + 400 * Math.sin(t * (0.35 + 0.17 * i) + i * 1.3); a.visible = !(i === 2 && Math.sin(t * 0.9) > 0.8); });
+    const selected = t > 20 && t < 40 ? 4 : -1, hint = t > 30 && t < 50 ? 6 : -1;
+    const hero = pickHero(state, crowd, hint, selected, dt), free = !heroLevelHeld(crowd, hero);
+    if (hero !== last) { changes++; last = hero; }
+    let drawn = 0, wanting = 0;
+    for (const a of crowd) {
+      if (!a.visible) { if (a.lod === 3) { a.lod = a.lodFrom = 0; a.lodT = LOD_FADE; } else if (a.lodFrom === 3) a.lodT = LOD_FADE; continue; }
+      if (a.px > HERO_ENTER_PX) wanting++;
+      const k = advanceLod(a, selectLod(a.px, a.lod, ready, a.id === hero && (free || a.lod === 3)), dt, true);
+      if (a.lod === 3 || (k > 0 && a.lodFrom === 3)) drawn++;
+    }
+    most = Math.max(most, wanting);
+    assert.ok(drawn <= 1, `frame ${f}: ${drawn} animals drawn with the hero mesh`);
+    if (drawn) heroFrames++;
+  }
+  assert.ok(most >= 4, `several animals were large enough at once (${most})`);
+  assert.ok(changes >= 8, `the role changed hands (${changes} times)`);
+  assert.ok(heroFrames > 2400, `a hero was drawn most of the time (${heroFrames} of 3600 frames)`);
+});
+
+// ---- the layer itself ----
+
+const BODY_MESHES = ['chimps-lod0', 'chimps-lod1', 'chimps-lod2', 'chimps-lod3', 'chimps-lod3-asset'], SHELL_MESHES = ['chimps-shells', 'chimps-shells-lod1'];
+function meshes(stage: Stage, names: string[]) {
+  const out: THREE.InstancedMesh[] = [];
+  stage.scene.traverse(o => { if (names.includes(o.name)) out.push(o as THREE.InstancedMesh); });
+  return out;
+}
+const trianglesOf = (m: THREE.InstancedMesh) => m.count * (m.geometry.index!.count / 3);
+/** Triangles the colour pass is given for chimpanzee bodies and their shell layers this frame. */
+function colourTriangles(stage: Stage) {
+  let body = 0, shell = 0;
+  for (const m of meshes(stage, BODY_MESHES)) body += trianglesOf(m);
+  for (const m of meshes(stage, SHELL_MESHES)) shell += trianglesOf(m);
+  return { body, shell, total: body + shell };
+}
+/** Slots drawn with a hero mesh this frame (either surface, both ends of a change). */
+function heroSlots(stage: Stage) {
+  const slots = new Set<number>();
+  for (const m of meshes(stage, ['chimps-lod3', 'chimps-lod3-asset'])) {
+    const a = m.geometry.getAttribute('aSlot').array;
+    for (let i = 0; i < m.count; i++) slots.add(a[i]);
+  }
+  return slots;
+}
+type HeroDebug = { hero: { drawn: string; asset: string; id: number; vertices: number }; heroShells: boolean };
+const debugOf = (stage: Stage) => stage.layer.debug as unknown as HeroDebug;
+async function withAssetHero(stage: Stage) {
+  await stage.ready();
+  for (let i = 0; i < 400 && debugOf(stage).hero.drawn !== 'asset'; i++) { stage.step(1 / 60); await new Promise(r => setTimeout(r, 10)); }
+  assert.equal(debugOf(stage).hero.drawn, 'asset', `the sculpted hero is the drawn hero surface (${debugOf(stage).hero.asset})`);
+}
+/** Stands the camera `distance` metres from an animal's body, at chest height, looking at it along `dir` (x, z). */
+function frame(stage: Stage, id: number, distance: number, dirX: number, dirZ: number) {
+  const a = stage.anim(id), n = Math.hypot(dirX, dirZ), s = a.morph.size;
+  stage.camera.position.set(a.bx - dirX / n * distance, a.by + 0.55 * s, a.bz - dirZ / n * distance);
+  stage.camera.lookAt(a.bx, a.by + 0.45 * s, a.bz);
+  stage.camera.updateMatrixWorld();
+}
+
+test('GP-5: an orbit on one animal draws the hero mesh alone, at most 102,000 creature colour triangles', async () => {
+  const stage = createStage();
+  // The shot the gate is defined on has one animal in view. A resting adult is stood well clear of the group (the
+  // stage's world is a script, not the simulation), and the camera stays on the group's side of it, looking away.
+  const subject = stage.roles.rest[stage.roles.rest.length - 1];
+  stage.world.chimps.find(c => c.id === subject)!.position[0] = 30;
+  stage.step(1 / 60);
+  stage.frame.selectedId = subject;
+  frame(stage, subject, 1.6, 1, 0);
+  await withAssetHero(stage);
+  const orbit = (frames: number, from: number) => {
+    let most = 0;
+    for (let f = 0; f < frames; f++) {
+      const ang = (from + f) / 600 * Math.PI * 0.5;   // a slow quarter turn on the side away from the group
+      frame(stage, subject, 1.6, Math.cos(ang - Math.PI / 4), Math.sin(ang - Math.PI / 4));
+      stage.step(1 / 60);
+      most = Math.max(most, colourTriangles(stage).total);
+    }
+    return most;
+  };
+  orbit(60, 0);
+  const seen = stage.ids.filter(id => stage.anim(id).visible);
+  assert.deepEqual(seen, [subject], 'the subject is the only animal in view');
+  assert.ok(stage.anim(subject).px > HERO_ENTER_PX, `it is large enough for the hero level (${stage.anim(subject).px.toFixed(0)} px)`);
+  assert.equal(debugOf(stage).hero.id, subject);
+  assert.equal(stage.anim(subject).lod, 3);
+  const now = colourTriangles(stage);
+  assert.deepEqual(now, { body: 100998, shell: 0, total: 100998 }, 'the v1 hero and no shell layers');
+  assert.ok(orbit(240, 60) <= 102000, 'never above the gate along the orbit');
+
+  // The switch that restores the rule before the wave: three shell layers of the level-0 body over the hero.
+  debugOf(stage).heroShells = true;
+  orbit(30, 300);
+  assert.deepEqual(colourTriangles(stage), { body: 100998, shell: 3 * 25276, total: 176826 }, 'before the fix the same shot drew 176,826');
+  debugOf(stage).heroShells = false;
+  orbit(30, 330);
+  assert.equal(colourTriangles(stage).total, 100998);
+  stage.dispose();
+});
+
+test('a close group draws one hero mesh: the selected animal, then whoever the selection moves to', async () => {
+  const stage = createStage();
+  stage.step(1 / 60);
+  const groomer = stage.roles.groom[0], partner = stage.roles.groomee[0];
+  stage.frame.selectedId = groomer;
+  // Close on the grooming pair at the front of the stage: both fill the view.
+  const look = () => {
+    const a = stage.anim(groomer), b = stage.anim(partner);
+    const mx = (a.bx + b.bx) / 2, mz = (a.bz + b.bz) / 2, s = a.morph.size;
+    stage.camera.position.set(mx, a.by + 0.6 * s, mz + 1.25);
+    stage.camera.lookAt(mx, a.by + 0.4 * s, mz);
+    stage.camera.updateMatrixWorld();
+  };
+  look();
+  await withAssetHero(stage);
+  let frames = 0, both = 0;
+  const run = (n: number) => {
+    for (let f = 0; f < n; f++) {
+      look(); stage.step(1 / 60); frames++;
+      const slots = heroSlots(stage);
+      assert.ok(slots.size <= 1, `frame ${frames}: ${slots.size} animals drawn with the hero mesh`);
+      if (stage.anim(groomer).px > HERO_ENTER_PX && stage.anim(partner).px > HERO_ENTER_PX) both++;
+    }
+  };
+  run(60);
+  assert.ok(both > 30, `both animals are large enough for the hero level (${stage.anim(groomer).px.toFixed(0)} and ${stage.anim(partner).px.toFixed(0)} px)`);
+  assert.equal(debugOf(stage).hero.id, groomer);
+  assert.deepEqual([stage.anim(groomer).lod, stage.anim(partner).lod], [3, 0], 'the selected animal is the hero, its partner stays on level 0');
+  // The selection moves to the partner: the first hero leaves the level before the second enters it.
+  stage.frame.selectedId = partner;
+  run(1);
+  assert.equal(debugOf(stage).hero.id, partner);
+  assert.equal(stage.anim(partner).lod, 0, 'the new hero waits while the old one still draws the hero mesh');
+  run(Math.ceil(2 * LOD_FADE * 60) + 4);
+  assert.deepEqual([stage.anim(groomer).lod, stage.anim(partner).lod], [0, 3]);
+  // The followed animal comes before the selected one.
+  stage.frame.heroHint = groomer;
+  run(Math.ceil(2 * LOD_FADE * 60) + 4);
+  assert.deepEqual([stage.anim(groomer).lod, stage.anim(partner).lod], [3, 0]);
+  // No selection and nothing followed: the larger of the two keeps it, without trading back and forth.
+  stage.frame.heroHint = -1; stage.frame.selectedId = null;
+  const before = (stage.layer.debug as unknown as { lodSwitches: number }).lodSwitches;
+  run(180);
+  assert.ok((stage.layer.debug as unknown as { lodSwitches: number }).lodSwitches - before <= 2, 'the hero level is not traded back and forth');
+  stage.dispose();
+});

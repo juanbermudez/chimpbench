@@ -182,8 +182,10 @@ export function createStage(opts: { rate?: number; width?: number; height?: numb
       }
     },
     async ready() {
-      for (let i = 0; i < 400 && !(scene.getObjectByName('chimps-lod0') && scene.getObjectByName('chimps-lod1') && scene.getObjectByName('chimps-lod3')); i++) await new Promise(r => setTimeout(r, 25));
-      if (!scene.getObjectByName('chimps-lod3')) throw new Error('the finer body levels did not arrive');
+      // The hero level's mesh is named after its surface: the procedural one, or the sculpted asset when a test serves it.
+      const hero = () => scene.getObjectByName('chimps-lod3') ?? scene.getObjectByName('chimps-lod3-asset');
+      for (let i = 0; i < 400 && !(scene.getObjectByName('chimps-lod0') && scene.getObjectByName('chimps-lod1') && hero()); i++) await new Promise(r => setTimeout(r, 25));
+      if (!hero()) throw new Error('the finer body levels did not arrive');
     },
     dispose() { layer.dispose(); },
   };

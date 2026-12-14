@@ -260,6 +260,9 @@ export interface CreatureFrame {
   /** Optional: the animal under the cursor (what a click would select), −1 none; its label is highlighted. Absent: the
    * labels guess the hover from the pointer themselves (harness). */
   hoverId?: number;
+  /** Optional: the animal the camera follows (its id), absent or -1 for none. It is first in line for the one hero
+   * level (pickHero), ahead of the selected animal. */
+  heroHint?: number;
 }
 export interface CreatureLayer {
   picks: THREE.Object3D[];                                  // raycast targets, userData.chimpId
@@ -297,12 +300,70 @@ export interface CreatureLayer {
 
 const CAPACITY = 160;
 export const LOD_FADE = 0.25;           // seconds two LOD meshes overlap after a switch (G5 D7)
-export function selectLod(px: number, previous: number, ready: number) {
+/** The hero level is entered above HERO_ENTER_PX and kept down to HERO_EXIT_PX. One animal in the world holds it
+ * (pickHero): a rival takes the role from a hero that is neither followed nor selected only after it has been
+ * HERO_STEAL times the hero's size for HERO_STEAL_S seconds. */
+export const HERO_ENTER_PX = 420, HERO_EXIT_PX = 380, HERO_STEAL = 1.25, HERO_STEAL_S = 0.5;
+/** allowHero false caps the animal at level 0 (wave C1: one hero in the world, so a close group costs one hero mesh,
+ * not one per animal). */
+export function selectLod(px: number, previous: number, ready: number, allowHero = true) {
   const fine = previous === 0 || previous === 3;
   if ((ready & 1) && (px > 160 || (fine && px >= 135))) {
-    return (ready & 8) && (px > 420 || (previous === 3 && px >= 380)) ? 3 : 0;
+    return allowHero && (ready & 8) && (px > HERO_ENTER_PX || (previous === 3 && px >= HERO_EXIT_PX)) ? 3 : 0;
   }
   return (ready & 2) && (px > 55 || (previous !== 2 && px >= 45)) ? 1 : 2;
+}
+
+/** Who holds the one hero level, and the rival waiting to take it. */
+export interface HeroPick { id: number; rival: number; rivalT: number }
+export function createHeroPick(): HeroPick { return { id: -1, rival: -1, rivalT: 0 }; }
+
+type HeroCandidate = Pick<Anim, 'id' | 'visible' | 'px' | 'lod'>;
+/** Large enough to be drawn at the hero level if allowed: selectLod's own test, entry or the holder's hysteresis. */
+function wantsHero(a: HeroCandidate, holder: number) {
+  return a.px > HERO_ENTER_PX || (a.id === holder && a.lod === 3 && a.px >= HERO_EXIT_PX);
+}
+function setHero(state: HeroPick, id: number) {
+  state.rival = -1; state.rivalT = 0;
+  return state.id = id;
+}
+
+/**
+ * Chooses the one animal allowed the hero level this frame and returns its id (-1 when nothing is visible). Called
+ * once per frame after the pixel sizes are known. In order: the followed animal (hint), the selected animal, the
+ * largest on screen (the lower id on a tie). The first two take the role only while they are large enough to use it,
+ * so a small followed animal does not keep a large neighbour off the hero level. Among the rest a holder that is
+ * using the level keeps it unless one rival stays HERO_STEAL times its size for HERO_STEAL_S seconds: two animals
+ * of similar size walking past each other do not trade the mesh back and forth.
+ */
+export function pickHero(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: number, selected: number, dt: number): number {
+  let holder: HeroCandidate | null = null, byHint: HeroCandidate | null = null, bySelect: HeroCandidate | null = null, largest: HeroCandidate | null = null;
+  for (let i = 0; i < anims.length; i++) {
+    const a = anims[i];
+    if (!a.visible) continue;
+    if (a.id === state.id) holder = a;
+    if (a.id === hint) byHint = a;
+    if (a.id === selected) bySelect = a;
+    if (!largest || a.px > largest.px || (a.px === largest.px && a.id < largest.id)) largest = a;
+  }
+  if (byHint && wantsHero(byHint, state.id)) return setHero(state, byHint.id);
+  if (bySelect && wantsHero(bySelect, state.id)) return setHero(state, bySelect.id);
+  if (!largest) return setHero(state, -1);
+  if (!holder || !wantsHero(holder, state.id)) return setHero(state, largest.id);
+  if (largest === holder || largest.px < HERO_STEAL * holder.px) { state.rival = -1; state.rivalT = 0; return state.id; }
+  if (state.rival !== largest.id) { state.rival = largest.id; state.rivalT = 0; }
+  state.rivalT += dt;
+  return state.rivalT >= HERO_STEAL_S ? setHero(state, largest.id) : state.id;
+}
+
+/** True while an animal other than the hero is still drawn with the hero mesh (it holds the level or is fading out
+ * of it). The new hero waits for it, so two hero meshes are never drawn together. */
+export function heroLevelHeld(anims: ArrayLike<Pick<Anim, 'id' | 'visible' | 'lod' | 'lodFrom' | 'lodT'>>, heroId: number): boolean {
+  for (let i = 0; i < anims.length; i++) {
+    const a = anims[i];
+    if (a.visible && a.id !== heroId && (a.lod === 3 || (a.lodFrom === 3 && a.lodT < LOD_FADE))) return true;
+  }
+  return false;
 }
 
 /** The body level the UI portrait is drawn from: the sculpted hero once it is the drawn hero (stage W6: its lids, nose
@@ -368,11 +429,14 @@ function emitShell(b: ShellBuffer, slot: number, n: number, sign: number) {
   }
 }
 
+/** heroShells false (the layer's default since wave C1) packs the full-body shell layers for level 0 only: the hero
+ * mesh carries its own coat detail, and three more fur passes over an animal that fills the screen were the largest
+ * single cost of a close orbit. */
 export function packShells(a: LodState & Pick<Anim, 'slot' | 'visible' | 'fade' | 'carry' | 'px'>,
-  fine: ShellBuffer, mid: ShellBuffer, k: number, q: Quality, close: boolean) {
+  fine: ShellBuffer, mid: ShellBuffer, k: number, q: Quality, close: boolean, heroShells = true) {
   a.hadTips = false;
   if (!a.visible || a.fade >= 0.01 || a.carry || q === 'low') { a.drainTips = false; return; }
-  const now = a.lod === 0 || a.lod === 3, from = k > 0 && (a.lodFrom === 0 || a.lodFrom === 3);
+  const now = a.lod === 0 || (heroShells && a.lod === 3), from = k > 0 && (a.lodFrom === 0 || (heroShells && a.lodFrom === 3));
   if (now || from) emitShell(fine, a.slot, q === 'high' ? 3 : 1, now && from || !k ? 0 : now ? -k : k);
   if (!close || q !== 'high') { a.drainTips = false; return; }
   if (a.lod === 1 && a.px > 250) {
@@ -672,6 +736,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const heroGeo: { procedural: THREE.BufferGeometry | null; asset: THREE.BufferGeometry | null } = { procedural: null, asset: null };
   const heroMeshes = new Map<THREE.BufferGeometry, LodMesh>();
   let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null, heroFadeT = LOD_FADE;
+  const heroPick = createHeroPick();
   function offerHero(kind: 'procedural' | 'asset', geometry: THREE.BufferGeometry) {
     if (disposed) { geometry.dispose(); return; }
     heroGeo[kind] = geometry;
@@ -850,9 +915,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     /** Probe (stage W9): an animal's seat in its crown and how far its drawn body is from the bark. */ crown?: (id: number) => unknown; lodSwitches: number; lodBlends: number;
     /** Stage W6 (O): which surface the hero level draws ('none' until one has arrived), the asset's load state, its
      * vertex count and how often the slot changed; prefer 'procedural' to compare the two (an A/B for captures). */
-    hero: { drawn: 'none' | 'procedural' | 'asset'; asset: string; vertices: number; swaps: number; prefer: 'asset' | 'procedural' };
+    hero: { drawn: 'none' | 'procedural' | 'asset'; asset: string; vertices: number; swaps: number; prefer: 'asset' | 'procedural';
+      /** Wave C1: the animal holding the one hero level (-1 none). */ id: number };
+    /** Wave C1 A/B: true draws the full-body shell layers over the hero again, as before the wave. */ heroShells: boolean;
   } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0,
-    hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset' } };
+    hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset', id: -1 }, heroShells: false };
   // Harness probe (?debug=feet): ankle and wrist world points, stance flags, lock states and counters.
   const FEET = [B.handL, B.handR, B.footL, B.footR];
   // Limb sets for rig.ts solveLimbs, one bit per LIMB.
@@ -3629,10 +3696,18 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     counts.fill(0);
     shells[0].buffer.count = shells[1].buffer.count = 0;
     props.begin();
+    // One hero in the world. It takes the level only once the last holder has left it.
+    const heroId = debug.hero.id = pickHero(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, dt);
+    const heroFree = !heroLevelHeld(animList, heroId);
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
-      if (!a.visible) { a.hadTips = a.drainTips = false; continue; }
-      const lod = holdHeroLod(a.lod, selectLod(a.px, a.lod, ready), heroK > 0);
+      if (!a.visible) {
+        a.hadTips = a.drainTips = false;
+        // Out of view nothing is drawn: a former hero comes back at level 0, not as a second hero mesh fading out.
+        if (a.lod === 3) { a.lod = a.lodFrom = 0; a.lodT = LOD_FADE; } else if (a.lodFrom === 3) a.lodT = LOD_FADE;
+        continue;
+      }
+      const lod = holdHeroLod(a.lod, selectLod(a.px, a.lod, ready, a.id === heroId && (heroFree || a.lod === 3)), heroK > 0);
       if (a.lod !== lod) { debug.lodSwitches++; if (debug.lodFade) debug.lodBlends++; }
       const k = advanceLod(a, lod, dt, debug.lodFade);
       slotAttrs[lod].array[counts[lod]] = a.slot;
@@ -3647,7 +3722,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         heroOut.slots.array[heroOutCount] = a.slot;
         heroOut.fades.array[heroOutCount++] = bodyLodFade(heroK, false, protect);
       }
-      packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView);
+      packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView, debug.heroShells);
       if (a.px > 18) emitProps(a);
     }
     props.end();

@@ -5,7 +5,10 @@
 //   node scripts/perf-probe.mjs [--url http://127.0.0.1:5186] [--scenarios rts-1x-day,close-1d-night,...|matrix|quick]
 //        [--seconds 8] [--pop 0] [--dpr 2] [--out artifacts/perf/run.json] [--profile] [--trace] [--startup] [--soak 300]
 //        [--gpuq] [--batch] (fence intervals and optional uncapped batchMean hook)
+//        [--heroShells] (hero-orbit only: draws the hero's full-body shell layers again, the rule before wave C1)
 // Scenario ids are <view>-<speed>-<time>: view rts|close|cinematic, speed 1x|10x|1h|6h|1d|max, time day|night|storm.
+// hero-orbit is the one named shot (wave C1, gate GP-3): the close view 1.6 m from the selected animal with the
+// sculpted hero drawn, clock paused. Run it with --gpuq --batch; the gate reads batch.medianMs.
 // Needs ?perf=1 instrumentation (src/perf.ts). Frame intervals come from an injected rAF recorder;
 // a frame counts as dropped above 17.5 ms (one missed 60 Hz vsync) and as a double drop above 34 ms.
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -21,7 +24,7 @@ const dpr = Number(opt('dpr', 2));
 const out = opt('out', '');
 const motion = opt('motion', false);
 const hitches = opt('hitches', false);
-const gpuq = opt('gpuq', false), batch = opt('batch', false);
+const gpuq = opt('gpuq', false), batch = opt('batch', false), heroShells = opt('heroShells', false);
 const doProfile = opt('profile', false), doTrace = opt('trace', false), doStartup = opt('startup', false), soak = Number(opt('soak', 0));
 const width = Number(opt('width', 1440)), height = Number(opt('height', 900));
 const quality = String(opt('quality', 'high')); // 'auto' keeps the app's auto-downgrade
@@ -76,7 +79,7 @@ async function navigate(page, extra = '') {
   return t0;
 }
 
-async function openApp(browser, extra = '') {
+async function openApp(browser, extra = '', pauseFirst = false) {
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: dpr });
   const errors = [];
   page.on('pageerror', e => errors.push(`pageerror: ${e.message}`));
@@ -87,6 +90,14 @@ async function openApp(browser, extra = '') {
   const t0 = await navigate(page, extra);
   // Ready = frames are being rendered (warm-up compile finished).
   await page.waitForFunction(() => { const p = window.__MGOGO_PERF__; if (!p) return false; const d = p.dump(); const i = d.phases.indexOf('render'); return d.data[i].some(v => v > 0); }, null, { timeout: 60000 });
+  // A pinned shot pauses the clock while the start-up screen still holds it at tick 0: ticks that run live take their
+  // decisions as they arrive, so the world they leave differs from one page load to the next.
+  if (pauseFirst) {
+    await page.evaluate(() => { document.activeElement?.blur?.(); });
+    for (let i = 0; i < 20 && await page.evaluate(() => window.__MGOGO__.snapshot().clock.playing); i++) await press(page, 'Space');
+    const at = await page.evaluate(() => { const s = window.__MGOGO__.snapshot(); return { playing: s.clock.playing, tick: s.tick }; });
+    if (at.playing || at.tick !== 0) throw new Error(`perf-probe: the clock could not be paused before the first tick (${JSON.stringify(at)})`);
+  }
   // Ensure simulation is not paused behind the browser-model download screen (which freezes ticks and weather).
   const contBtn = page.getByRole('button', { name: /continue with rules/i });
   if (await contBtn.count()) {
@@ -132,6 +143,51 @@ async function setup(page, id) {
   const snap = await page.evaluate(() => window.__MGOGO__.snapshot());
   const field = await page.evaluate(() => { const e = document.querySelector('canvas').__env; return e?.field ? { hf: Math.round(e.rig.frameHeight()), builds: e.field.stats.builds, lastBuildMs: e.field.stats.lastBuildMs } : null; });
   return { view: snap.view, speed: snap.clock.speedId, hour: r1(snap.hour), weather: snap.environment.weather, ...(field ? { field } : {}) };
+}
+
+// What the creature layer draws in the shot: the selected animal's level and size on screen, how many animals are on
+// the hero mesh, and the triangles its bodies and shell layers hand the colour pass. Reads only.
+function heroState() {
+  const env = document.querySelector('canvas').__env, snap = window.__MGOGO__.snapshot(), debug = env.creatures.debug;
+  const a = snap.selectedId == null ? null : debug.anim?.(snap.selectedId);
+  let body = 0, shell = 0, heroes = 0;
+  env.scene.traverse(o => {
+    if (!o.isInstancedMesh || !o.geometry.index) return;
+    const triangles = o.count * o.geometry.index.count / 3;
+    if (/^chimps-lod/.test(o.name)) { body += triangles; if (/^chimps-lod3/.test(o.name)) heroes += o.count; }
+    else if (/^chimps-shells/.test(o.name)) shell += triangles;
+  });
+  const p = env.rig.camera.position, r2 = v => Math.round(v * 100) / 100;
+  return { selectedId: snap.selectedId, tick: snap.tick, playing: snap.clock.playing, drawn: debug.hero?.drawn ?? null, heroId: debug.hero?.id ?? null, heroShells: debug.heroShells ?? null,
+    lod: a?.lod ?? null, settled: a ? a.lodT >= 0.25 : false, px: a ? Math.round(a.px) : null, heroes, bodyTriangles: body, shellTriangles: shell, creatureTriangles: body + shell,
+    camera: [p.x, p.y, p.z].map(r2), animal: a ? [a.bx, a.by, a.bz].map(r2) : null, following: env.rig.followId ?? null, gliding: env.rig.followGliding ?? null };
+}
+
+// hero-orbit: every hook used here exists on 5a8ece89, so one probe measures the commit before wave C1 and after it.
+// The shot is pinned so both builds draw the same frame. The clock is paused at tick 0 (openApp, pauseFirst), so the
+// hours skipped below are the only ticks that run: seed 48 at tick 840, 10:00, where the selected animal sits in a
+// party of four, all large enough for the hero level. The orbit is given a distance, a pitch and an azimuth: with
+// the azimuth left to the camera it kept whatever angle the glide into the close view had reached, and two runs
+// framed different neighbours.
+const HERO_ORBIT = { distance: 1.6, pitch: 0.15, azimuth: 0.8 };
+async function setupHeroOrbit(page) {
+  await page.evaluate(() => { document.activeElement?.blur?.(); });
+  const start = await page.evaluate(() => { const s = window.__MGOGO__.snapshot(); return { playing: s.clock.playing, tick: s.tick }; });
+  if (start.playing || start.tick !== 0) throw new Error(`perf-probe: hero-orbit needs a clock paused at tick 0 (${JSON.stringify(start)})`);
+  await page.evaluate(() => { const h = window.__MGOGO__.snapshot().hour; window.__MGOGO_PERF__.skipHours(((10 - h) % 24 + 24) % 24); });
+  if (await page.evaluate(() => window.__MGOGO__.snapshot().view) !== 'close') await press(page, 'c');
+  const pin = () => page.evaluate(o => document.querySelector('canvas').__env.rig.setOrbit(o.distance, o.pitch, o.azimuth, true), HERO_ORBIT);
+  await pin();
+  if (heroShells) await page.evaluate(() => { const d = document.querySelector('canvas').__env.creatures.debug; if (!('heroShells' in d)) throw new Error('perf-probe: this build has no debug.heroShells'); d.heroShells = true; });
+  // The sculpted hero arrives over the network and the selected animal changes level onto it.
+  await page.waitForFunction(`(() => { const s = (${heroState})(); return s.drawn === 'asset' && s.lod === 3 && s.settled; })()`, null, { timeout: 45000 })
+    .catch(async () => { throw new Error(`perf-probe: hero-orbit never reached the sculpted hero level: ${JSON.stringify(await page.evaluate(heroState))}`); });
+  await page.waitForTimeout(2000);   // the glide onto the animal ends
+  await pin();
+  await page.waitForTimeout(1000);
+  await page.evaluate(() => window.__MGOGO_PERF__.batchMean?.(30));   // programs and buffers of the frozen frame
+  const snap = await page.evaluate(() => window.__MGOGO__.snapshot());
+  return { view: snap.view, speed: snap.clock.speedId, hour: r1(snap.hour), weather: snap.environment.weather, hero: await page.evaluate(heroState) };
 }
 
 // The compositor can skip a submission. Count actual display events between
@@ -364,10 +420,10 @@ try {
   for (const id of scenarios) {
     // One page per scenario: two live WebGL pages in one headless browser would share the GPU.
     if (last) await last.page.close();
-    const ctx = await openApp(browser);
+    const ctx = await openApp(browser, '', id === 'hero-orbit');
     const pg = ctx.page, c = ctx.cdp;
     await pg.waitForTimeout(2500); // first seconds include LOD builds and the dawn prologue
-    const state = await setup(pg, id);
+    const state = id === 'hero-orbit' ? await setupHeroOrbit(pg) : await setup(pg, id);
     await pg.waitForTimeout(2000); // let the camera settle and caches warm
     const r = await record(pg, c, seconds);
     r.state = { ...state, ...r.endState }; r.loadMs = ctx.loadMs;
@@ -375,17 +431,30 @@ try {
     if (motion) { r.motion = await measureMotion(pg); console.log('  motion', JSON.stringify(r.motion)); }
     if (doProfile) r.profile = await profile(c, pg, Math.min(seconds, 6));
     if (batch) {
-      const runs = [];
-      for (let bi = 0; bi < 3; bi++) {
-        const resB = await pg.evaluate(() => window.__MGOGO_PERF__.batchMean?.(120) ?? null);
-        if (!resB) break;
-        runs.push(resB);
-      }
-      if (runs.length) {
+      // Three batches of 120 frames, median. shadow: undefined leaves the shadow map to the app's cadence, true redraws
+      // it on every frame of the batch, false holds it.
+      const batchOf = async shadow => {
+        const runs = [];
+        for (let bi = 0; bi < 3; bi++) {
+          const resB = await pg.evaluate(shadow => shadow === null ? window.__MGOGO_PERF__.batchMean?.(120) ?? null : document.querySelector('canvas').__env.batchMean?.(120, shadow) ?? null, shadow ?? null);
+          if (!resB) break;
+          runs.push(resB);
+        }
+        if (!runs.length) return null;
         const means = runs.map(x => x.meanMs).sort((a, b) => a - b);
-        r.batch = { frames: runs[0].frames, runs: means.map(r2), medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid) };
-      } else r.batch = null;
+        return { frames: runs[0].frames, runs: means.map(r2), medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid) };
+      };
+      if (id === 'hero-orbit') {
+        // The gate figure redraws the shadow map every frame, which is High's cadence while shadows show. Left to the
+        // app, this overcast shot holds the map on some page loads and not on others (1.7 ms of the frame), so the
+        // same build measured twice could differ by more than the change under test. The held figure is reported too.
+        r.batch = await batchOf(true);
+        r.batchShadowHeld = await batchOf(false);
+        if (r.batch) r.batch.shadow = 'every frame';
+        console.log('  batch (shadow held)', r.batchShadowHeld === null ? 'batchMean unavailable' : JSON.stringify(r.batchShadowHeld));
+      } else r.batch = await batchOf();
       console.log('  batch', r.batch === null ? 'batchMean unavailable' : JSON.stringify(r.batch));
+      if (id === 'hero-orbit') { r.hero = await pg.evaluate(heroState); console.log('  hero', JSON.stringify(r.hero)); }
     }
     if (ctx.errors.length) r.errors = ctx.errors.slice(0, 10);
     results.scenarios[id] = r;

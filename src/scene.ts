@@ -526,6 +526,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
       creatureFrame.shadowUpdate = shadowNeeded;
       creatureFrame.lens = uniforms.uLens.value;
       creatureFrame.aspect = width / height;
+      creatureFrame.heroHint = rig.mode !== 'cinematic' && rig.followId !== null ? rig.followId : -1;
       if (!warming) updateHover();
       creatures.update(creatureFrame);
       // Field overview: animals are sub-pixel at km scale; party markers stand in for them.
