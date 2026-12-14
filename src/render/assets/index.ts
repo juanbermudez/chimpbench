@@ -7,12 +7,10 @@ import { createArtAssetManager, layeredFallback, pickSource, type AssetManagerOp
 import type { ArtAssetManager, AssetEntry, AssetHandle, Compression } from './types';
 
 // The published asset table: where the manifest is, and a URL for each entry id. The shared factory writes it
-// (urls.generated.ts). To bind it, replace the two lines below with
-//   import { assetUrls } from './urls.generated';
-//   const PUBLISHED: Published = { manifest: assetUrls.manifest, urls: assetUrls };
-// Until then nothing is published: init('') reads the built-in manifest and fetches nothing.
-import { MANIFEST_URL } from './default-urls';
-const PUBLISHED: Published = { manifest: MANIFEST_URL, urls: {} };
+// (urls.generated.ts, by scripts/assets/build.ts). The built-in manifest stays behind it: the manager reads that one
+// when the published manifest cannot be fetched or does not pass its checks.
+import { assetUrls } from './urls.generated';
+const PUBLISHED: Published = { manifest: assetUrls.manifest, urls: assetUrls };
 interface Published { readonly manifest: string; readonly urls: Readonly<Record<string, string>> }
 
 export * from './types';

@@ -8,10 +8,11 @@ import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import {
   ASSET_BUDGETS, BUILTIN_MANIFEST, LAYERED_REASON, LEGACY_HERO_FILE, LEGACY_HERO_ID, MANIFEST_URL, MAX_FILE_BYTES, UPLOAD_SLICE_BYTES,
-  arrayTextureBytes, buildArrayTexture, createArtAssetManager, defaultAssetUrls, gpuBytesOf, heroV2Entry, imageColorSpace, layeredFallback,
-  manifestProblem, pickSource, requestArray, requestHero,
+  arrayTextureBytes, buildArrayTexture, createArtAssetManager, createDefaultAssets, defaultAssetUrls, gpuBytesOf, heroV2Entry, imageColorSpace,
+  isSubManifest, layeredFallback, manifestProblem, pickSource, requestArray, requestHero, startAssets,
   type AssetEntry, type AssetIO, type AssetKind, type AssetManifest, type Compression,
 } from '../src/render/assets';
+import { assetUrls } from '../src/render/assets/urls.generated';
 import { createGpuLedger } from '../src/render/webgpu/ledger';
 
 const MiB = 1024 * 1024;
@@ -84,7 +85,8 @@ test('the built-in manifest is one entry: the version 1 hero, as it is on disk',
   assert.equal(hero.bytes, file.byteLength);
   assert.equal(hero.sha256, createHash('sha256').update(file).digest('hex'));
   assert.ok(hero.bytes <= MAX_FILE_BYTES);
-  // Until the factory publishes a manifest there is no URL to fetch, and the shipped table names the model's URL.
+  // The shipped table has no manifest URL of its own (the published table names one, below), and it names the
+  // model's URL.
   assert.equal(MANIFEST_URL, '');
   assert.equal(defaultAssetUrls()[LEGACY_HERO_FILE], '/models/chimp-hero-adult.glb');
 });
@@ -845,6 +847,132 @@ test('a tier 2 close-up family file is found, by family when one is asked for; t
   s.assets.pump(1);
   await s.serve('chimp-hero-adult.glb'); s.assets.pump(1); await s.decoded({ gpu: 1 }); s.assets.pump(1);
   assert.deepEqual(got, ['chimp/male/lod3', LEGACY_HERO_ID]);
+});
+
+// The published table (urls.generated.ts) and the files the shared factory left in public/, read through the manager
+// as the app creates and starts it. The network and the decoders are still scripted: what is served is the file on disk.
+const onDisk = (url: string) => { const b = readFileSync(new URL(url)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer; };
+const PUBLISHED_MANIFEST = JSON.parse(readFileSync(new URL(assetUrls.manifest), 'utf8')) as AssetManifest;
+/** The manager of createDefaultAssets, started, with the published manifest served to it. */
+async function published(compression: Compression, cap?: number) {
+  const s = scriptedIO(), ledger = cap ? createGpuLedger(cap) : null;
+  const assets = createDefaultAssets(null, compression, ledger, { io: s.io });
+  startAssets(assets);
+  assert.deepEqual(s.loads.map(l => l.url), [assetUrls.manifest], 'the published manifest is asked for, and nothing else');
+  await s.serve(assetUrls.manifest, onDisk(assetUrls.manifest));
+  return { ...s, assets, ledger };
+}
+/** Pixel size of a WebP file, from its header: the extended form (VP8X) or the lossless one (VP8L). */
+function webpSize(file: ArrayBuffer): [number, number] {
+  const view = new DataView(file), form = String.fromCharCode(...new Uint8Array(file, 12, 4));
+  if (form === 'VP8X') return [1 + (view.getUint32(24, true) & 0xffffff), 1 + (view.getUint32(27, true) & 0xffffff)];
+  if (form === 'VP8L') { const bits = view.getUint32(21, true); return [1 + (bits & 0x3fff), 1 + (bits >>> 14 & 0x3fff)]; }
+  throw new Error(`WebP form ${form} is not read here`);
+}
+/** Bytes of RGBA8 layers with every level down to 1x1: what three allocates for layers it generates the levels of. */
+function chainBytes(size: number, layers: number) {
+  let texels = 0;
+  for (let side = size; side >= 1; side >>= 1) texels += side * side;
+  return texels * 4 * layers;
+}
+
+test('the published table names the manifest and the file of every entry, and the app\'s manager reads that manifest', async () => {
+  assert.equal(manifestProblem(PUBLISHED_MANIFEST, true), null);
+  // The deferred lists the manifest points at are published with it, and their entries are in the table too.
+  const lists = [PUBLISHED_MANIFEST.entries];
+  for (const pointer of PUBLISHED_MANIFEST.entries.filter(isSubManifest)) {
+    assert.ok(assetUrls[pointer.id], `${pointer.id} has no URL in the published table`);
+    const list = JSON.parse(readFileSync(new URL(assetUrls[pointer.id]), 'utf8')) as AssetManifest;
+    assert.equal(manifestProblem(list, false), null, pointer.id);
+    lists.push(list.entries);
+  }
+  assert.ok(lists.length > 1, 'the published manifest points at a deferred list');
+  for (const e of lists.flat()) {
+    const url = assetUrls[e.id];
+    assert.ok(url, `${e.id} has no URL in the published table`);
+    assert.ok(url.endsWith(`/public/${e.file}`), `${e.id} is at ${url}, not at ${e.file}`);
+    const file = readFileSync(new URL(url));
+    assert.equal(file.byteLength, e.bytes, `${e.id}: bytes`);
+    assert.equal(createHash('sha256').update(file).digest('hex'), e.sha256, `${e.id}: sha256`);
+  }
+  // Started as the app starts it, the manager reads that manifest in place of the built-in one.
+  const s = await published(ALL);
+  assert.equal(s.assets.stats().loadedBytes, readFileSync(new URL(assetUrls.manifest)).byteLength);
+  assert.deepEqual(s.assets.find(/(?:)/).map(e => e.id), PUBLISHED_MANIFEST.entries.map(e => e.id));
+  assert.deepEqual(s.assets.entry('kibale/ground_512_ah'), PUBLISHED_MANIFEST.entries.find(e => e.id === 'kibale/ground_512_ah'));
+});
+
+test('on an ASTC-only device the published Kibale AH arrays are their WebP layers, by the published URLs, charged their mip chains', async () => {
+  const s = await published(ASTC_ONLY, 8 * MiB);
+  const fetched: string[] = [];
+  let loaded = readFileSync(new URL(assetUrls.manifest)).byteLength;
+  for (const [name, count] of [['kibale/ground_512_ah', 7], ['kibale/woodstone_512_ah', 4]] as const) {
+    const parent = s.assets.entry(name)!, layers = Array.from({ length: count }, (_, i) => `${name}.l0${i}`);
+    assert.deepEqual([parent.meta?.codec, parent.meta?.layers, parent.fallback], ['etc1s', count, layers[0]], `${name} as published`);
+    const before = s.uploads.length, asked: string[] = [];
+    const note = () => { for (const l of s.loads) if (!asked.includes(l.url)) asked.push(l.url); };
+    const handle = requestArray(s.assets, ASTC_ONLY, name, 1);
+    assert.equal(handle.state, 'loading');
+    let side = 0;
+    // Four downloads at a time: each layer is served as its request comes up, and decoded to pixels of the file's size.
+    for (let i = 0; i < count; i++) {
+      s.assets.pump(1); note();
+      const url = assetUrls[layers[i]], file = onDisk(url), [w, h] = webpSize(file);
+      assert.ok(w === h && (side === 0 || side === w), `${layers[i]} is ${w}x${h}; its array is ${side} a side`);
+      side = w;
+      loaded += file.byteLength;
+      await s.serve(url, file);
+      s.assets.pump(1); note();
+      assert.deepEqual([s.decodes[0].kind, s.decodes[0].entry.id, s.decodes[0].colorSpace], ['image', layers[i], THREE.SRGBColorSpace], 'an AH layer is decoded as sRGB');
+      await s.decoded(pixels(i, side, THREE.SRGBColorSpace));
+      s.assets.pump(1); note();
+      if (i < count - 1) {
+        assert.equal(handle.value, null, `${i + 1} of ${count} layers is not the texture`);
+        assert.equal(s.uploads.length, before, 'no single layer goes to the GPU');
+      }
+    }
+    assert.deepEqual(asked, layers.map(id => assetUrls[id]), 'every layer by its published URL, in layer order; the KTX2 file is not fetched');
+    const texture = handle.value as THREE.DataArrayTexture;
+    assert.equal(handle.state, 'ready');
+    assert.equal(handle.generation, 1, 'promoted once');
+    assert.ok(texture.isDataArrayTexture, 'an array texture');
+    assert.deepEqual([texture.image.width, texture.image.height, texture.image.depth], [side, side, count]);
+    assert.equal(texture.colorSpace, THREE.SRGBColorSpace);
+    assert.ok(texture.generateMipmaps, 'its levels are generated');
+    assert.deepEqual(s.uploads.slice(before), [texture], 'one upload');
+    assert.equal(s.ledger!.rows().get(`asset-array:${name}#1`), chainBytes(side, count), `${count} layers of ${side}x${side} RGBA8 with their levels`);
+    fetched.push(...asked);
+  }
+  assert.equal(fetched.some(url => url.endsWith('.ktx2')), false, 'no KTX2 file');
+  // Ground 2,446,668 and wood and stone 1,398,096: what an ASTC-only device holds for the two AH arrays as published.
+  assert.equal(s.ledger!.usedBy('env'), 3_844_764);
+  assert.equal(s.ledger!.used(), 3_844_764);
+  const stats = s.assets.stats();
+  assert.deepEqual([stats.residentBytes, stats.loadedBytes, stats.pending, stats.failed, stats.dropped], [3_844_764, loaded, 0, 0, 0], 'the manifest and the eleven layers, and nothing failed');
+});
+
+test('the published manifest has no close-up family file yet: the version 1 model is asked for, by its published URL', async () => {
+  const s = await published(ALL);
+  assert.equal(heroV2Entry(s.assets), null, 'no chimp/<family>/lod3 entry is published');
+  const got: string[] = [];
+  requestHero(s.assets, 1, (_value, id) => { got.push(id); return true; }, reason => got.push(`failed: ${reason}`));
+  s.assets.pump(1);
+  assert.deepEqual(s.loads.map(l => l.url), [assetUrls[LEGACY_HERO_ID]], 'one request: no family file, and no deferred list is read for one');
+  await s.serve(assetUrls[LEGACY_HERO_ID], onDisk(assetUrls[LEGACY_HERO_ID])); s.assets.pump(1); await s.decoded({ gpu: 1 }); s.assets.pump(1);
+  assert.deepEqual(got, [LEGACY_HERO_ID]);
+  assert.equal(s.assets.stats().loadedBytes, readFileSync(new URL(assetUrls.manifest)).byteLength + s.assets.entry(LEGACY_HERO_ID)!.bytes);
+
+  // A published manifest that cannot be read leaves the built-in one: the same model, still by the published URL.
+  const t = scriptedIO(), behind = createDefaultAssets(null, ALL, null, { io: t.io });
+  startAssets(behind);
+  await t.refuse(assetUrls.manifest);
+  assert.deepEqual(behind.find(/(?:)/).map(e => e.id), [LEGACY_HERO_ID], 'the built-in manifest');
+  got.length = 0;
+  requestHero(behind, 1, (_value, id) => { got.push(id); return true; }, reason => got.push(`failed: ${reason}`));
+  behind.pump(1);
+  assert.deepEqual(t.loads.map(l => l.url), [assetUrls[LEGACY_HERO_ID]]);
+  await t.serve(assetUrls[LEGACY_HERO_ID], onDisk(assetUrls[LEGACY_HERO_ID])); behind.pump(1); await t.decoded({ gpu: 1 }); behind.pump(1);
+  assert.deepEqual(got, [LEGACY_HERO_ID]);
 });
 
 test('one transcoder worker, and the shared decoders are exposed', () => {

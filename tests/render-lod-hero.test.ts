@@ -17,6 +17,7 @@ import {
 } from '../src/render/creatures';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { BUILTIN_MANIFEST, LEGACY_HERO_FILE, createArtAssetManager, startAssets, type AssetEntry, type AssetIO } from '../src/render/assets';
+import { assetUrls } from '../src/render/assets/urls.generated';
 import { createStage, type Stage } from './helpers/creature-stage';
 
 // The layer asks for the sculpted hero as soon as it is built. Serve the committed file to it.
@@ -528,7 +529,8 @@ test('the layer draws the procedural hero until the asset manager has started, t
   startAssets(assets);
   for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
   assert.equal(debugOf(stage).hero.drawn, 'asset', debugOf(stage).hero.asset);
-  assert.deepEqual(loads, [`/${LEGACY_HERO_FILE}`], 'one request, for the version 1 model');
+  // The published manifest is asked for first. It is not served here, so the manager reads the built-in one.
+  assert.deepEqual(loads, [assetUrls.manifest, `/${LEGACY_HERO_FILE}`], 'the published manifest, then one request, for the version 1 model');
   assert.equal(debugOf(stage).hero.vertices > 20000, true);
   assert.equal(directFetches, before);
   stage.dispose();
@@ -543,7 +545,8 @@ test('a version 2 family file that cannot be had falls back to the version 1 mod
   startAssets(assets);
   for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
   assert.equal(debugOf(stage).hero.drawn, 'asset', debugOf(stage).hero.asset);
-  assert.deepEqual(loads, ['/assets/chimp/male-lod3.glb', '/assets/chimp/male-lod3.glb', `/${LEGACY_HERO_FILE}`], 'the family file and its one retry come first');
+  assert.deepEqual(loads, [assetUrls.manifest, '/assets/chimp/male-lod3.glb', '/assets/chimp/male-lod3.glb', `/${LEGACY_HERO_FILE}`],
+    'after the published manifest (not served here), the family file and its one retry come first');
   stage.dispose();
   assets.dispose();
 });
