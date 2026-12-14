@@ -32,7 +32,19 @@ fi
 # Use container's CUDA PyTorch Python directly if available, else create venv
 PY_BIN="$(command -v python3)"
 echo "Using Python: $PY_BIN ($($PY_BIN --version))"
-$PY_BIN -m pip install -q --break-system-packages --upgrade "ladybug>=0.23.0" "transformers>=4.49.0" "safetensors>=0.4.5" "accelerate>=1.0.0" "huggingface_hub>=0.27.0" "endor>=0.9.0" "einops" "sentencepiece"
+# Pin transformers==5.19.0 (matches LiquidAI/d1-Omni-2B config.json) and remove kernels
+# (kernels>=0.19 + transformers>=5.27 breaks modeling_lfm3.py @use_kernelized_func).
+# Install matching torchvision without overwriting the container's CUDA torch build.
+$PY_BIN -m pip uninstall -y kernels >/dev/null 2>&1 || true
+$PY_BIN -m pip install -q --break-system-packages --upgrade "ladybug>=0.23.0" "transformers==5.19.0" "safetensors>=0.4.5" "accelerate>=1.0.0" "huggingface_hub>=0.27.0" "endor>=0.9.0" "einops" "sentencepiece" "pillow"
+if ! $PY_BIN -c "import torchvision" >/dev/null 2>&1; then
+  TORCH_CUDA="$($PY_BIN -c 'import torch; print(torch.version.cuda or "")')"
+  if [[ "$TORCH_CUDA" == 12.8* ]]; then
+    $PY_BIN -m pip install -q --break-system-packages --force-reinstall --no-deps --index-url https://download.pytorch.org/whl/cu128 "torchvision==0.24.1"
+  else
+    $PY_BIN -m pip install -q --break-system-packages --no-deps torchvision
+  fi
+fi
 
 echo "=== 5. Verify CUDA + Ladybug + v11 Python/TS suites + CPU campaign smoke ==="
 $PY_BIN -c "import torch, ladybug, transformers; print('cuda:', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu', 'ladybug:', ladybug.__version__ if hasattr(ladybug,'__version__') else 'ok', 'transformers:', transformers.__version__)"

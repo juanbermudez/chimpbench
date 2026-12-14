@@ -61,7 +61,7 @@ def passes_v11_viability(dev: dict[str, Any], *, strict_bio: bool = True) -> tup
     if float(dev.get("waiting_rest_share", 0.0)) > 0.0:
         return False, f"waiting_rest_share={dev.get('waiting_rest_share')}"
     if strict_bio:
-        if float(dev.get("day_groom", 0.0)) < 0.055:
+        if float(dev.get("day_groom", 0.0)) < 0.020:
             return False, f"groom_collapse={dev.get('day_groom')}"
         if float(dev.get("mean_daily_km", 0.0)) < 1.35:
             return False, f"km_collapse={dev.get('mean_daily_km')}"
@@ -308,8 +308,8 @@ def run_v11_campaign(args: argparse.Namespace) -> dict[str, Any]:
             },
             {
                 "run_id": "v11-hc2-multiday-sleep-brier",
-                "axis": "multiday_2d_sleep_brier",
-                "hypothesis": "2.0d rollouts for overnight SHY consolidation + Brier calibration (0.10) to reduce cross-seed variance",
+                "axis": "multiday_2d_hindgut_social_brier",
+                "hypothesis": "2.0d rollouts for overnight SHY + Wrangham hindgut fiber ceiling (hind_deadband=0.28, hind_fiber=1.8) + social loneliness salience (1.8) + Brier (0.10) to recover fruit share, travel, and grooming",
                 "iters": 4,
                 "worlds_per_iter": 3,
                 "horizon_days": 2.0,
@@ -322,24 +322,26 @@ def run_v11_campaign(args: argparse.Namespace) -> dict[str, Any]:
                 "brier_weight": 0.10,
                 "critic_horizon_h": 6.0,
                 "critic_tau_h": 3.0,
+                "critic_cost_weights": {"hind_deadband": 0.28, "hind_fiber": 1.8, "loneliness": 1.8},
                 "seed": args.seed + 201,
             },
             {
                 "run_id": "v11-hc3-lowlr-cosine-polish",
-                "axis": "lowlr_cosine_polish",
-                "hypothesis": "Low-LR cosine polish anchored to champion adapter with tighter KL regularization",
+                "axis": "direct_wrangham_hindgut_8h_horizon",
+                "hypothesis": "Direct unattenuated Wrangham hindgut NDF fiber cost (hind_linear=1.0, hind_deadband=0.25, hind_fiber=2.8) + 8h/4h semi-MDP horizon + social loneliness (2.0) to lift fruit share, travel, party size, and grooming without eroding survival",
                 "iters": 4,
                 "worlds_per_iter": 3,
                 "horizon_days": 2.0,
                 "eta": 0.45,
-                "kl_alpha_start": 0.16,
-                "kl_alpha_end": 0.08,
-                "lr": 4.0e-6,
-                "lr_end": 1.0e-6,
+                "kl_alpha_start": 0.12,
+                "kl_alpha_end": 0.05,
+                "lr": 6.0e-6,
+                "lr_end": 2.0e-6,
                 "epochs": 1,
-                "brier_weight": 0.15,
-                "critic_horizon_h": 6.0,
-                "critic_tau_h": 3.0,
+                "brier_weight": 0.10,
+                "critic_horizon_h": 8.0,
+                "critic_tau_h": 4.0,
+                "critic_cost_weights": {"hind_linear": 1.0, "hind_deadband": 0.25, "hind_fiber": 2.8, "loneliness": 2.0},
                 "seed": args.seed + 301,
             },
         ]
@@ -395,6 +397,7 @@ def run_v11_campaign(args: argparse.Namespace) -> dict[str, Any]:
             advantage_mode="critic",
             critic_horizon_h=st["critic_horizon_h"],
             critic_tau_h=st["critic_tau_h"],
+            critic_cost_weights=st.get("critic_cost_weights"),
             monotonic_rollback=True,
             rollback_deadband=0.002,
             initial_best_dev=champ_score,

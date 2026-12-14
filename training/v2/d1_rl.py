@@ -398,6 +398,8 @@ def compute_critic_advantages(
         }
 
     w_cfg = {**DEFAULT_CRITIC_COST_WEIGHTS, **(cost_weights or {})}
+    hind_db = _safe_float(w_cfg.get("hind_deadband", 0.65), 0.65)
+    hind_lin = max(0.0, min(1.0, _safe_float(w_cfg.get("hind_linear", 0.0), 0.0)))
     tau = max(0.25, _safe_float(tau_h, 2.0))
 
     def _instant_cost_rate(bio: dict[str, Any]) -> float:
@@ -405,7 +407,7 @@ def compute_critic_advantages(
         def_drv = max(0.0, _f(bio, "deficit", 0.0))
         need_norm = max(0.0, _f(bio, "needKcal", 0.0)) / 1500.0
         hind = max(0.0, _f(bio, "hindFill", 0.0))
-        hind_pen = max(0.0, hind - 0.65) * (0.25 + en_def + def_drv)
+        hind_pen = max(0.0, hind - hind_db) * (hind_lin + (1.0 - hind_lin) * (0.25 + en_def + def_drv))
         w_def = max(0.0, _f(bio, "waterDeficit", 0.0))
         slp = max(0.0, _f(bio, "sleepDebt", 0.0))
         thm = max(0.0, _f(bio, "thermalDebt", 0.0))
@@ -447,7 +449,7 @@ def compute_critic_advantages(
                 need_norm = max(0.0, _f(bi, "needKcalH", 0.0) / dt) / 1500.0
             else:
                 need_norm = max(0.0, _f(bio, "needKcal", 0.0)) / 1500.0
-            hind_pen = max(0.0, hind_rate - 0.65) * (0.25 + en_rate + def_drv)
+            hind_pen = max(0.0, hind_rate - hind_db) * (hind_lin + (1.0 - hind_lin) * (0.25 + en_rate + def_drv))
             rate = (
                 w_cfg["energy_deficit"] * en_rate
                 + w_cfg["deficit_drive"] * def_drv
