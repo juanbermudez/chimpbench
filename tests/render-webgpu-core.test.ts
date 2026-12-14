@@ -26,6 +26,7 @@ import {
 } from '../src/render/webgpu/frame-timer';
 import { outputSizes } from '../src/render/env/output';
 import { nextWindowOrigin } from '../src/render/webgpu/scene-state';
+import { createShaderBuilder } from './helpers/wgsl-build';
 import { FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache, type NextOrigin } from '../src/render/webgpu/webgpu-field';
 import {
   HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
@@ -1549,21 +1550,27 @@ test('a cancelled compile that rejects is settled all the same: no other root, o
 });
 
 // --- Uploads follow changes (webgpu-field.ts, uploadOnChange), against three's own attribute cache. Its backend is
-// stood in for: `sent` is every attribute handed to updateAttribute, `made` every one handed to createAttribute.
+// stood in for, and keeps two things apart. `registered` is every attribute handed to createAttribute: three does
+// that once for each attribute object it has not seen, and for a view of a buffer that already exists it creates and
+// sends nothing. `sent` is every attribute handed to updateAttribute, each of which is one write to the GPU buffer
+// the attribute is in (for a view, the buffer all the views of its data share).
 const VERTEX = 1; // AttributeType.VERTEX, three/src/renderers/common/Constants.js
+type Cache = AttributeCache & { delete(attribute: object): unknown };
 async function uploadRig(gated: boolean) {
   const path = 'three/src/renderers/common/Attributes.js';
-  const { default: Attributes } = await import(path) as { default: new (backend: object, info: object) => AttributeCache };
-  const sent: object[] = [], made: object[] = [];
+  const { default: Attributes } = await import(path) as { default: new (backend: object, info: object) => Cache };
+  const sent: object[] = [], registered: object[] = [];
   const cache = new Attributes(
-    { createAttribute: (a: object) => made.push(a), updateAttribute: (a: object) => sent.push(a), destroyAttribute() {} },
+    { createAttribute: (a: object) => registered.push(a), updateAttribute: (a: object) => sent.push(a), destroyAttribute() {} },
     { createAttribute() {}, destroyAttribute() {} });
   if (gated) uploadOnChange(cache);
   /** One pass drawing the attribute: three updates it once for each render object that uses it. */
   const pass = (attribute: object) => cache.update(attribute, VERTEX);
-  return { sent, made, pass };
+  return { sent, registered, pass, cache };
 }
 const stream = (usage: T.Usage) => new T.InstancedBufferAttribute(new Float32Array(32), 16).setUsage(usage);
+const sharedBuffer = () => new T.InstancedInterleavedBuffer(new Float32Array(32), 16, 1).setUsage(T.DynamicDrawUsage);
+const viewsOf = (buffer: T.InterleavedBuffer) => [0, 4, 8, 12].map(offset => new T.InterleavedBufferAttribute(buffer, 4, offset));
 
 test('three sends a dynamic attribute again on every pass that draws it: the reason for uploadOnChange', async () => {
   const { sent, pass } = await uploadRig(false), a = stream(T.DynamicDrawUsage);
@@ -1573,9 +1580,9 @@ test('three sends a dynamic attribute again on every pass that draws it: the rea
 });
 
 test('a dynamic attribute nobody changed is sent by no pass after the one that created it', async () => {
-  const { sent, made, pass } = await uploadRig(true), a = stream(T.DynamicDrawUsage);
+  const { sent, registered, pass } = await uploadRig(true), a = stream(T.DynamicDrawUsage);
   for (let i = 0; i < 4; i++) pass(a);
-  assert.deepEqual([made.length, sent.length], [1, 0]);
+  assert.deepEqual([registered.length, sent.length], [1, 0]);
 });
 
 test('a dynamic attribute marked changed is sent once, by the next pass that draws it', async () => {
@@ -1588,23 +1595,196 @@ test('a dynamic attribute marked changed is sent once, by the next pass that dra
   assert.deepEqual(sent, [a, a]);
 });
 
-test('a view of an instance buffer is judged by the buffer: every view follows a change, none repeats it', async () => {
-  const { sent, made, pass } = await uploadRig(true);
-  const buffer = new T.InstancedInterleavedBuffer(new Float32Array(32), 16, 1).setUsage(T.DynamicDrawUsage);
-  const views = [0, 4, 8, 12].map(offset => new T.InterleavedBufferAttribute(buffer, 4, offset));
+test('the views of an instance buffer share its one GPU buffer: each is registered, and a change is written once', async () => {
+  const { sent, registered, pass } = await uploadRig(true);
+  const buffer = sharedBuffer(), views = viewsOf(buffer);
   for (let i = 0; i < 3; i++) for (const view of views) pass(view);
-  const idle = sent.length;
+  assert.deepEqual([registered, sent], [views, []], 'four registrations, of which three makes one buffer, and no write');
   buffer.needsUpdate = true;
   for (let i = 0; i < 3; i++) for (const view of views) pass(view);
-  assert.deepEqual([made.length, idle, sent], [4, 0, views]);
+  assert.deepEqual(sent, [views[0]], 'one write for the change, by the first view drawn, and none by the other three');
+  buffer.needsUpdate = true;
+  for (let i = 0; i < 3; i++) for (const view of [...views].reverse()) pass(view);
+  assert.deepEqual(sent, [views[0], views[3]], 'whichever view is drawn first writes the next change');
+});
+
+test('a view first drawn after its buffer changed is registered and written on that draw, and not again', async () => {
+  const { sent, registered, pass } = await uploadRig(true);
+  const buffer = sharedBuffer(), a = viewsOf(buffer), b = viewsOf(buffer);
+  for (const view of a) pass(view);
+  buffer.needsUpdate = true;
+  // The views of a second graph, before the first is drawn again: three stamps them with the buffer's version and
+  // sends nothing, because the buffer exists.
+  for (const view of b) pass(view);
+  assert.deepEqual([registered, sent], [[...a, ...b], [b[0]]], 'eight registrations and the one write the change is owed');
+  for (let i = 0; i < 3; i++) { for (const view of a) pass(view); for (const view of b) pass(view); }
+  assert.deepEqual(sent, [b[0]], 'neither graph writes that version again');
+  // A view that arrives with nothing owed is registered and writes nothing.
+  const c = viewsOf(buffer);
+  for (const view of c) pass(view);
+  assert.deepEqual([registered.length, sent.length], [12, 1]);
+});
+
+test('a write that fails is still owed: nothing is recorded as sent until three has sent it', async () => {
+  const path = 'three/src/renderers/common/Attributes.js';
+  const { default: Attributes } = await import(path) as { default: new (backend: object, info: object) => Cache };
+  let fail = true, writes = 0;
+  const cache = new Attributes({ createAttribute() {}, updateAttribute() { if (fail) throw new Error('device lost'); writes++; }, destroyAttribute() {} },
+    { createAttribute() {}, destroyAttribute() {} });
+  uploadOnChange(cache);
+  const buffer = sharedBuffer(), a = viewsOf(buffer), b = viewsOf(buffer);
+  cache.update(a[0], VERTEX);
+  buffer.needsUpdate = true;
+  assert.throws(() => cache.update(a[0], VERTEX), /device lost/, 'a view three knows');
+  assert.throws(() => cache.update(b[0], VERTEX), /device lost/, 'a view on its first draw');
+  assert.deepEqual([cache.get(a[0]).version, cache.get(b[0]).version], [0, 0], "three's records do not claim the version either");
+  fail = false;
+  cache.update(b[0], VERTEX); cache.update(a[0], VERTEX); cache.update(b[1], VERTEX);
+  assert.equal(writes, 1);
+});
+
+test('destroying a view destroys the buffer its data is in: what that buffer held is forgotten, and the next draw writes', async () => {
+  const { sent, pass, cache } = await uploadRig(true);
+  const buffer = sharedBuffer(), [a, b] = viewsOf(buffer), other = sharedBuffer(), [o] = viewsOf(other);
+  pass(a); pass(b); pass(o);
+  cache.delete(b);
+  pass(a); pass(a); pass(o);
+  assert.deepEqual(sent, [a], 'written once, with no change of version, and the other buffer is left alone');
+  // A view that arrives after the buffer was destroyed is written too: three makes no new buffer for it (r186).
+  cache.delete(a);
+  const [c] = viewsOf(buffer);
+  pass(c); pass(c);
+  assert.deepEqual(sent, [a, c]);
 });
 
 test('an attribute that is not dynamic is sent as three sends it: when its version moves', async () => {
-  const { sent, made, pass } = await uploadRig(true), a = stream(T.StaticDrawUsage);
+  const { sent, registered, pass } = await uploadRig(true), a = stream(T.StaticDrawUsage);
   pass(a); pass(a);
   a.needsUpdate = true;
   pass(a); pass(a);
-  assert.deepEqual([made.length, sent], [1, [a]]);
+  assert.deepEqual([registered.length, sent], [1, [a]]);
+  // Views of a buffer that is not dynamic too: three sends it for each view whose record is behind.
+  const buffer = sharedBuffer().setUsage(T.StaticDrawUsage), views = viewsOf(buffer);
+  for (const view of views) pass(view);
+  buffer.needsUpdate = true;
+  for (let i = 0; i < 2; i++) for (const view of views) pass(view);
+  assert.deepEqual(sent, [a, ...views]);
+});
+
+// --- The same, with nothing of three stood in for but the device: three's node builder, geometries, attribute cache,
+// WebGPU backend and its attribute utilities (r186), over a device whose buffers are plain memory. A buffer made
+// mapped is filled as three fills it and queue.writeBuffer copies bytes, so what a draw would read is `floats`.
+// An instanced mesh of 2,048 has matrices too large for a uniform buffer (65,536 B), and three then puts them in one
+// interleaved buffer for the mesh and makes four views of it for each graph it builds.
+type Scripted = { bytes: ArrayBuffer; destroyed: boolean };
+type Graph = { views: T.InterleavedBufferAttribute[]; draw(): void };
+async function sharedRig(gated: boolean) {
+  const common = 'three/src/renderers/common/';
+  const { default: Attributes } = await import(common + 'Attributes.js') as { default: new (backend: object, info: object) => Cache };
+  const { default: Geometries } = await import(common + 'Geometries.js') as { default: new (attributes: object, info: object) => { updateAttribute(a: object, type: number): void } };
+  const scope = globalThis as { GPUBufferUsage?: object }, had = scope.GPUBufferUsage;
+  scope.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, STORAGE: 128, INDIRECT: 256 };
+  const shaders = createShaderBuilder(), backend = shaders.renderer.backend as unknown as { device: object; get(o: object): { buffer?: Scripted } };
+  const writes: Scripted[] = [];
+  Object.assign(backend.device, {
+    createBuffer({ size }: { size: number }): object {
+      const buffer = { bytes: new ArrayBuffer(size), destroyed: false, getMappedRange: () => buffer.bytes, unmap() {}, destroy() { buffer.destroyed = true; } };
+      return buffer;
+    },
+    queue: { writeBuffer(buffer: Scripted, at: number, data: Float32Array, from = 0, count = data.length - from) {
+      writes.push(buffer);
+      new Uint8Array(buffer.bytes, at).set(new Uint8Array(data.buffer, data.byteOffset + from * data.BYTES_PER_ELEMENT, count * data.BYTES_PER_ELEMENT));
+    } },
+  });
+  const info = { render: { calls: 0 }, createAttribute() {}, destroyAttribute() {} };
+  const cache = new Attributes(backend, info), geometries = new Geometries(cache, info);
+  if (gated) uploadOnChange(cache);
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera();
+  const mesh = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshBasicNodeMaterial(), 2048);
+  mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);
+  scene.add(mesh);
+  type Built = {
+    scene: T.Scene; material: T.Material; camera: T.Camera; context: { material: T.Material }; build(): void;
+    updateBeforeNodes: { eventType?: string; updateBefore(frame: object): void }[];
+    getAttributesArray(): { name: string; node?: { attribute?: T.InterleavedBufferAttribute } }[];
+  };
+  /** A graph for the mesh with a material of its own: what a second pipeline on one mesh is. */
+  function graph(): Graph {
+    mesh.material = new T.MeshBasicNodeMaterial();
+    const builder = new T.WGSLNodeBuilder(mesh, shaders.renderer) as unknown as Built;
+    builder.scene = scene; builder.material = mesh.material; builder.camera = camera; builder.context.material = mesh.material;
+    builder.build();
+    const attributes = builder.getAttributesArray().map(a => a.node?.attribute ?? mesh.geometry.getAttribute(a.name));
+    // three carries the matrices' version and update ranges to their buffer before the frame (Instance.js).
+    const before = builder.updateBeforeNodes.filter(node => node.eventType === 'beforeFrame');
+    const views = attributes.filter((a): a is T.InterleavedBufferAttribute => (a as T.InterleavedBufferAttribute).isInterleavedBufferAttribute === true && a.array === mesh.instanceMatrix.array);
+    return { views, draw() { for (const node of before) node.updateBefore({}); info.render.calls++; for (const a of attributes) geometries.updateAttribute(a, VERTEX); } };
+  }
+  /** Marks element 5 of the first matrix changed, as a writer here does. */
+  function write(value: number) {
+    mesh.instanceMatrix.array[5] = value;
+    mesh.instanceMatrix.addUpdateRange(0, 16);
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+  const held = (g: Graph) => backend.get(g.views[0].data).buffer!;
+  return {
+    cache, graph, write, held,
+    /** Element 5 as the GPU buffer of the matrices has it. */
+    floats: (g: Graph) => new Float32Array(held(g).bytes)[5],
+    /** Writes so far to the matrices' buffer. */
+    written: (g: Graph) => writes.filter(buffer => buffer === held(g)).length,
+    dispose() { shaders.dispose(); if (!had) delete scope.GPUBufferUsage; },
+  };
+}
+
+test('three r186 registers a new view of a buffer that exists without sending the buffer: a second graph draws old matrices once', async t => {
+  const r = await sharedRig(false);
+  t.after(r.dispose);
+  const a = r.graph();
+  a.draw();
+  r.write(22);
+  const b = r.graph();
+  assert.deepEqual([b.views.length, b.views[0] !== a.views[0], b.views[0].data === a.views[0].data], [4, true, true], 'new views of the same buffer');
+  b.draw();
+  // If this ever reads 22, three sends on registration and the gate's second update for a new view can go.
+  assert.deepEqual([r.floats(b), r.written(b)], [1, 0], 'its first draw');
+  b.draw();
+  assert.equal(r.floats(b), 22, 'three alone recovers on the next draw, by sending every dynamic buffer on every draw');
+});
+
+test('a second graph on a mesh whose matrices changed draws the new matrices on its first draw, and one write serves both graphs', async t => {
+  const r = await sharedRig(true);
+  t.after(r.dispose);
+  const a = r.graph();
+  a.draw(); a.draw();
+  assert.deepEqual([a.views.length, r.floats(a), r.written(a)], [4, 1, 0], 'made mapped, holding the identity, and never written');
+  r.write(22);
+  // Before A is drawn again a second graph is built on the mesh: new views of the buffer A's views are in.
+  const b = r.graph();
+  assert.deepEqual([b.views.length, b.views[0] !== a.views[0], b.views[0].data === a.views[0].data], [4, true, true], 'new views of the same buffer');
+  b.draw();
+  assert.deepEqual([r.floats(b), r.written(b)], [22, 1], 'its first draw');
+  for (let i = 0; i < 16; i++) b.draw();
+  a.draw(); b.draw(); a.draw();
+  assert.deepEqual([r.floats(b), r.written(b)], [22, 1], 'nothing changed: neither graph writes again');
+  r.write(33);
+  a.draw();
+  assert.deepEqual([r.floats(a), r.written(a)], [33, 2], 'the next change, by the graph drawn first');
+  for (let i = 0; i < 4; i++) { b.draw(); a.draw(); }
+  assert.equal(r.written(a), 2, 'and not again by the other');
+  r.write(44);
+  b.draw(); a.draw(); b.draw();
+  assert.deepEqual([r.floats(a), r.written(a)], [44, 3]);
+  // A third graph with nothing owed is registered and writes nothing.
+  const c = r.graph();
+  c.draw(); c.draw();
+  assert.deepEqual([c.views[0].data === a.views[0].data, r.written(a)], [true, 3]);
+  // Destroying one view destroys the buffer for all of them. What it held is forgotten: the next draw writes.
+  const buffer = r.held(a);
+  r.cache.delete(c.views[0]);
+  assert.equal(buffer.destroyed, true, 'three destroyed the shared buffer');
+  a.draw(); a.draw(); b.draw();
+  assert.equal(r.written(a), 4, 'one write, with no change of version');
 });
 
 // --- The camera's intent, as the scene runs it each frame (scene-webgpu.ts, update): steerSwap with the scene's own

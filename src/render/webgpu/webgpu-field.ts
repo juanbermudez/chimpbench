@@ -372,10 +372,14 @@ export function createArrival<O extends Parked>(frames: number): Arrival<O> {
 export interface UploadSource { isInterleavedBufferAttribute?: boolean; data?: { version: number; usage: number }; version?: number; usage?: number }
 /** What is used here of three's attribute cache (renderers/common/Attributes.js). */
 export interface AttributeCache {
-  /** The record of an attribute, made on first sight. `version` is the one last sent, undefined before the first. */
+  /** The record of an attribute, made on first sight. `version` is the one three last stamped, undefined before the first. */
   get(attribute: object): { version?: number };
   update(attribute: UploadSource, type: number): void;
+  /** Destroys the attribute's GPU buffer, which for a view is the buffer every view of its data shares. */
+  delete?(attribute: UploadSource): unknown;
 }
+/** Held by a shared buffer whose GPU copy is no longer known: older than any version, so the next draw sends it. */
+const UNKNOWN = -1;
 /**
  * Makes three's WebGPU attribute cache send a DynamicDrawUsage attribute only when its version has moved.
  *
@@ -385,15 +389,44 @@ export interface AttributeCache {
  * view), and frames drawn back to back went at the speed of those copies and not of the GPU. Every writer here
  * marks what it changes (needsUpdate), which is all the WebGL2 renderer has ever uploaded on, and three carries the
  * version on to the wrappers it makes for instance matrices and colours.
+ *
+ * A view of an interleaved buffer is judged by what the buffer's GPU copy holds, kept here for each buffer, and not
+ * by the view's own record. three stamps a view it has not seen with the buffer's version without sending anything
+ * when the buffer already exists (a second material on one mesh makes new views of the same instance matrices), so a
+ * record can claim a version the GPU never received. Such a view is registered and then sent, on its first draw.
  */
 export function uploadOnChange(cache: AttributeCache): void {
-  const update = cache.update;
+  const update = cache.update, remove = cache.delete;
+  const held = new WeakMap<object, number>();
   cache.update = function (attribute, type) {
-    const source = attribute.isInterleavedBufferAttribute ? attribute.data! : attribute;
-    if (source.usage === DynamicDrawUsage) {
-      const sent = cache.get(attribute).version;
-      if (sent !== undefined && sent >= source.version!) return;
+    if (!attribute.isInterleavedBufferAttribute) {
+      if (attribute.usage === DynamicDrawUsage) {
+        const sent = cache.get(attribute).version;
+        if (sent !== undefined && sent >= attribute.version!) return;
+      }
+      update.call(cache, attribute, type);
+      return;
+    }
+    const source = attribute.data!;
+    if (source.usage !== DynamicDrawUsage) { update.call(cache, attribute, type); return; }
+    const record = cache.get(attribute), version = source.version, last = held.get(source);
+    if (record.version === undefined) {
+      // three registers the view, and creates the buffer from the data as it is now if no view had one made.
+      update.call(cache, attribute, type);
+      if (last === undefined) { held.set(source, version); return; }
+      if (last >= version) return;
+      record.version = last;
+    } else if (last !== undefined && last >= version) {
+      record.version = version;
+      return;
     }
     update.call(cache, attribute, type);
+    held.set(source, version);
+  };
+  if (!remove) return;
+  cache.delete = function (attribute) {
+    // Before the call: the buffer may be gone even when the call throws.
+    if (attribute.isInterleavedBufferAttribute && held.has(attribute.data!)) held.set(attribute.data!, UNKNOWN);
+    return remove.call(cache, attribute);
   };
 }

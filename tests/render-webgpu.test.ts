@@ -279,8 +279,10 @@ if (preview) test('Chrome history fixture: RGB9E5 shows the display codes of hal
 // Uploads (webgpu-field.ts, uploadOnChange): a batch draws the frame the app's loop left again and again, so nothing in
 // it changes. three's own cache would send every dynamic instance stream on each of its passes all the same, about
 // 16 MB a frame in this view, and the batch would run at the speed of those copies. What the loop had changed just
-// before the batch is still owed once, so the rule is that no attribute is sent twice: `asked` is how often a
-// dynamic attribute came up for an update in the batch, `repeated` how many were sent more than once.
+// before the batch is still owed once, so the rule is that no GPU buffer is sent one version twice. A send is counted
+// against the buffer it writes, which for a view is the buffer all the views of its data share, so two views that
+// each sent the same change would show. `asked` is how often a dynamic attribute came up for an update in the batch,
+// `sent` how many buffers were written, `repeated` how many writes sent a version its buffer had already been sent.
 if (preview) test('Chrome uploads: over frames in which nothing changes, no instance stream is sent a second time', { timeout: 300000 }, async t => {
   const browser = await launchChrome(t);
   const errors: string[] = [];
@@ -290,23 +292,32 @@ if (preview) test('Chrome uploads: over frames in which nothing changes, no inst
   await page.goto(preview + PAGE + 'compressed');
   await page.waitForFunction(HANDLE + '?.device && ' + DRAWN);
   const got = await page.evaluate(async () => {
-    type Source = { usage?: number; isInterleavedBufferAttribute?: boolean; data?: { usage: number } };
+    type Stream = { usage?: number; version?: number };
+    type Source = Stream & { isInterleavedBufferAttribute?: boolean; data?: Stream };
     const env = (document.querySelector('#viewport canvas') as HTMLCanvasElement & { __env: {
       renderer: { _attributes: { update(a: Source, type: number): void }; backend: { updateAttribute(a: Source): void } };
       batchMean(n: number): Promise<{ frames: number; valid: boolean } | null>;
     } }).__env;
     const cache = env.renderer._attributes, backend = env.renderer.backend, update = cache.update, send = backend.updateAttribute;
-    const dynamic = (a: Source) => (a.isInterleavedBufferAttribute ? a.data! : a).usage === 35048; // THREE.DynamicDrawUsage
-    let asked = 0;
-    const sent = new Map<Source, number>();
+    const bufferOf = (a: Source): Stream => a.data ?? a;
+    const dynamic = (a: Source) => bufferOf(a).usage === 35048; // THREE.DynamicDrawUsage
+    let asked = 0, repeated = 0;
+    const sent = new Map<Stream, number | undefined>();
     cache.update = function (a, type) { if (dynamic(a)) asked++; update.call(this, a, type); };
-    backend.updateAttribute = function (a) { if (dynamic(a)) sent.set(a, (sent.get(a) ?? 0) + 1); send.call(this, a); };
+    backend.updateAttribute = function (a) {
+      if (dynamic(a)) {
+        const buffer = bufferOf(a);
+        if (sent.has(buffer) && sent.get(buffer) === buffer.version) repeated++;
+        sent.set(buffer, buffer.version);
+      }
+      send.call(this, a);
+    };
     try {
       // A batch is refused while the first window is still arriving.
       for (let i = 0; i < 300; i++) {
-        asked = 0; sent.clear();
+        asked = repeated = 0; sent.clear();
         const batch = await env.batchMean(8);
-        if (batch) return { frames: batch.frames, valid: batch.valid, asked, sent: sent.size, repeated: [...sent.values()].filter(times => times > 1).length };
+        if (batch) return { frames: batch.frames, valid: batch.valid, asked, sent: sent.size, repeated };
         await new Promise(resolve => setTimeout(resolve, 100));
       }
       return null;
@@ -315,7 +326,7 @@ if (preview) test('Chrome uploads: over frames in which nothing changes, no inst
   t.diagnostic(JSON.stringify(got));
   // Eight frames of two passes each: three alone sends every one of them each time it is asked.
   assert.equal(got !== null && got.frames === 8 && got.valid && got.asked >= 16, true, 'the batch drew dynamic streams');
-  assert.equal(got!.repeated, 0, `${got!.repeated} of ${got!.sent} attributes sent more than once`);
+  assert.equal(got!.repeated, 0, `${got!.repeated} writes repeated a version, over ${got!.sent} buffers written`);
   assert.deepEqual(errors, []);
 });
 
