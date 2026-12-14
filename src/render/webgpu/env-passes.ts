@@ -227,22 +227,33 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
       const bias=reference('bias','float',shadow) as Node<'float'>;
       const pos=uniform(shadow.matrix).mul(vec4(p.add(n.mul(reference('normalBias','float',shadow) as Node<'float'>)),1));
       const c=pos.xyz.div(pos.w);
-      // Texel rows run down from the top (three's lookup flips v the same way).
-      const z=textureLoad(raw,ivec2(vec2(c.x,c.y.oneMinus()).mul(uniform(shadow.mapSize))));
-      // TextureNode.setup resets an explicit-UV load's updateType to NONE
-      // on WebGPU. Drive rebinding from the live enable uniform instead.
+      // All four loads reference one single-sample depth binding. Explicit-UV
+      // texture loads have no update callback, so rebind via the enable uniform.
+      const depth=textureLoad(raw,ivec2(0,0));
       const enabled = uniform(0).onRenderUpdate(()=>{
-        const depth = shadow.map?.depthTexture;
-        z.value = depth ?? raw;
-        return depth ? 1 : 0;
+        const map = shadow.map?.depthTexture;
+        depth.value = map ?? raw;
+        return map ? 1 : 0;
       });
-      // With a reversed depth buffer the shadow camera stores nearer as larger and three compares the other way.
+      // Bilinear PCF in texel-centre space. Flip V for WebGPU's top-down
+      // rows and clamp each tap so the last texel never reads outside the map.
+      const size=uniform(shadow.mapSize);
+      const st=vec2(c.x,c.y.oneMinus()).mul(size).sub(.5);
+      const base=st.floor(), f=st.fract();
       const reversed = uniform(0).onRenderUpdate(f=>+(f.renderer?.reversedDepthBuffer===true));
+      const tap=(x:number,y:number) => {
+        const ij=ivec2(base.add(vec2(x,y)).clamp(vec2(0),size.sub(1)));
+        const z=textureLoad(depth,ij).r;
+        // sky.ts supplies negative bias: move the receiver toward the light
+        // in either depth convention before comparing, then filter coverage.
+        const behind=reversed.greaterThan(.5).select(c.z.sub(bias).lessThan(z).and(c.z.greaterThan(0)),
+          c.z.add(bias).greaterThan(z).and(c.z.lessThan(1)));
+        return behind.select(float(1),float(0));
+      };
+      const coverage=mix(mix(tap(0,0),tap(1,0),f.x),mix(tap(0,1),tap(1,1),f.x),f.y);
       const inside=c.xy.sub(.5).abs();
-      const behind=reversed.greaterThan(.5).select(c.z.sub(bias).lessThan(z.r).and(c.z.greaterThan(0)),
-        c.z.add(bias).greaterThan(z.r).and(c.z.lessThan(1)));
-      const hit=behind.and(inside.x.max(inside.y).lessThan(.5));
-      return light.mul(hit.select(enabled.mul(scalar(u.uShadowVis)).oneMinus(),float(1)));
+      const weight=inside.x.max(inside.y).lessThan(.5).select(enabled.mul(scalar(u.uShadowVis)),float(0));
+      return light.mul(coverage.mul(weight).oneMinus());
     },
     occlusion: () => vec4(oct(normalWorldGeometry) as Node<'vec2'>,1,1),
     irradiance(p,d) {
@@ -348,7 +359,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const color = o.material;
       if (!(color instanceof T.MeshStandardNodeMaterial) || color.transparent) return;
       const pre = resources.own(new T.MeshBasicNodeMaterial({
-        side: color.side, alphaTest: color.alphaTest, opacity: color.opacity, fog: false, toneMapped: false,
+        side: color.side, vertexColors: color.vertexColors, alphaTest: color.alphaTest, opacity: color.opacity, fog: false, toneMapped: false,
       }));
       pre.positionNode = color.positionNode;
       pre.colorNode = color.colorNode;

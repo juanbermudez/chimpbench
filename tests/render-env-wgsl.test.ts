@@ -13,17 +13,17 @@ const playwright = homedir()+'/.cache/chimpbench/playwright/node_modules/playwri
 const entry = `
 import * as T from 'three/webgpu';
 import { createWorld } from './src/simulation';
-import { createSharedUniforms, Owner, createNoiseTexture, biomeEffects } from './src/render/env/shared';
+import { createSharedUniforms, Owner, createNoiseTexture, biomeEffects, surfaceOptions } from './src/render/env/shared';
 import { createCuller } from './src/render/env/cells';
 import { createOccluderTable } from './src/render/env/occluders';
 import { createTerrain } from './src/render/env/terrain';
 import { createVegetation, sweepDescriptor } from './src/render/env/vegetation';
 import { createWater, waterInputs } from './src/render/env/water';
-import { sweepNode } from './src/render/webgpu/tsl-env';
+import { EnvHistory, surfaceMaterial, sweepNode } from './src/render/webgpu/tsl-env';
 import { createEnvPasses } from './src/render/webgpu/env-passes';
 import { createEnvState, readEnvironment } from './src/render/env/shared';
 import { createFieldEnv } from './src/render/env/field-env';
-import { mrt, output, positionWorld, normalWorldGeometry, float, vec2, vec3, vec4, Fn, uniform, varyingProperty, vertexIndex } from 'three/tsl';
+import { diffuseColor, mrt, output, positionWorld, normalWorldGeometry, float, vec2, vec3, vec4, Fn, uniform, varyingProperty, vertexIndex } from 'three/tsl';
 
 // C1's scene MRT, with a controlled pair of unjittered camera transforms.
 const curr = uniform(new T.Matrix4()), prev = uniform(new T.Matrix4()), view = uniform(new T.Matrix4());
@@ -35,6 +35,101 @@ function motion({previousWorldPosition=positionWorld,reactive=0}={}) {
 const sceneOutputs = o => mrt({motionDepth:motion(o)});
 const sceneMRT = () => mrt({output,motionDepth:motion()}).setBlendMode('motionDepth',new T.BlendMode(T.MaterialBlending));
 function check(ok, reason) { if (!ok) throw Error(reason); }
+
+// Compare working RGB in a float target, before any output transfer or tone
+// mapping. Use a neutral stock draw to include r186's diffuse energy loss.
+async function readTints(renderer,u,counts) {
+  const start=counts.length;
+  const owner=new Owner(), history=owner.own(new EnvHistory());
+  const scene=new T.Scene(), camera=new T.OrthographicCamera(-1,1,.5,-.5,.1,5);
+  camera.position.z=2;
+  scene.add(new T.AmbientLight(0xffffff,Math.PI));
+  const target=owner.own(new T.RenderTarget(64,32,{type:T.FloatType}));
+  const base=[.8,.7,.6], red=[.75,.15,.04], green=[.08,.67,.24], leaf=[.3,.65,.85];
+  const product=(...colors)=>base.map((v,k)=>colors.reduce((a,c)=>a*c[k],v));
+  const mismatches=[];
+  let maxError=0;
+  function expect(actual,expected,label) {
+    const error=Math.max(...expected.map((x,k)=>Math.abs(actual[k]-x)));
+    if (!(error<.0001)) mismatches.push(label+' '+actual+' expected '+expected);
+    maxError=Math.max(maxError,error);
+  }
+  async function read(mesh,material) {
+    mesh.material=material;
+    scene.add(mesh);
+    renderer.setRenderTarget(target); renderer.render(scene,camera);
+    const data=await renderer.readRenderTargetPixelsAsync(target,0,0,64,32);
+    const rgb=new Float32Array(data.buffer,data.byteOffset,64*32*4);
+    scene.remove(mesh);
+    return [16,48].map(x=>Array.from(rgb.subarray(4*(16*64+x),4*(16*64+x)+3)));
+  }
+  const geo=owner.own(new T.PlaneGeometry(.9,.9));
+  geo.setAttribute('color',new T.Float32BufferAttribute(Array(4).fill(leaf).flat(),3));
+  const src=owner.own(new T.MeshStandardMaterial({color:new T.Color(...base),toneMapped:false}));
+  const white=owner.own(new T.MeshStandardMaterial({toneMapped:false})), neutral=new T.Mesh(geo,white);
+  neutral.position.x=-.5;
+  const ambient=(await read(neutral,white))[0];
+  check(ambient.every(x=>x>.9 && x<=1.001),'Invalid neutral draw '+ambient);
+  const pair=owner.own(new T.InstancedMesh(geo,src,2));
+  pair.setMatrixAt(0,new T.Matrix4().makeTranslation(-.5,0,0));
+  pair.setMatrixAt(1,new T.Matrix4().makeTranslation(.5,0,0));
+  function paint(a,b) {
+    pair.setColorAt(0,new T.Color(...a)); pair.setColorAt(1,new T.Color(...b));
+    pair.instanceColor.needsUpdate=true;
+  }
+  paint(red,green);
+  const material=mesh=>surfaceMaterial(mesh,src,u,history,owner);
+  const plain=material(pair), reference=await read(pair,src);
+  // Stock r186 physical lighting already samples the DFG lookup table.
+  const peak=from=>Math.max(...counts.slice(from).map(([,samplers])=>samplers));
+  const stockSamplers=peak(start), tintStart=counts.length;
+  const actual=await read(pair,plain);
+  for (const [i,color] of [red,green].entries()) {
+    expect(reference[i],product(color,ambient),'stock instance '+i);
+    expect(actual[i],reference[i],'E1 instance '+i);
+  }
+  paint(green,red);
+  // Three synchronizes the instance-color stream once per animation frame.
+  await new Promise(resolve=>requestAnimationFrame(resolve));
+  const repacked=await read(pair,plain);
+  expect(repacked[0],reference[1],'repacked green'); expect(repacked[1],reference[0],'repacked red');
+  const vertex=owner.own(new T.MeshStandardMaterial({color:src.color,vertexColors:true,toneMapped:false}));
+  const single=new T.Mesh(geo,vertex); single.position.x=-.5;
+  const vertexRef=(await read(single,vertex))[0];
+  expect(vertexRef,product(leaf,ambient),'stock vertex');
+  expect((await read(single,surfaceMaterial(single,vertex,u,history,owner)))[0],vertexRef,'E1 vertex');
+  const both=await read(pair,surfaceMaterial(pair,vertex,u,history,owner));
+  expect(both[0],product(green,leaf,ambient),'both green'); expect(both[1],product(red,leaf,ambient),'both red');
+
+  // The fruit glow must follow the already tinted, shaded diffuse term.
+  surfaceOptions.set(src,{fruit:{glow:{value:.4},scale:{value:1},min:{value:new T.Vector4(0,0,0,1)}}});
+  const fruit=await read(pair,material(pair));
+  const shade=.62+.38*T.MathUtils.smoothstep(0,-.75,.55);
+  for (const [i,color] of [green,red].entries()) expect(fruit[i],product(color).map((x,k)=>x*shade*(ambient[k]+.4)),'fruit '+i);
+  const linearError=maxError, tintSamplers=peak(tintStart);
+  check(tintSamplers>=0 && tintSamplers<=stockSamplers,'Tint vs stock samplers '+tintSamplers+' vs '+stockSamplers);
+
+  // A clump at the origin has a zero selection hash. Check the fruit hue
+  // after both tints, independently of AO, shell normals or the sun direction.
+  const crop=owner.own(new T.DataTexture(new Uint8Array([204,51,17,255]),1,1));
+  crop.colorSpace=T.SRGBColorSpace; crop.needsUpdate=true;
+  const strength={value:1};
+  surfaceOptions.set(vertex,{foliage:true,crop:{map:crop,strength}});
+  const crown=owner.own(new T.InstancedMesh(geo,vertex,1));
+  crown.setMatrixAt(0,new T.Matrix4().makeScale(2,1,1));
+  crown.setColorAt(0,new T.Color(...green));
+  const foliage=surfaceMaterial(crown,vertex,u,history,owner);
+  foliage.outputNode=vec4(diffuseColor.rgb,1);
+  const tinted=(await read(crown,foliage))[0], before=product(green,leaf);
+  const hue=new T.Color(0xcc3311).toArray(), luma=rgb=>rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722;
+  const gain=Math.sqrt(luma(before)/Math.max(.02,luma(hue))), amount=.86*(.6+.4*T.MathUtils.smoothstep(0,-.5,.3));
+  expect(tinted,before.map((x,k)=>x*(1-amount)+hue[k]*gain*amount),'crop after tint');
+  strength.value=0;
+  expect((await read(crown,foliage))[0],before,'food overlay off');
+  renderer.setRenderTarget(null); owner.dispose();
+  check(!mismatches.length,mismatches.join(' / '));
+  return {actual,vertex:vertexRef,tinted,linearError,maxError,stockSamplers,tintSamplers};
+}
 
 // The portrait path passes keyVisibility straight through. Its FIRST draw is
 // 4x MSAA with no shadow map. The next draw binds a real single-sample map.
@@ -59,7 +154,8 @@ async function readVisibility(renderer, bridge, u) {
   mat.colorNode=vec3(portraitLight.keyVisibility(positionWorld,normalWorldGeometry));
   const plane=new T.Mesh(new T.PlaneGeometry(2,2),mat);
   receiver.add(plane);
-  const box=new T.Mesh(new T.BoxGeometry(.6,.5,.2),new T.MeshBasicNodeMaterial());
+  // Exact texel boundaries [22,42) x [8,24) in the top half of the map.
+  const box=new T.Mesh(new T.BoxGeometry(.625,.5,.2),new T.MeshBasicNodeMaterial());
   box.position.set(0,.5,1); blocker.add(box);
   async function read() {
     renderer.setRenderTarget(portrait);
@@ -83,11 +179,57 @@ async function readVisibility(renderer, bridge, u) {
   check(camera.reversedDepth===renderer.reversedDepthBuffer &&
     [blank,shifted,biased].every(p=>p[0]===255 && p[1]===255) &&
     [occluded,restored].every(p=>p[0]===0 && p[1]===255),'Shadow readback '+JSON.stringify(report));
+
+  // Four receiver pixels per shadow texel. Check the linear ramps on both
+  // axes and their product at the corner (a nearest tap gives only 0/255).
+  const width=4*size, target=new T.RenderTarget(width,width);
+  async function pixels() {
+    renderer.setRenderTarget(target); renderer.render(receiver,camera);
+    const px=await renderer.readRenderTargetPixelsAsync(target,0,0,width,width);
+    return (x,y)=>px[4*(y*width+x)];
+  }
+  const filtered=await pixels(), edge=t=>Math.min(1,Math.max(0,.5+(t+.5)/4));
+  const ramp=[-2,-1,0,1].map(i=>filtered(88+i,64));
+  let error=0;
+  for(let i=-3;i<=2;i++) for(let j=-3;j<=2;j++) {
+    error=Math.max(error,Math.abs(filtered(88+i,32+j)-255*(1-edge(i)*edge(j))),
+      Math.abs(filtered(88+i,64)-255*(1-edge(i))),Math.abs(filtered(128,32+j)-255*(1-edge(j))));
+  }
+  check(error<=1 && filtered(128,64)===0 && filtered(128,192)===255,'PCF '+ramp+' error '+error);
+
+  // A curved surface casts onto itself. Start unbiased to prove the fixture
+  // exposes acne, then apply sky.ts's fitted bias for this horizontal key.
+  const curved=new T.PlaneGeometry(2,2,48,1), pos=curved.getAttribute('position');
+  for(let i=0;i<pos.count;i++) pos.setZ(i,-.35*pos.getX(i)**2);
+  curved.computeVertexNormals();
+  const flat=plane.geometry;
+  plane.geometry=curved;
+  blocker.remove(box); blocker.add(new T.Mesh(curved,box.material));
+  renderer.setRenderTarget(depth); renderer.render(blocker,camera);
+  const acne=sample=>{
+    let dark=0;
+    for(let y=12;y<width-12;y++) for(let x=12;x<width-12;x++) if(sample(x,y)<254) dark++;
+    return dark;
+  };
+  shadow.bias=shadow.normalBias=0;
+  const before=acne(await pixels());
+  const pitch=2/size, grazing=1-Math.abs(key.position.clone().normalize().y);
+  shadow.bias=-pitch*(.4+.6*grazing)/(camera.far-camera.near);
+  shadow.normalBias=pitch*(1.25+1.1*grazing);
+  const after=acne(await pixels());
+  check(before>0 && after===0,'Curved receiver acne '+before+' -> '+after);
+  // The same offsets must keep a touching blocker attached at its top edge.
+  box.position.z=.09; blocker.add(box);
+  renderer.setRenderTarget(depth); renderer.render(blocker,camera);
+  const contact=await pixels();
+  check(contact(128,29)===255 && contact(128,34)===0 && contact(128,64)===0 &&
+    Math.abs(contact(128,32)-255*(1-edge(0)))<=1,'Lost contact at fitted bias');
+  report.pcf={ramp,error,before,after,contact:contact(128,32)};
   renderer.setRenderTarget(null);
   shadow.map=map; shadow.matrix.copy(matrix); shadow.mapSize.copy(mapSize);
   shadow.bias=bias; shadow.normalBias=normalBias;
   u.uCloudAmt.value=cloud; u.uShadowVis.value=weight;
-  depth.dispose(); portrait.dispose(); plane.geometry.dispose(); mat.dispose();
+  target.dispose(); depth.dispose(); portrait.dispose(); flat.dispose(); curved.dispose(); mat.dispose();
   box.geometry.dispose(); box.material.dispose();
   return report;
 }
@@ -338,7 +480,12 @@ export async function probe() {
   const prepassOutputs=({normalWorld,roughness})=>mrt({motionDepth:vec4(normalWorld,roughness)});
   const bridge=createEnvPasses({scene,world,uniforms:u,field,container:document.body,sceneOutputs,prepassOutputs,ledger});
   bridge.mount(win,1);
+  const tints=await readTints(renderer,u,counts);
+  const shadowStart=counts.length;
   const visibility=[await readVisibility(renderer,bridge,u),await readVisibility(reversed,bridge,u)];
+  const shadowStages=counts.slice(shadowStart);
+  check(shadowStages.some(([stage,,sampled])=>stage==='fragment' && sampled===2) &&
+    shadowStages.every(([,samplers])=>samplers===0),'Expected samplerless cloud and shadow reads '+JSON.stringify(shadowStages));
   const frame={serial:1,epoch:1,win,camera,env,dt:1/60,elapsed:1,focusX:-720,focusZ:-248,width:128,height:128,
     currVP:camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse),prevVP:new T.Matrix4(),cut:true,simRate:1,smooth:true};
   const rows={count:0,data:new Float32Array(0)};
@@ -467,7 +614,7 @@ export async function probe() {
   const validation=await device.popErrorScope();
   if(validation) problems.push(validation.message);
   reversed.dispose(); renderer.dispose();
-  return {counts,problems,roles,sweepMM,visibility,waterPixels,memory,adapterName};
+  return {counts,problems,roles,sweepMM,tints,visibility,waterPixels,memory,adapterName};
 }
 `;
 
@@ -499,11 +646,12 @@ test('r186 WebGPU compiles E1 environment variants within sampler and texture li
     r.fulfill({contentType:'text/html',body:'<!doctype html><body></body>'}));
   await page.goto('http://localhost/');
   const data: { counts: [string,number,number][]; problems: string[]; roles: string[]; sweepMM: number;
-    visibility: unknown[]; waterPixels: object; memory: object; adapterName: string } =
+    visibility: unknown[]; tints: object; waterPixels: object; memory: object; adapterName: string } =
     await page.evaluate("import('/env.js').then(m=>m.probe())").catch((e: Error) => {
       throw Error([e.message, ...errors.slice(0,4)].join('\n'));
     });
   assert.deepEqual([...data.problems,...errors].slice(0,5),[]);
+  t.diagnostic('Linear tints '+JSON.stringify(data.tints));
   t.diagnostic(data.adapterName+' visibility '+JSON.stringify(data.visibility));
   t.diagnostic('Water pixels '+JSON.stringify(data.waterPixels));
   t.diagnostic('Smooth ledger bytes '+JSON.stringify(data.memory));

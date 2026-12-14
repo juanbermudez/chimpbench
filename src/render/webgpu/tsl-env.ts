@@ -1,6 +1,6 @@
 import * as T from 'three/webgpu';
 import {
-  Fn, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, float, int as TSLInt,
+  Fn, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
   instancedBufferAttribute, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse,
   normalWorldGeometry, positionLocal, positionGeometry, positionWorld, smoothstep,
   texture, textureLoad, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
@@ -232,7 +232,8 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
   const matrix = (mesh as T.InstancedMesh).isInstancedMesh ? instanceTransform(mesh as T.InstancedMesh) : mat4();
   const decodedUV = varyingProperty('vec2'), decodedNormal = varyingProperty('vec3');
   const prev = varyingProperty('vec3');
-  const center = modelWorldMatrix.mul(matrix.mul(vec4(0,0,0,1))).xyz;
+  const localCenter = matrix.mul(vec4(0,0,0,1));
+  const center = modelWorldMatrix.mul(localCenter).xyz;
   const slot = g.hasAttribute('aObj') ? attribute('aObj','float') : float(-1);
   const addr = slot.max(0).mod(4096);
   const texel = ivec2(TSLInt(addr.mod(64)),TSLInt(addr.div(64)));
@@ -309,7 +310,7 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
     if (!o.wind && !o.nearField && !o.keep && o.fade !== 'crown' && o.fade !== 'shrink') return local;
     return modelWorldMatrixInverse.mul(vec4(placement(world,0),1)).xyz;
   })();
-  return { position, prev, axial, texel, center, crown, fade, slot, decodedUV, decodedNormal };
+  return { position, prev, axial, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };
 }
 
 export const territoryGlow = wgslFn(`
@@ -454,7 +455,14 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
     coord = bark.x.greaterThan(0).select(vec2(coord.x.mul(bark.x),coord.y.mul(length).add(bark.y).mul(.32)),coord);
   }
   const tex = src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map) : texture(src.map,coord)) : vec4(1);
-  let color: V3 = tex.rgb.mul(uniform(src.color ?? new T.Color()));
+  const base = tex.rgb.mul(uniform(src.color ?? new T.Color()));
+  // r186 setupDiffuseColor multiplies colorNode by vertexColor and instanceColor
+  // in working space. Start the GL color_fragment layers from that product so
+  // green foliage doesn't multiply the red crop tint a second time.
+  const instanced = mesh as T.InstancedMesh;
+  const tintFirst = !o.litter && !o.overview && o.ring === undefined &&
+    ((src.vertexColors && mesh.geometry.hasAttribute('color')) || (instanced.isInstancedMesh && !!instanced.instanceColor));
+  let color: V3 = tintFirst ? diffuseColor.rgb : base;
   let rough: F = float(src.roughness ?? .9).mul(wet.mul(-.52).add(1));
   let glow: V3 = vec3(0), opacity: F = tex.a, ao: F = float(1);
   if (o.litter) {
@@ -504,7 +512,7 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
     }
     if (o.fruit) {
       color=color.mul(smoothstep(-.75,.55,n.y).mul(.38).add(.62));
-      glow=color.mul(scalar(o.fruit.glow));
+      glow=diffuseColor.rgb.mul(scalar(o.fruit.glow));
     }
     if (o.foliage) {
       if (o.fade === 'crown') {
@@ -517,10 +525,18 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
       const radial = p.sub(v.crown.xyz).normalize();
       n = mix(n,radial,.72).normalize();
       if (o.crop) {
+        // Match vegetation.ts: one crop texel per clump, stronger on the
+        // sunward shell. Preserve the shaded leaf's contribution to luminance.
         const crop = textureLoad(o.crop.map,v.texel);
-        const hash = varying(v.center.dot(vec3(12.9898,78.233,37.719)).sin().mul(43758.5453).fract()) as F;
-        const strength = smoothstep(hash.sub(.08),hash.add(.08),crop.a.mul(.64)).mul(.7).add(.14);
-        color = mix(color,crop.rgb,strength.mul(crop.a).mul(scalar(o.crop.strength)));
+        const hash = v.localCenter.dot(vec3(91.7,37.3,53.1)).sin().mul(43758.5453).fract();
+        const sunward = smoothstep(-.5,.3,v.localCenter.y.sub(v.crown.y).div(v.radius));
+        const strength = hash.lessThanEqual(crop.a.mul(.6).add(.04))
+          .select(crop.a.mul(.31).add(.55),crop.a.mul(.2)).mul(sunward.mul(.4).add(.6));
+        const amount = crop.a.greaterThan(0).select(strength.mul(scalar(o.crop.strength)),float(0));
+        const tint = varying(vec4(crop.rgb,amount)) as T.Node<'vec4'>;
+        const luma = vec3(.2126,.7152,.0722);
+        const fruit = tint.rgb.mul(color.dot(luma).max(0).div(tint.rgb.dot(luma).max(.02)).sqrt());
+        color = mix(color,fruit,tint.a.greaterThan(.001).select(tint.a,float(0)));
       }
       const light = uniform(u.uKeyDir.value), view = cameraPosition.sub(p).normalize();
       const perspective = uniform(u.uKeepView.value).w.oneMinus();
@@ -542,7 +558,7 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
       ao = radial.y.mul(.2).add(.8);
       const scatter = tint.mul(back).add(wrap).mul(thin).mul(cloudShade(u,p.xz));
       const rim = mix(vec3(back.add(wrap)),scatter,uniform(u.uBiome.value).x);
-      glow = color.mul(uniform(u.uKeyColor.value)).mul(rim).mul(ao).mul(light.y.max(0)).mul(perspective);
+      glow = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(rim).mul(ao).mul(light.y.max(0)).mul(perspective);
       const beads = texture(u.uNoise.value,coord.mul(12)).b;
       const glint = light.add(view).normalize().dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
       glow = glow.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
@@ -565,7 +581,7 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
   if (o.forestAO) {
     ao = ao.mul(sky.mul(.68).add(.32));
     const bounce = uniform(u.uCanopyBounce.value);
-    glow = glow.add(color.mul(bounce.xyz.mul(bounce.w).mul(sky.oneMinus()).add(uniform(u.uFill.value))));
+    glow = glow.add(diffuseColor.rgb.mul(bounce.xyz.mul(bounce.w).mul(sky.oneMinus()).add(uniform(u.uFill.value))));
   }
   if (u.uBiome.effects.specularAA) rough = rough.pow(2).add(dFdx(n).length().add(dFdy(n).length()).mul(.12).min(.22)).sqrt().min(1);
   if (outputs) {
@@ -575,7 +591,14 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
       reactive: o.foliage || o.a2c ? edge.select(float(.55),float(interior)) : 0 }) as T.MRTNode;
   }
   surfaceNormals.set(m,n);
-  m.colorNode = vec4(color,opacity);
+  m.colorNode = vec4(tintFirst ? base : color,opacity);
+  if (tintFirst) {
+    const setup = m.setupDiffuseColor.bind(m);
+    m.setupDiffuseColor = builder => {
+      setup(builder);
+      diffuseColor.rgb.assign(color);
+    };
+  }
   m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz.normalize();
   m.roughnessNode = rough;
   m.aoNode = ao;
