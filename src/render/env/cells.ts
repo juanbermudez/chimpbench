@@ -18,6 +18,7 @@ export const GUARD_IN = 1, GUARD_OUT = 10, GUARD_OUT_MIN = 2;
 export function leavingGuard(frameHeight: number): number { return Math.min(GUARD_OUT, Math.max(GUARD_OUT_MIN, 0.1 * frameHeight)); }
 
 /** A square grid of `size` m cells covering ±half around (ox, oz): the map centre, or the field view's window centre. */
+export const casterSources = new WeakMap<THREE.Mesh, THREE.Mesh>();
 export interface CellGrid { half: number; n: number; size: number; ox: number; oz: number }
 export function createGrid(half = 160, size = CELL, ox = 0, oz = 0): CellGrid { return { half, size, n: Math.ceil(2 * half / size), ox, oz }; }
 export function cellOf(g: CellGrid, x: number, z: number): number {
@@ -216,6 +217,7 @@ export function createCuller(grid: CellGrid = createGrid()): Culler {
       shadow = new THREE.InstancedMesh(shadowGeo, clipFor(mesh.material as THREE.Material), Math.max(1, total));
       shadow.name = `${mesh.name}-shadow`;
       shadow.userData.shadowOnly = true;
+      casterSources.set(shadow, mesh);
       shadow.castShadow = true; shadow.receiveShadow = false; shadow.frustumCulled = false;
       shadow.customDepthMaterial = mesh.customDepthMaterial ?? defaultDepth;
       shadow.count = 0;

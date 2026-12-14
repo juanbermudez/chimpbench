@@ -1,3 +1,5 @@
+import { WATER_LEVEL, GROUND_HALF, HEIGHT_HALF, BARK_MEAN, OVERVIEW_MATTE } from './look';
+export * from './look';
 import * as THREE from 'three';
 import { simplex4d } from 'math/noise';
 import type { Quality, ViewMode, Weather, World } from '../../types';
@@ -7,9 +9,7 @@ import type { Quality, ViewMode, Weather, World } from '../../types';
 // wind, wetness, cloud shadows and the close-view cutaway stay coherent across
 // terrain, foliage, bark and water without per-material bookkeeping.
 
-export const WATER_LEVEL = 0.32;
-export const GROUND_HALF = 128;          // detail ground texture covers ±128 m
-export const HEIGHT_HALF = 220;          // GPU height texture covers ±220 m
+
 
 export interface EnvState {
   hour: number; dayOfYear: number; daylight: number; night: number;
@@ -111,7 +111,7 @@ export function prefixUploader(attribute: THREE.BufferAttribute) {
 }
 
 export const MAX_FEED = 8;
-export const BARK_MEAN = new THREE.Color('#857b6b');
+
 
 export interface FieldFruitUniform extends THREE.IUniform<THREE.Texture> {
   readonly params: THREE.IUniform<THREE.Vector2>;
@@ -184,11 +184,6 @@ export interface SharedUniforms {
    * switches them on. Default 0.5 (day) for standalone callers; sky.ts updates it each frame. */
   uSunY: THREE.IUniform<number>;
 }
-
-/** Linear albedo of the field overview's cartographic surround, the one source of the matte colour: sky.ts lights it
- * into uOverviewMatte, which the map's outer band (overview.ts) and the sky backdrop both fade to at full overview, so
- * the map's straight cut edge disappears. */
-export const OVERVIEW_MATTE = new THREE.Color().setRGB(0.07, 0.075, 0.062, THREE.LinearSRGBColorSpace);
 
 export const MAX_TROOPS = 8;
 export const MAX_BEND = 24;
@@ -412,14 +407,6 @@ export function installAtmosphere() {
 `;
 }
 
-/** Perspective views: no haze, mist or shaft glow within this distance (m) of the camera, so the followed animal (close
- * orbit ~8–14 m) is never veiled. The fog (sky.ts) and the sun shafts (weather.ts) share it. Design assumption. */
-export const HAZE_START_PERSPECTIVE = 15;
-
-/** Linear scene luminance above which a pixel feeds the bloom pass (post.ts). The sky dome keeps itself under it
- * (sky.ts), so only highlights on things (sun glints, wet leaves, lightning-lit surfaces) and the sun disc bloom. */
-export const BLOOM_THRESHOLD = 2.2;
-
 export function setAtmosphere(fog: THREE.Fog, density: number, start: number, mist: number) {
   fog.near = density;
   fog.far = Math.max(0, Math.floor(start)) + THREE.MathUtils.clamp(mist, 0, 0.995);
@@ -430,6 +417,11 @@ export function setAtmosphere(fog: THREE.Fog, density: number, start: number, mi
 // ---------------------------------------------------------------------------
 
 export interface PatchOptions {
+  litter?: { albedo: THREE.Texture; normal: THREE.Texture; mean: THREE.Vector4; rainAtlas: THREE.Texture };
+  fruit?: { glow: THREE.IUniform<number>; scale: THREE.IUniform<number>; min: THREE.IUniform<THREE.Vector4> };
+  crop?: { map: THREE.Texture; strength: THREE.IUniform<number> };
+  ring?: boolean;
+  overview?: { hole: THREE.IUniform<THREE.Vector3>; weight: THREE.IUniform<number>; half: number };
   ground?: boolean;
   leafDetail?: THREE.Texture;
   feed?: boolean;
@@ -859,7 +851,10 @@ function directionalLights(opts: PatchOptions) {
 }
 
 /** Injects shared wind / wetness / cloud-shadow / cutaway behaviour into a built-in material. */
+// Material identity survives culling, instancing and window swaps. No GLSL parsing.
+export const surfaceOptions = new WeakMap<THREE.Material, Readonly<PatchOptions>>();
 export function patchMaterial<T extends THREE.Material>(material: T, uniforms: SharedUniforms, opts: PatchOptions): T {
+  surfaceOptions.set(material, opts);
   if (Number(!!opts.stone) + Number(!!opts.log) + Number(!!opts.bark) > 1)
     throw new Error('Choose only one of stone, log or bark');
   const key = `env-ws2-v2:env:${opts.wind ?? 'none'}:${opts.plantHeight ?? 0}:${opts.fade ?? '-'}:${opts.keep ?? 0}:${opts.far ?? 0}:${opts.wet ?? 0}:${opts.cloud ? 1 : 0}:${opts.foliage ? 1 : 0}:${opts.moss ?? 0}:${opts.bark ? 1 : 0}${(material as THREE.Material & { normalMap?: THREE.Texture | null }).normalMap ? 'n' : ''}:${opts.forestAO ? 1 : 0}:${opts.stone ? 1 : 0}:${opts.a2c ? 1 : 0}:${opts.nearField ? 1 : 0}:${opts.territory ? 1 : 0}:${opts.bend ? 1 : 0}:${opts.drape ? 1 : 0}:ld${opts.leafDetail ? 1 : 0}:feed${opts.feed ? 1 : 0}:plant${opts.plantProfile ? 1 : 0}:log${opts.log ? 1 : 0}:ground${opts.ground ? 1 : 0}`;
