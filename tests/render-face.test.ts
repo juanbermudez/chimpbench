@@ -10,8 +10,10 @@ import { createIdleCtx, idleOverlay } from '../src/render/creatures/idle';
 import { IDLE } from '../src/render/creatures/secondary';
 import { Posture } from '../src/render/creatures/intention';
 import {
-  FACS, FD, FACE_DRIVE_SIZE, JAW_K, JAW_OPEN_MAX, corrFunnelJawOpen, corrJawOpenLipSeal, corrScreamCorners, createFACS, createFaceDrive,
-  faceDriveFromPose, jawAngle, solveChimpFACS, swellMid, swellPeak, writeFACS,
+  AU26_RIG_SCALE, AU26_SCULPT_MAX, FACS, FACE_MORPH_COUNT, FACE_MORPH_NAMES, FD, FACE_DRIVE_SIZE, JAW_K, JAW_OPEN_MAX,
+  applyFacsMorphBinding, bindAU26Weight, corrFunnelJawOpen, corrJawOpenLipSeal, corrScreamCorners, createFACS,
+  createFaceDrive, createFacsMorphBinding, evalMorphTargets, faceDriveFromPose, jawAngle, resolveFaceMorphWeights,
+  solveChimpFACS, swellMid, swellPeak, writeFACS,
 } from '../src/render/creatures/face';
 import { mulberry32 } from './helpers/rig-fixture';
 
@@ -75,7 +77,7 @@ test('JAW_OPEN_MAX is the largest jaw X any clip, call or idle overlay writes th
   // The face rig in creatures.ts is the only writer of the jaw angle; the copy in face.ts must carry its numbers.
   const src = readFileSync(new URL('../src/render/creatures.ts', import.meta.url), 'utf8');
   const rig = /v\[B\.jaw \* 3\] \+= m \* ([\d.]+) \+ g \* ([\d.]+) - pr \* ([\d.]+);/.exec(src);
-  assert.ok(rig, 'creatures.ts face rig line found');
+  if (!rig) assert.fail('creatures.ts face rig line found');
   assert.deepEqual([+rig[1], +rig[2], +rig[3]], [JAW_K.mouth, JAW_K.grin, JAW_K.press]);
   let best = -Infinity, where = '', clipJaw = 0;
   everyFrame((v, tag) => {
@@ -235,4 +237,50 @@ test('the solver is deterministic and allocates nothing once warm', () => {
   assert.deepEqual(a, b);
   const bytes = allocated(i => { const k = (i & 63) * FACE_DRIVE_SIZE; for (let j = 0; j < FACE_DRIVE_SIZE; j++) d[j] = table[k + j]; solveChimpFACS(d, w); corrScreamCorners(w); });
   assert.ok(bytes < 16 * 1024, `the solver allocated ${bytes} B over 200,000 calls`);
+});
+
+test('AU26 rig-binding calibration (0.335 / 0.70) and zero-allocation morph target evaluation', () => {
+  assert.equal(JAW_OPEN_MAX, 0.335, 'GF-7: JAW_OPEN_MAX stays 0.335 rad');
+  assert.equal(AU26_SCULPT_MAX, 0.70);
+  assert.ok(Math.abs(AU26_RIG_SCALE - 0.335 / 0.70) < 1e-12);
+  assert.ok(Math.abs(AU26_RIG_SCALE - 0.4785714285714286) < 1e-12);
+  assert.equal(bindAU26Weight(0), 0);
+  assert.ok(Math.abs(bindAU26Weight(1) - AU26_RIG_SCALE) < 1e-12);
+  assert.ok(Math.abs(bindAU26Weight(0.5) - 0.5 * AU26_RIG_SCALE) < 1e-12);
+  assert.equal(FACE_MORPH_COUNT, 24);
+
+  const targets = [...FACE_MORPH_NAMES, 'AU26_jawDrop', 'AU19_tongueProtrude', 'SWELL_MID', 'SWELL_PEAK'];
+  const binding = createFacsMorphBinding(targets, AU26_SCULPT_MAX);
+  assert.equal(binding.au26Index, 24);
+  assert.ok(Math.abs(binding.au26Scale - AU26_RIG_SCALE) < 1e-12);
+
+  const d = createFaceDrive(), w = createFACS(), out24 = new Float32Array(24), outAll = new Float32Array(targets.length);
+  d[FD.mouth] = 1.0; d[FD.grin] = 1.0; d[FD.tongue] = 0.8;
+  solveChimpFACS(d, w);
+  resolveFaceMorphWeights(w, out24);
+  applyFacsMorphBinding(binding, w, 0.75, outAll);
+  for (let i = 0; i < 24; i++) assert.equal(outAll[i], out24[i], `face target ${i} matches`);
+  assert.ok(Math.abs(outAll[24] - AU26_RIG_SCALE) < 1e-6, 'AU26_jawDrop scaled by 0.335 / 0.70 at rig binding');
+  assert.ok(Math.abs(outAll[25] - 0.8) < 1e-6, 'AU19_tongueProtrude bound');
+  assert.ok(Math.abs(outAll[26] - 0.5) < 1e-6 && Math.abs(outAll[27] - 0.5) < 1e-6, 'SWELL_MID/PEAK bound');
+
+  // Vertex & normal evaluation from solveChimpFACS weights.
+  const basePos = new Float32Array([0, 1.09, 0.13, 0.03, 1.09, 0.13]);
+  const baseNrm = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const deltaPos = targets.map(name => new Float32Array(name === 'AU26_jawDrop' ? [0, -0.070, 0, 0, -0.070, 0] : [0, 0, 0, 0, 0, 0]));
+  const deltaNrm = targets.map(name => new Float32Array(name === 'AU26_jawDrop' ? [0, -0.4, 0, 0, -0.4, 0] : [0, 0, 0, 0, 0, 0]));
+  const outPos = new Float32Array(6), outNrm = new Float32Array(6);
+  evalMorphTargets(basePos, baseNrm, deltaPos, deltaNrm, outAll, outPos, outNrm);
+  assert.ok(Math.abs((basePos[1] - outPos[1]) - 0.070 * AU26_RIG_SCALE) < 1e-6);
+  const nLen = Math.hypot(outNrm[0], outNrm[1], outNrm[2]);
+  assert.ok(Math.abs(nLen - 1) < 1e-6 && outNrm[1] < 0, 'morphed normal is renormalized and pitched down');
+
+  // Zero per-frame allocation in morph weight binding + vertex/normal evaluation.
+  const morphBytes = allocated(i => {
+    d[FD.mouth] = (i & 15) / 15;
+    solveChimpFACS(d, w);
+    applyFacsMorphBinding(binding, w, 0.5, outAll);
+    evalMorphTargets(basePos, baseNrm, deltaPos, deltaNrm, outAll, outPos, outNrm);
+  });
+  assert.ok(morphBytes < 16 * 1024, `morph binding + eval allocated ${morphBytes} B over 200,000 calls`);
 });

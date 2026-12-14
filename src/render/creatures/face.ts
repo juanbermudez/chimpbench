@@ -62,6 +62,25 @@ export function jawAngle(mouth: number, grin: number, press: number): number {
  */
 export const JAW_OPEN_MAX = 0.335;
 
+/**
+ * Full-range jaw opening angle (rad) for sculpted AU26_jawDrop morph targets (PLAN-FABLE §2.3, review-e1-fable §5.2).
+ * Motion clips stay untouched at JAW_OPEN_MAX = 0.335 rad (keeping GF-7 green); when binding AU26_jawDrop to a
+ * full-range 0.70 rad sculpted morph target, the weight is scaled once at rig binding by AU26_RIG_SCALE (0.335 / 0.70).
+ */
+export const AU26_SCULPT_MAX = 0.70;
+export const AU26_RIG_SCALE = JAW_OPEN_MAX / AU26_SCULPT_MAX;
+
+/** Canonical morph target names in ASSET-SPECS-CHAR-FABLE §3.2 order. */
+export const FACE_MORPH_NAMES = [
+  FACS_NAMES[0], FACS_NAMES[1], FACS_NAMES[2], FACS_NAMES[3], FACS_NAMES[4], FACS_NAMES[5], FACS_NAMES[6],
+  FACS_NAMES[7], FACS_NAMES[8], FACS_NAMES[9], FACS_NAMES[10], FACS_NAMES[11], FACS_NAMES[12], FACS_NAMES[13],
+  FACS_NAMES[14], FACS_NAMES[15], FACS_NAMES[16], FACS_NAMES[17], FACS_NAMES[18], FACS_NAMES[19], FACS_NAMES[20],
+  'CORR_jawOpenLipSeal', 'CORR_funnelJawOpen', 'CORR_screamCorners',
+] as const;
+export const FACE_MORPH_COUNT = FACE_MORPH_NAMES.length;
+export const ORAL_MORPH_NAMES = ['AU19_tongueProtrude'] as const;
+export const FEMALE_BODY_MORPH_NAMES = ['SWELL_MID', 'SWELL_PEAK'] as const;
+
 const clamp01 = (x: number) => (x > 0 ? (x < 1 ? x : 1) : 0);
 const smoothstep = (a: number, b: number, x: number) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const max = (a: number, b: number) => (a > b ? a : b);
@@ -129,4 +148,136 @@ export function swellPeak(p2y: number): number { const s = p2y > 0 ? p2y : 0; re
 export function writeFACS(data: Float32Array, slot: number, w: Float32Array): void {
   const o = (slot * ROW_TEXELS + ROW.F0) * 4;
   for (let i = 0; i < FACS_COUNT; i++) data[o + i] = w[i];
+}
+
+/**
+ * Rig-binding calibration for a sculpted AU26_jawDrop morph target: scales the clip-normalized w[22] (where 1.0 =
+ * JAW_OPEN_MAX = 0.335 rad) into the target's sculpted range (default AU26_SCULPT_MAX = 0.70 rad -> scale 0.335 / 0.70).
+ */
+export function bindAU26Weight(w22: number, sculptMaxRad = AU26_SCULPT_MAX): number {
+  const scale = sculptMaxRad > 1e-6 ? JAW_OPEN_MAX / sculptMaxRad : 1;
+  return clamp01(clamp01(w22) * scale);
+}
+
+/**
+ * Fills the 24 standard face morph weights (FACE_MORPH_NAMES order: primaries 0..20 plus the 3 derived correctives)
+ * from the 28-float ChimpFACS vector `w` into caller-owned `out`. Zero heap allocations.
+ */
+export function resolveFaceMorphWeights(w: Float32Array, out: Float32Array): Float32Array {
+  for (let i = 0; i < 21; i++) out[i] = clamp01(w[i]);
+  out[21] = corrJawOpenLipSeal(w);
+  out[22] = corrFunnelJawOpen(w);
+  out[23] = corrScreamCorners(w);
+  return out;
+}
+
+// Binding opcodes for arbitrary glTF morph target lists (resolved once at asset load, evaluated with zero allocations).
+// Opcode 0 = unbound target.
+const BIND_FACS = 1, BIND_AU26 = 2, BIND_CORR_SEAL = 3, BIND_CORR_FUNNEL = 4, BIND_CORR_SCREAM = 5, BIND_SWELL_MID = 6, BIND_SWELL_PEAK = 7;
+
+export interface FacsMorphBinding {
+  readonly count: number;
+  readonly targetNames: readonly string[];
+  readonly ops: Uint8Array;
+  readonly channel: Int8Array;
+  readonly au26Index: number;
+  readonly au26Scale: number;
+}
+
+/**
+ * Compiles a glTF primitive's `targetNames` list into a zero-allocation per-frame morph binding table. Any target
+ * named `AU26_jawDrop` is bound with `JAW_OPEN_MAX / sculptMaxRad` (0.335 / 0.70 ≈ 0.479 by default) so full-range
+ * 0.70 rad sculpted jaw targets match the clip rig without modifying motion clips.
+ */
+export function createFacsMorphBinding(targetNames: readonly string[], sculptMaxRad = AU26_SCULPT_MAX): FacsMorphBinding {
+  const count = targetNames.length;
+  const ops = new Uint8Array(count);
+  const channel = new Int8Array(count).fill(-1);
+  const au26Scale = sculptMaxRad > 1e-6 ? Math.min(1, JAW_OPEN_MAX / sculptMaxRad) : 1;
+  let au26Index = -1;
+  for (let i = 0; i < count; i++) {
+    const name = targetNames[i];
+    if (name === 'AU26_jawDrop') {
+      ops[i] = BIND_AU26; channel[i] = FACS.jawDrop; au26Index = i;
+    } else if (name === 'CORR_jawOpenLipSeal') {
+      ops[i] = BIND_CORR_SEAL;
+    } else if (name === 'CORR_funnelJawOpen') {
+      ops[i] = BIND_CORR_FUNNEL;
+    } else if (name === 'CORR_screamCorners') {
+      ops[i] = BIND_CORR_SCREAM;
+    } else if (name === 'SWELL_MID') {
+      ops[i] = BIND_SWELL_MID;
+    } else if (name === 'SWELL_PEAK') {
+      ops[i] = BIND_SWELL_PEAK;
+    } else {
+      const idx = FACS_NAMES.indexOf(name as (typeof FACS_NAMES)[number]);
+      if (idx >= 0 && name !== 'reserved') { ops[i] = BIND_FACS; channel[i] = idx; }
+    }
+  }
+  return { count, targetNames: [...targetNames], ops, channel, au26Index, au26Scale };
+}
+
+/**
+ * Evaluates a pre-compiled `FacsMorphBinding` from ChimpFACS weights `w` (28 floats in FACS_NAMES order) and swelling
+ * scalar `p2y` into caller-owned `out` (`out.length >= binding.count`). Zero heap allocations.
+ */
+export function applyFacsMorphBinding(binding: FacsMorphBinding, w: Float32Array, p2y: number, out: Float32Array): Float32Array {
+  const { count, ops, channel, au26Scale } = binding;
+  for (let i = 0; i < count; i++) {
+    switch (ops[i]) {
+      case BIND_FACS: out[i] = clamp01(w[channel[i]]); break;
+      case BIND_AU26: out[i] = clamp01(w[FACS.jawDrop] * au26Scale); break;
+      case BIND_CORR_SEAL: out[i] = corrJawOpenLipSeal(w); break;
+      case BIND_CORR_FUNNEL: out[i] = corrFunnelJawOpen(w); break;
+      case BIND_CORR_SCREAM: out[i] = corrScreamCorners(w); break;
+      case BIND_SWELL_MID: out[i] = swellMid(p2y); break;
+      case BIND_SWELL_PEAK: out[i] = swellPeak(p2y); break;
+      default: out[i] = 0; break;
+    }
+  }
+  return out;
+}
+
+/**
+ * CPU reference morph target vertex & normal evaluation (ASSET-SPECS-CHAR-FABLE §3.1, GF-6):
+ *   outPos[v] = basePos[v] + sum_k weights[k] * deltaPos[k][v]
+ *   outNrm[v] = normalize(baseNrm[v] + sum_k weights[k] * deltaNrm[k][v])
+ * Caller owns `outPos` and `outNrm`; allocates nothing per call.
+ */
+export function evalMorphTargets(
+  basePos: Float32Array,
+  baseNrm: Float32Array,
+  deltaPos: readonly Float32Array[],
+  deltaNrm: readonly Float32Array[],
+  weights: Float32Array,
+  outPos: Float32Array,
+  outNrm: Float32Array,
+  vertexCount = Math.floor(basePos.length / 3),
+): void {
+  const floats = vertexCount * 3;
+  for (let i = 0; i < floats; i++) { outPos[i] = basePos[i]; outNrm[i] = baseNrm[i]; }
+  const targets = Math.min(weights.length, deltaPos.length);
+  let anyNormal = false;
+  for (let t = 0; t < targets; t++) {
+    const wt = weights[t];
+    if (wt === 0) continue;
+    const dp = deltaPos[t];
+    const dn = t < deltaNrm.length ? deltaNrm[t] : null;
+    const pLen = Math.min(floats, dp.length);
+    for (let i = 0; i < pLen; i++) outPos[i] += dp[i] * wt;
+    if (dn && dn.length >= 3) {
+      anyNormal = true;
+      const nLen = Math.min(floats, dn.length);
+      for (let i = 0; i < nLen; i++) outNrm[i] += dn[i] * wt;
+    }
+  }
+  if (anyNormal) {
+    for (let v = 0; v < vertexCount; v++) {
+      const o = v * 3;
+      const x = outNrm[o], y = outNrm[o + 1], z = outNrm[o + 2];
+      const l = Math.sqrt(x * x + y * y + z * z);
+      if (l > 1e-8) { const inv = 1 / l; outNrm[o] = x * inv; outNrm[o + 1] = y * inv; outNrm[o + 2] = z * inv; }
+      else { outNrm[o] = baseNrm[o]; outNrm[o + 1] = baseNrm[o + 1]; outNrm[o + 2] = baseNrm[o + 2]; }
+    }
+  }
 }

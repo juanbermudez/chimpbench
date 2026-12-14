@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { develop, exposureGain } from '../src/render/creatures/portrait';
+import * as T from 'three/webgpu';
+import { buildChimpGeometry } from '../src/render/creatures/body';
+import { slicePortraitBustFromBody, validatePortraitBust } from '../src/render/creatures/body-hero';
+import { develop, exposureGain, PORTRAIT_LAYER, PORTRAIT_SIZE, type PortraitSubject } from '../src/render/creatures/portrait';
 import { portraitLevel } from '../src/render/creatures';
+import {
+  PORTRAIT_BUST_MAX_VERTICES, PORTRAIT_BYTES, PORTRAIT_READBACK_BYTES, PORTRAIT_ROW,
+  createGpuPortrait, portraitBustBytes, type PortraitRenderer,
+} from '../src/render/webgpu/webgpu-portrait';
 
 // Chimp snapshot (src/render/creatures/portrait.ts): the CPU "developing" of the half-float picture.
 
@@ -83,4 +90,134 @@ test('portrait level: the sculpted hero once it is the drawn hero, else the fine
   assert.equal(portraitLevel(L(2, 1), true), 1, 'no hero yet: the finest loaded');
   assert.equal(portraitLevel(L(2), false), 2);
   assert.equal(portraitLevel(L(2, 3), true), 3, 'the asset may arrive before the procedural levels');
+});
+
+test('WebGPU dedicated <6,000-vertex portrait bust path: draws bust, enforces PORTRAIT_BYTES, and falls back silently to hero', async () => {
+  const lod0 = buildChimpGeometry(0.015).geometry;
+  const bust = slicePortraitBustFromBody(lod0);
+  if (!bust) assert.fail('sliced bust built from LOD0');
+  assert.ok(bust.getAttribute('position').count > 0 && bust.getAttribute('position').count <= PORTRAIT_BUST_MAX_VERTICES);
+  assert.deepEqual(validatePortraitBust(bust), []);
+  assert.ok(portraitBustBytes(bust) > 0);
+
+  // Oversized bust (>6,000 vertices) must be rejected cleanly so portrait falls back to hero.
+  const oversized = new T.BufferGeometry();
+  const bigV = PORTRAIT_BUST_MAX_VERTICES + 1;
+  for (const [name, size] of [['position', 3], ['normal', 3], ['aSkinIndex', 4], ['aSkinWeight', 4], ['aRegA', 4], ['aRegB', 4], ['aRegC', 4]] as const) {
+    const arr = new Float32Array(bigV * size);
+    if (name === 'aSkinWeight') for (let i = 0; i < bigV; i++) arr[i * 4] = 1;
+    oversized.setAttribute(name, new T.Float32BufferAttribute(arr, size));
+  }
+  oversized.setIndex([0, 1, 2]);
+  assert.ok(validatePortraitBust(oversized).length > 0, 'oversized bust rejected');
+
+  // Scripted WebGPU portrait host verifying bust draw, hero visibility restoration, ledger discipline, and silent fallback.
+  const scene = new T.Scene();
+  const heroMesh = new T.InstancedMesh(lod0 as unknown as T.BufferGeometry, new T.MeshBasicMaterial(), 1);
+  heroMesh.name = 'chimp-portrait';
+  heroMesh.layers.set(PORTRAIT_LAYER);
+  heroMesh.geometry.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([2]), 1));
+  heroMesh.geometry.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+  scene.add(heroMesh);
+
+  let currentBust: T.BufferGeometry | null = bust as unknown as T.BufferGeometry;
+  let allowBustBind = true, allowBustReserve = true;
+  const reserved: number[] = [], bustReserved: number[] = [], boundNames: string[] = [];
+  const drawVisibility: { hero: boolean; bust: boolean }[] = [];
+  const pixels = new Uint16Array(PORTRAIT_READBACK_BYTES / 2);
+  for (let y = 0; y < PORTRAIT_SIZE; y++) for (let x = 0; x < PORTRAIT_SIZE; x++) {
+    const v = [0.25, 0.2, 0.15, 1.0].map(c => T.DataUtils.toHalfFloat(c));
+    pixels.set(v, (y * PORTRAIT_ROW + x) * 4);
+  }
+  let rt: T.RenderTarget | null = null;
+  const renderer = {
+    getRenderTarget: () => rt, setRenderTarget: (t: T.RenderTarget | null) => { rt = t; },
+    getClearColor: (c: T.Color) => c.setHex(0), getClearAlpha: () => 1, setClearColor() {},
+    compileAsync: async () => {},
+    render: () => {
+      const bm = scene.getObjectByName('chimp-portrait-bust');
+      drawVisibility.push({ hero: heroMesh.visible, bust: bm?.visible ?? false });
+    },
+    readRenderTargetPixelsAsync: async () => pixels,
+  } as unknown as PortraitRenderer;
+
+  let bustWrapDisposed = 0;
+  const boundBustGeos = new Set<T.BufferGeometry>();
+  const portrait = createGpuPortrait({
+    renderer, scene,
+    bind: m => {
+      boundNames.push(m.name);
+      if (m.name === 'chimp-portrait-bust') {
+        if (!boundBustGeos.has(m.geometry)) {
+          boundBustGeos.add(m.geometry);
+          m.geometry.addEventListener('dispose', () => { bustWrapDisposed++; });
+        }
+        return allowBustBind;
+      }
+      return true;
+    },
+    reserve: bytes => { reserved.push(bytes); return true; },
+    bust: () => currentBust,
+    reserveBust: bytes => { bustReserved.push(bytes); return allowBustReserve; },
+  });
+  const source = {
+    portrait: (_id: number, out: PortraitSubject) => {
+      out.head.set(0, 1.1, 0); out.face.set(0, 0, 1); out.up.set(0, 1, 0); out.size = 1.5;
+      return true;
+    },
+  };
+  const canvas = {
+    width: 0, height: 0, hidden: true, dataset: {} as Record<string, string>,
+    getContext: () => ({
+      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+      putImageData() {},
+    }),
+  } as unknown as HTMLCanvasElement;
+
+  const take = async (id: number, now: number) => {
+    portrait.request(id, canvas);
+    portrait.render(source, now, true);
+    await new Promise(r => setTimeout(r, 0));
+    portrait.render(source, now + 16, true);
+    await new Promise(r => setTimeout(r, 0));
+  };
+
+  // 1. Valid <6k bust path: reserves exact PORTRAIT_BYTES + bust bytes, hides hero only during draw, restores after.
+  await take(1, 1000);
+  assert.deepEqual(reserved, [PORTRAIT_BYTES], 'PORTRAIT_BYTES ledger discipline preserved');
+  assert.equal(bustReserved.length, 1);
+  assert.equal(portrait.usingBust, true);
+  assert.equal(portrait.stats.bustDraws, 1);
+  assert.equal(portrait.stats.heroFallbacks, 0);
+  assert.deepEqual(drawVisibility[0], { hero: false, bust: true }, 'only bust drawn during portrait pass');
+  assert.equal(heroMesh.visible, true, 'hero visibility restored after draw');
+  assert.equal(scene.getObjectByName('chimp-portrait-bust')?.visible, false, 'bust hidden outside portrait pass');
+  assert.equal(portrait.redraw(), true);
+  assert.deepEqual(drawVisibility[1], { hero: false, bust: true }, 'redraw uses active bust');
+
+  // 2. Bust absent -> silent fallback to hero mesh.
+  currentBust = null;
+  await take(2, 1500);
+  assert.equal(portrait.usingBust, false);
+  assert.equal(portrait.stats.heroFallbacks, 1);
+  assert.deepEqual(drawVisibility[2], { hero: true, bust: false }, 'hero drawn when bust absent');
+
+  // 3. Oversized (>6,000 vertices) bust -> silent fallback to hero mesh.
+  currentBust = oversized;
+  await take(3, 2000);
+  assert.equal(portrait.usingBust, false);
+  assert.equal(portrait.stats.heroFallbacks, 2);
+
+  // 4. Bust refused by bind() -> silent fallback to hero mesh.
+  currentBust = bust as unknown as T.BufferGeometry;
+  allowBustBind = false;
+  await take(4, 2500);
+  assert.equal(portrait.usingBust, false);
+  assert.equal(portrait.stats.heroFallbacks, 3);
+  assert.equal(boundNames.at(-1), 'chimp-portrait');
+
+  portrait.dispose();
+  assert.equal(scene.getObjectByName('chimp-portrait-bust'), undefined, 'bust mesh cleaned up on dispose');
+  assert.equal(bustWrapDisposed, 1, 'bust wrapper geometry disposed on portrait.dispose() for packer ledger release');
+  lod0.dispose(); bust.dispose(); oversized.dispose();
 });
