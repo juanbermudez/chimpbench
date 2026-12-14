@@ -221,20 +221,35 @@ export function predictChain(core: XpbdCore, slot: number, node0: number, n: num
 
 const F32_MAX = 3.4028234663852886e38;
 
-/** Validates and writes a `ContactSurface` into the per-node contact cache, preserving dry `waterY = -Infinity`. */
+/**
+ * True iff `out` carries a finite float32 `solidY`, a finite upward non-degenerate normal, and either a finite
+ * float32 `waterY` or the explicit dry sentinel `waterY === -Infinity`. Rejects `NaN`, `+Infinity`, and float32
+ * overflow in any field before the surface can be cached or consumed.
+ */
+export function isValidSurface(out: ContactSurface): boolean {
+  const sy = out.solidY, wy = out.waterY;
+  const nx = out.nx, ny = out.ny, nz = out.nz;
+  const n2 = nx * nx + ny * ny + nz * nz;
+  return sy >= -F32_MAX && sy <= F32_MAX
+    && ((wy >= -F32_MAX && wy <= F32_MAX) || wy === -Infinity)
+    && n2 > 1e-12 && n2 <= 1e38 && ny > 0;
+}
+
+/** Validates and writes a `ContactSurface` into the per-node contact cache, accepting only finite `waterY` or dry `-Infinity`. */
 export function cacheContact(c: Float32Array, o: number, x: number, z: number, out: ContactSurface): boolean {
-  const sy = out.solidY;
+  const sy = out.solidY, wy = out.waterY;
   let nx = out.nx, ny = out.ny, nz = out.nz;
   const n2 = nx * nx + ny * ny + nz * nz;
-  if (!(sy >= -F32_MAX && sy <= F32_MAX && n2 > 1e-12 && n2 <= 1e38 && ny > 0)) { c[o] = 0; return false; }
+  if (!(sy >= -F32_MAX && sy <= F32_MAX && ((wy >= -F32_MAX && wy <= F32_MAX) || wy === -Infinity) && n2 > 1e-12 && n2 <= 1e38 && ny > 0)) {
+    c[o] = 0;
+    return false;
+  }
   if (n2 < 0.999999 || n2 > 1.000001) {
     const invN = 1 / Math.sqrt(n2);
     nx *= invN; ny *= invN; nz *= invN;
   }
-  const wy = out.waterY;
   c[o] = 1; c[o + 1] = x; c[o + 2] = sy; c[o + 3] = z;
-  c[o + 4] = nx; c[o + 5] = ny; c[o + 6] = nz;
-  c[o + 7] = wy <= F32_MAX ? wy : -Infinity;
+  c[o + 4] = nx; c[o + 5] = ny; c[o + 6] = nz; c[o + 7] = wy;
   return true;
 }
 
@@ -305,9 +320,9 @@ export function collideGround(core: XpbdCore, i: number): void {
   const p = core.banks.current, q = i * NODE_STRIDE, r = p[q + 3];
   const c = core.contact, o = i * CONTACT_STRIDE;
   if (!(c[o] > 0)) return;
-  const sy = c[o + 2], nx = c[o + 4], ny = c[o + 5], nz = c[o + 6];
+  const sy = c[o + 2], nx = c[o + 4], ny = c[o + 5], nz = c[o + 6], wy = c[o + 7];
   const n2 = nx * nx + ny * ny + nz * nz;
-  if (sy - sy !== 0 || n2 - n2 !== 0 || n2 <= 1e-12 || !(ny > 0)) return;
+  if (!(sy >= -F32_MAX && sy <= F32_MAX && ((wy >= -F32_MAX && wy <= F32_MAX) || wy === -Infinity) && n2 > 1e-12 && n2 <= 1e38 && ny > 0)) return;
   const d = (p[q] - c[o + 1]) * nx + (p[q + 1] - sy) * ny + (p[q + 2] - c[o + 3]) * nz;
   if (d >= r) return;
   const k = r - d;

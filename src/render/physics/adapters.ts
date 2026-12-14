@@ -111,6 +111,10 @@ const VEC_A_OUT = VEC_A as unknown as Vector4;
 const VEC_B_OUT = VEC_B as unknown as Vector4;
 const TRUNK_DIST2 = new Float64Array(MAX_TRUNKS);
 const TRUNK_KEY = new Int32Array(MAX_TRUNKS);
+const TRUNK_RANK_X = new Float32Array(MAX_TRUNKS);
+const TRUNK_RANK_Z = new Float32Array(MAX_TRUNKS);
+const HASH_F32 = new Float32Array(2);
+const HASH_U32 = new Uint32Array(HASH_F32.buffer);
 const FOCUS_SCRATCH = new Float64Array(2);
 const Y_SCRATCH = new Float64Array(2);
 
@@ -159,20 +163,34 @@ function resetSeenXz(): void {
   if (++seenXzStamp >= 0x7ffffff0) { SEEN_XZ_STAMP.fill(0); seenXzStamp = 1; }
 }
 
-/** Returns true if float32 `(ftx, ftz)` was already seen in the current pass; otherwise records it. */
-function markXzSeen(ftx: number, ftz: number): boolean {
-  const ix = Math.round(ftx * 1024) | 0;
-  const iz = Math.round(ftz * 1024) | 0;
-  let slot = (Math.imul(ix, 73856093) ^ Math.imul(iz, 19349663)) & SEEN_MASK;
+/**
+ * Returns true if float32 `(ftx, ftz)` was already seen in the current cold live pass; otherwise records it.
+ * Uses full IEEE-754 float32 bit mixing (immune to 4096-aligned grid collisions) plus a bounded retained-row
+ * fallback if the 64-probe chain ever saturates.
+ */
+function markXzSeen(ftx: number, ftz: number, retainedCount: number): boolean {
+  const cx = ftx === 0 ? 0 : ftx;
+  const cz = ftz === 0 ? 0 : ftz;
+  HASH_F32[0] = cx;
+  HASH_F32[1] = cz;
+  let h = Math.imul(HASH_U32[0] ^ (HASH_U32[0] >>> 16), 0x85ebca6b)
+    ^ Math.imul(HASH_U32[1] ^ (HASH_U32[1] >>> 16), 0xc2b2ae35);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0x27d4eb2d);
+  h ^= h >>> 15;
+  let slot = h & SEEN_MASK;
   for (let p = 0; p < 64; p++) {
     if (SEEN_XZ_STAMP[slot] !== seenXzStamp) {
       SEEN_XZ_STAMP[slot] = seenXzStamp;
-      SEEN_XZ_X[slot] = ftx;
-      SEEN_XZ_Z[slot] = ftz;
+      SEEN_XZ_X[slot] = cx;
+      SEEN_XZ_Z[slot] = cz;
       return false;
     }
-    if (SEEN_XZ_X[slot] === ftx && SEEN_XZ_Z[slot] === ftz) return true;
+    if (SEEN_XZ_X[slot] === cx && SEEN_XZ_Z[slot] === cz) return true;
     slot = (slot + 1) & SEEN_MASK;
+  }
+  for (let i = 0; i < retainedCount; i++) {
+    if (TRUNK_RANK_X[i] === cx && TRUNK_RANK_Z[i] === cz) return true;
   }
   return false;
 }
@@ -279,17 +297,26 @@ export function bakeTrunkCapsules(
 
   // Pass 2: unmatched ID-less decorative trunks from E1 trunkList (keyed negatively: -(listIdx + 1)).
   if (includeDecorative && trunkList && nList > 0) {
-    resetSeenXz();
+    // Mount-time exact collision-free deduplication by canonical float32 (x, z).
+    const seenXz = new Set<string>();
     // Seed seen XZ with simulated tree positions so a duplicate list entry at a simulated trunk is never repeated.
-    for (let i = 0; i < simulatedCount; i++) markXzSeen(Math.fround(rankXZ[i * 2]), Math.fround(rankXZ[i * 2 + 1]));
+    for (let i = 0; i < simulatedCount; i++) {
+      const sx = Math.fround(rankXZ[i * 2]) || 0;
+      const sz = Math.fround(rankXZ[i * 2 + 1]) || 0;
+      seenXz.add(`${sx},${sz}`);
+    }
     for (let i = 0; i < nList; i++) {
       if (matchedList![i]) continue;
       const lo = i * 4;
       const tx = trunkList[lo], tz = trunkList[lo + 1], r = trunkList[lo + 2], topY = trunkList[lo + 3];
       if (tx - tx !== 0 || tz - tz !== 0 || r - r !== 0 || topY - topY !== 0 || !(r > 0)) continue;
-      if (markXzSeen(Math.fround(tx), Math.fround(tz))) continue;
+      // Validate base height and vertical span BEFORE marking XZ seen so an invalid low top never suppresses a later valid row.
       const rawY = groundHeight ? groundHeight(tx, tz) : 0;
       if (rawY - rawY !== 0 || !(topY > rawY + MIN_TRUNK_SPAN)) continue;
+      const cx = Math.fround(tx) || 0, cz = Math.fround(tz) || 0;
+      const xzKey = `${cx},${cz}`;
+      if (seenXz.has(xzKey)) continue;
+      seenXz.add(xzKey);
       const o = count * TRUNK_ROW;
       ids[count] = -(i + 1);
       rankXZ[count * 2] = tx;
@@ -433,13 +460,16 @@ function fillTrunkCapsulesLive(
       if (ax - ax !== 0 || ay - ay !== 0 || az - az !== 0 || bx - bx !== 0 || by - by !== 0 || bz - bz !== 0) continue;
       if (rA - rA !== 0 || rB - rB !== 0 || !(rA > 0) || !(rB > 0) || !(by > ay + MIN_TRUNK_SPAN)) continue;
       if (listIdx >= 0 && listIdx < LIST_MATCH_CAP) LIST_MATCH_STAMP[listIdx] = listMatchStamp;
-      markXzSeen(Math.fround(tx), Math.fround(tz));
+      const rankX = Math.fround(tx) || 0, rankZ = Math.fround(tz) || 0;
+      markXzSeen(rankX, rankZ, count);
 
       let j = count;
       while (j > 0 && (TRUNK_DIST2[j - 1] > d2 || (TRUNK_DIST2[j - 1] === d2 && TRUNK_KEY[j - 1] > key))) {
         if (j < MAX_TRUNKS) {
           TRUNK_DIST2[j] = TRUNK_DIST2[j - 1];
           TRUNK_KEY[j] = TRUNK_KEY[j - 1];
+          TRUNK_RANK_X[j] = TRUNK_RANK_X[j - 1];
+          TRUNK_RANK_Z[j] = TRUNK_RANK_Z[j - 1];
           const src = (j - 1) * TRUNK_ROW, dst = j * TRUNK_ROW;
           for (let k = 0; k < TRUNK_ROW; k++) outData[dst + k] = outData[src + k];
         }
@@ -448,6 +478,8 @@ function fillTrunkCapsulesLive(
       if (j < MAX_TRUNKS) {
         TRUNK_DIST2[j] = d2;
         TRUNK_KEY[j] = key;
+        TRUNK_RANK_X[j] = rankX;
+        TRUNK_RANK_Z[j] = rankZ;
         const dst = j * TRUNK_ROW;
         outData[dst] = ax; outData[dst + 1] = ay; outData[dst + 2] = az;
         outData[dst + 3] = bx; outData[dst + 4] = by; outData[dst + 5] = bz;
@@ -464,7 +496,6 @@ function fillTrunkCapsulesLive(
       const o = i * 4;
       const tx = trunkList[o], tz = trunkList[o + 1], r = trunkList[o + 2], topY = trunkList[o + 3];
       if (tx - tx !== 0 || tz - tz !== 0 || r - r !== 0 || topY - topY !== 0 || !(r > 0)) continue;
-      if (markXzSeen(Math.fround(tx), Math.fround(tz))) continue;
       const dx = tx - fx, dz = tz - fz, d2 = dx * dx + dz * dz;
       if (d2 > maxR2) continue;
       const key = -(i + 1);
@@ -472,13 +503,18 @@ function fillTrunkCapsulesLive(
         const worst = TRUNK_DIST2[MAX_TRUNKS - 1];
         if (d2 > worst || (d2 === worst && key >= TRUNK_KEY[MAX_TRUNKS - 1])) continue;
       }
+      // Validate base height and vertical span BEFORE marking XZ seen so an invalid low top never suppresses a later valid row.
       const rawY = groundHeight ? groundHeight(tx, tz) : 0;
       if (rawY - rawY !== 0 || !(topY > rawY + MIN_TRUNK_SPAN)) continue;
+      const rankX = Math.fround(tx) || 0, rankZ = Math.fround(tz) || 0;
+      if (markXzSeen(rankX, rankZ, count)) continue;
       let j = count;
       while (j > 0 && (TRUNK_DIST2[j - 1] > d2 || (TRUNK_DIST2[j - 1] === d2 && TRUNK_KEY[j - 1] > key))) {
         if (j < MAX_TRUNKS) {
           TRUNK_DIST2[j] = TRUNK_DIST2[j - 1];
           TRUNK_KEY[j] = TRUNK_KEY[j - 1];
+          TRUNK_RANK_X[j] = TRUNK_RANK_X[j - 1];
+          TRUNK_RANK_Z[j] = TRUNK_RANK_Z[j - 1];
           const src = (j - 1) * TRUNK_ROW, dst = j * TRUNK_ROW;
           for (let k = 0; k < TRUNK_ROW; k++) outData[dst + k] = outData[src + k];
         }
@@ -487,6 +523,8 @@ function fillTrunkCapsulesLive(
       if (j < MAX_TRUNKS) {
         TRUNK_DIST2[j] = d2;
         TRUNK_KEY[j] = key;
+        TRUNK_RANK_X[j] = rankX;
+        TRUNK_RANK_Z[j] = rankZ;
         const dst = j * TRUNK_ROW;
         outData[dst] = tx; outData[dst + 1] = rawY; outData[dst + 2] = tz;
         outData[dst + 3] = tx; outData[dst + 4] = topY; outData[dst + 5] = tz;

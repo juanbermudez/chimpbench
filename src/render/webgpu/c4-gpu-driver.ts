@@ -250,6 +250,8 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
   const mountHandoffs = new Set<string>();
   let windowGen = 0;
   const liveHandles = new Set<CullHandleRuntime>();
+  const freshHandles = new Set<CullHandleRuntime>();
+  const frameRetestEligible = new Set<CullHandleRuntime>();
   const liveSkinKinds: number[] = [];
 
   // Preallocated per-frame state: zero heap allocations across steady-state frames.
@@ -385,6 +387,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     frameCut = skinCut;
     frameCullCut = cullCut;
     frameRetestPending = false;
+    frameRetestEligible.clear();
     frameHiZRebuilt = depthChanged || hiZRebuiltPending;
     hiZRebuiltPending = false;
     frameRotation = rotation;
@@ -412,6 +415,16 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     assertAlive();
     assertPhase('begun', 'cullPrevious');
     culler.cull(gpu, 'previousHiZ');
+    // Mirror gpu-culler.ts:722–731: culler.occlusionActive updates inside cull('previousHiZ'), and only
+    // non-fresh occlusion-enabled handles in High mode receive occlusionU=1 and can dispatch a retest pass.
+    frameRetestEligible.clear();
+    const primaryOcclusion = culler.occlusionActive && culler.hiZSize !== null;
+    for (const h of liveHandles) {
+      const wasFresh = freshHandles.delete(h);
+      if (primaryOcclusion && h.cullKind.occlusion && !wasFresh) {
+        frameRetestEligible.add(h);
+      }
+    }
     phase = 'culled';
     return culler.occlusionActive;
   }
@@ -447,9 +460,21 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     assertAlive();
     assertPhase('hizBuilt', 'cullRetest');
     culler.cull(gpu, 'retest');
-    frameRetestPending = culler.occlusionActive;
+    // Mirror gpu-culler.ts:736–743: retest only dispatches survivor work when occlusion is active and at least one
+    // eligible live handle has a nonempty group batch (groupCount > 0).
+    let dispatched = false;
+    if (culler.occlusionActive && culler.hiZSize !== null) {
+      for (const h of frameRetestEligible) {
+        if (liveHandles.has(h) && h.groupCount > 0) {
+          dispatched = true;
+          break;
+        }
+      }
+    }
+    frameRetestEligible.clear();
+    frameRetestPending = dispatched;
     phase = 'retested';
-    return culler.occlusionActive;
+    return dispatched;
   }
 
   function endFrame(): C4FrameResult {
@@ -544,9 +569,12 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       const raw = culler.register(kind);
       // Keep the real Handle instance so culler.kernels() and culler.reference() accept it directly.
       liveHandles.add(raw);
+      freshHandles.add(raw);
       const originalDispose = raw.dispose.bind(raw);
       raw.dispose = () => {
         liveHandles.delete(raw);
+        freshHandles.delete(raw);
+        frameRetestEligible.delete(raw);
         originalDispose();
       };
       return raw;
@@ -663,6 +691,8 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       disposed = true;
       phase = 'idle';
       liveHandles.clear();
+      freshHandles.clear();
+      frameRetestEligible.clear();
       liveSkinKinds.length = 0;
       windowCpuKinds.clear();
       mountHandoffs.clear();

@@ -10,7 +10,7 @@ import v8 from 'node:v8';
 import {
   type ContactSurface, type Dynamics, type DynamicsEnv, type DynamicsQueries, type FruitEvents, type GroundQueries, type VineAnchors,
   FRUIT, FRUIT_ID_MAX, FRUIT_ROW, MAX_SUBSTEPS, NODE_COUNT, NODE_STRIDE, SLOT_COUNT, SUBSTEP, TRUNK_ROW, VINE_ROW, WATER_KIND_FRUIT, WATER_ROW, XPBD,
-  CLOCK, S, advanceClock, createClock, createDynamics, createTrunkCapsules, flushRodImpulses, fruitInFlight, impulseScale, isValidFruitId, kineticEnergy,
+  CLOCK, S, advanceClock, cacheContact, createClock, createDynamics, createTrunkCapsules, flushRodImpulses, fruitInFlight, impulseScale, isValidFruitId, kineticEnergy,
   rodImpulse, rodImpulseAt, rodNode0, rodStretch, setRod, slotNode0, slotNodes, updateDynamics, vineStretch,
 } from '../src/render/physics';
 
@@ -642,13 +642,16 @@ test('rodImpulse / rodImpulseAt: rejects out-of-range rod, non-integral node, sh
   assert.ok(r.d.core.vel[tip * 3 + 2] > 0, 'valid node > 4 clamps to tip node 4');
 });
 
-test('malformed ContactSurface: rejects nonfinite solidY, nonfinite normals and zero-length normals while keeping dry waterY = -Infinity', () => {
+test('malformed ContactSurface: rejects nonfinite solidY, nonfinite normals, zero-length normals and malformed waterY while keeping genuine dry waterY = -Infinity', () => {
   const cases: Array<{ name: string; mutate: (out: ContactSurface) => void }> = [
     { name: 'nx=NaN', mutate: out => { out.solidY = 0; out.nx = NaN; out.ny = 1; out.nz = 0; out.waterY = -Infinity; } },
     { name: 'solidY=+Infinity', mutate: out => { out.solidY = Infinity; out.nx = 0; out.ny = 1; out.nz = 0; out.waterY = -Infinity; } },
     { name: 'solidY=NaN', mutate: out => { out.solidY = NaN; out.nx = 0; out.ny = 1; out.nz = 0; out.waterY = -Infinity; } },
     { name: 'zero-normal', mutate: out => { out.solidY = 0; out.nx = 0; out.ny = 0; out.nz = 0; out.waterY = -Infinity; } },
     { name: 'tiny-normal', mutate: out => { out.solidY = 0; out.nx = 0; out.ny = 1e-8; out.nz = 0; out.waterY = -Infinity; } },
+    { name: 'waterY=NaN', mutate: out => { out.solidY = 1.25; out.nx = 0; out.ny = 2; out.nz = 0; out.waterY = NaN; } },
+    { name: 'waterY=+Infinity', mutate: out => { out.solidY = 1.25; out.nx = 0; out.ny = 2; out.nz = 0; out.waterY = Infinity; } },
+    { name: 'waterY=f32-overflow', mutate: out => { out.solidY = 1.25; out.nx = 0; out.ny = 2; out.nz = 0; out.waterY = 1e40; } },
   ];
   for (const tc of cases) {
     const d = createDynamics(), q = new Queries(), trunks = createTrunkCapsules();
@@ -663,6 +666,78 @@ test('malformed ContactSurface: rejects nonfinite solidY, nonfinite normals and 
     for (let f = 0; f < 10; f++) { fr.serial = f + 1; updateDynamics(d, fr, { ground: badGround, queries: q, trunks }); }
     assert.ok(allFinite(d.banks.current) && allFinite(d.core.vel), `${tc.name} must never poison banks`);
   }
+
+  // R2 waterY rejection boundary: NaN, +Infinity and float32-overflow waterY must be rejected outright
+  // in cacheContact, placeVine, flushFruit (suppression) and reconcileLost (12 s recovery), while genuine
+  // dry waterY = -Infinity (with non-unit upward normal [0, 2, 0]) is accepted and normalized.
+  const surf: ContactSurface = { y: 1.25, nx: 0, ny: 2, nz: 0, kind: 0, objectId: -1, waterY: -Infinity, solidY: 1.25 };
+  const contactBuf = new Float32Array(8);
+  assert.equal(cacheContact(contactBuf, 0, 0, 0, surf), true, 'genuine dry waterY=-Infinity accepted');
+  assert.equal(contactBuf[0], 1);
+  assert.equal(contactBuf[5], 1, 'non-unit normal [0,2,0] normalized to [0,1,0]');
+  assert.equal(contactBuf[7], -Infinity, 'dry sentinel preserved');
+
+  for (const badWater of [NaN, Infinity, 1e40, -1e40]) {
+    surf.waterY = badWater;
+    contactBuf.fill(99);
+    assert.equal(cacheContact(contactBuf, 0, 0, 0, surf), false, `cacheContact rejects waterY=${badWater}`);
+    assert.equal(contactBuf[0], 0, `valid bit cleared for waterY=${badWater}`);
+
+    const makeGround = (solidY: number): GroundQueries => ({
+      contactSurface(_x, _z, out) {
+        out.solidY = solidY; out.y = solidY; out.nx = 0; out.ny = 2; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = badWater;
+        return true;
+      },
+      contactSurfaceAt(_q, _o, out) {
+        out.solidY = solidY; out.y = solidY; out.nx = 0; out.ny = 2; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = badWater;
+        return true;
+      },
+    });
+
+    // 1. Suppression flush: must NOT consume malformed solidY=1.25 + r; keeps release Y=5.0.
+    const dFlush = createDynamics(), qFlush = new Queries(), tFlush = createTrunkCapsules();
+    qFlush.drop(10, 0, 5, 0, 0.02);
+    updateDynamics(dFlush, { dt: 1 / 60, simRate: 400, serial: 1, epoch: 1, cut: false }, { ground: makeGround(1.25), queries: qFlush, trunks: tFlush });
+    assert.equal(qFlush.settledTotal, 1);
+    assert.ok(Math.abs(qFlush.lastSettle[2] - 5) < 1e-4, `flushFruit rejected waterY=${badWater} (got y=${qFlush.lastSettle[2]})`);
+
+    // 2. Timed lost-fruit recovery (> 12 s): must NOT settle on malformed solidY=1.25 + r; clamps by maxLostDrop (100 - 50 = 50).
+    const dLost = createDynamics(), qLost = new Queries(), tLost = createTrunkCapsules();
+    qLost.drop(20, 0, 100, 0, 0.02);
+    for (let f = 0; f < 900; f++) {
+      updateDynamics(dLost, { dt: 1 / 60, simRate: 1, serial: f + 1, epoch: 1, cut: false }, { ground: makeGround(1.25), queries: qLost, trunks: tLost });
+    }
+    assert.equal(qLost.settledTotal, 1);
+    assert.ok(Math.abs(qLost.lastSettle[2] - (100 - FRUIT.maxLostDrop)) < 1e-3, `reconcileLost rejected waterY=${badWater} (got y=${qLost.lastSettle[2]})`);
+
+    // 3. Initial vine placement: malformed high floor (solidY=10) must NOT lift vine interior nodes hanging below y=2.
+    const dVine = createDynamics(), qVine = new Queries(), tVine = createTrunkCapsules();
+    qVine.vine(0, 1, 0, 2, 0, 0.015, 2, 2, 0, 2.5);
+    updateDynamics(dVine, { dt: 1 / 60, simRate: 1, serial: 1, epoch: 1, cut: true }, { ground: makeGround(10), queries: qVine, trunks: tVine });
+    const midY = dVine.banks.current[4 * NODE_STRIDE + 1];
+    assert.ok(midY < 3, `placeVine rejected malformed high floor waterY=${badWater} (midY=${midY})`);
+  }
+
+  // Control: genuine dry waterY = -Infinity with [0,2,0] DOES apply solidY + r in flushFruit, reconcileLost, and placeVine.
+  const dryGround = (solidY: number): GroundQueries => ({
+    contactSurface(_x, _z, out) {
+      out.solidY = solidY; out.y = solidY; out.nx = 0; out.ny = 2; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity;
+      return true;
+    },
+    contactSurfaceAt(_q, _o, out) {
+      out.solidY = solidY; out.y = solidY; out.nx = 0; out.ny = 2; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity;
+      return true;
+    },
+  });
+  const dDryFlush = createDynamics(), qDryFlush = new Queries(), tDry = createTrunkCapsules();
+  qDryFlush.drop(30, 0, 5, 0, 0.02);
+  updateDynamics(dDryFlush, { dt: 1 / 60, simRate: 400, serial: 1, epoch: 1, cut: false }, { ground: dryGround(1.25), queries: qDryFlush, trunks: tDry });
+  assert.ok(Math.abs(qDryFlush.lastSettle[2] - 1.27) < 1e-4, `genuine dry flush settled on solidY+r (${qDryFlush.lastSettle[2]})`);
+
+  const dDryVine = createDynamics(), qDryVine = new Queries();
+  qDryVine.vine(0, 1, 0, 2, 0, 0.015, 2, 2, 0, 2.5);
+  updateDynamics(dDryVine, { dt: 1 / 60, simRate: 1, serial: 1, epoch: 1, cut: true }, { ground: dryGround(10), queries: qDryVine, trunks: tDry });
+  assert.ok(dDryVine.banks.current[4 * NODE_STRIDE + 1] >= 10, 'genuine dry high floor lifts initial vine interior node');
 });
 
 test('GD-1: 10,000 frames of the full stage allocate nothing (0 GC, < 16 KiB) for both packed and locked scalar callbacks', () => {

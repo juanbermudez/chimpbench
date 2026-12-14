@@ -8,7 +8,7 @@ import {
   type DynamicsQueries, type GroundQueries, type TrunkCapsules, type VineAnchors,
   NODE_STRIDE, VINE_ROW, XPBD, clearSlot, createTrunkCapsules, createVineAnchors,
 } from './banks';
-import { S, SUBSTEP, type XpbdCore, finishChain, markFresh, predictChain, queryContactSurface, queryGround, restNodes, solveChain } from './xpbd';
+import { S, SUBSTEP, type XpbdCore, finishChain, isValidSurface, markFresh, predictChain, queryContactSurface, queryGround, restNodes, solveChain } from './xpbd';
 
 const N = XPBD.vines.nodes, LINKS = N - 1, SLOTS = XPBD.vines.slots;
 
@@ -91,13 +91,9 @@ function placeVine(core: XpbdCore, ground: GroundQueries | null, slot: number, n
     p[q] = ax + (bx - ax) * t; p[q + 1] = ay + (by - ay) * t - 4 * s * t * (1 - t); p[q + 2] = az + (bz - az) * t; p[q + 3] = r;
     if (ground && k > 0 && k < LINKS) {
       sc[S.qx] = p[q]; sc[S.qz] = p[q + 2];
-      if (queryContactSurface(core, ground)) {
-        const sy = core.surface.solidY, nx = core.surface.nx, ny = core.surface.ny, nz = core.surface.nz;
-        const n2 = nx * nx + ny * ny + nz * nz;
-        if (sy >= -3.4028234663852886e38 && sy <= 3.4028234663852886e38 && n2 > 1e-12 && n2 <= 1e38 && ny > 0) {
-          const floor = sy + r;
-          if (p[q + 1] < floor) p[q + 1] = floor;
-        }
+      if (queryContactSurface(core, ground) && isValidSurface(core.surface)) {
+        const floor = core.surface.solidY + r;
+        if (p[q + 1] < floor) p[q + 1] = floor;
       }
     }
   }

@@ -440,6 +440,50 @@ test('C4-A trunks: rejects duplicate IDs, NaN/non-int IDs, duplicate list rows a
   const nList = fillTrunkCapsules({ trunkAt, trunkList: new Float32Array(listRows) }, 0, 0, outList, { maxRadius: 40 });
   assert.equal(nList, MAX_TRUNKS);
   assert.equal(outList.data[(MAX_TRUNKS - 1) * TRUNK_ROW], 15.5, 'duplicate & malformed rows did not crowd out 15.5');
+
+  // R2 collision regression: 9x9 grid at x, z in [-16, 16] step 4 (4096-aligned under *1024) + duplicate (0, 0).
+  const gridRows: number[] = [];
+  for (let x = -16; x <= 16; x += 4) {
+    for (let z = -16; z <= 16; z += 4) {
+      if (x || z) gridRows.push(x, z, 0.3, 8);
+    }
+  }
+  gridRows.push(0, 0, 0.3, 8, 0, 0, 0.3, 8);
+  const gridVeg = { trunkAt: () => false, trunkList: new Float32Array(gridRows) };
+  const gridBaked = createTrunkSource(gridVeg, [], () => 0);
+  assert.equal(gridBaked.baked?.count, 81, 'baker deduplicates 82 rows -> 81 distinct grid locations');
+  for (const [label, srcGrid] of [['live', gridVeg], ['baked', gridBaked]] as const) {
+    const outGrid = createTrunkCapsules();
+    const nGrid = fillTrunkCapsules(srcGrid, 0, 0, outGrid);
+    assert.equal(nGrid, MAX_TRUNKS, `${label}: 32 trunks returned`);
+    const seen = new Set<string>();
+    let originCount = 0;
+    for (let i = 0; i < nGrid; i++) {
+      const gx = outGrid.data[i * TRUNK_ROW], gz = outGrid.data[i * TRUNK_ROW + 2];
+      seen.add(`${gx},${gz}`);
+      if (gx === 0 && gz === 0) originCount++;
+    }
+    assert.equal(originCount, 1, `${label}: origin (0, 0) appears once`);
+    assert.equal(seen.size, MAX_TRUNKS, `${label}: 32 distinct trunk locations returned in 32 slots`);
+  }
+
+  // R2 ordering regression: invalid low top before valid top at the same XZ must NOT suppress the later valid row.
+  const orderedRows = new Float32Array([
+    0, 0, 0.3, 5,  // invalid: topY <= groundHeight(6)
+    0, 0, 0.3, 12, // valid row at same (0, 0)
+    2, 0, 0.3, 12,
+  ]);
+  const orderedVeg = { trunkAt: () => false, trunkList: orderedRows };
+  const orderedBaked = createTrunkSource(orderedVeg, [], () => 6);
+  assert.equal(orderedBaked.baked?.count, 2, 'invalid low top did not suppress later valid row in baker');
+  for (const [label, srcOrd] of [['live', orderedVeg], ['baked', orderedBaked]] as const) {
+    const outOrd = createTrunkCapsules();
+    const nOrd = fillTrunkCapsules(srcOrd, 0, 0, outOrd, label === 'live' ? { groundHeight: () => 6 } : undefined);
+    assert.equal(nOrd, 2, `${label}: both valid rows retained`);
+    assert.equal(outOrd.data[0], 0, `${label}: (0, 0) retained`);
+    assert.equal(outOrd.data[1], 6, `${label}: base grounded at 6 m`);
+    assert.equal(outOrd.data[4], 12, `${label}: valid topY 12 m retained`);
+  }
 });
 
 test('C4-A trunks & real E1 allocation boundary: 10,000 baked fills are 0 GC / < 16 KiB on synthetic and real seed-48 E1', () => {
@@ -893,6 +937,74 @@ test('C4-D driver: enforces single-pyramid pass order (skin -> cull -> prepass -
   driver.endFrame();
 
   driver.dispose();
+
+  // R2 empty-batch retest accuracy: steady High frames with 0 handles or only empty handles (groupCount === 0)
+  // dispatch only Hi-Z (no retest survivors), keep retestPending === false, and do NOT require hooks.drawRetest.
+  const emptyDriver = createC4GpuDriver({ bones: bonesTexture(1) });
+  const emptyTrace: string[] = [];
+  const emptyGpu = { compute: (node: T.ComputeNode) => { emptyTrace.push(node.name); } } as unknown as T.WebGPURenderer;
+  const emptyDepth = new T.DepthTexture(1920, 1200);
+  emptyDepth.type = T.FloatType;
+
+  // Two successive steady High frames with 0 skin jobs and 0 cull handles.
+  const e1 = emptyDriver.runFrame(
+    emptyGpu,
+    { serial: 1, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0), cut: true, depth: emptyDepth },
+    { drawPrepass() {} },
+  );
+  assert.equal(e1.retestPending, false);
+  emptyTrace.length = 0;
+  const e2 = emptyDriver.runFrame(
+    emptyGpu,
+    { serial: 2, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.01), cut: false, depth: emptyDepth },
+    { drawPrepass() {} },
+  );
+  assert.equal(e2.occlusionActive, true);
+  assert.equal(e2.retestPending, false, '0-handle steady frame never marks retestPending');
+  assert.deepEqual(emptyTrace, ['hiz:0', 'hiz:1', 'hiz:2', 'hiz:3', 'hiz:4']);
+  const e2Ext = emptyDriver.runFrame(
+    emptyGpu,
+    { serial: 3, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.02), cut: false, depth: emptyDepth },
+    { drawPrepass() {}, externalRetestDraw: true },
+  );
+  assert.equal(e2Ext.retestPending, false, '0-handle steady frame with externalRetestDraw stays retestPending=false');
+
+  // Empty registered cull handle (groupCount === 0): still no retest dispatch and no required drawRetest.
+  const emptyHandle = emptyDriver.registerCullKind(testKind('emptyActors', 32));
+  emptyHandle.setCounts(0, 0);
+  emptyDriver.runFrame(
+    emptyGpu,
+    { serial: 4, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.02), cut: false, depth: emptyDepth },
+    { drawPrepass() {} },
+  );
+  emptyTrace.length = 0;
+  const eEmptyHandle = emptyDriver.runFrame(
+    emptyGpu,
+    { serial: 5, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.03), cut: false, depth: emptyDepth },
+    { drawPrepass() {}, externalRetestDraw: true },
+  );
+  assert.equal(eEmptyHandle.occlusionActive, true);
+  assert.equal(eEmptyHandle.retestPending, false, 'empty cull handle (groupCount=0) never sets retestPending');
+  assert.equal(emptyTrace.includes('cull-retest:emptyActors'), false);
+
+  // Once the handle becomes nonempty, strict drawRetest consumption applies cleanly.
+  packGroup(emptyHandle.groups, 0, 0, 0, -5, 1, 0, 4, emptyHandle.kind, 0);
+  emptyHandle.setCounts(4, 1);
+  assert.throws(
+    () => emptyDriver.runFrame(
+      emptyGpu,
+      { serial: 6, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.04), cut: false, depth: emptyDepth },
+      { drawPrepass() {} },
+    ),
+    /hooks\.drawRetest/,
+  );
+  const ePopulated = emptyDriver.runFrame(
+    emptyGpu,
+    { serial: 7, origin: [0, 0], viewProj: IDENTITY, viewMatrix: yawView(0.05), cut: false, depth: emptyDepth },
+    { drawPrepass() {}, externalRetestDraw: true },
+  );
+  assert.equal(ePopulated.retestPending, true, 'nonempty occlusion batch reports retestPending when externally consumed');
+  emptyDriver.dispose();
 });
 
 test('C4-D driver: resize (1920x1200 <-> 1440x900 <-> custom) invalidates Hi-Z, disposes stale kernels, keeps pyramid textures', () => {

@@ -12,10 +12,9 @@ import {
   type DynamicsQueries, type FruitEvents, type GroundQueries, type TrunkCapsules,
   FRUIT_ID_MAX, FRUIT_ROW, NODE_STRIDE, WATER_KIND_FRUIT, WATER_ROW, XPBD, createFruitEvents,
 } from './banks';
-import { CONTACT_STRIDE, S, type XpbdCore, cacheContact, collideNode, queryContactSurface } from './xpbd';
+import { CONTACT_STRIDE, S, type XpbdCore, cacheContact, collideNode, isValidSurface, queryContactSurface } from './xpbd';
 
 const SLOTS = XPBD.fruit.slots;
-const F32_MAX = 3.4028234663852886e38;
 
 export const FRUIT = {
   density: 900, // kg/m³
@@ -134,17 +133,13 @@ function reconcileLost(core: XpbdCore, state: FruitState, ground: GroundQueries,
   const sc = core.scratch, out = core.surface;
   sc[S.qx] = x; sc[S.qz] = z;
   const hit1 = queryContactSurface(core, ground);
-  const sy1 = out.solidY, n1x = out.nx, n1y = out.ny, n1z = out.nz;
-  const n12 = n1x * n1x + n1y * n1y + n1z * n1z;
-  if (hit1 && sy1 >= -F32_MAX && sy1 <= F32_MAX && n12 > 1e-12 && n12 <= 1e38 && n1y > 0) {
-    y = sy1 + r;
+  if (hit1 && isValidSurface(out)) {
+    y = out.solidY + r;
   } else {
     sc[S.qx] = ox; sc[S.qz] = oz;
     const hit2 = queryContactSurface(core, ground);
-    const sy2 = out.solidY, n2x = out.nx, n2y = out.ny, n2z = out.nz;
-    const n22 = n2x * n2x + n2y * n2y + n2z * n2z;
-    if (hit2 && sy2 >= -F32_MAX && sy2 <= F32_MAX && n22 > 1e-12 && n22 <= 1e38 && n2y > 0) {
-      x = ox; y = sy2 + r; z = oz;
+    if (hit2 && isValidSurface(out)) {
+      x = ox; y = out.solidY + r; z = oz;
     } else {
       const minY = oy - FRUIT.maxLostDrop;
       if (y < minY) y = minY;
@@ -227,9 +222,7 @@ export function flushFruit(core: XpbdCore, state: FruitState, ground: GroundQuer
     let hit: boolean;
     if (useAt) { sc[S.qx] = x; sc[S.qz] = z; hit = ground.contactSurfaceAt!(sc, S.qx, out); }
     else hit = ground.contactSurface(x, z, out);
-    const fsy = out.solidY, fnx = out.nx, fny = out.ny, fnz = out.nz;
-    const fn2 = fnx * fnx + fny * fny + fnz * fnz;
-    const sy = hit && fsy >= -F32_MAX && fsy <= F32_MAX && fn2 > 1e-12 && fn2 <= 1e38 && fny > 0 && fsy + r < y ? fsy + r : y;
+    const sy = hit && isValidSurface(out) && out.solidY + r < y ? out.solidY + r : y;
     sp[0] = x; sp[1] = sy; sp[2] = z; sp[3] = r;
     emitSettled(queries, id, sp);
   }
@@ -242,9 +235,7 @@ export function flushFruit(core: XpbdCore, state: FruitState, ground: GroundQuer
     let hit: boolean;
     if (useAt) { sc[S.qx] = x; sc[S.qz] = z; hit = ground.contactSurfaceAt!(sc, S.qx, out); }
     else hit = ground.contactSurface(x, z, out);
-    const fsy = out.solidY, fnx = out.nx, fny = out.ny, fnz = out.nz;
-    const fn2 = fnx * fnx + fny * fny + fnz * fnz;
-    const sy = hit && fsy >= -F32_MAX && fsy <= F32_MAX && fn2 > 1e-12 && fn2 <= 1e38 && fny > 0 && fsy + r < y ? fsy + r : y;
+    const sy = hit && isValidSurface(out) && out.solidY + r < y ? out.solidY + r : y;
     sp[0] = x; sp[1] = sy; sp[2] = z; sp[3] = r;
     state.ids[k] = -1;
     core.banks.active[XPBD.fruit.slot0 + k] = 0;
