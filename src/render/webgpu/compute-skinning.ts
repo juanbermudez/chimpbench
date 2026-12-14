@@ -9,8 +9,18 @@
 //  bind vertex, static, 32:  pos vec3f | morphIndex u32 (NONE = no morph) | nrm u32 (oct 16+16)
 //                            | tan u32 (oct 15+15, bit 31 set = negative handedness) | joints 4 x u8 | weights 4 x unorm8
 //  skin job, dynamic, 32:    slot | bindBase | vertexCount | poolBase | morphLayerBase (NONE) | morphCount
-//                            | flags (bit 0 FRESH, bits 8..15 first morph target) | pad
+//                            | flags (bit 0 FRESH, bits 8..15 first morph target) | anchor record index
 //  pool vertex, 40:          posA vec4f | posB vec4f | frame vec2u (packed normal, packed tangent)
+//  anchor record, 48:        anchor xyz (f32, the kernel's) | view-relative anchor now xyz | view-relative anchor last frame
+//
+// Local anchor (GD-5 at field coordinates). An f32 step at 3200 m is 0.244 mm, five times the 0.05 mm limit, so no
+// absolute field position is ever blended or stored. Each job has an anchor: the f32 translation of bone 0 in its row.
+// The kernel and the CPU reference subtract it from every bone translation before the weights multiply (the difference of
+// two nearby f32 values is exact), and the pool holds positions relative to that anchor. The anchor of the frame that
+// wrote a bank travels with it: the record keeps the current anchor and last frame's, each already made relative to the
+// view origin of its frame in double precision on the CPU. Readers add the small view-relative anchor to the small local
+// position (viewPosition, previousViewPosition), so the vertex stage projects camera-relative coordinates and never forms
+// an absolute f32 position. FRESH and cut() copy anchor and position into both banks.
 //  morph deltas:             128 wide, ceil(V / 128) high, one layer per target. Positions rgba16float, normals rgba8snorm.
 //
 // The pool is a flat u32 array (10 words a vertex) because WGSL would pad a {vec4f, vec4f, vec2u} struct to 48 B.
@@ -42,6 +52,7 @@ export interface ComputeSkinning {
   release(job: SkinJob): void;
   readonly capacity: number;                                    // 131,072 vertices
   run(gpu: T.WebGPURenderer): void;                             // step 2 of the frame
+  /** Local to the job's anchor (current / last frame). Project with viewPosition, never anchor + this in f32. */
   position(poolBase: T.Node<'uint'>): T.Node<'vec3'>;           // TSL accessors for my materials
   previousPosition(poolBase: T.Node<'uint'>): T.Node<'vec3'>;
   normal(poolBase: T.Node<'uint'>): T.Node<'vec3'>;
@@ -67,11 +78,19 @@ export const JOB_FRESH = 1;
 /** Live jobs at once. Hero, portrait, 8 LOD0 and LOD1 fill the pool long before this. */
 export const MAX_SKIN_JOBS = 64;
 export const POOL_LEDGER_ROW = 'skin-pool';
+export const JOBS_LEDGER_ROW = 'skin-jobs';
+export const ANCHORS_LEDGER_ROW = 'skin-anchors';
+/** Floats of one anchor record: anchor, view-relative anchor now, view-relative anchor last frame (vec4 each). */
+export const ANCHOR_FLOATS = 12;
+export const JOBS_BYTES = MAX_SKIN_JOBS * JOB_STRIDE_BYTES;       // 2,048
+export const ANCHORS_BYTES = MAX_SKIN_JOBS * ANCHOR_FLOATS * 4;   // 3,072
 
 /** Pool words of one vertex: the two position banks, then the packed frame. */
 export const POOL = { bankA: 0, bankB: 4, normal: 8, tangent: 9 } as const;
 /** Job record words. */
-export const JOB = { slot: 0, bindBase: 1, vertexCount: 2, poolBase: 3, morphLayerBase: 4, morphCount: 5, flags: 6, pad: 7 } as const;
+export const JOB = { slot: 0, bindBase: 1, vertexCount: 2, poolBase: 3, morphLayerBase: 4, morphCount: 5, flags: 6, anchor: 7 } as const;
+/** Anchor record floats. */
+export const ANCHOR = { anchor: 0, viewNow: 4, viewLast: 8 } as const;
 
 /**
  * Allocation order when the pool is tight. Callers acquire in this order each time the set changes: hero, portrait bust,
@@ -331,14 +350,15 @@ fn skinOctEncode(n: vec3f) -> vec2f {
   return p;
 }`);
 const wSkinMatrix = wgslFn(`
-fn skinMatrix(bones: texture_2d<f32>, slot: i32, joints: u32, weights: u32) -> mat4x4f {
+fn skinMatrix(bones: texture_2d<f32>, slot: i32, joints: u32, weights: u32, anchor: vec3f) -> mat4x4f {
   var m = mat4x4f();
   for (var k = 0u; k < 4u; k++) {
     let w = f32((weights >> (8u * k)) & 255u) / 255.0;
     if (w > 0.0) {
       let x = i32(min((joints >> (8u * k)) & 255u, ${BONE_COUNT - 1}u)) * 4;
+      let t = textureLoad(bones, vec2i(x + 3, slot), 0);
       m = m + mat4x4f(textureLoad(bones, vec2i(x, slot), 0), textureLoad(bones, vec2i(x + 1, slot), 0),
-                      textureLoad(bones, vec2i(x + 2, slot), 0), textureLoad(bones, vec2i(x + 3, slot), 0)) * w;
+                      textureLoad(bones, vec2i(x + 2, slot), 0), vec4f(t.xyz - anchor, t.w)) * w;
     }
   }
   return m;
@@ -389,17 +409,23 @@ export interface SkinReferenceInput {
   readonly bind: Uint32Array; readonly jobs: Uint32Array; readonly jobFirst: number; readonly jobCount: number; readonly vertexCount: number;
   readonly morphPos?: Uint16Array; readonly morphNrm?: Int8Array; readonly morphHeight?: number; readonly morphLayers?: number;
   readonly pool: Uint32Array; readonly bank: number;
+  /** Anchor records (ANCHOR_FLOATS per record), indexed by the job's JOB.anchor word. */
+  readonly anchors: Float32Array;
 }
 
 const RS = new Float32Array(16), RN = new Float32Array(4), RT = new Float32Array(4), RP = new Float32Array(3), RD = new Float32Array(3), RW = new Float32Array(3);
 
-function referenceMatrix(bones: Float32Array, row: number, joints: number, weights: number): void {
+function referenceMatrix(bones: Float32Array, row: number, joints: number, weights: number, ax: number, ay: number, az: number): void {
   RS.fill(0);
   for (let k = 0; k < 4; k++) {
     const w = f(((weights >>> (8 * k)) & 255) / 255);
     if (w > 0) {
       const o = row + Math.min((joints >>> (8 * k)) & 255, BONE_COUNT - 1) * 16;
-      for (let e = 0; e < 16; e++) RS[e] = f(RS[e] + f(bones[o + e] * w));
+      for (let e = 0; e < 12; e++) RS[e] = f(RS[e] + f(bones[o + e] * w));
+      RS[12] = f(RS[12] + f(f(bones[o + 12] - ax) * w));
+      RS[13] = f(RS[13] + f(f(bones[o + 13] - ay) * w));
+      RS[14] = f(RS[14] + f(f(bones[o + 14] - az) * w));
+      RS[15] = f(RS[15] + f(bones[o + 15] * w));
     }
   }
 }
@@ -456,7 +482,8 @@ export function skinReference(input: SkinReferenceInput): void {
     const jw = j * JOB_WORDS;
     const row = jobs[jw + JOB.slot] * bonesWidth * 4, bindBase = jobs[jw + JOB.bindBase], poolBase = jobs[jw + JOB.poolBase];
     const layerBase = jobs[jw + JOB.morphLayerBase], count = jobs[jw + JOB.morphCount], flags = jobs[jw + JOB.flags];
-    const first = (flags >>> 8) & 255;
+    const first = (flags >>> 8) & 255, ao = jobs[jw + JOB.anchor] * ANCHOR_FLOATS;
+    const ax = input.anchors[ao], ay = input.anchors[ao + 1], az = input.anchors[ao + 2];
     for (let v = 0; v < vertexCount; v++) {
       const bw = (bindBase + v) * BIND_WORDS;
       RP[0] = bitsFloat(bind[bw]); RP[1] = bitsFloat(bind[bw + 1]); RP[2] = bitsFloat(bind[bw + 2]);
@@ -471,7 +498,7 @@ export function skinReference(input: SkinReferenceInput): void {
         RN[0] = f(nx + RD[0]); RN[1] = f(ny + RD[1]); RN[2] = f(nz + RD[2]);
         normalizeOr(RN, nx, ny, nz);
       }
-      referenceMatrix(bones, row, bind[bw + 6], bind[bw + 7]);
+      referenceMatrix(bones, row, bind[bw + 6], bind[bw + 7], ax, ay, az);
       const px = RP[0], py = RP[1], pz = RP[2];
       const wx = f(f(f(f(RS[0] * px) + f(RS[4] * py)) + f(RS[8] * pz)) + RS[12]);
       const wy = f(f(f(f(RS[1] * px) + f(RS[5] * py)) + f(RS[9] * pz)) + RS[13]);
@@ -500,7 +527,10 @@ export function skinReference(input: SkinReferenceInput): void {
 export interface ComputeSkinningOptions {
   /** The uBones row texture (ROW_TEXELS wide, one row per slot, RGBA32F). */
   readonly bones: T.DataTexture;
-  /** Reserves POOL_LEDGER_ROW before the pool exists. When it refuses, capacity is 0 and every acquire returns null. */
+  /**
+   * Reserves POOL_LEDGER_ROW, JOBS_LEDGER_ROW and ANCHORS_LEDGER_ROW before the buffers exist. When any is refused the
+   * others are returned, capacity is 0 and every acquire returns null (vertex-stage skinning).
+   */
   readonly ledger?: GpuLedger;
   readonly capacity?: number;
 }
@@ -508,29 +538,85 @@ export interface ComputeSkinningOptions {
 interface KindState {
   readonly kind: SkinKind; readonly node: T.ComputeNode; readonly jobFirst: UintUniform; readonly morphLayers: number;
 }
-class Job implements SkinJob {
+/** A live job also names its anchor record, which the vertex stage passes to viewPosition and previousViewPosition. */
+export interface SkinJobRuntime extends SkinJob { readonly index: number }
+class Job implements SkinJobRuntime {
   poolBase = 0; kind = 0; fresh = false; slot = 0; live = false; size = 0;
+  /** Current anchor xyz, then last frame's (double; the values are f32 row translations). */
+  readonly anchor = new Float64Array(6);
+  constructor(readonly index: number) {}
 }
 
 /** ComputeSkinning plus what tests and the C4-D wiring need to see. */
 export interface ComputeSkinningRuntime extends ComputeSkinning {
+  acquire(slot: number, kind: number): SkinJobRuntime | null;
   readonly poolBytes: number;
   readonly pool: T.StorageBufferAttribute;
   readonly jobs: T.StorageBufferAttribute;
+  readonly anchors: T.StorageBufferAttribute;
   /** The bank written by the last run (0 = posA, 1 = posB). */
   readonly bank: number;
+  /**
+   * The camera origin this frame and last frame, in field coordinates (double). The next run makes every anchor
+   * relative to them. On a cut pass the same origin twice and call cut().
+   */
+  setView(origin: ArrayLike<number>, previousOrigin: ArrayLike<number>): void;
+  /** The next run writes anchor and position into both banks for every live job (zero motion after a cut). */
+  cut(): void;
+  /** The job's anchor this frame and last frame (6 doubles). Pool positions are relative to them. */
+  jobAnchor(job: SkinJob, out: Float64Array): void;
+  /** Current pool position relative to the current view origin: view-relative anchor plus local position. */
+  viewPosition(poolBase: T.Node<'uint'>, job: T.Node<'uint'>): T.Node<'vec3'>;
+  /** Last frame's pool position relative to last frame's view origin. */
+  previousViewPosition(poolBase: T.Node<'uint'>, job: T.Node<'uint'>): T.Node<'vec3'>;
   /** The compute node of a registered kind (one dispatch per kind). */
   kernel(kind: number): T.ComputeNode;
-  /** run() on the CPU: the same job records and bank rotation, the pool written by skinReference. */
+  /** run() on the CPU: the same job records, anchors and bank rotation, the pool written by skinReference. */
   runReference(): void;
   /** Free vertices in the largest contiguous range. */
   largestFree(): number;
 }
 
+/** Rejects morph pairs the kernel and the reference could read differently. */
+function checkMorphs(kind: SkinKind): number {
+  const first = kind.morphFirst ?? 0, targets = kind.morphTargets;
+  const fail = (why: string) => { throw new RangeError(`skin kind ${kind.name}: ${why}`); };
+  if (!Number.isInteger(targets) || targets < 0) fail(`morphTargets ${targets} is not a count`);
+  if (!Number.isInteger(first) || first < 0) fail(`morphFirst ${first} is not a target index`);
+  if (!kind.morphPos !== !kind.morphNrm) fail('position and normal morph textures come as a pair');
+  if (!kind.morphPos || !kind.morphNrm) {
+    if (targets !== 0) fail(`${targets} morph targets without morph textures`);
+    return 0;
+  }
+  const p = kind.morphPos.image, n = kind.morphNrm.image;
+  if (p.width !== MORPH_WIDTH || n.width !== MORPH_WIDTH) fail(`morph textures are ${p.width} and ${n.width} wide, not ${MORPH_WIDTH}`);
+  if (p.height !== n.height || p.depth !== n.depth) fail(`morph pair ${p.width}x${p.height}x${p.depth} and ${n.width}x${n.height}x${n.depth} differ`);
+  if (kind.morphPos.type !== T.HalfFloatType || kind.morphPos.format !== T.RGBAFormat) fail('position deltas are not rgba16float');
+  if (kind.morphNrm.type !== T.ByteType || kind.morphNrm.format !== T.RGBAFormat) fail('normal deltas are not rgba8snorm');
+  if (targets > p.depth) fail(`${targets} targets in ${p.depth} layers`);
+  if (first + targets > MORPH_TARGET_COUNT) fail(`morph targets ${first}..${first + targets} exceed ${MORPH_TARGET_COUNT}`);
+  return targets;
+}
+
+/** Frees a storage buffer the renderer uploaded. r186 has no public call for it; this is the table geometry disposal uses. */
+function freeAttribute(gpu: T.WebGPURenderer | null, attribute: T.BufferAttribute) {
+  (gpu as unknown as { _attributes?: { delete(a: T.BufferAttribute): unknown } } | null)?._attributes?.delete(attribute);
+}
+
 export function createComputeSkinning(options: ComputeSkinningOptions): ComputeSkinningRuntime {
   const requested = options.capacity ?? SKIN_CAPACITY;
   if (!Number.isInteger(requested) || requested < 0 || requested > SKIN_CAPACITY) throw new RangeError(`skin pool capacity ${requested} is not 0..${SKIN_CAPACITY}`);
-  const granted = options.ledger ? options.ledger.reserve(POOL_LEDGER_ROW, requested * POOL_STRIDE_BYTES, 'char') : true;
+  const ledger = options.ledger;
+  const rows: Array<[string, number]> = [[POOL_LEDGER_ROW, requested * POOL_STRIDE_BYTES], [JOBS_LEDGER_ROW, JOBS_BYTES], [ANCHORS_LEDGER_ROW, ANCHORS_BYTES]];
+  const held: string[] = [];
+  let granted = true;
+  if (ledger) {
+    for (const [name, bytes] of rows) {
+      if (!ledger.reserve(name, bytes, 'char')) { granted = false; break; }
+      held.push(name);
+    }
+    if (!granted) { for (const name of held) ledger.release(name); held.length = 0; }
+  }
   const capacity = granted ? requested : 0;
   const bones = options.bones;
 
@@ -538,27 +624,30 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
   const pool = new T.StorageBufferAttribute(poolWords, 1);
   const jobWords = new Uint32Array(MAX_SKIN_JOBS * JOB_WORDS);
   const jobs = new T.StorageBufferAttribute(jobWords, 1);
+  const anchorData = new Float32Array(MAX_SKIN_JOBS * ANCHOR_FLOATS);
+  const anchors = new T.StorageBufferAttribute(anchorData, 4);
   const poolWrite = storage(pool, 'uint', poolWords.length);
   const poolRead = storage(pool, 'uint', poolWords.length).toReadOnly();
   const jobRead = storage(jobs, 'uint', jobWords.length).toReadOnly();
+  const anchorRead = storage(anchors, 'vec4', anchorData.length / 4).toReadOnly();
   const bank = uniform(0, 'uint') as unknown as UintUniform;
   let bankValue = 0;
+  const view = new Float64Array(6);   // origin now, origin last frame
 
   const kinds: KindState[] = [];
-  const all: Job[] = Array.from({ length: MAX_SKIN_JOBS }, () => new Job());
+  const all: Job[] = Array.from({ length: MAX_SKIN_JOBS }, (_, i) => new Job(i));
   // Free ranges sorted by offset; at most one more than the number of live jobs.
   const freeAt = new Int32Array(MAX_SKIN_JOBS + 1), freeSize = new Int32Array(MAX_SKIN_JOBS + 1);
   let freeCount = capacity > 0 ? 1 : 0;
   freeAt[0] = 0; freeSize[0] = capacity;
   const kindJobs = new Int32Array(MAX_SKIN_JOBS), kindFirst = new Int32Array(MAX_SKIN_JOBS + 1);
-  let disposed = false;
+  let disposed = false, lastGpu: T.WebGPURenderer | null = null;
 
   function bonesTexture() { const t = texture(bones); t.sampler = false; return t; }
 
-  function buildKernel(kind: SkinKind, jobFirst: UintUniform) {
+  function buildKernel(kind: SkinKind, jobFirst: UintUniform, morphLayers: number) {
     const vertexCount = kind.vertexCount;
     const bindRead = storage(kind.bind, 'uint', Math.max(1, vertexCount) * BIND_WORDS).toReadOnly();
-    const morphs = kind.morphPos && kind.morphNrm && kind.morphTargets > 0;
     return Fn(() => {
       const i = instanceIndex;
       const jw = jobFirst.add(i.div(uint(vertexCount))).mul(uint(JOB_WORDS)).toVar();
@@ -566,33 +655,34 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
       const slot = jobRead.element(jw.add(uint(JOB.slot))).toInt().toVar();
       const poolBase = jobRead.element(jw.add(uint(JOB.poolBase)));
       const flags = jobRead.element(jw.add(uint(JOB.flags))).toVar();
+      const anchor = asV4(anchorRead.element(jobRead.element(jw.add(uint(JOB.anchor))).mul(uint(ANCHOR_FLOATS / 4)))).xyz.toVar();
       const bw = jobRead.element(jw.add(uint(JOB.bindBase))).add(v).mul(uint(BIND_WORDS)).toVar();
       const word = (k: number) => bindRead.element(bw.add(uint(k)));
       const p = vec3(toFloat(word(0)), toFloat(word(1)), toFloat(word(2))).toVar();
       const n = asV3(wUnpackNormal(word(4))).toVar();
       const t = asV4(wUnpackTangent(word(5))).toVar();
-      if (morphs) {
+      if (morphLayers > 0) {
         const pos = texture(kind.morphPos!); pos.sampler = false;
         const nrm = texture(kind.morphNrm!); nrm.sampler = false;
         const layerBase = jobRead.element(jw.add(uint(JOB.morphLayerBase)));
         const count = jobRead.element(jw.add(uint(JOB.morphCount)));
         const first = flags.shiftRight(uint(8)).bitAnd(uint(255));
         const b = bonesTexture();
-        const rows = uint(Math.min(kind.morphPos!.image.height, kind.morphNrm!.image.height));
-        const layers = uint(Math.min(kind.morphPos!.image.depth, kind.morphNrm!.image.depth));
+        // checkMorphs made the pair identical in shape, so one bound serves both arrays and the reference.
+        const rows = uint(kind.morphPos!.image.height), layers = uint(kind.morphPos!.image.depth);
         p.addAssign(asV3(wMorph(b, pos, slot, word(3), layerBase, count, first, rows, layers)));
         const bent = n.add(asV3(wMorph(b, nrm, slot, word(3), layerBase, count, first, rows, layers)));
         n.assign(asV3(wNormalize(bent, n)));
       }
-      const m = asM4(wSkinMatrix(bonesTexture(), slot, word(6), word(7))).toVar();
-      const world = asV4(m.mul(vec4(p, 1))).toVar();
+      const m = asM4(wSkinMatrix(bonesTexture(), slot, word(6), word(7), anchor)).toVar();
+      const local = asV4(m.mul(vec4(p, 1))).toVar();
       const frame = asUv2(wFrame(m, n, t)).toVar();
       const o = poolBase.add(v).mul(uint(POOL_WORDS)).toVar();
       const writeBank = (offset: T.Node<'uint'>) => {
         const at = o.add(offset);
-        poolWrite.element(at).assign(toUint(world.x));
-        poolWrite.element(at.add(uint(1))).assign(toUint(world.y));
-        poolWrite.element(at.add(uint(2))).assign(toUint(world.z));
+        poolWrite.element(at).assign(toUint(local.x));
+        poolWrite.element(at.add(uint(1))).assign(toUint(local.y));
+        poolWrite.element(at.add(uint(2))).assign(toUint(local.z));
         poolWrite.element(at.add(uint(3))).assign(uint(floatBits(1)));
       };
       writeBank(bank.mul(uint(POOL.bankB)));
@@ -600,6 +690,19 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
       poolWrite.element(o.add(uint(POOL.normal))).assign(frame.x);
       poolWrite.element(o.add(uint(POOL.tangent))).assign(frame.y);
     })().compute(Math.max(1, vertexCount), [64]).setName(`skin:${kind.name}`) as T.ComputeNode;
+  }
+
+  /** Rotates the job's anchors and writes its record: the kernel's f32 anchor and both view-relative anchors. */
+  function writeAnchor(job: Job) {
+    const data = bones.image.data as Float32Array, t = (job.slot * bones.image.width + 3) * 4;   // bone 0 translation
+    const a = job.anchor;
+    if (job.fresh) { a[3] = data[t]; a[4] = data[t + 1]; a[5] = data[t + 2]; }
+    else { a[3] = a[0]; a[4] = a[1]; a[5] = a[2]; }
+    a[0] = data[t]; a[1] = data[t + 1]; a[2] = data[t + 2];
+    const o = job.index * ANCHOR_FLOATS;
+    anchorData[o] = a[0]; anchorData[o + 1] = a[1]; anchorData[o + 2] = a[2]; anchorData[o + 3] = 0;
+    anchorData[o + 4] = a[0] - view[0]; anchorData[o + 5] = a[1] - view[1]; anchorData[o + 6] = a[2] - view[2]; anchorData[o + 7] = 0;
+    anchorData[o + 8] = a[3] - view[3]; anchorData[o + 9] = a[4] - view[4]; anchorData[o + 10] = a[5] - view[5]; anchorData[o + 11] = 0;
   }
 
   function writeJobs(): number {
@@ -610,12 +713,13 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
       for (const job of all) {
         if (!job.live || job.kind !== k) continue;
         const kind = kinds[k], o = n * JOB_WORDS;
+        writeAnchor(job);
         jobWords[o + JOB.slot] = job.slot; jobWords[o + JOB.bindBase] = 0; jobWords[o + JOB.vertexCount] = kind.kind.vertexCount;
         jobWords[o + JOB.poolBase] = job.poolBase;
         jobWords[o + JOB.morphLayerBase] = kind.morphLayers > 0 ? 0 : NONE;
         jobWords[o + JOB.morphCount] = kind.morphLayers;
         jobWords[o + JOB.flags] = (job.fresh ? JOB_FRESH : 0) | ((kind.kind.morphFirst ?? 0) << 8);
-        jobWords[o + JOB.pad] = 0;
+        jobWords[o + JOB.anchor] = job.index;
         n++; kindJobs[k]++;
       }
     }
@@ -625,7 +729,7 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
 
   function release(job: SkinJob) {
     const j = job as Job;
-    if (!(j instanceof Job) || !j.live) return;
+    if (!(j instanceof Job) || !j.live || all[j.index] !== j) return;
     j.live = false;
     // Insert the range back, merging with its neighbours.
     let at = 0;
@@ -650,21 +754,22 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
     const base = poolBase.add(vertexIndex).mul(uint(POOL_WORDS)).add(offset);
     return asV3(vec3(toFloat(poolRead.element(base)), toFloat(poolRead.element(base.add(uint(1)))), toFloat(poolRead.element(base.add(uint(2))))));
   };
+  const viewAnchor = (job: T.Node<'uint'>, which: number) =>
+    asV4(anchorRead.element(job.mul(uint(ANCHOR_FLOATS / 4)).add(uint(which / 4)))).xyz;
 
   return {
     capacity,
     poolBytes: capacity * POOL_STRIDE_BYTES,
-    pool, jobs,
+    pool, jobs, anchors,
     get bank() { return bankValue; },
     registerKind(kind) {
+      if (disposed) throw new Error('compute skinning disposed');
       if (!Number.isInteger(kind.vertexCount) || kind.vertexCount <= 0) throw new RangeError(`skin kind ${kind.name}: vertexCount ${kind.vertexCount}`);
       if (kind.bind.array.length < kind.vertexCount * BIND_WORDS) throw new RangeError(`skin kind ${kind.name}: bind buffer holds fewer than ${kind.vertexCount} vertices`);
-      const first = kind.morphFirst ?? 0;
-      const layers = kind.morphPos && kind.morphNrm ? kind.morphTargets : 0;
-      if (layers < 0 || first < 0 || first + layers > MORPH_TARGET_COUNT) throw new RangeError(`skin kind ${kind.name}: morph targets ${first}..${first + layers} exceed ${MORPH_TARGET_COUNT}`);
+      const layers = checkMorphs(kind);
       if (kinds.length >= MAX_SKIN_JOBS) throw new RangeError(`more than ${MAX_SKIN_JOBS} skin kinds`);
       const jobFirst = uniform(0, 'uint') as unknown as UintUniform;
-      kinds.push({ kind, jobFirst, node: buildKernel(kind, jobFirst), morphLayers: layers });
+      kinds.push({ kind, jobFirst, node: buildKernel(kind, jobFirst, layers), morphLayers: layers });
       return kinds.length - 1;
     },
     acquire(slot, kind) {
@@ -687,12 +792,19 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
       return job;
     },
     release,
+    setView(origin, previousOrigin) {
+      view[0] = origin[0]; view[1] = origin[1]; view[2] = origin[2];
+      view[3] = previousOrigin[0]; view[4] = previousOrigin[1]; view[5] = previousOrigin[2];
+    },
+    cut() { for (const job of all) if (job.live) job.fresh = true; },
+    jobAnchor(job, out) { const j = job as Job; for (let i = 0; i < 6; i++) out[i] = j.anchor[i]; },
     run(gpu) {
       if (disposed) return;
+      lastGpu = gpu;
       const count = writeJobs();
       if (count === 0) return;
       bankValue ^= 1; bank.value = bankValue;
-      jobs.needsUpdate = true;
+      jobs.needsUpdate = true; anchors.needsUpdate = true;
       for (let k = 0; k < kinds.length; k++) {
         if (kindJobs[k] === 0) continue;
         const state = kinds[k];
@@ -718,7 +830,7 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
           morphNrm: state.morphLayers > 0 ? kind.morphNrm!.image.data as unknown as Int8Array : undefined,
           morphHeight: state.morphLayers > 0 ? kind.morphPos!.image.height : 1,
           morphLayers: state.morphLayers > 0 ? kind.morphPos!.image.depth : 1,
-          pool: poolWords, bank: bankValue,
+          pool: poolWords, bank: bankValue, anchors: anchorData,
         });
       }
       endFrame();
@@ -727,13 +839,23 @@ export function createComputeSkinning(options: ComputeSkinningOptions): ComputeS
     largestFree() { let best = 0; for (let i = 0; i < freeCount; i++) best = Math.max(best, freeSize[i]); return best; },
     position: poolBase => readPosition(poolBase, bank.mul(uint(POOL.bankB))),
     previousPosition: poolBase => readPosition(poolBase, uint(1).sub(bank).mul(uint(POOL.bankB))),
+    viewPosition: (poolBase, job) => asV3(viewAnchor(job, ANCHOR.viewNow).add(readPosition(poolBase, bank.mul(uint(POOL.bankB))))),
+    previousViewPosition: (poolBase, job) => asV3(viewAnchor(job, ANCHOR.viewLast).add(readPosition(poolBase, uint(1).sub(bank).mul(uint(POOL.bankB))))),
     normal: poolBase => asV3(wUnpackNormal(frameWord(poolBase, POOL.normal))),
     tangent: poolBase => asV4(wUnpackTangent(frameWord(poolBase, POOL.tangent))),
     dispose() {
       if (disposed) return;
       disposed = true;
       for (const job of all) job.live = false;
-      if (granted && options.ledger) options.ledger.release(POOL_LEDGER_ROW);
+      // Owned: the kernels, pool, job and anchor buffers. Borrowed and left alone: bones, bind buffers, morph textures.
+      // WebGPU keeps a destroyed buffer alive until the work already submitted with it has finished; the ledger rows
+      // likewise return only once that frame retires.
+      for (const state of kinds) state.node.dispose();
+      kinds.length = 0;
+      for (const attribute of [pool, jobs, anchors]) freeAttribute(lastGpu, attribute);
+      lastGpu = null;
+      if (ledger) for (const name of held) ledger.release(name);
+      held.length = 0;
     },
   };
 }

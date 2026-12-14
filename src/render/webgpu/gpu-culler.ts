@@ -404,7 +404,10 @@ export interface GpuCullerRuntime extends GpuCuller {
   /** View index of the camera's retest survivors in indirectOffset and visibleBase. Equals views. */
   readonly retestView: number;
   kernels(handle: CullHandle): CullKernels;
-  /** The pyramid kernels for a depth texture (built once per texture). */
+  /**
+   * The pyramid kernels for a depth texture at its current size. A resize of the same texture rebuilds them, disposes
+   * the old ones and invalidates the history; buildHiZ marks the pyramid valid again once every level is dispatched.
+   */
   hiZKernels(depth: T.Texture): readonly T.ComputeNode[];
 }
 
@@ -421,6 +424,7 @@ class Handle implements CullHandleRuntime {
   dirtyMin = Infinity; dirtyMax = -1; groupsDirty = true; freshGroups = false;
   kernels: CullKernels | null = null;
 
+  /** `kind` is unique for the culler's lifetime, so the ledger key `cull:<name>:<kind>` never names two live handles. */
   constructor(readonly kind: number, readonly cullKind: CullKind, readonly regions: number, private readonly onDispose: (h: Handle) => void) {
     const max = cullKind.maxInstances;
     this.maxGroups = cullKind.maxGroups ?? max;
@@ -475,7 +479,23 @@ class Handle implements CullHandleRuntime {
     this.freshGroups = false; this.groupsDirty = true;
   }
   dispose() { if (this.live) { this.live = false; this.onDispose(this); } }
+  /** The buffers and kernels this handle created. */
+  owned(): Array<T.BufferAttribute> {
+    return [this.recordBuffer, this.groupBuffer, this.indirect, this.visible, this.occluded, this.overflow];
+  }
 }
+
+/** Frees a storage buffer the renderer uploaded. r186 has no public call for it; this is the table geometry disposal uses. */
+function freeAttribute(gpu: T.WebGPURenderer | null, attribute: T.BufferAttribute) {
+  (gpu as unknown as { _attributes?: { delete(a: T.BufferAttribute): unknown } } | null)?._attributes?.delete(attribute);
+}
+function disposeKernels(k: CullKernels | null) {
+  if (!k) return;
+  k.clear.dispose(); k.cull.dispose(); k.retest?.dispose(); k.fixup.dispose();
+}
+
+/** Ledger row of the view matrix buffer (camera, previous camera, light views; 320 B with 3 lights). */
+export const VIEWS_LEDGER_ROW = 'cull-views';
 
 function writeIndirect(words: Uint32Array, region: number, kind: CullKind, instances: number) {
   const o = region * INDIRECT_WORDS;
@@ -489,8 +509,11 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
   if (!Number.isInteger(lightViews) || lightViews < 0 || lightViews > 8) throw new RangeError(`light views ${lightViews} is not 0..8`);
   const views = 1 + lightViews, regions = views + 1, retestView = views;
   const ledger = options.ledger;
+  const viewBytes = (views + 1) * 16 * 4;
+  if (ledger && !ledger.reserve(VIEWS_LEDGER_ROW, viewBytes, 'core')) throw new RangeError(`${viewBytes} B of cull view matrices do not fit the GPU ledger`);
   const wanted = options.hiZ === undefined ? { width: HIZ_WIDTH, height: HIZ_HEIGHT } : options.hiZ;
   const hiZBytes = wanted ? chainPixels(wanted.width, wanted.height, HIZ_LEVELS) * 4 : 0;
+  // The hierarchy size is fixed here, independent of the depth size, so a depth resize never replaces these textures.
   const hiZGranted = wanted !== null && (!ledger || ledger.reserve(HIZ_LEDGER_ROW, hiZBytes, 'core'));
   const hiZSize: [number, number] | null = hiZGranted && wanted ? [wanted.width, wanted.height] : null;
   const hiZ: T.StorageTexture[] = [];
@@ -508,7 +531,9 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
   const fresh = uniform(0, 'uint') as unknown as UintUniform;
   const handles: Handle[] = [];
   let serial = 0, builtSerial = -2, occlusionActive = false, frameCut = true, frameRotation = 0, disposed = false;
-  let depthSource: T.Texture | null = null, depthKernels: T.ComputeNode[] = [];
+  let nextKind = 0, lastGpu: T.WebGPURenderer | null = null;
+  // Level 0 bakes the depth size into its spans, so the cache key is the texture and its size.
+  let depthSource: T.Texture | null = null, depthW = 0, depthH = 0, depthKernels: T.ComputeNode[] = [];
 
   const hiZRead = () => hiZ.map(t => { const n = texture(t); n.sampler = false; return n; });
 
@@ -610,6 +635,17 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
     return out;
   }
 
+  /** The pyramid kernels for `depth` as it is now. Any change of texture or size drops the history. */
+  function pyramidKernels(depth: T.Texture): T.ComputeNode[] {
+    const image = depth.image as { width: number; height: number };
+    if (depthSource === depth && depthW === image.width && depthH === image.height) return depthKernels;
+    for (const k of depthKernels) k.dispose();
+    depthSource = depth; depthW = image.width; depthH = image.height;
+    depthKernels = buildHiZKernels(depth);
+    builtSerial = -2;
+    return depthKernels;
+  }
+
   function kernelsOf(handle: CullHandle): CullKernels {
     const h = handle as Handle;
     if (!(h instanceof Handle) || !h.live) throw new Error('not a live handle of this culler');
@@ -654,12 +690,17 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
     register(kind) {
       if (disposed) throw new Error('culler disposed');
       if (!Number.isInteger(kind.maxInstances) || kind.maxInstances <= 0) throw new RangeError(`${kind.name}: maxInstances ${kind.maxInstances}`);
-      const h = new Handle(handles.length, kind, regions, gone => {
-        if (ledger) ledger.release(`cull:${gone.cullKind.name}:${gone.kind}`);
+      const id = nextKind++, key = `cull:${kind.name}:${id}`;
+      const h = new Handle(id, kind, regions, gone => {
+        // The GPU frees the buffers once the work already submitted with them is done; the ledger row waits likewise.
+        disposeKernels(gone.kernels);
+        gone.kernels = null;
+        for (const attribute of gone.owned()) freeAttribute(lastGpu, attribute);
+        if (ledger) ledger.release(key);
         const at = handles.indexOf(gone);
         if (at >= 0) handles.splice(at, 1);
       });
-      if (ledger && !ledger.reserve(`cull:${kind.name}:${h.kind}`, h.bytes, kind.owner ?? 'char')) {
+      if (ledger && !ledger.reserve(key, h.bytes, kind.owner ?? 'char')) {
         throw new RangeError(`${kind.name}: ${h.bytes} B of cull buffers do not fit the GPU ledger`);
       }
       handles.push(h);
@@ -675,6 +716,7 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
     },
     cull(gpu, phase) {
       if (disposed) return;
+      lastGpu = gpu;
       if (phase === 'previousHiZ') {
         serial++;
         occlusionActive = occlusionAllowed({ hasHiZ: hiZSize !== null, previousValid: builtSerial === serial - 1, cut: frameCut, rotation: frameRotation });
@@ -702,9 +744,10 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
     },
     buildHiZ(gpu, depth) {
       if (disposed || !hiZSize) return;
-      if (depthSource !== depth) { depthSource = depth; depthKernels = buildHiZKernels(depth); }
-      for (const k of depthKernels) void gpu.compute(k);
-      builtSerial = serial;
+      lastGpu = gpu;
+      const kernels = pyramidKernels(depth);
+      for (const k of kernels) void gpu.compute(k);
+      builtSerial = serial;     // valid only now that every level is queued
     },
     reference,
     referenceTwoPhase(viewProj, previousViewProj, previousHiZ, freshHiZ, hiZW, hiZH, handle, main, retest, allowed) {
@@ -727,14 +770,22 @@ export function createGpuCuller(options: GpuCullerOptions = {}): GpuCullerRuntim
     },
     kernels: kernelsOf,
     hiZKernels(depth) {
-      if (!hiZSize) return [];
-      if (depthSource !== depth) { depthSource = depth; depthKernels = buildHiZKernels(depth); }
-      return depthKernels;
+      if (!hiZSize || disposed) return [];
+      return pyramidKernels(depth);
     },
     dispose() {
       if (disposed) return;
       disposed = true;
       for (const h of handles.slice()) h.dispose();
+      // Owned: view buffer, pyramid textures and kernels. The scene depth texture belongs to its render target.
+      for (const k of depthKernels) k.dispose();
+      depthKernels = []; depthSource = null;
+      for (const t of hiZ) t.dispose();
+      hiZ.length = 0;
+      freeAttribute(lastGpu, viewBuffer);
+      lastGpu = null;
+      builtSerial = -2; occlusionActive = false;
+      if (ledger) ledger.release(VIEWS_LEDGER_ROW);
       if (hiZGranted && ledger) ledger.release(HIZ_LEDGER_ROW);
     },
   };

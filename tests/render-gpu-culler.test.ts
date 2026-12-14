@@ -9,7 +9,7 @@ import { LEDGER_CAP, createGpuLedger } from '../src/render/webgpu/ledger';
 import {
   CULLED, GROUP, GROUP_BYTES, GROUP_FLAG, GROUP_MAX_INSTANCES, HIZ_BYTES, HIZ_LEDGER_ROW, HIZ_LEVELS, INDIRECT, INDIRECT_BYTES,
   MAX_ROTATION, OCCLUDED, RECORD, RECORD_BYTES, VISIBLE, buildHiZReference, createGpuCuller, decideGroup, hiZLevels, hiZTexels,
-  occlusionAllowed, packGroup, packInstanceRecord, viewRotation, type CullKind, type GpuCullerRuntime,
+  VIEWS_LEDGER_ROW, occlusionAllowed, packGroup, packInstanceRecord, viewRotation, type CullKind, type GpuCullerRuntime,
 } from '../src/render/webgpu/gpu-culler';
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -148,7 +148,7 @@ test('layouts: 64 B records over one buffer, 32 B groups, 20 B indirect argument
   assert.throws(() => h.setCounts(101, 1), RangeError);
 });
 
-test('the pyramid: 5 r32float levels from 960 x 600, sizes rounding down, 3,069,120 B reserved (High), 0 B (Smooth)', () => {
+test('the pyramid: 5 r32float levels from 960 x 600, sizes rounding down, 3,069,120 B reserved (High), no pyramid (Smooth)', () => {
   assert.deepEqual(hiZLevels(960, 600), [[960, 600], [480, 300], [240, 150], [120, 75], [60, 37]]);
   assert.equal(HIZ_LEVELS, 5);
   assert.equal(HIZ_BYTES, 3_069_120);
@@ -157,7 +157,8 @@ test('the pyramid: 5 r32float levels from 960 x 600, sizes rounding down, 3,069,
   const ledger = createGpuLedger(LEDGER_CAP.high);
   const high = createGpuCuller({ ledger });
   assert.equal(ledger.rows().get(HIZ_LEDGER_ROW), 3_069_120);
-  assert.equal(ledger.usedBy('core'), 3_069_120);
+  assert.equal(ledger.rows().get(VIEWS_LEDGER_ROW), 320, 'camera, previous camera and 3 light matrices');
+  assert.equal(ledger.usedBy('core'), 3_069_120 + 320);
   assert.deepEqual(high.hiZ.map(t => { const i = t.image as { width: number; height: number }; return [i.width, i.height]; }), [[960, 600], [480, 300], [240, 150], [120, 75], [60, 37]]);
   assert.ok(high.hiZ.every(t => t.format === T.RedFormat && t.type === T.FloatType), 'r32float');
   const h = high.register(kind('crowns', 1000));
@@ -170,7 +171,7 @@ test('the pyramid: 5 r32float levels from 960 x 600, sizes rounding down, 3,069,
 
   const smoothLedger = createGpuLedger(LEDGER_CAP.smooth);
   const smooth = createGpuCuller({ ledger: smoothLedger, hiZ: null });
-  assert.equal(smoothLedger.used(), 0);
+  assert.equal(smoothLedger.used(), 320, 'only the view matrices');
   assert.equal(smooth.hiZ.length, 0);
   assert.equal(smooth.hiZSize, null);
   // A ledger that refuses the pyramid leaves the culler frustum-only rather than failing.
@@ -410,6 +411,100 @@ test('cull() schedule: counts cleared before every first phase; retest only afte
   assert.equal(h.groupCount, 1);
 });
 
+// The resize case from Astra's audit: the same depth object, whose half size (the 960 x 600 pyramid) does not change.
+const EDGE_SPHERES = (w: number, h: number) => [[1 - 1 / w, 0, 0.25, 0.004], [0, -1 + 1 / h, 0.25, 0.004], [0, 0, 0.25, 0.004], [0, 0, 0.97, 0.004]];
+/** 0.9 everywhere except a far (0) last column and last row. Row 0 is the top. */
+function edgeDepth(w: number, h: number) {
+  const d = new Float32Array(w * h).fill(0.9);
+  for (let y = 0; y < h; y++) d[y * w + w - 1] = 0;
+  d.fill(0, (h - 1) * w);
+  return d;
+}
+const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+test('resize: the same depth texture 1920x1200 -> 1921x1201 and back rebuilds level 0 and keeps the new edges', () => {
+  const calls: string[] = [];
+  const gpu = { compute: (node: T.ComputeNode) => { calls.push(node.name); } } as unknown as T.WebGPURenderer;
+  const culler = createGpuCuller();
+  const depth = new T.DepthTexture(1920, 1200); depth.type = T.FloatType;
+  const first = culler.hiZKernels(depth);
+  assert.equal(culler.hiZKernels(depth), first, 'same texture, same size: cached');
+  for (const [w, h, back] of [[1921, 1201, 1920], [1920, 1200, 1921]] as const) {
+    const before = culler.hiZKernels(depth), disposed: string[] = [];
+    before.forEach(k => k.addEventListener('dispose', () => disposed.push(k.name)));
+    const image = depth.image as { width: number; height: number };
+    image.width = w; image.height = h;      // what RenderTarget.setSize does: one object, new size
+    culler.setFrame({ viewProj: IDENTITY, previousViewProj: IDENTITY, cut: true, rotation: 0 });
+    culler.cull(gpu, 'previousHiZ');
+    calls.length = 0;
+    culler.buildHiZ(gpu, depth);
+    const after = culler.hiZKernels(depth);
+    assert.notEqual(after, before, `${back} -> ${w}: rebuilt before dispatch`);
+    assert.deepEqual(disposed, ['hiz:0', 'hiz:1', 'hiz:2', 'hiz:3', 'hiz:4'], 'the superseded kernels are released');
+    assert.deepEqual(calls, ['hiz:0', 'hiz:1', 'hiz:2', 'hiz:3', 'hiz:4']);
+    assert.match(buildCompute(after[0]).code, new RegExp(`hizSpan\\( nodeVar0, 960u, ${w}u \\)`), 'level 0 spans the new width');
+    assert.match(buildCompute(after[0]).code, new RegExp(`hizSpan\\( nodeVar1, 600u, ${h}u \\)`), 'and the new height');
+    // The frame after the cut trusts the pyramid built from the resized depth.
+    culler.setFrame({ viewProj: IDENTITY, previousViewProj: IDENTITY, cut: false, rotation: 0 });
+    culler.cull(gpu, 'previousHiZ');
+    assert.equal(culler.occlusionActive, true, 'valid once all 5 levels were dispatched');
+    // The lists that pyramid must give: the edge spheres stay, the hidden one goes, nothing to recover.
+    const c = createGpuCuller({ hiZ: { width: 960, height: 600 } });
+    const handle = fill(c, EDGE_SPHERES(w, h), 1);
+    const pyramid = buildHiZReference(edgeDepth(w, h), w, h, 960, 600, new Float32Array(hiZTexels(960, 600)));
+    const main = new Uint32Array(4), retest = new Uint32Array(4);
+    const [n1, n2] = c.referenceTwoPhase(IDENTITY, IDENTITY, pyramid, pyramid, 960, 600, handle, main, retest, true);
+    assert.deepEqual([[...main.subarray(0, n1)], [...retest.subarray(0, n2)]], [[0, 1, 3], []], `${w}x${h}`);
+  }
+});
+
+test('handle IDs stay unique: register two, dispose the first, a third with the same name gets its own ledger row', () => {
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const culler = createGpuCuller({ ledger, hiZ: null });
+  const a = culler.register(kind('rocks', 30)), b = culler.register(kind('rocks', 30));
+  const bytes = ledger.rows().get(`cull:rocks:${a.kind}`)!;
+  assert.ok(bytes > 0, 'expected true');
+  a.dispose();
+  const c = culler.register(kind('rocks', 30));
+  assert.notEqual(c.kind, b.kind);
+  assert.deepEqual([a.kind, b.kind, c.kind], [0, 1, 2]);
+  assert.equal(ledger.usedBy('char'), 2 * bytes, 'both live handles are charged');
+  c.dispose();
+  assert.equal(ledger.rows().get(`cull:rocks:${b.kind}`), bytes, 'disposing the third leaves the survivor\'s row');
+  b.dispose(); b.dispose();
+  assert.equal(ledger.usedBy('char'), 0);
+});
+
+test('dispose: kernels, buffers, indirect arguments and the pyramid freed after the last frame; scene depth left alone', () => {
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const culler = createGpuCuller({ ledger });
+  const h = fill(culler, [[0, 0, -10, 1]], 4);
+  const freed: unknown[] = [], disposed: string[] = [];
+  const gpu = { compute() {}, _attributes: { delete: (a: unknown) => { freed.push(a); } } } as unknown as T.WebGPURenderer;
+  const depth = new T.DepthTexture(192, 120);
+  let depthDisposed = false;
+  depth.addEventListener('dispose', () => { depthDisposed = true; });
+  culler.setFrame({ viewProj: IDENTITY, previousViewProj: IDENTITY, cut: false, rotation: 0 });
+  culler.cull(gpu, 'previousHiZ');
+  culler.buildHiZ(gpu, depth);
+  const k = culler.kernels(h);
+  for (const node of [k.clear, k.cull, k.retest!, k.fixup, ...culler.hiZKernels(depth)]) node.addEventListener('dispose', () => disposed.push(node.name));
+  const levels = culler.hiZ.slice();
+  levels.forEach((t, i) => t.addEventListener('dispose', () => disposed.push(`level${i}`)));
+  ledger.submit(7);
+  const charged = ledger.used();
+  culler.dispose();
+  assert.deepEqual(disposed.sort(), ['cull-clear:test', 'cull-fixup:test', 'cull-retest:test', 'cull:test', 'hiz:0', 'hiz:1', 'hiz:2', 'hiz:3', 'hiz:4', 'level0', 'level1', 'level2', 'level3', 'level4']);
+  assert.equal(freed.length, 7, 'records, groups, indirect, visible, retest flags, overflow, view matrices');
+  assert.ok(freed.includes(h.indirect) && freed.includes(h.visible), 'expected true');
+  assert.equal(depthDisposed, false, 'the depth texture belongs to the scene target');
+  assert.equal(culler.hiZ.length, 0, 'references cleared');
+  assert.equal(ledger.used(), charged, 'rows wait for frame 7 to retire');
+  ledger.retire(7);
+  assert.equal(ledger.used(), 0);
+  assert.throws(() => culler.register(kind('late', 1)), /disposed/);
+});
+
 test('WGSL: every culler kernel binds 0 samplers, at most 16 sampled textures and 8 storage buffers', () => {
   for (const options of [{}, { hiZ: null }] as const) {
     const culler = createGpuCuller(options);
@@ -437,4 +532,136 @@ test('WGSL: every culler kernel binds 0 samplers, at most 16 sampled textures an
     assert.match(cull, /< 4096u/, 'scatters range-checked against the list size');
     assert.match(buildCompute(k.clear).code, /atomicStore/);
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Chrome Metal (opt-in: C4BC_WEBGPU=1). Compiles the real kernels and reads back a few dispatches; no timing loops.
+// ---------------------------------------------------------------------------------------------------------------------
+
+interface ChromePage { shaders: number; compileErrors: string[]; samplerBindings: number; validation: string[]; fatal?: string }
+/**
+ * Bundles `entry` (a module that sets window.__result) with vite into a temporary directory, serves it on 127.0.0.1
+ * (WebGPU needs a secure context) and runs it in the installed Chrome on Metal. Shader modules are counted in the page.
+ */
+async function inChrome<R extends ChromePage>(t: { after(fn: () => unknown): void; diagnostic(s: string): void }, entry: string): Promise<R> {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync, realpathSync } = await import('node:fs');
+  const { join, extname, resolve } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const http = await import('node:http');
+  const { build } = await import('vite');
+  const dir = mkdtempSync(join(tmpdir(), 'c4bc-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const three = realpathSync(resolve('node_modules/three/build'));
+  const probe = `
+const modules: Array<{ code: string; module: GPUShaderModule }> = [];
+const create = GPUDevice.prototype.createShaderModule;
+GPUDevice.prototype.createShaderModule = function (this: GPUDevice, d: GPUShaderModuleDescriptor) {
+  const module = create.call(this, d); modules.push({ code: d.code, module }); return module;
+};
+export const validation: string[] = [];
+export function watch(device: GPUDevice) { device.addEventListener('uncapturederror', e => validation.push((e as GPUUncapturedErrorEvent).error.message)); }
+export async function shaderReport() {
+  const compileErrors: string[] = [];
+  for (const m of modules) for (const msg of (await m.module.getCompilationInfo()).messages) if (msg.type === 'error') compileErrors.push(msg.message);
+  return { shaders: modules.length, compileErrors, samplerBindings: modules.reduce((n, m) => n + (m.code.match(/:\\s*sampler(_comparison)?\\s*;/g) ?? []).length, 0), validation };
+}`;
+  writeFileSync(join(dir, 'probe.ts'), probe);
+  writeFileSync(join(dir, 'entry.ts'), `import './probe.ts';\n${entry}`);
+  writeFileSync(join(dir, 'index.html'), '<!doctype html><meta charset="utf-8"><script type="module" src="./entry.ts"></script>');
+  await build({
+    configFile: false, root: dir, logLevel: 'error', cacheDir: join(dir, '.vite'),
+    resolve: { alias: [
+      { find: /^three\/(webgpu|tsl)$/, replacement: `${three}/three.$1.js` },
+      { find: /^three$/, replacement: `${three}/three.module.js` },
+    ] },
+    build: { outDir: join(dir, 'dist'), emptyOutDir: true, target: 'es2022', minify: false, reportCompressedSize: false },
+  });
+  const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript' };
+  const server = http.createServer((req, res) => {
+    const path = join(dir, 'dist', (req.url ?? '/') === '/' ? 'index.html' : (req.url ?? '').split('?')[0]);
+    let body: Buffer;
+    try { body = readFileSync(path); } catch { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'content-type': types[extname(path)] ?? 'application/octet-stream' }); res.end(body);
+  });
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+  // Chrome holds keep-alive sockets open, so close them rather than wait for them.
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const helper = '../scripts/lib/playwright.mjs';
+  const { chromium } = await import(helper);
+  const browser = await chromium.launch({ headless: true,
+    executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-unsafe-webgpu'] });
+  t.after(() => browser.close());
+  t.diagnostic(`Chrome ${browser.version()}`);
+  const page = await browser.newPage();
+  const pageErrors: string[] = [];
+  page.on('pageerror', (e: Error) => pageErrors.push(e.message));
+  await page.goto(`http://127.0.0.1:${(server.address() as { port: number }).port}/`);
+  await page.waitForFunction('window.__result !== undefined', null, { timeout: 60000 });
+  const result = await page.evaluate('window.__result') as R;
+  assert.equal(result.fatal, undefined, result.fatal ?? "page failed");
+  assert.deepEqual(pageErrors, []);
+  return result;
+}
+
+interface CullPage extends ChromePage { frames: Array<{ size: string; cut: boolean; main: number[]; retest: number[]; corner: number[] }> }
+if (process.env.C4BC_WEBGPU === '1') test('Chrome Metal: kernels compile with 0 samplers; same-object depth resize keeps the new edges on the frame after the cut', { timeout: 180000 }, async t => {
+  const root = process.cwd();
+  const r = await inChrome<CullPage>(t, `
+import * as T from 'three/webgpu';
+import { float, screenCoordinate, select, uniform } from 'three/tsl';
+import { watch, shaderReport } from './probe.ts';
+import { INDIRECT, INDIRECT_WORDS, createGpuCuller, packGroup } from '${root}/src/render/webgpu/gpu-culler.ts';
+const I = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+async function main() {
+  const renderer = new T.WebGPURenderer();
+  await renderer.init();
+  watch((renderer.backend as unknown as { device: GPUDevice }).device);
+  // A persistent depth texture resized in place, as the scene target does. 0.9 except a far last column and row.
+  const depth = new T.DepthTexture(1920, 1200); depth.type = T.FloatType;
+  const target = new T.RenderTarget(1920, 1200, { depthBuffer: true });
+  target.depthTexture = depth;
+  const w = uniform(1920), h = uniform(1200);
+  const material = new T.MeshBasicNodeMaterial();
+  material.depthTest = false; material.depthWrite = true;
+  material.depthNode = select(screenCoordinate.x.greaterThan(w.sub(1)).or(screenCoordinate.y.greaterThan(h.sub(1))), float(0), float(0.9));
+  const quad = new T.QuadMesh(material);
+  const culler = createGpuCuller();
+  const handle = culler.register({ name: 'edges', indexCount: 36, firstIndex: 0, baseVertex: 0, maxInstances: 4, occlusion: true, lightMask: 0 });
+  const place = (W: number, H: number) => {
+    [[1 - 1 / W, 0, 0.25], [0, -1 + 1 / H, 0.25], [0, 0, 0.25], [0, 0, 0.97]].forEach(([x, y, z], g) => packGroup(handle.groups, g, x, y, z, 0.004, g, 1, handle.kind, 0));
+    handle.setCounts(4, 4);
+  };
+  const frames = [];
+  const frame = async (W: number, H: number, cut: boolean) => {
+    if (target.width !== W || target.height !== H) { target.setSize(W, H); w.value = W; h.value = H; place(W, H); handle.markDirty(0, 4); }
+    culler.setFrame({ viewProj: I, previousViewProj: I, cut, rotation: 0 });
+    culler.cull(renderer, 'previousHiZ');
+    renderer.setRenderTarget(target); quad.render(renderer); renderer.setRenderTarget(null);
+    culler.buildHiZ(renderer, depth);
+    culler.cull(renderer, 'retest');
+    const ind = new Uint32Array(await renderer.getArrayBufferAsync(handle.indirect));
+    const vis = new Uint32Array(await renderer.getArrayBufferAsync(handle.visible));
+    const list = (view: number) => [...vis.subarray(handle.visibleBase(view), handle.visibleBase(view) + ind[view * INDIRECT_WORDS + INDIRECT.instanceCount])].sort();
+    frames.push({ size: W + 'x' + H, cut, main: list(0), retest: list(culler.retestView), corner: [] });
+  };
+  place(1920, 1200);
+  await frame(1920, 1200, true); await frame(1920, 1200, false);
+  await frame(1921, 1201, true); await frame(1921, 1201, false);
+  await frame(1920, 1200, true); await frame(1920, 1200, false);
+  (window as unknown as { __result: unknown }).__result = { ...(await shaderReport()), frames };
+}
+main().catch(e => { (window as unknown as { __result: unknown }).__result = { fatal: String(e?.stack ?? e) }; });
+`);
+  t.diagnostic(`${r.shaders} shader modules`);
+  for (const f of r.frames) t.diagnostic(`${f.size}${f.cut ? ' cut' : ''}: main [${f.main}] retest [${f.retest}]`);
+  assert.deepEqual(r.compileErrors, []);
+  assert.deepEqual(r.validation, []);
+  assert.equal(r.samplerBindings, 0);
+  const lists = r.frames.map(f => [f.size, f.cut, f.main, f.retest]);
+  assert.deepEqual(lists, [
+    ['1920x1200', true, [0, 1, 2, 3], []], ['1920x1200', false, [0, 1, 3], []],
+    ['1921x1201', true, [0, 1, 2, 3], []], ['1921x1201', false, [0, 1, 3], []],
+    ['1920x1200', true, [0, 1, 2, 3], []], ['1920x1200', false, [0, 1, 3], []],
+  ]);
 });
