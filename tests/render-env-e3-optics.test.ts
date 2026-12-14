@@ -301,6 +301,10 @@ test('flow chart caps open channel ends, keeps disconnected spans and marks dry 
   depth[t.k / 4] = 0.01;
   chart.build(spans, noObstacles, ORIGIN, ORIGIN, depth);
   assert.ok(chart.data[t.k + 2] <= 0, 'shallow bed is dry');
+  depth[t.k / 4] = NaN;
+  chart.build(spans, noObstacles, ORIGIN, ORIGIN, depth);
+  assert.ok(chart.data[t.k + 2] <= 0 && !chart.isStream(t.k / 4 % FLOW_CHART_SIZE, Math.floor(t.k / 4 / FLOW_CHART_SIZE)),
+    'failed terrain depth query (NaN) is a dry cell');
   assert.ok(texel(chart, -9.1875, 0.0625).sd > 0, 'neighbour stays wet');
   chart.dispose();
 });
@@ -597,6 +601,7 @@ function bridge() {
   };
 }
 const f32 = (a) => new Float32Array(a);
+const FLOW_CELL = 0.125;
 const noObstacles = { stones: f32(0), stoneCount: 0, logs: f32(0), logCount: 0, pools: f32(0), poolCount: 0 };
 const line = (hw, x0 = -50, x1 = 50) => ({ count: 2, x: f32([x0, x1]), z: f32(2), halfWidth: f32([hw, hw]), speed: f32([0.6, 0.6]) });
 
@@ -775,6 +780,72 @@ export async function probe() {
   const narrow = centreMode(await water('high', true));
   out.refract = { wide, narrow };
 
+  // Astra R2 geometry: 33² output read at its centre texel, 50° square camera at
+  // (0,2,5) looking at the origin, water Y=0, bed Y=-0.25, 64² snapshot at Z=7.
+  // The centre ray meets Z=7 at (0,-0.6,-1.5), so the bed candidate sits 1.5 m
+  // behind the receiver at (0,0).
+  const eye = new T.PerspectiveCamera(50, 1, 0.1, 100);
+  eye.position.set(0, 2, 5); eye.lookAt(0, 0, 0); eye.updateMatrixWorld(); eye.updateProjectionMatrix();
+  const snap64 = new T.RenderTarget(64, 64, { type: T.HalfFloatType, depthBuffer: false, magFilter: T.LinearFilter, minFilter: T.LinearFilter });
+  const oddRed = uniform(0), odd = screenCoordinate.x.floor().mod(2).greaterThan(0.5);
+  const fill = (stripe) => quadInto(renderer, snap64,
+    stripe ? odd.select(vec4(oddRed, 0.25, 0.2, 40), vec4(0.3, 0.25, 0.2, 7)) : vec4(0.3, 0.25, 0.2, 7));
+  const water0 = new T.PlaneGeometry(40, 40); water0.rotateX(-Math.PI / 2);
+  const t33 = floatTarget(33, 33);
+  const probeCentre = async (color) => {
+    const { material, nodes } = createStreamMaterial({ light, tier: 'high', snapshot: snap64.texture, slopes, chart, ssr: null,
+      time: float(1), level: float(0), bedHeight: float(-0.25), bedDirect: vec3(0.1, 0.08, 0.05), bedAmbient: vec3(0.02, 0.02, 0.02),
+      fallbackFlow: vec2(0.3, 0), fallbackDistance: float(1), poolMask: float(1), sheltered: float(0), canopyVisibility: float(0.6), caustics });
+    material.fragmentNode = color ? vec4(nodes.color, 1) : vec4(nodes.refractMode, nodes.caustic, nodes.path, 1);
+    const s = new T.Scene(), m = new T.Mesh(water0, material); m.frustumCulled = false; s.add(m);
+    sceneInto(renderer, t33, s, eye);
+    const px = Array.from(await renderer.readRenderTargetPixelsAsync(t33, 16, 16, 1, 1)).slice(0, 4);
+    material.dispose();
+    return px;
+  };
+  const spans = (zs, hw, connected) => ({ count: zs.length * 2, x: f32(zs.flatMap(() => [-20, 20])), z: f32(zs.flatMap(z => [z, z])),
+    halfWidth: f32(zs.flatMap(() => [hw, hw])), speed: f32(zs.flatMap(() => [0.6, 0.6])), connected: connected && new Uint8Array(connected) });
+  const none = { count: 0, x: f32(0), z: f32(0), halfWidth: f32(0), speed: f32(0) };
+  const pools = (...p) => ({ ...noObstacles, pools: f32(p.flat()), poolCount: p.length });
+  const geo = {};
+  const mode = async (key, spline, obstacles, ox = -16, oz = -16, depth = null) => {
+    chart.build(spline, obstacles, ox, oz, depth);
+    geo[key] = await probeCentre(false);
+  };
+  fill(false);
+  await mode('wide', line(3, -20, 20), noObstacles);
+  await mode('narrow', line(0.3, -20, 20), noObstacles);
+  await mode('pool', none, pools([0, 0, 0.45]));
+  await mode('bigPool', none, pools([0, 0, 3]));
+  await mode('twoPools', none, pools([0, 0, 0.45], [0, -1.5, 0.45]));
+  await mode('twoStreams', spans([0, -1.5], 0.45, [1, 0, 1]), noObstacles);
+  await mode('narrowShifted', line(0.3, -20, 20), noObstacles, -16, -0.5);
+  await mode('poolToStream', line(0.45, -20, 20), pools([0, -1.5, 1.2]));
+  // One dry cell (128,128) among wet neighbours. The origin shift puts the
+  // receiver (0,0) a quarter cell from that cell's centre, so a filtered B
+  // read blends in 44% wet neighbours and would come out positive.
+  const o4 = -16 - FLOW_CELL / 4, dryCell = 128 * 256 + 128;
+  await mode('stone', line(3, -20, 20), { ...noObstacles, stones: f32([FLOW_CELL / 4, FLOW_CELL / 4, 0.04]), stoneCount: 1 }, o4, o4);
+  out.stoneB = chart.data[dryCell * 4 + 2];
+  const depth = new Float32Array(256 * 256).fill(0.25);
+  depth[dryCell] = 0;
+  await mode('zeroDepth', line(3, -20, 20), noObstacles, o4, o4, depth);
+  out.zeroDepthB = chart.data[dryCell * 4 + 2];
+  depth[dryCell] = NaN;
+  await mode('failedDepth', line(3, -20, 20), noObstacles, o4, o4, depth);
+  out.failedDepthB = chart.data[dryCell * 4 + 2];
+  out.geo = geo;
+
+  // Background stripe: odd snapshot columns at Z=40; only their red changes.
+  chart.build(line(3, -20, 20), noObstacles, -16, -16);
+  const key = light.keyRadiance.value.clone();
+  light.keyRadiance.value.set(0, 0, 0);
+  oddRed.value = 0; fill(true); const red0 = await probeCentre(true);
+  oddRed.value = 6; fill(true); const red6 = await probeCentre(true);
+  const stripeMode = await probeCentre(false);
+  light.keyRadiance.value.copy(key);
+  out.stripe = { red0: red0[0], red6: red6[0], mode: stripeMode[0], path: stripeMode[2] };
+
   await device.queue.onSubmittedWorkDone();
   await Promise.all(pending);
   out.peakFragmentSamplers = Math.max(...layouts.map(l => l[0]));
@@ -819,6 +890,10 @@ test('E3 WebGPU modules compile and pass functional readbacks in Chrome (E3_WEBG
     ssr: { poolHits: number; streamHits: number };
     water: { high: [number, number]; smooth: [number, number] };
     refract: { wide: number; narrow: number };
+    geo: Record<'wide' | 'narrow' | 'pool' | 'bigPool' | 'twoPools' | 'twoStreams' | 'narrowShifted' | 'poolToStream' |
+      'stone' | 'zeroDepth' | 'failedDepth', [number, number, number, number]>;
+    stripe: { red0: number; red6: number; mode: number; path: number };
+    stoneB: number; zeroDepthB: number; failedDepthB: number;
     peakFragmentSamplers: number; peakFragmentTextures: number; modules: number; problems: string[];
   };
   const r: Out = await page.evaluate("import('/e3.js').then(m=>m.probe())").catch((e: Error) => {
@@ -844,4 +919,21 @@ test('E3 WebGPU modules compile and pass functional readbacks in Chrome (E3_WEBG
   }
   assert.ok(r.refract.wide > 0, `wide channel refracts the snapshot (mode ${r.refract.wide})`);
   assert.equal(r.refract.narrow, 0, 'narrow channel rejects the dry bank sample and uses the analytic bed');
+  // Astra R2: [mode, caustic, path] at the centre receiver.
+  const g = r.geo;
+  assert.equal(g.wide[0], 2, `wide channel control refracts (${g.wide})`);
+  assert.equal(g.bigPool[0], 2, `one large pool is one body (${g.bigPool})`);
+  for (const k of ['narrow', 'pool', 'twoPools', 'twoStreams', 'narrowShifted', 'poolToStream'] as const) {
+    assert.equal(g[k][0], 0, `${k}: bed sample outside the receiver's water body falls back to analytic (${g[k]})`);
+  }
+  assert.ok(Math.abs(g.twoPools[2] - g.narrow[2]) < 1e-4, `analytic path ${g.twoPools[2]} matches the narrow control ${g.narrow[2]}`);
+  assert.ok(g.wide[1] !== 1, `wet receiver is caustic-lit (${g.wide[1]})`);
+  assert.ok(r.stoneB < 0 && r.zeroDepthB === -0.0625 && r.failedDepthB === -0.0625,
+    `dry cell B: stone ${r.stoneB}, zero depth ${r.zeroDepthB}, failed depth ${r.failedDepthB}`);
+  for (const k of ['stone', 'zeroDepth', 'failedDepth'] as const) {
+    assert.equal(g[k][1], 1, `${k}: dry receiver with wet neighbours keeps caustic exactly 1 (${g[k]})`);
+    assert.equal(g[k][0], 0, `${k}: dry receiver never refracts`);
+  }
+  assert.equal(r.stripe.mode, 2, 'stripe receiver still refracts the near bed');
+  assert.equal(r.stripe.red6, r.stripe.red0, `distant Z=40 red never reaches the foreground (${JSON.stringify(r.stripe)})`);
 });

@@ -312,7 +312,7 @@ export class FlowChart {
         if (e < obs) { obs = e; nx = r > 1e-6 ? dx / r : 1; nz = r > 1e-6 ? dz / r : 0; }
       }
       sd = Math.min(sd, obs);
-      if (depth !== null && depth[lin] < FLOW_DRY_DEPTH_M) sd = Math.min(sd, -0.5 * cell);
+      if (depth !== null && !(depth[lin] >= FLOW_DRY_DEPTH_M)) sd = Math.min(sd, -0.5 * cell); // NaN = failed query = dry
       if (sd <= 0) { d[k] = 0; d[k + 1] = 0; d[k + 2] = sd; d[k + 3] = 0; continue; }
       if (inStream) bits[lin >>> 5] |= 1 << (lin & 31);
       // Analytic velocity with bank shear; still in a pool off the channel.
@@ -587,9 +587,8 @@ fn streamUnpackSSR(c: vec4f) -> vec3f {
   let miss=all(b>=vec4f(255.));
   return vec3f((b.x*256.+b.y)/65535.,(b.z*256.+b.w)/65535.,select(1.,0.,miss));
 }`);
-// Depth-matched bilinear: the four snapshot texels around uv, keeping only
-// in-bounds neighbours whose positive view Z lies beyond zMin. Returns
-// (Σ w·rgb, Σ w); a zero weight means no valid bed sample here.
+// SSR hit colour (reflection rules differ from refraction): the four snapshot
+// texels around uv with positive view Z beyond zMin. Returns (Σ w·rgb, Σ w).
 const bedSampleFn = wgslFn(`
 fn streamBedSample(snap: texture_2d<f32>, uv: vec2f, zMin: f32) -> vec4f {
   let size=vec2f(textureDimensions(snap));
@@ -608,6 +607,84 @@ fn streamBedSample(snap: texture_2d<f32>, uv: vec2f, zMin: f32) -> vec4f {
   }
   return acc;
 }`);
+
+// Hard wet mask: point load of chart B at an integer cell, -1 outside the
+// chart. Never filtered, so wet neighbours cannot relight a dry stone or bar.
+const cellBFn = wgslFn(`
+fn streamCellB(chart: texture_2d<f32>, c: vec2i) -> f32 {
+  if(any(c<vec2i(0)) || any(c>vec2i(${FLOW_CHART_SIZE - 1}))) { return -1.; }
+  return textureLoad(chart,c,0).z;
+}`);
+const pointBFn = wgslFn(`
+fn streamPointB(chart: texture_2d<f32>, q: vec2f, origin: vec2f) -> f32 {
+  return streamCellB(chart,vec2i(floor((q-origin)/${FLOW_CHART_CELL_M})));
+}`, [cellBFn as never]);
+/** Longest receiver-to-bed walk in chart cells; longer refraction paths fall back. */
+export const REACH_MAX_CELLS = 40;
+// Connected water body: walk the chart cells on the segment a → b one axis at a
+// time and fail on any cell with B ≤ 0 or outside the chart. A step through a
+// cell corner checks both orthogonal neighbours, so water never leaks
+// diagonally between two dry cells. Returns 1 when b is reachable.
+const reachFn = wgslFn(`
+fn streamReach(chart: texture_2d<f32>, a: vec2f, b: vec2f, origin: vec2f) -> f32 {
+  let pa=(a-origin)/${FLOW_CHART_CELL_M};
+  let pb=(b-origin)/${FLOW_CHART_CELL_M};
+  var c=vec2i(floor(pa));
+  let e=vec2i(floor(pb));
+  if(abs(e.x-c.x)+abs(e.y-c.y)>${REACH_MAX_CELLS}) { return 0.; }
+  if(streamCellB(chart,c)<=0. || streamCellB(chart,e)<=0.) { return 0.; }
+  let d=pb-pa;
+  let s=vec2i(select(vec2f(-1.),vec2f(1.),d>=vec2f(0.)));
+  let inv=1./max(abs(d),vec2f(.000000001));
+  let fr=pa-floor(pa);
+  var tm=select(fr,1.-fr,d>=vec2f(0.))*inv;
+  for(var k=0;k<${REACH_MAX_CELLS};k++) {
+    if(all(c==e)) { return 1.; }
+    let mx=c.x!=e.x;
+    let my=c.y!=e.y;
+    if(mx && my && abs(tm.x-tm.y)<=.00001*max(tm.x,1.)) {
+      if(streamCellB(chart,c+vec2i(s.x,0))<=0. || streamCellB(chart,c+vec2i(0,s.y))<=0.) { return 0.; }
+      c+=s;
+      tm+=inv;
+    } else if(mx && (!my || tm.x<tm.y)) {
+      c.x+=s.x;
+      tm.x+=inv.x;
+    } else {
+      c.y+=s.y;
+      tm.y+=inv.y;
+    }
+    if(streamCellB(chart,c)<=0.) { return 0.; }
+  }
+  return select(0.,1.,all(c==e));
+}`, [cellBFn as never]);
+// Refraction colour: the four bilinear snapshot texels around uv, each kept
+// only if its view Z matches the validated bed texel (zRef) and its own
+// reconstructed point lies on a wet chart cell (B > 0); weights renormalize
+// in the caller. A distant background texel next to the bed is dropped, so
+// it can never tint the foreground. Returns (Σ w·rgb, Σ w).
+const refractSampleFn = wgslFn(`
+fn streamRefractSample(snap: texture_2d<f32>, chart: texture_2d<f32>, uv: vec2f, zRef: f32, origin: vec2f,
+                       projInv: mat4x4f, world: mat4x4f) -> vec4f {
+  let size=vec2f(textureDimensions(snap));
+  let hi=vec2i(size)-1;
+  let p=uv*size-.5;
+  let i=floor(p);
+  let f=p-i;
+  let tol=.1+.05*zRef;
+  var acc=vec4f(0.);
+  for(var k=0;k<4;k++) {
+    let o=vec2i(k&1,k>>1u);
+    let c=vec2i(i)+o;
+    if(any(c<vec2i(0)) || any(c>hi)) { continue; }
+    let w=select(1.-f.x,f.x,o.x==1)*select(1.-f.y,f.y,o.y==1);
+    let t=textureLoad(snap,c,0);
+    if(w<=0. || t.w<=0. || abs(t.w-zRef)>tol) { continue; }
+    let bed=streamReconstruct((vec2f(c)+.5)/size,t.w,projInv,world);
+    if(streamPointB(chart,bed.xz,origin)<=0.) { continue; }
+    acc+=vec4f(t.xyz*w,w);
+  }
+  return acc;
+}`, [reconstructFn as never, pointBFn as never]);
 
 // ---------------------------------------------------------------------------
 // Water surface
@@ -679,21 +756,27 @@ export function streamSurfaceNodes(o: StreamSurfaceInputs) {
   const offset = (dest: V2) => clampOffsetFn({ base: surf.xy, dest, mask: o.poolMask }) as unknown as V2;
   const onScreen = (uv: V2): B => uv.x.greaterThanEqual(0).and(uv.x.lessThanEqual(1)).and(uv.y.greaterThanEqual(0)).and(uv.y.lessThanEqual(1));
   const memberHere = streamMember(o.chart, q);
-  const wet = depth.greaterThan(0.005).and(o.poolMask.greaterThan(0)).and(chart.distance.greaterThan(0));
+  const chartTex = texture(o.chart.texture), origin = o.chart.originNode;
+  // Receiver wet mask from the unfiltered chart cell (analytic distance outside
+  // the chart). Gates refraction and caustics; filtered B stays for foam only.
+  const receiverB = chart.hard.greaterThan(0.5)
+    .select(pointBFn({ chart: chartTex, q, origin }) as unknown as F, o.fallbackDistance);
+  const wet = depth.greaterThan(0.005).and(o.poolMask.greaterThan(0)).and(receiverB.greaterThan(0));
   const zMin = zSurf.add(SURFACE_EPS_M);
   // A candidate is valid only when its reconstructed point is a submerged bed
-  // of the same water body: beyond the surface, below the level, wet in the
-  // chart (B > 0, so never on a bank, stone or log) and in the same body.
-  // Outside the chart only the submerged test is available.
+  // in the receiver's own connected water: beyond the surface, below the
+  // level, reachable from the receiver over wet chart cells only (never across
+  // a bank, stone, log, dry bar or the chart edge) and with the same stream
+  // membership (a pool joined to the channel is still a different body).
   const candidate = (uv: V2) => {
-    const s = bedSampleFn({ snap, uv, zMin }) as unknown as V4;
     const z = loadZ(uv);
     const bed = reconstruct(uv, z);
-    const at = sampleFlowChart(o.chart, bed.xz, o.fallbackFlow, float(1));
+    const s = refractSampleFn({ snap, chart: chartTex, uv, zRef: z, origin,
+      projInv: cameraProjectionMatrixInverse, world: cameraWorldMatrix }) as unknown as V4;
+    const reach = reachFn({ chart: chartTex, a: q, b: bed.xz, origin }) as unknown as F;
     const sameBody = streamMember(o.chart, bed.xz).equal(memberHere);
-    const chartOk = at.hard.lessThan(0.5).or(at.raw.z.greaterThan(0).and(sameBody));
     const ok = wet.and(onScreen(uv)).and(s.w.greaterThan(1e-4)).and(z.greaterThan(zMin))
-      .and(bed.y.lessThan(o.level.sub(0.005))).and(chartOk);
+      .and(bed.y.lessThan(o.level.sub(0.005))).and(reach.greaterThan(0.5)).and(sameBody);
     return { ok, rgb: s.xyz.div(s.w.max(1e-4)), bed };
   };
   const r = refract(V.negate(), N, 1 / WATER_IOR) as unknown as V3;
