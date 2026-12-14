@@ -66,9 +66,11 @@ export const SH_QUADRATURE: Float64Array = (() => {
 
 /**
  * Projection rows P = (Q·B)⁻¹·Q. Sixteen Fibonacci points are not a
- * spherical design, so the plain 4π/16 sum leaves ~0.4% error on linear
- * radiance. The 9 × 9 Gram correction keeps the same samples and weights and
- * makes any radiance inside L ≤ 2 project exactly.
+ * spherical design: on the linear test field 0.6 + 0.2x − 0.3y + 0.25z the
+ * plain 4π/16 sum is off by 0.117 absolute irradiance (≈4.2% relative max).
+ * The 9 × 9 Gram correction keeps the same samples and weights and makes any
+ * radiance inside L ≤ 2 project exactly. It does not guarantee positive
+ * reconstruction for high-contrast fields; evaluation clamps final irradiance.
  */
 export const SH_PROJECTION: Float32Array = (() => {
   const n = 9, g = new Float64Array(n * 2 * n), b = new Float64Array(9);
@@ -398,11 +400,14 @@ export class ShVolumeGPU {
   readonly gather: T.ComputeNode;
   readonly scatter: T.ComputeNode;
   cursor = 0;
+  /** Last successful dispatch time per batch (8 High, 16 Smooth); −∞ means never visited since reset. */
+  readonly visits: Float64Array;
   private epoch = -1;
   private regime = -1;
-  private last = -Infinity;
 
   constructor(readonly sites: ShSiteNodes, readonly budget = SH_BUDGET_HIGH) {
+    if (SH_PROBES % budget) throw Error('SH budget must divide the probe count');
+    this.visits = new Float64Array(SH_PROBES / budget).fill(-Infinity);
     const a = this.atlas = new T.Storage3DTexture(SH_NX, SH_NY, SH_ATLAS_DEPTH);
     a.name = 'sh-atlas'; a.type = T.HalfFloatType; a.format = T.RGBAFormat;
     a.minFilter = a.magFilter = T.LinearFilter; a.generateMipmaps = false;
@@ -471,24 +476,30 @@ export class ShVolumeGPU {
     this.scatter = kernel(scatter, [Math.ceil(budget / 64), 1, 1], [64, 1, 1]);
   }
 
+  /** Blend weight for batch b at `now`: 1 on its first visit after a reset, else clamp((now − lastVisit) / 0.25, 0, 1). */
+  alphaFor(batch: number, now: number): number {
+    const last = this.visits[batch];
+    return Number.isFinite(last) ? Math.min(1, Math.max(0, (now - last) / SH_BLEND_S)) : 1;
+  }
+
   /**
-   * One frame. Epoch or regime changes run `init` across all 8,192 cells and
-   * snap the next full cycle (alpha 1). Otherwise alpha is the time since the
-   * cell's previous refresh over 0.25 s.
+   * One frame. Epoch or regime changes run `init` over all 8,192 cells and
+   * clear every batch clock, so each batch snaps on its first visit. The
+   * cursor and the batch clock advance only after the dispatch was accepted.
    */
   update(renderer: Pick<T.WebGPURenderer, 'compute'>, frame: GridFrame, light: ProbeLight,
-         epoch: number, regime: number, now: number, dt: number) {
+         epoch: number, regime: number, now: number) {
     const u = this.uniforms;
     u.set(light, gridMin(frame, u.min.value));
-    const fresh = epoch !== this.epoch || regime !== this.regime;
-    if (fresh) {
-      this.epoch = epoch; this.regime = regime; this.cursor = 0; this.last = now;
+    if (epoch !== this.epoch || regime !== this.regime) {
       renderer.compute(this.init);
+      this.epoch = epoch; this.regime = regime; this.cursor = 0;
+      this.visits.fill(-Infinity);
     }
-    const cycle = SH_PROBES / this.budget * Math.max(dt, 1e-4);
-    const snapping = now - this.last < cycle;
-    u.params.value.set(light.wet, this.cursor, snapping ? 1 : Math.min(1, cycle / SH_BLEND_S), this.budget);
+    const batch = this.cursor / this.budget;
+    u.params.value.set(light.wet, this.cursor, this.alphaFor(batch, now), this.budget);
     renderer.compute([this.gather, this.scatter]);
+    this.visits[batch] = now;
     this.cursor = (this.cursor + this.budget) % SH_PROBES;
   }
 

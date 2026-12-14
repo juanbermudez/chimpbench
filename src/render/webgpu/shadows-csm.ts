@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import { CSMFrustum } from 'three/addons/csm/CSMFrustum.js';
 import type { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
-import { Fn, If, clamp, float, int, ivec2, max, select, textureLoad, uniform, vec2, vec4 } from 'three/tsl';
+import { Fn, If, clamp, float, int, mix, ivec2, max, select, textureLoad, uniform, vec2, vec4 } from 'three/tsl';
 
 // E2 cascaded key shadows. CSMShadowNode's frustum and split math is reused
 // through its public CSMFrustum. Astra's explicit depth-only passes replace the
@@ -90,38 +90,47 @@ export const quantizeSpan = (width: number) => Math.ceil(width / CSM_SPAN_STEP -
 export const snapTexel = (v: number, span: number, mapSize: number) => Math.floor(v / (span / mapSize)) * (span / mapSize);
 
 export interface SplitPlan {
-  /** Normalised far breaks over min(camera.far, maxFar), last exactly 1 (CSMShadowNode convention). */
+  /** Normalised far breaks over min(camera.far, maxFar), last live entry exactly 1 (CSMShadowNode convention). */
   readonly breaks: number[];
-  /** Slice edges in metres, [near_i, far_i]. Empty slices collapse to zero length. */
+  /** Slice edges in metres, [near_i, far_i]. Entries at or past `active` hold the end distance. */
   readonly near: number[];
   readonly far: number[];
   /** Fitted edges with the 10% overlap toward the previous cascade. */
   readonly fitNear: number[];
   readonly fitFar: number[];
-  readonly active: number;
+  active: number;
 }
 
+/** Fixed three-entry plan, reused every frame so the frame loop does not allocate. */
+export const createSplitPlan = (): SplitPlan =>
+  ({ breaks: [1, 1, 1], near: [0, 0, 0], far: [0, 0, 0], fitNear: [0, 0, 0], fitFar: [0, 0, 0], active: 0 });
+
 /**
- * Splits [near, min(far, 180)] at 10 / 46 m. Short frusta clamp every edge;
- * spans that collapse are dropped from `active` and the last live break is 1.
+ * Splits [near, min(far, 180)] at 10 / 46 m into `plan`. Short frusta clamp
+ * every edge; spans that collapse are dropped from `active` and the last live
+ * break is 1.
  */
-export function planSplits(near: number, far: number, single = false, maxFar = CSM_MAX_FAR): SplitPlan {
-  const end = Math.max(near, Math.min(far, maxFar));
-  const edges = single ? [end] : CSM_SPLITS.map(s => Math.min(Math.max(s, near), end));
-  const plan: SplitPlan = { breaks: [], near: [], far: [], fitNear: [], fitFar: [], active: 0 };
-  let start = near;
-  for (let i = 0; i < edges.length; i++) {
-    const f = i === edges.length - 1 ? end : edges[i];
-    if (f - start <= 1e-6 && i !== edges.length - 1) continue;
-    if (f - start <= 1e-6 && plan.near.length) break;
-    const prev = plan.near.length ? plan.far[plan.far.length - 1] - plan.near[plan.near.length - 1] : 0;
-    plan.near.push(start); plan.far.push(f);
-    plan.fitNear.push(Math.max(near, start - CSM_OVERLAP * prev)); plan.fitFar.push(f);
-    plan.breaks.push(f / end);
-    start = f;
+export function planSplits(near: number, far: number, single = false, maxFar = CSM_MAX_FAR,
+                           plan: SplitPlan = createSplitPlan()): SplitPlan {
+  const end = Math.max(near, Math.min(far, maxFar)), count = single ? 1 : CSM_CASCADES;
+  let start = near, n = 0;
+  for (let i = 0; i < count; i++) {
+    const f = i === count - 1 ? end : Math.min(Math.max(CSM_SPLITS[i], near), end);
+    if (f - start <= 1e-6) {
+      if (i !== count - 1) continue;
+      if (n) break;
+    }
+    const prev = n ? plan.far[n - 1] - plan.near[n - 1] : 0;
+    plan.near[n] = start; plan.far[n] = f; plan.fitFar[n] = f;
+    plan.fitNear[n] = Math.max(near, start - CSM_OVERLAP * prev);
+    plan.breaks[n] = f / end;
+    n++; start = f;
   }
-  plan.breaks[plan.breaks.length - 1] = 1;
-  (plan as { active: number }).active = plan.near.length;
+  plan.breaks[n - 1] = 1;
+  for (let i = n; i < CSM_CASCADES; i++) {
+    plan.near[i] = plan.far[i] = plan.fitNear[i] = plan.fitFar[i] = end; plan.breaks[i] = 1;
+  }
+  plan.active = n;
   return plan;
 }
 
@@ -132,7 +141,7 @@ export function planSplits(near: number, far: number, single = false, maxFar = C
  */
 export function csmCustomSplits(cascades: number, near: number, far: number, target: number[]) {
   const plan = planSplits(near, far, cascades === 1);
-  for (const b of plan.breaks) target.push(b);
+  for (let i = 0; i < plan.active; i++) target.push(plan.breaks[i]);
   while (target.length < cascades) target.push(1);
 }
 
@@ -155,20 +164,24 @@ export const reverseZToViewZ = (d: number, near: number, far: number) => near * 
 
 // ---------------------------------------------------------------- fit
 
-export interface CascadeFit {
+/** Light-space depth slack above and below a slice, so small motion stays inside a cached C1 transform. */
+export const CSM_DEPTH_PAD = 8;
+
+/** Everything a depth pass and its receivers need. C1 keeps an owned copy of the one it rendered. */
+export interface CascadeTransform {
   index: number;
-  empty: boolean;
-  near: number;
-  far: number;
   mapSize: number;
   span: number;
   pitch: number;
   /** Light camera near/far along the key direction in metres. */
   lightNear: number;
   lightFar: number;
-  /** Snapped light-space centre (x, y) and the world-space light camera position. */
+  /** Snapped light-space centre (x, y). */
   readonly center: T.Vector2;
+  /** World-space light camera position. */
   readonly position: T.Vector3;
+  /** Key direction the transform was fitted for. */
+  readonly keyDir: T.Vector3;
   /** Orthographic reverse-Z projection used by the depth-only pass. */
   readonly projection: T.Matrix4;
   /** World → light view. */
@@ -177,14 +190,35 @@ export interface CascadeFit {
   readonly matrix: T.Matrix4;
 }
 
+export interface CascadeFit extends CascadeTransform {
+  empty: boolean;
+  near: number;
+  far: number;
+  /** World-space corners of the fitted receiver slice (near 0–3, far 4–7). */
+  readonly corners: readonly T.Vector3[];
+}
+
+export function createTransform(index = 0): CascadeTransform {
+  return { index, mapSize: 0, span: 0, pitch: 0, lightNear: 0, lightFar: 0, center: new T.Vector2(),
+    position: new T.Vector3(), keyDir: new T.Vector3(0, 1, 0), projection: new T.Matrix4(), view: new T.Matrix4(),
+    matrix: new T.Matrix4() };
+}
+
+export function copyTransform(src: Readonly<CascadeTransform>, dst: CascadeTransform): CascadeTransform {
+  dst.index = src.index; dst.mapSize = src.mapSize; dst.span = src.span; dst.pitch = src.pitch;
+  dst.lightNear = src.lightNear; dst.lightFar = src.lightFar;
+  dst.center.copy(src.center); dst.position.copy(src.position); dst.keyDir.copy(src.keyDir);
+  dst.projection.copy(src.projection); dst.view.copy(src.view); dst.matrix.copy(src.matrix);
+  return dst;
+}
+
 const _up = new T.Vector3(0, 1, 0), _alt = new T.Vector3(0, 0, 1), _zero = new T.Vector3(), _orient = new T.Matrix4(), _orientInv = new T.Matrix4();
 const _camToLight = new T.Matrix4(), _box = new T.Box3(), _c = new T.Vector3();
 const _bias = new T.Matrix4().set(0.5, 0, 0, 0.5, 0, -0.5, 0, 0.5, 0, 0, 1, 0, 0, 0, 0, 1);
 
 function makeFit(index: number): CascadeFit {
-  return { index, empty: true, near: 0, far: 0, mapSize: 0, span: 0, pitch: 0, lightNear: 0, lightFar: 0,
-    center: new T.Vector2(), position: new T.Vector3(), projection: new T.Matrix4(), view: new T.Matrix4(),
-    matrix: new T.Matrix4() };
+  return { ...createTransform(index), empty: true, near: 0, far: 0,
+    corners: Array.from({ length: 8 }, () => new T.Vector3()) };
 }
 
 /** Frustum slice between two view distances, lerped exactly like CSMFrustum.split. */
@@ -217,7 +251,7 @@ export interface FitInput {
 /** Fits all cascades. Allocation-free after construction. */
 export class CascadeFitter {
   readonly fits = [makeFit(0), makeFit(1), makeFit(2)];
-  plan: SplitPlan = planSplits(0.1, CSM_MAX_FAR);
+  readonly plan: SplitPlan = createSplitPlan();
   private readonly main = new CSMFrustum();
   private readonly main2 = new CSMFrustum({ reversedDepth: true });
   private readonly part = new CSMFrustum();
@@ -227,7 +261,7 @@ export class CascadeFitter {
     const { camera, keyDir } = input;
     const main = input.reversedDepth ? this.main2 : this.main;
     main.setFromProjectionMatrix(camera.projectionMatrix, CSM_MAX_FAR);
-    const plan = this.plan = planSplits(camera.near, camera.far, input.single);
+    const plan = planSplits(camera.near, camera.far, input.single, CSM_MAX_FAR, this.plan);
     _c.copy(keyDir).negate();
     _orient.lookAt(_zero, _c, Math.abs(keyDir.y) > 0.999 ? _alt : _up);
     _orientInv.copy(_orient).invert();
@@ -239,6 +273,11 @@ export class CascadeFitter {
       fit.near = plan.near[i]; fit.far = plan.far[i];
       fit.mapSize = input.single ? CSM_MAP_SMOOTH : CSM_MAPS_HIGH[i];
       slice(main, plan.fitNear[i], plan.fitFar[i], this.part);
+      for (let j = 0; j < 4; j++) {
+        fit.corners[j].copy(this.part.vertices.near[j]).applyMatrix4(camera.matrixWorld);
+        fit.corners[j + 4].copy(this.part.vertices.far[j]).applyMatrix4(camera.matrixWorld);
+      }
+      fit.keyDir.copy(keyDir);
       fit.span = quantizeSpan(boundWidth(this.part));
       fit.pitch = texelPitch(fit.span, fit.mapSize);
       this.part.toSpace(_camToLight, this.lightSpace);
@@ -249,10 +288,10 @@ export class CascadeFitter {
       }
       _box.getCenter(_c);
       fit.center.set(snapTexel(_c.x, fit.span, fit.mapSize), snapTexel(_c.y, fit.span, fit.mapSize));
-      // Light camera looks down -Z of its orientation; start the light margin above the slice.
+      // Light camera looks down -Z of its orientation: light margin plus pad above the slice, pad below.
       fit.lightNear = 0;
-      fit.lightFar = (_box.max.z - _box.min.z) + CSM_LIGHT_MARGIN;
-      fit.position.set(fit.center.x, fit.center.y, _box.max.z + CSM_LIGHT_MARGIN).applyMatrix4(_orient);
+      fit.lightFar = (_box.max.z - _box.min.z) + CSM_LIGHT_MARGIN + 2 * CSM_DEPTH_PAD;
+      fit.position.set(fit.center.x, fit.center.y, _box.max.z + CSM_LIGHT_MARGIN + CSM_DEPTH_PAD).applyMatrix4(_orient);
       fit.view.copy(_orient).setPosition(fit.position).invert();
       const h = fit.span / 2;
       fit.projection.makeOrthographic(-h, h, h, -h, fit.lightNear, fit.lightFar, T.WebGPUCoordinateSystem, true);
@@ -306,30 +345,49 @@ export interface CacheInput {
   readonly staticVersion: number;
 }
 
-/** C1 static depth cache: terrain, rigid wood, rocks and logs only. */
+const _q = new T.Vector3();
+
+/**
+ * True when every slice corner lands inside the transform's map and at least
+ * the 220 m light margin below its camera, i.e. the rendered depth still
+ * holds every receiver and sunward caster for this slice.
+ */
+export function coversSlice(t: Readonly<CascadeTransform>, corners: readonly T.Vector3[]): boolean {
+  const range = t.lightFar - t.lightNear, top = 1 - CSM_LIGHT_MARGIN / range;
+  for (const c of corners) {
+    _q.copy(c).applyMatrix4(t.matrix);
+    if (_q.x < 0 || _q.x > 1 || _q.y < 0 || _q.y > 1 || _q.z < 0 || _q.z > top) return false;
+  }
+  return true;
+}
+
+/**
+ * C1 static depth cache: terrain, rigid wood, rocks and logs only. It owns a
+ * copy of the transform it was rendered with. While that transform still
+ * covers the slice, C1 dynamic casters, culling and receivers must use
+ * `rendered`, never the fresh fit.
+ */
 export class StaticCascadeCache {
   valid = false;
-  private readonly center = new T.Vector2();
-  private readonly key = new T.Vector3();
-  private span = 0;
-  private size = 0;
+  readonly rendered = createTransform(1);
   private epoch = -1;
   private version = -1;
 
-  /** True when the cached static depth no longer matches and must be redrawn. */
+  /** True when the cached static depth no longer matches and must be redrawn before restoring. */
   dirty(input: CacheInput): boolean {
-    const { fit } = input;
+    const { fit } = input, r = this.rendered;
     if (!this.valid || input.cut || input.epoch !== this.epoch || input.staticVersion !== this.version) return true;
-    if (fit.span !== this.span || fit.mapSize !== this.size || !fit.center.equals(this.center)) return true;
-    const cos = Math.min(1, Math.max(-1, this.key.dot(input.keyDir)));
-    return Math.acos(cos) * 180 / Math.PI >= CSM_KEY_DRIFT_DEG;
+    if (fit.span !== r.span || fit.mapSize !== r.mapSize) return true;
+    const cos = Math.min(1, Math.max(-1, r.keyDir.dot(input.keyDir)));
+    if (Math.acos(cos) * 180 / Math.PI >= CSM_KEY_DRIFT_DEG) return true;
+    return !coversSlice(r, fit.corners);
   }
 
-  /** Record the state the static depth was just rendered with. */
+  /** Copy the transform the static depth was just rendered with. */
   store(input: CacheInput) {
     this.valid = true;
-    this.center.copy(input.fit.center); this.key.copy(input.keyDir);
-    this.span = input.fit.span; this.size = input.fit.mapSize;
+    copyTransform(input.fit, this.rendered);
+    this.rendered.keyDir.copy(input.keyDir);
     this.epoch = input.epoch; this.version = input.staticVersion;
   }
 
@@ -392,13 +450,18 @@ export class CascadeUniforms {
   /** World → unjittered view, for cascade selection by view distance. */
   readonly view = uniform(new T.Matrix4());
 
-  update(fits: readonly CascadeFit[], camera: T.Camera, plan: SplitPlan, drawn: readonly boolean[]) {
+  /**
+   * `used[i]` is the transform cascade i was rendered with this frame: the
+   * fresh fit for C0 and Smooth, `StaticCascadeCache.rendered` for C1, null
+   * when empty. Undrawn C2 keeps its previous matrix.
+   */
+  update(used: readonly (Readonly<CascadeTransform> | null)[], camera: T.Camera, plan: SplitPlan, drawn: readonly boolean[]) {
     for (let i = 0; i < CSM_CASCADES; i++) {
-      const fit = fits[i], p = this.params[i].value;
-      if (fit.empty) { p.w = 0; continue; }
+      const t = used[i], p = this.params[i].value;
+      if (!t) { p.w = 0; continue; }
       if (!drawn[i]) continue;
-      this.matrix[i].value.copy(fit.matrix);
-      p.set(fit.pitch, fit.lightFar - fit.lightNear, fit.mapSize, 1);
+      this.matrix[i].value.copy(t.matrix);
+      p.set(t.pitch, t.lightFar - t.lightNear, t.mapSize, 1);
     }
     const n = plan.active;
     this.splits.value.set(plan.near[0], plan.far[0], plan.far[Math.min(1, n - 1)], plan.far[n - 1]);
@@ -406,6 +469,14 @@ export class CascadeUniforms {
     if (n < 2) this.params[1].value.w = 0;
     this.view.value.copy(camera.matrixWorldInverse);
   }
+}
+
+/**
+ * Bilinear combine of four taps at fraction f. Uses standalone mix: in r186
+ * `t.mix(a, b)` means mix(a, b, t), with the receiver as the weight.
+ */
+export function bilerp(v00: F, v10: F, v01: F, v11: F, f: T.Node<'vec2'>): F {
+  return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y) as F;
 }
 
 /** Reverse-Z comparison (visibleRev): off-map texels count as lit, loads stay in bounds. */
@@ -424,7 +495,7 @@ function bilinearTap(tex: T.DepthTexture, uvTexel: T.Node<'vec2'>, size: F, z: F
     .and(uvTexel.x.lessThan(size)).and(uvTexel.y.lessThan(size));
   const v00 = visible(tex, i0, size, z, bias), v10 = visible(tex, i0.add(ivec2(1, 0)), size, z, bias);
   const v01 = visible(tex, i0.add(ivec2(0, 1)), size, z, bias), v11 = visible(tex, i0.add(ivec2(1, 1)), size, z, bias);
-  const lit = v00.mix(v10, f.x).mix(v01.mix(v11, f.x), f.y);
+  const lit = bilerp(v00, v10, v01, v11, f);
   return select(inside, vec2(lit, 1), vec2(0, 0)) as T.Node<'vec2'>;
 }
 
@@ -476,7 +547,8 @@ export function pcssCascade(tex: T.DepthTexture, u: CascadeUniforms, index: numb
  * Cascade visibility at a world point: pick by unjittered view distance, blend
  * over the last 10% of each slice and fade to 1 (terrain cover) after the last.
  */
-export function cascadeVisibility(maps: readonly T.DepthTexture[], u: CascadeUniforms, p: V3, n: V3, keyDir: V3, smooth: boolean): F {
+export function cascadeVisibility(maps: readonly T.DepthTexture[], u: CascadeUniforms, p: V3, n: V3, keyDir: V3, smooth: boolean,
+                                  cover: (p: V3) => F = () => float(1) as F): F {
   return Fn(() => {
     const d = u.view.mul(vec4(p, 1)).z.negate();
     const s = u.splits;
@@ -501,8 +573,8 @@ export function cascadeVisibility(maps: readonly T.DepthTexture[], u: CascadeUni
         weight.addAssign(wi);
       });
     }
-    // Past the last split (or between missing cascades) fade to unshadowed.
-    return vis.add(weight.oneMinus().max(0));
+    // Past the last split (or between missing cascades) fade to terrain cover visibility.
+    return vis.add(weight.oneMinus().max(0).mul(cover(p)));
   })() as F;
 }
 
@@ -513,7 +585,7 @@ export function reverseZToViewZNode(d: F, near: F, far: F): F {
 
 export interface ContactInputs {
   readonly depth: T.DepthTexture;
-  /** Unjittered world → clip. */
+  /** World → clip with the same jittered projection that rasterised `depth`. */
   readonly viewProjection: T.Node<'mat4'>;
   readonly cameraPosition: V3;
   readonly near: F;
@@ -550,8 +622,12 @@ export function contactTrace(c: ContactInputs, p: V3, n: V3, keyDir: V3): F {
   })() as F;
 }
 
-/** LightBridge.keyVisibility: cascade shadow times world cloud transmittance, applied once. */
+/**
+ * LightBridge.keyVisibility: cascade shadow times world cloud transmittance,
+ * applied once. Direct contact comes separately from occlusion().a. `cover`
+ * supplies terrain cover visibility past the last split.
+ */
 export function keyVisibilityNode(maps: readonly T.DepthTexture[], u: CascadeUniforms, keyDir: V3, smooth: boolean,
-                                  cloud: (p: V3) => F) {
-  return (p: V3, n: V3): F => cascadeVisibility(maps, u, p, n, keyDir, smooth).mul(cloud(p)) as F;
+                                  cloud: (p: V3) => F, cover?: (p: V3) => F) {
+  return (p: V3, n: V3): F => cascadeVisibility(maps, u, p, n, keyDir, smooth, cover).mul(cloud(p)) as F;
 }

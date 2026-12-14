@@ -1,5 +1,5 @@
 import * as T from 'three/webgpu';
-import { Fn, If, clamp, float, mix, globalId, int, ivec2, screenCoordinate, select, textureLoad, textureStore, uniform, vec2, vec3, vec4 } from 'three/tsl';
+import { Fn, If, clamp, float, mix, globalId, int, ivec2, positionView, screenCoordinate, select, textureLoad, textureStore, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { contactTrace } from './shadows-csm';
 
 // Half-resolution compute XeGTAO for WebGPU High. Two rgba8unorm images: the
@@ -95,7 +95,35 @@ export function arcMoment(h0: number, h1: number, n: number): [number, number] {
 export const bilateralAccept = (zCenter: number, zSample: number, normalDot: number) =>
   Math.abs(zSample - zCenter) <= Math.max(0.02, 0.015 * zCenter) && normalDot >= 0.8;
 
+/** Guide depth range: log-encoded positive view Z in 16 bits, code 0 reserved for sky. */
+export const GUIDE_Z_MIN = 0.05, GUIDE_Z_MAX = 4096;
+const GUIDE_LOG = Math.log2(GUIDE_Z_MAX / GUIDE_Z_MIN);
+
+/** Positive view Z → two rgba8unorm channels (high, low byte). */
+export function encodeGuideZ(z: number): [number, number] {
+  const t = Math.min(1, Math.max(0, Math.log2(Math.max(z, GUIDE_Z_MIN) / GUIDE_Z_MIN) / GUIDE_LOG));
+  const code = 1 + Math.round(t * 65534), hi = Math.floor(code / 256);
+  return [hi / 255, (code - hi * 256) / 255];
+}
+
+/** Inverse of encodeGuideZ; 0 for sky. */
+export function decodeGuideZ(r: number, g: number): number {
+  const code = Math.round(r * 255) * 256 + Math.round(g * 255);
+  return code === 0 ? 0 : GUIDE_Z_MIN * Math.pow(2, (code - 1) / 65534 * GUIDE_LOG);
+}
+
 // ---------------------------------------------------------------- TSL helpers
+
+const encodeGuideZNode = (z: F): V2 => {
+  const t = z.max(GUIDE_Z_MIN).div(GUIDE_Z_MIN).log2().div(GUIDE_LOG).clamp(0, 1);
+  const code = t.mul(65534).round().add(1), hi = code.div(256).floor();
+  return vec2(hi, code.sub(hi.mul(256))).div(255) as V2;
+};
+
+const decodeGuideZNode = (rg: V2): F => {
+  const code = rg.x.mul(255).round().mul(256).add(rg.y.mul(255).round());
+  return select(code.lessThan(0.5), float(0), float(GUIDE_Z_MIN).mul(code.sub(1).div(65534).mul(GUIDE_LOG).exp2())) as F;
+};
 
 export const oct01Node = Fn(([n]: [V3]) => {
   const q = n.xy.div(n.x.abs().add(n.y.abs()).add(n.z.abs()).max(1e-5));
@@ -131,13 +159,16 @@ export interface GtaoInputs {
   readonly depth: T.DepthTexture;
   /** Prepass world normals in the temporary motion attachment. */
   readonly normals: T.Texture;
-  /** 'xyz' stores the world normal directly; 'oct' stores oct01 in RG. */
-  readonly normalEncoding?: 'xyz' | 'oct';
+  /** Required: 'oct' for Fable's prepass (oct01 world normal in RG, roughness in B); 'xyz' stores the normal directly. */
+  readonly normalEncoding: 'xyz' | 'oct';
   readonly width?: number;
   readonly height?: number;
 }
 
-/** Per-frame matrices from the jittered receiver camera; key direction toward the light. */
+/**
+ * Per-frame matrices from the same jittered camera that rasterised the depth
+ * prepass, so reconstruction and the projected contact trace line up with it.
+ */
 export class GtaoUniforms {
   readonly projection = uniform(new T.Matrix4());
   readonly inverseProjection = uniform(new T.Matrix4());
@@ -172,6 +203,8 @@ export class GtaoCompute {
   readonly uniforms = new GtaoUniforms();
   readonly horizon: T.ComputeNode;
   readonly denoise: T.ComputeNode;
+  /** Rewrites `raw` with the upsample guide once the denoise has consumed it. */
+  readonly guide: T.ComputeNode;
 
   constructor(readonly input: GtaoInputs) {
     this.width = input.width ?? GTAO_WIDTH; this.height = input.height ?? GTAO_HEIGHT;
@@ -186,14 +219,22 @@ export class GtaoCompute {
     const groups = [Math.ceil(this.width / GTAO_WORKGROUP[0]), Math.ceil(this.height / GTAO_WORKGROUP[1]), 1];
     this.horizon = kernel(horizonKernel(this), groups, [...GTAO_WORKGROUP]);
     this.denoise = kernel(denoiseKernel(this), groups, [...GTAO_WORKGROUP]);
+    this.guide = kernel(guideKernel(this), groups, [...GTAO_WORKGROUP]);
   }
 
-  /** Dispatch both passes after the depth prepass. Separate dispatches order the raw write before the read. */
+  /**
+   * Dispatch horizon, denoise and guide after the depth prepass ends and while
+   * depth and normals stay detached. Separate dispatches order each write
+   * before the next read.
+   */
   run(renderer: Pick<T.WebGPURenderer, 'compute'>) {
-    renderer.compute([this.horizon, this.denoise]);
+    renderer.compute([this.horizon, this.denoise, this.guide]);
   }
 
-  dispose() { this.raw.dispose(); this.result.dispose(); this.horizon.dispose(); this.denoise.dispose(); }
+  dispose() {
+    this.raw.dispose(); this.result.dispose();
+    this.horizon.dispose(); this.denoise.dispose(); this.guide.dispose();
+  }
 }
 
 /** Nearest visible (largest reverse-Z) sample of a 2×2 block. Returns (fx, fy, depth). */
@@ -256,12 +297,16 @@ function horizonKernel(g: GtaoCompute) {
             const offset = omega.mul(t.mul(radius).add(1));
             for (const side of [1, -1]) {
               const sp = vec2(hp).add(0.5).add(offset.mul(side));
+              // Off-extent taps get no weight; the clamped address only keeps the load in bounds.
+              const inside = sp.x.greaterThanEqual(0).and(sp.y.greaterThanEqual(0))
+                .and(sp.x.lessThan(g.width)).and(sp.y.lessThan(g.height));
               const q = ivec2(clamp(sp.mul(2).floor(), vec2(0), fullF.sub(1)));
               const ds = textureLoad(depth, q, int(0)).x;
               const delta = viewPosition(u, vec2(q), ds, fullF).sub(P);
-              const dist = delta.length().max(1e-5);
+              const length = delta.length();
+              const dist = length.max(1e-5);
               const fade = float(GTAO_RADIUS_M).sub(dist).div(GTAO_FADE * GTAO_RADIUS_M).clamp(0, 1);
-              const w = select(ds.greaterThan(0), fade, float(0));
+              const w = select(inside.and(ds.greaterThan(0)).and(length.greaterThan(1e-5)), fade, float(0));
               const low = side > 0 ? low0 : low1, hc = side > 0 ? hc0 : hc1;
               hc.assign(hc.max(mix(low, delta.div(dist).dot(V), w)));
             }
@@ -278,7 +323,7 @@ function horizonKernel(g: GtaoCompute) {
           bent.addAssign(V.mul(mv).add(ortho.mul(mo)).mul(projLen));
         }
         const vis = visibility.div(GTAO_SLICES).clamp(0, 1);
-        const bentWorld = u.cameraWorld.mul(vec4(bent.normalize(), 0)).xyz.normalize();
+        const bentWorld = select(bent.length().greaterThan(1e-4), u.cameraWorld.mul(vec4(bent.normalize(), 0)).xyz.normalize(), nw);
         const pw = u.cameraWorld.mul(vec4(P, 1)).xyz;
         const contact = contactTrace({ depth, viewProjection: u.viewProjection, cameraPosition: u.cameraPosition,
           near: u.params.x, far: u.params.y, size: fullF }, pw, nw, u.keyDir);
@@ -323,30 +368,58 @@ function denoiseKernel(g: GtaoCompute) {
   })();
 }
 
+/**
+ * After the denoise, `raw` is free: store the upsample guide for the same
+ * nearest 2×2 reverse-Z sample. RG = 16-bit log positive view Z (0 = sky),
+ * BA = oct01 geometric world normal. Zero extra texture bytes.
+ */
+function guideKernel(g: GtaoCompute) {
+  const { depth, normals } = g.input, u = g.uniforms;
+  return Fn(() => {
+    const hp = ivec2(globalId.xy), size = ivec2(g.width, g.height);
+    const full = ivec2(g.width * 2, g.height * 2), fullF = vec2(full);
+    If(hp.x.lessThan(size.x).and(hp.y.lessThan(size.y)), () => {
+      const pick = blockNearest(depth, hp, full);
+      const z = viewPosition(u, pick.xy, pick.z, fullF).z.negate();
+      const n = decodeNormal(g, textureLoad(normals, ivec2(pick.xy), int(0)));
+      const zc = select(pick.z.greaterThan(0), encodeGuideZNode(z), vec2(0, 0));
+      textureStore(g.raw, hp, vec4(zc, oct01Node(n)));
+    });
+  })();
+}
+
 // ---------------------------------------------------------------- fragment read
 
 /**
- * LightBridge.occlusion() for the forward pass: manual bilinear over the four
- * nearest half-res texels with normal-similarity weights (raw loads, no
- * sampler). Disabled or Smooth returns vec4(oct01(geometricWorldN), 1, 1).
+ * LightBridge.occlusion() for the forward pass. Manual bilinear over the four
+ * nearest half-res texels (raw loads, no sampler, no read of the active depth
+ * attachment). Each tap is checked against this fragment's view Z and
+ * geometric normal using the guide in `raw`: |ΔZ| > max(0.02, 0.015 z) or
+ * normal dot < 0.8 rejects it. The survivors are renormalised; zero weight,
+ * Smooth or disabled returns vec4(oct01(geometricWorldN), 1, 1).
  */
-export function occlusionNode(g: GtaoCompute | null, geometricWorldN: V3, enabled: F): T.Node<'vec4'> {
+export function occlusionNode(g: GtaoCompute | null, geometricWorldN: V3, enabled: F,
+                              viewZ: F = positionView.z.negate() as F): T.Node<'vec4'> {
   if (!g) return occlusionFallback(geometricWorldN);
   return Fn(() => {
     const p = screenCoordinate.mul(0.5).sub(0.5);
     const base = p.floor(), f = p.sub(base);
     const size = ivec2(g.width, g.height);
+    const tol = viewZ.mul(0.015).max(0.02);
     const n = vec3(0).toVar(), ba = vec2(0).toVar(), sum = float(0).toVar();
     for (const [x, y] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
       const b = ivec2(base);
       const q = ivec2(iclamp(b.x.add(x), 0, size.x.sub(1)), iclamp(b.y.add(y), 0, size.y.sub(1)));
-      const s = textureLoad(g.result, q, int(0));
-      const bn = octDecodeNode(s.xy);
+      const s = textureLoad(g.result, q, int(0)), guide = textureLoad(g.raw, q, int(0));
+      const zs = decodeGuideZNode(guide.xy);
+      const ok = zs.greaterThan(0).and(zs.sub(viewZ).abs().lessThanEqual(tol))
+        .and(octDecodeNode(guide.zw).dot(geometricWorldN).greaterThanEqual(0.8));
       const bil = (x ? f.x : f.x.oneMinus()).mul(y ? f.y : f.y.oneMinus());
-      const w = bil.mul(bn.dot(geometricWorldN).max(0).pow(4).add(1e-3));
-      n.addAssign(bn.mul(w)); ba.addAssign(s.zw.mul(w)); sum.addAssign(w);
+      const w = select(ok, bil.max(1e-4), float(0));
+      n.addAssign(octDecodeNode(s.xy).mul(w)); ba.addAssign(s.zw.mul(w)); sum.addAssign(w);
     }
-    const value = vec4(oct01Node(n.normalize()), ba.div(sum.max(1e-5)));
-    return select(enabled.greaterThan(0.5), value, occlusionFallback(geometricWorldN));
+    const bent = select(n.length().greaterThan(1e-4), n.normalize(), geometricWorldN);
+    const value = vec4(oct01Node(bent), ba.div(sum.max(1e-5)));
+    return select(enabled.greaterThan(0.5).and(sum.greaterThan(0)), value, occlusionFallback(geometricWorldN));
   })() as T.Node<'vec4'>;
 }

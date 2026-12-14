@@ -1,6 +1,7 @@
 import * as T from 'three/webgpu';
 import { Fn, If, Loop, clamp, float, mix, globalId, int, ivec2, ivec3, mx_noise_float, select, smoothstep, texture3D, textureLoad, textureStore, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { SH_ATLAS_BYTES, shScratchBytes } from './gi-probes';
+import { bilerp } from './shadows-csm';
 
 // E2 froxel atmosphere. Two RGBA16F history volumes hold per-froxel source
 // (rgb, radiance per metre) and extinction (a); the third holds integrated
@@ -223,7 +224,7 @@ export class CloudSheet {
         const c = ivec2(base.add(vec2(x, y)).mod(CLOUD_SIZE).add(CLOUD_SIZE).mod(CLOUD_SIZE));
         return textureLoad(this.texture, c, int(0)).r;
       };
-      const n = tap(0, 0).mix(tap(1, 0), f.x).mix(tap(0, 1).mix(tap(1, 1), f.x), f.y);
+      const n = bilerp(tap(0, 0), tap(1, 0), tap(0, 1), tap(1, 1), f);
       const km = q.x.mul(0.00113).add(1.7).sin().mul(q.y.mul(0.00089).add(0.4).sin()).mul(0.2).add(0.8);
       const amt = this.params.x;
       const c = smoothstep(amt.oneMinus().sub(0.15), amt.oneMinus().add(0.15), n.mul(km));
@@ -286,6 +287,8 @@ export interface FogFrame {
   /** Close perspective views keep the 15–23 m clearance; other views omit it. */
   readonly clearance: boolean;
   readonly reset: boolean;
+  /** Camera cut: history is discarded like a reset. */
+  readonly cut: boolean;
   /** Camera translation speed in m/s for the travel weight. */
   readonly speed: number;
 }
@@ -306,6 +309,7 @@ export class FroxelFog {
   /** integrate[i] reads volume i and writes the integrated volume. */
   readonly integrate: T.ComputeNode[];
   private parity = 0;
+  private flashWas = false;
 
   constructor(readonly sites: FogSiteNodes, readonly smooth = false) {
     this.dims = froxelDims(smooth);
@@ -338,8 +342,10 @@ export class FroxelFog {
     u.keyDir.value.copy(f.keyDir); rgb(u.keyRadiance.value, f.keyRadiance); rgb(u.ambient.value, f.ambient);
     u.moonDir.value.copy(f.moonDir); rgb(u.moonRadiance.value, f.moonRadiance); rgb(u.flash.value, f.flash);
     u.air.value.set(f.humidity, f.rain, dawnEnvelope(f.hourEAT), +f.clearance);
-    const flash = f.flash.r + f.flash.g + f.flash.b > 0;
-    const weight = temporalWeight({ reset: f.reset, cut: false, flash, outside: false, densityJump: 0, speed: f.speed });
+    // A flash forces weight 1 on its first and last frame and while lit.
+    const lit = f.flash.r + f.flash.g + f.flash.b > 0, flash = lit || this.flashWas;
+    this.flashWas = lit;
+    const weight = temporalWeight({ reset: f.reset, cut: f.cut, flash, outside: false, densityJump: 0, speed: f.speed });
     u.frame.value.set(sliceJitter(f.serial), weight, f.elapsed, cloudSpeed(f.wind));
     u.windDir.value.copy(f.windDir).normalize();
     const yc = u.cameraPosition.value.y;
@@ -404,10 +410,11 @@ function injectKernel(fog: FroxelFog, read: number) {
       const centre = u.cameraWorld.mul(vec4(r.mul(sliceDepthNode(float(id.z).add(0.5), d)), 1)).xyz;
       const clip = u.previousViewProjection.mul(vec4(centre, 1));
       const ndc = clip.xy.div(clip.w.max(1e-5));
-      const prevZ = clip.w.max(FROXEL_NEAR);
+      // Bounds use the raw previous view Z; the clamped copy only keeps log() and the fetch safe.
+      const outside = clip.w.lessThan(FROXEL_NEAR).or(clip.w.greaterThan(FROXEL_FAR))
+        .or(ndc.x.lessThan(-1)).or(ndc.x.greaterThan(1)).or(ndc.y.lessThan(-1)).or(ndc.y.greaterThan(1));
+      const prevZ = clip.w.clamp(FROXEL_NEAR, FROXEL_FAR);
       const uvw = vec3(ndc.x.mul(0.5).add(0.5), ndc.y.mul(-0.5).add(0.5), prevZ.div(FROXEL_NEAR).log().div(LOG_RATIO));
-      const outside = uvw.x.lessThan(0).or(uvw.x.greaterThan(1)).or(uvw.y.lessThan(0)).or(uvw.y.greaterThan(1))
-        .or(uvw.z.greaterThan(1)).or(clip.w.lessThanEqual(0));
       const prev = history.sample(clamp(uvw, vec3(0), vec3(1))).level(float(0));
       const jump = prev.a.sub(sigma).abs().greaterThan(prev.a.max(sigma).mul(0.5).add(1e-7));
       const weight = select(outside.or(jump), float(1), u.frame.y);
@@ -427,7 +434,7 @@ function integrateKernel(fog: FroxelFog, read: number) {
       Loop({ start: 0, end: d, type: 'int' }, ({ i }: { i: T.Node<'int'> }) => {
         const k = float(i);
         const ds = sliceDepthNode(k.add(1), d).sub(sliceDepthNode(k, d)).mul(rayLen);
-        const v = textureLoad(current, ivec3(id.x, id.y, i), int(0));
+        const v = texture3D(current).load(ivec3(id.x, id.y, i));
         const sigma = v.a.max(0), t = sigma.mul(ds).negate().exp();
         S.addAssign(v.rgb.mul(Tr).mul(t.oneMinus()).div(sigma.max(1e-6)));
         Tr.mulAssign(t);
@@ -458,7 +465,7 @@ export function airEvaluator(fog: FroxelFog): (p: V3) => T.Node<'vec4'> {
     const tap = (x: number, y: number, k: number) => {
       const c = ivec3(base.add(vec3(x, y, k)));
       const cl = ivec3(iclamp(c.x, 0, int(w - 1)), iclamp(c.y, 0, int(h - 1)), iclamp(c.z, 0, int(d - 1)));
-      return select(c.z.lessThan(0), vec4(0, 0, 0, 1), textureLoad(vol, cl, int(0)));
+      return select(c.z.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(cl));
     };
     const lerpXY = (k: number) => mix(mix(tap(0, 0, k), tap(1, 0, k), f.x), mix(tap(0, 1, k), tap(1, 1, k), f.x), f.y);
     const v = mix(lerpXY(0), lerpXY(1), f.z).toVar();
