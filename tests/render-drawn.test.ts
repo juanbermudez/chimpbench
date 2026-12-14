@@ -573,3 +573,34 @@ test('W6 review: on the move is judged by the world\'s own walking speed, so a w
   readBody(out, creep, 0.54, 0, 0, false, false, 0.04);
   assert.equal(out.moving, false, 'its feeding creep is not');
 });
+
+// ---------------------------------------------------------------------------
+// Wave C3-B: what the drawn act asks of the face (face.ts drive channels playK and sleep).
+// ---------------------------------------------------------------------------
+import { SLEEP_ACTS, SLEEP_EYES, actFace } from '../src/render/creatures/drawn';
+import { FD, createFACS, createFaceDrive, solveChimpFACS } from '../src/render/creatures/face';
+
+test('the drawn act gives the face its play and sleep: play only in play, sleep only with the eyes shut in a resting act', () => {
+  const d = createFaceDrive(), w = createFACS();
+  for (const action of Object.keys(BODY_SIGN) as Action[]) {
+    actFace(action, 1, d);
+    assert.equal(d[FD.playK], action === 'play' ? 1 : 0, `${action}: playK`);
+    assert.equal(d[FD.sleep], SLEEP_ACTS.has(action) ? 1 : 0, `${action}: sleep with the eyes shut`);
+    actFace(action, 0, d);
+    assert.equal(d[FD.sleep], 0, `${action}: no sleep with the eyes open`);
+  }
+  // Sleep comes on smoothly as the eyes close, from SLEEP_EYES[0] to SLEEP_EYES[1].
+  let last = 0;
+  for (let e = 0; e <= 1.0001; e += 0.01) {
+    actFace('nest', e, d);
+    assert.ok(d[FD.sleep] >= last && d[FD.sleep] - last < 0.06, `eyes ${e.toFixed(2)}: sleep ${d[FD.sleep]}`);
+    if (e <= SLEEP_EYES[0]) assert.equal(d[FD.sleep], 0);
+    if (e >= SLEEP_EYES[1]) assert.equal(d[FD.sleep], 1);
+    last = d[FD.sleep];
+  }
+  // Through the solver: play relaxes the lower lip and pulls the corners (w16, w6); sleep relaxes the lower lip (0.3).
+  d.fill(0); actFace('play', 0, d); solveChimpFACS(d, w);
+  assert.ok(Math.abs(w[16] - 0.5) < 1e-6 && Math.abs(w[6] - 0.25) < 1e-6 && Math.abs(w[1] - 0.15) < 1e-6);
+  d.fill(0); actFace('rest', 1, d); solveChimpFACS(d, w);
+  assert.ok(Math.abs(w[16] - 0.3) < 1e-6 && w[6] === 0);
+});

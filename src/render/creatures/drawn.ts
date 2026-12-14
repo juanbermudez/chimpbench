@@ -12,6 +12,7 @@
 // (stylizations), not observations of chimpanzees.
 import type { Action } from '../../types';
 import { HIST, type Track } from './playback';
+import { FD } from './face';
 
 const TICK_HOURS = 15 / 3600;   // one simulation tick (playback.ts TICK_HOURS)
 
@@ -333,4 +334,22 @@ export function readDrawn(tr: ActTrack, renderT: number, body: BodyState, rate: 
   out.action = about ? tr.was : tr.action[h];
   out.targetId = about ? tr.wasTarget : tr.target[h];
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Wave C3-B: what the drawn act asks of the face (face.ts drive channels playK and sleep). Asked with the act the
+// DRAWN body is in (readDrawn), never the simulation's, so the face changes with the pose and not ahead of it. Play
+// relaxes the lower lip and pulls the corners (the plan's w16 and w6); a body with its eyes shut in a resting act is
+// asleep. A drawing rule (stylization).
+// ---------------------------------------------------------------------------
+/** Acts in which a body with its eyes shut is drawn asleep. */
+export const SLEEP_ACTS: ReadonlySet<Action> = new Set<Action>(['rest', 'nest', 'shelter']);
+/** Eye closure from which a resting body counts as asleep, and the closure at which it is wholly so. */
+export const SLEEP_EYES = [0.6, 0.95] as const;
+/** Writes playK and sleep into a solver drive from the drawn act and the eye closure (rig.ts PI.eyes). */
+export function actFace(action: Action, eyes: number, drive: Float32Array): Float32Array {
+  drive[FD.playK] = action === 'play' ? 1 : 0;
+  const t = SLEEP_ACTS.has(action) ? (eyes - SLEEP_EYES[0]) / (SLEEP_EYES[1] - SLEEP_EYES[0]) : 0, k = t > 0 ? (t < 1 ? t : 1) : 0;
+  drive[FD.sleep] = k * k * (3 - 2 * k);
+  return drive;
 }

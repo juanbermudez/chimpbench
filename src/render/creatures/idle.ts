@@ -9,7 +9,7 @@
 // scratch rate (bodystate.ts), not through anything here.
 // It reads the posture from the pose buffer, not from the clip's name, so a new or changed clip is covered without an
 // entry here. poses.ts is not touched by this file. Pure: no three.js, no allocation.
-import { B, LIMB, PI, bonePoint, type FKState, type Morph } from './rig';
+import { B, BIND, LIMB, PI, ROW, ROW_TEXELS, bonePoint, type FKState, type Morph } from './rig';
 import type { Pw } from './poses';
 import { Posture } from './intention';
 import { IDLE, SCRATCH } from './secondary';
@@ -210,4 +210,202 @@ function scratchBody(w: Pw, lying: boolean, k: number, t: number, site: number, 
     v[h] += (0.45 - v[h]) * k; v[h + 1] *= 1 - k; v[h + 2] *= 1 - k;
     if (!lying) w.a(B.chest, 0, sx * 0.07 * k, sx * 0.05 * k).a(B.head, 0.1 * k, sx * 0.25 * k, 0);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Breathing (wave C2-D): rate and depth from exertion, arousal, sleep and calling, written to row texel P6.z as the
+// signed breath (−depth out .. depth in). At rest these are the creature layer's own numbers (creatures.ts stepIdle,
+// stage W8): 0.26 to 0.36 breaths a second by animal, × (1 + 1.3 exertion + 0.5 arousal), × (1 − 0.25 sleepiness);
+// depth (1 + 1.2 exertion), × 1.6 lying still. New here: an animal asleep breathes a quarter deeper, and a caller's
+// breaths are its call's (a pant-hoot's pants: the caller passes their rate) at BREATH.callDepth. The phase integrates
+// the rate, so a change of rate never makes the chest jump. Design assumptions; no respiratory rate is in docs/research.md.
+// ---------------------------------------------------------------------------
+export const BREATH = {
+  restHz: 0.26, seedHz: 0.1, exertHz: 1.3, arousalHz: 0.5, sleepyHz: 0.25,
+  exertDepth: 1.2, lyingDepth: 1.6, asleepDepth: 0.25, callDepth: 0.8, depthRate: 3,
+} as const;
+const clamp01 = (x: number) => (x > 0 ? (x < 1 ? x : 1) : 0);
+/**
+ * Breathing state and inputs (Float64Array, BR). The caller writes the inputs (dt and what drives the breath); stepBreath
+ * advances the state and leaves the signed breath in `out`, the rate in `rate` and the wanted depth in `goal`.
+ * seed: the animal's own 0..1 (creatures.ts hash01(id, 51)); exert, arousal, sleepy, asleep, call: 0..1; lying: 1 when
+ * lying still; callHz: the call's breaths a second, taken over in proportion to `call`.
+ */
+export const BR = { phase: 0, depth: 1, dt: 2, seed: 3, exert: 4, arousal: 5, sleepy: 6, lying: 7, asleep: 8, call: 9, callHz: 10, rate: 11, goal: 12, out: 13 } as const;
+export const BREATH_SIZE = 14;
+/** Breaths a second and wanted depth from the inputs of b, into b[BR.rate] and b[BR.goal]. */
+function breathDrive(b: Float64Array): void {
+  const call = clamp01(b[BR.call]), exert = b[BR.exert];
+  const rate = (BREATH.restHz + BREATH.seedHz * b[BR.seed]) * (1 + BREATH.exertHz * exert + BREATH.arousalHz * b[BR.arousal]) * (1 - BREATH.sleepyHz * clamp01(b[BR.sleepy]));
+  b[BR.rate] = rate + (b[BR.callHz] - rate) * call;
+  const depth = (1 + BREATH.exertDepth * exert) * (b[BR.lying] > 0.5 ? BREATH.lyingDepth : 1) * (1 + BREATH.asleepDepth * clamp01(b[BR.asleep]));
+  b[BR.goal] = depth + (BREATH.callDepth - depth) * call;
+}
+const BR_SCRATCH = new Float64Array(BREATH_SIZE);
+/** Breaths a second, as stepBreath computes it. */
+export function breathRate(seed: number, exert: number, arousal: number, sleepy: number, call = 0, callHz = 0): number {
+  const b = BR_SCRATCH; b[BR.seed] = seed; b[BR.exert] = exert; b[BR.arousal] = arousal; b[BR.sleepy] = sleepy; b[BR.call] = call; b[BR.callHz] = callHz;
+  breathDrive(b); return b[BR.rate];
+}
+/** Depth of a breath (1 at rest), as stepBreath computes it. */
+export function breathDepth(exert: number, lyingStill: boolean, asleep = 0, call = 0): number {
+  const b = BR_SCRATCH; b[BR.exert] = exert; b[BR.lying] = lyingStill ? 1 : 0; b[BR.asleep] = asleep; b[BR.call] = call;
+  breathDrive(b); return b[BR.goal];
+}
+/** Breathing state at the animal's own starting phase (creatures.ts hash01(id, 53)) and seed (hash01(id, 51)), depth 1. */
+export function createBreath(phase0: number, seed = 0): Float64Array {
+  const b = new Float64Array(BREATH_SIZE);
+  b[BR.phase] = phase0 - Math.floor(phase0); b[BR.depth] = 1; b[BR.seed] = seed;
+  return b;
+}
+/** Advances the phase by the rate over b[BR.dt], eases the depth toward its goal, and leaves the signed breath (for
+ * P6.z) in b[BR.out]. A dt of 0 or less holds the phase and depth. */
+export function stepBreath(b: Float64Array): void {
+  breathDrive(b);
+  const dt = b[BR.dt];
+  if (dt > 0) {
+    const ph = b[BR.phase] + dt * b[BR.rate];
+    b[BR.phase] = ph - Math.floor(ph);
+    b[BR.depth] += (b[BR.goal] - b[BR.depth]) * (1 - Math.exp(-BREATH.depthRate * dt));
+  }
+  b[BR.out] = Math.sin(b[BR.phase] * Math.PI * 2) * b[BR.depth];
+}
+/** Writes the signed breath into an animal's P6.z. */
+export function writeBreath(data: Float32Array, slot: number, breath: number): void { data[(slot * ROW_TEXELS + ROW.P6) * 4 + 2] = breath; }
+
+// ---------------------------------------------------------------------------
+// Grooming contact (wave C2-D): where a groomer's fingertip rests on its partner. The partner's skin and coat is the
+// body mesh's own surface, the signed distance field the levels are polygonized from (body.ts chimpField and
+// fieldDistance, bind space, unit adult metres). The caller passes that field as a function (this file stays free of
+// three.js). A point near the partner's posed body is taken into the bind space of the bone it lies along, moved onto
+// the zero level by Newton steps on the field's gradient, and brought back: the contact lies on the surface, with no
+// floating offset and no penetration, and the fingertip's axis sits GROOM_PAD out along the surface normal.
+// ---------------------------------------------------------------------------
+/** Signed distance (m, bind space) from a point to the body's surface, negative inside (body.ts fieldDistance). */
+export type SurfaceField = (x: number, y: number, z: number) => number;
+/** Radius of the fingertip (body.ts, the fingL2 cones: 0.0094 at the middle joint, 0.0082 at the tip), unit metres. */
+export const GROOM_PAD = 0.0088;
+/** A contact further than this (unit metres) from the point asked for sends the search on to the next bones. */
+export const GROOM_NEAR = 0.05;
+/** Output slots of groomContact: the contact point, the outward unit normal, the fingertip axis point (all in the
+ * partner's body space, as fk.p), the bone used, the field's value left at the contact (m, bind space), and the
+ * contact and normal in that bone's bind space (what groomPlace re-poses every frame). */
+export const GC = { x: 0, y: 1, z: 2, nx: 3, ny: 4, nz: 5, px: 6, py: 7, pz: 8, bone: 9, residual: 10, bx: 11, by: 12, bz: 13, bnx: 14, bny: 15, bnz: 16 } as const;
+export const GROOM_CONTACT = 17;
+/** Bones a hand can rest on, and the bind point each one's segment runs to (the head's: its crown). */
+const ON = Int8Array.from([B.hips, B.spine, B.chest, B.neck, B.head, B.uarmL, B.uarmR, B.farmL, B.farmR, B.thighL, B.thighR, B.shinL, B.shinR]);
+const TO = [B.spine, B.chest, B.neck, B.head, -1, B.farmL, B.farmR, B.handL, B.handR, B.shinL, B.shinR, B.footL, B.footR];
+const SEG = new Float64Array(ON.length * 6);
+for (let i = 0; i < ON.length; i++) {
+  const a = ON[i] * 3, o = i * 6;
+  SEG[o] = BIND[a]; SEG[o + 1] = BIND[a + 1]; SEG[o + 2] = BIND[a + 2];
+  if (TO[i] >= 0) { const b = TO[i] * 3; SEG[o + 3] = BIND[b]; SEG[o + 4] = BIND[b + 1]; SEG[o + 5] = BIND[b + 2]; }
+  else { SEG[o + 3] = BIND[a]; SEG[o + 4] = BIND[a + 1] + 0.09; SEG[o + 5] = BIND[a + 2] + 0.03; }
+}
+const QV = new Float64Array(3), BP = new Float64Array(3);
+/** Rotates (x, y, z) by the unit quaternion q[o..o+3] (x, y, z, w), or by its conjugate when sign is −1, into QV. */
+function qrot(q: Float32Array, o: number, sign: number, x: number, y: number, z: number): void {
+  const qx = sign * q[o], qy = sign * q[o + 1], qz = sign * q[o + 2], qw = q[o + 3];
+  const tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x);
+  QV[0] = x + qw * tx + qy * tz - qz * ty; QV[1] = y + qw * ty + qz * tx - qx * tz; QV[2] = z + qw * tz + qx * ty - qy * tx;
+}
+/** The bind-space point of posed point (x, y, z) carried by `bone`, into BP. */
+function toBind(fk: FKState, m: Morph, bone: number, x: number, y: number, z: number): void {
+  const b3 = bone * 3;
+  qrot(fk.q, bone * 4, -1, x - fk.p[b3], y - fk.p[b3 + 1], z - fk.p[b3 + 2]);
+  const s = m.size;
+  BP[0] = BIND[b3] + QV[0] / (s * m.scale[b3]); BP[1] = BIND[b3 + 1] + QV[1] / (s * m.scale[b3 + 1]); BP[2] = BIND[b3 + 2] + QV[2] / (s * m.scale[b3 + 2]);
+}
+const CAND = 3, CB = new Int32Array(CAND), CD = new Float64Array(CAND), PR = new Float64Array(14);
+/**
+ * Projects posed point (px, py, pz) onto the surface through `bone` (ON index `seg`): into that bone's bind space,
+ * Newton steps on the field to its zero level, and back. Writes PR: contact xyz, normal xyz (posed), field left, the
+ * field at the start (bind space), and the contact and unit normal in bind space.
+ */
+function projectThrough(fk: FKState, m: Morph, field: SurfaceField, seg: number, px: number, py: number, pz: number): void {
+  const bone = ON[seg];
+  toBind(fk, m, bone, px, py, pz);
+  let x = BP[0], y = BP[1], z = BP[2], gx = 0, gy = 0, gz = 0, d = 0;
+  const e = 1e-4;
+  for (let it = 0; it < 16; it++) {
+    d = field(x, y, z);
+    if (it === 0) PR[7] = d;
+    gx = field(x + e, y, z) - field(x - e, y, z); gy = field(x, y + e, z) - field(x, y - e, z); gz = field(x, y, z + e) - field(x, y, z - e);
+    let gl = Math.sqrt(gx * gx + gy * gy + gz * gz);
+    if (!(gl > 1e-12)) {
+      // Flat field (far outside every primitive): step toward the bone's axis instead.
+      const o = seg * 6, ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], sx = SEG[o + 3] - ax, sy = SEG[o + 4] - ay, sz = SEG[o + 5] - az;
+      const u = clamp01(((x - ax) * sx + (y - ay) * sy + (z - az) * sz) / (sx * sx + sy * sy + sz * sz));
+      gx = x - ax - u * sx; gy = y - ay - u * sy; gz = z - az - u * sz; gl = Math.sqrt(gx * gx + gy * gy + gz * gz) || 1;
+    }
+    gx /= gl; gy /= gl; gz /= gl;
+    if (Math.abs(d) < 1e-7) break;
+    const step = d > 0.05 ? 0.05 : d < -0.05 ? -0.05 : d;
+    x -= gx * step; y -= gy * step; z -= gz * step;
+  }
+  // Back to the posed body: the point through the bone's scale and rotation; the normal through the inverse scale.
+  const b3 = bone * 3, s = m.size, kx = s * m.scale[b3], ky = s * m.scale[b3 + 1], kz = s * m.scale[b3 + 2];
+  qrot(fk.q, bone * 4, 1, (x - BIND[b3]) * kx, (y - BIND[b3 + 1]) * ky, (z - BIND[b3 + 2]) * kz);
+  PR[0] = fk.p[b3] + QV[0]; PR[1] = fk.p[b3 + 1] + QV[1]; PR[2] = fk.p[b3 + 2] + QV[2];
+  qrot(fk.q, bone * 4, 1, gx / kx, gy / ky, gz / kz);
+  const nl = Math.sqrt(QV[0] * QV[0] + QV[1] * QV[1] + QV[2] * QV[2]) || 1;
+  PR[3] = QV[0] / nl; PR[4] = QV[1] / nl; PR[5] = QV[2] / nl;
+  PR[6] = field(x, y, z);
+  PR[8] = x; PR[9] = y; PR[10] = z; PR[11] = gx; PR[12] = gy; PR[13] = gz;
+}
+/**
+ * The resting place of a fingertip near posed point (px, py, pz) on the partner whose skeleton is `fk`, `m`, in that
+ * skeleton's body space. `field` is the partner's surface in bind space. The point is projected through the bone whose
+ * segment it lies nearest to (in that bone's own bind space); if that contact lands much further away than the point
+ * was from the surface, or further than GROOM_NEAR (near a joint, or where a limb lies over the trunk, the nearest
+ * segment can be the wrong side of the body), it is projected through the next CAND − 1 bones too and the contact
+ * nearest the point is kept.
+ * Writes `out` (GC) and returns the field's value left at the contact (0 when converged).
+ * Cost: up to 16 Newton steps of 7 field calls per projection, about 0.1 ms with body.ts fieldDistance, which itself
+ * allocates. Run it when a hand moves to a new site; between, groomPlace re-poses the stored contact every frame.
+ */
+export function groomContact(fk: FKState, m: Morph, field: SurfaceField, px: number, py: number, pz: number, out: Float32Array | Float64Array, pad = GROOM_PAD): number {
+  for (let k = 0; k < CAND; k++) { CB[k] = -1; CD[k] = Infinity; }
+  let startGap = 0;
+  for (let i = 0; i < ON.length; i++) {
+    toBind(fk, m, ON[i], px, py, pz);
+    const o = i * 6, ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], dx = SEG[o + 3] - ax, dy = SEG[o + 4] - ay, dz = SEG[o + 5] - az;
+    const u = clamp01(((BP[0] - ax) * dx + (BP[1] - ay) * dy + (BP[2] - az) * dz) / (dx * dx + dy * dy + dz * dz));
+    const ex = BP[0] - ax - u * dx, ey = BP[1] - ay - u * dy, ez = BP[2] - az - u * dz, d2 = ex * ex + ey * ey + ez * ez;
+    // Insertion into the short sorted list of nearest segments.
+    for (let k = 0; k < CAND; k++) if (d2 < CD[k]) { for (let j = CAND - 1; j > k; j--) { CD[j] = CD[j - 1]; CB[j] = CB[j - 1]; } CD[k] = d2; CB[k] = i; break; }
+  }
+  let best = Infinity;
+  for (let k = 0; k < CAND; k++) {
+    if (CB[k] < 0) continue;
+    // The nearest bone's contact is kept at once when it moved the point about as far as the point was from the surface
+    // and no more than GROOM_NEAR: a hand is asked to go to a point within a few centimetres of the coat.
+    if (k === 1 && best < Math.min(1.25 * Math.abs(startGap) * m.size + 0.002, GROOM_NEAR * m.size) ** 2) break;
+    projectThrough(fk, m, field, CB[k], px, py, pz);
+    // The nearest contact wins; one whose projection did not converge counts only if none did.
+    const mx = PR[0] - px, my = PR[1] - py, mz = PR[2] - pz, score = mx * mx + my * my + mz * mz + (Math.abs(PR[6]) > 1e-4 ? 1e6 : 0);
+    if (!(score < best)) continue;
+    best = score;
+    if (k === 0) startGap = PR[7];
+    out[GC.x] = PR[0]; out[GC.y] = PR[1]; out[GC.z] = PR[2]; out[GC.nx] = PR[3]; out[GC.ny] = PR[4]; out[GC.nz] = PR[5];
+    out[GC.bone] = ON[CB[k]]; out[GC.residual] = PR[6];
+    out[GC.bx] = PR[8]; out[GC.by] = PR[9]; out[GC.bz] = PR[10]; out[GC.bnx] = PR[11]; out[GC.bny] = PR[12]; out[GC.bnz] = PR[13];
+  }
+  const s = m.size;
+  out[GC.px] = out[GC.x] + out[GC.nx] * pad * s; out[GC.py] = out[GC.y] + out[GC.ny] * pad * s; out[GC.pz] = out[GC.z] + out[GC.nz] * pad * s;
+  return out[GC.residual];
+}
+/**
+ * Re-poses a contact found by groomContact on the partner's skeleton as it is now: the stored bind-space contact and
+ * normal through the stored bone. The point stays on the same spot of the coat as the partner moves, with no search.
+ * Rewrites the posed slots of `c` (contact, normal, fingertip axis point). Allocation-free.
+ */
+export function groomPlace(fk: FKState, m: Morph, c: Float32Array | Float64Array, pad = GROOM_PAD): void {
+  const bone = c[GC.bone], b3 = bone * 3, s = m.size, kx = s * m.scale[b3], ky = s * m.scale[b3 + 1], kz = s * m.scale[b3 + 2];
+  qrot(fk.q, bone * 4, 1, (c[GC.bx] - BIND[b3]) * kx, (c[GC.by] - BIND[b3 + 1]) * ky, (c[GC.bz] - BIND[b3 + 2]) * kz);
+  c[GC.x] = fk.p[b3] + QV[0]; c[GC.y] = fk.p[b3 + 1] + QV[1]; c[GC.z] = fk.p[b3 + 2] + QV[2];
+  qrot(fk.q, bone * 4, 1, c[GC.bnx] / kx, c[GC.bny] / ky, c[GC.bnz] / kz);
+  const nl = Math.sqrt(QV[0] * QV[0] + QV[1] * QV[1] + QV[2] * QV[2]) || 1;
+  c[GC.nx] = QV[0] / nl; c[GC.ny] = QV[1] / nl; c[GC.nz] = QV[2] / nl;
+  c[GC.px] = c[GC.x] + c[GC.nx] * pad * s; c[GC.py] = c[GC.y] + c[GC.ny] * pad * s; c[GC.pz] = c[GC.z] + c[GC.nz] * pad * s;
 }

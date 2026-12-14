@@ -114,6 +114,68 @@ export function blinkAt(b: Blink, id: number, t: number, dur = 0.13): number {
 export const BLINK_SLOW = 0.42;
 
 // ---------------------------------------------------------------------------
+// Ear flicks (wave C2-D, gate GK-16): discrete events, never a sine. Flick n starts EAR_GAP[0] + (EAR_GAP[1] −
+// EAR_GAP[0]) × hashUnit(id, EAR_SALT + n) seconds after flick n − 1, so gaps lie in [3, 15] s and successive gaps
+// are independent draws. Each flick takes one ear or both (by hash), snaps back over the first EAR_SNAP of its
+// length and settles over the rest, at a strength of its own. Gaps, lengths and shares are design assumptions.
+// ---------------------------------------------------------------------------
+export const EAR_GAP = [3, 15] as const;
+/** Seconds a flick lasts, the share of it spent snapping back, and the yaw (rad) of a full flick on the ear bone. */
+export const EAR_FLICK_S = 0.24, EAR_SNAP = 0.3, EAR_FLICK_RAD = 0.25;
+const EAR_SALT = 9101;
+/** Seconds from the start of flick n − 1 to the start of flick n. */
+export function earFlickGap(id: number, n: number): number { return EAR_GAP[0] + (EAR_GAP[1] - EAR_GAP[0]) * hashUnit(id, EAR_SALT + n); }
+/** Schedule slots: the start (s) and number of the current flick, the time (s) to evaluate at (earFlickStep), the start
+ * of the next flick, and the current flick's strength and side draw (drawn once, when the flick is scheduled). */
+export const EF = { start: 0, n: 1, t: 2, next: 3, k: 4, side: 5 } as const;
+/**
+ * hashUnit(id, salt) into out[slot]. The scheduling branch below runs once a flick, and an optimizing compiler does not
+ * inline calls on so cold a path; a call that returns a number would then box it. This one returns nothing and takes
+ * an integer salt, so it boxes nothing, and hashUnit inside it is on its hot path.
+ */
+function hashTo(out: Float64Array, slot: number, id: number, salt: number): void { out[slot] = hashUnit(id, salt); }
+/** Schedule state (EF). Flick 0 comes within the first gap; until then there is no current flick. */
+export function createEarFlick(id: number): Float64Array {
+  const e = new Float64Array(6);
+  e[EF.start] = -Infinity; e[EF.n] = -1; e[EF.next] = earFlickGap(id, 0) * hashUnit(id, EAR_SALT - 1);
+  return e;
+}
+/**
+ * Writes the left and right ear's flick weight (0..1) at time e[EF.t] (s) into out[o], out[o + 1] and advances the
+ * schedule. Time must not run backward (as blinkAt); a long jump skips the flicks in between. Allocation-free once
+ * optimized: the time comes through the state array, and the scheduling is written out in this function (salts as
+ * integers, draws through hashTo) so it is compiled with the step that runs every frame.
+ */
+export function earFlickStep(e: Float64Array, id: number, out: Float32Array, o = 0): void {
+  const t = e[EF.t];
+  // The current flick is the latest one that has started by t; each is drawn once, when it becomes current.
+  while (t >= e[EF.next]) {
+    const n = e[EF.n] + 1, start = e[EF.next];
+    e[EF.start] = start; e[EF.n] = n;
+    hashTo(e, EF.next, id, (EAR_SALT + n + 1) | 0);
+    e[EF.next] = start + EAR_GAP[0] + (EAR_GAP[1] - EAR_GAP[0]) * e[EF.next];   // earFlickGap(id, n + 1)
+    hashTo(e, EF.k, id, (EAR_SALT + 50000 + n) | 0);
+    e[EF.k] = 0.6 + 0.4 * e[EF.k];
+    hashTo(e, EF.side, id, (EAR_SALT + 70000 + n) | 0);
+  }
+  const u = (t - e[EF.start]) / EAR_FLICK_S;
+  if (u >= 0 && u < 1) {
+    const a = u < EAR_SNAP ? u / EAR_SNAP : 1 - (u - EAR_SNAP) / (1 - EAR_SNAP), f = e[EF.k] * a * a * (3 - 2 * a), side = e[EF.side];
+    // One ear (left or right, 35% each) or both (30%).
+    out[o] = side < 0.65 ? f : 0; out[o + 1] = side >= 0.35 ? f : 0;
+    return;
+  }
+  out[o] = 0; out[o + 1] = 0;
+}
+/** earFlickStep at time t (s), for callers off the hot path. */
+export function earFlickAt(e: Float64Array, id: number, t: number, out: Float32Array, o = 0): void { e[EF.t] = t; earFlickStep(e, id, out, o); }
+/** Adds flick weights (earFlickAt) to the ear bones of a pose buffer: each ear swings back about its vertical axis. */
+export function addEarFlick(v: Float32Array, left: number, right: number): void {
+  v[B.earL * 3 + 1] += EAR_FLICK_RAD * left;
+  v[B.earR * 3 + 1] -= EAR_FLICK_RAD * right;
+}
+
+// ---------------------------------------------------------------------------
 // Idle life (stage W8): one-shot events over any stationary clip, hash-scheduled per animal as blinks are. A
 // STYLIZATION throughout: kinds, shares, gaps and durations are design assumptions chosen so that a resting party
 // reads as alive (no rate of yawning, shifting or glancing in wild chimpanzees is in docs/research.md, and the rates
