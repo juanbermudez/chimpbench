@@ -1550,23 +1550,25 @@ test('a cancelled compile that rejects is settled all the same: no other root, o
 });
 
 // --- Uploads follow changes (webgpu-field.ts, uploadOnChange), against three's own attribute cache. Its backend is
-// stood in for, and keeps two things apart. `registered` is every attribute handed to createAttribute: three does
+// stood in for, and keeps three things apart. `registered` is every attribute handed to createAttribute: three does
 // that once for each attribute object it has not seen, and for a view of a buffer that already exists it creates and
 // sends nothing. `sent` is every attribute handed to updateAttribute, each of which is one write to the GPU buffer
-// the attribute is in (for a view, the buffer all the views of its data share).
+// the attribute is in (for a view, the buffer all the views of its data share). `dropped` is every object the
+// backend is told to forget, which for a buffer is what lets createAttribute make it again.
 const VERTEX = 1; // AttributeType.VERTEX, three/src/renderers/common/Constants.js
 type Cache = AttributeCache & { delete(attribute: object): unknown };
 async function uploadRig(gated: boolean) {
   const path = 'three/src/renderers/common/Attributes.js';
   const { default: Attributes } = await import(path) as { default: new (backend: object, info: object) => Cache };
-  const sent: object[] = [], registered: object[] = [];
+  // `counted.n` is how many attributes three has entered in its statistics, which it does when it registers one.
+  const sent: object[] = [], registered: object[] = [], dropped: object[] = [], counted = { n: 0, fail: false };
   const cache = new Attributes(
-    { createAttribute: (a: object) => registered.push(a), updateAttribute: (a: object) => sent.push(a), destroyAttribute() {} },
-    { createAttribute() {}, destroyAttribute() {} });
+    { createAttribute: (a: object) => registered.push(a), updateAttribute: (a: object) => sent.push(a), destroyAttribute() {}, delete: (o: object) => dropped.push(o) },
+    { createAttribute() { counted.n++; }, destroyAttribute() { if (counted.fail) throw new Error('info'); } });
   if (gated) uploadOnChange(cache);
   /** One pass drawing the attribute: three updates it once for each render object that uses it. */
   const pass = (attribute: object) => cache.update(attribute, VERTEX);
-  return { sent, registered, pass, cache };
+  return { sent, registered, dropped, counted, pass, cache };
 }
 const stream = (usage: T.Usage) => new T.InstancedBufferAttribute(new Float32Array(32), 16).setUsage(usage);
 const sharedBuffer = () => new T.InstancedInterleavedBuffer(new Float32Array(32), 16, 1).setUsage(T.DynamicDrawUsage);
@@ -1643,18 +1645,64 @@ test('a write that fails is still owed: nothing is recorded as sent until three 
   assert.equal(writes, 1);
 });
 
-test('destroying a view destroys the buffer its data is in: what that buffer held is forgotten, and the next draw writes', async () => {
-  const { sent, pass, cache } = await uploadRig(true);
+test('destroying a view destroys the buffer its data is in: the next draw has it made again, and writes nothing', async () => {
+  const { sent, registered, dropped, counted, pass, cache } = await uploadRig(true);
   const buffer = sharedBuffer(), [a, b] = viewsOf(buffer), other = sharedBuffer(), [o] = viewsOf(other);
   pass(a); pass(b); pass(o);
   cache.delete(b);
+  assert.deepEqual(dropped, [], 'three still reads what it keeps for the buffer if another view is deleted');
   pass(a); pass(a); pass(o);
-  assert.deepEqual(sent, [a], 'written once, with no change of version, and the other buffer is left alone');
-  // A view that arrives after the buffer was destroyed is written too: three makes no new buffer for it (r186).
-  cache.delete(a);
-  const [c] = viewsOf(buffer);
-  pass(c); pass(c);
-  assert.deepEqual(sent, [a, c]);
+  assert.deepEqual([dropped, registered, counted.n, sent], [[buffer], [a, b, o, a], 3, []],
+    'forgotten once and made again through a view three knows, which is not counted a second time; the other buffer is left alone');
+  pass(b); pass(b);
+  assert.deepEqual([dropped.length, registered, counted.n, sent], [1, [a, b, o, a, b], 4, []], 'the deleted view is registered again, as new');
+  buffer.needsUpdate = true;
+  pass(b); pass(a);
+  assert.deepEqual(sent, [b], 'and from then on a change is one write');
+  // A view three has no record of, deleted: nothing was destroyed for it, and nothing is made again.
+  const [, , c] = viewsOf(buffer);
+  assert.equal(cache.delete(c), null);
+  pass(a); pass(c);
+  assert.deepEqual([dropped.length, registered.length, sent.length], [1, 6, 1], 'only the new view is registered');
+});
+
+test('a deletion that throws after the buffer is gone still has it made again', async () => {
+  const { sent, registered, dropped, counted, pass, cache } = await uploadRig(true);
+  const buffer = sharedBuffer(), [a, b] = viewsOf(buffer);
+  pass(a); pass(b);
+  counted.fail = true;
+  assert.throws(() => cache.delete(b), /info/, "three's statistics fail, after the backend destroyed the buffer");
+  pass(a); pass(a);
+  assert.deepEqual([dropped, registered, sent], [[buffer], [a, b, a], []]);
+});
+
+test('a cache with no backend to make a buffer has the destroyed one made again by registering the view anew', async () => {
+  // Not three's cache: the least a cache is, which registers an attribute it has no version for and sends any other.
+  const records = new WeakMap<object, { version?: number }>(), log: string[] = [];
+  let fail = false;
+  const cache: Cache = {
+    get(attribute) { let record = records.get(attribute); if (!record) records.set(attribute, record = {}); return record; },
+    update(attribute) {
+      const record = cache.get(attribute);
+      if (fail) throw new Error('out of memory');
+      log.push(record.version === undefined ? 'register' : 'send');
+      record.version = attribute.data!.version;
+    },
+    delete(attribute) { return records.delete(attribute) ? {} : null; },
+  };
+  uploadOnChange(cache);
+  const buffer = sharedBuffer(), [a, b] = viewsOf(buffer);
+  cache.update(a, VERTEX); cache.update(b, VERTEX);
+  buffer.needsUpdate = true;
+  cache.update(a, VERTEX);
+  assert.deepEqual(log, ['register', 'register', 'send']);
+  cache.delete(b);
+  fail = true;
+  assert.throws(() => cache.update(a, VERTEX), /out of memory/);
+  assert.equal(cache.get(a).version, 1, 'the record is as it was, and the buffer is still owed');
+  fail = false;
+  cache.update(a, VERTEX); cache.update(a, VERTEX); cache.update(b, VERTEX);
+  assert.deepEqual(log.slice(3), ['register', 'register'], 'the known view anew, which makes the buffer, then the deleted view; nothing is sent');
 });
 
 test('an attribute that is not dynamic is sent as three sends it: when its version moves', async () => {
@@ -1685,13 +1733,17 @@ async function sharedRig(gated: boolean) {
   const scope = globalThis as { GPUBufferUsage?: object }, had = scope.GPUBufferUsage;
   scope.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, STORAGE: 128, INDIRECT: 256 };
   const shaders = createShaderBuilder(), backend = shaders.renderer.backend as unknown as { device: object; get(o: object): { buffer?: Scripted } };
-  const writes: Scripted[] = [];
+  const writes: Scripted[] = [], created: Scripted[] = [], state = { refusals: 0 };
   Object.assign(backend.device, {
     createBuffer({ size }: { size: number }): object {
+      if (state.refusals > 0) { state.refusals--; throw new Error('out of memory'); }
       const buffer = { bytes: new ArrayBuffer(size), destroyed: false, getMappedRange: () => buffer.bytes, unmap() {}, destroy() { buffer.destroyed = true; } };
+      created.push(buffer);
       return buffer;
     },
+    // A device rejects a write to a destroyed buffer. Here that throws, so no test passes over one.
     queue: { writeBuffer(buffer: Scripted, at: number, data: Float32Array, from = 0, count = data.length - from) {
+      if (buffer.destroyed) throw new Error('write to a destroyed buffer');
       writes.push(buffer);
       new Uint8Array(buffer.bytes, at).set(new Uint8Array(data.buffer, data.byteOffset + from * data.BYTES_PER_ELEMENT, count * data.BYTES_PER_ELEMENT));
     } },
@@ -1726,13 +1778,16 @@ async function sharedRig(gated: boolean) {
     mesh.instanceMatrix.addUpdateRange(0, 16);
     mesh.instanceMatrix.needsUpdate = true;
   }
-  const held = (g: Graph) => backend.get(g.views[0].data).buffer!;
+  const matrices = (buffer: Scripted) => buffer.bytes.byteLength === mesh.instanceMatrix.array.byteLength;
+  /** The buffer three keeps for the matrices: undefined when it has none. */
+  const held = (g: Graph) => backend.get(g.views[0].data).buffer;
   return {
-    cache, graph, write, held,
+    cache, graph, write, held, state,
     /** Element 5 as the GPU buffer of the matrices has it. */
-    floats: (g: Graph) => new Float32Array(held(g).bytes)[5],
-    /** Writes so far to the matrices' buffer. */
-    written: (g: Graph) => writes.filter(buffer => buffer === held(g)).length,
+    floats: (g: Graph) => new Float32Array(held(g)!.bytes)[5],
+    /** Writes so far to a buffer of the matrices, and how many such buffers were made. */
+    written: () => writes.filter(matrices).length,
+    made: () => created.filter(matrices).length,
     dispose() { shaders.dispose(); if (!had) delete scope.GPUBufferUsage; },
   };
 }
@@ -1747,7 +1802,7 @@ test('three r186 registers a new view of a buffer that exists without sending th
   assert.deepEqual([b.views.length, b.views[0] !== a.views[0], b.views[0].data === a.views[0].data], [4, true, true], 'new views of the same buffer');
   b.draw();
   // If this ever reads 22, three sends on registration and the gate's second update for a new view can go.
-  assert.deepEqual([r.floats(b), r.written(b)], [1, 0], 'its first draw');
+  assert.deepEqual([r.floats(b), r.written()], [1, 0], 'its first draw');
   b.draw();
   assert.equal(r.floats(b), 22, 'three alone recovers on the next draw, by sending every dynamic buffer on every draw');
 });
@@ -1757,34 +1812,122 @@ test('a second graph on a mesh whose matrices changed draws the new matrices on 
   t.after(r.dispose);
   const a = r.graph();
   a.draw(); a.draw();
-  assert.deepEqual([a.views.length, r.floats(a), r.written(a)], [4, 1, 0], 'made mapped, holding the identity, and never written');
+  assert.deepEqual([a.views.length, r.floats(a), r.written()], [4, 1, 0], 'made mapped, holding the identity, and never written');
   r.write(22);
   // Before A is drawn again a second graph is built on the mesh: new views of the buffer A's views are in.
   const b = r.graph();
   assert.deepEqual([b.views.length, b.views[0] !== a.views[0], b.views[0].data === a.views[0].data], [4, true, true], 'new views of the same buffer');
   b.draw();
-  assert.deepEqual([r.floats(b), r.written(b)], [22, 1], 'its first draw');
+  assert.deepEqual([r.floats(b), r.written()], [22, 1], 'its first draw');
   for (let i = 0; i < 16; i++) b.draw();
   a.draw(); b.draw(); a.draw();
-  assert.deepEqual([r.floats(b), r.written(b)], [22, 1], 'nothing changed: neither graph writes again');
+  assert.deepEqual([r.floats(b), r.written()], [22, 1], 'nothing changed: neither graph writes again');
   r.write(33);
   a.draw();
-  assert.deepEqual([r.floats(a), r.written(a)], [33, 2], 'the next change, by the graph drawn first');
+  assert.deepEqual([r.floats(a), r.written()], [33, 2], 'the next change, by the graph drawn first');
   for (let i = 0; i < 4; i++) { b.draw(); a.draw(); }
-  assert.equal(r.written(a), 2, 'and not again by the other');
+  assert.equal(r.written(), 2, 'and not again by the other');
   r.write(44);
   b.draw(); a.draw(); b.draw();
-  assert.deepEqual([r.floats(a), r.written(a)], [44, 3]);
+  assert.deepEqual([r.floats(a), r.written()], [44, 3]);
   // A third graph with nothing owed is registered and writes nothing.
   const c = r.graph();
   c.draw(); c.draw();
-  assert.deepEqual([c.views[0].data === a.views[0].data, r.written(a)], [true, 3]);
-  // Destroying one view destroys the buffer for all of them. What it held is forgotten: the next draw writes.
-  const buffer = r.held(a);
+  assert.deepEqual([c.views[0].data === a.views[0].data, r.written()], [true, 3]);
+  assert.equal(r.made(), 1, 'one buffer throughout');
+});
+
+// Deleting a view destroys the buffer under every view of its data, and three r186 keeps the destroyed buffer: left to
+// itself it makes none for a later view, and the gate's own send would go to the dead one. Three graphs are drawn on
+// matrices that hold 44, views are deleted, and whichever view is drawn next must find a new buffer holding 44, made
+// mapped and so without a write.
+async function destroyedRig(t: { after(fn: () => void): void }) {
+  const r = await sharedRig(true);
+  t.after(r.dispose);
+  const a = r.graph(), b = r.graph(), c = r.graph();
+  for (const g of [a, b, c]) g.draw();
+  r.write(44);
+  for (const g of [a, b, c]) g.draw();
+  const dead = r.held(a)!;
+  assert.deepEqual([r.floats(a), r.written(), r.made(), dead.destroyed], [44, 1, 1, false]);
+  /** After the first draw since the deletion: a new buffer, the bytes of now, no write; then steady, then one change. */
+  function remade(graphs: Graph[], value = 44, buffers = 2) {
+    const [first] = graphs, live = r.held(first)!;
+    assert.deepEqual([live !== dead, live.destroyed, dead.destroyed, r.floats(first), r.written(), r.made()], [true, false, true, value, 1, buffers], 'the first draw after the deletion');
+    assert.deepEqual([first.views[0].data.updateRanges.length, r.cache.get(first.views[0]).version], [0, first.views[0].data.version],
+      "what was waiting to be sent is in the new buffer, and three's record of the view says so");
+    for (let i = 0; i < 16; i++) for (const g of graphs) g.draw();
+    assert.deepEqual([r.held(first) === live, r.written(), r.made()], [true, 1, buffers], '16 passes of every graph with nothing changed');
+    r.write(55);
+    for (const g of graphs) g.draw();
+    assert.deepEqual([r.floats(first), r.written(), r.made()], [55, 2, buffers], 'the next change is one write');
+  }
+  return { r, a, b, c, dead, remade };
+}
+
+test('after a view is deleted, a view three still knows has the buffer made again on its next draw', async t => {
+  const { r, a, b, c, dead, remade } = await destroyedRig(t);
+  assert.notEqual(r.cache.delete(c.views[0]), null);
+  assert.deepEqual([dead.destroyed, r.held(a) === dead], [true, true], 'three destroyed the shared buffer and still keeps it');
+  a.draw();
+  const f = r.graph();
+  remade([a, b, c, f]);
+});
+
+test('after a view is deleted, a graph built afterwards has the buffer made again by its first draw', async t => {
+  const { r, a, b, c, remade } = await destroyedRig(t);
   r.cache.delete(c.views[0]);
-  assert.equal(buffer.destroyed, true, 'three destroyed the shared buffer');
-  a.draw(); a.draw(); b.draw();
-  assert.equal(r.written(a), 4, 'one write, with no change of version');
+  const f = r.graph();
+  f.draw();
+  remade([f, a, b, c]);
+});
+
+test('after a view is deleted, the deleted view itself has the buffer made again when it is drawn', async t => {
+  const { r, a, b, c, remade } = await destroyedRig(t);
+  r.cache.delete(c.views[0]);
+  // The deleted view is the first of the graph's matrix views to come up.
+  c.draw();
+  const f = r.graph();
+  remade([c, a, b, f]);
+});
+
+test('views deleted one after another before any draw leave one buffer to make again', async t => {
+  const { r, a, b, c, dead, remade } = await destroyedRig(t);
+  // Each real deletion reads the buffer three keeps for the data, so it is not dropped at a deletion.
+  for (const view of [c.views[0], c.views[1], b.views[3], ...a.views]) assert.notEqual(r.cache.delete(view), null);
+  assert.equal(r.cache.delete(c.views[0]), null, 'already deleted');
+  assert.equal(r.held(a), dead);
+  // A has no view left that three knows, B has three.
+  a.draw(); b.draw();
+  const f = r.graph();
+  remade([a, b, c, f]);
+});
+
+for (const first of ['a view three knows', 'a new graph'] as const) test(`a buffer that cannot be made again at the first draw after a deletion (${first}) is made at the next, and the dead one is never written`, async t => {
+  const { r, a, b, c, dead, remade } = await destroyedRig(t);
+  r.cache.delete(c.views[0]);
+  // A change that was not drawn yet: its range waits on the buffer until the buffer exists.
+  r.write(50);
+  const g = first === 'a new graph' ? r.graph() : a;
+  r.state.refusals = 1;
+  assert.throws(() => g.draw(), /out of memory/);
+  assert.deepEqual([r.held(a), r.written(), r.made(), r.cache.get(a.views[0]).version, r.cache.get(g.views[0]).version, a.views[0].data.updateRanges.length],
+    [undefined, 1, 1, 1, first === 'a new graph' ? undefined : 1, 1], 'no buffer, no write, and the records and the range as they were');
+  assert.throws(() => { r.state.refusals = 1; b.draw(); }, /out of memory/, 'another view meets the same refusal');
+  g.draw();
+  assert.equal(dead.destroyed, true);
+  remade(g === a ? [a, b, c, r.graph()] : [g, a, b, c], 50);
+});
+
+test('deleting a view three never saw destroys nothing: the buffer stays, and nothing is written or made', async t => {
+  const { r, a, b, c, dead } = await destroyedRig(t);
+  const g = r.graph();
+  assert.equal(r.cache.delete(g.views[0]), null);
+  for (let i = 0; i < 4; i++) for (const graph of [a, b, c, g]) graph.draw();
+  assert.deepEqual([r.held(a) === dead, dead.destroyed, r.floats(a), r.written(), r.made()], [true, false, 44, 1, 1]);
+  r.write(55);
+  for (const graph of [g, a, b, c]) graph.draw();
+  assert.deepEqual([r.floats(a), r.written(), r.made()], [55, 2, 1]);
 });
 
 // --- The camera's intent, as the scene runs it each frame (scene-webgpu.ts, update): steerSwap with the scene's own

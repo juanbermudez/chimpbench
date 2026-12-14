@@ -368,18 +368,22 @@ export function createArrival<O extends Parked>(frames: number): Arrival<O> {
   };
 }
 
+/** The buffer an interleaved attribute is a view of. */
+export interface UploadBuffer { version: number; usage: number; clearUpdateRanges?(): void }
 /** A vertex attribute as three's cache judges it: an interleaved attribute by the buffer it is a view of. */
-export interface UploadSource { isInterleavedBufferAttribute?: boolean; data?: { version: number; usage: number }; version?: number; usage?: number }
+export interface UploadSource { isInterleavedBufferAttribute?: boolean; data?: UploadBuffer; version?: number; usage?: number }
 /** What is used here of three's attribute cache (renderers/common/Attributes.js). */
 export interface AttributeCache {
   /** The record of an attribute, made on first sight. `version` is the one three last stamped, undefined before the first. */
   get(attribute: object): { version?: number };
   update(attribute: UploadSource, type: number): void;
-  /** Destroys the attribute's GPU buffer, which for a view is the buffer every view of its data shares. */
+  /** Destroys the attribute's GPU buffer, which for a view is the buffer every view of its data shares. Null: it had none. */
   delete?(attribute: UploadSource): unknown;
+  /** three's backend: `delete` drops what it keeps for an object, `createAttribute` makes a vertex attribute's buffer, mapped. */
+  backend?: { delete?(object: object): unknown; createAttribute?(attribute: UploadSource): void };
 }
-/** Held by a shared buffer whose GPU copy is no longer known: older than any version, so the next draw sends it. */
-const UNKNOWN = -1;
+/** Held by a shared buffer that was destroyed with one of its views: the next draw makes it again. */
+const DESTROYED = -1;
 /**
  * Makes three's WebGPU attribute cache send a DynamicDrawUsage attribute only when its version has moved.
  *
@@ -394,6 +398,10 @@ const UNKNOWN = -1;
  * by the view's own record. three stamps a view it has not seen with the buffer's version without sending anything
  * when the buffer already exists (a second material on one mesh makes new views of the same instance matrices), so a
  * record can claim a version the GPU never received. Such a view is registered and then sent, on its first draw.
+ *
+ * Deleting one view destroys the buffer under all of them, and three goes on keeping the destroyed buffer for the
+ * data: it would make no new one for a later view, and every send would go to the dead one. So the next draw of any
+ * view of that data drops what three keeps for it and has the buffer made again, from the data as it is then.
  */
 export function uploadOnChange(cache: AttributeCache): void {
   const update = cache.update, remove = cache.delete;
@@ -410,6 +418,7 @@ export function uploadOnChange(cache: AttributeCache): void {
     const source = attribute.data!;
     if (source.usage !== DynamicDrawUsage) { update.call(cache, attribute, type); return; }
     const record = cache.get(attribute), version = source.version, last = held.get(source);
+    if (last === DESTROYED) { remake(attribute, type, source, record); return; }
     if (record.version === undefined) {
       // three registers the view, and creates the buffer from the data as it is now if no view had one made.
       update.call(cache, attribute, type);
@@ -423,10 +432,33 @@ export function uploadOnChange(cache: AttributeCache): void {
     update.call(cache, attribute, type);
     held.set(source, version);
   };
+  /** A new buffer for data whose buffer was destroyed. Nothing is recorded until it exists, so a failure is retried. */
+  function remake(attribute: UploadSource, type: number, source: UploadBuffer, record: { version?: number }) {
+    const backend = cache.backend, version = source.version;
+    // Not at the deletion: three reads the entry again for each further view of the data that is deleted.
+    backend?.delete?.(source);
+    if (record.version !== undefined && backend?.createAttribute) backend.createAttribute(attribute);
+    else {
+      // A view three has no record of is registered by three, which makes the buffer as it does for any first view.
+      const stamped = record.version;
+      record.version = undefined;
+      try { update.call(cache, attribute, type); } catch (error) { record.version = stamped; throw error; }
+    }
+    record.version = version;
+    held.set(source, version);
+    // Made mapped, the buffer holds everything: the ranges that were waiting to be sent are in it.
+    source.clearUpdateRanges?.();
+  }
   if (!remove) return;
   cache.delete = function (attribute) {
+    const source = attribute.isInterleavedBufferAttribute ? attribute.data : undefined;
+    const prior = source === undefined ? undefined : held.get(source);
+    if (source === undefined || prior === undefined) return remove.call(cache, attribute);
     // Before the call: the buffer may be gone even when the call throws.
-    if (attribute.isInterleavedBufferAttribute && held.has(attribute.data!)) held.set(attribute.data!, UNKNOWN);
-    return remove.call(cache, attribute);
+    held.set(source, DESTROYED);
+    const removed = remove.call(cache, attribute);
+    // A view three had no record of had no buffer destroyed for it.
+    if (removed === null) held.set(source, prior);
+    return removed;
   };
 }
