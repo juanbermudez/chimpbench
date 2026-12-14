@@ -96,6 +96,12 @@ export const Z_REJECT = [0.035, 0.012] as const;
 export const FLOW_REJECT_PX = 4;
 /** View depth stored for sky pixels: the largest finite fp16. */
 export const SKY_Z = 65504;
+/**
+ * Written in place of a reactivity (the motion attachment's w) by a surface cut with a moving dither: a fade, a coat's
+ * halo. The depth under such a pixel changes with the pattern from frame to frame, so the resolve keeps the history
+ * of that pixel and of its neighbours without asking depth or flow, and the pattern averages into a blend.
+ */
+export const PARTIAL_COVER = -1;
 
 const erf = (x: number) => {
   // Abramowitz and Stegun 7.1.26, absolute error under 1.5e-7.

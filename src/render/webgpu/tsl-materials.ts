@@ -10,9 +10,9 @@ import { GROUND_HALF, HEIGHT_HALF, Owner } from '../env/shared';
 import type { Terrain } from '../env/terrain';
 import { REACTIVE, sceneOutputs } from './webgpu-post';
 
-// These two source materials expose their generated data only in the uniform
-// binding hook. Read that binding once. No GLSL is compiled or used by WebGPU.
-export function sourceTexture(material: T.Material, name: 'uLitter' | 'uBones') {
+// The litter material exposes its generated data only in the uniform binding
+// hook. Read that binding once. No GLSL is compiled or used by WebGPU.
+export function sourceTexture(material: T.Material, name: 'uLitter') {
   const uniforms: Record<string, { value: T.Texture }> = {};
   Reflect.apply(material.onBeforeCompile, material, [{ uniforms, vertexShader: '', fragmentShader: '' }]);
   const data = uniforms[name]?.value;

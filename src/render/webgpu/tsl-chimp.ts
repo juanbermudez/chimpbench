@@ -1,50 +1,830 @@
-// Chimpanzee materials of the WebGPU scene.
+// Chimpanzee materials of the WebGPU scene: the look of creatures/material.ts (the WebGL2 body) in WGSL, lit through
+// the environment's LightBridge instead of three's light list.
+//
+// One body, four kinds of pass:
+//   body    LOD 0 to 3 and the portrait instance. Skinned from the row texture, then shaded by two native functions
+//           (the surface, then its light) with the bridge's samples taken between them.
+//   shell   the same shading on the coat's halo layers, with the strand tips cut by a dither.
+//   shadow  position only, for the caster proxy.
+//   x-ray   fill and outline of the animals the canopy hides.
+//
+// Limits that shape this file (WebGPU defaults, which is all the device is asked for):
+//   8 vertex buffers   a body has seven per-vertex attributes, so they are packed into one buffer when a mesh is
+//                      bound (packBody). With the per-instance ones a draw then uses three or four.
+//   16 varyings        the per-animal parameter texels are read again in the fragment stage, by slot, instead of
+//                      being passed down, and small values ride in the w of the vectors that are passed.
+//   6 samplers         the row texture is read with textureLoad and needs none.
+//
+// The two shading functions share a module-scope record (chimp) the way the GLSL shared its globals. The second takes
+// the first one's result as an argument, so it can only be emitted after it.
 import * as T from 'three/webgpu';
 import {
-  Fn, attribute, clamp, mix, mrt, normalLocal, normalView, positionGeometry, positionViewDirection, smoothstep, texture, textureLoad,
-  varying, varyingProperty, vec2, vec3, vec4, wgslFn,
+  Fn, attribute, cameraPosition, cameraProjectionMatrix, cameraViewMatrix, float, int, mix, mrt, normalGeometry, normalLocal, positionGeometry,
+  positionWorld, reference, screenCoordinate, smoothstep, step, texture, varyingProperty, vec2, vec3, vec4, wgsl, wgslFn,
 } from 'three/tsl';
-import { EYE } from '../creatures/body';
-import { ROW } from '../creatures/rig';
+import { EAR, EYE } from '../creatures/body';
+import { BODY_STATE, EYE_FRONT, EYE_RIM, FINGERTIP, PALM, SHOULDER } from '../creatures/material';
+import { ARM_ABDUCT, B, ROW } from '../creatures/rig';
 import type { LightBridge } from './env-bridge-stub';
-import { sceneOutputs } from './webgpu-post';
+import { PARTIAL_COVER } from './traa';
+import { REACTIVE, frameSeed, sceneOutputs } from './webgpu-post';
 
-const skin = wgslFn(`
-fn chimpSkin(bones: texture_2d<f32>, slot: f32, indices: vec4f, weights: vec4f) -> mat4x4f {
-  var result = mat4x4f();
-  for (var i = 0; i < 4; i++) {
-    let x = i32(indices[i]+0.5)*4;
-    let y = i32(slot);
-    result += mat4x4f(textureLoad(bones,vec2i(x,y),0),textureLoad(bones,vec2i(x+1,y),0),
-                      textureLoad(bones,vec2i(x+2,y),0),textureLoad(bones,vec2i(x+3,y),0))*weights[i];
-  }
-  return result;
+type Holder<V> = { value: V };
+/** The creature layer's look values, written once a frame (creatures.ts setChimpLight) and read here where they live. */
+export interface ChimpLook {
+  uWet: Holder<number>; uFill: Holder<T.Color>; uRim: Holder<T.Color>; uExposure: Holder<number>; uSkyBounce: Holder<number>;
+}
+/** The creature layer's x-ray state. */
+export interface XrayLook {
+  uOpacity: Holder<number>; uViewport: Holder<T.Vector2>; uBias: Holder<number>; uLine: Holder<T.Color>; uFillK: Holder<number>;
+  uLens: Holder<T.Vector4>; uLensAspect: Holder<number>;
+}
+export interface ChimpMaterials {
+  readonly body: T.NodeMaterial;
+  readonly shell: T.NodeMaterial;
+  readonly shadow: T.NodeMaterial;
+  readonly xrayFill: T.NodeMaterial;
+  readonly xrayLine: T.NodeMaterial;
+  dispose(): void;
+}
+
+const f = (x: number) => x.toFixed(5); // a number as a WGSL float literal
+const v3 = (v: readonly number[]) => `vec3f(${v.map(f).join(', ')})`;
+const EYE_A = EYE.r + EYE_RIM[0], RIM_W = EYE_RIM[1] - EYE_RIM[0];
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared WGSL.
+
+// Value noise of the bind position, and a unit vector across a normal. Both stages use them.
+const NOISE = wgsl(/* wgsl */`
+fn chimpHash(q: vec3f) -> f32 {
+  var p = fract(q * 0.3183099 + 0.1);
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+fn chimpNoise(x: vec3f) -> f32 {
+  let i = floor(x);
+  var w = fract(x);
+  w = w * w * (3.0 - 2.0 * w);
+  return mix(mix(mix(chimpHash(i), chimpHash(i + vec3f(1.0, 0.0, 0.0)), w.x), mix(chimpHash(i + vec3f(0.0, 1.0, 0.0)), chimpHash(i + vec3f(1.0, 1.0, 0.0)), w.x), w.y),
+             mix(mix(chimpHash(i + vec3f(0.0, 0.0, 1.0)), chimpHash(i + vec3f(1.0, 0.0, 1.0)), w.x), mix(chimpHash(i + vec3f(0.0, 1.0, 1.0)), chimpHash(i + vec3f(1.0, 1.0, 1.0)), w.x), w.y), w.z);
+}
+fn chimpPerp(n: vec3f) -> vec3f {
+  let a = abs(n);
+  var basis = vec3f(0.0, 0.0, 1.0);
+  if (a.x <= min(a.y, a.z)) { basis = vec3f(1.0, 0.0, 0.0); } else if (a.y < a.z) { basis = vec3f(0.0, 1.0, 0.0); }
+  return normalize(cross(n, basis));
+}
+`);
+
+// One bone of one animal: four texels of its row.
+const BONE = wgsl(/* wgsl */`
+fn chimpBone(rows: texture_2d<f32>, slot: i32, index: f32) -> mat4x4f {
+  let x = i32(index + 0.5) * 4;
+  return mat4x4f(textureLoad(rows, vec2i(x, slot), 0), textureLoad(rows, vec2i(x + 1, slot), 0), textureLoad(rows, vec2i(x + 2, slot), 0), textureLoad(rows, vec2i(x + 3, slot), 0));
+}
+`);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Vertex stage.
+
+const rowTexel = wgslFn(/* wgsl */`
+fn chimpRow(rows: texture_2d<f32>, slot: f32, texel: i32) -> vec4f {
+  return textureLoad(rows, vec2i(texel, i32(slot + 0.5)), 0);
 }`);
 
-export function createChimpBody(bones: T.DataTexture, previous: T.DataTexture, light: LightBridge) {
-  const m = new T.MeshStandardNodeMaterial();
-  const old = varyingProperty('vec3');
-  m.mrtNode = mrt({ motionDepth: sceneOutputs({ previousWorldPosition: old }) });
+const skinMatrix = wgslFn(/* wgsl */`
+fn chimpSkin(rows: texture_2d<f32>, slot: f32, indices: vec4f, weights: vec4f) -> mat4x4f {
+  let s = i32(slot + 0.5);
+  return chimpBone(rows, s, indices.x) * weights.x + chimpBone(rows, s, indices.y) * weights.y
+       + chimpBone(rows, s, indices.z) * weights.z + chimpBone(rows, s, indices.w) * weights.w;
+}`, [BONE]);
+
+// The body's state on the bind surface (creatures/material.ts SKIN_VERTEX): x is how far the vertex moves along its
+// bind normal, in bind metres, for the coat on end or sleek, the belly, the flanks, the breath, a swelling and the
+// infant's tuft; y is the coat mask there (where hair can stand).
+const bodyRaise = wgslFn(/* wgsl */`
+fn chimpRaise(p: vec3f, regA: vec4f, regB: vec4f, regC: vec4f, p2: vec4f, p6: vec4f) -> vec2f {
+  let furM = 1.0 - clamp(regA.x, 0.0, 1.0);
+  let ax = abs(p.x);
+  let armM = smoothstep(0.125, 0.165, ax) * smoothstep(0.5, 0.82, p.y) * (1.0 - smoothstep(1.03, 1.08, p.y));
+  let lowM = (1.0 - smoothstep(-0.07, -0.01, p.z)) * smoothstep(0.55, 0.66, p.y) * (1.0 - smoothstep(0.72, 0.84, p.y)) * (1.0 - smoothstep(0.1, 0.15, ax));
+  let crownM = smoothstep(1.15, 1.205, p.y) * (1.0 - smoothstep(0.015, 0.075, p.z)) * (1.0 - clamp(p2.w * regB.z, 0.0, 1.0));
+  let coatM = furM * max(max(regC.y, lowM * 0.6), max(armM * 0.9, crownM * 0.5));
+  var coat = 0.0;
+  if (p2.x > 0.004) {
+    let tuft = smoothstep(0.25, 0.75, 0.65 * chimpNoise(p * vec3f(24.0, 10.0, 24.0)) + 0.35 * chimpNoise(p * vec3f(50.0, 22.0, 50.0) + 7.3));
+    coat = p2.x * coatM * (0.7 + 0.3 * tuft) * ${f(BODY_STATE.COAT_RAISE)};
+  } else if (p2.x < -0.004) {
+    coat = max(p2.x, -1.0) * coatM * ${f(BODY_STATE.COAT_SLEEK)};
+  }
+  let bellyM = 1.0 - smoothstep(0.55, 1.2, length(vec3f(p.x / 0.135, (p.y - 0.715) / 0.135, (p.z - 0.075) / 0.105)));
+  let flankM = smoothstep(0.055, 0.105, ax) * (1.0 - smoothstep(0.135, 0.15, ax)) * (1.0 - smoothstep(0.6, 1.15, length(vec2f((p.y - 0.705) / 0.12, (p.z + 0.005) / 0.115))));
+  let chestM = (1.0 - smoothstep(0.6, 1.2, length(vec3f(p.x / 0.15, (p.y - 0.88) / 0.14, (p.z - 0.01) / 0.14)))) * (1.0 - smoothstep(0.135, 0.155, ax));
+  let body = bellyM * (max(p6.x, 0.0) * ${f(BODY_STATE.BELLY_FULL)} + min(p6.x, 0.0) * ${f(BODY_STATE.BELLY_EMPTY)}) + flankM * p6.y * ${f(BODY_STATE.FLANK)}
+           + p6.z * (chestM * ${f(BODY_STATE.BREATH_CHEST)} + bellyM * ${f(BODY_STATE.BREATH_BELLY)});
+  return vec2f(coat + body + max(p2.y, 0.0) * regA.w * 0.05 * (0.6 + 0.4 * regA.w) + max(-p2.y, 0.0) * regB.x * 0.016, coatM);
+}`, [NOISE]);
+
+// Inverse transpose up to length. Blended rotations can collapse an axis at a folded joint.
+const skinNormal = wgslFn(/* wgsl */`
+fn chimpSkinNormal(m: mat4x4f, n: vec3f) -> vec3f {
+  let a = m[0].xyz;
+  let b = m[1].xyz;
+  let c = m[2].xyz;
+  let bc = cross(b, c);
+  let det = dot(a, bc);
+  if (abs(det) < 1e-6) {
+    let plain = a * n.x + b * n.y + c * n.z;
+    if (dot(plain, plain) > 1e-12) { return normalize(plain); }
+    return n;
+  }
+  return normalize(bc * n.x + cross(c, a) * n.y + cross(a, b) * n.z) * sign(det);
+}`);
+
+// The direction hair lies in at rest: down the body, and back over the crown.
+const restTangent = wgslFn(/* wgsl */`
+fn chimpRestT(n: vec3f, y: f32) -> vec3f {
+  let down = n * n.y - vec3f(0.0, 1.0, 0.0);
+  let len = length(down);
+  var t = chimpPerp(n);
+  if (len > 1e-5) { t = down / len; }
+  if (n.y <= -0.5 || y <= 1.105) { return t; }
+  let cap = vec3f(0.0, 0.0, -1.0) + n.z * (n + vec3f(0.0, 1.0, 0.0)) / (1.0 + n.y);
+  let w = smoothstep(1.105, 1.17, y);
+  if (len <= 1e-5 || w >= 1.0) { return cap; }
+  let angle = w * atan2(dot(cross(t, cap), n), dot(t, cap));
+  return t * cos(angle) + cross(n, t) * sin(angle);
+}`, [NOISE]);
+
+// A groomer's hand on the coat: the drawn palm and fingertip of the animal in row (groomer - 1) press the hair they
+// are over and comb it along the stroke (P7). Returns the hair direction with the stroke's sweep added, and in w how
+// far the coat is pressed down here.
+const groomStroke = wgslFn(/* wgsl */`
+fn chimpStroke(rows: texture_2d<f32>, slot: f32, groomer: f32, moved: vec3f, normal: vec3f, tangent: vec3f, furM: f32) -> vec4f {
+  if (groomer <= 0.0) { return vec4f(tangent, 0.0); }
+  let other = i32(groomer) - 1;
+  let left = chimpBone(rows, other, ${f(B.handL)});
+  let right = chimpBone(rows, other, ${f(B.fingR2)});
+  let stroke = textureLoad(rows, vec2i(${ROW.P7}, i32(slot + 0.5)), 0);
+  let dl = moved - (left * vec4f(${v3(PALM)}, 1.0)).xyz;
+  let dr = moved - (right * vec4f(${v3(FINGERTIP)}, 1.0)).xyz;
+  let span = max(0.001, 0.09 * length(left[1].xyz));
+  let hold = stroke.w * (1.0 - smoothstep(0.3 * span, span, length(dl)));
+  let comb = 1.0 - smoothstep(0.24 * span, 0.90 * span, length(dr));
+  let pressed = furM * max(0.55 * hold, comb * length(stroke.xyz));
+  // Hair has an axis, not a directed arrow: bend toward the nearer orientation, so a downward stroke cannot cancel
+  // an upward strand.
+  let sweep = stroke.xyz - normal * dot(normal, stroke.xyz);
+  var side = 1.0;
+  if (dot(tangent, sweep) < 0.0) { side = -1.0; }
+  return vec4f(tangent + sweep * side * (1.4 * length(tangent) * furM * comb), pressed);
+}`, [BONE]);
+
+const hairTangent = wgslFn(/* wgsl */`
+fn chimpTangent(t: vec3f, n: vec3f) -> vec3f {
+  let across = t - n * dot(n, t);
+  if (dot(across, across) > 1e-10) { return normalize(across); }
+  return chimpPerp(n);
+}`, [NOISE]);
+
+// How far a halo layer stands off the skinned surface, in world metres: shorter when wet or on bare skin, further out
+// over a raised coat and lying in on a sleeked one.
+const shellReach = wgslFn(/* wgsl */`
+fn chimpShellReach(layer: f32, pressed: f32, regA: vec4f, p2: vec4f, coatM: f32, wetAll: f32, bones: mat4x4f) -> f32 {
+  return layer * (1.0 - 0.65 * pressed) * (0.004 + 0.007 * (1.0 - clamp(regA.x, 0.0, 1.0))) * mix(1.0, 0.55, wetAll)
+    * (1.0 + clamp(p2.x, 0.0, 1.0) * 1.2 * coatM + clamp(p2.x, -1.0, 0.0) * 0.7) * length(bones[1].xyz);
+}`);
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fragment stage.
+
+const SURFACE = wgsl(/* wgsl */`
+struct ChimpSurface {
+  albedo: vec3f, roughness: f32,
+  normal: vec3f, occlusion: f32,
+  hairN: vec3f, hairK: f32,
+  hairT: vec3f, hairShift: f32,
+  hairTint: vec3f, wet: f32,
+  corneaN: vec3f, cornea: f32,
+  coat: vec3f, fur: f32,
+  skin: f32, eye: f32, vent: f32, limbSkin: f32,
+  lum: f32, dim: f32, strand: f32, raised: f32,
+  sleek: f32, apex: f32, ear: f32, eyePx: f32,
+  bindY: f32, shell: f32, reactive: f32,
+}
+var<private> chimp: ChimpSurface;
+
+// 1 where a pattern with this footprint (the screen-space change of its coordinate) can still be drawn, falling to 0
+// before it aliases.
+fn chimpSeen(footprint: vec3f, lo: f32, hi: f32) -> f32 {
+  return 1.0 - smoothstep(lo, hi, max(footprint.x, max(footprint.y, footprint.z)));
+}
+fn chimpFiltered(p: vec3f, footprint: vec3f) -> f32 { return 0.5 + (chimpNoise(p) - 0.5) * chimpSeen(footprint, 0.2, 0.5); }
+// Interleaved gradient noise that moves from frame to frame: any 3x3 block holds an even spread of thresholds, so the
+// temporal resolve averages a fade into a blend instead of showing a screen-door. A surface cut by it says so in
+// place of a reactivity (traa.ts PARTIAL_COVER): the pattern needs its history to average out.
+fn chimpDither(p: vec2f, frame: f32) -> f32 {
+  return fract(52.9829189 * fract(dot(floor(p) + 5.588238 * frame, vec2f(0.06711056, 0.00583715))));
+}
+`, [NOISE]);
+
+/**
+ * The surface at this fragment (creatures/material.ts, from color_fragment to the dither): coat and skin colour with
+ * every individual difference, the eye, the mouth, roughness, the shading normal and the hair frame. Fills `chimp` and
+ * returns the shading normal (world) and the roughness, which is what the environment's samples need. Derivatives are
+ * all taken before the discard.
+ */
+function surfaceFn(shell: boolean) {
+  return wgslFn(/* wgsl */`
+fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, regB: vec4f, regC: vec4f, bindFade: vec4f, hair: vec4f, eyeShell: vec4f,
+    normalSlot: vec4f, world: vec3f, pixel: vec2f, frame: f32, wetAll: f32) -> vec4f {
+  let slot = i32(normalSlot.w + 0.5);
+  let p0 = textureLoad(rows, vec2i(${ROW.P0}, slot), 0);
+  let p1 = textureLoad(rows, vec2i(${ROW.P1}, slot), 0);
+  let p2 = textureLoad(rows, vec2i(${ROW.P2}, slot), 0);
+  let p3 = textureLoad(rows, vec2i(${ROW.P3}, slot), 0);
+  let p4 = textureLoad(rows, vec2i(${ROW.P4}, slot), 0);
+  let p5 = textureLoad(rows, vec2i(${ROW.P5}, slot), 0);
+  let bind = bindFade.xyz;
+  let bw = fwidth(bind);
+  let shellK = eyeShell.w;
+
+  // Coat.
+  let skinM = clamp(regA.x + p2.w * regB.z, 0.0, 1.0);
+  let fur = 1.0 - skinM;
+  let wet = wetAll * fur;
+  let crown = smoothstep(1.105, 1.17, bind.y) * fur;
+  let clumpP = bind * vec3f(60.0, 9.0, 60.0);
+  let rawClump = chimpNoise(clumpP);
+  let clumpK = chimpSeen(bw * vec3f(60.0, 9.0, 60.0), 0.18, 0.5);
+  let clump = mix(0.5, rawClump, clumpK);
+  let strandP = bind * vec3f(300.0, 22.0, 300.0) + vec3f(3.0 * rawClump, 0.0, 0.0);
+  let rawStrand = chimpNoise(strandP);
+  let strandK = chimpSeen(fwidth(strandP), 0.18, 0.5);
+  let strand = mix(0.5, rawStrand, strandK);
+  // Wet hair clumps into dark wicks with lighter partings.
+  let strandV = mix(strand, smoothstep(0.35, 0.65, clump), wet * 0.6);
+  var furCol = p0.rgb * (0.7 + 0.5 * strandV) * (0.82 + 0.36 * clump);
+  // Ventral chest and belly: sparse hair over dark skin, not a furred sheen.
+  let vent = smoothstep(0.035, 0.085, bind.z) * smoothstep(0.6, 0.68, bind.y) * (1.0 - smoothstep(0.96, 1.02, bind.y)) * (1.0 - smoothstep(0.085, 0.125, abs(bind.x)));
+  furCol = mix(furCol, mix(p1.rgb * 0.5, p0.rgb * 0.9, 0.35 + 0.35 * strandV), vent * 0.85);
+  // Keep the individual coat value and strand detail; pull red and blue extremes toward umber.
+  furCol = mix(furCol, dot(furCol, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.14, 0.98, 0.78), 0.46);
+  // Graying: soft grizzled patches, strongest on the lower back, thighs and chin.
+  let grizzle = chimpFiltered(bind * 5.0, bw * 5.0) * 0.6 + chimpFiltered(bind * 11.0, bw * 11.0) * 0.4;
+  var gray = p0.a * clamp(regB.y * 0.7 + 0.25, 0.0, 1.0) * smoothstep(0.42, 0.72, grizzle + regB.y * 0.15) * (0.85 + 0.3 * clump);
+  gray = clamp(gray * (1.0 - vent * 0.6), 0.0, 0.6);
+  furCol = mix(furCol, vec3f(0.15, 0.14, 0.125), gray);
+  // P2.y is the swelling (above 0) or the infant's tail tuft (below 0); P2.z is the pale chin beard.
+  let tuft = max(-p2.y, 0.0) * smoothstep(0.3, 0.75, regB.x * (0.55 + 0.9 * strandV) + 0.25 * (clump - 0.5));
+  furCol = mix(furCol, vec3f(0.78, 0.76, 0.70) * (0.8 + 0.3 * strand), clamp(tuft, 0.0, 1.0));
+  furCol = mix(furCol, vec3f(0.46, 0.44, 0.40) * (0.75 + 0.5 * strand), clamp(p2.z * regC.z * (0.4 + 0.8 * strand), 0.0, 0.85));
+
+  // Skin.
+  let pores = vec2f(chimpNoise(bind * 90.0), chimpNoise(bind * 260.0)) - 0.5;
+  let poreK = vec2f(0.6 * chimpSeen(bw * 90.0, 0.2, 0.5), 0.4 * chimpSeen(bw * 260.0, 0.2, 0.5));
+  let mot = fract(p1.a);
+  let grin = floor(p1.a) / 15.0;
+  var skinCol = p1.rgb * (0.86 + 0.28 * mix(0.5, 0.5 + dot(pores, poreK), mot));
+  // Age freckling: dark spots on the face, faded out before they alias.
+  skinCol *= 1.0 - 0.5 * smoothstep(0.66, 0.8, chimpNoise(bind * 320.0)) * mot * chimpSeen(bw * 320.0, 0.3, 0.8);
+  // Palms, soles, fingers and toes: thicker, darker skin than the face in juveniles and adults (P5.x).
+  let limbSkin = 1.0 - smoothstep(0.45, 0.55, bind.y);
+  let adultSkin = p5.x;
+  skinCol *= mix(1.0, 0.62, limbSkin * adultSkin);
+  skinCol = mix(skinCol, dot(skinCol, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.22, 0.97, 0.70), 0.68 * limbSkin);
+  // Skin transitions ride the same bind-space landmarks as the iris and muzzle.
+  let eyeD = vec3f(abs(bind.x) - ${f(EYE.c[0])}, bind.y - ${f(EYE.c[1])}, bind.z - ${f(EYE.c[2])});
+  let face = smoothstep(0.078, 0.105, bind.z) * skinM;
+  let socket = face * (1.0 - smoothstep(0.52, 1.0, length(eyeD.xy / vec2f(0.027, 0.021))));
+  let bridge = face * (1.0 - smoothstep(0.3, 1.0, length(vec2f(bind.x, bind.y - 1.148) / vec2f(0.016, 0.025))));
+  let apex = face * (1.0 - smoothstep(0.4, 1.0, length(vec2f(eyeD.x, bind.y - 1.189) / vec2f(0.033, 0.014))));
+  let pigment = mix(0.55, 1.0, adultSkin);
+  skinCol *= 1.0 + pigment * (0.08 * bridge + 0.10 * apex - vec3f(0.17, 0.23, 0.25) * socket);
+  var col = mix(furCol, skinCol, skinM);
+  col = mix(col, p1.rgb * vec3f(0.78, 0.66, 0.66), regA.z * 0.8);
+  let nose = vec2f(abs(bind.x) - 0.0085, (bind.y - 1.1285) * 1.6);
+  let nostril = (1.0 - smoothstep(0.0028, 0.0048, length(nose))) * smoothstep(0.136, 0.14, bind.z) * skinM;
+  col *= 1.0 - 0.8 * nostril;
+  // Fingers and toes are one slab in the mesh, so the gaps between them are dark grooves in bind space, faded before
+  // they alias. The arm's bind abduction is undone first so the grooves run along the fingers.
+  let hp = vec2f(abs(bind.x) - ${f(SHOULDER[0])}, bind.y - ${f(SHOULDER[1])});
+  let hu = vec2f(hp.x * ${f(Math.cos(ARM_ABDUCT))} + hp.y * ${f(Math.sin(ARM_ABDUCT))} + ${f(SHOULDER[0])}, -hp.x * ${f(Math.sin(ARM_ABDUCT))} + hp.y * ${f(Math.cos(ARM_ABDUCT))} + ${f(SHOULDER[1])});
+  let fx = hu.x - 0.244;
+  let fg = min(abs(fx), min(abs(fx - 0.01475), abs(fx + 0.01475)));
+  let fingers = (1.0 - smoothstep(0.0007, 0.0024, fg)) * (1.0 - smoothstep(0.35, 0.366, hu.y)) * step(0.24, hu.y) * step(abs(fx), 0.03) * (1.0 - smoothstep(0.35, 0.9, fwidth(fx) / 0.0024));
+  let tx = abs(bind.x);
+  let tg = min(abs(tx - 0.0885), min(abs(tx - 0.0995), abs(tx - 0.11)));
+  let toes = (1.0 - smoothstep(0.0006, 0.0022, tg)) * smoothstep(0.106, 0.118, bind.z);
+  let ha = vec2f(tx - 0.0775, bind.z - 0.086);
+  let hb = vec2f(-0.0075, 0.036);
+  let hall = 1.0 - smoothstep(0.0007, 0.0024, length(ha - hb * clamp(dot(ha, hb) / dot(hb, hb), 0.0, 1.0)));
+  let feet = max(toes, hall) * step(bind.y, 0.07) * (1.0 - smoothstep(0.35, 0.9, fwidth(tx) / 0.0022));
+  col *= 1.0 - 0.72 * max(fingers, feet) * smoothstep(0.3, 0.7, skinM);
+  // Ear hollow: painted on the outer face of the solid ear plate, darker toward its middle.
+  let eq = vec3f(abs(bind.x) - ${f(EAR.c[0])}, bind.y - ${f(EAR.c[1])}, bind.z - ${f(EAR.c[2])});
+  let elx = eq.x * ${f(Math.cos(EAR.rotY))} - eq.z * ${f(Math.sin(EAR.rotY))};
+  let elz = eq.x * ${f(Math.sin(EAR.rotY))} + eq.z * ${f(Math.cos(EAR.rotY))};
+  let concha = (1.0 - smoothstep(0.45, 1.0, length(vec2f((eq.y - ${f(EAR.concha.c[0])}) / ${f(EAR.concha.r[0])}, (elz - ${f(EAR.concha.c[1])}) / ${f(EAR.concha.r[1])})))) * smoothstep(0.0015, 0.005, elx) * step(length(eq), 0.045);
+  col = mix(col, col * vec3f(0.3, 0.19, 0.19), concha * (0.7 + 0.25 * smoothstep(-0.012, 0.012, elz)) * skinM);
+
+  // Eye: the eyeball's own sphere in bind space with a rim of 1 to 2 mm, deeper straight in front of the iris.
+  let eyeA = ${f(EYE_A)} + ${f(EYE_FRONT[0])} * (1.0 - smoothstep(${f(EYE_FRONT[1])}, ${f(EYE_FRONT[2])}, length(eyeD.xy)));
+  let blink = clamp(p3.z, 0.0, 1.0);
+  var eye = (1.0 - smoothstep(eyeA, eyeA + ${f(RIM_W)}, length(eyeD))) * (1.0 - blink);
+  // P5.z: the upper lid of a sleepy animal, the face's own skin drawn down to a line across the eyeball.
+  let lidY = ${f(EYE_A)} * (1.0 - 2.0 * p5.z);
+  var lid = 0.0;
+  if (p5.z > 0.004) { lid = smoothstep(lidY - 0.0011, lidY + 0.0011, eyeD.y); }
+  col *= 1.0 - 0.45 * eye * lid * (1.0 - smoothstep(0.0, 0.0034, eyeD.y - lidY));
+  eye *= 1.0 - lid;
+  // The largest footprint is conservative on a foreshortened eye.
+  let eyePx = ${f(EYE.r)} / max(1e-6, max(length(dpdx(bind)), length(dpdy(bind))));
+  let cornea = eye * smoothstep(8.0, 12.0, eyePx) * smoothstep(0.0, 0.006, eyeD.z);
+  // A wet tear line just outside the eye along the lid margins, fullest along the lower lid.
+  let tearD = length(eyeD) - (eyeA + ${f(RIM_W + 0.0007)});
+  let tear = (1.0 - smoothstep(0.0, 0.0011, abs(tearD))) * mix(0.4, 1.0, 1.0 - smoothstep(-0.004, 0.002, eyeD.y))
+    * smoothstep(-0.004, 0.002, eyeD.z) * (1.0 - blink) * (1.0 - p5.z) * skinM * (1.0 - eye) * smoothstep(5.0, 9.0, eyePx);
+  col *= 1.0 - 0.22 * tear;
+  // Iris and pupil around each eye's forward axis. P4.xy is the gaze in the head frame; P5.y the young animal's
+  // larger, darker iris.
+  let gaze = p4.xy * 0.0078;
+  let e = vec2f(abs(bind.x) - ${f(EYE.c[0])} - gaze.x * sign(bind.x), bind.y - ${f(EYE.c[1])} - gaze.y);
+  let r = length(e) / (1.0 + p5.y);
+  let fwd = smoothstep(0.108, 0.121, bind.z);
+  let angle = select(0.0, atan2(e.y, e.x), r > 1e-6);
+  let irisP = vec3f(angle * 6.0, r * 900.0, 3.0);
+  let fibres = mix(0.5, chimpFiltered(irisP, fwidth(irisP)), smoothstep(0.0, 0.001, r) * (1.0 - smoothstep(3.0, 3.14, abs(angle))));
+  var iris = mix(vec3f(0.043, 0.022, 0.009), vec3f(0.10, 0.053, 0.019), fibres) * (0.8 + 0.35 * (1.0 - smoothstep(0.004, 0.009, r)));
+  iris *= (1.0 - 0.45 * smoothstep(0.0065, 0.0096, r)) * (1.0 - 1.6 * p5.y);
+  var eyeCol = mix(vec3f(0.028, 0.02, 0.016), iris, (1.0 - smoothstep(0.0082, 0.0098, r)) * fwd);
+  eyeCol = mix(eyeCol, vec3f(0.004), (1.0 - smoothstep(0.0034, 0.0042, r)) * fwd);
+  eyeCol *= 1.0 - 0.55 * smoothstep(-0.002, 0.009, e.y + gaze.y);
+  col = mix(col, eyeCol, eye);
+  let swell = clamp(max(p2.y, 0.0) * 1.6, 0.0, 1.0) * regA.w;
+  col = mix(col, vec3f(0.62, 0.25, 0.27), swell);
+
+  // Open mouth: dark interior along the lip seam; with a grin the seam shows teeth, with gaps.
+  let seam = smoothstep(0.15, 0.6, regC.x) * clamp(p3.y * 2.2, 0.0, 1.0);
+  let lips = abs(regC.w * 2.0 - 1.0);
+  let teeth = vec3f(0.5, 0.46, 0.36) * (0.78 + 0.22 * smoothstep(0.15, 0.55, abs(sin(bind.x * 560.0))));
+  let cover = clamp(p5.w, 0.0, 1.0);
+  let exposed = clamp(grin * 1.3, 0.0, 1.0);
+  let teethM = smoothstep(0.5, 0.78, lips) * (1.0 - 0.5 * smoothstep(0.95, 1.0, lips)) * mix(max(exposed, 0.24 * cover), exposed * (1.0 - cover), smoothstep(0.5, 0.65, regC.w));
+  col = mix(col, mix(vec3f(0.045, 0.012, 0.014), teeth, teethM), seam);
+  col *= 1.0 - 0.35 * smoothstep(0.6, 1.0, regC.x) * (1.0 - seam);
+  col *= mix(1.0, 0.58, wet);
+  let lum = dot(col, vec3f(0.3, 0.59, 0.11));
+  col = mix(col, vec3f(lum) * 0.55, p3.x);
+
+  // Hair highlight inputs: fur only, broken up by clumps and strands (a smooth band reads as leather, not hair).
+  let fineP = bind * vec3f(640.0, 18.0, 640.0);
+  let hairMask = min(1.2, mix(0.55, 1.1, smoothstep(0.35, 0.7, clump)) * mix(1.0, 0.45 + rawStrand, strandK)
+    * mix(1.0, 0.5 + chimpNoise(fineP), chimpSeen(bw * vec3f(640.0, 18.0, 640.0), 0.2, 0.5)));
+  // Hair on end scatters light and shows darker between its locks; a sleeked coat lies flat and shines a little more.
+  let up = clamp(hair.w, 0.0, 1.0);
+  let sleek = clamp(-hair.w, 0.0, 1.0);
+  let locks = 0.65 * chimpFiltered(bind * vec3f(24.0, 10.0, 24.0), bw * vec3f(24.0, 10.0, 24.0)) + 0.35 * chimpFiltered(bind * vec3f(50.0, 22.0, 50.0) + 7.3, bw * vec3f(50.0, 22.0, 50.0));
+  if (up > 0.01) { col *= 1.0 - 0.35 * up * fur * (1.0 - smoothstep(0.25, 0.75, locks)); }
+  var hairK = fur * (1.0 - vent * 0.7) * (1.0 - gray * 0.5) * (1.0 - p3.x * 0.6) * hairMask * (1.0 - 0.8 * up) * (1.0 + 0.5 * sleek);
+  let wickK = wet * 0.6 * (1.0 - crown);
+  let hairShift = (mix(strand, smoothstep(0.35, 0.65, clump), wickK) - 0.5) * 0.3 + (clump - 0.5) * mix(0.2, 0.04, crown);
+${shell ? /* wgsl */`
+  // Strand tips of a halo layer: finer toward the outer layers, a mean cover where the strands are too small to draw.
+  let tipP = bind * vec3f(520.0, 34.0, 520.0) + vec3f(0.0, 2.0 * rawClump, 0.0);
+  let tipCut = 0.55 + 0.33 * shellK;
+  let tipMean = mix(0.35, 0.20, clamp(3.0 * shellK - 1.0, 0.0, 1.0)) - 0.12 * max(3.0 * shellK - 2.0, 0.0);
+  let cover2 = mix(tipMean * (0.6 + 0.8 * clump), smoothstep(tipCut, tipCut + 0.12, chimpNoise(tipP)), chimpSeen(fwidth(tipP), 0.18, 0.5)) * fur * (1.0 - eye) * (1.0 - vent);
+` : ''}
+  // Roughness: matte skin over the forehead, brow and cheeks, moist at the lips, nostril rims and tear line.
+  var rough = mix(0.86, 0.58, skinM) + pigment * (0.09 * socket - 0.06 * bridge - 0.05 * apex + 0.2 * nostril);
+  rough += 0.16 * limbSkin * skinM;
+  let nostrilRim = (1.0 - smoothstep(0.0046, 0.0078, length(nose))) * (1.0 - nostril) * smoothstep(0.134, 0.14, bind.z) * skinM;
+  let moist = clamp(max(max(tear, 0.85 * regA.z), nostrilRim), 0.0, 1.0) * skinM;
+  rough += 0.08 * face * (1.0 - moist) * (1.0 - eye) * step(1.05, bind.y);
+  rough = mix(rough, 0.36, moist);
+  rough = mix(rough, 0.2, tear);
+  rough = mix(rough, 0.48, wet);
+  rough = mix(rough, 0.4, swell);
+  rough = mix(rough, 0.48, eye);
+  rough = mix(rough, 0.16, cornea);
+
+  // Normal: the height of the clumps, strands, wrinkles and pores, as a perturbation of the surface normal.
+  let n0 = normalize(normalSlot.xyz);
+  let bend = max(abs(dpdx(n0)), abs(dpdy(n0)));
+  var across = hair.xyz - n0 * dot(n0, hair.xyz);
+  let acrossLen = length(across);
+  hairK *= smoothstep(0.0, 0.001, acrossLen);
+  if (acrossLen > 1e-5) { across = across / acrossLen; } else { across = chimpPerp(n0); }
+  let wph = bind.y * 700.0 + 4.0 * chimpNoise(bind * 120.0);
+  let brow = 1.0 - 0.5 * smoothstep(1.09, 1.11, bind.y);
+  let wrinkleK = 0.025 * skinM * (1.0 - eye) * step(1.05, bind.y) * brow * (1.0 - smoothstep(0.25, 1.0, fwidth(wph))) * chimpSeen(bw * 120.0, 0.2, 0.5);
+  let rawHeight = vec4f(rawClump, rawStrand, smoothstep(0.35, 0.65, rawClump), sin(wph)) - vec4f(0.5, 0.5, 0.5, 0.0);
+  let heightK = vec4f(vec3f(mix(0.75, 0.15, crown) * clumpK, 0.25 * (1.0 - wickK) * strandK, 0.25 * wickK * clumpK) * fur, wrinkleK);
+  let poreW = poreK * 0.2 * skinM * brow;
+  let dhx = dot(dpdx(rawHeight), heightK) + dot(dpdx(pores), poreW);
+  let dhy = dot(dpdy(rawHeight), heightK) + dot(dpdy(pores), poreW);
+  let dpx = dpdx(world);
+  let dpy = dpdy(world);
+  let r1 = cross(dpy, n0);
+  let r2 = cross(n0, dpx);
+  let det = dot(dpx, r1);
+  var n = n0;
+  if (abs(det) >= 1e-14) { n = normalize(abs(det) * n0 - sign(det) * (dhx * r1 + dhy * r2) * 0.0045 * (1.0 - wet * 0.6) * (1.0 - 0.6 * sleek)); }
+  var corneaN = vec3f(0.0);
+  if (cornea > 0.0 && dot(eyeShell.xyz, eyeShell.xyz) > 1e-10) {
+    corneaN = normalize(eyeShell.xyz);
+    n = normalize(mix(n, corneaN, cornea * smoothstep(-0.5, 0.0, dot(n, corneaN))));
+  }
+  let hairN = normalize(mix(n0, n, 1.0 - 0.85 * crown));
+  across -= hairN * dot(across, hairN);
+  var hairT = chimpPerp(hairN);
+  if (length(across) > 1e-5) { hairT = normalize(across); }
+
+  // Fades: an animal arriving or leaving (P3.w) and the overlap of two levels of detail (the instance's fade weight,
+  // whose sign says which of the two this is).
+  let threshold = chimpDither(pixel, frame);
+  var cut = threshold < p3.w;
+  if (bindFade.w > 0.0) { cut = cut || threshold >= bindFade.w; } else { cut = cut || threshold < -bindFade.w; }
+${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame);` : ''}
+  if (cut) { discard; }
+
+  chimp.albedo = col;
+  chimp.roughness = min(max(rough, 0.0525) + max(bend.x, max(bend.y, bend.z)), 1.0);
+  chimp.normal = n;
+  chimp.occlusion = mix(regB.w, 1.0, eye * 0.7);
+  chimp.hairN = hairN;
+  chimp.hairK = hairK;
+  chimp.hairT = hairT;
+  chimp.hairShift = hairShift;
+  chimp.hairTint = normalize(furCol + 1e-4) * 0.9 + 0.1;
+  chimp.wet = wet;
+  chimp.corneaN = corneaN;
+  chimp.cornea = cornea;
+  chimp.coat = p0.rgb;
+  chimp.fur = fur;
+  chimp.skin = skinM;
+  chimp.eye = eye;
+  chimp.vent = vent;
+  chimp.limbSkin = limbSkin;
+  chimp.lum = lum;
+  chimp.dim = p3.x;
+  chimp.strand = strandV;
+  chimp.raised = up;
+  chimp.sleek = sleek;
+  chimp.apex = apex;
+  chimp.ear = 1.0 - smoothstep(0.022, 0.041, length(eq));
+  chimp.eyePx = eyePx;
+  chimp.bindY = bind.y;
+  chimp.shell = shellK;
+  chimp.reactive = max(cornea * ${f(REACTIVE.eyeHighlight)}, tear * ${f(REACTIVE.tearLine)});
+  // Cut by the dither (a halo layer, a fade, a change of level): partial cover, which the resolve averages.
+${shell ? `  chimp.reactive = ${f(PARTIAL_COVER)};` : `  if (p3.w > 0.0 || bindFade.w < 1.0) { chimp.reactive = ${f(PARTIAL_COVER)}; }`}
+  return vec4f(n, chimp.roughness);
+}`, [SURFACE]);
+}
+
+export const BRDF = wgsl(/* wgsl */`
+// The specular lobe of a dielectric (F0 0.04), as three's physical material evaluates it.
+fn chimpGGX(l: vec3f, v: vec3f, n: vec3f, roughness: f32) -> f32 {
+  var h = l + v;
+  if (dot(h, h) < 1e-8) { return 0.0; }
+  h = normalize(h);
+  let alpha = roughness * roughness;
+  let a2 = alpha * alpha;
+  let nl = clamp(dot(n, l), 0.0, 1.0);
+  let nv = clamp(dot(n, v), 0.0, 1.0);
+  let nh = clamp(dot(n, h), 0.0, 1.0);
+  let vh = clamp(dot(v, h), 0.0, 1.0);
+  let fresnel = exp2((-5.55473 * vh - 6.98316) * vh);
+  let visible = 0.5 / max(nl * sqrt(a2 + (1.0 - a2) * nv * nv) + nv * sqrt(a2 + (1.0 - a2) * nl * nl), 1e-6);
+  let denom = nh * nh * (a2 - 1.0) + 1.0;
+  return (0.04 * (1.0 - fresnel) + fresnel) * visible * a2 / (3.14159265 * denom * denom);
+}
+// Scale and bias of the specular reflectance integrated over the hemisphere (an analytic fit, so no lookup texture).
+fn chimpDFG(nv: f32, roughness: f32) -> vec2f {
+  let r = roughness * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+  let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+  return vec2f(-1.04, 1.04) * a004 + r.zw;
+}
+`);
+
+/**
+ * Light on the surface in `chimp` (creatures/material.ts from the physical lighting to the end). `surface` is the
+ * surface function's result. keyLight is the key's radiance times its visibility; occlusion is the bridge's (bent
+ * normal, indirect visibility, contact visibility); irradiance is toward the shading normal and skyLight toward the
+ * zenith, both before albedo / pi. Returns scene-linear colour and the fragment's reactivity.
+ */
+function shadeFn(shell: boolean) {
+  return wgslFn(/* wgsl */`
+fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: vec3f, keyLight: vec3f, occlusion: vec4f, irradiance: vec3f, skyLight: vec3f,
+    reflection: vec3f, fill: vec3f, rim: vec3f, skyBounce: f32, exposure: f32, wetAll: f32) -> vec4f {
+  let s = chimp;
+  let n = surface.xyz;
+  let albedo = s.albedo;
+  let nv = clamp(dot(n, view), 0.0, 1.0);
+  let nl = clamp(dot(n, keyDir), 0.0, 1.0);
+  let key = keyLight * occlusion.w;
+  let ao = s.occlusion;
+
+  // The physical terms: a Lambert and a GGX lobe from the key, and the environment through the split sum with its
+  // multiple-scattering share.
+  var directDiffuse = key * nl * albedo * 0.31830989;
+  var directSpecular = key * nl * chimpGGX(keyDir, view, n, s.roughness);
+  let fab = chimpDFG(nv, s.roughness);
+  let single = 0.04 * fab.x + fab.y;
+  let lost = 1.0 - (fab.x + fab.y);
+  let multi = single * 0.08571 / (1.0 - lost * 0.08571) * lost;
+  let ambient = irradiance * 0.31830989;
+  var indirectDiffuse = albedo * (1.0 - (single + multi)) * ambient * ao * occlusion.z;
+  var indirectSpecular = (reflection * single + multi * ambient) * ao * occlusion.z;
+  directDiffuse *= mix(1.0, ao, 0.55);
+  // Dry hair scatters rather than mirrors: damp and warm-tint the lobe on fur (a white lobe turns black fur grey);
+  // wet fur gets its gloss back. At a grazing angle the Fresnel and both strand lobes can stack into a silver band.
+  var specK = mix(mix(0.055, 0.19, s.wet), 1.0 - 0.56 * s.limbSkin, s.skin);
+  let facing = smoothstep(0.0, 0.5, abs(dot(n, view)));
+  specK *= mix(0.25, 1.0, max(facing, s.eye));
+  let specTint = mix(s.coat * 6.0 + vec3f(0.1), vec3f(1.0), clamp(s.skin + s.wet * 0.5, 0.0, 1.0));
+  directSpecular *= specK * specTint * (1.0 - s.eye);
+  specK *= 1.0 - s.eye + s.cornea;
+  indirectSpecular *= specK * specTint * (1.0 - 0.25 * wetAll * (1.0 - s.eye));
+  var color = directDiffuse + indirectDiffuse + directSpecular + indirectSpecular;
+
+  // Hair: Kajiya-Kay with two shifted lobes, a sharp white one toward the tip and a broad pigment-tinted one toward
+  // the root. Their weights are about hair's Fresnel reflectance, so black fur shows a sheen, not paint.
+  var hairSpec = vec3f(0.0);
+  var h = keyDir + view;
+  if (s.hairK >= 0.01 && dot(h, h) >= 1e-8) {
+    h = normalize(h);
+    let d1 = dot(normalize(s.hairT + s.hairN * (0.12 + s.hairShift)), h);
+    let d2 = dot(normalize(s.hairT + s.hairN * (-0.18 + s.hairShift)), h);
+    let s1 = pow(sqrt(max(0.0, 1.0 - d1 * d1)), mix(40.0, 80.0, s.wet));
+    let s2 = pow(sqrt(max(0.0, 1.0 - d2 * d2)), mix(12.0, 24.0, s.wet));
+    hairSpec = key * smoothstep(-0.15, 0.5, dot(s.hairN, keyDir)) * (s1 * mix(0.006, 0.018, s.wet) + s2 * s.hairTint * 0.005);
+  }
+
+  let received = (directDiffuse + indirectDiffuse) / max(albedo, vec3f(0.02));
+  let dimK = 1.0 - s.dim * 0.6;
+  // The sky's own colour where the coat opens to the upper hemisphere. The remaining view fill is diffuse, strongest
+  // on faces and only in shade.
+  let opening = smoothstep(-0.35, 0.65, n.y) * ao;
+  let shadeK = 1.0 - smoothstep(0.12, 0.9, dot(received, vec3f(0.3, 0.59, 0.11)));
+  color += (albedo * fill * mix(0.35, 1.0, nv) * ao + 0.65 * opening * indirectDiffuse) * dimK * shadeK * (1.0 - 0.6 * wetAll);
+  // A broad skylight through canopy gaps, strongest on upward-facing dark planes. Bounded under bright domes and
+  // flashes, keeping the sky's chromaticity.
+  let skyLum = max(0.001, dot(skyLight, vec3f(0.3, 0.59, 0.11)));
+  let unlit = 1.0 - smoothstep(0.05, 0.7, dot(directDiffuse, vec3f(0.3, 0.59, 0.11)) / max(s.lum, 0.01));
+  let scatter = mix(albedo, 0.16 * sqrt(max(albedo, vec3f(0.0))), 0.55 * s.fur);
+  color += scatter * skyLight * min(1.0, 0.55 / skyLum) * (0.32 + 0.68 * opening) * skyBounce * unlit * dimK * (1.0 - s.eye);
+  // A wet coat holds a thin film sheen of the overcast sky on the planes that face up and at grazing angles.
+  let film = s.wet * (1.0 - s.eye) * smoothstep(-0.1, 0.8, n.y) * (0.15 + 0.85 * pow(1.0 - nv, 3.0));
+  color += skyLight * min(1.0, 0.6 / skyLum) * film * 0.03 * ao * dimK;
+  if (s.cornea > 0.0) {
+    // A small key lobe integrated over a pixel, conserving its energy at the cutoff, and the sky in the cornea.
+    let variance = 0.0025 + 0.25 / (s.eyePx * s.eyePx);
+    let halfKey = (view + keyDir) * inverseSqrt(max(1e-8, dot(view + keyDir, view + keyDir)));
+    let miss = max(0.0, 1.0 - dot(s.corneaN, halfKey));
+    color += key * (0.0015 / variance) * exp(-miss / variance) * s.cornea * dimK;
+    color += skyLight * (0.030 * s.cornea * dimK) * smoothstep(0.88, 1.0, reflect(-view, s.corneaN).y);
+  }
+  // Grazing scatter in proportion to the lit coat, even on black or wet fur.
+  let back = pow(clamp(dot(-view, keyDir), 0.0, 1.0), 3.0);
+  let edge = rim * opening * albedo * shadeK
+    + key * back * s.fur * (0.55 + 0.35 * s.strand) * mix(1.0, 0.62, s.wet) * s.coat * (1.0 + 0.5 * s.raised - 0.4 * s.sleek);
+  color += min(edge, 0.32 * color) * pow(1.0 - nv, 2.4) * (1.0 - s.vent * 0.8) * dimK;
+  // Warm subsurface scatter on the bare face and ears (hands and feet barely): wrap light and backlit transmission.
+  let sss = s.skin * (1.0 - s.eye) * mix(0.12, 1.0, step(1.0, s.bindY));
+  color += sss * albedo * vec3f(0.55, 0.3, 0.24) * (received * 0.15 + fill * 0.4 * shadeK) * dimK;
+  color += sss * back * key * albedo * vec3f(0.9, 0.3, 0.2) * 0.25;
+  color += albedo * key * vec3f(0.11, 0.042, 0.023) * sss * dimK * (s.ear + 0.55 * s.apex) * smoothstep(-0.6, 0.55, dot(n, keyDir));
+  color += hairSpec * s.hairK * ao * mix(0.2, 1.0, facing) * (1.0 - 0.3 * s.wet);
+${shell ? `  color *= mix(0.85, 0.6, s.shell); // tips sit in their neighbours' shadow` : ''}
+  return vec4f(color * exposure, s.reactive);
+}`, [SURFACE, BRDF]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Materials.
+
+type V3 = T.Node<'vec3'>;
+type V4 = T.Node<'vec4'>;
+type F1 = T.Node<'float'>;
+type M4 = T.Node<'mat4'>;
+
+/** The skinned vertex every pass starts from. Call inside a node function. */
+function skinned(rows: T.Texture) {
+  const map = texture(rows);
   const slot = attribute('aSlot', 'float');
-  const pose = (data: T.Texture) => skin(texture(data), slot, attribute('aSkinIndex', 'vec4'), attribute('aSkinWeight', 'vec4')) as T.Node<'mat4'>;
+  const regA = attribute('aRegA', 'vec4'), regB = attribute('aRegB', 'vec4'), regC = attribute('aRegC', 'vec4');
+  const indices = attribute('aSkinIndex', 'vec4'), weights = attribute('aSkinWeight', 'vec4');
+  const bones = (skinMatrix(map, slot, indices, weights) as unknown as M4).toVar();
+  const texel = (index: number) => (rowTexel(map, slot, int(index)) as unknown as V4).toVar();
+  const p2 = texel(ROW.P2), p3 = texel(ROW.P3), p6 = texel(ROW.P6);
+  // x: metres along the bind normal, y: the coat mask.
+  const raise = (bodyRaise(positionGeometry, regA, regB, regC, p2, p6) as unknown as T.Node<'vec2'>).toVar();
+  const bind = positionGeometry.add(normalGeometry.mul(raise.x)).toVar();
+  const world = bones.mul(vec4(bind, 1)).xyz.toVar();
+  const normal = (skinNormal(bones, normalGeometry) as unknown as V3).toVar();
+  return { map, slot, regA, regB, regC, indices, weights, bones, p2, p3, p6, raise, bind, world, normal };
+}
+
+function shaded(rows: T.Texture, previous: T.Texture, light: LightBridge, look: ChimpLook, shell: boolean, smooth: boolean) {
+  const m = new T.NodeMaterial();
+  m.name = shell ? 'chimp-shell' : 'chimp-body';
+  m.fog = false; // the bridge's air() below is the only fog
+  const tag = shell ? 'Shell' : 'Body';
+  const vA = varyingProperty('vec4', `vChimp${tag}A`), vB = varyingProperty('vec4', `vChimp${tag}B`), vC = varyingProperty('vec4', `vChimp${tag}C`);
+  const vBind = varyingProperty('vec4', `vChimp${tag}Bind`), vHair = varyingProperty('vec4', `vChimp${tag}Hair`);
+  const vEye = varyingProperty('vec4', `vChimp${tag}Eye`), vNormal = varyingProperty('vec4', `vChimp${tag}Normal`);
+  const vOld = varyingProperty('vec3', `vChimp${tag}Old`);
+  const wet = reference('value', 'float', look.uWet) as unknown as F1;
+
   m.positionNode = Fn(() => {
-    const bind = vec4(positionGeometry, 1);
-    const matrix = pose(bones).toVar();
-    old.assign(pose(previous).mul(bind).xyz);
-    normalLocal.assign(matrix.mul(vec4(normalLocal, 0)).xyz.normalize());
-    return matrix.mul(bind).xyz;
+    const s = skinned(rows);
+    const furM = s.regA.x.clamp().oneMinus();
+    const rest = s.bones.mul(vec4(restTangent(normalGeometry.normalize(), positionGeometry.y) as unknown as V3, 0)).xyz;
+    // xyz: the hair direction with a groomer's stroke in it, w: how far a hand presses the coat down here.
+    const stroke = (groomStroke(s.map, s.slot, s.p6.w, s.world, s.normal, rest, furM) as unknown as V4).toVar();
+    let world: V3 = s.world, layer: F1 = float(0);
+    if (shell) {
+      layer = attribute('aShell', 'float');
+      world = s.world.add(s.normal.mul(shellReach(layer, stroke.w, s.regA, s.p2, s.raise.y, wet, s.bones) as unknown as F1)).toVar();
+    }
+    // Where this vertex was last frame: last frame's bones on this frame's raised bind position.
+    const before = skinMatrix(texture(previous), s.slot, s.indices, s.weights) as unknown as M4;
+    vOld.assign(before.mul(vec4(s.bind, 1)).xyz.add(world.sub(s.world)));
+    normalLocal.assign(s.normal);
+    vA.assign(s.regA); vB.assign(s.regB); vC.assign(s.regC);
+    vBind.assign(vec4(positionGeometry, attribute('aLodFade', 'float')));
+    vHair.assign(vec4(hairTangent(stroke.xyz, s.normal) as unknown as V3, mix(s.p2.x.mul(s.raise.y), -0.65, stroke.w)));
+    // The radius vector of the eyeball is interpolated, not unit normals on the polygonal eyelids.
+    const eyeCentre = vec3(positionGeometry.x.sign().mul(EYE.c[0]), EYE.c[1], EYE.c[2]);
+    vEye.assign(vec4(s.bones.mul(vec4(positionGeometry.sub(eyeCentre), 0)).xyz, layer));
+    vNormal.assign(vec4(s.normal, s.slot));
+    return world;
   })();
-  const param = (texel: number) => varying(textureLoad(bones, vec2(texel, slot)));
-  const fur = param(ROW.P0), bare = param(ROW.P1), blink = param(ROW.P3).z;
-  const p = positionGeometry;
-  const eyeDistance = vec3(p.x.abs(), p.y, p.z).distance(vec3(...EYE.c));
-  const eye = smoothstep(EYE.r, EYE.r + 0.002, eyeDistance).oneMinus().mul(blink.oneMinus());
-  const strands = p.dot(vec3(620, 43, 407)).sin().mul(0.18).add(1);
-  const coat = fur.rgb.mul(strands).add(vec3(0.008, 0.007, 0.006));
-  const skinColor = mix(coat, bare.rgb, clamp(attribute('aRegA', 'vec4').x, 0, 1));
-  m.colorNode = mix(skinColor, vec3(0.008, 0.004, 0.002), eye);
-  const fuzz = normalView.dot(positionViewDirection).abs().oneMinus().pow(3);
-  m.emissiveNode = vec3(0.042, 0.051, 0.064).mul(light.irradiance(positionGeometry, vec3(0, 1, 0))).mul(fuzz.add(0.46)).mul(eye.oneMinus());
-  m.roughnessNode = mix(0.78, 0.1, eye);
+
+  const lit = (Fn(() => {
+    const surface = (surfaceFn(shell)(texture(rows), vA, vB, vC, vBind, vHair, vEye, vNormal, positionWorld, screenCoordinate.xy, frameSeed, wet) as unknown as V4).toVar();
+    const view = cameraPosition.sub(positionWorld).normalize().toVar();
+    const key = light.keyRadiance.mul(light.keyVisibility(positionWorld, vNormal.xyz.normalize()));
+    const toward = light.irradiance(positionWorld, surface.xyz).toVar();
+    // Smooth takes one irradiance sample: the sky terms weigh upward planes, where the two directions agree.
+    const sky = smooth ? toward : light.irradiance(positionWorld, vec3(0, 1, 0));
+    const mirror = light.reflection(view.negate().reflect(surface.xyz), surface.w);
+    return shadeFn(shell)(surface, view, light.keyDir, key, light.occlusion(), toward, sky, mirror,
+      reference('value', 'color', look.uFill), reference('value', 'color', look.uRim),
+      reference('value', 'float', look.uSkyBounce), reference('value', 'float', look.uExposure), wet);
+  })() as unknown as V4).toVar();
+  const air = light.air(positionWorld);
+  m.outputNode = vec4(lit.rgb.mul(air.a.oneMinus()).add(air.rgb), 1);
+  m.mrtNode = mrt({ motionDepth: sceneOutputs({ previousWorldPosition: vOld, reactive: lit.a }) });
   return m;
+}
+
+/** The caster proxy: position only. An animal more than half faded casts nothing (its triangles collapse to a point). */
+function caster(rows: T.Texture) {
+  const m = new T.NodeMaterial();
+  m.name = 'chimp-shadow';
+  m.fog = false;
+  m.positionNode = Fn(() => {
+    const s = skinned(rows);
+    normalLocal.assign(s.normal);
+    return s.world.mul(step(s.p3.w, 0.5));
+  })();
+  return m;
+}
+
+/**
+ * Occluded-silhouette materials: drawn only where the animal is hidden (a depth test that passes behind), so chimps
+ * under the canopy stay legible from the strategy camera. The fill is the community colour; the outline pass expands
+ * the same skinned mesh a few pixels on screen and draws it dark first. A view-space bias keeps an animal's own limbs
+ * and its neighbours from triggering it.
+ */
+function silhouette(rows: T.Texture, look: XrayLook, outline: boolean) {
+  const m = new T.NodeMaterial();
+  m.name = outline ? 'chimp-xray-outline' : 'chimp-xray';
+  m.transparent = true; m.depthWrite = false; m.depthFunc = T.GreaterDepth; m.fog = false;
+  const vRim = varyingProperty('float', outline ? 'vChimpLineRim' : 'vChimpFillRim');
+  const vLens = varyingProperty('float', outline ? 'vChimpLineLens' : 'vChimpFillLens');
+  const vTint = varyingProperty('vec3', outline ? 'vChimpLineTint' : 'vChimpFillTint');
+  const opacity = reference('value', 'float', look.uOpacity) as unknown as F1, fillK = reference('value', 'float', look.uFillK) as unknown as F1;
+  const lens = reference('value', 'vec4', look.uLens) as unknown as V4;
+  m.vertexNode = Fn(() => {
+    const s = skinned(rows);
+    const view = cameraViewMatrix.mul(vec4(s.world, 1)).xyz.toVar();
+    const vn = cameraViewMatrix.mul(vec4(s.normal, 0)).xyz.normalize().toVar();
+    vRim.assign(vn.z.abs().oneMinus());
+    vTint.assign(attribute('aTint', 'vec3'));
+    // Only occluders well in front count (canopy, nests), not neighbours or the animal's own limbs.
+    const clip = cameraProjectionMatrix.mul(vec4(view.xy, view.z.add(reference('value', 'float', look.uBias)), 1)).toVar();
+    // Inside the canopy lens the animal is seen directly: no fill, the outline alone marks what is still covered.
+    const fromLens = clip.xy.div(clip.w).sub(lens.xy).mul(vec2(reference('value', 'float', look.uLensAspect), 1)).length().div(lens.z.max(1e-4));
+    vLens.assign(lens.w.mul(smoothstep(0.7, 1, fromLens).oneMinus()));
+    if (!outline) return clip;
+    // The outline is the same mesh pushed 2.6 px outward along its screen-space normal.
+    const across = cameraProjectionMatrix.mul(vec4(vn, 0)).xy.add(1e-5).normalize();
+    return vec4(clip.xy.add(across.mul(2.6 * 2).div(reference('value', 'vec2', look.uViewport)).mul(clip.w)), clip.zw);
+  })();
+  m.outputNode = outline
+    ? vec4(reference('value', 'color', look.uLine), opacity.mul(0.9).mul(mix(smoothstep(0.6, 0.92, vRim), 1, step(0.99, fillK))))
+    : vec4(vTint.mul(vRim.mul(0.35).add(0.85)), opacity.mul(fillK).mul(vLens.mul(0.86).oneMinus()));
+  // Blended into the colour only: the motion attachment keeps what is behind (alpha 0 under the material's blend).
+  m.mrtNode = mrt({ motionDepth: vec4(0) });
+  return m;
+}
+
+/**
+ * The chimpanzee materials over one row texture. `previous` is last frame's copy of it, for motion. `smooth` builds
+ * the tier that takes one irradiance sample per fragment instead of two.
+ */
+export function createChimpMaterials(rows: T.Texture, previous: T.Texture, light: LightBridge, look: ChimpLook, xray: XrayLook, smooth = false): ChimpMaterials {
+  const body = shaded(rows, previous, light, look, false, smooth), shell = shaded(rows, previous, light, look, true, smooth);
+  const shadow = caster(rows), xrayFill = silhouette(rows, xray, false), xrayLine = silhouette(rows, xray, true);
+  return { body, shell, shadow, xrayFill, xrayLine, dispose() { for (const m of [body, shell, shadow, xrayFill, xrayLine]) m.dispose(); } };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Vertex layout.
+
+/** The per-vertex attributes of a body mesh and their float counts: 26 floats, 104 B a vertex. */
+export const BODY_ATTRIBUTES = [['position', 3], ['normal', 3], ['aSkinIndex', 4], ['aSkinWeight', 4], ['aRegA', 4], ['aRegB', 4], ['aRegC', 4]] as const;
+export const BODY_STRIDE = 26;
+export type PackedBody = { buffer: T.InterleavedBuffer; views: Map<string, T.InterleavedBufferAttribute> };
+
+/**
+ * Moves a body geometry's seven per-vertex attributes into one interleaved buffer, in place, so a draw fits the eight
+ * vertex buffers a WebGPU pipeline may bind. Geometries that share their attributes (the shells, the caster and the
+ * x-ray meshes borrow a level's; so does the portrait) share the packed buffer through `cache`. Returns the packed
+ * buffer when this call created it, null when the geometry was already packed or shares one made earlier.
+ */
+export function packBody(geometry: T.BufferGeometry, cache: WeakMap<object, PackedBody>): PackedBody | null {
+  const position = geometry.getAttribute('position');
+  if (!position || (position as unknown as T.InterleavedBufferAttribute).isInterleavedBufferAttribute) return null;
+  let packed = cache.get(position), created = false;
+  if (!packed) {
+    const count = position.count, data = new Float32Array(count * BODY_STRIDE);
+    let offset = 0;
+    for (const [name, size] of BODY_ATTRIBUTES) {
+      const source = geometry.getAttribute(name);
+      if (!source || source.itemSize !== size || source.count !== count) throw new Error(`Body mesh attribute ${name} is missing or has an unexpected shape`);
+      for (let i = 0; i < count; i++) for (let k = 0; k < size; k++) data[i * BODY_STRIDE + offset + k] = source.getComponent(i, k);
+      offset += size;
+    }
+    const buffer = new T.InterleavedBuffer(data, BODY_STRIDE), views = new Map<string, T.InterleavedBufferAttribute>();
+    offset = 0;
+    for (const [name, size] of BODY_ATTRIBUTES) { views.set(name, new T.InterleavedBufferAttribute(buffer, size, offset)); offset += size; }
+    packed = { buffer, views };
+    cache.set(position, packed);
+    created = true;
+  }
+  for (const [name] of BODY_ATTRIBUTES) geometry.setAttribute(name, packed.views.get(name)!);
+  return created ? packed : null;
+}
+
+/**
+ * Packs the body meshes of one scene and counts the packed buffers. `reserve` hears of a buffer (its vertex and index
+ * bytes) before the first mesh draws from it and may refuse it; `release` hears when its last geometry is gone.
+ * A wrapper geometry that borrows a level's attributes is taken to belong to one mesh.
+ */
+export function createBodyPacker(reserve: (id: number, bytes: number) => boolean, release: (id: number) => void) {
+  type Row = { id: number; held: boolean; bytes: number; geometries: Set<T.BufferGeometry> };
+  const cache = new WeakMap<object, PackedBody>();
+  const rows = new Map<T.InterleavedBuffer, Row>();
+  const bufferOf = new WeakMap<T.BufferGeometry, T.InterleavedBuffer>(), geometryOf = new WeakMap<T.Object3D, T.BufferGeometry>();
+  let next = 0;
+  function leave(geometry: T.BufferGeometry) {
+    const buffer = bufferOf.get(geometry), row = buffer && rows.get(buffer);
+    bufferOf.delete(geometry);
+    if (!buffer || !row) return;
+    row.geometries.delete(geometry);
+    if (row.geometries.size > 0) return;
+    rows.delete(buffer);
+    if (row.held) release(row.id);
+  }
+  const gone = (event: { target: T.BufferGeometry }) => { event.target.removeEventListener('dispose', gone); leave(event.target); };
+  return {
+    /** Before a body mesh is drawn, every frame: cheap when nothing changed. False: its buffer was refused, do not draw it. */
+    bind(mesh: T.Mesh): boolean {
+      const geometry = mesh.geometry, last = geometryOf.get(mesh);
+      if (last !== geometry) {
+        if (last) leave(last);
+        geometryOf.set(mesh, geometry);
+      }
+      packBody(geometry, cache);
+      const buffer = (geometry.getAttribute('position') as T.InterleavedBufferAttribute).data;
+      let row = rows.get(buffer);
+      if (bufferOf.get(geometry) !== buffer) {
+        // New to this buffer: a level that has just arrived, or a shell that now borrows a finer level.
+        leave(geometry);
+        if (!geometry.hasEventListener('dispose', gone)) geometry.addEventListener('dispose', gone);
+        if (!row) rows.set(buffer, row = { id: next++, held: false, bytes: (buffer.array as Float32Array).byteLength + ((geometry.index?.array as ArrayBufferView | undefined)?.byteLength ?? 0), geometries: new Set() });
+        row.geometries.add(geometry);
+        bufferOf.set(geometry, buffer);
+      }
+      if (row && !row.held) row.held = reserve(row.id, row.bytes);
+      return row?.held === true;
+    },
+  };
 }

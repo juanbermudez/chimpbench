@@ -5,8 +5,8 @@ import { createWebGPUSceneAdapter, probeWebGPUSupport, wantsWebGPU } from '../sr
 import { nextWindowOrigin, restoreControls, type RecoveryState } from '../src/render/webgpu/scene-state';
 import { createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
 import { JITTER, JITTER_PHASES, halton, jitter, jitterProjection, resetHistory, targetBytes, varianceClip } from '../src/render/webgpu/traa';
-import { createChimpBody } from '../src/render/webgpu/tsl-chimp';
-import { createMaterials, sourceTexture } from '../src/render/webgpu/tsl-materials';
+import { createChimpMaterials as createChimpLook } from '../src/render/webgpu/tsl-chimp';
+import { createMaterials } from '../src/render/webgpu/tsl-materials';
 import { createChimpMaterials } from '../src/render/creatures/material';
 import { Owner } from '../src/render/env/shared';
 
@@ -86,22 +86,28 @@ test('the projection jitter moves the image by one phase of the sequence, right 
   }
 });
 
-test('TSL canopy and four-bone skin write their own motion and the real animal palette', () => {
+test('TSL canopy and the row-skinned chimp write their own motion', () => {
   const owner = new Owner();
   const materials = createMaterials(owner);
   const passes = owner.own(createStubEnvPasses(materials, owner));
+  // The creature layer's own set: its row texture and look values are what the node materials read.
   const source = createChimpMaterials(2);
-  const bones = sourceTexture(source.material,'uBones');
-  assert.equal(bones,source.texture);
   const prior = owner.own(new T.DataTexture());
-  const body = owner.own(createChimpBody(bones,prior,passes.light)), leaves = owner.own(materials.foliage(new T.Texture(),true));
+  const xray = { uOpacity: { value: 0 }, uViewport: { value: new T.Vector2(1440, 900) }, uBias: { value: 0.9 }, uLine: { value: new T.Color() },
+    uFillK: { value: 1 }, uLens: { value: new T.Vector4() }, uLensAspect: { value: 1.6 } };
+  const chimp = owner.own(createChimpLook(source.texture, prior, passes.light, source.uniforms, xray));
+  const leaves = owner.own(materials.foliage(new T.Texture(),true));
   assert.notEqual(materials.wind.value,materials.lastWind.value);
-  for (const m of [body,leaves]) {
-    assert.ok(m.positionNode?.isNode, 'position');
-    assert.ok(m.mrtNode?.has('motionDepth'), 'motion output');
-    assert.ok(m.colorNode?.isNode, 'colour');
+  for (const [name, m] of Object.entries({ body: chimp.body, shell: chimp.shell, leaves })) {
+    assert.ok(m.positionNode?.isNode, `${name}: position`);
+    assert.ok(m.mrtNode?.has('motionDepth'), `${name}: motion output`);
   }
-  assert.notEqual(body.mrtNode,leaves.mrtNode);
+  // The chimp computes its whole surface itself; the canopy goes through the stand-in's lit colour.
+  assert.ok(chimp.body.outputNode?.isNode && chimp.shell.outputNode?.isNode && leaves.colorNode?.isNode, 'colour');
+  assert.notEqual(chimp.body.mrtNode,leaves.mrtNode);
+  // The caster and the x-ray pair draw no colour of the surface and no motion of their own.
+  for (const [name, m] of Object.entries({ shadow: chimp.shadow, fill: chimp.xrayFill, line: chimp.xrayLine })) assert.ok(m.positionNode?.isNode || m.vertexNode?.isNode, `${name}: skinned`);
+  assert.ok(chimp.xrayFill.transparent && !chimp.xrayFill.depthWrite && chimp.xrayLine.transparent, 'the x-ray blends over the scene');
   assert.ok(leaves.alphaTest > 0 && !leaves.transparent, 'cutout leaves');
   owner.dispose();
   source.material.dispose(); source.depth.dispose(); source.shell.dispose(); source.texture.dispose();

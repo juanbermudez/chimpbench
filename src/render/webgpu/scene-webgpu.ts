@@ -39,8 +39,9 @@ import { FRAME_TIMER_RING, TIMER_SCOPES, createFrameTimer, percentile, type Fram
 import { LEDGER_CAP, createGpuLedger } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
-import { createChimpBody } from './tsl-chimp';
-import { createMaterials, sourceTexture } from './tsl-materials';
+import { createBodyPacker, createChimpMaterials, type ChimpMaterials } from './tsl-chimp';
+import { createAuxActors } from './tsl-creatures-aux';
+import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from './webgpu-field';
 import { EXPOSURE_MODE, EXPOSURE_RANGE, createPost, createSceneMRT, motionMatrices, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
@@ -172,21 +173,43 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const actors = scene.getObjectByName('creatures')!;
     // ?actors=0: the frame without the creature layer, so its GPU cost reads as a difference.
     actors.visible = actorsEnabled(flags);
-    const bones = sourceTexture((actors.getObjectByName('chimps-lod2') as T.Mesh<T.BufferGeometry, T.Material>).material, 'uBones');
+    // The creature layer's rows, and last frame's copy of them for motion.
+    const look = creatures.gpu;
+    if (!look) throw new Error('The creature layer does not expose its rows');
+    const bones = look.rows;
     const data = bones.image.data as unknown as Float32Array;
     const oldData = new Float32Array(data.length);
     const previous = owner.own(new T.DataTexture(oldData, bones.image.width, bones.image.height, T.RGBAFormat, T.FloatType));
     ledger.reserve('bone-rows', data.byteLength, 'char');
     ledger.reserve('bone-rows-previous', oldData.byteLength, 'char');
-    const body = owner.own(createChimpBody(bones, previous, passes.light));
-    // Fine LODs arrive asynchronously from the existing geometry worker.
+    // One set of body materials per tier; Smooth's is built the first time that tier is drawn.
+    const chimpSets: { high: ChimpMaterials | null; smooth: ChimpMaterials | null } = { high: null, smooth: null };
+    const chimpSet = () => chimpSets[smooth ? 'smooth' : 'high'] ??= owner.own(createChimpMaterials(bones, previous, passes.light, look.look, look.xray, smooth));
+    const packer = createBodyPacker((id, bytes) => ledger.reserve(`chimp-mesh:${id}`, bytes, 'char'), id => ledger.release(`chimp-mesh:${id}`));
+    // Everything else the layer draws: props, nests, remains, colobus and the overlays. The stand-in's shadow camera
+    // draws layer 1; a real adapter draws casters itself.
+    const aux = createAuxActors(actors, passes.light, stub ? 1 : null, bytes => ledger.reserve('actors-aux', bytes, 'char'));
+    /**
+     * After the creature layer's update, every frame: its meshes get this renderer's materials. Finer levels and the
+     * close-up model arrive later, and the shells move to a finer level's buffers when one does.
+     */
     function bindActors() {
+      const set = chimpSet();
       for (const node of actors.children) {
-        if (node.name.startsWith('chimps-lod') || node.name === 'chimps-shadow') {
-          (node as T.Mesh).material = body;
-          if (node.name === 'chimps-shadow') node.layers.set(1);
-        } else node.visible = false;
+        const name = node.name;
+        const material = name.startsWith('chimps-lod') ? set.body : name.startsWith('chimps-shells') ? set.shell : name === 'chimps-shadow' ? set.shadow
+          : name === 'chimps-xray' ? set.xrayFill : name === 'chimps-xray-outline' ? set.xrayLine : null;
+        if (!material) continue;
+        const mesh = node as T.InstancedMesh;
+        if (mesh.material !== material) {
+          mesh.material = material;
+          // The caster proxy is drawn into the shadow map only.
+          if (material === set.shadow) mesh.layers.set(1);
+        }
+        // A body whose buffer the ledger refuses is not drawn; the creature layer sets the count again next frame.
+        if (!packer.bind(mesh)) mesh.count = 0;
       }
+      aux.bind();
     }
     const position = (id: number, out: T.Vector3) => {
       if (creatures.getPosition(id, out)) return true;
@@ -206,23 +229,6 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         rig.setView('close', opts.focusId);
         rig.setOrbit(FIELD_START_ORBIT, FIELD_START_PITCH, null, true);
       }
-    }
-    const ring = document.createElement('div');
-    Object.assign(ring.style, { position: 'absolute', pointerEvents: 'none', border: '2px solid #ffdc8d',
-      borderRadius: '50%', boxShadow: '0 0 2px #382912', transform: 'translate(-50%,-50%)', display: 'none' });
-    host.append(ring);
-    const markers: HTMLDivElement[] = [];
-    function mark(index: number, x: number, y: number, color: string) {
-      let dot = markers[index];
-      if (!dot) {
-        dot = markers[index] = document.createElement('div');
-        Object.assign(dot.style, { position: 'absolute', pointerEvents: 'none', left: '0', top: '0',
-          width: '7px', height: '7px', borderRadius: '50%', border: '1px solid #201c16' });
-        host.append(dot);
-      }
-      dot.style.display = 'block';
-      dot.style.backgroundColor = color;
-      dot.style.transform = `translate(${x - 4}px,${y - 4}px)`;
     }
     const center = new T.Vector3();
     const footprint: CameraFootprint = { pts: new Float32Array(8), fx: 0, fz: 0, followId: -1, version: 0 };
@@ -303,27 +309,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (id < 0) id = creatures.nearestAt?.(x, y, rig.camera, 28, -1) ?? -1;
       if (id >= 0) { select(id); rig.follow(id); }
     });
-    function overlays() {
+    function updateFootprint() {
       const camera = rig.camera, t = rig.target, hf = rig.frameHeight();
       footprint.fx = t.x; footprint.fz = t.z; footprint.followId = rig.followId ?? -1;
       cameraFootprint(camera, -1 + 2 * insets.left / width, 1 - 2 * insets.right / width, -1 + 2 * insets.bottom / height,
         1 - 2 * insets.top / height, groundHeight(t.x, t.z), rig.mode === 'rts' ? world.size * 2 : T.MathUtils.clamp(4 * hf, 30, 150), footprint.pts);
       footprint.version++;
-      let n = 0;
-      if (rig.mode === 'rts') for (const c of world.chimps) {
-        if (!c.alive || !position(c.id, center)) continue;
-        center.project(camera);
-        if (Math.max(Math.abs(center.x), Math.abs(center.y), Math.abs(center.z)) > 1) continue;
-        mark(n++, (1 + center.x) * width / 2, (1 - center.y) * height / 2, world.troops.find(t => t.id === c.troopId)?.color ?? '#ddd');
-      }
-      for (; n < markers.length; n++) markers[n].style.display = 'none';
-      ring.style.display = 'none';
-      if (selected === null || !position(selected, center)) return;
-      center.project(camera);
-      if (Math.abs(center.z) > 1) return;
-      const r = T.MathUtils.clamp(0.65 * height / hf, 9, 140);
-      Object.assign(ring.style, { left: (center.x + 1) * width / 2 + 'px', top: (1 - center.y) * height / 2 + 'px',
-        width: 2 * r + 'px', height: r * (rig.mode === 'rts' ? 1.4 : 0.6) + 'px', display: 'block' });
     }
 
     // --- Field window swap: a few milliseconds a frame, committed on one frame.
@@ -533,13 +524,15 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       ledger.submit(serial);
       passes.finish(serial);
       assetPump.presented();
-      overlays();
+      updateFootprint();
       perfEnd('render', begin);
       collectTimes();
       lastCamera = camera;
       lastEye.copy(camera.position);
       lastRotation.copy(camera.quaternion);
       mats.lastWind.value.copy(mats.wind.value);
+      // After the first frame is out: the pipelines of what starts hidden, built without holding a frame.
+      if (first) { const gpu = renderer; void aux.warm(node => gpu.compileAsync(node, rig.camera, scene)).catch(recover); }
       first = cut = false;
       const info = renderer.info.render;
       diagnostics.drawCalls = info.drawCalls;
@@ -687,6 +680,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         if (disposed) return;
         disposed = true;
         swap?.cancel();
+        // The creature layer gets its own materials back before it is disposed with the rest.
+        aux.dispose();
         field?.dispose(win);
         post?.dispose();
         timer.dispose();

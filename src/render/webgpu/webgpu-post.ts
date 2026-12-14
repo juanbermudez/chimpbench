@@ -29,7 +29,10 @@ import { CLIP_GAMMA, FLOW_REJECT_PX, JITTER, JITTER_PHASES, RGB9E5_MAX, SAMPLE_S
 // ---------------------------------------------------------------------------------------------------------------
 // Material side: what a scene material writes next to its colour.
 
-/** How much of a surface's history to distrust (the motion attachment's w). Opaque, well-tracked surfaces write 0. */
+/**
+ * How much of a surface's history to distrust (the motion attachment's w). Opaque, well-tracked surfaces write 0.
+ * A surface cut by the moving dither writes traa.ts PARTIAL_COVER instead.
+ */
 export const REACTIVE = {
   opaque: 0, cutoutInterior: 0.12, windTip: 0.35, water: 0.35, alphaEdge: 0.55, foam: 0.80, lodChange: 1, skyFlash: 1,
   furCardInterior: 0.12, furCardEdge: 0.55, eyeHighlight: 0.35, tearLine: 0.35,
@@ -39,6 +42,8 @@ export const REACTIVE = {
 // is one WebGPU scene, and every material in it reads these.
 const currVP = uniform(new T.Matrix4()), prevVP = uniform(new T.Matrix4()), prevView = uniform(new T.Matrix4());
 const lastView = new T.Matrix4();
+/** A counter that advances once a drawn frame (0 to 63): dithered fades move through their thresholds with it. */
+export const frameSeed = uniform(0);
 
 /** Once per frame before drawing: `camera` carries the unjittered projection. A reset makes last frame equal this one. */
 export function setMotionCamera(camera: T.Camera, reset: boolean): void {
@@ -47,6 +52,7 @@ export function setMotionCamera(camera: T.Camera, reset: boolean): void {
   currVP.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   lastView.copy(camera.matrixWorldInverse);
   if (reset) { prevVP.value.copy(currVP.value); prevView.value.copy(lastView); }
+  frameSeed.value = (frameSeed.value + 1) % 64;
 }
 /** The unjittered view-projection pair of the frame being drawn (the environment's EnvFrame carries the same two). */
 export const motionMatrices = { current: currVP.value, previous: prevVP.value } as const;
@@ -81,8 +87,14 @@ export function prepassOutputs(o: { normalWorld: T.Node<'vec3'>; roughness: T.No
   return vec4(octEncode01(o.normalWorld), o.roughness, 0);
 }
 
-/** The renderer-wide outputs of the forward pass. A material replaces `motionDepth` through its own mrtNode. */
-export function createSceneMRT() { return mrt({ output, motionDepth: sceneOutputs() }); }
+/**
+ * The renderer-wide outputs of the forward pass. A material replaces `motionDepth` through its own mrtNode. The
+ * attachment blends the way the material does (three would overwrite it otherwise): an opaque surface writes its
+ * motion, and a transparent one that writes vec4(0) leaves the motion, depth and reactivity of what is behind it.
+ */
+export function createSceneMRT() {
+  return mrt({ output, motionDepth: sceneOutputs() }).setBlendMode('motionDepth', new T.BlendMode(T.MaterialBlending));
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Device side.
@@ -320,7 +332,10 @@ fn neighbourhood(ip: vec2i) -> Hood {
   let pb = vec2i(floor(old * size + frame.jitter.zw - 0.5));
   let dz = min(min(abs(prevZAt(pb) - predicted), abs(prevZAt(pb + vec2i(1, 0)) - predicted)),
                min(abs(prevZAt(pb + vec2i(0, 1)) - predicted), abs(prevZAt(pb + vec2i(1, 1)) - predicted)));
-  h.keep = predicted > 0.0 && length((m.xy - own.xy) * size) <= ${f(FLOW_REJECT_PX)} && dz <= max(${f(Z_REJECT[0])}, ${f(Z_REJECT[1])} * predicted);
+  // A layer of partial cover (w below zero, traa.ts PARTIAL_COVER) changes the depth under a pixel with its pattern:
+  // depth and flow say nothing there, and the colour box alone bounds what history may hold.
+  let dithered = min(m.w, own.w) < 0.0;
+  h.keep = predicted > 0.0 && (dithered || (length((m.xy - own.xy) * size) <= ${f(FLOW_REJECT_PX)} && dz <= max(${f(Z_REJECT[0])}, ${f(Z_REJECT[1])} * predicted)));
   return h;
 }
 // at: centre of an output pixel, in output pixels. ip: the internal pixel its sample point lies in.

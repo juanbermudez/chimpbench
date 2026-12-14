@@ -17,9 +17,11 @@ const g = (x: number) => x.toFixed(5); // a number as a GLSL float literal
 export const EYE_RIM = [0.0008, 0.0022] as const;
 /** Extra depth of that rim straight in front of the iris, and the distances from the eye's axis between which it fades (m; stylization). */
 export const EYE_FRONT = [0.0016, 0.0085, 0.0115] as const;
-const SHOULDER = joint('uarmL');
-const PALM = abductArm([0.242, 0.406, -0.022]);
-const FINGERTIP = abductArm([-0.244, 0.267, -0.026]);
+/** Bind-space landmarks the shaders paint from: the shoulder the arm's bind abduction turns about, and the palm and
+ * the fingertip a groomer's hand presses the coat with. Shared with the WebGPU material (webgpu/tsl-chimp.ts). */
+export const SHOULDER = joint('uarmL');
+export const PALM = abductArm([0.242, 0.406, -0.022]);
+export const FINGERTIP = abductArm([-0.244, 0.267, -0.026]);
 
 export interface ChimpMaterials {
   material: THREE.MeshStandardMaterial;

@@ -300,6 +300,13 @@ export interface CreatureLayer {
    * newer one the body has not started. Fills out (the caller's object, reused) and returns false when the animal is
    * not drawn. Reads only. */
   drawnAct?(id: number, out: DrawnAct): boolean;
+  /** Optional (the WebGPU scene, webgpu/tsl-chimp.ts): the row texture the bodies are skinned from, and the look and
+   * x-ray values this layer writes each frame, for a front end that draws the same meshes with its own materials. */
+  gpu?: {
+    rows: THREE.DataTexture;
+    look: ReturnType<typeof createChimpMaterials>['uniforms'];
+    xray: { uOpacity: { value: number }; uViewport: { value: THREE.Vector2 }; uBias: { value: number }; uLine: { value: THREE.Color }; uFillK: { value: number }; uLens: { value: THREE.Vector4 }; uLensAspect: { value: number } };
+  };
   dispose(): void;
 }
 
@@ -3956,5 +3963,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     return disposed ? 0 : writeGroundContacts(animList, proxies, ctx, out, max);
   }
   return { picks, update, getGroundContacts, setOverlayPass: selection.setOverlayPass, renderOverlay: selection.renderOverlay,
-    keptProxies: () => disposed || !snapshot.serial ? undefined : snapshot, getPosition, getScale, bendSources, keepClearCandidates, portrait, labelAt: labels.hitTest, nearestAt, drawnAct, dispose, debug } as CreatureLayer & { debug: typeof debug };
+    keptProxies: () => disposed || !snapshot.serial ? undefined : snapshot, getPosition, getScale, bendSources, keepClearCandidates, portrait, labelAt: labels.hitTest, nearestAt, drawnAct,
+    gpu: { rows: mats.texture, look: mats.uniforms, xray: xray.uniforms }, dispose, debug } as CreatureLayer & { debug: typeof debug };
 }
