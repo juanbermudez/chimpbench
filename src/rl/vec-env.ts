@@ -58,6 +58,7 @@ export interface PendingDecisionItem {
   worldIdx: number;
   chimpId: number;
   stage: 'kind' | 'target';
+  tick: number;
   timeH: number;
   isDay: boolean;
   numOptions: number;
@@ -213,7 +214,7 @@ interface WorldSlot {
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
 
-const V2_BASE_SWITCHES: Record<string, number> = {
+export const V2_BASE_SWITCHES: Record<string, number> = {
   observeV4: 1,
   observeV5: 1,
   menuParity: 1,
@@ -527,6 +528,7 @@ export class VectorizedChimpEnv {
       worldIdx: slot.worldIdx,
       chimpId: c.id,
       stage,
+      tick: slot.world.tick,
       timeH: slot.world.time,
       isDay: slot.world.environment.daylight >= 0.1,
       numOptions: req.options.length,

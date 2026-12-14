@@ -64,7 +64,7 @@ export function createSocial(parent: THREE.Object3D, ctx: CreatureContext) {
         vec3 col = mix(c * 0.85, c, edge);
         col = mix(col, vec3(0.02), outline * uMode);
         a = max(a, outline * uMode * 0.8);
-        // Model-controlled (GLiNER) animals: gold inner ring, brighter while a decision pulse plays.
+        // Model-controlled (D1) animals: gold inner ring, brighter while a decision pulse plays.
         float gold = vD.y * smoothstep(0.06, 0.0, abs(r - 0.62)) * (0.75 + 0.25 * vD.z);
         float pulseRing = vD.z * smoothstep(0.08, 0.0, abs(r - (0.4 + 0.55 * (1.0 - vD.z))));
         col = mix(col, uGold, clamp(gold + pulseRing, 0.0, 1.0));

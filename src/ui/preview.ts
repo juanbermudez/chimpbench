@@ -29,6 +29,32 @@ const deps: UiDeps = {
     world.stimuli.push(s); world.events.push({ time: world.time, kind: 'system', text: `Experiment: ${kind}`, actors: [], troopId: s.troopId, severity: 2 }); return s;
   },
   relationOf: syntheticRelation, newWorld() {}, setQuality() {}, guideUrl: '/about',
+  d1BaseUrl: () => 'http://127.0.0.1:8765',
+  async checkLocalD1() {
+    return { ready: true, phase: 'ready', device: 'mps', model: 'LiquidAI/d1-Omni-2B', identity: decider.identity };
+  },
+  async switchToLiveD1() {
+    decider.provider = 'd1';
+    decider.providerLabel = 'Local D1 (d1-Omni-2B + v11)';
+    decider.phase = 'ready';
+    decider.ready = true;
+    decider.pausedReason = '';
+    decider.replayFinished = false;
+    return { ready: true, phase: 'ready', device: 'mps', model: 'LiquidAI/d1-Omni-2B', identity: decider.identity };
+  },
+  async startReplay() {
+    decider.provider = 'replay';
+    decider.providerLabel = 'Saved D1 Replay (v11-hc3)';
+    decider.phase = 'ready';
+    decider.ready = true;
+    decider.pausedReason = '';
+    decider.replayFinished = false;
+    clock.playing = true;
+  },
+  async restartReplay() {
+    decider.replayFinished = false;
+    clock.playing = true;
+  },
 };
 const app = createApp(document.getElementById('app')!, deps);
 app.ready();

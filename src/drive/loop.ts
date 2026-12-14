@@ -3,25 +3,30 @@ import { readAnswer } from '../kernel/answer';
 import { newDecoder, type DecodeCall, type Decoder } from '../kernel/decoder';
 import { KernelError, type Kernel, type KernelAnswer, type KernelEnv, type KernelRequest } from '../kernel/types';
 import { applyDecision, tickWorld } from '../simulation';
-import { decisionContextError } from '../sim/context-check';
-import { loopTap, secondRequest, settleAnswer } from '../sim/decide';
-import { buildRequest } from '../sim/request';
+import { loopTap, settleAnswer } from '../sim/decide';
+import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
 import { hash01 } from '../sim/rng';
 import { index } from '../sim/state';
 import type { DecisionContext, World } from '../types';
 import { DriveLedger, type Owner } from './ledger';
 import { DRIVE_DECODE, DRIVE_MIN_AGE, isDrivenChimp, setMembership } from './world';
 
-// Pure population-wide lockstep loop with ZERO silent resolveByRules() fallbacks:
+// Pure population-wide lockstep loop on score-blind v2/v11 legal action menus with
+// ZERO silent resolveByRules() fallbacks:
 // - Every living chimp (minAge = 0 by default) has controller = 'model'.
-// - When options.length === 1 (and no multi-target Stage-2 choice exists),
-//   options[0] is applied directly via applyDecision() and recorded explicitly as
-//   'single-legal-option' — never routed through resolveByRules().
-// - On provider error, invalid answer, or engine rejection, pass() fails closed
+// - Uses buildLegalRequest(w, c, { phaseMenu: false, flat: false }) + legalTargetRequest().
+// - Single-legal-option moves apply directly via applyDecision() ('single-legal-option').
+// - On provider failure, invalid answer, or engine rejection, pass() fails closed
 //   by throwing KernelError and leaving unanswered chimps parked so the clock pauses.
 
-/** One call as the pass saw it: the request's context, the kernel's odds, its own pick, time and tokens. */
-export interface CallSeen { stage: 'kind' | 'target'; context: DecisionContext; probabilities: number[]; kernelIndex: number; ms: number; tokens: number | null }
+export interface CallSeen {
+  stage: 'kind' | 'target';
+  context: DecisionContext;
+  probabilities: number[];
+  kernelIndex: number;
+  ms: number;
+  tokens: number | null;
+}
 
 export interface DriveStepResult {
   chimpId: number;
@@ -33,17 +38,13 @@ export interface DriveStepResult {
   calls: number;
 }
 
-/** One settled ask of a pass, for traces and counts. */
 export interface Settled { result: DriveStepResult; calls: CallSeen[]; decoded: DecodeCall[] }
 export interface PassReport { settled: Settled[]; ms: number; calls: number }
 
 export interface DriveStats {
   passes: number; asks: number; byModel: number; singleOptions: number; calls: number; targetCalls: number; callMs: number;
-  /** The pass under way: chimps waiting at its start, calls made so far, the animal being asked (-1: none), how many
-   * have been asked so far, and when it began (Date.now()). */
   pass: { waiting: number; calls: number; asking: number; asked: number; started: number } | null;
   last: { ms: number; asks: number; calls: number } | null;
-  /** Why the pass under way waits for the worker ('' when it does not). */
   worker: string;
 }
 
@@ -125,35 +126,20 @@ export class DriveLoop {
       return answer;
     };
 
-    const decodeStep = this.decoder.step(w);
-    const applyDecode = (c: World['chimps'][number], req: KernelRequest, ans: KernelAnswer): KernelAnswer => {
-      const read = readAnswer(ans, req.options.length);
-      if (!read) return ans;
-      const idx = decodeStep(c, req, read);
-      return Number.isInteger(idx) && idx >= 0 && idx < req.options.length && idx !== read.index
-        ? { ...ans, index: idx, choice: `c${idx}` }
-        : ans;
-    };
-
     try {
       const settled: Settled[] = [];
-      // Process waiting living chimps sequentially in deterministic chimp order.
-      // Building each chimp's request right before asking ensures earlier chimps'
-      // applied actions (which may interrupt or bump decisionVersion of a partner
-      // in the same pass) are reflected immediately with zero stale refusals and
-      // zero resolveByRules() fallbacks.
       for (let round = 0; round < 6; round++) {
         const waitingList = w.chimps.filter(c => isDrivenChimp(c, this.minAge) && c.controller === 'model' && c.awaitingDecisionSince !== null);
         if (waitingList.length === 0) break;
 
         for (const c of waitingList) {
           if (!c.alive || c.controller !== 'model' || c.awaitingDecisionSince === null) continue;
-          const req = buildRequest(w, c);
+          const req = buildLegalRequest(w, c, { phaseMenu: false, flat: false });
           if (req.options.length === 0) {
             throw new KernelError(`No legal options available for ${c.name}`);
           }
           if (req.options.length === 1) {
-            const forcedSecond = secondRequest(w, req, { index: 0, choice: 'c0', probabilities: [1] });
+            const forcedSecond = legalTargetRequest(req, 0);
             if (!forcedSecond) {
               const ok = applyDecision(w, c.id, req.options[0], 'decide', req.context.version);
               if (!ok) throw new KernelError(`Engine rejected sole legal option for ${c.name}`);
@@ -168,20 +154,17 @@ export class DriveLoop {
               random: () => n++ === 0 ? drawUniform(w.seed, c.id, c.decisionVersion) : hash01(w.seed, c.id, c.decisionVersion, DRAW_SALT + n - 1),
               signal,
             };
-            const a2 = applyDecode(c, forcedSecond, await askOne(forcedSecond, env));
+            const a2 = await askOne(forcedSecond, env);
             const s = settleAnswer(w, c, forcedSecond, a2);
             if (s.refusal !== '') throw new KernelError(`Model answer refused for ${c.name} (${s.refusal})`);
             const result: DriveStepResult = { chimpId: c.id, kernel: kernel.id, by: 'kernel', index: s.index, request: req, second: forcedSecond, calls: 1 };
-            const decoded = this.decoder.settleCalls(w, { ...result, by: 'kernel', refusal: '', detail: '' });
-            settled.push({ result, calls: seen.get(c.id) ?? [], decoded });
+            settled.push({ result, calls: seen.get(c.id) ?? [], decoded: [] });
             seen.delete(c.id);
             this.stats.asks++; this.stats.byModel++;
             this.ledger.settledOne(c.id, 'model');
             continue;
           }
 
-          const ctxErr = decisionContextError(req.context);
-          if (ctxErr) throw new KernelError(`Invalid decision context for ${c.name}: ${ctxErr}`);
           let n = 0;
           const env: KernelEnv = {
             random: () => n++ === 0 ? drawUniform(w.seed, c.id, c.decisionVersion) : hash01(w.seed, c.id, c.decisionVersion, DRAW_SALT + n - 1),
@@ -189,13 +172,15 @@ export class DriveLoop {
           };
           let finalReq = req;
           let second: KernelRequest | undefined;
-          let answer = applyDecode(c, req, await askOne(req, env));
+          let answer = await askOne(req, env);
           let calls = 1;
-          const next = secondRequest(w, req, answer);
+          const read1 = readAnswer(answer, req.options.length);
+          if (!read1) throw new KernelError(`Invalid model answer for ${c.name}`);
+          const next = legalTargetRequest(req, read1.index);
           if (next) {
             second = next;
             finalReq = next;
-            answer = applyDecode(c, next, await askOne(next, env));
+            answer = await askOne(next, env);
             calls = 2;
           }
 
@@ -207,8 +192,7 @@ export class DriveLoop {
             chimpId: c.id, kernel: kernel.id, by: 'kernel', index: s.index,
             request: req, ...(second ? { second } : {}), calls,
           };
-          const decoded = this.decoder.settleCalls(w, { ...result, by: 'kernel', refusal: '', detail: '' });
-          settled.push({ result, calls: seen.get(c.id) ?? [], decoded });
+          settled.push({ result, calls: seen.get(c.id) ?? [], decoded: [] });
           seen.delete(c.id);
           this.stats.asks++; this.stats.byModel++;
           this.ledger.settledOne(c.id, 'model');

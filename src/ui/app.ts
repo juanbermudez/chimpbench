@@ -15,6 +15,7 @@ import { createSociety } from './society';
 import { createExperiments, EXPERIMENTS } from './interventions';
 import { createModelPanel } from './model-panel';
 import { createSettings } from './settings';
+import { createD1Onboarding, createD1SetupDialog } from './d1-setup';
 import { createRankTracker, type RankTracker } from './hierarchy';
 import { tracesFor } from './mind';
 import { toggleSound } from './sound';
@@ -49,6 +50,7 @@ export interface Ctx {
   /** Right sidebar: show a mode (opening the sidebar); toggleSide returns to Communities when the mode is already shown. */
   setSide(mode: RightMode): void; toggleSide(mode: RightMode): void;
   openSettings(): void;
+  openD1Setup(): void;
   fireExperiment(kind: InterventionKind): void;
   cycle(dir: 1 | -1): void;
   /** User-initiated speed change (ends the dawn prologue). */
@@ -140,12 +142,14 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     <div class="scalebar" role="img" hidden data-occluder><i class="sb-rule" aria-hidden="true"></i><span class="sb-label" aria-hidden="true"></span></div>
     <div class="fruitkey" role="note" aria-label="Key to the Food layer's map overlays" hidden data-occluder><span class="fk-fruit" hidden><i class="fk-d" aria-hidden="true"></i><span class="fk-fruit-text"></span></span><span class="fk-mem" hidden><i class="fk-d fk-hollow" aria-hidden="true"></i><span>tree <b class="fk-mem-name"></b> remembers</span></span><em>map overlay</em></div>
     <div class="prologue" hidden data-occluder><b>Dawn in Kibale</b><span>Fast-forwarding at 10 min/s until 07:15</span></div>
-    <div class="model-paused" role="status" aria-live="polite" hidden data-occluder><span class="mpb-dot" aria-hidden="true"></span><span class="mpb-text"><b data-k="mpb-title">Simulation paused</b><span data-k="mpb-detail"></span></span><button class="btn" data-act="banner-retry">Retry provider</button><button class="btn" data-act="banner-model">Model panel</button></div>
+    <div class="d1-onboard" hidden data-occluder></div>
+    <div class="model-paused" role="status" aria-live="polite" hidden data-occluder><span class="mpb-dot" aria-hidden="true"></span><span class="mpb-text"><b data-k="mpb-title">Local D1 paused</b><span data-k="mpb-detail"></span></span><button class="btn" data-act="banner-retry">Retry D1</button><button class="btn" data-act="banner-restart-replay" hidden>Restart replay</button><button class="btn btn-gold" data-act="banner-watch-replay">Watch D1 Replay</button><button class="btn" data-act="banner-d1-setup">Local D1 Setup</button></div>
     <div class="mobile-bar" data-occluder><button data-mobile="left" aria-pressed="false">${icon('history')}<span>Field log</span></button><button data-mobile="right" aria-pressed="false">${icon('users')}<span>Communities</span></button></div>
     <div class="toasts" aria-live="polite"></div>
     <div class="society" hidden data-occluder></div>
     <div class="wild" hidden data-occluder></div>
     <dialog class="settings glass" data-occluder></dialog>
+    <dialog class="d1-setup glass" aria-label="Download and connect Local D1" data-occluder></dialog>
     <dialog class="sims" aria-label="Simulations" data-occluder></dialog>
     <div class="loading" role="status"><span class="load-name">ChimpBench</span><span>Growing a living forest…</span></div>
   </div>`;
@@ -226,6 +230,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     },
     toggleSide(mode) { ctx.setSide(state.rightOpen && state.rightMode === mode ? 'communities' : mode); },
     openSettings() { settings.open(); },
+    openD1Setup() { d1Setup.open(); },
     setSpeed(id) { endPrologue(false); deps.setSpeed(id); if (!deps.clock.playing) deps.setPlaying(true); ctx.refresh(); },
     setChimpPanel(open) {
       state.chimpOpen = open;
@@ -347,6 +352,8 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
   const experiments = createExperiments(q('[data-pane="experiments"]'), ctx);
   const modelPanel = createModelPanel(q('[data-pane="model"]'), ctx);
   const settings = createSettings(q<HTMLDialogElement>('dialog.settings'), ctx);
+  const d1Setup = createD1SetupDialog(q<HTMLDialogElement>('dialog.d1-setup'), ctx);
+  const d1Onboarding = createD1Onboarding(q('.d1-onboard'), ctx);
   const sims = createSimulations(q<HTMLDialogElement>('dialog.sims'), ctx);
   // Camera views and Reset camera live in one menu at the start of the map card's control row; choices are handled
   // by the delegated click handler below (data-viewmode, data-act). Every [data-tip] control shares one tooltip.
@@ -543,6 +550,9 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     if (el.closest('[data-act="open-sidebar"]')) { ctx.setSidebar(true); return; }
     if (el.closest('[data-act="reset-camera"]')) { ctx.setView('rts'); deps.getScene()?.resetCamera(); return; }
     if (el.closest('[data-act="banner-retry"]')) { void deps.retryModel().then(() => ctx.refresh()); ctx.refresh(); return; }
+    if (el.closest('[data-act="banner-restart-replay"]')) { void deps.restartReplay?.().then(() => ctx.refresh()); return; }
+    if (el.closest('[data-act="banner-watch-replay"]')) { void (deps.startReplay ? deps.startReplay() : Promise.resolve(deps.setProvider?.('replay'))).then(() => ctx.refresh()); return; }
+    if (el.closest('[data-act="banner-d1-setup"]')) { ctx.openD1Setup(); return; }
     if (el.closest('[data-act="banner-model"]')) { ctx.setSide('model'); return; }
     if (el.closest('.tdrop [data-act="model"]')) { ctx.toggleTimePanel(false); ctx.toggleSide('model'); return; }
     if (el.closest('[data-act="collapse-sidebar"]')) { ctx.setSidebar(false); return; }
@@ -569,7 +579,7 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     const tgt = e.target instanceof HTMLElement ? e.target : document.body;
     // Ctrl/Cmd+S saves the simulation (streamed, no frame hitch) instead of the browser's "Save page".
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's' && sims.available) { e.preventDefault(); void sims.saveNow(); return; }
-    if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(tgt.tagName) || q<HTMLDialogElement>('dialog.settings').open || q<HTMLDialogElement>('dialog.sims').open) return;
+    if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(tgt.tagName) || q<HTMLDialogElement>('dialog.settings').open || q<HTMLDialogElement>('dialog.d1-setup').open || q<HTMLDialogElement>('dialog.sims').open) return;
     const k = e.key;
     // While the page "How close to the wild" is open, only its own keys, Escape, K and the clock's keys act.
     if (wildPage?.open && !(k === 'Escape' || k === ' ' || /^[1-9kK]$/.test(k))) return;
@@ -668,18 +678,31 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
   function syncPausedBanner() {
     const d = deps.decider;
     const el = q('.model-paused');
-    const detail = d.pausedReason || (!d.ready ? (d.lastError || d.status) : '');
-    const show = Boolean(detail) && state.view !== 'cinematic' && !state.society.open && !wildPage?.open;
-    const k = `${show}|${d.phase}|${detail}`;
+    const replayEnded = d.provider === 'replay' && d.replayFinished === true;
+    const detail = replayEnded
+      ? `Recorded v11-hc3 run complete (${d.replayProgress?.horizonDays ?? 1} day · ${(d.replayProgress?.totalDecisions ?? 0).toLocaleString()} D1 decisions). Restart replay or connect Local D1 for live open-ended simulation.`
+      : d.pausedReason || (!d.ready ? (d.lastError || d.status) : '');
+    const show = Boolean(detail) && !d1Onboarding.visible && state.view !== 'cinematic' && !state.society.open && !wildPage?.open;
+    const k = `${show}|${replayEnded}|${d.provider}|${d.phase}|${detail}`;
     if (k === bannerKey) return;
     bannerKey = k;
     el.hidden = !show;
+    el.dataset.kind = replayEnded ? 'replay-end' : 'paused';
     if (!show) return;
-    setText(q('[data-k="mpb-title"]'), d.phase === 'loading' ? 'Decision model loading · simulation paused' : 'Decision provider paused');
+    setText(q('[data-k="mpb-title"]'), replayEnded
+      ? 'Replay finished'
+      : d.phase === 'loading' ? 'Local D1 loading · simulation paused' : 'Local D1 paused');
     setText(q('[data-k="mpb-detail"]'), detail);
     const retryBtn = q<HTMLButtonElement>('[data-act="banner-retry"]');
+    const restartBtn = q<HTMLButtonElement>('[data-act="banner-restart-replay"]');
+    const watchBtn = q<HTMLButtonElement>('[data-act="banner-watch-replay"]');
+    const setupBtn = q<HTMLButtonElement>('[data-act="banner-d1-setup"]');
+    retryBtn.hidden = replayEnded || d.provider === 'replay';
     retryBtn.disabled = d.phase === 'loading';
-    setText(retryBtn, d.phase === 'loading' ? 'Loading…' : d.provider === 'browser' ? 'Load model' : 'Retry provider');
+    setText(retryBtn, d.phase === 'loading' ? 'Loading…' : 'Retry D1');
+    restartBtn.hidden = !replayEnded;
+    watchBtn.hidden = replayEnded || d.provider === 'replay';
+    setText(setupBtn, replayEnded ? 'Connect Local D1' : 'Local D1 Setup');
   }
   // "Following …" over the forest while the camera follows an animal (read from the scene each frame, written on change).
   let followShown = -2;
@@ -779,6 +802,9 @@ export function createApp(root: HTMLElement, deps: UiDeps) {
     /** Startup resume: apply saved view state before the first frame (no prologue for a resumed world). */
     restoreUi(ui: Record<string, unknown> | null) { resumed = true; if (ui) applyUi(ui); syncDock(); syncPanels(); },
     worldReplaced,
+    showStartupChoice(url: string) { d1Onboarding.show(url); syncPausedBanner(); },
+    hideStartupChoice() { d1Onboarding.hide(); syncPausedBanner(); },
+    openD1Setup() { d1Setup.open(); },
     showError(message: string) { q('.loading').innerHTML = `<div class="error-state">${icon('info')}<h2>The 3D forest could not start.</h2><p>${esc(message)}</p><p>The panels still work: use a browser with WebGL 2 and hardware acceleration for the forest view.</p></div>`; q('.loading').classList.add('error'); update(true); },
   };
 }

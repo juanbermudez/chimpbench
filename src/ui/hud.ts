@@ -8,20 +8,25 @@ import { presetLabel } from './timebar';
 import { TICK_SECONDS } from '../simulation';
 import { lockstepSlot, passProgressText, populationSummary } from './who-decides';
 
-// Menu bar: brand · simulation · clock control · population model status · time · weather · population |
+// Menu bar: brand · simulation · clock control · D1 / Replay mode pill · time · weather · population |
 // sound · panels · settings · guide.
 
 export function modelChipState(ctx: Ctx): { tone: string; text: string } {
   const d = ctx.deps.decider;
-  if (!d.ready) {
-    if (d.phase === 'loading') return { tone: 'loading', text: 'Model loading' };
-    return { tone: 'warn', text: d.phase === 'unavailable' ? 'Model offline' : 'Model paused' };
+  const w = ctx.world();
+  if (d.provider === 'replay') {
+    if (d.replayFinished) return { tone: 'warn', text: `Recorded D1 Replay · Day ${w.day} ended` };
+    if (!d.ready) return { tone: d.phase === 'loading' ? 'loading' : 'warn', text: d.phase === 'loading' ? 'Loading D1 Replay…' : 'Replay unavailable' };
+    return { tone: 'replay', text: `Recorded D1 Replay · Day ${w.day}` };
   }
-  if (d.pausedReason) return { tone: 'warn', text: 'Model paused' };
-  if (d.pass && d.pass.total > 0) return { tone: 'wait', text: `Asking ${Math.min(d.pass.completed + 1, d.pass.total)} of ${d.pass.total}` };
-  if (ctx.deps.clock.blockedByModel) return { tone: 'wait', text: 'Awaiting model' };
-  const label = d.identity?.adapter ?? (d.provider === 'jev' ? 'Jev' : d.provider === 'r15' ? 'R15' : 'GLiNER');
-  return { tone: d.busy ? 'busy' : 'ok', text: `${label} · lockstep` };
+  if (!d.ready) {
+    if (d.phase === 'loading') return { tone: 'loading', text: 'Local D1 loading' };
+    return { tone: 'warn', text: d.phase === 'unavailable' ? 'Local D1 offline' : 'Local D1 paused' };
+  }
+  if (d.pausedReason) return { tone: 'warn', text: 'Local D1 paused' };
+  if (d.pass && d.pass.total > 0) return { tone: 'wait', text: `D1 pass · ${Math.min(d.pass.completed + 1, d.pass.total)}/${d.pass.total}` };
+  if (ctx.deps.clock.blockedByModel) return { tone: 'wait', text: 'Awaiting D1' };
+  return { tone: d.busy ? 'busy' : 'ok', text: 'Live D1 · d1-Omni-2B + v11' };
 }
 
 export function createHud(root: HTMLElement, ctx: Ctx) {
@@ -38,12 +43,16 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
   <div class="bar-sep" data-sim></div>
   <div class="bar-group bar-clockctl">
     <button class="tc-play" data-k="play" aria-keyshortcuts="Space" aria-label="Pause (Space)" title="Play / pause (Space)">${icon('pause')}</button>
-    <button class="tc-rate" data-act="time" aria-haspopup="dialog" aria-expanded="false" aria-controls="time-drop" title="Time controls and decision model (speeds 1–${ctx.deps.speedPresets.length})">
+    <button class="tc-rate" data-act="time" aria-haspopup="dialog" aria-expanded="false" aria-controls="time-drop" title="Time controls and D1 status (speeds 1–${ctx.deps.speedPresets.length})">
       <span class="tc-text"><span class="tc-speed" data-k="speed">1 min/s</span><span class="tc-achieved" data-k="achieved">—</span></span>${icon('chevron')}
     </button>
   </div>
   <div class="bar-group bar-who" data-who>
-    <button class="who-chip" data-act="who" aria-label="Decision model status: open the Model panel (M)"><span class="who-k" data-k="whok">Population model · lockstep</span><span class="who-v" data-k="who">—</span></button>
+    <button class="who-chip" data-act="who" aria-label="D1 decision mode: open the Model panel (M)">
+      <span class="who-k" data-k="whok">Live D1 · d1-Omni-2B + v11</span>
+      <span class="who-v" data-k="who">—</span>
+    </button>
+    <button class="who-switch" data-act="switch-live-d1" hidden title="Download and connect your local d1-Omni-2B server">Switch to Live D1</button>
   </div>
   <div class="bar-group bar-time" role="group" aria-label="Ecological time">
     <span class="clock-big" data-k="time" aria-live="off">08:00</span>
@@ -77,8 +86,12 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
   const weatherEl = root.querySelector<HTMLElement>('.weather')!;
   el.play.onclick = () => { ctx.deps.setPlaying(!ctx.deps.clock.playing); ctx.refresh(); };
   root.querySelector<HTMLButtonElement>('[data-act="time"]')!.onclick = () => ctx.toggleTimePanel();
-  const whoGroup = root.querySelector<HTMLElement>('[data-who]')!, whoBtn = root.querySelector<HTMLButtonElement>('[data-act="who"]')!, whoText = k('who'), whoKey = k('whok');
+  const whoGroup = root.querySelector<HTMLElement>('[data-who]')!;
+  const whoBtn = root.querySelector<HTMLButtonElement>('[data-act="who"]')!;
+  const switchBtn = root.querySelector<HTMLButtonElement>('[data-act="switch-live-d1"]')!;
+  const whoText = k('who'), whoKey = k('whok');
   whoBtn.onclick = () => ctx.setSide('model');
+  switchBtn.onclick = () => ctx.openD1Setup();
   root.querySelector<HTMLButtonElement>('[data-act="experiments"]')!.onclick = () => ctx.toggleSide('experiments');
   root.querySelector<HTMLButtonElement>('[data-act="society"]')!.onclick = () => ctx.toggleSide('society');
   root.querySelector<HTMLButtonElement>('[data-act="settings"]')!.onclick = () => ctx.openSettings();
@@ -138,16 +151,33 @@ export function createHud(root: HTMLElement, ctx: Ctx) {
       set(el.achieved, slot.text);
       attr(clockCtl, 'data-state', slot.state);
 
-      // Population-wide model chip in top bar
+      // Always-visible Live D1 vs Recorded D1 Replay mode pill
+      const isReplay = d.provider === 'replay';
       const paused = !d.ready || Boolean(d.pausedReason);
       const passLine = passProgressText(d);
-      set(whoKey, paused ? 'Decision provider paused' : `${d.providerLabel ?? d.provider ?? 'Model'} · lockstep`);
-      set(whoText, paused ? (d.phase === 'loading' ? 'Loading model…' : 'Paused · reconnect (M)') : (passLine || `${pop.controlled}/${pop.living} on model`));
-      attr(whoGroup, 'data-tone', paused ? 'warn' : d.dry ? 'dry' : 'ok');
+
+      if (isReplay) {
+        set(whoKey, `Recorded D1 Replay · Day ${w.day}`);
+        set(whoText, d.replayFinished ? 'Replay finished · restart or switch' : `v11-hc3 · ${pop.controlled}/${pop.living} chimps`);
+        attr(whoGroup, 'data-tone', d.replayFinished ? 'warn' : 'replay');
+        attr(whoGroup, 'data-mode', 'replay');
+        switchBtn.hidden = false;
+      } else {
+        set(whoKey, paused ? 'Local D1 paused' : 'Live D1 · d1-Omni-2B + v11');
+        set(whoText, paused
+          ? (d.phase === 'loading' ? 'Loading D1 weights…' : 'Offline · Setup or Replay')
+          : (passLine || `${pop.controlled}/${pop.living} chimps`));
+        attr(whoGroup, 'data-tone', paused ? 'warn' : 'ok');
+        attr(whoGroup, 'data-mode', 'd1');
+        switchBtn.hidden = true;
+      }
+
       attr(whoBtn, 'title', [
-        `Population-wide model control: ${pop.controlled} / ${pop.living} living chimps (lockstep)`,
-        `Provider: ${d.providerLabel ?? d.provider ?? ''} (${d.identity?.adapter ?? d.model})`,
-        d.latencyMs !== null ? `Last latency: ${Math.round(d.latencyMs)} ms` : '',
+        isReplay
+          ? `Recorded D1 Replay: deterministic playback of v11-hc3 (Seed ${w.seed}, Day ${w.day})`
+          : `Live Local D1: ${d.identity?.model ?? d.model} (${d.identity?.adapter ?? 'v11'})`,
+        `Population lockstep: ${pop.controlled} / ${pop.living} living chimps (0 rules fallbacks)`,
+        !isReplay && d.latencyMs !== null ? `Last latency: ${Math.round(d.latencyMs)} ms` : '',
         passLine,
         d.pausedReason || d.lastError ? `Status: ${d.pausedReason || d.lastError}` : '',
       ].filter(Boolean).join('\n'));

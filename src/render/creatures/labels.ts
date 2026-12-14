@@ -1,6 +1,6 @@
 // DOM label overlay: name, community colour chip, rank badge ("α" replaces a
 // 3D crown, "#3"), and — only for the focal animal's party and the hovered
-// animal — the current action and call. Model-controlled (GLiNER) animals get
+// animal — the current action and call. Model-controlled (D1) animals get
 // a gold spark icon, and their label pulses gold when a model decision lands. Party banners mark
 // each fission-fusion party in the RTS view. Labels avoid UI panels marked
 // [data-occluder] and are decluttered by priority.

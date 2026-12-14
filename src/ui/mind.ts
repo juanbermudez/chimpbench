@@ -1,4 +1,3 @@
-import { r15Packet } from '../providers/packet';
 import type { Ctx } from './app';
 import type { Chimp, SocialPercept, World } from '../types';
 import type { DecisionTraceView } from './contracts';
@@ -7,9 +6,10 @@ import { actionLabel, actionVerb, cap, esc, hhmm, pct, RELATION_LABEL, relationC
 import { alphaBadge, bar, empty } from './parts';
 import { belowTopNote, cardFromChimp, cardFromTrace, modelEngine, targetName, traceIsCurrent, type DecisionCard, type OptionRow } from './mind-card';
 
-// Mind tab: the decision made visible for every living chimp in pure population-wide
-// lockstep mode. Shows the pick over runners-up, offered options, percept packet,
-// and trace history (either model choices or forced single-legal-option moves).
+// Mind tab: makes every living chimp's d1-Omni-2B + LadybugDB v11 decisions visible,
+// displaying choice probabilities, two-stage activity/target breakdown, LadybugDB
+// memory notes, bio-plasticity readouts, local percepts, and trace history in both
+// Live D1 and Recorded D1 Replay modes.
 
 export { targetName };
 
@@ -27,23 +27,35 @@ const rowValue = (r: OptionRow, by: DecisionCard['by']) => by === 'probability' 
 function decisionLine(card: DecisionCard): string {
   const alt = card.over.map(r => `<span class="dl-alt">${rowLabel(r)} <em class="mono">${rowValue(r, card.by)}</em></span>`).join('');
   const rest = (word: string) => `<span class="dl-rest"><span class="dl-over">${word}</span>${alt}</span>`;
-  const head = card.pick ? `<span class="dl-main"><b class="dl-pick">${rowLabel(card.pick)}</b><em class="mono dl-val">${rowValue(card.pick, card.by)}</em></span>${alt ? rest(card.beaten ? 'scored below' : 'over') : ''}`
-    : card.waiting ? `<span class="dl-main"><b class="dl-pick">${esc(actionVerb(card.action))}</b></span>${rest('until the model answers · asked about')}`
+  const head = card.pick ? `<span class="dl-main"><b class="dl-pick">${rowLabel(card.pick)}</b><em class="mono dl-val">${rowValue(card.pick, card.by)}</em></span>${alt ? rest(card.beaten ? 'sampled below' : 'over') : ''}`
+    : card.waiting ? `<span class="dl-main"><b class="dl-pick">${esc(actionVerb(card.action))}</b></span>${rest('waiting on D1 · legal menu')}`
     : `<span class="dl-main"><b class="dl-pick">${esc(actionVerb(card.action))}</b></span>${card.offMenu ? '<span class="dl-rest"><span class="dl-over">not among the options weighed</span></span>' : ''}`;
   return `<p class="dline">${head}</p>${card.reason ? `<p class="dwhy">${esc(card.reason)}</p>` : ''}`;
 }
 
 function optionsList(card: DecisionCard): string {
   const model = card.by === 'probability';
-  return `<div class="opts ${model ? 'by-model' : 'by-rules one'}" role="table" aria-label="Options weighed">
-    <div class="opt head" role="row"><span role="columnheader">Option</span><span role="columnheader" title="Internal option salience weight, uncalibrated">Salience</span>${model ? '<span role="columnheader" title="Model softmax probabilities over the offered legal options">Model</span>' : ''}</div>
+  return `<div class="opts ${model ? 'by-model' : 'by-rules one'}" role="table" aria-label="Legal options weighed">
+    <div class="opt head" role="row"><span role="columnheader">Option</span><span role="columnheader" title="Internal option salience weight, never sent to D1">Salience</span>${model ? '<span role="columnheader" title="d1-Omni-2B softmax probability over the score-blind legal menu">D1 Prob</span>' : ''}</div>
     ${card.options.map(r => `<div class="opt ${r.chosen ? 'chosen' : ''}" role="row">
-        <span class="opt-name" role="cell"><span class="opt-marks">${r.chosen ? `<i class="mk-model" title="${card.kind === 'live' ? 'Under way' : model ? 'Model pick' : 'Single legal option'}">●</i>` : ''}</span>${rowLabel(r)}</span>
+        <span class="opt-name" role="cell"><span class="opt-marks">${r.chosen ? `<i class="mk-model" title="${card.kind === 'live' ? 'Under way' : model ? 'D1 pick' : 'Single legal option'}">●</i>` : ''}</span>${rowLabel(r)}</span>
         <span class="opt-val" role="cell">${bar(r.bar, 'rules')}<b class="mono">${r.score.toFixed(2)}</b></span>
         ${model ? `<span class="opt-val" role="cell">${bar(r.probability ?? 0, 'model')}<b class="mono">${((r.probability ?? 0) * 100).toFixed(0)}%</b></span>` : ''}
         ${r.reason ? `<span class="opt-why" role="cell">${esc(r.reason)}</span>` : ''}
       </div>`).join('')}
   </div>`;
+}
+
+function ladybugMemoryHtml(tr: DecisionTraceView): string {
+  const mem = tr.memorySummary || tr.graphMem || '';
+  const bio = tr.bioState;
+  const stages = tr.stageCalls && tr.stageCalls.length > 1 ? tr.stageCalls : null;
+  if (!mem && !bio && !stages) return '';
+  return `<section class="d1-mem-box" aria-label="LadybugDB memory and D1 stages">
+    ${stages ? `<div class="d1-stages"><span class="eyebrow">Two-stage D1 pick</span><ol>${stages.map(s => `<li><b>${s.stage === 'kind' ? 'Activity' : 'Target'}:</b> ${esc(s.label)} <span class="mono muted">${Math.round(s.probability * 100)}%</span></li>`).join('')}</ol></div>` : ''}
+    ${mem ? `<div class="d1-mem-line"><span class="eyebrow">${icon('brain')}LadybugDB memory</span><p class="mono">${esc(mem)}</p></div>` : ''}
+    ${bio ? `<div class="d1-bio-row mono muted"><span>PFC ${Math.round(bio.pfcWeight * 100)}%</span><span>Amyg ${Math.round(bio.gAmyg * 100)}%</span><span>Load ${bio.allostaticLoad.toFixed(2)}</span><span>DA ${bio.daPhasic >= 0 ? '+' : ''}${bio.daPhasic.toFixed(2)}</span></div>` : ''}
+  </section>`;
 }
 
 function contextHtml(world: World, tr: DecisionTraceView): string {
@@ -107,14 +119,14 @@ function storyStrip(ctx: Ctx, tr: DecisionTraceView): string {
   const p = !single ? tr.probabilities[tr.choiceIndex] : undefined;
   const top = tr.options.map((o, i) => ({ o, v: !single && tr.probabilities.length === tr.options.length ? tr.probabilities[i] : o.score })).sort((a, b) => b.v - a.v).slice(0, 3).map(x => actionLabel(x.o.action).toLowerCase());
   const applied = single ? { cls: 'ok', head: 'Applied directly', sub: 'single legal option (no choice)' }
-    : tr.applied ? (tr.note?.includes('applied to newer state') ? { cls: 'rev', head: 'Applied · revalidated', sub: tr.note } : { cls: 'ok', head: 'Applied fresh', sub: 'same state the model saw' })
+    : tr.applied ? (tr.note?.includes('applied to newer state') ? { cls: 'rev', head: 'Applied · revalidated', sub: tr.note } : { cls: 'ok', head: tr.provider === 'replay' ? 'Replayed deterministically' : 'Applied fresh', sub: tr.provider === 'replay' ? 'recorded v11-hc3 decision' : 'same state D1 saw' })
     : { cls: 'bad', head: 'Not applied', sub: tr.discardedReason || 'provider paused or stale' };
   const arrow = `<li class="st-arrow" aria-hidden="true">${icon('chevronR')}</li>`;
   return `<ol class="story" aria-label="Decision loop, step by step">
     <li class="st st-saw"><span class="st-k">Saw</span><span class="saw">${sawFacts(tr).map(f => `<b>${esc(f)}</b>`).join('')}</span></li>
     <li class="st"><span class="st-k">Options</span><b class="st-v">${tr.options.length}</b><span class="st-s">${esc(top.join(' · '))}</span></li>${arrow}
-    <li class="st st-pick"><span class="st-k" title="${single ? 'Only one legal option existed' : esc(modelEngine(tr.model, tr.provider).label)}">${single ? 'Sole option' : 'Model pick'}</span><b class="st-v">${pickLabel(w, tr, tr.choiceIndex)}${p !== undefined ? ` <em class="mono">${(p * 100).toFixed(0)}%</em>` : ''}</b><span class="st-s">${single ? 'no model call needed' : tr.provider ? esc(tr.provider) : 'lockstep'}</span></li>${arrow}
-    <li class="st st-app ${applied.cls}"><span class="st-k">Outcome</span><b class="st-v">${applied.head}</b><span class="st-s">${esc(applied.sub)}${!single ? ` · ${Math.round(tr.latencyMs)} ms` : ''}</span></li>
+    <li class="st st-pick"><span class="st-k" title="${single ? 'Only one legal option existed' : esc(modelEngine(tr.model, tr.provider).label)}">${single ? 'Sole option' : tr.provider === 'replay' ? 'Replay pick' : 'D1 pick'}</span><b class="st-v">${pickLabel(w, tr, tr.choiceIndex)}${p !== undefined ? ` <em class="mono">${(p * 100).toFixed(0)}%</em>` : ''}</b><span class="st-s">${single ? 'no model call needed' : tr.provider === 'replay' ? 'v11-hc3 replay' : 'd1-Omni-2B + v11'}</span></li>${arrow}
+    <li class="st st-app ${applied.cls}"><span class="st-k">Outcome</span><b class="st-v">${applied.head}</b><span class="st-s">${esc(applied.sub)}${!single && tr.provider !== 'replay' ? ` · ${Math.round(tr.latencyMs)} ms` : ''}</span></li>
   </ol>`;
 }
 
@@ -125,16 +137,13 @@ export function traceCard(ctx: Ctx, tr: DecisionTraceView, pinned: boolean, badg
   return `<article class="trace ${pinned ? 'pinned' : ''}">
     <header class="trace-head"><h3 class="eyebrow">${pinned ? 'Pinned decision' : 'Latest decision'}</h3><b class="mono">${stamp(w, tr.time)}</b>${whoChip(card)}${badge}</header>
     ${decisionLine(card)}
-    ${tr.resourceCalls?.length ? `<section class="r15-choices"><h4 class="eyebrow">Activity and target choices</h4><ol>${tr.resourceCalls.map(call => {
-      const labels = r15Packet(call.context).questions.action.criteria;
-      return `<li><b>${call.stage === 'kind' ? 'Activity' : 'Target'}: ${esc(labels[`c${call.choiceIndex}`] ?? 'No valid choice')}</b><span class="mono muted"> · ${Math.round((call.probabilities[call.choiceIndex] ?? 0) * 100)}% · sampled</span></li>`;
-    }).join('')}</ol><p class="subtle">${tr.applied ? 'Applied' : `Not applied: ${esc(tr.discardedReason || 'waiting')}`} · ${esc(tr.identity?.adapter ?? 'R15')} · <span class="mono" title="${esc(tr.identity?.sha256 ?? '')}">${esc(tr.identity?.sha256.slice(0, 12) ?? '')}</span></p></section>` : ''}
+    ${ladybugMemoryHtml(tr)}
     ${single ? `<p class="dnote">${esc(card.engine.note)}</p>` : ''}
-    <h4 class="eyebrow opts-title ${single ? 'by-rules' : ''}">Options offered <span class="muted">${card.options.length} · <i class="mk-model">●</i> chosen</span></h4>
+    <h4 class="eyebrow opts-title ${single ? 'by-rules' : ''}">Legal options offered <span class="muted">${card.options.length} · <i class="mk-model">●</i> chosen</span></h4>
     ${optionsList(card)}
     ${storyStrip(ctx, tr)}
-    <p class="trace-cost mono">${!single ? `${Math.round(tr.latencyMs)} ms · ${tr.inputTokens} input tokens · ` : 'single legal option · '}${tr.options.length} option${tr.options.length === 1 ? '' : 's'} · v${tr.context.version}</p>
-    <details class="ctx-wrap" data-keep="ctx"><summary>${icon('eye')}What ${esc(tr.chimpName)} perceived <span class="muted">the local percept sent to the model</span></summary>${contextHtml(w, tr)}</details>
+    <p class="trace-cost mono">${!single ? `${tr.provider === 'replay' ? 'replay' : `${Math.round(tr.latencyMs)} ms`} · ${tr.inputTokens} chimp-v2 tokens · ` : 'single legal option · '}${tr.options.length} option${tr.options.length === 1 ? '' : 's'} · v${tr.context.version}</p>
+    <details class="ctx-wrap" data-keep="ctx"><summary>${icon('eye')}What ${esc(tr.chimpName)} perceived <span class="muted">the local percept sent to D1</span></summary>${contextHtml(w, tr)}</details>
   </article>`;
 }
 
@@ -160,7 +169,7 @@ function shiftCard(ctx: Ctx, c: Chimp, traces: DecisionTraceView[]): string {
   return `<section class="shift ${after ? (changed ? 'changed' : 'held') : 'waiting'}" aria-live="polite">
     <header>${icon('flask')}<span><b>${esc(m.label)}</b><i class="mono">Fired ${stamp(w, m.time)}</i></span><button class="icon-btn sm" data-act="clear-exp" aria-label="Dismiss experiment card">${icon('close')}</button></header>
     <div class="shift-row"><div><span class="eyebrow">Before</span><b>${lbl(before)}</b></div><span class="shift-arrow">${icon('chevronR')}</span><div><span class="eyebrow">After</span><b>${after ? lbl(after) : '<span class="pulse">Awaiting the next decision point…</span>'}</b></div></div>
-    ${after ? `<p class="subtle">${changed ? `The choice changed after the perturbation (${after.source === 'single-legal-option' ? 'single legal option' : 'model'}).` : `Same choice after the perturbation (${after.source === 'single-legal-option' ? 'single legal option' : 'model'}).`} Compare the percept below with the earlier trace in History.</p>` : ''}
+    ${after ? `<p class="subtle">${changed ? `The choice changed after the perturbation (${after.source === 'single-legal-option' ? 'single legal option' : 'D1'}).` : `Same choice after the perturbation (${after.source === 'single-legal-option' ? 'single legal option' : 'D1'}).`} Compare the percept below with the earlier trace in History.</p>` : ''}
   </section>`;
 }
 
@@ -172,9 +181,14 @@ export function mindHtml(ctx: Ctx, c: Chimp): string {
   const shown = pinned ?? current;
   const inflight = d.inflightChimpId === c.id;
   const waiting = c.awaitingDecisionSince !== null && c.awaitingDecisionSince !== undefined;
-  const paused = !d.ready || Boolean(d.pausedReason);
-  const stateLabel = !c.alive ? 'deceased' : paused ? (d.phase === 'loading' ? 'loading' : 'paused') : inflight ? '<span class="pulse">deciding</span>' : waiting ? '<span class="pulse">waiting</span>' : 'lockstep';
-  const badge = `<span class="mctl" title="Every living chimpanzee is controlled by the decision model in lockstep"><span>Model <i>· ${stateLabel}</i></span></span>`;
+  const paused = !d.ready || Boolean(d.pausedReason) || Boolean(d.replayFinished);
+  const stateLabel = !c.alive ? 'deceased'
+    : d.replayFinished ? 'replay ended'
+    : paused ? (d.phase === 'loading' ? 'loading' : 'paused')
+    : inflight ? '<span class="pulse">deciding</span>'
+    : waiting ? '<span class="pulse">waiting</span>'
+    : d.provider === 'replay' ? 'replay' : 'live D1';
+  const badge = `<span class="mctl" title="Every living chimpanzee is controlled by d1-Omni-2B + LadybugDB v11 in lockstep"><span>D1 <i>· ${stateLabel}</i></span></span>`;
   return `<div class="mind">
     ${shiftCard(ctx, c, traces)}
     ${shown ? traceCard(ctx, shown, !!pinned, badge) : c.alive ? liveCard(ctx, c, badge) : `<header class="trace-head"><h3 class="eyebrow">Latest decision</h3><span class="muted">none</span>${badge}</header>${empty('No decision on record', `${esc(c.name)} has died; nothing is weighed any more.`, 'brain')}`}
@@ -183,19 +197,19 @@ export function mindHtml(ctx: Ctx, c: Chimp): string {
         const single = t.source === 'single-legal-option';
         return `<li><button class="h-row ${t === shown ? 'on' : ''}" data-trace="${esc(t.id)}" aria-pressed="${t === shown}">
           <span class="mono">${stamp(w, t.time).replace(/^D\d+ /, '')}</span>
-          <span class="h-pick"><b>${esc(actionLabel(t.options[t.choiceIndex]?.action ?? 'rest'))}</b>${single ? '<i>single legal option</i>' : ''}</span>
-          <span class="h-flag ${t.applied ? 'same' : 'fb'}" title="${single ? 'Single legal option applied directly' : t.applied ? 'Model choice applied' : esc(t.discardedReason || 'Not applied')}"></span>
-          <span class="mono muted">${single ? '1 opt' : `${Math.round(t.latencyMs)}ms`}</span></button></li>`;
+          <span class="h-pick"><b>${esc(actionLabel(t.options[t.choiceIndex]?.action ?? 'rest'))}</b>${single ? '<i>single legal option</i>' : t.memorySummary ? `<i>${esc(t.memorySummary.slice(0, 38))}</i>` : ''}</span>
+          <span class="h-flag ${t.applied ? 'same' : 'fb'}" title="${single ? 'Single legal option applied directly' : t.applied ? 'D1 choice applied' : esc(t.discardedReason || 'Not applied')}"></span>
+          <span class="mono muted">${single ? '1 opt' : t.provider === 'replay' ? `${Math.round((t.probabilities[t.choiceIndex] ?? 0) * 100)}%` : `${Math.round(t.latencyMs)}ms`}</span></button></li>`;
       }).join('')}</ol></section>` : ''}
-    <p class="honest">Every living chimpanzee decides through the active model provider in lockstep. Probabilities are softmax scores over the legal options offered at each decision point; forced single-legal-option moves are applied directly.</p>
+    <p class="honest">Every living chimpanzee decides through d1-Omni-2B + LadybugDB v11 in pure population lockstep (zero rules fallback). Probabilities are D1 softmax scores over the score-blind legal menu; forced single-legal-option moves are applied directly.</p>
   </div>`;
 }
 
 export function mindKey(ctx: Ctx, c: Chimp): string {
   const d = ctx.deps.decider, traces = tracesFor(ctx, c.id), last = traces.at(-1), w = ctx.world();
   return [
-    c.id, c.controller, c.alive, d.ready, d.phase, d.pausedReason, traces.length, last?.id, last?.applied, ctx.state.pinnedTraceId,
-    ctx.state.experiment?.time, c.awaitingDecisionSince === null ? '-' : Math.floor((w.time - c.awaitingDecisionSince) * 60), d.inflightChimpId === c.id,
-    c.decisionVersion, c.action, c.targetId, c.reason, c.candidates?.length ?? 0, c.candidates?.[0]?.score ?? '', c.decisionSource,
+    c.id, c.controller, c.alive, d.provider, d.ready, d.phase, d.pausedReason, d.replayFinished, traces.length, last?.id, last?.applied, last?.memorySummary,
+    ctx.state.pinnedTraceId, ctx.state.experiment?.time, c.awaitingDecisionSince === null ? '-' : Math.floor((w.time - c.awaitingDecisionSince) * 60),
+    d.inflightChimpId === c.id, c.decisionVersion, c.action, c.targetId, c.reason, c.candidates?.length ?? 0, c.candidates?.[0]?.score ?? '', c.decisionSource,
   ].join('|');
 }

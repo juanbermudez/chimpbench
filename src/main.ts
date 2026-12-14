@@ -1,16 +1,21 @@
 import './style.css';
 import { AchievedRate } from './drive/app';
-import { burnIn, createDriveWorld, driveSeedRefusal, DRIVE_SWITCHES } from './drive/world';
+import { burnIn, d1ParamsHash, d1WorldParams } from './drive/world';
 import { applyIntervention, createWorld, relationOf, relationshipOf, tickWorld, type Profile } from './simulation';
 import { createScene, type Scene } from './scene';
 import { advance, createClock, frameBudget, SPEED_PRESETS, setSpeed, subTick } from './clock';
 import {
-  cancelDecisionRequests, clearPause, createDecisionController, enforcePopulationModel,
-  isBlocking, providerProblem, pumpDecisions, refreshDecideStatus, setDecisionProvider, startLocalModel,
+  activeProvider, cancelDecisionRequests, clearPause, createDecisionController, enforcePopulationModel,
+  isBlocking, observeDecisionTick, providerProblem, pumpDecisions, refreshDecideStatus,
+  resetDecisionProvider, setDecisionProvider, startLocalModel,
 } from './decision';
-import { DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection, isProviderId } from './providers/config';
+import {
+  DEFAULT_PROVIDER_CONFIG, isProviderId, parseProviderConfig, providerSelection, validateEndpoint,
+} from './providers/config';
 import { createProvider } from './providers';
-import { createModelLoader } from './ui/model-loader';
+import { d1Provider } from './providers/http';
+import type { ReplayDecisionProvider } from './providers/replay';
+import type { ProviderId, ProviderStatus } from './providers/types';
 import { createApp, defaultSelection } from './ui/app';
 import type { OlderParamsView, PersistenceView } from './ui/contracts';
 import type { SceneAPI, World } from './types';
@@ -25,16 +30,18 @@ import {
 } from './persist/envelope';
 import { createPersistence, type OpenResult } from './persist/controller';
 
-// Composition root: world + clock + pure population-wide lockstep decision loop
-// + scene + UI + saved simulations. Every living chimpanzee is controlled by the
-// active decision provider in lockstep; if the provider is unready, disconnected,
-// or fails, the clock pauses fail-closed (never silently falling back to rules).
+// Composition root: world + clock + pure population-wide D1 v11 lockstep decision loop
+// + scene + UI + saved simulations. Every living chimpanzee (minAge = 0) runs exclusively
+// on `LiquidAI/d1-Omni-2B + LadybugDB v11` (either Live Local D1 or deterministic Saved D1
+// Replay). Zero rules fallbacks: if Live D1 disconnects or errors, the clock pauses fail-closed.
+
+const STORAGE_D1_URL_KEY = 'mgogo.d1-url';
+const STORAGE_PROVIDER_KEY = 'mgogo.decision-provider';
 
 const params = new URLSearchParams(location.search);
 perf.on = params.get('perf') === '1' || params.get('perf') === 'gpu';
 perf.gpu = params.get('perf') === 'gpu';
 const debugSeed = Number(params.get('seed') ?? 48), debugPop = Number(params.get('pop') ?? 0);
-// Optional explicit burn-in days via ?burnin=N (default 0: zero rules burn-in, pure model from tick 0).
 const burnInDays = Math.max(0, Math.min(30, Math.round(Number(params.get('burnin') ?? 0)) || 0));
 const APP_PROFILE: Profile = 'field';
 const profileParam = params.get('profile');
@@ -44,7 +51,7 @@ const profileOf = (w: World): Profile => w.size > 1000 ? 'field' : 'compressed';
 
 let world!: World;
 const clock = createClock();
-// Start paused until provider readiness is confirmed (fail-closed).
+// Fail-closed: always start paused until Live D1 or Saved Replay readiness is confirmed.
 clock.playing = false;
 
 let providerConfig = structuredClone(DEFAULT_PROVIDER_CONFIG), providerConfigError = '';
@@ -54,23 +61,38 @@ try {
   providerConfig = parseProviderConfig(await response.json());
 } catch (error) { providerConfigError = error instanceof Error ? error.message : String(error); }
 
+// Apply persisted or URL-supplied Local D1 server URL (?d1Url=http://127.0.0.1:8765)
+try {
+  const savedUrl = localStorage.getItem(STORAGE_D1_URL_KEY);
+  if (savedUrl) providerConfig.d1.baseUrl = validateEndpoint(savedUrl, true);
+} catch { /* ignore invalid or blocked storage */ }
+const urlD1 = params.get('d1Url');
+if (urlD1) {
+  try { providerConfig.d1.baseUrl = validateEndpoint(urlD1, true); }
+  catch (err) { providerConfigError = err instanceof Error ? err.message : String(err); }
+}
+
 let savedProvider: string | null = null;
-try { savedProvider = localStorage.getItem('mgogo.decision-provider'); } catch { /* storage may be blocked */ }
-const providerId = providerSelection(
+try { savedProvider = localStorage.getItem(STORAGE_PROVIDER_KEY); } catch { /* storage may be blocked */ }
+const requestedMode = providerSelection(
   providerConfig,
-  import.meta.env.DEV && import.meta.env.VITE_STATIC !== '1',
   import.meta.env.VITE_DECISION_PROVIDER ? null : params.get('provider'),
   savedProvider,
   import.meta.env.VITE_DECISION_PROVIDER,
 );
-const decider = createDecisionController(createProvider(providerId, providerConfig));
+const initialProviderId: ProviderId = requestedMode === 'replay' ? 'replay' : 'd1';
+
+function buildProvider(id: ProviderId) {
+  return createProvider(id, providerConfig, { baseUrlPrefix: import.meta.env.BASE_URL });
+}
+
+const decider = createDecisionController(buildProvider(initialProviderId));
+decider.baseUrl = providerConfig.d1.baseUrl;
 if (providerConfigError) decider.lastError = providerConfigError;
 
 function makeWorld(seed: number, profile: Profile = urlProfile ?? APP_PROFILE): World {
-  const w = decider.provider === 'r15' && profile === 'field'
-    ? createDriveWorld(seed, burnInDays, 0)
-    : createWorld(seed, { profile, ...(decider.provider === 'r15' ? { params: { ...DRIVE_SWITCHES } } : {}) });
-  if (decider.provider !== 'r15' && burnInDays > 0) {
+  const w = createWorld(seed, { profile, params: d1WorldParams() });
+  if (burnInDays > 0) {
     for (const _ of burnIn(w, burnInDays)) { /* explicit opt-in burn-in */ }
   }
   if (debugPop > 0) growPopulation(w, debugPop);
@@ -81,12 +103,11 @@ const STATIC = import.meta.env.VITE_STATIC === '1';
 let scene: Scene | null = null;
 let audio: AudioEngine | null = null;
 let elapsed = 0;
-/** Bumped by every world or decision-loop change made outside a tick, so a streamed save can tell it was torn. */
 let epoch = 0;
 let captureUi: () => Record<string, unknown> | null = () => null;
 const early: [string, number, (() => void)?, string?][] = [];
 let notifyUi = (text: string, severity = 1, run?: () => void, label?: string) => { early.push([text, severity, run, label]); };
-if (providerConfigError) notifyUi(`Could not load provider configuration: ${providerConfigError}. Using default endpoints.`, 2);
+if (providerConfigError) notifyUi(`Could not load provider configuration: ${providerConfigError}. Using default Local D1 settings.`, 2);
 
 const achievedRate = new AchievedRate();
 const session = (): PersistedSession => ({ clock: { speedId: clock.speedId, playing: clock.playing }, ui: captureUi() });
@@ -104,9 +125,9 @@ const persist = createPersistence({
 }, { enabled: !perf.on && !STATIC && params.get('persist') !== '0' });
 
 const root = document.querySelector<HTMLElement>('#app')!;
-root.innerHTML = `<div class="app"><div class="loading" role="status"><span class="load-name">ChimpBench</span><span>Opening your simulation…</span></div></div>`;
+root.innerHTML = `<div class="app"><div class="loading" role="status"><span class="load-name">ChimpBench</span><span>Connecting to D1 decision stack…</span></div></div>`;
 await persist.start();
-const opened: OpenResult | null = !scratch && persist.canRead()
+const opened: OpenResult | null = !scratch && initialProviderId !== 'replay' && persist.canRead()
   ? await persist.open().catch(e => ({ ok: false as const, sim: null, reason: String(e instanceof Error ? e.message : e) }))
   : null;
 const olderParams: OlderParamsView | null = opened?.ok && opened.params && !opened.accepted
@@ -117,36 +138,19 @@ const savedSelection = (ui: Record<string, unknown> | null | undefined) => {
   const id = ui?.selectedId;
   return typeof id === 'number' && world.chimps.some(c => c.id === id) ? id : null;
 };
-/** Speed comes back as saved; play does not: a resumed simulation always opens paused. */
+
 function applyClock(saved: PersistedSession['clock'] | undefined) {
   if (saved && SPEED_PRESETS.some(p => p.id === saved.speedId)) setSpeed(clock, saved.speedId);
   clock.playing = false;
 }
 
 const firstSeed = Number.isFinite(debugSeed) ? debugSeed : 48;
-if (decider.provider === 'r15') {
-  const refused = driveSeedRefusal(firstSeed);
-  if (refused) notifyUi(refused, 2);
-}
 world = resumed ? resumed.env.world
   : olderParams && opened?.ok ? makeWorld(olderParams.seed, profileOf(opened.env.world))
   : makeWorld(firstSeed);
 if (resumed) restoreDecider(decider, resumed.env.decider, resumed.env.savedAt);
 enforcePopulationModel(decider, world);
 
-/** Binds an R15 world to its verified adapter on first ready play. */
-function bindAdapterIfNeeded() {
-  const spec = world.modelPolicy.drive, id = decider.identity;
-  if (!spec || spec.adapter || !id || decider.provider !== 'r15') return;
-  spec.adapter = { adapter: id.adapter, sha256: id.sha256, packetVersion: id.packetVersion };
-  epoch++;
-  app.ctx.notify({
-    text: `World bound to adapter ${id.adapter} (${id.sha256.slice(0, 12)})${decider.dry ? ' · dry stand-in' : ''}.`,
-    cat: 'model', title: 'Decision model', severity: 1,
-  });
-}
-
-/** Swap in another world (new or opened simulation) in pure population-wide lockstep. */
 function replaceWorld(next: World, ui: Record<string, unknown> | null = null) {
   cancelDecisionRequests(decider);
   clearPause(decider);
@@ -159,9 +163,92 @@ function replaceWorld(next: World, ui: Record<string, unknown> | null = null) {
   elapsed = 0;
 }
 
+async function activateReplay(autoPlay = true): Promise<void> {
+  clock.playing = false;
+  persist.flushBeforeSwitch();
+  if (decider.provider !== 'replay') {
+    setDecisionProvider(decider, buildProvider('replay'));
+  }
+  await startLocalModel(decider);
+  if (!decider.ready) {
+    throw new Error(decider.lastError || 'Saved D1 Replay bundle could not be loaded');
+  }
+  const rp = activeProvider(decider) as ReplayDecisionProvider;
+  const bundle = rp.getBundle();
+  if (!bundle) throw new Error('Saved D1 Replay bundle is empty');
+  rp.restart();
+  decider.replayFinished = false;
+  decider.replayProgress = rp.getProgress();
+  decider.calls = 0; decider.applied = 0; decider.revalidated = 0; decider.singleOptions = 0; decider.discarded = 0;
+  decider.traces = [];
+
+  const expectedHash = d1ParamsHash();
+  if (bundle.paramsHash !== expectedHash) {
+    notifyUi(`Replay parameter hash (${bundle.paramsHash}) differs from build (${expectedHash}); playback may diverge.`, 2);
+  }
+  const replayWorld = createWorld(bundle.seed, { profile: bundle.profile, params: d1WorldParams() });
+  replaceWorld(replayWorld);
+  persist.attach(null);
+  app.worldReplaced(null);
+  app.hideStartupChoice();
+  clock.playing = autoPlay;
+  try { localStorage.setItem(STORAGE_PROVIDER_KEY, 'replay'); } catch { /* storage blocked */ }
+  app.ctx.notify({
+    text: `Recorded D1 Replay loaded · ${bundle.identity.adapter} (Seed ${bundle.seed} · ${bundle.summary.decisions.toLocaleString()} decisions · 0 fallbacks)`,
+    cat: 'model', title: 'Recorded D1 Replay', severity: 1,
+  });
+  app.ctx.refresh();
+}
+
+async function probeD1Endpoint(url?: string): Promise<ProviderStatus> {
+  const target = url ? validateEndpoint(url, true) : providerConfig.d1.baseUrl;
+  const probe = d1Provider(() => target, Math.max(providerConfig.d1.probeTimeoutMs, 2000));
+  return probe.status();
+}
+
+async function switchToLiveD1(url?: string): Promise<ProviderStatus> {
+  const target = url ? validateEndpoint(url, true) : providerConfig.d1.baseUrl;
+  providerConfig.d1.baseUrl = target;
+  decider.baseUrl = target;
+  try { localStorage.setItem(STORAGE_D1_URL_KEY, target); } catch { /* storage blocked */ }
+
+  const st = await probeD1Endpoint(target);
+  if (!st.ready || !st.identity) {
+    return st;
+  }
+
+  clock.playing = false;
+  setDecisionProvider(decider, buildProvider('d1'));
+  decider.baseUrl = target;
+  await refreshDecideStatus(decider);
+  if (decider.ready) {
+    await resetDecisionProvider(decider, world.seed);
+    app.hideStartupChoice();
+    try { localStorage.setItem(STORAGE_PROVIDER_KEY, 'd1'); } catch { /* storage blocked */ }
+    clock.playing = true;
+    app.ctx.notify({
+      text: `Connected to Live D1 · ${decider.identity?.model ?? decider.model} (${decider.identity?.adapter ?? 'v11'}) on ${decider.device}`,
+      cat: 'model', title: 'Live D1 Connected', severity: 1,
+    });
+  }
+  app.ctx.refresh();
+  return st;
+}
+
 function newSimulation(seed: number, name?: string, profile?: Profile) {
   persist.flushBeforeSwitch();
   const ageRate = world.ageRate;
+  if (decider.provider === 'replay') {
+    // Creating a custom-seed world exits Recorded Replay and targets Live Local D1.
+    setDecisionProvider(decider, buildProvider('d1'));
+    decider.baseUrl = providerConfig.d1.baseUrl;
+    try { localStorage.setItem(STORAGE_PROVIDER_KEY, 'd1'); } catch { /* storage blocked */ }
+    void refreshDecideStatus(decider).then(() => {
+      if (decider.ready) void resetDecisionProvider(decider, seed);
+    });
+  } else {
+    void resetDecisionProvider(decider, seed);
+  }
   replaceWorld(makeWorld(seed, profile ?? profileOf(world)));
   world.ageRate = ageRate;
   clock.playing = providerProblem(decider, world) === '';
@@ -182,9 +269,14 @@ async function openSimulation(id: string, acceptOlderParams = false): Promise<Ol
     if (!acceptOlderParams) return { id: r.sim.id, name: r.sim.name, seed: r.sim.seed, saved: r.params.saved, current: r.params.current };
     await persist.acceptParams(r.sim.id, r.params);
   }
+  if (decider.provider === 'replay') {
+    setDecisionProvider(decider, buildProvider('d1'));
+    decider.baseUrl = providerConfig.d1.baseUrl;
+  }
   replaceWorld(r.env.world, r.env.session.ui);
   restoreDecider(decider, r.env.decider, r.env.savedAt);
   enforcePopulationModel(decider, world);
+  void resetDecisionProvider(decider, world.seed);
   applyClock(r.env.session.clock);
   app.worldReplaced(r.env.session.ui);
   const note = r.params ? paramsNote(r.params) : '';
@@ -218,38 +310,70 @@ const app = createApp(root, {
   achievedRate: () => achievedRate.read(),
   setPlaying: playing => {
     if (playing) {
+      if (decider.provider === 'replay' && decider.replayFinished) {
+        clock.playing = false;
+        app.ctx.notify({
+          text: 'Replay finished — restart the replay or connect Local D1 to continue.',
+          cat: 'model', title: 'Replay finished', severity: 1,
+          action: { label: 'Restart replay', run: () => { void activateReplay(true); } },
+        });
+        return;
+      }
       const problem = providerProblem(decider, world);
       if (problem) {
         clock.playing = false;
         app.ctx.notify({
           text: `Paused — ${problem}`,
-          cat: 'model', title: 'Decision model required', severity: 2,
-          action: { label: 'Model panel', run: () => app.ctx.setSide('model') },
+          cat: 'model', title: 'Local D1 required', severity: 2,
+          action: { label: 'Local D1 Setup', run: () => app.openD1Setup() },
         });
         return;
       }
       if (decider.pausedReason) clearPause(decider);
-      bindAdapterIfNeeded();
     }
     clock.playing = playing;
   },
   setProvider: import.meta.env.VITE_DECISION_PROVIDER ? undefined : id => {
     if (!isProviderId(id) || id === decider.provider) return;
+    if (id === 'replay') {
+      void activateReplay(true).catch(err => {
+        notifyUi(`Could not start Saved D1 Replay: ${err instanceof Error ? err.message : String(err)}`, 2);
+      });
+      return;
+    }
     clock.playing = false;
     epoch++;
-    setDecisionProvider(decider, createProvider(id, providerConfig));
-    try { localStorage.setItem('mgogo.decision-provider', id); } catch { /* storage may be blocked */ }
-    // Ensure R15 resource-target switches match when switching to/from R15.
-    if (id === 'r15' && paramsOf(world).resourceTargets !== 1) {
-      const next = makeWorld(world.seed, profileOf(world));
-      replaceWorld(next);
-      app.worldReplaced(null);
-      app.ctx.notify({ text: 'Switched to R15 trained resources on a population-wide lockstep world. Press Play once verified weights are ready.', cat: 'model', title: 'Provider switched', severity: 1 });
-    }
-    void pollReadiness();
+    setDecisionProvider(decider, buildProvider('d1'));
+    decider.baseUrl = providerConfig.d1.baseUrl;
+    try { localStorage.setItem(STORAGE_PROVIDER_KEY, 'd1'); } catch { /* storage blocked */ }
+    void pollLiveD1Readiness();
   },
-  retryModel: async () => { await startLocalModel(decider); void pollReadiness(); },
-  applyIntervention: (kind, options) => { epoch++; return applyIntervention(world, kind, options); },
+  d1BaseUrl: () => providerConfig.d1.baseUrl,
+  checkLocalD1: probeD1Endpoint,
+  switchToLiveD1,
+  startReplay: () => activateReplay(true),
+  restartReplay: () => activateReplay(true),
+  retryModel: async () => {
+    if (decider.provider === 'replay') { await activateReplay(true); return; }
+    await startLocalModel(decider);
+    if (decider.ready) {
+      await resetDecisionProvider(decider, world.seed);
+      app.hideStartupChoice();
+      clock.playing = true;
+    }
+  },
+  applyIntervention: (kind, options) => {
+    if (decider.provider === 'replay') {
+      app.ctx.notify({
+        text: 'Field experiments require Live Local D1 (Saved Replay plays back a fixed recorded trace).',
+        cat: 'model', title: 'Live D1 required', severity: 2,
+        action: { label: 'Local D1 Setup', run: () => app.openD1Setup() },
+      });
+      return null;
+    }
+    epoch++;
+    return applyIntervention(world, kind, options);
+  },
   relationOf, relationshipOf,
   newWorld: newSimulation,
   setQuality: quality => scene?.setQuality(quality),
@@ -270,8 +394,8 @@ if (resumed) {
   persist.attach(null);
   void app.resolveOlderParams(olderParams);
 } else {
-  if (opened && !opened.ok) notifyUi(`${opened.sim ? `“${opened.sim.name}”` : 'Your last simulation'} could not be opened: ${opened.reason}. It stays under Simulations, where it can be exported. Starting a new simulation.`, 2);
-  if (!scratch && persist.canWrite()) void persist.adopt(`Seed ${world.seed}`, world.seed);
+  if (opened && !opened.ok) notifyUi(`${opened.sim ? `“${opened.sim.name}”` : 'Your last simulation'} could not be opened: ${opened.reason}. Starting a new simulation.`, 2);
+  if (!scratch && initialProviderId !== 'replay' && persist.canWrite()) void persist.adopt(`Seed ${world.seed}`, world.seed);
   else persist.attach(null);
 }
 const ps = persist.status;
@@ -288,15 +412,46 @@ function startScene(focusId: number, fresh: boolean): Scene | null {
   catch (error) { app.showError(error instanceof Error ? error.message : String(error)); return null; }
 }
 
-let autoStartedFresh = false;
-async function pollReadiness() {
+async function pollLiveD1Readiness() {
+  if (decider.provider !== 'd1') return;
   await refreshDecideStatus(decider);
-  if (decider.ready && !resumed && !olderParams && !autoStartedFresh && providerProblem(decider, world) === '' && !decider.pausedReason) {
-    autoStartedFresh = true;
-    bindAdapterIfNeeded();
+  if (decider.ready && !resumed && !olderParams && providerProblem(decider, world) === '' && !decider.pausedReason) {
+    await resetDecisionProvider(decider, world.seed);
+    app.hideStartupChoice();
     clock.playing = true;
+    app.ctx.refresh();
+    return;
   }
-  if (decider.phase === 'loading') setTimeout(() => { void pollReadiness(); }, 2000);
+  if (decider.phase === 'loading') setTimeout(() => { void pollLiveD1Readiness(); }, 2000);
+}
+
+/** First-load auto-detection: probe Local D1 (~1.5s); auto-connect if ready, else offer Replay vs Local D1 Setup. */
+async function startupAutoDetect() {
+  if (requestedMode === 'replay') {
+    try { await activateReplay(true); }
+    catch (err) {
+      notifyUi(`Could not load Saved D1 Replay: ${err instanceof Error ? err.message : String(err)}`, 2);
+      app.showStartupChoice(providerConfig.d1.baseUrl);
+    }
+    return;
+  }
+
+  await refreshDecideStatus(decider, AbortSignal.timeout(providerConfig.d1.probeTimeoutMs));
+  if (decider.provider !== 'd1') return;
+  if (decider.ready && decider.identity) {
+    await resetDecisionProvider(decider, world.seed);
+    app.hideStartupChoice();
+    if (!resumed && !olderParams) clock.playing = true;
+    app.ctx.notify({
+      text: `Live D1 connected · ${decider.identity.model} (${decider.identity.adapter}) · ${decider.living}/${decider.living} chimps`,
+      cat: 'model', title: 'Live D1 Ready', severity: 1,
+    });
+    app.ctx.refresh();
+  } else {
+    clock.playing = false;
+    app.showStartupChoice(providerConfig.d1.baseUrl);
+    if (decider.phase === 'loading') setTimeout(() => { void pollLiveD1Readiness(); }, 2000);
+  }
 }
 
 const intervals = new Float64Array(64);
@@ -310,10 +465,11 @@ function pace(intervalMs: number, workMs: number, simMs: number) {
   clock.budgetMs = frameBudget(refreshMs, otherMs);
 }
 
-/** Tick wrapper guaranteeing newborns immediately receive model control before their first decision point. */
+/** Tick wrapper guaranteeing newborns immediately receive D1 model control & LadybugDB bout integrals stay exact. */
 const populationTick = (w: World) => {
   enforcePopulationModel(decider, w);
   tickWorld(w);
+  observeDecisionTick(decider, w);
   enforcePopulationModel(decider, w);
 };
 
@@ -328,38 +484,44 @@ function frame(now: number) {
   const selectedId = app.state.selectedId;
   const holding = persist.holdClock;
 
-  if (!holding && !startupModel?.blocked) {
+  if (!holding) {
     pumpDecisions(decider, world, selectedId, Date.now());
   }
 
-  // Fail-closed: if the provider is not ready or failed/timed out, pause the clock immediately — zero rules fallback.
-  const pauseWhy = decider.pausedReason || providerProblem(decider, world);
-  if (pauseWhy) {
+  // Clean end-of-replay handling: pause the clock cleanly without error toast.
+  if (decider.provider === 'replay' && decider.replayFinished) {
     if (clock.playing) {
       clock.playing = false;
-      if (pauseWhy !== lastPauseNotice) {
-        lastPauseNotice = pauseWhy;
-        app.ctx.notify({
-          text: `Simulation paused: ${pauseWhy}`,
-          cat: 'model', title: 'Decision provider paused', severity: 2,
-          action: { label: 'Retry', run: () => { void startLocalModel(decider).then(() => app.ctx.refresh()); } },
-        });
-      }
+      app.ctx.refresh();
     }
   } else {
-    lastPauseNotice = '';
+    // Fail-closed: if Local D1 is unready, disconnected, or timed out, pause the clock immediately — zero rules fallback.
+    const pauseWhy = decider.pausedReason || providerProblem(decider, world);
+    if (pauseWhy) {
+      if (clock.playing) {
+        clock.playing = false;
+        if (pauseWhy !== lastPauseNotice) {
+          lastPauseNotice = pauseWhy;
+          app.ctx.notify({
+            text: `Simulation paused: ${pauseWhy}`,
+            cat: 'model', title: 'Local D1 paused', severity: 2,
+            action: { label: 'D1 Setup / Replay', run: () => app.openD1Setup() },
+          });
+        }
+      }
+    } else {
+      lastPauseNotice = '';
+    }
   }
 
   const t1 = performance.now();
   perfEnd('pump', f0);
   let heldForSave = false;
-  if (!startupModel?.blocked) {
-    advance(clock, world, realDt, () => {
-      if (isBlocking(decider, world)) return true;
-      if (persist.holdClock) { heldForSave = true; return true; }
-      return false;
-    }, undefined, populationTick);
-  }
+  advance(clock, world, realDt, () => {
+    if (isBlocking(decider, world)) return true;
+    if (persist.holdClock) { heldForSave = true; return true; }
+    return false;
+  }, undefined, populationTick);
   if (heldForSave) clock.blockedByModel = false;
   achievedRate.sample(now, world.time, clock.playing);
   const simMs = performance.now() - t1;
@@ -387,35 +549,22 @@ function frame(now: number) {
   perfAdd('frame', workMs);
   perfFrame(now);
   pace(realDt * 1000, workMs, simMs);
-  if (!startupModel?.blocked) revealSimulation(now);
+  revealSimulation(now);
   requestAnimationFrame(frame);
 }
 
 scene = startScene(app.state.selectedId, !resumed);
 audio = STATIC ? null : createAudioEngine({ debug: params.get('audiodebug') === '1' });
-const startupModel = scene && decider.provider === 'browser' ? createModelLoader(root.querySelector<HTMLElement>('.loading')!, {
-  start: () => startLocalModel(decider),
-  status: async () => { await refreshDecideStatus(decider); return { ready: decider.ready, phase: decider.phase, error: decider.lastError, progress: decider.progress ?? undefined }; },
-  skip: () => {
-    clock.playing = false;
-    setDecisionProvider(decider, createProvider('browser', providerConfig));
-    notifyUi('Opened paused. Load the browser model or pick a server provider in the Model panel (M) to run.', 2);
-  },
-  enter: () => {
-    if (decider.ready && !resumed && !olderParams) { autoStartedFresh = true; clock.playing = true; }
-    revealSimulation(performance.now(), true);
-  },
-}) : null;
 let revealed = !scene;
 const revealBy = performance.now() + 8000;
-function revealSimulation(now: number, modelFinished = false) {
-  if (revealed || !scene || (!modelFinished && scene.getDiagnostics().drawCalls === 0 && now <= revealBy)) return;
+function revealSimulation(now: number) {
+  if (revealed || !scene || (scene.getDiagnostics().drawCalls === 0 && now <= revealBy)) return;
   revealed = true; app.ready(); audio?.load(); flushEarly();
   root.querySelector<HTMLElement>('#viewport')?.focus({ preventScroll: true });
 }
 function flushEarly() { for (const [text, severity, run, label] of early.splice(0)) notifyUi(text, severity, run, label); }
 if (revealed) flushEarly();
-void pollReadiness();
+void startupAutoDetect();
 requestAnimationFrame(frame);
 
 if (perf.on) (window as unknown as { __MGOGO_PERF__: object }).__MGOGO_PERF__ = {
@@ -440,10 +589,10 @@ if (perf.on) (window as unknown as { __MGOGO_PERF__: object }).__MGOGO_PERF__ = 
       clock: { playing: clock.playing, speedId: clock.speedId, effectiveRate: clock.effectiveRate, ticksPerSecond: clock.ticksPerSecond, limited: clock.limited, blockedByModel: clock.blockedByModel },
       stats: { ...world.stats },
       model: {
-        provider: decider.provider, model: decider.model, device: decider.device, enabled: decider.enabled, ready: decider.ready, phase: decider.phase, status: decider.status, pausedReason: decider.pausedReason, policy: world.modelPolicy.mode,
+        provider: decider.provider, model: decider.model, device: decider.device, enabled: decider.enabled, ready: decider.ready, phase: decider.phase, status: decider.status, pausedReason: decider.pausedReason, replayFinished: decider.replayFinished, replayProgress: decider.replayProgress, identity: decider.identity ?? null, memory: decider.memory, policy: world.modelPolicy.mode,
         living: decider.living, focalIds: [...decider.focalIds], calls: decider.calls, applied: decider.applied, singleOptions: decider.singleOptions, discarded: decider.discarded, waiting: decider.waiting,
         pass: decider.pass ? { ...decider.pass } : null, latencyMs: decider.latencyMs, inputTokens: decider.inputTokens, traces: traces.length, modelTraces: modelTraces.length,
-        lastTrace: last ? { id: last.id, chimpId: last.chimpId, chimpName: last.chimpName, time: last.time, source: last.source, applied: last.applied, discardedReason: last.discardedReason,
+        lastTrace: last ? { id: last.id, chimpId: last.chimpId, chimpName: last.chimpName, time: last.time, source: last.source, applied: last.applied, discardedReason: last.discardedReason, memorySummary: last.memorySummary ?? null,
           choice: last.options[last.choiceIndex]?.action ?? null, options: last.options.map(o => o.action), probabilities: [...last.probabilities], latencyMs: last.latencyMs, inputTokens: last.inputTokens } : null,
       },
       renderer: scene?.getDiagnostics() ?? null,
