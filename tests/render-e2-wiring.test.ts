@@ -72,24 +72,12 @@ function makeMipmappedLeafMap(owner: Owner, name: string, topSize = 256): T.Data
   return tex;
 }
 
-function createWiredFixture(
-  smooth: boolean | undefined,
-  ledger?: EnvLedger,
-  withPrepass = false,
+function createStandaloneWindow(
+  world: ReturnType<typeof createWorld>,
+  u: ReturnType<typeof createSharedUniforms>,
   withMipmappedLeaf = false,
-) {
-  installCanvasStub();
+): EnvWindow {
   const owner = new Owner();
-  const world = createWorld(48);
-  const scene = new T.Scene();
-  // Active PMREM CubeUV environment matching real WebGPU frames after sky.refresh().
-  const pmremRT = owner.own(new T.RenderTarget(384, 512, { type: T.HalfFloatType, depthBuffer: false, generateMipmaps: false }));
-  Object.assign(pmremRT.texture, { mapping: T.CubeUVReflectionMapping, name: 'PMREM.cubeUv', isPMREMTexture: true });
-  scene.environment = pmremRT.texture;
-  scene.environmentNode = pmremTexture(pmremRT.texture);
-
-  const noise = owner.own(createNoiseTexture(48));
-  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
   const occ = createOccluderTable();
   const culler = owner.own(createCuller());
   culler.enabled = false;
@@ -121,7 +109,29 @@ function createWiredFixture(
   });
   const vegetation = createVegetation(world, terrain, u, owner, occ, culler, { kit });
   const water = createWater(terrain, u, owner);
-  const win: EnvWindow = { owner, terrain, vegetation, water, occ, culler, origin: [0, 0] };
+  return { owner, terrain, vegetation, water, occ, culler, origin: [0, 0] };
+}
+
+function createWiredFixture(
+  smooth: boolean | undefined,
+  ledger?: EnvLedger,
+  withPrepass = false,
+  withMipmappedLeaf = false,
+) {
+  installCanvasStub();
+  const owner = new Owner();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  // Active PMREM CubeUV environment matching real WebGPU frames after sky.refresh().
+  const pmremRT = owner.own(new T.RenderTarget(384, 512, { type: T.HalfFloatType, depthBuffer: false, generateMipmaps: false }));
+  Object.assign(pmremRT.texture, { mapping: T.CubeUVReflectionMapping, name: 'PMREM.cubeUv', isPMREMTexture: true });
+  scene.environment = pmremRT.texture;
+  scene.environmentNode = pmremTexture(pmremRT.texture);
+
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const win = createStandaloneWindow(world, u, withMipmappedLeaf);
+  owner.own(win.owner);
   const bridge = createEnvPasses({
     scene, world, uniforms: u, ledger, smooth,
     sceneOutputs: o => mrt({ motionDepth: sceneOutputs(o) }),
@@ -571,6 +581,147 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     }
     base.retire(1);
     assert.equal(base.usedBy('env'), 0);
+  }
+
+  // Finding #3 R4 Controls 1 & 2 + rapid High->Smooth->High: single window release must NEVER release shared High bundle!
+  {
+    const sb = createShaderBuilder();
+    const cam = makeReversedCamera(true);
+    const assertLiveShAtlas = (scene: T.Scene, label: string) => {
+      const ground = scene.getObjectByName('ground') as T.Mesh | undefined;
+      assert.ok(ground, `${label}: missing mounted ground`);
+      const lights: T.Light[] = [];
+      scene.traverse(o => { if ((o as T.Light).isLight) lights.push(o as T.Light); });
+      const builder = new T.WGSLNodeBuilder(ground, sb.renderer) as unknown as BuilderLike;
+      builder.scene = scene;
+      builder.material = ground.material as T.Material;
+      builder.camera = cam;
+      builder.context.material = ground.material as T.Material;
+      builder.lightsNode = new T.LightsNode().setLights(lights);
+      builder.environmentNode = scene.environmentNode ?? null;
+      builder.fogNode = scene.fogNode ?? null;
+      builder.build();
+      const shTex = boundTextures(builder).find(tx => tx.name === 'sh-atlas' || tx.name === 'sh-dummy');
+      assert.equal(shTex?.name, 'sh-atlas', `${label}: expected live sh-atlas binding`);
+      const img = shTex!.image as { width: number; height: number; depth: number };
+      assert.deepEqual([img.width, img.height, img.depth], [SH_NX, SH_NY, SH_ATLAS_DEPTH], `${label}: sh-atlas 32x8x238`);
+    };
+
+    try {
+      // Control 1: Mount A Smooth -> High -> submit(1) -> mount B epoch 2 -> retire(1) -> setTier(false) -> setTier(true) -> dispose().
+      const ctrl1Used: Record<'full' | 'minimal', number> = { full: 0, minimal: 0 };
+      for (const mode of ['full', 'minimal'] as const) {
+        const base = createGpuLedger(LEDGER_CAP.high);
+        const passed: EnvLedger = mode === 'full' ? base : {
+          reserve: (n, b, k) => base.reserve(n, b, k),
+          release: n => base.release(n),
+        };
+        const { owner, world, scene, u, win: winA, bridge } = createWiredFixture(true, passed, false, true);
+        const winB = createStandaloneWindow(world, u, true);
+        try {
+          bridge.mount(winA, 1);
+          assert.equal(bridge.setTier(true), true);
+          const smoothUsed = base.used();
+          assert.equal(bridge.setTier(false), true);
+          assertLiveShAtlas(scene, `ctrl1-${mode}-initial-high`);
+          base.submit(1);
+          bridge.mount(winB, 2);
+          base.retire(1);
+          assert.equal(bridge.setTier(false), true);
+          assert.equal(base.pending(), 0, `ctrl1-${mode}: 0 B pending after retire(1)`);
+          ctrl1Used[mode] = base.used();
+          assertLiveShAtlas(scene, `ctrl1-${mode}-after-epoch2`);
+          assert.equal(bridge.setTier(true), true);
+          base.submit(2);
+          base.retire(2);
+          assert.equal(base.used(), smoothUsed, `ctrl1-${mode}: downgrade restores exact Smooth bytes`);
+        } finally {
+          winB.owner.dispose();
+          owner.dispose();
+          bridge.dispose();
+        }
+        base.submit(3);
+        base.retire(3);
+        assert.equal(base.usedBy('env'), 0, `ctrl1-${mode}: dispose returns env to 0 B`);
+        assert.equal(base.used(), 0, `ctrl1-${mode}: dispose returns total to 0 B`);
+      }
+      assert.ok(ctrl1Used.minimal >= ctrl1Used.full,
+        `Control 1 minimal (${ctrl1Used.minimal} B) must never undercount full (${ctrl1Used.full} B)`);
+
+      // Control 2: Mount A Smooth -> prepare B -> promote both -> submit(1) -> dispose B while A stays mounted -> retire(1) -> setTier(false) -> setTier(true) -> dispose().
+      const ctrl2Used: Record<'full' | 'minimal', number> = { full: 0, minimal: 0 };
+      for (const mode of ['full', 'minimal'] as const) {
+        const base = createGpuLedger(LEDGER_CAP.high);
+        const passed: EnvLedger = mode === 'full' ? base : {
+          reserve: (n, b, k) => base.reserve(n, b, k),
+          release: n => base.release(n),
+        };
+        const { owner, world, scene, u, win: winA, bridge } = createWiredFixture(true, passed, false, true);
+        const winB = createStandaloneWindow(world, u, true);
+        try {
+          bridge.mount(winA, 1);
+          assert.equal(bridge.setTier(true), true);
+          const smoothUsedA = base.used();
+          bridge.prepare(winB);
+          assert.equal(bridge.setTier(false), true);
+          assertLiveShAtlas(scene, `ctrl2-${mode}-both-high`);
+          base.submit(1);
+          winB.owner.dispose();
+          base.retire(1);
+          assert.equal(bridge.setTier(false), true);
+          assert.equal(base.pending(), 0, `ctrl2-${mode}: 0 B pending after retire(1)`);
+          ctrl2Used[mode] = base.used();
+          assertLiveShAtlas(scene, `ctrl2-${mode}-after-dispose-B`);
+          assert.equal(bridge.setTier(true), true);
+          base.submit(2);
+          base.retire(2);
+          assert.equal(base.used(), smoothUsedA, `ctrl2-${mode}: downgrade restores exact Smooth bytes for A`);
+        } finally {
+          winB.owner.dispose();
+          owner.dispose();
+          bridge.dispose();
+        }
+        base.submit(3);
+        base.retire(3);
+        assert.equal(base.usedBy('env'), 0, `ctrl2-${mode}: dispose returns env to 0 B`);
+        assert.equal(base.used(), 0, `ctrl2-${mode}: dispose returns total to 0 B`);
+      }
+      assert.ok(ctrl2Used.minimal >= ctrl2Used.full,
+        `Control 2 minimal (${ctrl2Used.minimal} B) must never undercount full (${ctrl2Used.full} B)`);
+
+      // Rapid High -> Smooth -> High cycle BEFORE retire() on minimal ledger uses monotonic bundle row without name collision.
+      {
+        const base = createGpuLedger(LEDGER_CAP.high);
+        const minimal: EnvLedger = {
+          reserve: (n, b, k) => base.reserve(n, b, k),
+          release: n => base.release(n),
+        };
+        const { owner, win, bridge } = createWiredFixture(true, minimal, false, true);
+        try {
+          bridge.mount(win, 1);
+          assert.equal(bridge.setTier(true), true);
+          assert.equal(bridge.setTier(false), true);
+          assert.equal(base.rows().has('env:high-bundle'), true);
+          base.submit(1);
+          assert.equal(bridge.setTier(true), true);
+          assert.ok(base.pending() > 0, 'superseded bundle fenced while serial 1 is outstanding');
+          assert.equal(bridge.setTier(false), true, 're-promotion before retire() succeeds without bundle name collision');
+          assert.equal(base.rows().has('env:high-bundle:1'), true, 'monotonic bundle row reserved on re-promotion');
+          base.retire(1);
+          assert.equal(base.pending(), 0);
+        } finally {
+          owner.dispose();
+          bridge.dispose();
+        }
+        base.submit(2);
+        base.retire(2);
+        assert.equal(base.usedBy('env'), 0);
+        assert.equal(base.used(), 0);
+      }
+      t.diagnostic(`R4 window controls: ctrl1 full=${ctrl1Used.full} B minimal=${ctrl1Used.minimal} B; ctrl2 full=${ctrl2Used.full} B minimal=${ctrl2Used.minimal} B`);
+    } finally {
+      sb.dispose();
+    }
   }
 
   // Finding #3 Case E: 12 repeated High fog refusals + 2 repeated final-shadow refusals + SH refusal under submit(1) add 0 B pending & 0 B used!

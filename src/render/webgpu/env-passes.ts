@@ -562,6 +562,17 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let shadowTier: 'none' | 'smooth' | 'high' = 'none';
   let shadowRowName = 'env:shadow-map';
   let gtaoRowName = 'env:gtao';
+  let highBundleRow: string | null = null;
+  let highBundleSeq = 0;
+  function releaseRow(name: string | null) {
+    if (!name || name === highBundleRow) return;
+    rows.release(name);
+  }
+  function releaseHighBundle() {
+    const row = highBundleRow;
+    highBundleRow = null;
+    if (row) rows.release(row);
+  }
   let activeShadowMaps: T.DepthTexture[] = [];
   let shadowTargets: T.RenderTarget[] = [];
   let shadowCacheTex: T.DepthTexture | null = null;
@@ -768,7 +779,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     gtaoSizeU.value.set(GTAO_WIDTH, GTAO_HEIGHT);
     gtaoEnabled.value = 0;
     clearPrepassRecord();
-    rows.release(gtaoRowName);
+    releaseRow(gtaoRowName);
     gtaoRowName = 'env:gtao';
   }
   function allocateSh(smoothMode: boolean, rowName = 'env:sh-gi') {
@@ -787,7 +798,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     shTier = 'none';
     shReady.value = 0;
     syncShAtlas(dummyShAtlas);
-    rows.release(shRowName);
+    releaseRow(shRowName);
     shRowName = 'env:sh-gi';
   }
   function allocateFog(smoothMode: boolean, rowName = 'env:froxel-fog') {
@@ -820,7 +831,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     fogKernels = null;
     fogParity = 0;
     fogTier = 'none';
-    rows.release(fogRowName);
+    releaseRow(fogRowName);
     fogRowName = 'env:froxel-fog';
   }
   const root = new T.Group(), windowGroup = new T.Group(), tile = new T.Group();
@@ -941,7 +952,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   function releaseFoliageEntry(entry: FoliageEntry) {
     if (entry.highRow) {
       entry.tier.texture.dispose();
-      rows.release(entry.highRow);
+      releaseRow(entry.highRow);
       entry.highRow = null;
       entry.tier.texture.image = entry.fullMip0;
       entry.tier.texture.mipmaps = entry.fullMipmaps;
@@ -1159,7 +1170,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (shadowTier === 'high') {
       const oldRow = shadowRowName;
       disposeShadows();
-      rows.release(oldRow);
+      releaseRow(oldRow);
       shadowRowName = 'env:shadow-map';
     }
     disposeGtao();
@@ -1169,7 +1180,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const entry = foliageList[i];
       if (entry.highRow) {
         entry.tier.texture.dispose();
-        rows.release(entry.highRow);
+        releaseRow(entry.highRow);
         entry.highRow = null;
         entry.tier.texture.image = entry.fullMip0;
         entry.tier.texture.mipmaps = entry.fullMipmaps;
@@ -1177,6 +1188,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         entry.tier.retireHigh();
       }
     }
+    releaseHighBundle();
   }
 
   function setTier(smoothMode: boolean) {
@@ -1246,12 +1258,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     let fogCand = smoothIntact && fogRowName === 'env:froxel-fog' ? 'env:froxel-fog:high' : 'env:froxel-fog';
 
     if (!hasTrim && options.ledger && smoothIntact) {
-      const bundleRow = 'env:high-bundle';
+      const bundleRow = highBundleSeq === 0 ? 'env:high-bundle' : 'env:high-bundle:' + highBundleSeq;
       if (!rows.reserve(bundleRow, needed)) {
         tierSmooth = true;
         if (prevSmooth !== tierSmooth) invalidateTierMaterials();
         return true;
       }
+      highBundleSeq++;
+      highBundleRow = bundleRow;
       shadowCand = gtaoCand = shCand = fogCand = bundleRow;
       for (let i = 0; i < foliageList.length; i++) {
         const entry = foliageList[i];
@@ -1336,9 +1350,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       rows.claim(leafCand, entry.tier.texture);
       entry.tier.texture.needsUpdate = true;
     }
-    if (prevShadowRow && prevShadowRow !== shadowRowName) rows.release(prevShadowRow);
-    if (prevShRow && prevShRow !== shRowName) rows.release(prevShRow);
-    if (prevFogRow && prevFogRow !== fogRowName) rows.release(prevFogRow);
+    if (prevShadowRow && prevShadowRow !== shadowRowName) releaseRow(prevShadowRow);
+    if (prevShRow && prevShRow !== shRowName) releaseRow(prevShRow);
+    if (prevFogRow && prevFogRow !== fogRowName) releaseRow(prevFogRow);
     stagedRows.length = 0;
     stagedBytes.length = 0;
     stagedLeafEntries.length = 0;
@@ -1864,13 +1878,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       scene.remove(root); scene.fogNode=originalFog;
       const oldShadowRow = shadowTier !== 'none' ? shadowRowName : null;
       disposeShadows();
-      if (oldShadowRow) rows.release(oldShadowRow);
+      releaseRow(oldShadowRow);
       disposeGtao();
       disposeSh();
       disposeFog();
       for (const curtain of territory.curtains.children) if (curtain instanceof T.Mesh) curtain.geometry.dispose();
       for (let i = 0; i < foliageList.length; i++) releaseFoliageEntry(foliageList[i]);
       foliageList.length = 0;
+      releaseHighBundle();
       prepassMaterials.clear();
       owner.dispose(); rows.dispose(); active=undefined; passes.length=0;
     },
