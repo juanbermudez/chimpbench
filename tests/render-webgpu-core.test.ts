@@ -1724,12 +1724,17 @@ test('an attribute that is not dynamic is sent as three sends it: when its versi
 // mapped is filled as three fills it and queue.writeBuffer copies bytes, so what a draw would read is `floats`.
 // An instanced mesh of 2,048 has matrices too large for a uniform buffer (65,536 B), and three then puts them in one
 // interleaved buffer for the mesh and makes four views of it for each graph it builds.
+// three's statistics and the listener its geometries put on a geometry are its own too: disposing the mesh's geometry
+// deletes the geometry's attributes and every view the graphs made, as it does for a render object.
 type Scripted = { bytes: ArrayBuffer; destroyed: boolean };
 type Graph = { views: T.InterleavedBufferAttribute[]; draw(): void };
+type Statistics = { render: { calls: number }; memory: { attributes: number; geometries: number } };
+type GeometryCache = { updateAttribute(a: object, type: number): void; initGeometry(renderObject: object): void; _geometryDisposeListeners: Map<object, () => void> };
 async function sharedRig(gated: boolean) {
   const common = 'three/src/renderers/common/';
-  const { default: Attributes } = await import(common + 'Attributes.js') as { default: new (backend: object, info: object) => Cache };
-  const { default: Geometries } = await import(common + 'Geometries.js') as { default: new (attributes: object, info: object) => { updateAttribute(a: object, type: number): void } };
+  const { default: Attributes } = await import(common + 'Attributes.js') as { default: new (backend: object, info: object) => Cache & { has(attribute: object): boolean } };
+  const { default: Geometries } = await import(common + 'Geometries.js') as { default: new (attributes: object, info: object) => GeometryCache };
+  const { default: Info } = await import(common + 'Info.js') as { default: new () => Statistics };
   const scope = globalThis as { GPUBufferUsage?: object }, had = scope.GPUBufferUsage;
   scope.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, STORAGE: 128, INDIRECT: 256 };
   const shaders = createShaderBuilder(), backend = shaders.renderer.backend as unknown as { device: object; get(o: object): { buffer?: Scripted } };
@@ -1748,13 +1753,17 @@ async function sharedRig(gated: boolean) {
       new Uint8Array(buffer.bytes, at).set(new Uint8Array(data.buffer, data.byteOffset + from * data.BYTES_PER_ELEMENT, count * data.BYTES_PER_ELEMENT));
     } },
   });
-  const info = { render: { calls: 0 }, createAttribute() {}, destroyAttribute() {} };
+  const info = new Info();
   const cache = new Attributes(backend, info), geometries = new Geometries(cache, info);
   if (gated) uploadOnChange(cache);
   const scene = new T.Scene(), camera = new T.PerspectiveCamera();
   const mesh = new T.InstancedMesh(new T.BoxGeometry(), new T.MeshBasicNodeMaterial(), 2048);
   mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);
   scene.add(mesh);
+  // Every attribute a graph here draws, as a render object of the mesh would list them.
+  const drawn = new Set<object>();
+  geometries.initGeometry({ geometry: mesh.geometry, getAttributes: () => [...drawn] });
+  const listener = geometries._geometryDisposeListeners.get(mesh.geometry)!;
   type Built = {
     scene: T.Scene; material: T.Material; camera: T.Camera; context: { material: T.Material }; build(): void;
     updateBeforeNodes: { eventType?: string; updateBefore(frame: object): void }[];
@@ -1767,6 +1776,7 @@ async function sharedRig(gated: boolean) {
     builder.scene = scene; builder.material = mesh.material; builder.camera = camera; builder.context.material = mesh.material;
     builder.build();
     const attributes = builder.getAttributesArray().map(a => a.node?.attribute ?? mesh.geometry.getAttribute(a.name));
+    for (const attribute of attributes) drawn.add(attribute);
     // three carries the matrices' version and update ranges to their buffer before the frame (Instance.js).
     const before = builder.updateBeforeNodes.filter(node => node.eventType === 'beforeFrame');
     const views = attributes.filter((a): a is T.InterleavedBufferAttribute => (a as T.InterleavedBufferAttribute).isInterleavedBufferAttribute === true && a.array === mesh.instanceMatrix.array);
@@ -1788,6 +1798,11 @@ async function sharedRig(gated: boolean) {
     /** Writes so far to a buffer of the matrices, and how many such buffers were made. */
     written: () => writes.filter(matrices).length,
     made: () => created.filter(matrices).length,
+    /** three's books: attributes in its statistics, attributes its cache has a record of, geometries, and listeners. */
+    books: () => [info.memory.attributes, [...drawn].filter(attribute => cache.has(attribute)).length, info.memory.geometries,
+      geometries._geometryDisposeListeners.size + Number(mesh.geometry.hasEventListener('dispose', listener as never))],
+    /** Disposes the mesh's geometry: three deletes its attributes and every view drawn with it. */
+    tearDown() { mesh.geometry.dispose(); },
     dispose() { shaders.dispose(); if (!had) delete scope.GPUBufferUsage; },
   };
 }
@@ -1917,6 +1932,80 @@ for (const first of ['a view three knows', 'a new graph'] as const) test(`a buff
   g.draw();
   assert.equal(dead.destroyed, true);
   remade(g === a ? [a, b, c, r.graph()] : [g, a, b, c], 50);
+});
+
+// A buffer that could not be made again leaves three with none for the data. A teardown may come before any draw
+// retries (the scene leaves WebGPU when a frame throws), and three r186 reads that buffer to destroy it for every
+// view it deletes: left alone it throws there, with the view's record gone and its statistics, the remaining views
+// and the geometry's listener all left behind.
+for (const first of ['a view three knows', 'a new graph'] as const) test(`a geometry disposed after a buffer could not be made again (${first}) is disposed whole: nothing throws and three's books close`, async t => {
+  const { r, a, c, dead } = await destroyedRig(t);
+  assert.deepEqual(r.books(), [14, 14, 1, 2], 'the position, the normal and twelve views; one geometry; its listener, which three keeps in two places');
+  r.cache.delete(c.views[0]);
+  r.write(50);
+  const g = first === 'a new graph' ? r.graph() : a;
+  r.state.refusals = 1;
+  assert.throws(() => g.draw(), /out of memory/);
+  assert.equal(r.held(a), undefined, 'three keeps no buffer for the matrices');
+  r.tearDown();
+  assert.deepEqual([r.books(), r.written(), r.made(), dead.destroyed], [[0, 0, 0, 0], 1, 1, true]);
+});
+
+test('a view deleted after a buffer could not be made again is deleted cleanly, and a view that is left still has the buffer made', async t => {
+  const { r, a, b, c, remade } = await destroyedRig(t);
+  r.cache.delete(c.views[0]);
+  r.write(50);
+  r.state.refusals = 1;
+  assert.throws(() => a.draw(), /out of memory/);
+  const before = r.books();
+  assert.notEqual(r.cache.delete(b.views[0]), null, 'three had a record of it, and deletes it without a buffer to destroy');
+  assert.deepEqual([r.books(), r.held(a), a.views[0].data.updateRanges.length, r.cache.get(a.views[0]).version],
+    [[before[0] - 1, before[1] - 1, 1, 2], undefined, 1, 1], 'one attribute fewer in the books; the change still waits on a buffer');
+  a.draw();
+  remade([a, b, c, r.graph()], 50);
+  r.tearDown();
+  assert.deepEqual(r.books(), [0, 0, 0, 0]);
+});
+
+test('the backend is left to destroy every buffer but the one it does not have: its own errors pass, on its own receiver', async () => {
+  const path = 'three/src/renderers/common/Attributes.js';
+  const { default: Attributes } = await import(path) as { default: new (backend: object, info: object) => Cache };
+  const kept = new WeakMap<object, { buffer?: object }>(), log: string[] = [];
+  let refuse = false;
+  const name = (o: object) => (o as { name: string }).name;
+  const backend = {
+    get(o: object) { let entry = kept.get(o); if (!entry) kept.set(o, entry = {}); return entry; },
+    delete(o: object) { log.push(`drop ${name(o)}`); kept.delete(o); },
+    createAttribute(a: { data?: object }) { if (refuse) throw new Error('out of memory'); backend.get(a.data ?? a).buffer ??= {}; },
+    updateAttribute() {},
+    // As three: the buffer of the data is read and destroyed, with no check that there is one.
+    destroyAttribute(this: object, a: { data?: object }) {
+      assert.equal(this, backend, 'called on the backend');
+      const { buffer } = backend.get(a.data ?? a) as { buffer: object };
+      log.push(`destroy ${name(a.data ?? a)} ${Object.keys(buffer).length}`);
+      backend.delete(a);
+    },
+  };
+  const cache = new Attributes(backend, { createAttribute() {}, destroyAttribute() {} });
+  uploadOnChange(cache);
+  const named = <A extends object>(o: A, as: string) => Object.assign(o, { name: as });
+  const buffer = named(sharedBuffer(), 'buffer'), [a, b, c] = viewsOf(buffer).map((view, i) => named(view, 'abc'[i]));
+  const fixed = named(sharedBuffer().setUsage(T.StaticDrawUsage), 'fixed'), [s] = viewsOf(fixed).map(view => named(view, 's'));
+  for (const view of [a, b, c]) cache.update(view, VERTEX);
+  cache.delete(c);
+  refuse = true;
+  assert.throws(() => cache.update(a, VERTEX), /out of memory/);
+  assert.throws(() => cache.update(s, VERTEX), /out of memory/);
+  assert.deepEqual(log, ['destroy buffer 0', 'drop c', 'drop buffer']);
+  // The marked data with no buffer: only what is kept for the view is dropped.
+  cache.delete(b);
+  assert.deepEqual(log.slice(3), ['drop b']);
+  // Data the gate does not follow, with no buffer either: three's own failure is three's to report.
+  assert.throws(() => cache.delete(s), TypeError);
+  refuse = false;
+  cache.update(a, VERTEX);
+  cache.delete(a);
+  assert.deepEqual(log.slice(4), ['drop buffer', 'destroy buffer 0', 'drop a'], 'made again, and then destroyed by the backend as any buffer is');
 });
 
 test('deleting a view three never saw destroys nothing: the buffer stays, and nothing is written or made', async t => {

@@ -379,8 +379,17 @@ export interface AttributeCache {
   update(attribute: UploadSource, type: number): void;
   /** Destroys the attribute's GPU buffer, which for a view is the buffer every view of its data shares. Null: it had none. */
   delete?(attribute: UploadSource): unknown;
-  /** three's backend: `delete` drops what it keeps for an object, `createAttribute` makes a vertex attribute's buffer, mapped. */
-  backend?: { delete?(object: object): unknown; createAttribute?(attribute: UploadSource): void };
+  /**
+   * three's backend. `get` is what it keeps for an object (for a buffer, the GPU buffer) and `delete` drops that;
+   * `createAttribute` makes a vertex attribute's buffer, mapped; `destroyAttribute` destroys the buffer an attribute
+   * is in and drops what is kept for the attribute.
+   */
+  backend?: {
+    get?(object: object): { buffer?: unknown } | undefined;
+    delete?(object: object): unknown;
+    createAttribute?(attribute: UploadSource): void;
+    destroyAttribute?(attribute: UploadSource): void;
+  };
 }
 /** Held by a shared buffer that was destroyed with one of its views: the next draw makes it again. */
 const DESTROYED = -1;
@@ -401,10 +410,12 @@ const DESTROYED = -1;
  *
  * Deleting one view destroys the buffer under all of them, and three goes on keeping the destroyed buffer for the
  * data: it would make no new one for a later view, and every send would go to the dead one. So the next draw of any
- * view of that data drops what three keeps for it and has the buffer made again, from the data as it is then.
+ * view of that data drops what three keeps for it and has the buffer made again, from the data as it is then. When
+ * that fails (the device refuses the allocation) three keeps no buffer at all for the data until a draw succeeds,
+ * and deleting a further view meanwhile, as a teardown does, must not ask three to destroy one.
  */
 export function uploadOnChange(cache: AttributeCache): void {
-  const update = cache.update, remove = cache.delete;
+  const update = cache.update, remove = cache.delete, backend = cache.backend, destroy = backend?.destroyAttribute;
   const held = new WeakMap<object, number>();
   cache.update = function (attribute, type) {
     if (!attribute.isInterleavedBufferAttribute) {
@@ -434,7 +445,7 @@ export function uploadOnChange(cache: AttributeCache): void {
   };
   /** A new buffer for data whose buffer was destroyed. Nothing is recorded until it exists, so a failure is retried. */
   function remake(attribute: UploadSource, type: number, source: UploadBuffer, record: { version?: number }) {
-    const backend = cache.backend, version = source.version;
+    const version = source.version;
     // Not at the deletion: three reads the entry again for each further view of the data that is deleted.
     backend?.delete?.(source);
     if (record.version !== undefined && backend?.createAttribute) backend.createAttribute(attribute);
@@ -449,6 +460,15 @@ export function uploadOnChange(cache: AttributeCache): void {
     // Made mapped, the buffer holds everything: the ranges that were waiting to be sent are in it.
     source.clearUpdateRanges?.();
   }
+  if (backend?.get && backend.delete && destroy) backend.destroyAttribute = function (attribute) {
+    // three reads the buffer it keeps for the data and throws when there is none, before it has finished deleting
+    // the view. Only what it keeps for the view is left to drop; the data stays marked, for the draw that retries.
+    if (attribute.isInterleavedBufferAttribute && held.get(attribute.data!) === DESTROYED && backend.get!(attribute.data!)?.buffer === undefined) {
+      backend.delete!(attribute);
+      return;
+    }
+    return destroy.call(this, attribute);
+  };
   if (!remove) return;
   cache.delete = function (attribute) {
     const source = attribute.isInterleavedBufferAttribute ? attribute.data : undefined;
