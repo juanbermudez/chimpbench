@@ -24,7 +24,6 @@ import { REACTIVE, sceneOutputs } from './webgpu-post';
 
 type V2 = T.Node<'vec2'>;
 type V3 = T.Node<'vec3'>;
-type V4 = T.Node<'vec4'>;
 type F1 = T.Node<'float'>;
 type Holder = { value: unknown };
 type Uniforms = Record<string, Holder | undefined>;
@@ -389,7 +388,8 @@ export interface AuxActors {
  * hears the bytes these meshes draw from before any of them is drawn and again when that grows; while it refuses,
  * none of them is drawn.
  */
-export function createAuxActors(actors: T.Object3D, bridge: LightBridge, casterLayer: number | null, reserve: (bytes: number) => boolean = () => true): AuxActors {
+export function createAuxActors(actors: T.Object3D, bridge: LightBridge, casterLayer: number | null,
+  reserve: (bytes: number, objects: Iterable<object>) => boolean = () => true): AuxActors {
   const ported = new Map<T.Material, T.NodeMaterial | null>();   // source material to its port; null: not drawn
   const original = new Map<Drawn, T.Material>();
   const hidden = new Set<Drawn>(), casters = new Set<Drawn>();
@@ -490,7 +490,7 @@ export function createAuxActors(actors: T.Object3D, bridge: LightBridge, casterL
       // The layer adds one pick mesh per animal as it appears; a new child may be a new kind of mesh.
       if (actors.children.length !== children) { children = actors.children.length; scan(); }
       if (total !== granted) {
-        const ok = reserve(total);
+        const ok = reserve(total, counted);
         if (ok) granted = total;
         if (ok !== drawn) {
           drawn = ok;

@@ -86,12 +86,15 @@ export interface PortraitHost {
   bind(mesh: T.Mesh): boolean;
   /** Asked once, before the target exists, for PORTRAIT_BYTES. False: no picture now; asked again on the next request. */
   reserve(bytes: number): boolean;
+  /** Runs what makes the picture's GPU resources (its target on the first draw, its readback buffer), so they are counted with it. */
+  within?<R>(fn: () => R): R;
   /** Shadow maps the main frame has just drawn. The picture reads them as they are and never draws them again. */
   shadows?: readonly T.LightShadow[];
 }
 
 export function createGpuPortrait(host: PortraitHost) {
   const { renderer, scene } = host, shadows = host.shadows ?? [];
+  const counted = <R>(fn: () => R): R => (host.within ? host.within(fn) : fn());
   const camera = new T.PerspectiveCamera(FOV, 1, 0.05, 60);
   camera.layers.set(PORTRAIT_LAYER);
   const subject: PortraitSubject = { head: new T.Vector3(), face: new T.Vector3(0, 0, 1), up: new T.Vector3(0, 1, 0), size: 1 };
@@ -114,7 +117,7 @@ export function createGpuPortrait(host: PortraitHost) {
     scene.background = null;
     renderer.setRenderTarget(target);
     renderer.setClearColor(0x000000, 0);
-    try { return fn(); } finally {
+    try { return counted(fn); } finally {
       renderer.setRenderTarget(priorTarget);
       renderer.setClearColor(clear, priorAlpha);
       scene.background = priorBackground;
@@ -175,7 +178,7 @@ export function createGpuPortrait(host: PortraitHost) {
       aimed(() => renderer.render(scene, camera));
       stats.drawMs = performance.now() - t0;
       busy = true;
-      renderer.readRenderTargetPixelsAsync(target, 0, 0, N, N).then(pixels => {
+      counted(() => renderer.readRenderTargetPixelsAsync(target!, 0, 0, N, N)).then(pixels => {
         busy = false;
         if (disposed) return;
         const t1 = performance.now(), ok = paint(canvas, pixels as Uint16Array);

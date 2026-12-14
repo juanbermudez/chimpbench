@@ -42,6 +42,8 @@ export interface FieldSwapOptions<W> {
   now?: () => number;
   /** GPU bytes a window will occupy. Default 0 (nothing reserved). */
   bytes?: (win: W) => number;
+  /** A window's bytes have been reserved as row `row`: the caller ties the window's resources to it. */
+  claimed?: (win: W, row: string) => void;
   /** Frees GPU memory that can be rebuilt (caches). Called once when the new window does not fit. */
   evict?: () => void;
   /**
@@ -100,6 +102,7 @@ export function createFieldSwap<W>(
     }
     if (!ok) { held = true; heldUsed = ledger.used(); heldCap = ledger.capBytes; return false; }
     rows++; row = name; held = false; heldUsed = -1;
+    options.claimed?.(win as W, name);
     return true;
   }
 
@@ -160,7 +163,7 @@ export function createFieldSwap<W>(
       const bytes = options.bytes?.(first) ?? 0;
       if (!ledger || bytes <= 0) return;
       const name = `field-window#${++rows}`;
-      if (ledger.reserve(name, bytes, 'env')) shownRow = name;
+      if (ledger.reserve(name, bytes, 'env')) { shownRow = name; options.claimed?.(first, name); }
     },
   };
 }

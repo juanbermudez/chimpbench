@@ -41,7 +41,9 @@ import {
   STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv, type EnvPasses, type EnvTargets,
 } from './env-bridge-stub';
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
-import { LEDGER_CAP, createGpuLedger } from './ledger';
+import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
+import { tapDevice } from './gpu-tap';
+import { LEDGER_CAP, createGpuLedger, type LedgerScope } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
@@ -65,7 +67,8 @@ export type EnvFactory = (mats: Mats, owner: Owner) => EnvPasses;
 type NodeClock = { update(): void };
 type Internals = { _nodes?: { nodeFrame?: NodeClock }; _animation?: { stop(): void } };
 type GpuBackend = {
-  get(object: object): { texture?: GPUTexture };
+  /** three's record of an object: a texture's GPU texture, a render target's cached pass descriptors (gone when it is disposed). */
+  get(object: object): { texture?: GPUTexture; descriptors?: object };
   /** three calls this with the descriptor of every pass it is about to begin (WebGPUBackend.js beginRender, beginCompute). */
   initTimestampQuery(type: string, uid: unknown, descriptor: { timestampWrites?: GPURenderPassTimestampWrites }): void;
   /** Ends the pass of a render call and submits its commands. */
@@ -80,31 +83,22 @@ const FRAME_KINDS = ['paced', 'burst', 'batch'] as const;
 /** Simulated time a replayed frame advances the environment by. */
 const REPLAY_DT = 1 / 60;
 
-/** GPU bytes a window's meshes and textures occupy, from the CPU data that is uploaded as is. */
-function windowBytes(win: EnvWindow): number {
-  const geometries = new Set<T.BufferGeometry>(), textures = new Set<T.Texture>();
-  let bytes = 0;
-  const add = (t: T.Texture | null | undefined) => {
-    if (!t?.isTexture || textures.has(t)) return;
-    textures.add(t);
-    const image = t.image as { width?: number; height?: number; data?: ArrayBufferView } | undefined;
-    bytes += image?.data ? image.data.byteLength : Math.ceil((image?.width ?? 0) * (image?.height ?? 0) * 4 * (t.generateMipmaps ? 4 / 3 : 1));
-  };
-  for (const root of [win.terrain.group, win.vegetation.group, win.water.mesh]) root.traverse(object => {
-    const mesh = object as T.Mesh<T.BufferGeometry, T.Material | T.Material[]>;
-    if (!mesh.isMesh) return;
-    if (!geometries.has(mesh.geometry)) {
-      geometries.add(mesh.geometry);
-      for (const name in mesh.geometry.attributes) bytes += (mesh.geometry.attributes[name].array as ArrayBufferView).byteLength;
-      if (mesh.geometry.index) bytes += (mesh.geometry.index.array as ArrayBufferView).byteLength;
-    }
-    for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-      const m = material as T.MeshStandardMaterial;
-      add(m.map); add(m.normalMap); add(m.roughnessMap); add(m.alphaMap);
-    }
-  });
-  add(win.terrain.heightTexture); add(win.terrain.groundTexture); add(win.terrain.waterSlopes);
-  return bytes;
+/**
+ * The row of the one shadow map, and the names three gives its two textures (ShadowNode.js). The name is the one the
+ * environment passes reserve their shadow map under, so their forecast and three's textures meet in one row.
+ */
+const SHADOW_ROW: LedgerScope = { name: 'env:shadow-map', owner: 'env' };
+const SHADOW_LABELS = { ShadowMap: SHADOW_ROW, ShadowDepthTexture: SHADOW_ROW } as const;
+/** Bytes a texel of the shadow map costs: three makes an RGBA8 colour target beside the depth24plus one it samples. */
+const SHADOW_TEXEL_BYTES = 8;
+/** The smallest shadow map the stand-in light falls back to when larger ones are refused. */
+const SHADOW_LEAST = 256;
+/** Frames a window has been on screen when its forecast is checked against what was uploaded: early, and once more. */
+const SETTLE_AFTER = [120, 1200] as const;
+
+/** What the device will hold for a window, object by object: its meshes' buffers and the textures they sample. */
+function windowObjects(win: EnvWindow): Map<object, number> {
+  return gpuObjects([win.terrain.group, win.vegetation.group, win.water.mesh], [win.terrain.heightTexture, win.terrain.groundTexture, win.terrain.waterSlopes]);
 }
 
 export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter: GPUAdapter | undefined,
@@ -157,6 +151,35 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     };
     const assets = owner.own(createDefaultAssets(gpuRef, compression as Compression, ledger));
     const assetPump = createAssetPump(assets);
+    /** Whether a reserved row has forecast `object` already: it is another window's, or an asset's. */
+    const forecast = (object: object) => { const row = ledger.rowOf(object); return !!row && ledger.rows().has(row.name); };
+    /** Bytes a window adds to the device: what it shares with one that is already there, or on its way, is not its own. */
+    function windowBytes(w: EnvWindow): number {
+      let bytes = 0;
+      for (const [object, size] of windowObjects(w)) if (!ledger.resident(object) && !forecast(object)) bytes += size;
+      return bytes;
+    }
+    /** Row `row` has been reserved for `w`: what the device makes for the window's objects is counted in it. */
+    const windowRow = new WeakMap<EnvWindow, string>(), trimmed = new WeakMap<object, string>();
+    function claimWindow(w: EnvWindow, row: string) {
+      ledger.own(row, 'env', ...windowObjects(w).keys());
+      windowRow.set(w, row);
+    }
+    /**
+     * A window that has been on screen for a while: what its row still forecasts for buffers that no material reads
+     * (three uploads an attribute only when a shader asks for it) is given back, each buffer once.
+     */
+    function settleWindow(w: EnvWindow) {
+      const row = windowRow.get(w);
+      if (!row) return;
+      let bytes = 0;
+      eachUnread([w.terrain.group, w.vegetation.group, w.water.mesh], ledger.resident, (buffer, size) => {
+        if (trimmed.get(buffer) === row || ledger.rowOf(buffer)?.name !== row) return;
+        trimmed.set(buffer, row);
+        bytes += size;
+      });
+      ledger.trim(row, bytes);
+    }
 
     // --- Environment windows.
     function habitat(x: number, z: number): EnvWindow {
@@ -172,6 +195,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     function show(win: EnvWindow) { scene.add(win.terrain.group, win.vegetation.group, win.water.mesh); }
     let win = habitat(...nextOrigin), epoch = 1;
     runSteps(bindWindow(win));
+    // The one habitat of a compressed map is reserved here, before anything else is; a field map's first window is
+    // adopted by the swap below. Nothing can be shown in its place: without it the scene falls back to WebGL2.
+    if (!field) {
+      if (!ledger.reserve('habitat', windowBytes(win), 'env')) throw new Error('The habitat does not fit in GPU memory');
+      claimWindow(win, 'habitat');
+    }
     show(win);
     passes.mount(win, epoch);
     if (stub) { scene.fog = stub.fog; scene.add(...stub.objects); }
@@ -202,13 +231,35 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const previous = owner.own(new T.DataTexture(oldData, bones.image.width, bones.image.height, T.RGBAFormat, T.FloatType));
     ledger.reserve('bone-rows', data.byteLength, 'char');
     ledger.reserve('bone-rows-previous', oldData.byteLength, 'char');
+    ledger.own('bone-rows', 'char', bones);
+    ledger.own('bone-rows-previous', 'char', previous);
     // One set of body materials per tier; Smooth's is built the first time that tier is drawn.
     const chimpSets: { high: ChimpMaterials | null; smooth: ChimpMaterials | null } = { high: null, smooth: null };
     const chimpSet = () => chimpSets[smooth ? 'smooth' : 'high'] ??= owner.own(createChimpMaterials(bones, previous, passes.light, look.look, look.xray, smooth));
-    const packer = createBodyPacker((id, bytes) => ledger.reserve(`chimp-mesh:${id}`, bytes, 'char'), id => ledger.release(`chimp-mesh:${id}`));
+    const packer = createBodyPacker((id, _bytes, { buffer, index, replaced }) => {
+      // The packed buffer is new; the index may be an asset's, which the asset's row has forecast already.
+      const row = `chimp-mesh:${id}`, mine = index && !forecast(index) ? [buffer, index] : [buffer];
+      if (!ledger.reserve(row, mine.reduce((sum, held) => sum + attributeBytes(held), 0), 'char')) return false;
+      ledger.own(row, 'char', ...mine);
+      // What the packed buffer stands in for is never uploaded: an asset's row gives back what it forecast for it,
+      // which is the whole of each array buffer its attributes are views of (gpuBytesOf in assets/manager.ts).
+      for (const source of replaced) {
+        const held = (source as T.InterleavedBufferAttribute).isInterleavedBufferAttribute ? (source as T.InterleavedBufferAttribute).data : source as T.BufferAttribute;
+        const from = ledger.rowOf(held), bytes = (held.array as ArrayBufferView).buffer;
+        if (!from || from.name === row || trimmed.get(bytes) === from.name || ledger.resident(held)) continue;
+        trimmed.set(bytes, from.name);
+        ledger.trim(from.name, bytes.byteLength);
+      }
+      return true;
+    }, id => ledger.release(`chimp-mesh:${id}`));
     // Everything else the layer draws: props, nests, remains, colobus and the overlays. The stand-in's shadow camera
     // draws layer 1; a real adapter draws casters itself.
-    const aux = createAuxActors(actors, passes.light, stub ? 1 : null, bytes => ledger.reserve('actors-aux', bytes, 'char'));
+    const aux = createAuxActors(actors, passes.light, stub ? 1 : null, (bytes, objects) => {
+      const ok = ledger.reserve('actors-aux', bytes, 'char');
+      // Also by their arrays: an instanced mesh's matrices reach the device in a buffer three wraps around them.
+      if (ok) for (const object of objects) ledger.own('actors-aux', 'char', object, (object as { array?: object }).array);
+      return ok;
+    });
     // The UI's picture of one animal (webgpu-portrait.ts): the layer's portrait instance with a still of the body, lit
     // for a view of its own. Both exist from the first request on.
     let portrait: GpuPortrait | null = null, still: T.NodeMaterial | null = null;
@@ -294,6 +345,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const sceneRT = owner.own(new T.RenderTarget(1, 1, { count: 2, type: T.HalfFloatType, depthBuffer: true, stencilBuffer: false, samples: 0, generateMipmaps: false }));
     sceneRT.depthTexture = new T.DepthTexture(1, 1, T.FloatType);
     sceneRT.textures[0].name = 'output'; sceneRT.textures[1].name = 'motionDepth';
+    ledger.own('scene', 'core', sceneRT.textures[0], sceneRT.textures[1], sceneRT.depthTexture);
     const sceneMRT = createSceneMRT();
     const targets: EnvTargets = { output: sceneRT.textures[0], motionDepth: sceneRT.textures[1], depth: sceneRT.depthTexture, hiZ: [] };
     const inputs = { color: null as unknown as GPUTexture, motion: null as unknown as GPUTexture, depth: null as unknown as GPUTexture };
@@ -306,20 +358,46 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       rig.resize(width, height);
       sizeDirty = cut = true;
     }
-    /** Brings the targets to the current sizes. False: the old ones are still counted, draw again next frame. */
+    /** The side of the stand-in's shadow map for the tier and the view. */
+    const shadowWanted = (perspective: boolean) => (perspective && quality === 'high' && !smooth ? (env.sunDir.y < 0.2 ? 1280 : 2048) : 1024);
+    /**
+     * Everything sized for the old picture leaves the GPU: the scene slot, the post chain's targets, and the
+     * stand-in's shadow map when the tier wants a smaller one (the map is then drawn again at its new size).
+     */
+    function vacateTargets() {
+      if (!sceneHeld) { sceneRT.dispose(); ledger.release('scene'); sceneHeld = true; sceneW = sceneH = 0; }
+      post!.vacate();
+      if (stub && shadowSize > shadowWanted((rig.camera as T.PerspectiveCamera).isPerspectiveCamera === true)) {
+        (scene.getObjectByName('key-light') as T.DirectionalLight | undefined)?.shadow.map?.dispose();
+        ledger.release(SHADOW_ROW.name);
+        shadowSize = 0;
+      }
+    }
+    /**
+     * Brings the targets to the current sizes. False: what they replace is still counted, draw again next frame.
+     * Throws when the picture does not fit with nothing left to wait for; the scene then falls back to WebGL2.
+     */
     function applySize(): boolean {
-      const { internalW: w, internalH: h, nativeW, nativeH } = sizes;
+      const { internalW: w, internalH: h, nativeW, nativeH } = sizes, tier = smooth ? 'Smooth' : quality;
       ledger.setCap(smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high);
+      // The environment goes first: on the way down what it held for the higher tier leaves before anything is sized.
+      const envReady = passes.setTier?.(smooth) ?? true;
       if (w !== sceneW || h !== sceneH || sceneHeld) {
         if (!ledger.reserve('scene', w * h * 20, 'core')) {
-          // Old and new together do not fit: give the old slot back and wait for the frames that drew into it.
-          if (!sceneHeld) { sceneRT.dispose(); ledger.release('scene'); sceneHeld = true; sceneW = sceneH = 0; }
-          return false;
+          // The new slot does not fit beside what is there: the old picture's targets leave first, and with them a
+          // window that was being built for it. Then the frames that drew into them have to finish.
+          vacateTargets();
+          if (swap?.pending) swap.cancel();
+          if (ledger.pending() > 0) return false;
+          if (!ledger.reserve('scene', w * h * 20, 'core')) throw new Error(`The ${tier} picture does not fit in GPU memory: its scene targets were refused`);
         }
         sceneRT.setSize(w, h);
         sceneW = w; sceneH = h; sceneHeld = false;
       }
-      if (post!.resize(w, h, nativeW, nativeH, !smooth && quality === 'high') !== 'ok') return false;
+      const sized = post!.resize(w, h, nativeW, nativeH, !smooth && quality === 'high');
+      if (sized === 'refused') throw new Error(`The ${tier} picture does not fit in GPU memory: its history was refused`);
+      if (!envReady && ledger.pending() === 0) throw new Error(`The ${tier} environment does not fit in GPU memory`);
+      if (sized !== 'ok' || !envReady) return false;
       renderer!.setSize(nativeW, nativeH, false);
       sizeDirty = false;
       return true;
@@ -360,7 +438,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // Compiles the new window's programs against the scene's lights and targets while it is still detached.
         for (const root of [next.terrain.group, next.vegetation.group, next.water.mesh]) await renderer!.compileAsync(root, rig.camera, scene);
       },
-      ledger, { bytes: windowBytes, discard: w => field.dispose(w), vacate: vacateWindow }) : null;
+      ledger, { bytes: windowBytes, claimed: claimWindow, discard: w => field.dispose(w), vacate: vacateWindow }) : null;
     swap?.adopt(win);
     function commitWindow(next: EnvWindow) {
       show(next);
@@ -370,6 +448,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       windowOff = false;
       win = next;
+      shownAt = serial; settled = 0;
       passes.mount(win, ++epoch);
       rig.setObstacles(win.vegetation.lobes, win.vegetation.trunkList, ...win.origin);
       cut = true;
@@ -393,6 +472,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const pace = createPace(), lastEye = new T.Vector3(), lastRotation = new T.Quaternion();
     let last = performance.now(), first = true, replay = false, lastCamera = rig.camera;
     let serial = 0, phase = 0, steady = 0, far = false, fence = false, retired = -1, frameEma = 1 / 60;
+    // The serial the window on screen was first shown at, and how many of SETTLE_AFTER's checks it has had.
+    let shownAt = 0, settled = 0;
     // Probes: the picture's pass drawn with every frame, so its GPU time reads as a difference of two batches.
     const probe = { portrait: false };
 
@@ -496,15 +577,20 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const late: ShadowPass[] = [], shadowFrame = { renderer: null as unknown as T.WebGPURenderer, scene, camera: rig.camera as T.Camera };
     let drawingLate = false;
     function holdShadows() {
+      const backend = renderer!.backend as unknown as GpuBackend;
       late.length = 0;
       for (const object of scene.children) {
         const light = object as ShadowLight;
         const shadow = light.isLight && light.castShadow ? light.shadow : undefined, node = shadow?.shadowNode;
         if (!shadow || !node) continue;
-        // three's own schedule twice: the map does not exist before the first material that reads it is built, and a
-        // new size replaces the texture, which has to happen before the scene's bind groups take it.
+        // three's own schedule three times: the map does not exist before the first material that reads it is built,
+        // a new size replaces the texture, and so does drawing a map that was disposed (given back on a tier
+        // change). The new texture has to exist before the scene's bind groups take it. A disposed map can look
+        // alive: a program compiled meanwhile makes a texture to sample in its place, which the map's first pass then
+        // replaces. What tells is three's record of the target, which holds pass descriptors once it has been drawn.
         const map = node.shadowMap;
-        const ready = deferShadows && light.visible && !!map && map.width === shadow.mapSize.width && map.height === shadow.mapSize.height;
+        const ready = deferShadows && light.visible && !!map && map.width === shadow.mapSize.width && map.height === shadow.mapSize.height
+          && !!backend.get(map).descriptors;
         shadow.autoUpdate = !ready;
         if (!ready) continue;
         shadow.needsUpdate = false;
@@ -644,6 +730,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       Object.assign(historyKey, nextKey); hasKey = true;
       far = farStrategyView(far, perspective, rig.frameHeight());
       const f = envFrame;
+      if (settled < SETTLE_AFTER.length && serial - shownAt >= SETTLE_AFTER[settled]) { settled++; settleWindow(win); }
       f.serial = ++serial; f.epoch = epoch; f.win = win; f.camera = camera; f.dt = dt; f.elapsed = frame.elapsed; f.simRate = frame.simRate;
       f.focusX = t.x; f.focusZ = t.z; f.width = sceneW; f.height = sceneH; f.smooth = smooth; f.farRTS = far;
       f.reducedMotion = reducedMotion?.matches === true; f.cut = cut; f.resetHistory = reset;
@@ -652,10 +739,19 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         const low = T.MathUtils.smoothstep(env.sunDir.y, 0, 0.44), v = stub.view;
         v.focusY = t.y; v.perspective = perspective; v.eyeFar = (camera as T.PerspectiveCamera).far;
         v.shadowSpan = perspective ? 24 : Math.max(15, rig.shadowExtent());
-        const size = perspective && quality === 'high' ? (env.sunDir.y < 0.2 ? 1280 : 2048) : 1024;
-        // The shadow map is reserved before it grows; a refusal keeps the size it has.
-        if (size !== shadowSize && ledger.reserve('shadow-map', size * size * 4, 'env')) shadowSize = size;
-        v.shadowSize = shadowSize || size;
+        let size = shadowWanted(perspective);
+        // The shadow map is reserved before it changes size; a refusal keeps the size it has. With none (the
+        // picture's targets have just been sized again) it takes the largest size that fits.
+        if (size !== shadowSize) {
+          let fits = ledger.reserve(SHADOW_ROW.name, size * size * SHADOW_TEXEL_BYTES, SHADOW_ROW.owner);
+          while (!fits && !shadowSize && size > SHADOW_LEAST) {
+            size = Math.max(SHADOW_LEAST, size >> 1);
+            fits = ledger.reserve(SHADOW_ROW.name, size * size * SHADOW_TEXEL_BYTES, SHADOW_ROW.owner);
+          }
+          if (fits) shadowSize = size;
+        }
+        // The light cannot do without a map: with every size refused the smallest is made, and counted as it is made.
+        v.shadowSize = shadowSize || SHADOW_LEAST;
         v.fogNear = perspective ? 18 : Math.max(1, camera.position.distanceTo(t) - 50);
         v.fogFar = v.fogNear + (perspective ? 138 + 100 * low : 265);
       }
@@ -775,6 +871,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (disposed) { device.destroy(); return; }
       Object.assign(compression, caps.compression);
       const gpu = new T.WebGPURenderer({ canvas, device, alpha: false, antialias: false, reversedDepthBuffer: true, depth: false, stencil: false });
+      // From here on the ledger hears of every texture and buffer the device is asked for, three's own included.
+      owner.own(tapDevice(device, ledger, gpu.backend, SHADOW_LABELS));
       gpu.onDeviceLost = () => {}; // The listener below also catches explicit device destruction.
       void device.lost.then(info => {
         if (!disposed) recover(`WebGPU device lost: ${info.reason} ${info.message}`);
@@ -821,6 +919,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       timer = frameTimer; post = chain; renderer = gpu;
       const keyLight = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
       portrait = createGpuPortrait({ renderer: gpu, scene, bind: bindPortrait, reserve: bytes => ledger.reserve('portrait', bytes, 'char'),
+        within: fn => ledger.within('portrait', 'char', fn),
         shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
       resize();
       Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, gpuTimes, gpuLog, portrait, probe,

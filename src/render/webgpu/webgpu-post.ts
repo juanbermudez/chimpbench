@@ -148,6 +148,8 @@ export interface Post {
    * counted (a frame that used them has not finished), skip this frame. 'refused': they do not fit under the cap.
    */
   resize(inW: number, inH: number, outW: number, outH: number, bloom: boolean): 'ok' | 'wait' | 'refused';
+  /** Gives the sized targets back, for a tier change that does not fit beside them. resize() makes them again. */
+  vacate(): void;
   /** Encodes and submits every pass of the chain. `target` is the swapchain view (or the fixture's). */
   render(inputs: PostInputs, target: GPUTextureView, serial: number): void;
   /** Switches the history storage. False when the device cannot do it; the next frame resets history. */
@@ -676,14 +678,16 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   const name = (row: string) => prefix + row;
   const reserve = (row: string, bytes: number) => !ledger || ledger.reserve(name(row), bytes, owner);
   const release = (row: string) => ledger?.release(name(row));
+  /** Creates what `row` was reserved for: the ledger counts it there as the device makes it. */
+  const make = <R>(row: string, fn: () => R): R => (ledger ? ledger.within(name(row), owner, fn) : fn());
   for (const [row, bytes] of Object.entries(POST_FIXED_ROWS)) if (!reserve(row, bytes)) throw new Error(`No GPU memory for ${row}`);
 
   const params = defaultParams();
   const data = new Float32Array(UNIFORM_FLOATS);
-  const ubo = device.createBuffer({ size: UNIFORM_BYTES, usage: BUF.UNIFORM | BUF.COPY_DST });
-  const meter = device.createBuffer({ size: METER_BYTES, usage: BUF.STORAGE | BUF.COPY_SRC | BUF.COPY_DST });
+  const ubo = make('post-uniforms', () => device.createBuffer({ size: UNIFORM_BYTES, usage: BUF.UNIFORM | BUF.COPY_DST }));
+  const meter = make('metering', () => device.createBuffer({ size: METER_BYTES, usage: BUF.STORAGE | BUF.COPY_SRC | BUF.COPY_DST }));
   { const start = new Float32Array(METER_BYTES / 4); start[METER.bins] = 1; start[METER.bins + 1] = 1; device.queue.writeBuffer(meter, 0, start); }
-  const black = device.createTexture({ size: [1, 1], format: 'rgba16float', usage: TEX.BINDING });
+  const black = make('post-black', () => device.createTexture({ size: [1, 1], format: 'rgba16float', usage: TEX.BINDING }));
   const blackView = black.createView();
   const linear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
 
@@ -734,13 +738,15 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   function createSized(inW: number, inH: number, outW: number, outH: number, bloom: boolean) {
     const textures: GPUTexture[] = [], views: GPUTextureView[] = [];
     const shared = kind === 'rgb9e5';
-    for (let i = 0; i < (shared ? 1 : 2); i++) {
-      const t = device.createTexture({ size: [outW, outH], format: HISTORY_FORMAT[kind], usage: shared ? TEX.COPY_DST | TEX.BINDING : TEX.TARGET | TEX.BINDING });
-      textures.push(t); views.push(t.createView());
-    }
-    banks = { written: shared ? device.createBuffer({ size: historyStride(outW) * outH * 4, usage: BUF.STORAGE | BUF.COPY_SRC }) : null, textures, views };
-    previousZ = device.createBuffer({ size: previousZBytes(inW, inH), usage: BUF.STORAGE });
-    bloomLevels = bloom ? bloomSizes(inW, inH).map(([w, h]) => device.createTexture({ size: [w, h], format: 'rgba16float', usage: TEX.TARGET | TEX.BINDING })) : [];
+    banks = make('history', () => {
+      for (let i = 0; i < (shared ? 1 : 2); i++) {
+        const t = device.createTexture({ size: [outW, outH], format: HISTORY_FORMAT[kind], usage: shared ? TEX.COPY_DST | TEX.BINDING : TEX.TARGET | TEX.BINDING });
+        textures.push(t); views.push(t.createView());
+      }
+      return { written: shared ? device.createBuffer({ size: historyStride(outW) * outH * 4, usage: BUF.STORAGE | BUF.COPY_SRC }) : null, textures, views };
+    });
+    previousZ = make('previous-z', () => device.createBuffer({ size: previousZBytes(inW, inH), usage: BUF.STORAGE }));
+    bloomLevels = bloom ? make('bloom', () => bloomSizes(inW, inH).map(([w, h]) => device.createTexture({ size: [w, h], format: 'rgba16float', usage: TEX.TARGET | TEX.BINDING }))) : [];
     bloomViews = bloomLevels.map(t => t.createView());
     Object.assign(size, { inW, inH, outW, outH, bloom });
     groups = null; valid = false; bank = 0;
@@ -751,6 +757,11 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
       return false;
     }
     return true;
+  }
+  function vacate() {
+    if (!banks) return;
+    destroySized();
+    for (const row of sizedRows) release(row);
   }
   function resize(inW: number, inH: number, outW: number, outH: number, bloom: boolean): 'ok' | 'wait' | 'refused' {
     if (disposed) return 'refused';
@@ -888,7 +899,7 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   }
 
   return {
-    get kind() { return kind; }, params, size, resize, render,
+    get kind() { return kind; }, params, size, resize, vacate, render,
     get bank() { return bank; }, get passes() { return passes; },
     async setKind(next) {
       if (disposed) return false;
@@ -906,7 +917,7 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     async readMeter() {
       const bytes = 16;
       if (ledger && !ledger.reserve(name('meter-readback'), bytes, owner)) return new Float32Array(4);
-      const staging = device.createBuffer({ size: bytes, usage: BUF.MAP_READ | BUF.COPY_DST });
+      const staging = make('meter-readback', () => device.createBuffer({ size: bytes, usage: BUF.MAP_READ | BUF.COPY_DST }));
       const encoder = device.createCommandEncoder();
       encoder.copyBufferToBuffer(meter, METER.bins * 4, staging, 0, bytes);
       device.queue.submit([encoder.finish()]);
@@ -1068,9 +1079,10 @@ async function runFixtureAt(device: GPUDevice, ledger: GpuLedger | null, kinds: 
   const all: HistoryKind[] = ['fp16', ...usable];
   const bytes = inW * inH * 20 + 32 + all.length * W * H * 8;
   if (ledger && !ledger.reserve('fixture:targets', bytes, 'core')) throw new Error('No GPU memory for the history fixture');
-  const targets = ['rgba16float', 'rgba16float', 'depth32float'].map(format => device.createTexture({ size: [inW, inH], format: format as GPUTextureFormat, usage: TEX.TARGET | TEX.BINDING }));
+  const make = <R>(fn: () => R): R => (ledger ? ledger.within('fixture:targets', 'core', fn) : fn());
+  const targets = make(() => ['rgba16float', 'rgba16float', 'depth32float'].map(format => device.createTexture({ size: [inW, inH], format: format as GPUTextureFormat, usage: TEX.TARGET | TEX.BINDING })));
   const [color, motion, depth] = targets;
-  const shot = device.createBuffer({ size: 32, usage: BUF.UNIFORM | BUF.COPY_DST }), shotData = new Float32Array(8);
+  const shot = make(() => device.createBuffer({ size: 32, usage: BUF.UNIFORM | BUF.COPY_DST })), shotData = new Float32Array(8);
   const module = device.createShaderModule({ code: FIXTURE_WGSL });
   const source = await device.createRenderPipelineAsync({
     layout: 'auto', vertex: { module, entryPoint: 'vertex' },
@@ -1092,8 +1104,8 @@ async function runFixtureAt(device: GPUDevice, ledger: GpuLedger | null, kinds: 
       post.params.invProjection.set(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, -Z, 0, 0, 0, 1);
       Object.assign(post.params, { exposureMode: EXPOSURE_MODE.fixed, exposureBase: 1, bloom: 0, grain: 0, vignette: 0, tonemap: 'agx' });
       chains.push(post);
-      outputs.push(device.createTexture({ size: [W, H], format: 'rgba8unorm', usage: TEX.TARGET | TEX.COPY_SRC }));
-      readbacks.push(device.createBuffer({ size: W * H * 4, usage: BUF.MAP_READ | BUF.COPY_DST }));
+      outputs.push(make(() => device.createTexture({ size: [W, H], format: 'rgba8unorm', usage: TEX.TARGET | TEX.COPY_SRC })));
+      readbacks.push(make(() => device.createBuffer({ size: W * H * 4, usage: BUF.MAP_READ | BUF.COPY_DST })));
     }
     const views = outputs.map(t => t.createView());
     const rows: FixtureRow[] = [];

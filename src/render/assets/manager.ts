@@ -233,13 +233,28 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     });
   }
   const ownerOf = (e: AssetEntry) => e.owner === 'env' ? 'env' as const : e.owner === 'char' ? 'char' as const : 'core' as const;
+  /** Ties what the device will make for an asset to the asset's row: its texture, or its meshes' buffers. */
+  function claim(row: string, entry: AssetEntry, kind: AssetKind, value: unknown) {
+    if (!ledger || !value || kind === 'bin') return;
+    const owner = ownerOf(entry);
+    if (kind !== 'glb') { ledger.own(row, owner, value as object); return; }
+    (value as GLTF).scene?.traverse(o => {
+      const g = (o as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
+      if (!g) return;
+      for (const name of Object.keys(g.attributes)) {
+        const a = g.attributes[name] as THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
+        ledger.own(row, owner, (a as THREE.InterleavedBufferAttribute).data ?? a);
+      }
+      ledger.own(row, owner, g.index);
+    });
+  }
   function settle(d: Decoded) {
     const r = d.rec;
     r.value = d.value; r.state = 'ready'; r.generation++; r.tries = 0;
     const layer = r.entry!.array;
     // A layer stays on the CPU: the array it belongs to is what goes to the GPU, once, when all of it is here.
     if (layer) { r.gpuBytes = 0; touch(layer.name); }
-    else { r.gpuBytes = d.bytes; stats.residentBytes += d.bytes; io.upload(d.kind, d.value); }
+    else { r.gpuBytes = d.bytes; stats.residentBytes += d.bytes; claim(ledgerName(r.id), r.entry!, d.kind, d.value); io.upload(d.kind, d.value); }
     for (const fn of r.ready) fn(r.value);
   }
 
@@ -311,6 +326,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     if (a.value) { retired.push(a.value); ledger?.release(arrayRow(name, a.generation)); }
     stats.residentBytes += bytes - a.bytes;
     a.value = built; a.bytes = bytes; a.generation++; a.state = 'ready'; a.dirty = false; a.heldUsed = -1;
+    claim(arrayRow(name, a.generation), need.owner!, 'ktx2', built);
     io.upload('ktx2', built);
     return bytes;
   }

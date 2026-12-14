@@ -14,7 +14,11 @@ import {
 import {
   CORE_OPTIONAL, EXTRA_OPTIONAL, REQUIRED_LIMITS, checkLimits, negotiateDevice, planFeatures,
 } from '../src/render/webgpu/capability';
-import { LEDGER_CAP, chainPixels, coreRows, createGpuLedger, textureBytes } from '../src/render/webgpu/ledger';
+import {
+  LEDGER_CAP, RELEASED_ROW, UNCLAIMED_ROW, chainPixels, coreRows, createGpuLedger, formatBlock, textureBytes, textureDescriptorBytes,
+} from '../src/render/webgpu/ledger';
+import { attributeBytes, eachUnread, gpuObjects, threeTextureBytes } from '../src/render/webgpu/gpu-objects';
+import { tapDevice } from '../src/render/webgpu/gpu-tap';
 import {
   FRAME_TIMER_BYTES, FRAME_TIMER_MARKS, FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createTimerFrames, percentile,
   type FrameTimer, type TimerScope,
@@ -214,6 +218,298 @@ test('texture sizes and the core rows are the formulas of the memory table', () 
   const high = coreRows(1920, 1200, 2880, 1800, false), smooth = coreRows(1440, 900, 2880, 1800, true);
   assert.ok(high.temporalCore + high.hiZ + high.bloom + high.metering < LEDGER_CAP.high / 2);
   assert.ok(smooth.temporalCore + smooth.metering < LEDGER_CAP.smooth / 2);
+});
+
+// What the device makes, reported by the tap (GP-7): a reservation is a forecast, the count is what exists.
+
+test('a row counts the larger of its forecast and what the device holds of it', () => {
+  const ledger = createGpuLedger(10_000), short: string[] = [];
+  ledger.onShortfall(name => short.push(name));
+  assert.ok(ledger.reserve('scene', 1000, 'core'));
+  const first = ledger.created('scene', 'core', 600);
+  ledger.created('scene', 'core', 300);
+  assert.equal(ledger.used(), 1000, 'what exists is inside the forecast');
+  const extra = ledger.created('scene', 'core', 400);
+  assert.equal(ledger.used(), 1300, 'the device made more than was forecast: it is counted');
+  assert.equal(ledger.live(), 1300);
+  assert.deepEqual(ledger.table(), [{ name: 'scene', owner: 'core', reserved: 1000, created: 1300 }]);
+  ledger.destroyed(extra);
+  ledger.destroyed(extra);
+  assert.equal(ledger.used(), 1000, 'a ticket is taken off once');
+  assert.equal(ledger.live(), 900);
+  // Nobody reserved this one: it is a row all the same, and it goes when its last resource does.
+  const stray = ledger.created('surprise', 'env', 50);
+  assert.equal(ledger.used(), 1050);
+  assert.equal(ledger.usedBy('env'), 50);
+  ledger.destroyed(stray);
+  assert.deepEqual(ledger.table().map(line => line.name), ['scene']);
+  assert.deepEqual(short, [], 'under the cap nobody is told');
+  ledger.created('scene', 'core', 9500);
+  assert.deepEqual(short, ['scene'], 'three cannot be refused in the middle of a draw: the listeners hear instead');
+  assert.ok(ledger.used() >= ledger.live());
+  assert.throws(() => ledger.created('scene', 'core', -1), RangeError);
+  void first;
+});
+
+test('a released row counts what is still on the device, then until the frames that could read it are done', () => {
+  const ledger = createGpuLedger(10_000);
+  ledger.reserve('window', 1000, 'env');
+  const big = ledger.created('window', 'env', 700), small = ledger.created('window', 'env', 200);
+  ledger.submit(3);
+  ledger.release('window');
+  assert.equal(ledger.used(), 900, 'the forecast is gone, what exists is not');
+  assert.equal(ledger.pending(), 0, 'and nothing waits: a tapped row is fenced as its resources are destroyed');
+  assert.deepEqual(ledger.table(), [{ name: RELEASED_ROW, owner: 'env', reserved: 0, created: 900 }]);
+  ledger.destroyed(big);
+  assert.equal(ledger.used(), 900, 'frame 3 may still read it');
+  assert.equal(ledger.pending(), 700);
+  assert.equal(ledger.live(), 200);
+  ledger.retire(3);
+  assert.equal(ledger.used(), 200);
+  ledger.destroyed(small);
+  assert.equal(ledger.used(), 0, 'nothing in flight: free at once');
+  assert.deepEqual(ledger.table(), []);
+});
+
+test('a tapped row reserved again is a resize: the old resource is counted beside the new one until it is gone', () => {
+  const ledger = createGpuLedger(1000);
+  ledger.reserve('scene', 600, 'core');
+  const old = ledger.created('scene', 'core', 600);
+  assert.equal(ledger.reserve('scene', 500, 'core'), false, '600 on the device and 500 more do not fit in 1000');
+  assert.equal(ledger.used(), 600);
+  assert.ok(ledger.reserve('scene', 400, 'core'));
+  assert.equal(ledger.used(), 600, 'still the old one');
+  ledger.created('scene', 'core', 400);
+  assert.equal(ledger.used(), 1000, 'both are resident');
+  ledger.destroyed(old);
+  assert.equal(ledger.used(), 400);
+  assert.deepEqual([...ledger.rows()], [['scene', 400]]);
+});
+
+test('an object keeps its row while the row is reserved, and a scope names the row of what has none', () => {
+  const ledger = createGpuLedger(10_000), shared = {}, mine = {};
+  ledger.reserve('window#1', 100, 'env');
+  ledger.own('window#1', 'env', shared, null, undefined);
+  ledger.reserve('window#2', 100, 'env');
+  ledger.own('window#2', 'env', shared, mine);
+  assert.deepEqual(ledger.rowOf(shared), { name: 'window#1', owner: 'env' }, 'the window that brought it has it');
+  assert.deepEqual(ledger.rowOf(mine), { name: 'window#2', owner: 'env' });
+  assert.equal(ledger.rowOf({}), undefined);
+  assert.equal(ledger.resident(shared), false);
+  const ticket = ledger.created('window#1', 'env', 40, shared);
+  assert.equal(ledger.resident(shared), true);
+  ledger.release('window#1');
+  ledger.own('window#2', 'env', shared);
+  assert.deepEqual(ledger.rowOf(shared), { name: 'window#2', owner: 'env' }, 'its row is gone: the next to claim it has it');
+  assert.equal(ledger.used(), 140, 'the forecast of window#2 and what window#1 left on the device');
+  ledger.destroyed(ticket);
+  assert.equal(ledger.resident(shared), false);
+  assert.equal(ledger.scope(), null);
+  assert.equal(ledger.within('post', 'core', () => ledger.scope()?.name), 'post');
+  assert.throws(() => ledger.within('post', 'core', () => { throw new Error('halfway'); }), /halfway/);
+  assert.equal(ledger.scope(), null, 'the scope ends with the call, also when it throws');
+});
+
+test('rows reserved by name alone and what arrives unclaimed are one thing, counted once', () => {
+  // The environment passes reserve by name and say nothing of the objects: what three makes for them is unclaimed.
+  const ledger = createGpuLedger(1000);
+  assert.ok(ledger.reserve('env:win:1', 300, 'env'));
+  assert.ok(ledger.reserve('env:shared', 100, 'env'));
+  const first = ledger.created(UNCLAIMED_ROW, 'core', 250);
+  assert.equal(ledger.used(), 400, 'what arrived is what was reserved');
+  assert.equal(ledger.pooled(), 250);
+  assert.deepEqual([ledger.usedBy('env'), ledger.usedBy('core')], [400, 0]);
+  ledger.created(UNCLAIMED_ROW, 'core', 250);
+  assert.equal(ledger.used(), 500, 'more arrived than was reserved: all of it is counted');
+  assert.equal(ledger.pooled(), 400);
+  assert.equal(ledger.live(), 500);
+  assert.equal(ledger.reserve('env:win:2', 601, 'env'), false, '1001 B of reservations against 500 B that exist: one over');
+  assert.ok(ledger.reserve('env:win:2', 600, 'env'));
+  assert.equal(ledger.used(), 1000);
+  ledger.release('env:win:2');
+  ledger.submit(1);
+  ledger.release('env:win:1');
+  assert.equal(ledger.used(), 500, 'a forecast that leaves takes nothing that exists with it');
+  assert.equal(ledger.pending(), 0, 'what it stood for is fenced when the device destroys it');
+  ledger.destroyed(first);
+  assert.equal(ledger.pending(), 250);
+  assert.equal(ledger.used(), 500);
+  ledger.retire(1);
+  assert.equal(ledger.used(), 250);
+  assert.ok(ledger.used() >= ledger.live());
+  // A row the device has made something for is not pooled: its own count is known.
+  const own = createGpuLedger(1000);
+  own.reserve('habitat', 300, 'env');
+  own.created('habitat', 'env', 100);
+  own.created(UNCLAIMED_ROW, 'core', 80);
+  assert.equal(own.used(), 380);
+  assert.equal(own.pooled(), 0);
+});
+
+test('a forecast that will not come true is trimmed, and what exists is counted whatever the forecast', () => {
+  const ledger = createGpuLedger(1000);
+  ledger.reserve('habitat', 500, 'env');
+  ledger.trim('habitat', 120);
+  assert.deepEqual([...ledger.rows()], [['habitat', 380]]);
+  assert.equal(ledger.used(), 380);
+  ledger.created('habitat', 'env', 400);
+  ledger.trim('habitat', 1000);
+  assert.equal(ledger.rows().get('habitat'), 0, 'never below nothing');
+  assert.equal(ledger.used(), 400);
+  ledger.trim('nobody', 10);
+  ledger.trim('habitat', -5);
+  assert.equal(ledger.used(), 400);
+  // Trimming is not a resize: it fits where a smaller reservation of a tapped row would be refused.
+  const full = createGpuLedger(1000);
+  full.reserve('habitat', 900, 'env');
+  full.created('habitat', 'env', 800);
+  assert.equal(full.reserve('habitat', 850, 'env'), false, 'as a resize, 800 on the device and 850 more');
+  full.trim('habitat', 50);
+  assert.equal(full.used(), 850);
+});
+
+test('a texture descriptor is counted with every mip, layer and sample, in whole blocks', () => {
+  assert.equal(textureDescriptorBytes({ size: [2048, 2048], format: 'rgba8unorm-srgb', mipLevelCount: 6 }), 22_364_160);
+  assert.equal(textureDescriptorBytes({ size: { width: 256, height: 256, depthOrArrayLayers: 7 }, format: 'rgba8unorm', mipLevelCount: 9 }), 2_446_668);
+  // The shadow map three makes: an RGBA8 target beside the depth it samples, 8 B a texel.
+  for (const side of [1024, 2048]) {
+    assert.equal(textureDescriptorBytes({ size: [side, side], format: 'rgba8unorm' }) + textureDescriptorBytes({ size: [side, side], format: 'depth24plus' }), side * side * 8);
+  }
+  assert.equal(textureDescriptorBytes({ size: [176, 176], format: 'rgba16float', sampleCount: 4 }), 991_232);
+  assert.equal(textureDescriptorBytes({ size: [10, 10], format: 'astc-6x6-unorm' }), 2 * 2 * 16);
+  assert.equal(textureDescriptorBytes({ size: [10, 6], format: 'bc1-rgba-unorm', mipLevelCount: 2 }), 3 * 2 * 8 + 2 * 1 * 8);
+  assert.equal(textureDescriptorBytes({ size: [8, 8, 8], format: 'r8unorm', dimension: '3d', mipLevelCount: 2 }), 512 + 64);
+  assert.equal(textureDescriptorBytes({ size: [8, 8, 8], format: 'r8unorm', mipLevelCount: 2 }), 8 * (64 + 16), 'layers do not halve');
+  assert.equal(textureDescriptorBytes({ size: [4], format: 'r8unorm' }), 4);
+  assert.deepEqual(formatBlock('rgb9e5ufloat'), [1, 1, 4]);
+  assert.deepEqual(formatBlock('depth32float-stencil8'), [1, 1, 8]);
+  assert.deepEqual(formatBlock('etc2-rgba8unorm-srgb'), [4, 4, 16]);
+  assert.deepEqual(formatBlock('a-format-of-the-future'), [1, 1, 4], 'unknown counts as four bytes a texel, never as nothing');
+});
+
+test('the device tap counts every texture and buffer in the row of what it is made for', () => {
+  const ledger = createGpuLedger(1_000_000);
+  type Fake = { destroyed: number; destroy(): void };
+  const fake = (): Fake => ({ destroyed: 0, destroy() { this.destroyed++; } });
+  // The device's own calls live on its prototype, as GPUDevice's do.
+  class Device { createTexture(_: GPUTextureDescriptor) { return fake(); } createBuffer(_: GPUBufferDescriptor) { return fake(); } }
+  const device = new Device();
+  // three's backend, as far as the tap goes: it is handed the object and asks the device.
+  const backend = {
+    createAttribute(attribute: { array: { byteLength: number } }) { return device.createBuffer({ size: attribute.array.byteLength, usage: 0 }); },
+    createTexture(_texture: object) { return device.createTexture({ size: [4, 4], format: 'rgba8unorm', usage: 0 }); },
+  };
+  const shadow = { name: 'env:shadow-map', owner: 'env' } as const;
+  const tap = tapDevice(device as unknown as GPUDevice, ledger, backend, { ShadowMap: shadow });
+  // 1. Made for an object that has a row.
+  const position = { array: new Float32Array(30) }, texture = {};
+  ledger.reserve('habitat', 500, 'env');
+  ledger.own('habitat', 'env', position, texture);
+  const buffer = backend.createAttribute(position);
+  backend.createTexture(texture);
+  assert.deepEqual(ledger.table(), [{ name: 'habitat', owner: 'env', reserved: 500, created: 120 + 64 }]);
+  assert.equal(ledger.resident(position), true);
+  // 2. Made for a wrapper three puts around an array that has a row (an instanced mesh's matrices), and for an
+  //    interleaved attribute, whose buffer belongs to its data.
+  const matrices = new Float32Array(32), data = { array: new Float32Array(8) };
+  ledger.own('habitat', 'env', matrices, data);
+  backend.createAttribute({ array: matrices });
+  backend.createAttribute({ isInterleavedBufferAttribute: true, data, array: data.array } as unknown as { array: Float32Array });
+  assert.equal(ledger.table()[0].created, 184 + 128 + 32);
+  assert.equal(ledger.resident(matrices), true);
+  assert.equal(ledger.resident(data), true);
+  // 3. No object: the row of the code that is running, then the row its label names, then nobody's.
+  ledger.within('history', 'core', () => device.createBuffer({ size: 1000, usage: 0 }));
+  device.createTexture({ size: [16, 16], format: 'rgba8unorm', usage: 0, label: 'ShadowMap' });
+  const loose = device.createBuffer({ size: 48, usage: 0, label: 'bindingBuffer_1' });
+  backend.createAttribute({ array: new Float32Array(4) });
+  const rows = Object.fromEntries(ledger.table().map(line => [line.name, line.created]));
+  assert.deepEqual(rows, { habitat: 344, history: 1000, 'env:shadow-map': 1024, [UNCLAIMED_ROW]: 64 });
+  assert.equal(ledger.used(), 500 + 1000 + 1024 + 64);
+  assert.equal(ledger.live(), 344 + 1000 + 1024 + 64);
+  // 4. Destroyed: off the count, once, and the device's own destroy still runs.
+  buffer.destroy();
+  buffer.destroy();
+  loose.destroy();
+  assert.equal(buffer.destroyed, 2);
+  assert.equal(ledger.live(), 344 - 120 + 1000 + 1024 + 16);
+  assert.equal(ledger.resident(position), false);
+  // 5. Disposed, the device and the backend are as they were, and what exists stays counted.
+  const createAttribute = backend.createAttribute;
+  tap.dispose();
+  assert.equal(Object.hasOwn(device, 'createTexture') || Object.hasOwn(device, 'createBuffer'), false);
+  assert.notEqual(backend.createAttribute, createAttribute, 'the backend has its own call back');
+  const settled = ledger.live();
+  device.createBuffer({ size: 4096, usage: 0 });
+  assert.equal(ledger.live(), settled);
+  // 6. A creation that throws is not counted.
+  class Broken extends Device { override createTexture(_: GPUTextureDescriptor): Fake { throw new Error('out of memory'); } }
+  const broken = new Broken();
+  tapDevice(broken as unknown as GPUDevice, ledger);
+  assert.throws(() => broken.createTexture({ size: [64, 64], format: 'rgba8unorm', usage: 0 }), /out of memory/);
+  assert.equal(ledger.live(), settled);
+});
+
+test('a buffer is sized as three uploads it: narrow integers widened, items and the whole padded to four bytes', () => {
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Float32Array(30), 3)), 120);
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Uint16Array(6), 1)), 24, 'a 16 bit index goes up as 32 bit');
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Uint32Array(6), 1)), 24);
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Uint8Array(8), 4)), 32, 'bytes that are not normalized become 32 bit');
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Uint8Array(9), 3, true)), 12, 'three normalized bytes an item: each padded to four');
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Int16Array(9), 3, true)), 24, 'three normalized shorts an item: six bytes padded to eight');
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Int16Array(8), 4, true)), 16);
+  assert.equal(attributeBytes(new THREE.BufferAttribute(new Uint8Array(5), 1, true)), 8, 'the whole is a multiple of four');
+  const interleaved = new THREE.InterleavedBuffer(new Float32Array(35), 7);
+  assert.equal(attributeBytes(interleaved), 140);
+  assert.equal(attributeBytes(new THREE.InterleavedBufferAttribute(interleaved, 3, 0)), 140, 'a view is sized as the buffer it is a view of');
+  const storage = new T.StorageBufferAttribute(new Float32Array(30), 3);
+  assert.equal(attributeBytes(storage), 160, 'a storage buffer holds a vec3 as a vec4');
+});
+
+test('a texture is sized with the levels three asks for, and a window object by object, each once', () => {
+  const data = (w: number, h: number) => new THREE.DataTexture(new Uint8Array(w * h * 4), w, h);
+  const plain = data(64, 32);
+  assert.equal(threeTextureBytes(plain), 64 * 32 * 4, 'one level unless it asks for more');
+  const mipped = data(64, 32);
+  mipped.generateMipmaps = true;
+  assert.equal(threeTextureBytes(mipped), textureBytes(64, 32, 1, 1, 1, 4, 7));
+  const half = new THREE.DataTexture(new Uint16Array(16 * 16 * 4), 16, 16, THREE.RGBAFormat, THREE.HalfFloatType);
+  assert.equal(threeTextureBytes(half), 16 * 16 * 8);
+  const crowns = data(2048, 2048);
+  crowns.mipmaps = Array.from({ length: 6 }, () => ({ data: new Uint8Array(0), width: 1, height: 1 })) as unknown as typeof crowns.mipmaps;
+  assert.equal(threeTextureBytes(crowns), 22_364_160, 'the levels it carries, not a full chain');
+  const compressed = new THREE.CompressedTexture([{ data: new Uint8Array(4096), width: 64, height: 64 }, { data: new Uint8Array(1024), width: 32, height: 32 }] as unknown as THREE.CompressedTextureMipmap[], 64, 64);
+  assert.equal(threeTextureBytes(compressed), 5120, 'a compressed texture is what it stores');
+  assert.equal(threeTextureBytes(new THREE.Texture()), 0, 'no image yet: nothing');
+
+  // A window: a mesh and an instanced mesh on one geometry, a material with a texture of its own and one in a node graph.
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(36), 3));
+  geometry.setAttribute('aObj', new THREE.BufferAttribute(new Float32Array(12), 1));
+  geometry.setIndex(new THREE.BufferAttribute(new Uint16Array(18), 1));
+  const material = new THREE.MeshBasicMaterial({ map: plain });
+  const sampled = data(8, 8);
+  const graph = { isNode: true, traverse(visit: (node: object) => void) { visit(this); visit({ isTextureNode: true, value: sampled }); visit({ isTextureNode: true, value: null }); } };
+  (material as unknown as { colorNode: object }).colorNode = graph;
+  const root = new THREE.Group(), instanced = new THREE.InstancedMesh(geometry, material, 4);
+  instanced.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(12), 3);
+  root.add(new THREE.Mesh(geometry, material), instanced);
+  const extra = data(4, 4);
+  const objects = gpuObjects([root] as unknown as T.Object3D[], [extra, null, plain] as unknown as T.Texture[]);
+  assert.deepEqual([...objects.values()].sort((a, b) => a - b), [48, 48, 64, 72, 144, 256, 256, 8192]);
+  assert.equal(objects.get(geometry.index!), 72, 'the 16 bit index as it is uploaded');
+  assert.equal(objects.get(instanced.instanceMatrix.array), 256, 'instance matrices by their array: three uploads a wrapper of its own around it');
+  assert.equal(objects.has(instanced.instanceMatrix), false);
+  assert.equal(objects.get(sampled), 256, 'a texture the material only samples from a node graph');
+  assert.equal(objects.get(plain), 8192, 'once, however many meshes and lists name it');
+
+  // Unread: the geometry is on the device (its positions are) and aObj is not, because no material asked for it.
+  const position = geometry.getAttribute('position'), unread: [object, number][] = [];
+  eachUnread([root] as unknown as T.Object3D[], object => object === position || object === geometry.index, (buffer, bytes) => unread.push([buffer, bytes]));
+  assert.deepEqual(unread, [[geometry.getAttribute('aObj'), 48]]);
+  unread.length = 0;
+  eachUnread([root] as unknown as T.Object3D[], () => false, (buffer, bytes) => unread.push([buffer, bytes]));
+  assert.deepEqual(unread, [], 'a geometry that has not been drawn yet is still expected whole');
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1190,8 +1486,8 @@ test('the picture is lit as its own view: no screen occlusion, no air, the rest 
     keyDir: node('dir'), keyRadiance: node('radiance'),
     keyVisibility: (p, n) => { calls.push(`visibility ${(p as unknown as { name: string }).name} ${(n as unknown as { name: string }).name}`); return node('v') as unknown as T.Node<'float'>; },
     occlusion: () => { calls.push('occlusion'); return node('o') as unknown as T.Node<'vec4'>; },
-    irradiance: (p, d) => { calls.push(`irradiance ${(d as unknown as { name: string }).name}`); return node('i'); },
-    reflection: (r, k) => { calls.push(`reflection ${(k as unknown as { name: string }).name}`); return node('r'); },
+    irradiance: (_p, d) => { calls.push(`irradiance ${(d as unknown as { name: string }).name}`); return node('i'); },
+    reflection: (_r, k) => { calls.push(`reflection ${(k as unknown as { name: string }).name}`); return node('r'); },
     air: () => { calls.push('air'); return node('a') as unknown as T.Node<'vec4'>; },
   };
   const light = portraitLight(bridge);

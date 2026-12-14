@@ -98,6 +98,11 @@ export interface EnvPasses {
   readonly light: LightBridge;
   mount(win: EnvWindow, epoch: number): void;
   begin(frame: EnvFrame, loads: SupportLoads): void;
+  /**
+   * Brings what the passes hold on the GPU to the tier, before the picture's own targets are sized for it: on the
+   * way down everything of the higher tier leaves before anything is reserved. False: still waiting for memory.
+   */
+  setTier?(smooth: boolean): boolean;
   compute(gpu: T.WebGPURenderer, frame: EnvFrame, poses: KineticSnapshot): void;
   shadows(gpu: T.WebGPURenderer, frame: EnvFrame, drawCasters: (cascade: number, group: 'static' | 'dynamic' | 'all') => void): void;
   lighting(gpu: T.WebGPURenderer, frame: EnvFrame, rt: EnvTargets): void;

@@ -791,13 +791,17 @@ export function packBody(geometry: T.BufferGeometry, cache: WeakMap<object, Pack
   return created ? packed : null;
 }
 
+/** A packed body buffer as the device will see it: the buffer, the index it is drawn with, and the attributes it stands in for. */
+export interface PackedRow { buffer: T.InterleavedBuffer; index: T.BufferAttribute | null; replaced: readonly (T.BufferAttribute | T.InterleavedBufferAttribute)[] }
 /**
  * Packs the body meshes of one scene and counts the packed buffers. `reserve` hears of a buffer (its vertex and index
- * bytes) before the first mesh draws from it and may refuse it; `release` hears when its last geometry is gone.
+ * bytes, and what the device will hold them for) before the first mesh draws from it and may refuse it; `release`
+ * hears when its last geometry is gone.
  * A wrapper geometry that borrows a level's attributes is taken to belong to one mesh.
  */
-export function createBodyPacker(reserve: (id: number, bytes: number) => boolean, release: (id: number) => void) {
-  type Row = { id: number; held: boolean; bytes: number; geometries: Set<T.BufferGeometry> };
+export function createBodyPacker(reserve: (id: number, bytes: number, row: PackedRow) => boolean, release: (id: number) => void) {
+  type Row = PackedRow & { id: number; held: boolean; bytes: number; geometries: Set<T.BufferGeometry> };
+  const none: PackedRow['replaced'] = [];
   const cache = new WeakMap<object, PackedBody>();
   const rows = new Map<T.InterleavedBuffer, Row>();
   const bufferOf = new WeakMap<T.BufferGeometry, T.InterleavedBuffer>(), geometryOf = new WeakMap<T.Object3D, T.BufferGeometry>();
@@ -820,6 +824,10 @@ export function createBodyPacker(reserve: (id: number, bytes: number) => boolean
         if (last) leave(last);
         geometryOf.set(mesh, geometry);
       }
+      // The attributes the packed buffer is about to stand in for: they stay off the device from here on.
+      const position = geometry.getAttribute('position') as T.BufferAttribute | T.InterleavedBufferAttribute | undefined;
+      const replaced = position && !(position as T.InterleavedBufferAttribute).isInterleavedBufferAttribute
+        ? BODY_ATTRIBUTES.map(([name]) => geometry.getAttribute(name)).filter(a => !!a) : none;
       packBody(geometry, cache);
       const buffer = (geometry.getAttribute('position') as T.InterleavedBufferAttribute).data;
       let row = rows.get(buffer);
@@ -827,11 +835,11 @@ export function createBodyPacker(reserve: (id: number, bytes: number) => boolean
         // New to this buffer: a level that has just arrived, or a shell that now borrows a finer level.
         leave(geometry);
         if (!geometry.hasEventListener('dispose', gone)) geometry.addEventListener('dispose', gone);
-        if (!row) rows.set(buffer, row = { id: next++, held: false, bytes: (buffer.array as Float32Array).byteLength + ((geometry.index?.array as ArrayBufferView | undefined)?.byteLength ?? 0), geometries: new Set() });
+        if (!row) rows.set(buffer, row = { id: next++, held: false, bytes: (buffer.array as Float32Array).byteLength + ((geometry.index?.array as ArrayBufferView | undefined)?.byteLength ?? 0), index: geometry.index, geometries: new Set(), buffer, replaced });
         row.geometries.add(geometry);
         bufferOf.set(geometry, buffer);
       }
-      if (row && !row.held) row.held = reserve(row.id, row.bytes);
+      if (row && !row.held) row.held = reserve(row.id, row.bytes, row);
       return row?.held === true;
     },
   };

@@ -102,7 +102,8 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   const querySet = device.createQuerySet({ type: 'timestamp', count: SLOTS * MARKS });
   // One frame of resolved marks, always at offset 0 (a resolve offset must be a multiple of 256): each frame's copy
   // into its readback buffer is encoded right after its resolve, so the next frame is free to overwrite it.
-  const resolve = device.createBuffer({ size: MARK_BYTES, usage: 0x0200 | 0x0004 }); // QUERY_RESOLVE | COPY_SRC
+  const make = (descriptor: GPUBufferDescriptor) => (ledger ? ledger.within('frame-timer', 'core', () => device.createBuffer(descriptor)) : device.createBuffer(descriptor));
+  const resolve = make({ size: MARK_BYTES, usage: 0x0200 | 0x0004 }); // QUERY_RESOLVE | COPY_SRC
   // The open slot: which serial it holds, how many marks were claimed, what each mark is, and whether a pass went
   // without.
   const kinds = new Uint8Array(MARKS);
@@ -121,7 +122,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   const begun = new Float64Array(MARKS), ended = new Float64Array(MARKS), scope = new Uint8Array(MARKS), order = new Uint8Array(MARKS);
 
   const pool = Array.from({ length: POOL }, () => {
-    const buffer = device.createBuffer({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); // MAP_READ | COPY_DST
+    const buffer = make({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); // MAP_READ | COPY_DST
     const entry = { buffer, busy: false, serial: 0, marks: 0, kinds: new Uint8Array(MARKS),
       mapped() {
         if (disposed) return;
