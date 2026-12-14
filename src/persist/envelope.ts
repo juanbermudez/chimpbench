@@ -37,6 +37,8 @@ export interface PersistedSession {
 export interface SaveEnvelope {
   format: number; app: string; stateVersion: number; stateShape: string; savedAt: number;
   world: World; decider: PersistedDecider; session: PersistedSession;
+  /** Optional ChimpBench v12 LadybugDB session id so resumed worlds can re-attach per-chimp memory graphs. */
+  ladybugSessionId?: string;
 }
 /** Just the version stamps, as stored in the database next to each snapshot. */
 export type Stamp = Pick<SaveEnvelope, 'format' | 'stateVersion' | 'stateShape'>;

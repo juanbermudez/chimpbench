@@ -16,7 +16,7 @@ function object(value: unknown): value is Record<string, unknown> {
 
 export function httpProvider(id: HttpProviderId, base: () => string): DecisionProvider {
   async function request(route: string, init?: RequestInit): Promise<Record<string, unknown>> {
-    const response = await fetch(`${base()}${route}`, { ...init, redirect: id === 'endor' ? 'error' : 'follow', signal: init?.signal ?? AbortSignal.timeout(10000) });
+    const response = await fetch(`${base()}${route}`, { ...init, redirect: id === 'endor' || id === 'd1-v12' ? 'error' : 'follow', signal: init?.signal ?? AbortSignal.timeout(10000) });
     const body: unknown = await response.json().catch(() => null);
     if (!object(body)) throw new ProviderError('Invalid provider response', response.status);
     if (!response.ok) throw new ProviderError(typeof body.error === 'string' ? body.error : `Provider returned ${response.status}`, response.status,
@@ -35,6 +35,12 @@ export function httpProvider(id: HttpProviderId, base: () => string): DecisionPr
     async start() { await request('/start', { method: 'POST' }); },
     async decide(context: DecisionContext, signal: AbortSignal): Promise<ProviderAnswer> {
       return request('/decide', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(context), signal });
+    },
+    async decidePayload(payload: unknown, signal: AbortSignal): Promise<ProviderAnswer> {
+      return request('/decide', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal });
+    },
+    async reset(payload: { worldSeed: number; generation: number; ladybugSessionId?: string }): Promise<void> {
+      await request('/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     },
   };
 }

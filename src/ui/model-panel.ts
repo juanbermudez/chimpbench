@@ -22,6 +22,7 @@ const PROVIDER_DESC: Record<ProviderId, string> = {
   endor: 'Local opt-in Endor proxy. Decisions can cost money; pauses fail-closed when unavailable.',
   jev: 'Uses the configured gateway; API credentials stay on its server.',
   r15: 'Uses the verified R15 trained resource adapter on the local server across all living chimps.',
+  'd1-v12': 'Local ChimpBench v12 neurosymbolic worker (d1-Omni-2B LoRA + LadybugDB outcome memory + bio-plasticity in mode="context").',
 };
 
 export function createModelPanel(root: HTMLElement, ctx: Ctx) {

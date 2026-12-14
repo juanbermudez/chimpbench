@@ -4,11 +4,12 @@ import { createWorld, tickWorld } from '../simulation';
 import { applyDecision, resolveByRules } from '../sim/decide';
 import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
 import { optionKind } from '../sim/menu';
-import { buildPacketV2 } from '../kernel/packet-v2';
+import { buildPacketV2, PACKET_V2_MAX_TOKENS } from '../kernel/packet-v2';
 import type { KernelRequest } from '../kernel/types';
 import { observeTensor } from './tensor';
 import { buildBioMeta } from './bio-meta';
-import { DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, type HomeostaticSnapshot } from './reward';
+import { createLocalBioTracker, DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, updateLocalTrackers, type HomeostaticSnapshot, type LocalBioTracker } from './reward';
+import { TelemetryV12Accumulator } from './telemetry-v12';
 import { TICKS_PER_DAY } from './vec-env';
 import { PROFILES, TARGET_FOLLOW } from '../field/config';
 import { patrolAccuracy } from '../field/classifiers';
@@ -45,6 +46,9 @@ interface InitCfg {
   includeTensor?: boolean;
   includePacket?: boolean;
   includeBioMeta?: boolean;
+  v12Disambiguate?: boolean;
+  baseMaxTokens?: number;
+  includeTelemetryV12?: boolean;
   maxBatchSize?: number;
   batchWindowTicks?: number;
   observerSeed?: number;
@@ -78,6 +82,9 @@ interface SealedWorldSlot {
   waitingRestTicks: number;
   totalControlledTicks: number;
   lastSnap: Map<number, HomeostaticSnapshot>;
+  localTrackers: Map<number, LocalBioTracker>;
+  lastPos: Map<number, [number, number]>;
+  telemetryV12?: TelemetryV12Accumulator;
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
 
@@ -97,6 +104,9 @@ function initWorlds(raw: InitCfg): void {
     includeTensor: raw.includeTensor ?? false,
     includePacket: raw.includePacket ?? true,
     includeBioMeta: raw.includeBioMeta ?? false,
+    v12Disambiguate: raw.v12Disambiguate ?? false,
+    baseMaxTokens: raw.baseMaxTokens ?? PACKET_V2_MAX_TOKENS,
+    includeTelemetryV12: raw.includeTelemetryV12 ?? false,
     maxBatchSize: raw.maxBatchSize ?? 512,
     batchWindowTicks: 0,
     observerSeed: raw.observerSeed ?? 1,
@@ -144,6 +154,9 @@ function initWorlds(raw: InitCfg): void {
       waitingRestTicks: 0,
       totalControlledTicks: 0,
       lastSnap: new Map(),
+      localTrackers: new Map(),
+      lastPos: new Map(),
+      ...(cfg!.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator() } : {}),
       queuedStage2: [],
     };
   });
@@ -164,11 +177,26 @@ function flushObservedTick(s: SealedWorldSlot): void {
   observerStep(s.obs, s.world);
   observerStep(s.pobs, s.world);
   observerStep(s.mobs, s.world);
+  const stepDist = s.telemetryV12 ? new Map<number, number>() : null;
   for (const c of s.world.chimps) {
     if (!c.alive || c.controller !== 'model') continue;
     s.totalControlledTicks++;
     if (c.action === 'rest' && c.reason === 'Waiting for a decision') s.waitingRestTicks++;
+    if (cfg!.includeBioMeta) {
+      let tr = s.localTrackers.get(c.id);
+      if (!tr) { tr = createLocalBioTracker(); s.localTrackers.set(c.id, tr); }
+      updateLocalTrackers(s.world, c, tr);
+    }
+    if (stepDist) {
+      const prev = s.lastPos.get(c.id);
+      if (prev) {
+        const d = Math.hypot(c.position[0] - prev[0], c.position[2] - prev[1]);
+        if (d > 0) stepDist.set(c.id, d);
+      }
+      s.lastPos.set(c.id, [c.position[0], c.position[2]]);
+    }
   }
+  if (s.telemetryV12 && stepDist) s.telemetryV12.observeTick(s.world, stepDist);
 }
 
 function emitSealedItem(
@@ -190,11 +218,15 @@ function emitSealedItem(
   });
   let bioMeta: unknown = undefined;
   if (cfg!.includeBioMeta) {
+    let tr = s.localTrackers.get(c.id);
+    if (!tr) { tr = createLocalBioTracker(); s.localTrackers.set(c.id, tr); }
+    updateLocalTrackers(s.world, c, tr);
     const curr = snapshotHomeostasis(s.world, c, DEFAULT_HOMEOSTATIC_WEIGHTS);
     const prev = settleDelta ? s.lastSnap.get(c.id) : undefined;
     if (settleDelta) s.lastSnap.set(c.id, curr);
-    bioMeta = buildBioMeta(s.world, c, req.context, req.options, curr, prev, undefined, req.groups);
+    bioMeta = buildBioMeta(s.world, c, req.context, req.options, curr, prev, undefined, req.groups, tr);
   }
+  const useV12Opts = cfg!.v12Disambiguate || cfg!.baseMaxTokens !== PACKET_V2_MAX_TOKENS;
   out.push({
     reqId,
     worldIdx: s.worldIdx,
@@ -203,7 +235,17 @@ function emitSealedItem(
     timeH: s.world.time,
     numOptions: req.options.length,
     ...(cfg!.includeTensor ? { tensor: observeTensor(req.context) } : {}),
-    ...(cfg!.includePacket ? { packet: buildPacketV2(req.context) } : {}),
+    ...(cfg!.includePacket
+      ? {
+          packet: useV12Opts
+            ? buildPacketV2(req.context, PACKET_V2_MAX_TOKENS, {
+                groups: req.groups,
+                v12Disambiguate: cfg!.v12Disambiguate,
+                baseMaxTokens: cfg!.baseMaxTokens,
+              })
+            : buildPacketV2(req.context),
+        }
+      : {}),
     ...(bioMeta ? { bioMeta } : {}),
   });
 }
@@ -336,6 +378,7 @@ function applyActions(actions: Array<{ reqId: number; index: number }>): void {
       s.fallbacks++;
     } else {
       s.decisions++;
+      s.telemetryV12?.recordChoice(chosen);
     }
   }
 }
@@ -403,6 +446,14 @@ function finishAndScore() {
     waitingRestShare: totalCtrl > 0 ? Math.round((totalWait / totalCtrl) * 10000) / 10000 : 0,
     deaths: results.reduce((a, r) => a + (r.counts.deaths ?? 0), 0),
     rows: card.json.rows,
+    ...(cfg.includeTelemetryV12
+      ? {
+          telemetryBySeed: slots.map(s => ({
+            seed: s.seed,
+            telemetry: s.telemetryV12!.finalize(s.world, Math.max(1e-6, (s.world.tick - s.startTick) / TICKS_PER_DAY)),
+          })),
+        }
+      : {}),
   };
 }
 

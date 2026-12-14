@@ -7,9 +7,9 @@ import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
 import { optionKind } from '../sim/menu';
 import { applyDecision, resolveByRules } from '../sim/decide';
 import { index, ix } from '../sim/state';
-import { buildPacketV2 } from '../kernel/packet-v2';
+import { buildPacketV2, PACKET_V2_MAX_TOKENS } from '../kernel/packet-v2';
 import { buildBioMeta } from './bio-meta';
-import { DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, type HomeostaticSnapshot } from './reward';
+import { createLocalBioTracker, DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, updateLocalTrackers, type HomeostaticSnapshot, type LocalBioTracker } from './reward';
 import { observeTensor } from './tensor';
 import { TICKS_PER_DAY } from './vec-env';
 import type { World } from '../types';
@@ -37,6 +37,8 @@ interface Config {
   includePacket: boolean;
   includeTensor: boolean;
   includeBioMeta: boolean;
+  v12Disambiguate: boolean;
+  baseMaxTokens: number;
   rulesOnly: boolean;
   maxPartiesPerTroop: number;
   /** Minimum age handed to the model during threat episodes (default 0: full-population lockstep parity). */
@@ -76,6 +78,7 @@ interface EpisodeSlot {
   fallbacks: number;
   done: boolean;
   lastSnap: Map<number, HomeostaticSnapshot>;
+  localTrackers: Map<number, LocalBioTracker>;
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
 
@@ -163,6 +166,7 @@ function spawnEpisode(
     fallbacks: 0,
     done: false,
     lastSnap: new Map(),
+    localTrackers: new Map(),
     queuedStage2: [],
   });
 }
@@ -177,6 +181,8 @@ function initEpisodes(raw: Partial<Config>): void {
     includePacket: raw.includePacket ?? true,
     includeTensor: raw.includeTensor ?? false,
     includeBioMeta: raw.includeBioMeta ?? false,
+    v12Disambiguate: raw.v12Disambiguate ?? false,
+    baseMaxTokens: raw.baseMaxTokens ?? PACKET_V2_MAX_TOKENS,
     rulesOnly: raw.rulesOnly ?? false,
     maxPartiesPerTroop: raw.maxPartiesPerTroop ?? 2,
     controlMinAge: raw.controlMinAge ?? 0,
@@ -308,11 +314,15 @@ function emitThreatItem(
   });
   let bioMeta: unknown = undefined;
   if (cfg!.includeBioMeta) {
+    let tr = ep.localTrackers.get(c.id);
+    if (!tr) { tr = createLocalBioTracker(); ep.localTrackers.set(c.id, tr); }
+    updateLocalTrackers(ep.world, c, tr);
     const curr = snapshotHomeostasis(ep.world, c, DEFAULT_HOMEOSTATIC_WEIGHTS);
     const prev = settleDelta ? ep.lastSnap.get(c.id) : undefined;
     if (settleDelta) ep.lastSnap.set(c.id, curr);
-    bioMeta = buildBioMeta(ep.world, c, req.context, req.options, curr, prev, undefined, req.groups);
+    bioMeta = buildBioMeta(ep.world, c, req.context, req.options, curr, prev, undefined, req.groups, tr);
   }
+  const useV12Opts = cfg!.v12Disambiguate || cfg!.baseMaxTokens !== PACKET_V2_MAX_TOKENS;
   out.push({
     reqId,
     epIdx: ep.idx,
@@ -321,7 +331,17 @@ function emitThreatItem(
     timeH: ep.world.time,
     numOptions: req.options.length,
     ...(cfg!.includeTensor ? { tensor: observeTensor(req.context) } : {}),
-    ...(cfg!.includePacket ? { packet: buildPacketV2(req.context) } : {}),
+    ...(cfg!.includePacket
+      ? {
+          packet: useV12Opts
+            ? buildPacketV2(req.context, PACKET_V2_MAX_TOKENS, {
+                groups: req.groups,
+                v12Disambiguate: cfg!.v12Disambiguate,
+                baseMaxTokens: cfg!.baseMaxTokens,
+              })
+            : buildPacketV2(req.context),
+        }
+      : {}),
     ...(bioMeta ? { bioMeta } : {}),
   });
 }

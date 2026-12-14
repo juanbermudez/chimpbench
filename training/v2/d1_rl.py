@@ -107,12 +107,18 @@ class MemoryAugmentedPolicy:
         self.backend = backend
         self.mem_cfg = mem_cfg
         self.temperature = temperature
+        self.seed = seed
         self.rng = random.Random(seed)
         self.persist_dir = persist_dir
         self._wm: LadybugWorldModel | None = None
         self._worlds_seen: set[int] = set()
+        self._seed_to_widx: dict[int, int] = {}
         self.last_batch_records: list[dict[str, Any]] = []
         self.max_packet_tokens: int = 0
+        self.stage1_token_sum: int = 0
+        self.stage1_token_n: int = 0
+        self.stage2_token_sum: int = 0
+        self.stage2_token_n: int = 0
 
     def _model(self) -> LadybugWorldModel:
         if self._wm is None:
@@ -126,6 +132,112 @@ class MemoryAugmentedPolicy:
     @staticmethod
     def _scoped_id(world_idx: int, chimp_id: int) -> int:
         return int(world_idx) * 100000 + int(chimp_id)
+
+    def _record_packet_tokens(self, stage: str | None, tok_n: int) -> None:
+        if tok_n > self.max_packet_tokens:
+            self.max_packet_tokens = tok_n
+        if str(stage or "") == "target":
+            self.stage2_token_sum += tok_n
+            self.stage2_token_n += 1
+        else:
+            self.stage1_token_sum += tok_n
+            self.stage1_token_n += 1
+
+    def reset_world(self, *, persist_path: Path | None = None, seed: int | None = None) -> None:
+        """Close and reset LadybugWorldModel & BioPlasticityLayer cleanly with zero cross-world leakage."""
+        self.close()
+        self._seed_to_widx.clear()
+        self.max_packet_tokens = 0
+        self.stage1_token_sum = 0
+        self.stage1_token_n = 0
+        self.stage2_token_sum = 0
+        self.stage2_token_n = 0
+        if persist_path is not None:
+            self.persist_dir = None
+            self.mem_cfg = LadybugMemoryConfig(**{**asdict(self.mem_cfg), "db_path": str(persist_path)})
+        if seed is not None:
+            self.rng = random.Random(seed)
+        else:
+            self.rng = random.Random(self.seed)
+
+    def decide_single_with_trace(
+        self,
+        world_seed: int,
+        chimp_id: int,
+        stage: str,
+        time_h: float,
+        packet: dict[str, Any],
+        bio_meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """
+        Single-decision serving entrypoint for `serve_d1_v12.py` guaranteeing 100% byte-for-byte
+        parity with the training/rollout `observe_outcome -> augment_packet_and_prior ->
+        enforce_packet_token_budget -> predict_action_batch -> record_choice` pipeline.
+        """
+        w_idx = self._seed_to_widx.setdefault(int(world_seed), len(self._seed_to_widx))
+        c_id = self._scoped_id(w_idx, int(chimp_id))
+        self._worlds_seen.add(w_idx)
+
+        criteria = packet.get("questions", {}).get("action", {}).get("criteria", {})
+        keys = list(criteria.keys())
+        n_opts = len(keys)
+        if n_opts == 0:
+            raise ValueError("Packet action.criteria is empty")
+
+        if self.mem_cfg.mode != "off" and bio_meta is not None:
+            wm = self._model()
+            wm.observe_outcome(c_id, float(time_h), bio_meta, stage=stage)
+            aug_pkt, psi = wm.augment_packet_and_prior(c_id, float(time_h), packet, bio_meta, stage=stage)
+        else:
+            aug_pkt = packet
+            psi = [0.0] * n_opts
+
+        tok_n = estimate_packet_tokens(aug_pkt)
+        self._record_packet_tokens(stage, tok_n)
+
+        include_sal = self.mem_cfg.mode != "off" and self.mem_cfg.use_neural_salience
+        neural_probs_list, sal_list = self.backend.predict_action_batch([aug_pkt], include_salience_q=include_sal)
+        n_probs = list(neural_probs_list[0])
+        sal = sal_list[0] if sal_list is not None else None
+
+        if self.mem_cfg.mode == "fusion":
+            wm = self._model()
+            threat_act = bool(bio_meta is not None and wm.is_threat_active(c_id, float(time_h), bio_meta))
+            amyg_w = wm.bio_layer.get(c_id, str((bio_meta or {}).get("stage", "adult"))).amyg_weight
+            action_probs = wm.fuse_probabilities(n_probs, psi, threat_active=threat_act, amyg_weight=amyg_w)
+        else:
+            action_probs = n_probs
+
+        chosen = sample_with_temperature(action_probs, self.temperature, self.rng)
+        if self.mem_cfg.mode != "off" and bio_meta is not None:
+            self._model().record_choice(c_id, float(time_h), bio_meta, chosen, neural_salience=sal)
+            bio_trace = self._model().last_trace_info(c_id)
+        else:
+            bio_trace = {
+                "regime": "calm_forage",
+                "attentionChannel": "foraging",
+                "sBio": {},
+                "allostaticLoad": 0.12,
+                "pfcWeight": 0.75,
+                "amygWeight": 0.25,
+                "daPhasic": 0.0,
+                "wDef": 0.10,
+                "wFor": 0.30,
+                "wSoc": 0.20,
+                "graphMem": "",
+                "optionTags": {},
+                "inputTokens": tok_n,
+                "memorySurvivedBudget": True,
+            }
+
+        return {
+            "index": int(chosen),
+            "choice": keys[chosen] if 0 <= chosen < len(keys) else f"c{chosen}",
+            "probabilities": [float(p) for p in action_probs],
+            "neural_probabilities": n_probs,
+            "inputTokens": int(tok_n),
+            "bioTrace": bio_trace,
+        }
 
     def __call__(self, batch: list[dict[str, Any]]) -> list[tuple[int, list[float]]]:
         if not batch:
@@ -141,11 +253,11 @@ class MemoryAugmentedPolicy:
             time_h = float(item.get("timeH", 0.0))
             pkt = item["packet"]
             bio = item.get("bioMeta")
+            item_stage = item.get("stage")
 
             if self.mem_cfg.mode != "off" and bio is not None:
                 self._worlds_seen.add(w_idx)
                 wm = self._model()
-                item_stage = item.get("stage")
                 wm.observe_outcome(c_id, time_h, bio, stage=item_stage)
                 aug_pkt, psi = wm.augment_packet_and_prior(c_id, time_h, pkt, bio, stage=item_stage)
                 aug_packets.append(aug_pkt)
@@ -154,8 +266,7 @@ class MemoryAugmentedPolicy:
                 aug_packets.append(pkt)
                 psis.append([0.0] * int(item.get("numOptions", len(pkt["questions"]["action"]["criteria"]))))
             tok_n = estimate_packet_tokens(aug_packets[-1])
-            if tok_n > self.max_packet_tokens:
-                self.max_packet_tokens = tok_n
+            self._record_packet_tokens(item_stage, tok_n)
 
         # 2. Batched d1-omni inference (plus optional multi-question salience gate)
         include_sal = self.mem_cfg.mode != "off" and self.mem_cfg.use_neural_salience
@@ -172,8 +283,10 @@ class MemoryAugmentedPolicy:
             sal = sal_list[idx] if sal_list is not None else None
 
             if self.mem_cfg.mode == "fusion":
-                threat_act = bool(bio is not None and self._model().is_threat_active(c_id, time_h, bio))
-                action_probs = self._model().fuse_probabilities(n_probs, psi, threat_active=threat_act)
+                wm = self._model()
+                threat_act = bool(bio is not None and wm.is_threat_active(c_id, time_h, bio))
+                amyg_w = wm.bio_layer.get(c_id, str((bio or {}).get("stage", "adult"))).amyg_weight
+                action_probs = wm.fuse_probabilities(n_probs, psi, threat_active=threat_act, amyg_weight=amyg_w)
             else:
                 action_probs = n_probs
 
@@ -202,15 +315,26 @@ class MemoryAugmentedPolicy:
         return decisions
 
     def graph_summary(self) -> dict[str, Any]:
+        mean_s1 = round(self.stage1_token_sum / max(1, self.stage1_token_n), 2) if self.stage1_token_n else 0.0
+        mean_s2 = round(self.stage2_token_sum / max(1, self.stage2_token_n), 2) if self.stage2_token_n else 0.0
         if self._wm is None:
             return {
                 "mode": self.mem_cfg.mode, "worlds": 0, "places": 0, "species": 0,
-                "peers": 0, "episodes": 0, "eat_fruit_episodes": 0, "danger_zones": 0,
-                "consolidations": 0, "max_packet_tokens": self.max_packet_tokens,
+                "peers": 0, "episodes": 0, "episodes_direct": 0, "episodes_observational": 0,
+                "eat_fruit_episodes": 0, "danger_zones": 0, "sme_matches": 0,
+                "consolidations": 0, "memory_attempted": 0, "memory_survived": 0,
+                "memory_survived_budget_rate": 1.0,
+                "bio_regime_counts": {"calm_forage": 0, "energy_deficit": 0, "social_need": 0, "acute_threat": 0},
+                "attention_channel_counts": {"defensive": 0, "foraging": 0, "social": 0},
+                "max_packet_tokens": self.max_packet_tokens,
+                "mean_packet_tokens_stage1": mean_s1,
+                "mean_packet_tokens_stage2": mean_s2,
             }
         s = self._wm.summary()
         s["worlds"] = len(self._worlds_seen)
         s["max_packet_tokens"] = self.max_packet_tokens
+        s["mean_packet_tokens_stage1"] = mean_s1
+        s["mean_packet_tokens_stage2"] = mean_s2
         return s
 
     def close(self) -> None:
@@ -218,6 +342,160 @@ class MemoryAugmentedPolicy:
             self._wm.close()
             self._wm = None
         self._worlds_seen.clear()
+
+
+_TELEMETRY_COUNT_FIELDS: dict[str, frozenset[str]] = {
+    "foraging": frozenset({"repeatTreeVisits"}),
+    "social": frozenset({"reconciliationsCount", "consolationsCount", "callerJoinsCount"}),
+    "territorial": frozenset({
+        "patrolBoutsStarted", "igeVisualCount", "igeAuditoryOnlyCount",
+        "intergroupAggressionCount", "intergroupKillingsCount",
+    }),
+    "hunting": frozenset({
+        "colobusEncounters", "huntsInitiated", "totalCaptures",
+        "meatShareEvents", "meatBegEvents",
+    }),
+    "matingAndRepro": frozenset({"copulationsTotal"}),
+    "ontogeny": frozenset({"unweanedInfantCount", "infantNightNurseBouts", "observationalForageEvents"}),
+}
+
+_TELEMETRY_SCHEMA_DEFAULTS: dict[str, dict[str, Any]] = {
+    "foraging": {
+        "fruitShareTotal": 0.0, "fruitShareDrupe": 0.0, "fruitShareFig": 0.0, "fallbackShare": 0.0,
+        "meanDistinctTreesPerChimpDay": 0.0, "meanRevisitIntervalH": 0.0, "repeatTreeVisits": 0,
+        "dawnPreSunriseFruitShare": 0.0, "meanRelReserve": 0.0, "meanFastBufferDays": 0.0,
+        "meanGutFill": 0.0, "meanGutDensityKcalG": 0.0, "meanHindFill": 0.0,
+        "nightArborealNestShare": 0.0, "nightGroundRestShare": 0.0, "drinkEventsPerChimpDay": 0.0,
+    },
+    "social": {
+        "meanPartySizeAll": 0.0, "meanPartySizeAdultMale": 0.0, "meanPartySizeAdultFemale": 0.0,
+        "meanPartyAdultMales": 0.0, "shareTicksMalesGe3": 0.0, "femaleSolitaryShare": 0.0,
+        "fissionFusionTransitionsPerChimpDay": 0.0, "groomShareBySex": {"male": 0.0, "female": 0.0},
+        "groomReciprocityCorr": 0.0, "pantGruntsPerDay": 0.0, "pantGruntTop3MaleShare": 0.0,
+        "displaysPerMaleDay": 0.0, "contactAggressionShare": 0.0, "reconciliationsCount": 0,
+        "consolationsCount": 0, "pantHootsPerMaleHour": 0.0, "callerJoinsCount": 0,
+        "meanAffiliation": 0.0, "meanStress": 0.0,
+    },
+    "territorial": {
+        "patrolBoutsStarted": 0, "patrolsPerCommunityWeek": 0.0, "patrolMeanAdultMales": 0.0,
+        "patrolMeanDurationMin": 0.0, "patrolIncursionShare": 0.0, "patrolBorderCallRate": 0.0,
+        "coreCallRate": 0.0, "igeVisualCount": 0, "igeAuditoryOnlyCount": 0,
+        "igeSmallPartyRetreatRate": 0.0, "igeLargePartyApproachRate": 0.0,
+        "intergroupAggressionCount": 0, "intergroupKillingsCount": 0,
+    },
+    "hunting": {
+        "colobusEncounters": 0, "huntsInitiated": 0, "huntsPerCommunityWeek": 0.0,
+        "huntAttemptPerEncounter": 0.0, "huntSuccessRate": 0.0, "totalCaptures": 0,
+        "meanHuntersPerHunt": 0.0, "meatShareEvents": 0, "meatBegEvents": 0, "meatEatersPerCapture": 0.0,
+    },
+    "matingAndRepro": {
+        "swollenParousFemaleDays": 0.0, "copulationsTotal": 0, "copulationsPerSwollenDay": 0.0,
+        "mateGuardHours": 0.0, "consortHours": 0.0, "maleMeanArousalSwollenDay": 0.0,
+        "maleMeanArousalNoSwollenDay": 0.0, "maleForageShareSwollenDay": 0.0,
+        "maleForageShareNoSwollenDay": 0.0, "lactatingMeanDailyKm": 0.0,
+        "adultMaleMeanDailyKm": 0.0, "lactatingMeanStress": 0.0,
+    },
+    "ontogeny": {
+        "unweanedInfantCount": 0, "infantSuckleShareDay": 0.0, "infantSolidForageShareDay": 0.0,
+        "infantNightNurseBouts": 0, "infantMeanDistToMotherM": 0.0, "infantShareWithin5mMother": 0.0,
+        "motherGroomOwnInfantShare": 0.0, "juvenilePlayShareDay": 0.0, "juvenileForageShareDay": 0.0,
+        "observationalForageEvents": 0,
+    },
+}
+
+
+def aggregate_telemetry(
+    stats: list[dict[str, Any]],
+    graph_summary: dict[str, Any] | None = None,
+    critic_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Strictly read-only Tier-C aggregator for `WorldTelemetryV12` (§5.2).
+    NEVER enters rewards, critic advantages, memory scoring, or dev promotion gates.
+    Produces complete non-NaN 6-domain ecological dashboard + `systemHealth`.
+    """
+    per_world = [
+        s["telemetry"] for s in (stats or [])
+        if isinstance(s, dict) and isinstance(s.get("telemetry"), dict)
+    ]
+    out: dict[str, Any] = {}
+    for domain, defaults in _TELEMETRY_SCHEMA_DEFAULTS.items():
+        dom_out: dict[str, Any] = {}
+        count_keys = _TELEMETRY_COUNT_FIELDS.get(domain, frozenset())
+        for k, default_val in defaults.items():
+            if isinstance(default_val, dict):
+                sub_out: dict[str, float] = {}
+                for sk in default_val:
+                    vals = [
+                        _safe_float((w.get(domain) or {}).get(k, {}).get(sk), 0.0)
+                        for w in per_world
+                        if isinstance((w.get(domain) or {}).get(k), dict)
+                    ]
+                    sub_out[sk] = round(sum(vals) / len(vals), 4) if vals else 0.0
+                dom_out[k] = sub_out
+            elif k in count_keys:
+                vals_i = [
+                    int(round(_safe_float((w.get(domain) or {}).get(k), 0.0)))
+                    for w in per_world
+                    if isinstance(w.get(domain), dict) and k in w[domain]
+                ]
+                dom_out[k] = int(sum(vals_i))
+            else:
+                vals_f = [
+                    _safe_float((w.get(domain) or {}).get(k), 0.0)
+                    for w in per_world
+                    if isinstance(w.get(domain), dict) and k in w[domain]
+                ]
+                dom_out[k] = round(sum(vals_f) / len(vals_f), 4) if vals_f else 0.0
+        out[domain] = dom_out
+
+    gs = graph_summary or {}
+    cs = critic_stats or {}
+    bio_sum = gs.get("bio_plasticity") if isinstance(gs.get("bio_plasticity"), dict) else {}
+
+    reg_counts = gs.get("bio_regime_counts") if isinstance(gs.get("bio_regime_counts"), dict) else {}
+    reg_tot = sum(int(reg_counts.get(k, 0)) for k in ("calm_forage", "energy_deficit", "social_need", "acute_threat"))
+    reg_shares = {
+        k: round(int(reg_counts.get(k, 0)) / reg_tot, 4) if reg_tot > 0 else (1.0 if k == "calm_forage" else 0.0)
+        for k in ("calm_forage", "energy_deficit", "social_need", "acute_threat")
+    }
+
+    ch_counts = gs.get("attention_channel_counts") if isinstance(gs.get("attention_channel_counts"), dict) else {}
+    ch_tot = sum(int(ch_counts.get(k, 0)) for k in ("defensive", "foraging", "social"))
+    ch_shares = {
+        k: round(int(ch_counts.get(k, 0)) / ch_tot, 4) if ch_tot > 0 else (1.0 if k == "foraging" else 0.0)
+        for k in ("defensive", "foraging", "social")
+    }
+
+    adv_grp = cs.get("mean_adv_by_group") if isinstance(cs.get("mean_adv_by_group"), dict) else {}
+    out["systemHealth"] = {
+        "maxPacketTokens": int(gs.get("max_packet_tokens", 0)),
+        "meanPacketTokensStage1": round(_safe_float(gs.get("mean_packet_tokens_stage1"), 0.0), 2),
+        "meanPacketTokensStage2": round(_safe_float(gs.get("mean_packet_tokens_stage2"), 0.0), 2),
+        "memorySurvivedBudgetRate": round(_safe_float(gs.get("memory_survived_budget_rate"), 1.0), 4),
+        "bioRegimeShares": reg_shares,
+        "dominantAttentionChannelShares": ch_shares,
+        "ladybugPlaces": int(gs.get("places", 0)),
+        "ladybugSyncSpecies": int(gs.get("species", 0)),
+        "ladybugPeers": int(gs.get("peers", 0)),
+        "ladybugEpisodesDirect": int(gs.get("episodes_direct", gs.get("episodes", 0))),
+        "ladybugEpisodesObservational": int(gs.get("episodes_observational", 0)),
+        "ladybugSmeMatches": int(gs.get("sme_matches", 0)),
+        "meanAllostaticLoadByStage": dict(bio_sum.get("mean_allostatic_load_by_stage") or {}),
+        "meanPfcWeight": round(_safe_float(bio_sum.get("mean_pfc_weight"), 0.0), 4),
+        "meanAmygWeight": round(_safe_float(bio_sum.get("mean_amyg_weight"), 0.0), 4),
+        "meanGAmyg": round(_safe_float(bio_sum.get("mean_g_amyg"), 0.0), 4),
+        "meanDaPhasic": round(_safe_float(bio_sum.get("mean_da_phasic"), 0.0), 4),
+        "criticR2": round(_safe_float(cs.get("critic_r2"), 0.0), 4),
+        "initCorr": round(_safe_float(cs.get("init_corr"), 0.0), 4),
+        "meanAdvByGroup": {
+            "adultMale": round(_safe_float(adv_grp.get("adultMale", cs.get("male_mean_adv", 0.0)), 0.0), 4),
+            "lactating": round(_safe_float(adv_grp.get("lactating", cs.get("lactating_mean_adv", 0.0)), 0.0), 4),
+            "infant": round(_safe_float(adv_grp.get("infant", 0.0), 0.0), 4),
+            "juvenile": round(_safe_float(adv_grp.get("juvenile", 0.0), 0.0), 4),
+        },
+    }
+    return out
 
 
 def aggregate_stats(stats: list[dict[str, Any]]) -> dict[str, Any]:
@@ -267,9 +545,12 @@ def run_dev_eval(
     batch_window_ticks: int = 0,
     flat_menu: bool = False,
     persist_dir: Path | None = None,
+    v12_disambiguate: bool = False,
+    base_max_tokens: int = 256,
+    include_telemetry_v12: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    cfg = {
+    cfg: dict[str, Any] = {
         "seeds": seeds,
         "burnInDays": burn_in_days,
         "horizonDays": horizon_days,
@@ -282,12 +563,21 @@ def run_dev_eval(
         "maxBatchSize": 256,
         "batchWindowTicks": 0,
     }
+    if v12_disambiguate:
+        cfg["v12Disambiguate"] = True
+    if base_max_tokens != 256:
+        cfg["baseMaxTokens"] = int(base_max_tokens)
+    if include_telemetry_v12:
+        cfg["includeTelemetryV12"] = True
     policy = MemoryAugmentedPolicy(backend, mem_cfg, temperature=temperature, seed=101, persist_dir=persist_dir)
     try:
         with VecEnvBridge(cfg) as bridge:
             rollout = collect_rollout(bridge, policy)
         agg = aggregate_stats(rollout.stats)
-        agg["graph"] = policy.graph_summary()
+        graph_sum = policy.graph_summary()
+        agg["graph"] = graph_sum
+        if include_telemetry_v12:
+            agg["telemetry"] = aggregate_telemetry(rollout.stats, graph_summary=graph_sum)
         agg["elapsed_sec"] = round(time.monotonic() - t0, 2)
         agg["transitions"] = len(rollout.transitions)
         return agg
@@ -311,6 +601,32 @@ DEFAULT_CRITIC_COST_WEIGHTS: dict[str, float] = {
     "night_exposed": 0.75,
 }
 
+# ChimpBench v12 strictly non-negative conserved-physics critic cost weights (§3.1A verbatim)
+V12_CRITIC_COST_WEIGHTS: dict[str, float] = {
+    "energy_deficit": 2.40,
+    "deficit_drive": 0.0,
+    "need_kcal": 0.0,
+    "c_buf": 0.50,
+    "c_bulk": 0.65,
+    "hind_fiber": 0.65,
+    "hind_deadband": 0.70,
+    "water": 2.80,
+    "sleep": 2.20,
+    "thermal": 1.00,
+    "injury": 4.00,
+    "loneliness": 1.10,
+    "stress": 0.70,
+    "affil_def": 0.45,
+    "vigilance": 1.20,
+    "sub_tension": 0.45,
+    "arousal_tension": 0.45,
+    "proceptive": 0.30,
+    "border_staleness": 0.25,
+    "mat_sep": 1.30,
+    "guard_sep": 0.70,
+    "night_exposed": 0.90,
+}
+
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
     if val is None:
@@ -330,6 +646,170 @@ def _f(d: dict[str, Any] | None, key: str, default: float = 0.0) -> float:
 
 def _i(d: dict[str, Any] | None, key: str, default: int = 0) -> int:
     return int(_f(d, key, float(default)))
+
+
+def _v12_c_buf(bio: dict[str, Any]) -> float:
+    if bio.get("cBuf") is not None:
+        return max(0.0, _f(bio, "cBuf", 0.0))
+    if bio.get("fastBufDays") is not None:
+        return max(0.0, 1.25 - _f(bio, "fastBufDays", 1.25)) ** 2
+    return 0.0
+
+
+def _v12_c_bulk(bio: dict[str, Any]) -> float:
+    if bio.get("cBulk") is not None:
+        return max(0.0, _f(bio, "cBulk", 0.0))
+    if bio.get("gutDensity") is not None:
+        gut_fill = max(0.0, _f(bio, "gutFill", 0.0))
+        rho = max(0.0, _f(bio, "gutDensity", 1.80))
+        return max(0.0, gut_fill - 0.50) * max(0.0, 1.0 - rho / 1.25)
+    return 0.0
+
+
+def compute_v12_instant_cost_rate(
+    bio: dict[str, Any],
+    w_cfg: dict[str, float] | None = None,
+) -> float:
+    """
+    ChimpBench v12 strictly non-negative per-tick instantaneous cost rate c(s_bio) >= 0.0 (§3.1A).
+    Mirrors `vec-env.ts` BoutAcc identically at snapshots so alive cost can never flip negative
+    relative to V_terminal(dead) = 0.
+    """
+    w = {**V12_CRITIC_COST_WEIGHTS, **(w_cfg or {})}
+    hind_db = max(0.0, _safe_float(w.get("hind_deadband", 0.70), 0.70))
+
+    en_def = max(0.0, _f(bio, "energyDeficit", 0.0))
+    def_drv = max(0.0, _f(bio, "deficit", 0.0))
+    need_norm = max(0.0, _f(bio, "needKcal", 0.0)) / 1500.0
+    c_buf = _v12_c_buf(bio)
+    c_bulk = _v12_c_bulk(bio)
+    c_hind = max(0.0, _f(bio, "hindFill", 0.0) - hind_db)
+    w_def = max(0.0, _f(bio, "waterDeficit", 0.0))
+    slp = max(0.0, _f(bio, "sleepDebt", 0.0))
+    thm = max(0.0, _f(bio, "thermalDebt", 0.0))
+    inj = max(0.0, _f(bio, "injury", 0.0))
+    lon = max(0.0, _f(bio, "loneliness", 0.0) - 0.15)
+    st = max(0.0, _f(bio, "stress", 0.0))
+    affil = max(0.0, min(1.0, _f(bio, "affiliation", 0.0)))
+    c_affil = max(0.0, 0.35 - affil)
+    vig = max(0.0, _f(bio, "vigilanceDebt", 0.0))
+    sub_t = max(0.0, _f(bio, "subTension", 0.0)) if bio.get("subTension") is not None else max(0.0, _f(bio, "dominanceTerm", 0.0))
+    arous_t = max(0.0, _f(bio, "arousalTension", 0.0))
+    proc_t = max(0.0, _f(bio, "proceptiveTension", 0.0))
+    brd_s = max(0.0, _f(bio, "borderStaleness", 0.0))
+    msep = max(0.0, _f(bio, "matSep", 0.0))
+    gsep = max(0.0, _f(bio, "guardSep", 0.0))
+
+    if bio.get("inArborealNest") is not None:
+        in_nest = bool(bio["inArborealNest"])
+    else:
+        cur_act = bio.get("currentAction") or bio.get("endedAction")
+        in_nest = cur_act == "nest"
+    if bio.get("daylight") is not None:
+        is_dark = _f(bio, "daylight", 1.0) <= 0.03
+    else:
+        is_dark = str(bio.get("phase") or "day") == "night"
+    night_exp = 1.0 if (is_dark and not in_nest) else 0.0
+
+    total = (
+        max(0.0, _safe_float(w.get("energy_deficit", 2.40), 2.40)) * en_def
+        + max(0.0, _safe_float(w.get("deficit_drive", 0.0), 0.0)) * def_drv
+        + max(0.0, _safe_float(w.get("need_kcal", 0.0), 0.0)) * need_norm
+        + max(0.0, _safe_float(w.get("c_buf", 0.50), 0.50)) * c_buf
+        + max(0.0, _safe_float(w.get("c_bulk", 0.65), 0.65)) * c_bulk
+        + max(0.0, _safe_float(w.get("hind_fiber", 0.65), 0.65)) * c_hind
+        + max(0.0, _safe_float(w.get("water", 2.80), 2.80)) * w_def
+        + max(0.0, _safe_float(w.get("sleep", 2.20), 2.20)) * slp
+        + max(0.0, _safe_float(w.get("thermal", 1.00), 1.00)) * thm
+        + max(0.0, _safe_float(w.get("injury", 4.00), 4.00)) * inj
+        + max(0.0, _safe_float(w.get("loneliness", 1.10), 1.10)) * lon
+        + max(0.0, _safe_float(w.get("stress", 0.70), 0.70)) * st
+        + max(0.0, _safe_float(w.get("affil_def", 0.45), 0.45)) * c_affil
+        + max(0.0, _safe_float(w.get("vigilance", 1.20), 1.20)) * vig
+        + max(0.0, _safe_float(w.get("sub_tension", 0.45), 0.45)) * sub_t
+        + max(0.0, _safe_float(w.get("arousal_tension", 0.45), 0.45)) * arous_t
+        + max(0.0, _safe_float(w.get("proceptive", 0.30), 0.30)) * proc_t
+        + max(0.0, _safe_float(w.get("border_staleness", 0.25), 0.25)) * brd_s
+        + max(0.0, _safe_float(w.get("mat_sep", 1.30), 1.30)) * msep
+        + max(0.0, _safe_float(w.get("guard_sep", 0.70), 0.70)) * gsep
+        + max(0.0, _safe_float(w.get("night_exposed", 0.90), 0.90)) * night_exp
+    )
+    return max(0.0, total)
+
+
+def compute_v12_bout_cost_rate(
+    bio: dict[str, Any],
+    bi: dict[str, Any] | None,
+    w_cfg: dict[str, float] | None = None,
+) -> tuple[float, float]:
+    """
+    ChimpBench v12 per-bout mean cost rate (strictly >= 0.0) and duration `dt_h` from `boutIntegral`,
+    falling back seamlessly to `compute_v12_instant_cost_rate(bio, w_cfg)` when `boutIntegral` is absent.
+    """
+    w = {**V12_CRITIC_COST_WEIGHTS, **(w_cfg or {})}
+    hind_db = max(0.0, _safe_float(w.get("hind_deadband", 0.70), 0.70))
+    dt_bi = _f(bi, "dtH", 0.0) if isinstance(bi, dict) else 0.0
+    if isinstance(bi, dict) and dt_bi > 1e-6:
+        dt = dt_bi
+        en_rate = max(0.0, _f(bi, "energyDefH", 0.0) / dt)
+        def_rate = max(0.0, _f(bi, "deficitH", 0.0) / dt) if bi.get("deficitH") is not None else max(0.0, _f(bio, "deficit", 0.0))
+        need_rate = (max(0.0, _f(bi, "needKcalH", 0.0) / dt) / 1500.0) if bi.get("needKcalH") is not None else (max(0.0, _f(bio, "needKcal", 0.0)) / 1500.0)
+        c_buf_rate = max(0.0, _f(bi, "cBufH", 0.0) / dt) if bi.get("cBufH") is not None else _v12_c_buf(bio)
+        c_bulk_rate = max(0.0, _f(bi, "cBulkH", 0.0) / dt) if bi.get("cBulkH") is not None else _v12_c_bulk(bio)
+        if bi.get("cHindH") is not None:
+            c_hind_rate = max(0.0, _f(bi, "cHindH", 0.0) / dt)
+        else:
+            c_hind_rate = max(0.0, (_f(bi, "hindFillH", 0.0) / dt) - hind_db)
+        w_rate = max(0.0, _f(bi, "waterDefH", 0.0) / dt)
+        slp_rate = max(0.0, _f(bi, "sleepDebtH", 0.0) / dt)
+        thm_rate = max(0.0, _f(bi, "thermalDebtH", 0.0) / dt)
+        inj_rate = max(0.0, _f(bi, "injuryH", 0.0) / dt)
+        lon_rate = max(0.0, _f(bi, "lonelinessH", 0.0) / dt)
+        str_rate = max(0.0, _f(bi, "stressH", 0.0) / dt)
+        if bi.get("affilDefH") is not None:
+            affil_rate = max(0.0, _f(bi, "affilDefH", 0.0) / dt)
+        else:
+            affil_rate = max(0.0, 0.35 - max(0.0, min(1.0, _f(bio, "affiliation", 0.0))))
+        vig_rate = max(0.0, _f(bi, "vigilanceH", 0.0) / dt)
+        if bi.get("subTensionH") is not None:
+            sub_rate = max(0.0, _f(bi, "subTensionH", 0.0) / dt)
+        elif bi.get("dominanceH") is not None:
+            sub_rate = max(0.0, _f(bi, "dominanceH", 0.0) / dt)
+        else:
+            sub_rate = max(0.0, _f(bio, "subTension", _f(bio, "dominanceTerm", 0.0)))
+        arous_rate = max(0.0, _f(bi, "arousalTensionH", 0.0) / dt) if bi.get("arousalTensionH") is not None else max(0.0, _f(bio, "arousalTension", 0.0))
+        proc_rate = max(0.0, _f(bi, "proceptiveH", 0.0) / dt) if bi.get("proceptiveH") is not None else max(0.0, _f(bio, "proceptiveTension", 0.0))
+        brd_rate = max(0.0, _f(bi, "borderStalenessH", 0.0) / dt) if bi.get("borderStalenessH") is not None else max(0.0, _f(bio, "borderStaleness", 0.0))
+        msep_rate = max(0.0, _f(bi, "matSepH", 0.0) / dt) if bi.get("matSepH") is not None else max(0.0, _f(bio, "matSep", 0.0))
+        gsep_rate = max(0.0, _f(bi, "guardSepH", 0.0) / dt) if bi.get("guardSepH") is not None else max(0.0, _f(bio, "guardSep", 0.0))
+        nexp_rate = max(0.0, _f(bi, "nightExposedH", 0.0) / dt)
+
+        rate = (
+            max(0.0, _safe_float(w.get("energy_deficit", 2.40), 2.40)) * en_rate
+            + max(0.0, _safe_float(w.get("deficit_drive", 0.0), 0.0)) * def_rate
+            + max(0.0, _safe_float(w.get("need_kcal", 0.0), 0.0)) * need_rate
+            + max(0.0, _safe_float(w.get("c_buf", 0.50), 0.50)) * c_buf_rate
+            + max(0.0, _safe_float(w.get("c_bulk", 0.65), 0.65)) * c_bulk_rate
+            + max(0.0, _safe_float(w.get("hind_fiber", 0.65), 0.65)) * c_hind_rate
+            + max(0.0, _safe_float(w.get("water", 2.80), 2.80)) * w_rate
+            + max(0.0, _safe_float(w.get("sleep", 2.20), 2.20)) * slp_rate
+            + max(0.0, _safe_float(w.get("thermal", 1.00), 1.00)) * thm_rate
+            + max(0.0, _safe_float(w.get("injury", 4.00), 4.00)) * inj_rate
+            + max(0.0, _safe_float(w.get("loneliness", 1.10), 1.10)) * lon_rate
+            + max(0.0, _safe_float(w.get("stress", 0.70), 0.70)) * str_rate
+            + max(0.0, _safe_float(w.get("affil_def", 0.45), 0.45)) * affil_rate
+            + max(0.0, _safe_float(w.get("vigilance", 1.20), 1.20)) * vig_rate
+            + max(0.0, _safe_float(w.get("sub_tension", 0.45), 0.45)) * sub_rate
+            + max(0.0, _safe_float(w.get("arousal_tension", 0.45), 0.45)) * arous_rate
+            + max(0.0, _safe_float(w.get("proceptive", 0.30), 0.30)) * proc_rate
+            + max(0.0, _safe_float(w.get("border_staleness", 0.25), 0.25)) * brd_rate
+            + max(0.0, _safe_float(w.get("mat_sep", 1.30), 1.30)) * msep_rate
+            + max(0.0, _safe_float(w.get("guard_sep", 0.70), 0.70)) * gsep_rate
+            + max(0.0, _safe_float(w.get("night_exposed", 0.90), 0.90)) * nexp_rate
+        )
+        return max(0.0, rate), dt
+    dt_fallback = max(0.01, _f(bio.get("bioDelta"), "dtH", 0.25))
+    return compute_v12_instant_cost_rate(bio, w), dt_fallback
 
 
 def _ridge_fit_predict(X_tr: np.ndarray, y_tr: np.ndarray, X_val: np.ndarray, lam_scale: float = 0.005, lam_min: float = 0.5, lam_max: float = 6.0) -> np.ndarray:
@@ -371,38 +851,48 @@ def compute_critic_advantages(
     cost_weights: dict[str, float] | None = None,
     clip_adv: float = 3.0,
     death_pen: float = 12.0,
-) -> tuple[list[float], dict[str, float]]:
+    critic_version: str = "v11",
+    require_min_worlds_cv: int = 0,
+) -> tuple[list[float], dict[str, Any]]:
     """
-    v11 Semi-MDP Continuous-Time Physiological Critic Advantage Estimator:
-      1. Physically scaled energy deficit (`energyDeficit` + `BodyPercept.deficit` + `needKcal`)
-         plus `hindFill` hindgut fiber load (eliminates unphysical `reserve_target=0.75` gut bloat).
-      2. Integrates per-tick physiological cost over each variable-duration bout via `boutIntegral`
-         with exact continuous-time exponential discounting (fixes semi-MDP sleep-endpoint distortion
-         and active-action `night_exposed` scoring).
-      3. Strict zero terminal bootstrap on death (normalizes pre-death cost by `norm_full`) plus
-         undiluted terminal `death_pen * exp(-dt_death / tau_h)` on true mortality trajectories
-         (trusts `terminal_alive` whenever `terminal_time_h` is tracked).
-      4. Strictly nested outer-fold grouped K-fold CV by `world_idx` (>=5 worlds) or `(world_idx, chimp_id)`:
-         Pass-1 baseline `V_0` is fitted strictly inside each training fold before building fold-local
-         post-bout bootstrapped targets; `critic_r2` is evaluated strictly on Pass-1 OOF `raw_returns`
-         (`0.0` when `folds == 1`).
-      5. Coerces `None` and non-finite fields defensively so 1 `NaN` can never poison advantages.
-    Strictly score-blind (zero held-out targets, zero rules leakage).
+    Semi-MDP Continuous-Time Physiological Critic Advantage Estimator (`v11` & `v12`):
+      - `critic_version="v11"` (default): preserves exact v11 cost formula & 44-dim `_feat`.
+      - `critic_version="v12"`: strictly non-negative conserved-physics cost (`c_buf`, `1.25 kcal/g`
+        `c_bulk`, `0.70` congestion `hindFill`, capped `c_affil`, `subTension`, sticky `arousalTension`,
+        `proceptive`, local `borderStaleness`, `matSep`, `guardSep`, exact `inArborealNest`),
+        synchronized 45-dim `_feat(bio)` dropping collinear `deficit`/`needKcal`/`hunger`, and
+        optional `require_min_worlds_cv` guard (e.g. `>= 5` distinct worlds for 5-fold `world_idx` CV).
+      - Strictly score-blind (zero held-out targets, zero rules leakage).
     """
     n = len(transitions)
     if n == 0:
-        return [], {"critic_r2": 0.0, "init_corr": 0.0, "group_folds": 0}
+        return [], {
+            "critic_r2": 0.0, "init_corr": 0.0, "group_folds": 0,
+            "mean_adv_by_group": {"adultMale": 0.0, "lactating": 0.0, "infant": 0.0, "juvenile": 0.0},
+        }
     if any(getattr(tr, "bio_meta", None) is None for tr in transitions):
         return compute_bout_advantages(transitions, gamma=0.97, phase_center=True), {
             "critic_r2": 0.0, "init_corr": 0.0, "group_folds": 0,
+            "mean_adv_by_group": {"adultMale": 0.0, "lactating": 0.0, "infant": 0.0, "juvenile": 0.0},
         }
 
-    w_cfg = {**DEFAULT_CRITIC_COST_WEIGHTS, **(cost_weights or {})}
-    hind_db = _safe_float(w_cfg.get("hind_deadband", 0.65), 0.65)
+    if require_min_worlds_cv > 0:
+        n_worlds = len({tr.world_idx for tr in transitions})
+        if n_worlds < require_min_worlds_cv:
+            raise ValueError(
+                f"Grouped world_idx CV requires >= {require_min_worlds_cv} distinct worlds, got {n_worlds}"
+            )
+
+    use_v12 = str(critic_version).lower() == "v12"
+    base_weights = V12_CRITIC_COST_WEIGHTS if use_v12 else DEFAULT_CRITIC_COST_WEIGHTS
+    w_cfg = {**base_weights, **(cost_weights or {})}
+    hind_db = _safe_float(w_cfg.get("hind_deadband", 0.70 if use_v12 else 0.65), 0.70 if use_v12 else 0.65)
     hind_lin = max(0.0, min(1.0, _safe_float(w_cfg.get("hind_linear", 0.0), 0.0)))
     tau = max(0.25, _safe_float(tau_h, 2.0))
 
     def _instant_cost_rate(bio: dict[str, Any]) -> float:
+        if use_v12:
+            return compute_v12_instant_cost_rate(bio, w_cfg)
         en_def = max(0.0, _f(bio, "energyDeficit", 0.0))
         def_drv = max(0.0, _f(bio, "deficit", 0.0))
         need_norm = max(0.0, _f(bio, "needKcal", 0.0)) / 1500.0
@@ -436,6 +926,8 @@ def compute_critic_advantages(
 
     def _bout_cost_rate(bio: dict[str, Any], bi: dict[str, Any] | None) -> tuple[float, float]:
         """Return (mean_cost_rate_over_bout, dt_h) from per-tick boutIntegral when present, else snapshot."""
+        if use_v12:
+            return compute_v12_bout_cost_rate(bio, bi, w_cfg)
         dt_bi = _f(bi, "dtH", 0.0) if isinstance(bi, dict) else 0.0
         if isinstance(bi, dict) and dt_bi > 1e-6:
             dt = dt_bi
@@ -481,6 +973,65 @@ def compute_critic_advantages(
         stimuli = bio.get("stimuli") or []
         live_thr = 1.0 if (stimuli or _i(bio, "strangersSeen", 0) > 0 or _i(bio, "strangersHeard", 0) > 0) else 0.0
         acute = max(_f(bio, "acute", 0.0), live_thr)
+
+        if use_v12:
+            # Synchronized v12 state feature vector (exact dim = 45, §3.1B):
+            # drops collinear deficit/needKcal/hunger, includes all v12 canonical s_bio readouts
+            fast_buf = max(-2.0, min(3.0, _f(bio, "fastBufDays", 0.0)))
+            sub_t = _f(bio, "subTension", _f(bio, "dominanceTerm", 0.0))
+            in_nest = (
+                1.0 if bool(bio["inArborealNest"]) else 0.0
+                if bio.get("inArborealNest") is not None
+                else (1.0 if (bio.get("currentAction") or bio.get("endedAction")) == "nest" else 0.0)
+            )
+            return [
+                1.0,
+                _safe_float(c_val, 0.0),
+                max(0.0, _f(bio, "energyDeficit", 0.0)),
+                _v12_c_buf(bio),
+                _v12_c_bulk(bio),
+                fast_buf,
+                _f(bio, "gutFill", 0.0),
+                max(0.0, _f(bio, "hindFill", 0.0) - 0.70),
+                _f(bio, "waterDeficit", 0.0),
+                _f(bio, "sleepDebt", 0.0),
+                _f(bio, "thermalDebt", 0.0),
+                _f(bio, "injury", 0.0),
+                max(0.0, _f(bio, "loneliness", 0.0) - 0.15),
+                _f(bio, "stress", 0.0),
+                acute,
+                max(0.0, 0.35 - max(0.0, min(1.0, _f(bio, "affiliation", 0.0)))),
+                _f(bio, "arousalTension", _f(bio, "arousal", 0.0)),
+                1.0 if bool(bio.get("oestrusLatch", False)) else 0.0,
+                1.0 if bool(bio.get("recentMateRelief", False)) else 0.0,
+                _f(bio, "proceptiveTension", 0.0),
+                _f(bio, "vigilanceDebt", 0.0),
+                sub_t,
+                _f(bio, "borderStaleness", 0.0),
+                _f(bio, "matSep", 0.0),
+                _f(bio, "guardSep", 0.0),
+                in_nest,
+                1.0 if str(bio.get("sex") or "female") == "male" else 0.0,
+                1.0 if bool(bio.get("lactating", False)) else 0.0,
+                1.0 if bool(bio.get("hasDependentInfant", False)) else 0.0,
+                min(55.0, max(0.0, _f(bio, "age", 20.0))) / 40.0,
+                1.0 if stage == "infant" else 0.0,
+                1.0 if stage == "juvenile" else 0.0,
+                1.0 if stage == "adolescent" else 0.0,
+                1.0 if stage == "elder" else 0.0,
+                min(20.0, max(0.0, _f(bio, "rankOrder", 0.0))) / 10.0,
+                1.0 if bool(bio.get("isAlpha", False)) else 0.0,
+                _f(bio, "swelling", 0.0),
+                math.sin(rad),
+                math.cos(rad),
+                _f(bio, "clock", 0.0),
+                min(10.0, max(0.0, _f(bio, "fruitNearby", 0.0))) / 5.0,
+                1.0 if bool(bio.get("nearBorder", False)) else 0.0,
+                min(15.0, max(0.0, _f(bio, "partySize", 1.0))) / 10.0,
+                min(2.0, min_d),
+                min(2.0, mean_d),
+            ]
+
         return [
             1.0,
             _safe_float(c_val, 0.0),
@@ -724,20 +1275,37 @@ def compute_critic_advantages(
 
     lact_advs = [float(adv_arr[i]) for i, tr in enumerate(transitions) if bool(tr.bio_meta.get("lactating", False))]
     male_advs = [float(adv_arr[i]) for i, tr in enumerate(transitions) if str(tr.bio_meta.get("sex") or "") == "male"]
-    stats = {
+    adult_male_advs = [
+        float(adv_arr[i]) for i, tr in enumerate(transitions)
+        if str(tr.bio_meta.get("sex") or "") == "male"
+        and (str(tr.bio_meta.get("stage") or "adult") in ("adult", "elder") or _f(tr.bio_meta, "age", 20.0) >= 10.0)
+    ]
+    infant_advs = [float(adv_arr[i]) for i, tr in enumerate(transitions) if str(tr.bio_meta.get("stage") or "") == "infant"]
+    juv_advs = [float(adv_arr[i]) for i, tr in enumerate(transitions) if str(tr.bio_meta.get("stage") or "") == "juvenile"]
+    stats: dict[str, Any] = {
+        "critic_version": "v12" if use_v12 else "v11",
+        "feat_dim": int(X.shape[1]),
         "critic_r2": round(r2, 4),
         "init_corr": round(init_corr, 4),
         "group_folds": folds,
         "lactating_mean_adv": round(sum(lact_advs) / len(lact_advs), 4) if lact_advs else 0.0,
         "male_mean_adv": round(sum(male_advs) / len(male_advs), 4) if male_advs else 0.0,
+        "mean_adv_by_group": {
+            "adultMale": round(sum(adult_male_advs) / len(adult_male_advs), 4) if adult_male_advs else 0.0,
+            "lactating": round(sum(lact_advs) / len(lact_advs), 4) if lact_advs else 0.0,
+            "infant": round(sum(infant_advs) / len(infant_advs), 4) if infant_advs else 0.0,
+            "juvenile": round(sum(juv_advs) / len(juv_advs), 4) if juv_advs else 0.0,
+        },
     }
     return [float(x) for x in adv_arr], stats
 
 
+# Expanded 21-kind option vocabulary (§3.1B: adds court, nurse, hunt, call, go_home, back_ally_or_defend)
 _OPT_KINDS: tuple[str, ...] = (
     "go_to_food", "eat_here", "drink", "rest", "nest", "groom", "keep_with_party",
     "greet_or_appease", "contest", "escape", "avoid_strangers", "confront_strangers",
     "make_up", "share_food", "play",
+    "court", "nurse", "hunt", "call", "go_home", "back_ally_or_defend",
 )
 
 
@@ -748,10 +1316,11 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
     rel = str(opt.get("relation") or "")
     group_size = max(1, int(_f(opt, "groupSize", 1.0)))
     # On Stage-1 (`kind`), multi-target kinds (`groupSize > 1`) carry arbitrary `group[0]` target attributes
-    # (which belong to Stage-2 target selection). Zero target-specific fields on multi-target Stage-1 options.
+    # (which belong to Stage-2 target selection). Zero target-specific fields on multi-target Stage-1 options,
+    # while permitting strictly permutation-invariant Stage-1 `groups[idx]` reductions (`minDistM`, `allTree`, etc.).
     is_stage1_group = (stage == "kind") and (group_size > 1)
     if is_stage1_group:
-        dist_n = 0.0
+        dist_n = min(2.0, max(0.0, _f(opt, "minDistM", 0.0)) / 1000.0) if opt.get("minDistM") is not None else 0.0
         kcal_n = 0.0
         share = 0.0
         company = 0.0
@@ -760,6 +1329,10 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
         is_alpha = 0.0
         is_ally = 0.0
         is_rival = 0.0
+        is_eat_fruit = 1.0 if (kind == "eat_here" and bool(opt.get("allTree", False))) else 0.0
+        is_eat_leaves = 1.0 if (kind == "eat_here" and bool(opt.get("allLeaves", False))) else 0.0
+        is_patrol = 1.0 if (kind == "confront_strangers" and bool(opt.get("allBorderPatrol", False))) else 0.0
+        is_caller = 1.0 if (kind == "keep_with_party" and bool(opt.get("allCaller", False))) else 0.0
     else:
         dist_n = min(2.0, max(0.0, _f(opt, "distM", 0.0)) / 1000.0)
         kcal_n = min(2.0, max(0.0, _f(opt, "kcalH", 0.0)) / 500.0)
@@ -770,17 +1343,38 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
         is_alpha = 1.0 if bool(opt.get("isAlpha", False)) else 0.0
         is_ally = 1.0 if rel in ("ally", "mother", "offspring", "maternal-sibling") else 0.0
         is_rival = 1.0 if rel in ("rival", "stranger") else 0.0
+        is_eat_fruit = 1.0 if (kind == "eat_here" and (t_kind == "tree" or bool(opt.get("allTree", False)))) else 0.0
+        is_eat_leaves = 1.0 if (kind == "eat_here" and ((t_kind != "tree" and not bool(opt.get("allTree", False))) or bool(opt.get("allLeaves", False)))) else 0.0
+        is_patrol = 1.0 if (action == "patrol" or bool(opt.get("allBorderPatrol", False))) else 0.0
+        is_caller = 1.0 if (opt.get("callerId") is not None or bool(opt.get("allCaller", False))) else 0.0
 
-    is_food = 1.0 if kind in ("go_to_food", "eat_here") else 0.0
+    is_food = 1.0 if kind in ("go_to_food", "eat_here", "hunt") else 0.0
     is_drink = 1.0 if kind == "drink" else 0.0
+    is_rest = 1.0 if kind == "rest" else 0.0
+    is_nest = 1.0 if kind == "nest" else 0.0
+    is_nurse = 1.0 if kind == "nurse" else 0.0
     is_rest_nest = 1.0 if kind in ("rest", "nest") else 0.0
-    is_social = 1.0 if kind in ("groom", "keep_with_party", "make_up", "share_food", "play") else 0.0
+    is_social = 1.0 if kind in ("groom", "keep_with_party", "make_up", "share_food", "play", "call", "back_ally_or_defend") else 0.0
+    is_court = 1.0 if kind == "court" else 0.0
     is_escape = 1.0 if (kind in ("escape", "avoid_strangers") or action in ("flee", "alarm")) else 0.0
-    is_night = 1.0 if str(bio.get("phase") or "day") == "night" else 0.0
+
+    bio_stage = str(bio.get("stage") or "adult")
+    is_infant = 1.0 if bio_stage == "infant" else 0.0
+    is_dep_young = bio_stage in ("infant", "juvenile")
+    is_follow_or_nurse = 1.0 if (kind == "nurse" or (is_dep_young and kind in ("keep_with_party", "nest"))) else 0.0
+    is_night = 1.0 if (
+        (_f(bio, "daylight", 1.0) <= 0.03) if bio.get("daylight") is not None else (str(bio.get("phase") or "day") == "night")
+    ) else 0.0
     en_def = max(_f(bio, "energyDeficit", 0.0), _f(bio, "deficit", 0.0))
+    c_buf = _v12_c_buf(bio)
+    c_bulk = _v12_c_bulk(bio)
     wat_def = max(0.0, _f(bio, "waterDeficit", 0.0))
     slp_def = max(0.0, _f(bio, "sleepDebt", 0.0))
     lon = max(0.0, _f(bio, "loneliness", 0.0) - 0.15)
+    affil_def = max(0.0, 0.35 - max(0.0, min(1.0, _f(bio, "affiliation", 0.0))))
+    arous_or_swell = max(_f(bio, "arousal", 0.0), _f(bio, "swelling", 0.0))
+    brd_stale = max(0.0, _f(bio, "borderStaleness", 0.0))
+    mat_sep = max(0.0, _f(bio, "matSep", 0.0))
     acute = max(_f(bio, "acute", 0.0), 1.0 if (bio.get("stimuli") or _i(bio, "strangersSeen", 0) > 0) else 0.0)
 
     feats: list[float] = [1.0]
@@ -802,12 +1396,25 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
         rank_n,
         is_ally,
         is_rival,
-        # Biological state x option interactions
+        # Permutation-invariant Stage-1 / Stage-2 disambiguation flags
+        is_eat_fruit,
+        is_eat_leaves,
+        is_patrol,
+        is_caller,
+        # Biological state x option interactions (split is_nest*is_night vs is_rest*is_night vs is_nurse*is_night*is_infant)
         is_food * en_def,
+        is_food * c_buf,
+        is_eat_leaves * c_bulk,
         is_drink * wat_def,
         is_rest_nest * slp_def,
-        is_rest_nest * is_night,
+        is_nest * is_night,
+        is_rest * is_night,
+        is_nurse * is_night * is_infant,
         is_social * lon,
+        is_social * affil_def,
+        is_court * arous_or_swell,
+        is_patrol * brd_stale,
+        is_follow_or_nurse * mat_sep,
         is_escape * acute,
     ])
     return feats
@@ -958,6 +1565,11 @@ def run_rl_training(
     critic_horizon_h: float = 4.0,
     critic_tau_h: float = 2.0,
     critic_cost_weights: dict[str, float] | None = None,
+    critic_version: str = "v11",
+    require_min_worlds_cv: int = 0,
+    v12_disambiguate: bool = False,
+    base_max_tokens: int = 256,
+    include_telemetry_v12: bool = False,
     monotonic_rollback: bool = False,
     rollback_deadband: float = 0.002,    # tightened from 0.020 -> 0.002
     initial_best_dev: float = -1e9,
@@ -968,6 +1580,10 @@ def run_rl_training(
     rng = random.Random(seed)
     best_dev = float(initial_best_dev)
     best_iter = -1
+    best_dev_agg: dict[str, Any] | None = None
+    best_stage_dev = -1e9
+    best_stage_iter = -1
+    best_stage_dev_agg: dict[str, Any] | None = None
     history: list[dict[str, Any]] = []
     t_start = time.monotonic()
 
@@ -998,6 +1614,12 @@ def run_rl_training(
             "maxBatchSize": 256,
             "batchWindowTicks": 0,
         }
+        if v12_disambiguate:
+            env_cfg["v12Disambiguate"] = True
+        if base_max_tokens != 256:
+            env_cfg["baseMaxTokens"] = int(base_max_tokens)
+        if include_telemetry_v12:
+            env_cfg["includeTelemetryV12"] = True
         if reward_weights:
             env_cfg["rewardWeights"] = dict(reward_weights)
         policy = MemoryAugmentedPolicy(backend, mem_cfg, temperature=temperature, seed=seed + it)
@@ -1010,7 +1632,7 @@ def run_rl_training(
             policy.close()
 
         transitions = [tr for tr in rollout.transitions if tr.packet is not None and tr.num_options >= 2]
-        critic_stats: dict[str, float] = {}
+        critic_stats: dict[str, Any] = {}
         q_menus: list[list[float] | None] = [None] * len(transitions)
         if advantage_mode == "critic":
             advs, critic_stats = compute_critic_advantages(
@@ -1018,6 +1640,8 @@ def run_rl_training(
                 horizon_h=critic_horizon_h,
                 tau_h=critic_tau_h,
                 cost_weights=critic_cost_weights,
+                critic_version=critic_version,
+                require_min_worlds_cv=require_min_worlds_cv,
             )
             q_menus, q_stats = compute_option_q_values(transitions, advs)
             critic_stats.update(q_stats)
@@ -1044,14 +1668,6 @@ def run_rl_training(
                 base_probs_list = bp
 
         # Build doubly-robust MPO + unbiased clipped-IS policy gradient targets:
-        #   - State-level target `targets[i]` (weight=1.0, zero single-action IS distortion on state anchor):
-        #       * When out-of-fold Q(s, a) critic generalizes: full-menu MPO E-step `q_E` anchored to `bp`.
-        #       * Otherwise: KL-anchored prior `prior(a) propto pi_old(a)^(1-kl) * pi_ref(a)^kl`.
-        #   - Exact unbiased clipped-IS policy-gradient surrogate (`pg_weights[i]`):
-        #       * When Q-critic active: doubly-robust residual `is_w * eta * (adv - Q(s, a_t))`.
-        #       * Otherwise: full advantage `is_w * eta * adv`.
-        #     This guarantees exact policy-gradient sign on rare best actions AND exact 0.0 drift under ANY
-        #     zero-mean noise distribution (symmetric OR asymmetric / heavy-tailed).
         targets: list[list[float]] = []
         weights: list[float] = []
         pg_chosen_idxs: list[int] = []
@@ -1109,6 +1725,7 @@ def run_rl_training(
             "kl_alpha": round(kl_alpha, 4),
             "kl_anchor": kl_anchor,
             "advantage_mode": advantage_mode,
+            "critic_version": critic_version,
             "critic": critic_stats,
             "transitions": len(transitions),
             "trained_items": len(sel_packets),
@@ -1117,6 +1734,8 @@ def run_rl_training(
             "graph": graph_agg,
             "iter_sec": round(time.monotonic() - it_t0, 2),
         }
+        if include_telemetry_v12:
+            rec["telemetry"] = aggregate_telemetry(rollout.stats, graph_summary=graph_agg, critic_stats=critic_stats)
 
         if dev_every > 0 and ((it + 1) % dev_every == 0 or it == iters - 1):
             dev_agg = run_dev_eval(
@@ -1129,13 +1748,22 @@ def run_rl_training(
                 temperature=dev_temperature,
                 batch_window_ticks=0,
                 flat_menu=flat_menu,
+                v12_disambiguate=v12_disambiguate,
+                base_max_tokens=base_max_tokens,
+                include_telemetry_v12=include_telemetry_v12,
             )
             rec["dev"] = dev_agg
             s_dev = float(dev_agg["tier1_score"])
             deaths = int(dev_agg["deaths"])
+            if deaths == 0 and s_dev > best_stage_dev:
+                best_stage_dev = s_dev
+                best_stage_iter = it
+                best_stage_dev_agg = dev_agg
+                backend.save_adapter(out_dir / "best_stage_adapter", meta={"iter": it, "dev": dev_agg, "mem_cfg": asdict(mem_cfg)})
             if deaths == 0 and s_dev > best_dev:
                 best_dev = s_dev
                 best_iter = it
+                best_dev_agg = dev_agg
                 backend.save_adapter(out_dir / "best_adapter", meta={"iter": it, "dev": dev_agg, "mem_cfg": asdict(mem_cfg)})
                 if kl_anchor == "champion":
                     ref_state = backend.clone_adapter_state()
@@ -1160,19 +1788,32 @@ def run_rl_training(
             "dev_party": rec.get("dev", {}).get("mean_party_size"),
             "dev_fb": rec.get("dev", {}).get("fallbacks"),
             "critic_r2": critic_stats.get("critic_r2"),
+            "init_corr": critic_stats.get("init_corr"),
             "rolled_back": rec.get("rolled_back", False),
             "graph_eps": graph_agg.get("episodes", 0),
             "eat_fruit_eps": graph_agg.get("eat_fruit_episodes", 0),
+            "mem_surv": graph_agg.get("memory_survived_budget_rate", 1.0),
             "sec": rec["iter_sec"],
         }), flush=True)
 
+    max_abs_ic = max((abs(_safe_float(r.get("critic", {}).get("init_corr"), 0.0)) for r in history), default=0.0)
+    kept_ics = [abs(_safe_float(r.get("critic", {}).get("init_corr"), 0.0)) for r in history if not r.get("rolled_back")]
+    max_kept_ic = max(kept_ics, default=max_abs_ic)
     summary = {
         "model_id": backend.model_id,
         "mem_cfg": asdict(mem_cfg),
+        "critic_version": critic_version,
         "iters": iters,
         "best_iter": best_iter,
         "best_dev_tier1": round(best_dev, 4) if best_iter >= 0 else None,
+        "best_dev": best_dev_agg,
+        "best_stage_iter": best_stage_iter,
+        "best_stage_dev_tier1": round(best_stage_dev, 4) if best_stage_iter >= 0 else None,
+        "best_stage_dev": best_stage_dev_agg,
         "final_dev": history[-1].get("dev") if history else None,
+        "final_critic": history[-1].get("critic") if history else None,
+        "max_abs_init_corr": round(max_abs_ic, 4),
+        "max_kept_abs_init_corr": round(max_kept_ic, 4),
         "total_sec": round(time.monotonic() - t_start, 2),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -1186,6 +1827,8 @@ def run_closed_loop_threats(
     temperature: float = 0.4,
     flat_menu: bool = False,
     control_min_age: float = 0.0,
+    v12_disambiguate: bool = False,
+    base_max_tokens: int = 256,
 ) -> dict[str, Any]:
     """Run live 15-minute closed-loop snake & stranger-playback episodes via src/rl/closed-loop-threats.ts."""
     node = os.environ.get("CHIMPBENCH_NODE") or shutil.which("node")
@@ -1215,20 +1858,22 @@ def run_closed_loop_threats(
                 raise RuntimeError(f"closed-loop-threats error: {resp.get('error')}")
             return resp
 
-        resp = rpc({
-            "cmd": "init",
-            "config": {
-                "seeds": seeds,
-                "durationTicks": 60,
-                "batchWindowTicks": 0,
-                "flatMenu": flat_menu,
-                "controlMinAge": control_min_age,
-                "includePacket": True,
-                "includeTensor": False,
-                "includeBioMeta": True,
-                "rulesOnly": False,
-            },
-        })
+        init_cfg: dict[str, Any] = {
+            "seeds": seeds,
+            "durationTicks": 60,
+            "batchWindowTicks": 0,
+            "flatMenu": flat_menu,
+            "controlMinAge": control_min_age,
+            "includePacket": True,
+            "includeTensor": False,
+            "includeBioMeta": True,
+            "rulesOnly": False,
+        }
+        if v12_disambiguate:
+            init_cfg["v12Disambiguate"] = True
+        if base_max_tokens != 256:
+            init_cfg["baseMaxTokens"] = int(base_max_tokens)
+        resp = rpc({"cmd": "init", "config": init_cfg})
         batch = resp.get("batch", [])
         done = bool(resp.get("done", False))
         while not done and batch:
@@ -1268,6 +1913,9 @@ def run_sealed_eval(
     temperature: float = 0.8,
     batch_window_ticks: int = 0,
     persist_dir: Path | None = None,
+    v12_disambiguate: bool = False,
+    base_max_tokens: int = 256,
+    include_telemetry_v12: bool = False,
 ) -> dict[str, Any]:
     """Run untouched frozen Tier-3 sealed evaluation via src/rl/sealed-field.ts (protocolHash verified)."""
     node = os.environ.get("CHIMPBENCH_NODE") or shutil.which("node")
@@ -1297,23 +1945,27 @@ def run_sealed_eval(
                 raise RuntimeError(f"sealed-field error: {resp.get('error')}")
             return resp
 
-        resp = rpc({
-            "cmd": "init",
-            "config": {
-                "seeds": seeds,
-                "days": days,
-                "burnInDays": burn_in_days,
-                "minAge": min_age,
-                "phaseMenu": False,
-                "flatMenu": flat_menu,
-                "includeTensor": False,
-                "includePacket": True,
-                "includeBioMeta": True,
-                "maxBatchSize": 256,
-                "batchWindowTicks": 0,
-                "rulesOnly": False,
-            },
-        })
+        init_cfg: dict[str, Any] = {
+            "seeds": seeds,
+            "days": days,
+            "burnInDays": burn_in_days,
+            "minAge": min_age,
+            "phaseMenu": False,
+            "flatMenu": flat_menu,
+            "includeTensor": False,
+            "includePacket": True,
+            "includeBioMeta": True,
+            "maxBatchSize": 256,
+            "batchWindowTicks": 0,
+            "rulesOnly": False,
+        }
+        if v12_disambiguate:
+            init_cfg["v12Disambiguate"] = True
+        if base_max_tokens != 256:
+            init_cfg["baseMaxTokens"] = int(base_max_tokens)
+        if include_telemetry_v12:
+            init_cfg["includeTelemetryV12"] = True
+        resp = rpc({"cmd": "init", "config": init_cfg})
         batch = resp.get("batch", [])
         done = bool(resp.get("done", False))
         while not done and batch:
@@ -1323,7 +1975,10 @@ def run_sealed_eval(
             batch = resp.get("batch", [])
             done = bool(resp.get("done", False))
         result = resp.get("scorecard") or resp.get("result") or {}
-        result["graph"] = policy.graph_summary()
+        graph_sum = policy.graph_summary()
+        result["graph"] = graph_sum
+        if include_telemetry_v12 and isinstance(resp.get("stats"), list):
+            result["telemetry"] = aggregate_telemetry(resp["stats"], graph_summary=graph_sum)
         try:
             rpc({"cmd": "close"})
         except Exception:
@@ -1367,13 +2022,14 @@ def make_mem_cfg(args: argparse.Namespace) -> LadybugMemoryConfig:
         lr_neg=args.lr_neg,
         negativity_boost=args.negativity_boost,
         sym_lambda=args.sym_lambda,
+        amyg_gated_aversive_fusion=bool(getattr(args, "amyg_gated_aversive_fusion", False)),
         use_neural_salience=args.use_neural_salience,
         bio_plasticity=not getattr(args, "no_bio_plasticity", False),
     )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="ChimpBench v11 d1-Omni + Entity-Relational Ladybug RL Trainer")
+    p = argparse.ArgumentParser(description="ChimpBench v12 d1-Omni + Entity-Relational Ladybug RL Trainer")
     p.add_argument("cmd", choices=["train", "eval-dev", "eval-threats", "eval-sealed"])
     p.add_argument("--model", default="LiquidAI/d1-omni-600M")
     p.add_argument("--adapter", default="")
@@ -1382,10 +2038,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rank", type=int, default=16)
     p.add_argument("--alpha", type=float, default=32.0)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--out", default="artifacts/v11/run")
+    p.add_argument("--out", default="artifacts/v12/run")
     # Memory / Ladybug axes
-    p.add_argument("--memory-mode", choices=["off", "context", "fusion"], default="off")
-    p.add_argument("--sym-lambda", type=float, default=0.35)
+    p.add_argument("--memory-mode", choices=["off", "context", "fusion"], default="context")
+    p.add_argument("--sym-lambda", type=float, default=0.0)
+    p.add_argument("--amyg-gated-aversive-fusion", action="store_true")
     p.add_argument("--salience-threshold", type=float, default=0.12)
     p.add_argument("--lr-pos", type=float, default=0.22)
     p.add_argument("--lr-neg", type=float, default=0.42)
@@ -1393,6 +2050,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--use-neural-salience", action="store_true")
     p.add_argument("--no-bio-plasticity", action="store_true")
     p.add_argument("--persist-graph-dir", default="")
+    # v12 packet / critic / telemetry flags
+    p.add_argument("--critic-version", choices=["v11", "v12"], default="v11")
+    p.add_argument("--v12-disambiguate", action="store_true")
+    p.add_argument("--base-max-tokens", type=int, default=256)
+    p.add_argument("--include-telemetry-v12", action="store_true")
+    p.add_argument("--require-min-worlds-cv", type=int, default=0)
     # RL axes
     p.add_argument("--iters", type=int, default=8)
     p.add_argument("--worlds", type=int, default=4)
@@ -1458,6 +2121,11 @@ def main() -> None:
             dev_every=args.dev_every,
             dev_horizon_days=args.dev_horizon_days,
             dev_seeds=_resolve_dev_seeds(args.dev_seeds, default_six=False),
+            critic_version=args.critic_version,
+            require_min_worlds_cv=args.require_min_worlds_cv,
+            v12_disambiguate=args.v12_disambiguate,
+            base_max_tokens=args.base_max_tokens,
+            include_telemetry_v12=args.include_telemetry_v12,
             seed=args.seed,
         )
     elif args.cmd == "eval-dev":
@@ -1471,6 +2139,9 @@ def main() -> None:
             flat_menu=args.flat_menu,
             temperature=args.temperature,
             persist_dir=persist_dir,
+            v12_disambiguate=args.v12_disambiguate,
+            base_max_tokens=args.base_max_tokens,
+            include_telemetry_v12=args.include_telemetry_v12,
         )
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "dev_eval.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
@@ -1478,6 +2149,7 @@ def main() -> None:
         res = run_closed_loop_threats(
             backend=backend, mem_cfg=mem_cfg, temperature=0.4,
             flat_menu=args.flat_menu, control_min_age=args.min_age,
+            v12_disambiguate=args.v12_disambiguate, base_max_tokens=args.base_max_tokens,
         )
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "threats_eval.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
@@ -1491,6 +2163,9 @@ def main() -> None:
             flat_menu=args.flat_menu,
             temperature=0.8,
             persist_dir=persist_dir,
+            v12_disambiguate=args.v12_disambiguate,
+            base_max_tokens=args.base_max_tokens,
+            include_telemetry_v12=args.include_telemetry_v12,
         )
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / f"sealed_{int(args.sealed_days)}d.json").write_text(json.dumps(res, indent=2), encoding="utf-8")

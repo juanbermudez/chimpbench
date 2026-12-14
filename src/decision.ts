@@ -1,12 +1,15 @@
 import { applyDecision } from './simulation';
-import { flatContextError } from './sim/legal';
+import { flatContextError, legalTargetRequest } from './sim/legal';
 import { buildLegalRequest, buildRequest } from './sim/request';
 import { secondRequest } from './sim/decide';
 import { decode, optionKey } from './kernel/decode';
+import { buildPacketV2, PACKET_V2_MAX_TOKENS, PACKET_V2_V12_BASE_TOKENS, type EndorDecisionPacket } from './kernel/packet-v2';
 import { adapterIdentity, httpProvider } from './providers/http';
 import { readAnswer } from './kernel/answer';
+import { buildBioMeta, type BioDecisionMeta } from './rl/bio-meta';
+import { createLocalBioTracker, DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, updateLocalTrackers, type HomeostaticSnapshot, type LocalBioTracker } from './rl/reward';
 import type { Candidate, Chimp, DecisionContext, World } from './types';
-import { ProviderError, type AdapterIdentity, type DecisionProvider, type ProviderAnswer, type ProviderId } from './providers/types';
+import { ProviderError, type AdapterIdentity, type BioTraceReadout, type DecisionProvider, type ProviderAnswer, type ProviderId } from './providers/types';
 
 // Pure population-wide lockstep decision loop: every living chimpanzee has
 // controller = 'model' and world.modelPolicy.mode = 'lockstep'. When living
@@ -36,6 +39,8 @@ export interface DecisionTrace {
   note: string;
   /** Provider that produced this trace; absent on older saves. */
   provider?: string; model?: string; identity?: AdapterIdentity; resourceCalls?: ResourceCallTrace[];
+  /** Optional read-only neurosymbolic telemetry returned by d1-v12. */
+  bioTrace?: BioTraceReadout;
 }
 
 export interface LockstepPassProgress {
@@ -90,6 +95,8 @@ interface Internal {
   world: World | null;
   abort: AbortController | null;
   waitingSince: Map<number, number>;
+  lastSnap: Map<number, HomeostaticSnapshot>;
+  localTrackers: Map<number, LocalBioTracker>;
   statusPollAt: number;
   requestAt: number | null;
   pauseKind: '' | 'unready' | 'error';
@@ -103,6 +110,8 @@ function internal(controller: DecisionController): Internal {
       world: null,
       abort: null,
       waitingSince: new Map(),
+      lastSnap: new Map(),
+      localTrackers: new Map(),
       statusPollAt: 0,
       requestAt: null,
       pauseKind: '',
@@ -160,8 +169,8 @@ export function setDecisionProvider(controller: DecisionController, provider: De
   state.provider = provider;
   state.statusPollAt = 0;
   state.pauseKind = '';
-  controller.timeoutMs = provider.id === 'endor' ? 17000 : provider.id === 'r15' ? 22000
-    : controller.provider === 'endor' || controller.provider === 'r15' ? 6000 : controller.timeoutMs;
+  controller.timeoutMs = provider.id === 'd1-v12' ? 20000 : provider.id === 'endor' ? 17000 : provider.id === 'r15' ? 22000
+    : controller.provider === 'd1-v12' || controller.provider === 'endor' || controller.provider === 'r15' ? 6000 : controller.timeoutMs;
   controller.provider = provider.id;
   controller.providerLabel = provider.label;
   controller.progress = null;
@@ -169,7 +178,7 @@ export function setDecisionProvider(controller: DecisionController, provider: De
   controller.phase = provider.id === 'browser' ? 'stopped' : 'loading';
   controller.identity = undefined;
   delete controller.dry;
-  controller.model = provider.id === 'endor' ? 'Endor model pending' : provider.id === 'jev' ? 'jev-latest' : provider.id === 'r15' ? 'R15 adapter not loaded' : MODEL_NAME;
+  controller.model = provider.id === 'd1-v12' ? 'd1-Omni-2B-v12' : provider.id === 'endor' ? 'Endor model pending' : provider.id === 'jev' ? 'jev-latest' : provider.id === 'r15' ? 'R15 adapter not loaded' : MODEL_NAME;
   controller.device = '';
   controller.lastError = '';
   controller.pausedReason = '';
@@ -185,6 +194,8 @@ export function cancelDecisionRequests(controller: DecisionController): void {
   state.abort = null;
   state.requestAt = null;
   state.waitingSince.clear();
+  state.lastSnap.clear();
+  state.localTrackers.clear();
   controller.busy = false;
   controller.inflightChimpId = -1;
   controller.backoffUntil = 0;
@@ -487,8 +498,7 @@ export function pumpDecisions(controller: DecisionController, world: World, sele
       return;
     }
     if (req.options.length === 1) {
-      const needsTarget = state.provider.id !== 'endor'
-        && secondRequest(world, req, { index: 0, choice: 'c0', probabilities: [1] }) !== null;
+      const needsTarget = nextStageRequest(state.provider.id, world, req, { index: 0, choice: 'c0', probabilities: [1] }) !== null;
       if (!needsTarget) {
         if (!settleSingleOption(controller, world, chimp, req)) {
           controller.waiting = waitingChimps(world).length;
@@ -533,8 +543,96 @@ export function pumpDecisions(controller: DecisionController, world: World, sele
 
 type BridgeAnswer = ProviderAnswer;
 
+export interface D1V12DecidePayload {
+  worldSeed: number;
+  generation: number;
+  chimpId: number;
+  stage: 'kind' | 'target' | 'flat';
+  timeH: number;
+  packet: EndorDecisionPacket;
+  bioMeta: BioDecisionMeta;
+}
+
+/** Update strictly local v12 trackers on each completed world tick (train/serve parity with vec-env.ts). */
+export function observeDecisionTick(controller: DecisionController, world: World): void {
+  if (controller.provider !== 'd1-v12') return;
+  const state = internal(controller);
+  for (const c of world.chimps) {
+    if (!c.alive || c.controller !== 'model') continue;
+    let tracker = state.localTrackers.get(c.id);
+    if (!tracker) { tracker = createLocalBioTracker(); state.localTrackers.set(c.id, tracker); }
+    updateLocalTrackers(world, c, tracker);
+  }
+}
+
+/** Reset remote/local neurosymbolic provider graph state cleanly on world replace / new simulation. */
+export function resetDecisionProvider(controller: DecisionController, world: World, ladybugSessionId?: string): void {
+  const state = internal(controller);
+  state.lastSnap.clear();
+  state.localTrackers.clear();
+  if (state.provider.reset) {
+    void state.provider.reset({
+      worldSeed: world.seed,
+      generation: controller.generation,
+      ...(ladybugSessionId ? { ladybugSessionId } : {}),
+    }).catch(() => {});
+  }
+}
+
+/**
+ * Canonical ChimpBench v12 browser-app payload builder (§6.2).
+ * Produces byte-identical EndorDecisionPacket & BioDecisionMeta payloads as vec-env.ts.
+ */
+export function buildD1V12Payload(
+  world: World,
+  chimp: Chimp,
+  request: ReturnType<typeof buildLegalRequest>,
+  controller: DecisionController,
+  stage: 'kind' | 'target' | 'flat',
+  settleDelta = true,
+): D1V12DecidePayload {
+  const state = internal(controller);
+  let tracker = state.localTrackers.get(chimp.id);
+  if (!tracker) { tracker = createLocalBioTracker(); state.localTrackers.set(chimp.id, tracker); }
+  updateLocalTrackers(world, chimp, tracker);
+  const curr = snapshotHomeostasis(world, chimp, DEFAULT_HOMEOSTATIC_WEIGHTS);
+  const prev = settleDelta ? state.lastSnap.get(chimp.id) : undefined;
+  if (settleDelta) state.lastSnap.set(chimp.id, curr);
+  const packet = buildPacketV2(request.context, PACKET_V2_MAX_TOKENS, {
+    groups: request.groups,
+    v12Disambiguate: true,
+    baseMaxTokens: PACKET_V2_V12_BASE_TOKENS,
+  });
+  const bioMeta = buildBioMeta(world, chimp, request.context, request.options, curr, prev, undefined, request.groups, tracker);
+  return {
+    worldSeed: world.seed,
+    generation: controller.generation,
+    chimpId: chimp.id,
+    stage,
+    timeH: world.time,
+    packet,
+    bioMeta,
+  };
+}
+
 function requestForProvider(id: ProviderId, world: World, chimp: Chimp) {
-  return id === 'endor' ? buildLegalRequest(world, chimp, { flat: true, phaseMenu: false }) : buildRequest(world, chimp);
+  if (id === 'd1-v12') return buildLegalRequest(world, chimp, { flat: false, phaseMenu: false });
+  if (id === 'endor') return buildLegalRequest(world, chimp, { flat: true, phaseMenu: false });
+  return buildRequest(world, chimp);
+}
+
+function nextStageRequest(
+  id: ProviderId,
+  world: World,
+  req: ReturnType<typeof buildRequest>,
+  answer: BridgeAnswer,
+): ReturnType<typeof secondRequest> {
+  if (id === 'endor') return null;
+  if (id === 'd1-v12') {
+    const read = readAnswer(answer, req.options.length);
+    return read ? legalTargetRequest(req, read.index) : null;
+  }
+  return secondRequest(world, req, answer);
 }
 
 function passStatus(controller: DecisionController, chimpName: string, detail: string): string {
@@ -548,7 +646,7 @@ function passStatus(controller: DecisionController, chimpName: string, detail: s
 
 async function requestDecision(controller: DecisionController, world: World, chimp: Chimp, now = Date.now()): Promise<void> {
   const state = internal(controller);
-  const provider = state.provider, endor = provider.id === 'endor';
+  const provider = state.provider, endor = provider.id === 'endor', d1v12 = provider.id === 'd1-v12';
   const request = requestForProvider(provider.id, world, chimp);
   const { context } = request;
   let { options, rulesIndex } = request;
@@ -559,8 +657,8 @@ async function requestDecision(controller: DecisionController, world: World, chi
     controller.waiting = waitingChimps(world).length;
     return;
   }
-  const singleKindTarget = !endor && options.length === 1
-    ? secondRequest(world, request, { index: 0, choice: 'c0', probabilities: [1] })
+  const singleKindTarget = options.length === 1
+    ? nextStageRequest(provider.id, world, request, { index: 0, choice: 'c0', probabilities: [1] })
     : null;
   if (options.length === 1 && singleKindTarget === null) {
     settleSingleOption(controller, world, chimp, request);
@@ -589,6 +687,7 @@ async function requestDecision(controller: DecisionController, world: World, chi
   const fresh = () => state.world === world && state.provider === provider && controller.generation === generation
     && chimp.alive && chimp.controller === 'model' && chimp.awaitingDecisionSince !== null && chimp.decisionVersion === version;
   const resource = context.resourceChoice !== undefined;
+  const r15Resource = resource && !d1v12;
   const identity = controller.identity;
   const abort = new AbortController();
   state.abort = abort;
@@ -615,7 +714,7 @@ async function requestDecision(controller: DecisionController, world: World, chi
     note: '',
     provider: controller.provider,
   };
-  if (resource) { trace.resourceCalls = []; trace.identity = identity; }
+  if (r15Resource) { trace.resourceCalls = []; trace.identity = identity; }
 
   let failure = '';
   let answer: BridgeAnswer = {};
@@ -624,28 +723,44 @@ async function requestDecision(controller: DecisionController, world: World, chi
 
   let callCount = 0;
   /** One provider call. False when superseded or failed (failure handled fail-closed). */
-  const ask = async (ctx: DecisionContext, more: (a: BridgeAnswer) => boolean): Promise<boolean> => {
+  const ask = async (
+    reqObj: ReturnType<typeof buildRequest>,
+    stage: 'kind' | 'target' | 'flat',
+    settleDelta: boolean,
+    more: (a: BridgeAnswer) => boolean,
+  ): Promise<boolean> => {
+    const ctx = reqObj.context;
     failure = ''; answer = {}; status = 0; state.requestAt = callCount++ === 0 ? now : Date.now();
     try {
-      if (resource && (controller.provider !== 'r15' || !identity)) throw new Error('R15 decisions require verified R15 weights');
-      answer = await provider.decide(ctx, abort.signal);
-      if (resource) {
+      if (r15Resource && (controller.provider !== 'r15' || !identity)) throw new Error('R15 decisions require verified R15 weights');
+      if (d1v12) {
+        const payload = buildD1V12Payload(world, chimp, reqObj, controller, stage, settleDelta);
+        answer = provider.decidePayload
+          ? await provider.decidePayload(payload, abort.signal)
+          : await provider.decide(ctx, abort.signal);
+        if (answer.bioTrace && typeof answer.bioTrace === 'object') {
+          trace.bioTrace = answer.bioTrace;
+        }
+      } else {
+        answer = await provider.decide(ctx, abort.signal);
+      }
+      if (r15Resource) {
         const loaded = adapterIdentity(answer.identity);
         if (!loaded || !identity || loaded.adapter !== identity.adapter || loaded.sha256 !== identity.sha256 || loaded.packetVersion !== identity.packetVersion) {
           throw new Error('R15 adapter identity changed or is missing');
         }
         const read = readAnswer(answer, ctx.candidates.length);
         if (read) {
-          const stage = ctx.resourceChoice!;
-          const keys = stage === 'kind' ? ctx.resourceKinds!.map(k => `kind/${k}`) : ctx.candidates.map(optionKey);
+          const rStage = ctx.resourceChoice!;
+          const keys = rStage === 'kind' ? ctx.resourceKinds!.map(k => `kind/${k}`) : ctx.candidates.map(optionKey);
           const result = decode(
             { mode: 'draw', salt: 1 },
-            { seed: world.seed, chimpId: chimp.id, version, epoch: 0, stage: stage === 'kind' ? 'kind' : `target/${ctx.resourceKinds![0]}` },
+            { seed: world.seed, chimpId: chimp.id, version, epoch: 0, stage: rStage === 'kind' ? 'kind' : `target/${ctx.resourceKinds![0]}` },
             keys,
             read.probabilities,
             read.index,
           );
-          trace.resourceCalls!.push({ stage, context: ctx, keys, probabilities: read.probabilities, kernelIndex: read.index, choiceIndex: result.index, draw: result.u! });
+          trace.resourceCalls!.push({ stage: rStage, context: ctx, keys, probabilities: read.probabilities, kernelIndex: read.index, choiceIndex: result.index, draw: result.u! });
           answer = { ...answer, index: result.index, choice: `c${result.index}` };
         }
       }
@@ -696,14 +811,15 @@ async function requestDecision(controller: DecisionController, world: World, chi
 
   let second: ReturnType<typeof secondRequest> = singleKindTarget;
   if (singleKindTarget === null) {
-    if (!await ask(context, a => (second = secondRequest(world, request, a)) !== null)) return;
+    const firstStage: 'kind' | 'target' | 'flat' = context.resourceChoice === 'kind' ? 'kind' : context.resourceChoice === 'target' ? 'target' : 'flat';
+    if (!await ask(request, firstStage, true, a => (second = nextStageRequest(provider.id, world, request, a)) !== null)) return;
   } else {
     trace.note = `activity forced: ${describeOption(world, options[0])}`;
     trace.context = singleKindTarget.context;
     trace.options = options = singleKindTarget.options;
     trace.rulesIndex = rulesIndex = singleKindTarget.rulesIndex;
     controller.status = passStatus(controller, chimp.name, `${singleKindTarget.options.length} targets`);
-    if (!await ask(singleKindTarget.context, () => false)) return;
+    if (!await ask(singleKindTarget, 'target', true, () => false)) return;
     second = null;
   }
 
@@ -714,7 +830,7 @@ async function requestDecision(controller: DecisionController, world: World, chi
     const kind = options[readAnswer(first, options.length)!.index];
     controller.calls++;
     controller.status = passStatus(controller, chimp.name, `${two.options.length} target options`);
-    if (!await ask(two.context, () => false)) return;
+    if (!await ask(two, 'target', false, () => false)) return;
     answer = { ...answer, latencyMs: sum(answer.latencyMs, first.latencyMs), inputTokens: sum(answer.inputTokens, first.inputTokens) };
     trace.context = two.context;
     trace.options = options = two.options;

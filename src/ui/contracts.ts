@@ -1,5 +1,5 @@
 import type { DecisionTraceSource, LockstepPassProgress, ResourceCallTrace } from '../decision';
-import type { AdapterIdentity, ProviderId } from '../providers/types';
+import type { AdapterIdentity, BioTraceReadout, ProviderId } from '../providers/types';
 import type { Vec3 } from 'math';
 import type { Action, Candidate, Chimp, DecisionContext, InterventionKind, Layer, Quality, Relation, Relationship, SceneAPI, Stimulus, ViewMode, World } from '../types';
 
@@ -22,6 +22,7 @@ export interface DecisionTraceView {
   applied: boolean; discardedReason: string; latencyMs: number; inputTokens: number; source: DecisionTraceSource;
   /** '' or how an applied answer was applied, e.g. 'applied to newer state (still legal)'. */
   note?: string; provider?: string; model?: string; identity?: AdapterIdentity; resourceCalls?: ResourceCallTrace[];
+  bioTrace?: BioTraceReadout;
 }
 
 export interface DeciderView {
