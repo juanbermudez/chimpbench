@@ -197,9 +197,21 @@ const SH_ARGS = new Float64Array(4);
 /** Allocation-free shoulderRhythm reading [contactL, contactR, ground, dt] from args[0..3] (GP-1). */
 export function shoulderRhythmAt(v: Float32Array, st: GirdleState, args: Float64Array): void {
   const s = st.s, ground = args[2], dt = args[3];
-  SPK[1] = K_LOAD_HL; SPK[2] = dt;
-  SPK[0] = args[0] * ground; springAt(s, 0, SPK);
-  SPK[0] = args[1] * ground; springAt(s, 2, SPK);
+  const hasSplit = args.length >= 6;
+  const f0 = hasSplit ? args[4] : -1, f1 = hasSplit ? args[5] : -1;
+  SPK[1] = K_LOAD_HL;
+  if (f0 > 0 && f0 < 1) {
+    SPK[0] = (1 - args[0]) * ground; SPK[2] = dt * f0; springAt(s, 0, SPK);
+    SPK[0] = args[0] * ground; SPK[2] = dt * (1 - f0); springAt(s, 0, SPK);
+  } else {
+    SPK[0] = args[0] * ground; SPK[2] = dt; springAt(s, 0, SPK);
+  }
+  if (f1 > 0 && f1 < 1) {
+    SPK[0] = (1 - args[1]) * ground; SPK[2] = dt * f1; springAt(s, 2, SPK);
+    SPK[0] = args[1] * ground; SPK[2] = dt * (1 - f1); springAt(s, 2, SPK);
+  } else {
+    SPK[0] = args[1] * ground; SPK[2] = dt; springAt(s, 2, SPK);
+  }
   const keep = s[20], a = keep * (1 - Math.exp(-dt * Math.LN2 / K_SWING_HL)) + (1 - keep);
   for (let l = 0; l < 2; l++) {
     humerus(v, l);

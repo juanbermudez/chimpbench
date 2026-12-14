@@ -5,14 +5,14 @@ import test from 'node:test';
 import * as THREE from 'three';
 import type { Chimp, Tree, Troop, World } from '../src/types';
 import { branchFrame, createCreatures, readBranch, type Anim, type CreatureFrame, type CreatureLayer } from '../src/render/creatures';
-import { createContactSurface } from '../src/render/creatures/contact';
+import { createContactSurface, CS, CS_STRIDE } from '../src/render/creatures/contact';
 import { RELEASE_TAU } from '../src/render/creatures/gait';
 import { GC } from '../src/render/creatures/idle';
 import { EVENT, BURST_KIND, LOAD_IDS, LOAD_VALUES, RECORD_FLOATS, massKg } from '../src/render/creatures/kinetic';
-import { B, PI, ROW, ROW_TEXELS, boneWorldAt } from '../src/render/creatures/rig';
+import { B, PARENT, PI, ROW, ROW_TEXELS, boneWorldAt } from '../src/render/creatures/rig';
 import { createStage } from './helpers/creature-stage';
 import { installDom, stubContainer } from './helpers/dom-stub';
-import { bumpGround, flatGround, fordGround, slopeGround, type GroundFixture } from './helpers/ground-fixture';
+import { bumpGround, flatGround, fordGround, logGround, slopeGround, type GroundFixture } from './helpers/ground-fixture';
 
 type DebugLayer = CreatureLayer & { debug: { anim?: (id: number) => Anim | undefined; girdle?: boolean } };
 
@@ -326,104 +326,164 @@ test('R1-1: Phase A collectSupports matches Phase B state (< 0.01 kg) across put
     layer.dispose();
   }
 
-  // 1b. Real bidirectional branch -> trunk and trunk -> branch transfer: 2 rows during blend, weights sum to 1, mass conserved < 0.01 kg.
+  // 1b. Extended 600-frame bidirectional branch <-> trunk transfer (60 Hz, 15x playback, climbs ticks 2..4, rests tick 5):
+  // exact limb IDs & weights match Phase B transfer state on every frame (including idle trunk frames 426..427 and transition
+  // into reach), 100% parity between paired (Phase A+B) and update-only paths, and zero Phase A FK solves.
   {
-    const c = makeChimp(20, { position: [1.5, 6, -6], action: 'rest', targetId: 1 });
-    const world = makeWorld([c], [tree]);
-    const scene = new THREE.Scene();
-    const layer = createCreatures({
-      scene, world, container: stubContainer(1440, 900),
-      groundHeight: () => 0,
-      treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
-      trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
-      branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
-      limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
-    }) as DebugLayer;
-    const f = baseFrame(); f.selectedId = 20; f.simRate = 15; f.playbackRate = 15;
-    let sawB2T = false, sawT2B = false, ecoClock = 0, ticks = 0;
-    for (let i = 0; i < 480; i++) {
-      ecoClock += (1 / 60) * 15;
-      while (ecoClock >= 15 - 1e-9) {
-        ecoClock = Math.max(0, ecoClock - 15); ticks++; world.tick = ticks; world.time += 15 / 3600;
-        if (ticks >= 2 && ticks < 5) { c.action = 'climb'; c.position[0] = 0.2; c.position[1] = Math.max(1.5, 6 - (ticks - 1) * 1.1); }
-        else if (ticks >= 5) { c.action = 'rest'; c.position[0] = 1.5; c.position[1] = 6; }
+    const runActor20 = (paired: boolean) => {
+      const c = makeChimp(20, { position: [1.5, 6, -6], action: 'rest', targetId: 1 });
+      const world = makeWorld([c], [tree]);
+      const scene = new THREE.Scene();
+      const layer = createCreatures({
+        scene, world, container: stubContainer(1440, 900),
+        groundHeight: () => 0,
+        treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
+        trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
+        branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
+        limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
+      }) as DebugLayer;
+      const f = baseFrame(); f.selectedId = 20; f.simRate = 15; f.playbackRate = 15;
+      const states: string[] = [];
+      let sawB2T = 0, sawT2B = 0, ecoClock = 0, ticks = 0, phaseAFk = 0;
+      for (let i = 0; i < 600; i++) {
+        ecoClock += (1 / 60) * 15;
+        while (ecoClock >= 15 - 1e-9) {
+          ecoClock = Math.max(0, ecoClock - 15); ticks++; world.tick = ticks; world.time += 15 / 3600;
+          if (ticks >= 2 && ticks < 5) { c.action = 'climb'; c.position[0] = 0.2; c.position[1] = Math.max(1.5, 6 - (ticks - 1) * 1.1); }
+          else if (ticks >= 5) { c.action = 'rest'; c.position[0] = 1.5; c.position[1] = 6; }
+        }
+        f.elapsed = (i + 1) / 60;
+        f.subTick = ecoClock / 15;
+        const loads = paired ? (() => {
+          const pre = layer.debug.anim!(20);
+          const s0 = pre ? pre.fk.solves[0] + pre.fk.solves[1] + pre.fk.solves[2] : 0;
+          const out = layer.collectSupports(f);
+          const mid = layer.debug.anim!(20);
+          const s1 = mid ? mid.fk.solves[0] + mid.fk.solves[1] + mid.fk.solves[2] : 0;
+          phaseAFk += s1 - s0;
+          return out;
+        })() : null;
+        layer.update(f);
+        const a = layer.debug.anim!(20)!;
+        const tr = a.transfer;
+        states.push(`${tr.phase}:${tr.support}:${tr.from}:${tr.to}:${tr.elapsed.toFixed(6)}`);
+        if (paired && loads) {
+          const kg = massKg(a.morph);
+          let wSum = 0, trunkW = 0, branchW = 0, trunkKg = 0, branchKg = 0, rows20 = 0;
+          for (let r = 0; r < loads.count; r++) {
+            if (loads.ids[r * LOAD_IDS] !== 20) continue;
+            rows20++;
+            const limb: number = loads.ids[r * LOAD_IDS + 2];
+            const rKg = loads.values[r * LOAD_VALUES + 1], rW = loads.values[r * LOAD_VALUES + 3];
+            assert.ok(limb === 0 || limb === 3, `f=${i}: unexpected limb ${limb}`);
+            if (limb === 0) { trunkW += rW; trunkKg += rKg; } else { branchW += rW; branchKg += rKg; }
+            wSum += rW;
+          }
+          if (tr.phase === 'idle') {
+            if (tr.support === 'trunk') {
+              assert.equal(rows20, 1, `f=${i}: idle trunk publishes 1 row`);
+              assert.ok(Math.abs(trunkW - 1) < 1e-4 && branchW === 0, `f=${i}: idle trunk weight (${trunkW}, ${branchW})`);
+              assert.ok(Math.abs(trunkKg - kg) < 0.01 && branchKg === 0, `f=${i}: idle trunk kg (${trunkKg} vs ${kg})`);
+            } else if (tr.support === 'branch') {
+              assert.equal(rows20, 1, `f=${i}: idle branch publishes 1 row`);
+              assert.ok(Math.abs(branchW - 1) < 1e-4 && trunkW === 0, `f=${i}: idle branch weight (${trunkW}, ${branchW})`);
+              assert.ok(Math.abs(branchKg - kg) < 0.01 && trunkKg === 0, `f=${i}: idle branch kg (${branchKg} vs ${kg})`);
+            }
+          } else {
+            const uTr = tr.duration > 1e-4 ? Math.min(1, Math.max(0, tr.elapsed / tr.duration)) : 1;
+            const wTo = uTr * uTr * (3 - 2 * uTr), wFrom = 1 - wTo;
+            const expTrunkW = tr.from === 'trunk' ? wFrom : tr.to === 'trunk' ? wTo : 0;
+            const expBranchW = tr.from === 'branch' ? wFrom : tr.to === 'branch' ? wTo : 0;
+            assert.ok(Math.abs(wSum - 1) < 1e-4, `f=${i}: transfer weights sum to 1 (got ${wSum})`);
+            assert.ok(Math.abs(trunkW - expTrunkW) < 1e-4 && Math.abs(branchW - expBranchW) < 1e-4,
+              `f=${i}: split weights (${trunkW.toFixed(4)}, ${branchW.toFixed(4)}) vs expected (${expTrunkW.toFixed(4)}, ${expBranchW.toFixed(4)})`);
+            assert.ok(Math.abs(trunkKg + branchKg - kg) < 0.01, `f=${i}: mass conserved (${(trunkKg + branchKg).toFixed(3)} vs ${kg.toFixed(3)})`);
+            if (trunkW > 0 && branchW > 0) { if (tr.from === 'branch') sawB2T++; else sawT2B++; }
+          }
+        }
       }
-      f.elapsed = (i + 1) / 60;
-      f.subTick = ecoClock / 15;
-      const loads = layer.collectSupports(f);
-      layer.update(f);
-      const a = layer.debug.anim!(20)!;
-      const kg = massKg(a.morph);
-      let wSum = 0, kgSum = 0, hasBranch = false, hasTrunk = false;
-      for (let r = 0; r < loads.count; r++) {
-        if (loads.ids[r * LOAD_IDS] !== 20) continue;
-        const limb = loads.ids[r * LOAD_IDS + 2];
-        if (limb === 0) hasTrunk = true; else if (limb === 3) hasBranch = true;
-        wSum += loads.values[r * LOAD_VALUES + 3];
-        kgSum += loads.values[r * LOAD_VALUES + 1];
-      }
-      if (loads.count > 0) {
-        assert.ok(Math.abs(wSum - 1) < 1e-4, `f=${i}: transfer weights sum to 1 (got ${wSum})`);
-        assert.ok(Math.abs(kgSum - kg) < 0.01, `f=${i}: mass conserved (${kgSum.toFixed(3)} vs ${kg.toFixed(3)})`);
-      }
-      if (hasBranch && hasTrunk) { if (ticks < 5) sawB2T = true; else sawT2B = true; }
+      layer.dispose();
+      return { states, sawB2T, sawT2B, phaseAFk };
+    };
+    const paired = runActor20(true);
+    const updOnly = runActor20(false);
+    assert.equal(paired.phaseAFk, 0, `Phase A ran ${paired.phaseAFk} FK solves (must be 0)`);
+    assert.ok(paired.sawB2T >= 20, `branch -> trunk split across ${paired.sawB2T} frames`);
+    assert.ok(paired.sawT2B >= 20, `trunk -> branch split across ${paired.sawT2B} frames`);
+    for (let i = 0; i < 600; i++) {
+      assert.equal(paired.states[i], updOnly.states[i], `f=${i}: paired vs update-only transfer parity`);
     }
-    assert.ok(sawB2T, 'branch -> trunk transfer split across two support rows');
-    assert.ok(sawT2B, 'trunk -> branch transfer split across two support rows');
-    layer.dispose();
   }
 });
 
-test('R1-2: single-actor +12 m teleport resets only that actor kinetic history while neighbor keeps continuity', () => {
+test('R1-2 / R2-2: single-actor +12 m teleport resets kinetic history & suppresses limbContactMask across entire jump interval while neighbor keeps continuity', () => {
   installDom();
-  const a1 = makeChimp(1, { position: [-2, 0, -6], heading: 0, action: 'travel' });
-  const a2 = makeChimp(2, { position: [2, 0, -6], heading: 0, action: 'travel' });
-  const world = makeWorld([a1, a2]);
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
-  camera.position.set(0, 4, 8); camera.lookAt(0, 1, -6); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
-  const layer = createCreatures({
-    scene, world, container: stubContainer(1440, 900),
-    groundHeight: () => 0, treeAnchor: () => false, trunkAt: () => false,
-  }) as DebugLayer;
-  const frame: CreatureFrame = {
-    dt: 1 / 60, elapsed: 0, selectedId: 1, simRate: 60, playbackRate: 60, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
-    viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
-  };
-  let sawJumpFrame = false, ecoClock = 0, ticks = 0;
-  for (let f = 0; f < 180; f++) {
-    ecoClock += (1 / 60) * 60;
-    while (ecoClock >= 15) {
-      ecoClock -= 15;
-      ticks++;
-      world.tick = ticks;
-      world.time += 15 / 3600;
-      if (ticks === 8) a1.position[2] += 12; // single-actor +12 m teleport
-      else a1.position[2] += 0.25;
-      a2.position[2] += 0.25; // unaffected neighbor keeps walking smoothly
+  const variants = [
+    { name: '0.25 m/tick', stepM: 0.25, z0: -6, zeroStart: false, followCam: false },
+    { name: '0.225 m/tick', stepM: 0.225, z0: -6, zeroStart: false, followCam: false },
+    { name: 'zero-time following-cam (0,0,-2)', stepM: 0.225, z0: -2, zeroStart: true, followCam: true },
+  ] as const;
+  for (const v of variants) {
+    const a1 = makeChimp(1, { position: [v.followCam ? 0 : -2, 0, v.z0], heading: 0, action: 'travel' });
+    const a2 = makeChimp(2, { position: [2, 0, v.z0], heading: 0, action: 'travel' });
+    const world = makeWorld([a1, a2]);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
+    camera.position.set(0, 4, 8); camera.lookAt(0, 1, v.z0); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+    const layer = createCreatures({
+      scene, world, container: stubContainer(1440, 900),
+      groundHeight: () => 0, treeAnchor: () => false, trunkAt: () => false,
+    }) as DebugLayer;
+    const frame: CreatureFrame = {
+      dt: 1 / 60, elapsed: 0, selectedId: 1, simRate: 60, playbackRate: 60, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
+      viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+    };
+    let jumpFrames = 0, neighborContactsDuringJump = 0, ecoClock = 0, ticks = 0;
+    for (let f = 0; f < 180; f++) {
+      if (!v.zeroStart || f > 0) {
+        ecoClock += (1 / 60) * 60;
+        while (ecoClock >= 15 - 1e-9) {
+          ecoClock = Math.max(0, ecoClock - 15);
+          ticks++;
+          world.tick = ticks;
+          world.time += 15 / 3600;
+          if (ticks === 8) a1.position[2] += 12; // single-actor +12 m teleport
+          else a1.position[2] += v.stepM;
+          a2.position[2] += v.stepM; // unaffected neighbor keeps walking smoothly
+        }
+      }
+      frame.dt = v.zeroStart && f === 0 ? 0 : 1 / 60;
+      frame.elapsed = v.zeroStart ? f / 60 : (f + 1) / 60;
+      frame.subTick = ecoClock / 15;
+      if (v.followCam) {
+        camera.position.set(5, 2, a1.position[2]);
+        camera.lookAt(0, 0.5, a1.position[2]);
+        camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+      }
+      layer.collectSupports(frame);
+      layer.update(frame);
+      const snap = layer.kinetic.snapshot;
+      let r1: typeof snap.rows[number] | null = null, r2: typeof snap.rows[number] | null = null;
+      for (let r = 0; r < snap.count; r++) {
+        if (snap.rows[r].id === 1) r1 = snap.rows[r];
+        if (snap.rows[r].id === 2) r2 = snap.rows[r];
+      }
+      assert.ok(r1 && r2, `${v.name} f=${f}: both actors published`);
+      if (layer.debug.anim!(1)!.track.jumped) {
+        jumpFrames++;
+        assert.equal(r1.vz, 0, `${v.name} f=${f}: teleporting actor vz zeroed (got ${r1.vz})`);
+        assert.equal(r1.limbContactMask, 0, `${v.name} f=${f}: jumped actor publishes limbContactMask === 0 (got ${r1.limbContactMask})`);
+        assert.ok(Math.abs(r2.vz) > 0.1 && Math.abs(r2.vz) < 4, `${v.name} f=${f}: neighbor keeps continuous vz=${r2.vz.toFixed(3)}`);
+        if (r2.limbContactMask > 0) neighborContactsDuringJump++;
+      }
+      if (ticks >= 3) {
+        assert.ok(Math.abs(r1.vz) < 10 && Math.abs(r2.vz) < 10, `${v.name} tick=${ticks}: no velocity spike (${r1.vz}, ${r2.vz})`);
+      }
     }
-    frame.elapsed = (f + 1) / 60;
-    frame.subTick = ecoClock / 15;
-    layer.collectSupports(frame);
-    layer.update(frame);
-    const snap = layer.kinetic.snapshot;
-    let r1: typeof snap.rows[number] | null = null, r2: typeof snap.rows[number] | null = null;
-    for (let r = 0; r < snap.count; r++) {
-      if (snap.rows[r].id === 1) r1 = snap.rows[r];
-      if (snap.rows[r].id === 2) r2 = snap.rows[r];
-    }
-    assert.ok(r1 && r2);
-    if (layer.debug.anim!(1)!.track.jumped) {
-      sawJumpFrame = true;
-      assert.equal(r1.vz, 0, `teleporting actor vz zeroed (got ${r1.vz})`);
-      assert.ok(Math.abs(r2.vz) > 0.1 && Math.abs(r2.vz) < 4, `unaffected neighbor keeps continuous vz=${r2.vz.toFixed(3)}`);
-    }
-    if (ticks >= 3) {
-      assert.ok(Math.abs(r1.vz) < 10 && Math.abs(r2.vz) < 10, `no velocity spike at tick=${ticks}: r1.vz=${r1.vz}, r2.vz=${r2.vz}`);
-    }
+    assert.ok(jumpFrames >= (v.followCam ? 10 : 1), `${v.name}: observed jumped frames (${jumpFrames})`);
+    if (!v.followCam) assert.ok(neighborContactsDuringJump > 0, `${v.name}: neighbor kept active limbContactMask during actor 1 jump`);
+    layer.dispose();
   }
-  assert.ok(sawJumpFrame, 'observed single-actor teleport frame');
-  layer.dispose();
 });
 
 test('R1-3: concurrent two-actor rain display preserves per-actor drag endpoints, rain slap never sets fruit bit, dry charge emits dust without drum bit', () => {
@@ -517,13 +577,29 @@ test('R1-3: concurrent two-actor rain display preserves per-actor drag endpoints
   }
 });
 
-function runCrossRateWalk(ground: GroundFixture, hz: number, durS: number) {
+function qAngle(a: Float32Array, b: Float32Array): number {
+  const la = Math.hypot(a[0], a[1], a[2], a[3]) || 1, lb = Math.hypot(b[0], b[1], b[2], b[3]) || 1;
+  const dot = Math.min(1, Math.abs((a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]) / (la * lb)));
+  return 2 * Math.acos(dot);
+}
+function localBoneQuat(fq: Float32Array, bone: number): Float32Array {
+  const po = PARENT[bone] * 4, bo = bone * 4;
+  const px = -fq[po], py = -fq[po + 1], pz = -fq[po + 2], pw = fq[po + 3];
+  const bx = fq[bo], by = fq[bo + 1], bz = fq[bo + 2], bw = fq[bo + 3];
+  return new Float32Array([
+    pw * bx + px * bw + py * bz - pz * by,
+    pw * by - px * bz + py * bw + pz * bx,
+    pw * bz + px * by - py * bx + pz * bw,
+    pw * bw - px * bx - py * by - pz * bz,
+  ]);
+}
+interface CrossRateSample { px: number; py: number; pz: number; ex: number; ey: number; ez: number; fkQ: Float32Array; locQ: Float32Array }
+function runCrossRateWalk60x(ground: GroundFixture, hz: number, durS: number, paired: boolean) {
   installDom();
-  const c = makeChimp(1, { position: [0, 0, -10], heading: 0, action: 'travel' });
+  const c = makeChimp(1, { position: [0, 0, -2], heading: 0, action: 'travel' });
   const world = makeWorld([c]);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
-  camera.position.set(16, 4, -4); camera.lookAt(0, 0, -4); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
   const tmpSurf = createContactSurface();
   const layer = createCreatures({
     scene, world, container: stubContainer(1440, 900),
@@ -531,91 +607,109 @@ function runCrossRateWalk(ground: GroundFixture, hz: number, durS: number) {
     contactSurface: (x, z, out) => ground.contactSurface(x, z, out),
     treeAnchor: () => false, trunkAt: () => false,
   }) as DebugLayer;
+  const dt = 1 / hz, rate = 60;
   const frame: CreatureFrame = {
-    dt: 1 / hz, elapsed: 0, selectedId: 1, simRate: 30, playbackRate: 30, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
+    dt: 0, elapsed: 0, selectedId: 1, simRate: rate, playbackRate: rate, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
     viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
   };
-  const steps = Math.round(durS * hz);
-  const sampleEvery = Math.round(hz / 6); // 6 Hz common comparison timestamps (exact divisor of both 30 and 144)
-  const samples: { t: number; contacts: Float64Array; uarmQ: Float64Array }[] = [];
   const FEET = [B.handL, B.handR, B.footL, B.footR], UARMS = [B.uarmL, B.uarmR, B.thighL, B.thighR];
   const tp = new Float32Array(3), tq = new Float32Array(4), orig = new Float64Array(4);
-  const prevPos = new Float64Array(12), prevLocked = new Uint8Array(4), prevRep = new Int32Array(4);
-  let maxDrySkateMm = 0, maxWetSkateMm = 0;
-  let ecoClock = 0, ticks = 0;
-  for (let i = 1; i <= steps; i++) {
-    const t = i / hz;
-    // simRate=30 => 15 eco s tick every 0.50 s (exact 15 frames at 30 Hz and 72 frames at 144 Hz).
-    ecoClock += (1 / hz) * 30;
-    while (ecoClock >= 15 - 1e-9) {
-      ecoClock = Math.max(0, ecoClock - 15);
-      ticks++;
-      world.tick = ticks;
-      world.time = 10 + ticks * (15 / 3600);
-      c.position[2] = -10 + ticks * 0.5;
+  const vTmp = new THREE.Vector3(), qTmp = new THREE.Quaternion();
+  const samples = new Map<string, CrossRateSample>();
+  const plantIdx = [0, 0, 0, 0], prevLocked = [0, 0, 0, 0];
+  const prevPiv = [new Float64Array(3), new Float64Array(3), new Float64Array(3), new Float64Array(3)];
+  let maxDrySkateMm = 0, maxWetSkateMm = 0, maxMissMm = 0;
+  let elapsed = 0, ecoClock = 0, ticks = 0;
+  const steps = Math.round(durS * hz);
+  for (let i = 0; i <= steps; i++) {
+    if (i > 0) {
+      elapsed = i / hz;
+      ecoClock += dt * rate;
+      while (ecoClock >= 15 - 1e-9) {
+        ecoClock = Math.max(0, ecoClock - 15);
+        ticks++;
+        world.tick = ticks;
+        world.time = 10 + ticks * (15 / 3600);
+        c.position[2] = -2 + ticks * 0.225;
+      }
     }
-    frame.elapsed = t;
+    frame.dt = i === 0 ? 0 : dt;
+    frame.elapsed = elapsed;
     frame.subTick = ecoClock / 15;
+    camera.position.set(5, 2, c.position[2]);
+    camera.lookAt(0, 0.5, c.position[2]);
+    camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+    if (paired) layer.collectSupports(frame);
     layer.update(frame);
     const a = layer.debug.anim!(1)!;
     orig[0] = a.bx; orig[1] = a.by; orig[2] = a.bz; orig[3] = a.lift;
-    // Measure dry vs virtual-water (kind === 4) contact-lock skate (and 3D residual) during locked stance (state === 1).
-    if (t > 2) {
-      for (let l = 0; l < 4; l++) {
-        const lk = a.locks[l];
-        const locked = lk.state === 1 && a.cc.s[l * 16] > 0.5 && a.out.v[PI.contact + l] > 0.5 && a.out.v[PI.ik + l * 5 + 3] > 0.5;
-        if (locked) {
-          if (prevLocked[l] && lk.replants === prevRep[l]) {
-            const dMm = Math.hypot(lk.lx - prevPos[l * 3], lk.ly - prevPos[l * 3 + 1], lk.lz - prevPos[l * 3 + 2]) * 1000;
-            const kind = a.cc.s[l * 16 + 8];
-            if (kind === 4) { if (dMm > maxWetSkateMm) maxWetSkateMm = dMm; }
-            else { if (dMm > maxDrySkateMm) maxDrySkateMm = dMm; }
-          }
-          prevPos[l * 3] = lk.lx; prevPos[l * 3 + 1] = lk.ly; prevPos[l * 3 + 2] = lk.lz;
-          prevLocked[l] = 1; prevRep[l] = lk.replants;
-        } else prevLocked[l] = 0;
-      }
-    }
-    if (t > 2 && i % sampleEvery === 0) {
-      const contacts = new Float64Array(12), uarmQ = new Float64Array(16);
-      for (let l = 0; l < 4; l++) {
+    const step6 = Math.round(elapsed * 6);
+    const onGrid = elapsed >= 1 - 1e-6 && Math.abs(elapsed - step6 / 6) < 1e-4;
+    for (let l = 0; l < 4; l++) {
+      const o16 = l * CS_STRIDE;
+      const locked = a.locks[l].state === 1 && a.cc.s[o16 + CS.locked] > 0.5 && (a.ap.stanceMask & (1 << l)) !== 0 && a.out.v[PI.ik + l * 5 + 3] > 0.5 ? 1 : 0;
+      if (locked && !prevLocked[l]) plantIdx[l]++;
+      if (locked) {
         boneWorldAt(a.fk, a.bodyQ, orig, FEET[l], tp, tq);
-        contacts[l * 3] = tp[0]; contacts[l * 3 + 1] = tp[1]; contacts[l * 3 + 2] = tp[2];
-        const q4 = UARMS[l] * 4;
-        uarmQ[l * 4] = a.fk.q[q4]; uarmQ[l * 4 + 1] = a.fk.q[q4 + 1]; uarmQ[l * 4 + 2] = a.fk.q[q4 + 2]; uarmQ[l * 4 + 3] = a.fk.q[q4 + 3];
+        const oIk = PI.ik + l * 5, s = a.morph.size, q = a.bodyQ;
+        qTmp.set(q[0], q[1], q[2], q[3]);
+        vTmp.set(a.out.v[oIk] * s, a.out.v[oIk + 1] * s, a.out.v[oIk + 2] * s).applyQuaternion(qTmp);
+        const rx = tp[0] - (vTmp.x + a.bx), ry = tp[1] - (vTmp.y + a.by), rz = tp[2] - (vTmp.z + a.bz);
+        const missMm = Math.hypot(rx, ry, rz) * 1000;
+        if (elapsed >= 1 && missMm > maxMissMm) maxMissMm = missMm;
+        const px = a.locks[l].lx + rx, py = a.locks[l].ly + ry, pz = a.locks[l].lz + rz;
+        if (prevLocked[l] && elapsed >= 1) {
+          const skMm = Math.hypot(px - prevPiv[l][0], py - prevPiv[l][1], pz - prevPiv[l][2]) * 1000;
+          if (a.cc.s[o16 + CS.kind] === 4) { if (skMm > maxWetSkateMm) maxWetSkateMm = skMm; }
+          else { if (skMm > maxDrySkateMm) maxDrySkateMm = skMm; }
+        }
+        prevPiv[l][0] = px; prevPiv[l][1] = py; prevPiv[l][2] = pz;
+        if (onGrid) {
+          const fkQ = new Float32Array(4);
+          boneWorldAt(a.fk, a.bodyQ, orig, UARMS[l], tq.subarray(0, 3), fkQ);
+          const locQ = localBoneQuat(a.fk.q, UARMS[l]);
+          const key = `${step6}:${l}:${plantIdx[l]}:${a.cc.s[o16 + CS.objectId]}`;
+          samples.set(key, { px, py, pz, ex: tp[0], ey: tp[1], ez: tp[2], fkQ, locQ });
+        }
       }
-      samples.push({ t, contacts, uarmQ });
+      prevLocked[l] = locked;
     }
   }
   layer.dispose();
-  return { samples, maxDrySkateMm, maxWetSkateMm };
+  return { samples, maxDrySkateMm, maxWetSkateMm, maxMissMm };
 }
 
-test('R1-4 / GK-17: 30 Hz vs 144 Hz cross-rate parity on flat and bumps (<= 3 mm contact sep, <= 0.02 rad upper-limb quat) & ford dry/water skate separation', () => {
-  for (const [label, ground] of [['flat', flatGround()], ['bumps', bumpGround(0.04, 0.7)]] as const) {
-    const r30 = runCrossRateWalk(ground, 30, 12);
-    const r144 = runCrossRateWalk(ground, 144, 12);
-    assert.equal(r30.samples.length, r144.samples.length);
-    const seps: number[] = [], qDiffs: number[] = [];
-    for (let i = 0; i < r30.samples.length; i++) {
-      const a = r30.samples[i], b = r144.samples[i];
-      for (let l = 0; l < 4; l++) {
-        seps.push(Math.hypot(a.contacts[l * 3] - b.contacts[l * 3], a.contacts[l * 3 + 1] - b.contacts[l * 3 + 1], a.contacts[l * 3 + 2] - b.contacts[l * 3 + 2]) * 1000);
-        const dot = Math.min(1, Math.abs(
-          a.uarmQ[l * 4] * b.uarmQ[l * 4] + a.uarmQ[l * 4 + 1] * b.uarmQ[l * 4 + 1] +
-          a.uarmQ[l * 4 + 2] * b.uarmQ[l * 4 + 2] + a.uarmQ[l * 4 + 3] * b.uarmQ[l * 4 + 3],
-        ));
-        qDiffs.push(2 * Math.acos(dot));
+test('R1-4 / R2-3 / GK-17: 30 Hz vs 144 Hz matched 60x parity on Flat, Bumps, Ford, and Log (<= 3 mm sep, <= 0.02 rad FK & local, < 1 mm skate & 3D miss)', () => {
+  const cases = [
+    { name: 'flat', mk: () => flatGround(), durS: 6 },
+    { name: 'bumps', mk: () => bumpGround(0.04, 0.7), durS: 60 },
+    { name: 'ford', mk: () => fordGround(), durS: 6 },
+    { name: 'log', mk: () => logGround(), durS: 6 },
+  ] as const;
+  for (const tc of cases) {
+    for (const paired of [false, true]) {
+      const mode = paired ? 'paired' : 'update-only';
+      const r30 = runCrossRateWalk60x(tc.mk(), 30, tc.durS, paired);
+      const r144 = runCrossRateWalk60x(tc.mk(), 144, tc.durS, paired);
+      const pivs: number[] = [], ends: number[] = [], fkRads: number[] = [], locRads: number[] = [];
+      for (const [key, a] of r30.samples) {
+        const b = r144.samples.get(key);
+        if (!b) continue;
+        pivs.push(Math.hypot(a.px - b.px, a.py - b.py, a.pz - b.pz) * 1000);
+        ends.push(Math.hypot(a.ex - b.ex, a.ey - b.ey, a.ez - b.ez) * 1000);
+        fkRads.push(qAngle(a.fkQ, b.fkQ));
+        locRads.push(qAngle(a.locQ, b.locQ));
       }
+      assert.ok(fkRads.length >= 60, `GK-17 (${tc.name}/${mode}): matched pairs ${fkRads.length} >= 60`);
+      pivs.sort((x, y) => x - y); ends.sort((x, y) => x - y); fkRads.sort((x, y) => x - y); locRads.sort((x, y) => x - y);
+      const idx = Math.floor(0.99 * fkRads.length);
+      assert.ok(pivs[idx] <= 3.0, `GK-17 (${tc.name}/${mode}): pivot p99 ${pivs[idx].toFixed(3)} mm > 3.0 mm`);
+      assert.ok(ends[idx] <= 3.0, `GK-17 (${tc.name}/${mode}): solved-end p99 ${ends[idx].toFixed(3)} mm > 3.0 mm`);
+      assert.ok(fkRads[idx] <= 0.02, `GK-17 (${tc.name}/${mode}): FK upper-joint p99 ${fkRads[idx].toFixed(5)} rad > 0.02 rad`);
+      assert.ok(locRads[idx] <= 0.02, `GK-17 (${tc.name}/${mode}): local upper-joint p99 ${locRads[idx].toFixed(5)} rad > 0.02 rad`);
+      assert.ok(Math.max(r30.maxDrySkateMm, r144.maxDrySkateMm) < 1.0, `GK-17 (${tc.name}/${mode}): dry skate >= 1 mm`);
+      assert.ok(Math.max(r30.maxWetSkateMm, r144.maxWetSkateMm) < 1.0, `GK-17 (${tc.name}/${mode}): wading skate >= 1 mm`);
+      assert.ok(Math.max(r30.maxMissMm, r144.maxMissMm) < 1.0, `GK-17 (${tc.name}/${mode}): max 3D miss >= 1 mm`);
     }
-    seps.sort((x, y) => x - y); qDiffs.sort((x, y) => x - y);
-    const p99Sep = seps[Math.floor(seps.length * 0.99)];
-    const p99Q = qDiffs[Math.floor(qDiffs.length * 0.99)];
-    assert.ok(p99Sep <= 3.0, `GK-17 (${label}): p99 3D contact separation ${p99Sep.toFixed(2)} mm > 3.0 mm`);
-    assert.ok(p99Q <= 0.02, `GK-17 (${label}): p99 upper-limb quat angle ${p99Q.toFixed(4)} rad > 0.02 rad`);
-    assert.ok(r30.maxDrySkateMm < 1.0, `GK-17 (${label}): dry-ground skate ${r30.maxDrySkateMm.toFixed(2)} mm`);
   }
-  const ford = runCrossRateWalk(fordGround(), 60, 14);
-  assert.ok(ford.maxDrySkateMm < 1.0, `ford dry-stone skate ${ford.maxDrySkateMm.toFixed(2)} mm`);
-  assert.ok(Number.isFinite(ford.maxWetSkateMm), `ford virtual-water skate tracked separately (${ford.maxWetSkateMm.toFixed(2)} mm)`);
 });

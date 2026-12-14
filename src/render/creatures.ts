@@ -57,9 +57,9 @@ import {
   Listen, PatrolCode, RELEASE_BRISTLE_TAU, RELEASE_DRUM_REACH, RELEASE_WINDOW_H, backSide, createFileCue, createPatrolLook, fileCue, listenVariant,
   patrolClip, patrolLook, patrolTension, phasedParties, stepLeg, type PatrolClip,
 } from './creatures/patrol';
-import { createGirdle, resetGirdle, shoulderRhythmAt, type GirdleState } from './creatures/girdle';
+import { G, createGirdle, resetGirdle, shoulderRhythmAt, springAt, type GirdleState } from './creatures/girdle';
 import {
-  CS, CS_STRIDE, FRAME, GIRDLE_OUT, NORMAL_MAX, PLANE_OUT, PLANT, REACH, applyGirdleSolve, beginContactFrame, clearContacts,
+  CS, CS_STRIDE, FRAME, GIRDLE_OUT, HL_GIRDLE, NORMAL_MAX, PLANE_OUT, PLANT, REACH, applyGirdleSolve, beginContactFrame, clearContacts,
   createContactCache, createContactSurface, liftOff, plantLimb, predictTouchdown, reachCheck, supportPlane, twoGirdle,
   type ContactCache, type ContactSurface, type GroundQueries,
 } from './creatures/contact';
@@ -224,7 +224,7 @@ const BRANCH_SCRATCH: BranchOffsetScratch = branchOffsetScratch();
 const LIMB_INFO_SCRATCH: LimbInfo = { ax: 0, ay: 0, az: 0, radius: 0, bx: 0, by: 0, bz: 0, lobeRadius: 0, u: 0.5, tipRadius: 0, objSlot: -1, limbIndex: -1 };
 
 export function readBranch(ctx: Pick<CreatureContext, 'branchAnchor' | 'limbInfo' | 'branchOffset'>, f: BranchFrame, tree: number, seed: number,
-  heading: number, dx: number, dy: number, dz: number) {
+  heading: number, dx: number, dy: number, dz: number, skipOffset = false) {
   const { axisRadius: r, center, top, axis, normal, lateral } = f;
   const prior = f.valid && tree === f.tree ? f.yaw : heading;
   f.tree = tree; f.valid = false; f.pitch = 0; f.yaw = heading; f.u = 0.5; f.limbIndex = -1;
@@ -242,7 +242,7 @@ export function readBranch(ctx: Pick<CreatureContext, 'branchAnchor' | 'limbInfo
   top.copy(center).addScaledVector(normal, r.w + 0.04);
   f.yaw = Math.atan2(axis.x, axis.z); f.pitch = -Math.asin(axis.y); f.valid = true;
   if (ctx.limbInfo?.(tree, seed, LIMB_INFO_SCRATCH)) { f.u = LIMB_INFO_SCRATCH.u; f.limbIndex = LIMB_INFO_SCRATCH.limbIndex; }
-  if (ctx.branchOffset) applyBranchOffset(f, tree, seed, f.u, ctx.branchOffset, BRANCH_SCRATCH);
+  if (!skipOffset && ctx.branchOffset) applyBranchOffset(f, tree, seed, f.u, ctx.branchOffset, BRANCH_SCRATCH);
   return true;
 }
 
@@ -721,6 +721,8 @@ export interface AnimAux {
   relBristle: number; patrolAt: number;
   pIndex: number; pCount: number; pAhead: number; pBehind: number; pVariant: number; pSide: number;
   poseDt: number;
+  /** Subframe contact/plane scratch: [0..6] prePlane, [7..10] preLockY, [11] preStance, [12] prevDropGoal, [13] prevPitchGoal, [14] floorY, [15] prePlaneValid. */
+  subBuf: Float64Array;
 }
 /** Per-animal GP-1 static/stationary caches (sub-object for V8 in-object property limit). */
 export interface AnimCache {
@@ -1276,6 +1278,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       relBristle: 0, patrolAt: -1e9,
       pIndex: 0, pCount: 0, pAhead: -1, pBehind: -1, pVariant: Listen.wait, pSide: 1,
       poseDt: 0,
+      subBuf: new Float64Array(24),
     };
     const ca: AnimCache = {
       h1: _hash01(chimp.id, 1), h2: _hash01(chimp.id, 2), h5: _hash01(chimp.id, 5),
@@ -1608,7 +1611,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     let crownTop = Infinity, x: number, y = y0, z: number;
     if (ctx.treeAnchor(tree.id, anchor)) crownTop = anchor.y + 1.5;
     const f = a.branch, was = f.valid, prior = f.tree;
-    if (readBranch(ctx, f, tree.id, a.id, a.heading, a.track.x - a.cr.qx, a.track.y - a.cr.qy, a.track.z - a.cr.qz)) {
+    if (readBranch(ctx, f, tree.id, a.id, a.heading, a.track.x - a.cr.qx, a.track.y - a.cr.qy, a.track.z - a.cr.qz, inPhaseA)) {
       a.cr.ownLimb = true; x = f.top.x; z = f.top.z; y = f.top.y;
       if (f.valid && a.cr.cFrame === frameNo - 1 && !a.track.jumped && a.cr.seatHost < 0 && !a.paired && !a.cr.lies && a.act !== 'nest') {
         const u = f.axis, cdx = a.cr.cx - x, cdy = a.cr.cy - y, cdz = a.cr.cz - z;
@@ -2599,6 +2602,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // Wave C2-A: shoulder girdle rhythm on cur before inertialization so clavicle/scapula channels blend smoothly.
       if (debug.girdle) {
         G_ARGS[0] = v[K_PI_CONTACT]; G_ARGS[1] = v[K_PI_CONTACT + 1]; G_ARGS[2] = v[K_PI_GROUND]; G_ARGS[3] = dtReal;
+        let f0 = -1, f1 = -1;
+        const dPh = a.ap.lastDPhase;
+        if (gait && gait !== 'biped' && gait !== 'climb' && dPh > 1e-6 && dtReal > 0) {
+          const duty = gait === 'gallop' ? 0.38 : gait === 'sneak' ? 0.66 : 0.62;
+          const off0 = gait === 'gallop' ? 0 : a.ap.prevLp;
+          const off1 = gait === 'gallop' ? 0.22 : (a.ap.prevLp + 0.5) % 1;
+          const p0In = ((a.phase - off0) % 1 + 1) % 1, p0Out = ((a.phase - off0 - duty) % 1 + 1) % 1;
+          if (p0In > 0 && p0In < dPh) f0 = 1 - p0In / dPh;
+          else if (p0Out > 0 && p0Out < dPh) f0 = 1 - p0Out / dPh;
+          const p1In = ((a.phase - off1) % 1 + 1) % 1, p1Out = ((a.phase - off1 - duty) % 1 + 1) % 1;
+          if (p1In > 0 && p1In < dPh) f1 = 1 - p1In / dPh;
+          else if (p1Out > 0 && p1Out < dPh) f1 = 1 - p1Out / dPh;
+        }
+        G_ARGS[4] = f0; G_ARGS[5] = f1;
         shoulderRhythmAt(v, a.girdle, G_ARGS);
       }
     }
@@ -3356,15 +3373,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
 
   // Wave C2 pre-FK contact pass, same-frame two-girdle solve, post-FK reach check, grooming SDF contact and infant fur IK.
-  const QI = new Float32Array(4), TVW = new Float32Array(3);
+  const QI = new Float32Array(4), Q_TMP = new Float32Array(4), TVW = new Float32Array(3);
+  const SUB_PF = new Float64Array(4), SUB_LF = new Float64Array(4), SUB_T = new Float64Array(12);
+  const SUB_NEWY = new Float64Array(4), SUB_NEWL = new Uint8Array(4), SUB_SPK = new Float64Array(3), END_W4 = new Float64Array(12);
   function plantContactsPre(a: Anim, grooming: boolean, hasGait: boolean) {
     const dt = SC[SC_POSE_DT_REAL];
     const v = a.out.v, s = a.morph.size, q = a.bodyQ, cc = a.cc, ground = v[K_PI_GROUND];
+    const sb = a.ap.subBuf, prevStance = sb[11] | 0;
     QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
     const staticGround = !ctx.contactSurface;
-    let plantedLimbs = 0, stance = 0, legLiftDt = dt, legLandAlpha = -1, legLandDrop = 0;
+    let plantedLimbs = 0, stance = 0, legLandAlpha = -1, legLandDrop = 0;
     const lp = a.ap.prevLp, dPh = a.ap.lastDPhase;
     const duty = a.gait === 'gallop' ? 0.38 : a.gait === 'sneak' ? 0.66 : 0.62;
+    SUB_PF[0] = SUB_PF[1] = SUB_PF[2] = SUB_PF[3] = -1;
+    SUB_LF[0] = SUB_LF[1] = SUB_LF[2] = SUB_LF[3] = -1;
     for (let l = 0; l < 4; l++) {
       const bit = 1 << l, invBit = ~bit;
       const u = upper[l] * 3;
@@ -3374,6 +3396,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       cc.joint[l * 3 + 1] = TVW[1] + a.baseBy - CONTACT_H[l] * s;
       cc.joint[l * 3 + 2] = TVW[2] + a.bz;
       cc.len[l] = a.ca.reach[l];
+      END_W4[l * 3] = END_W4[l * 3 + 1] = END_W4[l * 3 + 2] = 0;
       if ((grooming && l < 2) || (a.transfer.mask & bit) || (l === 1 && (a.cues.pointing > 0 || a.cues.rain.active))) {
         resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= invBit; a.ap.replanMask &= invBit; continue;
       }
@@ -3391,6 +3414,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // World-space stanceEnd wrist/ankle offset about the contact pivot (knuckle roll / heel-off).
       ROT_IN[0] = 0; ROT_IN[1] = ey * s; ROT_IN[2] = ez * s;
       _rotQ(q, END_WORLD, 0);
+      END_W4[l * 3] = END_WORLD[0]; END_W4[l * 3 + 1] = END_WORLD[1]; END_W4[l * 3 + 2] = END_WORLD[2];
       // Shift girdle joint by full 3D rolled wrist/ankle offset so twoGirdle constrains the actual 3D target OUT.
       cc.joint[l * 3] -= END_WORLD[0];
       cc.joint[l * 3 + 1] -= END_WORLD[1];
@@ -3426,10 +3450,29 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
             if (pInto > 0 && pInto <= dPh + 1e-5) {
               const alpha = pInto < dPh ? pInto / dPh : 1;
               landAlpha = alpha;
-              const dtSwing = dt * (1 - alpha);
+              const fCross = 1 - alpha;
+              SUB_PF[l] = fCross;
+              const dtSwing = dt * fCross;
               if (dtSwing > 0) {
                 const kSw = Math.exp(-dtSwing / lock.tau);
                 lock.ox *= kSw; lock.oy *= kSw; lock.oz *= kSw;
+              }
+              if (sb[15] > 0 && alpha > 0 && alpha < 1) {
+                // Re-project touchdown pivot with crossing-instant planePitch/planeRoll so pitched terrain (log/ford)
+                // lands at the same world XZ at 30 Hz and 144 Hz (GK-17).
+                const pP0 = sb[2] + (a.planePitch - sb[2]) * fCross + a.ap.accelState[0];
+                const pR0 = sb[4] + (a.planeRoll - sb[4]) * fCross - a.bank;
+                const cp1 = Math.cos(pP0 * 0.5), sp1 = Math.sin(pP0 * 0.5);
+                const cp2 = Math.cos(a.heading * 0.5), sp2 = Math.sin(a.heading * 0.5);
+                const cp3 = Math.cos(pR0 * 0.5), sp3 = Math.sin(pR0 * 0.5);
+                Q_TMP[0] = sp1 * cp2 * cp3 + cp1 * sp2 * sp3;
+                Q_TMP[1] = cp1 * sp2 * cp3 - sp1 * cp2 * sp3;
+                Q_TMP[2] = cp1 * cp2 * sp3 - sp1 * sp2 * cp3;
+                Q_TMP[3] = cp1 * cp2 * cp3 + sp1 * sp2 * sp3;
+                ROT_IN[0] = v[o] * s; ROT_IN[1] = ty * s + hShift - contactH - ey * s; ROT_IN[2] = (v[o + 2] - ez) * s;
+                _rotQ(Q_TMP, TVW, 0);
+                plantX = TVW[0] + a.bx - a.ap.stepDx * alpha * (1 - Math.cos(pP0));
+                plantZ = TVW[2] + a.bz - a.ap.stepDz * alpha * (1 - Math.cos(pP0));
               }
               if (l >= 2 && a.gs.stride > 0) {
                 const corr = 0.05 * a.gs.stride * s * pInto;
@@ -3444,6 +3487,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           const code = plantLimb(cc, l, groundFullQ, SURF);
           if (code === PLANT.reject) {
             wantContact = false;
+            SUB_PF[l] = -1;
           } else {
             a.ca.gCacheEp = -1;
             a.ap.replanMask &= invBit;
@@ -3470,13 +3514,13 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           a.ap.replanY0[l] = cc.s[csO + CS.y];
           a.ca.gCacheEp = -1;
           liftOff(cc, l);
-          // Subframe lift-off crossing (GK-17): decay swing offset and release leg-girdle spring only for elapsed time since duty crossing.
+          // Subframe lift-off crossing (GK-17): decay swing offset and track exact lift fraction for plane & girdle springs.
           if (limbGait && dPh > 1e-6 && dt > 0) {
             const pOut = ((a.phase - offL - duty) % 1 + 1) % 1;
             if (pOut > 0 && pOut <= dPh + 1e-5) {
-              const dtLift = dt * (pOut < dPh ? pOut / dPh : 1);
-              lockDt = dtLift;
-              if (l >= 2 && dtLift < legLiftDt) legLiftDt = dtLift;
+              const alphaOut = pOut < dPh ? pOut / dPh : 1;
+              lockDt = dt * alphaOut;
+              SUB_LF[l] = 1 - alphaOut;
             }
           }
         }
@@ -3527,14 +3571,195 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       plantedLimbs |= 1 << l;
     }
     a.ap.stanceMask = stance;
-    if (legLandAlpha > 0 && legLandDrop < a.girdle.s[4] && dt > 0) {
-      // Pin the girdle spring at the exact touchdown-instant dip, then spring upward for the post-crossing fraction of dt.
-      a.girdle.s[4] = legLandDrop; a.girdle.s[5] = 0;
-      cc.io[FRAME.dt] = dt * legLandAlpha;
-    } else {
-      cc.io[FRAME.dt] = legLiftDt;
+    // Subframe support-plane re-integration (GK-17): on frames where contacts change (or discontinuous surfaces at low Hz),
+    // integrate supportPlane across sorted crossing breakpoints so 30 Hz and 144 Hz share the exact same stance-active
+    // heights and body pitch/roll before twoGirdle and solveFK.
+    if (sb[15] > 0 && dt > 0 && !cc.cut && (stance !== prevStance || (ctx.contactSurface && dt > 0.01))) {
+      const ss = a.girdle.s, io = cc.io;
+      for (let l = 0; l < 4; l++) { SUB_NEWY[l] = cc.s[l * K_CS_STRIDE + CS.y]; SUB_NEWL[l] = cc.s[l * K_CS_STRIDE + CS.locked] ? 1 : 0; }
+      for (let k = 0; k < 7; k++) ss[8 + k] = sb[k];
+      const nUni = Math.min(6, Math.max(1, Math.ceil(dt / (1 / 144))));
+      let nt = 0;
+      for (let k = 1; k <= nUni; k++) SUB_T[nt++] = k / nUni;
+      for (let l = 0; l < 4; l++) {
+        if (SUB_PF[l] > 1e-4 && SUB_PF[l] < 1 - 1e-4) SUB_T[nt++] = SUB_PF[l];
+        if (SUB_LF[l] > 1e-4 && SUB_LF[l] < 1 - 1e-4) SUB_T[nt++] = SUB_LF[l];
+      }
+      for (let i = 1; i < nt; i++) {
+        const cur = SUB_T[i];
+        let j = i - 1;
+        while (j >= 0 && SUB_T[j] > cur) { SUB_T[j + 1] = SUB_T[j]; j--; }
+        SUB_T[j + 1] = cur;
+      }
+      const x1 = a.bx, z1 = a.bz, x0 = x1 - a.ap.stepDx, z0 = z1 - a.ap.stepDz, floor1 = sb[14];
+      const landOff = a.baseBy - a.planeG;
+      let tPrev = 0;
+      for (let i = 0; i < nt; i++) {
+        const tCur = SUB_T[i], subDt = (tCur - tPrev) * dt;
+        if (subDt < 1e-6) continue;
+        const sx = x0 + a.ap.stepDx * tCur, sz = z0 + a.ap.stepDz * tCur;
+        let subSt = 0;
+        for (let l = 0; l < 4; l++) {
+          const bit = 1 << l, csO = l * K_CS_STRIDE;
+          const wasOn = (prevStance & bit) !== 0 && !(SUB_LF[l] >= 0 && tCur > SUB_LF[l] + 1e-6);
+          const nowOn = (stance & bit) !== 0 && (SUB_PF[l] < 0 || tCur > SUB_PF[l] + 1e-6);
+          if (wasOn && !nowOn) {
+            subSt |= bit; cc.s[csO + CS.locked] = 1; cc.s[csO + CS.y] = sb[7 + l];
+          } else if (nowOn) {
+            subSt |= bit; cc.s[csO + CS.locked] = 1; cc.s[csO + CS.y] = (prevStance & bit) && SUB_PF[l] < 0 ? sb[7 + l] : SUB_NEWY[l];
+          } else {
+            cc.s[csO + CS.locked] = 0;
+          }
+        }
+        io[FRAME.dt] = subDt; io[FRAME.bx] = sx; io[FRAME.bz] = sz;
+        if (tCur < 1 - 1e-6) {
+          SURF_PT[0] = sx; SURF_PT[2] = sz;
+          io[FRAME.floor] = groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF) && SURF.y - SURF.y === 0 ? SURF.y : floor1;
+        } else io[FRAME.floor] = floor1;
+        supportPlane(a.girdle, cc, groundPlaneQ, SURF, subSt, PLANE_RES);
+        // Capture exact touchdown-instant leg drop using the support-plane height and orientation AT the crossing instant.
+        for (let l = 2; l < 4; l++) {
+          if (SUB_PF[l] > 1e-4 && SUB_PF[l] < 1 - 1e-4 && Math.abs(tCur - SUB_PF[l]) < 1e-5) {
+            const pGAt = PLANE_RES[PLANE_OUT.g] + landOff;
+            const pPAt = PLANE_RES[PLANE_OUT.pitch] + a.ap.accelState[0];
+            const pRAt = PLANE_RES[PLANE_OUT.roll] - a.bank;
+            const cp1 = Math.cos(pPAt * 0.5), sp1 = Math.sin(pPAt * 0.5);
+            const cp2 = Math.cos(a.heading * 0.5), sp2 = Math.sin(a.heading * 0.5);
+            const cp3 = Math.cos(pRAt * 0.5), sp3 = Math.sin(pRAt * 0.5);
+            Q_TMP[0] = sp1 * cp2 * cp3 + cp1 * sp2 * sp3;
+            Q_TMP[1] = cp1 * sp2 * cp3 - sp1 * cp2 * sp3;
+            Q_TMP[2] = cp1 * cp2 * sp3 - sp1 * sp2 * cp3;
+            Q_TMP[3] = cp1 * cp2 * cp3 + sp1 * sp2 * sp3;
+            const u = upper[l] * 3, e3 = l * 3, csO = l * K_CS_STRIDE;
+            ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
+            _rotQ(Q_TMP, TVW, 0);
+            const jx0 = TVW[0] + sx - END_W4[e3];
+            const jy0 = TVW[1] + pGAt - CONTACT_H[l] * s - END_W4[e3 + 1];
+            const jz0 = TVW[2] + sz - END_W4[e3 + 2];
+            const ddx = cc.s[csO + CS.x] - jx0, ddz = cc.s[csO + CS.z] - jz0;
+            const rl = 0.97 * cc.len[l], hh = ddx * ddx + ddz * ddz;
+            const dmax0 = (SUB_NEWY[l] - jy0) + Math.sqrt(rl * rl > hh ? rl * rl - hh : 0);
+            const dClamp = dmax0 >= 0 ? 0 : dmax0 > -0.18 * s ? dmax0 : -0.18 * s;
+            if (dClamp < legLandDrop) { legLandDrop = dClamp; legLandAlpha = 1 - tCur; }
+          }
+        }
+        tPrev = tCur;
+      }
+      for (let l = 0; l < 4; l++) { const csO = l * K_CS_STRIDE; cc.s[csO + CS.y] = SUB_NEWY[l]; cc.s[csO + CS.locked] = SUB_NEWL[l]; }
+      a.planeG = PLANE_RES[PLANE_OUT.g]; a.planePitch = PLANE_RES[PLANE_OUT.pitch]; a.planeRoll = PLANE_RES[PLANE_OUT.roll];
+      a.baseBy = a.planeG + landOff;
+      BF_IN[0] = a.bx; BF_IN[1] = a.bz; BF_IN[2] = a.baseBy; BF_IN[3] = io[FRAME.align];
+      bodyFrameAt(a);
+      QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
+      for (let l = 0; l < 4; l++) {
+        const u = upper[l] * 3, e3 = l * 3;
+        ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
+        _rotQ(q, TVW, 0);
+        cc.joint[e3] = TVW[0] + a.bx - END_W4[e3];
+        cc.joint[e3 + 1] = TVW[1] + a.baseBy - CONTACT_H[l] * s - END_W4[e3 + 1];
+        cc.joint[e3 + 2] = TVW[2] + a.bz - END_W4[e3 + 2];
+      }
     }
+    // Pre-girdle moving horizontal reach check (GK-17): twoGirdle can lower the torso for vertical reach, but cannot
+    // fix horizontal over-extension. If a stance limb crosses 0.97 * L horizontally mid-frame while moving, end its
+    // stance before twoGirdle at the interpolated crossing fraction so low frame rates do not over-clamp trunk pitch/drop.
+    if (a.moving && stance) {
+      for (let l = 0; l < 4; l++) {
+        const bit = 1 << l;
+        if (!(stance & bit)) continue;
+        const e3 = l * 3, csO = l * K_CS_STRIDE;
+        const dx1 = cc.s[csO + CS.x] - cc.joint[e3], dz1 = cc.s[csO + CS.z] - cc.joint[e3 + 2];
+        const hLim = 0.97 * cc.len[l], h1Sq = dx1 * dx1 + dz1 * dz1;
+        if (h1Sq >= hLim * hLim) {
+          const dx0 = dx1 + a.ap.stepDx, dz0 = dz1 + a.ap.stepDz;
+          const h0 = Math.sqrt(dx0 * dx0 + dz0 * dz0), h1 = Math.sqrt(h1Sq);
+          let fReach = -1;
+          if (h1 > h0 + 1e-6 && h0 < hLim) fReach = (hLim - h0) / (h1 - h0);
+          liftOff(cc, l);
+          a.locks[l].state = 0;
+          a.ap.stanceEnded |= bit;
+          stance &= ~bit;
+          if (fReach > 1e-4 && fReach < 1 - 1e-4) SUB_LF[l] = fReach;
+        }
+      }
+      a.ap.stanceMask = stance;
+    }
+    // Subframe two-girdle integration (GK-17): split both leg drop and arm/trunk pitch springs at exact crossing
+    // fractions so 30 Hz and 144 Hz integrate pre-crossing and post-crossing goals over identical durations.
+    const ss = a.girdle.s;
+    const preDropX = ss[G.drop], preDropV = ss[G.drop + 1], prePitchX = ss[G.pitch], prePitchV = ss[G.pitch + 1], gInit = ss[G.girdleInit];
+    sb[16] = preDropX; sb[17] = preDropV; sb[18] = prePitchX; sb[19] = prePitchV; sb[20] = sb[12]; sb[21] = sb[13];
+    let fLeg = -1, fArm = -1;
+    for (let l = 0; l < 4; l++) {
+      const cf = SUB_PF[l] > 0 && SUB_PF[l] < 1 ? SUB_PF[l] : (SUB_LF[l] > 0 && SUB_LF[l] < 1 ? SUB_LF[l] : -1);
+      if (cf > 0) {
+        if (l < 2) { if (fArm < 0 || cf < fArm) fArm = cf; }
+        else { if (fLeg < 0 || cf < fLeg) fLeg = cf; }
+      }
+    }
+    const fPitch = fArm > 0 ? fArm : fLeg;
+    cc.io[FRAME.dt] = dt;
     twoGirdle(a.girdle, cc, stance, GIRDLE_RES);
+    const dropGoal = GIRDLE_RES[GIRDLE_OUT.dropGoal], pitchGoal = GIRDLE_RES[GIRDLE_OUT.pitchGoal];
+    if (!cc.cut && gInit > 0 && dt > 0) {
+      SUB_SPK[1] = HL_GIRDLE;
+      const pg = sb[12], pp = sb[13];
+      if (fLeg > 0) {
+        ss[G.drop] = preDropX; ss[G.drop + 1] = preDropV;
+        if (legLandAlpha > 0 && legLandDrop < preDropX) {
+          ss[G.drop] = legLandDrop; ss[G.drop + 1] = 0;
+        } else {
+          SUB_SPK[0] = pg; SUB_SPK[2] = dt * fLeg;
+          springAt(ss, G.drop, SUB_SPK);
+          if (ss[G.drop] > pg) { ss[G.drop] = pg; ss[G.drop + 1] = 0; }
+        }
+        const dtPost = dt * (1 - fLeg);
+        const startDrop = legLandAlpha > 0 && legLandDrop < dropGoal ? legLandDrop : pg;
+        if (dtPost > 0.01 && Math.abs(dropGoal - startDrop) > 1e-4) {
+          SUB_SPK[0] = 0.5 * (startDrop + dropGoal); SUB_SPK[2] = 0.5 * dtPost;
+          springAt(ss, G.drop, SUB_SPK);
+          SUB_SPK[0] = dropGoal; SUB_SPK[2] = 0.5 * dtPost;
+          springAt(ss, G.drop, SUB_SPK);
+        } else {
+          SUB_SPK[0] = dropGoal; SUB_SPK[2] = dtPost;
+          springAt(ss, G.drop, SUB_SPK);
+        }
+        if (ss[G.drop] > dropGoal) { ss[G.drop] = dropGoal; ss[G.drop + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.drop] = ss[G.drop];
+      } else if (dt > 0.01 && Math.abs(dropGoal - pg) > 1e-4) {
+        // Midpoint-split ramp integration prevents O(dt) spring lead when dropGoal moves rapidly across a 30 Hz step.
+        ss[G.drop] = preDropX; ss[G.drop + 1] = preDropV;
+        const mid = 0.5 * (pg + dropGoal);
+        SUB_SPK[0] = mid; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > mid) { ss[G.drop] = mid; ss[G.drop + 1] = 0; }
+        SUB_SPK[0] = dropGoal; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > dropGoal) { ss[G.drop] = dropGoal; ss[G.drop + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.drop] = ss[G.drop];
+      }
+      if (fPitch > 0) {
+        ss[G.pitch] = prePitchX; ss[G.pitch + 1] = prePitchV;
+        SUB_SPK[0] = pp; SUB_SPK[2] = dt * fPitch;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pp) { ss[G.pitch] = pp; ss[G.pitch + 1] = 0; }
+        SUB_SPK[0] = pitchGoal; SUB_SPK[2] = dt * (1 - fPitch);
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pitchGoal) { ss[G.pitch] = pitchGoal; ss[G.pitch + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.pitch] = ss[G.pitch];
+      } else if (dt > 0.01 && Math.abs(pitchGoal - pp) > 1e-4) {
+        ss[G.pitch] = prePitchX; ss[G.pitch + 1] = prePitchV;
+        const mid = 0.5 * (pp + pitchGoal);
+        SUB_SPK[0] = mid; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > mid) { ss[G.pitch] = mid; ss[G.pitch + 1] = 0; }
+        SUB_SPK[0] = pitchGoal; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pitchGoal) { ss[G.pitch] = pitchGoal; ss[G.pitch + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.pitch] = ss[G.pitch];
+      }
+    }
+    sb[12] = dropGoal; sb[13] = pitchGoal;
     a.drop = GIRDLE_RES[GIRDLE_OUT.drop];
     applyGirdleSolve(v, GIRDLE_RES);
     // Same-frame root shift before the single solveFK (GK-18).
@@ -3548,9 +3773,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
   }
   function postFkReachCheck(a: Anim) {
-    const cc = a.cc, q = a.bodyQ, stance = a.ap.stanceMask, s = a.morph.size;
+    const cc = a.cc, q = a.bodyQ, stance = a.ap.stanceMask;
     if (!stance) return;
-    const maxRes2 = (0.008 * s) * (0.008 * s);
+    const maxRes2 = 0.001 * 0.001;
+    let endedMask = 0, fEndArm = -1, fEndLeg = -1;
+    const sb = a.ap.subBuf, dBy = a.by - sb[22];
     for (let l = 0; l < 4; l++) {
       if (!(stance & (1 << l))) continue;
       const u = upper[l] * 3;
@@ -3560,14 +3787,23 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const o3 = l * 3;
       const tx = WORLD_TGT[o3], ty = WORLD_TGT[o3 + 1], tz = WORLD_TGT[o3 + 2];
       // Horizontal check against rolled target via reachCheck + exact 3D distance & solved 3D IK residual check.
+      const cjx = cc.joint[o3], cjy = cc.joint[o3 + 1], cjz = cc.joint[o3 + 2];
       cc.joint[o3] = jx - (tx - cc.s[l * K_CS_STRIDE + CS.x]);
       cc.joint[o3 + 1] = jy;
       cc.joint[o3 + 2] = jz - (tz - cc.s[l * K_CS_STRIDE + CS.z]);
       let rc = reachCheck(cc, l, a.moving, a.locks[l]);
+      cc.joint[o3] = cjx; cc.joint[o3 + 1] = cjy; cc.joint[o3 + 2] = cjz;
+      let fReach = -1;
       if (rc === REACH.ok) {
         const dx3 = tx - jx, dy3 = ty - jy, dz3 = tz - jz;
         const maxReach = 0.995 * cc.len[l];
-        let fail = dx3 * dx3 + dy3 * dy3 + dz3 * dz3 >= maxReach * maxReach;
+        const d1Sq = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
+        let fail = d1Sq >= maxReach * maxReach;
+        if (fail && a.moving) {
+          const dx0 = dx3 + a.ap.stepDx, dy0 = dy3 + dBy, dz0 = dz3 + a.ap.stepDz;
+          const d0 = Math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0), d1 = Math.sqrt(d1Sq);
+          if (d1 > d0 + 1e-6 && d0 < maxReach) fReach = (maxReach - d0) / (d1 - d0);
+        }
         if (!fail) {
           boneWorldAt(a.fk, q, at(a), FEET[l], TP, TQ4);
           const rx = TP[0] - tx, ry = TP[1] - ty, rz = TP[2] - tz;
@@ -3582,6 +3818,59 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         a.locks[l].state = 0;
         a.ap.stanceEnded |= 1 << l;
         a.ap.stanceMask &= ~(1 << l);
+        endedMask |= 1 << l;
+        if (fReach > 1e-4 && fReach < 1 - 1e-4) {
+          if (l < 2) { if (fEndArm < 0 || fReach < fEndArm) fEndArm = fReach; }
+          else { if (fEndLeg < 0 || fReach < fEndLeg) fEndLeg = fReach; }
+        }
+      }
+    }
+    // Re-sync twoGirdle springs when a moving limb ends mid-frame at 3D reach limit so low frame rates do not carry
+    // an over-clamped pre-release pitch/drop into the following frames (GK-17).
+    const dt = SC[SC_POSE_DT_REAL];
+    if (endedMask && a.moving && dt > 0 && !cc.cut) {
+      const ss = a.girdle.s;
+      const oldDropGoal = sb[12], oldPitchGoal = sb[13];
+      const pg = sb[20], pp = sb[21];
+      ss[G.drop] = sb[16]; ss[G.drop + 1] = sb[17];
+      ss[G.pitch] = sb[18]; ss[G.pitch + 1] = sb[19];
+      cc.io[FRAME.dt] = dt;
+      twoGirdle(a.girdle, cc, a.ap.stanceMask, GIRDLE_RES);
+      const newDropGoal = GIRDLE_RES[GIRDLE_OUT.dropGoal], newPitchGoal = GIRDLE_RES[GIRDLE_OUT.pitchGoal];
+      SUB_SPK[1] = HL_GIRDLE;
+      if (endedMask & 12) {
+        const fL = fEndLeg > 0 ? fEndLeg : 0.5;
+        const dAt = pg + (oldDropGoal - pg) * fL;
+        ss[G.drop] = sb[16]; ss[G.drop + 1] = sb[17];
+        SUB_SPK[0] = dAt; SUB_SPK[2] = dt * fL;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > dAt) { ss[G.drop] = dAt; ss[G.drop + 1] = 0; }
+        SUB_SPK[0] = newDropGoal; SUB_SPK[2] = dt * (1 - fL);
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > newDropGoal) { ss[G.drop] = newDropGoal; ss[G.drop + 1] = 0; }
+        sb[12] = newDropGoal;
+      } else {
+        ss[G.drop] = sb[16]; ss[G.drop + 1] = sb[17];
+        SUB_SPK[0] = oldDropGoal; SUB_SPK[2] = dt;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > oldDropGoal) { ss[G.drop] = oldDropGoal; ss[G.drop + 1] = 0; }
+      }
+      if (endedMask & 3) {
+        const fA = fEndArm > 0 ? fEndArm : 0.5;
+        const pAt = pp + (oldPitchGoal - pp) * fA;
+        ss[G.pitch] = sb[18]; ss[G.pitch + 1] = sb[19];
+        SUB_SPK[0] = pAt; SUB_SPK[2] = dt * fA;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pAt) { ss[G.pitch] = pAt; ss[G.pitch + 1] = 0; }
+        SUB_SPK[0] = newPitchGoal; SUB_SPK[2] = dt * (1 - fA);
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > newPitchGoal) { ss[G.pitch] = newPitchGoal; ss[G.pitch + 1] = 0; }
+        sb[13] = newPitchGoal;
+      } else {
+        ss[G.pitch] = sb[18]; ss[G.pitch + 1] = sb[19];
+        SUB_SPK[0] = oldPitchGoal; SUB_SPK[2] = dt;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > oldPitchGoal) { ss[G.pitch] = oldPitchGoal; ss[G.pitch + 1] = 0; }
       }
     }
   }
@@ -4119,7 +4408,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const lying = clip === 'groomee' && (a.role === GROOMEE.prone || a.role === GROOMEE.side);
     const align = clip === 'walk' || clip === 'gallop' || clip === 'sneak' || clip === 'stand' || clip === 'drink' || clip === 'hunt' || clip === 'charge' || clip === 'crouch' || clip === 'dead' || clip === 'sleep' || clip === 'rest' || lying || (clip === 'listen' && a.role !== Listen.tall) ? 0.85 : 0.4;
     const stMask = a.planted ? a.ap.stanceMask : 0;
-    const ca = a.ca;
+    const ca = a.ca, sb = a.ap.subBuf;
+    sb[15] = 0;
     if (!ctx.contactSurface && ca.gCacheSettled && !frameCut && ca.gCacheEp === a.cc.epoch && ca.gCacheSt === stMask && x === ca.gCacheX && z === ca.gCacheZ && a.heading === ca.gCacheH && align === ca.gCacheA) {
       a.cr.waterY = ca.gCacheW; a.planeG = ca.gCacheG; a.planePitch = ca.gCacheP; a.planeRoll = ca.gCacheR;
     } else {
@@ -4131,6 +4421,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       let wy = hasSurf && Number.isFinite(SURF.waterY) ? SURF.waterY : -Infinity;
       if (!Number.isFinite(wy) && ctx.waterLevelAt) { const wl = ctx.waterLevelAt(x, z); if (Number.isFinite(wl)) wy = wl; }
       a.cr.waterY = wy;
+      const ss = a.girdle.s;
+      for (let k = 0; k < 7; k++) sb[k] = ss[8 + k];
+      for (let l = 0; l < 4; l++) sb[7 + l] = a.cc.s[l * K_CS_STRIDE + CS.y];
+      sb[11] = stMask; sb[14] = floorY; sb[22] = a.by;
+      sb[15] = !frameCut && !a.cc.cut && ss[14] > 0 ? 1 : 0;
       const io = a.cc.io;
       io[FRAME.size] = a.morph.size;
       io[FRAME.fx] = Math.sin(a.heading); io[FRAME.fz] = Math.cos(a.heading);
@@ -4413,9 +4708,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
 
   const actorIds = new Uint8Array(CAPACITY), placedIds = new Uint8Array(CAPACITY);
   const order = new Array<Anim>(CAPACITY);
+  let orderCount = 0;
+  let inPhaseA = false;
   let plantMinPx = 45;
-  /** Shared pre-env frame advance (Phase A when collectSupports runs, else Phase B update-only): timing, roster, paths, drawn act, carry & actor-local cut (ZERO FK, ZERO branchOffset). */
-  function beginFrameAndCarry(frame: CreatureFrame) {
+  /** Shared pre-env frame advance (Phase A when collectSupports runs, else Phase B update-only): timing, roster, paths, drawn act, carry, layout, motion, placement & transfer (ZERO FK, ZERO camera, ZERO branchOffset in Phase A). */
+  function preparePreFK(frame: CreatureFrame) {
     const dt = _clamp(frame.dt, 0, 0.1);
     SC[SC_CUR_SIM_RATE] = frame.simRate;
     SC[SC_CUR_SET_RATE] = frame.playbackRate;
@@ -4466,55 +4763,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       }
       if (frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry) a.ap.cutFrame = frameNo;
     }
-  }
-  function update(frame: CreatureFrame) {
-    if (disposed) return;
-    const usedPhaseA = phaseAPrepared && phaseAFrame === frameNo && (frame.serial === undefined || frame.serial === supportsSerial);
-    phaseAPrepared = false;
-    if (!usedPhaseA) beginFrameAndCarry(frame);
-    const dt = SC[SC_DT], daylight = SC[SC_CUR_DAYLIGHT], now = SC[SC_NOW], q = frame.quality ?? 'high';
-    const cam = frame.camera;
-    {
-      const cp = cam.position, cq = cam.quaternion, cs = cam.scale, pm = cam.projectionMatrix.elements;
-      if (cam.parent !== null || cp.x !== CAM_PREV[0] || cp.y !== CAM_PREV[1] || cp.z !== CAM_PREV[2] ||
-          cq.x !== CAM_PREV[3] || cq.y !== CAM_PREV[4] || cq.z !== CAM_PREV[5] || cq.w !== CAM_PREV[6] ||
-          cs.x !== CAM_PREV[7] || cs.y !== CAM_PREV[8] || cs.z !== CAM_PREV[9] ||
-          pm[0] !== CAM_PREV[10] || pm[5] !== CAM_PREV[11] || pm[10] !== CAM_PREV[12] || pm[14] !== CAM_PREV[13]) {
-        cam.updateMatrixWorld();
-        projView.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
-        frustum.setFromProjectionMatrix(projView);
-        CAM_PREV[0] = cp.x; CAM_PREV[1] = cp.y; CAM_PREV[2] = cp.z;
-        CAM_PREV[3] = cq.x; CAM_PREV[4] = cq.y; CAM_PREV[5] = cq.z; CAM_PREV[6] = cq.w;
-        CAM_PREV[7] = cs.x; CAM_PREV[8] = cs.y; CAM_PREV[9] = cs.z;
-        CAM_PREV[10] = pm[0]; CAM_PREV[11] = pm[5]; CAM_PREV[12] = pm[10]; CAM_PREV[13] = pm[14];
-      }
-    }
-    const viewH = view.h || 800;
-    frame.viewW = view.w; frame.viewH = view.h;
-    const rw = frame.rain * 1.25;
-    const wetTgt = rw < 0 ? 0 : rw > 1 ? 1 : rw;
-    const curWet = mats.uniforms.uWet.value;
-    if (curWet !== wetTgt) {
-      let nw = curWet + (wetTgt - curWet) * (1 - Math.exp(-0.6 * dt));
-      if (Math.abs(wetTgt - nw) < 1e-6) nw = wetTgt;
-      mats.uniforms.uWet.value = nw;
-    }
-    mats.uniforms.uTime.value = now;
-    const closeTgt = frame.closeView ? 1 : 0;
-    let ck = SC[SC_CLOSE_K];
-    if (ck !== closeTgt) {
-      ck += (closeTgt - ck) * (1 - Math.exp(-3 * dt));
-      if (Math.abs(closeTgt - ck) < 1e-6) ck = closeTgt;
-      SC[SC_CLOSE_K] = ck;
-    }
-    const keyHeight = key instanceof THREE.DirectionalLight
-      ? (key.position.y - key.target.position.y) / Math.max(0.001, key.position.distanceTo(key.target.position)) : 1;
-    if (lightPrev[0] !== daylight || lightPrev[1] !== ck || lightPrev[2] !== frame.rain || lightPrev[3] !== keyHeight) {
-      CL_ARGS[0] = daylight; CL_ARGS[1] = ck; CL_ARGS[2] = frame.rain; CL_ARGS[3] = keyHeight;
-      setChimpLightAt(mats.uniforms, CL_ARGS, lightPrev);
-    }
-
-    const a0 = perf.on ? perfNow() : 0;
     // Pairings from actions and targets.
     pairCount = 0; receiver.fill(0);
     for (let i = 0; i < animList.length; i++) {
@@ -4540,7 +4788,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (a.chimp.alive && a.act === 'nurse') m.cr.nursed = true;
     }
     G_ARGS[0] = playback.renderT; G_ARGS[1] = dt; G_ARGS[2] = paramsOf(world).snakeAlarmRangeM;
-    collectCuesAt(world, animList, anims, G_ARGS, ctx.groundHeight, frameCut, SC[SC_CUR_SIM_RATE] <= K_ABOUT_MAX_RATE);
+    collectCuesAt(world, animList, anims, G_ARGS, ctx.groundHeight, frameCut, curSimRate <= K_ABOUT_MAX_RATE);
     for (let i = 0; i < animList.length; i++) pairingFor(animList[i]);
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
@@ -4621,9 +4869,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const bdx = b.x - a.x, bdz = b.z - a.z;
       if (bdx * bdx + bdz * bdz < 196) a.partnerId = b.id;
     }
-
-    // Carry state already resolved in beginFrameAndCarry().
-
     // Freeze the last drawn targets before any FK, placement or morph is advanced.
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i], gm = a.slot * 4;
@@ -4641,7 +4886,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         }
       }
     }
-
     let nOrder = 0;
     for (let pass = 0; pass < 3; pass++) {
       for (let i = 0; i < animList.length; i++) {
@@ -4650,7 +4894,133 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (group === pass) order[nOrder++] = a;
       }
     }
-    stepAnimals(frame, cam, nOrder, viewH);
+    orderCount = nOrder;
+    // Per-animal pre-FK placement & transfer pass (zero FK, zero camera).
+    const stateClock = SC[SC_STATE_CLOCK];
+    const dimK = 1 - Math.exp(-5 * dt);
+    for (let i = 0; i < nOrder; i++) {
+      const a = order[i];
+      const carried = a.carry !== 0;
+      const c = a.chimp;
+      if (now - a.ap.appearanceAt > 2 || a.ap.appearanceAt < 0) {
+        const ca = a.ca;
+        const fur = c.appearance ? c.appearance.fur : ca.h1;
+        const light = c.appearance ? c.appearance.face : ca.h2;
+        const age = c.age ?? 20, inj = c.injury ?? 0;
+        if (ca.appAge !== age || ca.appInj !== inj || ca.appFur !== fur || ca.appFace !== light || ca.appStage !== c.stage || ca.appSex !== c.sex) updateAppearance(a);
+        a.ap.appearanceAt = now;
+      }
+      if (stateClock >= a.ap.stateAt) {
+        const tg = a.tg;
+        if (c.alive) {
+          if (debug.body || trackE) bodyChannels(c, debug.body ? debug.body(c) : bodyStateOf(world, c), world.time, tg);
+          else {
+            const h0 = c.hunger ?? 0.3, fill = 1 - (h0 < 0 ? 0 : h0 > 1 ? 1 : h0);
+            const gut = fill >= 0.7 ? (fill - 0.7) / 0.3 : (fill - 0.7) / 0.7;
+            const pregD = c.pregnancy ?? 0;
+            let preg = 0;
+            if (pregD > 0) { let pt = (pregD / 227 - 0.25) / 0.75; if (pt < 0) pt = 0; else if (pt > 1) pt = 1; preg = 0.8 * pt * pt * (3 - 2 * pt); }
+            const b0 = gut + preg; tg.belly = b0 < -1 ? -1 : b0 > 1.8 ? 1.8 : b0;
+            const hp = ((c.health ?? 1) - 0.9) / 0.5, f0 = (hp < -1 ? -1 : hp > 0 ? 0 : hp) + 0.5 * gut;
+            tg.flank = f0 < -1 ? -1 : f0 > 1 ? 1 : f0;
+            const sl0 = 1 - (c.energy ?? 1); tg.sleepy = sl0 < 0 ? 0 : sl0 > 1 ? 1 : sl0;
+            let lt = (tg.sleepy - 0.45) / 0.40; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
+            tg.lid = K_LID_MAX * lt * lt * (3 - 2 * lt);
+            let st = ((c.stress ?? 0) - 0.3) / 0.5; if (st < 0) st = 0; else if (st > 1) st = 1;
+            const aState = 0.6 * st * st * (3 - 2 * st);
+            const aFloor = c.mood === 'aggressive' ? 0.6 : c.mood === 'excited' ? 0.3 : 0;
+            const ar = aState > aFloor ? aState : aFloor;
+            tg.arousal = ar < 0 ? 0 : ar > 1 ? 1 : ar;
+            tg.fear = c.mood === 'fearful' && c.action !== 'alarm' ? 1 : 0;
+            const lc = c.lastConflict, hsl = lc && !lc.won ? world.time - lc.time : -1;
+            tg.scratch = 1 + 2 * tg.arousal + (hsl >= 0 && hsl < 10 / 60 ? 2.5 : 0);
+            let yt = (tg.sleepy - 0.35) / 0.50; if (yt < 0) yt = 0; else if (yt > 1) yt = 1;
+            tg.yawn = 1 + 6 * yt * yt * (3 - 2 * yt);
+          }
+        } else { tg.arousal = 0; tg.fear = 0; tg.lid = 0; tg.sleepy = 0; tg.scratch = 1; tg.yawn = 1; }
+        if (a.ap.stateAt < 0) { const ch = a.ch; ch.belly = tg.belly; ch.flank = tg.flank; ch.lid = tg.lid; ch.arousal = tg.arousal; ch.fear = tg.fear; }
+        let hs = Math.imul((a.slot | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(91 + 0x632be5ab, 0xc2b2ae35);
+        hs ^= hs >>> 15; hs = Math.imul(hs, 0x2c1b3c6d); hs ^= hs >>> 12; hs = Math.imul(hs, 0x297a2d39); hs ^= hs >>> 15;
+        a.ap.stateAt = stateClock + 0.8 + 0.4 * ((hs >>> 0) / 4294967296);
+      }
+      if (!carried || a.carryBlend < 1) updateMotion(a);
+      if (!c.alive || c.action === 'dead') {
+        const since = c.deathTime != null ? world.time - c.deathTime : (Number.isNaN(a.ap.deadAt) ? (a.ap.deadAt = world.time, 0) : world.time - a.ap.deadAt);
+        if (c.remains !== undefined) a.fade = c.remains === 'body' ? 0 : _damp(a.fade, 1, 0.8, dt);
+        else if (a.carry !== 0 && a.cr.deadCarried) a.fade = 0;
+        else if (a.cr.deadDrop) a.fade = _damp(a.fade, _smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since), 0.8, dt);
+        else a.fade = _smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since);
+      } else { a.fade = 0; a.ap.deadAt = NaN; }
+      const dimTarget = frame.highlightTroopId != null && c.troopId !== frame.highlightTroopId ? 0.75 : 0;
+      a.dim += (dimTarget - a.dim) * dimK;
+      a.troopColor = troopColor.get(c.troopId) ?? '#cccccc';
+      const cut = a.ap.cutFrame === frameNo || frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry;
+      if (cut) {
+        a.ap.cutFrame = frameNo;
+        a.headLag.valid = false; clearCover(a);
+        clearRotInertia(a.rotInert); resetGaze(a.gaze); a.ap.gazeYawInit = false;
+        a.cr.leapActive = false; land.depth[a.slot] = 0; land.t[a.slot] = 0; a.ca.gCacheEp = -1;
+      }
+      if (beginContactFrame(a.cc, curEpoch, cut)) {
+        resetGirdle(a.girdle);
+        for (let l = 0; l < 4; l++) resetLock(a.locks[l]);
+        a.ap.stanceMask = 0; a.ap.stanceEnded = 0; a.ap.replanMask = 0; a.drop = 0; a.ca.gCacheEp = -1;
+      }
+      a.ap.riding = a.carrierId; a.ap.riderMode = a.carry;
+      if (carried) { a.cr.clamber = false; a.cr.clamberK = 0; if (a.putDown) placeGrounded(a); }
+      else placeGrounded(a);
+      prepareTransfer(a, cut);
+    }
+  }
+  function update(frame: CreatureFrame) {
+    if (disposed) return;
+    const usedPhaseA = phaseAPrepared && phaseAFrame === frameNo && (frame.serial === undefined || frame.serial === supportsSerial);
+    phaseAPrepared = false;
+    if (!usedPhaseA) preparePreFK(frame);
+    const dt = SC[SC_DT], daylight = SC[SC_CUR_DAYLIGHT], now = SC[SC_NOW], q = frame.quality ?? 'high';
+    const cam = frame.camera;
+    {
+      const cp = cam.position, cq = cam.quaternion, cs = cam.scale, pm = cam.projectionMatrix.elements;
+      if (cam.parent !== null || cp.x !== CAM_PREV[0] || cp.y !== CAM_PREV[1] || cp.z !== CAM_PREV[2] ||
+          cq.x !== CAM_PREV[3] || cq.y !== CAM_PREV[4] || cq.z !== CAM_PREV[5] || cq.w !== CAM_PREV[6] ||
+          cs.x !== CAM_PREV[7] || cs.y !== CAM_PREV[8] || cs.z !== CAM_PREV[9] ||
+          pm[0] !== CAM_PREV[10] || pm[5] !== CAM_PREV[11] || pm[10] !== CAM_PREV[12] || pm[14] !== CAM_PREV[13]) {
+        cam.updateMatrixWorld();
+        projView.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+        frustum.setFromProjectionMatrix(projView);
+        CAM_PREV[0] = cp.x; CAM_PREV[1] = cp.y; CAM_PREV[2] = cp.z;
+        CAM_PREV[3] = cq.x; CAM_PREV[4] = cq.y; CAM_PREV[5] = cq.z; CAM_PREV[6] = cq.w;
+        CAM_PREV[7] = cs.x; CAM_PREV[8] = cs.y; CAM_PREV[9] = cs.z;
+        CAM_PREV[10] = pm[0]; CAM_PREV[11] = pm[5]; CAM_PREV[12] = pm[10]; CAM_PREV[13] = pm[14];
+      }
+    }
+    const viewH = view.h || 800;
+    frame.viewW = view.w; frame.viewH = view.h;
+    const rw = frame.rain * 1.25;
+    const wetTgt = rw < 0 ? 0 : rw > 1 ? 1 : rw;
+    const curWet = mats.uniforms.uWet.value;
+    if (curWet !== wetTgt) {
+      let nw = curWet + (wetTgt - curWet) * (1 - Math.exp(-0.6 * dt));
+      if (Math.abs(wetTgt - nw) < 1e-6) nw = wetTgt;
+      mats.uniforms.uWet.value = nw;
+    }
+    mats.uniforms.uTime.value = now;
+    const closeTgt = frame.closeView ? 1 : 0;
+    let ck = SC[SC_CLOSE_K];
+    if (ck !== closeTgt) {
+      ck += (closeTgt - ck) * (1 - Math.exp(-3 * dt));
+      if (Math.abs(closeTgt - ck) < 1e-6) ck = closeTgt;
+      SC[SC_CLOSE_K] = ck;
+    }
+    const keyHeight = key instanceof THREE.DirectionalLight
+      ? (key.position.y - key.target.position.y) / Math.max(0.001, key.position.distanceTo(key.target.position)) : 1;
+    if (lightPrev[0] !== daylight || lightPrev[1] !== ck || lightPrev[2] !== frame.rain || lightPrev[3] !== keyHeight) {
+      CL_ARGS[0] = daylight; CL_ARGS[1] = ck; CL_ARGS[2] = frame.rain; CL_ARGS[3] = keyHeight;
+      setChimpLightAt(mats.uniforms, CL_ARGS, lightPrev);
+    }
+
+    const a0 = perf.on ? perfNow() : 0;
+    stepAnimals(frame, cam, orderCount, viewH, usedPhaseA);
 
     for (let i = 0; i < pairCount; i++) {
       const p = pairings[i];
@@ -4854,72 +5224,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     labels.update(frame, animList, anims, world, cam, social.parties, social.pulse, wayOf);
     if (perf.on) perfEnd('labels', l0);
   }
-  function stepAnimals(frame: CreatureFrame, cam: THREE.Camera, nOrder: number, viewH: number) {
+  function stepAnimals(frame: CreatureFrame, cam: THREE.Camera, nOrder: number, viewH: number, usedPhaseA: boolean) {
     const camIsOrtho = !!(cam as THREE.OrthographicCamera).isOrthographicCamera;
     const camX = cam.position.x, camY = cam.position.y, camZ = cam.position.z;
     const camScale = camIsOrtho
       ? viewH * (cam as THREE.OrthographicCamera).zoom / Math.max(1e-3, (cam as THREE.OrthographicCamera).top - (cam as THREE.OrthographicCamera).bottom)
       : viewH * (cam as THREE.PerspectiveCamera).zoom / (2 * Math.tan((cam as THREE.PerspectiveCamera).fov * Math.PI / 360));
-    const dt = SC[SC_DT], dtAnim = SC[SC_DT_ANIM], animRate = SC[SC_ANIM_RATE_NOW], now = SC[SC_NOW];
-    const stateClock = SC[SC_STATE_CLOCK], animClock = SC[SC_ANIM_CLOCK];
-    const dimK = 1 - Math.exp(-5 * dt);
+    const dt = SC[SC_DT], dtAnim = SC[SC_DT_ANIM], animRate = SC[SC_ANIM_RATE_NOW], animClock = SC[SC_ANIM_CLOCK];
     const planes = frustum.planes;
+    const hasBranchOffset = usedPhaseA && !!ctx.branchOffset;
     for (let i = 0; i < nOrder; i++) {
       const a = order[i];
       const carried = a.carry !== 0;
       const c = a.chimp;
-      if (now - a.ap.appearanceAt > 2 || a.ap.appearanceAt < 0) {
-        const ca = a.ca;
-        const fur = c.appearance ? c.appearance.fur : ca.h1;
-        const light = c.appearance ? c.appearance.face : ca.h2;
-        const age = c.age ?? 20, inj = c.injury ?? 0;
-        if (ca.appAge !== age || ca.appInj !== inj || ca.appFur !== fur || ca.appFace !== light || ca.appStage !== c.stage || ca.appSex !== c.sex) updateAppearance(a);
-        a.ap.appearanceAt = now;
-      }
-      if (stateClock >= a.ap.stateAt) {
-        const tg = a.tg;
-        if (c.alive) {
-          if (debug.body || trackE) bodyChannels(c, debug.body ? debug.body(c) : bodyStateOf(world, c), world.time, tg);
-          else {
-            const h0 = c.hunger ?? 0.3, fill = 1 - (h0 < 0 ? 0 : h0 > 1 ? 1 : h0);
-            const gut = fill >= 0.7 ? (fill - 0.7) / 0.3 : (fill - 0.7) / 0.7;
-            const pregD = c.pregnancy ?? 0;
-            let preg = 0;
-            if (pregD > 0) { let pt = (pregD / 227 - 0.25) / 0.75; if (pt < 0) pt = 0; else if (pt > 1) pt = 1; preg = 0.8 * pt * pt * (3 - 2 * pt); }
-            const b0 = gut + preg; tg.belly = b0 < -1 ? -1 : b0 > 1.8 ? 1.8 : b0;
-            const hp = ((c.health ?? 1) - 0.9) / 0.5, f0 = (hp < -1 ? -1 : hp > 0 ? 0 : hp) + 0.5 * gut;
-            tg.flank = f0 < -1 ? -1 : f0 > 1 ? 1 : f0;
-            const sl0 = 1 - (c.energy ?? 1); tg.sleepy = sl0 < 0 ? 0 : sl0 > 1 ? 1 : sl0;
-            let lt = (tg.sleepy - 0.45) / 0.40; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
-            tg.lid = K_LID_MAX * lt * lt * (3 - 2 * lt);
-            let st = ((c.stress ?? 0) - 0.3) / 0.5; if (st < 0) st = 0; else if (st > 1) st = 1;
-            const aState = 0.6 * st * st * (3 - 2 * st);
-            const aFloor = c.mood === 'aggressive' ? 0.6 : c.mood === 'excited' ? 0.3 : 0;
-            const ar = aState > aFloor ? aState : aFloor;
-            tg.arousal = ar < 0 ? 0 : ar > 1 ? 1 : ar;
-            tg.fear = c.mood === 'fearful' && c.action !== 'alarm' ? 1 : 0;
-            const lc = c.lastConflict, hsl = lc && !lc.won ? world.time - lc.time : -1;
-            tg.scratch = 1 + 2 * tg.arousal + (hsl >= 0 && hsl < 10 / 60 ? 2.5 : 0);
-            let yt = (tg.sleepy - 0.35) / 0.50; if (yt < 0) yt = 0; else if (yt > 1) yt = 1;
-            tg.yawn = 1 + 6 * yt * yt * (3 - 2 * yt);
-          }
-        } else { tg.arousal = 0; tg.fear = 0; tg.lid = 0; tg.sleepy = 0; tg.scratch = 1; tg.yawn = 1; }
-        if (a.ap.stateAt < 0) { const ch = a.ch; ch.belly = tg.belly; ch.flank = tg.flank; ch.lid = tg.lid; ch.arousal = tg.arousal; ch.fear = tg.fear; }
-        let hs = Math.imul((a.slot | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(91 + 0x632be5ab, 0xc2b2ae35);
-        hs ^= hs >>> 15; hs = Math.imul(hs, 0x2c1b3c6d); hs ^= hs >>> 12; hs = Math.imul(hs, 0x297a2d39); hs ^= hs >>> 15;
-        a.ap.stateAt = stateClock + 0.8 + 0.4 * ((hs >>> 0) / 4294967296);
-      }
-      if (!carried || a.carryBlend < 1) updateMotion(a);
-      if (!c.alive || c.action === 'dead') {
-        const since = c.deathTime != null ? world.time - c.deathTime : (Number.isNaN(a.ap.deadAt) ? (a.ap.deadAt = world.time, 0) : world.time - a.ap.deadAt);
-        if (c.remains !== undefined) a.fade = c.remains === 'body' ? 0 : _damp(a.fade, 1, 0.8, dt);
-        else if (a.carry !== 0 && a.cr.deadCarried) a.fade = 0;
-        else if (a.cr.deadDrop) a.fade = _damp(a.fade, _smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since), 0.8, dt);
-        else a.fade = _smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since);
-      } else { a.fade = 0; a.ap.deadAt = NaN; }
-      const dimTarget = frame.highlightTroopId != null && c.troopId !== frame.highlightTroopId ? 0.75 : 0;
-      a.dim += (dimTarget - a.dim) * dimK;
-      a.troopColor = troopColor.get(c.troopId) ?? '#cccccc';
       const s = a.morph.size;
       const vx = a.lastSkinFrame >= 0 ? a.bx : a.x, vz = a.lastSkinFrame >= 0 ? a.bz : a.z;
       let sy = 0;
@@ -4943,24 +5260,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const plant = !carried && vis && c.alive && a.elevated < 0.5 && plantMinPx > 0 && a.px > plantMinPx;
       const interval = !vis ? 0.25 : plant || a.px > 60 ? 0 : a.px > 25 ? 1 / 30 : a.moving && a.lapse < 0.5 ? 1 / 20 : 1 / 12;
       a.poseAccum += dt;
-      const cut = a.ap.cutFrame === frameNo || frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry;
-      if (cut) {
-        a.ap.cutFrame = frameNo;
-        a.headLag.valid = false; clearCover(a);
-        clearRotInertia(a.rotInert); resetGaze(a.gaze); a.ap.gazeYawInit = false;
-        a.cr.leapActive = false; land.depth[a.slot] = 0; land.t[a.slot] = 0; a.ca.gCacheEp = -1;
-      }
-      if (beginContactFrame(a.cc, curEpoch, cut)) {
-        resetGirdle(a.girdle);
-        for (let l = 0; l < 4; l++) resetLock(a.locks[l]);
-        a.ap.stanceMask = 0; a.ap.stanceEnded = 0; a.ap.replanMask = 0; a.drop = 0; a.ca.gCacheEp = -1;
-      }
-      a.ap.riding = a.carrierId; a.ap.riderMode = a.carry;
+      const cut = a.ap.cutFrame === frameNo;
       a.poseAge += frame.dt > 0 ? frame.dt : 0;
       const needPose = a.cues.roll.stamp === frameNo || a.cues.rain.active || a.cues.caller || cut || a.poseAccum >= interval || a.clip === '' || a.lastSkinFrame < 0;
-      if (carried) { a.cr.clamber = false; a.cr.clamberK = 0; if (a.putDown) placeGrounded(a); placeCarried(a); }
-      else placeGrounded(a);
-      prepareTransfer(a, cut);
+      if (hasBranchOffset && a.cr.onBranch && a.branch.valid && a.cr.ownFrame === frameNo && a.cr.seatHost < 0) {
+        const ox0 = a.branch.top.x, oy0 = a.branch.top.y, oz0 = a.branch.top.z;
+        applyBranchOffset(a.branch, a.branch.tree, a.id, a.branch.u, ctx.branchOffset!, BRANCH_SCRATCH);
+        const dx = a.branch.top.x - ox0, dy = a.branch.top.y - oy0, dz = a.branch.top.z - oz0;
+        a.cr.ownX += dx; a.cr.ownY += dy; a.cr.ownZ += dz;
+        a.cr.sx += dx; a.cr.sy += dy; a.cr.sz += dz;
+        a.cr.cx += dx; a.cr.cy += dy; a.cr.cz += dz;
+        a.bx += dx; a.by += dy; a.baseBy += dy; a.bz += dz;
+      }
+      if (carried) placeCarried(a);
       if (needPose || a.transfer.mask) {
         const acc = a.poseAge;
         const accAnim = acc * animRate;
@@ -4997,9 +5309,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const row = proxies[a.slot];
       if (row.id !== a.id) continue;
       let lMask = 0;
-      for (let l = 0; l < 4; l++) {
-        const groundStance = (a.ap.stanceMask & (1 << l)) !== 0 && a.locks[l].state === 1;
-        if (groundStance || (a.cr.climbTree >= 0 && a.out.v[K_PI_CONTACT + l] > 0.5) || (a.cr.seated && l >= 2)) lMask |= 1 << l;
+      if (!a.track.jumped) {
+        for (let l = 0; l < 4; l++) {
+          const groundStance = (a.ap.stanceMask & (1 << l)) !== 0 && a.locks[l].state === 1;
+          if (groundStance || (a.cr.climbTree >= 0 && a.out.v[K_PI_CONTACT + l] > 0.5) || (a.cr.seated && l >= 2)) lMask |= 1 << l;
+        }
       }
       let ev = 0;
       if (a.cr.landedFrame === frameNo) ev |= EVENT.landed;
@@ -5233,12 +5547,13 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     props.dispose(); selection.dispose(); social.dispose(); labels.dispose(); fx.dispose(); nests.dispose(); remains.dispose(); prey.dispose();
     picks.length = 0; anims.clear(); animList.length = 0;
   }
-  /** Phase A (E/1, GK-20): resolve carry & transfer state once and publish SupportLoads before EnvPasses.begin without running FK. */
+  /** Phase A (E/1, GK-20): resolve placement, carry & transfer state once and publish SupportLoads from a.transfer before EnvPasses.begin without running FK. */
   function collectSupports(frame: CreatureFrame): SupportLoads {
     if (disposed) return kinetic.loads;
-    beginFrameAndCarry(frame);
+    inPhaseA = true;
+    preparePreFK(frame);
+    inPhaseA = false;
     const serial = frame.serial ?? frameNo;
-    const dt = SC[SC_DT];
     beginLoads(kinetic, serial);
     for (let i = 0; i < animList.length; i++) riderKgArr[animList[i].slot] = 0;
     // Fold carried infants' mass onto their carrier (a carried infant publishes no support row of its own).
@@ -5248,32 +5563,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const m = anims.get(a.carrierId);
       if (m) { const r = a.morph.relSize; riderKgArr[m.slot] += 45 * r * r * r; }
     }
-    const trunkKDecay = 1 - Math.exp(-5 * dt);
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       a.ap.supTree0 = -1; a.ap.supLimb0 = -1; a.ap.supU0 = 0.5; a.ap.supW0 = 1;
       a.ap.supTree1 = -1; a.ap.supLimb1 = -1; a.ap.supU1 = 0.5; a.ap.supW1 = 0;
       if (!a.chimp.alive || a.fade > 0.5 || a.carry !== 0) continue;
-      const ySim = a.track.n > 0 ? a.track.y : (a.chimp.position[1] ?? 0);
-      const tree = ySim > 0.3 || a.elevated > 0.5 || a.transfer.tree >= 0 ? treeFor(a) : null;
-      const climbAct = a.chimp.action === 'climb';
-      const vy = Math.abs(a.track.vy) / 3600;
-      const nextOnTrunk = !!tree && ySim > 0.3 && !climbAct && vy > (a.onTrunk ? 0.4 : 1) * PATH_MOVING_MPS;
-      const nextTrunkK = ySim > 0.3
-        ? (nextOnTrunk && !(a.elevated > 0.5) && a.trunkK < 0.5 ? 1 : a.trunkK + ((nextOnTrunk ? 1 : 0) - a.trunkK) * trunkKDecay)
-        : 0;
-      let lt = (ySim - 0.3) / 0.7; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
-      const low = 1 - lt * lt * (3 - 2 * lt);
-      let kt = nextTrunkK; if (kt < 0) kt = 0; else if (kt > 1) kt = 1;
-      const ks = kt * kt * (3 - 2 * kt), kBark = ks > low ? ks : low;
-      const bark = !!tree && ySim > 0.3 && (climbAct || (nextTrunkK > 1e-3 && kBark > 0.5));
-      const seated = !!tree && ySim > 0.3 && !climbAct && !bark && a.cr.glide < 0.30 && nextTrunkK < 0.5 && !a.cr.clamber;
-      const tid = tree ? tree.id : a.transfer.tree;
-      const cut = a.ap.cutFrame === frameNo;
-      G_ARGS[0] = ySim;
-      const started = stepTransferStateAt(a, cut, bark, seated, tid);
-      a.ap.transferStepFrame = frameNo;
-      if (started) a.ap.transferStartFrame = frameNo;
       let tree0 = -1, limb0 = -1, u0 = 0.5, weight0 = 1;
       let tree1 = -1, limb1 = -1, u1 = 0.5, weight1 = 0;
       const tr = a.transfer;
@@ -5288,13 +5582,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (tr.to === 'branch' || tr.to === 'trunk') {
           tree1 = tr.tree; limb1 = tr.to === 'branch' ? bLimb : 0; u1 = tr.to === 'branch' ? bU : 0; weight1 = wTo;
         }
-      } else if (ySim > 0.3 || a.elevated > 0.5) {
-        if (tree) {
-          tree0 = tree.id;
-          if (bark) { limb0 = 0; u0 = 0; }
-          else if (ctx.limbInfo?.(tree.id, a.id, LIMB_INFO_SCRATCH)) { limb0 = LIMB_INFO_SCRATCH.limbIndex; u0 = LIMB_INFO_SCRATCH.u; }
-          else { limb0 = a.branch.limbIndex >= 0 ? a.branch.limbIndex : 0; u0 = a.branch.u; }
-        }
+      } else if (tr.tree >= 0 && (tr.support === 'trunk' || tr.support === 'branch')) {
+        tree0 = tr.tree;
+        if (tr.support === 'trunk') { limb0 = 0; u0 = 0; }
+        else if (ctx.limbInfo?.(tr.tree, a.id, LIMB_INFO_SCRATCH)) { limb0 = LIMB_INFO_SCRATCH.limbIndex; u0 = LIMB_INFO_SCRATCH.u; }
+        else { limb0 = a.branch.limbIndex >= 0 ? a.branch.limbIndex : 0; u0 = a.branch.u; }
       }
       a.ap.supTree0 = tree0; a.ap.supLimb0 = limb0; a.ap.supU0 = u0; a.ap.supW0 = weight0;
       a.ap.supTree1 = tree1; a.ap.supLimb1 = limb1; a.ap.supU1 = u1; a.ap.supW1 = weight1;
