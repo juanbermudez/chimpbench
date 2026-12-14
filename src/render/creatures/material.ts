@@ -1,5 +1,5 @@
 // Chimp body material: instanced GPU skinning from a float texture (one row
-// per animal: 31 bone matrices + 8 parameter texels), fur/skin shading with
+// per animal, laid out by rig.ts ROW: bone matrices, then parameter texels), fur/skin shading with
 // strand noise, a dual-lobe anisotropic hair highlight (Kajiya–Kay with
 // Scheuermann's shifted tangents) on every direct light, rim fuzz lit by the
 // actual irradiance (so it never glows at night), wet clumping and gloss,
@@ -10,16 +10,18 @@
 // (LOD0, 'high') add silhouette fuzz.
 import * as THREE from 'three';
 import { EAR, EYE } from './body';
-import { ARM_ABDUCT, B, PARAM_TEXEL, ROW_TEXELS, abductArm, joint } from './rig';
+import { ARM_ABDUCT, B, ROW, ROW_TEXELS, abductArm, joint } from './rig';
 
 const g = (x: number) => x.toFixed(5); // a number as a GLSL float literal
 /** The eye paint fades out between these distances outside the eyeball sphere (m, bind space; stylization). */
 export const EYE_RIM = [0.0008, 0.0022] as const;
 /** Extra depth of that rim straight in front of the iris, and the distances from the eye's axis between which it fades (m; stylization). */
 export const EYE_FRONT = [0.0016, 0.0085, 0.0115] as const;
-const SHOULDER = joint('uarmL');
-const PALM = abductArm([0.242, 0.406, -0.022]);
-const FINGERTIP = abductArm([-0.244, 0.267, -0.026]);
+/** Bind-space landmarks the shaders paint from: the shoulder the arm's bind abduction turns about, and the palm and
+ * the fingertip a groomer's hand presses the coat with. Shared with the WebGPU material (webgpu/tsl-chimp.ts). */
+export const SHOULDER = joint('uarmL');
+export const PALM = abductArm([0.242, 0.406, -0.022]);
+export const FINGERTIP = abductArm([-0.244, 0.267, -0.026]);
 
 export interface ChimpMaterials {
   material: THREE.MeshStandardMaterial;
@@ -78,9 +80,9 @@ export const BODY_STATE = { COAT_RAISE: 0.05, COAT_SLEEK: 0.006, BELLY_FULL: 0.0
 // coat, round or tuck the belly and flanks and move the ribcage with the breath, so shadows and outlines follow.
 const SKIN_VERTEX = /* glsl */`
   int cSlot = int(aSlot + 0.5);
-  vec4 cP2 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 2}, cSlot), 0);
-  vec4 cP3 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 3}, cSlot), 0);
-  vec4 cP6 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 6}, cSlot), 0); // belly, flank, breath, groomer slot + 1
+  vec4 cP2 = texelFetch(uBones, ivec2(${ROW.P2}, cSlot), 0);
+  vec4 cP3 = texelFetch(uBones, ivec2(${ROW.P3}, cSlot), 0);
+  vec4 cP6 = texelFetch(uBones, ivec2(${ROW.P6}, cSlot), 0); // belly, flank, breath, groomer slot + 1
   mat4 cSkin = cBone(cSlot, aSkinIndex.x) * aSkinWeight.x + cBone(cSlot, aSkinIndex.y) * aSkinWeight.y
              + cBone(cSlot, aSkinIndex.z) * aSkinWeight.z + cBone(cSlot, aSkinIndex.w) * aSkinWeight.w;
   float cFurM = 1.0 - clamp(aRegA.x, 0.0, 1.0);
@@ -153,7 +155,7 @@ uniform float uOpacity; uniform vec3 uLine; uniform float uFillK; varying vec3 v
         ? 'gl_FragColor = vec4(uLine, uOpacity * 0.9 * mix(smoothstep(0.6, 0.92, vRim), 1.0, step(0.99, uFillK)));'
         : `gl_FragColor = vec4(vTint * (0.85 + 0.35 * vRim), uOpacity * uFillK * (1.0 - 0.86 * vLens));`);
   };
-  m.customProgramCacheKey = () => `mgogo-chimp-xray-v9-${outline ? 1 : 0}`;
+  m.customProgramCacheKey = () => `mgogo-chimp-xray-v10-${outline ? 1 : 0}`;
   return m;
 }
 
@@ -213,11 +215,11 @@ varying float vShellK;
       .replace('#include <beginnormal_vertex>', `${SKIN_VERTEX}
   vec3 objectNormal = cSkinNormal(mat3(cSkin), normal);
   vRegA = aRegA; vRegB = aRegB; vRegC = aRegC; vBind = position; vLodFade = aLodFade;
-  vP0 = texelFetch(uBones, ivec2(${PARAM_TEXEL}, cSlot), 0);
-  vP1 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 1}, cSlot), 0);
+  vP0 = texelFetch(uBones, ivec2(${ROW.P0}, cSlot), 0);
+  vP1 = texelFetch(uBones, ivec2(${ROW.P1}, cSlot), 0);
   vP2 = cP2; vP3 = cP3;
-  vP4 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 4}, cSlot), 0);
-  vP5 = texelFetch(uBones, ivec2(${PARAM_TEXEL + 5}, cSlot), 0);
+  vP4 = texelFetch(uBones, ivec2(${ROW.P4}, cSlot), 0);
+  vP5 = texelFetch(uBones, ivec2(${ROW.P5}, cSlot), 0);
   vCoat = cP2.x * cCoatM; // W8: how far the coat stands (or lies sleek) here, for its shading
   // Interpolate the radius vector, not unit normals on the polygonal eyelids.
   vec3 eyeCenter = vec3(sign(position.x) * ${g(EYE.c[0])}, ${g(EYE.c[1])}, ${g(EYE.c[2])});
@@ -231,7 +233,7 @@ varying float vShellK;
     int groomer = int(cP6.w) - 1;
     mat4 left = cBone(groomer, ${g(B.handL)});
     mat4 right = cBone(groomer, ${g(B.fingR2)});
-    vec4 stroke = texelFetch(uBones, ivec2(${PARAM_TEXEL + 7}, cSlot), 0);
+    vec4 stroke = texelFetch(uBones, ivec2(${ROW.P7}, cSlot), 0);
     vec3 dl = transformed - (left * vec4(${PALM.map(g).join(', ')}, 1.0)).xyz;
     vec3 dr = transformed - (right * vec4(${FINGERTIP.map(g).join(', ')}, 1.0)).xyz;
     float span = max(0.001, 0.09 * length(left[1].xyz));
@@ -646,7 +648,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   #include <opaque_fragment>`);
   };
   material.onBeforeCompile = patch;
-  material.customProgramCacheKey = () => 'mgogo-chimp-v11';
+  material.customProgramCacheKey = () => 'mgogo-chimp-v12';
   const shell = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0, alphaToCoverage: true });
   shell.defines = { MGOGO_CREATURE: '', MGOGO_SHELL: '' };
   shell.onBeforeCompile = patch;
@@ -654,7 +656,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     const target = renderer.getRenderTarget();
     multisample.value = target ? target.samples > 0 : renderer.capabilities.samples > 0;
   };
-  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v8';
+  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v9';
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   depth.colorWrite = false;   // shadow maps sample the depth texture; the packed colour is never read
   depth.onBeforeCompile = shader => {
@@ -672,6 +674,6 @@ varying float vFade;`)
       .replace('void main() {', `void main() {
   if (vFade > 0.5) discard;`);
   };
-  depth.customProgramCacheKey = () => 'mgogo-chimp-depth-v3';
+  depth.customProgramCacheKey = () => 'mgogo-chimp-depth-v4';
   return { material, shell, depth, texture, data, uniforms };
 }

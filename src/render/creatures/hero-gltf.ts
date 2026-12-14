@@ -1,21 +1,34 @@
 // Stage W6 (O): the sculpted close-up adult chimpanzee (public/models/chimp-hero-adult.glb, built reproducibly by
 // scripts/build-hero-chimp-glb.ts) as the hero body level, LOD 3.
 //
-// The asset is bound to the procedural skeleton (rig.ts, 31 bones, the same bind pose) and carries the same vertex
-// channels as body.ts's levels, so the shared body material draws it with the program it already uses for every
-// other level: nothing new compiles when it arrives. The loader fetches and parses it once, checks that it is the
-// asset this code expects (format, version, bone count, landmarks, attributes, weights, bounds), renames the glTF
-// attributes to the material's names and hands back a BufferGeometry. Anything else (no fetch, a 404, a stale or
-// damaged file) returns null and the procedural hero stays: the creature layer never waits for it.
+// The asset is bound to the procedural skeleton (rig.ts, the same bind pose) and carries the same vertex channels as
+// body.ts's levels, so the shared body material draws it with the program it already uses for every other level:
+// nothing new compiles when it arrives. The loader fetches and parses it once, checks that it is an asset this code
+// can draw (an ABI in HERO_ABI, with that ABI's format and bone count; landmarks, attributes, weights, bounds), renames
+// the glTF attributes to the material's names and hands back a BufferGeometry. Anything else (no fetch, a 404, a stale
+// or damaged file) returns null and the procedural hero stays: the creature layer never waits for it.
+//
+// The skeleton only ever grows at its end (rig.ts), so a file built for the first 31 bones (ABI 1, the committed
+// asset) skins correctly on the 33-bone skeleton as long as it names no bone past its own count.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { EAR, EYE } from './body';
-import { BONE_COUNT } from './rig';
+import { FACS_NAMES, ROW_ABI } from './rig';
 
-export const HERO_FORMAT = 'chimpbench-hero-chimp';
-/** Raised whenever the asset's layout or the landmarks it was built on change (the build script writes it). */
+/**
+ * The asset layouts the loader knows, by the `version` in a file's extras. A file is accepted when its version is
+ * here, its format and bone count are that entry's and every joint it names is below that bone count; an ABI 2 file
+ * must also carry this build's row layout (rig.ts ROW_ABI) and expression channel list (FACS_NAMES), in order.
+ */
+export const HERO_ABI = {
+  1: { boneCount: 31, format: 'chimpbench-hero-chimp', maxVertices: 65535, maxBytes: 4 * 1024 * 1024, parts: ['body'] },
+  2: { boneCount: 33, format: 'chimpbench-chimp-family', maxVertices: 28000, maxCardVertices: 2048, maxBytes: 860000, parts: ['body', 'face', 'eye-pair', 'oral', 'groom'] },
+} as const;
+export type HeroAbiVersion = keyof typeof HERO_ABI;
+/** What scripts/build-hero-chimp-glb.ts writes: the committed asset is ABI 1. */
 export const HERO_VERSION = 1;
-export const HERO_LIMITS = { minVertices: 20000, maxVertices: 65535, maxBytes: 4 * 1024 * 1024 } as const;
+export const HERO_FORMAT = HERO_ABI[HERO_VERSION].format;
+export const HERO_LIMITS = { minVertices: 20000, maxVertices: HERO_ABI[HERO_VERSION].maxVertices, maxBytes: HERO_ABI[HERO_VERSION].maxBytes } as const;
 /** GLTFLoader's attribute names (custom accessors come back lower-cased) → the names material.ts reads. */
 export const HERO_ATTRIBUTES: Record<string, { name: string; size: number }> = {
   position: { name: 'position', size: 3 }, normal: { name: 'normal', size: 3 },
@@ -37,17 +50,32 @@ export function heroAssetUrl(): string {
   return `${base.endsWith('/') ? base : `${base}/`}models/chimp-hero-adult.glb`;
 }
 
-interface HeroExtras { format?: unknown; version?: unknown; boneCount?: unknown; eye?: { c?: number[]; r?: number }; ear?: { c?: number[]; r?: number[]; rotY?: number } }
+interface HeroExtras { format?: unknown; version?: unknown; boneCount?: unknown; rowAbi?: unknown; facs?: unknown; eye?: { c?: number[]; r?: number }; ear?: { c?: number[]; r?: number[]; rotY?: number } }
+/** The table entry a file's extras name, or null when its version is not one the loader knows. */
+export function heroAbi(extras: { version?: unknown } | undefined): (typeof HERO_ABI)[HeroAbiVersion] | null {
+  const v = extras?.version;
+  return v === 1 || v === 2 ? HERO_ABI[v] : null;
+}
 
 const near = (a: ArrayLike<number> | undefined, b: ArrayLike<number>, eps = 1e-6) => !!a && a.length === b.length && Array.from(b).every((v, i) => Math.abs(a[i] - v) <= eps);
 
-/** Everything wrong with a parsed hero geometry (renamed attributes) and its extras; empty when it can be drawn. */
-export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras | undefined): string[] {
+/**
+ * Everything wrong with a parsed hero geometry (renamed attributes) and its extras; empty when it can be drawn.
+ * `bytes` is the file's size when known, checked against its ABI's limit.
+ */
+export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras | undefined, bytes?: number): string[] {
   const problems: string[] = [];
-  if (!extras || extras.format !== HERO_FORMAT) problems.push(`format ${String(extras?.format)} is not ${HERO_FORMAT}`);
+  const abi = heroAbi(extras);
+  if (!extras || !abi) problems.push(`version ${String(extras?.version)} is not a hero ABI (${Object.keys(HERO_ABI).join(', ')})`);
   else {
-    if (extras.version !== HERO_VERSION) problems.push(`version ${String(extras.version)} is not ${HERO_VERSION}`);
-    if (extras.boneCount !== BONE_COUNT) problems.push(`built for ${String(extras.boneCount)} bones, the skeleton has ${BONE_COUNT}`);
+    if (extras.format !== abi.format) problems.push(`format ${String(extras.format)} is not ${abi.format}`);
+    if (extras.boneCount !== abi.boneCount) problems.push(`built for ${String(extras.boneCount)} bones, ABI ${String(extras.version)} has ${abi.boneCount}`);
+    if (extras.version === 2) {
+      if (extras.rowAbi !== ROW_ABI) problems.push(`row ABI ${String(extras.rowAbi)} is not ${ROW_ABI}`);
+      const facs = extras.facs;
+      if (!Array.isArray(facs) || facs.length !== FACS_NAMES.length || FACS_NAMES.some((name, i) => facs[i] !== name)) problems.push('expression channels differ from rig.ts FACS_NAMES');
+    }
+    if (bytes !== undefined && bytes > abi.maxBytes) problems.push(`${bytes} bytes, over the ${abi.maxBytes} of ABI ${String(extras.version)}`);
     if (!near(extras.eye?.c, EYE.c) || Math.abs((extras.eye?.r ?? 0) - EYE.r) > 1e-6) problems.push('eye landmark differs from body.ts EYE');
     if (!near(extras.ear?.c, EAR.c) || !near(extras.ear?.r, EAR.r) || Math.abs((extras.ear?.rotY ?? 0) - EAR.rotY) > 1e-6) problems.push('ear landmark differs from body.ts EAR');
   }
@@ -56,9 +84,10 @@ export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras
     if (!a) problems.push(`missing attribute ${name}`);
     else if (a.itemSize !== size) problems.push(`${name} has ${a.itemSize} components, not ${size}`);
   }
-  if (problems.length) return problems;
-  const pos = g.getAttribute('position'), n = pos.count;
-  if (n < HERO_LIMITS.minVertices || n > HERO_LIMITS.maxVertices) problems.push(`${n} vertices, outside ${HERO_LIMITS.minVertices}..${HERO_LIMITS.maxVertices}`);
+  if (problems.length || !abi) return problems;
+  const pos = g.getAttribute('position'), n = pos.count, bones = abi.boneCount;
+  // (The floor is the first asset's: a body this code can draw whole is at least that fine.)
+  if (n < HERO_LIMITS.minVertices || n > abi.maxVertices) problems.push(`${n} vertices, outside ${HERO_LIMITS.minVertices}..${abi.maxVertices}`);
   for (const { name } of Object.values(HERO_ATTRIBUTES)) if (g.getAttribute(name).count !== n) problems.push(`${name} has ${g.getAttribute(name).count} items for ${n} vertices`);
   if (problems.length) return problems;
   // Every value is checked before anything else reads it: a NaN or an infinity would reach three.js's bounds helpers
@@ -85,12 +114,12 @@ export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras
     let s = 0;
     for (let k = 0; k < 4; k++) {
       const b = si.getComponent(v, k), w = sw.getComponent(v, k);
-      if (!Number.isInteger(b) || b < 0 || b >= BONE_COUNT) badBone++;
+      if (!Number.isInteger(b) || b < 0 || b >= bones) badBone++;
       if (!Number.isFinite(w) || w < 0 || w > 1) badWeight++; else s += w;
     }
     if (Math.abs(s - 1) > 0.005) badSum++;
   }
-  if (badBone) problems.push(`${badBone} joints name a bone outside the skeleton (0..${BONE_COUNT - 1})`);
+  if (badBone) problems.push(`${badBone} joints name a bone outside the skeleton (0..${bones - 1})`);
   if (badWeight) problems.push(`${badWeight} weights are not finite in 0..1`);
   if (badSum) problems.push(`${badSum} vertices with weights not summing to 1`);
   if (problems.length) return problems;
@@ -130,22 +159,30 @@ export function heroMeshReport(g: THREE.BufferGeometry) {
   return { vertices: n, triangles: index.count / 3, boundaryEdges, unpairedEdges, pinchedEdges, volume };
 }
 
-/** Parses the asset's bytes into the hero geometry, or throws with what is wrong with them. */
-export async function parseHeroChimpGlb(data: ArrayBuffer): Promise<THREE.BufferGeometry> {
-  if (data.byteLength > HERO_LIMITS.maxBytes) throw new Error(`hero asset is ${data.byteLength} bytes`);
-  const gltf = await new GLTFLoader().parseAsync(data, '');
+/**
+ * The hero geometry of a parsed glTF scene (the first mesh in it, attributes renamed to the material's), or throws with
+ * what is wrong with it. `bytes` is the file's size when known. The source material is freed; the scene is not kept.
+ */
+export function heroGeometryFromScene(scene: THREE.Object3D, bytes?: number): THREE.BufferGeometry {
   let mesh: THREE.Mesh | null = null;
-  gltf.scene.traverse(o => { if (!mesh && (o as THREE.Mesh).isMesh) mesh = o as THREE.Mesh; });
+  scene.traverse(o => { if (!mesh && (o as THREE.Mesh).isMesh) mesh = o as THREE.Mesh; });
   if (!mesh) throw new Error('hero asset holds no mesh');
   const found = mesh as THREE.Mesh;
   const src = found.geometry, g = new THREE.BufferGeometry();
   for (const [from, { name }] of Object.entries(HERO_ATTRIBUTES)) { const a = src.getAttribute(from); if (a) g.setAttribute(name, a); }
   g.setIndex(src.getIndex());
-  const problems = validateHeroGeometry(g, (found.userData as { chimpbench?: HeroExtras }).chimpbench);
+  const problems = validateHeroGeometry(g, (found.userData as { chimpbench?: HeroExtras }).chimpbench, bytes);
   (found.material as THREE.Material).dispose();
   if (problems.length) throw new Error(`hero asset rejected: ${problems.join('; ')}`);
   g.computeBoundingSphere();
   return g;
+}
+
+/** Parses the asset's bytes into the hero geometry, or throws with what is wrong with them. */
+export async function parseHeroChimpGlb(data: ArrayBuffer): Promise<THREE.BufferGeometry> {
+  if (data.byteLength > HERO_LIMITS.maxBytes) throw new Error(`hero asset is ${data.byteLength} bytes`);
+  const gltf = await new GLTFLoader().parseAsync(data, '');
+  return heroGeometryFromScene(gltf.scene, data.byteLength);
 }
 
 /**

@@ -7,16 +7,16 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import * as THREE from 'three';
 import { EAR, EYE, HERO_SCULPT, buildChimpGeometry } from '../src/render/creatures/body';
-import { B, BONE_COUNT, abductArm } from '../src/render/creatures/rig';
+import { B, BONE_COUNT, FACS_NAMES, ROW_ABI, abductArm } from '../src/render/creatures/rig';
 import { LOD_FADE, advanceLod, bodyLodFade, heroLodBusy, holdHeroLod, selectLod } from '../src/render/creatures';
-import { HERO_ATTRIBUTES, HERO_FORMAT, HERO_LIMITS, HERO_VERSION, heroAssetUrl, heroMeshReport, loadHeroChimpAsset, parseHeroChimpGlb, validateHeroGeometry } from '../src/render/creatures/hero-gltf';
+import { HERO_ABI, HERO_ATTRIBUTES, HERO_FORMAT, HERO_LIMITS, HERO_VERSION, heroAbi, heroAssetUrl, heroMeshReport, loadHeroChimpAsset, parseHeroChimpGlb, validateHeroGeometry } from '../src/render/creatures/hero-gltf';
 import { HERO_GLB_PATH, HERO_MOUTH, buildHeroChimpGlb } from '../scripts/build-hero-chimp-glb';
 
 const file = readFileSync(HERO_GLB_PATH);
 const bytes = () => file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer;
 const asset = await parseHeroChimpGlb(bytes());
 const hero = buildChimpGeometry(0.009, false).geometry;
-const EXTRAS = { format: HERO_FORMAT, version: HERO_VERSION, boneCount: BONE_COUNT, eye: { c: [...EYE.c], r: EYE.r }, ear: { c: [...EAR.c], r: [...EAR.r], rotY: EAR.rotY } };
+const EXTRAS = { format: HERO_FORMAT, version: HERO_VERSION, boneCount: HERO_ABI[HERO_VERSION].boneCount, eye: { c: [...EYE.c], r: EYE.r }, ear: { c: [...EAR.c], r: [...EAR.r], rotY: EAR.rotY } };
 const ok = (body: ArrayBuffer | null, status = 200) => (async () => new Response(body, { status })) as unknown as typeof fetch;
 
 test('the asset is a compact, closed mesh on the procedural skeleton', () => {
@@ -132,12 +132,13 @@ test('loader: Node and every failure resolve null without a log line; the real f
   assert.equal(reasons.length, 6);
   assert.equal(reasons[0], 'no fetch');
   assert.equal(reasons[1], 'HTTP 404');
-  assert.match(reasons[5], /version 2 is not 1/);
+  // (Relabelled as ABI 2 it is held to ABI 2: another format, 33 bones, this build's row layout and channel list.)
+  assert.match(reasons[5], /format chimpbench-hero-chimp is not chimpbench-chimp-family.*built for 31 bones, ABI 2 has 33.*row ABI undefined is not 2.*expression channels differ/);
 });
 
 test('validation names what is wrong with a geometry it refuses', () => {
   const extras = EXTRAS;
-  assert.match(validateHeroGeometry(asset, { ...extras, boneCount: BONE_COUNT + 1 }).join(), /bones/);
+  assert.match(validateHeroGeometry(asset, { ...extras, boneCount: BONE_COUNT }).join(), /built for 33 bones, ABI 1 has 31/);
   assert.match(validateHeroGeometry(asset, { ...extras, eye: { c: [EYE.c[0] + 0.001, EYE.c[1], EYE.c[2]], r: EYE.r } }).join(), /eye landmark/);
   assert.match(validateHeroGeometry(asset, { ...extras, format: 'other' }).join(), /format/);
   const missing = asset.clone(); missing.deleteAttribute('aRegC');
@@ -209,7 +210,8 @@ test('a GLB with a NaN vertex is refused silently', async () => {
   const clone = () => asset.clone();
   const cases: [string, (g: THREE.BufferGeometry) => void, RegExp][] = [
     ['normal', c => { const nf = new THREE.Float32BufferAttribute(c.getAttribute('normal').count * 3, 3); nf.setXYZ(5, Number.NaN, 0, 1); c.setAttribute('normal', nf); }, /normal values are not finite/],
-    ['joint', c => { (c.getAttribute('aSkinIndex') as THREE.BufferAttribute).setW(5, BONE_COUNT); }, /joints name a bone outside/],
+    // (A bone the skeleton has, but an ABI 1 file may not name: its bones end at 30.)
+    ['joint', c => { (c.getAttribute('aSkinIndex') as THREE.BufferAttribute).setW(5, HERO_ABI[1].boneCount); }, /joints name a bone outside the skeleton \(0\.\.30\)/],
     ['index', c => { c.setIndex(new THREE.BufferAttribute(Float32Array.from(c.getIndex()!.array, (v, i) => (i === 3 ? v + 0.5 : v)), 1)); }, /indices are not vertices/],
   ];
   for (const [what, damage, message] of cases) {
@@ -286,4 +288,55 @@ test('the hero surface never swaps under an animal part way into or out of the h
   // A settled animal still dissolves over the protected fade when the asset arrives (warm-up frame, then LOD_FADE).
   const settled = heroRace(3, 10, true, Infinity).frames;
   assert.ok(settled.some(c => (c.old ?? 0) > 0 && (c.new ?? 0) > 0), 'old and new hero overlap during the dissolve');
+});
+
+test('GR-4: the loader accepts an asset by its ABI: the committed file under ABI 1, an ABI 2 header only with this build\'s row layout and channels', () => {
+  assert.equal(BONE_COUNT, 33);
+  assert.deepEqual(Object.keys(HERO_ABI), ['1', '2']);
+  assert.equal(HERO_ABI[1].boneCount, 31); assert.equal(HERO_ABI[1].format, 'chimpbench-hero-chimp');
+  assert.equal(HERO_ABI[2].boneCount, BONE_COUNT); assert.equal(HERO_ABI[2].format, 'chimpbench-chimp-family');
+  assert.equal(heroAbi({ version: 1 }), HERO_ABI[1]); assert.equal(heroAbi({ version: 2 }), HERO_ABI[2]);
+  for (const v of [0, 3, '1', undefined, null, 1.5]) assert.equal(heroAbi({ version: v }), null, `version ${String(v)}`);
+  assert.equal(heroAbi(undefined), null);
+  // The committed file says ABI 1 and 31 bones, names no bone past 30, and is accepted on the 33-bone skeleton.
+  const json = file.subarray(20, 20 + file.readUInt32LE(12)).toString('utf8');
+  assert.ok(json.includes('"format":"chimpbench-hero-chimp","version":1,"boneCount":31'), 'the file names its ABI');
+  let top = 0;
+  for (const b of asset.getAttribute('aSkinIndex').array as Uint8Array) if (b > top) top = b;
+  assert.ok(top <= 30, `highest joint ${top}`);
+  assert.deepEqual(validateHeroGeometry(asset, EXTRAS, file.byteLength), []);
+  assert.match(validateHeroGeometry(asset, EXTRAS, HERO_ABI[1].maxBytes + 1).join(), /bytes, over the 4194304 of ABI 1/);
+  assert.match(validateHeroGeometry(asset, { ...EXTRAS, version: 3 }).join(), /version 3 is not a hero ABI \(1, 2\)/);
+  assert.match(validateHeroGeometry(asset, undefined).join(), /version undefined is not a hero ABI/);
+  // An ABI 2 header: the row layout and the channel list are part of the contract, in order.
+  const v2 = { ...EXTRAS, format: HERO_ABI[2].format, version: 2, boneCount: HERO_ABI[2].boneCount, rowAbi: ROW_ABI, facs: [...FACS_NAMES] };
+  const header = (extras: Record<string, unknown>) => validateHeroGeometry(asset, extras).join('; ');
+  const ABI = /row ABI|expression channels|format|built for/;
+  assert.doesNotMatch(header(v2), ABI, 'a matching header raises no ABI problem');
+  assert.match(header({ ...v2, rowAbi: ROW_ABI - 1 }), /row ABI 1 is not 2/);
+  assert.match(header({ ...v2, rowAbi: undefined }), /row ABI undefined is not 2/);
+  const swapped = [...FACS_NAMES]; [swapped[1], swapped[2]] = [swapped[2], swapped[1]];
+  for (const [what, facs] of [['reordered', swapped], ['short', FACS_NAMES.slice(0, 27)], ['long', [...FACS_NAMES, 'reserved']], ['missing', undefined], ['not a list', 'AU01_02_browRaise']] as const) {
+    assert.match(header({ ...v2, facs }), /expression channels differ from rig\.ts FACS_NAMES/, what);
+  }
+  assert.match(header({ ...v2, boneCount: 31 }), /built for 31 bones, ABI 2 has 33/);
+  assert.match(header({ ...v2, format: HERO_FORMAT }), /format chimpbench-hero-chimp is not chimpbench-chimp-family/);
+  // Held to ABI 2's limits: this body has more vertices than an ABI 2 body may.
+  assert.match(header(v2), /vertices, outside 20000\.\.28000/);
+});
+
+test('GR-4: a truncated asset resolves null like any other the loader cannot draw, and nothing is logged', async () => {
+  const logged: unknown[] = [];
+  const saved = { error: console.error, warn: console.warn, log: console.log };
+  console.error = console.warn = console.log = (...a: unknown[]) => { logged.push(a); };
+  const reasons: string[] = [];
+  try {
+    for (const length of [0, 11, 20, 1024, file.byteLength >> 1, file.byteLength - 4]) {
+      const cut = file.subarray(0, length);
+      const body = cut.buffer.slice(cut.byteOffset, cut.byteOffset + cut.byteLength) as ArrayBuffer;
+      assert.equal(await loadHeroChimpAsset({ fetch: ok(body), onFail: r => { reasons.push(r); } }), null, `${length} of ${file.byteLength} bytes`);
+    }
+  } finally { Object.assign(console, saved); }
+  assert.deepEqual(logged, [], 'nothing logged');
+  assert.equal(reasons.length, 6);
 });
