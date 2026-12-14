@@ -403,7 +403,7 @@ export function rainSlope(atlas: T.Texture, u: SharedUniforms, q: V2) {
   })();
 }
 
-function hexTile(q: V2) {
+function hexTile(q: V2, footprintDx: V2, footprintDy: V2) {
   const sk = vec2(q.x,q.y.mul(1.15470054).sub(q.x.mul(.57735027))).mul(3.4641016);
   const t = sk.fract(), z = t.x.add(t.y).oneMinus(), s = z.lessThanEqual(0).select(float(1),float(0)), sign = s.mul(2).sub(1);
   const w = vec3(z.negate().mul(sign),s.sub(t.y.mul(sign)),s.sub(t.x.mul(sign))).max(0).pow(5);
@@ -413,15 +413,17 @@ function hexTile(q: V2) {
     return vec2(x.dot(vec2(127.1,311.7)),x.dot(vec2(269.5,183.3))).sin().mul(43758.5453).fract();
   };
   const x = hash(vec2(s)), y = hash(vec2(s,s.oneMinus())), z0 = hash(vec2(s.oneMinus(),s));
-  const dx = dFdx(q).mul(2), dy = dFdy(q).mul(2);
+  // Reuse the footprint gradients evaluated before the nonuniform fine-detail branch.
+  const dx = footprintDx.mul(2), dy = footprintDy.mul(2);
   return (map: T.Texture, p: V2) => texture(map,p.add(x)).grad(dx,dy).mul(a.x)
     .add(texture(map,p.add(y)).grad(dx,dy).mul(a.y)).add(texture(map,p.add(z0)).grad(dx,dy).mul(a.z));
 }
 
 function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms) {
   const p = positionWorld, ray = cameraPosition.sub(p), dist = ray.length(), n = normalWorldGeometry;
-  const gd = groundAt(u,p.xz), q = p.xz.div(LITTER_TILE), hex = hexTile(q);
+  const gd = groundAt(u,p.xz), q = p.xz.div(LITTER_TILE);
   const dx = dFdx(q), dy = dFdy(q);
+  const hex = hexTile(q,dx,dy);
   const major = dx.dot(dx).max(dy.dot(dy)).sqrt().max(1e-8);
   const footprint = dx.x.mul(dy.y).sub(dx.y.mul(dy.x)).abs().mul((o.albedo.image as { width: number }).width).div(major);
   const fine = smoothstep(12,28,footprint).oneMinus();
@@ -661,7 +663,9 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const radial = p.sub(v.crown.xyz).div(v.radius);
       const shellDepth = varying(radial.mul(vec3(1,1.4,1)).length());
       shell = smoothstep(.25,1,shellDepth).mul(.62).add(.38);
-      n = varying(mix(normalWorldGeometry,radial.add(vec3(0,.35,0)).normalize(),.82).normalize()).normalize();
+      const shifted = radial.add(vec3(0,.35,0));
+      const outward = shifted.dot(shifted).greaterThan(1e-12).select(shifted,normalWorldGeometry).normalize();
+      n = varying(mix(normalWorldGeometry,outward,.82).normalize()).normalize();
       macroNormal = n;
       if (o.crop) {
         // Match vegetation.ts: one crop texel per clump, stronger on the
@@ -705,7 +709,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const rim = mix(vec3(back.add(wrap)),transmitted,uniform(u.uBiome.value).x);
       leafLight = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(rim).mul(shell).mul(light.y.max(0)).mul(perspective);
       const beads = texture(u.uNoise.value,coord.mul(12)).b;
-      const glint = light.add(view).normalize().dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
+      const half = light.add(view);
+      // Opposing directions have no half-vector and should produce no glint.
+      const h = half.dot(half).greaterThan(1e-12).select(half,n.negate()).normalize();
+      const glint = h.dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
       leafLight = leafLight.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
     }
     if (o.fade === 'wood') {

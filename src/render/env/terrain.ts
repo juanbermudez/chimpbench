@@ -909,7 +909,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       const u = pos[(Math.max(0, r - 1) * row + c) * 3 + 1], d = pos[(Math.min(row - 1, r + 1) * row + c) * 3 + 1];
       const nx = l - rr, nz = u - d, ny = 2, len = Math.hypot(nx, ny, nz);
       nrm[i * 3] = nx / len; nrm[i * 3 + 1] = ny / len; nrm[i * 3 + 2] = nz / len;
-      if ((i & 4095) === 4095) yield;
+      if ((i & 2047) === 2047) yield;
     }
     groundGeometry = owner.own(new THREE.BufferGeometry());
     groundGeometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
