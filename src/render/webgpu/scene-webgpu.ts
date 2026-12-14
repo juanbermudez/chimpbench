@@ -540,7 +540,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // A batch is one range over many frames: the start of its first frame to the end of its last.
     let batchFirst = -1, batchLast = -1, batchStart = NaN, batchEnd = NaN;
     // The probe's record: every frame that comes back while it is open, by serial. The HUD's ring forgets after 240.
-    type GpuLog = { from: number; serial: number[]; tier: string[]; kind: string[]; ms: number[]; busy: number[]; cpu: number[]; scopes: number[][]; opened: number; dropped: number };
+    type GpuLog = { from: number; to: number; serial: number[]; tier: string[]; kind: string[]; ms: number[]; busy: number[]; cpu: number[]; scopes: number[][]; opened: number; dropped: number };
     let log: GpuLog | null = null;
     function collectTimes() {
       const n = timer.drain(drained);
@@ -555,7 +555,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         if (timeCount < FRAME_TIMER_RING) timeCount++; else timeHead = (timeHead + 1) % FRAME_TIMER_RING;
         times.serial[w] = id; times.ms[w] = drained.ms[i]; times.busy[w] = drained.busy[i]; timeCpu[w] = cpu;
         for (let j = 0; j < SCOPES; j++) times.scopes[w * SCOPES + j] = drained.scopes[i * SCOPES + j];
-        if (log && id >= log.from) {
+        if (log && id >= log.from && id <= log.to) {
           log.serial.push(id); log.tier.push(TIERS[known ? sentTier[at] : 0]); log.kind.push(FRAME_KINDS[kind]);
           log.ms.push(drained.ms[i]); log.busy.push(drained.busy[i]); log.cpu.push(cpu);
           for (let j = 0; j < SCOPES; j++) log.scopes[j].push(drained.scopes[i * SCOPES + j]);
@@ -589,22 +589,29 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         scopes: Object.fromEntries(TIMER_SCOPES.map((name, j) => [name, stat(scopes[j])])) };
     }
     /**
-     * Probe: keeps every frame handed over between start() and stop(), by serial, with its tier and kind. stop()
-     * waits for the frames still on the GPU. `opened` counts the timed frames handed over meanwhile and `dropped` the
-     * ones the timer lost, so what is missing is told apart from what was measured.
+     * Probe: keeps every frame handed over between start() and stop(), by serial, with its tier and kind. The record
+     * closes at the serial stop() is called on: stop() then waits for the frames still on the GPU, and a frame the
+     * app hands over during that wait is no part of the record, neither counted nor kept. `opened` counts the timed
+     * frames of the record and `dropped` the ones the timer lost, so what is missing is told apart from what was
+     * measured.
      */
     const gpuLog = {
       start() {
         collectTimes();
-        log = { from: serial + 1, serial: [], tier: [], kind: [], ms: [], busy: [], cpu: [], scopes: TIMER_SCOPES.map(() => []), opened: 0, dropped: timer.dropped };
+        log = { from: serial + 1, to: Infinity, serial: [], tier: [], kind: [], ms: [], busy: [], cpu: [], scopes: TIMER_SCOPES.map(() => []), opened: 0, dropped: timer.dropped };
       },
       async stop() {
         const done = log;
         if (!done || !device) return null;
+        done.to = serial;
         await device.queue.onSubmittedWorkDone();
-        await new Promise(resolve => setTimeout(resolve, 30));
-        collectTimes();
-        log = null;
+        // The readbacks land a little after the work they read: until every frame of the record is accounted for.
+        for (let waits = 0; waits < 25; waits++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+          collectTimes();
+          if (done.serial.length + timer.dropped - done.dropped >= done.opened) break;
+        }
+        if (log === done) log = null;
         return { status: timer.status, opened: done.opened, timed: done.serial.length, dropped: timer.dropped - done.dropped,
           serial: done.serial, tier: done.tier, kind: done.kind, ms: done.ms, busy: done.busy, cpu: done.cpu,
           scopes: Object.fromEntries(TIMER_SCOPES.map((name, j) => [name, done.scopes[j]])) };
@@ -683,7 +690,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     function present(reset: boolean, kind: number, timed = true) {
       const at = serial % SENT, started = performance.now();
       sentSerial[at] = serial; sentKind[at] = kind; sentTier[at] = smooth ? 3 : quality === 'high' ? 0 : quality === 'medium' ? 1 : 2;
-      if (timed) { timer.begin(serial); timing = serial; if (log && kind !== BATCH && timer.supported) log.opened++; }
+      if (timed) { timer.begin(serial); timing = serial; if (log && serial <= log.to && kind !== BATCH && timer.supported) log.opened++; }
       try {
         // 2 Before draw.
         passes.compute(renderer!, envFrame, poses);
