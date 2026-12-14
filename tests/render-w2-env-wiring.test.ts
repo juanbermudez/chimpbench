@@ -1,0 +1,642 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as T from 'three/webgpu';
+import { pmremTexture } from 'three/tsl';
+import { createWorld } from '../src/simulation';
+import { createCuller } from '../src/render/env/cells';
+import { createOccluderTable } from '../src/render/env/occluders';
+import {
+  Owner, biomeEffects, createEnvState, createNoiseTexture, createSharedUniforms,
+  patchMaterial, readEnvironment, type EnvFrame as LegacyEnvFrame,
+} from '../src/render/env/shared';
+import { brokenLogGeometry, createGroundMaterial, createRockGeometry, createTerrain } from '../src/render/env/terrain';
+import { createVegetation, vegetationFromTextures } from '../src/render/env/vegetation';
+import { createWater } from '../src/render/env/water';
+import type { EnvWindow } from '../src/render/env/field-env';
+import type { KineticSnapshot, SupportLoads } from '../src/render/env/env-contract';
+import { Reservations, type EnvLedger } from '../src/render/env/gpu-resources';
+import { createEnvPasses, type EnvFrame, type EnvTargets } from '../src/render/webgpu/env-passes';
+import {
+  classifyShadowCaster, createSceneCasterDrawer, createSceneEnvOutputs,
+  hasValidPrepassTargets, syncSceneDepthTargetSize,
+} from '../src/render/webgpu/scene-webgpu';
+import { SPECULAR_AA_MOST, safeSurfaceNormal, specularAARoughness } from '../src/render/webgpu/tsl-specular-aa';
+import {
+  SKY_PMREM_BYTES, SKY_PMREM_HEIGHT, SKY_PMREM_WIDTH,
+  buildSkyPmremGeometry, createWebGPUSky, probeDue,
+} from '../src/render/webgpu/webgpu-sky';
+import { createGpuLedger, LEDGER_CAP } from '../src/render/webgpu/ledger';
+import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
+
+function installCanvasStub() {
+  const g = globalThis as unknown as { document?: unknown };
+  if (g.document) return;
+  g.document = {
+    createElement() {
+      return {
+        width: 64, height: 64, style: {},
+        getContext() {
+          return {
+            createRadialGradient() { return { addColorStop() {} }; },
+            fillRect() {}, clearRect() {}, beginPath() {}, arc() {}, fill() {}, stroke() {},
+            moveTo() {}, lineTo() {}, closePath() {}, save() {}, restore() {}, translate() {}, rotate() {}, scale() {},
+            getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+            putImageData() {},
+            createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+          };
+        },
+      };
+    },
+  };
+}
+
+function makeLinearMap(owner: Owner, name: string, size = 8): T.DataTexture {
+  const tex = owner.own(new T.DataTexture(new Uint8Array(size * size * 4).fill(128), size, size, T.RGBAFormat));
+  tex.name = name;
+  tex.minFilter = T.LinearMipmapLinearFilter;
+  tex.magFilter = T.LinearFilter;
+  tex.wrapS = tex.wrapT = T.RepeatWrapping;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function makeWindow(world: ReturnType<typeof createWorld>, u: ReturnType<typeof createSharedUniforms>): EnvWindow {
+  const owner = new Owner();
+  const occ = createOccluderTable();
+  const culler = owner.own(createCuller());
+  culler.enabled = false;
+  const litterAlbedo = makeLinearMap(owner, 'litterAlbedo');
+  const litterNormal = makeLinearMap(owner, 'litterNormal');
+  const rainAtlas = makeLinearMap(owner, 'rainAtlas');
+  const waterSlopes = makeLinearMap(owner, 'waterSlopes');
+  const groundMaterial = createGroundMaterial(u, owner, { albedo: litterAlbedo, normal: litterNormal, mean: new T.Vector4(0.2, 0.18, 0.12, 0.5) }, rainAtlas);
+  const farMaterial = owner.own(new T.MeshStandardMaterial({ color: 0x3a5228, roughness: 0.9 }));
+  patchMaterial(farMaterial, u, { ring: false, cloud: true, wet: 0.6 });
+  const rockMaterial = owner.own(new T.MeshStandardMaterial({ color: 0x777770, roughness: 0.9 }));
+  patchMaterial(rockMaterial, u, { cloud: true, wet: 1, moss: 0.22, forestAO: true, stone: true, fade: 'wood' });
+  const logMaterial = owner.own(new T.MeshStandardMaterial({ color: 0x6b5842, roughness: 0.92, map: makeLinearMap(owner, 'logMap'), normalMap: makeLinearMap(owner, 'logNorm') }));
+  patchMaterial(logMaterial, u, { cloud: true, wet: 1, moss: 0.55, log: true, forestAO: true, fade: 'wood' });
+  const terrain = createTerrain(world, u, owner, occ, culler, {
+    kit: {
+      groundMaterial, farMaterial,
+      rockGeometry: owner.own(createRockGeometry(48)), rockMaterial,
+      logGeometry: owner.own(brokenLogGeometry(127)), logMaterial,
+      rockDepth: owner.own(new T.MeshDepthMaterial()), logDepth: owner.own(new T.MeshDepthMaterial()),
+      rainAtlas, waterSlopes,
+    },
+  });
+  const kit = vegetationFromTextures(48, u, owner, false, {
+    atlas: makeLinearMap(owner, 'leafAtlas'),
+    leafDetail: makeLinearMap(owner, 'leafDetail'),
+    bark: makeLinearMap(owner, 'bark'),
+    barkNormal: makeLinearMap(owner, 'barkNorm'),
+  });
+  const vegetation = createVegetation(world, terrain, u, owner, occ, culler, { kit });
+  const water = createWater(terrain, u, owner);
+  return { owner, terrain, vegetation, water, occ, culler, origin: [0, 0] };
+}
+
+function makeReversedCamera(perspective = true): T.PerspectiveCamera | T.OrthographicCamera {
+  const cam = perspective
+    ? new T.PerspectiveCamera(42, 1.6, 0.4, 9000)
+    : new T.OrthographicCamera(-48, 48, 30, -30, 0.4, 9000);
+  const c = cam as T.Camera & { coordinateSystem: number; _reversedDepth?: boolean };
+  c.coordinateSystem = T.WebGPUCoordinateSystem;
+  c._reversedDepth = true;
+  cam.updateProjectionMatrix();
+  if (perspective) cam.position.set(0, 8, 16);
+  else cam.position.set(0, 148, 196);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld();
+  return cam;
+}
+
+/** Strict WGSL branch-local derivative check across all if/else blocks in a fragment shader. */
+function assertNoBranchLocalDerivatives(fragment: string, label: string) {
+  let depth = 0;
+  for (const raw of fragment.split('\n')) {
+    const line = raw.trim();
+    if (/^(?:if\s*\(|}\s*else(?:\s+if\s*\([^)]*\))?\s*\{|else\s*\{)/.test(line) && line.endsWith('{')) {
+      if (!line.startsWith('}')) depth++;
+    }
+    if (depth > 0 && /\b(?:dpdx|dpdy|fwidth)\s*\(/.test(line)) {
+      assert.fail(`${label}: branch-local derivative at depth ${depth}: ${line}`);
+    }
+    if (depth > 0 && line.startsWith('}') && !line.endsWith('{')) depth = Math.max(0, depth - 1);
+  }
+}
+
+test('W2-ENV 1: scene-webgpu prepass MRT wiring, depthTexture size sync, GTAO positive/negative fixtures & throw recovery', t => {
+  installCanvasStub();
+  const sb = createShaderBuilder();
+  t.after(() => sb.dispose());
+  const owner = new Owner();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const win = makeWindow(world, u);
+  owner.own(win.owner);
+
+  const outputs = createSceneEnvOutputs();
+  assert.equal(typeof outputs.sceneOutputs, 'function');
+  assert.equal(typeof outputs.prepassOutputs, 'function');
+
+  const bridge = createEnvPasses({ scene, world, uniforms: u, smooth: false, ...outputs });
+  t.after(() => { bridge.dispose(); owner.dispose(); });
+  assert.equal(bridge.setTier(false), true);
+  bridge.mount(win, 1);
+
+  // Reproduce scene-webgpu's exact 1x1 sceneRT creation + setSize(1920, 1200) resize path!
+  const sceneRT = owner.own(new T.RenderTarget(1, 1, {
+    count: 2, type: T.HalfFloatType, depthBuffer: true, stencilBuffer: false, samples: 0, generateMipmaps: false,
+  }));
+  sceneRT.depthTexture = owner.own(new T.DepthTexture(1, 1, T.FloatType));
+  sceneRT.textures[0].name = 'output';
+  sceneRT.textures[1].name = 'motionDepth';
+  const targets: EnvTargets = { output: sceneRT.textures[0], motionDepth: sceneRT.textures[1], depth: sceneRT.depthTexture, hiZ: [] };
+
+  sceneRT.setSize(1920, 1200);
+  // Before syncSceneDepthTargetSize, Three r186 leaves depthTexture.image at 1x1.
+  assert.equal(hasValidPrepassTargets(targets, sceneRT, 1920, 1200, false), false);
+  syncSceneDepthTargetSize(sceneRT, 1920, 1200);
+  assert.equal(hasValidPrepassTargets(targets, sceneRT, 1920, 1200, false), true);
+  assert.equal(hasValidPrepassTargets(targets, sceneRT, 1920, 1200, true), false, 'held target rejected');
+  const slot0AsMotion: EnvTargets = { output: sceneRT.textures[0], motionDepth: sceneRT.textures[0], depth: sceneRT.depthTexture, hiZ: [] };
+  assert.equal(hasValidPrepassTargets(slot0AsMotion, sceneRT, 1920, 1200, false), false, 'slot 0 as motionDepth rejected');
+
+  // Add a layer-1 creature shadow proxy (matching scene-webgpu's chimps-shadow) to verify caster filtering.
+  const chimpShadow = new T.Mesh(owner.own(new T.BoxGeometry()), owner.own(new T.MeshBasicNodeMaterial()));
+  chimpShadow.name = 'chimps-shadow';
+  chimpShadow.castShadow = true;
+  chimpShadow.layers.set(1);
+  scene.add(chimpShadow);
+  t.after(() => scene.remove(chimpShadow));
+
+  const realReversed = sb.renderer;
+  const callerMRT = realReversed.getMRT();
+  let curRT: T.RenderTarget | null = sceneRT;
+  let curMRT: T.MRTNode | null = callerMRT;
+  let curRenderObj: ((...args: unknown[]) => void) | null = null;
+  let throwOnPrepass = false;
+  let computeCount = 0;
+  let computeSawAttached = false;
+  const passLog: { target: string; clearDepth: boolean; physClear: number; drewStatic: boolean; drewChimp: boolean }[] = [];
+
+  const mockGpu = {
+    reversedDepthBuffer: true,
+    autoClear: true, autoClearColor: true, autoClearDepth: true, autoClearStencil: true,
+    shadowMap: { enabled: true },
+    getRenderTarget: () => curRT,
+    setRenderTarget(r: T.RenderTarget | null) { curRT = r; },
+    getMRT: () => curMRT,
+    setMRT(m: T.MRTNode | null) { curMRT = m; },
+    getClearDepth: () => realReversed.getClearDepth(),
+    setClearDepth(v: number) { realReversed.setClearDepth(v); },
+    getRenderObjectFunction: () => curRenderObj,
+    setRenderObjectFunction(fn: ((...args: unknown[]) => void) | null) { curRenderObj = fn; },
+    renderObject(obj: T.Object3D) {
+      const entry = passLog[passLog.length - 1];
+      if (!entry) return;
+      if (obj === chimpShadow) entry.drewChimp = true;
+      if (classifyShadowCaster(obj) === 'static') entry.drewStatic = true;
+    },
+    render(sc: T.Scene, cam: T.Camera) {
+      const targetName = curRT === sceneRT ? 'prepass' : (curRT?.depthTexture?.name ?? 'other');
+      if (throwOnPrepass && targetName === 'prepass') throw new Error('Prepass boom');
+      passLog.push({
+        target: targetName,
+        clearDepth: mockGpu.autoClear && mockGpu.autoClearDepth,
+        physClear: realReversed.getClearDepth(),
+        drewStatic: false,
+        drewChimp: false,
+      });
+      if (curRenderObj) {
+        sc.traverseVisible(o => {
+          if (o instanceof T.Mesh && cam.layers.test(o.layers)) {
+            curRenderObj!(o, sc, cam, o.geometry, o.material, null, null, null, 0);
+          }
+        });
+      }
+    },
+    copyTextureToTexture() {},
+    compute(nodes: T.ComputeNode | T.ComputeNode[]) {
+      if (curRT !== null || curMRT !== null) computeSawAttached = true;
+      computeCount += Array.isArray(nodes) ? nodes.length : 1;
+    },
+  };
+  const gpu = mockGpu as unknown as T.WebGPURenderer;
+  const drawCasters = createSceneCasterDrawer(scene, () => mockGpu);
+
+  const camera = makeReversedCamera(true);
+  const env = createEnvState();
+  readEnvironment(world, env, 1 / 60, 1, true);
+  const vp = camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse);
+  const emptyRows = { count: 0, data: new Float32Array(0) };
+  const loads: SupportLoads = { serial: 0, count: 0, ids: new Int32Array(0), values: new Float32Array(0) };
+  const poses: KineticSnapshot = { serial: 0, count: 0, rows: [], wakes: emptyRows, water: emptyRows, bursts: emptyRows };
+
+  const runFrame = (serial: number, rtArg: EnvTargets, cam: T.Camera = camera, cut = false) => {
+    passLog.length = 0;
+    computeCount = 0;
+    computeSawAttached = false;
+    const frame: EnvFrame = {
+      serial, epoch: 1, win, camera: cam, env, prevVP: vp, currVP: vp, dt: 1 / 60, elapsed: serial / 60, simRate: 1,
+      focusX: 0, focusZ: 0, width: 1920, height: 1200, smooth: false, farRTS: false, reducedMotion: false,
+      cut, resetHistory: cut,
+    };
+    (loads as { serial: number }).serial = serial;
+    (poses as { serial: number }).serial = serial;
+    bridge.begin(frame, loads);
+    bridge.compute(gpu, frame, poses);
+    bridge.shadows(gpu, frame, drawCasters);
+    bridge.lighting(gpu, frame, rtArg);
+    bridge.afterOpaque(gpu, frame, rtArg);
+    bridge.finish(serial);
+  };
+
+  // Positive fixture: valid 2-slot MRT prepass enables GTAO (3 kernels) + SH (3 init) + Fog (2) = 8 on first cut frame,
+  // and 7 on steady frames; C1 static excludes chimps-shadow, C1 dynamic loads static depth (clearDepth === false) and draws chimps-shadow.
+  runFrame(1, targets, camera, true);
+  assert.equal(computeCount, 8, 'first valid High frame runs GTAO(3) + SH(3) + Fog(2) = 8');
+  assert.equal(computeSawAttached, false, 'compute runs with RT === null and MRT === null');
+  assert.equal(curRT, sceneRT, 'caller RT restored');
+  assert.equal(curMRT, callerMRT, 'caller MRT restored');
+  assert.equal(passLog.length, 5, 'C0 + C1 static + C1 dynamic + C2 + prepass (zero double-draw from drawCasters)');
+  assert.equal(passLog[0].physClear, 0, 'C0 reversed physical clear depth = 0');
+  assert.equal(passLog[1].drewStatic, true); assert.equal(passLog[1].drewChimp, false, 'C1 static excludes layer-1 chimp');
+  assert.equal(passLog[2].clearDepth, false, 'C1 dynamic load-only preserves static depth');
+  assert.equal(passLog[2].drewChimp, true); assert.equal(passLog[2].drewStatic, false, 'C1 dynamic draws chimp only');
+  assert.equal(passLog[4].target, 'prepass');
+
+  // Negative 1: motionDepth === slot 0 -> 0 GTAO kernels (SH(2) + Fog(2) = 4), no throw.
+  runFrame(2, slot0AsMotion);
+  assert.equal(computeCount, 4, 'slot 0 as motionDepth disables GTAO (0 GTAO kernels)');
+  assert.equal(computeSawAttached, false);
+
+  // Negative 2: wrong/mismatched depth size -> 0 GTAO kernels.
+  syncSceneDepthTargetSize(sceneRT, 1441, 900);
+  runFrame(3, targets);
+  assert.equal(computeCount, 4, 'wrong depth size disables GTAO');
+  syncSceneDepthTargetSize(sceneRT, 1920, 1200);
+
+  // Negative 3: 0 writers (camera on unused layer 5) -> 0 GTAO kernels.
+  const emptyCam = camera.clone();
+  emptyCam.layers.set(5);
+  runFrame(4, targets, emptyCam);
+  assert.equal(computeCount, 4, '0 writers disables GTAO');
+
+  // Negative 4: throw inside prepass restores materials, RT, MRT, and does NOT corrupt frame 6!
+  const groundMesh = scene.getObjectByName('ground') as T.Mesh;
+  const origGroundMat = groundMesh.material;
+  throwOnPrepass = true;
+  assert.throws(() => runFrame(5, targets), /Prepass boom/);
+  throwOnPrepass = false;
+  assert.equal(groundMesh.material, origGroundMat, 'prepass throw restores color materials');
+  assert.equal(curRT, sceneRT, 'prepass throw restores caller RT');
+  assert.equal(curMRT, callerMRT, 'prepass throw restores caller MRT');
+
+  // Subsequent valid frame recovers cleanly and runs all 3 GTAO kernels!
+  runFrame(6, targets);
+  assert.equal(computeCount, 7, 'subsequent valid frame recovers and runs GTAO(3) + SH(2) + Fog(2) = 7');
+
+  // Standalone createSceneCasterDrawer (no isShadowPassMaterial override): filters static/dynamic, load-only, restores state on throw.
+  const shadowCam = new T.OrthographicCamera(-10, 10, 10, -10, 0.1, 100);
+  shadowCam.layers.set(2);
+  const directDrawer = createSceneCasterDrawer(scene, () => mockGpu, () => shadowCam);
+  const dummyShadowRT = owner.own(new T.RenderTarget(64, 64, { count: 0, depthBuffer: true }));
+  curRT = dummyShadowRT;
+  passLog.length = 0;
+  mockGpu.autoClear = true;
+  mockGpu.autoClearDepth = true;
+  assert.equal(directDrawer(1, 'static'), true);
+  assert.equal(passLog[0].clearDepth, false, 'direct drawer never clears restored C1 depth');
+  assert.equal(passLog[0].drewStatic, true);
+  assert.equal(passLog[0].drewChimp, false);
+  assert.equal(shadowCam.layers.mask, 1 << 2, 'shadow camera layers restored');
+  assert.equal(mockGpu.autoClear, true);
+  assert.equal(mockGpu.autoClearDepth, true);
+
+  passLog.length = 0;
+  assert.equal(directDrawer(1, 'dynamic'), true);
+  assert.equal(passLog[0].clearDepth, false);
+  assert.equal(passLog[0].drewChimp, true);
+  assert.equal(passLog[0].drewStatic, false);
+});
+
+test('W2-ENV 2: MIT SpecAA + tslSafeSurfaceNormal in tsl-env (<= 6 frag samplers, <= 1 vert sampler, 0 branch-local derivatives, 0 NaN)', t => {
+  installCanvasStub();
+  assert.equal(T.REVISION, '186');
+  assert.equal(SPECULAR_AA_MOST, 0.18);
+  assert.deepEqual(safeSurfaceNormal([0, 0, 0], [0, 0, 0]), [0, 1, 0]);
+  assert.deepEqual(safeSurfaceNormal([1e-8, 0, 0], [0, 0, 2]), [0, 0, 1]);
+  assert.ok(Math.abs(specularAARoughness(10, 0.25) ** 4 - (0.25 ** 4 + 0.18)) < 1e-12);
+
+  const sb = createShaderBuilder();
+  t.after(() => sb.dispose());
+
+  for (const smooth of [false, true]) {
+    const tier = smooth ? 'smooth' : 'high';
+    const owner = new Owner();
+    const world = createWorld(48);
+    const scene = new T.Scene();
+    const pmremRT = owner.own(new T.RenderTarget(SKY_PMREM_WIDTH, SKY_PMREM_HEIGHT, { type: T.HalfFloatType, depthBuffer: false, generateMipmaps: false }));
+    Object.assign(pmremRT.texture, { mapping: T.CubeUVReflectionMapping, name: 'PMREM.cubeUv', isPMREMTexture: true });
+    scene.environment = pmremRT.texture;
+    scene.environmentNode = pmremTexture(pmremRT.texture);
+
+    const noise = owner.own(createNoiseTexture(48));
+    const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+    const win = makeWindow(world, u);
+    owner.own(win.owner);
+    const bridge = createEnvPasses({ scene, world, uniforms: u, smooth, ...createSceneEnvOutputs() });
+    t.after(() => { bridge.dispose(); owner.dispose(); });
+    assert.equal(bridge.setTier(smooth), true);
+    bridge.mount(win, 1);
+
+    const perspCam = makeReversedCamera(true);
+    const orthoCam = makeReversedCamera(false);
+    const lights: T.Light[] = [];
+    scene.traverse(o => { if ((o as T.Light).isLight) lights.push(o as T.Light); });
+    const lightsNode = new T.LightsNode().setLights(lights);
+
+    const buildMesh = (mesh: T.Mesh, cam: T.Camera) => {
+      const builder = new T.WGSLNodeBuilder(mesh, sb.renderer) as unknown as {
+        scene: T.Scene; material: T.Material; camera: T.Camera; context: { material: T.Material };
+        lightsNode: T.LightsNode; environmentNode: T.Node | null; fogNode: T.Node | null;
+        build(): void; vertexShader: string; fragmentShader: string;
+      };
+      builder.scene = scene;
+      builder.material = mesh.material as T.Material;
+      builder.camera = cam;
+      builder.context.material = mesh.material as T.Material;
+      builder.lightsNode = lightsNode;
+      builder.environmentNode = scene.environmentNode ?? null;
+      builder.fogNode = scene.fogNode ?? null;
+      builder.build();
+      return { vertex: builder.vertexShader, fragment: builder.fragmentShader };
+    };
+
+    const names = ['ground', 'rocks', 'logs', 'boles', 'trunks', 'lianas', 'crowns-0', 'shrubs', 'ferns', 'far-canopy', 'river', 'sky'];
+    for (const name of names) {
+      const mesh = scene.getObjectByName(name) as T.Mesh | undefined;
+      assert.ok(mesh, `${tier}: missing mesh ${name}`);
+      for (const [camLabel, cam] of [['persp', perspCam], ['ortho', orthoCam]] as const) {
+        const shader = buildMesh(mesh, cam);
+        const label = `${tier}/${camLabel}/${name}`;
+        assert.doesNotMatch(shader.vertex, /\b(?:undefined|NaN)\b/, `${label} vertex NaN/undefined`);
+        assert.doesNotMatch(shader.fragment, /\b(?:undefined|NaN)\b/, `${label} fragment NaN/undefined`);
+        assert.deepEqual(reservedNames(shader.vertex), [], `${label} vertex reserved`);
+        assert.deepEqual(reservedNames(shader.fragment), [], `${label} fragment reserved`);
+
+        const v = stageBindings(shader.vertex), f = stageBindings(shader.fragment);
+        assert.ok(v.samplers <= 1, `${label} vertex samplers ${v.samplers} > 1`);
+        assert.ok(f.samplers <= 6, `${label} fragment samplers ${f.samplers} > 6`);
+        assert.ok(f.textures <= 16, `${label} fragment textures ${f.textures} > 16`);
+
+        if (name !== 'sky') {
+          assertNoBranchLocalDerivatives(shader.fragment, label);
+        }
+        if (name === 'ground' || name === 'rocks' || name === 'logs') {
+          assert.match(shader.fragment, /envSafeSurfaceNormal\(/, `${label} uses tslSafeSurfaceNormal`);
+          assert.match(shader.fragment, /\bdpdx\(/, `${label} uses tslSpecularAA dFdx`);
+          assert.match(shader.fragment, /\bdpdy\(/, `${label} uses tslSpecularAA dFdy`);
+          assert.match(shader.fragment, /\bfwidth\(/, `${label} uses tslSpecularAA depth-guard fwidth`);
+          assert.match(shader.fragment, /0\.18/, `${label} clamps variance at SPECULAR_AA_MOST (0.18)`);
+        }
+      }
+    }
+
+    // Verify all registered prepass materials also build with <= 6 samplers and 0 branch-local derivatives.
+    bridge.setPrepass(true);
+    const savedMrt = sb.renderer.getMRT();
+    sb.renderer.setMRT(null);
+    try {
+      scene.traverse(o => {
+        if (!(o instanceof T.Mesh) || o.userData.shadowOnly) return;
+        const mat = o.material as T.Material & { mrtNode?: unknown };
+        if (!mat || !mat.mrtNode || mat.transparent) return;
+        const shader = buildMesh(o, perspCam);
+        const f = stageBindings(shader.fragment), v = stageBindings(shader.vertex);
+        assert.ok(v.samplers <= 1 && f.samplers <= 6, `${tier} prepass ${o.name} samplers V:${v.samplers} F:${f.samplers}`);
+        assertNoBranchLocalDerivatives(shader.fragment, `${tier} prepass ${o.name}`);
+      });
+    } finally {
+      sb.renderer.setMRT(savedMrt);
+      bridge.setPrepass(false);
+    }
+  }
+});
+
+test('W2-ENV 3: single-pass CubeUV sky PMREM (1 draw call, 0 PMREMGenerator.fromScene, layout parity, adversarial weather/flash/ledger/dispose)', t => {
+  installCanvasStub();
+  const sb = createShaderBuilder();
+  t.after(() => sb.dispose());
+
+  // 1. Verify exact CubeUV layout round-trip against Three r186 PMREMNode + bilinearCubeUV on all 6 faces.
+  assert.equal(SKY_PMREM_WIDTH, 384);
+  assert.equal(SKY_PMREM_HEIGHT, 512);
+  assert.equal(SKY_PMREM_BYTES, 384 * 512 * 8 * 3);
+  const geom = buildSkyPmremGeometry();
+  t.after(() => geom.dispose());
+  const posAttr = geom.getAttribute('position') as T.BufferAttribute;
+  const dirAttr = geom.getAttribute('aDirection') as T.BufferAttribute;
+  const roughAttr = geom.getAttribute('aRoughness') as T.BufferAttribute;
+  assert.equal(posAttr.count, 10 * 6 * 6, '10 LODs x 6 faces x 6 vertices = 360');
+  assert.equal(dirAttr.count, 360);
+  assert.equal(roughAttr.count, 360);
+  // Check LOD 0 roughness === 0 and LOD 9 roughness === 1.
+  assert.equal(roughAttr.getX(0), 0);
+  assert.equal(roughAttr.getX(359), 1);
+  // Verify exact face center mapping for LOD 0 (first 36 verts): pixel (px, py) from PMREMNode(flip-Y) + bilinearCubeUV lands inside matching face quad!
+  for (const worldDir of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const) {
+    // PMREMNode flips Y for isRenderTargetTexture.
+    const d = [worldDir[0], -worldDir[1], worldDir[2]];
+    const ax = Math.abs(d[0]), ay = Math.abs(d[1]), az = Math.abs(d[2]);
+    let face = ax > az ? (ax > ay ? (d[0] > 0 ? 0 : 3) : (d[1] > 0 ? 1 : 4)) : (az > ay ? (d[2] > 0 ? 2 : 5) : (d[1] > 0 ? 1 : 4));
+    let px = 0.5 * 126 + 1, py = 0.5 * 126 + 1;
+    if (face > 2) { py += 128; face -= 3; }
+    px += face * 128;
+    const ndcX = (px / SKY_PMREM_WIDTH) * 2 - 1;
+    const ndcY = 1 - (py / SKY_PMREM_HEIGHT) * 2;
+    let matched = false;
+    for (let q = 0; q < 6; q++) {
+      const base = q * 6;
+      const minX = Math.min(posAttr.getX(base), posAttr.getX(base + 1));
+      const maxX = Math.max(posAttr.getX(base), posAttr.getX(base + 1));
+      const minY = Math.min(posAttr.getY(base), posAttr.getY(base + 2));
+      const maxY = Math.max(posAttr.getY(base), posAttr.getY(base + 2));
+      if (ndcX >= minX && ndcX <= maxX && ndcY >= minY && ndcY <= maxY) {
+        // Center direction is average of opposite corners (base and base + 2).
+        const cx = 0.5 * (dirAttr.getX(base) + dirAttr.getX(base + 2));
+        const cy = 0.5 * (dirAttr.getY(base) + dirAttr.getY(base + 2));
+        const cz = 0.5 * (dirAttr.getZ(base) + dirAttr.getZ(base + 2));
+        const len = Math.hypot(cx, cy, cz);
+        const err = Math.hypot(cx / len - worldDir[0], cy / len - worldDir[1], cz / len - worldDir[2]);
+        assert.ok(err < 1e-6, `CubeUV face mismatch for ${worldDir}: got [${cx}, ${cy}, ${cz}] err=${err}`);
+        matched = true;
+      }
+    }
+    assert.ok(matched, `No LOD 0 quad matched worldDir ${worldDir}`);
+  }
+
+  // 2. Verify PMREMGenerator.fromScene is NEVER called by webgpu-sky.ts!
+  const fromSceneSpy = t.mock.method(T.PMREMGenerator.prototype, 'fromScene', () => {
+    throw new Error('PMREMGenerator.fromScene must never be called by single-pass webgpu-sky');
+  });
+
+  const owner = new Owner();
+  const scene = new T.Scene();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const rows = new Reservations(ledger);
+  const sky = createWebGPUSky(scene, u, owner, rows, undefined, true);
+
+  // Compile sky.probe with real Three r186 WGSLNodeBuilder: 0 samplers, 0 textures, 0 branch-local derivatives, 0 NaN.
+  const probeCamera = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const probeScene = new T.Scene();
+  const savedMrt = sb.renderer.getMRT();
+  sb.renderer.setMRT(null);
+  try {
+    const probeWgsl = sb.build(sky.probe, probeScene, probeCamera);
+    assert.match(probeWgsl.fragment, /envSkyProbePrefilter\(/);
+    assert.match(probeWgsl.fragment, /envSkyProbeSample\(/);
+    assert.doesNotMatch(probeWgsl.vertex + probeWgsl.fragment, /\b(?:undefined|NaN)\b/);
+    assert.deepEqual(reservedNames(probeWgsl.vertex), []);
+    assert.deepEqual(reservedNames(probeWgsl.fragment), []);
+    assert.deepEqual(stageBindings(probeWgsl.vertex), { samplers: 0, textures: 0 });
+    assert.deepEqual(stageBindings(probeWgsl.fragment), { samplers: 0, textures: 0 });
+    assertNoBranchLocalDerivatives(probeWgsl.fragment, 'sky.probe');
+  } finally {
+    sb.renderer.setMRT(savedMrt);
+  }
+
+  // 3. Drive rapid day -> twilight -> night/moon -> storm -> overcast 1.0->0.0 -> lightning flash toggle!
+  const callerRT = owner.own(new T.RenderTarget(64, 64));
+  const callerMRT = savedMrt;
+  let curRT: T.RenderTarget | null = callerRT;
+  let curMRT: T.MRTNode | null = callerMRT;
+  let renderCalls = 0;
+  let throwRender = false;
+  const renderedTargets: (T.RenderTarget | null)[] = [];
+  const mockGpu = {
+    autoClear: false, autoClearColor: false, autoClearDepth: true, autoClearStencil: true,
+    shadowMap: { enabled: true },
+    getRenderTarget: () => curRT,
+    setRenderTarget(rt: T.RenderTarget | null) { curRT = rt; },
+    getMRT: () => curMRT,
+    setMRT(m: T.MRTNode | null) { curMRT = m; },
+    render(_sc: T.Scene, _cam: T.Camera) {
+      assert.equal(curMRT, null, 'sky PMREM pass must run with MRT === null');
+      assert.equal(mockGpu.shadowMap.enabled, false, 'shadowMap disabled during sky PMREM pass');
+      assert.equal(mockGpu.autoClear, true);
+      assert.equal(mockGpu.autoClearColor, true);
+      assert.equal(mockGpu.autoClearDepth, false);
+      if (throwRender) throw new Error('Sky render throw');
+      renderCalls++;
+      renderedTargets.push(curRT);
+    },
+  };
+  const gpu = mockGpu as unknown as T.WebGPURenderer;
+  const env = createEnvState();
+  const world = createWorld(48);
+  const frame: LegacyEnvFrame = {
+    dt: 1 / 60, elapsed: 0, camera: new T.PerspectiveCamera(), target: new T.Vector3(),
+    env, mode: 'close', quality: 'high', weatherLayer: true, pixelWorld: 0.01,
+  };
+
+  const stepSky = (hour: number, elapsed: number, cut: boolean, patch: Partial<typeof env> = {}) => {
+    (world as { hour: number }).hour = hour;
+    readEnvironment(world, env, 1, elapsed, true);
+    Object.assign(env, patch);
+    frame.elapsed = elapsed;
+    sky.update(frame, true);
+    const before = renderCalls;
+    sky.refresh(gpu, frame, cut);
+    assert.equal(curRT, callerRT, 'caller RT restored after refresh');
+    assert.equal(curMRT, callerMRT, 'caller MRT restored after refresh');
+    assert.equal(mockGpu.autoClear, false, 'caller autoClear restored');
+    assert.equal(mockGpu.shadowMap.enabled, true, 'caller shadowMap restored');
+    return renderCalls - before;
+  };
+
+  // First refresh (day): exactly 1 single-pass render call!
+  assert.equal(stepSky(12.5, 1.0, false, { cloud: 0.2, rain: 0, flash: 0 }), 1);
+  assert.equal(fromSceneSpy.mock.callCount(), 0);
+  const iblNode = scene.environmentNode;
+  const firstTex = scene.environment as T.Texture;
+  assert.ok(iblNode && firstTex);
+  assert.equal(firstTex.mapping, T.CubeUVReflectionMapping);
+  assert.equal(firstTex.type, T.HalfFloatType);
+  assert.equal(firstTex.colorSpace, T.LinearSRGBColorSpace);
+  assert.equal((firstTex as T.Texture & { isPMREMTexture?: boolean }).isPMREMTexture, true);
+  assert.equal(renderedTargets[0]!.width, SKY_PMREM_WIDTH);
+  assert.equal(renderedTargets[0]!.height, SKY_PMREM_HEIGHT);
+  assert.equal(renderedTargets[0]!.depthBuffer, false);
+  assert.equal(ledger.rows().get('env:sky-pmrem'), SKY_PMREM_BYTES);
+
+  // Cadence check: same state does NOT refresh (0 draws); rapid change < 0.5s without cut throttled (0 draws).
+  assert.equal(stepSky(12.5, 1.1, false, { cloud: 0.2, rain: 0, flash: 0 }), 0);
+  assert.equal(stepSky(12.5, 1.2, false, { cloud: 0.9, rain: 0, flash: 0 }), 0);
+  // Same change with cut=true OR elapsed >= 0.5s refreshes in strictly 1 pass and swaps spare/active while keeping iblNode stable!
+  assert.equal(stepSky(19.1, 1.25, true, { cloud: 0.3, rain: 0, flash: 0 }), 1, 'twilight cut');
+  assert.equal(scene.environmentNode, iblNode, 'ibl node identity stays stable across swaps');
+  assert.notEqual(scene.environment, firstTex, 'double-buffered swap publishes alternate target');
+
+  // Night + moon, overcast 1.0 -> 0.0, storm + real lightning strike toggle (0 -> >0 -> 0).
+  assert.equal(stepSky(22.0, 2.0, false, { cloud: 0.0, rain: 0, night: 1, moonLight: 0.9, weather: 'clear', lightningAt: -1 }), 1, 'moonlit night');
+  assert.equal(stepSky(14.0, 3.0, false, { cloud: 1.0, rain: 0.9, night: 0, weather: 'storm', lightningAt: -1 }), 1, 'storm overcast 1.0');
+  assert.equal(stepSky(14.0, 3.6, false, { cloud: 1.0, rain: 0.9, night: 0, weather: 'storm', lightningAt: 3.55 }), 1, 'lightning flash ON triggers refresh');
+  assert.ok((env.flash ?? 0) > 0, 'lightning strike raised env.flash');
+  assert.equal(stepSky(14.0, 4.8, false, { cloud: 1.0, rain: 0.9, night: 0, weather: 'storm', lightningAt: -1 }), 1, 'lightning flash OFF triggers refresh');
+  assert.equal(env.flash ?? 0, 0, 'lightning flash decayed back to 0');
+  assert.equal(stepSky(14.0, 5.5, false, { cloud: 0.0, rain: 0.0, night: 0, weather: 'clear', lightningAt: -1 }), 1, 'overcast 1.0 -> 0.0');
+
+  // Throw recovery inside render restores state and leaves refresh pending!
+  const beforeThrowTex = scene.environment;
+  throwRender = true;
+  assert.throws(() => stepSky(10.0, 6.0, true, { cloud: 0.8 }), /Sky render throw/);
+  throwRender = false;
+  assert.equal(curRT, callerRT);
+  assert.equal(curMRT, callerMRT);
+  assert.equal(scene.environment, beforeThrowTex);
+  assert.equal(stepSky(10.0, 6.1, true, { cloud: 0.8 }), 1, 'pending refresh succeeds after throw');
+  assert.equal(fromSceneSpy.mock.callCount(), 0);
+
+  // Dispose releases env:sky-pmrem cleanly (0 leaked rows) and restores environment references.
+  owner.dispose();
+  assert.equal(scene.environment, null);
+  assert.equal(scene.environmentNode, undefined);
+  assert.equal(ledger.usedBy('env'), 0);
+  assert.equal(ledger.rows().has('env:sky-pmrem'), false);
+
+  // 4. Adversarial: env:sky-pmrem ledger denial (reserve returns false) -> no crash, 0 renders, 0 leaked rows.
+  const denyOwner = new Owner();
+  const denyScene = new T.Scene();
+  const denyRows = new Map<string, number>();
+  const denyLedger: EnvLedger = {
+    reserve(name) {
+      if (name === 'env:sky-pmrem') return false;
+      denyRows.set(name, 1);
+      return true;
+    },
+    release(name) { denyRows.delete(name); },
+  };
+  const denySky = createWebGPUSky(denyScene, u, denyOwner, new Reservations(denyLedger), undefined, true);
+  renderCalls = 0;
+  denySky.update(frame, true);
+  denySky.refresh(gpu, frame, true);
+  assert.equal(renderCalls, 0, 'ledger denial skips render cleanly');
+  assert.equal(denyScene.environment, null);
+  assert.equal(denyScene.environmentNode, undefined);
+  denyOwner.dispose();
+  assert.equal(denyRows.size, 0, 'ledger denial + dispose leaks 0 rows');
+
+  // Preserve probeDue contract sanity.
+  const sun = new T.Vector3(0, 1, 0);
+  assert.equal(probeDue(sun, sun, 0, 0, 1, -Infinity, false), true);
+  assert.equal(probeDue(sun, sun, 0, 0, 1, 0, false), false);
+  assert.equal(probeDue(sun, sun, 0, 0, 0.5, 0, false, true), true);
+});

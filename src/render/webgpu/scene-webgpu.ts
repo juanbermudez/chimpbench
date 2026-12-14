@@ -53,7 +53,7 @@ import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
-import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
+import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, prepassOutputs, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
 /** Internal pixels per CSS pixel before the temporal upscale: 1920×1200 into 2880×1800 at High, 1440×900 at Smooth. */
 export const GPU_INTERNAL_RATIO = { high: 4 / 3, medium: 1.2, low: 16 / 15 } as const;
@@ -101,6 +101,125 @@ function windowObjects(win: EnvWindow): Map<object, number> {
   return gpuObjects([win.terrain.group, win.vegetation.group, win.water.mesh], [win.terrain.heightTexture, win.terrain.groundTexture, win.terrain.waterSlopes]);
 }
 
+/** Forward and opaque-prepass MRT output builders wired into `createEnvPasses` (slot 0 = color, slot 1 = motionDepth). */
+export function createSceneEnvOutputs() {
+  return {
+    sceneOutputs: (o: { previousWorldPosition?: T.Node<'vec3'>; reactive?: T.Node<'float'> | number }) => mrt({ motionDepth: sceneOutputs(o) }),
+    prepassOutputs: (o: { normalWorld: T.Node<'vec3'>; roughness: T.Node<'float'> | number }) => mrt({ motionDepth: prepassOutputs(o) }),
+  };
+}
+
+/**
+ * Three r186 `RenderTarget.setSize` updates colour attachment `image` dimensions but leaves `depthTexture.image` at its
+ * initial constructor size. Keep `depthTexture.image` synchronized so `env-passes` prepass validation sees live dimensions.
+ */
+export function syncSceneDepthTargetSize(rt: T.RenderTarget, width: number, height: number): void {
+  if (!rt.depthTexture) return;
+  const img = rt.depthTexture.image as { width?: number; height?: number } | null;
+  if (img) { img.width = width; img.height = height; }
+}
+
+/** True when `rt` names a live 2-slot MRT scene target whose slot 1 (`motionDepth`) and depth match `(width, height)`. */
+export function hasValidPrepassTargets(rt: EnvTargets, sceneRT: T.RenderTarget, width: number, height: number, held: boolean): boolean {
+  if (held || width < 2 || height < 2) return false;
+  if (sceneRT.width !== width || sceneRT.height !== height) return false;
+  if (sceneRT.depthTexture !== rt.depth) return false;
+  const textures = sceneRT.textures;
+  if (!textures || textures.length < 2 || textures[1] !== rt.motionDepth || textures[0] === rt.motionDepth) return false;
+  const depthImg = rt.depth.image as { width?: number; height?: number } | null;
+  const motionImg = rt.motionDepth.image as { width?: number; height?: number } | null;
+  return depthImg?.width === width && depthImg?.height === height && motionImg?.width === width && motionImg?.height === height;
+}
+
+/** Rigid terrain/wood casters (`static`) vs foliage, creatures and props (`dynamic`) for E2 shadow cascade filtering. */
+export function classifyShadowCaster(object: T.Object3D): 'static' | 'dynamic' {
+  const n = object.name;
+  if (
+    n === 'ground' || n.startsWith('rocks') || n.startsWith('logs') ||
+    n.startsWith('trunks') || n.startsWith('limbs') || n.startsWith('twigs') ||
+    n.startsWith('buttresses') || n.startsWith('boles') || n.startsWith('knees')
+  ) return 'static';
+  return 'dynamic';
+}
+
+type ShadowCasterRenderer = {
+  getRenderTarget?(): T.RenderTarget | null;
+  getRenderObjectFunction?(): unknown;
+  setRenderObjectFunction?(fn: unknown): void;
+  renderObject?(...args: unknown[]): void;
+  render?(scene: T.Scene, camera: T.Camera): void;
+  autoClear?: boolean;
+  autoClearColor?: boolean;
+  autoClearDepth?: boolean;
+  autoClearStencil?: boolean;
+  reversedDepthBuffer?: boolean;
+  getClearDepth?(): number;
+  setClearDepth?(depth: number): void;
+};
+
+/**
+ * Scene-side E2 shadow caster callback for `passes.shadows(gpu, frame, drawCasters)`.
+ * When `env-passes` has already rendered the scene with `isShadowPassMaterial`, avoids double-drawing or clearing the
+ * bound cascade target (preserving C1 static depth during `1:dynamic` load-only passes). When invoked directly against
+ * a bound cascade target without an active shadow override pass, draws layer 0/1 casters filtered by `static`/`dynamic`/`all`
+ * without clearing existing depth.
+ */
+export function createSceneCasterDrawer(
+  scene: T.Scene,
+  getGpu: () => ShadowCasterRenderer | undefined,
+  getShadowCamera?: () => T.Camera | null,
+) {
+  let activeGroup: 'static' | 'dynamic' | 'all' = 'all';
+  let activeGpu: ShadowCasterRenderer | null = null;
+  let submitted = 0;
+  const filterCaster = (
+    object: T.Object3D, sc: T.Scene, cam: T.Camera, geometry: T.BufferGeometry,
+    material: T.Material, group: unknown, lightsNode: unknown, clippingContext: unknown, passId: unknown,
+  ) => {
+    if (!object.castShadow) return;
+    if (activeGroup !== 'all' && classifyShadowCaster(object) !== activeGroup) return;
+    activeGpu?.renderObject?.(object, sc, cam, geometry, material, group, lightsNode, clippingContext, passId);
+    submitted++;
+  };
+  return function drawCasters(_cascade: number, group: 'static' | 'dynamic' | 'all'): boolean {
+    const override = scene.overrideMaterial as (T.Material & { isShadowPassMaterial?: boolean }) | null;
+    if (override?.isShadowPassMaterial === true) return false;
+    const gpu = getGpu();
+    const cam = getShadowCamera?.() ?? null;
+    if (!gpu || !cam || typeof gpu.render !== 'function' || !gpu.getRenderTarget?.()) return false;
+    const prevFn = gpu.getRenderObjectFunction?.();
+    const prevAutoClear = gpu.autoClear;
+    const prevClearColor = gpu.autoClearColor;
+    const prevClearDepth = gpu.autoClearDepth;
+    const prevClearStencil = gpu.autoClearStencil;
+    const prevMask = cam.layers.mask;
+    activeGroup = group;
+    activeGpu = gpu;
+    submitted = 0;
+    try {
+      // Never clear the bound cascade depth here: C1 dynamic passes load restored static depth.
+      gpu.autoClear = false;
+      gpu.autoClearColor = false;
+      gpu.autoClearDepth = false;
+      gpu.autoClearStencil = false;
+      cam.layers.enable(0);
+      cam.layers.enable(1);
+      gpu.setRenderObjectFunction?.(filterCaster);
+      gpu.render(scene, cam);
+      return submitted > 0;
+    } finally {
+      activeGpu = null;
+      activeGroup = 'all';
+      cam.layers.mask = prevMask;
+      gpu.setRenderObjectFunction?.(prevFn ?? null);
+      if (prevAutoClear !== undefined) gpu.autoClear = prevAutoClear;
+      if (prevClearColor !== undefined) gpu.autoClearColor = prevClearColor;
+      if (prevClearDepth !== undefined) gpu.autoClearDepth = prevClearDepth;
+      if (prevClearStencil !== undefined) gpu.autoClearStencil = prevClearStencil;
+    }
+  };
+}
+
 export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter: GPUAdapter | undefined,
   onFailure: (error: unknown, state: RecoveryState) => void, envKind: EnvKind = 'real'): Scene {
   const [container, world, select, opts = {}] = args;
@@ -142,7 +261,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       scene, uniforms, world, field, container: host, view, ledger,
       // A field window's bytes are reserved by the swap (createFieldSwap below), before the passes prepare it.
       fieldSwapOwnsWindows: !!field,
-      sceneOutputs: o => mrt({ motionDepth: sceneOutputs(o) }),
+      ...createSceneEnvOutputs(),
     }));
     const stub = isStubEnv(passes) ? passes : null;
     const real = stub ? null : passes as MountedEnvironment;
@@ -376,6 +495,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     ledger.own('scene', 'core', sceneRT.textures[0], sceneRT.textures[1], sceneRT.depthTexture);
     const sceneMRT = createSceneMRT();
     const targets: EnvTargets = { output: sceneRT.textures[0], motionDepth: sceneRT.textures[1], depth: sceneRT.depthTexture, hiZ: [] };
+    const disabledPrepassTargets: EnvTargets = { output: sceneRT.textures[0], motionDepth: sceneRT.textures[0], depth: sceneRT.depthTexture, hiZ: [] };
     const inputs = { color: null as unknown as GPUTexture, motion: null as unknown as GPUTexture, depth: null as unknown as GPUTexture };
     let sceneW = 0, sceneH = 0, sceneHeld = false, shadowSize = 0;
 
@@ -431,6 +551,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
           if (!ledger.reserve('scene', w * h * 20, 'core')) throw new Error(`The ${tier} picture does not fit in GPU memory: its scene targets were refused`);
         }
         sceneRT.setSize(w, h);
+        syncSceneDepthTargetSize(sceneRT, w, h);
         sceneW = w; sceneH = h; sceneHeld = false;
       }
       const sized = post!.resize(w, h, nativeW, nativeH, !smooth && quality === 'high');
@@ -707,15 +828,14 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       // One serial advances the node clock once; three's own animation loop is stopped.
       clock!.update();
       passes.shadows(gpu, envFrame, drawCasters);
-      // What the environment draws for its lighting (the sky probe) has one output: built against the scene's two it
-      // would be given an output struct with nothing in it.
+      // Sky PMREM refreshes in a single CubeUV pass with one output, and E2 prepass/GTAO binds its own 2-slot
+      // prepassMRT before detaching RT/MRT for compute. Restore the scene target and forward MRT unconditionally.
+      const lightingTargets = hasValidPrepassTargets(targets, sceneRT, sceneW, sceneH, sceneHeld) ? targets : disabledPrepassTargets;
+      gpu.setRenderTarget(sceneRT);
       gpu.setMRT(null);
-      try { passes.lighting(gpu, envFrame, targets); } finally { gpu.setMRT(sceneMRT); }
-      // The probe's draws are submitted as three makes them, 26 submissions on a frame that refreshes it (about one
-      // frame in 500), and must be: its six faces share one camera buffer, written between them, so held back for
-      // the frame's submission all six would be drawn with the last face's camera. The frame's span opens with the
-      // first of them, and the GPU can stand idle for a few milliseconds between the last and the frame's own
-      // passes: the gap such a frame reports.
+      try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
+      // Gather the forward scene pass and post chain into one queue submission. Shadow cascades update their shared
+      // cascade camera between passes, so they stay ahead of gathering.
       gathering = submitNow !== null;
       let posted = false;
       try {
@@ -767,9 +887,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (p.exposureMode === EXPOSURE_MODE.cut) p.exposureMode = EXPOSURE_MODE.adapt;
       present(false, kind, timed);
     }
-    // Both environments have one shadow map, the key light's, and three draws it inside its own render of the scene.
-    // The real passes call this once for it; cascades drawn here come with a later wave.
-    function drawCasters() {}
+    // E2 shadow caster callback: env-passes drives reversed-depth cascade clears/loads and static vs dynamic filtering;
+    // drawCasters supplies scene-side layer 0/1 caster filtering without ever clearing restored C1 static depth.
+    const drawCasters = createSceneCasterDrawer(scene, () => renderer as unknown as ShadowCasterRenderer | undefined);
 
     function update(frame: RenderFrame) {
       selected = frame.selectedId;

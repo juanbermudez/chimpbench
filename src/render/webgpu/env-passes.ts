@@ -1031,6 +1031,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     }
   }
 
+  function applyPrepass(enabled: boolean) {
+    // Material toggle only; never stamps prepass validity without an actual completed draw.
+    for (let i = 0; i < passes.length; i++) {
+      const pass = passes[i];
+      pass.mesh.material = enabled ? pass.pre : pass.color;
+    }
+  }
   const markMaterialNeedsUpdate = (o: T.Object3D) => {
     if (!(o instanceof T.Mesh)) return;
     const m = o.material;
@@ -1469,11 +1476,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       started=computed=finished=-1;
     },
     setPrepass(enabled) {
-      // Material toggle only; never stamps prepass validity without an actual completed draw.
-      for (let i = 0; i < passes.length; i++) {
-        const pass = passes[i];
-        pass.mesh.material = enabled ? pass.pre : pass.color;
-      }
+      applyPrepass(enabled);
     },
     begin(frame,loads) {
       check(frame);
@@ -1692,7 +1695,6 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       check(frame);
       const rGpu = gpu as unknown as RenderCapableGpu | null;
       const canRender = !!rGpu && typeof rGpu.render === 'function';
-      if (canRender && typeof (rGpu as { hasInitialized?: unknown }).hasInitialized === 'function') sky.refresh(gpu,state,frame.cut);
 
       // Default GTAO disabled until a verified prepass + compute dispatch succeeds (including on throws).
       gtaoEnabled.value = 0;
@@ -1706,6 +1708,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const origRT = rGpu?.getRenderTarget?.() ?? null;
       const origMRT = rGpu?.getMRT?.() ?? null;
       try {
+        if (canRender && typeof (rGpu as { hasInitialized?: unknown }).hasInitialized === 'function') sky.refresh(gpu,state,frame.cut);
         const preTarget = dimsValid ? resolvePrepassTarget(rt, dw, dh) : null;
         if (gtao && !frame.smooth && perspective && preTarget && prepassOutputs &&
             canRender && typeof rGpu.setRenderTarget === 'function' && passes.length > 0) {
@@ -1744,7 +1747,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
                 savedLogicalDepth = prevLogical;
                 rGpu.setClearDepth?.(wantLogical);
               }
-              for (let i = 0; i < passes.length; i++) passes[i].mesh.material = passes[i].pre;
+              applyPrepass(true);
               rGpu.setRenderObjectFunction?.(prepassRenderObject);
               rGpu.render(scene, frame.camera);
               if (prepassWritersSubmitted >= 1 && resolvePrepassTarget(rt, dw, dh) === preTarget) {
@@ -1758,7 +1761,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
               }
             } finally {
               activeRenderGpu = null;
-              for (let i = 0; i < passes.length; i++) passes[i].mesh.material = passes[i].color;
+              applyPrepass(false);
               if (rGpu.setRenderObjectFunction) rGpu.setRenderObjectFunction(prevFn ?? null);
               if (savedLogicalDepth !== undefined) rGpu.setClearDepth?.(savedLogicalDepth);
               if (prevAutoClear !== undefined) rGpu.autoClear = prevAutoClear;

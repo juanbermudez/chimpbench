@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import {
   Fn, If, Loop, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
-  instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, select, storage,
+  instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, roughness, select, storage,
   normalWorldGeometry, positionLocal, positionGeometry, positionWorld, positionView, positionViewDirection, cameraProjectionMatrix, smoothstep,
   texture, textureLoad, uint, uniform, uniformArray, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
 } from 'three/tsl';
@@ -16,6 +16,7 @@ import { casterSources } from '../env/cells';
 import type { EnvWindow } from '../env/field-env';
 import type { LightBridge } from './env-passes';
 import { multiBounceNode, octDecodeNode, specularOcclusionNode } from './gtao-compute';
+import { tslSafeSurfaceNormal, tslSpecularAA } from './tsl-specular-aa';
 import { canopyNodes } from './tsl-overview';
 
 export type V3 = T.Node<'vec3'>;
@@ -547,7 +548,8 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
     return d.mul(puddle.oneMinus()).mul(w.dot(vec4(1,.65,.5,.4))).mul(.85);
   })();
   const rain = rainSlope(o.rainAtlas,u,p.xz.div(4)).mul(puddle);
-  const normal = n.add(vec3(dn.x,0,dn.y.negate())).normalize().add(vec3(rain.x,0,rain.y)).normalize();
+  const baseNormal = tslSafeSurfaceNormal(n.add(vec3(dn.x,0,dn.y.negate())), n);
+  const normal = tslSafeSurfaceNormal(baseNormal.add(vec3(rain.x,0,rain.y)), baseNormal);
   const rough = w.dot(vec4(.95,.9,.95,.86)).add(h.b.oneMinus().mul(.10).mul(scalar(u.uSpecularAA)));
   return { color, normal, caustic, puddle, rough: mix(mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao: root.mul(-.5).add(1) };
 }
@@ -621,7 +623,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const altitude = p.y.sub(o.ground ? p.y : heightAt(u,p.xz));
   const sky = smoothstep(2,17,altitude).oneMinus()
     .mul(gd.b.mul(1.1).add(.25).clamp(0,.85)).oneMinus();
-  let n: V3 = sweep ? modelWorldMatrix.mul(vec4(v.decodedNormal,0)).xyz.normalize() : normalWorldGeometry;
+  const surfaceNormal: V3 = sweep
+    ? tslSafeSurfaceNormal(modelWorldMatrix.mul(vec4(v.decodedNormal,0)).xyz, normalWorldGeometry)
+    : tslSafeSurfaceNormal(normalWorldGeometry);
+  let n: V3 = surfaceNormal;
   let coord: V2 = sweep ? v.decodedUV : uv();
   if (!sweep && o.bark && mesh.geometry.hasAttribute('aBarkUv')) {
     const bark = attribute('aBarkUv','vec2');
@@ -681,7 +686,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
           .mul(mix(vec3(.84,.88,.94),vec3(1.04,.98,.88),stone.b));
         const x = dFdx(p), y = dFdy(p), a = y.cross(n), b = n.cross(x), det = x.dot(a);
         const grad = a.mul(dFdx(stone.r)).add(b.mul(dFdy(stone.r))).mul(det.sign().div(det.abs().max(1e-6)));
-        n = n.sub(grad.mul(mode).mul(.045).mul(smoothstep(14,22,cameraPosition.distance(p)).oneMinus())).normalize();
+        n = tslSafeSurfaceNormal(n.sub(grad.mul(mode).mul(.045).mul(smoothstep(14,22,cameraPosition.distance(p)).oneMinus())), surfaceNormal);
         const belt = mode.mul(smoothstep(.3,.85,bank)).mul(smoothstep(.04,.23,band).oneMinus());
         const porous = stone.r.sub(.5).mul(.14).sub(stone.b.sub(.5).mul(.08)).add(.42).clamp(.36,.5);
         rough = mix(float(src.roughness),porous,belt.max(wet));
@@ -700,8 +705,8 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const sample = o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord).bias(float(1));
       const nm = sample.xy.mul(2).sub(1).mul(smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
       if (o.bark) rough = rough.add(sample.a.oneMinus().mul(.13));
-      const axis = n.cross(vec3(.001,1,0)).normalize();
-      n = n.add(axis.mul(nm.x.mul(.52))).add(n.cross(axis).mul(nm.y.mul(.52))).normalize();
+      const axis = tslSafeSurfaceNormal(n.cross(vec3(.001,1,0)), vec3(1,0,0));
+      n = tslSafeSurfaceNormal(n.add(axis.mul(nm.x.mul(.52))).add(n.cross(axis).mul(nm.y.mul(.52))), n);
     }
     if (o.fruit) {
       color=color.mul(smoothstep(-.75,.55,n.y).mul(.38).add(.62));
@@ -829,8 +834,8 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       }
       if (!o.overview) {
         l.indirectDiffuse.mulAssign(multiBounceNode(indirectVis,diffuseColor.rgb));
-        const nDotV = positionViewDirection.dot(cameraViewMatrix.mul(vec4(n,0)).xyz.normalize()).clamp(0,1);
-        l.indirectSpecular.mulAssign(specularOcclusionNode(nDotV,indirectVis,rough));
+        const nDotV = positionViewDirection.dot(tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1))).clamp(0,1);
+        l.indirectSpecular.mulAssign(specularOcclusionNode(nDotV,indirectVis,roughness));
       }
       if (o.forestAO) l.indirectSpecular.mulAssign(sky.mul(sky));
       l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(fill));
@@ -876,7 +881,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       });
     }
   });
-  if (u.uBiome.effects.specularAA) rough = rough.pow(2).add(dFdx(n).length().add(dFdy(n).length()).mul(.12).min(.22)).sqrt().min(1);
+  n = tslSafeSurfaceNormal(n, surfaceNormal);
+  // MIT geometric specular AA (Toksvig / Kaplanyan, capped at SPECULAR_AA_MOST = 0.18).
+  // Assigned to roughnessNode so all screen-space derivatives (dFdx/dFdy/fwidth) hoist before setupLighting branches.
+  if (u.uBiome.effects.specularAA) rough = tslSpecularAA(n, rough, positionView.z, surfaceNormal);
   if (outputs) {
     const edge = opacity.sub(threshold).abs().lessThan(.14);
     const interior = o.wind ? .35 : .12;
@@ -892,7 +900,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       diffuseColor.rgb.assign(color);
     };
   }
-  m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz.normalize();
+  m.normalNode = tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1));
   m.roughnessNode = rough;
   if (o.ground) m.aoNode = ao;
   m.emissiveNode = glow;
