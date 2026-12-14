@@ -787,8 +787,7 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
   await page.keyboard.press('r');
   await page.waitForFunction(handle + '?.rig?.mode === "rts" && !' + handle + '.rig.blending');
   // A far pan asks for a new window. It is built a slice a frame and committed on one frame: that frame is a cut with
-  // a history reset, and the frames after it carry on in the new window. The raster history formats swap two banks a
-  // frame; RGB9E5 is written through one buffer into one texture.
+  // a history reset, and the frames after it carry on in the new window. Every history format swaps two banks a frame.
   type FrameSample = { origin: number[]; epoch: number; cut: boolean; reset: boolean; bank: number };
   type Move = { waited: number; samples: FrameSample[]; maxSliceMs: number; longest: number[]; kind: string; longTasks: number[];
     vacated: number; peak: number; cap: number; gapMs: number };
@@ -842,7 +841,7 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
         assert.equal(frame.epoch, frames[0].epoch);
         assert.equal(frame.cut, j === 0);
         assert.equal(frame.reset, j === 0);
-        assert.equal(frame.bank, move.kind === 'rgb9e5' ? 0 : (frames[0].bank + j) % 2);
+        assert.equal(frame.bank, (frames[0].bank + j) % 2);
       }
       assert.ok(move.longTasks.every(ms => ms <= 25), `main-thread tasks over 25 ms during the swap: ${move.longTasks}`);
       assert.ok(move.peak <= move.cap, `${label}: ${move.peak} B counted against a cap of ${move.cap} B`);

@@ -15,17 +15,20 @@
 //   bloom      five levels from a quarter of the internal size (the full-quality tier only).
 //   present    sharpen, add bloom, expose, tone map, encode, grade, vignette and grain, straight into the swapchain.
 //
-// History comes in three kinds. 'rgb9e5' is the baseline: a compute pass writes shared-exponent words into a storage
-// buffer, one invocation per internal pixel (the neighbourhood is worked out once for the two to four output pixels
-// it covers), and the buffer is copied into an rgb9e5ufloat texture, which the hardware filters. 'rg11b10' resolves in
-// a raster pass into one of two float render targets of the same 4 B per pixel; it needs the
-// rg11b10ufloat-renderable feature and has three fewer mantissa bits. 'fp16' is the reference the other two are
-// judged against (runHistoryFixture) and is never used for a frame the user sees.
+// History comes in three kinds. 'rgb9e5' is the baseline: a compute pass writes shared-exponent words into one of two
+// storage buffers, one invocation per internal pixel (the neighbourhood is worked out once for the two to four output
+// pixels it covers), and reads last frame's words from the other. The words stay where they are written: no texture
+// format holds them that a compute pass may write or a render pass may draw to, and copying 20 MB of them into one the
+// hardware filters cost 0.4 to 0.5 ms a frame at 2880×1800 on an Apple M3 Pro, a quarter of the chain. So the resolve
+// filters last frame's words itself, and bloom and present read this frame's. 'rg11b10' resolves in a raster pass
+// into one of two float render targets of the same 4 B per pixel; it needs the rg11b10ufloat-renderable feature and
+// has three fewer mantissa bits. 'fp16' is the reference the other two are judged against (runHistoryFixture) and is
+// never used for a frame the user sees.
 import * as T from 'three/webgpu';
 import { Fn, abs, float, mrt, output, positionWorld, select, sign, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import type { FrameTimer } from './frame-timer';
 import { chainPixels, type GpuLedger, type LedgerOwner } from './ledger';
-import { CLIP_GAMMA, FLOW_REJECT_PX, JITTER, JITTER_PHASES, RGB9E5_MAX, SAMPLE_SIGMA, SKY_Z, Z_REJECT, historyBytes, historyStride, previousZBytes, sampleGain } from './traa';
+import { CLIP_GAMMA, FLOW_REJECT_PX, JITTER, JITTER_PHASES, RGB9E5_MAX, SAMPLE_SIGMA, SKY_Z, Z_REJECT, previousZBytes, sampleGain } from './traa';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Material side: what a scene material writes next to its colour.
@@ -188,7 +191,7 @@ export interface Post {
   render(inputs: PostInputs, target: GPUTextureView, serial: number): void;
   /** Switches the history storage. False when the device cannot do it; the next frame resets history. */
   setKind(kind: HistoryKind): Promise<boolean>;
-  /** History image the last frame wrote (the raster kinds swap two; RGB9E5 has one), and how many passes it encoded. */
+  /** History image the last frame wrote (every kind swaps two), and how many passes it encoded. */
   readonly bank: number; readonly passes: number;
   readonly size: Readonly<{ inW: number; inH: number; outW: number; outH: number; bloom: boolean }>;
   /**
@@ -230,6 +233,13 @@ fn viewZ(d: f32, uv: vec2f) -> f32 {
   return clamp(-v.z / v.w, 0.0, 65000.0);
 }
 `;
+// A stored word back as a colour: three nine-bit mantissas times 2^(e - 24), whose float is built from its bits (the
+// exponent field of 2^(e - 24) is e + 103).
+const UNPACK_WGSL = /* wgsl */`
+fn unpackRGB9E5(w: u32) -> vec3f {
+  return vec3f(vec3u(w, w >> 9u, w >> 18u) & vec3u(511u)) * bitcast<f32>(((w >> 27u) + 103u) << 23u);
+}
+`;
 const RGB9E5_WGSL = /* wgsl */`
 // The offset is added before the mantissas are cut: 0.5 rounds to nearest (the reference in traa.ts), noise in [0, 1)
 // dithers, so the average of what is stored over frames is the value itself.
@@ -243,44 +253,113 @@ fn packRGB9E5(c: vec3f, offset: vec3f) -> u32 {
   return q.r | (q.g << 9u) | (q.b << 18u) | (u32(e) << 27u);
 }
 `;
-/** Texels along a side of the scene tile a group of the compute resolve shares: its 8 pixels and one more each way. */
-const TILE = 10;
-// historyStride in WGSL.
-const HISTORY_STRIDE_WGSL = '(u32(frame.outSize.x) + 63u) & 0xffffffc0u';
+/** Internal pixels a workgroup of the compute resolve takes, and the scene tile it shares: those and one texel more each way. */
+const GROUP = [16, 8] as const, TILE = [GROUP[0] + 2, GROUP[1] + 2] as const;
 const TRIANGLE_WGSL = /* wgsl */`
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
 }
 `;
 
-// Last frame's (or this frame's) picture for a pass after the resolve. `at` is the binding it uses.
-function historyRead(at: number, name: string): string {
-  return /* wgsl */`
+// This frame's picture for a pass after the resolve, the image's edge repeated beyond it: the words the compute
+// resolve wrote, or the target a raster kind drew. `at` is the binding it uses.
+function historyRead(at: number, name: string, words: boolean): string {
+  return words ? /* wgsl */`
+@group(0) @binding(${at}) var<storage, read> ${name}: array<u32>;
+${UNPACK_WGSL}
+fn ${name}Load(q: vec2i) -> vec3f {
+  let c = vec2u(clamp(q, vec2i(0), vec2i(frame.outSize) - 1));
+  return unpackRGB9E5(${name}[c.y * u32(frame.outSize.x) + c.x]);
+}` : /* wgsl */`
 @group(0) @binding(${at}) var ${name}: texture_2d<f32>;
 fn ${name}Load(q: vec2i) -> vec3f { return textureLoad(${name}, clamp(q, vec2i(0), vec2i(frame.outSize) - 1), 0).rgb; }`;
 }
+
+// The compute resolve reads last frame's picture as words. Every output pixel of an internal pixel was in the same
+// place last frame, shifted by that pixel's motion, so they share the Catmull-Rom weights and, two by two, 21 of the
+// 48 words their twelve-tap crosses cover: the words are read and unpacked once, into a 5×5 patch without its corners.
+// `p` is a word of the patch by row and column, `m` a row under the two middle weights for the output column, `f`
+// the same row under all four.
+const PATCH_WGSL = (() => {
+  const lines: string[] = [];
+  for (let v = 0; v < 5; v++) for (let u = 0; u < 5; u++) if ((u % 4) || (v % 4)) lines.push(`let p${v}${u} = word(o + vec2i(${u - 1}, ${v - 1}));`);
+  for (let v = 0; v < 5; v++) for (let i = 0; i < 2; i++) lines.push(`let m${v}${i} = k.x.y * p${v}${i + 1} + k.x.z * p${v}${i + 2};`);
+  for (let v = 1; v < 4; v++) for (let i = 0; i < 2; i++) lines.push(`let f${v}${i} = m${v}${i} + k.x.x * p${v}${i} + k.x.w * p${v}${i + 3};`);
+  // The pixel itself, and the three beside it where the block has them.
+  for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+    const past = `max((k.y.x * m${j}${i} + k.y.y * f${j + 1}${i} + k.y.z * f${j + 2}${i} + k.y.w * m${j + 3}${i}) * k.norm, vec3f(0.0))`;
+    lines.push(`if (lo.x + ${i} < hi.x && lo.y + ${j} < hi.y) { put(lo + vec2i(${i}, ${j}), ip, hood, ${past}); }`);
+  }
+  return lines.map(line => '  ' + line).join('\n');
+})();
 
 function resolveWGSL(kind: HistoryKind): string {
   // The compute kind reads the scene through a tile its workgroup shares (below); the raster kinds texel by texel.
   const tiled = kind === 'rgb9e5';
   const entry = tiled ? /* wgsl */`
 @group(0) @binding(7) var<storage, read_write> historyOut: array<u32>;
+// Last frame's picture at an output pixel, the image's edge repeated beyond it.
+fn word(q: vec2i) -> vec3f {
+  let c = vec2u(clamp(q, vec2i(0), vec2i(frame.outSize) - 1));
+  return unpackRGB9E5(historyIn[c.y * u32(frame.outSize.x) + c.x]);
+}
+// Catmull-Rom over last frame's picture without its four corners, as the raster kinds take it in five bilinear taps
+// (historyAt): the weights of the texels base - 1 to base + 2 on each axis, base being this many texels from the
+// output pixel, and one over what the twelve that are kept add up to.
+struct Kernel { x: vec4f, y: vec4f, base: vec2i, norm: f32 }
+fn kernel(motion: vec2f) -> Kernel {
+  let d = -motion * frame.outSize;
+  let s = floor(d);
+  let t = d - s;
+  let a = -0.5 * t * (1.0 - t) * (1.0 - t);
+  let e = -0.5 * t * t * (1.0 - t);
+  let b = 1.0 - a - e;
+  let next = 0.5 * t + 2.0 * t * t - 1.5 * t * t * t;
+  var k: Kernel;
+  k.x = vec4f(a.x, b.x - next.x, next.x, e.x);
+  k.y = vec4f(a.y, b.y - next.y, next.y, e.y);
+  k.base = vec2i(s);
+  k.norm = 1.0 / (b.x + b.y - b.x * b.y);
+  return k;
+}
+// The same for one output pixel on its own, c being its base texel: twelve words.
+fn cross(c: vec2i, k: Kernel) -> vec3f {
+  let middle = k.y.y * (k.x.x * word(c + vec2i(-1, 0)) + k.x.y * word(c) + k.x.z * word(c + vec2i(1, 0)) + k.x.w * word(c + vec2i(2, 0)))
+    + k.y.z * (k.x.x * word(c + vec2i(-1, 1)) + k.x.y * word(c + vec2i(0, 1)) + k.x.z * word(c + vec2i(1, 1)) + k.x.w * word(c + vec2i(2, 1)));
+  let outer = k.y.x * (k.x.y * word(c + vec2i(0, -1)) + k.x.z * word(c + vec2i(1, -1)))
+    + k.y.w * (k.x.y * word(c + vec2i(0, 2)) + k.x.z * word(c + vec2i(1, 2)));
+  return max((middle + outer) * k.norm, vec3f(0.0));
+}
+fn put(q: vec2i, ip: vec2i, h: Hood, past: vec3f) {
+  let at = vec2u(q);
+  historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(blend(vec2f(at) + 0.5, ip, h, past), noise3(at));
+}
 // First output pixel (per axis) whose sample point lies in internal pixel k or beyond it.
 fn firstOut(k: vec2i) -> vec2i { return vec2i(ceil((vec2f(k) - frame.jitter.xy) * (frame.outSize / frame.inSize) - 0.5)); }
 // One invocation per internal pixel: its neighbourhood once, then every output pixel that samples it.
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) index: u32) {
+@compute @workgroup_size(${GROUP[0]}, ${GROUP[1]})
+fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) index: u32) {
   let inSize = vec2i(frame.inSize);
   let outSize = vec2i(frame.outSize);
-  let ip = vec2i(id.xy);
-  // The 3×3 neighbourhoods of a group's 64 pixels cover ${TILE}×${TILE} texels. Each is read and converted once, by
-  // the group together (64 invocations fill ${TILE * TILE} places), instead of nine times by nine neighbours. Every
+  // Which pixel of the group an invocation takes. Row by row when every internal pixel has the same number of
+  // output pixels. Otherwise (the full-quality tier's 1.5×: one or two each way, by the pixel's parity) the four
+  // parities one after the other, ${GROUP[0] * GROUP[1] / 4} invocations each: a GPU runs neighbouring invocations in step, and those in step
+  // with a pixel that has four output pixels wait through all four. In the row order that was every one of them.
+  let whole = all(fract(frame.outSize / frame.inSize) == vec2f(0.0));
+  let parity = index / ${GROUP[0] * GROUP[1] / 4}u;
+  let slot = index % ${GROUP[0] * GROUP[1] / 4}u;
+  let local = select(
+    vec2i(i32((slot % ${GROUP[0] / 2}u) * 2u + (parity & 1u)), i32((slot / ${GROUP[0] / 2}u) * 2u + (parity >> 1u))),
+    vec2i(i32(index % ${GROUP[0]}u), i32(index / ${GROUP[0]}u)), whole);
+  let ip = vec2i(group.xy) * vec2i(${GROUP[0]}, ${GROUP[1]}) + local;
+  // The 3×3 neighbourhoods of a group's ${GROUP[0] * GROUP[1]} pixels cover ${TILE[0]}×${TILE[1]} texels. Each is read and converted once, by
+  // the group together (${GROUP[0] * GROUP[1]} invocations fill ${TILE[0] * TILE[1]} places), instead of nine times by nine neighbours. Every
   // invocation takes part, also the ones off the image: a barrier must be reached by all of them.
-  let corner = ip - vec2i(local.xy) - 1;
-  tile[index] = hoodTexel(clamp(corner + vec2i(i32(index % ${TILE}u), i32(index / ${TILE}u)), vec2i(0), inSize - 1));
-  if (index < ${TILE * TILE - 64}u) {
-    let k = index + 64u;
-    tile[k] = hoodTexel(clamp(corner + vec2i(i32(k % ${TILE}u), i32(k / ${TILE}u)), vec2i(0), inSize - 1));
+  let corner = ip - local - 1;
+  tile[index] = hoodTexel(clamp(corner + vec2i(i32(index % ${TILE[0]}u), i32(index / ${TILE[0]}u)), vec2i(0), inSize - 1));
+  if (index < ${TILE[0] * TILE[1] - GROUP[0] * GROUP[1]}u) {
+    let k = index + ${GROUP[0] * GROUP[1]}u;
+    tile[k] = hoodTexel(clamp(corner + vec2i(i32(k % ${TILE[0]}u), i32(k / ${TILE[0]}u)), vec2i(0), inSize - 1));
   }
   workgroupBarrier();
   if (any(ip >= inSize)) { return; }
@@ -288,12 +367,17 @@ fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) 
   let lo = max(select(firstOut(ip), vec2i(0), ip == vec2i(0)), vec2i(0));
   let hi = min(select(firstOut(ip + 1), outSize, ip == inSize - 1), outSize);
   if (any(hi <= lo)) { return; }
-  let hood = neighbourhood(ip, vec2i(local.xy) + 1);
-  let stride = u32(${HISTORY_STRIDE_WGSL});
-  for (var y = lo.y; y < hi.y; y++) {
-    for (var x = lo.x; x < hi.x; x++) {
-      let q = vec2u(vec2i(x, y));
-      historyOut[q.y * stride + q.x] = packRGB9E5(blend(vec2f(q) + 0.5, ip, hood), noise3(q));
+  let hood = neighbourhood(ip, local + 1);
+  let k = kernel(hood.motion);
+  // Up to two output pixels each way share the patch: all there are when the output is at most twice the size.
+  let o = lo + k.base;
+${PATCH_WGSL}
+  // A border pixel that took more, or a larger output: those read their own twelve words.
+  if (any(hi - lo > vec2i(2))) {
+    for (var y = lo.y; y < hi.y; y++) {
+      for (var x = lo.x; x < hi.x; x++) {
+        if (x - lo.x > 1 || y - lo.y > 1) { put(vec2i(x, y), ip, hood, cross(vec2i(x, y) + k.base, k)); }
+      }
     }
   }
 }` : /* wgsl */`
@@ -315,21 +399,6 @@ fn stored(c: vec3f, q: vec2u) -> vec3f {
   let step = ldexp(vec3f(1.0), max(frexp(max(c, vec3f(0.0))).exp - 1, vec3i(-14)) - 10);
   return floor(c / step + 0.5) * step;
 }`}
-@fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
-  let p = at.xy / frame.outSize * frame.inSize + frame.jitter.xy;
-  let ip = clamp(vec2i(floor(p)), vec2i(0), vec2i(frame.inSize) - 1);
-  return vec4f(stored(blend(at.xy, ip, neighbourhood(ip, ip)), vec2u(at.xy)), 1.0);
-}`;
-  return /* wgsl */`
-${FRAME_WGSL}
-${kind === 'fp16' ? '' : NOISE_WGSL}
-@group(0) @binding(1) var colorTex: texture_2d<f32>;
-@group(0) @binding(2) var motionTex: texture_2d<f32>;
-@group(0) @binding(3) var depthTex: texture_depth_2d;
-@group(0) @binding(4) var linearSampler: sampler;
-@group(0) @binding(5) var<storage, read> prevZ: array<u32>;
-@group(0) @binding(6) var historyIn: texture_2d<f32>;
-${kind === 'rgb9e5' ? RGB9E5_WGSL : ''}
 // Catmull-Rom over last frame's picture in five bilinear taps (the four corners are dropped).
 fn historyAt(uv: vec2f) -> vec3f {
   let size = frame.outSize;
@@ -349,6 +418,21 @@ fn historyAt(uv: vec2f) -> vec3f {
     + textureSampleLevel(historyIn, linearSampler, vec2f(mid.x, hi.y), 0.0).rgb * b.x * d.y;
   return max(sum / (b.x + b.y - b.x * b.y), vec3f(0.0));
 }
+@fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let p = at.xy / frame.outSize * frame.inSize + frame.jitter.xy;
+  let ip = clamp(vec2i(floor(p)), vec2i(0), vec2i(frame.inSize) - 1);
+  let hood = neighbourhood(ip, ip);
+  return vec4f(stored(blend(at.xy, ip, hood, historyAt(at.xy / frame.outSize - hood.motion)), vec2u(at.xy)), 1.0);
+}`;
+  return /* wgsl */`
+${FRAME_WGSL}
+${kind === 'fp16' ? '' : NOISE_WGSL}
+@group(0) @binding(1) var colorTex: texture_2d<f32>;
+@group(0) @binding(2) var motionTex: texture_2d<f32>;
+@group(0) @binding(3) var depthTex: texture_depth_2d;
+@group(0) @binding(4) var linearSampler: sampler;
+@group(0) @binding(5) var<storage, read> prevZ: array<u32>;
+${tiled ? `@group(0) @binding(6) var<storage, read> historyIn: array<u32>;\n${UNPACK_WGSL}${RGB9E5_WGSL}` : '@group(0) @binding(6) var historyIn: texture_2d<f32>;'}
 // Reversible tone curve: blending in this space is the luminance-weighted average that keeps one bright sample
 // from owning a pixel.
 fn tone(c: vec3f) -> vec3f { return c / (1.0 + luma(c)); }
@@ -363,7 +447,7 @@ fn prevZAt(q: vec2i) -> f32 {
 }
 // What the resolve needs of a scene texel: its colour in the space history is clipped and blended in, and its depth.
 fn hoodTexel(q: vec2i) -> vec4f { return vec4f(toYCoCg(tone(textureLoad(colorTex, q, 0).rgb)), textureLoad(depthTex, q, 0)); }
-${tiled ? `var<workgroup> tile: array<vec4f, ${TILE * TILE}>;` : ''}
+${tiled ? `var<workgroup> tile: array<vec4f, ${TILE[0] * TILE[1]}>;` : ''}
 // What an internal pixel's 3×3 neighbourhood says: the colour box history is clipped to, the motion to follow, how
 // far to trust history, and whether there is any to trust. t is where the pixel lies in its group's tile; the
 // raster kinds have no tile and read the scene.
@@ -372,7 +456,7 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   let size = frame.inSize;
   let limit = vec2i(size) - 1;
   // The texel nearest the camera (reversed depth: the largest) lends its motion, so a moving edge carries its outline.
-  var best = ${tiled ? `tile[u32(t.y * ${TILE} + t.x)].w` : 'textureLoad(depthTex, ip, 0)'};
+  var best = ${tiled ? `tile[u32(t.y * ${TILE[0]} + t.x)].w` : 'textureLoad(depthTex, ip, 0)'};
   var bestAt = ip;
   var sum = vec3f(0.0);
   var squares = vec3f(0.0);
@@ -380,7 +464,7 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   for (var y = -1; y <= 1; y++) {
     for (var x = -1; x <= 1; x++) {
       let q = clamp(ip + vec2i(x, y), vec2i(0), limit);
-      let texel = ${tiled ? `tile[u32((t.y + y) * ${TILE} + t.x + x)]` : 'hoodTexel(q)'};
+      let texel = ${tiled ? `tile[u32((t.y + y) * ${TILE[0]} + t.x + x)]` : 'hoodTexel(q)'};
       let s = texel.xyz;
       if (texel.w > best) { best = texel.w; bestAt = q; }
       if (x == 0 && y == 0) { h.nearest = s; }
@@ -406,8 +490,9 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   h.keep = predicted > 0.0 && (dithered || (length((m.xy - own.xy) * size) <= ${f(FLOW_REJECT_PX)} && dz <= max(${f(Z_REJECT[0])}, ${f(Z_REJECT[1])} * predicted)));
   return h;
 }
-// at: centre of an output pixel, in output pixels. ip: the internal pixel its sample point lies in.
-fn blend(at: vec2f, ip: vec2i, h: Hood) -> vec3f {
+// at: centre of an output pixel, in output pixels. ip: the internal pixel its sample point lies in. history: last
+// frame's picture where this pixel was then (at / outSize - h.motion); not looked at where there is none to trust.
+fn blend(at: vec2f, ip: vec2i, h: Hood, history: vec3f) -> vec3f {
   let uv = at / frame.outSize;
   let size = frame.inSize;
   // Where this output pixel falls in the jittered internal image.
@@ -415,7 +500,7 @@ fn blend(at: vec2f, ip: vec2i, h: Hood) -> vec3f {
   let smoothed = textureSampleLevel(colorTex, linearSampler, p / size, 0.0).rgb;
   let old = uv - h.motion;
   if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) { return smoothed; }
-  let past = clamp(toYCoCg(tone(historyAt(old))), h.mean - h.span, h.mean + h.span);
+  let past = clamp(toYCoCg(tone(history)), h.mean - h.span, h.mean + h.span);
   // This frame's sample counts for more the closer it lies to the output pixel's centre.
   let offset = (p - (vec2f(ip) + 0.5)) * (frame.outSize / size);
   let fresh = min(1.0, frame.flags.w * exp(${f(-1 / (2 * SAMPLE_SIGMA * SAMPLE_SIGMA))} * dot(offset, offset)));
@@ -493,9 +578,9 @@ fn reduce() {
 
 /** Scene-linear luminance above which a pixel blooms, and the width over which it comes in. */
 export const BLOOM_KNEE = [2.2, 0.2] as const;
-const BLOOM_PREFILTER_WGSL = /* wgsl */`
+const prefilterWGSL = (words: boolean) => /* wgsl */`
 ${FRAME_WGSL}
-${historyRead(1, 'history')}
+${historyRead(1, 'history', words)}
 ${TRIANGLE_WGSL}
 // Sixteen points spread over the output pixels one bloom texel covers, weighted so one hot pixel cannot flicker.
 @fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
@@ -558,9 +643,9 @@ ${TRIANGLE_WGSL}
  */
 export const SHARPEN_FLOOR = 3;
 
-const PRESENT_WGSL = /* wgsl */`
+const presentWGSL = (words: boolean) => /* wgsl */`
 ${FRAME_WGSL}
-${historyRead(1, 'history')}
+${historyRead(1, 'history', words)}
 struct Meter { bins: array<u32, ${METER.bins}>, gain: f32, goal: f32, hold: f32, ev: f32 }
 @group(0) @binding(2) var bloomTex: texture_2d<f32>;
 @group(0) @binding(3) var linearSampler: sampler;
@@ -643,15 +728,19 @@ fn hash(q: vec2f) -> f32 {
 @fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let uv = at.xy / frame.outSize;
   var c = sharpened(vec2i(at.xy));
-  c += textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb * frame.look.x;
+  if (frame.look.x > 0.0) { c += textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb * frame.look.x; }
   c *= frame.expo.x * meter.gain;
-  if (frame.look.w > 0.5) { c = neutral(c); } else { c = agx(c); }
+  // frame.look.w: 1 for the Neutral curve, and 2 more when the grade below would leave every colour as it is.
+  let look = u32(frame.look.w);
+  if ((look & 1u) != 0u) { c = neutral(c); } else { c = agx(c); }
   c = encode(c);
-  c = c * frame.gain.rgb + frame.lift.rgb * (1.0 - c);
-  c = pow(max(c, vec3f(0.0)), frame.gamma.rgb);
-  let l = luma(c);
-  c = mix(vec3f(l), c, frame.lift.w);
-  c += frame.shadowTint.rgb * (1.0 - smoothstep(0.0, 0.45, l)) + frame.highTint.rgb * smoothstep(0.45, 1.0, l);
+  if ((look & 2u) == 0u) {
+    c = c * frame.gain.rgb + frame.lift.rgb * (1.0 - c);
+    c = pow(max(c, vec3f(0.0)), frame.gamma.rgb);
+    let l = luma(c);
+    c = mix(vec3f(l), c, frame.lift.w);
+    c += frame.shadowTint.rgb * (1.0 - smoothstep(0.0, 0.45, l)) + frame.highTint.rgb * smoothstep(0.45, 1.0, l);
+  }
   c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w;
   let q = uv - 0.5;
   c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
@@ -670,7 +759,7 @@ export function bloomSizes(inW: number, inH: number): [number, number][] {
 /** Ledger rows of the chain at a size: history (the image read and the one written), previous depth, bloom. */
 export function postRows(kind: HistoryKind, inW: number, inH: number, outW: number, outH: number, bloom: boolean) {
   return {
-    history: kind === 'rgb9e5' ? historyBytes(outW, outH) : outW * outH * HISTORY_BYTES[kind] * 2,
+    history: outW * outH * HISTORY_BYTES[kind] * 2,
     'previous-z': previousZBytes(inW, inH),
     bloom: bloom ? chainPixels(Math.max(1, inW >> 2), Math.max(1, inH >> 2), BLOOM_LEVELS) * 8 : 0,
   };
@@ -697,8 +786,8 @@ export interface PostOptions {
   owner?: LedgerOwner;
 }
 
-/** History images. RGB9E5: one texture and the buffer the resolve writes. The raster kinds: two targets, swapped every frame. */
-type Banks = { written: GPUBuffer | null; textures: GPUTexture[]; views: GPUTextureView[] };
+/** History images, two of a kind, swapped every frame: buffers of words for RGB9E5, render targets for the raster kinds. */
+type Banks = { words: GPUBuffer[]; textures: GPUTexture[]; views: GPUTextureView[] };
 
 export async function createPost(device: GPUDevice, ledger: GpuLedger | null, timer: FrameTimer | null, options: PostOptions): Promise<Post> {
   const prefix = options.prefix ?? '', owner = options.owner ?? 'core';
@@ -729,23 +818,29 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
       primitive: { topology: 'triangle-list' },
     });
   };
-  // Only the resolve differs between history kinds.
+  // The resolve differs between history kinds, and the two passes that read its picture differ by where it is kept:
+  // in words (RGB9E5) or in a render target.
   type Resolve = GPUComputePipeline | GPURenderPipeline;
-  const resolvePipes = new Map<HistoryKind, Resolve>();
-  async function resolveFor(kind: HistoryKind): Promise<Resolve> {
-    let pipe = resolvePipes.get(kind);
-    if (!pipe) resolvePipes.set(kind, pipe = await (kind === 'rgb9e5' ? compute(resolveWGSL(kind), 'main') : raster(resolveWGSL(kind), 'main', HISTORY_FORMAT[kind])));
-    return pipe;
+  type Readers = { prefilter: GPURenderPipeline; present: GPURenderPipeline };
+  const resolvePipes = new Map<HistoryKind, Resolve>(), readerPipes = new Map<boolean, Readers>();
+  async function pipesFor(kind: HistoryKind): Promise<{ resolve: Resolve } & Readers> {
+    const words = kind === 'rgb9e5';
+    const [resolve, readers] = await Promise.all([
+      resolvePipes.get(kind) ?? (words ? compute(resolveWGSL(kind), 'main') : raster(resolveWGSL(kind), 'main', HISTORY_FORMAT[kind])),
+      readerPipes.get(words) ?? Promise.all([raster(prefilterWGSL(words), 'main', 'rgba16float'), raster(presentWGSL(words), 'main', options.format)])
+        .then(([prefilter, present]) => ({ prefilter, present })),
+    ]);
+    resolvePipes.set(kind, resolve); readerPipes.set(words, readers);
+    return { resolve, ...readers };
   }
   let kind = options.kind;
   if (kind !== 'rgb9e5' && kind !== 'fp16' && !device.features.has('rg11b10ufloat-renderable')) kind = 'rgb9e5';
-  const [previousZPipe, accumulatePipe, reducePipe, downPipe, upPipe, prefilterPipe, presentPipe, firstResolve] = await Promise.all([
+  const [previousZPipe, accumulatePipe, reducePipe, downPipe, upPipe, firstPipes] = await Promise.all([
     compute(PREVZ_WGSL, 'main'), compute(METER_WGSL, 'accumulate'), compute(METER_WGSL, 'reduce'),
     raster(BLOOM_SCALE_WGSL, 'down', 'rgba16float'), raster(BLOOM_SCALE_WGSL, 'up', 'rgba16float', true),
-    raster(BLOOM_PREFILTER_WGSL, 'main', 'rgba16float'), raster(PRESENT_WGSL, 'main', options.format),
-    resolveFor(kind),
+    pipesFor(kind),
   ]);
-  let resolvePipe = firstResolve;
+  let pipes = firstPipes;
 
   // Sized resources.
   const size = { inW: 0, inH: 0, outW: 0, outH: 0, bloom: false };
@@ -759,21 +854,22 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   const sizedRows = ['history', 'previous-z', 'bloom'] as const;
 
   function destroySized() {
-    if (banks) { banks.written?.destroy(); for (const t of banks.textures) t.destroy(); }
+    if (banks) { for (const w of banks.words) w.destroy(); for (const t of banks.textures) t.destroy(); }
     previousZ?.destroy();
     for (const t of bloomLevels) t.destroy();
     banks = null; previousZ = null; bloomLevels = []; bloomViews = [];
     groups = null;
   }
   function createSized(inW: number, inH: number, outW: number, outH: number, bloom: boolean) {
-    const textures: GPUTexture[] = [], views: GPUTextureView[] = [];
-    const shared = kind === 'rgb9e5';
+    const words: GPUBuffer[] = [], textures: GPUTexture[] = [], views: GPUTextureView[] = [];
     banks = make('history', () => {
-      for (let i = 0; i < (shared ? 1 : 2); i++) {
-        const t = device.createTexture({ size: [outW, outH], format: HISTORY_FORMAT[kind], usage: shared ? TEX.COPY_DST | TEX.BINDING : TEX.TARGET | TEX.BINDING });
+      for (let i = 0; i < 2; i++) {
+        // One word per output pixel, rows end to end.
+        if (kind === 'rgb9e5') { words.push(device.createBuffer({ size: outW * outH * 4, usage: BUF.STORAGE })); continue; }
+        const t = device.createTexture({ size: [outW, outH], format: HISTORY_FORMAT[kind], usage: TEX.TARGET | TEX.BINDING });
         textures.push(t); views.push(t.createView());
       }
-      return { written: shared ? device.createBuffer({ size: historyStride(outW) * outH * 4, usage: BUF.STORAGE | BUF.COPY_SRC }) : null, textures, views };
+      return { words, textures, views };
     });
     previousZ = make('previous-z', () => device.createBuffer({ size: previousZBytes(inW, inH), usage: BUF.STORAGE }));
     bloomLevels = bloom ? make('bloom', () => bloomSizes(inW, inH).map(([w, h]) => device.createTexture({ size: [w, h], format: 'rgba16float', usage: TEX.TARGET | TEX.BINDING }))) : [];
@@ -828,15 +924,15 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
   const uniformEntry = { binding: 0, resource: { buffer: ubo } };
   function bind(inputs: PostInputs): Groups {
     const b = banks!, color = inputs.color.createView(), motion = inputs.motion.createView(), depth = inputs.depth.createView();
-    // Image `i` of the two a raster kind swaps; RGB9E5 has one, read before the resolve and after the copy.
-    const history = (i: number, binding: number): GPUBindGroupEntry => ({ binding, resource: b.views[b.written ? 0 : i] });
+    // Image `i` of the two the kind swaps: its words, or its target.
+    const history = (i: number, binding: number): GPUBindGroupEntry => ({ binding, resource: b.words.length ? { buffer: b.words[i] } : b.views[i] });
     const group = (pipeline: GPUComputePipeline | GPURenderPipeline, entries: GPUBindGroupEntry[]) =>
       device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
     const resolve = [0, 1].map(write => {
       const entries: GPUBindGroupEntry[] = [uniformEntry, { binding: 1, resource: color }, { binding: 2, resource: motion }, { binding: 3, resource: depth },
         { binding: 4, resource: linear }, { binding: 5, resource: { buffer: previousZ! } }, history(1 - write, 6)];
-      if (b.written) entries.push({ binding: 7, resource: { buffer: b.written } });
-      return group(resolvePipe, entries);
+      if (b.words.length) entries.push(history(write, 7));
+      return group(pipes.resolve, entries);
     });
     const bloomOn = bloomViews.length > 0;
     return {
@@ -844,10 +940,10 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
       previousZ: group(previousZPipe, [uniformEntry, { binding: 1, resource: depth }, { binding: 2, resource: { buffer: previousZ! } }]),
       accumulate: group(accumulatePipe, [uniformEntry, { binding: 1, resource: color }, { binding: 3, resource: { buffer: meter } }]),
       reduce: group(reducePipe, [uniformEntry, { binding: 3, resource: { buffer: meter } }]),
-      prefilter: bloomOn ? [0, 1].map(i => group(prefilterPipe, [uniformEntry, history(i, 1)])) : [],
+      prefilter: bloomOn ? [0, 1].map(i => group(pipes.prefilter, [uniformEntry, history(i, 1)])) : [],
       down: bloomViews.slice(0, -1).map(view => group(downPipe, [{ binding: 0, resource: view }, { binding: 1, resource: linear }])),
       up: bloomViews.slice(1).map(view => group(upPipe, [{ binding: 0, resource: view }, { binding: 1, resource: linear }])),
-      present: [0, 1].map(i => group(presentPipe, [uniformEntry, history(i, 1), { binding: 2, resource: bloomOn ? bloomViews[0] : blackView },
+      present: [0, 1].map(i => group(pipes.present, [uniformEntry, history(i, 1), { binding: 2, resource: bloomOn ? bloomViews[0] : blackView },
         { binding: 3, resource: linear }, { binding: 4, resource: { buffer: meter } }])),
     };
   }
@@ -872,7 +968,11 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     data[20] = JITTER[j * 2]; data[21] = JITTER[j * 2 + 1]; data[22] = JITTER[k * 2]; data[23] = JITTER[k * 2 + 1];
     data[24] = p.reset || !valid ? 1 : 0; data[25] = p.dt; data[26] = p.time; data[27] = sampleGain(size.outW / size.inW, size.outH / size.inH);
     data[28] = p.exposureBase; data[29] = p.bandLo; data[30] = p.bandHi; data[31] = valid || p.exposureMode === EXPOSURE_MODE.fixed ? p.exposureMode : EXPOSURE_MODE.snap;
-    data[32] = size.bloom ? p.bloom : 0; data[33] = p.vignette; data[34] = p.grain; data[35] = p.tonemap === 'neutral' ? 1 : 0;
+    // A grade that would leave every colour as it is, is not run: 2 on top of the tone curve's number says so.
+    const g = p.gamma, n = p.gain, l = p.lift, lo = p.shadowTint, hi = p.highTint;
+    const plain = p.saturation === 1 && g.x === 1 && g.y === 1 && g.z === 1 && n.x === 1 && n.y === 1 && n.z === 1
+      && l.x === 0 && l.y === 0 && l.z === 0 && lo.x === 0 && lo.y === 0 && lo.z === 0 && hi.x === 0 && hi.y === 0 && hi.z === 0;
+    data[32] = size.bloom ? p.bloom : 0; data[33] = p.vignette; data[34] = p.grain; data[35] = (p.tonemap === 'neutral' ? 1 : 0) + (plain ? 2 : 0);
     data[36] = p.lift.x; data[37] = p.lift.y; data[38] = p.lift.z; data[39] = p.saturation;
     data[40] = 1 / p.gamma.x; data[41] = 1 / p.gamma.y; data[42] = 1 / p.gamma.z; data[43] = p.flash;
     data[44] = p.gain.x; data[45] = p.gain.y; data[46] = p.gain.z; data[47] = p.sharpen;
@@ -889,41 +989,36 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     const g = groups;
     passes = 0;
     const encoder = device.createCommandEncoder();
-    // Meter first: it reads only the scene, so its start is the moment the scene pass finished, which is the time
-    // every later pass of the chain is measured from.
+    // Every kind writes the history image it did not read. A raster kind draws it.
+    const b = banks, write = 1 - bank, tiled = b.words.length > 0;
+    if (!tiled) draw(encoder, clearPass, b.views[write], pipes.resolve as GPURenderPipeline, g.resolve[write], timer?.stamp('taau', serial));
+    // One compute pass for everything that is not drawn: the meter, the compute resolve, and this frame's depth for
+    // the next one. With RGB9E5 it is the chain's first pass, and its start the moment the scene pass finished, which
+    // is the time every later pass is measured from. The meter has no pass of its own: one more cost about as much
+    // as the metering itself.
     {
-      computePass.timestampWrites = timer?.stamp('exposure', serial, true);
+      computePass.timestampWrites = timer?.stamp('taau', serial, true);
       const pass = encoder.beginComputePass(computePass);
       pass.setPipeline(accumulatePipe); pass.setBindGroup(0, g.accumulate);
       pass.dispatchWorkgroups(Math.ceil(size.inW / (METER.stride * 8)), Math.ceil(size.inH / (METER.stride * 8)));
       pass.setPipeline(reducePipe); pass.setBindGroup(0, g.reduce);
       pass.dispatchWorkgroups(1);
-      pass.end(); passes++;
-    }
-    // Resolve, then store this frame's depth for the next one. A raster kind draws into the image it did not read.
-    const b = banks, write = b.written ? 0 : 1 - bank;
-    if (!b.written) draw(encoder, clearPass, b.views[write], resolvePipe as GPURenderPipeline, g.resolve[write], timer?.stamp('taau', serial));
-    {
-      computePass.timestampWrites = timer?.stamp('taau', serial, true);
-      const pass = encoder.beginComputePass(computePass);
-      if (b.written) {
-        pass.setPipeline(resolvePipe as GPUComputePipeline); pass.setBindGroup(0, g.resolve[0]);
-        pass.dispatchWorkgroups(Math.ceil(size.inW / 8), Math.ceil(size.inH / 8));
+      if (tiled) {
+        pass.setPipeline(pipes.resolve as GPUComputePipeline); pass.setBindGroup(0, g.resolve[write]);
+        pass.dispatchWorkgroups(Math.ceil(size.inW / GROUP[0]), Math.ceil(size.inH / GROUP[1]));
       }
       pass.setPipeline(previousZPipe); pass.setBindGroup(0, g.previousZ);
       pass.dispatchWorkgroups(Math.ceil(Math.ceil(size.inW / 2) / 8), Math.ceil(size.inH / 8));
       pass.end(); passes++;
     }
-    // The words become a texture the hardware can filter: for the passes below now, for the next resolve later.
-    if (b.written) encoder.copyBufferToTexture({ buffer: b.written, bytesPerRow: historyStride(size.outW) * 4, rowsPerImage: size.outH }, { texture: b.textures[0] }, [size.outW, size.outH]);
     if (bloomViews.length) {
       // The scope ends with the last pass of the pyramid.
       const last = bloomViews.length - 1;
-      draw(encoder, clearPass, bloomViews[0], prefilterPipe, g.prefilter[write], last === 0 ? timer?.stamp('bloom', serial) : undefined);
+      draw(encoder, clearPass, bloomViews[0], pipes.prefilter, g.prefilter[write], last === 0 ? timer?.stamp('bloom', serial) : undefined);
       for (let i = 1; i <= last; i++) draw(encoder, clearPass, bloomViews[i], downPipe, g.down[i - 1]);
       for (let i = last - 1; i >= 0; i--) draw(encoder, loadPass, bloomViews[i], upPipe, g.up[i], i === 0 ? timer?.stamp('bloom', serial) : undefined);
     }
-    draw(encoder, clearPass, target, presentPipe, g.present[write], timer?.stamp('present', serial));
+    draw(encoder, clearPass, target, pipes.present, g.present[write], timer?.stamp('present', serial));
     device.queue.submit([encoder.finish()]);
     bank = write; valid = true; drawn = params.phase % JITTER_PHASES;
   }
@@ -935,12 +1030,12 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
       if (disposed) return false;
       if (next === kind) return true;
       if (next === 'rg11b10' && !device.features.has('rg11b10ufloat-renderable')) return false;
-      const nextPipe = await resolveFor(next);
+      const nextPipes = await pipesFor(next);
       if (disposed) return false;
       const had = banks ? { ...size } : null;
       destroySized();
       for (const row of sizedRows) release(row);
-      kind = next; resolvePipe = nextPipe;
+      kind = next; pipes = nextPipes;
       if (had) pending = had;
       return true;
     },
