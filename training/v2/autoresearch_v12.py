@@ -490,6 +490,19 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             local_files_only=args.local_files_only,
         )
 
+    gpu_parity_report: dict[str, Any] | None = None
+    if args.verify_gpu and not smoke:
+        if isinstance(backend, D1OmniBackend) and backend.family == "d1_omni_2b":
+            print("\n================ PRE-FLIGHT: d1-Omni-2B GPU PARITY CHECK ================", flush=True)
+            gpu_parity_report = run_2b_gpu_parity(
+                backend=backend,
+                batch_size=min(8, max(2, int(args.train_micro_batch_size))),
+                seed=args.seed,
+            )
+            print(json.dumps(gpu_parity_report, indent=2), flush=True)
+        else:
+            gpu_parity_report = {"ok": True, "skipped": True, "reason": f"backend={type(backend).__name__}"}
+
     init_adapter = Path(args.init_adapter) if args.init_adapter else None
     if init_adapter is not None and init_adapter.exists():
         backend.load_adapter(init_adapter)
@@ -506,19 +519,6 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         max_packet_tokens=PACKET_V2_MAX_TOKENS,
         bio_plasticity=not bool(args.no_bio_plasticity),
     )
-
-    gpu_parity_report: dict[str, Any] | None = None
-    if args.verify_gpu and not smoke:
-        if isinstance(backend, D1OmniBackend) and backend.family == "d1_omni_2b":
-            print("\n================ PRE-FLIGHT: d1-Omni-2B GPU PARITY CHECK ================", flush=True)
-            gpu_parity_report = run_2b_gpu_parity(
-                backend=backend,
-                batch_size=min(8, max(2, int(args.train_micro_batch_size))),
-                seed=args.seed,
-            )
-            print(json.dumps(gpu_parity_report, indent=2), flush=True)
-        else:
-            gpu_parity_report = {"ok": True, "skipped": True, "reason": f"backend={type(backend).__name__}"}
 
     invariants: dict[str, Any] = {
         "total_fallbacks": 0,
