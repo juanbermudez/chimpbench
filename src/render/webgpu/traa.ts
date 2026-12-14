@@ -156,3 +156,16 @@ export function unpackRGB9E5(word: number, out: Float32Array | number[] = [0, 0,
   out[0] = (word & 511) * scale; out[1] = ((word >>> 9) & 511) * scale; out[2] = ((word >>> 18) & 511) * scale;
   return out;
 }
+
+/**
+ * One step of that storage for a pixel whose brightest channel is `peak`: all three channels of the pixel are kept
+ * in multiples of it. A 256th to a 512th of the peak, and 2^-24 where the exponent runs out. (A peak within half a
+ * step of the top of its octave is stored with the next octave's step, twice this.)
+ */
+export function rgb9e5Step(peak: number): number {
+  if (!(peak > 0)) return 2 ** -24;
+  let e = Math.floor(Math.log2(peak));
+  while (2 ** e > peak) e--;
+  while (2 ** (e + 1) <= peak) e++;
+  return 2 ** (Math.max(-16, e) - 8);
+}

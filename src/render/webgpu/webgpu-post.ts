@@ -132,6 +132,8 @@ export interface PostParams {
   tonemap: 'agx' | 'neutral';
   /** Sharpening strength, 0..1. */
   sharpen: number;
+  /** Steps of the history's storage a pixel must stand out from its ring by before sharpening adds to it. 0: none. */
+  sharpenFloor: number;
   /** Display-space grade: c * gain + lift * (1 - c), then pow(1 / gamma), saturation, shadow and highlight tints. */
   readonly lift: T.Vector3; readonly gamma: T.Vector3; readonly gain: T.Vector3; saturation: number;
   readonly shadowTint: T.Vector3; readonly highTint: T.Vector3; flash: number;
@@ -171,7 +173,9 @@ fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 // Three numbers in [0, 1) per pixel, different every frame (shadowTint.w carries the frame's seed). Interleaved
 // gradient noise: neighbours along a row or a column get thresholds far apart, so a dithered gradient cannot round
 // the same way for several pixels in a row, and one pixel sees a new threshold every frame. Channels are a third
-// of a cycle apart.
+// of a cycle apart. A pixel's threshold moves on by about 0.6 a frame, so its rounding errors alternate and the
+// history weight averages them away: thresholds drawn afresh each frame (hashed, or a void-and-cluster mask at a
+// random offset) left three to ten times as many near-plateaus on the history fixture.
 const NOISE_WGSL = /* wgsl */`
 fn noise3(q: vec2u) -> vec3f {
   let at = vec2f(q) + 5.588238 * (frame.shadowTint.w % 64.0);
@@ -200,6 +204,8 @@ fn packRGB9E5(c: vec3f, offset: vec3f) -> u32 {
   return q.r | (q.g << 9u) | (q.b << 18u) | (u32(e) << 27u);
 }
 `;
+/** Texels along a side of the scene tile a group of the compute resolve shares: its 8 pixels and one more each way. */
+const TILE = 10;
 // historyStride in WGSL.
 const HISTORY_STRIDE_WGSL = '(u32(frame.outSize.x) + 63u) & 0xffffffc0u';
 const TRIANGLE_WGSL = /* wgsl */`
@@ -216,22 +222,34 @@ fn ${name}Load(q: vec2i) -> vec3f { return textureLoad(${name}, clamp(q, vec2i(0
 }
 
 function resolveWGSL(kind: HistoryKind): string {
-  const entry = kind === 'rgb9e5' ? /* wgsl */`
+  // The compute kind reads the scene through a tile its workgroup shares (below); the raster kinds texel by texel.
+  const tiled = kind === 'rgb9e5';
+  const entry = tiled ? /* wgsl */`
 @group(0) @binding(7) var<storage, read_write> historyOut: array<u32>;
 // First output pixel (per axis) whose sample point lies in internal pixel k or beyond it.
 fn firstOut(k: vec2i) -> vec2i { return vec2i(ceil((vec2f(k) - frame.jitter.xy) * (frame.outSize / frame.inSize) - 0.5)); }
 // One invocation per internal pixel: its neighbourhood once, then every output pixel that samples it.
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
+fn main(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) index: u32) {
   let inSize = vec2i(frame.inSize);
   let outSize = vec2i(frame.outSize);
   let ip = vec2i(id.xy);
+  // The 3×3 neighbourhoods of a group's 64 pixels cover ${TILE}×${TILE} texels. Each is read and converted once, by
+  // the group together (64 invocations fill ${TILE * TILE} places), instead of nine times by nine neighbours. Every
+  // invocation takes part, also the ones off the image: a barrier must be reached by all of them.
+  let corner = ip - vec2i(local.xy) - 1;
+  tile[index] = hoodTexel(clamp(corner + vec2i(i32(index % ${TILE}u), i32(index / ${TILE}u)), vec2i(0), inSize - 1));
+  if (index < ${TILE * TILE - 64}u) {
+    let k = index + 64u;
+    tile[k] = hoodTexel(clamp(corner + vec2i(i32(k % ${TILE}u), i32(k / ${TILE}u)), vec2i(0), inSize - 1));
+  }
+  workgroupBarrier();
   if (any(ip >= inSize)) { return; }
   // Border pixels also take the output pixels whose sample point the jitter pushed off the image.
   let lo = max(select(firstOut(ip), vec2i(0), ip == vec2i(0)), vec2i(0));
   let hi = min(select(firstOut(ip + 1), outSize, ip == inSize - 1), outSize);
   if (any(hi <= lo)) { return; }
-  let hood = neighbourhood(ip);
+  let hood = neighbourhood(ip, vec2i(local.xy) + 1);
   let stride = u32(${HISTORY_STRIDE_WGSL});
   for (var y = lo.y; y < hi.y; y++) {
     for (var x = lo.x; x < hi.x; x++) {
@@ -250,11 +268,18 @@ fn stored(c: vec3f, q: vec2u) -> vec3f {
   let step = exp2(e - vec3f(6.0, 6.0, 5.0));
   return floor(c / step + noise3(q)) * step;
 }` : /* wgsl */`
-fn stored(c: vec3f, q: vec2u) -> vec3f { return c; }`}
+// A half-float target is not rounded to. The GPU cuts a value down to the step below it (measured on an Apple M3:
+// everything up to 15/16 of a step above 1.0 is stored as 1.0), and half a step lost every frame adds up through
+// the history weight to a picture 0.3 to 0.6 % too dark, more at the bottom of each octave than at its top. Rounding
+// to the nearest step here leaves nothing to cut. Steps are 2^-10 of the octave, and 2^-24 below 2^-14.
+fn stored(c: vec3f, q: vec2u) -> vec3f {
+  let step = ldexp(vec3f(1.0), max(frexp(max(c, vec3f(0.0))).exp - 1, vec3i(-14)) - 10);
+  return floor(c / step + 0.5) * step;
+}`}
 @fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
   let p = at.xy / frame.outSize * frame.inSize + frame.jitter.xy;
   let ip = clamp(vec2i(floor(p)), vec2i(0), vec2i(frame.inSize) - 1);
-  return vec4f(stored(blend(at.xy, ip, neighbourhood(ip)), vec2u(at.xy)), 1.0);
+  return vec4f(stored(blend(at.xy, ip, neighbourhood(ip, ip)), vec2u(at.xy)), 1.0);
 }`;
   return /* wgsl */`
 ${FRAME_WGSL}
@@ -297,14 +322,18 @@ fn prevZAt(q: vec2i) -> f32 {
   let pair = unpack2x16float(prevZ[c.y * ((size.x + 1u) >> 1u) + (c.x >> 1u)]);
   return select(pair.x, pair.y, (c.x & 1u) == 1u);
 }
+// What the resolve needs of a scene texel: its colour in the space history is clipped and blended in, and its depth.
+fn hoodTexel(q: vec2i) -> vec4f { return vec4f(toYCoCg(tone(textureLoad(colorTex, q, 0).rgb)), textureLoad(depthTex, q, 0)); }
+${tiled ? `var<workgroup> tile: array<vec4f, ${TILE * TILE}>;` : ''}
 // What an internal pixel's 3×3 neighbourhood says: the colour box history is clipped to, the motion to follow, how
-// far to trust history, and whether there is any to trust.
+// far to trust history, and whether there is any to trust. t is where the pixel lies in its group's tile; the
+// raster kinds have no tile and read the scene.
 struct Hood { mean: vec3f, span: vec3f, nearest: vec3f, motion: vec2f, reactive: f32, keep: bool }
-fn neighbourhood(ip: vec2i) -> Hood {
+fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   let size = frame.inSize;
   let limit = vec2i(size) - 1;
   // The texel nearest the camera (reversed depth: the largest) lends its motion, so a moving edge carries its outline.
-  var best = textureLoad(depthTex, ip, 0);
+  var best = ${tiled ? `tile[u32(t.y * ${TILE} + t.x)].w` : 'textureLoad(depthTex, ip, 0)'};
   var bestAt = ip;
   var sum = vec3f(0.0);
   var squares = vec3f(0.0);
@@ -312,9 +341,9 @@ fn neighbourhood(ip: vec2i) -> Hood {
   for (var y = -1; y <= 1; y++) {
     for (var x = -1; x <= 1; x++) {
       let q = clamp(ip + vec2i(x, y), vec2i(0), limit);
-      let d = textureLoad(depthTex, q, 0);
-      if (d > best) { best = d; bestAt = q; }
-      let s = toYCoCg(tone(textureLoad(colorTex, q, 0).rgb));
+      let texel = ${tiled ? `tile[u32((t.y + y) * ${TILE} + t.x + x)]` : 'hoodTexel(q)'};
+      let s = texel.xyz;
+      if (texel.w > best) { best = texel.w; bestAt = q; }
       if (x == 0 && y == 0) { h.nearest = s; }
       sum += s;
       squares += s * s;
@@ -486,6 +515,20 @@ ${TRIANGLE_WGSL}
   return vec4f(sum / 16.0, 1.0);
 }`;
 
+/**
+ * Steps of the history's storage (traa.ts rgb9e5Step) a pixel must stand out from its ring by before sharpening adds
+ * to it. What is stored is off by about one step a channel (dithered rounding, summed up by the history weight) and
+ * the kernel multiplied that by two to three: on the history fixture at 2× it left runs of one display code up to six
+ * pixels longer than the half-float reference's. With three steps taken off, no run is four pixels longer anywhere
+ * on the smooth ramp (88 were), and the error against the reference and its change from frame to frame fall by four
+ * tenths. One and two steps still left a plateau in some runs.
+ *
+ * The price: contrast under about one percent of a pixel's brightest channel is shown as resolved, not boosted, and
+ * stronger contrast is boosted that much less. On a still close shot the picture changes by 0.6 display codes a
+ * pixel on average and 4 at most, less than it changes from one jitter phase to the next.
+ */
+export const SHARPEN_FLOOR = 3;
+
 const PRESENT_WGSL = /* wgsl */`
 ${FRAME_WGSL}
 ${historyRead(1, 'history')}
@@ -499,13 +542,15 @@ fn peak(c: vec3f) -> f32 { return max(c.r, max(c.g, c.b)); }
 fn squash(c: vec3f) -> vec3f { return c / (1.0 + peak(c)); }
 fn sharpLuma(c: vec3f) -> f32 { return c.b * 0.5 + (c.r * 0.5 + c.g); }
 // Contrast-adaptive sharpening (the RCAS half of FidelityFX FSR 1): the strongest lobe that neither clips nor goes
-// negative around the ring, softened where the centre stands out from a flat ring.
+// negative around the ring, softened where the centre stands out from a flat ring, and blind to what is only the
+// rounding of the history's storage.
 fn sharpened(ip: vec2i) -> vec3f {
-  let b = squash(historyLoad(ip + vec2i(0, -1)));
-  let d = squash(historyLoad(ip + vec2i(-1, 0)));
-  let e = squash(historyLoad(ip));
-  let g = squash(historyLoad(ip + vec2i(1, 0)));
-  let h = squash(historyLoad(ip + vec2i(0, 1)));
+  let b0 = historyLoad(ip + vec2i(0, -1));
+  let d0 = historyLoad(ip + vec2i(-1, 0));
+  let e0 = historyLoad(ip);
+  let g0 = historyLoad(ip + vec2i(1, 0));
+  let h0 = historyLoad(ip + vec2i(0, 1));
+  let b = squash(b0); let d = squash(d0); let e = squash(e0); let g = squash(g0); let h = squash(h0);
   let bL = sharpLuma(b); let dL = sharpLuma(d); let eL = sharpLuma(e); let gL = sharpLuma(g); let hL = sharpLuma(h);
   var nz = 0.25 * (bL + dL + gL + hL) - eL;
   let range = max(max(max(bL, dL), max(eL, gL)), hL) - min(min(min(bL, dL), min(eL, gL)), hL);
@@ -516,7 +561,18 @@ fn sharpened(ip: vec2i) -> vec3f {
   let hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3f(-1e-5));
   let lobeRGB = max(-hitMin, hitMax);
   let lobe = max(-0.1875, min(peak(lobeRGB), 0.0)) * frame.gain.w * nz;
-  let c = clamp((lobe * (b + d + h + g) + e) / (4.0 * lobe + 1.0), vec3f(0.0), vec3f(0.9999));
+  // The kernel adds back, times -4 lobe / (4 lobe + 1), how far the centre stands from its ring. Of that, what the
+  // history's storage can account for by its rounding is taken off first: up to frame.highTint.w steps (SHARPEN_FLOOR)
+  // of the brightest of the five, a channel. What was never resolved is not made sharper. The steps are even in the
+  // stored values, not in the squashed ones, so the part taken off is measured there and carried over by the slope
+  // of squash at the centre: c / (1 + peak) moves by (dc - squash(c) * dpeak) / (1 + peak).
+  let top = max(max(max(peak(b0), peak(d0)), max(peak(g0), peak(h0))), peak(e0));
+  let rounding = frame.highTint.w * ldexp(1.0, max(frexp(max(top, 1e-30)).exp, -15) - 9);
+  let unresolved = clamp(e0 - 0.25 * (b0 + d0 + h0 + g0), vec3f(-rounding), vec3f(rounding));
+  let brightest = step(vec3f(peak(e0)), e0);
+  let ofPeak = dot(unresolved, brightest) / max(dot(brightest, vec3f(1.0)), 1.0);
+  let stands = e - 0.25 * (b + d + h + g) - (unresolved - e * ofPeak) / (1.0 + peak(e0));
+  let c = clamp(e - 4.0 * lobe / (4.0 * lobe + 1.0) * stands, vec3f(0.0), vec3f(0.9999));
   return c / (1.0 - peak(c));
 }
 fn agxContrast(x: vec3f) -> vec3f {
@@ -597,7 +653,7 @@ function defaultParams(): PostParams {
   return {
     invProjection: new T.Matrix4(), phase: 0, reset: true, dt: 1 / 60, time: 0,
     exposureBase: 1, exposureLo: EXPOSURE_RANGE.day[0], exposureHi: EXPOSURE_RANGE.day[1], exposureMode: EXPOSURE_MODE.snap,
-    bloom: 0, vignette: 0, grain: 0, tonemap: 'agx', sharpen: 0.84,
+    bloom: 0, vignette: 0, grain: 0, tonemap: 'agx', sharpen: 0.84, sharpenFloor: SHARPEN_FLOOR,
     lift: new T.Vector3(), gamma: new T.Vector3(1, 1, 1), gain: new T.Vector3(1, 1, 1), saturation: 1,
     shadowTint: new T.Vector3(), highTint: new T.Vector3(), flash: 0,
   };
@@ -650,14 +706,15 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     if (!pipe) resolvePipes.set(kind, pipe = await (kind === 'rgb9e5' ? compute(resolveWGSL(kind), 'main') : raster(resolveWGSL(kind), 'main', HISTORY_FORMAT[kind])));
     return pipe;
   }
-  const [previousZPipe, accumulatePipe, reducePipe, downPipe, upPipe, prefilterPipe, presentPipe] = await Promise.all([
+  let kind = options.kind;
+  if (kind !== 'rgb9e5' && kind !== 'fp16' && !device.features.has('rg11b10ufloat-renderable')) kind = 'rgb9e5';
+  const [previousZPipe, accumulatePipe, reducePipe, downPipe, upPipe, prefilterPipe, presentPipe, firstResolve] = await Promise.all([
     compute(PREVZ_WGSL, 'main'), compute(METER_WGSL, 'accumulate'), compute(METER_WGSL, 'reduce'),
     raster(BLOOM_SCALE_WGSL, 'down', 'rgba16float'), raster(BLOOM_SCALE_WGSL, 'up', 'rgba16float', true),
     raster(BLOOM_PREFILTER_WGSL, 'main', 'rgba16float'), raster(PRESENT_WGSL, 'main', options.format),
+    resolveFor(kind),
   ]);
-  let kind = options.kind;
-  if (kind !== 'rgb9e5' && kind !== 'fp16' && !device.features.has('rg11b10ufloat-renderable')) kind = 'rgb9e5';
-  let resolvePipe = await resolveFor(kind);
+  let resolvePipe = firstResolve;
 
   // Sized resources.
   const size = { inW: 0, inH: 0, outW: 0, outH: 0, bloom: false };
@@ -779,7 +836,7 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
     data[40] = 1 / p.gamma.x; data[41] = 1 / p.gamma.y; data[42] = 1 / p.gamma.z; data[43] = p.flash;
     data[44] = p.gain.x; data[45] = p.gain.y; data[46] = p.gain.z; data[47] = p.sharpen;
     data[48] = p.shadowTint.x; data[49] = p.shadowTint.y; data[50] = p.shadowTint.z; data[51] = seed;
-    data[52] = p.highTint.x; data[53] = p.highTint.y; data[54] = p.highTint.z;
+    data[52] = p.highTint.x; data[53] = p.highTint.y; data[54] = p.highTint.z; data[55] = p.sharpenFloor;
     device.queue.writeBuffer(ubo, 0, data);
   }
 
@@ -881,12 +938,22 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
 export const HISTORY_FIXTURE = {
   width: 1024, height: 256, minEV: -14, spanEV: 13, pan: 0.25, warm: 120, measured: 120,
   bands: [[1, 1, 1], [0.5, 1, 0.25], [0.72, 1.02, 1.28], [1, 0.60, 0.37]],
+  /** Output pixels per internal pixel on an axis: the full-quality tier, and Smooth. The gate runs both. */
+  scales: [1.5, 2],
   /** Limits a kind must meet: 99th percentile error in display codes, and pixels a plateau may add where the reference moves by two codes. */
   p99: 2, plateau: 4,
+  /**
+   * Rows this close to where two bands meet are also counted apart (FixtureRow.excessInside leaves them out). The
+   * resolve draws a hue edge with a comb of about a third of a display code from column to column, in the reference
+   * too, so its runs there are short and a run of the test's is longer by comparison. The limits hold for every row.
+   */
+  edge: 3,
 } as const;
 
 export interface FixtureRow {
   kind: HistoryKind; motion: 'pan' | 'still';
+  /** Output pixels per internal pixel on an axis. */
+  scale: number;
   /** Absolute error against the reference in 8-bit display codes, the largest of the three channels per pixel. */
   p99: number; max: number; mean: number;
   /**
@@ -897,17 +964,39 @@ export interface FixtureRow {
   plateaus: number; longestPlateau: number;
   /** Every run longer than the limit across which the reference changes by two codes or more, added or not. */
   runs: number;
+  /**
+   * How close the kind came: runs across which the reference changes by two codes or more, counted by the pixels
+   * they are longer than the reference's own longest run inside them (index 0: not longer; the last index: that
+   * many or more). A plateau is a run counted past the limit.
+   */
+  excess: number[];
+  /** The same count without the rows next to a band edge (HISTORY_FIXTURE.edge): the smooth ramp alone. */
+  excessInside: number[];
+  /** The most pixels any counted run is longer than the reference's own. The gate allows the limit. */
+  longestExcess: number;
+  /** Mean change of the error from one frame to the next, in display codes: the shimmer the storage adds. */
+  flicker: number;
+  /** Mean luminance error where the reference shows codes 1 to 32, in display codes: the dark tones. */
+  dark: number;
   pass: boolean;
 }
+/** Length of FixtureRow.excess. */
+export const EXCESS_BINS = 12;
+/** FixtureRow.dark looks at pixels the reference shows at luminance codes 1 to this. */
+const DARK_CODES = 32;
 
 /**
  * Error and banding of one frame of `test` against `reference` (RGBA8, rows of `width`). Adds to `histogram`
  * (256 bins of the per-pixel error). A plateau is a run of one luminance code along a row. It counts as added when
  * the reference changes by two codes or more from its first pixel to its last and it is more than `limit` pixels
  * longer than the longest run of the reference inside it: the reference's own steps are not held against the test,
- * and neither is a step that lands one pixel early or late.
+ * and neither is a step that lands one pixel early or late. `excess` counts runs by how much longer they are
+ * (FixtureRow.excess); `inside` counts the same for the rows it has.
  */
-export function compareDisplayCodes(test: Uint8Array, reference: Uint8Array, width: number, height: number, histogram: Float64Array, limit: number = HISTORY_FIXTURE.plateau): { plateaus: number; longest: number; runs: number } {
+export function compareDisplayCodes(
+  test: Uint8Array, reference: Uint8Array, width: number, height: number, histogram: Float64Array, limit: number = HISTORY_FIXTURE.plateau,
+  excess?: Float64Array, inside?: { excess: Float64Array; has(y: number): boolean },
+): { plateaus: number; longest: number; runs: number } {
   let plateaus = 0, longest = 0, runs = 0;
   const code = (a: Uint8Array, i: number) => Math.round(0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2]);
   for (let y = 0; y < height; y++) {
@@ -918,12 +1007,15 @@ export function compareDisplayCodes(test: Uint8Array, reference: Uint8Array, wid
       const now = x < width ? code(test, i) : -2;
       if (now === held) continue;
       const length = x - start;
-      if (held >= 0 && length > limit) {
+      // Short runs are looked at only for the count of how close the kind came.
+      if (held >= 0 && (length > limit || ((excess || inside) && length > 1))) {
         const a = (y * width + start) * 4, b = (y * width + x - 1) * 4;
         if (Math.abs(code(reference, b) - code(reference, a)) >= 2) {
-          runs++;
+          if (length > limit) runs++;
           let own = 0, run = 0, last = -1;
           for (let k = a; k <= b; k += 4) { const c = code(reference, k); run = c === last ? run + 1 : 1; last = c; if (run > own) own = run; }
+          if (excess) excess[Math.min(excess.length - 1, Math.max(0, length - own))]++;
+          if (inside?.has(y)) inside.excess[Math.min(inside.excess.length - 1, Math.max(0, length - own))]++;
           if (length - own > limit) { plateaus++; longest = Math.max(longest, length - own); }
         }
       }
@@ -961,10 +1053,16 @@ struct Out { @location(0) color: vec4f, @location(1) motion: vec4f }
 }`;
 
 /**
- * Runs the fixture on `device` and returns one row per kind and motion. `scale` is output pixels per internal pixel
- * on an axis (1.5 is the full-quality tier). Reserves everything it creates in `ledger` and releases it at the end.
+ * Runs the fixture on `device` and returns one row per scale, kind and motion. A scale is output pixels per internal
+ * pixel on an axis; the gate is every scale of HISTORY_FIXTURE.scales. Reserves everything it creates in `ledger`
+ * and releases it at the end of each scale.
  */
-export async function runHistoryFixture(device: GPUDevice, ledger: GpuLedger | null, kinds: HistoryKind[] = ['rgb9e5', 'rg11b10'], scale = 1.5): Promise<FixtureRow[]> {
+export async function runHistoryFixture(device: GPUDevice, ledger: GpuLedger | null, kinds: HistoryKind[] = ['rgb9e5', 'rg11b10'], scales: number | readonly number[] = HISTORY_FIXTURE.scales): Promise<FixtureRow[]> {
+  const rows: FixtureRow[] = [];
+  for (const scale of typeof scales === 'number' ? [scales] : scales) rows.push(...await runFixtureAt(device, ledger, kinds, scale));
+  return rows;
+}
+async function runFixtureAt(device: GPUDevice, ledger: GpuLedger | null, kinds: HistoryKind[], scale: number): Promise<FixtureRow[]> {
   const F = HISTORY_FIXTURE, W = F.width, H = F.height, inW = Math.round(W / scale), inH = Math.round(H / scale);
   const usable = kinds.filter(k => k !== 'fp16' && (k !== 'rg11b10' || device.features.has('rg11b10ufloat-renderable')));
   const all: HistoryKind[] = ['fp16', ...usable];
@@ -999,8 +1097,14 @@ export async function runHistoryFixture(device: GPUDevice, ledger: GpuLedger | n
     }
     const views = outputs.map(t => t.createView());
     const rows: FixtureRow[] = [];
+    const lumaCode = (a: Uint8Array, i: number) => Math.round(0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2]);
+    const bandRows = H / F.bands.length;
+    const awayFromEdges = (y: number) => y % bandRows >= F.edge && y % bandRows < bandRows - F.edge;
     for (const kinetic of ['pan', 'still'] as const) {
       const histograms = usable.map(() => new Float64Array(256)), bands = usable.map(() => ({ plateaus: 0, longest: 0, runs: 0 }));
+      const excess = usable.map(() => new Float64Array(EXCESS_BINS)), before = usable.map(() => new Int16Array(W * H));
+      const inside = usable.map(() => ({ excess: new Float64Array(EXCESS_BINS), has: awayFromEdges }));
+      const flicker = usable.map(() => ({ sum: 0, n: 0 })), dark = usable.map(() => ({ sum: 0, n: 0 }));
       for (let frame = 0; frame < F.warm + F.measured; frame++) {
         const phase = frame % JITTER_PHASES, step = kinetic === 'pan' ? F.pan : 0;
         shotData.set([inW, inH, JITTER[phase * 2], JITTER[phase * 2 + 1], step * frame, step, Z, 0]);
@@ -1019,8 +1123,17 @@ export async function runHistoryFixture(device: GPUDevice, ledger: GpuLedger | n
         await Promise.all(readbacks.map(b => b.mapAsync(BUF.MAP_READ)));
         const pixels = readbacks.map(b => new Uint8Array(b.getMappedRange()));
         usable.forEach((_, i) => {
-          const r = compareDisplayCodes(pixels[i + 1], pixels[0], W, H, histograms[i]);
+          const r = compareDisplayCodes(pixels[i + 1], pixels[0], W, H, histograms[i], F.plateau, excess[i], inside[i]);
           bands[i].plateaus += r.plateaus; bands[i].longest = Math.max(bands[i].longest, r.longest); bands[i].runs += r.runs;
+          const test = pixels[i + 1], reference = pixels[0], last = before[i], first = frame === F.warm;
+          for (let y = 0, k = 0; y < H; y++) {
+            for (let x = 0; x < W; x++, k++) {
+              const shown = lumaCode(reference, k * 4), error = lumaCode(test, k * 4) - shown;
+              if (!first) { flicker[i].sum += Math.abs(error - last[k]); flicker[i].n++; }
+              if (shown >= 1 && shown <= DARK_CODES) { dark[i].sum += Math.abs(error); dark[i].n++; }
+              last[k] = error;
+            }
+          }
         });
         for (const b of readbacks) b.unmap();
       }
@@ -1029,7 +1142,12 @@ export async function runHistoryFixture(device: GPUDevice, ledger: GpuLedger | n
         let total = 0, sum = 0, max = 0;
         h.forEach((n, code) => { total += n; sum += n * code; if (n > 0) max = code; });
         const p99 = histogramPercentile(h, 0.99);
-        rows.push({ kind, motion: kinetic, p99, max, mean: sum / total, plateaus: bands[i].plateaus, longestPlateau: bands[i].longest, runs: bands[i].runs,
+        // Past the last bin a run is a plateau, and its length is in `longest`.
+        let longestExcess = bands[i].longest;
+        excess[i].forEach((n, pixels) => { if (n > 0 && pixels > longestExcess) longestExcess = pixels; });
+        rows.push({ kind, motion: kinetic, scale, p99, max, mean: sum / total, plateaus: bands[i].plateaus, longestPlateau: bands[i].longest, runs: bands[i].runs,
+          excess: [...excess[i]], excessInside: [...inside[i].excess], longestExcess,
+          flicker: flicker[i].sum / Math.max(1, flicker[i].n), dark: dark[i].sum / Math.max(1, dark[i].n),
           pass: p99 <= F.p99 && bands[i].plateaus === 0 });
       });
     }

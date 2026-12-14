@@ -21,9 +21,11 @@ import {
 } from '../src/render/webgpu/frame-timer';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from '../src/render/webgpu/webgpu-field';
 import {
-  HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyStride, historyWeight, packRGB9E5, previousZBytes, sampleGain, targetBytes, unpackRGB9E5,
+  HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyStride, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
 } from '../src/render/webgpu/traa';
-import { BLOOM_LEVELS, HISTORY_FIXTURE, METER_BYTES, POST_FIXED_ROWS, bloomSizes, compareDisplayCodes, histogramPercentile, postRows } from '../src/render/webgpu/webgpu-post';
+import {
+  BLOOM_LEVELS, EXCESS_BINS, HISTORY_FIXTURE, METER_BYTES, POST_FIXED_ROWS, SHARPEN_FLOOR, bloomSizes, compareDisplayCodes, histogramPercentile, postRows,
+} from '../src/render/webgpu/webgpu-post';
 
 const MiB = 1024 * 1024;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -857,6 +859,52 @@ test('an added plateau is a run the reference does not have, where the reference
   const flat = row(() => 50);
   assert.deepEqual(compareDisplayCodes(flat, flat, W, 1, new Float64Array(256)), { plateaus: 0, longest: 0, runs: 0 });
   assert.equal(HISTORY_FIXTURE.plateau, 4);
+});
+
+test('runs are counted by how much longer they are than the reference\'s own, and apart for the rows asked for', () => {
+  const W = 64, H = 2, frame = (code: (x: number, y: number) => number) => {
+    const a = new Uint8Array(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; a[i] = a[i + 1] = a[i + 2] = code(x, y); a[i + 3] = 255; }
+    return a;
+  };
+  const ramp = frame(x => 100 + (x >> 2));
+  // Row 0: one run of six pixels where the reference's longest is four. Row 1: 24 pixels on one code.
+  const picture = frame((x, y) => (y === 0 ? (x >= 19 && x < 25 ? 105 : 100 + (x >> 2)) : (x >= 20 && x < 44 ? 107 : 100 + (x >> 2))));
+  const excess = new Float64Array(EXCESS_BINS), inside = { excess: new Float64Array(EXCESS_BINS), has: (y: number) => y === 0 };
+  assert.deepEqual(compareDisplayCodes(picture, ramp, W, H, new Float64Array(256), HISTORY_FIXTURE.plateau, excess, inside), { plateaus: 1, longest: 20, runs: 2 });
+  // Two pixels longer, and twenty: the last bin holds everything from EXCESS_BINS - 1 up.
+  assert.deepEqual([...excess], [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+  assert.deepEqual([...inside.excess], [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  // Counting how close a picture came does not change what is a plateau.
+  assert.deepEqual(compareDisplayCodes(picture, ramp, W, H, new Float64Array(256)), { plateaus: 1, longest: 20, runs: 2 });
+});
+
+test('the history gate runs the full-quality and the Smooth resolve scale with the limits it always had', () => {
+  assert.deepEqual(HISTORY_FIXTURE.scales, [1.5, 2]);
+  assert.deepEqual([HISTORY_FIXTURE.p99, HISTORY_FIXTURE.plateau, HISTORY_FIXTURE.edge], [2, 4, 3]);
+  // Band edges are looked at apart, never left out: the rows next to them are a small part of each band.
+  assert.ok(HISTORY_FIXTURE.edge * 2 * HISTORY_FIXTURE.bands.length < HISTORY_FIXTURE.height / 8, 'most rows are away from a band edge');
+});
+
+test('one step of RGB9E5 is what separates two stored values of a pixel, set by its brightest channel', () => {
+  const stored = [0, 0, 0];
+  for (const peak of [2 ** -20, 2 ** -16, 0.0003, 0.02, 0.18, 0.5, 0.75, 1, 1.5, 37, 4000]) {
+    const word = packRGB9E5(peak, peak * 0.4, peak * 0.07), step = rgb9e5Step(peak);
+    assert.equal(2 ** ((word >>> 27) - 24), step, `the exponent stored for a peak of ${peak}`);
+    unpackRGB9E5(word, stored);
+    for (const c of stored) assert.ok(Number.isInteger(c / step), `${c} is a whole number of steps of ${step}`);
+    assert.ok(Math.abs(stored[0] - peak) <= step / 2, `a peak of ${peak} is stored within half a step`);
+    // 256 to 511 steps to the brightest channel while the exponent lasts, fewer below it.
+    assert.ok(peak < 2 ** -16 ? stored[0] / step < 256 : stored[0] / step >= 256 && stored[0] / step <= 511, `${stored[0] / step} steps for a peak of ${peak}`);
+  }
+  // Within half a step of the top of an octave the peak rounds up into the next one, whose step is twice as large.
+  const top = 1 - 2 ** -12;
+  assert.equal(2 ** ((packRGB9E5(top, 0, 0) >>> 27) - 24), 2 * rgb9e5Step(top));
+  assert.equal(rgb9e5Step(0), 2 ** -24);
+  assert.equal(rgb9e5Step(Number.NaN), 2 ** -24);
+  assert.equal(rgb9e5Step(RGB9E5_MAX), 2 ** 7);
+  // Sharpening leaves three of them alone (webgpu-post.ts SHARPEN_FLOOR): the fixture's plateau gate rests on it.
+  assert.equal(SHARPEN_FLOOR, 3);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

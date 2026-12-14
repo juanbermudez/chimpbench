@@ -49,7 +49,7 @@ import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, createFieldSwap } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
-import { EXPOSURE_MODE, EXPOSURE_RANGE, createPost, createSceneMRT, motionMatrices, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
+import { EXPOSURE_MODE, EXPOSURE_RANGE, createPost, createSceneMRT, motionMatrices, runHistoryFixture, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
 /** Internal pixels per CSS pixel before the temporal upscale: 1920×1200 into 2880×1800 at High, 1440×900 at Smooth. */
 export const GPU_INTERNAL_RATIO = { high: 4 / 3, medium: 1.2, low: 16 / 15 } as const;
@@ -825,7 +825,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       resize();
       Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, gpuTimes, gpuLog, portrait, probe,
         frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
-        setHistory: async (kind: HistoryKind) => { const ok = await chain.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; } });
+        setHistory: async (kind: HistoryKind) => { const ok = await chain.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; },
+        // The history storage gate (amendment A1), on this device and under this ledger: every scale unless one is named.
+        historyFixture: (kinds?: HistoryKind[], scales?: number | number[]) => runHistoryFixture(negotiated.device, ledger, kinds, scales) });
     }
     void init().catch(recover);
     return {

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import * as T from 'three/webgpu';
 import { createWebGPUSceneAdapter, probeWebGPUSupport, wantsWebGPU } from '../src/render/webgpu';
 import { nextWindowOrigin, restoreControls, type RecoveryState } from '../src/render/webgpu/scene-state';
 import { createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
 import { JITTER, JITTER_PHASES, halton, jitter, jitterProjection, resetHistory, targetBytes, varianceClip } from '../src/render/webgpu/traa';
+import { HISTORY_FIXTURE, type FixtureRow } from '../src/render/webgpu/webgpu-post';
 import { createChimpMaterials as createChimpLook } from '../src/render/webgpu/tsl-chimp';
 import { createMaterials } from '../src/render/webgpu/tsl-materials';
 import { createChimpMaterials } from '../src/render/creatures/material';
@@ -206,7 +207,7 @@ test('field recentring requires both a threshold crossing and a new clamped orig
 // MGOGO_WEBGPU_URL=http://127.0.0.1:5277 against a served build or a model-free dev server (five page loads: allow
 // for an unbundled server's slower ones).
 const preview = process.env.MGOGO_WEBGPU_URL;
-if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 420000 }, async t => {
+async function launchChrome(t: TestContext) {
   const helper = '../scripts/lib/playwright.mjs';
   const { chromium } = await import(helper);
   const browser = await chromium.launch({ headless: true,
@@ -214,12 +215,42 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
     args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist'] });
   t.after(() => browser.close());
   t.diagnostic(browser.version());
+  return browser;
+}
+const PAGE = '/?backend=webgpu&perf=1&persist=0&seed=48&provider=server&profile=';
+const HANDLE = 'document.querySelector("#viewport canvas")?.__env';
+const DRAWN = 'window.__MGOGO__?.snapshot().renderer?.drawCalls > 0';
+
+// A1: 4 B a pixel of history against half-float history through the same resolve, present and display mapping, at
+// the full-quality tier's 1.5× and Smooth's 2×, panning and still. RG11B10 stays a diagnostic and is not gated.
+if (preview) test('Chrome history fixture: RGB9E5 shows the display codes of half-float history at 1.5× and 2×', { timeout: 300000 }, async t => {
+  const browser = await launchChrome(t);
   const errors: string[] = [];
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
   page.on('pageerror', (error: Error) => errors.push(error.message));
-  const url = preview + '/?backend=webgpu&perf=1&persist=0&seed=48&provider=server&profile=';
-  const drawn = 'window.__MGOGO__?.snapshot().renderer?.drawCalls > 0';
-  const handle = 'document.querySelector("#viewport canvas")?.__env';
+  await page.goto(preview + PAGE + 'compressed');
+  await page.waitForFunction(HANDLE + '?.device && ' + DRAWN);
+  const rows: FixtureRow[] = await page.evaluate(() => (document.querySelector('#viewport canvas') as HTMLCanvasElement & {
+    __env: { historyFixture(kinds: string[]): Promise<FixtureRow[]> };
+  }).__env.historyFixture(['rgb9e5']));
+  assert.deepEqual(rows.map(row => `${row.kind} ${row.scale} ${row.motion}`), ['rgb9e5 1.5 pan', 'rgb9e5 1.5 still', 'rgb9e5 2 pan', 'rgb9e5 2 still']);
+  for (const row of rows) {
+    const label = `${row.kind} ${row.scale}× ${row.motion}`;
+    t.diagnostic(JSON.stringify(row));
+    assert.ok(row.p99 <= HISTORY_FIXTURE.p99, `${label}: 99th percentile error of ${row.p99} display codes`);
+    assert.equal(row.plateaus, 0, `${label}: ${row.plateaus} added plateaus, the longest ${row.longestPlateau} px over`);
+    assert.ok(row.longestExcess <= HISTORY_FIXTURE.plateau, `${label}: a run ${row.longestExcess} px longer than the reference's`);
+    assert.equal(row.pass, true, label);
+  }
+  assert.deepEqual(errors, []);
+});
+
+if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 420000 }, async t => {
+  const browser = await launchChrome(t);
+  const errors: string[] = [];
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  page.on('pageerror', (error: Error) => errors.push(error.message));
+  const url = preview + PAGE, drawn = DRAWN, handle = HANDLE;
   const ready = async () => page.waitForFunction(handle + '?.device && ' + drawn);
   type Viewport = HTMLCanvasElement & { __env: {
     device: GPUDevice; scene: T.Scene; debug: { autoQuality: boolean; frameCap: boolean };
