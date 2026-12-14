@@ -296,6 +296,13 @@ test('XeGTAO: oct bent-normal encoding, arc integrals and first moment', () => {
   assert.deepEqual([GTAO_WIDTH, GTAO_HEIGHT], [960, 600]);
 });
 
+test('XeGTAO open-slice normaliser: arc(n − π/2) + arc(n + π/2) = cos n + n sin n', () => {
+  for (let n = -Math.PI / 2; n <= Math.PI / 2 + 1e-9; n += Math.PI / 64)
+    close(arc(n - Math.PI / 2, n) + arc(n + Math.PI / 2, n), Math.cos(n) + n * Math.sin(n), 1e-12, 'n ' + n.toFixed(3));
+  // A constant ÷2 is only right at n = 0; tilted slices need the analytic open value.
+  assert.ok(Math.cos(0.6) + 0.6 * Math.sin(0.6) > 1.1);
+});
+
 test('XeGTAO multi-bounce diffuse and specular occlusion', () => {
   close(multiBounce(0.5, 0.5), 0.5 / 0.75, 1e-12);
   assert.equal(multiBounce(1, 0.8), 1);
@@ -788,6 +795,9 @@ export async function probe() {
   const [smooth] = await readFloats(renderer, 1, () => pcssCascade(low.maps[0], ul, 0, p, n, n, true));
   const [c0] = await readFloats(renderer, 1, () => pcssCascade(high.maps[0], u, 0, p, n, n, false));
   const [c2] = await readFloats(renderer, 1, () => pcssCascade(high.maps[2], u, 2, p, n, n, false));
+  // Actual blockers: C0 cleared to 0.6 (nearer the light than z = 0.5) runs the search, penumbra and PCF.
+  await fillDepth(renderer, high.maps[0], 0.6);
+  const [c0Blocked] = await readFloats(renderer, 1, () => pcssCascade(high.maps[0], u, 0, p, n, n, false));
 
   // Readback 2: uniform R8 = 255 cloud sheet, vertical sun, amount 0.5, daylight 1.
   const cloud = new CloudSheet(48);
@@ -810,24 +820,60 @@ export async function probe() {
     bilerpOut.push([got, want]);
   }
 
-  // Readback 4: constant reverse-Z D32 = 0.03 at 1920×1200, oct normal (0.5, 0.5) facing the camera, six phases.
-  const depth = new T.DepthTexture(1920, 1200, T.FloatType);
-  const prepass = await fillDepth(renderer, depth, 0.03, new T.Color(0.5, 0.5, 0));
-  const normalPx = await renderer.readRenderTargetPixelsAsync(prepass, 960, 600, 1, 1);
-  const gtao = new GtaoCompute({ depth, normals: prepass.texture, normalEncoding: 'oct' });
+  // Readback 4: constant reverse-Z D32 = 0.03 at 1920×1200, oct normal (0.5, 0.5) facing the camera.
+  // Every rotation phase 0..5 is read back on its own, all 576,000 half-res texels each.
   const camera = new T.PerspectiveCamera(60, 1.6, 0.1, 1000);
   camera.updateMatrixWorld();
   const near = 0.1, far = 1000, e = camera.projectionMatrix.elements;
   e[10] = near / (far - near); e[14] = near * far / (far - near); e[11] = -1; e[15] = 0;
   camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
-  for (let s = 0; s < 6; s++) { gtao.uniforms.update(camera, new T.Vector3(0, 0, 1), s, true); gtao.run(renderer); }
+  const depth = new T.DepthTexture(1920, 1200, T.FloatType);
+  const prepass = await fillDepth(renderer, depth, 0.03, new T.Color(0.5, 0.5, 0));
+  const normalPx = await renderer.readRenderTargetPixelsAsync(prepass, 960, 600, 1, 1);
+  const gtao = new GtaoCompute({ depth, normals: prepass.texture, normalEncoding: 'oct' });
   const W = gtao.width, H = gtao.height;
-  const vis = await readFloats(renderer, W * H, i => textureLoad(gtao.result, ivec2(int(i.mod(uint(W))), int(i.div(uint(W)))), int(0)).z);
+  const phaseVis = async (g, phase) => {
+    g.uniforms.update(camera, new T.Vector3(0, 0, 1), phase, true);
+    g.run(renderer);
+    return readFloats(renderer, W * H, i => textureLoad(g.result, ivec2(int(i.mod(uint(W))), int(i.div(uint(W)))), int(0)).z);
+  };
+  const flat = [];
+  for (let phase = 0; phase < 6; phase++) {
+    const vis = await phaseVis(gtao, phase);
+    let below = 0, notOne = 0, min = 1;
+    for (const x of vis) { if (x < 0.9) below++; if (x < 1) notOne++; min = Math.min(min, x); }
+    flat.push({ phase, texels: vis.length, below, notOne, min });
+  }
   const guideZ = await readFloats(renderer, 1, () => textureLoad(gtao.raw, ivec2(480, 300), int(0)).x);
-  let below = 0, minVis = 1, maxVis = 0, sumVis = 0;
-  const hist = {};
-  for (const x of vis) { if (x < 0.9) below++; minVis = Math.min(minVis, x); maxVis = Math.max(maxVis, x); sumVis += x; const k = Math.round(x * 255); hist[k] = (hist[k] || 0) + 1; }
 
+  // Positive control: a raised plateau (D32 0.033, 3.02 m) over the right half of the 0.030 (3.32 m) plane.
+  // The 0.30 m step must darken the low strip beside it while open strips stay exactly 1.
+  const stepDepth = new T.DepthTexture(1920, 1200, T.FloatType);
+  const stepTarget = await fillDepth(renderer, stepDepth, 0.03, new T.Color(0.5, 0.5, 0));
+  {
+    const quad = new T.Mesh(new T.PlaneGeometry(1, 2), new T.MeshBasicNodeMaterial());
+    quad.position.x = 0.5; quad.frustumCulled = false;
+    quad.material.depthNode = float(0.033); quad.material.depthTest = false; quad.material.colorWrite = false;
+    const s2 = new T.Scene(); s2.add(quad);
+    renderer.autoClear = false;
+    renderer.setRenderTarget(stepTarget);
+    renderer.render(s2, new T.OrthographicCamera(-1, 1, 1, -1, 0, 1));
+    renderer.setRenderTarget(null);
+    renderer.autoClear = true;
+  }
+  const stepGtao = new GtaoCompute({ depth: stepDepth, normals: stepTarget.texture, normalEncoding: 'oct' });
+  const stepDepthPx = [];
+  for (const x of [400, 1500]) stepDepthPx.push((await readFloats(renderer, 1, () => textureLoad(stepDepth, ivec2(x, 600), int(0)).x))[0]);
+  const step = [];
+  for (let phase = 0; phase < 6; phase++) {
+    const vis = await phaseVis(stepGtao, phase);
+    const band = (x0, x1) => {
+      let min = 1, max = 0, sum = 0, n = 0;
+      for (let y = 100; y < 500; y++) for (let x = x0; x < x1; x++) { const v = vis[y * W + x]; min = Math.min(min, v); max = Math.max(max, v); sum += v; n++; }
+      return { min, max, mean: sum / n };
+    };
+    step.push({ phase, occluded: band(474, 480), openLow: band(0, 400), openHigh: band(480, 960) });
+  }
   // Compile every remaining E2 kernel and both bridge variants on both tiers and parities.
   const sh = new ShVolumeGPU(sites), shLow = new ShVolumeGPU(sites, 512);
   const grid = { originX: 0, originZ: 0, minGround: 0 };
@@ -874,9 +920,9 @@ export async function probe() {
   const total = modules.vertex + modules.fragment + modules.compute;
   return {
     adapter: true, modules: total, compileErrors, validationErrors, maxSamplers, maxTextures,
-    shadow: { smooth, c0, c2 }, cloud: cloudOut, bilerp: bilerpOut, gtaoBelow: below,
-    summary: { modules, layouts, maxSamplers, maxTextures, maxStorage, shadow: { smooth, c0, c2 }, cloud: cloudOut,
-      bilerp: bilerpOut, gtao: { texels: vis.length, below, minVis, maxVis, meanVis: sumVis / vis.length, hist, guideZ, normal: [normalPx[0], normalPx[1]] } },
+    shadow: { smooth, c0, c2 }, c0Blocked, cloud: cloudOut, bilerp: bilerpOut, flat, step,
+    summary: { modules, layouts, maxSamplers, maxTextures, maxStorage, shadow: { smooth, c0, c2 }, c0Blocked, cloud: cloudOut,
+      bilerp: bilerpOut, gtaoFlat: flat, gtaoStep: step, stepDepth: stepDepthPx, guideZ, normal: [normalPx[0], normalPx[1]] },
   };
 }
 `;
@@ -884,10 +930,13 @@ export async function probe() {
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const PLAYWRIGHT = homedir() + '/.cache/chimpbench/playwright/node_modules/playwright-core/index.mjs';
 
+interface Band { min: number; max: number; mean: number }
 interface E2ChromeResult {
   adapter: boolean; modules: number; compileErrors: string[]; validationErrors: string[];
   maxSamplers: number; maxTextures: number; shadow: Record<string, number>; cloud: number[];
-  bilerp: [number, number][]; gtaoBelow: number; summary: unknown;
+  bilerp: [number, number][]; c0Blocked: number; summary: unknown;
+  flat: { phase: number; texels: number; below: number; notOne: number; min: number }[];
+  step: { phase: number; occluded: Band; openLow: Band; openHigh: Band }[];
 }
 
 async function runE2Chrome(): Promise<E2ChromeResult> {
@@ -936,5 +985,18 @@ test('E2 Chrome WebGPU: real shader compile, binding limits and readbacks (E2_WE
     for (const [k, v] of Object.entries(r.shadow)) close(v, 1, 1e-6, `clear D32 0.5 visibility ${k}`);
     for (const v of r.cloud) close(v, 0.3, 1e-5, 'uniform R8 255 cloud transmittance');
     r.bilerp.forEach(([got, want], i) => close(got, want, 1e-5, `asymmetric 2×2 bilinear sample ${i}`));
-    assert.equal(r.gtaoBelow, 0, 'constant-D32 GTAO texels with visibility < 0.9');
+    close(r.c0Blocked, 0, 1e-6, 'C0 with actual blockers runs search + PCF and is fully shadowed');
+    assert.deepEqual(r.flat.map(f => f.phase), [0, 1, 2, 3, 4, 5]);
+    for (const f of r.flat) {
+      assert.equal(f.texels, 960 * 600);
+      assert.equal(f.below, 0, `flat plane phase ${f.phase}: texels < 0.90`);
+      assert.equal(f.notOne, 0, `flat plane phase ${f.phase}: texels < 1.0 (min ${f.min})`);
+    }
+    for (const s of r.step) {
+      // The six half-res columns beside a 0.30 m wall: clearly darker on every texel, mean in 0.45–0.80, never black.
+      assert.ok(s.occluded.mean >= 0.45 && s.occluded.mean <= 0.8, `step phase ${s.phase}: occluded strip mean ${s.occluded.mean}`);
+      assert.ok(s.occluded.max < 0.9 && s.occluded.min > 0.3, `step phase ${s.phase}: occluded strip ${s.occluded.min}..${s.occluded.max}`);
+      assert.equal(s.openLow.min, 1, `step phase ${s.phase}: open low strip`);
+      assert.equal(s.openHigh.min, 1, `step phase ${s.phase}: open plateau`);
+    }
   });

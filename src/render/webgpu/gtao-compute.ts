@@ -278,7 +278,7 @@ function horizonKernel(g: GtaoCompute) {
       If(d.greaterThan(0).and(nv.dot(V).greaterThan(0)).and(radius.greaterThanEqual(1)).and(u.params.w.greaterThan(0.5)), () => {
         const phase = u.params.z;
         const jitter = float(hp.x).mul(0.06711056).add(float(hp.y).mul(0.00583715)).fract().mul(52.9829189).fract();
-        const visibility = float(0).toVar(), bent = vec3(0).toVar();
+        const visibility = float(0).toVar(), open = float(0).toVar(), bent = vec3(0).toVar();
         for (let s = 0; s < GTAO_SLICES; s++) {
           const phi = phase.add(0.5).div(GTAO_PHASES).add(s).mul(Math.PI / GTAO_SLICES);
           const omega = vec2(phi.cos(), phi.sin().negate());
@@ -306,7 +306,10 @@ function horizonKernel(g: GtaoCompute) {
               const length = delta.length();
               const dist = length.max(1e-5);
               const fade = float(GTAO_RADIUS_M).sub(dist).div(GTAO_FADE * GTAO_RADIUS_M).clamp(0, 1);
-              const w = select(inside.and(ds.greaterThan(0)).and(length.greaterThan(1e-5)), fade, float(0));
+              // Coplanar or below-tangent taps cannot occlude; rounding the march to full-res
+              // texels would otherwise lift the horizon of a flat plane slightly.
+              const above = delta.dot(nv).greaterThan(1e-5);
+              const w = select(inside.and(ds.greaterThan(0)).and(length.greaterThan(1e-5)).and(above), fade, float(0));
               const low = side > 0 ? low0 : low1, hc = side > 0 ? hc0 : hc1;
               hc.assign(hc.max(mix(low, delta.div(dist).dot(V), w)));
             }
@@ -315,6 +318,8 @@ function horizonKernel(g: GtaoCompute) {
           const h1 = hc0.clamp(-1, 1).acos().sub(n).clamp(-Math.PI / 2, Math.PI / 2).add(n).max(0);
           const arcN = (h: F) => n.cos().add(h.mul(2).mul(n.sin())).sub(h.mul(2).sub(n).cos()).div(4);
           visibility.addAssign(projLen.mul(arcN(h0).add(arcN(h1))));
+          // Unoccluded value of the same slice (h = n ∓ π/2): cos n + n sin n.
+          open.addAssign(projLen.mul(n.cos().add(n.mul(n.sin()))));
           const a = h0.negate(), cn = n.cos(), sn = n.sin();
           const c1 = h1.cos(), ca = a.cos(), s1 = h1.sin(), sa = a.sin();
           const c13 = c1.mul(c1).mul(c1), ca3 = ca.mul(ca).mul(ca), s13 = s1.mul(s1).mul(s1), sa3 = sa.mul(sa).mul(sa);
@@ -322,7 +327,8 @@ function horizonKernel(g: GtaoCompute) {
           const mo = cn.mul(s13.sub(sa3)).div(3).add(sn.mul(float(4 / 3).sub(c1).sub(ca).add(c13.add(ca3).div(3))));
           bent.addAssign(V.mul(mv).add(ortho.mul(mo)).mul(projLen));
         }
-        const vis = visibility.div(GTAO_SLICES).clamp(0, 1);
+        // Normalise by the open integral over the same projected slices, not a constant 2.
+        const vis = visibility.div(open.max(1e-6)).clamp(0, 1);
         const bentWorld = select(bent.length().greaterThan(1e-4), u.cameraWorld.mul(vec4(bent.normalize(), 0)).xyz.normalize(), nw);
         const pw = u.cameraWorld.mul(vec4(P, 1)).xyz;
         const contact = contactTrace({ depth, viewProjection: u.viewProjection, cameraPosition: u.cameraPosition,
