@@ -1,6 +1,7 @@
 import * as T from 'three/webgpu';
 import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
 import { cameraPosition, float, mix, positionWorld, smoothstep, uniform, vec3, vec4, wgslFn } from 'three/tsl';
+import type { Reservations } from '../env/gpu-resources';
 import { createSky } from '../env/sky';
 import { MOUNTAIN_TINT, SKY_LUMA, SKY_CEILING, SUN_DISC_CEILING, type EnvFrame, type Owner, type SharedUniforms } from '../env/shared';
 import { scalar, type V3 } from './tsl-env';
@@ -43,12 +44,25 @@ fn envFirmament(d: vec3f, sun: vec3f, moon: vec3f, night: f32, cloud: f32,
 }`,[starHash as unknown as T.Node]);
 
 export function probeDue(sun: T.Vector3, lastSun: T.Vector3, cloud: number, lastCloud: number,
-                         elapsed: number, lastTime: number, cut: boolean) {
-  return cut || lastTime === -Infinity || (elapsed-lastTime >= .5 &&
-    (sun.dot(lastSun) <= Math.cos(Math.PI/180) || Math.abs(cloud-lastCloud) >= .08));
+                         elapsed: number, lastTime: number, cut: boolean, irradianceChanged = false) {
+  const changed = irradianceChanged || sun.dot(lastSun) <= Math.cos(Math.PI/180) || Math.abs(cloud-lastCloud) >= .08;
+  return lastTime === -Infinity || (changed && (cut || elapsed < lastTime || elapsed-lastTime >= .5));
 }
 
-export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner) {
+// CubeUV half-float active, spare and PMREMGenerator's ping-pong target.
+export const SKY_PMREM_BYTES = 384 * 512 * 8 * 3;
+
+// fromScene allocates depth by default. The isolated dome has no occluders,
+// so supply the same r186 CubeUV layout with no hidden depth attachment.
+function skyTarget() {
+  const target = new T.RenderTarget(384,512,{
+    type:T.HalfFloatType, colorSpace:T.LinearSRGBColorSpace, depthBuffer:false, generateMipmaps:false,
+  });
+  Object.assign(target.texture,{mapping:T.CubeUVReflectionMapping, name:'PMREM.cubeUv', isPMREMTexture:true});
+  return target;
+}
+
+export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner, rows?: Reservations) {
   // The shared rig is the CPU authority for sun/moon selection, multipulse
   // lightning, haze, exposure, matte and fitted shadow projection on both APIs.
   const rig = createSky(u,owner);
@@ -71,6 +85,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner)
       .mul(night).mul(up.mul(-.65).add(1)).mul(moon.mul(1.2).add(.25)));
     const flat = (probe ? uniform(rig.overcastIbl) : overcast).mul(smoothstep(-.05,.35,dir.y).mul(-.4).add(1));
     if (probe) {
+      sky.material.depthTest = sky.material.depthWrite = false;
       sky.material.colorNode = vec4(mix(col,flat,scalar(x.uOvercast)),1);
       return sky;
     }
@@ -95,12 +110,13 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner)
   rig.key.shadow.camera.layers.set(1);
   scene.add(visible,rig.key,rig.key.target,rig.hemi,rig.flash);
   const lastSun = new T.Vector3();
-  let lastCloud = -1, lastTime = -Infinity;
+  let lastCloud = -1, lastTime = -Infinity, lastRain = 0, lastNight = 0, lastMoon = 0;
   let pmrem: T.PMREMGenerator | undefined, active: T.RenderTarget | undefined, spare: T.RenderTarget | undefined;
   owner.own({ dispose() {
     scene.remove(visible,rig.key,rig.key.target,rig.hemi,rig.flash);
     if (scene.environment === active?.texture) scene.environment = null;
     active?.dispose(); spare?.dispose(); pmrem?.dispose();
+    rows?.release('env:sky-pmrem');
   } });
   return {
     rig, visible,
@@ -117,13 +133,26 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner)
       }
     },
     refresh(gpu: T.WebGPURenderer, frame: EnvFrame, cut: boolean) {
-      const { sunDir, cloud } = frame.env;
-      if (!probeDue(sunDir,lastSun,cloud,lastCloud,frame.elapsed,lastTime,cut)) return;
-      pmrem ??= new T.PMREMGenerator(gpu);
-      const next = pmrem.fromScene(isolated,0,.1,1000,{size:128,renderTarget:spare});
-      spare = active; active = next;
-      scene.environment = rig.envTexture = next.texture;
-      lastSun.copy(sunDir); lastCloud = cloud; lastTime = frame.elapsed;
+      const { sunDir, cloud, rain, night, moonLight } = frame.env;
+      const changed = Math.max(Math.abs(rain-lastRain), Math.abs(night-lastNight),
+        Math.abs(night*moonLight-lastMoon)) >= .08;
+      if (!probeDue(sunDir,lastSun,cloud,lastCloud,frame.elapsed,lastTime,cut,changed)) return;
+      if (rows && !rows.reserve('env:sky-pmrem',SKY_PMREM_BYTES)) return;
+      // The probe is sky only. A caller's scene MRT must never be attached to its one-output passes.
+      const mrt = gpu.getMRT();
+      if (mrt) gpu.setMRT(null);
+      try {
+        pmrem ??= new T.PMREMGenerator(gpu);
+        spare ??= skyTarget();
+        spare.scissorTest = true;
+        const next = pmrem.fromScene(isolated,0,.1,1000,{size:128,renderTarget:spare});
+        spare = active; active = next;
+        scene.environment = rig.envTexture = next.texture;
+        lastSun.copy(sunDir); lastCloud = cloud; lastTime = frame.elapsed;
+        lastRain = rain; lastNight = night; lastMoon = night*moonLight;
+      } finally {
+        if (mrt) gpu.setMRT(mrt);
+      }
     },
   };
 }

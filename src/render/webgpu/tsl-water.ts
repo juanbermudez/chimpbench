@@ -4,6 +4,7 @@ import {
   texture, uniform, uv, varying, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import { WATER_SIGMA, GROUND_HALF, WATER_TEA, WATER_DEEP, WATER_RIFFLE, WATER_FOAM, type Owner, type SharedUniforms } from '../env/shared';
+import { WATER_RECORDS } from '../env/gpu-resources';
 import { waterInputs, type WaterSurface } from '../env/water';
 import { cloudShade, groundAt, heightAt, rainSlope, scalar, type SceneOutputs, type V2 } from './tsl-env';
 
@@ -58,12 +59,13 @@ fn envRipples(records: texture_2d<f32>, p: vec2f, time: f32) -> vec2f {
   return slope;
 }`);
 
-export function bindWater(surface: WaterSurface, u: SharedUniforms, owner: Owner, outputs?: SceneOutputs) {
+export function bindWater(surface: WaterSurface, u: SharedUniforms, owner: Owner, outputs?: SceneOutputs,
+                          unblendedMotion = false) {
   const mesh = surface.mesh, source = waterInputs.get(mesh);
   if (!source) throw new Error('Missing water window records');
   const { stones, stoneCount, slopes, rainAtlas, ripples } = source;
-  const data = new Float32Array(40*4);
-  const map = owner.own(new T.DataTexture(data,40,1,T.RGBAFormat,T.FloatType));
+  const data = new Float32Array(WATER_RECORDS*4);
+  const map = owner.own(new T.DataTexture(data,WATER_RECORDS,1,T.RGBAFormat,T.FloatType));
   stones.forEach((s,i) => s.toArray(data,i*4));
   const sync = () => {
     for (let i=0;i<16;i++) ripples[i].toArray(data,96+4*i);
@@ -134,7 +136,14 @@ export function bindWater(surface: WaterSurface, u: SharedUniforms, owner: Owner
   m.roughnessNode = mix(stone.x.mul(.04).add(.035),float(.5),foam);
   m.aoNode = gap.mul(.62).add(.06).mul(nonFoam).mul(scalar(surface.envBoost));
   m.emissiveNode = debug.select(vec3(motion.xy.mul(.5).add(.5),motion.z),current.add(light).mul(nonFoam));
-  if (outputs) m.mrtNode = outputs({ previousWorldPosition: p, reactive: mix(float(.35),float(.8),foam) }) as T.MRTNode;
+  if (outputs) {
+    // r186 takes the blend mode from the renderer MRT, not this material's
+    // mrtNode. With C1 MaterialBlending, motionDepth.a must replace the bed
+    // whenever water writes Z. The colour attachment still uses opacityNode.
+    // Only a split / independently unblended motion pass can carry foam weight.
+    const reactive = unblendedMotion ? mix(float(.35),float(.8),foam) : float(1);
+    m.mrtNode = outputs({ previousWorldPosition: p, reactive }) as T.MRTNode;
+  }
   mesh.material = m;
   return sync;
 }

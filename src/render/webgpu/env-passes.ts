@@ -53,8 +53,8 @@ export interface EnvPasses {
 }
 
 import * as T from 'three/webgpu';
-import { cameraPosition, float, fog, ivec2, mix, normalWorldGeometry, positionWorld,
-  smoothstep, textureLoad, uniform, vec2, vec3, vec4, wgslFn } from 'three/tsl';
+import { cameraPosition, float, fog, ivec2, mix, normalWorldGeometry, positionWorld, reference,
+  smoothstep, textureLoad, uniform, vec2, vec4, wgslFn } from 'three/tsl';
 import type { World } from '../../types';
 import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, WATER_LEVEL,
   type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
@@ -65,6 +65,9 @@ import { overviewWeight } from '../env/field';
 import { FIELD_RING_OUTER } from '../env/terrain';
 import { createOverview, createFruitLayer, type Overview } from '../env/overview';
 import type { FieldEnv } from '../env/field-env';
+import { EnvOwner, FoliageTier, GpuInventory, Reservations, fieldInventory, packKnees,
+  windowInventory, type EnvLedger } from '../env/gpu-resources';
+export type { EnvLedger } from '../env/gpu-resources';
 import type { FeedSource } from '../env/vegetation';
 import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, surfaceMaterial, surfaceNormals, type SceneOutputs } from './tsl-env';
 import { bindWater } from './tsl-water';
@@ -97,6 +100,11 @@ export interface EnvOptions {
   field?: FieldEnv | null;
   container?: HTMLElement;
   view?: EnvView;
+  ledger?: EnvLedger;
+  /** Only when C1 FieldSwap reserves windowGpuBytes(win) before prepare and owns its fence. */
+  fieldSwapOwnsWindows?: boolean;
+  /** Only for a split pass with independently unblended motion. */
+  unblendedWaterMotion?: boolean;
   sceneOutputs?: SceneOutputs;
   prepassOutputs?: (o: { normalWorld: Node<'vec3'>; roughness: Node<'float'> | number }) => Node;
 }
@@ -201,7 +209,11 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
   const cloud = owner.own(u.uNoise.value.clone());
   cloud.magFilter = cloud.minFilter = T.NearestFilter;
   cloud.generateMipmaps=false; cloud.needsUpdate=true;
+  // WebGPUUtils would type an unowned depth texture using the portrait
+  // target's 4x sample count. This placeholder always has one sample.
+  const blank = owner.own(new T.RenderTarget(1,1,{depthBuffer:true}));
   const raw = owner.own(new T.DepthTexture(1,1));
+  blank.depthTexture = raw;
   raw.magFilter=raw.minFilter=T.NearestFilter;
   raw.compareFunction=null;
   return {
@@ -211,13 +223,25 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
       const noise=textureLoad(cloud,ivec2(q.mul((cloud.image as {width:number}).width))).r;
       const light=smoothstep(.46,.66,noise).mul(scalar(u.uCloudAmt)).oneMinus();
       const shadow=rig.key.shadow;
-      const pos=uniform(shadow.matrix).mul(vec4(p.add(n.mul(shadow.normalBias)),1));
+      // The fitted frustum moves both biases every frame: read them live, as three's own shadow node does.
+      const bias=reference('bias','float',shadow) as Node<'float'>;
+      const pos=uniform(shadow.matrix).mul(vec4(p.add(n.mul(reference('normalBias','float',shadow) as Node<'float'>)),1));
       const c=pos.xyz.div(pos.w);
-      const z=textureLoad(raw,ivec2(c.xy.mul(uniform(shadow.mapSize))));
-      z.onRenderUpdate(()=>shadow.map?.depthTexture ?? raw);
-      const enabled = uniform(0).onRenderUpdate(()=>shadow.map?.depthTexture ? 1 : 0);
+      // Texel rows run down from the top (three's lookup flips v the same way).
+      const z=textureLoad(raw,ivec2(vec2(c.x,c.y.oneMinus()).mul(uniform(shadow.mapSize))));
+      // TextureNode.setup resets an explicit-UV load's updateType to NONE
+      // on WebGPU. Drive rebinding from the live enable uniform instead.
+      const enabled = uniform(0).onRenderUpdate(()=>{
+        const depth = shadow.map?.depthTexture;
+        z.value = depth ?? raw;
+        return depth ? 1 : 0;
+      });
+      // With a reversed depth buffer the shadow camera stores nearer as larger and three compares the other way.
+      const reversed = uniform(0).onRenderUpdate(f=>+(f.renderer?.reversedDepthBuffer===true));
       const inside=c.xy.sub(.5).abs();
-      const hit=c.z.add(shadow.bias).greaterThan(z.r).and(inside.x.max(inside.y).lessThan(.5)).and(c.z.lessThan(1));
+      const behind=reversed.greaterThan(.5).select(c.z.sub(bias).lessThan(z.r).and(c.z.greaterThan(0)),
+        c.z.add(bias).greaterThan(z.r).and(c.z.lessThan(1)));
+      const hit=behind.and(inside.x.max(inside.y).lessThan(.5));
       return light.mul(hit.select(enabled.mul(scalar(u.uShadowVis)).oneMinus(),float(1)));
     },
     occlusion: () => vec4(oct(normalWorldGeometry) as Node<'vec2'>,1,1),
@@ -254,17 +278,24 @@ export interface MountedEnvironment extends EnvPasses {
   readonly sky: ReturnType<typeof createWebGPUSky>;
   /** Prebound, so the actor emitter always targets the active window. */
   ripple(x: number,z: number,strength: number): void;
+  /** Binds a detached window's materials, so the scene can compile them before mount(). Idempotent. */
+  prepare(win: EnvWindow): void;
+  /** Detached window bytes, excluding the kit paid once by E1. Stable across prepare/mount. */
+  windowGpuBytes(win: EnvWindow): number;
+  /** Call before lowering the shared ceiling. On false, retry after C1 retires the outgoing frame. */
+  setTier(smooth: boolean): boolean;
   setPrepass(active: boolean): void;
 }
 
 export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const { scene, world, uniforms:u, field, container, sceneOutputs, prepassOutputs } = options;
-  const owner = new Owner(), history = owner.own(new EnvHistory());
+  const rows = new Reservations(options.ledger);
+  const owner = new EnvOwner(), history = owner.own(new EnvHistory());
   const view = options.view ?? {}, keep = keepClear(u,owner);
   const pixels = new Uint8Array(STAMP_SIZE*STAMP_SIZE);
   const stamp = owner.own(new T.DataTexture(pixels,STAMP_SIZE,STAMP_SIZE,T.RedFormat));
   u.uContactStamp.value = stamp; stamp.needsUpdate = true;
-  const sky = createWebGPUSky(scene,u,owner), { rig } = sky;
+  const sky = createWebGPUSky(scene,u,owner,rows), { rig } = sky;
   const light = lightingBridge(u,sky,owner);
   const root = new T.Group(), windowGroup = new T.Group(), tile = new T.Group();
   root.add(windowGroup,tile); scene.add(root);
@@ -279,6 +310,29 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   if (beliefs) root.add(beliefs.mesh);
   const terrainTile = field?.vegetationKit.near;
   if (terrainTile) tile.add(...terrainTile.meshes,terrainTile.litter);
+  if (options.ledger) {
+    // Static primitives include the entire pooled stimulus library, even on
+    // frames with no markers. Territory builds and replaces strips lazily.
+    const shared = new GpuInventory();
+    for (const tex of owner.maps) shared.texture(tex);
+    for (const g of owner.geometries) if (g !== rig.sky.geometry) shared.geometry(g);
+    shared.texture(u.uNoise.value); shared.texture(history.map);
+    if (overview) shared.tree(overview.group);
+    if (fruit) shared.tree(fruit.mesh);
+    if (beliefs) shared.tree(beliefs.mesh);
+    // A detached compile can reach ShadowNode before the first begin().
+    if (!rows.reserve('env:shared',shared.bytes) || !rows.reserve('env:shadow-map',1024*1024*8)) {
+      scene.remove(root); owner.dispose(); rows.dispose();
+      throw new RangeError('Environment GPU budget refused shared resources');
+    }
+    rig.setShadowSize(1024);
+    territory.curtains.addEventListener('childadded', ({child}) => {
+      const strip = new GpuInventory();
+      strip.tree(child);
+      rows.require('env:territory:'+child.id,strip.bytes);
+    });
+    territory.curtains.addEventListener('childremoved', ({child}) => rows.release('env:territory:'+child.id));
+  }
   const target = new T.Vector3();
   let active: EnvWindow | undefined, epoch = -1, started = -1, computed = -1, finished = -1;
   let state: LegacyFrame, reset = true, swapped = true, hf = 0, perspective = false, last = -Infinity;
@@ -316,25 +370,139 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let currentPoses: KineticSnapshot | undefined;
   const defaults = {weather:true,canopy:true,fruit:true,territory:false};
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
+  const prepared = new WeakMap<EnvWindow,()=>void>();
+  interface WindowCost {
+    name: string; bytes: number; foliage: Set<T.Texture>; release?: () => void;
+  }
+  const windows = new WeakMap<EnvWindow,WindowCost>();
+  const foliage = new Set<FoliageTier>();
+  let kit: GpuInventory | undefined, nextId = 0, shadowSize = options.ledger ? 1024 : 0;
+
+  function chargeFoliage(maps: Set<T.Texture>, name: string) {
+    const added: FoliageTier[] = [];
+    function release() {
+      for (const tier of added) {
+        foliage.delete(tier);
+        tier.release();
+      }
+    }
+    for (const tex of maps) {
+      const tier = new FoliageTier(tex,name+':leaf:'+tex.id,rows);
+      if (!tier.set(true)) {
+        release();
+        throw new RangeError('Environment GPU budget refused base foliage');
+      }
+      added.push(tier); foliage.add(tier);
+    }
+    return release;
+  }
+
+  function describeWindow(win: EnvWindow): WindowCost {
+    const cached = windows.get(win);
+    if (cached) return cached;
+    if (field && !kit) {
+      const inventory = fieldInventory(field);
+      if (options.ledger) {
+        rows.require('env:field-kit',inventory.bytes);
+        try { chargeFoliage(inventory.foliage,'env:field-kit'); }
+        catch (error) { rows.release('env:field-kit'); throw error; }
+      }
+      kit = inventory;
+    }
+    const {bytes,foliage:maps} = windowInventory(win,kit,!!options.ledger);
+    const data = {name:'env:win:'+(++nextId),bytes,foliage:maps};
+    windows.set(win,data);
+    return data;
+  }
+
+  function reserveWindow(win: EnvWindow) {
+    const data = describeWindow(win);
+    if (data.release || !options.ledger) return;
+    const {name,bytes} = data;
+    const external = field && options.fieldSwapOwnsWindows;
+    if (!external) rows.require(name,bytes);
+    try {
+      const releaseMaps = chargeFoliage(data.foliage,name);
+      const release = () => {
+        if (data.release !== release) return;
+        releaseMaps();
+        if (!external) rows.release(name);
+        data.release = undefined;
+      };
+      data.release = release;
+      win.owner.own({dispose:release});
+    } catch (error) {
+      if (!external) rows.release(name);
+      throw error;
+    }
+  }
+
+  function setTier(smooth: boolean) {
+    // On downgrade retire ALL promoted resources before requesting any
+    // replacement. After a cap drop, retaining even one can prevent the
+    // others from ever fitting. C1 keeps their bytes until the GPU fence.
+    const size = smooth ? 1024 : 2048;
+    if (smooth) {
+      if (shadowSize > size) {
+        rig.key.shadow.map?.dispose();
+        rows.release('env:shadow-map');
+        shadowSize = 0;
+      }
+      for (const tier of foliage) tier.retireHigh();
+    }
+    // Failed upgrades retain the working lower tier, including its map size.
+    if (size !== shadowSize && rows.reserve('env:shadow-map',size*size*8)) shadowSize = size;
+    if (!shadowSize) return false;
+    rig.setShadowSize(shadowSize);
+    for (const tier of foliage) if (!tier.set(smooth)) return false;
+    return true;
+  }
+
+  function prepare(win: EnvWindow) {
+    let sync = prepared.get(win);
+    reserveWindow(win);
+    if (!sync) {
+      if (options.ledger) packKnees(win);
+      for (const tex of [win.terrain.groundTexture,win.terrain.heightTexture]) {
+        tex.minFilter=tex.magFilter=T.NearestFilter;
+        tex.generateMipmaps=false;
+      }
+      // A detached compile must see its own texture identities. The global
+      // placeholders can alias noise, and three coalesces uniforms by UUID.
+      const maps = { ...u, uHeight:{value:win.terrain.heightTexture}, uGround:{value:win.terrain.groundTexture} };
+      installSurfaces(win,maps,history,sceneOutputs);
+      sync = bindWater(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
+      prepared.set(win,sync);
+    }
+    return sync;
+  }
   function check(f: EnvFrame) {
     if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
   }
   return {
-    view, sky, light, overview,
+    view, sky, light, overview, setTier,
+    windowGpuBytes: win => describeWindow(win).bytes,
     ripple(x,z,strength) { active?.water.ripple(x,z,strength,u.uTime.value); },
+    prepare(win) { prepare(win); },
     mount(win,nextEpoch) {
       if (active === win && epoch === nextEpoch) return;
       if (active && nextEpoch<=epoch) throw Error('Window epoch must increase');
+      const sync = prepare(win);
       const {terrain,vegetation}=win;
       u.uOrigin.value.set(...win.origin);
       u.uGround.value=terrain.groundTexture;
       u.uHeight.value=terrain.heightTexture;
-      for (const tex of [terrain.groundTexture,terrain.heightTexture]) {
-        tex.minFilter=tex.magFilter=T.NearestFilter;
-        tex.generateMipmaps=false;
-      }
       if (!active) {
-        weather=createWebGPUWeather(u,vegetation.shaftSites,world.seed,owner);
+        const weatherOwner = new EnvOwner();
+        weather=createWebGPUWeather(u,vegetation.shaftSites,world.seed,weatherOwner);
+        const particles = new GpuInventory();
+        particles.tree(weather.group);
+        for (const tex of weatherOwner.maps) particles.texture(tex);
+        if (!rows.reserve('env:weather',particles.bytes)) {
+          weatherOwner.dispose();
+          throw new RangeError('Environment GPU budget refused weather');
+        }
+        owner.own(weatherOwner);
         weather.setLitRain(true,rig);
         root.add(weather.group);
         tile.traverse(o=>{
@@ -344,11 +512,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         tilePasses=passes.length;
         scene.fogNode=fog(uniform(rig.fogColor),light.air(positionWorld).a);
       } else weather!.setShafts(vegetation.shaftSites);
-      installSurfaces(win,u,history,sceneOutputs);
-      syncWater=bindWater(win.water,u,win.owner,sceneOutputs);
+      syncWater=sync;
       if (active) {
         active.vegetation.beginDynamics(started,0,0,0,true);
         windowGroup.remove(...roots(active));
+        if (active!==win) windows.get(active)?.release?.();
       }
       windowGroup.add(...roots(win));
       passes.length=tilePasses;
@@ -363,6 +531,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       check(frame);
       if (loads.serial!==frame.serial || loads.count>MAX_ACTORS) throw Error('Invalid same-frame supports');
       if (started===frame.serial) return;
+      if (!setTier(frame.smooth)) throw new RangeError('Environment GPU tier awaits retirement');
       const { win, camera, env, elapsed, dt }=frame;
       const layers=view.layers ?? defaults;
       reset=swapped || frame.cut || frame.resetHistory || elapsed<last;
@@ -380,7 +549,6 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const weight=overview ? overviewWeight(hf,perspective) : 0;
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
-      rig.setShadowSize(frame.smooth ? 1024 : 2048);
       if (perspective) rig.followShadowFitted(camera,target,48,win.terrain.height);
       else rig.followShadow(target,Math.min(165,Math.max(15,hf*.8)));
       win.terrain.update();
@@ -428,7 +596,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     },
     dispose() {
       scene.remove(root); scene.fogNode=originalFog;
-      owner.dispose(); active=undefined; passes.length=0;
+      for (const curtain of territory.curtains.children) if (curtain instanceof T.Mesh) curtain.geometry.dispose();
+      for (const tier of foliage) tier.release();
+      owner.dispose(); rows.dispose(); foliage.clear(); active=undefined; passes.length=0;
     },
   };
 }

@@ -14,7 +14,10 @@ import { createVegetation, vegetationFromTextures } from '../src/render/env/vege
 import type { ContactSurface, DynamicsQueries, FruitEvents, GroundQueries, KineticSnapshot, LimbInfo, SupportLoads, VineAnchors, WoodQueries } from '../src/render/env/env-contract';
 import { MAX_ACTORS, MAX_WAKES, MAX_WATER, MAX_BURSTS, MAX_VINES, MAX_FRUIT_DROPS, EVENT_FLOATS } from '../src/render/env/env-contract';
 import { sweepDescriptor, woodRadius } from '../src/render/env/vegetation';
-import { createEnvUniforms, createEnvPasses, type EnvPasses } from '../src/render/webgpu/env-passes';
+import type { EnvWindow } from '../src/render/env/field-env';
+import { createWater } from '../src/render/env/water';
+import { GpuInventory, textureBytes } from '../src/render/env/gpu-resources';
+import { createEnvUniforms, createEnvPasses, type EnvLedger, type EnvPasses } from '../src/render/webgpu/env-passes';
 import { EnvHistory } from '../src/render/webgpu/tsl-env';
 import { probeDue } from '../src/render/webgpu/webgpu-sky';
 
@@ -32,7 +35,7 @@ function fixture() {
   } });
   const kit = vegetationFromTextures(48, u, owner, false, { atlas, leafDetail: atlas, bark: atlas, barkNormal: atlas });
   const vegetation = createVegetation(world, terrain, u, owner, occ, culler, { kit });
-  return { owner, world, u, terrain, vegetation, culler };
+  return { owner, world, u, terrain, vegetation, occ, culler };
 }
 
 test('seed 48 source placements are unchanged from 5a8ece89', t => {
@@ -65,7 +68,77 @@ test('E/1.1 capacities, default wood, explicit biome controls and history clock'
   assert.equal(probeDue(sun,moved,0,0,.49,0,false),false);
   assert.equal(probeDue(sun,moved,0,0,.5,0,false),true);
   assert.equal(probeDue(sun,sun,.08,0,.5,0,false),true);
-  assert.equal(probeDue(sun,sun,0,0,.1,0,true),true);
+  assert.equal(probeDue(sun,sun,0,0,.1,0,true),false);
+  assert.equal(probeDue(sun,sun,0,0,9,0,true),false);
+  assert.equal(probeDue(sun,sun,0,0,0,-Infinity,false),true);
+  assert.equal(probeDue(sun,moved,0,0,.1,0,true),true);
+  assert.equal(probeDue(sun,sun,0,0,.1,0,true,true),true);
+});
+
+test('WebGPU inventory counts shared buffers once and reserves full culled capacity', () => {
+  const tex = new T.DataTexture(new Uint8Array(8*4*4),8,4);
+  tex.generateMipmaps = true;
+  assert.equal(textureBytes(tex),4*(32+8+2+1));
+  assert.equal(textureBytes(tex,true),128);
+  const grid = new T.DataTexture(new Uint16Array(441*441),441,441,T.RedFormat,T.HalfFloatType);
+  assert.equal(textureBytes(grid),441*441*2);
+  const g = new T.BufferGeometry();
+  const data = new T.InterleavedBuffer(new Float32Array(15),5);
+  g.setAttribute('position',new T.InterleavedBufferAttribute(data,3,0));
+  g.setAttribute('uv',new T.InterleavedBufferAttribute(data,2,3));
+  g.setIndex([0,1,2]);
+  const shared = new GpuInventory();
+  shared.geometry(g); shared.texture(tex);
+  assert.equal(shared.bytes,15*4+3*4+172); // r186 widens the Uint16 index.
+  const mat = new T.MeshBasicMaterial({map:tex});
+  const mesh = new T.InstancedMesh(g,mat,20);
+  mesh.setColorAt(0,new T.Color()); mesh.count=0;
+  const local = new GpuInventory(shared);
+  local.tree(mesh); local.tree(mesh);
+  assert.equal(local.bytes,20*(16+3)*4);
+  mesh.dispose(); mat.dispose(); tex.dispose(); grid.dispose(); g.dispose();
+});
+
+test('compressed preparation reserves before binding and releases abandoned GPU windows', () => {
+  const { owner,world,u,terrain,vegetation,occ,culler } = fixture();
+  const water = createWater(terrain,u,owner);
+  const win: EnvWindow = { owner,occ,culler,terrain,vegetation,water,origin:[0,0] };
+  const rows = new Map<string,number>();
+  let denyWindow = true;
+  const ledger: EnvLedger = {
+    reserve(name,bytes,kind) {
+      assert.equal(kind,'env');
+      if (name.startsWith('env:win:') && denyWindow) return false;
+      rows.set(name,bytes);
+      return true;
+    },
+    release(name) { assert.ok(rows.delete(name),name); },
+  };
+  const bridge = createEnvPasses({scene:new T.Scene(),uniforms:u,world,ledger});
+  try {
+    const before = water.mesh.material, size = bridge.windowGpuBytes(win);
+    const knees = vegetation.group.getObjectByName('knees') as T.Mesh;
+    const tex = sweepDescriptor(knees.geometry)!.texture;
+    const bytes = textureBytes(tex);
+    assert.throws(()=>bridge.prepare(win),/refused env:win:/);
+    assert.equal(water.mesh.material,before);
+    assert.equal(tex.type,T.FloatType);
+    denyWindow=false;
+    bridge.prepare(win);
+    const after = water.mesh.material;
+    bridge.prepare(win);
+    assert.notEqual(after,before);
+    assert.equal(water.mesh.material,after);
+    assert.equal(textureBytes(tex),bytes/2);
+    assert.equal(rows.get('env:win:1'),size);
+    assert.equal(bridge.windowGpuBytes(win),size);
+    owner.dispose();
+    assert.deepEqual([...rows.keys()].sort(),['env:shadow-map','env:shared']);
+  } finally {
+    owner.dispose();
+    bridge.dispose();
+  }
+  assert.equal(rows.size,0);
 });
 
 test('all 18 camera fixtures have a locked schema, timing and camera path', () => {
