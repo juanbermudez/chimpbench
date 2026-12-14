@@ -2,6 +2,7 @@
 // Based on shader-skills' ruts.wgsl. Cellular cracks use Worley (1996), A Cellular Texture Basis Function.
 import type { Node, TextureNode } from 'three/webgpu';
 import { vec3, wgsl, wgslFn } from 'three/tsl';
+import { safeSurfaceNormal, safeSurfaceNormalWGSL } from './tsl-specular-aa';
 
 type F = Node<'float'>;
 type V2 = Node<'vec2'>;
@@ -58,7 +59,8 @@ fn envMudCrackPlate(p: vec2f) -> f32 {
 const contactMud = wgslFn(`
 fn envContactMud(stamp: texture_2d<f32>, rect: vec4f, worldXZ: vec2f, surfaceNormal: vec3f,
                  albedo: vec3f, roughness: f32, cavity: f32, wetness: f32, rain: f32, silt: vec3f) -> mat3x3f {
-  let base = mat3x3f(surfaceNormal, albedo, vec3f(roughness, cavity, wetness));
+  let terrainNormal = envSafeSurfaceNormal(surfaceNormal, vec3f(0.0, 1.0, 0.0));
+  let base = mat3x3f(terrainNormal, albedo, vec3f(roughness, cavity, wetness));
   let q = (worldXZ - rect.xy) * rect.z + 0.5;
   if (rect.w <= 0.0 || rect.z <= 0.0 || any(abs(q - 0.5) >= vec2f(0.5))) { return base; }
   let size = vec2i(textureDimensions(stamp, 0));
@@ -72,14 +74,15 @@ fn envContactMud(stamp: texture_2d<f32>, rect: vec4f, worldXZ: vec2f, surfaceNor
   let back = envContactHeight(stamp, q - dz, size);
   let front = envContactHeight(stamp, q + dz, size);
   let gradient = vec2f(right - left, front - back) * (0.5 * strength * rect.z) / texel;
-  let normal = normalize(surfaceNormal - vec3f(gradient.x, 0.0, gradient.y) * surfaceNormal.y);
+  let perturbed = terrainNormal - vec3f(gradient.x, 0.0, gradient.y) * terrainNormal.y;
+  let normal = envSafeSurfaceNormal(perturbed, terrainNormal);
   if (stampValue <= 0.0) { return mat3x3f(normal, albedo, base[2]); }
 
   let profile = envContactProfile(stampValue) * strength;
   let pressed = profile.x;
   let berm = profile.y;
   let poreWetness = max(wetness, pressed * mix(0.25, 0.9, max(wetness, rain)));
-  let pool = rain * smoothstep(0.58, 0.94, stampValue) * smoothstep(0.65, 0.95, surfaceNormal.y) * strength;
+  let pool = rain * smoothstep(0.58, 0.94, stampValue) * smoothstep(0.65, 0.95, terrainNormal.y) * strength;
   let dryMargin = smoothstep(0.015, 0.12, stampValue) * (1.0 - smoothstep(0.19, 0.42, stampValue))
                 * (1.0 - smoothstep(0.12, 0.55, max(poreWetness, rain))) * strength;
   var cracks = 0.0;
@@ -95,7 +98,15 @@ fn envContactMud(stamp: texture_2d<f32>, rect: vec4f, worldXZ: vec2f, surfaceNor
   let roughnessOut = clamp(roughness * mix(1.0, 0.8, pressed) + berm * mix(0.06, 0.17, grain) + 0.15 * cracks, 0.0, 1.0);
   let cavityOut = cavity * (1.0 - 0.35 * pressed) * (1.0 - 0.45 * cracks);
   return mat3x3f(normal, colorOut, vec3f(roughnessOut, cavityOut, max(poreWetness, pool)));
-}`, [stampSample, stampProfile, stampHeight, crackPlate]);
+}`, [stampSample, stampProfile, stampHeight, crackPlate, safeSurfaceNormalWGSL as never]);
+
+/** CPU reference for the stamp's normal response to a world-space height gradient. */
+export function contactMudNormal(
+  surfaceNormal: readonly [number, number, number], gradient: readonly [number, number],
+) {
+  const [x, y, z] = safeSurfaceNormal(surfaceNormal);
+  return safeSurfaceNormal([x - gradient[0] * y, y, z - gradient[1] * y], [x, y, z]);
+}
 
 /**
  * Fragment surface detail for soft ground. Pass E1's existing R8 uContactStamp

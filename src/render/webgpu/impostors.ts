@@ -196,22 +196,33 @@ const CROWN_DEPTH_FALLOFF = 2.2;
 const CROWN_DEPTH_FLOOR = 0.12;
 const CROWN_DEPTH_COHERENT_SHARE = 0.88;
 const INACTIVE_HEIGHT = -2; // ND.B decodes to [-1, 1].
+const MIN_WEIGHT_SUM = 1e-4;
+const MIN_HIT_SUM = 1e-3;
+const COVERAGE_CUTOFF = 0.5;
+type ThreeViews = readonly [number, number, number];
 
-/** Reference for the three-view blend. Validity includes barycentric weight and projection tests. */
-export function crownDepthWeights(heights: readonly [number, number, number], validity: readonly [number, number, number]) {
-  const hMax = Math.max(...heights.map((h, i) => validity[i] > 0 ? h : INACTIVE_HEIGHT));
-  return heights.map((h, i) =>
+/** Reference for depth-coherent attributes. Validity includes triangle, projection and alpha. */
+export function crownDepthWeights(heights: ThreeViews, validity: ThreeViews) {
+  const activeHeights = heights.map((h, i) => validity[i] > 0 ? h : INACTIVE_HEIGHT);
+  const hMax = Math.max(...activeHeights);
+  return activeHeights.map((h, i) =>
     validity[i] * (CROWN_DEPTH_FLOOR + CROWN_DEPTH_COHERENT_SHARE * Math.exp(-Math.max(0, hMax - h) * CROWN_DEPTH_FALLOFF)));
+}
+
+/** Reference for the dither-independent part of silhouette coverage and rejection. */
+export function crownCoverage(projection: ThreeViews, alpha: ThreeViews) {
+  const hitSum = projection[0] * alpha[0] + projection[1] * alpha[1] + projection[2] * alpha[2];
+  const coverage = hitSum / Math.max(projection[0] + projection[1] + projection[2], MIN_WEIGHT_SUM);
+  return { coverage, keep: coverage >= COVERAGE_CUTOFF && hitSum > MIN_HIT_SUM };
 }
 
 const depthWeightsFn = wgslFn(`
 fn crownDepthWeights(heights: vec3f, validity: vec3f) -> vec3f {
   let activeHeights = select(vec3f(${INACTIVE_HEIGHT}.0), heights, validity > vec3f(0.0));
   let hMax = max(activeHeights.x, max(activeHeights.y, activeHeights.z));
-  let depthCoh = exp(-max(vec3f(0.0), vec3f(hMax) - heights) * ${CROWN_DEPTH_FALLOFF});
+  let depthCoh = exp(-max(vec3f(0.0), vec3f(hMax) - activeHeights) * ${CROWN_DEPTH_FALLOFF});
   return validity * (${CROWN_DEPTH_FLOOR} + ${CROWN_DEPTH_COHERENT_SHARE} * depthCoh);
 }`);
-
 
 /** 0 outside the band, 1 inside, with 10% hysteresis on both edges so a crown never flickers at a boundary. */
 export function impostorActive(distance: number, wasActive: boolean): boolean {
@@ -305,7 +316,7 @@ fn crownToWorld(v: vec3f, yaw: f32) -> vec3f {
 }`);
 
 /** WGSL twins exposed for GPU functional readbacks. */
-export const crownWGSL = { octDecode: octDecodeFn, viewBlend: viewBlendFn, frameUV: frameUVFn };
+export const crownWGSL = { octDecode: octDecodeFn, viewBlend: viewBlendFn, frameUV: frameUVFn, depthWeights: depthWeightsFn };
 
 // ---------------------------------------------------------------------------
 // Maps
@@ -489,7 +500,7 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const margin = rho.max(1e-6).log2().clamp(0, maps.mips - 1).ceil().exp2().mul(0.5).max(guard).div(tile);
   const toAtlas = (cell: V2, img: V2) => cell.add(toTile(img).clamp(margin, margin.oneMinus())).div(G);
   const fetch = (map: T.Texture, uv: V2) => texture(map, uv).depth(fLayer).grad(gx, gy) as unknown as V4;
-  const albedoCoverage: V4[] = [], normalDepth: V4[] = [], heights: F[] = [], validity: F[] = [];
+  const albedoCoverage: V4[] = [], normalDepth: V4[] = [], heights: F[] = [], projection: F[] = [];
   for (let k = 0; k < 3; k++) {
     const first = k === 0 ? uv0 : frameUVFn({ o: oLocal, r, cell: cells[k], h: float(0) }) as unknown as V4;
     const h = fetch(maps.normalDepth, toAtlas(cells[k], first.xy)).z.mul(-2).add(1);
@@ -499,25 +510,29 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
     const n = fetch(maps.normalDepth, atlas);
     normalDepth.push(n);
     heights.push(n.z.mul(-2).add(1));
-    validity.push(weights[k].mul(second.z).mul(second.w));
+    projection.push(weights[k].mul(second.z).mul(second.w));
   }
-  const coherentWeights = depthWeightsFn({
-    heights: vec3(heights[0], heights[1], heights[2]), validity: vec3(validity[0], validity[1], validity[2]),
-  }) as unknown as V3;
+  // Keep cutout coverage tied to projection. Transparent texels carry
+  // dilated ND data but cannot occlude or contribute to the shaded hit.
+  const projected = vec3(projection[0], projection[1], projection[2]);
+  const validity = projected.mul(vec3(albedoCoverage[0].w, albedoCoverage[1].w, albedoCoverage[2].w));
+  const sumComponents = vec3(1);
+  const hitSum = validity.dot(sumComponents);
+  const coverage = hitSum.div(projected.dot(sumComponents).max(MIN_WEIGHT_SUM));
+  const coherentWeights = depthWeightsFn({ heights: vec3(heights[0], heights[1], heights[2]), validity }) as unknown as V3;
   const blendWeights = [coherentWeights.x, coherentWeights.y, coherentWeights.z];
-  let wSum: F = float(0), cov: F = float(0), aoSum: F = float(0), hSum: F = float(0);
+  const wSum = coherentWeights.dot(sumComponents);
+  let aoSum: F = float(0), hSum: F = float(0);
   let albedo: V3 = vec3(0, 0, 0), normal: V3 = vec3(0, 0, 0);
   for (let k = 0; k < 3; k++) {
     const a = albedoCoverage[k], n = normalDepth[k], w = blendWeights[k];
-    wSum = wSum.add(w);
-    cov = cov.add(a.w.mul(w));
     albedo = albedo.add(a.xyz.mul(w));
     normal = normal.add((octDecodeFn({ e: n.xy }) as unknown as V3).mul(w));
     aoSum = aoSum.add(n.w.mul(w));
-    hSum = hSum.add(heights[k].mul(w));
+    hSum = hSum.add(w.greaterThan(0).select(heights[k], float(0)).mul(w));
   }
-  const inv = float(1).div(wSum.max(1e-4));
-  const coverage = cov.mul(inv), ao = aoSum.mul(inv), height = hSum.mul(inv);
+  const inv = float(1).div(wSum.max(MIN_WEIGHT_SUM));
+  const ao = aoSum.mul(inv), height = hSum.mul(inv);
   const fruitMask = smoothstep(0.55, 0.85, height.mul(0.5).add(0.5)).mul(tint.w);
   const base = mix(albedo.mul(inv), varying(tint.xyz) as unknown as V3, fruitMask);
   // Rejected views can leave a zero sum: guard before normalizing so no fragment carries NaN.
@@ -539,7 +554,7 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const air = light.air(pWorld);
   const color = lit.mul(air.w.oneMinus()).add(air.xyz);
   const dither = interleavedGradientNoise(screenCoordinate.xy);
-  const keep = coverage.greaterThanEqual(0.5).and(wSum.greaterThan(1e-3)).and(dither.lessThan(flat1(fade)));
+  const keep = coverage.greaterThanEqual(COVERAGE_CUTOFF).and(hitSum.greaterThan(MIN_HIT_SUM)).and(dither.lessThan(flat1(fade)));
   return { position: world, color, coverage, normal: nWorld, weight: wSum, opacity: keep.select(float(1), float(0)) };
 }
 

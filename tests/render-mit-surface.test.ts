@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from 'three/webgpu';
-import { float, ivec2, normalLocal, normalWorld, positionGeometry, positionWorld, texture, textureLoad, varying, vec2, vec3, vec4 } from 'three/tsl';
-import { specularAARoughness, tslSpecularAA } from '../src/render/webgpu/tsl-specular-aa';
+import { float, ivec2, normalLocal, normalWorld, positionGeometry, positionView, positionWorld, texture, textureLoad, varying, vec2, vec3, vec4 } from 'three/tsl';
+import { safeSurfaceNormal, specularAARoughness, tslSpecularAA } from '../src/render/webgpu/tsl-specular-aa';
 import { capillaryWetness, porosity, tslCapillaryWetness, tslPorosity, tslWetMaterial, wetMaterial } from '../src/render/webgpu/tsl-wetness';
-import { tslContactMud } from '../src/render/webgpu/tsl-contact-mud';
+import { contactMudNormal, tslContactMud } from '../src/render/webgpu/tsl-contact-mud';
 import { GRASS_REACH, grassBendReference, treeBendReference, tslGrassBend, tslTreeBend } from '../src/render/webgpu/tsl-wind-bend';
 import { STAMP_SIZE, STAMP_SPAN } from '../src/render/env/occluders';
 import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
@@ -68,6 +68,31 @@ test('metal has no pore response, and submerged soil keeps saturated pores with 
   assert.deepEqual(wall.normal, drySoil.normal);
 });
 
+const up = [0, 1, 0] as const;
+const zero = [0, 0, 0] as const;
+const opposing = [0, -1, 0] as const;
+const nearlyOpposing = [1.5e-6, -Math.sqrt(1 - (1.5e-6) ** 2), 0] as const;
+
+test('wetness, specular AA and mud choose a finite unit normal for cancelling or zero inputs', () => {
+  for (const normal of [opposing, nearlyOpposing, zero]) {
+    const wet = wetMaterial({ ...drySoil, normal, surfaceNormal: up, metallic: 1, roughness: 0.2, wetness: 0.5, submerged: 0 });
+    assert.equal(wet.film, 0.5);
+    assert.deepEqual(wet.normal, up);
+    close(Math.hypot(...wet.normal), 1);
+  }
+  for (const normal of [zero, [1e-7, 0, 0] as const]) {
+    const wet = wetMaterial({ ...drySoil, normal, surfaceNormal: zero });
+    assert.deepEqual(wet.normal, up);
+    assert.deepEqual(safeSurfaceNormal(normal, [0, 0, 2]), [0, 0, 1]);
+    assert.deepEqual(safeSurfaceNormal(normal, zero), up);
+    assert.deepEqual(contactMudNormal(normal, [0, 0]), up);
+    const bumped = contactMudNormal(normal, [0.75, 0]);
+    assert.deepEqual(bumped, [-0.6, 0.8, 0]);
+    close(Math.hypot(...bumped), 1);
+  }
+  assert.deepEqual(contactMudNormal(opposing, [0, 0]), opposing);
+});
+
 test('the capillary fringe reaches farther into porous banks and cavities retain more moisture', () => {
   close(capillaryWetness(0.015, 0, 0, 1), 0.5);
   close(capillaryWetness(0.1, 1, 0, 1), 0.5);
@@ -99,6 +124,33 @@ test('the bent grass centreline preserves length and its rotated up vector follo
   const maxBend = grassBendReference(1, along, Math.PI / 2, up);
   assert.ok(Math.hypot(maxBend.offset[0], maxBend.offset[2]) <= GRASS_REACH);
   assert.deepEqual(grassBendReference(1, [0, 0], 1, up), { offset: [0, 0, 0], normal: [0, 1, 0] });
+});
+
+test('the grass arc is continuous across the float32 switch and follows the analytic slope', () => {
+  const f = Math.fround;
+  const cutoff = f(0.02), below = cutoff - 2 ** -29;
+  // Round each WGSL arithmetic operation, including trig results, to f32.
+  function arcF32(a: number) {
+    const squared = f(a * a);
+    if (a < cutoff) return [f(a * f(0.5 - f(squared / 24))), f(1 - f(squared / 6))];
+    const halfSine = f(Math.sin(f(a * 0.5)));
+    return [f(f(f(2 * halfSine) * halfSine) / a), f(f(Math.sin(a)) / a)];
+  }
+  const left = arcF32(below), right = arcF32(cutoff);
+  close(left[0], right[0], 4e-9);
+  close(left[1], right[1], 8e-8);
+  // Compare one-sided secant slopes independently to the exact circular arc.
+  const exact = (a: number) => [(2 * Math.sin(a / 2) ** 2) / a, Math.sin(a) / a];
+  for (const [a, b] of [[f(cutoff - 0.001), below], [cutoff, f(cutoff + 0.001)]]) {
+    for (const [i, tolerance] of [4e-6, 8e-5].entries()) {
+      close((arcF32(b)[i] - arcF32(a)[i]) / (b - a), (exact(b)[i] - exact(a)[i]) / (b - a), tolerance);
+    }
+    for (const angle of [a, b]) {
+      const { offset } = grassBendReference(1, [1, 0], angle, up);
+      close(offset[0], arcF32(angle)[0], 4e-9);
+      close(offset[1] + 1, arcF32(angle)[1], 8e-8);
+    }
+  }
 });
 
 test('tree offset is root-anchored with quadratic lean and matching pivot and ray-space translation', () => {
@@ -141,11 +193,15 @@ test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samp
 
   // Exercise both the default view-space Z and an explicit displaced depth.
   material.fragmentNode = vec4(vec3(tslSpecularAA(normalWorld, float(0.23)),
-    tslSpecularAA(normalWorld, float(0.31), positionWorld.z), 0), 1);
+    tslSpecularAA(vec3(0), float(0.31), positionView.z.add(0.1), vec3(0, 0, 1)), 0), 1);
   const spec = build('specular AA');
   assert.match(spec.fragment, /dpdx\(/);
   assert.match(spec.fragment, /dpdy\(/);
   assert.match(spec.fragment, /fwidth\(/);
+  const safeNormal = /let fallback = select\([^;]+dot\(surfaceNormal, surfaceNormal\) > 1e-12\);\s*let usable = select\(fallback, n, dot\(n, n\) > 1e-12\);\s*return normalize\(usable\);/;
+  assert.match(spec.fragment, safeNormal);
+  assert.match(spec.fragment, /envSafeSurfaceNormal\([^;]*vec3<f32>\( 0\.0?, 0\.0?, 0\.0? \)/);
+  assert.ok(spec.fragment.lastIndexOf('envSafeSurfaceNormal(') < spec.fragment.lastIndexOf('dpdy('));
   assert.doesNotMatch(spec.vertex, /\b(?:dpdx|dpdy|fwidth)\(/);
 
   const weather = positionWorld.x.fract();
@@ -154,21 +210,29 @@ test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samp
     albedo: vec3(0.36, 0.16, 0.05), normal: normalWorld, surfaceNormal: vec3(0, 1, 0),
     roughness: float(0.85), metallic: float(0), wetness, submerged: positionWorld.y.lessThan(0).toFloat(),
   });
-  material.fragmentNode = vec4(wet.albedo.add(wet.normal), wet.roughness.add(wet.pores).add(wet.film));
+  const cancellingWet = tslWetMaterial({
+    albedo: vec3(...drySoil.albedo), normal: vec3(...opposing), surfaceNormal: vec3(...up),
+    roughness: float(0.2), metallic: float(1), wetness: float(0.5), submerged: float(0),
+  });
+  material.fragmentNode = vec4(wet.albedo.add(wet.normal).add(cancellingWet.normal), wet.roughness.add(wet.pores).add(wet.film));
   const wetWGSL = build('wetness');
   assert.match(wetWGSL.fragment, /pow\(/);
   assert.match(wetWGSL.fragment, /smoothstep\(/);
+  assert.match(wetWGSL.fragment, safeNormal);
 
   material.fragmentNode = vec4(textureLoad(stamp, ivec2(0)).r);
   build('E1 stamp alone', 1);
   const mud = tslContactMud({
-    stamp: texture(stamp), rect: vec4(0, 0, 1 / STAMP_SPAN, 1), worldXZ: positionWorld.xz, surfaceNormal: normalWorld,
+    stamp: texture(stamp), rect: vec4(0, 0, 1 / STAMP_SPAN, 1), worldXZ: positionWorld.xz, surfaceNormal: vec3(0),
     albedo: vec3(0.36, 0.16, 0.05), roughness: float(0.85), cavity: float(1), wetness, rain: weather, silt: vec3(0.25, 0.12, 0.05),
   });
   material.fragmentNode = vec4(mud.albedo.add(mud.normal), mud.roughness.add(mud.cavity).add(mud.wetness));
   const mudWGSL = build('contact mud using the E1 stamp', 1);
   assert.match(mudWGSL.fragment, /textureLoad\(/);
   assert.match(mudWGSL.fragment, /envMudCrackPlate\(/);
+  assert.match(mudWGSL.fragment, safeNormal);
+  assert.match(mudWGSL.fragment, /let terrainNormal = envSafeSurfaceNormal\(surfaceNormal, vec3f\(0.0, 1.0, 0.0\)\);/);
+  assert.match(mudWGSL.fragment, /envSafeSurfaceNormal\(perturbed, terrainNormal\)/);
   assert.doesNotMatch(mudWGSL.fragment, /textureSample\w*\(/);
 
   const grass = tslGrassBend(positionGeometry.y, vec2(0.6, 0.8), positionGeometry.y.mul(0.7), normalLocal);
@@ -177,5 +241,6 @@ test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samp
   material.fragmentNode = vec4(varying(grass.normal), 1);
   const wind = build('wind bend');
   assert.match(wind.vertex, /envGrassArc\(/);
+  assert.match(wind.vertex, /let halfSine = sin\(a \* 0\.5\);\s*outward = \(2\.0 \* halfSine \* halfSine\) \/ a;/);
   assert.match(wind.vertex, /envTreeBend\(/);
 });

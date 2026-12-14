@@ -10,8 +10,8 @@ import * as T from 'three/webgpu';
 import { float, ivec2, positionWorld, texture, textureLoad, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import {
   IMPOSTOR_CAP_BYTES, IMPOSTOR_GRID, IMPOSTOR_GUARD, IMPOSTOR_POLE_Y, IMPOSTOR_SIZE, IMPOSTOR_TILE, compressedArrayBytes,
-  createCrownImpostors, createFallbackImpostorMaps, crownDepthWeights, decodeHeight, fallbackImpostorBytes, foldCell, foldOct01, frameBasis,
-  frameDirection, frameUV, impostorActive, impostorBytes, impostorFade, octDecodeY, octEncodeY, tileUV, viewBlend,
+  createCrownImpostors, createFallbackImpostorMaps, crownCoverage, crownDepthWeights, decodeHeight, fallbackImpostorBytes, foldCell, foldOct01, frameBasis,
+  frameDirection, frameUV, impostorActive, impostorBytes, impostorFade, octDecodeY, octEncodeY, productionImpostorMaps, tileUV, viewBlend,
 } from '../src/render/webgpu/impostors';
 import {
   CAUSTIC_MAX, CAUSTIC_MIN, CAUSTIC_SIZE, CAUSTIC_TILE_BYTES, FLOW_CHART_BITS_BYTES, FLOW_CHART_BYTES, FLOW_CHART_CELL_M,
@@ -119,7 +119,9 @@ test('all 64 view centres match the Sol bake: direction, basis and unit weight',
     viewBlend(u, v, o);
     assert.equal(o[0], ix, `centre ${ix},${iy} column`); assert.equal(o[1], iy, `centre ${ix},${iy} row`);
     close(o[6], 1, 1e-12, `centre ${ix},${iy} has full weight`);
-    assert.deepEqual(crownDepthWeights([-0.8, 1, 0.7], [o[6], o[7], o[8]]), [1, 0, 0]);
+    const projected = [o[6], o[7], o[8]] as const;
+    assert.deepEqual(crownDepthWeights([-0.8, 1, 0.7], projected), [1, 0, 0]);
+    assert.deepEqual(crownCoverage(projected, [1, 1, 1]), { coverage: 1, keep: true });
     if (sol[1] > 1e-12) upper++; else if (sol[1] < -1e-12) lower++; else equator++;
     if (Math.abs(sol[1]) > IMPOSTOR_POLE_Y) poles++;
     // An on-axis ray through the centre lands mid-image, −up is image +y.
@@ -180,6 +182,24 @@ test('depth coherence preserves equal-depth unit weights and rejects inactive fo
   assert.ok(weights[2] > 0.5 * 0.12 && weights[2] < 0.5);
   const blendedHeight = (weights[0] * 0.5 - weights[2] * 0.5) / (weights[0] + weights[2]);
   assert.ok(blendedHeight > 0.3 && blendedHeight < 0.5, 'the normalized hit moves toward the front layer');
+});
+
+test('transparent crown texels cannot change a hit or the cutout as dilated depth varies', () => {
+  const projected = [0.6, 0.4, 0] as const;
+  const alpha = [1, 0, 0] as const;
+  const validity = [projected[0] * alpha[0], projected[1] * alpha[1], projected[2] * alpha[2]] as const;
+  const blank = [0, 0, 0] as const;
+  for (const emptyHeight of [-1, -0.5, 0.5, 1, 999, NaN, Infinity, -Infinity]) {
+    const heights = [-0.5, emptyHeight, NaN] as const;
+    assert.deepEqual(crownDepthWeights(heights, validity), [0.6, 0, 0]);
+    assert.deepEqual(crownCoverage(projected, alpha), { coverage: 0.6, keep: true });
+    assert.deepEqual(crownDepthWeights(heights, blank), blank);
+    assert.deepEqual(crownCoverage(projected, blank), { coverage: 0, keep: false });
+  }
+  assert.deepEqual(crownCoverage(projected, [0.5, 0, 0]), { coverage: 0.3, keep: false });
+  assert.deepEqual(crownCoverage(projected, [1, 1, 1]), { coverage: 1, keep: true });
+  assert.deepEqual(crownCoverage(blank, [1, 1, 1]), { coverage: 0, keep: false });
+  assert.deepEqual(crownCoverage([1e-3, 0, 0], alpha), { coverage: 1, keep: false });
 });
 
 test('tile mapping keeps the inner image and every sampled mip inside its guard', () => {
@@ -529,7 +549,16 @@ test('WGSL builder keeps every E3 stage within 6 samplers and 16 textures', () =
   const crown = bindings(renderer, crowns.mesh, crowns.material);
   within(crown.vertex, 'impostor vertex'); within(crown.fragment, 'impostor fragment');
   assert.equal(crown.vertex.samplers, 0, 'impostor vertex is samplerless');
-  assert.equal(crown.fragment.samplers, 4, 'impostor: albedo/coverage + normal/depth + bridge SH + fog');
+  assert.deepEqual(crown.fragment, { samplers: 4, textures: 5 }, 'impostor includes a samplerless visibility binding');
+  for (const tier of ['high', 'smooth'] as const) {
+    const variant = createCrownImpostors({
+      light, maps: productionImpostorMaps(tier, maps.albedoCoverage, maps.normalDepth), time: float(0), capacity: 4,
+    });
+    const stages = bindings(renderer, variant.mesh, variant.material);
+    assert.deepEqual(stages.vertex, { samplers: 0, textures: 0 }, tier);
+    assert.deepEqual(stages.fragment, { samplers: 4, textures: 5 }, tier);
+    variant.dispose();
+  }
   assert.match(crown.wgsl, /textureSampleGrad\(/, 'shared explicit gradients across views');
   assert.match(crown.wgsl, /texture_2d_array<f32>/, 'archetype arrays');
   assert.match(crown.wgsl, /crownDepthWeights\(\s*vec3<f32>\(/, 'the crown fragment uses three-view depth weighting');
@@ -590,6 +619,13 @@ test('E3 optics sources use no Math.random', () => {
 
 const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const playwright = homedir() + '/.cache/chimpbench/playwright/node_modules/playwright-core/index.mjs';
+
+const crownDepthCases = [
+  { name: 'equal', heights: [-0.7, -0.7, -0.7], validity: [0.5, 0.25, 0.25] },
+  { name: 'rear', heights: [0.5, 0, -0.5], validity: [0.5, 0.25, 0.25] },
+  { name: 'inactive', heights: [-0.5, 1, 0.5], validity: [0.6, 0, 0] },
+  { name: 'all rejected', heights: [-1, 0.2, 1], validity: [0, 0, 0] },
+] as const;
 
 const gpuEntry = `
 import * as T from 'three/webgpu';
@@ -692,6 +728,17 @@ export async function probe() {
     seen.add(b[k * 4 + 1] + ',' + b[k * 4 + 2]);
   }
   out.crown64 = { dirErr, cellErr, wErr, cells: seen.size };
+
+  const depthTarget = floatTarget(16, 1);
+  out.crownDepth = [];
+  for (const { heights, validity } of ${JSON.stringify(crownDepthCases)}) {
+    const depthBlend = crownWGSL.depthWeights({ heights: vec3(...heights), validity: vec3(...validity) });
+    const material = quadInto(renderer, depthTarget, vec4(depthBlend, 1));
+    const pixel = await read(renderer, depthTarget, 16, 1);
+    out.crownDepth.push(pixel.slice(0, 3));
+    material.dispose();
+  }
+  depthTarget.dispose();
 
   // Crown compile (High and Smooth descriptors) and normal-NaN at eye offset (24, -70, 12).
   const fb = createFallbackImpostorMaps(64);
@@ -899,6 +946,7 @@ test('E3 WebGPU modules compile and pass functional readbacks in Chrome (E3_WEBG
   await page.goto('http://localhost/');
   type Out = {
     crown64: { dirErr: number; cellErr: number; wErr: number; cells: number };
+    crownDepth: number[][];
     normals: { covered: number; bad: number };
     dry: { dryOff: number; wetMin: number; wetMax: number };
     channelEnd: { far: number; farMember: number; mid: number; midMember: number };
@@ -920,6 +968,11 @@ test('E3 WebGPU modules compile and pass functional readbacks in Chrome (E3_WEBG
   assert.ok(r.modules >= 10, `compiled ${r.modules} shader modules`);
   assert.ok(r.peakFragmentSamplers <= 6 && r.peakFragmentTextures <= 16, `peak ${r.peakFragmentSamplers} samplers / ${r.peakFragmentTextures} textures`);
   assert.equal(r.crown64.cells, 64, 'all 64 cells');
+  assert.equal(r.crownDepth.length, crownDepthCases.length);
+  for (const [i, { name, heights, validity }] of crownDepthCases.entries()) {
+    const expected = crownDepthWeights(heights, validity);
+    expected.forEach((weight, channel) => close(r.crownDepth[i][channel], weight, 1e-6, `depth parity ${name} view ${channel}`));
+  }
   assert.ok(r.crown64.dirErr <= 1e-5 && r.crown64.cellErr <= 1e-4 && r.crown64.wErr <= 1e-5, `crown centres ${JSON.stringify(r.crown64)}`);
   assert.ok(r.normals.covered > 20 && r.normals.bad === 0, `crown normals ${JSON.stringify(r.normals)}`);
   assert.equal(r.dry.dryOff, 0, 'dry caustic is exactly 1');

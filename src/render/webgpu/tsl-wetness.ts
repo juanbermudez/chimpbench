@@ -3,6 +3,7 @@
 // Twomey et al. (1986), Reflectance and Albedo Differences Between Wet and Dry Surfaces.
 import { MathUtils, type Node } from 'three/webgpu';
 import { float, mix, smoothstep } from 'three/tsl';
+import { safeSurfaceNormal, tslSafeSurfaceNormal } from './tsl-specular-aa';
 
 export const WET_DARKENING_POWER = 1.6;
 export const WET_PORE_SMOOTHING = 0.7;
@@ -54,12 +55,15 @@ export function wetMaterial(o: WetMaterial<number, RGB>) {
   const pores = Math.min(w / WET_PORES_FULL, 1) * porous;
   const film = MathUtils.lerp(w, MathUtils.smoothstep(w, WET_PORES_FULL, 1), porous) * (1 - o.submerged);
   const pooling = film * MathUtils.smoothstep(o.surfaceNormal[1], 0.5, 0.9);
-  const n = o.normal.map((v, i) => MathUtils.lerp(v, o.surfaceNormal[i], pooling));
-  const length = Math.hypot(...n) || 1;
+  const n: RGB = [
+    MathUtils.lerp(o.normal[0], o.surfaceNormal[0], pooling),
+    MathUtils.lerp(o.normal[1], o.surfaceNormal[1], pooling),
+    MathUtils.lerp(o.normal[2], o.surfaceNormal[2], pooling),
+  ];
   return {
     albedo: o.albedo.map(v => MathUtils.lerp(v, Math.max(v, 0) ** WET_DARKENING_POWER, pores)),
     roughness: MathUtils.lerp(o.roughness * MathUtils.lerp(1, WET_PORE_SMOOTHING, pores), WET_FILM_ROUGHNESS, film),
-    normal: n.map(v => v / length),
+    normal: safeSurfaceNormal(n, o.surfaceNormal),
     pores, film,
   };
 }
@@ -75,7 +79,7 @@ export function tslWetMaterial(o: WetMaterial<F, V3>) {
   return {
     albedo: mix(o.albedo, soaked, pores),
     roughness: mix(roughnessMid, float(WET_FILM_ROUGHNESS), film),
-    normal: mix(o.normal, o.surfaceNormal, pooling).normalize(),
+    normal: tslSafeSurfaceNormal(mix(o.normal, o.surfaceNormal, pooling), o.surfaceNormal),
     pores, film,
   };
 }

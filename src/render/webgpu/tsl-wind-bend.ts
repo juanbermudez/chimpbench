@@ -27,7 +27,8 @@ fn envGrassArc(height: f32, along: vec2f, angle: f32, bladeNormal: vec3f) -> mat
   var outward = a * (0.5 - a2 / 24.0);
   var up = 1.0 - a2 / 6.0;
   if (a >= ${GRASS_SMALL_ANGLE}) {
-    outward = (1.0 - cosine) / a;
+    let halfSine = sin(a * 0.5);
+    outward = (2.0 * halfSine * halfSine) / a;
     up = sine / a;
   }
   let displacement = vec3f(direction.x * outward, up - 1.0, direction.y * outward) * height;
@@ -47,7 +48,8 @@ export function grassBendReference(height: number, along: readonly [number, numb
   const a = length < 1e-6 ? 0 : Math.min(Math.max(angle, 0), GRASS_MAX_ANGLE);
   const [dx, dz] = along.map(x => x / Math.max(length, 1e-6));
   const sine = Math.sin(a), cosine = Math.cos(a);
-  const outward = a < GRASS_SMALL_ANGLE ? a * (0.5 - a * a / 24) : (1 - cosine) / a;
+  const halfSine = Math.sin(a * 0.5);
+  const outward = a < GRASS_SMALL_ANGLE ? a * (0.5 - a * a / 24) : (2 * halfSine * halfSine) / a;
   const up = a < GRASS_SMALL_ANGLE ? 1 - a * a / 6 : sine / a;
   const axisDot = dz * n[0] - dx * n[2];
   const offset: XYZ = [dx * outward * height, (up - 1) * height, dz * outward * height];
