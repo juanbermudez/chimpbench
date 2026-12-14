@@ -234,13 +234,14 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     capacity: options.skinCapacity ?? SKIN_CAPACITY,
   });
 
-  let culler: GpuCullerRuntime;
+  let rawCuller: GpuCullerRuntime;
   try {
-    culler = createGpuCuller({ ledger, lightViews, hiZ: hiZOpt });
+    rawCuller = createGpuCuller({ ledger, lightViews, hiZ: hiZOpt });
   } catch (error) {
     skinning.dispose();
     throw error;
   }
+  const rawRegister = rawCuller.register.bind(rawCuller);
 
   // Ownership separation between E1 CPU culling (`win.culler`) and GPU culling (`gpu-culler.ts`).
   // `windowCpuKinds` is authoritative for the active window mount; `mountHandoffs` is strictly scoped to
@@ -301,6 +302,46 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
     if (windowCpuKinds.has(name)) return true;
     return baseCpuKinds.has(name) && !mountHandoffs.has(name);
   }
+
+  function registerCullKind(kind: CullKind): CullHandleRuntime {
+    assertAlive();
+    if (isCpuCulled(kind.name)) {
+      throw new Error(`GPU cull kind "${kind.name}" is already culled on the CPU by E1 win.culler; hand off before registering`);
+    }
+    const raw = rawRegister(kind);
+    // Keep the real Handle instance so culler.kernels() and culler.reference() accept it directly.
+    liveHandles.add(raw);
+    freshHandles.add(raw);
+    const originalDispose = raw.dispose.bind(raw);
+    raw.dispose = () => {
+      liveHandles.delete(raw);
+      freshHandles.delete(raw);
+      frameRetestEligible.delete(raw);
+      originalDispose();
+    };
+    return raw;
+  }
+
+  // Guarded culler facade exposed on both `driver.culler` and frame hook callbacks so every `.register(kind)`
+  // call passes through the same CPU-ownership check, handle/fresh tracking, and disposal cleanup.
+  const culler: GpuCullerRuntime = {
+    get views() { return rawCuller.views; },
+    get hiZ() { return rawCuller.hiZ; },
+    get hiZSize() { return rawCuller.hiZSize; },
+    get occlusionActive() { return rawCuller.occlusionActive; },
+    get retestView() { return rawCuller.retestView; },
+    register: registerCullKind,
+    setFrame: (frame) => rawCuller.setFrame(frame),
+    cull: (gpu, cullPhase) => rawCuller.cull(gpu, cullPhase),
+    buildHiZ: (gpu, depth) => rawCuller.buildHiZ(gpu, depth),
+    reference: (viewProj, hiZ, hiZW, hiZH, handle, out, occlusionViewProj) =>
+      rawCuller.reference(viewProj, hiZ, hiZW, hiZH, handle, out, occlusionViewProj),
+    referenceTwoPhase: (viewProj, previousViewProj, previousHiZ, freshHiZ, hiZW, hiZH, handle, main, retest, allowed) =>
+      rawCuller.referenceTwoPhase(viewProj, previousViewProj, previousHiZ, freshHiZ, hiZW, hiZH, handle, main, retest, allowed),
+    kernels: (handle) => rawCuller.kernels(handle),
+    hiZKernels: (depth) => rawCuller.hiZKernels(depth),
+    dispose: () => rawCuller.dispose(),
+  };
 
   function preflightDepth(depth: T.Texture): boolean {
     const [dw, dh] = textureSize(depth);
@@ -561,24 +602,7 @@ export function createC4GpuDriver(options: C4GpuDriverOptions): C4GpuDriver {
       skinning.release(job);
     },
 
-    registerCullKind(kind) {
-      assertAlive();
-      if (isCpuCulled(kind.name)) {
-        throw new Error(`GPU cull kind "${kind.name}" is already culled on the CPU by E1 win.culler; hand off before registering`);
-      }
-      const raw = culler.register(kind);
-      // Keep the real Handle instance so culler.kernels() and culler.reference() accept it directly.
-      liveHandles.add(raw);
-      freshHandles.add(raw);
-      const originalDispose = raw.dispose.bind(raw);
-      raw.dispose = () => {
-        liveHandles.delete(raw);
-        freshHandles.delete(raw);
-        frameRetestEligible.delete(raw);
-        originalDispose();
-      };
-      return raw;
-    },
+    registerCullKind,
 
     syncCpuCulledWindow(win) {
       assertAlive();

@@ -1005,6 +1005,70 @@ test('C4-D driver: enforces single-pyramid pass order (skin -> cull -> prepass -
   );
   assert.equal(ePopulated.retestPending, true, 'nonempty occlusion batch reports retestPending when externally consumed');
   emptyDriver.dispose();
+
+  // R3 regression: registering via the public `driver.culler.register(kind)` route (and the culler passed to hooks)
+  // MUST go through the exact same handle tracking & retest consumption rules across all 3 consumer modes!
+  for (const mode of ['no-consumer', 'external', 'draw-callback'] as const) {
+    const pubDriver = createC4GpuDriver({ bones: bonesTexture(1) });
+    const pubTrace: string[] = [];
+    const pubGpu = { compute: (node: T.ComputeNode) => { pubTrace.push(node.name); } } as unknown as T.WebGPURenderer;
+    const pubDepth = new T.DepthTexture(1920, 1200);
+    pubDepth.type = T.FloatType;
+    const h = pubDriver.culler.register(testKind('actors', 32));
+    packGroup(h.groups, 0, 0, 0, -5, 1, 0, 4, h.kind, 0);
+    h.setCounts(4, 1);
+
+    // Frame 1: prepass only (no cut, fresh handle + no previous Hi-Z -> no retest).
+    let hookCuller: unknown = null;
+    const pf1 = pubDriver.runFrame(
+      pubGpu,
+      { serial: 1, origin: [0, 0], viewProj: IDENTITY, cut: false, rotation: 0, depth: pubDepth },
+      { drawPrepass(_g, c) { hookCuller = c; pubTrace.push('prepass'); } },
+    );
+    assert.equal(hookCuller, pubDriver.culler, 'hook receives the guarded culler facade');
+    assert.equal(pf1.retestPending, false);
+
+    // Frame 2: nonempty recovery dispatch (`cull-retest:actors`) must enforce all 3 consumer modes identically.
+    pubTrace.length = 0;
+    if (mode === 'no-consumer') {
+      assert.throws(
+        () => pubDriver.runFrame(
+          pubGpu,
+          { serial: 2, origin: [0, 0], viewProj: IDENTITY, cut: false, rotation: 0, depth: pubDepth },
+          { drawPrepass() { pubTrace.push('prepass'); } },
+        ),
+        /hooks\.drawRetest/,
+      );
+      assert.ok(pubTrace.includes('cull-retest:actors'), 'retest dispatched before missing-consumer throw');
+    } else if (mode === 'external') {
+      const pf2 = pubDriver.runFrame(
+        pubGpu,
+        { serial: 2, origin: [0, 0], viewProj: IDENTITY, cut: false, rotation: 0, depth: pubDepth },
+        { drawPrepass() { pubTrace.push('prepass'); }, externalRetestDraw: true },
+      );
+      assert.equal(pf2.occlusionActive, true);
+      assert.equal(pf2.retestPending, true, 'public culler.register reports retestPending=true for externalRetestDraw');
+      assert.ok(pubTrace.includes('cull-retest:actors'));
+    } else {
+      let retestCalls = 0;
+      const pf2 = pubDriver.runFrame(
+        pubGpu,
+        { serial: 2, origin: [0, 0], viewProj: IDENTITY, cut: false, rotation: 0, depth: pubDepth },
+        {
+          drawPrepass() { pubTrace.push('prepass'); },
+          drawRetest(_g, c) {
+            assert.equal(c, pubDriver.culler, 'drawRetest receives guarded culler facade');
+            retestCalls++;
+            pubTrace.push('retest-draw');
+          },
+        },
+      );
+      assert.equal(retestCalls, 1, 'public culler.register invokes drawRetest exactly once');
+      assert.equal(pf2.retestPending, false, 'drawRetest cleared retestPending');
+      assert.ok(pubTrace.includes('cull-retest:actors') && pubTrace.includes('retest-draw'));
+    }
+    pubDriver.dispose();
+  }
 });
 
 test('C4-D driver: resize (1920x1200 <-> 1440x900 <-> custom) invalidates Hi-Z, disposes stale kernels, keeps pyramid textures', () => {
@@ -1127,6 +1191,7 @@ test('C4-D driver: EnvTargets.hiZ exposure (High vs Smooth) and E1 CPU vegetatio
   scoped.syncCpuCulledWindow({ culler: { kinds: [{ name: 'rocks' }] } });
   assert.equal(scoped.isCpuCulled('rocks'), true, 'remount containing rocks stays CPU-owned');
   assert.throws(() => scoped.registerCullKind(testKind('rocks', 32)), /already culled on the CPU/);
+  assert.throws(() => scoped.culler.register(testKind('rocks', 32)), /already culled on the CPU/, 'public culler.register also rejects CPU-owned rocks');
   scoped.dispose();
 
   // Reverse-order guard + failed-sync state preservation.
