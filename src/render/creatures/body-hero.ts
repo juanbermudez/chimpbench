@@ -1166,7 +1166,10 @@ export function parseHeroFamilyScene(
   const resolvedFamily: ChimpFamily =
     typeof extras.family?.name === 'string' && (CHIMP_FAMILIES as readonly string[]).includes(extras.family.name)
       ? (extras.family.name as ChimpFamily)
-      : family;
+      : typeof extras.family?.id === 'number' && Number.isInteger(extras.family.id)
+          && extras.family.id >= 0 && extras.family.id < CHIMP_FAMILIES.length
+        ? CHIMP_FAMILIES[extras.family.id]
+        : family;
   const sculptMaxRad = typeof extras.jawOpenMaxRad === 'number' && extras.jawOpenMaxRad > 0 ? extras.jawOpenMaxRad : AU26_SCULPT_MAX;
 
   const parts: Partial<Record<V2PartName, THREE.BufferGeometry>> = {};
@@ -1280,6 +1283,8 @@ export interface HeroFamilyBinder {
   readonly tierMix: { value: number };
   /** Dedicated `<6,000`-vertex portrait bust for `family`, or null (portrait falls back silently to hero mesh). */
   portraitBust(family: ChimpFamily): THREE.BufferGeometry | null;
+  /** Standalone `chimp/portrait-bust` geometry when loaded and validated, or null. */
+  standalonePortraitBust(): THREE.BufferGeometry | null;
   /** Register an externally built `<6,000`-vertex portrait bust for a family (validated; ignored if invalid). */
   setPortraitBust(family: ChimpFamily, bust: THREE.BufferGeometry | null): boolean;
   /** Currently resident shared v2 detail texture arrays + diffusion LUT (null entries when absent/streaming). */
@@ -1614,6 +1619,9 @@ export function createHeroFamilyBinder(options: HeroFamilyBinderOptions): HeroFa
       const standalone = standaloneBustAsset?.bust ?? (standaloneBustAsset ? standaloneBustAsset.geometry : null);
       if (standalone) return standalone;
       return bustMap.get('adult-male') ?? activeMap.get('adult-male')?.bust ?? null;
+    },
+    standalonePortraitBust() {
+      return standaloneBustAsset?.bust ?? (standaloneBustAsset ? standaloneBustAsset.geometry : null);
     },
     setPortraitBust(family, bust) {
       if (!bust) { bustMap.delete(family); return true; }

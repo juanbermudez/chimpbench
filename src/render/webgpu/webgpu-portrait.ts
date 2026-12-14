@@ -194,16 +194,18 @@ export function createGpuPortrait(host: PortraitHost) {
     if (!rawBust) { retireActiveBust(); return null; }
     const pos = rawBust.getAttribute('position');
     if (!pos || pos.count === 0 || pos.count >= PORTRAIT_BUST_MAX_VERTICES) { retireActiveBust(); return null; }
-    if (validatePortraitBust(rawBust).length > 0) { retireActiveBust(); return null; }
-
     const isNewRaw = activeBustRaw !== rawBust;
+    if (isNewRaw && validatePortraitBust(rawBust).length > 0) { retireActiveBust(); return null; }
     if (isNewRaw) {
       retireActiveBust();
       if (host.reserveBust) {
         // Reject unpaired ledger callbacks at runtime: never reserve bust bytes without a paired releaseBust.
         if (typeof host.releaseBust !== 'function') return null;
         const bytes = portraitBustBytes(rawBust);
-        if (!host.reserveBust(bytes)) return null;
+        if (!host.reserveBust(bytes)) {
+          stats.refused++;
+          return null;
+        }
         activeBustBytes = bytes;
       }
     }
