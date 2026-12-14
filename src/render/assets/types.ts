@@ -10,7 +10,7 @@ export type AssetKind = 'glb' | 'ktx2' | 'image' | 'bin';
 /** 1: needed for the first complete look (cold). 2: detail fetched on demand (extended). */
 export type Tier = 1 | 2;
 export type AssetOwner = 'char' | 'env' | 'common';
-export type AssetMetaValue = number | string | boolean | readonly string[];
+export type AssetMetaValue = number | string;
 
 export interface AssetEntry {
   readonly id: string;
@@ -28,9 +28,9 @@ export interface AssetEntry {
   /** Layer of a named texture array this file fills. */
   readonly array?: { readonly name: string; readonly layer: number };
   /**
-   * Free-form facts for the consumer. Two are read by the manager:
+   * Free-form scalar facts for the consumer. Two are read by the manager:
    *  codec: 'etc1s' | 'uastc' on a ktx2 entry (ETC1S has no cheap ASTC path, see pickSource);
-   *  submanifest: true with groups: string[] on a bin entry that points to a deferred list of tier 2 entries.
+   *  submanifest: 1 with groups: 'a,b' (comma-delimited) on a bin entry that points to a deferred list of tier 2 entries.
    */
   readonly meta?: Readonly<Record<string, AssetMetaValue>>;
 }

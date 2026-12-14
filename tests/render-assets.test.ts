@@ -306,7 +306,7 @@ test('the manager fetches the routed file, not the KTX2 one', async () => {
 
 const DETAIL = [entry('kibale/detail/bark', { tier: 2, group: 'kibale/detail' }), entry('kibale/detail/moss', { tier: 2, group: 'kibale/detail' })];
 const pointer = entry('kibale/detail-manifest', { kind: 'bin', tier: 2, group: 'kibale', owner: 'env', file: 'assets/manifest.kibale-detail.0123456789abcdef.json',
-  meta: { submanifest: true, groups: ['kibale/detail'] } });
+  meta: { submanifest: 1, groups: 'kibale/detail,kibale/far' } });
 
 test('a deferred tier 2 list is fetched once, when its group is asked for at tier 2', async () => {
   const s = setup([entry('kibale/ground', { group: 'kibale/detail', owner: 'env' }), pointer]);
@@ -331,7 +331,7 @@ test('a deferred tier 2 list is fetched once, when its group is asked for at tie
 });
 
 test('a request by id finds its entry in a deferred list; an id in no list fails', async () => {
-  const other = entry('char/detail-manifest', { kind: 'bin', tier: 2, group: 'chimp', file: 'assets/manifest.chimp-detail.json', meta: { submanifest: true, groups: ['chimp/detail'] } });
+  const other = entry('char/detail-manifest', { kind: 'bin', tier: 2, group: 'chimp', file: 'assets/manifest.chimp-detail.json', meta: { submanifest: 1, groups: 'chimp/detail' } });
   const s = setup([other, pointer]);
   const moss = s.assets.request('kibale/detail/moss', 1);
   assert.equal(moss.state, 'queued');
@@ -353,6 +353,15 @@ test('a request by id finds its entry in a deferred list; an id in no list fails
   await t.refuse('manifest.kibale-detail.0123456789abcdef.json');
   assert.equal(lost.state, 'failed');
   assert.equal(t.assets.stats().failed, 2, 'the list and the request');
+});
+
+test('a deferred list pointer is scalar: submanifest 1 and comma-delimited groups', () => {
+  const stale = entry('stale-manifest', { kind: 'bin', tier: 2, file: 'assets/manifest.stale.json', meta: { submanifest: 'true', groups: 'stale' } });
+  const s = setup([pointer, stale]);
+  s.assets.requestGroup('stale', 2, 1);
+  assert.equal(s.loads.length, 0, 'only the number 1 marks a pointer');
+  s.assets.requestGroup('kibale/far', 2, 1);
+  assert.deepEqual(s.loads.map(l => l.url), ['/assets/manifest.kibale-detail.0123456789abcdef.json'], 'any group of the comma-delimited list opens it');
 });
 
 test('a published manifest is read from its URL; an unreadable one falls back to the built-in', async () => {

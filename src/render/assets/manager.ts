@@ -48,11 +48,11 @@ function kindOfFile(file: string): AssetKind {
   return file.endsWith('.ktx2') ? 'ktx2' : file.endsWith('.glb') ? 'glb' : IMAGE.test(file) ? 'image' : 'bin';
 }
 export function isSubManifest(entry: AssetEntry): boolean {
-  return entry.kind === 'bin' && entry.meta?.submanifest === true;
+  return entry.kind === 'bin' && entry.meta?.submanifest === 1;
 }
 function subGroups(entry: AssetEntry): readonly string[] {
   const g = entry.meta?.groups;
-  return Array.isArray(g) ? g as readonly string[] : [];
+  return typeof g === 'string' ? g.split(',').filter(Boolean) : [];
 }
 
 /**
