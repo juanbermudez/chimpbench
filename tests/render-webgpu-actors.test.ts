@@ -394,3 +394,45 @@ test('auxiliary actors are held back while their memory is refused, and the laye
   // The layer's own disposal writes through its materials' uniforms: it must find them.
   assert.doesNotThrow(() => stage.dispose());
 });
+
+test('GI-3: 600 frames of the layer, packed and bound for WebGPU, leave the World exactly as its script left it', async () => {
+  const stage = createStage();
+  await stage.ready();
+  stage.frame.layers.social = true; stage.frame.layers.perception = true;
+  const scene = stage.scene as unknown as T.Scene, actors = scene.getObjectByName('creatures'), look = stage.layer.gpu;
+  assert.ok(actors && look, 'the layer exposes its group and its rows');
+  const owner = new Owner(), passes = owner.own(createStubEnvPasses(createMaterials(owner), owner));
+  const rows = look.rows as unknown as T.DataTexture, image = rows.image as { data: Float32Array; width: number; height: number };
+  const previous = owner.own(new T.DataTexture(new Float32Array(image.data.length), image.width, image.height, T.RGBAFormat, T.FloatType));
+  const set = owner.own(createChimpMaterials(rows, previous, passes.light, look.look, look.xray, false));
+  const packer = createBodyPacker(() => true, () => {}), aux = createAuxActors(actors, passes.light, 1);
+  // The stage moves its scripted world and then calls the layer. Everything a frame does after the script is bracketed
+  // here: the layer's update, then what the WebGPU scene adds to it (body meshes repacked, every other mesh bound).
+  const layer = stage.layer as { update(frame: typeof stage.frame): void }, update = layer.update.bind(layer);
+  let frames = 0, moved = 0, last = '';
+  layer.update = frame => {
+    const before = JSON.stringify(stage.world);
+    if (before !== last) moved++;
+    last = before;
+    update(frame);
+    for (const node of actors.children) {
+      const material = chimpMaterial(set, node.name);
+      if (!material) continue;
+      (node as T.Mesh).material = material;
+      packer.bind(node as T.Mesh);
+    }
+    aux.bind();
+    assert.ok(JSON.stringify(stage.world) === before, `frame ${frames}: drawing changed the World`);
+    frames++;
+  };
+  for (let i = 0; i < 600; i++) stage.step(1 / 60);
+  assert.equal(frames, 600);
+  assert.ok(moved >= 30, `the script moved the world on ${moved} frames, so there was something to hold still`);
+  const seen = new Set<number>();
+  for (const id of stage.ids) if (stage.anim(id).visible) seen.add(stage.anim(id).lod);
+  assert.ok(seen.size >= 3, `animals were drawn at ${seen.size} body levels`);
+  layer.update = update;
+  aux.dispose();
+  stage.dispose();
+  owner.dispose();
+});
