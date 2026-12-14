@@ -81,11 +81,28 @@ export function developPortrait(half: Uint16Array, stride: number, out: Uint8Cla
 /** What the picture needs of the renderer. */
 export type PortraitRenderer = Pick<T.WebGPURenderer, 'getRenderTarget' | 'setRenderTarget' | 'getClearColor' | 'getClearAlpha' | 'setClearColor'
   | 'render' | 'compileAsync' | 'readRenderTargetPixelsAsync'>;
-export interface PortraitHost {
+export type PortraitBustLedger =
+  | { reserveBust?: undefined; releaseBust?: undefined }
+  | {
+    /**
+     * Ledger reservation for a bust geometry when the host accounts bust bytes outside `bind()` (one owner per
+     * buffer). Must be paired with `releaseBust` for rejection, bust replacement, fallback retirement, and `dispose()`.
+     */
+    reserveBust: (bytes: number) => boolean;
+    /** Releases bytes previously reserved via `reserveBust`. */
+    releaseBust: (bytes: number) => void;
+  };
+
+export type PortraitHost = {
   renderer: PortraitRenderer;
   scene: T.Scene;
-  /** Gives the layer's portrait mesh this renderer's body material and buffers. False: it cannot be drawn now. */
+  /** Gives the layer's portrait hero mesh this renderer's body material and buffers. False: it cannot be drawn now. */
   bind(mesh: T.Mesh): boolean;
+  /**
+   * Optional distinct binding hook for dedicated `<6,000`-vertex portrait busts (e.g. assigning `createChimpBustStill`
+   * without hero LOD3 morph banks). Falls back to `bind(mesh)` when omitted; hero fallback always uses `bind(mesh)`.
+   */
+  bindBust?: (mesh: T.Mesh, bust: T.BufferGeometry) => boolean;
   /** Asked once, before the target exists, for PORTRAIT_BYTES. False: no picture now; asked again on the next request. */
   reserve(bytes: number): boolean;
   /** Runs what makes the picture's GPU resources (its target on the first draw, its readback buffer), so they are counted with it. */
@@ -98,14 +115,7 @@ export interface PortraitHost {
    * creature layer's `chimp-portrait` hero mesh.
    */
   bust?: (id: number) => T.BufferGeometry | null | undefined;
-  /**
-   * Optional ledger reservation for a bust geometry when the host accounts bust bytes outside `bind()` (one owner per
-   * buffer). Paired with `releaseBust` on rejection, bust replacement, fallback retirement, and `dispose()`.
-   */
-  reserveBust?: (bytes: number) => boolean;
-  /** Releases bytes previously reserved via `reserveBust`. */
-  releaseBust?: (bytes: number) => void;
-}
+} & PortraitBustLedger;
 
 /** GPU vertex + index bytes of a bust geometry, deduplicating shared interleaved buffers. */
 export function portraitBustBytes(geometry: T.BufferGeometry): number {
@@ -190,6 +200,8 @@ export function createGpuPortrait(host: PortraitHost) {
     if (isNewRaw) {
       retireActiveBust();
       if (host.reserveBust) {
+        // Reject unpaired ledger callbacks at runtime: never reserve bust bytes without a paired releaseBust.
+        if (typeof host.releaseBust !== 'function') return null;
         const bytes = portraitBustBytes(rawBust);
         if (!host.reserveBust(bytes)) return null;
         activeBustBytes = bytes;
@@ -217,7 +229,8 @@ export function createGpuPortrait(host: PortraitHost) {
       bustMesh.geometry = wrap;
     }
     if (isInstanced) (bustMesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
-    if (!host.bind(bustMesh)) {
+    const bound = host.bindBust ? host.bindBust(bustMesh, rawBust) : host.bind(bustMesh);
+    if (!bound) {
       // Roll back reservation & dispose unused wrapper immediately on bind refusal.
       retireActiveBust();
       return null;

@@ -31,7 +31,7 @@
 import * as T from 'three/webgpu';
 import {
   Fn, attribute, cameraPosition, cameraProjectionMatrix, cameraViewMatrix, float, int, mix, mrt, normalGeometry, normalLocal, positionGeometry,
-  positionWorld, reference, screenCoordinate, smoothstep, step, texture, varyingProperty, vec3, vec4, vertexIndex, wgsl, wgslFn,
+  positionWorld, reference, screenCoordinate, smoothstep, step, texture, varyingProperty, vec2, vec3, vec4, vertexIndex, wgsl, wgslFn,
 } from 'three/tsl';
 import { EAR, EYE } from '../creatures/body';
 import { MORPH_META_MAX_PARTS } from '../creatures/body-hero';
@@ -418,16 +418,26 @@ fn chimpTangent(t: vec3f, n: vec3f) -> vec3f {
   return chimpSafeNorm(across, chimpPerp(nu));
 }`, [NOISE]);
 
-// Uniform-flow groom mip LOD calculator (clamped <= 5 on groom cards, fading smoothly before L7 cutout tail).
+// Uniform-flow groom mip LOD calculator: computes sample LOD from the actual bound flow texture dimensions
+// (e.g. 256x256 WebP fallback vs 512x512 KTX2, clamped to <= min(5, maxLevel)) while keeping the 512-reference
+// screen-space fade envelope cleanly separated so fallback resolution does not shift cutout fade distance.
 const flowMipLod = wgslFn(/* wgsl */`
-fn chimpFlowLod(uv: vec2f, isGroom: f32) -> vec2f {
-  let texUv = uv * 512.0;
-  let dux = dpdx(texUv);
-  let duy = dpdy(texUv);
-  let rho2 = max(dot(dux, dux), dot(duy, duy));
+fn chimpFlowLod(uv: vec2f, isGroom: f32, texSize: vec2f) -> vec2f {
+  let safeSize = max(texSize, vec2f(1.0, 1.0));
+  let duvX = dpdx(uv);
+  let duvY = dpdy(uv);
+  let texDx = duvX * safeSize;
+  let texDy = duvY * safeSize;
+  let rho2 = max(dot(texDx, texDx), dot(texDy, texDy));
   let rawLod = max(0.0, 0.5 * log2(max(rho2, 1.0)));
-  let clampedLod = select(clamp(rawLod, 0.0, 9.0), clamp(rawLod, 0.0, 5.0), isGroom > 0.5);
-  let groomFade = select(1.0, 1.0 - smoothstep(5.0, 6.8, rawLod), isGroom > 0.5);
+  let maxLevel = max(0.0, floor(log2(max(safeSize.x, safeSize.y))));
+  let groomCap = min(5.0, maxLevel);
+  let clampedLod = select(clamp(rawLod, 0.0, maxLevel), clamp(rawLod, 0.0, groomCap), isGroom > 0.5);
+  let refDx = duvX * 512.0;
+  let refDy = duvY * 512.0;
+  let refRho2 = max(dot(refDx, refDx), dot(refDy, refDy));
+  let refLod = max(0.0, 0.5 * log2(max(refRho2, 1.0)));
+  let groomFade = select(1.0, 1.0 - smoothstep(5.0, 6.8, refLod), isGroom > 0.5);
   return vec2f(clampedLod, groomFade);
 }`);
 
@@ -1195,8 +1205,11 @@ function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge,
       const detFace = v2!.material && arrayDepth(v2!.material) > 2
         ? texture(v2!.material, uv.mul(2).clamp()).depth(int(2))
         : vec4(0.5, 0.5, 0.5, 1);
-      // Uniform-flow groom mip clamp (<= L5) and smooth fade before L7 cutout tail.
-      const flowLod = (flowMipLod(uv, isGroom) as unknown as T.Node<'vec2'>).toVar();
+      // Uniform-flow groom mip clamp (bound flow texture width for sample LOD; 512-ref envelope for fade).
+      const flowImg = v2!.flow?.image as { width?: number; height?: number } | undefined;
+      const flowW = typeof flowImg?.width === 'number' && flowImg.width > 0 ? flowImg.width : 512;
+      const flowH = typeof flowImg?.height === 'number' && flowImg.height > 0 ? flowImg.height : flowW;
+      const flowLod = (flowMipLod(uv, isGroom, vec2(flowW, flowH)) as unknown as T.Node<'vec2'>).toVar();
       const detFlow = v2!.flow ? texture(v2!.flow, uv).depth(flowLayer).level(flowLod.x) : vec4(0.5, 0.5, 0.5, 0.5);
       const detTan = vTan ? vTan : vec4(0, 0, 0, 1);
       surface = (surfaceFn(shell, true)(
@@ -1304,6 +1317,53 @@ export function createChimpStill(rows: T.Texture, light: LightBridge, look: Chim
     m.dispose = () => { ownedMeta.dispose(); origDispose(); };
   }
   return m;
+}
+
+/**
+ * Produces portrait-bust-safe v2 bindings from a hero's `ChimpV2Bindings`: strips morph position/normal/metadata
+ * textures and swelling flags so an unmorphed `<6,000`-vertex bust never indexes a hero LOD3 morph bank, derives
+ * `hasTangent` and `hasPart` from the bust geometry itself, and preserves shared detail maps (`albedo`, `normal`,
+ * `material`, `flow`, `diffusion`, `tierMix`).
+ */
+export function bustBindingsFor(
+  v2: ChimpV2Bindings | undefined,
+  bustGeometry?: T.BufferGeometry | null,
+): ChimpV2Bindings | undefined {
+  if (!v2) return undefined;
+  const hasTangent = bustGeometry ? !!bustGeometry.getAttribute('tangent') : false;
+  const hasPart = bustGeometry ? !!bustGeometry.getAttribute('aPart') : !!v2.hasPart;
+  return {
+    albedo: v2.albedo ?? null,
+    normal: v2.normal ?? null,
+    material: v2.material ?? null,
+    flow: v2.flow ?? null,
+    diffusion: v2.diffusion ?? null,
+    morphPos: null,
+    morphNrm: null,
+    morphMeta: null,
+    hasSwellMorph: false,
+    hasTangent,
+    hasPart,
+    morphCount: 0,
+    au26MorphLayer: -1,
+    tongueMorphLayer: -1,
+    tierMix: v2.tierMix,
+  };
+}
+
+/**
+ * Dedicated `<6,000`-vertex portrait bust still material: keeps shared surface detail maps while clearing hero morph
+ * bindings and deriving tangent/part availability from the bust geometry so bust vertices are never displaced by a
+ * hero LOD3 morph bank. Hero fallback portraits continue using `createChimpStill`.
+ */
+export function createChimpBustStill(
+  rows: T.Texture,
+  light: LightBridge,
+  look: ChimpLook,
+  v2?: ChimpV2Bindings,
+  bustGeometry?: T.BufferGeometry | null,
+): T.NodeMaterial {
+  return createChimpStill(rows, light, look, bustBindingsFor(v2, bustGeometry));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

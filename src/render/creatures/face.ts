@@ -313,9 +313,14 @@ export function evalMorphTargets(
   outPos: Float32Array,
   outNrm: Float32Array,
   vertexCount = Math.floor(basePos.length / 3),
+  vertexOffset = 0,
 ): void {
   const floats = vertexCount * 3;
-  for (let i = 0; i < floats; i++) { outPos[i] = basePos[i]; outNrm[i] = baseNrm[i]; }
+  const baseOff = vertexOffset * 3;
+  for (let i = 0; i < floats; i++) {
+    outPos[baseOff + i] = basePos[baseOff + i];
+    outNrm[baseOff + i] = baseNrm[baseOff + i];
+  }
   const targets = Math.min(weights.length, deltaPos.length);
   let anyNormal = false;
   for (let t = 0; t < targets; t++) {
@@ -324,16 +329,16 @@ export function evalMorphTargets(
     const dp = deltaPos[t];
     const dn = t < deltaNrm.length ? deltaNrm[t] : null;
     const pLen = Math.min(floats, dp.length);
-    for (let i = 0; i < pLen; i++) outPos[i] += dp[i] * wt;
+    for (let i = 0; i < pLen; i++) outPos[baseOff + i] += dp[i] * wt;
     if (dn && dn.length >= 3) {
       anyNormal = true;
       const nLen = Math.min(floats, dn.length);
-      for (let i = 0; i < nLen; i++) outNrm[i] += dn[i] * wt;
+      for (let i = 0; i < nLen; i++) outNrm[baseOff + i] += dn[i] * wt;
     }
   }
   if (anyNormal) {
     for (let v = 0; v < vertexCount; v++) {
-      const o = v * 3;
+      const o = baseOff + v * 3;
       const x = outNrm[o], y = outNrm[o + 1], z = outNrm[o + 2];
       const l2 = x * x + y * y + z * z;
       if (l2 > 1e-12) {

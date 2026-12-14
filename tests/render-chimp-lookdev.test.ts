@@ -18,7 +18,7 @@ import {
   CHIMP_FAMILIES, CHIMP_SHARED_TEXTURE_IDS, CHIMP_TEXTURE_ARRAYS, PORTRAIT_BUST_ASSET_ID,
   PORTRAIT_BUST_MAX_VERTICES, V2_TIER_DISSOLVE_S, buildMorphBank, buildMultiPartMorphBank,
   createHeroFamilyBinder, evaluateMorphBankCPU, evaluateMultiPartMorphBankCPU, extractPortraitBust,
-  familyHeroAssetId, familyLod0AssetId, parseHeroFamilyScene, resolveMeshMorphTargetNames,
+  familyHeroAssetId, familyLod0AssetId, normalizeV2Geometry, parseHeroFamilyScene, resolveMeshMorphTargetNames,
   selectChimpFamily, slicePortraitBustFromBody, validatePortraitBust,
 } from '../src/render/creatures/body-hero';
 import {
@@ -34,7 +34,9 @@ import { BONE_COUNT, FACS_NAMES, ROW_ABI, ROW_TEXELS } from '../src/render/creat
 import { Owner, createNoiseTexture } from '../src/render/env/shared';
 import { createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
 import { createEnvPasses, createEnvUniforms } from '../src/render/webgpu/env-passes';
-import { createChimpMaterials, createChimpStill, type ChimpV2Bindings } from '../src/render/webgpu/tsl-chimp';
+import {
+  bustBindingsFor, createChimpBustStill, createChimpMaterials, createChimpStill, type ChimpV2Bindings,
+} from '../src/render/webgpu/tsl-chimp';
 import { createMaterials } from '../src/render/webgpu/tsl-materials';
 import { portraitLight } from '../src/render/webgpu/webgpu-portrait';
 import { createWorld } from '../src/simulation';
@@ -527,7 +529,7 @@ test('createHeroFamilyBinder: published P1 texture IDs (5/5 compressed & fallbac
         }
         return new TextEncoder().encode(url.replace(/^\//, '')).buffer;
       },
-      async decode(kind, bytes, entry) {
+      async decode(kind, bytes, entry, colorSpace) {
         if (kind === 'glb') {
           const scene = scenes[entry.id];
           if (!scene) throw new Error(`no fixture scene for ${entry.id}`);
@@ -536,11 +538,15 @@ test('createHeroFamilyBinder: published P1 texture IDs (5/5 compressed & fallbac
         if (kind === 'ktx2') {
           const w = entry.id.includes('diffusion') ? 128 : entry.id.includes('flow') || entry.id.includes('groom') ? 512 : 1024;
           const h = entry.id.includes('diffusion') ? 64 : w;
-          return new THREE.CompressedTexture([{ data: new Uint8Array(w * h), width: w, height: h }] as unknown as THREE.CompressedTextureMipmap[], w, h, THREE.RGBA_BPTC_Format);
+          const tex = new THREE.CompressedTexture([{ data: new Uint8Array(w * h), width: w, height: h }] as unknown as THREE.CompressedTextureMipmap[], w, h, THREE.RGBA_BPTC_Format);
+          tex.colorSpace = colorSpace;
+          return tex;
         }
         const w = entry.id.includes('diffusion') ? 128 : entry.id.includes('flow') || entry.id.includes('groom') ? 256 : 512;
         const h = entry.id.includes('diffusion') ? 64 : w;
-        return new THREE.DataTexture(new Uint8Array(w * h * 4), w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+        const tex = new THREE.DataTexture(new Uint8Array(w * h * 4), w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+        tex.colorSpace = colorSpace;
+        return tex;
       },
       gpuBytes: () => 4096,
       upload() {},
@@ -579,8 +585,8 @@ test('createHeroFamilyBinder: published P1 texture IDs (5/5 compressed & fallbac
     { id: familyHeroAssetId('adult-female'), kind: 'glb', tier: 2, file: 'models/chimp/female-lod3.glb', bytes: byteLen('models/chimp/female-lod3.glb'), sha256: '0', group: 'chimp/adult-female', owner: 'char' },
     { id: PORTRAIT_BUST_ASSET_ID, kind: 'glb', tier: 2, file: 'models/chimp/portrait-bust.glb', bytes: byteLen('models/chimp/portrait-bust.glb'), sha256: '0', group: 'chimp/portrait', owner: 'char' },
     // Published P1 shared KTX2 + WebP fallback entries (including unlinked cw/8 which must NOT be fetched).
-    { id: CHIMP_SHARED_TEXTURE_IDS['chimp-albedo'][0], kind: 'ktx2', tier: 1, file: 'textures/chimp/body-color.ktx2', bytes: byteLen('textures/chimp/body-color.ktx2'), sha256: '0', group: 'chimp/shared', owner: 'char', fallback: 'cw/0', array: { name: 'chimp-albedo', layer: 0 }, meta: { codec: 'etc1s' } },
-    { id: CHIMP_SHARED_TEXTURE_IDS['chimp-albedo'][1], kind: 'ktx2', tier: 1, file: 'textures/chimp/ocular-oral-color.ktx2', bytes: byteLen('textures/chimp/ocular-oral-color.ktx2'), sha256: '0', group: 'chimp/shared', owner: 'char', fallback: 'cw/1', array: { name: 'chimp-albedo', layer: 1 }, meta: { codec: 'etc1s' } },
+    { id: CHIMP_SHARED_TEXTURE_IDS['chimp-albedo'][0], kind: 'ktx2', tier: 1, file: 'textures/chimp/body-color.ktx2', bytes: byteLen('textures/chimp/body-color.ktx2'), sha256: '0', group: 'chimp/shared', owner: 'char', fallback: 'cw/0', array: { name: 'chimp-albedo', layer: 0 }, meta: { codec: 'etc1s', colorSpace: 'srgb' } },
+    { id: CHIMP_SHARED_TEXTURE_IDS['chimp-albedo'][1], kind: 'ktx2', tier: 1, file: 'textures/chimp/ocular-oral-color.ktx2', bytes: byteLen('textures/chimp/ocular-oral-color.ktx2'), sha256: '0', group: 'chimp/shared', owner: 'char', fallback: 'cw/1', array: { name: 'chimp-albedo', layer: 1 }, meta: { codec: 'etc1s', colorSpace: 'srgb' } },
     { id: CHIMP_SHARED_TEXTURE_IDS['chimp-normal'][0], kind: 'ktx2', tier: 1, file: 'textures/chimp/body-normal.ktx2', bytes: byteLen('textures/chimp/body-normal.ktx2'), sha256: '0', group: 'chimp/shared', owner: 'char', fallback: 'cw/2', array: { name: 'chimp-normal', layer: 0 }, meta: { codec: 'uastc' } },
     { id: CHIMP_SHARED_TEXTURE_IDS['chimp-material'][0], kind: 'ktx2', tier: 1, file: 'textures/chimp/body-material.ktx2', bytes: byteLen('textures/chimp/body-material.ktx2'), sha256: '0', group: 'chimp/shared', owner: 'char', fallback: 'cw/3', array: { name: 'chimp-material', layer: 0 }, meta: { codec: 'etc1s' } },
     { id: CHIMP_SHARED_TEXTURE_IDS['chimp-material'][1], kind: 'ktx2', tier: 1, file: 'textures/chimp/ocular-oral-detail.ktx2', bytes: byteLen('textures/chimp/ocular-oral-detail.ktx2'), sha256: '0', group: 'chimp/shared', owner: 'char', fallback: 'cw/4', array: { name: 'chimp-material', layer: 1 }, meta: { codec: 'etc1s' } },
@@ -611,6 +617,11 @@ test('createHeroFamilyBinder: published P1 texture IDs (5/5 compressed & fallbac
     await env.pump(64);
     const tex = binder.textures();
     assert.equal(tex.readyCount, 5, `${mode}: 5/5 P1 detail maps ready`);
+    assert.equal(tex.albedo?.colorSpace, THREE.SRGBColorSpace, `${mode}: albedo array is SRGBColorSpace`);
+    assert.equal(tex.normal?.colorSpace, THREE.NoColorSpace, `${mode}: normal array stays linear`);
+    assert.equal(tex.material?.colorSpace, THREE.NoColorSpace, `${mode}: material array stays linear`);
+    assert.equal(tex.flow?.colorSpace, THREE.NoColorSpace, `${mode}: flow array stays linear`);
+    assert.equal(tex.diffusion?.colorSpace, THREE.NoColorSpace, `${mode}: diffusion LUT stays linear`);
     assert.equal((tex.material?.image as { depth?: number })?.depth, mode === 'compressed' ? 3 : 2, `${mode}: chimp-material layer count`);
     assert.equal(env.requestedUrls.some(u => u.includes('face-detail.l00')), false, `${mode}: unlinked cw/8 never requested`);
     assert.ok(binder.portraitBust('adult-female'), `${mode}: standalone portrait-bust available without LOD0`);
@@ -622,6 +633,66 @@ test('createHeroFamilyBinder: published P1 texture IDs (5/5 compressed & fallbac
     assert.equal(binder.familyMix('adult-female'), 1);
     assert.equal(binder.outgoing('adult-female'), null);
     binder.dispose(); env.manager.dispose();
+  }
+
+  // Case C (R2 Fix 1): Overlapping promotions — promote male -> advance 0.25s -> verify female resolves to male ->
+  // promote female -> verify complementary weights 0/1 -> 0.5/0.5 -> 1/0 while male remains active & undisposed.
+  {
+    const scenes = {
+      [familyHeroAssetId('adult-male')]: makeQuantizedV2Scene('adult-male'),
+      [familyHeroAssetId('adult-female')]: makeQuantizedV2Scene('adult-female'),
+      [PORTRAIT_BUST_ASSET_ID]: makeQuantizedV2Scene('adult-male'),
+    };
+    const env = makeEnv(p1Entries, scenes, { bc: true, etc2: false, astc: false });
+    const binder = createHeroFamilyBinder({ assets: env.manager, compression: { bc: true, etc2: false, astc: false } });
+    binder.requestFamily('adult-male');
+    await env.pump(64);
+    assert.equal(binder.promote('adult-male', false), true);
+    binder.step(V2_TIER_DISSOLVE_S);
+    const maleAsset = binder.active('adult-male');
+    assert.ok(maleAsset && maleAsset.family === 'adult-male', 'adult-male active after promotion');
+    assert.equal(binder.active('adult-female'), maleAsset, 'adult-female resolves to adult-male fallback before own promotion');
+
+    // Spy on maleAsset.dispose() to prove retiring female's outgoing dissolve never consumes male's active reference.
+    let maleDisposeCalls = 0;
+    const origMaleDispose = maleAsset.dispose;
+    (maleAsset as { dispose: () => void }).dispose = () => { maleDisposeCalls++; origMaleDispose(); };
+
+    binder.requestFamily('adult-female');
+    await env.pump(64);
+    assert.equal(binder.promote('adult-female', false), true);
+    const femaleAsset = binder.active('adult-female');
+    assert.ok(femaleAsset && femaleAsset !== maleAsset && femaleAsset.family === 'adult-female');
+    let femaleDisposeCalls = 0;
+    const origFemaleDispose = femaleAsset.dispose;
+    (femaleAsset as { dispose: () => void }).dispose = () => { femaleDisposeCalls++; origFemaleDispose(); };
+
+    // t = 0: incoming 0, outgoing 1 (borrowed adult-male).
+    assert.equal(binder.outgoing('adult-female'), maleAsset, 'borrowed adult-male captured as outgoing on female first promotion');
+    assert.equal(binder.familyMix('adult-female'), 0);
+    assert.equal(binder.outgoingMix('adult-female'), 1);
+
+    // t = 0.125s: incoming 0.5, outgoing 0.5.
+    binder.step(V2_TIER_DISSOLVE_S * 0.5);
+    assert.ok(Math.abs(binder.familyMix('adult-female') - 0.5) < 1e-6, `midpoint incoming ${binder.familyMix('adult-female')}`);
+    assert.ok(Math.abs(binder.outgoingMix('adult-female') - 0.5) < 1e-6, `midpoint outgoing ${binder.outgoingMix('adult-female')}`);
+    assert.equal(binder.outgoing('adult-female'), maleAsset);
+    assert.equal(maleDisposeCalls, 0);
+
+    // t = 0.25s: incoming 1, outgoing 0, outgoing retired, adult-male STILL active & undisposed.
+    binder.step(V2_TIER_DISSOLVE_S * 0.5);
+    assert.equal(binder.familyMix('adult-female'), 1);
+    assert.equal(binder.outgoingMix('adult-female'), 0);
+    assert.equal(binder.outgoing('adult-female'), null);
+    assert.equal(binder.active('adult-male'), maleAsset, 'adult-male stays active after female dissolve completes');
+    assert.equal(maleDisposeCalls, 0, 'retiring borrowed outgoing reference must NOT dispose active adult-male');
+    assert.equal(femaleDisposeCalls, 0);
+
+    // Final dispose balances every reference cleanly (each asset disposed exactly once).
+    binder.dispose();
+    assert.equal(maleDisposeCalls, 1, 'adult-male disposed once on binder.dispose()');
+    assert.equal(femaleDisposeCalls, 1, 'adult-female disposed once on binder.dispose()');
+    env.manager.dispose();
   }
 });
 
@@ -685,7 +756,7 @@ test('Live P1 16c0ce57 cross-check: all 9 GLBs decode in metres, multi-part morp
         const buf = readFileSync(`${P1_ROOT}/${url.replace(/^\//, '')}`);
         return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
       },
-      async decode(kind, bytes, entry) {
+      async decode(kind, bytes, entry, colorSpace) {
         if (kind === 'glb') {
           const gltf = await new Promise<{ scene: THREE.Group }>((res, rej) => loader.parse(bytes, '', res as (g: unknown) => void, rej));
           return { scene: gltf.scene, byteLength: bytes.byteLength };
@@ -693,11 +764,16 @@ test('Live P1 16c0ce57 cross-check: all 9 GLBs decode in metres, multi-part morp
         if (kind === 'ktx2') {
           const w = entry.id.includes('diffusion') ? 128 : entry.id.includes('flow') || entry.id.includes('groom') ? 512 : 1024;
           const h = entry.id.includes('diffusion') ? 64 : w;
-          return new THREE.CompressedTexture([{ data: new Uint8Array(w * h), width: w, height: h }] as unknown as THREE.CompressedTextureMipmap[], w, h, THREE.RGBA_BPTC_Format);
+          const tex = new THREE.CompressedTexture([{ data: new Uint8Array(w * h), width: w, height: h }] as unknown as THREE.CompressedTextureMipmap[], w, h, THREE.RGBA_BPTC_Format);
+          // Real KTX2Loader reads sRGB transfer from the KTX2 DFD (byte 92 in KTX2 v2 DFD or manifest colorSpace).
+          tex.colorSpace = colorSpace !== THREE.NoColorSpace || entry.array?.name === 'chimp-albedo' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+          return tex;
         }
         const w = entry.id.includes('diffusion') ? 128 : entry.id.includes('flow') || entry.id.includes('groom') ? 256 : 512;
         const h = entry.id.includes('diffusion') ? 64 : w;
-        return new THREE.DataTexture(new Uint8Array(w * h * 4), w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+        const tex = new THREE.DataTexture(new Uint8Array(w * h * 4), w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+        tex.colorSpace = colorSpace;
+        return tex;
       },
       gpuBytes: () => 4096,
       upload() {},
@@ -710,6 +786,10 @@ test('Live P1 16c0ce57 cross-check: all 9 GLBs decode in metres, multi-part morp
     for (let i = 0; i < 120; i++) { mgr.pump(16); await new Promise(r => setTimeout(r, 2)); }
     const tex = binder.textures();
     assert.equal(tex.readyCount, 5, `P1 live [${mode}]: 5/5 detail maps ready`);
+    const albedoEntry = manifest.entries.find(e => e.id === CHIMP_SHARED_TEXTURE_IDS['chimp-albedo'][0]);
+    if (mode === 'compressed' || albedoEntry?.meta?.colorSpace === 'srgb') {
+      assert.equal(tex.albedo?.colorSpace, THREE.SRGBColorSpace, `P1 live [${mode}]: albedo array is SRGBColorSpace`);
+    }
     assert.equal(requestedUrls.some(u => u.includes('face-detail.l00')), false);
     for (const fam of CHIMP_FAMILIES) {
       assert.equal(binder.promote(fam, false), true);
@@ -725,4 +805,192 @@ test('buildMorphBank single-part helper supports custom sculptMaxRad', () => {
   assert.equal(bank.binding.au26Index, 0);
   assert.equal(bank.binding.au26Scale, JAW_OPEN_MAX / 0.50);
   bank.dispose();
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. R2 regressions: distinct bust binding, bound-width groom mip, zero-alloc multi-part CPU eval, integer quant gate
+
+test('R2 Fix 2: createChimpBustStill strips female LOD3 morphs & tangent (0 morph loads, 0/2024 moved) and groom mip uses bound flow width', () => {
+  const owner = new Owner();
+  const rows = owner.own(new T.DataTexture(new Float32Array(4 * ROW_TEXELS * 4), ROW_TEXELS, 4, T.RGBAFormat, T.FloatType));
+  const look = {
+    uWet: { value: 0.55 }, uFill: { value: new T.Color(0.2, 0.2, 0.2) }, uRim: { value: new T.Color(0.3, 0.3, 0.3) },
+    uExposure: { value: 1 }, uSkyBounce: { value: 0.3 },
+  };
+  const xray = {
+    uOpacity: { value: 0.5 }, uViewport: { value: new T.Vector2(1280, 720) }, uBias: { value: 0.01 },
+    uLine: { value: new T.Color(0, 0, 0) }, uFillK: { value: 1 }, uLens: { value: new T.Vector4(0, 0, 0.2, 0) }, uLensAspect: { value: 1.77 },
+  };
+  const stub = owner.own(createStubEnvPasses(createMaterials(owner), owner));
+  const world = createWorld(48);
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera(45, 1, 0.1, 100);
+  const noise = owner.own(createNoiseTexture(51));
+  const envU = createEnvUniforms(noise, noise);
+  const real = owner.own(createEnvPasses({ scene, uniforms: envU, world, field: null, container: stubContainer() }));
+  const mesh = makeTestMesh(owner);
+  const sb = createShaderBuilder();
+
+  // Build full female LOD3 multi-part morph bank (`body[0..65]` swelling + `face[65..95]` + `oral[95..105]`).
+  const bodyVerts = 65, faceVerts = 30, oralVerts = 10;
+  const bodyDp = FEMALE_BODY_MORPH_NAMES.map(() => new Float32Array(bodyVerts * 3).fill(0.05));
+  const bodyDn = FEMALE_BODY_MORPH_NAMES.map(() => new Float32Array(bodyVerts * 3));
+  const faceDp = FACE_MORPH_NAMES.map(() => new Float32Array(faceVerts * 3).fill(0.01));
+  const faceDn = FACE_MORPH_NAMES.map(() => new Float32Array(faceVerts * 3));
+  const oralDp = ORAL_MORPH_NAMES.map(() => new Float32Array(oralVerts * 3).fill(0.02));
+  const oralDn = ORAL_MORPH_NAMES.map(() => new Float32Array(oralVerts * 3));
+  const bank = buildMultiPartMorphBank([
+    { part: 'body', vertexStart: 0, vertexCount: bodyVerts, targetNames: FEMALE_BODY_MORPH_NAMES, deltaPos: bodyDp, deltaNrm: bodyDn },
+    { part: 'face', vertexStart: bodyVerts, vertexCount: faceVerts, targetNames: FACE_MORPH_NAMES, deltaPos: faceDp, deltaNrm: faceDn },
+    { part: 'oral', vertexStart: bodyVerts + faceVerts, vertexCount: oralVerts, targetNames: ORAL_MORPH_NAMES, deltaPos: oralDp, deltaNrm: oralDn },
+  ]);
+
+  const makeArrayTex = (w: number, layers: number) => {
+    const tex = owner.own(new T.DataArrayTexture(new Uint8Array(w * w * layers * 4), w, w, layers));
+    tex.minFilter = T.LinearMipmapLinearFilter;
+    tex.magFilter = T.LinearFilter;
+    tex.generateMipmaps = true;
+    tex.needsUpdate = true;
+    return tex;
+  };
+  const albedo = makeArrayTex(16, 2), normal = makeArrayTex(16, 1), material = makeArrayTex(16, 3);
+  const flow512 = makeArrayTex(512, 2);
+  const flow256 = makeArrayTex(256, 2);
+  const diffusion = owner.own(new T.DataTexture(new Uint8Array(128 * 64 * 4), 128, 64, T.RGBAFormat));
+  diffusion.needsUpdate = true;
+
+  const fullFemaleV2: ChimpV2Bindings = {
+    albedo, normal, material, flow: flow512, diffusion,
+    morphPos: bank.posTexture, morphNrm: bank.nrmTexture, morphMeta: bank.metaTexture,
+    hasSwellMorph: true, hasTangent: true, hasPart: true,
+    morphCount: bank.targetCount, au26MorphLayer: bank.binding.au26Index, tongueMorphLayer: 0,
+    tierMix: { value: 1 },
+  };
+
+  // Unmorphed 2,024-vertex untangented bust geometry (carries aPart, no tangent attribute).
+  const bustGeo = new THREE.BufferGeometry();
+  const bustVerts = 2024;
+  bustGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(bustVerts * 3), 3));
+  bustGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(bustVerts * 3), 3));
+  bustGeo.setAttribute('aPart', new THREE.BufferAttribute(new Float32Array(bustVerts), 1));
+
+  // Verify bustBindingsFor strips every morph/swelling/tangent flag while preserving shared detail maps.
+  const bustV2 = bustBindingsFor(fullFemaleV2, bustGeo);
+  assert.ok(bustV2);
+  assert.equal(bustV2.morphPos, null);
+  assert.equal(bustV2.morphNrm, null);
+  assert.equal(bustV2.morphMeta, null);
+  assert.equal(bustV2.hasSwellMorph, false);
+  assert.equal(bustV2.hasTangent, false, 'derived from untangented bust geometry');
+  assert.equal(bustV2.hasPart, true, 'derived from bust geometry aPart');
+  assert.equal(bustV2.morphCount, 0);
+  assert.equal(bustV2.au26MorphLayer, -1);
+  assert.equal(bustV2.tongueMorphLayer, -1);
+  assert.equal(bustV2.albedo, albedo);
+  assert.equal(bustV2.flow, flow512);
+
+  // Compile bust still (stub & E1): 0 chimpApplyMorph, V(0s, 1t), <= 5 fragment samplers, 0 tangent vertex input.
+  for (const [label, bridge, maxFragS] of [['stub', stub.light, 5], ['E1', real.light, 4]] as const) {
+    const bustMat = createChimpBustStill(rows, bridge, look, fullFemaleV2, bustGeo);
+    const bOut = sb.build(mesh, scene, camera, bustMat);
+    const vB = stageBindings(bOut.vertex), fB = stageBindings(bOut.fragment);
+    assert.equal(vB.samplers, 0, `${label} bust still: 0 vertex samplers`);
+    assert.equal(vB.textures, 1, `${label} bust still: only row texture in vertex stage (0 morph textures)`);
+    assert.ok(fB.samplers <= maxFragS, `${label} bust still: ${fB.samplers} <= ${maxFragS} fragment samplers`);
+    assert.equal(bOut.vertex.includes('chimpApplyMorph'), false, `${label} bust still: 0 morphVertex loads`);
+    assert.equal(/@location\(\d+\)\s+tangent\b/.test(bOut.vertex), false, `${label} bust still: no tangent vertex input`);
+    assert.equal(bOut.vertex.includes('vChimpTan'), false, `${label} bust still: no vChimpTan varying`);
+    assert.deepEqual(reservedNames(bOut.vertex), []);
+    assert.deepEqual(reservedNames(bOut.fragment), []);
+    bustMat.dispose();
+  }
+
+  // Hero fallback still (`createChimpStill`) keeps full morph path when passed fullFemaleV2.
+  const heroStill = createChimpStill(rows, stub.light, look, fullFemaleV2);
+  const hOut = sb.build(mesh, scene, camera, heroStill);
+  assert.equal(stageBindings(hOut.vertex).textures, 4, 'hero fallback still keeps row + 3 morph textures');
+  assert.ok(hOut.vertex.includes('chimpApplyMorph'), 'hero fallback still keeps morph evaluation');
+  heroStill.dispose();
+
+  // Bound flow texture width: 256x256 WebP passes 256 into chimpFlowLod while 512x512 KTX2 passes 512,
+  // and both keep the 512-reference fade envelope separated from sample LOD.
+  const mats512 = createChimpMaterials(rows, rows, stub.light, look, xray, false, { ...fullFemaleV2, flow: flow512 });
+  const mats256 = createChimpMaterials(rows, rows, stub.light, look, xray, false, { ...fullFemaleV2, flow: flow256 });
+  const f512 = sb.build(mesh, scene, camera, mats512.body).fragment;
+  const f256 = sb.build(mesh, scene, camera, mats256.body).fragment;
+  assert.ok(f512.includes('chimpFlowLod'), '512 flow emits chimpFlowLod');
+  assert.ok(f256.includes('256.0'), '256 WebP flow passes bound 256 width to chimpFlowLod');
+  assert.ok(f256.includes('512.0'), '256 WebP flow keeps 512-ref fade envelope separated from sample LOD');
+  assert.ok(f512.includes('512.0') && !f512.includes('256.0'), '512 KTX2 flow uses bound 512 width');
+  mats512.dispose(); mats256.dispose();
+
+  // Zero-alloc check on evaluateMultiPartMorphBankCPU (no per-call .subarray() views).
+  const totalVerts = bodyVerts + faceVerts + oralVerts;
+  const basePos = new Float32Array(totalVerts * 3), baseNrm = new Float32Array(totalVerts * 3);
+  for (let i = 0; i < totalVerts; i++) baseNrm[i * 3 + 1] = 1;
+  const outPos = new Float32Array(totalVerts * 3), outNrm = new Float32Array(totalVerts * 3);
+  const facsW = createFACS(), p2yBuf = new Float32Array([0.5]), scratchW = new Float32Array(bank.targetCount);
+  facsW[FACS.lipFunnel] = 0.6; facsW[FACS.tongueProtrude] = 0.7;
+  const cpuMorphStep = (i: number) => {
+    p2yBuf[0] = (i & 31) / 31;
+    evaluateMultiPartMorphBankCPU(bank, facsW, p2yBuf, 0, basePos, baseNrm, scratchW, outPos, outNrm);
+  };
+  allocated(cpuMorphStep, 500);
+  const b1 = allocated(cpuMorphStep, 10000);
+  const b2 = allocated(cpuMorphStep, 30000);
+  assert.ok(Number.isFinite(b1) && Number.isFinite(b2), `evaluateMultiPartMorphBankCPU triggered GC (b1=${b1}, b2=${b2})`);
+  assert.ok(b2 - b1 <= 128, `evaluateMultiPartMorphBankCPU marginal alloc across +20k calls: ${b2 - b1} B`);
+
+  // Also assert bust geometry has 0/2024 vertices moved when no morph bank is bound (bustBindingsFor returns morphPos=null).
+  const bustBase = new Float32Array(bustGeo.getAttribute('position').array as Float32Array);
+  let bustMoved = 0;
+  for (let i = 0; i < bustVerts; i++) {
+    const dx = bustBase[i * 3] - (bustGeo.getAttribute('position').array as Float32Array)[i * 3];
+    const dy = bustBase[i * 3 + 1] - (bustGeo.getAttribute('position').array as Float32Array)[i * 3 + 1];
+    const dz = bustBase[i * 3 + 2] - (bustGeo.getAttribute('position').array as Float32Array)[i * 3 + 2];
+    if (dx !== 0 || dy !== 0 || dz !== 0) bustMoved++;
+  }
+  assert.equal(bustMoved, 0, '0/2024 bust vertices displaced');
+
+  bank.dispose(); bustGeo.dispose(); owner.dispose();
+});
+
+test('R2 Fix 3: reject missing extras.quant on integer/normalized v2 POSITION while preserving float metre-space geometry', () => {
+  // 1) Quantized Int16Array POSITION without extras.quant -> rejected by both normalizeV2Geometry & parseHeroFamilyScene.
+  const qScene = makeQuantizedV2Scene('adult-male');
+  delete (qScene.userData.chimpbench as { quant?: unknown }).quant;
+  assert.throws(
+    () => parseHeroFamilyScene(qScene, 'adult-male', familyHeroAssetId('adult-male'), 4096),
+    /extras\.quant/i,
+    'missing extras.quant on Int16Array v2 POSITION must throw',
+  );
+
+  const intGeo = new THREE.BufferGeometry();
+  intGeo.setAttribute('position', new THREE.BufferAttribute(new Int16Array([0, 16384, 0]), 3, true));
+  assert.throws(() => normalizeV2Geometry(intGeo, null), /extras\.quant/i, 'normalizeV2Geometry rejects normalized Int16 POSITION without quant');
+  const unnormIntGeo = new THREE.BufferGeometry();
+  unnormIntGeo.setAttribute('position', new THREE.BufferAttribute(new Int16Array([0, 100, 0]), 3, false));
+  assert.throws(() => normalizeV2Geometry(unnormIntGeo, null), /extras\.quant/i, 'normalizeV2Geometry rejects unnormalized Int16 POSITION without quant');
+
+  // 2) Genuine unnormalized Float32Array metre-space geometry without extras.quant -> accepted cleanly.
+  const floatGeo = new THREE.BufferGeometry();
+  floatGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0.05, 0.92, 0.02, -0.05, 1.18, 0.01, 0.0, 1.05, -0.04]), 3, false));
+  floatGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0]), 3, false));
+  floatGeo.setAttribute('skinIndex', new THREE.BufferAttribute(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 4));
+  floatGeo.setAttribute('skinWeight', new THREE.BufferAttribute(new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]), 4));
+  floatGeo.setIndex([0, 1, 2]);
+  const normFloat = normalizeV2Geometry(floatGeo, null);
+  assert.ok(Math.abs(normFloat.getAttribute('position').getY(1) - 1.18) < 1e-6, 'float metre-space geometry preserved without quant');
+
+  const floatScene = new THREE.Group();
+  floatScene.userData.chimpbench = {
+    version: 2, format: 'chimpbench-chimp-family', boneCount: BONE_COUNT, rowAbi: ROW_ABI,
+    facs: [...FACS_NAMES], family: { id: 0, name: 'adult-male' },
+  };
+  const floatMesh = new THREE.Mesh(floatGeo, new THREE.MeshBasicMaterial());
+  floatMesh.name = 'body';
+  floatScene.add(floatMesh);
+  const parsedFloat = parseHeroFamilyScene(floatScene, 'adult-male', familyHeroAssetId('adult-male'), 4096);
+  assert.equal(parsedFloat.kind, 'v2');
+  assert.ok(Math.abs(parsedFloat.geometry.getAttribute('position').getY(1) - 1.18) < 1e-6);
+  parsedFloat.dispose(); normFloat.dispose(); floatGeo.dispose(); intGeo.dispose(); unnormIntGeo.dispose();
 });

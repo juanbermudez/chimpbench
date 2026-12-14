@@ -257,3 +257,125 @@ test('WebGPU dedicated <6,000-vertex portrait bust path: exclusive bound (5999/6
   assert.equal(sum(bustReserved) - sum(bustReleased), 0, 'net bust ledger balance is 0 after dispose');
   lod0.dispose(); bust.dispose(); bust5999.dispose(); bust6000.dispose(); bust6001.dispose(); badNormalBust.dispose();
 });
+
+test('portrait bust distinct bindBust path and runtime rejection of unpaired reserveBust', async () => {
+  const lod0 = buildChimpGeometry(0.015).geometry;
+  const bust = slicePortraitBustFromBody(lod0);
+  if (!bust) assert.fail('sliced bust built from LOD0');
+
+  const pixels = new Uint16Array(PORTRAIT_READBACK_BYTES / 2);
+  for (let y = 0; y < PORTRAIT_SIZE; y++) for (let x = 0; x < PORTRAIT_SIZE; x++) {
+    const v = [0.25, 0.2, 0.15, 1.0].map(c => T.DataUtils.toHalfFloat(c));
+    pixels.set(v, (y * PORTRAIT_ROW + x) * 4);
+  }
+  const makeStubRenderer = () => {
+    let rt: T.RenderTarget | null = null;
+    return {
+      getRenderTarget: () => rt, setRenderTarget: (t: T.RenderTarget | null) => { rt = t; },
+      getClearColor: (c: T.Color) => c.setHex(0), getClearAlpha: () => 1, setClearColor() {},
+      compileAsync: async () => {},
+      render() {},
+      readRenderTargetPixelsAsync: async () => pixels,
+    } as unknown as PortraitRenderer;
+  };
+  const source = {
+    portrait: (_id: number, out: PortraitSubject) => {
+      out.head.set(0, 1.1, 0); out.face.set(0, 0, 1); out.up.set(0, 1, 0); out.size = 1.5;
+      return true;
+    },
+  };
+  const makeStubCanvas = () => {
+    let puts = 0;
+    const canvas = {
+      width: 0, height: 0, hidden: true, dataset: {} as Record<string, string>,
+      getContext: () => ({
+        createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+        putImageData() { puts++; },
+      }),
+    } as unknown as HTMLCanvasElement;
+    return { canvas, getPuts: () => puts };
+  };
+
+  // 1) Distinct bindBust path: invoked for bust draws (never for hero fallback); hero fallback uses bind(heroMesh).
+  {
+    const scene = new T.Scene();
+    const heroMesh = new T.InstancedMesh(lod0 as unknown as T.BufferGeometry, new T.NodeMaterial(), 1);
+    heroMesh.name = 'chimp-portrait';
+    heroMesh.layers.set(PORTRAIT_LAYER);
+    heroMesh.geometry.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([2]), 1));
+    heroMesh.geometry.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+    scene.add(heroMesh);
+    let currentBust: T.BufferGeometry | null = bust as unknown as T.BufferGeometry;
+    let bindCalls = 0, bindBustCalls = 0;
+    const bustMat = new T.NodeMaterial();
+    const heroMat = new T.NodeMaterial();
+    const portrait = createGpuPortrait({
+      renderer: makeStubRenderer(), scene,
+      bind: (mesh) => { bindCalls++; mesh.material = heroMat; return true; },
+      bindBust: (mesh, raw) => { bindBustCalls++; assert.equal(raw, bust as unknown as T.BufferGeometry); mesh.material = bustMat; return true; },
+      reserve: () => true,
+      bust: () => currentBust,
+    });
+    const { canvas, getPuts } = makeStubCanvas();
+
+    const take = async (id: number, now: number) => {
+      portrait.request(id, canvas);
+      portrait.render(source, now, true);
+      await new Promise(r => setTimeout(r, 0));
+      portrait.render(source, now + 16, true);
+      await new Promise(r => setTimeout(r, 0));
+    };
+
+    await take(1, 1000);
+    assert.ok(bindBustCalls >= 1, 'bust draw uses distinct bindBust hook');
+    assert.equal(bindCalls, 0, 'hero bind not called when bindBust succeeds');
+    assert.equal(portrait.stats.bustDraws, 1);
+    assert.equal(getPuts(), 1);
+    const bustCallsAfterBustDraw = bindBustCalls;
+
+    // Hero fallback uses bind(heroMesh), not bindBust.
+    currentBust = null;
+    await take(2, 2000);
+    assert.equal(bindBustCalls, bustCallsAfterBustDraw, 'bindBust not called during hero fallback');
+    assert.ok(bindCalls >= 1, 'hero fallback uses host.bind');
+    assert.equal(portrait.stats.heroFallbacks, 1);
+
+    portrait.dispose();
+    bustMat.dispose();
+    heroMat.dispose();
+  }
+
+  // 2) Unpaired reserveBust (missing releaseBust, forced past TS via cast): rejected before calling reserveBust.
+  {
+    const scene = new T.Scene();
+    const heroMesh = new T.InstancedMesh(lod0 as unknown as T.BufferGeometry, new T.NodeMaterial(), 1);
+    heroMesh.name = 'chimp-portrait';
+    heroMesh.layers.set(PORTRAIT_LAYER);
+    heroMesh.geometry.setAttribute('aSlot', new T.InstancedBufferAttribute(new Float32Array([2]), 1));
+    heroMesh.geometry.setAttribute('aLodFade', new T.InstancedBufferAttribute(new Float32Array([1]), 1));
+    scene.add(heroMesh);
+    let reserveBustCalls = 0;
+    const unpairedHost = {
+      renderer: makeStubRenderer(), scene,
+      bind: () => true,
+      reserve: () => true,
+      bust: () => bust as unknown as T.BufferGeometry,
+      reserveBust: () => { reserveBustCalls++; return true; },
+    } as unknown as Parameters<typeof createGpuPortrait>[0];
+    const portrait = createGpuPortrait(unpairedHost);
+    const { canvas } = makeStubCanvas();
+
+    portrait.request(1, canvas);
+    portrait.render(source, 1000, true);
+    await new Promise(r => setTimeout(r, 0));
+    portrait.render(source, 1016, true);
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(reserveBustCalls, 0, 'unpaired reserveBust must never be invoked without releaseBust');
+    assert.equal(portrait.stats.bustDraws, 0);
+    assert.equal(portrait.stats.heroFallbacks, 1, 'unpaired reserveBust falls back silently to hero');
+    portrait.dispose();
+  }
+
+  lod0.dispose();
+  bust.dispose();
+});

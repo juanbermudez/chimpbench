@@ -584,17 +584,16 @@ export function evaluateMultiPartMorphBankCPU(
   for (let p = 0; p < bank.parts.length; p++) {
     const part = bank.parts[p];
     applyFacsMorphBindingAt(part.binding, facsWeights, p2yBuf, p2yIndex, scratchWeights);
-    const startF = part.vertexStart * 3;
-    const lenF = part.vertexCount * 3;
     evalMorphTargets(
-      basePos.subarray(startF, startF + lenF),
-      baseNrm.subarray(startF, startF + lenF),
+      basePos,
+      baseNrm,
       part.deltaPos,
       part.deltaNrm,
       scratchWeights,
-      outPos.subarray(startF, startF + lenF),
-      outNrm.subarray(startF, startF + lenF),
+      outPos,
+      outNrm,
       part.vertexCount,
+      part.vertexStart,
     );
   }
 }
@@ -612,10 +611,18 @@ function copyOwnedFloatAttr(src: THREE.BufferAttribute | THREE.InterleavedBuffer
   return out;
 }
 
+function isIntegerPositionAttr(attr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): boolean {
+  if (attr.normalized) return true;
+  const arr = attr.array;
+  return !(arr instanceof Float32Array || arr instanceof Float64Array);
+}
+
 /**
  * Normalizes a v2 mesh primitive into owned float attributes (`position` reconstructed in canonical metres via
  * `offset + scale * normPos` when `quant` is present, `normal`, `aSkinIndex`, `aSkinWeight`, `aRegA/B/C`, plus
  * `uv`, `tangent`, and `aPart` when present) so runtime skinning and v2 surface shading operate directly in metres.
+ * Rejects integer/normalized `POSITION` attributes that lack valid `extras.quant` (while allowing genuine
+ * unnormalized float metre-space geometry without `extras.quant`).
  */
 export function normalizeV2Geometry(
   src: THREE.BufferGeometry,
@@ -626,6 +633,9 @@ export function normalizeV2Geometry(
   const g = new THREE.BufferGeometry();
   const pos = src.getAttribute('position');
   if (!pos) throw new Error('v2 mesh missing position attribute');
+  if (!quant && isIntegerPositionAttr(pos)) {
+    throw new Error('v2 mesh with integer or normalized POSITION requires valid extras.quant');
+  }
   const n = pos.count;
 
   // Reconstruct canonical bind metres before any merging, slicing, or skinning (ASSET-SPECS-CHAR-FABLE §1.5).
@@ -1165,6 +1175,9 @@ export function parseHeroFamilyScene(
 
   for (const mesh of meshes) {
     const partName = (V2_PART_NAMES as readonly string[]).includes(mesh.name) ? (mesh.name as V2PartName) : 'body';
+    if (!quant && mesh.geometry.morphAttributes.position?.some(isIntegerPositionAttr)) {
+      throw new Error(`v2 part ${partName}: integer or normalized morph POSITION requires valid extras.quant`);
+    }
     const norm = normalizeV2Geometry(mesh.geometry, quant, zones, DEFAULT_PART_ID[partName]);
     const partProblems = validateV2Geometry(norm, abi.boneCount);
     if (partProblems.length) {
@@ -1415,9 +1428,10 @@ export function createHeroFamilyBinder(options: HeroFamilyBinderOptions): HeroFa
 
   function queueAsset(family: ChimpFamily, asset: ResolvedHeroAsset) {
     if (disposed) { asset.dispose(); return; }
-    retain(asset);
     const oldPending = pendingMap.get(family);
-    if (oldPending && oldPending !== asset) releaseAsset(oldPending);
+    if (oldPending === asset) return;
+    retain(asset);
+    if (oldPending) releaseAsset(oldPending);
     pendingMap.set(family, asset);
     if (asset.bust && !bustMap.has(family)) bustMap.set(family, asset.bust);
   }
@@ -1551,13 +1565,23 @@ export function createHeroFamilyBinder(options: HeroFamilyBinderOptions): HeroFa
       const next = pendingMap.get(family);
       if (!next) return false;
       pendingMap.delete(family);
-      const prev = activeMap.get(family);
+      // Capture both the family's own slot and the effective rendered asset (including borrowed adult-male fallback)
+      // BEFORE updating activeMap, so a family's first promotion cross-fades cleanly from the previously drawn asset.
+      const exactPrev = activeMap.get(family);
+      const effectivePrev = activeMap.get(family) ?? activeMap.get('adult-male');
       const oldOutgoing = outgoingMap.get(family);
-      if (oldOutgoing && oldOutgoing !== prev) releaseAsset(oldOutgoing);
-      if (prev && prev !== next) {
-        outgoingMap.set(family, prev); // kept alive with complementary coverage until dissolve finishes
+      if (effectivePrev && effectivePrev !== next) {
+        if (effectivePrev !== exactPrev) {
+          // Borrowed from adult-male: take an independent reference for outgoingMap so retiring the dissolve never
+          // consumes adult-male's active reference (retain BEFORE releasing oldOutgoing to keep refCount > 0).
+          retain(effectivePrev);
+        }
+        if (oldOutgoing) releaseAsset(oldOutgoing);
+        outgoingMap.set(family, effectivePrev); // kept alive with complementary coverage until dissolve finishes
       } else {
         outgoingMap.delete(family);
+        if (oldOutgoing) releaseAsset(oldOutgoing);
+        if (exactPrev) releaseAsset(exactPrev);
       }
       activeMap.set(family, next);
       dissolveTime.set(family, 0);
