@@ -13,6 +13,7 @@ export type Channels = 'AH' | 'NR' | 'AC' | 'NT' | 'ND';
 export type TextureRecipe = [stem: string, layers: number, width: number, levels: number,
   channels: Channels, profile: string, maxBytes: number];
 export type FallbackPolicy = 'none' | 'same-size' | 'half-size';
+export type WebpEncoding = 'lossy-rgb' | 'lossy-rgb-lossless-alpha' | 'lossless';
 export interface TextureFormat {
   stem: string;
   layers: number;
@@ -24,6 +25,7 @@ export interface TextureFormat {
   colorSpace: 'srgb' | 'linear';
   profile: string;
   fallbackPolicy: FallbackPolicy;
+  webpEncoding: WebpEncoding;
 }
 
 export interface Image { width: number; height: number; pixels: Uint8Array }
@@ -246,7 +248,7 @@ export function inspectKtx(bytes: Buffer) {
 
 export type GpuFormat = 'bc' | 'etc2' | 'astc-etc2' | 'astc-only' | 'webp';
 
-export function textureGpuBytes(format: TextureFormat, codec: 'etc1s' | 'uastc'): Record<GpuFormat, number> {
+export function textureGpuBytes(format: TextureFormat, codec: 'etc1s' | 'uastc' | 'rgba8'): Record<GpuFormat, number> {
   const { width, height, mipCount, layers, pixelFormat, fallbackPolicy } = format;
   const stream = (level: number, block: number, bytes: number) => {
     let sum = 0;
@@ -255,19 +257,26 @@ export function textureGpuBytes(format: TextureFormat, codec: 'etc1s' | 'uastc')
     }
     return sum;
   };
+  const webp = fallbackPolicy === 'none' ? 0 : stream(fallbackPolicy === 'same-size' ? 0 : 1, 1, 4);
+  if (codec === 'rgba8') {
+    invariant(pixelFormat === 'rgba', 'Raw RGBA8 requires four channels');
+    const raw = stream(0, 1, 4);
+    return { bc: raw, etc2: raw, 'astc-etc2': raw, 'astc-only': raw, webp };
+  }
   return {
     bc: stream(0, 4, 16),
     etc2: stream(0, 4, pixelFormat === 'rgb' ? 8 : 16),
     'astc-etc2': stream(0, 4, codec === 'etc1s' && pixelFormat === 'rgb' ? 8 : 16),
     'astc-only': codec === 'etc1s' ? stream(0, 1, 4) : stream(0, 4, 16),
-    webp: fallbackPolicy === 'none' ? 0 : stream(fallbackPolicy === 'same-size' ? 0 : 1, 1, 4),
+    webp,
   };
 }
 
 export function kibaleTexture(row: TextureRecipe, fallbackPolicy: FallbackPolicy): TextureFormat {
   const [stem, layers, width, mipCount, channels, profile] = row;
   return { stem, layers, width, height: width, mipCount, channels, profile, pixelFormat: 'rgba',
-    colorSpace: isColor(channels) ? 'srgb' : 'linear', fallbackPolicy };
+    colorSpace: isColor(channels) ? 'srgb' : 'linear', fallbackPolicy,
+    webpEncoding: channels === 'AH' ? 'lossy-rgb-lossless-alpha' : 'lossless' };
 }
 
 export function packTexture(row: TextureRecipe, pyramid: Pyramid[], codec: string[], tools: Tools, scratch: string,
@@ -277,7 +286,7 @@ export function packTexture(row: TextureRecipe, pyramid: Pyramid[], codec: strin
 
 export async function packTextureFormat(format: TextureFormat, pyramid: Pyramid[], codec: string[], tools: Tools,
   scratch: string, validate?: (file: string) => Promise<void>): Promise<{ ktx: Buffer; webp: Buffer[] }> {
-  const { stem, layers, width, height, mipCount: levels, channels, pixelFormat, colorSpace, fallbackPolicy } = format;
+  const { stem, layers, width, height, mipCount: levels, pixelFormat, colorSpace, fallbackPolicy, webpEncoding } = format;
   invariant(/^[a-z0-9][a-z0-9_-]*$/.test(stem), `Invalid texture stem: ${stem}`);
   invariant(fallbackPolicy !== 'half-size' || levels > 1, `Half-size fallback needs mip 1: ${stem}`);
   const directory = join(scratch, stem);
@@ -319,7 +328,8 @@ export async function packTextureFormat(format: TextureFormat, pyramid: Pyramid[
     if (fallbackPolicy !== 'none') {
       for (const pngFile of slots[fallbackPolicy === 'same-size' ? 0 : 1]) {
         const output = `${pngFile}.webp`;
-        const encode = channels === 'AH' ? ['-q', '88', '-m', '6', '-alpha_q', '100'] : ['-lossless', '-z', '9'];
+        const encode = webpEncoding === 'lossless' ? ['-lossless', '-z', '9'] : ['-q', '88', '-m', '6'];
+        if (webpEncoding === 'lossy-rgb-lossless-alpha') encode.push('-alpha_q', '100');
         await invoke(tools.cwebp, [...encode, '-exact', '-metadata', 'none', pngFile, '-o', output]);
         const bytes = await readFile(join(directory, output));
         invariant(bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP',

@@ -176,15 +176,16 @@ async function textures(jobs: TextureJob[], surfaces: SurfaceInput, sources: Sou
         const codec = profile === 'C' ? 'etc1s' : 'uastc';
         const settings = stem === 'crown_384_ac' ? ['--encode', 'basis-lz', '--clevel', '4', '--qlevel', '255',
           '--no-endpoint-rdo', '--no-selector-rdo'] : surfaces.codecs[profile];
-        const candidates = [settings];
-        if (job.grade) for (const quality of [192,206,220]) {
-          candidates.push(['--encode','basis-lz','--clevel','4','--qlevel',String(quality)]);
+        const candidates = [{ settings, pyramid: job.pyramid }];
+        if (job.correctedCoverage) candidates.push({settings,pyramid:job.correctedCoverage});
+        if (job.grade && job.tier === 1) for (const quality of [192,206,220]) {
+          candidates.push({settings:['--encode','basis-lz','--clevel','4','--qlevel',String(quality)],pyramid:job.pyramid});
         }
         let encoded: Awaited<ReturnType<typeof packTextureFormat>> | undefined;
         const messages: string[] = [];
         for (const candidate of candidates) {
           try {
-            encoded = await packTextureFormat(format, job.pyramid, candidate, tools, scratch, async path => {
+            encoded = await packTextureFormat(format, candidate.pyramid, candidate.settings, tools, scratch, async path => {
               withinBytes(stem,(await stat(path)).size,cap);
               const result = await verifyTexture(path, join(scratch, stem, 'decoded.ktx2'), job.row, job.pyramid, tools, job);
               if (process.env.CHIMPBENCH_ASSET_PROGRESS === '1') console.log(`${stem} ${canonical(result)}`);
@@ -202,7 +203,8 @@ async function textures(jobs: TextureJob[], surfaces: SurfaceInput, sources: Sou
           const key = `${stem}.l${String(layer).padStart(2, '0')}`;
           const authored = job.pyramid[layer][1];
           compareBitmap(`${key} WebP layer ${layer} mip 1`, job.row, authored,
-            decodeWebp(data, authored.width, authored.height, tools.ffmpeg), qualityReport(), { litter: job.litter === layer });
+            decodeWebp(data, authored.width, authored.height, tools.ffmpeg), qualityReport(),
+            { litter: job.litter === layer, grade: job.grade?.[layer] });
           return packedAsset({ ...environment, id: name(key), tier: job.tier, kind: 'image', filename: `${key}.webp`,
             directory: directories[1], group: `${group}-webp`, array: { name: id, layer }, fallbackOf: id, sourceIds,
             dependencies: [metadataKey],

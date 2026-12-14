@@ -175,20 +175,20 @@ function reduce(ac: Image, nd: Image): [Image, Image] {
   return [a, n];
 }
 
-function filteredNormals(ac: Image, nd: Image, eye: Vec3): Image {
+function filteredNormals(ac: Image, nd: Image, eye: Vec3, block = 4): Image {
   const output = image(nd.width, nd.height);
   output.pixels.set(nd.pixels);
   // Average object-space vectors before oct encoding. Each footprint stays inside its view tile.
-  for (let y0 = 0; y0 < nd.height; y0 += 4) for (let x0 = 0; x0 < nd.width; x0 += 4) {
+  for (let y0 = 0; y0 < nd.height; y0 += block) for (let x0 = 0; x0 < nd.width; x0 += block) {
     let normal: Vec3 = [0, 0, 0];
-    for (let y = y0; y < Math.min(y0 + 4, nd.height); y++) for (let x = x0; x < Math.min(x0 + 4, nd.width); x++) {
+    for (let y = y0; y < Math.min(y0 + block, nd.height); y++) for (let x = x0; x < Math.min(x0 + block, nd.width); x++) {
       const offset = (y * nd.width + x) * 4;
       const weight = ac.pixels[offset + 3];
       if (weight > 0) normal = add(normal, mul(octDirection(nd.pixels[offset] / 255, nd.pixels[offset + 1] / 255), weight));
     }
     const mean = dot(normal, normal) > 0 ? unit(normal) : eye;
     const [nx, ny] = octNormal(mean).map(byte);
-    for (let y = y0; y < Math.min(y0 + 4, nd.height); y++) for (let x = x0; x < Math.min(x0 + 4, nd.width); x++) {
+    for (let y = y0; y < Math.min(y0 + block, nd.height); y++) for (let x = x0; x < Math.min(x0 + block, nd.width); x++) {
       const offset = (y * nd.width + x) * 4;
       output.pixels[offset] = nx;
       output.pixels[offset + 1] = ny;
@@ -236,10 +236,10 @@ export function impostorJobs(input: SurfaceInput) {
   const crowns = archetypes.map((_, i) => crown(i));
   const jobs: TextureJob[] = [];
   for (const tile of [48, 24]) {
-    const ac: Pyramid[] = [], nd: Pyramid[] = [];
+    const ac: Pyramid[] = [], corrected: Pyramid[] = [], nd: Pyramid[] = [];
     for (const source of crowns) {
       const allocate = () => Array.from({ length: 4 }, (_, level) => image((tile * 8) >> level));
-      const color = allocate(), data = allocate();
+      const color = allocate(), coverageCorrected = allocate(), data = allocate();
       for (let v = 0; v < 8; v++) for (let u = 0; u < 8; u++) {
         const eye = octDirection((u + 0.5) / 8, (v + 0.5) / 8);
         let [a,n] = rasterize(source,eye,48,4);
@@ -257,16 +257,21 @@ export function impostorJobs(input: SurfaceInput) {
           dilate(a, n);
           let coverage = 0;
           for (let i = 3; i < a.pixels.length; i += 4) coverage += Number(a.pixels[i] >= 128);
-          const encodedColor = level === 0 ? alphaForEncoding(a, coverage) : a;
-          copyTile(encodedColor, color[level], u, v);
+          const encodedColor = alphaForEncoding(a, coverage);
+          copyTile(a, color[level], u, v);
+          copyTile(encodedColor, coverageCorrected[level], u, v);
           copyTile(filteredNormals(encodedColor, n, eye), data[level], u, v);
         }
       }
-      ac.push(color); nd.push(data);
+      // Filter in the physical encoder grid. At the last levels a block may
+      // straddle views, so average object-space directions across its visible samples.
+      for (let level=1;level<4;level++) data[level] = filteredNormals(color[level],data[level],[0,1,0]);
+      ac.push(color); corrected.push(coverageCorrected); nd.push(data);
     }
     const rows = textureRows(input).filter(({ row }) => row[0].startsWith(`crown_${tile * 8}_`));
     jobs.push(...rows.map(({ row, tier, group }): TextureJob => ({
-      row, pyramid: row[4] === 'AC' ? ac : nd, tier, group, ...(row[4] === 'ND' ? { masks: ac } : {}),
+      row, pyramid: row[4] === 'AC' ? ac : nd, tier, group,
+      ...(row[4] === 'ND' ? { masks: ac } : { correctedCoverage: corrected }),
     })));
   }
   return { jobs, metadata: { atlas: [8, 8], samplesPerPixel: 4, maxMip: 3, orientation: 'rd',

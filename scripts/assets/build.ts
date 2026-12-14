@@ -21,7 +21,7 @@ export interface AssetEntry {
   owner: Owner;
   group: string;
   array?: { name: string; layer: number };
-  meta?: Record<string, number | string | boolean | string[]>;
+  meta?: Readonly<Record<string, number | string>>;
 }
 
 export const budgets = {
@@ -175,8 +175,15 @@ function verifyFallback(asset: PackedAsset, assets: Map<string, PackedAsset>) {
   const width = fallback.texture.width, height = fallback.texture.height;
   const sameSize = width === texture.width && height === texture.height;
   const halfSize = width === Math.max(1, texture.width >> 1) && height === Math.max(1, texture.height >> 1);
-  invariant((environment ? halfSize : sameSize || halfSize) && siblings.length === (environment ? texture.layers : 1) &&
+  const expectedSize = entry.id === 'chimp/shared/diffusion' ? sameSize : halfSize;
+  invariant(expectedSize && siblings.length === (environment ? texture.layers : 1) &&
     siblings[0]?.entry.id === entry.fallback, `Fallback dimensions or layers: ${entry.id}`);
+  if (entry.owner === 'char') {
+    const codec = entry.meta?.codec;
+    const payloadCodec = header.model === 163 ? 'etc1s' : header.model === 166 ? 'uastc' :
+      asset.data.readUInt32LE(12) === 37 ? 'rgba8' : undefined;
+    invariant(codec === payloadCodec, `Character codec mismatch: ${entry.id}`);
+  }
   for (const [layer, sibling] of siblings.entries()) {
     const { entry: image, texture: actual } = sibling;
     invariant(image.kind === 'image' && image.owner === entry.owner && image.tier === entry.tier &&
@@ -197,14 +204,31 @@ const wireBytes = (entries: AssetEntry[]) => Array.from(new Map(entries.map(entr
   .reduce((sum, size) => sum + size, 0);
 const isFocal = (entry: AssetEntry) => entry.owner === 'char' && /^chimp\/[^/]+\/lod3$/.test(entry.id);
 
-export function verifyViewBudgets(entries: AssetEntry[]) {
+export function verifyViewBudgets(entries: AssetEntry[], manifestBytes = 0) {
   const cold = entries.filter(entry => entry.tier === 1);
   const common = cold.filter(entry => entry.owner === 'common');
-  withinBytes('Common cold', wireBytes(common), budgets.commonBytes);
+  withinBytes('Common cold', wireBytes(common) + manifestBytes, budgets.commonBytes);
   const env = cold.filter(entry => entry.owner === 'env');
   const char = entries.filter(entry => entry.owner === 'char' && !legacyAliases.has(entry.id));
   const focal = char.filter(isFocal);
-  const detailIndexes = entries.filter(entry => entry.owner === 'env' && entry.meta?.submanifest === true);
+  const detailIndexes = entries.filter(entry => entry.owner === 'env' && entry.meta?.submanifest === 1);
+  const byId = new Map(char.map(entry => [entry.id,entry]));
+  const primaries = char.filter(entry => entry.tier === 1 && entry.kind === 'ktx2');
+  const siblings = new Map(primaries.map(entry => {
+    const sibling = entry.fallback ? byId.get(entry.fallback) : undefined;
+    invariant(sibling?.kind === 'image' && sibling.tier === 1, `Missing cold character fallback: ${entry.id}`);
+    invariant(entry.meta?.codec === 'etc1s' || entry.meta?.codec === 'uastc' || entry.meta?.codec === 'rgba8',
+      `Unknown character texture codec: ${entry.id}`);
+    return [entry.id,sibling];
+  }));
+  withinBytes('Character primary maps', wireBytes(primaries), 1_600_000);
+  withinBytes('Character fallback maps', wireBytes([...siblings.values()]), 1_600_000);
+  withinBytes('Character LOD0', wireBytes(char.filter(entry => /^chimp\/[^/]+\/lod0$/.test(entry.id))), 400_000);
+  const faceDetail = char.filter(entry => entry.id === 'chimp/shared/face-detail');
+  invariant(faceDetail.every(entry => !entry.fallback && entry.tier === 2), 'Face detail requires an opt-in primary without a fallback');
+  withinBytes('Character face detail', wireBytes(faceDetail), 300_000);
+  for (const subject of focal) withinBytes(`Focal LOD3 ${subject.id}`, subject.bytes, 860_000);
+  withinBytes('All focal LOD3 files', wireBytes(focal), 3_010_000);
   const totals: Record<string, number> = {};
   for (const view of ['cold', 'cold-webp', 'cold-astc-only']) {
     const envView = env.filter(entry => {
@@ -217,27 +241,27 @@ export function verifyViewBudgets(entries: AssetEntry[]) {
       }
       return true;
     });
-    const charCold = char.filter(entry => entry.tier === 1 && (view === 'cold-webp' ?
-      entry.kind !== 'ktx2' : entry.kind !== 'image'));
+    const charCold = char.filter(entry => entry.tier === 1 && entry.kind !== 'image').map(entry => {
+      if (entry.kind !== 'ktx2') return entry;
+      const fallback = view === 'cold-webp' || (view === 'cold-astc-only' && entry.meta?.codec === 'etc1s');
+      return fallback ? siblings.get(entry.id)! : entry;
+    });
     const envBytes = wireBytes(envView);
     withinBytes(`Environment ${view}`, envBytes, budgets.envColdBytes);
     totals[view] = envBytes;
     if (focal.length === 0) {
       withinBytes(`Character ${view}`, wireBytes(charCold), budgets.charColdBytes);
       const hero = entries.find(entry => entry.id === legacyHeroId);
-      withinBytes(`Combined ${view}`, wireBytes([...envView, ...charCold, ...common, ...(hero ? [hero] : [])]),
+      withinBytes(`Combined ${view}`, wireBytes([...envView, ...charCold, ...common, ...(hero ? [hero] : [])]) + manifestBytes,
         budgets.coldBytes);
     }
     for (const subject of focal) {
-      withinBytes(`Focal LOD3 ${subject.id}`, subject.bytes, 860_000);
       withinBytes(`Character ${view} ${subject.id}`, wireBytes([...charCold, subject]), budgets.charColdBytes);
-      withinBytes(`Combined ${view} ${subject.id}`, wireBytes([...envView, ...charCold, subject, ...common]),
+      withinBytes(`Combined ${view} ${subject.id}`, wireBytes([...envView, ...charCold, subject, ...common]) + manifestBytes,
         budgets.coldBytes);
     }
-    if (focal.length) withinBytes('All focal LOD3 files', wireBytes(focal), 3_010_000);
-    const detail = char.filter(entry => entry.tier === 2 && (view === 'cold-webp' ?
-      entry.kind !== 'ktx2' : entry.kind !== 'image'));
-    withinBytes(`Combined extended ${view}`, wireBytes([...envView, ...charCold, ...detail, ...common, ...detailIndexes]),
+    const detail = char.filter(entry => entry.tier === 2 && entry.kind !== 'image');
+    withinBytes(`Combined extended ${view}`, wireBytes([...envView, ...charCold, ...detail, ...common, ...detailIndexes]) + manifestBytes,
       budgets.extendedBytes);
   }
   return totals;
@@ -320,11 +344,13 @@ function readEntry(root: string, entry: AssetEntry): Buffer {
   return data;
 }
 
-export function expandManifest(manifest: AssetManifest, root = process.cwd()): AssetEntry[] {
+export function expandManifest(manifest: AssetManifest, root = process.cwd(), previousGeneration = false): AssetEntry[] {
   invariant(manifest.version === 1 && Array.isArray(manifest.entries), 'Invalid root manifest');
   return manifest.entries.flatMap(entry => {
     if (entry.id !== 'kibale/detail-manifest') return [entry];
-    invariant(entry.meta?.submanifest === true && detailPattern.test(entry.file) &&
+    const marker: unknown = entry.meta?.submanifest;
+    invariant((marker === 1 && typeof entry.meta?.groups === 'string' ||
+      previousGeneration && marker === true) && detailPattern.test(entry.file) &&
       entry.kind === 'bin' && entry.owner === 'env' && entry.tier === 2, 'Invalid Kibale detail pointer');
     const detail = JSON.parse(readEntry(root, entry).toString('utf8')) as Pick<AssetManifest, 'version' | 'entries'>;
     invariant(detail.version === 1 && detail.entries.every(row => isKibaleDetail(row) &&
@@ -336,6 +362,8 @@ export function expandManifest(manifest: AssetManifest, root = process.cwd()): A
 function validateEntries(entries: AssetEntry[], hero: AssetEntry) {
   const ids = new Set<string>(), files = new Set<string>();
   for (const entry of entries) {
+    invariant(Object.values(entry.meta ?? {}).every(value => typeof value === 'string' ||
+      (typeof value === 'number' && Number.isFinite(value))), `Non-scalar asset metadata: ${entry.id}`);
     invariant(!ids.has(entry.id) && !files.has(entry.file), `Duplicate merged artifact: ${entry.id}`);
     ids.add(entry.id);
     files.add(entry.file);
@@ -358,7 +386,7 @@ export function publish(fragments: PackFragment[], mode: 'write' | 'check', root
     .filter(owner => owner !== 'common'));
   const oldBytes = existsSync(join(root, manifestFile)) ? readFileSync(join(root, manifestFile)) : undefined;
   const old = oldBytes ? JSON.parse(oldBytes.toString('utf8')) as AssetManifest : undefined;
-  const preserve = old ? expandManifest(old, root).filter(entry => !legacyAliases.has(entry.id) &&
+  const preserve = old ? expandManifest(old, root, true).filter(entry => !legacyAliases.has(entry.id) &&
     entry.file !== heroFile && entry.id !== 'kibale/detail-manifest' && !assets.has(entry.id) &&
     (entry.owner === 'common' ? !normal.some(fragment => fragment.directories.includes(dirname(entry.file))) :
       !owns.has(entry.owner))) : [];
@@ -396,7 +424,7 @@ export function publish(fragments: PackFragment[], mode: 'write' | 'check', root
     const file = `assets/manifest.kibale-detail.${digest.slice(0,16)}.json`;
     const groups = [...new Set(detail.filter(entry => entry.owner === 'env').map(entry => entry.group))].sort();
     pointers.push({ id: 'kibale/detail-manifest', kind: 'bin', owner: 'env', tier: 2, group: 'kibale/detail-manifest',
-      file, bytes: data.length, sha256: digest, meta: { submanifest: true, groups } });
+      file, bytes: data.length, sha256: digest, meta: { submanifest: 1, groups: groups.join(',') } });
     files.set(`public/${file}`, data);
     for (const group of groups) {
       const view = `kibale/${group.slice('kibale/'.length)}`;
@@ -408,11 +436,11 @@ export function publish(fragments: PackFragment[], mode: 'write' | 'check', root
     }
   }
   rootEntries.push(...pointers);
-  verifyViewBudgets([...all, ...pointers]);
   rootEntries.sort((a,b) => compare(a.id,b.id));
   const manifest: AssetManifest = { version: 1, budgets, entries: rootEntries };
   const manifestBytes = jsonBytes(manifest);
   withinBytes(manifestFile, manifestBytes.length, 20_000);
+  verifyViewBudgets([...all, ...pointers], manifestBytes.length);
 
   const oldSources = existsSync(join(root, 'sources.lock.json')) ?
     (JSON.parse(readFileSync(join(root, 'sources.lock.json'), 'utf8')).sources as SourceReceipt[]) : [];
@@ -437,7 +465,7 @@ export function publish(fragments: PackFragment[], mode: 'write' | 'check', root
   const priorPath = join(root, previousFile);
   const prior = mode === 'write' && old && !oldBytes!.equals(manifestBytes) ? old :
     existsSync(priorPath) ? JSON.parse(readFileSync(priorPath, 'utf8')) as AssetManifest : undefined;
-  const retained = prior ? expandManifest(prior, root) : [];
+  const retained = prior ? expandManifest(prior, root, true) : [];
   for (const entry of retained) readEntry(root, entry);
   const reachable = new Set([...all, ...pointers, ...retained].map(entry => `public/${entry.file}`));
   const ownedFiles = normal.flatMap(fragment => fragment.directories.flatMap(directory =>

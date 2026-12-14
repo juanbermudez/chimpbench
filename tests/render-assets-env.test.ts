@@ -8,7 +8,8 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import { TextDecoder, TextEncoder } from 'node:util';
-import { DataUtils, Euler, Matrix4, Mesh, Quaternion, SkinnedMesh, Triangle, Vector3 } from 'three';
+import { DataUtils, Euler, Matrix4, Mesh, Quaternion, SkinnedMesh, Triangle, Vector3, type BufferGeometry,
+  type CompressedTexture, type WebGLRenderer } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import * as MikkTSpace from 'three/addons/libs/mikktspace.module.js';
@@ -224,10 +225,8 @@ test('every shipped texture matches its authored layer and mip after decoding', 
   const jobs = [...material.jobs, fruitJob(), ...impostorJobs(surfaces).jobs];
   await scratch(async directory => {
     const totals = new Map<string, ReturnType<typeof qualityReport>>();
-    for (const { row, pyramid, litter, masks } of jobs) {
+    for (const { row, pyramid, litter, masks, grade } of jobs) {
       const id = qualified(row[0]);
-      const palette = row[0] === 'ground_512_ah' ? surfaces.ground : row[0] === 'woodstone_512_ah' ? surfaces.woodStone : undefined;
-      const grade = palette?.map(material => material[5]);
       const result = await verifyTexture(join('public', byId.get(id)!.file), join(directory, `${row[0]}-decoded.ktx2`),
         row, pyramid, tools, { litter, masks, grade });
       const key = row[0].startsWith('crown_') ? `${row[0].split('_')[1]}-${row[4]}` : row[4];
@@ -236,7 +235,8 @@ test('every shipped texture matches its authored layer and mip after decoding', 
       for (const entry of env.filter(entry => entry.array?.name === id)) {
         const layer = entry.array!.layer, reference = pyramid[layer][1];
         const decoded = decodeWebp(data(entry.id), reference.width, reference.height, tools.ffmpeg);
-        compareBitmap(`${entry.id} layer ${layer} mip 1`, row, reference, decoded, max, { litter: litter === layer });
+        compareBitmap(`${entry.id} layer ${layer} WebP base`, row, reference, decoded, max,
+          { litter: litter === layer, grade: grade?.[layer] });
       }
       totals.set(key,max);
     }
@@ -263,14 +263,15 @@ test('every shipped texture matches its authored layer and mip after decoding', 
 });
 
 const diffuseFormat: TextureFormat = { stem: 'diffusion', width: 128, height: 64, layers: 1, mipCount: 1,
-  channels: 'AC', pixelFormat: 'rgb', colorSpace: 'linear', profile: 'N', fallbackPolicy: 'same-size' };
+  channels: 'AC', pixelFormat: 'rgba', colorSpace: 'linear', profile: 'U', fallbackPolicy: 'same-size',
+  webpEncoding: 'lossless' };
 
 async function diffusion(directory: string) {
   const bitmap = image(diffuseFormat.width, diffuseFormat.height);
   for (let i = 0; i < bitmap.pixels.length; i += 4) {
     bitmap.pixels.set([31 + (i / 4) % 128, 80 + (i / 512 | 0), 125, 255], i);
   }
-  return { bitmap, ...await packTextureFormat(diffuseFormat, [[bitmap]], surfaces.codecs.N, verifyTools(), directory) };
+  return { bitmap, ...await packTextureFormat(diffuseFormat, [[bitmap]], ['--zstd','18'], verifyTools(), directory) };
 }
 
 test('rectangular diffusion accepts a one-level same-size fallback', async () => {
@@ -280,10 +281,38 @@ test('rectangular diffusion accepts a one-level same-size fallback', async () =>
     assert.deepEqual([width, height, levels, transfer], [128, 64, 1, 1]);
     assert.equal(webp.length, 1);
     assert.deepEqual(decodeWebp(webp[0], 128, 64, verifyTools().ffmpeg), Buffer.from(bitmap.pixels));
-    const budget = textureGpuBytes(diffuseFormat, 'uastc');
-    assert.equal(budget.webp, 128 * 64 * 4);
-    const result = await basisCpu({ astcSupported: true })(ktx);
-    assert.equal(result.faces[0].mipmaps[0].data.byteLength, budget['astc-only']);
+    assert.equal(ktx.readUInt32LE(12),37);
+    assert.equal(inspectKtx(ktx).compression,2);
+    assert.ok(Object.values(textureGpuBytes(diffuseFormat,'rgba8')).every(bytes=>bytes===32_768));
+    const loader = new KTX2Loader().detectSupport({extensions:{has:()=>false}} as unknown as WebGLRenderer);
+    const raw=await new Promise<CompressedTexture>((resolve,reject) => loader.parse(Uint8Array.from(ktx).buffer,resolve,reject));
+    assert.equal(raw.mipmaps[0].data.byteLength,32_768);
+  });
+});
+
+test('character RGB and data use separate WebP encoding policies', async () => {
+  await scratch(async directory=>{
+    const tools=verifyTools(), color=image(32,16), data=image(32,16);
+    for(let i=0;i<color.pixels.length;i+=4) {
+      const x=i/4%32, y=i/128|0;
+      color.pixels.set([60+3*x,100+4*y,125+(x+y)%9,255],i);
+      data.pixels.set([61+x,127+y,65+x+y,30+(7*x+y)%211],i);
+    }
+    const format={...diffuseFormat,width:32,height:16};
+    const [lossy,alpha,lossless]=await Promise.all([
+      packTextureFormat({...format,stem:'c-color',profile:'C',pixelFormat:'rgb',colorSpace:'srgb',
+        webpEncoding:'lossy-rgb'},[[color]],surfaces.codecs.C,tools,directory),
+      packTextureFormat({...format,stem:'c-alpha',profile:'C',webpEncoding:'lossy-rgb-lossless-alpha'},
+        [[data]],surfaces.codecs.C,tools,directory),
+      packTextureFormat({...format,stem:'h-data',profile:'H',channels:'NR',webpEncoding:'lossless'},
+        [[data]],surfaces.codecs.H,tools,directory),
+    ]);
+    assert.equal(inspectKtx(lossy.ktx).model,163);
+    assert.equal(inspectKtx(lossless.ktx).model,166);
+    assert.notDeepEqual(decodeWebp(lossy.webp[0],32,16,tools.ffmpeg),Buffer.from(color.pixels));
+    const alphaDecoded=decodeWebp(alpha.webp[0],32,16,tools.ffmpeg);
+    for(let i=3;i<alphaDecoded.length;i+=4) assert.equal(alphaDecoded[i],data.pixels[i]);
+    assert.deepEqual(decodeWebp(lossless.webp[0],32,16,tools.ffmpeg),Buffer.from(data.pixels));
   });
 });
 
@@ -414,7 +443,7 @@ function fragment(id: string, assets: PackFragment['assets']): PackFragment {
 
 function envFixture(): PackFragment {
   const assets = entries.filter(entry => (entry.owner === 'env' || entry.id === qualified('decoder-notices')) &&
-    entry.meta?.submanifest !== true).map(entry => {
+    entry.meta?.submanifest !== 1).map(entry => {
     const primary = entry.array ? byId.get(entry.array.name) : entry;
     const descriptor = primary?.kind === 'ktx2' ? inspectKtx(data(primary.id)) : undefined;
     const channels = primary?.meta?.channels as string;
@@ -430,7 +459,17 @@ function envFixture(): PackFragment {
 }
 
 async function characterFixture(directory: string): Promise<PackFragment> {
-  const [{ ktx, webp }, { glb, rigHash }] = await Promise.all([diffusion(directory), skinnedFixture(directory)]);
+  const [lut, { glb, rigHash }] = await Promise.all([diffusion(directory), skinnedFixture(directory)]);
+  const bitmap=lut.bitmap;
+  const tools=verifyTools();
+  const format={...diffuseFormat,mipCount:2,fallbackPolicy:'half-size' as const};
+  const [color,detail,normal]=await Promise.all([
+    packTextureFormat({...format,stem:'char-color',pixelFormat:'rgb',colorSpace:'srgb',profile:'C',webpEncoding:'lossy-rgb'},
+      [mipChain(bitmap,'AC',2)],surfaces.codecs.C,tools,directory),
+    packTextureFormat({...format,stem:'char-material',profile:'C',webpEncoding:'lossy-rgb-lossless-alpha'},
+      [mipChain(bitmap,'NR',2)],surfaces.codecs.C,tools,directory),
+    packTextureFormat({...format,stem:'char-normal',profile:'H'},[mipChain(bitmap,'NR',2)],surfaces.codecs.H,tools,directory),
+  ]);
   const assets: PackFragment['assets'] = [];
   const shared = ['body-color', 'ocular-oral-color', 'body-normal', 'body-material', 'ocular-oral-detail',
     'face-detail', 'body-flow', 'groom', 'diffusion'];
@@ -441,14 +480,17 @@ async function characterFixture(directory: string): Promise<PackFragment> {
     const tier = name === 'face-detail' ? 2 : 1;
     const group = tier === 1 ? 'chimp/shared' : 'chimp/detail';
     const array = slots[i] && { name: `chimp-${slots[i][0]}`, layer: slots[i][1] };
-    const fallback = i < 8 ? id + '.webp' : undefined;
-    const texture = { slot: name, channels: 'AC', width: 128, height: 64, layers: 1, mipCount: 1,
-      colorSpace: 'linear' as const, orientation: 'rd' as const, alphaMode: 'coverage' as const };
+    const fallback = tier === 1 ? id + '.l00' : undefined;
+    const isColor=i<2, isLut=name==='diffusion', isEtc=isColor||i>=3&&i<=5;
+    const payload=isLut?lut:isColor?color:isEtc?detail:normal;
+    const texture = { slot: name, channels: isColor?'AC':'NR', width: 128, height: 64, layers: 1, mipCount: isLut?1:2,
+      colorSpace: isColor?'srgb' as const:'linear' as const, orientation: 'rd' as const, alphaMode: 'data' as const };
     assets.push(packedAsset({ id, directory: 'textures/chimp', filename: name+'.ktx2', kind: 'ktx2',
       tier, owner: 'char', group, ...(array ? { array } : {}), ...(fallback ? { fallback } : {}),
-      texture, meta: { channels: 'AC', codec: 'uastc' } }, ktx));
-    if (fallback) assets.push(packedAsset({ id: fallback, directory: 'textures/chimp', filename: name+'.webp',
-      kind: 'image', tier, owner: 'char', group: group+'-webp', array, fallbackOf: id, texture }, webp[0]));
+      texture, meta: { codec: isLut ? 'rgba8' : isEtc ? 'etc1s' : 'uastc' } }, payload.ktx));
+    if (fallback) assets.push(packedAsset({ id: fallback, directory: 'textures/chimp', filename: name+'.l00.webp',
+      kind: 'image', tier, owner: 'char', group: group+'-webp', ...(array ? { array } : {}), fallbackOf: id,
+      texture: {...texture,width:isLut?128:64,height:isLut?64:32,mipCount:1} }, payload.webp[0]));
   }
   for (const family of ['adult-male', 'adult-female', 'juvenile', 'infant']) for (const lod of [0,3]) {
     assets.push(packedAsset({ id: `chimp/${family}/lod${lod}`, directory: 'models/chimp',
@@ -491,7 +533,7 @@ test('publisher merges both fragment orders, preserves foreign hashes, and retai
     const original = readJson<AssetManifest>(join(a, path));
     assert.equal(original.entries.filter(entry => entry.id === legacyHeroId).length, 1);
     assert.equal(expandManifest(original, a).filter(entry => entry.owner === 'env' &&
-      entry.tier === 2 && entry.meta?.submanifest !== true).length, 22);
+      entry.tier === 2 && entry.meta?.submanifest !== 1).length, 22);
     assert.ok(publish([env], 'check', a));
     const first = env.assets.find(asset => asset.entry.id === qualified('ground_2k_floor_ah'))!;
     const version = (n: number) => {
@@ -531,6 +573,27 @@ test('publisher rejects over-budget canonical views independently of supplied vi
     descriptor('common', 'common', budgets.commonBytes)];
   assert.throws(() => verifyViewBudgets([...atCold, descriptor(legacyHeroId, 'char', 1, 2)]), /Combined cold.*7980001/);
   assert.throws(() => verifyViewBudgets([...atCold, descriptor('detail', 'char', 2_450_001, 2)]), /Combined extended cold.*10430001/);
+  const lut = descriptor('chimp/shared/diffusion','char',20_000);
+  const fallback = {...descriptor('chimp/shared/diffusion.l00','char',20_000),kind:'image' as const};
+  const maps = (ktx: number, webp: number, flowKtx = 0, flowWebp = 0) => {
+    const pair=(name:string,codec:string,ktx:number,webp:number)=>{
+      const id='chimp/shared/'+name;
+      return [{...descriptor(id,'char',ktx),kind:'ktx2' as const,fallback:id+'.l00',meta:{codec}},
+        {...descriptor(id+'.l00','char',webp),kind:'image' as const}];
+    };
+    return [...pair('body-color','etc1s',ktx,webp),...pair('body-flow','uastc',flowKtx,flowWebp),
+      {...lut,kind:'ktx2' as const,fallback:fallback.id,meta:{codec:'rgba8'}},fallback];
+  };
+  assert.throws(()=>verifyViewBudgets(maps(1_580_001,1)),/Character primary maps.*1600001/);
+  assert.throws(()=>verifyViewBudgets(maps(1,1_580_001)),/Character fallback maps.*1600001/);
+  const families=['adult-male','adult-female','juvenile','infant'];
+  const lod0=families.map(family=>descriptor(`chimp/${family}/lod0`,'char',100_000));
+  assert.throws(()=>verifyViewBudgets([{...lod0[0],bytes:100_001},...lod0.slice(1)]),/Character LOD0.*400001/);
+  assert.throws(()=>verifyViewBudgets([descriptor('chimp/shared/face-detail','char',300_001,2)]),/Character face detail.*300001/);
+  const heroes=families.map((family,i)=>descriptor(`chimp/${family}/lod3`,'char',i===1?860_000:600_000,2));
+  assert.throws(()=>verifyViewBudgets([...lod0,...heroes,...maps(923_000,923_001,657_000,656_999)]),
+    /Character cold-astc-only chimp\/adult-female\/lod3: 2860001/);
+  assert.throws(()=>verifyViewBudgets([descriptor('common','common',680_000)],1),/Common cold.*680001/);
 });
 
 test('publisher rejects foreign fallback parents and mismatched lane contracts', () => {
@@ -707,7 +770,7 @@ test('all 258 ranges round-trip through GLTFLoader with the packed interleaved l
         assert.ok(agreement > 0, `${name} tangent direction at corner ${i}: ${agreement}`);
         assert.equal(tangent.getW(v),-reference[i*4+3],`${name} tangent sign at corner ${i}`);
       }
-      const openSkin = group === 'crown' || group === 'understory' || name.startsWith('cast-leaf') || name.startsWith('nest');
+      const openSkin = group === 'crown' || group === 'understory' || /^(cast-leaf|nest|pod)-/.test(name);
       for (const [key, { count, direction }] of edges) {
         assert.ok((count === 2 && direction === 0) || (openSkin && count === 1), `${name} edge ${key}`);
       }
@@ -751,8 +814,47 @@ function projectedMask(faces: Vec3[][], yaw: number, pitch: number): Uint8Array 
   return pixels;
 }
 
+function boughAzimuths(geometry: BufferGeometry, range: DrawRange) {
+  const pos=geometry.getAttribute('position'), uv=geometry.getAttribute('uv'), bend=geometry.getAttribute('_bend');
+  const index=geometry.getIndex()!, adjacency=new Map<string,Set<string>>(), ids=new Map<string,number>();
+  for(let j=range[3];j<range[3]+range[4];j+=3){
+    const face=[0,1,2].map(c=>index.getX(j+c));
+    if(Math.round(bend.getW(face[0])*255)===9) continue;
+    const names=face.map(v=>[pos.getX(v),pos.getY(v),pos.getZ(v)].join('/'));
+    for(let c=0;c<3;c++){
+      const name=names[c], next=adjacency.get(name)??new Set();
+      next.add(names[(c+1)%3]);next.add(names[(c+2)%3]);
+      adjacency.set(name,next);ids.set(name,face[c]);
+    }
+  }
+  const azimuths=[], visited=new Set<string>();
+  for(const start of adjacency.keys()){
+    if(visited.has(start)) continue;
+    const connected=[start];
+    visited.add(start);
+    for(const key of connected) for(const neighbor of adjacency.get(key)!) if(!visited.has(neighbor)){
+      connected.push(neighbor);
+      visited.add(neighbor);
+    }
+    const indices=connected.map(key=>ids.get(key)!);
+    const root=indices.find(v=>uv.getY(v)===1), tip=indices.find(v=>uv.getY(v)===0);
+    assert.ok(root!==undefined&&tip!==undefined,range[0]);
+    azimuths.push((Math.atan2(pos.getZ(tip)-pos.getZ(root),pos.getX(tip)-pos.getX(root))*180/Math.PI+360)%360);
+  }
+  const distinct:number[]=[];
+  for(const angle of azimuths.sort((a,b)=>a-b)){
+    if(!distinct.some(other=>Math.min(Math.abs(angle-other),360-Math.abs(angle-other))<4)) distinct.push(angle);
+  }
+  return { blades:azimuths.length, distinct:distinct.length };
+}
+
 test('all decoded bough LODs stay within 10% coverage across 108 views', async () => {
   const crown = (await loadedMeshes()).find(group => group.group === 'crown')!;
+  const sprays=crown.ranges.filter(range=>range[0].endsWith('-l0')).map(range=>boughAzimuths(crown.geometry,range));
+  assert.equal(sprays.reduce((total,spray)=>total+spray.blades,0),208);
+  const minimum=Math.min(...sprays.map(spray=>spray.distinct));
+  assert.ok(minimum>4,canonical(sprays));
+  console.log('Decoded L0 bough azimuth groups, minimum',minimum);
   await scratch(async directory => {
     const atlas = await transcodePixels(join('public', byId.get(qualified('leaf_1k_ac'))!.file),
       join(directory, 'bough-leaf.ktx2'), verifyTools());
@@ -856,6 +958,123 @@ test('decoded plants are curved and anchored, liana tops are rigid, and mineral 
   assert.ok(material.atlas.every((cell: { hull: unknown[] }) => cell.hull.length <= 16));
 });
 
+test('decoded mineral cuts, log capsules, split toes and remodeled blades retain their geometry', async () => {
+  let wedgeArea=Infinity, logRadius=0, toeGap=Infinity, fernPinnae=0, paddles=0;
+  for(const {geometry,ranges} of await loadedMeshes()){
+    const index=geometry.getIndex()!, positions=geometry.getAttribute('position');
+    const bend=geometry.getAttribute('_bend'), uv=geometry.getAttribute('uv');
+    const point=(i:number):Vec3=>[positions.getX(i),positions.getY(i),positions.getZ(i)];
+    for(const range of ranges){
+      const [name,start,count,first,length]=range;
+      if(name.startsWith('boulder-v01-')){
+        const radians=32*Math.PI/180, plane:Vec3=[Math.sin(radians),-Math.cos(radians),0];
+        const level=name.endsWith('-l2')?.44:.423;
+        let area=0;
+        for(let i=first;i<first+length;i+=3){
+          const p=[0,1,2].map(k=>point(index.getX(i+k)));
+          if(p.every(q=>Math.abs(dot(q,plane)-level)<=2e-6)) area+=Math.hypot(...cross(sub(p[1],p[0]),sub(p[2],p[0])))/2;
+        }
+        assert.ok(area>.01,`${name} lacks a triangulated 32° face`);
+        wedgeArea=Math.min(wedgeArea,area);
+      }
+      if(name.startsWith('nurse-log-')){
+        for(let i=start;i<start+count;i++) {
+          const [,y,z]=point(i);
+          logRadius=Math.max(logRadius,Math.hypot(y,z));
+        }
+        assert.ok(logRadius<=1,name);
+      }
+      if(name.startsWith('plank-v01-')){
+        const tips=new Set<number>();
+        for(let i=start;i<start+count;i++) if(positions.getX(i)>.999999) tips.add(positions.getZ(i));
+        const ordered=[...tips].sort((a,b)=>a-b);
+        assert.equal(ordered.length,2,name);
+        assert.ok(ordered[0]<-.05&&ordered[1]>.05,name);
+        toeGap=Math.min(toeGap,ordered[1]-ordered[0]);
+      }
+      if(/^(fern|marantaceae|aframomum)-.*-l0$/.test(name)){
+        let leafFaces=0;
+        const roots=new Set<string>(), midribs=new Set<string>();
+        for(let j=first;j<first+length;j+=3){
+          const v=index.getX(j);
+          if(Math.round(bend.getW(v)*255)===9) continue;
+          leafFaces++;
+          for(let k=0;k<3;k++){
+            const v=index.getX(j+k);
+            if(Math.abs(uv.getX(v)-.5)>1/65535) continue;
+            if(uv.getY(v)===1) roots.add(point(v).join('/'));
+            if(uv.getY(v)>0&&uv.getY(v)<1) midribs.add(point(v).join('/'));
+          }
+        }
+        const fern=name.startsWith('fern');
+        // Two fern pinnae leave opposite sides of each shared rachis station.
+        assert.equal(leafFaces,roots.size*(fern?8:12),name);
+        assert.equal(midribs.size,roots.size*(fern?2:3),name);
+        if(fern) fernPinnae+=2*roots.size;
+        else paddles+=roots.size;
+      }
+    }
+  }
+  assert.equal(fernPinnae,136);
+  assert.equal(paddles,33);
+  console.log('Decoded shape limits',canonical({wedgeMinArea:wedgeArea,logRadius,toeGap,fernPinnae,paddles}));
+});
+
+test('decoded nest arcs, twig junctions and open pod lips preserve their construction', async () => {
+  const detail=(await loadedMeshes()).find(group=>group.group==='details')!;
+  const positions=detail.geometry.getAttribute('position'), index=detail.geometry.getIndex()!;
+  const point=(v:number):Vec3=>[positions.getX(v),positions.getY(v),positions.getZ(v)];
+  let arcs=0, forks=0, pods=0;
+  for(const range of detail.ranges.filter(range=>range[0].endsWith('-l0'))){
+    const [id,,,offset,count]=range;
+    const faces=Array.from({length:count/3},(_,i)=>[0,1,2].map(k=>point(index.getX(offset+i*3+k))));
+    if(id.startsWith('nest-')){
+      const links=new Map<string,number[]>();
+      for(const [i,face] of faces.entries()) for(const p of face){
+        const key=p.join('/');
+        const connected=links.get(key)??[];
+        connected.push(i);
+        links.set(key,connected);
+      }
+      const seen=new Set<number>();
+      const countByComponent=[];
+      for(const [i] of faces.entries()){
+        if(seen.has(i)) continue;
+        const connected=[i];
+        seen.add(i);
+        for(const tri of connected) for(const p of faces[tri]) for(const adjacent of links.get(p.join('/'))!){
+          if(seen.has(adjacent)) continue;
+          connected.push(adjacent);
+          seen.add(adjacent);
+        }
+        countByComponent.push(connected.length);
+      }
+      const woven=countByComponent.filter(count=>count===64).length;
+      assert.equal(woven,6+Number(id.slice(6,8)),id);
+      arcs+=woven;
+    }
+    if(id.startsWith('twig-')&&!id.includes('v00')){
+      const variant=Number(id.slice(6,8));
+      const joint:Vec3=[0,.018,variant*.003];
+      assert.ok(faces.flat().some(p=>Math.hypot(...sub(p,joint))<1e-6),id);
+      const direction:Vec3=[.095+.06*variant,0,variant*.006];
+      const ring=[...new Map(faces.flat().filter(p=>Math.abs(dot(sub(p,joint),direction))<2e-7&&
+        Math.abs(Math.hypot(...sub(p,joint))-.006)<1e-6).map(p=>[p.join('/'),p])).values()];
+      assert.equal(ring.length,3,id);
+      for(let c=0;c<3;c++) assert.ok(Math.abs(ring.reduce((sum,p)=>sum+p[c],0)/3-joint[c])<1e-6,id);
+      forks++;
+    }
+    if(id.startsWith('pod-')){
+      assert.ok(faces.some(face=>face.every(p=>p[2]>.002)),id);
+      assert.ok(faces.some(face=>face.every(p=>p[2]<-.002)),id);
+      for(const face of faces) assert.ok(face.every(p=>p[2]>=0)||face.every(p=>p[2]<=0),id);
+      pods++;
+    }
+  }
+  assert.deepEqual([arcs,forks,pods],[21,3,3]);
+  console.log('Decoded woven arcs, joined twigs and open pods',arcs,forks,pods);
+});
+
 function heights(triangles: Vector3[][], x: number, z: number): number {
   let height = -Infinity;
   for (const [a, b, c] of triangles) {
@@ -920,7 +1139,7 @@ test('walking strips keep matching decoded triangles within 2 mm and 5 mm across
 
 test('support vertices and diagonals retain their previous content-addressed geometry', async () => {
   const previous = readJson<AssetManifest>(join(inputs,'kibale.previous-manifest.json'));
-  const lookup = new Map(expandManifest(previous).map(entry => [entry.id,entry]));
+  const lookup = new Map(expandManifest(previous,process.cwd(),true).map(entry => [entry.id,entry]));
   const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
   for (const { geometry, entry, ranges } of await loadedMeshes()) {
     if (!ranges.some(range => range[17])) continue;
@@ -996,7 +1215,38 @@ test('crown atlas includes both hemispheres and preserves coverage across far ti
   });
 });
 
+test('decoded crown visibility preserves normals at every rendered mip', async () => {
+  await scratch(async directory=>{
+    const tools=verifyTools(), jobs=impostorJobs(surfaces).jobs;
+    for(const width of [192,384]){
+      const stem=`crown_${width}`;
+      const job=jobs.find(({row})=>row[0]===stem+'_nd')!;
+      const [ac,nd]=await Promise.all(['ac','nd'].map(channel=>transcodePixels(
+        join('public',byId.get(qualified(`${stem}_${channel}`))!.file),join(directory,`${stem}-${channel}.ktx2`),tools)));
+      const maxima=[];
+      for(let m=0;m<4;m++){
+        const report=qualityReport();
+        for(let l=0;l<12;l++){
+          const reference=job.pyramid[l][m];
+          compareBitmap(`${stem} layer ${l} mip ${m} decoded visibility`,job.row,reference,nd.layer(l,m),report,
+            {mask:{...reference,pixels:ac.layer(l,m)}});
+        }
+        maxima.push([report.normalMean,report.normalP95]);
+      }
+      console.log('Decoded visible crown ND by mip',width,canonical(maxima));
+    }
+  });
+});
+
 test('manifest, local and nested URL delivery, layer ordering and budgets', async () => {
+  type FableV1Entry = Omit<AssetEntry,'meta'> & {readonly meta?: Readonly<Record<string,number|string>>};
+  const wireEntries: readonly FableV1Entry[] = [...manifest.entries,...entries];
+  for(const entry of wireEntries) assert.ok(Object.values(entry.meta??{}).every(value=>
+    typeof value==='string'||typeof value==='number'),entry.id);
+  const pointer=manifest.entries.find(entry=>entry.id==='kibale/detail-manifest')!;
+  assert.equal(pointer.meta?.submanifest,1);
+  const groups=Array.from(new Set(env.filter(entry=>entry.tier===2&&entry!==byId.get(pointer.id)).map(entry=>entry.group))).sort();
+  assert.deepEqual(String(pointer.meta?.groups).split(','),groups);
   assert.equal(manifest.version, 1);
   assert.deepEqual(manifest.budgets, budgets);
   assert.equal(readFileSync('public/assets/manifest.json', 'utf8'), canonical(manifest) + '\n');

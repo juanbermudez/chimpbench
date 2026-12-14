@@ -177,6 +177,7 @@ interface TubeOptions {
   slot: number;
   bends?: boolean;
   squash?: number;
+  openEnds?: boolean;
 }
 
 export function tube(shape: Shape, options: TubeOptions): void {
@@ -212,6 +213,7 @@ export function tube(shape: Shape, options: TubeOptions): void {
       }
     }
   }
+  if (options.openEnds) return;
   for (const end of [0, steps]) {
     const start = shape.indices.length;
     const apex = shape.vertex(centers[end], [0.5, end / steps], slot, bends ? end / steps : 0);
@@ -239,6 +241,7 @@ interface BladeOptions {
   transfer?: number;
   rigid?: boolean;
   ribbon?: boolean;
+  atlasWidth?: number;
   shapeEdge?: (along: number, side: number) => number;
 }
 
@@ -268,7 +271,8 @@ export function blade(shape: Shape, options: BladeOptions): void {
       const edge = extent * (options.shapeEdge?.(t,j) ?? 1);
       const p = add(add(mid, mul(side, j * edge)),
         mul(dorsal, -Math.abs(j) * edge * fold + j * edge * twist * t));
-      return shape.vertex(p, [(j + 1) * 0.5, 1 - t], slot, rigid ? 0 : mix(arc, 1, t), rigid ? 0 : Math.abs(j) * t, transfer);
+      return shape.vertex(p, [0.5 + j * 0.5 * (options.atlasWidth ?? 1), 1 - t],
+        slot, rigid ? 0 : mix(arc, 1, t), rigid ? 0 : Math.abs(j) * t, transfer);
     });
     if (prev) {
       shape.quad(prev[0], prev[1], ring[1], ring[0]);
@@ -298,7 +302,10 @@ function bough(shape: Shape, id: string, variant: number, lod: number, slot: num
   const rng = seeded(id, variant, 'spine');
   const lean = mix(.085, .17, rng()) * (variant % 2 === 0 ? 1 : -1);
   const yaw = rng() * tau;
-  const path = (s: number): Vec3 => [lean * s * Math.cos(yaw), s, lean * s * Math.sin(yaw)];
+  const path = (s: number): Vec3 => {
+    const bend = .009 * Math.sin(Math.PI*s);
+    return [lean*s*Math.cos(yaw)-bend*Math.sin(yaw),s,lean*s*Math.sin(yaw)+bend*Math.cos(yaw)];
+  };
   const { length, width, count } = boughSpecies[slot];
   const transfer = [.55, .70, .82][lod];
   // The four spray axes and their silhouette blades are shared landmarks at every LOD.
@@ -326,23 +333,38 @@ function bough(shape: Shape, id: string, variant: number, lod: number, slot: num
     const along: Vec3 = [Math.cos(angle), mix(.22,.57,t), Math.sin(angle)];
     const side: Vec3 = [-Math.sin(angle),.1,Math.cos(angle)];
     const span = mix(length[0]*1.22,length[1],.89-.52*t);
-    const breadth = span * mix(width[0],width[1],.66);
+    const fitted = lod ? (slot === 1 ? 1.24 : slot === 2 ? (variant===1?1.215:1.19) : 1.14) : 1;
+    const breadth = span * mix(width[0],width[1],.66) * fitted;
     const fold = mix(.19,.38,random()), bow = mix(.08,.14,random()), twist = mix(-.23,.23,random());
-    const root = path(t);
-    blade(shape,{root,along,crosswise:side,length:span,width:breadth,fold,bow,twist,joints:1,slot,arc:t,transfer});
+    const twig = (s: number) => {
+      const interval=Math.min(3,Math.floor(s*4));
+      return lerp(path(interval/4),path((interval+1)/4),s*4-interval);
+    };
+    const firstOrdinal=group*Math.floor(total/4)+Math.min(group,total%4);
+    const phaseAt=(leaf:number,jitter:number)=>yaw+(firstOrdinal+leaf)*137.5*Math.PI/180+jitter;
+    const rootPhase=phaseAt(0,mix(-9,9,random())*Math.PI/180);
+    const root = add(twig(t),[.0018*Math.cos(rootPhase),0,.0018*Math.sin(rootPhase)]);
+    const fittedLength=lod ? (slot === 1 ? 1.055 : 1.035) : 1;
+    const atlasWidth=lod ? (slot===1?.86:slot===2?.93:.96) : 1;
+    blade(shape,{root,along,crosswise:side,length:span*fittedLength,width:breadth,fold,bow,twist,joints:1,slot,arc:t,transfer,atlasWidth});
     const members = Math.floor(total / 4) + Number(group < total % 4);
     const axis = unit(along);
     const dorsal = unit(cross(side,axis));
     for (let j = 1; j < (lod === 0 ? members : lod === 1 ? 2 : 1); j++) {
       const r = seeded(id,variant,`spray/${group}/leaf/${j}`);
       const subLength = Math.max(length[0], span * mix(.78,.88,r()));
-      const offset = add(mul(axis,(span-subLength)*.43),mul(dorsal,(j+1)*.00040));
-      const direction = add(along,mul(side,mix(-.008,.008,r())));
+      const phase=phaseAt(j,mix(-9,9,r())*Math.PI/180);
+      const station = lod === 0 ? t + ((j+.5)/members-.5)*.016 : t;
+      const basePoint = twig(station);
+      // The petiole emerges at its own phyllotactic angle. The lamina turns
+      // toward the same canopy opening as the other members of this spray.
+      const offset = add(mul(axis,(span-subLength)*.43),[.007*Math.cos(phase),.0004*j,.007*Math.sin(phase)]);
+      const direction = add(along,mul(side,.135*Math.sin(phase-angle)));
       const subWidth = subLength * mix(width[0],width[1],.49);
-      const attachment = add(root,offset);
-      const first = shape.vertex(root,[0,0],9,t);
+      const attachment = add(basePoint,offset);
+      const first = shape.vertex(basePoint,[0,0],9,station);
       const last = shape.vertex(attachment,[1,0],9,t);
-      const mid = lerp(root,attachment,.45);
+      const mid = lerp(basePoint,attachment,.45);
       const ridge = shape.vertex(add(mid,mul(dorsal,.0012)),[.5,1],9,t);
       const rib = shape.vertex(add(mid,mul(side,.001)),[.5,.5],9,t);
       shape.tri(first,last,ridge);
@@ -376,7 +398,7 @@ function frond(shape: Shape, id: string, variant: number, lod: number, slot: num
       const root = lerp(path(segment/steps),path((segment+1)/steps),t*steps-segment);
       blade(shape, { root, along: add(mul(side, sign), add(mul(r, 0.42), [0, -0.15, 0])),
         crosswise: r, length: extent, width: extent * (palm ? 0.22 : 0.48), fold: 0.28, bow: 0.15,
-        twist: sign * 0.18, joints: 1, slot, arc: t, ribbon: palm || lod === 0 });
+        twist: sign * 0.18, joints: 1, slot, arc: t, ribbon: palm });
     }
   }
 }
@@ -414,11 +436,11 @@ export function botany(shape: Shape, id: string, variant: number, lod: number, s
     const tip = add(mul(outward, epiphyte ? 0.055 : 0.12 + i * 0.025), [0, epiphyte ? 0.12 : 0.21 + i * 0.09, 0]);
     const length = epiphyte ? mix(0.18, 0.35, random()) : mix(0.33, 0.60, random());
     if (lod < 2) tube(shape, { path: s => lerp([0, 0, 0], tip, s), radius: s => mix(0.005, 0.002, s),
-      sides: 3, steps: 1, slot: 9, bends: true });
+      sides: lod === 0 && !epiphyte ? 4 : 3, steps: 1, slot: 9, bends: true, openEnds: lod === 0 && !epiphyte });
     blade(shape, { root: lod === 2 ? [0, 0, 0] : tip, along: add(outward, [0, 0.8 + 0.4 * random(), 0]),
       crosswise: [-outward[2], 0, outward[0]], length: lod === 2 ? length + tip[1] * 0.5 : length,
       width: length * (id === 'aframomum' ? 0.3 : 0.5), fold: 0.4, bow: 0.13, twist: mix(-0.28, 0.28, random()),
-      joints: lod === 0 ? 2 : 1, slot, arc: lod === 2 ? 0 : clamp(tip[1], 0.15, 0.55) });
+      joints: lod === 0 ? (epiphyte ? 2 : 3) : 1, slot, arc: lod === 2 ? 0 : clamp(tip[1], 0.15, 0.55) });
   }
   return [[1, 1, 1], epiphyte ? 0.09 : 0.23];
 }

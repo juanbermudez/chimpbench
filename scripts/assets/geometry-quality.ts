@@ -82,7 +82,8 @@ export function measureBoughHandoffs(geometry: BufferGeometry, ranges: DrawRange
         maxRaw = Math.max(maxRaw, raw);
         maxMasked = Math.max(maxMasked, masked);
         comparisons++;
-        if (Math.max(raw,masked) > .10) errors.push(`${ranges[index+l][0]}→L${h} yaw ${yaw} pitch ${pitch}: raw ${raw.toFixed(5)} masked ${masked.toFixed(5)}`);
+        if (Math.max(raw,masked) > .10) errors.push(`${ranges[index+l][0]}→L${h} yaw ${yaw} pitch ${pitch}: ` +
+          `raw ${frames[l][0]}→${frames[h][0]} (${raw.toFixed(5)}), masked ${frames[l][1]}→${frames[h][1]} (${masked.toFixed(5)})`);
       }
     }
   }

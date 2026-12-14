@@ -1,6 +1,6 @@
 import { invariant } from './canonical.ts';
 import { blade, seeded, Shape, tau, tube } from './kibale-botany.ts';
-import { add, clamp, mix, type Vec3 } from './pack-glb.ts';
+import { add, clamp, dot, lerp, mix, mul, unit, type Vec3 } from './pack-glb.ts';
 
 export const fruitColors = ['#e0582a', '#d94a2c', '#e97c2a', '#4d2350', '#e7ab35', '#7a5a38', '#eb9d2e', '#c9a13b', '#d99a35'];
 
@@ -37,6 +37,65 @@ function fan(shape: Shape, center: number, ring: number[], reverse: boolean): vo
   shape.planar(start);
 }
 
+function clipMineral(shape: Shape, start: number, normal: Vec3, limit: number, lod: number, slot: number) {
+  const triangles = shape.indices.splice(start);
+  for (const corner of shape.charts.keys()) if (corner >= start) shape.charts.delete(corner);
+  const distances = shape.vertices.map(v=>dot(v.p,normal)-limit);
+  const intersections = new Map<string,number>(), boundary = new Map<number,number>();
+  const cut = (a: number,b: number) => {
+    const key=a<b?`${a}/${b}`:`${b}/${a}`;
+    if (!intersections.has(key)) {
+      const p=lerp(shape.vertices[a].p,shape.vertices[b].p,distances[a]/(distances[a]-distances[b]));
+      intersections.set(key,shape.vertex(p,[.5+.4*p[0],.5+.4*p[1]],slot,0,0,0,.62));
+    }
+    return intersections.get(key)!;
+  };
+  for(let i=0;i<triangles.length;i+=3) {
+    const face=triangles.slice(i,i+3), polygon:number[]=[], edge:number[]=[];
+    for(let j=0;j<3;j++) {
+      const a=face[j],b=face[(j+1)%3],inside=distances[a]<=0;
+      if(inside) polygon.push(a);
+      if(inside!==(distances[b]<=0)) {
+        const v=cut(a,b);
+        edge.push(v);
+        polygon.push(v);
+      }
+    }
+    if(edge.length===2) {
+      const from=polygon.indexOf(edge[0]),to=polygon.indexOf(edge[1]);
+      const [a,b]=(from+1)%polygon.length===to?edge:[edge[1],edge[0]];
+      boundary.set(b,a);
+    }
+    for(let c=1;c<polygon.length-1;c++) shape.tri(polygon[0],polygon[c],polygon[c+1]);
+  }
+  invariant(boundary.size>=3,'Mineral plane did not cut a face');
+  const first=boundary.keys().next().value!;
+  const rim=[first];
+  for(let v=boundary.get(first);v!==first;v=boundary.get(v!)) {
+    invariant(v!==undefined&&rim.length<boundary.size,'Open mineral cut');
+    rim.push(v);
+  }
+  invariant(rim.length===boundary.size,'Disconnected mineral cut');
+  const center=mul(rim.reduce((sum,v)=>add(sum,shape.vertices[v].p),[0,0,0] as Vec3),1/rim.length);
+  // The clipped face keeps a flat inner plane and a narrow, inset bevel.
+  const bevel = lod === 2 ? 0 : .017;
+  const inset=bevel ? rim.map(v=>{
+    const p=add(lerp(shape.vertices[v].p,center,.13),mul(normal,-bevel));
+    return shape.vertex(p,[.5+.4*p[0],.5+.4*p[1]],slot);
+  }) : rim;
+  if (bevel) connect(shape,rim,inset);
+  fan(shape,shape.vertex(add(center,mul(normal,-bevel)),[.5,.5],slot),inset,false);
+  const used=new Set(shape.indices);
+  const remap=new Map<number,number>();
+  const vertices=shape.vertices.filter((_,i)=>{
+    if(!used.has(i)) return false;
+    remap.set(i,remap.size);
+    return true;
+  });
+  shape.vertices.splice(0,shape.vertices.length,...vertices);
+  for(let i=0;i<shape.indices.length;i++) shape.indices[i]=remap.get(shape.indices[i])!;
+}
+
 function mineral(shape: Shape, variant: number, lod: number, ford: boolean, slot: number): void {
   const sides = ford ? 8 : 10;
   const parameters = ringsAt(sides);
@@ -55,7 +114,6 @@ function mineral(shape: Shape, variant: number, lod: number, ford: boolean, slot
     if (!topRing) {
       const bevel = Math.max(0, 1 - 4 * Math.abs(y + .1));
       if (!ford && variant === 0) y = Math.min(y, .48 - .06 * (1 + Math.cos(19 * z)));
-      if (!ford && variant === 1) x = Math.min(x, .59 + (.37-y) / Math.tan(32*Math.PI/180));
       if (!ford && variant === 2) {
         const excess = Math.max(0, Math.abs(x)+Math.abs(z)-1.10);
         x -= .48 * excess * Math.sign(x);
@@ -67,7 +125,7 @@ function mineral(shape: Shape, variant: number, lod: number, ford: boolean, slot
         x *= 1-pit;
         z *= 1-pit;
       }
-      const scale = Math.max(1, Math.hypot(x,z) / (ford ? 1.09 : 1));
+      const scale = Math.max(1, Math.hypot(x,z) / (ford ? 1.09 : .999999));
       x /= scale;
       z /= scale;
     }
@@ -85,6 +143,11 @@ function mineral(shape: Shape, variant: number, lod: number, ford: boolean, slot
     previous = next;
   }
   fan(shape, shape.vertex([0, -0.76, 0], [0.5, 1], slot, 0, 0, 0, 0.55), previous, false);
+  if (!ford) {
+    const raw: Vec3[] = [[.08,-1,.14],[Math.tan(Math.PI*32/180),-1,0],[.75,-1,.75],
+      [-.45,-1,.36],[-.71,-1,.36],[.32,-1,-.58]];
+    clipMineral(shape,3*shape.supportTriangles,unit(raw[variant]),[.62,.44,.56,.59,.56,.54][variant],lod,slot);
+  }
 }
 
 function log(shape: Shape, variant: number, lod: number, slot: number): void {
@@ -108,7 +171,7 @@ function log(shape: Shape, variant: number, lod: number, slot: number): void {
     for (let i = 1; i < sides; i++) {
       const t = i / sides;
       const angle = mix(shoulder, tau - shoulder, t);
-      const roughness = 1 + 0.027 * Math.sin(variant + angle * 7 + x * 12);
+      const roughness = 0.973 + 0.027 * Math.sin(variant + angle * 7 + x * 12);
       const y = Math.cos(angle) * roughness;
       const z = Math.sin(angle) * roughness;
       ring.push(shape.vertex([x, y, z], [x + 0.5, t], slot, 0, 0, 0, mix(0.54, 1, clamp(y + 0.4))));
@@ -178,24 +241,39 @@ function log(shape: Shape, variant: number, lod: number, slot: number): void {
     for (const sign of [-1,1]) tube(shape,{path:t=>[mix(-.34,.33,t),.54+.031*Math.sin(t*9+phase),sign*.77],
       radius:t=>.032+.013*Math.sin(Math.PI*t),sides:5,steps:8,slot,squash:.42});
   }
-
+  for (const vertex of shape.vertices.slice(patch.flat().length)) {
+    const radius = Math.max(1,Math.hypot(vertex.p[1],vertex.p[2])/.999999);
+    vertex.p[1]/=radius;
+    vertex.p[2]/=radius;
+  }
 }
 
 function plank(shape: Shape, variant: number, lod: number, slot: number): void {
-  const segments = [10, 4, 1][lod];
+  const segments = variant === 1 ? [10,3,0][lod] : [10,4,1][lod];
   const points = lod === 2 ? 4 : lod === 1 ? 6 : 8;
   const rings = Array.from({ length: segments + 1 }, (_, i) => {
-    const t = i / segments;
+    const t = (segments ? i/segments : 0) * (variant === 1 ? .69 : 1);
     const heel = variant === 2 ? .29 * Math.exp(-t*11) : 0;
     const crest = 0.08 + (1 - t) ** 1.6 + heel;
     const bend = (variant === 0 ? .035 : .118) * Math.sin(Math.PI * t) * Math.sin(tau * t + 0.8);
     return ringsAt(points).map((theta, j) => shape.vertex([t, -0.11 + crest * (0.5 + 0.5 * Math.cos(theta)),
-      bend + (variant === 1 ? .08*Math.sin(Math.PI*t)*Math.sign(Math.sin(theta))*t : 0) + mix(0.095, 0.016, t) * Math.sin(theta) * (1 + 0.11 * Math.cos(theta * 3 + t * 7))],
+      bend + mix(0.095, 0.016, t) * Math.sin(theta) * (1 + 0.11 * Math.cos(theta * 3 + t * 7))],
     [t, j / points], slot));
   });
   for (let i = 0; i < segments; i++) connect(shape, rings[i], rings[i + 1]);
   fan(shape, shape.vertex([0, 0.36, 0], [0, 0.5], slot), rings[0], true);
-  fan(shape, shape.vertex([1, -0.07, 0], [1, 0.5], slot), rings[segments], false);
+  if (variant !== 1) {
+    fan(shape, shape.vertex([1, -0.07, 0], [1, 0.5], slot), rings[segments], false);
+    return;
+  }
+  const rim = rings[segments], half = points/2;
+  const tips = [-1,1].map(side=>shape.vertex([1,-.075,side*.062],[1,(side+1)/2],slot));
+  for(let j=0;j<points;j++) shape.tri(rim[j],rim[(j+1)%points],tips[j<half?1:0]);
+  const valley=shape.vertex([.78,-.087,0],[.78,.5],slot);
+  shape.tri(rim[0],tips[1],valley);
+  shape.tri(tips[1],rim[half],valley);
+  shape.tri(rim[half],tips[0],valley);
+  shape.tri(tips[0],rim[0],valley);
 }
 
 function vine(shape: Shape, variant: number, lod: number, slot: number): void {
@@ -242,6 +320,38 @@ function fruit(shape: Shape, center: Vec3, dimensions: Vec3, variant: number, lo
   fan(shape, shape.vertex(add(center, [0, dimensions[1] * (1-tipIndent), 0]), [0.5, 0], slot), previous, true);
 }
 
+function weatheredLeaf(shape: Shape, length: number, variant: number, slot: number) {
+  const width=length*.46;
+  if(variant===3) {
+    const root=shape.vertex([-length/2,0,0],[.5,1],slot), tip=shape.vertex([length/2,.032,0],[.5,0],slot);
+    const rows=[.33,.66].map(t=>Array.from({length:5},(_,i)=>{
+      const a=mix(-2.1,2.1,i/4)+.52*t, r=width*.43;
+      return shape.vertex([(t-.5)*length,.028*t+r*(1-Math.cos(a)),r*Math.sin(a)],[i/4,1-t],slot);
+    }));
+    for(let i=0;i<4;i++) {
+      shape.tri(root,rows[0][i+1],rows[0][i]);
+      shape.quad(rows[0][i],rows[0][i+1],rows[1][i+1],rows[1][i]);
+      shape.tri(rows[1][i],rows[1][i+1],tip);
+    }
+    return;
+  }
+  const stations=[0,.20,.42,.65,.84,1];
+  const ribs=stations.map((t,i)=>{
+    const x=(t-.5)*length, y=.019*Math.sin(Math.PI*t)+.02*t;
+    return [-1,1].map(side=>shape.vertex([x,y,side*width*(variant===4?.025:.055)],[.5+side*.024,1-i/5],slot));
+  });
+  for(let i=0;i<5;i++) {
+    shape.quad(ribs[i][0],ribs[i][1],ribs[i+1][1],ribs[i+1][0]);
+    for(const side of [-1,1]) {
+      if(i===4||variant===2&&side===1&&(i===1||i===3)) continue;
+      const t=stations[i+1], z=side*width*.5*Math.sin(Math.PI*t), j=(side+1)/2;
+      const outer=shape.vertex([(t-.42)*length,.027*t-.03*Math.abs(z),z],[j,1-t],slot);
+      if(side<0) shape.tri(ribs[i][j],ribs[i+1][j],outer);
+      else shape.tri(ribs[i+1][j],ribs[i][j],outer);
+    }
+  }
+}
+
 export function prop(shape: Shape, id: string, variant: number, lod: number, slot: number): [Vec3, number] {
   switch (id) {
     case 'plank':
@@ -258,16 +368,24 @@ export function prop(shape: Shape, id: string, variant: number, lod: number, slo
       mineral(shape, variant, lod, id === 'ford-stone', slot);
       return id === 'ford-stone' ? [[0.564, 0.2115, 0.47], 0] : [[0.50 + variant * 0.16, 0.50 + variant * 0.16, 0.50 + variant * 0.16], 0];
     case 'nest': {
-      const strands = [7 + variant, 3, 2][lod], rng = seeded(id, variant, 'spine');
+      const strands = [6 + variant, 3, 2][lod], rng = seeded(id, variant, 'spine');
       for (let i = 0; i < strands; i++) {
-        const phase = i * 2.399963 + .35*rng(), rise = i/(strands-1), steps = [7,5,4][lod];
+        const phase = i * 2.399963 + .35*rng(), rise = i/(strands-1), steps = [7,3,3][lod];
         const radius = mix(.19,.54,rise);
-        const edge = Array.from({length:steps+1},(_,j)=>{
-          const t=j/steps, a=phase+t*(2.04+.56*rise);
+        const path = (t: number): Vec3 => {
+          const a=phase+t*(2.04+.56*rise);
           const r=radius+.019*Math.sin(a*5+i);
-          const height=.042+.225*rise**2+.017*Math.sin(a*5);
-          return [-1,1].map(side=>shape.vertex([(r+.014*side)*Math.cos(a),height+side*.019,
-            (r+.014*side)*.82*Math.sin(a)],[t,(side+1)/2],slot));
+          const height=.042+.225*rise**2+.017*Math.sin(a*5)+(i%2?.012:-.012)*Math.sin(Math.PI*t);
+          return [r*Math.cos(a),height,r*.82*Math.sin(a)];
+        };
+        if (lod === 0) {
+          tube(shape,{path, radius:t=>.017+.007*Math.sin(Math.PI*t),sides:4,steps,slot});
+          continue;
+        }
+        const edge = Array.from({length:steps+1},(_,j)=>{
+          const t=j/steps, a=phase+t*(2.04+.56*rise),[x,height,z]=path(t);
+          return [-1,1].map(side=>shape.vertex([x+.014*side*Math.cos(a),height+side*.019,
+            z+.014*side*.82*Math.sin(a)],[t,(side+1)/2],slot));
         });
         for (let j=0;j<steps;j++) shape.quad(edge[j][0],edge[j][1],edge[j+1][1],edge[j+1][0]);
       }
@@ -324,29 +442,43 @@ export function prop(shape: Shape, id: string, variant: number, lod: number, slo
         shape.tri(a, c, d);
         shape.tri(b, d, c);
       } else {
-        tube(shape, { path: t => [r * (t - 0.5), 0.018 * Math.sin(Math.PI * t), t * variant * 0.006],
-          sides: 3, steps: 1, radius: t => mix(0.009, 0.003, t), slot });
-        if (lod === 0 && variant > 0) tube(shape, { path: t => [r * t * 0.25, mix(0.018, 0.048, t), t * r * 0.30],
+        const path = (t: number): Vec3 => [r * (t - 0.5), 0.018 * Math.sin(Math.PI * t), t * variant * 0.006];
+        const forked = lod === 0 && variant > 0;
+        tube(shape, { path, sides: 3, steps: forked ? 2 : 1, radius: t => mix(0.009, 0.003, t), slot });
+        if (forked) tube(shape, { path: t => add(path(.5),[r*t*.25,t*.030,t*r*.30]),
           sides: 3, steps: 1, radius: t => mix(0.006, 0.002, t), slot });
       }
       return [[1, 1, 1], 0];
     }
-    case 'pod':
-      fruit(shape, [0, 0, 0], [.034+variant*.013,.018,.017], 5, lod === 0 ? 1 : 2, slot);
-      if (lod === 0) {
-        const length=.023+.010*variant;
-        const a=shape.vertex([-length,.014,-.003],[0,0],slot);
-        const b=shape.vertex([length,.010,-.005],[1,.2],slot);
-        const c=shape.vertex([length*.93,.009,.004],[1,.8],slot);
-        const d=shape.vertex([-length,.019,.002],[0,1],slot);
-        shape.tri(a,b,d);
-        shape.tri(b,c,d);
-        shape.tri(a,d,c);
-        shape.tri(a,c,b);
+    case 'pod': {
+      const length=.034+variant*.013, steps=[4,2,2][lod], sections=lod===0?4:lod===1?3:2;
+      for (const sign of [-1,1]) {
+        const root=shape.vertex([-length,-.002,0],[0,.5],slot);
+        const end=shape.vertex([length,.002,0],[1,.5],slot);
+        let last:number[]=[];
+        for(let i=1;i<steps;i++) {
+          const t=i/steps, swell=Math.sin(Math.PI*t);
+          const ring=Array.from({length:sections},(_,j)=>{
+            const u=j/(sections-1), a=Math.PI*u;
+            return shape.vertex([mix(-length,length,t),swell*(.014*Math.cos(a)+variant*.0015),
+              sign*swell*(.004+variant*.002+.014*Math.sin(a))],[t,u],slot);
+          });
+          for(let j=0;j<sections-1;j++) {
+            if(last.length) shape.quad(last[j+1],last[j],ring[j],ring[j+1]);
+            else shape.tri(root,ring[j],ring[j+1]);
+          }
+          last=ring;
+        }
+        for(let j=0;j<sections-1;j++) shape.tri(last[j+1],last[j],end);
       }
       return [[1, 1, 1], 0];
+    }
     case 'cast-leaf': {
       const length = 0.075 + variant * 0.048;
+      if (lod === 0 && variant >= 2) {
+        weatheredLeaf(shape,length,variant,slot);
+        return [[1,1,1],0];
+      }
       blade(shape, { root: [-length / 2, 0, 0], along: [1, 0.1 + 0.025 * variant, 0],
         crosswise: [0, 0, -1], length, width: length * (0.38 + 0.028 * variant),
         fold: 0.20 + variant * 0.105, bow: 0.10 + variant * 0.05, twist: 0.10 * variant,

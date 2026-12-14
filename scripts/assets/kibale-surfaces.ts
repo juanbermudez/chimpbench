@@ -34,6 +34,7 @@ export interface TextureJob {
   litter?: number;
   masks?: Pyramid[];
   grade?: Vec3[];
+  correctedCoverage?: Pyramid[];
 }
 
 export function textureRows(input: SurfaceInput) {
@@ -213,6 +214,41 @@ function filterNormalFootprint(texture: Image, height: Float32Array, strength: n
   }
 }
 
+// Native 2K donor windows selected on the clean soil between the scanned sprays.
+// Overlap the windows on a torus and sample all channels with the same coordinates.
+const mudDonors = [[928,1872],[1184,1136],[176,512],[208,640],[688,1056],[96,1008],
+  [592,672],[464,0],[528,592],[112,592],[416,1024],[1264,1312]] as const;
+const mudWindow = 64;
+function cleanMud(source: Prepared) {
+  const cell = 32, cells = size/cell;
+  const rng = seeded('mud',0,'patch-fill');
+  const donors = Array.from({length:cells*cells},()=>({
+    origin:mudDonors[Math.floor(rng()*mudDonors.length)],
+    sx:rng()<.5?-1:1, sy:rng()<.5?-1:1,
+  }));
+  const color = new Float32Array(pixels*3), relief = new Float32Array(pixels), surface = new Float32Array(pixels*4);
+  const rgbSample = new Float32Array(3);
+  for (let y=0;y<size;y++) for(let x=0;x<size;x++) {
+    const px=x%cell, py=y%cell, cx=x>>5, cy=y>>5, i=y*size+x;
+    const sx=px/cell, sy=py/cell, fx=sx*sx*(3-2*sx), fy=sy*sy*(3-2*sy);
+    for (let dy=0;dy<2;dy++) for(let dx=0;dx<2;dx++) {
+      const weight=(dx?fx:1-fx)*(dy?fy:1-fy);
+      const {origin:[ox,oy],sx,sy}=donors[((cy+dy)&(cells-1))*cells+((cx+dx)&(cells-1))];
+      const wx=px+(1-dx)*(mudWindow-cell), wy=py+(1-dy)*(mudWindow-cell);
+      const u=ox+(sx===1?wx:mudWindow-1-wx), v=oy+(sy===1?wy:mudWindow-1-wy), j=v*size+u;
+      sourceColor(source,u,v,rgbSample);
+      for(let c=0;c<3;c++) color[3*i+c]+=weight*rgbSample[c];
+      const n=pixelOffset(source.normal,u,v);
+      relief[i]+=weight*source.disp[j];
+      surface[4*i]+=weight*sx*normalX(source.normal,n);
+      surface[4*i+1]+=weight*sy*normalX(source.normal,n+1);
+      surface[4*i+2]+=weight*scalar(source.rough,u,v);
+      surface[4*i+3]+=weight*source.aoValues[j];
+    }
+  }
+  return {color,relief,surface};
+}
+
 function grade(row: Surface, primary: Prepared, secondary: Prepared | undefined, stamp: Image) {
   const [name, , , secondaryWeight, , target, dry, , , relief] = row;
   const color = new Float32Array(pixels * 3);
@@ -221,7 +257,7 @@ function grade(row: Surface, primary: Prepared, secondary: Prepared | undefined,
   const nr = image(size);
   const ah = image(size);
   const p = new Float32Array(3), q = new Float32Array(3);
-  const mutedMud = name === 'mud' ? blur(primary.disp, 12) : undefined;
+  const mud = name === 'mud' ? cleanMud(primary) : undefined;
   const distribution = Array.from({ length: 4 }, () => new Uint32Array(lutSize));
   const ridgeRng = seeded('roots', 0, 'surface');
   const ridges = Array.from({ length: 6 }, (_, i) => ({
@@ -250,7 +286,8 @@ function grade(row: Surface, primary: Prepared, secondary: Prepared | undefined,
         ridge.height * fork * .72 * Math.exp(-.5 * branch ** 2));
     }
     const weight = name === 'roots' ? secondaryWeight * clamp(root * 2.1) : secondaryWeight;
-    sourceColor(primary, x, y, p);
+    if (mud) p.set(mud.color.subarray(3*i,3*i+3));
+    else sourceColor(primary, x, y, p);
     if (secondary) sourceColor(secondary, u, v, q);
     let leaf = 0;
     if (name === 'litter') for (const shape of litter) {
@@ -263,12 +300,10 @@ function grade(row: Surface, primary: Prepared, secondary: Prepared | undefined,
       leaf = Math.max(leaf, stamp.pixels[4 * ((stamp.height / 2 + sy) * stamp.width + stamp.width * .75 + sx) + 3] / 255);
     }
     const lum = rgb(p[0], p[1], p[2]);
-    const mudLeaf = mutedMud ? clamp((p[0] - p[2]) * 8) * clamp((lum - .07) * 11) : 0;
     const sample: Vec3 = [0, 0, 0];
     for (let lane = 0; lane < 3; lane++) {
       let value = mix(p[lane], name === 'moss' && secondary ? p[lane] + q[lane] *
         (1 - Math.exp(secondary.local[j] - secondary.exposure)) : q[lane], weight);
-      if (mudLeaf) value = mix(value, lum * [1.19, .92, .76][lane], mudLeaf * .82);
       if (leaf) value *= 1 + leaf * [0.08, -0.09, -0.20][lane];
       if (name === 'laterite') value = Math.min(value, lum > 0.35 ? 0.34 : 1);
       if (name === 'pale' && Math.sin(x * 0.057) * Math.sin(y * 0.109) > 0.994) value *= 0.82;
@@ -290,7 +325,13 @@ function grade(row: Surface, primary: Prepared, secondary: Prepared | undefined,
       ao = mix(ao, secondary.aoValues[j], weight);
       h = mix(h, secondary.disp[j], weight);
     }
-    if (mutedMud) h = mix(h, mutedMud[i], mudLeaf);
+    if (mud) {
+      nx = mud.surface[4*i];
+      ny = mud.surface[4*i+1];
+      r = mud.surface[4*i+2];
+      ao = mud.surface[4*i+3];
+      h = mud.relief[i];
+    }
     rough[i] = r;
     distribution[3][Math.round(clamp(r) * (lutSize - 1))]++;
     heights[i] = clamp(h * (1 - 0.35 * root) + 0.62 * root + 0.065 * leaf);
@@ -350,10 +391,12 @@ function grade(row: Surface, primary: Prepared, secondary: Prepared | undefined,
   if (name === 'moss') {
     // The 512 px footprint needs an inward blue guard for BasisLZ. Recenter
     // the lower-contrast 256 px footprint before generating the coarser mips.
-    const footprint = albedo[3];
-    const floor = byte(srgb(.055));
-    for (let i=2;i<footprint.pixels.length;i+=4) footprint.pixels[i] = Math.max(floor,footprint.pixels[i]-4);
-    albedo.splice(3,9,...mipChain(footprint,'AH',9));
+    for (const [level, lift] of [[2,1],[3,4]] as const) {
+      const footprint = albedo[level];
+      const floor = byte(srgb(level === 2 ? .064 : .055));
+      for (let i=2;i<footprint.pixels.length;i+=4) footprint.pixels[i] = Math.max(floor,footprint.pixels[i]-lift);
+    }
+    albedo.splice(3,9,...mipChain(albedo[3],'AH',9));
   }
   return { AH: albedo, NR: mipChain(nr, 'NR', 12) };
 }
@@ -554,9 +597,9 @@ export async function surfaceJobs(input: SurfaceInput, sources: SourceInput, too
       const groundMap = group.startsWith('ground');
       add(row, layers.map(index => (groundMap ? ground : wood)[index][channels]), tier, group);
       const job = jobs[jobs.length-1];
+      if (channels === 'AH') job.grade = layers.map(index => (groundMap ? input.ground : input.woodStone)[index][5]);
       if (groundMap && channels === 'AH' && layers.includes(0)) job.litter = layers.indexOf(0);
       if (stem === 'ground_512_ah' || stem === 'woodstone_512_ah') {
-        job.grade = layers.map(index => (groundMap ? input.ground : input.woodStone)[index][5]);
         const firstCoarseMip = groundMap ? 4 : 2;
         // Preserve each layer's mean as fine relief fades out over the cold mip footprints.
         job.pyramid = job.pyramid.map(chain => chain.map((mip, level) => {

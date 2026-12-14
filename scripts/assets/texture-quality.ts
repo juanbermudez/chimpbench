@@ -76,7 +76,7 @@ export const qualityReport = (): QualityReport =>
   ({ normalMean: 0, normalP95: 0, channelMae: 0, medianDelta: 0, gradeDelta: 0, coverageDrift: 0, yellow: 0, diffuseOutside: 0 });
 
 export function compareBitmap(context: string, recipe: TextureRecipe, master: Image, decoded: Uint8Array,
-  report: QualityReport, options: { mask?: Image; litter?: boolean; coverage?: boolean; normals?: boolean; grade?: number[] } = {}): void {
+  report: QualityReport, options: { mask?: Image; litter?: boolean; grade?: number[] } = {}): void {
   const [stem, , , , channels] = recipe;
   invariant(decoded.length === master.pixels.length, `Truncated decoded image: ${context}`);
   const errors = new Float64Array(4);
@@ -88,7 +88,7 @@ export function compareBitmap(context: string, recipe: TextureRecipe, master: Im
   const isNormal = channels === 'NR' || channels === 'NT' || channels === 'ND';
   for (let i = 0; i < decoded.length; i += 4) {
     const original = master.pixels;
-    if (isNormal && options.normals !== false && (!options.mask || options.mask.pixels[i + 3] >= 128)) {
+    if (isNormal && (!options.mask || options.mask.pixels[i + 3] >= 128)) {
       const a = unitVector(original[i] / 127.5 - 1, original[i+1] / 127.5 - 1, channels === 'ND');
       const b = unitVector(decoded[i] / 127.5 - 1, decoded[i+1] / 127.5 - 1, channels === 'ND');
       const degrees = RAD * Math.acos(clamp(a[0]*b[0] + a[1]*b[1] + a[2]*b[2]));
@@ -134,7 +134,7 @@ export function compareBitmap(context: string, recipe: TextureRecipe, master: Im
     }
     if (options.litter) check('yellow', 'yellow litter coverage', yellow / points, .02);
   }
-  if (channels === 'AC' && options.coverage !== false && !stem.startsWith('fruit_')) {
+  if (channels === 'AC' && !stem.startsWith('fruit_')) {
     const gridX = stem.startsWith('crown_') ? 8 : 4, gridY = stem.startsWith('crown_') ? 8 : 2;
     const w = master.width / gridX, h = master.height / gridY;
     if (w * h >= 64) for (let y = 0; y < gridY; y++) for (let x = 0; x < gridX; x++) {
@@ -148,7 +148,7 @@ export function compareBitmap(context: string, recipe: TextureRecipe, master: Im
 
 export async function verifyTexture(file: string, output: string, recipe: TextureRecipe, pyramid: Pyramid[],
   tools: Tools, options: { masks?: Pyramid[]; litter?: number; grade?: number[][] } = {}) {
-  const [stem, layers, width, levels, channels, profile] = recipe;
+  const [stem, layers, width, levels, channels] = recipe;
   const decoded = await transcodePixels(file, output, tools);
   const info = inspectKtx(await readFile(file));
   invariant(info.width === width && info.height === width && info.layers === layers && info.levels === levels &&
@@ -158,8 +158,7 @@ export async function verifyTexture(file: string, output: string, recipe: Textur
   const result = qualityReport();
   for (let l = 0; l < layers; l++) for (let m = 0; m < levels; m++) {
     compareBitmap(`${stem} layer ${l} mip ${m}`, recipe, pyramid[l][m], decoded.layer(l,m), result,
-      { mask: options.masks?.[l][m], litter: l === options.litter, coverage: !stem.startsWith('crown_') || m === 0,
-        normals: channels !== 'ND' || m === 0, grade: m === 1 ? options.grade?.[l] : undefined });
+      { mask: options.masks?.[l][m], litter: l === options.litter, grade: m <= 1 ? options.grade?.[l] : undefined });
   }
   return result;
 }
