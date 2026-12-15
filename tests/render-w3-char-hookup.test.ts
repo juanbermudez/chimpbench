@@ -561,21 +561,27 @@ test('W3-CHAR-HOOKUP R1-1: committed lods[3] surface ownership across upload lag
   assert.notEqual(maleGeo, femaleGeo);
 
   // Switch focal hero from male -> female with lodFade = true:
-  // Frame 1 is the upload frame: lods[3] MUST still be male, so heroFamily() / heroBindings() stay adult-male!
+  // Frame 1 is the upload frame: lods[3] MUST still be male, so heroFamily() / heroBindings() stay adult-male,
+  // and bindingsForMesh on the staged upload candidate MUST return undefined!
   creatures.debug.lodFade = true;
   aimAt(female);
   tick(female.id, 1 / 60);
   const activeUpload = findLod3Mesh(fx.scene)!;
+  const grp = fx.scene.getObjectByName('creatures')!;
+  const stagedFemaleOnUpload = grp.children.find(c => (c as THREE.InstancedMesh).geometry === femaleGeo) as THREE.InstancedMesh;
+  assert.ok(stagedFemaleOnUpload, 'female upload candidate staged in group on upload frame');
   assert.equal(activeUpload.geometry, maleGeo, 'upload frame keeps committed adult-male geometry on lods[3]');
   assert.equal(creatures.heroFamily!(), 'adult-male', 'upload frame heroFamily() stays adult-male');
   assert.equal(creatures.heroBindings!()!.hasSwellMorph, false, 'upload frame heroBindings() matches committed male (no swell)');
   assert.equal(creatures.outgoingHeroFamily!(), null, 'upload frame has no outgoing dissolve yet');
+  assert.equal(creatures.bindingsForMesh!(stagedFemaleOnUpload), undefined, 'bindingsForMesh(uploadCandidate) returns undefined during upload');
 
   // Frame 2: male/female are actively fading across LOD3 (heroLodBusy === true), so commit MUST wait while staged!
   tick(female.id, 1 / 60);
   assert.equal(creatures.heroFamily!(), 'adult-male', 'busy LOD delay keeps heroFamily() on committed adult-male');
   assert.equal(creatures.heroBindings!()!.hasSwellMorph, false, 'busy LOD delay keeps male bindings');
   assert.equal(creatures.outgoingHeroFamily!(), null, 'busy LOD delay has not opened dissolve yet');
+  assert.equal(creatures.bindingsForMesh!(stagedFemaleOnUpload), undefined, 'bindingsForMesh(uploadCandidate) stays undefined while busy');
 
   // Advance at 1/60 s until heroLodBusy clears (K_LOD_FADE = 0.25 s, dt clamped to <= 0.05 s) and female commits
   // into lods[3], opening the cross-fade dissolve with outgoing adult-male on that exact commit frame!
@@ -585,7 +591,6 @@ test('W3-CHAR-HOOKUP R1-1: committed lods[3] surface ownership across upload lag
     commitTicks++;
   }
   assert.ok(commitTicks >= 2 && commitTicks < 40, `commit happened cleanly after busy LOD fade (${commitTicks} ticks)`);
-  const grp = fx.scene.getObjectByName('creatures')!;
   const lod3Meshes = grp.children.filter(c => (c as THREE.InstancedMesh).isInstancedMesh && c.name === 'chimps-lod3-asset') as THREE.InstancedMesh[];
   const femaleMesh = lod3Meshes.find(m => m.geometry === femaleGeo)!;
   const maleMesh = lod3Meshes.find(m => m.geometry === maleGeo)!;
@@ -597,33 +602,38 @@ test('W3-CHAR-HOOKUP R1-1: committed lods[3] surface ownership across upload lag
   assert.equal(creatures.bindingsForMesh!(femaleMesh)!.hasSwellMorph, true, 'bindingsForMesh(femaleMesh) -> female');
   assert.equal(creatures.bindingsForMesh!(maleMesh)!.hasSwellMorph, false, 'bindingsForMesh(maleMesh) -> male');
 
-  // Finish dissolve -> outgoing clears.
+  // Finish dissolve -> outgoing clears AND bindingsForMesh(retiredMale) returns undefined!
   for (let i = 0; i < 40; i++) tick(female.id, 0.05);
   assert.equal(creatures.outgoingHeroFamily!(), null, 'outgoingHeroFamily() clears once dissolve finishes');
   assert.equal(creatures.outgoingHeroBindings!(), undefined);
+  assert.equal(creatures.bindingsForMesh!(maleMesh), undefined, 'bindingsForMesh(retiredMesh) returns undefined after dissolve');
 
-  // Settle back on male, then verify upload cancellation (stage female for 1 frame, return to male before commit):
+  // Settle back on male, then verify upload cancellation detaches staged C3 mesh and clears bindingsForMesh:
   aimAt(male);
   for (let i = 0; i < 40; i++) tick(male.id, 0.05);
   assert.equal(creatures.heroFamily!(), 'adult-male', 'settled back on adult-male');
+  assert.equal(creatures.bindingsForMesh!(femaleMesh), undefined, 'retired female mesh has undefined bindingsForMesh');
   aimAt(female);
   tick(female.id, 1 / 60);
   assert.equal(creatures.heroFamily!(), 'adult-male', 'cancelled upload frame 1 stays adult-male');
+  assert.equal(creatures.bindingsForMesh!(femaleMesh), undefined, 'staged female upload candidate has undefined bindingsForMesh');
   aimAt(male);
   tick(male.id, 1 / 60);
   assert.equal(creatures.heroFamily!(), 'adult-male', 'cancelled upload never flips to adult-female');
   assert.equal(creatures.heroBindings!()!.hasSwellMorph, false);
+  assert.equal(femaleMesh.parent, null, 'cancelled C3 staged mesh is detached from group');
   assert.equal(femaleMesh.visible, false, 'cancelled C3 staged mesh is hidden');
   assert.equal(femaleMesh.count, 0, 'cancelled C3 staged mesh has count 0');
+  assert.equal(creatures.bindingsForMesh!(femaleMesh), undefined, 'cancelled C3 mesh has undefined bindingsForMesh');
 
   creatures.dispose();
   env.manager.dispose();
 
-  // Borrowed-male fallback: corrupt adult-female LOD3 GLB so c3Binder borrows adult-male geometry for female.
+  // Borrowed-male fallback (BOTH request orders): corrupt only female-lod3 URL.
   await MeshoptDecoder.ready;
   const loader = new GLTFLoader();
   loader.setMeshoptDecoder(MeshoptDecoder);
-  const ioBorrow: AssetIO = {
+  const makeBorrowIo = (): AssetIO => ({
     now: () => performance.now(),
     async load(url) {
       if (url.includes('female-lod3')) throw new Error('corrupt female lod3');
@@ -641,35 +651,140 @@ test('W3-CHAR-HOOKUP R1-1: committed lods[3] surface ownership across upload lag
     gpuBytes: () => 4096,
     upload() {},
     discard(_k, v) { if (v && typeof (v as { dispose?: () => void }).dispose === 'function') (v as { dispose: () => void }).dispose(); },
-  };
-  const borrowMgr = createArtAssetManager(null, {}, comp, null, { io: ioBorrow, root: '/' });
-  borrowMgr.init('/assets/manifest.json');
-  const fxB = createFourFamilyFixture();
-  const crB = createCreatures({
-    scene: fxB.scene, world: fxB.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
-    assets: borrowMgr, compression: comp,
-  }) as DebugCreatures;
-  crB.debug.lodFade = false;
-  await waitForProceduralHero(fxB.scene);
-  const runB = (c: Chimp, n = 4) => {
-    fxB.camera.position.set(c.position[0], 0.55, 1.45);
-    fxB.camera.lookAt(c.position[0], 0.45, 0);
-    fxB.camera.updateMatrixWorld(true);
-    for (let i = 0; i < n; i++) {
-      const f = fxB.makeFrame((i + 1) / 60, c.id, c.id);
-      crB.collectSupports(f);
-      crB.update(f);
+  });
+
+  // 1A: Female-first fallback (male slot NEVER requested yet!) + 15-frame dual-surface dissolve into juvenile!
+  {
+    const borrowMgr = createArtAssetManager(null, {}, comp, null, { io: makeBorrowIo(), root: '/' });
+    borrowMgr.init('/assets/manifest.json');
+    const fxF = createFourFamilyFixture();
+    const crF = createCreatures({
+      scene: fxF.scene, world: fxF.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
+      assets: borrowMgr, compression: comp,
+    }) as DebugCreatures;
+    crF.debug.lodFade = false;
+    await waitForProceduralHero(fxF.scene);
+    let tF = 0;
+    const stepF = (c: Chimp, n = 1, dt = 1 / 60) => {
+      fxF.camera.position.set(c.position[0], 0.55, 1.45);
+      fxF.camera.lookAt(c.position[0], 0.45, 0);
+      fxF.camera.updateMatrixWorld(true);
+      for (let i = 0; i < n; i++) {
+        tF += dt;
+        const f = fxF.makeFrame(tF, c.id, c.id, dt);
+        crF.collectSupports(f);
+        crF.update(f);
+      }
+    };
+    const femChimp = fxF.byFamily['adult-female'];
+    // Select female FIRST with zero prior male requests.
+    stepF(femChimp, 2);
+    for (let i = 0; i < 160; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+    stepF(femChimp, 30);
+
+    assert.equal(crF.c3Binder!.active('adult-male'), null, 'female-first: male slot is NOT independently populated');
+    const femSlotAsset = crF.c3Binder!.active('adult-female');
+    assert.ok(femSlotAsset && femSlotAsset.kind === 'v2' && femSlotAsset.family === 'adult-male' && femSlotAsset.morphs, 'female slot holds fallback male v2 asset');
+    const liveFemFallbackMesh = findLod3Mesh(fxF.scene)!;
+    assert.equal(liveFemFallbackMesh.geometry, femSlotAsset.geometry, 'female-first: committed lods[3] draws female-slot fallback male geometry');
+    assert.equal(crF.heroFamily!(), 'adult-male', 'female-first: heroFamily() reports anatomical adult-male');
+    const hbF = crF.heroBindings!();
+    assert.ok(hbF, 'female-first: heroBindings() is defined (not undefined)');
+    assert.equal(hbF.hasSwellMorph, false, 'female-first: no female swell morph on male fallback');
+    assert.equal(hbF.morphPos, femSlotAsset.morphs.posTexture as unknown, 'female-first: heroBindings().morphPos exact identity');
+    assert.equal(hbF.morphNrm, femSlotAsset.morphs.nrmTexture as unknown, 'female-first: heroBindings().morphNrm exact identity');
+    assert.equal(hbF.morphMeta, femSlotAsset.morphs.metaTexture as unknown, 'female-first: heroBindings().morphMeta exact identity');
+    const meshB = crF.bindingsForMesh!(liveFemFallbackMesh);
+    assert.ok(meshB && meshB.morphPos === (femSlotAsset.morphs.posTexture as unknown), 'female-first: bindingsForMesh(liveMesh) exact morphPos identity');
+
+    // Preload juvenile so switching the SAME focal ID from female-slot-male -> juvenile triggers 15 dual-surface dissolve frames!
+    crF.portraitBust!(fxF.ids.juvenile);
+    for (let i = 0; i < 160; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+    stepF(femChimp, 4);
+    const juvAsset = crF.c3Binder!.active('juvenile');
+    assert.ok(juvAsset && juvAsset.kind === 'v2' && juvAsset.family === 'juvenile' && juvAsset.morphs, 'juvenile preloaded');
+
+    crF.debug.lodFade = true;
+    // Keep the exact same focal ID and transition its anatomical age to juvenile (no LOD-level fade, pure dual-surface dissolve).
+    femChimp.age = 7;
+    femChimp.stage = 'juvenile';
+    // Frame 1: upload frame — juvenile staged, female-slot-male still committed.
+    stepF(femChimp, 1, 1 / 60);
+    const grpF = fxF.scene.getObjectByName('creatures')!;
+    const juvMesh = grpF.children.find(c => (c as THREE.InstancedMesh).geometry === juvAsset.geometry) as THREE.InstancedMesh;
+    assert.ok(juvMesh, 'juvenile staged in group on upload frame');
+    assert.equal(crF.heroFamily!(), 'adult-male', 'upload frame stays on outgoing female-slot-male');
+    assert.equal(crF.bindingsForMesh!(juvMesh), undefined, 'bindingsForMesh(juvStaged) is undefined on upload frame');
+
+    // Next 15 frames (K_LOD_FADE = 0.25 s at 1/60 s): BOTH juvenile (committed) and female-slot-male (outgoing) draw!
+    let dualFrames = 0;
+    for (let f = 0; f < 15; f++) {
+      stepF(femChimp, 1, 1 / 60);
+      assert.equal(juvMesh.count, 1, `dissolve frame ${f + 1}: juvenile mesh nonempty`);
+      assert.equal(liveFemFallbackMesh.count, 1, `dissolve frame ${f + 1}: outgoing female-slot-male mesh nonempty`);
+      assert.equal(crF.heroFamily!(), 'juvenile', `dissolve frame ${f + 1}: heroFamily() === juvenile`);
+      assert.equal(crF.heroBindings!()!.morphPos, juvAsset.morphs.posTexture as unknown, `dissolve frame ${f + 1}: heroBindings() matches juvenile`);
+      assert.equal(crF.outgoingHeroFamily!(), 'adult-male', `dissolve frame ${f + 1}: outgoingHeroFamily() === adult-male`);
+      const outB = crF.outgoingHeroBindings!();
+      assert.ok(outB, `dissolve frame ${f + 1}: outgoingHeroBindings() defined`);
+      assert.equal(outB.morphPos, femSlotAsset.morphs.posTexture as unknown, `dissolve frame ${f + 1}: outgoing morphPos exact identity`);
+      assert.equal(outB.morphNrm, femSlotAsset.morphs.nrmTexture as unknown, `dissolve frame ${f + 1}: outgoing morphNrm exact identity`);
+      assert.equal(outB.morphMeta, femSlotAsset.morphs.metaTexture as unknown, `dissolve frame ${f + 1}: outgoing morphMeta exact identity`);
+      assert.equal(crF.bindingsForMesh!(juvMesh)!.morphPos, juvAsset.morphs.posTexture as unknown, `dissolve frame ${f + 1}: bindingsForMesh(juvMesh) exact identity`);
+      assert.equal(crF.bindingsForMesh!(liveFemFallbackMesh)!.morphPos, femSlotAsset.morphs.posTexture as unknown, `dissolve frame ${f + 1}: bindingsForMesh(outgoingMesh) exact identity`);
+      dualFrames++;
     }
-  };
-  runB(fxB.byFamily['adult-male'], 2);
-  for (let i = 0; i < 120; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
-  runB(fxB.byFamily['adult-female'], 4);
-  for (let i = 0; i < 60; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
-  runB(fxB.byFamily['adult-female'], 4);
-  assert.equal(crB.heroFamily!(), 'adult-male', 'borrowed male fallback reports actual committed adult-male family');
-  assert.equal(crB.heroBindings!()!.hasSwellMorph, false, 'borrowed male fallback binds adult-male (no female swell morph)');
-  crB.dispose();
-  borrowMgr.dispose();
+    assert.equal(dualFrames, 15, 'all 15 dual-surface dissolve frames verified');
+    // Step past dissolve end -> outgoing retires and bindingsForMesh clears.
+    stepF(femChimp, 2, 1 / 60);
+    assert.equal(crF.outgoingHeroFamily!(), null, 'outgoingHeroFamily() null after dissolve ends');
+    assert.equal(crF.outgoingHeroBindings!(), undefined, 'outgoingHeroBindings() undefined after dissolve ends');
+    assert.equal(crF.bindingsForMesh!(liveFemFallbackMesh), undefined, 'bindingsForMesh(retiredFallback) undefined after dissolve');
+    crF.dispose();
+    borrowMgr.dispose();
+  }
+
+  // 1B: Male-loaded-first, then female-lod3 failure -> exact bank object identity against female slot's drawn asset!
+  {
+    const borrowMgr = createArtAssetManager(null, {}, comp, null, { io: makeBorrowIo(), root: '/' });
+    borrowMgr.init('/assets/manifest.json');
+    const fxB = createFourFamilyFixture();
+    const crB = createCreatures({
+      scene: fxB.scene, world: fxB.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
+      assets: borrowMgr, compression: comp,
+    }) as DebugCreatures;
+    crB.debug.lodFade = false;
+    await waitForProceduralHero(fxB.scene);
+    let tB = 0;
+    const runB = (c: Chimp, n = 4) => {
+      fxB.camera.position.set(c.position[0], 0.55, 1.45);
+      fxB.camera.lookAt(c.position[0], 0.45, 0);
+      fxB.camera.updateMatrixWorld(true);
+      for (let i = 0; i < n; i++) {
+        tB += 1 / 60;
+        const f = fxB.makeFrame(tB, c.id, c.id);
+        crB.collectSupports(f);
+        crB.update(f);
+      }
+    };
+    runB(fxB.byFamily['adult-male'], 2);
+    for (let i = 0; i < 120; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+    runB(fxB.byFamily['adult-female'], 4);
+    for (let i = 0; i < 80; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+    runB(fxB.byFamily['adult-female'], 6);
+    const activeFemAsset = crB.c3Binder!.active('adult-female')!;
+    const liveMesh = findLod3Mesh(fxB.scene)!;
+    assert.equal(liveMesh.geometry, activeFemAsset.geometry, 'male-first: committed lods[3] draws female-slot asset geometry');
+    assert.equal(crB.heroFamily!(), 'adult-male', 'male-first: borrowed male fallback reports actual committed adult-male family');
+    const hbB = crB.heroBindings!()!;
+    assert.equal(hbB.hasSwellMorph, false, 'male-first: no female swell morph');
+    assert.equal(hbB.morphPos, activeFemAsset.morphs!.posTexture as unknown, 'male-first: heroBindings().morphPos exact identity with displayed asset');
+    assert.equal(hbB.morphNrm, activeFemAsset.morphs!.nrmTexture as unknown, 'male-first: heroBindings().morphNrm exact identity with displayed asset');
+    assert.equal(hbB.morphMeta, activeFemAsset.morphs!.metaTexture as unknown, 'male-first: heroBindings().morphMeta exact identity with displayed asset');
+    assert.equal(crB.bindingsForMesh!(liveMesh)!.morphPos, activeFemAsset.morphs!.posTexture as unknown, 'male-first: bindingsForMesh(liveMesh) exact identity');
+    crB.dispose();
+    borrowMgr.dispose();
+  }
 });
 
 test('W3-CHAR-HOOKUP R1-2: legacy-only manifest stays single-owner with zero C3 requests, zero F0..F6, golden parity, and balanced release; failed v2->v1 keeps F0..F6 zero', async () => {
@@ -885,45 +1000,76 @@ test('W3-CHAR-HOOKUP R1-3: single terminal geometry owner (0 mid-lifetime / exac
     const maleDisposes = trackDispose(maleGeo);
     const femaleDisposes = trackDispose(femaleGeo);
 
-    // 5 full cycles of asset <-> procedural with lodFade = true: procedural MUST NOT dispose mid-lifetime!
+    // 5 full cycles of asset <-> procedural with lodFade = true + portrait() wrapper transitions:
+    // procedural MUST NOT dispose mid-lifetime, and every superseded portrait() wrapper MUST dispose cleanly!
     creatures.debug.lodFade = true;
+    const portraitSubj = { head: new THREE.Vector3(), face: new THREE.Vector3(), up: new THREE.Vector3(), size: 1 };
+    const seenPortraitWrappers = new Set<THREE.BufferGeometry>();
+    let portraitWrapperDisposes = 0;
+    const samplePortraitWrapper = () => {
+      creatures.portrait!(male.id, portraitSubj);
+      const pm = fx.scene.getObjectByName('chimp-portrait') as THREE.InstancedMesh | undefined;
+      if (pm && !seenPortraitWrappers.has(pm.geometry)) {
+        seenPortraitWrappers.add(pm.geometry);
+        pm.geometry.addEventListener('dispose', () => { portraitWrapperDisposes++; });
+      }
+    };
+    samplePortraitWrapper();
     for (let cycle = 0; cycle < 5; cycle++) {
       creatures.debug.hero.prefer = 'procedural';
       for (let i = 0; i < 30; i++) tick(male.id, 0.05);
+      samplePortraitWrapper();
       assert.equal(creatures.debug.hero.drawn, 'procedural', `cycle ${cycle}: switched to procedural`);
       assert.equal(procDisposes(), 0, `cycle ${cycle}: procedural not disposed while active`);
       creatures.debug.hero.prefer = 'asset';
       for (let i = 0; i < 30; i++) tick(male.id, 0.05);
+      samplePortraitWrapper();
       assert.equal(creatures.debug.hero.drawn, 'asset', `cycle ${cycle}: switched back to asset`);
       assert.equal(procDisposes(), 0, `cycle ${cycle}: procedural NOT disposed mid-lifetime`);
       assert.equal(maleDisposes(), 0, `cycle ${cycle}: male C3 geo NOT disposed mid-lifetime`);
     }
+    assert.ok(seenPortraitWrappers.size >= 6, `portrait() created multiple wrappers across source switches (${seenPortraitWrappers.size})`);
+    assert.equal(portraitWrapperDisposes, seenPortraitWrappers.size - 1, 'all superseded portrait() wrappers disposed immediately on switch');
 
     // Cancelled C3 upload (male -> female -> male) AND cancelled procedural upload (male -> procedural -> male):
     aimAt(female);
-    tick(female.id, 1 / 60); // stages female
+    tick(female.id, 1 / 60); // stages female (never committed before!)
+    const stagedFemaleMesh = grp.children.find(c => (c as THREE.InstancedMesh).geometry === femaleGeo) as THREE.InstancedMesh;
+    assert.ok(stagedFemaleMesh, 'female upload candidate temporarily attached during upload frame');
+    assert.equal(creatures.bindingsForMesh!(stagedFemaleMesh), undefined, 'staged C3 upload candidate has undefined bindingsForMesh');
     aimAt(male);
     tick(male.id, 1 / 60); // cancels female
+    assert.equal(stagedFemaleMesh.parent, null, 'cancelled C3 upload candidate detached from group');
+    assert.equal(stagedFemaleMesh.visible, false, 'cancelled C3 female mesh is hidden');
+    assert.equal(stagedFemaleMesh.count, 0, 'cancelled C3 female mesh count is 0');
+    assert.equal(creatures.bindingsForMesh!(stagedFemaleMesh), undefined, 'cancelled C3 upload candidate has undefined bindingsForMesh');
+
     creatures.debug.hero.prefer = 'procedural';
     tick(male.id, 1 / 60); // stages procedural
     creatures.debug.hero.prefer = 'asset';
     for (let i = 0; i < 60; i++) tick(male.id, 1 / 60); // cancels procedural & settles
 
     // Verify 0 abandoned visible/staged meshes in group.
-    const femaleMesh = grp.children.find(c => (c as THREE.InstancedMesh).geometry === femaleGeo) as THREE.InstancedMesh | undefined;
-    if (femaleMesh) {
-      assert.equal(femaleMesh.visible, false, 'abandoned C3 female mesh is hidden');
-      assert.equal(femaleMesh.count, 0, 'abandoned C3 female mesh count is 0');
-    }
+    const abandonedFemale = grp.children.find(c => (c as THREE.InstancedMesh).geometry === femaleGeo);
+    assert.equal(abandonedFemale, undefined, 'cancelled C3 female mesh absent from group');
     const abandonedProc = grp.children.find(c => (c as THREE.InstancedMesh).geometry === procGeo);
     assert.equal(abandonedProc, undefined, 'cancelled procedural hero mesh removed from group');
 
-    // Terminal dispose(): every geometry disposed exact 1 time, group completely empty!
+    // Reusing the previously cancelled female family later still reattaches the cached mesh cleanly!
+    aimAt(female);
+    for (let i = 0; i < 40; i++) tick(female.id, 0.05);
+    assert.equal(stagedFemaleMesh.parent, grp, 'cached C3 female mesh reattached cleanly on later commit');
+    assert.equal(creatures.heroFamily!(), 'adult-female', 'female commits cleanly after prior cancellation');
+    assert.equal(creatures.bindingsForMesh!(stagedFemaleMesh)!.hasSwellMorph, true, 'reused female mesh gets live bindingsForMesh');
+
+    // Terminal dispose(): every geometry & final portrait wrapper disposed exact 1 time, group completely empty!
     creatures.dispose();
     assert.equal(procDisposes(), 1, 'procedural disposed exact 1 time at terminal dispose()');
     assert.equal(maleDisposes(), 1, 'male C3 geo disposed exact 1 time (by c3Binder.dispose)');
     assert.equal(femaleDisposes(), 1, 'female C3 geo disposed exact 1 time (by c3Binder.dispose)');
+    assert.equal(portraitWrapperDisposes, seenPortraitWrappers.size, 'every portrait() wrapper disposed exact 1 time by teardown');
     assert.equal(grp.children.length, 0, 'group.children empty after dispose()');
+    assert.equal(creatures.bindingsForMesh!(stagedFemaleMesh), undefined, 'post-dispose bindingsForMesh returns undefined');
     creatures.dispose();
     assert.equal(procDisposes(), 1, 'second dispose() is idempotent for procedural');
     assert.equal(maleDisposes(), 1, 'second dispose() is idempotent for male');

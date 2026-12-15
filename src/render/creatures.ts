@@ -893,9 +893,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
 
   const heroGeo: { procedural: THREE.BufferGeometry | null; asset: THREE.BufferGeometry | null } = { procedural: null, asset: null };
   const heroMeshes = new Map<THREE.BufferGeometry, LodMesh>();
-  // Geometries owned by c3Binder (disposed solely by c3Binder.dispose()) vs committed v2 surface family ownership.
+  // Geometries owned by c3Binder (disposed solely by c3Binder.dispose()) vs committed v2 surface family & slot ownership.
   const c3Geos = new WeakSet<THREE.BufferGeometry>();
   const c3GeoFamily = new WeakMap<THREE.BufferGeometry, ChimpFamily>();
+  const c3GeoSlot = new WeakMap<THREE.BufferGeometry, ChimpFamily>();
   let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null;
   const heroPick = createHeroPick();
   const c3Binder: C3HeroBinder | null = ctx.assets
@@ -950,7 +951,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (staged === heroOut || staged.mesh === lods[3]) return;
     staged.mesh.count = 0;
     staged.mesh.visible = false;
-    if (!c3Geos.has(staged.mesh.geometry)) group.remove(staged.mesh);
+    if (staged.mesh.parent === group) group.remove(staged.mesh);
   }
   function retireHeroMesh(lod: LodMesh): void {
     lod.mesh.count = 0;
@@ -986,8 +987,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (!c3Geos.has(c3Want)) c3Geos.add(c3Want);
         if (active.kind === 'v2') {
           if (c3GeoFamily.get(c3Want) !== active.family) c3GeoFamily.set(c3Want, active.family);
+          const ownSlot = c3Binder.active(active.family)?.geometry === c3Want ? active.family : fam;
+          if (c3GeoSlot.get(c3Want) !== ownSlot) c3GeoSlot.set(c3Want, ownSlot);
         } else {
           c3GeoFamily.delete(c3Want);
+          c3GeoSlot.delete(c3Want);
         }
         if (debug.hero.asset === 'loading') debug.hero.asset = 'loaded';
       }
@@ -5659,6 +5663,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // outside the creature group (which hides in the field overview). A wrapper geometry shares the LOD's vertex
   // buffers (never disposed here: they belong to the LOD) and adds a one-instance slot, so the body material's
   // program and textures serve it unchanged. Which level: portraitLevel (the sculpted hero when drawn, stage W6).
+  const PORTRAIT_BORROWED = ['position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC'] as const;
+  function disposePortraitWrapper(g: THREE.BufferGeometry): void {
+    for (let i = 0; i < PORTRAIT_BORROWED.length; i++) g.deleteAttribute(PORTRAIT_BORROWED[i]);
+    g.deleteAttribute('aSlot');
+    g.deleteAttribute('aLodFade');
+    g.setIndex(null);
+    g.dispose();
+  }
   const portraitSlot = new THREE.InstancedBufferAttribute(new Float32Array(1), 1).setUsage(THREE.DynamicDrawUsage);
   const portraitFade = new THREE.InstancedBufferAttribute(new Float32Array(1), 1);
   let portraitMesh: THREE.InstancedMesh | null = null, portraitSrc: THREE.BufferGeometry | null = null;
@@ -5669,11 +5681,18 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const src = lods[portraitLevel(ready, debug.hero.drawn === 'asset')].geometry;
     if (src !== portraitSrc) {
       const g = new THREE.BufferGeometry();
-      for (const name of ['position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC']) { const at = src.getAttribute(name); if (at) g.setAttribute(name, at); }
+      for (let i = 0; i < PORTRAIT_BORROWED.length; i++) {
+        const name = PORTRAIT_BORROWED[i];
+        const at = src.getAttribute(name);
+        if (at) g.setAttribute(name, at);
+      }
       g.setIndex(src.getIndex());
       g.setAttribute('aSlot', portraitSlot); g.setAttribute('aLodFade', portraitFade);
-      if (portraitMesh) portraitMesh.geometry = g;
-      else {
+      if (portraitMesh) {
+        const prev = portraitMesh.geometry;
+        portraitMesh.geometry = g;
+        disposePortraitWrapper(prev);
+      } else {
         portraitMesh = new THREE.InstancedMesh(g, mats.material, 1);
         portraitMesh.castShadow = false; portraitMesh.receiveShadow = true; portraitMesh.frustumCulled = false;
         portraitMesh.name = 'chimp-portrait';
@@ -5746,26 +5765,38 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (!geo) return null;
     return c3GeoFamily.get(geo) ?? null;
   }
+  function v2BindingsOfGeo(geo: THREE.BufferGeometry | null | undefined): ChimpV2Bindings | undefined {
+    if (disposed || !c3Binder || !geo || !c3GeoFamily.has(geo)) return undefined;
+    const slot = c3GeoSlot.get(geo);
+    if (slot && c3Binder.active(slot)?.geometry === geo) return c3Binder.v2Bindings(slot);
+    for (let i = 0; i < CHIMP_FAMILIES.length; i++) {
+      const f = CHIMP_FAMILIES[i];
+      if (c3Binder.active(f)?.geometry === geo) {
+        c3GeoSlot.set(geo, f);
+        return c3Binder.v2Bindings(f);
+      }
+    }
+    return undefined;
+  }
   function heroFamily(): ChimpFamily | null {
     if (disposed || !c3Binder || !lods[3]) return null;
     return v2FamilyOfGeo(lods[3].geometry);
   }
   function heroBindings(): ChimpV2Bindings | undefined {
-    const fam = heroFamily();
-    return fam && c3Binder ? c3Binder.v2Bindings(fam) : undefined;
+    return lods[3] ? v2BindingsOfGeo(lods[3].geometry) : undefined;
   }
   function outgoingHeroFamily(): ChimpFamily | null {
     if (disposed || !c3Binder || !heroOut) return null;
     return v2FamilyOfGeo(heroOut.mesh.geometry);
   }
   function outgoingHeroBindings(): ChimpV2Bindings | undefined {
-    const fam = outgoingHeroFamily();
-    return fam && c3Binder ? c3Binder.v2Bindings(fam) : undefined;
+    return heroOut ? v2BindingsOfGeo(heroOut.mesh.geometry) : undefined;
   }
   function bindingsForMesh(mesh: THREE.Object3D | null | undefined): ChimpV2Bindings | undefined {
-    if (disposed || !c3Binder || !mesh || !(mesh as THREE.Mesh).isMesh) return undefined;
-    const fam = v2FamilyOfGeo((mesh as THREE.Mesh).geometry);
-    return fam ? c3Binder.v2Bindings(fam) : undefined;
+    if (disposed || !c3Binder || !mesh) return undefined;
+    if (mesh === lods[3]) return v2BindingsOfGeo(lods[3].geometry);
+    if (heroOut && mesh === heroOut.mesh) return v2BindingsOfGeo(heroOut.mesh.geometry);
+    return undefined;
   }
   function liveChimpById(id: number): Chimp | null {
     if (disposed || !Number.isInteger(id) || id < 0) return null;
@@ -5805,10 +5836,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     scene.remove(group);
     if (portraitMesh) {
       scene.remove(portraitMesh);
-      const pg = portraitMesh.geometry;
-      for (const name of borrowed) pg.deleteAttribute(name);
-      pg.setIndex(null);
-      pg.dispose();
+      disposePortraitWrapper(portraitMesh.geometry);
       portraitMesh.dispose();
       portraitMesh = null;
       portraitSrc = null;
