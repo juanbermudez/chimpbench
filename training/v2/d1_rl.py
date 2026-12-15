@@ -17,6 +17,7 @@ Reconciled Phase 1 (Subtract) -> Phase 2 (Fix) -> Phase 3 (Build) training & eva
 from __future__ import annotations
 
 import argparse
+import hashlib
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -143,7 +144,6 @@ class MemoryAugmentedPolicy:
         self.persist_dir = persist_dir
         self._wm: LadybugWorldModel | None = None
         self._worlds_seen: set[int] = set()
-        self._seed_to_widx: dict[int, int] = {}
         self.last_batch_records: list[dict[str, Any]] = []
         self.max_packet_tokens: int = 0
         self.stage1_token_sum: int = 0
@@ -177,7 +177,6 @@ class MemoryAugmentedPolicy:
     def reset_world(self, *, persist_path: Path | None = None, seed: int | None = None) -> None:
         """Close and reset LadybugWorldModel & BioPlasticityLayer cleanly with zero cross-world leakage."""
         self.close()
-        self._seed_to_widx.clear()
         self.max_packet_tokens = 0
         self.stage1_token_sum = 0
         self.stage1_token_n = 0
@@ -199,75 +198,28 @@ class MemoryAugmentedPolicy:
         time_h: float,
         packet: dict[str, Any],
         bio_meta: dict[str, Any] | None,
+        decision_key: str | None = None,
     ) -> dict[str, Any]:
-        """
-        Single-decision serving entrypoint for `serve_d1_v12.py` guaranteeing 100% byte-for-byte
-        parity with the training/rollout `observe_outcome -> augment_packet_and_prior ->
-        enforce_packet_token_budget -> predict_action_batch -> record_choice` pipeline.
-        """
-        w_idx = self._seed_to_widx.setdefault(int(world_seed), len(self._seed_to_widx))
-        c_id = self._scoped_id(w_idx, int(chimp_id))
-        self._worlds_seen.add(w_idx)
-
-        criteria = packet.get("questions", {}).get("action", {}).get("criteria", {})
-        keys = list(criteria.keys())
-        n_opts = len(keys)
-        if n_opts == 0:
-            raise ValueError("Packet action.criteria is empty")
-
-        if self.mem_cfg.mode != "off" and bio_meta is not None:
-            wm = self._model()
-            wm.observe_outcome(c_id, float(time_h), bio_meta, stage=stage)
-            aug_pkt, psi = wm.augment_packet_and_prior(c_id, float(time_h), packet, bio_meta, stage=stage)
-        else:
-            aug_pkt = packet
-            psi = [0.0] * n_opts
-
-        tok_n = estimate_packet_tokens(aug_pkt)
-        self._record_packet_tokens(stage, tok_n)
-
-        include_sal = self.mem_cfg.mode != "off" and self.mem_cfg.use_neural_salience
-        neural_probs_list, sal_list = self.backend.predict_action_batch([aug_pkt], include_salience_q=include_sal)
-        n_probs = list(neural_probs_list[0])
-        sal = sal_list[0] if sal_list is not None else None
-
-        if self.mem_cfg.mode == "fusion":
-            wm = self._model()
-            threat_act = bool(bio_meta is not None and wm.is_threat_active(c_id, float(time_h), bio_meta))
-            amyg_w = wm.bio_layer.get(c_id, str((bio_meta or {}).get("stage", "adult"))).amyg_weight
-            action_probs = wm.fuse_probabilities(n_probs, psi, threat_active=threat_act, amyg_weight=amyg_w)
-        else:
-            action_probs = n_probs
-
-        chosen = sample_with_temperature(action_probs, self.temperature, self.rng)
-        if self.mem_cfg.mode != "off" and bio_meta is not None:
-            self._model().record_choice(c_id, float(time_h), bio_meta, chosen, neural_salience=sal)
-            bio_trace = self._model().last_trace_info(c_id)
-        else:
-            bio_trace = {
-                "regime": "calm_forage",
-                "attentionChannel": "foraging",
-                "sBio": {},
-                "allostaticLoad": 0.12,
-                "pfcWeight": 0.75,
-                "amygWeight": 0.25,
-                "daPhasic": 0.0,
-                "wDef": 0.10,
-                "wFor": 0.30,
-                "wSoc": 0.20,
-                "graphMem": "",
-                "optionTags": {},
-                "inputTokens": tok_n,
-                "memorySurvivedBudget": True,
-            }
-
+        keys = list(packet["questions"]["action"]["criteria"])
+        item = {
+            "worldIdx": 0,
+            "worldSeed": world_seed,
+            "chimpId": chimp_id,
+            "stage": stage,
+            "timeH": time_h,
+            "packet": packet,
+            "bioMeta": bio_meta,
+            "decisionKey": decision_key,
+        }
+        [(chosen, neural)] = self([item])
+        record = self.last_batch_records[0]
         return {
-            "index": int(chosen),
-            "choice": keys[chosen] if 0 <= chosen < len(keys) else f"c{chosen}",
-            "probabilities": [float(p) for p in action_probs],
-            "neural_probabilities": n_probs,
-            "inputTokens": int(tok_n),
-            "bioTrace": bio_trace,
+            "index": chosen,
+            "choice": keys[chosen],
+            "probabilities": record["action_probs"],
+            "neural_probabilities": neural,
+            "inputTokens": estimate_packet_tokens(item["packet"]),
+            "bioTrace": self._wm.last_trace_info(chimp_id) if self._wm is not None and bio_meta is not None else {},
         }
 
     def __call__(self, batch: list[dict[str, Any]]) -> list[tuple[int, list[float]]]:
@@ -278,6 +230,9 @@ class MemoryAugmentedPolicy:
         psis: list[list[float]] = []
 
         # 1. Ingest biological outcomes from previous bout & query each chimp's Ladybug subgraph
+        for item in batch:
+            if not item["packet"]["questions"]["action"]["criteria"]:
+                raise ValueError("Packet action.criteria is empty")
         for item in batch:
             w_idx = int(item.get("worldIdx", item.get("epIdx", 0)))
             c_id = self._scoped_id(w_idx, int(item["chimpId"]))
@@ -328,7 +283,13 @@ class MemoryAugmentedPolicy:
             #   - `behavior_probs` stores the exact sampling distribution `mu = temper_probs(action_probs, T)` so
             #     training applies bounded importance weighting `clip(pi_theta(a) / mu(a), 0.2, 2.0)`.
             behavior_probs = temper_probs(action_probs, self.temperature)
-            chosen = sample_with_temperature(action_probs, self.temperature, self.rng)
+            key = item.get("decisionKey")
+            if key:
+                digest = hashlib.sha256(f"chimpbench-v12:{key}".encode("utf-8")).digest()
+                rng = random.Random(int.from_bytes(digest, "big"))
+            else:
+                rng = self.rng
+            chosen = sample_with_temperature(action_probs, self.temperature, rng)
             if self.mem_cfg.mode != "off" and bio is not None:
                 self._model().record_choice(c_id, time_h, bio, chosen, neural_salience=sal)
 
@@ -2240,8 +2201,25 @@ def run_sealed_eval(
     base_max_tokens: int = 256,
     include_telemetry_v12: bool = False,
     smoke_fixture: bool = False,
+    phase: str = "G1",
+    blinded_file: Path | None = None,
+    checkpoint_prefix: Path | None = None,
+    resume: Path | None = None,
 ) -> dict[str, Any]:
-    """Run untouched frozen Tier-3 sealed evaluation via src/rl/sealed-field.ts (protocolHash verified)."""
+    """Run the frozen Tier-3 evaluation with phase-gated results and periodic checkpoints."""
+    from runtime_checkpoint import policy_checkpoint_file, restore_policy_checkpoint, save_policy_checkpoint
+
+    policy = MemoryAugmentedPolicy(backend, mem_cfg, temperature=temperature, seed=303, persist_dir=persist_dir)
+    resume_hash = ""
+    if resume is not None:
+        resume = resume.resolve()
+        header = json.loads(resume.with_suffix("").with_suffix(".json").read_text(encoding="utf-8"))
+        resume_hash = header["policyCheckpointHash"]
+        restore_policy_checkpoint(policy, policy_checkpoint_file(Path(f"{resume}.policy.zip"), resume_hash), resume_hash)
+    if days >= 30 and checkpoint_prefix is None:
+        if persist_dir is None:
+            raise ValueError("A checkpoint prefix is required for runs of 30 days or longer")
+        checkpoint_prefix = persist_dir / "simulation"
     node = os.environ.get("CHIMPBENCH_NODE") or shutil.which("node")
     if not node:
         raise RuntimeError("node executable not found")
@@ -2275,7 +2253,6 @@ def run_sealed_eval(
         text=True,
         bufsize=1,
     )
-    policy = MemoryAugmentedPolicy(backend, mem_cfg, temperature=temperature, seed=303, persist_dir=persist_dir)
     try:
         def rpc(msg: dict[str, Any]) -> dict[str, Any]:
             assert proc.stdin and proc.stdout
@@ -2303,6 +2280,11 @@ def run_sealed_eval(
             "maxBatchSize": 256,
             "batchWindowTicks": 0,
             "rulesOnly": False,
+            "phase": phase,
+            "blindedFile": str(blinded_file.resolve()) if blinded_file else "",
+            "checkpointPrefix": str(checkpoint_prefix.resolve()) if checkpoint_prefix else "",
+            "resume": str(resume) if resume else "",
+            "policyCheckpointHash": resume_hash,
         }
         if v12_disambiguate:
             init_cfg["v12Disambiguate"] = True
@@ -2311,14 +2293,18 @@ def run_sealed_eval(
         if include_telemetry_v12:
             init_cfg["includeTelemetryV12"] = True
         resp = rpc({"cmd": "init", "config": init_cfg})
-        batch = resp.get("batch", [])
-        done = bool(resp.get("done", False))
-        while not done and batch:
+        while not resp.get("done", False):
+            if "checkpointFile" in resp:
+                file = Path(resp["checkpointFile"])
+                sha256 = save_policy_checkpoint(policy, Path(f"{file}.policy.zip"), content_addressed=True)
+                resp = rpc({"cmd": "checkpoint", "policyCheckpointHash": sha256})
+                continue
+            batch = resp["batch"]
+            if not batch:
+                raise RuntimeError("sealed-field stopped without a decision or checkpoint")
             decs = policy(batch)
             acts = [{"reqId": int(item["reqId"]), "index": int(ci)} for item, (ci, _) in zip(batch, decs)]
             resp = rpc({"cmd": "step", "actions": acts})
-            batch = resp.get("batch", [])
-            done = bool(resp.get("done", False))
         result = resp.get("scorecard") or resp.get("result") or {}
         graph_sum = policy.graph_summary()
         result["graph"] = graph_sum
@@ -2425,6 +2411,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Eval overrides
     p.add_argument("--dev-seeds", default="", help="Dev seed preset ('dev4', 'dev6', '4', '6') or comma-separated ints (default: dev6 for eval-dev, dev4 for train)")
     p.add_argument("--sealed-days", type=float, default=7.0)
+    p.add_argument("--sealed-phase", choices=("G1", "G2", "G3", "G4", "G5", "G6"), default="G1")
+    p.add_argument("--sealed-seeds", type=int, nargs="+")
+    p.add_argument("--checkpoint-prefix", type=Path)
+    p.add_argument("--resume", type=Path)
     return p
 
 
@@ -2525,6 +2515,11 @@ def main() -> None:
             v12_disambiguate=args.v12_disambiguate,
             base_max_tokens=args.base_max_tokens,
             include_telemetry_v12=args.include_telemetry_v12,
+            seeds=args.sealed_seeds or SEALED_SEEDS_V11,
+            phase=args.sealed_phase,
+            blinded_file=out_dir / "blinded.json",
+            checkpoint_prefix=args.checkpoint_prefix or out_dir / "simulation",
+            resume=args.resume,
         )
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / f"sealed_{int(args.sealed_days)}d.json").write_text(json.dumps(res, indent=2), encoding="utf-8")

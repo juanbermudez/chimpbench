@@ -18,8 +18,10 @@ Guarantees 100% byte-for-byte train/serve parity with `training/v2/d1_rl.py`:
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -38,6 +40,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 _SESSION_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _MAX_BODY_BYTES = 256 * 1024
+_TICKS_PER_HOUR = 240
 
 
 def _safe_session_id(raw: Any) -> str:
@@ -87,6 +90,8 @@ class D1V12Service:
         self._active_world_seed: int | None = None
         self._active_generation: int | None = None
         self._active_session_id: str = ""
+        self._latest_time_h = -math.inf
+        self._answered: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
 
         if eager_start:
             self.start()
@@ -178,23 +183,23 @@ class D1V12Service:
         world_seed = payload.get("worldSeed")
         generation = payload.get("generation")
         session_id = _safe_session_id(payload.get("ladybugSessionId"))
+        if type(world_seed) is not int or type(generation) is not int or generation < 0:
+            raise ValueError("Invalid reset world seed or generation")
         with self._lock:
-            self._active_world_seed = int(world_seed) if isinstance(world_seed, (int, float)) else None
-            self._active_generation = int(generation) if isinstance(generation, (int, float)) else None
-            self._active_session_id = session_id
-            if self._policy is not None:
-                persist_path = (
-                    (self.persist_dir / f"{session_id}.lbdb")
-                    if (self.persist_dir is not None and session_id)
-                    else None
-                )
-                if persist_path is not None:
-                    self.persist_dir.mkdir(parents=True, exist_ok=True)
-                self._policy.mem_cfg = self._make_mem_cfg(session_id)
-                self._policy.reset_world(
-                    persist_path=persist_path,
-                    seed=self.seed + (int(self._active_world_seed or 0) % 10000),
-                )
+            if self._active_generation is not None and generation < self._active_generation:
+                raise ValueError("Stale reset generation")
+            if generation == self._active_generation:
+                if (world_seed, session_id) != (self._active_world_seed, self._active_session_id):
+                    raise ValueError("Reset generation already belongs to a different world or session")
+            else:
+                if self._policy is not None:
+                    self._policy.mem_cfg = self._make_mem_cfg(session_id)
+                    self._policy.reset_world()
+                self._active_world_seed = world_seed
+                self._active_generation = generation
+                self._active_session_id = session_id
+                self._latest_time_h = -math.inf
+                self._answered.clear()
             return {
                 "ok": True,
                 "reset": True,
@@ -210,32 +215,57 @@ class D1V12Service:
         packet = payload.get("packet")
         if not isinstance(packet, dict) or not isinstance(packet.get("state"), dict):
             raise ValueError("Missing or invalid packet.state")
-        action_q = (packet.get("questions") or {}).get("action")
+        questions = packet.get("questions")
+        action_q = questions.get("action") if isinstance(questions, dict) else None
         if not isinstance(action_q, dict) or not isinstance(action_q.get("criteria"), dict) or not action_q["criteria"]:
             raise ValueError("Missing or empty packet.questions.action.criteria")
 
-        world_seed = int(payload.get("worldSeed", 0))
-        generation = int(payload.get("generation", 0))
-        chimp_id = int(payload.get("chimpId", 0))
-        stage = str(payload.get("stage") or "kind")
-        time_h = float(payload.get("timeH", 0.0))
+        keys = list(action_q["criteria"])
+        if keys != [f"c{i}" for i in range(len(keys))]:
+            raise ValueError("Non-contiguous criteria keys")
+        world_seed = payload.get("worldSeed")
+        generation = payload.get("generation")
+        chimp_id = payload.get("chimpId")
+        stage = payload.get("stage")
+        time_h = payload.get("timeH")
+        if any(type(v) is not int or v < 0 for v in (world_seed, generation, chimp_id)):
+            raise ValueError("Invalid world seed, generation or chimp id")
+        if stage not in ("kind", "target", "flat") or type(time_h) not in (int, float) or not math.isfinite(time_h) or time_h < 0:
+            raise ValueError("Invalid decision stage or time")
         bio_meta = payload.get("bioMeta")
         if bio_meta is not None and not isinstance(bio_meta, dict):
             raise ValueError("bioMeta must be an object or null")
+        key = payload.get("decisionKey")
+        legacy_payload = key is None
+        if legacy_payload:
+            key = f"{world_seed}:{time_h}:{chimp_id}:{stage}"
+        elif (not isinstance(key, str) or len(key) > 100
+              or not re.fullmatch(rf"{world_seed}:[0-9]+:{chimp_id}:[0-9]+:{stage}", key)):
+            raise ValueError("Invalid decision key")
+        elif abs(int(key.split(":")[1]) / _TICKS_PER_HOUR - time_h) > 1e-9:
+            raise ValueError("Decision key does not match decision time")
 
         t0 = time.perf_counter()
         with self._lock:
+            if self._active_generation is None and legacy_payload:
+                self._active_world_seed, self._active_generation = world_seed, generation
+            if (world_seed, generation) != (self._active_world_seed, self._active_generation):
+                raise ValueError("Decision generation requires matching reset")
+            if time_h < self._latest_time_h:
+                raise ValueError("Stale decision time")
+            if time_h > self._latest_time_h:
+                self._latest_time_h = time_h
+                self._answered.clear()
+            if key in self._answered:
+                original, answer = self._answered[key]
+                if payload != original:
+                    raise ValueError("Decision key reused with different payload")
+                if answer is None:
+                    raise ValueError("Previous decision failed after it began")
+                return deepcopy(answer)
             self._ensure_loaded_locked()
             assert self._policy is not None
-            # Auto-isolate whenever worldSeed or generation changes (zero cross-world graph contamination)
-            if (
-                (self._active_world_seed is not None and self._active_world_seed != world_seed)
-                or (self._active_generation is not None and self._active_generation != generation)
-            ):
-                self._policy.reset_world(seed=self.seed + (world_seed % 10000))
-            self._active_world_seed = world_seed
-            self._active_generation = generation
-
+            self._answered[key] = (deepcopy(payload), None)
             res = self._policy.decide_single_with_trace(
                 world_seed=world_seed,
                 chimp_id=chimp_id,
@@ -243,10 +273,11 @@ class D1V12Service:
                 time_h=time_h,
                 packet=packet,
                 bio_meta=bio_meta,
+                decision_key=key,
             )
             self._calls += 1
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            return {
+            response = {
                 "index": int(res["index"]),
                 "choice": str(res["choice"]),
                 "probabilities": list(res["probabilities"]),
@@ -257,6 +288,8 @@ class D1V12Service:
                 "identity": self.identity,
                 "bioTrace": res["bioTrace"],
             }
+            self._answered[key] = (self._answered[key][0], deepcopy(response))
+            return response
 
     def close(self) -> None:
         with self._lock:
@@ -340,7 +373,12 @@ def create_server(
                 self._send_json(200 if st.get("ready") else 503, st)
                 return
             if route == "/reset":
-                self._send_json(200, service.reset(body))
+                try:
+                    result = service.reset(body)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, result)
                 return
             if route == "/decide":
                 try:
