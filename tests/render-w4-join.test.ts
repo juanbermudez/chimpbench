@@ -267,6 +267,65 @@ test('live and replay env passes consume W4 poses before real E1 culling and sha
   assert.deepEqual([...native.shaders].sort(), ['physics.wave.flux','physics.wave.height','physics.wind']);
 });
 
+test('contact capsules and R8 stamps use the first frame of each camera and quality mode', t => {
+  const f = fixture(), win = f.window(), wave4 = f.passes.wave4!;
+  t.after(() => { f.passes.dispose(); f.owner.dispose(); });
+  f.passes.mount(win, 1);
+  wave4.configure(f.bones, f.targets.depth);
+  const ortho = new T.OrthographicCamera(-12, 12, 8, -8, .35, 900);
+  ortho.position.copy(f.camera.position);
+  ortho.quaternion.copy(f.camera.quaternion);
+  ortho.updateMatrixWorld();
+  const env = createEnvFrame(win, createEnvState(), f.camera);
+  env.epoch = 1; env.dt = 1 / 60; env.simRate = 1; env.width = env.height = 32;
+  const loads = createEmptyLoads() as Mutable<SupportLoads>;
+  const poses = createEmptyKinetics() as Mutable<KineticSnapshot>;
+  const points = new Float64Array(27);
+  poses.count = 1;
+  poses.rows = [{
+    id: 1, hostTree: -1, size: 1, ageS: 0, carried: false, low: true, points,
+    vx: 0, vy: 0, vz: 0, massKg: 40, limbContactMask: 0, eventFlags: 0,
+    branchSeed: 0, branchU: 0, releaseVX: 0, releaseVY: 0, releaseVZ: 0, eventSerial: 0,
+  }];
+  const stamp = f.u.uContactStamp.value as T.DataTexture;
+  const pixels = stamp.image.data as Uint8Array;
+  let eligible = true, readAtConsume = 0;
+  const consume = wave4.compute.bind(wave4);
+  wave4.compute = (frame, kinetic) => {
+    const label = `serial ${frame.serial}`;
+    assert.equal(frame.win.vegetation.contacts.mesh.count, eligible ? 5 : 0, label);
+    assert.equal(f.u.uContactRect.value.w, +eligible, label);
+    assert.equal(pixels.some(value => value !== 0), eligible, label);
+    readAtConsume++;
+    consume(frame, kinetic);
+  };
+  function step(camera: T.Camera, smooth: boolean, cut: boolean, expected: boolean) {
+    eligible = expected;
+    env.serial++; loads.serial = poses.serial = env.serial;
+    env.elapsed = env.serial * env.dt;
+    env.camera = camera; env.smooth = smooth; env.cut = env.resetHistory = cut;
+    for (let i = 0; i < 9; i++) {
+      const x = (i % 3 - 1) * .21, z = (Math.floor(i / 3) - 1) * .31;
+      points[i * 3] = x; points[i * 3 + 1] = env.win.terrain.walkable(x, z); points[i * 3 + 2] = z;
+    }
+    f.passes.begin(env, loads);
+    f.passes.compute({} as T.WebGPURenderer, env, poses);
+    f.passes.finish(env.serial);
+  }
+  step(f.camera, false, true, true); // First mount.
+  step(f.camera, true, true, false);
+  step(f.camera, true, false, false);
+  step(f.camera, false, true, true);
+  step(ortho, false, true, false);
+  step(ortho, false, false, false);
+  step(f.camera, false, true, true);
+  const next = f.window(f.owner.own(new Owner()));
+  f.passes.mount(next, 2);
+  env.win = next; env.epoch = 2;
+  step(f.camera, false, true, true); // A new window in the same camera and tier.
+  assert.equal(readAtConsume, env.serial);
+});
+
 test('real drinking lips leave the joined water ring empty at 180x and on the following 1x frame', t => {
   const f = fixture(), win = f.window();
   t.after(() => { f.passes.dispose(); f.owner.dispose(); });
@@ -396,6 +455,19 @@ for (const kind of ['missing', 'zero-sized'] as const) test(`${kind} scene depth
   assert.equal(f.ledger.used(), 0);
 });
 
+function assertFruitAfterHandoff(f: ReturnType<typeof thinFixture>) {
+  const fruit = f.wave4.bridge!.dynamics.fruit;
+  f.frame.cut = f.frame.resetHistory = false;
+  f.setFruit(13);
+  f.step(2);
+  assert.equal(fruitInFlight(fruit), 1, 'the first uncut CPU serial keeps fresh fruit in flight');
+  assert.equal(f.settled, 0);
+  for (let i = 3; i <= 180 && !f.settled; i++) f.step(i);
+  assert.equal(fruitInFlight(fruit), 0);
+  assert.equal(f.settled, 1);
+  assert.equal(fruit.stats.flushed + fruit.stats.lost, 0, 'the fruit settles through normal physics');
+}
+
 test('scene depth invalidated after begin or prepass cannot dispatch Hi-Z', t => {
   for (const stage of ['begun', 'prepassed'] as const) {
     const { f, gpu, native } = thinGpuFixture(t);
@@ -411,6 +483,7 @@ test('scene depth invalidated after begin or prepass cannot dispatch Hi-Z', t =>
     assert.equal(f.wave4.bridge?.environmentBytes, 0);
     assert.equal(native.trace.some(label => label.startsWith('hiz:')), false);
     assert.equal(f.ledger.used(), 0);
+    if (stage === 'begun') assertFruitAfterHandoff(f);
   }
 });
 
@@ -424,6 +497,7 @@ test('pre-dispatch E3 reservation refusal consumes the current serial on CPU', t
   f.wave4.finish(1, gpu);
   assert.deepEqual(native.trace, []);
   assert.equal(f.ledger.used(), 0);
+  assertFruitAfterHandoff(f);
 });
 
 const SHARED_WATER_BYTES = FLOW_CHART_BYTES + FLOW_CHART_BITS_BYTES + CAUSTIC_TILE_BYTES;

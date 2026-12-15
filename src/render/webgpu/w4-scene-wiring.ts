@@ -324,10 +324,13 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
     }
   }
 
-  function resumeOnCpu() {
+  function resumeOnCpu(beginCurrent = false) {
     fallback();
     bridge = open();
-    return bridge;
+    if (beginCurrent) {
+      bridge.begin(frame);
+      reset = false;
+    }
   }
 
   function open() {
@@ -420,7 +423,7 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
       try { bridge.begin(frame); }
       catch (error) {
         if (!ledgerRefused(error)) throw error;
-        resumeOnCpu().begin(frame);
+        resumeOnCpu(true);
       }
       serial = env.serial;
       reset = false;
@@ -428,13 +431,13 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
     compute(env: EnvFrame, poses: KineticSnapshot) {
       if (!bridge || serial !== env.serial || bridge.phase !== 'begun') return;
       frame.kinetic = poses;
-      if (native && !usableDepth(c4.depth)) resumeOnCpu().begin(frame);
+      if (native && !usableDepth(c4.depth)) resumeOnCpu(true);
       if (native) {
         try { native.prepare(env.focusX, env.focusZ, waterAwake && env.simRate < 180 && !c4.cut); }
         catch (error) {
           if (!ledgerRefused(error)) throw error;
           // Poses are published but unconsumed, so CPU can run this same serial.
-          resumeOnCpu().begin(frame);
+          resumeOnCpu(true);
         }
       }
       try {

@@ -1180,6 +1180,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     keptProxies: () => currentPoses,
   };
   let currentPoses: KineticSnapshot | undefined;
+  let contactsEligible = false;
   const defaults = {weather:true,canopy:true,fruit:true,territory:false};
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
   const prepared = new WeakMap<EnvWindow,WaterSync>();
@@ -1891,13 +1892,25 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (started!==frame.serial || poses.serial!==started) throw Error('Stale environment poses');
       if (computed===started) return;
       keep(frame,poses,view,hf,reset);
+      const { vegetation, terrain } = frame.win;
+      const eligible = perspective && state.quality === 'high'; // The joined path always supplies vegOpts.
       currentPoses=poses;
-      try { frame.win.vegetation.updateFeeding(world,feed,target,frame.dt,frame.reducedMotion); }
+      try { vegetation.updateFeeding(world,feed,target,frame.dt,frame.reducedMotion); }
       finally { currentPoses=undefined; }
+      // Feeding caches the final proxies, but its contact gate is latched by the post-cull vegetation update.
+      // Refresh the capsules when that gate differs from this frame's view.
+      if (swapped || eligible !== contactsEligible) {
+        vegetation.contacts.update(target.x,target.z,eligible ? poses : undefined,terrain.walkable);
+        if (!eligible && contactsEligible) {
+          pixels.fill(0);
+          stamp.needsUpdate = true;
+        }
+      }
       updateStamp(frame.win,u,stamp,pixels);
       wave4?.compute(frame,poses);
       frame.win.culler.update(frame.camera,rig.key,perspective,hf,true);
-      frame.win.vegetation.update(world,state.quality,frame.env.daylight,perspective,vegOpts);
+      vegetation.update(world,state.quality,frame.env.daylight,perspective,vegOpts);
+      contactsEligible = eligible;
       const { water }=poses;
       if (!reset && frame.simRate<180) for (let i=0;i<Math.min(water.count,MAX_WATER);i++) {
         const j=8*i, d=water.data;
