@@ -41,9 +41,19 @@ from bio_memory import (
 PACKET_V2_MAX_TOKENS = 256
 _TOK_SPLIT = re.compile(r'[\s,.:;{}\[\]"()]+')
 _OPT_MEM_TAG_RE = re.compile(
-    r"\s*\[(?:mem:|E[+-]\d|dry\s|sp:|sp\d|ally\b|rival\b|call\+|proxy:|vol\b|haz:|obs\b|\+\d+m)[^\]]*\]$"
+    r"\s*\[(?:mem:|E[+-]\d|dry\s|sp:|sp\d|ally\b|rival\b|call\+|proxy:|vol\b|haz:|obs\b|\+\d+m|fed \d|allies \d|rivals \d|callers \d)[^\]]*\]$"
 )
 _BODY_CIRC_RE = re.compile(r",?\s*\b(?:awk|clk)\s+[^,]+")
+_RATE_RE = re.compile(r"^\d+k/h ")
+
+
+def _memory_clauses(value: str) -> list[str]:
+    return [clause.strip() for clause in value.split(";") if clause.strip()]
+
+
+def _option_memory_clauses(label: str) -> list[str]:
+    match = _OPT_MEM_TAG_RE.search(label)
+    return _memory_clauses(match[0].strip()[1:-1].removeprefix("mem:")) if match else []
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -128,7 +138,7 @@ def enforce_packet_token_budget(packet: dict[str, Any], max_tokens: int = PACKET
         gm = state.get("graph_mem")
         if not isinstance(gm, str) or not gm:
             return False
-        clauses = [c.strip() for c in gm.split(";") if c.strip()]
+        clauses = _memory_clauses(gm)
         top = _trim_str(clauses[0], 44) if clauses else _trim_str(gm, 44)
         if top != gm:
             state["graph_mem"] = top
@@ -163,6 +173,59 @@ def enforce_packet_token_budget(packet: dict[str, Any], max_tokens: int = PACKET
             action_q["instructions"] = short
             return True
         return False
+
+    def _trim_target_labels(length: int) -> None:
+        for k, label in crit.items():
+            match = _OPT_MEM_TAG_RE.search(label)
+            suffix = match[0] if match else ""
+            base = label[:-len(suffix)] if suffix else label
+            rate_match = _RATE_RE.match(base)
+            rate = rate_match[0] if rate_match else ""
+            crit[k] = rate + _trim_str(base[len(rate):], length) + suffix
+
+    def _drop_last_memory_clause() -> bool:
+        clauses = _memory_clauses(state.get("graph_mem", ""))
+        if clauses:
+            if len(clauses) == 1:
+                del state["graph_mem"]
+            else:
+                state["graph_mem"] = "; ".join(clauses[:-1])
+            return True
+        for k, label in reversed(crit.items()):
+            tags = _option_memory_clauses(label)
+            if tags:
+                base = _OPT_MEM_TAG_RE.sub("", label)
+                prefix = "mem: " if label[len(base):].lstrip().startswith("[mem:") else ""
+                crit[k] = f"{base} [{prefix}{'; '.join(tags[:-1])}]" if len(tags) > 1 else base
+                return True
+        return False
+
+    body = str(state.get("body", "")).split(", ")
+    if body[0].startswith("aff ") and len(body) > 1 and body[1].startswith("str "):
+        for field in ("mem", "why", "doing", "act", "near", "events"):
+            if estimate_packet_tokens(packet) <= max_tokens:
+                return packet
+            state.pop(field, None)
+
+        target = "target" in action_q.get("instructions", "") or any(_RATE_RE.match(label) for label in crit.values())
+        for step in (
+            lambda: _trim_target_labels(24) if target else None,
+            _shorten_body_circadian,
+            lambda: _shorten_instr("Pick target." if target else "Pick activity."),
+            lambda: _trim_target_labels(16) if target else None,
+            lambda: state.__setitem__("me", ", ".join(str(state.get("me", "")).split(", ")[:2])),
+            lambda: state.__setitem__("now", ", ".join(str(state.get("now", "")).split(", ")[:4])),
+            lambda: state.__setitem__("body", ", ".join(body[:2])),
+            lambda: _trim_target_labels(10) if target else None,
+        ):
+            if estimate_packet_tokens(packet) <= max_tokens:
+                return packet
+            step()
+
+        while estimate_packet_tokens(packet) > max_tokens:
+            if not _drop_last_memory_clause():
+                break
+        return packet
 
     steps = [
         # Steps 1-3: drop low-priority metadata
@@ -219,27 +282,45 @@ def enforce_packet_token_budget(packet: dict[str, Any], max_tokens: int = PACKET
 _DIST_M_RE = re.compile(r"(\d+(?:\.\d+)?)\s*m\b", re.IGNORECASE)
 
 
-def _is_local_stranger_stimulus(stim: str) -> bool:
-    """True only for local stranger/playback encounters (<= 200 m), excluding distant heard-only calls."""
-    s = str(stim).lower()
-    if not any(tok in s for tok in ("stranger", "playback", "chorus")):
-        return False
-    m = _DIST_M_RE.search(s)
-    if m is not None:
-        return float(m.group(1)) <= 200.0
-    # Without an explicit distance, exclude generic distant "heard ... stranger" stimuli
-    return "heard" not in s
+def _perceived_hazard(bio: dict[str, Any]) -> tuple[str, str, str]:
+    live_tag, spatial_tag, spatial_zone = "", "", ""
+    zone = str(bio.get("zoneKey", "sec:0,0"))
+    for stimulus in bio.get("stimuli") or []:
+        text = str(stimulus).lower()
+        match = _DIST_M_RE.search(text)
+        distance = float(match[1]) if match else None
+        if any(word in text for word in ("snake", "viper", "python")):
+            tag = "viper"
+        elif "leopard" in text or "predator" in text:
+            tag = "predator"
+        elif any(word in text for word in ("stranger", "playback", "chorus")):
+            if any(word in text for word in ("heard", "playback", "pant-hoot", "chorus")):
+                if distance is not None and distance <= 1000 and not bio.get("heardThreat"):
+                    live_tag = live_tag or "stranger"
+                continue
+            tag = "stranger"
+        else:
+            continue
+        live_tag = tag
+        if distance is None or distance <= 350:
+            spatial_tag, spatial_zone = tag, zone
 
-
-def _parse_hazard_tag(stimuli: list[str], strangers_seen: int = 0) -> str:
-    joined = " ".join(str(s) for s in stimuli).lower()
-    if "snake" in joined or "viper" in joined or "python" in joined:
-        return "viper"
-    if "leopard" in joined or "predator" in joined:
-        return "predator"
-    if strangers_seen > 0 or any(_is_local_stranger_stimulus(str(s)) for s in stimuli):
-        return "stranger"
-    return ""
+    heard = bio.get("heardThreat") or {}
+    heard_distance = _safe_float(heard.get("distM"), math.inf)
+    caller_zone = heard.get("zoneKey")
+    if heard_distance <= 1000:
+        live_tag = live_tag or "stranger"
+        if (
+            heard_distance <= 350 and isinstance(caller_zone, str)
+            and re.fullmatch(r"sec:-?\d+,-?\d+", caller_zone)
+            and spatial_tag not in ("viper", "predator")
+        ):
+            spatial_tag, spatial_zone = "stranger", caller_zone
+    if _safe_float(bio.get("strangersSeen")) > 0:
+        live_tag = live_tag or "stranger"
+        if not spatial_tag:
+            spatial_tag, spatial_zone = "stranger", zone
+    return live_tag, spatial_tag, spatial_zone
 
 
 def _extract_species(opt: dict[str, Any]) -> str:
@@ -426,6 +507,7 @@ class LadybugWorldModel:
         self._rel_links: dict[tuple[int, str, int, int], _RelLinkCache] = {}
         self._rel_links_by_chimp: dict[int, list[_RelLinkCache]] = {}
         self._last_choice: dict[int, _LastChoice] = {}
+        self._last_outcome_h: dict[int, float] = {}
         # chimp_id -> (tree_id, tree_name, species, start_h, target_x, target_z)
         self._open_trip: dict[int, tuple[int, str, str, float, float, float]] = {}
         self._last_consolidated_h: dict[int, float] = {}
@@ -1093,6 +1175,7 @@ class LadybugWorldModel:
         """Track received grooming (`Peer.groom_recv`) strictly from local visible cues (rate-limited)."""
         focal_raw_id = chimp_id % 100000
         groomers: list[tuple[int, str]] = []
+        names = bio.get("peerNames") or {}
         for ev in (bio.get("thirdPartyEvents") or []):
             if str(ev.get("relType", "")).upper() == "GROOMED" and int(ev.get("targetId", -1)) == focal_raw_id:
                 aid = int(ev.get("actorId", -1))
@@ -1100,24 +1183,29 @@ class LadybugWorldModel:
                     groomers.append((aid, str(ev.get("actorName", f"chimp#{aid}"))))
         for pid in (bio.get("groomedByPeerIds") or []):
             if isinstance(pid, (int, float)) and int(pid) >= 0:
-                groomers.append((int(pid), f"chimp#{int(pid)}"))
+                groomers.append((int(pid), str(names.get(str(int(pid)), "companion"))))
         for opt in (bio.get("options") or []):
             if not isinstance(opt, dict):
                 continue
-            if str(opt.get("targetKind", "")) == "chimp" and opt.get("groomedByH") is not None:
+            if (str(opt.get("targetKind", "")) == "chimp" and opt.get("relation") != "stranger"
+                    and opt.get("groomedByH") is not None):
                 gb_h = _safe_float(opt.get("groomedByH"), 999.0)
                 if 0.0 <= gb_h <= 1.0:
                     pid = int(_safe_float(opt.get("targetId"), -1.0))
                     if pid >= 0:
                         groomers.append((pid, str(opt.get("targetName", f"chimp#{pid}"))))
 
+        strangers = {opt.get("targetId") for opt in bio.get("options") or [] if opt.get("relation") == "stranger"}
         for pid, pname in groomers:
+            pkey = f"{chimp_id}:peer:{pid}"
+            existing = self._peers.get(pkey)
+            if pid == focal_raw_id or pid in strangers or (existing is not None and existing.relation == "stranger"):
+                continue
             prev_h = self._last_groom_recv_h.get((chimp_id, pid), -1e9)
             if time_h - prev_h < 2.0:
                 continue
             self._last_groom_recv_h[(chimp_id, pid)] = time_h
-            pkey = f"{chimp_id}:peer:{pid}"
-            pr = self._peers.get(pkey) or _PeerCache(
+            pr = existing or _PeerCache(
                 key=pkey, chimp_id=chimp_id, peer_id=pid, name=pname, last_h=time_h,
             )
             pr.groom_recv += 1
@@ -1135,8 +1223,9 @@ class LadybugWorldModel:
         # Skip same-tick Stage-2 continuations (no bioDelta): Stage-1 already updated bio_layer,
         # third-party REL_LINKs, safe_reexposure extinction, and bout outcomes on this exact tick.
         eff_stage = stage or str(bio.get("menuStage", ""))
-        if eff_stage == "target" and not bio.get("bioDelta"):
+        if eff_stage == "target" and not bio.get("bioDelta") and self._last_outcome_h.get(chimp_id) == time_h:
             return
+        self._last_outcome_h[chimp_id] = time_h
 
         # 0. Ingest strictly local visible third-party interactions into Peer + REL_LINK
         tp_events = bio.get("thirdPartyEvents")
@@ -1144,10 +1233,7 @@ class LadybugWorldModel:
             self.ingest_third_party_events(chimp_id, time_h, tp_events)
         self._record_received_grooming(chimp_id, time_h, bio)
 
-        stimuli = bio.get("stimuli") or []
-        strangers_seen = int(bio.get("strangersSeen", 0) or 0)
-        htag = _parse_hazard_tag(stimuli, strangers_seen=strangers_seen)
-        live_htag = htag
+        live_htag, htag, hazard_zone = _perceived_hazard(bio)
         zone_key = str(bio.get("zoneKey", "sec:0,0"))
         z_key = f"{chimp_id}:zone:{zone_key}"
         zp_existing = self._places.get(z_key)
@@ -1193,6 +1279,32 @@ class LadybugWorldModel:
 
         # Strictly local Lonsdorf observational foraging (age < 8; runs even before first personal choice)
         self._record_observational_forage(chimp_id, time_h, bio, bio_state)
+
+        hazard_key = None
+        if htag:
+            hazard_key = f"{chimp_id}:zone:{hazard_zone}"
+            if hazard_zone == zone_key:
+                zx, zz = _safe_float(bio.get("x")), _safe_float(bio.get("z"))
+            else:
+                zx, zz = (int(v) * 200 + 100 for v in hazard_zone.removeprefix("sec:").split(","))
+            zp = self._places.get(hazard_key) or _PlaceCache(
+                key=hazard_key, chimp_id=chimp_id, entity_id=0, kind="zone",
+                name=hazard_zone, x=zx, z=zz,
+            )
+            if zp.hazard_h != time_h or zp.hazard_tag != htag:
+                zp.visits += 1
+                zp.last_h = time_h
+                zp.hazard_score = _clamp(max(zp.hazard_score, 0.65) + 0.25 * max(0.2, bio_state.delta_aversive), 0.0, 1.0)
+                zp.hazard_tag = htag
+                zp.hazard_h = time_h
+                zp.w_nogo = _clamp(zp.w_nogo + self.cfg.lr_neg * bio_state.d2_nogo_gain * max(0.35, bio_state.delta_aversive), 0.0, 2.0)
+                zp.w_peak_nogo = max(zp.w_peak_nogo, zp.w_nogo)
+                zp.w_ext = max(0.0, zp.w_ext * 0.5)
+                d_stress = _safe_float((bio.get("bioDelta") or {}).get("dStress"))
+                stress_spike = max(0.0, -d_stress, 0.35 * bio_state.delta_aversive)
+                alpha_eff = _clamp(0.25 * bio_state.bdnf_eff, 0.08, 0.45)
+                zp.ema_d_stress_haz = _clamp(zp.ema_d_stress_haz + alpha_eff * (stress_spike - zp.ema_d_stress_haz), 0.0, 1.5)
+                self._upsert_place(zp)
 
         # If safe re-exposure, advance endocannabinoid extinction trace `w_ext` without erasing `w_nogo`!
         if safe_reexposure and zp_existing is not None:
@@ -1501,11 +1613,6 @@ class LadybugWorldModel:
                 pr.groom_pos += 1
                 pr.trust = _clamp(pr.trust + self.cfg.lr_pos * bio_state.d1_go_gain * (1.0 - pr.trust), -1.0, 1.0)
 
-            if act_kind == "confront_strangers" or act_name == "patrol":
-                pr.patrols_together += 1
-            elif act_kind == "hunt" or act_name == "hunt":
-                pr.hunts_together += 1
-
             safe_close_peer = bool(
                 not got_injured
                 and not conflict_lost
@@ -1566,43 +1673,24 @@ class LadybugWorldModel:
                     peer_key = ck
 
         # Coalition tracking across patrol / hunt companions when provided
-        coalition_ids = bio.get("coalitionPeerIds") or bio.get("partyPeerIds")
-        if isinstance(coalition_ids, list) and (act_name in ("patrol", "hunt") or act_kind in ("confront_strangers", "hunt")):
-            is_patrol_act = act_name == "patrol" or act_kind == "confront_strangers"
-            for cid_raw in coalition_ids:
-                pid = int(_safe_float(cid_raw, -1.0))
-                if pid < 0 or pid == (chimp_id % 100000) or (t_kind == "chimp" and pid == t_id):
+        coalition_ids = bio.get("coalitionPeerIds")
+        if isinstance(coalition_ids, list) and act_name in ("patrol", "hunt"):
+            names = bio.get("peerNames") or {}
+            for pid in sorted({int(_safe_float(cid, -1.0)) for cid in coalition_ids}):
+                if pid < 0 or pid == (chimp_id % 100000) or (pid == t_id and opt.get("relation") == "stranger"):
                     continue
                 pk_c = f"{chimp_id}:peer:{pid}"
                 cpr = self._peers.get(pk_c) or _PeerCache(
-                    key=pk_c, chimp_id=chimp_id, peer_id=pid, name=f"chimp#{pid}", last_h=time_h,
+                    key=pk_c, chimp_id=chimp_id, peer_id=pid, name=str(names.get(str(pid), "companion")), last_h=time_h,
                 )
-                if is_patrol_act:
+                if cpr.relation == "stranger":
+                    continue
+                if act_name == "patrol":
                     cpr.patrols_together += 1
                 else:
                     cpr.hunts_together += 1
                 cpr.last_h = max(cpr.last_h, time_h)
                 self._upsert_peer(cpr)
-
-        # Restrict spatial zone hazard tags STRICTLY to `_parse_hazard_tag(stimuli)`!
-        # NEVER tag a core feeding/resting sector as `"danger"` from intraspecific `got_injured`.
-        if htag:
-            place_key = z_key
-            zp = self._places.get(z_key) or _PlaceCache(
-                key=z_key, chimp_id=chimp_id, entity_id=0, kind="zone",
-                name=zone_key, x=bio_x, z=bio_z,
-            )
-            zp.visits += 1
-            zp.last_h = time_h
-            zp.hazard_score = _clamp(max(zp.hazard_score, 0.65) + 0.25 * max(0.2, bio_state.delta_aversive), 0.0, 1.0)
-            zp.hazard_tag = htag
-            zp.hazard_h = time_h
-            zp.w_nogo = _clamp(zp.w_nogo + self.cfg.lr_neg * bio_state.d2_nogo_gain * max(0.35, bio_state.delta_aversive), 0.0, 2.0)
-            zp.w_peak_nogo = max(zp.w_peak_nogo, zp.w_nogo)
-            zp.w_ext = max(0.0, zp.w_ext * 0.5)  # Renewal/reinstatement upon real threat re-encounter
-            stress_spike = max(0.0, -d_stress, 0.35 * bio_state.delta_aversive)
-            zp.ema_d_stress_haz = _clamp(zp.ema_d_stress_haz + alpha_eff * (stress_spike - zp.ema_d_stress_haz), 0.0, 1.5)
-            self._upsert_place(zp)
 
         # 3. Write Episode node + causal entity edges into LadybugDB
         if salience < self.cfg.salience_threshold:
@@ -1610,6 +1698,8 @@ class LadybugWorldModel:
 
         self._episode_seq += 1
         ep_id = f"ep:{chimp_id}:{self._episode_seq}"
+        if place_key is None and peer_key is None:
+            place_key = hazard_key
         target_key = place_key or peer_key or f"{chimp_id}:zone:{last.zone_key}"
         self._exec(
             """CREATE (:Episode {
@@ -1842,9 +1932,7 @@ class LadybugWorldModel:
         zone_place = self._places.get(f"{chimp_id}:zone:{zone_key}")
         bio_state = self.bio_layer.get(chimp_id, str(bio.get("stage", "adult")))
 
-        stimuli = bio.get("stimuli") or []
-        strangers_seen = int(bio.get("strangersSeen", 0) or 0)
-        live_htag = _parse_hazard_tag(stimuli, strangers_seen=strangers_seen)
+        live_htag, _, _ = _perceived_hazard(bio)
 
         # Live continuous working-memory attention weights `(w_def, w_for, w_soc)` & diagnostic regime (§1.2)
         attn = compute_attention_weights(bio_state, bio, live_threat_active=bool(live_htag))
@@ -1876,8 +1964,7 @@ class LadybugWorldModel:
         keys = list(criteria.keys())
         orig_criteria = {k: str(v) for k, v in criteria.items()}
         psi = [0.0] * n_opts
-        injected_opt_keys: list[str] = []
-        option_tags_map: dict[str, str] = {}
+        option_tags_map: dict[str, list[str]] = {}
         compact = bool(self.cfg.compact_outcome_tags)
         aversive_only_psi = bool(self.cfg.amyg_gated_aversive_fusion)
         is_border_or_coal_ctx = bool(bio.get("nearBorder", False)) or str(bio.get("phase", "")) in ("day", "dawn")
@@ -1903,6 +1990,39 @@ class LadybugWorldModel:
             # concrete entities will be selected in Stage-2; never slap `group[0]` entity priors onto them!
             group_size = int(_safe_float(opt.get("groupSize"), 2.0 if (is_kind_stage and t_kind in ("tree", "chimp")) else 1.0))
             concrete_target = (not is_kind_stage) or (group_size <= 1)
+
+            if not concrete_target:
+                fed = dry = allies = rivals = callers = 0
+                for tid in set(opt.get("treeIds") or []):
+                    place = self._places.get(f"{chimp_id}:tree:{tid}")
+                    if place is None:
+                        continue
+                    empty_age = max(0.0, time_h - place.last_empty_h)
+                    if (place.empty_hits > 0 and place.last_empty_h >= place.last_h - 0.1
+                            and 0.85 * math.exp(-empty_age / max(1.0, self.cfg.crop_recovery_tau_h)) >= 0.30):
+                        dry += 1
+                    elif place.meal_hits > 0:
+                        fed += 1
+                for pid in set(opt.get("peerIds") or []):
+                    peer = self._peers.get(f"{chimp_id}:peer:{pid}")
+                    if peer is None:
+                        continue
+                    threat = max(
+                        peer.threat - 0.5 * bio_state.pfc_weight * peer.w_ext,
+                        0.5 * (peer.w_nogo - bio_state.pfc_weight * peer.w_ext),
+                    )
+                    if threat >= 0.35:
+                        rivals += 1
+                    elif peer.trust >= 0.25 or self.sme_coalition_trust_score(chimp_id, pid)[0] >= 0.70:
+                        allies += 1
+                for pid in set(opt.get("callerIds") or []):
+                    peer = self._peers.get(f"{chimp_id}:peer:{pid}")
+                    if peer is not None and peer.call_hits > 0:
+                        callers += 1
+                ranked_tags.extend((priority, f"{label} {count}") for priority, label, count in (
+                    (w_for, "fed", fed), (w_for, "dry", dry), (w_soc, "allies", allies),
+                    (w_def, "rivals", rivals), (w_soc, "callers", callers),
+                ) if count)
 
             # A. Tree Place memory + smooth exponential crop recovery + non-Ficus Species phenology
             if concrete_target and t_kind == "tree" and t_id >= 0:
@@ -2077,8 +2197,7 @@ class LadybugWorldModel:
                 else:
                     tag_blob = f"[mem: {'; '.join(chosen_tags)}]"
                 criteria[ckey] = f"{criteria[ckey]} {tag_blob}"
-                injected_opt_keys.append(ckey)
-                option_tags_map[ckey] = tag_blob
+                option_tags_map[ckey] = chosen_tags
 
         # D. Priority-ranked `graph_mem` (`<= 2` clauses, `<= 48` chars total) gated by `(w_def, w_for, w_soc)` (§1.2)
         graph_candidates: list[tuple[float, str, str]] = []  # (priority, kind_key, clause)
@@ -2224,10 +2343,9 @@ class LadybugWorldModel:
             clause = f"ally:{aname}({','.join(parts)})"
             graph_candidates.append((max(w_soc, 0.50 * w_def) * (0.60 + 0.40 * min(1.0, a_score)), "ally", clause))
 
-        injected_graph_mem = False
+        selected_clauses: list[str] = []
         if graph_candidates:
-            graph_candidates.sort(key=lambda item: item[0], reverse=True)
-            selected_clauses: list[str] = []
+            graph_candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
             for _, _, cl in graph_candidates:
                 if not selected_clauses:
                     selected_clauses.append(_trim_str(cl, 48) if compact else cl)
@@ -2238,11 +2356,9 @@ class LadybugWorldModel:
                 if len(selected_clauses) >= 2:
                     break
             aug["state"]["graph_mem"] = "; ".join(selected_clauses)
-            injected_graph_mem = True
 
-        injected_any = bool(injected_opt_keys or injected_graph_mem)
-        if injected_any:
-            self.memory_attempted += 1
+        attempted = len(selected_clauses) + sum(len(tags) for tags in option_tags_map.values())
+        self.memory_attempted += attempted
 
         # Strict post-injection <= 256 conservative token guard (0% overflow guaranteed!)
         enforce_packet_token_budget(aug, max_tokens=self.cfg.max_packet_tokens)
@@ -2252,17 +2368,16 @@ class LadybugWorldModel:
         final_criteria = aug.get("questions", {}).get("action", {}).get("criteria", {})
         graph_mem_final = aug.get("state", {}).get("graph_mem")
         survived_opt_tags: dict[str, str] = {}
-        for k in injected_opt_keys:
+        survived = sum(clause in _memory_clauses(graph_mem_final or "") for clause in selected_clauses)
+        for k, tags in option_tags_map.items():
             cur_v = str(final_criteria.get(k, ""))
-            if cur_v != orig_criteria.get(k, "") and _OPT_MEM_TAG_RE.search(cur_v):
-                survived_opt_tags[k] = option_tags_map.get(k, "")
-        survived = bool(
-            (injected_graph_mem and isinstance(graph_mem_final, str) and bool(graph_mem_final))
-            or bool(survived_opt_tags)
-        )
-        if injected_any:
-            if survived:
-                self.memory_survived += 1
+            match = _OPT_MEM_TAG_RE.search(cur_v)
+            if cur_v != orig_criteria.get(k, "") and match:
+                survived_tags = _option_memory_clauses(cur_v)
+                survived += sum(tag in survived_tags for tag in tags)
+                survived_opt_tags[k] = match[0].strip()
+        self.memory_survived += survived
+        if attempted:
             self.context_injections += 1
 
         # Store read-only trace for browser UI inspector (`serve_d1_v12.py`)
@@ -2296,7 +2411,7 @@ class LadybugWorldModel:
             "graphMem": graph_mem_final if isinstance(graph_mem_final, str) else "",
             "optionTags": survived_opt_tags,
             "inputTokens": final_tokens,
-            "memorySurvivedBudget": survived if injected_any else True,
+            "memorySurvivedBudget": survived == attempted,
         }
         return aug, psi
 
@@ -2324,10 +2439,8 @@ class LadybugWorldModel:
         }
 
     def is_threat_active(self, chimp_id: int, time_h: float, bio: dict[str, Any]) -> bool:
-        """True when a local threat stimulus (excluding distant heard-only calls) or experienced hazardous zone is active."""
-        stimuli = bio.get("stimuli") or []
-        strangers_seen = int(bio.get("strangersSeen", 0) or 0)
-        if _parse_hazard_tag(stimuli, strangers_seen=strangers_seen):
+        """True when a perceived threat or experienced hazardous zone is active."""
+        if _perceived_hazard(bio)[0]:
             return True
         zone_key = str(bio.get("zoneKey", "sec:0,0"))
         zp = self._places.get(f"{chimp_id}:zone:{zone_key}")
