@@ -5,7 +5,8 @@
     "version": "7.1.1"
   },
   "recipeHashes": {
-    "kibale": "19299c9d9193749d700c3189ef22a90fa8f1306e8464a387e29ceeb1dc0d3a21"
+    "chimp": "7de445aee042a3bd754cc71714e948ad6b135f43e58e2f2f4c2163c7d9b29bbc",
+    "kibale": "49347cefdb1c7e16270d078d59b49cb03894e05b77c768176fafab0912648f19"
   },
   "schemaVersion": 1,
   "sources": [

@@ -115,12 +115,14 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "PREPARE") == 0) {
         output = prepare(source, stride);
         length = output.size();
-    } else if (strcmp(argv[1], "ATTRIBUTES") == 0) {
+    } else if (strcmp(argv[1], "ATTRIBUTES") == 0 || strcmp(argv[1], "COMPACT_ATTRIBUTES") == 0) {
         if (bytes % stride) return 5;
         size_t count = bytes / stride;
         meshopt_encodeVertexVersion(0);
         output.resize(meshopt_encodeVertexBufferBound(count, stride));
-        length = meshopt_encodeVertexBuffer(output.data(), output.size(), source.data(), count, stride);
+        length = strcmp(argv[1], "COMPACT_ATTRIBUTES") == 0
+            ? meshopt_encodeVertexBufferLevel(output.data(), output.size(), source.data(), count, stride, 3, 1)
+            : meshopt_encodeVertexBuffer(output.data(), output.size(), source.data(), count, stride);
     } else if (strcmp(argv[1], "TRIANGLES") == 0) {
         if (bytes % 6) return 6;
         std::vector<unsigned int> indices(bytes / 2);
@@ -141,7 +143,7 @@ int main(int argc, char** argv) {
 }
 `;
 
-type MeshoptMode = 'ATTRIBUTES' | 'TRIANGLES';
+type MeshoptMode = 'ATTRIBUTES' | 'TRIANGLES' | 'COMPACT_ATTRIBUTES';
 
 export function meshoptEncoder(tools: Tools, scratch: string) {
   const cpp = join(scratch, 'meshopt.cpp');
@@ -394,9 +396,10 @@ export async function packGlb(group: string, meshes: MeshRange[], encode: Return
 }
 
 export type CharacterStream =
-  | { data: Buffer; stride: 12 | 24 | 32; target?: 34962 }
-  | { data: Buffer; stride: 2; target: 34963 }
-  | { data: Buffer; stride?: undefined; target?: undefined };
+  | { data: Buffer; stride: 4; target?: 34962; filter?: 'OCTAHEDRAL' }
+  | { data: Buffer; stride: 12 | 24 | 32; target?: 34962; filter?: undefined }
+  | { data: Buffer; stride: 2; target: 34963; filter?: undefined }
+  | { data: Buffer; stride?: undefined; target?: undefined; filter?: undefined };
 
 export interface CharacterDocument {
   accessors: readonly object[];
@@ -411,12 +414,12 @@ export interface CharacterDocument {
 }
 
 export async function packCharacterGlb(document: CharacterDocument, streams: readonly CharacterStream[], rigHash: string,
-  encode: ReturnType<typeof meshoptEncoder>): Promise<Buffer> {
+  encode: ReturnType<typeof meshoptEncoder>, compactVertices = false): Promise<Buffer> {
   invariant(/^[a-f0-9]{64}$/.test(rigHash) && streams.length > 0, 'Character pack requires a rig digest and mesh streams');
   const chunks: Buffer[] = [];
   let byteOffset = 0, fallbackOffset = 0;
   await MeshoptDecoder.ready;
-  const bufferViews = streams.map(({ data, stride, target }) => {
+  const bufferViews = streams.map(({ data, stride, target, filter = 'NONE' }) => {
     invariant(data.length > 0, 'Empty character mesh stream');
     const append = (data: Buffer) => {
       chunks.push(data, Buffer.alloc((4 - data.length % 4) % 4));
@@ -430,7 +433,7 @@ export async function packCharacterGlb(document: CharacterDocument, streams: rea
     const mode = target === 34963 ? 'TRIANGLES' : 'ATTRIBUTES';
     invariant(data.length % stride === 0 && (mode !== 'TRIANGLES' || data.length % 6 === 0), 'Invalid character mesh stream');
     const count = data.length / stride;
-    const encoded = encode(data, mode, stride === 2 ? vertexStride : stride);
+    const encoded = encode(data, mode==='ATTRIBUTES'&&compactVertices ? 'COMPACT_ATTRIBUTES' : mode, stride === 2 ? vertexStride : stride);
     const decoded = Buffer.alloc(data.length);
     MeshoptDecoder.decodeGltfBuffer(decoded, count, stride, encoded, mode, 'NONE');
     if (mode === 'ATTRIBUTES') invariant(decoded.equals(data), 'Character vertex or morph data changed during compression');
@@ -443,7 +446,7 @@ export async function packCharacterGlb(document: CharacterDocument, streams: rea
       buffer: 1, byteOffset: fallbackOffset, byteLength: data.length,
       ...(stride !== 2 && { byteStride: stride }), ...(target && { target }),
       extensions: { EXT_meshopt_compression: { buffer: 0, byteOffset, byteLength: encoded.length,
-        byteStride: stride, count, mode, filter: 'NONE' } },
+        byteStride: stride, count, mode, filter } },
     };
     append(encoded);
     fallbackOffset += (data.length + 3) & ~3;
