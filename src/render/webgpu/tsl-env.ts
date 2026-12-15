@@ -1,9 +1,9 @@
 import * as T from 'three/webgpu';
 import {
-  Fn, If, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
-  instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, storage,
+  Fn, If, Loop, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
+  instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, roughness, select, storage,
   normalWorldGeometry, positionLocal, positionGeometry, positionWorld, positionView, positionViewDirection, cameraProjectionMatrix, smoothstep,
-  texture, textureLoad, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
+  texture, textureLoad, uint, uniform, uniformArray, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
 } from 'three/tsl';
 import {
   GROUND_HALF, HEIGHT_HALF, LITTER_TILE, WATER_LEVEL, Owner, surfaceOptions,
@@ -14,12 +14,21 @@ import { CLUSTER_RADIUS } from '../env/fruit';
 import { runSteps } from '../env/field';
 import { casterSources } from '../env/cells';
 import type { EnvWindow } from '../env/field-env';
+import type { LightBridge } from './env-passes';
+import { multiBounceNode, octDecodeNode, specularOcclusionNode } from './gtao-compute';
+import { tslSafeSurfaceNormal, tslSpecularAA } from './tsl-specular-aa';
 import { canopyNodes } from './tsl-overview';
 
 export type V3 = T.Node<'vec3'>;
 export type V2 = T.Node<'vec2'>;
 export type F = T.Node<'float'>;
 export type SceneOutputs = (o: { previousWorldPosition?: V3; reactive?: F | number }) => T.Node;
+export interface EnvLightContext {
+  readonly bridge: LightBridge;
+  cloud(p: V3): F;
+  smooth(): boolean;
+  readonly shReady: F;
+}
 export function scalar(u: { value: number }) {
   return uniform(u.value).onRenderUpdate(() => u.value);
 }
@@ -27,12 +36,16 @@ export function scalar(u: { value: number }) {
 // Two immutable-at-draw rows. Slots 0..23 bends, 24..31 feeding trees, 32..39
 // sight capsules, 40..47 frame state, 48..63 territory. Advance only on finish.
 export class EnvHistory {
+  light?: EnvLightContext;
   strategy?: {
     sky: V3; floor: V3; flash: V3; reflection: F;
     visibility(p: V3, normal: V3): F;
   };
   readonly data = new Float32Array(64 * 2 * 4);
   readonly map = new T.DataTexture(this.data, 64, 2, T.RGBAFormat, T.FloatType);
+  /** Fragment-stage territory uniform copy (header + 8 troops + 8 colours, 0 texture slots). */
+  readonly territoryData = Array.from({ length: 17 }, () => new T.Vector4());
+  readonly territory = uniformArray(this.territoryData, 'vec4');
   readonly vp = uniform(new T.Matrix4());
   readonly previousVP = uniform(new T.Matrix4());
   private fresh = true;
@@ -45,6 +58,9 @@ export class EnvHistory {
       u.uKeep.value[i].toArray(d, 128 + 4*i);
       u.uTroops.value[i].toArray(d, 192 + 4*i);
       u.uTroopColors.value[i].toArray(d, 224 + 4*i);
+      this.territoryData[1 + i].copy(u.uTroops.value[i]);
+      const c = u.uTroopColors.value[i];
+      this.territoryData[9 + i].set(c.r, c.g, c.b, 0);
     }
     u.uWindDir.value.toArray(d, 160);
     d[162] = u.uWind.value; d[163] = u.uTime.value;
@@ -55,6 +71,7 @@ export class EnvHistory {
     u.uLens.value.toArray(d, 176); u.uLensK.value.toArray(d, 180);
     u.uNear.value.toArray(d, 184);
     d[188] = u.uTroopCount.value; d[189] = u.uTerritoryOn.value; d[190] = u.uTerritoryTime.value;
+    this.territoryData[0].set(u.uTroopCount.value, u.uTerritoryOn.value, u.uTerritoryTime.value, 0);
     this.vp.value.copy(vp);
     if (reset || this.fresh) this.advance();
     this.map.needsUpdate = true;
@@ -381,6 +398,44 @@ fn envTerritory(rows: texture_2d<f32>, p: vec2f, overview: f32, px: f32) -> vec3
   return glow;
 }`);
 
+/** Uniform-backed territory border glow (0 fragment texture slots, exact match to envTerritory). */
+function territoryGlowUniform(rows: EnvHistory['territory'], p: V2, overview: F, px: F): V3 {
+  const rowAt = (idx: T.Node<'int'>) => rows.element(idx) as unknown as T.Node<'vec4'>;
+  return Fn(() => {
+    const pxVal = px.toVar();
+    const t = rowAt(TSLInt(0));
+    const glow = vec3(0).toVar();
+    const active = t.x.greaterThanEqual(.5).and(t.y.notEqual(0).or(overview.notEqual(0)));
+    If(active, () => {
+      const overlap = vec3(0).toVar(), inside = float(0).toVar();
+      const count = TSLInt(t.x.min(8));
+      Loop({ start: 0, end: count, type: 'int' }, ({ i }: { i: T.Node<'int'> }) => {
+        const troop = rowAt(i.add(1));
+        const rgb = rowAt(i.add(9)).xyz;
+        const d = p.sub(troop.xy);
+        const sd = d.length().sub(troop.z);
+        const s = sd.abs();
+        const angle = d.y.atan(d.x).mul(troop.z).div(3).sub(t.z.mul(.25)).fract();
+        const dash = smoothstep(.3,.5,angle).mul(smoothstep(.8,1,angle).oneMinus());
+        const edge = s.mul(-1.6).exp().add(s.mul(-.35).exp().mul(.25));
+        const line = smoothstep(0,.7,s).oneMinus().mul(dash.mul(1.1).add(.7));
+        const fill = smoothstep(-2,0,sd).oneMinus().mul(troop.w.mul(.12).add(.07));
+        const ov = smoothstep(.35,1.5,s.div(pxVal.max(.001))).oneMinus().mul(.5).add(fill.mul(.5));
+        const body = edge.mul(.6).add(line.mul(1.6)).add(fill).mul(t.y);
+        glow.addAssign(rgb.mul(mix(body,ov,overview)).mul(troop.w.mul(.9).add(.55)));
+        const k = smoothstep(-.5,.5,sd).oneMinus();
+        overlap.addAssign(rgb.mul(k));
+        inside.addAssign(k);
+      });
+      If(inside.greaterThan(1.5), () => {
+        const hatch = smoothstep(.4,.5,p.x.add(p.y).mul(.35).add(t.z.mul(.05)).fract().sub(.5).abs());
+        glow.addAssign(overlap.div(inside).mul(hatch).mul(.3).mul(t.y));
+      });
+    });
+    return glow;
+  })() as V3;
+}
+
 export function rainSlope(atlas: T.Texture, u: SharedUniforms, q: V2) {
   // Four rain layers share a samplerless RGBA8 atlas. Keep the original
   // derivative fade while sampling the four nearest texels explicitly.
@@ -493,7 +548,8 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
     return d.mul(puddle.oneMinus()).mul(w.dot(vec4(1,.65,.5,.4))).mul(.85);
   })();
   const rain = rainSlope(o.rainAtlas,u,p.xz.div(4)).mul(puddle);
-  const normal = n.add(vec3(dn.x,0,dn.y.negate())).normalize().add(vec3(rain.x,0,rain.y)).normalize();
+  const baseNormal = tslSafeSurfaceNormal(n.add(vec3(dn.x,0,dn.y.negate())), n);
+  const normal = tslSafeSurfaceNormal(baseNormal.add(vec3(rain.x,0,rain.y)), baseNormal);
   const rough = w.dot(vec4(.95,.9,.95,.86)).add(h.b.oneMinus().mul(.10).mul(scalar(u.uSpecularAA)));
   return { color, normal, caustic, puddle, rough: mix(mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao: root.mul(-.5).add(1) };
 }
@@ -567,7 +623,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const altitude = p.y.sub(o.ground ? p.y : heightAt(u,p.xz));
   const sky = smoothstep(2,17,altitude).oneMinus()
     .mul(gd.b.mul(1.1).add(.25).clamp(0,.85)).oneMinus();
-  let n: V3 = sweep ? modelWorldMatrix.mul(vec4(v.decodedNormal,0)).xyz.normalize() : normalWorldGeometry;
+  const surfaceNormal: V3 = sweep
+    ? tslSafeSurfaceNormal(modelWorldMatrix.mul(vec4(v.decodedNormal,0)).xyz, normalWorldGeometry)
+    : tslSafeSurfaceNormal(normalWorldGeometry);
+  let n: V3 = surfaceNormal;
   let coord: V2 = sweep ? v.decodedUV : uv();
   if (!sweep && o.bark && mesh.geometry.hasAttribute('aBarkUv')) {
     const bark = attribute('aBarkUv','vec2');
@@ -593,7 +652,8 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   if (phase) m.alphaTestNode = threshold;
   let shell: F = float(1), puddle: F = float(0);
   let macroNormal = n;
-  let leafLight: V3 = vec3(0);
+  const envLight = history.light;
+  let leafLight: V3 = vec3(0), leafTransBase: V3 = vec3(0), leafPlainBase: V3 = vec3(0), leafGlint: V3 = vec3(0);
   let glow: V3 = vec3(0), opacity: F = tex.a, ao: F = float(1);
   if (src.map && !phase && (o.a2c || o.foliage)) {
     const st = coord.mul((src.map.image as { width: number } | null)?.width ?? 1);
@@ -603,7 +663,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   if (o.litter) {
     const g = yield* groundNodes(o.litter,u);
     color = g.color; n = g.normal; rough = g.rough; ao = g.ao; puddle = g.puddle;
-    glow = color.mul(uniform(u.uKeyColor.value)).mul(g.caustic).mul(sky).mul(cloudShade(u,p.xz));
+    glow = color.mul(uniform(u.uKeyColor.value)).mul(g.caustic).mul(sky).mul(envLight ? envLight.cloud(p) : cloudShade(u,p.xz));
   } else if (o.ring !== undefined || o.overview) {
     const c = canopyNodes(u,o);
     color = c.color; opacity = c.opacity; n = c.normal;
@@ -626,7 +686,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
           .mul(mix(vec3(.84,.88,.94),vec3(1.04,.98,.88),stone.b));
         const x = dFdx(p), y = dFdy(p), a = y.cross(n), b = n.cross(x), det = x.dot(a);
         const grad = a.mul(dFdx(stone.r)).add(b.mul(dFdy(stone.r))).mul(det.sign().div(det.abs().max(1e-6)));
-        n = n.sub(grad.mul(mode).mul(.045).mul(smoothstep(14,22,cameraPosition.distance(p)).oneMinus())).normalize();
+        n = tslSafeSurfaceNormal(n.sub(grad.mul(mode).mul(.045).mul(smoothstep(14,22,cameraPosition.distance(p)).oneMinus())), surfaceNormal);
         const belt = mode.mul(smoothstep(.3,.85,bank)).mul(smoothstep(.04,.23,band).oneMinus());
         const porous = stone.r.sub(.5).mul(.14).sub(stone.b.sub(.5).mul(.08)).add(.42).clamp(.36,.5);
         rough = mix(float(src.roughness),porous,belt.max(wet));
@@ -645,8 +705,8 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const sample = o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord).bias(float(1));
       const nm = sample.xy.mul(2).sub(1).mul(smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
       if (o.bark) rough = rough.add(sample.a.oneMinus().mul(.13));
-      const axis = n.cross(vec3(.001,1,0)).normalize();
-      n = n.add(axis.mul(nm.x.mul(.52))).add(n.cross(axis).mul(nm.y.mul(.52))).normalize();
+      const axis = tslSafeSurfaceNormal(n.cross(vec3(.001,1,0)), vec3(1,0,0));
+      n = tslSafeSurfaceNormal(n.add(axis.mul(nm.x.mul(.52))).add(n.cross(axis).mul(nm.y.mul(.52))), n);
     }
     if (o.fruit) {
       color=color.mul(smoothstep(-.75,.55,n.y).mul(.38).add(.62));
@@ -699,21 +759,29 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const thin = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
       const tint = mix(vec3(1),vec3(1.10,1.07,.68),blend);
 
-      // Use the same filtered key visibility as the front face. The
-      // renderer supplies a scalar for the opaque shadow atlas.
-      const shadowFactor = float(1).toVar();
-      // r186's declaration omits the visibility argument to this hook.
-      m.receivedShadowNode = ((visibility: F) => shadowFactor.assign(visibility)) as unknown as () => F;
-      const visible = cloudShade(u,p.xz).mul(shadowFactor);
-      const transmitted = tint.mul(back).add(wrap).mul(thin).mul(visible);
-      const rim = mix(vec3(back.add(wrap)),transmitted,uniform(u.uBiome.value).x);
-      leafLight = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(rim).mul(shell).mul(light.y.max(0)).mul(perspective);
       const beads = texture(u.uNoise.value,coord.mul(12)).b;
       const half = light.add(view);
       // Opposing directions have no half-vector and should produce no glint.
       const h = half.dot(half).greaterThan(1e-12).select(half,n.negate()).normalize();
       const glint = h.dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
-      leafLight = leafLight.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
+      const leafFactor = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(shell).mul(light.y.max(0)).mul(perspective);
+      if (envLight) {
+        // Defer shadow + cloud modulation to adjustLighting so keyVisibility
+        // runs once per fragment for both direct light and backlit transmission.
+        leafTransBase = leafFactor.mul(tint.mul(back).add(wrap).mul(thin));
+        leafPlainBase = leafFactor.mul(vec3(back.add(wrap)));
+        leafGlint = uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain);
+      } else {
+        // Use the same filtered key visibility as the front face. The
+        // renderer supplies a scalar for the opaque shadow atlas.
+        const shadowFactor = float(1).toVar();
+        // r186's declaration omits the visibility argument to this hook.
+        m.receivedShadowNode = ((visibility: F) => shadowFactor.assign(visibility)) as unknown as () => F;
+        const visible = cloudShade(u,p.xz).mul(shadowFactor);
+        const transmitted = tint.mul(back).add(wrap).mul(thin).mul(visible);
+        const rim = mix(vec3(back.add(wrap)),transmitted,uniform(u.uBiome.value).x);
+        leafLight = leafFactor.mul(rim).add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
+      }
     }
     if (o.fade === 'wood') {
       const fade = varying(v.slot.greaterThanEqual(4096).select(v.fade.g.max(v.fade.b),v.fade.g));
@@ -728,32 +796,75 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   yield;
   let overlay: V3 = vec3(0);
   if (o.ground || o.territory || o.overview) {
-    const territory = territoryGlow(texture(history.map),p.xz,o.overview ? scalar(o.overview.weight) : float(0),dFdx(p.xz).length()) as V3;
+    const territory = territoryGlowUniform(history.territory,p.xz,o.overview ? scalar(o.overview.weight) : float(0),dFdx(p.xz).length());
     overlay = o.territory ? territory.mul(diffuseColor.rgb).mul(.9) : territory;
     glow = glow.add(overlay);
   }
-  const cloud = o.cloud ? cloudShade(u,p.xz) : float(1);
+  const cloud = !envLight && o.cloud ? cloudShade(u,p.xz) : float(1);
   const bounce = uniform(u.uCanopyBounce.value);
   const tint = o.fade !== 'wood' || o.stone ? vec3(1) : o.log ? vec3(.94,.76,.91) : vec3(2.25,1.18,1.48);
   const localCover = smoothstep(.15,.7,gd.b).mul(smoothstep(2,17,altitude).oneMinus());
   const fill = uniform(u.uFill.value).rgb;
+  if (envLight) m.customProgramCacheKey = () => envLight.smooth() ? 'env-s' : 'env-h';
   adjustLighting(m, l => {
-    if (o.forestAO) {
-      l.indirectDiffuse.mulAssign(sky);
-      l.indirectSpecular.mulAssign(sky.mul(sky));
-      l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint));
-    }
-    l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(fill));
-    if (o.cloud) {
-      l.directDiffuse.mulAssign(cloud);
-      l.directSpecular.mulAssign(cloud);
-    }
-    if (o.foliage) {
-      l.indirectDiffuse.mulAssign(shell);
-      l.directDiffuse.mulAssign(shell.mul(.45).add(.55));
-      // Emissive is evaluated before the shadow receiver in r186. Accumulate
-      // transmission only after direct(), when the filtered mask is live.
-      l.directDiffuse.addAssign(leafLight);
+    if (envLight) {
+      const smoothTier = envLight.smooth();
+      const occ = !o.overview ? envLight.bridge.occlusion().toVar() : vec4(.5,.5,1,1);
+      const indirectVis = occ.b, contactVis = occ.a;
+      const keyVis = (o.cloud ? envLight.bridge.keyVisibility(p,n).mul(contactVis) : contactVis).toVar();
+      const wave1Indirect = o.forestAO
+        ? l.indirectDiffuse.mul(sky).add(diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint))
+        : l.indirectDiffuse;
+      if (!o.overview && o.ring === undefined) {
+        let shIrr: V3;
+        if (smoothTier) {
+          shIrr = envLight.bridge.irradiance(p,n);
+        } else if (o.foliage) {
+          const front = envLight.bridge.irradiance(p,n);
+          const back = envLight.bridge.irradiance(p,n.negate());
+          const up = envLight.bridge.irradiance(p,vec3(0,1,0));
+          shIrr = front.mul(.72).add(back.mul(.18)).add(up.mul(.10));
+        } else {
+          shIrr = envLight.bridge.irradiance(p,octDecodeNode(occ.xy));
+        }
+        const shDiffuse = diffuseColor.rgb.mul(shIrr.div(Math.PI));
+        l.indirectDiffuse.assign(mix(wave1Indirect,shDiffuse,envLight.shReady));
+      } else {
+        l.indirectDiffuse.assign(wave1Indirect);
+      }
+      if (!o.overview) {
+        l.indirectDiffuse.mulAssign(multiBounceNode(indirectVis,diffuseColor.rgb));
+        const nDotV = positionViewDirection.dot(tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1))).clamp(0,1);
+        l.indirectSpecular.mulAssign(specularOcclusionNode(nDotV,indirectVis,roughness));
+      }
+      if (o.forestAO) l.indirectSpecular.mulAssign(sky.mul(sky));
+      l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(fill));
+      l.directDiffuse.mulAssign(keyVis);
+      l.directSpecular.mulAssign(keyVis);
+      if (o.foliage) {
+        l.indirectDiffuse.mulAssign(shell);
+        l.directDiffuse.mulAssign(shell.mul(.45).add(.55));
+        const leafVis = select(uniform(u.uBiome.value).x.greaterThan(.5),leafTransBase.mul(keyVis),leafPlainBase);
+        l.directDiffuse.addAssign(leafVis.add(leafGlint));
+      }
+    } else {
+      if (o.forestAO) {
+        l.indirectDiffuse.mulAssign(sky);
+        l.indirectSpecular.mulAssign(sky.mul(sky));
+        l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint));
+      }
+      l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(fill));
+      if (o.cloud) {
+        l.directDiffuse.mulAssign(cloud);
+        l.directSpecular.mulAssign(cloud);
+      }
+      if (o.foliage) {
+        l.indirectDiffuse.mulAssign(shell);
+        l.directDiffuse.mulAssign(shell.mul(.45).add(.55));
+        // Emissive is evaluated before the shadow receiver in r186. Accumulate
+        // transmission only after direct(), when the filtered mask is live.
+        l.directDiffuse.addAssign(leafLight);
+      }
     }
     if (o.ground) {
       const damp = scalar(u.uWet);
@@ -770,7 +881,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       });
     }
   });
-  if (u.uBiome.effects.specularAA) rough = rough.pow(2).add(dFdx(n).length().add(dFdy(n).length()).mul(.12).min(.22)).sqrt().min(1);
+  n = tslSafeSurfaceNormal(n, surfaceNormal);
+  // MIT geometric specular AA (Toksvig / Kaplanyan, capped at SPECULAR_AA_MOST = 0.18).
+  // Assigned to roughnessNode so all screen-space derivatives (dFdx/dFdy/fwidth) hoist before setupLighting branches.
+  if (u.uBiome.effects.specularAA) rough = tslSpecularAA(n, rough, positionView.z, surfaceNormal);
   if (outputs) {
     const edge = opacity.sub(threshold).abs().lessThan(.14);
     const interior = o.wind ? .35 : .12;
@@ -786,7 +900,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       diffuseColor.rgb.assign(color);
     };
   }
-  m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz.normalize();
+  m.normalNode = tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1));
   m.roughnessNode = rough;
   if (o.ground) m.aoNode = ao;
   m.emissiveNode = glow;

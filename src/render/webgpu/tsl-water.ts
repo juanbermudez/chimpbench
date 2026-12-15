@@ -1,12 +1,12 @@
 import * as T from 'three/webgpu';
 import {
-  attribute, cameraViewMatrix, cameraPosition, float, mix, positionWorld, smoothstep,
+  attribute, cameraViewMatrix, cameraPosition, diffuseColor, float, mix, positionWorld, smoothstep,
   texture, uniform, uv, varying, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import { WATER_SIGMA, GROUND_HALF, WATER_TEA, WATER_DEEP, WATER_RIFFLE, WATER_FOAM, type Owner, type SharedUniforms } from '../env/shared';
 import { WATER_RECORDS } from '../env/gpu-resources';
 import { waterInputs, type WaterSurface } from '../env/water';
-import { adjustLighting, cloudShade, groundAt, heightAt, rainSlope, scalar, type SceneOutputs, type V2 } from './tsl-env';
+import { adjustLighting, cloudShade, groundAt, heightAt, rainSlope, scalar, type EnvLightContext, type SceneOutputs, type V2 } from './tsl-env';
 
 // Returns two columns of the local frame and the channel and obstacle data.
 // The ribbon's parameter uses the cross-sections, independent of its diagonal.
@@ -63,7 +63,7 @@ fn envRipples(records: texture_2d<f32>, p: vec2f, time: f32) -> vec2f {
 export type WaterSync = (() => void) & { records: T.DataTexture };
 
 export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner: Owner, outputs?: SceneOutputs,
-                                unblendedMotion = false): Generator<void,WaterSync,void> {
+                                unblendedMotion = false, envLight?: EnvLightContext): Generator<void,WaterSync,void> {
   const mesh = surface.mesh, source = waterInputs.get(mesh);
   if (!source) throw new Error('Missing water window records');
   const { stones, stoneCount, slopes, rainAtlas, ripples } = source;
@@ -150,14 +150,18 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
   const coverage = smoothstep(0,16,margin.x.max(margin.y).negate().add(GROUND_HALF)).mul(smoothstep(.15,.45,reflection.y));
   const cover = groundAt(u,canopy).b, gap = smoothstep(.07,.72,cover).oneMinus().mul(coverage);
   const leaves = mix(vec3(.075,.105,.052),vec3(.032,.055,.028),mix(float(.75),cover,coverage));
-  const cloud = cloudShade(u,q), nonFoam = foam.oneMinus();
+  const nonFoam = foam.oneMinus();
   const filter = mix(leaves,vec3(.68),gap).mul(nonFoam).mul(scalar(surface.envBoost));
   yield;
 
   const sun = uniform(u.uKeyDir.value), key = uniform(u.uKeyColor.value), alignment = reflection.dot(sun).max(0);
   const glint = alignment.pow(900).mul(18).mul(smoothstep(.55,.8,waterH(lp.mul(.9).add(time.mul(.05)))));
   const sheen = alignment.pow(20).mul(.35).mul(smoothstep(.5,.85,waterH(advected.mul(vec2(.3,.12))))).mul(perspective.mul(-.6).add(1));
-  const light = key.mul(sun.y.max(0)).mul(glint.add(sheen)).mul(cloud);
+  // keyVisibility defers tier selection to shader-build time via Fn(), so prewarmed
+  // windows prepared before setTier() still bind the active tier's cascade count.
+  const keyVis = envLight ? envLight.bridge.keyVisibility(p,n).toVar() : cloudShade(u,q);
+  if (envLight) m.customProgramCacheKey = () => envLight.smooth() ? 'water-s' : 'water-h';
+  const light = key.mul(sun.y.max(0)).mul(glint.add(sheen)).mul(keyVis);
   const dayK = sun.y.max(0).mul(key.rgb.dot(vec3(.3,.59,.11)));
   const bank = vec3(.03,.035,.03).mul(edge).mul(overhead).mul(sun.y.max(.2)).mul(mix(float(1),breakup.mul(.4).add(.3),dayMix));
   const broken = smoothstep(.52,.78,waterH(advected.mul(vec2(.22,.09)))).mul(smoothstep(.2,.6,depth));
@@ -177,8 +181,12 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
   // Attenuate only the reflected sky. Material AO also darkens the bed
   // and applies three's nonlinear specular occlusion at grazing angles.
   adjustLighting(m, l => {
-    l.directDiffuse.mulAssign(cloud);
-    l.directSpecular.mulAssign(cloud);
+    l.directDiffuse.mulAssign(keyVis);
+    l.directSpecular.mulAssign(keyVis);
+    if (envLight) {
+      const shUp = envLight.bridge.irradiance(p,vec3(0,1,0));
+      l.indirectDiffuse.assign(mix(l.indirectDiffuse,diffuseColor.rgb.mul(shUp.div(Math.PI)),envLight.shReady));
+    }
     l.indirectSpecular.mulAssign(filter);
     const intensity = l.indirectSpecular.dot(luma);
     l.indirectSpecular.assign(mix(vec3(1,1.04,.86).mul(intensity),l.indirectSpecular,.35));

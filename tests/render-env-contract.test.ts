@@ -18,6 +18,10 @@ import type { EnvWindow } from '../src/render/env/field-env';
 import { createWater } from '../src/render/env/water';
 import { GpuInventory, textureBytes } from '../src/render/env/gpu-resources';
 import { createEnvUniforms, createEnvPasses, type EnvLedger, type EnvPasses } from '../src/render/webgpu/env-passes';
+import { shadowTargetTotalBytes } from '../src/render/webgpu/shadows-csm';
+import { gtaoBytes } from '../src/render/webgpu/gtao-compute';
+import { shBytes } from '../src/render/webgpu/gi-probes';
+import { froxelBytes } from '../src/render/webgpu/froxel-fog';
 import { EnvHistory } from '../src/render/webgpu/tsl-env';
 import { probeDue } from '../src/render/webgpu/webgpu-sky';
 
@@ -397,4 +401,42 @@ test('reuses caller storage with a warmed mixed query mean ≤ 0.25 µs', t => {
   const hot=[terrain.contactSurface,terrain.surfaceAt,terrain.walkable,terrain.riverDistance].join('\n')
     +source.slice(source.indexOf('  highest(x: number'));
   assert.doesNotMatch(hot,/\bnew\s+|\.(?:map|slice|filter|clone|subarray)\(/);
+});
+
+test('E2 lighting ledger reservations match High/Smooth budgets and release cleanly on retireHigh and dispose', () => {
+  const { owner, world, u } = fixture();
+  const rows = new Map<string, number>();
+  const ledger: EnvLedger = {
+    reserve(name, bytes, kind) {
+      assert.equal(kind, 'env');
+      rows.set(name, bytes);
+      return true;
+    },
+    release(name) { assert.ok(rows.delete(name), name); },
+  };
+  const bridge = createEnvPasses({ scene: new T.Scene(), uniforms: u, world, ledger });
+  try {
+    assert.deepEqual([...rows.keys()].sort(), ['env:shadow-map', 'env:shared']);
+    assert.equal(rows.get('env:shadow-map'), shadowTargetTotalBytes(true));
+
+    assert.equal(bridge.setTier(false), true);
+    assert.equal(rows.get('env:shadow-map'), shadowTargetTotalBytes(false));
+    assert.equal(rows.get('env:gtao'), gtaoBytes(false));
+    assert.equal(rows.get('env:sh-gi'), shBytes(false));
+    assert.equal(rows.get('env:froxel-fog'), froxelBytes(false));
+
+    bridge.retireHigh();
+    assert.deepEqual([...rows.keys()].sort(), ['env:shared']);
+
+    assert.equal(bridge.setTier(true), true);
+    assert.equal(rows.get('env:shadow-map'), shadowTargetTotalBytes(true));
+    assert.equal(rows.has('env:gtao'), false);
+    assert.equal(gtaoBytes(true), 0);
+    assert.equal(rows.get('env:sh-gi'), shBytes(true));
+    assert.equal(rows.get('env:froxel-fog'), froxelBytes(true));
+  } finally {
+    owner.dispose();
+    bridge.dispose();
+  }
+  assert.equal(rows.size, 0);
 });
