@@ -115,6 +115,13 @@ export type PortraitHost = {
    * or immediately when no frame is in flight. Prevents destroying previously drawn wrappers/targets before completion.
    */
   deferDispose?: (fn: () => void) => void;
+  /**
+   * Optional transactional bracket around bust binding & material rotation: while active, superseded bust materials
+   * wait until `endBustBind()` so retiring wrappers & meshes always dispose strictly before superseded materials on
+   * both deferred and already-retired synchronous paths.
+   */
+  beginBustBind?: () => void;
+  endBustBind?: () => void;
   /** Runs what makes the picture's GPU resources (its target on the first draw, its readback buffer), so they are counted with it. */
   within?<R>(fn: () => R): R;
   /** Shadow maps the main frame has just drawn. The picture reads them as they are and never draws them again. */
@@ -335,8 +342,9 @@ export function createGpuPortrait(host: PortraitHost) {
     }
   }
 
-  function createBustMeshFor(wrap: T.BufferGeometry, heroMesh: T.Mesh, material: T.Material | T.Material[]): T.Mesh {
-    const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
+  function makeBustMesh(
+    wrap: T.BufferGeometry, heroMesh: T.Mesh, material: T.Material | T.Material[], isInstanced: boolean,
+  ): T.Mesh {
     const mesh = isInstanced
       ? new T.InstancedMesh(wrap, material, 1)
       : new T.Mesh(wrap, material);
@@ -347,26 +355,43 @@ export function createGpuPortrait(host: PortraitHost) {
     mesh.layers.set(PORTRAIT_LAYER);
     mesh.visible = false;
     if (isInstanced) (mesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
-    scene.add(mesh);
+    return mesh;
+  }
+
+  function createBustMeshFor(wrap: T.BufferGeometry, heroMesh: T.Mesh, material: T.Material | T.Material[]): T.Mesh {
+    const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
+    const mesh = makeBustMesh(wrap, heroMesh, material, isInstanced);
+    // Track before scene.add so a throwing childadded listener still removes & disposes the mesh on rollback.
     bustMesh = mesh;
     bustInstanced = isInstanced;
+    scene.add(mesh);
     return mesh;
+  }
+
+  function buildBustWrapper(rawBust: T.BufferGeometry, heroMesh: T.Mesh): T.BufferGeometry {
+    const wrap = new T.BufferGeometry();
+    for (const [name, attr] of Object.entries(rawBust.attributes)) {
+      const typed = attr as T.BufferAttribute | T.InterleavedBufferAttribute;
+      wrap.setAttribute(name, name === 'tangent' ? sanitizeBustTangent(typed) : typed);
+    }
+    wrap.setIndex(rawBust.getIndex());
+    const slot = heroMesh.geometry.getAttribute('aSlot');
+    const fade = heroMesh.geometry.getAttribute('aLodFade');
+    if (slot) wrap.setAttribute('aSlot', slot);
+    if (fade) wrap.setAttribute('aLodFade', fade);
+    return wrap;
   }
 
   function syncBustWrapper(rawBust: T.BufferGeometry, heroMesh: T.Mesh, forceNew: boolean): T.BufferGeometry {
     if (forceNew || activeBustRaw !== rawBust || !activeBustWrap) {
-      const wrap = new T.BufferGeometry();
-      for (const [name, attr] of Object.entries(rawBust.attributes)) {
-        const typed = attr as T.BufferAttribute | T.InterleavedBufferAttribute;
-        wrap.setAttribute(name, name === 'tangent' ? sanitizeBustTangent(typed) : typed);
-      }
-      wrap.setIndex(rawBust.getIndex());
+      const wrap = buildBustWrapper(rawBust, heroMesh);
       activeBustRaw = rawBust;
       activeBustWrap = wrap;
       activeBustDrawn = false;
       activeBustTouched = false;
       recordActiveStamp(rawBust);
       liveWraps.add(wrap);
+      return wrap;
     }
     const wrap = activeBustWrap;
     const slot = heroMesh.geometry.getAttribute('aSlot');
@@ -418,9 +443,12 @@ export function createGpuPortrait(host: PortraitHost) {
 
     // Atomic transaction for wrapper creation, dedicated mesh setup, and binding: each wrapper owns a distinct mesh
     // (never mutating `mesh.geometry` across swaps so Three r186 RenderObjects keeps onGeometryDispose bound to the
-    // owning wrapper). Any false result or thrown exception rolls back unused wrappers immediately (or fences
-    // previously drawn ones), releases the reservation once, and falls back cleanly to the hero path.
+    // owning wrapper). `beginBustBind`/`endBustBind` holds superseded material disposal until retiring wrappers &
+    // meshes dispose first on both deferred and already-retired synchronous paths. Any false result or thrown
+    // exception rolls back unused replacements immediately, retires drawn predecessors at their fence, releases the
+    // reservation once, and falls back cleanly to the hero path.
     let bound = false;
+    host.beginBustBind?.();
     try {
       const wrap = syncBustWrapper(rawBust, heroMesh, isNewRaw);
       const mesh = bustMesh ?? createBustMeshFor(wrap, heroMesh, heroMesh.material);
@@ -430,36 +458,82 @@ export function createGpuPortrait(host: PortraitHost) {
       const wasDrawnBeforeBind = activeBustDrawn;
       bound = host.bindBust ? host.bindBust(mesh, rawBust) : host.bind(mesh);
       if (bound && wasTouchedBeforeBind && mesh.material !== priorMat) {
-        // Material swapped on a compiled/drawn wrapper: rotate to a fresh (wrapper, mesh) pair so the old wrapper
-        // disposes BEFORE the superseded material on the same completion fence without touching shared buffers.
+        // Material swapped on a compiled/drawn wrapper: build, pack, bind, and attach a fresh (wrapper, mesh) pair
+        // while the predecessor stays protected in `liveWraps`, then retire the predecessor strictly BEFORE
+        // `endBustBind()` retires the superseded material (both deferred and synchronous).
         const newMat = mesh.material;
         const oldWrap = activeBustWrap!;
         const oldMesh = mesh;
         const oldInstanced = bustInstanced;
-        oldMesh.removeFromParent();
-        if (builtGeometry === oldWrap) builtGeometry = null;
-        activeBustWrap = null;
-        bustMesh = null;
-        const nextWrap = syncBustWrapper(rawBust, heroMesh, true);
-        const nextMesh = createBustMeshFor(nextWrap, heroMesh, newMat);
-        const cleanupOld = () => {
-          liveWraps.delete(oldWrap);
-          detachSharedAndDispose(oldWrap);
-          if (oldInstanced) (oldMesh as T.InstancedMesh).dispose();
+        let oldRetired = false;
+        const retireOld = () => {
+          if (oldRetired) return;
+          oldRetired = true;
+          oldMesh.removeFromParent();
+          if (builtGeometry === oldWrap) builtGeometry = null;
+          const cleanupOld = () => {
+            liveWraps.delete(oldWrap);
+            detachSharedAndDispose(oldWrap);
+            if (oldInstanced) (oldMesh as T.InstancedMesh).dispose();
+          };
+          if (wasDrawnBeforeBind) defer(cleanupOld);
+          else cleanupOld();
         };
-        if (wasDrawnBeforeBind) defer(cleanupOld);
-        else cleanupOld();
-        bound = host.bindBust ? host.bindBust(nextMesh, rawBust) : host.bind(nextMesh);
+
+        let nextWrap: T.BufferGeometry | null = null;
+        let nextMesh: T.Mesh | null = null;
+        let nextInstanced = false;
+        try {
+          nextWrap = buildBustWrapper(rawBust, heroMesh);
+          liveWraps.add(nextWrap);
+          nextInstanced = isInstanced;
+          nextMesh = makeBustMesh(nextWrap, heroMesh, newMat, nextInstanced);
+          // Pack & bind successor BEFORE retiring predecessor so liveWraps already references the packed holder.
+          bound = host.bindBust ? host.bindBust(nextMesh, rawBust) : host.bind(nextMesh);
+          if (!bound) throw new Error('bust-rotation-bind-refused');
+          scene.add(nextMesh);
+          activeBustRaw = rawBust;
+          activeBustWrap = nextWrap;
+          activeBustDrawn = false;
+          activeBustTouched = false;
+          recordActiveStamp(rawBust);
+          bustMesh = nextMesh;
+          bustInstanced = nextInstanced;
+          retireOld();
+        } catch {
+          if (nextMesh) nextMesh.removeFromParent();
+          if (nextWrap) {
+            liveWraps.delete(nextWrap);
+            detachSharedAndDispose(nextWrap);
+          }
+          if (nextMesh && nextInstanced) (nextMesh as T.InstancedMesh).dispose();
+          activeBustWrap = null;
+          bustMesh = null;
+          bustInstanced = false;
+          activeBustRaw = null;
+          activeBustDrawn = false;
+          activeBustTouched = false;
+          clearActiveStamp();
+          retireOld();
+          const bytes = activeBustBytes;
+          const token = activeBustToken;
+          activeBustBytes = 0;
+          activeBustToken = 0;
+          if (bytes > 0) host.releaseBust?.(bytes, token);
+          bound = false;
+        }
       }
     } catch {
       bound = false;
+    } finally {
+      if (!bound) {
+        stats.refused++;
+        retireActiveBust(!activeBustDrawn);
+      }
+      host.endBustBind?.();
     }
 
-    if (!bound) {
-      stats.refused++;
-      retireActiveBust(!activeBustDrawn);
-      return null;
-    }
+    if (!bound) return null;
     return bustMesh;
   }
 

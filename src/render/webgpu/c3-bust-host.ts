@@ -56,6 +56,8 @@ interface LedgerDispatcher {
   submittedSerial: number;
   retiredSerial: number;
   readonly subscribers: Set<LedgerSubscriber>;
+  /** Immutable subscriber snapshot rebuilt only on subscribe/unsubscribe (0 B/call in submit/retire). */
+  snapshot: readonly LedgerSubscriber[];
   installed: boolean;
 }
 
@@ -77,6 +79,7 @@ function getOrCreateDispatcher(ledger: GpuLedger): LedgerDispatcher {
       submittedSerial: -1,
       retiredSerial: -1,
       subscribers: new Set(),
+      snapshot: [],
       installed: false,
     };
     LEDGER_DISPATCHERS.set(ledger, disp);
@@ -88,14 +91,14 @@ function getOrCreateDispatcher(ledger: GpuLedger): LedgerDispatcher {
     ledger.submit = (serial: number) => {
       activeDisp.origSubmit.call(ledger, serial);
       if (serial > activeDisp.submittedSerial) activeDisp.submittedSerial = serial;
-      const snapshot = [...activeDisp.subscribers];
-      for (let i = 0; i < snapshot.length; i++) snapshot[i].onSubmit(activeDisp.submittedSerial);
+      const snap = activeDisp.snapshot;
+      for (let i = 0; i < snap.length; i++) snap[i].onSubmit(activeDisp.submittedSerial);
     };
     ledger.retire = (serial: number) => {
       activeDisp.origRetire.call(ledger, serial);
       if (serial > activeDisp.retiredSerial) activeDisp.retiredSerial = Math.min(serial, activeDisp.submittedSerial);
-      const snapshot = [...activeDisp.subscribers];
-      for (let i = 0; i < snapshot.length; i++) snapshot[i].onRetire(activeDisp.retiredSerial);
+      const snap = activeDisp.snapshot;
+      for (let i = 0; i < snap.length; i++) snap[i].onRetire(activeDisp.retiredSerial);
     };
     activeDisp.installed = true;
   }
@@ -105,6 +108,7 @@ function getOrCreateDispatcher(ledger: GpuLedger): LedgerDispatcher {
 function subscribeLedger(ledger: GpuLedger, sub: LedgerSubscriber): LedgerSubscription {
   let activeDisp = getOrCreateDispatcher(ledger);
   activeDisp.subscribers.add(sub);
+  activeDisp.snapshot = [...activeDisp.subscribers];
   let active = true;
   return {
     getSubmitted: () => activeDisp.submittedSerial,
@@ -113,6 +117,7 @@ function subscribeLedger(ledger: GpuLedger, sub: LedgerSubscriber): LedgerSubscr
       if (!active) {
         activeDisp = getOrCreateDispatcher(ledger);
         activeDisp.subscribers.add(sub);
+        activeDisp.snapshot = [...activeDisp.subscribers];
         active = true;
       }
       if (minSubmitted !== undefined && minSubmitted > activeDisp.submittedSerial) {
@@ -123,6 +128,7 @@ function subscribeLedger(ledger: GpuLedger, sub: LedgerSubscriber): LedgerSubscr
       if (!active) return;
       active = false;
       activeDisp.subscribers.delete(sub);
+      activeDisp.snapshot = [...activeDisp.subscribers];
       if (activeDisp.subscribers.size === 0 && activeDisp.installed) {
         activeDisp.installed = false;
         ledger.submit = activeDisp.origSubmit;
@@ -201,6 +207,8 @@ export type C3PortraitHost = PortraitHost & {
   releaseBust(bytes: number, token?: number): void;
   release(): void;
   deferDispose(fn: () => void): void;
+  beginBustBind(): void;
+  endBustBind(): void;
   /** Active reservation ownership token (0 when no bust reservation is held). */
   readonly activeBustToken: number;
   /** Current cached dedicated bust still material (0 morph loads), or null before first bust bind / after dispose. */
@@ -298,6 +306,11 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
   const pLight = portraitLight(options.light);
   const bustPackCache = new WeakMap<object, PackedBody>();
   const bustStamps = new WeakMap<T.BufferGeometry, BustAttrStamp>();
+  const packedHolders = new Map<T.InterleavedBuffer, {
+    readonly rawPos: object;
+    readonly holder: T.InterleavedBuffer;
+    readonly wraps: Set<T.BufferGeometry>;
+  }>();
   const stats: C3PortraitLedgerStats = {
     reserves: 0,
     releases: 0,
@@ -403,12 +416,70 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     }
   }
 
+  // Transactional material retirement bracket: holds superseded bust materials until `endBustBind()` so retiring
+  // wrappers & meshes always dispose strictly BEFORE superseded materials (both deferred and synchronous paths).
+  const pendingBindMats: T.NodeMaterial[] = [];
+  let bindTxDepth = 0;
+
   function deferDispose(fn: () => void): void {
     enqueueDeferred(geometryQueue, fn);
   }
 
-  function deferMaterialDispose(mat: T.NodeMaterial): void {
+  function enqueueMaterialDispose(mat: T.NodeMaterial): void {
     enqueueDeferred(materialQueue, () => mat.dispose());
+  }
+
+  function deferMaterialDispose(mat: T.NodeMaterial): void {
+    if (bindTxDepth > 0) {
+      pendingBindMats.push(mat);
+      return;
+    }
+    enqueueMaterialDispose(mat);
+  }
+
+  function beginBustBind(): void {
+    bindTxDepth++;
+  }
+
+  function flushPendingBindMats(): void {
+    if (pendingBindMats.length === 0) return;
+    const count = pendingBindMats.length;
+    for (let i = 0; i < count; i++) {
+      const mat = pendingBindMats[i];
+      pendingBindMats[i] = null as unknown as T.NodeMaterial;
+      enqueueMaterialDispose(mat);
+    }
+    pendingBindMats.length = 0;
+  }
+
+  function endBustBind(): void {
+    if (bindTxDepth <= 0) return;
+    bindTxDepth--;
+    if (bindTxDepth === 0) flushPendingBindMats();
+  }
+
+  function trackPackedWrapper(wrap: T.BufferGeometry, rawPos: object, holder: T.InterleavedBuffer): void {
+    let entry = packedHolders.get(holder);
+    if (!entry) {
+      entry = { rawPos, holder, wraps: new Set() };
+      packedHolders.set(holder, entry);
+    }
+    if (entry.wraps.has(wrap)) return;
+    entry.wraps.add(wrap);
+    const activeEntry = entry;
+    const onWrapDispose = () => {
+      wrap.removeEventListener('dispose', onWrapDispose);
+      activeEntry.wraps.delete(wrap);
+      if (activeEntry.wraps.size === 0) {
+        packedHolders.delete(activeEntry.holder);
+        // Generation guard: only evict if bustPackCache[rawPos] still points to this retired holder.
+        const cached = bustPackCache.get(activeEntry.rawPos);
+        if (cached && cached.buffer === activeEntry.holder) {
+          bustPackCache.delete(activeEntry.rawPos);
+        }
+      }
+    };
+    wrap.addEventListener('dispose', onWrapDispose);
   }
 
   const fallbackHeroPacker = options.bindHeroMesh
@@ -714,6 +785,9 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
       if (lastOwnedBustGeo !== mesh.geometry) {
         const packedPos = mesh.geometry.getAttribute('position') as T.InterleavedBufferAttribute | undefined;
         const packedBuf = packedPos?.isInterleavedBufferAttribute ? packedPos.data : packedPos;
+        if (packedPos?.isInterleavedBufferAttribute) {
+          trackPackedWrapper(mesh.geometry, pos, packedPos.data);
+        }
         ledger.own(
           PORTRAIT_BUST_LEDGER_ROW,
           'char',
@@ -775,6 +849,8 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     },
     release: releaseTarget,
     deferDispose,
+    beginBustBind,
+    endBustBind,
     within<R>(fn: () => R): R {
       return ledger.within(PORTRAIT_LEDGER_ROW, 'char', fn);
     },
@@ -798,14 +874,16 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
         const oldBustMat = bustMat;
         bustMat = null;
         bustKeyReady = false;
-        deferMaterialDispose(oldBustMat);
+        enqueueMaterialDispose(oldBustMat);
       }
       if (heroMat) {
         const oldHeroMat = heroMat;
         heroMat = null;
         heroKeyReady = false;
-        deferMaterialDispose(oldHeroMat);
+        enqueueMaterialDispose(oldHeroMat);
       }
+      bindTxDepth = 0;
+      flushPendingBindMats();
       lastOwnedBustGeo = null;
       maybeUnsubscribe();
     },
