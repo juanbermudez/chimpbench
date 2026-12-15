@@ -13,36 +13,39 @@ export function pchipTangent(dA: number, dB: number, hA: number, hB: number): nu
   return (w1 + w2) / (w1 / dA + w2 / dB);
 }
 
+const HIST_N = HIST;
 const P = new Float64Array(16); // four samples (t, x, y, z), oldest first
-const jumpBetween = (a: number, b: number, jump2: number) => { const dx = P[b + 1] - P[a + 1], dz = P[b + 3] - P[a + 3]; return dx * dx + dz * dz > jump2; };
+const SAMPLE_ARGS = new Float64Array(2);
 
 /**
- * Sets tr.x/y/z and tr.vx/vy/vz (metres per ecological hour) to the smooth sim path at time t (hours).
- * Clamped to the history at both ends (velocity 0 there); a relocation (a step over jump2, squared metres: the
- * world's relocationJump2, default 6 m) cuts, as sampleAt.
+ * Allocation-free sampleSmooth reading `t = args[0]` (hours) and `jump2 = args[1]` (m²) from a Float64Array so
+ * no float crosses the call boundary (gate GP-1).
  */
-export function sampleSmooth(tr: Track, t: number, jump2 = JUMP2): void {
-  const h = tr.hist;
+export function sampleSmoothAt(tr: Track, args: Float64Array): void {
+  const h = tr.hist, head = tr.head, n = tr.n, t = args[0], jump2 = args[1];
   tr.jumped = false; tr.vx = tr.vy = tr.vz = 0;
-  const at = (k: number) => ((tr.head - k + HIST) % HIST) * 4; // k = 0 is the newest sample
-  const newest = at(0);
-  if (tr.n <= 1 || t >= h[newest]) { tr.x = h[newest + 1]; tr.y = h[newest + 2]; tr.z = h[newest + 3]; return; }
+  const newest = head * 4;
+  if (n <= 1 || t >= h[newest]) { tr.x = h[newest + 1]; tr.y = h[newest + 2]; tr.z = h[newest + 3]; return; }
   // Segment k+1 (older) .. k (newer) containing t.
   let k = 0;
-  while (k < tr.n - 1 && h[at(k + 1)] > t) k++;
-  if (k >= tr.n - 1) { const o = at(tr.n - 1); tr.x = h[o + 1]; tr.y = h[o + 2]; tr.z = h[o + 3]; return; }
+  while (k < n - 1 && h[((head - k - 1 + HIST_N) % HIST_N) * 4] > t) k++;
+  if (k >= n - 1) { const o = ((head - (n - 1) + HIST_N) % HIST_N) * 4; tr.x = h[o + 1]; tr.y = h[o + 2]; tr.z = h[o + 3]; return; }
   // Gather p0 (may be missing), p1, p2, p3 (may be missing) oldest first into P[0..15].
-  const has0 = k + 2 < tr.n, has3 = k >= 1;
-  const o1 = at(k + 1), o2 = at(k);
+  const has0 = k + 2 < n, has3 = k >= 1;
+  const o1 = ((head - k - 1 + HIST_N) % HIST_N) * 4, o2 = ((head - k + HIST_N) % HIST_N) * 4;
   for (let c = 0; c < 4; c++) { P[4 + c] = h[o1 + c]; P[8 + c] = h[o2 + c]; }
-  if (has0) { const o0 = at(k + 2); for (let c = 0; c < 4; c++) P[c] = h[o0 + c]; }
-  if (has3) { const o3 = at(k - 1); for (let c = 0; c < 4; c++) P[12 + c] = h[o3 + c]; }
-  if (jumpBetween(4, 8, jump2)) { tr.x = P[9]; tr.y = P[10]; tr.z = P[11]; tr.jumped = true; return; }
-  const use0 = has0 && !jumpBetween(0, 4, jump2), use3 = has3 && !jumpBetween(8, 12, jump2);
+  if (has0) { const o0 = ((head - k - 2 + HIST_N) % HIST_N) * 4; for (let c = 0; c < 4; c++) P[c] = h[o0 + c]; }
+  if (has3) { const o3 = ((head - k + 1 + HIST_N) % HIST_N) * 4; for (let c = 0; c < 4; c++) P[12 + c] = h[o3 + c]; }
+  const j1x = P[9] - P[5], j1z = P[11] - P[7];
+  if (j1x * j1x + j1z * j1z > jump2) { tr.x = P[9]; tr.y = P[10]; tr.z = P[11]; tr.jumped = true; return; }
+  const j0x = P[5] - P[1], j0z = P[7] - P[3];
+  const j2x = P[13] - P[9], j2z = P[15] - P[11];
+  const use0 = has0 && !(j0x * j0x + j0z * j0z > jump2), use3 = has3 && !(j2x * j2x + j2z * j2z > jump2);
   const t1 = P[4], t2 = P[8], h1 = t2 - t1;
   if (!(h1 > 0)) { tr.x = P[9]; tr.y = P[10]; tr.z = P[11]; return; }
   const h0 = use0 ? t1 - P[0] : 0, h2 = use3 ? P[12] - t2 : 0;
-  const s = Math.min(1, Math.max(0, (t - t1) / h1));
+  const rawS = (t - t1) / h1;
+  const s = rawS < 0 ? 0 : rawS > 1 ? 1 : rawS;
   const s2 = s * s, s3 = s2 * s;
   const a00 = 2 * s3 - 3 * s2 + 1, a10 = s3 - 2 * s2 + s, a01 = -2 * s3 + 3 * s2, a11 = s3 - s2;
   const b00 = 6 * s2 - 6 * s, b10 = 3 * s2 - 4 * s + 1, b01 = -6 * s2 + 6 * s, b11 = 3 * s2 - 2 * s;
@@ -50,10 +53,30 @@ export function sampleSmooth(tr: Track, t: number, jump2 = JUMP2): void {
     const p1 = P[4 + c], p2 = P[8 + c];
     const d1 = (p2 - p1) / h1;
     // A missing neighbour (history edge or a relocation) makes that end linear, never extrapolated.
-    const m1 = use0 && h0 > 0 ? pchipTangent((p1 - P[c]) / h0, d1, h0, h1) : d1;
-    const m2 = use3 && h2 > 0 ? pchipTangent(d1, (P[12 + c] - p2) / h2, h1, h2) : d1;
+    let m1 = d1;
+    if (use0 && h0 > 0) {
+      const d0 = (p1 - P[c]) / h0;
+      if (d0 * d1 <= 0) m1 = 0;
+      else { const w1 = 2 * h1 + h0, w2 = h1 + 2 * h0; m1 = (w1 + w2) / (w1 / d0 + w2 / d1); }
+    }
+    let m2 = d1;
+    if (use3 && h2 > 0) {
+      const d2 = (P[12 + c] - p2) / h2;
+      if (d1 * d2 <= 0) m2 = 0;
+      else { const w1 = 2 * h2 + h1, w2 = h2 + 2 * h1; m2 = (w1 + w2) / (w1 / d1 + w2 / d2); }
+    }
     const pos = a00 * p1 + a10 * h1 * m1 + a01 * p2 + a11 * h1 * m2;
     const vel = (b00 * p1 + b10 * h1 * m1 + b01 * p2 + b11 * h1 * m2) / h1;
     if (c === 1) { tr.x = pos; tr.vx = vel; } else if (c === 2) { tr.y = pos; tr.vy = vel; } else { tr.z = pos; tr.vz = vel; }
   }
+}
+
+/**
+ * Sets tr.x/y/z and tr.vx/vy/vz (metres per ecological hour) to the smooth sim path at time t (hours).
+ * Clamped to the history at both ends (velocity 0 there); a relocation (a step over jump2, squared metres: the
+ * world's relocationJump2, default 6 m) cuts, as sampleAt.
+ */
+export function sampleSmooth(tr: Track, t: number, jump2 = JUMP2): void {
+  SAMPLE_ARGS[0] = t; SAMPLE_ARGS[1] = jump2;
+  sampleSmoothAt(tr, SAMPLE_ARGS);
 }

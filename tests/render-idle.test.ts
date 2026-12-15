@@ -394,3 +394,86 @@ test('a scratch cut short lets go like one that ends: no speed at the cut, never
     assert.ok(Math.abs(half.v[f] - base.v[f]) > 0.05 && Math.abs(half.v[f] - base.v[f]) < Math.abs(live.v[f] - base.v[f]), 'the fingers are part way back');
   }
 });
+
+// ---------------------------------------------------------------------------
+// Wave C2-D (PLAN-FABLE-CHAR-MOTION §1.5): breathing rate and depth from exertion, sleep and calling, for row texel
+// P6.z. At rest the numbers are the creature layer's own (creatures.ts stepIdle), so wiring this in changes nothing
+// until an animal sleeps or calls.
+// ---------------------------------------------------------------------------
+import { readFileSync as readIdleSource } from 'node:fs';
+import v8 from 'node:v8';
+import vm from 'node:vm';
+import { ROW, ROW_TEXELS } from '../src/render/creatures/rig';
+import { BR, BREATH, breathDepth, breathRate, createBreath, stepBreath, writeBreath } from '../src/render/creatures/idle';
+
+v8.setFlagsFromString('--expose-gc');
+const collectGarbage = vm.runInNewContext('gc') as () => void;
+const youngSpace = () => { for (const s of v8.getHeapSpaceStatistics()) if (s.space_name === 'new_space') return s.space_used_size; return -1; };
+function bytesAllocated(fn: (i: number) => void, n = 200000): number {
+  for (let i = 0; i < n; i++) fn(i);
+  collectGarbage();
+  const prof = new v8.GCProfiler(); prof.start();
+  const a = youngSpace();
+  for (let i = 0; i < n; i++) fn(i);
+  const b = youngSpace(), gcs = prof.stop()?.statistics.length ?? 0;
+  return gcs > 0 ? Infinity : b - a;
+}
+
+test('breathing at rest uses idle.ts stepBreath/writeBreathAt in creatures.ts with the layer\'s rate and depth formulas', () => {
+  const src = readIdleSource(new URL('../src/render/creatures.ts', import.meta.url), 'utf8');
+  assert.ok(src.includes('stepBreath(br);'), 'creatures.ts steps idle.ts breath state');
+  assert.ok(src.includes('writeBreathAt(d, a.slot, a.ap.breath, w8);'), 'creatures.ts writes P6.z via writeBreathAt');
+  for (const [seed, exert, arousal, sleepy] of [[0, 0, 0, 0], [0.5, 0.3, 0.2, 0.6], [1, 1, 1, 1]]) {
+    assert.ok(Math.abs(breathRate(seed, exert, arousal, sleepy) - (0.26 + 0.1 * seed) * (1 + 1.3 * exert + 0.5 * arousal) * (1 - 0.25 * sleepy)) < 1e-12);
+    assert.ok(Math.abs(breathDepth(exert, true) - (1 + 1.2 * exert) * 1.6) < 1e-12 && Math.abs(breathDepth(exert, false) - (1 + 1.2 * exert)) < 1e-12);
+  }
+  assert.equal(BREATH.depthRate, 3, 'eased at the layer\'s rate');
+});
+
+test('exertion quickens and deepens the breath, sleep slows and deepens it, a call takes it over', () => {
+  assert.ok(breathRate(0.5, 1, 0, 0) > 2 * breathRate(0.5, 0, 0, 0), 'exertion more than doubles the rate');
+  assert.ok(breathRate(0.5, 0, 0, 1) < breathRate(0.5, 0, 0, 0), 'sleepiness slows it');
+  assert.ok(breathDepth(1, false) > breathDepth(0, false) && breathDepth(0, true, 1) > breathDepth(0, true, 0), 'exertion and sleep deepen it');
+  // A pant-hoot's pants at 2.5 a second take the rhythm over in proportion to the call.
+  assert.ok(Math.abs(breathRate(0.5, 0.2, 0.5, 0, 1, 2.5) - 2.5) < 1e-12 && Math.abs(breathDepth(0.2, false, 0, 1) - BREATH.callDepth) < 1e-12);
+  const half = breathRate(0.5, 0, 0, 0, 0.5, 2.5), rest = breathRate(0.5, 0, 0, 0);
+  assert.ok(Math.abs(half - (rest + 2.5) / 2) < 1e-12);
+  // Integrated over a minute: breaths counted from the signal match the rate.
+  for (const [exert, call, hz] of [[0, 0, 0], [1, 0, 0], [0, 1, 2.5]]) {
+    const b = createBreath(0.1, 0.4);
+    b[BR.dt] = 1 / 60; b[BR.exert] = exert; b[BR.call] = call; b[BR.callHz] = hz;
+    let crossings = 0, last = 0;
+    for (let f = 0; f < 3600; f++) { stepBreath(b); if (last <= 0 && b[BR.out] > 0) crossings++; last = b[BR.out]; }
+    const want = breathRate(0.4, exert, 0, 0, call, hz) * 60;
+    assert.ok(Math.abs(crossings - want) <= 1.5, `exert ${exert}, call ${call}: ${crossings} breaths a minute against ${want.toFixed(1)}`);
+  }
+});
+
+test('a change of rate or depth never makes the chest jump, and writeBreath fills P6.z only', () => {
+  const b = createBreath(0.3, 0.5), dt = 1 / 60;
+  b[BR.dt] = dt;
+  let worst = 0, prev = 0;
+  for (let f = 0; f < 1800; f++) {
+    // Rest, then a sudden sprint, then a call, then sleep lying down.
+    b[BR.exert] = f > 300 && f < 900 ? 1 : 0; b[BR.call] = f >= 900 && f < 1200 ? 1 : 0; b[BR.callHz] = 2.5; b[BR.asleep] = f >= 1200 ? 1 : 0; b[BR.lying] = f >= 1200 ? 1 : 0;
+    stepBreath(b);
+    if (f > 0) worst = Math.max(worst, Math.abs(b[BR.out] - prev) / (2 * Math.PI * b[BR.rate] * dt * Math.max(b[BR.depth], 1) + 3 * dt * Math.abs(b[BR.goal] - b[BR.depth]) + 1e-9));
+    prev = b[BR.out];
+  }
+  assert.ok(worst <= 1.05, `the largest frame step is ${worst.toFixed(3)} of what the phase speed and depth easing allow`);
+  // A pause holds the breath where it is.
+  const held = b[BR.out]; b[BR.dt] = 0; stepBreath(b); assert.equal(b[BR.out], held);
+  const data = new Float32Array(3 * ROW_TEXELS * 4).fill(-1);
+  writeBreath(data, 2, 0.75);
+  const i = (2 * ROW_TEXELS + ROW.P6) * 4 + 2;
+  assert.equal(data[i], 0.75); assert.equal(data.filter(x => x !== -1).length, 1);
+});
+
+test('breathing is deterministic and allocates nothing once warm', () => {
+  const run = () => { const b = createBreath(0.7, 0.2), out: number[] = []; b[BR.dt] = 1 / 60; for (let f = 0; f < 600; f++) { b[BR.exert] = (f % 200) / 200; stepBreath(b); out.push(b[BR.out]); } return out; };
+  assert.deepEqual(run(), run());
+  const b = createBreath(0.7, 0.2);
+  b[BR.dt] = 1 / 60;
+  const bytes = bytesAllocated(i => { b[BR.exert] = (i & 255) / 256; b[BR.call] = (i >> 12) & 1; b[BR.callHz] = 2.5; stepBreath(b); });
+  assert.ok(bytes < 16 * 1024, `${bytes} B over 200,000 steps`);
+});

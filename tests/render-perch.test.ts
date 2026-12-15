@@ -5,11 +5,14 @@ import { B, GRASP_MAX, LIMB, OFFSET, PI, computeMorph, createFK, createMorph, cr
 import { CLIPS, FEED, FEED_CHEW_MIN_S, FEED_HOLD_INFANT, GROOM_FRONT, GROOM_HIGH, PROP, Pw, feedCycle, feedHold, feedPick, feedPicks, feedPlan, feedPull, groomerRole, type PoseCtx } from '../src/render/creatures/poses';
 import { BARK_TILE_M, LIMB_TIP, PERCH_CAP_RINGS, PERCH_RINGS, PERCH_SIDES, barkTexture, leafSprayGeometry, perchGeometry } from '../src/render/creatures/props';
 import { headLook } from '../src/render/creatures/secondary';
+import { ATTACH_MAX_STEP, ATTACH_S, CLIMB_BARK_Z, CLIMB_BOB, applyBranchOffset, attachEase, branchOffsetScratch, climbChestTarget, climbPull, stepAttach, type BranchOffset } from '../src/render/creatures/perch';
 import { CLAMBER_MAX_RATE, CLAMBER_MPS, CLAMBER_OFF_M, CLAMBER_ON_M, CROWN_JUMP_M, NEST_TURNS, NEST_TURN_RAD, PAIR_HEIGHT_M, PAIR_REACH_M, PERCH, SEAT_REACH_M, STEM_REACH_M, boughStem, clamberSpeed, clambering, crownStep, nestTurn, pairReach, perchBout, perchLies, perchPeriod, perchPosture, seatAllowed, seatGroups, trunkBound, type SeatPairs, CROWN_TURN_MAX, crownTurn } from '../src/render/creatures/perch';
 import { ABOUT_MAX_RATE, PATH_MOVING_MPS } from '../src/render/creatures/drawn';
 import { dampAngle } from '../src/render/creatures/util';
 import { branchFrame, readBranch, branchContact, type CreatureContext } from '../src/render/creatures';
-import { Vector3 } from 'three';
+import { Vector3, Vector4 } from 'three';
+import { spawnSync } from 'node:child_process';
+import { bonePoint } from '../src/render/creatures/rig';
 
 // Stage W9 (docs/staging/w9b-tree-pairs.md): pairs and postures in trees. Everything drawn here is a stylization, so
 // these tests hold the rules, not field numbers: who sits where on a shared bough, which resting posture an individual
@@ -456,7 +459,7 @@ test('branch adapter keeps legacy seats, resets malformed metadata and follows t
   const f = branchFrame();
   type Anchor = NonNullable<CreatureContext['branchAnchor']>;
   const read = (provider: Anchor, dx = 0) => readBranch({ branchAnchor: provider }, f, 10, 7, Math.PI / 2, dx, 0, 0);
-  const full: Anchor = (tree, seed, out, axis, center) => {
+  const full: Anchor = (_tree, _seed, out, axis, center) => {
     out.set(1, 2, 3); axis?.set(4, 3, 0, 0.16); center?.set(1, 1, 1);
     return true;
   };
@@ -470,7 +473,7 @@ test('branch adapter keeps legacy seats, resets malformed metadata and follows t
   read(full, -1); assert.ok(f.axis.x < 0);
   read(full, 0); assert.ok(f.axis.x < 0);
   const malformed: Anchor[] = [
-    (tree, seed, out) => !!out.set(1, 2, 3),
+    (_tree, _seed, out) => !!out.set(1, 2, 3),
     (t, s, p, a, c) => { full(t, s, p, a, c); a?.set(0, 0, 0, 0); return true; },
     (t, s, p, a, c) => { full(t, s, p, a, c); if (c) c.x = NaN; return true; },
     (t, s, p, a, c) => { full(t, s, p, a, c); a?.set(0, 1, 0, 1); return true; },
@@ -636,4 +639,168 @@ test('a planted foot curls its toes round a branch by its radius; on a thick lim
   const f = B.footR * 3, r = 0.4 * s;
   assert.ok(grasp(fk, m, LIMB.legR, 0, 1, 0, fk.p[f], fk.p[f + 1], fk.p[f + 2] + r + 0.06 * s, r, 1), 'foot against a trunk');
   assert.ok(Math.abs(axisOf(B.footR, 1, 0, 0)[1]) < 0.3, 'the toe line stays level');
+});
+
+// ---- C2-C: climbing against the bark and the branch's own motion (PLAN-FABLE-CHAR-MOTION §1.5, GK-13) ----
+// Torso ellipsoids of the body (body.ts ell, centres relative to their bone's joint), for the chest and belly fronts.
+const TORSO: [number, [number, number, number], [number, number, number]][] = [
+  [B.hips, [0, 0.005, -0.015], [0.12, 0.102, 0.1]], [B.spine, [0, 0.015, 0.028], [0.127, 0.108, 0.114]],
+  [B.chest, [0, 0.005, 0.026], [0.13, 0.112, 0.11]], [B.chest, [0, 0.088, 0.032], [0.124, 0.08, 0.097]],
+  [B.chest, [0, 0.07, -0.026], [0.114, 0.1, 0.076]], [B.chest, [0, 0.136, -0.014], [0.134, 0.056, 0.068]],
+];
+const PT = new Float32Array(3);
+/** Frontmost body-space z (m) of the torso ellipsoids on the given bones, sampled over their surfaces. */
+function torsoFront(m: Morph, bones: number[]): number {
+  let f = -Infinity;
+  for (const [b, c, r] of TORSO) {
+    if (!bones.includes(b)) continue;
+    for (let i = 0; i < 16; i++) for (let j = 0; j <= 8; j++) {
+      const th = i / 16 * 2 * Math.PI, ph = j / 8 * Math.PI;
+      bonePoint(fk, m, b, c[0] + r[0] * Math.sin(ph) * Math.cos(th), c[1] + r[1] * Math.cos(ph), c[2] + r[2] * Math.sin(ph) * Math.sin(th), PT);
+      f = Math.max(f, PT[2]);
+    }
+  }
+  return f;
+}
+
+test('GK-13: climbing, the chest stays 3 to 6 cm from the bark on average, never in it, and the belly stays out', () => {
+  assert.equal(climbChestTarget(0), -0.02); assert.equal(climbChestTarget(1), -0.07);
+  let mean = 0;
+  for (let i = 0; i < 1000; i++) mean += climbPull(i / 1000, 0.42, 0.63) / 1000;
+  assert.ok(Math.abs(mean - 0.63 / 2) < 1e-3, `mean pull ${mean}`);
+  for (const [age, sex] of [[24, 'male'], [24, 'female'], [16, 'male'], [12, 'female']] as const) for (const seed of [0, 0.5, 1]) {
+    const m = morphOf(age, sex), bark = CLIMB_BARK_Z * m.size;
+    let sum = 0, near = Infinity, belly = Infinity, bob = [Infinity, -Infinity];
+    for (let i = 0; i < 64; i++) {
+      w.bind(pose).reset(); CLIPS.climb(w, ctx({ gaitV2: true, seed, phase: i / 64, speedU: 0.3, stride: 0.55 }));
+      solveFK(pose, m, fk);
+      const gap = bark - torsoFront(m, [B.chest]);
+      sum += gap / 64; near = Math.min(near, gap); belly = Math.min(belly, bark - torsoFront(m, [B.hips, B.spine]));
+      bob[0] = Math.min(bob[0], pose.v[PI.root + 1]); bob[1] = Math.max(bob[1], pose.v[PI.root + 1]);
+    }
+    assert.ok(sum >= 0.03 && sum <= 0.06, `${sex} ${age}, seed ${seed}: mean chest-to-bark ${(sum * 100).toFixed(2)} cm`);
+    assert.ok(near > 0, `${sex} ${age}: the chest comes ${(near * 100).toFixed(2)} cm from the bark at its nearest`);
+    assert.ok(belly > 0, `${sex} ${age}: the belly ${(belly * 100).toFixed(2)} cm from the bark`);
+    assert.ok(Math.abs((bob[1] - bob[0]) / 2 - CLIMB_BOB) < 2e-3, `vertical bob ${(bob[1] - bob[0]) / 2}`);
+  }
+  // Without the C2 gait the climb is the pose of before.
+  w.bind(pose).reset(); CLIPS.climb(w, ctx({ phase: 0.3, speedU: 0.3, stride: 0.55 }));
+  assert.equal(pose.v[PI.root + 2], Math.fround(-0.02)); assert.equal(pose.v[B.hips * 3], Math.fround(-0.25));
+});
+
+test('GK-13: the climb attach weight changes at most 0.2 a frame, over 0.5 s, at any frame rate', () => {
+  const W = new Float64Array(2);
+  for (const hz of [30, 60, 144, 4, 1]) {
+    let a = 0, t = 0, prev = 0, prevE = 0;
+    W[1] = 0;
+    while (a < 1 && t < 5) {
+      stepAttach(W, 1, true, 1 / hz); a = W[1]; t += 1 / hz;
+      assert.ok(a - prev <= ATTACH_MAX_STEP + 1e-12 && a >= prev, `${hz} Hz: step ${a - prev}`);
+      assert.ok(Math.abs(attachEase(a) - prevE) <= 1.5 * ATTACH_MAX_STEP + 1e-12, `${hz} Hz: eased step`);
+      prev = a; prevE = attachEase(a);
+    }
+    assert.equal(a, 1);
+    if (hz >= 30) assert.ok(Math.abs(t - ATTACH_S) <= 1 / hz + 1e-9, `${hz} Hz: attached in ${t} s`);
+    while (a > 0) { stepAttach(W, 1, false, 1 / hz); assert.ok(a - W[1] <= ATTACH_MAX_STEP + 1e-12); a = W[1]; }
+    assert.equal(W[0], 0, 'other slots untouched');
+  }
+  W[0] = 0.4; stepAttach(W, 0, true, 0); assert.equal(W[0], 0.4); stepAttach(W, 0, true, -1); assert.equal(W[0], 0.4);
+  assert.equal(attachEase(0), 0); assert.equal(attachEase(1), 1); assert.equal(attachEase(0.5), 0.5);
+});
+
+/** A branch anchor like vegetation's: a bough along +X tilted 0.2 rad up, radius 0.09, at (2, 9, 1). */
+const boughCtx: Pick<CreatureContext, 'branchAnchor'> = {
+  branchAnchor(_tree: number, _seed: number, out: Vector3, ar?: Vector4, center?: Vector3) {
+    const ax = Math.cos(0.2), ay = Math.sin(0.2);
+    center?.set(2, 9, 1); ar?.set(ax, ay, 0, 0.09); out.set(2, 9.13, 1);
+    return true;
+  },
+};
+const frameValues = (f: ReturnType<typeof branchFrame>) => [...f.center.toArray(), ...f.top.toArray(), ...f.axis.toArray(), ...f.normal.toArray(), ...f.lateral.toArray(), f.yaw, f.pitch, f.axisRadius.w];
+
+test('branchOffset: absent or inactive, the perch frame is untouched bit for bit', () => {
+  const ref = branchFrame(), f = branchFrame(), sc = branchOffsetScratch();
+  readBranch(boughCtx, ref, 4, 11, 0.3, 1, 0, 0);
+  readBranch(boughCtx, f, 4, 11, 0.3, 1, 0, 0);
+  assert.equal(f.valid, true);
+  assert.equal(applyBranchOffset(f, 4, 11, 0.5, undefined, sc), false);
+  assert.deepEqual(frameValues(f), frameValues(ref));
+  // vegetation.ts's own still branch, verbatim: .set() on both outputs (a plain {x, y, z} would throw here).
+  sc.prev.set(0.3, -0.1, 0.2);
+  const still: BranchOffset = (_t, _s, out, _u, _p, tan) => { out.set(0, 0, 0); tan?.set(0, 0, 0); return false; };
+  assert.equal(applyBranchOffset(f, 4, 11, 0.5, still, sc), false);
+  assert.deepEqual(frameValues(f), frameValues(ref));
+  assert.deepEqual(sc.prev.toArray(), [0, 0, 0], 'an inactive branch has no offset to remember');
+  // A non-finite offset is refused the same way.
+  sc.prev.set(0.3, 0, 0);
+  const broken: BranchOffset = (_t, _s, out, _u, prev, tan) => { out.set(prev ? 0 : NaN, 0, 0); tan?.set(0, 0, 0); return true; };
+  assert.equal(applyBranchOffset(f, 4, 11, 0.5, broken, sc), false);
+  assert.deepEqual(frameValues(f), frameValues(ref));
+  assert.deepEqual(sc.prev.toArray(), [0, 0, 0]);
+  // The scratch is real Vector3s, reused.
+  assert.ok(sc.off instanceof Vector3 && sc.prev instanceof Vector3 && sc.tan instanceof Vector3);
+});
+
+test('branchOffset: applied once to the rest centre and the seat, with the axis renormalized and the frame rebuilt', () => {
+  const f = branchFrame(), sc = branchOffsetScratch(), rest = branchFrame();
+  readBranch(boughCtx, rest, 4, 11, 0.3, 1, 0, 0);
+  // Like vegetation.ts: .set() on the outputs, and previous = true answers with last frame's offset (none on the first).
+  let current = 0, previous = 0, frameNo = 0;
+  const sway: BranchOffset = (tree, seed, out, u, prev, tan) => {
+    assert.equal(tree, 4); assert.equal(seed, 11); assert.equal(u, 0.62);
+    if (prev) { previous++; if (frameNo === 0) return false; out.set(0.01, -0.035 + 0.001 * (frameNo - 1), 0.02); return true; }
+    current++;
+    out.set(0.01, -0.035 + 0.001 * frameNo, 0.02); tan?.set(0, -0.03, 0.05);
+    return true;
+  };
+  for (let frame = 0; frame < 3; frame++) {
+    frameNo = frame;
+    readBranch(boughCtx, f, 4, 11, 0.3, 1, 0, 0);       // the rest frame, read every frame
+    assert.equal(applyBranchOffset(f, 4, 11, 0.62, sway, sc), true);
+    assert.equal(current, frame + 1, 'one query for this frame');
+    assert.equal(previous, frame + 1, 'one query for the frame before');
+    assert.deepEqual(sc.prev.toArray(), frame ? [0.01, -0.035 + 0.001 * (frame - 1), 0.02] : [0, 0, 0], 'prev is the environment\'s previous offset');
+    const oy = -0.035 + 0.001 * frame;
+    // Centre moved by exactly the offset, once.
+    assert.ok(Math.abs(f.center.x - (rest.center.x + 0.01)) < 1e-12 && Math.abs(f.center.y - (rest.center.y + oy)) < 1e-12 && Math.abs(f.center.z - (rest.center.z + 0.02)) < 1e-12);
+    // Axis: the rest axis plus the tangent change, unit.
+    const a = new Vector3(rest.axis.x, rest.axis.y - 0.03, rest.axis.z + 0.05).normalize();
+    assert.ok(f.axis.distanceTo(a) < 1e-12 && Math.abs(f.axis.length() - 1) < 1e-12);
+    // Orthonormal frame, normal up-ish, seat r + 0.04 above the moved centre.
+    assert.ok(Math.abs(f.normal.dot(f.axis)) < 1e-12 && Math.abs(f.lateral.dot(f.axis)) < 1e-12 && Math.abs(f.lateral.dot(f.normal)) < 1e-12);
+    assert.ok(Math.abs(f.normal.length() - 1) < 1e-12 && Math.abs(f.lateral.length() - 1) < 1e-12 && f.normal.y > 0.9);
+    assert.ok(f.top.distanceTo(f.center.clone().addScaledVector(f.normal, 0.09 + 0.04)) < 1e-12);
+    // Same handedness as readBranch: lateral = normal × axis.
+    assert.ok(f.lateral.distanceTo(new Vector3().crossVectors(f.normal, f.axis).normalize()) < 1e-12);
+    assert.ok(Math.abs(f.yaw - Math.atan2(f.axis.x, f.axis.z)) < 1e-12 && Math.abs(f.pitch + Math.asin(f.axis.y)) < 1e-12);
+  }
+  // A tangent change that would stand the branch up is refused: the frame stays at rest.
+  const steep: BranchOffset = (_t, _s, out, _u, _p, tan) => { out.set(1, 0, 0); tan?.set(-Math.cos(0.2), 2, 0); return true; };
+  readBranch(boughCtx, f, 4, 11, 0.3, 1, 0, 0);
+  assert.equal(applyBranchOffset(f, 4, 11, 0.5, steep, sc), false);
+  assert.deepEqual(frameValues(f), frameValues(rest));
+});
+
+function allocPerCall(setup: string, n = 1e7): number {
+  const code = `import { PerformanceObserver } from 'node:perf_hooks';\n${setup}\nrun(${n / 5});\nglobalThis.gc(); globalThis.gc();\nlet gcs = 0; const obs = new PerformanceObserver(l => { gcs += l.getEntries().length; }); obs.observe({ entryTypes: ['gc'] });\nconst h0 = process.memoryUsage().heapUsed; run(${n}); const h1 = process.memoryUsage().heapUsed;\nawait new Promise(r => setTimeout(r, 20)); obs.disconnect();\nconsole.log(JSON.stringify({ grow: h1 - h0, gcs }));`;
+  const r = spawnSync(process.execPath, ['--expose-gc', '--max-semi-space-size=1', '--import', 'tsx', '--input-type=module', '-e', code], { encoding: 'utf8', timeout: 120000 });
+  assert.equal(r.status, 0, r.stderr.slice(-2000));
+  const p = JSON.parse(r.stdout.trim().split('\n').pop()!) as { grow: number; gcs: number };
+  return (Math.max(0, p.grow) + p.gcs * 1048576) / n;
+}
+
+test('the climb and branch-offset helpers allocate nothing per call', () => {
+  const HEAD = `const P = await import('./src/render/creatures/perch.ts');
+const v = () => ({ x: 0, y: 0, z: 0 });
+const f = { center: v(), top: v(), axis: v(), normal: v(), lateral: v(), axisRadius: { w: 0.09 }, yaw: 0, pitch: 0 }, sc = P.branchOffsetScratch(), sink = new Float64Array(1), A = new Float64Array(8);
+// Shaped like vegetation.ts's hook: .set() on Vector3s, previous = true answers last frame's offset.
+const hook = (t, s, out, u, prev, tan) => { if (prev) { out.set(0.012, -0.02, 0); return true; } out.set(0.01, -0.02, 0); if (tan) tan.set(0, 0.01, 0); return true; };
+const still = (t, s, out, u, prev, tan) => { out.set(0, 0, 0); if (tan) tan.set(0, 0, 0); return false; };
+function rest() { f.center.x = 2; f.center.y = 9; f.center.z = 1; f.axis.x = 0.98; f.axis.y = 0.2; f.axis.z = 0; }`;
+  // (u is a constant here: a number computed in the loop and handed to a call V8 does not inline is boxed by the caller,
+  // as for any number argument; the function itself must add nothing.)
+  for (const call of ['rest(); P.applyBranchOffset(f, 4, 11, 0.62, hook, sc)', 'P.applyBranchOffset(f, 4, 11, 0.62, still, sc)', 'acc += P.climbPull(s, 0.42, 0.63)', 'acc += P.climbChestTarget(s)', 'P.stepAttach(A, i & 7, (i & 8) === 0, 1 / 60)', 'acc += P.attachEase(s)']) {
+    const per = allocPerCall(`${HEAD}\nfunction run(n) { let acc = 0; for (let i = 0; i < n; i++) { const s = (i % 997) / 997; ${call}; } sink[0] = acc; }`);
+    assert.ok(per < 1, `${call}: ${per.toFixed(3)} B a call`);
+  }
 });

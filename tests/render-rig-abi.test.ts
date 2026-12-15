@@ -149,8 +149,16 @@ test('A10: the environment block of a row is zero when a slot is handed out, new
   const used = new Set(stage.ids.map(id => stage.anim(id).slot));
   assert.equal(used.size, 49);
   for (const slot of used) assert.ok(envOf(slot).every(v => v === 0), `slot ${slot}: untouched by 30 frames of the layer`);
-  // Every texel after the parameter and expression blocks the layer writes today is still zero too (P8..P13, F0..F6).
-  for (const slot of used) assert.ok(rows.subarray(slot * END + ROW.P8 * 4, slot * END + ENV).every(v => v === 0), `slot ${slot}: P8..F6 are zero until their writers land`);
+  // C2-D gaze writes P11 (per-eye gaze angles) and P12.xy (pupil radii in [0.25, 0.60]); P8..P10, P12.zw, P13, F0..F6 stay zero until their writers land.
+  for (const slot of used) {
+    assert.ok(rows.subarray(slot * END + ROW.P8 * 4, slot * END + ROW.P11 * 4).every(v => v === 0), `slot ${slot}: P8..P10 are zero until their writers land`);
+    const p11 = rows.subarray(slot * END + ROW.P11 * 4, slot * END + ROW.P12 * 4);
+    assert.ok(p11.every(v => Number.isFinite(v) && Math.abs(v) <= 1.2), `slot ${slot}: P11 holds finite per-eye gaze angles`);
+    const p12 = rows.subarray(slot * END + ROW.P12 * 4, slot * END + ROW.P13 * 4);
+    assert.ok(p12[0] >= 0.25 - 1e-5 && p12[0] <= 0.60 + 1e-5 && p12[1] >= 0.25 - 1e-5 && p12[1] <= 0.60 + 1e-5, `slot ${slot}: P12.xy pupils in [0.25, 0.60] (${p12[0]}, ${p12[1]})`);
+    assert.equal(p12[2], 0, `slot ${slot}: P12.z is zero`); assert.equal(p12[3], 0, `slot ${slot}: P12.w is zero`);
+    assert.ok(rows.subarray(slot * END + ROW.P13 * 4, slot * END + ENV).every(v => v === 0), `slot ${slot}: P13..F6 are zero until their writers land`);
+  }
   // Stale values in every free slot (as an environment writer might leave behind).
   for (let slot = 0; slot < 160; slot++) if (!used.has(slot)) envOf(slot).fill(9);
   const template = stage.world.chimps[stage.world.chimps.length - 1];

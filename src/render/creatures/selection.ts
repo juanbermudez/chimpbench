@@ -61,7 +61,8 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   // A foreground sound wave passes the depth test even across an opaque
   // torso. Protect the camera's point of focus and the selected body, which
   // can be different animals in a cinematic shot. Keep the rest of the arc.
-  const waveFocus = { value: 0 }, waveBody = { value: new THREE.Vector4() };
+  const waveFocus = { _d: 0, value: 0.5 }, waveBody = { value: new THREE.Vector4() };
+  waveFocus.value = 0;
   if (calls) {
     const mat = calls.material;
     mat.uniforms.uFocusDepth = waveFocus;
@@ -132,10 +133,10 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   // One thin contour and a diffuse falloff toward the feet. Model control
   // changes the accent colour without adding another animated contour.
   const uFace = { value: new THREE.Vector4() }, uTarget = { value: new THREE.Vector4() };
-  const uStrength = { value: 1 };
+  const uStrength = { _d: 0, value: 1.5 }; uStrength.value = 1;
   // uClose: 1 in the close (perspective) view, where the inner glow is cut back so the face and hands lead and only
   // the crisp contour remains; the RTS view keeps the full glow for locating animals (stylization).
-  const uClose = { value: 0 };
+  const uClose = { _d: 0, value: 0.5 }; uClose.value = 0;
   const ringUniforms = { uFace, uPostDof, uStrength, uColor, uModel: { value: 0 }, uModelColor, uClose };
   const ringGeo = own(new THREE.PlaneGeometry(2, 2));
   ringGeo.rotateX(-Math.PI / 2);
@@ -255,99 +256,139 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
   const KIND: Record<string, THREE.Color> = { chimp: new THREE.Color('#f2e6c9'), tree: new THREE.Color('#8fd46b'), water: new THREE.Color('#6cc4ff'), prey: new THREE.Color('#ff7a5c') };
   const KIND_RANK: Record<string, number> = { chimp: 3, prey: 2.5, water: 1.5, tree: 1 };
   const tmpCol = new THREE.Color(), M = new THREE.Matrix4(), P = new THREE.Vector3(), Q = new THREE.Quaternion(), S = new THREE.Vector3();
-  const N = new THREE.Vector3(), NDC = new THREE.Vector3();
+  const N = new THREE.Vector3(), PV = new THREE.Matrix4();
+  const SEL_S = new Float64Array([NaN, NaN, 0]);
   // Community colours for the ground spot, compensated for ACES once per colour (preToneMapped iterates 200×).
   const spotColors = new Map<string, THREE.Color>();
   const displaySpot = new THREE.Color();
   let spotHex = '';
-  let lastPX = Infinity, lastPZ = Infinity, lastH = Infinity;
+  const lastP = new Float64Array([Infinity, Infinity, Infinity]);
   const picked: Memory[] = [];
+  const pickedScore = new Float64Array(MAX_MARKERS);
 
   function face(out: THREE.Vector4, a: Anim, frame: CreatureFrame) {
-    out.set(a.head.x, a.head.y, a.head.z, 1).applyMatrix4(frame.camera.matrixWorldInverse);
+    const me = frame.camera.matrixWorldInverse.elements;
+    const hx = a.head.x, hy = a.head.y, hz = a.head.z;
+    out.x = me[0] * hx + me[4] * hy + me[8] * hz + me[12];
+    out.y = me[1] * hx + me[5] * hy + me[9] * hz + me[13];
+    out.z = me[2] * hx + me[6] * hy + me[10] * hz + me[14];
     out.w = frame.closeView ? 0.15 * a.morph.size * a.morph.headScale : 0;
   }
-  function update(frame: CreatureFrame, anims: Map<number, Anim>, world: World, dt: number) {
+  function update(frame: CreatureFrame, anims: Map<number, Anim>, world: World) {
     const a = frame.selectedId == null ? undefined : anims.get(frame.selectedId);
     const focus = frame.closeView && frame.camera instanceof THREE.PerspectiveCamera ? frame.camera.focus : 0;
+    const camPos = frame.camera.position, camX = camPos.x, camY = camPos.y, camZ = camPos.z;
     // social.update has just repacked both passes' shared instance data. Work
     // from the drawn matrices so a carried/culled animal cannot shift the indices.
     if (discs && (frame.closeView || a)) {
       const alpha = discs.geometry.getAttribute('aDisc'), disc = alpha.array as Float32Array, stride = alpha.itemSize;
-      const cam = frame.camera.position;
-      for (let i = 0; i < discs.count; i++) {
-        P.setFromMatrixPosition(M.fromArray(discs.instanceMatrix.array, 16 * i));
+      const mArr = discs.instanceMatrix.array as Float32Array;
+      const aMatch = !!a && !a.carry && a.fade < 0.9;
+      let abx = 0, abz = 0;
+      if (aMatch) { abx = Math.fround(a!.bx); abz = Math.fround(a!.bz); }
+      let e0 = 0, e1 = 0, e3 = 0, e4 = 0, e5 = 0, e7 = 0, e8 = 0, e9 = 0, e11 = 0, e12 = 0, e13 = 0, e15 = 1;
+      if (focus > 0) {
+        PV.multiplyMatrices(frame.camera.projectionMatrix, frame.camera.matrixWorldInverse);
+        const pe = PV.elements;
+        e0 = pe[0]; e1 = pe[1]; e3 = pe[3]; e4 = pe[4]; e5 = pe[5]; e7 = pe[7];
+        e8 = pe[8]; e9 = pe[9]; e11 = pe[11]; e12 = pe[12]; e13 = pe[13]; e15 = pe[15];
+      }
+      const nDisc = discs.count;
+      for (let i = 0; i < nDisc; i++) {
+        const mo = i * 16, px = mArr[mo + 12], py = mArr[mo + 13], pz = mArr[mo + 14];
         // The selected animal already has the primary ring. Compare in the
         // Float32 precision of the shared social instance buffer.
-        if (a && !a.carry && a.fade < 0.9 && P.x === Math.fround(a.bx) && P.z === Math.fround(a.bz)) {
-          alpha.setX(i, 0);
+        if (aMatch && px === abx && pz === abz) {
+          disc[i * stride] = 0;
         } else if (focus > 0) {
-          // Out-of-focus discs recede on both sides of the focal plane: strongly behind it, and in front of it as
-          // they come toward the lens, a little more at the frame's edge. Discs at the focus keep their alpha.
-          // The smoothsteps are written out: this loop runs per disc per frame, and a double passed to or returned from a
-          // call V8 does not inline is boxed (allocated).
-          const dx = P.x - cam.x, dy = P.y - cam.y, dz = P.z - cam.z, distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-          // Behind: smoothstep(1.5, 10) past the focus. In front, by the share of the focus distance: a disc within a
-          // quarter of it is all but gone (1 − smoothstep(0.25, 0.7) of it).
-          let t = Math.min(1, Math.max(0, (distance - focus - 1.5) / 8.5));
+          const dx = px - camX, dy = py - camY, dz = pz - camZ, distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          let t = (distance - focus - 1.5) / 8.5; if (t < 0) t = 0; else if (t > 1) t = 1;
           const far = t * t * (3 - 2 * t);
-          t = Math.min(1, Math.max(0, (distance - 0.25 * focus) / (0.45 * focus)));
+          t = (distance - 0.25 * focus) / (0.45 * focus); if (t < 0) t = 0; else if (t > 1) t = 1;
           const near = 1 - t * t * (3 - 2 * t);
-          NDC.copy(P).project(frame.camera);
-          t = Math.min(1, Math.max(0, (Math.max(Math.abs(NDC.x), Math.abs(NDC.y)) - 0.5) / 0.45));
+          const iw = 1 / (e3 * px + e7 * py + e11 * pz + e15);
+          const ndx = (e0 * px + e4 * py + e8 * pz + e12) * iw, ndy = (e1 * px + e5 * py + e9 * pz + e13) * iw;
+          const ax = ndx < 0 ? -ndx : ndx, ay = ndy < 0 ? -ndy : ndy;
+          t = ((ax > ay ? ax : ay) - 0.5) / 0.45; if (t < 0) t = 0; else if (t > 1) t = 1;
           const edge = t * t * (3 - 2 * t);
-          disc[i * stride] *= (1 - 0.8 * far) * (1 - 0.7 * near) * (1 - 0.3 * edge * Math.max(far, near));
+          disc[i * stride] *= (1 - 0.8 * far) * (1 - 0.7 * near) * (1 - 0.3 * edge * (far > near ? far : near));
         }
       }
     }
     // Large, additive call waves can sweep across the whole shot. Keep the
     // near-source cue and let it recede as it expands. FX repacks each tick.
-    waveFocus.value = focus;
+    if (waveFocus.value !== focus) waveFocus.value = focus;
     if (calls && focus > 0) {
       const body = waveBody.value;
       body.w = 0;
       if (a) {
-        body.set((a.bx + a.head.x) / 2, (a.by + a.head.y) / 2, (a.bz + a.head.z) / 2, 1);
-        body.applyMatrix4(frame.camera.matrixWorldInverse);
+        const me = frame.camera.matrixWorldInverse.elements;
+        const bx = (a.bx + a.head.x) * 0.5, by = (a.by + a.head.y) * 0.5, bz = (a.bz + a.head.z) * 0.5;
+        body.x = me[0] * bx + me[4] * by + me[8] * bz + me[12];
+        body.y = me[1] * bx + me[5] * by + me[9] * bz + me[13];
+        body.z = me[2] * bx + me[6] * by + me[10] * bz + me[14];
         body.w = a.morph.size;
       }
-      const geo = calls.geometry, rings = geo.getAttribute('aRing'), style = geo.getAttribute('aStyle');
-      for (let i = 0; i < geo.instanceCount; i++) {
-        P.fromBufferAttribute(rings, i);
-        const distance = P.distanceTo(frame.camera.position);
-        const size = rings.getW(i) / Math.max(distance, 0.1);
-        const attenuation = 1 - 0.72 * Math.max(smoothstep(0.09, 0.3, size), smoothstep(2, 14, distance - focus));
+      const geo = calls.geometry, rings = geo.getAttribute('aRing').array as Float32Array, style = geo.getAttribute('aStyle').array as Float32Array;
+      const ic = geo.instanceCount, postDof = uPostDof.value;
+      for (let i = 0; i < ic; i++) {
+        const o = i * 4, dx = rings[o] - camX, dy = rings[o + 1] - camY, dz = rings[o + 2] - camZ;
+        const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const size = rings[o + 3] / (distance > 0.1 ? distance : 0.1);
+        let t0 = (size - 0.09) / 0.21; if (t0 < 0) t0 = 0; else if (t0 > 1) t0 = 1;
+        const s0 = t0 * t0 * (3 - 2 * t0);
+        let t1 = (distance - focus - 2) / 12; if (t1 < 0) t1 = 0; else if (t1 > 1) t1 = 1;
+        const s1 = t1 * t1 * (3 - 2 * t1);
+        const attenuation = 1 - 0.72 * (s0 > s1 ? s0 : s1);
         // The additive shader multiplies RGB by alpha before source-alpha blending.
-        style.setY(i, style.getY(i) * (uPostDof.value ? Math.sqrt(attenuation) : attenuation));
+        style[o + 1] *= postDof ? Math.sqrt(attenuation) : attenuation;
       }
     }
     group.visible = accents.visible = !!a && a.fade < 0.9;
     if (!a) return;
-    uStrength.value = focus > 0 ? 1 - 0.65 * smoothstep(2, 12, a.head.distanceTo(frame.camera.position) - focus) : 1;
+    let strength = 1;
+    if (focus > 0) {
+      const dx = a.head.x - camX, dy = a.head.y - camY, dz = a.head.z - camZ;
+      let t = (Math.sqrt(dx * dx + dy * dy + dz * dz) - focus - 2) / 10; if (t < 0) t = 0; else if (t > 1) t = 1;
+      strength = 1 - 0.65 * t * t * (3 - 2 * t);
+    }
     // Close up in dusk and night light the display-referred gold outshines a dark face: dim it with the daylight there.
     // The RTS locator (night and storm overviews) keeps full strength.
-    uClose.value = frame.closeView ? 1 : 0;
-    if (frame.closeView) uStrength.value *= 0.72 + 0.28 * clamp(frame.daylight, 0, 1);
+    const closeV = frame.closeView ? 1 : 0;
+    if (uClose.value !== closeV) uClose.value = closeV;
+    if (frame.closeView) {
+      const dl = frame.daylight < 0 ? 0 : frame.daylight > 1 ? 1 : frame.daylight;
+      strength *= 0.72 + 0.28 * dl;
+    }
+    if (uStrength.value !== strength) uStrength.value = strength;
     const s = a.morph.size;
-    const groundY = ctx.groundHeight(a.bx, a.bz);
+    let groundY: number;
+    if (a.elevated <= 0.5 && a.cc && a.cc.epoch >= 0) groundY = a.planeG;
+    else if (a.bx === SEL_S[0] && a.bz === SEL_S[1]) groundY = SEL_S[2];
+    else { SEL_S[0] = a.bx; SEL_S[1] = a.bz; groundY = SEL_S[2] = ctx.groundHeight(a.bx, a.bz); }
     const baseY = a.elevated > 0.5 || a.carry ? a.by : groundY;
-    const upp = s / Math.max(1, a.px);
+    const pxSafe = a.px > 1 ? a.px : 1, upp = s / pxSafe;
     // Scale with the stance up close, retaining a legible minimum at RTS distance.
-    const r = Math.max(0.41 * s, 0.35, 12 * upp);
-    ring.position.set(a.bx, baseY + 0.05, a.bz); ring.scale.setScalar(r);
+    const r0 = 0.41 * s > 0.35 ? 0.41 * s : 0.35, r1 = 12 * upp, r = r0 > r1 ? r0 : r1;
+    ring.position.x = a.bx; ring.position.y = baseY + 0.05; ring.position.z = a.bz;
+    ring.scale.x = r; ring.scale.y = r; ring.scale.z = r;
     face(uFace.value, a, frame);
     // Gold for an animal the decision loop asks about; none while the rules decide for everyone (policy off, stage W4).
     ringUniforms.uModel.value = a.chimp.controller === 'model' && world.modelPolicy.mode !== 'off' ? 1 : 0;
     // Tether to the current target chimp.
     const target = a.chimp.targetId >= 0 ? anims.get(a.chimp.targetId) : undefined;
-    if (target && target !== a && hyp2(target.x - a.x, target.z - a.z) > 0.8 * s) {
+    const tdx = target ? target.x - a.x : 0, tdz = target ? target.z - a.z : 0;
+    const tdist = target ? Math.sqrt(tdx * tdx + tdz * tdz) : 0;
+    if (target && target !== a && tdist > 0.8 * s) {
       face(uTarget.value, target, frame);
-      const n = 24;
+      const n = 24, lift = 0.15 * tdist < 3 ? 0.15 * tdist : 3;
+      const ahx = a.head.x, ahy = a.head.y, ahz = a.head.z;
+      const thx = target.head.x - ahx, thy = target.head.y - ahy, thz = target.head.z - ahz;
       for (let i = 0; i < n; i++) {
         const t = i / (n - 1);
-        const x = a.head.x + (target.head.x - a.head.x) * t, z = a.head.z + (target.head.z - a.head.z) * t;
-        const y = a.head.y + (target.head.y - a.head.y) * t + Math.sin(Math.PI * t) * Math.min(3, 0.15 * hyp2(target.x - a.x, target.z - a.z));
-        tetherPos[i * 3] = x; tetherPos[i * 3 + 1] = y; tetherPos[i * 3 + 2] = z;
+        tetherPos[i * 3] = ahx + thx * t;
+        tetherPos[i * 3 + 1] = ahy + thy * t + Math.sin(Math.PI * t) * lift;
+        tetherPos[i * 3 + 2] = ahz + thz * t;
       }
       tetherGeo.setDrawRange(0, n);
       tetherGeo.attributes.position.needsUpdate = true;
@@ -379,8 +420,8 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
       spot.position.set(a.bx, groundY + 0.2, a.bz); spot.scale.setScalar(r);   // the selection ring's screen-size floor
     }
     // Rebuild the fan only when the animal moved or turned.
-    if (hyp2(a.bx - lastPX, a.bz - lastPZ) > 0.3 || Math.abs(a.heading - lastH) > 0.05) {
-      lastPX = a.bx; lastPZ = a.bz; lastH = a.heading;
+    if (hyp2(a.bx - lastP[0], a.bz - lastP[1]) > 0.3 || Math.abs(a.heading - lastP[2]) > 0.05) {
+      lastP[0] = a.bx; lastP[1] = a.bz; lastP[2] = a.heading;
       for (let rr = 0; rr <= FAN_RINGS; rr++) for (let sg = 0; sg < cols; sg++) {
         const ang = a.heading - FAN_HALF + sg / FAN_SEG * FAN_HALF * 2, rad = rr / FAN_RINGS * PERCEPTION_RADIUS;
         const x = a.bx + Math.sin(ang) * rad, z = a.bz + Math.cos(ang) * rad;
@@ -389,16 +430,44 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
       }
       fanGeo.attributes.position.needsUpdate = true;
     }
-    // Most salient memories: recent, and chimps/prey above trees.
+    // Most salient memories: recent, and chimps/prey above trees (zero-allocation top-K selection).
     picked.length = 0;
-    const mem = a.chimp.memory ?? [];
-    // Animals already in plain view nearby are their own marker; mark what is remembered but not seen.
-    const scored = mem.filter(m => m.position && world.time - m.seenAt < 6 && !(m.kind === 'chimp' && anims.get(m.entityId)?.visible && hyp2((anims.get(m.entityId)?.bx ?? 1e9) - a.bx, (anims.get(m.entityId)?.bz ?? 1e9) - a.bz) < 12))
-      .map(m => ({ m, score: (KIND_RANK[m.kind] ?? 1) * (1.2 - clamp((world.time - m.seenAt) / 6, 0, 1)) }))
-      .sort((p, q) => q.score - p.score);
-    for (let i = 0; i < scored.length && picked.length < MAX_MARKERS; i++) picked.push(scored[i].m);
+    const mem = a.chimp.memory;
+    const memLen = mem ? mem.length : 0;
+    for (let i = 0; i < memLen; i++) {
+      const m = mem[i];
+      const ageH = world.time - m.seenAt;
+      if (!m.position || ageH >= 6) continue;
+      if (m.kind === 'chimp') {
+        const other = anims.get(m.entityId);
+        if (other && other.visible) {
+          const dx = other.bx - a.bx, dz = other.bz - a.bz;
+          if (dx * dx + dz * dz < 144) continue;
+        }
+      }
+      const ageF = ageH <= 0 ? 0 : ageH >= 6 ? 1 : ageH / 6;
+      const sc = (KIND_RANK[m.kind] ?? 1) * (1.2 - ageF);
+      // Insertion into top MAX_MARKERS descending.
+      let pos = picked.length;
+      if (pos < MAX_MARKERS) {
+        picked.push(m);
+        pickedScore[pos] = sc;
+      } else if (sc > pickedScore[MAX_MARKERS - 1]) {
+        pos = MAX_MARKERS - 1;
+        picked[pos] = m;
+        pickedScore[pos] = sc;
+      } else {
+        continue;
+      }
+      while (pos > 0 && pickedScore[pos] > pickedScore[pos - 1]) {
+        const ts = pickedScore[pos - 1]; pickedScore[pos - 1] = pickedScore[pos]; pickedScore[pos] = ts;
+        const tm = picked[pos - 1]; picked[pos - 1] = picked[pos]; picked[pos] = tm;
+        pos--;
+      }
+    }
     let n = 0;
-    for (const m of picked) {
+    for (let pi = 0; pi < picked.length; pi++) {
+      const m = picked[pi];
       let col = KIND[m.kind] ?? KIND.chimp;
       let tx = m.position[0], tz = m.position[2], ty = ctx.groundHeight(tx, tz) + 1.2;
       if (m.kind === 'chimp') {
@@ -412,8 +481,17 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
       markers.setMatrixAt(n, M);
       markers.setColorAt(n, tmpCol.copy(col).multiplyScalar(1 - age * 0.5));
       const alpha = (1 - age * 0.7) * (n < LINE_MARKERS ? 0.7 : 0);
-      memPos.set([a.head.x, a.head.y, a.head.z, tx, ty, tz, tx, ty, tz, tx, ctx.groundHeight(tx, tz) + 0.2, tz], n * 12);
-      memCol.set([col.r, col.g, col.b, alpha * 0.25, col.r, col.g, col.b, alpha, col.r, col.g, col.b, 0.5, col.r, col.g, col.b, 0.15], n * 16);
+      const po = n * 12, co = n * 16;
+      const gy = ctx.groundHeight(tx, tz) + 0.2;
+      memPos[po] = a.head.x; memPos[po + 1] = a.head.y; memPos[po + 2] = a.head.z;
+      memPos[po + 3] = tx; memPos[po + 4] = ty; memPos[po + 5] = tz;
+      memPos[po + 6] = tx; memPos[po + 7] = ty; memPos[po + 8] = tz;
+      memPos[po + 9] = tx; memPos[po + 10] = gy; memPos[po + 11] = tz;
+      const cr = col.r, cg = col.g, cb = col.b;
+      memCol[co] = cr; memCol[co + 1] = cg; memCol[co + 2] = cb; memCol[co + 3] = alpha * 0.25;
+      memCol[co + 4] = cr; memCol[co + 5] = cg; memCol[co + 6] = cb; memCol[co + 7] = alpha;
+      memCol[co + 8] = cr; memCol[co + 9] = cg; memCol[co + 10] = cb; memCol[co + 11] = 0.5;
+      memCol[co + 12] = cr; memCol[co + 13] = cg; memCol[co + 14] = cb; memCol[co + 15] = 0.15;
       n++;
     }
     markers.count = n;
@@ -421,7 +499,6 @@ export function createSelection(parent: THREE.Object3D, ctx: Pick<CreatureContex
     if (markers.instanceColor) markers.instanceColor.needsUpdate = true;
     memGeo.setDrawRange(0, n * 4);
     memGeo.attributes.position.needsUpdate = true; memGeo.attributes.color.needsUpdate = true;
-    void dt;
   }
   return {
     update, setOverlayPass, renderOverlay,

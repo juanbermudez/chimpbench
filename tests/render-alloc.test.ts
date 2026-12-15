@@ -22,23 +22,57 @@ test('GP-1 (rig): solving, probing and skinning 49 skeletons for 10,000 frames a
   assert.ok(p.newSpaceGrowth <= 64 * 1024, `new space grew ${p.newSpaceGrowth} B (at most 64 KiB; an average of 6.5 B a frame would fail)`);
 });
 
-test('GP-1 (layer) is not met yet: the whole update still allocates, and may not allocate more than it does now', () => {
-  // The gate is zero collections and at most 64 KiB over 10,000 updates of 49 animals. The layer is not there: with
-  // the rig's kernels clean it allocates about 145 KiB a frame (480 KiB before ABI v2, same probe, same stage). What
-  // is left is numbers boxed on their way through calls V8 does not inline, in this order of size: the path sampler
-  // (motion.ts sampleSmooth), labels.ts, creatures.ts (updateMotion, plantContacts, evaluatePose, update), the
-  // terrain callback's return value, util.ts hash01, social.ts, the clips in poses.ts, secondary.ts and idle.ts.
-  // Clearing them means array-based signatures across those modules; until then this ceiling only ever goes down.
-  //
-  // With the new space fixed at 1 MiB each collection stands for about 1 MiB allocated, so collections times that
-  // size over the frames is the allocation rate.
-  const CEILING = 190 * 1024;
-  const p = probe(['--min-semi-space-size=1', '--max-semi-space-size=1'], ['3000', '2000']);
-  assert.equal(p.what, 'layer'); assert.equal(p.animals, 49);
+test('GP-1 (layer): 10,000 paired Phase A (collectSupports) + Phase B (update) frames on 49 animals allocate nothing', () => {
+  // Run both Phase A (collectSupports) and Phase B (update) in an isolated child process with --expose-gc so
+  // the test runner's own allocations are excluded: 3,000 warm-up frames, forced collection, then 10,000 measured
+  // paired frames with zero collections and <= 64 KiB new-space growth. Phase A runs immediately before Phase B
+  // after creature-stage advances its world and clock (matching EnvPasses phase order).
+  const script = `
+    import { PerformanceObserver, performance } from 'node:perf_hooks';
+    import v8 from 'node:v8';
+    import { createStage } from './tests/helpers/creature-stage.ts';
+    const collect = globalThis.gc;
+    if (!collect) throw new Error('needs --expose-gc');
+    const newSpace = () => {
+      const s = v8.getHeapSpaceStatistics();
+      for (let i = 0; i < s.length; i++) if (s[i].space_name === 'new_space') return s[i].space_used_size;
+      return -1;
+    };
+    const gcs = [];
+    const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) gcs.push(e.startTime); });
+    obs.observe({ entryTypes: ['gc'] });
+    const stage = createStage();
+    await stage.ready();
+    const rawUpdate = stage.layer.update;
+    stage.layer.update = (f) => { stage.layer.collectSupports(f); rawUpdate(f); };
+    for (let f = 0; f < 3000; f++) stage.step(1 / 60);
+    const clips = new Set();
+    for (const id of stage.ids) clips.add(stage.anim(id).clip);
+    const serialBefore = stage.layer.kinetic.loads.serial;
+    collect(); collect();
+    const p0 = newSpace(), p1 = newSpace(), overhead = p1 - p0;
+    const before = newSpace(), t0 = performance.now();
+    for (let f = 0; f < 10000; f++) stage.step(1 / 60);
+    const t1 = performance.now(), after = newSpace();
+    const serialAfter = stage.layer.kinetic.loads.serial;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    obs.disconnect();
+    const during = gcs.filter(t => t >= t0 && t <= t1);
+    process.stdout.write(JSON.stringify({
+      what: 'layer', animals: stage.ids.length, clips: [...clips].sort(), warm: 3000, frames: 10000,
+      serialDelta: serialAfter - serialBefore,
+      gc: during.length, newSpaceGrowth: after - before - overhead, overhead,
+      allocatedPerFrame: Math.max(0, after - before - overhead) / 10000, msPerFrame: (t1 - t0) / 10000,
+    }) + '\\n');
+    stage.dispose();
+  `;
+  const r = spawnSync(process.execPath, ['--expose-gc', '--import', 'tsx', '--input-type=module', '-e', script], { encoding: 'utf8', timeout: 300000 });
+  assert.equal(r.status, 0, r.stderr.slice(-2000));
+  const p = JSON.parse(r.stdout.trim().split('\n').pop()!) as Probe & { serialDelta: number };
+  assert.equal(p.what, 'layer'); assert.equal(p.animals, 49); assert.equal(p.frames, 10000);
+  assert.equal(p.serialDelta, 10000, `Phase A collectSupports ran on all 10,000 measured frames (delta=${p.serialDelta})`);
   for (const clip of ['walk', 'climb', 'groom', 'carryDorsal']) assert.ok(p.clips.includes(clip), `${clip} on stage: ${p.clips.join(', ')}`);
   assert.ok(p.clips.some(c => c === 'display' || c === 'swagger' || c === 'pantHoot'), `a display on stage: ${p.clips.join(', ')}`);
-  assert.ok(p.room > 900 * 1024 && p.room < 1100 * 1024, `new space of ${p.room} B`);
-  assert.ok(p.allocatedPerFrame <= CEILING, `${Math.round(p.allocatedPerFrame)} B allocated per frame (${p.gc} collections in ${p.frames} frames), over the ceiling of ${CEILING}`);
-  // When this starts to fail the layer has reached the gate: replace this test with the rig test's two assertions.
-  assert.ok(p.gc > 0, 'the layer now allocates nothing: assert the gate itself (0 collections, 64 KiB) instead of the ceiling');
+  assert.equal(p.gc, 0, `${p.gc} garbage collections in 10,000 paired Phase A+B frames`);
+  assert.ok(p.newSpaceGrowth <= 64 * 1024, `new space grew ${p.newSpaceGrowth} B in 10,000 paired Phase A+B frames (at most 64 KiB)`);
 });

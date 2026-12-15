@@ -5,58 +5,104 @@
 // Reads World; never writes it.
 import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
-import { buildChimpGeometry } from './creatures/body';
+import { buildChimpGeometry, chimpField } from './creatures/body';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
 import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
 import { PORTRAIT_LAYER, type PortraitSubject } from './creatures/portrait';
 import {
   B, LIMB, PI, OFFSET, POSE_SIZE, ROW, ROW_TEXELS, boneWorldAt, computeMorph, copyPose, createFK, createMorph, createPose,
-  beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPointTo, quat, solveFK, solveLimbs, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
+  createBendHint, GRASP_IN, graspSupport, lowestPointTo, solveFK, solveLimbs, solveTrunk, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
-import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
+import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_LAP, PROP, Pw, callOverAt, cradle, cradleFor, groomeePostureAt, groomerRole, vocalOverlayAt, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
-import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
+import { linearRGB, mixRGB, preToneMapped, vividColor } from './creatures/util';
 import { LIMB_TIP, createProps } from './creatures/props';
 import { createSelection } from './creatures/selection';
-import { createCues, collectCues, stepRoll, createSocial } from './creatures/social';
+import { createCues, collectCuesAt, stepRollAt, createSocial } from './creatures/social';
 import { createLabels } from './creatures/labels';
 import { nearestOnScreen } from './creatures/pick';
 import { createFX } from './creatures/fx';
 import { createNests } from './creatures/nests';
 import { createRemains } from './creatures/remains';
 import { createPrey } from './creatures/prey';
-import { perfEnd, perfNow } from '../perf';
-import { TICK_HOURS, advancePlayback, createPlayback, createTrack, pushSample, relocationJump2, type Track } from './creatures/playback';
-import { ABOUT_MAX_RATE, BODY_SIGN, PATH_MOVING_MPS, Way, actChanged, movingMps, createActTrack, pushAct, readBody, readDrawn, startUnseen, type ActTrack, type BodyState, type DrawnAct } from './creatures/drawn';
+import { perf, perfEnd, perfNow } from '../perf';
+import { HIST, TICK_HOURS, createPlayback, createTrack, relocationJump2, type Track } from './creatures/playback';
+import { ABOUT_MAX_RATE, ABOUT_TICKS, ARRIVED_M, BODY_SIGN, PATH_MOVING_MPS, SHUFFLE_SHARE, SKIP_TICKS, Way, actChanged, movingMps, createActTrack, pushAct, startUnseen, type ActTrack, type BodyState, type DrawnAct } from './creatures/drawn';
 import {
   DEPART_RADIUS_M, DEPART_WINDOW_TICKS, GONE_EPS, Gaze, Phase, THINK_SCAN_S, beatPhase, createBeat, deliberating, departFirst, departFollowers, departNearestFollower, departRank, firstMove,
   LATE_MAX_TICKS, gazeFor, lateTarget, ownsStep, staggerGap,
   realSeconds, restedBefore, runnerUp, startTime, stepLate, type Beat,
 } from './creatures/beat';
 import { Posture, intention, postureOf } from './creatures/intention';
-import { Lie, SCRATCH_BELLY, SCRATCH_CUT_MOVING_S, SCRATCH_CUT_S, createIdleCtx, handHolds, idleFace, idleOverlay, lieOf, mayScratch, scratchReach, scratchRelease, scratchWrist, seatIdles } from './creatures/idle';
-import { LID_MAX, bellyUnder, bodyChannels, coatUnder, coatValue, createChannels, type BodyChannels } from './creatures/bodystate';
+import { BR, GC, GROOM_CONTACT, SCRATCH_BELLY, SCRATCH_CUT_MOVING_S, SCRATCH_CUT_S, createBreath, createIdleCtx, groomContactPrims, groomPlace, handHolds, idleFace, idleOverlay, mayScratch, scratchWristAt, seatIdles, stepBreath, writeBreathAt } from './creatures/idle';
+import { LID_MAX, RIDER_COAT, bodyChannels, createChannels, type BodyChannels } from './creatures/bodystate';
 import { bodyStateOf } from '../simulation';
 import { paramsOf } from '../sim/params';
-import { sampleSmooth } from './creatures/motion';
-import { GAITS, Regime, advancePhase, createLock, limbPhase, resetLock, solveClimb, solveGait, stepLock, type ContactLock, type GaitSolve } from './creatures/gait';
-import { clipHeld, movingK, referenceRate, smallMapPace } from './creatures/pace';
+import { sampleSmoothAt } from './creatures/motion';
+import { GAITS, RELEASE_TAU, Regime, advancePhaseAt, createLock, replanSwingAt, resetLock, solveClimbAt, solveGaitAt, stepAccelPitchAt, stepLockAt, type ContactLock, type GaitSolve } from './creatures/gait';
+import { referenceRate, smallMapPace } from './creatures/pace';
 import {
-  BLINK_SLOW, IDLE, SCRATCH, applyInertia, blinkAt, createAttention, createBlink, createIdle, createInertia, headLook, idleBit, idleCancel, idleLean, idleRate, idleSpend, idleStep,
-  chestDriver, createHeadLag, stepHeadLag, riderEnvelope, constrainRider,
-  scanAngles, selectAttention, springStep, startInertia, type AttnCand, type Attention, type Blink, type Idle, type Inertia,
+  BLINK_SLOW, IDLE, SCRATCH, applyInertiaAt, blinkAtArr, createAttention, createBlink, createEarFlick, createIdle, createInertia, idleBit, idleCancel, idleLeanAt, idleSpend, idleStepAt,
+  chestDriver, createHeadLag, stepHeadLagAt, riderEnvelope, constrainRider,
+  scanAngles, selectAttentionAt, springStepAt, startInertiaAt, type AttnCand, type Attention, type Blink, type Idle, type Inertia,
 } from './creatures/secondary';
 import { POINT, type PoseSnapshot } from './env/camera-rules';
 import type { KeepCandidate } from './env/occluders';
+import type { LimbInfo, SupportLoads } from './env/env-contract';
 import { createTreeIndex, type TreeIndex } from './creatures/tree-index';
-import { CROWN_JUMP_M, NEST_BUILD_S, PERCH, boughStem, crownTurn, clamberSpeed, clambering, crownStep, nestArrive, nestProgress, nestTurnReset, nestTurnState, nestTurnStep, pairReach, perchBout, perchLies, perchPosture, seatAllowed, seatGroups, slewHeading, trunkBound, type NestTurnState, type SeatPairs } from './creatures/perch';
-import { endHeard, heardTakesHead, holding, listening } from './creatures/heard';
+import { CROWN_JUMP_M, NEST_BUILD_S, PERCH, applyBranchOffset, attachEase, boughStem, branchOffsetScratch, clamberSpeedAt, crownStepAt, nestArrive, nestProgress, nestTurnReset, nestTurnState, nestTurnStep, pairReach, perchBout, perchLies, perchPosture, seatAllowed, seatGroups, slewHeading, stepAttachAt, type BranchOffset, type BranchOffsetScratch, type NestTurnState, type SeatPairs } from './creatures/perch';
+import { endHeard, heardTakesHead, listening } from './creatures/heard';
 import {
   Listen, PatrolCode, RELEASE_BRISTLE_TAU, RELEASE_DRUM_REACH, RELEASE_WINDOW_H, backSide, createFileCue, createPatrolLook, fileCue, listenVariant,
   patrolClip, patrolLook, patrolTension, phasedParties, stepLeg, type PatrolClip,
 } from './creatures/patrol';
-import { hyp2, hyp3 } from './fastmath';
+import { G, createGirdle, resetGirdle, shoulderRhythmAt, springAt, type GirdleState } from './creatures/girdle';
+import {
+  CS, CS_STRIDE, FRAME, GIRDLE_OUT, HL_GIRDLE, NORMAL_MAX, PLANE_OUT, PLANT, REACH, applyGirdleSolve, beginContactFrame, clearContacts,
+  createContactCache, createContactSurface, liftOff, plantLimb, predictTouchdown, reachCheck, supportPlane, twoGirdle,
+  type ContactCache, type ContactSurface, type GroundQueries,
+} from './creatures/contact';
+import { applyRotInertiaEuler, clearRotInertia, createRotInertia, rotActive, startRotInertiaAt, stepRotInertiaAt, type RotInertia } from './creatures/rotinert';
+import { clingRootAt, createCling, furTargetAt, resetCling, stepClingAt } from './creatures/cling';
+import { createLand, leapNeeded, leapPoint, startLanding, stepLandingAt } from './creatures/leap';
+import { GB, GE, GI, createGaze, resetGaze, stepGazeBody, stepGazeEyes, writeGaze, type Gaze as GazeState } from './creatures/gaze';
+import {
+  EVENT, NO_LIMB, beginLoads, beginSnapshot, commitSlotWake, createKineticBank, createRowInput, createSnapshotInput, createSupportInput,
+  emitEventBursts, emitWakes, emitWater, finishSnapshot, publishRow, publishSupport, type KineticBank,
+} from './creatures/kinetic';
+
+const K_PI_ROOT = PI.root, K_PI_IK = PI.ik, K_PI_CONTACT = PI.contact, K_PI_GROUND = PI.ground;
+const K_PI_MOUTH = PI.mouth, K_PI_FUNNEL = PI.funnel, K_PI_GRIN = PI.grin, K_PI_COVER = PI.upperTeethCover;
+const K_PI_BRISTLE = PI.bristle, K_PI_EYES = PI.eyes, K_PI_LOOK = PI.look, K_PI_BROW = PI.brow, K_PI_PRESS = PI.press;
+const K_ROW_TEXELS = ROW_TEXELS, K_POSE_SIZE = POSE_SIZE;
+const K_ROW_P0 = ROW.P0, K_ROW_P1 = ROW.P1, K_ROW_P2 = ROW.P2, K_ROW_P3 = ROW.P3, K_ROW_P4 = ROW.P4, K_ROW_P5 = ROW.P5, K_ROW_P6 = ROW.P6;
+const K_B_HIPS = B.hips, K_B_SPINE = B.spine, K_B_CHEST = B.chest, K_B_NECK = B.neck, K_B_HEAD = B.head;
+const K_B_JAW = B.jaw, K_B_LIPU = B.lipU, K_B_LIPL = B.lipL, K_B_BROW = B.brow;
+const K_HIST = HIST, K_TICK_HOURS = TICK_HOURS, K_SKIP_TICKS = SKIP_TICKS, K_SHUFFLE_SHARE = SHUFFLE_SHARE;
+const K_ABOUT_MAX_RATE = ABOUT_MAX_RATE, K_ABOUT_TICKS = ABOUT_TICKS, K_ARRIVED_M = ARRIVED_M;
+const K_BLINK_SLOW = BLINK_SLOW, K_LID_MAX = LID_MAX, K_RIDER_COAT = RIDER_COAT;
+const K_NORMAL_MAX = NORMAL_MAX, K_CS_STRIDE = CS_STRIDE, K_RELEASE_BRISTLE_TAU = RELEASE_BRISTLE_TAU;
+const K_LOD_FADE = 0.25, K_HERO_ENTER_PX = 420, K_HERO_EXIT_PX = 380, K_HERO_STEAL = 1.25, K_HERO_STEAL_S = 0.5;
+
+function _clamp(x: number, a: number, b: number): number { return x < a ? a : x > b ? b : x; }
+function _smoothstep(a: number, b: number, x: number): number { const t = _clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function _damp(c: number, t: number, r: number, dt: number): number { return c + (t - c) * (1 - Math.exp(-r * dt)); }
+function _hash01(id: number, salt = 0): number {
+  let h = Math.imul((id | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(salt + 0x632be5ab, 0xc2b2ae35);
+  h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+  return (h >>> 0) / 4294967296;
+}
+function _hyp2(x: number, y: number): number { return Math.sqrt(x * x + y * y); }
+function _hyp3(x: number, y: number, z: number): number { return Math.sqrt(x * x + y * y + z * z); }
+const ROT_IN = new Float64Array(3);
+function _rotQ(q: Float32Array, out: Float32Array, o: number): void {
+  const qx = q[0], qy = q[1], qz = q[2], qw = q[3], vx = ROT_IN[0], vy = ROT_IN[1], vz = ROT_IN[2];
+  const tx = 2 * (qy * vz - qz * vy), ty = 2 * (qz * vx - qx * vz), tz = 2 * (qx * vy - qy * vx);
+  out[o] = vx + qw * tx + qy * tz - qz * ty;
+  out[o + 1] = vy + qw * ty + qz * tx - qx * tz;
+  out[o + 2] = vz + qw * tz + qx * ty - qy * tx;
+}
 
 export function proxyRow() {
   return { id: -1, hostTree: -1, size: 0, carried: false, low: false, ageS: Infinity, points: new Float64Array(27) };
@@ -65,7 +111,7 @@ export function proxyRow() {
 const PAIR_BONES = [B.hips, B.spine, B.chest, B.neck, B.head];
 const GROOM_BONES = [...PAIR_BONES, B.uarmL, B.uarmR];
 export function groomSnapshot() {
-  return { x: 0, y: 0, z: 0, size: 0, joints: new Float32Array(3 * GROOM_BONES.length) };
+  return { x: -0, y: -0, z: -0, size: -0, joints: new Float32Array(3 * GROOM_BONES.length) };
 }
 /** Capture only grooming partners, before either side of a mutual pair moves.
  * Store rotated offsets separately from the large world-space origin. */
@@ -73,7 +119,8 @@ export function captureGroomPose(out: ReturnType<typeof groomSnapshot>, a: Pick<
   out.x = a.bx; out.y = a.by; out.z = a.bz; out.size = a.morph.size;
   for (let i = 0; i < GROOM_BONES.length; i++) {
     const o = 3 * GROOM_BONES[i], p = a.fk.p;
-    quat.rot(out.joints, i * 3, a.bodyQ, 0, p[o], p[o + 1] + a.lift, p[o + 2]);
+    ROT_IN[0] = p[o]; ROT_IN[1] = p[o + 1] + a.lift; ROT_IN[2] = p[o + 2];
+    _rotQ(a.bodyQ, out.joints, i * 3);
   }
 }
 const proxyBones = [B.hips, B.spine, B.chest, B.head, B.handL, B.handR, B.footL, B.footR];
@@ -92,7 +139,7 @@ export function packProxyRow(row: ReturnType<typeof proxyRow>, a: Pick<Anim,
   row.low = LYING.has(a.clip) || a.head.y - a.by < 0.65 * row.size;
   const p = row.points;
   for (let i = 0; i < proxyBones.length; i++) {
-    if (i * 3 === POINT.head) a.head.toArray(p, POINT.head);
+    if (i * 3 === POINT.head) { p[POINT.head] = a.head.x; p[POINT.head + 1] = a.head.y; p[POINT.head + 2] = a.head.z; }
     else {
       boneWorldAt(a.fk, a.bodyQ, atLift(a), proxyBones[i], proxyP, proxyQ);
       p[i * 3] = a.bx + proxyP[0]; p[i * 3 + 1] = a.by + proxyP[1]; p[i * 3 + 2] = a.bz + proxyP[2];
@@ -102,13 +149,13 @@ export function packProxyRow(row: ReturnType<typeof proxyRow>, a: Pick<Anim,
 }
 
 export function clearCover(a: Pick<Anim, 'out' | 'inert' | 'outVel' | 'prevOut'>) {
-  const i = PI.upperTeethCover;
+  const i = K_PI_COVER;
   a.out.v[i] = a.outVel[i] = a.prevOut[i] = 0;
   a.inert.coef.fill(0, 7 * i, 7 * i + 7);
 }
 
 export function writeCover(data: Float32Array, slot: number, pose: Pose) {
-  data[(slot * ROW_TEXELS + ROW.P5) * 4 + 3] = pose.v[PI.upperTeethCover];
+  data[(slot * K_ROW_TEXELS + K_ROW_P5) * 4 + 3] = pose.v[K_PI_COVER];
 }
 /**
  * Zero an animal's environment block (ROW.ENV0 to the end of its row). The block is the environment's to fill; this
@@ -124,6 +171,14 @@ export interface CreatureContext {
   treeAnchor(treeId: number, out: THREE.Vector3): boolean;          // rendered crown point for nests and climbing
   /** Optional: a point on top of a crown branch (seed picks one per animal). Falls back to treeAnchor. */
   branchAnchor?(treeId: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean;
+  /** Optional (E/1 GroundQueries): multi-surface height, normal, kind, object id, waterY and solidY at (x, z). */
+  contactSurface?(x: number, z: number, out: ContactSurface): boolean;
+  /** Optional (E/1 GroundQueries): standing puddle water depth (m) at (x, z). */
+  puddleDepth?(x: number, z: number): number;
+  /** Optional (E/1 WoodQueries): limb index and perch parameter u along the selected crown branch. */
+  limbInfo?(treeId: number, seed: number, out: LimbInfo): boolean;
+  /** Optional (E/1 WoodQueries): branch sway/deflection offset at u along the selected crown branch. */
+  branchOffset?: BranchOffset;
   waterLevelAt?(x: number, z: number): number;
   /** Optional: trunk axis (x, z) and bark radius (w) at height y. Falls back to a radius from the tree height. */
   trunkAt?(treeId: number, y: number, out: THREE.Vector4): boolean;
@@ -162,15 +217,17 @@ export function rainEdge(c: ReturnType<typeof createCues>, actor: number, x: num
 
 export function branchFrame() {
   return { tree: -1, valid: false, axisRadius: new THREE.Vector4(), center: new THREE.Vector3(), top: new THREE.Vector3(),
-    axis: new THREE.Vector3(), normal: new THREE.Vector3(), lateral: new THREE.Vector3(), pitch: 0, yaw: 0 };
+    axis: new THREE.Vector3(), normal: new THREE.Vector3(), lateral: new THREE.Vector3(), pitch: 0, yaw: 0, u: 0.5, limbIndex: -1 };
 }
 type BranchFrame = ReturnType<typeof branchFrame>;
+const BRANCH_SCRATCH: BranchOffsetScratch = branchOffsetScratch();
+const LIMB_INFO_SCRATCH: LimbInfo = { ax: 0, ay: 0, az: 0, radius: 0, bx: 0, by: 0, bz: 0, lobeRadius: 0, u: 0.5, tipRadius: 0, objSlot: -1, limbIndex: -1 };
 
-export function readBranch(ctx: Pick<CreatureContext, 'branchAnchor'>, f: BranchFrame, tree: number, seed: number,
-  heading: number, dx: number, dy: number, dz: number) {
+export function readBranch(ctx: Pick<CreatureContext, 'branchAnchor' | 'limbInfo' | 'branchOffset'>, f: BranchFrame, tree: number, seed: number,
+  heading: number, dx: number, dy: number, dz: number, skipOffset = false) {
   const { axisRadius: r, center, top, axis, normal, lateral } = f;
   const prior = f.valid && tree === f.tree ? f.yaw : heading;
-  f.tree = tree; f.valid = false; f.pitch = 0; f.yaw = heading;
+  f.tree = tree; f.valid = false; f.pitch = 0; f.yaw = heading; f.u = 0.5; f.limbIndex = -1;
   r.set(0, 0, 0, 0); center.setScalar(NaN); top.setScalar(NaN);
   if (!ctx.branchAnchor?.(tree, seed, top, r, center) || !Number.isFinite(top.lengthSq())) return false;
   axis.set(r.x, r.y, r.z);
@@ -178,12 +235,14 @@ export function readBranch(ctx: Pick<CreatureContext, 'branchAnchor'>, f: Branch
   axis.normalize();
   if (Math.abs(axis.y) > 0.9) return true;
   const motion = axis.x * dx + axis.y * dy + axis.z * dz;
-  const sign = Math.abs(motion) > Math.max(0.0001, 0.25 * hyp3(dx, dy, dz)) ? motion : axis.x * Math.sin(prior) + axis.z * Math.cos(prior);
+  const sign = Math.abs(motion) > Math.max(0.0001, 0.25 * _hyp3(dx, dy, dz)) ? motion : axis.x * Math.sin(prior) + axis.z * Math.cos(prior);
   if (sign < 0) axis.negate();
   normal.set(0, 1, 0).addScaledVector(axis, -axis.y).normalize();
   lateral.crossVectors(normal, axis).normalize();
   top.copy(center).addScaledVector(normal, r.w + 0.04);
   f.yaw = Math.atan2(axis.x, axis.z); f.pitch = -Math.asin(axis.y); f.valid = true;
+  if (ctx.limbInfo?.(tree, seed, LIMB_INFO_SCRATCH)) { f.u = LIMB_INFO_SCRATCH.u; f.limbIndex = LIMB_INFO_SCRATCH.limbIndex; }
+  if (!skipOffset && ctx.branchOffset) applyBranchOffset(f, tree, seed, f.u, ctx.branchOffset, BRANCH_SCRATCH);
   return true;
 }
 
@@ -194,8 +253,8 @@ export function branchContact(f: BranchFrame, target: THREE.Vector3, pad: number
   const u = x * axis.x + y * axis.y + z * axis.z;
   if (Math.abs(u) > 0.25 * size) return false;
   const n = Math.max(0.001, x * normal.x + y * normal.y + z * normal.z);
-  const l = clamp(x * lateral.x + y * lateral.y + z * lateral.z, -n, n);
-  const k = (f.axisRadius.w + pad) / hyp2(n, l);
+  const l = _clamp(x * lateral.x + y * lateral.y + z * lateral.z, -n, n);
+  const k = (f.axisRadius.w + pad) / _hyp2(n, l);
   target.copy(center).addScaledVector(axis, u).addScaledVector(normal, k * n).addScaledVector(lateral, k * l);
   return true;
 }
@@ -209,15 +268,18 @@ export function createTransfer() {
 }
 type Transfer = ReturnType<typeof createTransfer>;
 
-export function stableSupport(t: Transfer, height: number, bark: boolean, seated: boolean): Support {
+function _stableSupport(t: Transfer, height: number, bark: boolean, seated: boolean): Support {
   if (height < 0.28) return 'ground';
   if (height <= 0.32 && t.support !== 'unknown') return t.support;
   if (bark) return 'trunk';
   if (seated) return 'branch';
   return t.support;
 }
+export function stableSupport(t: Transfer, height: number, bark: boolean, seated: boolean): Support {
+  return _stableSupport(t, height, bark, seated);
+}
 
-export function stepTransfer(t: Transfer, next: Support, tree: number, dt: number, cut: boolean) {
+function _stepTransfer(t: Transfer, next: Support, tree: number, dt: number, cut: boolean) {
   if (cut || next === 'unknown' || t.support === 'unknown' || tree >= 0 && t.tree >= 0 && tree !== t.tree ||
       next !== t.support && next !== 'trunk' && t.support !== 'trunk') {
     t.support = t.from = t.to = next; t.tree = tree; t.phase = 'idle'; t.mask = t.elapsed = t.load = t.weight = t.hold = 0;
@@ -237,11 +299,14 @@ export function stepTransfer(t: Transfer, next: Support, tree: number, dt: numbe
   t.elapsed += dt;
   const u = t.elapsed / t.duration;
   t.phase = u >= 1 ? 'idle' : u < 0.30 ? 'reach' : u < 0.70 ? 'load' : 'release';
-  t.weight = smoothstep(0, 0.30, u) * (1 - smoothstep(0.80, 1, u));
-  t.hold = 1 - smoothstep(0.70, 1, u);
-  t.load = smoothstep(0.30, 0.70, u) * t.hold;
+  t.weight = _smoothstep(0, 0.30, u) * (1 - _smoothstep(0.80, 1, u));
+  t.hold = 1 - _smoothstep(0.70, 1, u);
+  t.load = _smoothstep(0.30, 0.70, u) * t.hold;
   if (u >= 1) { t.mask = 0; if (next === 'ground') t.tree = -1; }
   return start;
+}
+export function stepTransfer(t: Transfer, next: Support, tree: number, dt: number, cut: boolean) {
+  return _stepTransfer(t, next, tree, dt, cut);
 }
 
 export interface CreatureFrame {
@@ -268,10 +333,22 @@ export interface CreatureFrame {
   /** Optional: the animal the camera follows (its id), absent or -1 for none. It is first in line for the one hero
    * level (pickHero), ahead of the selected animal. */
   heroHint?: number;
+  /** Optional (E/1): mounted environment window epoch. A change drops cached contact locks, object ids and normals. */
+  epoch?: number;
+  /** Optional (E/1): frame serial shared with EnvPasses.begin and EnvPasses.compute. */
+  serial?: number;
+  /** Optional (E/1): explicit cut (camera teleport or window mount) that resets dynamics, springs and kinetic history. */
+  cut?: boolean;
+  /** Optional (E/1): world XZ focus for kinetic table priority eviction (defaults to focal animal or camera XZ). */
+  focusX?: number; focusZ?: number;
 }
 export interface CreatureLayer {
   picks: THREE.Object3D[];                                  // raycast targets, userData.chimpId
+  /** Phase A (E/1): fill SupportLoads before EnvPasses.begin without running FK. */
+  collectSupports(frame: CreatureFrame): SupportLoads;
   update(frame: CreatureFrame): void;
+  /** Persistent kinetic publication bank (SupportLoads + KineticSnapshot). */
+  readonly kinetic: KineticBank;
   /** Opt in only when the post-DoF target retains the resolved scene depth. */
   setOverlayPass?(postDof: boolean): void;
   renderOverlay?(renderer: THREE.WebGLRenderer, camera: THREE.Camera): void;
@@ -311,11 +388,11 @@ export interface CreatureLayer {
 }
 
 const CAPACITY = 160;
-export const LOD_FADE = 0.25;           // seconds two LOD meshes overlap after a switch (G5 D7)
+export const LOD_FADE = K_LOD_FADE;           // seconds two LOD meshes overlap after a switch (G5 D7)
 /** The hero level is entered above HERO_ENTER_PX and kept down to HERO_EXIT_PX. One animal in the world holds it
  * (pickHero): a rival takes the role from a hero that is neither followed nor selected only after it has been
  * HERO_STEAL times the hero's size for HERO_STEAL_S seconds. */
-export const HERO_ENTER_PX = 420, HERO_EXIT_PX = 380, HERO_STEAL = 1.25, HERO_STEAL_S = 0.5;
+export const HERO_ENTER_PX = K_HERO_ENTER_PX, HERO_EXIT_PX = K_HERO_EXIT_PX, HERO_STEAL = K_HERO_STEAL, HERO_STEAL_S = K_HERO_STEAL_S;
 /** Load priority of the close-up model in the asset manager: ahead of detail (tier 2) art, behind nothing a first look needs. */
 export const HERO_ASSET_PRIORITY = 50;
 /**
@@ -334,12 +411,15 @@ export const HERO_ASSET_PRIORITY = 50;
 export const HERO_TRIANGLE_BUDGET = 102_000, HERO_SHOT_TRIANGLE_BUDGET = 204_000;
 /** allowHero false caps the animal at level 0 (wave C1: one hero in the world, so a close group costs one hero mesh,
  * not one per animal). */
-export function selectLod(px: number, previous: number, ready: number, allowHero = true) {
+function _selectLod(px: number, previous: number, ready: number, allowHero: boolean): number {
   const fine = previous === 0 || previous === 3;
   if ((ready & 1) && (px > 160 || (fine && px >= 135))) {
-    return allowHero && (ready & 8) && (px > HERO_ENTER_PX || (previous === 3 && px >= HERO_EXIT_PX)) ? 3 : 0;
+    return allowHero && (ready & 8) && (px > K_HERO_ENTER_PX || (previous === 3 && px >= K_HERO_EXIT_PX)) ? 3 : 0;
   }
   return (ready & 2) && (px > 55 || (previous !== 2 && px >= 45)) ? 1 : 2;
+}
+export function selectLod(px: number, previous: number, ready: number, allowHero = true) {
+  return _selectLod(px, previous, ready, allowHero);
 }
 
 /** Who holds the one hero level, and the rival waiting to take it. */
@@ -364,7 +444,7 @@ function setHero(state: HeroPick, id: number) {
  * using the level keeps it unless one rival stays HERO_STEAL times its size for HERO_STEAL_S seconds: two animals
  * of similar size walking past each other do not trade the mesh back and forth.
  */
-export function pickHero(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: number, selected: number, dt: number): number {
+function _pickHeroAt(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: number, selected: number, dtArr: Float64Array, dtIdx: number): number {
   let holder: HeroCandidate | null = null, byHint: HeroCandidate | null = null, bySelect: HeroCandidate | null = null, largest: HeroCandidate | null = null;
   for (let i = 0; i < anims.length; i++) {
     const a = anims[i];
@@ -378,10 +458,15 @@ export function pickHero(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint:
   if (bySelect && wantsHero(bySelect, state.id)) return setHero(state, bySelect.id);
   if (!largest) return setHero(state, -1);
   if (!holder || !wantsHero(holder, state.id)) return setHero(state, largest.id);
-  if (largest === holder || largest.px < HERO_STEAL * holder.px) { state.rival = -1; state.rivalT = 0; return state.id; }
+  if (largest === holder || largest.px < K_HERO_STEAL * holder.px) { state.rival = -1; state.rivalT = 0; return state.id; }
   if (state.rival !== largest.id) { state.rival = largest.id; state.rivalT = 0; }
-  state.rivalT += dt;
-  return state.rivalT >= HERO_STEAL_S ? setHero(state, largest.id) : state.id;
+  state.rivalT += dtArr[dtIdx];
+  return state.rivalT >= K_HERO_STEAL_S ? setHero(state, largest.id) : state.id;
+}
+const HERO_DT = new Float64Array(1);
+export function pickHero(state: HeroPick, anims: ArrayLike<HeroCandidate>, hint: number, selected: number, dt: number): number {
+  HERO_DT[0] = dt;
+  return _pickHeroAt(state, anims, hint, selected, HERO_DT, 0);
 }
 
 /** True while an animal other than the hero is still drawn with the hero mesh (it holds the level or is fading out
@@ -403,18 +488,21 @@ export function portraitLevel(ready: number, heroAsset: boolean): number {
 
 type LodState = Pick<Anim, 'lod' | 'lodFrom' | 'lodT' | 'hadTips' | 'drainTips'>;
 
-export function advanceLod(a: LodState, next: number, dt: number, fade: boolean) {
+function _advanceLod(a: LodState, next: number, dt: number, fade: boolean): number {
   if (a.lod !== next) {
-    const reversing = next === a.lodFrom && a.lodT < LOD_FADE;
-    if (reversing || a.lodT >= LOD_FADE / 2) {
+    const reversing = next === a.lodFrom && a.lodT < K_LOD_FADE;
+    if (reversing || a.lodT >= K_LOD_FADE / 2) {
       a.lodFrom = a.lod;
       a.drainTips = a.hadTips;
     }
     a.lod = next;
-    a.lodT = reversing ? LOD_FADE - a.lodT : 0;
+    a.lodT = reversing ? K_LOD_FADE - a.lodT : 0;
   }
-  a.lodT = fade ? Math.min(LOD_FADE, a.lodT + dt) : LOD_FADE;
-  return a.lodT < LOD_FADE ? Math.max(0.001, 1 - a.lodT / LOD_FADE) : 0;
+  a.lodT = fade ? (a.lodT + dt < K_LOD_FADE ? a.lodT + dt : K_LOD_FADE) : K_LOD_FADE;
+  return a.lodT < K_LOD_FADE ? (1 - a.lodT / K_LOD_FADE > 0.001 ? 1 - a.lodT / K_LOD_FADE : 0.001) : 0;
+}
+export function advanceLod(a: LodState, next: number, dt: number, fade: boolean) {
+  return _advanceLod(a, next, dt, fade);
 }
 
 /** Stage W6 (W6.3): the hero surface (procedural or sculpted asset) changes only when no visible animal is part way
@@ -438,9 +526,12 @@ export function holdHeroLod(current: number, next: number, heroFading: boolean):
  * can differ by several pixels. Bring the incoming one fully in before
  * dissolving the old one, so a silhouette mismatch never exposes the forest.
  * Shell tips still use the complementary weights for the whole transition. */
-export function bodyLodFade(k: number, incoming: boolean, protect: boolean) {
+function _bodyLodFade(k: number, incoming: boolean, protect: boolean): number {
   if (!protect) return incoming ? -k : k;
-  return incoming ? Math.min(0, 1 - 2 * k) : Math.min(1, 2 * k);
+  return incoming ? (1 - 2 * k < 0 ? 1 - 2 * k : 0) : (2 * k < 1 ? 2 * k : 1);
+}
+export function bodyLodFade(k: number, incoming: boolean, protect: boolean) {
+  return _bodyLodFade(k, incoming, protect);
 }
 
 export function shellBuffer() {
@@ -462,10 +553,13 @@ type ShellSubject = LodState & Pick<Anim, 'slot' | 'visible' | 'fade' | 'carry' 
  * out, rides or the quality is Low, three on High and one otherwise. heroShells false (the layer's default since wave
  * C1) asks for them at level 0 only: the hero mesh carries its own coat detail, and three more fur passes over an
  * animal that fills the screen were the largest single cost of a close orbit. */
-export function shellLayersWanted(a: ShellSubject, k: number, q: Quality, heroShells = true): number {
+function _shellLayersWanted(a: ShellSubject, k: number, q: Quality, heroShells: boolean): number {
   if (!a.visible || a.fade >= 0.01 || a.carry || q === 'low') return 0;
   const now = a.lod === 0 || (heroShells && a.lod === 3), from = k > 0 && (a.lodFrom === 0 || (heroShells && a.lodFrom === 3));
   return now || from ? (q === 'high' ? 3 : 1) : 0;
+}
+export function shellLayersWanted(a: ShellSubject, k: number, q: Quality, heroShells = true): number {
+  return _shellLayersWanted(a, k, q, heroShells);
 }
 
 /**
@@ -480,17 +574,20 @@ export function shellRank(a: Pick<Anim, 'id' | 'partnerId'>, heroId: number, sel
 
 /** `layers` caps the body layers (the shot budget's grant). `cut` thins them out on their way to none or back
  * (0 whole, 1 gone), with the dither a level change gives the mesh that leaves, so a coat never pops. */
-export function packShells(a: ShellSubject, fine: ShellBuffer, mid: ShellBuffer, k: number, q: Quality, close: boolean, heroShells = true, layers = 3, cut = 0) {
+function _packShells(a: ShellSubject, fine: ShellBuffer, mid: ShellBuffer, k: number, q: Quality, close: boolean, heroShells: boolean, layers: number, cut: number) {
   a.hadTips = false;
   if (!a.visible || a.fade >= 0.01 || a.carry || q === 'low') { a.drainTips = false; return; }
   const now = a.lod === 0 || (heroShells && a.lod === 3), from = k > 0 && (a.lodFrom === 0 || (heroShells && a.lodFrom === 3));
-  const n = Math.min(q === 'high' ? 3 : 1, layers);
+  const maxL = q === 'high' ? 3 : 1, n = maxL < layers ? maxL : layers;
   if ((now || from) && n > 0 && cut < 1) emitShell(fine, a.slot, n, now && from || !k ? (cut > 0 ? 1 - cut : 0) : now ? -k : k);
   if (!close || q !== 'high') { a.drainTips = false; return; }
   if (a.lod === 1 && a.px > 250) {
     emitShell(mid, a.slot, 3, k ? -k : 0);
     a.hadTips = true;
   } else if (k && a.lodFrom === 1 && a.drainTips) emitShell(mid, a.slot, 3, k);
+}
+export function packShells(a: ShellSubject, fine: ShellBuffer, mid: ShellBuffer, k: number, q: Quality, close: boolean, heroShells = true, layers = 3, cut = 0) {
+  _packShells(a, fine, mid, k, q, close, heroShells, layers, cut);
 }
 
 const DEAD_VISIBLE_HOURS = 24;   // carcasses stay about one ecological day, then fade (a stylization with no source; not used for an animal the simulation tracks a body for: Chimp.remains, stage ED)
@@ -520,6 +617,8 @@ function transitionTime(from: string, to: string): number {
 }
 // Arm and leg base heights (unit space) of the ground stance: a contact counts as planted only near them.
 const CONTACT_BASE = [0.13, 0.13, 0.08, 0.08];
+// Actual wrist/ankle heights above the lowest ground probe (knuckle fingL2 = 0.1584, sole toeL = 0.079).
+const CONTACT_H = [0.1584, 0.1584, 0.079, 0.079];
 
 /** Read final FK positions from the same immutable rows used by the camera. The
  * vertical gate also rejects a lifted seat during blends and unreachable IK. */
@@ -538,7 +637,7 @@ export function writeGroundContacts(list: readonly Pick<Anim, 'id' | 'slot' | 'v
       const j = seat ? POINT.hips : POINT.handL + limb * 3;
       const x = p[j], z = p[j + 2];
       const gap = (p[j + 1] - terrain.groundHeight(x, z)) / s - (seat ? 0.13 : CONTACT_BASE[limb]);
-      const weight = (1 - a.fade) * (1 - smoothstep(0.025, 0.09, Math.abs(gap)));
+      const weight = (1 - a.fade) * (1 - _smoothstep(0.025, 0.09, Math.abs(gap)));
       if (!(weight > 0)) continue;
       const o = n++ * 4;
       out[o] = x; out[o + 1] = z; out[o + 2] = (seat ? 0.19 : limb < 2 ? 0.078 : 0.105) * s; out[o + 3] = weight;
@@ -550,16 +649,20 @@ export function writeGroundContacts(list: readonly Pick<Anim, 'id' | 'slot' | 'v
 /** Test the caster in light space, including off-camera bodies that project into
  * the receiver slice at low sun. The slot buffer only changes on membership changes. */
 export function packShadowSlots(list: readonly Pick<Anim, 'slot' | 'bx' | 'by' | 'bz' | 'morph' | 'fade' | 'visible' | 'px'>[],
-  slots: THREE.InstancedBufferAttribute, bounds: THREE.Frustum | null, sphere: THREE.Sphere) {
+  slots: THREE.InstancedBufferAttribute, bounds: THREE.Frustum | null, _sphere: THREE.Sphere) {
   let count = 0, changed = false;
+  const planes = bounds ? bounds.planes : null;
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
     if (a.fade > 0.5) continue; // same threshold as the depth pass
-    if (bounds) {
-      const s = a.morph.size;
-      sphere.center.set(a.bx, a.by + 0.5 * s, a.bz);
-      sphere.radius = 1.35 * s;
-      if (!bounds.intersectsSphere(sphere)) continue;
+    if (planes) {
+      const s = a.morph.size, cx = a.bx, cy = a.by + 0.5 * s, cz = a.bz, nr = -1.35 * s;
+      let inside = true;
+      for (let p = 0; p < 6; p++) {
+        const pl = planes[p], n = pl.normal;
+        if (n.x * cx + n.y * cy + n.z * cz + pl.constant < nr) { inside = false; break; }
+      }
+      if (!inside) continue;
     } else if (!a.visible && a.px <= 4) continue;
     if (slots.array[count] !== a.slot) {
       slots.array[count] = a.slot;
@@ -571,168 +674,131 @@ export function packShadowSlots(list: readonly Pick<Anim, 'slot' | 'bx' | 'by' |
   return count;
 }
 
-/** Per-animal render + animation state. Exposed read-only to overlay modules. */
-export interface Anim {
-  id: number; slot: number; chimp: Chimp;
-  morph: Morph; fk: FKState; cur: Pose; out: Pose; w: Pw;
-  clip: string; clipT: number; role: number; gait: Gait | null; phase: number;
-  // Motion (rendered ground point, heading).
-  x: number; y: number; z: number; heading: number; speed: number; vel: number; inited: boolean;
-  /** Stage W1, maps that do not walk at the 160 m map's speed (creatures/pace.ts): the drawn speed with the path read at
-   * the reference rate (refSpeed; unused on the 160 m map), and at the faster of that and the playback rate (moveSpeed;
-   * every map since stage W14); m/s. */
-  refSpeed: number; moveSpeed: number;
-  /** Stage W1: 0..1, a stopped walker lowering its swinging limb (poses.ts PoseCtx.settle); exactly 0 while it walks. */
-  settle: number;
-  track: Track;                    // sim position history; track.x/y/z is the smooth sim path at render time
-  acts: ActTrack;                  // act and target of the last few tick states (creatures/drawn.ts): which act the drawn body is in
-  /** Stage W6: the act and target the drawn body is in (drawn.ts readDrawn, once a frame: the simulation's act, or the
-   * one before it while the body has not begun the new one) and how it stands to the new one (drawn.ts Way; 0 none).
-   * Poses, pairings and name tags all read these, so a pose never runs ahead of its tag. */
-  act: Action; actTarget: number; way: number;
-  /** Stage W11: what the name tag and the interface are told in place of `way`: the same, but for a body clambering to
-   * a partner's bough, which is "going to" its act. */
-  tagWay: number;
-  /** Stage W6 (creatures/beat.ts): the decision beat of the newest act; how far behind its own path the body is drawn
-   * so that a departure sets off in the order chosen (ecological hours); the intention movement, eased 0..1; the
-   * posture of the last evaluated pose (intention.ts Posture). */
-  beat: Beat; late: number; intent: number; posture: number;
-  /** Stage W6: going up or down its tree's trunk whatever its act (onTrunk), eased 0..1 between its branch and the bark. */
-  trunkK: number; onTrunk: boolean;
-  /** Stage W6: where its body lies in its nest, kept while the drawn body is still in the nest act. Stage W9: nestK, how
-   * far the drawn body has come with building it, 0..1 (1: not building). */
+/** Per-animal crown, nest, bough, clamber, leap and drink state (kept in a sub-object so Anim stays <= 127 in-object properties in V8; GP-1). */
+export interface AnimCrown {
   nestOk: boolean; nestX: number; nestY: number; nestZ: number; nestK: number;
-  /** Stage W12 (perch.ts nestProgress): the nest act this record is for (its start as drawn.ts notes it; NaN none),
-   * when the simulation's finished nest was first seen in it (+Infinity not yet, -Infinity it was there from the first
-   * frame), and the drawn time and progress at which that was seen. */
-  nestFor: number; nestDoneAt: number; nestRampT: number; nestRampK: number;
-  /** Second reading of stage W12: how far the building of that nest act has been drawn (perch.ts nestProgress `floor`). */
-  nestTop: number;
-  /** Stage W13 (perch.ts nestTurnStep): the builder's turns as drawn in this nest act; nestSlew: its heading is turned
-   * to its place in the nest no faster than a turn is read (set each frame by layoutCrowns), hs the speed of that turn. */
-  nt: NestTurnState; nestSlew: boolean; hs: { v: number };
-  /** Second reading: it was drawn at its nest place in the frame before (perch.ts nestArrive). */
-  nestWas: boolean;
-  /** Stage W13 (the pant-hoot; creatures/call.ts, poses.ts callStyle): the pant-hoot this animal was last seen to give:
-   * when its voice ends (Chimp.vocalUntil; NaN none yet), animation seconds since the layer first drew it, its number,
-   * the caller's arousal when it began, whether it joined or answered (CALL_JOIN), and how much of its face is laid
-   * over another act's clip (eased in and out). hootOver (second reading): that pant-hoot's sequence is done and the
-   * caller only listens: idle life may go on. */
-  hootUntil: number; hootT: number; hootN: number; hootArousal: number; hootJoin: number; hootK: number; hootOver: boolean;
-  ox: number; oz: number;          // eased layout offset (pairing, separation) added to the interpolated point
-  // Gait and contacts (gait.ts), transitions (secondary.ts).
-  moving: boolean; stillT: number; fastGait: boolean; turnRate: number; climbDy: number; dist: number; strides: number; poseDt: number;
-  gs: GaitSolve; lapse: number; locks: ContactLock[]; drop: number; planted: boolean; bank: number;
-  inert: Inertia; prevOut: Float32Array; prevCur: Float32Array; outVel: Float32Array; skip: Uint8Array; hold: Float32Array; holdMask: number;
+  nestFor: number; nestDoneAt: number; nestRampT: number; nestRampK: number; nestTop: number;
+  nt: NestTurnState; nestSlew: boolean; hs: { v: number }; nestWas: boolean;
+  onBranch: boolean; up: boolean; seatHost: number; seatX: number; seatY: number; seatZ: number; seatFace: number;
+  sx: number; sy: number; sz: number; seated: boolean; glide: number; perchRole: number; lies: boolean;
+  gFrame: number; gx: number; gy: number; gz: number; gyaw: number; gt0: number; gt1: number;
+  gOn: boolean; wasHost: boolean; g0: number; g1: number; gm: number; gr: number; gJoin: number;
+  nursed: boolean; holdsBack: boolean;
+  ownFrame: number; ownX: number; ownY: number; ownZ: number; ownYaw: number; ownLimb: boolean; ownTop: number; ownSrc: number; ownCut: number;
+  cx: number; cy: number; cz: number; cFrame: number; qx: number; qy: number; qz: number;
+  clamber: boolean; clamberK: number; clamberV: number; clamberD: number; clamberYaw: number; clamberPitch: number; crownH: number;
+  deadCarried: boolean; deadDrop: boolean; dropX: number; dropZ: number; climbTree: number;
+  drinkSimX: number; drinkSimZ: number; drinkOk: boolean; drinkX: number; drinkZ: number; drinkWet: boolean; drinkIx: number; drinkIz: number;
+  leapActive: boolean; leapT: number; leapDur: number;
+  leapX0: number; leapY0: number; leapZ0: number; leapX1: number; leapY1: number; leapZ1: number;
+  landedFrame: number; waterY: number;
+}
+/** Per-animal appearance, hoot, transition-aux, patrol-aux and C2 biomechanics aux state (sub-object for V8 in-object property limit; GP-1). */
+export interface AnimAux {
+  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number;
+  blinkAt: number; appearanceAt: number; deadAt: number;
+  look: Float32Array; hasLook: boolean;
+  prevCur: Float32Array; skip: Uint8Array; hold: Float32Array; holdMask: number;
   callBend: BendHint; callBendActive: boolean;
   dbg: { clipSwitches: number; moveToggles: number; replants: number };
-  // Attention (secondary.ts): smoothed world look point (critically damped springs), weight, eye offset, blinks.
-  attn: Attention; lk: { x: number; v: number }[]; lookW: number; eye: { x: number; v: number }[]; blink: Blink; exert: number;
-  branch: BranchFrame; transfer: Transfer;
-  cues: ReturnType<typeof createCues>;
-  headLag: ReturnType<typeof createHeadLag>; poseAge: number; posed: number;
-  riding: number; riderMode: number; envelope: ReturnType<typeof riderEnvelope>;
-  rs: { x: number; v: number }[];  // rider offset springs (carried infants lag their mother slightly)
-  tx: number; tz: number;          // desired rendered ground point (sim + pairing offsets)
-  headingTarget: number | null;
-  bodyQ: Float32Array; bx: number; by: number; bz: number; lift: number;
-  elevated: number;                // 0 ground .. 1 in a tree
-  carry: 0 | 1 | 2; carryBlend: number; carrierId: number;
-  /** Stage W14, second reader: an infant being put down (its carry's blend-out, carryBlend falling): it is placed at its
-   * own place first and the blend mixes from its carrier to there (startPutDown). */
-  putDown: boolean;
-  /** Another animal is on its body (an infant it carries, alive or dead), by the carry state of the last frame. */
-  holds: boolean;
-  // Appearance and overlays.
-  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number;
-  bristle: number; dim: number; fade: number; blinkAt: number; mouth: number; grin: number;
-  appearanceAt: number; deadAt: number | null;
-  px: number; visible: boolean; lod: number; poseAccum: number; lastSkinFrame: number;
-  hadTips: boolean; drainTips: boolean;
-  lodFrom: number; lodT: number;   // LOD cross-fade (G5 D7): previous mesh and seconds since the switch
-  head: THREE.Vector3; top: number; troopColor: string;
-  pick: THREE.Mesh; partnerId: number; look: Float32Array; hasLook: boolean;
-  /** How far the shot budget has taken this animal's shell layers away: 0 all of them, 1 none (eased over LOD_FADE). */
-  shellCut: number;
-  paired: boolean; pairClip: string | null;
-  onBranch: boolean;               // sitting on an environment-provided crown limb (no prop branch needed)
-  /** Stage W9 (creatures/perch.ts; layoutCrowns): its seat off the ground. up: it sits in a crown this frame (not on
-   * the trunk, not in a nest); seatHost: id of the animal whose bough it sits on (−1: its own branch) with seatX/Y/Z its
-   * place there and seatFace the heading it has there (NaN: none); sx/sy/sz: the drawn seat, eased toward its place
-   * (seated: it had one in the frame before); perchRole: its resting posture of the bout; lies: it is drawn lying along
-   * a bough. As a host (gFrame: the frame its bough was laid): the bough's origin gx/gy/gz, axis gyaw, the extent of
-   * its members along it gt0..gt1 and whether it is drawn (gOn; wasHost: in the frame before); g0, g1, gm: the drawn
-   * extent and end margin, eased; gr: the largest radius its tree lets it be drawn with. nursed: an infant on it is
-   * suckling; holdsBack: an infant rides on its back (both by the carry state of the last frame, like `holds`).
-   * ownFrame: the frame its own place in the crown was found (ownX/Y/Z), with the bearing of that place from the trunk
-   * (ownYaw), whether it is on a limb the environment draws (ownLimb) and the height nothing in the crown is drawn above.
-   * ownSrc: what the environment gave for that place (0 nothing, 1 the crown anchor, 2 a limb) and ownCut, the frame
-   * that last changed: the forest is drawn in a window round the camera, so a tree's limbs come and go with it.
-   * glide (merge of W8 and W9): how far the drawn seat still is from its place this frame, in metres (0 at rest, on
-   * the ground and when the seat is drawn at once): no idle event starts on a body that is sliding to its seat. */
-  up: boolean; seatHost: number; seatX: number; seatY: number; seatZ: number; seatFace: number; sx: number; sy: number; sz: number; seated: boolean; glide: number;
-  perchRole: number; lies: boolean; gFrame: number; gx: number; gy: number; gz: number; gyaw: number; gt0: number; gt1: number; gOn: boolean; wasHost: boolean; g0: number; g1: number; gm: number; gr: number;
-  /** Stage W11: how the bough it hosts was joined to its tree when last drawn (perch.ts boughStem: 0 its fork lies in a
-   * drawn limb, 1 a stem from a drawn limb, 2 a stem from the bark; −1 no tree). For probes. */
-  gJoin: number;
-  nursed: boolean; holdsBack: boolean;
-  /** Stage W11 (creatures/perch.ts crownStep; placeGrounded): where its body was drawn in a tree in frame cFrame
-   * (cx/cy/cz) and where its own drawn path was then (qx/qy/qz), so that the placement never moves it further in one
-   * frame than a clamber does. clamber: it is more than a metre from its place and drawn in the clambering clip, with
-   * the eased share of that (clamberK), its speed along the way in metres a second (clamberV), the distance covered
-   * since the last pose (clamberD), and the heading and pitch of its line of travel. */
-  cx: number; cy: number; cz: number; cFrame: number; qx: number; qy: number; qz: number;
-  clamber: boolean; clamberK: number; clamberV: number; clamberD: number; clamberYaw: number; clamberPitch: number;
-  /** Stage W14: the heading the body was drawn at in its last frame in a tree (perch.ts crownTurn). */
-  crownH: number;
-  ownFrame: number; ownX: number; ownY: number; ownZ: number; ownYaw: number; ownLimb: boolean; ownTop: number; ownSrc: number; ownCut: number;
-  deadCarried: boolean; deadDrop: boolean; dropX: number; dropZ: number; // a dead infant on its mother, then put down
-  climbTree: number;               // tree whose trunk the animal is on this frame (−1 none)
-  drumTree: number;                // tree a drummer faces and slaps (−1 none)
-  drinkSimX: number; drinkSimZ: number; drinkOk: boolean; drinkX: number; drinkZ: number; // waterline spot cache
-  /** Stage W14: the drawn path stands in the water (a pool): the drinker faces along (drinkIx, drinkIz) into it. */
-  drinkWet: boolean; drinkIx: number; drinkIz: number;
-  // Border patrol (creatures/patrol.ts): drawn leg code (0 none) and animation time it began, the latest published
-  // leg and its world time (stepLeg), file position and the animals ahead and behind, the listening variant and
-  // back-look side, the ecological hour of the last patrol leg (release window) and the slowly settling
-  // piloerection after a release display.
-  pCode: number; pSince: number; pPub: number; pPubAt: number; pIndex: number; pCount: number; pAhead: number; pBehind: number; pVariant: number; pSide: number;
-  patrolAt: number; relBristle: number;
-  /** Stage W8 (creatures/bodystate.ts): the body's state as read about once a second (tg), as drawn (ch: eased; breath
-   * is the signed breath written to the shader) and the real time it is read next. */
-  tg: BodyChannels; ch: { belly: number; flank: number; lid: number; arousal: number; fear: number; breath: number }; stateAt: number;
-  /** Stage W8, idle life (secondary.ts, creatures/idle.ts): the breathing phase 0..1 and its eased depth, the idle
-   * schedule, the reach of a scratch under way and its eased weight shift, and the neighbour a glance is at (−1 none). */
-  breathPh: number; breathAmp: number; idle: Idle; scratchK: number; leanK: number; glanceId: number;
-  /** Stage W11: the scratch the arm is in or is letting go of: its place, side and the seconds since it began (kept
-   * when the schedule drops the event, so the arm comes away from where it was), and for one cut short the reach it had
-   * and the seconds since the cut (scrCut < 0: not letting go). idle.ts scratchRelease. */
+  exert: number; riding: number; riderMode: number;
+  hootUntil: number; hootT: number; hootN: number; hootArousal: number; hootJoin: number; hootK: number; hootOver: boolean;
+  stateAt: number; breathPh: number; breathAmp: number; leanK: number; glanceId: number; bears: number;
   scrSite: number; scrSide: 0 | 1; scrT: number; scrFrom: number; scrCut: number;
-  /** Stage W8: what rides on this animal this frame, as bits: 1 an infant (or a dead infant) on the belly, 2 one on the back (the carry modes). */
-  bears: number;
+  gazeYaw: number; gazeYawInit: boolean;
+  earFlick: Float64Array; earOut: Float32Array;
+  breath: Float64Array; accelState: Float64Array; prevSpeed: number;
+  stanceMask: number; stanceEnded: number; replanMask: number;
+  lastDPhase: number; stepDx: number; stepDz: number; prevLp: number; prevFlat: number;
+  replanY0: Float64Array; replanY1: Float64Array;
+  groomSiteN: number; groomPartner: number; groomValid: boolean;
+  groomC0: Float64Array; groomC1: Float64Array;
+  supTree: number; supLimb: number; supU: number;
+  supTree0: number; supLimb0: number; supU0: number; supW0: number;
+  supTree1: number; supLimb1: number; supU1: number; supW1: number;
+  transferStepFrame: number; transferStartFrame: number; cutFrame: number;
+  dragFrame: number; dragTipX: number; dragTipZ: number;
+  relBristle: number; patrolAt: number;
+  pIndex: number; pCount: number; pAhead: number; pBehind: number; pVariant: number; pSide: number;
+  poseDt: number;
+  /** Subframe contact/plane scratch: [0..6] prePlane, [7..10] preLockY, [11] preStance, [12] prevDropGoal, [13] prevPitchGoal, [14] floorY, [15] prePlaneValid. */
+  subBuf: Float64Array;
+}
+/** Per-animal GP-1 static/stationary caches (sub-object for V8 in-object property limit). */
+export interface AnimCache {
+  h1: number; h2: number; h5: number; h13: number; h17: number; h19: number; h21: number; h29: number; h31: number;
+  h41: number; h43: number; h44: number; h45: number; h46: number; h71: number; h87: number;
+  reach: Float32Array; pickPrev: Float32Array;
+  gCacheX: number; gCacheZ: number; gCacheH: number; gCacheA: number; gCacheSt: number; gCacheEp: number;
+  gCacheG: number; gCacheP: number; gCacheR: number; gCacheW: number; gCacheSettled: boolean;
+  limbSurfX: Float64Array; limbSurfZ: Float64Array; limbSurfY: Float64Array;
+  appAge: number; appInj: number; appFur: number; appFace: number; appStage: string; appSex: string;
+  treeVer: number; treeGId: number; treeGY: number; treeTopY: number;
+}
+/** Per-animal render + animation state. Exposed read-only to overlay modules. Kept <= 127 own properties for V8 in-object fast fields (GP-1). */
+export interface Anim {
+  id: number; slot: number; chimp: Chimp;
+  morph: Morph; fk: FKState; cur: Pose; out: Pose; w: Pw; pick: THREE.Mesh;
+  clip: string; clipT: number; role: number; gait: Gait | null; phase: number;
+  x: number; y: number; z: number; heading: number; speed: number; vel: number; inited: boolean;
+  refSpeed: number; moveSpeed: number; settle: number;
+  track: Track; acts: ActTrack;
+  act: Action; actTarget: number; way: number; tagWay: number;
+  beat: Beat; late: number; intent: number; posture: number;
+  trunkK: number; onTrunk: boolean;
+  ox: number; oz: number;
+  moving: boolean; stillT: number; fastGait: boolean; turnRate: number; climbDy: number; dist: number; strides: number;
+  gs: GaitSolve; lapse: number; locks: ContactLock[]; drop: number; planted: boolean; bank: number;
+  inert: Inertia; prevOut: Float32Array; outVel: Float32Array;
+  attn: Attention; lk: { x: number; v: number }[]; lookW: number; eye: { x: number; v: number }[]; blink: Blink;
+  branch: BranchFrame; transfer: Transfer; cues: ReturnType<typeof createCues>;
+  headLag: ReturnType<typeof createHeadLag>; poseAge: number; posed: number;
+  envelope: ReturnType<typeof riderEnvelope>; rs: { x: number; v: number }[];
+  tx: number; tz: number; headingTarget: number;
+  bodyQ: Float32Array; bx: number; by: number; bz: number; lift: number; elevated: number;
+  carry: 0 | 1 | 2; carryBlend: number; carrierId: number; putDown: boolean; holds: boolean;
+  bristle: number; dim: number; fade: number; mouth: number; grin: number;
+  px: number; visible: boolean; lod: number; poseAccum: number; lastSkinFrame: number;
+  hadTips: boolean; drainTips: boolean; lodFrom: number; lodT: number;
+  head: THREE.Vector3; top: number; troopColor: string;
+  partnerId: number; shellCut: number; paired: boolean; pairClip: string | null;
+  drumTree: number;
+  pCode: number; pSince: number; pPub: number; pPubAt: number;
+  tg: BodyChannels; ch: { belly: number; flank: number; lid: number; arousal: number; fear: number; breath: number };
+  idle: Idle; scratchK: number;
+  girdle: GirdleState; cc: ContactCache; rotInert: RotInertia; gaze: GazeState;
+  baseBy: number; planeG: number; planePitch: number; planeRoll: number;
+  cr: AnimCrown; ap: AnimAux; ca: AnimCache;
 }
 
 const PASSIVE = new Set(['rest', 'groom', 'forage', 'travel', 'follow', 'consort', 'guard', 'share', 'beg', 'shelter', 'nurse', 'call', 'play']);
 const DEFEND_OK = new Set(['submit', 'flee', 'rest', 'forage', 'groom', 'attack', 'play', 'travel', 'follow', 'beg', 'share', 'display', 'charge', 'pant-grunt', 'alarm', 'guard', 'consort', 'shelter', 'nurse']);
 
 /** Retain the night fill floor. In daylight the sky and the shadowed key carry the coat. */
+const CL_ARGS = new Float64Array(4);
 export function setChimpLight(u: ReturnType<typeof createChimpMaterials>['uniforms'], day: number, close: number, rain: number, keyHeight = 1) {
+  CL_ARGS[0] = day; CL_ARGS[1] = close; CL_ARGS[2] = rain; CL_ARGS[3] = keyHeight;
+  setChimpLightAt(u, CL_ARGS);
+}
+function setChimpLightAt(u: ReturnType<typeof createChimpMaterials>['uniforms'], arg: Float64Array, prev?: Float64Array) {
+  const day = arg[0], close = arg[1], rain = arg[2], keyHeight = arg[3];
+  if (prev && prev[0] === day && prev[1] === close && prev[2] === rain && prev[3] === keyHeight) return;
+  if (prev) { prev[0] = day; prev[1] = close; prev[2] = rain; prev[3] = keyHeight; }
   const rim = (0.02 + 0.05 * day) * (0.6 + 0.4 * close) * 0.5;
-  u.uRim.value.setRGB(0.95 * rim, 0.94 * rim, 0.92 * rim);
-  // The forest hemisphere already brightens under overcast. Remove the extra
-  // day lift as rain sets in, independently of the slower wet-coat response.
-  const clear = 1 - clamp(1.25 * rain, 0, 1);
-  // Near the horizon the warm sky is still bright but the trunk and litter
-  // are already dark. Reserve the extra opening light for a high key.
-  const overhead = smoothstep(0.16, 0.58, keyHeight);
+  const rc = u.uRim.value; rc.r = 0.95 * rim; rc.g = 0.94 * rim; rc.b = 0.92 * rim;
+  const cr0 = 1.25 * rain;
+  const clear = 1 - (cr0 < 0 ? 0 : cr0 > 1 ? 1 : cr0);
+  let oh = (keyHeight - 0.16) / (0.58 - 0.16); if (oh < 0) oh = 0; else if (oh > 1) oh = 1;
+  const overhead = oh * oh * (3 - 2 * oh);
   const fill = (0.175 + 0.21 * overhead * day * clear) * (0.65 + 0.35 * close);
   const skyglow = 0.17 * (1 - day) * close;
-  u.uFill.value.setRGB(fill + 0.65 * skyglow, 0.97 * fill + 0.85 * skyglow, 0.92 * fill + skyglow);
-  // (Stage AAA, L: under rain the overcast dome lights from every side, whatever the sun's height, so a share of the
-  // bounce stays up close and the dark wet coat keeps its upward planes. Dry light is unchanged.)
-  u.uSkyBounce.value = day * overhead * (0.06 + 2.1 * close * clear) + 0.35 * day * close * smoothstep(0.2, 0.8, rain);
+  const fc = u.uFill.value; fc.r = fill + 0.65 * skyglow; fc.g = 0.97 * fill + 0.85 * skyglow; fc.b = 0.92 * fill + skyglow;
+  let rt = (rain - 0.2) / 0.6; if (rt < 0) rt = 0; else if (rt > 1) rt = 1;
+  u.uSkyBounce.value = day * overhead * (0.06 + 2.1 * close * clear) + 0.35 * day * close * (rt * rt * (3 - 2 * rt));
   u.uExposure.value = 1.075 + 0.04 * close * (1 - day * (1 - clear));
 }
+
+let kernelsWarmed = false;
 
 export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const { scene, world } = ctxIn;
@@ -744,6 +810,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
 
   // --- Body meshes: three LODs sharing one skinning texture and material.
   const mats = createChimpMaterials(CAPACITY);
+  // Dedicated Double-only uniform wrappers so per-frame float writes never box on shared { value } Tagged maps (GP-1).
+  {
+    const mkF = (init: number) => { const u = { _d: 0, value: 0.5 }; u.value = init; return u; };
+    mats.uniforms.uWet = mkF(mats.uniforms.uWet.value);
+    mats.uniforms.uTime = mkF(mats.uniforms.uTime.value);
+    mats.uniforms.uExposure = mkF(mats.uniforms.uExposure.value);
+    mats.uniforms.uSkyBounce = mkF(mats.uniforms.uSkyBounce.value);
+  }
   // Levels: 0 fine, 1 mid, 2 coarse, 3 hero (G5 D6: a finer surface for an animal filling much of the frame).
   const counts = new Int32Array(4);
   let ready = 0;
@@ -783,9 +857,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // when it arrives. The switch: one frame drawn with no instances uploads the new buffers, then every animal at the
   // hero level dissolves from the old surface into the new over LOD_FADE seconds (bodyLodFade, as at a level change;
   // at once with lodFade off). The old surface's GPU buffers are then freed; its arrays stay for debug.hero.prefer.
+  const SC_ANIM_CLOCK = 0, SC_PB_RATE = 1, SC_LAST_RENDER_T = 2, SC_CUR_DT = 3, SC_CUR_SIM_RATE = 4,
+    SC_CUR_SET_RATE = 5, SC_ANIM_RATE_NOW = 6, SC_CLOSE_K = 7, SC_XRAY_STRENGTH = 8, SC_LAST_ELAPSED = 9,
+    SC_STATE_CLOCK = 10, SC_LAST_WORLD = 11, SC_CUR_DAYLIGHT = 12, SC_PERCH_YAW = 13, SC_HERO_FADE_T = 14,
+    SC_SUB_TICK = 15, SC_DT = 16, SC_POSE_DT_ANIM = 17, SC_POSE_DT_REAL = 18, SC_NOW = 19, SC_ATTN_W = 20, SC_DT_ANIM = 21, SC_FAST = 22;
+  const SC = new Float64Array(24);
+  SC[SC_LAST_RENDER_T] = NaN; SC[SC_CUR_DT] = 1 / 60; SC[SC_CUR_SIM_RATE] = 60; SC[SC_CUR_SET_RATE] = 60;
+  SC[SC_ANIM_RATE_NOW] = 1; SC[SC_CUR_DAYLIGHT] = 1; SC[SC_HERO_FADE_T] = K_LOD_FADE; SC[SC_LAST_WORLD] = world.time;
+  const G_ARGS = new Float64Array(14), INV_IN = new Float64Array(3), BF_IN = new Float64Array(4);
+  const CAM_PREV = new Float64Array(14);
+  CAM_PREV[0] = NaN;
+
   const heroGeo: { procedural: THREE.BufferGeometry | null; asset: THREE.BufferGeometry | null } = { procedural: null, asset: null };
   const heroMeshes = new Map<THREE.BufferGeometry, LodMesh>();
-  let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null, heroFadeT = LOD_FADE;
+  let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null;
   const heroPick = createHeroPick();
   function offerHero(kind: 'procedural' | 'asset', geometry: THREE.BufferGeometry) {
     if (disposed) { geometry.dispose(); return; }
@@ -810,7 +895,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     heroNext = null;
     if (heroOut) { group.remove(heroOut.mesh); heroOut.mesh.count = 0; heroOut.mesh.geometry.dispose(); }
     heroOut = lods[3] ? { mesh: lods[3], slots: slotAttrs[3], fades: fadeAttrs[3] } : null;
-    heroFadeT = heroOut ? 0 : LOD_FADE;
+    SC[SC_HERO_FADE_T] = heroOut ? 0 : K_LOD_FADE;
     lods[3] = next.mesh; slotAttrs[3] = next.slots; fadeAttrs[3] = next.fades;
     next.mesh.count = 0; group.add(next.mesh);
     ready |= 8;
@@ -895,7 +980,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const xraySlots = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
   const xrayTint = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY * 3), 3).setUsage(THREE.DynamicDrawUsage);
   xrayGeo.setAttribute('aSlot', xraySlots); xrayGeo.setAttribute('aTint', xrayTint);
-  const xray = { uniforms: { uOpacity: { value: 0 }, uViewport: { value: new THREE.Vector2(1440, 900) }, uBias: { value: 0.9 }, uLine: { value: new THREE.Color(0.015, 0.02, 0.018) }, uFillK: { value: 1 }, uLens: { value: new THREE.Vector4() }, uLensAspect: { value: 1.6 } } };
+  const mkXF = (init: number) => { const u = { _d: 0, value: 0.5 }; u.value = init; return u; };
+  const xray = { uniforms: { uOpacity: mkXF(0), uViewport: { value: new THREE.Vector2(1440, 900) }, uBias: mkXF(0.9), uLine: { value: new THREE.Color(0.015, 0.02, 0.018) }, uFillK: mkXF(1), uLens: { value: new THREE.Vector4() }, uLensAspect: mkXF(1.6) } };
   const xrayFill = createSilhouetteMaterial(mats.texture, false, xray.uniforms);
   const xrayLine = createSilhouetteMaterial(mats.texture, true, xray.uniforms);
   const xrayMesh = new THREE.InstancedMesh(xrayGeo, xrayFill, CAPACITY);
@@ -905,7 +991,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   group.add(xrayOutline, xrayMesh);
   const tintColor = new THREE.Color();
   const GOLD_LINE = preToneMapped('#e2bf79', new THREE.Color()); // focal outline in the UI accent gold
-  let xrayStrength = 0;
   // Finer LODs are polygonized in a worker (~100–200 ms each), so neither startup nor the first seconds of play
   // block on them; without workers they are built after the first frames on the main thread.
   let pendingLods: number[] = [1, 0, 3];
@@ -961,9 +1046,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const proxies = Array.from({ length: CAPACITY }, proxyRow);
   const snapshot = { serial: 0, count: 0, rows: proxies.slice() };
   const driver = new Float32Array(4);
-  let lastWorld = world.time, frameCut = false;
+  let frameCut = false;
   const treeById = new Map<number, World['trees'][number]>();
-  let treesRef: World['trees'] | null = null;
+  const treeGroundY = new Map<number, number>();
+  let treesRef: World['trees'] | null = null, treesVer = 0;
   const waterById = new Map<number, World['water'][number]>();   // stage W6: where an animal going to drink looks
   let waterRef: World['water'] | null = null;
   const troopColor = new Map<number, string>();
@@ -980,7 +1066,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // event held on every stationary animal that permits it, started again when it ends. body: stands in for the
   // simulation's bodyStateOf (a harness world keeps no Track E state).
   const debug: {
-    clip: string | null; attention: boolean; lodFade: boolean; blink: boolean; idle: boolean; w8: boolean;
+    clip: string | null; attention: boolean; lodFade: boolean; blink: boolean; idle: boolean; w8: boolean; girdle: boolean;
     channels?: { coat?: number; belly?: number; flank?: number; lid?: number; only?: number }; idleForce?: { kind: number; site?: number; side?: 0 | 1 };
     body?: (c: Chimp) => BodyPercept | null;
     /** Harness: forces the groomee posture (GROOMEE). */ groomee?: number; /** Harness: forces the resting posture in a crown (PERCH). */ perch?: number; anim?: (id: number) => Anim | undefined; feet?: (id: number) => unknown;
@@ -994,7 +1080,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     /** GP-5: colour triangles submitted this frame. body is every level's mesh (hero is the hero meshes' share of it),
      * shell the layers drawn, withheld the layers the shot budget keeps back once their fade has ended. */
     triangles: { body: number; shell: number; hero: number; withheld: number };
-  } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0,
+  } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, girdle: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0,
     hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset', id: -1 }, heroShells: false,
     shotBudget: HERO_SHOT_TRIANGLE_BUDGET, triangles: { body: 0, shell: 0, hero: 0, withheld: 0 } };
   // Harness probe (?debug=feet): ankle and wrist world points, stance flags, lock states and counters.
@@ -1009,16 +1095,137 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const k = a.locks[l];
       return { x: TP[0], y: TP[1], z: TP[2], ground: ctx.groundHeight(TP[0], TP[2]), stance: a.out.v[PI.contact + l] > 0.5 && a.out.v[PI.ik + l * 5 + 3] > 0.5, lock: k.state, lx: k.lx, ly: k.ly, lz: k.lz, cause: k.cause, causeDrift: k.causeDrift, replants: k.replants };
     });
-    return { contacts, clip: a.clip, gait: a.gait, regime: a.gs.regime, stride: a.gs.stride, f: a.gs.f, speed: a.speed / a.morph.size, moving: a.moving, planted: a.planted, size: a.morph.size, heading: a.heading, ...a.dbg };
+    return { contacts, clip: a.clip, gait: a.gait, regime: a.gs.regime, stride: a.gs.stride, f: a.gs.f, speed: a.speed / a.morph.size, moving: a.moving, planted: a.planted, size: a.morph.size, heading: a.heading, ...a.ap.dbg };
   };
-  let animClock = 0;
   const groomTargets = Array.from({ length: CAPACITY }, groomSnapshot);
+  // Flat per-slot [x, y, z, size] for groomTargets so per-frame captures never box on object fields (GP-1).
+  const groomMeta = new Float64Array(CAPACITY * 4);
+  let hasActiveNests = false, hasActiveRemains = false, hasActivePrey = false;
   const pctx: PoseCtx = {
     t: 0, time: 0, phase: 0, speedU: 0, freq: 0, seed: 0, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
     vocal: null, hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.6, lapse: 0,
-    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0,
+    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0, gaitV2: true, cues: undefined,
   };
-  const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), Q3 = new THREE.Quaternion(), E = new THREE.Euler();
+  // Monomorphic GroundQueries shape for both groundFullQ and groundPlaneQ so contact.ts probe inlines ctx.groundHeight.
+  const zeroPuddle = () => 0;
+  const gh = ctx.groundHeight;
+  const lightPrev = new Float64Array([NaN, NaN, NaN, NaN]);
+  const groundFullQ: GroundQueries = ctx.contactSurface
+    ? {
+      contactSurface: ctx.contactSurface,
+      contactSurfaceAt(pt: Float64Array, o: number, out: ContactSurface): boolean { return ctx.contactSurface!(pt[o], pt[o + 2], out); },
+      puddleDepth: ctx.puddleDepth ?? zeroPuddle,
+    }
+    : {
+      contactSurface(x: number, z: number, out: ContactSurface): boolean {
+        const y = gh(x, z);
+        if (y - y !== 0) return false;
+        const gx = (gh(x + 0.05, z) - gh(x - 0.05, z)) * 10, gz = (gh(x, z + 0.05) - gh(x, z - 0.05)) * 10;
+        const n = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+        out.y = y; out.nx = -gx * n; out.ny = n; out.nz = -gz * n; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
+        return true;
+      },
+      contactSurfaceAt(pt: Float64Array, o: number, out: ContactSurface): boolean {
+        const x = pt[o], z = pt[o + 2], y = gh(x, z);
+        if (y - y !== 0) return false;
+        const gx = (gh(x + 0.05, z) - gh(x - 0.05, z)) * 10, gz = (gh(x, z + 0.05) - gh(x, z - 0.05)) * 10;
+        const n = 1 / Math.sqrt(gx * gx + 1 + gz * gz);
+        out.y = y; out.nx = -gx * n; out.ny = n; out.nz = -gz * n; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
+        return true;
+      },
+      puddleDepth: zeroPuddle,
+    };
+  const groundPlaneQ: GroundQueries = ctx.contactSurface
+    ? groundFullQ
+    : {
+      contactSurface(x: number, z: number, out: ContactSurface): boolean {
+        const y = gh(x, z);
+        if (y - y !== 0) return false;
+        out.y = y; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
+        return true;
+      },
+      contactSurfaceAt(pt: Float64Array, o: number, out: ContactSurface): boolean {
+        const y = gh(pt[o], pt[o + 2]);
+        if (y - y !== 0) return false;
+        out.y = y; out.nx = 0; out.ny = 1; out.nz = 0; out.kind = 0; out.objectId = -1; out.waterY = -Infinity; out.solidY = y;
+        return true;
+      },
+      puddleDepth: zeroPuddle,
+    };
+  const SURF = createContactSurface();
+  const PLANE_RES = new Float64Array(6), GIRDLE_RES = new Float64Array(5);
+  const END_WORLD = new Float32Array(3), WORLD_TGT = new Float64Array(12);
+  const LAND_OUT = new Float64Array(1), LEAP_OUT = new Float64Array(3), CLING_OUT = new Float64Array(3), FUR_OUT = new Float64Array(3);
+  const G_PT = new Float64Array(3), SCRATCH_T = new Float64Array(1);
+  const G_P1 = new Float32Array(3), G_P2 = new Float32Array(3), G_Q1 = new Float32Array(4), G_M0 = new Float32Array(3), G_M1 = new Float32Array(3);
+  const cling = createCling(CAPACITY);
+  const land = createLand(CAPACITY);
+  const attachW = new Float32Array(CAPACITY);
+  const groomPrims = chimpField(0.0125, false).prims;
+  const BH_TBL = new Float64Array(4);
+  // One-time per-process JIT warmup of rare-event zero-alloc biomechanics kernels (groom SDF, scratch, groomee postures,
+  // idle transitions, touchdown replan, rotation-vector inertialization) on throwaway scratch so first-hit gameplay
+  // events never trigger Sparkplug GC spikes or cold-branch eager deopts (GP-1). Runs once in ~6 ms; touches no World.
+  if (!kernelsWarmed) {
+    kernelsWarmed = true;
+    const wFk = createFK(), wM = createMorph(), wP = createPose(), wP2 = createPose(), wW = new Pw().bind(wP);
+    solveFK(wP, wM, wFk);
+    const wPt = new Float64Array(3), wGc32 = new Float32Array(GROOM_CONTACT), wGc64 = new Float64Array(GROOM_CONTACT), wSw = new Float32Array(3), wT = new Float64Array(6);
+    for (let i = 0; i < groomPrims.length; i++) {
+      const p = groomPrims[i];
+      wPt[0] = (p.min[0] + p.max[0]) * 0.5; wPt[1] = (p.min[1] + p.max[1]) * 0.5; wPt[2] = (p.min[2] + p.max[2]) * 0.5;
+      groomContactPrims(wFk, wM, groomPrims, wPt, 0, (i & 7) === 0 ? wGc64 : wGc32);
+    }
+    wPt[0] = 1.5; wPt[1] = 0.5; wPt[2] = 1.5;
+    for (let i = 0; i < 4; i++) groomContactPrims(wFk, wM, groomPrims, wPt, 0, wGc32);
+    for (let i = 0; i < 2000; i++) {
+      wT[0] = (i & 31) * 0.08;
+      scratchWristAt(wFk, wM, i & 3, (i & 1) as 0 | 1, wT, 0, wSw);
+      handHolds(wP.v, (i & 1) as 0 | 1);
+    }
+    const wCues = createCues();
+    const wCtx: PoseCtx = {
+      t: 0.5, time: 1.5, phase: 0.25, speedU: 0, freq: 0, seed: 0.37, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
+      vocal: null, hasTarget: true, tx: 0, ty: 0, tz: 0.4, tdist: 0.4, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.55, lapse: 0,
+      pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 1.2, side: 1, settle: 0, gaitV2: true, cues: undefined,
+    };
+    for (let i = 0; i < 1500; i++) {
+      wCtx.cues = (i & 1) ? wCues : undefined;
+      wCtx.role = i & 3; wCtx.seed = (i & 1) ? 0.73 : 0.27; wCtx.t = 0.2 + (i & 15) * 0.1; wCtx.time = 1 + (i & 31) * 0.1;
+      CLIPS.groomee(wW.reset(), wCtx);
+      wT[0] = (i % 97) / 97; groomeePostureAt(wT, 0, (i & 1) === 0, (i & 2) !== 0, (i & 4) !== 0, undefined);
+      wCtx.cues = wCues; wCtx.role = i & 1; wCues.roll.partner = (i & 2) ? 2 : -1; wCues.roll.side = (i & 4) ? 1 : -1;
+      wCues.roll.brace = 0.5; wCues.roll.arc = 0.5; wCues.roll.r = 0.5; wCues.roll.grip = 0.5;
+      CLIPS.play(wW.reset(), wCtx);
+    }
+    const wIdle = createIdle(1);
+    for (let i = 0; i < 2000; i++) {
+      wT[0] = 0.35; wT[1] = 2; wT[2] = 1.5; wT[3] = 1.5; wT[4] = (i & 3) === 0 ? 0 : 1.5;
+      const al = (i % 19 === 0) ? 0 : (i % 17 === 0) ? (1 << 1) : 0x3e;
+      if (i % 23 === 0) wIdle.lean = (i & 1) ? 1 : -1;
+      idleStepAt(wIdle, (i & 7) + 1, al, wT);
+    }
+    const wCc = createContactCache(), wSurf = createContactSurface();
+    for (let i = 0; i < 1500; i++) {
+      wCc.tgt[0] = (i & 1) ? 2.5 : -2.5; wCc.tgt[1] = (i & 2) ? 0.45 : -0.15; wCc.tgt[2] = (i & 4) ? 2.5 : -2.5;
+      predictTouchdown(wCc, i & 3, groundFullQ, wSurf);
+      wT[0] = (i & 15) / 15; wT[1] = 0.05; wT[2] = (i & 1) ? 0.18 : -0.05; wT[3] = 0.12;
+      replanSwingAt(wT);
+    }
+    const wRi = createRotInertia(), wVel = new Float32Array(POSE_SIZE), wSkip = new Uint8Array(POSE_SIZE);
+    wP2.v[B.hips * 3] = 1.2; wP2.v[B.uarmL * 3] = -1.5;
+    for (let i = 0; i < 1200; i++) {
+      wT[0] = 0.3; startRotInertiaAt(wRi, wP.v, wVel, wP2.v, wT, 0, wSkip);
+      wT[0] = 0.05; stepRotInertiaAt(wRi, wT, 0);
+      applyRotInertiaEuler(wRi, wP2.v);
+    }
+  }
+  const kinetic = createKineticBank();
+  const supIn = createSupportInput(), rowIn = createRowInput(), snapIn = createSnapshotInput();
+  const riderKgArr = new Float64Array(CAPACITY);
+  let curEpoch = 0, supportsSerial = -1, phaseAPrepared = false, phaseAFrame = -1;
+  const TAU = Math.PI * 2;
+  const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q3 = new THREE.Quaternion();
   const TP = new Float32Array(3), TQ4 = new Float32Array(4);
   const frustum = new THREE.Frustum(), projView = new THREE.Matrix4(), sphere = new THREE.Sphere();
   const anchor = new THREE.Vector3();
@@ -1032,37 +1239,92 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     pick.matrixAutoUpdate = false;
     group.add(pick);
     picks.push(pick);
-    const a: Anim = {
-      id: chimp.id, slot, chimp, morph: createMorph(), fk: createFK(), cur: createPose(), out: createPose(), w: new Pw(),
-      clip: '', clipT: 0, role: 0, gait: null, phase: hash01(chimp.id, 3),
-      x: chimp.position[0], y: 0, z: chimp.position[2], heading: chimp.heading ?? 0, speed: 0, vel: 0, inited: false,
-      track: createTrack(chimp.position[0], Math.max(0, chimp.position[1] ?? 0), chimp.position[2]), acts: createActTrack(), ox: 0, oz: 0,
-      act: chimp.action, actTarget: chimp.targetId, way: Way.none, tagWay: Way.none, beat: createBeat(), late: 0, intent: 0, posture: Posture.other, trunkK: 0, onTrunk: false, nestOk: false, nestX: 0, nestY: 0, nestZ: 0, nestK: 1, nestFor: NaN, nestDoneAt: Infinity, nestRampT: 0, nestRampK: 0, nestTop: 0, nt: nestTurnState(), nestSlew: false, hs: { v: 0 }, nestWas: false,
-      hootUntil: NaN, hootT: 1e6, hootN: 0, hootArousal: 0.3, hootJoin: 0, hootK: 0, hootOver: true,
-      refSpeed: 0, moveSpeed: 0, settle: 0, moving: false, stillT: 0, fastGait: false, turnRate: 0, climbDy: 0, dist: 0, strides: 0, poseDt: 0,
-      gs: { f: 0, stride: 0, regime: Regime.natural }, lapse: 0, locks: [createLock(), createLock(), createLock(), createLock()], drop: 0, planted: false, bank: 0,
-      inert: createInertia(POSE_SIZE), prevOut: new Float32Array(POSE_SIZE), prevCur: new Float32Array(POSE_SIZE), outVel: new Float32Array(POSE_SIZE), skip: new Uint8Array(POSE_SIZE), hold: new Float32Array(12), holdMask: 0,
-      callBend: createBendHint(), callBendActive: false,
-      dbg: { clipSwitches: 0, moveToggles: 0, replants: 0 },
-      attn: createAttention(), lk: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }], lookW: 0, eye: [{ x: 0, v: 0 }, { x: 0, v: 0 }], blink: createBlink(chimp.id), exert: 0,
-      branch: branchFrame(), transfer: createTransfer(), cues: createCues(), headLag: createHeadLag(), poseAge: 0, posed: -1, riding: -1, riderMode: 0, envelope: riderEnvelope(),
-      rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
-      tx: chimp.position[0], tz: chimp.position[2], headingTarget: null,
-      bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0, carry: 0, carryBlend: 0, carrierId: -1, putDown: false, holds: false,
-      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0,
-      bristle: 0, dim: 0, fade: 0, blinkAt: hash01(chimp.id, 9) * 4, mouth: 0, grin: 0, appearanceAt: -1, deadAt: null,
-      px: 0, visible: true, lod: 2, hadTips: false, drainTips: false, lodFrom: 2, lodT: 99, poseAccum: 99, lastSkinFrame: -1, head: new THREE.Vector3(), top: 1, troopColor: '#cccccc',
-      pick, partnerId: -1, shellCut: 0, look: new Float32Array(3), hasLook: false, paired: false, pairClip: null, onBranch: false,
-      up: false, seatHost: -1, seatX: 0, seatY: 0, seatZ: 0, seatFace: NaN, sx: 0, sy: 0, sz: 0, seated: false, glide: 0, perchRole: 0, lies: false,
+    const cr: AnimCrown = {
+      nestOk: false, nestX: 0, nestY: 0, nestZ: 0, nestK: 1, nestFor: NaN, nestDoneAt: Infinity, nestRampT: 0, nestRampK: 0, nestTop: 0, nt: nestTurnState(), nestSlew: false, hs: { v: 0 }, nestWas: false,
+      onBranch: false, up: false, seatHost: -1, seatX: 0, seatY: 0, seatZ: 0, seatFace: NaN, sx: 0, sy: 0, sz: 0, seated: false, glide: 0, perchRole: 0, lies: false,
       gFrame: -1, gx: 0, gy: 0, gz: 0, gyaw: 0, gt0: 0, gt1: 0, gOn: false, wasHost: false, g0: 0, g1: 0, gm: 0, gr: 0.1, gJoin: -1, nursed: false, holdsBack: false,
       ownFrame: -1, ownX: 0, ownY: 0, ownZ: 0, ownYaw: 0, ownLimb: false, ownTop: Infinity, ownSrc: -1, ownCut: -1,
       cx: 0, cy: 0, cz: 0, cFrame: -9, qx: 0, qy: 0, qz: 0, clamber: false, clamberK: 0, clamberV: 0, clamberD: 0, clamberYaw: 0, clamberPitch: 0, crownH: 0,
-      deadCarried: false, deadDrop: false, dropX: 0, dropZ: 0, climbTree: -1, drumTree: -1,
+      deadCarried: false, deadDrop: false, dropX: 0, dropZ: 0, climbTree: -1,
       drinkSimX: NaN, drinkSimZ: NaN, drinkOk: false, drinkX: 0, drinkZ: 0, drinkWet: false, drinkIx: 0, drinkIz: 0,
-      pCode: 0, pSince: 0, pPub: 0, pPubAt: 0, pIndex: 0, pCount: 0, pAhead: -1, pBehind: -1, pVariant: Listen.wait, pSide: 1, patrolAt: -1e9, relBristle: 0,
-      tg: createChannels(), ch: { belly: 0, flank: 0, lid: 0, arousal: 0, fear: 0, breath: 0 }, stateAt: -1,
-      breathPh: hash01(chimp.id, 53), breathAmp: 1, idle: createIdle(chimp.id), scratchK: 0, leanK: 0, glanceId: -1, bears: 0,
+      leapActive: false, leapT: 0, leapDur: 0,
+      leapX0: 0, leapY0: 0, leapZ0: 0, leapX1: 0, leapY1: 0, leapZ1: 0,
+      landedFrame: -1, waterY: -Infinity,
+    };
+    const ap: AnimAux = {
+      fur: new Float32Array(3), skin: new Float32Array(3), gray: -0, beard: -0, bald: -0, tuft: -0, mottle: -0,
+      blinkAt: _hash01(chimp.id, 9) * 4, appearanceAt: -1, deadAt: NaN,
+      look: new Float32Array(3), hasLook: false,
+      prevCur: new Float32Array(POSE_SIZE), skip: new Uint8Array(POSE_SIZE), hold: new Float32Array(12), holdMask: 0,
+      callBend: createBendHint(), callBendActive: false,
+      dbg: { clipSwitches: 0, moveToggles: 0, replants: 0 },
+      exert: 0, riding: -1, riderMode: 0,
+      hootUntil: NaN, hootT: 1e6, hootN: 0, hootArousal: 0.3, hootJoin: 0, hootK: 0, hootOver: true,
+      stateAt: -1, breathPh: _hash01(chimp.id, 53), breathAmp: 1, leanK: 0, glanceId: -1, bears: 0,
       scrSite: 0, scrSide: 0, scrT: 0, scrFrom: 0, scrCut: -1,
+      gazeYaw: 0, gazeYawInit: false,
+      earFlick: createEarFlick(chimp.id), earOut: new Float32Array(2),
+      breath: createBreath(_hash01(chimp.id, 53), _hash01(chimp.id, 51)), accelState: new Float64Array(1), prevSpeed: 0,
+      stanceMask: 0, stanceEnded: 0, replanMask: 0,
+      lastDPhase: 0, stepDx: 0, stepDz: 0, prevLp: 0.55, prevFlat: 0,
+      replanY0: new Float64Array(4), replanY1: new Float64Array(4),
+      groomSiteN: -1, groomPartner: -1, groomValid: false,
+      groomC0: new Float64Array(GROOM_CONTACT), groomC1: new Float64Array(GROOM_CONTACT),
+      supTree: -1, supLimb: -1, supU: 0.5,
+      supTree0: -1, supLimb0: -1, supU0: 0.5, supW0: 1,
+      supTree1: -1, supLimb1: -1, supU1: 0.5, supW1: 0,
+      transferStepFrame: -1, transferStartFrame: -1, cutFrame: -1,
+      dragFrame: -1, dragTipX: 0, dragTipZ: 0,
+      relBristle: 0, patrolAt: -1e9,
+      pIndex: 0, pCount: 0, pAhead: -1, pBehind: -1, pVariant: Listen.wait, pSide: 1,
+      poseDt: 0,
+      subBuf: new Float64Array(24),
+    };
+    const ca: AnimCache = {
+      h1: _hash01(chimp.id, 1), h2: _hash01(chimp.id, 2), h5: _hash01(chimp.id, 5),
+      h13: _hash01(chimp.id, 13) * 100, h17: _hash01(chimp.id, 17), h19: _hash01(chimp.id, 19),
+      h21: _hash01(chimp.id, 21), h29: _hash01(chimp.id, 29), h31: _hash01(chimp.id, 31),
+      h41: _hash01(chimp.id, 41), h43: _hash01(chimp.id, 43), h44: _hash01(chimp.id, 44),
+      h45: _hash01(chimp.id, 45), h46: _hash01(chimp.id, 46), h71: _hash01(chimp.id, 71),
+      h87: 0.88 + 0.24 * _hash01(chimp.id, 87),
+      reach: new Float32Array(4), pickPrev: new Float32Array([NaN, NaN, NaN, NaN, NaN, NaN]),
+      gCacheX: NaN, gCacheZ: NaN, gCacheH: NaN, gCacheA: NaN, gCacheSt: -1, gCacheEp: -1,
+      gCacheG: 0, gCacheP: 0, gCacheR: 0, gCacheW: -Infinity, gCacheSettled: false,
+      limbSurfX: new Float64Array([NaN, NaN, NaN, NaN]), limbSurfZ: new Float64Array([NaN, NaN, NaN, NaN]), limbSurfY: new Float64Array(4),
+      appAge: NaN, appInj: NaN, appFur: NaN, appFace: NaN, appStage: '', appSex: '',
+      treeVer: -1, treeGId: -1, treeGY: 0, treeTopY: Infinity,
+    };
+    const a: Anim = {
+      id: chimp.id, slot, chimp, morph: createMorph(), fk: createFK(), cur: createPose(), out: createPose(), w: new Pw(), pick,
+      clip: '', clipT: 0, role: 0, gait: null, phase: _hash01(chimp.id, 3),
+      x: chimp.position[0], y: 0, z: chimp.position[2], heading: chimp.heading ?? 0, speed: 0, vel: 0, inited: false,
+      refSpeed: 0, moveSpeed: 0, settle: 0,
+      track: createTrack(chimp.position[0], Math.max(0, chimp.position[1] ?? 0), chimp.position[2]), acts: createActTrack(),
+      act: chimp.action, actTarget: chimp.targetId, way: Way.none, tagWay: Way.none,
+      beat: createBeat(), late: 0, intent: 0, posture: Posture.other,
+      trunkK: 0, onTrunk: false, ox: 0, oz: 0,
+      moving: false, stillT: 0, fastGait: false, turnRate: 0, climbDy: 0, dist: 0, strides: 0,
+      gs: { f: 0, stride: 0, regime: Regime.natural }, lapse: 0, locks: [createLock(RELEASE_TAU), createLock(RELEASE_TAU), createLock(RELEASE_TAU), createLock(RELEASE_TAU)], drop: 0, planted: false, bank: 0,
+      inert: createInertia(POSE_SIZE), prevOut: new Float32Array(POSE_SIZE), outVel: new Float32Array(POSE_SIZE),
+      attn: createAttention(), lk: [{ x: -0, v: -0 }, { x: -0, v: -0 }, { x: -0, v: -0 }], lookW: -0, eye: [{ x: -0, v: -0 }, { x: -0, v: -0 }], blink: createBlink(chimp.id),
+      branch: branchFrame(), transfer: createTransfer(), cues: createCues(),
+      headLag: createHeadLag(), poseAge: 0, posed: -1,
+      envelope: riderEnvelope(), rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
+      tx: chimp.position[0], tz: chimp.position[2], headingTarget: NaN,
+      bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0,
+      carry: 0, carryBlend: 0, carrierId: -1, putDown: false, holds: false,
+      bristle: 0, dim: 0, fade: 0, mouth: 0, grin: 0,
+      px: 0, visible: true, lod: 2, poseAccum: 99, lastSkinFrame: -1,
+      hadTips: false, drainTips: false, lodFrom: 2, lodT: 99,
+      head: new THREE.Vector3(), top: 1, troopColor: '#cccccc',
+      partnerId: -1, shellCut: 0, paired: false, pairClip: null,
+      drumTree: -1,
+      pCode: 0, pSince: 0, pPub: 0, pPubAt: 0,
+      tg: createChannels(), ch: { belly: 0, flank: 0, lid: 0, arousal: 0, fear: 0, breath: 0 },
+      idle: createIdle(chimp.id), scratchK: 0,
+      girdle: createGirdle(), cc: createContactCache(), rotInert: createRotInertia(), gaze: createGaze(),
+      baseBy: 0, planeG: 0, planePitch: 0, planeRoll: 0,
+      cr, ap, ca,
     };
     pairPool[a.slot] = { a, b: a, kind: '', sep: 0, bHeading: 0, clipA: null, clipB: null, roleA: 0, roleB: 0, tree: false, placeB: false };
     anims.set(chimp.id, a);
@@ -1075,6 +1337,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     group.remove(a.pick);
     picks.splice(picks.indexOf(a.pick), 1);
     mats.data.fill(0, a.slot * ROW_TEXELS * 4, (a.slot + 1) * ROW_TEXELS * 4);
+    resetCling(cling, a.slot); land.depth[a.slot] = 0; land.t[a.slot] = 0; attachW[a.slot] = 0;
     freeSlots.push(a.slot);
   }
 
@@ -1086,25 +1349,29 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   linearRGB('#dca697', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
   const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
   function updateAppearance(a: Anim) {
-    const c = a.chimp;
-    const fur = c.appearance?.fur ?? hash01(c.id, 1);
-    const age = c.age ?? 20;
+    const c = a.chimp, ca = a.ca;
+    const fur = c.appearance?.fur ?? ca.h1;
+    const light = c.appearance?.face ?? ca.h2;
+    const age = c.age ?? 20, inj = c.injury ?? 0;
+    if (ca.appAge === age && ca.appInj === inj && ca.appFur === fur && ca.appFace === light && ca.appStage === c.stage && ca.appSex === c.sex) return;
+    ca.appAge = age; ca.appInj = inj; ca.appFur = fur; ca.appFace = light; ca.appStage = c.stage; ca.appSex = c.sex;
     computeMorph(c, a.morph);
+    for (let l = 0; l < 4; l++) ca.reach[l] = reachOf(a, l);
+    ca.gCacheEp = -1;
     // Fur: black to dark brown; elders brown and grizzled.
-    mixRGB(FUR_BLACK, FUR_BROWN, clamp(fur * 0.85 + smoothstep(30, 45, age) * 0.3, 0, 1), a.fur);
+    mixRGB(FUR_BLACK, FUR_BROWN, _clamp(fur * 0.85 + _smoothstep(30, 45, age) * 0.3, 0, 1), a.ap.fur);
     // Face: infants pale pink, freckling through juvenility, darkening with age; seeds keep some adults light-faced.
-    const light = c.appearance?.face ?? hash01(c.id, 2);
-    if (age < 5) mixRGB(FACE_INFANT, FACE_JUV, smoothstep(0.5, 5, age), a.skin);
+    if (age < 5) mixRGB(FACE_INFANT, FACE_JUV, _smoothstep(0.5, 5, age), a.ap.skin);
     else {
-      mixRGB(FACE_JUV, FACE_ADULT, smoothstep(5, 16, age) * (0.85 + 0.15 * (1 - light)), tmpA);
+      mixRGB(FACE_JUV, FACE_ADULT, _smoothstep(5, 16, age) * (0.85 + 0.15 * (1 - light)), tmpA);
       mixRGB(tmpA, FACE_LIGHT, light * light * 0.35, tmpB);
-      a.skin.set(tmpB);
+      a.ap.skin.set(tmpB);
     }
-    a.mottle = clamp((smoothstep(3, 12, age) * 0.6 + smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * hash01(c.id, 7)), 0, 1);
-    a.gray = smoothstep(24, 42, age) * (0.55 + 0.45 * hash01(c.id, 8));
-    a.beard = smoothstep(10, 22, age) * (0.4 + 0.5 * hash01(c.id, 11));
-    a.bald = smoothstep(16, 32, age) * (c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3);
-    a.tuft = 1 - smoothstep(3, 5.5, age);
+    a.ap.mottle = _clamp((_smoothstep(3, 12, age) * 0.6 + _smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * _hash01(c.id, 7)), 0, 1);
+    a.ap.gray = _smoothstep(24, 42, age) * (0.55 + 0.45 * _hash01(c.id, 8));
+    a.ap.beard = _smoothstep(10, 22, age) * (0.4 + 0.5 * _hash01(c.id, 11));
+    a.ap.bald = _smoothstep(16, 32, age) * (c.sex === 'female' ? 1 : 0.65) * (_hash01(c.id, 12) > 0.25 ? 1 : 0.3);
+    a.ap.tuft = 1 - _smoothstep(3, 5.5, age);
   }
 
   function missingAnim(c: Chimp) { return !anims.has(c.id); }
@@ -1121,8 +1388,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       for (const c of world.chimps) if (!anims.has(c.id)) addAnim(c);
     }
     if (treesRef !== world.trees || treeById.size !== world.trees.length) {
-      treesRef = world.trees; treeById.clear();
-      for (const t of world.trees) treeById.set(t.id, t);
+      treesRef = world.trees; treesVer++; treeById.clear(); treeGroundY.clear();
+      for (const t of world.trees) { treeById.set(t.id, t); treeGroundY.set(t.id, ctx.groundHeight(t.position[0], t.position[2])); }
     }
     if (waterRef !== world.water || waterById.size !== world.water.length) {
       waterRef = world.water; waterById.clear();
@@ -1161,7 +1428,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // or one that has set off on a trip (its partner would be laid out against a walking animal and reach after it).
     if (!pairReach(a.track.x, a.track.y, a.track.z, b.track.x, b.track.y, b.track.z)) return;
     // (Set off: its drawn path moves over the ground or up and down, the test that turned its drawn act into the trip.)
-    if (a.onTrunk || b.onTrunk || (BODY_SIGN[b.act] === 'go' && (b.moving || hyp2(b.track.vx, b.track.vz) > MOVE_MPS * 3600 || Math.abs(b.track.vy) > MOVE_MPS * 3600))) return;
+    if (a.onTrunk || b.onTrunk || (BODY_SIGN[b.act] === 'go' && (b.moving || Math.sqrt(b.track.vx * b.track.vx + b.track.vz * b.track.vz) > MOVE_MPS * 3600 || Math.abs(b.track.vy) > MOVE_MPS * 3600))) return;
     let kind = '', sep = 0, bHeading = 0, clipA: string | null = null, clipB: string | null = null, roleA = 0, roleB = 0;
     const mutual = b.actTarget === c.id && b.act === act;
     if (act === 'groom') {
@@ -1188,27 +1455,35 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         kind = 'groom'; sep = mutual ? 0.39 : 0.36;
         // Stage W9 (stylization; poses.ts groomerRole): a partner with an infant on its body is groomed where the infant
         // is not. Face to face the hands stay on the shoulders and head of one holding an infant on the belly.
-        if (mutual) { clipB = 'groom'; roleA = groomerRole(true, b.holdsBack, b.holds && !b.holdsBack); roleB = groomerRole(true, a.holdsBack, a.holds && !a.holdsBack); bHeading = Math.PI; }
+        if (mutual) { clipB = 'groom'; roleA = groomerRole(true, b.cr.holdsBack, b.holds && !b.cr.holdsBack); roleB = groomerRole(true, a.cr.holdsBack, a.holds && !a.cr.holdsBack); bHeading = Math.PI; }
         // A receiver that is itself grooming a third animal keeps its own grooming clip and place (stage W5; a drawing
         // rule, not a source): no receiver clip or posture for it; this groomer works on it where it sits.
         else if (groomsThird(b, a)) clipB = null;
         else if (PASSIVE.has(b.act)) {
-          clipB = 'groomee'; bHeading = hash01(a.id, 21) > 0.35 ? 0 : 0.6 * (hash01(b.id, 5) > 0.5 ? 1 : -1);
+          const bh5 = b.ca.h5;
+          const bSign = bh5 > 0.5 ? 1 : -1;
+          clipB = 'groomee';
+          const hBase = a.ca.h21 > 0.35 ? 0 : 0.6 * bSign;
+          BH_TBL[0] = hBase; BH_TBL[1] = hBase; BH_TBL[2] = bSign * (Math.PI * 0.5); BH_TBL[3] = 0;
           // Groomee posture (grooming v2; stylization, no source): one per pair and bout of 40–70 s. Lying postures
           // only on the ground; a prone receiver lies across the groomer's front, one on its side turns its back.
-          const period = 40 + 30 * hash01(b.id, 29), bout = Math.floor((animClock + hash01(a.id * 13 + b.id, 31) * period) / period);
-          const pick = hash01(b.id * 7 + bout, 37), ground = (bc.position[1] ?? 0) < 0.5 && b.elevated < 0.5 && b.carry === 0;
+          const period = 40 + 30 * b.ca.h29;
+          let h31 = Math.imul(((a.id * 13 + b.id) | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(31 + 0x632be5ab, 0xc2b2ae35);
+          h31 ^= h31 >>> 15; h31 = Math.imul(h31, 0x2c1b3c6d); h31 ^= h31 >>> 12; h31 = Math.imul(h31, 0x297a2d39); h31 ^= h31 >>> 15;
+          const bout = Math.floor((SC[SC_ANIM_CLOCK] + ((h31 >>> 0) / 4294967296) * period) / period);
+          let h37 = Math.imul(((b.id * 7 + bout) | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(37 + 0x632be5ab, 0xc2b2ae35);
+          h37 ^= h37 >>> 15; h37 = Math.imul(h37, 0x2c1b3c6d); h37 ^= h37 >>> 12; h37 = Math.imul(h37, 0x297a2d39); h37 ^= h37 >>> 15;
+          const pick = (h37 >>> 0) / 4294967296, ground = (bc.position[1] ?? 0) < 0.5 && b.elevated < 0.5 && b.carry === 0;
           // Stage W5: an animal with an infant on its body never lies down under the groomer (the infant would be
           // pressed into the ground), and one cradling a dead infant, or groomed by the infant it holds, stays seated
           // (the cradling arm is the left one: no raised arm either). The harness override passes the same tests.
           const dead = (bc.carryingDeadId ?? -1) >= 0;
-          roleB = groomeePosture(pick, ground, dead || b.holds, dead || (a.carry !== 0 && a.carrierId === b.id), debug.groomee);
-          if (roleB === GROOMEE.prone) bHeading = (hash01(b.id, 5) > 0.5 ? 1 : -1) * Math.PI / 2;
-          else if (roleB === GROOMEE.side) bHeading = 0;
+          G_ARGS[0] = pick;
+          roleB = groomeePostureAt(G_ARGS, 0, ground, dead || b.holds, dead || (a.carry !== 0 && a.carrierId === b.id), debug.groomee);
           // Stage W9: with an infant riding on its back the receiver turns to the groomer, who works on its front
           // (before this the hands combed through the infant). Not one cradling a dead infant: it keeps its seat.
-          roleA = groomerRole(false, b.holdsBack && !dead, false);
-          if (roleA === GROOM_FRONT) bHeading = Math.PI;
+          roleA = groomerRole(false, b.cr.holdsBack && !dead, false);
+          bHeading = roleA === 1 ? Math.PI : BH_TBL[roleB & 3];
         }
         else return;
         break;
@@ -1216,12 +1491,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (b.act !== 'play') return;
         kind = 'play'; sep = 0.22;
         // (Stage W12: the two swap roles every 2.4 to 4.2 s by pair; it was every 3 s for every pair.)
-        if (hash01(a.id * 7 + b.id, 2) > 0.7) {
+        let h2p = Math.imul(((a.id * 7 + b.id) | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(2 + 0x632be5ab, 0xc2b2ae35);
+        h2p ^= h2p >>> 15; h2p = Math.imul(h2p, 0x2c1b3c6d); h2p ^= h2p >>> 12; h2p = Math.imul(h2p, 0x297a2d39); h2p ^= h2p >>> 15;
+        if ((h2p >>> 0) / 4294967296 > 0.7) {
           clipA = 'tickle'; clipB = 'play'; roleB = 1; kind = 'tickle'; sep = 0.3; bHeading = Math.PI;
         } else {
-          if (!mutual || a.carry || b.carry || a.holds || b.holds || a.track.y > 0.3 || b.track.y > 0.3 || curSimRate > ABOUT_MAX_RATE) return;
+          if (!mutual || a.carry || b.carry || a.holds || b.holds || a.track.y > 0.3 || b.track.y > 0.3 || SC[SC_CUR_SIM_RATE] > K_ABOUT_MAX_RATE) return;
           const r = a.cues.roll;
-          stepRoll(r, a.id, b.id, a.cues.play.next, frameNo, curDt, frameCut || a.track.jumped || b.track.jumped);
+          stepRollAt(r, a.id, b.id, a.cues.play.next, frameNo, SC, SC_CUR_DT, frameCut || a.track.jumped || b.track.jumped);
           const other = b.cues.roll;
           other.stamp = frameNo; other.partner = a.id; other.time = r.time; other.episode = r.episode; other.top = r.top;
           other.arc = r.arc; other.side = -r.side; other.grip = r.grip; other.brace = r.brace; other.r = r.r;
@@ -1273,7 +1550,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           const dx = b.tx - a.tx, dz = b.tz - a.tz;
           const min = 0.36 * (a.morph.size + b.morph.size);
           if (Math.abs(dx) > min || Math.abs(dz) > min) continue;
-          const d = hyp2(dx, dz);
+          const d = Math.sqrt(dx * dx + dz * dz);
           if (d >= min) continue;
           if (contactPairs[a.slot * CAPACITY + b.slot]) continue;
           const ux = d > 1e-4 ? dx / d : Math.sin(a.id * 1.7), uz = d > 1e-4 ? dz / d : Math.cos(a.id * 1.7);
@@ -1288,7 +1565,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const trunkRadius = (t: World['trees'][number]) => 0.28 + (t.height ?? 20) * 0.017;
   function nearestTree(x: number, z: number, maxD: number) { return treeIndex.nearest(x, z, maxD); }
   const treeCache = new Map<number, number>(); // chimp id → tree id for elevated animals
-  let perchYaw = 0;
   /** A tree or nest place kept from an act the simulation has left is used only within this distance (m) of the drawn
    * body (a design assumption: wider than a crown). A safety net: a body that has set off is read as on the move
    * (update) and uses no remembered tree at all, so this only bounds what a wrong note in the record could do. */
@@ -1303,10 +1579,16 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // drawn body is near it (REMEMBERED_TREE_M): a remembered target must never carry a body across the map.
     if (a.act === 'climb' || a.act === 'nest') {
       const t = treeById.get(a.act === 'nest' && c.nest && c.action === 'nest' ? c.nest.treeId : a.actTarget);
-      if (t && (a.act === c.action || hyp2(t.position[0] - px, t.position[2] - pz) < REMEMBERED_TREE_M)) return t;
+      if (t) {
+        const tdx = t.position[0] - px, tdz = t.position[2] - pz;
+        if (a.act === c.action || tdx * tdx + tdz * tdz < REMEMBERED_TREE_M * REMEMBERED_TREE_M) return t;
+      }
     }
     const cached = treeCache.get(a.id);
-    if (cached !== undefined) { const t = treeById.get(cached); if (t && hyp2(t.position[0] - px, t.position[2] - pz) < 6) return t; }
+    if (cached !== undefined) {
+      const t = treeById.get(cached);
+      if (t) { const tdx = t.position[0] - px, tdz = t.position[2] - pz; if (tdx * tdx + tdz * tdz < 36) return t; }
+    }
     const t = nearestTree(px, pz, 6);
     if (t) treeCache.set(a.id, t.id);
     return t;
@@ -1324,49 +1606,56 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   function ownSeat(a: Anim, tree: World['trees'][number], px: number, pz: number, y0: number) {
     const r0 = trunkRadius(tree);
     let dx = px - tree.position[0], dz = pz - tree.position[2];
-    let dl = hyp2(dx, dz);
-    if (dl < 0.05) { const ang = hash01(a.id, 41) * Math.PI * 2; dx = Math.sin(ang); dz = Math.cos(ang); dl = 1; }
+    let dl = Math.sqrt(dx * dx + dz * dz);
+    if (dl < 0.05) { const ang = a.ca.h41 * Math.PI * 2; dx = Math.sin(ang); dz = Math.cos(ang); dl = 1; }
     let crownTop = Infinity, x: number, y = y0, z: number;
     if (ctx.treeAnchor(tree.id, anchor)) crownTop = anchor.y + 1.5;
     const f = a.branch, was = f.valid, prior = f.tree;
-    if (readBranch(ctx, f, tree.id, a.id, a.heading, a.track.x - a.qx, a.track.y - a.qy, a.track.z - a.qz)) {
-      a.ownLimb = true; x = f.top.x; z = f.top.z; y = f.top.y;
-      if (f.valid && a.cFrame === frameNo - 1 && !a.track.jumped && a.seatHost < 0 && !a.paired && !a.lies && a.act !== 'nest') {
-        const u = f.axis, prev = (a.cx - x) * u.x + (a.cy - y) * u.y + (a.cz - z) * u.z;
-        if (hyp3(a.cx - x, a.cy - y, a.cz - z) <= 0.25 * a.morph.size) {
-          const step = (a.track.x - a.qx) * u.x + (a.track.y - a.qy) * u.y + (a.track.z - a.qz) * u.z;
-          const shift = clamp(prev + step, -0.25 * a.morph.size, 0.25 * a.morph.size);
+    if (readBranch(ctx, f, tree.id, a.id, a.heading, a.track.x - a.cr.qx, a.track.y - a.cr.qy, a.track.z - a.cr.qz, true)) {
+      a.cr.ownLimb = true; x = f.top.x; z = f.top.z; y = f.top.y;
+      if (f.valid && a.cr.cFrame === frameNo - 1 && !a.track.jumped && a.cr.seatHost < 0 && !a.paired && !a.cr.lies && a.act !== 'nest') {
+        const u = f.axis, cdx = a.cr.cx - x, cdy = a.cr.cy - y, cdz = a.cr.cz - z;
+        const prev = cdx * u.x + cdy * u.y + cdz * u.z;
+        const maxS = 0.25 * a.morph.size;
+        if (cdx * cdx + cdy * cdy + cdz * cdz <= maxS * maxS) {
+          const step = (a.track.x - a.cr.qx) * u.x + (a.track.y - a.cr.qy) * u.y + (a.track.z - a.cr.qz) * u.z;
+          const ps = prev + step;
+          const shift = ps < -maxS ? -maxS : ps > maxS ? maxS : ps;
           x += u.x * shift; y += u.y * shift; z += u.z * shift;
         }
       }
     } else {
       // Out along a stable direction from the crown anchor so the animal sits on a branch, never in the trunk.
-      a.ownLimb = false;
+      a.cr.ownLimb = false;
       const hasAnchor = crownTop < Infinity;
       const ox = hasAnchor ? anchor.x : tree.position[0], oz = hasAnchor ? anchor.z : tree.position[2];
-      const out = 1.0 + hash01(a.id, 43) * 1.6;
-      const jit = (hash01(a.id, 46) - 0.5) * 1.8; // animals in one tree spread onto different branches
+      const out = 1.0 + a.ca.h43 * 1.6;
+      const jit = (a.ca.h46 - 0.5) * 1.8; // animals in one tree spread onto different branches
       const ux = dx / dl * Math.cos(jit) + dz / dl * Math.sin(jit), uz = -dx / dl * Math.sin(jit) + dz / dl * Math.cos(jit);
       x = ox + ux * out; z = oz + uz * out;
       // Keep clear of the trunk axis.
-      const tx0 = x - tree.position[0], tz0 = z - tree.position[2], td = hyp2(tx0, tz0);
+      const tx0 = x - tree.position[0], tz0 = z - tree.position[2], td = Math.sqrt(tx0 * tx0 + tz0 * tz0);
       if (td < r0 + 0.8) { x = tree.position[0] + tx0 / (td || 1) * (r0 + 0.8); z = tree.position[2] + tz0 / (td || 1) * (r0 + 0.8); }
-      if (hasAnchor) y = clamp(y, anchor.y - 2.5, anchor.y + 0.4) + (hash01(a.id, 44) - 0.5) * 0.6;
+      if (hasAnchor) {
+        const lo = anchor.y - 2.5, hi = anchor.y + 0.4;
+        y = (y < lo ? lo : y > hi ? hi : y) + (a.ca.h44 - 0.5) * 0.6;
+      }
     }
-    a.ownX = x; a.ownY = Math.min(y, crownTop); a.ownZ = z; a.ownYaw = Math.atan2(x - tree.position[0], z - tree.position[2]); a.ownTop = crownTop; a.ownFrame = frameNo;
+    a.cr.ownX = x; a.cr.ownY = Math.min(y, crownTop); a.cr.ownZ = z; a.cr.ownYaw = Math.atan2(x - tree.position[0], z - tree.position[2]); a.cr.ownTop = crownTop; a.cr.ownFrame = frameNo;
     // What the environment answered. The field map draws its forest in a window round the camera: when the camera
     // arrives at a far tree the limbs appear (and a place found without them is 3 to 17 m from the limb), and they go
     // when it leaves. placeGrounded draws that change at once.
-    const src = a.ownLimb ? 2 : crownTop < Infinity ? 1 : 0;
-    if (src !== a.ownSrc || was !== f.valid || prior !== tree.id) { a.ownSrc = src; a.ownCut = frameNo; }
+    const src = a.cr.ownLimb ? 2 : crownTop < Infinity ? 1 : 0;
+    if (src !== a.cr.ownSrc || was !== f.valid || prior !== tree.id) { a.cr.ownSrc = src; a.cr.ownCut = frameNo; }
   }
   /** The animal's own place in its crown as it stands before this frame's motion (the pair layout runs first). False
    * when it is in no tree. */
   function ownOf(a: Anim): boolean {
     const tree = treeFor(a);
     if (!tree) return false;
-    if (a.ownFrame === frameNo && a.branch.tree === tree.id) return true;
-    ownSeat(a, tree, a.track.x + a.ox, a.track.z + a.oz, ctx.groundHeight(tree.position[0], tree.position[2]) + a.track.y);
+    if (a.cr.ownFrame === frameNo && a.branch.tree === tree.id) return true;
+    const tg = treeGroundY.get(tree.id) ?? ctx.groundHeight(tree.position[0], tree.position[2]);
+    ownSeat(a, tree, a.track.x + a.ox, a.track.z + a.oz, tg + a.track.y);
     return true;
   }
   // A level bough: the support a pair, a chain or a lying animal is drawn on. The environment's crown limbs are few,
@@ -1390,27 +1679,27 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
    * seat is perch.ts clamberSpeed, 2.5 m a second of real time up to Watch 4x, and a long move is drawn clambering.) */
   /** Lays host h's bough for this frame (once): origin, axis and an empty extent. False when it is in no tree. */
   function boughOf(h: Anim): boolean {
-    if (h.gFrame === frameNo) return true;
+    if (h.cr.gFrame === frameNo) return true;
     if (!ownOf(h)) return false;
-    const k = h.ownLimb ? BOUGH_INSET * h.morph.size : 0, tree = treeFor(h)!;
-    h.gx = h.ownX - Math.sin(h.ownYaw) * k; h.gy = h.ownY; h.gz = h.ownZ - Math.cos(h.ownYaw) * k;
+    const k = h.cr.ownLimb ? BOUGH_INSET * h.morph.size : 0, tree = treeFor(h)!;
+    h.cr.gx = h.cr.ownX - Math.sin(h.cr.ownYaw) * k; h.cr.gy = h.cr.ownY; h.cr.gz = h.cr.ownZ - Math.cos(h.cr.ownYaw) * k;
     // Clear of the bark, and across the direction out from the trunk as it stands at this height (it leans).
-    trunkPoint(tree, h.gy + 0.4 * h.morph.size, T4b);
-    let rx = h.gx - T4b.x, rz = h.gz - T4b.z, rd = hyp2(rx, rz);
-    if (rd < 1e-3) { rx = Math.sin(h.ownYaw); rz = Math.cos(h.ownYaw); rd = 1; }
+    trunkPoint(tree, h.cr.gy + 0.4 * h.morph.size, T4b);
+    let rx = h.cr.gx - T4b.x, rz = h.cr.gz - T4b.z, rd = Math.sqrt(rx * rx + rz * rz);
+    if (rd < 1e-3) { rx = Math.sin(h.cr.ownYaw); rz = Math.cos(h.cr.ownYaw); rd = 1; }
     const need = T4b.w + BOUGH_CLEAR * h.morph.size;
-    if (rd < need) { h.gx = T4b.x + rx / rd * need; h.gz = T4b.z + rz / rd * need; }
-    h.gr = Math.max(0.03 * h.morph.size, Math.min(BOUGH_R_LIE * h.morph.size, BOUGH_TRUNK * T4b.w));
+    if (rd < need) { h.cr.gx = T4b.x + rx / rd * need; h.cr.gz = T4b.z + rz / rd * need; }
+    h.cr.gr = Math.max(0.03 * h.morph.size, Math.min(BOUGH_R_LIE * h.morph.size, BOUGH_TRUNK * T4b.w));
     // The axis: place s along the bough is the point (gx + cos(gyaw) s, gz − sin(gyaw) s); one of the two ways by individual.
-    h.gyaw = Math.atan2(rx, rz) + (hash01(h.id, 71) > 0.5 ? 0 : Math.PI);
-    h.gt0 = 0; h.gt1 = 0; h.gFrame = frameNo;
+    h.cr.gyaw = Math.atan2(rx, rz) + (h.ca.h71 > 0.5 ? 0 : Math.PI);
+    h.cr.gt0 = 0; h.cr.gt1 = 0; h.cr.gFrame = frameNo;
     return true;
   }
   /** Seats animal a at place `at` of host h's bough (h's bough is laid). */
   function seatOn(a: Anim, h: Anim, at: number) {
-    a.seatHost = h.id; a.seatX = h.gx + Math.cos(h.gyaw) * at; a.seatY = h.gy; a.seatZ = h.gz - Math.sin(h.gyaw) * at;
-    if (at < h.gt0) h.gt0 = at;
-    if (at > h.gt1) h.gt1 = at;
+    a.cr.seatHost = h.id; a.cr.seatX = h.cr.gx + Math.cos(h.cr.gyaw) * at; a.cr.seatY = h.cr.gy; a.cr.seatZ = h.cr.gz - Math.sin(h.cr.gyaw) * at;
+    if (at < h.cr.gt0) h.cr.gt0 = at;
+    if (at > h.cr.gt1) h.cr.gt1 = at;
   }
   // Probe (capture scripts): where an animal sits in its crown and how far its drawn body is from its tree's trunk.
   debug.crown = (id: number) => {
@@ -1418,9 +1707,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (!a) return null;
     const tree = treeFor(a), c = a.chimp;
     let clear = NaN, tx = NaN, tz = NaN;
-    if (tree) { trunkPoint(tree, a.by + 0.4 * a.morph.size, T4b); clear = hyp2(a.bx - T4b.x, a.bz - T4b.z) - T4b.w; tx = T4b.x; tz = T4b.z; }
-    return { up: a.up, trunk: [tx, tz], nestK: a.nestK, tree: tree?.id ?? -1, treeHeight: tree?.height ?? 0, seatHost: a.seatHost, lies: a.lies, perchRole: a.perchRole, onLimb: a.ownLimb, own: [a.ownX, a.ownY, a.ownZ], seat: [a.sx, a.sy, a.sz],
-      offsetM: hyp2(a.bx - c.position[0], a.bz - c.position[2]), ownOffsetM: hyp2(a.ownX - c.position[0], a.ownZ - c.position[2]), trunkClearM: clear, bough: a.gm > 0.02 ? [a.g0 - a.gm, a.g1 + a.gm] : null, join: a.gm > 0.02 ? a.gJoin : null };
+    if (tree) { trunkPoint(tree, a.by + 0.4 * a.morph.size, T4b); clear = _hyp2(a.bx - T4b.x, a.bz - T4b.z) - T4b.w; tx = T4b.x; tz = T4b.z; }
+    return { up: a.cr.up, trunk: [tx, tz], nestK: a.cr.nestK, tree: tree?.id ?? -1, treeHeight: tree?.height ?? 0, seatHost: a.cr.seatHost, lies: a.cr.lies, perchRole: a.cr.perchRole, onLimb: a.cr.ownLimb, own: [a.cr.ownX, a.cr.ownY, a.cr.ownZ], seat: [a.cr.sx, a.cr.sy, a.cr.sz],
+      offsetM: _hyp2(a.bx - c.position[0], a.bz - c.position[2]), ownOffsetM: _hyp2(a.cr.ownX - c.position[0], a.cr.ownZ - c.position[2]), trunkClearM: clear, bough: a.cr.gm > 0.02 ? [a.cr.g0 - a.cr.gm, a.cr.g1 + a.cr.gm] : null, join: a.cr.gm > 0.02 ? a.cr.gJoin : null };
   };
   const SP: SeatPairs = { a: new Int32Array(64), b: new Int32Array(64), sep: new Float32Array(64), n: 0 };
   const seatHostOf = new Int32Array(CAPACITY), seatAt = new Float32Array(CAPACITY), seatDone = new Uint8Array(CAPACITY), seatId = new Int32Array(CAPACITY), seatRank = new Float64Array(CAPACITY);
@@ -1435,56 +1724,57 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
    * by the animal's id: two animals often drew the same spot, and the ground's separation does not reach a crown).
    * Sets seat places and headings; placeGrounded draws them. Runs once a frame, before motion. Nothing here allocates.
    */
-  function layoutCrowns(dt: number) {
+  function layoutCrowns() {
+    const dt = SC[SC_DT];
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
-      a.wasHost = a.gOn;
-      a.seatHost = -1;
-      a.seatFace = NaN;
-      a.gOn = false;
-      a.nestWas = a.nestSlew;
-      a.nestSlew = false;
+      a.cr.wasHost = a.cr.gOn;
+      a.cr.seatHost = -1;
+      a.cr.seatFace = NaN;
+      a.cr.gOn = false;
+      a.cr.nestWas = a.cr.nestSlew;
+      a.cr.nestSlew = false;
     }
     if (SP.n) {
       for (let i = 0; i < SP.n; i++) for (let k = 0; k < 2; k++) {
         // The bough stays with the animal that hosted it in the frame before, else it is that of an animal that is only
         // worked on (the others come to it), else the lowest id's.
         const x = slotAnim[k ? SP.b[i] : SP.a[i]]!;
-        seatHostOf[x.slot] = -1; seatId[x.slot] = x.id; seatRank[x.slot] = (x.wasHost ? 0 : actorIds[x.slot] ? 2 : 1) * 1e6 + x.id;
+        seatHostOf[x.slot] = -1; seatId[x.slot] = x.id; seatRank[x.slot] = (x.cr.wasHost ? 0 : actorIds[x.slot] ? 2 : 1) * 1e6 + x.id;
       }
       seatGroups(SP, seatId, seatRank, seatHostOf, seatAt, seatDone);
-      for (let i = 0; i < SP.n; i++) for (let k = 0; k < 2; k++) { const h = slotAnim[k ? SP.b[i] : SP.a[i]]!; if (seatHostOf[h.slot] === h.slot && h.seatHost < 0 && boughOf(h)) seatOn(h, h, 0); }
+      for (let i = 0; i < SP.n; i++) for (let k = 0; k < 2; k++) { const h = slotAnim[k ? SP.b[i] : SP.a[i]]!; if (seatHostOf[h.slot] === h.slot && h.cr.seatHost < 0 && boughOf(h)) seatOn(h, h, 0); }
       for (let i = 0; i < SP.n; i++) for (let k = 0; k < 2; k++) {
         const a = slotAnim[k ? SP.b[i] : SP.a[i]]!, h = slotAnim[seatHostOf[a.slot]];
-        if (!h || h === a || a.seatHost >= 0 || h.seatHost !== h.id) continue;
+        if (!h || h === a || a.cr.seatHost >= 0 || h.cr.seatHost !== h.id) continue;
         // No further from its own simulated position than it could already be drawn (perch.ts seatAllowed); one that
         // would be stays on its own branch, as before this stage.
-        const at = seatAt[a.slot], own = ownOf(a) ? hyp2(a.ownX - a.track.x, a.ownZ - a.track.z) : 0;
-        if (!seatAllowed(hyp2(h.gx + Math.cos(h.gyaw) * at - a.track.x, h.gz - Math.sin(h.gyaw) * at - a.track.z), own)) continue;
-        seatOn(a, h, at); h.gOn = true;
+        const at = seatAt[a.slot], own = ownOf(a) ? _hyp2(a.cr.ownX - a.track.x, a.cr.ownZ - a.track.z) : 0;
+        if (!seatAllowed(_hyp2(h.cr.gx + Math.cos(h.cr.gyaw) * at - a.track.x, h.cr.gz - Math.sin(h.cr.gyaw) * at - a.track.z), own)) continue;
+        seatOn(a, h, at); h.cr.gOn = true;
       }
       // A host nobody could join keeps its own place.
-      for (let i = 0; i < SP.n; i++) for (let k = 0; k < 2; k++) { const h = slotAnim[k ? SP.b[i] : SP.a[i]]!; if (h.seatHost === h.id && !h.gOn) h.seatHost = -1; }
+      for (let i = 0; i < SP.n; i++) for (let k = 0; k < 2; k++) { const h = slotAnim[k ? SP.b[i] : SP.a[i]]!; if (h.cr.seatHost === h.id && !h.cr.gOn) h.cr.seatHost = -1; }
       // Each actor faces its partner along the bough; a receiver this pairing places is turned as on the ground.
       for (let i = 0; i < pairCount; i++) {
         const p = pairings[i];
         if (!p.tree) continue;
         const a = p.a, b = p.b;
-        if (a.seatHost < 0 || a.seatHost !== b.seatHost) continue;
-        const face = Math.atan2(b.seatX - a.seatX, b.seatZ - a.seatZ);
-        a.seatFace = face; a.headingTarget = face;
-        if (p.placeB) { b.seatFace = face + p.bHeading; b.headingTarget = b.seatFace; }
+        if (a.cr.seatHost < 0 || a.cr.seatHost !== b.cr.seatHost) continue;
+        const face = Math.atan2(b.cr.seatX - a.cr.seatX, b.cr.seatZ - a.cr.seatZ);
+        a.cr.seatFace = face; a.headingTarget = face;
+        if (p.placeB) { b.cr.seatFace = face + p.bHeading; b.headingTarget = b.cr.seatFace; }
       }
     }
     let nTaken = 0;
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
-      if (a.gOn) taken[nTaken++] = a;
+      if (a.cr.gOn) taken[nTaken++] = a;
     }
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
-      if (!a.up) {
-        a.lies = false;
+      if (!a.cr.up) {
+        a.cr.lies = false;
         // Stage W11: an animal in its nest (building or asleep; `up` leaves the nest act out) is turned by ONE heading
         // too: the bearing of its place from the trunk with its own offset, and while it builds the turn of the moment
         // (perch.ts nestTurn). The motion step's target and the placement's are this same value, as for an animal on
@@ -1498,58 +1788,60 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           // done: perch.ts nestTurnStep. The heading itself goes to this facing under the same limit, updateMotion.)
           // (Second reading: it sits down facing as it came, perch.ts nestArrive. Until it has, and for a body first
           // drawn in its nest, the facing is the seat's own: out from the trunk with its own offset.)
-          nestArrive(a.nt, a.nestWas, a.clamber, a.heading, a.ownYaw);
-          nestTurnStep(a.nt, a.id, a.nestK, dt, curSetRate);
-          a.seatFace = (a.nt.arr === 2 ? a.nt.f : a.ownYaw + (hash01(a.id, 45) - 0.5) * 1.2) + a.nt.h; a.headingTarget = a.seatFace; a.nestSlew = true;
+          nestArrive(a.cr.nt, a.cr.nestWas, a.cr.clamber, a.heading, a.cr.ownYaw);
+          nestTurnStep(a.cr.nt, a.id, a.cr.nestK, dt, SC[SC_CUR_SET_RATE]);
+          a.cr.seatFace = (a.cr.nt.arr === 2 ? a.cr.nt.f : a.cr.ownYaw + (_hash01(a.id, 45) - 0.5) * 1.2) + a.cr.nt.h; a.headingTarget = a.cr.seatFace; a.cr.nestSlew = true;
         }
         continue;
       }
       // Its resting posture of this bout (perch.ts), from those its tree offers.
       const tree = treeFor(a), th = tree ? tree.height ?? 0 : 0;
       // (Never prone for an infant, nor for an animal with an infant on its body: it would lie on it.)
-      a.perchRole = perchPosture(a.id, perchBout(a.id, animClock), th >= LARGE_LIMB_TREE_M && a.chimp.age >= 4 && !a.holds ? 2 : th >= RECLINE_TREE_M ? 1 : 0, debug.perch);
-      if (a.seatHost >= 0) { a.lies = false; continue; }
-      if (!ownOf(a)) { a.lies = false; continue; }
+      a.cr.perchRole = perchPosture(a.id, perchBout(a.id, SC[SC_ANIM_CLOCK]), th >= LARGE_LIMB_TREE_M && a.chimp.age >= 4 && !a.holds ? 2 : th >= RECLINE_TREE_M ? 1 : 0, debug.perch);
+      if (a.cr.seatHost >= 0) { a.cr.lies = false; continue; }
+      if (!ownOf(a)) { a.cr.lies = false; continue; }
       // Its own place, unless that is inside a body already seated: then beside it, on that animal's bough. An animal
       // that lies, or would in this bout, needs room for its length as well (`near`): with a neighbour inside that it
       // stays seated. (Looked for before the lying seat is given: a body lying down was laid through its neighbour;
       // filmed, a three-year-old reclining inside a feeding adult 0.27 m away.)
-      const long = perchLies(a.perchRole) || (a.clip === 'perch' && perchLies(a.role)) ? LIE_HALF * a.morph.size : 0;
+      const long = perchLies(a.cr.perchRole) || (a.clip === 'perch' && perchLies(a.role)) ? LIE_HALF * a.morph.size : 0;
       let h: Anim | undefined, near = false;
       for (let i = 0; i < nTaken && !h; i++) {
-        const o = taken[i]!, reach = CROWD * (a.morph.size + o.morph.size), laid = o.gFrame === frameNo;
-        if (Math.abs(a.ownY - (laid ? o.gy : o.ownY)) > reach * 2) continue;
+        const o = taken[i]!, reach = CROWD * (a.morph.size + o.morph.size), laid = o.cr.gFrame === frameNo;
+        if (Math.abs(a.cr.ownY - (laid ? o.cr.gy : o.cr.ownY)) > reach * 2) continue;
         let d: number;
         if (laid) {
           // A bough: the distance from the place to the stretch its members sit on.
-          const ex = a.ownX - o.gx, ez = a.ownZ - o.gz, cx = Math.cos(o.gyaw), cz = -Math.sin(o.gyaw);
-          const tc = clamp(ex * cx + ez * cz, o.gt0, o.gt1);
-          d = hyp2(ex - cx * tc, ez - cz * tc);
-        } else d = hyp2(a.ownX - o.ownX, a.ownZ - o.ownZ);
+          const ex = a.cr.ownX - o.cr.gx, ez = a.cr.ownZ - o.cr.gz, cx = Math.cos(o.cr.gyaw), cz = -Math.sin(o.cr.gyaw);
+          const proj = ex * cx + ez * cz;
+          const tc = proj < o.cr.gt0 ? o.cr.gt0 : proj > o.cr.gt1 ? o.cr.gt1 : proj;
+          const qx = ex - cx * tc, qz = ez - cz * tc;
+          d = Math.sqrt(qx * qx + qz * qz);
+        } else { const qx = a.cr.ownX - o.cr.ownX, qz = a.cr.ownZ - o.cr.ownZ; d = Math.sqrt(qx * qx + qz * qz); }
         if (d < reach) h = o;
         else if (d < reach + long) near = true;
       }
-      if (h || near) { if (perchLies(a.perchRole)) a.perchRole = PERCH.hold; a.lies = false; }
+      if (h || near) { if (perchLies(a.cr.perchRole)) a.cr.perchRole = PERCH.hold; a.cr.lies = false; }
       // A lying posture (as drawn: the clip and role of the last pose) takes a bough through its own seat and lies along it.
       // (Never the actor of a pairing: its role is its pairing's this frame, not the posture it was drawn in.)
       // (Stage W11: and it still lies while it clambers the way to the bough it was given for lying, or its place would
       // go back to its limb the moment the clambering clip replaced the lying one, and it would go to and fro.)
-      else a.lies = !a.paired && ((a.clip === 'perch' && perchLies(a.role)) || (a.clip === 'clamber' && a.lies && perchLies(a.perchRole)));
-      if (a.lies && boughOf(a)) {
+      else a.cr.lies = !a.paired && ((a.clip === 'perch' && perchLies(a.role)) || (a.clip === 'clamber' && a.cr.lies && perchLies(a.cr.perchRole)));
+      if (a.cr.lies && boughOf(a)) {
         const half = LIE_HALF * a.morph.size;
-        a.seatHost = a.id; a.seatX = a.gx; a.seatY = a.gy; a.seatZ = a.gz; a.gt0 = -half; a.gt1 = half; a.gOn = true;
-        a.seatFace = a.gyaw + Math.PI / 2; a.headingTarget = a.seatFace;
+        a.cr.seatHost = a.id; a.cr.seatX = a.cr.gx; a.cr.seatY = a.cr.gy; a.cr.seatZ = a.cr.gz; a.cr.gt0 = -half; a.cr.gt1 = half; a.cr.gOn = true;
+        a.cr.seatFace = a.cr.gyaw + Math.PI / 2; a.headingTarget = a.cr.seatFace;
         taken[nTaken++] = a;
         continue;
       }
       if (h && boughOf(h)) {
-        if (h.seatHost < 0) seatOn(h, h, 0);
-        const t = (a.ownX - h.gx) * Math.cos(h.gyaw) - (a.ownZ - h.gz) * Math.sin(h.gyaw), gap = NEIGHBOUR_GAP * (a.morph.size + h.morph.size);
-        const at = t < (h.gt0 + h.gt1) * 0.5 ? h.gt0 - gap : h.gt1 + gap;
-        seatOn(a, h, at); h.gOn = true;
+        if (h.cr.seatHost < 0) seatOn(h, h, 0);
+        const t = (a.cr.ownX - h.cr.gx) * Math.cos(h.cr.gyaw) - (a.cr.ownZ - h.cr.gz) * Math.sin(h.cr.gyaw), gap = NEIGHBOUR_GAP * (a.morph.size + h.morph.size);
+        const at = t < (h.cr.gt0 + h.cr.gt1) * 0.5 ? h.cr.gt0 - gap : h.cr.gt1 + gap;
+        seatOn(a, h, at); h.cr.gOn = true;
         // It sits along the bough, turned the way that is nearer to how it faced on its own limb.
-        const along = h.gyaw + Math.PI / 2, own = a.ownYaw + (hash01(a.id, 45) - 0.5) * 1.2;
-        a.seatFace = Math.cos(own - along) >= 0 ? along : along + Math.PI; a.headingTarget = a.seatFace;
+        const along = h.cr.gyaw + Math.PI / 2, own = a.cr.ownYaw + (a.ca.h45 - 0.5) * 1.2;
+        a.cr.seatFace = Math.cos(own - along) >= 0 ? along : along + Math.PI; a.headingTarget = a.cr.seatFace;
       } else {
         taken[nTaken++] = a;
         // On its own limb it faces roughly outward along it, as before this stage, but by ONE damped turn: the heading
@@ -1558,21 +1850,21 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         // so the balance between the two moved with every change of frame time and a perched animal rocked on its seat
         // (wrists 1 to 2.4 m of path in 12 s on a busy machine). Not while its decision beat turns it to what it chose
         // (placeGrounded, stage W6): then it keeps the heading it has.
-        if (!(a.way === Way.soon && a.beat.phase >= Phase.look)) { a.seatFace = a.branch.valid && !a.lies && !a.paired ? a.branch.yaw : a.ownYaw + (hash01(a.id, 45) - 0.5) * 1.2; a.headingTarget = a.seatFace; }
+        if (!(a.way === Way.soon && a.beat.phase >= Phase.look)) { a.cr.seatFace = a.branch.valid && !a.cr.lies && !a.paired ? a.branch.yaw : a.cr.ownYaw + (a.ca.h45 - 0.5) * 1.2; a.headingTarget = a.cr.seatFace; }
       }
     }
     // Stage W11: a body clambering to its place faces along its line of travel (placeGrounded), by the same single turn.
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
-      if (a.clamber) { a.seatFace = a.clamberYaw; a.headingTarget = a.clamberYaw; }
+      if (a.cr.clamber) { a.cr.seatFace = a.cr.clamberYaw; a.headingTarget = a.cr.clamberYaw; }
     }
     // The drawn boughs ease out to their members and back in when they leave.
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
-      if (!a.gOn && a.gm <= 0) continue;
-      a.g0 = damp(a.g0, a.gOn ? a.gt0 : 0, 6, dt); a.g1 = damp(a.g1, a.gOn ? a.gt1 : 0, 6, dt);
-      a.gm = damp(a.gm, a.gOn ? BOUGH_MARGIN * a.morph.size : 0, 6, dt);
-      if (!a.gOn && a.gm < 0.01) { a.gm = 0; a.g0 = 0; a.g1 = 0; }
+      if (!a.cr.gOn && a.cr.gm <= 0) continue;
+      a.cr.g0 = _damp(a.cr.g0, a.cr.gOn ? a.cr.gt0 : 0, 6, dt); a.cr.g1 = _damp(a.cr.g1, a.cr.gOn ? a.cr.gt1 : 0, 6, dt);
+      a.cr.gm = _damp(a.cr.gm, a.cr.gOn ? BOUGH_MARGIN * a.morph.size : 0, 6, dt);
+      if (!a.cr.gOn && a.cr.gm < 0.01) { a.cr.gm = 0; a.cr.g0 = 0; a.cr.g1 = 0; }
     }
   }
 
@@ -1583,24 +1875,23 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const PLOOK = createPatrolLook(), CUE = createFileCue();
   function resolvePatrol(a: Anim) {
     const cue = fileCue(a.chimp, patrolParties, CUE);
-    stepLeg(a, a.carry === 0 ? cue.code : PatrolCode.none, world.time, playback.renderT, animClock);
-    a.pIndex = cue.index; a.pCount = cue.count; a.pAhead = cue.ahead; a.pBehind = cue.behind;
+    stepLeg(a, a.carry === 0 ? cue.code : PatrolCode.none, world.time, playback.renderT, SC[SC_ANIM_CLOCK]);
+    a.ap.pIndex = cue.index; a.ap.pCount = cue.count; a.ap.pAhead = cue.ahead; a.ap.pBehind = cue.behind;
     if (a.pCode === PatrolCode.none) return;
-    a.patrolAt = world.time;
+    a.ap.patrolAt = world.time;
     // Back-look side: toward the animal behind (its side in this animal's body frame), else a stable side per animal.
-    const b = a.pBehind >= 0 ? anims.get(a.pBehind) : undefined;
-    a.pSide = backSide(a.id);
-    if (b) { const lx = (b.x - a.x) * Math.cos(a.heading) - (b.z - a.z) * Math.sin(a.heading); if (Math.abs(lx) > 0.05 * a.morph.size) a.pSide = lx > 0 ? 1 : -1; }
+    const b = a.ap.pBehind >= 0 ? anims.get(a.ap.pBehind) : undefined;
+    a.ap.pSide = backSide(a.id);
+    if (b) { const lx = (b.x - a.x) * Math.cos(a.heading) - (b.z - a.z) * Math.sin(a.heading); if (Math.abs(lx) > 0.05 * a.morph.size) a.ap.pSide = lx > 0 ? 1 : -1; }
   }
   /** A display or call by an animal whose patrol leg ended less than RELEASE_WINDOW_H ago: the patrol's release. */
   function releasing(a: Anim): boolean {
-    const since = world.time - a.patrolAt;
+    const since = world.time - a.ap.patrolAt;
     if (!(since >= 0 && since < RELEASE_WINDOW_H)) return false;
     const c = a.chimp, act = c.action;
     return act === 'display' || act === 'charge' || (act === 'call' && (c.vocal === 'drum' || c.vocal === 'pant-hoot'));
   }
 
-  function quickGait(a: Anim, fast: number, enter: number) { return (a.fastGait = a.fastGait ? fast > enter * 0.8 : fast > enter); }
   // --- Clip choice from action, motion, pairing, carrying and height.
   // Stage W6: the act is the one the drawn body is in (a.act, drawn.ts): while its tag still reads "about to" or
   // "walking to", the body keeps the pose of the act before, sits up or rises in the last moments (the decision beat,
@@ -1615,7 +1906,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     chosen[0] = clip; chosen[1] = role; chosen[2] = gait;
     return chosen;
   }
-  function chooseClip(a: Anim, moving: boolean, fast: number): [string, number, Gait | null] {
+  function chooseClip(a: Anim, moving: boolean): [string, number, Gait | null] {
+    const fast = SC[SC_FAST];
     const c = a.chimp;
     if (debug.clip) return choice(debug.clip, 0, null);
     if (a.carry === 1) return choice(c.alive ? 'carryVentral' : 'deadCarried', 0, null);
@@ -1631,11 +1923,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // (Second reading: a paired actor keeps the role its pairing writes every frame. Returned with role 0 the clip was
     // dropped and started again three times a second, and its fresh clock held the animal on all fours for up to a
     // third of a second after it had reached its partner: the fault stage W5 found on receivers.)
-    if (a.clamber && !(act === 'nest' && (high || c.nest))) return a.paired ? choice('clamber', a.role, 'walk') : CLAMBER;
+    if (a.cr.clamber && !(act === 'nest' && (high || c.nest))) return a.paired ? choice('clamber', a.role, 'walk') : CLAMBER;
     const about = a.way !== Way.none, onWay = a.way >= Way.going;
     // Stage W6: on its tree's trunk, going up or down, whatever its act (placeGrounded): the climb cycle. The creature
     // layer drives its phase by height, so going down runs it backwards (feet first: the project's drawing rule).
-    if (a.trunkK > 0.5 && a.y > 0.25 && act !== 'climb') return choice(Math.abs(a.track.vy) * pbRate > 0.02 || a.vel > 0.02 ? 'climb' : 'clingTrunk', 0, 'climb');
+    if (a.trunkK > 0.5 && a.y > 0.25 && act !== 'climb') return choice(Math.abs(a.track.vy) * SC[SC_PB_RATE] > 0.02 || a.vel > 0.02 ? 'climb' : 'clingTrunk', 0, 'climb');
     // W1: an animal above 0.3 m is drawn at its place on a branch whatever its sim position does there (placeGrounded
     // uses the same height), so sideways movement at height takes no locomotion clip: it would walk or gallop on the
     // spot (players at 12 m were drawn galloping). It keeps the clip of what it is doing; climbing keeps its own. A
@@ -1664,26 +1956,26 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // community building for four minutes, in step. A nest that appears while the body builds ends the building when
       // the body's own drawn time reaches it. Read only: nothing here writes the World.
       const drawnT = playback.renderT - a.late, has = c.action === 'nest' && c.nest !== null;
-      if (a.nestFor !== a.acts.since) { a.nestFor = a.acts.since; a.nestDoneAt = has ? -Infinity : Infinity; a.nestTop = 0; nestTurnReset(a.nt); }
-      else if (a.nestDoneAt === Infinity && has) { a.nestDoneAt = world.time; a.nestRampT = drawnT; a.nestRampK = a.nestK < 1 ? a.nestK : 0; }
+      if (a.cr.nestFor !== a.acts.since) { a.cr.nestFor = a.acts.since; a.cr.nestDoneAt = has ? -Infinity : Infinity; a.cr.nestTop = 0; nestTurnReset(a.cr.nt); }
+      else if (a.cr.nestDoneAt === Infinity && has) { a.cr.nestDoneAt = world.time; a.cr.nestRampT = drawnT; a.cr.nestRampK = a.cr.nestK < 1 ? a.cr.nestK : 0; }
       const built = seen ? (drawnT - a.acts.shownAt) * 3600 : c.actionTime ?? 9999;
       // Stage W9: how far the building has come, for the nest that grows under it and the builder's turns (placeGrounded).
       // (Second reading: the building of one nest act never goes back, nestTop. `built` starts again when the renderer
       // changes clocks, as in the frame a time-lapse stops; the builder then turned back through headings it had faced.)
-      const k = about ? 1 : nestProgress(a.nestDoneAt, drawnT, built, a.nestRampT, a.nestRampK, a.nestTop), building = k < 1;
-      if (building) a.nestTop = k;
-      a.nestK = k;
-      if (a.clamber) return CLAMBER;
+      const k = about ? 1 : nestProgress(a.cr.nestDoneAt, drawnT, built, a.cr.nestRampT, a.cr.nestRampK, a.cr.nestTop), building = k < 1;
+      if (building) a.cr.nestTop = k;
+      a.cr.nestK = k;
+      if (a.cr.clamber) return CLAMBER;
       if (about && still && (a.beat.up || a.beat.phase !== Phase.none)) { a.beat.up = true; return choice('perch', 0, null); }
       return choice(building ? 'nestBuild' : 'sleep', 0, null);
     }
     if (a.pCode !== PatrolCode.none && !high) {
       // Border patrol with a published leg (creatures/patrol.ts); without one the ordinary patrol clips below apply.
-      if (a.pCode === PatrolCode.listen && !moving) a.pVariant = listenVariant(a.id, a.pIndex, a.pCount, animClock, a.pSince);
-      const pc = patrolClip(a.pCode, moving, a.pVariant, PCLIP);
+      if (a.pCode === PatrolCode.listen && !moving) a.ap.pVariant = listenVariant(a.id, a.ap.pIndex, a.ap.pCount, SC[SC_ANIM_CLOCK], a.pSince);
+      const pc = patrolClip(a.pCode, moving, a.ap.pVariant, PCLIP);
       if (pc) {
-        if (!moving) { a.fastGait = false; a.pVariant = pc.role; }
-        else if (a.pCode === PatrolCode.return && quickGait(a, fast, 3.2)) return choice('gallop', 0, 'gallop');
+        if (!moving) { a.fastGait = false; a.ap.pVariant = pc.role; }
+        else if (a.pCode === PatrolCode.return && (a.fastGait = fast > (a.fastGait ? 3.2 * 0.8 : 3.2))) return choice('gallop', 0, 'gallop');
         return choice(pc.clip, pc.role, pc.gait);
       }
     }
@@ -1693,10 +1985,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       switch (about && !onWay ? act : c.action) {
         case 'charge': return choice('gallop', 1, 'gallop');
         case 'flee': case 'hunt': return choice('gallop', 0, 'gallop');
-        case 'play': return quickGait(a, fast, 1.2) ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
-        case 'display': return quickGait(a, fast, 2.2) ? choice('gallop', 2, 'gallop') : choice('swagger', 0, 'biped');
+        case 'play': a.fastGait = fast > (a.fastGait ? 1.2 * 0.8 : 1.2); return a.fastGait ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
+        case 'display': a.fastGait = fast > (a.fastGait ? 2.2 * 0.8 : 2.2); return a.fastGait ? choice('gallop', 2, 'gallop') : choice('swagger', 0, 'biped');
         case 'transfer': case 'patrol': return choice('sneak', 0, 'sneak');
-        default: return quickGait(a, fast, 3.2) ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
+        default: a.fastGait = fast > (a.fastGait ? 3.2 * 0.8 : 3.2); return a.fastGait ? choice('gallop', 0, 'gallop') : choice('walk', 0, 'walk');
       }
     }
     a.fastGait = false;
@@ -1718,7 +2010,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // in the nursing posture. All of them used to be the one seated 'perch'. An animal lying along a bough sits up
       // as its decision beat begins and stays up, as one lying on the ground does (the glance and the look of the beat
       // do not show on a lying body; stage W6's rule).
-      const rest = about && (a.beat.up || (a.beat.phase !== Phase.none && a.posture === Posture.lying)) ? (a.beat.up = true, PERCH.hold) : a.perchRole;
+      const rest = about && (a.beat.up || (a.beat.phase !== Phase.none && a.posture === Posture.lying)) ? (a.beat.up = true, PERCH.hold) : a.cr.perchRole;
       switch (act) {
         case 'forage': return choice('forage', 0, null);
         case 'groom': if (pairA) return choice('groom', a.role, null); break;
@@ -1734,7 +2026,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         case 'share': if (pairA) return choice('share', 0, null); break;
         default: break;
       }
-      if (a.nursed) return choice('nurse', 0, null);
+      if (a.cr.nursed) return choice('nurse', 0, null);
       // The actor of a pairing with no clip of its own at height (a pant-grunt, a submission, an attack) keeps the seat
       // its pairing names: update() rewrites a paired actor's role every frame, so any other posture was dropped and
       // started again about three times a second (the fault stage W5 found on receivers; measured here before the fix:
@@ -1748,7 +2040,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // While the body waits for its next act the resting posture it is in stays (the decision that ends the rest also
       // re-rolls the hash the posture is drawn from: without this it would lie down or sit up at that moment).
       // An animal that comes out of another pose (it was being groomed) while it waits does not lie down for a moment: it sits.
-      case 'rest': return about ? (a.clip === 'rest' ? choice('rest', a.role, null) : choice('sitIdle', 0, null)) : choice('rest', Math.floor(hash01(a.id, c.decisionVersion ?? 0) * 3), null);
+      case 'rest': {
+        if (about) return a.clip === 'rest' ? choice('rest', a.role, null) : choice('sitIdle', 0, null);
+        let h = Math.imul((a.id | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul((c.decisionVersion ?? 0) + 0x632be5ab, 0xc2b2ae35);
+        h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d); h ^= h >>> 12; h = Math.imul(h, 0x297a2d39); h ^= h >>> 15;
+        return choice('rest', Math.floor(((h >>> 0) / 4294967296) * 3), null);
+      }
       case 'forage': return choice('forage', 0, null);
       case 'drink': return choice('drink', 0, null);
       case 'travel': case 'follow': case 'consort': return choice('stand', 0, null);
@@ -1766,7 +2063,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       case 'pant-grunt': return choice('pantGrunt', 0, null);
       case 'charge': return choice('charge', 0, null);
       case 'attack': return choice('attack', 0, null);
-      case 'submit': return choice('submit', hash01(a.id, 31) > 0.7 ? 1 : 0, null);
+      case 'submit': return choice('submit', a.ca.h31 > 0.7 ? 1 : 0, null);
       case 'reconcile': return choice('embrace', 0, null);
       case 'console': return choice('embrace', 1, null);
       case 'share': return choice('share', 0, null);
@@ -1790,7 +2087,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (m && m.chimp.alive) return m;
     // Orphans may be carried by a caretaker: accept any adult the sim has stacked the infant onto.
     if ((c.position[1] ?? 0) < 0.15) return undefined;
-    for (const o of animList) if (o !== a && o.chimp.alive && o.chimp.age > 8 && hyp2(o.chimp.position[0] - c.position[0], o.chimp.position[2] - c.position[2]) < 0.4) return o;
+    for (let i = 0; i < animList.length; i++) { const o = animList[i]; if (o !== a && o.chimp.alive && o.chimp.age > 8 && _hyp2(o.chimp.position[0] - c.position[0], o.chimp.position[2] - c.position[2]) < 0.4) return o; }
     return undefined;
   }
   function carryMode(a: Anim): 0 | 1 | 2 {
@@ -1801,12 +2098,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // Stage ED (deadBody 1): the simulation says where the body is (Chimp.remains). Its holder may be an adopter, and a
       // body put down lies at the simulation's position, where it may be taken up again: no render-only drop, no fade.
       const tracked = c.remains !== undefined;
-      if (tracked && c.remains === 'body' && !(m && m.chimp.alive && m.chimp.carryingDeadId === c.id)) { m = undefined; for (const o of animList) if (o.chimp.alive && o.chimp.carryingDeadId === c.id) { m = o; break; } }
-      if (m && m.chimp.alive && m.chimp.carryingDeadId === c.id) { a.carrierId = m.id; a.deadCarried = true; return 1; }
+      if (tracked && c.remains === 'body' && !(m && m.chimp.alive && m.chimp.carryingDeadId === c.id)) { m = undefined; for (let i = 0; i < animList.length; i++) { const o = animList[i]; if (o.chimp.alive && o.chimp.carryingDeadId === c.id) { m = o; break; } } }
+      if (m && m.chimp.alive && m.chimp.carryingDeadId === c.id) { a.carrierId = m.id; a.cr.deadCarried = true; return 1; }
       if (tracked) return 0;
-      if (a.deadCarried && a.carry !== 0 && !a.deadDrop) {
+      if (a.cr.deadCarried && a.carry !== 0 && !a.cr.deadDrop) {
         // She has left the body: it lies where she put it down (render-only) and fades out.
-        a.deadDrop = true; a.dropX = a.bx; a.dropZ = a.bz; a.inited = false;
+        a.cr.deadDrop = true; a.cr.dropX = a.bx; a.cr.dropZ = a.bz; a.inited = false;
       }
       return 0;
     }
@@ -1814,7 +2111,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const m = carrierOf(a);
     if (!m) return 0;
     const mc = m.chimp;
-    const d = hyp2(mc.position[0] - c.position[0], mc.position[2] - c.position[2]);
+    const dx = mc.position[0] - c.position[0], dz = mc.position[2] - c.position[2];
+    const d = Math.sqrt(dx * dx + dz * dz);
     if (d > 2.5) return 0;
     const riding = (c.position[1] ?? 0) > 0.15 && d < 0.6 && (mc.position[1] ?? 0) < (c.position[1] ?? 0);
     const carried = riding || c.age < 1.2 || TRAVELING.has(mc.action) || mc.action === 'nest' || c.action === 'nurse';
@@ -1839,8 +2137,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // whatever the playback speed, so a walker is a walker at Real time and at 1 min/s alike. refMode is false on the
   // 160 m map, which keeps its original expressions bit for bit. refK: ecological hours per second at that rate.
   const refMode = !smallMapPace(paramsOf(world)), refK = referenceRate(paramsOf(world)) / 3600;
-  let pbRate = 0;          // ecological hours of render time per real second (smoothed)
-  let lastRenderT = NaN;
   // --- Stage W6: the decision beat (creatures/beat.ts). When an animal's act changes, the renderer notes where the
   // chosen target and a close runner-up are; while the drawn body has not begun the act it plays glance, look and
   // intention movement in the real seconds before the body starts; animals leaving together are drawn setting off in
@@ -1856,7 +2152,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (t) { out[0] = t.position[0]; out[2] = t.position[2]; out[1] = ctx.groundHeight(out[0], out[2]) + (t.height ?? 20) * 0.7; return 1; }
     const wt = waterById.get(id);
     if (wt) { out[0] = wt.position[0]; out[2] = wt.position[2]; out[1] = ctx.groundHeight(out[0], out[2]); return 1; }
-    for (const call of world.calls) if (call.id === id) { out[0] = call.position[0]; out[2] = call.position[2]; out[1] = ctx.groundHeight(out[0], out[2]) + 0.8; return 1; }
+    for (let i = 0; i < world.calls.length; i++) { const call = world.calls[i]; if (call.id === id) { out[0] = call.position[0]; out[2] = call.position[2]; out[1] = ctx.groundHeight(out[0], out[2]) + 0.8; return 1; } }
     return 0;
   }
   let beatSelf: Anim | null = null;
@@ -1883,40 +2179,65 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const DKEY = new Int32Array(CAPACITY), DSINCE = new Float64Array(CAPACITY), DX = new Float32Array(CAPACITY), DZ = new Float32Array(CAPACITY);
   /** How long a beat is kept after its act was first seen, in drawn ticks (the wait of a trip, the look back). */
   const BEAT_KEEP_TICKS = 8;
-  function interpolateAll(subTick: number, dt: number) {
-    const fresh = advancePlayback(playback, world.time, subTick, PLAYBACK_LAG_TICKS);
+  function interpolateAll() {
+    const subTick = SC[SC_SUB_TICK], dt = SC[SC_DT], wt = world.time;
+    const stC = subTick < 0 ? 0 : subTick > 1 ? 1 : subTick;
+    const pbNow = wt + stC * K_TICK_HOURS;
+    if (pbNow < playback.lastNow - 1) playback.renderT = -Infinity;
+    playback.lastNow = pbNow;
+    const pbT = pbNow - K_TICK_HOURS * PLAYBACK_LAG_TICKS;
+    if (pbT > playback.renderT) playback.renderT = pbT;
+    const fresh = wt !== playback.lastSampleT;
+    playback.lastSampleT = wt;
     const rt = playback.renderT;
-    const step = Number.isFinite(lastRenderT) && Number.isFinite(rt) ? Math.max(0, rt - lastRenderT) : 0;
-    lastRenderT = rt;
-    if (dt > 0) pbRate = step > 0.5 ? 0 : damp(pbRate, step / dt, 10, dt); // a rewind or long gap resets
+    const prevRT = SC[SC_LAST_RENDER_T];
+    const step = Number.isFinite(prevRT) && Number.isFinite(rt) ? Math.max(0, rt - prevRT) : 0;
+    SC[SC_LAST_RENDER_T] = rt;
+    if (dt > 0) SC[SC_PB_RATE] = step > 0.5 ? 0 : SC[SC_PB_RATE] + (step / dt - SC[SC_PB_RATE]) * (1 - Math.exp(-10 * dt)); // a rewind or long gap resets
     // The beat runs on real seconds: the rate is that of the drawn time itself (smoothed; the clock's own figure
     // saw-tooths with the ticks). Off above the rate at which tags stop announcing (drawn.ts), and for carried animals.
-    const rate = pbRate * 3600, live = rate > 0 && curSimRate <= ABOUT_MAX_RATE && step < 0.5;
+    const rate = SC[SC_PB_RATE] * 3600, live = rate > 0 && SC[SC_CUR_SIM_RATE] <= K_ABOUT_MAX_RATE && step < 0.5;
     let departures = false;
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       const c = a.chimp;
-      if (fresh || a.track.n === 0) pushSample(a.track, world.time, c.position[0], Math.max(0, c.position[1] ?? 0), c.position[2]);
+      if (fresh || a.track.n === 0) {
+        const tr = a.track, h = tr.hist;
+        if (!(tr.n > 0 && h[tr.head * 4] === wt)) {
+          tr.head = (tr.head + 1) % K_HIST;
+          const o = tr.head * 4, cy = c.position[1] ?? 0;
+          h[o] = wt; h[o + 1] = c.position[0]; h[o + 2] = cy > 0 ? cy : 0; h[o + 3] = c.position[2];
+          if (tr.n < K_HIST) tr.n++;
+        }
+      }
       // The act of each tick state (drawn.ts), and at once when a decision applied between ticks changes it.
-      const changed = actChanged(a.acts, c.action, c.targetId);
-      if (fresh || changed) pushAct(a.acts, world.time, c.action, c.targetId);
+      const actTr = a.acts;
+      const changed = actChanged(actTr, c.action, c.targetId);
+      if (changed || actTr.n === 0 || wt < actTr.t[actTr.head]) {
+        if (fresh || changed) pushAct(actTr, wt, c.action, c.targetId);
+      } else if (fresh && actTr.t[actTr.head] !== wt) {
+        const len = actTr.t.length;
+        actTr.head = (actTr.head + 1) % len;
+        actTr.t[actTr.head] = wt; actTr.action[actTr.head] = c.action; actTr.target[actTr.head] = c.targetId;
+        if (actTr.n < len) actTr.n++;
+      }
       if (changed) startBeat(a);
       const b = a.beat;
       if (!(b.since > -Infinity)) continue;
-      if (!live || !c.alive || a.carry !== 0 || rt - a.late > b.since + BEAT_KEEP_TICKS * TICK_HOURS) { b.since = -Infinity; b.key = -1; continue; }
+      if (!live || !c.alive || a.carry !== 0 || rt - a.late > b.since + BEAT_KEEP_TICKS * K_TICK_HOURS) { b.since = -Infinity; b.key = -1; continue; }
       if (!(b.moveT < Infinity)) {
         b.moveT = firstMove(a.track, b.since, MOVE_MPS, b.own);
         if (b.moveT < Infinity) {
           b.fromRest = restedBefore(a.track, b.moveT, MOVE_MPS);
           // No target to look at (a trip home, a rest somewhere else): it looks where its first step goes.
-          if (b.goalKind === 0) { const h = a.track.hist, o = a.track.head * 4; if (hyp2(h[o + 1] - a.track.x, h[o + 3] - a.track.z) > 1) { b.goalKind = 1; b.gx = h[o + 1]; b.gz = h[o + 3]; b.gy = ctx.groundHeight(b.gx, b.gz) + h[o + 2] + 0.6 * a.morph.size; } }
+          if (b.goalKind === 0) { const h = a.track.hist, o = a.track.head * 4; if (_hyp2(h[o + 1] - a.track.x, h[o + 3] - a.track.z) > 1) { b.goalKind = 1; b.gx = h[o + 1]; b.gz = h[o + 3]; b.gy = ctx.groundHeight(b.gx, b.gz) + h[o + 2] + 0.6 * a.morph.size; } }
         }
       }
       if (b.key >= 0) departures = true;
     }
     // Leaving together: place in the departure, the first mover, and whom it looks back at.
     if (departures) {
-      const n = Math.min(animList.length, CAPACITY), win = DEPART_WINDOW_TICKS * TICK_HOURS;
+      const n = Math.min(animList.length, CAPACITY), win = DEPART_WINDOW_TICKS * K_TICK_HOURS;
       for (let i = 0; i < n; i++) { const a = animList[i], b = a.beat; DKEY[i] = b.since > -Infinity ? b.key : -1; DSINCE[i] = b.since; DX[i] = a.track.x; DZ[i] = a.track.z; }
       for (let i = 0; i < n; i++) {
         if (DKEY[i] < 0) continue;
@@ -1928,6 +2249,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         b.backId = f >= 0 ? animList[f].id : -1;
       }
     }
+    G_ARGS[1] = jump2;
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       const b = a.beat;
@@ -1936,8 +2258,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (b.since > -Infinity && b.rank > 0 && b.first >= 0) { const f = anims.get(b.first); if (f && f.beat.since > -Infinity) target = lateTarget(b.rank, b.moveT, f.beat.moveT, rt, rate, b.fromRest); }
       // (Set off: by its own drawn time of the frame before. A follower held at its own start is caught in the frame
       // its time first passes that start, a fraction of a frame late, and must not count as gone.)
-      a.late = step < 0.5 ? stepLate(a.late, target, step, b.since > -Infinity && b.moveT < Infinity && rt - step - a.late > b.moveT + GONE_EPS) : 0;
-      sampleSmooth(a.track, rt - a.late, jump2);
+      if (step >= 0.5 || (a.late === 0 && target === 0)) a.late = 0;
+      else a.late = stepLate(a.late, target, step, b.since > -Infinity && b.moveT < Infinity && rt - step - a.late > b.moveT + GONE_EPS);
+      G_ARGS[0] = rt - a.late;
+      sampleSmoothAt(a.track, G_ARGS);
       if (b.since > -Infinity) updateBeat(a, rt, rt - a.late, rate, dt); else { b.phase = Phase.none; b.gaze = Gaze.none; b.waiting = false; }
     }
   }
@@ -1982,8 +2306,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
 
   // --- Main per-animal update (ground animals first, carried infants after their mothers).
-  const TURN_TMP = { v: 0 };
-  function updateMotion(a: Anim, dt: number) {
+  function updateMotion(a: Anim) {
+    const dt = SC[SC_DT], pbRate = SC[SC_PB_RATE], curSimRate = SC[SC_CUR_SIM_RATE];
     const tr = a.track;
     const cut = !a.inited || tr.jumped;
     // Layout offsets (pairing, separation) ease in and out so partners slide into place instead of popping.
@@ -1992,35 +2316,36 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (cut) { a.ox = offX; a.oz = offZ; }
     else { const k = 1 - Math.exp(-3 * dt); a.ox += (offX - a.ox) * k; a.oz += (offZ - a.oz) * k; }
     const nx = tr.x + a.ox, nz = tr.z + a.oz;
-    const moved = cut ? 0 : hyp2(nx - a.x, nz - a.z);
+    const mdx = nx - a.x, mdz = nz - a.z;
+    const moved = cut ? 0 : Math.sqrt(mdx * mdx + mdz * mdz);
+    a.ap.stepDx = cut ? 0 : mdx; a.ap.stepDz = cut ? 0 : mdz;
     if (!cut) a.climbDy += tr.y - a.y;
     a.x = nx; a.z = nz; a.y = tr.y; a.inited = true;
-    a.dist += moved;
+    if (cut) a.dist = 0; else a.dist += moved;
     // Rendered velocity: the path's analytic velocity × playback rate, plus the easing of layout offsets.
     const ex = dt > 0 && !cut ? (a.ox - ox0) / dt : 0, ez = dt > 0 && !cut ? (a.oz - oz0) / dt : 0;
     const vx = tr.vx * pbRate + ex, vz = tr.vz * pbRate + ez;
-    const flat = hyp2(vx, vz);
-    a.speed = cut ? 0 : dt > 0 ? damp(a.speed, flat, 14, dt) : a.speed;
-    a.vel = cut ? 0 : dt > 0 ? damp(a.vel, hyp2(flat, tr.vy * pbRate), 8, dt) : a.vel;
-    // W1: the same velocity with the sim path read at the faster of the reference rate and the playback rate
-    // (moveSpeed: the moving test and the heading, so nothing that counts as moving today stops counting) and, on a map
-    // that does not walk at the 160 m map's speed, at the reference rate (refSpeed: the choice of clip). The easing of
-    // layout offsets is real time and enters as drawn: a partner sliding into place reads exactly as it does at 1 min/s,
-    // at every speed. (Stage W14: moveSpeed on the 160 m map too. There the moving test read the drawn speed, tuned at
-    // 1 min/s, so at Watch 4x a walk drawn at 0.16 m/s read as standing and the body glided over the ground in the
-    // standing clip: 94 glides in twelve films. At 1 min/s and faster it equals the drawn speed, as before.)
-    const km = movingK(pbRate, refK);
-    a.moveSpeed = cut ? 0 : dt > 0 ? damp(a.moveSpeed, hyp2(tr.vx * km + ex, tr.vz * km + ez), 14, dt) : a.moveSpeed;
-    const turnSpeed = a.moveSpeed, pathSpeed = hyp2(tr.vx, tr.vz) * km;
-    if (refMode) a.refSpeed = cut ? 0 : dt > 0 ? damp(a.refSpeed, hyp2(tr.vx * refK + ex, tr.vz * refK + ez), 14, dt) : a.refSpeed;
+    const flat = Math.sqrt(vx * vx + vz * vz);
+    const flatMid = cut ? 0 : 0.5 * (a.ap.prevFlat + flat);
+    a.ap.prevFlat = flat;
+    const k14 = dt > 0 ? 1 - Math.exp(-14 * dt) : 0, k8 = dt > 0 ? 1 - Math.exp(-8 * dt) : 0;
+    const vyPb = tr.vy * pbRate;
+    a.speed = cut ? 0 : dt > 0 ? a.speed + (flatMid - a.speed) * k14 : a.speed;
+    a.vel = cut ? 0 : dt > 0 ? a.vel + (Math.sqrt(flat * flat + vyPb * vyPb) - a.vel) * k8 : a.vel;
+    const km = pbRate > refK ? pbRate : refK;
+    const mvx = tr.vx * km + ex, mvz = tr.vz * km + ez;
+    a.moveSpeed = cut ? 0 : dt > 0 ? a.moveSpeed + (Math.sqrt(mvx * mvx + mvz * mvz) - a.moveSpeed) * k14 : a.moveSpeed;
+    const turnSpeed = a.moveSpeed, pathSpeed = Math.sqrt(tr.vx * tr.vx + tr.vz * tr.vz) * km;
+    if (refMode) { const rvx = tr.vx * refK + ex, rvz = tr.vz * refK + ez; a.refSpeed = cut ? 0 : dt > 0 ? a.refSpeed + (Math.sqrt(rvx * rvx + rvz * rvz) - a.refSpeed) * k14 : a.refSpeed; }
     // Heading: travel direction when moving (from the C1 path, so it turns smoothly), else the pairing/sim heading.
     const c = a.chimp;
-    let target = a.headingTarget ?? c.heading ?? a.heading;
+    const noHT = Number.isNaN(a.headingTarget);
+    let target = noHT ? (c.heading ?? a.heading) : a.headingTarget;
     // Stage W6: the simulation turns an animal to its new goal in the tick it decides. The drawn body, which has not
     // set off, keeps facing as it did and turns in its intention movement (or once it stands waiting), not two ticks early.
-    if (a.way === Way.soon && a.headingTarget == null && !(a.beat.phase === Phase.intent || a.beat.waiting)) target = a.heading;
+    if (a.way === Way.soon && noHT && !(a.beat.phase === Phase.intent || a.beat.waiting)) target = a.heading;
     // An initiator standing and waiting for company faces where it means to go (the simulation turns it only with its first step).
-    else if (a.beat.waiting && a.headingTarget == null && a.elevated < 0.5 && beatGoal(a, Gaze.goal)) target = Math.atan2(GOAL[0] - a.x, GOAL[2] - a.z);
+    else if (a.beat.waiting && noHT && a.elevated < 0.5 && beatGoal(a, Gaze.goal)) target = Math.atan2(GOAL[0] - a.x, GOAL[2] - a.z);
     // (Second reading of stage W11: not a body that clambers. It moves by the placement, and the way it goes is its
     // heading target (layoutCrowns). Turned along its simulated path as well, which drifts sideways on its way up or
     // down a trunk, a body clambering to the bark stood a radian off its own way and trembled between the two.)
@@ -2028,49 +2353,61 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // body did turn, because the facing the renderer had given it for the act before (to its food, the water, a
     // partner) was let go in the frame the call began and it fell back to the simulation's heading: 2.6 rad in the
     // first second of one filmed call, with a step of 21 cm at the lips as the chest led the turn.
-    else if (a.act === 'call' && a.headingTarget == null && a.chimp.action === 'call') target = a.heading;
-    if (!a.clamber && turnSpeed > 0.25 * a.morph.size && pathSpeed > 0.05 * a.morph.size) target = Math.atan2(tr.vx, tr.vz);
+    else if (a.act === 'call' && noHT && a.chimp.action === 'call') target = a.heading;
+    if (!a.cr.clamber && turnSpeed > 0.25 * a.morph.size && pathSpeed > 0.05 * a.morph.size) target = Math.atan2(tr.vx, tr.vz);
     const before = a.heading;
     // The path is C1, so a moving animal can follow its direction closely (less body-vs-path lag in curves).
     // (Stage W13: an animal in its nest turns to its facing no faster than a turn is read, perch.ts slewHeading: the
     // two dampers that used to pull it there covered a builder's turn in a third of a second.)
-    if (cut) { a.heading = target; a.hs.v = 0; }
+    if (cut) { a.heading = target; a.cr.hs.v = 0; }
     // A nest approach turns once per frame: here while seated, in placement while clambering.
-    else if (a.nestSlew) { if (!a.clamber) a.heading = slewHeading(a.hs, a.heading, target, dt); }
-    else if (a.ownFrame === frameNo && a.branch.valid && a.headingTarget === a.branch.yaw) a.hs.v = 0;
-    else { a.heading = dampAngle(a.heading, target, a.moving ? 10 : 4.5, dt); a.hs.v = 0; }
+    else if (a.cr.nestSlew) { if (!a.cr.clamber) a.heading = slewHeading(a.cr.hs, a.heading, target, dt); }
+    else if (a.cr.ownFrame === frameNo && a.branch.valid && a.headingTarget === a.branch.yaw) a.cr.hs.v = 0;
+    else {
+      const dh0 = Math.atan2(Math.sin(target - a.heading), Math.cos(target - a.heading));
+      a.heading += dh0 * (1 - Math.exp(-(a.moving ? 10 : 4.5) * dt));
+      a.cr.hs.v = 0;
+    }
     const dh = Math.atan2(Math.sin(a.heading - before), Math.cos(a.heading - before));
-    TURN_TMP.v = dt > 0 && !cut ? dh / dt : 0;
-    a.turnRate = damp(a.turnRate, TURN_TMP.v, 10, dt);
-    // Bank into turns: roll ∝ speed × turn rate, clamped to ±0.12 rad (design assumption).
-    a.bank = damp(a.bank, a.elevated < 0.5 ? clamp(a.speed / a.morph.size * a.turnRate * 0.05, -0.12, 0.12) : 0, 6, dt);
+    const tv = dt > 0 && !cut ? dh / dt : 0;
+    a.turnRate += (tv - a.turnRate) * (1 - Math.exp(-10 * dt));
+    // Bank into turns (GK-10): half the centripetal lean, clamped to ±0.18 rad, plus forward acceleration pitch.
+    const vEco = a.speed / (curSimRate > 60 ? curSimRate / 60 : 1);
+    const tbRaw = 0.5 * Math.atan(vEco * a.turnRate / 9.81);
+    const tb = tbRaw < -0.18 ? -0.18 : tbRaw > 0.18 ? 0.18 : tbRaw;
+    a.bank = cut ? 0 : a.bank + ((a.elevated < 0.5 ? tb : 0) - a.bank) * (1 - Math.exp(-6 * dt));
+    const accel = !cut && dt > 1e-4 && a.elevated < 0.5 ? (vEco - a.ap.prevSpeed) / dt : 0;
+    a.ap.prevSpeed = vEco;
+    if (cut) a.ap.accelState[0] = 0; else { G_ARGS[0] = accel; G_ARGS[1] = dt; stepAccelPitchAt(a.ap.accelState, 0, G_ARGS); }
   }
 
   const lookTmp = new Float32Array(3), IKSAVE = new Float32Array(5), SW = new Float32Array(3);
   const W = new Float64Array(3), OUT = new Float64Array(3);
-  function evaluatePose(a: Anim, dtAnim: number, dtReal: number, cam: THREE.Camera, plant: boolean) {
+  function evaluatePose(a: Anim, cam: THREE.Camera, plant: boolean) {
+    const dtAnim = SC[SC_POSE_DT_ANIM], dtReal = SC[SC_POSE_DT_REAL], animClock = SC[SC_ANIM_CLOCK];
+    const curSimRate = SC[SC_CUR_SIM_RATE], curSetRate = SC[SC_CUR_SET_RATE], animRateNow = SC[SC_ANIM_RATE_NOW];
     const c = a.chimp, s = a.morph.size;
     // (Stage W11: a body clambering through a crown moves by the placement, not by its path: its gait reads that speed.)
-    const u = (a.clamber ? a.clamberV : a.speed) / s;
+    const u = (a.cr.clamber ? a.cr.clamberV : a.speed) / s;
     const wasMoving = a.moving;
-    // Moving state with hysteresis; a walker must also be still for 0.8 s before it stands (it pauses mid-stride:
-    // foragers stop and go every few ticks).
-    // (W1: the test reads moveSpeed, the walk at the reference rate or faster; see updateMotion. Stage W14: on the 160 m
-    // map too, where at 1 min/s and faster it is the drawn speed u.)
-    const um = refMode || !a.clamber ? a.moveSpeed / s : u;
+    // Moving state with hysteresis; use analytic pathSpeed on startup so 30/60/144 Hz enter walk at the same instant (GK-17).
+    const pbRateM = SC[SC_PB_RATE], kmM = pbRateM > refK ? pbRateM : refK;
+    const pathSpdM = Math.sqrt(a.track.vx * a.track.vx + a.track.vz * a.track.vz) * kmM;
+    const um = refMode || !a.cr.clamber ? (pathSpdM > a.moveSpeed ? pathSpdM : a.moveSpeed) / s : u;
     if (a.carry !== 0) a.moving = false;
     else if (a.moving) { a.stillT = um > MOVE_EXIT ? 0 : a.stillT + dtReal; a.moving = a.stillT < 0.8; }
     else { a.moving = um > MOVE_ENTER; a.stillT = 0; }
-    if (a.moving !== wasMoving) a.dbg.moveToggles++;
+    if (a.moving !== wasMoving) a.ap.dbg.moveToggles++;
     // W1: during those 0.8 s the stopped walker's swinging hand or foot comes down (it held it in the air, mid-stride,
     // until the clip changed); it lifts again if the walk resumes. Exactly 0 on a walker that has not stopped. The rate
     // (12 per second: down in about 0.2 s) is a stylization.
     const halted = a.moving && a.stillT > 0;
-    a.settle = halted || a.settle > 1e-3 ? damp(a.settle, halted ? 1 : 0, 12, dtReal) : 0;
+    a.settle = halted || a.settle > 1e-3 ? a.settle + ((halted ? 1 : 0) - a.settle) * (1 - Math.exp(-12 * dtReal)) : 0;
     // In time-lapse the rendered speed is inflated; pick gaits from the ecological-equivalent speed (W1: from the speed
     // at the world's reference rate where that is not the 160 m map's 1 min/s, so a field walker is not read as a runner).
-    const timeScale = Math.max(1, curSimRate / 60);
-    const result = chooseClip(a, a.moving, refMode ? a.refSpeed / s : u / timeScale);
+    const timeScale = curSimRate / 60 > 1 ? curSimRate / 60 : 1;
+    SC[SC_FAST] = refMode ? a.refSpeed / s : u / timeScale;
+    const result = chooseClip(a, a.moving);
     let clip = result[0], role = result[1], gait = result[2];
     // A stationary quadruped turning more than ~50°/s steps around instead of spinning on planted feet.
     const turning = !a.moving && a.carry === 0 && a.elevated < 0.5 && c.alive && (clip === 'stand' || clip === 'listen') && Math.abs(a.turnRate) > 0.9;
@@ -2078,72 +2415,93 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const changed = clip !== a.clip || role !== a.role;
     // (Stage W14, second reader, pace.ts clipHeld: the dwell holds no body in a clip that does not move it once it has set
     // off across the ground; a body landing from its trunk at 1 min/s was held seated while it ran off at 20 m/s.)
-    if (changed && a.clip && clipHeld(a.clipT, CLIP_DWELL, URGENT.has(clip), a.gait, gait, a.moving, a.y <= 0.3)) { clip = a.clip; role = a.role; gait = a.gait; }
+    if (changed && a.clip && !URGENT.has(clip) && a.clipT < CLIP_DWELL && !(a.moving && a.y <= 0.3 && a.gait === null && gait !== null && gait !== 'climb')) { clip = a.clip; role = a.role; gait = a.gait; }
     const start = (clip !== a.clip || role !== a.role) && a.clip !== '';
     const prevClip = a.clip;
-    if (clip !== a.clip || role !== a.role) { if (a.clip) a.dbg.clipSwitches++; a.clip = clip; a.role = role; a.clipT = 0; }
+    if (clip !== a.clip || role !== a.role) { if (a.clip) a.ap.dbg.clipSwitches++; a.clip = clip; a.role = role; a.clipT = 0; }
     a.gait = gait;
     a.clipT += dtAnim;
     // Gait: phase advances by distance ÷ stride (natural and warped), or cadence × time in time-lapse.
     let freq = 0;
-    const dist = (a.clamber ? a.clamberD : a.dist) / s; a.dist = 0; a.clamberD = 0;
+    a.ap.lastDPhase = 0;
     if (gait === 'climb') {
-      // Phase by height climbed (signed): stance hands and feet stay put on the bark; descending runs it backwards.
-      // W1: above the cadence cap the gait table names for climbing (GAITS.climb.fCap; at 1 min/s the limbs cycled 15 to
-      // 30 times a second) the climb is shown as time-lapse, as walking is: the cycle runs at the cap, in the direction climbed.
-      solveClimb(GAITS.climb, a.vel / s, a.gs.regime, a.gs);
+      const dist = (a.cr.clamber ? a.cr.clamberD : a.dist) / s; a.dist = 0; a.cr.clamberD = 0;
+      void dist;
+      G_ARGS[0] = a.vel / s;
+      solveClimbAt(GAITS.climb, G_ARGS, a.gs.regime, a.gs);
       const dy = a.climbDy / s; a.climbDy = 0;
       const p = a.phase + (a.gs.regime === Regime.timelapse ? Math.sign(dy) * a.gs.f * dtReal : Math.abs(dy) < 1 ? dy / a.gs.stride : 0);
       a.phase = p - Math.floor(p);
       freq = a.gs.f;
     } else if (gait) {
-      if (turning) { a.gs.f = 1.4; a.gs.stride = 0.22; a.gs.regime = Regime.natural; a.phase = (a.phase + dtReal * 1.4) % 1; }
+      const dist = (a.cr.clamber ? a.cr.clamberD : a.dist) / s; a.dist = 0; a.cr.clamberD = 0;
+      const before = a.phase;
+      if (turning) { a.gs.f = 1.4; a.gs.stride = 0.22; a.gs.regime = Regime.natural; a.phase = (a.phase + dtReal * 1.4) % 1; a.ap.lastDPhase = dtReal * 1.4; }
       else {
+        // Use frame-rate-independent analytic spline speed for stride when walking along the path so 30/60/144 Hz stay phase-locked (GK-17).
+        const pbRate = SC[SC_PB_RATE];
+        const pathSpd = Math.sqrt(a.track.vx * a.track.vx + a.track.vz * a.track.vz) * pbRate / s;
+        const gaitU = !a.cr.clamber && pathSpd > 0.05 ? pathSpd : u;
         // Shorter-legged juveniles (morph len < 1) take proportionally shorter strides at the same cadence.
-        solveGait(GAITS[gait], u, a.gs.regime, a.gs, a.morph.len[B.thighL]);
-        const before = a.phase;
-        a.phase = advancePhase(a.phase, dist, a.gs, dtReal);
+        G_ARGS[0] = gaitU; G_ARGS[1] = a.morph.len[B.thighL];
+        solveGaitAt(GAITS[gait], G_ARGS, a.gs.regime, a.gs);
+        G_ARGS[0] = before; G_ARGS[1] = dist; G_ARGS[2] = dtReal;
+        advancePhaseAt(G_ARGS, a.gs);
+        a.phase = G_ARGS[0];
+        a.ap.lastDPhase = a.phase >= before ? a.phase - before : a.phase + 1 - before;
         if (a.phase < before) a.strides++;
       }
       freq = a.gs.f;
-    } else { a.gs.regime = Regime.natural; a.gs.stride = 0; }
-    a.lapse = damp(a.lapse, a.gs.regime === Regime.timelapse ? 1 : 0, 6, dtReal);
+    } else {
+      a.gs.regime = Regime.natural; a.gs.stride = 0;
+      // Preserve travel distance while moving ramps up from a tick boundary so fast/slow frame rates don't discard different startup distances; clear only when truly stationary.
+      const pbRate = SC[SC_PB_RATE];
+      if (!a.cr.clamber && (a.track.vx * a.track.vx + a.track.vz * a.track.vz) * pbRate * pbRate < 1e-4) a.dist = 0;
+      a.cr.clamberD = 0;
+    }
+    a.lapse += ((a.gs.regime === Regime.timelapse ? 1 : 0) - a.lapse) * (1 - Math.exp(-6 * dtReal));
     // Context.
-    pctx.t = a.clipT; pctx.time = animClock + hash01(a.id, 13) * 100; pctx.phase = a.phase; pctx.speedU = gait === 'climb' ? a.vel / s : u; pctx.freq = freq;
-    pctx.stride = gait ? a.gs.stride : 0; pctx.lapse = a.lapse; pctx.settle = a.settle; pctx.lp = limbPhase(hash01(a.id, 19), a.strides + a.phase);
-    pctx.seed = hash01(a.id, 17); pctx.stage = c.stage; pctx.male = c.sex === 'male'; pctx.age = c.age;
+    pctx.t = a.clipT; pctx.time = animClock + a.ca.h13; pctx.phase = a.phase; pctx.speedU = gait === 'climb' ? a.vel / s : u; pctx.freq = freq;
+    pctx.stride = gait ? a.gs.stride : 0; pctx.lapse = a.lapse; pctx.settle = a.settle;
+    pctx.lp = 0.45 + 0.25 * a.ca.h19 + 0.05 * Math.sin((a.strides + a.phase) * 0.37 + a.ca.h19 * 40);
+    a.ap.prevLp = pctx.lp;
+    pctx.seed = a.ca.h17; pctx.stage = c.stage; pctx.male = c.sex === 'male'; pctx.age = c.age;
     pctx.injury = c.injury ?? 0; pctx.mood = c.mood ?? 'calm'; pctx.energy = c.energy ?? 1; pctx.vocal = c.vocal && (c.vocalUntil ?? 0) >= world.time ? c.vocal : null;
     pctx.cues = a.cues;
-    pctx.role = clip === 'wrestle' && a.cues.roll.stamp === frameNo ? Number(a.id !== a.cues.roll.top) : role; pctx.inTree = a.elevated > 0.5; pctx.wet = 0; pctx.side = a.pSide; pctx.bears = a.bears;
+    pctx.gaitV2 = true; pctx.id = a.id; pctx.ear = a.ap.earFlick; pctx.earOut = a.ap.earOut; pctx.earTime = animClock;
+    pctx.role = clip === 'wrestle' && a.cues.roll.stamp === frameNo ? Number(a.id !== a.cues.roll.top) : role; pctx.inTree = a.elevated > 0.5; pctx.wet = 0; pctx.side = a.ap.pSide; pctx.bears = a.ap.bears;
     // Stage W13, the pant-hoot (creatures/call.ts, poses.ts callStyle). One call of the simulation is one drawn
     // pant-hoot: its clock starts when the layer first sees the voice (Chimp.vocalUntil changes), whatever clip the
     // body is in, and what the caller is like is fixed for the call then (its arousal, whether it joins or answers).
-    if (pctx.vocal === 'pant-hoot' && c.vocalUntil !== a.hootUntil) {
-      a.hootUntil = c.vocalUntil; a.hootT = callAge(c.vocalUntil, hootVoiceH, world.time, curSimRate) * animRateNow; a.hootN = callNumber(c.vocalUntil);
-      a.hootArousal = Math.max(0.3, a.tg.arousal); a.hootJoin = callJoin(world.calls, c.id);
-    } else a.hootT += dtAnim;
+    if (pctx.vocal === 'pant-hoot' && c.vocalUntil !== a.ap.hootUntil) {
+      a.ap.hootUntil = c.vocalUntil; a.ap.hootT = callAge(c.vocalUntil, hootVoiceH, world.time, curSimRate) * animRateNow; a.ap.hootN = callNumber(c.vocalUntil);
+      a.ap.hootArousal = Math.max(0.3, a.tg.arousal); a.ap.hootJoin = callJoin(world.calls, c.id);
+    } else a.ap.hootT += dtAnim;
     // (Its face over another act's clip comes in and goes out over a moment; over its own clip the clip draws it.)
-    a.hootK = clip === 'pantHoot' ? 0 : damp(a.hootK, pctx.vocal === 'pant-hoot' ? 1 : 0, 6, dtReal);
-    pctx.rank = c.rank ?? 0; pctx.arousal = a.hootArousal; pctx.callN = a.hootN; pctx.join = a.hootJoin; pctx.enter = a.hootT - a.clipT;
+    a.ap.hootK = clip === 'pantHoot' ? 0 : a.ap.hootK + ((pctx.vocal === 'pant-hoot' ? 1 : 0) - a.ap.hootK) * (1 - Math.exp(-6 * dtReal));
+    pctx.rank = c.rank ?? 0; pctx.arousal = a.ap.hootArousal; pctx.callN = a.ap.hootN; pctx.join = a.ap.hootJoin; pctx.enter = a.ap.hootT - a.clipT;
     // (Second reading: the simulation's voice lasts 45 simulated seconds and its call act up to 60; the drawn pant-hoot
     // is over in 6 to 16. For the rest the caller listens, and its idle life goes on: stepIdle. Filmed without it, a
     // caller stood or sat with no joint moving for 25 to 45 s at Real time.)
-    a.hootOver = pctx.vocal !== 'pant-hoot' || callOver(pctx, a.hootT);
+    if (pctx.vocal !== 'pant-hoot') a.ap.hootOver = true;
+    else { G_ARGS[0] = a.ap.hootT; a.ap.hootOver = callOverAt(pctx, G_ARGS, 0); }
     // Lay out brief building gestures using the requested clock speed. Achieved throughput fluctuates per frame
     // and ramps after a pause; using it here re-planned a reach while the arm was already moving.
     pctx.span = NEST_BUILD_S / curSetRate;
     const partner = a.partnerId >= 0 ? anims.get(a.partnerId) : undefined;
     if (partner && clip === 'groom') {
-      const last = groomTargets[a.slot];
-      pctx.hasTarget = pctx.hasBones = last.size > 0;
-      pctx.tsize = last.size > 0 ? last.size / s : 1;
+      const last = groomTargets[a.slot], gm = a.slot * 4, gSize = groomMeta[gm + 3];
+      pctx.hasTarget = pctx.hasBones = gSize > 0;
+      pctx.tsize = gSize > 0 ? gSize / s : 1;
       pctx.tx = pctx.ty = pctx.tz = 0; pctx.tdist = 99;
       if (pctx.hasBones) {
-        inverseBody(a, last.x, last.y, last.z);
-        pctx.tx = TVW[0]; pctx.ty = TVW[1]; pctx.tz = TVW[2]; pctx.tdist = hyp2(TVW[0], TVW[2]);
-        for (let j = 0; j < last.joints.length; j += 3) {
-          inverseBody(a, last.x + last.joints[j], last.y + last.joints[j + 1], last.z + last.joints[j + 2]);
-          pctx.pb.set(TVW, j);
+        const lx = groomMeta[gm], ly = groomMeta[gm + 1], lz = groomMeta[gm + 2];
+        INV_IN[0] = lx; INV_IN[1] = ly; INV_IN[2] = lz; inverseBodyAt(a);
+        pctx.tx = TVW[0]; pctx.ty = TVW[1]; pctx.tz = TVW[2]; pctx.tdist = Math.sqrt(TVW[0] * TVW[0] + TVW[2] * TVW[2]);
+        const pb = pctx.pb, joints = last.joints;
+        for (let j = 0; j < joints.length; j += 3) {
+          INV_IN[0] = lx + joints[j]; INV_IN[1] = ly + joints[j + 1]; INV_IN[2] = lz + joints[j + 2]; inverseBodyAt(a);
+          pb[j] = TVW[0]; pb[j + 1] = TVW[1]; pb[j + 2] = TVW[2];
         }
       }
     } else if (partner) {
@@ -2151,18 +2509,18 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       // at its simulated ground point (a.x, a.z), so its origin and its partner's are the drawn ones there: before, a
       // groomer in a crown aimed at the partner as if both sat at their simulated points. On the ground the two are
       // the same point.
-      const ax = a.seated ? a.bx : a.x, az = a.seated ? a.bz : a.z;
-      const dx = (partner.seated ? partner.bx : partner.x) - ax, dz = (partner.seated ? partner.bz : partner.z) - az, dy = (partner.by - a.by);
+      const ax = a.cr.seated ? a.bx : a.x, az = a.cr.seated ? a.bz : a.z;
+      const dx = (partner.cr.seated ? partner.bx : partner.x) - ax, dz = (partner.cr.seated ? partner.bz : partner.z) - az, dy = (partner.by - a.by);
       const ch = Math.cos(-a.heading), sh = Math.sin(-a.heading);
       const lx = dx * ch + dz * sh, lz = -dx * sh + dz * ch;
       pctx.hasTarget = true; pctx.tx = lx / s; pctx.tz = lz / s; pctx.ty = dy / s;
-      pctx.tdist = hyp2(lx, lz) / s; pctx.tsize = partner.morph.size / s;
+      pctx.tdist = Math.sqrt(lx * lx + lz * lz) / s; pctx.tsize = partner.morph.size / s;
       // Partner's posed spine chain in our unit body space (it was evaluated earlier this frame when it receives).
       pctx.hasBones = (clip !== 'wrestle' || pctx.role === 0 && partner.posed === frameNo) && partner.lastSkinFrame >= 0 && partner.carry === 0;
       if (pctx.hasBones) for (let k = 0; k < 5; k++) {
         boneWorldAt(partner.fk, partner.bodyQ, at(partner), PAIR_BONES[k], TP, TQ4);
         if (clip === 'wrestle') {
-          inverseBody(a, TP[0], TP[1], TP[2]);
+          INV_IN[0] = TP[0]; INV_IN[1] = TP[1]; INV_IN[2] = TP[2]; inverseBodyAt(a);
           pctx.pb.set(TVW, k * 3);
           continue;
         }
@@ -2171,215 +2529,316 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       }
     }
     if (partner) {
-      // (Stage W12: the pair's own hash is also the seed of its tempo, poses.ts PoseCtx.pairSeed.)
-      pctx.pairSeed = hash01(Math.min(a.id, partner.id) * 7 + Math.max(a.id, partner.id), 5); pctx.pairT = animClock + pctx.pairSeed * 40;
+      const lo = a.id < partner.id ? a.id : partner.id, hi = a.id < partner.id ? partner.id : a.id;
+      let hp = Math.imul(((lo * 7 + hi) | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(5 + 0x632be5ab, 0xc2b2ae35);
+      hp ^= hp >>> 15; hp = Math.imul(hp, 0x2c1b3c6d); hp ^= hp >>> 12; hp = Math.imul(hp, 0x297a2d39); hp ^= hp >>> 15;
+      pctx.pairSeed = (hp >>> 0) / 4294967296; pctx.pairT = animClock + pctx.pairSeed * 40;
     } else { pctx.hasTarget = false; pctx.hasBones = false; pctx.tdist = 99; pctx.tsize = 1; pctx.tx = pctx.ty = pctx.tz = 0; pctx.pairT = pctx.time; pctx.pairSeed = pctx.seed; }
     if (clip === 'wrestle') pctx.pairT = a.cues.roll.time;
     const pw = a.w.bind(a.cur).reset();
     (CLIPS[clip] ?? CLIPS.stand)(pw, pctx);
     // Stage W6: the intention movement of the decision beat (creatures/intention.ts; stylization), laid over the clip
     // in the last second before the body starts the act: a half rise before walking off, a sit-up or a weight shift.
-    const gaze = anims.get(a.cues.gaze);
-    const angle = gaze ? Math.atan2(gaze.track.x - a.x, gaze.track.z - a.z) - a.heading : 0;
-    if (!a.carry && !a.onTrunk && a.pCode === PatrolCode.none && c.alive) socialPose(pw, pctx, clip, a.moving, Math.atan2(Math.sin(angle), Math.cos(angle)));
+    const sc = a.cues;
+    if (!a.carry && !a.onTrunk && a.pCode === PatrolCode.none && c.alive && (sc.takeover.active || sc.coalition.active || sc.witness !== 0 || sc.fleeing || sc.rain.active)) {
+      const gaze = sc.gaze >= 0 ? anims.get(sc.gaze) : undefined;
+      const angle = gaze ? Math.atan2(gaze.track.x - a.x, gaze.track.z - a.z) - a.heading : 0;
+      socialPose(pw, pctx, clip, a.moving, Math.atan2(Math.sin(angle), Math.cos(angle)));
+    }
     if (a.transfer.mask) transferLoad(pw, a.transfer.load, a.transfer.lead >= 2);
     a.posture = postureOf(a.cur.v);
     {
       // Once in, it holds until the body sets off (the drawn path leaves a rest with zero velocity: without the hold the
       // body sank back into its old pose for the instant between the end of the countdown and its first step).
       const bt = a.beat, on = (bt.phase === Phase.intent || (a.intent > 0.5 && bt.since > -Infinity && !bt.waiting)) && a.way === Way.soon && !a.moving && a.carry === 0 && c.alive;
-      a.intent = on || a.intent > 1e-3 ? damp(a.intent, on ? 1 : 0, on ? 5 : 9, dtReal) : 0;
+      a.intent = on || a.intent > 1e-3 ? a.intent + ((on ? 1 : 0) - a.intent) * (1 - Math.exp(-(on ? 5 : 9) * dtReal)) : 0;
       if (a.intent > 0.01 && !LOCOMOTION.has(clip) && gait !== 'climb') {
         let yaw = 0;
         if (beatGoal(a, Gaze.goal)) { const dx = GOAL[0] - a.x, dz = GOAL[2] - a.z, ch = Math.cos(-a.heading), sh = Math.sin(-a.heading); yaw = Math.atan2(dx * ch + dz * sh, -dx * sh + dz * ch); }
         const leaves = a.elevated < 0.5 && (BODY_SIGN[c.action] === 'go' || bt.moveT < Infinity);
-        intention(pw, a.posture, smoothstep(0, 1, a.intent), yaw, leaves);
+        intention(pw, a.posture, _smoothstep(0, 1, a.intent), yaw, leaves);
       }
     }
     if ((c.carryingDeadId ?? -1) >= 0 && anims.get(c.carryingDeadId!)?.carry) { const k = cradleFor(clip); if (k) cradle(pw, k === 1); }
     // (Stage W12: the jaw of a call at the animal's own tempo, 0.88 to 1.12 of the call's; it was one tempo for all.)
     // (Stage W13: a pant-hoot follows its own parts: drawn by the clip itself, or laid over another act's clip.)
-    vocalOverlay(pw, !pctx.vocal && a.hootK > 0.01 && clip !== 'pantHoot' ? 'pant-hoot' : pctx.vocal, animClock * (0.88 + 0.24 * hash01(a.id, 87)) + pctx.seed * 10, pctx.mood, pctx, clip === 'pantHoot' ? undefined : a.hootT, a.hootK);
+    {
+      const voc = !pctx.vocal && a.ap.hootK > 0.01 && clip !== 'pantHoot' ? 'pant-hoot' : pctx.vocal;
+      if (voc || pctx.mood !== 'calm') {
+        G_ARGS[0] = animClock * a.ca.h87 + pctx.seed * 10;
+        G_ARGS[1] = clip === 'pantHoot' ? -1 : a.ap.hootT;
+        G_ARGS[2] = a.ap.hootK;
+        vocalOverlayAt(pw, voc, pctx.mood, pctx, G_ARGS);
+      }
+    }
     if (a.pCode !== PatrolCode.none) {
       // Silent patrol legs: lips pressed under a lowered brow, some piloerection; tensest in neighbour range.
       const tn = patrolTension(a.pCode), v = a.cur.v;
-      v[PI.bristle] = Math.max(v[PI.bristle], tn.bristle); v[PI.press] = Math.max(v[PI.press], tn.press);
-      if (Math.abs(tn.brow) > Math.abs(v[PI.brow])) v[PI.brow] = tn.brow;
+      v[K_PI_BRISTLE] = Math.max(v[K_PI_BRISTLE], tn.bristle); v[K_PI_PRESS] = Math.max(v[K_PI_PRESS], tn.press);
+      if (Math.abs(tn.brow) > Math.abs(v[K_PI_BROW])) v[K_PI_BROW] = tn.brow;
     }
     // ---- Stage W8 (the state on the body, idle life; creatures/bodystate.ts, idle.ts): the drawn channels ease toward
     // what was last read (readState), then breathing and the idle layer go over the clip, before the face rig turns
     // the mouth opening into a jaw angle. Stylizations. ----
-    stepState(a, clip, dtReal);
+    stepState(a, clip);
     {
       // Face rig: the jaw drops with mouth opening; a fear grin retracts both lips off the teeth.
-      const v = a.cur.v, m = clamp(v[PI.mouth], 0, 1), g = clamp(v[PI.grin], 0, 1), f = clamp(v[PI.funnel], 0, 1);
+      const v = a.cur.v;
+      const m0 = v[K_PI_MOUTH], m = m0 < 0 ? 0 : m0 > 1 ? 1 : m0;
+      const g0 = v[K_PI_GRIN], g = g0 < 0 ? 0 : g0 > 1 ? 1 : g0;
+      const f0 = v[K_PI_FUNNEL], f = f0 < 0 ? 0 : f0 > 1 ? 1 : f0;
       // Brow (A9): raised in fear, play and distress, lowered in a threat stare; pressed lips pull both lips in.
-      const br = clamp(v[PI.brow], -1, 1), pr = clamp(v[PI.press], 0, 1);
-      v[B.jaw * 3] += m * 0.3 + g * 0.05 - pr * 0.04;
-      v[B.lipU * 3] += -g * 0.32 + f * 0.12 + pr * 0.1;
-      v[B.lipL * 3] += g * 0.22 - f * 0.1 - pr * 0.12;
-      v[B.brow * 3] += -br * 0.16;
+      const br0 = v[K_PI_BROW], br = br0 < -1 ? -1 : br0 > 1 ? 1 : br0;
+      const pr0 = v[K_PI_PRESS], pr = pr0 < 0 ? 0 : pr0 > 1 ? 1 : pr0;
+      v[K_B_JAW * 3] += m * 0.3 + g * 0.05 - pr * 0.04;
+      v[K_B_LIPU * 3] += -g * 0.32 + f * 0.12 + pr * 0.1;
+      v[K_B_LIPL * 3] += g * 0.22 - f * 0.1 - pr * 0.12;
+      v[K_B_BROW * 3] += -br * 0.16;
       // Turning: the chest leads the hips and the head leads the chest.
       if (a.elevated < 0.5 && a.carry === 0 && c.alive) {
-        const lead = clamp(a.turnRate * 0.12, -0.3, 0.3);
-        v[B.chest * 3 + 1] += lead; v[B.neck * 3 + 1] += lead * 0.8; v[B.hips * 3 + 1] -= lead * 0.3;
+        const l0 = a.turnRate * 0.12, lead = l0 < -0.3 ? -0.3 : l0 > 0.3 ? 0.3 : l0;
+        v[K_B_CHEST * 3 + 1] += lead; v[K_B_NECK * 3 + 1] += lead * 0.8; v[K_B_HIPS * 3 + 1] -= lead * 0.3;
+      }
+      // Wave C2-A: shoulder girdle rhythm on cur before inertialization so clavicle/scapula channels blend smoothly.
+      if (debug.girdle) {
+        G_ARGS[0] = v[K_PI_CONTACT]; G_ARGS[1] = v[K_PI_CONTACT + 1]; G_ARGS[2] = v[K_PI_GROUND]; G_ARGS[3] = dtReal;
+        let f0 = -1, f1 = -1;
+        const dPh = a.ap.lastDPhase;
+        if (gait && gait !== 'biped' && gait !== 'climb' && dPh > 1e-6 && dtReal > 0) {
+          const duty = gait === 'gallop' ? 0.38 : gait === 'sneak' ? 0.66 : 0.62;
+          const off0 = gait === 'gallop' ? 0 : a.ap.prevLp;
+          const off1 = gait === 'gallop' ? 0.22 : (a.ap.prevLp + 0.5) % 1;
+          const p0In = ((a.phase - off0) % 1 + 1) % 1, p0Out = ((a.phase - off0 - duty) % 1 + 1) % 1;
+          if (p0In > 0 && p0In < dPh) f0 = 1 - p0In / dPh;
+          else if (p0Out > 0 && p0Out < dPh) f0 = 1 - p0Out / dPh;
+          const p1In = ((a.phase - off1) % 1 + 1) % 1, p1Out = ((a.phase - off1 - duty) % 1 + 1) % 1;
+          if (p1In > 0 && p1In < dPh) f1 = 1 - p1In / dPh;
+          else if (p1Out > 0 && p1Out < dPh) f1 = 1 - p1Out / dPh;
+        }
+        G_ARGS[4] = f0; G_ARGS[5] = f1;
+        shoulderRhythmAt(v, a.girdle, G_ARGS);
       }
     }
     // ---- Stage W10 (calls you can see; creatures/heard.ts): a stationary listener holds its clip for a moment once a
     // long call's arc has reached it, and is released through the pop guard's blend below. A stylization. ----
     // (W8: not on the frame an idle yawn or nod is cut short. The hold copies last frame's pose, the open jaw with it;
     // the blend below closes it first and the hold starts a frame later, on the clip's own pose.)
-    const overrideFace = a.cur.v[PI.upperTeethCover] === 0;
+    const overrideFace = a.cur.v[K_PI_COVER] === 0;
     const heardRelease = heardHold(a, clip, start || idleCut || pctx.vocal != null || pctx.mood === 'fearful');
-    // Inertialized transition (secondary.ts): the new clip plays at once; the old output's offset and velocity
-    // decay over the transition instead of a frozen pose crossfading out.
+    // Inertialized transition (secondary.ts + rotinert.ts): the new clip plays at once; small offsets decay per Euler
+    // channel, bones with > 0.5 rad offset decay along the shortest rotation vector, and contact flags never blend.
     const cv = a.cur.v, ov = a.out.v;
     // Pop guard: a clip that jumps between its own segments (sit → stand in a pant-hoot, a side switch) gets
     // the same inertial blend as a clip change, restarted from the current output even mid-transition.
     let pop = false;
     if (!start && a.clip && a.lastSkinFrame >= 0) {
       let jump = 0;
-      const pc = a.prevCur;
-      for (let i = 3; i < PI.root; i++) jump = Math.max(jump, Math.abs(cv[i] - pc[i]));
-      for (let l = 0; l < 4; l++) { const o = PI.ik + l * 5; if (cv[o + 3] > 0.01 && pc[o + 3] > 0.01) jump = Math.max(jump, 3 * Math.abs(cv[o] - pc[o]), 3 * Math.abs(cv[o + 1] - pc[o + 1]), 3 * Math.abs(cv[o + 2] - pc[o + 2])); }
+      const pc = a.ap.prevCur;
+      for (let i = 3; i < K_PI_ROOT; i++) { const d = Math.abs(cv[i] - pc[i]); if (d > jump) jump = d; }
+      for (let l = 0; l < 4; l++) {
+        const o = K_PI_IK + l * 5;
+        if (cv[o + 3] > 0.01 && pc[o + 3] > 0.01) {
+          const d0 = 3 * Math.abs(cv[o] - pc[o]), d1 = 3 * Math.abs(cv[o + 1] - pc[o + 1]), d2 = 3 * Math.abs(cv[o + 2] - pc[o + 2]);
+          if (d0 > jump) jump = d0; if (d1 > jump) jump = d1; if (d2 > jump) jump = d2;
+        }
+      }
       // W10: a held clip resumes through the same blend. W8: so does a pose whose idle yawn or nod was cut short (a
       // decision beat began, a call arrived): the jaw, the lids and the head would otherwise jump in one frame, under
       // the threshold above (seen: 0.3 rad of jaw, the mouth and the eyes from open to shut in 16 ms).
       pop = jump > Math.max(0.45, 6 * dtAnim) || heardRelease || idleCut;
     }
-    a.prevCur.set(cv);
+    a.ap.prevCur.set(cv);
     if (start) {
-      a.holdMask = 0;
-      a.skip.fill(0);
+      a.ap.holdMask = 0;
+      a.ap.skip.fill(0);
+      a.ap.skip[K_PI_CONTACT] = a.ap.skip[K_PI_CONTACT + 1] = a.ap.skip[K_PI_CONTACT + 2] = a.ap.skip[K_PI_CONTACT + 3] = 1;
       for (let l = 0; l < 4; l++) {
-        const o = PI.ik + l * 5;
+        const o = K_PI_IK + l * 5;
         const wPrev = ov[o + 3], wNew = cv[o + 3];
         // A limb newly under IK takes its new target as is; a limb leaving IK keeps its last target while its
         // weight fades, so the hand never swings through the body toward a stale target.
-        if (wPrev < 0.01) { a.skip[o] = a.skip[o + 1] = a.skip[o + 2] = 1; }
-        else if (wNew < 0.01) { a.skip[o] = a.skip[o + 1] = a.skip[o + 2] = 1; a.holdMask |= 1 << l; a.hold[l * 3] = ov[o]; a.hold[l * 3 + 1] = ov[o + 1]; a.hold[l * 3 + 2] = ov[o + 2]; }
+        if (wPrev < 0.01) { a.ap.skip[o] = a.ap.skip[o + 1] = a.ap.skip[o + 2] = 1; }
+        else if (wNew < 0.01) { a.ap.skip[o] = a.ap.skip[o + 1] = a.ap.skip[o + 2] = 1; a.ap.holdMask |= 1 << l; a.ap.hold[l * 3] = ov[o]; a.ap.hold[l * 3 + 1] = ov[o + 1]; a.ap.hold[l * 3 + 2] = ov[o + 2]; }
       }
       // Larger pose changes take longer: base time × (0.6 + 0.5 × largest joint change in radians), capped below at 0.7 s or 1.1 s for calls and perch shifts.
       let big = 0;
-      for (let i = 3; i < PI.root; i++) big = Math.max(big, Math.abs(cv[i] - ov[i]));
+      for (let i = 3; i < K_PI_ROOT; i++) { const d = Math.abs(cv[i] - ov[i]); if (d > big) big = d; }
       // A receiver changing posture (same clip, another role) may be lying down or sitting up: the lying-down time.
       // Stage W9: a change of resting posture in a crown (same clip, another role) is slow: sitting up, lying down along
       // the bough or taking another hold, eased over up to 1.1 s (design assumption).
       const perchShift = clip === 'perch' && prevClip === 'perch';
-      startInertia(a.inert, ov, a.outVel, cv, Math.min(perchShift || clip === 'pantHoot' || prevClip === 'pantHoot' ? 1.1 : 0.7, (perchShift ? 0.8 : clip === 'groomee' && prevClip === 'groomee' ? 0.55 : transitionTime(prevClip, clip)) * Math.max(1, 0.6 + 0.5 * big)), a.skip);
+      const dur = Math.min(perchShift || clip === 'pantHoot' || prevClip === 'pantHoot' ? 1.1 : 0.7, (perchShift ? 0.8 : clip === 'groomee' && prevClip === 'groomee' ? 0.55 : transitionTime(prevClip, clip)) * Math.max(1, 0.6 + 0.5 * big));
+      G_ARGS[0] = dur;
+      startRotInertiaAt(a.rotInert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip);
+      startInertiaAt(a.inert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip);
     }
-    else if (pop) { a.skip.fill(0); a.holdMask = 0; startInertia(a.inert, ov, a.outVel, cv, 0.25, a.skip); a.inert.t = -dtAnim; }
-    const blending = a.inert.t < a.inert.end;
-    if (blending && a.holdMask) for (let l = 0; l < 4; l++) if (a.holdMask & (1 << l)) { const o = PI.ik + l * 5; cv[o] = a.hold[l * 3]; cv[o + 1] = a.hold[l * 3 + 1]; cv[o + 2] = a.hold[l * 3 + 2]; }
+    else if (pop) {
+      a.ap.skip.fill(0); a.ap.holdMask = 0;
+      a.ap.skip[K_PI_CONTACT] = a.ap.skip[K_PI_CONTACT + 1] = a.ap.skip[K_PI_CONTACT + 2] = a.ap.skip[K_PI_CONTACT + 3] = 1;
+      G_ARGS[0] = 0.25;
+      startRotInertiaAt(a.rotInert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip); a.rotInert.t = -dtAnim;
+      startInertiaAt(a.inert, ov, a.outVel, cv, G_ARGS, 0, a.ap.skip); a.inert.t = -dtAnim;
+    }
+    const eulerBlend = a.inert.t < a.inert.end, rotBlend = rotActive(a.rotInert), blending = eulerBlend || rotBlend;
+    if (blending && a.ap.holdMask) for (let l = 0; l < 4; l++) if (a.ap.holdMask & (1 << l)) { const o = K_PI_IK + l * 5; cv[o] = a.ap.hold[l * 3]; cv[o + 1] = a.ap.hold[l * 3 + 1]; cv[o + 2] = a.ap.hold[l * 3 + 2]; }
     a.prevOut.set(ov);
     copyPose(a.out, a.cur);
-    if (blending) applyInertia(a.inert, ov, start ? 0 : dtAnim);
+    if (eulerBlend) { G_ARGS[0] = start ? 0 : dtAnim; applyInertiaAt(a.inert, ov, G_ARGS, 0); }
+    if (rotBlend) { if (!start) { G_ARGS[0] = dtAnim; stepRotInertiaAt(a.rotInert, G_ARGS, 0); } applyRotInertiaEuler(a.rotInert, ov); }
     if (overrideFace || frameCut || a.track.jumped) clearCover(a);
-    else ov[PI.upperTeethCover] = clamp(ov[PI.upperTeethCover], 0, 1);
-    if (overrideFace && cv[PI.grin] >= 0.42 - 1e-5) ov[PI.grin] = Math.max(ov[PI.grin], cv[PI.grin]);
-    if (pctx.vocal === 'alarm-hoo') { ov[PI.funnel] = 0.9; ov[PI.grin] = 0; ov[PI.mouth] = 0.15; }
-    if (dtAnim > 1e-4) for (let i = 0; i < POSE_SIZE; i++) a.outVel[i] = (ov[i] - a.prevOut[i]) / dtAnim;
-    // Look-at (A8): the attention target replaces the old partner-only look and the idle head sines. The head
-    // follows a sprung look point (turns in ~0.3 s); the clip's own look weight still applies for its partner.
+    else { const c0 = ov[K_PI_COVER]; ov[K_PI_COVER] = c0 < 0 ? 0 : c0 > 1 ? 1 : c0; }
+    if (overrideFace && cv[K_PI_GRIN] >= 0.42 - 1e-5) ov[K_PI_GRIN] = Math.max(ov[K_PI_GRIN], cv[K_PI_GRIN]);
+    if (pctx.vocal === 'alarm-hoo') { ov[K_PI_FUNNEL] = 0.9; ov[K_PI_GRIN] = 0; ov[K_PI_MOUTH] = 0.15; }
+    if (dtAnim > 1e-4) for (let i = 0; i < K_POSE_SIZE; i++) a.outVel[i] = (ov[i] - a.prevOut[i]) / dtAnim;
+    // Look-at (A8 + C2-D gaze): the attention target replaces the old partner-only look and the idle head sines.
+    // Past 1 rad yaw the torso joins (stepGazeBody: spine 0.15, chest 0.35); aimHead in solveFK finishes neck+head.
     let look: Float32Array | null = null;
-    const allow = ATTN_OFF.has(clip) ? 0 : ATTN_LOW.has(clip) || ov[PI.eyes] > 0.6 ? 0.25 : 1;
+    const allow = ATTN_OFF.has(clip) ? 0 : ATTN_LOW.has(clip) || ov[K_PI_EYES] > 0.6 ? 0.25 : 1;
     // (W8: a yawn tips the head back and a nod lets it sink; the look-at would hold it level.)
-    const want = debug.attention ? updateAttention(a, partner, dtReal) * allow * (a.idle.kind === IDLE.yawn || a.idle.kind === IDLE.nod ? 0.25 : 1) : 0;
-    a.lookW = damp(a.lookW, want, a.cues.fleeing ? 24 : 5, dtReal);
+    let want = 0;
+    if (debug.attention) { updateAttention(a, partner); want = SC[SC_ATTN_W] * allow * (a.idle.kind === IDLE.yawn || a.idle.kind === IDLE.nod ? 0.25 : 1); }
+    a.lookW += (want - a.lookW) * (1 - Math.exp(-(a.cues.fleeing ? 24 : 5) * dtReal));
     // (Stage W11: a clip can hold the head against the look system, secondary.ts headLook: crown feeding does while a hand is at the mouth.)
-    const authoredLook = ov[PI.look];
-    const lw = headLook(ov[PI.look], a.lookW);
+    const authoredLook = ov[K_PI_LOOK];
+    const lw = authoredLook < 0 ? a.lookW * (1 + (authoredLook < -1 ? -1 : authoredLook)) : authoredLook > a.lookW ? authoredLook : a.lookW;
+    const gi = a.gaze.in;
+    gi[GI.dt] = dtReal;
     if (lw > 0.01) {
       const dx = a.lk[0].x - a.bx, dy = a.lk[1].x - a.by, dz = a.lk[2].x - a.bz;
       const ch = Math.cos(-a.heading), sh = Math.sin(-a.heading);
-      lookTmp[0] = dx * ch + dz * sh; lookTmp[2] = -dx * sh + dz * ch;
+      const ltx = dx * ch + dz * sh, ltz = -dx * sh + dz * ch;
+      lookTmp[0] = ltx; lookTmp[2] = ltz;
       // Gaze pitch stays within about −27°..+14° of level from the head: a partner high in a tree is looked up at
       // with the eyes and chin, not by craning the neck backwards.
-      const hd = hyp2(lookTmp[0], lookTmp[2]), headY = a.head.y - a.by;
-      lookTmp[1] = clamp(dy, headY - hd * 0.5, headY + hd * 0.25) - a.lift;
-      look = lookTmp; ov[PI.look] = lw;
+      const hd = Math.sqrt(ltx * ltx + ltz * ltz), headY = a.head.y - a.by;
+      const loY = headY - hd * 0.5, hiY = headY + hd * 0.25;
+      lookTmp[1] = (dy < loY ? loY : dy > hiY ? hiY : dy) - a.lift;
+      look = lookTmp; ov[K_PI_LOOK] = lw;
+      if (a.carry === 0 && !LYING.has(clip)) {
+        gi[GI.yaw] = Math.atan2(ltx, ltz) * lw;
+        gi[GI.pitch] = -Math.atan2(lookTmp[1] - (headY - a.lift), hd > 0.05 ? hd : 0.05) * lw;
+      } else { gi[GI.yaw] = 0; gi[GI.pitch] = 0; }
+    } else { gi[GI.yaw] = 0; gi[GI.pitch] = 0; }
+    stepGazeBody(a.gaze);
+    if (a.carry === 0 && !LYING.has(clip)) {
+      ov[K_B_SPINE * 3 + 1] += a.gaze.body[GB.spineY];
+      ov[K_B_CHEST * 3 + 1] += a.gaze.body[GB.chestY];
     }
     // Breathing follows exertion: charges, flights and displays raise it for about a minute.
-    a.exert = LOCOMOTION_FAST.has(clip) || clip === 'display' || clip === 'attack' || clip === 'charge' ? damp(a.exert, 1, 0.5, dtReal) : a.exert * Math.exp(-dtReal / 60);
-    if (a.exert > 0.02 && ov[PI.ground] > 0.5) ov[B.chest * 3] += Math.sin(animClock * (1.7 + 2.8 * a.exert) + pctx.seed * 9) * 0.02 * a.exert;
-    a.callBendActive ||= clip === 'pantHoot' || prevClip === 'pantHoot';
-    const bend = a.callBendActive && a.lastSkinFrame >= 0 && !a.track.jumped && dtReal <= 0.5 ? a.callBend : undefined;
+    a.ap.exert = LOCOMOTION_FAST.has(clip) || clip === 'display' || clip === 'attack' || clip === 'charge' ? a.ap.exert + (1 - a.ap.exert) * (1 - Math.exp(-0.5 * dtReal)) : a.ap.exert * Math.exp(-dtReal / 60);
+    if (a.ap.exert > 0.02 && ov[K_PI_GROUND] > 0.5) ov[K_B_CHEST * 3] += Math.sin(animClock * (1.7 + 2.8 * a.ap.exert) + pctx.seed * 9) * 0.02 * a.ap.exert;
+    a.ap.callBendActive ||= clip === 'pantHoot' || prevClip === 'pantHoot';
+    const bend = a.ap.callBendActive && a.lastSkinFrame >= 0 && !a.track.jumped && dtReal <= 0.5 ? a.ap.callBend : undefined;
     // Snapshot the visible skeleton once. Every contact solve below uses this same prior plane.
     chestDriver(driver, a.bodyQ, ov);
-    const gain = ATTN_OFF.has(clip) ? 0 : (1 - 0.85 * a.lapse) * (clip === 'wrestle' || clip === 'tickle' ? 0.2 : 1) * clamp(1 + authoredLook, 0, 1);
-    stepHeadLag(a.headLag, driver, dtReal, gain, frameCut || a.track.jumped || a.ownCut === frameNo);
-    if (bend) beginBendHint(bend, a.fk, dtReal);
-    solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
-    // Eyes lead the head: the irises turn toward the unsmoothed target at once (saccade), the head catches up.
-    if (a.px > 40) aimEyes(a, dtReal); else { a.eye[0].x = a.eye[1].x = 0; }
-    const ground = ov[PI.ground];
-    let low = 0;
-    if (ground > 0) { lowestPointTo(a.fk, a.morph, LOW, 0); low = LOW[0]; }
-    const priorLift = a.lift;
-    a.lift = -low * ground;
-    // The target was converted with the previous lift. Keep its world height
-    // when the feet settle, without letting a low grooming stroke plant on soil.
-    const grooming = clip === 'groom' && pctx.hasBones && pctx.tdist < 2.4 && !a.cues.rain.active;
-    if (grooming && !blending && Math.abs(priorLift - a.lift) > 1e-4) {
-      const dy = (priorLift - a.lift) / s;
-      ov[PI.ik + 1] += dy; ov[PI.ik + 6] += dy;
-      solveLimbs(a.out, a.morph, a.fk, ARMS, bend);
-    }
-    a.planted = plant && ground > 0.5 && a.lapse < 0.5;
-    // Climbing and drumming: hands (and climbing feet) go onto the bark of the rendered trunk.
-    const bark = clip === 'climb' || clip === 'clingTrunk' ? a.climbTree : clip === 'drum' ? a.drumTree : -1;
-    trunkGrip = 0;
-    // From here on only limb IK targets change, so each pass solves again just the limbs it moved (rig.ts solveLimbs):
-    // the whole skeleton is solved once per animal per frame, above.
-    const barkLimbs = clip === 'drum' ? ARMS : ALL_LIMBS;
-    if (bark >= 0 && a.px > 25 && trunkContacts(a, bark, barkLimbs)) solveLimbs(a.out, a.morph, a.fk, barkLimbs, bend);
-    if (plant && ground > 0 && a.lapse < 0.5 && plantContacts(a, dtReal, grooming)) {
-      solveLimbs(a.out, a.morph, a.fk, ALL_LIMBS, bend);
-      // A locked hand or foot the limb cannot reach: while walking it is dragged to the reachable point (a
-      // centimetre or two at the end of a stance), standing it steps to a reachable spot next frame.
-      for (let l = 0; l < 4; l++) {
-        const k = a.locks[l];
-        if (k.state !== 1) continue;
-        boneWorldAt(a.fk, a.bodyQ, at(a), FEET[l], TP, TQ4);
-        if ((TP[0] - k.lx) ** 2 + (TP[2] - k.lz) ** 2 < (0.012 * s) ** 2) continue;
-        if (a.moving) { k.lx = TP[0]; k.lz = TP[2]; } else k.force = true;
+    const al0 = 1 + authoredLook, alC = al0 < 0 ? 0 : al0 > 1 ? 1 : al0;
+    const gain = ATTN_OFF.has(clip) ? 0 : (1 - 0.85 * a.lapse) * (clip === 'wrestle' || clip === 'tickle' ? 0.2 : 1) * alC;
+    G_ARGS[0] = dtReal; G_ARGS[1] = gain;
+    stepHeadLagAt(a.headLag, driver, G_ARGS, frameCut || a.track.jumped || a.cr.ownCut === frameNo);
+    if (bend) {
+      bend.dt = dtReal > 0 ? dtReal : 0; bend.limited = false; bend.limbs = 0;
+      const bp = a.fk.p;
+      for (let li = 0; li < 4; li++) {
+        const u = upper[li] * 3, k = lower[li] * 3, e = FEET[li] * 3, o = li * 3;
+        const ax = bp[k] - bp[u], ay = bp[k + 1] - bp[u + 1], az = bp[k + 2] - bp[u + 2];
+        const bx = bp[e] - bp[u], by = bp[e + 1] - bp[u + 1], bz = bp[e + 2] - bp[u + 2];
+        const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+        const n = Math.sqrt(cx * cx + cy * cy + cz * cz);
+        if (n > 1e-6) { bend.axes[o] = cx / n; bend.axes[o + 1] = cy / n; bend.axes[o + 2] = cz / n; }
+        else { bend.axes[o] = 0; bend.axes[o + 1] = 0; bend.axes[o + 2] = 0; }
       }
     }
-    else if (a.locks[0].state || a.locks[1].state || a.locks[2].state || a.locks[3].state) for (let l = 0; l < 4; l++) resetLock(a.locks[l]);
-    // Stage W8: the scratching hand goes to a place on the animal's own posed body, so it needs the solved skeleton
-    // (idle.ts scratchWrist). Only the solved skeleton carries the reach: the pose buffer gets its own values back,
-    // so a clip change during a scratch blends from the clip's pose as it always did. Only while a scratch runs.
+    // Wave C2 locomotion kernel steps 4-7: solveTrunk -> pre-FK contact pass -> same-frame twoGirdle -> applyGirdleSolve
+    // + root shift -> re-express locked targets in body space, all BEFORE the single full solveFK (step 8).
+    const ground = ov[K_PI_GROUND];
+    const grooming = clip === 'groom' && pctx.hasBones && pctx.tdist < 2.4 && !a.cues.rain.active;
+    a.planted = plant && ground > 0.5 && a.lapse < 0.5;
+    const doPlant = plant && ground > 0 && a.lapse < 0.5;
+    const hasGait = !!a.gait && a.gait !== 'climb';
+    const useGirdle = doPlant && (hasGait || ov[K_PI_CONTACT] > 0.5 || ov[K_PI_CONTACT + 1] > 0.5 || ov[K_PI_CONTACT + 2] > 0.5 || ov[K_PI_CONTACT + 3] > 0.5);
+    if (useGirdle) {
+      a.lift = 0;
+      a.by = a.baseBy;
+      solveTrunk(a.out, a.morph, a.fk);
+      plantContactsPre(a, grooming, hasGait);
+    } else {
+      if (a.locks[0].state || a.locks[1].state || a.locks[2].state || a.locks[3].state) for (let l = 0; l < 4; l++) resetLock(a.locks[l]);
+      clearContacts(a.cc);
+      a.ap.stanceMask = 0; a.ap.stanceEnded = 0; a.ap.replanMask = 0;
+    }
+    // Step 8: single full solveFK.
+    solveFK(a.out, a.morph, a.fk, look, bend, a.headLag.lag);
+    // Step 9: post-FK reach check on locked stance limbs (never drags a lock: moving ends stance, standing forces replant).
+    if (useGirdle) postFkReachCheck(a);
+    // Step 10: lowestPoint lift for unplanted/lying animals (planted animals are positioned by supportPlane + twoGirdle).
+    if (!useGirdle) {
+      let low = 0;
+      if (ground > 0) { lowestPointTo(a.fk, a.morph, LOW, 0); low = LOW[0]; }
+      const priorLift = a.lift;
+      a.lift = -low * ground;
+      if (grooming && !blending && Math.abs(priorLift - a.lift) > 1e-4) {
+        const dy = (priorLift - a.lift) / s;
+        ov[K_PI_IK + 1] += dy; ov[K_PI_IK + 6] += dy;
+        solveLimbs(a.out, a.morph, a.fk, ARMS, bend);
+      }
+    }
+    // Step 11: dirty-limb solveLimbs passes (grooming SDF contact, trunk attach, infant cling fur, scratch, supports).
+    if (grooming && !blending && partner && partner.lastSkinFrame >= 0 && a.role !== GROOM_LAP) {
+      groomSurfaceContacts(a, partner, bend);
+    } else if (!grooming) {
+      a.ap.groomValid = false; a.ap.groomSiteN = -1; a.ap.groomPartner = -1;
+    }
+    // Climbing and drumming: hands (and climbing feet) go onto the bark of the rendered trunk with 0.5 s attach ramp.
+    const climbing = clip === 'climb' || clip === 'clingTrunk';
+    const bark = climbing ? a.cr.climbTree : clip === 'drum' ? a.drumTree : -1;
+    stepAttachAt(attachW, a.slot, climbing && bark >= 0, SC, SC_POSE_DT_REAL);
+    trunkGrip = 0;
+    const barkLimbs = clip === 'drum' ? ARMS : ALL_LIMBS;
+    if (bark >= 0 && a.px > 25 && trunkContacts(a, bark, barkLimbs, climbing)) solveLimbs(a.out, a.morph, a.fk, barkLimbs, bend);
+    // Infant cling (GK-12): living carried infant's hands rest on mother's fur cylinder.
+    if (a.carry !== 0 && a.carryBlend > 0.5 && c.alive) clingFurHands(a, bend);
+    // Stage W8: the scratching hand goes to a place on the animal's own posed body (zero-alloc scratchWristAt).
     let staleLimbs = 0;
     if (a.scratchK > 0.01 && !a.cues.pointing && !a.cues.rain.active && !a.transfer.mask) {
-      // (Stage W11: the place, side and time are the arm's own record of the scratch, a.scr*: the schedule's are gone
-      // the moment an event is cut short, and the arm then comes away from where it was.)
-      const arm = a.scrSide ? LIMB.armR : LIMB.armL, o = PI.ik + arm * 5, k = a.scratchK, w0 = ov[o + 3];
+      const arm = a.ap.scrSide ? LIMB.armR : LIMB.armL, o = K_PI_IK + arm * 5, k = a.scratchK, w0 = ov[o + 3];
       for (let j = 0; j < 5; j++) IKSAVE[j] = ov[o + j];
-      scratchWrist(a.fk, a.morph, a.scrSite, a.scrSide, a.scrT, SW);
-      // (Over the crown the hand is held in a body-space orientation, the rig's end lock: idle.ts HEAD_HAND.)
-      const lock = a.scrSite === SCRATCH.head ? k : 0;
+      SCRATCH_T[0] = a.ap.scrT;
+      scratchWristAt(a.fk, a.morph, a.ap.scrSite, a.ap.scrSide, SCRATCH_T, 0, SW);
+      const lock = a.ap.scrSite === SCRATCH.head ? k : 0;
       if (w0 > 0.01) { ov[o] += (SW[0] - ov[o]) * k; ov[o + 1] += (SW[1] - ov[o + 1]) * k; ov[o + 2] += (SW[2] - ov[o + 2]) * k; ov[o + 3] = Math.max(w0, k); ov[o + 4] = ov[o + 4] * (1 - k) + lock; }
       else { ov[o] = SW[0]; ov[o + 1] = SW[1]; ov[o + 2] = SW[2]; ov[o + 3] = k; ov[o + 4] = lock; }
       solveLimbs(a.out, a.morph, a.fk, 1 << arm, bend);
       for (let j = 0; j < 5; j++) ov[o + j] = IKSAVE[j];
-      // The pose has its own values back, so this arm's skeleton no longer matches it.
       staleLimbs = 1 << arm;
     }
     gripMask = 0;
     solveSupports(a, staleLimbs, bend);
-    graspSupports(a, clip === 'climb' || clip === 'clingTrunk' ? bark : -1);
-    if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.callBendActive = false;
+    // Step 12: grasp wrap, gaze/VOR eyes + saccade blink, coat and mouth smoothing.
+    graspSupports(a, climbing ? bark : -1);
+    aimEyes(a);
+    if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.ap.callBendActive = false;
     // Smoothed piloerection and mouth for the shader. After a patrol's release display the coat settles slowly
     // (RELEASE_BRISTLE_TAU) instead of at once; every other animal is unchanged (relBristle stays 0).
-    if (releasing(a)) a.relBristle = Math.max(a.relBristle, ov[PI.bristle]);
-    else if (a.relBristle > 0) { a.relBristle *= Math.exp(-dtReal / RELEASE_BRISTLE_TAU); if (a.relBristle < 0.01) a.relBristle = 0; }
+    if (releasing(a)) a.ap.relBristle = Math.max(a.ap.relBristle, ov[K_PI_BRISTLE]);
+    else if (a.ap.relBristle > 0) { a.ap.relBristle *= Math.exp(-dtReal / K_RELEASE_BRISTLE_TAU); if (a.ap.relBristle < 0.01) a.ap.relBristle = 0; }
     // Stage W8: the coat is the larger of what the clip holds and the continuous arousal, sleeked by fear
     // (bodystate.ts coatValue; −1 .. 1). With arousal and fear at 0 it is the clip's value, as before.
-    const clipCoat = Math.max(ov[PI.bristle], a.relBristle);
+    const clipCoat = ov[K_PI_BRISTLE] > a.ap.relBristle ? ov[K_PI_BRISTLE] : a.ap.relBristle;
     // (Under an infant riding on the back the coat stands no higher than RIDER_COAT: bodystate.ts coatUnder.)
-    a.bristle = damp(a.bristle, debug.w8 ? coatUnder(coatValue(clipCoat, a.ch.arousal, a.ch.fear), (a.bears & 2) !== 0) : clipCoat, 3, dtAnim);
-    a.mouth = clamp(Math.max(ov[PI.mouth], ov[PI.grin] * 0.55), 0, 1);
-    a.grin = clamp(ov[PI.grin], 0, 1);
+    let targetCoat = clipCoat;
+    if (debug.w8) {
+      const f0 = a.ch.fear, f = f0 < 0 ? 0 : f0 > 1 ? 1 : f0;
+      const bc = clipCoat < 0 ? 0 : clipCoat > 1 ? 1 : clipCoat;
+      const ba0 = a.ch.arousal, ba = ba0 < 0 ? 0 : ba0 > 1 ? 1 : ba0;
+      const tc0 = (1 - f) * (bc > ba ? bc : ba) - f;
+      targetCoat = tc0 < -1 ? -1 : tc0 > 1 ? 1 : tc0;
+      if ((a.ap.bears & 2) !== 0 && targetCoat > K_RIDER_COAT) targetCoat = K_RIDER_COAT;
+    }
+    a.bristle += (targetCoat - a.bristle) * (1 - Math.exp(-3 * dtAnim));
+    const m0 = ov[K_PI_MOUTH] > ov[K_PI_GRIN] * 0.55 ? ov[K_PI_MOUTH] : ov[K_PI_GRIN] * 0.55;
+    a.mouth = m0 < 0 ? 0 : m0 > 1 ? 1 : m0;
+    const gr0 = ov[K_PI_GRIN];
+    a.grin = gr0 < 0 ? 0 : gr0 > 1 ? 1 : gr0;
     void cam;
   }
 
@@ -2404,9 +2863,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   function dirGoal(a: Anim, yaw: number, pitch: number, d: number) {
     GOAL[0] = a.head.x + Math.sin(yaw) * d; GOAL[1] = a.head.y + Math.tan(pitch) * d; GOAL[2] = a.head.z + Math.cos(yaw) * d;
   }
-  /** Patrol look (creatures/patrol.ts), or a stranger's call heard during the patrol; returns the look weight. */
-  function patrolAttention(a: Anim, dt: number): number {
-    const c = a.chimp, D = 8 * a.morph.size;
+  /** Patrol look (creatures/patrol.ts), or a stranger's call heard during the patrol; writes look weight into SC[SC_ATTN_W]. */
+  function patrolAttention(a: Anim): void {
+    const dt = SC[SC_POSE_DT_REAL], c = a.chimp, D = 8 * a.morph.size;
     let hl = 0.12, w = 0.95, heard = false;
     // A stranger's pant-hoot or drumming heard during the patrol turns every head toward it.
     for (let i = world.calls.length - 1; i >= 0 && !heard; i--) {
@@ -2416,17 +2875,18 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (dx * dx + dz * dz <= call.radius * call.radius) { dirGoal(a, Math.atan2(dx, dz), 0.1, D); heard = true; }
     }
     if (!heard) {
-      const L = patrolLook(a.pCode, a.pVariant, a.id, a.pAhead, a.pBehind, a.moving, animClock, PLOOK);
-      if (L.mode === 0 || L.weight <= 0) { dirGoal(a, a.heading, -0.4, D); return 0; } // sniffing: eyes down, head free
+      const L = patrolLook(a.pCode, a.ap.pVariant, a.id, a.ap.pAhead, a.ap.pBehind, a.moving, SC[SC_ANIM_CLOCK], PLOOK);
+      if (L.mode === 0 || L.weight <= 0) { dirGoal(a, a.heading, -0.4, D); SC[SC_ATTN_W] = 0; return; } // sniffing: eyes down, head free
       hl = L.halflife; w = L.weight;
       const b = L.mode === 2 ? anims.get(L.memberId) : undefined;
       if (b && (b.head.x - a.head.x) ** 2 + (b.head.z - a.head.z) ** 2 < 625) { GOAL[0] = b.head.x; GOAL[1] = b.head.y; GOAL[2] = b.head.z; }
-      else if (L.mode === 2) dirGoal(a, a.heading + (L.memberId === a.pBehind ? Math.PI * 0.8 * a.pSide : 0), 0.03, D);
+      else if (L.mode === 2) dirGoal(a, a.heading + (L.memberId === a.ap.pBehind ? Math.PI * 0.8 * a.ap.pSide : 0), 0.03, D);
       else dirGoal(a, a.heading + L.yaw, L.pitch, D);
     }
     if (a.lastSkinFrame < 0 || !Number.isFinite(a.lk[0].x) || Math.abs(a.lk[0].x - GOAL[0]) > 40) for (let k = 0; k < 3; k++) { a.lk[k].x = GOAL[k]; a.lk[k].v = 0; }
-    for (let k = 0; k < 3; k++) springStep(a.lk[k], GOAL[k], hl, dt);
-    return w;
+    G_ARGS[1] = hl; G_ARGS[2] = dt;
+    for (let k = 0; k < 3; k++) { G_ARGS[0] = GOAL[k]; springStepAt(a.lk[k], G_ARGS); }
+    SC[SC_ATTN_W] = w;
   }
   /**
    * Stage W6: where the decision beat has the animal look (GOAL): the runner-up option, the chosen target, or back at a
@@ -2441,7 +2901,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (kind === 2) { const o = anims.get(id); if (!o || o === a) return false; GOAL[0] = o.head.x; GOAL[1] = o.head.y; GOAL[2] = o.head.z; }
     else if (gaze === Gaze.alt) { GOAL[0] = b.ax; GOAL[1] = b.ay; GOAL[2] = b.az; }
     else { GOAL[0] = b.gx; GOAL[1] = b.gy; GOAL[2] = b.gz; }
-    const dx = GOAL[0] - a.head.x, dz = GOAL[2] - a.head.z, d = hyp2(dx, dz);
+    const dx = GOAL[0] - a.head.x, dz = GOAL[2] - a.head.z, d = _hyp2(dx, dz);
     if (d > 12) { GOAL[0] = a.head.x + dx / d * 8; GOAL[2] = a.head.z + dz / d * 8; GOAL[1] = a.head.y + 0.4; }
     return true;
   }
@@ -2459,32 +2919,37 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (!(b.since > -Infinity)) return false;
     return (b.phase === Phase.intent && (b.gaze !== Gaze.none || a.way === Way.soon)) || (a.intent > 0.5 && !b.waiting);
   }
-  function heardAttention(a: Anim, dt: number): number {
+  function heardAttention(a: Anim): boolean {
     const H = fx.heard;
-    if (!listening(H, a.slot, a.id, lastElapsed)) return 0;
+    if (!listening(H, a.slot, a.id, SC[SC_LAST_ELAPSED])) return false;
     const dx = H.x[a.slot] - a.x, dz = H.z[a.slot] - a.z;
-    if (dx * dx + dz * dz < 0.25) return 0;
+    if (dx * dx + dz * dz < 0.25) return false;
     dirGoal(a, Math.atan2(dx, dz), 0.05, 8 * a.morph.size);
     if (a.lastSkinFrame < 0 || !Number.isFinite(a.lk[0].x) || Math.abs(a.lk[0].x - GOAL[0]) > 40) for (let k = 0; k < 3; k++) { a.lk[k].x = GOAL[k]; a.lk[k].v = 0; }
-    for (let k = 0; k < 3; k++) springStep(a.lk[k], GOAL[k], 0.12, dt);
-    return 0.9;
+    G_ARGS[1] = 0.12; G_ARGS[2] = SC[SC_POSE_DT_REAL];
+    for (let k = 0; k < 3; k++) { G_ARGS[0] = GOAL[k]; springStepAt(a.lk[k], G_ARGS); }
+    SC[SC_ATTN_W] = 0.9;
+    return true;
   }
   /** Holds the clip's pose while a stationary listener listens; true on the frame the hold ends (the caller blends out of it). */
   function heardHold(a: Anim, clip: string, start: boolean): boolean {
     const H = fx.heard, was = H.held[a.slot] === 1;
     // (Merge with W6: not while the intention movement of a decision beat plays or eases out. The hold copies last
     // frame's pose over this frame's, which would freeze the half rise in mid-air or keep it from starting.)
-    const hold = !start && a.lastSkinFrame >= 0 && a.carry === 0 && !a.moving && a.chimp.alive && HEARD_HOLD.has(clip) && holding(H, a.slot, a.id, lastElapsed)
+    const le = SC[SC_LAST_ELAPSED];
+    const isHolding = H.id[a.slot] === a.id && H.over[a.slot] === 0 && le >= H.at[a.slot] && le < H.at[a.slot] + 1.5;
+    const hold = !start && a.lastSkinFrame >= 0 && a.carry === 0 && !a.moving && a.chimp.alive && HEARD_HOLD.has(clip) && isHolding
       && !committing(a) && !(a.intent > 0.01);
-    if (hold) a.cur.v.set(a.prevCur);
+    if (hold) a.cur.v.set(a.ap.prevCur);
     H.held[a.slot] = hold ? 1 : 0;
     return was && !hold;
   }
-  function updateAttention(a: Anim, partner: Anim | undefined, dt: number): number {
+  function updateAttention(a: Anim, partner: Anim | undefined): void {
+    const dt = SC[SC_POSE_DT_REAL], animClock = SC[SC_ANIM_CLOCK], lastElapsed = SC[SC_LAST_ELAPSED];
     const c = a.chimp;
     const cue = a.cues;
     if (cue.snake < 0 && a.attn.key >= 900000) { a.attn.key = -1; a.attn.pri = 0; a.attn.until = -1; }
-    if (!cue.caller && a.pCode !== PatrolCode.none && a.pCode !== PatrolCode.return) return patrolAttention(a, dt);
+    if (!cue.caller && a.pCode !== PatrolCode.none && a.pCode !== PatrolCode.return) { patrolAttention(a); return; }
     if (cue.fleeing) {
       if (partner?.id === cue.chase.other) partner = undefined;
       if (a.attn.key === cue.chase.other) { a.attn.key = -1; a.attn.until = -1; }
@@ -2492,43 +2957,29 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (cue.caller || cue.glance > 0 || cue.gaze >= 0) {
       if (cue.caller) GOAL.set(cue.point);
       else if (cue.glance > 0) dirGoal(a, a.heading + cue.sign * 1.75, 0, 4);
-      else if (!goalOf(a, cue.gaze, GOAL)) return 0;
+      else if (!goalOf(a, cue.gaze, GOAL)) { SC[SC_ATTN_W] = 0; return; }
+      G_ARGS[1] = cue.glance ? 0.03 : 0.09; G_ARGS[2] = dt;
       for (let k = 0; k < 3; k++) {
         if (a.lastSkinFrame < 0 || !Number.isFinite(a.lk[k].x)) { a.lk[k].x = GOAL[k]; a.lk[k].v = 0; }
-        springStep(a.lk[k], GOAL[k], cue.glance ? 0.03 : 0.09, dt);
+        G_ARGS[0] = GOAL[k]; springStepAt(a.lk[k], G_ARGS);
       }
-      return cue.glance || cue.witness || 1;
+      SC[SC_ATTN_W] = cue.glance || cue.witness || 1; return;
     }
     // Merge of stages W6 and W10: who takes the head, the first that applies.
-    //   1. An alarming thing within 15 m (a snake model) keeps the eyes: neither the beat (W6's own rule) nor a call
-    //      heard (decided at the merge; W10 as built took the head from it) comes before it. It is the top candidate below.
-    //   2. The last part of the decision beat, the intention movement (committing above): the body is already turning
-    //      to its goal, so the head stays on the goal. This is also all of the beat that is left at 1 min/s, where a
-    //      community gives a long call every few real seconds: there a call never takes a beat. A look at a call that
-    //      is under way when this part begins, or whose arc arrives during it, is ended for good (heard.ts endHeard):
-    //      it does not come back once the body has started.
-    //   3. A long call just heard (W10: 2.4 s from the moment its arc arrives, at most once in 10 s per animal). It
-    //      takes the head from the earlier parts of the beat (the glance at the runner-up, the look at the goal), from
-    //      a waiting initiator and from the looks back; the beat's countdown runs on meanwhile, so the call never
-    //      delays the body. It does NOT take the head from a partner (grooming, play, nursing): the candidate list
-    //      below already ranks a partner (4) above a heard call (3), and W10's hold still shows that the pair heard.
-    //      It DOES take it from an animal that only follows another (heard.ts heardTakesHead; set at the check of the
-    //      merge): a walker holds no clip, so a follower that kept its eyes on its leader showed nothing at all.
-    //   4. The rest of the beat: the runner-up, then what was chosen; the first mover's look back. A deliberate turn
-    //      (a slower spring than the idle glances).
-    //   5. The ordinary candidates and the idle scans.
-    // All of it is a stylization (beat.ts, heard.ts).
-    const beatGaze = a.beat.gaze !== Gaze.none, heardNow = listening(fx.heard, a.slot, a.id, lastElapsed);
+    const H = fx.heard;
+    const beatGaze = a.beat.gaze !== Gaze.none;
+    const heardNow = H.id[a.slot] === a.id && H.over[a.slot] === 0 && lastElapsed >= H.at[a.slot] && lastElapsed < H.at[a.slot] + 2.4;
     if (beatGaze || heardNow) {
       const alarmed = cue.snake >= 0;
       if (!alarmed) {
         const commit = heardNow && committing(a);
         if (commit) endHeard(fx.heard, a.slot, a.id);
-        if (heardNow && heardTakesHead(commit, !!partner, a.act === 'follow')) { const hw = heardAttention(a, dt); if (hw > 0) return hw; }
+        if (heardNow && heardTakesHead(commit, !!partner, a.act === 'follow') && heardAttention(a)) return;
         if (beatGaze && beatGoal(a, a.beat.gaze)) {
           if (a.lastSkinFrame < 0 || !Number.isFinite(a.lk[0].x) || Math.abs(a.lk[0].x - GOAL[0]) > 40) for (let k = 0; k < 3; k++) { a.lk[k].x = GOAL[k]; a.lk[k].v = 0; }
-          for (let k = 0; k < 3; k++) springStep(a.lk[k], GOAL[k], 0.14, dt);
-          return 0.95;
+          G_ARGS[1] = 0.14; G_ARGS[2] = dt;
+          for (let k = 0; k < 3; k++) { G_ARGS[0] = GOAL[k]; springStepAt(a.lk[k], G_ARGS); }
+          SC[SC_ATTN_W] = 0.95; return;
         }
       }
     }
@@ -2546,61 +2997,84 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const al = anims.get(t.alphaId);
       if (al && (al.x - a.x) ** 2 + (al.z - a.z) ** 2 < 36) addCand(1, al.id);
     }
-    selectAttention(a.attn, cands, candN, animClock, a.id);
+    selectAttentionAt(a.attn, cands, candN, SC, SC_ANIM_CLOCK, a.id);
     // Stage W6: while a model's answer is in flight for this animal (beat.ts deliberating; a stylization, not seen with
     // a model) an idle scan is not held for its usual 1.5 to 6 s: it moves on after THINK_SCAN_S, so an animal with
-    // nothing to look at keeps looking about. A partner, a caller, a snake model and the alpha keep the eyes as always:
-    // a wait can fall in the middle of a grooming bout, and the head must not leave the partner each time one does.
+    // nothing to look at keeps looking about.
     const thinking = a.attn.pri === 0 && deliberating(c.controller, c.awaitingDecisionSince, world.modelPolicy.mode);
     if (thinking && a.attn.until > animClock + THINK_SCAN_S) a.attn.until = animClock + THINK_SCAN_S;
-    // Stage W8: an idle glance at a neighbour (stepIdle) is the lowest-priority gaze. It is reached only when neither a
-    // patrol, a decision beat nor a heard call has the head (each returns above), and it gives way to every candidate
-    // (a partner, a caller, a snake model, the alpha): it takes the place of an aimless idle scan, nothing else. An
-    // idle event does not start, and one under way ends, while a beat plays or a call is listened to (stepIdle).
-    if (a.glanceId >= 0 && a.attn.pri === 0 && !thinking) {
-      const o = anims.get(a.glanceId);
+    if (a.ap.glanceId >= 0 && a.attn.pri === 0 && !thinking) {
+      const o = anims.get(a.ap.glanceId);
       if (o && o !== a && o.lastSkinFrame >= 0) {
         GOAL[0] = o.head.x; GOAL[1] = o.head.y; GOAL[2] = o.head.z;
         if (a.lastSkinFrame < 0 || !Number.isFinite(a.lk[0].x) || Math.abs(a.lk[0].x - GOAL[0]) > 40) for (let k = 0; k < 3; k++) { a.lk[k].x = GOAL[k]; a.lk[k].v = 0; }
-        for (let k = 0; k < 3; k++) springStep(a.lk[k], GOAL[k], 0.11, dt);
-        return 0.6;
+        G_ARGS[1] = 0.11; G_ARGS[2] = dt;
+        for (let k = 0; k < 3; k++) { G_ARGS[0] = GOAL[k]; springStepAt(a.lk[k], G_ARGS); }
+        SC[SC_ATTN_W] = 0.6; return;
       }
     }
-    if (!goalOf(a, a.attn.key, GOAL)) { a.attn.until = -1; return 0; }
+    if (!goalOf(a, a.attn.key, GOAL)) { a.attn.until = -1; SC[SC_ATTN_W] = 0; return; }
     if (a.lastSkinFrame < 0 || !Number.isFinite(a.lk[0].x) || Math.abs(a.lk[0].x - GOAL[0]) > 40) for (let k = 0; k < 3; k++) { a.lk[k].x = GOAL[k]; a.lk[k].v = 0; }
-    for (let k = 0; k < 3; k++) springStep(a.lk[k], GOAL[k], 0.09, dt);
-    return thinking ? 0.7 : a.attn.pri >= 3 ? 0.9 : a.attn.pri >= 1 ? 0.7 : 0.5;
+    G_ARGS[1] = 0.09; G_ARGS[2] = dt;
+    for (let k = 0; k < 3; k++) { G_ARGS[0] = GOAL[k]; springStepAt(a.lk[k], G_ARGS); }
+    SC[SC_ATTN_W] = thinking ? 0.7 : a.attn.pri >= 3 ? 0.9 : a.attn.pri >= 1 ? 0.7 : 0.5;
   }
   const HQ = new Float32Array(4), HV = new Float32Array(3);
-  function aimEyes(a: Anim, dt: number) {
-    boneWorldAt(a.fk, a.bodyQ, at(a), B.head, TP, HQ);
-    HQ[0] = -HQ[0]; HQ[1] = -HQ[1]; HQ[2] = -HQ[2];
-    quat.rot(HV, 0, HQ, 0, GOAL[0] - TP[0], GOAL[1] - TP[1] - 0.05 * a.morph.size, GOAL[2] - TP[2]);
-    const fwd = Math.max(0.05, HV[2]);
-    const yaw = clamp(Math.atan2(HV[0], fwd), -0.6, 0.6), pitch = clamp(Math.atan2(HV[1], fwd), -0.4, 0.4);
-    springStep(a.eye[0], a.lookW > 0.05 ? yaw : 0, 0.025, dt);
-    springStep(a.eye[1], a.lookW > 0.05 ? pitch : 0, 0.025, dt);
+  function aimEyes(a: Anim) {
+    boneWorldAt(a.fk, a.bodyQ, at(a), K_B_HEAD, TP, HQ);
+    ROT_IN[0] = 0; ROT_IN[1] = 0; ROT_IN[2] = 1;
+    _rotQ(HQ, HV, 0);
+    const rawHYaw = Math.atan2(HV[0], HV[2]);
+    if (!a.ap.gazeYawInit) { a.ap.gazeYaw = rawHYaw; a.ap.gazeYawInit = true; }
+    else { const dy = rawHYaw - a.ap.gazeYaw; a.ap.gazeYaw += dy - TAU * Math.round(dy / TAU); }
+    const hYaw = a.ap.gazeYaw;
+    const hPitch = -Math.asin(_clamp(HV[1], -1, 1));
+    const s = a.morph.size;
+    let tYaw = hYaw, tPitch = hPitch, dist = 4 * s;
+    if (a.px > 40 && a.lookW > 0.05 && debug.attention) {
+      const dx = GOAL[0] - TP[0], dy = GOAL[1] - (TP[1] + 0.05 * s), dz = GOAL[2] - TP[2];
+      dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const rawTYaw = Math.atan2(dx, dz), dtY = rawTYaw - hYaw;
+      tYaw = hYaw + dtY - TAU * Math.round(dtY / TAU);
+      tPitch = -Math.asin(_clamp(dy / Math.max(0.05, dist), -1, 1));
+    }
+    const gi = a.gaze.in;
+    gi[GI.dt] = SC[SC_POSE_DT_REAL];
+    gi[GI.tYaw] = tYaw; gi[GI.tPitch] = tPitch;
+    gi[GI.hYaw] = hYaw; gi[GI.hPitch] = hPitch;
+    gi[GI.dist] = dist > 0.05 ? dist : 0.05;
+    gi[GI.size] = s;
+    gi[GI.light] = SC[SC_CUR_DAYLIGHT];
+    gi[GI.arousal] = a.ch.arousal;
+    const eyes = stepGazeEyes(a.gaze, a.id);
+    if (a.px > 40) { a.eye[0].x = eyes[GE.meanY]; a.eye[1].x = -eyes[GE.meanX]; }
+    else { a.eye[0].x = 0; a.eye[1].x = 0; }
   }
 
   // --- Trunk contact (A11): IK targets are projected onto the trunk cylinder at their own height, one hand's
   // thickness out from the bark. mask: bit per limb (armL 1, armR 2, legL 4, legR 8).
   const T4 = new THREE.Vector4(), T4b = new THREE.Vector4();
-  function trunkPoint(tree: World['trees'][number], y: number, out: THREE.Vector4): boolean {
-    // Read the local bark profile at every grip height (including root flare).
-    if (ctx.trunkAt?.(tree.id, y, out) && out.w > 0 && Number.isFinite(out.x + out.z + out.w)) return true;
-    out.set(tree.position[0], y, tree.position[2], trunkRadius(tree));
+  function trunkPointAt(tree: World['trees'][number], yArr: Float64Array, yIdx: number, out: THREE.Vector4): boolean {
+    const y = yArr[yIdx];
+    if (ctx.trunkAt && ctx.trunkAt(tree.id, y, out) && out.w > 0 && Number.isFinite(out.x + out.z + out.w)) return true;
+    out.x = tree.position[0]; out.y = y; out.z = tree.position[2]; out.w = trunkRadius(tree);
     return false;
   }
-  function inverseBody(a: Anim, x: number, y: number, z: number) {
+  function trunkPoint(tree: World['trees'][number], y: number, out: THREE.Vector4): boolean {
+    G_ARGS[6] = y;
+    return trunkPointAt(tree, G_ARGS, 6, out);
+  }
+  function inverseBodyAt(a: Anim) {
     const q = a.bodyQ, s = a.morph.size;
     QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
-    quat.rot(TVW, 0, QI, 0, x - a.bx, y - a.by, z - a.bz);
+    ROT_IN[0] = INV_IN[0] - a.bx; ROT_IN[1] = INV_IN[1] - a.by; ROT_IN[2] = INV_IN[2] - a.bz;
+    _rotQ(QI, TVW, 0);
     TVW[0] /= s; TVW[1] = (TVW[1] - a.lift) / s; TVW[2] /= s;
   }
   const upper = [B.uarmL, B.uarmR, B.thighL, B.thighR], lower = [B.farmL, B.farmR, B.shinL, B.shinR];
   function lengthOf(bone: number) {
     const j = bone * 3;
-    return hyp3(OFFSET[j], OFFSET[j + 1], OFFSET[j + 2]);
+    return _hyp3(OFFSET[j], OFFSET[j + 1], OFFSET[j + 2]);
   }
   function reachOf(a: Anim, l: number) {
     return (lengthOf(lower[l]) * a.morph.len[upper[l]] + lengthOf(FEET[l]) * a.morph.len[lower[l]]) * a.morph.size;
@@ -2613,22 +3087,22 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const GN = new Float64Array(7);
   function projectBranch(a: Anim, l: number) {
     const s = a.morph.size, pad = (l < 2 ? 0.05 : 0.06) * s;
-    const h = anims.get(a.seatHost);
-    if (!h || h.gm <= 0.02) {
+    const h = anims.get(a.cr.seatHost);
+    if (!h || h.cr.gm <= 0.02) {
       if (!branchContact(a.branch, contact, pad, s)) return false;
       const bc = a.branch.center, ba = a.branch.axis;
       GN[0] = bc.x; GN[1] = bc.y; GN[2] = bc.z; GN[3] = ba.x; GN[4] = ba.y; GN[5] = ba.z; GN[6] = a.branch.axisRadius.w;
       return true;
     }
-    const x = Math.cos(h.gyaw), z = -Math.sin(h.gyaw), u = (contact.x - h.gx) * x + (contact.z - h.gz) * z;
-    const end = u < 0 ? h.g0 - h.gm : h.g1 + h.gm;
+    const x = Math.cos(h.cr.gyaw), z = -Math.sin(h.cr.gyaw), u = (contact.x - h.cr.gx) * x + (contact.z - h.cr.gz) * z;
+    const end = u < 0 ? h.cr.g0 - h.cr.gm : h.cr.g1 + h.cr.gm;
     if (Math.abs(u) > Math.abs(end)) return false;
-    const r = Math.min(h.gr, (h.lies ? BOUGH_R_LIE : BOUGH_R) * h.morph.size);
+    const r = Math.min(h.cr.gr, (h.cr.lies ? BOUGH_R_LIE : BOUGH_R) * h.morph.size);
     const lift = (1 - LIMB_TIP) * r * u / end;
-    contact.set(h.gx + x * u, h.gy - 0.8 * r + lift + (r - lift) + pad, h.gz + z * u);
+    contact.set(h.cr.gx + x * u, h.cr.gy - 0.8 * r + lift + (r - lift) + pad, h.cr.gz + z * u);
     // (Each half of the bough rises toward its tip as it thins, so its top stays level: props.ts limb.)
     const ay = (1 - LIMB_TIP) * r / end, al = Math.sqrt(x * x + ay * ay + z * z);
-    GN[0] = h.gx + x * u; GN[1] = h.gy - 0.8 * r + lift; GN[2] = h.gz + z * u; GN[3] = x / al; GN[4] = ay / al; GN[5] = z / al; GN[6] = r - lift;
+    GN[0] = h.cr.gx + x * u; GN[1] = h.cr.gy - 0.8 * r + lift; GN[2] = h.cr.gz + z * u; GN[3] = x / al; GN[4] = ay / al; GN[5] = z / al; GN[6] = r - lift;
     return true;
   }
   // Grasp (Stage AAA G-grasp): per limb, the support each planted hand or foot was put on this frame (world space:
@@ -2679,14 +3153,44 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     gripMask = 0;
   }
-  function prepareTransfer(a: Anim, cut: boolean) {
+  function stepTransferStateAt(a: Anim, cut: boolean, bark: boolean, seated: boolean, tree: number): boolean {
+    const y = G_ARGS[0];
     const t = a.transfer;
-    const bark = a.climbTree >= 0, seated = a.seated && a.glide < 0.30 && a.trunkK < 0.5 && !a.clamber;
-    const tree = bark ? a.climbTree : seated ? a.branch.tree : t.tree;
-    const next = stableSupport(t, a.y, bark, seated);
-    if (!stepTransfer(t, next, tree, curDt, cut || a.carry !== 0 || !a.chimp.alive || a.act === 'nest' || a.clamber ||
-        curSimRate > ABOUT_MAX_RATE || a.ownCut === frameNo && t.support === 'branch' || next !== 'ground' && !treeById.has(tree))) return;
-    const row = proxies[a.slot], s = a.morph.size;
+    const next: Support = y < 0.28 ? 'ground' : y <= 0.32 && t.support !== 'unknown' ? t.support : bark ? 'trunk' : seated ? 'branch' : t.support;
+    const dt = SC[SC_CUR_DT];
+    const bad = cut || a.carry !== 0 || !a.chimp.alive || a.act === 'nest' || a.cr.clamber ||
+      SC[SC_CUR_SIM_RATE] > K_ABOUT_MAX_RATE || (a.cr.ownCut === frameNo && t.support === 'branch') || (next !== 'ground' && !treeById.has(tree));
+    if (bad || next === 'unknown' || t.support === 'unknown' || (tree >= 0 && t.tree >= 0 && tree !== t.tree) ||
+        (next !== t.support && next !== 'trunk' && t.support !== 'trunk')) {
+      t.support = t.from = t.to = next; t.tree = tree; t.phase = 'idle'; t.mask = t.elapsed = t.load = t.weight = t.hold = 0;
+      return false;
+    }
+    if (dt <= 0) return false;
+    if (tree >= 0) t.tree = tree;
+    const start = next !== t.support;
+    if (start) {
+      t.from = t.support; t.support = t.to = next;
+      const down = next === 'ground' || t.from === 'branch';
+      t.lead = down ? LIMB.legR : LIMB.armR; t.trail = down ? LIMB.armL : LIMB.legL;
+      t.mask = (1 << t.lead) | (1 << t.trail);
+      t.duration = next === 'ground' ? 0.32 : t.from === 'ground' ? 0.36 : 0.44;
+      t.elapsed = 0; t.phase = 'reach';
+    } else if (t.phase === 'idle') return false;
+    t.elapsed += dt;
+    const u = t.elapsed / t.duration;
+    t.phase = u >= 1 ? 'idle' : u < 0.30 ? 'reach' : u < 0.70 ? 'load' : 'release';
+    let s0 = u / 0.30; if (s0 < 0) s0 = 0; else if (s0 > 1) s0 = 1;
+    let s1 = (u - 0.80) / 0.20; if (s1 < 0) s1 = 0; else if (s1 > 1) s1 = 1;
+    let s2 = (u - 0.70) / 0.30; if (s2 < 0) s2 = 0; else if (s2 > 1) s2 = 1;
+    let s3 = (u - 0.30) / 0.40; if (s3 < 0) s3 = 0; else if (s3 > 1) s3 = 1;
+    t.weight = s0 * s0 * (3 - 2 * s0) * (1 - s1 * s1 * (3 - 2 * s1));
+    t.hold = 1 - s2 * s2 * (3 - 2 * s2);
+    t.load = s3 * s3 * (3 - 2 * s3) * t.hold;
+    if (u >= 1) { t.mask = 0; if (next === 'ground') t.tree = -1; }
+    return start;
+  }
+  function initTransferTargets(a: Anim) {
+    const t = a.transfer, row = proxies[a.slot], s = a.morph.size, next = t.to, tree = t.tree;
     if (row.id !== a.id || row.ageS > 0.3 || a.fade > 0.5) { t.mask = 0; return; }
     for (let j = 0; j < 12; j++) t.outgoing[j] = row.points[POINT.handL + j];
     const l = t.lead, i = l * 3;
@@ -2700,10 +3204,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (!trunk) { t.mask = 0; return; }
       contact.y = a.by + (l < 2 ? 0.95 : 0.12) * s;
       trunkPoint(trunk, contact.y, T4);
-      const dx = a.bx - T4.x, dz = a.bz - T4.z, k = (T4.w + (l < 2 ? 0.05 : 0.06) * s) / Math.max(0.001, hyp2(dx, dz));
+      const dx = a.bx - T4.x, dz = a.bz - T4.z, k = (T4.w + (l < 2 ? 0.05 : 0.06) * s) / Math.max(0.001, Math.sqrt(dx * dx + dz * dz));
       contact.x = T4.x + dx * k; contact.z = T4.z + dz * k;
     }
     contact.toArray(t.incoming, i);
+  }
+  function prepareTransfer(a: Anim, cut: boolean) {
+    if (a.ap.transferStepFrame === frameNo) return;
+    const bark = a.cr.climbTree >= 0, seated = a.cr.seated && a.cr.glide < 0.30 && a.trunkK < 0.5 && !a.cr.clamber;
+    const tree = bark ? a.cr.climbTree : seated ? a.branch.tree : a.transfer.tree;
+    G_ARGS[0] = a.y;
+    const started = stepTransferStateAt(a, cut, bark, seated, tree);
+    a.ap.transferStepFrame = frameNo;
+    if (started) a.ap.transferStartFrame = frameNo;
   }
   /**
    * `stale`: limbs whose skeleton was solved from pose values that have since been put back (the scratching arm). When
@@ -2713,7 +3226,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   function solveSupports(a: Anim, stale: number, bend: BendHint | undefined) {
     const t = a.transfer, v = a.out.v, s = a.morph.size;
     const point = a.cues.pointing > 0 && a.clip === 'alarm';
-    const branch = a.seated && !a.clamber && a.glide <= 0.25 * s && a.trunkK < 0.5 && a.act !== 'nest' && !a.lies;
+    const branch = a.cr.seated && !a.cr.clamber && a.cr.glide <= 0.25 * s && a.trunkK < 0.5 && a.act !== 'nest' && !a.cr.lies;
     const slap = a.cues.rain.active && a.cues.released && a.cues.rain.time < 1 &&
       a.clip !== 'drum' && !a.holds && !a.carry && !a.onTrunk && a.cues.phase !== 'done' &&
       v[PI.ik + 5 * LIMB.armR + 3] > 0.5;
@@ -2727,28 +3240,30 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         // Grounding can lift the torso after the clip has placed its wrist.
         boneWorldAt(a.fk, a.bodyQ, at(a), B.handR, TP, TQ4);
         const y = surface(ctx, TP[0], TP[2]) + 0.055 * s;
-        inverseBody(a, TP[0], y, TP[2]);
+        INV_IN[0] = TP[0]; INV_IN[1] = y; INV_IN[2] = TP[2]; inverseBodyAt(a);
         const time = a.cues.rain.time;
-        k = smoothstep(0.67, 0.85, time) * (1 - smoothstep(0.85, 1, time));
+        k = _smoothstep(0.67, 0.85, time) * (1 - _smoothstep(0.85, 1, time));
       } else if (point && l === LIMB.armR) {
         const goal = a.cues.point;
-        inverseBody(a, goal[0], goal[1], goal[2]);
+        INV_IN[0] = goal[0]; INV_IN[1] = goal[1]; INV_IN[2] = goal[2]; inverseBodyAt(a);
         const dx = TVW[0] * s - p[j], dy = TVW[1] * s - p[j + 1], dz = TVW[2] * s - p[j + 2];
-        const scale = Math.min(1, 0.95 * reachOf(a, l) / Math.max(1e-6, hyp3(dx, dy, dz)));
+        const scale = Math.min(1, 0.95 * a.ca.reach[l] / Math.max(1e-6, _hyp3(dx, dy, dz)));
         TVW[0] = (p[j] + dx * scale) / s; TVW[1] = (p[j + 1] + dy * scale) / s; TVW[2] = (p[j + 2] + dz * scale) / s;
         k = a.cues.pointing;
       } else {
         if (t.mask & (1 << l)) {
           contact.fromArray(l === t.lead ? t.incoming : t.outgoing, l * 3);
           k = l === t.lead ? t.weight : t.hold;
-        } else if (branch && (l >= 2 || v[PI.contact + l] > 0.5 && a.act !== 'forage') && v[o + 3] > 0.5) {
+        } else if (branch && (l >= 2 || v[K_PI_CONTACT + l] > 0.5 && a.act !== 'forage') && v[o + 3] > 0.5) {
           boneWorldAt(a.fk, a.bodyQ, at(a), FEET[l], TP, TQ4);
           contact.fromArray(TP);
           if (!projectBranch(a, l)) continue;
           seat = true;
         } else continue;
-        inverseBody(a, contact.x, contact.y, contact.z);
-        if (hyp3(TVW[0] * s - p[j], TVW[1] * s - p[j + 1], TVW[2] * s - p[j + 2]) > reachOf(a, l) * 0.999) {
+        INV_IN[0] = contact.x; INV_IN[1] = contact.y; INV_IN[2] = contact.z; inverseBodyAt(a);
+        const rx = TVW[0] * s - p[j], ry = TVW[1] * s - p[j + 1], rz = TVW[2] * s - p[j + 2];
+        const rMax = a.ca.reach[l] * 0.999;
+        if (rx * rx + ry * ry + rz * rz > rMax * rMax) {
           if (l === t.lead) t.mask = 0;
           else t.mask &= ~(1 << l);
           continue;
@@ -2763,31 +3278,39 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     v.set(t.save, PI.ik);
   }
 
-  function trunkContacts(a: Anim, treeId: number, mask: number): boolean {
+  function trunkContacts(a: Anim, treeId: number, mask: number, useAttach = false): boolean {
     const tree = treeById.get(treeId);
     if (!tree) return false;
+    const attachRaw = useAttach ? attachW[a.slot] : 1;
     const v = a.out.v, s = a.morph.size, q = a.bodyQ;
+    const aw = attachRaw >= 1 ? 1 : attachEase(attachRaw);
     QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
     let any = false;
     for (let l = 0; l < 4; l++) {
       if (!(mask & (1 << l)) || a.transfer.mask & (1 << l)) continue;
       const o = PI.ik + l * 5;
       if (v[o + 3] < 0.5) continue;
-      quat.rot(TVW, 0, q, 0, v[o] * s, v[o + 1] * s + a.lift, v[o + 2] * s);
+      ROT_IN[0] = v[o] * s; ROT_IN[1] = v[o + 1] * s + a.lift; ROT_IN[2] = v[o + 2] * s;
+      _rotQ(q, TVW, 0);
       const wx = TVW[0] + a.bx, wy = TVW[1] + a.by, wz = TVW[2] + a.bz;
-      trunkPoint(tree, wy, T4b);
+      if (!(ctx.trunkAt && ctx.trunkAt(tree.id, wy, T4b) && T4b.w > 0 && Number.isFinite(T4b.x + T4b.z + T4b.w))) {
+        T4b.x = tree.position[0]; T4b.y = wy; T4b.z = tree.position[2]; T4b.w = trunkRadius(tree);
+      }
       let dx = wx - T4b.x, dz = wz - T4b.z;
-      const d = hyp2(dx, dz);
+      const d = Math.sqrt(dx * dx + dz * dz);
       if (d > T4b.w + 0.7 * s) continue; // out of reach of this trunk
       if (d < 1e-4) { dx = Math.sin(a.heading + Math.PI); dz = Math.cos(a.heading + Math.PI); } else { dx /= d; dz /= d; }
       // The swing offset in the pose (hand leaving the bark) is kept: only stance limbs sit on the surface.
-      const lift = Math.max(0, d - (T4b.w + (l < 2 ? 0.05 : 0.06) * s)) * (v[PI.contact + l] > 0.5 ? 0 : 1);
+      const lift = Math.max(0, d - (T4b.w + (l < 2 ? 0.05 : 0.06) * s)) * (v[K_PI_CONTACT + l] > 0.5 ? 0 : 1);
       const rr = T4b.w + (l < 2 ? 0.05 : 0.06) * s + Math.min(lift, 0.08 * s);
-      quat.rot(TVW, 0, QI, 0, T4b.x + dx * rr - a.bx, wy - a.by, T4b.z + dz * rr - a.bz);
-      v[o] = TVW[0] / s; v[o + 1] = (TVW[1] - a.lift) / s; v[o + 2] = TVW[2] / s;
+      ROT_IN[0] = T4b.x + dx * rr - a.bx; ROT_IN[1] = wy - a.by; ROT_IN[2] = T4b.z + dz * rr - a.bz;
+      _rotQ(QI, TVW, 0);
+      const nx = TVW[0] / s, ny = (TVW[1] - a.lift) / s, nz = TVW[2] / s;
+      v[o] += (nx - v[o]) * aw; v[o + 1] += (ny - v[o + 1]) * aw; v[o + 2] += (nz - v[o + 2]) * aw;
+      if (attachRaw < 1) v[o + 3] *= attachRaw;
       any = true;
       // A stance hand or foot on the bark: the trunk line at its height, for the grasp (graspSupports).
-      if (v[PI.contact + l] > 0.5) {
+      if (v[PI.contact + l] > 0.5 && attachRaw > 0.5) {
         const g = l * 7;
         TGRIP[g] = T4b.x; TGRIP[g + 1] = wy; TGRIP[g + 2] = T4b.z; TGRIP[g + 3] = 0; TGRIP[g + 4] = 1; TGRIP[g + 5] = 0; TGRIP[g + 6] = T4b.w;
         trunkGrip |= 1 << l;
@@ -2809,25 +3332,25 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // waterline was never looked up, and no drinker was ever moved to it. And a lookup that found no water is not kept:
     // a body already at its site when the forest window around it is still being built found none there, and kept that
     // for as long as it drank.)
-    if (!a.drinkOk || !(hyp2(px - a.drinkSimX, pz - a.drinkSimZ) <= 0.3)) {
-      a.drinkSimX = px; a.drinkSimZ = pz;
-      a.drinkOk = ctx.waterEdge(px, pz, EDGE, INTO) && hyp2(EDGE.x - px, EDGE.z - pz) < 3.2;
+    if (!a.cr.drinkOk || !(_hyp2(px - a.cr.drinkSimX, pz - a.cr.drinkSimZ) <= 0.3)) {
+      a.cr.drinkSimX = px; a.cr.drinkSimZ = pz;
+      a.cr.drinkOk = ctx.waterEdge(px, pz, EDGE, INTO) && _hyp2(EDGE.x - px, EDGE.z - pz) < 3.2;
       // Stage W14: where the drawn path stands in the water (a pool's site is at its middle), the drinker goes to the
       // rim and faces in, along the way into the water; from the bank it faces the waterline from where it is, as before.
-      a.drinkWet = a.drinkOk && ctx.groundHeight(px, pz) < EDGE.y - 0.02;
-      if (a.drinkOk) { a.drinkX = EDGE.x; a.drinkZ = EDGE.z; a.drinkIx = INTO.x; a.drinkIz = INTO.z; }
+      a.cr.drinkWet = a.cr.drinkOk && ctx.groundHeight(px, pz) < EDGE.y - 0.02;
+      if (a.cr.drinkOk) { a.cr.drinkX = EDGE.x; a.cr.drinkZ = EDGE.z; a.cr.drinkIx = INTO.x; a.cr.drinkIz = INTO.z; }
     }
-    if (!a.drinkOk) return;
-    let dx = a.drinkX - a.track.x, dz = a.drinkZ - a.track.z, d = hyp2(dx, dz);
-    if (a.drinkWet) { dx = a.drinkIx; dz = a.drinkIz; d = hyp2(dx, dz); }
+    if (!a.cr.drinkOk) return;
+    let dx = a.cr.drinkX - a.track.x, dz = a.cr.drinkZ - a.track.z, d = _hyp2(dx, dz);
+    if (a.cr.drinkWet) { dx = a.cr.drinkIx; dz = a.cr.drinkIz; d = _hyp2(dx, dz); }
     if (d < 1e-3) return;
     const back = 0.36 * a.morph.size; // body origin behind the waterline; the drinking lean puts the lips over it
-    a.tx = a.drinkX - dx / d * back; a.tz = a.drinkZ - dz / d * back;
+    a.tx = a.cr.drinkX - dx / d * back; a.tz = a.cr.drinkZ - dz / d * back;
     a.headingTarget = Math.atan2(dx, dz);
     // (Stage W12: each drinker's rings at its own moments and rate. The offset used to be the animal's id, a whole
     // number, so every drinker's ring came in the same frame.)
-    const rr = 1.1 + 0.4 * hash01(a.id, 88), ro = hash01(a.id, 89);
-    if (a.visible && ctx.ripple && Math.floor(animClock * rr + ro) !== Math.floor((animClock - curDt) * rr + ro)) ctx.ripple(a.drinkX + dx / d * 0.1, a.drinkZ + dz / d * 0.1, 0.5);
+    const rr = 1.1 + 0.4 * _hash01(a.id, 88), ro = _hash01(a.id, 89), clk = SC[SC_ANIM_CLOCK];
+    if (a.visible && ctx.ripple && Math.floor(clk * rr + ro) !== Math.floor((clk - SC[SC_CUR_DT]) * rr + ro)) ctx.ripple(a.cr.drinkX + dx / d * 0.1, a.cr.drinkZ + dz / d * 0.1, 0.5);
   }
   /**
    * A drummer within reach of a trunk or buttress faces it and slaps it (vocal 'drum'). Runs before motion. A patrol's
@@ -2839,68 +3362,586 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const t = nearestTree(x, z, 2.5 + reach);
     if (!t) return -1;
     trunkPoint(t, ctx.groundHeight(x, z) + 0.5 * s, T4b);
-    const dx = T4b.x - x, dz = T4b.z - z, d = hyp2(dx, dz), gap = d - T4b.w;
+    const dx = T4b.x - x, dz = T4b.z - z, d = _hyp2(dx, dz), gap = d - T4b.w;
     if (gap > 0.75 * s + reach) return -1;
     a.headingTarget = Math.atan2(dx, dz);
     if (reach > 0 && gap > 0.6 * s && d > 1e-3) { const move = gap - 0.55 * s; a.tx += dx / d * move; a.tz += dz / d * move; }
     return t.id;
   }
 
-  // World-space hands and feet (visual plan §A3): stance contacts follow the terrain under each one, lock where
-  // they touch down and re-plant with a short step when the body has turned or moved away from them; the pelvis
-  // drops onto a foot that stands lower than the body plane. Rewrites IK targets in a.out; true if any changed.
-  const QI = new Float32Array(4), TVW = new Float32Array(3);
-  function plantContacts(a: Anim, dt: number, grooming: boolean): boolean {
-    const v = a.out.v, s = a.morph.size, q = a.bodyQ;
+  // Wave C2 pre-FK contact pass, same-frame two-girdle solve, post-FK reach check, grooming SDF contact and infant fur IK.
+  const QI = new Float32Array(4), Q_TMP = new Float32Array(4), TVW = new Float32Array(3);
+  const SUB_PF = new Float64Array(4), SUB_LF = new Float64Array(4), SUB_T = new Float64Array(12);
+  const SUB_NEWY = new Float64Array(4), SUB_NEWL = new Uint8Array(4), SUB_SPK = new Float64Array(3), END_W4 = new Float64Array(12);
+  function plantContactsPre(a: Anim, grooming: boolean, hasGait: boolean) {
+    const dt = SC[SC_POSE_DT_REAL];
+    const v = a.out.v, s = a.morph.size, q = a.bodyQ, cc = a.cc, ground = v[K_PI_GROUND];
+    const sb = a.ap.subBuf, prevStance = sb[11] | 0;
     QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
-    let minDelta = 0, any = false;
+    const staticGround = !ctx.contactSurface;
+    let plantedLimbs = 0, stance = 0, legLandAlpha = -1, legLandDrop = 0;
+    const lp = a.ap.prevLp, dPh = a.ap.lastDPhase;
+    const duty = a.gait === 'gallop' ? 0.38 : a.gait === 'sneak' ? 0.66 : 0.62;
+    SUB_PF[0] = SUB_PF[1] = SUB_PF[2] = SUB_PF[3] = -1;
+    SUB_LF[0] = SUB_LF[1] = SUB_LF[2] = SUB_LF[3] = -1;
     for (let l = 0; l < 4; l++) {
-      if (grooming && l < 2) { resetLock(a.locks[l]); continue; }
-      if (a.transfer.mask & (1 << l) || l === 1 && (a.cues.pointing > 0 || a.cues.rain.active)) { resetLock(a.locks[l]); continue; }
-      const o = PI.ik + l * 5;
-      if (v[o + 3] < 0.5) { resetLock(a.locks[l]); continue; }
-      const ty = v[o + 1];
-      const nearGround = ty < CONTACT_BASE[l] + 0.16;
-      const inGait = !!a.gait && a.gait !== 'climb' && (a.gait !== 'biped' || l >= 2);
-      if (!nearGround && !inGait) { resetLock(a.locks[l]); continue; }
-      // Body-space target (metres) → world, and the body-plane point beneath it.
-      quat.rot(TVW, 0, q, 0, v[o] * s, ty * s + a.lift, v[o + 2] * s);
-      W[0] = TVW[0] + a.bx; W[1] = TVW[1] + a.by; W[2] = TVW[2] + a.bz;
-      quat.rot(TVW, 0, q, 0, v[o] * s, 0, v[o + 2] * s);
-      const planeY = TVW[1] + a.by;
-      // A lowering hand/foot approaches the terrain correction continuously before it plants.
-      const groundK = !inGait ? 1 - smoothstep(CONTACT_BASE[l] + 0.03, CONTACT_BASE[l] + 0.16, ty) : 1;
-      const delta = clamp(ctx.groundHeight(W[0], W[2]) - planeY, -0.2 * s, 0.2 * s) * groundK * v[PI.ground];
-      W[1] += delta;
-      const contact = a.planted && v[PI.contact + l] > 0.5 && ty < CONTACT_BASE[l] + 0.03;
-      if (contact && l >= 2) minDelta = Math.min(minDelta, delta);
-      const before = a.locks[l].replants;
-      // Walking: a planted limb holds until lift-off unless the body has swung far off it (turns); standing, a
-      // limb re-plants once it has drifted 5.5% of body size (8 cm in an adult).
-      stepLock(a.locks[l], contact, W[0], W[1], W[2], dt, (a.moving ? 0.14 : 0.055) * s, 0.05 * s, OUT);
-      a.dbg.replants += a.locks[l].replants - before;
-      // Back to body space.
-      quat.rot(TVW, 0, QI, 0, OUT[0] - a.bx, OUT[1] - a.by, OUT[2] - a.bz);
-      v[o] = TVW[0] / s; v[o + 1] = (TVW[1] - a.lift) / s; v[o + 2] = TVW[2] / s;
-      any = true;
+      const bit = 1 << l, invBit = ~bit;
+      const u = upper[l] * 3;
+      ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
+      _rotQ(q, TVW, 0);
+      cc.joint[l * 3] = TVW[0] + a.bx;
+      cc.joint[l * 3 + 1] = TVW[1] + a.baseBy - CONTACT_H[l] * s;
+      cc.joint[l * 3 + 2] = TVW[2] + a.bz;
+      cc.len[l] = a.ca.reach[l];
+      END_W4[l * 3] = END_W4[l * 3 + 1] = END_W4[l * 3 + 2] = 0;
+      if ((grooming && l < 2) || (a.transfer.mask & bit) || (l === 1 && (a.cues.pointing > 0 || a.cues.rain.active))) {
+        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= invBit; a.ap.replanMask &= invBit; continue;
+      }
+      const o = K_PI_IK + l * 5;
+      if (v[o + 3] < 0.5) {
+        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= invBit; a.ap.replanMask &= invBit; continue;
+      }
+      const ty = v[o + 1], ey = a.w.endOff[l * 3 + 1], ez = a.w.endOff[l * 3 + 2];
+      const tyBase = ty - ey;
+      const limbGait = hasGait && (a.gait !== 'biped' || l >= 2);
+      const nearGround = tyBase < CONTACT_BASE[l] + 0.16;
+      if (!nearGround && !limbGait) {
+        resetLock(a.locks[l]); liftOff(cc, l); a.ap.stanceEnded &= invBit; a.ap.replanMask &= invBit; continue;
+      }
+      // World-space stanceEnd wrist/ankle offset about the contact pivot (knuckle roll / heel-off).
+      ROT_IN[0] = 0; ROT_IN[1] = ey * s; ROT_IN[2] = ez * s;
+      _rotQ(q, END_WORLD, 0);
+      END_W4[l * 3] = END_WORLD[0]; END_W4[l * 3 + 1] = END_WORLD[1]; END_W4[l * 3 + 2] = END_WORLD[2];
+      // Shift girdle joint by full 3D rolled wrist/ankle offset so twoGirdle constrains the actual 3D target OUT.
+      cc.joint[l * 3] -= END_WORLD[0];
+      cc.joint[l * 3 + 1] -= END_WORLD[1];
+      cc.joint[l * 3 + 2] -= END_WORLD[2];
+      let groundK = 1;
+      if (!limbGait) {
+        let gt = (tyBase - (CONTACT_BASE[l] + 0.03)) / 0.13;
+        if (gt < 0) gt = 0; else if (gt > 1) gt = 1;
+        groundK = 1 - gt * gt * (3 - 2 * gt);
+      }
+      const hShift = (CONTACT_H[l] - CONTACT_BASE[l]) * s * groundK;
+      const contactH = CONTACT_H[l] * s;
+      // Rotate the ground-contact pivot (body y ≈ 0 at touchdown) by bodyQ so planeRoll/planePitch do not introduce
+      // a height-dependent horizontal shift at touchdown (GK-17).
+      ROT_IN[0] = v[o] * s; ROT_IN[1] = ty * s + hShift - contactH - ey * s; ROT_IN[2] = (v[o + 2] - ez) * s;
+      _rotQ(q, TVW, 0);
+      const cX = TVW[0] + a.bx, cY = TVW[1] + a.baseBy, cZ = TVW[2] + a.bz;
+      W[0] = cX + END_WORLD[0]; W[1] = cY + contactH + END_WORLD[1]; W[2] = cZ + END_WORLD[2];
+      const poseContact = a.planted && v[K_PI_CONTACT + l] > 0.5 && tyBase < CONTACT_BASE[l] + 0.03;
+      if (!poseContact) a.ap.stanceEnded &= invBit;
+      let wantContact = poseContact && !(a.ap.stanceEnded & bit);
+      const lock = a.locks[l], csO = l * K_CS_STRIDE;
+      const offL = a.gait === 'gallop' ? (l === 0 ? 0 : l === 1 ? 0.22 : l === 2 ? 0.5 : 0.72)
+        : (l === 0 ? lp : l === 1 ? (lp + 0.5) % 1 : l === 2 ? 0 : 0.5);
+      let lockDt = dt;
+      if (wantContact) {
+        if (lock.state === 2 && lock.t + dt / 0.22 >= 1) liftOff(cc, l);
+        if (cc.s[csO + CS.locked] === 0) {
+          // Subframe touchdown crossing (GK-17): decay swing residual over the pre-crossing fraction of dt and back-project to crossing instant.
+          let plantX = cX, plantZ = cZ, landAlpha = -1;
+          if (limbGait && lock.state === 0 && dPh > 1e-6 && dt > 0) {
+            const pInto = ((a.phase - offL) % 1 + 1) % 1;
+            if (pInto > 0 && pInto <= dPh + 1e-5) {
+              const alpha = pInto < dPh ? pInto / dPh : 1;
+              landAlpha = alpha;
+              const fCross = 1 - alpha;
+              SUB_PF[l] = fCross;
+              const dtSwing = dt * fCross;
+              if (dtSwing > 0) {
+                const kSw = Math.exp(-dtSwing / lock.tau);
+                lock.ox *= kSw; lock.oy *= kSw; lock.oz *= kSw;
+              }
+              if (sb[15] > 0 && alpha > 0 && alpha < 1) {
+                // Re-project touchdown pivot with crossing-instant planePitch/planeRoll so pitched terrain (log/ford)
+                // lands at the same world XZ at 30 Hz and 144 Hz (GK-17).
+                const pP0 = sb[2] + (a.planePitch - sb[2]) * fCross + a.ap.accelState[0];
+                const pR0 = sb[4] + (a.planeRoll - sb[4]) * fCross - a.bank;
+                const cp1 = Math.cos(pP0 * 0.5), sp1 = Math.sin(pP0 * 0.5);
+                const cp2 = Math.cos(a.heading * 0.5), sp2 = Math.sin(a.heading * 0.5);
+                const cp3 = Math.cos(pR0 * 0.5), sp3 = Math.sin(pR0 * 0.5);
+                Q_TMP[0] = sp1 * cp2 * cp3 + cp1 * sp2 * sp3;
+                Q_TMP[1] = cp1 * sp2 * cp3 - sp1 * cp2 * sp3;
+                Q_TMP[2] = cp1 * cp2 * sp3 - sp1 * sp2 * cp3;
+                Q_TMP[3] = cp1 * cp2 * cp3 + sp1 * sp2 * sp3;
+                ROT_IN[0] = v[o] * s; ROT_IN[1] = ty * s + hShift - contactH - ey * s; ROT_IN[2] = (v[o + 2] - ez) * s;
+                _rotQ(Q_TMP, TVW, 0);
+                plantX = TVW[0] + a.bx - a.ap.stepDx * alpha * (1 - Math.cos(pP0));
+                plantZ = TVW[2] + a.bz - a.ap.stepDz * alpha * (1 - Math.cos(pP0));
+              }
+              if (l >= 2 && a.gs.stride > 0) {
+                const corr = 0.05 * a.gs.stride * s * pInto;
+                plantX -= Math.sin(a.heading) * corr;
+                plantZ -= Math.cos(a.heading) * corr;
+              }
+            }
+          }
+          cc.tgt[l * 3] = lock.state === 0 ? plantX + lock.ox : plantX;
+          cc.tgt[l * 3 + 1] = cY;
+          cc.tgt[l * 3 + 2] = lock.state === 0 ? plantZ + lock.oz : plantZ;
+          const code = plantLimb(cc, l, groundFullQ, SURF);
+          if (code === PLANT.reject) {
+            wantContact = false;
+            SUB_PF[l] = -1;
+          } else {
+            a.ca.gCacheEp = -1;
+            a.ap.replanMask &= invBit;
+            if (lock.state === 0) {
+              lock.oy = 0; W[0] = plantX + END_WORLD[0]; W[2] = plantZ + END_WORLD[2];
+              // Capture the deeper touchdown-instant girdle drop for a leg planting mid-frame so 30 Hz does not skip the dip (GK-17).
+              if (l >= 2 && landAlpha > 0 && landAlpha < 1) {
+                const jx0 = cc.joint[l * 3] - a.ap.stepDx * landAlpha;
+                const jz0 = cc.joint[l * 3 + 2] - a.ap.stepDz * landAlpha;
+                const ddx = cc.s[csO + CS.x] - jx0, ddz = cc.s[csO + CS.z] - jz0;
+                const rl = 0.97 * cc.len[l], hh = ddx * ddx + ddz * ddz;
+                const dmax0 = (cc.s[csO + CS.y] - cc.joint[l * 3 + 1]) + Math.sqrt(rl * rl > hh ? rl * rl - hh : 0);
+                const dClamp = dmax0 >= 0 ? 0 : dmax0 > -0.18 * s ? dmax0 : -0.18 * s;
+                if (dClamp < legLandDrop) { legLandDrop = dClamp; legLandAlpha = landAlpha; }
+              }
+            }
+            W[1] = cc.s[csO + CS.y] + CONTACT_H[l] * s + END_WORLD[1];
+          }
+        } else {
+          W[1] = cc.s[csO + CS.y] + CONTACT_H[l] * s + END_WORLD[1];
+        }
+      } else {
+        if (cc.s[csO + CS.locked] !== 0) {
+          a.ap.replanY0[l] = cc.s[csO + CS.y];
+          a.ca.gCacheEp = -1;
+          liftOff(cc, l);
+          // Subframe lift-off crossing (GK-17): decay swing offset and track exact lift fraction for plane & girdle springs.
+          if (limbGait && dPh > 1e-6 && dt > 0) {
+            const pOut = ((a.phase - offL - duty) % 1 + 1) % 1;
+            if (pOut > 0 && pOut <= dPh + 1e-5) {
+              const alphaOut = pOut < dPh ? pOut / dPh : 1;
+              lockDt = dt * alphaOut;
+              SUB_LF[l] = 1 - alphaOut;
+            }
+          }
+        }
+        const swS = a.w.swingS[l], dLim = 0.2 * s, negDLim = -dLim;
+        if (limbGait && swS >= 0) {
+          cc.tgt[l * 3] = cX; cc.tgt[l * 3 + 1] = cY; cc.tgt[l * 3 + 2] = cZ;
+          const code = predictTouchdown(cc, l, groundPlaneQ, SURF);
+          if (code === PLANT.replan) { a.ap.replanMask |= bit; a.ap.replanY1[l] = SURF.y; }
+          if (a.ap.replanMask & bit) {
+            G_ARGS[0] = swS; G_ARGS[1] = a.ap.replanY0[l]; G_ARGS[2] = a.ap.replanY1[l]; G_ARGS[3] = 0.08 * s;
+            replanSwingAt(G_ARGS);
+            W[1] = G_ARGS[4] + CONTACT_H[l] * s + END_WORLD[1];
+          } else if (code === PLANT.locked) {
+            const raw = SURF.y - cY;
+            W[1] += (raw < negDLim ? negDLim : raw > dLim ? dLim : raw) * groundK * ground;
+          }
+        } else if (staticGround && Math.abs(cX - a.ca.limbSurfX[l]) < 1e-4 && Math.abs(cZ - a.ca.limbSurfZ[l]) < 1e-4) {
+          const raw = a.ca.limbSurfY[l] - cY;
+          W[1] += (raw < negDLim ? negDLim : raw > dLim ? dLim : raw) * groundK * ground;
+        } else if ((SURF_PT[0] = cX, SURF_PT[2] = cZ, groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF)) && SURF.y - SURF.y === 0) {
+          if (staticGround) { a.ca.limbSurfX[l] = cX; a.ca.limbSurfZ[l] = cZ; a.ca.limbSurfY[l] = SURF.y; }
+          const raw = SURF.y - cY;
+          W[1] += (raw < negDLim ? negDLim : raw > dLim ? dLim : raw) * groundK * ground;
+        }
+      }
+      const before = lock.replants;
+      G_ARGS[0] = W[0]; G_ARGS[1] = W[1]; G_ARGS[2] = W[2]; G_ARGS[3] = lockDt;
+      G_ARGS[4] = (a.moving ? 0.14 : 0.055) * s; G_ARGS[5] = 0.05 * s;
+      stepLockAt(lock, wantContact, G_ARGS, OUT, END_WORLD, 0);
+      a.ap.dbg.replants += lock.replants - before;
+      if (lock.state === 2) { a.ca.gCacheEp = -1; liftOff(cc, l); }
+      if (lock.state === 1 && cc.s[csO + CS.locked] !== 0) {
+        cc.s[csO + CS.x] = lock.lx; cc.s[csO + CS.z] = lock.lz;
+        stance |= 1 << l;
+        // Cached touchdown normal end-lock alignment (limited to NORMAL_MAX = 0.35 rad, near ground and not gripping).
+        if (v[o + 4] > 0.5) {
+          ROT_IN[0] = cc.s[csO + CS.nx]; ROT_IN[1] = cc.s[csO + CS.ny]; ROT_IN[2] = cc.s[csO + CS.nz];
+          _rotQ(QI, TVW, 0);
+          const ny = TVW[1] > 0.1 ? TVW[1] : 0.1;
+          const np = Math.atan2(TVW[2], ny), nr = -Math.atan2(TVW[0], ny);
+          const nLen = Math.sqrt(np * np + nr * nr);
+          const sc = nLen > K_NORMAL_MAX ? K_NORMAL_MAX / nLen : 1;
+          const fb = FEET[l] * 3;
+          v[fb] += np * sc; v[fb + 2] += nr * sc;
+        }
+      }
+      WORLD_TGT[l * 3] = OUT[0]; WORLD_TGT[l * 3 + 1] = OUT[1]; WORLD_TGT[l * 3 + 2] = OUT[2];
+      plantedLimbs |= 1 << l;
     }
-    // Pelvis lowering toward the lowest planted foot (applied to the body frame next frame).
-    a.drop = damp(a.drop, Math.max(minDelta, -0.12 * s) * 0.8, 10, dt);
-    return any;
+    a.ap.stanceMask = stance;
+    // Subframe support-plane re-integration (GK-17): on frames where contacts change (or discontinuous surfaces at low Hz),
+    // integrate supportPlane across sorted crossing breakpoints so 30 Hz and 144 Hz share the exact same stance-active
+    // heights and body pitch/roll before twoGirdle and solveFK.
+    if (sb[15] > 0 && dt > 0 && !cc.cut && (stance !== prevStance || (ctx.contactSurface && dt > 0.01))) {
+      const ss = a.girdle.s, io = cc.io;
+      for (let l = 0; l < 4; l++) { SUB_NEWY[l] = cc.s[l * K_CS_STRIDE + CS.y]; SUB_NEWL[l] = cc.s[l * K_CS_STRIDE + CS.locked] ? 1 : 0; }
+      for (let k = 0; k < 7; k++) ss[8 + k] = sb[k];
+      const nUni = Math.min(6, Math.max(1, Math.ceil(dt / (1 / 144))));
+      let nt = 0;
+      for (let k = 1; k <= nUni; k++) SUB_T[nt++] = k / nUni;
+      for (let l = 0; l < 4; l++) {
+        if (SUB_PF[l] > 1e-4 && SUB_PF[l] < 1 - 1e-4) SUB_T[nt++] = SUB_PF[l];
+        if (SUB_LF[l] > 1e-4 && SUB_LF[l] < 1 - 1e-4) SUB_T[nt++] = SUB_LF[l];
+      }
+      for (let i = 1; i < nt; i++) {
+        const cur = SUB_T[i];
+        let j = i - 1;
+        while (j >= 0 && SUB_T[j] > cur) { SUB_T[j + 1] = SUB_T[j]; j--; }
+        SUB_T[j + 1] = cur;
+      }
+      const x1 = a.bx, z1 = a.bz, x0 = x1 - a.ap.stepDx, z0 = z1 - a.ap.stepDz, floor1 = sb[14];
+      const landOff = a.baseBy - a.planeG;
+      let tPrev = 0;
+      for (let i = 0; i < nt; i++) {
+        const tCur = SUB_T[i], subDt = (tCur - tPrev) * dt;
+        if (subDt < 1e-6) continue;
+        const sx = x0 + a.ap.stepDx * tCur, sz = z0 + a.ap.stepDz * tCur;
+        let subSt = 0;
+        for (let l = 0; l < 4; l++) {
+          const bit = 1 << l, csO = l * K_CS_STRIDE;
+          const wasOn = (prevStance & bit) !== 0 && !(SUB_LF[l] >= 0 && tCur > SUB_LF[l] + 1e-6);
+          const nowOn = (stance & bit) !== 0 && (SUB_PF[l] < 0 || tCur > SUB_PF[l] + 1e-6);
+          if (wasOn && !nowOn) {
+            subSt |= bit; cc.s[csO + CS.locked] = 1; cc.s[csO + CS.y] = sb[7 + l];
+          } else if (nowOn) {
+            subSt |= bit; cc.s[csO + CS.locked] = 1; cc.s[csO + CS.y] = (prevStance & bit) && SUB_PF[l] < 0 ? sb[7 + l] : SUB_NEWY[l];
+          } else {
+            cc.s[csO + CS.locked] = 0;
+          }
+        }
+        io[FRAME.dt] = subDt; io[FRAME.bx] = sx; io[FRAME.bz] = sz;
+        if (tCur < 1 - 1e-6) {
+          SURF_PT[0] = sx; SURF_PT[2] = sz;
+          io[FRAME.floor] = groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF) && SURF.y - SURF.y === 0 ? SURF.y : floor1;
+        } else io[FRAME.floor] = floor1;
+        supportPlane(a.girdle, cc, groundPlaneQ, SURF, subSt, PLANE_RES);
+        // Capture exact touchdown-instant leg drop using the support-plane height and orientation AT the crossing instant.
+        for (let l = 2; l < 4; l++) {
+          if (SUB_PF[l] > 1e-4 && SUB_PF[l] < 1 - 1e-4 && Math.abs(tCur - SUB_PF[l]) < 1e-5) {
+            const pGAt = PLANE_RES[PLANE_OUT.g] + landOff;
+            const pPAt = PLANE_RES[PLANE_OUT.pitch] + a.ap.accelState[0];
+            const pRAt = PLANE_RES[PLANE_OUT.roll] - a.bank;
+            const cp1 = Math.cos(pPAt * 0.5), sp1 = Math.sin(pPAt * 0.5);
+            const cp2 = Math.cos(a.heading * 0.5), sp2 = Math.sin(a.heading * 0.5);
+            const cp3 = Math.cos(pRAt * 0.5), sp3 = Math.sin(pRAt * 0.5);
+            Q_TMP[0] = sp1 * cp2 * cp3 + cp1 * sp2 * sp3;
+            Q_TMP[1] = cp1 * sp2 * cp3 - sp1 * cp2 * sp3;
+            Q_TMP[2] = cp1 * cp2 * sp3 - sp1 * sp2 * cp3;
+            Q_TMP[3] = cp1 * cp2 * cp3 + sp1 * sp2 * sp3;
+            const u = upper[l] * 3, e3 = l * 3, csO = l * K_CS_STRIDE;
+            ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
+            _rotQ(Q_TMP, TVW, 0);
+            const jx0 = TVW[0] + sx - END_W4[e3];
+            const jy0 = TVW[1] + pGAt - CONTACT_H[l] * s - END_W4[e3 + 1];
+            const jz0 = TVW[2] + sz - END_W4[e3 + 2];
+            const ddx = cc.s[csO + CS.x] - jx0, ddz = cc.s[csO + CS.z] - jz0;
+            const rl = 0.97 * cc.len[l], hh = ddx * ddx + ddz * ddz;
+            const dmax0 = (SUB_NEWY[l] - jy0) + Math.sqrt(rl * rl > hh ? rl * rl - hh : 0);
+            const dClamp = dmax0 >= 0 ? 0 : dmax0 > -0.18 * s ? dmax0 : -0.18 * s;
+            if (dClamp < legLandDrop) { legLandDrop = dClamp; legLandAlpha = 1 - tCur; }
+          }
+        }
+        tPrev = tCur;
+      }
+      for (let l = 0; l < 4; l++) { const csO = l * K_CS_STRIDE; cc.s[csO + CS.y] = SUB_NEWY[l]; cc.s[csO + CS.locked] = SUB_NEWL[l]; }
+      a.planeG = PLANE_RES[PLANE_OUT.g]; a.planePitch = PLANE_RES[PLANE_OUT.pitch]; a.planeRoll = PLANE_RES[PLANE_OUT.roll];
+      a.baseBy = a.planeG + landOff;
+      BF_IN[0] = a.bx; BF_IN[1] = a.bz; BF_IN[2] = a.baseBy; BF_IN[3] = io[FRAME.align];
+      bodyFrameAt(a);
+      QI[0] = -q[0]; QI[1] = -q[1]; QI[2] = -q[2]; QI[3] = q[3];
+      for (let l = 0; l < 4; l++) {
+        const u = upper[l] * 3, e3 = l * 3;
+        ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
+        _rotQ(q, TVW, 0);
+        cc.joint[e3] = TVW[0] + a.bx - END_W4[e3];
+        cc.joint[e3 + 1] = TVW[1] + a.baseBy - CONTACT_H[l] * s - END_W4[e3 + 1];
+        cc.joint[e3 + 2] = TVW[2] + a.bz - END_W4[e3 + 2];
+      }
+    }
+    // Pre-girdle moving horizontal reach check (GK-17): twoGirdle can lower the torso for vertical reach, but cannot
+    // fix horizontal over-extension. If a stance limb crosses 0.97 * L horizontally mid-frame while moving, end its
+    // stance before twoGirdle at the interpolated crossing fraction so low frame rates do not over-clamp trunk pitch/drop.
+    if (a.moving && stance) {
+      for (let l = 0; l < 4; l++) {
+        const bit = 1 << l;
+        if (!(stance & bit)) continue;
+        const e3 = l * 3, csO = l * K_CS_STRIDE;
+        const dx1 = cc.s[csO + CS.x] - cc.joint[e3], dz1 = cc.s[csO + CS.z] - cc.joint[e3 + 2];
+        const hLim = 0.97 * cc.len[l], h1Sq = dx1 * dx1 + dz1 * dz1;
+        if (h1Sq >= hLim * hLim) {
+          const dx0 = dx1 + a.ap.stepDx, dz0 = dz1 + a.ap.stepDz;
+          const h0 = Math.sqrt(dx0 * dx0 + dz0 * dz0), h1 = Math.sqrt(h1Sq);
+          let fReach = -1;
+          if (h1 > h0 + 1e-6 && h0 < hLim) fReach = (hLim - h0) / (h1 - h0);
+          liftOff(cc, l);
+          a.locks[l].state = 0;
+          a.ap.stanceEnded |= bit;
+          stance &= ~bit;
+          if (fReach > 1e-4 && fReach < 1 - 1e-4) SUB_LF[l] = fReach;
+        }
+      }
+      a.ap.stanceMask = stance;
+    }
+    // Subframe two-girdle integration (GK-17): split both leg drop and arm/trunk pitch springs at exact crossing
+    // fractions so 30 Hz and 144 Hz integrate pre-crossing and post-crossing goals over identical durations.
+    const ss = a.girdle.s;
+    const preDropX = ss[G.drop], preDropV = ss[G.drop + 1], prePitchX = ss[G.pitch], prePitchV = ss[G.pitch + 1], gInit = ss[G.girdleInit];
+    sb[16] = preDropX; sb[17] = preDropV; sb[18] = prePitchX; sb[19] = prePitchV; sb[20] = sb[12]; sb[21] = sb[13];
+    let fLeg = -1, fArm = -1;
+    for (let l = 0; l < 4; l++) {
+      const cf = SUB_PF[l] > 0 && SUB_PF[l] < 1 ? SUB_PF[l] : (SUB_LF[l] > 0 && SUB_LF[l] < 1 ? SUB_LF[l] : -1);
+      if (cf > 0) {
+        if (l < 2) { if (fArm < 0 || cf < fArm) fArm = cf; }
+        else { if (fLeg < 0 || cf < fLeg) fLeg = cf; }
+      }
+    }
+    const fPitch = fArm > 0 ? fArm : fLeg;
+    cc.io[FRAME.dt] = dt;
+    twoGirdle(a.girdle, cc, stance, GIRDLE_RES);
+    const dropGoal = GIRDLE_RES[GIRDLE_OUT.dropGoal], pitchGoal = GIRDLE_RES[GIRDLE_OUT.pitchGoal];
+    if (!cc.cut && gInit > 0 && dt > 0) {
+      SUB_SPK[1] = HL_GIRDLE;
+      const pg = sb[12], pp = sb[13];
+      if (fLeg > 0) {
+        ss[G.drop] = preDropX; ss[G.drop + 1] = preDropV;
+        if (legLandAlpha > 0 && legLandDrop < preDropX) {
+          ss[G.drop] = legLandDrop; ss[G.drop + 1] = 0;
+        } else {
+          SUB_SPK[0] = pg; SUB_SPK[2] = dt * fLeg;
+          springAt(ss, G.drop, SUB_SPK);
+          if (ss[G.drop] > pg) { ss[G.drop] = pg; ss[G.drop + 1] = 0; }
+        }
+        const dtPost = dt * (1 - fLeg);
+        const startDrop = legLandAlpha > 0 && legLandDrop < dropGoal ? legLandDrop : pg;
+        if (dtPost > 0.01 && Math.abs(dropGoal - startDrop) > 1e-4) {
+          SUB_SPK[0] = 0.5 * (startDrop + dropGoal); SUB_SPK[2] = 0.5 * dtPost;
+          springAt(ss, G.drop, SUB_SPK);
+          SUB_SPK[0] = dropGoal; SUB_SPK[2] = 0.5 * dtPost;
+          springAt(ss, G.drop, SUB_SPK);
+        } else {
+          SUB_SPK[0] = dropGoal; SUB_SPK[2] = dtPost;
+          springAt(ss, G.drop, SUB_SPK);
+        }
+        if (ss[G.drop] > dropGoal) { ss[G.drop] = dropGoal; ss[G.drop + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.drop] = ss[G.drop];
+      } else if (dt > 0.01 && Math.abs(dropGoal - pg) > 1e-4) {
+        // Midpoint-split ramp integration prevents O(dt) spring lead when dropGoal moves rapidly across a 30 Hz step.
+        ss[G.drop] = preDropX; ss[G.drop + 1] = preDropV;
+        const mid = 0.5 * (pg + dropGoal);
+        SUB_SPK[0] = mid; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > mid) { ss[G.drop] = mid; ss[G.drop + 1] = 0; }
+        SUB_SPK[0] = dropGoal; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > dropGoal) { ss[G.drop] = dropGoal; ss[G.drop + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.drop] = ss[G.drop];
+      }
+      if (fPitch > 0) {
+        ss[G.pitch] = prePitchX; ss[G.pitch + 1] = prePitchV;
+        SUB_SPK[0] = pp; SUB_SPK[2] = dt * fPitch;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pp) { ss[G.pitch] = pp; ss[G.pitch + 1] = 0; }
+        SUB_SPK[0] = pitchGoal; SUB_SPK[2] = dt * (1 - fPitch);
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pitchGoal) { ss[G.pitch] = pitchGoal; ss[G.pitch + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.pitch] = ss[G.pitch];
+      } else if (dt > 0.01 && Math.abs(pitchGoal - pp) > 1e-4) {
+        ss[G.pitch] = prePitchX; ss[G.pitch + 1] = prePitchV;
+        const mid = 0.5 * (pp + pitchGoal);
+        SUB_SPK[0] = mid; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > mid) { ss[G.pitch] = mid; ss[G.pitch + 1] = 0; }
+        SUB_SPK[0] = pitchGoal; SUB_SPK[2] = 0.5 * dt;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pitchGoal) { ss[G.pitch] = pitchGoal; ss[G.pitch + 1] = 0; }
+        GIRDLE_RES[GIRDLE_OUT.pitch] = ss[G.pitch];
+      }
+    }
+    sb[12] = dropGoal; sb[13] = pitchGoal;
+    a.drop = GIRDLE_RES[GIRDLE_OUT.drop];
+    applyGirdleSolve(v, GIRDLE_RES);
+    // Same-frame root shift before the single solveFK (GK-18).
+    a.by = a.baseBy + a.drop;
+    for (let l = 0; l < 4; l++) {
+      if (!(plantedLimbs & (1 << l))) continue;
+      const o = K_PI_IK + l * 5;
+      ROT_IN[0] = WORLD_TGT[l * 3] - a.bx; ROT_IN[1] = WORLD_TGT[l * 3 + 1] - a.by; ROT_IN[2] = WORLD_TGT[l * 3 + 2] - a.bz;
+      _rotQ(QI, TVW, 0);
+      v[o] = TVW[0] / s; v[o + 1] = TVW[1] / s; v[o + 2] = TVW[2] / s;
+    }
+  }
+  function postFkReachCheck(a: Anim) {
+    const cc = a.cc, q = a.bodyQ, stance = a.ap.stanceMask;
+    if (!stance) return;
+    const maxRes2 = 0.001 * 0.001;
+    let endedMask = 0, fEndArm = -1, fEndLeg = -1;
+    const sb = a.ap.subBuf, dBy = a.by - sb[22];
+    for (let l = 0; l < 4; l++) {
+      if (!(stance & (1 << l))) continue;
+      const u = upper[l] * 3;
+      ROT_IN[0] = a.fk.p[u]; ROT_IN[1] = a.fk.p[u + 1]; ROT_IN[2] = a.fk.p[u + 2];
+      _rotQ(q, TVW, 0);
+      const jx = TVW[0] + a.bx, jy = TVW[1] + a.by, jz = TVW[2] + a.bz;
+      const o3 = l * 3;
+      const tx = WORLD_TGT[o3], ty = WORLD_TGT[o3 + 1], tz = WORLD_TGT[o3 + 2];
+      // Horizontal check against rolled target via reachCheck + exact 3D distance & solved 3D IK residual check.
+      const cjx = cc.joint[o3], cjy = cc.joint[o3 + 1], cjz = cc.joint[o3 + 2];
+      cc.joint[o3] = jx - (tx - cc.s[l * K_CS_STRIDE + CS.x]);
+      cc.joint[o3 + 1] = jy;
+      cc.joint[o3 + 2] = jz - (tz - cc.s[l * K_CS_STRIDE + CS.z]);
+      let rc = reachCheck(cc, l, a.moving, a.locks[l]);
+      cc.joint[o3] = cjx; cc.joint[o3 + 1] = cjy; cc.joint[o3 + 2] = cjz;
+      let fReach = -1;
+      if (rc === REACH.ok) {
+        const dx3 = tx - jx, dy3 = ty - jy, dz3 = tz - jz;
+        const maxReach = 0.995 * cc.len[l];
+        const d1Sq = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
+        let fail = d1Sq >= maxReach * maxReach;
+        if (fail && a.moving) {
+          const dx0 = dx3 + a.ap.stepDx, dy0 = dy3 + dBy, dz0 = dz3 + a.ap.stepDz;
+          const d0 = Math.sqrt(dx0 * dx0 + dy0 * dy0 + dz0 * dz0), d1 = Math.sqrt(d1Sq);
+          if (d1 > d0 + 1e-6 && d0 < maxReach) fReach = (maxReach - d0) / (d1 - d0);
+        }
+        if (!fail) {
+          boneWorldAt(a.fk, q, at(a), FEET[l], TP, TQ4);
+          const rx = TP[0] - tx, ry = TP[1] - ty, rz = TP[2] - tz;
+          if (rx * rx + ry * ry + rz * rz > maxRes2) fail = true;
+        }
+        if (fail) {
+          if (a.moving) { liftOff(cc, l); rc = REACH.ended; }
+          else { a.locks[l].force = true; rc = REACH.force; }
+        }
+      }
+      if (rc === REACH.ended) {
+        a.locks[l].state = 0;
+        a.ap.stanceEnded |= 1 << l;
+        a.ap.stanceMask &= ~(1 << l);
+        endedMask |= 1 << l;
+        if (fReach > 1e-4 && fReach < 1 - 1e-4) {
+          if (l < 2) { if (fEndArm < 0 || fReach < fEndArm) fEndArm = fReach; }
+          else { if (fEndLeg < 0 || fReach < fEndLeg) fEndLeg = fReach; }
+        }
+      }
+    }
+    // Re-sync twoGirdle springs when a moving limb ends mid-frame at 3D reach limit so low frame rates do not carry
+    // an over-clamped pre-release pitch/drop into the following frames (GK-17).
+    const dt = SC[SC_POSE_DT_REAL];
+    if (endedMask && a.moving && dt > 0 && !cc.cut) {
+      const ss = a.girdle.s;
+      const oldDropGoal = sb[12], oldPitchGoal = sb[13];
+      const pg = sb[20], pp = sb[21];
+      ss[G.drop] = sb[16]; ss[G.drop + 1] = sb[17];
+      ss[G.pitch] = sb[18]; ss[G.pitch + 1] = sb[19];
+      cc.io[FRAME.dt] = dt;
+      twoGirdle(a.girdle, cc, a.ap.stanceMask, GIRDLE_RES);
+      const newDropGoal = GIRDLE_RES[GIRDLE_OUT.dropGoal], newPitchGoal = GIRDLE_RES[GIRDLE_OUT.pitchGoal];
+      SUB_SPK[1] = HL_GIRDLE;
+      if (endedMask & 12) {
+        const fL = fEndLeg > 0 ? fEndLeg : 0.5;
+        const dAt = pg + (oldDropGoal - pg) * fL;
+        ss[G.drop] = sb[16]; ss[G.drop + 1] = sb[17];
+        SUB_SPK[0] = dAt; SUB_SPK[2] = dt * fL;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > dAt) { ss[G.drop] = dAt; ss[G.drop + 1] = 0; }
+        SUB_SPK[0] = newDropGoal; SUB_SPK[2] = dt * (1 - fL);
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > newDropGoal) { ss[G.drop] = newDropGoal; ss[G.drop + 1] = 0; }
+        sb[12] = newDropGoal;
+      } else {
+        ss[G.drop] = sb[16]; ss[G.drop + 1] = sb[17];
+        SUB_SPK[0] = oldDropGoal; SUB_SPK[2] = dt;
+        springAt(ss, G.drop, SUB_SPK);
+        if (ss[G.drop] > oldDropGoal) { ss[G.drop] = oldDropGoal; ss[G.drop + 1] = 0; }
+      }
+      if (endedMask & 3) {
+        const fA = fEndArm > 0 ? fEndArm : 0.5;
+        const pAt = pp + (oldPitchGoal - pp) * fA;
+        ss[G.pitch] = sb[18]; ss[G.pitch + 1] = sb[19];
+        SUB_SPK[0] = pAt; SUB_SPK[2] = dt * fA;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > pAt) { ss[G.pitch] = pAt; ss[G.pitch + 1] = 0; }
+        SUB_SPK[0] = newPitchGoal; SUB_SPK[2] = dt * (1 - fA);
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > newPitchGoal) { ss[G.pitch] = newPitchGoal; ss[G.pitch + 1] = 0; }
+        sb[13] = newPitchGoal;
+      } else {
+        ss[G.pitch] = sb[18]; ss[G.pitch + 1] = sb[19];
+        SUB_SPK[0] = oldPitchGoal; SUB_SPK[2] = dt;
+        springAt(ss, G.pitch, SUB_SPK);
+        if (ss[G.pitch] > oldPitchGoal) { ss[G.pitch] = oldPitchGoal; ss[G.pitch + 1] = 0; }
+      }
+    }
+  }
+  function groomSurfaceContacts(a: Anim, partner: Anim, bend: BendHint | undefined) {
+    if (a.w.groomSite < 0) return;
+    const v = a.out.v, s = a.morph.size, pq = partner.bodyQ;
+    const siteChanged = a.ap.groomPartner !== partner.id || a.ap.groomSiteN !== a.w.groomSite || !a.ap.groomValid;
+    QI[0] = -pq[0]; QI[1] = -pq[1]; QI[2] = -pq[2]; QI[3] = pq[3];
+    let changed = 0;
+    for (let side = 0; side < 2; side++) {
+      const o = K_PI_IK + side * 5;
+      if (v[o + 3] < 0.5) continue;
+      const c = side === 0 ? a.ap.groomC0 : a.ap.groomC1;
+      boneWorldAt(a.fk, a.bodyQ, at(a), side ? B.fingR2 : B.fingL2, G_P1, G_Q1);
+      boneWorldAt(a.fk, a.bodyQ, at(a), side ? B.handR : B.handL, G_P2, G_Q1);
+      if (siteChanged) {
+        ROT_IN[0] = G_P1[0] - partner.bx; ROT_IN[1] = G_P1[1] - partner.by; ROT_IN[2] = G_P1[2] - partner.bz;
+        _rotQ(QI, TVW, 0);
+        G_PT[0] = TVW[0]; G_PT[1] = TVW[1] - partner.lift; G_PT[2] = TVW[2];
+        groomContactPrims(partner.fk, partner.morph, groomPrims, G_PT, 0, c);
+      } else {
+        groomPlace(partner.fk, partner.morph, c);
+      }
+      if (Math.abs(c[GC.residual]) > 0.02) continue;
+      const hop = a.w.groomHop * s;
+      ROT_IN[0] = c[GC.px] + c[GC.nx] * hop; ROT_IN[1] = c[GC.py] + c[GC.ny] * hop + partner.lift; ROT_IN[2] = c[GC.pz] + c[GC.nz] * hop;
+      _rotQ(pq, TVW, 0);
+      INV_IN[0] = partner.bx + TVW[0] + (G_P2[0] - G_P1[0]);
+      INV_IN[1] = partner.by + TVW[1] + (G_P2[1] - G_P1[1]);
+      INV_IN[2] = partner.bz + TVW[2] + (G_P2[2] - G_P1[2]);
+      inverseBodyAt(a);
+      const j = 3 * upper[side], p = a.fk.p, rdx = TVW[0] * s - p[j], rdy = TVW[1] * s - p[j + 1], rdz = TVW[2] * s - p[j + 2];
+      const maxR = a.ca.reach[side] * 0.999;
+      if (rdx * rdx + rdy * rdy + rdz * rdz > maxR * maxR) continue;
+      v[o] = TVW[0]; v[o + 1] = TVW[1]; v[o + 2] = TVW[2];
+      changed |= 1 << side;
+    }
+    if (siteChanged) { a.ap.groomPartner = partner.id; a.ap.groomSiteN = a.w.groomSite; a.ap.groomValid = true; }
+    if (changed) solveLimbs(a.out, a.morph, a.fk, changed, bend);
+  }
+  const CLING_SAVE = new Float32Array(10);
+  function clingFurHands(a: Anim, bend: BendHint | undefined) {
+    const m = anims.get(a.carrierId);
+    if (!m || m.lastSkinFrame < 0) return;
+    const v = a.out.v, s = a.morph.size, k = a.carryBlend;
+    boneWorldAt(m.fk, m.bodyQ, at(m), K_B_HIPS, G_M0, G_Q1);
+    boneWorldAt(m.fk, m.bodyQ, at(m), K_B_CHEST, G_M1, G_Q1);
+    for (let i = 0; i < 10; i++) CLING_SAVE[i] = v[K_PI_IK + i];
+    let changed = 0;
+    const sx0 = Math.cos(a.heading), sz0 = -Math.sin(a.heading);
+    G_ARGS[3] = G_M0[0]; G_ARGS[4] = G_M0[1]; G_ARGS[5] = G_M0[2];
+    G_ARGS[6] = G_M1[0]; G_ARGS[7] = G_M1[1]; G_ARGS[8] = G_M1[2];
+    G_ARGS[9] = m.morph.size;
+    for (let side = 0; side < 2; side++) {
+      boneWorldAt(a.fk, a.bodyQ, at(a), FEET[side], G_P1, G_Q1);
+      const sign = side ? -1 : 1;
+      G_ARGS[0] = G_P1[0]; G_ARGS[1] = G_P1[1]; G_ARGS[2] = G_P1[2];
+      G_ARGS[10] = sx0 * sign; G_ARGS[11] = sz0 * sign;
+      furTargetAt(G_ARGS, FUR_OUT, 0);
+      INV_IN[0] = FUR_OUT[0]; INV_IN[1] = FUR_OUT[1]; INV_IN[2] = FUR_OUT[2];
+      inverseBodyAt(a);
+      const j = 3 * upper[side], p = a.fk.p;
+      if (_hyp3(TVW[0] * s - p[j], TVW[1] * s - p[j + 1], TVW[2] * s - p[j + 2]) > a.ca.reach[side] * 0.999) continue;
+      const o = K_PI_IK + side * 5;
+      v[o] = TVW[0]; v[o + 1] = TVW[1]; v[o + 2] = TVW[2]; v[o + 3] = k; v[o + 4] = 0;
+      changed |= 1 << side;
+    }
+    if (changed) solveLimbs(a.out, a.morph, a.fk, changed, bend);
+    for (let i = 0; i < 10; i++) v[K_PI_IK + i] = CLING_SAVE[i];
   }
 
   // --- Stage W8: the body's state and idle life (creatures/bodystate.ts, secondary.ts, creatures/idle.ts) -----------
   // Whether a Track E mechanism keeps body state the simulation can give (read once: the layer is rebuilt with the world).
   const trackE = (() => { const P = paramsOf(world); return P.energyLedger === 1 || P.rhythmSleep === 1 || P.endoStates === 1; })();
-  let stateClock = 0;   // real seconds (the frame's own elapsed time can be frozen by a harness)
-  /** Reads the animal's state into its channel targets, about once a second (staggered by slot); never per frame. */
-  function readState(a: Anim) {
-    const c = a.chimp, tg = a.tg;
-    if (c.alive) bodyChannels(c, debug.body ? debug.body(c) : trackE ? bodyStateOf(world, c) : null, world.time, tg);
-    else { tg.arousal = 0; tg.fear = 0; tg.lid = 0; tg.sleepy = 0; tg.scratch = 1; tg.yawn = 1; }   // a body keeps the belly and flanks it had
-    if (a.stateAt < 0) { const ch = a.ch; ch.belly = tg.belly; ch.flank = tg.flank; ch.lid = tg.lid; ch.arousal = tg.arousal; ch.fear = tg.fear; }
-    a.stateAt = stateClock + 0.8 + 0.4 * hash01(a.slot, 91);
-  }
   // Which idle events a stationary clip permits (a drawing rule; stylization). Everything: standing, sitting, resting
   // and perching. Feeding keeps its arm and mouth: a shift of weight or a glance. Nursing: the face and a shift. Being
   // groomed and sitting out rain: a yawn. Clinging to a trunk: a glance. A caller, once its pant-hoot is over and it
@@ -2947,105 +3988,120 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const d = (o.bx - a.bx) ** 2 + (o.by - a.by) ** 2 + (o.bz - a.bz) ** 2;
       if (d < d0) { b1 = b0; d1 = d0; b0 = o.id; d0 = d; } else if (d < d1) { b1 = o.id; d1 = d; }
     }
-    return b1 >= 0 && hash01(a.id, 700 + n) > 0.6 ? b1 : b0;
+    return b1 >= 0 && _hash01(a.id, 700 + n) > 0.6 ? b1 : b0;
   }
   /** The drawn channels ease toward the state last read; then breathing and idle life, unless switched off or dead. */
-  function stepState(a: Anim, clip: string, dt: number) {
+  function stepState(a: Anim, clip: string) {
+    const dt = SC[SC_POSE_DT_REAL];
     const ch = a.ch, tg = a.tg;
     // (A belly with an infant on it is drawn no rounder than built, and gives way about as fast as the infant settles
     // on it: bodystate.ts bellyUnder.)
-    const onBelly = (a.bears & 1) !== 0;
-    ch.belly = damp(ch.belly, bellyUnder(tg.belly, onBelly), onBelly && ch.belly > 0 ? 3 : 0.6, dt); ch.flank = damp(ch.flank, tg.flank, 0.6, dt); ch.lid = damp(ch.lid, tg.lid, 0.8, dt);
-    ch.arousal = damp(ch.arousal, tg.arousal, 1.5, dt); ch.fear = damp(ch.fear, tg.fear, 2.5, dt);
-    const idle = a.idle, was = idle.kind, face = idleFace(was, idle.t, idle.dur);
-    if (debug.idle && debug.w8 && a.chimp.alive) stepIdle(a, clip, dt);
-    else { ch.breath = 0; a.scratchK = 0; a.scrCut = -1; a.leanK = 0; a.glanceId = -1; if (idle.kind !== IDLE.none) idleCancel(idle); }
+    const onBelly = (a.ap.bears & 1) !== 0;
+    const targetBelly = onBelly && tg.belly > 0 ? 0 : tg.belly;
+    const k06 = 1 - Math.exp(-0.6 * dt);
+    ch.belly += (targetBelly - ch.belly) * (onBelly && ch.belly > 0 ? 1 - Math.exp(-3 * dt) : k06);
+    ch.flank += (tg.flank - ch.flank) * k06;
+    ch.lid += (tg.lid - ch.lid) * (1 - Math.exp(-0.8 * dt));
+    ch.arousal += (tg.arousal - ch.arousal) * (1 - Math.exp(-1.5 * dt));
+    ch.fear += (tg.fear - ch.fear) * (1 - Math.exp(-2.5 * dt));
+    const idle = a.idle, was = idle.kind;
+    let face = 0;
+    if (was === IDLE.yawn) {
+      let y0 = idle.t / 0.9; if (y0 < 0) y0 = 0; else if (y0 > 1) y0 = 1;
+      let y1 = (idle.t - (idle.dur - 0.8)) / 0.8; if (y1 < 0) y1 = 0; else if (y1 > 1) y1 = 1;
+      face = y0 * y0 * (3 - 2 * y0) * (1 - y1 * y1 * (3 - 2 * y1));
+    } else if (was === IDLE.nod) {
+      face = idleFace(was, idle.t, idle.dur);
+    }
+    if (debug.idle && debug.w8 && a.chimp.alive) stepIdle(a, clip);
+    else { ch.breath = 0; a.scratchK = 0; a.ap.scrCut = -1; a.ap.leanK = 0; a.ap.glanceId = -1; if (idle.kind !== IDLE.none) idleCancel(idle); }
     idleCut = face > 0.05 && idle.kind !== was;
   }
   /** Breathing, the idle schedule and the idle layer over the clip just written to a.cur (bound to pw). */
-  function stepIdle(a: Anim, clip: string, dtIn: number) {
+  function stepIdle(a: Anim, clip: string) {
     const c = a.chimp, ch = a.ch, tg = a.tg, idle = a.idle, v = a.cur.v;
-    const dt = Math.min(dtIn, 0.25); // an animal's first evaluation, or one long out of view, carries a long step
-    const lying = a.posture === Posture.lying, lie = lying ? lieOf(v) : 0;
-    // Breathing: each animal's own rate and phase, 0.26 to 0.36 breaths a second at rest, faster after exertion and
-    // when aroused, slower when sleepy; an animal lying down breathes deeper to the eye, the one sign of life a dozing
-    // body gives (design assumptions; no respiratory rate is in docs/research.md).
-    const hz = (0.26 + 0.1 * hash01(a.id, 51)) * (1 + 1.3 * a.exert + 0.5 * ch.arousal) * (1 - 0.25 * tg.sleepy);
-    a.breathPh = (a.breathPh + dt * hz) % 1;
-    a.breathAmp = damp(a.breathAmp, (1 + 1.2 * a.exert) * (lying && !a.moving ? 1.6 : 1), 3, dt);
-    ICTX.breath = Math.sin(a.breathPh * Math.PI * 2); ICTX.breathAmp = a.breathAmp;
-    ch.breath = ICTX.breath * a.breathAmp;
-    // What may start now. Not while the body moves, is carried or patrols; not in the last seconds before it starts a
-    // new act (the decision beat, stage W6, has the head and the body then) nor while it waits for company; not while
-    // it listens to a call (stage W10) or calls itself (second reading of stage W13: once its pant-hoot is over it only
-    // listens for an answer, Anim.hootOver); not above the rate at which a second spans minutes (drawn.ts).
+    const dtIn = SC[SC_POSE_DT_REAL], curSimRate = SC[SC_CUR_SIM_RATE];
+    const dt = dtIn < 0.25 ? dtIn : 0.25; // an animal's first evaluation, or one long out of view, carries a long step
+    const lying = a.posture === Posture.lying;
+    const hp = v[K_B_HIPS * 3], hr = v[K_B_HIPS * 3 + 2];
+    const lie = lying ? ((hr < 0 ? -hr : hr) > 1 ? 1 : hp < -1.1 ? 2 : 3) : 0;
+    // Breathing (wave C2-D idle.ts stepBreath): integrates rate from exertion, arousal, sleep and calling into P6.z.
+    const br = a.ap.breath;
+    br[BR.dt] = dt;
+    br[BR.exert] = a.ap.exert;
+    br[BR.arousal] = ch.arousal;
+    br[BR.sleepy] = tg.sleepy;
+    br[BR.lying] = lying && !a.moving ? 1 : 0;
+    br[BR.asleep] = v[K_PI_EYES] > 0.9 ? 1 : 0;
+    const calling = pctx.vocal === 'pant-hoot' && !a.ap.hootOver;
+    br[BR.call] = calling ? 1 : 0;
+    br[BR.callHz] = calling ? 2.5 : 0;
+    stepBreath(br);
+    a.ap.breathPh = br[BR.phase];
+    a.ap.breathAmp = br[BR.depth];
+    ICTX.breath = Math.sin(a.ap.breathPh * TAU); ICTX.breathAmp = a.ap.breathAmp;
+    ch.breath = br[BR.out];
     const b = a.beat, inBeat = (b.since > -Infinity && (b.phase !== Phase.none || b.waiting)) || a.intent > 0.01;
-    const still = !a.moving && a.carry === 0 && a.pCode === PatrolCode.none && !inBeat && (!pctx.vocal || (pctx.vocal === 'pant-hoot' && a.hootOver)) && curSimRate <= ABOUT_MAX_RATE
-      && !listening(fx.heard, a.slot, a.id, lastElapsed);
+    const H = fx.heard, le = SC[SC_LAST_ELAPSED];
+    const isHeard = H.id[a.slot] === a.id && H.over[a.slot] === 0 && le >= H.at[a.slot] && le < H.at[a.slot] + 2.4;
+    const still = !a.moving && a.carry === 0 && a.pCode === PatrolCode.none && !inBeat && (!pctx.vocal || (pctx.vocal === 'pant-hoot' && a.ap.hootOver)) && curSimRate <= K_ABOUT_MAX_RATE
+      && !isHeard;
     let allow = still ? idleAllow(clip) : 0;
-    // (Merge of W8 and W9.) The resting seat of a crown also stands in for acts that have no clip there (a display, a
-    // charge, a submission, a pant-grunt): those permit nothing, as their own clips do on the ground (idle.ts seatIdles;
-    // by the act the drawn body is in).
     if (allow && clip === 'perch' && !seatIdles(a.act)) allow = 0;
-    const shifts = (allow & idleBit(IDLE.shift)) !== 0 && !lying && !a.holds;
+    const shifts = (allow & (1 << 3)) !== 0 && !lying && !a.holds;
     if (allow) {
-      if (v[PI.eyes] > 0.9) allow = 0; // asleep: it only breathes (a dozing rester, eyes half shut, still scratches and yawns)
+      if (v[K_PI_EYES] > 0.9) allow = 0; // asleep: it only breathes (a dozing rester, eyes half shut, still scratches and yawns)
       else {
-        if (!shifts) allow &= ~idleBit(IDLE.shift);
-        if (a.posture !== Posture.seated) allow &= ~idleBit(IDLE.nod);
-        // A scratch needs a seated body or one lying on its side or back: on all fours and upright the arm's elbow
-        // pole (rig.ts LIMBS; it rides with the chest) stands the elbow over the back. And a free hand with nothing in
-        // the way: not holding an infant, a body or meat, not in a pair.
-        // (Merge of W8 and W9. Not a body lying along a bough in a crown: it has no hand to spare, idle.ts mayScratch.
-        // And a scratch under way lets go when the clip's pose takes that arm for a hold: armBusy, which is also asked
-        // when a scratch starts, below, and now sees the hand a perched animal keeps on its limb.)
-        if (!mayScratch(a.posture, lie, a.elevated > 0.5) || a.holds || a.paired || (c.carryingDeadId ?? -1) >= 0 || c.carryingMeat > 0.05) allow &= ~idleBit(IDLE.scratch);
-        else if (idle.kind === IDLE.scratch && armBusy(a.cur, idle.side)) allow &= ~idleBit(IDLE.scratch);
+        if (!shifts) allow &= ~(1 << 3);
+        if (a.posture !== Posture.seated) allow &= ~(1 << 5);
+        if (!mayScratch(a.posture, lie, a.elevated > 0.5) || a.holds || a.paired || (c.carryingDeadId ?? -1) >= 0 || c.carryingMeat > 0.05) allow &= ~(1 << 1);
+        else if (idle.kind === 1 && armBusy(a.cur, idle.side)) allow &= ~(1 << 1);
       }
-      // (Merge of W8 and W9.) Nothing starts on a body that is still sliding to its seat in a crown (joining a partner's
-      // bough, going back to its own limb, lying down along one): the slide is not in a.moving, which reads the
-      // simulated path. An event under way goes on, and a held lean stays (`shifts` above).
-      if (a.glide > SEAT_SETTLED_M && idle.kind === IDLE.none) allow = 0;
+      if (a.cr.glide > SEAT_SETTLED_M && idle.kind === 0) allow = 0;
     }
     const forced = debug.idleForce;
+    const rRaw = Math.sqrt((curSimRate > 0 ? curSimRate : 0) / 4);
+    const rate = rRaw < 1 ? 1 : rRaw > 3 ? 3 : rRaw;
     let started = false;
-    if (forced && idle.kind === IDLE.none && (allow & idleBit(forced.kind))) {
-      idle.kind = forced.kind; idle.t = 0; idle.dur = forced.kind === IDLE.shift ? 1.4 : 3; idle.site = forced.site ?? 0; idle.side = forced.side ?? 0; idle.n++;
-      if (forced.kind === IDLE.shift) { idle.leanFrom = idle.lean; idle.lean = idle.lean > 0 ? -1 : 1; }
+    if (forced && idle.kind === 0 && (allow & (1 << forced.kind))) {
+      idle.kind = forced.kind; idle.t = 0; idle.dur = forced.kind === 3 ? 1.4 : 3; idle.site = forced.site ?? 0; idle.side = forced.side ?? 0; idle.n++;
+      if (forced.kind === 3) { idle.leanFrom = idle.lean; idle.lean = idle.lean > 0 ? -1 : 1; }
       started = true;
-    } else started = idleStep(idle, a.id, dt, idleRate(curSimRate), allow, tg.scratch, tg.yawn, tg.lid > 0.2 ? 1 : 0);
-    // (Stage W11: a glance with nobody within reach uses up its turn, secondary.ts idleSpend. Cancelled, the turn was
-    // drawn again 2 s later, and an animal alone was busier than one in a party.)
-    if (started && idle.kind === IDLE.glance) { a.glanceId = neighbourOf(a, idle.n); if (a.glanceId < 0) idleSpend(idle, a.id, idleRate(curSimRate), tg.scratch, tg.yawn, tg.lid > 0.2 ? 1 : 0); }
-    if (started && idle.kind === IDLE.scratch) {
-      // The hand: the arm on top for an animal on its side, the one that rests on the belly for one on its back
-      // (poses.ts lieBack), else the side drawn by hash unless that arm holds on overhead or holds something.
-      if (lie === Lie.side) idle.side = v[B.hips * 3 + 2] > 0 ? 0 : 1;
-      else if (lie === Lie.supine) idle.side = 1;
+    } else {
+      G_ARGS[0] = dt; G_ARGS[1] = rate; G_ARGS[2] = tg.scratch; G_ARGS[3] = tg.yawn; G_ARGS[4] = tg.lid > 0.2 ? 1 : 0;
+      started = idleStepAt(idle, a.id, allow, G_ARGS);
+    }
+    if (started && idle.kind === 4) { a.ap.glanceId = neighbourOf(a, idle.n); if (a.ap.glanceId < 0) idleSpend(idle, a.id, rate, tg.scratch, tg.yawn, tg.lid > 0.2 ? 1 : 0); }
+    if (started && idle.kind === 1) {
+      if (lie === 1) idle.side = v[K_B_HIPS * 3 + 2] > 0 ? 0 : 1;
+      else if (lie === 2) idle.side = 1;
       else if (armBusy(a.cur, idle.side)) idle.side = idle.side ? 0 : 1;
       if (armBusy(a.cur, idle.side)) idleCancel(idle);
-      // The place: the front of the belly for an animal on its back, flank or thigh for one on its side.
-      else if (lie === Lie.supine) idle.site = SCRATCH_BELLY;
-      else if (lie === Lie.side && idle.site === SCRATCH.head) idle.site = SCRATCH.flank;
+      else if (lie === 2) idle.site = SCRATCH_BELLY;
+      else if (lie === 1 && idle.site === 2) idle.site = 0;
     }
-    if (idle.kind !== IDLE.glance) a.glanceId = -1;
-    // The reach follows the scratch's own curve while it runs. Stage W11: when the schedule drops it (the animal moves
-    // off, a call arrives, a new act is announced) the reach it had lets go along the curve a finished scratch ends on
-    // (idle.ts scratchRelease), quicker on a body that has started to move. A scratch that ended by itself has next to
-    // nothing left to let go. (Before, the reach was pulled to 0 at 14 a second: 55 cm of wrist in a fifth of a second.)
-    if (idle.kind === IDLE.scratch) { a.scrSite = idle.site; a.scrSide = idle.side; a.scrT = idle.t; a.scrCut = -1; a.scratchK = damp(a.scratchK, scratchReach(idle.t, idle.dur), 14, dt); }
-    else if (a.scratchK > 0) {
-      if (a.scrCut < 0) { a.scrCut = 0; a.scrFrom = a.scratchK; }
-      a.scrCut += dt; a.scrT += dt;
-      a.scratchK = scratchRelease(a.scrFrom, a.scrCut, a.moving ? SCRATCH_CUT_MOVING_S : SCRATCH_CUT_S);
-      if (a.scratchK < 1e-3) { a.scratchK = 0; a.scrCut = -1; }
+    if (idle.kind !== 4) a.ap.glanceId = -1;
+    if (idle.kind === 1) {
+      a.ap.scrSite = idle.site; a.ap.scrSide = idle.side; a.ap.scrT = idle.t; a.ap.scrCut = -1;
+      let u0 = idle.t / 0.45; if (u0 < 0) u0 = 0; else if (u0 > 1) u0 = 1;
+      let u1 = (idle.t - (idle.dur - 0.5)) / 0.5; if (u1 < 0) u1 = 0; else if (u1 > 1) u1 = 1;
+      const goal = u0 * u0 * (3 - 2 * u0) * (1 - u1 * u1 * (3 - 2 * u1));
+      a.scratchK += (goal - a.scratchK) * (1 - Math.exp(-14 * dt));
+    } else if (a.scratchK > 0) {
+      if (a.ap.scrCut < 0) { a.ap.scrCut = 0; a.ap.scrFrom = a.scratchK; }
+      a.ap.scrCut += dt; a.ap.scrT += dt;
+      const over = a.moving ? SCRATCH_CUT_MOVING_S : SCRATCH_CUT_S;
+      let u0 = a.ap.scrCut / over; if (u0 < 0) u0 = 0; else if (u0 > 1) u0 = 1;
+      a.scratchK = a.ap.scrFrom * (1 - u0 * u0 * (3 - 2 * u0));
+      if (a.scratchK < 1e-3) { a.scratchK = 0; a.ap.scrCut = -1; }
     }
-    a.leanK = damp(a.leanK, shifts || idle.kind === IDLE.shift ? idleLean(idle) : 0, 6, dt);
-    if (Math.abs(a.leanK) < 1e-4) a.leanK = 0;
-    ICTX.kind = idle.kind; ICTX.t = idle.t; ICTX.dur = idle.dur; ICTX.lean = a.leanK;
-    // (The body's part of a scratch that is letting go: its own place and side, not those of whatever the schedule holds now.)
-    const letting = idle.kind !== IDLE.scratch && a.scratchK > 0;
-    ICTX.site = letting ? a.scrSite : idle.site; ICTX.side = letting ? a.scrSide : idle.side; ICTX.letGo = letting ? a.scratchK : 0; ICTX.letT = a.scrT;
+    let leanGoal = 0;
+    if (shifts || idle.kind === 3) { idleLeanAt(idle, G_ARGS, 0); leanGoal = G_ARGS[0]; }
+    a.ap.leanK += (leanGoal - a.ap.leanK) * (1 - Math.exp(-6 * dt));
+    if (a.ap.leanK > -1e-4 && a.ap.leanK < 1e-4) a.ap.leanK = 0;
+    ICTX.kind = idle.kind; ICTX.t = idle.t; ICTX.dur = idle.dur; ICTX.lean = a.ap.leanK;
+    const letting = idle.kind !== 1 && a.scratchK > 0;
+    ICTX.site = letting ? a.ap.scrSite : idle.site; ICTX.side = letting ? a.ap.scrSide : idle.side; ICTX.letGo = letting ? a.scratchK : 0; ICTX.letT = a.ap.scrT;
     idleOverlay(a.w, a.posture, ICTX);
   }
 
@@ -3054,258 +4110,366 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const dc = debug.w8 ? debug.channels : undefined;
     return (dc !== undefined && (dc.only === undefined || dc.only === a.id) ? dc.coat : undefined) ?? a.bristle;
   }
-  function writeParams(a: Anim, elapsed: number) {
-    const d = mats.data, row = a.slot * ROW_TEXELS;
-    const p0 = (row + ROW.P0) * 4, p1 = (row + ROW.P1) * 4, p2 = (row + ROW.P2) * 4, p3 = (row + ROW.P3) * 4, p4 = (row + ROW.P4) * 4, p5 = (row + ROW.P5) * 4, p6 = (row + ROW.P6) * 4;
+  function writeParams(a: Anim) {
+    const d = mats.data, row = a.slot * K_ROW_TEXELS;
+    const p0 = (row + K_ROW_P0) * 4, p1 = (row + K_ROW_P1) * 4, p2 = (row + K_ROW_P2) * 4, p3 = (row + K_ROW_P3) * 4, p4 = (row + K_ROW_P4) * 4, p5 = (row + K_ROW_P5) * 4, p6 = (row + K_ROW_P6) * 4;
     const c = a.chimp;
-    d[p0] = a.fur[0]; d[p0 + 1] = a.fur[1]; d[p0 + 2] = a.fur[2]; d[p0 + 3] = a.gray;
+    d[p0] = a.ap.fur[0]; d[p0 + 1] = a.ap.fur[1]; d[p0 + 2] = a.ap.fur[2]; d[p0 + 3] = a.ap.gray;
     // P1.a packs mottle (fraction, <1) and the grin (integer steps of 1/15).
-    d[p1] = a.skin[0]; d[p1 + 1] = a.skin[1]; d[p1 + 2] = a.skin[2]; d[p1 + 3] = Math.min(0.99, a.mottle) + Math.round(a.grin * 15);
-    const swell = c.sex === 'female' ? clamp(c.swelling ?? 0, 0, 1) : 0;
+    d[p1] = a.ap.skin[0]; d[p1 + 1] = a.ap.skin[1]; d[p1 + 2] = a.ap.skin[2]; d[p1 + 3] = Math.min(0.99, a.ap.mottle) + Math.round(a.grin * 15);
+    const sw0 = c.sex === 'female' ? (c.swelling ?? 0) : 0;
+    const swell = sw0 < 0 ? 0 : sw0 > 1 ? 1 : sw0;
     // Stage W8. P2.x: the coat, −1 sleek .. 0 as built .. 1 on end, and up to COAT_FAR_GAIN times more on an animal
     // that is small on screen (material.ts). The harness can hold the drawn values (debug.channels).
     const w8 = debug.w8, dc = w8 ? debug.channels : undefined, held = dc !== undefined && (dc.only === undefined || dc.only === a.id) ? dc : undefined, ch = a.ch;
-    const coat = coatNear(a), lid = w8 ? held?.lid ?? ch.lid : 0;
-    d[p2] = w8 && coat > 0 ? coat * (1 + COAT_FAR_GAIN * (1 - smoothstep(40, 140, a.px))) : coat;
-    d[p2 + 1] = swell > 0.01 ? swell : -a.tuft; d[p2 + 2] = a.beard; d[p2 + 3] = a.bald;
-    // A sleepy animal blinks slowly (W8; stylization). With the lid at 0 the blink is what it was.
-    const blink = debug.blink ? blinkAt(a.blink, a.id, elapsed, 0.13 + (BLINK_SLOW - 0.13) * Math.min(1, lid / LID_MAX)) : 0;
-    d[p3] = a.dim; d[p3 + 1] = a.mouth; d[p3 + 2] = Math.max(a.out.v[PI.eyes], blink); d[p3 + 3] = a.fade;
+    const coat = (held !== undefined && held.coat !== undefined ? held.coat : a.bristle), lid = w8 ? (held !== undefined && held.lid !== undefined ? held.lid : ch.lid) : 0;
+    if (w8 && coat > 0) {
+      let pt = (a.px - 40) / 100; if (pt < 0) pt = 0; else if (pt > 1) pt = 1;
+      d[p2] = coat * (1 + COAT_FAR_GAIN * (1 - pt * pt * (3 - 2 * pt)));
+    } else d[p2] = coat;
+    d[p2 + 1] = swell > 0.01 ? swell : -a.ap.tuft; d[p2 + 2] = a.ap.beard; d[p2 + 3] = a.ap.bald;
+    // A sleepy animal blinks slowly (W8); large gaze saccades trigger a blink (C2-D, GK-15).
+    let schedBlink = 0;
+    if (debug.blink) {
+      G_ARGS[0] = SC[SC_NOW];
+      const lr = lid / K_LID_MAX;
+      G_ARGS[1] = 0.13 + (K_BLINK_SLOW - 0.13) * (lr < 1 ? lr : 1);
+      blinkAtArr(a.blink, a.id, G_ARGS);
+      schedBlink = G_ARGS[2];
+    }
+    const sacBlink = debug.blink ? a.gaze.eyes[GE.blink] : 0;
+    const blink = schedBlink > sacBlink ? schedBlink : sacBlink;
+    d[p3] = a.dim; d[p3 + 1] = a.mouth; d[p3 + 2] = a.out.v[K_PI_EYES] > blink ? a.out.v[K_PI_EYES] : blink; d[p3 + 3] = a.fade;
     // P4: iris offset (yaw, pitch in radians, head frame), brow raise (−1 lowered .. 1 raised), lip press.
-    d[p4] = a.eye[0].x; d[p4 + 1] = a.eye[1].x; d[p4 + 2] = a.out.v[PI.brow]; d[p4 + 3] = a.out.v[PI.press];
+    d[p4] = a.eye[0].x; d[p4 + 1] = a.eye[1].x; d[p4 + 2] = a.out.v[K_PI_BROW]; d[p4 + 3] = a.out.v[K_PI_PRESS];
     // P5.x: palms and soles darken from juvenility to adulthood (pale in infants).
-    d[p5] = smoothstep(4, 14, c.age ?? 20);
+    const age = c.age ?? 20;
+    let a0 = (age - 4) / 10; if (a0 < 0) a0 = 0; else if (a0 > 1) a0 = 1;
+    d[p5] = a0 * a0 * (3 - 2 * a0);
     // P5.y: the iris of the young is drawn up to 22% wider and a third darker, easing out between 3 and 11 years, so
     // an infant's eye reads large and dark in its pale face (stylization: no measured ratio; W3).
-    d[p5 + 1] = 0.22 * (1 - smoothstep(3, 11, c.age ?? 20));
+    let a1 = (age - 3) / 8; if (a1 < 0) a1 = 0; else if (a1 > 1) a1 = 1;
+    d[p5 + 1] = 0.22 * (1 - a1 * a1 * (3 - 2 * a1));
     // Stage W8. P5.z: the upper lid's droop (sleepiness). P6: belly, flank and the signed breath. P6.w links the coat
     // to a groomer's palms after all poses finish.
     d[p5 + 2] = lid;
-    writeCover(d, a.slot, a.out);
-    d[p6] = w8 ? held?.belly ?? ch.belly : 0; d[p6 + 1] = w8 ? held?.flank ?? ch.flank : 0; d[p6 + 2] = w8 ? ch.breath : 0;
+    d[p5 + 3] = a.out.v[K_PI_COVER];
+    d[p6] = w8 ? (held !== undefined && held.belly !== undefined ? held.belly : ch.belly) : 0;
+    d[p6 + 1] = w8 ? (held !== undefined && held.flank !== undefined ? held.flank : ch.flank) : 0;
+    writeBreathAt(d, a.slot, a.ap.breath, w8);
     d[p6 + 3] = 0;
+    // Wave C2-D: per-eye gaze (P11) and pupils (P12.xy).
+    writeGaze(d, a.slot, a.gaze.eyes);
   }
 
   function linkPalms(a: Anim, partner: Anim) {
-    if (a.clip !== 'groom' || a.partnerId !== partner.id || !groomTargets[a.slot].size || a.cues.rain.active || a.fade > 0.5) return;
-    const i = (partner.slot * ROW_TEXELS + ROW.P6) * 4 + 3, p7 = (partner.slot * ROW_TEXELS + ROW.P7) * 4;
+    if (a.clip !== 'groom' || a.partnerId !== partner.id || !groomMeta[a.slot * 4 + 3] || a.cues.rain.active || a.fade > 0.5) return;
+    const i = (partner.slot * K_ROW_TEXELS + K_ROW_P6) * 4 + 3, p7 = (partner.slot * K_ROW_TEXELS + ROW.P7) * 4;
     // When two groomers share a receiver, one pair of hands drives its sheen.
     const slot = mats.data[i] - 1;
     if (slot >= 0 && a.id >= proxies[slot].id) return;
     mats.data[i] = a.slot + 1;
     // P7 follows the last evaluated pose, including when a small animal skips FK.
-    quat.rot(mats.data, p7, a.bodyQ, 0, a.w.combX, a.w.combY, 0);
+    ROT_IN[0] = a.w.combX; ROT_IN[1] = a.w.combY; ROT_IN[2] = 0;
+    _rotQ(a.bodyQ, mats.data, p7);
     mats.data[p7 + 3] = a.w.hold;
   }
 
-  // Body frame from heading and terrain slope (quadrupeds align more than sitters).
-  function bodyFrame(a: Anim, x: number, z: number, y: number, align: number) {
-    const e = 0.45 * a.morph.size;
-    const hF = ctx.groundHeight(x + Math.sin(a.heading) * e, z + Math.cos(a.heading) * e);
-    const hB = ctx.groundHeight(x - Math.sin(a.heading) * e, z - Math.cos(a.heading) * e);
-    const hL = ctx.groundHeight(x + Math.cos(a.heading) * e * 0.6, z - Math.sin(a.heading) * e * 0.6);
-    const hR = ctx.groundHeight(x - Math.cos(a.heading) * e * 0.6, z + Math.sin(a.heading) * e * 0.6);
-    const pitch = clamp(Math.atan2(hB - hF, 2 * e), -0.45, 0.45) * align;
-    const roll = clamp(Math.atan2(hL - hR, 1.2 * e), -0.35, 0.35) * align;
+  // Body frame from heading and support plane (or flat heading when align === 0, e.g. in a tree).
+  function bodyFrameAt(a: Anim) {
+    let pitch = 0, roll = 0;
+    if (BF_IN[3] > 0) {
+      pitch = a.planePitch + a.ap.accelState[0];
+      roll = a.planeRoll - a.bank;
+    }
     // Positive Z tilts the back toward −X (the animal's right): toward the lower side when the left is higher,
-    // and toward the inside of a turn for bank (> 0 turning left).
-    E.set(pitch, a.heading, roll - a.bank, 'YXZ');
-    Q.setFromEuler(E);
-    a.bodyQ[0] = Q.x; a.bodyQ[1] = Q.y; a.bodyQ[2] = Q.z; a.bodyQ[3] = Q.w;
-    a.bx = x; a.by = y; a.bz = z;
+    // and toward the inside of a turn for bank (> 0 turning left). Direct YXZ Euler→quat avoids Three.js float boxing (GP-1).
+    const c1 = Math.cos(pitch * 0.5), s1 = Math.sin(pitch * 0.5);
+    const c2 = Math.cos(a.heading * 0.5), s2 = Math.sin(a.heading * 0.5);
+    const c3 = Math.cos(roll * 0.5), s3 = Math.sin(roll * 0.5);
+    a.bodyQ[0] = s1 * c2 * c3 + c1 * s2 * s3;
+    a.bodyQ[1] = c1 * s2 * c3 - s1 * c2 * s3;
+    a.bodyQ[2] = c1 * c2 * s3 - s1 * s2 * c3;
+    a.bodyQ[3] = c1 * c2 * c3 + s1 * s2 * s3;
+    a.bx = BF_IN[0]; a.by = BF_IN[2]; a.bz = BF_IN[1];
   }
 
-  function placeGrounded(a: Anim) {
-    const c = a.chimp;
+  const ELEV_EASE = 1 - Math.exp(-4 / 30);
+  const SURF_PT = new Float64Array(3);
+  function placeElevated(a: Anim) {
     const h = a.y;
+    const curDt = SC[SC_CUR_DT], curSimRate = SC[SC_CUR_SIM_RATE];
+    const c = a.chimp;
     let x = a.x, z = a.z;
-    a.climbTree = -1;
-    a.glide = 0;   // (merge of W8 and W9: set below while the drawn seat eases to its place)
     const wasUp = a.elevated > 0.5;
-    a.elevated = damp(a.elevated, h > 0.3 ? 1 : 0, 4, 1 / 30);
-    a.onBranch = false;
-    if (h > 0.3) {
-      const tree = treeFor(a);
-      const g = tree ? ctx.groundHeight(tree.position[0], tree.position[2]) : ctx.groundHeight(x, z);
-      let y = g + h, fx = NaN, fy = 0, fz = 0;
-      // Stage W6, a real climb down (and up): whenever the drawn path of an animal in a tree goes up or down faster
-      // than a shuffle, whatever its act, it is on the trunk in the climb cycle (chooseClip), not seated on its branch
-      // until it drops to the ground. trunkK eases the body between its branch and the bark (a short clamber; the
-      // rate is a stylization); an animal coming up from the ground is on the bark at once.
-      const climbAct = c.action === 'climb', vy = Math.abs(a.track.vy) / 3600;
-      a.onTrunk = !!tree && !climbAct && a.carry === 0 && trunkBound(vy, a.onTrunk, PATH_MOVING_MPS);
-      a.trunkK = a.onTrunk && !wasUp && a.trunkK < 0.5 ? 1 : damp(a.trunkK, a.onTrunk ? 1 : 0, 5, curDt);
-      // (W6: in the nest once the drawn body is in the nest act, not while it is still on its way to the nest tree.)
-      // The place is remembered: the simulation clears Chimp.nest the moment the animal decides to leave, two ticks
-      // before its drawn body does, and it would be lifted out of its nest onto a branch for that long.
-      let inNest = false;
-      if (a.act === 'nest') {
-        if (c.action === 'nest') {
-          // Stage W9: the simulation publishes Chimp.nest when the nest is finished; while the animal builds, the nest
-          // is where it is (it does not move until it is done), in the tree its act names. So the builder sits at its
-          // nest place from the start (it used to build on its branch and jump into the finished nest), and the nest
-          // grows under it (nests.ts build). Only once the drawn body is in the nest act: on its way there the act is
-          // 'travel' (stage W6) and this is not reached.
-          const site = c.nest ? c.nest.treeId : a.nestK < 1 && treeById.has(c.targetId) ? c.targetId : -1;
-          const spot = site >= 0 ? nests.spotFor(site, c.nest ? c.nest.position : c.position, a.id, V2) : false;
-          a.nestOk = spot; if (spot) { a.nestX = V2.x; a.nestY = V2.y + 0.12 * a.morph.size; a.nestZ = V2.z; }
-          if (spot && (a.nestK < 1 || a.clip === 'sleep')) nests.build(a.id, site, c.nest ? c.nest.position : c.position, a.nestK, world.time);
-        }
-        // (The remembered place only while the drawn body is at it: REMEMBERED_TREE_M.)
-        inNest = a.nestOk && (c.action === 'nest' || hyp2(a.nestX - a.x, a.nestZ - a.z) < REMEMBERED_TREE_M);
-      } else { a.nestOk = false; a.nestK = 1; } // (nestK: a build given up is not carried into the next nest)
-      if (tree) {
-        const r0 = trunkRadius(tree);
-        let dx = x - tree.position[0], dz = z - tree.position[2];
-        let dl = hyp2(dx, dz);
-        if (dl < 0.05) { const ang = hash01(a.id, 41) * Math.PI * 2; dx = Math.sin(ang); dz = Math.cos(ang); dl = 1; }
-        let crownTop = Infinity;
-        if (climbAct) {
-          if (ctx.treeAnchor(tree.id, anchor)) crownTop = anchor.y + 1.5;
-          // Hug the trunk, facing it; the rig climbs toward +Z. The rendered trunk (vegetation.trunkAt) gives the
-          // axis and bark radius at the chest, so the hands sit on the bark instead of beside it.
-          y = Math.min(y, crownTop);
-          const hasTrunk = trunkPoint(tree, y + 0.8 * a.morph.size, T4);
-          const r = (hasTrunk ? T4.w : r0) + 0.15 * a.morph.size;
-          const ax = hasTrunk ? T4.x : tree.position[0], az = hasTrunk ? T4.z : tree.position[2];
-          x = ax + dx / dl * r; z = az + dz / dl * r;
-          a.heading = Math.atan2(-dx, -dz);
-          a.climbTree = tree.id;
-          a.seated = false;
-          if (inNest) { x = a.nestX; y = a.nestY; z = a.nestZ; }
-        } else {
-          // Its own place in the crown (ownSeat: a limb the environment draws, else out from the crown anchor), or,
-          // stage W9, its place on a bough laid by layoutCrowns (a pair or chain, or lying along it; no stick of its own).
-          if (a.ownFrame !== frameNo || a.branch.tree !== tree.id) ownSeat(a, tree, x, z, y);
-          x = a.ownX; y = a.ownY; z = a.ownZ; a.onBranch = a.ownLimb; crownTop = a.ownTop; perchYaw = a.ownYaw;
-          if (a.seatHost >= 0) { x = a.seatX; y = a.seatY; z = a.seatZ; a.onBranch = true; }
-          // Its nest place is a seat like any other (W9: the body eases into it and off the trunk; it used to be put
-          // there in one frame once the clamber from the trunk was half done).
-          if (inNest) { x = a.nestX; y = a.nestY; z = a.nestZ; }
-          fx = x; fy = y; fz = z;   // (W11: the place it is bound for, before any easing)
-          // Stage W9: the drawn seat eases to its place (as partners slide into place on the ground, a little slower and
-          // never faster than perch.ts clamberSpeed), so an animal joining a partner's bough or lying down along one
-          // moves there instead of jumping. A relocation or a first frame in the crown is drawn at once. A seat that
-          // does not move (every animal resting or feeding alone on a limb) is exactly where it was before this stage.
-          // Drawn at once too, as before this stage: when the forest window gave or took this tree's limbs this frame
-          // (ownCut; eased, every animal of a crown rose 3 to 5 m through it for three seconds after the camera
-          // arrived), and in time-lapse (above ABOUT_MAX_RATE, stage W6's limit: at 10 min/s pairs form and part
-          // several times a second, and eased bodies were away from their seats 41% of the time, 80% at 1 h/s).
-          // (Stage W11: a place more than 6 m away was drawn at once too: an animal whose pairing ended was filmed
-          // jumping 7.8 m across its crown. It now moves there like any other, at a clamber's speed; only a place
-          // further off than any crown is wide, CROWN_JUMP_M, is still drawn at once.)
-          if (!a.seated || a.track.jumped || a.ownCut === frameNo || curSimRate > ABOUT_MAX_RATE || hyp2(hyp2(x - a.sx, z - a.sz), y - a.sy) > CROWN_JUMP_M) { a.sx = x; a.sy = y; a.sz = z; }
-          else if (a.sx !== x || a.sy !== y || a.sz !== z) {
-            const ex = x - a.sx, ey = y - a.sy, ez = z - a.sz, el = hyp2(hyp2(ex, ez), ey);
-            const k = Math.min(1 - Math.exp(-2.5 * curDt), el > 1e-6 ? clamberSpeed(curSimRate) * curDt / el : 1);
-            if (el < 2e-3) { a.sx = x; a.sy = y; a.sz = z; } else { a.sx += ex * k; a.sy += ey * k; a.sz += ez * k; a.glide = el * (1 - k); }
-          }
-          a.seated = true; x = a.sx; y = a.sy; z = a.sz;
-        }
-        if (a.trunkK > 1e-3 && !climbAct) {
-          // The point on the bark at the height the simulation has the animal (the same placement as the climb act),
-          // meeting the ground point over the last metre so the landing is not a jump.
-          const yT = Math.min(g + h, crownTop), hasTrunk = trunkPoint(tree, yT + 0.8 * a.morph.size, T4);
-          const r = (hasTrunk ? T4.w : r0) + 0.15 * a.morph.size, low = 1 - smoothstep(0.3, 1.0, h);
-          const tx = (hasTrunk ? T4.x : tree.position[0]) + dx / dl * r, tz = (hasTrunk ? T4.z : tree.position[2]) + dz / dl * r;
-          const px = tx + (a.x - tx) * low, pz = tz + (a.z - tz) * low, py = yT + (ctx.groundHeight(a.x, a.z) + h - yT) * low;
-          // (Stage W11: over that last metre the body is on the bark-to-ground blend whatever trunkK says: a path that
-          // slows before it lands lets trunkK go, and the body must not start back toward its seat in the crown, nor be
-          // drawn clambering there, for its last frames in the tree.)
-          const k = Math.max(smoothstep(0, 1, a.trunkK), low);
-          x += (px - x) * k; z += (pz - z) * k; y += (py - y) * k;
-          if (a.onTrunk || low > 0) { fx = px; fy = py; fz = pz; }   // (bound for the bark)
-          // (Second reading: not while it clambers. It then faces along its way, which ends at the bark; turned to
-          // the trunk as well, its heading had two targets and trembled when frame times were uneven.)
-          if (k > 0.5) { a.onBranch = false; a.climbTree = tree.id; if (!a.clamber) a.heading = dampAngle(a.heading, Math.atan2(-dx, -dz), 8, curDt); }
-        }
-        // Perched animals face roughly outward along their branch.
-        // (W6: in the decision beat it turns on its branch toward what it chose, so the head can reach it.)
-        // (W9: paired or lying on a bough it faces its partner, or along the bough: seatFace, set by layoutCrowns.)
-        else if (!climbAct && a.speed < 0.3 * a.morph.size) {
-          // (Second reading of stage W11: not a body that clambers. Its heading is its line of travel, set once in
-          // layoutCrowns; turned to its goal as well it had two targets again: 41 reversals in 96 frames, filmed.)
-          const turned = !a.clamber && a.way === Way.soon && a.beat.phase >= Phase.look && beatGoal(a, Gaze.goal);
-          // (W9: building a nest it turns a step at a time, pulling branches in from all round; it settles as it lies
-          // down. W11: that turn is in seatFace, set by layoutCrowns; the last term only serves a frame without one.)
-          // (Stage W13: an animal in its nest is turned by updateMotion alone, under the limit of perch.ts NEST_TURN_MAX.)
-          if (!a.nestSlew && (turned || !a.branch.valid || a.seatFace !== a.branch.yaw)) a.heading = dampAngle(a.heading, turned ? Math.atan2(GOAL[0] - x, GOAL[2] - z) : Number.isFinite(a.seatFace) ? a.seatFace : perchYaw + (hash01(a.id, 45) - 0.5) * 1.2 + (a.act === 'nest' ? a.nt.h : 0), 3, 1 / 30);
-        }
-      } else { a.seated = false; if (inNest) { x = a.nestX; y = a.nestY; z = a.nestZ; } }
-      // Stage W11: however the place above came about (a seat, the nest, the blend with the trunk, the trunk itself),
-      // the drawn body goes there no faster than a clamber, plus what its own drawn path moved in this frame
-      // (perch.ts crownStep). The blend between a seat and the bark runs its course in half a second whatever the
-      // distance: with a seat 4 m from the trunk that moved the body 0.6 to 0.8 m in a frame. Drawn at once, as the
-      // seat is: a first frame in a tree, a relocation, the frame the forest window gives or takes the tree's limbs,
-      // time-lapse, and a place further off than a crown is wide. A body that is at its place is exactly there.
-      // Stage W14: whether this frame follows on from the last in the tree (as the clamber's own step test reads it).
-      let steady = false;
-      {
-        const tr = a.track;
-        let sx = 0, sy = 0, sz = 0;
-        steady = a.cFrame === frameNo - 1 && !tr.jumped && a.ownCut !== frameNo && curSimRate <= ABOUT_MAX_RATE;
-        if (steady) {
-          const dx = x - a.cx, dy = y - a.cy, dz = z - a.cz, d = hyp2(hyp2(dx, dz), dy);
-          if (d > 1e-6 && d <= CROWN_JUMP_M) {
-            const k = crownStep(d, curDt, curSimRate, hyp2(hyp2(tr.x - a.qx, tr.z - a.qz), tr.y - a.qy));
-            if (k < 1) { x = a.cx + dx * k; y = a.cy + dy * k; z = a.cz + dz * k; }
-            sx = x - a.cx; sy = y - a.cy; sz = z - a.cz;
-          }
-        }
-        a.cx = x; a.cy = y; a.cz = z; a.cFrame = frameNo; a.qx = tr.x; a.qy = tr.y; a.qz = tr.z;
-        // How far the drawn body is from the place it is bound for (its seat or nest, or the bark while its path goes up
-        // or down), not from wherever the blend between the two stands this frame: a body leaving a far seat for the
-        // trunk clambers from its first frame, and is not drawn in the trunk's climbing cycle metres from the bark.
-        const left = Number.isNaN(fx) ? 0 : hyp2(hyp2(fx - x, fz - z), fy - y);
-        a.glide = left;
-        // More than a metre to go: it clambers (chooseClip), turned along its line of travel and pitched with it.
-        const was = a.clamber, step = hyp2(hyp2(sx, sz), sy);
-        a.clamber = a.carry === 0 && c.alive && clambering(was, left, curSimRate);
-        if (a.clamber) {
-          a.clamberD += step;
-          if (curDt > 0) a.clamberV = was ? damp(a.clamberV, step / curDt, 10, curDt) : step / curDt;
-          if (step > 1e-4) {
-            const yaw = Math.atan2(sx, sz), pitch = -clamp(Math.atan2(sy, hyp2(sx, sz)), -0.9, 0.9);
-            a.clamberYaw = was ? dampAngle(a.clamberYaw, yaw, 8, curDt) : yaw; a.clamberPitch = was ? damp(a.clamberPitch, pitch, 6, curDt) : pitch;
-          } else if (!was) { a.clamberYaw = a.heading; a.clamberPitch = 0; }
-          if (a.nestSlew) {
-            // On the first clamber frame motion already turned it; subsequent frames turn only here.
-            if (was) a.heading = slewHeading(a.hs, a.heading, a.clamberYaw, curDt);
-          } else a.heading = dampAngle(a.heading, a.clamberYaw, 8, curDt);
-          a.onBranch = true;   // (no stick of its own under a body on the move)
-        } else { a.clamberV = 0; a.clamberD = 0; }
-        a.clamberK = a.clamber || a.clamberK > 1e-3 ? damp(a.clamberK, a.clamber ? 1 : 0, 8, curDt) : 0;
+    a.elevated += (1 - a.elevated) * ELEV_EASE;
+    a.cr.waterY = -Infinity;
+    const tree = treeFor(a);
+    let g = 0, cachedTop = Infinity;
+    if (tree) {
+      const ca = a.ca;
+      if (ca.treeGId !== tree.id || ca.treeVer !== treesVer) {
+        const gy0 = treeGroundY.get(tree.id);
+        ca.treeGY = gy0 !== undefined ? gy0 : ctx.groundHeight(tree.position[0], tree.position[2]);
+        ca.treeTopY = ctx.treeAnchor(tree.id, anchor) ? anchor.y + 1.5 : Infinity;
+        ca.treeGId = tree.id; ca.treeVer = treesVer;
       }
-      // Stage W14 (perch.ts crownTurn): whatever turned it this frame (the clamber's line of travel, the seat's facing,
-      // the bark), a body in a crown turns no faster than a turn is read. Not on a frame drawn at once (a first frame in
-      // the tree, a relocation, a window change, time-lapse) and not in a nest, which has its own lower limit.
-      const alignBranch = a.ownFrame === frameNo && a.branch.valid && a.onBranch && a.seatHost < 0 && !a.paired && !a.lies && !a.nestSlew &&
-        a.act !== 'nest' && !(a.way === Way.soon && a.beat.phase >= Phase.look) ? 1 - smoothstep(0, 0.30, a.glide) : 0;
-      if (alignBranch) {
-        const target = dampAngle(steady ? a.crownH : a.heading, a.branch.yaw, 10, curDt);
-        a.heading += alignBranch * Math.atan2(Math.sin(target - a.heading), Math.cos(target - a.heading));
-      }
-      if (steady && !a.nestSlew) a.heading = crownTurn(a.crownH, a.heading, curDt);
-      a.crownH = a.heading;
-      // Branch placement is render-only: a.x/a.z keep tracking the sim so speed estimates stay clean.
-      bodyFrame(a, x, z, y, 0);
-      const pitch = a.act === 'forage' ? clamp(a.branch.pitch, -0.25, 0.25) : a.branch.pitch;
-      if (a.clamberK > 0 || alignBranch) { E.set(a.clamberPitch * a.clamberK * (1 - alignBranch) + pitch * alignBranch, a.heading, 0, 'YXZ'); Q.setFromEuler(E); a.bodyQ[0] = Q.x; a.bodyQ[1] = Q.y; a.bodyQ[2] = Q.z; a.bodyQ[3] = Q.w; }
-      return;
+      g = ca.treeGY; cachedTop = ca.treeTopY;
+    } else {
+      g = ctx.groundHeight(x, z);
     }
-    a.onTrunk = false; a.seated = false; a.clamber = false; a.clamberK = 0; a.clamberV = 0; a.clamberD = 0;
-    if (a.trunkK > 0) a.trunkK = a.trunkK < 1e-3 ? 0 : damp(a.trunkK, 0, 8, curDt);
-    const g = ctx.groundHeight(x, z);
+    let y = g + h, fx = NaN, fy = 0, fz = 0;
+    const climbAct = c.action === 'climb', vy = Math.abs(a.track.vy) / 3600;
+    a.onTrunk = !!tree && !climbAct && a.carry === 0 && vy > (a.onTrunk ? 0.4 : 1) * PATH_MOVING_MPS;
+    a.trunkK = a.onTrunk && !wasUp && a.trunkK < 0.5 ? 1 : a.trunkK + ((a.onTrunk ? 1 : 0) - a.trunkK) * (1 - Math.exp(-5 * curDt));
+    let inNest = false;
+    if (a.act === 'nest') {
+      if (c.action === 'nest') {
+        const site = c.nest ? c.nest.treeId : a.cr.nestK < 1 && treeById.has(c.targetId) ? c.targetId : -1;
+        const spot = site >= 0 ? nests.spotFor(site, c.nest ? c.nest.position : c.position, a.id, V2) : false;
+        a.cr.nestOk = spot; if (spot) { a.cr.nestX = V2.x; a.cr.nestY = V2.y + 0.12 * a.morph.size; a.cr.nestZ = V2.z; }
+        if (spot && (a.cr.nestK < 1 || a.clip === 'sleep')) { hasActiveNests = true; nests.build(a.id, site, c.nest ? c.nest.position : c.position, a.cr.nestK, world.time); }
+      }
+      const ndx = a.cr.nestX - a.x, ndz = a.cr.nestZ - a.z;
+      inNest = a.cr.nestOk && (c.action === 'nest' || ndx * ndx + ndz * ndz < REMEMBERED_TREE_M * REMEMBERED_TREE_M);
+    } else { a.cr.nestOk = false; a.cr.nestK = 1; }
+    if (tree) {
+      const r0 = trunkRadius(tree);
+      let dx = x - tree.position[0], dz = z - tree.position[2];
+      let dl = Math.sqrt(dx * dx + dz * dz);
+      if (dl < 0.05) { const ang = a.ca.h41 * Math.PI * 2; dx = Math.sin(ang); dz = Math.cos(ang); dl = 1; }
+      let crownTop = Infinity;
+      if (climbAct) {
+        crownTop = cachedTop;
+        if (crownTop < y) y = crownTop;
+        const ty = y + 0.8 * a.morph.size;
+        const hasTrunk = !!ctx.trunkAt && ctx.trunkAt(tree.id, ty, T4) && T4.w > 0 && Number.isFinite(T4.x + T4.z + T4.w);
+        const r = (hasTrunk ? T4.w : r0) + 0.15 * a.morph.size;
+        const ax = hasTrunk ? T4.x : tree.position[0], az = hasTrunk ? T4.z : tree.position[2];
+        x = ax + dx / dl * r; z = az + dz / dl * r;
+        a.heading = Math.atan2(-dx, -dz);
+        a.cr.climbTree = tree.id;
+        a.cr.seated = false;
+        if (inNest) { x = a.cr.nestX; y = a.cr.nestY; z = a.cr.nestZ; }
+      } else {
+        if (a.cr.ownFrame !== frameNo || a.branch.tree !== tree.id) ownSeat(a, tree, x, z, y);
+        x = a.cr.ownX; y = a.cr.ownY; z = a.cr.ownZ; a.cr.onBranch = a.cr.ownLimb; crownTop = a.cr.ownTop; SC[SC_PERCH_YAW] = a.cr.ownYaw;
+        if (a.cr.seatHost >= 0) { x = a.cr.seatX; y = a.cr.seatY; z = a.cr.seatZ; a.cr.onBranch = true; }
+        if (inNest) { x = a.cr.nestX; y = a.cr.nestY; z = a.cr.nestZ; }
+        fx = x; fy = y; fz = z;
+        const sdx = x - a.cr.sx, sdy = y - a.cr.sy, sdz = z - a.cr.sz;
+        if (!a.cr.seated || a.track.jumped || a.cr.ownCut === frameNo || curSimRate > K_ABOUT_MAX_RATE || sdx * sdx + sdy * sdy + sdz * sdz > CROWN_JUMP_M * CROWN_JUMP_M) { a.cr.sx = x; a.cr.sy = y; a.cr.sz = z; }
+        else if (a.cr.sx !== x || a.cr.sy !== y || a.cr.sz !== z) {
+          const el = Math.sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
+          G_ARGS[0] = curSimRate; clamberSpeedAt(G_ARGS, 0);
+          const k = Math.min(1 - Math.exp(-2.5 * curDt), el > 1e-6 ? G_ARGS[0] * curDt / el : 1);
+          if (el < 2e-3) { a.cr.sx = x; a.cr.sy = y; a.cr.sz = z; } else { a.cr.sx += sdx * k; a.cr.sy += sdy * k; a.cr.sz += sdz * k; a.cr.glide = el * (1 - k); }
+        }
+        a.cr.seated = true; x = a.cr.sx; y = a.cr.sy; z = a.cr.sz;
+      }
+      if (a.trunkK > 1e-3 && !climbAct) {
+        const yT = g + h < crownTop ? g + h : crownTop;
+        const ty = yT + 0.8 * a.morph.size;
+        const hasTrunk = !!ctx.trunkAt && ctx.trunkAt(tree.id, ty, T4) && T4.w > 0 && Number.isFinite(T4.x + T4.z + T4.w);
+        const r = (hasTrunk ? T4.w : r0) + 0.15 * a.morph.size;
+        let lt = (h - 0.3) / 0.7; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
+        const low = 1 - lt * lt * (3 - 2 * lt);
+        const tx = (hasTrunk ? T4.x : tree.position[0]) + dx / dl * r, tz = (hasTrunk ? T4.z : tree.position[2]) + dz / dl * r;
+        const px = tx + (a.x - tx) * low, pz = tz + (a.z - tz) * low, py = yT + (ctx.groundHeight(a.x, a.z) + h - yT) * low;
+        let kt = a.trunkK; if (kt < 0) kt = 0; else if (kt > 1) kt = 1;
+        const ks = kt * kt * (3 - 2 * kt), k = ks > low ? ks : low;
+        x += (px - x) * k; z += (pz - z) * k; y += (py - y) * k;
+        if (a.onTrunk || low > 0) { fx = px; fy = py; fz = pz; }
+        if (k > 0.5) {
+          a.cr.onBranch = false; a.cr.climbTree = tree.id;
+          if (!a.cr.clamber) { const dtgt = Math.atan2(-dx, -dz) - a.heading; a.heading += Math.atan2(Math.sin(dtgt), Math.cos(dtgt)) * (1 - Math.exp(-8 * curDt)); }
+        }
+      } else if (!climbAct && a.speed < 0.3 * a.morph.size) {
+        const turned = !a.cr.clamber && a.way === Way.soon && a.beat.phase >= Phase.look && beatGoal(a, Gaze.goal);
+        if (!a.cr.nestSlew && (turned || !a.branch.valid || a.cr.seatFace !== a.branch.yaw)) {
+          const tgtH = turned ? Math.atan2(GOAL[0] - x, GOAL[2] - z) : Number.isFinite(a.cr.seatFace) ? a.cr.seatFace : SC[SC_PERCH_YAW] + (a.ca.h45 - 0.5) * 1.2 + (a.act === 'nest' ? a.cr.nt.h : 0);
+          const dtgt = tgtH - a.heading;
+          a.heading += Math.atan2(Math.sin(dtgt), Math.cos(dtgt)) * (1 - Math.exp(-0.1));
+        }
+      }
+    } else { a.cr.seated = false; if (inNest) { x = a.cr.nestX; y = a.cr.nestY; z = a.cr.nestZ; } }
+    let steady = false;
+    {
+      const tr = a.track;
+      let sx = 0, sy = 0, sz = 0;
+      steady = a.cr.cFrame === frameNo - 1 && !tr.jumped && a.cr.ownCut !== frameNo && curSimRate <= K_ABOUT_MAX_RATE;
+      if (steady) {
+        if (!a.cr.leapActive && !a.onTrunk && !climbAct && a.carry === 0 && c.alive && !Number.isNaN(fx)) {
+          const gdx = fx - a.cr.cx, gdz = fz - a.cr.cz, gapXZ = Math.sqrt(gdx * gdx + gdz * gdz);
+          if (leapNeeded(gapXZ) && gapXZ <= CROWN_JUMP_M) {
+            const gdy = fy - a.cr.cy, d3 = Math.sqrt(gdx * gdx + gdy * gdy + gdz * gdz);
+            a.cr.leapActive = true; a.cr.leapT = 0;
+            G_ARGS[0] = curSimRate; clamberSpeedAt(G_ARGS, 0);
+            a.cr.leapDur = Math.max(0.25, d3 / Math.max(0.1, G_ARGS[0]));
+            a.cr.leapX0 = a.cr.cx; a.cr.leapY0 = a.cr.cy; a.cr.leapZ0 = a.cr.cz;
+            a.cr.leapX1 = fx; a.cr.leapY1 = fy; a.cr.leapZ1 = fz;
+          }
+        }
+        if (a.cr.leapActive) {
+          if (!Number.isNaN(fx)) {
+            const ldx = fx - a.cr.leapX1, ldy = fy - a.cr.leapY1, ldz = fz - a.cr.leapZ1;
+            if (ldx * ldx + ldy * ldy + ldz * ldz < 2.25) { a.cr.leapX1 = fx; a.cr.leapY1 = fy; a.cr.leapZ1 = fz; }
+          }
+          a.cr.leapT += curDt;
+          leapPoint(a.cr.leapT, a.cr.leapDur, a.cr.leapX0, a.cr.leapY0, a.cr.leapZ0, a.cr.leapX1, a.cr.leapY1, a.cr.leapZ1, LEAP_OUT, 0);
+          x = LEAP_OUT[0]; y = LEAP_OUT[1]; z = LEAP_OUT[2];
+          sx = x - a.cr.cx; sy = y - a.cr.cy; sz = z - a.cr.cz;
+          if (a.cr.leapT >= a.cr.leapDur) {
+            a.cr.leapActive = false;
+            const ddx = a.cr.leapX1 - a.cr.leapX0, ddz = a.cr.leapZ1 - a.cr.leapZ0;
+            const hApex = Math.max(0.25, 0.2 * Math.sqrt(ddx * ddx + ddz * ddz));
+            const vImpact = Math.abs((a.cr.leapY1 - a.cr.leapY0 - 4 * hApex) / Math.max(0.05, a.cr.leapDur));
+            startLanding(land, a.slot, vImpact, a.morph.size);
+            a.cr.landedFrame = frameNo;
+          }
+        } else {
+          const dx = x - a.cr.cx, dy = y - a.cr.cy, dz = z - a.cr.cz, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (d > 1e-6 && d <= CROWN_JUMP_M) {
+            const qdx = tr.x - a.cr.qx, qdy = tr.y - a.cr.qy, qdz = tr.z - a.cr.qz;
+            G_ARGS[0] = d; G_ARGS[1] = curDt; G_ARGS[2] = curSimRate; G_ARGS[3] = Math.sqrt(qdx * qdx + qdy * qdy + qdz * qdz);
+            crownStepAt(G_ARGS);
+            const k = G_ARGS[0];
+            if (k < 1) { x = a.cr.cx + dx * k; y = a.cr.cy + dy * k; z = a.cr.cz + dz * k; }
+            sx = x - a.cr.cx; sy = y - a.cr.cy; sz = z - a.cr.cz;
+          }
+        }
+      } else { a.cr.leapActive = false; }
+      a.cr.cx = x; a.cr.cy = y; a.cr.cz = z; a.cr.cFrame = frameNo; a.cr.qx = tr.x; a.cr.qy = tr.y; a.cr.qz = tr.z;
+      const ldx = fx - x, ldy = fy - y, ldz = fz - z;
+      const left = Number.isNaN(fx) ? 0 : Math.sqrt(ldx * ldx + ldy * ldy + ldz * ldz);
+      a.cr.glide = left;
+      const was = a.cr.clamber, step = Math.sqrt(sx * sx + sy * sy + sz * sz);
+      a.cr.clamber = a.carry === 0 && c.alive && curSimRate <= 120 && left > (was ? 0.3 : 1.0);
+      if (a.cr.clamber) {
+        a.cr.clamberD += step;
+        if (curDt > 0) a.cr.clamberV = was ? a.cr.clamberV + (step / curDt - a.cr.clamberV) * (1 - Math.exp(-10 * curDt)) : step / curDt;
+        if (step > 1e-4) {
+          const yaw = Math.atan2(sx, sz), pRaw = Math.atan2(sy, Math.sqrt(sx * sx + sz * sz));
+          const pitch = -(pRaw < -0.9 ? -0.9 : pRaw > 0.9 ? 0.9 : pRaw);
+          if (was) { const dcy = yaw - a.cr.clamberYaw; a.cr.clamberYaw += Math.atan2(Math.sin(dcy), Math.cos(dcy)) * (1 - Math.exp(-8 * curDt)); }
+          else a.cr.clamberYaw = yaw;
+          a.cr.clamberPitch = was ? a.cr.clamberPitch + (pitch - a.cr.clamberPitch) * (1 - Math.exp(-6 * curDt)) : pitch;
+        } else if (!was) { a.cr.clamberYaw = a.heading; a.cr.clamberPitch = 0; }
+        if (a.cr.nestSlew) {
+          if (was) a.heading = slewHeading(a.cr.hs, a.heading, a.cr.clamberYaw, curDt);
+        } else { const dhy = a.cr.clamberYaw - a.heading; a.heading += Math.atan2(Math.sin(dhy), Math.cos(dhy)) * (1 - Math.exp(-8 * curDt)); }
+        a.cr.onBranch = true;
+      } else { a.cr.clamberV = 0; a.cr.clamberD = 0; }
+      a.cr.clamberK = a.cr.clamber || a.cr.clamberK > 1e-3 ? a.cr.clamberK + ((a.cr.clamber ? 1 : 0) - a.cr.clamberK) * (1 - Math.exp(-8 * curDt)) : 0;
+    }
+    let alignBranch = 0;
+    if (a.cr.ownFrame === frameNo && a.branch.valid && a.cr.onBranch && a.cr.seatHost < 0 && !a.paired && !a.cr.lies && !a.cr.nestSlew &&
+        a.act !== 'nest' && !(a.way === Way.soon && a.beat.phase >= Phase.look)) {
+      let gt = a.cr.glide / 0.30; if (gt < 0) gt = 0; else if (gt > 1) gt = 1;
+      alignBranch = 1 - gt * gt * (3 - 2 * gt);
+    }
+    if (alignBranch) {
+      const baseH = steady ? a.cr.crownH : a.heading, dby = a.branch.yaw - baseH;
+      const target = baseH + Math.atan2(Math.sin(dby), Math.cos(dby)) * (1 - Math.exp(-10 * curDt));
+      a.heading += alignBranch * Math.atan2(Math.sin(target - a.heading), Math.cos(target - a.heading));
+    }
+    if (steady && !a.cr.nestSlew) {
+      const dc = Math.atan2(Math.sin(a.heading - a.cr.crownH), Math.cos(a.heading - a.cr.crownH));
+      const lim = 3 * (curDt > 0 ? curDt : 0);
+      a.heading = dc > lim ? a.cr.crownH + lim : dc < -lim ? a.cr.crownH - lim : a.heading;
+    }
+    a.cr.crownH = a.heading;
+    a.baseBy = y + LAND_OUT[0]; a.drop = 0; a.ap.stanceMask = 0;
+    BF_IN[0] = x; BF_IN[1] = z; BF_IN[2] = a.baseBy; BF_IN[3] = 0;
+    bodyFrameAt(a);
+    const pitch = a.act === 'forage' ? (a.branch.pitch < -0.25 ? -0.25 : a.branch.pitch > 0.25 ? 0.25 : a.branch.pitch) : a.branch.pitch;
+    if (a.cr.clamberK > 0 || alignBranch) {
+      const px = a.cr.clamberPitch * a.cr.clamberK * (1 - alignBranch) + pitch * alignBranch;
+      const c1 = Math.cos(px * 0.5), s1 = Math.sin(px * 0.5), c2 = Math.cos(a.heading * 0.5), s2 = Math.sin(a.heading * 0.5);
+      a.bodyQ[0] = s1 * c2; a.bodyQ[1] = c1 * s2; a.bodyQ[2] = -s1 * s2; a.bodyQ[3] = c1 * c2;
+    }
+  }
+  function placeOnGround(a: Anim) {
+    const h = a.y;
+    const curDt = SC[SC_CUR_DT], pbRate = SC[SC_PB_RATE];
+    const x = a.x, z = a.z, wasUp = a.elevated > 0.5;
+    a.elevated += (0 - a.elevated) * ELEV_EASE;
+    if (wasUp && !a.track.jumped && !frameCut) {
+      startLanding(land, a.slot, Math.max(1.5, Math.abs(a.track.vy * pbRate)), a.morph.size);
+      a.cr.landedFrame = frameNo;
+    }
+    a.cr.leapActive = false;
+    a.onTrunk = false; a.cr.seated = false; a.cr.clamber = false; a.cr.clamberK = 0; a.cr.clamberV = 0; a.cr.clamberD = 0;
+    if (a.trunkK > 0) a.trunkK = a.trunkK < 1e-3 ? 0 : a.trunkK * Math.exp(-8 * curDt);
     const clip = a.clip;
-    // A receiver lying down to be groomed (stage W5) follows the slope as the other lying clips do: at the seated
-    // clips' 0.4 a prone body stays near level and one end of it hangs in the air on a hillside.
     const lying = clip === 'groomee' && (a.role === GROOMEE.prone || a.role === GROOMEE.side);
     const align = clip === 'walk' || clip === 'gallop' || clip === 'sneak' || clip === 'stand' || clip === 'drink' || clip === 'hunt' || clip === 'charge' || clip === 'crouch' || clip === 'dead' || clip === 'sleep' || clip === 'rest' || lying || (clip === 'listen' && a.role !== Listen.tall) ? 0.85 : 0.4;
+    const stMask = a.planted ? a.ap.stanceMask : 0;
+    const ca = a.ca, sb = a.ap.subBuf;
+    sb[15] = 0;
+    if (!ctx.contactSurface && ca.gCacheSettled && !frameCut && ca.gCacheEp === a.cc.epoch && ca.gCacheSt === stMask && x === ca.gCacheX && z === ca.gCacheZ && a.heading === ca.gCacheH && align === ca.gCacheA) {
+      a.cr.waterY = ca.gCacheW; a.planeG = ca.gCacheG; a.planePitch = ca.gCacheP; a.planeRoll = ca.gCacheR;
+    } else {
+      SURF_PT[0] = x; SURF_PT[2] = z;
+      const hasSurf = groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF) && SURF.y - SURF.y === 0;
+      let floorY = 0;
+      if (hasSurf) floorY = SURF.y;
+      else floorY = ctx.groundHeight(x, z);
+      let wy = hasSurf && Number.isFinite(SURF.waterY) ? SURF.waterY : -Infinity;
+      if (!Number.isFinite(wy) && ctx.waterLevelAt) { const wl = ctx.waterLevelAt(x, z); if (Number.isFinite(wl)) wy = wl; }
+      a.cr.waterY = wy;
+      const ss = a.girdle.s;
+      for (let k = 0; k < 7; k++) sb[k] = ss[8 + k];
+      for (let l = 0; l < 4; l++) sb[7 + l] = a.cc.s[l * K_CS_STRIDE + CS.y];
+      sb[11] = stMask; sb[14] = floorY; sb[22] = a.by;
+      sb[15] = !frameCut && !a.cc.cut && ss[14] > 0 ? 1 : 0;
+      const io = a.cc.io;
+      io[FRAME.size] = a.morph.size;
+      io[FRAME.fx] = Math.sin(a.heading); io[FRAME.fz] = Math.cos(a.heading);
+      io[FRAME.floor] = floorY; io[FRAME.align] = align;
+      const move2 = a.ap.stepDx * a.ap.stepDx + a.ap.stepDz * a.ap.stepDz;
+      const nSub = !frameCut && a.girdle.s[14] > 0 && curDt > 0.02 && move2 > 1e-6 ? Math.min(4, Math.ceil(curDt / 0.01)) : 1;
+      if (nSub === 1) {
+        io[FRAME.dt] = curDt; io[FRAME.bx] = x; io[FRAME.bz] = z;
+        supportPlane(a.girdle, a.cc, groundPlaneQ, SURF, stMask, PLANE_RES);
+      } else {
+        const subDt = curDt / nSub;
+        io[FRAME.dt] = subDt;
+        const x0 = x - a.ap.stepDx, z0 = z - a.ap.stepDz;
+        for (let k = 1; k <= nSub; k++) {
+          const f = k / nSub;
+          const sx = x0 + a.ap.stepDx * f, sz = z0 + a.ap.stepDz * f;
+          io[FRAME.bx] = sx; io[FRAME.bz] = sz;
+          if (k < nSub) {
+            SURF_PT[0] = sx; SURF_PT[2] = sz;
+            io[FRAME.floor] = groundPlaneQ.contactSurfaceAt!(SURF_PT, 0, SURF) && SURF.y - SURF.y === 0 ? SURF.y : floorY;
+          } else {
+            io[FRAME.floor] = floorY;
+          }
+          supportPlane(a.girdle, a.cc, groundPlaneQ, SURF, stMask, PLANE_RES);
+        }
+      }
+      const pg = PLANE_RES[PLANE_OUT.g], pp = PLANE_RES[PLANE_OUT.pitch], pr = PLANE_RES[PLANE_OUT.roll];
+      if (!ctx.contactSurface) {
+        const same = ca.gCacheEp === a.cc.epoch && ca.gCacheSt === stMask && x === ca.gCacheX && z === ca.gCacheZ && a.heading === ca.gCacheH && align === ca.gCacheA;
+        ca.gCacheSettled = same && Math.abs(pg - ca.gCacheG) < 1e-6 && Math.abs(pp - ca.gCacheP) < 1e-6 && Math.abs(pr - ca.gCacheR) < 1e-6;
+        ca.gCacheX = x; ca.gCacheZ = z; ca.gCacheH = a.heading; ca.gCacheA = align; ca.gCacheSt = stMask; ca.gCacheEp = a.cc.epoch;
+        ca.gCacheG = pg; ca.gCacheP = pp; ca.gCacheR = pr; ca.gCacheW = wy;
+      }
+      a.planeG = pg; a.planePitch = pp; a.planeRoll = pr;
+    }
     if (!a.planted) a.drop *= 0.8;
-    // (Stage W11: the last 0.3 m of the way down a trunk, and the first of the way up, are played here, with the height
-    // the drawn path still has: h is 0 for every animal on the ground. Without it a body dropped that 0.3 m in the one
-    // frame it changed from the tree's placement to the ground's, and rose it in one frame setting off.)
-    bodyFrame(a, x, z, g + a.drop + h, align);
+    a.baseBy = a.planeG + h + LAND_OUT[0];
+    BF_IN[0] = x; BF_IN[1] = z; BF_IN[2] = a.baseBy + a.drop; BF_IN[3] = align;
+    bodyFrameAt(a);
+  }
+  function placeGrounded(a: Anim) {
+    a.cr.climbTree = -1;
+    a.cr.glide = 0;
+    a.cr.onBranch = false;
+    stepLandingAt(land, a.slot, SC, SC_CUR_DT, LAND_OUT, 0);
+    if (a.y > 0.3) placeElevated(a);
+    else placeOnGround(a);
   }
 
   const motherQ = new Float32Array(4), motherP = new Float32Array(3);
@@ -3323,50 +4487,107 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.putDown = true;
     const tr = a.track;
     if (tr.y > 0.3) {
-      a.sx = a.cx = a.bx; a.sy = a.cy = a.by; a.sz = a.cz = a.bz; a.seated = true; a.cFrame = frameNo - 1;
-      a.qx = tr.x; a.qy = tr.y; a.qz = tr.z; a.crownH = a.heading;   // (the crown's turn limit starts from the carried heading)
+      let rx = a.bx, ry = a.by, rz = a.bz;
+      if (ctx.branchOffset && a.carrierId >= 0) {
+        const m = anims.get(a.carrierId);
+        if (m && branchShiftFrame[m.slot] === frameNo - 1) {
+          const mo = m.slot * 3;
+          rx -= branchShift[mo]; ry -= branchShift[mo + 1]; rz -= branchShift[mo + 2];
+        }
+      }
+      a.cr.sx = a.cr.cx = rx; a.cr.sy = a.cr.cy = ry; a.cr.sz = a.cr.cz = rz; a.cr.seated = true; a.cr.cFrame = frameNo - 1;
+      a.cr.qx = tr.x; a.cr.qy = tr.y; a.cr.qz = tr.z; a.cr.crownH = a.heading;   // (the crown's turn limit starts from the carried heading)
     } else { a.ox = a.bx - tr.x; a.oz = a.bz - tr.z; }
   }
-  const riderAxis = new THREE.Vector3();
-  function placeCarried(a: Anim, dt: number) {
+  const SQRT1_2 = Math.SQRT1_2;
+  function placeCarried(a: Anim) {
+    const dt = SC[SC_DT];
     const m = anims.get(a.carrierId);
     if (!m) { a.carry = 0; a.carryBlend = 0; a.carrierId = -1; placeGrounded(a); return; }
-    const ms = m.morph.size;
-    if (a.carry === 2) {
-      boneWorldAt(m.fk, m.bodyQ, atLift(m), B.spine, motherP, motherQ);
-      // Offset along the spine and out of the back (−Z in the bone frame).
-      V.set(0, 0.1 * ms, -0.1 * ms - 0.02 * a.morph.size);
-      E.set(-Math.PI / 2, 0, 0);
+    const ms = m.morph.size, dorsal = a.carry === 2;
+    let vy: number, vz: number;
+    if (dorsal) {
+      boneWorldAt(m.fk, m.bodyQ, atLift(m), K_B_SPINE, motherP, motherQ);
+      vy = 0.1 * ms; vz = -0.1 * ms - 0.02 * a.morph.size;
     } else {
-      boneWorldAt(m.fk, m.bodyQ, atLift(m), B.chest, motherP, motherQ);
-      V.set(0, -0.06 * ms, 0.12 * ms + 0.05 * a.morph.size);
-      E.set(0, Math.PI, 0);
+      boneWorldAt(m.fk, m.bodyQ, atLift(m), K_B_CHEST, motherP, motherQ);
+      vy = -0.06 * ms; vz = 0.12 * ms + 0.05 * a.morph.size;
     }
-    Q.set(motherQ[0], motherQ[1], motherQ[2], motherQ[3]);
+    const qx = motherQ[0], qy = motherQ[1], qz = motherQ[2], qw = motherQ[3];
+    // Rotate (0, vy, vz) by motherQ.
+    const tx0 = 2 * (qy * vz - qz * vy), ty0 = 2 * (-qx * vz), tz0 = 2 * (qx * vy);
+    const vx = qw * tx0 + qy * tz0 - qz * ty0;
+    const vyW = vy + qw * ty0 + qz * tx0 - qx * tz0;
+    const vzW = vz + qw * tz0 + qx * ty0 - qy * tx0;
     const e = a.envelope;
-    V.applyQuaternion(Q);
-    riderAxis.set(0, 0, a.carry === 2 ? -1 : 1).applyQuaternion(Q).toArray(e.side);
-    riderAxis.set(1, 0, 0).applyQuaternion(Q).toArray(e.lateral);
-    Q.multiply(Q2.setFromEuler(E));
+    // Rotate (0, 0, +-1) and (1, 0, 0) by motherQ into e.side and e.lateral.
+    const sgn = dorsal ? -1 : 1;
+    e.side[0] = 2 * (qx * qz + qw * qy) * sgn;
+    e.side[1] = 2 * (qy * qz - qw * qx) * sgn;
+    e.side[2] = (1 - 2 * (qx * qx + qy * qy)) * sgn;
+    e.lateral[0] = 1 - 2 * (qy * qy + qz * qz);
+    e.lateral[1] = 2 * (qx * qy + qw * qz);
+    e.lateral[2] = 2 * (qx * qz - qw * qy);
+    // Multiply motherQ by Euler(-PI/2, 0, 0) = (-SQRT1_2, 0, 0, SQRT1_2) or Euler(0, PI, 0) = (0, 1, 0, 0).
+    let rx: number, ry: number, rz: number, rw: number;
+    if (dorsal) {
+      rx = (qx - qw) * SQRT1_2; ry = (qy - qz) * SQRT1_2; rz = (qz + qy) * SQRT1_2; rw = (qw + qx) * SQRT1_2;
+    } else {
+      rx = -qz; ry = qw; rz = qx; rw = -qy;
+    }
+    // Extract YXZ Euler angles (ex, ey, ez) directly from unit quaternion (rx, ry, rz, rw) matching THREE.Euler.
+    const m23 = 2 * (ry * rz - rw * rx);
+    const m11 = 1 - 2 * (ry * ry + rz * rz), m13 = 2 * (rx * rz + rw * ry);
+    const m21 = 2 * (rx * ry + rw * rz), m22 = 1 - 2 * (rx * rx + rz * rz);
+    const m31 = 2 * (rx * rz - rw * ry), m33 = 1 - 2 * (rx * rx + ry * ry);
+    const m23c = m23 < -1 ? -1 : m23 > 1 ? 1 : m23;
+    const ex = Math.asin(-m23c);
+    let ey: number, ez: number;
+    if (Math.abs(m23c) < 0.9999999) {
+      ey = Math.atan2(m13, m33);
+      ez = Math.atan2(m21, m22);
+    } else {
+      ey = Math.atan2(-m31, m11);
+      ez = 0;
+    }
     const k = a.carryBlend;
-    // A7: the rider hangs on a stiff spring off its mother's bone point, relative to her body origin, so it lags
-    // her gait bounce by a few centimetres but not her travel.
-    const gx = motherP[0] + V.x, gy = motherP[1] + V.y, gz = motherP[2] + V.z;
-    e.reference[0] = (a.bx - m.bx) * (1 - k) + gx * k;
-    e.reference[1] = (a.by - m.by) * (1 - k) + gy * k;
-    e.reference[2] = (a.bz - m.bz) * (1 - k) + gz * k;
-    if (k < 1 || frameCut || m.track.jumped || !a.headLag.valid || hyp3(a.rs[0].x - gx, a.rs[1].x - gy, a.rs[2].x - gz) > 0.4) { a.rs[0].x = gx; a.rs[1].x = gy; a.rs[2].x = gz; a.rs[0].v = a.rs[1].v = a.rs[2].v = 0; }
-    else { springStep(a.rs[0], gx, 0.04, dt); springStep(a.rs[1], gy, 0.06, dt); springStep(a.rs[2], gz, 0.04, dt); }
+    if (k < 1 || frameCut || m.track.jumped || !a.headLag.valid) resetCling(cling, a.slot);
+    G_ARGS[0] = ey; G_ARGS[1] = ex; G_ARGS[2] = ez; G_ARGS[3] = dt;
+    stepClingAt(cling, a.slot, G_ARGS);
+    const co = a.slot * 3;
+    // Compose YXZ quaternion from (cx=out[co+1], cy=out[co], cz=out[co+2]).
+    const hx = cling.out[co + 1] * 0.5, hy = cling.out[co] * 0.5, hz = cling.out[co + 2] * 0.5;
+    const c1 = Math.cos(hx), s1 = Math.sin(hx), c2 = Math.cos(hy), s2 = Math.sin(hy), c3 = Math.cos(hz), s3 = Math.sin(hz);
+    const q1x = s1 * c2 * c3 + c1 * s2 * s3;
+    const q1y = c1 * s2 * c3 - s1 * c2 * s3;
+    const q1z = c1 * c2 * s3 - s1 * s2 * c3;
+    const q1w = c1 * c2 * c3 + s1 * s2 * s3;
+    const ax0 = motherP[0] + vx, ay0 = motherP[1] + vyW, az0 = motherP[2] + vzW;
+    G_ARGS[0] = ax0; G_ARGS[1] = ay0; G_ARGS[2] = az0;
+    G_ARGS[3] = motherP[0]; G_ARGS[4] = motherP[1]; G_ARGS[5] = motherP[2]; G_ARGS[6] = cling.lag[co];
+    clingRootAt(G_ARGS, CLING_OUT, 0);
+    const gx = CLING_OUT[0], gy = CLING_OUT[1], gz = CLING_OUT[2];
+    e.reference[0] = (a.bx - m.bx) * (1 - k) + ax0 * k;
+    e.reference[1] = (a.by - m.by) * (1 - k) + ay0 * k;
+    e.reference[2] = (a.bz - m.bz) * (1 - k) + az0 * k;
+    const ddx = a.rs[0].x - gx, ddy = a.rs[1].x - gy, ddz = a.rs[2].x - gz;
+    if (k < 1 || frameCut || m.track.jumped || !a.headLag.valid || ddx * ddx + ddy * ddy + ddz * ddz > 0.16) { a.rs[0].x = gx; a.rs[1].x = gy; a.rs[2].x = gz; a.rs[0].v = a.rs[1].v = a.rs[2].v = 0; }
+    else {
+      G_ARGS[2] = dt;
+      G_ARGS[0] = gx; G_ARGS[1] = 0.04; springStepAt(a.rs[0], G_ARGS);
+      G_ARGS[0] = gy; G_ARGS[1] = 0.06; springStepAt(a.rs[1], G_ARGS);
+      G_ARGS[0] = gz; G_ARGS[1] = 0.04; springStepAt(a.rs[2], G_ARGS);
+    }
     const tx = m.bx + a.rs[0].x, ty = m.by + a.rs[1].x, tz = m.bz + a.rs[2].x;
     if (k < 1) {
-      // Blend from the ground placement to the carried placement.
+      Q.set(q1x, q1y, q1z, q1w);
       const q0 = Q3.set(a.bodyQ[0], a.bodyQ[1], a.bodyQ[2], a.bodyQ[3]);
       q0.slerp(Q, k);
       a.bx += (tx - a.bx) * k; a.by += (ty - a.by) * k; a.bz += (tz - a.bz) * k;
       a.bodyQ[0] = q0.x; a.bodyQ[1] = q0.y; a.bodyQ[2] = q0.z; a.bodyQ[3] = q0.w;
     } else {
       a.bx = tx; a.by = ty; a.bz = tz;
-      a.bodyQ[0] = Q.x; a.bodyQ[1] = Q.y; a.bodyQ[2] = Q.z; a.bodyQ[3] = Q.w;
+      a.bodyQ[0] = q1x; a.bodyQ[1] = q1y; a.bodyQ[2] = q1z; a.bodyQ[3] = q1w;
     }
     a.x = a.bx; a.z = a.bz; a.heading = m.heading;
   }
@@ -3388,22 +4609,30 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
 
   function finishAnim(a: Anim) {
     // Skin, head position, pick volume.
-    writeSkinAt(a.fk, a.morph, a.bodyQ, at(a), mats.data, a.slot * ROW_TEXELS * 4, a.out);
-    boneWorldAt(a.fk, a.bodyQ, at(a), B.head, TP, TQ4);
-    a.head.set(TP[0], TP[1] + 0.07 * a.morph.size * a.morph.headScale, TP[2]);
-    boneWorldAt(a.fk, a.bodyQ, at(a), B.chest, TP, TQ4);
+    writeSkinAt(a.fk, a.morph, a.bodyQ, at(a), mats.data, a.slot * K_ROW_TEXELS * 4, a.out);
+    boneWorldAt(a.fk, a.bodyQ, at(a), K_B_HEAD, TP, TQ4);
+    const hx = TP[0], hy = TP[1] + 0.07 * a.morph.size * a.morph.headScale, hz = TP[2];
+    a.head.x = hx; a.head.y = hy; a.head.z = hz;
+    boneWorldAt(a.fk, a.bodyQ, at(a), K_B_CHEST, TP, TQ4);
     const s = a.morph.size;
-    a.top = Math.max(a.head.y, TP[1] + 0.2 * s);
-    a.pick.position.set((TP[0] + a.head.x) * 0.5, (TP[1] + a.head.y) * 0.5 - 0.05 * s, (TP[2] + a.head.z) * 0.5);
-    a.pick.scale.set(0.42 * s, 0.5 * s, 0.42 * s);
-    a.pick.updateMatrix(); a.pick.updateMatrixWorld();
+    const tpy = TP[1] + 0.2 * s;
+    a.top = hy > tpy ? hy : tpy;
+    const px = (TP[0] + hx) * 0.5, py = (TP[1] + hy) * 0.5 - 0.05 * s, pz = (TP[2] + hz) * 0.5;
+    const sx = 0.42 * s, sy = 0.5 * s, pp = a.ca.pickPrev;
+    const dx = px - pp[0], dy = py - pp[1], dz = pz - pp[2];
+    if (dx > 1e-4 || dx < -1e-4 || dy > 1e-4 || dy < -1e-4 || dz > 1e-4 || dz < -1e-4 || sx !== pp[3] || sy !== pp[4]) {
+      pp[0] = px; pp[1] = py; pp[2] = pz; pp[3] = sx; pp[4] = sy;
+      a.pick.position.x = px; a.pick.position.y = py; a.pick.position.z = pz;
+      a.pick.scale.x = sx; a.pick.scale.y = sy; a.pick.scale.z = sx;
+      a.pick.updateMatrix(); a.pick.updateMatrixWorld();
+    }
   }
 
   // Props (fruit, meat, branches) attached to hands/mouth.
   const downAxis = new THREE.Vector3(0, -1, 0), dragAxis = new THREE.Vector3();
   function rainContact(a: Anim) {
     const c = a.cues, size = a.morph.size;
-    if (!c.rain.active || c.phase === 'done' || a.clip === 'drum' || a.carry || a.holds || curDt <= 0) return;
+    if (!c.rain.active || c.phase === 'done' || a.clip === 'drum' || a.carry || a.holds || SC[SC_CUR_DT] <= 0) return;
     if (a.out.propR === PROP.branch && !c.released) {
       boneWorldAt(a.fk, a.bodyQ, at(a), B.fingR, TP, TQ4);
       const d = c.drop, len = 0.925 * size;
@@ -3412,12 +4641,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       for (let i = 0; i < 3; i++) {
         const x = d[0] - horiz * Math.sin(a.heading), z = d[2] - horiz * Math.cos(a.heading);
         const y = surface(ctx, x, z) + 0.025;
-        const dy = clamp((y - d[1]) / len, -1, 1);
+        const dy = _clamp((y - d[1]) / len, -1, 1);
         horiz = len * Math.sqrt(1 - dy * dy);
         dragAxis.set(-horiz * Math.sin(a.heading), dy * len, -horiz * Math.cos(a.heading)).normalize();
       }
       d[1] += Math.max(0, surface(ctx, d[0] + dragAxis.x * len, d[2] + dragAxis.z * len) + 0.01 - d[1] - dragAxis.y * len);
       Q.setFromUnitVectors(downAxis, dragAxis).toArray(d, 3);
+      // Per-actor dragged tip from rotating (0, -len, 0) by this actor's own drop quaternion d[3..6].
+      const qx = d[3], qy = d[4], qz = d[5], qw = d[6];
+      a.ap.dragTipX = d[0] + 2 * (qw * qz - qx * qy) * len;
+      a.ap.dragTipZ = d[2] - 2 * (qy * qz + qw * qx) * len;
+      a.ap.dragFrame = frameNo;
     }
     boneWorldAt(a.fk, a.bodyQ, at(a), B.handR, TP, TQ4);
     rainEdge(c, a.id, TP[0], TP[1] - 0.055 * size, TP[2], size, ctx, a.visible);
@@ -3434,14 +4668,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const s = a.morph.size;
     const cue = a.cues, drop = cue.drop;
     if (cue.rain.active && cue.phase !== 'done' && (pose.propR === PROP.branch || cue.released) && drop[3] ** 2 + drop[4] ** 2 + drop[5] ** 2 + drop[6] ** 2 > 0.5) {
-      const age = Math.max(0, cue.rain.time - 0.67), scale = 1 - smoothstep(0.38, 0.53, age);
+      const age = Math.max(0, cue.rain.time - 0.67), scale = 1 - _smoothstep(0.38, 0.53, age);
       Q.fromArray(drop, 3);
       props.add(PROP.branch, drop[0], Math.max(surface(ctx, drop[0], drop[2]) + 0.03, drop[1] - 4.9 * age * age), drop[2], Q, s * scale);
     } else if (pose.propR && (!cue.rain.active || a.clip === 'drum')) put(a, B.fingR, pose.propR);
     if (pose.propL) put(a, B.fingL, pose.propL);
     if (a.chimp.carryingMeat > 0.05 && !cue.rain.active && !pose.propR && a.clip !== 'sleep') put(a, B.fingR, PROP.meat);
-    const stick = a.elevated > 0.5 && !a.onBranch && a.carry === 0 && a.clip !== 'climb' && a.clip !== 'clingTrunk' && a.clip !== 'sleep' && a.clip !== 'nestBuild';
-    if (!stick && !(a.gm > 0.02)) return;
+    const stick = a.elevated > 0.5 && !a.cr.onBranch && a.carry === 0 && a.clip !== 'climb' && a.clip !== 'clingTrunk' && a.clip !== 'sleep' && a.clip !== 'nestBuild';
+    if (!stick && !(a.cr.gm > 0.02)) return;
     // Stage W11: the branch prop is drawn as a limb of its tree: tapered, in the colour the tree's limbs read as (the
     // environment's, when it draws this tree), and joined to it. It was a level log of one thickness, near black
     // beside the mossy limbs, ending in the air at both ends.
@@ -3453,7 +4687,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const yaw = tree ? Math.atan2(a.bx - tree.position[0], a.bz - tree.position[2]) : a.heading, y = a.by - 0.03 * s;
       const ux = Math.sin(yaw), uz = Math.cos(yaw);
       let from = 1.6 * s;
-      if (tree) { trunkPoint(tree, y, T4b); from = Math.max(0.3 * s, hyp2(a.bx - T4b.x, a.bz - T4b.z) - T4b.w * 0.85); }
+      if (tree) { trunkPoint(tree, y, T4b); from = Math.max(0.3 * s, _hyp2(a.bx - T4b.x, a.bz - T4b.z) - T4b.w * 0.85); }
       // (0.06 body lengths thick under the animal, as the log was.)
       const len = from + 0.6 * s, r0 = 0.06 * s / (1 - (1 - LIMB_TIP) * from / len);
       props.limb(a.bx - ux * from, y, a.bz - uz * from, a.bx + ux * 0.6 * s, y, a.bz + uz * 0.6 * s, r0, BARK);
@@ -3461,135 +4695,161 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // Stage W9: the bough this animal hosts (a pair, a chain, or its own lying body), along its eased extent. Stage
     // W11: two tapered halves that fork at the host's seat, their tops level with it, and where the fork does not lie
     // in a limb the environment draws, a stem from the nearest such limb or from the bark (perch.ts boughStem).
-    if (a.gm > 0.02) {
-      const r = Math.min(a.gr, (a.lies ? BOUGH_R_LIE : BOUGH_R) * s), fy = a.gy - 0.8 * r, ux = Math.cos(a.gyaw), uz = -Math.sin(a.gyaw);
-      const e0 = a.g0 - a.gm, e1 = a.g1 + a.gm, lift = (1 - LIMB_TIP) * r;
-      props.limb(a.gx, fy, a.gz, a.gx + ux * e1, fy + lift, a.gz + uz * e1, r, BARK);
-      props.limb(a.gx, fy, a.gz, a.gx + ux * e0, fy + lift, a.gz + uz * e0, r, BARK);
+    if (a.cr.gm > 0.02) {
+      const r = Math.min(a.cr.gr, (a.cr.lies ? BOUGH_R_LIE : BOUGH_R) * s), fy = a.cr.gy - 0.8 * r, ux = Math.cos(a.cr.gyaw), uz = -Math.sin(a.cr.gyaw);
+      const e0 = a.cr.g0 - a.cr.gm, e1 = a.cr.g1 + a.cr.gm, lift = (1 - LIMB_TIP) * r;
+      props.limb(a.cr.gx, fy, a.cr.gz, a.cr.gx + ux * e1, fy + lift, a.cr.gz + uz * e1, r, BARK);
+      props.limb(a.cr.gx, fy, a.cr.gz, a.cr.gx + ux * e0, fy + lift, a.cr.gz + uz * e0, r, BARK);
       if (tree) {
-        const limb = !!ctx.limbNear?.(tree.id, a.gx, fy, a.gz, T4) && T4.w > 0 && Number.isFinite(T4.x + T4.y + T4.z + T4.w);
+        const limb = !!ctx.limbNear?.(tree.id, a.cr.gx, fy, a.cr.gz, T4) && T4.w > 0 && Number.isFinite(T4.x + T4.y + T4.z + T4.w);
         trunkPoint(tree, fy, T4b);
-        a.gJoin = boughStem(a.gx, fy, a.gz, r, limb, T4.x, T4.y, T4.z, T4.w, T4b.x, T4b.z, T4b.w, STEM);
+        a.cr.gJoin = boughStem(a.cr.gx, fy, a.cr.gz, r, limb, T4.x, T4.y, T4.z, T4.w, T4b.x, T4b.z, T4b.w, STEM);
         // (The stem grows in with the bough: its base radius follows the eased end margin.)
-        if (a.gJoin !== 0) props.limb(STEM[0], STEM[1], STEM[2], a.gx, fy, a.gz, STEM[3] * Math.min(1, a.gm / (BOUGH_MARGIN * s)), BARK);
-      } else a.gJoin = -1;
+        if (a.cr.gJoin !== 0) props.limb(STEM[0], STEM[1], STEM[2], a.cr.gx, fy, a.cr.gz, STEM[3] * Math.min(1, a.cr.gm / (BOUGH_MARGIN * s)), BARK);
+      } else a.cr.gJoin = -1;
     }
   }
   const BARK = new THREE.Color(), BARK_FAR = new THREE.Color('#5f6442'), STEM = new Float64Array(4);
 
   const actorIds = new Uint8Array(CAPACITY), placedIds = new Uint8Array(CAPACITY);
   const order = new Array<Anim>(CAPACITY);
-  let lastElapsed = 0;
-  let curSimRate = 60;
-  // Brief building gestures use the selected speed; achieved throughput changes every frame.
-  let curSetRate = 60;
-  let animRateNow = 1;   // animation seconds per real second this frame (time-lapse plays clips a little faster)
-  let curDt = 1 / 60;
+  const branchShift = new Float64Array(CAPACITY * 3);
+  const branchShiftFrame = new Int32Array(CAPACITY).fill(-1);
+  let orderCount = 0;
   let plantMinPx = 45;
-  let closeK = 0;
-  function update(frame: CreatureFrame) {
-    curSimRate = frame.simRate;
-    curSetRate = frame.playbackRate;
-    curDt = clamp(frame.dt, 0, 0.1);
+  /** Apply the current frame's WoodQueries.branchOffset once to animal h's support frame & non-persistent bough origin (zero alloc). */
+  function ensureBranchOffset(h: Anim): void {
+    const sl = h.slot;
+    if (branchShiftFrame[sl] === frameNo) return;
+    branchShiftFrame[sl] = frameNo;
+    const o = sl * 3;
+    branchShift[o] = 0; branchShift[o + 1] = 0; branchShift[o + 2] = 0;
+    if (!ctx.branchOffset || !h.branch.valid || h.cr.ownFrame !== frameNo) return;
+    const ox0 = h.branch.top.x, oy0 = h.branch.top.y, oz0 = h.branch.top.z;
+    if (!applyBranchOffset(h.branch, h.branch.tree, h.id, h.branch.u, ctx.branchOffset, BRANCH_SCRATCH)) return;
+    const dx = h.branch.top.x - ox0, dy = h.branch.top.y - oy0, dz = h.branch.top.z - oz0;
+    branchShift[o] = dx; branchShift[o + 1] = dy; branchShift[o + 2] = dz;
+    if (h.cr.gFrame === frameNo) {
+      h.cr.gx += dx; h.cr.gy += dy; h.cr.gz += dz;
+    }
+  }
+  /** Non-destructively apply this frame's branchOffset to animal a's deflected support, hosted bough, and rendered body. */
+  function applyBranchDeflection(a: Anim): void {
+    if (a.branch.valid && a.cr.ownFrame === frameNo) ensureBranchOffset(a);
+    if (!a.cr.onBranch || (a.carry !== 0 && !a.putDown)) return;
+    const src = a.cr.seatHost >= 0 ? (anims.get(a.cr.seatHost) ?? a) : a;
+    ensureBranchOffset(src);
+    const so = src.slot * 3;
+    let w = 1;
+    if (a.trunkK > 1e-3 && a.chimp.action !== 'climb') {
+      let lt = (a.y - 0.3) / 0.7; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
+      const low = 1 - lt * lt * (3 - 2 * lt);
+      let kt = a.trunkK; if (kt < 0) kt = 0; else if (kt > 1) kt = 1;
+      const ks = kt * kt * (3 - 2 * kt);
+      w = 1 - (ks > low ? ks : low);
+    }
+    a.bx += branchShift[so] * w;
+    a.by += branchShift[so + 1] * w;
+    a.baseBy += branchShift[so + 1] * w;
+    a.bz += branchShift[so + 2] * w;
+  }
+  /** Shared pre-env frame advance (Phase A when collectSupports runs, else Phase B update-only): timing, roster, paths, drawn act, carry, layout, motion, rest-frame placement & transfer (ZERO FK, ZERO camera, ZERO branchOffset). */
+  function preparePreFK(frame: CreatureFrame) {
+    const dt = _clamp(frame.dt, 0, 0.1);
+    SC[SC_CUR_SIM_RATE] = frame.simRate;
+    SC[SC_CUR_SET_RATE] = frame.playbackRate;
+    SC[SC_CUR_DT] = dt;
+    SC[SC_DT] = dt;
+    SC[SC_SUB_TICK] = frame.subTick ?? 0;
+    curEpoch = frame.epoch ?? 0;
+    const daylight = _clamp(frame.daylight, 0, 1);
+    SC[SC_CUR_DAYLIGHT] = daylight;
     const q = frame.quality ?? 'high';
     plantMinPx = q === 'high' ? 45 : q === 'medium' ? 135 : 0;
-    if (disposed) return;
     frameNo++;
-    const dt = clamp(frame.dt, 0, 0.1);
-    const animRate = clamp(Math.sqrt(Math.max(1, frame.simRate) / 60), 1, 3);
+    const animRate = _clamp(Math.sqrt(Math.max(1, frame.simRate) / 60), 1, 3);
     const dtAnim = dt * animRate;
-    animRateNow = animRate;
-    animClock += dtAnim;
+    SC[SC_ANIM_RATE_NOW] = animRate;
+    SC[SC_DT_ANIM] = dtAnim;
+    SC[SC_ANIM_CLOCK] += dtAnim;
     const now = frame.elapsed;
-    frameCut = frame.dt > 0.25 || now < lastElapsed || world.time < lastWorld;
-    lastWorld = world.time;
-    lastElapsed = now;
-    stateClock += dt;
+    SC[SC_NOW] = now;
+    frameCut = frame.cut === true || frame.dt > 0.25 || now < SC[SC_LAST_ELAPSED] || world.time < SC[SC_LAST_WORLD];
+    SC[SC_LAST_WORLD] = world.time;
+    SC[SC_LAST_ELAPSED] = now;
+    SC[SC_STATE_CLOCK] += dt;
     syncRoster();
-    const cam = frame.camera;
-    cam.updateMatrixWorld();
-    projView.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
-    frustum.setFromProjectionMatrix(projView);
-    const viewH = view.h || 800;
-    frame.viewW = view.w; frame.viewH = view.h;
-    mats.uniforms.uWet.value = damp(mats.uniforms.uWet.value, clamp(frame.rain * 1.25, 0, 1), 0.6, dt);
-    mats.uniforms.uTime.value = now;
-    closeK = damp(closeK, frame.closeView ? 1 : 0, 3, dt);
-    const keyHeight = key instanceof THREE.DirectionalLight
-      ? (key.position.y - key.target.position.y) / Math.max(0.001, key.position.distanceTo(key.target.position)) : 1;
-    setChimpLight(mats.uniforms, clamp(frame.daylight, 0, 1), closeK, frame.rain, keyHeight);
-
-    const a0 = perfNow();
-    // Pairings from actions and targets.
-    pairCount = 0; receiver.fill(0);
-    interpolateAll(frame.subTick ?? 0, dt);
-    // Stage W6: which act each drawn body is in, read once a frame (drawn.ts); pairings, poses and tags all use it.
+    for (let i = 0; i < animList.length; i++) {
+      const a = animList[i];
+      if (a.ap.appearanceAt < 0) { updateAppearance(a); a.ap.appearanceAt = now; }
+    }
+    interpolateAll();
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
-      readDrawn(a.acts, playback.renderT - a.late, bodyOf(a), curSimRate, DRAWN);
-      // A body that has set off for an act it has not reached (walking, climbing, paused on the way) is in no act: it
-      // is on the move, as after a change of mind (drawn.ts pushAct). Kept in the act before, an animal that left its
-      // nest to feed 20 m away was drawn climbing its nest tree's trunk, and jumped to the feeding tree at the top.
+      readDrawnLocal(a);
       const onWay = DRAWN.way >= Way.going;
       a.act = onWay ? 'travel' : DRAWN.action; a.actTarget = onWay ? -1 : DRAWN.targetId;
-      // "Walking to" is said of a body drawn in a walk; one that runs up to its partner is "going to".
       a.way = DRAWN.way === Way.walking && a.fastGait ? Way.going : DRAWN.way;
-      // Stage W11: a body clambering to a seat on another animal's bough for a stationary act (it joins a partner) has set
-      // off and is not there yet. Its TAG says so ("going to groom", stage W6's words: tagWay); the body's own reading
-      // (a.way) is left alone, since poses and the nest's progress are worked out from it. (seatHost: last frame's.)
-      a.tagWay = a.clamber && a.way === Way.none && a.carry === 0 && a.seatHost >= 0 && a.seatHost !== a.id && BODY_SIGN[a.chimp.action] === 'stay' ? Way.going : a.way;
+      a.tagWay = a.cr.clamber && a.way === Way.none && a.carry === 0 && a.cr.seatHost >= 0 && a.cr.seatHost !== a.id && BODY_SIGN[a.chimp.action] === 'stay' ? Way.going : a.way;
     }
+    // Resolve carry state once per frame (used identically by Phase A SupportLoads and Phase B update).
+    const curSimRate = SC[SC_CUR_SIM_RATE];
+    for (let index = 0; index < animList.length; index++) {
+      const a = animList[index];
+      const mode = carryMode(a);
+      if (mode !== 0) { a.carry = mode; a.carryBlend = Math.min(1, a.carryBlend + dt / 0.4); a.putDown = false; }
+      else {
+        if (a.carry !== 0 && !a.putDown && a.chimp.alive && curSimRate <= K_ABOUT_MAX_RATE) startPutDown(a);
+        a.carryBlend = Math.max(0, a.carryBlend - dt / 0.4);
+        if (a.carryBlend <= 0) { a.carry = 0; a.carrierId = -1; a.putDown = false; }
+      }
+      if (frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry) a.ap.cutFrame = frameNo;
+    }
+    // Pairings from actions and targets.
+    pairCount = 0; receiver.fill(0);
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       a.paired = false;
       a.pairClip = null;
       a.partnerId = -1;
-      a.headingTarget = null;
+      a.headingTarget = NaN;
       a.holds = false;
-      a.holdsBack = false;
-      a.nursed = false;
-      a.bears = 0;
-      a.tx = a.deadDrop ? a.dropX : a.track.x;
-      a.tz = a.deadDrop ? a.dropZ : a.track.z;
+      a.cr.holdsBack = false;
+      a.cr.nursed = false;
+      a.ap.bears = 0;
+      a.tx = a.cr.deadDrop ? a.cr.dropX : a.track.x;
+      a.tz = a.cr.deadDrop ? a.cr.dropZ : a.track.z;
     }
-    // (W9: where the infant is on its carrier, and whether it is suckling by the act its drawn body is in. W8: what
-    // rides on the carrier this frame, bit 1 on the belly and bit 2 on the back, for the belly and the coat under it.)
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       if (a.carry === 0 || a.carrierId < 0) continue;
       const m = anims.get(a.carrierId);
       if (!m) continue;
-      m.holds = true; m.bears |= a.carry;
-      if (a.carry === 2) m.holdsBack = true;
-      if (a.chimp.alive && a.act === 'nurse') m.nursed = true;
+      m.holds = true; m.ap.bears |= a.carry;
+      if (a.carry === 2) m.cr.holdsBack = true;
+      if (a.chimp.alive && a.act === 'nurse') m.cr.nursed = true;
     }
-    collectCues(world, animList, anims, playback.renderT, dt, paramsOf(world).snakeAlarmRangeM, ctx.groundHeight, frameCut, curSimRate <= ABOUT_MAX_RATE);
+    G_ARGS[0] = playback.renderT; G_ARGS[1] = dt; G_ARGS[2] = paramsOf(world).snakeAlarmRangeM;
+    collectCuesAt(world, animList, anims, G_ARGS, ctx.groundHeight, frameCut, curSimRate <= K_ABOUT_MAX_RATE);
     for (let i = 0; i < animList.length; i++) pairingFor(animList[i]);
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       if (a.cues.roll.stamp === frameNo) continue;
       a.cues.roll.partner = -1; a.cues.roll.arc = 0;
     }
-    // Each animal is positioned by one pairing only: its own (as actor) first, else the first that targets it.
     actorIds.fill(0);
     for (let i = 0; i < pairCount; i++) actorIds[pairings[i].a.slot] = 1;
-    // A receiver that is the actor of a pairing of its own (it begs, shares or plays while it is groomed) keeps the
-    // plain seated posture (stage W5): its role is rewritten by its own pairing every frame, so any other posture
-    // was dropped and started again about three times a second without ever being reached.
     for (let i = 0; i < pairCount; i++) {
       const p = pairings[i];
       if (p.clipB === 'groomee' && p.roleB !== GROOMEE.sit && actorIds[p.b.slot]) p.roleB = GROOMEE.sit;
     }
     placedIds.fill(0);
     contactPairs.fill(0);
-    // Stage W9: who sits in a crown this frame (not on its trunk, not in a nest, not carried): by the drawn height.
     SP.n = 0;
-    // (Second reading of stage W11: nor one whose drawn path has begun to go up or down in this frame, perch.ts
-    // trunkBound: placeGrounded puts it on its trunk later in the frame, and for that one frame it was still seated.)
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       const c = a.chimp;
-      a.up = a.carry === 0 && c.alive && a.track.y > 0.3 && a.act !== 'climb' && a.act !== 'nest' && c.action !== 'climb' && c.action !== 'dead' && !a.onTrunk && !trunkBound(Math.abs(a.track.vy) / 3600, false, PATH_MOVING_MPS);
+      a.cr.up = a.carry === 0 && c.alive && a.track.y > 0.3 && a.act !== 'climb' && a.act !== 'nest' && c.action !== 'climb' && c.action !== 'dead' && !a.onTrunk && !(Math.abs(a.track.vy) / 3600 > PATH_MOVING_MPS);
     }
     for (let i = 0; i < pairCount; i++) {
       const p = pairings[i], a = p.a, b = p.b;
@@ -3602,9 +4862,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (placedIds[a.slot]) continue;
       placedIds[a.slot] = 1;
       if (placeB) placedIds[b.slot] = 1;
-      // Stage W9: both in the crown of one tree: the pair is seated on one bough by layoutCrowns (the ground layout
-      // below moves target points on the ground, where an animal in a crown is not drawn).
-      const crown = a.up && b.up && SP.n < SP.a.length ? treeFor(a) : null;
+      const crown = a.cr.up && b.cr.up && SP.n < SP.a.length ? treeFor(a) : null;
       if (crown && crown === treeFor(b)) {
         p.tree = true; p.placeB = placeB;
         SP.a[SP.n] = a.slot; SP.b[SP.n] = b.slot; SP.sep[SP.n] = p.sep * (a.morph.size + b.morph.size); SP.n++;
@@ -3613,7 +4871,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       }
       const ax = a.track.x, az = a.track.z, bx = b.track.x, bz = b.track.z;
       let dx = bx - ax, dz = bz - az;
-      let d = hyp2(dx, dz);
+      let d = Math.sqrt(dx * dx + dz * dz);
       if (d < 1e-3) { const h = a.heading; dx = Math.sin(h); dz = Math.cos(h); d = 1; }
       dx /= d; dz /= d;
       if (p.kind === 'play') {
@@ -3631,57 +4889,45 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (placeB) b.headingTarget = face + p.bHeading;
       }
     }
-    layoutCrowns(dt);
+    layoutCrowns();
     separate();
-    // Border patrols: leg and file position per animal (creatures/patrol.ts).
-    phasedParties(world.parties, patrolParties);
-    for (let i = 0; i < animList.length; i++) resolvePatrol(animList[i]);
+    if (world.parties.length > 0 || patrolParties.size > 0) phasedParties(world.parties, patrolParties);
+    if (patrolParties.size > 0) for (let i = 0; i < animList.length; i++) resolvePatrol(animList[i]);
+    else for (let i = 0; i < animList.length; i++) if (animList[i].pCode !== PatrolCode.none) resolvePatrol(animList[i]);
+    const pbRate = SC[SC_PB_RATE];
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       const c = a.chimp;
-      // A patrol's release: drumming callers and displayers whose sim position has stopped reach for a buttress.
       const rel = c.alive && releasing(a);
-      const drummer = c.alive && c.vocal === 'drum' && a.elevated < 0.5 && (c.action === 'call' || (rel && c.action === 'display' && hyp2(a.track.vx, a.track.vz) * pbRate < 0.1 * a.morph.size));
+      const drummer = c.alive && c.vocal === 'drum' && a.elevated < 0.5 && (c.action === 'call' || (rel && c.action === 'display' && Math.sqrt(a.track.vx * a.track.vx + a.track.vz * a.track.vz) * pbRate < 0.1 * a.morph.size));
       a.drumTree = drummer ? drumTree(a, rel ? RELEASE_DRUM_REACH * a.morph.size : 0) : -1;
-      // W6: while its body is at the water, and over the last metres of its walk there, so it arrives at the waterline
-      // instead of sliding to it afterwards (drinkSpot does nothing until the drawn body is within reach of the edge).
       if (a.chimp.alive && (a.act === 'drink' || (a.chimp.action === 'drink' && a.way >= Way.going)) && a.carry === 0 && a.elevated < 0.5) drinkSpot(a);
     }
-    // Look targets for everyone with a chimp target (not only pairs). W6: the target of the act the body is in; the
-    // target of an act it has not begun is looked at in the decision beat (updateAttention).
     for (let i = 0; i < animList.length; i++) {
       const a = animList[i];
       if (a.partnerId >= 0 || a.actTarget < 0 || a.actTarget === a.id) continue;
       const b = anims.get(a.actTarget);
       if (!b) continue;
-      if (hyp2(b.x - a.x, b.z - a.z) < 14) a.partnerId = b.id;
+      const bdx = b.x - a.x, bdz = b.z - a.z;
+      if (bdx * bdx + bdz * bdz < 196) a.partnerId = b.id;
     }
-
-    // Carry state.
-    for (let index = 0; index < animList.length; index++) {
-      const a = animList[index];
-      const mode = carryMode(a);
-      if (mode !== 0) { a.carry = mode; a.carryBlend = Math.min(1, a.carryBlend + dt / 0.4); a.putDown = false; }
-      else {
-        if (a.carry !== 0 && !a.putDown && a.chimp.alive && curSimRate <= ABOUT_MAX_RATE) startPutDown(a);
-        a.carryBlend = Math.max(0, a.carryBlend - dt / 0.4); if (a.carryBlend <= 0) { a.carry = 0; a.carrierId = -1; a.putDown = false; }
-      }
-    }
-
     // Freeze the last drawn targets before any FK, placement or morph is advanced.
-    // On a cut or a new slot wait for a coherent frame instead of chasing stale bones.
     for (let i = 0; i < animList.length; i++) {
-      const a = animList[i], last = groomTargets[a.slot];
-      last.size = 0;
+      const a = animList[i], gm = a.slot * 4;
+      groomMeta[gm + 3] = 0;
       if (!a.paired || (a.act !== 'groom' && a.pairClip !== 'groom') || frameCut || a.track.jumped) continue;
       const b = anims.get(a.partnerId);
       if (b && b.lastSkinFrame === frameNo - 1 && !b.track.jumped &&
-          (!b.carry || (a.role === GROOM_LAP && b.carrierId === a.id))) captureGroomPose(last, b);
+          (!b.carry || (a.role === GROOM_LAP && b.carrierId === a.id))) {
+        groomMeta[gm] = b.bx; groomMeta[gm + 1] = b.by; groomMeta[gm + 2] = b.bz; groomMeta[gm + 3] = b.morph.size;
+        const joints = groomTargets[a.slot].joints, bp = b.fk.p, bq = b.bodyQ, blift = b.lift;
+        for (let gi = 0; gi < GROOM_BONES.length; gi++) {
+          const bo = 3 * GROOM_BONES[gi];
+          ROT_IN[0] = bp[bo]; ROT_IN[1] = bp[bo + 1] + blift; ROT_IN[2] = bp[bo + 2];
+          _rotQ(bq, joints, gi * 3);
+        }
+      }
     }
-
-    // Motion, LOD, pose, placement for non-carried animals; carried infants afterwards.
-    // Receivers of a paired interaction are posed before their actors (A10), so an actor's hands can target the
-    // receiver's bones as posed this frame; carried infants come after their mothers.
     let nOrder = 0;
     for (let pass = 0; pass < 3; pass++) {
       for (let i = 0; i < animList.length; i++) {
@@ -3690,67 +4936,133 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (group === pass) order[nOrder++] = a;
       }
     }
+    orderCount = nOrder;
+    // Per-animal pre-FK placement & transfer pass (zero FK, zero camera).
+    const stateClock = SC[SC_STATE_CLOCK];
+    const dimK = 1 - Math.exp(-5 * dt);
+    for (let i = 0; i < nOrder; i++) {
+      const a = order[i];
+      const carried = a.carry !== 0;
+      const c = a.chimp;
+      if (now - a.ap.appearanceAt > 2 || a.ap.appearanceAt < 0) {
+        const ca = a.ca;
+        const fur = c.appearance ? c.appearance.fur : ca.h1;
+        const light = c.appearance ? c.appearance.face : ca.h2;
+        const age = c.age ?? 20, inj = c.injury ?? 0;
+        if (ca.appAge !== age || ca.appInj !== inj || ca.appFur !== fur || ca.appFace !== light || ca.appStage !== c.stage || ca.appSex !== c.sex) updateAppearance(a);
+        a.ap.appearanceAt = now;
+      }
+      if (stateClock >= a.ap.stateAt) {
+        const tg = a.tg;
+        if (c.alive) {
+          if (debug.body || trackE) bodyChannels(c, debug.body ? debug.body(c) : bodyStateOf(world, c), world.time, tg);
+          else {
+            const h0 = c.hunger ?? 0.3, fill = 1 - (h0 < 0 ? 0 : h0 > 1 ? 1 : h0);
+            const gut = fill >= 0.7 ? (fill - 0.7) / 0.3 : (fill - 0.7) / 0.7;
+            const pregD = c.pregnancy ?? 0;
+            let preg = 0;
+            if (pregD > 0) { let pt = (pregD / 227 - 0.25) / 0.75; if (pt < 0) pt = 0; else if (pt > 1) pt = 1; preg = 0.8 * pt * pt * (3 - 2 * pt); }
+            const b0 = gut + preg; tg.belly = b0 < -1 ? -1 : b0 > 1.8 ? 1.8 : b0;
+            const hp = ((c.health ?? 1) - 0.9) / 0.5, f0 = (hp < -1 ? -1 : hp > 0 ? 0 : hp) + 0.5 * gut;
+            tg.flank = f0 < -1 ? -1 : f0 > 1 ? 1 : f0;
+            const sl0 = 1 - (c.energy ?? 1); tg.sleepy = sl0 < 0 ? 0 : sl0 > 1 ? 1 : sl0;
+            let lt = (tg.sleepy - 0.45) / 0.40; if (lt < 0) lt = 0; else if (lt > 1) lt = 1;
+            tg.lid = K_LID_MAX * lt * lt * (3 - 2 * lt);
+            let st = ((c.stress ?? 0) - 0.3) / 0.5; if (st < 0) st = 0; else if (st > 1) st = 1;
+            const aState = 0.6 * st * st * (3 - 2 * st);
+            const aFloor = c.mood === 'aggressive' ? 0.6 : c.mood === 'excited' ? 0.3 : 0;
+            const ar = aState > aFloor ? aState : aFloor;
+            tg.arousal = ar < 0 ? 0 : ar > 1 ? 1 : ar;
+            tg.fear = c.mood === 'fearful' && c.action !== 'alarm' ? 1 : 0;
+            const lc = c.lastConflict, hsl = lc && !lc.won ? world.time - lc.time : -1;
+            tg.scratch = 1 + 2 * tg.arousal + (hsl >= 0 && hsl < 10 / 60 ? 2.5 : 0);
+            let yt = (tg.sleepy - 0.35) / 0.50; if (yt < 0) yt = 0; else if (yt > 1) yt = 1;
+            tg.yawn = 1 + 6 * yt * yt * (3 - 2 * yt);
+          }
+        } else { tg.arousal = 0; tg.fear = 0; tg.lid = 0; tg.sleepy = 0; tg.scratch = 1; tg.yawn = 1; }
+        if (a.ap.stateAt < 0) { const ch = a.ch; ch.belly = tg.belly; ch.flank = tg.flank; ch.lid = tg.lid; ch.arousal = tg.arousal; ch.fear = tg.fear; }
+        let hs = Math.imul((a.slot | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(91 + 0x632be5ab, 0xc2b2ae35);
+        hs ^= hs >>> 15; hs = Math.imul(hs, 0x2c1b3c6d); hs ^= hs >>> 12; hs = Math.imul(hs, 0x297a2d39); hs ^= hs >>> 15;
+        a.ap.stateAt = stateClock + 0.8 + 0.4 * ((hs >>> 0) / 4294967296);
+      }
+      if (!carried || a.carryBlend < 1) updateMotion(a);
+      if (!c.alive || c.action === 'dead') {
+        const since = c.deathTime != null ? world.time - c.deathTime : (Number.isNaN(a.ap.deadAt) ? (a.ap.deadAt = world.time, 0) : world.time - a.ap.deadAt);
+        if (c.remains !== undefined) a.fade = c.remains === 'body' ? 0 : _damp(a.fade, 1, 0.8, dt);
+        else if (a.carry !== 0 && a.cr.deadCarried) a.fade = 0;
+        else if (a.cr.deadDrop) a.fade = _damp(a.fade, _smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since), 0.8, dt);
+        else a.fade = _smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since);
+      } else { a.fade = 0; a.ap.deadAt = NaN; }
+      const dimTarget = frame.highlightTroopId != null && c.troopId !== frame.highlightTroopId ? 0.75 : 0;
+      a.dim += (dimTarget - a.dim) * dimK;
+      a.troopColor = troopColor.get(c.troopId) ?? '#cccccc';
+      const cut = a.ap.cutFrame === frameNo || frameCut || a.track.jumped || a.ap.riding !== a.carrierId || a.ap.riderMode !== a.carry;
+      if (cut) {
+        a.ap.cutFrame = frameNo;
+        a.headLag.valid = false; clearCover(a);
+        clearRotInertia(a.rotInert); resetGaze(a.gaze); a.ap.gazeYawInit = false;
+        a.cr.leapActive = false; land.depth[a.slot] = 0; land.t[a.slot] = 0; a.ca.gCacheEp = -1;
+      }
+      if (beginContactFrame(a.cc, curEpoch, cut)) {
+        resetGirdle(a.girdle);
+        for (let l = 0; l < 4; l++) resetLock(a.locks[l]);
+        a.ap.stanceMask = 0; a.ap.stanceEnded = 0; a.ap.replanMask = 0; a.drop = 0; a.ca.gCacheEp = -1;
+      }
+      a.ap.riding = a.carrierId; a.ap.riderMode = a.carry;
+      if (carried) { a.cr.clamber = false; a.cr.clamberK = 0; if (a.putDown) placeGrounded(a); }
+      else placeGrounded(a);
+      prepareTransfer(a, cut);
+    }
+  }
+  function update(frame: CreatureFrame) {
+    if (disposed) return;
+    const usedPhaseA = phaseAPrepared && phaseAFrame === frameNo && (frame.serial === undefined || frame.serial === supportsSerial);
+    phaseAPrepared = false;
+    if (!usedPhaseA) preparePreFK(frame);
+    const dt = SC[SC_DT], daylight = SC[SC_CUR_DAYLIGHT], now = SC[SC_NOW], q = frame.quality ?? 'high';
+    const cam = frame.camera;
     {
-      for (let i = 0; i < nOrder; i++) {
-        const a = order[i];
-        const carried = a.carry !== 0;
-        const c = a.chimp;
-        if (now - a.appearanceAt > 2 || a.appearanceAt < 0) { updateAppearance(a); a.appearanceAt = now; }
-        if (stateClock >= a.stateAt) readState(a);   // stage W8: the body's state, about once a second per animal
-        if (!carried || a.carryBlend < 1) updateMotion(a, dt);
-        // Dead: keep about one ecological day, then dither out.
-        if (!c.alive || c.action === 'dead') {
-          const since = c.deathTime != null ? world.time - c.deathTime : (a.deadAt == null ? (a.deadAt = world.time, 0) : world.time - a.deadAt);
-          // Stage ED (deadBody 1): drawn for as long as the simulation says the body exists; bones are drawn by remains.ts.
-          if (c.remains !== undefined) a.fade = c.remains === 'body' ? 0 : damp(a.fade, 1, 0.8, dt);
-          // A carried body stays visible; once put down it fades over a few seconds where it lies.
-          else if (a.carry !== 0 && a.deadCarried) a.fade = 0;
-          else if (a.deadDrop) a.fade = damp(a.fade, smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since), 0.8, dt);
-          else a.fade = smoothstep(DEAD_VISIBLE_HOURS - 4, DEAD_VISIBLE_HOURS, since);
-        } else { a.fade = 0; a.deadAt = null; }
-        const dimTarget = frame.highlightTroopId != null && c.troopId !== frame.highlightTroopId ? 0.75 : 0;
-        a.dim = damp(a.dim, dimTarget, 5, dt);
-        a.troopColor = troopColor.get(c.troopId) ?? '#cccccc';
-        // Visibility + LOD from projected size.
-        const s = a.morph.size;
-        const vx = a.lastSkinFrame >= 0 ? a.bx : a.x, vz = a.lastSkinFrame >= 0 ? a.bz : a.z;
-        sphere.center.set(vx, (a.by || ctx.groundHeight(vx, vz)) + 0.5 * s, vz); sphere.radius = 1.2 * s;
-        a.visible = a.fade < 0.999 && frustum.intersectsSphere(sphere);
-        a.px = pixelSize(cam, viewH, s, sphere.center.x, sphere.center.y, sphere.center.z);
-        // Contacts are planted on LOD0 + LOD1 ('high') or LOD0 ('medium'), evaluated every frame while planted.
-        const plant = !carried && a.visible && c.alive && a.elevated < 0.5 && plantMinPx > 0 && a.px > plantMinPx;
-        // Pose rate: every frame up close, ≥ 20 Hz for moving animals (A14), 12 Hz for small still ones.
-        const interval = !a.visible ? 0.25 : plant || a.px > 60 ? 0 : a.px > 25 ? 1 / 30 : a.moving && a.lapse < 0.5 ? 1 / 20 : 1 / 12;
-        a.poseAccum += dt;
-        const cut = frameCut || a.track.jumped || a.riding !== a.carrierId || a.riderMode !== a.carry;
-        if (cut) { a.headLag.valid = false; clearCover(a); }
-        a.riding = a.carrierId; a.riderMode = a.carry;
-        a.poseAge += Math.max(0, frame.dt);
-        const needPose = a.cues.roll.stamp === frameNo || a.cues.rain.active || a.cues.caller || cut || a.poseAccum >= interval || a.clip === '' || a.lastSkinFrame < 0;
-        // The body frame comes first: contact planting converts between world and body space.
-        // (Second reading of stage W11: a carried body does not clamber. placeGrounded, which alone ends the clamber,
-        // is not asked for it: an infant picked up on its way to a seat kept the flag for as long as it was carried.)
-        if (carried) { a.clamber = false; a.clamberK = 0; if (a.putDown) placeGrounded(a); placeCarried(a, dt); }
-        else placeGrounded(a);
-        prepareTransfer(a, cut);
-        if (needPose || a.transfer.mask) {
-          const acc = a.poseAge;
-          evaluatePose(a, Math.max(dtAnim, acc * animRate), acc, cam, plant);
-          // First evaluation: stagger by slot so animals sharing a pose rate do not all evaluate on one frame.
-          a.poseAge = 0; a.posed = frameNo;
-          a.poseAccum = a.lastSkinFrame < 0 ? -hash01(a.slot, 77) * 0.08 : 0;
-        }
-        const mother = a.carry && a.carryBlend > 0 ? anims.get(a.carrierId) : undefined;
-        if (mother) clearRider(a, mother);
-        if (!needPose && (a.act !== 'play' || !c.alive || c.mood === 'fearful' || (c.vocal && c.vocal !== 'laugh' && (c.vocalUntil ?? 0) >= world.time))) clearCover(a);
-        if (a.cues.rain.active) rainContact(a);
-        finishAnim(a); a.lastSkinFrame = frameNo;
-        if (a.fade <= 0.5) packProxyRow(proxies[a.slot], a, hostTree(a));
-        // Wading (C7): an animal moving through the channel rings the water about three times a second.
-        if (ctx.ripple && !a.cues.rain.active && a.visible && a.moving && !carried && a.elevated < 0.5 && ctx.groundHeight(a.x, a.z) < 0.3 && Math.floor(animClock * 3 + a.id * 0.37) !== Math.floor((animClock - dtAnim) * 3 + a.id * 0.37)) ctx.ripple(a.x, a.z, 0.8);
-        writeParams(a, now);
+      const cp = cam.position, cq = cam.quaternion, cs = cam.scale, pm = cam.projectionMatrix.elements;
+      if (cam.parent !== null || cp.x !== CAM_PREV[0] || cp.y !== CAM_PREV[1] || cp.z !== CAM_PREV[2] ||
+          cq.x !== CAM_PREV[3] || cq.y !== CAM_PREV[4] || cq.z !== CAM_PREV[5] || cq.w !== CAM_PREV[6] ||
+          cs.x !== CAM_PREV[7] || cs.y !== CAM_PREV[8] || cs.z !== CAM_PREV[9] ||
+          pm[0] !== CAM_PREV[10] || pm[5] !== CAM_PREV[11] || pm[10] !== CAM_PREV[12] || pm[14] !== CAM_PREV[13]) {
+        cam.updateMatrixWorld();
+        projView.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+        frustum.setFromProjectionMatrix(projView);
+        CAM_PREV[0] = cp.x; CAM_PREV[1] = cp.y; CAM_PREV[2] = cp.z;
+        CAM_PREV[3] = cq.x; CAM_PREV[4] = cq.y; CAM_PREV[5] = cq.z; CAM_PREV[6] = cq.w;
+        CAM_PREV[7] = cs.x; CAM_PREV[8] = cs.y; CAM_PREV[9] = cs.z;
+        CAM_PREV[10] = pm[0]; CAM_PREV[11] = pm[5]; CAM_PREV[12] = pm[10]; CAM_PREV[13] = pm[14];
       }
     }
+    const viewH = view.h || 800;
+    frame.viewW = view.w; frame.viewH = view.h;
+    const rw = frame.rain * 1.25;
+    const wetTgt = rw < 0 ? 0 : rw > 1 ? 1 : rw;
+    const curWet = mats.uniforms.uWet.value;
+    if (curWet !== wetTgt) {
+      let nw = curWet + (wetTgt - curWet) * (1 - Math.exp(-0.6 * dt));
+      if (Math.abs(wetTgt - nw) < 1e-6) nw = wetTgt;
+      mats.uniforms.uWet.value = nw;
+    }
+    mats.uniforms.uTime.value = now;
+    const closeTgt = frame.closeView ? 1 : 0;
+    let ck = SC[SC_CLOSE_K];
+    if (ck !== closeTgt) {
+      ck += (closeTgt - ck) * (1 - Math.exp(-3 * dt));
+      if (Math.abs(closeTgt - ck) < 1e-6) ck = closeTgt;
+      SC[SC_CLOSE_K] = ck;
+    }
+    const keyHeight = key instanceof THREE.DirectionalLight
+      ? (key.position.y - key.target.position.y) / Math.max(0.001, key.position.distanceTo(key.target.position)) : 1;
+    if (lightPrev[0] !== daylight || lightPrev[1] !== ck || lightPrev[2] !== frame.rain || lightPrev[3] !== keyHeight) {
+      CL_ARGS[0] = daylight; CL_ARGS[1] = ck; CL_ARGS[2] = frame.rain; CL_ARGS[3] = keyHeight;
+      setChimpLightAt(mats.uniforms, CL_ARGS, lightPrev);
+    }
+
+    const a0 = perf.on ? perfNow() : 0;
+    stepAnimals(frame, cam, orderCount, viewH);
 
     for (let i = 0; i < pairCount; i++) {
       const p = pairings[i];
@@ -3766,41 +5078,58 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (a && a.slot === i && a.fade <= 0.5 && a.posed >= 0) snapshot.rows[snapshot.count++] = row;
     }
     snapshot.serial++;
+    publishKinetic(frame, cam, usedPhaseA);
     syncHero();
-    heroFadeT = debug.lodFade ? Math.min(LOD_FADE, heroFadeT + dt) : LOD_FADE;
-    const heroK = heroOut && heroFadeT < LOD_FADE ? Math.max(0.001, 1 - heroFadeT / LOD_FADE) : 0;
+    SC[SC_HERO_FADE_T] = debug.lodFade ? Math.min(K_LOD_FADE, SC[SC_HERO_FADE_T] + dt) : K_LOD_FADE;
+    const heroK = heroOut && SC[SC_HERO_FADE_T] < K_LOD_FADE ? Math.max(0.001, 1 - SC[SC_HERO_FADE_T] / K_LOD_FADE) : 0;
     let heroOutCount = 0;
     counts.fill(0);
     shells[0].buffer.count = shells[1].buffer.count = 0;
     props.begin();
     // One hero in the world. It takes the level only once the last holder has left it.
-    const heroId = debug.hero.id = pickHero(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, dt);
+    const heroId = debug.hero.id = _pickHeroAt(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, SC, SC_DT);
     const heroFree = !heroLevelHeld(animList, heroId);
+    const doLodFade = debug.lodFade, heroFading = heroK > 0;
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       if (!a.visible) {
         a.hadTips = a.drainTips = false;
         // Out of view nothing is drawn: a former hero comes back at level 0, not as a second hero mesh fading out.
-        if (a.lod === 3) { a.lod = a.lodFrom = 0; a.lodT = LOD_FADE; } else if (a.lodFrom === 3) a.lodT = LOD_FADE;
+        if (a.lod === 3) { a.lod = a.lodFrom = 0; a.lodT = K_LOD_FADE; } else if (a.lodFrom === 3) a.lodT = K_LOD_FADE;
         continue;
       }
-      const lod = holdHeroLod(a.lod, selectLod(a.px, a.lod, ready, a.id === heroId && (heroFree || a.lod === 3)), heroK > 0);
-      if (a.lod !== lod) { debug.lodSwitches++; if (debug.lodFade) debug.lodBlends++; }
-      const k = advanceLod(a, lod, dt, debug.lodFade);
+      const prevLod = a.lod, px = a.px, fine = prevLod === 0 || prevLod === 3;
+      const allowHero = a.id === heroId && (heroFree || prevLod === 3);
+      let rawLod: number;
+      if ((ready & 1) && (px > 160 || (fine && px >= 135))) {
+        rawLod = allowHero && (ready & 8) && (px > K_HERO_ENTER_PX || (prevLod === 3 && px >= K_HERO_EXIT_PX)) ? 3 : 0;
+      } else {
+        rawLod = (ready & 2) && (px > 55 || (prevLod !== 2 && px >= 45)) ? 1 : 2;
+      }
+      const lod = heroFading && rawLod !== prevLod && (rawLod === 3 || prevLod === 3) ? prevLod : rawLod;
+      if (a.lod !== lod) {
+        debug.lodSwitches++; if (doLodFade) debug.lodBlends++;
+        const reversing = lod === a.lodFrom && a.lodT < K_LOD_FADE;
+        if (reversing || a.lodT >= K_LOD_FADE * 0.5) { a.lodFrom = a.lod; a.drainTips = a.hadTips; }
+        a.lod = lod;
+        a.lodT = reversing ? K_LOD_FADE - a.lodT : 0;
+      }
+      a.lodT = doLodFade ? (a.lodT + dt < K_LOD_FADE ? a.lodT + dt : K_LOD_FADE) : K_LOD_FADE;
+      const k = a.lodT < K_LOD_FADE ? (1 - a.lodT / K_LOD_FADE > 0.001 ? 1 - a.lodT / K_LOD_FADE : 0.001) : 0;
       slotAttrs[lod].array[counts[lod]] = a.slot;
       const protect = frame.closeView || a.id === frame.selectedId;
-      fadeAttrs[lod].array[counts[lod]++] = k ? bodyLodFade(k, true, protect) : 0;
+      fadeAttrs[lod].array[counts[lod]++] = k ? (protect ? (1 - 2 * k < 0 ? 1 - 2 * k : 0) : -k) : 0;
       if (k) {
         slotAttrs[a.lodFrom].array[counts[a.lodFrom]] = a.slot;
-        fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = bodyLodFade(k, false, protect);
+        fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = protect ? (2 * k < 1 ? 2 * k : 1) : k;
       } else if (heroK && lod === 3 && heroOut) {
         // W6: the hero surface changed under a settled animal; dissolve from the old one into the new.
-        fadeAttrs[3].array[counts[3] - 1] = bodyLodFade(heroK, true, protect);
+        fadeAttrs[3].array[counts[3] - 1] = protect ? (1 - 2 * heroK < 0 ? 1 - 2 * heroK : 0) : -heroK;
         heroOut.slots.array[heroOutCount] = a.slot;
-        heroOut.fades.array[heroOutCount++] = bodyLodFade(heroK, false, protect);
+        heroOut.fades.array[heroOutCount++] = protect ? (2 * heroK < 1 ? 2 * heroK : 1) : heroK;
       }
       shellK[a.slot] = k;
-      if (a.px > 18) emitProps(a);
+      if (px > 18) emitProps(a);
     }
     props.end();
     // GP-5: the bodies are what they are. Shell layers come out of what the shot's budget has left: the focal animal's
@@ -3815,29 +5144,48 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const heroPartner = heroId >= 0 ? anims.get(heroId)?.partnerId ?? -1 : -1, selectedPartner = selectedId >= 0 ? anims.get(selectedId)?.partnerId ?? -1 : -1;
       for (let index = 0; index < animList.length; index++) {
         const a = animList[index], rank = shellRanks[a.slot] = shellRank(a, heroId, selectedId, heroPartner, selectedPartner);
-        if (rank === 2 && shellLayersWanted(a, shellK[a.slot], q, false)) others++;
+        if (rank === 2 && _shellLayersWanted(a, shellK[a.slot], q, false)) others++;
       }
       for (let rank = 0; rank < 2; rank++) {
         for (let index = 0; index < animList.length; index++) {
           const a = animList[index];
           if (!a.visible || shellRanks[a.slot] !== rank) continue;
-          const grant = Math.min(shellLayersWanted(a, shellK[a.slot], q, false), Math.floor(room / layerTriangles));
+          const grant = Math.min(_shellLayersWanted(a, shellK[a.slot], q, false), Math.floor(room / layerTriangles));
           shellGrant[a.slot] = grant; room -= grant * layerTriangles;
         }
       }
     }
     const each = others ? Math.floor(room / (others * layerTriangles)) : 0;
-    const ease = debug.lodFade ? dt / LOD_FADE : 1;
+    const ease = debug.lodFade ? dt / K_LOD_FADE : 1;
+    const fineBuf = shells[0].buffer, midBuf = shells[1].buffer, hs = debug.heroShells, maxQ = q === 'high' ? 3 : 1, qLow = q === 'low', closeV = frame.closeView;
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index], rank = budgeted ? shellRanks[a.slot] : 0;
       // Out of view nothing eases: the animal comes back as the budget has it, not with a coat that then thins out.
       if (!a.visible) { a.shellCut = budgeted && rank === 2 && each === 0 ? 1 : 0; continue; }
-      const k = shellK[a.slot], want = shellLayersWanted(a, k, q, debug.heroShells);
-      const grant = !budgeted ? want : rank < 2 ? shellGrant[a.slot] : Math.min(want, each);
+      const k = shellK[a.slot];
+      const ok = a.fade < 0.01 && !a.carry && !qLow;
+      const nowS = ok && (a.lod === 0 || (hs && a.lod === 3)), fromS = ok && k > 0 && (a.lodFrom === 0 || (hs && a.lodFrom === 3));
+      const want = nowS || fromS ? maxQ : 0;
+      const grant = !budgeted ? want : rank < 2 ? shellGrant[a.slot] : (want < each ? want : each);
       withheld += want - grant;
       // Taken away or given back over the length of a level change. While they thin out the animal draws all it asked for.
-      a.shellCut = want > 0 && grant === 0 ? Math.min(1, a.shellCut + ease) : Math.max(0, a.shellCut - ease);
-      packShells(a, shells[0].buffer, shells[1].buffer, k, q, frame.closeView, debug.heroShells, grant > 0 ? grant : want, a.shellCut);
+      a.shellCut = want > 0 && grant === 0 ? (a.shellCut + ease < 1 ? a.shellCut + ease : 1) : (a.shellCut - ease > 0 ? a.shellCut - ease : 0);
+      const layers = grant > 0 ? grant : want, cutS = a.shellCut;
+      a.hadTips = false;
+      if (!ok) { a.drainTips = false; continue; }
+      const nS = maxQ < layers ? maxQ : layers;
+      if ((nowS || fromS) && nS > 0 && cutS < 1) {
+        const sign = (nowS && fromS) || !k ? (cutS > 0 ? 1 - cutS : 0) : nowS ? -k : k;
+        for (let j = 1; j <= nS; j++) { fineBuf.slots[fineBuf.count] = a.slot; fineBuf.depth[fineBuf.count] = j / nS; fineBuf.fades[fineBuf.count++] = sign; }
+      }
+      if (!closeV || q !== 'high') { a.drainTips = false; continue; }
+      if (a.lod === 1 && a.px > 250) {
+        const sign = k ? -k : 0;
+        for (let j = 1; j <= 3; j++) { midBuf.slots[midBuf.count] = a.slot; midBuf.depth[midBuf.count] = j / 3; midBuf.fades[midBuf.count++] = sign; }
+        a.hadTips = true;
+      } else if (k && a.lodFrom === 1 && a.drainTips) {
+        for (let j = 1; j <= 3; j++) { midBuf.slots[midBuf.count] = a.slot; midBuf.depth[midBuf.count] = j / 3; midBuf.fades[midBuf.count++] = k; }
+      }
     }
     tri.withheld = withheld * layerTriangles;
     tri.shell = shells[0].buffer.count * layerTriangles + shells[1].buffer.count * trianglesOf(shells[1].mesh);
@@ -3862,15 +5210,26 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // faint there, but each overlapping hidden part laid its 14% over the last and the hidden part of the selected
     // animal read as a solid orange plank across a bough or a slab on its mother's back; blended by maximum, as tried in
     // the stage's second run, it was still a flat brown block over dark fur.)
-    xrayStrength = damp(xrayStrength, frame.closeView ? 0.85 : 0.92, 4, dt);
-    xray.uniforms.uOpacity.value = xrayStrength;
-    xray.uniforms.uBias.value = frame.closeView ? 1.2 : 0.9;
-    xray.uniforms.uFillK.value = frame.closeView ? 0.14 : 1;
+    const xrTgt = frame.closeView ? 0.85 : 0.92;
+    let xrayStrength = SC[SC_XRAY_STRENGTH];
+    if (xrayStrength !== xrTgt) {
+      xrayStrength += (xrTgt - xrayStrength) * (1 - Math.exp(-4 * dt));
+      if (Math.abs(xrTgt - xrayStrength) < 1e-6) xrayStrength = xrTgt;
+      SC[SC_XRAY_STRENGTH] = xrayStrength;
+    }
+    if (xray.uniforms.uOpacity.value !== xrayStrength) xray.uniforms.uOpacity.value = xrayStrength;
+    const xrBias = frame.closeView ? 1.2 : 0.9;
+    if (xray.uniforms.uBias.value !== xrBias) xray.uniforms.uBias.value = xrBias;
+    const xrFill = frame.closeView ? 0.14 : 1;
+    if (xray.uniforms.uFillK.value !== xrFill) xray.uniforms.uFillK.value = xrFill;
     if (frame.lens) xray.uniforms.uLens.value.copy(frame.lens); else xray.uniforms.uLens.value.w = 0;
-    xray.uniforms.uLensAspect.value = frame.aspect ?? 1.6;
+    const xrAsp = frame.aspect ?? 1.6;
+    if (xray.uniforms.uLensAspect.value !== xrAsp) xray.uniforms.uLensAspect.value = xrAsp;
     if (frame.closeView) xray.uniforms.uLine.value.copy(GOLD_LINE); else xray.uniforms.uLine.value.setRGB(0.015, 0.02, 0.018);
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    xray.uniforms.uViewport.value.set((view.w || 1440) * dpr, viewH * dpr);
+    const dpr0 = window.devicePixelRatio || 1, dpr = dpr0 < 1.5 ? dpr0 : 1.5;
+    const vpx = (view.w || 1440) * dpr, vpy = viewH * dpr;
+    const uv = xray.uniforms.uViewport.value;
+    if (uv.x !== vpx || uv.y !== vpy) { uv.x = vpx; uv.y = vpy; }
     let xc = 0;
     const focal = frame.selectedId != null ? anims.get(frame.selectedId) : undefined;
     if (xrayStrength > 0.02) for (let index = 0; index < animList.length; index++) {
@@ -3888,19 +5247,147 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     xrayOutline.count = xc; xrayMesh.count = frame.closeView ? 0 : xc; xraySlots.needsUpdate = true; xrayTint.needsUpdate = true;
     mats.texture.needsUpdate = true;
 
-    perfEnd('anim', a0);
-    // Overlays.
-    const o0 = perfNow();
-    nests.update(world, frame, dt);
-    remains.update(world, frame);
-    prey.update(world, frame, dt, animClock);
-    social.update(frame, animList, anims, dt);
-    fx.update(frame, world, anims, dt, animList);
-    selection.update(frame, anims, world, dt);
-    perfEnd('overlays', o0);
-    const l0 = perfNow();
+    if (perf.on) perfEnd('anim', a0);
+    // Overlays (skip empty subsystems so Map.values/forEach never allocate when unused).
+    const o0 = perf.on ? perfNow() : 0;
+    if (!hasActiveNests) {
+      for (let i = 0; i < world.chimps.length; i++) if (world.chimps[i].nest !== null) { hasActiveNests = true; break; }
+    }
+    if (hasActiveNests) nests.update(world, frame, dt);
+    if (!hasActiveRemains && world.deaths > 0) hasActiveRemains = true;
+    if (hasActiveRemains) remains.update(world, frame);
+    if (!hasActivePrey && world.prey.length > 0) hasActivePrey = true;
+    if (hasActivePrey) prey.update(world, frame, dt, SC[SC_ANIM_CLOCK]);
+    social.updateAt(frame, animList, anims, SC, SC_DT);
+    fx.updateAt(frame, world, anims, SC, SC_DT, animList);
+    selection.update(frame, anims, world);
+    if (perf.on) perfEnd('overlays', o0);
+    const l0 = perf.on ? perfNow() : 0;
     labels.update(frame, animList, anims, world, cam, social.parties, social.pulse, wayOf);
-    perfEnd('labels', l0);
+    if (perf.on) perfEnd('labels', l0);
+  }
+  function stepAnimals(frame: CreatureFrame, cam: THREE.Camera, nOrder: number, viewH: number) {
+    const camIsOrtho = !!(cam as THREE.OrthographicCamera).isOrthographicCamera;
+    const camX = cam.position.x, camY = cam.position.y, camZ = cam.position.z;
+    const camScale = camIsOrtho
+      ? viewH * (cam as THREE.OrthographicCamera).zoom / Math.max(1e-3, (cam as THREE.OrthographicCamera).top - (cam as THREE.OrthographicCamera).bottom)
+      : viewH * (cam as THREE.PerspectiveCamera).zoom / (2 * Math.tan((cam as THREE.PerspectiveCamera).fov * Math.PI / 360));
+    const dt = SC[SC_DT], dtAnim = SC[SC_DT_ANIM], animRate = SC[SC_ANIM_RATE_NOW], animClock = SC[SC_ANIM_CLOCK];
+    const planes = frustum.planes;
+    const hasBranchOffset = !!ctx.branchOffset;
+    for (let i = 0; i < nOrder; i++) {
+      const a = order[i];
+      const carried = a.carry !== 0;
+      const c = a.chimp;
+      const s = a.morph.size;
+      if (hasBranchOffset) applyBranchDeflection(a);
+      if (a.ap.transferStartFrame === frameNo) initTransferTargets(a);
+      const vx = a.lastSkinFrame >= 0 ? a.bx : a.x, vz = a.lastSkinFrame >= 0 ? a.bz : a.z;
+      let sy = 0;
+      if (a.lastSkinFrame >= 0) sy = a.by + 0.5 * s;
+      else sy = ctx.groundHeight(vx, vz) + 0.5 * s;
+      let vis = a.fade < 0.999;
+      if (vis) {
+        const nr = -1.2 * s;
+        for (let p = 0; p < 6; p++) {
+          const pl = planes[p], n = pl.normal;
+          if (n.x * vx + n.y * sy + n.z * vz + pl.constant < nr) { vis = false; break; }
+        }
+      }
+      a.visible = vis;
+      if (camIsOrtho) a.px = s * camScale;
+      else {
+        const ddx = vx - camX, ddy = sy - camY, ddz = vz - camZ;
+        const dist = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+        a.px = s * camScale / (dist > 0.1 ? dist : 0.1);
+      }
+      const plant = !carried && vis && c.alive && a.elevated < 0.5 && plantMinPx > 0 && a.px > plantMinPx;
+      const interval = !vis ? 0.25 : plant || a.px > 60 ? 0 : a.px > 25 ? 1 / 30 : a.moving && a.lapse < 0.5 ? 1 / 20 : 1 / 12;
+      a.poseAccum += dt;
+      const cut = a.ap.cutFrame === frameNo;
+      a.poseAge += frame.dt > 0 ? frame.dt : 0;
+      const needPose = a.cues.roll.stamp === frameNo || a.cues.rain.active || a.cues.caller || cut || a.poseAccum >= interval || a.clip === '' || a.lastSkinFrame < 0;
+      if (carried) placeCarried(a);
+      if (needPose || a.transfer.mask) {
+        const acc = a.poseAge;
+        const accAnim = acc * animRate;
+        SC[SC_POSE_DT_ANIM] = dtAnim > accAnim ? dtAnim : accAnim;
+        SC[SC_POSE_DT_REAL] = acc;
+        evaluatePose(a, cam, plant);
+        a.poseAge = 0; a.posed = frameNo;
+        a.poseAccum = a.lastSkinFrame < 0 ? -_hash01(a.slot, 77) * 0.08 : 0;
+      }
+      const mother = a.carry && a.carryBlend > 0 ? anims.get(a.carrierId) : undefined;
+      if (mother) clearRider(a, mother);
+      if (!needPose && (a.act !== 'play' || !c.alive || c.mood === 'fearful' || (c.vocal && c.vocal !== 'laugh' && (c.vocalUntil ?? 0) >= world.time))) clearCover(a);
+      if (a.cues.rain.active) rainContact(a);
+      finishAnim(a); a.lastSkinFrame = frameNo;
+      if (a.fade <= 0.5) packProxyRow(proxies[a.slot], a, hostTree(a));
+      if (ctx.ripple && !a.cues.rain.active && vis && a.moving && !carried && a.elevated < 0.5 && a.planeG < 0.3 && Math.floor(animClock * 3 + a.id * 0.37) !== Math.floor((animClock - dtAnim) * 3 + a.id * 0.37)) ctx.ripple(a.x, a.z, 0.8);
+      writeParams(a);
+    }
+  }
+  function publishKinetic(frame: CreatureFrame, cam: THREE.Camera, usedPhaseA: boolean) {
+    const dt = SC[SC_DT];
+    const focalId = frame.heroHint ?? frame.selectedId ?? -1;
+    const focalA = focalId >= 0 ? anims.get(focalId) : undefined;
+    snapIn.serial = usedPhaseA ? supportsSerial : (frame.serial ?? frameNo);
+    snapIn.focalId = focalId;
+    snapIn.focusX = frame.focusX !== undefined ? frame.focusX : focalA ? focalA.bx : cam.position.x;
+    snapIn.focusZ = frame.focusZ !== undefined ? frame.focusZ : focalA ? focalA.bz : cam.position.z;
+    snapIn.cut = frameCut;
+    beginSnapshot(kinetic, snapIn);
+    const coatWet = mats.uniforms.uWet.value;
+    for (let i = 0; i < animList.length; i++) {
+      const a = animList[i];
+      if (a.fade > 0.5 || a.posed < 0) continue;
+      const row = proxies[a.slot];
+      if (row.id !== a.id) continue;
+      let lMask = 0;
+      if (!a.track.jumped) {
+        for (let l = 0; l < 4; l++) {
+          const groundStance = (a.ap.stanceMask & (1 << l)) !== 0 && a.locks[l].state === 1;
+          if (groundStance || (a.cr.climbTree >= 0 && a.out.v[K_PI_CONTACT + l] > 0.5) || (a.cr.seated && l >= 2)) lMask |= 1 << l;
+        }
+      }
+      let ev = 0;
+      if (a.cr.landedFrame === frameNo) ev |= EVENT.landed;
+      if (a.transfer.phase !== 'idle') ev |= EVENT.transferred;
+      if (a.clip === 'display') ev |= EVENT.shake;
+      const dragging = a.cues.rain.active && a.out.propR === PROP.branch && !a.cues.released && a.ap.dragFrame === frameNo;
+      if (dragging) ev |= EVENT.drag;
+      if (a.clip === 'drum') ev |= EVENT.drum;
+      if (a.clip === 'drink') ev |= EVENT.drink;
+      if (a.cues.rain.active && a.cues.released) ev |= EVENT.release;
+      rowIn.slot = a.slot; rowIn.id = a.id; rowIn.hostTree = row.hostTree; rowIn.size = row.size;
+      rowIn.carried = row.carried; rowIn.low = row.low; rowIn.ageS = row.ageS;
+      rowIn.points = row.points; rowIn.relSize = a.morph.relSize; rowIn.dt = dt;
+      rowIn.limbContactMask = lMask; rowIn.eventLevel = ev;
+      rowIn.cut = a.ap.cutFrame === frameNo;
+      rowIn.charging = a.clip === 'charge' || (a.clip === 'gallop' && a.role === 1);
+      const perched = row.hostTree >= 0 && a.cr.onBranch;
+      rowIn.branchSeed = perched ? a.id : -1;
+      rowIn.branchU = perched ? a.branch.u : 0;
+      rowIn.rightHandConstrained = a.out.propR !== 0 && !a.cues.released;
+      rowIn.waterY = a.cr.waterY;
+      rowIn.wet = coatWet;
+      rowIn.dryGround = frame.rain < 0.1 && !(a.cr.waterY > -Infinity);
+      const en = a.chimp.energy ?? 0.5;
+      rowIn.burstStrength = en < 0 ? 0 : en > 1 ? 1 : en;
+      const pub = publishRow(kinetic, rowIn);
+      if (!pub) continue;
+      emitWakes(kinetic, a.slot);
+      emitWater(kinetic, a.slot);
+      emitEventBursts(kinetic, a.slot);
+      if (dragging) {
+        const d = a.cues.drop, sc = kinetic.scratch;
+        const spd = Math.sqrt(pub.vx * pub.vx + pub.vz * pub.vz);
+        sc[0] = d[0]; sc[1] = d[2]; sc[2] = a.ap.dragTipX; sc[3] = a.ap.dragTipZ;
+        sc[4] = pub.vx; sc[5] = pub.vz; sc[6] = 0.08 * a.morph.size; sc[7] = spd >= 1.5 ? 1 : spd / 1.5;
+        commitSlotWake(kinetic, a.slot, NO_LIMB);
+      }
+    }
+    finishSnapshot(kinetic);
   }
 
   function getPosition(id: number, out: THREE.Vector3) {
@@ -3914,14 +5401,67 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // name tags; the interface passes its own record. Nothing is allocated per call and nothing is written to the World.
   const DRAWN: DrawnAct = { action: 'rest', targetId: -1, about: false, way: 0 };
   const BODY: BodyState = { moving: false, climbing: false, gap: 0, shuffling: false, passive: false };
-  // This world's walking speed, for telling a feeding shuffle from a walk to a place (read once, as jump2 above: the
-  // layer is rebuilt when a simulation is swapped in).
   const walkMps = paramsOf(world).walkMps;
-  /** What the drawn body is doing: walking, going up or down, how far its path still is from the animal's place, and
-   * whether only a shuffle is left for it to play (drawn.ts readBody). */
-  function bodyOf(a: Anim): BodyState {
-    const c = a.chimp;
-    return readBody(BODY, a.track, c.position[0], Math.max(0, c.position[1] ?? 0), c.position[2], a.moving, a.carry !== 0 || !c.alive, walkMps);
+  const bodyOn = movingMps(walkMps) * 3600;
+  const shuffleMaxMps = K_SHUFFLE_SHARE * walkMps;
+  /** Allocation-free local copy of drawn.ts readBody + readDrawn (avoids Math.hypot & cross-module float boxing; GP-1). */
+  function readDrawnLocal(a: Anim): void {
+    const c = a.chimp, tr = a.track;
+    const cy = c.position[1] ?? 0, y = cy > 0 ? cy : 0;
+    const dx = tr.x - c.position[0], dy = tr.y - y, dz = tr.z - c.position[2];
+    const moving = a.moving || Math.sqrt(tr.vx * tr.vx + tr.vz * tr.vz) > bodyOn;
+    const climbing = Math.abs(tr.vy) > bodyOn;
+    const down = tr.vy < -bodyOn;
+    const gap = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    let shuffling = false;
+    if (!climbing && tr.n >= 3) {
+      const h = tr.hist;
+      let newer = tr.head * 4;
+      shuffling = true;
+      for (let k = 1; k <= 2; k++) {
+        const older = ((tr.head - k + K_HIST) % K_HIST) * 4;
+        const far = shuffleMaxMps * (h[newer] - h[older]) * 3600;
+        const sdx = h[newer + 1] - h[older + 1], sdy = h[newer + 2] - h[older + 2], sdz = h[newer + 3] - h[older + 3];
+        if (!(far > 0) || sdx * sdx + sdy * sdy + sdz * sdz > far * far) { shuffling = false; break; }
+        newer = older;
+      }
+    }
+    let striding = false;
+    if (tr.n >= 2) {
+      const h = tr.hist, newer = tr.head * 4, older = ((tr.head - 1 + K_HIST) % K_HIST) * 4;
+      if (h[newer] - h[older] <= K_SKIP_TICKS * K_TICK_HOURS) {
+        const far = shuffleMaxMps * (h[newer] - h[older]) * 3600;
+        const sdx = h[newer + 1] - h[older + 1], sdy = h[newer + 2] - h[older + 2], sdz = h[newer + 3] - h[older + 3];
+        striding = far > 0 && sdx * sdx + sdy * sdy + sdz * sdz > far * far;
+      }
+    }
+    const passive = a.carry !== 0 || !c.alive;
+    BODY.moving = moving; BODY.climbing = climbing; BODY.down = down; BODY.gap = gap;
+    BODY.shuffling = shuffling; BODY.striding = striding; BODY.passive = passive;
+
+    const actTr = a.acts, h = actTr.head, renderT = playback.renderT - a.late, rate = SC[SC_CUR_SIM_RATE];
+    let about = false, way: number = Way.none;
+    if (actTr.n > 0) {
+      const since = actTr.since, action = actTr.action[h], sign = BODY_SIGN[action];
+      const shows = sign === 'go' ? moving || climbing : sign === 'stay' ? (gap <= K_ARRIVED_M && !moving && !climbing) || shuffling : true;
+      if (since > -Infinity && actTr.shown !== since && !passive && shows && (sign !== 'stay' || renderT >= since)) { actTr.shown = since; actTr.shownAt = renderT; }
+      const unseen = actTr.unseen === since;
+      if (actTr.shown !== since && !passive && rate <= K_ABOUT_MAX_RATE && since > -Infinity) {
+        if (unseen) about = sign === 'stay' && (renderT >= since ? !shows : striding);
+        else if (sign === 'go') about = renderT < since + K_ABOUT_TICKS * K_TICK_HOURS && !shows;
+        else about = sign === 'stay' && (renderT < since || !shows);
+      }
+      if (about) {
+        actTr.told = since;
+        const mv = sign === 'stay' && !shuffling && (moving || climbing);
+        if (mv) actTr.left = since;
+        way = !mv ? (actTr.left === since || unseen ? Way.going : Way.soon) : !climbing ? Way.walking : down ? Way.down : Way.climbing;
+      }
+      actTr.plain = about ? NaN : since;
+    }
+    DRAWN.about = about; DRAWN.way = way;
+    DRAWN.action = about ? actTr.was : actTr.action[h];
+    DRAWN.targetId = about ? actTr.wasTarget : actTr.target[h];
   }
   // Stage W6: the reading is taken once a frame in update() (the poses use it too); the tags and the interface get that
   // same reading, so a tag and its body change at the same moment.
@@ -3974,7 +5514,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     out.size = s;
     return true;
   }
-  function hostTree(a: Anim) { return a.climbTree >= 0 ? a.climbTree : a.drumTree >= 0 ? a.drumTree : a.elevated > 0.5 ? (treeFor(a)?.id ?? -1) : -1; }
+  function hostTree(a: Anim) { return a.cr.climbTree >= 0 ? a.cr.climbTree : a.drumTree >= 0 ? a.drumTree : a.elevated > 0.5 ? (treeFor(a)?.id ?? -1) : -1; }
   function keepClearCandidates(out: KeepCandidate[], camera: THREE.Camera): number {
     let n = 0;
     for (let index = 0; index < animList.length; index++) {
@@ -4041,12 +5581,75 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     pickGeometry.dispose(); pickMaterial.dispose();
     props.dispose(); selection.dispose(); social.dispose(); labels.dispose(); fx.dispose(); nests.dispose(); remains.dispose(); prey.dispose();
     picks.length = 0; anims.clear(); animList.length = 0;
-    void lastElapsed;
+  }
+  /** Phase A (E/1, GK-20): resolve placement, carry & transfer state once and publish SupportLoads from a.transfer before EnvPasses.begin without running FK. */
+  function collectSupports(frame: CreatureFrame): SupportLoads {
+    if (disposed) return kinetic.loads;
+    preparePreFK(frame);
+    const serial = frame.serial ?? frameNo;
+    beginLoads(kinetic, serial);
+    for (let i = 0; i < animList.length; i++) riderKgArr[animList[i].slot] = 0;
+    // Fold carried infants' mass onto their carrier (a carried infant publishes no support row of its own).
+    for (let i = 0; i < animList.length; i++) {
+      const a = animList[i];
+      if (a.carry === 0 || a.carrierId < 0) continue;
+      const m = anims.get(a.carrierId);
+      if (m) { const r = a.morph.relSize; riderKgArr[m.slot] += 45 * r * r * r; }
+    }
+    for (let i = 0; i < animList.length; i++) {
+      const a = animList[i];
+      a.ap.supTree0 = -1; a.ap.supLimb0 = -1; a.ap.supU0 = 0.5; a.ap.supW0 = 1;
+      a.ap.supTree1 = -1; a.ap.supLimb1 = -1; a.ap.supU1 = 0.5; a.ap.supW1 = 0;
+      if (!a.chimp.alive || a.fade > 0.5 || a.carry !== 0) continue;
+      let tree0 = -1, limb0 = -1, u0 = 0.5, weight0 = 1;
+      let tree1 = -1, limb1 = -1, u1 = 0.5, weight1 = 0;
+      const tr = a.transfer;
+      if (tr.phase !== 'idle' && tr.tree >= 0) {
+        const uTr = tr.duration > 1e-4 ? (tr.elapsed < 0 ? 0 : tr.elapsed > tr.duration ? 1 : tr.elapsed / tr.duration) : 1;
+        const wTo = uTr * uTr * (3 - 2 * uTr), wFrom = 1 - wTo;
+        let bLimb = a.branch.limbIndex >= 0 ? a.branch.limbIndex : 0, bU = a.branch.u;
+        if (ctx.limbInfo?.(tr.tree, a.id, LIMB_INFO_SCRATCH)) { bLimb = LIMB_INFO_SCRATCH.limbIndex; bU = LIMB_INFO_SCRATCH.u; }
+        if (tr.from === 'branch' || tr.from === 'trunk') {
+          tree0 = tr.tree; limb0 = tr.from === 'branch' ? bLimb : 0; u0 = tr.from === 'branch' ? bU : 0; weight0 = wFrom;
+        }
+        if (tr.to === 'branch' || tr.to === 'trunk') {
+          tree1 = tr.tree; limb1 = tr.to === 'branch' ? bLimb : 0; u1 = tr.to === 'branch' ? bU : 0; weight1 = wTo;
+        }
+      } else if (tr.tree >= 0 && (tr.support === 'trunk' || tr.support === 'branch')) {
+        tree0 = tr.tree;
+        if (tr.support === 'trunk') { limb0 = 0; u0 = 0; }
+        else if (ctx.limbInfo?.(tr.tree, a.id, LIMB_INFO_SCRATCH)) { limb0 = LIMB_INFO_SCRATCH.limbIndex; u0 = LIMB_INFO_SCRATCH.u; }
+        else { limb0 = a.branch.limbIndex >= 0 ? a.branch.limbIndex : 0; u0 = a.branch.u; }
+      }
+      a.ap.supTree0 = tree0; a.ap.supLimb0 = limb0; a.ap.supU0 = u0; a.ap.supW0 = weight0;
+      a.ap.supTree1 = tree1; a.ap.supLimb1 = limb1; a.ap.supU1 = u1; a.ap.supW1 = weight1;
+      a.ap.supTree = tree0 >= 0 ? tree0 : tree1;
+      a.ap.supLimb = tree0 >= 0 ? limb0 : limb1;
+      a.ap.supU = tree0 >= 0 ? u0 : u1;
+      if (tree0 < 0 && tree1 < 0) continue;
+      const r = a.morph.relSize;
+      supIn.actorId = a.id;
+      supIn.massKg = 45 * r * r * r;
+      supIn.riderKg = riderKgArr[a.slot];
+      supIn.carried = false;
+      supIn.eventBits = (a.cr.landedFrame === frameNo ? EVENT.landed : 0) | (tr.phase !== 'idle' ? EVENT.transferred : 0) | (a.clip === 'display' ? EVENT.shake : 0);
+      supIn.tree0 = tree0; supIn.limb0 = limb0; supIn.u0 = u0; supIn.weight0 = weight0;
+      supIn.tree1 = tree1; supIn.limb1 = limb1; supIn.u1 = u1; supIn.weight1 = weight1;
+      const vDown = a.cr.leapActive && a.cr.leapDur > 0.05 ? -(a.cr.leapY1 - a.cr.leapY0) / a.cr.leapDur : -a.track.vy * SC[SC_PB_RATE];
+      supIn.downSpeed = vDown > 0 ? vDown : 0;
+      supIn.shakeGain = a.clip === 'display' || a.act === 'display' ? 1 : 0;
+      supIn.windX = 0; supIn.windZ = 0;
+      publishSupport(kinetic, supIn);
+    }
+    supportsSerial = serial;
+    phaseAPrepared = true;
+    phaseAFrame = frameNo;
+    return kinetic.loads;
   }
   function getGroundContacts(out: Float32Array, max: number) {
     return disposed ? 0 : writeGroundContacts(animList, proxies, ctx, out, max);
   }
-  return { picks, update, getGroundContacts, setOverlayPass: selection.setOverlayPass, renderOverlay: selection.renderOverlay,
+  return { picks, collectSupports, update, kinetic, getGroundContacts, setOverlayPass: selection.setOverlayPass, renderOverlay: selection.renderOverlay,
     keptProxies: () => disposed || !snapshot.serial ? undefined : snapshot, getPosition, getScale, bendSources, keepClearCandidates, portrait, labelAt: labels.hitTest, nearestAt, drawnAct,
     gpu: { rows: mats.texture, look: mats.uniforms, xray: xray.uniforms }, dispose, debug } as CreatureLayer & { debug: typeof debug };
 }
