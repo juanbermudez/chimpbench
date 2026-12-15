@@ -222,7 +222,11 @@ export interface C3HeroBinder {
   textures(): ChimpDetailTextures;
   /** Verifies resident P1 detail texture color spaces (`SRGBColorSpace` on albedo, `NoColorSpace` on all linear maps). */
   verifyTextureColorSpaces(): C3TextureColorSpaceReport;
-  /** Dedicated `<6,000`-vertex portrait bust for `family`, falling back to standalone `chimp/portrait-bust` or null. */
+  /**
+   * Dedicated `<6,000`-vertex portrait bust for `family`, falling back to standalone `chimp/portrait-bust` or null.
+   * Direct callers mutating a cached bust's attributes in place must set `attr.needsUpdate = true` (bumping
+   * `.version`) so the attribute stamp invalidates; the paired `createGpuPortrait` path additionally rescans on draw.
+   */
   portraitBust(family: ChimpFamily): THREE.BufferGeometry | null;
   /** Resolves `(age, sex)` and returns its dedicated `<6,000`-vertex portrait bust (or null). */
   portraitBustFor(age: number, sex: 'male' | 'female'): THREE.BufferGeometry | null;

@@ -239,6 +239,7 @@ export function createGpuPortrait(host: PortraitHost) {
   let activeBustBytes = 0;
   let activeBustToken = 0;
   let activeBustDrawn = false;
+  let activeBustTouched = false;
   let nextBustToken = 1;
   let bustMesh: T.Mesh | null = null, bustInstanced = false;
   let lastHeroMesh: T.Mesh | null = null, lastUsedBust = false;
@@ -300,30 +301,56 @@ export function createGpuPortrait(host: PortraitHost) {
 
   function retireActiveBust(forceImmediate = false): void {
     const wrap = activeBustWrap;
+    const mesh = bustMesh;
+    const wasInstanced = bustInstanced;
     const wasDrawn = activeBustDrawn;
     const bytes = activeBustBytes;
     const token = activeBustToken;
     activeBustWrap = null;
+    bustMesh = null;
+    bustInstanced = false;
     activeBustRaw = null;
     activeBustDrawn = false;
+    activeBustTouched = false;
     activeBustBytes = 0;
     activeBustToken = 0;
     clearActiveStamp();
-    if (wrap) {
-      if (builtGeometry === wrap) builtGeometry = null;
-      if (forceImmediate || !wasDrawn) {
-        liveWraps.delete(wrap);
-        detachSharedAndDispose(wrap);
-      } else {
-        defer(() => {
+    if (mesh) mesh.removeFromParent();
+    if (wrap || (mesh && wasInstanced)) {
+      if (wrap && builtGeometry === wrap) builtGeometry = null;
+      const cleanup = () => {
+        // Dispose wrapper BEFORE its mesh so Three's RenderObject.onGeometryDispose clears cached node attributes
+        // before Geometries.onDispose runs; shared/borrowed attributes detached here are never destroyed.
+        if (wrap) {
           liveWraps.delete(wrap);
           detachSharedAndDispose(wrap);
-        });
-      }
+        }
+        if (mesh && wasInstanced) (mesh as T.InstancedMesh).dispose();
+      };
+      if (forceImmediate || !wasDrawn) cleanup();
+      else defer(cleanup);
     }
     if (bytes > 0) {
       host.releaseBust?.(bytes, token);
     }
+  }
+
+  function createBustMeshFor(wrap: T.BufferGeometry, heroMesh: T.Mesh, material: T.Material | T.Material[]): T.Mesh {
+    const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
+    const mesh = isInstanced
+      ? new T.InstancedMesh(wrap, material, 1)
+      : new T.Mesh(wrap, material);
+    mesh.name = 'chimp-portrait-bust';
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    mesh.layers.set(PORTRAIT_LAYER);
+    mesh.visible = false;
+    if (isInstanced) (mesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
+    scene.add(mesh);
+    bustMesh = mesh;
+    bustInstanced = isInstanced;
+    return mesh;
   }
 
   function syncBustWrapper(rawBust: T.BufferGeometry, heroMesh: T.Mesh, forceNew: boolean): T.BufferGeometry {
@@ -337,6 +364,7 @@ export function createGpuPortrait(host: PortraitHost) {
       activeBustRaw = rawBust;
       activeBustWrap = wrap;
       activeBustDrawn = false;
+      activeBustTouched = false;
       recordActiveStamp(rawBust);
       liveWraps.add(wrap);
     }
@@ -364,7 +392,8 @@ export function createGpuPortrait(host: PortraitHost) {
       return null;
     }
 
-    const isNewRaw = activeBustRaw !== rawBust || !matchesActiveStamp(rawBust);
+    const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
+    const isNewRaw = activeBustRaw !== rawBust || !matchesActiveStamp(rawBust) || (bustMesh !== null && bustInstanced !== isInstanced);
     if (isNewRaw) {
       retireActiveBust(false);
       if (host.reserveBust) {
@@ -387,36 +416,41 @@ export function createGpuPortrait(host: PortraitHost) {
       }
     }
 
-    // Atomic transaction for wrapper creation, mesh setup, and binding: any false result or thrown exception rolls
-    // back unused wrappers immediately (or fences previously drawn ones), releases the reservation once, and falls
-    // back cleanly to the hero path with 0 B live bust retention.
+    // Atomic transaction for wrapper creation, dedicated mesh setup, and binding: each wrapper owns a distinct mesh
+    // (never mutating `mesh.geometry` across swaps so Three r186 RenderObjects keeps onGeometryDispose bound to the
+    // owning wrapper). Any false result or thrown exception rolls back unused wrappers immediately (or fences
+    // previously drawn ones), releases the reservation once, and falls back cleanly to the hero path.
     let bound = false;
     try {
       const wrap = syncBustWrapper(rawBust, heroMesh, isNewRaw);
-      const isInstanced = (heroMesh as T.InstancedMesh).isInstancedMesh === true;
-      if (!bustMesh || bustInstanced !== isInstanced) {
-        if (bustMesh) {
-          const oldMesh = bustMesh;
-          const oldInstanced = bustInstanced;
-          oldMesh.removeFromParent();
-          if (oldInstanced) defer(() => (oldMesh as T.InstancedMesh).dispose());
-        }
-        bustMesh = isInstanced
-          ? new T.InstancedMesh(wrap, heroMesh.material, 1)
-          : new T.Mesh(wrap, heroMesh.material);
-        bustMesh.name = 'chimp-portrait-bust';
-        bustMesh.castShadow = false;
-        bustMesh.receiveShadow = true;
-        bustMesh.frustumCulled = false;
-        bustMesh.layers.set(PORTRAIT_LAYER);
-        bustMesh.visible = false;
-        scene.add(bustMesh);
-        bustInstanced = isInstanced;
-      } else if (bustMesh.geometry !== wrap) {
-        bustMesh.geometry = wrap;
+      const mesh = bustMesh ?? createBustMeshFor(wrap, heroMesh, heroMesh.material);
+      if (isInstanced) (mesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
+      const priorMat = mesh.material;
+      const wasTouchedBeforeBind = activeBustTouched;
+      const wasDrawnBeforeBind = activeBustDrawn;
+      bound = host.bindBust ? host.bindBust(mesh, rawBust) : host.bind(mesh);
+      if (bound && wasTouchedBeforeBind && mesh.material !== priorMat) {
+        // Material swapped on a compiled/drawn wrapper: rotate to a fresh (wrapper, mesh) pair so the old wrapper
+        // disposes BEFORE the superseded material on the same completion fence without touching shared buffers.
+        const newMat = mesh.material;
+        const oldWrap = activeBustWrap!;
+        const oldMesh = mesh;
+        const oldInstanced = bustInstanced;
+        oldMesh.removeFromParent();
+        if (builtGeometry === oldWrap) builtGeometry = null;
+        activeBustWrap = null;
+        bustMesh = null;
+        const nextWrap = syncBustWrapper(rawBust, heroMesh, true);
+        const nextMesh = createBustMeshFor(nextWrap, heroMesh, newMat);
+        const cleanupOld = () => {
+          liveWraps.delete(oldWrap);
+          detachSharedAndDispose(oldWrap);
+          if (oldInstanced) (oldMesh as T.InstancedMesh).dispose();
+        };
+        if (wasDrawnBeforeBind) defer(cleanupOld);
+        else cleanupOld();
+        bound = host.bindBust ? host.bindBust(nextMesh, rawBust) : host.bind(nextMesh);
       }
-      if (isInstanced) (bustMesh as T.InstancedMesh).instanceMatrix.copy((heroMesh as T.InstancedMesh).instanceMatrix);
-      bound = host.bindBust ? host.bindBust(bustMesh, rawBust) : host.bind(bustMesh);
     } catch {
       bound = false;
     }
@@ -511,6 +545,7 @@ export function createGpuPortrait(host: PortraitHost) {
       if (drawMesh.material !== builtMaterial || drawMesh.geometry !== builtGeometry) {
         // New to this target: its pipeline is built off the frame and the picture is taken once it is there.
         const { material, geometry } = drawMesh;
+        if (useBust) activeBustTouched = true;
         busy = true;
         aimed(() => renderer.compileAsync(drawMesh, camera, scene), heroMesh, useBust).then(() => {
           busy = false; builtMaterial = material; builtGeometry = geometry;
@@ -519,7 +554,7 @@ export function createGpuPortrait(host: PortraitHost) {
         return;
       }
       last = now;
-      if (useBust) { stats.bustDraws++; activeBustDrawn = true; } else stats.heroFallbacks++;
+      if (useBust) { stats.bustDraws++; activeBustDrawn = true; activeBustTouched = true; } else stats.heroFallbacks++;
       targetDrawn = true;
       const t0 = performance.now();
       aimed(() => renderer.render(scene, camera), heroMesh, useBust);
@@ -538,26 +573,14 @@ export function createGpuPortrait(host: PortraitHost) {
     redraw(): boolean {
       if (disposed || !target || !builtGeometry) return false;
       targetDrawn = true;
-      if (lastUsedBust && activeBustWrap) activeBustDrawn = true;
+      if (lastUsedBust && activeBustWrap) { activeBustDrawn = true; activeBustTouched = true; }
       aimed(() => renderer.render(scene, camera), lastHeroMesh, lastUsedBust);
       return true;
     },
     dispose() {
       if (disposed) return;
       disposed = true; want = null;
-      const wasBustDrawn = activeBustDrawn;
       retireActiveBust(false);
-      if (bustMesh) {
-        const bm = bustMesh;
-        const wasInstanced = bustInstanced;
-        bustMesh = null;
-        bustInstanced = false;
-        bm.removeFromParent();
-        if (wasInstanced) {
-          if (wasBustDrawn) defer(() => (bm as T.InstancedMesh).dispose());
-          else (bm as T.InstancedMesh).dispose();
-        }
-      }
       lastHeroMesh = null; lastUsedBust = false;
       if (target) {
         const oldTarget = target;

@@ -1,12 +1,19 @@
 // Wave 3 C3-E: Dedicated <6,000-vertex portrait bust host adapter connecting webgpu-portrait.ts (`PortraitHost`)
-// to `GpuLedger` (`reserveBust`/`releaseBust` on `'portrait-bust'`, target release on `'portrait'`, serial-fenced
-// disposal queue driven by `ledger.submit`/`ledger.retire`), `createChimpBustStill` (0 morph loads, 0 vertex
-// samplers, <= 5 fragment samplers), and silent fallback to the hero portrait path (`bind(mesh)`).
+// to `GpuLedger` (`reserveBust`/`releaseBust` on `'portrait-bust'`, target release on `'portrait'`, per-ledger
+// shared serial-fenced completion dispatcher driven by `ledger.submit`/`ledger.retire`), `createChimpBustStill`
+// (0 morph loads, 0 vertex samplers, <= 5 fragment samplers), and silent fallback to the hero portrait path.
 //
-// Lifetime notes:
+// Lifetime & mutation contracts:
 // - Host-owned `'portrait'` target reservation (`PORTRAIT_BYTES`) and `'portrait-bust'` reservations are released
-//   when retired/disposed, with previously drawn wrappers, target, and materials disposed only once their submitted
-//   GPU serial completes in `ledger.retire(serial)`.
+//   when retired/disposed, with previously drawn wrappers, target, and materials disposed in two phases (wrappers
+//   before superseded materials) only once their submitted GPU serial completes in `ledger.retire(serial)`.
+// - One shared completion dispatcher per `GpuLedger` manages independent host subscriptions so a retiring host
+//   never removes a replacement host's hooks; original ledger methods are restored only once the last subscriber
+//   has drained. Supplying `requestCompletion(serial)` lets callers schedule `onSubmittedWorkDone -> retire(serial)`
+//   even when `ledger.pending() === 0`, including after teardown.
+// - Direct callers mutating a cached bust's attributes in place must bump `attr.needsUpdate = true` (advancing
+//   `.version`) before calling `bindBust` directly; the paired `createGpuPortrait` path additionally rescans with
+//   zero-allocation `isPortraitBustValid` on every portrait draw.
 // - When `bindHeroMesh` is omitted, the fallback `createBodyPacker` reserves `chimp-portrait-hero:<id>` rows tied to
 //   the caller's external hero `BufferGeometry` lifetime (released when the caller disposes that hero geometry,
 //   matching `tsl-chimp.ts:1415-1455`).
@@ -34,6 +41,100 @@ export { PORTRAIT_BUST_ASSET_ID, PORTRAIT_BUST_MAX_VERTICES };
 export const PORTRAIT_LEDGER_ROW = 'portrait';
 /** Ledger row name for the active `<6,000`-vertex dedicated portrait bust geometry. */
 export const PORTRAIT_BUST_LEDGER_ROW = 'portrait-bust';
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared per-ledger completion dispatcher (safe across overlapping / replaced hosts on the same GpuLedger).
+
+interface LedgerSubscriber {
+  onSubmit(serial: number): void;
+  onRetire(serial: number): void;
+}
+
+interface LedgerDispatcher {
+  origSubmit: GpuLedger['submit'];
+  origRetire: GpuLedger['retire'];
+  submittedSerial: number;
+  retiredSerial: number;
+  readonly subscribers: Set<LedgerSubscriber>;
+  installed: boolean;
+}
+
+const LEDGER_DISPATCHERS = new WeakMap<GpuLedger, LedgerDispatcher>();
+
+interface LedgerSubscription {
+  getSubmitted(): number;
+  getRetired(): number;
+  ensureSubscribed(minSubmitted?: number): void;
+  unsubscribe(): void;
+}
+
+function getOrCreateDispatcher(ledger: GpuLedger): LedgerDispatcher {
+  let disp = LEDGER_DISPATCHERS.get(ledger);
+  if (!disp) {
+    disp = {
+      origSubmit: ledger.submit,
+      origRetire: ledger.retire,
+      submittedSerial: -1,
+      retiredSerial: -1,
+      subscribers: new Set(),
+      installed: false,
+    };
+    LEDGER_DISPATCHERS.set(ledger, disp);
+  }
+  if (!disp.installed) {
+    const activeDisp = disp;
+    activeDisp.origSubmit = ledger.submit;
+    activeDisp.origRetire = ledger.retire;
+    ledger.submit = (serial: number) => {
+      activeDisp.origSubmit.call(ledger, serial);
+      if (serial > activeDisp.submittedSerial) activeDisp.submittedSerial = serial;
+      const snapshot = [...activeDisp.subscribers];
+      for (let i = 0; i < snapshot.length; i++) snapshot[i].onSubmit(activeDisp.submittedSerial);
+    };
+    ledger.retire = (serial: number) => {
+      activeDisp.origRetire.call(ledger, serial);
+      if (serial > activeDisp.retiredSerial) activeDisp.retiredSerial = Math.min(serial, activeDisp.submittedSerial);
+      const snapshot = [...activeDisp.subscribers];
+      for (let i = 0; i < snapshot.length; i++) snapshot[i].onRetire(activeDisp.retiredSerial);
+    };
+    activeDisp.installed = true;
+  }
+  return disp;
+}
+
+function subscribeLedger(ledger: GpuLedger, sub: LedgerSubscriber): LedgerSubscription {
+  let activeDisp = getOrCreateDispatcher(ledger);
+  activeDisp.subscribers.add(sub);
+  let active = true;
+  return {
+    getSubmitted: () => activeDisp.submittedSerial,
+    getRetired: () => activeDisp.retiredSerial,
+    ensureSubscribed(minSubmitted?: number) {
+      if (!active) {
+        activeDisp = getOrCreateDispatcher(ledger);
+        activeDisp.subscribers.add(sub);
+        active = true;
+      }
+      if (minSubmitted !== undefined && minSubmitted > activeDisp.submittedSerial) {
+        activeDisp.submittedSerial = minSubmitted;
+      }
+    },
+    unsubscribe() {
+      if (!active) return;
+      active = false;
+      activeDisp.subscribers.delete(sub);
+      if (activeDisp.subscribers.size === 0 && activeDisp.installed) {
+        activeDisp.installed = false;
+        ledger.submit = activeDisp.origSubmit;
+        ledger.retire = activeDisp.origRetire;
+        LEDGER_DISPATCHERS.delete(ledger);
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Host options & types.
 
 export interface C3PortraitHostOptions {
   readonly renderer: PortraitRenderer;
@@ -70,6 +171,13 @@ export interface C3PortraitHostOptions {
    * triggers immediate rollback (`releaseBust` + unused wrapper `.dispose()`) and silent hero fallback.
    */
   readonly allowBustBind?: (mesh: T.Mesh, bust: T.BufferGeometry) => boolean;
+  /**
+   * Optional GPU completion-request hook invoked whenever fenced disposal callbacks are queued for a submitted
+   * frame `serial` — even when `ledger.pending() === 0` — and rearmed whenever newer submissions or partial
+   * retirements leave callbacks pending (staying active after `dispose()`). Callers typically schedule
+   * `device.queue.onSubmittedWorkDone().then(() => ledger.retire(serial))`.
+   */
+  readonly requestCompletion?: (serial: number) => void;
 }
 
 export interface C3PortraitLedgerStats {
@@ -84,6 +192,7 @@ export interface C3PortraitLedgerStats {
   heroBinds: number;
   deferredDisposals: number;
   drainedDisposals: number;
+  completionRequests: number;
 }
 
 export type C3PortraitHost = PortraitHost & {
@@ -180,12 +289,12 @@ function makeEmptyHeroKey(): HeroMaterialKey {
 
 /**
  * Builds a complete Wave 3 C3-E `PortraitHost` wiring `GpuLedger` (`portrait` + token-scoped `'portrait-bust'`
- * `reserveBust`/`releaseBust` + serial-fenced `deferDispose` driven by `ledger.submit`/`ledger.retire`), dedicated
- * `<6,000`-vertex bust rendering via `createChimpBustStill` (0 morph loads, 0 vertex samplers, <= 5 fragment
- * samplers), and automatic silent fallback to `bind(mesh)`.
+ * `reserveBust`/`releaseBust` + shared per-ledger serial-fenced `deferDispose` + `requestCompletion` hook),
+ * dedicated `<6,000`-vertex bust rendering via `createChimpBustStill` (0 morph loads, 0 vertex samplers, <= 5
+ * fragment samplers), and automatic silent fallback to `bind(mesh)`.
  */
 export function createC3PortraitHost(options: C3PortraitHostOptions): C3PortraitHost {
-  const { renderer, scene, ledger, rows, look } = options;
+  const { renderer, scene, ledger, rows, look, requestCompletion } = options;
   const pLight = portraitLight(options.light);
   const bustPackCache = new WeakMap<object, PackedBody>();
   const bustStamps = new WeakMap<T.BufferGeometry, BustAttrStamp>();
@@ -201,63 +310,105 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     heroBinds: 0,
     deferredDisposals: 0,
     drainedDisposals: 0,
+    completionRequests: 0,
   };
 
-  // Serial-indexed completion fence driven by `ledger.submit`/`ledger.retire`. Kept attached past `dispose()` until
-  // every queued disposal callback drains on completion, even when no other ledger rows remain pending.
-  const retirementQueue: { fence: number; fn: () => void }[] = [];
-  let submittedSerial = -1;
-  let retiredSerial = -1;
+  // Two-phase serial-indexed retirement queues:
+  //   Phase 1 (`geometryQueue`): bust wrappers & meshes (runs BEFORE materials at the same fence so Three's
+  //                              RenderObject.onGeometryDispose clears cached node attributes before Geometries.onDispose)
+  //   Phase 2 (`materialQueue`): replaced/torn-down NodeMaterials
+  const geometryQueue: { fence: number; fn: () => void }[] = [];
+  const materialQueue: { fence: number; fn: () => void }[] = [];
+  let completionRequestedFor = -1;
   let disposed = false;
-  let hooksInstalled = true;
-  const origSubmit = ledger.submit;
-  const origRetire = ledger.retire;
 
-  function maybeRestoreLedgerHooks(): void {
-    if (!hooksInstalled || !disposed || retirementQueue.length > 0) return;
-    hooksInstalled = false;
-    ledger.submit = origSubmit;
-    ledger.retire = origRetire;
+  const totalPending = (): number => geometryQueue.length + materialQueue.length;
+
+  function maxPendingFence(): number {
+    let maxF = -1;
+    for (let i = 0; i < geometryQueue.length; i++) if (geometryQueue[i].fence > maxF) maxF = geometryQueue[i].fence;
+    for (let i = 0; i < materialQueue.length; i++) if (materialQueue[i].fence > maxF) maxF = materialQueue[i].fence;
+    return maxF;
+  }
+
+  function signalCompletion(fence: number, force = false): void {
+    if (!requestCompletion || fence < 0) return;
+    if (!force && fence <= completionRequestedFor) return;
+    completionRequestedFor = fence;
+    stats.completionRequests++;
+    requestCompletion(fence);
+  }
+
+  function drainQueue(queue: { fence: number; fn: () => void }[], upToSerial: number, ready: (() => void)[]): void {
+    let kept = 0;
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      if (item.fence <= upToSerial) ready.push(item.fn);
+      else queue[kept++] = item;
+    }
+    queue.length = kept;
+  }
+
+  let seenSubmitted = -1;
+  let seenRetired = -1;
+  const ledgerSub = subscribeLedger(ledger, {
+    onSubmit(serial) {
+      if (serial > seenSubmitted) seenSubmitted = serial;
+    },
+    onRetire(upToSerial) {
+      if (upToSerial > seenRetired) seenRetired = upToSerial;
+      drainRetired(upToSerial);
+    },
+  });
+
+  function maybeUnsubscribe(): void {
+    if (disposed && totalPending() === 0) ledgerSub.unsubscribe();
   }
 
   function drainRetired(upToSerial: number): void {
-    if (retirementQueue.length === 0) {
-      maybeRestoreLedgerHooks();
+    if (totalPending() === 0) {
+      completionRequestedFor = -1;
+      maybeUnsubscribe();
       return;
     }
-    let kept = 0;
     const ready: (() => void)[] = [];
-    for (let i = 0; i < retirementQueue.length; i++) {
-      const item = retirementQueue[i];
-      if (item.fence <= upToSerial) ready.push(item.fn);
-      else retirementQueue[kept++] = item;
-    }
-    retirementQueue.length = kept;
+    // Phase 1: geometry/wrapper disposals strictly BEFORE Phase 2 material disposals.
+    drainQueue(geometryQueue, upToSerial, ready);
+    drainQueue(materialQueue, upToSerial, ready);
     for (let i = 0; i < ready.length; i++) {
       stats.drainedDisposals++;
       ready[i]();
     }
-    maybeRestoreLedgerHooks();
+    if (totalPending() === 0) {
+      completionRequestedFor = -1;
+      maybeUnsubscribe();
+    } else {
+      // Rearm completion for newer still-pending submissions so single-flight schedulers never stall.
+      const nextFence = maxPendingFence();
+      if (nextFence > upToSerial) signalCompletion(nextFence, true);
+    }
   }
 
-  ledger.submit = (serial: number) => {
-    origSubmit.call(ledger, serial);
-    if (serial > submittedSerial) submittedSerial = serial;
-  };
-  ledger.retire = (serial: number) => {
-    origRetire.call(ledger, serial);
-    if (serial > retiredSerial) retiredSerial = Math.min(serial, submittedSerial);
-    drainRetired(retiredSerial);
-  };
-
-  function deferDispose(fn: () => void): void {
-    if (submittedSerial > retiredSerial) {
-      retirementQueue.push({ fence: submittedSerial, fn });
+  function enqueueDeferred(queue: { fence: number; fn: () => void }[], fn: () => void): void {
+    const submitted = Math.max(ledgerSub.getSubmitted(), seenSubmitted);
+    const retired = Math.max(ledgerSub.getRetired(), seenRetired);
+    if (submitted > retired) {
+      ledgerSub.ensureSubscribed(submitted);
+      queue.push({ fence: submitted, fn });
       stats.deferredDisposals++;
+      signalCompletion(submitted, false);
     } else {
       stats.drainedDisposals++;
       fn();
     }
+  }
+
+  function deferDispose(fn: () => void): void {
+    enqueueDeferred(geometryQueue, fn);
+  }
+
+  function deferMaterialDispose(mat: T.NodeMaterial): void {
+    enqueueDeferred(materialQueue, () => mat.dispose());
   }
 
   const fallbackHeroPacker = options.bindHeroMesh
@@ -341,10 +492,6 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
     return false;
   }
 
-  function deferMaterialDispose(mat: T.NodeMaterial): void {
-    deferDispose(() => mat.dispose());
-  }
-
   function ensureBustMaterial(v2: ChimpV2Bindings | undefined, rawBust: T.BufferGeometry): T.NodeMaterial {
     // Only bind UV-sampled detail maps when the bust geometry carries a `uv` attribute (all P1 v2 busts do;
     // procedural sliced fallback busts omit `uv` and stay on the pure procedural still shader).
@@ -375,8 +522,9 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
       return bustMat;
     }
 
+    const nextMat = createChimpBustStill(rows, pLight, look, hasV2 ? effV2 : undefined, rawBust);
     if (bustMat) deferMaterialDispose(bustMat);
-    bustMat = createChimpBustStill(rows, pLight, look, hasV2 ? effV2 : undefined, rawBust);
+    bustMat = nextMat;
     bustKey.hasV2 = hasV2;
     bustKey.albedo = albedo;
     bustKey.normal = normal;
@@ -454,9 +602,10 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
       return heroMat;
     }
 
-    if (heroMat) deferMaterialDispose(heroMat);
     const finalV2 = hasV2 ? { ...effV2!, hasTangent, hasPart } : undefined;
-    heroMat = createChimpStill(rows, pLight, look, finalV2);
+    const nextMat = createChimpStill(rows, pLight, look, finalV2);
+    if (heroMat) deferMaterialDispose(heroMat);
+    heroMat = nextMat;
     heroKey.hasV2 = hasV2;
     heroKey.albedo = albedo;
     heroKey.normal = normal;
@@ -638,7 +787,7 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
       return ledger.rows().get(PORTRAIT_LEDGER_ROW) ?? 0;
     },
     pendingDisposals(): number {
-      return retirementQueue.length;
+      return totalPending();
     },
     dispose(): void {
       if (disposed) return;
@@ -649,16 +798,16 @@ export function createC3PortraitHost(options: C3PortraitHostOptions): C3Portrait
         const oldBustMat = bustMat;
         bustMat = null;
         bustKeyReady = false;
-        deferDispose(() => oldBustMat.dispose());
+        deferMaterialDispose(oldBustMat);
       }
       if (heroMat) {
         const oldHeroMat = heroMat;
         heroMat = null;
         heroKeyReady = false;
-        deferDispose(() => oldHeroMat.dispose());
+        deferMaterialDispose(oldHeroMat);
       }
       lastOwnedBustGeo = null;
-      maybeRestoreLedgerHooks();
+      maybeUnsubscribe();
     },
   };
 }
