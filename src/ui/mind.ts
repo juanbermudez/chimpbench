@@ -120,11 +120,51 @@ function storyStrip(ctx: Ctx, tr: DecisionTraceView): string {
 
 const whoChip = (card: DecisionCard) => `<span class="who who-${card.engine.id}" title="${esc(card.engine.note)}">${card.engine.id === 'rules' ? icon('ladder') : card.engine.id === 'none' || card.engine.id === 'single-option' ? '' : icon('spark')}${esc(card.engine.label)}</span>`;
 
+function bioTraceCard(tr: DecisionTraceView): string {
+  const bt = tr.bioTrace;
+  if (!bt) return '';
+  const sb = bt.sBio ?? {};
+  const num = (v: unknown, fallback = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+  const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+  const fastBuf = num(sb.fastBufDays, 0);
+  const cBuf = num(sb.cBuf, 0);
+  const gutDensity = num(sb.gutDensity, 1.8);
+  const affil = num(sb.affil ?? sb.affiliation, 0);
+  const arousal = num(sb.arousal, 0);
+  const latch = Boolean(sb.oestrusLatch);
+  const allo = num(bt.allostaticLoad, 0);
+  const pfc = num(bt.pfcWeight, 0.5);
+  const amyg = num(bt.amygWeight, 0.5);
+  const da = num(bt.daPhasic, 0);
+  const meters: Array<{ label: string; fill: number; value: string; neg?: boolean }> = [
+    { label: 'Fast Buffer', fill: clamp01((fastBuf + 0.25) / 1.5), value: `${fastBuf.toFixed(2)}d (c ${cBuf.toFixed(2)})` },
+    { label: 'Gut Density', fill: clamp01(gutDensity / 2.5), value: `${gutDensity.toFixed(2)} kcal/g`, neg: gutDensity < 1.25 },
+    { label: 'Affiliation (OT)', fill: clamp01(affil), value: `${pct(affil)}%` },
+    { label: 'Arousal', fill: clamp01(arousal), value: `${pct(arousal)}%${latch ? ' · latch' : ''}`, neg: arousal > 0.5 },
+    { label: 'Allostatic Load', fill: clamp01(allo), value: `${pct(allo)}%`, neg: allo > 0.3 },
+    { label: 'dlPFC vs BLA', fill: clamp01(pfc / Math.max(1e-6, pfc + amyg)), value: `PFC ${pct(pfc)}% / BLA ${pct(amyg)}%` },
+  ];
+  const tags = bt.optionTags ? Object.entries(bt.optionTags).filter(([, v]) => Boolean(v)) : [];
+  const budgetNote = bt.inputTokens !== undefined
+    ? `${bt.inputTokens} tok · ${bt.memorySurvivedBudget === false ? 'trimmed' : 'mem intact'}`
+    : '';
+  return `<section class="bio-trace" aria-label="Bio-State and Symbolic Memory">
+    <header class="bio-trace-head">
+      <h4 class="eyebrow">Bio-State &amp; Symbolic Memory</h4>
+      <span class="mono muted">${esc(bt.regime ?? 'calm_forage')} · attn:${esc(bt.attentionChannel ?? 'foraging')} · DA ${da >= 0 ? '+' : ''}${da.toFixed(2)}${budgetNote ? ` · ${esc(budgetNote)}` : ''}</span>
+    </header>
+    <div class="ctx-body">${meters.map(m => `<span class="cb ${m.neg ? 'neg' : ''}"><i>${esc(m.label)}</i>${bar(m.fill)}<b class="mono">${esc(m.value)}</b></span>`).join('')}</div>
+    ${bt.graphMem ? `<p class="ctx-line mono"><b>graph_mem:</b> ${esc(bt.graphMem)}</p>` : ''}
+    ${tags.length ? `<p class="facts">${tags.map(([k, v]) => `<span class="mono">${esc(k)}: ${esc(v)}</span>`).join('')}</p>` : ''}
+  </section>`;
+}
+
 export function traceCard(ctx: Ctx, tr: DecisionTraceView, pinned: boolean, badge = ''): string {
   const w = ctx.world(), card = cardFromTrace(w, tr), single = tr.source === 'single-legal-option';
   return `<article class="trace ${pinned ? 'pinned' : ''}">
     <header class="trace-head"><h3 class="eyebrow">${pinned ? 'Pinned decision' : 'Latest decision'}</h3><b class="mono">${stamp(w, tr.time)}</b>${whoChip(card)}${badge}</header>
     ${decisionLine(card)}
+    ${bioTraceCard(tr)}
     ${tr.resourceCalls?.length ? `<section class="r15-choices"><h4 class="eyebrow">Activity and target choices</h4><ol>${tr.resourceCalls.map(call => {
       const labels = r15Packet(call.context).questions.action.criteria;
       return `<li><b>${call.stage === 'kind' ? 'Activity' : 'Target'}: ${esc(labels[`c${call.choiceIndex}`] ?? 'No valid choice')}</b><span class="mono muted"> · ${Math.round((call.probabilities[call.choiceIndex] ?? 0) * 100)}% · sampled</span></li>`;

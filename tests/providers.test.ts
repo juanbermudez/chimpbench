@@ -114,7 +114,7 @@ test('Jev gateway validates the boundary, maps descriptive choices, bounds calls
 });
 
 test('Endor selection stays local, accepts only the proxy path and restores normal deadlines', () => {
-  assert.equal(new Set(PROVIDERS.map(p => p.id)).size, 5);
+  assert.equal(new Set(PROVIDERS.map(p => p.id)).size, 6);
   const path = '/api/providers/endor';
   const cfg = parseProviderConfig({ endor: { baseUrl: path + '/' } });
   assert.equal(cfg.endor.baseUrl, path);

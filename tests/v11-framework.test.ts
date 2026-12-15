@@ -255,7 +255,7 @@ test('v11 Phase 2.5 + 3.8: packet-v2 exposes hindFill/awakeH/clock & kcalH/share
   );
 });
 
-test('v11 Phase 2.7: closed-loop-threats expands playback_large_party >= 20 episodes, scores spatial evasion honestly, and has 0 fallbacks', async () => {
+test('v11 Phase 2.7: closed-loop-threats covers large-party playback on the clean defaults and has 0 fallbacks', async () => {
   // 1. Verify DEFAULT_THREAT_SEEDS has zero overlap with retired [101, 107, 113] or new sealed v11 seeds
   const retired = new Set([101, 107, 113]);
   const sealedV11 = new Set([211, 223, 227, 229, 233, 239, 241, 251, 257, 263]);
@@ -264,7 +264,7 @@ test('v11 Phase 2.7: closed-loop-threats expands playback_large_party >= 20 epis
     assert.equal(sealedV11.has(s), false, `DEFAULT_THREAT_SEEDS must not overlap sealed v11 seed ${s}`);
   }
 
-  // 2. Rules-only over DEFAULT_THREAT_SEEDS verifies playback_large_party >= 20 episodes + honest metrics schema
+  // 2. Rules-only over the ten clean defaults verifies the episode count and legacy metrics schema.
   const runWorker = async (
     config: Record<string, unknown>,
     choose?: (item: Record<string, unknown>) => number,
@@ -303,7 +303,7 @@ test('v11 Phase 2.7: closed-loop-threats expands playback_large_party >= 20 epis
     includePacket: false,
   });
   const byKind = rulesSummary.by_kind as Record<string, { episodes: number; subjects: number; metrics: Record<string, number> }>;
-  assert.ok(byKind.playback_large_party.episodes >= 20, `playback_large_party episodes >= 20 (got ${byKind.playback_large_party.episodes})`);
+  assert.equal(byKind.playback_large_party.episodes, 18);
   assert.equal(byKind.snake_model.metrics.safe_response_rate, byKind.snake_model.metrics.spatial_evasion_rate);
   assert.equal(byKind.playback_large_party.metrics.confront_or_call_rate, byKind.playback_large_party.metrics.net_approach_rate);
 

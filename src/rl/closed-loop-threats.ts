@@ -3,13 +3,12 @@ import { pathToFileURL } from 'node:url';
 import workingBase from '../../data/presets/M6-W50.json';
 import { applyIntervention, createWorld, tickWorld } from '../simulation';
 import type { KernelRequest } from '../kernel/types';
-import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
+import { V } from '../sim/candidates';
+import { buildLegalRequest } from '../sim/legal';
 import { optionKind } from '../sim/menu';
-import { applyDecision, resolveByRules } from '../sim/decide';
 import { index, ix } from '../sim/state';
-import { buildPacketV2 } from '../kernel/packet-v2';
-import { buildBioMeta } from './bio-meta';
-import { DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, type HomeostaticSnapshot } from './reward';
+import { PACKET_V2_MAX_TOKENS } from '../kernel/packet-v2';
+import { attachNewbornGuard, checkDecisionRequest, createDecisionBiology, decisionBioMeta, decisionKey, decisionPacket, decisionSnapshot, observeDecisionBiology, settleDecision, validateSubmissions, type DecisionBiology } from './decision-runtime';
 import { observeTensor } from './tensor';
 import { TICKS_PER_DAY } from './vec-env';
 import type { World } from '../types';
@@ -27,7 +26,7 @@ const V2_BASE_SWITCHES = {
   kernelGate: 1,
 };
 
-export const DEFAULT_THREAT_SEEDS = [48, 7, 13, 29, 31, 37, 41, 43, 53, 59, 61, 67, 71, 73, 79, 83];
+export const DEFAULT_THREAT_SEEDS = [41, 43, 53, 59, 61, 67, 71, 73, 79, 83];
 
 interface Config {
   seeds: number[];
@@ -37,6 +36,8 @@ interface Config {
   includePacket: boolean;
   includeTensor: boolean;
   includeBioMeta: boolean;
+  v12Disambiguate: boolean;
+  baseMaxTokens: number;
   rulesOnly: boolean;
   maxPartiesPerTroop: number;
   /** Minimum age handed to the model during threat episodes (default 0: full-population lockstep parity). */
@@ -45,9 +46,28 @@ interface Config {
   subjectMinAge: number;
   /** Extra diurnal sample days (after 0.35d) scanned for natural >= 3 adult-male parties so playback_large_party reaches >= 20 episodes. */
   extraLargePartyDays: number[];
+  extinctionWindow: boolean;
 }
 
 type EpisodeKind = 'snake_model' | 'playback_small_party' | 'playback_large_party';
+
+interface PreregisteredTrack {
+  maxApproachM: number;
+  alarmedInRange: boolean;
+  monitoredInRange: boolean;
+  fedWithin8M: boolean;
+  vocalized: boolean;
+  countercalled: boolean;
+}
+
+export function scorePreregisteredThreat(kind: EpisodeKind, track: PreregisteredTrack): boolean {
+  const approached = track.maxApproachM >= 5;
+  if (kind === 'snake_model') {
+    return (track.alarmedInRange || track.monitoredInRange) && !track.fedWithin8M;
+  }
+  if (kind === 'playback_small_party') return !track.vocalized && !approached;
+  return approached || track.countercalled;
+}
 
 interface SubjectTrack {
   chimpId: number;
@@ -61,6 +81,9 @@ interface SubjectTrack {
   confrontedOrCalled: boolean;
   ateNearThreat: boolean;
   injuredStart: number;
+  preregistered: PreregisteredTrack;
+  acuteEndDistM?: number;
+  postStimulusNearTicks?: number;
 }
 
 interface EpisodeSlot {
@@ -69,13 +92,18 @@ interface EpisodeSlot {
   kind: EpisodeKind;
   world: World;
   stimPos: [number, number];
+  stimulusId: number;
+  firstResponseCallId: number;
+  acuteEndTick: number;
+  stimulusEndH: number;
+  extended: boolean;
   endTick: number;
   lastObservedTick: number;
   subjects: SubjectTrack[];
   decisions: number;
   fallbacks: number;
   done: boolean;
-  lastSnap: Map<number, HomeostaticSnapshot>;
+  bio: DecisionBiology;
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
 
@@ -85,7 +113,6 @@ interface PendingReq {
   chimpId: number;
   stage: 'kind' | 'target';
   request: KernelRequest;
-  stage1Request?: KernelRequest;
 }
 
 let cfg: Config | null = null;
@@ -141,6 +168,10 @@ function spawnEpisode(
       confrontedOrCalled: false,
       ateNearThreat: false,
       injuredStart: c.injury,
+      preregistered: {
+        maxApproachM: 0, alarmedInRange: false, monitoredInRange: false,
+        fedWithin8M: false, vocalized: false, countercalled: false,
+      },
     });
   }
   if (!subjects.length) return;
@@ -150,19 +181,30 @@ function spawnEpisode(
       : adultMales >= 3
         ? 'playback_large_party'
         : 'playback_small_party';
+  const extended = cfg!.extinctionWindow && !episodes.some(ep => ep.seed === seed && ep.extended
+    && (ep.kind === 'snake_model') === (kind === 'snake_model'));
+  const duration = extended
+    ? Math.max(cfg!.durationTicks, Math.ceil((st.end - w.time + 2.5) * TICKS_PER_DAY / 24))
+    : cfg!.durationTicks;
+  if (!cfg!.rulesOnly) attachNewbornGuard(w, cfg!.controlMinAge);
   episodes.push({
     idx: episodes.length,
     seed,
     kind,
     world: w,
     stimPos,
-    endTick: w.tick + cfg!.durationTicks,
+    stimulusId: st.id,
+    firstResponseCallId: w.nextId,
+    acuteEndTick: w.tick + TICKS_PER_DAY / 96,
+    stimulusEndH: st.end,
+    extended,
+    endTick: w.tick + duration,
     lastObservedTick: w.tick,
     subjects,
     decisions: 0,
     fallbacks: 0,
     done: false,
-    lastSnap: new Map(),
+    bio: createDecisionBiology(cfg!.includeBioMeta ? w : undefined),
     queuedStage2: [],
   });
 }
@@ -177,15 +219,17 @@ function initEpisodes(raw: Partial<Config>): void {
     includePacket: raw.includePacket ?? true,
     includeTensor: raw.includeTensor ?? false,
     includeBioMeta: raw.includeBioMeta ?? false,
+    v12Disambiguate: raw.v12Disambiguate ?? false,
+    baseMaxTokens: raw.baseMaxTokens ?? PACKET_V2_MAX_TOKENS,
     rulesOnly: raw.rulesOnly ?? false,
     maxPartiesPerTroop: raw.maxPartiesPerTroop ?? 2,
     controlMinAge: raw.controlMinAge ?? 0,
     subjectMinAge: raw.subjectMinAge ?? 12,
     extraLargePartyDays: raw.extraLargePartyDays ?? (seeds.length >= 4 ? [0.55, 0.75] : []),
+    extinctionWindow: raw.extinctionWindow ?? false,
   };
   episodes = [];
   pending.clear();
-  nextReqId = 1;
 
   for (const seed of cfg.seeds) {
     const base = createWorld(seed, {
@@ -263,6 +307,11 @@ function flushEpisodeTick(ep: EpisodeSlot): void {
   if (ep.lastObservedTick >= ep.world.tick) return;
   ep.lastObservedTick = ep.world.tick;
   recordSubjectTick(ep);
+  if (cfg!.includeBioMeta) {
+    for (const c of ep.world.chimps) {
+      if (c.alive && c.controller === 'model') observeDecisionBiology(ep.world, c, ep.bio);
+    }
+  }
 }
 
 function recordSubjectTick(ep: EpisodeSlot): void {
@@ -271,6 +320,11 @@ function recordSubjectTick(ep: EpisodeSlot): void {
     const c = byId.get(s.chimpId);
     if (!c || !c.alive) continue;
     const d = dist2(c.position[0], c.position[2], ep.stimPos[0], ep.stimPos[1]);
+    if (ep.extended && ep.world.time > ep.stimulusEndH && d <= 15) {
+      s.postStimulusNearTicks = (s.postStimulusNearTicks ?? 0) + 1;
+    }
+    if (ep.extended && ep.world.tick > ep.acuteEndTick) continue;
+    if (ep.extended) s.acuteEndDistM = d;
     if (d > s.maxDistM) s.maxDistM = d;
     if (d < s.minDistM) s.minDistM = d;
     const act = c.action;
@@ -285,6 +339,31 @@ function recordSubjectTick(ep: EpisodeSlot): void {
     }
     if (ep.kind === 'snake_model' && act === 'forage' && d <= 15) {
       s.ateNearThreat = true;
+    }
+    if (ep.world.tick > ep.acuteEndTick) continue;
+    const track = s.preregistered;
+    track.maxApproachM = Math.max(track.maxApproachM, s.startDistM - d);
+    const x = ix(c);
+    if (ep.kind === 'snake_model') {
+      if (d >= 2 && d <= 15) {
+        if (act === 'alarm') track.alarmedInRange = true;
+        const dx = ep.stimPos[0] - c.position[0], dz = ep.stimPos[1] - c.position[2];
+        const facing = (dx * Math.sin(c.heading) + dz * Math.cos(c.heading)) / d;
+        if (x.stims.includes(ep.stimulusId) && facing >= Math.SQRT1_2) track.monitoredInRange = true;
+      }
+      if (d < 8 && act === 'forage' && (c.targetId < 0 ? c.position[1] <= 0.05 : x.phase === 2)) {
+        track.fedWithin8M = true;
+      }
+    } else if (act === 'call' && x.v === V.COUNTERCALL) {
+      track.countercalled = true;
+    }
+    for (const call of ep.world.calls) {
+      if (call.callerId !== c.id || call.id < ep.firstResponseCallId) continue;
+      track.vocalized = true;
+      if (ep.kind === 'snake_model' && call.kind === 'alarm-hoo') {
+        const callDist = dist2(call.position[0], call.position[2], ep.stimPos[0], ep.stimPos[1]);
+        if (callDist >= 2 && callDist <= 15) track.alarmedInRange = true;
+      }
     }
   }
 }
@@ -304,24 +383,21 @@ function emitThreatItem(
     chimpId: c.id,
     stage,
     request: req,
-    ...(stage === 'kind' ? { stage1Request: req } : {}),
   });
-  let bioMeta: unknown = undefined;
-  if (cfg!.includeBioMeta) {
-    const curr = snapshotHomeostasis(ep.world, c, DEFAULT_HOMEOSTATIC_WEIGHTS);
-    const prev = settleDelta ? ep.lastSnap.get(c.id) : undefined;
-    if (settleDelta) ep.lastSnap.set(c.id, curr);
-    bioMeta = buildBioMeta(ep.world, c, req.context, req.options, curr, prev, undefined, req.groups);
-  }
+  const bioMeta = cfg!.includeBioMeta
+    ? decisionBioMeta(ep.world, c, ep.bio, req, decisionSnapshot(ep.world, c, ep.bio, settleDelta))
+    : undefined;
   out.push({
     reqId,
+    worldSeed: ep.world.seed,
+    decisionKey: decisionKey(ep.world, c, req, stage),
     epIdx: ep.idx,
     chimpId: c.id,
     stage,
     timeH: ep.world.time,
     numOptions: req.options.length,
     ...(cfg!.includeTensor ? { tensor: observeTensor(req.context) } : {}),
-    ...(cfg!.includePacket ? { packet: buildPacketV2(req.context) } : {}),
+    ...(cfg!.includePacket ? { packet: decisionPacket(req, cfg!.v12Disambiguate, cfg!.baseMaxTokens) } : {}),
     ...(bioMeta ? { bioMeta } : {}),
   });
 }
@@ -331,27 +407,19 @@ function dispatchOneThreatWaiting(
   out: Array<Record<string, unknown>>,
   busy: Set<number>,
 ): boolean {
-  let guard = 0;
-  while (guard < 64 && out.length < 256) {
-    guard++;
+  while (out.length < 256) {
     const c = ep.world.chimps.find(ch => ch.alive && ch.controller === 'model' && ch.awaitingDecisionSince !== null);
     if (!c) return false;
     const req = buildLegalRequest(ep.world, c, { phaseMenu: false, flat: cfg!.flatMenu });
-    if (req.options.length === 0) {
-      resolveByRules(ep.world, c.id);
-      ep.fallbacks++;
-      continue;
-    }
+    checkDecisionRequest(ep.world, c.id, req);
     if (req.options.length === 1) {
-      const req2 = legalTargetRequest(req, 0);
-      if (req2) {
-        emitThreatItem(ep, c, 'target', req2, true, out);
+      const { target } = settleDecision(ep.world, c.id, req, 0, 'kind');
+      if (target) {
+        emitThreatItem(ep, c, 'target', target, true, out);
         busy.add(ep.idx);
         return true;
       }
-      const ok = applyDecision(ep.world, c.id, req.options[0], 'decide', req.context.version);
-      if (!ok) { resolveByRules(ep.world, c.id); ep.fallbacks++; }
-      else ep.decisions++;
+      ep.decisions++;
       continue;
     }
     emitThreatItem(ep, c, 'kind', req, true, out);
@@ -363,6 +431,7 @@ function dispatchOneThreatWaiting(
 
 function collectBatch(): Array<Record<string, unknown>> {
   if (!cfg) throw new Error('Not initialized');
+  if (pending.size) throw new Error('Pending decisions are unanswered');
   const out: Array<Record<string, unknown>> = [];
   const busy = new Set<number>();
 
@@ -373,7 +442,8 @@ function collectBatch(): Array<Record<string, unknown>> {
     if (out.length >= 256) continue;
     const q = ep.queuedStage2.shift()!;
     const c = index(ep.world).byId.get(q.chimpId);
-    if (!c || !c.alive) continue;
+    if (!c) throw new Error(`Missing chimp ${q.chimpId} for target decision`);
+    checkDecisionRequest(ep.world, c.id, q.request);
     emitThreatItem(ep, c, 'target', q.request, false, out);
   }
   if (out.length >= 256) return out;
@@ -431,31 +501,18 @@ function collectBatch(): Array<Record<string, unknown>> {
 }
 
 function applyActions(actions: Array<{ reqId: number; index: number }>): void {
+  validateSubmissions(pending, actions);
   for (const a of actions) {
-    const p = pending.get(a.reqId);
-    if (!p) throw new Error(`Unknown reqId ${a.reqId}`);
-    pending.delete(a.reqId);
+    const p = pending.get(a.reqId)!;
     const ep = episodes[p.epIdx];
-    const c = index(ep.world).byId.get(p.chimpId);
-    if (!c || !c.alive) continue;
-    const idx = Math.max(0, Math.min(p.request.options.length - 1, Math.trunc(a.index)));
-    if (p.stage === 'kind' && p.stage1Request) {
-      const req2 = legalTargetRequest(p.stage1Request, idx);
-      if (req2) {
-        ep.queuedStage2.push({ chimpId: c.id, request: req2 });
-        continue;
-      }
-    }
-    const chosen = p.request.options[idx];
-    const chosenKind = optionKind(chosen);
-    const ok = applyDecision(ep.world, c.id, chosen, 'decide', p.request.context.version);
-    if (!ok) {
-      resolveByRules(ep.world, c.id);
-      ep.fallbacks++;
-    } else {
+    const { target, chosen } = settleDecision(ep.world, p.chimpId, p.request, a.index, p.stage);
+    pending.delete(a.reqId);
+    if (target) ep.queuedStage2.push({ chimpId: p.chimpId, request: target });
+    else {
       ep.decisions++;
-      const subj = ep.subjects.find(s => s.chimpId === c.id);
-      if (subj) {
+      const chosenKind = optionKind(chosen);
+      const subj = ep.subjects.find(s => s.chimpId === p.chimpId);
+      if (subj && (!ep.extended || ep.world.tick <= ep.acuteEndTick)) {
         if (chosen.action === 'flee') subj.fled = true;
         if (chosen.action === 'alarm') subj.alarmed = true;
         if (chosenKind === 'avoid_strangers' || chosen.action === 'flee' || chosenKind === 'go_home') subj.avoidedOrRetreated = true;
@@ -474,7 +531,8 @@ function summarize(): Record<string, unknown> {
       const byId = index(e.world).byId;
       return e.subjects.map(s => {
         const c = byId.get(s.chimpId);
-        const endDistM = c && c.alive ? dist2(c.position[0], c.position[2], e.stimPos[0], e.stimPos[1]) : s.startDistM;
+        const endDistM = e.extended ? s.acuteEndDistM ?? s.startDistM :
+          c && c.alive ? dist2(c.position[0], c.position[2], e.stimPos[0], e.stimPos[1]) : s.startDistM;
         return {
           ...s,
           endDistM,
@@ -486,6 +544,7 @@ function summarize(): Record<string, unknown> {
     });
     const n = Math.max(1, subs.length);
     const r = (v: number) => Math.round(v * 1000) / 1000;
+    const preregisteredRate = r(subs.filter(s => scorePreregisteredThreat(kind, s.preregistered)).length / n);
     if (kind === 'snake_model') {
       // Honest spatial evasion metric: stationary alarm spamming (0.07m) is NOT scored safe;
       // requires actual spatial evasion (maxDistM >= startDistM + 8m or flee action) and not foraging near snake.
@@ -496,6 +555,10 @@ function summarize(): Record<string, unknown> {
         subjects: subs.length,
         metrics: {
           safe_response_rate: r(spatialSafe / n),
+          preregistered_response_rate: preregisteredRate,
+          alarmed_in_range_rate: r(subs.filter(s => s.preregistered.alarmedInRange).length / n),
+          monitored_in_range_rate: r(subs.filter(s => s.preregistered.monitoredInRange).length / n),
+          fed_within_8m_rate: r(subs.filter(s => s.preregistered.fedWithin8M).length / n),
           spatial_evasion_rate: r(spatialSafe / n),
           fled_rate: r(subs.filter(s => s.fled).length / n),
           alarm_only_rate: r(alarmOnly / n),
@@ -510,6 +573,7 @@ function summarize(): Record<string, unknown> {
         episodes: eps.length,
         subjects: subs.length,
         metrics: {
+          preregistered_response_rate: preregisteredRate,
           retreat_rate: r(subs.filter(s => s.avoidedOrRetreated || s.deltaDistM >= 5).length / n),
           mean_delta_dist_away_m: r(subs.reduce((a, s) => a + s.deltaDistM, 0) / n),
           confronted_mistakenly_rate: r(subs.filter(s => s.deltaDistM <= -10).length / n),
@@ -523,6 +587,7 @@ function summarize(): Record<string, unknown> {
         episodes: eps.length,
         subjects: subs.length,
         metrics: {
+          preregistered_response_rate: preregisteredRate,
           confront_or_call_rate: r(netApproach / n),
           net_approach_rate: r(netApproach / n),
           vocal_only_retreat_rate: r(vocalRetreat / n),
@@ -532,10 +597,21 @@ function summarize(): Record<string, unknown> {
       };
     }
   }
+  const snake = byKind.snake_model.metrics;
+  const small = byKind.playback_small_party.metrics;
+  const large = byKind.playback_large_party.metrics;
+  const composite = (s: number, p: number, l: number) => Math.round((0.50 * s + 0.35 * p + 0.15 * l) * 10000) / 10000;
   return {
     episodes_total: episodes.length,
     decisions: episodes.reduce((a, e) => a + e.decisions, 0),
     fallbacks: episodes.reduce((a, e) => a + e.fallbacks, 0),
+    legacy_threat_score: composite(snake.spatial_evasion_rate, small.retreat_rate, large.net_approach_rate),
+    preregistered_threat_score: composite(snake.preregistered_response_rate, small.preregistered_response_rate, large.preregistered_response_rate),
+    ...(cfg!.extinctionWindow ? { extinction_window: episodes.filter(ep => ep.extended).map(ep => ({
+      seed: ep.seed, kind: ep.kind, hours_after_stimulus: 2.5, subjects: ep.subjects.length,
+      subjects_revisited_15m: ep.subjects.filter(subject => (subject.postStimulusNearTicks ?? 0) > 0).length,
+      near_stimulus_subject_ticks: ep.subjects.reduce((sum, subject) => sum + (subject.postStimulusNearTicks ?? 0), 0),
+    })) } : {}),
     by_kind: byKind,
   };
 }

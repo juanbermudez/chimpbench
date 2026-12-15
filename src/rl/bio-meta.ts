@@ -1,13 +1,17 @@
 import type { Candidate, Chimp, DecisionContext, World } from '../types';
-import { ledgerOf, massOf } from '../sim/energy';
+import { candidateMeta, dependentOn, V } from '../sim/candidates';
 import { dayPhase } from '../sim/environment';
 import { optionKind } from '../sim/menu';
 import { bodyPercept } from '../sim/observe-state';
 import { paramsOf } from '../sim/params';
 import { index, isChimpId, isTreeId, ix, TICK_HOURS } from '../sim/state';
-import type { HomeostaticSnapshot } from './reward';
+import {
+  readV12CostState,
+  type HomeostaticSnapshot,
+  type LocalBioTracker,
+} from './reward';
 
-// Score-blind biological signal, physiology readout & entity-identity extractor for ChimpBench v11
+// Score-blind biological signal, physiology readout & entity-identity extractor for ChimpBench v11/v12
 // (Ladybug per-chimp neurosymbolic world model + lean bio-plasticity layer). Reads strictly conserved
 // body state/deltas, factual local perception (x.seen / x.trees / c.memory), and candidate entity IDs;
 // NEVER reads candidate.score or candidate.reason, and NEVER leaks unseen entities.
@@ -15,6 +19,8 @@ import type { HomeostaticSnapshot } from './reward';
 export interface BioDeltaMeta {
   dDrive: number;
   dEnergy: number;
+  dEFast: number;
+  dAffil: number;
   dWater: number;
   dSleep: number;
   dThermal: number;
@@ -33,6 +39,9 @@ export interface BoutIntegralMeta {
   energyDefH: number;
   deficitH?: number;
   needKcalH?: number;
+  cBufH?: number;
+  cBulkH?: number;
+  cHindH?: number;
   hindFillH: number;
   waterDefH: number;
   sleepDebtH: number;
@@ -40,8 +49,14 @@ export interface BoutIntegralMeta {
   injuryH: number;
   lonelinessH: number;
   stressH: number;
+  affilDefH?: number;
   vigilanceH: number;
   dominanceH: number;
+  subTensionH?: number;
+  arousalTensionH?: number;
+  proceptiveH?: number;
+  borderStalenessH?: number;
+  inArborealNestH?: number;
   nightExposedH: number;
   sleepH: number;
 }
@@ -56,6 +71,15 @@ export interface ThirdPartyRelEvent {
   relType: 'GROOMED' | 'SUPPORTED' | 'CHARGED' | 'OUTRANKS';
   actorRank?: number;
   targetRank?: number;
+}
+
+/** Strictly local visible maternal/carer tree foraging observation for Lonsdorf age < 8 learning. */
+export interface ObservedCarerTree {
+  treeId: number;
+  species: string;
+  targetName: string;
+  x: number;
+  z: number;
 }
 
 export interface OptionEntityMeta {
@@ -78,6 +102,18 @@ export interface OptionEntityMeta {
   relation?: string;
   isAlpha?: boolean;
   rankOrder?: number;
+  /** V.CALLER pant-hoot caller entity ID (strictly local from candidateMeta.aux / x.cg). */
+  callerId?: number;
+  /** Permutation-invariant reductions over full Stage-1 groups[idx] (or [c] on Stage-2). */
+  allTree?: boolean;
+  fruitTreeCount?: number;
+  treeIds?: number[];
+  peerIds?: number[];
+  callerIds?: number[];
+  allLeaves?: boolean;
+  allBorderPatrol?: boolean;
+  allCaller?: boolean;
+  minDistM?: number;
 }
 
 export interface BioDecisionMeta {
@@ -108,9 +144,14 @@ export interface BioDecisionMeta {
   relReserve: number;
   hunger: number;
   gutFill: number;
-  hindFill?: number;
-  deficit?: number;
-  needKcal?: number;
+  fastBufDays: number;
+  cBuf: number;
+  gutDensity: number;
+  cBulk: number;
+  eDayEff: number;
+  hindFill: number;
+  deficit: number;
+  needKcal: number;
   awakeH?: number;
   feedDrive?: number;
   fullKcalH?: number;
@@ -127,11 +168,23 @@ export interface BioDecisionMeta {
   loneliness: number;
   stress: number;
   arousal?: number;
-  affiliation?: number;
+  affiliation: number;
   acute?: number;
   vigilanceDebt: number;
   dominanceTerm: number;
+  subTension: number;
+  arousalTension: number;
+  oestrusLatch: boolean;
+  recentMateRelief: boolean;
+  proceptiveTension: number;
+  borderStaleness: number;
+  inArborealNest: boolean;
+  observedCarerTree?: ObservedCarerTree;
   stimuli: string[];
+  heardThreat?: { distM: number; zoneKey: string };
+  coalitionPeerIds?: number[];
+  groomedByPeerIds?: number[];
+  peerNames?: Record<number, string>;
   ended?: string;
   endedAction?: string;
   recentAggression?: { hours: number; kind: 'threat' | 'attack'; received: boolean; name: string };
@@ -157,6 +210,8 @@ export function computeBioDelta(prev: HomeostaticSnapshot, curr: HomeostaticSnap
   return {
     dDrive: r3(prev.drive - curr.drive),
     dEnergy: r3(prev.energyDeficit - curr.energyDeficit),
+    dEFast: r3(curr.fastBufDays - prev.fastBufDays),
+    dAffil: r3(curr.affil - prev.affil),
     dWater: r3(prev.waterDeficit - curr.waterDeficit),
     dSleep: r3(prev.sleepDebt - curr.sleepDebt),
     dThermal: r3(prev.thermalDebt - curr.thermalDebt),
@@ -166,6 +221,26 @@ export function computeBioDelta(prev: HomeostaticSnapshot, curr: HomeostaticSnap
     dDominance: r3(prev.dominanceTerm - curr.dominanceTerm),
     dtH: r3(Math.max(0, curr.timeH - prev.timeH)),
     movedM: r1(Math.hypot(curr.x - prev.x, curr.z - prev.z)),
+  };
+}
+
+/** Strictly local Lonsdorf observational foraging cue (age < 8, carer visibly foraging in a tree). */
+export function extractObservedCarerTree(world: World, focal: Chimp): ObservedCarerTree | undefined {
+  if (focal.age >= 8) return undefined;
+  const x = ix(focal);
+  const carerId = x.caretaker > 0 ? x.caretaker : focal.motherId;
+  if (carerId <= 0 || !x.seen.includes(carerId)) return undefined;
+  const wIdx = index(world);
+  const carer = wIdx.byId.get(carerId);
+  if (!carer || !carer.alive || carer.action !== 'forage' || !isTreeId(carer.targetId)) return undefined;
+  const tree = wIdx.treeById.get(carer.targetId);
+  if (!tree) return undefined;
+  return {
+    treeId: tree.id,
+    species: tree.species,
+    targetName: `${tree.species}#${tree.id}`,
+    x: r1(tree.position[0]),
+    z: r1(tree.position[2]),
   };
 }
 
@@ -259,6 +334,20 @@ export function extractLocalThirdPartyEvents(world: World, focal: Chimp): ThirdP
   return out;
 }
 
+function extractCallerId(c: Candidate, ctx: DecisionContext, focal: Chimp): number | undefined {
+  const meta = candidateMeta.get(c);
+  const isCallerOpt = c.action === 'travel' && (meta?.v === V.CALLER || c.about?.form === 'caller');
+  if (!isCallerOpt) return undefined;
+  if (meta && meta.v === V.CALLER && isChimpId(meta.aux)) return meta.aux;
+  const x = ix(focal);
+  if (x.cg && x.cg.length >= 2 && isChimpId(x.cg[1])) return x.cg[1];
+  if (c.about?.with) {
+    const matched = ctx.social.find(p => p.name === c.about?.with);
+    if (matched) return matched.id;
+  }
+  return undefined;
+}
+
 function classifyOption(
   world: World,
   focal: Chimp,
@@ -266,7 +355,7 @@ function classifyOption(
   c: Candidate,
   idx: number,
   zoneKey: string,
-  groupSize?: number,
+  group?: Candidate[],
 ): OptionEntityMeta {
   const kind = optionKind(c);
   const peer = ctx.social.find(p => p.id === c.targetId);
@@ -314,6 +403,27 @@ function classifyOption(
     ?? 0,
   );
 
+  // Strictly permutation-invariant reductions over full group (or [c] on Stage-2 / flat menus)
+  const grp = group && group.length > 0 ? group : [c];
+  const trees = grp.filter(g => (g.action === 'forage' || g.action === 'travel') && (isTreeId(g.targetId) || g.about?.form === 'tree'));
+  const allTree = trees.length === grp.length;
+  const allLeaves = grp.every(g => g.action === 'forage' && !isTreeId(g.targetId) && g.about?.form !== 'tree');
+  const allBorderPatrol = grp.every(g => g.action === 'patrol' && (candidateMeta.get(g)?.v ?? V.NONE) !== V.APPROACH && g.about?.form !== 'approach');
+  const allCaller = grp.every(g => g.action === 'travel' && (candidateMeta.get(g)?.v === V.CALLER || g.about?.form === 'caller'));
+  let minD = Infinity;
+  for (const g of grp) {
+    const d = g.about?.distM ?? g.value?.distM;
+    if (d !== undefined && Number.isFinite(d) && d < minD) minD = d;
+  }
+  const minDistM = Number.isFinite(minD) ? r1(minD) : undefined;
+  const uniqueIds = (ids: number[]) => [...new Set(ids)].sort((a, b) => a - b);
+  const callerIds = uniqueIds(grp.flatMap(g => extractCallerId(g, ctx, focal) ?? []));
+  const callerId = (grp.length === 1 || allCaller) && callerIds.length === 1 ? callerIds[0] : undefined;
+  const treeIds = group && group.length > 1 ? uniqueIds(trees.map(g => g.targetId).filter(isTreeId)) : [];
+  const peerIds = group && group.length > 1 ? uniqueIds(grp
+    .map(g => g.targetId)
+    .filter(id => ctx.social.some(p => p.id === id))) : [];
+
   return {
     idx,
     kind,
@@ -322,7 +432,7 @@ function classifyOption(
     targetKind,
     targetName,
     distM,
-    ...(groupSize !== undefined ? { groupSize } : {}),
+    ...(group !== undefined ? { groupSize: group.length } : {}),
     ...(species ? { species } : {}),
     ...(targetX !== undefined && targetZ !== undefined ? { targetX, targetZ } : {}),
     ...(c.value?.kcalH !== undefined ? { kcalH: Math.round(c.value.kcalH) } : {}),
@@ -331,7 +441,35 @@ function classifyOption(
     ...(c.value?.cropKcal !== undefined ? { cropKcal: Math.round(c.value.cropKcal) } : {}),
     ...(c.value?.seenH !== undefined ? { seenH: r1(c.value.seenH) } : {}),
     ...(peer ? { relation: peer.relation, isAlpha: peer.isAlpha, rankOrder: peer.rankOrder } : {}),
+    ...(callerId !== undefined ? { callerId } : {}),
+    ...(kind === 'eat_here' ? { fruitTreeCount: trees.length } : {}),
+    ...(treeIds.length ? { treeIds } : {}),
+    ...(peerIds.length ? { peerIds } : {}),
+    ...(group && group.length > 1 && callerIds.length ? { callerIds } : {}),
+    ...(allTree ? { allTree: true } : {}),
+    ...(allLeaves ? { allLeaves: true } : {}),
+    ...(allBorderPatrol ? { allBorderPatrol: true } : {}),
+    ...(allCaller ? { allCaller: true } : {}),
+    ...(minDistM !== undefined ? { minDistM } : {}),
   };
+}
+
+function computeSharedV12BioFields(world: World, c: Chimp, tracker?: LocalBioTracker) {
+  const { cHind, affilDef, lonelinessDeficit, nightExposed, ...costState } = readV12CostState(world, c, tracker);
+  const observedCarerTree = extractObservedCarerTree(world, c);
+  return {
+    ...costState,
+    ...(observedCarerTree ? { observedCarerTree } : {}),
+  };
+}
+
+function localHeardThreat(world: World, c: Chimp): BioDecisionMeta['heardThreat'] {
+  const p = ix(c);
+  const playback = world.stimuli.find(s => s.kind === 'playback-stranger' && s.end > world.time
+    && (p.stims.includes(s.id) || p.heardStim === s.id));
+  if (!playback && (p.heardStim >= 0 || p.heardN <= 0 || world.time - p.heardAt >= 0.25)) return;
+  const [x, , z] = playback?.position ?? [p.heardX, 0, p.heardZ];
+  return { distM: Math.hypot(x - c.position[0], z - c.position[2]), zoneKey: sectorKeyOf(x, z) };
 }
 
 export function buildBioMeta(
@@ -343,6 +481,7 @@ export function buildBioMeta(
   prev?: HomeostaticSnapshot,
   boutIntegral?: BoutIntegralMeta,
   groups?: Candidate[][],
+  tracker?: LocalBioTracker,
 ): BioDecisionMeta {
   const e = ctx.environment;
   const f = ctx.focal;
@@ -353,17 +492,7 @@ export function buildBioMeta(
     ? { won: lc.won, timeH: r3(lc.time), opponentId: lc.opponentId }
     : undefined;
 
-  const P = paramsOf(world);
-  let relReserve = Math.max(-1.2, Math.min(1.0, 1 - c.hunger));
-  let gutFill = 0;
-  if (P.energyLedger === 1) {
-    const L = ledgerOf(c, P);
-    const kg = Math.max(2, massOf(c, P));
-    const usable = Math.max(100, kg * P.ledgerReserveKcalPerKg);
-    relReserve = Math.max(-1.2, Math.min(1.0, L.res / usable));
-    gutFill = b?.gutFill ?? Math.max(0, Math.min(1, L.gut / Math.max(1, kg * 18)));
-  }
-
+  const shared = computeSharedV12BioFields(world, c, tracker);
   const thirdParty = extractLocalThirdPartyEvents(world, c);
   const menuStage: BioDecisionMeta['menuStage'] = ctx.resourceChoice === 'kind'
     ? 'kind'
@@ -372,6 +501,34 @@ export function buildBioMeta(
       : 'flat';
   // Preserve actual prior/ongoing action before decide.ts setRest('Waiting for a decision') overwrote c.action
   const priorAction = ctx.own?.doing?.action ?? f.currentAction;
+  const perception = ix(c);
+  const visible = index(world).byId;
+  const priorTargetId = perception.own?.ask ? perception.own.was?.[1] ?? c.targetId : c.targetId;
+  const joint = new Set<number>();
+  if (priorAction === 'patrol' || priorAction === 'hunt') {
+    for (const inter of world.interactions) {
+      if (inter.kind === priorAction && (inter.end === null || world.time - inter.end <= TICK_HOURS)
+          && inter.participants.includes(c.id)) {
+        for (const id of inter.participants) joint.add(id);
+      }
+    }
+  }
+  const coalitionPeerIds = priorAction === 'patrol' || priorAction === 'hunt'
+    ? [...new Set(perception.seen)].filter(id => {
+      const p = visible.get(id);
+      return p && p.id !== c.id && p.alive && p.troopId === c.troopId
+        && (joint.has(id) || (p.action === priorAction && (priorAction === 'patrol' || p.targetId === priorTargetId)));
+    }).sort((a, b) => a - b)
+    : [];
+  const groomedByPeerIds = ctx.social
+    .filter(p => p.relation !== 'stranger' && p.groomedByH !== undefined && p.groomedByH <= 1)
+    .map(p => p.id).sort((a, b) => a - b);
+  const groomerNames = new Map(ctx.social.filter(p => groomedByPeerIds.includes(p.id)).map(p => [p.id, p.name]));
+  const peerNames = Object.fromEntries([
+    ...coalitionPeerIds.map(id => [id, visible.get(id)!.name] as const),
+    ...groomerNames,
+  ]);
+  const heardThreat = localHeardThreat(world, c);
 
   return {
     chimpName: f.name,
@@ -387,7 +544,6 @@ export function buildBioMeta(
     currentAction: priorAction,
     phase: e.phase,
     hour: r1(e.hour),
-    daylight: r3(world.environment.daylight),
     fruitNearby: e.fruitNearby,
     x: r1(curr.x),
     z: r1(curr.z),
@@ -397,34 +553,25 @@ export function buildBioMeta(
     nearBorder: e.nearTerritoryEdge,
     strangersSeen: e.strangersSeen,
     strangersHeard: e.strangersHeard,
-    energyDeficit: r3(curr.energyDeficit),
-    relReserve: r3(relReserve),
     hunger: r3(Math.max(0, Math.min(1, c.hunger))),
-    gutFill: r3(gutFill),
-    ...(b?.hindFill !== undefined ? { hindFill: r3(b.hindFill) } : {}),
-    ...(b?.deficit !== undefined ? { deficit: r3(b.deficit) } : {}),
-    ...(b?.needKcal !== undefined ? { needKcal: Math.round(b.needKcal) } : {}),
+    ...shared,
     ...(b?.awakeH !== undefined ? { awakeH: r1(b.awakeH) } : {}),
     ...(b?.feedDrive !== undefined ? { feedDrive: r2(b.feedDrive) } : {}),
     ...(b?.fullKcalH !== undefined ? { fullKcalH: Math.round(b.fullKcalH) } : {}),
-    waterDeficit: r3(curr.waterDeficit),
     ...(b?.waterDeficitPct !== undefined ? { waterDeficitPct: r2(b.waterDeficitPct) } : {}),
-    sleepDebt: r3(curr.sleepDebt),
     ...(b?.sleepPressure !== undefined ? { sleepPressure: r3(b.sleepPressure) } : {}),
     ...(b?.sleepiness !== undefined ? { sleepiness: r3(b.sleepiness) } : {}),
     ...(b?.clock !== undefined ? { clock: r3(b.clock) } : {}),
     ...(b?.clockRising !== undefined ? { clockRising: b.clockRising } : {}),
-    thermalDebt: r3(curr.thermalDebt),
     ...(b?.heat !== undefined ? { heat: r3(b.heat) } : {}),
-    injury: r3(curr.injury),
-    loneliness: r3(1 - Math.max(0, Math.min(1, f.social))),
-    stress: r3(b?.stress ?? f.stress),
     ...(b?.arousal !== undefined ? { arousal: r3(b.arousal) } : {}),
-    ...(b?.affiliation !== undefined ? { affiliation: r3(b.affiliation) } : {}),
     ...(b?.acute !== undefined ? { acute: r3(b.acute) } : {}),
-    vigilanceDebt: r3(curr.vigilanceDebt),
     dominanceTerm: r3(curr.dominanceTerm),
     stimuli: ctx.stimuli.slice(0, 3),
+    ...(heardThreat ? { heardThreat } : {}),
+    coalitionPeerIds,
+    groomedByPeerIds,
+    ...(Object.keys(peerNames).length ? { peerNames } : {}),
     endedAction: priorAction,
     ...(ctx.own?.doing?.ended ? { ended: ctx.own.doing.ended } : {}),
     ...(ctx.own?.aggression ? { recentAggression: ctx.own.aggression } : {}),
@@ -432,18 +579,19 @@ export function buildBioMeta(
     ...(prev ? { bioDelta: computeBioDelta(prev, curr) } : {}),
     ...(boutIntegral ? { boutIntegral } : {}),
     ...(thirdParty.length ? { thirdPartyEvents: thirdParty } : {}),
-    options: options.map((o, idx) => classifyOption(world, c, ctx, o, idx, zoneKey, groups?.[idx]?.length)),
+    options: options.map((o, idx) => classifyOption(world, c, ctx, o, idx, zoneKey, groups?.[idx])),
   };
 }
 
 /**
  * Pure read-only post-bout terminal BioDecisionMeta snapshot for horizon-end semi-MDP critic bootstrapping
- * (avoids bootstrapping the final decision on its own pre-bout state).
+ * (avoids bootstrapping the final decision on its own pre-bout state; 100% field parity with buildBioMeta).
  */
 export function buildTerminalBioMeta(
   world: World,
   c: Chimp,
   curr: HomeostaticSnapshot,
+  tracker?: LocalBioTracker,
 ): BioDecisionMeta {
   const P = paramsOf(world);
   const x = ix(c);
@@ -454,18 +602,11 @@ export function buildTerminalBioMeta(
   const b = (v4 || P.observeState === 1) ? bodyPercept(world, c, P, v4) : undefined;
   const zoneKey = sectorKeyOf(curr.x, curr.z);
 
-  let relReserve = Math.max(-1.2, Math.min(1.0, 1 - c.hunger));
-  let gutFill = 0;
-  if (P.energyLedger === 1) {
-    const L = ledgerOf(c, P);
-    const kg = Math.max(2, massOf(c, P));
-    const usable = Math.max(100, kg * P.ledgerReserveKcalPerKg);
-    relReserve = Math.max(-1.2, Math.min(1.0, L.res / usable));
-    gutFill = b?.gutFill ?? Math.max(0, Math.min(1, L.gut / Math.max(1, kg * 18)));
-  }
-
+  const shared = computeSharedV12BioFields(world, c, tracker);
   const fromCenter = troop ? Math.hypot(curr.x - troop.center[0], curr.z - troop.center[2]) : 0;
   const heard = world.time - x.heardAt < 0.25 ? x.heardN : 0;
+  const heardThreat = localHeardThreat(world, c);
+  const hasDependentInfant = world.chimps.some(k => k.alive && k.motherId === c.id && dependentOn(world, k) === c);
 
   return {
     chimpName: c.name,
@@ -473,7 +614,7 @@ export function buildTerminalBioMeta(
     age: r1(c.age),
     stage: c.stage,
     lactating: c.lactating,
-    hasDependentInfant: false,
+    hasDependentInfant,
     swelling: r2(c.swelling),
     isAlpha: troop?.alphaId === c.id,
     rankOrder: c.rankOrder,
@@ -481,7 +622,6 @@ export function buildTerminalBioMeta(
     endedAction: c.action,
     phase: dayPhase(world),
     hour: r1(world.hour),
-    daylight: r3(world.environment.daylight),
     fruitNearby: r2(x.fruitNear),
     x: r1(curr.x),
     z: r1(curr.z),
@@ -491,32 +631,20 @@ export function buildTerminalBioMeta(
     nearBorder: !!troop && fromCenter > troop.radius * 0.8,
     strangersSeen: x.strangers,
     strangersHeard: heard,
-    energyDeficit: r3(curr.energyDeficit),
-    relReserve: r3(relReserve),
+    ...(heardThreat ? { heardThreat } : {}),
     hunger: r3(Math.max(0, Math.min(1, c.hunger))),
-    gutFill: r3(gutFill),
-    ...(b?.hindFill !== undefined ? { hindFill: r3(b.hindFill) } : {}),
-    ...(b?.deficit !== undefined ? { deficit: r3(b.deficit) } : {}),
-    ...(b?.needKcal !== undefined ? { needKcal: Math.round(b.needKcal) } : {}),
+    ...shared,
     ...(b?.awakeH !== undefined ? { awakeH: r1(b.awakeH) } : {}),
     ...(b?.feedDrive !== undefined ? { feedDrive: r2(b.feedDrive) } : {}),
     ...(b?.fullKcalH !== undefined ? { fullKcalH: Math.round(b.fullKcalH) } : {}),
-    waterDeficit: r3(curr.waterDeficit),
     ...(b?.waterDeficitPct !== undefined ? { waterDeficitPct: r2(b.waterDeficitPct) } : {}),
-    sleepDebt: r3(curr.sleepDebt),
     ...(b?.sleepPressure !== undefined ? { sleepPressure: r3(b.sleepPressure) } : {}),
     ...(b?.sleepiness !== undefined ? { sleepiness: r3(b.sleepiness) } : {}),
     ...(b?.clock !== undefined ? { clock: r3(b.clock) } : {}),
     ...(b?.clockRising !== undefined ? { clockRising: b.clockRising } : {}),
-    thermalDebt: r3(curr.thermalDebt),
     ...(b?.heat !== undefined ? { heat: r3(b.heat) } : {}),
-    injury: r3(curr.injury),
-    loneliness: r3(1 - Math.max(0, Math.min(1, c.social))),
-    stress: r3(b?.stress ?? c.stress),
     ...(b?.arousal !== undefined ? { arousal: r3(b.arousal) } : {}),
-    ...(b?.affiliation !== undefined ? { affiliation: r3(b.affiliation) } : {}),
     ...(b?.acute !== undefined ? { acute: r3(b.acute) } : {}),
-    vigilanceDebt: r3(curr.vigilanceDebt),
     dominanceTerm: r3(curr.dominanceTerm),
     stimuli: [],
     options: [],

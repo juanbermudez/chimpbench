@@ -6,11 +6,13 @@ export interface ProviderConfig {
   jev: { baseUrl: string };
   r15: { baseUrl: string };
   endor: { baseUrl: string };
+  'd1-v12': { baseUrl: string };
   browser: { model: string; revision: string; device: 'auto' | 'webgpu' | 'wasm'; dtype: 'auto' | 'fp32' | 'fp16' | 'q4' | 'q4f16' };
 }
 export const DEFAULT_PROVIDER_CONFIG: ProviderConfig = {
   default: 'browser', server: { baseUrl: '/api/decide' }, jev: { baseUrl: '/api/providers/jev' }, r15: { baseUrl: '/api/providers/r15' },
   endor: { baseUrl: '/api/providers/endor' },
+  'd1-v12': { baseUrl: '/api/providers/d1-v12' },
   browser: { model: 'onnx-community/GLiNER2.5-Decide-ONNX', revision: '2a9b872b5c70ae1105107975a0952a57e0fbba25', device: 'auto', dtype: 'auto' },
 };
 export const isProviderId = (v: unknown): v is ProviderId => PROVIDERS.some(p => p.id === v);
@@ -35,6 +37,8 @@ export function parseProviderConfig(value: unknown): ProviderConfig {
     const path = endpoint(value[id].baseUrl);
     if (id === 'endor' && (path !== result.endor.baseUrl || Object.keys(value[id]).length !== 1))
       throw new Error('Endor requires its local proxy path only');
+    if (id === 'd1-v12' && (path !== result['d1-v12'].baseUrl || Object.keys(value[id]).length !== 1))
+      throw new Error('D1 v12 requires its local proxy path only');
     result[id].baseUrl = path;
   }
   if (value.browser !== undefined) {
@@ -63,5 +67,9 @@ export function providerSelection(config: ProviderConfig, dev: boolean, query?: 
 
 export const ENDOR_LOCAL_ONLY = 'Endor requires a local development server on loopback.';
 export function endorAvailable(dev: boolean, hostname: string): boolean {
+  return dev && ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+}
+export const D1_V12_LOCAL_ONLY = 'D1 v12 Neurosymbolic requires a local development server on loopback.';
+export function d1V12Available(dev: boolean, hostname: string): boolean {
   return dev && ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
 }

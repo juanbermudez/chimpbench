@@ -942,6 +942,10 @@ class TestV11Framework(unittest.TestCase):
             d = {
                 "sex": "male", "lactating": False, "age": 20.0, "stage": "adult",
                 "rankOrder": 3, "isAlpha": False, "swelling": 0.0, "hour": 12.0,
+                "cBuf": 0.0,
+                "cBulk": 0.0,
+                "daylight": 1.0,
+                "inArborealNest": False,
                 "phase": "day", "fruitNearby": 2, "nearBorder": False, "partySize": 5,
                 "energyDeficit": 0.1, "deficit": 0.0, "needKcal": 0.0, "relReserve": 0.0,
                 "hunger": 0.2, "gutFill": 0.4, "hindFill": 0.2, "waterDeficit": 0.0,
@@ -1163,16 +1167,17 @@ class TestV11Framework(unittest.TestCase):
                 "bioDelta": {"dDrive": 0.0, "dEnergy": 0.0, "dWater": 0.0, "dInjury": 0.0, "dStress": 0.0, "dVigilance": 0.0, "dDominance": 0.0, "dtH": 0.2},
             })
             self.assertNotIn("1:zone:sec:1,1", wm._places, "Distant heard-only stranger must NOT stamp home sector as SHY hazard")
-            # Local playback (<= 200m) or strangersSeen > 0 DOES stamp local zone
-            wm.record_choice(1, 10.3, {"phase": "day", "zoneKey": "sec:5,5", "x": 1050.0, "z": 1050.0, "options": [rest_opt]}, 0)
+            # A nearby playback stamps the caller's sector.
+            wm.record_choice(1, 10.3, {"phase": "day", "zoneKey": "sec:5,5", "x": 1170.0, "z": 1050.0, "options": [rest_opt]}, 0)
             wm.observe_outcome(1, 10.5, {
-                "phase": "day", "zoneKey": "sec:5,5", "x": 1050.0, "z": 1050.0,
+                "phase": "day", "zoneKey": "sec:5,5", "x": 1170.0, "z": 1050.0,
                 "strangersSeen": 0, "strangersHeard": 1,
+                "heardThreat": {"distM": 80.0, "zoneKey": "sec:6,5"},
                 "stimuli": ["A stranger male pant-hooted from the east, about 80 m away"],
                 "bioDelta": {"dDrive": -0.1, "dEnergy": 0.0, "dWater": 0.0, "dInjury": 0.0, "dStress": -0.1, "dVigilance": 0.0, "dDominance": 0.0, "dtH": 0.2},
             })
-            self.assertIn("1:zone:sec:5,5", wm._places)
-            self.assertEqual(wm._places["1:zone:sec:5,5"].hazard_tag, "stranger")
+            self.assertNotIn("1:zone:sec:5,5", wm._places)
+            self.assertEqual(wm._places["1:zone:sec:6,5"].hazard_tag, "stranger")
 
             # Bug 8: woke_from_night consolidation preserves dawn Episode da_phasic & delta_aversive, honors sleepH=0.0 (no SHY consolidation!), and avoids double recovery
             cons_before_0h = wm.consolidations

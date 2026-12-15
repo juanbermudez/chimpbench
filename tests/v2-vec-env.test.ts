@@ -187,10 +187,13 @@ test('handoff freezes age membership, skips the dead and isolates treatments acr
   const ordinary = new VectorizedChimpEnv(short);
   assert.equal(rolloutControl(ordinary['worlds'][0].world), undefined);
   const treated = new VectorizedChimpEnv({ ...short, seeds: [7, 48], noMemory: true, periodicPollingTicks: 3 });
-  assert.equal(treated.collectBatch()[0].reqId, 1);
+  const [beforeReset] = treated.collectBatch();
   treated.reset();
   assert.deepEqual(treated.getStats().map(s => s.seed), [7, 48]);
-  assert.equal(treated.collectBatch()[0].reqId, 1);
+  const [afterReset] = treated.collectBatch();
+  assert.notEqual(afterReset.reqId, beforeReset.reqId);
+  assert.throws(() => treated.applyActions([{ reqId: beforeReset.reqId, index: 0 }]), /Unknown or duplicate reqId/);
+  treated.applyActions([{ reqId: afterReset.reqId, index: 0 }]);
   assert.equal(rolloutControl(ordinary['worlds'][0].world), undefined);
 });
 

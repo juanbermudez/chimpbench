@@ -1,4 +1,7 @@
 import type { Candidate, DecisionContext, SocialPercept } from '../types';
+import type { Kind } from '../decide/facts';
+import { candidateMeta, V } from '../sim/candidates';
+import { isTreeId } from '../sim/state';
 import { RESOURCE_KIND_LABELS } from './resource-contract';
 import { actLabel, askedWords, doingWords, targetName } from './packet-own';
 
@@ -8,6 +11,16 @@ import { actLabel, askedWords, doingWords, targetName } from './packet-own';
 
 export const PACKET_V2_VERSION = 'chimp-v2';
 export const PACKET_V2_MAX_TOKENS = 256;
+export const PACKET_V2_V12_BASE_TOKENS = 216;
+
+export interface BuildPacketV2Options {
+  /** Unordered Stage-1 candidate groups aligned with ctx.resourceKinds (used for permutation-invariant reductions). */
+  groups?: Candidate[][];
+  /** Enable v12 permutation-invariant Stage-1 disambiguation, infant/juv mother pin, and grmBy <= 4h. */
+  v12Disambiguate?: boolean;
+  /** Optional base token budget before external graph memory injection (e.g. 216 to reserve 40 tokens for LadybugDB). */
+  baseMaxTokens?: number;
+}
 
 export const V2_KIND_INSTRUCTION = 'Choose the chimpanzee activity next.';
 export const V2_TARGET_INSTRUCTION = 'Choose the target for this activity.';
@@ -39,9 +52,9 @@ const pct = (v: number) => `${Math.round(v * 100)}%`;
 const r1 = (v: number) => `${Math.round(v * 10) / 10}`;
 const trim = (s: string, max: number) => (s.length <= max ? s : (max <= 1 ? s.slice(0, Math.max(1, max)) : `${s.slice(0, max - 1)}…`));
 
-function compactBody(ctx: DecisionContext): string {
+function compactBody(ctx: DecisionContext, v12 = false): string {
   const f = ctx.focal, b = ctx.body;
-  const parts: string[] = [];
+  const parts: string[] = v12 ? [`aff ${pct(b?.affiliation ?? 0)}`, `str ${pct(b?.stress ?? f.stress)}`] : [];
   if (b?.reserves !== undefined) parts.push(`res ${b.reserves >= 0 ? '+' : ''}${pct(b.reserves)}`);
   if (b?.gutFill !== undefined) parts.push(`gut ${pct(b.gutFill)}`);
   else parts.push(`hung ${pct(f.hunger)}`);
@@ -54,8 +67,8 @@ function compactBody(ctx: DecisionContext): string {
   if (b?.clock !== undefined) parts.push(`clk ${r1(b.clock)}${b.clockRising ? '+' : '-'}`);
   if (b?.heat !== undefined && Math.abs(b.heat) >= 0.25) parts.push(`heat ${b.heat > 0 ? '+' : ''}${r1(b.heat)}`);
   parts.push(`lonely ${pct(1 - f.social)}`);
-  if ((b?.stress ?? f.stress) >= 0.2) parts.push(`str ${pct(b?.stress ?? f.stress)}`);
-  if (b?.affiliation !== undefined && b.affiliation >= 0.2) parts.push(`aff ${pct(b.affiliation)}`);
+  if (!v12 && (b?.stress ?? f.stress) >= 0.2) parts.push(`str ${pct(b?.stress ?? f.stress)}`);
+  if (!v12 && b?.affiliation !== undefined && b.affiliation >= 0.2) parts.push(`aff ${pct(b.affiliation)}`);
   const arous = Math.max(b?.acute ?? 0, b?.arousal ?? 0);
   if (arous >= 0.2) parts.push(`arous ${pct(arous)}`);
   if (f.injury >= 0.15) parts.push(`inj ${pct(f.injury)}`);
@@ -78,7 +91,7 @@ function compactNow(ctx: DecisionContext): string {
   return parts.join(', ');
 }
 
-function compactPeer(p: SocialPercept): string {
+function compactPeer(p: SocialPercept, v12Disambiguate = false): string {
   const tags: string[] = [];
   if (p.relation === 'stranger') {
     tags.push('stranger');
@@ -96,13 +109,62 @@ function compactPeer(p: SocialPercept): string {
   if ((p.tension ?? 0) >= 0.3) tags.push('tense');
   if (p.sex === 'female' && p.swelling >= 0.8) tags.push('swollen');
   if (p.hasMeat) tags.push('meat');
+  if (v12Disambiguate && p.groomedByH !== undefined && p.groomedByH <= 4.0) tags.push('grmBy');
   return `${p.name}(${tags.join(',')})`;
 }
 
+/**
+ * Permutation-invariant Stage-1 kind label over the FULL unordered group `groups[i]` (v12 §3.4A / M3 fix).
+ * NEVER reads `ctx.candidates[i]` alone so zero rules `argmax score` information can leak.
+ */
+function stage1LabelV12(kind: Kind, group?: Candidate[]): string {
+  if (!group || group.length === 0) return RESOURCE_KIND_LABELS[kind];
+  if (kind === 'eat_here') {
+    const trees = group.filter(c => isTreeId(c.targetId) || c.about?.form === 'tree');
+    const leaves = group.filter(c => !isTreeId(c.targetId) && c.about?.form !== 'tree');
+    const best = (options: Candidate[]) => {
+      const rate = Math.max(...options.map(c => c.value?.kcalH ?? -Infinity));
+      return Number.isFinite(rate) ? ` ${Math.round(rate)}` : '';
+    };
+    const foods = [];
+    if (trees.length) foods.push(`${trees.length} fruit tree${trees.length === 1 ? '' : 's'}${best(trees)}`);
+    if (leaves.length) foods.push(`${trees.length ? 'leaves' : 'Feed on leaves/pith'}${best(leaves)}`);
+    return `${foods.join(' vs ')}${group.some(c => Number.isFinite(c.value?.kcalH)) ? ' k/h' : ''}`;
+  }
+  if (kind === 'go_to_food') {
+    let minDist = Infinity;
+    for (const c of group) {
+      const d = c.about?.distM ?? c.value?.distM;
+      if (d !== undefined && Number.isFinite(d) && d < minDist) minDist = d;
+    }
+    const n = group.length;
+    const unit = n === 1 ? 'tree' : 'trees';
+    return Number.isFinite(minDist)
+      ? `Go to fruit tree (${n} ${unit}, ${Math.round(minDist)}m)`
+      : `Go to fruit tree (${n} ${unit})`;
+  }
+  if (kind === 'confront_strangers') {
+    const allBorderPatrol = group.every(c => {
+      const v = candidateMeta.get(c)?.v ?? V.NONE;
+      return c.action === 'patrol' && v !== V.APPROACH && c.about?.form !== 'approach';
+    });
+    return allBorderPatrol ? 'Border patrol' : RESOURCE_KIND_LABELS[kind];
+  }
+  if (kind === 'keep_with_party') {
+    const allCaller = group.every(c => {
+      const v = candidateMeta.get(c)?.v ?? V.NONE;
+      return c.action === 'travel' && (v === V.CALLER || c.about?.form === 'caller');
+    });
+    return allCaller ? 'Go to caller' : RESOURCE_KIND_LABELS[kind];
+  }
+  return RESOURCE_KIND_LABELS[kind];
+}
+
 /** Compact neutral target description: act + target + short physical beliefs (zero rule valuation). */
-function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false): string {
+function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false, v12 = false): string {
   const base = actLabel(c.action, c.about, targetName(ctx, c.targetId));
   if (!c.value) return trim(base, brief ? 32 : 46);
+  const rate = v12 && c.value.kcalH !== undefined ? `${Math.round(c.value.kcalH)}k/h ` : '';
   if (brief) {
     // Strip verbose filler ("Go to the ", "Feed in the ") in tight Stage-2 menus so distance, kcal/h, share, and company stay intact
     const shortBase = base
@@ -114,16 +176,16 @@ function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false):
     if (c.about?.distM === undefined && c.value.distM !== undefined && c.value.distM > 0) {
       bbits.push(`${Math.round(c.value.distM)}m`);
     }
-    if (c.value.kcalH !== undefined) bbits.push(`${Math.round(c.value.kcalH)}k/h`);
+    if (!v12 && c.value.kcalH !== undefined) bbits.push(`${Math.round(c.value.kcalH)}k/h`);
     if (c.value.share !== undefined) bbits.push(`${Math.round(c.value.share * 100)}%r`);
     if (c.value.company !== undefined && c.value.company > 0) bbits.push(`co+${r1(c.value.company)}`);
-    return trim(bbits.length ? `${shortBase} (${bbits.join(',')})` : shortBase, 42);
+    return trim(rate + (bbits.length ? `${shortBase} (${bbits.join(',')})` : shortBase), 42);
   }
   const bits: string[] = [];
   if (c.about?.distM === undefined && c.value.distM !== undefined && c.value.distM > 0) {
     bits.push(`${Math.round(c.value.distM)}m`);
   }
-  if (c.value.kcalH !== undefined) bits.push(`${Math.round(c.value.kcalH)}kcal/h`);
+  if (!v12 && c.value.kcalH !== undefined) bits.push(`${Math.round(c.value.kcalH)}kcal/h`);
   if (c.value.share !== undefined) bits.push(`${Math.round(c.value.share * 100)}%r`);
   if (c.value.cropKcal !== undefined) bits.push(`${Math.round(c.value.cropKcal)}kcal`);
   if (c.value.company !== undefined && c.value.company > 0) bits.push(`co+${r1(c.value.company)}`);
@@ -131,14 +193,20 @@ function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false):
   if (c.value.seenH !== undefined && c.value.seenH > 0) bits.push(c.value.seenH < 24 ? `${Math.round(c.value.seenH)}h ago` : `${Math.round(c.value.seenH / 24)}d ago`);
   if (c.value.odds !== undefined) bits.push(`odds ${Math.round(c.value.odds * 100)}%`);
   const full = bits.length ? `${base} (${bits.join(', ')})` : base;
-  return trim(full, 68);
+  return trim(rate + full, 68);
 }
 
 /**
  * Render a canonical v2 Endor decision packet from a DecisionContext.
  * Strictly neutral (never reads candidate.score or candidate.reason) and guaranteed <= 256 conservative tokens.
  */
-export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TOKENS): EndorDecisionPacket {
+export function buildPacketV2(
+  ctx: DecisionContext,
+  maxTokens = PACKET_V2_MAX_TOKENS,
+  opts?: BuildPacketV2Options,
+): EndorDecisionPacket {
+  const v12 = opts?.v12Disambiguate === true;
+  const budget = opts?.baseMaxTokens !== undefined ? Math.min(maxTokens, opts.baseMaxTokens) : maxTokens;
   const f = ctx.focal;
   const rank = f.isAlpha ? `alpha 1/${f.rankOf}` : `r${f.rankOrder}/${f.rankOf}`;
   const meParts = [`${f.name}`, `${f.stage} ${f.sex}`, rank];
@@ -149,7 +217,7 @@ export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TO
 
   const state: Record<string, unknown> = {
     me: meParts.join(', '),
-    body: compactBody(ctx),
+    body: compactBody(ctx, v12),
     now: compactNow(ctx),
   };
 
@@ -165,16 +233,28 @@ export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TO
   if (ctx.stimuli.length) state.events = ctx.stimuli.slice(0, 2).map(s => trim(s, 64));
 
   // Peers strictly sorted nearest-first (never by rule score).
-  const peers = [...ctx.social].sort((a, b) => a.distance - b.distance || a.id - b.id);
-  if (peers.length) state.near = peers.slice(0, 4).map(compactPeer);
+  // Under v12, pin mother to near[0] strictly for infant/juvenile (M3 fix: never displace alpha/rival for adults).
+  const pinMother = v12 && (f.stage === 'infant' || f.stage === 'juvenile');
+  const peers = [...ctx.social].sort((a, b) => {
+    if (pinMother) {
+      const am = a.relation === 'mother' ? 0 : 1;
+      const bm = b.relation === 'mother' ? 0 : 1;
+      if (am !== bm) return am - bm;
+    }
+    return a.distance - b.distance || a.id - b.id;
+  });
+  if (peers.length) state.near = peers.slice(0, 4).map(p => compactPeer(p, v12));
   if (ctx.recent.length) state.mem = ctx.recent.slice(0, 1).map(s => trim(s, 44));
 
+  const groups = opts?.groups;
   const buildCriteria = (brief: boolean): Record<string, string> => {
     const out: Record<string, string> = {};
     if (isKindStage && kinds && kinds.length === ctx.candidates.length) {
-      kinds.forEach((k, i) => { out[`c${i}`] = RESOURCE_KIND_LABELS[k]; });
+      kinds.forEach((k, i) => {
+        out[`c${i}`] = v12 ? stage1LabelV12(k, groups?.[i]) : RESOURCE_KIND_LABELS[k];
+      });
     } else {
-      ctx.candidates.forEach((c, i) => { out[`c${i}`] = compactTargetOption(ctx, c, brief); });
+      ctx.candidates.forEach((c, i) => { out[`c${i}`] = compactTargetOption(ctx, c, brief, v12 && isTarget); });
     }
     return out;
   };
@@ -189,11 +269,12 @@ export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TO
 
   const pkt: EndorDecisionPacket = { version: PACKET_V2_VERSION, state, questions };
 
-  // Deterministic progressive trimming to enforce <= maxTokens while preserving `near` peers as long as possible!
+  // Deterministic progressive trimming to enforce <= budget while preserving `near` peers as long as possible!
   const shrinkSteps: Array<() => boolean> = [
     () => { if ('mem' in state) { delete state.mem; return true; } return false; },
     () => { if ('why' in state) { delete state.why; return true; } return false; },
     () => { if ('doing' in state) { delete state.doing; return true; } return false; },
+    () => { if (v12 && isTarget && 'act' in state) { delete state.act; return true; } return false; },
     () => {
       if (!isKindStage) {
         questions.action.criteria = buildCriteria(true);
@@ -206,6 +287,47 @@ export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TO
     () => { if (Array.isArray(state.near) && state.near.length > 1) { state.near = state.near.slice(0, 1); return true; } return false; },
     () => { if ('near' in state) { delete state.near; return true; } return false; },
     () => { if (Array.isArray(state.events) && state.events.length > 1) { state.events = state.events.slice(0, 1); return true; } return false; },
+  ];
+
+  if (v12) {
+    const crit = () => questions.action.criteria;
+    const shortenTargets = (length: number) => () => {
+      if (isKindStage) return;
+      for (const k of Object.keys(crit())) {
+        const label = crit()[k];
+        const rate = label.match(/^\d+k\/h /)?.[0] ?? '';
+        crit()[k] = rate + trim(label.slice(rate.length), length);
+      }
+    };
+    const shortenKinds = (length: number) => () => {
+      if (!isKindStage || kinds?.length !== ctx.candidates.length) return;
+      kinds.forEach((kind, i) => {
+        if (kind !== 'eat_here') crit()[`c${i}`] = trim(crit()[`c${i}`], length);
+      });
+    };
+    const body = (state.body as string).split(', ');
+    const now = (state.now as string).split(', ');
+    for (const step of [
+      ...shrinkSteps,
+      () => { delete state.events; },
+      shortenTargets(24),
+      () => { state.body = body.filter(part => !/^(awk|clk|hind|arous) /.test(part)).join(', '); },
+      () => { questions.action.instructions = isTarget ? 'Pick target.' : 'Pick activity.'; },
+      shortenTargets(16),
+      () => { state.now = now.slice(0, 4).join(', '); },
+      () => { state.me = meParts.slice(0, 2).join(', '); },
+      () => { state.body = body.slice(0, 2).join(', '); },
+      shortenTargets(8),
+      shortenKinds(16),
+      shortenKinds(8),
+    ]) {
+      if (estimateTokensV2(pkt) <= budget) break;
+      step();
+    }
+    return pkt;
+  }
+
+  shrinkSteps.push(
     () => {
       for (const k of Object.keys(questions.action.criteria)) {
         questions.action.criteria[k] = trim(questions.action.criteria[k], 28);
@@ -219,10 +341,10 @@ export function buildPacketV2(ctx: DecisionContext, maxTokens = PACKET_V2_MAX_TO
       return true;
     },
     ...terminalFallbackSteps(pkt),
-  ];
+  );
 
   for (const step of shrinkSteps) {
-    if (estimateTokensV2(pkt) <= maxTokens) break;
+    if (estimateTokensV2(pkt) <= budget) break;
     step();
   }
 
@@ -290,7 +412,9 @@ function terminalFallbackSteps(pkt: EndorDecisionPacket): Array<() => boolean> {
 
 /**
  * Enforce the <= maxTokens cap AFTER external context injection (e.g., LadybugDB graph memory).
- * Deterministically trims optional memory tags and secondary state fields without dropping options.
+ * v12 §3.4B reordered priority queue: drops secondary metadata (mem, why, doing, redundant Stage-2 act),
+ * trims `near` 4->2->1 (preserving near[0]), and compacts body circadian suffixes BEFORE touching
+ * `graph_mem` or option outcome tags, preserving 100% of option keys.
  */
 export function enforcePacketTokenBudget(pkt: EndorDecisionPacket, maxTokens = PACKET_V2_MAX_TOKENS): EndorDecisionPacket {
   const state = pkt.state;
@@ -299,26 +423,38 @@ export function enforcePacketTokenBudget(pkt: EndorDecisionPacket, maxTokens = P
     () => { if ('mem' in state) { delete state.mem; return true; } return false; },
     () => { if ('why' in state) { delete state.why; return true; } return false; },
     () => { if ('doing' in state) { delete state.doing; return true; } return false; },
+    () => { if ('act' in state) { delete state.act; return true; } return false; },
+    () => { if (Array.isArray(state.near) && state.near.length > 2) { state.near = state.near.slice(0, 2); return true; } return false; },
+    () => { if (Array.isArray(state.near) && state.near.length > 1) { state.near = state.near.slice(0, 1); return true; } return false; },
     () => {
-      if (typeof state.graph_mem === 'string' && state.graph_mem.length > 48) {
-        state.graph_mem = trim(state.graph_mem, 48);
-        return true;
+      if (typeof state.body === 'string') {
+        const compact = state.body
+          .replace(/,\s*awk\s+[^,]+/g, '')
+          .replace(/,\s*clk\s+[^,]+/g, '')
+          .replace(/^,\s*/, '');
+        if (compact !== state.body) { state.body = compact; return true; }
       }
       return false;
     },
     () => {
+      if (typeof state.graph_mem === 'string') {
+        const clauses = state.graph_mem.split(/\s*;\s*/).filter(Boolean);
+        const top = clauses.length > 1 ? trim(clauses[0], 44) : trim(state.graph_mem, 44);
+        if (top !== state.graph_mem) { state.graph_mem = top; return true; }
+      }
+      return false;
+    },
+    () => { if ('near' in state) { delete state.near; return true; } return false; },
+    () => { if (Array.isArray(state.events) && state.events.length > 1) { state.events = state.events.slice(0, 1); return true; } return false; },
+    () => { if ('graph_mem' in state) { delete state.graph_mem; return true; } return false; },
+    () => {
       let changed = false;
       for (const k of Object.keys(crit)) {
-        const stripped = crit[k].replace(/\s*\[mem:[^\]]*\]$/, '');
+        const stripped = crit[k].replace(/\s*\[[^\]]*\]$/, '');
         if (stripped !== crit[k]) { crit[k] = stripped; changed = true; }
       }
       return changed;
     },
-    () => { if ('graph_mem' in state) { delete state.graph_mem; return true; } return false; },
-    () => { if (Array.isArray(state.near) && state.near.length > 2) { state.near = state.near.slice(0, 2); return true; } return false; },
-    () => { if (Array.isArray(state.near) && state.near.length > 1) { state.near = state.near.slice(0, 1); return true; } return false; },
-    () => { if ('near' in state) { delete state.near; return true; } return false; },
-    () => { if (Array.isArray(state.events) && state.events.length > 1) { state.events = state.events.slice(0, 1); return true; } return false; },
     () => {
       for (const k of Object.keys(crit)) crit[k] = trim(crit[k], 20);
       return true;

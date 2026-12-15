@@ -1,4 +1,5 @@
 import './style.css';
+import workingBase from '../data/presets/M6-W50.json';
 import { AchievedRate } from './drive/app';
 import { burnIn, createDriveWorld, driveSeedRefusal, DRIVE_SWITCHES } from './drive/world';
 import { applyIntervention, createWorld, relationOf, relationshipOf, tickWorld, type Profile } from './simulation';
@@ -7,9 +8,13 @@ import { createWebGPUSceneAdapter } from './render/webgpu';
 import { advance, createClock, frameBudget, SPEED_PRESETS, setSpeed, subTick } from './clock';
 import {
   cancelDecisionRequests, clearPause, createDecisionController, enforcePopulationModel,
-  isBlocking, providerProblem, pumpDecisions, refreshDecideStatus, setDecisionProvider, startLocalModel,
+  isBlocking, observeDecisionTick, providerProblem, pumpDecisions, refreshDecideStatus,
+  resetDecisionProvider, setDecisionProvider, startLocalModel,
 } from './decision';
-import { DEFAULT_PROVIDER_CONFIG, parseProviderConfig, providerSelection, isProviderId, endorAvailable, ENDOR_LOCAL_ONLY } from './providers/config';
+import {
+  D1_V12_LOCAL_ONLY, d1V12Available, DEFAULT_PROVIDER_CONFIG, ENDOR_LOCAL_ONLY,
+  endorAvailable, isProviderId, parseProviderConfig, providerSelection,
+} from './providers/config';
 import { createProvider } from './providers';
 import { createModelLoader } from './ui/model-loader';
 import { createApp, defaultSelection } from './ui/app';
@@ -67,6 +72,7 @@ let savedProvider: string | null = null;
 try { savedProvider = localStorage.getItem('mgogo.decision-provider'); } catch { /* storage may be blocked */ }
 const localDev = import.meta.env.DEV && import.meta.env.VITE_STATIC !== '1';
 const allowEndor = endorAvailable(localDev, location.hostname);
+const allowD1V12 = d1V12Available(localDev, location.hostname);
 let providerId = providerSelection(
   providerConfig,
   localDev,
@@ -75,14 +81,27 @@ let providerId = providerSelection(
   import.meta.env.VITE_DECISION_PROVIDER,
 );
 const blockedEndor = providerId === 'endor' && !allowEndor;
-if (blockedEndor) providerId = 'browser';
+const blockedD1V12 = providerId === 'd1-v12' && !allowD1V12;
+if (blockedEndor || blockedD1V12) providerId = 'browser';
 const decider = createDecisionController(createProvider(providerId, providerConfig));
 if (providerConfigError) decider.lastError = providerConfigError;
+
+const D1_V12_WORLD_PARAMS: Record<string, number> = {
+  ...(workingBase as unknown as Record<string, number>),
+  observeV4: 1,
+  observeV5: 1,
+  menuParity: 1,
+  resourceTargets: 1,
+  activityFirst: 2,
+  kernelGate: 1,
+};
 
 function makeWorld(seed: number, profile: Profile = urlProfile ?? APP_PROFILE): World {
   const w = decider.provider === 'r15' && profile === 'field'
     ? createDriveWorld(seed, burnInDays, 0)
-    : createWorld(seed, { profile, ...(decider.provider === 'r15' ? { params: { ...DRIVE_SWITCHES } } : {}) });
+    : decider.provider === 'd1-v12'
+      ? createWorld(seed, { profile, params: { ...D1_V12_WORLD_PARAMS } })
+      : createWorld(seed, { profile, ...(decider.provider === 'r15' ? { params: { ...DRIVE_SWITCHES } } : {}) });
   if (decider.provider !== 'r15' && burnInDays > 0) {
     for (const _ of burnIn(w, burnInDays)) { /* explicit opt-in burn-in */ }
   }
@@ -100,8 +119,10 @@ let captureUi: () => Record<string, unknown> | null = () => null;
 const early: [string, number, (() => void)?, string?][] = [];
 let notifyUi = (text: string, severity = 1, run?: () => void, label?: string) => { early.push([text, severity, run, label]); };
 if (blockedEndor && providerId === 'browser') notifyUi(ENDOR_LOCAL_ONLY + ' Using Browser GLiNER.');
+if (blockedD1V12 && providerId === 'browser') notifyUi(D1_V12_LOCAL_ONLY + ' Using Browser GLiNER.');
 if (providerConfigError) notifyUi(`Could not load provider configuration: ${providerConfigError}. Using default endpoints.`, 2);
 
+let ladybugSessionId: string | undefined = undefined;
 const achievedRate = new AchievedRate();
 const session = (): PersistedSession => ({ clock: { speedId: clock.speedId, playing: clock.playing }, ui: captureUi() });
 const mutationKey = () => `${epoch}|${world.ageRate}|${world.nextId}|${world.events.length}|${decider.calls}|${decider.applied}|${decider.singleOptions}|${decider.discarded}`;
@@ -109,6 +130,7 @@ const persist = createPersistence({
   capture: (): SaveEnvelope => ({
     format: SAVE_FORMAT, app: APP_VERSION, stateVersion: STATE_VERSION, stateShape: STATE_SHAPE, savedAt: Date.now(),
     world, decider: captureDecider(decider), session: session(),
+    ...(ladybugSessionId ? { ladybugSessionId } : {}),
   }),
   world: () => world,
   mutationKey,
@@ -161,13 +183,15 @@ function bindAdapterIfNeeded() {
 }
 
 /** Swap in another world (new or opened simulation) in pure population-wide lockstep. */
-function replaceWorld(next: World, ui: Record<string, unknown> | null = null) {
+function replaceWorld(next: World, ui: Record<string, unknown> | null = null, savedLadybugSessionId?: string) {
   cancelDecisionRequests(decider);
   clearPause(decider);
   achievedRate.reset();
   epoch++;
   world = next;
+  ladybugSessionId = savedLadybugSessionId ?? (decider.provider === 'd1-v12' ? `v12-s${world.seed}-${Date.now().toString(36)}` : undefined);
   enforcePopulationModel(decider, world);
+  resetDecisionProvider(decider, world, ladybugSessionId);
   scene?.dispose();
   scene = startScene(savedSelection(ui) ?? defaultSelection(world), ui === null);
   elapsed = 0;
@@ -196,7 +220,7 @@ async function openSimulation(id: string, acceptOlderParams = false): Promise<Ol
     if (!acceptOlderParams) return { id: r.sim.id, name: r.sim.name, seed: r.sim.seed, saved: r.params.saved, current: r.params.current };
     await persist.acceptParams(r.sim.id, r.params);
   }
-  replaceWorld(r.env.world, r.env.session.ui);
+  replaceWorld(r.env.world, r.env.session.ui, r.env.ladybugSessionId);
   restoreDecider(decider, r.env.decider, r.env.savedAt);
   enforcePopulationModel(decider, world);
   applyClock(r.env.session.clock);
@@ -250,16 +274,22 @@ const app = createApp(root, {
   setProvider: import.meta.env.VITE_DECISION_PROVIDER ? undefined : id => {
     if (!isProviderId(id) || id === decider.provider) return;
     if (id === 'endor' && !allowEndor) { notifyUi(ENDOR_LOCAL_ONLY, 2); return; }
+    if (id === 'd1-v12' && !allowD1V12) { notifyUi(D1_V12_LOCAL_ONLY, 2); return; }
     clock.playing = false;
     epoch++;
     setDecisionProvider(decider, createProvider(id, providerConfig));
     try { localStorage.setItem('mgogo.decision-provider', id); } catch { /* storage may be blocked */ }
-    // Ensure R15 resource-target switches match when switching to/from R15.
+    // Ensure R15 / d1-v12 resource-target & M6-W50 switches match when switching providers.
     if (id === 'r15' && paramsOf(world).resourceTargets !== 1) {
       const next = makeWorld(world.seed, profileOf(world));
       replaceWorld(next);
       app.worldReplaced(null);
       app.ctx.notify({ text: 'Switched to R15 trained resources on a population-wide lockstep world. Press Play once verified weights are ready.', cat: 'model', title: 'Provider switched', severity: 1 });
+    } else if (id === 'd1-v12') {
+      const next = makeWorld(world.seed, profileOf(world));
+      replaceWorld(next);
+      app.worldReplaced(null);
+      app.ctx.notify({ text: 'Switched to D1 v12 Neurosymbolic on an M6-W50 lockstep world with per-chimp LadybugDB memory. Press Play once the local worker is ready.', cat: 'model', title: 'Provider switched', severity: 1 });
     }
     void pollReadiness();
   },
@@ -330,6 +360,7 @@ const populationTick = (w: World) => {
   enforcePopulationModel(decider, w);
   tickWorld(w);
   enforcePopulationModel(decider, w);
+  observeDecisionTick(decider, w);
 };
 
 let previous = performance.now();
