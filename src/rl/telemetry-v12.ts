@@ -1,5 +1,6 @@
 import type { Action, Candidate, Chimp, World } from '../types';
 import { candidateMeta, V } from '../sim/candidates';
+import { maternalKin } from '../sim/hierarchy';
 import { paramsOf } from '../sim/params';
 import { index, isTreeId, ix, TICK_HOURS } from '../sim/state';
 import { computeEnergyPhysics, isInArborealNest } from './reward';
@@ -204,6 +205,7 @@ export class TelemetryV12Accumulator {
   private huntEventsSeen = 0;
   private meatShareEvents = 0;
   private meatBegEvents = 0;
+  private previousMeatGiven = new Map<number, { month: number; partners: Map<number, number> }>();
   private lastHuntSuccesses = 0;
   private captureEatersSum = 0;
   private currentCaptureEaters = new Set<number>();
@@ -242,6 +244,22 @@ export class TelemetryV12Accumulator {
   private lastObsForageH = new Map<string, number>();
   private observationalForageEvents = 0;
 
+  constructor(world?: World) {
+    if (world) this.rememberMeatTallies(world);
+  }
+
+  private rememberMeatTallies(world: World): void {
+    this.previousMeatGiven.clear();
+    for (const c of world.chimps) {
+      const month = ix(c).month;
+      const partners = new Map<number, number>();
+      for (const [id, tally] of Object.entries(month.partners)) {
+        if (tally.meatGiven) partners.set(Number(id), tally.meatGiven);
+      }
+      this.previousMeatGiven.set(c.id, { month: month.start, partners });
+    }
+  }
+
   /** Record a chosen candidate (read-only) to count V.CALLER joins accurately. */
   recordChoice(chosen: Candidate): void {
     const meta = candidateMeta.get(chosen);
@@ -276,14 +294,17 @@ export class TelemetryV12Accumulator {
       this.lastHuntSuccesses = world.stats.huntSuccesses;
     }
 
-    // Check which communities currently have a maximally swollen parous female
-    const troopHasSwollenParous = new Set<number>();
+    const swollenByParty = new Map<number, Chimp[]>();
     for (const c of world.chimps) {
       if (!c.alive || c.sex !== 'female' || c.swelling < 0.75) continue;
       const isParous = c.age >= P.endoParousAgeY || ix(c).amenUntil > 0;
       if (isParous) {
-        troopHasSwollenParous.add(c.troopId);
         this.swollenParousTicks++;
+        if (c.partyId >= 0 && c.swelling >= 0.999) {
+          const females = swollenByParty.get(c.partyId);
+          if (females) females.push(c);
+          else swollenByParty.set(c.partyId, [c]);
+        }
       }
     }
 
@@ -340,12 +361,24 @@ export class TelemetryV12Accumulator {
       } else if (inter.kind === 'hunt') {
         this.huntEventsSeen++;
         this.huntParticipantsSum += Math.max(1, inter.participants.length);
-      } else if (inter.kind === 'share') {
-        this.meatShareEvents++;
-        if (inter.targetId > 0) this.currentCaptureEaters.add(inter.targetId);
-        if (inter.actorId > 0) this.currentCaptureEaters.add(inter.actorId);
-      } else if (inter.kind === 'beg') {
-        this.meatBegEvents++;
+      } else if (inter.kind === 'share' && actor && inter.start === world.time) {
+        // A completed share can trigger a new action on the same tick. The meat tally survives that choice.
+        const month = ix(actor).month;
+        const prior = this.previousMeatGiven.get(actor.id);
+        const given = month.partners[inter.targetId]?.meatGiven ?? 0;
+        const meat = prior
+          ? given > (prior.month === month.start ? prior.partners.get(inter.targetId) ?? 0 : 0)
+          : actor.action === 'share' && actor.targetId === inter.targetId && ix(actor).v === V.MEAT;
+        const partners = prior?.month === month.start ? prior.partners : new Map<number, number>();
+        partners.set(inter.targetId, given);
+        this.previousMeatGiven.set(actor.id, { month: month.start, partners });
+        if (meat) {
+          this.meatShareEvents++;
+          this.currentCaptureEaters.add(inter.targetId);
+          this.currentCaptureEaters.add(inter.actorId);
+        }
+      } else if (inter.kind === 'beg' && actor && inter.start === world.time) {
+        if (actor.action === 'beg' && actor.targetId === inter.targetId && ix(actor).v === V.MEAT) this.meatBegEvents++;
       } else if (inter.kind === 'mate') {
         this.copulationsTotal++;
       }
@@ -387,7 +420,7 @@ export class TelemetryV12Accumulator {
       this.gutFillSum += en.gutFill;
       this.hindFillSum += en.hindFill;
       this.bodySampleCount++;
-      if (P.energyLedger === 1 && P.ledgerDigesta === 1) {
+      if (c.stage !== 'infant' && P.energyLedger === 1 && P.ledgerDigesta === 1) {
         const dm = x.en?.dm ?? 0;
         if (dm > 1e-3) {
           this.gutDensitySum += en.gutDensity;
@@ -548,7 +581,9 @@ export class TelemetryV12Accumulator {
           this.dayMalePartySum += partySize;
           this.dayMalePartyCount++;
           if (x.ownMales >= 3) this.dayAdultMaleGe3Ticks++;
-          const hasSwollen = troopHasSwollenParous.has(c.troopId);
+          const hasSwollen = swollenByParty.get(c.partyId)?.some(
+            f => f.troopId === c.troopId && !maternalKin(c, f),
+          ) ?? false;
           const arous = Math.max(0, Math.min(1, x.arousal ?? 0));
           if (hasSwollen) {
             this.maleArousalSwollenSum += arous;

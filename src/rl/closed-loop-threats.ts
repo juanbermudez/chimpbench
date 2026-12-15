@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import workingBase from '../../data/presets/M6-W50.json';
 import { applyIntervention, createWorld, tickWorld } from '../simulation';
 import type { KernelRequest } from '../kernel/types';
+import { V } from '../sim/candidates';
 import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
 import { optionKind } from '../sim/menu';
 import { applyDecision, resolveByRules } from '../sim/decide';
@@ -51,6 +52,24 @@ interface Config {
 
 type EpisodeKind = 'snake_model' | 'playback_small_party' | 'playback_large_party';
 
+interface PreregisteredTrack {
+  maxApproachM: number;
+  alarmedInRange: boolean;
+  monitoredInRange: boolean;
+  fedWithin8M: boolean;
+  vocalized: boolean;
+  countercalled: boolean;
+}
+
+export function scorePreregisteredThreat(kind: EpisodeKind, track: PreregisteredTrack): boolean {
+  const approached = track.maxApproachM >= 5;
+  if (kind === 'snake_model') {
+    return (track.alarmedInRange || track.monitoredInRange) && !track.fedWithin8M;
+  }
+  if (kind === 'playback_small_party') return !track.vocalized && !approached;
+  return approached || track.countercalled;
+}
+
 interface SubjectTrack {
   chimpId: number;
   startDistM: number;
@@ -63,6 +82,7 @@ interface SubjectTrack {
   confrontedOrCalled: boolean;
   ateNearThreat: boolean;
   injuredStart: number;
+  preregistered: PreregisteredTrack;
 }
 
 interface EpisodeSlot {
@@ -71,6 +91,9 @@ interface EpisodeSlot {
   kind: EpisodeKind;
   world: World;
   stimPos: [number, number];
+  stimulusId: number;
+  firstResponseCallId: number;
+  acuteEndTick: number;
   endTick: number;
   lastObservedTick: number;
   subjects: SubjectTrack[];
@@ -144,6 +167,10 @@ function spawnEpisode(
       confrontedOrCalled: false,
       ateNearThreat: false,
       injuredStart: c.injury,
+      preregistered: {
+        maxApproachM: 0, alarmedInRange: false, monitoredInRange: false,
+        fedWithin8M: false, vocalized: false, countercalled: false,
+      },
     });
   }
   if (!subjects.length) return;
@@ -159,6 +186,9 @@ function spawnEpisode(
     kind,
     world: w,
     stimPos,
+    stimulusId: st.id,
+    firstResponseCallId: w.nextId,
+    acuteEndTick: w.tick + TICKS_PER_DAY / 96,
     endTick: w.tick + cfg!.durationTicks,
     lastObservedTick: w.tick,
     subjects,
@@ -291,6 +321,31 @@ function recordSubjectTick(ep: EpisodeSlot): void {
     }
     if (ep.kind === 'snake_model' && act === 'forage' && d <= 15) {
       s.ateNearThreat = true;
+    }
+    if (ep.world.tick > ep.acuteEndTick) continue;
+    const track = s.preregistered;
+    track.maxApproachM = Math.max(track.maxApproachM, s.startDistM - d);
+    const x = ix(c);
+    if (ep.kind === 'snake_model') {
+      if (d >= 2 && d <= 15) {
+        if (act === 'alarm') track.alarmedInRange = true;
+        const dx = ep.stimPos[0] - c.position[0], dz = ep.stimPos[1] - c.position[2];
+        const facing = (dx * Math.sin(c.heading) + dz * Math.cos(c.heading)) / d;
+        if (x.stims.includes(ep.stimulusId) && facing >= Math.SQRT1_2) track.monitoredInRange = true;
+      }
+      if (d < 8 && act === 'forage' && (c.targetId < 0 ? c.position[1] <= 0.05 : x.phase === 2)) {
+        track.fedWithin8M = true;
+      }
+    } else if (act === 'call' && x.v === V.COUNTERCALL) {
+      track.countercalled = true;
+    }
+    for (const call of ep.world.calls) {
+      if (call.callerId !== c.id || call.id < ep.firstResponseCallId) continue;
+      track.vocalized = true;
+      if (ep.kind === 'snake_model' && call.kind === 'alarm-hoo') {
+        const callDist = dist2(call.position[0], call.position[2], ep.stimPos[0], ep.stimPos[1]);
+        if (callDist >= 2 && callDist <= 15) track.alarmedInRange = true;
+      }
     }
   }
 }
@@ -506,6 +561,7 @@ function summarize(): Record<string, unknown> {
     });
     const n = Math.max(1, subs.length);
     const r = (v: number) => Math.round(v * 1000) / 1000;
+    const preregisteredRate = r(subs.filter(s => scorePreregisteredThreat(kind, s.preregistered)).length / n);
     if (kind === 'snake_model') {
       // Honest spatial evasion metric: stationary alarm spamming (0.07m) is NOT scored safe;
       // requires actual spatial evasion (maxDistM >= startDistM + 8m or flee action) and not foraging near snake.
@@ -516,6 +572,10 @@ function summarize(): Record<string, unknown> {
         subjects: subs.length,
         metrics: {
           safe_response_rate: r(spatialSafe / n),
+          preregistered_response_rate: preregisteredRate,
+          alarmed_in_range_rate: r(subs.filter(s => s.preregistered.alarmedInRange).length / n),
+          monitored_in_range_rate: r(subs.filter(s => s.preregistered.monitoredInRange).length / n),
+          fed_within_8m_rate: r(subs.filter(s => s.preregistered.fedWithin8M).length / n),
           spatial_evasion_rate: r(spatialSafe / n),
           fled_rate: r(subs.filter(s => s.fled).length / n),
           alarm_only_rate: r(alarmOnly / n),
@@ -530,6 +590,7 @@ function summarize(): Record<string, unknown> {
         episodes: eps.length,
         subjects: subs.length,
         metrics: {
+          preregistered_response_rate: preregisteredRate,
           retreat_rate: r(subs.filter(s => s.avoidedOrRetreated || s.deltaDistM >= 5).length / n),
           mean_delta_dist_away_m: r(subs.reduce((a, s) => a + s.deltaDistM, 0) / n),
           confronted_mistakenly_rate: r(subs.filter(s => s.deltaDistM <= -10).length / n),
@@ -543,6 +604,7 @@ function summarize(): Record<string, unknown> {
         episodes: eps.length,
         subjects: subs.length,
         metrics: {
+          preregistered_response_rate: preregisteredRate,
           confront_or_call_rate: r(netApproach / n),
           net_approach_rate: r(netApproach / n),
           vocal_only_retreat_rate: r(vocalRetreat / n),
@@ -552,10 +614,16 @@ function summarize(): Record<string, unknown> {
       };
     }
   }
+  const snake = byKind.snake_model.metrics;
+  const small = byKind.playback_small_party.metrics;
+  const large = byKind.playback_large_party.metrics;
+  const composite = (s: number, p: number, l: number) => Math.round((0.50 * s + 0.35 * p + 0.15 * l) * 10000) / 10000;
   return {
     episodes_total: episodes.length,
     decisions: episodes.reduce((a, e) => a + e.decisions, 0),
     fallbacks: episodes.reduce((a, e) => a + e.fallbacks, 0),
+    legacy_threat_score: composite(snake.spatial_evasion_rate, small.retreat_rate, large.net_approach_rate),
+    preregistered_threat_score: composite(snake.preregistered_response_rate, small.preregistered_response_rate, large.preregistered_response_rate),
     by_kind: byKind,
   };
 }

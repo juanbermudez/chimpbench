@@ -6,13 +6,7 @@ import { bodyPercept } from '../sim/observe-state';
 import { paramsOf } from '../sim/params';
 import { index, isChimpId, isTreeId, ix, TICK_HOURS } from '../sim/state';
 import {
-  computeArousalTension,
-  computeBorderStaleness,
-  computeEnergyPhysics,
-  computeMaternalSeparation,
-  computeProceptiveTension,
-  computeSubTension,
-  isInArborealNest,
+  readV12CostState,
   type HomeostaticSnapshot,
   type LocalBioTracker,
 } from './reward';
@@ -62,8 +56,6 @@ export interface BoutIntegralMeta {
   arousalTensionH?: number;
   proceptiveH?: number;
   borderStalenessH?: number;
-  matSepH?: number;
-  guardSepH?: number;
   inArborealNestH?: number;
   nightExposedH: number;
   sleepH: number;
@@ -153,9 +145,9 @@ export interface BioDecisionMeta {
   gutDensity: number;
   cBulk: number;
   eDayEff: number;
-  hindFill?: number;
-  deficit?: number;
-  needKcal?: number;
+  hindFill: number;
+  deficit: number;
+  needKcal: number;
   awakeH?: number;
   feedDrive?: number;
   fullKcalH?: number;
@@ -172,7 +164,7 @@ export interface BioDecisionMeta {
   loneliness: number;
   stress: number;
   arousal?: number;
-  affiliation?: number;
+  affiliation: number;
   acute?: number;
   vigilanceDebt: number;
   dominanceTerm: number;
@@ -182,8 +174,6 @@ export interface BioDecisionMeta {
   recentMateRelief: boolean;
   proceptiveTension: number;
   borderStaleness: number;
-  matSep: number;
-  guardSep: number;
   inArborealNest: boolean;
   observedCarerTree?: ObservedCarerTree;
   stimuli: string[];
@@ -456,32 +446,10 @@ function classifyOption(
 }
 
 function computeSharedV12BioFields(world: World, c: Chimp, tracker?: LocalBioTracker) {
-  const en = computeEnergyPhysics(world, c);
-  const isDay = world.environment.daylight >= 0.1;
-  const inArborealNest = isInArborealNest(world, c);
-  const subTension = computeSubTension(world, c, isDay, inArborealNest);
-  const arous = computeArousalTension(world, c, tracker, isDay, inArborealNest);
-  const proceptiveTension = computeProceptiveTension(world, c, isDay, inArborealNest);
-  const borderStaleness = computeBorderStaleness(world, c, tracker);
-  const sep = computeMaternalSeparation(world, c);
+  const { cHind, affilDef, lonelinessDeficit, nightExposed, ...costState } = readV12CostState(world, c, tracker);
   const observedCarerTree = extractObservedCarerTree(world, c);
   return {
-    relReserve: r3(en.relReserve),
-    gutFill: r3(en.gutFill),
-    fastBufDays: r3(en.fastBufDays),
-    cBuf: r3(en.cBuf),
-    gutDensity: r3(en.gutDensity),
-    cBulk: r3(en.cBulk),
-    eDayEff: Math.round(en.eDayEff),
-    subTension: r3(subTension),
-    arousalTension: r3(arous.arousalTension),
-    oestrusLatch: arous.oestrusLatch,
-    recentMateRelief: arous.recentMateRelief,
-    proceptiveTension: r3(proceptiveTension),
-    borderStaleness: r3(borderStaleness),
-    matSep: r3(sep.matSep),
-    guardSep: r3(sep.guardSep),
-    inArborealNest,
+    ...costState,
     ...(observedCarerTree ? { observedCarerTree } : {}),
   };
 }
@@ -530,7 +498,6 @@ export function buildBioMeta(
     currentAction: priorAction,
     phase: e.phase,
     hour: r1(e.hour),
-    daylight: r3(world.environment.daylight),
     fruitNearby: e.fruitNearby,
     x: r1(curr.x),
     z: r1(curr.z),
@@ -540,31 +507,19 @@ export function buildBioMeta(
     nearBorder: e.nearTerritoryEdge,
     strangersSeen: e.strangersSeen,
     strangersHeard: e.strangersHeard,
-    energyDeficit: r3(curr.energyDeficit),
     hunger: r3(Math.max(0, Math.min(1, c.hunger))),
     ...shared,
-    ...(b?.hindFill !== undefined ? { hindFill: r3(b.hindFill) } : {}),
-    ...(b?.deficit !== undefined ? { deficit: r3(b.deficit) } : {}),
-    ...(b?.needKcal !== undefined ? { needKcal: Math.round(b.needKcal) } : {}),
     ...(b?.awakeH !== undefined ? { awakeH: r1(b.awakeH) } : {}),
     ...(b?.feedDrive !== undefined ? { feedDrive: r2(b.feedDrive) } : {}),
     ...(b?.fullKcalH !== undefined ? { fullKcalH: Math.round(b.fullKcalH) } : {}),
-    waterDeficit: r3(curr.waterDeficit),
     ...(b?.waterDeficitPct !== undefined ? { waterDeficitPct: r2(b.waterDeficitPct) } : {}),
-    sleepDebt: r3(curr.sleepDebt),
     ...(b?.sleepPressure !== undefined ? { sleepPressure: r3(b.sleepPressure) } : {}),
     ...(b?.sleepiness !== undefined ? { sleepiness: r3(b.sleepiness) } : {}),
     ...(b?.clock !== undefined ? { clock: r3(b.clock) } : {}),
     ...(b?.clockRising !== undefined ? { clockRising: b.clockRising } : {}),
-    thermalDebt: r3(curr.thermalDebt),
     ...(b?.heat !== undefined ? { heat: r3(b.heat) } : {}),
-    injury: r3(curr.injury),
-    loneliness: r3(1 - Math.max(0, Math.min(1, f.social))),
-    stress: r3(b?.stress ?? f.stress),
     ...(b?.arousal !== undefined ? { arousal: r3(b.arousal) } : {}),
-    ...(b?.affiliation !== undefined ? { affiliation: r3(b.affiliation) } : {}),
     ...(b?.acute !== undefined ? { acute: r3(b.acute) } : {}),
-    vigilanceDebt: r3(curr.vigilanceDebt),
     dominanceTerm: r3(curr.dominanceTerm),
     stimuli: ctx.stimuli.slice(0, 3),
     endedAction: priorAction,
@@ -616,7 +571,6 @@ export function buildTerminalBioMeta(
     endedAction: c.action,
     phase: dayPhase(world),
     hour: r1(world.hour),
-    daylight: r3(world.environment.daylight),
     fruitNearby: r2(x.fruitNear),
     x: r1(curr.x),
     z: r1(curr.z),
@@ -626,31 +580,19 @@ export function buildTerminalBioMeta(
     nearBorder: !!troop && fromCenter > troop.radius * 0.8,
     strangersSeen: x.strangers,
     strangersHeard: heard,
-    energyDeficit: r3(curr.energyDeficit),
     hunger: r3(Math.max(0, Math.min(1, c.hunger))),
     ...shared,
-    ...(b?.hindFill !== undefined ? { hindFill: r3(b.hindFill) } : {}),
-    ...(b?.deficit !== undefined ? { deficit: r3(b.deficit) } : {}),
-    ...(b?.needKcal !== undefined ? { needKcal: Math.round(b.needKcal) } : {}),
     ...(b?.awakeH !== undefined ? { awakeH: r1(b.awakeH) } : {}),
     ...(b?.feedDrive !== undefined ? { feedDrive: r2(b.feedDrive) } : {}),
     ...(b?.fullKcalH !== undefined ? { fullKcalH: Math.round(b.fullKcalH) } : {}),
-    waterDeficit: r3(curr.waterDeficit),
     ...(b?.waterDeficitPct !== undefined ? { waterDeficitPct: r2(b.waterDeficitPct) } : {}),
-    sleepDebt: r3(curr.sleepDebt),
     ...(b?.sleepPressure !== undefined ? { sleepPressure: r3(b.sleepPressure) } : {}),
     ...(b?.sleepiness !== undefined ? { sleepiness: r3(b.sleepiness) } : {}),
     ...(b?.clock !== undefined ? { clock: r3(b.clock) } : {}),
     ...(b?.clockRising !== undefined ? { clockRising: b.clockRising } : {}),
-    thermalDebt: r3(curr.thermalDebt),
     ...(b?.heat !== undefined ? { heat: r3(b.heat) } : {}),
-    injury: r3(curr.injury),
-    loneliness: r3(1 - Math.max(0, Math.min(1, c.social))),
-    stress: r3(b?.stress ?? c.stress),
     ...(b?.arousal !== undefined ? { arousal: r3(b.arousal) } : {}),
-    ...(b?.affiliation !== undefined ? { affiliation: r3(b.affiliation) } : {}),
     ...(b?.acute !== undefined ? { acute: r3(b.acute) } : {}),
-    vigilanceDebt: r3(curr.vigilanceDebt),
     dominanceTerm: r3(curr.dominanceTerm),
     stimuli: [],
     options: [],

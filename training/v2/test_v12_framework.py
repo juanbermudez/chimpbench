@@ -85,10 +85,12 @@ class TestV12Framework(unittest.TestCase):
             fast_buf = f["fast_kcal_30m"] / e_day
             c_buf = max(0.0, 1.25 - fast_buf) ** 2
             gut_fill = 0.72
-            c_bulk = max(0.0, gut_fill - 0.50) * max(0.0, 1.0 - f["density"] / 1.25)
+            c_bulk = gut_fill * max(0.0, 1.0 - f["density"] / 1.25)
             c_bulks[name] = c_bulk
             bio = {
                 "energyDeficit": 0.0,
+                "deficit": 0.0,
+                "needKcal": 0.0,
                 "fastBufDays": fast_buf,
                 "cBuf": c_buf,
                 "gutFill": gut_fill,
@@ -107,8 +109,6 @@ class TestV12Framework(unittest.TestCase):
                 "arousalTension": 0.0,
                 "proceptiveTension": 0.0,
                 "borderStaleness": 0.0,
-                "matSep": 0.0,
-                "guardSep": 0.0,
                 "daylight": 1.0,
                 "inArborealNest": False,
             }
@@ -116,6 +116,8 @@ class TestV12Framework(unittest.TestCase):
                 "dtH": 0.5,
                 "ticks": 120,
                 "energyDefH": 0.0,
+                "deficitH": 0.0,
+                "needKcalH": 0.0,
                 "cBufH": c_buf * 0.5,
                 "cBulkH": c_bulk * 0.5,
                 "cHindH": max(0.0, f["hind"] - 0.70) * 0.5,
@@ -133,8 +135,6 @@ class TestV12Framework(unittest.TestCase):
                 "arousalTensionH": 0.0,
                 "proceptiveH": 0.0,
                 "borderStalenessH": 0.0,
-                "matSepH": 0.0,
-                "guardSepH": 0.0,
                 "nightExposedH": 0.0,
                 "sleepH": 0.0,
             }
@@ -177,11 +177,13 @@ class TestV12Framework(unittest.TestCase):
                 "arousalTension": rng.uniform(0.0, 1.0),
                 "proceptiveTension": rng.uniform(0.0, 1.0),
                 "borderStaleness": rng.uniform(0.0, 1.0),
-                "matSep": rng.uniform(0.0, 1.0),
-                "guardSep": rng.uniform(0.0, 1.0),
                 "daylight": 0.0 if (i % 3 == 0) else 1.0,
                 "inArborealNest": bool(i % 2 == 0),
             }
+            bio["deficit"] = 0.0
+            bio["needKcal"] = 0.0
+            bio["cBuf"] = max(0.0, 1.25 - bio["fastBufDays"]) ** 2
+            bio["cBulk"] = bio["gutFill"] * max(0.0, 1.0 - bio["gutDensity"] / 1.25)
             c = compute_v12_instant_cost_rate(bio, V12_CRITIC_COST_WEIGHTS)
             self.assertGreaterEqual(c, 0.0, f"Negative instant cost rate at trial {i}: {c}")
 
@@ -189,16 +191,16 @@ class TestV12Framework(unittest.TestCase):
         self.assertEqual(len(_OPT_KINDS), 21)
         for k in ("court", "nurse", "hunt", "call", "go_home", "back_ally_or_defend"):
             self.assertIn(k, _OPT_KINDS)
-        bio_night = {"stage": "infant", "daylight": 0.0, "phase": "night"}
+        bio_night = {"stage": "infant", "daylight": 0.0, "phase": "night", "cBuf": 0.0, "cBulk": 0.0}
         f_nest = _opt_feat(bio_night, {"kind": "nest", "action": "nest", "targetKind": "zone"})
         f_rest = _opt_feat(bio_night, {"kind": "rest", "action": "rest", "targetKind": "self"})
         f_nurse = _opt_feat(bio_night, {"kind": "nurse", "action": "nurse", "targetKind": "chimp"})
-        # is_nest*is_night, is_rest*is_night, is_nurse*is_night*is_infant sit at indices -9, -8, -7
-        self.assertEqual(f_nest[-9], 1.0)
-        self.assertEqual(f_nest[-8], 0.0)
-        self.assertEqual(f_rest[-9], 0.0)
-        self.assertEqual(f_rest[-8], 1.0)
-        self.assertEqual(f_nurse[-7], 1.0)
+        # is_nest*is_night, is_rest*is_night, is_nurse*is_night*is_infant sit at indices -8, -7, -6
+        self.assertEqual(f_nest[-8], 1.0)
+        self.assertEqual(f_nest[-7], 0.0)
+        self.assertEqual(f_rest[-8], 0.0)
+        self.assertEqual(f_rest[-7], 1.0)
+        self.assertEqual(f_nurse[-6], 1.0)
 
     # ------------------------------------------------------------------
     # Gate 5: 1,000 worst-case packets <= 256 tokens & >= 95% memory survival

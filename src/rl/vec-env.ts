@@ -7,22 +7,16 @@ import { rulesChoice } from '../sim/candidates';
 import { setModelControl } from '../sim/control';
 import { applyDecision, applyRolloutRules, resolveByRules } from '../sim/decide';
 import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
-import { deficitDrive, energyNeed, ledgerOf, massOf } from '../sim/energy';
 import { optionKind, same } from '../sim/menu';
 import { paramsOf } from '../sim/params';
 import { isTreeId, ix, TICK_HOURS } from '../sim/state';
 import {
-  computeArousalTension,
-  computeBorderStaleness,
+  computeDeficits,
   computeDominanceTerm,
-  computeEnergyPhysics,
+  readV12CostState,
   computeHomeostaticReward,
-  computeMaternalSeparation,
-  computeProceptiveTension,
-  computeSubTension,
   createLocalBioTracker,
   DEFAULT_HOMEOSTATIC_WEIGHTS,
-  isInArborealNest,
   snapshotHomeostasis,
   updateLocalTrackers,
   type HomeostaticSnapshot,
@@ -160,8 +154,6 @@ interface BoutAcc {
   arousalTensionH: number;
   proceptiveH: number;
   borderStalenessH: number;
-  matSepH: number;
-  guardSepH: number;
   inArborealNestH: number;
   nightExposedH: number;
   sleepH: number;
@@ -172,42 +164,13 @@ function emptyBoutAcc(): BoutAcc {
     ticks: 0, energyDefH: 0, deficitH: 0, needKcalH: 0, cBufH: 0, cBulkH: 0, cHindH: 0, hindFillH: 0,
     waterDefH: 0, sleepDebtH: 0, thermalDebtH: 0, injuryH: 0, lonelinessH: 0, stressH: 0, affilDefH: 0,
     vigilanceH: 0, dominanceH: 0, subTensionH: 0, arousalTensionH: 0, proceptiveH: 0, borderStalenessH: 0,
-    matSepH: 0, guardSepH: 0, inArborealNestH: 0, nightExposedH: 0, sleepH: 0,
+    inArborealNestH: 0, nightExposedH: 0, sleepH: 0,
   };
 }
 
 function finalizeBoutAcc(acc: BoutAcc | undefined): BoutIntegralMeta | undefined {
   if (!acc || acc.ticks <= 0) return undefined;
-  const r4 = (v: number) => Math.round(v * 10000) / 10000;
-  return {
-    dtH: r4(acc.ticks * TICK_HOURS),
-    ticks: acc.ticks,
-    energyDefH: r4(acc.energyDefH),
-    deficitH: r4(acc.deficitH),
-    needKcalH: r4(acc.needKcalH),
-    cBufH: r4(acc.cBufH),
-    cBulkH: r4(acc.cBulkH),
-    cHindH: r4(acc.cHindH),
-    hindFillH: r4(acc.hindFillH),
-    waterDefH: r4(acc.waterDefH),
-    sleepDebtH: r4(acc.sleepDebtH),
-    thermalDebtH: r4(acc.thermalDebtH),
-    injuryH: r4(acc.injuryH),
-    lonelinessH: r4(acc.lonelinessH),
-    stressH: r4(acc.stressH),
-    affilDefH: r4(acc.affilDefH),
-    vigilanceH: r4(acc.vigilanceH),
-    dominanceH: r4(acc.dominanceH),
-    subTensionH: r4(acc.subTensionH),
-    arousalTensionH: r4(acc.arousalTensionH),
-    proceptiveH: r4(acc.proceptiveH),
-    borderStalenessH: r4(acc.borderStalenessH),
-    matSepH: r4(acc.matSepH),
-    guardSepH: r4(acc.guardSepH),
-    inArborealNestH: r4(acc.inArborealNestH),
-    nightExposedH: r4(acc.nightExposedH),
-    sleepH: r4(acc.sleepH),
-  };
+  return { ...acc, dtH: acc.ticks * TICK_HOURS };
 }
 
 interface PendingSlot {
@@ -251,6 +214,8 @@ interface WorldSlot {
   /** Action-tick counts across controlled chimps for cheap activity-budget readout. */
   actionTicks: Map<Action, number>;
   totalControlledTicks: number;
+  energyDefSum: number;
+  waterDefSum: number;
   waitingRestTicks: number;
   /** Daytime-only ticks (daylight >= 0.1) for T-ACT-1..4, T-FOOD-2, T-PTY-1 fitted dev tracking. */
   dayTicks: number;
@@ -415,11 +380,13 @@ export class VectorizedChimpEnv {
       lastSnap,
       boutAcc,
       localTrackers,
-      ...(this.cfg.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator() } : {}),
+      ...(this.cfg.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator(world) } : {}),
       distM,
       lastPos,
       actionTicks: new Map(),
       totalControlledTicks: 0,
+      energyDefSum: 0,
+      waterDefSum: 0,
       waitingRestTicks: 0,
       dayTicks: 0,
       dayForageTicks: 0,
@@ -539,77 +506,45 @@ export class VectorizedChimpEnv {
         if (c.action === 'nest' || c.action === 'rest' || c.action === 'shelter') slot.darkNestOrRestTicks++;
       }
 
-      if (P) {
-        let tracker = slot.localTrackers.get(c.id);
-        if (!tracker) { tracker = createLocalBioTracker(); slot.localTrackers.set(c.id, tracker); }
-        updateLocalTrackers(slot.world, c, tracker);
+      let tracker = slot.localTrackers.get(c.id);
+      if (P && !tracker) {
+        tracker = createLocalBioTracker();
+        slot.localTrackers.set(c.id, tracker);
+      }
+      if (tracker && P) updateLocalTrackers(slot.world, c, tracker);
+      const state = P ? readV12CostState(slot.world, c, tracker) : undefined;
+      const { energyDeficit, waterDeficit } = state ?? computeDeficits(slot.world, c);
+      slot.energyDefSum += energyDeficit;
+      slot.waterDefSum += waterDeficit;
 
+      if (P && state) {
         let acc = slot.boutAcc.get(c.id);
         if (!acc) { acc = emptyBoutAcc(); slot.boutAcc.set(c.id, acc); }
         acc.ticks++;
         const dt = TICK_HOURS;
-        const kg = Math.max(2, massOf(c, P));
-        const en = computeEnergyPhysics(slot.world, c);
-        let enDef = Math.max(0, Math.min(1, c.hunger) - 0.35);
-        let defDrv = 0;
-        let needKcal = 0;
-        if (P.energyLedger === 1) {
-          const L = ledgerOf(c, P);
-          enDef = Math.max(0, -en.relReserve) + 0.18 * Math.max(0, Math.min(1, c.hunger) - 0.35);
-          if (P.ledgerDrive === 1 && L.eAvg !== undefined) {
-            const dd = deficitDrive(c, P);
-            if (Number.isFinite(dd)) defDrv = Math.max(0, dd);
-            const nk = energyNeed(c, P);
-            if (Number.isFinite(nk)) needKcal = Math.max(0, nk);
-          }
-        }
-        let watDef = Math.max(0, Math.min(1, c.thirst));
-        if (P.waterLedger === 1 && x.wat) {
-          watDef = Math.max(0, Math.min(2.0, Math.max(0, x.wat.def) / (kg * 10) / 3.0));
-        }
-        const slp = x.slp ?? (1 - c.energy);
-        const slpEx = Math.max(0, (slp - 0.30) / 0.70);
-        const sleepDebt = 0.4 * slpEx + 0.6 * slpEx * slpEx;
-        const heatEx = Math.max(0, Math.abs(x.heat ?? 0) - 0.15);
-        const thermalDebt = 0.5 * heatEx + 0.5 * heatEx * heatEx;
-        const inArborealNest = isInArborealNest(slot.world, c);
-        const vig = isDay && !inArborealNest ? Math.exp(-Math.max(0, x.visibleOwn) / 2.5) : 0;
-        const lon = Math.max(0, (1 - Math.max(0, Math.min(1, c.social))) - 0.15);
-        const affil = Math.max(0, Math.min(1, x.affil ?? 0));
-        const affilDef = Math.max(0, 0.35 - affil);
-        const domTerm = computeDominanceTerm(slot.world, c, this.cfg.rewardWeights, isDay, inArborealNest);
-        const subT = computeSubTension(slot.world, c, isDay, inArborealNest);
-        const arous = computeArousalTension(slot.world, c, tracker, isDay, inArborealNest);
-        const procT = computeProceptiveTension(slot.world, c, isDay, inArborealNest);
-        const brdStale = computeBorderStaleness(slot.world, c, tracker);
-        const sep = computeMaternalSeparation(slot.world, c);
-
-        acc.energyDefH += enDef * dt;
-        acc.deficitH += defDrv * dt;
-        acc.needKcalH += needKcal * dt;
-        acc.cBufH += en.cBuf * dt;
-        acc.cBulkH += en.cBulk * dt;
-        acc.cHindH += en.cHind * dt;
-        acc.hindFillH += en.hindFill * dt;
-        acc.waterDefH += watDef * dt;
-        acc.sleepDebtH += sleepDebt * dt;
-        acc.thermalDebtH += thermalDebt * dt;
-        acc.injuryH += Math.max(0, Math.min(1, c.injury)) * dt;
-        acc.lonelinessH += lon * dt;
-        acc.stressH += Math.max(0, Math.min(1, c.stress)) * dt;
-        acc.affilDefH += affilDef * dt;
-        acc.vigilanceH += vig * dt;
-        acc.dominanceH += domTerm * dt;
-        acc.subTensionH += subT * dt;
-        acc.arousalTensionH += arous.arousalTension * dt;
-        acc.proceptiveH += procT * dt;
-        acc.borderStalenessH += brdStale * dt;
-        acc.matSepH += sep.matSep * dt;
-        acc.guardSepH += sep.guardSep * dt;
-        const isNight = daylight <= 0.03;
-        if (inArborealNest) acc.inArborealNestH += dt;
-        if (isNight && !inArborealNest) acc.nightExposedH += dt;
-        const asleep = P.rhythmCircadian === 1 ? (x.asl === 1 && inArborealNest) : (!isDay && inArborealNest);
+        acc.energyDefH += state.energyDeficit * dt;
+        acc.deficitH += state.deficit * dt;
+        acc.needKcalH += state.needKcal * dt;
+        acc.cBufH += state.cBuf * dt;
+        acc.cBulkH += state.cBulk * dt;
+        acc.cHindH += state.cHind * dt;
+        acc.hindFillH += state.hindFill * dt;
+        acc.waterDefH += state.waterDeficit * dt;
+        acc.sleepDebtH += state.sleepDebt * dt;
+        acc.thermalDebtH += state.thermalDebt * dt;
+        acc.injuryH += state.injury * dt;
+        acc.lonelinessH += state.lonelinessDeficit * dt;
+        acc.stressH += state.stress * dt;
+        acc.affilDefH += state.affilDef * dt;
+        acc.vigilanceH += state.vigilanceDebt * dt;
+        acc.dominanceH += computeDominanceTerm(slot.world, c, this.cfg.rewardWeights, isDay, state.inArborealNest) * dt;
+        acc.subTensionH += state.subTension * dt;
+        acc.arousalTensionH += state.arousalTension * dt;
+        acc.proceptiveH += state.proceptiveTension * dt;
+        acc.borderStalenessH += state.borderStaleness * dt;
+        if (state.inArborealNest) acc.inArborealNestH += dt;
+        if (state.nightExposed) acc.nightExposedH += dt;
+        const asleep = P.rhythmCircadian === 1 ? (x.asl === 1 && state.inArborealNest) : (!isDay && state.inArborealNest);
         if (asleep) acc.sleepH += dt;
       }
     }
@@ -904,15 +839,12 @@ export class VectorizedChimpEnv {
   getStats(): WorldEpisodeStats[] {
     return this.worlds.map(slot => {
       const daysSimulated = Math.max(1e-6, (slot.world.tick - slot.startTick) / TICKS_PER_DAY);
-      let aliveEnd = 0, enSum = 0, watSum = 0, kmSum = 0, kmCount = 0;
+      let aliveEnd = 0, kmSum = 0, kmCount = 0;
       const deathDetails: DeathDetail[] = [];
       for (const c of slot.world.chimps) {
         if (c.controller !== 'model') continue;
         if (c.alive) {
           aliveEnd++;
-          const snap = snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights);
-          enSum += snap.energyDeficit;
-          watSum += snap.waterDeficit;
           kmSum += (slot.distM.get(c.id) ?? 0) / 1000 / daysSimulated;
           kmCount++;
         } else {
@@ -933,8 +865,8 @@ export class VectorizedChimpEnv {
         }
       }
       const meanDailyKm = kmCount > 0 ? kmSum / kmCount : 0;
-      const meanEnergyDeficit = aliveEnd > 0 ? enSum / aliveEnd : 1;
-      const meanWaterDeficit = aliveEnd > 0 ? watSum / aliveEnd : 1;
+      const meanEnergyDeficit = slot.totalControlledTicks > 0 ? slot.energyDefSum / slot.totalControlledTicks : 1;
+      const meanWaterDeficit = slot.totalControlledTicks > 0 ? slot.waterDefSum / slot.totalControlledTicks : 1;
       const pathStraightness = slot.straightCount > 0 ? slot.straightSum / slot.straightCount : 0;
       const nightNestShare = slot.darkTicks > 0 ? slot.darkNestOrRestTicks / slot.darkTicks : 1;
       const waitingRestShare = slot.totalControlledTicks > 0 ? slot.waitingRestTicks / slot.totalControlledTicks : 0;
