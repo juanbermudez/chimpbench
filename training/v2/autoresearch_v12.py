@@ -14,10 +14,9 @@ Strictly enforces all ChimpBench v12 invariants (V12-BIO-BEHAVIORAL-DESIGN.md):
         `|init_corr| <= 0.05` on RL stages).
       * Tier C: read-only 6-domain `WorldTelemetryV12` logged to `ledger.jsonl` & report ONLY
         (NEVER read by reward, critic, or champion promotion).
-  - 10-stage single-axis ladder (`0a -> 0b -> 1a -> 1b -> 2a -> 2b -> 2c -> 2d -> 3a -> 3b`),
-    with `--core-only` (7 ★ Core stages: `0a, 0b, 1a, 1b, 2a, 3a-lite, 3b`) and `--smoke-cpu` (< 60 s).
-  - Stage-wise caching/resume (`stage_result.json`), optional `--init-adapter`, monotonic `0.002`
-    deadband, optional Stage `3a-Abl` (`--run-fusion-ablation`, OFF by default), and strictly
+  - Campaign stages `0a -> 0b -> 1a -> 1b -> 2a -> 3a -> 3b`, with `--smoke-cpu` (< 60 s).
+  - Stage-wise caching/resume (`stage_result.json`), optional `--init-adapter`, paired DEV6 promotion, and
+    strictly
     one-shot `SEALED_SEEDS_V11` (`n=10 x 7.0d`) at Stage `3b` (`--run-sealed`).
 """
 from __future__ import annotations
@@ -39,10 +38,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from d1_omni_backend import BaseD1Backend, D1OmniBackend, MockD1OmniBackend
 from d1_rl import (
+    DECLARED_SEED_OVERLAP,
     DEV_SEEDS_6,
     SEALED_SEEDS_V11,
-    THREAT_SEEDS,
+    SMOKE_FIXTURE_SEEDS,
+    THREAT_CLEAN_10,
     V12_CRITIC_COST_WEIGHTS,
+    passes_v12_viability,
     run_closed_loop_threats,
     run_dev_eval,
     run_rl_training,
@@ -55,7 +57,10 @@ from test_2b_gpu_parity import run_2b_gpu_parity
 def append_ledger(ledger_path: Path, entry: dict[str, Any]) -> None:
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with ledger_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
+        f.write(json.dumps({**entry, "dev6_calibration_overlap": DECLARED_SEED_OVERLAP}) + "\n")
+
+
+STAGE_SEED_OFFSETS = {stage: 100 * i for i, stage in enumerate(("0b", "1a", "1b", "2a", "2b", "2c", "2d", "3a"))}
 
 
 def _all_finite_json(obj: Any) -> bool:
@@ -68,50 +73,6 @@ def _all_finite_json(obj: Any) -> bool:
     return True
 
 
-def passes_v12_viability(
-    dev: dict[str, Any],
-    *,
-    strict_bio: bool = True,
-    max_abs_init_corr: float | None = None,
-    check_memory_survival: bool = True,
-) -> tuple[bool, str]:
-    """
-    Strict Tier-B viability gate (§7.1). NEVER inspects Tier-C `telemetry.*` ecological domains.
-    """
-    if int(dev.get("deaths", 0)) > 0:
-        return False, f"deaths={dev.get('deaths')}"
-    if int(dev.get("fallbacks", 0)) > 0:
-        return False, f"fallbacks={dev.get('fallbacks')}"
-    if float(dev.get("waiting_rest_share", 0.0)) > 0.0:
-        return False, f"waiting_rest_share={dev.get('waiting_rest_share')}"
-
-    graph = dev.get("graph") if isinstance(dev.get("graph"), dict) else {}
-    max_tok = int(graph.get("max_packet_tokens", 0))
-    if max_tok > PACKET_V2_MAX_TOKENS:
-        return False, f"max_packet_tokens={max_tok}>{PACKET_V2_MAX_TOKENS}"
-
-    if check_memory_survival and graph.get("mode", "off") != "off":
-        mem_att = int(graph.get("memory_attempted", 0))
-        mem_surv_rate = float(graph.get("memory_survived_budget_rate", 1.0))
-        if mem_att > 0 and mem_surv_rate < 0.90:
-            return False, f"memory_survived_budget_rate={mem_surv_rate:.4f}<0.90"
-
-    if strict_bio:
-        if float(dev.get("day_groom", 0.0)) < 0.020:
-            return False, f"groom_collapse={dev.get('day_groom')}"
-        if float(dev.get("mean_daily_km", 0.0)) < 1.35:
-            return False, f"km_collapse={dev.get('mean_daily_km')}"
-        if float(dev.get("night_nest_share", 1.0)) < 0.65:
-            return False, f"nocturnal_drift={dev.get('night_nest_share')}"
-        if float(dev.get("energy_deficit", 0.0)) > 0.05:
-            return False, f"edef_high={dev.get('energy_deficit')}"
-        if float(dev.get("water_deficit", 0.0)) > 0.08:
-            return False, f"h2o_high={dev.get('water_deficit')}"
-        if max_abs_init_corr is not None and abs(float(max_abs_init_corr)) > 0.05:
-            return False, f"init_corr={max_abs_init_corr:.4f}>0.05"
-    return True, "ok"
-
-
 def threat_composite_v12(threats: dict[str, Any]) -> float:
     by_k = threats.get("by_kind", {})
     snake = float(by_k.get("snake_model", {}).get("metrics", {}).get("spatial_evasion_rate", 0.0))
@@ -120,8 +81,10 @@ def threat_composite_v12(threats: dict[str, Any]) -> float:
     return round(0.50 * snake + 0.35 * small_ret + 0.15 * large_app, 4)
 
 
-def _free_device_memory() -> None:
+def _free_device_memory(*, cpu_only: bool = False) -> None:
     gc.collect()
+    if cpu_only:
+        return
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     elif getattr(torch, "mps", None) is not None and hasattr(torch.mps, "empty_cache"):
@@ -172,13 +135,13 @@ def build_v12_stage_plan(
                 "hypothesis": "Permutation-invariant Stage-1 labels & mother pin adapt cleanly in 1 RL iter",
                 "core": True,
                 "iters": 1,
-                "worlds_per_iter": 3,
+                "worlds_per_iter": 5,
                 "horizon_days": 0.12,
                 "v12_disambiguate": True,
                 "base_max_tokens": 216,
                 "critic_version": "v12",
-                "critic_horizon_h": 1.0,
-                "critic_tau_h": 0.5,
+                "critic_horizon_h": 6.0,
+                "critic_tau_h": 3.0,
                 "critic_cost_weights": {
                     **V12_CRITIC_COST_WEIGHTS,
                     "c_buf": 0.0,
@@ -190,7 +153,7 @@ def build_v12_stage_plan(
                     "mat_sep": 0.0,
                     "guard_sep": 0.0,
                 },
-                "require_min_worlds_cv": 3,
+                "require_min_worlds_cv": 5,
                 "eta": 0.60,
                 "kl_alpha_start": 0.12,
                 "kl_alpha_end": 0.05,
@@ -205,15 +168,15 @@ def build_v12_stage_plan(
                 "hypothesis": "Convex c_buf + 1.25 kcal/g c_bulk + 0.70 congestion hindFill with 45-dim _feat",
                 "core": True,
                 "iters": 1,
-                "worlds_per_iter": 3,
+                "worlds_per_iter": 5,
                 "horizon_days": 0.12,
                 "v12_disambiguate": True,
                 "base_max_tokens": 216,
                 "critic_version": "v12",
-                "critic_horizon_h": 1.0,
-                "critic_tau_h": 0.5,
+                "critic_horizon_h": 6.0,
+                "critic_tau_h": 3.0,
                 "critic_cost_weights": dict(V12_CRITIC_COST_WEIGHTS),
-                "require_min_worlds_cv": 3,
+                "require_min_worlds_cv": 5,
                 "eta": 0.60,
                 "kl_alpha_start": 0.12,
                 "kl_alpha_end": 0.05,
@@ -279,8 +242,8 @@ def build_v12_stage_plan(
             "v12_disambiguate": True,
             "base_max_tokens": 216,
             "critic_version": "v11",
-            "critic_horizon_h": 4.0,
-            "critic_tau_h": 2.0,
+            "critic_horizon_h": 6.0,
+            "critic_tau_h": 3.0,
             "critic_cost_weights": None,
             "require_min_worlds_cv": 5,
             "eta": 0.55,
@@ -303,8 +266,8 @@ def build_v12_stage_plan(
             "v12_disambiguate": True,
             "base_max_tokens": 216,
             "critic_version": "v12",
-            "critic_horizon_h": 4.0,
-            "critic_tau_h": 2.0,
+            "critic_horizon_h": 6.0,
+            "critic_tau_h": 3.0,
             "critic_cost_weights": w_1a,
             "require_min_worlds_cv": 5,
             "eta": 0.55,
@@ -327,8 +290,8 @@ def build_v12_stage_plan(
             "v12_disambiguate": True,
             "base_max_tokens": 216,
             "critic_version": "v12",
-            "critic_horizon_h": 6.0 if core_only else 4.0,
-            "critic_tau_h": 3.0 if core_only else 2.0,
+            "critic_horizon_h": 6.0,
+            "critic_tau_h": 3.0,
             "critic_cost_weights": w_1b,
             "require_min_worlds_cv": 5,
             "eta": 0.75 if core_only else 0.60,
@@ -351,8 +314,8 @@ def build_v12_stage_plan(
             "v12_disambiguate": True,
             "base_max_tokens": 216,
             "critic_version": "v12",
-            "critic_horizon_h": 6.0 if core_only else 4.0,
-            "critic_tau_h": 3.0 if core_only else 2.0,
+            "critic_horizon_h": 6.0,
+            "critic_tau_h": 3.0,
             "critic_cost_weights": w_2a,
             "require_min_worlds_cv": 5,
             "eta": 0.70 if core_only else 0.55,
@@ -375,8 +338,8 @@ def build_v12_stage_plan(
             "v12_disambiguate": True,
             "base_max_tokens": 216,
             "critic_version": "v12",
-            "critic_horizon_h": 4.0,
-            "critic_tau_h": 2.0,
+            "critic_horizon_h": 6.0,
+            "critic_tau_h": 3.0,
             "critic_cost_weights": w_2b,
             "require_min_worlds_cv": 5,
             "eta": 0.50,
@@ -399,8 +362,8 @@ def build_v12_stage_plan(
             "v12_disambiguate": True,
             "base_max_tokens": 216,
             "critic_version": "v12",
-            "critic_horizon_h": 4.0,
-            "critic_tau_h": 2.0,
+            "critic_horizon_h": 6.0,
+            "critic_tau_h": 3.0,
             "critic_cost_weights": w_2c,
             "require_min_worlds_cv": 5,
             "eta": 0.50,
@@ -449,7 +412,7 @@ def build_v12_stage_plan(
             "critic_version": "v12",
             "critic_horizon_h": 6.0,
             "critic_tau_h": 3.0,
-            "critic_cost_weights": w_3a,
+            "critic_cost_weights": w_2a,
             "require_min_worlds_cv": 5,
             "eta": 0.45,
             "kl_alpha_start": 0.12,
@@ -460,9 +423,7 @@ def build_v12_stage_plan(
         },
     ]
 
-    if core_only:
-        return [s for s in full_plan if s["core"]]
-    return full_plan
+    return [s for s in full_plan if s["core"]]
 
 
 def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
@@ -475,10 +436,10 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
     core_only = bool(args.core_only)
     model_id = "mock" if smoke else args.model
     dev_horizon = 0.05 if smoke else float(args.dev_horizon_days)
-    dev_seeds = list(DEV_SEEDS_6[:2]) if smoke else list(DEV_SEEDS_6)
-    threat_seeds = list(THREAT_SEEDS[:2]) if smoke else list(THREAT_SEEDS)
-    sealed_seeds = list(SEALED_SEEDS_V11[:2]) if smoke else list(SEALED_SEEDS_V11)
-    sealed_days = 0.25 if smoke else float(args.sealed_days)
+    dev_seeds = list(SMOKE_FIXTURE_SEEDS[:2]) if smoke else list(DEV_SEEDS_6)
+    threat_seeds = list(SMOKE_FIXTURE_SEEDS[2:4]) if smoke else list(THREAT_CLEAN_10)
+    sealed_seeds = list(SMOKE_FIXTURE_SEEDS[4:6]) if smoke else list(SEALED_SEEDS_V11)
+    sealed_days = dev_horizon if smoke else float(args.sealed_days)
 
     if model_id == "mock":
         backend: BaseD1Backend = MockD1OmniBackend("mock/d1-Omni-2B")
@@ -512,8 +473,14 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         print(f"=== Loaded initial adapter from {init_adapter} ===", flush=True)
 
     champ_dir = root / "champion_adapter"
+    anchor_dir = root / "anchor_adapter"
+    if champ_dir.exists() and not anchor_dir.exists():
+        raise ValueError("This output directory contains a champion from a previous campaign protocol")
+    if not anchor_dir.exists():
+        backend.save_adapter(anchor_dir, meta={"source": str(init_adapter or "base"), "version": "v12.1"})
+    backend.load_adapter(anchor_dir)
     if not champ_dir.exists():
-        backend.save_adapter(champ_dir, meta={"source": str(init_adapter or "base"), "version": "v12"})
+        shutil.copytree(anchor_dir, champ_dir)
 
     # Locked canonical v12 memory configuration: State-Gated Graph-as-Context (`mode="context"`, `sym_lambda=0.0`)
     champ_cfg = LadybugMemoryConfig(
@@ -533,17 +500,25 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         "total_memory_survived": 0,
         "max_abs_init_corr": 0.0,
     }
+    campaign_config = {"model": model_id, "smoke": smoke, "core_only": core_only, "seed": args.seed, "dev_seeds": dev_seeds}
 
     def _save_stage(stage_id: str, data: dict[str, Any]) -> None:
         p = root / stage_id / "stage_result.json"
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            **data, "campaign_config": campaign_config, "dev6_calibration_overlap": DECLARED_SEED_OVERLAP,
+        }, indent=2), encoding="utf-8")
+        tmp.replace(p)
 
     def _load_stage(stage_id: str) -> dict[str, Any] | None:
         if smoke:
             return None
         p = root / stage_id / "stage_result.json"
-        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+        if not p.is_file():
+            return None
+        record = json.loads(p.read_text(encoding="utf-8"))
+        return record if record.get("campaign_config") == campaign_config else None
 
     # ==================================================================
     # STAGE 0a (Zero-Shot): Reserved 216-Token Headroom + v12 Outcome Memory Hygiene
@@ -558,7 +533,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
     if cached_0a is not None:
         res_0a = cached_0a
     else:
-        backend.load_adapter(champ_dir)
+        backend.load_adapter(anchor_dir)
         dev_0a = run_dev_eval(
             backend=backend,
             mem_cfg=champ_cfg,
@@ -588,7 +563,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         }
         _save_stage(sid_0a, res_0a)
         append_ledger(ledger, res_0a)
-        _free_device_memory()
+        _free_device_memory(cpu_only=smoke)
 
     d0a = res_0a["dev6"]
     _record_invariant_stats(
@@ -597,6 +572,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         waiting_rest_share=float(d0a.get("waiting_rest_share", 0.0)),
         graph=d0a.get("graph"),
     )
+    shutil.copytree(anchor_dir, champ_dir, dirs_exist_ok=True)
     champ_id = sid_0a
     champ_score = float(d0a["tier1_score"])
     champ_v12_disambiguate = False
@@ -617,7 +593,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
     stage_records: list[dict[str, Any]] = []
-    for st in plan:
+    for stage_index, st in enumerate(plan):
         sid = st["run_id"]
         elapsed_min = (time.monotonic() - t0) / 60.0
         if not smoke and args.max_minutes > 0 and elapsed_min >= args.max_minutes:
@@ -636,15 +612,12 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             )
             if cached["verdict"] == "KEEP":
                 champ_id = sid
-                champ_score = max(champ_score, float(cached["dev6"]["tier1_score"]))
+                champ_score = float(cached["dev6"]["tier1_score"])
                 champ_v12_disambiguate = bool(st["v12_disambiguate"])
                 champ_dev6 = cached["dev6"]
                 cand_name = str(cached.get("cand_adapter_name") or "best_adapter")
                 src_adapt = root / sid / cand_name
-                if not src_adapt.exists():
-                    src_adapt = root / sid / "best_adapter"
-                if src_adapt.exists():
-                    shutil.copytree(src_adapt, champ_dir, dirs_exist_ok=True)
+                shutil.copytree(src_adapt, champ_dir, dirs_exist_ok=True)
             stage_records.append(cached)
             continue
 
@@ -652,17 +625,8 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             f"\n--- Running Stage {st['stage_id']} [{sid}] (parent={champ_id}, champ_t1={champ_score:.4f}) ---",
             flush=True,
         )
-        warm_src = champ_dir
         warm_parent = champ_id
-        if (
-            st["stage_id"] == "2a"
-            and not champ_v12_disambiguate
-            and (root / "v12-1b-fast-glycemic-cbuf-cbulk" / "best_stage_adapter").exists()
-        ):
-            warm_src = root / "v12-1b-fast-glycemic-cbuf-cbulk" / "best_stage_adapter"
-            warm_parent = "v12-1b-fast-glycemic-cbuf-cbulk(warm)"
-            print(f"  [2a] Warm-starting from Stage 1b adapted checkpoint {warm_src} (strict bar still champ_t1={champ_score:.4f})", flush=True)
-        backend.load_adapter(warm_src)
+        backend.load_adapter(champ_dir)
         stage_dir = root / sid
 
         # Optional 0-shot check on Stage 0b before 1-iter adaptation (skipped in core_only since iter 0 rollout is zero-shot)
@@ -718,10 +682,12 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             v12_disambiguate=st["v12_disambiguate"],
             base_max_tokens=st["base_max_tokens"],
             include_telemetry_v12=True,
-            monotonic_rollback=True,
-            rollback_deadband=0.002,
-            initial_best_dev=(champ_score if bool(st["v12_disambiguate"]) == bool(champ_v12_disambiguate) else -1e9),
+            initial_best_dev=champ_score,
             seed=st["seed"],
+            train_seed_offset=5 * stage_index if smoke else STAGE_SEED_OFFSETS[st["stage_id"]],
+            smoke=smoke,
+            nested_cv=True,
+            incumbent_dev=champ_dev6,
         )
 
         # Track training history invariants
@@ -748,35 +714,9 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
                         graph=dv_agg.get("graph"),
                     )
 
-        # Select best stage-adapted candidate and reuse its exact dev6 evaluation (avoiding duplicate GPU dev6 pass)
-        dev6: dict[str, Any] | None = None
-        if int(train_sum.get("best_iter", -1)) >= 0 and (stage_dir / "best_adapter").exists():
-            cand_adapter = stage_dir / "best_adapter"
-            dev6 = train_sum.get("best_dev")
-        elif int(train_sum.get("best_stage_iter", -1)) >= 0 and (stage_dir / "best_stage_adapter").exists():
-            cand_adapter = stage_dir / "best_stage_adapter"
-            dev6 = train_sum.get("best_stage_dev")
-        else:
-            cand_adapter = stage_dir / "latest_adapter"
-            if not cand_adapter.exists():
-                cand_adapter = stage_dir / "best_adapter"
-        backend.load_adapter(cand_adapter)
-        if dev6 is None:
-            dev6 = run_dev_eval(
-                backend=backend,
-                mem_cfg=champ_cfg,
-                seeds=dev_seeds,
-                burn_in_days=0.0,
-                horizon_days=dev_horizon,
-                min_age=0.0,
-                temperature=args.temperature,
-                batch_window_ticks=0,
-                flat_menu=False,
-                v12_disambiguate=st["v12_disambiguate"],
-                base_max_tokens=st["base_max_tokens"],
-                include_telemetry_v12=True,
-            )
-        max_ic = train_sum.get("max_kept_abs_init_corr", train_sum.get("max_abs_init_corr"))
+        best_dev = train_sum["best_dev"]
+        dev6 = best_dev if best_dev is not None else train_sum["final_dev"]
+        cand_adapter = stage_dir / "best_adapter"
         _record_invariant_stats(
             invariants,
             fallbacks=int(dev6.get("fallbacks", 0)),
@@ -785,24 +725,15 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             max_abs_init_corr=train_sum.get("max_abs_init_corr"),
         )
 
-        # Tier-B promotion decision (strictly zero Tier-C telemetry read!)
-        viable, reason = passes_v12_viability(
-            dev6,
-            strict_bio=not smoke,
-            max_abs_init_corr=max_ic,
-        )
-        s_dev = float(dev6["tier1_score"])
-        prev_champ = champ_id
-        # Monotonic 0.002 deadband (§7.1): promote iff viable and s_dev >= champ_score - 0.002
-        if viable and s_dev >= champ_score - 0.002:
+        if best_dev is not None:
             verdict = "KEEP"
             champ_id = sid
-            champ_score = max(champ_score, s_dev)
+            champ_score = float(dev6["tier1_score"])
             champ_v12_disambiguate = bool(st["v12_disambiguate"])
             champ_dev6 = dev6
             shutil.copytree(cand_adapter, champ_dir, dirs_exist_ok=True)
         else:
-            verdict = f"DISCARD ({reason if not viable else f'below_deadband:{s_dev:.4f}<{champ_score - 0.002:.4f}'})"
+            verdict = f"DISCARD ({train_sum['final_promotion_reason']})"
             backend.load_adapter(champ_dir)
 
         rec: dict[str, Any] = {
@@ -826,103 +757,15 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         _save_stage(sid, rec)
         append_ledger(ledger, rec)
         stage_records.append(rec)
-        _free_device_memory()
+        _free_device_memory(cpu_only=smoke)
 
     # ==================================================================
-    # OPTIONAL STAGE 3a-Abl: amyg_weight-Gated Aversive-Only Fusion Ablation (§1.5, OFF by default)
-    # ==================================================================
-    fusion_ablation: dict[str, Any] | None = None
-    if args.run_fusion_ablation and not smoke:
-        print("\n================ v12 STAGE 3a-Abl: AMYG-GATED AVERSIVE FUSION CHECK ================", flush=True)
-        backend.load_adapter(champ_dir)
-        ctx_threats = run_closed_loop_threats(
-            backend=backend,
-            mem_cfg=champ_cfg,
-            seeds=threat_seeds,
-            temperature=0.4,
-            flat_menu=False,
-            control_min_age=0.0,
-            v12_disambiguate=champ_v12_disambiguate,
-            base_max_tokens=216,
-        )
-        ctx_t_score = threat_composite_v12(ctx_threats)
-        fus_cfg = LadybugMemoryConfig(
-            mode="fusion",
-            sym_lambda=float(args.fusion_ablation_lambda),
-            amyg_gated_aversive_fusion=True,
-            max_packet_tokens=PACKET_V2_MAX_TOKENS,
-            bio_plasticity=not bool(args.no_bio_plasticity),
-        )
-        fus_dev6 = run_dev_eval(
-            backend=backend,
-            mem_cfg=fus_cfg,
-            seeds=dev_seeds,
-            burn_in_days=0.0,
-            horizon_days=dev_horizon,
-            min_age=0.0,
-            temperature=args.temperature,
-            batch_window_ticks=0,
-            flat_menu=False,
-            v12_disambiguate=champ_v12_disambiguate,
-            base_max_tokens=216,
-            include_telemetry_v12=True,
-        )
-        fus_threats = run_closed_loop_threats(
-            backend=backend,
-            mem_cfg=fus_cfg,
-            seeds=threat_seeds,
-            temperature=0.4,
-            flat_menu=False,
-            control_min_age=0.0,
-            v12_disambiguate=champ_v12_disambiguate,
-            base_max_tokens=216,
-        )
-        fus_t_score = threat_composite_v12(fus_threats)
-        fus_viable, fus_reason = passes_v12_viability(fus_dev6, strict_bio=True)
-        promote_fus = bool(
-            fus_viable
-            and (fus_t_score >= ctx_t_score + 0.03)
-            and (float(fus_dev6["tier1_score"]) >= champ_score - 0.002)
-        )
-        if promote_fus:
-            champ_cfg = fus_cfg
-            champ_id = "v12-3a-abl-amyg-fusion"
-            champ_score = max(champ_score, float(fus_dev6["tier1_score"]))
-            champ_dev6 = fus_dev6
-        fusion_ablation = {
-            "promoted": promote_fus,
-            "reason": "promoted" if promote_fus else (fus_reason if not fus_viable else "did_not_clear_bar"),
-            "context_threat_score": ctx_t_score,
-            "fusion_threat_score": fus_t_score,
-            "fusion_dev6_tier1": float(fus_dev6["tier1_score"]),
-            "champ_dev6_tier1": champ_score,
-            "fusion_cfg": asdict(fus_cfg),
-        }
-        append_ledger(ledger, {"stage_id": "3a-Abl", "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fusion_ablation})
-
-    # ==================================================================
-    # STAGE 3b: Freeze Champion + Closed-Loop Threats (n=16) + 1-Shot Sealed (n=10 x 7.0d)
+    # STAGE 3b: Freeze Champion + Closed-Loop Threats (n=10) + 1-Shot Sealed (n=10 x 7.0d)
     # ==================================================================
     print("\n================ v12 STAGE 3b: FREEZE + DEV6 + THREATS + 1-SHOT SEALED ================", flush=True)
     backend.load_adapter(champ_dir)
     final_disambig = bool(champ_v12_disambiguate)
-    if champ_dev6 is not None and not smoke:
-        final_dev6 = champ_dev6
-    else:
-        final_dev6 = run_dev_eval(
-            backend=backend,
-            mem_cfg=champ_cfg,
-            seeds=dev_seeds,
-            burn_in_days=0.0,
-            horizon_days=dev_horizon,
-            min_age=0.0,
-            temperature=args.temperature,
-            batch_window_ticks=0,
-            flat_menu=False,
-            v12_disambiguate=final_disambig,
-            base_max_tokens=216,
-            include_telemetry_v12=True,
-        )
+    final_dev6 = champ_dev6
     _record_invariant_stats(
         invariants,
         fallbacks=int(final_dev6.get("fallbacks", 0)),
@@ -952,7 +795,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
 
     final_sealed: dict[str, Any] | None = None
     if smoke or args.run_sealed:
-        persist_dir = root / "sealed_v12_ladybug_graphs"
+        persist_dir = root / ("smoke_fixture_graphs" if smoke else "sealed_v12_ladybug_graphs")
         if persist_dir.exists():
             shutil.rmtree(persist_dir)
         final_sealed = run_sealed_eval(
@@ -969,6 +812,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             v12_disambiguate=final_disambig,
             base_max_tokens=216,
             include_telemetry_v12=True,
+            smoke_fixture=smoke,
         )
         _record_invariant_stats(
             invariants,
@@ -976,7 +820,8 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             waiting_rest_share=float(final_sealed.get("waitingRestShare", 0.0)),
             graph=final_sealed.get("graph"),
         )
-        (root / "sealed_v12_champion.json").write_text(json.dumps(final_sealed, indent=2), encoding="utf-8")
+        output_name = "smoke_fixture_champion.json" if smoke else "sealed_v12_champion.json"
+        (root / output_name).write_text(json.dumps(final_sealed, indent=2), encoding="utf-8")
 
     # Hard smoke-mode assertions verifying every v12 contract end-to-end (§7.4 #8)
     if smoke:
@@ -996,6 +841,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         assert final_sealed is not None and final_sealed.get("protocolHashMatch") is True, (
             f"Smoke invariant failed: protocolHashMatch={final_sealed.get('protocolHashMatch') if final_sealed else None}"
         )
+        assert final_sealed["waitingRestTicksByWorld"] == [0] * len(sealed_seeds)
         assert isinstance(final_dev6.get("telemetry"), dict) and _all_finite_json(final_dev6["telemetry"]), (
             "Smoke invariant failed: final_dev6.telemetry missing or contains NaN/Inf"
         )
@@ -1032,7 +878,6 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             }
             for r in stage_records
         ],
-        "fusion_ablation": fusion_ablation,
         "invariants": invariants,
         "final_dev6": final_dev6,
         "final_telemetry": final_dev6.get("telemetry"),
@@ -1041,6 +886,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         "final_sealed_summary": (
             {
                 "seeds": sealed_seeds,
+                "fixture": smoke,
                 "days": sealed_days,
                 "protocolHash": final_sealed.get("protocolHash"),
                 "protocolHashMatch": final_sealed.get("protocolHashMatch"),
@@ -1055,6 +901,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             else None
         ),
         "elapsed_sec": round(time.monotonic() - t0, 2),
+        "dev6_calibration_overlap": DECLARED_SEED_OVERLAP,
     }
     (root / "campaign_v12_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     append_ledger(ledger, {
@@ -1075,7 +922,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         f"  Final Dev6:  t1={final_dev6['tier1_score']} fruit={final_dev6['fruit_share']} party={final_dev6['mean_party_size']} "
         f"km={final_dev6['mean_daily_km']} deaths={final_dev6['deaths']}\n"
         + (
-            f"  Sealed:      hashMatch={final_sealed.get('protocolHashMatch')} fb={final_sealed.get('fallbacks')} "
+            f"  {'Fixture' if smoke else 'Sealed'}: hashMatch={final_sealed.get('protocolHashMatch')} fb={final_sealed.get('fallbacks')} "
             f"wait={final_sealed.get('waitingRestShare')} deaths={final_sealed.get('deaths')}\n"
             if final_sealed is not None
             else "  Sealed:      skipped (pass --run-sealed for strictly one-shot 10-seed eval)\n"
@@ -1086,7 +933,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="ChimpBench v12 10-Stage Single-Axis Auto-Research Orchestrator")
+    p = argparse.ArgumentParser(description="ChimpBench v12.1 Auto-Research Orchestrator")
     p.add_argument("--model", default="LiquidAI/d1-Omni-2B")
     p.add_argument("--init-adapter", default="", help="Optional starting LoRA adapter (e.g. artifacts/v11/campaign-2b/champion_adapter)")
     p.add_argument("--out-dir", default="artifacts/v12/campaign-2b")
@@ -1103,8 +950,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-minutes", type=float, default=600.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--core-only", action="store_true", help="Run 7-stage High-ROI Core Path (0a, 0b, 1a, 1b, 2a, 3a-lite, 3b)")
-    p.add_argument("--run-fusion-ablation", action="store_true", help="Run optional Stage 3a-Abl amyg_weight-gated aversive fusion check")
-    p.add_argument("--fusion-ablation-lambda", type=float, default=0.35)
     p.add_argument("--verify-gpu", action="store_true", help="Run d1-Omni-2B GPU parity check before Stage 0a")
     p.add_argument("--run-sealed", action="store_true", help="Run strictly one-shot SEALED_SEEDS_V11 (n=10 x 7.0d) at Stage 3b")
     p.add_argument("--skip-threats", action="store_true")

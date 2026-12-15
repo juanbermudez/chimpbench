@@ -122,6 +122,7 @@ export interface WorldEpisodeStats {
   decisions: number;
   stage2Decisions: number;
   fallbacks: number;
+  waitingRestTicks: number;
   waitingRestShare: number;
   meanReward: number;
   meanDailyKm: number;
@@ -973,6 +974,7 @@ export class VectorizedChimpEnv {
         decisions: slot.decisions,
         stage2Decisions: slot.stage2Decisions,
         fallbacks: slot.fallbacks,
+        waitingRestTicks: slot.waitingRestTicks,
         waitingRestShare: Math.round(waitingRestShare * 10000) / 10000,
         meanReward: slot.rewardCount > 0 ? Math.round((slot.rewardSum / slot.rewardCount) * 10000) / 10000 : 0,
         meanDailyKm: Math.round(meanDailyKm * 1000) / 1000,

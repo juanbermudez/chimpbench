@@ -27,7 +27,7 @@ const V2_BASE_SWITCHES = {
   kernelGate: 1,
 };
 
-export const DEFAULT_THREAT_SEEDS = [48, 7, 13, 29, 31, 37, 41, 43, 53, 59, 61, 67, 71, 73, 79, 83];
+export const DEFAULT_THREAT_SEEDS = [41, 43, 53, 59, 61, 67, 71, 73, 79, 83];
 
 interface Config {
   seeds: number[];
