@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { buildMode, expandManifest, publish, verifyFragments, type PackFragment } from './build.ts';
 import { canonical, directRun, invariant, option, readJson, sha256 } from './canonical.ts';
 import { bakeMaps } from './chimp-bakes.ts';
-import { combine, eyes, groom, landmarks, lod0Ranges, makeSurface, oral, shell, type Part } from './chimp-geometry.ts';
+import { coarseShell,combine, eyes, groom, landmarks, lod0Ranges, makeSurface, oral, shell, type Part } from './chimp-geometry.ts';
 import { packFamily } from './chimp-glb.ts';
 import { families, referenceMorph, referenceVertex } from './chimp-rig.ts';
 import { tangents } from './chimp-uv.ts';
@@ -23,26 +23,33 @@ export async function buildChimps(_input: string, _cache: string, scratch: strin
   for (const family of families) {
     const morph = referenceMorph(family);
     const points = landmarks(source.field, family);
-    const [body, face] = shell(source, family, 3);
-    const [lowBody, lowFace] = shell(source, family, 0);
+    const [body, face] = shell(source,family);
     const lod3: Part[] = [];
     for (const part of [body, face, eyes(3), oral(family, points, 3)]) {
       lod3.push({ name: part.name, ...await tangents(part.vertices, part.indices) });
     }
     lod3.push(groom(body, face, family.cards));
+    const [lowBody, lowFace] = coarseShell([body,face],family,lod3);
     if (family.id === 0) bakeShell = lod3.slice(0,2);
-    const { mesh, bust, ranges } = lod0Ranges(combine([lowBody, lowFace, eyes(0), oral(family, points, 0)]));
+    const lowDetail = await Promise.all([eyes(0),oral(family,points,0)].map(async part=>
+      ({name:part.name,...await tangents(part.vertices,part.indices)})));
+    const { mesh, ranges } = lod0Ranges(combine([lowBody,lowFace,...lowDetail]));
     const referenceSpace = (parts: Part[]) => parts.map(part => ({
       ...part, vertices: part.vertices.map(vertex => referenceVertex(vertex, morph)),
     }));
-    assets.push(await packFamily(family, morph, 3, referenceSpace(lod3), points, {}, encode));
+    const hero=await packFamily(family, morph, 3, referenceSpace(lod3), points, {}, encode);
+    assets.push(hero);
     assets.push(await packFamily(family, morph, 0, referenceSpace([mesh]), points, ranges, encode));
-    if (family.id === 0) assets.push(await packFamily(family, morph, 0, referenceSpace([bust]), points,
-      { bust: { firstIndex: 0, indexCount: bust.indices.length, vertexCount: bust.vertices.length } }, encode, true));
+    if (hero.portraitFace) {
+      const {mesh: detailedFace,lids}=hero.portraitFace;
+      const {bust}=lod0Ranges(combine([lowBody,detailedFace,...lowDetail]));
+      assets.push(await packFamily(family, morph, 0, referenceSpace([bust]), points,
+        {bust:{firstIndex:0,indexCount:bust.indices.length,vertexCount:bust.vertices.length}},encode,lids));
+    }
   }
   invariant(bakeShell, 'Missing reference chart for shared character maps');
   assets.push(...await bakeMaps(tools, scratch, surfaceMaster(bakeShell,source.field)));
-  const scripts = ['build-chimps', 'chimp-bakes', 'chimp-charts', 'chimp-detail', 'chimp-facs', 'chimp-geometry', 'chimp-glb', 'chimp-rig', 'chimp-surface-bake', 'chimp-uv'];
+  const scripts = ['build-chimps', 'chimp-bakes', 'chimp-charts', 'chimp-contact', 'chimp-detail', 'chimp-facs', 'chimp-geometry', 'chimp-glb', 'chimp-rig', 'chimp-surface-bake', 'chimp-uv', 'pack-glb'];
   const recipeHash = sha256(canonical(scripts.map(script => sha256(readFileSync(new URL(`${script}.ts`, import.meta.url))))));
   const fragment: PackFragment = { id: 'chimp', schemaVersion: 1, recipeHash, toolchainHash, assets,
     directories: paths, views: [], sources: [] };

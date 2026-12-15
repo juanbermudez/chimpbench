@@ -3,10 +3,10 @@ import { BONES, joint, PARENT } from '../../src/render/creatures/rig.ts';
 import type { Part } from './chimp-geometry.ts';
 import type { Vertex } from './chimp-rig.ts';
 import { add, clamp, cross, dot, mul, sub, unit, type Vec3 } from './pack-glb.ts';
-import { hash, smooth } from './chimp-detail.ts';
+import { noise, smooth } from './chimp-detail.ts';
 
 const size = 2048;
-const stride = 10; // normal XYZ, AO/roughness/curvature/thickness, comb XY/fur
+const stride = 13; // normal XYZ, AO/roughness/curvature/thickness, comb XY/fur, anatomical XYZ
 const steps = [.002, .005, .011, .023, .047] as const;
 const offsets = [.25, .75] as const;
 
@@ -39,34 +39,31 @@ const boneDirections: Vec3[] = BONES.map((bone,index) => {
   return unit(sub(joint(bone),joint(BONES[PARENT[index]])));
 });
 
-function tangentFrame(vertex: Vertex) {
-  const n = vertex.n;
-  const tangent = vertex.tangent;
-  const t = tangent ? unit([tangent[0],tangent[1],tangent[2]]) : unit(cross(Math.abs(n[1]) < .9 ? [0,1,0] : [1,0,0],n));
-  return { t, b: mul(cross(n,t),tangent?.[3] ?? 1) };
-}
-
-function comb(v: Vertex, scale: number): Vec3 {
+function weightedBoneDirection(v: Vertex): Vec3 {
   let hair: Vec3 = [0,-.09,-.03];
   for (let i = 0; i < 4; i++) {
     if (v.weights[i]) hair = add(hair,mul(boneDirections[v.joints[i]],v.weights[i]/255));
   }
-  const [x,y,z] = v.p;
+  return hair;
+}
+
+function comb([x,y,z]: Vec3, n: Vec3, hair: Vec3): Vec3 {
   const crown = smooth(1.125,1.215,y), shoulder = Math.exp(-90*((Math.abs(x)-.14)**2+(y-.93)**2+(z+.05)**2));
   const ruff = Math.exp(-100*((y-1.03)**2+(z+.045)**2))*smooth(.025,.1,Math.abs(x));
   hair = add(hair,[ruff*Math.sign(x)+(z-.005)*13*crown,0,-x*13*crown + shoulder*(-.42+Math.abs(x)*2)]);
-  const flat = sub(hair,mul(v.n,dot(v.n,hair)));
-  return Math.hypot(...flat) > 1e-5 ? mul(unit(flat),scale) : [0,0,0];
+  return sub(hair,mul(n,dot(n,hair)));
 }
 
-function stations(field: ChimpField, v: Vertex) {
-  const p = projectSurface(field,v.p);
+export const surfaceComb = (v:Vertex) => comb(v.p,v.n,weightedBoneDirection(v));
+
+function station(field: ChimpField, position: Vec3, n: Vec3, tangent: Vec3, sign: number, hair: Vec3, fur: number) {
+  const p = projectSurface(field,position);
   const g = gradient(field,p);
   // The finite difference can cross the open lid/lip discontinuity. Use the
   // oriented shell normal when those samples come from the other sheet.
-  const normal = dot(g,v.n) < .12 ? v.n : unit(g);
-  const {t,b} = tangentFrame(v);
-  const normalTs = [dot(normal,t),dot(normal,b),Math.max(.02,dot(normal,v.n))];
+  const normal = dot(g,n) < .12 ? n : unit(g);
+  const t = unit(sub(tangent,mul(n,dot(tangent,n)))), b = mul(cross(n,t),sign);
+  const normalTs = [dot(normal,t),dot(normal,b),Math.max(.02,dot(normal,n))];
   let block = 0;
   for (const [i, length] of steps.entries()) {
     block += Math.max(0,1-Math.max(0,distance(field,add(p,mul(normal,length))))/length) / 2**(i+1);
@@ -79,10 +76,19 @@ function stations(field: ChimpField, v: Vertex) {
     thickness = step/16;
     break;
   }
-  const bare = (v.part&255) === 2 || v.fur <= .25;
-  const direction = comb(v,1);
+  const bare = fur <= .25;
+  const direction = unit(add(comb(p,n,hair),mul(t,.82)));
   return [...normalTs,clamp(1-.60*block),bare ? .57 : .73,clamp(.5+.004*curvature),thickness,
-    dot(direction,t),dot(direction,b),bare ? 0 : v.fur];
+    bare ? 1 : dot(direction,t),bare ? 0 : dot(direction,b),bare ? 0 : fur,...p];
+}
+
+function localField(field: ChimpField, a: Vec3, b: Vec3, c: Vec3): ChimpField {
+  // Every query is within the 4 mm projection radius plus the 47 mm AO ray.
+  // Culling larger boxes preserves the original primitive order and arithmetic.
+  const radius = .052;
+  const low = a.map((value,i)=>Math.min(value,b[i],c[i])-radius);
+  const high = a.map((value,i)=>Math.max(value,b[i],c[i])+radius);
+  return {...field,prims:field.prims.filter(primitive=>primitive.min.every((value,i)=>value<=high[i]&&primitive.max[i]>=low[i]))};
 }
 
 function dilate(master: Float32Array, mask: Uint8Array) {
@@ -113,36 +119,38 @@ export function surfaceMaster(parts: readonly Part[], field: ChimpField): Surfac
   const samples = new Float32Array(size*size*stride);
   const mask = new Uint8Array(size*size);
   for (const part of parts) {
-    const atVertex = part.vertices.map(v => stations(field,v));
+    const hair = part.vertices.map(weightedBoneDirection);
     for (let i = 0; i < part.indices.length; i += 3) {
       const [a,b,c] = [part.indices[i],part.indices[i+1],part.indices[i+2]];
-      const [u,v] = part.vertices[a].uv, [ub,vb] = part.vertices[b].uv, [uc,vc] = part.vertices[c].uv;
+      const va=part.vertices[a], vbtx=part.vertices[b], vcx=part.vertices[c];
+      const [u,v] = va.uv, [ub,vb] = vbtx.uv, [uc,vc] = vcx.uv;
       const bu = ub-u, bv = vb-v, cu = uc-u, cv = vc-v;
       const inverse = 1/(bu*cv-bv*cu);
       if (!Number.isFinite(inverse)) continue;
       const loX = Math.max(0,Math.floor(size*Math.min(u,ub,uc))), hiX = Math.min(size,Math.ceil(size*Math.max(u,ub,uc)));
       const loY = Math.max(0,Math.floor(size*Math.min(v,vb,vc))), hiY = Math.min(size,Math.ceil(size*Math.max(v,vb,vc)));
+      const fieldHere = localField(field,va.p,vbtx.p,vcx.p);
+      const ta=va.tangent!, tb=vbtx.tangent!, tc=vcx.tangent!;
       for (let y = loY; y < hiY; y++) for (let x = loX; x < hiX; x++) {
-        let count = 0, sb = 0, sc = 0;
+        const texel = y*size+x, offset = texel*stride;
         for (const dy of offsets) for (const dx of offsets) {
           const px = (x+dx)/size-u, py = (y+dy)/size-v;
           const wb = (px*cv-py*cu)*inverse, wc = (bu*py-bv*px)*inverse;
           if (wb < 0 || wc < 0 || wb+wc > 1) continue;
-          count++; sb += wb; sc += wc;
+          const wa=1-wb-wc;
+          const interpolate = (a: readonly number[],b: readonly number[],c: readonly number[]): Vec3 =>
+            [a[0]*wa+b[0]*wb+c[0]*wc,a[1]*wa+b[1]*wb+c[1]*wc,a[2]*wa+b[2]*wb+c[2]*wc];
+          const sample = station(fieldHere,interpolate(va.p,vbtx.p,vcx.p),unit(interpolate(va.n,vbtx.n,vcx.n)),
+            interpolate(ta,tb,tc),Math.sign(ta[3]*wa+tb[3]*wb+tc[3]*wc),interpolate(hair[a],hair[b],hair[c]),
+            va.fur*wa+vbtx.fur*wb+vcx.fur*wc);
+          for (let k=0;k<stride;k++) samples[offset+k] += sample[k];
+          mask[texel]++;
         }
-        if (!count) continue;
-        // Adjacent triangles share pixel samples at chart edges. Combine their
-        // barycentric weights instead of picking the last rasterized triangle.
-        const texel = y*size+x, offset = texel*stride;
-        const old = mask[texel], total = old+count;
-        const sa = count-sb-sc;
-        for (let channel = 0; channel < stride; channel++) {
-          samples[offset+channel] = (samples[offset+channel]*old+atVertex[a][channel]*sa+
-            atVertex[b][channel]*sb+atVertex[c][channel]*sc)/total;
-        }
-        mask[texel] = Math.min(24,total);
       }
     }
+  }
+  for (let p=0;p<mask.length;p++) if (mask[p]) {
+    for (let k=0;k<stride;k++) samples[p*stride+k] /= mask[p];
   }
   dilate(samples,mask);
   for (let p = 0; p < mask.length; p++) if (!mask[p]) {
@@ -152,11 +160,11 @@ export function surfaceMaster(parts: readonly Part[], field: ChimpField): Surfac
     samples[offset+4] = .73;
     samples[offset+5] = .5;
     samples[offset+6] = 1;
-    samples[offset+8] = 1;
+    samples[offset+7] = 1;
   }
   return { samples, width: size, stride };
 }
 
 export function phase(x: number, y: number) {
-  return .36 + .30 * hash(x >> 3,y >> 3,9);
+  return .40+.18*noise(x/10,y/10,9);
 }

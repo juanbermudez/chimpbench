@@ -1,6 +1,7 @@
 import * as MikkTSpace from 'three/addons/libs/mikktspace.module.js';
 import { clamp, cross, dot, mul, sub, unit, type Vec3 } from './pack-glb.ts';
 import type { UV, Vertex } from './chimp-rig.ts';
+import { invariant } from './canonical.ts';
 
 export type Rect = [number, number, number, number];
 export const faceRect: Rect = [0, 0, .5, .5];
@@ -17,6 +18,7 @@ export function projectiveRegion(chart: number, rectangle?: true): number | Rect
   if (rectangle) return [headRect,digitRect,trunkRect,limbRect,swellRect,padRect][chart] ?? faceRect;
   if (chart < 4) return 0;
   if (chart === 12) return 4;
+  if (chart===6||chart===7||chart===10||chart===11) return 5;
   if (chart < 12) return 1;
   return chart < 24 ? 3 : 2;
 }
@@ -213,37 +215,85 @@ export function flattenChart(vertices: Vertex[], indices: number[]): FlatChart {
   return { coordinates, width: highX-lowX, height: highY-lowY };
 }
 
-/** Remove collinear UV triples introduced by the final unsigned-short rounding. */
+/** Preserve the chart orientation and disjoint interiors after UNSIGNED_SHORT rounding. */
 export function snapChart(vertices: Vertex[], indices: number[]): Vertex[] {
-  const uv = vertices.map(v => v.uv.map(t=>Math.round(t*65535)) as UV);
-  const affected = uv.map(()=>[] as number[]);
-  for (const [corner,index] of indices.entries()) affected[index].push(corner-corner%3);
-  const area = (corner:number) => {
-    const a=uv[indices[corner]],b=uv[indices[corner+1]],c=uv[indices[corner+2]];
-    return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
-  };
-  const changed = new Set<number>();
-  for (let corner=0; corner<indices.length; corner+=3) {
-    if (area(corner)) continue;
-    const triangle = indices.slice(corner,corner+3);
-    const [p,q,r] = triangle.map(i=>vertices[i].uv);
-    const sign = Math.sign((q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0]));
-    let repaired = false;
-    for (const i of triangle) {
-      const original = uv[i];
-      const prior = affected[i].map(face=>Math.sign(area(face)));
-      for (const [x,y] of [[-1,0],[1,0],[0,-1],[0,1],[-2,0],[2,0],[0,-2],[0,2]]) {
-        uv[i] = [original[0]+x,original[1]+y];
-        if (uv[i].every(k=>k>=0&&k<=65535) && area(corner) && (!sign||Math.sign(area(corner))===sign) &&
-          affected[i].every((face,s)=>prior[s]===0 || Math.sign(area(face))===prior[s])) {
-          changed.add(i);
-          repaired = true;
-          break;
-        }
-      }
-      if (repaired) break;
-      uv[i] = original;
+  const uv=vertices.map(v=>v.uv.map(x=>Math.round(x*65535)) as UV);
+  const triangles=Array.from({length:indices.length/3},(_,i)=>indices.slice(3*i,3*i+3));
+  const signed=([a,b,c]:UV[]) => (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+  const orientations=triangles.map(ids=>Math.sign(signed(ids.map(i=>vertices[i].uv))));
+  const affected=vertices.map(()=>[] as number[]);
+  for(const [i,triangle] of triangles.entries())for(const vertex of triangle)affected[vertex].push(i);
+  const read=(i:number)=>triangles[i].map(v=>uv[v]);
+  const overlaps=(a:UV[],b:UV[])=>{
+    for(const tri of [a,b])for(let i=0;i<3;i++){
+      const p=tri[i],q=tri[(i+1)%3],x=q[1]-p[1],y=p[0]-q[0];
+      const l=a.map(v=>v[0]*x+v[1]*y),r=b.map(v=>v[0]*x+v[1]*y);
+      if(Math.min(...l)>=Math.max(...r)||Math.min(...r)>=Math.max(...l))return false;
     }
+    return true;
+  };
+  const cells=(triangle:UV[],margin=0)=>{
+    const result:number[]=[];
+    const xs=triangle.map(p=>p[0]),ys=triangle.map(p=>p[1]);
+    for(let y=(Math.min(...ys)-margin)>>10;y<=(Math.max(...ys)+margin)>>10;y++){
+      for(let x=(Math.min(...xs)-margin)>>10;x<=(Math.max(...xs)+margin)>>10;x++) result.push(128*y+x);
+    }
+    return result;
+  };
+  const changed=new Set<number>();
+  const offsets:UV[]=[];
+  for(let radius=1;radius<=6;radius++) for(let x=-radius;x<=radius;x++)for(let y=-radius;y<=radius;y++) {
+    if(Math.max(Math.abs(x),Math.abs(y))===radius)offsets.push([x,y]);
   }
-  return vertices.map((v,i)=>changed.has(i)?{...v,uv:[uv[i][0]/65535,uv[i][1]/65535]}:v);
+  offsets.sort((a,b)=>Math.hypot(...a)-Math.hypot(...b));
+  for(let pass=0;pass<16;pass++){
+    const grid=new Map<number,number[]>();
+    for(const i of triangles.keys())for(const cell of cells(read(i),8)){
+      const group=grid.get(cell)??[];
+      group.push(i);
+      grid.set(cell,group);
+    }
+    const nearby=(i:number)=>new Set(cells(read(i),8).flatMap(cell=>grid.get(cell)??[]));
+    const issues=[...triangles.keys()].flatMap(i=>{
+      const a=read(i);
+      if(Math.sign(signed(a))!==orientations[i])return [[i]];
+      return [...nearby(i)].filter(j=>j>i&&overlaps(a,read(j))).map(j=>[i,j]);
+    });
+    if(!issues.length)return vertices.map((v,i)=>changed.has(i)?{...v,uv:[uv[i][0]/65535,uv[i][1]/65535]}:v);
+    let improvement=0;
+    for(const defect of issues){
+      const candidates=new Set(defect.flatMap(i=>triangles[i]));
+      let best:{vertex:number;point:UV;gain:number}|undefined;
+      for(const vertex of candidates){
+        const neighbors=new Set(affected[vertex].flatMap(i=>[...nearby(i)]));
+        const score=()=>{
+          let faults=0;
+          for(const i of affected[vertex]){
+            const a=read(i);
+            if(Math.sign(signed(a))!==orientations[i])faults+=2;
+            for(const j of neighbors)if(j!==i&&(!affected[vertex].includes(j)||j>i)&&overlaps(a,read(j)))faults++;
+          }
+          return faults;
+        };
+        const prior=score(), original=uv[vertex];
+        if(!prior)continue;
+        for(const [x,y] of offsets){
+          const point:UV=[original[0]+x,original[1]+y];
+          if(point.some(k=>k<0||k>65535))continue;
+          uv[vertex]=point;
+          const gain=prior-score();
+          if(gain>0&&(!best||gain>best.gain))best={vertex,point,gain};
+          if(gain===prior)break;
+        }
+        uv[vertex]=original;
+      }
+      if(best){
+        uv[best.vertex]=best.point;
+        changed.add(best.vertex);
+        improvement+=best.gain;
+      }
+    }
+    invariant(improvement>0,`Could not fit ${issues.length} chart intersections into the UV grid`);
+  }
+  throw new Error('Packed UV chart repair did not converge');
 }

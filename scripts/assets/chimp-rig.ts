@@ -12,7 +12,7 @@ export const families = [
   { id: 2, name: 'juvenile', ref: { age: 7, sex: 'male' }, mass: 19, size: .7502, head: 1.1545,
     teeth: 28, bodyTriangles: 17_000, faceTriangles: 6_400, lod0Triangles: 3_100, lod0Bytes: 80_000, cards: 192 },
   { id: 3, name: 'infant', ref: { age: 1.5, sex: 'male' }, mass: 6, size: .5109, head: 1.3990,
-    teeth: 20, bodyTriangles: 13_000, faceTriangles: 5_200, lod0Triangles: 1_800, lod0Bytes: 60_000, cards: 128 },
+    teeth: 20, bodyTriangles: 7_500, faceTriangles: 3_500, lod0Triangles: 1_800, lod0Bytes: 60_000, cards: 128 },
 ] as const;
 export type Family = typeof families[number];
 

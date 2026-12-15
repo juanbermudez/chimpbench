@@ -3,6 +3,7 @@ import type { Part } from './chimp-geometry.ts';
 import type { UV, Vertex } from './chimp-rig.ts';
 import { bodyChart, flattenChart, projectiveRegion, type Rect } from './chimp-uv.ts';
 import { cross, dot, sub, unit, type Vec3 } from './pack-glb.ts';
+import { surfaceComb } from './chimp-surface-bake.ts';
 
 type Triangle = [number,number,number];
 type Projected = [UV,UV,UV];
@@ -77,6 +78,34 @@ function relaxChart(patch: Patch, faces: Triangle[], vertices: Vertex[]) {
   patch.max=[flat.width*scale,flat.height*scale];
 }
 
+/** Orient the chart's U axis to the average projected skinning comb. */
+function alignComb(patch: Patch, triangles: Triangle[],vertices: Vertex[]) {
+  let x=0,y=0;
+  for (const [a,b,c] of triangles) {
+    const p=vertices[a], q=vertices[b], r=vertices[c];
+    if (Math.max(p.fur,q.fur,r.fur)<=.25) continue;
+    const e=sub(q.p,p.p), f=sub(r.p,p.p), n=cross(e,f), area=Math.hypot(...n);
+    const forward=surfaceComb(p);
+    const [u0,v0]=patch.points.get(a)!,[u1,v1]=patch.points.get(b)!,[u2,v2]=patch.points.get(c)!;
+    const s=dot(cross(forward,f),n)/area,t=dot(cross(e,forward),n)/area;
+    x+=s*(u1-u0)+t*(u2-u0);
+    y+=s*(v1-v0)+t*(v2-v0);
+  }
+  const length=Math.hypot(x,y);
+  if (length<1e-9) return;
+  const cos=x/length,sin=y/length;
+  patch.min=[Infinity,Infinity];
+  patch.max=[-Infinity,-Infinity];
+  for (const [id,[u,v]] of patch.points) {
+    const p:UV=[u*cos+v*sin,v*cos-u*sin];
+    patch.points.set(id,p);
+    for (const k of [0,1]) {
+      patch.min[k]=Math.min(patch.min[k],p[k]);
+      patch.max[k]=Math.max(patch.max[k],p[k]);
+    }
+  }
+}
+
 /** Split anatomical regions at normal changes and projected overlap boundaries. */
 export function injectiveCharts(part:Part,face:boolean):Part {
   const {vertices,indices}=part;
@@ -134,9 +163,15 @@ export function injectiveCharts(part:Part,face:boolean):Part {
     }
     invariant(assignment[seed]>=0,`Degenerate source triangle ${part.name}/${seed}`);
     relaxChart(patch,accepted,vertices);
+    if (!face) alignComb(patch,accepted,vertices);
     patches.push(patch);
   }
-  for(const region of new Set(regions))place(patches.filter(p=>p.region===region),projectiveRegion(region,true));
+  // Tiny transition patches belong with the digits. Reserve the narrow pad
+  // rectangle for the broad contact surfaces and leave a full mip gutter.
+  const padArea=(p:Patch)=>(p.max[0]-p.min[0])*(p.max[1]-p.min[1]);
+  const pads=patches.filter(p=>p.region===5).sort((a,b)=>padArea(b)-padArea(a));
+  for (const p of pads.slice(44)) p.region=1;
+  for(const region of new Set(patches.map(p=>p.region)))place(patches.filter(p=>p.region===region),projectiveRegion(region,true));
   const remaps=patches.map(()=>new Map<number,number>()), next:Vertex[]=[];
   const output=triangles.flatMap((tri,i)=>tri.map(j=>{
     const c=assignment[i], patch=patches[c], remap=remaps[c], prior=remap.get(j);

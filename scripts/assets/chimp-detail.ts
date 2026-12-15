@@ -66,7 +66,7 @@ function cellDistances(x: number, y: number, seed: number) {
 
 export type Skin = 'face' | 'ear' | 'pad' | 'fur' | 'swell';
 
-export function relief(u: number, v: number, skin: Skin) {
+export function relief(u: number, v: number, skin: Skin, position?: Vec3) {
   const [d, , variation] = cellDistances(u * 88, v * 81, 187);
   const pore = d * 4.1;
   // skin/lib/01_skin_microrelief_and_pores.glsl — Gaussian follicle bowls,
@@ -92,14 +92,14 @@ export function relief(u: number, v: number, skin: Skin) {
     cavity += folds;
     roughness += pad + folds * .35;
   }
-  if (skin === 'face') {
+  if (skin === 'face' && position && position[2]>.117) {
     // skin/lib/10_lip_vermilion_border_and_fissures.glsl — lip-aligned
     // anisotropic cells, broken fissures and a narrow wet transition at the seal.
-    const y = v - .754 + .045 * (u - .5) ** 2;
-    const lip = bell(y / .051) * bell((u - .5) / .31);
-    const [a, b] = cellDistances(85 * u, 14 * v, 449);
+    const x=position[0]/.15, y=(position[1]-1.0905)/.15;
+    const lip = bell(y / .051) * bell(x / .245);
+    const [a, b] = cellDistances(85*x,14*y,449);
     const fissures = .053 * bell((b - a) / .108) * lip;
-    const seal = lineFold(y, .009, .068) * bell((u - .5) / .27);
+    const seal = lineFold(y,.009,.068)*bell(x/.225);
     height -= fissures + seal;
     cavity += fissures + seal;
     roughness -= lip * .115 + seal * .6;
