@@ -1,0 +1,424 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { GCProfiler, setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import * as T from 'three/webgpu';
+import { mrt, pmremTexture, texture, uniform } from 'three/tsl';
+import { createWorld } from '../src/simulation';
+import type { KineticSnapshot, SupportLoads } from '../src/render/env/env-contract';
+import { createCuller } from '../src/render/env/cells';
+import type { EnvWindow } from '../src/render/env/field-env';
+import { createOccluderTable } from '../src/render/env/occluders';
+import { biomeEffects, createEnvState, createSharedUniforms, Owner } from '../src/render/env/shared';
+import { brokenLogGeometry, createGroundMaterial, createRockGeometry, createTerrain } from '../src/render/env/terrain';
+import { createVegetation, vegetationFromTextures } from '../src/render/env/vegetation';
+import { createWater } from '../src/render/env/water';
+import { fruitInFlight } from '../src/render/physics';
+import { createEmptyKinetics, createEmptyLoads, createEnvFrame } from '../src/render/webgpu/env-bridge-stub';
+import { createEnvPasses } from '../src/render/webgpu/env-passes';
+import { createGpuLedger, type GpuLedger } from '../src/render/webgpu/ledger';
+import { FlowChart } from '../src/render/webgpu/stream-optics';
+import { PHYSICS_KERNELS } from '../src/render/webgpu/physics-env';
+import { createMudSurfaceHook, WAVE4_ENV_LEDGER_ROW } from '../src/render/webgpu/w4-bridge';
+import { createWave4Scene, createWave4SceneGpu } from '../src/render/webgpu/w4-scene-wiring';
+import { prepassOutputs, sceneOutputs } from '../src/render/webgpu/webgpu-post';
+import { installDom } from './helpers/dom-stub';
+import { createShaderBuilder, stageBindings } from './helpers/wgsl-build';
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+installDom();
+
+const createElement = document.createElement.bind(document);
+document.createElement = ((tag: string) => {
+  const element = createElement(tag);
+  return tag !== 'canvas' ? element : Object.assign(element, {
+    getContext: () => ({
+      createRadialGradient() { return { addColorStop() {} }; },
+      fillRect() {}, clearRect() {}, putImageData() {},
+      createImageData(w: number, h: number) { return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h }; },
+      getImageData(_x: number, _y: number, w: number, h: number) {
+        return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+      },
+    }),
+  });
+}) as typeof document.createElement;
+
+function fixture() {
+  const owner = new Owner(), windowOwner = owner.own(new Owner());
+  const scene = new T.Scene(), world = createWorld(48), ledger = createGpuLedger(512 * 1024 ** 2);
+  const tex = () => {
+    const map = owner.own(new T.DataTexture(new Uint8Array(8 * 8 * 4).fill(128), 8, 8));
+    map.minFilter = map.magFilter = T.LinearFilter;
+    map.needsUpdate = true;
+    return map;
+  };
+  const noise = tex(), u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const pmrem = owner.own(new T.RenderTarget(384, 512, { type: T.HalfFloatType, depthBuffer: false }));
+  Object.assign(pmrem.texture, { mapping: T.CubeUVReflectionMapping, isPMREMTexture: true });
+  scene.environment = pmrem.texture; scene.environmentNode = pmremTexture(pmrem.texture);
+  const options = {
+    scene, uniforms: u, world, ledger, wave3: ledger, wave4: ledger,
+    sceneOutputs: (o: Parameters<typeof sceneOutputs>[0]) => mrt({ motionDepth: sceneOutputs(o) }),
+    prepassOutputs: (o: Parameters<typeof prepassOutputs>[0]) => mrt({ motionDepth: prepassOutputs(o) }),
+  };
+  const passes = owner.own(createEnvPasses(options));
+  function window(own = windowOwner): EnvWindow {
+    const culler = own.own(createCuller()), occ = createOccluderTable(), rainAtlas = tex();
+    const groundMaterial = createGroundMaterial(u, own, { albedo: tex(), normal: tex(), mean: new T.Vector4(.2,.18,.12,.5) }, rainAtlas);
+    const terrain = createTerrain(world, u, own, occ, culler, { kit: {
+      groundMaterial, farMaterial: own.own(new T.MeshStandardMaterial()), rockMaterial: own.own(new T.MeshStandardMaterial()),
+      rockGeometry: own.own(createRockGeometry(48)), logGeometry: own.own(brokenLogGeometry(127)),
+      logMaterial: own.own(new T.MeshStandardMaterial()), rainAtlas, waterSlopes: tex(),
+    } });
+    const kit = vegetationFromTextures(48, u, own, false, { atlas: tex(), leafDetail: tex(), bark: tex(), barkNormal: tex() });
+    return { owner: own, culler, occ, terrain, vegetation: createVegetation(world, terrain, u, own, occ, culler, { kit }),
+      water: createWater(terrain, u, own), origin: [0, 0] };
+  }
+  const camera = new T.PerspectiveCamera(44, 1.6, .35, 900);
+  camera.coordinateSystem = T.WebGPUCoordinateSystem;
+  Object.assign(camera, { _reversedDepth: true });
+  camera.position.set(0, 12, 20); camera.lookAt(0, 0, 0); camera.updateProjectionMatrix(); camera.updateMatrixWorld();
+  const target = owner.own(new T.RenderTarget(32, 32, { count: 2, type: T.HalfFloatType }));
+  target.depthTexture = owner.own(new T.DepthTexture(32, 32));
+  const targets = { output: target.textures[0], motionDepth: target.textures[1], depth: target.depthTexture, hiZ: [] };
+  const bones = owner.own(new T.DataTexture(new Float32Array(16), 4, 1, T.RGBAFormat, T.FloatType));
+  return { owner, scene, world, ledger, u, passes, window, camera, target, targets, bones };
+}
+
+function nativeFixture(gpu: T.WebGPURenderer, ledger: GpuLedger, record = true) {
+  const trace: string[] = [];
+  const nativeBuffers = new Set<string>(), nativeTextures = new Set<string>();
+  const shaders = new Set<string>();
+  const backend = gpu.backend as unknown as { get(object: object): { texture?: GPUTexture; buffer?: GPUBuffer } };
+  function textureResource(label: string, width: number, height: number, bytes: number, object?: T.Texture) {
+    const scope = ledger.scope()!;
+    const ticket = ledger.created(scope.name, scope.owner, bytes, object);
+    nativeTextures.add(label);
+    const tex = { label, width, height, createView() { return { tex }; }, destroy() {
+      nativeTextures.delete(label); ledger.destroyed(ticket);
+    } };
+    return tex as unknown as GPUTexture;
+  }
+  function bufferResource(label: string, bytes: number) {
+    const scope = ledger.scope()!;
+    const ticket = ledger.created(scope.name, scope.owner, bytes);
+    nativeBuffers.add(label);
+    return { label, destroy() { nativeBuffers.delete(label); ledger.destroyed(ticket); } } as GPUBuffer;
+  }
+  Object.assign(gpu, { _attributes: {
+    update(attribute: T.StorageBufferAttribute) {
+      backend.get(attribute).buffer ??= bufferResource('E3 stream bitset', attribute.array.byteLength);
+    },
+    delete(attribute: T.StorageBufferAttribute) {
+      const record = backend.get(attribute);
+      record.buffer?.destroy(); record.buffer = undefined;
+    },
+  } });
+  gpu.initTexture = object => {
+    const data = backend.get(object);
+    if (data.texture) return;
+    const image = object.image as { width: number; height: number };
+    const tex = data.texture = textureResource('E3 chart', image.width, image.height, 524_288, object);
+    object.addEventListener('dispose', () => tex.destroy());
+  };
+  gpu.compute = (node: T.ComputeNode | T.ComputeNode[]) => {
+    if (record) trace.push(Array.isArray(node) ? node[0].name : node.name);
+  };
+  const command = {};
+  const pass = {
+    setPipeline(p: GPUComputePipeline) { if (record) trace.push(p.label); },
+    setBindGroup() {}, dispatchWorkgroups() {}, end() {},
+  };
+  const encoder = {
+    beginComputePass() { return pass; },
+    copyTextureToTexture() { if (record) trace.push('wave-copy'); },
+    finish() { return command; },
+  };
+  const device = {
+    createBuffer(o: GPUBufferDescriptor) { return bufferResource(o.label!, o.size); },
+    createTexture(o: GPUTextureDescriptor) {
+      const size = o.size as GPUExtent3DDict;
+      return textureResource(o.label!, size.width, size.height!, size.width * size.height! * (o.format === 'rgba16float' ? 8 : 1));
+    },
+    createShaderModule(o: GPUShaderModuleDescriptor) { shaders.add(o.label!); return o; },
+    createComputePipeline(o: GPUComputePipelineDescriptor) { return { label: o.label!, getBindGroupLayout: () => ({}) }; },
+    createBindGroup(o: GPUBindGroupDescriptor) { return o; },
+    createCommandEncoder() { return encoder; },
+    queue: {
+      writeBuffer(buffer: GPUBuffer) { if (record) trace.push('upload ' + buffer.label); },
+      submit() { if (record) trace.push('submit native'); },
+    },
+  } as unknown as GPUDevice;
+  return { device, trace, nativeTextures, nativeBuffers, shaders };
+}
+
+test('live env passes share E3 storage and sequence W4 after pose publication through window retirement', t => {
+  const f = fixture(), sb = createShaderBuilder(), gpu = sb.renderer;
+  const first = f.window(), next = f.window(f.owner.own(new Owner()));
+  t.after(() => { f.passes.dispose(); f.owner.dispose(); sb.dispose(); });
+  const native = nativeFixture(gpu, f.ledger);
+  const wave4 = f.passes.wave4!;
+  gpu.setRenderTarget(f.target);
+  const saved = gpu.getRenderTarget();
+  wave4.configure(f.bones, f.targets.depth, (water, epoch) => {
+    assert.ok(water.chart.bitsAttribute && water.chart.texture && water.caustics);
+    return createWave4SceneGpu(gpu, native.device, f.ledger, water, epoch);
+  });
+  let drop = 0, settled = 0, lastFruit = -1;
+  const origBegin = first.vegetation.beginDynamics.bind(first.vegetation);
+  first.vegetation.beginDynamics = (serial, x, z, rate, reset) => {
+    if (reset && serial === 3) assert.equal(lastFruit, 11, 'old owner settles before E1 clears the token');
+    origBegin(serial, x, z, rate, reset);
+  };
+  first.vegetation.fruitDrops = out => {
+    if (!drop) return;
+    out.count = 1; out.data[0] = 0; out.data[1] = 10; out.data[2] = 0; out.data[3] = 0.025; out.data[7] = drop;
+    drop = 0;
+  };
+  first.vegetation.fruitSettled = (id, _x, y, _z) => {
+    assert.ok(Number.isFinite(y)); settled++; lastFruit = id;
+  };
+  f.passes.mount(first, 1);
+  const env = createEnvFrame(first, createEnvState(), f.camera);
+  const loads = createEmptyLoads() as Mutable<SupportLoads>;
+  const poses = createEmptyKinetics() as Mutable<KineticSnapshot>;
+  const wakes = poses.wakes as Mutable<KineticSnapshot['wakes']>;
+  wakes.data.set([1,1,0,0,0.5,0,0.5,1]);
+  env.width = env.height = 32; env.dt = 1 / 60; env.epoch = 1;
+  function step(serial: number, cut: boolean, simRate = 1) {
+    env.serial = loads.serial = serial; env.elapsed = serial * env.dt;
+    env.cut = env.resetHistory = cut; env.simRate = simRate;
+    const before = native.trace.length;
+    f.passes.begin(env, loads);
+    assert.equal(native.trace.length, before, 'begin leaves kinetic and compute for the publication phase');
+    wakes.count = 1;
+    poses.serial = serial;
+    f.passes.compute(gpu, env, poses);
+    assert.equal(wave4.bridge?.phase, 'prepassed');
+    f.passes.afterOpaque(gpu, env, f.targets);
+    assert.equal(gpu.getRenderTarget(), saved);
+    f.passes.finish(serial);
+    assert.equal(wave4.bridge?.phase, 'idle');
+    return native.trace.slice(before);
+  }
+  step(1,true);
+  assert.equal(wave4.bridge?.environmentBytes, 2_966_272);
+  assert.equal(f.ledger.rows().get(WAVE4_ENV_LEDGER_ROW), 2_368_256);
+  assert.ok(native.nativeBuffers.has('E3 stream bitset'));
+  assert.equal(native.nativeTextures.has('physics.chart.fallback'), false);
+  drop = 11;
+  const normal = step(2,false);
+  assert.ok(normal.indexOf('physics.wind') < normal.indexOf('hiz:0'));
+  assert.equal(normal.filter(label => label === 'upload physics.wakeEvents').length, 1);
+  assert.equal(fruitInFlight(wave4.bridge!.dynamics.fruit), 1);
+  assert.equal(step(3,true).includes('upload physics.wakeEvents'), false);
+  assert.equal(settled, 1);
+  assert.equal(step(4,false,180).includes('upload physics.wakeEvents'), false);
+  drop = 12;
+  step(5,false);
+  assert.equal(fruitInFlight(wave4.bridge!.dynamics.fruit), 1);
+
+  f.ledger.submit(5);
+  f.passes.mount(next, 2);
+  assert.equal(lastFruit, 12);
+  assert.equal(settled, 2);
+  assert.equal(f.ledger.rows().has(WAVE4_ENV_LEDGER_ROW), false);
+  assert.equal(native.nativeBuffers.size, 0);
+  first.owner.dispose();
+  assert.equal(native.nativeTextures.size, 0);
+  f.ledger.retire(5);
+  assert.equal(f.ledger.pending(), 0);
+  env.win = next; env.epoch = 2;
+  step(6,true);
+  f.passes.dispose(); next.owner.dispose();
+  assert.equal(native.nativeBuffers.size, 0);
+  assert.equal(native.nativeTextures.size, 0);
+  assert.equal(f.ledger.used(), 0);
+  assert.deepEqual([...native.shaders].sort(), ['physics.wave.flux','physics.wave.height','physics.wind']);
+});
+
+function thinFixture(cap = 1) {
+  const ledger = createGpuLedger(cap);
+  const owner = new Owner(), texture = owner.own(new T.DataTexture(new Uint8Array(64), 8, 8, T.RedFormat));
+  const u = createSharedUniforms(texture, texture, biomeEffects('?biome=all'));
+  const bones = owner.own(new T.DataTexture(new Float32Array(16), 4, 1, T.RGBAFormat, T.FloatType));
+  const depth = owner.own(new T.DepthTexture(32, 32));
+  let fruit = 0, settled = 0;
+  const window = (origin: [number, number]) => ({
+    origin,
+    culler: { kinds: [] },
+    vegetation: {
+      trunkAt: () => false, limbInfo: () => false,
+      vineAnchors(out: { count: number }) { out.count = 0; },
+      fruitDrops(out: { count: number; data: Float32Array }) {
+        out.count = +!!fruit;
+        if (!fruit) return;
+        out.data[1] = 3; out.data[3] = 0.025; out.data[7] = fruit;
+        fruit = 0;
+      },
+      fruitSettled() { settled++; },
+    },
+    terrain: {
+      riverDistance: () => 0, poolDistance: () => Infinity, height: () => 0, coverAt: () => 0,
+      contactSurface(_x: number, _z: number, out: { waterY: number; solidY: number; ny: number }) {
+        out.waterY = 1; out.solidY = 0; out.ny = 1; return true;
+      },
+    },
+    water: { mesh: new T.Mesh() },
+  }) as unknown as EnvWindow;
+  const win = window([0,0]);
+  const frame = createEnvFrame(win, createEnvState(), new T.PerspectiveCamera());
+  frame.width = frame.height = 32; frame.epoch = 1; frame.dt = 1 / 60; frame.simRate = 1;
+  const wave4 = createWave4Scene({ ledger, world: { trees: [] }, stamp: texture, uniforms: u });
+  const loads = createEmptyLoads() as Mutable<SupportLoads>;
+  const poses = createEmptyKinetics() as Mutable<KineticSnapshot>;
+  function step(i: number, gpu?: T.WebGPURenderer) {
+    frame.serial = loads.serial = i; frame.elapsed = i / 60;
+    wave4.begin(frame, loads);
+    poses.serial = i;
+    wave4.compute(frame, poses);
+    wave4.finish(i, gpu);
+  }
+  return { ledger, owner, wave4, win, window, frame, step, depth, bones, setFruit(id: number) { fruit = id; }, get settled() { return settled; } };
+}
+
+test('GPU refusal falls back to CPU, and the departing window keeps its fruit settlement', t => {
+  const f = thinFixture(), sb = createShaderBuilder();
+  const gpu = sb.renderer;
+  t.after(() => { f.wave4.dispose(); f.owner.dispose(); sb.dispose(); });
+  const native = nativeFixture(gpu, f.ledger);
+  const chart = f.owner.own(new FlowChart());
+  const water = { chart, caustics: chart.texture, update: () => false };
+  f.wave4.configure(f.bones, f.depth, (shared, epoch) => createWave4SceneGpu(gpu, native.device, f.ledger, shared, epoch));
+  f.wave4.mount(f.win, 1, water);
+  f.step(1);
+  assert.ok(f.wave4.bridge?.physics.localBend);
+  assert.equal(f.wave4.bridge?.environmentBytes, 0);
+  assert.equal(native.nativeBuffers.size + native.nativeTextures.size, 0);
+  f.frame.cut = f.frame.resetHistory = false;
+  f.setFruit(12);
+  f.step(2);
+  assert.equal(fruitInFlight(f.wave4.bridge!.dynamics.fruit), 1);
+  const next = f.window([32,0]);
+  f.wave4.mount(next, 2);
+  assert.equal(f.settled, 1);
+  f.frame.win = next; f.frame.epoch = 2;
+  f.step(3);
+  f.wave4.dispose();
+  assert.equal(f.settled, 1);
+  assert.equal(f.ledger.used(), 0);
+});
+
+for (const useGPU of [false, true]) test(`scene Wave 4 ${useGPU ? 'GPU scheduling' : 'CPU'} steady-state frames do not collect`, t => {
+  const f = thinFixture(32 * 1024 ** 2);
+  const sb = useGPU ? createShaderBuilder() : undefined;
+  const gpu = sb?.renderer;
+  t.after(() => { f.wave4.dispose(); f.owner.dispose(); sb?.dispose(); });
+  if (gpu) {
+    const native = nativeFixture(gpu, f.ledger, false);
+    const chart = f.owner.own(new FlowChart());
+    f.wave4.configure(f.bones, f.depth, (water, epoch) => createWave4SceneGpu(gpu, native.device, f.ledger, water, epoch));
+    f.wave4.mount(f.win, 1, { chart, caustics: chart.texture, update: () => false });
+  } else {
+    f.wave4.configure(f.bones, f.depth);
+    f.wave4.mount(f.win, 1);
+  }
+  f.step(1, gpu);
+  assert.equal(f.wave4.bridge?.hiZ.length, useGPU ? 5 : 0);
+  f.frame.cut = f.frame.resetHistory = false;
+  for (let i = 2; i <= 3000; i++) f.step(i, gpu);
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+  gc();
+  const profiler = new GCProfiler();
+  profiler.start();
+  for (let i = 3001; i <= 13_000; i++) f.step(i, gpu);
+  const result = profiler.stop();
+  assert.ok(result);
+  assert.equal(result.statistics.length, 0);
+  t.diagnostic('0 GC events over 10,000 steady-state scene frames');
+});
+
+type Stage = { vertex: string; fragment: string };
+
+function buildGround(sb: ReturnType<typeof createShaderBuilder>, f: ReturnType<typeof fixture>, mesh: T.Mesh): Stage {
+  const builder = new T.WGSLNodeBuilder(mesh, sb.renderer) as unknown as {
+    scene: T.Scene; camera: T.Camera; material: T.Material; context: { material: T.Material };
+    lightsNode: T.LightsNode; environmentNode: T.Node | null; fogNode: T.Node | null;
+    build(): void; vertexShader: string; fragmentShader: string;
+  };
+  builder.scene = f.scene; builder.camera = f.camera; builder.material = mesh.material as T.Material;
+  builder.context.material = builder.material;
+  const lights: T.Light[] = [];
+  f.scene.traverse(object => { if (object instanceof T.Light) lights.push(object); });
+  builder.lightsNode = new T.LightsNode().setLights(lights);
+  builder.environmentNode = f.scene.environmentNode ?? null;
+  builder.fogNode = f.scene.fogNode ?? null;
+  builder.build();
+  return { vertex: builder.vertexShader, fragment: builder.fragmentShader };
+}
+
+function branchLocalDerivatives(wgsl: string): number {
+  const scopes: boolean[] = [];
+  let conditional = false, count = 0;
+  for (const match of wgsl.matchAll(/\b(if|else|switch|for|while|loop|dpdx|dpdy|fwidth)\b|[{}]/g)) {
+    const word = match[0];
+    if (word === 'dpdx' || word === 'dpdy' || word === 'fwidth') {
+      if (scopes.includes(true)) count++;
+    } else if (word === '{') {
+      scopes.push(conditional);
+      conditional = false;
+    } else if (word === '}') scopes.pop();
+    else conditional = true;
+  }
+  return count;
+}
+
+test('joined ground and bank shader use the existing R8 binding in both tiers', t => {
+  const f = fixture(), sb = createShaderBuilder(), win = f.window();
+  t.after(() => { f.owner.dispose(); sb.dispose(); });
+  f.passes.mount(win, 1);
+  const ground = win.terrain.group.getObjectByName('ground');
+  assert.ok(ground instanceof T.Mesh);
+  const naga = process.env.W4_JOIN_NAGA;
+  const temp = naga ? mkdtempSync(join(tmpdir(), 'w4join-wgsl.')) : undefined;
+  if (temp) t.after(() => rmSync(temp, { recursive: true }));
+  const validate = (label: string, wgsl: string) => {
+    if (!naga || !temp) return;
+    const path = join(temp, label + '.wgsl');
+    writeFileSync(path, wgsl);
+    execFileSync(naga, [path], { timeout: 15_000 });
+  };
+  for (const smooth of [false, true]) {
+    assert.equal(f.passes.setTier(smooth), true);
+    const shader = buildGround(sb, f, ground), tier = smooth ? 'Smooth' : 'High';
+    const vertex = stageBindings(shader.vertex), fragment = stageBindings(shader.fragment);
+    assert.ok(vertex.samplers <= 1, tier);
+    assert.ok(fragment.samplers <= (smooth ? 5 : 6), tier);
+    assert.equal(branchLocalDerivatives(shader.fragment), 0);
+    assert.doesNotMatch(shader.vertex + shader.fragment, /\b(?:NaN|undefined)\b/);
+    const stamp = shader.fragment.match(/envContactMud\(\s*(\w+\.\w+|\w+)\s*,/)?.[1];
+    assert.ok(stamp, 'ground and bank graph reaches the contact-mud shader');
+    const binding = stamp.split('.').at(-1)!;
+    assert.doesNotMatch(shader.fragment, new RegExp(`\\b${binding}_sampler\\b`));
+    assert.match(shader.fragment, /textureLoad\(stamp,/);
+    validate(`${tier}-ground-vertex`, shader.vertex);
+    validate(`${tier}-ground-fragment`, shader.fragment);
+    t.diagnostic(`${tier} ground and bank ${vertex.samplers}v/${fragment.samplers}f, 0 contact samplers, 0 branch-local derivatives`);
+  }
+  for (const name of ['wind', 'waveFlux', 'waveHeight'] as const) validate(name, PHYSICS_KERNELS[name]);
+  if (naga) t.diagnostic('Naga validated four joined shader stages and the three native E4 compute modules');
+
+  const rect = f.u.uContactRect.value;
+  const hook = createMudSurfaceHook(f.u, texture(f.u.uContactStamp.value), uniform(rect));
+  for (const [x, z, w] of [[0,0,0], [100,100,1], [0,0,1]]) {
+    rect.set(0,0,.125,w);
+    const result = hook.normalAt(x,z,[0,0,0],[1,-1]);
+    assert.ok(result.every(Number.isFinite));
+    assert.ok(Math.abs(Math.hypot(...result)-1) < 1e-7);
+  }
+});

@@ -91,6 +91,7 @@ import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps
 import { bindWaterSteps, type WaterSync } from './tsl-water';
 import type { GpuLedger } from './ledger';
 import { bindWave3ShoreProbe, createWave3Canopy, createWave3Water, createWoodShadowRouting } from './w3-scene-wiring';
+import { createWave4Scene } from './w4-scene-wiring';
 import { createWebGPUSky } from './webgpu-sky';
 import { createWebGPUWeather } from './tsl-weather';
 import { bindOverview } from './tsl-overview';
@@ -123,6 +124,7 @@ export interface EnvOptions {
   ledger?: EnvLedger;
   /** Enable the scene-owned Wave 3 forward assembly. */
   wave3?: GpuLedger;
+  wave4?: GpuLedger;
   /** Only when C1 FieldSwap reserves windowGpuBytes(win) before prepare and owns its fence. */
   fieldSwapOwnsWindows?: boolean;
   /** Only for a split pass with independently unblended motion. */
@@ -636,6 +638,7 @@ export interface MountedEnvironment extends EnvPasses {
   renderWave3(gpu: T.WebGPURenderer, frame: EnvFrame, target: T.RenderTarget, shown: boolean): boolean;
   clearWave3Water(): void;
   releaseWave3Window(win: EnvWindow): void;
+  readonly wave4?: ReturnType<typeof createWave4Scene>;
 }
 
 export function createEnvPasses(options: EnvOptions): MountedEnvironment {
@@ -647,6 +650,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const pixels = new Uint8Array(STAMP_SIZE*STAMP_SIZE);
   const stamp = owner.own(new T.DataTexture(pixels,STAMP_SIZE,STAMP_SIZE,T.RedFormat));
   u.uContactStamp.value = stamp; stamp.needsUpdate = true;
+  const wave4 = options.wave4 && createWave4Scene({ ledger: options.wave4, world, field, uniforms: u, stamp });
 
   // E2 shared cloud sheet + 1-sample placeholder seeds for dynamic TextureNode bindings.
   const cloudSheet = new CloudSheet(world.seed);
@@ -1703,7 +1707,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
   }
   return {
-    view, sky, light, keyVisibilityFast, irradianceChimp, overview, setTier, retireHigh,
+    view, sky, light, keyVisibilityFast, irradianceChimp, overview, setTier, retireHigh, wave4,
     renderWave3(gpu,frame,target,shown) {
       if (!waterOptics) return false;
       check(frame);
@@ -1714,6 +1718,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     clearWave3Water() { waterOptics?.clear(); },
     releaseWave3Window(win) {
       if (win !== active) return;
+      wave4?.unmount(win);
       waterOptics?.dispose();
       crownImpostors?.dispose();
     },
@@ -1758,6 +1763,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         scene.fogNode=makeSceneFogNode();
       } else weather!.setShafts(vegetation.shaftSites);
       syncWater=sync;
+      wave4?.mount(win,nextEpoch,sync.physicalResources);
       if (active) {
         active.vegetation.beginDynamics(started,0,0,0,true);
         windowGroup.remove(...roots(active));
@@ -1791,9 +1797,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const layers=view.layers ?? defaults;
       reset=swapped || frame.cut || frame.resetHistory || elapsed<last;
       started=frame.serial; computed=finished=-1;
+      wave4?.settleBeforeReset(reset || frame.simRate >= 180);
       win.vegetation.beginDynamics(started,frame.focusX,frame.focusZ,frame.simRate,reset);
       u.uTime.value=elapsed; u.uWet.value=env.wet; u.uRain.value=layers.weather ? env.rain : 0;
       u.uWind.value=env.wind*(frame.reducedMotion ? .3 : 1); u.uWindDir.value.copy(env.windDir);
+      wave4?.begin(frame,loads);
       perspective=!!(camera as T.PerspectiveCamera).isPerspectiveCamera;
       if (view.target) target.copy(view.target);
       else target.set(frame.focusX,win.terrain.walkable(frame.focusX,frame.focusZ)+.6,frame.focusZ);
@@ -1889,8 +1897,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       try { frame.win.vegetation.updateFeeding(world,feed,target,frame.dt,frame.reducedMotion); }
       finally { currentPoses=undefined; }
       updateStamp(frame.win,u,stamp,pixels);
+      wave4?.compute(frame,poses);
       const { water }=poses;
-      if (!reset && frame.simRate<=180) for (let i=0;i<Math.min(water.count,MAX_WATER);i++) {
+      if (!reset && frame.simRate<180) for (let i=0;i<Math.min(water.count,MAX_WATER);i++) {
         const j=8*i, d=water.data;
         frame.win.water.ripple(d[j],d[j+1],Math.abs(d[j+6])*12,frame.elapsed);
       }
@@ -2101,6 +2110,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
           prepassRecord.width === dw &&
           prepassRecord.height === dh &&
           prepassRecord.writers >= 1;
+        if (prepassValid) wave4?.finish(frame.serial,gpu);
         if (gtao && !frame.smooth && perspective && dimsValid && prepassValid &&
             typeof (gpu as { compute?: unknown } | null)?.compute === 'function') {
           const gw = dw >> 1, gh = dh >> 1;
@@ -2186,14 +2196,16 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         rGpu?.setMRT?.(origMRT);
       }
     },
-    afterOpaque(_gpu,frame,_rt) { check(frame); },
+    afterOpaque(gpu,frame,_rt) { check(frame); wave4?.finish(frame.serial,gpu); },
     finish(serial) {
       if (computed!==serial || finished===serial) return;
+      wave4?.finish(serial);
       history.advance();
       prevCamPos.copy(state.camera.position);
       finished=serial; last=state.elapsed; swapped=false;
     },
     dispose() {
+      wave4?.dispose();
       waterOptics?.dispose(); crownImpostors?.dispose();
       scene.remove(root); scene.fogNode=originalFog;
       const oldShadowRow = shadowTier !== 'none' ? shadowRowName : null;

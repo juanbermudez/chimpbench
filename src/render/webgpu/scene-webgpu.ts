@@ -54,6 +54,7 @@ import { createBodyPacker } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, bindingTier, collectWarmTargets, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
+import { createWave4SceneGpu } from './w4-scene-wiring';
 import { bindWave3Actors, createSceneChimpMaterials, createWave3Portrait } from './w3-scene-wiring';
 import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, prepassOutputs, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
@@ -485,7 +486,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const subjects: number[] = [];
     const view: EnvView = { layers, subjects };
     const passes: EnvPasses = owner.own(envKind === 'stub' ? createStubEnvPasses(mats, owner) : createEnvPasses({
-      scene, uniforms, world, field, container: host, view, ledger, wave3: ledger,
+      scene, uniforms, world, field, container: host, view, ledger, wave3: ledger, wave4: ledger,
       // A field window's bytes are reserved by the swap (createFieldSwap below), before the passes prepare it.
       fieldSwapOwnsWindows: !!field,
       ...createSceneEnvOutputs(),
@@ -576,6 +577,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const creatures = owner.own(createCreatures({
       scene, world, container: host, assets, compression: compression as Compression,
       ...envQueries,
+      limbInfo: (tree, seed, out) => real?.wave4?.limbInfo(tree, seed, out) || envQueries.limbInfo(tree, seed, out),
+      branchOffset: (tree, seed, out, u, previous, tangent) =>
+        real?.wave4?.branchOffset(tree, seed, out, u, previous, tangent) ||
+          envQueries.branchOffset(tree, seed, out, u, previous, tangent),
       // Drinking lips ring the water when real passes are active; wading (0.8) is driven once via poses.water in env-passes.
       ripple: (x, z, strength) => { forwardCreatureRipple(real, x, z, strength, envFrame.cut, envFrame.simRate); },
     }));
@@ -1393,6 +1398,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         const made = chain = await createPost(device, ledger, measured, { format, kind: wanted === 'rg11b10' || wanted === 'fp16' || wanted === 'rgb9e5' ? wanted : DEFAULT_HISTORY });
         if (disposed) return;
         timer = measured; post = made; renderer = gpu;
+        real?.wave4?.configure(bones, targets.depth, (water, epoch) => createWave4SceneGpu(gpu, device!, ledger, water, epoch));
         published = true;
         const keyLight = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
         portraitHost = createWave3Portrait({ renderer:gpu, scene, creatures, ledger, rows:bones, light:passes.light,

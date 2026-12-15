@@ -133,7 +133,12 @@ interface OpaqueWaterFrame {
   width: number; height: number; focusX: number; focusZ: number;
 }
 
+export type PhysicalWaterResources = Readonly<Pick<ReturnType<typeof createWaterChart>, 'chart' | 'update'>> & {
+  readonly caustics: T.DataTexture;
+};
+
 export type WaterSync = (() => void) & {
+  readonly physicalResources?: PhysicalWaterResources;
   records: T.DataTexture;
   /** Schedule after same-frame opaque colour/depth are detached, before drawing water. */
   captureOpaque?: (frame: OpaqueWaterFrame) => boolean;
@@ -226,7 +231,7 @@ function bindPhysicalWater(surface: WaterSurface, u: SharedUniforms, owner: Owne
   };
 
   bindShoreWetness(source,u,pools);
-  return { material: m, captureOpaque(frame: OpaqueWaterFrame) {
+  return { material: m, resources: { chart, caustics, update } satisfies PhysicalWaterResources, captureOpaque(frame: OpaqueWaterFrame) {
     const { renderer, camera, color, depth, serial, width, height } = frame;
     const quality = tier(), reversedDepth = renderer.reversedDepthBuffer;
     const image = color.image as { width?: number; height?: number } | null;
@@ -416,5 +421,5 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
     mesh.material = perspective ? physical.material : m;
   };
   applyView();
-  return Object.assign(applyView,{ records: map, captureOpaque: physical.captureOpaque, clearOpaque: physical.clearOpaque });
+  return Object.assign(applyView,{ records: map, captureOpaque: physical.captureOpaque, clearOpaque: physical.clearOpaque, physicalResources: physical.resources });
 }

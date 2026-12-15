@@ -572,8 +572,17 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
   const baseNormal = tslSafeSurfaceNormal(n.add(vec3(dn.x,0,dn.y.negate())), n);
   const normal = tslSafeSurfaceNormal(baseNormal.add(vec3(rain.x,0,rain.y)), baseNormal);
   const rough = w.dot(vec4(.95,.9,.95,.86)).add(h.b.oneMinus().mul(.10).mul(scalar(u.uSpecularAA)));
-  return { color, normal, caustic, puddle, rough: mix(mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao: root.mul(-.5).add(1) };
+  const cavity = root.mul(-.5).add(1);
+  const rect = uniform(u.uContactRect.value);
+  const stampTex = bindings.get(u.uContactStamp) ?? windowBinding(u.uContactStamp,u.uContactStamp.value);
+  const contactMud = createMudSurfaceHook(u,stampTex,rect).surface({
+    worldXZ:p.xz, surfaceNormal:normal, albedo:color,
+    roughness:mix(mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle),
+    cavity, wetness:damp.max(puddle), silt,
+  });
+  return { color:contactMud.albedo, normal:contactMud.normal, caustic, puddle, rough:contactMud.roughness, ao:contactMud.cavity };
 }
+import { createMudSurfaceHook } from './w4-bridge';
 
 // Two largest projection planes. The same gradients feed albedo and normal.
 function biplanar(p: V3, n: V3, map: T.Texture) {
