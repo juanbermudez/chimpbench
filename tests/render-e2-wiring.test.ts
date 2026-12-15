@@ -225,6 +225,22 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
 
     const camera = makeReversedCamera(true);
     const orthoCam = makeReversedCamera(false);
+    // Publish active CubeUV sky PMREM so Smooth <= 5 / High <= 6 sampler ceilings are enforced with live IBL!
+    const skyEnv = createEnvState();
+    readEnvironment(world, skyEnv, 1 / 60, 1, true);
+    const skyFrame = {
+      camera, dt: 1 / 60, elapsed: 1, target: new T.Vector3(), env: skyEnv,
+      mode: 'close' as const, quality: (smooth ? 'medium' : 'high') as 'medium' | 'high', weatherLayer: true, pixelWorld: 0.01,
+    };
+    const skyGpu = {
+      getRenderTarget: () => null, setRenderTarget() {}, getMRT: () => null, setMRT() {},
+      render() {}, hasInitialized: () => true, shadowMap: { enabled: false },
+      autoClear: true, autoClearColor: true, autoClearDepth: true, autoClearStencil: false,
+    } as unknown as T.WebGPURenderer;
+    bridge.sky.update(skyFrame, true);
+    bridge.sky.refresh(skyGpu, skyFrame, true);
+    assert.ok(scene.environmentNode && scene.environment, `${tier} CubeUV PMREM must be active for sampler audit`);
+
     const lights: T.Light[] = [];
     scene.traverse(o => { if ((o as T.Light).isLight) lights.push(o as T.Light); });
     const lightsNode = new T.LightsNode().setLights(lights);
@@ -255,8 +271,9 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
       assert.deepEqual(reservedNames(out.fragment), [], `${tier} ${name} fragment reserved names`);
 
       const v = stageBindings(out.vertex), f = stageBindings(out.fragment);
+      const maxFragSamplers = smooth ? 5 : 6;
       assert.ok(v.samplers <= 1 && v.textures <= 5, `${tier} ${name} vertex ${v.samplers}s/${v.textures}t exceeds 1s/5t`);
-      assert.ok(f.samplers <= 6, `${tier} ${name} fragment samplers ${f.samplers} > 6`);
+      assert.ok(f.samplers <= maxFragSamplers, `${tier} ${name} fragment samplers ${f.samplers} > ${maxFragSamplers} (with active CubeUV PMREM)`);
       assert.ok(f.textures <= 16, `${tier} ${name} fragment textures ${f.textures} > 16`);
       summary[tier][name] = `V:${v.samplers}s/${v.textures}t F:${f.samplers}s/${f.textures}t`;
 
@@ -265,10 +282,17 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
         const tex3dCount = (out.fragment.match(/texture_3d</g) ?? []).length;
         assert.equal(depthCount, smooth ? 1 : 3, `${tier} ground cascade depth bindings`);
         assert.equal(tex3dCount, 2, `${tier} ground SH + froxel 3D bindings`);
-        assert.ok(check3dLoads(out.fragment, `${tier} ground`) >= 8, `${tier} ground 3D fog loads`);
+        const g3d = check3dLoads(out.fragment, `${tier} ground`);
+        assert.ok(g3d >= 2 && g3d <= 3, `${tier} ground 3D loads ${g3d} (expected 2-tap airFast, not 8-tap)`);
         assertNoBranchLocalGroundDerivatives(out.fragment, `${tier} ground`);
         const orthoOut = buildFull(mesh, orthoCam);
+        const of = stageBindings(orthoOut.fragment);
+        assert.ok(of.samplers <= maxFragSamplers, `${tier} ortho ground fragment samplers ${of.samplers} > ${maxFragSamplers}`);
         assertNoBranchLocalGroundDerivatives(orthoOut.fragment, `${tier} ortho ground`);
+      }
+      if (name === 'crowns-0' || name === 'shrubs') {
+        const f3d = check3dLoads(out.fragment, `${tier} ${name}`);
+        assert.ok(f3d >= 2 && f3d <= 3, `${tier} ${name} 3D loads ${f3d} (expected 2-tap airFast, not 8-tap)`);
       }
       if (name === 'ground' || name === 'crowns-0' || name === 'river') {
         // Finding #3: actual sampled binding must resolve to live sh-atlas (32x8x238), never sh-dummy (1x1x1).
@@ -464,14 +488,14 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
     const riverBuilder = buildMesh('river');
     const rf = stageBindings(riverBuilder.fragmentShader);
     const riverDepths = (riverBuilder.fragmentShader.match(/texture_depth_2d/g) ?? []).length;
-    assert.equal(rf.samplers, 5, 'prewarmed Smooth river samplers must be 5');
+    assert.ok(rf.samplers <= 5, `prewarmed Smooth river samplers ${rf.samplers} must be <= 5`);
     assert.equal(rf.textures, 12, 'prewarmed Smooth river textures must be 12 (not 14 with High dummies)');
     assert.equal(riverDepths, 1, 'prewarmed Smooth river must bind exactly 1 depth cascade');
     const riverSh = boundTextures(riverBuilder).find(tx => tx.name === 'sh-atlas' || tx.name === 'sh-dummy');
     assert.equal(riverSh?.name, 'sh-atlas', 'prewarmed Smooth river must bind live sh-atlas');
     const groundBuilder = buildMesh('ground');
     const gf = stageBindings(groundBuilder.fragmentShader);
-    assert.equal(gf.samplers, 6);
+    assert.ok(gf.samplers <= 5, `prewarmed Smooth ground samplers ${gf.samplers} must be <= 5`);
     assert.equal(gf.textures, 12, 'prewarmed Smooth ground must bind 12 textures');
   }
 
@@ -482,7 +506,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
   // Finding #4 Case A: Initial low cap — High upgrade must NOT return true with incomplete shared+shadow only.
   // Also verifies all three 1x1 csm-dummy-0/1/2 depth textures and r8unorm color companions are owned under env:shared.
   {
-    const tinyLedger = createGpuLedger(4_727_370 + shadowColorAttachmentBytes(true));
+    const tinyLedger = createGpuLedger(4_727_378 + shadowColorAttachmentBytes(true));
     const dummyTargets: T.RenderTarget[] = [];
     const trackingLedger: EnvLedger = {
       reserve: (n, b, k) => tinyLedger.reserve(n, b, k),

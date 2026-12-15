@@ -18,8 +18,10 @@ import { Reservations, type EnvLedger } from '../src/render/env/gpu-resources';
 import { createEnvPasses, type EnvFrame, type EnvTargets } from '../src/render/webgpu/env-passes';
 import {
   classifyShadowCaster, createSceneCasterDrawer, createSceneEnvOutputs,
-  hasValidPrepassTargets, syncSceneDepthTargetSize, withJitteredProjection,
+  hasValidPrepassTargets, reservePackedBodyBuffers, syncSceneDepthTargetSize, withJitteredProjection,
 } from '../src/render/webgpu/scene-webgpu';
+import { createBodyPacker } from '../src/render/webgpu/tsl-chimp';
+import { SH_ATLAS_BYTES, shScratchBytes } from '../src/render/webgpu/gi-probes';
 import { shadowBytes, shadowColorAttachmentBytes, shadowTargetTotalBytes } from '../src/render/webgpu/shadows-csm';
 import { SPECULAR_AA_MOST, safeSurfaceNormal, specularAARoughness } from '../src/render/webgpu/tsl-specular-aa';
 import {
@@ -577,14 +579,17 @@ test('W2-ENV 3: single-pass CubeUV sky PMREM (1 draw call, 0 PMREMGenerator.from
   assert.equal(renderedTargets[0]!.width, SKY_PMREM_WIDTH);
   assert.equal(renderedTargets[0]!.height, SKY_PMREM_HEIGHT);
   assert.equal(renderedTargets[0]!.depthBuffer, false);
-  assert.equal(ledger.rows().get('env:sky-pmrem'), SKY_PMREM_SINGLE_BYTES);
+  assert.equal(ledger.rows().get('env:sky-pmrem:0'), SKY_PMREM_SINGLE_BYTES);
+  assert.equal(ledger.rows().has('env:sky-pmrem:1'), false);
 
   // Cadence check: same state does NOT refresh (0 draws); rapid change < 0.5s without cut throttled (0 draws).
   assert.equal(stepSky(12.5, 1.1, false, { cloud: 0.2, rain: 0, flash: 0 }), 0);
   assert.equal(stepSky(12.5, 1.2, false, { cloud: 0.9, rain: 0, flash: 0 }), 0);
   // Same change with cut=true OR elapsed >= 0.5s refreshes in strictly 1 pass and swaps spare/active while keeping iblNode stable!
   assert.equal(stepSky(19.1, 1.25, true, { cloud: 0.3, rain: 0, flash: 0 }), 1, 'twilight cut');
-  assert.equal(ledger.rows().get('env:sky-pmrem'), SKY_PMREM_BYTES);
+  assert.equal(ledger.rows().get('env:sky-pmrem:0'), SKY_PMREM_SINGLE_BYTES);
+  assert.equal(ledger.rows().get('env:sky-pmrem:1'), SKY_PMREM_SINGLE_BYTES);
+  assert.equal((ledger.rows().get('env:sky-pmrem:0') ?? 0) + (ledger.rows().get('env:sky-pmrem:1') ?? 0), SKY_PMREM_BYTES);
   assert.equal(scene.environmentNode, iblNode, 'ibl node identity stays stable across swaps');
   assert.notEqual(scene.environment, firstTex, 'double-buffered swap publishes alternate target');
 
@@ -608,12 +613,40 @@ test('W2-ENV 3: single-pass CubeUV sky PMREM (1 draw call, 0 PMREMGenerator.from
   assert.equal(stepSky(10.0, 6.1, true, { cloud: 0.8 }), 1, 'pending refresh succeeds after throw');
   assert.equal(fromSceneSpy.mock.callCount(), 0);
 
-  // Dispose releases env:sky-pmrem cleanly (0 leaked rows) and restores environment references.
+  // Dispose releases env:sky-pmrem:0/1 cleanly (0 leaked rows) and restores environment references.
   owner.dispose();
   assert.equal(scene.environment, null);
   assert.equal(scene.environmentNode, undefined);
   assert.equal(ledger.usedBy('env'), 0);
-  assert.equal(ledger.rows().has('env:sky-pmrem'), false);
+  assert.equal(ledger.rows().has('env:sky-pmrem:0'), false);
+  assert.equal(ledger.rows().has('env:sky-pmrem:1'), false);
+
+  // 3b. Exact-cap admission at 3,145,728 B and refusal at 3,145,727 B (Finding 4).
+  for (const [capBytes, expectSecond] of [[SKY_PMREM_BYTES, true], [SKY_PMREM_BYTES - 1, false]] as const) {
+    const capOwner = new Owner(), capScene = new T.Scene();
+    const capLedger = createGpuLedger(capBytes);
+    const capSky = createWebGPUSky(capScene, u, capOwner, new Reservations(capLedger), undefined, true);
+    renderCalls = 0;
+    const f0 = { ...frame, elapsed: 1, env: { ...env, cloud: 0.1 } };
+    capSky.update(f0, true);
+    capSky.refresh(gpu, f0, true);
+    assert.equal(renderCalls, 1, `cap ${capBytes}: first sky target admits`);
+    const tex0 = capScene.environment;
+    const f1 = { ...frame, elapsed: 2, env: { ...env, cloud: 0.9 } };
+    capSky.update(f1, true);
+    capSky.refresh(gpu, f1, true);
+    if (expectSecond) {
+      assert.equal(renderCalls, 2, `exact cap ${capBytes}: second sky target admits`);
+      assert.notEqual(capScene.environment, tex0);
+      assert.equal(capLedger.used(), SKY_PMREM_BYTES);
+    } else {
+      assert.equal(renderCalls, 1, `cap ${capBytes}: second sky target refused cleanly`);
+      assert.equal(capScene.environment, tex0);
+      assert.equal(capLedger.used(), SKY_PMREM_SINGLE_BYTES);
+    }
+    capOwner.dispose();
+    assert.equal(capLedger.used(), 0);
+  }
 
   // 4. Adversarial: env:sky-pmrem ledger denial (reserve returns false) -> no crash, 0 renders, 0 leaked rows.
   const denyOwner = new Owner();
@@ -621,7 +654,7 @@ test('W2-ENV 3: single-pass CubeUV sky PMREM (1 draw call, 0 PMREMGenerator.from
   const denyRows = new Map<string, number>();
   const denyLedger: EnvLedger = {
     reserve(name) {
-      if (name === 'env:sky-pmrem') return false;
+      if (name.startsWith('env:sky-pmrem')) return false;
       denyRows.set(name, 1);
       return true;
     },
@@ -853,4 +886,142 @@ test('W2-ENV R1-3: camera projectionMatrix and projectionMatrixInverse are resto
   assert.equal(ok, 42);
   assert.equal(camera.projectionMatrix.equals(origProj), true);
   assert.equal(camera.projectionMatrixInverse.equals(origInv), true);
+});
+
+test('W2-PERF S2 Finding 2: sh.scratch is owned under tier row and deterministically deleted from renderer._attributes (602112 -> 544768 -> 602112 -> 0 B)', () => {
+  installCanvasStub();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const owner = new Owner();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const win = makeWindow(world, u);
+  owner.own(win.owner);
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  // Simulate WebGPU device buffer/texture tracking tied directly to ledger.own + renderer._attributes.delete().
+  const liveByAttr = new Map<object, number>();
+  const liveByTex = new Map<object, number>();
+  const deletedAttrs: object[] = [];
+  const originalOwn = ledger.own.bind(ledger);
+  const trackedLedger: EnvLedger & { trim(n: string, b: number): void; used(): number; readonly capBytes: number } = {
+    get capBytes() { return ledger.capBytes; },
+    used: () => ledger.used(),
+    trim: (n, b) => ledger.trim(n, b),
+    reserve: (n, b, k) => ledger.reserve(n, b, k),
+    release: n => ledger.release(n),
+    own(name, kind, ...objects) {
+      originalOwn(name, kind, ...objects);
+      if (!name.startsWith('env:sh-gi')) return;
+      for (const obj of objects) {
+        if (obj instanceof T.Storage3DTexture && obj.name === 'sh-atlas') {
+          liveByTex.set(obj, SH_ATLAS_BYTES);
+          obj.addEventListener('dispose', () => { liveByTex.delete(obj); });
+        } else if (obj instanceof T.BufferAttribute) {
+          liveByAttr.set(obj, obj.array.byteLength);
+        }
+      }
+    },
+  };
+  const envOut = createSceneEnvOutputs();
+  const bridge = createEnvPasses({
+    scene, world, uniforms: u, ledger: trackedLedger, smooth: false,
+    sceneOutputs: envOut.sceneOutputs, prepassOutputs: envOut.prepassOutputs,
+  });
+  bridge.mount(win, 1);
+
+  const gpu = {
+    _attributes: {
+      delete(attr: unknown) {
+        if (attr && typeof attr === 'object') {
+          deletedAttrs.push(attr);
+          liveByAttr.delete(attr);
+        }
+      },
+    },
+    compute() {},
+    getRenderTarget: () => null, setRenderTarget() {}, getMRT: () => null, setMRT() {},
+    render() {}, hasInitialized: () => true, shadowMap: { enabled: false },
+  } as unknown as T.WebGPURenderer;
+  const camera = makeReversedCamera(true);
+  const env = createEnvState();
+  readEnvironment(world, env, 1 / 60, 1, true);
+  const empty = { count: 0, data: new Float32Array(0) };
+  const stepTier = (serial: number, smooth: boolean) => {
+    const f: EnvFrame = {
+      serial, epoch: 1, win, camera, env, dt: 1 / 60, elapsed: serial / 60, simRate: 1,
+      focusX: 0, focusZ: 0, width: 128, height: 128, smooth, farRTS: false, reducedMotion: false,
+      currVP: camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse), prevVP: new T.Matrix4(),
+      cut: serial === 1, resetHistory: serial === 1,
+    };
+    bridge.begin(f, { serial, count: 0, ids: new Int32Array(0), values: new Float32Array(0) });
+    bridge.compute(gpu, f, { serial, count: 0, rows: [], wakes: empty, water: empty, bursts: empty });
+    bridge.lighting(gpu, f, { output: new T.Texture(), motionDepth: new T.Texture(), depth: new T.Texture(), hiZ: [] });
+    bridge.finish(serial);
+    ledger.submit(serial);
+    ledger.retire(serial);
+  };
+  const shLiveTotal = () =>
+    [...liveByTex.values()].reduce((s, b) => s + b, 0) +
+    [...liveByAttr.values()].reduce((s, b) => s + b, 0);
+
+  stepTier(1, false);
+  assert.equal(shLiveTotal(), SH_ATLAS_BYTES + shScratchBytes(false), 'High SH live = 602,112 B');
+  assert.equal(shLiveTotal(), 602_112);
+
+  bridge.setTier(true);
+  stepTier(2, true);
+  assert.equal(shLiveTotal(), SH_ATLAS_BYTES + shScratchBytes(true), 'Smooth SH live = 544,768 B');
+  assert.equal(shLiveTotal(), 544_768);
+  assert.equal(deletedAttrs.length, 1, 'old High scratch deleted once');
+
+  bridge.setTier(false);
+  stepTier(3, false);
+  assert.equal(shLiveTotal(), 602_112, 'High again SH live = 602,112 B');
+  assert.equal(deletedAttrs.length, 2, 'old Smooth scratch deleted once');
+
+  bridge.dispose();
+  owner.dispose();
+  assert.equal(shLiveTotal(), 0, 'disposed SH live = 0 B');
+  assert.equal(deletedAttrs.length, 3, 'final High scratch deleted once');
+  assert.equal(liveByAttr.size, 0, '0 leaked scratch attributes');
+  assert.equal(liveByTex.size, 0, '0 leaked atlas textures');
+});
+
+test('W2-PERF S2 Finding 5: reservePackedBodyBuffers guards retained-index shared backing store (refuses at 428 B cap)', () => {
+  // Adversarial input from Astra #1: a single 428 B ArrayBuffer holding 416 B of vertex attributes (4 verts * 26 f32)
+  // AND 12 B of Uint16 indices (6 indices), forecast at 440 B including Uint16 -> Uint32 widening.
+  const shared = new ArrayBuffer(428);
+  const pos = new T.BufferAttribute(new Float32Array(shared, 0, 12), 3);        // 48 B
+  const norm = new T.BufferAttribute(new Float32Array(shared, 48, 12), 3);      // 48 B
+  const skinI = new T.BufferAttribute(new Float32Array(shared, 96, 16), 4);     // 64 B
+  const skinW = new T.BufferAttribute(new Float32Array(shared, 160, 16), 4);    // 64 B
+  const regA = new T.BufferAttribute(new Float32Array(shared, 224, 16), 4);     // 64 B
+  const regB = new T.BufferAttribute(new Float32Array(shared, 288, 16), 4);     // 64 B
+  const regC = new T.BufferAttribute(new Float32Array(shared, 352, 16), 4);     // 64 B (total 416 B)
+  const index = new T.BufferAttribute(new Uint16Array(shared, 416, 6), 1);      // 12 B (24 B widened)
+  const geo = new T.BufferGeometry();
+  geo.setAttribute('position', pos);
+  geo.setAttribute('normal', norm);
+  geo.setAttribute('aSkinIndex', skinI);
+  geo.setAttribute('aSkinWeight', skinW);
+  geo.setAttribute('aRegA', regA);
+  geo.setAttribute('aRegB', regB);
+  geo.setAttribute('aRegC', regC);
+  geo.setIndex(index);
+
+  // At cap 440 B (just enough for original forecast), binding a packed body whose replaced vertex views
+  // alias the retained index ArrayBuffer MUST NOT trim the shared 428 B store -> must refuse cleanly!
+  const ledger = createGpuLedger(440);
+  const trimmed = new WeakMap<object, string>();
+  assert.equal(ledger.reserve('asset:aliased', 440, 'char'), true);
+  ledger.own('asset:aliased', 'char', pos, norm, skinI, skinW, regA, regB, regC, index);
+  const packer = createBodyPacker(
+    (id, _bytes, { buffer, index: idx, replaced }) => reservePackedBodyBuffers(ledger, trimmed, id, buffer, idx, replaced),
+    id => ledger.release(`chimp-mesh:${id}`),
+  );
+  const mesh = new T.Mesh(geo);
+  assert.equal(packer.bind(mesh), false, 'aliased vertex+index store must refuse when packed + retained store exceed cap');
+  assert.equal(ledger.used(), 440, 'shared backing store forecast stays untouched (0 B unsafe trim)');
+  assert.equal(ledger.rows().get('asset:aliased'), 440);
+  geo.dispose();
 });

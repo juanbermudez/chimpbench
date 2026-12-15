@@ -53,7 +53,7 @@ export interface EnvPasses {
 }
 
 import * as T from 'three/webgpu';
-import { Fn, If, cameraViewMatrix, clamp, float, int, ivec2, ivec3, mix, mrt, normalWorldGeometry, output, positionWorld, select,
+import { Fn, If, cameraViewMatrix, clamp, float, int, ivec2, ivec3, mix, mrt, normalWorldGeometry, output, positionView, positionWorld, screenCoordinate, select,
   smoothstep, texture, texture3D, textureLoad, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import type { World } from '../../types';
 import { biomeEffects, createSharedUniforms, Owner, WATER_LEVEL,
@@ -71,19 +71,20 @@ export type { EnvLedger } from '../env/gpu-resources';
 import type { FeedSource } from '../env/vegetation';
 import {
   CSM_CASCADES, CSM_DEPTH_PAD, CSM_KEY_DRIFT_DEG, CSM_LIGHT_MARGIN, CSM_MAP_SMOOTH, CSM_MAX_FAR,
-  CascadeFitter, CascadeUniforms, StaticCascadeCache, cascadeVisibilityFoliage, cascadeVisibilitySingleTap, createShadowTextures,
-  createSplitPlan, createTransform, keyVisibilityNode, pcssCascade, quantizeSpan,
+  CascadeFitter, CascadeUniforms, StaticCascadeCache, cascadeVisibility, cascadeVisibilityFoliage, cascadeVisibilitySingleTap, createShadowTextures,
+  createSplitPlan, createTransform, pcssCascade, quantizeSpan,
   restoreStaticDepth, scheduleCascade, shadowTargetTotalBytes, snapTexel, texelPitch,
   type CacheInput, type CascadeStep, type CascadeTransform, type FitInput,
 } from './shadows-csm';
-import { GTAO_HEIGHT, GTAO_PHASES, GTAO_WIDTH, GtaoCompute, gtaoBytes, occlusionNode } from './gtao-compute';
+import { GTAO_HEIGHT, GTAO_PHASES, GTAO_WIDTH, GUIDE_Z_MAX, GUIDE_Z_MIN, GtaoCompute, gtaoBytes, occlusionFallback, octDecodeNode } from './gtao-compute';
 import {
-  SH_BUDGET_HIGH, SH_BUDGET_SMOOTH, ShVolumeGPU, irradianceEvaluator, irradianceEvaluatorL0, irradianceEvaluatorL1, shBytes,
+  SH_BUDGET_HIGH, SH_BUDGET_SMOOTH, ShVolumeGPU, irradianceEvaluator, irradianceEvaluatorL0, irradianceEvaluatorL0Nearest,
+  irradianceEvaluatorL1, irradianceEvaluatorL1Nearest, shBytes,
   type GridFrame, type ProbeLight, type ShSiteNodes,
 } from './gi-probes';
 import {
   CLOUD_EXTENT, CLOUD_HEIGHT, CLOUD_MAX_REDUCTION, CLOUD_SIZE, CloudSheet, FROXEL_FAR, FROXEL_NEAR,
-  FroxelFog, airEvaluator, dualPhaseNode, froxelBytes,
+  FroxelFog, dualPhaseNode, froxelBytes,
   type FogFrame, type FogSiteNodes,
 } from './froxel-fog';
 import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type EnvLightContext, type SceneOutputs, type V3 } from './tsl-env';
@@ -373,8 +374,11 @@ interface E2BridgeState {
   readonly gtaoSizeU: Node<'vec2'>;
   readonly gtaoEnabled: Node<'float'>;
   readonly dummyShAtlas: T.Storage3DTexture;
-  readonly shTextureNodes: Set<TextureSlotRef>;
-  readonly getLiveShAtlas: () => T.Texture;
+  readonly dummyShAtlasNearest: T.Storage3DTexture;
+  readonly shTextureNodesHigh: Set<TextureSlotRef>;
+  readonly shTextureNodesSmooth: Set<TextureSlotRef>;
+  readonly getLiveShAtlasHigh: () => T.Texture;
+  readonly getLiveShAtlasSmooth: () => T.Texture;
   readonly shMin: Node<'vec3'>;
   readonly shReady: Node<'float'>;
   readonly isSmoothTier: () => boolean;
@@ -387,9 +391,11 @@ function lightingBridge(e2: E2BridgeState): {
   keyVisibilitySmooth(p: Node<'vec3'>, n: Node<'vec3'>): Node<'float'>;
   keyVisibilityFast(p: Node<'vec3'>, n: Node<'vec3'>): Node<'float'>;
   irradianceFast(p: V3, worldDir: V3): V3;
+  irradianceChimp(p: V3, worldDir: V3): V3;
 } {
   const { u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
-    gtaoSizeU, gtaoEnabled, dummyShAtlas, shTextureNodes, getLiveShAtlas, shMin, shReady, isSmoothTier, isBuildingFoliage, getFog } = e2;
+    gtaoSizeU, gtaoEnabled, dummyShAtlas, dummyShAtlasNearest, shTextureNodesHigh, shTextureNodesSmooth,
+    getLiveShAtlasHigh, getLiveShAtlasSmooth, shMin, shReady, isSmoothTier, isBuildingFoliage, getFog } = e2;
   const { rig } = sky;
   const keyDir = uniform(u.uKeyDir.value);
   const keyRadiance = uniform(u.uKeyColor.value).rgb.mul(3.4);
@@ -402,24 +408,46 @@ function lightingBridge(e2: E2BridgeState): {
   // Terrain-cover shadow fallback past the last cascade split (uses uGround only, never adds uHeight).
   const coverFallback = (p: V3) =>
     smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1) as Node<'float'>;
-  const csmHigh = keyVisibilityNode(
-    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, keyDir, false, () => float(1), coverFallback);
-  const csmFoliage = (p: V3, n: V3) => cascadeVisibilityFoliage(
-    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback);
-  const csmSmooth = keyVisibilityNode(
-    [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, keyDir, true, () => float(1), coverFallback);
-
-  // Dynamic half-res bounds allow GTAO upsampling to track reduced internal resolutions cleanly.
-  const gtaoProxy = {
-    width: gtaoSizeU.x, height: gtaoSizeU.y, result: gtaoResultSlot, raw: gtaoRawSlot,
-  } as unknown as GtaoCompute;
+  const csmHigh = (p: V3, n: V3) => cascadeVisibility(
+    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, false, coverFallback, true, true);
+  const csmFoliageHigh = (p: V3, n: V3) => cascadeVisibilityFoliage(
+    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, false, 2, false);
+  const csmFoliageSmooth = (p: V3, n: V3) => cascadeVisibilityFoliage(
+    [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, true, 1, false);
+  const csmActorHigh = (p: V3, n: V3) => cascadeVisibilityFoliage(
+    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, false, 2, true);
+  const csmSmooth = (p: V3, n: V3) => cascadeVisibility(
+    [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, true, coverFallback, true, true);
 
   const iclamp = (x: Node<'int'>, lo: Node<'int'> | number, hi: Node<'int'> | number) =>
     (clamp as unknown as (a: Node<'int'>, b: unknown, c: unknown) => Node<'int'>)(x, lo, hi);
   const FROXEL_LOG_RATIO = Math.log(FROXEL_FAR / FROXEL_NEAR);
+  const GUIDE_LOG = Math.log2(GUIDE_Z_MAX / GUIDE_Z_MIN);
 
-  // Single-load cloud transmittance (0 samplers) on the 11.25 m/texel seamless 256^2 cloud sheet.
-  const cloudFast = (p: V3): Node<'float'> => Fn(() => {
+  // Fast 1-tap nearest guide-validated GTAO upsample (defined once as a reusable WGSL Fn — zero per-material StackNode nesting).
+  const gtaoFastFn = Fn(() => {
+    const out = vec4(0.5, 0.5, 1, 1).toVar();
+    If(gtaoEnabled.greaterThan(0.5), () => {
+      const hp = ivec2(screenCoordinate.mul(0.5).floor()).toVar();
+      const maxXy = ivec2(int(gtaoSizeU.x).sub(1), int(gtaoSizeU.y).sub(1));
+      const q = ivec2(iclamp(hp.x, 0, maxXy.x), iclamp(hp.y, 0, maxXy.y)).toVar();
+      const guide = textureLoad(gtaoRawSlot as unknown as T.Texture, q, int(0)).toVar();
+      const code = guide.x.mul(255).round().mul(256).add(guide.y.mul(255).round()).toVar();
+      const vz = positionView.z.negate().toVar();
+      const zs = select(code.lessThan(0.5), float(0), float(GUIDE_Z_MIN).mul(code.sub(1).div(65534).mul(GUIDE_LOG).exp2()));
+      const tol = vz.mul(0.025).max(0.03);
+      const ok = code.greaterThan(0.5).and(zs.sub(vz).abs().lessThanEqual(tol))
+        .and(octDecodeNode(guide.zw).dot(normalWorldGeometry).greaterThanEqual(0.75));
+      const s = textureLoad(gtaoResultSlot as unknown as T.Texture, q, int(0));
+      out.assign(select(ok, s, occlusionFallback(normalWorldGeometry)));
+    }).Else(() => {
+      out.assign(occlusionFallback(normalWorldGeometry));
+    });
+    return out;
+  });
+
+  // Single-load cloud transmittance (reusable parameterized WGSL Fn, 0 samplers).
+  const cloudFastFn = Fn(([p]: [V3]) => {
     const key = cloudSheet.keyDir;
     const t = float(CLOUD_HEIGHT).sub(p.y).max(0).div(key.y.max(0.1));
     const off = key.xz.mul(t), l = off.length();
@@ -431,43 +459,57 @@ function lightingBridge(e2: E2BridgeState): {
     const amt = cloudSheet.params.x;
     const cc = smoothstep(amt.oneMinus().sub(0.15), amt.oneMinus().add(0.15), n.mul(km));
     return cc.mul(cloudSheet.params.y.clamp(0, 1)).mul(-CLOUD_MAX_REDUCTION).add(1);
-  })() as Node<'float'>;
+  });
 
-  // 2-tap Z-interpolated froxel lookup (0 samplers, 4x fewer 3D texture loads than 8-tap manual trilinear).
+  // 2-tap Z-linear IGN-jittered froxel lookup (cached once per FroxelFog as a reusable WGSL Fn).
+  const airFastCache = new WeakMap<FroxelFog, (p: V3) => Node<'vec4'>>();
   const airFast = (fog: FroxelFog, p: V3): Node<'vec4'> => {
-    const [w, h, d] = fog.dims, fu = fog.uniforms, vol = fog.integrated;
-    return Fn(() => {
-      const pv = fu.view.mul(vec4(p, 1)).xyz.toVar();
-      const z = pv.z.negate().max(FROXEL_NEAR).toVar();
-      const clip = fu.projection.mul(vec4(pv, 1));
-      const ndc = clip.xy.div(clip.w.max(1e-5));
-      const xy = ivec2(vec2(ndc.x.mul(0.5).add(0.5).mul(w), ndc.y.mul(-0.5).add(0.5).mul(h)).floor()).toVar();
-      const cx = iclamp(xy.x, 0, int(w - 1)), cy = iclamp(xy.y, 0, int(h - 1));
-      const kz = z.div(FROXEL_NEAR).log().div(FROXEL_LOG_RATIO).mul(d).min(d).sub(1).toVar();
-      const k0 = int(kz.floor()).toVar();
-      const fz = kz.sub(kz.floor());
-      const v0 = select(k0.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k0, 0, int(d - 1)))));
-      const k1 = k0.add(1);
-      const v1 = select(k1.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k1, 0, int(d - 1)))));
-      const v = mix(v0, v1, fz).toVar();
-      const far = z.sub(FROXEL_FAR).max(0).mul(p.distance(fu.cameraPosition).div(z));
-      const sigma = fu.tail.x.max(1e-6), mu = p.sub(fu.cameraPosition).normalize().dot(fu.keyDir);
-      const src = fu.ambient.add(fu.keyRadiance.mul(dualPhaseNode(mu))).mul(sigma.mul(0.91));
-      const t = sigma.mul(far).negate().exp();
-      const S = v.rgb.add(src.mul(v.a).mul(t.oneMinus()).div(sigma));
-      const Tr = v.a.mul(t);
-      return vec4(S, Tr.oneMinus());
-    })() as Node<'vec4'>;
+    let fn = airFastCache.get(fog);
+    if (!fn) {
+      const [w, h, d] = fog.dims, fu = fog.uniforms, vol = fog.integrated;
+      const compiled = Fn(([pos]: [V3]) => {
+        const pv = fu.view.mul(vec4(pos, 1)).xyz.toVar();
+        const z = pv.z.negate().max(FROXEL_NEAR).toVar();
+        const clip = fu.projection.mul(vec4(pv, 1));
+        const ndc = clip.xy.div(clip.w.max(1e-5));
+        const jx = screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715)).fract().mul(52.9829189).fract();
+        const jy = screenCoordinate.x.mul(0.03171056).add(screenCoordinate.y.mul(0.07133715)).fract().mul(52.9829189).fract();
+        const xy = ivec2(vec2(ndc.x.mul(0.5).add(0.5).mul(w), ndc.y.mul(-0.5).add(0.5).mul(h)).add(vec2(jx, jy).sub(0.5)).floor()).toVar();
+        const cx = iclamp(xy.x, 0, int(w - 1)), cy = iclamp(xy.y, 0, int(h - 1));
+        const kz = z.div(FROXEL_NEAR).log().div(FROXEL_LOG_RATIO).mul(d).min(d).sub(1).toVar();
+        const k0 = int(kz.floor()).toVar();
+        const fz = kz.sub(kz.floor());
+        const v0 = select(k0.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k0, 0, int(d - 1)))));
+        const k1 = k0.add(1);
+        const v1 = select(k1.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k1, 0, int(d - 1)))));
+        const v = mix(v0, v1, fz).toVar();
+        const far = z.sub(FROXEL_FAR).max(0).mul(pos.distance(fu.cameraPosition).div(z));
+        const sigma = fu.tail.x.max(1e-6), mu = pos.sub(fu.cameraPosition).normalize().dot(fu.keyDir);
+        const src = fu.ambient.add(fu.keyRadiance.mul(dualPhaseNode(mu))).mul(sigma.mul(0.91));
+        const t = sigma.mul(far).negate().exp();
+        const S = v.rgb.add(src.mul(v.a).mul(t.oneMinus()).div(sigma));
+        const Tr = v.a.mul(t);
+        return vec4(S, Tr.oneMinus());
+      });
+      fn = (pos: V3) => compiled(pos) as Node<'vec4'>;
+      airFastCache.set(fog, fn);
+    }
+    return fn(p);
   };
 
   const skyIrradiance = (d: V3) => mix(ground, top, d.y.mul(.5).add(.5)) as V3;
   const shEvalL2 = irradianceEvaluator(dummyShAtlas, shMin, skyIrradiance);
   const shEvalL1 = irradianceEvaluatorL1(dummyShAtlas, shMin, skyIrradiance);
   const shEvalL0 = irradianceEvaluatorL0(dummyShAtlas, shMin, skyIrradiance);
+  const shEvalL1Smooth = irradianceEvaluatorL1Nearest(dummyShAtlasNearest, shMin, skyIrradiance);
+  const shEvalL0Smooth = irradianceEvaluatorL0Nearest(dummyShAtlasNearest, shMin, skyIrradiance);
   // Capture all evaluators' shared base Texture3DNodes immediately so live atlas updates propagate before any build.
-  collectShTextureNodes(shEvalL2(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
-  collectShTextureNodes(shEvalL1(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
-  collectShTextureNodes(shEvalL0(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+  // Smooth binds a NearestFilter atlas so WGSLNodeBuilder emits 0 SH samplers (keeping Smooth <= 5 with active CubeUV PMREM).
+  collectShTextureNodes(shEvalL2(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlasHigh(), shTextureNodesHigh);
+  collectShTextureNodes(shEvalL1(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlasHigh(), shTextureNodesHigh);
+  collectShTextureNodes(shEvalL0(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlasHigh(), shTextureNodesHigh);
+  collectShTextureNodes(shEvalL1Smooth(vec3(0), vec3(0, 1, 0)), dummyShAtlasNearest, getLiveShAtlasSmooth(), shTextureNodesSmooth);
+  collectShTextureNodes(shEvalL0Smooth(vec3(0), vec3(0, 1, 0)), dummyShAtlasNearest, getLiveShAtlasSmooth(), shTextureNodesSmooth);
 
   const orthoAir = (p: V3) => {
     const depth = cameraViewMatrix.mul(vec4(p, 1)).z.negate().sub(params.floor()).max(0);
@@ -475,27 +517,47 @@ function lightingBridge(e2: E2BridgeState): {
     return vec4(fogColorU.mul(a), a);
   };
 
-  const evaluateKeyVis = (p: V3, n: V3, getCsm: () => (pos: V3, norm: V3) => Node<'float'>): Node<'float'> => Fn(() => {
+  // Pre-build one reusable parameterized WGSL Fn per visibility variant so Three r186 emits a 1-line WGSL call
+  // instead of re-expanding 400+ nested StackNodes inside setupLighting (eliminates 50+ ms compileAsync stalls).
+  const makeKeyVisFn = (csm: (pos: V3, norm: V3) => Node<'float'>) => Fn(([p, n]: [V3, V3]) => {
     const vis = float(1).toVar();
     const sv = scalar(u.uShadowVis).toVar();
-    // Single flat If/ElseIf avoids nested StackNode hash multiplication inside WGSLNodeBuilder.
     If(sv.greaterThan(1e-4).and(shadowReady.greaterThan(.5)), () => {
-      vis.assign(mix(float(1), getCsm()(p, n), sv));
+      vis.assign(mix(float(1), csm(p, n), sv));
     }).ElseIf(sv.greaterThan(1e-4), () => {
       vis.assign(mix(float(1), coverFallback(p), sv));
     });
-    If(scalar(u.uCloudAmt).greaterThan(1e-4), () => {
-      vis.mulAssign(cloudFast(p));
+    If(vis.greaterThan(0.001).and(scalar(u.uCloudAmt).greaterThan(1e-4)), () => {
+      vis.mulAssign(cloudFastFn(p));
     });
     return vis;
-  })() as Node<'float'>;
+  });
+  const keyVisHighFn = makeKeyVisFn(csmHigh);
+  const keyVisSmoothFn = makeKeyVisFn(csmSmooth);
+  const keyVisFoliageHighFn = makeKeyVisFn(csmFoliageHigh);
+  const keyVisFoliageSmoothFn = makeKeyVisFn(csmFoliageSmooth);
+  const keyVisActorHighFn = makeKeyVisFn(csmActorHigh);
 
-  const keyVisibilitySmooth = (p: V3, n: V3): Node<'float'> => evaluateKeyVis(p, n, () => csmSmooth);
-  const keyVisibilityFast = (p: V3, n: V3): Node<'float'> => evaluateKeyVis(p, n, () => isSmoothTier() ? csmSmooth : csmFoliage);
+  const keyVisibilitySmooth = (p: V3, n: V3): Node<'float'> => keyVisSmoothFn(p, n) as Node<'float'>;
+  const keyVisibilityFast = (p: V3, n: V3): Node<'float'> => Fn(() =>
+    (isSmoothTier() ? keyVisSmoothFn(p, n) : keyVisActorHighFn(p, n)))() as Node<'float'>;
 
   const irradianceFast = (p: V3, worldDir: V3): V3 => {
-    const evaluated = (isBuildingFoliage() ? shEvalL0 : shEvalL1)(p, worldDir);
-    collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+    const smoothNow = isSmoothTier();
+    const foliage = isBuildingFoliage();
+    // Smooth uses 1-load samplerless L0 (0 samplers, 1 cache line); High uses 1-fetch L0 on foliage and 3-fetch L1 on opaque.
+    const evaluated = (smoothNow
+      ? shEvalL0Smooth
+      : (foliage ? shEvalL0 : shEvalL1))(p, worldDir);
+    if (smoothNow) collectShTextureNodes(evaluated, dummyShAtlasNearest, getLiveShAtlasSmooth(), shTextureNodesSmooth);
+    else collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlasHigh(), shTextureNodesHigh);
+    return mix(skyIrradiance(worldDir), evaluated, shReady) as V3;
+  };
+  const irradianceChimp = (p: V3, worldDir: V3): V3 => {
+    const smoothNow = isSmoothTier();
+    const evaluated = (smoothNow ? shEvalL0Smooth : shEvalL1)(p, worldDir);
+    if (smoothNow) collectShTextureNodes(evaluated, dummyShAtlasNearest, getLiveShAtlasSmooth(), shTextureNodesSmooth);
+    else collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlasHigh(), shTextureNodesHigh);
     return mix(skyIrradiance(worldDir), evaluated, shReady) as V3;
   };
 
@@ -504,16 +566,20 @@ function lightingBridge(e2: E2BridgeState): {
     keyVisibility(p, n) {
       // Defer tier selection to WGSL build time so prewarmed windows prepared before setTier() bind the active tier.
       const foliage = isBuildingFoliage();
-      return evaluateKeyVis(p, n, () => isSmoothTier() ? csmSmooth : foliage ? csmFoliage : csmHigh);
+      return Fn(() => (isSmoothTier()
+        ? (foliage ? keyVisFoliageSmoothFn(p, n) : keyVisSmoothFn(p, n))
+        : (foliage ? keyVisFoliageHighFn(p, n) : keyVisHighFn(p, n))))() as Node<'float'>;
     },
     occlusion() {
-      // Foliage cards are excluded from the opaque prepass and already carry per-crown shell AO; skip 8-load GTAO upsample.
+      // Smooth and foliage cards carry per-crown shell AO and skip GTAO; High opaque uses 1-tap guide-checked GTAO.
       const foliage = isBuildingFoliage();
-      return Fn(() => occlusionNode(isSmoothTier() || foliage ? null : gtaoProxy, normalWorldGeometry, gtaoEnabled))() as Node<'vec4'>;
+      return (isSmoothTier() || foliage ? vec4(0.5, 0.5, 1, 1) : gtaoFastFn()) as Node<'vec4'>;
     },
     irradiance(p, worldDir) {
-      const evaluated = (isSmoothTier() ? shEvalL1 : shEvalL2)(p, worldDir);
-      collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+      const smoothNow = isSmoothTier();
+      const evaluated = (smoothNow ? shEvalL1Smooth : shEvalL2)(p, worldDir);
+      if (smoothNow) collectShTextureNodes(evaluated, dummyShAtlasNearest, getLiveShAtlasSmooth(), shTextureNodesSmooth);
+      else collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlasHigh(), shTextureNodesHigh);
       return mix(skyIrradiance(worldDir), evaluated, shReady) as V3;
     },
     reflection(r, roughness) {
@@ -523,7 +589,6 @@ function lightingBridge(e2: E2BridgeState): {
       return mix(ground, top, r.y.mul(.5).add(.5)).add(keyRadiance.mul(glint).mul(r0.oneMinus()));
     },
     air(p) {
-      const foliage = isBuildingFoliage();
       return Fn(() => {
         const activeFog = getFog();
         if (!activeFog) return orthoAir(p);
@@ -532,7 +597,7 @@ function lightingBridge(e2: E2BridgeState): {
           const dist = p.sub(activeFog.uniforms.cameraPosition).length();
           // Clearance zeroes extinction inside 15 m, so froxel in-scatter is identically 0 inside 12.5 m (including trilinear neighbors).
           If(activeFog.uniforms.air.w.lessThan(.5).or(dist.greaterThan(12.5)), () => {
-            out.assign(foliage ? airFast(activeFog, p) : airEvaluator(activeFog)(p));
+            out.assign(airFast(activeFog, p));
           });
         }).Else(() => {
           out.assign(orthoAir(p));
@@ -541,15 +606,17 @@ function lightingBridge(e2: E2BridgeState): {
       })() as Node<'vec4'>;
     },
   };
-  return { bridge, keyVisibilitySmooth, keyVisibilityFast, irradianceFast };
+  return { bridge, keyVisibilitySmooth, keyVisibilityFast, irradianceFast, irradianceChimp };
 }
 
 export interface MountedEnvironment extends EnvPasses {
   readonly view: EnvView;
   readonly overview?: Overview;
   readonly sky: ReturnType<typeof createWebGPUSky>;
-  /** 4-tap IGN Vogel PCF across active cascades (0 blocker search) for high-overdraw actors/foliage. */
+  /** Fast IGN-rotated PCF across active cascades (0 blocker search, backface-skipped) for actors. */
   keyVisibilityFast(p: Node<'vec3'>, n: Node<'vec3'>): Node<'float'>;
+  /** Fast SH irradiance for hero/crowd actors (3-slab L1 High / 1-load samplerless L0 Smooth). */
+  irradianceChimp(p: V3, worldDir: V3): V3;
   /** Prebound, so the actor emitter always targets the active window. */
   ripple(x: number,z: number,strength: number): void;
   /** Binds a detached window's materials, so the scene can compile them before mount(). Idempotent. */
@@ -597,6 +664,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   dummyShAtlas.name = 'sh-dummy'; dummyShAtlas.type = T.HalfFloatType; dummyShAtlas.format = T.RGBAFormat;
   dummyShAtlas.minFilter = dummyShAtlas.magFilter = T.LinearFilter; dummyShAtlas.generateMipmaps = false;
   dummyShAtlas.wrapS = dummyShAtlas.wrapT = dummyShAtlas.wrapR = T.ClampToEdgeWrapping;
+  const dummyShAtlasNearest = owner.own(new T.Storage3DTexture(1, 1, 1));
+  dummyShAtlasNearest.name = 'sh-dummy-nearest'; dummyShAtlasNearest.type = T.HalfFloatType; dummyShAtlasNearest.format = T.RGBAFormat;
+  dummyShAtlasNearest.minFilter = dummyShAtlasNearest.magFilter = T.NearestFilter; dummyShAtlasNearest.generateMipmaps = false;
+  dummyShAtlasNearest.wrapS = dummyShAtlasNearest.wrapT = dummyShAtlasNearest.wrapR = T.ClampToEdgeWrapping;
 
   const sky = createWebGPUSky(scene,u,owner,rows,cloudSheet,true), { rig } = sky;
 
@@ -739,11 +810,26 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let sh: ShVolumeGPU | null = null;
   let shTier: 'none' | 'smooth' | 'high' = 'none';
   let shRowName = 'env:sh-gi';
-  let liveShAtlas: T.Texture = dummyShAtlas;
-  const shTextureNodes = new Set<TextureSlotRef>();
-  function syncShAtlas(next: T.Texture) {
-    liveShAtlas = next;
-    for (const slot of shTextureNodes) slot.value = next;
+  let liveShAtlasHigh: T.Texture = dummyShAtlas;
+  let liveShAtlasSmooth: T.Texture = dummyShAtlasNearest;
+  const shTextureNodesHigh = new Set<TextureSlotRef>();
+  const shTextureNodesSmooth = new Set<TextureSlotRef>();
+  const deletedShScratch = new WeakSet<object>();
+  let lastShGpu: { _attributes?: { delete?(attr: unknown): void } } | null = null;
+  function syncShAtlases(smoothAtlas: T.Texture, highAtlas: T.Texture) {
+    liveShAtlasSmooth = smoothAtlas;
+    liveShAtlasHigh = highAtlas;
+    for (const slot of shTextureNodesSmooth) slot.value = smoothAtlas;
+    for (const slot of shTextureNodesHigh) slot.value = highAtlas;
+  }
+  function destroyShVolume(vol: ShVolumeGPU | null) {
+    if (!vol) return;
+    const scratchAttr = (vol.scratch as unknown as { value?: object }).value;
+    if (scratchAttr && !deletedShScratch.has(scratchAttr)) {
+      deletedShScratch.add(scratchAttr);
+      lastShGpu?._attributes?.delete?.(scratchAttr);
+    }
+    vol.dispose();
   }
   const shMin = uniform(new T.Vector3());
   const shReady = uniform(0);
@@ -776,10 +862,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   };
 
   let buildingFoliage = false;
-  const { bridge: light, keyVisibilitySmooth, keyVisibilityFast, irradianceFast } = lightingBridge({
+  const { bridge: light, keyVisibilitySmooth, keyVisibilityFast, irradianceFast, irradianceChimp } = lightingBridge({
     u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
-    gtaoSizeU, gtaoEnabled, dummyShAtlas, shTextureNodes,
-    getLiveShAtlas: () => liveShAtlas,
+    gtaoSizeU, gtaoEnabled, dummyShAtlas, dummyShAtlasNearest, shTextureNodesHigh, shTextureNodesSmooth,
+    getLiveShAtlasHigh: () => liveShAtlasHigh,
+    getLiveShAtlasSmooth: () => liveShAtlasSmooth,
     shMin, shReady,
     isSmoothTier: () => tierSmooth,
     isBuildingFoliage: () => buildingFoliage,
@@ -917,21 +1004,23 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     gtaoRowName = 'env:gtao';
   }
   function allocateSh(smoothMode: boolean, rowName = 'env:sh-gi') {
-    sh?.dispose();
-    sh = new ShVolumeGPU(shSites, smoothMode ? SH_BUDGET_SMOOTH : SH_BUDGET_HIGH);
+    destroyShVolume(sh);
+    sh = new ShVolumeGPU(shSites, smoothMode ? SH_BUDGET_SMOOTH : SH_BUDGET_HIGH, smoothMode);
     shTier = smoothMode ? 'smooth' : 'high';
     shRowName = rowName;
     shReady.value = 0;
-    syncShAtlas(sh.atlas);
-    options.ledger?.own?.(rowName, 'env', sh.atlas);
+    syncShAtlases(smoothMode ? sh.atlas : dummyShAtlasNearest, smoothMode ? dummyShAtlas : sh.atlas);
+    const scratchAttr = (sh.scratch as unknown as { value?: object }).value;
+    if (scratchAttr) options.ledger?.own?.(rowName, 'env', sh.atlas, scratchAttr);
+    else options.ledger?.own?.(rowName, 'env', sh.atlas);
   }
   function disposeSh() {
     if (!sh) return;
-    sh.dispose();
+    destroyShVolume(sh);
     sh = null;
     shTier = 'none';
     shReady.value = 0;
-    syncShAtlas(dummyShAtlas);
+    syncShAtlases(dummyShAtlasNearest, dummyShAtlas);
     releaseRow(shRowName);
     shRowName = 'env:sh-gi';
   }
@@ -1599,7 +1688,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
   }
   return {
-    view, sky, light, keyVisibilityFast, overview, setTier, retireHigh,
+    view, sky, light, keyVisibilityFast, irradianceChimp, overview, setTier, retireHigh,
     windowGpuBytes: win => describeWindow(win).inventory.bytes,
     claimWindow(win,row) {
       const cost = describeWindow(win);
@@ -2002,6 +2091,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         }
 
         if (sh && typeof (gpu as { compute?: unknown } | null)?.compute === 'function') {
+          lastShGpu = gpu as unknown as { _attributes?: { delete?(attr: unknown): void } };
           rGpu?.setRenderTarget?.(null);
           rGpu?.setMRT?.(null);
           gridFrame.originX = frame.win.origin[0];

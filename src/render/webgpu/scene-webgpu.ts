@@ -47,7 +47,7 @@ import { createEnvPasses, createEnvUniforms, type EnvView, type LightBridge, typ
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createGpuLog, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
 import { tapDevice, type GpuTap } from './gpu-tap';
-import { LEDGER_CAP, createGpuLedger, type LedgerScope } from './ledger';
+import { LEDGER_CAP, createGpuLedger, type GpuLedger, type LedgerScope } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
@@ -245,6 +245,37 @@ export function withJitteredProjection<R>(
     camera.projectionMatrix.copy(savedProjection);
     camera.projectionMatrixInverse.copy(savedInverse);
   }
+}
+
+/**
+ * Reserves a packed body mesh's GPU buffers in `ledger`, first trimming any non-resident replaced asset
+ * backing stores that are NOT shared with the retained `index` buffer so `live <= used <= cap` holds
+ * unconditionally (including adversarial aliased vertex+index ArrayBuffers).
+ */
+export function reservePackedBodyBuffers(
+  ledger: Pick<GpuLedger, 'rowOf' | 'rows' | 'resident' | 'trim' | 'reserve' | 'own'>,
+  trimmed: WeakMap<object, string>,
+  id: number,
+  buffer: T.InterleavedBuffer,
+  index: T.BufferAttribute | null,
+  replaced: readonly (T.BufferAttribute | T.InterleavedBufferAttribute)[],
+): boolean {
+  const forecast = (object: object) => { const r = ledger.rowOf(object); return !!r && ledger.rows().has(r.name); };
+  const row = `chimp-mesh:${id}`, mine = index && !forecast(index) ? [buffer, index] : [buffer];
+  const needed = mine.reduce((sum, held) => sum + attributeBytes(held), 0);
+  const retainedBuffer = index ? (index.array as ArrayBufferView).buffer : null;
+  const seen = new Set<ArrayBufferLike>();
+  for (const source of replaced) {
+    const held = (source as T.InterleavedBufferAttribute).isInterleavedBufferAttribute ? (source as T.InterleavedBufferAttribute).data : source as T.BufferAttribute;
+    const from = ledger.rowOf(held), bytes = (held.array as ArrayBufferView).buffer;
+    if (!from || from.name === row || bytes === retainedBuffer || trimmed.get(bytes) === from.name || ledger.resident(held) || seen.has(bytes)) continue;
+    seen.add(bytes);
+    trimmed.set(bytes, from.name);
+    ledger.trim(from.name, bytes.byteLength);
+  }
+  if (!ledger.reserve(row, needed, 'char')) return false;
+  ledger.own(row, 'char', ...mine);
+  return true;
 }
 
 /** Maximum legacy ripple strength forwarded to real E2 passes (drinking = 0.5; wading = 0.8 goes via poses.water). */
@@ -564,34 +595,19 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     ledger.own('bone-rows-previous', 'char', previous);
     // One set of body materials per tier; Smooth's is built the first time that tier is drawn.
     // Actors are excluded from the opaque GTAO prepass and carry per-pixel baked cavity/fur AO in regB.w;
-    // skip wasted background-depth GTAO reads and use 3-cascade 4-tap IGN Vogel PCF while preserving L2 SH on High.
+    // skip wasted background-depth GTAO reads and use fast 2-tap IGN PCF + L1/L0 SH.
     const chimpLight: LightBridge = real ? {
       ...passes.light,
       occlusion: () => vec4(0.5, 0.5, 1, 1),
       keyVisibility: (p, n) => real.keyVisibilityFast(p, n),
+      irradiance: (p, d) => real.irradianceChimp(p, d),
     } : passes.light;
     const chimpSets: { high: ChimpMaterials | null; smooth: ChimpMaterials | null } = { high: null, smooth: null };
     const chimpSet = () => chimpSets[smooth ? 'smooth' : 'high'] ??= owner.own(createChimpMaterials(bones, previous, chimpLight, look.look, look.xray, smooth));
-    const packer = createBodyPacker((id, _bytes, { buffer, index, replaced }) => {
-      // The packed buffer is new; the index may be an asset's, which the asset's row has forecast already.
-      const row = `chimp-mesh:${id}`, mine = index && !forecast(index) ? [buffer, index] : [buffer];
-      const needed = mine.reduce((sum, held) => sum + attributeBytes(held), 0);
-      // What the packed buffer stands in for is already detached from the geometry by packBody() and will never be
-      // uploaded. Trim non-resident replaced asset forecasts BEFORE reserving the packed row so raw + packed vertex
-      // buffers are never double-charged simultaneously (preserving live <= used <= cap on every frame).
-      const seen = new Set<ArrayBufferLike>();
-      for (const source of replaced) {
-        const held = (source as T.InterleavedBufferAttribute).isInterleavedBufferAttribute ? (source as T.InterleavedBufferAttribute).data : source as T.BufferAttribute;
-        const from = ledger.rowOf(held), bytes = (held.array as ArrayBufferView).buffer;
-        if (!from || from.name === row || trimmed.get(bytes) === from.name || ledger.resident(held) || seen.has(bytes)) continue;
-        seen.add(bytes);
-        trimmed.set(bytes, from.name);
-        ledger.trim(from.name, bytes.byteLength);
-      }
-      if (!ledger.reserve(row, needed, 'char')) return false;
-      ledger.own(row, 'char', ...mine);
-      return true;
-    }, id => ledger.release(`chimp-mesh:${id}`));
+    const packer = createBodyPacker(
+      (id, _bytes, { buffer, index, replaced }) => reservePackedBodyBuffers(ledger, trimmed, id, buffer, index, replaced),
+      id => ledger.release(`chimp-mesh:${id}`),
+    );
     // Everything else the layer draws: props, nests, remains, colobus and the overlays. The key light's shadow camera
     // draws layer 1, the stand-in's and the real passes' alike.
     const aux = createAuxActors(actors, passes.light, 1, (bytes, objects) => {
@@ -850,12 +866,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
       // Compiles the new window's unique forward materials one leaf object per macrotask while still detached,
-      // avoiding multi-shader RunMicrotasks stalls (> 18 ms) during Field swaps.
+      // yielding 4 ms between leaves so Chrome never coalesces shader compiles with rAF into > 25 ms tasks.
       (next, cancelled) => warmRoots(
         collectWarmTargets<T.Object3D>([next.terrain.group, next.vegetation.group, next.water.mesh]),
         leaf => renderer!.compileAsync(leaf, rig.camera, scene),
         cancelled,
-        () => new Promise<void>(resolve => { setTimeout(resolve, 0); }),
+        () => new Promise<void>(resolve => { setTimeout(resolve, 4); }),
       ),
       ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: claimWindow,
         discard: disposeWindow, vacate: vacateWindow }) : null;
@@ -1025,9 +1041,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         p.phase = phase; p.reset = reset;
         // One serial advances the node clock once; three's own animation loop is stopped.
         clock!.update();
-        // Submit shadows + lighting together as Submit #1 so the GPU starts shadow/compute immediately while
-        // the CPU encodes the forward pass, then gather forward scene + post chain into Submit #2 so post
-        // timestamps stay clean and unstretched.
+        // Keep the entire frame (shadows + lighting + forward scene + post chain) in one queue submission
+        // so the GPU never sits idle waiting for CPU scene encoding between passes.
         gathering = submitNow !== null;
         try {
           passes.shadows(gpu, envFrame, drawCasters);
@@ -1037,9 +1052,6 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
           gpu.setRenderTarget(sceneRT);
           gpu.setMRT(null);
           try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
-        } finally { submitFrame(); }
-        gathering = submitNow !== null;
-        try {
           gpu.render(scene, camera);
           passes.afterOpaque(gpu, envFrame, targets);
           camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);

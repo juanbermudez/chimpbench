@@ -824,19 +824,17 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         if (smoothTier) {
           shIrr = fastIrr(p,n);
         } else if (o.foliage) {
-          const front = fastIrr(p,n);
-          const back = fastIrr(p,n.negate());
-          const up = fastIrr(p,vec3(0,1,0));
-          shIrr = front.mul(.72).add(back.mul(.18)).add(up.mul(.10));
+          // L0/L1 SH + hemisphere sky are linear in direction: 0.72*n + 0.18*(-n) + 0.10*up = 0.54*n + (0, 0.10, 0).
+          shIrr = fastIrr(p,n.mul(.54).add(vec3(0,.10,0)));
         } else {
-          shIrr = envLight.bridge.irradiance(p,octDecodeNode(occ.xy));
+          shIrr = fastIrr(p,octDecodeNode(occ.xy));
         }
         const shDiffuse = diffuseColor.rgb.mul(shIrr.div(Math.PI)).add(canopyBounce.mul(.85));
         l.indirectDiffuse.assign(mix(wave1Indirect,shDiffuse,envLight.shReady));
       } else {
         l.indirectDiffuse.assign(wave1Indirect);
       }
-      if (!o.overview) {
+      if (!o.overview && !smoothTier && !o.foliage) {
         l.indirectDiffuse.mulAssign(multiBounceNode(indirectVis,diffuseColor.rgb));
         const nDotV = positionViewDirection.dot(tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1))).clamp(0,1);
         l.indirectSpecular.mulAssign(specularOcclusionNode(nDotV,indirectVis,roughness));
@@ -953,12 +951,33 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
           const reflected = strategy.reflection.mul(skyVis).mul(v.y.mul(.3).add(.7));
           const specular = direct.mul(.012).add(reflected);
           result.assign(diffuseColor.rgb.mul(ambient.add(direct)).add(specular).add(o.foliage ? baseOverlay : baseGlow));
-        }).Else(()=>{
-          const physical = lit(builder) as V3;
+        });
+        If(eye.notEqual(1),()=>{
+          let physical: V3;
+          if (envLight && o.foliage) {
+            const setFoliage = (envLight as { setBuildingFoliage?: (on: boolean) => boolean }).setBuildingFoliage;
+            const fastIrr = (envLight as { irradianceFast?: (pos: V3, dir: V3) => V3 }).irradianceFast ?? envLight.bridge.irradiance;
+            const prev = setFoliage ? setFoliage(true) : false;
+            let kVis: F, shIrr: V3;
+            try {
+              kVis = (o.cloud ? envLight.bridge.keyVisibility(p, n) : float(1)).toVar();
+              shIrr = fastIrr(p, n.mul(.54).add(vec3(0, .10, 0)));
+            } finally { if (setFoliage) setFoliage(prev); }
+            const cBounce = o.forestAO ? diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint) : vec3(0);
+            const fallbackHemi = mix(strategy.floor, strategy.sky, n.y.mul(.5).add(.5));
+            const fallbackInd = o.forestAO ? diffuseColor.rgb.mul(fallbackHemi).mul(sky).add(cBounce) : diffuseColor.rgb.mul(fallbackHemi);
+            const shInd = diffuseColor.rgb.mul(shIrr.div(Math.PI)).add(cBounce.mul(.85));
+            const indDiff = mix(fallbackInd, shInd, envLight.shReady).add(diffuseColor.rgb.mul(fill)).mul(shell);
+            const sunNdotL = n.dot(uniform(u.uKeyDir.value)).max(0).mul(3.4 / Math.PI);
+            const dirDiff = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(sunNdotL).mul(kVis).mul(shell.mul(.45).add(.55));
+            const leafVis = select(uniform(u.uBiome.value).x.greaterThan(.5), leafTransBase.mul(kVis), leafPlainBase);
+            const skyVis = o.forestAO ? sky.mul(sky) : float(1);
+            const spec = strategy.reflection.mul(skyVis).mul(n.y.mul(.3).add(.7));
+            physical = indDiff.add(dirDiff).add(leafVis).add(leafGlint).add(spec).add(baseOverlay);
+          } else {
+            physical = lit(builder) as V3;
+          }
           if (crownCard) {
-            // Resolve the sub-pixel sun/shade mix toward the whole crown
-            // as individual leaves disappear. An upward ray sees more sky
-            // through the gaps. Keep the species colour and the live sky.
             const ray = p.sub(cameraPosition);
             const gaps = smoothstep(-.1,.25,ray.normalize().y);
             const cluster = strategy.sky.mul(vec3(.085,.13,.055)).mul(gaps.add(1));

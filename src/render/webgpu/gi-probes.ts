@@ -405,12 +405,12 @@ export class ShVolumeGPU {
   private epoch = -1;
   private regime = -1;
 
-  constructor(readonly sites: ShSiteNodes, readonly budget = SH_BUDGET_HIGH) {
+  constructor(readonly sites: ShSiteNodes, readonly budget = SH_BUDGET_HIGH, nearest = false) {
     if (SH_PROBES % budget) throw Error('SH budget must divide the probe count');
     this.visits = new Float64Array(SH_PROBES / budget).fill(-Infinity);
     const a = this.atlas = new T.Storage3DTexture(SH_NX, SH_NY, SH_ATLAS_DEPTH);
     a.name = 'sh-atlas'; a.type = T.HalfFloatType; a.format = T.RGBAFormat;
-    a.minFilter = a.magFilter = T.LinearFilter; a.generateMipmaps = false;
+    a.minFilter = a.magFilter = nearest ? T.NearestFilter : T.LinearFilter; a.generateMipmaps = false;
     a.wrapS = a.wrapT = a.wrapR = T.ClampToEdgeWrapping;
     this.scratch = instancedArray(budget * SH_SLABS, 'vec4') as unknown as T.StorageBufferNode<'vec4'>;
     // Directions and projection rows are compile-time constants inlined into WGSL.
@@ -605,6 +605,77 @@ export function irradianceEvaluatorL0(atlas: T.Texture, min: T.Node<'vec3'>, sky
     const weight = smoothstep(0, 1, e.x.max(e.y).max(e.z)).oneMinus().toVar();
     const uv = gc.xy.add(0.5).div(vec2(SH_NX, SH_NY));
     const s0 = tex.sample(vec3(uv, gc.z.add(1.5).div(SH_ATLAS_DEPTH))).toVar();
+    set = { c0: s0.xyz, weight };
+    sets.set(p, set);
+    return set;
+  };
+  return (p: V3, worldDir: V3): V3 => {
+    const { c0, weight } = fetch(p);
+    const hemi = worldDir.y.mul(0.22).add(0.92);
+    const e = c0.mul(0.886227).mul(hemi).max(vec3(0));
+    return mix(sky(worldDir), e, weight) as V3;
+  };
+}
+
+/**
+ * Samplerless L0+L1 SH evaluator for Smooth tier (NearestFilter atlas + clamped integer .load()).
+ * Emits 0 samplers in Three r186 WGSLNodeBuilder while preserving slab guard indexing and world-space IGN jitter.
+ */
+export function irradianceEvaluatorL1Nearest(atlas: T.Texture, min: T.Node<'vec3'>, sky: (dir: V3) => V3) {
+  const sets = new WeakMap<object, { c0: V3; c1: V3; c2: V3; c3: V3; weight: F }>();
+  const tex = texture3D(atlas);
+  const fetch = (p: V3) => {
+    let set = sets.get(p);
+    if (set) return set;
+    const g = p.sub(min).div(vec3(...SH_PITCH)).sub(0.5).toVar();
+    const hi = vec3(SH_NX - 1, SH_NY - 1, SH_NZ - 1);
+    const gc = g.clamp(vec3(0), hi);
+    const e = g.sub(gc).abs();
+    const weight = smoothstep(0, 1, e.x.max(e.y).max(e.z)).oneMinus().toVar();
+    const jit = p.x.mul(0.06711056).add(p.z.mul(0.00583715)).add(p.y.mul(0.0317)).fract().mul(52.9829189).fract();
+    const cell = gc.add(jit.sub(0.5)).round().clamp(vec3(0), hi);
+    const ci = ivec3(int(cell.x), int(cell.y), int(cell.z)).toVar();
+    const s0 = tex.load(ivec3(ci.x, ci.y, ci.z.add(1))).toVar();
+    const s1 = tex.load(ivec3(ci.x, ci.y, ci.z.add(SH_SLAB_DEPTH + 1))).toVar();
+    const s2 = tex.load(ivec3(ci.x, ci.y, ci.z.add(2 * SH_SLAB_DEPTH + 1))).toVar();
+    set = {
+      c0: s0.xyz,
+      c1: vec3(s0.w, s1.xy),
+      c2: vec3(s1.zw, s2.x),
+      c3: s2.yzw,
+      weight,
+    };
+    sets.set(p, set);
+    return set;
+  };
+  return (p: V3, worldDir: V3): V3 => {
+    const { c0, c1, c2, c3, weight } = fetch(p);
+    const e = c0.mul(0.886227)
+      .add(c1.mul(worldDir.y).add(c2.mul(worldDir.z)).add(c3.mul(worldDir.x)).mul(2 * 0.511664))
+      .max(vec3(0));
+    return mix(sky(worldDir), e, weight) as V3;
+  };
+}
+
+/**
+ * Samplerless 1-load L0 SH evaluator for Smooth foliage cards (NearestFilter atlas + clamped integer .load()).
+ * Emits 0 samplers in Three r186 WGSLNodeBuilder.
+ */
+export function irradianceEvaluatorL0Nearest(atlas: T.Texture, min: T.Node<'vec3'>, sky: (dir: V3) => V3) {
+  const sets = new WeakMap<object, { c0: V3; weight: F }>();
+  const tex = texture3D(atlas);
+  const fetch = (p: V3) => {
+    let set = sets.get(p);
+    if (set) return set;
+    const g = p.sub(min).div(vec3(...SH_PITCH)).sub(0.5).toVar();
+    const hi = vec3(SH_NX - 1, SH_NY - 1, SH_NZ - 1);
+    const gc = g.clamp(vec3(0), hi);
+    const e = g.sub(gc).abs();
+    const weight = smoothstep(0, 1, e.x.max(e.y).max(e.z)).oneMinus().toVar();
+    const jit = p.x.mul(0.06711056).add(p.z.mul(0.00583715)).add(p.y.mul(0.0317)).fract().mul(52.9829189).fract();
+    const cell = gc.add(jit.sub(0.5)).round().clamp(vec3(0), hi);
+    const ci = ivec3(int(cell.x), int(cell.y), int(cell.z)).toVar();
+    const s0 = tex.load(ivec3(ci.x, ci.y, ci.z.add(1))).toVar();
     set = { c0: s0.xyz, weight };
     sets.set(p, set);
     return set;

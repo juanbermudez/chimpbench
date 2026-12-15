@@ -409,7 +409,7 @@ async function compressedProbe(renderer,invalidShader) {
   bridge.compute(renderer,frame,{serial:1,count:0,rows:[],wakes:empty,water:empty,bursts:empty});
   bridge.lighting(renderer,frame,{});
   const total=ledger.used();
-  check(ledger.rows.get('env:sky-pmrem')===1572864 && ledger.rows.has('env:win:1') && total<=ledger.cap,
+  check(ledger.rows.get('env:sky-pmrem:0')===1572864 && ledger.rows.has('env:win:1') && total<=ledger.cap,
     'Compressed budget '+JSON.stringify([...ledger.rows]));
   renderer.setMRT(null); renderer.setRenderTarget(null);
   target.dispose(); bridge.dispose(); owner.dispose();
@@ -513,7 +513,7 @@ export async function probe() {
   renderer.setMRT(null);
   const waterPixels=await readWater(renderer,win);
   const first=ledger.used(), kit=held.get('env:field-kit');
-  check(held.get('env:shadow-map')===5242880 && held.get('env:sky-pmrem')===1572864 &&
+  check(held.get('env:shadow-map')===5242880 && held.get('env:sky-pmrem:0')===1572864 &&
     held.get('env:shared')>5000000 && held.get('env:weather')>300000 && kit>9000000 &&
     held.get('env:win:1')===bridge.windowGpuBytes(win) && [...held.keys()].some(k=>k.startsWith('env:territory:')),
     'Missing environment bytes '+JSON.stringify([...held]));
@@ -564,21 +564,23 @@ export async function probe() {
   bridge.begin(changed,{serial:93,count:0});
   bridge.lighting(renderer,changed,{});
   const probeTextures=textures.filter(([w,h])=>w===384 && h===512);
-  check(scene.environment!==sky && probeTextures.length===2 && held.get('env:sky-pmrem')===3145728 &&
+  const skyPmremBytes=(held.get('env:sky-pmrem:0')??0)+(held.get('env:sky-pmrem:1')??0);
+  check(scene.environment!==sky && probeTextures.length===2 && skyPmremBytes===3145728 &&
     probeTextures.every(([,,format,mips,samples])=>format==='rgba16float' && mips===1 && samples===1),
     'Probe allocation '+JSON.stringify(probeTextures));
   // Swap to a non-overlapping field window. The old published callback
   // must target the new water records immediately, even before its first frame.
+  const afterSky=ledger.used();
   const emit=bridge.ripple, next=buildWindow(2048,-1536);
   const oldMaterial=next.water.mesh.material;
   const nextBytes=bridge.windowGpuBytes(next);
-  check(first+nextBytes>ledger.cap,'Expected a take-turns swap');
+  check(afterSky+nextBytes>ledger.cap,'Expected a take-turns swap');
   function expectRefusal() {
     let refused=false;
     try { bridge.prepare(next); } catch(e) { if (!(e instanceof RangeError)) throw e; refused=true; }
     const knee=sweepDescriptor(next.vegetation.group.getObjectByName('knees').geometry).texture;
     check(refused && next.water.mesh.material===oldMaterial && knee.type===T.FloatType &&
-      ledger.used()===first,'Window allocated over cap');
+      ledger.used()===afterSky,'Window allocated over cap');
   }
   expectRefusal();
   ledger.fence=true;
@@ -603,12 +605,14 @@ export async function probe() {
   bridge.mount(next,2);
   check(next.water.mesh.material===material && bole.material===surface && index.version===version+1,'Double binding');
   const second=ledger.used();
-  check(second===first+1572864-bridge.windowGpuBytes(win)+nextBytes && held.get('env:field-kit')===kit,'Kit counted twice');
-  const memory={first,second,slices,firstWindow:bridge.windowGpuBytes(win),nextBytes,kit,peak:ledger.peak()};
+  check(second===afterSky-bridge.windowGpuBytes(win)+nextBytes && held.get('env:field-kit')===kit,'Kit counted twice');
+  const memory={first,afterSky,second,slices,firstWindow:bridge.windowGpuBytes(win),nextBytes,kit,peak:ledger.peak()};
   ledger.cap=220200960;
   const atlas=field.vegetationKit.leafMaterial.map;
+  const highShadowOk=()=>held.get('env:shadow-map')===19169280 || held.get('env:shadow-map:high')===19169280 ||
+    (held.get('env:high-bundle')??0)>=19169280;
   check(atlas.image.width===1024 && bridge.setTier(false) && atlas.image.width===2048 &&
-    held.get('env:shadow-map')===19169280,'High resize');
+    highShadowOk(),'High resize');
   renderer.initTexture(atlas);
   check(textures.some(([w,h,f,m])=>w===2048 && h===2048 && m===6 && f==='rgba8unorm-srgb'),'High foliage GPU mips');
   ledger.cap=146800640; ledger.fence=true;

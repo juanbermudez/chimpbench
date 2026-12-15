@@ -390,7 +390,8 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
     allocatedTargets = 0;
     probeGeometry.dispose();
     probeMaterial.dispose();
-    rows?.release('env:sky-pmrem');
+    rows?.release('env:sky-pmrem:0');
+    rows?.release('env:sky-pmrem:1');
   } });
   return {
     rig, visible, probe,
@@ -411,9 +412,9 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
       const changed = Math.max(Math.abs(rain-lastRain), Math.abs(night-lastNight),
         Math.abs(night*moonLight-lastMoon), Math.abs(flash-lastFlash)) >= .08;
       if (!probeDue(sunDir,lastSun,cloud,lastCloud,frame.elapsed,lastTime,cut,changed)) return;
-      const neededTargets = spare ? allocatedTargets : Math.min(2, allocatedTargets + 1);
-      const neededBytes = neededTargets * SKY_PMREM_SINGLE_BYTES;
-      if (rows && !rows.reserve('env:sky-pmrem', neededBytes)) return;
+      const needNewSlot = !spare && allocatedTargets < 2;
+      const slotRow = 'env:sky-pmrem:' + allocatedTargets;
+      if (needNewSlot && rows && !rows.reserve(slotRow, SKY_PMREM_SINGLE_BYTES)) return;
       // The probe is sky only. A caller's scene MRT must never be attached to its single-output pass.
       const rGpu = gpu as unknown as ProbeRenderer;
       const prevRT = rGpu.getRenderTarget?.() ?? null;
@@ -428,7 +429,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
         if (!spare) {
           spare = skyTarget();
           allocatedTargets++;
-          rows?.claim('env:sky-pmrem', spare.texture);
+          rows?.claim(slotRow, spare.texture);
         }
         const next = spare;
         next.scissorTest = false;

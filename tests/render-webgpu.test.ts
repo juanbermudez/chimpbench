@@ -667,7 +667,11 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   const hero = row(high, 'asset:chimp/legacy/hero-v1');
   assert.deepEqual([hero.reserved,hero.created], [1_211_976,1_211_976], 'forecast the widened hero index');
   if (!stub) {
-    const pmrem = row(high, 'env:sky-pmrem');
+    const pmremRows = high.table.filter(line => line.name === 'env:sky-pmrem' || line.name.startsWith('env:sky-pmrem:'));
+    const pmrem = {
+      reserved: pmremRows.reduce((sum, line) => sum + line.reserved, 0),
+      created: pmremRows.reduce((sum, line) => sum + line.created, 0),
+    };
     assert.equal(pmrem.reserved, pmrem.created, 'sky PMREM reserves only allocated targets (zero phantom bytes)');
     assert.ok(pmrem.created === SKY_PMREM_SINGLE_BYTES || pmrem.created === SKY_PMREM_BYTES,
       `sky PMREM created ${pmrem.created} B (expected ${SKY_PMREM_SINGLE_BYTES} or ${SKY_PMREM_BYTES})`);
