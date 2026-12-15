@@ -1,6 +1,6 @@
 // Wave 3 C3-E Node integration & stress suite (ZERO Chrome):
 //   1. Real P1 R1 (90640f1d) 9/9 GLBs + 5/5 sRGB detail textures across BC7 KTX2, ASTC-only, and WebP fallback
-//   2. createC3PortraitHost + createC3GpuPortrait wired to GpuLedger + real WGSLNodeBuilder (E1 0v/4f & stub 0v/5f)
+//   2. createC3PortraitHost + createC3GpuPortrait wired to GpuLedger + real WGSLNodeBuilder (E2 0v/5f & stub 0v/5f)
 //   3. Adversarial ledger controls (reserveBust refusal, bindBust rollback, >=6k/invalid fallback, swap/dispose 0 B)
 //   4. AU26 0.335 rad parity, safe normalization on degenerate normals/tangents, MIT lookdev & GP-1 zero-alloc stress
 import assert from 'node:assert/strict';
@@ -50,7 +50,7 @@ import {
 } from '../src/render/webgpu/webgpu-portrait';
 import { createWorld } from '../src/simulation';
 import { installDom, stubContainer } from './helpers/dom-stub';
-import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
+import { createShaderBuilder, reservedNames, stageBindings, vertexInputNames } from './helpers/wgsl-build';
 
 installDom();
 
@@ -332,9 +332,9 @@ test('P1 R1 real 9/9 GLBs parse in metres with 0 bust morph contamination and 5/
 });
 
 // ---------------------------------------------------------------------------------------------------------------
-// 2. End-to-end C3 Portrait Host + Real Bust WGSL Compilation (E1 0v/4f & Stub 0v/5f, 0 bust morphs, MIT + SpecAA)
+// 2. End-to-end C3 Portrait Host + Real Bust WGSL Compilation (E2 0v/5f & Stub 0v/5f, 0 bust morphs, MIT + SpecAA)
 
-test('createC3GpuPortrait + WGSLNodeBuilder: real P1 busts emit 0v/4f (E1) & 0v/5f (stub), 0 morph loads, MIT guard-hair + SpecAA', async () => {
+test('createC3GpuPortrait + WGSLNodeBuilder: real P1 busts emit 0v/5f (E2) & 0v/5f (stub), 0 morph loads, MIT guard-hair + SpecAA', async () => {
   const owner = new Owner();
   const rows = owner.own(new T.DataTexture(new Float32Array(4 * ROW_TEXELS * 4), ROW_TEXELS, 4, T.RGBAFormat, T.FloatType));
   const look = {
@@ -445,8 +445,7 @@ test('createC3GpuPortrait + WGSLNodeBuilder: real P1 busts emit 0v/4f (E1) & 0v/
       assert.equal(vB.textures, 1, `${mode}/${bridgeName} bust: only row texture in vertex stage (0 morph textures)`);
       assert.equal(fB.samplers, expectedFragSamplers, `${mode}/${bridgeName} bust: exact ${expectedFragSamplers} frag samplers`);
       assert.equal(bustBuild.vertex.includes('chimpApplyMorph'), false, `${mode}/${bridgeName} bust: 0 morph loads`);
-      const bustVertexInputs = [...bustBuild.vertex.matchAll(/@location\(\s*\d+\s*\)\s+([A-Za-z_]\w*)\s*:/g)].map(m => m[1]);
-      assert.equal(bustVertexInputs.includes('tangent'), true, `${mode}/${bridgeName} bust: parsed WGSL vertex stage declares tangent input`);
+      assert.equal(vertexInputNames(bustBuild.vertex).includes('tangent'), true, `${mode}/${bridgeName} bust: parsed WGSL vertex stage declares tangent input`);
       assert.ok(bustBuild.fragment.includes('chimpFibrePigment'), `${mode}/${bridgeName} bust: MIT guard-hair pigment`);
       assert.ok(bustBuild.fragment.includes('LD_GUARD_HAIR_FILM_DARKEN'), `${mode}/${bridgeName} bust: MIT wet-coat darkening`);
       assert.ok(bustBuild.fragment.includes('chimpNormalVariance') && bustBuild.fragment.includes('chimpSpecularAA'), `${mode}/${bridgeName} bust: forward SpecAA`);
@@ -454,7 +453,7 @@ test('createC3GpuPortrait + WGSLNodeBuilder: real P1 busts emit 0v/4f (E1) & 0v/
       assert.deepEqual(reservedNames(bustBuild.vertex), []);
       assert.deepEqual(reservedNames(bustBuild.fragment), []);
 
-      // Also verify full hero materials (body + hero still) emit valid WGSL with 0v / 4f (E1) or 0v / 5f (stub).
+      // Also verify full hero materials (body + hero still) emit valid WGSL with 0v / 5f (E2) or 0v / 5f (stub).
       const mats = createChimpMaterials(rows, rows, bridge, look, xray, false, femaleV2);
       const heroStill = createChimpStill(rows, bridge, look, femaleV2);
       const cam = new T.PerspectiveCamera(45, 1, 0.1, 100);

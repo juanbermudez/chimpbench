@@ -9,6 +9,7 @@
 //   7. 10,000-frame GP-1 probe (--expose-gc) with active C3 4-family hero switching + F0..F6 FACS updates: 0 GC, <= 65,536 B
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
@@ -16,7 +17,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import {
-  createArtAssetManager, type AssetIO, type Compression,
+  LEGACY_HERO_ID, createArtAssetManager, type AssetIO, type AssetManifest, type Compression,
 } from '../src/render/assets';
 import { createCreatures, type CreatureFrame, type CreatureLayer } from '../src/render/creatures';
 import {
@@ -25,8 +26,10 @@ import {
 import { AU26_RIG_SCALE, AU26_SCULPT_MAX, JAW_OPEN_MAX } from '../src/render/creatures/c3-hero-binder';
 import { FACS } from '../src/render/creatures/face';
 import { FACS_COUNT, ROW, ROW_TEXELS } from '../src/render/creatures/rig';
+import { IDLE } from '../src/render/creatures/secondary';
 import { createWorld } from '../src/simulation';
 import type { Chimp, World } from '../src/types';
+import { createStage } from './helpers/creature-stage';
 import { installDom, stubContainer } from './helpers/dom-stub';
 
 installDom();
@@ -299,6 +302,7 @@ test('W3-CHAR-HOOKUP 1: real P1 R4 4-family promotion into lods[3], 5/5 sRGB map
       creatures.debug.hero.prefer = 'procedural';
       step(maleId, 4);
       assert.equal(creatures.debug.hero.drawn, 'procedural', 'debug.hero.prefer = procedural switches lods[3] to procedural');
+      assert.equal(creatures.heroFamily!(), null, 'heroFamily() returns null while procedural hero is committed');
       assert.equal(creatures.heroBindings!(), undefined, 'heroBindings() returns undefined while procedural hero is preferred');
       const procLod3 = findLod3Mesh(fx.scene);
       assert.ok(procLod3 && procLod3.name === 'chimps-lod3', 'procedural lods[3] active');
@@ -306,6 +310,7 @@ test('W3-CHAR-HOOKUP 1: real P1 R4 4-family promotion into lods[3], 5/5 sRGB map
       creatures.debug.hero.prefer = 'asset';
       step(maleId, 4);
       assert.equal(creatures.debug.hero.drawn, 'asset', 'restoring prefer = asset returns to C3 v2 hero');
+      assert.equal(creatures.heroFamily!(), 'adult-male', 'heroFamily() restored to adult-male');
       assert.ok(creatures.heroBindings!(), 'heroBindings() restored');
     }
 
@@ -451,6 +456,7 @@ test('W3-CHAR-HOOKUP 4: offline & missing-assets graceful fallback preserves pro
       creatures.update(f);
     }
     assert.equal(creatures.debug.hero.drawn, 'procedural', 'procedural lods[3] active without assets');
+    assert.equal(creatures.heroFamily!(), null, 'heroFamily() null without assets');
     assert.equal(creatures.heroBindings!(), undefined, 'heroBindings() undefined without assets');
     const slot = slotOfHero(fx.scene);
     assert.ok(slot >= 0);
@@ -495,6 +501,7 @@ test('W3-CHAR-HOOKUP 4: offline & missing-assets graceful fallback preserves pro
       creatures.update(f);
     }
     assert.equal(creatures.debug.hero.drawn, 'procedural', 'offline manifest gracefully falls back to procedural lods[3]');
+    assert.equal(creatures.heroFamily!(), null);
     assert.equal(creatures.heroBindings!(), undefined);
     assert.equal(creatures.portraitBust!(male.id), null);
     creatures.dispose();
@@ -502,36 +509,256 @@ test('W3-CHAR-HOOKUP 4: offline & missing-assets graceful fallback preserves pro
   }
 });
 
-test('W3-CHAR-HOOKUP 5 (GP-1): 10,000 frames with active C3 4-family hero switching + F0..F6 FACS updates allocate <= 65,536 B and trigger 0 GC', () => {
-  // Run in an isolated child process with --expose-gc (matching tests/render-alloc.test.ts) so test-runner
-  // allocations are excluded: 2,000 warm-up frames + 10,000 measured frames actively cycling heroHint across
-  // all 4 promoted P1 R4 families with live F0..F6 FACS row updates.
-  const script = `
-    import { readFileSync } from 'node:fs';
-    import { PerformanceObserver, performance } from 'node:perf_hooks';
-    import v8 from 'node:v8';
-    import * as THREE from 'three';
-    import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-    import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
-    import { createArtAssetManager } from './src/render/assets/index.ts';
-    import { V2_TIER_DISSOLVE_S } from './src/render/creatures/body-hero.ts';
-    import { createStage } from './tests/helpers/creature-stage.ts';
+test('W3-CHAR-HOOKUP R1-1: committed lods[3] surface ownership across upload lag, dissolve pairing, busy delay, cancel, and borrowed fallback', async () => {
+  const comp: Compression = { bc: true, etc2: false, astc: false };
+  const env = await createRealP1AssetEnv(comp);
+  const fx = createFourFamilyFixture();
+  const creatures = createCreatures({
+    scene: fx.scene,
+    world: fx.world,
+    container: stubContainer(),
+    groundHeight: () => 0,
+    treeAnchor: () => false,
+    assets: env.manager,
+    compression: comp,
+  }) as DebugCreatures;
+  await waitForProceduralHero(fx.scene);
 
-    const collect = globalThis.gc;
-    if (!collect) throw new Error('needs --expose-gc');
-    const newSpace = () => {
-      const s = v8.getHeapSpaceStatistics();
-      for (let i = 0; i < s.length; i++) if (s[i].space_name === 'new_space') return s[i].space_used_size;
-      return -1;
-    };
+  // Loading state (before pumping P1 GLBs): procedural lods[3] is committed, so heroFamily() must be null.
+  const male = fx.byFamily['adult-male'];
+  const female = fx.byFamily['adult-female'];
+  const aimAt = (c: Chimp, dist = 1.45) => {
+    fx.camera.position.set(c.position[0], 0.55, dist);
+    fx.camera.lookAt(c.position[0], 0.45, 0);
+    fx.camera.updateMatrixWorld(true);
+  };
+  let elapsed = 0;
+  const tick = (heroId: number, dt = 1 / 60) => {
+    elapsed += dt;
+    const f = fx.makeFrame(elapsed, heroId, heroId, dt);
+    creatures.collectSupports(f);
+    creatures.update(f);
+  };
+  aimAt(male);
+  tick(male.id);
+  assert.equal(creatures.heroFamily!(), null, 'loading state reports null heroFamily() while procedural is committed');
+  assert.equal(creatures.heroBindings!(), undefined, 'loading state reports undefined heroBindings()');
 
-    await MeshoptDecoder.ready;
-    const loader = new GLTFLoader();
-    loader.setMeshoptDecoder(MeshoptDecoder);
-    const PUBLIC = new URL('./public/', import.meta.url);
-    const io = {
+  // Promote both male & female through layer-owned framing + pump.
+  await env.pump(120);
+  for (let i = 0; i < 6; i++) tick(male.id, 0.25);
+  assert.equal(creatures.heroFamily!(), 'adult-male', 'settled on committed adult-male');
+  assert.equal(creatures.heroBindings!()!.hasSwellMorph, false, 'adult-male has no swelling morph');
+  assert.equal(creatures.outgoingHeroFamily!(), null, 'no outgoing dissolve when settled');
+  assert.equal(creatures.outgoingHeroBindings!(), undefined);
+
+  // Preload female through portraitBust so female GLB is resident, then settle on male.
+  creatures.portraitBust!(female.id);
+  await env.pump(120);
+  for (let i = 0; i < 4; i++) tick(male.id, 0.25);
+  const maleGeo = creatures.c3Binder!.active('adult-male')!.geometry;
+  const femaleGeo = creatures.c3Binder!.active('adult-female')!.geometry;
+  assert.notEqual(maleGeo, femaleGeo);
+
+  // Switch focal hero from male -> female with lodFade = true:
+  // Frame 1 is the upload frame: lods[3] MUST still be male, so heroFamily() / heroBindings() stay adult-male!
+  creatures.debug.lodFade = true;
+  aimAt(female);
+  tick(female.id, 1 / 60);
+  const activeUpload = findLod3Mesh(fx.scene)!;
+  assert.equal(activeUpload.geometry, maleGeo, 'upload frame keeps committed adult-male geometry on lods[3]');
+  assert.equal(creatures.heroFamily!(), 'adult-male', 'upload frame heroFamily() stays adult-male');
+  assert.equal(creatures.heroBindings!()!.hasSwellMorph, false, 'upload frame heroBindings() matches committed male (no swell)');
+  assert.equal(creatures.outgoingHeroFamily!(), null, 'upload frame has no outgoing dissolve yet');
+
+  // Frame 2: male/female are actively fading across LOD3 (heroLodBusy === true), so commit MUST wait while staged!
+  tick(female.id, 1 / 60);
+  assert.equal(creatures.heroFamily!(), 'adult-male', 'busy LOD delay keeps heroFamily() on committed adult-male');
+  assert.equal(creatures.heroBindings!()!.hasSwellMorph, false, 'busy LOD delay keeps male bindings');
+  assert.equal(creatures.outgoingHeroFamily!(), null, 'busy LOD delay has not opened dissolve yet');
+
+  // Advance at 1/60 s until heroLodBusy clears (K_LOD_FADE = 0.25 s, dt clamped to <= 0.05 s) and female commits
+  // into lods[3], opening the cross-fade dissolve with outgoing adult-male on that exact commit frame!
+  let commitTicks = 0;
+  while (creatures.heroFamily!() !== 'adult-female' && commitTicks < 40) {
+    tick(female.id, 1 / 60);
+    commitTicks++;
+  }
+  assert.ok(commitTicks >= 2 && commitTicks < 40, `commit happened cleanly after busy LOD fade (${commitTicks} ticks)`);
+  const grp = fx.scene.getObjectByName('creatures')!;
+  const lod3Meshes = grp.children.filter(c => (c as THREE.InstancedMesh).isInstancedMesh && c.name === 'chimps-lod3-asset') as THREE.InstancedMesh[];
+  const femaleMesh = lod3Meshes.find(m => m.geometry === femaleGeo)!;
+  const maleMesh = lod3Meshes.find(m => m.geometry === maleGeo)!;
+  assert.ok(femaleMesh && maleMesh, 'both female (committed) and male (outgoing) meshes exist during dissolve');
+  assert.equal(creatures.heroFamily!(), 'adult-female', 'commit frame heroFamily() flips to adult-female');
+  assert.equal(creatures.heroBindings!()!.hasSwellMorph, true, 'commit frame heroBindings() carries female swelling morph');
+  assert.equal(creatures.outgoingHeroFamily!(), 'adult-male', 'dissolve exposes outgoing adult-male family');
+  assert.equal(creatures.outgoingHeroBindings!()!.hasSwellMorph, false, 'dissolve outgoing bindings match adult-male');
+  assert.equal(creatures.bindingsForMesh!(femaleMesh)!.hasSwellMorph, true, 'bindingsForMesh(femaleMesh) -> female');
+  assert.equal(creatures.bindingsForMesh!(maleMesh)!.hasSwellMorph, false, 'bindingsForMesh(maleMesh) -> male');
+
+  // Finish dissolve -> outgoing clears.
+  for (let i = 0; i < 40; i++) tick(female.id, 0.05);
+  assert.equal(creatures.outgoingHeroFamily!(), null, 'outgoingHeroFamily() clears once dissolve finishes');
+  assert.equal(creatures.outgoingHeroBindings!(), undefined);
+
+  // Settle back on male, then verify upload cancellation (stage female for 1 frame, return to male before commit):
+  aimAt(male);
+  for (let i = 0; i < 40; i++) tick(male.id, 0.05);
+  assert.equal(creatures.heroFamily!(), 'adult-male', 'settled back on adult-male');
+  aimAt(female);
+  tick(female.id, 1 / 60);
+  assert.equal(creatures.heroFamily!(), 'adult-male', 'cancelled upload frame 1 stays adult-male');
+  aimAt(male);
+  tick(male.id, 1 / 60);
+  assert.equal(creatures.heroFamily!(), 'adult-male', 'cancelled upload never flips to adult-female');
+  assert.equal(creatures.heroBindings!()!.hasSwellMorph, false);
+  assert.equal(femaleMesh.visible, false, 'cancelled C3 staged mesh is hidden');
+  assert.equal(femaleMesh.count, 0, 'cancelled C3 staged mesh has count 0');
+
+  creatures.dispose();
+  env.manager.dispose();
+
+  // Borrowed-male fallback: corrupt adult-female LOD3 GLB so c3Binder borrows adult-male geometry for female.
+  await MeshoptDecoder.ready;
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  const ioBorrow: AssetIO = {
+    now: () => performance.now(),
+    async load(url) {
+      if (url.includes('female-lod3')) throw new Error('corrupt female lod3');
+      return Uint8Array.from(readPublic(url)).buffer;
+    },
+    async decode(kind, bytes, _entry, colorSpace) {
+      if (kind === 'glb') {
+        const gltf = await loader.parseAsync(bytes, '');
+        return { scene: gltf.scene, byteLength: bytes.byteLength };
+      }
+      const tex = new THREE.DataTexture(new Uint8Array(64 * 64 * 4), 64, 64, THREE.RGBAFormat, THREE.UnsignedByteType);
+      tex.colorSpace = colorSpace;
+      return tex;
+    },
+    gpuBytes: () => 4096,
+    upload() {},
+    discard(_k, v) { if (v && typeof (v as { dispose?: () => void }).dispose === 'function') (v as { dispose: () => void }).dispose(); },
+  };
+  const borrowMgr = createArtAssetManager(null, {}, comp, null, { io: ioBorrow, root: '/' });
+  borrowMgr.init('/assets/manifest.json');
+  const fxB = createFourFamilyFixture();
+  const crB = createCreatures({
+    scene: fxB.scene, world: fxB.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
+    assets: borrowMgr, compression: comp,
+  }) as DebugCreatures;
+  crB.debug.lodFade = false;
+  await waitForProceduralHero(fxB.scene);
+  const runB = (c: Chimp, n = 4) => {
+    fxB.camera.position.set(c.position[0], 0.55, 1.45);
+    fxB.camera.lookAt(c.position[0], 0.45, 0);
+    fxB.camera.updateMatrixWorld(true);
+    for (let i = 0; i < n; i++) {
+      const f = fxB.makeFrame((i + 1) / 60, c.id, c.id);
+      crB.collectSupports(f);
+      crB.update(f);
+    }
+  };
+  runB(fxB.byFamily['adult-male'], 2);
+  for (let i = 0; i < 120; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+  runB(fxB.byFamily['adult-female'], 4);
+  for (let i = 0; i < 60; i++) { borrowMgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+  runB(fxB.byFamily['adult-female'], 4);
+  assert.equal(crB.heroFamily!(), 'adult-male', 'borrowed male fallback reports actual committed adult-male family');
+  assert.equal(crB.heroBindings!()!.hasSwellMorph, false, 'borrowed male fallback binds adult-male (no female swell morph)');
+  crB.dispose();
+  borrowMgr.dispose();
+});
+
+test('W3-CHAR-HOOKUP R1-2: legacy-only manifest stays single-owner with zero C3 requests, zero F0..F6, golden parity, and balanced release; failed v2->v1 keeps F0..F6 zero', async () => {
+  await MeshoptDecoder.ready;
+  const loader = new GLTFLoader();
+  loader.setMeshoptDecoder(MeshoptDecoder);
+  const fullManifest = JSON.parse(readPublic('assets/manifest.json').toString('utf8')) as AssetManifest;
+  const legacyEntry = fullManifest.entries.find(a => a.id === LEGACY_HERO_ID);
+  assert.ok(legacyEntry, 'manifest contains LEGACY_HERO_ID');
+
+  // 2A: Legacy-only manifest on createStage() -> exact 1 LEGACY_HERO_ID request, 0 C3 requests, exact golden hash, 0 F0..F6, balanced release.
+  {
+    const legacyManifest: AssetManifest = { ...fullManifest, entries: [legacyEntry] };
+    const manifestBytes = Buffer.from(JSON.stringify(legacyManifest), 'utf8');
+    const io: AssetIO = {
       now: () => performance.now(),
-      async load(url) { return Uint8Array.from(readFileSync(new URL(url.replace(/^\\//, ''), PUBLIC))).buffer; },
+      async load(url) {
+        if (url.endsWith('manifest.json')) return Uint8Array.from(manifestBytes).buffer;
+        return Uint8Array.from(readPublic(url)).buffer;
+      },
+      async decode(kind, bytes) {
+        if (kind === 'glb') {
+          const gltf = await loader.parseAsync(bytes, '');
+          return { scene: gltf.scene, byteLength: bytes.byteLength };
+        }
+        return new THREE.DataTexture(new Uint8Array(16), 2, 2);
+      },
+      gpuBytes: () => 4096,
+      upload() {},
+      discard() {},
+    };
+    const mgr = createArtAssetManager(null, {}, { bc: false, etc2: false, astc: false }, null, { io, root: '/' });
+    const reqCounts = new Map<string, number>();
+    const relCounts = new Map<string, number>();
+    const origReq = mgr.request.bind(mgr);
+    const origRel = mgr.release.bind(mgr);
+    mgr.request = (id, p) => { reqCounts.set(id, (reqCounts.get(id) ?? 0) + 1); return origReq(id, p); };
+    mgr.release = (id) => { relCounts.set(id, (relCounts.get(id) ?? 0) + 1); return origRel(id); };
+    mgr.init('/assets/manifest.json');
+
+    const stage = createStage({ assets: mgr });
+    await stage.ready();
+    for (let i = 0; i < 60; i++) { mgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+
+    // Calling portraitBust across multiple chimps on a legacy-only manifest must NOT fire any C3 requests.
+    for (let k = 0; k < 4; k++) {
+      assert.equal(stage.layer.portraitBust!(stage.ids[k]), null, 'legacy-only portraitBust returns null');
+    }
+
+    const hash = createHash('sha256');
+    const run = (frames: number) => {
+      for (let f = 0; f < frames; f++) {
+        stage.step(1 / 60);
+        stage.hashRows(hash);
+      }
+    };
+    run(300);
+    stage.layer.debug.idleForce = { kind: IDLE.scratch };
+    run(240);
+    stage.layer.debug.idleForce = undefined;
+    run(60);
+
+    assert.equal(hash.digest('hex'), '3fa253a3638b01ccc313bb08b0bcf05d7bea499796295390df18c301f3025b50', 'legacy-only manifest preserves bit-exact C2-E golden hash');
+    assert.equal(stage.layer.heroFamily!(), null, 'legacy-only heroFamily() is null');
+    assert.equal(stage.layer.heroBindings!(), undefined, 'legacy-only heroBindings() is undefined');
+    const rowData = stage.layer.gpu!.rows.image.data as Float32Array;
+    let nonzeroFacs = 0;
+    for (let s = 0; s < stage.ids.length; s++) {
+      const o = (s * ROW_TEXELS + ROW.F0) * 4;
+      for (let k = 0; k < FACS_COUNT; k++) if (rowData[o + k] !== 0) nonzeroFacs++;
+    }
+    assert.equal(nonzeroFacs, 0, 'legacy-only manifest leaves all F0..F6 FACS rows zero');
+    assert.equal(reqCounts.get(LEGACY_HERO_ID), 1, 'exact 1 request for LEGACY_HERO_ID (single owner)');
+    assert.equal(reqCounts.size, 1, `zero C3 family/texture/bust requests on legacy-only manifest (got ${[...reqCounts.keys()].join(', ')})`);
+
+    stage.dispose();
+    stage.dispose();
+    assert.equal(relCounts.get(LEGACY_HERO_ID), 1, 'balanced release(LEGACY_HERO_ID) on dispose (idempotent)');
+    mgr.dispose();
+  }
+
+  // 2B: v2 manifest where all v2 GLBs fail and c3Binder falls back to v1 -> F0..F6 stays 0, heroFamily() stays null!
+  {
+    const ioFailV2: AssetIO = {
+      now: () => performance.now(),
+      async load(url) {
+        if (url.includes('models/chimp/') && url.endsWith('.glb')) throw new Error('v2 glb unavailable');
+        return Uint8Array.from(readPublic(url)).buffer;
+      },
       async decode(kind, bytes, _entry, colorSpace) {
         if (kind === 'glb') {
           const gltf = await loader.parseAsync(bytes, '');
@@ -543,80 +770,444 @@ test('W3-CHAR-HOOKUP 5 (GP-1): 10,000 frames with active C3 4-family hero switch
       },
       gpuBytes: () => 4096,
       upload() {},
-      discard(_k, v) { if (v && typeof v.dispose === 'function') v.dispose(); },
+      discard() {},
     };
-    const mgr = createArtAssetManager(null, {}, { bc: false, etc2: false, astc: false }, null, { io, root: '/' });
+    const mgr = createArtAssetManager(null, {}, { bc: false, etc2: false, astc: false }, null, { io: ioFailV2, root: '/' });
     mgr.init('/assets/manifest.json');
+    const fx = createFourFamilyFixture();
+    const creatures = createCreatures({
+      scene: fx.scene, world: fx.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
+      assets: mgr, compression: { bc: false, etc2: false, astc: false },
+    }) as DebugCreatures;
+    creatures.debug.lodFade = false;
+    await waitForProceduralHero(fx.scene);
 
-    const stage = createStage({ assets: mgr });
-    await stage.ready();
-    stage.layer.debug.lodFade = false;
+    const male = fx.byFamily['adult-male'];
+    male.action = 'display';
+    male.mood = 'fearful';
+    male.vocal = 'scream';
+    male.vocalUntil = fx.world.time + 5;
+    fx.camera.position.set(male.position[0], 0.55, 1.45);
+    fx.camera.lookAt(male.position[0], 0.45, 0);
+    fx.camera.updateMatrixWorld(true);
 
-    // Place 4 stationary foreground animals at hero distance covering all 4 families: adult-male, adult-female, juvenile, infant.
-    const specs = [[18, 'male', -1.2], [16, 'female', -0.4], [7, 'male', 0.4], [2, 'female', 1.2]];
-    const staticIds = [...stage.roles.forage, ...stage.roles.rest].slice(0, 4);
-    const heroIds = [];
-    for (let i = 0; i < 4; i++) {
-      const c = stage.world.chimps.find(ch => ch.id === staticIds[i]);
-      c.age = specs[i][0];
-      c.sex = specs[i][1];
-      c.stage = c.age < 5 ? 'infant' : c.age < 9 ? 'juvenile' : 'adult';
-      c.position[0] = specs[i][2];
-      c.position[1] = 0;
-      c.position[2] = -3.2;
-      heroIds.push(c.id);
+    let elapsed = 0;
+    const step = (n: number) => {
+      for (let i = 0; i < n; i++) {
+        elapsed += 1 / 60;
+        const f = fx.makeFrame(elapsed, male.id, male.id);
+        creatures.collectSupports(f);
+        creatures.update(f);
+      }
+    };
+    step(2);
+    for (let i = 0; i < 120; i++) { mgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+    step(15);
+
+    const active = creatures.c3Binder!.active('adult-male');
+    assert.ok(active && active.kind === 'v1', 'c3Binder fell back to v1 hero after v2 GLB failure');
+    assert.equal(creatures.heroFamily!(), null, 'v1 fallback does not advertise v2 heroFamily()');
+    assert.equal(creatures.heroBindings!(), undefined, 'v1 fallback does not advertise v2 heroBindings()');
+    const slot = slotOfHero(fx.scene);
+    assert.ok(slot >= 0);
+    const facs = readRowFacs(creatures, slot);
+    for (let i = 0; i < FACS_COUNT; i++) assert.equal(facs[i], 0, `FACS[${i}] stays 0 on v1 fallback`);
+
+    creatures.dispose();
+    mgr.dispose();
+  }
+});
+
+test('W3-CHAR-HOOKUP R1-3: single terminal geometry owner (0 mid-lifetime / exact 1 terminal dispose) & cancelled staged mesh cleanup', async () => {
+  const trackDispose = (geo: THREE.BufferGeometry) => {
+    let count = 0;
+    geo.addEventListener('dispose', () => { count++; });
+    return () => count;
+  };
+
+  // 3A: 0-swap offline run -> procedural geometry disposed exact 1 time on dispose(), 0 extra on 2nd dispose(), group empty.
+  {
+    const fx = createFourFamilyFixture();
+    const creatures = createCreatures({
+      scene: fx.scene, world: fx.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
+    }) as DebugCreatures;
+    await waitForProceduralHero(fx.scene);
+    const grp = fx.scene.getObjectByName('creatures')!;
+    const procMesh = findLod3Mesh(fx.scene)!;
+    assert.equal(procMesh.name, 'chimps-lod3');
+    const procDisposes = trackDispose(procMesh.geometry);
+    creatures.dispose();
+    assert.equal(procDisposes(), 1, 'offline procedural geometry disposed exact 1 time');
+    assert.equal(grp.children.length, 0, 'group cleared on dispose()');
+    creatures.dispose();
+    assert.equal(procDisposes(), 1, 'idempotent second dispose() does not double-dispose procedural geometry');
+  }
+
+  // 3B: 5-cycle prefer toggle (asset <-> procedural) + cancelled C3 & procedural uploads -> exact 1 terminal dispose per geometry, 0 abandoned meshes.
+  {
+    const comp: Compression = { bc: true, etc2: false, astc: false };
+    const env = await createRealP1AssetEnv(comp);
+    const fx = createFourFamilyFixture();
+    const creatures = createCreatures({
+      scene: fx.scene, world: fx.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
+      assets: env.manager, compression: comp,
+    }) as DebugCreatures;
+    await waitForProceduralHero(fx.scene);
+    const grp = fx.scene.getObjectByName('creatures')!;
+    const procMesh = findLod3Mesh(fx.scene)!;
+    const procGeo = procMesh.geometry;
+    const procDisposes = trackDispose(procGeo);
+
+    const male = fx.byFamily['adult-male'];
+    const female = fx.byFamily['adult-female'];
+    const aimAt = (c: Chimp) => {
+      fx.camera.position.set(c.position[0], 0.55, 1.45);
+      fx.camera.lookAt(c.position[0], 0.45, 0);
+      fx.camera.updateMatrixWorld(true);
+    };
+    let elapsed = 0;
+    const tick = (heroId: number, dt = 1 / 60) => {
+      elapsed += dt;
+      const f = fx.makeFrame(elapsed, heroId, heroId, dt);
+      creatures.collectSupports(f);
+      creatures.update(f);
+    };
+
+    // Promote male & female.
+    aimAt(male);
+    tick(male.id);
+    creatures.portraitBust!(female.id);
+    await env.pump(120);
+    for (let i = 0; i < 6; i++) tick(male.id, 0.25);
+
+    const maleGeo = creatures.c3Binder!.active('adult-male')!.geometry;
+    const femaleGeo = creatures.c3Binder!.active('adult-female')!.geometry;
+    const maleDisposes = trackDispose(maleGeo);
+    const femaleDisposes = trackDispose(femaleGeo);
+
+    // 5 full cycles of asset <-> procedural with lodFade = true: procedural MUST NOT dispose mid-lifetime!
+    creatures.debug.lodFade = true;
+    for (let cycle = 0; cycle < 5; cycle++) {
+      creatures.debug.hero.prefer = 'procedural';
+      for (let i = 0; i < 30; i++) tick(male.id, 0.05);
+      assert.equal(creatures.debug.hero.drawn, 'procedural', `cycle ${cycle}: switched to procedural`);
+      assert.equal(procDisposes(), 0, `cycle ${cycle}: procedural not disposed while active`);
+      creatures.debug.hero.prefer = 'asset';
+      for (let i = 0; i < 30; i++) tick(male.id, 0.05);
+      assert.equal(creatures.debug.hero.drawn, 'asset', `cycle ${cycle}: switched back to asset`);
+      assert.equal(procDisposes(), 0, `cycle ${cycle}: procedural NOT disposed mid-lifetime`);
+      assert.equal(maleDisposes(), 0, `cycle ${cycle}: male C3 geo NOT disposed mid-lifetime`);
     }
 
-    stage.layer.c3Binder.requestAllFamilies();
-    for (let i = 0; i < 160; i++) { mgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
-    stage.layer.c3Binder.promoteAll(false);
-    stage.layer.c3Binder.step(V2_TIER_DISSOLVE_S);
+    // Cancelled C3 upload (male -> female -> male) AND cancelled procedural upload (male -> procedural -> male):
+    aimAt(female);
+    tick(female.id, 1 / 60); // stages female
+    aimAt(male);
+    tick(male.id, 1 / 60); // cancels female
+    creatures.debug.hero.prefer = 'procedural';
+    tick(male.id, 1 / 60); // stages procedural
+    creatures.debug.hero.prefer = 'asset';
+    for (let i = 0; i < 60; i++) tick(male.id, 1 / 60); // cancels procedural & settles
 
-    const rawUpdate = stage.layer.update;
-    stage.layer.update = (f) => { stage.layer.collectSupports(f); rawUpdate(f); };
-    const stepWithHero = (i, shift) => {
-      stage.frame.heroHint = heroIds[(i >> shift) & 3];
-      stage.step(1 / 60);
+    // Verify 0 abandoned visible/staged meshes in group.
+    const femaleMesh = grp.children.find(c => (c as THREE.InstancedMesh).geometry === femaleGeo) as THREE.InstancedMesh | undefined;
+    if (femaleMesh) {
+      assert.equal(femaleMesh.visible, false, 'abandoned C3 female mesh is hidden');
+      assert.equal(femaleMesh.count, 0, 'abandoned C3 female mesh count is 0');
+    }
+    const abandonedProc = grp.children.find(c => (c as THREE.InstancedMesh).geometry === procGeo);
+    assert.equal(abandonedProc, undefined, 'cancelled procedural hero mesh removed from group');
+
+    // Terminal dispose(): every geometry disposed exact 1 time, group completely empty!
+    creatures.dispose();
+    assert.equal(procDisposes(), 1, 'procedural disposed exact 1 time at terminal dispose()');
+    assert.equal(maleDisposes(), 1, 'male C3 geo disposed exact 1 time (by c3Binder.dispose)');
+    assert.equal(femaleDisposes(), 1, 'female C3 geo disposed exact 1 time (by c3Binder.dispose)');
+    assert.equal(grp.children.length, 0, 'group.children empty after dispose()');
+    creatures.dispose();
+    assert.equal(procDisposes(), 1, 'second dispose() is idempotent for procedural');
+    assert.equal(maleDisposes(), 1, 'second dispose() is idempotent for male');
+    assert.equal(femaleDisposes(), 1, 'second dispose() is idempotent for female');
+    env.manager.dispose();
+  }
+});
+
+test('W3-CHAR-HOOKUP R1-4: portraitFamily(id) & portraitBust(id) validate live world.chimps membership and invalid IDs', async () => {
+  const comp: Compression = { bc: true, etc2: false, astc: false };
+  const env = await createRealP1AssetEnv(comp);
+  const fx = createFourFamilyFixture();
+  const creatures = createCreatures({
+    scene: fx.scene, world: fx.world, container: stubContainer(), groundHeight: () => 0, treeAnchor: () => false,
+    assets: env.manager, compression: comp,
+  }) as DebugCreatures;
+  await waitForProceduralHero(fx.scene);
+
+  for (const fam of CHIMP_FAMILIES) creatures.portraitBust!(fx.ids[fam]);
+  await env.pump(160);
+  // Populate anims via one update so anims.get(id) has entries for all 4 chimps.
+  const f0 = fx.makeFrame(1 / 60, fx.ids['adult-male'], fx.ids['adult-male']);
+  creatures.collectSupports(f0);
+  creatures.update(f0);
+
+  const infant = fx.byFamily.infant;
+  const juv = fx.byFamily.juvenile;
+  assert.equal(creatures.portraitFamily!(infant.id), 'infant');
+  assert.ok(creatures.portraitBust!(infant.id));
+  assert.equal(creatures.portraitFamily!(juv.id), 'juvenile');
+  assert.ok(creatures.portraitBust!(juv.id));
+
+  // Kill infant -> after update(), both portraitFamily & portraitBust must return null.
+  infant.alive = false;
+  const f1 = fx.makeFrame(2 / 60, fx.ids['adult-male'], fx.ids['adult-male']);
+  creatures.collectSupports(f1);
+  creatures.update(f1);
+  assert.equal(creatures.portraitFamily!(infant.id), null, 'dead infant returns null portraitFamily');
+  assert.equal(creatures.portraitBust!(infant.id), null, 'dead infant returns null portraitBust');
+
+  // Remove juvenile from world.chimps BEFORE next update() -> must immediately return null!
+  const juvIdx = fx.world.chimps.indexOf(juv);
+  assert.ok(juvIdx >= 0);
+  fx.world.chimps.splice(juvIdx, 1);
+  assert.equal(creatures.portraitFamily!(juv.id), null, 'removed juvenile immediately returns null portraitFamily before update()');
+  assert.equal(creatures.portraitBust!(juv.id), null, 'removed juvenile immediately returns null portraitBust before update()');
+
+  // Non-integer / non-finite / negative / absent IDs -> null.
+  for (const badId of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 1.5, 99999]) {
+    assert.equal(creatures.portraitFamily!(badId), null, `bad id ${String(badId)} returns null portraitFamily`);
+    assert.equal(creatures.portraitBust!(badId), null, `bad id ${String(badId)} returns null portraitBust`);
+  }
+
+  // Living adult-male still works until dispose().
+  assert.equal(creatures.portraitFamily!(fx.ids['adult-male']), 'adult-male');
+  assert.ok(creatures.portraitBust!(fx.ids['adult-male']));
+  creatures.dispose();
+  assert.equal(creatures.portraitFamily!(fx.ids['adult-male']), null, 'post-dispose portraitFamily returns null');
+  assert.equal(creatures.portraitBust!(fx.ids['adult-male']), null, 'post-dispose portraitBust returns null');
+  env.manager.dispose();
+});
+
+test('W3-CHAR-HOOKUP 5 (GP-1): 10,000 frames with layer-owned 4-family C3 promotion, live switching + F0..F6 FACS updates (vs matched control) allocate <= 65,536 B and trigger 0 GC', () => {
+  // Run each mode (C3 4-family + matched no-manager control) in its own isolated --expose-gc child process so V8
+  // state and test-runner garbage are excluded. Promotion is 100% layer-owned (no external promoteAll/requestAll).
+  const runProbe = (withMgr: boolean) => {
+    const script = `
+      import { readFileSync } from 'node:fs';
+      import { PerformanceObserver, performance } from 'node:perf_hooks';
+      import v8 from 'node:v8';
+      import * as THREE from 'three';
+      import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+      import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+      import { createArtAssetManager } from './src/render/assets/index.ts';
+      import { CHIMP_FAMILIES } from './src/render/creatures/body-hero.ts';
+      import { FACS_COUNT, ROW, ROW_TEXELS } from './src/render/creatures/rig.ts';
+      import { createStage } from './tests/helpers/creature-stage.ts';
+
+      const withMgr = ${withMgr ? 'true' : 'false'};
+      const collect = globalThis.gc;
+      if (!collect) throw new Error('needs --expose-gc');
+      const newSpace = () => {
+        const s = v8.getHeapSpaceStatistics();
+        for (let i = 0; i < s.length; i++) if (s[i].space_name === 'new_space') return s[i].space_used_size;
+        return -1;
+      };
+      const gcs = [];
+      const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) gcs.push(e.startTime); });
+      obs.observe({ entryTypes: ['gc'] });
+
+      let mgr = null;
+      if (withMgr) {
+        await MeshoptDecoder.ready;
+        const loader = new GLTFLoader();
+        loader.setMeshoptDecoder(MeshoptDecoder);
+        const PUBLIC = new URL('./public/', import.meta.url);
+        const io = {
+          now: () => performance.now(),
+          async load(url) { return Uint8Array.from(readFileSync(new URL(url.replace(/^\\//, ''), PUBLIC))).buffer; },
+          async decode(kind, bytes, _entry, colorSpace) {
+            if (kind === 'glb') {
+              const gltf = await loader.parseAsync(bytes, '');
+              return { scene: gltf.scene, byteLength: bytes.byteLength };
+            }
+            const tex = new THREE.DataTexture(new Uint8Array(64 * 64 * 4), 64, 64, THREE.RGBAFormat, THREE.UnsignedByteType);
+            tex.colorSpace = colorSpace;
+            return tex;
+          },
+          gpuBytes: () => 4096,
+          upload() {},
+          discard(_k, v) { if (v && typeof v.dispose === 'function') v.dispose(); },
+        };
+        mgr = createArtAssetManager(null, {}, { bc: false, etc2: false, astc: false }, null, { io, root: '/' });
+        mgr.init('/assets/manifest.json');
+      }
+
+      const stage = createStage({ assets: mgr ?? undefined });
+      await stage.ready();
+      stage.layer.debug.lodFade = false;
+      // Frame all 4 foreground families above HERO_ENTER_PX (420 px) including the smaller infant (~0.45 m at 1.2 m).
+      stage.camera.position.set(0, 0.75, 0);
+      stage.camera.lookAt(0, 0.35, -3);
+      stage.camera.updateMatrixWorld(true);
+
+      const specs = [[18, 'male', -0.45], [16, 'female', -0.15], [7, 'male', 0.15], [2, 'female', 0.45]];
+      const staticIds = [...stage.roles.forage, ...stage.roles.rest].slice(0, 4);
+      const heroIds = [];
+      for (let i = 0; i < 4; i++) {
+        const c = stage.world.chimps.find(ch => ch.id === staticIds[i]);
+        c.age = specs[i][0];
+        c.sex = specs[i][1];
+        c.stage = c.age < 5 ? 'infant' : c.age < 9 ? 'juvenile' : 'adult';
+        c.position[0] = specs[i][2];
+        c.position[1] = 0;
+        c.position[2] = -1.2;
+        heroIds.push(c.id);
+      }
+
+      const rawUpdate = stage.layer.update;
+      stage.layer.update = (f) => { stage.layer.collectSupports(f); rawUpdate(f); };
+      const stepWithHero = (i, shift) => {
+        stage.frame.heroHint = heroIds[(i >> shift) & 3];
+        stage.step(1 / 60);
+      };
+
+      // Layer-owned discovery & promotion (zero external c3Binder.requestAllFamilies / promoteAll calls).
+      if (mgr) {
+        for (let k = 0; k < 4; k++) {
+          stage.frame.heroHint = heroIds[k];
+          stage.step(1 / 60);
+          for (let p = 0; p < 120; p++) { mgr.pump(16); await new Promise(r => setTimeout(r, 1)); }
+          for (let s = 0; s < 20; s++) stage.step(1 / 60);
+        }
+      }
+
+      const grp = stage.scene.getObjectByName('creatures');
+      const famGeos = withMgr ? CHIMP_FAMILIES.map(f => stage.layer.c3Binder.active(f)?.geometry ?? null) : [];
+      const famMeshes = withMgr ? famGeos.map(g => {
+        for (let j = 0; j < grp.children.length; j++) {
+          const m = grp.children[j];
+          if (m.isInstancedMesh && m.name === 'chimps-lod3-asset' && m.geometry === g) return m;
+        }
+        return null;
+      }) : [];
+
+      for (let i = 0; i < 4000; i++) stepWithHero(i, 2);
+      // After warmup every promoted family has its cached lods[3] mesh attached; verify exact geometry binding.
+      if (withMgr) {
+        for (let idx = 0; idx < 4; idx++) {
+          if (!famMeshes[idx]) {
+            for (let j = 0; j < grp.children.length; j++) {
+              const m = grp.children[j];
+              if (m.isInstancedMesh && m.name === 'chimps-lod3-asset' && m.geometry === famGeos[idx]) famMeshes[idx] = m;
+            }
+          }
+          if (!famMeshes[idx] || famMeshes[idx].geometry !== famGeos[idx]) throw new Error('missing C3 lod3 mesh for family ' + idx);
+        }
+      }
+
+      const rowData = stage.layer.gpu.rows.image.data;
+      const nAnimals = stage.ids.length;
+      const snapFacs = (out) => {
+        let nonzero = 0;
+        for (let s = 0; s < nAnimals; s++) {
+          const base = (s * ROW_TEXELS + ROW.F0) * 4;
+          for (let k = 0; k < FACS_COUNT; k++) {
+            const v = rowData[base + k];
+            out[s * FACS_COUNT + k] = v;
+            if (Math.abs(v) > 1e-4) nonzero++;
+          }
+        }
+        return nonzero;
+      };
+      const facsStart = new Float32Array(nAnimals * FACS_COUNT);
+      const facsEnd = new Float32Array(nAnimals * FACS_COUNT);
+      const masks = new Int32Array(2);
+      function runMeasured(n, shift) {
+        let fm = 0;
+        let gm = 0;
+        for (let i = 0; i < n; i++) {
+          stage.frame.heroHint = heroIds[(i >> shift) & 3];
+          stage.step(1 / 60);
+          const f = stage.layer.heroFamily();
+          if (f !== null) {
+            const idx = f === 'adult-male' ? 0 : f === 'adult-female' ? 1 : f === 'juvenile' ? 2 : 3;
+            fm |= 1 << idx;
+            const m = famMeshes[idx];
+            if (m && m.count > 0 && m.visible) gm |= 1 << idx;
+          }
+        }
+        masks[0] = fm;
+        masks[1] = gm;
+      }
+      runMeasured(500, 2);
+      const nonzeroBefore = snapFacs(facsStart);
+      const swapsBefore = stage.layer.debug.hero.swaps;
+      const hasBindings = !!stage.layer.heroBindings();
+
+      collect(); collect();
+      const p0 = newSpace(), p1 = newSpace(), overhead = p1 - p0;
+      const before = newSpace(), t0 = performance.now();
+      runMeasured(10000, 4);
+      const t1 = performance.now(), after = newSpace();
+      const famMask = masks[0];
+      const geoMatchMask = masks[1];
+      await new Promise(r => setTimeout(r, 40));
+      obs.disconnect();
+
+      const nonzeroAfter = snapFacs(facsEnd);
+      let facsDeltaCount = 0;
+      let maxFacsDelta = 0;
+      for (let k = 0; k < facsStart.length; k++) {
+        const d = Math.abs(facsEnd[k] - facsStart[k]);
+        if (d > 1e-4) facsDeltaCount++;
+        if (d > maxFacsDelta) maxFacsDelta = d;
+      }
+      const during = gcs.filter(t => t >= t0 && t <= t1);
+      const swapsDelta = stage.layer.debug.hero.swaps - swapsBefore;
+      process.stdout.write(JSON.stringify({
+        gc: during.length,
+        newSpaceGrowth: Math.max(0, after - before - overhead),
+        swapsDelta,
+        hasBindings,
+        famMask,
+        geoMatchMask,
+        nonzeroBefore,
+        nonzeroAfter,
+        facsDeltaCount,
+        maxFacsDelta,
+      }) + '\\n');
+      stage.dispose();
+      if (mgr) mgr.dispose();
+    `;
+    // Use synchronous TurboFan tier-up so warmup deterministically compiles hot paths (e.g. rotinert.ts:conjMulS)
+    // before measurement instead of racing V8's background compiler thread; real allocations & GC are unchanged.
+    const r = spawnSync(process.execPath, [
+      '--expose-gc', '--no-concurrent-recompilation', '--import', 'tsx', '--input-type=module', '-e', script,
+    ], {
+      encoding: 'utf8',
+      timeout: 180_000,
+    });
+    assert.equal(r.status, 0, r.stderr.slice(-2000));
+    return JSON.parse(r.stdout.trim().split('\n').pop()!) as {
+      gc: number; newSpaceGrowth: number; swapsDelta: number; hasBindings: boolean;
+      famMask: number; geoMatchMask: number; nonzeroBefore: number; nonzeroAfter: number;
+      facsDeltaCount: number; maxFacsDelta: number;
     };
-
-    // Warm up C3 4-family switching + F0..F6 FACS until TurboFan settles (fast switching every 4 frames).
-    for (let i = 0; i < 4000; i++) stepWithHero(i, 2);
-    const swapsBefore = stage.layer.debug.hero.swaps;
-    const hasBindings = !!stage.layer.heroBindings();
-
-    const gcs = [];
-    const obs = new PerformanceObserver(list => { for (const e of list.getEntries()) gcs.push(e.startTime); });
-    obs.observe({ entryTypes: ['gc'] });
-
-    collect(); collect();
-    const p0 = newSpace(), p1 = newSpace(), overhead = p1 - p0;
-    const before = newSpace(), t0 = performance.now();
-    for (let i = 0; i < 10000; i++) stepWithHero(i, 4);
-    const t1 = performance.now(), after = newSpace();
-    await new Promise(r => setTimeout(r, 40));
-    obs.disconnect();
-
-    const during = gcs.filter(t => t >= t0 && t <= t1);
-    const swapsDelta = stage.layer.debug.hero.swaps - swapsBefore;
-    process.stdout.write(JSON.stringify({
-      gc: during.length,
-      newSpaceGrowth: Math.max(0, after - before - overhead),
-      swapsDelta,
-      hasBindings,
-    }) + '\\n');
-    stage.dispose();
-    mgr.dispose();
-  `;
-  const r = spawnSync(process.execPath, ['--expose-gc', '--import', 'tsx', '--input-type=module', '-e', script], {
-    encoding: 'utf8',
-    timeout: 180_000,
-  });
-  assert.equal(r.status, 0, r.stderr.slice(-2000));
-  const out = JSON.parse(r.stdout.trim().split('\n').pop()!) as {
-    gc: number; newSpaceGrowth: number; swapsDelta: number; hasBindings: boolean;
   };
-  assert.equal(out.hasBindings, true, 'C3 v2 hero bindings active during GP-1 probe');
-  assert.ok(out.swapsDelta >= 100, `active 4-family C3 hero swaps occurred during measured window (swapsDelta=${out.swapsDelta})`);
-  assert.equal(out.gc, 0, `expected 0 GC collections in 10,000 C3 hero-switching frames, got ${out.gc}`);
-  assert.ok(out.newSpaceGrowth <= 65_536, `expected <= 65,536 B new-space growth in 10,000 C3 frames, got ${out.newSpaceGrowth} B`);
+
+  const ctrl = runProbe(false);
+  assert.equal(ctrl.hasBindings, false, 'no-manager control has no C3 bindings');
+  assert.equal(ctrl.famMask, 0, 'no-manager control reports null heroFamily()');
+  assert.equal(ctrl.nonzeroBefore, 0, 'no-manager control keeps F0..F6 zero');
+  assert.equal(ctrl.nonzeroAfter, 0, 'no-manager control keeps F0..F6 zero');
+  assert.equal(ctrl.gc, 0, `control expected 0 GC collections, got ${ctrl.gc}`);
+  assert.ok(ctrl.newSpaceGrowth <= 65_536, `control expected <= 65,536 B new-space growth, got ${ctrl.newSpaceGrowth} B`);
+
+  const c3 = runProbe(true);
+  assert.equal(c3.hasBindings, true, 'C3 v2 hero bindings active during GP-1 probe');
+  assert.equal(c3.famMask, 0b1111, `all 4 families promoted & committed inside measured window (famMask=0b${c3.famMask.toString(2)})`);
+  assert.equal(c3.geoMatchMask, 0b1111, `all 4 families rendered nonempty matching lods[3] geometry (geoMatchMask=0b${c3.geoMatchMask.toString(2)})`);
+  assert.ok(c3.swapsDelta >= 500, `active 4-family C3 hero swaps occurred during measured window (swapsDelta=${c3.swapsDelta})`);
+  assert.ok(c3.nonzeroBefore > 0 && c3.nonzeroAfter > 0, `live F0..F6 FACS rows populated (${c3.nonzeroBefore} -> ${c3.nonzeroAfter})`);
+  assert.ok(c3.facsDeltaCount > 0 && c3.maxFacsDelta > 0.05, `F0..F6 FACS rows actively updated inside window (changed=${c3.facsDeltaCount}, maxDelta=${c3.maxFacsDelta.toFixed(3)})`);
+  assert.equal(c3.gc, 0, `expected 0 GC collections in 10,000 C3 4-family frames, got ${c3.gc}`);
+  assert.ok(c3.newSpaceGrowth <= 65_536, `expected <= 65,536 B new-space growth in 10,000 C3 4-family frames, got ${c3.newSpaceGrowth} B`);
 });

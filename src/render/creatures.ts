@@ -7,8 +7,8 @@ import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
 import { buildChimpGeometry, chimpField } from './creatures/body';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
-import { heroV2Entry, requestHero, type ArtAssetManager, type Compression } from './assets';
-import { createC3HeroBinder, selectChimpFamily, type C3HeroBinder } from './creatures/c3-hero-binder';
+import { LEGACY_HERO_ID, heroV2Entry, requestHero, type ArtAssetManager, type Compression } from './assets';
+import { CHIMP_FAMILIES, createC3HeroBinder, selectChimpFamily, type C3HeroBinder } from './creatures/c3-hero-binder';
 import type { ChimpFamily } from './creatures/body-hero';
 import { FD, createFaceDrive } from './creatures/face';
 import type { ChimpV2Bindings } from './webgpu/tsl-chimp';
@@ -392,13 +392,19 @@ export interface CreatureLayer {
   };
   /** Optional (Wave 3 C3): 4-family v2 hero binder (null when `ctx.assets` is absent). */
   readonly c3Binder?: C3HeroBinder | null;
-  /** Optional (Wave 3 C3): active focal hero's `ChimpFamily`, or null when no focal hero is active. */
+  /** Optional (Wave 3 C3): committed live `lods[3]` v2 surface's `ChimpFamily`, or null when non-v2/offline/disposed. */
   heroFamily?(): ChimpFamily | null;
-  /** Optional (Wave 3 C3): active focal hero's `ChimpV2Bindings` when a C3 hero is active, else undefined. */
+  /** Optional (Wave 3 C3): committed live `lods[3]` v2 surface's `ChimpV2Bindings`, or undefined when non-v2/offline/disposed. */
   heroBindings?(): ChimpV2Bindings | undefined;
-  /** Optional (Wave 3 C3): dedicated `<6,000`-vertex portrait bust for chimp `id` (with standalone fallback), or null. */
+  /** Optional (Wave 3 C3): outgoing dissolving `lods[3]` v2 surface's `ChimpFamily` during a cross-fade, else null. */
+  outgoingHeroFamily?(): ChimpFamily | null;
+  /** Optional (Wave 3 C3): outgoing dissolving `lods[3]` v2 surface's `ChimpV2Bindings` during a cross-fade, else undefined. */
+  outgoingHeroBindings?(): ChimpV2Bindings | undefined;
+  /** Optional (Wave 3 C3): exact `ChimpV2Bindings` for a live/outgoing v2 `lods[3]` mesh, else undefined. */
+  bindingsForMesh?(mesh: THREE.Object3D | null | undefined): ChimpV2Bindings | undefined;
+  /** Optional (Wave 3 C3): dedicated `<6,000`-vertex portrait bust for living chimp `id` (with standalone fallback), or null. */
   portraitBust?(id: number): THREE.BufferGeometry | null;
-  /** Optional (Wave 3 C3): resolved `ChimpFamily` for chimp `id`, or null when invalid/absent. */
+  /** Optional (Wave 3 C3): resolved `ChimpFamily` for living chimp `id`, or null when dead/removed/invalid/disposed. */
   portraitFamily?(id: number): ChimpFamily | null;
   dispose(): void;
 }
@@ -887,7 +893,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
 
   const heroGeo: { procedural: THREE.BufferGeometry | null; asset: THREE.BufferGeometry | null } = { procedural: null, asset: null };
   const heroMeshes = new Map<THREE.BufferGeometry, LodMesh>();
+  // Geometries owned by c3Binder (disposed solely by c3Binder.dispose()) vs committed v2 surface family ownership.
   const c3Geos = new WeakSet<THREE.BufferGeometry>();
+  const c3GeoFamily = new WeakMap<THREE.BufferGeometry, ChimpFamily>();
   let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null;
   const heroPick = createHeroPick();
   const c3Binder: C3HeroBinder | null = ctx.assets
@@ -898,20 +906,71 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     })
     : null;
   const c3ExtraDrive = createFaceDrive();
+  const c3WriteFace = c3Binder ? c3Binder.writeFaceFromPose : null;
   const C3_FAM_BIT: Record<ChimpFamily, number> = { 'adult-male': 1, 'adult-female': 2, juvenile: 4, infant: 8 };
+  // Manifest routing state: defer C3 family requests until manifest confirms v2 entries exist; legacy-only
+  // manifests stay on the single legacy `requestHero` owner with zero C3 family requests and zero F0..F6 writes.
+  let c3ManifestMode: 'pending' | 'v2' | 'legacy' = ctx.assets ? 'pending' : 'legacy';
+  let c3DeferredMask = 0;
   let c3RequestedMask = 0;
   let c3FacsActive = false;
-  let activeHeroFamily: ChimpFamily | null = null;
+  let desiredHeroFamily: ChimpFamily | null = null;
+  let lastDesiredHeroId = -1;
+  let lastDesiredHeroAnim: Anim | undefined = undefined;
+  let legacyHeroRequested = false;
+
+  function familyOfChimp(c: Chimp): ChimpFamily {
+    const age = c.age ?? 20;
+    return age < 4 ? 'infant' : age < 11 ? 'juvenile' : c.sex === 'female' ? 'adult-female' : 'adult-male';
+  }
+  function hasPromotedV2(): boolean {
+    if (!c3Binder || c3ManifestMode !== 'v2') return false;
+    for (let i = 0; i < CHIMP_FAMILIES.length; i++) {
+      const a = c3Binder.active(CHIMP_FAMILIES[i]);
+      if (a && a.kind === 'v2') return true;
+    }
+    return false;
+  }
   function requestC3Family(fam: ChimpFamily): boolean {
-    if (!c3Binder || disposed) return false;
+    if (!c3Binder || disposed || c3ManifestMode === 'legacy') return false;
     const bit = C3_FAM_BIT[fam];
+    if (c3ManifestMode === 'pending') {
+      c3DeferredMask |= bit;
+      return false;
+    }
     if ((c3RequestedMask & bit) !== 0) return false;
     c3RequestedMask |= bit;
     c3Binder.requestFamily(fam);
     return true;
   }
+  function cancelHeroNext(): void {
+    if (!heroNext) return;
+    const staged = heroNext;
+    heroNext = null;
+    if (staged === heroOut || staged.mesh === lods[3]) return;
+    staged.mesh.count = 0;
+    staged.mesh.visible = false;
+    if (!c3Geos.has(staged.mesh.geometry)) group.remove(staged.mesh);
+  }
+  function retireHeroMesh(lod: LodMesh): void {
+    lod.mesh.count = 0;
+    lod.mesh.visible = false;
+    if (!c3Geos.has(lod.mesh.geometry)) group.remove(lod.mesh);
+  }
   function offerHero(kind: 'procedural' | 'asset', geometry: THREE.BufferGeometry) {
     if (disposed) { geometry.dispose(); return; }
+    const prev = heroGeo[kind];
+    if (prev && prev !== geometry) {
+      const prevLod = heroMeshes.get(prev);
+      if (prevLod) {
+        if (heroNext === prevLod) cancelHeroNext();
+        if (heroOut === prevLod) { retireHeroMesh(prevLod); heroOut = null; }
+        group.remove(prevLod.mesh);
+        prevLod.mesh.dispose();
+        heroMeshes.delete(prev);
+      }
+      prev.dispose();
+    }
     heroGeo[kind] = geometry;
     if (kind === 'procedural') pendingLods = pendingLods.filter(l => l !== 3);
     if (!lods[3]) syncHero(true);   // the first hero is drawn at once, as before
@@ -919,18 +978,23 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   /** Once a frame (and on the first arrival): moves the hero slot to the preferred surface. */
   function syncHero(now = false) {
     let c3Want: THREE.BufferGeometry | null = null;
-    if (c3Binder && debug.hero.prefer !== 'procedural') {
-      const fam = activeHeroFamily ?? 'adult-male';
+    if (c3Binder && c3ManifestMode === 'v2' && debug.hero.prefer !== 'procedural') {
+      const fam = desiredHeroFamily ?? 'adult-male';
       const active = c3Binder.active(fam);
       if (active) {
         c3Want = active.geometry;
-        c3Geos.add(c3Want);
+        if (!c3Geos.has(c3Want)) c3Geos.add(c3Want);
+        if (active.kind === 'v2') {
+          if (c3GeoFamily.get(c3Want) !== active.family) c3GeoFamily.set(c3Want, active.family);
+        } else {
+          c3GeoFamily.delete(c3Want);
+        }
         if (debug.hero.asset === 'loading') debug.hero.asset = 'loaded';
       }
     }
     const assetWant = c3Want ?? heroGeo.asset;
     const want = debug.hero.prefer === 'procedural' ? heroGeo.procedural ?? assetWant : assetWant ?? heroGeo.procedural;
-    if (!want || lods[3]?.geometry === want) { heroNext = null; return; }
+    if (!want || lods[3]?.geometry === want) { cancelHeroNext(); return; }
     let next = heroMeshes.get(want);
     if (!next) {
       next = lodMesh(want, 3);
@@ -939,10 +1003,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     if (!now && heroNext !== next) {
       // Upload frame: in the scene with no instances, so its buffers reach the GPU before any animal depends on them.
-      if (heroNext && heroNext !== heroOut) {
-        if (c3Geos.has(heroNext.mesh.geometry)) { heroNext.mesh.visible = false; heroNext.mesh.count = 0; }
-        else group.remove(heroNext.mesh);
-      }
+      cancelHeroNext();
       heroNext = next; next.mesh.count = 0; next.mesh.visible = true;
       if (next.mesh.parent !== group) group.add(next.mesh);
       return;
@@ -950,15 +1011,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // W6.3: wait (still uploaded, still empty) while an animal is part way into or out of the hero level.
     if (!now && heroLodBusy(animList)) return;
     heroNext = null;
-    if (heroOut) {
-      heroOut.mesh.count = 0;
-      if (c3Geos.has(heroOut.mesh.geometry)) {
-        heroOut.mesh.visible = false;
-      } else {
-        group.remove(heroOut.mesh);
-        heroOut.mesh.geometry.dispose();
-      }
-    }
+    if (heroOut) retireHeroMesh(heroOut);
     heroOut = lods[3] ? (heroMeshes.get(lods[3].geometry) ?? { mesh: lods[3], slots: slotAttrs[3], fades: fadeAttrs[3] }) : null;
     SC[SC_HERO_FADE_T] = heroOut ? 0 : K_LOD_FADE;
     lods[3] = next.mesh; slotAttrs[3] = next.slots; fadeAttrs[3] = next.fades;
@@ -974,13 +1027,25 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   let stopManifest: (() => void) | null = null;
   if (ctx.assets) {
     // When the manifest provides C3 v2 family entries, C3HeroBinder owns all 4 families, standalone bust, and 5/5
-    // shared detail maps; legacy-only manifests retain the existing requestHero path unchanged.
+    // shared detail maps; legacy-only manifests stay on the single legacy requestHero owner with zero C3 requests.
     const assets = ctx.assets;
     stopManifest = assets.onManifest(() => {
       if (disposed) return;
       if (heroV2Entry(assets)) {
+        c3ManifestMode = 'v2';
         c3Binder!.requestPortraitBust();
+        if (c3DeferredMask !== 0) {
+          const mask = c3DeferredMask;
+          c3DeferredMask = 0;
+          for (let i = 0; i < CHIMP_FAMILIES.length; i++) {
+            const fam = CHIMP_FAMILIES[i];
+            if ((mask & C3_FAM_BIT[fam]) !== 0) requestC3Family(fam);
+          }
+        }
       } else {
+        c3ManifestMode = 'legacy';
+        c3DeferredMask = 0;
+        legacyHeroRequested = true;
         stopHero = requestHero(assets, HERO_ASSET_PRIORITY, value => {
           const model = value as { scene: THREE.Object3D; byteLength?: number };
           try {
@@ -4234,8 +4299,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     d[p6 + 3] = 0;
     // Wave C2-D: per-eye gaze (P11) and pupils (P12.xy).
     writeGaze(d, a.slot, a.gaze.eyes);
-    // Wave 3 C3: zero-allocation F0..F6 ChimpFACS row write when C3HeroBinder is active (preserving AU26 0.335/0.70 calibration).
-    if (c3Binder && c3FacsActive) {
+    // Wave 3 C3: zero-allocation F0..F6 ChimpFACS row write when promoted v2 hero data is active (AU26 0.335/0.70 parity).
+    if (c3FacsActive) {
       c3ExtraDrive[FD.blink] = schedBlink;
       c3ExtraDrive[FD.lid] = lid;
       c3ExtraDrive[FD.playK] = a.clip === 'play' || a.clip === 'wrestle' ? 1 : 0;
@@ -4243,7 +4308,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       c3ExtraDrive[FD.saccadeBlink] = sacBlink;
       c3ExtraDrive[FD.earL] = a.ap.earOut[0];
       c3ExtraDrive[FD.earR] = a.ap.earOut[1];
-      c3Binder.writeFaceFromPose(a.out.v, d, a.slot, c3ExtraDrive);
+      c3WriteFace!(a.out.v, d, a.slot, c3ExtraDrive);
     }
   }
 
@@ -5153,8 +5218,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       setChimpLightAt(mats.uniforms, CL_ARGS, lightPrev);
     }
 
-    if (c3Binder) {
-      if (c3Binder.promoteAll(heroLodBusy(animList)) > 0) c3FacsActive = true;
+    if (c3Binder && c3ManifestMode === 'v2') {
+      if (c3Binder.promoteAll(heroLodBusy(animList)) > 0) c3FacsActive = hasPromotedV2();
       if (c3Binder.tierMix.value < 1) c3Binder.step(dt);
     }
     const a0 = perf.on ? perfNow() : 0;
@@ -5177,22 +5242,24 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     publishKinetic(frame, cam, usedPhaseA);
     // One hero in the world. Pick focal hero before syncHero so lods[3] tracks its 4-family C3 geometry.
     const heroId = debug.hero.id = _pickHeroAt(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, SC, SC_DT);
-    if (c3Binder) {
+    if (c3Binder && c3ManifestMode !== 'legacy') {
       let c3NewReq = false;
-      const heroAnim = heroId >= 0 ? anims.get(heroId) : undefined;
-      if (heroAnim) {
-        const fam = selectChimpFamily(heroAnim.chimp.age ?? 20, heroAnim.chimp.sex);
-        activeHeroFamily = fam;
-        if (requestC3Family(fam)) c3NewReq = true;
-      } else {
-        activeHeroFamily = null;
+      if (heroId !== lastDesiredHeroId) {
+        lastDesiredHeroId = heroId;
+        lastDesiredHeroAnim = heroId >= 0 ? anims.get(heroId) : undefined;
+      } else if (lastDesiredHeroAnim && !lastDesiredHeroAnim.chimp.alive) {
+        lastDesiredHeroAnim = heroId >= 0 ? anims.get(heroId) : undefined;
       }
+      desiredHeroFamily = lastDesiredHeroAnim ? familyOfChimp(lastDesiredHeroAnim.chimp) : null;
+      if (desiredHeroFamily !== null && requestC3Family(desiredHeroFamily)) c3NewReq = true;
       const selId = frame.selectedId ?? -1;
       if (selId >= 0 && selId !== heroId) {
         const selAnim = anims.get(selId);
-        if (selAnim && requestC3Family(selectChimpFamily(selAnim.chimp.age ?? 20, selAnim.chimp.sex))) c3NewReq = true;
+        if (selAnim && requestC3Family(familyOfChimp(selAnim.chimp))) c3NewReq = true;
       }
-      if (c3NewReq && c3Binder.promoteAll(heroLodBusy(animList)) > 0) c3FacsActive = true;
+      if (c3NewReq && c3ManifestMode === 'v2' && c3Binder.promoteAll(heroLodBusy(animList)) > 0) {
+        c3FacsActive = hasPromotedV2();
+      }
     }
     syncHero(!lods[3]);
     SC[SC_HERO_FADE_T] = debug.lodFade ? Math.min(K_LOD_FADE, SC[SC_HERO_FADE_T] + dt) : K_LOD_FADE;
@@ -5307,12 +5374,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       heroOut.mesh.count = heroOutCount;
       if (heroOutCount) { heroOut.slots.needsUpdate = true; heroOut.fades.needsUpdate = true; }
       if (!heroK) {
-        if (c3Geos.has(heroOut.mesh.geometry)) {
-          heroOut.mesh.visible = false;
-        } else {
-          group.remove(heroOut.mesh);
-          heroOut.mesh.geometry.dispose();
-        }
+        retireHeroMesh(heroOut);
         heroOut = null;
       }
     }
@@ -5680,28 +5742,46 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     return n;
   }
+  function v2FamilyOfGeo(geo: THREE.BufferGeometry | null | undefined): ChimpFamily | null {
+    if (!geo) return null;
+    return c3GeoFamily.get(geo) ?? null;
+  }
   function heroFamily(): ChimpFamily | null {
-    return disposed ? null : activeHeroFamily;
+    if (disposed || !c3Binder || !lods[3]) return null;
+    return v2FamilyOfGeo(lods[3].geometry);
   }
   function heroBindings(): ChimpV2Bindings | undefined {
-    if (disposed || !c3Binder || debug.hero.prefer === 'procedural' || !activeHeroFamily) return undefined;
-    const active = c3Binder.active(activeHeroFamily);
-    if (!active || active.kind !== 'v2') return undefined;
-    return c3Binder.v2Bindings(activeHeroFamily);
+    const fam = heroFamily();
+    return fam && c3Binder ? c3Binder.v2Bindings(fam) : undefined;
   }
-  function portraitFamily(id: number): ChimpFamily | null {
-    if (disposed || id < 0) return null;
-    const a = anims.get(id);
-    if (a) return selectChimpFamily(a.chimp.age ?? 20, a.chimp.sex);
+  function outgoingHeroFamily(): ChimpFamily | null {
+    if (disposed || !c3Binder || !heroOut) return null;
+    return v2FamilyOfGeo(heroOut.mesh.geometry);
+  }
+  function outgoingHeroBindings(): ChimpV2Bindings | undefined {
+    const fam = outgoingHeroFamily();
+    return fam && c3Binder ? c3Binder.v2Bindings(fam) : undefined;
+  }
+  function bindingsForMesh(mesh: THREE.Object3D | null | undefined): ChimpV2Bindings | undefined {
+    if (disposed || !c3Binder || !mesh || !(mesh as THREE.Mesh).isMesh) return undefined;
+    const fam = v2FamilyOfGeo((mesh as THREE.Mesh).geometry);
+    return fam ? c3Binder.v2Bindings(fam) : undefined;
+  }
+  function liveChimpById(id: number): Chimp | null {
+    if (disposed || !Number.isInteger(id) || id < 0) return null;
     const chimps = world.chimps;
     for (let i = 0; i < chimps.length; i++) {
       const c = chimps[i];
-      if (c.id === id) return c.alive ? selectChimpFamily(c.age ?? 20, c.sex) : null;
+      if (c.id === id) return c.alive ? c : null;
     }
     return null;
   }
+  function portraitFamily(id: number): ChimpFamily | null {
+    const c = liveChimpById(id);
+    return c ? selectChimpFamily(c.age ?? 20, c.sex) : null;
+  }
   function portraitBust(id: number): THREE.BufferGeometry | null {
-    if (disposed || !c3Binder) return null;
+    if (disposed || !c3Binder || c3ManifestMode === 'legacy') return null;
     const fam = portraitFamily(id);
     if (!fam) return null;
     requestC3Family(fam);
@@ -5712,12 +5792,27 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     disposed = true;
     stopManifest?.(); stopManifest = null;
     stopHero?.(); stopHero = null;
+    if (legacyHeroRequested && ctx.assets) {
+      legacyHeroRequested = false;
+      ctx.assets.release(LEGACY_HERO_ID);
+    }
     viewObserver.disconnect();
     window.clearTimeout(lodTimer);
     lodWorker?.terminate(); lodWorker = null;
     pendingLods = [];
+    cancelHeroNext();
+    if (heroOut) { retireHeroMesh(heroOut); heroOut = null; }
     scene.remove(group);
-    if (portraitMesh) { scene.remove(portraitMesh); portraitMesh.dispose(); portraitMesh = null; }
+    if (portraitMesh) {
+      scene.remove(portraitMesh);
+      const pg = portraitMesh.geometry;
+      for (const name of borrowed) pg.deleteAttribute(name);
+      pg.setIndex(null);
+      pg.dispose();
+      portraitMesh.dispose();
+      portraitMesh = null;
+      portraitSrc = null;
+    }
     for (const { mesh } of shells) {
       for (const name of borrowed) mesh.geometry.deleteAttribute(name);
       mesh.geometry.setIndex(null);
@@ -5725,21 +5820,28 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     }
     for (let l = 0; l < 3; l++) if (lods[l]) { lods[l].geometry.dispose(); lods[l].dispose(); }
     for (const { mesh } of heroMeshes.values()) {
+      mesh.count = 0;
+      mesh.visible = false;
       if (c3Geos.has(mesh.geometry)) {
         mesh.geometry.deleteAttribute('aSlot');
         mesh.geometry.deleteAttribute('aLodFade');
-      } else {
-        mesh.geometry.dispose();
       }
       mesh.dispose();
     }
-    heroMeshes.clear(); heroGeo.procedural?.dispose(); heroGeo.asset?.dispose(); heroGeo.procedural = heroGeo.asset = null; heroOut = heroNext = null;
+    heroMeshes.clear();
+    lods.length = 0; slotAttrs.length = 0; fadeAttrs.length = 0;
+    // Single terminal owner per geometry identity: heroGeo owns procedural/legacy geometries (disposed exactly once,
+    // including never-instantiated sources); c3Binder owns all C3 geometries (disposed exactly once below).
+    if (heroGeo.procedural) { heroGeo.procedural.dispose(); heroGeo.procedural = null; }
+    if (heroGeo.asset) { heroGeo.asset.dispose(); heroGeo.asset = null; }
+    heroOut = null; heroNext = null;
     c3Binder?.dispose();
-    activeHeroFamily = null;
+    c3FacsActive = false; desiredHeroFamily = null; lastDesiredHeroId = -1; lastDesiredHeroAnim = undefined;
     loGeometry.dispose(); shadowGeo.dispose(); clipMat.dispose(); shadowProxy.dispose(); xrayGeo.dispose(); xrayFill.dispose(); xrayLine.dispose(); xrayMesh.dispose(); xrayOutline.dispose();
     mats.material.dispose(); mats.shell.dispose(); mats.depth.dispose(); mats.texture.dispose();
     pickGeometry.dispose(); pickMaterial.dispose();
     props.dispose(); selection.dispose(); social.dispose(); labels.dispose(); fx.dispose(); nests.dispose(); remains.dispose(); prey.dispose();
+    group.clear();
     picks.length = 0; anims.clear(); animList.length = 0;
   }
   /** Phase A (E/1, GK-20): resolve placement, carry & transfer state once and publish SupportLoads from a.transfer before EnvPasses.begin without running FK. */
@@ -5811,6 +5913,6 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
   return { picks, collectSupports, update, kinetic, getGroundContacts, setOverlayPass: selection.setOverlayPass, renderOverlay: selection.renderOverlay,
     keptProxies: () => disposed || !snapshot.serial ? undefined : snapshot, getPosition, getScale, bendSources, keepClearCandidates, portrait, labelAt: labels.hitTest, nearestAt, drawnAct,
-    c3Binder, heroFamily, heroBindings, portraitBust, portraitFamily,
+    c3Binder, heroFamily, heroBindings, outgoingHeroFamily, outgoingHeroBindings, bindingsForMesh, portraitBust, portraitFamily,
     gpu: { rows: mats.texture, look: mats.uniforms, xray: xray.uniforms }, dispose, debug } as CreatureLayer & { debug: typeof debug };
 }
