@@ -28,6 +28,7 @@ import { createCreatures, type CreatureFrame } from '../creatures';
 import { createCameraRig } from '../env/camera';
 import { createCuller } from '../env/cells';
 import { FIELD_START_ORBIT, FIELD_START_PITCH, FIELD_START_ZOOM, partyFocus, runSteps, windowCentre } from '../env/field';
+import { MAX_ACTORS, type ContactSurface, type LimbInfo } from '../env/env-contract';
 import { createFieldEnv, type EnvWindow } from '../env/field-env';
 import { cameraFootprint } from '../env/footprint';
 import { createOccluderTable } from '../env/occluders';
@@ -39,7 +40,8 @@ import { createWater } from '../env/water';
 import { actorsEnabled, createAssetPump, sceneFlags } from '../shared-scene-controller';
 import { negotiateDevice, probeWebGPUSupport, type GpuCaps } from './capability';
 import {
-  STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv, type EnvPasses, type EnvTargets, type KineticProxy,
+  STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv,
+  type EnvPasses, type EnvTargets, type KineticProxy, type KineticSnapshot, type PackedRows, type SupportLoads,
 } from './env-bridge-stub';
 import { createEnvPasses, createEnvUniforms, type EnvView, type MountedEnvironment } from './env-passes';
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createGpuLog, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
@@ -245,6 +247,175 @@ export function withJitteredProjection<R>(
   }
 }
 
+/** Maximum legacy ripple strength forwarded to real E2 passes (drinking = 0.5; wading = 0.8 goes via poses.water). */
+export const DRINKING_RIPPLE_MAX_STRENGTH = 0.55;
+/** Maximum simulation rate (x real time) at which water ripples are emitted. */
+export const RIPPLE_MAX_SIM_RATE = 180;
+
+export interface RippleSink {
+  ripple(x: number, z: number, strength: number): void;
+}
+
+/**
+ * Gate legacy creature-layer `ripple(x, z, strength)` calls when real E2 passes are active:
+ * only drinking-lip ripples (`strength <= 0.55`) on non-cut frames at `simRate <= 180` reach `real.ripple`.
+ * Wading ripples (`0.8`) are suppressed here because `env-passes.compute` drives them once from `poses.water`.
+ */
+export function forwardCreatureRipple(
+  real: RippleSink | null | undefined,
+  x: number,
+  z: number,
+  strength: number,
+  cut: boolean,
+  simRate: number,
+): boolean {
+  if (!real || cut || !(simRate <= RIPPLE_MAX_SIM_RATE)) return false;
+  if (!(strength > 0 && strength <= DRINKING_RIPPLE_MAX_STRENGTH)) return false;
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
+  real.ripple(x, z, strength);
+  return true;
+}
+
+/**
+ * Dynamic, zero-rest-alloc `EnvWindow` query bindings for `createCreatures`.
+ * Every callback resolves the active window through `getWin()` so compressed/field swaps never read stale windows.
+ */
+export function createEnvWindowQueries(getWin: () => EnvWindow) {
+  return {
+    groundHeight: (x: number, z: number) => getWin().terrain.walkable(x, z),
+    treeAnchor: (treeId: number, out: T.Vector3) => getWin().vegetation.treeAnchor(treeId, out),
+    branchAnchor: (treeId: number, seed: number, out: T.Vector3, outAxisRadius?: T.Vector4, outCenter?: T.Vector3) =>
+      getWin().vegetation.branchAnchor(treeId, seed, out, outAxisRadius, outCenter),
+    contactSurface: (x: number, z: number, out: ContactSurface) => getWin().terrain.contactSurface(x, z, out),
+    puddleDepth: (x: number, z: number) => getWin().terrain.puddleDepth(x, z),
+    limbInfo: (treeId: number, seed: number, out: LimbInfo) => getWin().vegetation.limbInfo(treeId, seed, out),
+    branchOffset: (treeId: number, seed: number, out: T.Vector3, u?: number, previous?: boolean, tangentDelta?: T.Vector3) =>
+      getWin().vegetation.branchOffset(treeId, seed, out, u, previous, tangentDelta),
+    trunkAt: (treeId: number, y: number, out: T.Vector4) => getWin().vegetation.trunkAt(treeId, y, out),
+    limbNear: (treeId: number, x: number, y: number, z: number, out: T.Vector4) => getWin().vegetation.limbNear(treeId, x, y, z, out),
+    barkColor: (treeId: number, out: T.Color) => getWin().vegetation.barkColor(treeId, out),
+    waterEdge: (x: number, z: number, out: T.Vector3, into?: T.Vector3) => getWin().terrain.waterEdge(x, z, out, into),
+    waterLevelAt(x: number, z: number) {
+      const t = getWin().terrain, h = t.height(x, z);
+      for (const p of t.pools) if ((p.x - x) ** 2 + (p.z - z) ** 2 < p.r ** 2 && h < p.level) return p.level;
+      return h < WATER_LEVEL && t.riverDistance(x, z) <= t.river.width ? WATER_LEVEL : NaN;
+    },
+  };
+}
+
+export interface Wave2ReplayViews {
+  readonly loads: SupportLoads;
+  readonly poses: KineticSnapshot;
+}
+
+export interface Wave2FrameCoupler {
+  readonly loads: SupportLoads;
+  readonly poses: KineticSnapshot;
+  liveBegin(serial: number, loads: SupportLoads): SupportLoads;
+  liveUpdate(serial: number, snapshot: KineticSnapshot): KineticSnapshot;
+  prepareReplay(serial: number): Wave2ReplayViews;
+}
+
+type MutableSupportLoads = { -readonly [K in keyof SupportLoads]: SupportLoads[K] };
+type MutablePackedRows = { readonly data: Float32Array; count: number };
+type MutableKineticSnapshot = {
+  serial: number;
+  count: number;
+  rows: readonly KineticProxy[];
+  wakes: PackedRows;
+  water: PackedRows;
+  bursts: PackedRows;
+};
+
+/**
+ * Zero-allocation frame coupler bridging live Phase A/B publications (`collectSupports` / `kinetic.snapshot`) and
+ * `replayFrame` / `batchMean` cycles. Replays reuse preallocated views with updated `serial`, retain the last live
+ * steady-state `loads` and posed `rows`, and always expose empty (`count = 0`) transient `wakes`/`water`/`bursts`.
+ */
+export function createWave2FrameCoupler(): Wave2FrameCoupler {
+  const emptyLoads = createEmptyLoads();
+  const emptyPoses = createEmptyKinetics();
+  const replayWakes: MutablePackedRows = { data: emptyPoses.wakes.data, count: 0 };
+  const replayWater: MutablePackedRows = { data: emptyPoses.water.data, count: 0 };
+  const replayBursts: MutablePackedRows = { data: emptyPoses.bursts.data, count: 0 };
+
+  const replayLoads: MutableSupportLoads = {
+    serial: 0,
+    count: 0,
+    ids: emptyLoads.ids,
+    values: emptyLoads.values,
+  };
+  const replayPoses: MutableKineticSnapshot = {
+    serial: 0,
+    count: 0,
+    rows: emptyPoses.rows,
+    wakes: replayWakes,
+    water: replayWater,
+    bursts: replayBursts,
+  };
+  const alignedPoses: MutableKineticSnapshot = {
+    serial: 0,
+    count: 0,
+    rows: emptyPoses.rows,
+    wakes: emptyPoses.wakes,
+    water: emptyPoses.water,
+    bursts: emptyPoses.bursts,
+  };
+  const replayResult: Wave2ReplayViews = {
+    loads: replayLoads,
+    poses: replayPoses,
+  };
+
+  let activeLoads: SupportLoads = replayLoads;
+  let activePoses: KineticSnapshot = replayPoses;
+
+  return {
+    get loads() { return activeLoads; },
+    get poses() { return activePoses; },
+    liveBegin(serial: number, loads: SupportLoads): SupportLoads {
+      const count = loads.count > 0 ? (loads.count > MAX_ACTORS ? MAX_ACTORS : loads.count) : 0;
+      replayLoads.ids = loads.ids;
+      replayLoads.values = loads.values;
+      replayLoads.count = count;
+      if (loads.serial === serial && loads.count === count) {
+        activeLoads = loads;
+      } else {
+        replayLoads.serial = serial;
+        activeLoads = replayLoads;
+      }
+      return activeLoads;
+    },
+    liveUpdate(serial: number, snapshot: KineticSnapshot): KineticSnapshot {
+      const maxRows = snapshot.rows.length;
+      const count = snapshot.count > 0 ? (snapshot.count > maxRows ? maxRows : snapshot.count) : 0;
+      replayPoses.rows = snapshot.rows;
+      replayPoses.count = count;
+      if (snapshot.serial === serial && snapshot.count === count) {
+        activePoses = snapshot;
+      } else {
+        alignedPoses.serial = serial;
+        alignedPoses.count = count;
+        alignedPoses.rows = snapshot.rows;
+        alignedPoses.wakes = snapshot.wakes;
+        alignedPoses.water = snapshot.water;
+        alignedPoses.bursts = snapshot.bursts;
+        activePoses = alignedPoses;
+      }
+      return activePoses;
+    },
+    prepareReplay(serial: number): Wave2ReplayViews {
+      replayLoads.serial = serial;
+      replayPoses.serial = serial;
+      replayWakes.count = 0;
+      replayWater.count = 0;
+      replayBursts.count = 0;
+      activeLoads = replayLoads;
+      activePoses = replayPoses;
+      return replayResult;
+    },
+  };
+}
+
 export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter: GPUAdapter | undefined,
   onFailure: (error: unknown, state: RecoveryState) => void, envKind: EnvKind = 'real'): Scene {
   const [container, world, select, opts = {}] = args;
@@ -369,21 +540,13 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     passes.mount(win, epoch);
     if (stub) { scene.fog = stub.fog; scene.add(...stub.objects); }
 
-    const groundHeight = (x: number, z: number) => win.terrain.walkable(x, z);
-    const creatures = owner.own(createCreatures({ scene, world, container: host, groundHeight, assets,
-      treeAnchor: (...a) => win.vegetation.treeAnchor(...a),
-      branchAnchor: (...a) => win.vegetation.branchAnchor(...a),
-      trunkAt: (...a) => win.vegetation.trunkAt(...a),
-      limbNear: (...a) => win.vegetation.limbNear(...a),
-      barkColor: (...a) => win.vegetation.barkColor(...a),
-      waterEdge: (...a) => win.terrain.waterEdge(...a),
-      waterLevelAt(x, z) {
-        const t = win.terrain, h = t.height(x, z);
-        for (const p of t.pools) if ((p.x - x) ** 2 + (p.z - z) ** 2 < p.r ** 2 && h < p.level) return p.level;
-        return h < WATER_LEVEL && t.riverDistance(x, z) <= t.river.width ? WATER_LEVEL : NaN;
-      },
-      // Drinking lips and wading limbs ring the water of the window on screen. The stand-in's water has no rings.
-      ripple: (x, z, strength) => real?.ripple(x, z, strength),
+    const envQueries = createEnvWindowQueries(() => win);
+    const groundHeight = envQueries.groundHeight;
+    const creatures = owner.own(createCreatures({
+      scene, world, container: host, assets,
+      ...envQueries,
+      // Drinking lips ring the water when real passes are active; wading (0.8) is driven once via poses.water in env-passes.
+      ripple: (x, z, strength) => { forwardCreatureRipple(real, x, z, strength, envFrame.cut, envFrame.simRate); },
     }));
     const actors = scene.getObjectByName('creatures')!;
     // ?actors=0: the frame without the creature layer, so its GPU cost reads as a difference.
@@ -698,15 +861,12 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     }
 
     // --- Per-frame records, all reused.
-    const envFrame = createEnvFrame(win, env, rig.camera), loads = createEmptyLoads(), empty = createEmptyKinetics();
-    // The creature layer's kept proxies of the frame, as the environment's compute reads them: the rows it poses and
-    // no more yet (their velocities and contacts, and the wakes, water and bursts, come with C2).
-    const poses = { ...empty };
-    // The publications carry the serial of the frame they are for, also while they are empty (before C2).
-    const rows = loads as { serial: number };
+    const envFrame = createEnvFrame(win, env, rig.camera);
+    const coupler = createWave2FrameCoupler();
     const creatureFrame: CreatureFrame = {
       dt: 0, elapsed: 0, selectedId: null, simRate: 0, playbackRate: 0, subTick: 0, camera: rig.camera, daylight: 1, rain: 0, highlightTroopId: null,
       layers: { labels: true, social: false, perception: false }, closeView: false, quality: 'high', shadowUpdate: true, aspect: 1, heroHint: -1,
+      epoch: 1, serial: 0, cut: true, focusX: 0, focusZ: 0,
     };
     const solar = { alt: 0, az: 0 }, listener = { x: 0, y: 0, z: 0, yaw: 0, zoom01: 0, view: rig.mode }, listenDir = new T.Vector3();
     const savedProjection = new T.Matrix4(), savedInverse = new T.Matrix4();
@@ -825,7 +985,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     /** The serial three's passes are stamped for, or -1 outside a timed frame. */
     let timing = -1;
     /** Advance once, before begin/compute consume this serial's unjittered pair. */
-    function beginFrame(reset: boolean) {
+    function beginFrame(reset: boolean, activeLoads: SupportLoads = coupler.loads) {
       const camera = envFrame.camera;
       // three switches a camera to the device's clip space on first use, which would discard the jitter below.
       const c = camera as T.Camera & { _reversedDepth?: boolean };
@@ -835,7 +995,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       setMotionCamera(camera, reset);
       envFrame.prevVP.copy(motionMatrices.previous); envFrame.currVP.copy(motionMatrices.current);
-      passes.begin(envFrame, loads);
+      passes.begin(envFrame, activeLoads);
     }
     /**
      * Steps 3 to 5 for the state as it stands: shadows, the scene, and unless the frame is not `shown`, the post chain.
@@ -885,7 +1045,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       let posted = false;
       try {
         // 2 Before draw.
-        passes.compute(renderer!, envFrame, poses);
+        passes.compute(renderer!, envFrame, coupler.poses);
         // 3 to 5: shadows, lighting, resolve.
         posted = draw(reset, shown);
       } finally { timing = -1; }
@@ -903,8 +1063,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     function replayFrame(kind: number, timed: boolean) {
       const f = envFrame, p = post!.params;
       f.serial = ++serial; f.dt = REPLAY_DT; f.elapsed += REPLAY_DT; f.cut = false; f.resetHistory = false;
-      rows.serial = serial; poses.serial = serial;
-      beginFrame(false);
+      coupler.prepareReplay(serial);
+      beginFrame(false, coupler.loads);
       oldData.set(data);
       previous.needsUpdate = true; bones.needsUpdate = true;
       p.dt = REPLAY_DT; p.time = f.elapsed;
@@ -987,7 +1147,6 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       f.serial = ++serial; f.epoch = epoch; f.win = win; f.camera = camera; f.dt = dt; f.elapsed = frame.elapsed; f.simRate = frame.simRate;
       f.focusX = t.x; f.focusZ = t.z; f.width = sceneW; f.height = sceneH; f.smooth = smooth; f.farRTS = far;
       f.reducedMotion = reducedMotion?.matches === true; f.cut = cutNow; f.resetHistory = reset;
-      rows.serial = serial; poses.serial = serial;
       if (stub) {
         const low = T.MathUtils.smoothstep(env.sunDir.y, 0, 0.44), v = stub.view;
         v.focusY = t.y; v.perspective = perspective; v.eyeFar = (camera as T.PerspectiveCamera).far;
@@ -1015,7 +1174,16 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         subjects.length = perspective ? rig.subjectCount : 0;
         for (let i = 0; i < subjects.length; i++) subjects[i] = rig.subjectIds[i];
       }
-      beginFrame(reset);
+      const cf = creatureFrame;
+      cf.dt = dt; cf.elapsed = frame.elapsed; cf.selectedId = frame.selectedId; cf.simRate = frame.simRate; cf.playbackRate = frame.playbackRate;
+      cf.subTick = frame.subTick ?? 0; cf.camera = camera; cf.daylight = env.daylight; cf.rain = layers.weather ? env.rain : 0;
+      cf.highlightTroopId = frame.highlightTroopId; cf.layers.labels = layers.labels; cf.layers.social = layers.social; cf.layers.perception = layers.perception;
+      cf.closeView = rig.mode !== 'rts'; cf.quality = quality; cf.aspect = width / height;
+      cf.heroHint = rig.mode !== 'cinematic' && rig.followId !== null ? rig.followId : -1;
+      cf.epoch = epoch; cf.serial = serial; cf.cut = cutNow; cf.focusX = t.x; cf.focusZ = t.z;
+      const liveLoads = creatures.collectSupports(cf);
+      coupler.liveBegin(serial, liveLoads);
+      beginFrame(reset, coupler.loads);
       const forward = camera.getWorldDirection(center);
       mats.tile.value.set(camera.position.x + forward.x * 15, camera.position.z + forward.z * 15);
       mats.wind.value.set(frame.elapsed, env.windDir.x, env.windDir.y, env.wind);
@@ -1027,17 +1195,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
       oldData.set(data);
       previous.needsUpdate = true;
-      const cf = creatureFrame;
-      cf.dt = dt; cf.elapsed = frame.elapsed; cf.selectedId = frame.selectedId; cf.simRate = frame.simRate; cf.playbackRate = frame.playbackRate;
-      cf.subTick = frame.subTick ?? 0; cf.camera = camera; cf.daylight = env.daylight; cf.rain = layers.weather ? env.rain : 0;
-      cf.highlightTroopId = frame.highlightTroopId; cf.layers.labels = layers.labels; cf.layers.social = layers.social; cf.layers.perception = layers.perception;
-      cf.closeView = rig.mode !== 'rts'; cf.quality = quality; cf.aspect = width / height;
-      cf.heroHint = rig.mode !== 'cinematic' && rig.followId !== null ? rig.followId : -1;
       creatures.update(cf);
       bindActors();
-      const kept = creatures.keptProxies?.();
-      poses.count = kept?.count ?? 0;
-      poses.rows = (kept?.rows ?? empty.rows) as readonly KineticProxy[];
+      coupler.liveUpdate(serial, creatures.kinetic.snapshot);
       if (selected !== null && position(selected, center)) {
         mats.focus.value.set(center.x, center.y + 0.6, center.z, rig.mode === 'close' ? 1 : 0);
       } else mats.focus.value.w = 0;
