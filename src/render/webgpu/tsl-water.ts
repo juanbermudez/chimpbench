@@ -1,12 +1,21 @@
 import * as T from 'three/webgpu';
 import {
-  attribute, cameraViewMatrix, cameraPosition, diffuseColor, float, mix, positionWorld, smoothstep,
-  texture, uniform, uv, varying, vec2, vec3, vec4, wgslFn,
+  attribute, cameraViewMatrix, cameraPosition, diffuseColor, float, Fn, If, Loop, mix, normalWorldGeometry, positionWorld, smoothstep,
+  texture, uniform, uniformArray, uv, varying, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
-import { WATER_SIGMA, GROUND_HALF, WATER_TEA, WATER_DEEP, WATER_RIFFLE, WATER_FOAM, type Owner, type SharedUniforms } from '../env/shared';
+import { WATER_LEVEL, WATER_SIGMA, GROUND_HALF, WATER_TEA, WATER_DEEP, WATER_RIFFLE, WATER_FOAM, type Owner, type SharedUniforms } from '../env/shared';
 import { WATER_RECORDS } from '../env/gpu-resources';
-import { waterInputs, type WaterSurface } from '../env/water';
-import { adjustLighting, cloudShade, groundAt, heightAt, rainSlope, scalar, type EnvLightContext, type SceneOutputs, type V2 } from './tsl-env';
+import { createWaterChart, waterInputs, type WaterSurface } from '../env/water';
+import { adjustLighting, cloudShade, groundAt, heightAt, rainSlope, scalar, surfaceNormals, type EnvLightContext, type SceneOutputs, type V2, type V3 } from './tsl-env';
+import {
+  SSR_MISS, createCausticTexture, createOpaqueSnapshot, createStreamSSR, streamOpticsBytes, streamSurfaceNodes,
+  type StreamTier,
+} from './stream-optics';
+import { tslSafeSurfaceNormal } from './tsl-specular-aa';
+import { tslCapillaryWetness, tslPorosity, tslWetMaterial } from './tsl-wetness';
+
+type F = T.Node<'float'>;
+type V4 = T.Node<'vec4'>;
 
 // Returns two columns of the local frame and the channel and obstacle data.
 // The ribbon's parameter uses the cross-sections, independent of its diagonal.
@@ -20,7 +29,8 @@ fn envChannel(q: vec2f, frame: vec4f, prev: vec4f, span: vec4f, end: vec2f, ribb
     let d0=dot(q-prev.xy,prev.zw);
     let d1=dot(frame.xy-q,frame.zw);
     let t=clamp(d0/max(d0+d1,.00001),0.,1.);
-    flow=normalize(mix(prev.zw,frame.zw,t));
+    let tangent=mix(prev.zw,frame.zw,t);
+    flow=tangent/max(length(tangent),.00001);
     river=mix(span.zw,end,t);
     lp=vec2f(dot(q-mix(prev.xy,frame.xy,t),vec2f(-flow.y,flow.x)),mix(span.x,span.y,t));
   }
@@ -60,7 +70,203 @@ fn envRipples(records: texture_2d<f32>, p: vec2f, time: f32) -> vec2f {
   return slope;
 }`);
 
-export type WaterSync = (() => void) & { records: T.DataTexture };
+function wetSurface(albedo: V3, normal: V3, surfaceNormal: V3, roughness: F,
+                    above: F, weather: F, cavity: F, submerged: F, support: F) {
+  const metallic = float(0);
+  const wetness = tslCapillaryWetness(above, tslPorosity(roughness, metallic), weather, cavity).mul(support);
+  return tslWetMaterial({ albedo, normal: tslSafeSurfaceNormal(normal, surfaceNormal),
+    surfaceNormal: tslSafeSurfaceNormal(surfaceNormal), roughness, metallic, wetness, submerged });
+}
+
+function bindShoreWetness(source: NonNullable<ReturnType<typeof waterInputs.get>>, u: SharedUniforms, pools: Float32Array) {
+  const p = positionWorld, q = p.xz, time = scalar(u.uTime);
+  const gd = groundAt(u,q);
+  let level: F = float(WATER_LEVEL), nearShore = smoothstep(.55,.95,gd.r);
+  let closest: F = float(.32);
+  for (let k = 0; k < pools.length; k += 4) {
+    const d = q.distance(vec2(pools[k],pools[k + 1])).sub(pools[k + 2]);
+    const nearer = d.lessThan(closest);
+    level = nearer.select(float(pools[k + 3]),level);
+    closest = d.min(closest);
+  }
+  if (pools.length) nearShore = nearShore.max(smoothstep(.02,.32,closest).oneMinus());
+  const above = p.y.sub(level);
+  const groundDepth = above.negate();
+  const depth = groundDepth.greaterThan(0).and(groundDepth.lessThan(1000)).select(groundDepth,float(0));
+  // The opaque ground is already at the texture binding limit. Use the same
+  // ripple records in a small uniform block for water thrown onto the shore.
+  const emitters = uniformArray(source.ripples,'vec4');
+  const splash = Fn(() => {
+    const strength = float(0).toVar();
+    If(nearShore.greaterThan(0).and(above.lessThan(.7)),() => {
+      Loop(source.ripples.length,({ i }) => {
+        const ring = emitters.element(i) as unknown as V4;
+        const age = time.sub(ring.z);
+        const envelope = smoothstep(0,.12,age).mul(smoothstep(.15,2.5,age).oneMinus());
+        const radius = age.mul(.35).add(.05).max(0);
+        const front = q.distance(ring.xy).sub(radius).abs().mul(-9).exp();
+        strength.assign(strength.max(ring.w.mul(envelope).mul(front)));
+      });
+    });
+    return strength;
+  })() as F;
+  const weather = scalar(u.uWet).mul(gd.b.mul(-.65).add(1)).max(splash);
+  source.terrain.group.traverse(object => {
+    if (!(object instanceof T.Mesh) || (object.name !== 'ground' && object.name !== 'rocks')) return;
+    const material = object.material;
+    if (!(material instanceof T.MeshStandardNodeMaterial) || !material.colorNode) return;
+    const color = material.colorNode as V4;
+    const normal = surfaceNormals.get(material) ?? normalWorldGeometry;
+    const roughness = (material.roughnessNode as F | null) ?? float(material.roughness);
+    const result = wetSurface(color.rgb, normal, normalWorldGeometry, roughness, above, weather, gd.g,
+      smoothstep(0,.03,depth), nearShore.mul(smoothstep(.32,.7,above).oneMinus()));
+    material.colorNode = vec4(result.albedo,color.a);
+    material.roughnessNode = result.roughness;
+    material.normalNode = cameraViewMatrix.mul(vec4(result.normal,0)).xyz;
+    surfaceNormals.set(material,result.normal);
+  });
+}
+
+interface OpaqueWaterFrame {
+  renderer: T.WebGPURenderer; camera: T.Camera;
+  color: T.Texture; depth: T.DepthTexture; serial: number;
+  width: number; height: number; focusX: number; focusZ: number;
+}
+
+export type WaterSync = (() => void) & {
+  records: T.DataTexture;
+  /** Schedule after same-frame opaque colour/depth are detached, before drawing water. */
+  captureOpaque?: (frame: OpaqueWaterFrame) => boolean;
+  clearOpaque?: () => void;
+};
+
+function bindPhysicalWater(surface: WaterSurface, u: SharedUniforms, owner: Owner,
+                           source: NonNullable<ReturnType<typeof waterInputs.get>>, records: T.DataTexture,
+                           envLight: EnvLightContext, outputs: SceneOutputs | undefined, unblendedMotion: boolean) {
+  const { chart, pools, update } = createWaterChart(source, owner);
+  const caustics = owner.own(createCausticTexture());
+  const emptySnapshot = owner.own(new T.DataTexture(new Uint16Array(4), 1, 1, T.RGBAFormat, T.HalfFloatType));
+  const emptySSR = owner.own(new T.DataTexture(Uint8Array.from(SSR_MISS), 1, 1));
+  emptySnapshot.needsUpdate = emptySSR.needsUpdate = true;
+  const mesh = surface.mesh;
+  const m = owner.own(new T.MeshBasicNodeMaterial({ transparent: true, depthWrite: !!outputs, fog: false, alphaTest: .001 }));
+  m.name = 'stream-optics';
+  const p = positionWorld, q = p.xz, time = scalar(u.uTime);
+  const level = attribute('aLevel','float'), bedHeight = heightAt(u,q), rawDepth = level.sub(bedHeight);
+  const depth = rawDepth.greaterThan(0).and(rawDepth.lessThan(1000)).select(rawDepth, float(0));
+  const flat = (name: string) => varying(attribute(name,'vec4')).setInterpolation('flat');
+  const frame = flat('aFrame'), river = varying(attribute('aRiver','vec2')).setInterpolation('flat');
+  const pool = frame.zw.length().lessThan(.5);
+  const row = channel(q,frame,flat('aPrev'),flat('aSpan'),river,uv(),depth,texture(records).setSampler(false),float(source.stoneCount)) as T.Node<'mat4'>;
+  const axes = row.mul(vec4(0,1,0,0)), field = row.mul(vec4(1,0,0,0)), stone = row.mul(vec4(0,0,1,0));
+  const motion = row.mul(vec4(0,0,0,1));
+  const flow = axes.xy.mul(field.z).add(axes.zw.mul(field.w)).toVar();
+  const distance = pool.select(river.y.sub(uv().length()), river.y.sub(field.x.abs())).toVar();
+  const outline = pool.select(smoothstep(river.y.sub(.35),river.y,uv().length()).oneMinus(),float(1));
+  const support = smoothstep(0,.12,distance).mul(smoothstep(0,.03,depth)).mul(outline);
+  const shelter = groundAt(u,q).b.clamp(0,1);
+  const rippleSlope = rings(texture(records).setSampler(false),q,time) as V2;
+  const splash = rippleSlope.length().mul(3).clamp(0,1);
+  const rock = smoothstep(-.06,.1,stone.z).oneMinus();
+  const base = mix(vec3(.13,.105,.069),vec3(.23,.22,.17),rock);
+  const roughness = mix(float(.86),float(.62),rock);
+  const bed = wetSurface(base, vec3(0,1,0), vec3(0,1,0), roughness, depth.negate(), splash,
+    rock.oneMinus(), smoothstep(0,.03,depth), support);
+  const key = envLight.bridge.keyRadiance;
+  const ambient = uniform(u.uFill.value);
+
+  let active: { tier: StreamTier; width: number; height: number; reversedDepth: boolean;
+    snapshot: ReturnType<typeof createOpaqueSnapshot>; ssr: ReturnType<typeof createStreamSSR> } | undefined;
+  const tier = () => envLight.smooth() ? 'smooth' : 'high';
+  // These nodes build against the current tier, including materials prewarmed as a detached window.
+  const optical = Fn(() => {
+    const quality = tier();
+    const capture = active?.tier === quality ? active : undefined;
+    const visibility = envLight.bridge.keyVisibility(p,bed.normal);
+    const irradiance = envLight.bridge.irradiance(p,bed.normal).mul(1 / Math.PI);
+    const surfaceRipples = rippleSlope.add(rainSlope(source.rainAtlas,u,q.div(4))).mul(1 / .12).toVar();
+    const nodes = streamSurfaceNodes({
+      tier: quality, light: envLight.bridge, snapshot: capture?.snapshot.target.texture ?? emptySnapshot,
+      ssr: capture?.ssr?.target.texture ?? emptySSR,
+      slopes: source.slopes, chart, caustics, time, level, bedHeight: level.sub(depth),
+      bedDirect: bed.albedo.mul(key).mul(bed.normal.dot(envLight.bridge.keyDir).max(0)).mul(visibility).mul(1 / Math.PI),
+      bedAmbient: bed.albedo.mul(irradiance.add(ambient)), fallbackFlow: flow, fallbackDistance: distance,
+      poolMask: support, sheltered: pool.select(float(1),float(0)), canopyVisibility: shelter.mul(-.75).add(1),
+      slopeDecode: s => s.xy.add(s.zw.mul(.5)).mul(255).sub(192).div(127).sub(surfaceRipples),
+    });
+    const debug = scalar(u.uDebugFlow).greaterThan(.5);
+    return vec4(debug.select(vec3(nodes.flow.mul(.5).add(.5),motion.z.div(1.02).clamp()),nodes.color),nodes.foam);
+  })() as V4;
+  m.colorNode = vec4(optical.rgb,1);
+  m.opacityNode = support;
+  if (outputs) {
+    // The scene MRT uses MaterialBlending. Its depth and motion cover the water write.
+    const reactive = unblendedMotion ? mix(float(.35),float(.8),optical.w) : float(1);
+    m.mrtNode = outputs({ previousWorldPosition: p, reactive }) as T.MRTNode;
+  }
+  let layout = 0;
+  m.customProgramCacheKey = () => `stream-optics-${tier()}-${layout}`;
+
+  const clearOpaque = () => {
+    if (!active) return;
+    const { snapshot, ssr } = active;
+    active = undefined;
+    snapshot.dispose();
+    ssr?.dispose();
+    layout++;
+    m.needsUpdate = true;
+  };
+  owner.own({ dispose: clearOpaque });
+  const view = new T.Vector3();
+  mesh.onBeforeRender = (_renderer,_scene,camera) => {
+    if (active || !surface.perspective.value) return;
+    camera.getWorldDirection(view);
+    const reach = view.y < -.01 ? Math.min(50, Math.max(0, (WATER_LEVEL - camera.position.y) / view.y)) : 12;
+    update(camera.position.x + view.x * reach, camera.position.z + view.z * reach);
+  };
+
+  bindShoreWetness(source,u,pools);
+  return { material: m, captureOpaque(frame: OpaqueWaterFrame) {
+    const { renderer, camera, color, depth, serial, width, height } = frame;
+    const quality = tier(), reversedDepth = renderer.reversedDepthBuffer;
+    const image = color.image as { width?: number; height?: number } | null;
+    const hasValidSize = Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0 &&
+      image?.width === width && image.height === height && depth.image.width === width && depth.image.height === height;
+    const budget = streamOpticsBytes(quality, width, height);
+    const current = renderer.getRenderTarget();
+    if (!surface.perspective.value || !hasValidSize || budget.total > budget.cap ||
+        current?.textures.includes(color) || current?.depthTexture === depth ||
+        !Number.isFinite(frame.focusX) || !Number.isFinite(frame.focusZ)) {
+      clearOpaque();
+      return false;
+    }
+    update(frame.focusX,frame.focusZ);
+    if (!active || active.tier !== quality || active.width !== width || active.height !== height ||
+        active.reversedDepth !== reversedDepth) {
+      clearOpaque();
+      const snapshot = createOpaqueSnapshot({ width,height,reversedDepth });
+      const ssr = createStreamSSR({ tier:quality,width,height,snapshot:snapshot.target.texture,chart,level:WATER_LEVEL });
+      ssr?.setPools(pools,pools.length / 4);
+      active = { tier:quality,width,height,reversedDepth,snapshot,ssr };
+      layout++;
+      m.needsUpdate = true;
+    }
+    const mrt = renderer.getMRT();
+    try {
+      renderer.setMRT(null);
+      active.snapshot.setSources(color,depth);
+      active.snapshot.render(renderer,camera);
+      active.ssr?.render(renderer,camera,serial);
+      return true;
+    } catch (error) {
+      clearOpaque();
+      throw error;
+    } finally {
+      renderer.setRenderTarget(current);
+      renderer.setMRT(mrt);
+    }
+  }, clearOpaque };
+}
 
 export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner: Owner, outputs?: SceneOutputs,
                                 unblendedMotion = false, envLight?: EnvLightContext): Generator<void,WaterSync,void> {
@@ -157,8 +363,6 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
   const sun = uniform(u.uKeyDir.value), key = uniform(u.uKeyColor.value), alignment = reflection.dot(sun).max(0);
   const glint = alignment.pow(900).mul(18).mul(smoothstep(.55,.8,waterH(lp.mul(.9).add(time.mul(.05)))));
   const sheen = alignment.pow(20).mul(.35).mul(smoothstep(.5,.85,waterH(advected.mul(vec2(.3,.12))))).mul(perspective.mul(-.6).add(1));
-  // keyVisibility defers tier selection to shader-build time via Fn(), so prewarmed
-  // windows prepared before setTier() still bind the active tier's cascade count.
   const keyVis = envLight ? envLight.bridge.keyVisibility(p,n).toVar() : cloudShade(u,q);
   if (envLight) m.customProgramCacheKey = () => envLight.smooth() ? 'water-s' : 'water-h';
   const light = key.mul(sun.y.max(0)).mul(glint.add(sheen)).mul(keyVis);
@@ -203,5 +407,14 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
     m.mrtNode = outputs({ previousWorldPosition: p, reactive }) as T.MRTNode;
   }
   mesh.material = m;
-  return Object.assign(sync,{ records: map });
+  if (!envLight) return Object.assign(sync,{ records: map });
+  const physical = bindPhysicalWater(surface,u,owner,source,map,envLight,outputs,unblendedMotion);
+  const applyView = () => {
+    sync();
+    const perspective = !!surface.perspective.value;
+    if (!perspective) physical.clearOpaque();
+    mesh.material = perspective ? physical.material : m;
+  };
+  applyView();
+  return Object.assign(applyView,{ records: map, captureOpaque: physical.captureOpaque, clearOpaque: physical.clearOpaque });
 }
