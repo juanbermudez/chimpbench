@@ -456,6 +456,167 @@ test('R1-1: Phase A collectSupports matches Phase B state (< 0.01 kg) across put
   }
 });
 
+test('R4-1: startPutDown subtracts exact applied carrier displacement during trunk-to-branch blend and hosted-carrier seating', () => {
+  installDom();
+  const tree: Tree = { id: 1, species: 'Ficus', common: 'fig', position: [0, 0, -6], height: 12, canopy: 5, fruit: 0.5, maxFruit: 1 };
+  const camera = new THREE.PerspectiveCamera(40, 1440 / 900, 0.05, 400);
+  camera.position.set(0, 6, 4); camera.lookAt(0, 6, -6); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+
+  // 4a. Weighted trunk-to-branch carrier put-down (female 20 + male infant 11, 60 Hz, 15x playback):
+  // pulse (0, -0.05, 0) at frame 427 and continuous sinusoid through frame 427 -> 0 from 428 onward vs always-zero control.
+  {
+    type OffsetMode = 'zero' | 'pulse427' | 'sin427';
+    const evalOffset = (mode: OffsetMode, fIdx: number, out: THREE.Vector3) => {
+      if (mode === 'pulse427') {
+        if (fIdx === 427) out.set(0, -0.05, 0);
+        else out.set(0, 0, 0);
+      } else if (mode === 'sin427') {
+        if (fIdx >= 0 && fIdx <= 427) out.set(0.08 * Math.sin(0.2 * fIdx), -0.05 * Math.cos(0.15 * fIdx), 0.06 * Math.sin(0.31 * fIdx));
+        else out.set(0, 0, 0);
+      } else {
+        out.set(0, 0, 0);
+      }
+    };
+    const runWeighted = (mode: OffsetMode, paired: boolean) => {
+      const mother = makeChimp(20, { sex: 'female', age: 22, position: [1.5, 6, -6], action: 'rest', targetId: 1 });
+      const infant = makeChimp(11, { sex: 'male', age: 1.2, stage: 'infant', position: [2.4, 6, -6], action: 'forage', motherId: 20, targetId: 1 });
+      const world = makeWorld([mother, infant], [tree]);
+      const scene = new THREE.Scene();
+      let curFrame = 0, inPhaseA = false, phaseAOffCalls = 0;
+      const layer = createCreatures({
+        scene, world, container: stubContainer(1440, 900),
+        groundHeight: () => 0,
+        treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
+        trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
+        branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
+        limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
+        branchOffset(_tree, _seed, out, _u, previous) {
+          if (inPhaseA) phaseAOffCalls++;
+          evalOffset(mode, previous ? curFrame - 1 : curFrame, out);
+          return true;
+        },
+      }) as DebugLayer;
+      const f: CreatureFrame = {
+        dt: 1 / 60, elapsed: 0, selectedId: 20, simRate: 15, playbackRate: 15, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
+        viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+      };
+      const snaps = new Map<number, { sy: number; cy: number; bx: number; by: number; bz: number; carry: number; putDown: boolean }>();
+      let ecoClock = 0, ticks = 0, motherTrunkK427 = 0;
+      for (let i = 0; i <= 500; i++) {
+        curFrame = i;
+        ecoClock += (1 / 60) * 15;
+        while (ecoClock >= 15 - 1e-9) {
+          ecoClock = Math.max(0, ecoClock - 15); ticks++; world.tick = ticks; world.time += 15 / 3600;
+          if (ticks >= 2 && ticks < 5) { mother.action = 'climb'; mother.position[0] = 0.2; mother.position[1] = Math.max(1.5, 6 - (ticks - 1) * 1.1); }
+          else if (ticks >= 5) { mother.action = 'rest'; mother.position[0] = 1.5; mother.position[1] = 6; }
+        }
+        if (i === 59) { infant.action = 'nurse'; infant.position[0] = 1.5; }
+        if (i === 428) { infant.action = 'forage'; infant.position[0] = 2.4; }
+        f.elapsed = (i + 1) / 60;
+        f.subTick = ecoClock / 15;
+        if (paired) { inPhaseA = true; layer.collectSupports(f); inPhaseA = false; }
+        layer.update(f);
+        const mA = layer.debug.anim!(20)!, iA = layer.debug.anim!(11)!;
+        if (i === 427) motherTrunkK427 = mA.trunkK;
+        if (i === 427 || i === 428 || i === 440 || i === 452 || i === 490) {
+          snaps.set(i, { sy: iA.cr.sy, cy: iA.cr.cy, bx: iA.bx, by: iA.by, bz: iA.bz, carry: iA.carry, putDown: iA.putDown });
+        }
+      }
+      layer.dispose();
+      return { snaps, motherTrunkK427, phaseAOffCalls };
+    };
+    for (const paired of [false, true]) {
+      const tag = paired ? 'paired' : 'update-only';
+      const base = runWeighted('zero', paired);
+      assert.equal(base.phaseAOffCalls, 0, `${tag} zero: 0 Phase A branchOffset reads`);
+      assert.ok(base.motherTrunkK427 > 0.2 && base.motherTrunkK427 < 0.8, `${tag}: mother blending off trunk at 427 (trunkK=${base.motherTrunkK427.toFixed(4)})`);
+      assert.ok(base.snaps.get(427)!.carry !== 0, `${tag}: infant carried at 427`);
+      assert.ok(base.snaps.get(428)!.putDown, `${tag}: put-down starts at 428`);
+      assert.equal(base.snaps.get(452)!.carry, 0, `${tag}: infant independent at 452`);
+      for (const mode of ['pulse427', 'sin427'] as const) {
+        const cur = runWeighted(mode, paired);
+        assert.equal(cur.phaseAOffCalls, 0, `${tag}/${mode}: 0 Phase A branchOffset reads`);
+        const tol = mode === 'pulse427' ? 1e-9 : 1e-5; // pulse427 is exact 0 mm; sin427 retains only sub-0.01 mm carry-spring history from 369 frames of sway
+        for (const frameIdx of [428, 440, 452, 490]) {
+          const a = cur.snaps.get(frameIdx)!, b = base.snaps.get(frameIdx)!;
+          assert.ok(Math.abs(a.sy - b.sy) < tol, `${tag}/${mode} f=${frameIdx}: cr.sy err ${((a.sy - b.sy) * 1000).toFixed(6)} mm`);
+          assert.ok(Math.abs(a.cy - b.cy) < tol, `${tag}/${mode} f=${frameIdx}: cr.cy err ${((a.cy - b.cy) * 1000).toFixed(6)} mm`);
+          if (frameIdx >= 440) {
+            const dXyz = Math.hypot(a.bx - b.bx, a.by - b.by, a.bz - b.bz);
+            assert.ok(dXyz < tol, `${tag}/${mode} f=${frameIdx}: rendered XYZ err ${(dXyz * 1000).toFixed(6)} mm`);
+          }
+        }
+      }
+    }
+  }
+
+  // 4b. Hosted-carrier put-down: carrier 31 rests beside host 30 on host 30's deflected bough (seed 30 deflects on frame 59,
+  // seed 31 & 32 have 0 own offset), and infant 32 puts down at frame 60 -> 0 mm residual error vs zero control.
+  {
+    const runHosted = (pulse: boolean, paired: boolean) => {
+      const host = makeChimp(30, { sex: 'male', age: 24, position: [1.5, 6, -6], action: 'rest', targetId: 1 });
+      const mother = makeChimp(31, { sex: 'female', age: 22, position: [1.5, 6, -6], action: 'rest', targetId: 1 });
+      const infant = makeChimp(32, { sex: 'male', age: 1.2, stage: 'infant', position: [2.4, 6, -6], action: 'forage', motherId: 31, targetId: 1 });
+      const world = makeWorld([host, mother, infant], [tree]);
+      const scene = new THREE.Scene();
+      let curFrame = 0, inPhaseA = false, phaseAOffCalls = 0;
+      const layer = createCreatures({
+        scene, world, container: stubContainer(1440, 900),
+        groundHeight: () => 0,
+        treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
+        trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
+        branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
+        limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
+        branchOffset(_tree, seed, out, _u, previous) {
+          if (inPhaseA) phaseAOffCalls++;
+          const fAt = previous ? curFrame - 1 : curFrame;
+          if (pulse && seed === 30 && fAt === 59) out.set(0.08, -0.05, 0.04);
+          else out.set(0, 0, 0);
+          return true;
+        },
+      }) as DebugLayer;
+      const f: CreatureFrame = {
+        dt: 1 / 60, elapsed: 0, selectedId: 31, simRate: 15, playbackRate: 15, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0,
+        viewW: 1440, viewH: 900, layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+      };
+      const snaps = new Map<number, { sy: number; cy: number; bx: number; by: number; bz: number; carry: number; putDown: boolean }>();
+      let motherHost59 = -1;
+      for (let i = 0; i <= 110; i++) {
+        curFrame = i;
+        if (i % 60 === 0 && i > 0) { world.tick++; world.time += 15 / 3600; }
+        if (i === 15) { infant.action = 'nurse'; infant.position[0] = 1.6; }
+        if (i === 60) { infant.action = 'forage'; infant.position[0] = 2.4; }
+        f.elapsed = (i + 1) / 60;
+        if (paired) { inPhaseA = true; layer.collectSupports(f); inPhaseA = false; }
+        layer.update(f);
+        const mA = layer.debug.anim!(31)!, iA = layer.debug.anim!(32)!;
+        if (i === 59) motherHost59 = mA.cr.seatHost;
+        if (i === 59 || i === 60 || i === 72 || i === 85 || i === 110) {
+          snaps.set(i, { sy: iA.cr.sy, cy: iA.cr.cy, bx: iA.bx, by: iA.by, bz: iA.bz, carry: iA.carry, putDown: iA.putDown });
+        }
+      }
+      layer.dispose();
+      return { snaps, motherHost59, phaseAOffCalls };
+    };
+    for (const paired of [false, true]) {
+      const tag = paired ? 'paired' : 'update-only';
+      const base = runHosted(false, paired);
+      const cur = runHosted(true, paired);
+      assert.equal(cur.phaseAOffCalls, 0, `${tag} hosted: 0 Phase A branchOffset reads`);
+      assert.equal(cur.motherHost59, 30, `${tag} hosted: carrier 31 seated on host 30 at frame 59`);
+      assert.ok(cur.snaps.get(59)!.carry !== 0 && cur.snaps.get(60)!.putDown, `${tag} hosted: put-down starts at 60`);
+      assert.equal(cur.snaps.get(85)!.carry, 0, `${tag} hosted: infant independent by 85`);
+      for (const frameIdx of [60, 72, 85, 110]) {
+        const a = cur.snaps.get(frameIdx)!, b = base.snaps.get(frameIdx)!;
+        assert.ok(Math.abs(a.sy - b.sy) < 1e-9, `${tag} hosted f=${frameIdx}: cr.sy err ${((a.sy - b.sy) * 1000).toFixed(6)} mm`);
+        assert.ok(Math.abs(a.cy - b.cy) < 1e-9, `${tag} hosted f=${frameIdx}: cr.cy err ${((a.cy - b.cy) * 1000).toFixed(6)} mm`);
+        const dXyz = Math.hypot(a.bx - b.bx, a.by - b.by, a.bz - b.bz);
+        assert.ok(dXyz < 1e-9, `${tag} hosted f=${frameIdx}: rendered XYZ err ${(dXyz * 1000).toFixed(6)} mm`);
+      }
+    }
+  }
+});
+
 test('R1-2 / R2-2: single-actor +12 m teleport resets kinetic history & suppresses limbContactMask across entire jump interval while neighbor keeps continuity', () => {
   installDom();
   const variants = [

@@ -4490,9 +4490,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       let rx = a.bx, ry = a.by, rz = a.bz;
       if (ctx.branchOffset && a.carrierId >= 0) {
         const m = anims.get(a.carrierId);
-        if (m && branchShiftFrame[m.slot] === frameNo - 1) {
+        if (m && appliedBranchShiftFrame[m.slot] === frameNo - 1) {
           const mo = m.slot * 3;
-          rx -= branchShift[mo]; ry -= branchShift[mo + 1]; rz -= branchShift[mo + 2];
+          rx -= appliedBranchShift[mo]; ry -= appliedBranchShift[mo + 1]; rz -= appliedBranchShift[mo + 2];
         }
       }
       a.cr.sx = a.cr.cx = rx; a.cr.sy = a.cr.cy = ry; a.cr.sz = a.cr.cz = rz; a.cr.seated = true; a.cr.cFrame = frameNo - 1;
@@ -4715,6 +4715,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const order = new Array<Anim>(CAPACITY);
   const branchShift = new Float64Array(CAPACITY * 3);
   const branchShiftFrame = new Int32Array(CAPACITY).fill(-1);
+  const appliedBranchShift = new Float64Array(CAPACITY * 3);
+  const appliedBranchShiftFrame = new Int32Array(CAPACITY).fill(-1);
   let orderCount = 0;
   let plantMinPx = 45;
   /** Apply the current frame's WoodQueries.branchOffset once to animal h's support frame & non-persistent bough origin (zero alloc). */
@@ -4733,8 +4735,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       h.cr.gx += dx; h.cr.gy += dy; h.cr.gz += dz;
     }
   }
-  /** Non-destructively apply this frame's branchOffset to animal a's deflected support, hosted bough, and rendered body. */
+  /** Non-destructively apply this frame's branchOffset to animal a's deflected support, hosted bough, and rendered body, recording the exact applied body displacement for put-down rest seeding. */
   function applyBranchDeflection(a: Anim): void {
+    const sl = a.slot, ao = sl * 3;
+    appliedBranchShiftFrame[sl] = frameNo;
+    appliedBranchShift[ao] = 0; appliedBranchShift[ao + 1] = 0; appliedBranchShift[ao + 2] = 0;
     if (a.branch.valid && a.cr.ownFrame === frameNo) ensureBranchOffset(a);
     if (!a.cr.onBranch || (a.carry !== 0 && !a.putDown)) return;
     const src = a.cr.seatHost >= 0 ? (anims.get(a.cr.seatHost) ?? a) : a;
@@ -4748,10 +4753,12 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const ks = kt * kt * (3 - 2 * kt);
       w = 1 - (ks > low ? ks : low);
     }
-    a.bx += branchShift[so] * w;
-    a.by += branchShift[so + 1] * w;
-    a.baseBy += branchShift[so + 1] * w;
-    a.bz += branchShift[so + 2] * w;
+    const dx = branchShift[so] * w, dy = branchShift[so + 1] * w, dz = branchShift[so + 2] * w;
+    appliedBranchShift[ao] = dx; appliedBranchShift[ao + 1] = dy; appliedBranchShift[ao + 2] = dz;
+    a.bx += dx;
+    a.by += dy;
+    a.baseBy += dy;
+    a.bz += dz;
   }
   /** Shared pre-env frame advance (Phase A when collectSupports runs, else Phase B update-only): timing, roster, paths, drawn act, carry, layout, motion, rest-frame placement & transfer (ZERO FK, ZERO camera, ZERO branchOffset). */
   function preparePreFK(frame: CreatureFrame) {
