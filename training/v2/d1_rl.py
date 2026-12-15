@@ -28,6 +28,7 @@ import random
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -630,6 +631,7 @@ def run_dev_eval(
     v12_disambiguate: bool = False,
     base_max_tokens: int = 256,
     include_telemetry_v12: bool = False,
+    include_ladder_stats: bool = False,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     cfg: dict[str, Any] = {
@@ -651,11 +653,22 @@ def run_dev_eval(
         cfg["baseMaxTokens"] = int(base_max_tokens)
     if include_telemetry_v12:
         cfg["includeTelemetryV12"] = True
+    if include_ladder_stats:
+        cfg["includeLadderStats"] = True
     policy = MemoryAugmentedPolicy(backend, mem_cfg, temperature=temperature, seed=101, persist_dir=persist_dir)
     try:
         with VecEnvBridge(cfg) as bridge:
             rollout = collect_rollout(bridge, policy)
         agg = aggregate_stats(rollout.stats)
+        if include_ladder_stats:
+            agg["start_rule"] = {
+                label: sum(row["startRule"][key] for row in rollout.stats) / len(rollout.stats)
+                for label, key in (("fruit_share", "fruitShare"), ("mean_daily_km", "meanDailyKm"))
+            }
+            nights = [(row["arborealNightTicks"], row["nightExposureTicks"]) for row in rollout.stats]
+            night_ticks = sum(total for _, total in nights)
+            agg["arboreal_night_nest_share"] = (sum(nested for nested, _ in nights) / night_ticks
+                                                 if night_ticks else None)
         graph_sum = policy.graph_summary()
         agg["graph"] = graph_sum
         if include_telemetry_v12:
@@ -1751,6 +1764,7 @@ def run_rl_training(
     smoke: bool = False,
     nested_cv: bool = False,
     incumbent_dev: dict[str, Any] | None = None,
+    include_ladder_stats: bool = False,
 ) -> dict[str, Any]:
     use_v12 = critic_version.lower() == "v12"
     default_days = 1.5 if use_v12 else 1.0
@@ -1791,6 +1805,7 @@ def run_rl_training(
             v12_disambiguate=v12_disambiguate,
             base_max_tokens=base_max_tokens,
             include_telemetry_v12=include_telemetry_v12,
+            include_ladder_stats=include_ladder_stats,
         )
 
     if nested and dev_every > 0 and incumbent_dev is None:
@@ -2038,6 +2053,7 @@ def run_closed_loop_threats(
     control_min_age: float = 0.0,
     v12_disambiguate: bool = False,
     base_max_tokens: int = 256,
+    extinction_window: bool = False,
 ) -> dict[str, Any]:
     """Run live 15-minute closed-loop snake & stranger-playback episodes via src/rl/closed-loop-threats.ts."""
     node = os.environ.get("CHIMPBENCH_NODE") or shutil.which("node")
@@ -2077,6 +2093,7 @@ def run_closed_loop_threats(
             "includeTensor": False,
             "includeBioMeta": True,
             "rulesOnly": False,
+            "extinctionWindow": extinction_window,
         }
         if v12_disambiguate:
             init_cfg["v12Disambiguate"] = True
@@ -2130,6 +2147,10 @@ def run_sealed_eval(
     blinded_file: Path | None = None,
     checkpoint_prefix: Path | None = None,
     resume: Path | None = None,
+    checkpoint_every_days: int = 30,
+    ladder_readout: bool = False,
+    on_decisions: Callable[[list[dict[str, Any]], list[tuple[int, list[float]]]], None] | None = None,
+    on_checkpoint: Callable[[Path, int, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run the frozen Tier-3 evaluation with phase-gated results and periodic checkpoints."""
     from runtime_checkpoint import policy_checkpoint_file, restore_policy_checkpoint, save_policy_checkpoint
@@ -2141,9 +2162,9 @@ def run_sealed_eval(
         header = json.loads(resume.with_suffix("").with_suffix(".json").read_text(encoding="utf-8"))
         resume_hash = header["policyCheckpointHash"]
         restore_policy_checkpoint(policy, policy_checkpoint_file(Path(f"{resume}.policy.zip"), resume_hash), resume_hash)
-    if days >= 30 and checkpoint_prefix is None:
+    if days >= checkpoint_every_days and checkpoint_prefix is None:
         if persist_dir is None:
-            raise ValueError("A checkpoint prefix is required for runs of 30 days or longer")
+            raise ValueError("A checkpoint prefix is required for this duration")
         checkpoint_prefix = persist_dir / "simulation"
     node = os.environ.get("CHIMPBENCH_NODE") or shutil.which("node")
     if not node:
@@ -2208,6 +2229,8 @@ def run_sealed_eval(
             "phase": phase,
             "blindedFile": str(blinded_file.resolve()) if blinded_file else "",
             "checkpointPrefix": str(checkpoint_prefix.resolve()) if checkpoint_prefix else "",
+            "checkpointEveryDays": checkpoint_every_days,
+            "ladderReadout": ladder_readout,
             "resume": str(resume) if resume else "",
             "policyCheckpointHash": resume_hash,
         }
@@ -2222,12 +2245,16 @@ def run_sealed_eval(
             if "checkpointFile" in resp:
                 file = Path(resp["checkpointFile"])
                 sha256 = save_policy_checkpoint(policy, Path(f"{file}.policy.zip"), content_addressed=True)
+                if on_checkpoint is not None:
+                    on_checkpoint(file, resp["checkpointDay"], policy.graph_summary())
                 resp = rpc({"cmd": "checkpoint", "policyCheckpointHash": sha256})
                 continue
             batch = resp["batch"]
             if not batch:
                 raise RuntimeError("sealed-field stopped without a decision or checkpoint")
             decs = policy(batch)
+            if on_decisions is not None:
+                on_decisions(batch, decs)
             acts = [{"reqId": int(item["reqId"]), "index": int(ci)} for item, (ci, _) in zip(batch, decs)]
             resp = rpc({"cmd": "step", "actions": acts})
         result = resp.get("scorecard") or resp.get("result") or {}

@@ -13,6 +13,7 @@ import { observeTensor } from './tensor';
 import { attachNewbornGuard, checkDecisionRequest, createDecisionBiology, detachNewbornGuard, decisionBioMeta, decisionKey, decisionPacket, decisionSnapshot, observeDecisionBiology, settleDecision, validateSubmissions, type DecisionBiology } from './decision-runtime';
 import { TelemetryV12Accumulator } from './telemetry-v12';
 import { TICKS_PER_DAY } from './vec-env';
+import { recordLadderTick, startLadderReadout } from './ladder-readout';
 import { PROFILES, TARGET_FOLLOW } from '../field/config';
 import { patrolAccuracy } from '../field/classifiers';
 import { derive } from '../field/derive';
@@ -74,6 +75,8 @@ interface InitCfg {
   phase?: 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6';
   blindedFile?: string;
   checkpointPrefix?: string;
+  checkpointEveryDays?: number;
+  ladderReadout?: boolean;
   resume?: string;
   policyCheckpointHash?: string;
 }
@@ -108,6 +111,7 @@ interface SealedWorldSlot {
   viability: ReturnType<typeof viabilityStart>;
   lastPos: Map<number, [number, number]>;
   telemetryV12?: TelemetryV12Accumulator;
+  ladderReadout?: ReturnType<typeof startLadderReadout>;
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
 
@@ -121,8 +125,13 @@ let lastBatch: Array<Record<string, unknown>> = [];
 let completedScorecard: ReturnType<typeof finishAndScore> | undefined;
 
 function checkpointSettings(c: Required<InitCfg>) {
-  const { checkpointPrefix: _prefix, resume: _resume, policyCheckpointHash: _hash, blindedFile: _file, ...settings } = c;
-  return settings;
+  const { checkpointPrefix: _prefix, resume: _resume, policyCheckpointHash: _hash, blindedFile: _file,
+    checkpointEveryDays, ladderReadout, ...settings } = c;
+  return {
+    ...settings,
+    ...(checkpointEveryDays === CHECKPOINT_DAYS ? {} : { checkpointEveryDays }),
+    ...(ladderReadout ? { ladderReadout } : {}),
+  };
 }
 
 function restoreRun(raw: InitCfg): void {
@@ -192,6 +201,8 @@ function initWorlds(raw: InitCfg): void {
     phase: raw.phase ?? 'G1',
     blindedFile: raw.blindedFile ?? '',
     checkpointPrefix: raw.checkpointPrefix ?? '',
+    checkpointEveryDays: raw.checkpointEveryDays ?? CHECKPOINT_DAYS,
+    ladderReadout: raw.ladderReadout ?? false,
     resume: raw.resume ?? '',
     policyCheckpointHash: raw.policyCheckpointHash ?? '',
   };
@@ -200,10 +211,11 @@ function initWorlds(raw: InitCfg): void {
 
   if (!['G1', 'G2', 'G3', 'G4', 'G5', 'G6'].includes(cfg.phase)) throw new Error('Invalid evaluation phase');
   if (!Array.isArray(cfg.seeds) || !cfg.seeds.length || !Number.isFinite(cfg.days) || cfg.days <= 0) throw new Error('Invalid evaluation seeds or duration');
-  if (cfg.days >= CHECKPOINT_DAYS && !cfg.checkpointPrefix) throw new Error('A checkpoint prefix is required for runs of 30 days or longer');
+  if (!Number.isSafeInteger(cfg.checkpointEveryDays) || cfg.checkpointEveryDays < 1) throw new Error('Invalid checkpoint interval');
+  if (cfg.days >= cfg.checkpointEveryDays && !cfg.checkpointPrefix) throw new Error('A checkpoint prefix is required');
   lastBatch = [];
   completedScorecard = undefined;
-  nextCheckpointDay = CHECKPOINT_DAYS;
+  nextCheckpointDay = cfg.checkpointEveryDays;
   if (raw.resume) {
     restoreRun(raw);
     return;
@@ -252,6 +264,7 @@ function initWorlds(raw: InitCfg): void {
       viability: viabilityStart(world),
       lastPos: new Map(),
       ...(cfg!.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator(world) } : {}),
+      ...(cfg!.ladderReadout ? { ladderReadout: startLadderReadout(world, cfg!.minAge) } : {}),
       queuedStage2: [],
     };
   });
@@ -289,6 +302,7 @@ function flushObservedTick(s: SealedWorldSlot): void {
   truthStep(s.truth, s.world, s.energy.state.milkTick);
   energyAfter(s.energy.state, s.energy.acc, s.world, tick);
   rhythmStep(s.rhythm, s.world, tick);
+  if (s.ladderReadout) recordLadderTick(s.ladderReadout, s.world, tick + 1);
   const stepDist = s.telemetryV12 ? new Map<number, number>() : null;
   for (const c of s.world.chimps) {
     if (!c.alive || c.controller !== 'model') continue;
@@ -564,6 +578,7 @@ function finishAndScore() {
     waitingRestShare: totalCtrl > 0 ? Math.round((totalWait / totalCtrl) * 10000) / 10000 : 0,
     deaths: results.reduce((a, r) => a + (r.counts.deaths ?? 0), 0),
     rows: rows.filter(r => reveal || !blindIds.has(r.id)).map(publicRow),
+    ...(cfg.ladderReadout ? { dailyBySeed: slots.map(s => ({ seed: s.seed, days: s.ladderReadout!.days })) } : {}),
     ...(cfg.includeTelemetryV12
       ? {
           telemetryBySeed: slots.map(s => ({
@@ -611,9 +626,9 @@ async function main(): Promise<void> {
         const due = checkpointDue();
         const file = msg.file ?? (due ? `${cfg.checkpointPrefix}.ckpt-d${nextCheckpointDay}.v8.gz` : '');
         if (!file) throw new Error('Missing checkpoint file');
-        saveRun(file, msg.policyCheckpointHash ?? '', due ? nextCheckpointDay + CHECKPOINT_DAYS : nextCheckpointDay);
+        saveRun(file, msg.policyCheckpointHash ?? '', due ? nextCheckpointDay + cfg.checkpointEveryDays : nextCheckpointDay);
         if (due) {
-          nextCheckpointDay += CHECKPOINT_DAYS;
+          nextCheckpointDay += cfg.checkpointEveryDays;
           sendBatch();
         } else send({ ok: true, checkpointFile: file });
       } else if (msg.cmd === 'close') {

@@ -46,6 +46,7 @@ interface Config {
   subjectMinAge: number;
   /** Extra diurnal sample days (after 0.35d) scanned for natural >= 3 adult-male parties so playback_large_party reaches >= 20 episodes. */
   extraLargePartyDays: number[];
+  extinctionWindow: boolean;
 }
 
 type EpisodeKind = 'snake_model' | 'playback_small_party' | 'playback_large_party';
@@ -81,6 +82,8 @@ interface SubjectTrack {
   ateNearThreat: boolean;
   injuredStart: number;
   preregistered: PreregisteredTrack;
+  acuteEndDistM?: number;
+  postStimulusNearTicks?: number;
 }
 
 interface EpisodeSlot {
@@ -92,6 +95,8 @@ interface EpisodeSlot {
   stimulusId: number;
   firstResponseCallId: number;
   acuteEndTick: number;
+  stimulusEndH: number;
+  extended: boolean;
   endTick: number;
   lastObservedTick: number;
   subjects: SubjectTrack[];
@@ -176,6 +181,11 @@ function spawnEpisode(
       : adultMales >= 3
         ? 'playback_large_party'
         : 'playback_small_party';
+  const extended = cfg!.extinctionWindow && !episodes.some(ep => ep.seed === seed && ep.extended
+    && (ep.kind === 'snake_model') === (kind === 'snake_model'));
+  const duration = extended
+    ? Math.max(cfg!.durationTicks, Math.ceil((st.end - w.time + 2.5) * TICKS_PER_DAY / 24))
+    : cfg!.durationTicks;
   if (!cfg!.rulesOnly) attachNewbornGuard(w, cfg!.controlMinAge);
   episodes.push({
     idx: episodes.length,
@@ -186,7 +196,9 @@ function spawnEpisode(
     stimulusId: st.id,
     firstResponseCallId: w.nextId,
     acuteEndTick: w.tick + TICKS_PER_DAY / 96,
-    endTick: w.tick + cfg!.durationTicks,
+    stimulusEndH: st.end,
+    extended,
+    endTick: w.tick + duration,
     lastObservedTick: w.tick,
     subjects,
     decisions: 0,
@@ -214,6 +226,7 @@ function initEpisodes(raw: Partial<Config>): void {
     controlMinAge: raw.controlMinAge ?? 0,
     subjectMinAge: raw.subjectMinAge ?? 12,
     extraLargePartyDays: raw.extraLargePartyDays ?? (seeds.length >= 4 ? [0.55, 0.75] : []),
+    extinctionWindow: raw.extinctionWindow ?? false,
   };
   episodes = [];
   pending.clear();
@@ -307,6 +320,11 @@ function recordSubjectTick(ep: EpisodeSlot): void {
     const c = byId.get(s.chimpId);
     if (!c || !c.alive) continue;
     const d = dist2(c.position[0], c.position[2], ep.stimPos[0], ep.stimPos[1]);
+    if (ep.extended && ep.world.time > ep.stimulusEndH && d <= 15) {
+      s.postStimulusNearTicks = (s.postStimulusNearTicks ?? 0) + 1;
+    }
+    if (ep.extended && ep.world.tick > ep.acuteEndTick) continue;
+    if (ep.extended) s.acuteEndDistM = d;
     if (d > s.maxDistM) s.maxDistM = d;
     if (d < s.minDistM) s.minDistM = d;
     const act = c.action;
@@ -494,7 +512,7 @@ function applyActions(actions: Array<{ reqId: number; index: number }>): void {
       ep.decisions++;
       const chosenKind = optionKind(chosen);
       const subj = ep.subjects.find(s => s.chimpId === p.chimpId);
-      if (subj) {
+      if (subj && (!ep.extended || ep.world.tick <= ep.acuteEndTick)) {
         if (chosen.action === 'flee') subj.fled = true;
         if (chosen.action === 'alarm') subj.alarmed = true;
         if (chosenKind === 'avoid_strangers' || chosen.action === 'flee' || chosenKind === 'go_home') subj.avoidedOrRetreated = true;
@@ -513,7 +531,8 @@ function summarize(): Record<string, unknown> {
       const byId = index(e.world).byId;
       return e.subjects.map(s => {
         const c = byId.get(s.chimpId);
-        const endDistM = c && c.alive ? dist2(c.position[0], c.position[2], e.stimPos[0], e.stimPos[1]) : s.startDistM;
+        const endDistM = e.extended ? s.acuteEndDistM ?? s.startDistM :
+          c && c.alive ? dist2(c.position[0], c.position[2], e.stimPos[0], e.stimPos[1]) : s.startDistM;
         return {
           ...s,
           endDistM,
@@ -588,6 +607,11 @@ function summarize(): Record<string, unknown> {
     fallbacks: episodes.reduce((a, e) => a + e.fallbacks, 0),
     legacy_threat_score: composite(snake.spatial_evasion_rate, small.retreat_rate, large.net_approach_rate),
     preregistered_threat_score: composite(snake.preregistered_response_rate, small.preregistered_response_rate, large.preregistered_response_rate),
+    ...(cfg!.extinctionWindow ? { extinction_window: episodes.filter(ep => ep.extended).map(ep => ({
+      seed: ep.seed, kind: ep.kind, hours_after_stimulus: 2.5, subjects: ep.subjects.length,
+      subjects_revisited_15m: ep.subjects.filter(subject => (subject.postStimulusNearTicks ?? 0) > 0).length,
+      near_stimulus_subject_ticks: ep.subjects.reduce((sum, subject) => sum + (subject.postStimulusNearTicks ?? 0), 0),
+    })) } : {}),
     by_kind: byKind,
   };
 }
