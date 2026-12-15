@@ -942,6 +942,10 @@ class TestV11Framework(unittest.TestCase):
             d = {
                 "sex": "male", "lactating": False, "age": 20.0, "stage": "adult",
                 "rankOrder": 3, "isAlpha": False, "swelling": 0.0, "hour": 12.0,
+                "cBuf": 0.0,
+                "cBulk": 0.0,
+                "daylight": 1.0,
+                "inArborealNest": False,
                 "phase": "day", "fruitNearby": 2, "nearBorder": False, "partySize": 5,
                 "energyDeficit": 0.1, "deficit": 0.0, "needKcal": 0.0, "relReserve": 0.0,
                 "hunger": 0.2, "gutFill": 0.4, "hindFill": 0.2, "waterDeficit": 0.0,

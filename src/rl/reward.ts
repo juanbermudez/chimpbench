@@ -1,5 +1,5 @@
 import type { Chimp, World } from '../types';
-import { digestaCaps, ledgerOf, massOf } from '../sim/energy';
+import { deficitDrive, digestaCaps, energyNeed, massOf } from '../sim/energy';
 import { daylightAt } from '../sim/environment';
 import { dominates, maternalKin } from '../sim/hierarchy';
 import { paramsOf } from '../sim/params';
@@ -64,11 +64,6 @@ export interface ArousalReadout {
   recentMateRelief: boolean;
 }
 
-export interface MaternalSepReadout {
-  matSep: number;
-  guardSep: number;
-}
-
 export interface RewardWeights {
   energy: number;
   water: number;
@@ -119,8 +114,8 @@ export function computeEnergyPhysics(world: World, c: Chimp): EnergyPhysicsReado
   const P = paramsOf(world);
   const kg = Math.max(2, massOf(c, P));
   const eAvgFallback = P.ledgerRmrCoef / 24 * Math.pow(kg, P.ledgerRmrExp) * P.ledgerActRest * P.ledgerWildCostMult;
-  if (P.energyLedger === 1) {
-    const L = ledgerOf(c, P);
+  const L = P.energyLedger === 1 ? ix(c).en : undefined;
+  if (L) {
     const usable = Math.max(100, kg * P.ledgerReserveKcalPerKg);
     const relReserve = clamp(L.res / usable, -1.2, 1.0);
     const eAvg = (L.eAvg !== undefined && Number.isFinite(L.eAvg) && L.eAvg > 0) ? L.eAvg : eAvgFallback;
@@ -136,7 +131,7 @@ export function computeEnergyPhysics(world: World, c: Chimp): EnergyPhysicsReado
       if (L.dm !== undefined && L.dm > 1e-3) gutDensity = Math.max(0, L.gut / L.dm);
       if (L.hind !== undefined && capH > 0) hindFill = clamp(L.hind / capH, 0, 1);
     }
-    const cBulk = gutFill * Math.max(0, 1 - gutDensity / 1.26);
+    const cBulk = gutFill * Math.max(0, 1 - gutDensity / 1.25);
     const cHind = Math.max(0, hindFill - 0.70);
     return { relReserve, eDayEff, fastBufDays, cBuf, gutFill, gutDensity, cBulk, hindFill, cHind };
   }
@@ -300,40 +295,6 @@ export function computeBorderStaleness(
   return maxStale;
 }
 
-/** Infant/juvenile maternal separation & lactating-mother guard separation (v12 §3.1A). */
-export function computeMaternalSeparation(world: World, c: Chimp): MaternalSepReadout {
-  const x = ix(c);
-  const idx = index(world);
-  const byId = idx.byId;
-  let matSep = 0;
-  if (!isInArborealNest(world, c)) {
-    if (!x.weaned && c.motherId > 0) {
-      const mother = byId.get(c.motherId);
-      if (mother && mother.alive) {
-        const d = Math.hypot(c.position[0] - mother.position[0], c.position[2] - mother.position[2]);
-        matSep = Math.pow(clamp((d - 5) / 30, 0, 1), 2);
-      }
-    } else if (c.age < 7) {
-      const carerId = x.caretaker > 0 ? x.caretaker : c.motherId;
-      const carer = carerId > 0 ? byId.get(carerId) : undefined;
-      if (carer && carer.alive) {
-        const d = Math.hypot(c.position[0] - carer.position[0], c.position[2] - carer.position[2]);
-        matSep = Math.pow(clamp((d - 15) / 30, 0, 1), 2);
-      }
-    }
-  }
-  let guardSep = 0;
-  if (c.lactating) {
-    for (const k of world.chimps) {
-      if (!k.alive || k.motherId !== c.id || ix(k).weaned) continue;
-      const d = Math.hypot(c.position[0] - k.position[0], c.position[2] - k.position[2]);
-      const g = Math.pow(clamp((d - 12) / 35, 0, 1), 2);
-      if (g > guardSep) guardSep = g;
-    }
-  }
-  return { matSep, guardSep };
-}
-
 /** Live per-tick dominance tension (unacknowledged superior + adult male competitive arousal). */
 export function computeDominanceTerm(
   world: World,
@@ -353,36 +314,72 @@ export function computeDominanceTerm(
   return w.subTension * subTension + w.arousal * arousalTension;
 }
 
-/** Compute a chimp's instantaneous physiological drive distance D(c) >= 0 from conserved body state. */
-export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = DEFAULT_HOMEOSTATIC_WEIGHTS): HomeostaticSnapshot {
+export function computeDeficits(world: World, c: Chimp, en = computeEnergyPhysics(world, c)) {
   const P = paramsOf(world);
   const x = ix(c);
-  const enPhys = computeEnergyPhysics(world, c);
+  const hunger = Math.max(0, clamp(c.hunger, 0, 1) - 0.35);
+  const energyDeficit = P.energyLedger === 1 ? Math.max(0, -en.relReserve) + 0.18 * hunger : hunger;
 
-  // Energy deficit: reserve shortfall below set point + acute hunger only past mild satiation threshold (0.35)
-  let energyDeficit = Math.max(0, clamp(c.hunger, 0, 1) - 0.35);
-  if (P.energyLedger === 1) {
-    energyDeficit = Math.max(0, -enPhys.relReserve) + 0.18 * Math.max(0, clamp(c.hunger, 0, 1) - 0.35);
-  }
-
-  // Water deficit: % body mass lost (0 at euhydration, ~1 at 3% deficit)
   let waterDeficit = clamp(c.thirst, 0, 1);
   if (P.waterLedger === 1 && x.wat) {
     const kg = Math.max(2, massOf(c, P));
-    const pct = Math.max(0, x.wat.def / (kg * 10));
-    waterDeficit = clamp(pct / 3.0, 0, 2.0);
+    waterDeficit = clamp(x.wat.def / (kg * 10) / 3.0, 0, 2.0);
   }
+  return { energyDeficit, waterDeficit };
+}
 
-  // Sleep debt: smooth pressure above comfortable alert baseline (0.30) + steeper evening buildup
-  const slp = x.slp ?? (1 - c.energy);
-  const sleepExcess = Math.max(0, (slp - 0.30) / 0.70);
-  const sleepDebt = 0.4 * sleepExcess + 0.6 * sleepExcess * sleepExcess;
-
-  // Thermal discomfort: activates gently in midday heat (|heat| > 0.15) to motivate shaded rest/siesta
+function computeDebts(c: Chimp) {
+  const x = ix(c);
+  const sleepExcess = Math.max(0, ((x.slp ?? (1 - c.energy)) - 0.30) / 0.70);
   const heatExcess = Math.max(0, Math.abs(x.heat ?? 0) - 0.15);
-  const thermalDebt = 0.5 * heatExcess + 0.5 * heatExcess * heatExcess;
+  return {
+    sleepDebt: 0.4 * sleepExcess + 0.6 * sleepExcess * sleepExcess,
+    thermalDebt: 0.5 * heatExcess + 0.5 * heatExcess * heatExcess,
+    injury: clamp(c.injury, 0, 1),
+  };
+}
 
-  const injury = clamp(c.injury, 0, 1);
+export function readV12CostState(world: World, c: Chimp, tracker?: LocalBioTracker) {
+  const P = paramsOf(world);
+  const x = ix(c);
+  const daylight = world.environment.daylight;
+  const isDay = daylight >= 0.1;
+  const inArborealNest = isInArborealNest(world, c);
+  const awakeDay = isDay && !inArborealNest;
+  const en = computeEnergyPhysics(world, c);
+  const hasDrive = P.energyLedger === 1 && P.ledgerDrive === 1 && x.en?.eAvg !== undefined;
+  const deficit = hasDrive ? deficitDrive(c, P) : 0;
+  const needKcal = hasDrive ? energyNeed(c, P) : 0;
+  const loneliness = 1 - clamp(c.social, 0, 1);
+  const affiliation = clamp(x.affil ?? 0, 0, 1);
+  return {
+    ...en,
+    ...computeDeficits(world, c, en),
+    ...computeDebts(c),
+    deficit: Number.isFinite(deficit) ? Math.max(0, deficit) : 0,
+    needKcal: Number.isFinite(needKcal) ? Math.max(0, needKcal) : 0,
+    daylight,
+    inArborealNest,
+    loneliness,
+    affiliation,
+    lonelinessDeficit: awakeDay ? Math.max(0, loneliness - 0.15) : 0,
+    affilDef: awakeDay ? Math.max(0, 0.35 - affiliation) : 0,
+    stress: clamp(c.stress, 0, 1),
+    vigilanceDebt: awakeDay ? Math.exp(-Math.max(0, x.visibleOwn) / 2.5) : 0,
+    subTension: computeSubTension(world, c, isDay, inArborealNest),
+    ...computeArousalTension(world, c, tracker, isDay, inArborealNest),
+    proceptiveTension: computeProceptiveTension(world, c, isDay, inArborealNest),
+    borderStaleness: computeBorderStaleness(world, c, tracker),
+    nightExposed: daylight <= 0.03 && !inArborealNest,
+  };
+}
+
+/** Compute a chimp's instantaneous physiological drive distance from conserved body state. */
+export function snapshotHomeostasis(world: World, c: Chimp, w: RewardWeights = DEFAULT_HOMEOSTATIC_WEIGHTS): HomeostaticSnapshot {
+  const x = ix(c);
+  const enPhys = computeEnergyPhysics(world, c);
+  const { energyDeficit, waterDeficit } = computeDeficits(world, c, enPhys);
+  const { sleepDebt, thermalDebt, injury } = computeDebts(c);
   const stress = clamp(c.stress, 0, 1);
   // In the simulator (life.ts, urgency.ts, execution.ts), c.social is a fulfillment tank (1 = fulfilled, 0 = lonely;
   // loneliness L = 1 - c.social). Grooming raises c.social, lowering loneliness and yielding positive drive relief.

@@ -2,15 +2,13 @@ import type { Candidate, Chimp, World } from '../types';
 import type { KernelRequest } from '../kernel/types';
 import { buildPacketV2, PACKET_V2_MAX_TOKENS } from '../kernel/packet-v2';
 import { applyDecision } from '../sim/decide';
-import { deficitDrive, energyNeed, ledgerOf, massOf } from '../sim/energy';
 import { legalTargetRequest } from '../sim/legal';
 import { paramsOf } from '../sim/params';
 import { ix, TICK_HOURS } from '../sim/state';
 import { buildBioMeta, type BoutIntegralMeta } from './bio-meta';
 import {
-  computeArousalTension, computeBorderStaleness, computeDominanceTerm, computeEnergyPhysics,
-  computeMaternalSeparation, computeProceptiveTension, computeSubTension, createLocalBioTracker,
-  DEFAULT_HOMEOSTATIC_WEIGHTS, isInArborealNest, snapshotHomeostasis, updateLocalTrackers,
+  computeDominanceTerm, createLocalBioTracker, DEFAULT_HOMEOSTATIC_WEIGHTS,
+  readV12CostState, snapshotHomeostasis, updateLocalTrackers,
   type HomeostaticSnapshot, type LocalBioTracker, type RewardWeights,
 } from './reward';
 
@@ -36,8 +34,6 @@ export interface BoutAcc {
   arousalTensionH: number;
   proceptiveH: number;
   borderStalenessH: number;
-  matSepH: number;
-  guardSepH: number;
   inArborealNestH: number;
   nightExposedH: number;
   sleepH: number;
@@ -48,42 +44,13 @@ export function emptyBoutAcc(): BoutAcc {
     ticks: 0, energyDefH: 0, deficitH: 0, needKcalH: 0, cBufH: 0, cBulkH: 0, cHindH: 0, hindFillH: 0,
     waterDefH: 0, sleepDebtH: 0, thermalDebtH: 0, injuryH: 0, lonelinessH: 0, stressH: 0, affilDefH: 0,
     vigilanceH: 0, dominanceH: 0, subTensionH: 0, arousalTensionH: 0, proceptiveH: 0, borderStalenessH: 0,
-    matSepH: 0, guardSepH: 0, inArborealNestH: 0, nightExposedH: 0, sleepH: 0,
+    inArborealNestH: 0, nightExposedH: 0, sleepH: 0,
   };
 }
 
 function finalizeBoutAcc(acc: BoutAcc | undefined): BoutIntegralMeta | undefined {
   if (!acc || acc.ticks <= 0) return undefined;
-  const r4 = (v: number) => Math.round(v * 10000) / 10000;
-  return {
-    dtH: r4(acc.ticks * TICK_HOURS),
-    ticks: acc.ticks,
-    energyDefH: r4(acc.energyDefH),
-    deficitH: r4(acc.deficitH),
-    needKcalH: r4(acc.needKcalH),
-    cBufH: r4(acc.cBufH),
-    cBulkH: r4(acc.cBulkH),
-    cHindH: r4(acc.cHindH),
-    hindFillH: r4(acc.hindFillH),
-    waterDefH: r4(acc.waterDefH),
-    sleepDebtH: r4(acc.sleepDebtH),
-    thermalDebtH: r4(acc.thermalDebtH),
-    injuryH: r4(acc.injuryH),
-    lonelinessH: r4(acc.lonelinessH),
-    stressH: r4(acc.stressH),
-    affilDefH: r4(acc.affilDefH),
-    vigilanceH: r4(acc.vigilanceH),
-    dominanceH: r4(acc.dominanceH),
-    subTensionH: r4(acc.subTensionH),
-    arousalTensionH: r4(acc.arousalTensionH),
-    proceptiveH: r4(acc.proceptiveH),
-    borderStalenessH: r4(acc.borderStalenessH),
-    matSepH: r4(acc.matSepH),
-    guardSepH: r4(acc.guardSepH),
-    inArborealNestH: r4(acc.inArborealNestH),
-    nightExposedH: r4(acc.nightExposedH),
-    sleepH: r4(acc.sleepH),
-  };
+  return { ...acc, dtH: acc.ticks * TICK_HOURS };
 }
 
 export interface DecisionBiology {
@@ -102,80 +69,43 @@ export function createDecisionBiology(world?: World): DecisionBiology {
   return state;
 }
 
-export function observeDecisionBiology(world: World, c: Chimp, state: DecisionBiology, weights = DEFAULT_HOMEOSTATIC_WEIGHTS): void {
-  const P = paramsOf(world), x = ix(c);
-  const daylight = world.environment.daylight, isDay = daylight >= 0.1;
+export function observeDecisionBiology(world: World, c: Chimp, state: DecisionBiology, weights = DEFAULT_HOMEOSTATIC_WEIGHTS) {
   let tracker = state.localTrackers.get(c.id);
   if (!tracker) { tracker = createLocalBioTracker(); state.localTrackers.set(c.id, tracker); }
   updateLocalTrackers(world, c, tracker);
 
+  const cost = readV12CostState(world, c, tracker);
+  const { inArborealNest, energyDeficit, waterDeficit } = cost;
+  const isDay = cost.daylight >= 0.1;
   let acc = state.boutAcc.get(c.id);
   if (!acc) { acc = emptyBoutAcc(); state.boutAcc.set(c.id, acc); }
   acc.ticks++;
   const dt = TICK_HOURS;
-  const kg = Math.max(2, massOf(c, P));
-  const en = computeEnergyPhysics(world, c);
-  let enDef = Math.max(0, Math.min(1, c.hunger) - 0.35);
-  let defDrv = 0;
-  let needKcal = 0;
-  if (P.energyLedger === 1) {
-    const L = ledgerOf(c, P);
-    enDef = Math.max(0, -en.relReserve) + 0.18 * Math.max(0, Math.min(1, c.hunger) - 0.35);
-    if (P.ledgerDrive === 1 && L.eAvg !== undefined) {
-      const dd = deficitDrive(c, P);
-      if (Number.isFinite(dd)) defDrv = Math.max(0, dd);
-      const nk = energyNeed(c, P);
-      if (Number.isFinite(nk)) needKcal = Math.max(0, nk);
-    }
-  }
-  let watDef = Math.max(0, Math.min(1, c.thirst));
-  if (P.waterLedger === 1 && x.wat) {
-    watDef = Math.max(0, Math.min(2.0, Math.max(0, x.wat.def) / (kg * 10) / 3.0));
-  }
-  const slp = x.slp ?? (1 - c.energy);
-  const slpEx = Math.max(0, (slp - 0.30) / 0.70);
-  const sleepDebt = 0.4 * slpEx + 0.6 * slpEx * slpEx;
-  const heatEx = Math.max(0, Math.abs(x.heat ?? 0) - 0.15);
-  const thermalDebt = 0.5 * heatEx + 0.5 * heatEx * heatEx;
-  const inArborealNest = isInArborealNest(world, c);
-  const vig = isDay && !inArborealNest ? Math.exp(-Math.max(0, x.visibleOwn) / 2.5) : 0;
-  const lon = Math.max(0, (1 - Math.max(0, Math.min(1, c.social))) - 0.15);
-  const affil = Math.max(0, Math.min(1, x.affil ?? 0));
-  const affilDef = Math.max(0, 0.35 - affil);
-  const domTerm = computeDominanceTerm(world, c, weights, isDay, inArborealNest);
-  const subT = computeSubTension(world, c, isDay, inArborealNest);
-  const arous = computeArousalTension(world, c, tracker, isDay, inArborealNest);
-  const procT = computeProceptiveTension(world, c, isDay, inArborealNest);
-  const brdStale = computeBorderStaleness(world, c, tracker);
-  const sep = computeMaternalSeparation(world, c);
-
-  acc.energyDefH += enDef * dt;
-  acc.deficitH += defDrv * dt;
-  acc.needKcalH += needKcal * dt;
-  acc.cBufH += en.cBuf * dt;
-  acc.cBulkH += en.cBulk * dt;
-  acc.cHindH += en.cHind * dt;
-  acc.hindFillH += en.hindFill * dt;
-  acc.waterDefH += watDef * dt;
-  acc.sleepDebtH += sleepDebt * dt;
-  acc.thermalDebtH += thermalDebt * dt;
-  acc.injuryH += Math.max(0, Math.min(1, c.injury)) * dt;
-  acc.lonelinessH += lon * dt;
-  acc.stressH += Math.max(0, Math.min(1, c.stress)) * dt;
-  acc.affilDefH += affilDef * dt;
-  acc.vigilanceH += vig * dt;
-  acc.dominanceH += domTerm * dt;
-  acc.subTensionH += subT * dt;
-  acc.arousalTensionH += arous.arousalTension * dt;
-  acc.proceptiveH += procT * dt;
-  acc.borderStalenessH += brdStale * dt;
-  acc.matSepH += sep.matSep * dt;
-  acc.guardSepH += sep.guardSep * dt;
-  const isNight = daylight <= 0.03;
+  acc.energyDefH += energyDeficit * dt;
+  acc.deficitH += cost.deficit * dt;
+  acc.needKcalH += cost.needKcal * dt;
+  acc.cBufH += cost.cBuf * dt;
+  acc.cBulkH += cost.cBulk * dt;
+  acc.cHindH += cost.cHind * dt;
+  acc.hindFillH += cost.hindFill * dt;
+  acc.waterDefH += waterDeficit * dt;
+  acc.sleepDebtH += cost.sleepDebt * dt;
+  acc.thermalDebtH += cost.thermalDebt * dt;
+  acc.injuryH += cost.injury * dt;
+  acc.lonelinessH += cost.lonelinessDeficit * dt;
+  acc.stressH += cost.stress * dt;
+  acc.affilDefH += cost.affilDef * dt;
+  acc.vigilanceH += cost.vigilanceDebt * dt;
+  acc.dominanceH += computeDominanceTerm(world, c, weights, isDay, inArborealNest) * dt;
+  acc.subTensionH += cost.subTension * dt;
+  acc.arousalTensionH += cost.arousalTension * dt;
+  acc.proceptiveH += cost.proceptiveTension * dt;
+  acc.borderStalenessH += cost.borderStaleness * dt;
   if (inArborealNest) acc.inArborealNestH += dt;
-  if (isNight && !inArborealNest) acc.nightExposedH += dt;
-  const asleep = P.rhythmCircadian === 1 ? (x.asl === 1 && inArborealNest) : (!isDay && inArborealNest);
+  if (cost.nightExposed) acc.nightExposedH += dt;
+  const asleep = inArborealNest && (paramsOf(world).rhythmCircadian === 1 ? ix(c).asl === 1 : !isDay);
   if (asleep) acc.sleepH += dt;
+  return { energyDeficit, waterDeficit };
 }
 
 export function decisionSnapshot(world: World, c: Chimp, state: DecisionBiology, settle: boolean, weights: RewardWeights = DEFAULT_HOMEOSTATIC_WEIGHTS) {

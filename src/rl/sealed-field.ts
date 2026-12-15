@@ -251,7 +251,7 @@ function initWorlds(raw: InitCfg): void {
       rhythm: rhythmStart(world, seed),
       viability: viabilityStart(world),
       lastPos: new Map(),
-      ...(cfg!.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator() } : {}),
+      ...(cfg!.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator(world) } : {}),
       queuedStage2: [],
     };
   });

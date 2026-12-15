@@ -20,7 +20,6 @@ import {
   computeArousalTension,
   computeBorderStaleness,
   computeEnergyPhysics,
-  computeMaternalSeparation,
   computeProceptiveTension,
   computeSubTension,
   createLocalBioTracker,
@@ -307,7 +306,7 @@ test('v12 Gate 4 (test_zero_perverse_escape_invariants): patrol fission, swollen
     const cBuf = Math.pow(Math.max(0, 1.25 - fastBuf), 2);
     const gutFill = rng();
     const gutDens = 0.5 + rng() * 5.0;
-    const cBulk = Math.max(0, gutFill - 0.50) * Math.max(0, 1 - gutDens / 1.25);
+    const cBulk = gutFill * Math.max(0, 1 - gutDens / 1.25);
     const cHind = Math.max(0, rng() - 0.70);
     const uWat = rng() * 2.0;
     const uSlp = rng();
@@ -319,16 +318,11 @@ test('v12 Gate 4 (test_zero_perverse_escape_invariants): patrol fission, swollen
     const cAffil = Math.max(0, 0.35 - affil);
     const uVig = rng();
     const uSub = rng();
-    const uArous = rng();
-    const uProc = rng();
-    const uBrd = rng();
-    const uMsep = rng();
-    const uGsep = rng();
     const uNexp = rng() > 0.5 ? 1 : 0;
     const cost =
       2.40 * uEdef + 0.50 * cBuf + 0.65 * cBulk + 0.65 * cHind + 2.80 * uWat + 2.20 * uSlp
       + 1.00 * uThm + 4.00 * uInj + 1.10 * uLon + 0.70 * uStr + 0.45 * cAffil + 1.20 * uVig
-      + 0.45 * uSub + 0.45 * uArous + 0.30 * uProc + 0.25 * uBrd + 1.30 * uMsep + 0.70 * uGsep + 0.90 * uNexp;
+      + 0.45 * uSub + 0.90 * uNexp;
     assert.ok(cost >= 0 && Number.isFinite(cost), `c(s_bio) violated non-negativity: ${cost}`);
   }
 
@@ -340,8 +334,6 @@ test('v12 Gate 4 (test_zero_perverse_escape_invariants): patrol fission, swollen
   ix(mother).phase = 2;
   infant.action = 'nurse';
   assert.equal(isInArborealNest(w, infant), true, 'Night-nursing infant inside mother finished nest must count as inArborealNest');
-  const sep = computeMaternalSeparation(w, infant);
-  assert.equal(sep.matSep, 0, 'Infant in arboreal nest must have matSep === 0');
   const dt = TICK_HOURS;
   const nightExposed = (w.environment.daylight <= 0.03 && !isInArborealNest(w, infant)) ? dt : 0;
   assert.equal(nightExposed, 0, 'Night-nursing infant in mother finished nest must incur nightExposedH === 0.0');

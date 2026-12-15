@@ -681,9 +681,11 @@ DEFAULT_CRITIC_COST_WEIGHTS: dict[str, float] = {
     "vigilance": 1.2,
     "dominance": 1.0,
     "night_exposed": 0.75,
+    "hind_deadband": 0.65,
+    "hind_linear": 0.0,
 }
 
-# ChimpBench v12 strictly non-negative conserved-physics critic cost weights (§3.1A verbatim)
+# ChimpBench v12.1 conserved-physics critic cost weights
 V12_CRITIC_COST_WEIGHTS: dict[str, float] = {
     "energy_deficit": 2.40,
     "deficit_drive": 0.0,
@@ -691,7 +693,6 @@ V12_CRITIC_COST_WEIGHTS: dict[str, float] = {
     "c_buf": 0.50,
     "c_bulk": 0.65,
     "hind_fiber": 0.65,
-    "hind_deadband": 0.70,
     "water": 2.80,
     "sleep": 2.20,
     "thermal": 1.00,
@@ -701,11 +702,6 @@ V12_CRITIC_COST_WEIGHTS: dict[str, float] = {
     "affil_def": 0.45,
     "vigilance": 1.20,
     "sub_tension": 0.45,
-    "arousal_tension": 0.45,
-    "proceptive": 0.30,
-    "border_staleness": 0.25,
-    "mat_sep": 1.30,
-    "guard_sep": 0.70,
     "night_exposed": 0.90,
 }
 
@@ -730,93 +726,61 @@ def _i(d: dict[str, Any] | None, key: str, default: int = 0) -> int:
     return int(_f(d, key, float(default)))
 
 
-def _v12_c_buf(bio: dict[str, Any]) -> float:
-    if bio.get("cBuf") is not None:
-        return max(0.0, _f(bio, "cBuf", 0.0))
-    if bio.get("fastBufDays") is not None:
-        return max(0.0, 1.25 - _f(bio, "fastBufDays", 1.25)) ** 2
-    return 0.0
+def _critic_weights(defaults: dict[str, float], overrides: dict[str, float] | None) -> dict[str, float]:
+    overrides = overrides or {}
+    unknown = overrides.keys() - defaults.keys()
+    if unknown:
+        raise ValueError(f"Unknown critic cost weights: {', '.join(sorted(unknown))}")
+    return {**defaults, **overrides}
 
 
-def _v12_c_bulk(bio: dict[str, Any]) -> float:
-    if bio.get("cBulk") is not None:
-        return max(0.0, _f(bio, "cBulk", 0.0))
-    if bio.get("gutDensity") is not None:
-        gut_fill = max(0.0, _f(bio, "gutFill", 0.0))
-        rho = max(0.0, _f(bio, "gutDensity", 1.80))
-        return max(0.0, gut_fill - 0.50) * max(0.0, 1.0 - rho / 1.25)
-    return 0.0
+def _v12_nonnegative(state: dict[str, Any], key: str) -> float:
+    value = float(state[key])
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite v12 cost field: {key}")
+    return max(0.0, value)
+
+
+def _v12_social_costs(bio: dict[str, Any]) -> tuple[float, float]:
+    if float(bio["daylight"]) < 0.1 or bio["inArborealNest"]:
+        return 0.0, 0.0
+    return (
+        max(0.0, _v12_nonnegative(bio, "loneliness") - 0.15),
+        max(0.0, 0.35 - _v12_nonnegative(bio, "affiliation")),
+    )
+
+
+def _critic_option_distance(opt: dict[str, Any], grouped: bool) -> float:
+    if grouped:
+        return _f(opt, "minDistM") if opt.get("allTree") else 0.0
+    return _f(opt, "distM") if opt.get("targetKind") == "tree" else 0.0
 
 
 def compute_v12_instant_cost_rate(
     bio: dict[str, Any],
     w_cfg: dict[str, float] | None = None,
 ) -> float:
-    """
-    ChimpBench v12 strictly non-negative per-tick instantaneous cost rate c(s_bio) >= 0.0 (§3.1A).
-    Mirrors `vec-env.ts` BoutAcc identically at snapshots so alive cost can never flip negative
-    relative to V_terminal(dead) = 0.
-    """
-    w = {**V12_CRITIC_COST_WEIGHTS, **(w_cfg or {})}
-    hind_db = max(0.0, _safe_float(w.get("hind_deadband", 0.70), 0.70))
-
-    en_def = max(0.0, _f(bio, "energyDeficit", 0.0))
-    def_drv = max(0.0, _f(bio, "deficit", 0.0))
-    need_norm = max(0.0, _f(bio, "needKcal", 0.0)) / 1500.0
-    c_buf = _v12_c_buf(bio)
-    c_bulk = _v12_c_bulk(bio)
-    c_hind = max(0.0, _f(bio, "hindFill", 0.0) - hind_db)
-    w_def = max(0.0, _f(bio, "waterDeficit", 0.0))
-    slp = max(0.0, _f(bio, "sleepDebt", 0.0))
-    thm = max(0.0, _f(bio, "thermalDebt", 0.0))
-    inj = max(0.0, _f(bio, "injury", 0.0))
-    lon = max(0.0, _f(bio, "loneliness", 0.0) - 0.15)
-    st = max(0.0, _f(bio, "stress", 0.0))
-    affil = max(0.0, min(1.0, _f(bio, "affiliation", 0.0)))
-    c_affil = max(0.0, 0.35 - affil)
-    vig = max(0.0, _f(bio, "vigilanceDebt", 0.0))
-    sub_t = max(0.0, _f(bio, "subTension", 0.0)) if bio.get("subTension") is not None else max(0.0, _f(bio, "dominanceTerm", 0.0))
-    arous_t = max(0.0, _f(bio, "arousalTension", 0.0))
-    proc_t = max(0.0, _f(bio, "proceptiveTension", 0.0))
-    brd_s = max(0.0, _f(bio, "borderStaleness", 0.0))
-    msep = max(0.0, _f(bio, "matSep", 0.0))
-    gsep = max(0.0, _f(bio, "guardSep", 0.0))
-
-    if bio.get("inArborealNest") is not None:
-        in_nest = bool(bio["inArborealNest"])
-    else:
-        cur_act = bio.get("currentAction") or bio.get("endedAction")
-        in_nest = cur_act == "nest"
-    if bio.get("daylight") is not None:
-        is_dark = _f(bio, "daylight", 1.0) <= 0.03
-    else:
-        is_dark = str(bio.get("phase") or "day") == "night"
-    night_exp = 1.0 if (is_dark and not in_nest) else 0.0
-
-    total = (
-        max(0.0, _safe_float(w.get("energy_deficit", 2.40), 2.40)) * en_def
-        + max(0.0, _safe_float(w.get("deficit_drive", 0.0), 0.0)) * def_drv
-        + max(0.0, _safe_float(w.get("need_kcal", 0.0), 0.0)) * need_norm
-        + max(0.0, _safe_float(w.get("c_buf", 0.50), 0.50)) * c_buf
-        + max(0.0, _safe_float(w.get("c_bulk", 0.65), 0.65)) * c_bulk
-        + max(0.0, _safe_float(w.get("hind_fiber", 0.65), 0.65)) * c_hind
-        + max(0.0, _safe_float(w.get("water", 2.80), 2.80)) * w_def
-        + max(0.0, _safe_float(w.get("sleep", 2.20), 2.20)) * slp
-        + max(0.0, _safe_float(w.get("thermal", 1.00), 1.00)) * thm
-        + max(0.0, _safe_float(w.get("injury", 4.00), 4.00)) * inj
-        + max(0.0, _safe_float(w.get("loneliness", 1.10), 1.10)) * lon
-        + max(0.0, _safe_float(w.get("stress", 0.70), 0.70)) * st
-        + max(0.0, _safe_float(w.get("affil_def", 0.45), 0.45)) * c_affil
-        + max(0.0, _safe_float(w.get("vigilance", 1.20), 1.20)) * vig
-        + max(0.0, _safe_float(w.get("sub_tension", 0.45), 0.45)) * sub_t
-        + max(0.0, _safe_float(w.get("arousal_tension", 0.45), 0.45)) * arous_t
-        + max(0.0, _safe_float(w.get("proceptive", 0.30), 0.30)) * proc_t
-        + max(0.0, _safe_float(w.get("border_staleness", 0.25), 0.25)) * brd_s
-        + max(0.0, _safe_float(w.get("mat_sep", 1.30), 1.30)) * msep
-        + max(0.0, _safe_float(w.get("guard_sep", 0.70), 0.70)) * gsep
-        + max(0.0, _safe_float(w.get("night_exposed", 0.90), 0.90)) * night_exp
-    )
-    return max(0.0, total)
+    w = _critic_weights(V12_CRITIC_COST_WEIGHTS, w_cfg)
+    loneliness, affil_def = _v12_social_costs(bio)
+    terms = {
+        "energy_deficit": _v12_nonnegative(bio, "energyDeficit"),
+        "deficit_drive": _v12_nonnegative(bio, "deficit"),
+        "need_kcal": _v12_nonnegative(bio, "needKcal") / 1500.0,
+        "c_buf": _v12_nonnegative(bio, "cBuf"),
+        "c_bulk": _v12_nonnegative(bio, "cBulk"),
+        "hind_fiber": max(0.0, _v12_nonnegative(bio, "hindFill") - 0.70),
+        "water": _v12_nonnegative(bio, "waterDeficit"),
+        "sleep": _v12_nonnegative(bio, "sleepDebt"),
+        "thermal": _v12_nonnegative(bio, "thermalDebt"),
+        "injury": _v12_nonnegative(bio, "injury"),
+        "loneliness": loneliness,
+        "stress": _v12_nonnegative(bio, "stress"),
+        "affil_def": affil_def,
+        "vigilance": _v12_nonnegative(bio, "vigilanceDebt"),
+        "sub_tension": _v12_nonnegative(bio, "subTension"),
+        "night_exposed": float(float(bio["daylight"]) <= 0.03 and not bio["inArborealNest"]),
+    }
+    return sum(max(0.0, w[key]) * value for key, value in terms.items())
 
 
 def compute_v12_bout_cost_rate(
@@ -824,74 +788,31 @@ def compute_v12_bout_cost_rate(
     bi: dict[str, Any] | None,
     w_cfg: dict[str, float] | None = None,
 ) -> tuple[float, float]:
-    """
-    ChimpBench v12 per-bout mean cost rate (strictly >= 0.0) and duration `dt_h` from `boutIntegral`,
-    falling back seamlessly to `compute_v12_instant_cost_rate(bio, w_cfg)` when `boutIntegral` is absent.
-    """
-    w = {**V12_CRITIC_COST_WEIGHTS, **(w_cfg or {})}
-    hind_db = max(0.0, _safe_float(w.get("hind_deadband", 0.70), 0.70))
-    dt_bi = _f(bi, "dtH", 0.0) if isinstance(bi, dict) else 0.0
-    if isinstance(bi, dict) and dt_bi > 1e-6:
-        dt = dt_bi
-        en_rate = max(0.0, _f(bi, "energyDefH", 0.0) / dt)
-        def_rate = max(0.0, _f(bi, "deficitH", 0.0) / dt) if bi.get("deficitH") is not None else max(0.0, _f(bio, "deficit", 0.0))
-        need_rate = (max(0.0, _f(bi, "needKcalH", 0.0) / dt) / 1500.0) if bi.get("needKcalH") is not None else (max(0.0, _f(bio, "needKcal", 0.0)) / 1500.0)
-        c_buf_rate = max(0.0, _f(bi, "cBufH", 0.0) / dt) if bi.get("cBufH") is not None else _v12_c_buf(bio)
-        c_bulk_rate = max(0.0, _f(bi, "cBulkH", 0.0) / dt) if bi.get("cBulkH") is not None else _v12_c_bulk(bio)
-        if bi.get("cHindH") is not None:
-            c_hind_rate = max(0.0, _f(bi, "cHindH", 0.0) / dt)
-        else:
-            c_hind_rate = max(0.0, (_f(bi, "hindFillH", 0.0) / dt) - hind_db)
-        w_rate = max(0.0, _f(bi, "waterDefH", 0.0) / dt)
-        slp_rate = max(0.0, _f(bi, "sleepDebtH", 0.0) / dt)
-        thm_rate = max(0.0, _f(bi, "thermalDebtH", 0.0) / dt)
-        inj_rate = max(0.0, _f(bi, "injuryH", 0.0) / dt)
-        lon_rate = max(0.0, _f(bi, "lonelinessH", 0.0) / dt)
-        str_rate = max(0.0, _f(bi, "stressH", 0.0) / dt)
-        if bi.get("affilDefH") is not None:
-            affil_rate = max(0.0, _f(bi, "affilDefH", 0.0) / dt)
-        else:
-            affil_rate = max(0.0, 0.35 - max(0.0, min(1.0, _f(bio, "affiliation", 0.0))))
-        vig_rate = max(0.0, _f(bi, "vigilanceH", 0.0) / dt)
-        if bi.get("subTensionH") is not None:
-            sub_rate = max(0.0, _f(bi, "subTensionH", 0.0) / dt)
-        elif bi.get("dominanceH") is not None:
-            sub_rate = max(0.0, _f(bi, "dominanceH", 0.0) / dt)
-        else:
-            sub_rate = max(0.0, _f(bio, "subTension", _f(bio, "dominanceTerm", 0.0)))
-        arous_rate = max(0.0, _f(bi, "arousalTensionH", 0.0) / dt) if bi.get("arousalTensionH") is not None else max(0.0, _f(bio, "arousalTension", 0.0))
-        proc_rate = max(0.0, _f(bi, "proceptiveH", 0.0) / dt) if bi.get("proceptiveH") is not None else max(0.0, _f(bio, "proceptiveTension", 0.0))
-        brd_rate = max(0.0, _f(bi, "borderStalenessH", 0.0) / dt) if bi.get("borderStalenessH") is not None else max(0.0, _f(bio, "borderStaleness", 0.0))
-        msep_rate = max(0.0, _f(bi, "matSepH", 0.0) / dt) if bi.get("matSepH") is not None else max(0.0, _f(bio, "matSep", 0.0))
-        gsep_rate = max(0.0, _f(bi, "guardSepH", 0.0) / dt) if bi.get("guardSepH") is not None else max(0.0, _f(bio, "guardSep", 0.0))
-        nexp_rate = max(0.0, _f(bi, "nightExposedH", 0.0) / dt)
-
-        rate = (
-            max(0.0, _safe_float(w.get("energy_deficit", 2.40), 2.40)) * en_rate
-            + max(0.0, _safe_float(w.get("deficit_drive", 0.0), 0.0)) * def_rate
-            + max(0.0, _safe_float(w.get("need_kcal", 0.0), 0.0)) * need_rate
-            + max(0.0, _safe_float(w.get("c_buf", 0.50), 0.50)) * c_buf_rate
-            + max(0.0, _safe_float(w.get("c_bulk", 0.65), 0.65)) * c_bulk_rate
-            + max(0.0, _safe_float(w.get("hind_fiber", 0.65), 0.65)) * c_hind_rate
-            + max(0.0, _safe_float(w.get("water", 2.80), 2.80)) * w_rate
-            + max(0.0, _safe_float(w.get("sleep", 2.20), 2.20)) * slp_rate
-            + max(0.0, _safe_float(w.get("thermal", 1.00), 1.00)) * thm_rate
-            + max(0.0, _safe_float(w.get("injury", 4.00), 4.00)) * inj_rate
-            + max(0.0, _safe_float(w.get("loneliness", 1.10), 1.10)) * lon_rate
-            + max(0.0, _safe_float(w.get("stress", 0.70), 0.70)) * str_rate
-            + max(0.0, _safe_float(w.get("affil_def", 0.45), 0.45)) * affil_rate
-            + max(0.0, _safe_float(w.get("vigilance", 1.20), 1.20)) * vig_rate
-            + max(0.0, _safe_float(w.get("sub_tension", 0.45), 0.45)) * sub_rate
-            + max(0.0, _safe_float(w.get("arousal_tension", 0.45), 0.45)) * arous_rate
-            + max(0.0, _safe_float(w.get("proceptive", 0.30), 0.30)) * proc_rate
-            + max(0.0, _safe_float(w.get("border_staleness", 0.25), 0.25)) * brd_rate
-            + max(0.0, _safe_float(w.get("mat_sep", 1.30), 1.30)) * msep_rate
-            + max(0.0, _safe_float(w.get("guard_sep", 0.70), 0.70)) * gsep_rate
-            + max(0.0, _safe_float(w.get("night_exposed", 0.90), 0.90)) * nexp_rate
-        )
-        return max(0.0, rate), dt
-    dt_fallback = max(0.01, _f(bio.get("bioDelta"), "dtH", 0.25))
-    return compute_v12_instant_cost_rate(bio, w), dt_fallback
+    w = _critic_weights(V12_CRITIC_COST_WEIGHTS, w_cfg)
+    if bi is None:
+        raise ValueError("v12 cost requires boutIntegral for a positive-duration bout")
+    dt = _v12_nonnegative(bi, "dtH")
+    if dt <= 0.0:
+        raise ValueError("v12 boutIntegral requires positive dtH")
+    integrals = {
+        "energy_deficit": _v12_nonnegative(bi, "energyDefH"),
+        "deficit_drive": _v12_nonnegative(bi, "deficitH"),
+        "need_kcal": _v12_nonnegative(bi, "needKcalH") / 1500.0,
+        "c_buf": _v12_nonnegative(bi, "cBufH"),
+        "c_bulk": _v12_nonnegative(bi, "cBulkH"),
+        "hind_fiber": _v12_nonnegative(bi, "cHindH"),
+        "water": _v12_nonnegative(bi, "waterDefH"),
+        "sleep": _v12_nonnegative(bi, "sleepDebtH"),
+        "thermal": _v12_nonnegative(bi, "thermalDebtH"),
+        "injury": _v12_nonnegative(bi, "injuryH"),
+        "loneliness": _v12_nonnegative(bi, "lonelinessH"),
+        "stress": _v12_nonnegative(bi, "stressH"),
+        "affil_def": _v12_nonnegative(bi, "affilDefH"),
+        "vigilance": _v12_nonnegative(bi, "vigilanceH"),
+        "sub_tension": _v12_nonnegative(bi, "subTensionH"),
+        "night_exposed": _v12_nonnegative(bi, "nightExposedH"),
+    }
+    return sum(max(0.0, w[key]) * value for key, value in integrals.items()) / dt, dt
 
 
 def _ridge_fit_predict(X_tr: np.ndarray, y_tr: np.ndarray, X_val: np.ndarray, lam_scale: float = 0.005, lam_min: float = 0.5, lam_max: float = 6.0) -> np.ndarray:
@@ -943,12 +864,14 @@ def _compute_critic(
     Semi-MDP Continuous-Time Physiological Critic Advantage Estimator (`v11` & `v12`):
       - `critic_version="v11"` (default): preserves exact v11 cost formula & 44-dim `_feat`.
       - `critic_version="v12"`: strictly non-negative conserved-physics cost (`c_buf`, `1.25 kcal/g`
-        `c_bulk`, `0.70` congestion `hindFill`, capped `c_affil`, `subTension`, sticky `arousalTension`,
-        `proceptive`, local `borderStaleness`, exact `inArborealNest`),
-        43-dim `_feat(bio)` dropping collinear `deficit`/`needKcal`/`hunger`, and
+        `c_bulk`, `0.70` congestion `hindFill`, waking daylight social costs, `subTension`),
+        local `_feat(bio)`, and
         optional `require_min_worlds_cv` guard (e.g. `>= 5` distinct worlds for 5-fold `world_idx` CV).
       - Strictly score-blind (zero held-out targets, zero rules leakage).
     """
+    use_v12 = str(critic_version).lower() == "v12"
+    base_weights = V12_CRITIC_COST_WEIGHTS if use_v12 else DEFAULT_CRITIC_COST_WEIGHTS
+    w_cfg = _critic_weights(base_weights, cost_weights)
     n = len(transitions)
     if nested:
         require_min_worlds_cv = max(5, require_min_worlds_cv)
@@ -976,9 +899,6 @@ def _compute_critic(
                 f"Grouped world_idx CV requires >= {require_min_worlds_cv} distinct worlds, got {n_worlds}"
             )
 
-    use_v12 = str(critic_version).lower() == "v12"
-    base_weights = V12_CRITIC_COST_WEIGHTS if use_v12 else DEFAULT_CRITIC_COST_WEIGHTS
-    w_cfg = {**base_weights, **(cost_weights or {})}
     hind_db = _safe_float(w_cfg.get("hind_deadband", 0.70 if use_v12 else 0.65), 0.70 if use_v12 else 0.65)
     hind_lin = max(0.0, min(1.0, _safe_float(w_cfg.get("hind_linear", 0.0), 0.0)))
     tau = max(0.25, _safe_float(tau_h, 2.0))
@@ -1060,7 +980,11 @@ def _compute_critic(
         hour = _f(bio, "hour", 12.0)
         rad = 2.0 * math.pi * hour / 24.0
         opts = bio.get("options") or []
-        dists = [_f(o, "distM", 0.0) for o in opts if isinstance(o, dict) and _f(o, "distM", 0.0) > 0.0]
+        dists = [
+            _critic_option_distance(o, bio.get("menuStage") == "kind" and _f(o, "groupSize", 1.0) > 1.0)
+            for o in opts if isinstance(o, dict)
+        ]
+        dists = [d for d in dists if d > 0.0]
         min_d = min(dists) / 1000.0 if dists else 0.0
         mean_d = (sum(dists) / len(dists)) / 1000.0 if dists else 0.0
         stimuli = bio.get("stimuli") or []
@@ -1069,18 +993,13 @@ def _compute_critic(
 
         if use_v12:
             fast_buf = max(-2.0, min(3.0, _f(bio, "fastBufDays", 0.0)))
-            sub_t = _f(bio, "subTension", _f(bio, "dominanceTerm", 0.0))
-            in_nest = (
-                1.0 if bool(bio["inArborealNest"]) else 0.0
-                if bio.get("inArborealNest") is not None
-                else (1.0 if (bio.get("currentAction") or bio.get("endedAction")) == "nest" else 0.0)
-            )
+            loneliness, affil_def = _v12_social_costs(bio)
             return [
                 1.0,
                 _safe_float(c_val, 0.0),
                 max(0.0, _f(bio, "energyDeficit", 0.0)),
-                _v12_c_buf(bio),
-                _v12_c_bulk(bio),
+                _v12_nonnegative(bio, "cBuf"),
+                _v12_nonnegative(bio, "cBulk"),
                 fast_buf,
                 _f(bio, "gutFill", 0.0),
                 max(0.0, _f(bio, "hindFill", 0.0) - 0.70),
@@ -1088,18 +1007,18 @@ def _compute_critic(
                 _f(bio, "sleepDebt", 0.0),
                 _f(bio, "thermalDebt", 0.0),
                 _f(bio, "injury", 0.0),
-                max(0.0, _f(bio, "loneliness", 0.0) - 0.15),
+                loneliness,
                 _f(bio, "stress", 0.0),
                 acute,
-                max(0.0, 0.35 - max(0.0, min(1.0, _f(bio, "affiliation", 0.0)))),
-                _f(bio, "arousalTension", _f(bio, "arousal", 0.0)),
+                affil_def,
+                float(bio["arousalTension"]),
                 1.0 if bool(bio.get("oestrusLatch", False)) else 0.0,
                 1.0 if bool(bio.get("recentMateRelief", False)) else 0.0,
                 _f(bio, "proceptiveTension", 0.0),
                 _f(bio, "vigilanceDebt", 0.0),
-                sub_t,
+                float(bio["subTension"]),
                 _f(bio, "borderStaleness", 0.0),
-                in_nest,
+                float(bio["inArborealNest"]),
                 1.0 if str(bio.get("sex") or "female") == "male" else 0.0,
                 1.0 if bool(bio.get("lactating", False)) else 0.0,
                 1.0 if bool(bio.get("hasDependentInfant", False)) else 0.0,
@@ -1171,7 +1090,7 @@ def _compute_critic(
         ]
 
     inst_costs = [_instant_cost_rate(tr.bio_meta) for tr in transitions]
-    bout_rates = [_bout_cost_rate(tr.bio_meta, tr.bio_meta.get("boutIntegral"))[0] for tr in transitions]
+    bout_rates: list[float | None] = [None] * n
     by_agent: dict[tuple[int, int], list[int]] = {}
     for i, tr in enumerate(transitions):
         by_agent.setdefault((tr.world_idx, tr.chimp_id), []).append(i)
@@ -1255,7 +1174,12 @@ def _compute_critic(
                 e0 = math.exp(-(cur_t - t0) / tau)
                 e1 = math.exp(-(seg_end - t0) / tau)
                 w_int = tau * (e0 - e1)
-                cost_int += w_int * bout_rates[j]
+                rate = bout_rates[j]
+                if rate is None:
+                    bio = transitions[j].bio_meta
+                    rate, _ = _bout_cost_rate(bio, bio.get("boutIntegral"))
+                    bout_rates[j] = rate
+                cost_int += w_int * rate
                 disc_den += w_int
                 cur_t = seg_end
 
@@ -1440,8 +1364,8 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
     # (which belong to Stage-2 target selection). Zero target-specific fields on multi-target Stage-1 options,
     # while permitting strictly permutation-invariant Stage-1 `groups[idx]` reductions (`minDistM`, `allTree`, etc.).
     is_stage1_group = (stage == "kind") and (group_size > 1)
+    dist_n = min(2.0, max(0.0, _critic_option_distance(opt, is_stage1_group)) / 1000.0)
     if is_stage1_group:
-        dist_n = min(2.0, max(0.0, _f(opt, "minDistM", 0.0)) / 1000.0) if opt.get("minDistM") is not None else 0.0
         kcal_n = 0.0
         share = 0.0
         company = 0.0
@@ -1456,7 +1380,6 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
         is_patrol = 1.0 if (kind == "confront_strangers" and bool(opt.get("allBorderPatrol", False))) else 0.0
         is_caller = 1.0 if (kind == "keep_with_party" and bool(opt.get("allCaller", False))) else 0.0
     else:
-        dist_n = min(2.0, max(0.0, _f(opt, "distM", 0.0)) / 1000.0)
         kcal_n = min(2.0, max(0.0, _f(opt, "kcalH", 0.0)) / 500.0)
         share = min(1.0, max(0.0, _f(opt, "share", 0.0)))
         company = min(2.0, max(0.0, _f(opt, "company", 0.0)))
@@ -1482,21 +1405,17 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
 
     bio_stage = str(bio.get("stage") or "adult")
     is_infant = 1.0 if bio_stage == "infant" else 0.0
-    is_dep_young = bio_stage in ("infant", "juvenile")
-    is_follow_or_nurse = 1.0 if (kind == "nurse" or (is_dep_young and kind in ("keep_with_party", "nest"))) else 0.0
     is_night = 1.0 if (
         (_f(bio, "daylight", 1.0) <= 0.03) if bio.get("daylight") is not None else (str(bio.get("phase") or "day") == "night")
     ) else 0.0
     en_def = max(_f(bio, "energyDeficit", 0.0), _f(bio, "deficit", 0.0))
-    c_buf = _v12_c_buf(bio)
-    c_bulk = _v12_c_bulk(bio)
+    c_buf = _v12_nonnegative(bio, "cBuf")
+    c_bulk = _v12_nonnegative(bio, "cBulk")
     wat_def = max(0.0, _f(bio, "waterDeficit", 0.0))
     slp_def = max(0.0, _f(bio, "sleepDebt", 0.0))
-    lon = max(0.0, _f(bio, "loneliness", 0.0) - 0.15)
-    affil_def = max(0.0, 0.35 - max(0.0, min(1.0, _f(bio, "affiliation", 0.0))))
+    lon, affil_def = _v12_social_costs(bio)
     arous_or_swell = max(_f(bio, "arousal", 0.0), _f(bio, "swelling", 0.0))
     brd_stale = max(0.0, _f(bio, "borderStaleness", 0.0))
-    mat_sep = max(0.0, _f(bio, "matSep", 0.0))
     acute = max(_f(bio, "acute", 0.0), 1.0 if (bio.get("stimuli") or _i(bio, "strangersSeen", 0) > 0) else 0.0)
 
     feats: list[float] = [1.0]
@@ -1536,7 +1455,6 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
         is_social * affil_def,
         is_court * arous_or_swell,
         is_patrol * brd_stale,
-        is_follow_or_nurse * mat_sep,
         is_escape * acute,
     ])
     return feats
@@ -1690,8 +1608,7 @@ def _fit_nested_critic(
         stage = "target" if tr.stage == "target" else "kind"
         chosen_rows.append(len(option_features) + tr.chosen_idx)
         options_per_transition.append(len(opts))
-        bio = {**tr.bio_meta, "matSep": 0.0, "guardSep": 0.0}
-        option_features.extend(_opt_feat(bio, opt, stage=stage) for opt in opts)
+        option_features.extend(_opt_feat(tr.bio_meta, opt, stage=stage) for opt in opts)
         transition_indices.append(i)
         stages.append(stage)
     menu_X = np.nan_to_num(np.array(option_features, dtype=np.float64), nan=0, posinf=0, neginf=0)
@@ -1796,7 +1713,7 @@ def run_rl_training(
     iters: int = 8,
     worlds_per_iter: int = 4,
     burn_in_days: float = 0.0,
-    horizon_days: float = 1.0,
+    horizon_days: float | None = None,
     min_age: float = 0.0,
     flat_menu: bool = False,
     temperature: float = 0.85,
@@ -1813,7 +1730,7 @@ def run_rl_training(
     max_train_samples: int = 0,          # 0 = train over 100% of rollout transitions (zero discard!)
     batch_window_ticks: int = 0,         # 0 = eliminate wait-rest inflation & version collisions
     dev_every: int = 2,
-    dev_horizon_days: float = 1.0,
+    dev_horizon_days: float | None = None,
     dev_temperature: float = 0.8,
     dev_seeds: list[int] | None = None,
     reward_weights: dict[str, float] | None = None,
@@ -1835,7 +1752,15 @@ def run_rl_training(
     nested_cv: bool = False,
     incumbent_dev: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    nested = nested_cv or critic_version.lower() == "v12"
+    use_v12 = critic_version.lower() == "v12"
+    default_days = 1.5 if use_v12 else 1.0
+    horizon_days = default_days if horizon_days is None else horizon_days
+    dev_horizon_days = default_days if dev_horizon_days is None else dev_horizon_days
+    if use_v12 and not isinstance(backend, MockD1OmniBackend):
+        if any(not math.isfinite(days) or days < 1.5 for days in (horizon_days, dev_horizon_days)):
+            raise ValueError("v12 training and development rollouts require at least 1.5 days")
+    _critic_weights(V12_CRITIC_COST_WEIGHTS if use_v12 else DEFAULT_CRITIC_COST_WEIGHTS, critic_cost_weights)
+    nested = nested_cv or use_v12
     seed_schedule = allocate_training_seeds(train_seed_offset, iters, worlds_per_iter, smoke=smoke)
     out_dir.mkdir(parents=True, exist_ok=True)
     history_path = out_dir / "history.jsonl"
@@ -2394,10 +2319,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--g6-commitment", help="Published SHA-256 commitment for the G6 reveal")
     p.add_argument("--g6-reveal", help="Revealed UTF-8 text for the G6 seed draw")
     p.add_argument("--burn-in-days", type=float, default=0.0)
-    p.add_argument("--horizon-days", type=float, default=1.0)
+    p.add_argument("--horizon-days", type=float)
     p.add_argument("--min-age", type=float, default=0.0)
     p.add_argument("--flat-menu", action="store_true")
-    p.add_argument("--dev-horizon-days", type=float, default=1.0)
+    p.add_argument("--dev-horizon-days", type=float)
     p.add_argument("--dev-every", type=int, default=2)
     p.add_argument("--temperature", type=float, default=0.85)
     p.add_argument("--eta", type=float, default=0.65)
@@ -2441,6 +2366,12 @@ def main() -> None:
             parser.error(str(exc))
         print(json.dumps({"seeds": seeds, "dev6_calibration_overlap": DECLARED_SEED_OVERLAP}))
         return
+    default_days = 1.5 if args.critic_version == "v12" else 1.0
+    if args.dev_horizon_days is None:
+        args.dev_horizon_days = default_days
+    if args.cmd == "eval-dev" and args.critic_version == "v12":
+        if not math.isfinite(args.dev_horizon_days) or args.dev_horizon_days < 1.5:
+            raise ValueError("v12 development rollouts require at least 1.5 days")
     backend = make_backend(args)
     mem_cfg = make_mem_cfg(args)
     out_dir = Path(args.out)

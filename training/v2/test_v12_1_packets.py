@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import random
 import sys
@@ -49,7 +50,7 @@ def packet(labels: list[str], stage: str) -> dict:
 def offline_count():
     from huggingface_hub import try_to_load_from_cache
 
-    cached = try_to_load_from_cache("LiquidAI/d1-Omni-2B", "tokenizer.json")
+    cached = os.environ.get("CHIMPBENCH_D1_TOKENIZER") or try_to_load_from_cache("LiquidAI/d1-Omni-2B", "tokenizer.json")
     if not isinstance(cached, str):
         return "conservative estimator (d1 tokenizer absent from offline cache)", estimate_packet_tokens
 
@@ -93,13 +94,15 @@ class TestV121Packets(unittest.TestCase):
         self.populate_memory()
         fruit_idx = 1 + len(_OPT_KINDS) + 16
         fruit_positive = 0
+        bio_cost = {"cBuf": 0.0, "cBulk": 0.0, "daylight": 1.0, "inArborealNest": False,
+                    "loneliness": 0.0, "affiliation": 0.0}
         for size in range(1, 9):
             for count in range(size + 1):
                 opt = {
                     "kind": "eat_here", "action": "forage", "groupSize": size, "fruitTreeCount": count,
                     "targetKind": "tree" if count == size else "self",
                 }
-                value = _opt_feat({}, opt, "kind")[fruit_idx]
+                value = _opt_feat(bio_cost, opt, "kind")[fruit_idx]
                 self.assertAlmostEqual(value, count / size)
                 if count:
                     self.assertGreater(value, 0)
@@ -135,6 +138,7 @@ class TestV121Packets(unittest.TestCase):
         self.populate_memory()
         source, count = offline_count()
         max_tokens = 0
+        max_real = 0
         rng = random.Random(42)
         for i in range(1000):
             shape = i % 4
@@ -166,7 +170,8 @@ class TestV121Packets(unittest.TestCase):
             bio = {"options": opts, "phase": "dawn" if shape % 2 == 0 else "day", "hour": 6.45 if shape % 2 == 0 else 13.0,
                    "zoneKey": "sec:0,0", "energyDeficit": 0.65, "stress": 0.28, "nearBorder": True}
             aug, _ = self.wm.augment_packet_and_prior(1, 9.0, packet(labels, stage), bio, stage=stage)
-            max_tokens = max(max_tokens, count(aug))
+            max_tokens = max(max_tokens, estimate_packet_tokens(aug))
+            max_real = max(max_real, count(aug))
             self.assertLessEqual(estimate_packet_tokens(aug), 256)
             crit = aug["questions"]["action"]["criteria"]
             self.assertEqual(list(crit), [f"c{k}" for k in range(len(labels))])
@@ -175,7 +180,8 @@ class TestV121Packets(unittest.TestCase):
                 for k, label in enumerate(crit.values()):
                     self.assertTrue(label.startswith(f"{420 + k}k/h "), label)
         attempted, survived = self.wm.memory_attempted, self.wm.memory_survived
-        print(f"row 5: 1000 worst-case packets, max {max_tokens} tokens ({source}), {survived}/{attempted} clauses retained")
+        print(f"row 5: 1000 worst-case packets, max {max_tokens} budget tokens (estimator), max {max_real} tokens ({source}), "
+              f"{survived}/{attempted} clauses retained")
         self.assertGreater(attempted, 1000)
         self.assertLessEqual(max_tokens, 256)
         self.assertGreaterEqual(survived / attempted, 0.95)

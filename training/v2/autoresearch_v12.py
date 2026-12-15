@@ -1,5 +1,5 @@
 """
-ChimpBench v12 10-Stage Single-Axis Auto-Research & Hill-Climbing Orchestrator
+ChimpBench v12 7-Stage Single-Axis Auto-Research & Hill-Climbing Orchestrator
 (LiquidAI d1-Omni-2B + Entity-Relational LadybugDB v12 + Lean 5-Field BioPlasticityLayer).
 
 Strictly enforces all ChimpBench v12 invariants (V12-BIO-BEHAVIORAL-DESIGN.md):
@@ -15,9 +15,8 @@ Strictly enforces all ChimpBench v12 invariants (V12-BIO-BEHAVIORAL-DESIGN.md):
       * Tier C: read-only 6-domain `WorldTelemetryV12` logged to `ledger.jsonl` & report ONLY
         (NEVER read by reward, critic, or champion promotion).
   - Campaign stages `0a -> 0b -> 1a -> 1b -> 2a -> 3a -> 3b`, with `--smoke-cpu` (< 60 s).
-  - Stage-wise caching/resume (`stage_result.json`), optional `--init-adapter`, paired DEV6 promotion, and
-    strictly
-    one-shot `SEALED_SEEDS_V11` (`n=10 x 7.0d`) at Stage `3b` (`--run-sealed`).
+  - Stage-wise caching/resume (`stage_result.json`), optional `--init-adapter`, paired DEV6 promotion,
+    and one-shot `SEALED_SEEDS_V11` (`n=10 x 7.0d`) at Stage `3b` (`--run-sealed`).
 """
 from __future__ import annotations
 
@@ -146,11 +145,6 @@ def build_v12_stage_plan(
                     "c_buf": 0.0,
                     "c_bulk": 0.0,
                     "affil_def": 0.0,
-                    "arousal_tension": 0.0,
-                    "proceptive": 0.0,
-                    "border_staleness": 0.0,
-                    "mat_sep": 0.0,
-                    "guard_sep": 0.0,
                 },
                 "require_min_worlds_cv": 5,
                 "eta": 0.60,
@@ -164,7 +158,7 @@ def build_v12_stage_plan(
                 "stage_id": "1b",
                 "run_id": "v12-1b-cbuf-cbulk-critic",
                 "axis": "fast_glycemic_cbuf_cbulk_critic",
-                "hypothesis": "Convex c_buf + 1.25 kcal/g c_bulk + 0.70 congestion hindFill with 45-dim _feat",
+                "hypothesis": "Convex c_buf + 1.25 kcal/g c_bulk + 0.70 congestion hindFill with local critic features",
                 "core": True,
                 "iters": 1,
                 "worlds_per_iter": 5,
@@ -193,7 +187,6 @@ def build_v12_stage_plan(
         "c_buf": 0.0,
         "c_bulk": 0.0,
         "hind_fiber": 0.80,
-        "hind_deadband": 0.70,
         "water": 2.80,
         "sleep": 2.20,
         "thermal": 1.00,
@@ -203,11 +196,6 @@ def build_v12_stage_plan(
         "affil_def": 0.0,
         "vigilance": 1.20,
         "sub_tension": 0.45,
-        "arousal_tension": 0.0,
-        "proceptive": 0.0,
-        "border_staleness": 0.0,
-        "mat_sep": 0.0,
-        "guard_sep": 0.0,
         "night_exposed": 0.90,
     }
     w_1b = {
@@ -217,15 +205,8 @@ def build_v12_stage_plan(
         "c_buf": 2.50,
         "c_bulk": 8.00,
         "hind_fiber": 0.65,
-        "hind_deadband": 0.70,
-        "tired": 0.15,
-        "heat": 0.15,
     }
     w_2a = {**w_1b, "affil_def": 1.80}
-    w_2b = {**w_2a, "mat_sep": 1.30, "guard_sep": 0.70}
-    w_2c = {**w_2b, "arousal_tension": 0.45, "proceptive": 0.30}
-    w_2d = {**w_2c, "border_staleness": 0.25}
-    w_3a = dict(w_2a if core_only else w_2d)
 
     full_plan: list[dict[str, Any]] = [
         {
@@ -284,7 +265,7 @@ def build_v12_stage_plan(
             "core": True,
             "iters": 3 if core_only else 4,
             "worlds_per_iter": 5 if core_only else 6,
-            "horizon_days": 1.0 if core_only else 1.5,
+            "horizon_days": 1.5,
             "dev_every": 3 if core_only else 1,
             "v12_disambiguate": True,
             "base_max_tokens": 216,
@@ -308,7 +289,7 @@ def build_v12_stage_plan(
             "core": True,
             "iters": 3 if not core_only else 1,
             "worlds_per_iter": 5 if core_only else 6,
-            "horizon_days": 1.0 if core_only else 1.5,
+            "horizon_days": 1.5,
             "dev_every": 1,
             "v12_disambiguate": True,
             "base_max_tokens": 216,
@@ -325,78 +306,6 @@ def build_v12_stage_plan(
             "seed": seed + 400,
         },
         {
-            "stage_id": "2b",
-            "run_id": "v12-2b-ontogeny-matsep-lonsdorf",
-            "axis": "infant_matsep_maternal_guardsep_lonsdorf",
-            "hypothesis": "matSep (1.30) + guardSep (0.70) + local Lonsdorf age<8 observational foraging reduces infant separation and balances lactating/infant adv",
-            "core": False,
-            "iters": 2,
-            "worlds_per_iter": 5 if core_only else 6,
-            "horizon_days": 1.5,
-            "dev_every": 2 if core_only else 1,
-            "v12_disambiguate": True,
-            "base_max_tokens": 216,
-            "critic_version": "v12",
-            "critic_horizon_h": 6.0,
-            "critic_tau_h": 3.0,
-            "critic_cost_weights": w_2b,
-            "require_min_worlds_cv": 5,
-            "eta": 0.50,
-            "kl_alpha_start": 0.12,
-            "kl_alpha_end": 0.05,
-            "lr": 7.0e-6,
-            "lr_end": 2.5e-6,
-            "seed": seed + 500,
-        },
-        {
-            "stage_id": "2c",
-            "run_id": "v12-2c-sticky-oestrus-arousal",
-            "axis": "sticky_2h_oestrus_latch_arousal_proceptivity",
-            "hypothesis": "Sticky 2h oestrusLatch male arousalTension + female proceptiveTension lifts copulations/guarding with zero flee-from-female anomaly",
-            "core": False,
-            "iters": 2,
-            "worlds_per_iter": 5 if core_only else 6,
-            "horizon_days": 1.5,
-            "dev_every": 2 if core_only else 1,
-            "v12_disambiguate": True,
-            "base_max_tokens": 216,
-            "critic_version": "v12",
-            "critic_horizon_h": 6.0,
-            "critic_tau_h": 3.0,
-            "critic_cost_weights": w_2c,
-            "require_min_worlds_cv": 5,
-            "eta": 0.50,
-            "kl_alpha_start": 0.12,
-            "kl_alpha_end": 0.05,
-            "lr": 7.0e-6,
-            "lr_end": 2.5e-6,
-            "seed": seed + 600,
-        },
-        {
-            "stage_id": "2d",
-            "run_id": "v12-2d-local-border-staleness-6h",
-            "axis": "local_own_sector_border_staleness_and_6h_horizon",
-            "hypothesis": "Strictly local adult-male ownSectorVisitH[8] ungated borderStaleness + H=6h/tau=3h lifts patrols & hunts without male-party fission exploit",
-            "core": False,
-            "iters": 3 if not core_only else 2,
-            "worlds_per_iter": 5 if core_only else 6,
-            "horizon_days": 1.5,
-            "dev_every": 1,
-            "v12_disambiguate": True,
-            "base_max_tokens": 216,
-            "critic_version": "v12",
-            "critic_horizon_h": 6.0,
-            "critic_tau_h": 3.0,
-            "critic_cost_weights": w_2d,
-            "require_min_worlds_cv": 5,
-            "eta": 0.50,
-            "kl_alpha_start": 0.12,
-            "kl_alpha_end": 0.05,
-            "lr": 6.0e-6,
-            "lr_end": 2.0e-6,
-            "seed": seed + 700,
-        },
-        {
             "stage_id": "3a",
             "run_id": "v12-3a-lite-multiday-3d" if core_only else "v12-3a-multiday-3d-consolidation",
             "axis": "multiday_3d_shy_consolidation_and_bio_plasticity_v12",
@@ -411,7 +320,7 @@ def build_v12_stage_plan(
             "critic_version": "v12",
             "critic_horizon_h": 6.0,
             "critic_tau_h": 3.0,
-            "critic_cost_weights": w_2a,
+            "critic_cost_weights": dict(w_2a),
             "require_min_worlds_cv": 5,
             "eta": 0.45,
             "kl_alpha_start": 0.12,
@@ -435,6 +344,8 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
     core_only = bool(args.core_only)
     model_id = "mock" if smoke else args.model
     dev_horizon = 0.05 if smoke else float(args.dev_horizon_days)
+    if not smoke and (not math.isfinite(dev_horizon) or dev_horizon < 1.5):
+        raise ValueError("v12 development rollouts require at least 1.5 days")
     dev_seeds = list(SMOKE_FIXTURE_SEEDS[:2]) if smoke else list(DEV_SEEDS_6)
     threat_seeds = list(SMOKE_FIXTURE_SEEDS[2:4]) if smoke else list(THREAT_CLEAN_10)
     sealed_seeds = list(SMOKE_FIXTURE_SEEDS[4:6]) if smoke else list(SEALED_SEEDS_V11)
@@ -884,6 +795,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         "final_telemetry": final_dev6.get("telemetry"),
         "final_threats": final_threats,
         "final_threat_score": threat_composite_v12(final_threats) if final_threats else None,
+        "final_preregistered_threat_score": final_threats.get("preregistered_threat_score"),
         "final_sealed_summary": (
             {
                 "seeds": sealed_seeds,
@@ -912,6 +824,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         "final_dev6": final_dev6,
         "telemetry": final_dev6.get("telemetry"),
         "final_threat_score": report["final_threat_score"],
+        "final_preregistered_threat_score": report["final_preregistered_threat_score"],
         "final_sealed_summary": report["final_sealed_summary"],
     })
     print(

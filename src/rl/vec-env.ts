@@ -10,6 +10,7 @@ import { buildLegalRequest } from '../sim/legal';
 import { optionKind, same } from '../sim/menu';
 import { isTreeId, ix, TICK_HOURS } from '../sim/state';
 import {
+  computeDeficits,
   computeHomeostaticReward,
   createLocalBioTracker,
   DEFAULT_HOMEOSTATIC_WEIGHTS,
@@ -170,6 +171,8 @@ interface WorldSlot {
   /** Action-tick counts across controlled chimps for cheap activity-budget readout. */
   actionTicks: Map<Action, number>;
   totalControlledTicks: number;
+  energyDefSum: number;
+  waterDefSum: number;
   waitingRestTicks: number;
   /** Daytime-only ticks (daylight >= 0.1) for T-ACT-1..4, T-FOOD-2, T-PTY-1 fitted dev tracking. */
   dayTicks: number;
@@ -334,11 +337,13 @@ export class VectorizedChimpEnv {
       lastSnap,
       boutAcc,
       localTrackers,
-      ...(this.cfg.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator() } : {}),
+      ...(this.cfg.includeTelemetryV12 ? { telemetryV12: new TelemetryV12Accumulator(world) } : {}),
       distM,
       lastPos,
       actionTicks: new Map(),
       totalControlledTicks: 0,
+      energyDefSum: 0,
+      waterDefSum: 0,
       waitingRestTicks: 0,
       dayTicks: 0,
       dayForageTicks: 0,
@@ -453,7 +458,11 @@ export class VectorizedChimpEnv {
         if (c.action === 'nest' || c.action === 'rest' || c.action === 'shelter') slot.darkNestOrRestTicks++;
       }
 
-      if (this.cfg.includeBioMeta) observeDecisionBiology(slot.world, c, slot, this.cfg.rewardWeights);
+      const { energyDeficit, waterDeficit } = this.cfg.includeBioMeta
+        ? observeDecisionBiology(slot.world, c, slot, this.cfg.rewardWeights)
+        : computeDeficits(slot.world, c);
+      slot.energyDefSum += energyDeficit;
+      slot.waterDefSum += waterDeficit;
     }
     if (slot.telemetryV12 && stepDistByChimp) {
       slot.telemetryV12.observeTick(slot.world, stepDistByChimp);
@@ -701,15 +710,12 @@ export class VectorizedChimpEnv {
   getStats(): WorldEpisodeStats[] {
     return this.worlds.map(slot => {
       const daysSimulated = Math.max(1e-6, (slot.world.tick - slot.startTick) / TICKS_PER_DAY);
-      let aliveEnd = 0, enSum = 0, watSum = 0, kmSum = 0, kmCount = 0;
+      let aliveEnd = 0, kmSum = 0, kmCount = 0;
       const deathDetails: DeathDetail[] = [];
       for (const c of slot.world.chimps) {
         if (c.controller !== 'model') continue;
         if (c.alive) {
           aliveEnd++;
-          const snap = snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights);
-          enSum += snap.energyDeficit;
-          watSum += snap.waterDeficit;
           kmSum += (slot.distM.get(c.id) ?? 0) / 1000 / daysSimulated;
           kmCount++;
         } else {
@@ -730,8 +736,8 @@ export class VectorizedChimpEnv {
         }
       }
       const meanDailyKm = kmCount > 0 ? kmSum / kmCount : 0;
-      const meanEnergyDeficit = aliveEnd > 0 ? enSum / aliveEnd : 1;
-      const meanWaterDeficit = aliveEnd > 0 ? watSum / aliveEnd : 1;
+      const meanEnergyDeficit = slot.totalControlledTicks > 0 ? slot.energyDefSum / slot.totalControlledTicks : 1;
+      const meanWaterDeficit = slot.totalControlledTicks > 0 ? slot.waterDefSum / slot.totalControlledTicks : 1;
       const pathStraightness = slot.straightCount > 0 ? slot.straightSum / slot.straightCount : 0;
       const nightNestShare = slot.darkTicks > 0 ? slot.darkNestOrRestTicks / slot.darkTicks : 1;
       const waitingRestShare = slot.totalControlledTicks > 0 ? slot.waitingRestTicks / slot.totalControlledTicks : 0;
