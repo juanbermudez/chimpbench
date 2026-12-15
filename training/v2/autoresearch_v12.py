@@ -120,11 +120,12 @@ def threat_composite_v12(threats: dict[str, Any]) -> float:
     return round(0.50 * snake + 0.35 * small_ret + 0.15 * large_app, 4)
 
 
-def _free_device_memory() -> None:
+def _free_device_memory(backend: BaseD1Backend) -> None:
     gc.collect()
-    if torch.cuda.is_available():
+    device = getattr(backend, "device", "cpu")
+    if device == "cuda":
         torch.cuda.empty_cache()
-    elif getattr(torch, "mps", None) is not None and hasattr(torch.mps, "empty_cache"):
+    elif device == "mps" and hasattr(torch.mps, "empty_cache"):
         try:
             torch.mps.empty_cache()
         except Exception:
@@ -588,7 +589,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         }
         _save_stage(sid_0a, res_0a)
         append_ledger(ledger, res_0a)
-        _free_device_memory()
+        _free_device_memory(backend)
 
     d0a = res_0a["dev6"]
     _record_invariant_stats(
@@ -826,7 +827,7 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
         _save_stage(sid, rec)
         append_ledger(ledger, rec)
         stage_records.append(rec)
-        _free_device_memory()
+        _free_device_memory(backend)
 
     # ==================================================================
     # OPTIONAL STAGE 3a-Abl: amyg_weight-Gated Aversive-Only Fusion Ablation (§1.5, OFF by default)
@@ -969,6 +970,8 @@ def run_v12_campaign(args: argparse.Namespace) -> dict[str, Any]:
             v12_disambiguate=final_disambig,
             base_max_tokens=216,
             include_telemetry_v12=True,
+            phase="G1" if smoke else "G5",
+            blinded_file=root / "blinded_v12_champion.json",
         )
         _record_invariant_stats(
             invariants,

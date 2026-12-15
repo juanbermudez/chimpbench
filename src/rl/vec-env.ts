@@ -1,37 +1,27 @@
 import workingBase from '../../data/presets/M6-W50.json';
-import type { Action, Candidate, Chimp, World } from '../types';
+import type { Action, Chimp, World } from '../types';
 import type { KernelRequest } from '../kernel/types';
-import { buildPacketV2, PACKET_V2_MAX_TOKENS, type EndorDecisionPacket } from '../kernel/packet-v2';
+import { PACKET_V2_MAX_TOKENS, type EndorDecisionPacket } from '../kernel/packet-v2';
 import { createWorld, tickWorld } from '../simulation';
 import { rulesChoice } from '../sim/candidates';
 import { setModelControl } from '../sim/control';
-import { applyDecision, applyRolloutRules, resolveByRules } from '../sim/decide';
-import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
-import { deficitDrive, energyNeed, ledgerOf, massOf } from '../sim/energy';
+import { applyRolloutRules } from '../sim/decide';
+import { buildLegalRequest } from '../sim/legal';
 import { optionKind, same } from '../sim/menu';
-import { paramsOf } from '../sim/params';
 import { isTreeId, ix, TICK_HOURS } from '../sim/state';
 import {
-  computeArousalTension,
-  computeBorderStaleness,
-  computeDominanceTerm,
-  computeEnergyPhysics,
   computeHomeostaticReward,
-  computeMaternalSeparation,
-  computeProceptiveTension,
-  computeSubTension,
   createLocalBioTracker,
   DEFAULT_HOMEOSTATIC_WEIGHTS,
-  isInArborealNest,
   snapshotHomeostasis,
-  updateLocalTrackers,
   type HomeostaticSnapshot,
   type LocalBioTracker,
   type RewardWeights,
 } from './reward';
-import { buildBioMeta, buildTerminalBioMeta, type BioDecisionMeta, type BoutIntegralMeta } from './bio-meta';
+import { buildTerminalBioMeta, type BioDecisionMeta, type BoutIntegralMeta } from './bio-meta';
 import { TelemetryV12Accumulator, type WorldTelemetryV12 } from './telemetry-v12';
 import { observeTensor, type TensorObservation } from './tensor';
+import { attachNewbornGuard, checkDecisionRequest, decisionBioMeta, decisionKey, decisionPacket, decisionSnapshot, emptyBoutAcc, observeDecisionBiology, settleDecision, validateSubmissions, type BoutAcc } from './decision-runtime';
 
 // Vectorized multi-world rollout engine for ChimpBench v2.
 // Steps N parallel worlds inside one Node process with zero virtual field observers during training rollouts,
@@ -84,6 +74,8 @@ export interface VecEnvConfig {
 
 export interface PendingDecisionItem {
   reqId: number;
+  worldSeed: number;
+  decisionKey: string;
   worldIdx: number;
   chimpId: number;
   stage: 'kind' | 'target';
@@ -138,86 +130,12 @@ export interface WorldEpisodeStats {
   telemetry?: WorldTelemetryV12;
 }
 
-interface BoutAcc {
-  ticks: number;
-  energyDefH: number;
-  deficitH: number;
-  needKcalH: number;
-  cBufH: number;
-  cBulkH: number;
-  cHindH: number;
-  hindFillH: number;
-  waterDefH: number;
-  sleepDebtH: number;
-  thermalDebtH: number;
-  injuryH: number;
-  lonelinessH: number;
-  stressH: number;
-  affilDefH: number;
-  vigilanceH: number;
-  dominanceH: number;
-  subTensionH: number;
-  arousalTensionH: number;
-  proceptiveH: number;
-  borderStalenessH: number;
-  matSepH: number;
-  guardSepH: number;
-  inArborealNestH: number;
-  nightExposedH: number;
-  sleepH: number;
-}
-
-function emptyBoutAcc(): BoutAcc {
-  return {
-    ticks: 0, energyDefH: 0, deficitH: 0, needKcalH: 0, cBufH: 0, cBulkH: 0, cHindH: 0, hindFillH: 0,
-    waterDefH: 0, sleepDebtH: 0, thermalDebtH: 0, injuryH: 0, lonelinessH: 0, stressH: 0, affilDefH: 0,
-    vigilanceH: 0, dominanceH: 0, subTensionH: 0, arousalTensionH: 0, proceptiveH: 0, borderStalenessH: 0,
-    matSepH: 0, guardSepH: 0, inArborealNestH: 0, nightExposedH: 0, sleepH: 0,
-  };
-}
-
-function finalizeBoutAcc(acc: BoutAcc | undefined): BoutIntegralMeta | undefined {
-  if (!acc || acc.ticks <= 0) return undefined;
-  const r4 = (v: number) => Math.round(v * 10000) / 10000;
-  return {
-    dtH: r4(acc.ticks * TICK_HOURS),
-    ticks: acc.ticks,
-    energyDefH: r4(acc.energyDefH),
-    deficitH: r4(acc.deficitH),
-    needKcalH: r4(acc.needKcalH),
-    cBufH: r4(acc.cBufH),
-    cBulkH: r4(acc.cBulkH),
-    cHindH: r4(acc.cHindH),
-    hindFillH: r4(acc.hindFillH),
-    waterDefH: r4(acc.waterDefH),
-    sleepDebtH: r4(acc.sleepDebtH),
-    thermalDebtH: r4(acc.thermalDebtH),
-    injuryH: r4(acc.injuryH),
-    lonelinessH: r4(acc.lonelinessH),
-    stressH: r4(acc.stressH),
-    affilDefH: r4(acc.affilDefH),
-    vigilanceH: r4(acc.vigilanceH),
-    dominanceH: r4(acc.dominanceH),
-    subTensionH: r4(acc.subTensionH),
-    arousalTensionH: r4(acc.arousalTensionH),
-    proceptiveH: r4(acc.proceptiveH),
-    borderStalenessH: r4(acc.borderStalenessH),
-    matSepH: r4(acc.matSepH),
-    guardSepH: r4(acc.guardSepH),
-    inArborealNestH: r4(acc.inArborealNestH),
-    nightExposedH: r4(acc.nightExposedH),
-    sleepH: r4(acc.sleepH),
-  };
-}
-
 interface PendingSlot {
   reqId: number;
   worldIdx: number;
   chimpId: number;
   stage: 'kind' | 'target';
   request: KernelRequest;
-  /** For Stage-1 slots that may transition to Stage-2. */
-  stage1Request?: KernelRequest;
 }
 
 interface WorldSlot {
@@ -355,7 +273,6 @@ export class VectorizedChimpEnv {
     const seeds = newSeeds === undefined ? this.cfg.seeds : newSeeds;
     checkSeeds(seeds);
     this.activePending.clear();
-    this.nextReqId = 1;
     this.worlds = seeds.map((seed, worldIdx) => this.initWorld(seed, worldIdx));
   }
 
@@ -372,6 +289,7 @@ export class VectorizedChimpEnv {
       noMemory: this.cfg.noMemory,
       schedule: every ? { kind: 'periodic', startTick: world.tick, every } : { kind: 'event' },
     });
+    attachNewbornGuard(world, this.cfg.minAge);
     const lastNoEndo = new Map<number, HomeostaticSnapshot>();
     let aliveStart = 0;
     const lastSnap = new Map<number, HomeostaticSnapshot>();
@@ -443,14 +361,10 @@ export class VectorizedChimpEnv {
   private syncModelMembership(slot: WorldSlot): void {
     for (const c of slot.world.chimps) {
       if (!c.alive) continue;
-      if (c.age >= this.cfg.minAge && c.controller !== 'model') {
-        c.controller = 'model';
-        if (!slot.lastSnap.has(c.id)) {
-          slot.lastSnap.set(c.id, snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights));
-        }
-        if (!slot.lastNoEndo.has(c.id)) {
-          slot.lastNoEndo.set(c.id, snapshotHomeostasis(slot.world, c, this.noEndoWeights));
-        }
+      if (c.age >= this.cfg.minAge) {
+        if (c.controller !== 'model') c.controller = 'model';
+        if (slot.lastNoEndo.has(c.id)) continue;
+        slot.lastNoEndo.set(c.id, snapshotHomeostasis(slot.world, c, this.noEndoWeights));
         if (!slot.boutAcc.has(c.id)) {
           slot.boutAcc.set(c.id, emptyBoutAcc());
         }
@@ -483,7 +397,6 @@ export class VectorizedChimpEnv {
     const daylight = slot.world.environment.daylight;
     const isDay = daylight >= 0.1;
     const isSegEnd = (slot.world.tick - slot.startTick) % 120 === 0; // 120 * 15s = 30 min
-    const P = this.cfg.includeBioMeta ? paramsOf(slot.world) : null;
     const stepDistByChimp = slot.telemetryV12 ? new Map<number, number>() : null;
     for (const c of slot.world.chimps) {
       if (!c.alive || c.controller !== 'model') continue;
@@ -539,79 +452,7 @@ export class VectorizedChimpEnv {
         if (c.action === 'nest' || c.action === 'rest' || c.action === 'shelter') slot.darkNestOrRestTicks++;
       }
 
-      if (P) {
-        let tracker = slot.localTrackers.get(c.id);
-        if (!tracker) { tracker = createLocalBioTracker(); slot.localTrackers.set(c.id, tracker); }
-        updateLocalTrackers(slot.world, c, tracker);
-
-        let acc = slot.boutAcc.get(c.id);
-        if (!acc) { acc = emptyBoutAcc(); slot.boutAcc.set(c.id, acc); }
-        acc.ticks++;
-        const dt = TICK_HOURS;
-        const kg = Math.max(2, massOf(c, P));
-        const en = computeEnergyPhysics(slot.world, c);
-        let enDef = Math.max(0, Math.min(1, c.hunger) - 0.35);
-        let defDrv = 0;
-        let needKcal = 0;
-        if (P.energyLedger === 1) {
-          const L = ledgerOf(c, P);
-          enDef = Math.max(0, -en.relReserve) + 0.18 * Math.max(0, Math.min(1, c.hunger) - 0.35);
-          if (P.ledgerDrive === 1 && L.eAvg !== undefined) {
-            const dd = deficitDrive(c, P);
-            if (Number.isFinite(dd)) defDrv = Math.max(0, dd);
-            const nk = energyNeed(c, P);
-            if (Number.isFinite(nk)) needKcal = Math.max(0, nk);
-          }
-        }
-        let watDef = Math.max(0, Math.min(1, c.thirst));
-        if (P.waterLedger === 1 && x.wat) {
-          watDef = Math.max(0, Math.min(2.0, Math.max(0, x.wat.def) / (kg * 10) / 3.0));
-        }
-        const slp = x.slp ?? (1 - c.energy);
-        const slpEx = Math.max(0, (slp - 0.30) / 0.70);
-        const sleepDebt = 0.4 * slpEx + 0.6 * slpEx * slpEx;
-        const heatEx = Math.max(0, Math.abs(x.heat ?? 0) - 0.15);
-        const thermalDebt = 0.5 * heatEx + 0.5 * heatEx * heatEx;
-        const inArborealNest = isInArborealNest(slot.world, c);
-        const vig = isDay && !inArborealNest ? Math.exp(-Math.max(0, x.visibleOwn) / 2.5) : 0;
-        const lon = Math.max(0, (1 - Math.max(0, Math.min(1, c.social))) - 0.15);
-        const affil = Math.max(0, Math.min(1, x.affil ?? 0));
-        const affilDef = Math.max(0, 0.35 - affil);
-        const domTerm = computeDominanceTerm(slot.world, c, this.cfg.rewardWeights, isDay, inArborealNest);
-        const subT = computeSubTension(slot.world, c, isDay, inArborealNest);
-        const arous = computeArousalTension(slot.world, c, tracker, isDay, inArborealNest);
-        const procT = computeProceptiveTension(slot.world, c, isDay, inArborealNest);
-        const brdStale = computeBorderStaleness(slot.world, c, tracker);
-        const sep = computeMaternalSeparation(slot.world, c);
-
-        acc.energyDefH += enDef * dt;
-        acc.deficitH += defDrv * dt;
-        acc.needKcalH += needKcal * dt;
-        acc.cBufH += en.cBuf * dt;
-        acc.cBulkH += en.cBulk * dt;
-        acc.cHindH += en.cHind * dt;
-        acc.hindFillH += en.hindFill * dt;
-        acc.waterDefH += watDef * dt;
-        acc.sleepDebtH += sleepDebt * dt;
-        acc.thermalDebtH += thermalDebt * dt;
-        acc.injuryH += Math.max(0, Math.min(1, c.injury)) * dt;
-        acc.lonelinessH += lon * dt;
-        acc.stressH += Math.max(0, Math.min(1, c.stress)) * dt;
-        acc.affilDefH += affilDef * dt;
-        acc.vigilanceH += vig * dt;
-        acc.dominanceH += domTerm * dt;
-        acc.subTensionH += subT * dt;
-        acc.arousalTensionH += arous.arousalTension * dt;
-        acc.proceptiveH += procT * dt;
-        acc.borderStalenessH += brdStale * dt;
-        acc.matSepH += sep.matSep * dt;
-        acc.guardSepH += sep.guardSep * dt;
-        const isNight = daylight <= 0.03;
-        if (inArborealNest) acc.inArborealNestH += dt;
-        if (isNight && !inArborealNest) acc.nightExposedH += dt;
-        const asleep = P.rhythmCircadian === 1 ? (x.asl === 1 && inArborealNest) : (!isDay && inArborealNest);
-        if (asleep) acc.sleepH += dt;
-      }
+      if (this.cfg.includeBioMeta) observeDecisionBiology(slot.world, c, slot, this.cfg.rewardWeights);
     }
     if (slot.telemetryV12 && stepDistByChimp) {
       slot.telemetryV12.observeTick(slot.world, stepDistByChimp);
@@ -619,11 +460,7 @@ export class VectorizedChimpEnv {
   }
 
   private settleReward(slot: WorldSlot, c: Chimp): { reward: number; prev?: HomeostaticSnapshot; curr: HomeostaticSnapshot; boutIntegral?: BoutIntegralMeta } {
-    const curr = snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights);
-    const prev = slot.lastSnap.get(c.id);
-    slot.lastSnap.set(c.id, curr);
-    const boutIntegral = this.cfg.includeBioMeta ? finalizeBoutAcc(slot.boutAcc.get(c.id)) : undefined;
-    if (this.cfg.includeBioMeta) slot.boutAcc.set(c.id, emptyBoutAcc());
+    const { curr, prev, boutIntegral } = decisionSnapshot(slot.world, c, slot, true, this.cfg.rewardWeights);
     if (!prev) return { reward: 0, curr, boutIntegral };
     const r = computeHomeostaticReward(prev, curr, this.cfg.rewardWeights);
     const noEndo = snapshotHomeostasis(slot.world, c, this.noEndoWeights);
@@ -652,10 +489,11 @@ export class VectorizedChimpEnv {
       chimpId: c.id,
       stage,
       request: req,
-      ...(stage === 'kind' ? { stage1Request: req } : {}),
     });
     const item: PendingDecisionItem = {
       reqId,
+      worldSeed: slot.world.seed,
+      decisionKey: decisionKey(slot.world, c, req, stage),
       worldIdx: slot.worldIdx,
       chimpId: c.id,
       stage,
@@ -674,22 +512,11 @@ export class VectorizedChimpEnv {
       if (rIdx >= 0) item.rulesAction = rIdx;
     }
     if (this.cfg.includeTensor) item.tensor = observeTensor(req.context);
-    if (this.cfg.includePacket) {
-      const useV12Opts = this.cfg.v12Disambiguate || this.cfg.baseMaxTokens !== PACKET_V2_MAX_TOKENS;
-      item.packet = useV12Opts
-        ? buildPacketV2(req.context, PACKET_V2_MAX_TOKENS, {
-            groups: req.groups,
-            v12Disambiguate: this.cfg.v12Disambiguate,
-            baseMaxTokens: this.cfg.baseMaxTokens,
-          })
-        : buildPacketV2(req.context);
-    }
+    if (this.cfg.includePacket) item.packet = decisionPacket(req, this.cfg.v12Disambiguate, this.cfg.baseMaxTokens);
     if (this.cfg.includeBioMeta) {
-      let tracker = slot.localTrackers.get(c.id);
-      if (!tracker) { tracker = createLocalBioTracker(); slot.localTrackers.set(c.id, tracker); }
-      updateLocalTrackers(slot.world, c, tracker);
-      const curr = currSnap ?? snapshotHomeostasis(slot.world, c, this.cfg.rewardWeights);
-      item.bioMeta = buildBioMeta(slot.world, c, req.context, req.options, curr, prevSnap, boutIntegral, req.groups, tracker);
+      const snapshot = currSnap ? { curr: currSnap, prev: prevSnap, boutIntegral }
+        : decisionSnapshot(slot.world, c, slot, false, this.cfg.rewardWeights);
+      item.bioMeta = decisionBioMeta(slot.world, c, slot, req, snapshot);
     }
     return item;
   }
@@ -706,11 +533,6 @@ export class VectorizedChimpEnv {
     return this.worlds.map(s => s.rewardCount ? Math.round(10000 * s.rewardNoEndoSum / s.rewardCount) / 10000 : 0);
   }
 
-  private fallback(slot: WorldSlot, chimpId: number): void {
-    if (!resolveByRules(slot.world, chimpId)) throw new Error('Unsettled decision for chimp ' + chimpId);
-    slot.fallbacks++;
-  }
-
   private collectRulesEpisode(): PendingDecisionItem[] {
     for (const slot of this.worlds) {
       while (slot.world.tick < slot.endTick) {
@@ -719,7 +541,7 @@ export class VectorizedChimpEnv {
         for (const c of this.waitingChimps(slot.world)) {
           this.settleReward(slot, c);
           if (applyRolloutRules(slot.world, c.id, c.decisionVersion)) slot.decisions++;
-          else this.fallback(slot, c.id);
+          else throw new Error(`Unsettled rules-control decision for chimp ${c.id}`);
         }
       }
       slot.done = true;
@@ -733,29 +555,21 @@ export class VectorizedChimpEnv {
    * Returns true if an inference item was pushed into `batch`.
    */
   private dispatchOneWaiting(slot: WorldSlot, batch: PendingDecisionItem[], busyWorlds: Set<number>): boolean {
-    let guard = 0;
-    while (guard < 64 && batch.length < this.cfg.maxBatchSize) {
-      guard++;
+    while (batch.length < this.cfg.maxBatchSize) {
       const waiting = this.waitingChimps(slot.world);
       if (!waiting.length) return false;
       const c = waiting[0];
       const req = buildLegalRequest(slot.world, c, { phaseMenu: this.cfg.phaseMenu, flat: this.cfg.flatMenu });
-      if (req.options.length === 0) {
-        resolveByRules(slot.world, c.id);
-        slot.fallbacks++;
-        continue;
-      }
+      checkDecisionRequest(slot.world, c.id, req);
       if (req.options.length === 1) {
-        const stage2 = legalTargetRequest(req, 0);
-        if (stage2) {
+        const { target } = settleDecision(slot.world, c.id, req, 0, 'kind');
+        if (target) {
           const { reward, prev, curr, boutIntegral } = this.settleReward(slot, c);
-          batch.push(this.makeItem(slot, c, 'target', stage2, reward, curr, prev, boutIntegral));
+          batch.push(this.makeItem(slot, c, 'target', target, reward, curr, prev, boutIntegral));
           busyWorlds.add(slot.worldIdx);
           return true;
         }
-        const ok = applyDecision(slot.world, c.id, req.options[0], 'decide', req.context.version);
-        if (!ok) { resolveByRules(slot.world, c.id); slot.fallbacks++; }
-        else slot.decisions++;
+        slot.decisions++;
         continue;
       }
       const { reward, prev, curr, boutIntegral } = this.settleReward(slot, c);
@@ -844,36 +658,18 @@ export class VectorizedChimpEnv {
 
   /** Apply chosen option indices for every reqId returned by collectBatch(). */
   applyActions(actions: ActionSubmission[]): void {
+    validateSubmissions(this.activePending, actions);
     for (const act of actions) {
-      const pending = this.activePending.get(act.reqId);
-      if (!pending) throw new Error(`Unknown or duplicate reqId ${act.reqId}`);
-      this.activePending.delete(act.reqId);
-
+      const pending = this.activePending.get(act.reqId)!;
       const slot = this.worlds[pending.worldIdx];
-      const idx = act.index;
-      if (!Number.isInteger(idx) || idx < 0 || idx >= pending.request.options.length) throw new Error('Invalid option index');
-
-      if (pending.stage === 'kind' && pending.stage1Request) {
-        const stage2 = legalTargetRequest(pending.stage1Request, idx);
-        if (stage2) {
-          slot.queuedStage2.push({ chimpId: pending.chimpId, request: stage2 });
-          continue;
-        }
-      }
-
-      const chosen: Candidate = pending.request.options[idx];
-      const ok = applyDecision(slot.world, pending.chimpId, chosen, 'decide', pending.request.context.version);
-      if (!ok) {
-        this.fallback(slot, pending.chimpId);
-      } else {
+      const { target, chosen } = settleDecision(slot.world, pending.chimpId, pending.request, act.index, pending.stage);
+      this.activePending.delete(act.reqId);
+      if (target) slot.queuedStage2.push({ chimpId: pending.chimpId, request: target });
+      else {
         slot.decisions++;
         if (pending.stage === 'target') slot.stage2Decisions++;
         slot.telemetryV12?.recordChoice(chosen);
       }
-    }
-
-    if (this.activePending.size > 0) {
-      throw new Error(`${this.activePending.size} pending decisions were not answered in applyActions()`);
     }
   }
 

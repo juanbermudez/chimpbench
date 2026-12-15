@@ -3,13 +3,11 @@ import { pathToFileURL } from 'node:url';
 import workingBase from '../../data/presets/M6-W50.json';
 import { applyIntervention, createWorld, tickWorld } from '../simulation';
 import type { KernelRequest } from '../kernel/types';
-import { buildLegalRequest, legalTargetRequest } from '../sim/legal';
+import { buildLegalRequest } from '../sim/legal';
 import { optionKind } from '../sim/menu';
-import { applyDecision, resolveByRules } from '../sim/decide';
 import { index, ix } from '../sim/state';
-import { buildPacketV2, PACKET_V2_MAX_TOKENS } from '../kernel/packet-v2';
-import { buildBioMeta } from './bio-meta';
-import { createLocalBioTracker, DEFAULT_HOMEOSTATIC_WEIGHTS, snapshotHomeostasis, updateLocalTrackers, type HomeostaticSnapshot, type LocalBioTracker } from './reward';
+import { PACKET_V2_MAX_TOKENS } from '../kernel/packet-v2';
+import { attachNewbornGuard, checkDecisionRequest, createDecisionBiology, decisionBioMeta, decisionKey, decisionPacket, decisionSnapshot, observeDecisionBiology, settleDecision, validateSubmissions, type DecisionBiology } from './decision-runtime';
 import { observeTensor } from './tensor';
 import { TICKS_PER_DAY } from './vec-env';
 import type { World } from '../types';
@@ -77,8 +75,7 @@ interface EpisodeSlot {
   decisions: number;
   fallbacks: number;
   done: boolean;
-  lastSnap: Map<number, HomeostaticSnapshot>;
-  localTrackers: Map<number, LocalBioTracker>;
+  bio: DecisionBiology;
   queuedStage2: Array<{ chimpId: number; request: KernelRequest }>;
 }
 
@@ -88,7 +85,6 @@ interface PendingReq {
   chimpId: number;
   stage: 'kind' | 'target';
   request: KernelRequest;
-  stage1Request?: KernelRequest;
 }
 
 let cfg: Config | null = null;
@@ -153,6 +149,7 @@ function spawnEpisode(
       : adultMales >= 3
         ? 'playback_large_party'
         : 'playback_small_party';
+  if (!cfg!.rulesOnly) attachNewbornGuard(w, cfg!.controlMinAge);
   episodes.push({
     idx: episodes.length,
     seed,
@@ -165,8 +162,7 @@ function spawnEpisode(
     decisions: 0,
     fallbacks: 0,
     done: false,
-    lastSnap: new Map(),
-    localTrackers: new Map(),
+    bio: createDecisionBiology(cfg!.includeBioMeta ? w : undefined),
     queuedStage2: [],
   });
 }
@@ -191,7 +187,6 @@ function initEpisodes(raw: Partial<Config>): void {
   };
   episodes = [];
   pending.clear();
-  nextReqId = 1;
 
   for (const seed of cfg.seeds) {
     const base = createWorld(seed, {
@@ -269,6 +264,11 @@ function flushEpisodeTick(ep: EpisodeSlot): void {
   if (ep.lastObservedTick >= ep.world.tick) return;
   ep.lastObservedTick = ep.world.tick;
   recordSubjectTick(ep);
+  if (cfg!.includeBioMeta) {
+    for (const c of ep.world.chimps) {
+      if (c.alive && c.controller === 'model') observeDecisionBiology(ep.world, c, ep.bio);
+    }
+  }
 }
 
 function recordSubjectTick(ep: EpisodeSlot): void {
@@ -310,38 +310,21 @@ function emitThreatItem(
     chimpId: c.id,
     stage,
     request: req,
-    ...(stage === 'kind' ? { stage1Request: req } : {}),
   });
-  let bioMeta: unknown = undefined;
-  if (cfg!.includeBioMeta) {
-    let tr = ep.localTrackers.get(c.id);
-    if (!tr) { tr = createLocalBioTracker(); ep.localTrackers.set(c.id, tr); }
-    updateLocalTrackers(ep.world, c, tr);
-    const curr = snapshotHomeostasis(ep.world, c, DEFAULT_HOMEOSTATIC_WEIGHTS);
-    const prev = settleDelta ? ep.lastSnap.get(c.id) : undefined;
-    if (settleDelta) ep.lastSnap.set(c.id, curr);
-    bioMeta = buildBioMeta(ep.world, c, req.context, req.options, curr, prev, undefined, req.groups, tr);
-  }
-  const useV12Opts = cfg!.v12Disambiguate || cfg!.baseMaxTokens !== PACKET_V2_MAX_TOKENS;
+  const bioMeta = cfg!.includeBioMeta
+    ? decisionBioMeta(ep.world, c, ep.bio, req, decisionSnapshot(ep.world, c, ep.bio, settleDelta))
+    : undefined;
   out.push({
     reqId,
+    worldSeed: ep.world.seed,
+    decisionKey: decisionKey(ep.world, c, req, stage),
     epIdx: ep.idx,
     chimpId: c.id,
     stage,
     timeH: ep.world.time,
     numOptions: req.options.length,
     ...(cfg!.includeTensor ? { tensor: observeTensor(req.context) } : {}),
-    ...(cfg!.includePacket
-      ? {
-          packet: useV12Opts
-            ? buildPacketV2(req.context, PACKET_V2_MAX_TOKENS, {
-                groups: req.groups,
-                v12Disambiguate: cfg!.v12Disambiguate,
-                baseMaxTokens: cfg!.baseMaxTokens,
-              })
-            : buildPacketV2(req.context),
-        }
-      : {}),
+    ...(cfg!.includePacket ? { packet: decisionPacket(req, cfg!.v12Disambiguate, cfg!.baseMaxTokens) } : {}),
     ...(bioMeta ? { bioMeta } : {}),
   });
 }
@@ -351,27 +334,19 @@ function dispatchOneThreatWaiting(
   out: Array<Record<string, unknown>>,
   busy: Set<number>,
 ): boolean {
-  let guard = 0;
-  while (guard < 64 && out.length < 256) {
-    guard++;
+  while (out.length < 256) {
     const c = ep.world.chimps.find(ch => ch.alive && ch.controller === 'model' && ch.awaitingDecisionSince !== null);
     if (!c) return false;
     const req = buildLegalRequest(ep.world, c, { phaseMenu: false, flat: cfg!.flatMenu });
-    if (req.options.length === 0) {
-      resolveByRules(ep.world, c.id);
-      ep.fallbacks++;
-      continue;
-    }
+    checkDecisionRequest(ep.world, c.id, req);
     if (req.options.length === 1) {
-      const req2 = legalTargetRequest(req, 0);
-      if (req2) {
-        emitThreatItem(ep, c, 'target', req2, true, out);
+      const { target } = settleDecision(ep.world, c.id, req, 0, 'kind');
+      if (target) {
+        emitThreatItem(ep, c, 'target', target, true, out);
         busy.add(ep.idx);
         return true;
       }
-      const ok = applyDecision(ep.world, c.id, req.options[0], 'decide', req.context.version);
-      if (!ok) { resolveByRules(ep.world, c.id); ep.fallbacks++; }
-      else ep.decisions++;
+      ep.decisions++;
       continue;
     }
     emitThreatItem(ep, c, 'kind', req, true, out);
@@ -383,6 +358,7 @@ function dispatchOneThreatWaiting(
 
 function collectBatch(): Array<Record<string, unknown>> {
   if (!cfg) throw new Error('Not initialized');
+  if (pending.size) throw new Error('Pending decisions are unanswered');
   const out: Array<Record<string, unknown>> = [];
   const busy = new Set<number>();
 
@@ -393,7 +369,8 @@ function collectBatch(): Array<Record<string, unknown>> {
     if (out.length >= 256) continue;
     const q = ep.queuedStage2.shift()!;
     const c = index(ep.world).byId.get(q.chimpId);
-    if (!c || !c.alive) continue;
+    if (!c) throw new Error(`Missing chimp ${q.chimpId} for target decision`);
+    checkDecisionRequest(ep.world, c.id, q.request);
     emitThreatItem(ep, c, 'target', q.request, false, out);
   }
   if (out.length >= 256) return out;
@@ -451,30 +428,17 @@ function collectBatch(): Array<Record<string, unknown>> {
 }
 
 function applyActions(actions: Array<{ reqId: number; index: number }>): void {
+  validateSubmissions(pending, actions);
   for (const a of actions) {
-    const p = pending.get(a.reqId);
-    if (!p) throw new Error(`Unknown reqId ${a.reqId}`);
-    pending.delete(a.reqId);
+    const p = pending.get(a.reqId)!;
     const ep = episodes[p.epIdx];
-    const c = index(ep.world).byId.get(p.chimpId);
-    if (!c || !c.alive) continue;
-    const idx = Math.max(0, Math.min(p.request.options.length - 1, Math.trunc(a.index)));
-    if (p.stage === 'kind' && p.stage1Request) {
-      const req2 = legalTargetRequest(p.stage1Request, idx);
-      if (req2) {
-        ep.queuedStage2.push({ chimpId: c.id, request: req2 });
-        continue;
-      }
-    }
-    const chosen = p.request.options[idx];
-    const chosenKind = optionKind(chosen);
-    const ok = applyDecision(ep.world, c.id, chosen, 'decide', p.request.context.version);
-    if (!ok) {
-      resolveByRules(ep.world, c.id);
-      ep.fallbacks++;
-    } else {
+    const { target, chosen } = settleDecision(ep.world, p.chimpId, p.request, a.index, p.stage);
+    pending.delete(a.reqId);
+    if (target) ep.queuedStage2.push({ chimpId: p.chimpId, request: target });
+    else {
       ep.decisions++;
-      const subj = ep.subjects.find(s => s.chimpId === c.id);
+      const chosenKind = optionKind(chosen);
+      const subj = ep.subjects.find(s => s.chimpId === p.chimpId);
       if (subj) {
         if (chosen.action === 'flee') subj.fled = true;
         if (chosen.action === 'alarm') subj.alarmed = true;
