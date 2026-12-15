@@ -960,16 +960,23 @@ test('on an ASTC-only device the published Kibale AH arrays are their WebP layer
   assert.deepEqual([stats.residentBytes, stats.loadedBytes, stats.pending, stats.failed, stats.dropped], [3_844_764, loaded, 0, 0, 0], 'the manifest and the eleven layers, and nothing failed');
 });
 
-test('the published manifest has no close-up family file yet: the version 1 model is asked for, by its published URL', async () => {
+test('the published manifest offers four families and uses the first v2 entry by default', async () => {
   const s = await published(ALL);
-  assert.equal(heroV2Entry(s.assets), null, 'no chimp/<family>/lod3 entry is published');
+  const families = ['adult-female', 'adult-male', 'infant', 'juvenile'];
+  const ids = families.map(family => `chimp/${family}/lod3`);
+  assert.deepEqual(s.assets.find(/^chimp\/[^/]+\/lod3$/).map(entry => entry.id).sort(), ids);
+  for (const [index, family] of families.entries()) {
+    assert.equal(heroV2Entry(s.assets, family)?.id, ids[index]);
+  }
+  const first = ids[0];
+  assert.equal(heroV2Entry(s.assets)?.id, first);
   const got: string[] = [];
   requestHero(s.assets, 1, (_value, id) => { got.push(id); return true; }, reason => got.push(`failed: ${reason}`));
   s.assets.pump(1);
-  assert.deepEqual(s.loads.map(l => l.url), [assetUrls[LEGACY_HERO_ID]], 'one request: no family file, and no deferred list is read for one');
-  await s.serve(assetUrls[LEGACY_HERO_ID], onDisk(assetUrls[LEGACY_HERO_ID])); s.assets.pump(1); await s.decoded({ gpu: 1 }); s.assets.pump(1);
-  assert.deepEqual(got, [LEGACY_HERO_ID]);
-  assert.equal(s.assets.stats().loadedBytes, readFileSync(new URL(assetUrls.manifest)).byteLength + s.assets.entry(LEGACY_HERO_ID)!.bytes);
+  assert.deepEqual(s.loads.map(l => l.url), [assetUrls[first]]);
+  await s.serve(assetUrls[first], onDisk(assetUrls[first])); s.assets.pump(1); await s.decoded({ gpu: 1 }); s.assets.pump(1);
+  assert.deepEqual(got, [first]);
+  assert.equal(s.assets.stats().loadedBytes, readFileSync(new URL(assetUrls.manifest)).byteLength + s.assets.entry(first)!.bytes);
 
   // A published manifest that cannot be read leaves the built-in one: the same model, still by the published URL.
   const t = scriptedIO(), behind = createDefaultAssets(null, ALL, null, { io: t.io });
