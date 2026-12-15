@@ -245,15 +245,19 @@ test('P1 R1 real 9/9 GLBs parse in metres with 0 bust morph contamination and 5/
     }
     if (e.id === PORTRAIT_BUST_ASSET_ID) {
       assert.ok(minY > 0.80 && minY < 0.90 && maxY > 1.20 && maxY < 1.26, `portrait-bust Y [${minY}, ${maxY}] m`);
-      assert.equal(parsed.morphs, null, 'standalone portrait-bust carries 0 morphs');
-      assert.ok(parsed.bust && parsed.bust.getAttribute('position').count < PORTRAIT_BUST_MAX_VERTICES);
+      assert.ok(parsed.morphs && parsed.morphs.targetCount === 4, 'standalone portrait-bust carries 4 stored lid targets');
+      assert.ok(parsed.bust && parsed.bust.getAttribute('position').count === 5262 && parsed.bust.getAttribute('position').count < PORTRAIT_BUST_MAX_VERTICES);
       assert.deepEqual(validatePortraitBust(parsed.bust), []);
-      assert.equal(parsed.bust.getAttribute('tangent'), undefined, 'bust carries no tangent attribute');
+      assert.ok(parsed.bust.getAttribute('tangent'), 'standalone bust carries MikkTSpace tangent');
       assert.ok(parsed.bust.getAttribute('uv') && parsed.bust.getAttribute('aPart'), 'bust carries uv & aPart');
     } else if (e.id.endsWith('/lod0')) {
       assert.ok(minY > 0.005 && minY < 0.025 && maxY > 1.22 && maxY < 1.26, `${e.id} Y [${minY}, ${maxY}] m`);
       assert.equal(parsed.morphs, null, `${e.id} LOD0 carries 0 morphs (0 female/male bust morph contamination)`);
-      assert.ok(parsed.bust && parsed.bust.getAttribute('position').count < PORTRAIT_BUST_MAX_VERTICES, `${e.id} <6k bust`);
+      const expectedBustVerts: Record<ChimpFamily, number> = {
+        'adult-male': 3657, 'adult-female': 3657, juvenile: 2557, infant: 1992,
+      };
+      assert.ok(parsed.bust && parsed.bust.getAttribute('position').count === expectedBustVerts[expectedFam], `${e.id} <6k bust prefix`);
+      assert.ok(parsed.bust.getAttribute('tangent'), `${e.id} bust carries MikkTSpace tangent`);
       assert.deepEqual(validatePortraitBust(parsed.bust), []);
     } else {
       assert.ok(minY > 0.005 && minY < 0.025 && maxY > 1.22 && maxY < 1.26, `${e.id} Y [${minY}, ${maxY}] m`);
@@ -375,7 +379,7 @@ test('createC3GpuPortrait + WGSLNodeBuilder: real P1 busts emit 0v/4f (E1) & 0v/
     assert.equal(femaleV2.hasSwellMorph, true, `${mode}: female hero carries swelling morph bank`);
 
     for (const [bridgeName, bridge, expectedFragSamplers] of [
-      ['E1', real.light, 4],
+      ['E2', real.light, 5],
       ['stub', stub.light, 5],
     ] as const) {
       const ledger = createGpuLedger(LEDGER_CAP.high);
@@ -405,8 +409,8 @@ test('createC3GpuPortrait + WGSLNodeBuilder: real P1 busts emit 0v/4f (E1) & 0v/
         readRenderTargetPixelsAsync: async () => pixels,
       } as unknown as PortraitRenderer;
 
-      // Feed the full female v2 bindings (WITH 3-part morph bank + swelling + hero tangent) into C3PortraitHost:
-      // bindBust MUST strip morphs & tangent so bust WGSL emits 0 morph loads and 0 tangent input!
+      // Feed the full female v2 bindings (WITH 3-part morph bank + swelling) into C3PortraitHost:
+      // bindBust MUST strip morphs so bust WGSL emits 0 morph loads while deriving tangent from the bust geometry!
       const familyById: readonly ChimpFamily[] = ['adult-female', 'adult-male', 'juvenile', 'infant'];
       const wired = createC3GpuPortrait({
         renderer,
@@ -441,7 +445,8 @@ test('createC3GpuPortrait + WGSLNodeBuilder: real P1 busts emit 0v/4f (E1) & 0v/
       assert.equal(vB.textures, 1, `${mode}/${bridgeName} bust: only row texture in vertex stage (0 morph textures)`);
       assert.equal(fB.samplers, expectedFragSamplers, `${mode}/${bridgeName} bust: exact ${expectedFragSamplers} frag samplers`);
       assert.equal(bustBuild.vertex.includes('chimpApplyMorph'), false, `${mode}/${bridgeName} bust: 0 morph loads`);
-      assert.equal(/@location\(\d+\)\s+tangent\b/.test(bustBuild.vertex), false, `${mode}/${bridgeName} bust: 0 tangent input`);
+      const bustVertexInputs = [...bustBuild.vertex.matchAll(/@location\(\s*\d+\s*\)\s+([A-Za-z_]\w*)\s*:/g)].map(m => m[1]);
+      assert.equal(bustVertexInputs.includes('tangent'), true, `${mode}/${bridgeName} bust: parsed WGSL vertex stage declares tangent input`);
       assert.ok(bustBuild.fragment.includes('chimpFibrePigment'), `${mode}/${bridgeName} bust: MIT guard-hair pigment`);
       assert.ok(bustBuild.fragment.includes('LD_GUARD_HAIR_FILM_DARKEN'), `${mode}/${bridgeName} bust: MIT wet-coat darkening`);
       assert.ok(bustBuild.fragment.includes('chimpNormalVariance') && bustBuild.fragment.includes('chimpSpecularAA'), `${mode}/${bridgeName} bust: forward SpecAA`);
@@ -1057,19 +1062,22 @@ test('R1 Fix 2: portraitBustBytes matches exact WebGPU device descriptors (Uint1
   binder.promoteAll(false);
   binder.step(V2_TIER_DISSOLVE_S);
 
-  // Independently verify exact device descriptor bytes for all 5 P1 busts (interleaved 26*4 + uv 8 + aPart 4 + widened Uint32 index 4).
-  const expectedDeviceBytes: readonly [string, T.BufferGeometry, number][] = [
-    ['adult-male', binder.portraitBust('adult-male') as unknown as T.BufferGeometry, 329364],
-    ['adult-female', binder.portraitBust('adult-female') as unknown as T.BufferGeometry, 330364],
-    ['juvenile', binder.portraitBust('juvenile') as unknown as T.BufferGeometry, 219868],
-    ['infant', binder.portraitBust('infant') as unknown as T.BufferGeometry, 171100],
-    ['standalone', binder.standalonePortraitBust() as unknown as T.BufferGeometry, 329364],
+  // Independently verify exact device descriptor bytes for all 5 P1 R4 busts:
+  // interleaved body 26*4 + uv 2*4 + aPart 1*4 + tangent 4*4 = 132 B/v, plus widened Uint32 index 4 B/idx.
+  const expectedDeviceBytes: readonly [string, T.BufferGeometry, number, number, number][] = [
+    ['adult-male', binder.portraitBust('adult-male') as unknown as T.BufferGeometry, 3657, 11274, 527820],
+    ['adult-female', binder.portraitBust('adult-female') as unknown as T.BufferGeometry, 3657, 11286, 527868],
+    ['juvenile', binder.portraitBust('juvenile') as unknown as T.BufferGeometry, 2557, 6183, 362256],
+    ['infant', binder.portraitBust('infant') as unknown as T.BufferGeometry, 1992, 4503, 280956],
+    ['standalone', binder.standalonePortraitBust() as unknown as T.BufferGeometry, 5262, 18594, 768960],
   ];
-  for (const [label, bust, expected] of expectedDeviceBytes) {
+  for (const [label, bust, expVerts, expIndices, expected] of expectedDeviceBytes) {
     const verts = bust.getAttribute('position').count;
     const indices = bust.getIndex()!.count;
-    const independent = verts * (26 * 4 + 2 * 4 + 1 * 4) + indices * 4;
-    assert.equal(independent, expected, `${label}: independent device math`);
+    assert.equal(verts, expVerts, `${label}: distinct vertex count`);
+    assert.equal(indices, expIndices, `${label}: index count`);
+    const independent = verts * (26 * 4 + 2 * 4 + 1 * 4 + 4 * 4) + indices * 4;
+    assert.equal(independent, expected, `${label}: independent device math (132 B/v + 4 B/idx)`);
     assert.equal(portraitBustBytes(bust), expected, `${label}: portraitBustBytes matches exact WebGPU device size`);
   }
 
@@ -1080,7 +1088,7 @@ test('R1 Fix 2: portraitBustBytes matches exact WebGPU device descriptors (Uint1
   assert.ok(oldIdx.array instanceof Uint16Array, 'source bust starts with Uint16 index');
   (oldIdx as { array: ArrayBufferView }).array = Uint32Array.from(oldIdx.array as Uint16Array);
   const afterWiden = portraitBustBytes(femaleClone);
-  assert.equal(beforeWiden, 330364);
+  assert.equal(beforeWiden, 527868);
   assert.equal(afterWiden, beforeWiden, 'portraitBustBytes is invariant across Uint16 -> Uint32 widening');
   femaleClone.dispose();
 
@@ -1310,23 +1318,23 @@ test('R1 Fix 3 & 4: fenced disposal order across 5 draws + host target release +
     assert.equal(wired.host.bustLedgerBytes(), 0, 'bust row released');
     assert.equal(wired.host.portraitLedgerBytes(), 0, 'host portrait target row (2,004,864 B) released');
 
-    // Step retire(1..5): each wrapper disposes ONCE in exact completion order!
+    // Step retire(1..5): each wrapper disposes ONCE in exact completion order (5 holders/bust: packed, uv, aPart, tangent, index)!
     ledger.retire(1);
     assert.deepEqual(disposedWraps, ['male']);
-    assert.equal(bufferDestroys, 4);
+    assert.equal(bufferDestroys, 5);
     ledger.retire(2);
     assert.deepEqual(disposedWraps, ['male', 'female']);
-    assert.equal(bufferDestroys, 8);
+    assert.equal(bufferDestroys, 10);
     ledger.retire(3);
     assert.deepEqual(disposedWraps, ['male', 'female', 'juvenile']);
-    assert.equal(bufferDestroys, 12);
+    assert.equal(bufferDestroys, 15);
     ledger.retire(4);
     assert.deepEqual(disposedWraps, ['male', 'female', 'juvenile', 'infant']);
-    assert.equal(bufferDestroys, 16);
+    assert.equal(bufferDestroys, 20);
     assert.equal(targetDisposed, 0);
     ledger.retire(5);
     assert.deepEqual(disposedWraps, ['male', 'female', 'juvenile', 'infant', 'standalone']);
-    assert.equal(bufferDestroys, 20);
+    assert.equal(bufferDestroys, 25);
     assert.equal(targetDisposed, 1, 'portrait target disposed once on retire(5)');
     assert.equal(bustMatDisposed, 1, 'bust material disposed once on retire(5)');
     assert.equal(wired.host.pendingDisposals(), 0);
@@ -1336,7 +1344,7 @@ test('R1 Fix 3 & 4: fenced disposal order across 5 draws + host target release +
     // Repeated retire(5) is a strict no-op.
     ledger.retire(5);
     assert.equal(disposedWraps.length, 5);
-    assert.equal(bufferDestroys, 20);
+    assert.equal(bufferDestroys, 25);
     assert.equal(targetDisposed, 1);
     heroGeo.dispose();
   }
@@ -1396,21 +1404,23 @@ test('R1 Fix 3 & 4: fenced disposal order across 5 draws + host target release +
     assert.equal(wired.host.bustLedgerBytes(), femaleBytes, 'live female row preserved against stale male releases');
     assert.equal(wired.portrait.usingBust, true);
 
-    // Swap back to equal-sized standalone bust (329,364 B == maleBytes, new token!).
-    currentBust = standaloneBust;
+    // Swap to an independent equal-sized cloned male bust (527,820 B == maleBytes, new token!).
+    const equalSizedMaleClone = maleBust.clone();
+    currentBust = equalSizedMaleClone;
     await take(3, 2000);
-    const standaloneToken = wired.host.activeBustToken;
-    assert.equal(portraitBustBytes(standaloneBust), maleBytes);
-    assert.notEqual(standaloneToken, maleToken);
+    const cloneToken = wired.host.activeBustToken;
+    assert.equal(portraitBustBytes(equalSizedMaleClone), maleBytes);
+    assert.notEqual(cloneToken, maleToken);
     assert.equal(wired.host.bustLedgerBytes(), maleBytes);
 
-    // Delayed male release with IDENTICAL byte size (both with stale token and tokenless) MUST NOT free live standalone row!
+    // Delayed male release with IDENTICAL byte size (both with stale token and tokenless) MUST NOT free live clone row!
     wired.host.releaseBust(maleBytes, maleToken);
     wired.host.releaseBust(maleBytes);
-    assert.equal(wired.host.bustLedgerBytes(), maleBytes, 'equal-sized live standalone row protected by ownership token');
+    assert.equal(wired.host.bustLedgerBytes(), maleBytes, 'equal-sized live clone row protected by ownership token');
     assert.ok(wired.host.stats.staleReleasesIgnored >= 5);
 
     wired.dispose();
+    equalSizedMaleClone.dispose();
     assert.equal(wired.host.bustLedgerBytes(), 0);
     assert.equal(wired.host.portraitLedgerBytes(), 0);
     heroGeo.dispose();
@@ -1538,9 +1548,9 @@ test('R1 Fix 5: reject unnormalized integer base/morph POSITION and family metad
   // Intentional borrowed adult-male fallback accepted cleanly!
   const promoted = binder.active('adult-female');
   assert.ok(promoted && promoted.kind === 'v2' && promoted.family === 'adult-male', 'mismatched female GLB rejected; borrowed adult-male fallback succeeded');
-  // Mismatched female LOD0 bust (2552 verts) was NOT registered; standalone bust (2544 verts) serves portraits instead.
+  // Mismatched female LOD0 bust (3,657 verts) was NOT registered; standalone bust (5,262 verts) serves portraits instead.
   const bust = binder.portraitBust('adult-female');
-  assert.ok(bust && bust.getAttribute('position').count === 2544, 'mismatched female LOD0 bust rejected before registration');
+  assert.ok(bust && bust.getAttribute('position').count === 5262, 'mismatched female LOD0 bust rejected before registration');
   binder.dispose();
   mgr.dispose();
 });
@@ -1701,7 +1711,7 @@ interface RealThreeHarness {
 }
 
 const THREE_NODE_ATTR_NAMES = [
-  'position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC', 'uv', 'aPart', 'aSlot', 'aLodFade',
+  'position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC', 'uv', 'aPart', 'tangent', 'aSlot', 'aLodFade',
 ] as const;
 
 async function createRealThreeWebGpuHarness(ledger: GpuLedger): Promise<RealThreeHarness> {
