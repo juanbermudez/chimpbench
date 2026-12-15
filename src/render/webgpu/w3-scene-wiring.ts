@@ -27,7 +27,10 @@ const bindingKeys: readonly (keyof ChimpV2Bindings)[] = [
 export function createChimpMaterialPool(owner: Owner, creatures: BodyBinding, factory: BodyFactory) {
   const tiers = [new WeakMap<ChimpV2Bindings,V2Set>(),new WeakMap<ChimpV2Bindings,V2Set>()];
   const base: (ChimpMaterials | undefined)[] = [undefined,undefined];
+  let disposed = false;
+  owner.own({ dispose() { disposed = true; } });
   function get(smooth: boolean, mesh?: T.Object3D): ChimpMaterials {
+    if (disposed) throw new Error('ChimpMaterialPool disposed');
     const tier = +smooth;
     const v2 = mesh && creatures.bindingsForMesh?.(mesh);
     if (!v2) return base[tier] ??= owner.own(factory(smooth));
@@ -267,7 +270,8 @@ export function createWave3Canopy(ledger: GpuLedger, light: LightBridge, uniform
   }
   function open() {
     if (!win || crowns.length === 0) return;
-    if (!ledger.reserve(row,fallbackImpostorBytes(FALLBACK_SIZE) + crowns.length * 64 + 64,'env')) return;
+    // The shared plane uses 48 B for positions and 24 B for the six indices Three widens to Uint32.
+    if (!ledger.reserve(row,fallbackImpostorBytes(FALLBACK_SIZE) + crowns.length * 64 + 72,'env')) return;
     try {
       maps = createFallbackImpostorMaps(FALLBACK_SIZE);
       batch = createCrownImpostors({ light:crownLight,maps,time:wind.time,wind,capacity:crowns.length });
