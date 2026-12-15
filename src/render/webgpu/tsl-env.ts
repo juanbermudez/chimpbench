@@ -812,22 +812,26 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const occ = !o.overview ? envLight.bridge.occlusion().toVar() : vec4(.5,.5,1,1);
       const indirectVis = occ.b, contactVis = occ.a;
       const keyVis = (o.cloud ? envLight.bridge.keyVisibility(p,n).mul(contactVis) : contactVis).toVar();
+      const canopyBounce = o.forestAO
+        ? diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint)
+        : vec3(0);
       const wave1Indirect = o.forestAO
-        ? l.indirectDiffuse.mul(sky).add(diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint))
+        ? l.indirectDiffuse.mul(sky).add(canopyBounce)
         : l.indirectDiffuse;
       if (!o.overview && o.ring === undefined) {
+        const fastIrr = (envLight as { irradianceFast?: (pos: V3, dir: V3) => V3 }).irradianceFast ?? envLight.bridge.irradiance;
         let shIrr: V3;
         if (smoothTier) {
-          shIrr = envLight.bridge.irradiance(p,n);
+          shIrr = fastIrr(p,n);
         } else if (o.foliage) {
-          const front = envLight.bridge.irradiance(p,n);
-          const back = envLight.bridge.irradiance(p,n.negate());
-          const up = envLight.bridge.irradiance(p,vec3(0,1,0));
+          const front = fastIrr(p,n);
+          const back = fastIrr(p,n.negate());
+          const up = fastIrr(p,vec3(0,1,0));
           shIrr = front.mul(.72).add(back.mul(.18)).add(up.mul(.10));
         } else {
           shIrr = envLight.bridge.irradiance(p,octDecodeNode(occ.xy));
         }
-        const shDiffuse = diffuseColor.rgb.mul(shIrr.div(Math.PI));
+        const shDiffuse = diffuseColor.rgb.mul(shIrr.div(Math.PI)).add(canopyBounce.mul(.85));
         l.indirectDiffuse.assign(mix(wave1Indirect,shDiffuse,envLight.shReady));
       } else {
         l.indirectDiffuse.assign(wave1Indirect);
@@ -903,19 +907,35 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   m.normalNode = tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1));
   m.roughnessNode = rough;
   if (o.ground) m.aoNode = ao;
-  m.emissiveNode = glow;
+  // Materialize glow (and territory dFdx(p.xz)) above setupLighting branches so derivatives stay strictly top-level.
+  const hoistedGlow = glow.toVar();
+  m.emissiveNode = hoistedGlow;
 
   // In the strategy view the canopy is a diffuse layer. Preserve shell
   // occlusion, key PCF, weather, tint and overlays, but don't integrate a
   // per-leaf microfacet lobe and two CubeUV lookups behind every cutout.
   const strategy = history.strategy;
   if (strategy && (o.foliage || o.fade === 'wood' || o.ground || o.ring !== undefined)) {
+    if (envLight && o.foliage) {
+      const prevModel = m.setupLightingModel.bind(m);
+      m.setupLightingModel = () => {
+        const model = prevModel(), indirect = model.indirect.bind(model);
+        model.indirect = b => {
+          const setFoliage = (envLight as { setBuildingFoliage?: (on: boolean) => boolean }).setBuildingFoliage;
+          const prev = setFoliage ? setFoliage(true) : false;
+          try { indirect(b); }
+          finally { if (setFoliage) setFoliage(prev); }
+        };
+        return model;
+      };
+    }
     const lit = m.setupLighting.bind(m);
     const eye = cameraProjectionMatrix.mul(vec4(0,0,0,1)).w;
     if (!o.foliage) macroNormal = n;
     m.setupLighting = builder => {
-      const physical = lit(builder) as V3;
       return Fn(() => {
+        const baseGlow = hoistedGlow.toVar();
+        const baseOverlay = o.foliage ? overlay.toVar() : baseGlow;
         const result = vec3(0).toVar();
         If(eye.equal(1),()=>{
           const v = macroNormal;
@@ -932,8 +952,9 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
           const skyVis = o.forestAO ? sky.mul(sky) : float(1);
           const reflected = strategy.reflection.mul(skyVis).mul(v.y.mul(.3).add(.7));
           const specular = direct.mul(.012).add(reflected);
-          result.assign(diffuseColor.rgb.mul(ambient.add(direct)).add(specular).add(o.foliage ? overlay : glow));
+          result.assign(diffuseColor.rgb.mul(ambient.add(direct)).add(specular).add(o.foliage ? baseOverlay : baseGlow));
         }).Else(()=>{
+          const physical = lit(builder) as V3;
           if (crownCard) {
             // Resolve the sub-pixel sun/shade mix toward the whole crown
             // as individual leaves disappear. An upward ray sees more sky
@@ -942,7 +963,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
             const gaps = smoothstep(-.1,.25,ray.normalize().y);
             const cluster = strategy.sky.mul(vec3(.085,.13,.055)).mul(gaps.add(1));
             const share = smoothstep(5,22,ray.length()).mul(.35);
-            result.assign(mix(physical,cluster.add(overlay),share));
+            result.assign(mix(physical,cluster.add(baseOverlay),share));
           } else result.assign(physical);
         });
         return result;

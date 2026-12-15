@@ -503,7 +503,13 @@ export class ShVolumeGPU {
     this.cursor = (this.cursor + this.budget) % SH_PROBES;
   }
 
-  dispose() { this.atlas.dispose(); this.init.dispose(); this.gather.dispose(); this.scatter.dispose(); }
+  dispose() {
+    this.atlas.dispose();
+    (this.scratch as unknown as { value?: { dispose?(): void } }).value?.dispose?.();
+    this.init.dispose();
+    this.gather.dispose();
+    this.scatter.dispose();
+  }
 }
 
 // ---------------------------------------------------------------- evaluation
@@ -540,6 +546,73 @@ export function irradianceEvaluator(atlas: T.Texture, min: T.Node<'vec3'>, sky: 
   return (p: V3, worldDir: V3): V3 => {
     const { sh, weight } = fetch(p);
     const e = (getShIrradianceAt(worldDir, sh) as V3).max(vec3(0));
+    return mix(sky(worldDir), e, weight) as V3;
+  };
+}
+
+/**
+ * Fast L0+L1 SH evaluator fetching only the first 3 slabs (c0..c3 = 3 texture3D
+ * lookups instead of 7) for Smooth tier and high-overdraw foliage cards.
+ */
+export function irradianceEvaluatorL1(atlas: T.Texture, min: T.Node<'vec3'>, sky: (dir: V3) => V3) {
+  const sets = new WeakMap<object, { c0: V3; c1: V3; c2: V3; c3: V3; weight: F }>();
+  const tex = texture3D(atlas);
+  const fetch = (p: V3) => {
+    let set = sets.get(p);
+    if (set) return set;
+    const g = p.sub(min).div(vec3(...SH_PITCH)).sub(0.5).toVar();
+    const hi = vec3(SH_NX - 1, SH_NY - 1, SH_NZ - 1);
+    const gc = g.clamp(vec3(0), hi);
+    const e = g.sub(gc).abs();
+    const weight = smoothstep(0, 1, e.x.max(e.y).max(e.z)).oneMinus().toVar();
+    const uv = gc.xy.add(0.5).div(vec2(SH_NX, SH_NY));
+    const s0 = tex.sample(vec3(uv, gc.z.add(1.5).div(SH_ATLAS_DEPTH))).toVar();
+    const s1 = tex.sample(vec3(uv, gc.z.add(SH_SLAB_DEPTH + 1.5).div(SH_ATLAS_DEPTH))).toVar();
+    const s2 = tex.sample(vec3(uv, gc.z.add(2 * SH_SLAB_DEPTH + 1.5).div(SH_ATLAS_DEPTH))).toVar();
+    set = {
+      c0: s0.xyz,
+      c1: vec3(s0.w, s1.xy),
+      c2: vec3(s1.zw, s2.x),
+      c3: s2.yzw,
+      weight,
+    };
+    sets.set(p, set);
+    return set;
+  };
+  return (p: V3, worldDir: V3): V3 => {
+    const { c0, c1, c2, c3, weight } = fetch(p);
+    const e = c0.mul(0.886227)
+      .add(c1.mul(worldDir.y).add(c2.mul(worldDir.z)).add(c3.mul(worldDir.x)).mul(2 * 0.511664))
+      .max(vec3(0));
+    return mix(sky(worldDir), e, weight) as V3;
+  };
+}
+
+/**
+ * Single-fetch L0 SH evaluator (1 texture3D sample instead of 7) for high-overdraw
+ * foliage cutout cards that already combine per-crown shell AO and canopy transmission.
+ */
+export function irradianceEvaluatorL0(atlas: T.Texture, min: T.Node<'vec3'>, sky: (dir: V3) => V3) {
+  const sets = new WeakMap<object, { c0: V3; weight: F }>();
+  const tex = texture3D(atlas);
+  const fetch = (p: V3) => {
+    let set = sets.get(p);
+    if (set) return set;
+    const g = p.sub(min).div(vec3(...SH_PITCH)).sub(0.5).toVar();
+    const hi = vec3(SH_NX - 1, SH_NY - 1, SH_NZ - 1);
+    const gc = g.clamp(vec3(0), hi);
+    const e = g.sub(gc).abs();
+    const weight = smoothstep(0, 1, e.x.max(e.y).max(e.z)).oneMinus().toVar();
+    const uv = gc.xy.add(0.5).div(vec2(SH_NX, SH_NY));
+    const s0 = tex.sample(vec3(uv, gc.z.add(1.5).div(SH_ATLAS_DEPTH))).toVar();
+    set = { c0: s0.xyz, weight };
+    sets.set(p, set);
+    return set;
+  };
+  return (p: V3, worldDir: V3): V3 => {
+    const { c0, weight } = fetch(p);
+    const hemi = worldDir.y.mul(0.22).add(0.92);
+    const e = c0.mul(0.886227).mul(hemi).max(vec3(0));
     return mix(sky(worldDir), e, weight) as V3;
   };
 }

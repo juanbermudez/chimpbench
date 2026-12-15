@@ -134,7 +134,10 @@ export function probeDue(sun: T.Vector3, lastSun: T.Vector3, cloud: number, last
 // CubeUV half-float target dimensions and ledger reservation (matches r186 128-cube PMREM layout).
 export const SKY_PMREM_WIDTH = 384;
 export const SKY_PMREM_HEIGHT = 512;
-export const SKY_PMREM_BYTES = SKY_PMREM_WIDTH * SKY_PMREM_HEIGHT * 8 * 3;
+/** Bytes of a single 384×512 RGBA16F CubeUV PMREM render target (1,572,864 B). */
+export const SKY_PMREM_SINGLE_BYTES = SKY_PMREM_WIDTH * SKY_PMREM_HEIGHT * 8;
+/** Maximum steady-state CubeUV PMREM residency (2 targets: active + ping-pong spare = 3,145,728 B). */
+export const SKY_PMREM_BYTES = SKY_PMREM_SINGLE_BYTES * 2;
 
 const PMREM_CUBE_SIZE = 128;
 const PMREM_LOD_MAX = 7;
@@ -375,6 +378,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
   const lastSun = new T.Vector3();
   let lastCloud = -1, lastTime = -Infinity, lastRain = 0, lastNight = 0, lastMoon = 0, lastFlash = 0;
   let active: T.RenderTarget | undefined, spare: T.RenderTarget | undefined;
+  let allocatedTargets = 0;
   const previousNode = scene.environmentNode;
   let ibl: ReturnType<typeof pmremTexture> | undefined;
   owner.own({ dispose() {
@@ -383,6 +387,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
     if (scene.environment === active?.texture) scene.environment = null;
     active?.dispose(); spare?.dispose();
     active = undefined; spare = undefined;
+    allocatedTargets = 0;
     probeGeometry.dispose();
     probeMaterial.dispose();
     rows?.release('env:sky-pmrem');
@@ -406,7 +411,9 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
       const changed = Math.max(Math.abs(rain-lastRain), Math.abs(night-lastNight),
         Math.abs(night*moonLight-lastMoon), Math.abs(flash-lastFlash)) >= .08;
       if (!probeDue(sunDir,lastSun,cloud,lastCloud,frame.elapsed,lastTime,cut,changed)) return;
-      if (rows && !rows.reserve('env:sky-pmrem',SKY_PMREM_BYTES)) return;
+      const neededTargets = spare ? allocatedTargets : Math.min(2, allocatedTargets + 1);
+      const neededBytes = neededTargets * SKY_PMREM_SINGLE_BYTES;
+      if (rows && !rows.reserve('env:sky-pmrem', neededBytes)) return;
       // The probe is sky only. A caller's scene MRT must never be attached to its single-output pass.
       const rGpu = gpu as unknown as ProbeRenderer;
       const prevRT = rGpu.getRenderTarget?.() ?? null;
@@ -420,6 +427,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
       try {
         if (!spare) {
           spare = skyTarget();
+          allocatedTargets++;
           rows?.claim('env:sky-pmrem', spare.texture);
         }
         const next = spare;

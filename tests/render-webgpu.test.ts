@@ -6,6 +6,8 @@ import { nextWindowOrigin, restoreControls, type RecoveryState } from '../src/re
 import { EXPOSURE_EASE, authoredExposure, createEmptyLoads, createEnvFrame, createStubEnvPasses } from '../src/render/webgpu/env-bridge-stub';
 import { JITTER, JITTER_PHASES, halton, jitter, jitterProjection, resetHistory, targetBytes, varianceClip } from '../src/render/webgpu/traa';
 import { EXPOSURE_BAND, EXPOSURE_MODE, EXPOSURE_RANGE, HISTORY_FIXTURE, bandGain, type FixtureRow } from '../src/render/webgpu/webgpu-post';
+import { shadowTargetTotalBytes } from '../src/render/webgpu/shadows-csm';
+import { SKY_PMREM_BYTES, SKY_PMREM_SINGLE_BYTES } from '../src/render/webgpu/webgpu-sky';
 import { createChimpMaterials as createChimpLook } from '../src/render/webgpu/tsl-chimp';
 import { createMaterials } from '../src/render/webgpu/tsl-materials';
 import { createChimpMaterials } from '../src/render/creatures/material';
@@ -594,7 +596,7 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
     const { least, overCap, frames: watched } = tap.watch;
     Object.assign(tap.watch, { least: Infinity, overCap: 0, frames: 0 });
     return { used: ledger.used(), pending: ledger.pending(), live: tap.bytes(), counted: ledger.live(), cap: ledger.capBytes, pooled: ledger.pooled(),
-      shadow: tap.bytes(/^Shadow(Map|DepthTexture)$/), frames: frames(), least, overCap, watched, unknown: tap.unknown, faults: tap.watch.faults, table: ledger.table() };
+      shadow: tap.bytes(/^(Shadow(Map|DepthTexture)|csm-(?:[012]|cache-1|smooth)(?:-color)?)$/), frames: frames(), least, overCap, watched, unknown: tap.unknown, faults: tap.watch.faults, table: ledger.table() };
   });
   const row = (r: Reading, name: string) => r.table.find(line => line.name === name) ?? { name, owner: '', reserved: 0, created: 0 };
   /** Draws `frames` more frames, then waits until the ledger's own count of what is live is the tap's. */
@@ -616,10 +618,25 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
     const dormant = r.table.filter(line => line.name.startsWith('env:territory:') && !line.created);
     assert.equal(r.pooled, stub ? 0 : dormant.reduce((sum,line) => sum + line.reserved, 0), label);
     if (!stub) assert.ok(!r.table.some(line => line.name === 'released' && line.owner === 'env'), 'no departed window waits on GC');
-    // The shadow map as three makes it: an RGBA8 target and the depth it samples, both in the row reserved for them.
-    const shadow = row(r, 'env:shadow-map'), side = Math.sqrt(shadow.reserved / 8);
-    assert.ok([1024, 1280, 2048].includes(side), `${label}: a shadow map of ${shadow.reserved} B`);
-    assert.deepEqual([shadow.created, r.shadow], [shadow.reserved, shadow.reserved], `${label}: the shadow map's two textures, 8 B a texel`);
+    // Stub: Three's RGBA8 + depth24plus map (8 B/texel). Real: E2 CSM D32 + R8 companion attachment pairs (5 B/texel).
+    const shadowRows = r.table.filter(line => line.name === 'env:shadow-map' || line.name.startsWith('env:shadow-map:'));
+    const shadow = shadowRows.length
+      ? {
+          reserved: shadowRows.reduce((sum, line) => sum + line.reserved, 0),
+          created: shadowRows.reduce((sum, line) => sum + line.created, 0),
+        }
+      : row(r, 'env:shadow-map');
+    if (stub) {
+      const side = Math.sqrt(shadow.reserved / 8);
+      assert.ok([1024, 1280, 2048].includes(side), `${label}: a shadow map of ${shadow.reserved} B`);
+      assert.deepEqual([shadow.created, r.shadow], [shadow.reserved, shadow.reserved], `${label}: the shadow map's two textures, 8 B a texel`);
+    } else {
+      assert.ok(
+        shadow.reserved === shadowTargetTotalBytes(false) || shadow.reserved === shadowTargetTotalBytes(true),
+        `${label}: expected E2 CSM shadow target pool (${shadowTargetTotalBytes(false)} or ${shadowTargetTotalBytes(true)} B), got ${shadow.reserved} B`,
+      );
+      assert.deepEqual([shadow.created, r.shadow], [shadow.reserved, shadow.reserved], `${label}: E2 CSM D32+R8 attachment pairs`);
+    }
     // What nobody claimed is three's own small change, and nothing big hides in it.
     assert.ok(row(r, 'unclaimed').created < 2_500_000, `${label}: ${row(r, 'unclaimed').created} B that no row claims`);
     for (const core of ['scene', 'history', 'previous-z']) assert.equal(row(r, core).created, row(r, core).reserved, `${label}: ${core}`);
@@ -649,14 +666,19 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   const habitat = row(high, stub ? 'habitat' : 'env:win:1');
   const hero = row(high, 'asset:chimp/legacy/hero-v1');
   assert.deepEqual([hero.reserved,hero.created], [1_211_976,1_211_976], 'forecast the widened hero index');
-  if (!stub) assert.equal(row(high,'env:sky-pmrem').created,4_718_592);
+  if (!stub) {
+    const pmrem = row(high, 'env:sky-pmrem');
+    assert.equal(pmrem.reserved, pmrem.created, 'sky PMREM reserves only allocated targets (zero phantom bytes)');
+    assert.ok(pmrem.created === SKY_PMREM_SINGLE_BYTES || pmrem.created === SKY_PMREM_BYTES,
+      `sky PMREM created ${pmrem.created} B (expected ${SKY_PMREM_SINGLE_BYTES} or ${SKY_PMREM_BYTES})`);
+  }
   assert.ok(habitat.reserved > 30_000_000 && habitat.created > 30_000_000, 'the one habitat of a compressed map has a row, and the device made it');
   assert.ok(high.used - high.live <= 2_000_000, `settled on a close view the ledger is within 2 MB of the device: ${high.used - high.live} B`);
   await preset('smooth');
   await settle(60);
   const smooth = await covered('compressed Smooth, through the change and settled');
   assert.equal(row(smooth, 'bloom').created + row(smooth, 'bloom').reserved, 0, 'Smooth has no bloom chain');
-  assert.equal(row(smooth, 'env:shadow-map').reserved, 1024 * 1024 * 8);
+  assert.equal(row(smooth, 'env:shadow-map').reserved, stub ? 1024 * 1024 * 8 : shadowTargetTotalBytes(true));
   assert.ok(smooth.live < high.live - 20_000_000, 'the larger targets of High left the device');
   await preset('high');
   await settle(60);

@@ -53,8 +53,8 @@ export interface EnvPasses {
 }
 
 import * as T from 'three/webgpu';
-import { Fn, cameraViewMatrix, float, mix, mrt, normalWorldGeometry, output, positionWorld, select,
-  smoothstep, texture, uniform, vec3, vec4 } from 'three/tsl';
+import { Fn, If, cameraViewMatrix, clamp, float, int, ivec2, ivec3, mix, mrt, normalWorldGeometry, output, positionWorld, select,
+  smoothstep, texture, texture3D, textureLoad, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import type { World } from '../../types';
 import { biomeEffects, createSharedUniforms, Owner, WATER_LEVEL,
   type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
@@ -70,19 +70,20 @@ import { EnvOwner, FoliageTier, GpuInventory, Reservations, fieldInventory, pack
 export type { EnvLedger } from '../env/gpu-resources';
 import type { FeedSource } from '../env/vegetation';
 import {
-  CSM_CASCADES, CSM_DEPTH_PAD, CSM_KEY_DRIFT_DEG, CSM_LIGHT_MARGIN, CSM_MAP_SMOOTH,
-  CascadeFitter, CascadeUniforms, StaticCascadeCache, cascadeVisibility, createShadowTextures,
+  CSM_CASCADES, CSM_DEPTH_PAD, CSM_KEY_DRIFT_DEG, CSM_LIGHT_MARGIN, CSM_MAP_SMOOTH, CSM_MAX_FAR,
+  CascadeFitter, CascadeUniforms, StaticCascadeCache, cascadeVisibilityFoliage, cascadeVisibilitySingleTap, createShadowTextures,
   createSplitPlan, createTransform, keyVisibilityNode, pcssCascade, quantizeSpan,
   restoreStaticDepth, scheduleCascade, shadowTargetTotalBytes, snapTexel, texelPitch,
   type CacheInput, type CascadeStep, type CascadeTransform, type FitInput,
 } from './shadows-csm';
 import { GTAO_HEIGHT, GTAO_PHASES, GTAO_WIDTH, GtaoCompute, gtaoBytes, occlusionNode } from './gtao-compute';
 import {
-  SH_BUDGET_HIGH, SH_BUDGET_SMOOTH, ShVolumeGPU, irradianceEvaluator, shBytes,
+  SH_BUDGET_HIGH, SH_BUDGET_SMOOTH, ShVolumeGPU, irradianceEvaluator, irradianceEvaluatorL0, irradianceEvaluatorL1, shBytes,
   type GridFrame, type ProbeLight, type ShSiteNodes,
 } from './gi-probes';
 import {
-  CloudSheet, FroxelFog, airEvaluator, froxelBytes,
+  CLOUD_EXTENT, CLOUD_HEIGHT, CLOUD_MAX_REDUCTION, CLOUD_SIZE, CloudSheet, FROXEL_FAR, FROXEL_NEAR,
+  FroxelFog, airEvaluator, dualPhaseNode, froxelBytes,
   type FogFrame, type FogSiteNodes,
 } from './froxel-fog';
 import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type EnvLightContext, type SceneOutputs, type V3 } from './tsl-env';
@@ -377,12 +378,18 @@ interface E2BridgeState {
   readonly shMin: Node<'vec3'>;
   readonly shReady: Node<'float'>;
   readonly isSmoothTier: () => boolean;
+  readonly isBuildingFoliage: () => boolean;
   readonly getFog: () => FroxelFog | null;
 }
 
-function lightingBridge(e2: E2BridgeState): LightBridge {
+function lightingBridge(e2: E2BridgeState): {
+  bridge: LightBridge;
+  keyVisibilitySmooth(p: Node<'vec3'>, n: Node<'vec3'>): Node<'float'>;
+  keyVisibilityFast(p: Node<'vec3'>, n: Node<'vec3'>): Node<'float'>;
+  irradianceFast(p: V3, worldDir: V3): V3;
+} {
   const { u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
-    gtaoSizeU, gtaoEnabled, dummyShAtlas, shTextureNodes, getLiveShAtlas, shMin, shReady, isSmoothTier, getFog } = e2;
+    gtaoSizeU, gtaoEnabled, dummyShAtlas, shTextureNodes, getLiveShAtlas, shMin, shReady, isSmoothTier, isBuildingFoliage, getFog } = e2;
   const { rig } = sky;
   const keyDir = uniform(u.uKeyDir.value);
   const keyRadiance = uniform(u.uKeyColor.value).rgb.mul(3.4);
@@ -397,6 +404,8 @@ function lightingBridge(e2: E2BridgeState): LightBridge {
     smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1) as Node<'float'>;
   const csmHigh = keyVisibilityNode(
     shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, keyDir, false, () => float(1), coverFallback);
+  const csmFoliage = (p: V3, n: V3) => cascadeVisibilityFoliage(
+    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback);
   const csmSmooth = keyVisibilityNode(
     [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, keyDir, true, () => float(1), coverFallback);
 
@@ -405,10 +414,60 @@ function lightingBridge(e2: E2BridgeState): LightBridge {
     width: gtaoSizeU.x, height: gtaoSizeU.y, result: gtaoResultSlot, raw: gtaoRawSlot,
   } as unknown as GtaoCompute;
 
+  const iclamp = (x: Node<'int'>, lo: Node<'int'> | number, hi: Node<'int'> | number) =>
+    (clamp as unknown as (a: Node<'int'>, b: unknown, c: unknown) => Node<'int'>)(x, lo, hi);
+  const FROXEL_LOG_RATIO = Math.log(FROXEL_FAR / FROXEL_NEAR);
+
+  // Single-load cloud transmittance (0 samplers) on the 11.25 m/texel seamless 256^2 cloud sheet.
+  const cloudFast = (p: V3): Node<'float'> => Fn(() => {
+    const key = cloudSheet.keyDir;
+    const t = float(CLOUD_HEIGHT).sub(p.y).max(0).div(key.y.max(0.1));
+    const off = key.xz.mul(t), l = off.length();
+    const q = p.xz.add(off.mul(float(4000).div(l.max(4000)))).toVar();
+    const s = q.sub(cloudSheet.offset).div(CLOUD_EXTENT / CLOUD_SIZE).floor();
+    const c = ivec2(s.mod(CLOUD_SIZE).add(CLOUD_SIZE).mod(CLOUD_SIZE));
+    const n = textureLoad(cloudSheet.texture, c, int(0)).r;
+    const km = q.x.mul(0.00113).add(1.7).sin().mul(q.y.mul(0.00089).add(0.4).sin()).mul(0.2).add(0.8);
+    const amt = cloudSheet.params.x;
+    const cc = smoothstep(amt.oneMinus().sub(0.15), amt.oneMinus().add(0.15), n.mul(km));
+    return cc.mul(cloudSheet.params.y.clamp(0, 1)).mul(-CLOUD_MAX_REDUCTION).add(1);
+  })() as Node<'float'>;
+
+  // 2-tap Z-interpolated froxel lookup (0 samplers, 4x fewer 3D texture loads than 8-tap manual trilinear).
+  const airFast = (fog: FroxelFog, p: V3): Node<'vec4'> => {
+    const [w, h, d] = fog.dims, fu = fog.uniforms, vol = fog.integrated;
+    return Fn(() => {
+      const pv = fu.view.mul(vec4(p, 1)).xyz.toVar();
+      const z = pv.z.negate().max(FROXEL_NEAR).toVar();
+      const clip = fu.projection.mul(vec4(pv, 1));
+      const ndc = clip.xy.div(clip.w.max(1e-5));
+      const xy = ivec2(vec2(ndc.x.mul(0.5).add(0.5).mul(w), ndc.y.mul(-0.5).add(0.5).mul(h)).floor()).toVar();
+      const cx = iclamp(xy.x, 0, int(w - 1)), cy = iclamp(xy.y, 0, int(h - 1));
+      const kz = z.div(FROXEL_NEAR).log().div(FROXEL_LOG_RATIO).mul(d).min(d).sub(1).toVar();
+      const k0 = int(kz.floor()).toVar();
+      const fz = kz.sub(kz.floor());
+      const v0 = select(k0.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k0, 0, int(d - 1)))));
+      const k1 = k0.add(1);
+      const v1 = select(k1.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k1, 0, int(d - 1)))));
+      const v = mix(v0, v1, fz).toVar();
+      const far = z.sub(FROXEL_FAR).max(0).mul(p.distance(fu.cameraPosition).div(z));
+      const sigma = fu.tail.x.max(1e-6), mu = p.sub(fu.cameraPosition).normalize().dot(fu.keyDir);
+      const src = fu.ambient.add(fu.keyRadiance.mul(dualPhaseNode(mu))).mul(sigma.mul(0.91));
+      const t = sigma.mul(far).negate().exp();
+      const S = v.rgb.add(src.mul(v.a).mul(t.oneMinus()).div(sigma));
+      const Tr = v.a.mul(t);
+      return vec4(S, Tr.oneMinus());
+    })() as Node<'vec4'>;
+  };
+
   const skyIrradiance = (d: V3) => mix(ground, top, d.y.mul(.5).add(.5)) as V3;
-  const shEval = irradianceEvaluator(dummyShAtlas, shMin, skyIrradiance);
-  // Capture the evaluator's shared base Texture3DNode immediately so live atlas updates propagate before any build.
-  collectShTextureNodes(shEval(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+  const shEvalL2 = irradianceEvaluator(dummyShAtlas, shMin, skyIrradiance);
+  const shEvalL1 = irradianceEvaluatorL1(dummyShAtlas, shMin, skyIrradiance);
+  const shEvalL0 = irradianceEvaluatorL0(dummyShAtlas, shMin, skyIrradiance);
+  // Capture all evaluators' shared base Texture3DNodes immediately so live atlas updates propagate before any build.
+  collectShTextureNodes(shEvalL2(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+  collectShTextureNodes(shEvalL1(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+  collectShTextureNodes(shEvalL0(vec3(0), vec3(0, 1, 0)), dummyShAtlas, getLiveShAtlas(), shTextureNodes);
 
   const orthoAir = (p: V3) => {
     const depth = cameraViewMatrix.mul(vec4(p, 1)).z.negate().sub(params.floor()).max(0);
@@ -416,22 +475,44 @@ function lightingBridge(e2: E2BridgeState): LightBridge {
     return vec4(fogColorU.mul(a), a);
   };
 
-  return {
+  const evaluateKeyVis = (p: V3, n: V3, getCsm: () => (pos: V3, norm: V3) => Node<'float'>): Node<'float'> => Fn(() => {
+    const vis = float(1).toVar();
+    const sv = scalar(u.uShadowVis).toVar();
+    // Single flat If/ElseIf avoids nested StackNode hash multiplication inside WGSLNodeBuilder.
+    If(sv.greaterThan(1e-4).and(shadowReady.greaterThan(.5)), () => {
+      vis.assign(mix(float(1), getCsm()(p, n), sv));
+    }).ElseIf(sv.greaterThan(1e-4), () => {
+      vis.assign(mix(float(1), coverFallback(p), sv));
+    });
+    If(scalar(u.uCloudAmt).greaterThan(1e-4), () => {
+      vis.mulAssign(cloudFast(p));
+    });
+    return vis;
+  })() as Node<'float'>;
+
+  const keyVisibilitySmooth = (p: V3, n: V3): Node<'float'> => evaluateKeyVis(p, n, () => csmSmooth);
+  const keyVisibilityFast = (p: V3, n: V3): Node<'float'> => evaluateKeyVis(p, n, () => isSmoothTier() ? csmSmooth : csmFoliage);
+
+  const irradianceFast = (p: V3, worldDir: V3): V3 => {
+    const evaluated = (isBuildingFoliage() ? shEvalL0 : shEvalL1)(p, worldDir);
+    collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlas(), shTextureNodes);
+    return mix(skyIrradiance(worldDir), evaluated, shReady) as V3;
+  };
+
+  const bridge: LightBridge = {
     keyDir, keyRadiance,
     keyVisibility(p, n) {
       // Defer tier selection to WGSL build time so prewarmed windows prepared before setTier() bind the active tier.
-      return Fn(() => {
-        const fallback = coverFallback(p);
-        const csm = (isSmoothTier() ? csmSmooth : csmHigh)(p, n);
-        const shadowed = select(shadowReady.greaterThan(.5), csm, fallback);
-        return mix(float(1), shadowed, scalar(u.uShadowVis)).mul(cloudSheet.transmittance(p));
-      })() as Node<'float'>;
+      const foliage = isBuildingFoliage();
+      return evaluateKeyVis(p, n, () => isSmoothTier() ? csmSmooth : foliage ? csmFoliage : csmHigh);
     },
     occlusion() {
-      return Fn(() => occlusionNode(isSmoothTier() ? null : gtaoProxy, normalWorldGeometry, gtaoEnabled))() as Node<'vec4'>;
+      // Foliage cards are excluded from the opaque prepass and already carry per-crown shell AO; skip 8-load GTAO upsample.
+      const foliage = isBuildingFoliage();
+      return Fn(() => occlusionNode(isSmoothTier() || foliage ? null : gtaoProxy, normalWorldGeometry, gtaoEnabled))() as Node<'vec4'>;
     },
     irradiance(p, worldDir) {
-      const evaluated = shEval(p, worldDir);
+      const evaluated = (isSmoothTier() ? shEvalL1 : shEvalL2)(p, worldDir);
       collectShTextureNodes(evaluated, dummyShAtlas, getLiveShAtlas(), shTextureNodes);
       return mix(skyIrradiance(worldDir), evaluated, shReady) as V3;
     },
@@ -442,21 +523,33 @@ function lightingBridge(e2: E2BridgeState): LightBridge {
       return mix(ground, top, r.y.mul(.5).add(.5)).add(keyRadiance.mul(glint).mul(r0.oneMinus()));
     },
     air(p) {
+      const foliage = isBuildingFoliage();
       return Fn(() => {
         const activeFog = getFog();
-        const fallback = orthoAir(p);
-        if (!activeFog) return fallback;
-        const volumetric = airEvaluator(activeFog)(p);
-        return select(activeFog.uniforms.tail.y.greaterThan(.5), volumetric, fallback);
+        if (!activeFog) return orthoAir(p);
+        const out = vec4(0).toVar();
+        If(activeFog.uniforms.tail.y.greaterThan(.5), () => {
+          const dist = p.sub(activeFog.uniforms.cameraPosition).length();
+          // Clearance zeroes extinction inside 15 m, so froxel in-scatter is identically 0 inside 12.5 m (including trilinear neighbors).
+          If(activeFog.uniforms.air.w.lessThan(.5).or(dist.greaterThan(12.5)), () => {
+            out.assign(foliage ? airFast(activeFog, p) : airEvaluator(activeFog)(p));
+          });
+        }).Else(() => {
+          out.assign(orthoAir(p));
+        });
+        return out;
       })() as Node<'vec4'>;
     },
   };
+  return { bridge, keyVisibilitySmooth, keyVisibilityFast, irradianceFast };
 }
 
 export interface MountedEnvironment extends EnvPasses {
   readonly view: EnvView;
   readonly overview?: Overview;
   readonly sky: ReturnType<typeof createWebGPUSky>;
+  /** 4-tap IGN Vogel PCF across active cascades (0 blocker search) for high-overdraw actors/foliage. */
+  keyVisibilityFast(p: Node<'vec3'>, n: Node<'vec3'>): Node<'float'>;
   /** Prebound, so the actor emitter always targets the active window. */
   ripple(x: number,z: number,strength: number): void;
   /** Binds a detached window's materials, so the scene can compile them before mount(). Idempotent. */
@@ -513,8 +606,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const cascadeUniforms = new CascadeUniforms();
   const orthoTransform = createTransform(0);
   const orthoPlan = createSplitPlan();
-  const fitInput: { camera: T.Camera & { near: number; far: number }; keyDir: T.Vector3; reversedDepth: boolean; single: boolean } = {
-    camera: new T.PerspectiveCamera(), keyDir: u.uKeyDir.value, reversedDepth: true, single: false,
+  const fitInput: { camera: T.Camera & { near: number; far: number }; keyDir: T.Vector3; reversedDepth: boolean; single: boolean; maxFar: number } = {
+    camera: new T.PerspectiveCamera(), keyDir: u.uKeyDir.value, reversedDepth: true, single: false, maxFar: CSM_MAX_FAR,
   };
   const cacheInput: { fit: typeof cascadeFitter.fits[1]; keyDir: T.Vector3; epoch: number; cut: boolean; staticVersion: number } = {
     fit: cascadeFitter.fits[1], keyDir: u.uKeyDir.value, epoch: 0, cut: true, staticVersion: 0,
@@ -531,12 +624,17 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const lastShadowKeyDir = new T.Vector3(0, 1, 0);
   const shadowReady = uniform(0);
 
-  // Owned cascade depth pass state: shadow camera (layers 0 + 1 for proxies and actors), depth-only material, and caster-group filter.
-  const shadowCam = new T.OrthographicCamera();
-  shadowCam.matrixAutoUpdate = false;
-  shadowCam.layers.enable(1);
-  (shadowCam as T.OrthographicCamera & { coordinateSystem?: number; _reversedDepth?: boolean }).coordinateSystem = T.WebGPUCoordinateSystem;
-  (shadowCam as T.OrthographicCamera & { _reversedDepth?: boolean })._reversedDepth = true;
+  // Independent cascade shadow cameras (C0, C1, C2 + C1 static cache) keep per-cascade camera UBOs isolated so
+  // scene-webgpu can gather shadows, lighting, forward scene and post passes into a single queue submission.
+  const makeShadowCam = () => {
+    const cam = new T.OrthographicCamera();
+    cam.matrixAutoUpdate = false;
+    cam.layers.enable(1);
+    (cam as T.OrthographicCamera & { coordinateSystem?: number; _reversedDepth?: boolean }).coordinateSystem = T.WebGPUCoordinateSystem;
+    (cam as T.OrthographicCamera & { _reversedDepth?: boolean })._reversedDepth = true;
+    return cam;
+  };
+  const shadowCams = [makeShadowCam(), makeShadowCam(), makeShadowCam(), makeShadowCam()] as const;
   const cascadeShadowMat = owner.own(new T.NodeMaterial());
   cascadeShadowMat.colorNode = vec4(0, 0, 0, 1);
   cascadeShadowMat.colorWrite = false;
@@ -677,48 +775,64 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     clearance: true, reset: true, cut: true, speed: 0,
   };
 
-  const light = lightingBridge({
+  let buildingFoliage = false;
+  const { bridge: light, keyVisibilitySmooth, keyVisibilityFast, irradianceFast } = lightingBridge({
     u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
     gtaoSizeU, gtaoEnabled, dummyShAtlas, shTextureNodes,
     getLiveShAtlas: () => liveShAtlas,
     shMin, shReady,
     isSmoothTier: () => tierSmooth,
+    isBuildingFoliage: () => buildingFoliage,
     getFog: () => fogObj,
   });
 
   const shSites: ShSiteNodes = {
     ground: xz => heightAt(u, xz),
     cover: xz => groundAt(u, xz).b,
-    visibility: p => select(
-      shadowReady.greaterThan(.5),
-      select(
-        cascadeUniforms.params[2].w.greaterThan(.5),
-        pcssCascade(shadowSlots[2] as unknown as T.DepthTexture, cascadeUniforms, 2, p, vec3(0, 1, 0), light.keyDir, true),
-        pcssCascade(shadowSlots[0] as unknown as T.DepthTexture, cascadeUniforms, 0, p, vec3(0, 1, 0), light.keyDir, true),
-      ),
-      smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1),
-    ) as Node<'float'>,
+    visibility: p => Fn(() => {
+      const vis = float(1).toVar();
+      If(shadowReady.greaterThan(.5), () => {
+        If(cascadeUniforms.params[2].w.greaterThan(.5), () => {
+          vis.assign(pcssCascade(shadowSlots[2] as unknown as T.DepthTexture, cascadeUniforms, 2, p, vec3(0, 1, 0), light.keyDir, true));
+        }).Else(() => {
+          vis.assign(pcssCascade(shadowSlots[0] as unknown as T.DepthTexture, cascadeUniforms, 0, p, vec3(0, 1, 0), light.keyDir, true));
+        });
+      }).Else(() => {
+        vis.assign(smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1));
+      });
+      return vis;
+    })() as Node<'float'>,
   };
   const makeFogSites = (smoothFog: boolean): FogSiteNodes => ({
     ground: xz => heightAt(u, xz),
     valley: xz => groundAt(u, xz).a,
-    visibility: p => mix(
-      float(1),
-      select(
-        shadowReady.greaterThan(.5),
-        cascadeVisibility(
-          (smoothFog ? [shadowSlots[0]] : shadowSlots) as unknown as T.DepthTexture[],
-          cascadeUniforms, p, vec3(0, 1, 0), light.keyDir, smoothFog,
-        ),
-        smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1),
-      ),
-      scalar(u.uShadowVis),
-    ) as Node<'float'>,
+    visibility: p => Fn(() => {
+      const sv = scalar(u.uShadowVis).toVar();
+      const vis = float(1).toVar();
+      If(sv.greaterThan(1e-4), () => {
+        const s = float(1).toVar();
+        If(shadowReady.greaterThan(.5), () => {
+          s.assign(cascadeVisibilitySingleTap(
+            (smoothFog ? [shadowSlots[0]] : shadowSlots) as unknown as T.DepthTexture[],
+            cascadeUniforms, p, smoothFog,
+          ));
+        }).Else(() => {
+          s.assign(smoothstep(2, 17, p.y.sub(WATER_LEVEL)).oneMinus().mul(groundAt(u, p.xz).b).mul(-.65).add(1));
+        });
+        vis.assign(mix(float(1), s, sv));
+      });
+      return vis;
+    })() as Node<'float'>,
     cloud: p => cloudSheet.transmittance(p),
   });
 
-  const envLightContext: EnvLightContext = {
+  const envLightContext: EnvLightContext & {
+    irradianceFast(p: V3, worldDir: V3): V3;
+    setBuildingFoliage(on: boolean): boolean;
+  } = {
     bridge: light,
+    irradianceFast,
+    setBuildingFoliage(on: boolean) { const prev = buildingFoliage; buildingFoliage = on; return prev; },
     cloud: p => cloudSheet.transmittance(p),
     smooth: () => tierSmooth,
     shReady,
@@ -734,7 +848,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     floor:uniform(rig.hemi.groundColor).mul(lambert).add(ambient.mul(.58)),
     reflection:ambient.mul(.055).mul(smoothstep(-.15,.18,scalar(u.uSunY))),
     flash:uniform(rig.flash.color).mul(uniform(0).onRenderUpdate(()=>rig.flash.intensity/Math.PI)),
-    visibility:light.keyVisibility,
+    visibility:keyVisibilitySmooth,
   };
   const makeSceneFogNode = () => Fn(() => {
     const a = light.air(positionWorld).toVar();
@@ -923,22 +1037,33 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (!(o instanceof T.Mesh) || o.userData.shadowOnly) return;
       const color = o.material;
       if (!(color instanceof T.MeshStandardNodeMaterial) || color.transparent) return;
+      const alphaCutout = color.alphaTest > 0 || !!color.alphaTestNode;
       const pre = resources.own(new T.MeshBasicNodeMaterial({
-        side: color.side, vertexColors: color.vertexColors, alphaTest: color.alphaTest, opacity: color.opacity, fog: false, toneMapped: false,
+        side: color.side, vertexColors: alphaCutout ? color.vertexColors : false,
+        alphaTest: alphaCutout ? color.alphaTest : 0, opacity: alphaCutout ? color.opacity : 1,
+        fog: false, toneMapped: false,
       }));
       pre.positionNode = color.positionNode;
-      pre.colorNode = color.colorNode;
-      pre.alphaTestNode = color.alphaTestNode;
-      pre.opacityNode = color.opacityNode;
+      if (alphaCutout) {
+        pre.colorNode = color.colorNode;
+        pre.alphaTestNode = color.alphaTestNode;
+        pre.opacityNode = color.opacityNode;
+      } else {
+        pre.colorNode = vec4(0, 0, 0, 1);
+      }
+      // Half-res GTAO needs geometric world normals only; skip heavy multi-texture surface bump graphs
+      // (ground/bark/rock) in the prepass while keeping swept normals for boles/knees.
+      const needsSweepNormal = o.name.startsWith('boles') || o.name.startsWith('knees');
       const rawMrt = prepassOutputs({
-        normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
-        roughness: color.roughnessNode as T.Node<'float'> ?? color.roughness,
+        normalWorld: needsSweepNormal ? (surfaceNormals.get(color) ?? normalWorldGeometry) : normalWorldGeometry,
+        roughness: color.roughness,
       }) as T.MRTNode;
       // Ensure every prepass material declares a complete two-slot MRT (output + motionDepth) so MRTNode never sees a sparse slot 0.
       pre.mrtNode = typeof (rawMrt as { merge?: unknown })?.merge === 'function'
         ? basePrepassOut.merge(rawMrt)
         : rawMrt;
-      prepassMaterials.add(pre);
+      // Half-res GTAO needs solid opaque terrain/wood/rock geometry only; skip high-overdraw alpha-tested foliage cutouts at draw time.
+      if (!alphaCutout) prepassMaterials.add(pre);
       passes.push({mesh:o,color,pre});
     });
   }
@@ -1111,10 +1236,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (!canRender || !rGpu || !rtTarget || !transform) {
       return (drawCasters(cascadeIdx, group) as unknown) === true;
     }
-    shadowCam.matrixWorldInverse.copy(transform.view);
-    shadowCam.matrixWorld.copy(transform.view).invert();
-    shadowCam.projectionMatrix.copy(transform.projection);
-    shadowCam.projectionMatrixInverse.copy(transform.projection).invert();
+    const cam = rtTarget === shadowCacheTarget ? shadowCams[3] : shadowCams[cascadeIdx];
+    cam.matrixWorldInverse.copy(transform.view);
+    cam.matrixWorld.copy(transform.view).invert();
+    cam.projectionMatrix.copy(transform.projection);
+    cam.projectionMatrixInverse.copy(transform.projection).invert();
     const prevRT = rGpu.getRenderTarget?.() ?? null;
     const prevMRT = rGpu.getMRT?.() ?? null;
     const prevOverride = scene.overrideMaterial;
@@ -1131,7 +1257,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     activeCasterGroup = group;
     activeRenderGpu = rGpu;
     cascadeCallbackInvoked = 0;
+    const prevDepthFunc = cascadeShadowMat.depthFunc;
     try {
+      // Reverse-Z projections always map near -> 1, far -> 0: Three flips LessEqualDepth -> greater-equal when
+      // reversedDepthBuffer is true, and keeps GreaterEqualDepth -> greater-equal on normal-depth renderers.
+      cascadeShadowMat.depthFunc = isReversed ? T.LessEqualDepth : T.GreaterEqualDepth;
       if (rGpu.shadowMap) rGpu.shadowMap.enabled = false;
       rGpu.setMRT?.(null);
       rGpu.setRenderTarget?.(rtTarget);
@@ -1155,15 +1285,16 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       }
       scene.overrideMaterial = cascadeShadowMat;
       rGpu.setRenderObjectFunction?.(cascadeRenderObject);
-      rGpu.render(scene, shadowCam);
+      rGpu.render(scene, cam);
       const isLiveWebGpu = rGpu.isWebGPURenderer === true && rGpu.hasInitialized?.() === true;
       const drewByRenderer = isLiveWebGpu || cascadeCallbackInvoked > 0 ||
-        (typeof rGpu.setRenderObjectFunction === 'function' && typeof rGpu.renderObject === 'function' && !hasVisibleShadowMesh(scene, shadowCam));
+        (typeof rGpu.setRenderObjectFunction === 'function' && typeof rGpu.renderObject === 'function' && !hasVisibleShadowMesh(scene, cam));
       const drewExternal = (drawCasters(cascadeIdx, group) as unknown) === true;
       return drewByRenderer || drewExternal;
     } finally {
       activeRenderGpu = null;
       activeCasterGroup = 'all';
+      cascadeShadowMat.depthFunc = prevDepthFunc;
       scene.overrideMaterial = prevOverride;
       if (rGpu.setRenderObjectFunction) rGpu.setRenderObjectFunction(prevFn ?? null);
       if (savedLogicalDepth !== undefined) rGpu.setClearDepth?.(savedLogicalDepth);
@@ -1468,7 +1599,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (f.win!==active || f.epoch!==epoch) throw Error('Stale environment epoch');
   }
   return {
-    view, sky, light, overview, setTier, retireHigh,
+    view, sky, light, keyVisibilityFast, overview, setTier, retireHigh,
     windowGpuBytes: win => describeWindow(win).inventory.bytes,
     claimWindow(win,row) {
       const cost = describeWindow(win);
@@ -1566,6 +1697,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         fitInput.keyDir = u.uKeyDir.value;
         fitInput.reversedDepth = cam._reversedDepth === true || cam.reversedDepth === true;
         fitInput.single = singleCascade;
+        // Single-cascade Smooth perspective focuses its 1024^2 map on the 22 m close-up reach (matching Wave 1 Smooth 24 m span).
+        fitInput.maxFar = singleCascade ? 22 : CSM_MAX_FAR;
         const fits = cascadeFitter.fit(fitInput as FitInput);
         for (let i = 0; i < CSM_CASCADES; i++) usedTransforms[i] = fits[i].empty ? null : fits[i];
         const plan = cascadeFitter.plan;
@@ -1874,13 +2007,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
           gridFrame.originX = frame.win.origin[0];
           gridFrame.originZ = frame.win.origin[1];
           gridFrame.minGround = activeMinGround;
-          const skyScale = rig.hemi.intensity / Math.PI;
+          const skyScale = rig.hemi.intensity / Math.PI + scene.environmentIntensity * 1.32;
           probeLight.zenith.copy(rig.hemi.color).multiplyScalar(skyScale);
-          probeLight.horizon.copy(rig.hemi.color).lerp(rig.fogColor, .35).multiplyScalar(skyScale);
+          probeLight.horizon.copy(rig.hemi.color).lerp(rig.fogColor, .45).multiplyScalar(skyScale * .95);
           probeLight.keyRadiance.copy(rig.key.color).multiplyScalar(rig.key.intensity);
           probeLight.keyDir.copy(u.uKeyDir.value);
-          probeLight.leafAlbedo.setRGB(.10, .17, .05);
-          probeLight.earthAlbedo.copy(rig.hemi.groundColor).multiplyScalar(.55).addScalar(.02);
+          probeLight.leafAlbedo.setRGB(.24, .32, .16);
+          probeLight.earthAlbedo.copy(rig.hemi.groundColor).multiplyScalar(.85).addScalar(.06 + scene.environmentIntensity * .35);
           probeLight.wet = frame.env.wet;
           if (shLastSerial !== frame.serial) {
             shLastSerial = frame.serial;
@@ -1908,7 +2041,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
             fogFrame.windDir.copy(frame.env.windDir);
             fogFrame.keyDir.copy(u.uKeyDir.value);
             fogFrame.keyRadiance.copy(rig.key.color).multiplyScalar(rig.key.intensity);
-            fogFrame.ambient.copy(rig.fogColor).multiplyScalar(.32);
+            fogFrame.ambient.copy(rig.fogColor).multiplyScalar(.48);
             fogFrame.moonDir.copy(frame.env.moonDir);
             fogFrame.moonRadiance.setRGB(.55, .66, 1).multiplyScalar(frame.env.moonLight * frame.env.night * (1 - frame.env.cloud * .8) * .6);
             fogFrame.flash.copy(rig.flash.color).multiplyScalar(rig.flash.intensity * .25);

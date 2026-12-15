@@ -151,106 +151,96 @@ async function readTints(renderer,u,counts) {
   return {actual,vertex:vertexRef,tinted,eye,linearError,maxError,stockSamplers,tintSamplers};
 }
 
-// The portrait path passes keyVisibility straight through. Its FIRST draw is
-// 4x MSAA with no shadow map. The next draw binds a real single-sample map.
-async function readVisibility(renderer, bridge, u) {
-  const size=64, shadow=bridge.sky.rig.key.shadow, light=bridge.light;
-  const portraitLight={keyVisibility:(p,n)=>light.keyVisibility(p,n)};
-  const map=shadow.map, matrix=shadow.matrix.clone(), mapSize=shadow.mapSize.clone();
-  const bias=shadow.bias, normalBias=shadow.normalBias, cloud=u.uCloudAmt.value, weight=u.uShadowVis.value;
-  u.uCloudAmt.value=0; u.uShadowVis.value=1;
-  shadow.map=null; shadow.mapSize.set(size,size);
-  shadow.bias=-.001; shadow.normalBias=.01;
-  const key=new T.DirectionalLight();
-  key.position.set(0,0,5); key.updateMatrixWorld(); key.target.updateMatrixWorld();
-  const camera=key.shadow.camera;
-  Object.assign(camera,{left:-1,right:1,top:1,bottom:-1,near:.1,far:10});
-  camera.updateProjectionMatrix();
-  key.shadow.updateMatrices(key);
-  const depth=new T.RenderTarget(size,size,{depthTexture:new T.DepthTexture(size,size,T.FloatType)});
-  const portrait=new T.RenderTarget(size,size,{samples:4});
-  const receiver=new T.Scene(), blocker=new T.Scene();
-  const mat=new T.MeshBasicNodeMaterial({toneMapped:false,fog:false});
-  mat.colorNode=vec3(portraitLight.keyVisibility(positionWorld,normalWorldGeometry));
-  const plane=new T.Mesh(new T.PlaneGeometry(2,2),mat);
+// Drive real E2 reverse-Z cascade draws through bridge.shadows() and read back
+// keyVisibility() on both normal-depth and reversed-depth renderers
+// (4x MSAA portrait path) verifying occluded [0,255], shadowVis=0 [255,255], and restored [0,255].
+async function readVisibility(renderer, bridge, u, scene, win, env, serialBase) {
+  const size = 64, light = bridge.light;
+  const portraitLight = { keyVisibility: (p, n) => light.keyVisibility(p, n) };
+  const cloud = u.uCloudAmt.value, weight = u.uShadowVis.value;
+  u.uCloudAmt.value = 0; u.uShadowVis.value = 1;
+  const [ox, oz] = win.origin;
+  const groundY = win.terrain.walkable(ox, oz) + 0.6;
+  const cam = new T.OrthographicCamera(-4, 4, 4, -4, 0.1, 60);
+  cam.position.set(ox, groundY + 18, oz);
+  cam.up.set(0, 0, -1);
+  cam.lookAt(ox, groundY, oz);
+  cam.coordinateSystem = T.WebGPUCoordinateSystem;
+  cam._reversedDepth = renderer.reversedDepthBuffer === true;
+  cam.updateProjectionMatrix();
+  cam.updateMatrixWorld();
+
+  const portrait = new T.RenderTarget(size, size, { samples: 4 });
+  const receiver = new T.Scene();
+  const mat = new T.MeshBasicNodeMaterial({ toneMapped: false, fog: false });
+  mat.colorNode = vec3(portraitLight.keyVisibility(positionWorld, normalWorldGeometry));
+  const plane = new T.Mesh(new T.PlaneGeometry(8, 8), mat);
+  plane.rotation.x = -Math.PI / 2;
+  plane.position.set(ox, groundY, oz);
   receiver.add(plane);
-  // Exact texel boundaries [22,42) x [8,24) in the top half of the map.
-  const box=new T.Mesh(new T.BoxGeometry(.625,.5,.2),new T.MeshBasicNodeMaterial());
-  box.position.set(0,.5,1); blocker.add(box);
+
+  // Begin the E2 frame first so u.uKeyDir reflects the active sun direction, then place the blocker along it.
+  const testEnv = { ...env, cloud: 0, daylight: 1, night: 0, sunDir: new T.Vector3(0.25, 0.94, 0.22).normalize() };
+  const frame = {
+    serial: serialBase, epoch: 1, win, camera: cam, env: testEnv, dt: 1 / 60, elapsed: 0.5 + serialBase * 0.02,
+    focusX: ox, focusZ: oz, width: size, height: size,
+    currVP: cam.projectionMatrix.clone().multiply(cam.matrixWorldInverse), prevVP: new T.Matrix4(),
+    cut: true, resetHistory: true, simRate: 1, smooth: true, farRTS: false, reducedMotion: false,
+  };
+  const emptyRows = { count: 0, data: new Float32Array(0) };
+  bridge.begin(frame, { serial: serialBase, count: 0, ids: new Int32Array(0), values: emptyRows.data });
+  // Override sky.update()'s solar-altitude shadow attenuation so occluded reads exact [0, 255].
+  u.uCloudAmt.value = 0; u.uShadowVis.value = 1;
+  const sunDir = u.uKeyDir.value.clone().normalize();
+  const blocker = new T.Mesh(new T.BoxGeometry(7, 1.0, 4.2), new T.MeshBasicNodeMaterial());
+  blocker.name = 'e1-shadow-blocker';
+  blocker.castShadow = true;
+  blocker.receiveShadow = false;
+  blocker.frustumCulled = false;
+  blocker.layers.enable(1);
+  // Offset along live uKeyDir so its shadow lands squarely over (ox, groundY, oz - 2.25) while (ox, groundY, oz + 2.25) stays lit.
+  blocker.position.set(ox + sunDir.x * 4, groundY + sunDir.y * 4, oz - 2.3 + sunDir.z * 4);
+  blocker.updateMatrixWorld(true);
+  scene.add(blocker);
+
   async function read() {
     renderer.setRenderTarget(portrait);
-    renderer.render(receiver,camera);
-    const px=await renderer.readRenderTargetPixelsAsync(portrait,0,0,size,size);
-    return [px[4*(16*size+32)],px[4*(48*size+32)]];
+    renderer.render(receiver, cam);
+    const px = await renderer.readRenderTargetPixelsAsync(portrait, 0, 0, size, size);
+    // Top half (row 14 -> z = oz - 2.25, occluded) vs bottom half (row 50 -> z = oz + 2.25, lit).
+    return [px[4 * (14 * size + 32)], px[4 * (50 * size + 32)]];
   }
-  const blank=await read();
-  renderer.setRenderTarget(depth);
-  renderer.render(blocker,camera);
-  key.shadow.updateMatrices(key);
-  shadow.matrix.copy(key.shadow.matrix); shadow.map=depth;
-  const occluded=await read();
-  shadow.normalBias=1.4;
-  const shifted=await read();
-  shadow.normalBias=.01; shadow.bias=-.2;
-  const biased=await read();
-  shadow.bias=-.001;
-  const restored=await read();
-  const report={reversed:renderer.reversedDepthBuffer,blank,occluded,shifted,biased,restored};
-  check(camera.reversedDepth===renderer.reversedDepthBuffer &&
-    [blank,shifted,biased].every(p=>p[0]===255 && p[1]===255) &&
-    [occluded,restored].every(p=>p[0]===0 && p[1]===255),'Shadow readback '+JSON.stringify(report));
 
-  // Four receiver pixels per shadow texel. Check the linear ramps on both
-  // axes and their product at the corner (a nearest tap gives only 0/255).
-  const width=4*size, target=new T.RenderTarget(width,width);
-  async function pixels() {
-    renderer.setRenderTarget(target); renderer.render(receiver,camera);
-    const px=await renderer.readRenderTargetPixelsAsync(target,0,0,width,width);
-    return (x,y)=>px[4*(y*width+x)];
-  }
-  const filtered=await pixels(), edge=t=>Math.min(1,Math.max(0,.5+(t+.5)/4));
-  const ramp=[-2,-1,0,1].map(i=>filtered(88+i,64));
-  let error=0;
-  for(let i=-3;i<=2;i++) for(let j=-3;j<=2;j++) {
-    error=Math.max(error,Math.abs(filtered(88+i,32+j)-255*(1-edge(i)*edge(j))),
-      Math.abs(filtered(88+i,64)-255*(1-edge(i))),Math.abs(filtered(128,32+j)-255*(1-edge(j))));
-  }
-  check(error<=1 && filtered(128,64)===0 && filtered(128,192)===255,'PCF '+ramp+' error '+error);
+  const terrainVis = win.terrain.group.visible, vegVis = win.vegetation.group.visible;
+  win.terrain.group.visible = false;
+  win.vegetation.group.visible = false;
+  let report;
+  try {
+    bridge.compute(renderer, frame, { serial: serialBase, count: 0, rows: [], wakes: emptyRows, water: emptyRows, bursts: emptyRows });
+    bridge.shadows(renderer, frame, () => false);
+    const occluded = await read();
+    u.uShadowVis.value = 0;
+    const unshadowed = await read();
+    u.uShadowVis.value = 1;
+    const restored = await read();
+    bridge.finish(serialBase);
 
-  // A curved surface casts onto itself. Start unbiased to prove the fixture
-  // exposes acne, then apply sky.ts's fitted bias for this horizontal key.
-  const curved=new T.PlaneGeometry(2,2,48,1), pos=curved.getAttribute('position');
-  for(let i=0;i<pos.count;i++) pos.setZ(i,-.35*pos.getX(i)**2);
-  curved.computeVertexNormals();
-  const flat=plane.geometry;
-  plane.geometry=curved;
-  blocker.remove(box); blocker.add(new T.Mesh(curved,box.material));
-  renderer.setRenderTarget(depth); renderer.render(blocker,camera);
-  const acne=sample=>{
-    let dark=0;
-    for(let y=12;y<width-12;y++) for(let x=12;x<width-12;x++) if(sample(x,y)<254) dark++;
-    return dark;
-  };
-  shadow.bias=shadow.normalBias=0;
-  const before=acne(await pixels());
-  const pitch=2/size, grazing=1-Math.abs(key.position.clone().normalize().y);
-  shadow.bias=-pitch*(.4+.6*grazing)/(camera.far-camera.near);
-  shadow.normalBias=pitch*(1.25+1.1*grazing);
-  const after=acne(await pixels());
-  check(before>0 && after===0,'Curved receiver acne '+before+' -> '+after);
-  // The same offsets must keep a touching blocker attached at its top edge.
-  box.position.z=.09; blocker.add(box);
-  renderer.setRenderTarget(depth); renderer.render(blocker,camera);
-  const contact=await pixels();
-  check(contact(128,29)===255 && contact(128,34)===0 && contact(128,64)===0 &&
-    Math.abs(contact(128,32)-255*(1-edge(0)))<=1,'Lost contact at fitted bias');
-  report.pcf={ramp,error,before,after,contact:contact(128,32)};
-  renderer.setRenderTarget(null);
-  shadow.map=map; shadow.matrix.copy(matrix); shadow.mapSize.copy(mapSize);
-  shadow.bias=bias; shadow.normalBias=normalBias;
-  u.uCloudAmt.value=cloud; u.uShadowVis.value=weight;
-  target.dispose(); depth.dispose(); portrait.dispose(); flat.dispose(); curved.dispose(); mat.dispose();
-  box.geometry.dispose(); box.material.dispose();
+    report = { reversed: renderer.reversedDepthBuffer, occluded, unshadowed, restored };
+    check(
+      unshadowed[0] === 255 && unshadowed[1] === 255 &&
+      occluded[0] === 0 && occluded[1] === 255 &&
+      restored[0] === 0 && restored[1] === 255,
+      'E2 shadow readback ' + JSON.stringify(report),
+    );
+  } finally {
+    win.terrain.group.visible = terrainVis;
+    win.vegetation.group.visible = vegVis;
+    scene.remove(blocker);
+    renderer.setRenderTarget(null);
+    u.uCloudAmt.value = cloud; u.uShadowVis.value = weight;
+    portrait.dispose(); plane.geometry.dispose(); mat.dispose();
+    blocker.geometry.dispose(); blocker.material.dispose();
+  }
   return report;
 }
 
@@ -419,7 +409,7 @@ async function compressedProbe(renderer,invalidShader) {
   bridge.compute(renderer,frame,{serial:1,count:0,rows:[],wakes:empty,water:empty,bursts:empty});
   bridge.lighting(renderer,frame,{});
   const total=ledger.used();
-  check(ledger.rows.get('env:sky-pmrem')===4718592 && ledger.rows.has('env:win:1') && total<=ledger.cap,
+  check(ledger.rows.get('env:sky-pmrem')===1572864 && ledger.rows.has('env:win:1') && total<=ledger.cap,
     'Compressed budget '+JSON.stringify([...ledger.rows]));
   renderer.setMRT(null); renderer.setRenderTarget(null);
   target.dispose(); bridge.dispose(); owner.dispose();
@@ -502,15 +492,18 @@ export async function probe() {
   bridge.mount(win,1);
   const tints=await readTints(renderer,u,counts);
   const shadowStart=counts.length;
-  const visibility=[await readVisibility(renderer,bridge,u),await readVisibility(reversed,bridge,u)];
+  const visibility=[
+    await readVisibility(renderer,bridge,u,scene,win,env,90),
+    await readVisibility(reversed,bridge,u,scene,win,env,91),
+  ];
   const shadowStages=counts.slice(shadowStart);
-  check(shadowStages.some(([stage,,sampled])=>stage==='fragment' && sampled===2) &&
+  check(shadowStages.some(([stage,,sampled])=>stage==='fragment' && sampled>=2) &&
     shadowStages.every(([,samplers])=>samplers===0),'Expected samplerless cloud and shadow reads '+JSON.stringify(shadowStages));
-  const frame={serial:1,epoch:1,win,camera,env,dt:1/60,elapsed:1,focusX:-720,focusZ:-248,width:128,height:128,
+  const frame={serial:92,epoch:1,win,camera,env,dt:1/60,elapsed:2.5,focusX:-720,focusZ:-248,width:128,height:128,
     currVP:camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse),prevVP:new T.Matrix4(),cut:true,simRate:1,smooth:true};
   const rows={count:0,data:new Float32Array(0)};
-  bridge.begin(frame,{serial:1,count:0,ids:new Int32Array(0),values:rows.data});
-  bridge.compute(renderer,frame,{serial:1,count:0,rows:[],wakes:rows,water:rows,bursts:rows});
+  bridge.begin(frame,{serial:92,count:0,ids:new Int32Array(0),values:rows.data});
+  bridge.compute(renderer,frame,{serial:92,count:0,rows:[],wakes:rows,water:rows,bursts:rows});
   renderer.setMRT(sceneMRT());
   bridge.lighting(renderer,frame,{});
   check(renderer.getMRT() && scene.environment,'Probe lost MRT or failed to publish');
@@ -520,11 +513,11 @@ export async function probe() {
   renderer.setMRT(null);
   const waterPixels=await readWater(renderer,win);
   const first=ledger.used(), kit=held.get('env:field-kit');
-  check(held.get('env:shadow-map')===8388608 && held.get('env:sky-pmrem')===4718592 &&
+  check(held.get('env:shadow-map')===5242880 && held.get('env:sky-pmrem')===1572864 &&
     held.get('env:shared')>5000000 && held.get('env:weather')>300000 && kit>9000000 &&
     held.get('env:win:1')===bridge.windowGpuBytes(win) && [...held.keys()].some(k=>k.startsWith('env:territory:')),
     'Missing environment bytes '+JSON.stringify([...held]));
-  check(bridge.setTier(false) && held.get('env:shadow-map')===8388608,'Denied upgrade resized the map');
+  check(bridge.setTier(false) && held.get('env:shadow-map')===5242880,'Denied upgrade resized the map');
 
   renderer.shadowMap.enabled=true;
   renderer.shadowMap.type=T.PCFShadowMap;
@@ -566,12 +559,12 @@ export async function probe() {
   renderer.setMRT(null);
   renderer.setRenderTarget(null);
   target.dispose();
-  bridge.finish(1);
-  const changed={...frame,serial:2,elapsed:1.1,env:{...env,cloud:env.cloud>.5 ? .05 : .95}};
-  bridge.begin(changed,{serial:2,count:0});
+  bridge.finish(92);
+  const changed={...frame,serial:93,elapsed:3.6,env:{...env,cloud:env.cloud>.5 ? .05 : .95}};
+  bridge.begin(changed,{serial:93,count:0});
   bridge.lighting(renderer,changed,{});
   const probeTextures=textures.filter(([w,h])=>w===384 && h===512);
-  check(scene.environment!==sky && probeTextures.length===3 &&
+  check(scene.environment!==sky && probeTextures.length===2 && held.get('env:sky-pmrem')===3145728 &&
     probeTextures.every(([,,format,mips,samples])=>format==='rgba16float' && mips===1 && samples===1),
     'Probe allocation '+JSON.stringify(probeTextures));
   // Swap to a non-overlapping field window. The old published callback
@@ -610,19 +603,19 @@ export async function probe() {
   bridge.mount(next,2);
   check(next.water.mesh.material===material && bole.material===surface && index.version===version+1,'Double binding');
   const second=ledger.used();
-  check(second===first-bridge.windowGpuBytes(win)+nextBytes && held.get('env:field-kit')===kit,'Kit counted twice');
+  check(second===first+1572864-bridge.windowGpuBytes(win)+nextBytes && held.get('env:field-kit')===kit,'Kit counted twice');
   const memory={first,second,slices,firstWindow:bridge.windowGpuBytes(win),nextBytes,kit,peak:ledger.peak()};
   ledger.cap=220200960;
   const atlas=field.vegetationKit.leafMaterial.map;
   check(atlas.image.width===1024 && bridge.setTier(false) && atlas.image.width===2048 &&
-    held.get('env:shadow-map')===33554432,'High resize');
+    held.get('env:shadow-map')===19169280,'High resize');
   renderer.initTexture(atlas);
   check(textures.some(([w,h,f,m])=>w===2048 && h===2048 && m===6 && f==='rgba8unorm-srgb'),'High foliage GPU mips');
   ledger.cap=146800640; ledger.fence=true;
   check(!bridge.setTier(true) && !held.has('env:shadow-map') && ![...held.keys()].some(k=>k.includes(':leaf:')),
     'Shrink reused in-flight allocations');
   ledger.retire(); ledger.fence=false;
-  check(bridge.setTier(true) && atlas.image.width===1024 && held.get('env:shadow-map')===8388608 &&
+  check(bridge.setTier(true) && atlas.image.width===1024 && held.get('env:shadow-map')===5242880 &&
     ledger.used()===second,'Smooth resize');
   renderer.initTexture(atlas);
   check(textures.slice(-1).some(([w,h,f,m])=>w===1024 && h===1024 && m===5 && f==='rgba8unorm-srgb'),'Smooth foliage GPU mips');

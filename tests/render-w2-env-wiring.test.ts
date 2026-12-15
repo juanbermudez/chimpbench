@@ -23,7 +23,7 @@ import {
 import { shadowBytes, shadowColorAttachmentBytes, shadowTargetTotalBytes } from '../src/render/webgpu/shadows-csm';
 import { SPECULAR_AA_MOST, safeSurfaceNormal, specularAARoughness } from '../src/render/webgpu/tsl-specular-aa';
 import {
-  SKY_PMREM_BYTES, SKY_PMREM_HEIGHT, SKY_PMREM_WIDTH,
+  SKY_PMREM_BYTES, SKY_PMREM_HEIGHT, SKY_PMREM_SINGLE_BYTES, SKY_PMREM_WIDTH,
   buildSkyPmremGeometry, createWebGPUSky, probeDue,
 } from '../src/render/webgpu/webgpu-sky';
 import { createGpuLedger, LEDGER_CAP } from '../src/render/webgpu/ledger';
@@ -438,7 +438,8 @@ test('W2-ENV 3: single-pass CubeUV sky PMREM (1 draw call, 0 PMREMGenerator.from
   // 1. Verify exact CubeUV layout round-trip against Three r186 PMREMNode + bilinearCubeUV on all 6 faces.
   assert.equal(SKY_PMREM_WIDTH, 384);
   assert.equal(SKY_PMREM_HEIGHT, 512);
-  assert.equal(SKY_PMREM_BYTES, 384 * 512 * 8 * 3);
+  assert.equal(SKY_PMREM_SINGLE_BYTES, 384 * 512 * 8);
+  assert.equal(SKY_PMREM_BYTES, 384 * 512 * 8 * 2);
   const geom = buildSkyPmremGeometry();
   t.after(() => geom.dispose());
   const posAttr = geom.getAttribute('position') as T.BufferAttribute;
@@ -576,13 +577,14 @@ test('W2-ENV 3: single-pass CubeUV sky PMREM (1 draw call, 0 PMREMGenerator.from
   assert.equal(renderedTargets[0]!.width, SKY_PMREM_WIDTH);
   assert.equal(renderedTargets[0]!.height, SKY_PMREM_HEIGHT);
   assert.equal(renderedTargets[0]!.depthBuffer, false);
-  assert.equal(ledger.rows().get('env:sky-pmrem'), SKY_PMREM_BYTES);
+  assert.equal(ledger.rows().get('env:sky-pmrem'), SKY_PMREM_SINGLE_BYTES);
 
   // Cadence check: same state does NOT refresh (0 draws); rapid change < 0.5s without cut throttled (0 draws).
   assert.equal(stepSky(12.5, 1.1, false, { cloud: 0.2, rain: 0, flash: 0 }), 0);
   assert.equal(stepSky(12.5, 1.2, false, { cloud: 0.9, rain: 0, flash: 0 }), 0);
   // Same change with cut=true OR elapsed >= 0.5s refreshes in strictly 1 pass and swaps spare/active while keeping iblNode stable!
   assert.equal(stepSky(19.1, 1.25, true, { cloud: 0.3, rain: 0, flash: 0 }), 1, 'twilight cut');
+  assert.equal(ledger.rows().get('env:sky-pmrem'), SKY_PMREM_BYTES);
   assert.equal(scene.environmentNode, iblNode, 'ibl node identity stays stable across swaps');
   assert.notEqual(scene.environment, firstTex, 'double-buffered swap publishes alternate target');
 

@@ -216,12 +216,51 @@ export function createFieldSwap<W>(
 }
 
 /**
- * Warms a window root by root. Once the window is cancelled no further root is started: the one that is compiling
- * finishes (a compile cannot be interrupted), and the caller's promise settles with it.
+ * Collects unique drawable leaf objects to compile during window warm-up, skipping shadow-only proxies
+ * (drawn with a shared depth-only override material) and deduplicating meshes that share the same material.
  */
-export async function warmRoots<R>(roots: readonly R[], compile: (root: R) => Promise<unknown>, cancelled: () => boolean): Promise<void> {
+export function collectWarmTargets<O extends {
+  traverse?(cb: (node: O) => void): void;
+  isMesh?: boolean;
+  isLine?: boolean;
+  isPoints?: boolean;
+  layers?: { mask: number };
+  userData?: { shadowOnly?: boolean };
+  material?: unknown;
+}>(roots: readonly O[]): O[] {
+  const out: O[] = [];
+  const seen = new Set<unknown>();
+  const visit = (node: O) => {
+    if ((!node.isMesh && !node.isLine && !node.isPoints) || node.layers?.mask === 0 || node.userData?.shadowOnly) return;
+    const mat = Array.isArray(node.material) ? node.material[0] : node.material;
+    if (!mat || seen.has(mat)) return;
+    seen.add(mat);
+    out.push(node);
+  };
+  for (const root of roots) {
+    if (typeof root.traverse === 'function') root.traverse(visit);
+    else visit(root);
+  }
+  return out;
+}
+
+/**
+ * Warms a window item by item. Once the window is cancelled no further item is started: the one that is compiling
+ * finishes (a compile cannot be interrupted), and the caller's promise settles with it. When `yieldTurn` is given,
+ * each item runs in its own macrotask so shader AST construction never chains in a single `RunMicrotasks` stall.
+ */
+export async function warmRoots<R>(
+  roots: readonly R[],
+  compile: (root: R) => Promise<unknown>,
+  cancelled: () => boolean,
+  yieldTurn?: () => Promise<void>,
+): Promise<void> {
   for (const root of roots) {
     if (cancelled()) return;
+    if (yieldTurn) {
+      await yieldTurn();
+      if (cancelled()) return;
+    }
     await compile(root);
   }
 }

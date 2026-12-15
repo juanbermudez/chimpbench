@@ -18,7 +18,7 @@
 // once the scene is encoded (shadow maps, the scene, the post chain), so the range holds no wait for the CPU: see
 // submitFrame.
 import * as T from 'three/webgpu';
-import { mrt } from 'three/tsl';
+import { mrt, vec4 } from 'three/tsl';
 import type { CameraFootprint, RenderFrame, Scene, createScene } from '../../scene';
 import type { Quality } from '../../types';
 import { zoomFromFrameHeight } from '../../audio/mix';
@@ -43,7 +43,7 @@ import {
   STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv,
   type EnvPasses, type EnvTargets, type KineticProxy, type KineticSnapshot, type PackedRows, type SupportLoads,
 } from './env-bridge-stub';
-import { createEnvPasses, createEnvUniforms, type EnvView, type MountedEnvironment } from './env-passes';
+import { createEnvPasses, createEnvUniforms, type EnvView, type LightBridge, type MountedEnvironment } from './env-passes';
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createGpuLog, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
 import { tapDevice, type GpuTap } from './gpu-tap';
@@ -53,7 +53,7 @@ import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from '
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
-import { FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
+import { FIELD_SWAP_BUDGET_MS, bindingTier, collectWarmTargets, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
 import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, prepassOutputs, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
@@ -563,22 +563,33 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     ledger.own('bone-rows', 'char', bones);
     ledger.own('bone-rows-previous', 'char', previous);
     // One set of body materials per tier; Smooth's is built the first time that tier is drawn.
+    // Actors are excluded from the opaque GTAO prepass and carry per-pixel baked cavity/fur AO in regB.w;
+    // skip wasted background-depth GTAO reads and use 3-cascade 4-tap IGN Vogel PCF while preserving L2 SH on High.
+    const chimpLight: LightBridge = real ? {
+      ...passes.light,
+      occlusion: () => vec4(0.5, 0.5, 1, 1),
+      keyVisibility: (p, n) => real.keyVisibilityFast(p, n),
+    } : passes.light;
     const chimpSets: { high: ChimpMaterials | null; smooth: ChimpMaterials | null } = { high: null, smooth: null };
-    const chimpSet = () => chimpSets[smooth ? 'smooth' : 'high'] ??= owner.own(createChimpMaterials(bones, previous, passes.light, look.look, look.xray, smooth));
+    const chimpSet = () => chimpSets[smooth ? 'smooth' : 'high'] ??= owner.own(createChimpMaterials(bones, previous, chimpLight, look.look, look.xray, smooth));
     const packer = createBodyPacker((id, _bytes, { buffer, index, replaced }) => {
       // The packed buffer is new; the index may be an asset's, which the asset's row has forecast already.
       const row = `chimp-mesh:${id}`, mine = index && !forecast(index) ? [buffer, index] : [buffer];
-      if (!ledger.reserve(row, mine.reduce((sum, held) => sum + attributeBytes(held), 0), 'char')) return false;
-      ledger.own(row, 'char', ...mine);
-      // What the packed buffer stands in for is never uploaded: an asset's row gives back what it forecast for it,
-      // which is the whole of each array buffer its attributes are views of (gpuBytesOf in assets/manager.ts).
+      const needed = mine.reduce((sum, held) => sum + attributeBytes(held), 0);
+      // What the packed buffer stands in for is already detached from the geometry by packBody() and will never be
+      // uploaded. Trim non-resident replaced asset forecasts BEFORE reserving the packed row so raw + packed vertex
+      // buffers are never double-charged simultaneously (preserving live <= used <= cap on every frame).
+      const seen = new Set<ArrayBufferLike>();
       for (const source of replaced) {
         const held = (source as T.InterleavedBufferAttribute).isInterleavedBufferAttribute ? (source as T.InterleavedBufferAttribute).data : source as T.BufferAttribute;
         const from = ledger.rowOf(held), bytes = (held.array as ArrayBufferView).buffer;
-        if (!from || from.name === row || trimmed.get(bytes) === from.name || ledger.resident(held)) continue;
+        if (!from || from.name === row || trimmed.get(bytes) === from.name || ledger.resident(held) || seen.has(bytes)) continue;
+        seen.add(bytes);
         trimmed.set(bytes, from.name);
         ledger.trim(from.name, bytes.byteLength);
       }
+      if (!ledger.reserve(row, needed, 'char')) return false;
+      ledger.own(row, 'char', ...mine);
       return true;
     }, id => ledger.release(`chimp-mesh:${id}`));
     // Everything else the layer draws: props, nests, remains, colobus and the overlays. The key light's shadow camera
@@ -838,10 +849,14 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     function steer() { steerSwap(swap!, win.origin, windowOff, rig.target.x, rig.target.z, wantsOrigin, bindingTier(smooth, quality)); }
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
-      // Compiles the new window's programs against the scene's lights and targets while it is still detached. A
-      // window that is cancelled meanwhile gets no further root compiled, and lives until the one under way is done.
-      (next, cancelled) => warmRoots([next.terrain.group, next.vegetation.group, next.water.mesh],
-        root => renderer!.compileAsync(root, rig.camera, scene), cancelled),
+      // Compiles the new window's unique forward materials one leaf object per macrotask while still detached,
+      // avoiding multi-shader RunMicrotasks stalls (> 18 ms) during Field swaps.
+      (next, cancelled) => warmRoots(
+        collectWarmTargets<T.Object3D>([next.terrain.group, next.vegetation.group, next.water.mesh]),
+        leaf => renderer!.compileAsync(leaf, rig.camera, scene),
+        cancelled,
+        () => new Promise<void>(resolve => { setTimeout(resolve, 0); }),
+      ),
       ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: claimWindow,
         discard: disposeWindow, vacate: vacateWindow }) : null;
     swap?.adopt(win);
@@ -1010,15 +1025,19 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         p.phase = phase; p.reset = reset;
         // One serial advances the node clock once; three's own animation loop is stopped.
         clock!.update();
-        passes.shadows(gpu, envFrame, drawCasters);
-        // Sky PMREM refreshes in a single CubeUV pass with one output, and E2 prepass/GTAO binds its own 2-slot
-        // prepassMRT before detaching RT/MRT for compute. Restore the scene target and forward MRT unconditionally.
-        const lightingTargets = hasValidPrepassTargets(targets, sceneRT, sceneW, sceneH, sceneHeld) ? targets : disabledPrepassTargets;
-        gpu.setRenderTarget(sceneRT);
-        gpu.setMRT(null);
-        try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
-        // Gather the forward scene pass and post chain into one queue submission. Shadow cascades update their shared
-        // cascade camera between passes, so they stay ahead of gathering.
+        // Submit shadows + lighting together as Submit #1 so the GPU starts shadow/compute immediately while
+        // the CPU encodes the forward pass, then gather forward scene + post chain into Submit #2 so post
+        // timestamps stay clean and unstretched.
+        gathering = submitNow !== null;
+        try {
+          passes.shadows(gpu, envFrame, drawCasters);
+          // Sky PMREM refreshes in a single CubeUV pass with one output, and E2 prepass/GTAO binds its own 2-slot
+          // prepassMRT before detaching RT/MRT for compute. Restore the scene target and forward MRT unconditionally.
+          const lightingTargets = hasValidPrepassTargets(targets, sceneRT, sceneW, sceneH, sceneHeld) ? targets : disabledPrepassTargets;
+          gpu.setRenderTarget(sceneRT);
+          gpu.setMRT(null);
+          try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
+        } finally { submitFrame(); }
         gathering = submitNow !== null;
         try {
           gpu.render(scene, camera);

@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import { CSMFrustum } from 'three/addons/csm/CSMFrustum.js';
 import type { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
-import { Fn, If, clamp, float, int, mix, ivec2, max, select, textureLoad, uniform, vec2, vec4 } from 'three/tsl';
+import { Fn, If, Loop, array, clamp, float, int, mix, ivec2, max, select, textureLoad, uniform, vec2, vec4 } from 'three/tsl';
 
 // E2 cascaded key shadows. CSMShadowNode's frustum and split math is reused
 // through its public CSMFrustum. Astra's explicit depth-only passes replace the
@@ -256,6 +256,8 @@ export interface FitInput {
   readonly reversedDepth?: boolean;
   /** Smooth and far RTS: one fitted 1024² map. */
   readonly single: boolean;
+  /** Optional far cap in metres (defaults to CSM_MAX_FAR = 180). */
+  readonly maxFar?: number;
 }
 
 /** Fits all cascades. Allocation-free after construction. */
@@ -269,9 +271,10 @@ export class CascadeFitter {
 
   fit(input: FitInput): CascadeFit[] {
     const { camera, keyDir } = input;
+    const maxFar = input.maxFar ?? CSM_MAX_FAR;
     const main = input.reversedDepth ? this.main2 : this.main;
-    main.setFromProjectionMatrix(camera.projectionMatrix, CSM_MAX_FAR);
-    const plan = planSplits(camera.near, camera.far, input.single, CSM_MAX_FAR, this.plan);
+    main.setFromProjectionMatrix(camera.projectionMatrix, maxFar);
+    const plan = planSplits(camera.near, camera.far, input.single, maxFar, this.plan);
     _c.copy(keyDir).negate();
     _orient.lookAt(_zero, _c, Math.abs(keyDir.y) > 0.999 ? _alt : _up);
     _orientInv.copy(_orient).invert();
@@ -489,67 +492,87 @@ export function bilerp(v00: F, v10: F, v01: F, v11: F, f: T.Node<'vec2'>): F {
   return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y) as F;
 }
 
-/** Reverse-Z comparison (visibleRev): off-map texels count as lit, loads stay in bounds. */
-function visible(tex: T.DepthTexture, xy: T.Node<'ivec2'>, size: F, z: F, bias: F): F {
-  const n = int(size);
-  const off = xy.x.lessThan(0).or(xy.y.lessThan(0)).or(xy.x.greaterThanEqual(n)).or(xy.y.greaterThanEqual(n));
-  const d = textureLoad(tex, ivec2(iclamp(xy.x, 0, n.sub(1)), iclamp(xy.y, 0, n.sub(1))), int(0)).x;
-  return select(off.or(d.lessThanEqual(z.add(bias))), float(1), float(0)) as F;
-}
-
-/** Bilinear comparison PCF with four raw loads. Returns (lit, 1), or (0, 0) for a skipped off-map tap. */
-function bilinearTap(tex: T.DepthTexture, uvTexel: T.Node<'vec2'>, size: F, z: F, bias: F): T.Node<'vec2'> {
-  const base = uvTexel.sub(0.5).floor(), f = uvTexel.sub(0.5).sub(base);
-  const i0 = ivec2(base);
-  const inside = uvTexel.x.greaterThanEqual(0).and(uvTexel.y.greaterThanEqual(0))
-    .and(uvTexel.x.lessThan(size)).and(uvTexel.y.lessThan(size));
-  const v00 = visible(tex, i0, size, z, bias), v10 = visible(tex, i0.add(ivec2(1, 0)), size, z, bias);
-  const v01 = visible(tex, i0.add(ivec2(0, 1)), size, z, bias), v11 = visible(tex, i0.add(ivec2(1, 1)), size, z, bias);
-  const lit = bilerp(v00, v10, v01, v11, f);
-  return select(inside, vec2(lit, 1), vec2(0, 0)) as T.Node<'vec2'>;
+const VOGEL_ARRAYS = new Map<number, ReturnType<typeof array>>();
+function vogelArray(n: number) {
+  let arr = VOGEL_ARRAYS.get(n);
+  if (!arr) {
+    const d = vogelDisk(n), pts: T.Node<'vec2'>[] = [];
+    for (let i = 0; i < n; i++) pts.push(vec2(d[2 * i], d[2 * i + 1]));
+    arr = array(pts);
+    VOGEL_ARRAYS.set(n, arr);
+  }
+  return arr;
 }
 
 /**
- * Raw `texture_depth_2d` PCSS for one cascade: Vogel blocker search, metric
- * penumbra and bilinear PCF. Off-map taps are skipped and the rest
- * renormalised. No blockers means lit. Uses zero sampler bindings.
+ * Raw `texture_depth_2d` PCSS for one cascade using WGSL `Loop`s (zero JS unrolling):
+ * 1. Early-out outside cascade bounds (0 depth loads).
+ * 2. Vogel blocker search + early-out unblocked lit pixels (0 PCF loads when count === 0).
+ * 3. 1-load light-space IGN-rotated Vogel disk PCF (works in both @fragment and @compute with 0 samplers).
  */
 export function pcssCascade(tex: T.DepthTexture, u: CascadeUniforms, index: number, p: V3, n: V3, keyDir: V3, smooth = false): F {
   const blockers = smooth ? 0 : PCSS_BLOCKERS[index], taps = smooth ? SMOOTH_PCF_TAPS : PCSS_TAPS[index];
-  const search = vogelDisk(8), filter = vogelDisk(taps);
+  const searchArr = vogelArray(8), filterArr = vogelArray(taps);
   return Fn(() => {
     const params = u.params[index], pitch = params.x, range = params.y, size = params.z;
+    // Materialize shared intermediates with .toVar() so WGSLNodeBuilder never re-inlines matrices or Vogel arrays.
+    const c = u.matrix[index].mul(vec4(p.add(n.mul(pitch)), 1)).xyz.toVar();
+    const z = c.z;
+    const outside = c.x.lessThan(0).or(c.x.greaterThan(1)).or(c.y.lessThan(0)).or(c.y.greaterThan(1))
+      .or(z.lessThan(0)).or(z.greaterThan(1)).or(params.w.lessThan(0.5));
+    const result = float(1).toVar();
+    const runFilter = float(0).toVar();
+    const radius = float(smooth ? 1.15 : 0.75).toVar();
+    const texel = c.xy.mul(size).toVar();
+    const m = int(size).sub(1).toVar();
     const nl = n.dot(keyDir).clamp(0, 1);
-    const bias = nl.oneMinus().mul(1.25).add(0.35).mul(pitch).clamp(0.0005, 0.025).div(range);
-    // Normal offset applied once here, one texel along the receiver normal.
-    const c = u.matrix[index].mul(vec4(p.add(n.mul(pitch)), 1)).xyz;
-    const texel = c.xy.mul(size), z = c.z;
-    const radius = float(0).toVar();
+    const bias = nl.oneMinus().mul(1.25).add(0.35).mul(pitch).clamp(0.0005, 0.025).div(range).toVar();
+    const zBias = z.add(bias).toVar();
     if (blockers > 0) {
-      const sr = float(SUN_ANGULAR_RADIUS * 25).div(pitch).clamp(2, 14);
-      const sum = float(0).toVar(), count = float(0).toVar();
-      for (let i = 0; i < blockers; i++) {
-        const q = ivec2(texel.add(vec2(search[2 * i], search[2 * i + 1]).mul(sr)).floor());
-        const m = int(size).sub(1);
+      If(outside.not(), () => {
+        const sr = float(SUN_ANGULAR_RADIUS * 25).div(pitch).clamp(2, 14).toVar();
+        const sum = float(0).toVar(), count = float(0).toVar();
+        Loop(blockers, ({ i }) => {
+          const off = searchArr.element(i) as T.Node<'vec2'>;
+          const q = ivec2(texel.add(off.mul(sr)).floor()).toVar();
+          const inside = q.x.greaterThanEqual(0).and(q.y.greaterThanEqual(0))
+            .and(q.x.lessThanEqual(m)).and(q.y.lessThanEqual(m));
+          const d = textureLoad(tex, ivec2(iclamp(q.x, 0, m), iclamp(q.y, 0, m)), int(0)).x.toVar();
+          const hit = inside.and(d.greaterThan(zBias)).toVar();
+          sum.addAssign(select(hit, d, float(0)));
+          count.addAssign(select(hit, float(1), float(0)));
+        });
+        const separation = sum.div(count.max(1)).sub(z).mul(range);
+        const penumbra = float(SUN_ANGULAR_RADIUS).mul(separation).div(pitch).clamp(0.75, 11).toVar();
+        radius.assign(penumbra);
+        // Deep umbra: every blocker tap across the search disk hit an occluder and the penumbra fits inside it.
+        const fullUmbra = count.greaterThanEqual(blockers - 0.5).and(penumbra.lessThanEqual(sr));
+        result.assign(select(fullUmbra, float(0), float(1)));
+        runFilter.assign(select(count.greaterThan(0).and(fullUmbra.not()), float(1), float(0)));
+      });
+    } else {
+      runFilter.assign(select(outside, float(0), float(1)));
+    }
+    If(runFilter.greaterThan(0.5), () => {
+      // Light-space quarter-texel IGN rotation: stage-portable (fragment + compute), world-locked, zero samplers.
+      const cell = texel.mul(4).floor().toVar();
+      const ign = cell.x.mul(0.06711056).add(cell.y.mul(0.00583715)).fract().mul(52.9829189).fract().mul(Math.PI * 2).toVar();
+      const cosA = ign.cos().toVar(), sinA = ign.sin().toVar();
+      const acc = vec2(0, 0).toVar();
+      Loop(taps, ({ i }) => {
+        const off = filterArr.element(i) as T.Node<'vec2'>;
+        const rx = cosA.mul(off.x).sub(sinA.mul(off.y));
+        const ry = sinA.mul(off.x).add(cosA.mul(off.y));
+        const q = ivec2(texel.add(vec2(rx, ry).mul(radius)).floor()).toVar();
         const inside = q.x.greaterThanEqual(0).and(q.y.greaterThanEqual(0))
           .and(q.x.lessThanEqual(m)).and(q.y.lessThanEqual(m));
         const d = textureLoad(tex, ivec2(iclamp(q.x, 0, m), iclamp(q.y, 0, m)), int(0)).x;
-        const hit = inside.and(d.greaterThan(z.add(bias)));
-        sum.addAssign(select(hit, d, float(0)));
-        count.addAssign(select(hit, float(1), float(0)));
-      }
-      const separation = sum.div(count.max(1)).sub(z).mul(range);
-      radius.assign(select(count.greaterThan(0),
-        float(SUN_ANGULAR_RADIUS).mul(separation).div(pitch).clamp(0.75, 11), float(-1)));
-    } else radius.assign(0.75);
-    const acc = vec2(0, 0).toVar();
-    for (let i = 0; i < taps; i++) {
-      acc.addAssign(bilinearTap(tex, texel.add(vec2(filter[2 * i], filter[2 * i + 1]).mul(radius.max(0))), size, z, bias));
-    }
-    const outside = c.x.lessThan(0).or(c.x.greaterThan(1)).or(c.y.lessThan(0)).or(c.y.greaterThan(1))
-      .or(z.lessThan(0)).or(z.greaterThan(1)).or(params.w.lessThan(0.5));
-    const lit = select(acc.y.greaterThan(0), acc.x.div(acc.y.max(1e-4)), float(1));
-    return select(outside.or(radius.lessThan(0)), float(1), lit);
+        const lit = select(d.lessThanEqual(zBias), float(1), float(0));
+        acc.addAssign(select(inside, vec2(lit, 1), vec2(0, 0)));
+      });
+      result.assign(select(acc.y.greaterThan(0), acc.x.div(acc.y.max(1e-4)), float(1)));
+    });
+    return result;
   })() as F;
 }
 
@@ -584,7 +607,80 @@ export function cascadeVisibility(maps: readonly T.DepthTexture[], u: CascadeUni
       });
     }
     // Past the last split (or between missing cascades) fade to terrain cover visibility.
-    return vis.add(weight.oneMinus().max(0).mul(cover(p)));
+    If(weight.lessThan(0.999), () => {
+      vis.addAssign(weight.oneMinus().max(0).mul(cover(p)));
+    });
+    return vis;
+  })() as F;
+}
+
+/**
+ * Lightweight 3-cascade foliage visibility: preserves all three cascade splits and
+ * blend bands with 4-tap IGN-rotated Vogel PCF (zero blocker search) to cut
+ * high-overdraw foliage shadow loads 5x while keeping opaque Hero/terrain on full PCSS.
+ */
+export function cascadeVisibilityFoliage(maps: readonly T.DepthTexture[], u: CascadeUniforms, p: V3, n: V3, keyDir: V3,
+                                         cover: (p: V3) => F = () => float(1) as F): F {
+  return Fn(() => {
+    const d = u.view.mul(vec4(p, 1)).z.negate();
+    const s = u.splits;
+    const near = [s.x, s.y, s.z], far = [s.y, s.z, s.w];
+    const vis = float(0).toVar(), weight = float(0).toVar();
+    for (let i = 0; i < CSM_CASCADES; i++) {
+      const f = far[i], n0 = near[i];
+      const band = f.sub(n0).mul(CSM_BLEND).max(1e-4);
+      const t = d.sub(f.sub(band)).div(band).clamp(0, 1);
+      const inSlice = (i === 0 ? d.greaterThanEqual(-1e9) : d.greaterThanEqual(n0)).and(d.lessThanEqual(f));
+      const prevBand = i > 0 ? near[i].sub(near[i - 1]).mul(CSM_BLEND).max(1e-4) : float(1);
+      const own = select(inSlice, t.oneMinus(), float(0));
+      const tail = i > 0 ? select(d.greaterThan(n0.sub(prevBand)).and(d.lessThan(n0)),
+        d.sub(n0.sub(prevBand)).div(prevBand).clamp(0, 1), float(0)) : float(0);
+      const wi = own.add(tail).mul(u.params[i].w).toVar();
+      If(wi.greaterThan(1e-4), () => {
+        vis.addAssign(pcssCascade(maps[i], u, i, p, n, keyDir, true).mul(wi));
+        weight.addAssign(wi);
+      });
+    }
+    If(weight.lessThan(0.999), () => {
+      vis.addAssign(weight.oneMinus().max(0).mul(cover(p)));
+    });
+    return vis;
+  })() as F;
+}
+
+/**
+ * Single-tap reverse-Z cascade lookup for volumetric froxel injection (921k cells/frame):
+ * picks the first active cascade covering view distance and performs 1 depth load (0 samplers).
+ */
+export function cascadeVisibilitySingleTap(maps: readonly T.DepthTexture[], u: CascadeUniforms, p: V3, single: boolean): F {
+  const sampleOne = (tex: T.DepthTexture, index: number) => Fn(() => {
+    const params = u.params[index], pitch = params.x, range = params.y, size = params.z;
+    const c = u.matrix[index].mul(vec4(p, 1)).xyz.toVar();
+    const outside = c.x.lessThan(0).or(c.x.greaterThan(1)).or(c.y.lessThan(0)).or(c.y.greaterThan(1))
+      .or(c.z.lessThan(0)).or(c.z.greaterThan(1)).or(params.w.lessThan(0.5));
+    const res = float(1).toVar();
+    If(outside.not(), () => {
+      const bias = pitch.mul(0.8).clamp(0.001, 0.03).div(range);
+      const m = int(size).sub(1).toVar();
+      const q = ivec2(c.xy.mul(size).floor()).toVar();
+      const d = textureLoad(tex, ivec2(iclamp(q.x, 0, m), iclamp(q.y, 0, m)), int(0)).x;
+      res.assign(select(d.lessThanEqual(c.z.add(bias)), float(1), float(0)));
+    });
+    return res;
+  })();
+  return Fn(() => {
+    if (single) return sampleOne(maps[0], 0);
+    const d = u.view.mul(vec4(p, 1)).z.negate();
+    const s = u.splits;
+    const out = float(1).toVar();
+    If(d.lessThanEqual(s.y).and(u.params[0].w.greaterThan(0.5)), () => {
+      out.assign(sampleOne(maps[0], 0));
+    }).ElseIf(d.lessThanEqual(s.z).and(u.params[1].w.greaterThan(0.5)), () => {
+      out.assign(sampleOne(maps[1], 1));
+    }).ElseIf(d.lessThanEqual(s.w).and(u.params[2].w.greaterThan(0.5)), () => {
+      out.assign(sampleOne(maps[2], 2));
+    });
+    return out;
   })() as F;
 }
 
