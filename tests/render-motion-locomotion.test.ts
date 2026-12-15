@@ -326,92 +326,132 @@ test('R1-1: Phase A collectSupports matches Phase B state (< 0.01 kg) across put
     layer.dispose();
   }
 
-  // 1b. Extended 600-frame bidirectional branch <-> trunk transfer (60 Hz, 15x playback, climbs ticks 2..4, rests tick 5):
-  // exact limb IDs & weights match Phase B transfer state on every frame (including idle trunk frames 426..427 and transition
-  // into reach), 100% parity between paired (Phase A+B) and update-only paths, and zero Phase A FK solves.
+  // 1b. Extended 600-frame bidirectional branch <-> trunk transfer (60 Hz, 15x playback, climbs ticks 2..4, rests tick 5)
+  // across unoffset, constant (0, -0.05, 0), and three-axis (0.15, -0.05, 0.08) branchOffset callbacks:
+  // zero cumulative drift on frames 0..10, hosted seat consistency at frame 599 (seatHost === 20), exact limb IDs & weights
+  // matching Phase B transfer state on every frame (including frame 304 and frames 426..429), 100% parity between paired
+  // (Phase A+B) and update-only paths, and zero Phase A FK solves or branchOffset reads.
   {
-    const runActor20 = (paired: boolean) => {
-      const c = makeChimp(20, { position: [1.5, 6, -6], action: 'rest', targetId: 1 });
-      const world = makeWorld([c], [tree]);
-      const scene = new THREE.Scene();
-      const layer = createCreatures({
-        scene, world, container: stubContainer(1440, 900),
-        groundHeight: () => 0,
-        treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
-        trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
-        branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
-        limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
-      }) as DebugLayer;
-      const f = baseFrame(); f.selectedId = 20; f.simRate = 15; f.playbackRate = 15;
-      const states: string[] = [];
-      let sawB2T = 0, sawT2B = 0, ecoClock = 0, ticks = 0, phaseAFk = 0;
-      for (let i = 0; i < 600; i++) {
-        ecoClock += (1 / 60) * 15;
-        while (ecoClock >= 15 - 1e-9) {
-          ecoClock = Math.max(0, ecoClock - 15); ticks++; world.tick = ticks; world.time += 15 / 3600;
-          if (ticks >= 2 && ticks < 5) { c.action = 'climb'; c.position[0] = 0.2; c.position[1] = Math.max(1.5, 6 - (ticks - 1) * 1.1); }
-          else if (ticks >= 5) { c.action = 'rest'; c.position[0] = 1.5; c.position[1] = 6; }
-        }
-        f.elapsed = (i + 1) / 60;
-        f.subTick = ecoClock / 15;
-        const loads = paired ? (() => {
-          const pre = layer.debug.anim!(20);
-          const s0 = pre ? pre.fk.solves[0] + pre.fk.solves[1] + pre.fk.solves[2] : 0;
-          const out = layer.collectSupports(f);
-          const mid = layer.debug.anim!(20);
-          const s1 = mid ? mid.fk.solves[0] + mid.fk.solves[1] + mid.fk.solves[2] : 0;
-          phaseAFk += s1 - s0;
-          return out;
-        })() : null;
-        layer.update(f);
-        const a = layer.debug.anim!(20)!;
-        const tr = a.transfer;
-        states.push(`${tr.phase}:${tr.support}:${tr.from}:${tr.to}:${tr.elapsed.toFixed(6)}`);
-        if (paired && loads) {
-          const kg = massKg(a.morph);
-          let wSum = 0, trunkW = 0, branchW = 0, trunkKg = 0, branchKg = 0, rows20 = 0;
-          for (let r = 0; r < loads.count; r++) {
-            if (loads.ids[r * LOAD_IDS] !== 20) continue;
-            rows20++;
-            const limb: number = loads.ids[r * LOAD_IDS + 2];
-            const rKg = loads.values[r * LOAD_VALUES + 1], rW = loads.values[r * LOAD_VALUES + 3];
-            assert.ok(limb === 0 || limb === 3, `f=${i}: unexpected limb ${limb}`);
-            if (limb === 0) { trunkW += rW; trunkKg += rKg; } else { branchW += rW; branchKg += rKg; }
-            wSum += rW;
+    const offsetCases = [
+      { label: 'unoffset', off: null as readonly [number, number, number] | null, expectY: 6.16 },
+      { label: 'const(0,-0.05,0)', off: [0, -0.05, 0] as const, expectY: 6.11 },
+      { label: '3axis(0.15,-0.05,0.08)', off: [0.15, -0.05, 0.08] as const, expectY: 6.11 },
+    ];
+    for (const oc of offsetCases) {
+      const runActor20 = (paired: boolean) => {
+        const c = makeChimp(20, { position: [1.5, 6, -6], action: 'rest', targetId: 1 });
+        const world = makeWorld([c], [tree]);
+        const scene = new THREE.Scene();
+        let inPhaseA = false, phaseAOffsetCalls = 0;
+        const layer = createCreatures({
+          scene, world, container: stubContainer(1440, 900),
+          groundHeight: () => 0,
+          treeAnchor(_id, out) { out.set(0, 11, -6); return true; },
+          trunkAt(_id, y, out) { out.set(0, y, -6, 0.35); return true; },
+          branchAnchor(_id, _seed, top, axisRadius, center) { center?.set(1.5, 6, -6); top.set(1.5, 6.2, -6); axisRadius?.set(1, 0, 0, 0.12); return true; },
+          limbInfo(_id, _seed, out) { out.ax = 0; out.ay = 6; out.az = -6; out.radius = 0.12; out.bx = 3; out.by = 6; out.bz = -6; out.lobeRadius = 0.2; out.u = 0.5; out.tipRadius = 0.05; out.objSlot = 0; out.limbIndex = 3; return true; },
+          branchOffset: oc.off ? (_tree, _seed, out) => {
+            if (inPhaseA) phaseAOffsetCalls++;
+            out.set(oc.off![0], oc.off![1], oc.off![2]);
+            return true;
+          } : undefined,
+        }) as DebugLayer;
+        const f = baseFrame(); f.selectedId = 20; f.simRate = 15; f.playbackRate = 15;
+        const states: string[] = [];
+        const xs = new Float64Array(600), ys = new Float64Array(600), zs = new Float64Array(600), topYs = new Float64Array(600);
+        const hosts = new Int32Array(600);
+        let sawB2T = 0, sawT2B = 0, ecoClock = 0, ticks = 0, phaseAFk = 0;
+        for (let i = 0; i < 600; i++) {
+          ecoClock += (1 / 60) * 15;
+          while (ecoClock >= 15 - 1e-9) {
+            ecoClock = Math.max(0, ecoClock - 15); ticks++; world.tick = ticks; world.time += 15 / 3600;
+            if (ticks >= 2 && ticks < 5) { c.action = 'climb'; c.position[0] = 0.2; c.position[1] = Math.max(1.5, 6 - (ticks - 1) * 1.1); }
+            else if (ticks >= 5) { c.action = 'rest'; c.position[0] = 1.5; c.position[1] = 6; }
           }
-          if (tr.phase === 'idle') {
-            if (tr.support === 'trunk') {
-              assert.equal(rows20, 1, `f=${i}: idle trunk publishes 1 row`);
-              assert.ok(Math.abs(trunkW - 1) < 1e-4 && branchW === 0, `f=${i}: idle trunk weight (${trunkW}, ${branchW})`);
-              assert.ok(Math.abs(trunkKg - kg) < 0.01 && branchKg === 0, `f=${i}: idle trunk kg (${trunkKg} vs ${kg})`);
-            } else if (tr.support === 'branch') {
-              assert.equal(rows20, 1, `f=${i}: idle branch publishes 1 row`);
-              assert.ok(Math.abs(branchW - 1) < 1e-4 && trunkW === 0, `f=${i}: idle branch weight (${trunkW}, ${branchW})`);
-              assert.ok(Math.abs(branchKg - kg) < 0.01 && trunkKg === 0, `f=${i}: idle branch kg (${branchKg} vs ${kg})`);
+          f.elapsed = (i + 1) / 60;
+          f.subTick = ecoClock / 15;
+          const loads = paired ? (() => {
+            const pre = layer.debug.anim!(20);
+            const s0 = pre ? pre.fk.solves[0] + pre.fk.solves[1] + pre.fk.solves[2] : 0;
+            inPhaseA = true;
+            const out = layer.collectSupports(f);
+            inPhaseA = false;
+            const mid = layer.debug.anim!(20);
+            const s1 = mid ? mid.fk.solves[0] + mid.fk.solves[1] + mid.fk.solves[2] : 0;
+            phaseAFk += s1 - s0;
+            return out;
+          })() : null;
+          layer.update(f);
+          const a = layer.debug.anim!(20)!;
+          const tr = a.transfer;
+          states.push(`${tr.phase}:${tr.support}:${tr.from}:${tr.to}:${tr.elapsed.toFixed(6)}`);
+          xs[i] = a.bx; ys[i] = a.by; zs[i] = a.bz; topYs[i] = a.branch.top.y; hosts[i] = a.cr.seatHost;
+          if (paired && loads) {
+            const kg = massKg(a.morph);
+            let wSum = 0, trunkW = 0, branchW = 0, trunkKg = 0, branchKg = 0, rows20 = 0;
+            for (let r = 0; r < loads.count; r++) {
+              if (loads.ids[r * LOAD_IDS] !== 20) continue;
+              rows20++;
+              const limb: number = loads.ids[r * LOAD_IDS + 2];
+              const rKg = loads.values[r * LOAD_VALUES + 1], rW = loads.values[r * LOAD_VALUES + 3];
+              assert.ok(limb === 0 || limb === 3, `${oc.label} f=${i}: unexpected limb ${limb}`);
+              if (limb === 0) { trunkW += rW; trunkKg += rKg; } else { branchW += rW; branchKg += rKg; }
+              wSum += rW;
             }
-          } else {
-            const uTr = tr.duration > 1e-4 ? Math.min(1, Math.max(0, tr.elapsed / tr.duration)) : 1;
-            const wTo = uTr * uTr * (3 - 2 * uTr), wFrom = 1 - wTo;
-            const expTrunkW = tr.from === 'trunk' ? wFrom : tr.to === 'trunk' ? wTo : 0;
-            const expBranchW = tr.from === 'branch' ? wFrom : tr.to === 'branch' ? wTo : 0;
-            assert.ok(Math.abs(wSum - 1) < 1e-4, `f=${i}: transfer weights sum to 1 (got ${wSum})`);
-            assert.ok(Math.abs(trunkW - expTrunkW) < 1e-4 && Math.abs(branchW - expBranchW) < 1e-4,
-              `f=${i}: split weights (${trunkW.toFixed(4)}, ${branchW.toFixed(4)}) vs expected (${expTrunkW.toFixed(4)}, ${expBranchW.toFixed(4)})`);
-            assert.ok(Math.abs(trunkKg + branchKg - kg) < 0.01, `f=${i}: mass conserved (${(trunkKg + branchKg).toFixed(3)} vs ${kg.toFixed(3)})`);
-            if (trunkW > 0 && branchW > 0) { if (tr.from === 'branch') sawB2T++; else sawT2B++; }
+            if (tr.phase === 'idle') {
+              if (tr.support === 'trunk') {
+                assert.equal(rows20, 1, `${oc.label} f=${i}: idle trunk publishes 1 row`);
+                assert.ok(Math.abs(trunkW - 1) < 1e-4 && branchW === 0, `${oc.label} f=${i}: idle trunk weight (${trunkW}, ${branchW})`);
+                assert.ok(Math.abs(trunkKg - kg) < 0.01 && branchKg === 0, `${oc.label} f=${i}: idle trunk kg (${trunkKg} vs ${kg})`);
+              } else if (tr.support === 'branch') {
+                assert.equal(rows20, 1, `${oc.label} f=${i}: idle branch publishes 1 row`);
+                assert.ok(Math.abs(branchW - 1) < 1e-4 && trunkW === 0, `${oc.label} f=${i}: idle branch weight (${trunkW}, ${branchW})`);
+                assert.ok(Math.abs(branchKg - kg) < 0.01 && trunkKg === 0, `${oc.label} f=${i}: idle branch kg (${branchKg} vs ${kg})`);
+              }
+            } else {
+              const uTr = tr.duration > 1e-4 ? Math.min(1, Math.max(0, tr.elapsed / tr.duration)) : 1;
+              const wTo = uTr * uTr * (3 - 2 * uTr), wFrom = 1 - wTo;
+              const expTrunkW = tr.from === 'trunk' ? wFrom : tr.to === 'trunk' ? wTo : 0;
+              const expBranchW = tr.from === 'branch' ? wFrom : tr.to === 'branch' ? wTo : 0;
+              assert.ok(Math.abs(wSum - 1) < 1e-4, `${oc.label} f=${i}: transfer weights sum to 1 (got ${wSum})`);
+              assert.ok(Math.abs(trunkW - expTrunkW) < 1e-4 && Math.abs(branchW - expBranchW) < 1e-4,
+                `${oc.label} f=${i}: split weights (${trunkW.toFixed(4)}, ${branchW.toFixed(4)}) vs expected (${expTrunkW.toFixed(4)}, ${expBranchW.toFixed(4)})`);
+              assert.ok(Math.abs(trunkKg + branchKg - kg) < 0.01, `${oc.label} f=${i}: mass conserved (${(trunkKg + branchKg).toFixed(3)} vs ${kg.toFixed(3)})`);
+              if (trunkW > 0 && branchW > 0) { if (tr.from === 'branch') sawB2T++; else sawT2B++; }
+            }
           }
         }
+        layer.dispose();
+        return { states, xs, ys, zs, topYs, hosts, sawB2T, sawT2B, phaseAFk, phaseAOffsetCalls };
+      };
+      const paired = runActor20(true);
+      const updOnly = runActor20(false);
+      assert.equal(paired.phaseAFk, 0, `${oc.label}: Phase A ran ${paired.phaseAFk} FK solves (must be 0)`);
+      assert.equal(paired.phaseAOffsetCalls, 0, `${oc.label}: Phase A called branchOffset ${paired.phaseAOffsetCalls} times (must be 0)`);
+      assert.ok(paired.sawB2T >= 20, `${oc.label}: branch -> trunk split across ${paired.sawB2T} frames`);
+      assert.ok(paired.sawT2B >= 20, `${oc.label}: trunk -> branch split across ${paired.sawT2B} frames`);
+      // Stationary frames 0..10: zero cumulative drift on body Y and branch top Y.
+      for (let i = 0; i <= 10; i++) {
+        assert.ok(Math.abs(paired.ys[i] - oc.expectY) < 1e-6, `${oc.label} f=${i}: paired body Y ${paired.ys[i]} !== ${oc.expectY}`);
+        assert.ok(Math.abs(updOnly.ys[i] - oc.expectY) < 1e-6, `${oc.label} f=${i}: update-only body Y ${updOnly.ys[i]} !== ${oc.expectY}`);
+        assert.ok(Math.abs(paired.topYs[i] - oc.expectY) < 1e-6, `${oc.label} f=${i}: branch top Y ${paired.topYs[i]} !== ${oc.expectY}`);
       }
-      layer.dispose();
-      return { states, sawB2T, sawT2B, phaseAFk };
-    };
-    const paired = runActor20(true);
-    const updOnly = runActor20(false);
-    assert.equal(paired.phaseAFk, 0, `Phase A ran ${paired.phaseAFk} FK solves (must be 0)`);
-    assert.ok(paired.sawB2T >= 20, `branch -> trunk split across ${paired.sawB2T} frames`);
-    assert.ok(paired.sawT2B >= 20, `trunk -> branch split across ${paired.sawT2B} frames`);
-    for (let i = 0; i < 600; i++) {
-      assert.equal(paired.states[i], updOnly.states[i], `f=${i}: paired vs update-only transfer parity`);
+      // Hosted seat (frame 599, seatHost === 20): offset applied consistently on both paths.
+      assert.equal(paired.hosts[599], 20, `${oc.label} f=599: actor 20 hosts its own lying bough`);
+      assert.ok(Math.abs(paired.ys[599] - oc.expectY) < 1e-6, `${oc.label} f=599: paired hosted Y ${paired.ys[599]} !== ${oc.expectY}`);
+      assert.ok(Math.abs(updOnly.ys[599] - oc.expectY) < 1e-6, `${oc.label} f=599: update-only hosted Y ${updOnly.ys[599]} !== ${oc.expectY}`);
+      // Key transfer checkpoints (frame 304 idle branch; frames 426..427 idle trunk; frame 428..429 trunk -> branch reach).
+      assert.equal(paired.states[304], 'idle:branch:branch:branch:0.000000', `${oc.label} f=304: idle on branch`);
+      assert.equal(paired.states[426], 'idle:trunk:trunk:trunk:0.000000', `${oc.label} f=426: idle on trunk`);
+      assert.equal(paired.states[427], 'idle:trunk:trunk:trunk:0.000000', `${oc.label} f=427: idle on trunk`);
+      assert.ok(paired.states[428].startsWith('reach:branch:trunk:branch:'), `${oc.label} f=428: enters trunk->branch reach`);
+      assert.ok(paired.states[429].startsWith('reach:branch:trunk:branch:'), `${oc.label} f=429: stays in trunk->branch reach`);
+      // Exact 600-frame parity between paired Phase A+B and update-only across transfer state and rendered body position.
+      for (let i = 0; i < 600; i++) {
+        assert.equal(paired.states[i], updOnly.states[i], `${oc.label} f=${i}: paired vs update-only transfer parity`);
+        assert.ok(Math.abs(paired.xs[i] - updOnly.xs[i]) < 1e-9 && Math.abs(paired.ys[i] - updOnly.ys[i]) < 1e-9 && Math.abs(paired.zs[i] - updOnly.zs[i]) < 1e-9,
+          `${oc.label} f=${i}: paired vs update-only body XYZ parity`);
+      }
     }
   }
 });
