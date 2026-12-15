@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import {
-  cameraPosition, dFdx, dFdy, float, instancedBufferAttribute, interleavedGradientNoise, mix,
-  positionGeometry, screenCoordinate, smoothstep, texture, varying, vec2, vec3, vec4, wgslFn,
+  cameraPosition, dFdx, dFdy, float, Fn, instancedBufferAttribute, interleavedGradientNoise, mat3, mix,
+  positionGeometry, property, screenCoordinate, smoothstep, texture, varying, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import type { LightBridge } from './env-passes';
 import { tslSafeSurfaceNormal } from './tsl-specular-aa';
@@ -518,81 +518,93 @@ export function crownImpostorNodes(o: { light: LightBridge; maps: ImpostorMaps; 
   const w2 = flat1(blend.mul(vec4(0, 0, 1, 0)).x);
   const oLocal = flat3(col(2).xyz), pLocal = varying(col(1).xyz) as unknown as V3;
   const fLayer = flat1(layer), fYaw = flat1(yaw), fRadius = flat1(radius), fCenter = flat3(center);
-  const r = tslSafeSurfaceNormal(pLocal.sub(oLocal),vec3(0,0,-1));
-  const cells: V2[] = [frames01.xy, frames01.zw, frames2w.xy];
-  const weights: F[] = [frames2w.z, frames2w.w, w2];
-  const tile = maps.tile, guard = maps.guard, inner = (tile - 2 * guard) / tile;
-  const toTile = (img: V2) => img.clamp(0, 1).mul(inner).add(guard / tile);
-  // One gradient for every fetch: view 0's projection is smooth across the
-  // quad, while per-view UVs jump between views and would pick wrong mips.
-  const uv0 = frameUVFn({ o: oLocal, r, cell: cells[0], h: float(0) }) as unknown as V4;
-  const atlas0 = cells[0].add(toTile(uv0.xy)).div(G);
-  const gx = dFdx(atlas0), gy = dFdy(atlas0);
-  // Half-texel limit of the coarsest level a trilinear fetch at this LOD
-  // touches, in base texels, never inside the dilated guard.
-  const rho = gx.length().max(gy.length()).mul(maps.size);
-  const margin = rho.max(1e-6).log2().clamp(0, maps.mips - 1).ceil().exp2().mul(0.5).max(guard).div(tile);
-  const toAtlas = (cell: V2, img: V2) => cell.add(toTile(img).clamp(margin, margin.oneMinus())).div(G);
-  const fetch = (map: T.Texture, uv: V2) => texture(map, uv).depth(fLayer).grad(gx, gy) as unknown as V4;
-  const albedoCoverage: V4[] = [], normalDepth: V4[] = [], heights: F[] = [], projection: F[] = [];
-  const validHeight = (h: F) => h.greaterThanEqual(MIN_DECODED_HEIGHT).and(h.lessThanEqual(MAX_DECODED_HEIGHT));
-  for (let k = 0; k < 3; k++) {
-    const first = k === 0 ? uv0 : frameUVFn({ o: oLocal, r, cell: cells[k], h: float(0) }) as unknown as V4;
-    const h = fetch(maps.normalDepth, toAtlas(cells[k], first.xy)).z.mul(-2).add(1);
-    const second = frameUVFn({ o: oLocal, r, cell: cells[k], h: validHeight(h).select(h,float(0)) }) as unknown as V4;
-    const atlas = toAtlas(cells[k], second.xy);
-    albedoCoverage.push(fetch(maps.albedoCoverage, atlas));
-    const n = fetch(maps.normalDepth, atlas);
-    normalDepth.push(n);
-    // An invalid parallax tap cannot become a hit at a different depth.
-    heights.push(validHeight(h).select(n.z.mul(-2).add(1),float(INACTIVE_HEIGHT)));
-    projection.push(weights[k].mul(second.z).mul(second.w));
-  }
-  // Keep cutout coverage tied to projection. Transparent texels carry
-  // dilated ND data but cannot occlude or contribute to the shaded hit.
-  const projected = vec3(projection[0], projection[1], projection[2]);
-  const validity = projected.mul(vec3(albedoCoverage[0].w, albedoCoverage[1].w, albedoCoverage[2].w));
-  const sumComponents = vec3(1);
-  const hitSum = validity.dot(sumComponents);
-  const coverage = hitSum.div(projected.dot(sumComponents).max(MIN_WEIGHT_SUM));
-  const coherentWeights = depthWeightsFn({ heights: vec3(heights[0], heights[1], heights[2]), validity }) as unknown as V3;
-  const blendWeights = [coherentWeights.x, coherentWeights.y, coherentWeights.z];
-  const wSum = coherentWeights.dot(sumComponents);
-  let aoSum: F = float(0), hSum: F = float(0);
-  let albedo: V3 = vec3(0, 0, 0), normal: V3 = vec3(0, 0, 0);
-  for (let k = 0; k < 3; k++) {
-    const a = albedoCoverage[k], n = normalDepth[k], w = blendWeights[k];
-    albedo = albedo.add(a.xyz.mul(w));
-    normal = normal.add((octDecodeFn({ e: n.xy }) as unknown as V3).mul(w));
-    aoSum = aoSum.add(n.w.mul(w));
-    const h = heights[k];
-    const usableHeight = w.greaterThan(0).and(validHeight(h));
-    hSum = hSum.add(usableHeight.select(h, float(0)).mul(w));
-  }
-  const inv = float(1).div(wSum.max(MIN_WEIGHT_SUM));
-  const ao = aoSum.mul(inv), height = hSum.mul(inv);
-  const fruitMask = smoothstep(0.55, 0.85, height.mul(0.5).add(0.5)).mul(tint.w);
-  const base = mix(albedo.mul(inv), varying(tint.xyz) as unknown as V3, fruitMask);
-  // Rejected views can leave a zero sum: guard before normalizing so no fragment carries NaN.
-  const nWorld = rotateYFn({ v: tslSafeSurfaceNormal(normal), yaw: fYaw }) as unknown as V3;
-  // Surface point along the ray at the blended front height, back in world metres.
-  const toViewer = oLocal.normalize();
-  const tSurf = height.sub(oLocal.dot(toViewer)).div(r.dot(toViewer).min(-0.02));
-  const local = oLocal.add(r.mul(tSurf.max(0)));
-  const pWorld = fCenter.add((rotateYFn({ v: local, yaw: fYaw }) as unknown as V3).mul(fRadius));
-  const nl = nWorld.dot(light.keyDir);
-  const vis = light.keyVisibility(pWorld, nWorld);
-  const backShare = CROWN_BACK_SHARE * (1 - CROWN_THICKNESS);
-  const direct = light.keyRadiance.mul(vis);
-  const front = direct.mul(nl.max(0)).mul(1 - backShare);
-  const back = direct.mul(nl.negate().max(0)).mul(backShare).mul(vec3(...CROWN_BACK_TINT));
-  const indirect = light.irradiance(pWorld, nWorld).mul(ao);
-  const lit = base.mul(1 / Math.PI).mul(front.add(back).add(indirect));
-  const air = light.air(pWorld);
-  const color = lit.mul(air.w.oneMinus()).add(air.xyz);
-  const dither = interleavedGradientNoise(screenCoordinate.xy);
-  const keep = coverage.greaterThanEqual(COVERAGE_CUTOFF).and(wSum.greaterThan(MIN_HIT_SUM)).and(dither.lessThan(flat1(fade)));
-  return { position: world, color, coverage, normal: nWorld, weight: wSum, opacity: keep.select(float(1), float(0)) };
+  // The E2 bridge walks the irradiance expression to track live SH textures.
+  // Pass only the local variables to it. Their assignments are emitted before
+  // lighting, after all gradient-dependent samples and hit reconstruction.
+  const hitPosition = property('vec3'), hitNormal = property('vec3');
+  const irradiance = light.irradiance(hitPosition, hitNormal);
+  const shaded = Fn(() => {
+    const r = tslSafeSurfaceNormal(pLocal.sub(oLocal),vec3(0,0,-1));
+    const cells: V2[] = [frames01.xy, frames01.zw, frames2w.xy];
+    const weights: F[] = [frames2w.z, frames2w.w, w2];
+    const tile = maps.tile, guard = maps.guard, inner = (tile - 2 * guard) / tile;
+    const toTile = (img: V2) => img.clamp(0, 1).mul(inner).add(guard / tile);
+    // One gradient for every fetch: view 0's projection is smooth across the
+    // quad, while per-view UVs jump between views and would pick wrong mips.
+    const uv0 = frameUVFn({ o: oLocal, r, cell: cells[0], h: float(0) }) as unknown as V4;
+    const atlas0 = cells[0].add(toTile(uv0.xy)).div(G);
+    const gx = dFdx(atlas0).toVar(), gy = dFdy(atlas0).toVar();
+    // Half-texel limit of the coarsest level a trilinear fetch at this LOD
+    // touches, in base texels, never inside the dilated guard.
+    const rho = gx.length().max(gy.length()).mul(maps.size);
+    const margin = rho.max(1e-6).log2().clamp(0, maps.mips - 1).ceil().exp2().mul(0.5).max(guard).div(tile);
+    const toAtlas = (cell: V2, img: V2) => cell.add(toTile(img).clamp(margin, margin.oneMinus())).div(G);
+    const fetch = (map: T.Texture, uv: V2) => texture(map, uv).depth(fLayer).grad(gx, gy) as unknown as V4;
+    const albedoCoverage: V4[] = [], normalDepth: V4[] = [], heights: F[] = [], projection: F[] = [];
+    const validHeight = (h: F) => h.greaterThanEqual(MIN_DECODED_HEIGHT).and(h.lessThanEqual(MAX_DECODED_HEIGHT));
+    for (let k = 0; k < 3; k++) {
+      const first = k === 0 ? uv0 : frameUVFn({ o: oLocal, r, cell: cells[k], h: float(0) }) as unknown as V4;
+      const h = fetch(maps.normalDepth, toAtlas(cells[k], first.xy)).toVar().z.mul(-2).add(1).toVar();
+      const second = frameUVFn({ o: oLocal, r, cell: cells[k], h: validHeight(h).select(h,float(0)) }) as unknown as V4;
+      const atlas = toAtlas(cells[k], second.xy).toVar();
+      albedoCoverage.push(fetch(maps.albedoCoverage, atlas).toVar());
+      const n = fetch(maps.normalDepth, atlas).toVar();
+      normalDepth.push(n);
+      // An invalid parallax tap cannot become a hit at a different depth.
+      heights.push(validHeight(h).select(n.z.mul(-2).add(1),float(INACTIVE_HEIGHT)).toVar());
+      projection.push(weights[k].mul(second.z).mul(second.w));
+    }
+    // Keep cutout coverage tied to projection. Transparent texels carry
+    // dilated ND data but cannot occlude or contribute to the shaded hit.
+    const projected = vec3(projection[0], projection[1], projection[2]);
+    const validity = projected.mul(vec3(albedoCoverage[0].w, albedoCoverage[1].w, albedoCoverage[2].w));
+    const sumComponents = vec3(1);
+    const hitSum = validity.dot(sumComponents);
+    const coverage = hitSum.div(projected.dot(sumComponents).max(MIN_WEIGHT_SUM));
+    const coherentWeights = depthWeightsFn({ heights: vec3(heights[0], heights[1], heights[2]), validity }) as unknown as V3;
+    const blendWeights = [coherentWeights.x, coherentWeights.y, coherentWeights.z];
+    const wSum = coherentWeights.dot(sumComponents);
+    let aoSum: F = float(0), hSum: F = float(0);
+    let albedo: V3 = vec3(0, 0, 0), normal: V3 = vec3(0, 0, 0);
+    for (let k = 0; k < 3; k++) {
+      const a = albedoCoverage[k], n = normalDepth[k], w = blendWeights[k];
+      albedo = albedo.add(a.xyz.mul(w));
+      normal = normal.add((octDecodeFn({ e: n.xy }) as unknown as V3).mul(w));
+      aoSum = aoSum.add(n.w.mul(w));
+      const h = heights[k];
+      const usableHeight = w.greaterThan(0).and(validHeight(h));
+      hSum = hSum.add(usableHeight.select(h, float(0)).mul(w));
+    }
+    const inv = float(1).div(wSum.max(MIN_WEIGHT_SUM));
+    const ao = aoSum.mul(inv), height = hSum.mul(inv);
+    const fruitMask = smoothstep(0.55, 0.85, height.mul(0.5).add(0.5)).mul(tint.w);
+    const base = mix(albedo.mul(inv), varying(tint.xyz) as unknown as V3, fruitMask);
+    // Rejected views can leave a zero sum: guard before normalizing so no fragment carries NaN.
+    hitNormal.assign(rotateYFn({ v: tslSafeSurfaceNormal(normal), yaw: fYaw }) as unknown as V3);
+    // Surface point along the ray at the blended front height, back in world metres.
+    const toViewer = oLocal.normalize();
+    const tSurf = height.sub(oLocal.dot(toViewer)).div(r.dot(toViewer).min(-0.02));
+    const local = oLocal.add(r.mul(tSurf.max(0)));
+    hitPosition.assign(fCenter.add((rotateYFn({ v: local, yaw: fYaw }) as unknown as V3).mul(fRadius)));
+    const nl = hitNormal.dot(light.keyDir);
+    const vis = light.keyVisibility(hitPosition, hitNormal);
+    const backShare = CROWN_BACK_SHARE * (1 - CROWN_THICKNESS);
+    const direct = light.keyRadiance.mul(vis);
+    const front = direct.mul(nl.max(0)).mul(1 - backShare);
+    const back = direct.mul(nl.negate().max(0)).mul(backShare).mul(vec3(...CROWN_BACK_TINT));
+    const indirect = irradiance.mul(ao);
+    const lit = base.mul(1 / Math.PI).mul(front.add(back).add(indirect));
+    const air = light.air(hitPosition);
+    const color = lit.mul(air.w.oneMinus()).add(air.xyz);
+    const dither = interleavedGradientNoise(screenCoordinate.xy);
+    const keep = coverage.greaterThanEqual(COVERAGE_CUTOFF).and(wSum.greaterThan(MIN_HIT_SUM)).and(dither.lessThan(flat1(fade)));
+    return mat3(color,hitNormal,vec3(coverage,wSum,keep.select(float(1),float(0))));
+  })();
+  const result = shaded.mul(vec3(0,0,1));
+  return {
+    position: world, color: shaded.mul(vec3(1,0,0)), normal: shaded.mul(vec3(0,1,0)),
+    coverage: result.x, weight: result.y, opacity: result.z,
+  };
 }
 
 export function createCrownImpostors(options: CrownImpostorOptions): CrownImpostors {

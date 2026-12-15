@@ -108,6 +108,11 @@ function instanceTransform(mesh: T.InstancedMesh) {
   return storage(a, 'mat4', Math.max(1,a.count)).toReadOnly().element(instanceIndex);
 }
 
+// Keep the Wave 3 placement dependencies with the deformation code.
+import { vegetationTier } from '../env/vegetation';
+import { treeWindOffset, windAtTrunk } from './impostors';
+import { tslGrassBend } from './tsl-wind-bend';
+
 const deform = wgslFn(`
 fn envDeform(rows: texture_2d<f32>, p: vec3f, seed: vec2f, flex: f32, gust: f32,
              bendK: f32, slot: f32, part: f32, row: i32) -> vec3f {
@@ -336,13 +341,28 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
       plantScale=plantScale.mul(weight);
       p=mix(root,p,weight);
     }
+    const anchor = g.hasAttribute('aWindAnchor') ? attribute('aWindAnchor','vec4') : null;
+    const state = textureLoad(history.map,ivec2(40,row));
+    if (anchor) {
+      const wind = { direction: state.xy, strength: state.z };
+      if (o.wind === 'plant') {
+        const sway = windAtTrunk(anchor.xz,state.w,wind);
+        const h = p.y.sub(anchor.y).clamp(0,anchor.w);
+        const angle = sway.length().mul(h.div(anchor.w.max(.01))).mul(Math.PI / 2);
+        p = p.add(tslGrassBend(h,sway,angle,vec3(0,1,0)).offset);
+      } else {
+        const height = o.wind === 'crown' ? crown.y : p.y;
+        p = p.add(treeWindOffset(height,anchor,state.w,wind).mul(anchor.w.greaterThan(0).select(1,0)));
+      }
+    }
     if (o.wind && o.wind !== 'none') {
-      const state = textureLoad(history.map,ivec2(40,row)), seed = o.wind === 'crown' ? crown.xz : root.xz;
+      const seed = o.wind === 'crown' ? crown.xz : root.xz;
       const gustUV = seed.mul(.0065).sub(state.xy.mul(state.w).mul(state.z.mul(.03).add(.012)));
       const gust = smoothstep(.35,.8,texture(u.uNoise.value,gustUV).level(float(0)).b).add(.3);
       const flex = o.wind === 'crown' ? p.y.sub(crown.y).div(radius.mul(2.4)).add(.5).clamp(.2,1).mul(.7)
         : o.wind === 'plant' ? positionGeometry.y.div(o.plantHeight ?? 1).clamp().mul(.55) : p.y.mul(.02).clamp(0,.3).mul(.25);
-      const moved = deform(texture(history.map),p,seed,flex,gust,o.wind === 'plant' ? flex.pow(2).mul(2.2) : p.y.div(25).clamp().pow(2),
+      const bend = anchor ? float(0) : o.wind === 'plant' ? flex.pow(2).mul(2.2) : p.y.div(25).clamp().pow(2);
+      const moved = deform(texture(history.map),p,seed,flex,gust,bend,
         o.feed ? feedSlot : float(-1),float(o.bend ? 1 : 0), TSLInt(row)) as V3;
       p = blade ? mix(p,moved,plantScale) : moved;
     }
@@ -355,12 +375,13 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
     }
     return p;
   };
+  if (vegetationTier.has(mesh)) vegetationTier.set(mesh,() => history.light?.smooth() ?? false);
   const position = Fn(() => {
     const local = sweep ? sweepNode(sweep,matrix,decodedUV,decodedNormal)
       : blade ? matrix.mul(vec4(blade.xyz,1)).xyz : positionLocal;
     const world = modelWorldMatrix.mul(vec4(local,1)).xyz;
     if (!shadow) prev.assign(placement(world,1));
-    if (!o.wind && !o.nearField && !o.keep && o.fade !== 'crown' && o.fade !== 'shrink') return local;
+    if (!g.hasAttribute('aWindAnchor') && !o.wind && !o.nearField && !o.keep && o.fade !== 'crown' && o.fade !== 'shrink') return local;
     return modelWorldMatrixInverse.mul(vec4(placement(world,0),1)).xyz;
   })();
   return { position, prev, axial, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };

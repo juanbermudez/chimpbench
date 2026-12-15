@@ -2,7 +2,7 @@ import { casterSources } from './cells';
 import { MAX_VINES, MAX_FRUIT_DROPS, type DynamicsQueries, type WoodQueries, type VineAnchors, type FruitEvents } from './env-contract';
 import * as THREE from 'three';
 import { EnvironmentNode, MeshStandardNodeMaterial, type LightsNode, type Node, type NodeBuilder } from 'three/webgpu';
-import { Fn, attribute, mix, modelWorldMatrix, modelWorldMatrixInverse, uniform, vec3, vec4 } from 'three/tsl';
+import { Fn, mix, uniform } from 'three/tsl';
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { simplex2d } from 'math/noise';
 import type { Quality, Tree, World } from '../../types';
@@ -17,8 +17,8 @@ import { cellOf, compact, type CulledKind, type Culler } from './cells';
 import { FIELD_TILE, runSteps, tileRange, tileSeed } from './field';
 import { ORTHO_FAR_ENTER, ORTHO_FAR_EXIT, farStrategyView } from './output';
 import { FRUIT_COLOURS, FRUIT_COLOUR_DEFAULT, CLUSTER_MAX_SCALE_PERSPECTIVE, CLUSTER_MAX_SCALE_STRATEGY, CLUSTER_MIN_PX_PERSPECTIVE, CLUSTER_MIN_PX_STRATEGY, CLUSTER_RADIUS, CLUSTER_SCALE_PERSPECTIVE, CLUSTER_SCALE_STRATEGY, LOWER_SLOT_SHARE, TINT_PERSPECTIVE, TINT_STRATEGY, clusterColour, clusterLevel, clusterSize, clusterSlots, cropShare, crownTintByte, fruitColour, hexBytes, legacySlots, fallenUnit, treeById, tintColour, toHex } from './fruit';
-import { treeWindOffset, windAtTrunk, type TreeWind, type TreeWindAnchor } from '../webgpu/impostors';
-import { GRASS_REACH, TREE_REACH, TREE_REACH_BASE, tslGrassBend } from '../webgpu/tsl-wind-bend';
+import type { TreeWind, TreeWindAnchor } from '../webgpu/impostors';
+import { GRASS_REACH, TREE_REACH, TREE_REACH_BASE } from '../webgpu/tsl-wind-bend';
 
 // Multi-tier Kibale forest: emergent and canopy crowns built from lit,
 // alpha-to-coverage leaf cards, buttressed trunks, lianas and aerial fig
@@ -48,13 +48,14 @@ export function vegetationWind(u: SharedUniforms): TreeWind & { time: Node<'floa
 }
 
 /** Keep the scene's hemispherical environment lobe without a CubeUV sampler. */
-function bindHemisphereEnvironment(material: MeshStandardNodeMaterial) {
+function bindHemisphereEnvironment(material: MeshStandardNodeMaterial, smooth: () => boolean) {
   const setup = material.setupEnvironment.bind(material);
   material.setupEnvironment = builder => {
+    const original = setup(builder);
+    if (!smooth() || !original) return original;
     const { lightsNode } = builder as unknown as { lightsNode?: LightsNode };
     const hemi = lightsNode?.getLights().find(o => o instanceof THREE.HemisphereLight);
-    const original = setup(builder);
-    if (!hemi || !original) return original;
+    if (!hemi) return original;
     const strength = uniform(hemi.intensity).onRenderUpdate(() => hemi.intensity);
     const sky = uniform(hemi.color), floor = uniform(hemi.groundColor);
     const env = Fn((_: [], envBuilder: NodeBuilder) => {
@@ -65,11 +66,11 @@ function bindHemisphereEnvironment(material: MeshStandardNodeMaterial) {
   };
 }
 
-// Surface installation and prepass swaps assign the mesh material after the
-// vegetation has been built. Decorate the installed colour and caster nodes
-// at assignment so detached compiles and prepass copies see the same motion.
-function bindWindMaterial(mesh: THREE.InstancedMesh, wind: ReturnType<typeof vegetationWind>,
-                          kind?: 'wood' | 'crown' | 'grass') {
+/** Surface installation supplies the live tier selector before assigning the material. */
+export const vegetationTier = new WeakMap<THREE.Mesh, (() => boolean) | null>();
+
+function bindVegetationEnvironment(mesh: THREE.InstancedMesh) {
+  vegetationTier.set(mesh,null);
   let material = mesh.material;
   const wired = new WeakSet<MeshStandardNodeMaterial>();
   Object.defineProperty(mesh,'material',{
@@ -79,25 +80,7 @@ function bindWindMaterial(mesh: THREE.InstancedMesh, wind: ReturnType<typeof veg
       material = next;
       if (!(next instanceof MeshStandardNodeMaterial) || !next.positionNode || wired.has(next)) return;
       wired.add(next);
-      bindHemisphereEnvironment(next);
-      if (!kind) return;
-      const original = next.positionNode as Node<'vec3'>;
-      const anchor = attribute('aWindAnchor','vec4');
-      next.positionNode = Fn(() => {
-        const local = original.toVar();
-        const world = modelWorldMatrix.mul(vec4(local,1)).xyz;
-        const height = kind === 'crown' ? attribute('aCrown','vec4').y : world.y;
-        let offset: Node<'vec3'>;
-        if (kind === 'grass') {
-          const sway = windAtTrunk(anchor.xz,wind.time,wind);
-          const h = world.y.sub(anchor.y).clamp(0,anchor.w);
-          const angle = sway.length().mul(h.div(anchor.w.max(.01))).mul(Math.PI / 2);
-          offset = tslGrassBend(h,sway,angle,vec3(0,1,0)).offset;
-        } else {
-          offset = treeWindOffset(height,anchor,wind.time,wind).mul(anchor.w.greaterThan(0).select(1,0));
-        }
-        return local.add(modelWorldMatrixInverse.mul(vec4(offset,0)).xyz);
-      })();
+      bindHemisphereEnvironment(next,() => vegetationTier.get(mesh)?.() ?? false);
     },
   });
 }
@@ -1701,16 +1684,9 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   if (field) yield;
   yield* culler.addSteps(rootLitterMesh, { pad: 0.3, maxDist: PLANT_FAR });
   for (const mesh of [shrubMesh, frondMesh, herbMesh, rootLitterMesh]) mesh.renderOrder = 1;
-  const wind = vegetationWind(uniforms);
   group.traverse(object => {
     if (!(object instanceof THREE.InstancedMesh)) return;
-    if (!object.geometry.hasAttribute('aWindAnchor')) {
-      if (object === shrubMesh) bindWindMaterial(object,wind);
-      return;
-    }
-    const kind = object === frondMesh || object === herbMesh ? 'grass'
-      : object.geometry.getAttribute('aCrown')?.itemSize === 4 ? 'crown' : 'wood';
-    bindWindMaterial(object,wind,kind);
+    if (object === shrubMesh || object.geometry.hasAttribute('aWindAnchor')) bindVegetationEnvironment(object);
   });
   if (field) yield;
 

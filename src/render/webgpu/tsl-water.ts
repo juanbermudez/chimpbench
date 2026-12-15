@@ -89,7 +89,7 @@ function bindShoreWetness(source: NonNullable<ReturnType<typeof waterInputs.get>
     level = nearer.select(float(pools[k + 3]),level);
     closest = d.min(closest);
   }
-  nearShore = nearShore.max(smoothstep(.02,.32,closest).oneMinus());
+  if (pools.length) nearShore = nearShore.max(smoothstep(.02,.32,closest).oneMinus());
   const above = p.y.sub(level);
   const groundDepth = above.negate();
   const depth = groundDepth.greaterThan(0).and(groundDepth.lessThan(1000)).select(groundDepth,float(0));
@@ -184,6 +184,7 @@ function bindPhysicalWater(surface: WaterSurface, u: SharedUniforms, owner: Owne
     const capture = active?.tier === quality ? active : undefined;
     const visibility = envLight.bridge.keyVisibility(p,bed.normal);
     const irradiance = envLight.bridge.irradiance(p,bed.normal).mul(1 / Math.PI);
+    const surfaceRipples = rippleSlope.add(rainSlope(source.rainAtlas,u,q.div(4))).mul(1 / .12).toVar();
     const nodes = streamSurfaceNodes({
       tier: quality, light: envLight.bridge, snapshot: capture?.snapshot.target.texture ?? emptySnapshot,
       ssr: capture?.ssr?.target.texture ?? emptySSR,
@@ -191,8 +192,7 @@ function bindPhysicalWater(surface: WaterSurface, u: SharedUniforms, owner: Owne
       bedDirect: bed.albedo.mul(key).mul(bed.normal.dot(envLight.bridge.keyDir).max(0)).mul(visibility).mul(1 / Math.PI),
       bedAmbient: bed.albedo.mul(irradiance.add(ambient)), fallbackFlow: flow, fallbackDistance: distance,
       poolMask: support, sheltered: pool.select(float(1),float(0)), canopyVisibility: shelter.mul(-.75).add(1),
-      slopeDecode: s => s.xy.add(s.zw.mul(.5)).mul(255).sub(192).div(127)
-        .sub(rippleSlope.add(rainSlope(source.rainAtlas,u,q.div(4))).mul(1 / .12)),
+      slopeDecode: s => s.xy.add(s.zw.mul(.5)).mul(255).sub(192).div(127).sub(surfaceRipples),
     });
     const debug = scalar(u.uDebugFlow).greaterThan(.5);
     return vec4(debug.select(vec3(nodes.flow.mul(.5).add(.5),motion.z.div(1.02).clamp()),nodes.color),nodes.foam);
