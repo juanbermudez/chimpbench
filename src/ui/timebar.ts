@@ -6,8 +6,8 @@ import { setAttr, setText } from './morph';
 import { passProgressText, populationSummary } from './who-decides';
 import { modelChipState } from './hud';
 
-// Time & model panel: rate presets, achieved lockstep speed, honest clock state,
-// 24 h daylight/event strip, and population-wide lockstep model summary.
+// Time & D1 model panel: rate presets, achieved lockstep speed, honest clock state,
+// 24 h daylight/event strip, and clear Live D1 vs Recorded D1 Replay readout.
 
 export function presetLabel(eco: number, label: string): string {
   if (eco === 1) return 'Real time';
@@ -35,13 +35,15 @@ export function createTimebar(root: HTMLElement, ctx: Ctx) {
     <span class="tb-hours mono"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></span>
   </section>
   <section class="td-sec td-model" aria-labelledby="td-model-h">
-    <div class="td-head"><h3 class="eyebrow" id="td-model-h">Decision model</h3><button class="link-btn" data-act="model" aria-keyshortcuts="M">Model panel<kbd>M</kbd></button></div>
-    <p class="td-mstate"><span class="led" data-k="led"></span><b data-k="mstate">Population lockstep</b></p>
+    <div class="td-head"><h3 class="eyebrow" id="td-model-h">Decision model</h3><span class="td-macts"><button class="link-btn" data-act="td-setup" hidden>Switch to Live D1</button><button class="link-btn" data-act="model" aria-keyshortcuts="M">Model panel<kbd>M</kbd></button></span></div>
+    <p class="td-mstate"><span class="led" data-k="led"></span><b data-k="mstate">d1-Omni-2B + v11</b></p>
     <p class="td-mline" data-k="mline"></p>
   </section>`;
 
   const $ = (n: string) => root.querySelector<HTMLElement>(`[data-k="${n}"]`)!;
   const rate = $('rate'), tps = $('tps'), state = $('state'), needle = $('needle'), ticks = $('ticks'), led = $('led'), mstate = $('mstate'), mline = $('mline');
+  const setupBtn = root.querySelector<HTMLButtonElement>('[data-act="td-setup"]')!;
+  setupBtn.onclick = () => { ctx.toggleTimePanel(false); ctx.openD1Setup(); };
   root.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach(b => { b.onclick = () => ctx.setSpeed(b.dataset.speed!); });
   const speeds = [...root.querySelectorAll<HTMLButtonElement>('[data-speed]')];
   root.querySelector<HTMLElement>('.tb-speeds')!.addEventListener('keydown', e => {
@@ -75,16 +77,21 @@ export function createTimebar(root: HTMLElement, ctx: Ctx) {
 
       const target = clock.ecoSecondsPerSecond;
       const passLine = passProgressText(d);
-      const pauseReason = d.pausedReason || (!d.ready ? (d.lastError || d.status) : '');
-      let st = 'ok', text = target > (ctx.deps.lapseRate?.() ?? Infinity)
-        ? 'Time-lapse · bodies outrun their steps; every tick runs in population lockstep'
-        : 'Running · population lockstep across every living chimp';
+      const isReplay = d.provider === 'replay';
+      const pauseReason = d.replayFinished
+        ? 'Replay finished · restart or switch to Live D1'
+        : d.pausedReason || (!d.ready ? (d.lastError || d.status) : '');
+      let st = 'ok', text = isReplay
+        ? `Recorded D1 Replay · Day ${w.day} · deterministic lockstep`
+        : target > (ctx.deps.lapseRate?.() ?? Infinity)
+          ? 'Time-lapse · Live D1 population lockstep'
+          : 'Running · Live D1 population lockstep across every living chimp';
       if (!clock.playing) {
         st = pauseReason ? 'blocked' : 'paused';
         text = pauseReason ? `Paused · ${pauseReason}` : 'Paused · Space to resume';
       } else if (clock.blockedByModel || passLine) {
         st = 'blocked';
-        text = passLine ? `${passLine} · lockstep holds the clock until the pass completes` : 'Waiting on model · lockstep holds the clock until every waiting chimp answers';
+        text = passLine ? `${passLine} · lockstep holds the clock until D1 answers` : 'Waiting on D1 · lockstep holds the clock until the pass completes';
       } else if (clock.limited) {
         st = 'limited';
         text = `Sim-limited · capped at ${formatRate(clock.effectiveRate)}${Number.isFinite(target) ? ` of ${formatRate(target)}` : ''}`;
@@ -114,9 +121,12 @@ export function createTimebar(root: HTMLElement, ctx: Ctx) {
       const pop = populationSummary(d, w);
       setAttr(led, 'data-tone', chip.tone);
       set(mstate, chip.text);
-      set(mline, pauseReason
-        ? `${pop.text} · paused until provider is ready (${d.providerLabel ?? d.provider ?? 'provider'})`
-        : `${pop.text} · lockstep · ${passLine || `${d.providerLabel ?? d.provider ?? 'provider'} (${d.identity?.adapter ?? d.model})`}`);
+      setupBtn.hidden = !isReplay;
+      set(mline, isReplay
+        ? `${pop.text} · Recorded v11-hc3 trace (Seed ${w.seed}) · Day ${w.day}`
+        : pauseReason
+          ? `${pop.text} · paused until Local D1 is connected`
+          : `${pop.text} · ${passLine || `${d.identity?.model ?? d.model} (${d.identity?.adapter ?? 'v11'})`}`);
     },
   };
 }

@@ -72,7 +72,7 @@ export function createSimulations(dialog: HTMLDialogElement, ctx: Ctx) {
         <button type="button" class="btn" data-act="new">New simulation</button>
       </div>
       <div class="sn-profile" style="display:flex;align-items:center;gap:10px;margin-top:8px"><span class="subtle">Profile</span><span class="seg" role="radiogroup" aria-label="Scale profile"><button type="button" role="radio" data-profile="field">Field (8 km, real scale)</button><button type="button" role="radio" data-profile="compressed">Compressed (160 m)</button></span></div>
-      <p class="subtle">The current simulation is saved first. Same seed and settings replay the same rule-driven world.</p>
+      <p class="subtle">The current simulation is saved first. Same seed and settings reproduce the same starting forest.</p>
     </section>
     <section class="sims-list-sec" aria-labelledby="sims-list-h">
       <div class="sec-head"><h3 class="eyebrow" id="sims-list-h">Saved in this browser <span class="muted" data-k="count"></span></h3></div>

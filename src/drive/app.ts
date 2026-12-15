@@ -7,7 +7,7 @@ import { armDriveWorld, burnIn, driveArmProblem, driveBase, DRIVE_RESULT, DRIVE_
 // Population-wide lockstep drive helpers: achieved-speed smoothing, pass
 // recording into DecisionController (zero rules fallbacks), and population readout.
 
-/** Builds a population-wide lockstep world in slices (0 burn-in days by default). */
+/** Builds a population-wide lockstep D1 world in slices (0 burn-in days by default). */
 export async function buildDriveWorld(seed: number, days: number, progress: (share: number) => void): Promise<World> {
   const base = driveBase(seed);
   if (days > 0) {
@@ -32,7 +32,7 @@ let sequence = 0;
  */
 export function recordPass(d: DecisionController, w: World, r: PassReport): void {
   let single = 0;
-  for (const { result, calls, decoded } of r.settled) {
+  for (const { result, calls } of r.settled) {
     const request = result.second ?? result.request;
     d.calls += result.calls;
     d.applied++;
@@ -56,15 +56,21 @@ export function recordPass(d: DecisionController, w: World, r: PassReport): void
       source: isSingle ? 'single-legal-option' : 'model',
       note: isSingle ? 'only one legal option' : '',
       provider: d.provider,
-      model: d.identity?.adapter ?? d.model,
+      model: d.identity?.model ?? d.model,
       identity: d.identity,
-      resourceCalls: isSingle ? undefined : calls.map((call, i) => ({
-        stage: call.stage, context: call.context, keys: decoded[i]?.keys ?? [], probabilities: call.probabilities,
-        kernelIndex: decoded[i]?.record.kernel ?? call.kernelIndex, choiceIndex: decoded[i]?.record.index ?? call.kernelIndex, draw: decoded[i]?.record.u ?? 0,
+      stageCalls: isSingle ? undefined : calls.map(call => ({
+        stage: call.stage,
+        choiceIndex: call.kernelIndex,
+        probability: call.probabilities[call.kernelIndex] ?? 0,
+        label: call.stage === 'kind'
+          ? (call.context.resourceKinds?.[call.kernelIndex] ?? 'activity')
+          : describeOption(w, call.context.candidates[call.kernelIndex] ?? request.options[result.index]),
       })),
     };
     if (!isSingle && result.second && result.request) {
-      trace.note = `activity chosen first: ${describeOption(w, result.request.options[decoded[0]?.record.index ?? 0] ?? request.options[0])}`;
+      const kindCall = calls.find(x => x.stage === 'kind');
+      const kindIdx = kindCall?.kernelIndex ?? 0;
+      trace.note = `activity chosen first: ${describeOption(w, result.request.options[kindIdx] ?? request.options[0])}`;
     }
     d.traces.push(trace);
     if (last) { d.latencyMs = last.ms; d.inputTokens = last.tokens; }

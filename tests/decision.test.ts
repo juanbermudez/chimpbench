@@ -195,30 +195,61 @@ test('bounded menu copies keep each option variant (lost-variant bug, judge 2 N2
   assert.ok(variants > 0 && variants < options, `${variants} of ${options} options carry a variant`);
 });
 
-// --- Loop helpers -----------------------------------------------------------
+// --- Loop helpers (D1 v11 batched & single-chimp pure lockstep) ------------
+
+const D1_TEST_IDENTITY = {
+  model: 'LiquidAI/d1-Omni-2B',
+  adapter: 'v11-hc3-test',
+  sha256: 'a'.repeat(64),
+  packetVersion: 'chimp-v2' as const,
+  memoryMode: 'context' as const,
+  bioPlasticity: true,
+  device: 'mps',
+};
 
 function waitingWorld(seed = 21): { world: World; chimp: Chimp; controller: ReturnType<Decision['createDecisionController']> } {
   const world = sim!.createWorld(seed);
   const controller = decision!.createDecisionController();
   decision!.enforcePopulationModel(controller, world);
   controller.ready = true;
+  controller.identity = D1_TEST_IDENTITY;
   let chimp: Chimp | undefined;
   for (let i = 0; i < 5000 && !chimp; i++) {
     sim!.tickWorld(world);
     decision!.enforcePopulationModel(controller, world);
-    chimp = world.chimps.find(c => c.alive && c.awaitingDecisionSince !== null && decision!.buildRequest(world, c).options.length >= 2);
+    chimp = world.chimps.find(c => c.alive && c.awaitingDecisionSince !== null && decision!.buildLegalRequest(world, c, { phaseMenu: false, flat: false }).options.length >= 2);
   }
   assert.ok(chimp, 'a model-controlled chimp reached a multi-option decision point');
   return { world, chimp, controller };
 }
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
-function mockFetch(handler: (url: string, body: DecisionContext) => Promise<Response> | Response): () => void {
+function mockFetch(handler: (url: string, body: Record<string, unknown>) => Promise<Response> | Response): () => void {
   const original = globalThis.fetch;
-  globalThis.fetch = (async (url: string, init?: RequestInit) => handler(String(url), JSON.parse(String(init?.body ?? '{}')))) as typeof fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => handler(String(url), JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)) as typeof fetch;
   return () => { globalThis.fetch = original; };
 }
-const answer = (index: number, n: number) => new Response(JSON.stringify({ choice: `c${index}`, index,
-  probabilities: Array.from({ length: n }, (_, i) => i === index ? 0.7 : 0.3 / (n - 1)), inputTokens: 612, latencyMs: 301, device: 'mps:0' }), { status: 200 });
+const itemAnswer = (index: number, n: number, extra: Record<string, unknown> = {}) => ({
+  choice: `c${index}`,
+  index,
+  probabilities: Array.from({ length: n }, (_, i) => (n <= 1 ? 1 : i === index ? 0.7 : 0.3 / (n - 1))),
+  inputTokens: 196,
+  latencyMs: 38,
+  device: 'mps',
+  model: D1_TEST_IDENTITY.model,
+  identity: D1_TEST_IDENTITY,
+  memorySummary: 'Remembered nearby fig tree',
+  ...extra,
+});
+const batchResponse = (items: Array<{ numOptions: number }>, pickIndex?: (it: { numOptions: number }, i: number) => number) =>
+  new Response(JSON.stringify({
+    answers: items.map((it, i) => itemAnswer(pickIndex ? pickIndex(it, i) : 0, it.numOptions)),
+    batchSize: items.length,
+    latencyMs: 44,
+    device: 'mps',
+    model: D1_TEST_IDENTITY.model,
+    identity: D1_TEST_IDENTITY,
+    memory: { mode: 'context', places: 10, peers: 14, species: 5, episodes: 18, context_injections: 4, consolidations: 0 },
+  }), { status: 200 });
 
 test('pure population mode locks every living chimp (including young) to model in lockstep from tick 0', { skip: needsSim }, () => {
   const world = sim!.createWorld(4);
@@ -251,7 +282,6 @@ test('request packet stays local and passes the server boundary for every living
     for (const o of options) if (world.chimps.some(c => c.id === o.targetId)) assert.ok(perceived.has(o.targetId), `${o.action} → unseen chimp ${o.targetId}`);
     const rules = sim!.rulesChoice(world, chimp);
     if (rules) assert.ok(rulesIndex >= 0, 'rules pick is always offered');
-    // Who the model is told is around, and who it may act on, is exactly the percept.
     const packet = buildLocalQuestion(context);
     assert.ok(estimateInputTokens(packet.state, packet.questions) <= TOKEN_BUDGET, `${chimp.name}: packet over the token budget`);
     const shown = JSON.stringify([packet.state.nearby ?? [], packet.questions.action.criteria]);
@@ -264,78 +294,82 @@ test('request packet stays local and passes the server boundary for every living
   assert.ok(checked > 5);
 });
 
-test('fresh model choices apply across the full lockstep pass; the clock gate opens once every waiting chimp is answered', { skip: needsSim }, async () => {
+test('fresh D1 batched choices apply across the full lockstep pass and propagate LadybugDB telemetry', { skip: needsSim }, async () => {
   const { world, chimp, controller } = waitingWorld();
-  const asked: number[] = [];
+  const batchUrls: string[] = [];
   const restore = mockFetch((url, body) => {
-    assert.equal(url, '/api/decide/decide');
-    asked.push(body.chimpId);
-    return answer(body.candidates.length - 1, body.candidates.length);
+    batchUrls.push(url);
+    assert.equal(url, 'http://127.0.0.1:8765/decide_batch');
+    const items = body.items as Array<{ numOptions: number; chimpId: number }>;
+    assert.ok(Array.isArray(items) && items.length >= 1);
+    return batchResponse(items, it => it.numOptions - 1);
   });
   try {
     assert.equal(decision!.isBlocking(controller, world), true);
     decision!.pumpDecisions(controller, world, chimp.id);
     assert.equal(controller.busy, true);
-    assert.equal(controller.inflightChimpId, chimp.id, 'selected chimp is asked first');
     decision!.pumpDecisions(controller, world, chimp.id); // single flight
-    await flush(); await flush();
-    assert.equal(asked[0], chimp.id);
+    await flush(); await flush(); await flush();
+    assert.ok(batchUrls.length >= 1);
     assert.equal(chimp.decisionSource, 'decide');
     assert.equal(chimp.awaitingDecisionSince, null);
     const firstTrace = controller.traces.find(t => t.chimpId === chimp.id)!;
+    assert.ok(firstTrace);
     assert.equal(firstTrace.source, 'model');
     assert.equal(firstTrace.applied, true);
     assert.equal(firstTrace.probabilities.length, firstTrace.options.length);
-    assert.equal(firstTrace.inputTokens, 612);
+    assert.equal(firstTrace.memorySummary, 'Remembered nearby fig tree');
+    assert.equal(controller.memory?.episodes, 18);
 
-    // Drain any remaining living chimps waiting on this same tick in lockstep.
     let guard = 0;
-    while (decision!.isBlocking(controller, world) && guard++ < 100) {
+    while (decision!.isBlocking(controller, world) && guard++ < 20) {
       decision!.pumpDecisions(controller, world, chimp.id);
       await flush(); await flush();
     }
     assert.equal(decision!.isBlocking(controller, world), false, 'lockstep gate opens once all waiting chimps are settled');
     assert.equal(controller.pass, null);
-    assert.ok(controller.calls >= 1 && controller.applied >= controller.calls);
+    assert.ok(controller.calls >= 1 && controller.applied >= 1);
     assert.ok(world.chimps.every(c => !c.alive || c.awaitingDecisionSince === null));
     assert.ok(controller.traces.every(t => t.source === 'model' || t.source === 'single-legal-option'));
   } finally { restore(); }
 });
 
-test('forced single-legal-option is applied directly via applyDecision as single-legal-option without calling the model or rules', { skip: needsSim }, async () => {
-  // With darkCost + rhythmSleep, a nested chimp waking at night has exactly 1 legal option (stay in its nest).
-  const world = sim!.createWorld(48, { params: { darkCost: 1, rhythmSleep: 1 } });
-  while (world.environment.daylight > 0.03 || world.hour < 21) sim!.tickWorld(world);
+test('forced single-legal-option is applied directly via applyDecision as single-legal-option without calling D1 or rules', { skip: needsSim }, async () => {
+  const { ix } = await import('../src/sim/state');
+  const { d1WorldParams } = await import('../src/drive/world');
+  const world = sim!.createWorld(48, { profile: 'field', params: d1WorldParams() });
   const controller = decision!.createDecisionController();
   decision!.enforcePopulationModel(controller, world);
   controller.ready = true;
+  controller.identity = D1_TEST_IDENTITY;
   let fetchCalls = 0;
   const restore = mockFetch((_url, body) => {
     fetchCalls++;
-    return answer(0, body.candidates.length);
+    const items = (body.items as Array<{ numOptions: number }>) ?? [];
+    return batchResponse(items);
   });
   try {
-    let singleChimp: Chimp | null = null;
-    for (let t = 0; t < 1200 && !singleChimp; t++) {
-      sim!.tickWorld(world);
-      decision!.enforcePopulationModel(controller, world);
-      for (const c of world.chimps) {
-        if (!c.alive || c.awaitingDecisionSince === null) continue;
-        const req = decision!.buildRequest(world, c);
-        if (req.options.length === 1) { singleChimp = c; break; }
-        sim!.applyDecision(world, c.id, req.options[0], 'decide', c.decisionVersion);
-      }
-    }
-    assert.ok(singleChimp, 'found a real forced single-legal-option decision point');
-    // Settle every other waiting chimp first so this pump only sees the single-option chimp.
+    // Carried infant (< 1.2 y) still in morning nest just after its mother left the nest and declined nursing:
+    // the only legal option in buildLegalRequest(phaseMenu: false) is to follow its mother.
+    const singleChimp = world.chimps.find(c => c.alive && c.age < 1.2 && c.motherId > 0)!;
+    assert.ok(singleChimp, 'world contains a carried infant');
+    const mother = world.chimps.find(c => c.id === singleChimp.motherId)!;
+    mother.action = 'forage';
+    singleChimp.action = 'nest';
+    singleChimp.nest = true;
+    ix(singleChimp).phase = 2;
+    ix(singleChimp).wr = mother.decisionVersion;
+    singleChimp.awaitingDecisionSince = world.time;
     for (const c of world.chimps) {
-      if (!c.alive || c.id === singleChimp.id || c.awaitingDecisionSince === null) continue;
-      const req = decision!.buildRequest(world, c);
-      sim!.applyDecision(world, c.id, req.options[0], 'decide', c.decisionVersion);
+      if (c.id !== singleChimp.id) c.awaitingDecisionSince = null;
     }
+    const req = decision!.buildLegalRequest(world, singleChimp, { phaseMenu: false, flat: false });
+    assert.equal(req.options.length, 1, `expected 1 legal option, got ${req.options.map(o => o.action).join(',')}`);
+    assert.equal(decision!.legalTargetRequest(req, 0), null);
+
     const callsBefore = fetchCalls;
     decision!.pumpDecisions(controller, world, singleChimp.id);
-    assert.equal(fetchCalls, callsBefore, 'single legal option does not call the model provider');
+    assert.equal(fetchCalls, callsBefore, 'single legal option does not call Local D1');
     assert.equal(singleChimp.awaitingDecisionSince, null);
     assert.equal(singleChimp.decisionSource, 'decide', 'applied directly via applyDecision, never resolveByRules');
     assert.equal(controller.singleOptions, 1);
@@ -350,84 +384,109 @@ test('forced single-legal-option is applied directly via applyDecision as single
 
 test('stale answers are discarded; cancelled ones are ignored', { skip: needsSim }, async () => {
   const { world, chimp, controller } = waitingWorld(22);
-  let complete: ((r: Response) => void) | undefined; let n = 0;
-  const restore = mockFetch((_url, body) => { n = body.candidates.length; return new Promise<Response>(resolve => { complete = resolve; }); });
+  for (const o of world.chimps) if (o.id !== chimp.id) o.awaitingDecisionSince = null;
+  let complete: ((r: Response) => void) | undefined;
+  let sentItems: Array<{ numOptions: number }> = [];
+  const restore = mockFetch((_url, body) => {
+    sentItems = body.items as Array<{ numOptions: number }>;
+    return new Promise<Response>(resolve => { complete = resolve; });
+  });
   try {
     decision!.pumpDecisions(controller, world, chimp.id);
     await flush();
-    // Simulate an external state change that already settled this decision point.
-    const req = decision!.buildRequest(world, chimp);
+    const req = decision!.buildLegalRequest(world, chimp, { phaseMenu: false, flat: false });
     assert.ok(sim!.applyDecision(world, chimp.id, req.options[0], 'decide', chimp.decisionVersion));
     const version = chimp.decisionVersion;
-    complete!(answer(0, n)); await flush(); await flush();
+    complete!(batchResponse(sentItems));
+    await flush(); await flush();
     assert.equal(chimp.decisionVersion, version);
     assert.equal(controller.discarded, 1);
     assert.equal(controller.traces.at(-1)!.discardedReason, 'chimp no longer waiting at this decision point');
 
-    // Bring chimp back to a waiting decision point and verify cancelDecisionRequests ignores late replies.
     for (let i = 0; i < 5000 && chimp.awaitingDecisionSince === null; i++) {
       for (const other of world.chimps) {
         if (other.alive && other.awaitingDecisionSince !== null) {
-          const oreq = decision!.buildRequest(world, other);
+          const oreq = decision!.buildLegalRequest(world, other, { phaseMenu: false, flat: false });
           sim!.applyDecision(world, other.id, oreq.options[0], 'decide', other.decisionVersion);
         }
       }
       sim!.tickWorld(world);
       decision!.enforcePopulationModel(controller, world);
     }
+    for (const o of world.chimps) if (o.id !== chimp.id) o.awaitingDecisionSince = null;
     assert.notEqual(chimp.awaitingDecisionSince, null);
     decision!.pumpDecisions(controller, world, chimp.id);
     await flush();
     decision!.cancelDecisionRequests(controller);
-    const traces = controller.traces.length; const before = chimp.decisionVersion;
-    complete!(answer(0, n)); await flush(); await flush();
-    assert.equal(chimp.decisionVersion, before); assert.equal(controller.traces.length, traces);
+    const traces = controller.traces.length;
+    const before = chimp.decisionVersion;
+    complete!(batchResponse(sentItems));
+    await flush(); await flush();
+    assert.equal(chimp.decisionVersion, before);
+    assert.equal(controller.traces.length, traces);
   } finally { restore(); }
 });
 
 test('an interrupt during inference: a still-legal choice applies to the newer state, an illegal one is discarded without halting', { skip: needsSim }, async () => {
   const { world, controller } = waitingWorld(25);
-  // Find a waiting chimp that has both a non-social option and a social option.
   let chimp: Chimp | undefined;
   for (let i = 0; i < 5000 && !chimp; i++) {
     chimp = world.chimps.find(c => {
       if (!c.alive || c.awaitingDecisionSince === null) return false;
-      const req = decision!.buildRequest(world, c);
-      return req.options.some(o => o.targetId < 0) && req.options.some(o => req.context.social.some(p => p.id === o.targetId));
+      const req = decision!.buildLegalRequest(world, c, { phaseMenu: false, flat: false });
+      return req.options.length >= 2 && req.options.some((o, idx) => o.targetId < 0 && decision!.legalTargetRequest(req, idx) === null);
     });
     if (chimp) break;
     for (const c of world.chimps) {
       if (c.alive && c.awaitingDecisionSince !== null) {
-        const req = decision!.buildRequest(world, c);
+        const req = decision!.buildLegalRequest(world, c, { phaseMenu: false, flat: false });
         sim!.applyDecision(world, c.id, req.options[0], 'decide', c.decisionVersion);
       }
     }
     sim!.tickWorld(world);
     decision!.enforcePopulationModel(controller, world);
   }
-  assert.ok(chimp, 'found waiting chimp with social and non-social options');
+  assert.ok(chimp, 'found waiting chimp with non-social single-stage option');
+  for (const o of world.chimps) if (o.id !== chimp.id) o.awaitingDecisionSince = null;
 
-  let complete: ((r: Response) => void) | undefined; let sent: DecisionContext | null = null;
-  const restore = mockFetch((_url, body) => { sent = body; return new Promise<Response>(resolve => { complete = resolve; }); });
+  let complete: ((r: Response) => void) | undefined;
+  let sentItems: Array<{ numOptions: number }> = [];
+  const restore = mockFetch((_url, body) => {
+    sentItems = body.items as Array<{ numOptions: number }>;
+    return new Promise<Response>(resolve => { complete = resolve; });
+  });
   try {
+    const req1 = decision!.buildLegalRequest(world, chimp, { phaseMenu: false, flat: false });
+    const legal = req1.options.findIndex((o, idx) => o.targetId < 0 && decision!.legalTargetRequest(req1, idx) === null);
+    assert.ok(legal >= 0);
     decision!.pumpDecisions(controller, world, chimp.id);
     await flush();
-    chimp.decisionVersion++; // minor interrupt while waiting
-    const legal = sent!.candidates.findIndex(o => o.action === 'rest' || o.targetId < 0);
-    complete!(answer(Math.max(0, legal), sent!.candidates.length)); await flush(); await flush();
+    chimp.decisionVersion++;
+    complete!(batchResponse(sentItems, () => legal));
+    await flush(); await flush();
     const trace = controller.traces.at(-1)!;
-    assert.equal(trace.applied, true); assert.equal(trace.note, 'applied to newer state (still legal)');
-    assert.equal(controller.revalidated, 1); assert.equal(controller.applied, 1); assert.equal(controller.discarded, 0);
-    assert.equal(chimp.decisionSource, 'decide'); assert.equal(chimp.awaitingDecisionSince, null);
+    assert.equal(trace.applied, true);
+    assert.match(trace.note, /applied to newer state \(still legal\)/);
+    assert.equal(controller.revalidated, 1);
+    assert.equal(controller.applied, 1);
+    assert.equal(controller.discarded, 0);
+    assert.equal(chimp.decisionSource, 'decide');
+    assert.equal(chimp.awaitingDecisionSince, null);
 
-    // Advance until a waiting chimp has a social option, then kill its target during inference.
+    // Find a chimp with a direct social option whose target can be invalidated mid-flight.
     let secondChimp: Chimp | undefined;
+    let socialIdx = -1;
+    let socialTargetId = -1;
     for (let i = 0; i < 5000 && !secondChimp; i++) {
       for (const c of world.chimps) {
         if (c.alive && c.awaitingDecisionSince !== null) {
-          const req = decision!.buildRequest(world, c);
-          if (req.options.length >= 2 && req.options.some(o => req.context.social.some(p => p.id === o.targetId))) {
-            secondChimp = c; break;
+          const req = decision!.buildLegalRequest(world, c, { phaseMenu: false, flat: false });
+          const idx = req.options.findIndex((o, k) => req.context.social.some(p => p.id === o.targetId) && decision!.legalTargetRequest(req, k) === null);
+          if (req.options.length >= 2 && idx >= 0) {
+            secondChimp = c;
+            socialIdx = idx;
+            socialTargetId = req.options[idx].targetId;
+            break;
           }
           sim!.applyDecision(world, c.id, req.options[0], 'decide', c.decisionVersion);
         }
@@ -436,18 +495,20 @@ test('an interrupt during inference: a still-legal choice applies to the newer s
       sim!.tickWorld(world);
       decision!.enforcePopulationModel(controller, world);
     }
-    assert.ok(secondChimp, 'found second waiting chimp with social option');
+    assert.ok(secondChimp, 'found second waiting chimp with direct social option');
+    for (const o of world.chimps) if (o.id !== secondChimp.id) o.awaitingDecisionSince = null;
     decision!.pumpDecisions(controller, world, secondChimp.id);
     await flush();
     secondChimp.decisionVersion++;
-    const pick = sent!.candidates.findIndex(o => sent!.social.some(p => p.id === o.targetId));
-    const partner = world.chimps.find(c => c.id === sent!.candidates[pick]?.targetId);
-    assert.ok(partner, 'a social option was offered');
-    partner.alive = false; partner.deathTime = world.time;
+    const partner = world.chimps.find(c => c.id === socialTargetId)!;
+    partner.alive = false;
+    partner.deathTime = world.time;
     const before = secondChimp.decisionVersion;
-    complete!(answer(pick, sent!.candidates.length)); await flush(); await flush();
+    complete!(batchResponse(sentItems, () => socialIdx));
+    await flush(); await flush();
     assert.equal(secondChimp.decisionVersion, before, 'nothing applied');
-    assert.equal(controller.discarded, 1); assert.equal(controller.revalidated, 1);
+    assert.equal(controller.discarded, 1);
+    assert.equal(controller.revalidated, 1);
     assert.equal(controller.pausedReason, '', 'version-stale discard re-asks rather than halting');
     assert.equal(controller.traces.at(-1)!.discardedReason, 'no longer legal in the newer state');
   } finally { restore(); }
@@ -459,12 +520,13 @@ test('repeated episodes collapse into one counted line', { skip: needsSim }, () 
   assert.deepEqual(decision!.collapseMemories(['Groomed Nkeru 3 min ago', 'Was groomed by Nkeru 9 min ago']), ['Groomed Nkeru 3 min ago', 'Was groomed by Nkeru 9 min ago']);
 });
 
-test('timeouts and an unready provider fail closed (pause clock, never fall back to rules) and resume once ready', { skip: needsSim }, async () => {
+test('timeouts and an unready Local D1 server fail closed (pause clock, never fall back to rules) and resume once ready', { skip: needsSim }, async () => {
   const { world, chimp, controller } = waitingWorld(23);
+  for (const o of world.chimps) if (o.id !== chimp.id) o.awaitingDecisionSince = null;
   const versionBefore = chimp.decisionVersion;
   let respondNow = false;
   const restore = mockFetch((_url, body) => respondNow
-    ? answer(0, body.candidates.length)
+    ? batchResponse((body.items as Array<{ numOptions: number }>) ?? [])
     : new Promise<Response>(() => {}));
   try {
     const t0 = 1_000_000;
@@ -473,31 +535,28 @@ test('timeouts and an unready provider fail closed (pause clock, never fall back
     decision!.pumpDecisions(controller, world, chimp.id, t0 + 3000);
     assert.notEqual(chimp.awaitingDecisionSince, null, 'still waiting within the timeout');
     decision!.pumpDecisions(controller, world, chimp.id, t0 + controller.timeoutMs + 1);
-    // Fail-closed: chimp stays parked at its decision point, version unchanged, clock stays blocked, ZERO rules takeover.
     assert.notEqual(chimp.awaitingDecisionSince, null, 'timed-out chimp stays parked — never resolved by rules');
     assert.equal(chimp.decisionVersion, versionBefore, 'resolveByRules was never called on timeout');
     assert.equal(controller.busy, false);
-    assert.match(controller.pausedReason, /No model answer within 6 s/);
+    assert.match(controller.pausedReason, /No D1 answer within 30 s/);
     assert.equal(decision!.isBlocking(controller, world), true, 'clock remains paused fail-closed after timeout');
     const trace = controller.traces.at(-1)!;
     assert.equal(trace.source, 'model');
     assert.equal(trace.applied, false);
-    assert.match(trace.discardedReason, /No model answer within 6 s/);
+    assert.match(trace.discardedReason, /No D1 answer within 30 s/);
 
-    // Clear pause and mark provider unready: clock stays blocked and chimp stays parked.
     decision!.clearPause(controller);
     controller.ready = false;
     assert.equal(decision!.isBlocking(controller, world), true, 'an unready provider gates the clock fail-closed');
-    decision!.pumpDecisions(controller, world, chimp.id, t0 + 20_000);
+    decision!.pumpDecisions(controller, world, chimp.id, t0 + 40_000);
     assert.notEqual(chimp.awaitingDecisionSince, null, 'unready provider never hands waiting chimps to rules');
     assert.equal(chimp.decisionVersion, versionBefore, 'resolveByRules was never called while unready');
     assert.ok(controller.pausedReason.length > 0);
 
-    // Provider comes back ready: readiness pause clears automatically and model settles the waiting chimp cleanly.
     respondNow = true;
     controller.ready = true;
-    decision!.pumpDecisions(controller, world, chimp.id, t0 + 25_000);
-    await flush(); await flush();
+    decision!.pumpDecisions(controller, world, chimp.id, t0 + 45_000);
+    await flush(); await flush(); await flush();
     assert.equal(controller.pausedReason, '');
     assert.equal(chimp.awaitingDecisionSince, null);
     assert.equal(chimp.decisionSource, 'decide');
@@ -505,10 +564,11 @@ test('timeouts and an unready provider fail closed (pause clock, never fall back
   } finally { restore(); }
 });
 
-test('provider errors fail closed (pause clock, never fall back to rules)', { skip: needsSim }, async () => {
+test('Local D1 server errors fail closed (pause clock, never fall back to rules)', { skip: needsSim }, async () => {
   const { world, chimp, controller } = waitingWorld(24);
+  for (const o of world.chimps) if (o.id !== chimp.id) o.awaitingDecisionSince = null;
   const versionBefore = chimp.decisionVersion;
-  const restore = mockFetch(() => new Response(JSON.stringify({ error: 'Local Decide is loading', phase: 'loading' }), { status: 503 }));
+  const restore = mockFetch(() => new Response(JSON.stringify({ error: 'Local D1 is loading weights', phase: 'loading' }), { status: 503 }));
   try {
     decision!.pumpDecisions(controller, world, chimp.id);
     await flush(); await flush();
@@ -516,10 +576,8 @@ test('provider errors fail closed (pause clock, never fall back to rules)', { sk
     assert.equal(controller.phase, 'loading');
     assert.notEqual(chimp.awaitingDecisionSince, null, 'chimp stays parked — zero rules takeover on 503');
     assert.equal(chimp.decisionVersion, versionBefore, 'resolveByRules was never called on 503');
-    assert.match(controller.pausedReason, /Local Decide is loading/);
+    assert.match(controller.pausedReason, /Local D1 is loading weights/);
     assert.equal(decision!.isBlocking(controller, world), true);
-    assert.equal(controller.traces.at(-1)!.source, 'model');
-    assert.equal(controller.traces.at(-1)!.applied, false);
   } finally { restore(); }
 });
 

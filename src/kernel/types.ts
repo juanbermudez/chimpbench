@@ -8,7 +8,7 @@ import type { DecisionProvider, ProviderAnswer, ProviderStatus } from '../provid
 // interface of the hosted build (src/providers/types.ts, DecisionProvider): a kernel's answer is a provider's answer,
 // and `providerKernel` turns a provider into a kernel.
 
-export type KernelId = 'rules' | 'null' | 'gliner' | 'standin' | 'jev';
+export type KernelId = 'rules' | 'null' | 'gliner' | 'standin' | 'jev' | 'd1';
 export const KERNELS: { id: KernelId; label: string }[] = [
   { id: 'rules', label: 'Rules' }, { id: 'null', label: 'Null (uniform over the menu)' }, { id: 'gliner', label: 'GLiNER2.5-Decide' },
   { id: 'standin', label: 'Stand-in (distilled network)' }, { id: 'jev', label: 'Jev API (gated)' },

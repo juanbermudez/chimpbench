@@ -1,5 +1,13 @@
-import type { DecisionTraceSource, LockstepPassProgress, ResourceCallTrace } from '../decision';
-import type { AdapterIdentity, BioTraceReadout, ProviderId } from '../providers/types';
+import type { DecisionTraceSource, LockstepPassProgress, StageCallTrace } from '../decision';
+import type {
+  AdapterIdentity,
+  BioStateTelemetry,
+  BioTraceReadout,
+  LadybugMemoryTelemetry,
+  ProviderId,
+  ProviderStatus,
+  ReplayProgressInfo,
+} from '../providers/types';
 import type { Vec3 } from 'math';
 import type { Action, Candidate, Chimp, DecisionContext, InterventionKind, Layer, Quality, Relation, Relationship, SceneAPI, Stimulus, ViewMode, World } from '../types';
 
@@ -20,17 +28,32 @@ export interface DecisionTraceView {
   id: string; chimpId: number; chimpName: string; time: number; context: DecisionContext;
   options: Candidate[]; probabilities: number[]; choiceIndex: number; rulesIndex: number;
   applied: boolean; discardedReason: string; latencyMs: number; inputTokens: number; source: DecisionTraceSource;
-  /** '' or how an applied answer was applied, e.g. 'applied to newer state (still legal)'. */
-  note?: string; provider?: string; model?: string; identity?: AdapterIdentity; resourceCalls?: ResourceCallTrace[];
+  /** '' or how an applied answer was applied, e.g. 'activity chosen first: ...'. */
+  note?: string;
+  provider?: string;
+  model?: string;
+  identity?: AdapterIdentity;
+  stageCalls?: StageCallTrace[];
+  memorySummary?: string;
+  graphMem?: string;
+  bioState?: BioStateTelemetry;
   bioTrace?: BioTraceReadout;
 }
 
 export interface DeciderView {
   enabled: boolean; ready: boolean; busy: boolean; phase: string; status: string; lastError: string;
-  /** Non-empty when fail-closed halted (provider not ready, disconnected, errored, or timed out). */
+  /** Non-empty when fail-closed halted (Local D1 offline, disconnected, errored, or timed out). */
   pausedReason?: string;
-  /** Provider selection is host configuration, independent of the saved World. */
+  /** True when Saved D1 Replay has reached the end of its recorded trace cleanly. */
+  replayFinished?: boolean;
+  /** Live replay progress metadata when running Saved D1 Replay. */
+  replayProgress?: ReplayProgressInfo | null;
+  /** Live or recorded LadybugDB memory & bio-plasticity graph summary. */
+  memory?: LadybugMemoryTelemetry | null;
+  /** Provider selection is host configuration ('d1' or 'replay'), independent of the saved World. */
   provider?: string; providerLabel?: string; progress?: number | null; identity?: AdapterIdentity;
+  /** Configured Local D1 server endpoint URL. */
+  baseUrl?: string;
   /** The provider holds no model (a dry run's fake scorer). */
   dry?: boolean;
   model: string; device: string; latencyMs: number | null; inputTokens: number | null;
@@ -68,6 +91,12 @@ export interface UiDeps {
   setPlaying(playing: boolean): void;
   retryModel(): Promise<void>;
   setProvider?(id: ProviderId): void;
+  /** Local D1 server configuration & onboarding hooks. */
+  d1BaseUrl?(): string;
+  checkLocalD1?(url?: string): Promise<ProviderStatus>;
+  switchToLiveD1?(url?: string): Promise<ProviderStatus>;
+  startReplay?(): Promise<void>;
+  restartReplay?(): Promise<void>;
   applyIntervention(kind: InterventionKind, options: { troopId?: number; position?: Vec3 }): Stimulus | null;
   relationOf(world: World, a: Chimp, b: Chimp): Relation;
   relationshipOf?(world: World, a: Chimp, b: Chimp): Relationship;

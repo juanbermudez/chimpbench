@@ -143,7 +143,7 @@ export function syntheticWorld(): World {
     ev(3, 'conflict', `${alpha.name} charged ${chimps[w(3)].name}, who screamed and fled`, [alpha.id, w(3)], 1, 1),
     ev(2.5, 'social', `${chimps[w(3)].name} reconciled with ${alpha.name} by embracing`, [w(3), alpha.id], 1, 0),
     ev(1.2, 'conflict', `${chimps[troops[1].maleHierarchy[1]].name} was wounded in a fight`, [troops[1].maleHierarchy[1]], 2, 2),
-    ev(0.9, 'model', `GLiNER chose patrol for ${alpha.name} (rules: forage)`, [alpha.id], 1, 1),
+    ev(0.9, 'model', `d1-Omni-2B chose patrol for ${alpha.name}`, [alpha.id], 1, 1),
     ev(0.4, 'territory', 'Stranger pant-hoots heard from the east (playback)', [alpha.id], 1, 2),
     ev(0.1, 'food', 'A Ficus mucuso crop ripened near the river', [], 0, 0),
   ];
@@ -201,8 +201,28 @@ export function syntheticDecider(world: World): DeciderView {
       recent: alpha.episodes.map(e => e.text).slice(0, 4), stimuli: sp.stim, candidates: opts,
     };
     const total = sp.opts.reduce((a, o) => a + o[2], 0);
-    traces.push({ id: `t${k}`, chimpId: alpha.id, chimpName: alpha.name, time: world.time - sp.dt, context, options: opts, probabilities: sp.opts.map(o => o[2] / total), choiceIndex: sp.choice, rulesIndex: sp.rules, applied: sp.applied, discardedReason: '', latencyMs: sp.lat, inputTokens: 612 + k * 23, source: 'model', note: k === 3 ? 'applied to newer state (still legal)' : '' });
+    traces.push({
+      id: `t${k}`, chimpId: alpha.id, chimpName: alpha.name, time: world.time - sp.dt, context, options: opts,
+      probabilities: sp.opts.map(o => o[2] / total), choiceIndex: sp.choice, rulesIndex: -1, applied: sp.applied,
+      discardedReason: '', latencyMs: sp.lat, inputTokens: 178 + k * 9, source: 'model', provider: 'd1', model: 'LiquidAI/d1-Omni-2B',
+      memorySummary: k >= 3 ? 'known:Ficus mucuso(+3,42m) · hazard:stranger(1h ago)' : 'known:Ficus mucuso(+2,45m) · ripe:Ficus mucuso(84%)',
+      note: k === 3 ? 'applied to newer state (still legal)' : '',
+    });
   }
   const livingIds = world.chimps.filter(c => c.alive).map(c => c.id);
-  return { enabled: true, ready: true, busy: false, phase: 'ready', status: 'GLiNER2.5-Decide ready on mps · fp16', lastError: '', pausedReason: '', provider: 'server', providerLabel: 'Server GLiNER', model: 'fastino/GLiNER2.5-Decide', device: 'mps', latencyMs: 224, inputTokens: 704, calls: 46, applied: 45, revalidated: 4, singleOptions: 2, waiting: 0, inflightChimpId: -1, discarded: 1, focalIds: livingIds, living: livingIds.length, pass: null, traces };
+  return {
+    enabled: true, ready: true, busy: false, phase: 'ready', status: 'Live D1 ready · v11-hc3-lowlr-cosine-polish lockstep',
+    lastError: '', pausedReason: '', replayFinished: false, replayProgress: null,
+    provider: 'd1', providerLabel: 'Local D1 (d1-Omni-2B + v11)', model: 'LiquidAI/d1-Omni-2B', device: 'mps',
+    identity: {
+      model: 'LiquidAI/d1-Omni-2B', adapter: 'v11-hc3-lowlr-cosine-polish', sha256: 'a'.repeat(64),
+      packetVersion: 'chimp-v2', memoryMode: 'context', bioPlasticity: true, device: 'mps',
+    },
+    memory: {
+      mode: 'context', places: 184, species: 62, peers: 142, episodes: 918, consolidations: 49, context_injections: 1620,
+      bio_plasticity: { enabled: true, tracked_chimps: livingIds.length, mean_allostatic_load: 0.18, mean_pfc_weight: 0.76, mean_g_amyg: 0.21 },
+    },
+    latencyMs: 142, inputTokens: 196, calls: 46, applied: 45, revalidated: 4, singleOptions: 2, waiting: 0, inflightChimpId: -1, discarded: 1,
+    focalIds: livingIds, living: livingIds.length, pass: null, traces,
+  };
 }

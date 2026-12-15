@@ -153,8 +153,12 @@ test('lockstep: the clock halts on the exact tick a model chimp starts waiting a
   assert.equal(decision.isBlocking(controller, world), true);
   assert.equal(api.advance(clock, world, 1 / 60, () => decision.isBlocking(controller, world), () => 0), 0);
   assert.equal(world.tick, 0);
-  // Once provider is ready, ticks advance until the first living chimp reaches a decision point.
+  // Once provider is ready with verified D1 identity, ticks advance until the first living chimp reaches a decision point.
   controller.ready = true;
+  controller.identity = {
+    model: 'LiquidAI/d1-Omni-2B', adapter: 'v11-hc3', sha256: 'a'.repeat(64),
+    packetVersion: 'chimp-v2', memoryMode: 'context', bioPlasticity: true, device: 'mps',
+  };
   let ticks = 0;
   for (let i = 0; i < 60 && !world.chimps.some(c => c.alive && c.awaitingDecisionSince !== null); i++) {
     ticks += api.advance(clock, world, 1 / 60, () => decision.isBlocking(controller, world), () => 0);
