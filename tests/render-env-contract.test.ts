@@ -18,7 +18,7 @@ import type { EnvWindow } from '../src/render/env/field-env';
 import { createWater } from '../src/render/env/water';
 import { GpuInventory, textureBytes } from '../src/render/env/gpu-resources';
 import { createEnvUniforms, createEnvPasses, type EnvLedger, type EnvPasses } from '../src/render/webgpu/env-passes';
-import { shadowBytes } from '../src/render/webgpu/shadows-csm';
+import { shadowTargetTotalBytes } from '../src/render/webgpu/shadows-csm';
 import { gtaoBytes } from '../src/render/webgpu/gtao-compute';
 import { shBytes } from '../src/render/webgpu/gi-probes';
 import { froxelBytes } from '../src/render/webgpu/froxel-fog';
@@ -417,10 +417,10 @@ test('E2 lighting ledger reservations match High/Smooth budgets and release clea
   const bridge = createEnvPasses({ scene: new T.Scene(), uniforms: u, world, ledger });
   try {
     assert.deepEqual([...rows.keys()].sort(), ['env:shadow-map', 'env:shared']);
-    assert.equal(rows.get('env:shadow-map'), shadowBytes(true));
+    assert.equal(rows.get('env:shadow-map'), shadowTargetTotalBytes(true));
 
     assert.equal(bridge.setTier(false), true);
-    assert.equal(rows.get('env:shadow-map'), shadowBytes(false));
+    assert.equal(rows.get('env:shadow-map'), shadowTargetTotalBytes(false));
     assert.equal(rows.get('env:gtao'), gtaoBytes(false));
     assert.equal(rows.get('env:sh-gi'), shBytes(false));
     assert.equal(rows.get('env:froxel-fog'), froxelBytes(false));
@@ -429,7 +429,7 @@ test('E2 lighting ledger reservations match High/Smooth budgets and release clea
     assert.deepEqual([...rows.keys()].sort(), ['env:shared']);
 
     assert.equal(bridge.setTier(true), true);
-    assert.equal(rows.get('env:shadow-map'), shadowBytes(true));
+    assert.equal(rows.get('env:shadow-map'), shadowTargetTotalBytes(true));
     assert.equal(rows.has('env:gtao'), false);
     assert.equal(gtaoBytes(true), 0);
     assert.equal(rows.get('env:sh-gi'), shBytes(true));

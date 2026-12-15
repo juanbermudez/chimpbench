@@ -480,10 +480,33 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
 
 test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under active fence, foliage refusal and dispose', t => {
   // Finding #4 Case A: Initial low cap — High upgrade must NOT return true with incomplete shared+shadow only.
+  // Also verifies all three 1x1 csm-dummy-0/1/2 depth textures and r8unorm color companions are owned under env:shared.
   {
-    const tinyLedger = createGpuLedger(4_727_367 + shadowColorAttachmentBytes(true));
-    const { owner, bridge } = createWiredFixture(false, tinyLedger);
+    const tinyLedger = createGpuLedger(4_727_370 + shadowColorAttachmentBytes(true));
+    const dummyTargets: T.RenderTarget[] = [];
+    const trackingLedger: EnvLedger = {
+      reserve: (n, b, k) => tinyLedger.reserve(n, b, k),
+      release: n => tinyLedger.release(n),
+      own(name, ownerKind, ...objects) {
+        tinyLedger.own(name, ownerKind, ...objects);
+        for (const obj of objects) {
+          if (obj instanceof T.DepthTexture && obj.name.startsWith('csm-dummy-')) {
+            const rt = (obj as T.DepthTexture & { renderTarget?: T.RenderTarget | null }).renderTarget;
+            if (rt && !dummyTargets.includes(rt)) dummyTargets.push(rt);
+          }
+        }
+      },
+    };
+    const { owner, bridge } = createWiredFixture(false, trackingLedger);
     try {
+      assert.equal(dummyTargets.length, 3, 'all three csm-dummy-0/1/2 targets captured');
+      for (let i = 0; i < 3; i++) {
+        const rt = dummyTargets.find(r => r.depthTexture?.name === `csm-dummy-${i}`);
+        assert.ok(rt && rt.depthTexture, `missing csm-dummy-${i} target`);
+        assert.equal(rt.textures.length, 1, `csm-dummy-${i} has 1x1 r8unorm color companion`);
+        assert.equal(tinyLedger.rowOf(rt.depthTexture)?.name, 'env:shared', `csm-dummy-${i} depth owned by env:shared`);
+        assert.equal(tinyLedger.rowOf(rt.texture)?.name, 'env:shared', `csm-dummy-${i} color companion owned by env:shared`);
+      }
       assert.equal(bridge.setTier(false), false, 'initial High at tight Smooth cap must refuse instead of claiming incomplete tier');
       assert.equal(tinyLedger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'existing Smooth shadow row stays intact');
       assert.equal(tinyLedger.pending(), 0, 'transactional refusal leaves 0 pending bytes');

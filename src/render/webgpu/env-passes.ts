@@ -489,7 +489,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     const d = owner.own(new T.DepthTexture(1, 1, T.FloatType));
     d.name = 'csm-dummy-' + i; d.minFilter = d.magFilter = T.NearestFilter;
     d.compareFunction = null; d.generateMipmaps = false;
-    owner.own(makeDepthOwner(d));
+    const dummyTarget = owner.own(makeDepthOwner(d));
+    owner.maps.push(dummyTarget.texture);
     dummyDepths.push(d);
   }
   const makeDummyRgba = (name: string) => {
