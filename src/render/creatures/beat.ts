@@ -12,6 +12,7 @@
 // Pure: no three.js, no World writes, no allocation after creation.
 import type { Action, Candidate } from '../../types';
 import { HIST, TICK_HOURS, type Track } from './playback';
+import { FD } from './face';
 
 /** Real seconds of each part of the beat, counted back from the moment the body starts the act (stylizations). */
 export const GLANCE_S = 0.8, LOOK_S = 1.6, INTENT_S = 1.0;
@@ -284,4 +285,28 @@ export interface Beat {
 }
 export function createBeat(): Beat {
   return { since: -Infinity, phase: 0, gaze: 0, goalKind: 0, goalId: -1, gx: 0, gy: 0, gz: 0, altKind: 0, altId: -1, ax: 0, ay: 0, az: 0, moveT: Infinity, own: true, key: -1, rank: 0, first: -1, followers: 0, backId: -1, goneFor: NaN, waiting: false, fromRest: false, up: false, looked: false };
+}
+
+// ---------------------------------------------------------------------------
+// Wave C3-B: the face through a decision beat, for the expression solver (face.ts). An attentive brow comes up as the
+// beat begins and stays through the glance and the look; the lips firm a little through the intention movement. Each
+// weight eases across the phase edges (BEAT_FACE_EASE) so the face never steps where beatPhase does. Stylizations.
+// ---------------------------------------------------------------------------
+export const BEAT_BROW = 0.2, BEAT_PRESS = 0.25, BEAT_FACE_EASE = 0.25;
+const ease01 = (x: number) => { const t = x > 0 ? (x < 1 ? x : 1) : 0; return t * t * (3 - 2 * t); };
+/** Brow raise and lip press of the beat `tau` real seconds before the act, written into out[0], out[1]. */
+export function beatFace(tau: number, glance: boolean, out: Float32Array, o = 0): Float32Array {
+  if (!(tau > 0)) { out[o] = 0; out[o + 1] = 0; return out; }
+  const span = glance ? BEAT_S : INTENT_S + LOOK_S;
+  // In over the first BEAT_FACE_EASE of the beat, out over the last (the act itself takes the face then).
+  const on = ease01((span - tau) / BEAT_FACE_EASE) * ease01(tau / BEAT_FACE_EASE);
+  out[o] = BEAT_BROW * on;
+  out[o + 1] = BEAT_PRESS * ease01((INTENT_S + 0.5 * BEAT_FACE_EASE - tau) / BEAT_FACE_EASE) * ease01(tau / BEAT_FACE_EASE);
+  return out;
+}
+/** Folds a beat face (beatFace) into a solver drive: the larger brow and press win. */
+export function beatDrive(drive: Float32Array, face: Float32Array, o = 0): Float32Array {
+  if (face[o] > drive[FD.brow]) drive[FD.brow] = face[o];
+  if (face[o + 1] > drive[FD.press]) drive[FD.press] = face[o + 1];
+  return drive;
 }

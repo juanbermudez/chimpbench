@@ -3,6 +3,7 @@
 // simulation's (World.calls, Chimp.vocal); this file only asks whether a call began alone.
 import type { Call } from '../../types';
 import { CALL_JOIN } from './poses';
+import { FD } from './face';
 
 /**
  * A caller JOINS when another pant-hoot began within JOIN_NEAR_M of it no more than JOIN_H before its own (one tick:
@@ -51,3 +52,24 @@ export function callAge(voiceEndH: number, voiceH: number, nowH: number, rate: n
 
 /** A whole number for one call of one animal, the same for as long as the call lasts: the tick its voice ends in. */
 export function callNumber(voiceEndH: number): number { return Math.round(voiceEndH * 240) % 100000; }
+
+// ---------------------------------------------------------------------------
+// Wave C3-B: the face of a call and of a lip-smack as envelopes for the expression solver (face.ts). A call's face
+// comes in over CALL_ATTACK_S and goes out over CALL_RELEASE_S after its voice ends, so the weights never step at
+// either edge. Lengths and rates are design assumptions.
+// ---------------------------------------------------------------------------
+export const CALL_ATTACK_S = 0.2, CALL_RELEASE_S = 0.35;
+const smooth01 = (x: number) => { const t = x > 0 ? (x < 1 ? x : 1) : 0; return t * t * (3 - 2 * t); };
+/** 0..1 at `age` seconds into a call whose voice lasts `voiceS` seconds: 0 before it, 1 while it sounds, 0 after the release. */
+export function callEnvelope(age: number, voiceS: number): number {
+  return smooth01(age / CALL_ATTACK_S) * (1 - smooth01((age - voiceS) / CALL_RELEASE_S));
+}
+/** Smacks a second for an animal (seed 0..1): 4.5 to 6 (design assumption). */
+export function lipSmackHz(seed: number): number { return 4.5 + 1.5 * seed; }
+/** Lip-smack closure 0..1 at time t (s): smooth, one closure per cycle, starting open. Multiply by the bout's weight. */
+export function lipSmackAt(t: number, seed: number): number { return 0.5 - 0.5 * Math.cos(2 * Math.PI * lipSmackHz(seed) * t); }
+/** Puts a call face drawn outside a clip into a solver drive (face.ts FD): its mouth, funnel and grin and its envelope. */
+export function callFace(drive: Float32Array, envelope: number, mouth: number, funnel: number, grin: number): Float32Array {
+  drive[FD.call] = envelope; drive[FD.callMouth] = mouth; drive[FD.callFunnel] = funnel; drive[FD.callGrin] = grin;
+  return drive;
+}
