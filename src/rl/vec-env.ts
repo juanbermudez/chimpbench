@@ -14,6 +14,7 @@ import {
   computeHomeostaticReward,
   createLocalBioTracker,
   DEFAULT_HOMEOSTATIC_WEIGHTS,
+  isInArborealNest,
   snapshotHomeostasis,
   type HomeostaticSnapshot,
   type LocalBioTracker,
@@ -61,6 +62,7 @@ export interface VecEnvConfig {
   baseMaxTokens?: number;
   /** Opt-in ChimpBench v12: read-only 6-domain Tier-C ecological telemetry attached to getStats(). */
   includeTelemetryV12?: boolean;
+  includeLadderStats?: boolean;
   /** Apply dusk/night phase menu gating (default false in v2 so chimps learn night nesting from light + sleep pressure). */
   phaseMenu?: boolean;
   /** ChimpBench v3 single-stage flat concrete menu (eliminates blind Stage-1 + Stage-2 round-trips). */
@@ -121,7 +123,10 @@ export interface WorldEpisodeStats {
   meanDailyKm: number;
   pathStraightness: number;
   nightNestShare: number;
+  arborealNightTicks?: number;
+  nightExposureTicks?: number;
   fruitShare: number;
+  startRule?: { fruitShare: number; meanDailyKm: number };
   meanPartySize: number;
   meanEnergyDeficit: number;
   meanWaterDeficit: number;
@@ -187,6 +192,8 @@ interface WorldSlot {
   /** Dark ticks (daylight < 0.1) spent nesting or resting — measures learned nocturnal rhythm without phaseMenu. */
   darkTicks: number;
   darkNestOrRestTicks: number;
+  arborealNightTicks: number;
+  nightExposureTicks: number;
   /** 30-min segment straightness tracker (net displacement / path length for segments >= 15 m). */
   segStart: Map<number, [number, number]>;
   segPathM: Map<number, number>;
@@ -222,7 +229,7 @@ export class VectorizedChimpEnv {
 
   constructor(config: VecEnvConfig) {
     checkSeeds(config.seeds);
-    for (const key of ['noEndocrine', 'noMemory', 'rulesPolicy', 'includeRulesAction', 'includeTensor', 'includePacket', 'includeBioMeta', 'v12Disambiguate', 'includeTelemetryV12', 'flatMenu', 'phaseMenu'] as const) {
+    for (const key of ['noEndocrine', 'noMemory', 'rulesPolicy', 'includeRulesAction', 'includeTensor', 'includePacket', 'includeBioMeta', 'v12Disambiguate', 'includeTelemetryV12', 'includeLadderStats', 'flatMenu', 'phaseMenu'] as const) {
       if (config[key] !== undefined && typeof config[key] !== 'boolean') throw new Error('Invalid ' + key);
     }
     for (const key of ['maxBatchSize', 'maxTicksPerSweep', 'periodicPollingTicks', 'batchWindowTicks', 'baseMaxTokens'] as const) {
@@ -259,6 +266,7 @@ export class VectorizedChimpEnv {
       v12Disambiguate: config.v12Disambiguate ?? false,
       baseMaxTokens: config.baseMaxTokens ?? PACKET_V2_MAX_TOKENS,
       includeTelemetryV12: config.includeTelemetryV12 ?? false,
+      includeLadderStats: config.includeLadderStats ?? false,
       phaseMenu: config.phaseMenu ?? false,
       flatMenu: config.flatMenu ?? false,
       includeRulesAction: config.includeRulesAction ?? false,
@@ -356,6 +364,8 @@ export class VectorizedChimpEnv {
       dayPartyCount: 0,
       darkTicks: 0,
       darkNestOrRestTicks: 0,
+      arborealNightTicks: 0,
+      nightExposureTicks: 0,
       segStart,
       segPathM,
       straightSum: 0,
@@ -456,6 +466,10 @@ export class VectorizedChimpEnv {
       } else {
         slot.darkTicks++;
         if (c.action === 'nest' || c.action === 'rest' || c.action === 'shelter') slot.darkNestOrRestTicks++;
+      }
+      if (this.cfg.includeLadderStats && daylight <= 0.03) {
+        slot.nightExposureTicks++;
+        if (isInArborealNest(slot.world, c)) slot.arborealNightTicks++;
       }
 
       const { energyDeficit, waterDeficit } = this.cfg.includeBioMeta
@@ -783,6 +797,11 @@ export class VectorizedChimpEnv {
         pathStraightness: Math.round(pathStraightness * 1000) / 1000,
         nightNestShare: Math.round(nightNestShare * 1000) / 1000,
         fruitShare: Math.round(fruitShare * 1000) / 1000,
+        ...(this.cfg.includeLadderStats ? {
+          arborealNightTicks: slot.arborealNightTicks,
+          nightExposureTicks: slot.nightExposureTicks,
+          startRule: { fruitShare, meanDailyKm },
+        } : {}),
         meanPartySize: Math.round(meanPartySize * 1000) / 1000,
         meanEnergyDeficit: Math.round(meanEnergyDeficit * 1000) / 1000,
         meanWaterDeficit: Math.round(meanWaterDeficit * 1000) / 1000,
