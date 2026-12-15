@@ -3,12 +3,13 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { GCProfiler, setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import * as T from 'three/webgpu';
 import { mrt, pmremTexture, texture, uniform } from 'three/tsl';
 import { createWorld } from '../src/simulation';
+import { createCreatures, type CreatureFrame } from '../src/render/creatures';
 import type { KineticSnapshot, SupportLoads } from '../src/render/env/env-contract';
 import { createCuller } from '../src/render/env/cells';
 import type { EnvWindow } from '../src/render/env/field-env';
@@ -16,17 +17,18 @@ import { createOccluderTable } from '../src/render/env/occluders';
 import { biomeEffects, createEnvState, createSharedUniforms, Owner } from '../src/render/env/shared';
 import { brokenLogGeometry, createGroundMaterial, createRockGeometry, createTerrain } from '../src/render/env/terrain';
 import { createVegetation, vegetationFromTextures } from '../src/render/env/vegetation';
-import { createWater } from '../src/render/env/water';
+import { createWater, waterInputs } from '../src/render/env/water';
 import { fruitInFlight } from '../src/render/physics';
 import { createEmptyKinetics, createEmptyLoads, createEnvFrame } from '../src/render/webgpu/env-bridge-stub';
 import { createEnvPasses } from '../src/render/webgpu/env-passes';
 import { createGpuLedger, type GpuLedger } from '../src/render/webgpu/ledger';
-import { FlowChart } from '../src/render/webgpu/stream-optics';
+import { createWave2FrameCoupler, forwardJoinedCreatureRipple } from '../src/render/webgpu/scene-webgpu';
+import { CAUSTIC_TILE_BYTES, FLOW_CHART_BITS_BYTES, FLOW_CHART_BYTES, FlowChart } from '../src/render/webgpu/stream-optics';
 import { PHYSICS_KERNELS } from '../src/render/webgpu/physics-env';
 import { createMudSurfaceHook, WAVE4_ENV_LEDGER_ROW } from '../src/render/webgpu/w4-bridge';
 import { createWave4Scene, createWave4SceneGpu } from '../src/render/webgpu/w4-scene-wiring';
 import { prepassOutputs, sceneOutputs } from '../src/render/webgpu/webgpu-post';
-import { installDom } from './helpers/dom-stub';
+import { installDom, stubContainer } from './helpers/dom-stub';
 import { createShaderBuilder, stageBindings } from './helpers/wgsl-build';
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -123,7 +125,11 @@ function nativeFixture(gpu: T.WebGPURenderer, ledger: GpuLedger, record = true) 
     if (data.texture) return;
     const image = object.image as { width: number; height: number };
     const tex = data.texture = textureResource('E3 chart', image.width, image.height, 524_288, object);
-    object.addEventListener('dispose', () => tex.destroy());
+    object.addEventListener('dispose', function destroyTexture() {
+      object.removeEventListener('dispose', destroyTexture);
+      data.texture = undefined;
+      tex.destroy();
+    });
   };
   gpu.compute = (node: T.ComputeNode | T.ComputeNode[]) => {
     if (record) trace.push(Array.isArray(node) ? node[0].name : node.name);
@@ -156,12 +162,21 @@ function nativeFixture(gpu: T.WebGPURenderer, ledger: GpuLedger, record = true) 
   return { device, trace, nativeTextures, nativeBuffers, shaders };
 }
 
-test('live env passes share E3 storage and sequence W4 after pose publication through window retirement', t => {
+test('live and replay env passes consume W4 poses before real E1 culling and shadows', t => {
   const f = fixture(), sb = createShaderBuilder(), gpu = sb.renderer;
   const first = f.window(), next = f.window(f.owner.own(new Owner()));
   t.after(() => { f.passes.dispose(); f.owner.dispose(); sb.dispose(); });
   const native = nativeFixture(gpu, f.ledger);
   const wave4 = f.passes.wave4!;
+  const order: string[] = [];
+  for (const window of [first, next]) {
+    const update = window.culler.update.bind(window.culler);
+    window.culler.update = (...args) => { order.push('window-cull'); update(...args); };
+  }
+  const consume = wave4.compute.bind(wave4);
+  wave4.compute = (frame, poses) => { consume(frame, poses); order.push(`W4-consume-${poses.serial}`); };
+  const shadows = f.passes.shadows.bind(f.passes);
+  f.passes.shadows = (...args) => { order.push('shadows'); shadows(...args); };
   gpu.setRenderTarget(f.target);
   const saved = gpu.getRenderTarget();
   wave4.configure(f.bones, f.targets.depth, (water, epoch) => {
@@ -186,19 +201,29 @@ test('live env passes share E3 storage and sequence W4 after pose publication th
   const env = createEnvFrame(first, createEnvState(), f.camera);
   const loads = createEmptyLoads() as Mutable<SupportLoads>;
   const poses = createEmptyKinetics() as Mutable<KineticSnapshot>;
+  const coupler = createWave2FrameCoupler();
   const wakes = poses.wakes as Mutable<KineticSnapshot['wakes']>;
   wakes.data.set([1,1,0,0,0.5,0,0.5,1]);
   env.width = env.height = 32; env.dt = 1 / 60; env.epoch = 1;
-  function step(serial: number, cut: boolean, simRate = 1) {
+  function step(serial: number, cut: boolean, simRate = 1, replay = false) {
     env.serial = loads.serial = serial; env.elapsed = serial * env.dt;
     env.cut = env.resetHistory = cut; env.simRate = simRate;
     const before = native.trace.length;
-    f.passes.begin(env, loads);
+    order.length = 0;
+    if (replay) { coupler.prepareReplay(serial); order.push(`publish-${serial}`); }
+    else coupler.liveBegin(serial, loads);
+    f.passes.begin(env, coupler.loads);
     assert.equal(native.trace.length, before, 'begin leaves kinetic and compute for the publication phase');
-    wakes.count = 1;
-    poses.serial = serial;
-    f.passes.compute(gpu, env, poses);
+    if (!replay) {
+      wakes.count = 1;
+      poses.serial = serial;
+      coupler.liveUpdate(serial, poses);
+      order.push(`publish-${serial}`);
+    }
+    f.passes.compute(gpu, env, coupler.poses);
     assert.equal(wave4.bridge?.phase, 'prepassed');
+    f.passes.shadows({} as T.WebGPURenderer, env, () => {});
+    assert.deepEqual(order, [`publish-${serial}`, `W4-consume-${serial}`, 'window-cull', 'shadows']);
     f.passes.afterOpaque(gpu, env, f.targets);
     assert.equal(gpu.getRenderTarget(), saved);
     f.passes.finish(serial);
@@ -221,8 +246,9 @@ test('live env passes share E3 storage and sequence W4 after pose publication th
   drop = 12;
   step(5,false);
   assert.equal(fruitInFlight(wave4.bridge!.dynamics.fruit), 1);
+  assert.equal(step(6,false,1,true).includes('upload physics.wakeEvents'), false);
 
-  f.ledger.submit(5);
+  f.ledger.submit(6);
   f.passes.mount(next, 2);
   assert.equal(lastFruit, 12);
   assert.equal(settled, 2);
@@ -230,15 +256,65 @@ test('live env passes share E3 storage and sequence W4 after pose publication th
   assert.equal(native.nativeBuffers.size, 0);
   first.owner.dispose();
   assert.equal(native.nativeTextures.size, 0);
-  f.ledger.retire(5);
+  f.ledger.retire(6);
   assert.equal(f.ledger.pending(), 0);
   env.win = next; env.epoch = 2;
-  step(6,true);
+  step(7,true);
   f.passes.dispose(); next.owner.dispose();
   assert.equal(native.nativeBuffers.size, 0);
   assert.equal(native.nativeTextures.size, 0);
   assert.equal(f.ledger.used(), 0);
   assert.deepEqual([...native.shaders].sort(), ['physics.wave.flux','physics.wave.height','physics.wind']);
+});
+
+test('real drinking lips leave the joined water ring empty at 180x and on the following 1x frame', t => {
+  const f = fixture(), win = f.window();
+  t.after(() => { f.passes.dispose(); f.owner.dispose(); });
+  f.passes.mount(win, 1);
+  f.passes.wave4!.configure(f.bones, f.targets.depth);
+  const actor = f.world.chimps[0];
+  f.world.chimps.length = 1;
+  actor.alive = true; actor.action = 'drink'; actor.position = [0, 0, 0];
+  const env = createEnvFrame(win, createEnvState(), f.camera);
+  env.epoch = 1; env.width = env.height = 32; env.dt = 1 / 60;
+  const cf: CreatureFrame = {
+    dt: env.dt, elapsed: 0, simRate: 180, playbackRate: 180, subTick: 0,
+    camera: f.camera, selectedId: actor.id, daylight: 1, rain: 0, highlightTroopId: null,
+    layers: { labels: false, social: false, perception: false }, closeView: true, quality: 'high',
+    shadowUpdate: true, aspect: f.camera.aspect, heroHint: -1, focusX: 0, focusZ: 0, epoch: 1, serial: 0, cut: true,
+  };
+  let drinks = 0;
+  const creatures = f.owner.own(createCreatures({
+    scene: f.scene, world: f.world, container: stubContainer(640, 400),
+    groundHeight: () => 0, treeAnchor: () => false,
+    waterEdge(_x, _z, out, into) { out.set(1, 0, 0); into?.set(1, 0, 0); return true; },
+    ripple(x, z, strength) {
+      if (strength === 0.5) drinks++;
+      forwardJoinedCreatureRipple(f.passes, env, x, z, strength);
+    },
+  }));
+  const rings = waterInputs.get(win.water.mesh)!.ripples;
+  const gpu = {} as T.WebGPURenderer;
+  function step(simRate: number) {
+    cf.serial = ++env.serial; env.simRate = cf.simRate = cf.playbackRate = simRate;
+    env.elapsed = cf.elapsed = env.serial * env.dt;
+    env.cut = env.resetHistory = cf.cut = env.serial === 1;
+    f.passes.begin(env, creatures.collectSupports(cf));
+    creatures.update(cf);
+    f.passes.compute(gpu, env, creatures.kinetic.snapshot);
+    f.passes.finish(env.serial);
+  }
+  step(180);
+  assert.equal(drinks, 0);
+  for (let i = 0; i < 120 && drinks === 0; i++) step(180);
+  assert.ok(drinks > 0, 'the actor attempted a drinking ripple at exactly 180x');
+  assert.ok(rings.every(r => r.w === 0));
+  const before = drinks;
+  step(1);
+  assert.equal(drinks, before, 'no new drink event on the first 1x frame');
+  assert.ok(rings.every(r => r.w === 0));
+  for (let i = 0; i < 120 && drinks === before; i++) step(60);
+  assert.ok(rings.some(r => r.w === 0.5), 'normal playback writes the same ring through the scene sink');
 });
 
 function thinFixture(cap = 1) {
@@ -276,15 +352,114 @@ function thinFixture(cap = 1) {
   const wave4 = createWave4Scene({ ledger, world: { trees: [] }, stamp: texture, uniforms: u });
   const loads = createEmptyLoads() as Mutable<SupportLoads>;
   const poses = createEmptyKinetics() as Mutable<KineticSnapshot>;
-  function step(i: number, gpu?: T.WebGPURenderer) {
+  function begin(i: number) {
     frame.serial = loads.serial = i; frame.elapsed = i / 60;
     wave4.begin(frame, loads);
+  }
+  function compute(i: number) {
     poses.serial = i;
     wave4.compute(frame, poses);
+  }
+  function step(i: number, gpu?: T.WebGPURenderer) {
+    begin(i);
+    compute(i);
     wave4.finish(i, gpu);
   }
-  return { ledger, owner, wave4, win, window, frame, step, depth, bones, setFruit(id: number) { fruit = id; }, get settled() { return settled; } };
+  return { ledger, owner, wave4, win, window, frame, begin, compute, step, depth, bones,
+    setFruit(id: number) { fruit = id; }, get settled() { return settled; } };
 }
+
+function thinGpuFixture(t: TestContext, cap = 32 * 1024 ** 2) {
+  const f = thinFixture(cap), sb = createShaderBuilder();
+  const gpu = sb.renderer, native = nativeFixture(gpu, f.ledger);
+  const chart = f.owner.own(new FlowChart());
+  const water = { chart, caustics: chart.texture, update: () => false };
+  t.after(() => { f.wave4.dispose(); f.owner.dispose(); sb.dispose(); });
+  function configure(depth: T.Texture | undefined) {
+    f.wave4.configure(f.bones, depth, (shared, epoch) => createWave4SceneGpu(gpu, native.device, f.ledger, shared, epoch));
+  }
+  configure(f.depth);
+  f.wave4.mount(f.win, 1, water);
+  return { f, gpu, native, chart, configure };
+}
+
+for (const kind of ['missing', 'zero-sized'] as const) test(`${kind} scene depth opens CPU Wave 4 without dispatches`, t => {
+  const { f, gpu, native, configure } = thinGpuFixture(t);
+  f.depth.image.width = 0;
+  configure(kind === 'missing' ? undefined : f.depth);
+  f.begin(1);
+  f.compute(1);
+  assert.equal(f.wave4.bridge?.phase, 'prepassed');
+  assert.equal(f.wave4.bridge?.environmentBytes, 0);
+  f.wave4.finish(1, gpu);
+  assert.deepEqual(native.trace, []);
+  assert.equal(f.ledger.used(), 0);
+});
+
+test('scene depth invalidated after begin or prepass cannot dispatch Hi-Z', t => {
+  for (const stage of ['begun', 'prepassed'] as const) {
+    const { f, gpu, native } = thinGpuFixture(t);
+    f.begin(1);
+    assert.equal(f.wave4.bridge?.hiZ.length, 5);
+    if (stage === 'prepassed') f.compute(1);
+    f.depth.image.height = 0;
+    if (stage === 'begun') {
+      f.compute(1);
+      assert.equal(f.wave4.bridge?.phase, 'prepassed');
+    }
+    f.wave4.finish(1, gpu);
+    assert.equal(f.wave4.bridge?.environmentBytes, 0);
+    assert.equal(native.trace.some(label => label.startsWith('hiz:')), false);
+    assert.equal(f.ledger.used(), 0);
+  }
+});
+
+test('pre-dispatch E3 reservation refusal consumes the current serial on CPU', t => {
+  const { f, gpu, native } = thinGpuFixture(t, 5_500_000);
+  f.begin(1);
+  assert.equal(f.wave4.bridge?.hiZ.length, 5, 'only the shared E3 reservation is refused');
+  f.compute(1);
+  assert.equal(f.wave4.bridge?.phase, 'prepassed', 'CPU consumed this serial');
+  assert.equal(f.wave4.bridge?.environmentBytes, 0);
+  f.wave4.finish(1, gpu);
+  assert.deepEqual(native.trace, []);
+  assert.equal(f.ledger.used(), 0);
+});
+
+const SHARED_WATER_BYTES = FLOW_CHART_BYTES + FLOW_CHART_BITS_BYTES + CAUSTIC_TILE_BYTES;
+const WATER_ROW = 'env:w3:water:1';
+for (const wave3OwnsWater of [false, true]) test(`live shortfall releases GPU Wave 4 with ${wave3OwnsWater ? 'Wave 3-owned' : 'adapter-owned'} water`, t => {
+  const { f, gpu, native, chart } = thinGpuFixture(t);
+  if (wave3OwnsWater) {
+    assert.ok(f.ledger.reserve(WATER_ROW, SHARED_WATER_BYTES + 12, 'env'));
+    f.ledger.within(WATER_ROW, 'env', () => gpu.initTexture(chart.texture));
+  }
+  f.step(1, gpu);
+  f.frame.cut = f.frame.resetHistory = false;
+  f.setFruit(13);
+  f.step(2, gpu);
+  assert.equal(fruitInFlight(f.wave4.bridge!.dynamics.fruit), 1);
+  assert.ok(native.nativeTextures.has('E3 chart'));
+  assert.ok(native.nativeBuffers.has('E3 stream bitset'));
+  const before = native.trace.length;
+  f.ledger.setCap(f.ledger.used());
+  const shortfall = f.ledger.created(WAVE4_ENV_LEDGER_ROW, 'env', 1024);
+  f.ledger.destroyed(shortfall);
+  f.step(3, gpu);
+  assert.equal(f.wave4.bridge?.environmentBytes, 0);
+  assert.deepEqual(native.trace.slice(before), []);
+  assert.equal(f.settled, 1);
+  assert.equal(f.ledger.used(), wave3OwnsWater ? SHARED_WATER_BYTES + 12 : 0);
+  assert.equal(f.ledger.resident(chart.texture), wave3OwnsWater);
+  assert.deepEqual([...f.ledger.rows().keys()], wave3OwnsWater ? [WATER_ROW] : []);
+  f.wave4.dispose();
+  assert.equal(f.settled, 1);
+  assert.equal(f.ledger.resident(chart.texture), wave3OwnsWater);
+  f.owner.dispose();
+  if (wave3OwnsWater) f.ledger.release(WATER_ROW);
+  assert.equal(native.nativeBuffers.size + native.nativeTextures.size, 0);
+  assert.equal(f.ledger.used(), 0);
+});
 
 test('GPU refusal falls back to CPU, and the departing window keeps its fruit settlement', t => {
   const f = thinFixture(), sb = createShaderBuilder();

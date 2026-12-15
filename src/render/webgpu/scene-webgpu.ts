@@ -43,7 +43,7 @@ import {
   STUB_EFFECTS, createEmptyKinetics, createEmptyLoads, createEnvFrame, createStubEnvPasses, isStubEnv,
   type EnvPasses, type EnvTargets, type KineticProxy, type KineticSnapshot, type PackedRows, type SupportLoads,
 } from './env-bridge-stub';
-import { createEnvPasses, createEnvUniforms, type EnvView, type LightBridge, type MountedEnvironment } from './env-passes';
+import { createEnvPasses, createEnvUniforms, type EnvFrame, type EnvView, type LightBridge, type MountedEnvironment } from './env-passes';
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createGpuLog, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
 import { tapDevice, type GpuTap } from './gpu-tap';
@@ -306,6 +306,11 @@ export function forwardCreatureRipple(
   if (!Number.isFinite(x) || !Number.isFinite(z)) return false;
   real.ripple(x, z, strength);
   return true;
+}
+
+export function forwardJoinedCreatureRipple(real: RippleSink | null, frame: Pick<EnvFrame, 'cut' | 'simRate'>,
+                                             x: number, z: number, strength: number): boolean {
+  return frame.simRate < RIPPLE_MAX_SIM_RATE && forwardCreatureRipple(real, x, z, strength, frame.cut, frame.simRate);
 }
 
 /**
@@ -582,7 +587,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         real?.wave4?.branchOffset(tree, seed, out, u, previous, tangent) ||
           envQueries.branchOffset(tree, seed, out, u, previous, tangent),
       // Drinking lips ring the water when real passes are active; wading (0.8) is driven once via poses.water in env-passes.
-      ripple: (x, z, strength) => { forwardCreatureRipple(real, x, z, strength, envFrame.cut, envFrame.simRate); },
+      ripple: (x, z, strength) => { forwardJoinedCreatureRipple(real, envFrame, x, z, strength); },
     }));
     const actors = scene.getObjectByName('creatures')!;
     // ?actors=0: the frame without the creature layer, so its GPU cost reads as a difference.
@@ -1206,7 +1211,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const forward = camera.getWorldDirection(center);
       mats.tile.value.set(camera.position.x + forward.x * 15, camera.position.z + forward.z * 15);
       mats.wind.value.set(frame.elapsed, env.windDir.x, env.windDir.y, env.wind);
-      // The real passes cull and update their window in begin.
+      // The real passes cull their window after final pose publication.
       if (stub) {
         const key = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
         if (key) win.culler.update(camera, key, perspective, rig.frameHeight(), true);

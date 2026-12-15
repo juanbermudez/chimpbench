@@ -26,8 +26,7 @@ export interface Wave4SceneGpu {
   readonly gpu: Wave4Gpu;
   prepare(x: number, z: number, wet: boolean): void;
   submit(): void;
-  abort(): void;
-  dispose(): void;
+  dispose(keepWindowWater?: boolean): void;
 }
 
 type SceneGpuFactory = (water: PhysicalWaterResources, epoch: number) => Wave4SceneGpu | undefined;
@@ -58,7 +57,7 @@ export function createWave4SceneGpu(renderer: WebGPURenderer, device: GPUDevice,
   const { chart, caustics } = water;
   const waterRow = 'env:w3:water:' + epoch;
   let encoder: GPUCommandEncoder | undefined;
-  let ownsBitset = false, reservedWater = false;
+  let ownsBitset = false, ownsChart = false, reservedWater = false;
   let chartVersion = -1;
   const chartResource = { label: 'E3.flow', bytes: FLOW_CHART_BYTES, texture: undefined as GPUTexture | undefined,
     view: undefined as GPUTextureView | undefined };
@@ -70,8 +69,10 @@ export function createWave4SceneGpu(renderer: WebGPURenderer, device: GPUDevice,
   const extent = { width: 0, height: 0 };
   const textureLayout = { offset: 0, bytesPerRow: 0 };
 
+  function ownsWaterRow() { return reservedWater && ledger.rows().get(waterRow) === E3_SHARED_BYTES; }
   function commands() { return encoder ??= device.createCommandEncoder(commandDescriptor); }
   function initWater() {
+    if (!backend.get(chart.texture).texture) ownsChart = ownsWaterRow();
     renderer.initTexture(chart.texture);
     const texture = backend.get(chart.texture).texture;
     if (!texture) throw new Error('Wave 4 could not bind the resident E3 flow chart');
@@ -186,13 +187,28 @@ export function createWave4SceneGpu(renderer: WebGPURenderer, device: GPUDevice,
       encoder = undefined;
       try { queue.submit(batch); } finally { batch[0] = undefined!; }
     },
-    abort() { encoder = undefined; },
-    dispose() {
+    dispose(keepWindowWater) {
       encoder = undefined;
-      if (ownsBitset) attributes.delete(chart.bitsAttribute);
-      if (reservedWater) ledger.release(waterRow);
-      ownsBitset = reservedWater = false;
-      bitset.buffer = chartResource.texture = chartResource.view = undefined;
+      // Wave 3 takes over the row by extending its forecast for its own bindings.
+      const releaseWater = ownsWaterRow();
+      try {
+        if (ownsBitset) {
+          if (keepWindowWater && !releaseWater && ledger.rows().has(waterRow)) {
+            // The window's water material may already bind this buffer.
+            chart.texture.addEventListener('dispose', function releaseStreamBits() {
+              chart.texture.removeEventListener('dispose', releaseStreamBits);
+              attributes!.delete(chart.bitsAttribute);
+            });
+          } else attributes!.delete(chart.bitsAttribute);
+        }
+      } finally {
+        try { if (releaseWater && ownsChart) chart.texture.dispose(); }
+        finally {
+          if (releaseWater) ledger.release(waterRow);
+          ownsBitset = ownsChart = reservedWater = false;
+          bitset.buffer = chartResource.texture = chartResource.view = undefined;
+        }
+      }
     },
   };
 }
@@ -207,6 +223,11 @@ function copyLimb(to: LimbInfo, from: LimbInfo) {
 }
 function ledgerRefused(error: unknown): boolean {
   return error instanceof RangeError && /ledger|fit the GPU|cull view matrices/.test(error.message);
+}
+
+function usableDepth(depth?: Texture): boolean {
+  const image = depth?.image as { width: number; height: number } | null | undefined;
+  return !!image && Number.isInteger(image.width) && image.width > 0 && Number.isInteger(image.height) && image.height > 0;
 }
 
 interface SceneWave4Options {
@@ -296,14 +317,22 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
     try { bridge?.dispose(); }
     finally {
       bridge = undefined;
-      native?.abort();
+      const retiring = native;
+      native = undefined;
       gpuRefused = reset = true;
+      retiring?.dispose(true);
     }
+  }
+
+  function resumeOnCpu() {
+    fallback();
+    bridge = open();
+    return bridge;
   }
 
   function open() {
     const window = win!, { terrain, vegetation } = window;
-    if (!gpuRefused && water) native ??= gpuFactory?.(water, epoch);
+    if (!gpuRefused && water && usableDepth(c4.depth)) native ??= gpuFactory?.(water, epoch);
     ground ??= wrapGroundQueries(terrain);
     const options = {
       environment: {
@@ -335,9 +364,9 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
   }
 
   return {
-    configure(rows: DataTexture, depth: Texture, makeGpu?: SceneGpuFactory) {
+    configure(rows: DataTexture, depth: Texture | undefined, makeGpu?: SceneGpuFactory) {
       bones = rows;
-      c4.depth = depth;
+      c4.depth = depth!; // The GPU phases require a usable depth; CPU phases never read it.
       gpuFactory = makeGpu;
     },
     mount(next: EnvWindow, nextEpoch: number, nextWater?: PhysicalWaterResources) {
@@ -359,6 +388,7 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
     begin(env: EnvFrame, loads: SupportLoads) {
       if (!win || !bones || serial === env.serial) return;
       if (env.win !== win || env.epoch !== epoch) throw new Error('Wave 4 frame uses a stale window');
+      if (native && !usableDepth(c4.depth)) fallback();
       bridge ??= open();
       const terrain = win.terrain, x = env.focusX, z = env.focusZ;
       c4.serial = env.serial; c4.width = env.width; c4.height = env.height;
@@ -390,9 +420,7 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
       try { bridge.begin(frame); }
       catch (error) {
         if (!ledgerRefused(error)) throw error;
-        fallback();
-        bridge = open();
-        bridge.begin(frame);
+        resumeOnCpu().begin(frame);
       }
       serial = env.serial;
       reset = false;
@@ -400,19 +428,31 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
     compute(env: EnvFrame, poses: KineticSnapshot) {
       if (!bridge || serial !== env.serial || bridge.phase !== 'begun') return;
       frame.kinetic = poses;
+      if (native && !usableDepth(c4.depth)) resumeOnCpu().begin(frame);
+      if (native) {
+        try { native.prepare(env.focusX, env.focusZ, waterAwake && env.simRate < 180 && !c4.cut); }
+        catch (error) {
+          if (!ledgerRefused(error)) throw error;
+          // Poses are published but unconsumed, so CPU can run this same serial.
+          resumeOnCpu().begin(frame);
+        }
+      }
       try {
-        if (!gpuRefused) native?.prepare(env.focusX, env.focusZ, waterAwake && env.simRate < 180 && !c4.cut);
-        bridge.cull();
-        if (!gpuRefused) native?.submit();
-        bridge.prepass(NO_DRAW);
+        bridge!.cull();
+        native?.submit();
+        bridge!.prepass(NO_DRAW);
       } catch (error) {
         if (!ledgerRefused(error)) throw error;
-        fallback();
+        resumeOnCpu();
       }
     },
     finish(nextSerial: number, renderer?: WebGPURenderer) {
       if (!bridge || serial !== nextSerial || completed === serial || bridge.phase !== 'prepassed') return;
-      const runningOnGpu = native && !gpuRefused;
+      if (native && !usableDepth(c4.depth)) {
+        resumeOnCpu();
+        return;
+      }
+      const runningOnGpu = !!native;
       if (runningOnGpu && !renderer) return;
       const target = runningOnGpu ? renderer!.getRenderTarget() : null;
       const mrt = runningOnGpu ? renderer!.getMRT() : null;
@@ -423,7 +463,7 @@ export function createWave4Scene({ ledger, world, field, uniforms, stamp }: Scen
         completed = serial;
       } catch (error) {
         if (!ledgerRefused(error)) throw error;
-        fallback();
+        resumeOnCpu();
       } finally {
         if (runningOnGpu) { renderer!.setRenderTarget(target); renderer!.setMRT(mrt); }
       }

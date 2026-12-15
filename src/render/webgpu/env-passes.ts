@@ -1856,13 +1856,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (swapped || frame.cut) staticCache.invalidate();
       win.terrain.update();
       win.vegetation.setQuality(state.quality);
-      win.culler.update(camera,rig.key,perspective,hf,true);
       win.water.envBoost.value=.45/Math.max(.02,scene.environmentIntensity);
       win.water.perspective.value=+perspective;
       // Canopy visibility affects dynamic foliage casters only, never rigid C1 static geometry.
       if (win.vegetation.canopy.visible !== layers.canopy) win.vegetation.canopy.visible = layers.canopy;
       vegOpts.camera = camera; vegOpts.viewH = viewH; vegOpts.on = layers.fruit;
-      win.vegetation.update(world,state.quality,env.daylight,perspective,vegOpts);
       weather!.update(state);
       u.uCloudOffset.value.copy(cloudSheet.offset.value);
       territory.update(world,dt,elapsed,layers.territory,view.highlightTroopId ?? null,env.daylight,win.terrain.height);
@@ -1898,6 +1896,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       finally { currentPoses=undefined; }
       updateStamp(frame.win,u,stamp,pixels);
       wave4?.compute(frame,poses);
+      frame.win.culler.update(frame.camera,rig.key,perspective,hf,true);
+      frame.win.vegetation.update(world,state.quality,frame.env.daylight,perspective,vegOpts);
       const { water }=poses;
       if (!reset && frame.simRate<180) for (let i=0;i<Math.min(water.count,MAX_WATER);i++) {
         const j=8*i, d=water.data;
