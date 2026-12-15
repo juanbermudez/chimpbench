@@ -6,13 +6,13 @@ import { clamp, unit, type Vec3 } from './pack-glb.ts';
 
 export const families = [
   { id: 0, name: 'adult-male', ref: { age: 22, sex: 'male' }, mass: 45, size: 1, head: 1,
-    teeth: 32, bodyTriangles: 21_000, faceTriangles: 7_400, lod0Triangles: 6_350, lod0Bytes: 130_000, cards: 256 },
+    teeth: 32, bodyTriangles: 21_000, faceTriangles: 7_400, lod0Triangles: 6_350, lod0Bytes: 130_000, lod0BustVertices: 4_200, cards: 256 },
   { id: 1, name: 'adult-female', ref: { age: 22, sex: 'female' }, mass: 36, size: .9283, head: 1.0379,
-    teeth: 32, bodyTriangles: 21_000, faceTriangles: 7_400, lod0Triangles: 6_350, lod0Bytes: 130_000, cards: 256 },
+    teeth: 32, bodyTriangles: 21_000, faceTriangles: 7_400, lod0Triangles: 6_350, lod0Bytes: 130_000, lod0BustVertices: 4_200, cards: 256 },
   { id: 2, name: 'juvenile', ref: { age: 7, sex: 'male' }, mass: 19, size: .7502, head: 1.1545,
-    teeth: 28, bodyTriangles: 17_000, faceTriangles: 6_400, lod0Triangles: 3_100, lod0Bytes: 80_000, cards: 192 },
+    teeth: 28, bodyTriangles: 17_000, faceTriangles: 6_400, lod0Triangles: 3_100, lod0Bytes: 80_000, lod0BustVertices: 2_700, cards: 192 },
   { id: 3, name: 'infant', ref: { age: 1.5, sex: 'male' }, mass: 6, size: .5109, head: 1.3990,
-    teeth: 20, bodyTriangles: 7_500, faceTriangles: 3_500, lod0Triangles: 1_800, lod0Bytes: 60_000, cards: 128 },
+    teeth: 20, bodyTriangles: 7_500, faceTriangles: 3_500, lod0Triangles: 1_800, lod0Bytes: 60_000, lod0BustVertices: 2_000, cards: 128 },
 ] as const;
 export type Family = typeof families[number];
 

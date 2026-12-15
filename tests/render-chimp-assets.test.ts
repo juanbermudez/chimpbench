@@ -371,7 +371,12 @@ for (const family of families) test(`${family.name} GLBs decode on Skeleton v2 w
       if (lod === 0) {
         const { bust, ruff } = meta.ranges;
         assert.equal(bust.firstIndex, 0);
-        assert.ok(index.array.slice(0, bust.indexCount).every(i => i < bust.vertexCount));
+        const portraitVertices = new Set(index.array.slice(0, bust.indexCount));
+        const portraitCap = [4200,4200,2700,2000][family.id];
+        assert.equal(portraitVertices.size,bust.vertexCount);
+        assert.ok(portraitVertices.size<=portraitCap,`${id} portrait prefix ${portraitVertices.size}/${portraitCap} vertices`);
+        assert.ok([...portraitVertices].every(i => i < bust.vertexCount && i < portraitCap));
+        console.log(`${id} portrait prefix ${portraitVertices.size}/${portraitCap} vertices, max index ${Math.max(...portraitVertices)}`);
         assert.ok(ruff.firstIndex < bust.indexCount);
         assert.ok(ruff.firstIndex + ruff.indexCount <= index.count);
       }
@@ -401,9 +406,8 @@ for (const family of families) test(`${family.name} GLBs decode on Skeleton v2 w
     } else if (lod === 0) assert.ok(file.length <= family.lod0Bytes);
     else {
       assert.ok(vertices < 6000);
-      for (const {side,gap,droop,intrusion} of lidSurface(items[0],meta)) {
-        assertLid(`${id} eye ${side}`,gap,droop,intrusion);
-      }
+      assert.ok(file.length<=130_000);
+      for (const reading of lidSurface(items[0],items,meta)) assertLid(`${id} eye ${reading.side}`,reading);
     }
     console.log(`${id} ${file.length} B ${vertices} vertices ${triangles} triangles ${morphs} morphs`);
   }
@@ -446,78 +450,134 @@ test('decoded LOD3 family sculpts share one anatomical atlas',async()=>{
   }
 });
 
-function assertLid(label:string,gap:number,droop:number,intrusion:number) {
-  console.log(`${label}: blink gap ${gap} mm, drowsy aperture ${droop}, gaze intrusion ${intrusion} mm`);
-  assert.ok(gap<=.5&&droop>=.45&&droop<=.65&&intrusion===0,`${label} blink/droop/intrusion ${gap}/${droop}/${intrusion}`);
+const lidSections = Array.from({length:49}, (_,i)=>(i-24)*.0005);
+
+function lidPass({central, full, mesh, intrusion}: LidReading) {
+  return [central,full,mesh].every(({blink,drowsy})=>blink<=.5&&drowsy>=.45&&drowsy<=.65) && intrusion===0;
 }
 
-function lidSurface(face: SkinnedMesh, meta: FamilyExtras) {
-  const g=face.geometry, pos=g.getAttribute('position'), indices=g.getIndex()!;
-  const shapes=g.morphAttributes.position!, part=g.getAttribute('_part');
-  const rest=Array.from({length:pos.count},(_,i)=>add(meta.quant.offset,
-    mul([pos.getX(i),pos.getY(i),pos.getZ(i)],meta.quant.scale)));
-  const result:{side:string; gap:number; droop:number; intrusion:number}[]=[];
+type Aperture = { blink: number; drowsy: number };
+type LidReading = { side: string; central: Aperture; full: Aperture; mesh: Aperture; intrusion: number };
+
+function assertLid(label: string, reading: LidReading) {
+  console.log(`${label} ${JSON.stringify(reading)}`);
+  assert.ok(lidPass(reading), `${label} failed lid clearance or aperture`);
+}
+
+function sectionDepth(triangles: readonly Vec3[][], radius: number, spacing: number) {
+  const rows = Math.ceil(2*radius/spacing);
+  const depths = lidSections.map(()=>new Float64Array(rows).fill(-Infinity));
+  for (const [a,b,c] of triangles) {
+    const left=Math.min(a[0],b[0],c[0]), right=Math.max(a[0],b[0],c[0]);
+    const tri=[a,b,c];
+    for (const [column,sample] of lidSections.entries()) {
+      if (sample<=left||sample>right) continue;
+      const edge: Vec3[]=[];
+      for (let i=0;i<3;i++) {
+        const u=tri[i],v=tri[(i+1)%3];
+        if ((u[0]<sample)===(v[0]<sample)) continue;
+        edge.push(add(u,mul(sub(v,u),(sample-u[0])/(v[0]-u[0]))));
+      }
+      if (edge.length!==2) continue;
+      const [lo,hi]=edge.sort((u,v)=>u[1]-v[1]), height=hi[1]-lo[1];
+      if (height<=0) continue;
+      const from=Math.max(0,Math.ceil((lo[1]+radius)/spacing));
+      const to=Math.min(rows-1,Math.floor((hi[1]+radius)/spacing));
+      for (let row=from;row<=to;row++) {
+        const y=row*spacing-radius, z=lo[2]+(y-lo[1])*(hi[2]-lo[2])/height;
+        depths[column][row]=Math.max(depths[column][row],z);
+      }
+    }
+  }
+  return depths;
+}
+
+function lidSurface(face: SkinnedMesh, meshes: SkinnedMesh[], meta: FamilyExtras): LidReading[] {
+  const geometry=face.geometry, shapes=geometry.morphAttributes.position!, faceParts=geometry.getAttribute('_part');
+  const result: LidReading[]=[];
   for (const [side,sign,blink,drowsy] of [['L',1,17,19],['R',-1,18,20]] as const) {
     const centre=meta.landmarks[`eye${side}`] as Vec3;
     const yaw=sign*(meta.landmarks.eyeYaw as number), radius=meta.landmarks.eyeRadius as number;
     const front:Vec3=[Math.sin(yaw),0,Math.cos(yaw)], transverse:Vec3=[Math.cos(yaw),0,-Math.sin(yaw)];
+    const directions:Vec3[]=[];
+    for (const turn of [-.6,0,.6]) for (const pitch of [-.4,0,.4]) {
+      directions.push([Math.cos(pitch)*Math.sin(yaw+turn),Math.sin(pitch),Math.cos(pitch)*Math.cos(yaw+turn)]);
+    }
     let intrusion=0;
+    const checkClearance=(p:Vec3)=>{
+      const r=Math.hypot(...p);
+      for (const gaze of directions) {
+        const t=Math.max(0,Math.min(1,(dot(p,gaze)/r-.83)/.17));
+        intrusion=Math.max(intrusion,radius+.001*t*t*(3-2*t)-r);
+      }
+    };
+    const spacing=.00005, eyeSpacing=.00002;
     const opening=(target?:number)=>{
-      const points=rest.map((p,i)=>{
-        const d:Vec3=target===undefined?[0,0,0]:mul(
-          [shapes[target].getX(i),shapes[target].getY(i),shapes[target].getZ(i)],meta.quant.scale);
-        return sub(add(p,d),centre);
-      });
-      const local=points.map(p=>[dot(transverse,p),p[1],dot(front,p)] as Vec3);
-      if (target!==undefined) for (const [i,p] of points.entries()) {
-        const [x,,z]=local[i],r=Math.hypot(...p),shape=shapes[target];
-        if (Math.abs(x)>.012||z<.006||r>.020||!Math.hypot(shape.getX(i),shape.getY(i),shape.getZ(i))) continue;
-        for (const y of [-.6,0,.6]) for (const pitch of [-.4,0,.4]) {
-          const gaze:Vec3=[Math.cos(pitch)*Math.sin(yaw+y),Math.sin(pitch),Math.cos(pitch)*Math.cos(yaw+y)];
-          const t=Math.max(0,Math.min(1,(dot(p,gaze)/r-.83)/.17));
-          const peak=radius+.001*t*t*(3-2*t);
-          intrusion=Math.max(intrusion,peak-r);
-        }
-      }
-      let widest=0;
-      const spacing=.00005, rows=Math.ceil(2*radius/spacing);
-      for (const sample of [-.003,0,.003]) {
-        const depth=new Float64Array(rows).fill(-Infinity);
+      const faceTriangles:Vec3[][]=[], eyeTriangles:Vec3[][]=[], tissue:Vec3[][]=[];
+      for (const mesh of meshes) {
+        if (mesh.name==='groom') continue;
+        const g=mesh.geometry, pos=g.getAttribute('position'), indices=g.getIndex()!, parts=g.getAttribute('_part');
+        const shape=mesh===face && target!==undefined ? shapes[target] : undefined;
+        const moving=new Uint8Array(pos.count);
+        const world=Array.from({length:pos.count},(_,i)=>{
+          const d:Vec3=shape?[shape.getX(i),shape.getY(i),shape.getZ(i)]:[0,0,0];
+          const p=sub(add(meta.quant.offset,mul(add([pos.getX(i),pos.getY(i),pos.getZ(i)],d),meta.quant.scale)),centre);
+          if (d.some(Boolean)&&(faceParts.getX(i)&255)===2) {
+            moving[i]=1;
+            checkClearance(p);
+          }
+          return p;
+        });
+        const local=world.map(p=>[dot(transverse,p),p[1],dot(front,p)] as Vec3);
         for (let corner=0;corner<indices.count;corner+=3) {
-          const ids=[0,1,2].map(j=>indices.getX(corner+j));
-          if(ids.some(i=>(part.getX(i)&255)!==2))continue;
+          const ids=[indices.getX(corner),indices.getX(corner+1),indices.getX(corner+2)];
           const tri=ids.map(i=>local[i]);
-          const edge:Vec3[]=[];
-          for (let k=0;k<3;k++) {
-            const a=tri[k],b=tri[(k+1)%3];
-            if ((a[0]<sample)===(b[0]<sample)) continue;
-            const t=(sample-a[0])/(b[0]-a[0]);
-            edge.push(add(a,mul(sub(b,a),t)));
+          // Check the surface between the packed vertices on the moving lid panel.
+          if (ids.every(i=>moving[i])) {
+            const [a,b,c]=ids.map(i=>world[i]);
+            for (let u=0;u<=4;u++) for (let v=0;v<=4-u;v++) {
+              checkClearance(add(mul(a,1-(u+v)/4),add(mul(b,u/4),mul(c,v/4))));
+            }
           }
-          if (edge.length!==2) continue;
-          const [a,b]=edge.sort((a,b)=>a[1]-b[1]), len=b[1]-a[1];
-          if (len<=0) continue;
-          const from=Math.max(0,Math.ceil((a[1]+radius)/spacing));
-          const to=Math.min(rows-1,Math.floor((b[1]+radius)/spacing));
-          for (let row=from;row<=to;row++) {
-            const y=row*spacing-radius;
-            depth[row]=Math.max(depth[row],a[2]+(y-a[1])*(b[2]-a[2])/len);
+          if (tri.every(p=>p[0]<-.012)||tri.every(p=>p[0]>.012)||tri.every(p=>p[1]<-radius)||
+            tri.every(p=>p[1]>radius)||tri.every(p=>p[2]<0)) continue;
+          if (ids.every(i=>(parts.getX(i)&255)===3)) {
+            eyeTriangles.push(tri);
+            continue;
           }
+          tissue.push(tri);
+          if (mesh!==face||ids.some(i=>(parts.getX(i)&255)!==2)) continue;
+          faceTriangles.push(tri);
         }
-        let uncovered=0;
-        for (const [i,surface] of depth.entries()) {
-          const y=i*spacing-radius,r2=sample*sample+y*y;
-          if (r2<radius*radius&&surface<Math.sqrt(radius*radius-r2)) uncovered++;
-        }
-        widest=Math.max(widest,uncovered*spacing);
       }
-      return widest;
+      assert.ok(eyeTriangles.length,'Missing decoded type-3 eye mesh');
+      const faceDepth=sectionDepth(faceTriangles,radius,spacing), eyeDepth=sectionDepth(eyeTriangles,radius,eyeSpacing);
+      const tissueDepth=sectionDepth(tissue,radius,eyeSpacing);
+      let central=0, full=0, mesh=0;
+      for(const [column,x] of lidSections.entries()){
+        let exposed=0;
+        for (const [row,depth] of faceDepth[column].entries()) {
+          const y=row*spacing-radius,r2=x*x+y*y;
+          if (r2<radius*radius&&depth<Math.sqrt(radius*radius-r2)) exposed++;
+        }
+        let run=0;
+        for (let row=0;row<eyeDepth[column].length;row++) {
+          run=eyeDepth[column][row]>tissueDepth[column][row] ? run+1 : 0;
+          mesh=Math.max(mesh,run);
+        }
+        if ([18,24,30].includes(column)) central=Math.max(central,exposed);
+        full=Math.max(full,exposed);
+      }
+      return {central,full,mesh};
     };
     const blinkIndex=face.morphTargetDictionary?.[FACS_NAMES[blink]];
     const drowsyIndex=face.morphTargetDictionary?.[FACS_NAMES[drowsy]];
     assert.ok(blinkIndex!==undefined&&drowsyIndex!==undefined,'Missing eyelid targets');
-    const neutral=opening(), gap=opening(blinkIndex), droop=opening(drowsyIndex)/neutral;
-    result.push({side,gap:1000*gap,droop,intrusion:1000*intrusion});
+    const neutral=opening(), closed=opening(blinkIndex), droop=opening(drowsyIndex);
+    const aperture=(scan:keyof typeof neutral):Aperture=>({
+      blink:1000*(scan==='mesh'?eyeSpacing:spacing)*closed[scan],drowsy:droop[scan]/neutral[scan],
+    });
+    result.push({side,central:aperture('central'),full:aperture('full'),mesh:aperture('mesh'),intrusion:1000*intrusion});
   }
   return result;
 }
@@ -677,9 +737,9 @@ for (const family of families) test(`${family.name} decoded expression and conta
     if (!valid) failures.push(`${name} tooth pixels ${upper}/${lower}`);
     if (lipContact||tongueContact) failures.push(`${name} lip/tongue contact ${lipContact}/${tongueContact}`);
   }
-  for (const {side,gap,droop,intrusion} of lidSurface(face,meta)) {
-    console.log(`${family.name} eye ${side} blink gap ${gap} mm, drowsy aperture ${droop}, gaze intrusion ${intrusion} mm`);
-    if (gap>.5||droop<.45||droop>.65||intrusion>0) failures.push(`eye ${side} blink/droop/intrusion ${gap}/${droop}/${intrusion}`);
+  for (const reading of lidSurface(face,meshes,meta)) {
+    console.log(`${family.name} eye ${reading.side} ${JSON.stringify(reading)}`);
+    if (!lidPass(reading)) failures.push(`eye ${reading.side} ${JSON.stringify(reading)}`);
   }
   for(const row of metrics){
     if (row.stretch>2.2||row.minArea<.15||row.folds>0||row.crossings>0) {

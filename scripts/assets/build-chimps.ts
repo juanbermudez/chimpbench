@@ -33,7 +33,7 @@ export async function buildChimps(_input: string, _cache: string, scratch: strin
     if (family.id === 0) bakeShell = lod3.slice(0,2);
     const lowDetail = await Promise.all([eyes(0),oral(family,points,0)].map(async part=>
       ({name:part.name,...await tangents(part.vertices,part.indices)})));
-    const { mesh, ranges } = lod0Ranges(combine([lowBody,lowFace,...lowDetail]));
+    const { mesh, ranges } = lod0Ranges(combine([lowBody,lowFace,...lowDetail]),family);
     const referenceSpace = (parts: Part[]) => parts.map(part => ({
       ...part, vertices: part.vertices.map(vertex => referenceVertex(vertex, morph)),
     }));

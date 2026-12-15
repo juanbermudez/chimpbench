@@ -74,7 +74,6 @@ function facialDelta(v: Vertex, r: Region, channel: number): Vec3 {
   const corner = smooth((.051-Math.abs(p[0]))/.025);
   const rim = v.lipSide !== undefined;
   const magnitude = r.mm / 1000 * w * w * blend * (rim ? corner : 1);
-  // Blink intentionally moves the lower lid through only 1.5 mm.
   const amplitude = Math.min(1, Math.hypot(...d));
   return mul(unit([side*d[0],d[1],d[2]]),magnitude*amplitude);
 }
@@ -87,15 +86,19 @@ function lidDelta(v:Vertex,side:number,channel:number):Vec3 {
   const r=Math.hypot(y,z), radial=Math.hypot(x,y,z);
   // The orbital socket inside the eyeball stays fixed. The visible panel
   // begins outside the entire swept corneal envelope, including its bulge.
-  const clearance=.01358;
-  if (radial<clearance||z<.005) return zero;
-  const lateral=smooth((.017-Math.abs(x))/.006);
+  const outerArc=smooth((Math.abs(x)-.003)/.007);
+  const clearance=.01358-.00012*outerArc;
+  const socketDepth=.005-.002*outerArc;
+  if (radial<clearance||z<socketDepth) return zero;
+  const lateral=smooth((.019-Math.abs(x))/.005);
   const vertical=smooth((.023-Math.abs(y))/.014);
-  const front=smooth((z-.005)/.004);
-  const mobility=lateral*vertical*front*smooth((radial-clearance)/.0007);
-  const opening=(channel<19?.0054:.0050)*Math.sqrt(Math.max(.22,1-(x/.014)**2));
-  const closing=channel<19?1:.52;
-  const shift=mobility*closing*Math.min(Math.abs(y)*.985,opening);
+  const front=smooth((z-socketDepth)/(.004-.0015*outerArc));
+  const mobility=lateral*vertical*front*smooth((radial-clearance)/(.0007-.00035*outerArc));
+  // Both lid margins approach the equator of the same eye-local sphere.
+  // Retain the excursion at the canthi, then fade into the adjacent skin.
+  const excursion=(channel<19?.0054:.0050)+.0030*outerArc;
+  const closing=channel<19?1:.52+.06*outerArc;
+  const shift=mobility*closing*Math.min(Math.abs(y)*.985,excursion);
   const height=y-Math.sign(y)*shift;
   const minimum=Math.sqrt(Math.max(0,.0151**2-x*x));
   const radius=r+Math.max(0,minimum-r)*mobility;

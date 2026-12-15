@@ -1672,19 +1672,33 @@ export function combine(parts: Part[]) {
   return { name: 'body', vertices, indices };
 }
 
-export function lod0Ranges(part: Part) {
+function infantPortrait(x:number,y:number,z:number) {
+  const ear=smooth((Math.abs(x)-(EAR.c[0]-.008))/.028)*smooth((.060-Math.abs(y-EAR.c[1]))/.017);
+  const crown=smooth((y-1.194)/.033);
+  const back=.045-.041*ear-.012*crown;
+  return y>.982&&z>back || y>.936&&z>.042&&Math.abs(x)<.075;
+}
+
+export function lod0Ranges(part: Part, family?: Family) {
   const runs: number[][] = [[], [], [], []];
   for (let i = 0; i < part.indices.length; i += 3) {
     const tri = part.indices.slice(i, i + 3);
     const [x, y, z] = mul(tri.map(j => part.vertices[j].p).reduce(add), 1 / 3);
-    const bust = y > .965 || (y > .902 && z > -.065 && Math.abs(x) < .13);
-    const ruff = y > .853 && y < 1.09 && (z < .02 || Math.abs(x) > .11);
+    // Keep the infant's front neck and let the back cut curve around the
+    // ear and crown silhouette. Every triangle stays in the full LOD0.
+    const bust = family?.id === 3
+      ? infantPortrait(x,y,z)
+      : y > .965 || (y > .902 && z > -.065 && Math.abs(x) < .13);
+    const neckSide = family?.id === 3 && Math.abs(x) > .048 && z < .075;
+    const ruff = y > .853 && y < (family?.id === 3 ? 1.11 : 1.09) && (z < .02 || Math.abs(x) > .11 || neckSide);
     runs[bust ? Number(ruff) : ruff ? 2 : 3].push(...tri);
   }
   const [a, b, c] = runs.map(run => run.length);
   const mesh = compact({ ...part, indices: runs.flat() });
   const bustIndices = mesh.indices.slice(0, a + b);
   const bustVertices = new Set(bustIndices).size;
+  if (family) invariant(bustVertices <= family.lod0BustVertices,
+    `${family.name} LOD0 portrait: ${bustVertices}/${family.lod0BustVertices} vertices`);
   return { mesh, bust: { ...mesh, vertices: mesh.vertices.slice(0, bustVertices), indices: bustIndices },
     ranges: { bust: { firstIndex: 0, indexCount: a + b, vertexCount: bustVertices },
       ruff: { firstIndex: a, indexCount: b + c, vertexCount: new Set(mesh.indices.slice(a, a + b + c)).size } } };
