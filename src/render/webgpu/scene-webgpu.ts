@@ -50,11 +50,11 @@ import { tapDevice, type GpuTap } from './gpu-tap';
 import { LEDGER_CAP, createGpuLedger, type GpuLedger, type LedgerScope } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
-import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
+import { createBodyPacker } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
 import { FIELD_SWAP_BUDGET_MS, bindingTier, collectWarmTargets, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
-import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
+import { bindWave3Actors, createSceneChimpMaterials, createWave3Portrait } from './w3-scene-wiring';
 import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, prepassOutputs, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
 /** Internal pixels per CSS pixel before the temporal upscale: 1920×1200 into 2880×1800 at High, 1440×900 at Smooth. */
@@ -485,7 +485,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const subjects: number[] = [];
     const view: EnvView = { layers, subjects };
     const passes: EnvPasses = owner.own(envKind === 'stub' ? createStubEnvPasses(mats, owner) : createEnvPasses({
-      scene, uniforms, world, field, container: host, view, ledger,
+      scene, uniforms, world, field, container: host, view, ledger, wave3: ledger,
       // A field window's bytes are reserved by the swap (createFieldSwap below), before the passes prepare it.
       fieldSwapOwnsWindows: !!field,
       ...createSceneEnvOutputs(),
@@ -574,7 +574,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const envQueries = createEnvWindowQueries(() => win);
     const groundHeight = envQueries.groundHeight;
     const creatures = owner.own(createCreatures({
-      scene, world, container: host, assets,
+      scene, world, container: host, assets, compression: compression as Compression,
       ...envQueries,
       // Drinking lips ring the water when real passes are active; wading (0.8) is driven once via poses.water in env-passes.
       ripple: (x, z, strength) => { forwardCreatureRipple(real, x, z, strength, envFrame.cut, envFrame.simRate); },
@@ -602,8 +602,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       keyVisibility: (p, n) => real.keyVisibilityFast(p, n),
       irradiance: (p, d) => real.irradianceChimp(p, d),
     } : passes.light;
-    const chimpSets: { high: ChimpMaterials | null; smooth: ChimpMaterials | null } = { high: null, smooth: null };
-    const chimpSet = () => chimpSets[smooth ? 'smooth' : 'high'] ??= owner.own(createChimpMaterials(bones, previous, chimpLight, look.look, look.xray, smooth));
+    const chimpMaterials = createSceneChimpMaterials(owner,creatures,bones,previous,chimpLight,look.look,look.xray);
     const packer = createBodyPacker(
       (id, _bytes, { buffer, index, replaced }) => reservePackedBodyBuffers(ledger, trimmed, id, buffer, index, replaced),
       id => ledger.release(`chimp-mesh:${id}`),
@@ -618,32 +617,14 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     });
     // The UI's picture of one animal (webgpu-portrait.ts): the layer's portrait instance with a still of the body, lit
     // for a view of its own. Both exist from the first request on.
-    let portrait: GpuPortrait | null = null, still: T.NodeMaterial | null = null;
-    function bindPortrait(mesh: T.Mesh): boolean {
-      still ??= owner.own(createChimpStill(bones, portraitLight(passes.light), look!.look));
-      if (mesh.material !== still) mesh.material = still;
-      return packer.bind(mesh);
-    }
+    let portraitHost: ReturnType<typeof createWave3Portrait> | null = null;
+    let portrait: ReturnType<typeof createWave3Portrait>['portrait'] | null = null;
     /**
      * After the creature layer's update, every frame: its meshes get this renderer's materials. Finer levels and the
      * close-up model arrive later, and the shells move to a finer level's buffers when one does.
      */
     function bindActors() {
-      const set = chimpSet();
-      for (const node of actors.children) {
-        const name = node.name;
-        const material = name.startsWith('chimps-lod') ? set.body : name.startsWith('chimps-shells') ? set.shell : name === 'chimps-shadow' ? set.shadow
-          : name === 'chimps-xray' ? set.xrayFill : name === 'chimps-xray-outline' ? set.xrayLine : null;
-        if (!material) continue;
-        const mesh = node as T.InstancedMesh;
-        if (mesh.material !== material) {
-          mesh.material = material;
-          // The caster proxy is drawn into the shadow map only.
-          if (material === set.shadow) mesh.layers.set(1);
-        }
-        // A body whose buffer the ledger refuses is not drawn; the creature layer sets the count again next frame.
-        if (!packer.bind(mesh)) mesh.count = 0;
-      }
+      bindWave3Actors(actors,chimpMaterials,smooth,packer);
       aux.bind();
     }
     const position = (id: number, out: T.Vector3) => {
@@ -803,6 +784,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // until the next one is committed the frame is held, so the last picture stays up and nothing else is created.
     let windowOff = false;
     function disposeWindow(w: EnvWindow) {
+      real?.releaseWave3Window(w);
       field!.dispose(w);
       // r186 ties node attributes to the first render object of a geometry.
       // The kit keeps that geometry, but each window owns new instance streams.
@@ -1052,7 +1034,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
           gpu.setRenderTarget(sceneRT);
           gpu.setMRT(null);
           try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
-          gpu.render(scene, camera);
+          if (!real?.renderWave3(gpu,envFrame,sceneRT,shown)) gpu.render(scene,camera);
           passes.afterOpaque(gpu, envFrame, targets);
           camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
           if (shown && sceneTextures()) { post!.render(inputs, context!.getCurrentTexture().createView(), serial); return true; }
@@ -1121,9 +1103,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         const at = serial;
         void device!.queue.onSubmittedWorkDone().then(() => { fence = false; retired = at; ledger.retire(at); }, () => { fence = false; });
       }
+      // A pacing tick never starts a frame. The next admitted draw refreshes the opaque snapshot.
       if (!shouldRender(pace, now, debug.frameCap, smooth)) return;
       // An arriving window's frame waits for the GPU to finish the one before it.
-      if (arrival.busy) return;
+      if (arrival.busy) { real?.clearWave3Water(); return; }
       const dt = Math.min(0.1, frame.dt || elapsed / 1000);
       // The window on screen has left to make room for the next (vacateWindow). Until one is in nothing is drawn,
       // sized or created for anything else. The camera goes on (the rig reads nothing from the GPU), and the swap
@@ -1136,7 +1119,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         if (!next) return;
         commitWindow(next);
       }
-      if (sizeDirty && !applySize()) return;
+      if (sizeDirty && !applySize()) { real?.clearWave3Water(); return; }
 
       // 1 Begin.
       assetPump.begin();
@@ -1412,9 +1395,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         timer = measured; post = made; renderer = gpu;
         published = true;
         const keyLight = scene.getObjectByName('key-light') as T.DirectionalLight | undefined;
-        portrait = createGpuPortrait({ renderer: gpu, scene, bind: bindPortrait, reserve: bytes => ledger.reserve('portrait', bytes, 'char'),
-          within: fn => ledger.within('portrait', 'char', fn),
+        portraitHost = createWave3Portrait({ renderer:gpu, scene, creatures, ledger, rows:bones, light:passes.light,
+          look:look!.look, bindHeroMesh:mesh => packer.bind(mesh), queue, serial:() => serial,
           shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
+        portrait = portraitHost.portrait;
         resize();
         Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, arrival: arrival.stats, gpuTimes, gpuLog, portrait, probe,
           frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
@@ -1458,10 +1442,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         swap?.cancel();
         // Off the page at once, whatever still has to wait below.
         host.remove();
-        const finish = () => {
+        const finish = async () => {
           // The creature layer gets its own materials back before it is disposed with the rest.
+          if (portraitHost) await portraitHost.dispose();
           aux.dispose();
-          portrait?.dispose();
           if (field && !windowOff) disposeWindow(win);
           post?.dispose();
           timer.dispose();
@@ -1472,7 +1456,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // A cancelled warm-up may still be compiling a window against the renderer, the scene and its targets: they
         // outlive it. Its window is disposed first, when the compile settles (webgpu-field.ts).
         if (swap?.draining) void swap.drained().then(finish, finish);
-        else finish();
+        else void finish();
       },
     };
   }

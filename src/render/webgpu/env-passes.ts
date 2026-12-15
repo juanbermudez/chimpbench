@@ -89,6 +89,8 @@ import {
 } from './froxel-fog';
 import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type EnvLightContext, type SceneOutputs, type V3 } from './tsl-env';
 import { bindWaterSteps, type WaterSync } from './tsl-water';
+import type { GpuLedger } from './ledger';
+import { bindWave3ShoreProbe, createWave3Canopy, createWave3Water, createWoodShadowRouting } from './w3-scene-wiring';
 import { createWebGPUSky } from './webgpu-sky';
 import { createWebGPUWeather } from './tsl-weather';
 import { bindOverview } from './tsl-overview';
@@ -119,6 +121,8 @@ export interface EnvOptions {
   container?: HTMLElement;
   view?: EnvView;
   ledger?: EnvLedger;
+  /** Enable the scene-owned Wave 3 forward assembly. */
+  wave3?: GpuLedger;
   /** Only when C1 FieldSwap reserves windowGpuBytes(win) before prepare and owns its fence. */
   fieldSwapOwnsWindows?: boolean;
   /** Only for a split pass with independently unblended motion. */
@@ -629,6 +633,9 @@ export interface MountedEnvironment extends EnvPasses {
   /** Call before lowering the shared ceiling. On false, retry after C1 retires the outgoing frame. */
   setTier(smooth: boolean): boolean;
   setPrepass(active: boolean): void;
+  renderWave3(gpu: T.WebGPURenderer, frame: EnvFrame, target: T.RenderTarget, shown: boolean): boolean;
+  clearWave3Water(): void;
+  releaseWave3Window(win: EnvWindow): void;
 }
 
 export function createEnvPasses(options: EnvOptions): MountedEnvironment {
@@ -728,7 +735,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     cascadeCallbackInvoked++;
     if (!object.castShadow) return;
     if (activeCasterGroup !== 'all') {
-      const kind = casterKind.get(object) ?? 'dynamic';
+      const base = casterKind.get(object) ?? 'dynamic';
+      const kind = movingWood?.group(object,base) ?? base;
       if (kind !== activeCasterGroup) return;
     }
     activeRenderGpu?.renderObject?.(object, sc, cam, geometry, material, group, lightsNode, clippingContext, passId);
@@ -1059,6 +1067,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   }
   const root = new T.Group(), windowGroup = new T.Group(), tile = new T.Group();
   root.add(windowGroup,tile); scene.add(root);
+  const movingWood = options.wave3 && createWoodShadowRouting();
+  const waterOptics = options.wave3 && createWave3Water(options.wave3);
+  const crownImpostors = options.wave3 && createWave3Canopy(options.wave3,
+    { ...light, keyVisibility:keyVisibilityFast, irradiance:irradianceFast },u,() => tierSmooth,sceneOutputs);
   const territory = createWebGPUTerritory(u,owner), markers = createWebGPUStimuli(owner);
   root.add(territory.curtains,markers.group);
   const fruit = field ? createFruitLayer(world,owner,u.uFieldFruit) : null;
@@ -1445,6 +1457,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   }
 
   function retireHigh() {
+    waterOptics?.clear();
     // On downgrade retire ALL promoted resources before requesting any
     // replacement. After a cap drop, retaining even one can prevent the
     // others from ever fitting. C1 keeps their bytes until the GPU fence.
@@ -1658,6 +1671,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     yield;
     yield* installSurfaces(win,maps,history,sceneOutputs);
     const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion,envLightContext);
+    if (options.wave3) bindWave3ShoreProbe(win,light,envLightContext.smooth);
+    crownImpostors?.install(win);
     prepared.set(win,sync);
     // The first window binds before adoption, later windows after reservation.
     rows.claim(describeWindow(win).name,sync.records);
@@ -1689,6 +1704,19 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   }
   return {
     view, sky, light, keyVisibilityFast, irradianceChimp, overview, setTier, retireHigh,
+    renderWave3(gpu,frame,target,shown) {
+      if (!waterOptics) return false;
+      check(frame);
+      crownImpostors?.update(frame,shown);
+      waterOptics.render(gpu,scene,frame,target,shown);
+      return true;
+    },
+    clearWave3Water() { waterOptics?.clear(); },
+    releaseWave3Window(win) {
+      if (win !== active) return;
+      waterOptics?.dispose();
+      crownImpostors?.dispose();
+    },
     windowGpuBytes: win => describeWindow(win).inventory.bytes,
     claimWindow(win,row) {
       const cost = describeWindow(win);
@@ -1736,6 +1764,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         if (active!==win) windows.get(active)?.release?.();
       }
       windowGroup.add(...roots(win));
+      waterOptics?.mount(win.water,sync,nextEpoch);
+      crownImpostors?.mount(win,nextEpoch);
       for (let i = tilePasses; i < passes.length; i++) prepassMaterials.delete(passes[i].pre);
       passes.length=tilePasses;
       register(terrain.group,win.owner); register(vegetation.group,win.owner);
@@ -1887,7 +1917,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const keyDot = Math.min(1, Math.max(-1, lastShadowKeyDir.dot(u.uKeyDir.value)));
       const keyDrifted = Math.acos(keyDot) * 180 / Math.PI >= CSM_KEY_DRIFT_DEG;
       // Separate hard scene/sun invalidation from purely temporal resetHistory.
-      const staticInvalidated = swapped || frame.cut || keyDrifted;
+      const woodChanged = movingWood?.update(u.uWind.value);
+      const staticInvalidated = swapped || frame.cut || keyDrifted || woodChanged === true;
       if (staticInvalidated) {
         lastShadowKeyDir.copy(u.uKeyDir.value);
         // Invalidate prior cache & readiness immediately so any failure or throw never retains stale state.
@@ -2163,6 +2194,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       finished=serial; last=state.elapsed; swapped=false;
     },
     dispose() {
+      waterOptics?.dispose(); crownImpostors?.dispose();
       scene.remove(root); scene.fogNode=originalFog;
       const oldShadowRow = shadowTier !== 'none' ? shadowRowName : null;
       disposeShadows();

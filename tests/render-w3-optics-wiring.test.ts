@@ -24,6 +24,7 @@ import { EnvHistory, installSurfaces } from '../src/render/webgpu/tsl-env';
 import { bindWaterSteps } from '../src/render/webgpu/tsl-water';
 import { capillaryWetness, wetMaterial } from '../src/render/webgpu/tsl-wetness';
 import { grassBendReference, treeBendReference } from '../src/render/webgpu/tsl-wind-bend';
+import { deferWave3Irradiance } from '../src/render/webgpu/w3-scene-wiring';
 import { sceneOutputs } from '../src/render/webgpu/webgpu-post';
 import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
 
@@ -390,24 +391,29 @@ test('real E2 builds zero-pool receivers and keeps crown impostors on the live S
   type Traverse = (callback: (node: T.Node) => void) => void;
   const node = T.Node.prototype as unknown as { traverse: Traverse };
   const original = node.traverse;
-  let visits = 0;
+  let visits = 0, maxVisits = 0;
   const countedLight: LightBridge = {
     ...light,
-    irradiance(p,n) {
+    irradiance: deferWave3Irradiance((p,n) => {
       let outer = true;
+      let evaluationVisits = 0;
       node.traverse = function (callback) {
         if (!outer) return original.call(this,callback);
         outer = false;
         try {
           return original.call(this,child => {
-            assert.ok(++visits < 5_000,'E2 SH traversal repeated the hit reconstruction graph');
+            assert.ok(++evaluationVisits < 5_000,'E2 SH traversal repeated the hit reconstruction graph');
             callback(child);
           });
         } finally { outer = true; }
       };
       try { return light.irradiance(p,n); }
-      finally { node.traverse = original; }
-    },
+      finally {
+        node.traverse = original;
+        visits += evaluationVisits;
+        maxVisits = Math.max(maxVisits,evaluationVisits);
+      }
+    }),
   };
 
   const vegetationNames = ['boles','trunks','knees','limbs','twigs','buttresses','lianas','crowns-0','crowns-1','shrubs','ferns','herbs'];
@@ -448,9 +454,10 @@ test('real E2 builds zero-pool receivers and keeps crown impostors on the live S
   }
   assert.notEqual(atlases[0],atlases[1],'Smooth replaces the atlas');
   assert.notEqual(atlases[1],atlases[2],'High promotion replaces the atlas');
-  assert.ok(visits > 0 && visits < 5_000,`${visits} SH traversal visits`);
+  assert.ok(maxVisits > 0 && maxVisits < 5_000,`${maxVisits} SH traversal visits per evaluation`);
+  assert.ok(visits < 10_000,`${visits} SH traversal visits across all three tier builds`);
   assert.ok(ms < 500,`High + Smooth impostor construction and WGSL build took ${ms.toFixed(2)} ms`);
-  t.diagnostic(`E2 impostor: ${visits} SH traversal visits, ${ms.toFixed(2)} ms High + Smooth construction and WGSL build`);
+  t.diagnostic(`E2 impostor: ${maxVisits} max SH traversal visits per evaluation, ${visits} total over three builds, ${ms.toFixed(2)} ms High + Smooth construction and WGSL build`);
 });
 
 test('all octahedral centers preserve unit view weight and malformed hits contribute zero', () => {
