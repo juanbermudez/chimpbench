@@ -1,0 +1,12 @@
+**AGREE**
+
+Revision 2 of [CONVERGED-PLAN.md](file:///Volumes/Drive/chimpbench/council-2026-12-15/CONVERGED-PLAN.md) resolves both Round 3 blockers, and all checks pass against the repository:
+- Seed sets have zero undeclared overlaps, with `DEV6 ∩ e-bench = {48, 7}` explicitly declared and training seeds bounded to `1001–4999`.
+- Row 5 preserves frozen 9–11-option Stage-1 menus and validates requests against `validateD1V12DecidePayload` ([d1-v12.ts:66](file:///Volumes/Drive/chimpbench/MGOGO/server/d1-v12.ts#L66)).
+- Phase-0 frozen-path checks cover `src/sim/`, `src/field/`, `src/compare/`, `data/targets*.json`, and all 7 scripts hashed by [protocol-hash.ts:41-44](file:///Volumes/Drive/chimpbench/MGOGO/scripts/lib/protocol-hash.ts#L41-L44) (`215ed6ab282a57de`).
+- Ladder arithmetic (`878 min`, `$13.36` at `$0.913/h`, `$17.00` spend cap, `≥ $2.74` G5 reserve), clean-arm accounting inside G2, separate post-CPU DAgger session (`36 min / $0.55`), champion routing into G5, and hook bracketing ([checkpoint.ts:31-52](file:///Volumes/Drive/chimpbench/MGOGO/scripts/lib/checkpoint.ts#L31-L52), [bench-run.ts:132-178](file:///Volumes/Drive/chimpbench/MGOGO/scripts/lib/bench-run.ts#L132-L178)) are consistent and enforceable.
+
+**Non-blocking notes (3):**
+1. **Full held-out blinding pre-G5 (§1 Row 9):** Whenever [sealed-field.ts:443-448](file:///Volumes/Drive/chimpbench/MGOGO/src/rl/sealed-field.ts#L443-L448) runs outside G5/G6 (e.g., Row 9's seed-1001 parity check or G4), blind all 104 clean held-out observer and truth rows plus `summary.heldOut`—not only the 25 held-out truth rows—to uphold [AGENTS.md:9](file:///Volumes/Drive/chimpbench/MGOGO/AGENTS.md#L9).
+2. **Legacy reserved/refused seed skip (§1 Row 1):** Filter `RESERVED_SEEDS` ([e-run.ts:113-120](file:///Volumes/Drive/chimpbench/MGOGO/scripts/e-run.ts#L113-L120), e.g., `1414 = 1001 + 59×7`, `9101`) and `DRIVE_REFUSED_SEEDS` ([world.ts:30](file:///Volumes/Drive/chimpbench/MGOGO/src/drive/world.ts#L30), in `3011–4444`) out of `train`, `smoke`, and `G6` seed generators so browser/Track-E tools never refuse replay.
+3. **Minor wording/export cleanup (§1 Row 5, §3 G5):** Export `validateD1V12DecidePayload` from [d1-v12.ts:66](file:///Volumes/Drive/chimpbench/MGOGO/server/d1-v12.ts#L66) for the CPU gate, and read "finalist rule passed" in §3 G5's first sentence as "finalist rule applied" per the sentence immediately following it.

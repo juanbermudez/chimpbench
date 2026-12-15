@@ -1,0 +1,4 @@
+# Council Round 4: confirm the final text
+
+Read `/Volumes/Drive/chimpbench/council-2026-12-15/CONVERGED-PLAN.md` (revision 3). Since revision 2 it adds, verbatim: Opus's G5 wording ("finalist rule applied"), the $2.74 reserve, in-place replacement of old threat-seed defaults, `r7-card.ts` in the seed scan; Astra's four blocks (M6-W50.json and truth-rows.ts in the zero-diff list; viability rejects missing/non-finite metrics and needs raw waitingRestTicks == 0; arboreal nesting computed in Tier B with isInArborealNest; 30 d check renamed a drift screen with |slope| < SE, on VAL 5001–5003); Carbon's notes (blind all 104 held-out rows outside G5/G6; skip RESERVED_SEEDS and DRIVE_REFUSED_SEEDS).
+Repo READ-ONLY. Reply in at most 120 words: AGREE, or BLOCK with "row → exact replacement → reason (file:line)". Block only for something factually wrong or unsafe.
