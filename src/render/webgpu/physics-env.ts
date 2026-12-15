@@ -200,6 +200,7 @@ export class PhysicsEnv {
   // Published state. Pending origins live in the solvers (wave.ox) or are
   // computed per frame (wind); these change only when a dispatch moves pixels.
   private windCur = 0;
+  private windDt = Number.NaN;
   private windValid = false;
   private windAlias = true;
   private windOx = 0;
@@ -280,7 +281,7 @@ export class PhysicsEnv {
       this.heightBind.push([u, this.waveTex[0], this.waveTex[0], b.waveFlux, b.waveStamps, this.waveTex[1]]);
     }
     this.bindFlowChart(this.chart);
-    this.invalidate();
+    this.invalidateHistory();
   }
 
   /**
@@ -298,7 +299,7 @@ export class PhysicsEnv {
     }
     const view = chart ? chart.texture : this.fallbackChart as GpuResource;
     for (let s = 0; s < WAVE_MAX_SUBSTEPS; s++) { this.fluxBind[s][2] = view; this.heightBind[s][2] = view; }
-    this.invalidate();
+    this.invalidateHistory();
   }
 
   /** Shared with E3: the R8 caustic tile and the stream-membership bitset. */
@@ -308,8 +309,8 @@ export class PhysicsEnv {
   }
 
   /** Begin: gate, then the CPU limb bank and canopy weather. Before Fable's final FK. */
-  begin(input: PhysicsFrameInput, loads: SupportLoads): EnvGate {
-    const g = this.gate = this.tracker.update(input);
+  begin(input: PhysicsFrameInput, loads: SupportLoads, forceCut = false, forceSuppression = false): EnvGate {
+    const g = this.gate = this.tracker.update(input, forceCut, forceSuppression);
     const c = this.ctx;
     c.elapsed = input.elapsed; c.focusX = input.focusX; c.focusZ = input.focusZ; c.windX = input.windX; c.windZ = input.windZ;
     this.bank.step(loads, g, c);
@@ -386,11 +387,11 @@ export class PhysicsEnv {
     this.kernels = {};
     this.windTex = []; this.waveTex = []; this.waveDisplayed = null; this.fallbackChart = null; this.causticTex = null;
     this.gpu = null;
-    this.invalidate();
+    this.invalidateHistory();
   }
 
   /** Drop both published histories; the next valid dispatch publishes previous = current. */
-  private invalidate(): void {
+  invalidateHistory(): void {
     this.windValid = false; this.windAlias = true;
     this.waveValid = false; this.waveAlias = true;
     this.wave.gpuFresh = true;
@@ -417,10 +418,15 @@ export class PhysicsEnv {
     // Zero-step frame: keep the displayed field and origin; previous = current.
     if (this.windValid && g.dt <= 0) { this.windAlias = true; return; }
     const first = !this.windValid;
-    // windOrigin written out: a double argument would be boxed if not inlined.
-    const nx = Math.floor(this.ctx.focusX / WIND_CELL_M) - WIND_N / 2, nz = Math.floor(this.ctx.focusZ / WIND_CELL_M) - WIND_N / 2;
+    const cellX = this.ctx.focusX / WIND_CELL_M - WIND_N / 2, cellZ = this.ctx.focusZ / WIND_CELL_M - WIND_N / 2;
+    let nx = this.windOx, nz = this.windOz;
+    if (first || !(cellX >= nx && cellX < nx + 1)) nx = Math.floor(cellX);
+    if (first || !(cellZ >= nz && cellZ < nz + 1)) nz = Math.floor(cellZ);
     this.windI[0] = nx; this.windI[1] = nz; this.windI[2] = this.windOx; this.windI[3] = this.windOz;
-    this.windF[4] = Math.exp(-WAKE_DECAY_RATE * g.dt);
+    if (g.dt !== this.windDt) {
+      this.windDt = g.dt;
+      this.windF[4] = Math.exp(-WAKE_DECAY_RATE * g.dt);
+    }
     // Wakes on a cut frame predate the cut: never inject them.
     const wakes = g.reset ? 0 : Math.min(poses.wakes.count, 64);
     this.windU[5] = wakes;
