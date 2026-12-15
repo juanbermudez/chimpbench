@@ -52,9 +52,9 @@ const pct = (v: number) => `${Math.round(v * 100)}%`;
 const r1 = (v: number) => `${Math.round(v * 10) / 10}`;
 const trim = (s: string, max: number) => (s.length <= max ? s : (max <= 1 ? s.slice(0, Math.max(1, max)) : `${s.slice(0, max - 1)}…`));
 
-function compactBody(ctx: DecisionContext): string {
+function compactBody(ctx: DecisionContext, v12 = false): string {
   const f = ctx.focal, b = ctx.body;
-  const parts: string[] = [];
+  const parts: string[] = v12 ? [`aff ${pct(b?.affiliation ?? 0)}`, `str ${pct(b?.stress ?? f.stress)}`] : [];
   if (b?.reserves !== undefined) parts.push(`res ${b.reserves >= 0 ? '+' : ''}${pct(b.reserves)}`);
   if (b?.gutFill !== undefined) parts.push(`gut ${pct(b.gutFill)}`);
   else parts.push(`hung ${pct(f.hunger)}`);
@@ -67,8 +67,8 @@ function compactBody(ctx: DecisionContext): string {
   if (b?.clock !== undefined) parts.push(`clk ${r1(b.clock)}${b.clockRising ? '+' : '-'}`);
   if (b?.heat !== undefined && Math.abs(b.heat) >= 0.25) parts.push(`heat ${b.heat > 0 ? '+' : ''}${r1(b.heat)}`);
   parts.push(`lonely ${pct(1 - f.social)}`);
-  if ((b?.stress ?? f.stress) >= 0.2) parts.push(`str ${pct(b?.stress ?? f.stress)}`);
-  if (b?.affiliation !== undefined && b.affiliation >= 0.2) parts.push(`aff ${pct(b.affiliation)}`);
+  if (!v12 && (b?.stress ?? f.stress) >= 0.2) parts.push(`str ${pct(b?.stress ?? f.stress)}`);
+  if (!v12 && b?.affiliation !== undefined && b.affiliation >= 0.2) parts.push(`aff ${pct(b.affiliation)}`);
   const arous = Math.max(b?.acute ?? 0, b?.arousal ?? 0);
   if (arous >= 0.2) parts.push(`arous ${pct(arous)}`);
   if (f.injury >= 0.15) parts.push(`inj ${pct(f.injury)}`);
@@ -120,11 +120,16 @@ function compactPeer(p: SocialPercept, v12Disambiguate = false): string {
 function stage1LabelV12(kind: Kind, group?: Candidate[]): string {
   if (!group || group.length === 0) return RESOURCE_KIND_LABELS[kind];
   if (kind === 'eat_here') {
-    const allTree = group.every(c => isTreeId(c.targetId) || c.about?.form === 'tree');
-    if (allTree) return 'Feed in fruit tree';
-    const noneTree = group.every(c => !isTreeId(c.targetId) && c.about?.form !== 'tree');
-    if (noneTree) return 'Feed on leaves/pith';
-    return 'Feed here (fruit/leaves)';
+    const trees = group.filter(c => isTreeId(c.targetId) || c.about?.form === 'tree');
+    const leaves = group.filter(c => !isTreeId(c.targetId) && c.about?.form !== 'tree');
+    const best = (options: Candidate[]) => {
+      const rate = Math.max(...options.map(c => c.value?.kcalH ?? -Infinity));
+      return Number.isFinite(rate) ? ` ${Math.round(rate)}` : '';
+    };
+    const foods = [];
+    if (trees.length) foods.push(`${trees.length} fruit tree${trees.length === 1 ? '' : 's'}${best(trees)}`);
+    if (leaves.length) foods.push(`${trees.length ? 'leaves' : 'Feed on leaves/pith'}${best(leaves)}`);
+    return `${foods.join(' vs ')}${group.some(c => Number.isFinite(c.value?.kcalH)) ? ' k/h' : ''}`;
   }
   if (kind === 'go_to_food') {
     let minDist = Infinity;
@@ -156,9 +161,10 @@ function stage1LabelV12(kind: Kind, group?: Candidate[]): string {
 }
 
 /** Compact neutral target description: act + target + short physical beliefs (zero rule valuation). */
-function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false): string {
+function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false, v12 = false): string {
   const base = actLabel(c.action, c.about, targetName(ctx, c.targetId));
   if (!c.value) return trim(base, brief ? 32 : 46);
+  const rate = v12 && c.value.kcalH !== undefined ? `${Math.round(c.value.kcalH)}k/h ` : '';
   if (brief) {
     // Strip verbose filler ("Go to the ", "Feed in the ") in tight Stage-2 menus so distance, kcal/h, share, and company stay intact
     const shortBase = base
@@ -170,16 +176,16 @@ function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false):
     if (c.about?.distM === undefined && c.value.distM !== undefined && c.value.distM > 0) {
       bbits.push(`${Math.round(c.value.distM)}m`);
     }
-    if (c.value.kcalH !== undefined) bbits.push(`${Math.round(c.value.kcalH)}k/h`);
+    if (!v12 && c.value.kcalH !== undefined) bbits.push(`${Math.round(c.value.kcalH)}k/h`);
     if (c.value.share !== undefined) bbits.push(`${Math.round(c.value.share * 100)}%r`);
     if (c.value.company !== undefined && c.value.company > 0) bbits.push(`co+${r1(c.value.company)}`);
-    return trim(bbits.length ? `${shortBase} (${bbits.join(',')})` : shortBase, 42);
+    return trim(rate + (bbits.length ? `${shortBase} (${bbits.join(',')})` : shortBase), 42);
   }
   const bits: string[] = [];
   if (c.about?.distM === undefined && c.value.distM !== undefined && c.value.distM > 0) {
     bits.push(`${Math.round(c.value.distM)}m`);
   }
-  if (c.value.kcalH !== undefined) bits.push(`${Math.round(c.value.kcalH)}kcal/h`);
+  if (!v12 && c.value.kcalH !== undefined) bits.push(`${Math.round(c.value.kcalH)}kcal/h`);
   if (c.value.share !== undefined) bits.push(`${Math.round(c.value.share * 100)}%r`);
   if (c.value.cropKcal !== undefined) bits.push(`${Math.round(c.value.cropKcal)}kcal`);
   if (c.value.company !== undefined && c.value.company > 0) bits.push(`co+${r1(c.value.company)}`);
@@ -187,7 +193,7 @@ function compactTargetOption(ctx: DecisionContext, c: Candidate, brief = false):
   if (c.value.seenH !== undefined && c.value.seenH > 0) bits.push(c.value.seenH < 24 ? `${Math.round(c.value.seenH)}h ago` : `${Math.round(c.value.seenH / 24)}d ago`);
   if (c.value.odds !== undefined) bits.push(`odds ${Math.round(c.value.odds * 100)}%`);
   const full = bits.length ? `${base} (${bits.join(', ')})` : base;
-  return trim(full, 68);
+  return trim(rate + full, 68);
 }
 
 /**
@@ -211,7 +217,7 @@ export function buildPacketV2(
 
   const state: Record<string, unknown> = {
     me: meParts.join(', '),
-    body: compactBody(ctx),
+    body: compactBody(ctx, v12),
     now: compactNow(ctx),
   };
 
@@ -248,7 +254,7 @@ export function buildPacketV2(
         out[`c${i}`] = v12 ? stage1LabelV12(k, groups?.[i]) : RESOURCE_KIND_LABELS[k];
       });
     } else {
-      ctx.candidates.forEach((c, i) => { out[`c${i}`] = compactTargetOption(ctx, c, brief); });
+      ctx.candidates.forEach((c, i) => { out[`c${i}`] = compactTargetOption(ctx, c, brief, v12 && isTarget); });
     }
     return out;
   };
@@ -281,6 +287,47 @@ export function buildPacketV2(
     () => { if (Array.isArray(state.near) && state.near.length > 1) { state.near = state.near.slice(0, 1); return true; } return false; },
     () => { if ('near' in state) { delete state.near; return true; } return false; },
     () => { if (Array.isArray(state.events) && state.events.length > 1) { state.events = state.events.slice(0, 1); return true; } return false; },
+  ];
+
+  if (v12) {
+    const crit = () => questions.action.criteria;
+    const shortenTargets = (length: number) => () => {
+      if (isKindStage) return;
+      for (const k of Object.keys(crit())) {
+        const label = crit()[k];
+        const rate = label.match(/^\d+k\/h /)?.[0] ?? '';
+        crit()[k] = rate + trim(label.slice(rate.length), length);
+      }
+    };
+    const shortenKinds = (length: number) => () => {
+      if (!isKindStage || kinds?.length !== ctx.candidates.length) return;
+      kinds.forEach((kind, i) => {
+        if (kind !== 'eat_here') crit()[`c${i}`] = trim(crit()[`c${i}`], length);
+      });
+    };
+    const body = (state.body as string).split(', ');
+    const now = (state.now as string).split(', ');
+    for (const step of [
+      ...shrinkSteps,
+      () => { delete state.events; },
+      shortenTargets(24),
+      () => { state.body = body.filter(part => !/^(awk|clk|hind|arous) /.test(part)).join(', '); },
+      () => { questions.action.instructions = isTarget ? 'Pick target.' : 'Pick activity.'; },
+      shortenTargets(16),
+      () => { state.now = now.slice(0, 4).join(', '); },
+      () => { state.me = meParts.slice(0, 2).join(', '); },
+      () => { state.body = body.slice(0, 2).join(', '); },
+      shortenTargets(8),
+      shortenKinds(16),
+      shortenKinds(8),
+    ]) {
+      if (estimateTokensV2(pkt) <= budget) break;
+      step();
+    }
+    return pkt;
+  }
+
+  shrinkSteps.push(
     () => {
       for (const k of Object.keys(questions.action.criteria)) {
         questions.action.criteria[k] = trim(questions.action.criteria[k], 28);
@@ -294,7 +341,7 @@ export function buildPacketV2(
       return true;
     },
     ...terminalFallbackSteps(pkt),
-  ];
+  );
 
   for (const step of shrinkSteps) {
     if (estimateTokensV2(pkt) <= budget) break;

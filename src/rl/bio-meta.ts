@@ -114,6 +114,10 @@ export interface OptionEntityMeta {
   callerId?: number;
   /** Permutation-invariant reductions over full Stage-1 groups[idx] (or [c] on Stage-2). */
   allTree?: boolean;
+  fruitTreeCount?: number;
+  treeIds?: number[];
+  peerIds?: number[];
+  callerIds?: number[];
   allLeaves?: boolean;
   allBorderPatrol?: boolean;
   allCaller?: boolean;
@@ -187,6 +191,10 @@ export interface BioDecisionMeta {
   inArborealNest: boolean;
   observedCarerTree?: ObservedCarerTree;
   stimuli: string[];
+  heardThreat?: { distM: number; zoneKey: string };
+  coalitionPeerIds?: number[];
+  groomedByPeerIds?: number[];
+  peerNames?: Record<number, string>;
   ended?: string;
   endedAction?: string;
   recentAggression?: { hours: number; kind: 'threat' | 'attack'; received: boolean; name: string };
@@ -407,7 +415,8 @@ function classifyOption(
 
   // Strictly permutation-invariant reductions over full group (or [c] on Stage-2 / flat menus)
   const grp = group && group.length > 0 ? group : [c];
-  const allTree = grp.every(g => (g.action === 'forage' || g.action === 'travel') && (isTreeId(g.targetId) || g.about?.form === 'tree'));
+  const trees = grp.filter(g => (g.action === 'forage' || g.action === 'travel') && (isTreeId(g.targetId) || g.about?.form === 'tree'));
+  const allTree = trees.length === grp.length;
   const allLeaves = grp.every(g => g.action === 'forage' && !isTreeId(g.targetId) && g.about?.form !== 'tree');
   const allBorderPatrol = grp.every(g => g.action === 'patrol' && (candidateMeta.get(g)?.v ?? V.NONE) !== V.APPROACH && g.about?.form !== 'approach');
   const allCaller = grp.every(g => g.action === 'travel' && (candidateMeta.get(g)?.v === V.CALLER || g.about?.form === 'caller'));
@@ -417,17 +426,13 @@ function classifyOption(
     if (d !== undefined && Number.isFinite(d) && d < minD) minD = d;
   }
   const minDistM = Number.isFinite(minD) ? r1(minD) : undefined;
-  let callerId: number | undefined = undefined;
-  if (grp.length === 1) {
-    callerId = extractCallerId(grp[0], ctx, focal);
-  } else if (allCaller) {
-    const ids = new Set<number>();
-    for (const g of grp) {
-      const cid = extractCallerId(g, ctx, focal);
-      if (cid !== undefined) ids.add(cid);
-    }
-    if (ids.size === 1) callerId = [...ids][0];
-  }
+  const uniqueIds = (ids: number[]) => [...new Set(ids)].sort((a, b) => a - b);
+  const callerIds = uniqueIds(grp.flatMap(g => extractCallerId(g, ctx, focal) ?? []));
+  const callerId = (grp.length === 1 || allCaller) && callerIds.length === 1 ? callerIds[0] : undefined;
+  const treeIds = group && group.length > 1 ? uniqueIds(trees.map(g => g.targetId).filter(isTreeId)) : [];
+  const peerIds = group && group.length > 1 ? uniqueIds(grp
+    .map(g => g.targetId)
+    .filter(id => ctx.social.some(p => p.id === id))) : [];
 
   return {
     idx,
@@ -447,6 +452,10 @@ function classifyOption(
     ...(c.value?.seenH !== undefined ? { seenH: r1(c.value.seenH) } : {}),
     ...(peer ? { relation: peer.relation, isAlpha: peer.isAlpha, rankOrder: peer.rankOrder } : {}),
     ...(callerId !== undefined ? { callerId } : {}),
+    ...(kind === 'eat_here' ? { fruitTreeCount: trees.length } : {}),
+    ...(treeIds.length ? { treeIds } : {}),
+    ...(peerIds.length ? { peerIds } : {}),
+    ...(group && group.length > 1 && callerIds.length ? { callerIds } : {}),
     ...(allTree ? { allTree: true } : {}),
     ...(allLeaves ? { allLeaves: true } : {}),
     ...(allBorderPatrol ? { allBorderPatrol: true } : {}),
@@ -486,6 +495,15 @@ function computeSharedV12BioFields(world: World, c: Chimp, tracker?: LocalBioTra
   };
 }
 
+function localHeardThreat(world: World, c: Chimp): BioDecisionMeta['heardThreat'] {
+  const p = ix(c);
+  const playback = world.stimuli.find(s => s.kind === 'playback-stranger' && s.end > world.time
+    && (p.stims.includes(s.id) || p.heardStim === s.id));
+  if (!playback && (p.heardStim >= 0 || p.heardN <= 0 || world.time - p.heardAt >= 0.25)) return;
+  const [x, , z] = playback?.position ?? [p.heardX, 0, p.heardZ];
+  return { distM: Math.hypot(x - c.position[0], z - c.position[2]), zoneKey: sectorKeyOf(x, z) };
+}
+
 export function buildBioMeta(
   world: World,
   c: Chimp,
@@ -515,6 +533,34 @@ export function buildBioMeta(
       : 'flat';
   // Preserve actual prior/ongoing action before decide.ts setRest('Waiting for a decision') overwrote c.action
   const priorAction = ctx.own?.doing?.action ?? f.currentAction;
+  const perception = ix(c);
+  const visible = index(world).byId;
+  const priorTargetId = perception.own?.ask ? perception.own.was?.[1] ?? c.targetId : c.targetId;
+  const joint = new Set<number>();
+  if (priorAction === 'patrol' || priorAction === 'hunt') {
+    for (const inter of world.interactions) {
+      if (inter.kind === priorAction && (inter.end === null || world.time - inter.end <= TICK_HOURS)
+          && inter.participants.includes(c.id)) {
+        for (const id of inter.participants) joint.add(id);
+      }
+    }
+  }
+  const coalitionPeerIds = priorAction === 'patrol' || priorAction === 'hunt'
+    ? [...new Set(perception.seen)].filter(id => {
+      const p = visible.get(id);
+      return p && p.id !== c.id && p.alive && p.troopId === c.troopId
+        && (joint.has(id) || (p.action === priorAction && (priorAction === 'patrol' || p.targetId === priorTargetId)));
+    }).sort((a, b) => a - b)
+    : [];
+  const groomedByPeerIds = ctx.social
+    .filter(p => p.relation !== 'stranger' && p.groomedByH !== undefined && p.groomedByH <= 1)
+    .map(p => p.id).sort((a, b) => a - b);
+  const groomerNames = new Map(ctx.social.filter(p => groomedByPeerIds.includes(p.id)).map(p => [p.id, p.name]));
+  const peerNames = Object.fromEntries([
+    ...coalitionPeerIds.map(id => [id, visible.get(id)!.name] as const),
+    ...groomerNames,
+  ]);
+  const heardThreat = localHeardThreat(world, c);
 
   return {
     chimpName: f.name,
@@ -567,6 +613,10 @@ export function buildBioMeta(
     vigilanceDebt: r3(curr.vigilanceDebt),
     dominanceTerm: r3(curr.dominanceTerm),
     stimuli: ctx.stimuli.slice(0, 3),
+    ...(heardThreat ? { heardThreat } : {}),
+    coalitionPeerIds,
+    groomedByPeerIds,
+    ...(Object.keys(peerNames).length ? { peerNames } : {}),
     endedAction: priorAction,
     ...(ctx.own?.doing?.ended ? { ended: ctx.own.doing.ended } : {}),
     ...(ctx.own?.aggression ? { recentAggression: ctx.own.aggression } : {}),
@@ -600,6 +650,7 @@ export function buildTerminalBioMeta(
   const shared = computeSharedV12BioFields(world, c, tracker);
   const fromCenter = troop ? Math.hypot(curr.x - troop.center[0], curr.z - troop.center[2]) : 0;
   const heard = world.time - x.heardAt < 0.25 ? x.heardN : 0;
+  const heardThreat = localHeardThreat(world, c);
   const hasDependentInfant = world.chimps.some(k => k.alive && k.motherId === c.id && dependentOn(world, k) === c);
 
   return {
@@ -626,6 +677,7 @@ export function buildTerminalBioMeta(
     nearBorder: !!troop && fromCenter > troop.radius * 0.8,
     strangersSeen: x.strangers,
     strangersHeard: heard,
+    ...(heardThreat ? { heardThreat } : {}),
     energyDeficit: r3(curr.energyDeficit),
     hunger: r3(Math.max(0, Math.min(1, c.hunger))),
     ...shared,

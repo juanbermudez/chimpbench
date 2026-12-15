@@ -1329,7 +1329,8 @@ def _opt_feat(bio: dict[str, Any], opt: dict[str, Any], stage: str = "") -> list
         is_alpha = 0.0
         is_ally = 0.0
         is_rival = 0.0
-        is_eat_fruit = 1.0 if (kind == "eat_here" and bool(opt.get("allTree", False))) else 0.0
+        fruit_count = _f(opt, "fruitTreeCount", float(bool(opt.get("allTree", False))) * group_size)
+        is_eat_fruit = min(1.0, max(0.0, fruit_count / group_size)) if kind == "eat_here" else 0.0
         is_eat_leaves = 1.0 if (kind == "eat_here" and bool(opt.get("allLeaves", False))) else 0.0
         is_patrol = 1.0 if (kind == "confront_strangers" and bool(opt.get("allBorderPatrol", False))) else 0.0
         is_caller = 1.0 if (kind == "keep_with_party" and bool(opt.get("allCaller", False))) else 0.0
