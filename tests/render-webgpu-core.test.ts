@@ -1420,6 +1420,135 @@ test('a swap that is redirected after the window left starts over with nothing o
   assert.deepEqual([...ledger.rows()], [['field-window#3', 600]]);
 });
 
+test('W2-PERF S3 R1: compileHeadroom holds across vacate and pending-ticket retirement without breaching cap', async () => {
+  type TicketWin = { id: string; row: string; ticket: number };
+  async function runCase(cap: number, compileHeadroom: number) {
+    const ledger = createGpuLedger(cap);
+    const shortfalls: string[] = [];
+    ledger.onShortfall(row => { shortfalls.push(row); });
+    const wins = new Map<string, TicketWin>();
+    let warmCount = 0;
+    let peakUsed = 0;
+    let maxOverCap = 0;
+    const warmTickets: number[] = [];
+    const track = () => {
+      const u = ledger.used();
+      if (u > peakUsed) peakUsed = u;
+      if (u > ledger.capBytes) maxOverCap = Math.max(maxOverCap, u - ledger.capBytes);
+    };
+    let activeWin: TicketWin | null = null;
+    function* build(x: number, z: number): Generator<void, TicketWin, void> {
+      yield;
+      const w: TicketWin = { id: `${x},${z}`, row: '', ticket: -1 };
+      wins.set(w.id, w);
+      return w;
+    }
+    function* mount(): Generator<void, void, void> { yield; }
+    const swap = createFieldSwap<TicketWin>(
+      build,
+      mount,
+      async w => {
+        warmCount++;
+        // Simulate 2.5 MB of transient/pipeline compile allocations on the device during warm.
+        if (compileHeadroom > 0) {
+          warmTickets.push(ledger.created(w.row, 'env', compileHeadroom));
+          track();
+        }
+      },
+      ledger,
+      {
+        bytes: () => 4_000_000,
+        claimed: (w, row) => {
+          w.row = row;
+          if (w.id === 'first') w.ticket = ledger.created(row, 'env', 4_000_000);
+          track();
+        },
+        vacate: () => {
+          if (activeWin && activeWin.ticket >= 0) {
+            ledger.destroyed(activeWin.ticket);
+            activeWin.ticket = -1;
+          }
+          activeWin = null;
+          track();
+        },
+        discard: w => {
+          if (w.ticket >= 0) { ledger.destroyed(w.ticket); w.ticket = -1; }
+          track();
+        },
+        compileHeadroom,
+      },
+    );
+    const first: TicketWin = { id: 'first', row: '', ticket: -1 };
+    swap.adopt(first);
+    activeWin = first;
+    ledger.submit(1);
+    swap.request(100, 0);
+
+    // Step before fence retirement of serial 1.
+    let beforeRetire: TicketWin | null = null;
+    for (let i = 0; i < 16 && !beforeRetire; i++) {
+      beforeRetire = swap.step(4);
+      await tick();
+      track();
+    }
+    const vacatesBefore = swap.vacates;
+    const warmBefore = warmCount;
+    const heldBefore = swap.held;
+    const overCapBefore = maxOverCap;
+
+    // Retire serial 1 and step to completion when incoming + headroom fits.
+    ledger.retire(1);
+    track();
+    let landed = beforeRetire;
+    for (let i = 0; i < 16 && !landed; i++) {
+      landed = swap.step(4);
+      await tick();
+      track();
+    }
+
+    // Tear down all created resources cleanly and verify 0 B residual.
+    for (const t of warmTickets) ledger.destroyed(t);
+    if (first.ticket >= 0) { ledger.destroyed(first.ticket); first.ticket = -1; }
+    swap.cancel();
+    for (const row of [...ledger.rows().keys()]) ledger.release(row);
+    ledger.submit(2);
+    ledger.retire(2);
+    assert.equal(ledger.used(), 0, `cap=${cap}: teardown must reach 0 B`);
+    assert.equal(ledger.live(), 0, `cap=${cap}: teardown live must reach 0 B`);
+    assert.equal(ledger.pending(), 0, `cap=${cap}: teardown pending must reach 0 B`);
+
+    return { vacatesBefore, warmBefore, heldBefore, overCapBefore, warmCount, landed, peakUsed, maxOverCap, shortfalls };
+  }
+
+  // Exact fit for both windows + 2.5 MB headroom: 0 vacates, 0 over cap, 0 shortfalls.
+  const exact = await runCase(10_500_000, 2_500_000);
+  assert.deepEqual([exact.vacatesBefore, exact.warmCount, exact.maxOverCap, exact.shortfalls.length], [0, 1, 0, 0]);
+  assert.equal(exact.landed?.id, '100,0');
+
+  // 1 B below exact fit (10,499,999), 9,000,000, and 7,000,000:
+  // MUST vacate window 1, hold until serial 1 retires (0 warms / 0 over cap before retire), then warm ONCE & hand over.
+  for (const cap of [10_499_999, 9_000_000, 7_000_000]) {
+    const r = await runCase(cap, 2_500_000);
+    assert.equal(r.vacatesBefore, 1, `cap=${cap}: vacates outgoing window`);
+    assert.equal(r.warmBefore, 0, `cap=${cap}: must NOT warm while outgoing ticket is pending`);
+    assert.equal(r.heldBefore, true, `cap=${cap}: holds before fence retirement`);
+    assert.equal(r.overCapBefore, 0, `cap=${cap}: 0 B over cap before retirement`);
+    assert.equal(r.warmCount, 1, `cap=${cap}: warms exactly once after retirement`);
+    assert.equal(r.landed?.id, '100,0', `cap=${cap}: hands over cleanly after retirement`);
+    assert.equal(r.maxOverCap, 0, `cap=${cap}: 0 B over cap overall`);
+    assert.deepEqual(r.shortfalls, [], `cap=${cap}: 0 shortfalls`);
+  }
+
+  // 1 B below single window + headroom (6,499,999): never vacates a usable window if incoming + headroom cannot fit alone.
+  const tooTight = await runCase(6_499_999, 2_500_000);
+  assert.deepEqual([tooTight.vacatesBefore, tooTight.warmCount, tooTight.maxOverCap, tooTight.landed], [0, 0, 0, null]);
+
+  // Default 0 headroom at 8,000,000 preserves legacy two-window fit with 0 vacates.
+  const zeroHeadroom = await runCase(8_000_000, 0);
+  assert.deepEqual([zeroHeadroom.vacatesBefore, zeroHeadroom.warmCount, zeroHeadroom.maxOverCap], [0, 1, 0]);
+  assert.equal(zeroHeadroom.landed?.id, '100,0');
+});
+
 // --- A cancelled warm-up. The compile is three roots, each waiting on the test as three's compileAsync waits on the
 // GPU process; what it touches of a window is written down with the state the window is in at that moment.
 

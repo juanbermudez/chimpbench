@@ -830,8 +830,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let gtaoDepthRef: T.DepthTexture | null = null;
   let gtaoNormalsRef: T.Texture | null = null;
   let gtaoPhase = 0;
-  // Verified post-draw prepass record: only populated after a completed prepass draw with >= 1 normal writer.
+  // Verified post-lighting prepass record: only published after prepass AND lighting succeed.
   const prepassRecord = {
+    published: false,
     serial: -1,
     target: null as T.RenderTarget | null,
     depth: null as T.Texture | null,
@@ -840,7 +841,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     height: 0,
     writers: 0,
   };
+  const onPrepassTargetDispose = () => { clearPrepassRecord(); };
   function clearPrepassRecord() {
+    prepassRecord.target?.removeEventListener('dispose', onPrepassTargetDispose);
+    prepassRecord.published = false;
     prepassRecord.serial = -1;
     prepassRecord.target = null;
     prepassRecord.depth = null;
@@ -1547,6 +1551,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     // On downgrade retire ALL promoted resources before requesting any
     // replacement. After a cap drop, retaining even one can prevent the
     // others from ever fitting. C1 keeps their bytes until the GPU fence.
+    clearPrepassRecord();
     if (shadowTier === 'high') {
       const oldRow = shadowRowName;
       disposeShadows();
@@ -1573,6 +1578,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
 
   function setTier(smoothMode: boolean) {
     if (tierSmooth === smoothMode && isCompleteTier(smoothMode)) return true;
+    clearPrepassRecord();
     const prevSmooth = tierSmooth;
     if (smoothMode) {
       tierSmooth = true;
@@ -1860,12 +1866,22 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       applyPrepass(enabled);
     },
     prepassDepthReady(s, target) {
-      return prepassRecord.serial === s && prepassRecord.target === target && prepassRecord.writers >= 1;
+      if (!prepassRecord.published || tierSmooth || !perspective) return false;
+      if (started !== s || prepassRecord.serial !== s || prepassRecord.target !== target || prepassRecord.writers < 1) return false;
+      if (!target || target.width !== prepassRecord.width || target.height !== prepassRecord.height) return false;
+      const depth = target.depthTexture as (T.DepthTexture & { renderTarget?: T.RenderTarget | null }) | null | undefined;
+      if (!depth || depth !== prepassRecord.depth || depth.renderTarget !== target) return false;
+      const textures = target.textures;
+      if (!textures || textures.length < 2 || textures[1] !== prepassRecord.normals || textures[0] === prepassRecord.normals) return false;
+      if (texWidth(depth) !== prepassRecord.width || texHeight(depth) !== prepassRecord.height) return false;
+      if (texWidth(textures[1]) !== prepassRecord.width || texHeight(textures[1]) !== prepassRecord.height) return false;
+      return true;
     },
     begin(frame,loads) {
       check(frame);
       if (loads.serial!==frame.serial || loads.count>MAX_ACTORS) throw Error('Invalid same-frame supports');
       if (started===frame.serial) return;
+      clearPrepassRecord();
       if (!setTier(frame.smooth)) throw new RangeError('Environment GPU tier awaits retirement');
       const { win, camera, env, elapsed, dt }=frame;
       const layers=view.layers ?? defaults;
@@ -1882,7 +1898,15 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       state.camera=camera; state.dt=dt; state.elapsed=elapsed; state.target=target; state.env=env;
       state.mode=perspective?'close':'rts'; state.quality=frame.smooth?'medium':'high';
       state.weatherLayer=layers.weather; state.pixelWorld=(perspective ? 2/camera.projectionMatrix.elements[5] : hf)/viewH;
-      const weight=overview ? overviewWeight(hf,perspective) : 0;
+      // Admit base overview before committing effective overview weight so refusal never hides terrain or floats fruit marks.
+      if (overview && overviewCanopyInv && !overviewReserved) {
+        if (rows.reserve('env:field-overview', overviewCanopyInv.bytes)) {
+          overviewCanopyInv.claim(options.ledger, 'env:field-overview');
+          overviewReserved = true;
+        }
+      }
+      const overviewAdmitted = !overview || !overviewCanopyInv || overviewReserved;
+      const weight = overview && overviewAdmitted ? overviewWeight(hf, perspective) : 0;
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
       const cloudDt = frame.simRate > 0 ? dt : 0;
@@ -1948,13 +1972,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         overviewOpts.viewW = viewW; overviewOpts.viewH = viewH;
         overviewOpts.selectedId = view.selectedId ?? null; overviewOpts.highlightTroopId = view.highlightTroopId ?? null;
         overview.update(world,overviewOpts);
-        if (overview.group.visible && overviewCanopyInv && !overviewReserved) {
-          if (rows.reserve('env:field-overview', overviewCanopyInv.bytes)) {
-            overviewCanopyInv.claim(options.ledger, 'env:field-overview');
-            overviewReserved = true;
-          } else {
-            overview.group.visible = false;
-          }
+        if (!overviewAdmitted) {
+          overview.group.visible = false;
         }
         if (overview.group.visible && overviewExtraInv && !overviewExtraReserved) {
           let needsExtra = false;
@@ -1978,7 +1997,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       }
       if (fruit) {
         fruitOpts.camera = camera; fruitOpts.viewW = viewW; fruitOpts.viewH = viewH;
-        fruitOpts.on = layers.fruit; fruitOpts.hf = hf; fruitOpts.perspective = perspective; fruitOpts.daylight = env.daylight;
+        fruitOpts.on = layers.fruit && overviewAdmitted; fruitOpts.hf = hf; fruitOpts.perspective = perspective; fruitOpts.daylight = env.daylight;
         fruit.update(world,fruitOpts);
         if (fruit.mesh.visible && fruitInv && !fruitReserved) {
           if (rows.reserve('env:field-fruit', fruitInv.bytes)) {
@@ -2122,7 +2141,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       }
     },
     lighting(gpu,frame,rt) {
-      check(frame);
+      // Never expose depth reuse until this lighting pass succeeds end-to-end.
+      prepassRecord.published = false;
+      try {
+        check(frame);
+      } catch (err) {
+        clearPrepassRecord();
+        throw err;
+      }
       const rGpu = gpu as unknown as RenderCapableGpu | null;
       const canRender = !!rGpu && typeof rGpu.render === 'function';
 
@@ -2140,8 +2166,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       try {
         if (canRender && typeof (rGpu as { hasInitialized?: unknown }).hasInitialized === 'function') sky.refresh(gpu,state,frame.cut);
         const preTarget = dimsValid ? resolvePrepassTarget(rt, dw, dh) : null;
-        if (gtao && !frame.smooth && perspective && preTarget && prepassOutputs &&
-            canRender && typeof rGpu.setRenderTarget === 'function' && passes.length > 0) {
+        if (!gtao || frame.smooth || !perspective || !preTarget || !prepassOutputs ||
+            !canRender || typeof rGpu.setRenderTarget !== 'function' || passes.length === 0) {
+          clearPrepassRecord();
+        } else {
           const recordMatches =
             prepassRecord.serial === frame.serial &&
             prepassRecord.target === preTarget &&
@@ -2188,6 +2216,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
                 prepassRecord.width = dw;
                 prepassRecord.height = dh;
                 prepassRecord.writers = prepassWritersSubmitted;
+                preTarget.addEventListener('dispose', onPrepassTargetDispose);
               }
             } finally {
               activeRenderGpu = null;
@@ -2311,6 +2340,20 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
             fogObj.uniforms.tail.value.y = 0;
           }
         }
+        const finalTarget = dimsValid ? resolvePrepassTarget(rt, dw, dh) : null;
+        prepassRecord.published =
+          !frame.smooth &&
+          perspective &&
+          prepassValid &&
+          finalTarget !== null &&
+          finalTarget === prepassRecord.target &&
+          finalTarget.depthTexture === prepassRecord.depth &&
+          finalTarget.textures?.[1] === prepassRecord.normals &&
+          finalTarget.width === prepassRecord.width &&
+          finalTarget.height === prepassRecord.height;
+      } catch (err) {
+        clearPrepassRecord();
+        throw err;
       } finally {
         rGpu?.setRenderTarget?.(origRT);
         rGpu?.setMRT?.(origMRT);
@@ -2324,6 +2367,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       finished=serial; last=state.elapsed; swapped=false;
     },
     dispose() {
+      clearPrepassRecord();
       scene.remove(root); scene.fogNode=originalFog;
       const oldShadowRow = shadowTier !== 'none' ? shadowRowName : null;
       disposeShadows();
