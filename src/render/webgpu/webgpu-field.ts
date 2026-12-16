@@ -125,17 +125,20 @@ export function createFieldSwap<W>(
     const name = `field-window#${rows + 1}`;
     // A claimed window is wholly additional. Plan the eviction before requesting
     // its row, rather than signalling a budget failure to the other producers.
-    const headroom = options.compileHeadroom ?? 0;
-    const attempt = () => (!options.claimed || ledger.used() + bytes + (shownRow ? headroom : 0) <= ledger.capBytes) && ledger.reserve(name, bytes, 'env');
+    const headroom = Math.max(0, options.compileHeadroom ?? 0);
+    const fits = () => ledger.used() + bytes + headroom <= ledger.capBytes;
+    const attempt = () => ((!options.claimed && headroom === 0) || fits()) && ledger.reserve(name, bytes, 'env');
     let ok = attempt();
     if (!ok && !evicted && options.evict) { evicted = true; options.evict(); ok = attempt(); }
     if (!ok && options.vacate && shownRow) {
       // What stays counted once the frames in flight are done. Waiting is enough when the two windows fit then.
       const settled = ledger.used() - ledger.pending(), shown = ledger.rows().get(shownRow) ?? 0;
-      if (shown > 0 && settled + bytes + headroom > ledger.capBytes && settled - shown + bytes <= ledger.capBytes) {
-        options.vacate();
+      if (shown > 0 && settled + bytes + headroom > ledger.capBytes && settled - shown + bytes + headroom <= ledger.capBytes) {
+        // Release the outgoing row before vacate() destroys its tapped GPU resources so
+        // ledger.used() never momentarily double-counts reserved + pending bytes.
         ledger.release(shownRow);
         shownRow = ''; vacates++;
+        options.vacate();
         ok = attempt();
       }
     }
@@ -184,6 +187,12 @@ export function createFieldSwap<W>(
         } else if (phase === 'mount') {
           if (mounting!.next().done) { mounting = null; phase = 'bound'; last = true; }
         } else if (phase === 'bound') {
+          const headroom = Math.max(0, options.compileHeadroom ?? 0);
+          if (ledger && headroom > 0 && ledger.used() + headroom > ledger.capBytes) {
+            held = true; heldUsed = ledger.used(); heldCap = ledger.capBytes;
+            break;
+          }
+          held = false; heldUsed = -1;
           phase = 'warm';
           const op = warming = { cancelled: false }, mine = win as W, mineRow = row;
           // Compiling is asynchronous on the GPU process: nothing to slice, only to wait for. A failed compile still

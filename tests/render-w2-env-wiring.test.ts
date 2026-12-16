@@ -12,13 +12,14 @@ import {
 import { brokenLogGeometry, createGroundMaterial, createRockGeometry, createTerrain } from '../src/render/env/terrain';
 import { createVegetation, vegetationFromTextures } from '../src/render/env/vegetation';
 import { createWater } from '../src/render/env/water';
-import type { EnvWindow } from '../src/render/env/field-env';
+import { createFieldEnv, type EnvWindow } from '../src/render/env/field-env';
 import type { KineticSnapshot, SupportLoads } from '../src/render/env/env-contract';
 import { Reservations, type EnvLedger } from '../src/render/env/gpu-resources';
 import { createEnvPasses, type EnvFrame, type EnvTargets } from '../src/render/webgpu/env-passes';
 import {
   classifyShadowCaster, createSceneCasterDrawer, createSceneEnvOutputs,
-  hasValidPrepassTargets, reservePackedBodyBuffers, syncSceneDepthTargetSize, withJitteredProjection,
+  hasValidPrepassTargets, reservePackedBodyBuffers, syncSceneDepthTargetSize,
+  withForwardDepthReuse, withJitteredProjection,
 } from '../src/render/webgpu/scene-webgpu';
 import { createBodyPacker } from '../src/render/webgpu/tsl-chimp';
 import { SH_ATLAS_BYTES, shScratchBytes } from '../src/render/webgpu/gi-probes';
@@ -32,24 +33,42 @@ import { createGpuLedger, LEDGER_CAP } from '../src/render/webgpu/ledger';
 import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
 
 function installCanvasStub() {
-  const g = globalThis as unknown as { document?: unknown };
+  const g = globalThis as unknown as { document?: unknown; Path2D?: unknown };
+  if (!g.Path2D) {
+    g.Path2D = class {
+      moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} closePath() {} arc() {} ellipse() {} rect() {}
+    };
+  }
   if (g.document) return;
-  g.document = {
-    createElement() {
-      return {
-        width: 64, height: 64, style: {},
-        getContext() {
-          return {
-            createRadialGradient() { return { addColorStop() {} }; },
-            fillRect() {}, clearRect() {}, beginPath() {}, arc() {}, fill() {}, stroke() {},
-            moveTo() {}, lineTo() {}, closePath() {}, save() {}, restore() {}, translate() {}, rotate() {}, scale() {},
-            getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
-            putImageData() {},
-            createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
-          };
-        },
-      };
+  const grad = () => ({ addColorStop() {} });
+  const makeCtx = () => new Proxy<Record<string, unknown>>(
+    {
+      createRadialGradient: grad,
+      createLinearGradient: grad,
+      measureText: () => ({ width: 8 }),
+      getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+      createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
     },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop as string];
+        return () => {};
+      },
+    },
+  );
+  const makeEl = () => ({
+    width: 64, height: 64,
+    className: '',
+    textContent: '',
+    style: { opacity: '', setProperty() {} },
+    classList: { add() {}, remove() {} },
+    setAttribute() {},
+    appendChild() {},
+    remove() {},
+    getContext: makeCtx,
+  });
+  g.document = {
+    createElement: makeEl,
   };
 }
 
@@ -1024,4 +1043,225 @@ test('W2-PERF S2 Finding 5: reservePackedBodyBuffers guards retained-index share
   assert.equal(ledger.used(), 440, 'shared backing store forecast stays untouched (0 B unsafe trim)');
   assert.equal(ledger.rows().get('asset:aliased'), 440);
   geo.dispose();
+});
+
+test('W2-PERF S3 R1: full-zoom field overview refusal keeps terrain visible, suppresses floating fruit, and recovers cleanly', () => {
+  installCanvasStub();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const owner = new Owner();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const field = createFieldEnv(world, u, owner);
+  const gen = field.build(-720, -248);
+  let step = gen.next();
+  while (!step.done) step = gen.next();
+  const win = step.value;
+  owner.own(win.owner);
+
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const container = (globalThis as unknown as { document: { createElement(tag: string): HTMLElement } }).document.createElement('div');
+  const envOut = createSceneEnvOutputs();
+  const bridge = createEnvPasses({
+    scene, world, uniforms: u, field, container, ledger, smooth: false,
+    sceneOutputs: envOut.sceneOutputs, prepassOutputs: envOut.prepassOutputs,
+  });
+  bridge.mount(win, 1);
+  assert.ok(bridge.overview, 'field + container builds overview');
+
+  // Establish High tier before tightening the cap so only lazy env:field-overview is tested.
+  const cam = new T.OrthographicCamera(-3200, 3200, 2000, -2000, 0.4, 20000);
+  (cam as T.Camera & { coordinateSystem: number; _reversedDepth?: boolean }).coordinateSystem = T.WebGPUCoordinateSystem;
+  (cam as T.Camera & { _reversedDepth?: boolean })._reversedDepth = true;
+  cam.position.set(-720, 4200, -248);
+  cam.lookAt(-720, 0, -248);
+  cam.updateProjectionMatrix();
+  cam.updateMatrixWorld();
+
+  assert.equal(bridge.setTier(false), true, 'High tier fits before overview cap squeeze');
+  const baseUsed = ledger.used();
+  const OVERVIEW_BASE_BYTES = 5_348_728;
+  const FRUIT_BYTES = 262_216;
+
+  // Squeeze cap to 1 B below env:field-overview!
+  ledger.setCap(baseUsed + OVERVIEW_BASE_BYTES - 1);
+  const env = createEnvState();
+  readEnvironment(world, env, 1 / 60, 1, true);
+  const makeFrame = (serial: number): EnvFrame => ({
+    serial, epoch: 1, win, camera: cam, env, dt: 1 / 60, elapsed: serial / 60, simRate: 1,
+    focusX: -720, focusZ: -248, width: 1280, height: 800, smooth: false, farRTS: true, reducedMotion: false,
+    currVP: cam.projectionMatrix.clone().multiply(cam.matrixWorldInverse), prevVP: new T.Matrix4(),
+    cut: serial === 1, resetHistory: serial === 1,
+  });
+  const emptyLoads = (serial: number): SupportLoads => ({
+    serial, count: 0, ids: new Int32Array(0), values: new Float32Array(0),
+  });
+
+  bridge.begin(makeFrame(1), emptyLoads(1));
+  assert.equal(win.terrain.group.parent?.visible, true, 'refused base overview must keep terrain window visible at 4,000 m zoom');
+  assert.equal(bridge.overview!.group.visible, false, 'refused base overview stays hidden');
+  assert.equal(ledger.rows().has('env:field-overview'), false, 'env:field-overview not reserved on refusal');
+  assert.equal(ledger.rows().has('env:field-overview-extra'), false, 'env:field-overview-extra not reserved while base overview refused');
+  assert.equal(ledger.rows().has('env:field-fruit'), false, 'env:field-fruit must NOT reserve or float while base overview is refused');
+
+  // Admit base overview while leaving 0 B for env:field-overview-extra / env:field-fruit:
+  // canopy shows, non-canopy children stay hidden, terrain hides cleanly at full 4,000 m overview weight.
+  const afterRefusalUsed = ledger.used();
+  ledger.setCap(afterRefusalUsed + OVERVIEW_BASE_BYTES);
+  bridge.begin(makeFrame(2), emptyLoads(2));
+  assert.equal(ledger.rows().get('env:field-overview'), OVERVIEW_BASE_BYTES, 'base overview admitted on retry without remounting');
+  assert.equal(bridge.overview!.group.visible, true, 'overview group visible once base overview admitted');
+  assert.equal(win.terrain.group.parent?.visible, false, 'terrain hides once base overview is admitted at 4,000 m');
+  assert.equal(ledger.rows().has('env:field-overview-extra'), false, 'extra overview stays refused with 0 B headroom');
+  assert.equal(ledger.rows().has('env:field-fruit'), false, 'fruit stays refused with 0 B headroom');
+  assert.equal(ledger.rowOf(u.uFieldFruit.value)?.name, 'env:field-overview', 'base overview owns shared field-fruit texture');
+  const canopy = bridge.overview!.group.children.find(c => c.name === 'overview-canopy');
+  assert.ok(canopy && canopy.visible, 'canopy child stays visible when only extra is refused');
+  for (const child of bridge.overview!.group.children) {
+    if (child !== canopy) assert.equal(child.visible, false, 'non-canopy extra child hidden on extra refusal');
+  }
+
+  // Admit both extra overview and fruit on next frame without remounting!
+  ledger.setCap(LEDGER_CAP.high);
+  bridge.begin(makeFrame(3), emptyLoads(3));
+  assert.ok((ledger.rows().get('env:field-overview-extra') ?? 0) > 1_000_000, 'extra overview recovers on retry');
+  assert.equal(ledger.rows().get('env:field-fruit'), FRUIT_BYTES, 'fruit recovers cleanly alongside admitted overview');
+
+  bridge.dispose();
+  owner.dispose();
+  ledger.submit(3);
+  ledger.retire(3);
+  assert.equal(ledger.used(), 0, 'full field teardown releases overview + fruit rows to 0 B');
+});
+
+test('W2-PERF S3 R1: prepassDepthReady invalidates on depth replacement, resize, and mid-lighting throw, and withForwardDepthReuse restores all 4 autoClear flags', () => {
+  installCanvasStub();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const owner = new Owner();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const win = makeWindow(world, u);
+  owner.own(win.owner);
+  const envOut = createSceneEnvOutputs();
+  const bridge = createEnvPasses({
+    scene, world, uniforms: u, smooth: false,
+    sceneOutputs: envOut.sceneOutputs, prepassOutputs: envOut.prepassOutputs,
+  });
+  bridge.mount(win, 1);
+
+  const sceneRT = new T.RenderTarget(1920, 1200, { count: 2, depthBuffer: true });
+  sceneRT.depthTexture = new T.DepthTexture(1920, 1200, T.FloatType);
+  (sceneRT.depthTexture as T.DepthTexture & { renderTarget?: T.RenderTarget | null }).renderTarget = sceneRT;
+  const targets: EnvTargets = {
+    output: sceneRT.textures[0],
+    motionDepth: sceneRT.textures[1],
+    depth: sceneRT.depthTexture,
+    hiZ: [],
+  };
+
+  let curRT: T.RenderTarget | null = null;
+  let curMRT: unknown = null;
+  let renderObjFn: ((...args: unknown[]) => void) | null = null;
+  let failOnGtao = false;
+  const gpu = {
+    autoClear: true, autoClearColor: true, autoClearDepth: true, autoClearStencil: true,
+    reversedDepthBuffer: true,
+    shadowMap: { enabled: true },
+    getClearDepth: () => 0,
+    setClearDepth() {},
+    getRenderTarget: () => curRT,
+    setRenderTarget(rt: T.RenderTarget | null) { curRT = rt; },
+    getMRT: () => curMRT,
+    setMRT(m: unknown) { curMRT = m; },
+    getRenderObjectFunction: () => renderObjFn,
+    setRenderObjectFunction(fn: ((...args: unknown[]) => void) | null) { renderObjFn = fn; },
+    renderObject() {},
+    render(sc: T.Scene, cam: T.Camera) {
+      if (!renderObjFn) return;
+      sc.traverse(obj => {
+        if (obj instanceof T.Mesh) {
+          const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+          renderObjFn!(obj, sc, cam, obj.geometry, mat, null, null, null, null);
+        }
+      });
+    },
+    compute(nodes: unknown) {
+      if (failOnGtao && Array.isArray(nodes) && nodes.length === 3) {
+        throw new Error('Injected GTAO kernel failure');
+      }
+    },
+    hasInitialized: () => false,
+  } as unknown as T.WebGPURenderer;
+
+  const cam = makeReversedCamera(true);
+  const env = createEnvState();
+  readEnvironment(world, env, 1 / 60, 1, true);
+  const empty = { count: 0, data: new Float32Array(0) };
+  const makeFrame = (serial: number, smooth = false, camera: T.Camera = cam): EnvFrame => ({
+    serial, epoch: 1, win, camera, env, dt: 1 / 60, elapsed: serial / 60, simRate: 1,
+    focusX: 0, focusZ: 0, width: 1920, height: 1200, smooth, farRTS: false, reducedMotion: false,
+    currVP: camera.projectionMatrix.clone().multiply(camera.matrixWorldInverse), prevVP: new T.Matrix4(),
+    cut: serial === 1, resetHistory: serial === 1,
+  });
+
+  // 1) Successful High perspective lighting publishes prepassDepthReady.
+  const f1 = makeFrame(1);
+  bridge.begin(f1, { serial: 1, count: 0, ids: new Int32Array(0), values: new Float32Array(0) });
+  bridge.compute(gpu, f1, { serial: 1, count: 0, rows: [], wakes: empty, water: empty, bursts: empty });
+  bridge.lighting(gpu, f1, targets);
+  assert.equal(bridge.prepassDepthReady?.(1, sceneRT), true, 'published after valid High perspective lighting');
+
+  // 2) Same-size depthTexture replacement immediately invalidates readiness!
+  const originalDepth = sceneRT.depthTexture!;
+  const replacementDepth = new T.DepthTexture(1920, 1200, T.FloatType);
+  (replacementDepth as T.DepthTexture & { renderTarget?: T.RenderTarget | null }).renderTarget = sceneRT;
+  sceneRT.depthTexture = replacementDepth;
+  assert.equal(bridge.prepassDepthReady?.(1, sceneRT), false, 'same-size depthTexture replacement invalidates readiness');
+  replacementDepth.dispose();
+  sceneRT.depthTexture = originalDepth;
+  assert.equal(bridge.prepassDepthReady?.(1, sceneRT), true, 'exact original attachment still valid before resize');
+
+  // 3) target.setSize(...) resize invalidates readiness (even if resized back to 1920x1200 on the same serial!).
+  sceneRT.setSize(1440, 900);
+  syncSceneDepthTargetSize(sceneRT, 1440, 900);
+  assert.equal(bridge.prepassDepthReady?.(1, sceneRT), false, 'target.setSize(1440, 900) invalidates readiness');
+  sceneRT.setSize(1920, 1200);
+  syncSceneDepthTargetSize(sceneRT, 1920, 1200);
+  assert.equal(bridge.prepassDepthReady?.(1, sceneRT), false, 'disposed/resized target stays invalid even if resized back');
+
+  // 4) Mid-lighting throw (inside GTAO 3-kernel compute dispatch) invalidates readiness!
+  const f2 = makeFrame(2);
+  bridge.begin(f2, { serial: 2, count: 0, ids: new Int32Array(0), values: new Float32Array(0) });
+  bridge.compute(gpu, f2, { serial: 2, count: 0, rows: [], wakes: empty, water: empty, bursts: empty });
+  failOnGtao = true;
+  assert.throws(() => bridge.lighting(gpu, f2, targets), /Injected GTAO kernel failure/);
+  assert.equal(bridge.prepassDepthReady?.(2, sceneRT), false, 'mid-lighting throw must leave prepassDepthReady false');
+
+  // 5) Recovery on serial 3 succeeds cleanly!
+  failOnGtao = false;
+  const f3 = makeFrame(3);
+  bridge.begin(f3, { serial: 3, count: 0, ids: new Int32Array(0), values: new Float32Array(0) });
+  bridge.compute(gpu, f3, { serial: 3, count: 0, rows: [], wakes: empty, water: empty, bursts: empty });
+  bridge.lighting(gpu, f3, targets);
+  assert.equal(bridge.prepassDepthReady?.(3, sceneRT), true, 'recovers cleanly on next serial');
+
+  // 6) withForwardDepthReuse saves and restores ALL FOUR autoClear* flags on both normal return and throw!
+  const mockGpu = { autoClear: false, autoClearColor: false, autoClearDepth: true, autoClearStencil: true };
+  withForwardDepthReuse(mockGpu, false, () => {
+    assert.deepEqual(mockGpu, { autoClear: false, autoClearColor: false, autoClearDepth: true, autoClearStencil: true });
+  });
+  withForwardDepthReuse(mockGpu, true, () => {
+    assert.deepEqual(mockGpu, { autoClear: true, autoClearColor: true, autoClearDepth: false, autoClearStencil: false });
+  });
+  assert.deepEqual(mockGpu, { autoClear: false, autoClearColor: false, autoClearDepth: true, autoClearStencil: true }, 'all 4 flags restored on return');
+  assert.throws(() => withForwardDepthReuse(mockGpu, true, () => {
+    assert.deepEqual(mockGpu, { autoClear: true, autoClearColor: true, autoClearDepth: false, autoClearStencil: false });
+    throw new Error('Injected forward draw failure');
+  }), /Injected forward draw failure/);
+  assert.deepEqual(mockGpu, { autoClear: false, autoClearColor: false, autoClearDepth: true, autoClearStencil: true }, 'all 4 flags restored on throw');
+
+  sceneRT.dispose();
+  bridge.dispose();
+  owner.dispose();
 });
