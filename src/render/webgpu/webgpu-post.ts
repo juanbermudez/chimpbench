@@ -42,9 +42,9 @@ export const REACTIVE = {
   furCardInterior: 0.12, furCardEdge: 0.55, eyeHighlight: 0.35, tearLine: 0.35,
 } as const;
 
-// View-projection of this frame and the last, without jitter, and last frame's view matrix. One set per page: there
-// is one WebGPU scene, and every material in it reads these.
-const currVP = uniform(new T.Matrix4()), prevVP = uniform(new T.Matrix4()), prevView = uniform(new T.Matrix4());
+// View-projection of this frame and the last, without jitter, and negated row 2 of last frame's view matrix
+// (world -> positive previous view Z in one dot product instead of a full mat4x4f multiply per fragment).
+const currVP = uniform(new T.Matrix4()), prevVP = uniform(new T.Matrix4()), prevViewZ = uniform(new T.Vector4(0, 0, -1, 0));
 const lastView = new T.Matrix4();
 /** A counter that advances once a drawn frame (0 to 63): dithered fades move through their thresholds with it. */
 export const frameSeed = uniform(0);
@@ -52,10 +52,12 @@ export const frameSeed = uniform(0);
 /** Once per frame before drawing: `camera` carries the unjittered projection. A reset makes last frame equal this one. */
 export function setMotionCamera(camera: T.Camera, reset: boolean): void {
   prevVP.value.copy(currVP.value);
-  prevView.value.copy(lastView);
+  const src = reset ? camera.matrixWorldInverse : lastView;
+  const e = src.elements;
+  prevViewZ.value.set(-e[2], -e[6], -e[10], -e[14]);
   currVP.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   lastView.copy(camera.matrixWorldInverse);
-  if (reset) { prevVP.value.copy(currVP.value); prevView.value.copy(lastView); }
+  if (reset) prevVP.value.copy(currVP.value);
   frameSeed.value = (frameSeed.value + 1) % 64;
 }
 /** The unjittered view-projection pair of the frame being drawn (the environment's EnvFrame carries the same two). */
@@ -70,7 +72,7 @@ export function sceneOutputs(o: { previousWorldPosition?: T.Node<'vec3'>; reacti
   const now = vec4(positionWorld, 1), old = vec4(o.previousWorldPosition ?? positionWorld, 1);
   const a = currVP.mul(now), b = prevVP.mul(old);
   const delta = a.xy.div(a.w).sub(b.xy.div(b.w.max(1e-4))).mul(vec2(0.5, -0.5));
-  return vec4(delta, prevView.mul(old).z.negate(), o.reactive ?? REACTIVE.opaque);
+  return vec4(delta, prevViewZ.dot(old), o.reactive ?? REACTIVE.opaque);
 }
 
 // Octahedral unit vectors in [0, 1]², pole +z: the packing of the prepass normal and of LightBridge.occlusion().xy.
@@ -226,11 +228,12 @@ fn noise3(q: vec2u) -> vec3f {
 }
 `;
 // Positive view depth in metres from the reversed depth buffer. The sky (nothing drawn) is the largest half float.
+// Both jittered perspective and orthographic inverse projections have invProj[0].zw == 0 and invProj[1].zw == 0,
+// so viewZ depends only on device depth d via two FMAs and one division.
 const VIEWZ_WGSL = /* wgsl */`
-fn viewZ(d: f32, uv: vec2f) -> f32 {
+fn viewZ(d: f32) -> f32 {
   if (d <= 0.0) { return ${f(SKY_Z)}; }
-  let v = frame.invProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-  return clamp(-v.z / v.w, 0.0, 65000.0);
+  return clamp(-(frame.invProj[2].z * d + frame.invProj[3].z) / (frame.invProj[2].w * d + frame.invProj[3].w), 0.0, 65000.0);
 }
 `;
 // A stored word back as a colour: three nine-bit mantissas times 2^(e - 24), whose float is built from its bits (the
@@ -277,21 +280,57 @@ fn ${name}Load(q: vec2i) -> vec3f { return textureLoad(${name}, clamp(q, vec2i(0
 
 // The compute resolve reads last frame's picture as words. Every output pixel of an internal pixel was in the same
 // place last frame, shifted by that pixel's motion, so they share the Catmull-Rom weights and, two by two, 21 of the
-// 48 words their twelve-tap crosses cover: the words are read and unpacked once, into a 5×5 patch without its corners.
-// `p` is a word of the patch by row and column, `m` a row under the two middle weights for the output column, `f`
-// the same row under all four.
-const PATCH_WGSL = (() => {
-  const lines: string[] = [];
-  for (let v = 0; v < 5; v++) for (let u = 0; u < 5; u++) if ((u % 4) || (v % 4)) lines.push(`let p${v}${u} = word(o + vec2i(${u - 1}, ${v - 1}));`);
-  for (let v = 0; v < 5; v++) for (let i = 0; i < 2; i++) lines.push(`let m${v}${i} = k.x.y * p${v}${i + 1} + k.x.z * p${v}${i + 2};`);
-  for (let v = 1; v < 4; v++) for (let i = 0; i < 2; i++) lines.push(`let f${v}${i} = m${v}${i} + k.x.x * p${v}${i} + k.x.w * p${v}${i + 3};`);
-  // The pixel itself, and the three beside it where the block has them.
-  for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-    const past = `max((k.y.x * m${j}${i} + k.y.y * f${j + 1}${i} + k.y.z * f${j + 2}${i} + k.y.w * m${j + 3}${i}) * k.norm, vec3f(0.0))`;
-    lines.push(`if (lo.x + ${i} < hi.x && lo.y + ${j} < hi.y) { put(lo + vec2i(${i}, ${j}), ip, hood, ${past}); }`);
+// 48 words their twelve-tap crosses cover: stream one row of the 5×5 patch at a time into the four output sums so
+// peak live registers stay tiny while keeping the exact 21 word reads and identical Catmull-Rom math.
+const PATCH_WGSL = /* wgsl */`
+  var s00: vec3f;
+  var s10: vec3f;
+  var s01: vec3f;
+  var s11: vec3f;
+  {
+    let p1 = word(o + vec2i(0, -1)); let p2 = word(o + vec2i(1, -1)); let p3 = word(o + vec2i(2, -1));
+    s00 = k.y.x * (k.x.y * p1 + k.x.z * p2);
+    s10 = k.y.x * (k.x.y * p2 + k.x.z * p3);
   }
-  return lines.map(line => '  ' + line).join('\n');
-})();
+  {
+    let p0 = word(o + vec2i(-1, 0)); let p1 = word(o + vec2i(0, 0)); let p2 = word(o + vec2i(1, 0));
+    let p3 = word(o + vec2i(2, 0)); let p4 = word(o + vec2i(3, 0));
+    let m0 = k.x.y * p1 + k.x.z * p2;
+    let m1 = k.x.y * p2 + k.x.z * p3;
+    s00 += k.y.y * (m0 + k.x.x * p0 + k.x.w * p3);
+    s10 += k.y.y * (m1 + k.x.x * p1 + k.x.w * p4);
+    s01 = k.y.x * m0;
+    s11 = k.y.x * m1;
+  }
+  {
+    let p0 = word(o + vec2i(-1, 1)); let p1 = word(o + vec2i(0, 1)); let p2 = word(o + vec2i(1, 1));
+    let p3 = word(o + vec2i(2, 1)); let p4 = word(o + vec2i(3, 1));
+    let f0 = k.x.x * p0 + k.x.y * p1 + k.x.z * p2 + k.x.w * p3;
+    let f1 = k.x.x * p1 + k.x.y * p2 + k.x.z * p3 + k.x.w * p4;
+    s00 += k.y.z * f0;
+    s10 += k.y.z * f1;
+    s01 += k.y.y * f0;
+    s11 += k.y.y * f1;
+  }
+  {
+    let p0 = word(o + vec2i(-1, 2)); let p1 = word(o + vec2i(0, 2)); let p2 = word(o + vec2i(1, 2));
+    let p3 = word(o + vec2i(2, 2)); let p4 = word(o + vec2i(3, 2));
+    let m0 = k.x.y * p1 + k.x.z * p2;
+    let m1 = k.x.y * p2 + k.x.z * p3;
+    s00 += k.y.w * m0;
+    s10 += k.y.w * m1;
+    s01 += k.y.z * (m0 + k.x.x * p0 + k.x.w * p3);
+    s11 += k.y.z * (m1 + k.x.x * p1 + k.x.w * p4);
+  }
+  put(lo, ip, hood, max(s00 * k.norm, vec3f(0.0)), invOut, invIn, outOverIn);
+  if (lo.x + 1 < hi.x) { put(lo + vec2i(1, 0), ip, hood, max(s10 * k.norm, vec3f(0.0)), invOut, invIn, outOverIn); }
+  if (lo.y + 1 < hi.y) {
+    let p1 = word(o + vec2i(0, 3)); let p2 = word(o + vec2i(1, 3)); let p3 = word(o + vec2i(2, 3));
+    s01 += k.y.w * (k.x.y * p1 + k.x.z * p2);
+    s11 += k.y.w * (k.x.y * p2 + k.x.z * p3);
+    put(lo + vec2i(0, 1), ip, hood, max(s01 * k.norm, vec3f(0.0)), invOut, invIn, outOverIn);
+    if (lo.x + 1 < hi.x) { put(lo + vec2i(1, 1), ip, hood, max(s11 * k.norm, vec3f(0.0)), invOut, invIn, outOverIn); }
+  }`;
 
 function resolveWGSL(kind: HistoryKind): string {
   // The compute kind reads the scene through a tile its workgroup shares (below); the raster kinds texel by texel.
@@ -330,9 +369,15 @@ fn cross(c: vec2i, k: Kernel) -> vec3f {
     + k.y.w * (k.x.y * word(c + vec2i(0, 2)) + k.x.z * word(c + vec2i(1, 2)));
   return max((middle + outer) * k.norm, vec3f(0.0));
 }
-fn put(q: vec2i, ip: vec2i, h: Hood, past: vec3f) {
+fn put(q: vec2i, ip: vec2i, h: Hood, past: vec3f, invOut: vec2f, invIn: vec2f, outOverIn: vec2f) {
   let at = vec2u(q);
-  historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(blend(vec2f(at) + 0.5, ip, h, past), noise3(at));
+  historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(blend(vec2f(at) + 0.5, ip, h, past, invOut, invIn, outOverIn), noise3(at));
+}
+fn putFresh(q: vec2i, invOut: vec2f, invIn: vec2f) {
+  let at = vec2u(q);
+  let p = (vec2f(at) + 0.5) * invOut * frame.inSize + frame.jitter.xy;
+  let smoothed = textureSampleLevel(colorTex, linearSampler, p * invIn, 0.0).rgb;
+  historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(smoothed, noise3(at));
 }
 // First output pixel (per axis) whose sample point lies in internal pixel k or beyond it.
 fn firstOut(k: vec2i) -> vec2i { return vec2i(ceil((vec2f(k) - frame.jitter.xy) * (frame.outSize / frame.inSize) - 0.5)); }
@@ -341,11 +386,14 @@ fn firstOut(k: vec2i) -> vec2i { return vec2i(ceil((vec2f(k) - frame.jitter.xy) 
 fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) index: u32) {
   let inSize = vec2i(frame.inSize);
   let outSize = vec2i(frame.outSize);
+  let invOut = 1.0 / frame.outSize;
+  let invIn = 1.0 / frame.inSize;
+  let outOverIn = frame.outSize * invIn;
   // Which pixel of the group an invocation takes. Row by row when every internal pixel has the same number of
   // output pixels. Otherwise (the full-quality tier's 1.5×: one or two each way, by the pixel's parity) the four
   // parities one after the other, ${GROUP[0] * GROUP[1] / 4} invocations each: a GPU runs neighbouring invocations in step, and those in step
   // with a pixel that has four output pixels wait through all four. In the row order that was every one of them.
-  let whole = all(fract(frame.outSize / frame.inSize) == vec2f(0.0));
+  let whole = all(fract(outOverIn) == vec2f(0.0));
   let parity = index / ${GROUP[0] * GROUP[1] / 4}u;
   let slot = index % ${GROUP[0] * GROUP[1] / 4}u;
   let local = select(
@@ -368,6 +416,27 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) in
   let hi = min(select(firstOut(ip + 1), outSize, ip == inSize - 1), outSize);
   if (any(hi <= lo)) { return; }
   let hood = neighbourhood(ip, local + 1);
+  if (frame.flags.x > 0.5 || !hood.keep) {
+    for (var y = lo.y; y < hi.y; y++) {
+      for (var x = lo.x; x < hi.x; x++) {
+        putFresh(vec2i(x, y), invOut, invIn);
+      }
+    }
+    return;
+  }
+  // Exact Catmull-Rom identity at integer pixel offsets (CatmullRom(0) = 1, CatmullRom(±1, ±2) = 0):
+  // skips 17-20 redundant historyIn reads + unpacks on stationary/integer-shifted regions.
+  let dm = -hood.motion * frame.outSize;
+  let nr = round(dm);
+  if (all(abs(dm - nr) < vec2f(1e-4))) {
+    let b0 = lo + vec2i(nr);
+    for (var y = 0; y < hi.y - lo.y; y++) {
+      for (var x = 0; x < hi.x - lo.x; x++) {
+        put(lo + vec2i(x, y), ip, hood, word(b0 + vec2i(x, y)), invOut, invIn, outOverIn);
+      }
+    }
+    return;
+  }
   let k = kernel(hood.motion);
   // Up to two output pixels each way share the patch: all there are when the output is at most twice the size.
   let o = lo + k.base;
@@ -376,7 +445,7 @@ ${PATCH_WGSL}
   if (any(hi - lo > vec2i(2))) {
     for (var y = lo.y; y < hi.y; y++) {
       for (var x = lo.x; x < hi.x; x++) {
-        if (x - lo.x > 1 || y - lo.y > 1) { put(vec2i(x, y), ip, hood, cross(vec2i(x, y) + k.base, k)); }
+        if (x - lo.x > 1 || y - lo.y > 1) { put(vec2i(x, y), ip, hood, cross(vec2i(x, y) + k.base, k), invOut, invIn, outOverIn); }
       }
     }
   }
@@ -419,10 +488,13 @@ fn historyAt(uv: vec2f) -> vec3f {
   return max(sum / (b.x + b.y - b.x * b.y), vec3f(0.0));
 }
 @fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
-  let p = at.xy / frame.outSize * frame.inSize + frame.jitter.xy;
+  let invOut = 1.0 / frame.outSize;
+  let invIn = 1.0 / frame.inSize;
+  let outOverIn = frame.outSize * invIn;
+  let p = at.xy * invOut * frame.inSize + frame.jitter.xy;
   let ip = clamp(vec2i(floor(p)), vec2i(0), vec2i(frame.inSize) - 1);
   let hood = neighbourhood(ip, ip);
-  return vec4f(stored(blend(at.xy, ip, hood, historyAt(at.xy / frame.outSize - hood.motion)), vec2u(at.xy)), 1.0);
+  return vec4f(stored(blend(at.xy, ip, hood, historyAt(at.xy * invOut - hood.motion), invOut, invIn, outOverIn), vec2u(at.xy)), 1.0);
 }`;
   return /* wgsl */`
 ${FRAME_WGSL}
@@ -435,8 +507,8 @@ ${kind === 'fp16' ? '' : NOISE_WGSL}
 ${tiled ? `@group(0) @binding(6) var<storage, read> historyIn: array<u32>;\n${UNPACK_WGSL}${RGB9E5_WGSL}` : '@group(0) @binding(6) var historyIn: texture_2d<f32>;'}
 // Reversible tone curve: blending in this space is the luminance-weighted average that keeps one bright sample
 // from owning a pixel.
-fn tone(c: vec3f) -> vec3f { return c / (1.0 + luma(c)); }
-fn untone(c: vec3f) -> vec3f { return c / max(1.0 - luma(c), 1e-4); }
+fn tone(c: vec3f) -> vec3f { return c * (1.0 / (1.0 + luma(c))); }
+fn untone(c: vec3f) -> vec3f { return c * (1.0 / max(1.0 - luma(c), 1e-4)); }
 fn toYCoCg(c: vec3f) -> vec3f { return vec3f(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b); }
 fn fromYCoCg(c: vec3f) -> vec3f { return vec3f(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
 fn prevZAt(q: vec2i) -> f32 {
@@ -456,24 +528,26 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   let size = frame.inSize;
   let limit = vec2i(size) - 1;
   // The texel nearest the camera (reversed depth: the largest) lends its motion, so a moving edge carries its outline.
-  var best = ${tiled ? `tile[u32(t.y * ${TILE[0]} + t.x)].w` : 'textureLoad(depthTex, ip, 0)'};
-  var bestAt = ip;
+  let centerTexel = ${tiled ? `tile[u32(t.y * ${TILE[0]} + t.x)]` : 'hoodTexel(ip)'};
+  var best = centerTexel.w;
+  var bestOff = vec2i(0, 0);
   var sum = vec3f(0.0);
   var squares = vec3f(0.0);
   var h: Hood;
+  h.nearest = centerTexel.xyz;
   for (var y = -1; y <= 1; y++) {
     for (var x = -1; x <= 1; x++) {
-      let q = clamp(ip + vec2i(x, y), vec2i(0), limit);
-      let texel = ${tiled ? `tile[u32((t.y + y) * ${TILE[0]} + t.x + x)]` : 'hoodTexel(q)'};
+      let texel = ${tiled ? `tile[u32((t.y + y) * ${TILE[0]} + t.x + x)]` : 'hoodTexel(clamp(ip + vec2i(x, y), vec2i(0), limit))'};
       let s = texel.xyz;
-      if (texel.w > best) { best = texel.w; bestAt = q; }
-      if (x == 0 && y == 0) { h.nearest = s; }
+      if (texel.w > best) { best = texel.w; bestOff = vec2i(x, y); }
       sum += s;
       squares += s * s;
     }
   }
+  let bestAt = clamp(ip + bestOff, vec2i(0), limit);
   let m = textureLoad(motionTex, bestAt, 0);
-  let own = textureLoad(motionTex, ip, 0);
+  var own = m;
+  if (any(bestAt != ip)) { own = textureLoad(motionTex, ip, 0); }
   h.motion = m.xy;
   h.reactive = clamp(max(m.w, own.w), 0.0, 1.0);
   let mean = sum * ${f(1 / 9)};
@@ -481,36 +555,45 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   h.lo = mean - span;
   h.hi = mean + span;
   let predicted = select(m.z, ${f(SKY_Z)}, best <= 0.0);
-  // The depth that was at the reprojected point last frame: the closest match of the four texels around it.
-  let old = (vec2f(ip) + 0.5 - frame.jitter.xy) / size - m.xy;
-  let pb = vec2i(floor(old * size + frame.jitter.zw - 0.5));
-  let dz = min(min(abs(prevZAt(pb) - predicted), abs(prevZAt(pb + vec2i(1, 0)) - predicted)),
-               min(abs(prevZAt(pb + vec2i(0, 1)) - predicted), abs(prevZAt(pb + vec2i(1, 1)) - predicted)));
   // A layer of partial cover (w below zero, traa.ts PARTIAL_COVER) changes the depth under a pixel with its pattern:
   // depth and flow say nothing there, and the colour box alone bounds what history may hold.
   let dithered = min(m.w, own.w) < 0.0;
-  h.keep = predicted > 0.0 && (dithered || (length((m.xy - own.xy) * size) <= ${f(FLOW_REJECT_PX)} && dz <= max(${f(Z_REJECT[0])}, ${f(Z_REJECT[1])} * predicted)));
+  var keep = false;
+  if (predicted > 0.0) {
+    if (dithered) {
+      keep = true;
+    } else if (length((m.xy - own.xy) * size) <= ${f(FLOW_REJECT_PX)}) {
+      // The depth that was at the reprojected point last frame: the closest match of the four texels around it.
+      let old = (vec2f(ip) + 0.5 - frame.jitter.xy) / size - m.xy;
+      let pb = vec2i(floor(old * size + frame.jitter.zw - 0.5));
+      let dz = min(min(abs(prevZAt(pb) - predicted), abs(prevZAt(pb + vec2i(1, 0)) - predicted)),
+                   min(abs(prevZAt(pb + vec2i(0, 1)) - predicted), abs(prevZAt(pb + vec2i(1, 1)) - predicted)));
+      keep = dz <= max(${f(Z_REJECT[0])}, ${f(Z_REJECT[1])} * predicted);
+    }
+  }
+  h.keep = keep;
   return h;
 }
 // at: centre of an output pixel, in output pixels. ip: the internal pixel its sample point lies in. history: last
 // frame's picture where this pixel was then (at / outSize - h.motion); not looked at where there is none to trust.
-fn blend(at: vec2f, ip: vec2i, h: Hood, history: vec3f) -> vec3f {
-  let invOut = 1.0 / frame.outSize;
+fn blend(at: vec2f, ip: vec2i, h: Hood, history: vec3f, invOut: vec2f, invIn: vec2f, outOverIn: vec2f) -> vec3f {
   let uv = at * invOut;
-  let size = frame.inSize;
-  let invIn = 1.0 / size;
   // Where this output pixel falls in the jittered internal image.
-  let p = uv * size + frame.jitter.xy;
+  let p = uv * frame.inSize + frame.jitter.xy;
   let old = uv - h.motion;
-  let smoothed = textureSampleLevel(colorTex, linearSampler, p * invIn, 0.0).rgb;
-  if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) { return smoothed; }
+  if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) {
+    return textureSampleLevel(colorTex, linearSampler, p * invIn, 0.0).rgb;
+  }
   let past = clamp(toYCoCg(tone(history)), h.lo, h.hi);
   // This frame's sample counts for more the closer it lies to the output pixel's centre.
-  let offset = (p - (vec2f(ip) + 0.5)) * (frame.outSize * invIn);
+  let offset = (p - (vec2f(ip) + 0.5)) * outOverIn;
   let fresh = min(1.0, frame.flags.w * exp2(${f(-1.4426950408889634 / (2 * SAMPLE_SIGMA * SAMPLE_SIGMA))} * dot(offset, offset)));
-  let wPast = (1.0 - fresh) * (1.0 - h.reactive);
-  let wNear = fresh * (1.0 - h.reactive);
-  let blended = fromYCoCg(past * wPast + h.nearest * wNear) + tone(smoothed) * (1.0 - wPast - wNear);
+  var blended = fromYCoCg(past * (1.0 - fresh) + h.nearest * fresh);
+  // When h.reactive == 0 (all opaque/non-reactive pixels), 1 - wPast - wNear == 0 so skip the colorTex bilinear fetch.
+  if (h.reactive > 0.0) {
+    let smoothed = textureSampleLevel(colorTex, linearSampler, p * invIn, 0.0).rgb;
+    blended = mix(blended, tone(smoothed), h.reactive);
+  }
   return max(untone(blended), vec3f(0.0));
 }
 ${entry}`;
@@ -526,7 +609,7 @@ ${VIEWZ_WGSL}
 @group(0) @binding(2) var<storage, read_write> prevZ: array<u32>;
 fn zAt(q: vec2u, size: vec2u) -> f32 {
   if (q.x >= size.x) { return 0.0; }
-  return viewZ(textureLoad(depthTex, q, 0), (vec2f(q) + 0.5) / vec2f(size));
+  return viewZ(textureLoad(depthTex, q, 0));
 }
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -668,14 +751,30 @@ fn sharpLuma(c: vec3f) -> f32 { return c.b * 0.5 + (c.r * 0.5 + c.g); }
 // negative around the ring, softened where the centre stands out from a flat ring, and blind to what is only the
 // rounding of the history's storage.
 fn sharpened(ip: vec2i) -> vec3f {
-  let b0 = historyLoad(ip + vec2i(0, -1));
+  ${words ? /* wgsl */`let maxXY = vec2i(frame.outSize) - 1;
+  let outW = u32(frame.outSize.x);
+  var b0: vec3f; var d0: vec3f; var e0: vec3f; var g0: vec3f; var h0: vec3f;
+  if (ip.x > 0 && ip.y > 0 && ip.x < maxXY.x && ip.y < maxXY.y) {
+    let idx = u32(ip.y) * outW + u32(ip.x);
+    b0 = unpackRGB9E5(history[idx - outW]);
+    d0 = unpackRGB9E5(history[idx - 1u]);
+    e0 = unpackRGB9E5(history[idx]);
+    g0 = unpackRGB9E5(history[idx + 1u]);
+    h0 = unpackRGB9E5(history[idx + outW]);
+  } else {
+    b0 = historyLoad(ip + vec2i(0, -1));
+    d0 = historyLoad(ip + vec2i(-1, 0));
+    e0 = historyLoad(ip);
+    g0 = historyLoad(ip + vec2i(1, 0));
+    h0 = historyLoad(ip + vec2i(0, 1));
+  }` : /* wgsl */`let b0 = historyLoad(ip + vec2i(0, -1));
   let d0 = historyLoad(ip + vec2i(-1, 0));
   let e0 = historyLoad(ip);
   let g0 = historyLoad(ip + vec2i(1, 0));
-  let h0 = historyLoad(ip + vec2i(0, 1));
+  let h0 = historyLoad(ip + vec2i(0, 1));`}
   let pb0 = peak(b0); let pd0 = peak(d0); let pe0 = peak(e0); let pg0 = peak(g0); let ph0 = peak(h0);
   let invE = 1.0 / (1.0 + pe0);
-  let b = b0 / (1.0 + pb0); let d = d0 / (1.0 + pd0); let e = e0 * invE; let g = g0 / (1.0 + pg0); let h = h0 / (1.0 + ph0);
+  let b = b0 * (1.0 / (1.0 + pb0)); let d = d0 * (1.0 / (1.0 + pd0)); let e = e0 * invE; let g = g0 * (1.0 / (1.0 + pg0)); let h = h0 * (1.0 / (1.0 + ph0));
   let bL = sharpLuma(b); let dL = sharpLuma(d); let eL = sharpLuma(e); let gL = sharpLuma(g); let hL = sharpLuma(h);
   var nz = 0.25 * (bL + dL + gL + hL) - eL;
   let range = max(max(max(bL, dL), max(eL, gL)), hL) - min(min(min(bL, dL), min(eL, gL)), hL);
@@ -700,10 +799,12 @@ fn sharpened(ip: vec2i) -> vec3f {
   let stands = e - 0.25 * (b + d + h + g) - (unresolved - e * ofPeak) * invE;
   let l4 = 4.0 * lobe;
   let c = clamp(e - (l4 / (l4 + 1.0)) * stands, vec3f(0.0), vec3f(0.9999));
-  return c / (1.0 - peak(c));
+  return c * (1.0 / (1.0 - peak(c)));
 }
 fn agxContrast(x: vec3f) -> vec3f {
-  return ((((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - 0.00232);
+  let x2 = x * x;
+  let x4 = x2 * x2;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
 // AgX and the Khronos PBR Neutral curve, both as three.js defines them.
 // Pre-multiplied inset * toRec2020 (column-major) saves a full mat3x3f multiply on all 5.18M output pixels.
@@ -756,14 +857,10 @@ fn hash(q: vec2f) -> f32 {
     c = mix(vec3f(l), c, frame.lift.w);
     c += frame.shadowTint.rgb * (1.0 - smoothstep(0.0, 0.45, l)) + frame.highTint.rgb * smoothstep(0.45, 1.0, l);
   }
-  if (frame.gamma.w > 0.0) { c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w; }
-  if (frame.look.y > 0.0) {
-    let q = uv - 0.5;
-    c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
-  }
-  if (frame.look.z > 0.0) {
-    c += (hash(uv * 1731.0 + fract(frame.flags.z * 7.3) * 97.0) - 0.5) * frame.look.z;
-  }
+  c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w;
+  let q = uv - 0.5;
+  c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
+  c += (hash(uv * 1731.0 + fract(frame.flags.z * 7.3) * 97.0) - 0.5) * frame.look.z;
   return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)), 1.0);
 }`;
 
@@ -1043,12 +1140,12 @@ export async function createPost(device: GPUDevice, ledger: GpuLedger | null, ti
       const pass = encoder.beginComputePass(computePass);
       pass.setPipeline(accumulatePipe); pass.setBindGroup(0, g.accumulate);
       pass.dispatchWorkgroups(Math.ceil(size.inW / (METER.stride * 8)), Math.ceil(size.inH / (METER.stride * 8)));
-      pass.setPipeline(reducePipe); pass.setBindGroup(0, g.reduce);
-      pass.dispatchWorkgroups(1);
       if (tiled) {
         pass.setPipeline(pipes.resolve as GPUComputePipeline); pass.setBindGroup(0, g.resolve[write]);
         pass.dispatchWorkgroups(Math.ceil(size.inW / GROUP[0]), Math.ceil(size.inH / GROUP[1]));
       }
+      pass.setPipeline(reducePipe); pass.setBindGroup(0, g.reduce);
+      pass.dispatchWorkgroups(1);
       pass.setPipeline(previousZPipe); pass.setBindGroup(0, g.previousZ);
       pass.dispatchWorkgroups(Math.ceil(Math.ceil(size.inW / 2) / 8), Math.ceil(size.inH / 8));
       pass.end(); passes++;

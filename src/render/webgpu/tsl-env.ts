@@ -693,7 +693,14 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   if (o.litter) {
     const g = yield* groundNodes(o.litter,u);
     color = g.color; n = g.normal; rough = g.rough; ao = g.ao; puddle = g.puddle;
-    glow = color.mul(uniform(u.uKeyColor.value)).mul(g.caustic).mul(sky).mul(envLight ? envLight.cloud(p) : cloudShade(u,p.xz));
+    const baseC = color;
+    glow = Fn(() => {
+      const cg = vec3(0).toVar();
+      If(g.caustic.greaterThan(1e-4), () => {
+        cg.assign(baseC.mul(uniform(u.uKeyColor.value)).mul(g.caustic).mul(sky).mul(envLight ? envLight.cloud(p) : cloudShade(u,p.xz)));
+      });
+      return cg;
+    })();
   } else if (o.ring !== undefined || o.overview) {
     const c = canopyNodes(u,o);
     color = c.color; opacity = c.opacity; n = c.normal;
@@ -806,15 +813,18 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
           const beads = texture(u.uNoise.value, coord.mul(12)).level(float(0)).b;
           const half = light.add(view);
           const h = half.dot(half).greaterThan(1e-12).select(half, nOut.negate()).normalize();
-          glintOut.assign(h.dot(nOut).max(0).pow(96).mul(smoothstep(.78, .94, beads)));
+          // Exact x^96 via 6 squarings + 1 multiply (avoids exp2(96 * log2(x))).
+          const s1 = h.dot(nOut).max(0);
+          const s2 = s1.mul(s1), s4 = s2.mul(s2), s8 = s4.mul(s4), s16 = s8.mul(s8), s32 = s16.mul(s16), s64 = s32.mul(s32);
+          glintOut.assign(s64.mul(s32).mul(smoothstep(.78, .94, beads)));
         });
         return mat4(vec4(nOut, rOut), vec4(tintOut, thinOut), vec4(glintOut, 0, 0, 0), vec4(0));
       })();
       const row0 = leafPack.mul(vec4(1, 0, 0, 0)), row1 = leafPack.mul(vec4(0, 1, 0, 0)), row2 = leafPack.mul(vec4(0, 0, 1, 0));
       n = row0.xyz; rough = row0.w;
+      const thin = row1.w, tint = row1.xyz, glint = row2.x;
       const wrap = light.dot(n).mul(.5).add(.5).clamp().mul(.12);
       const back = light.dot(view).negate().max(0).pow(3).mul(.9);
-      const thin = row1.w, tint = row1.xyz, glint = row2.x;
       const leafFactor = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(shell).mul(light.y.max(0)).mul(perspective);
       if (envLight) {
         // Defer shadow + cloud modulation to adjustLighting so keyVisibility
@@ -856,13 +866,20 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const tint = o.fade !== 'wood' || o.stone ? vec3(1) : o.log ? vec3(.94,.76,.91) : vec3(2.25,1.18,1.48);
   const localCover = smoothstep(.15,.7,gd.b).mul(smoothstep(2,17,altitude).oneMinus());
   const fill = uniform(u.uFill.value).rgb;
+  const fastFoliage = !!(o.foliage && envLight && history.strategy);
+  n = tslSafeSurfaceNormal(n, surfaceNormal);
+  const viewNormal = fastFoliage ? null : tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1));
   if (envLight) m.customProgramCacheKey = () => envLight.smooth() ? 'env-s' : 'env-h';
   adjustLighting(m, l => {
     if (envLight) {
       const smoothTier = envLight.smooth();
-      const occ = !o.overview ? envLight.bridge.occlusion().toVar() : vec4(.5,.5,1,1);
+      // Foliage (alpha-cutout) is excluded from the GTAO prepass and never uses bent normals,
+      // so skip gtaoFast texture loads / depth-normal decode / fallback oct-encoding on leaves.
+      const occ = !o.overview && !o.foliage ? envLight.bridge.occlusion().toVar() : vec4(.5,.5,1,1);
       const indirectVis = occ.b, contactVis = occ.a;
-      const keyVis = (o.cloud ? envLight.bridge.keyVisibility(p,n).mul(contactVis) : contactVis).toVar();
+      const keyVis = (o.cloud
+        ? (!o.overview && !o.foliage ? envLight.bridge.keyVisibility(p,n).mul(contactVis) : envLight.bridge.keyVisibility(p,n))
+        : contactVis).toVar();
       const canopyBounce = o.forestAO
         ? diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint)
         : vec3(0);
@@ -885,9 +902,9 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       } else {
         l.indirectDiffuse.assign(wave1Indirect);
       }
-      if (!o.overview && !smoothTier && !o.foliage) {
+      if (!o.overview && !smoothTier && !o.foliage && viewNormal) {
         l.indirectDiffuse.mulAssign(multiBounceNode(indirectVis,diffuseColor.rgb));
-        const nDotV = positionViewDirection.dot(tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1))).clamp(0,1);
+        const nDotV = positionViewDirection.dot(viewNormal).clamp(0,1);
         l.indirectSpecular.mulAssign(specularOcclusionNode(nDotV,indirectVis,roughness));
       }
       if (o.forestAO) l.indirectSpecular.mulAssign(sky.mul(sky));
@@ -934,10 +951,8 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       });
     }
   });
-  n = tslSafeSurfaceNormal(n, surfaceNormal);
   // MIT geometric specular AA (Toksvig / Kaplanyan, capped at SPECULAR_AA_MOST = 0.18).
   // Assigned to roughnessNode so all screen-space derivatives (dFdx/dFdy/fwidth) hoist before setupLighting branches.
-  const fastFoliage = !!(o.foliage && envLight && history.strategy);
   if (u.uBiome.effects.specularAA) {
     const rawR = rough;
     // Env foliage with strategy lighting bypasses lit(builder) and never consumes roughnessNode.
@@ -962,7 +977,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       diffuseColor.rgb.assign(color);
     };
   }
-  m.normalNode = tslSafeSurfaceNormal(cameraViewMatrix.mul(vec4(n,0)).xyz, vec3(0,0,1));
+  if (viewNormal) m.normalNode = viewNormal;
   m.roughnessNode = rough;
   if (o.ground) m.aoNode = ao;
   // Materialize glow (and territory dFdx(p.xz)) above setupLighting branches so derivatives stay strictly top-level.

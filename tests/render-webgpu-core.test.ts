@@ -3056,3 +3056,46 @@ test('W2-PERF-S5-R1: collectWarmTargets and warmRoots warm distinct geometries s
   geoShadow.dispose();
   geoHidden.dispose();
 });
+
+test('W2-PERF-S6: 2-FMA viewZ formula matches full invProj * vec4(ndc, d, 1) across jittered perspective and orthographic projections', () => {
+  const persp = new T.PerspectiveCamera(48, 16 / 10, 0.12, 420);
+  (persp as T.PerspectiveCamera & { coordinateSystem: number; _reversedDepth: boolean }).coordinateSystem = T.WebGPUCoordinateSystem;
+  (persp as T.PerspectiveCamera & { coordinateSystem: number; _reversedDepth: boolean })._reversedDepth = true;
+  persp.updateProjectionMatrix();
+  // Apply realistic sub-pixel projection jitter (elements[8], elements[9]).
+  persp.projectionMatrix.elements[8] = 0.00041;
+  persp.projectionMatrix.elements[9] = -0.00063;
+  persp.projectionMatrixInverse.copy(persp.projectionMatrix).invert();
+
+  const ortho = new T.OrthographicCamera(-95, 95, 60, -60, 0.5, 650);
+  (ortho as T.OrthographicCamera & { coordinateSystem: number; _reversedDepth: boolean }).coordinateSystem = T.WebGPUCoordinateSystem;
+  (ortho as T.OrthographicCamera & { coordinateSystem: number; _reversedDepth: boolean })._reversedDepth = true;
+  ortho.updateProjectionMatrix();
+  ortho.projectionMatrixInverse.copy(ortho.projectionMatrix).invert();
+
+  const fastViewZ = (m: Float32Array | number[], d: number) => {
+    if (d <= 0) return 65000;
+    const z = -(m[10] * d + m[14]) / (m[11] * d + m[15]);
+    return Math.min(65000, Math.max(0, z));
+  };
+  const fullViewZ = (m: Float32Array | number[], d: number, u: number, v: number) => {
+    if (d <= 0) return 65000;
+    const x = u * 2 - 1, y = 1 - v * 2;
+    const vz = m[2] * x + m[6] * y + m[10] * d + m[14];
+    const vw = m[3] * x + m[7] * y + m[11] * d + m[15];
+    return Math.min(65000, Math.max(0, -vz / vw));
+  };
+
+  for (const [label, cam] of [['jittered-persp', persp], ['ortho', ortho]] as const) {
+    const e = cam.projectionMatrixInverse.elements;
+    assert.ok(Math.abs(e[2]) < 1e-12 && Math.abs(e[3]) < 1e-12 && Math.abs(e[6]) < 1e-12 && Math.abs(e[7]) < 1e-12,
+      `${label}: invProj[0..1].zw must be zero`);
+    for (const d of [0, 1e-6, 0.001, 0.05, 0.25, 0.5, 0.9, 1.0]) {
+      for (const [u, v] of [[0, 0], [0.25, 0.75], [0.5, 0.5], [1, 1]] as const) {
+        const fast = fastViewZ(e, d);
+        const full = fullViewZ(e, d, u, v);
+        assert.ok(Math.abs(fast - full) <= 1e-11, `${label} d=${d} uv=(${u},${v}): fast=${fast} full=${full}`);
+      }
+    }
+  }
+});

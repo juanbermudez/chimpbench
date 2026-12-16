@@ -601,7 +601,7 @@ fn csm3High(
   b0: i32, k0: i32, b1: i32, k1: i32, k2: i32, flags: i32
 ) -> f32 {
   if ((flags & 1) != 0 && dot(n, keyDir) <= 0.001) { return 0.0; }
-  let d = -(viewMat * vec4f(p, 1.0)).z;
+  let d = -(viewMat[0].z * p.x + viewMat[1].z * p.y + viewMat[2].z * p.z + viewMat[3].z);
   let jit = fract(52.9829189 * fract(p.x * 0.06711056 + p.z * 0.00583715 + p.y * 0.0317));
   let w0 = (splits.y - splits.x) * ${CSM_BLEND};
   let w1 = (splits.z - splits.y) * ${CSM_BLEND};
@@ -609,6 +609,9 @@ fn csm3High(
   if (d <= splits.y - jit * w0 && p0.w > 0.5) {
     return pcssOne(t0, m0, p0, p, n, keyDir, b0, k0, 0.75, 0);
   } else if (d <= splits.z - jit * w1 && p1.w > 0.5) {
+    if (b1 == 0 && (flags & 2) != 0) {
+      return pcssFastOne(t1, m1, p1, p, n, keyDir, k1);
+    }
     return pcssOne(t1, m1, p1, p, n, keyDir, b1, k1, 0.75, 0);
   } else if (d <= splits.w - jit * w2 && p2.w > 0.5) {
     if ((flags & 2) != 0) {
@@ -629,7 +632,7 @@ fn csm3Fast(
   taps: i32, skipBackface: i32
 ) -> f32 {
   if (skipBackface != 0 && dot(n, keyDir) <= 0.001) { return 0.0; }
-  let d = -(viewMat * vec4f(p, 1.0)).z;
+  let d = -(viewMat[0].z * p.x + viewMat[1].z * p.y + viewMat[2].z * p.z + viewMat[3].z);
   if (d <= splits.y && p0.w > 0.5) {
     if (taps >= 4) { return pcssOne(t0, m0, p0, p, n, keyDir, 0, taps, 1.15, 0); }
     return pcssFastOne(t0, m0, p0, p, n, keyDir, taps);
@@ -651,7 +654,7 @@ fn csm1Fast(
   taps: i32, skipBackface: i32
 ) -> f32 {
   if (skipBackface != 0 && dot(n, keyDir) <= 0.001) { return 0.0; }
-  let d = -(viewMat * vec4f(p, 1.0)).z;
+  let d = -(viewMat[0].z * p.x + viewMat[1].z * p.y + viewMat[2].z * p.z + viewMat[3].z);
   if (d <= splits.w && p0.w > 0.5) {
     if (taps >= 4) { return pcssOne(t0, m0, p0, p, n, keyDir, 0, taps, 1.15, 0); }
     return pcssFastOne(t0, m0, p0, p, n, keyDir, taps);
@@ -677,7 +680,7 @@ fn csmSingleTap3(
   p0: vec4f, p1: vec4f, p2: vec4f,
   splits: vec4f, viewMat: mat4x4f, p: vec3f
 ) -> f32 {
-  let d = -(viewMat * vec4f(p, 1.0)).z;
+  let d = -(viewMat[0].z * p.x + viewMat[1].z * p.y + viewMat[2].z * p.z + viewMat[3].z);
   if (d <= splits.y && p0.w > 0.5) { return csmSingleTap1(t0, m0, p0, p); }
   else if (d <= splits.z && p1.w > 0.5) { return csmSingleTap1(t1, m1, p1, p); }
   else if (d <= splits.w && p2.w > 0.5) { return csmSingleTap1(t2, m2, p2, p); }
@@ -771,7 +774,7 @@ export function pcssCascade(tex: T.DepthTexture, u: CascadeUniforms, index: numb
 }
 
 const SCENE_HIGH_BLOCKERS = [2, 0, 0] as const;
-const SCENE_HIGH_TAPS = [3, 2, 1] as const;
+const SCENE_HIGH_TAPS = [3, 1, 1] as const;
 
 /**
  * Cascade visibility at a world point: `sceneTuned = true` uses compact `wgslFn` (fast compile,
