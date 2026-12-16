@@ -27,7 +27,7 @@ import {
 import { outputSizes } from '../src/render/env/output';
 import { nextWindowOrigin } from '../src/render/webgpu/scene-state';
 import { createShaderBuilder } from './helpers/wgsl-build';
-import { FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache, type NextOrigin } from '../src/render/webgpu/webgpu-field';
+import { FIELD_SWAP_BUDGET_MS, bindingTier, collectWarmTargets, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache, type NextOrigin } from '../src/render/webgpu/webgpu-field';
 import {
   HISTORY_WEIGHT, RGB9E5_MAX, historyBytes, historyWeight, packRGB9E5, previousZBytes, rgb9e5Step, sampleGain, targetBytes, unpackRGB9E5,
 } from '../src/render/webgpu/traa';
@@ -2997,4 +2997,62 @@ test('the picture is lit as its own view: no screen occlusion, no air, the rest 
   const occlusion = light.occlusion() as unknown as { isNode?: boolean }, air = light.air(node('p')) as unknown as { isNode?: boolean };
   assert.deepEqual(calls, ['visibility p n', 'irradiance up', 'reflection rough'], 'the main view\'s occlusion and air are never asked');
   assert.ok(occlusion.isNode && air.isNode);
+});
+
+test('W2-PERF-S5-R1: collectWarmTargets and warmRoots warm distinct geometries sharing a pooled material while deduplicating (material, geometry) pairs', async () => {
+  const pooledMat = new T.MeshStandardNodeMaterial();
+  const geoFar = new T.BufferGeometry();
+  const geoNear = new T.BufferGeometry();
+  const geoShadow = new T.BufferGeometry();
+  const geoHidden = new T.BufferGeometry();
+
+  const farGround = new T.Mesh(geoFar, pooledMat);
+  farGround.name = 'far-ground';
+  const ground = new T.Mesh(geoNear, pooledMat);
+  ground.name = 'ground';
+  const groundDup = new T.Mesh(geoNear, pooledMat);
+  groundDup.name = 'ground-duplicate';
+  const shadowOnly = new T.Mesh(geoShadow, pooledMat);
+  shadowOnly.userData.shadowOnly = true;
+  const hidden = new T.Mesh(geoHidden, pooledMat);
+  hidden.layers.mask = 0;
+
+  const root: T.Object3D = new T.Group();
+  root.add(farGround, ground, groundDup, shadowOnly, hidden);
+
+  // Even after a material pool hit where far-ground and ground share the exact same material identity,
+  // both geometries must be selected once each while true (material, geometry) duplicates deduplicate.
+  const targets = collectWarmTargets([root]);
+  assert.deepEqual(targets, [farGround, ground]);
+
+  const compiledGeos: T.BufferGeometry[] = [];
+  let yields = 0;
+  await warmRoots(
+    targets,
+    async leaf => { compiledGeos.push((leaf as T.Mesh).geometry); },
+    () => false,
+    async () => { yields++; await tick(); },
+  );
+  assert.deepEqual(compiledGeos, [geoFar, geoNear], 'both far-ground and ground geometries warm exactly once');
+  assert.equal(yields, 2, 'macrotask yield runs between warm targets');
+
+  // Cancellation stops warming remaining (material, geometry) pairs.
+  const cancelledGeos: T.BufferGeometry[] = [];
+  let cancel = false;
+  await warmRoots(
+    targets,
+    async leaf => {
+      cancelledGeos.push((leaf as T.Mesh).geometry);
+      cancel = true;
+    },
+    () => cancel,
+    async () => { await tick(); },
+  );
+  assert.deepEqual(cancelledGeos, [geoFar], 'cancellation halts remaining warm targets');
+
+  pooledMat.dispose();
+  geoFar.dispose();
+  geoNear.dispose();
+  geoShadow.dispose();
+  geoHidden.dispose();
 });

@@ -229,7 +229,8 @@ export function createFieldSwap<W>(
 
 /**
  * Collects unique drawable leaf objects to compile during window warm-up, skipping shadow-only proxies
- * (drawn with a shared depth-only override material) and deduplicating meshes that share the same material.
+ * (drawn with a shared depth-only override material) and deduplicating meshes that share both material
+ * and geometry so distinct geometries sharing a pooled material (e.g. far-ground and ground) both warm.
  */
 export function collectWarmTargets<O extends {
   traverse?(cb: (node: O) => void): void;
@@ -239,14 +240,22 @@ export function collectWarmTargets<O extends {
   layers?: { mask: number };
   userData?: { shadowOnly?: boolean };
   material?: unknown;
+  geometry?: unknown;
 }>(roots: readonly O[]): O[] {
   const out: O[] = [];
-  const seen = new Set<unknown>();
+  const seen = new Map<unknown, Set<unknown>>();
   const visit = (node: O) => {
     if ((!node.isMesh && !node.isLine && !node.isPoints) || node.layers?.mask === 0 || node.userData?.shadowOnly) return;
     const mat = Array.isArray(node.material) ? node.material[0] : node.material;
-    if (!mat || seen.has(mat)) return;
-    seen.add(mat);
+    if (!mat) return;
+    const geo = node.geometry ?? node;
+    let geos = seen.get(mat);
+    if (!geos) {
+      geos = new Set<unknown>();
+      seen.set(mat, geos);
+    }
+    if (geos.has(geo)) return;
+    geos.add(geo);
     out.push(node);
   };
   for (const root of roots) {

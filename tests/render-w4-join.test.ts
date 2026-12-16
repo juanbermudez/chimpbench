@@ -52,7 +52,7 @@ document.createElement = ((tag: string) => {
   });
 }) as typeof document.createElement;
 
-function fixture({ wave3 = true, streamed = false } = {}) {
+function fixture({ wave3 = true, wave4 = true, streamed = false } = {}) {
   const owner = new Owner(), windowOwner = owner.own(new Owner());
   const scene = new T.Scene(), world = createWorld(48), ledger = createGpuLedger(512 * 1024 ** 2);
   const tex = () => {
@@ -67,7 +67,7 @@ function fixture({ wave3 = true, streamed = false } = {}) {
   Object.assign(pmrem.texture, { mapping: T.CubeUVReflectionMapping, isPMREMTexture: true });
   scene.environment = pmrem.texture; scene.environmentNode = pmremTexture(pmrem.texture);
   const options = {
-    scene, uniforms: u, world, field, ledger, wave3: wave3 ? ledger : undefined, wave4: ledger,
+    scene, uniforms: u, world, field, ledger, wave3: wave3 ? ledger : undefined, wave4: wave4 ? ledger : undefined,
     sceneOutputs: (o: Parameters<typeof sceneOutputs>[0]) => mrt({ motionDepth: sceneOutputs(o) }),
     prepassOutputs: (o: Parameters<typeof prepassOutputs>[0]) => mrt({ motionDepth: prepassOutputs(o) }),
   };
@@ -271,25 +271,82 @@ test('live and replay env passes consume W4 poses before real E1 culling and sha
   assert.deepEqual([...native.shaders].sort(), ['physics.wave.flux','physics.wave.height','physics.wind']);
 });
 
-test('Wave 4 without Wave 3 keeps shore nodes window-local and reuses other pooled materials on swap', t => {
-  const f = fixture({ wave3: false, streamed: true }), field = f.field!;
+type SurfaceBinding = {
+  texture?: T.Texture;
+  textureNode?: T.TextureNode;
+  nodeUniform?: { array?: unknown };
+  update?(): unknown;
+};
+type SurfaceGroup = { bindings: SurfaceBinding[] };
+type SurfaceObject = { object: T.Mesh; getNodeBuilderState(): { createBindings(): SurfaceGroup[] } };
+
+async function trackSurfaceBindings(f: ReturnType<typeof fixture>, t: TestContext) {
+  // Exercise Three's actual render-object and binding lifetime. Only the device allocations are simulated.
+  async function load<T>(name: string) {
+    const path = `three/src/renderers/common/${name}.js`;
+    const { default: Class } = await import(path) as { default: new (...args: object[]) => T };
+    return Class;
+  }
+  const [NodeManager, Bindings, RenderObjects, Info] = await Promise.all([
+    load<object>('nodes/NodeManager'),
+    load<{ getForRender(ro: SurfaceObject): SurfaceGroup[] }>('Bindings'),
+    load<{
+      get(mesh: T.Mesh, material: T.Material, scene: T.Scene, camera: T.Camera, lights: object, context: object, clipping: null): SurfaceObject;
+      readonly _renderObjects: Set<SurfaceObject>;
+      dispose(): void;
+    }>('RenderObjects'),
+    load<object>('Info'),
+  ]);
+  const sb = createShaderBuilder(), gpu = sb.renderer;
+  const ubos = new Map<SurfaceBinding, number>();
+  const backend = Object.assign(gpu.backend, {
+    createUniformBuffer(binding: SurfaceBinding & { byteLength: number }) { ubos.set(binding, binding.byteLength); },
+    destroyUniformBuffer(binding: SurfaceBinding) { assert.ok(ubos.delete(binding)); },
+    createBindings() {}, deleteBindGroupData() {}, destroySampler() {},
+  });
+  const nodes = new NodeManager(gpu, backend), info = new Info(), pipelines = { delete() {} };
+  const textures = { get: () => ({}), updateTexture() {}, updateSampler() {} };
+  const bindings = new Bindings(backend, nodes, textures, {}, pipelines, info);
+  const objects = new RenderObjects(gpu, nodes, {}, pipelines, bindings, info);
+  const lights = new T.LightsNode();
+  const sceneLights: T.Light[] = [];
+  f.scene.traverse(o => { if (o instanceof T.Light) sceneLights.push(o); });
+  lights.setLights(sceneLights);
+  const context = { id: 1 }, frame = new T.NodeFrame();
+  Object.assign(frame, { renderer: gpu, scene: f.scene, camera: f.camera });
+  t.after(() => { objects.dispose(); sb.dispose(); });
+  return {
+    frame, ubos, objects: objects._renderObjects,
+    bind(mesh: T.Mesh, material: T.MeshStandardNodeMaterial) {
+      const ro = objects.get(mesh, material, f.scene, f.camera, lights, context, null);
+      return { ro, groups: bindings.getForRender(ro), state: ro.getNodeBuilderState() };
+    },
+  };
+}
+
+for (const wave4Enabled of [false, true]) test(`window-local shore and pooled surface retirement with Wave 3 off and Wave 4 ${wave4Enabled ? 'on' : 'off'}`, async t => {
+  const f = fixture({ wave3: false, wave4: wave4Enabled, streamed: true }), field = f.field!;
   const windows = new Set<EnvWindow>();
   t.after(() => { f.passes.dispose(); for (const win of windows) field.dispose(win); f.owner.dispose(); });
-  function build(x: number) {
-    const steps = field.build(x, 0);
+  function build(x: number, z = 0) {
+    const steps = field.build(x, z);
     let step = steps.next();
     while (!step.done) step = steps.next();
     windows.add(step.value);
     return step.value;
   }
-  function material(win: EnvWindow, name: string) {
-    const object = win.terrain.group.getObjectByName(name) ?? win.vegetation.group.getObjectByName(name);
-    assert.ok(object instanceof T.Mesh && object.material instanceof T.MeshStandardNodeMaterial, name);
-    return object.material;
+  const names = ['ground', 'far-ground', 'far-canopy', 'lianas'];
+  function surfaces(win: EnvWindow) {
+    return names.map(name => {
+      const mesh = win.terrain.group.getObjectByName(name) ?? win.vegetation.group.getObjectByName(name);
+      assert.ok(mesh instanceof T.Mesh && mesh.material instanceof T.MeshStandardNodeMaterial, name);
+      return { mesh, material: mesh.material };
+    });
   }
   const first = build(0), next = build(3850);
-  const wave4 = f.passes.wave4!;
-  wave4.configure(f.bones, f.targets.depth);
+  const wave4 = f.passes.wave4;
+  assert.equal(!!wave4, wave4Enabled);
+  wave4?.configure(f.bones, f.targets.depth);
   const env = createEnvFrame(first, createEnvState(), f.camera);
   const loads = createEmptyLoads() as Mutable<SupportLoads>;
   const poses = createEmptyKinetics() as Mutable<KineticSnapshot>;
@@ -299,29 +356,51 @@ test('Wave 4 without Wave 3 keeps shore nodes window-local and reuses other pool
     env.focusX = win.origin[0]; env.focusZ = win.origin[1]; env.elapsed = serial / 60;
     f.passes.begin(env, loads);
     f.passes.compute({} as T.WebGPURenderer, env, poses);
-    assert.equal(wave4.bridge?.phase, 'prepassed');
+    if (wave4) assert.equal(wave4.bridge?.phase, 'prepassed');
     f.passes.finish(serial);
   }
   f.passes.mount(first, 1);
   step(first, 1);
-  const ground1 = material(first, 'ground'), color1 = ground1.colorNode;
+  const render = await trackSurfaceBindings(f, t);
+  const firstSurfaces = surfaces(first);
+  const firstDraws = firstSurfaces.map(({ mesh, material }) => render.bind(mesh, material));
+  const graph = (m: T.MeshStandardNodeMaterial) => [m.colorNode, m.normalNode, m.roughnessNode];
+  const visibleGraphs = firstSurfaces.map(({ material }) => graph(material));
+  const firstRipples = waterInputs.get(first.water.mesh)!.ripples;
+  const nextRipples = waterInputs.get(next.water.mesh)!.ripples;
+  const arrays = (groups: SurfaceGroup[]) => groups.flatMap(({ bindings }) => bindings.map(b => b.nodeUniform?.array));
   const stamp = f.u.uContactStamp.value;
   f.passes.prepare(next);
-  const ground2 = material(next, 'ground');
-  assert.notEqual(ground1, ground2);
-  assert.equal(ground1.colorNode, color1, 'preparing the next shore leaves the live shore graph intact');
-  const pooled = ['far-ground', 'far-canopy', 'lianas'].map(name => {
-    const m = material(first, name);
-    assert.equal(material(next, name), m, name);
-    return m;
+  const nextSurfaces = surfaces(next);
+  assert.notEqual(firstSurfaces[0].material, nextSurfaces[0].material);
+  assert.notEqual(firstSurfaces[0].material, firstSurfaces[1].material);
+  firstSurfaces.forEach(({ material }, i) => graph(material).forEach((node, j) => {
+    assert.equal(node, visibleGraphs[i][j], `preparing the next window leaves visible ${names[i]} intact`);
+  }));
+  assert.ok(arrays(firstDraws[0].groups).includes(firstRipples));
+  assert.ok(!arrays(firstDraws[0].groups).includes(nextRipples));
+  const pooled = firstSurfaces.slice(1).map(({ material }, i) => {
+    assert.equal(nextSurfaces[i + 1].material, material, names[i + 1]);
+    return material;
   });
   let groundDisposed = false, pooledDisposals = 0;
-  ground1.addEventListener('dispose', () => { groundDisposed = true; });
+  firstSurfaces[0].material.addEventListener('dispose', () => { groundDisposed = true; });
   for (const m of pooled) m.addEventListener('dispose', () => { pooledDisposals++; });
 
   f.passes.mount(next, 2);
+  const nextDraws = nextSurfaces.map(({ mesh, material }) => render.bind(mesh, material));
+  const nextUbos = new Set(nextDraws.flatMap(({ groups }) => groups.flatMap(({ bindings }) => bindings))
+    .filter(b => render.ubos.has(b)));
+  assert.ok(nextUbos.size > 0);
+  assert.equal(render.objects.size, 8);
+  assert.ok(render.ubos.size > nextUbos.size, 'the departing window still holds its private UBOs');
+  function assertActiveBindingsOnly() {
+    assert.deepEqual(render.objects, new Set(nextDraws.map(({ ro }) => ro)));
+    assert.deepEqual(new Set(render.ubos.keys()), nextUbos);
+  }
   field.dispose(first);
   windows.delete(first);
+  assertActiveBindingsOnly();
   step(next, 2);
   assert.ok(groundDisposed);
   assert.equal(pooledDisposals, 0);
@@ -329,11 +408,52 @@ test('Wave 4 without Wave 3 keeps shore nodes window-local and reuses other pool
   assert.equal(f.u.uGround.value, next.terrain.groundTexture);
   assert.equal(f.u.uHeight.value, next.terrain.heightTexture);
 
+  const retiredMaps: T.Texture[] = [first.terrain.groundTexture, first.terrain.heightTexture];
+  const activeMaps: T.Texture[] = [next.terrain.groundTexture, next.terrain.heightTexture];
+  function checkBindings(groups: SurfaceGroup[], label: string, pooled: boolean) {
+    const ripples = arrays(groups);
+    assert.ok(!ripples.includes(firstRipples), `${label} retains an old ripple array`);
+    assert.equal(ripples.includes(nextRipples), !pooled, `${label} uses the current ripple array`);
+    let terrainBindings = 0;
+    for (const { bindings } of groups) for (const binding of bindings) {
+      const baked = binding.texture;
+      if (!baked || !binding.textureNode) continue;
+      assert.ok(!retiredMaps.includes(baked), `${label} bakes a retired terrain map`);
+      const image = baked.image as { width?: number; height?: number } | undefined;
+      const isSeed = image?.width === 1 && image.height === 1;
+      if (isSeed || activeMaps.includes(baked)) {
+        binding.textureNode.update(render.frame);
+        binding.update?.();
+        assert.ok(binding.texture && !retiredMaps.includes(binding.texture), `${label} revives a retired map`);
+        if (activeMaps.includes(binding.texture)) {
+          terrainBindings++;
+          if (pooled) assert.ok(isSeed, `${label} must bake a 1×1 terrain seed`);
+        }
+      }
+    }
+    assert.ok(terrainBindings > 0, `${label} must read a live terrain map`);
+  }
+  nextDraws.forEach(({ state }, i) => checkBindings(state.createBindings(), names[i], i > 0));
+  firstDraws.slice(1).forEach(({ state }, i) => checkBindings(state.createBindings(), names[i + 1], true));
+
+  const cancelled = build(3850, 3850);
+  f.passes.prepare(cancelled);
+  surfaces(cancelled).forEach(({ mesh, material }) => render.bind(mesh, material));
+  assert.equal(render.objects.size, 8);
+  assert.ok(render.ubos.size > nextUbos.size, 'warming a detached window creates private UBOs');
+  field.dispose(cancelled);
+  windows.delete(cancelled);
+  assertActiveBindingsOnly();
+  assert.equal(pooledDisposals, 0);
+
   f.passes.dispose();
   field.dispose(next);
   windows.delete(next);
   assert.equal(pooledDisposals, pooled.length);
+  assert.equal(render.objects.size, 0);
+  assert.equal(render.ubos.size, 0);
   assert.equal(f.ledger.used(), 0);
+  assert.equal(f.ledger.pending(), 0);
   assert.equal(f.ledger.rows().size, 0);
 });
 

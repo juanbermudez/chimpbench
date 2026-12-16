@@ -17,12 +17,12 @@ import { createArtAssetManager, type AssetIO } from '../src/render/assets';
 import { createCreatures, type CreatureFrame } from '../src/render/creatures';
 import { CHIMP_FAMILIES, CHIMP_SHARED_TEXTURE_IDS } from '../src/render/creatures/body-hero';
 import { createCuller } from '../src/render/env/cells';
-import type { EnvWindow } from '../src/render/env/field-env';
+import { createFieldEnv, type EnvWindow } from '../src/render/env/field-env';
 import { OBJ_TREE, addObject, createOccluderTable } from '../src/render/env/occluders';
-import { Owner, createEnvState, createSharedUniforms, biomeEffects, patchMaterial } from '../src/render/env/shared';
+import { Owner, createEnvState, createNoiseTexture, createSharedUniforms, biomeEffects, patchMaterial } from '../src/render/env/shared';
 import { brokenLogGeometry, createGroundMaterial, createRockGeometry, createTerrain } from '../src/render/env/terrain';
 import { createVegetation, vegetationFromTextures } from '../src/render/env/vegetation';
-import { createWater } from '../src/render/env/water';
+import { createWater, waterInputs } from '../src/render/env/water';
 import { createEnvPasses, type EnvFrame } from '../src/render/webgpu/env-passes';
 import { createEmptyKinetics, createEmptyLoads, createEnvFrame } from '../src/render/webgpu/env-bridge-stub';
 import { tapDevice } from '../src/render/webgpu/gpu-tap';
@@ -39,15 +39,24 @@ import { installDom, stubContainer } from './helpers/dom-stub';
 import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
 
 installDom();
+if (!globalThis.Path2D) {
+  Object.assign(globalThis,{ Path2D:class {
+    moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} closePath() {} arc() {} ellipse() {} rect() {}
+  } });
+}
 const createElement = document.createElement.bind(document);
 document.createElement = ((tag: string) => {
   const element = createElement(tag);
   return tag !== 'canvas' ? element : Object.assign(element,{
-    getContext: () => ({
+    getContext: () => new Proxy({
       createRadialGradient() { return { addColorStop() {} }; },
+      createLinearGradient() { return { addColorStop() {} }; },
+      measureText() { return { width:8 }; },
       fillRect() {}, clearRect() {}, putImageData() {},
       createImageData(w: number,h: number) { return { data:new Uint8ClampedArray(w * h * 4), width:w, height:h }; },
       getImageData(_x: number,_y: number,w: number,h: number) { return { data:new Uint8ClampedArray(w * h * 4), width:w, height:h }; },
+    },{
+      get(target,key) { return key in target ? Reflect.get(target,key) : () => {}; },
     }),
   });
 }) as typeof document.createElement;
@@ -84,12 +93,20 @@ function checkShader(t: TestContext, label: string, shader: { vertex: string; fr
   t.diagnostic(`${label} ${stageBindings(shader.vertex).samplers}v/${stageBindings(shader.fragment).samplers}f`);
 }
 
+type ShaderBinding = {
+  texture?: T.Texture;
+  textureNode?: T.TextureNode;
+  nodeUniform?: { array?: unknown };
+  update?(): unknown;
+};
+type ShaderBindingGroup = { bindings: ShaderBinding[] };
+
 function buildForward(sb: ReturnType<typeof createShaderBuilder>, mesh: T.Mesh, scene: T.Scene, camera: T.Camera) {
   const builder = new T.WGSLNodeBuilder(mesh,sb.renderer) as unknown as {
     scene: T.Scene; camera: T.Camera; material: T.Material; context: { material: T.Material };
     lightsNode: T.LightsNode; environmentNode: T.Node | null; fogNode: T.Node | null;
     build(): void; vertexShader: string; fragmentShader: string;
-    getBindings(): { bindings: { texture?: T.Texture }[] }[];
+    getBindings(): ShaderBindingGroup[];
     getAttributesArray(): unknown[];
   };
   builder.scene = scene;
@@ -561,6 +578,115 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   active.owner.dispose();
   assert.equal([...ledger.rows().keys()].filter(key => key.startsWith('env:w3:')).length,0);
   assert.ok(u.uWind.value >= 0);
+});
+
+test('physical wet ground keeps Field window bindings local with Wave 3 disabled', async t => {
+  const owner = new Owner(), world = createWorld(48), scene = new T.Scene(), sb = createShaderBuilder();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise,noise,biomeEffects('?biome=all'));
+  const field = createFieldEnv(world,u,owner), ledger = createGpuLedger(512 * 1024 ** 2);
+  const passes = owner.own(createEnvPasses({ scene,world,uniforms:u,field,ledger,
+    sceneOutputs:o => mrt({ motionDepth:sceneOutputs(o) }) }));
+  const windows: EnvWindow[] = [];
+  t.after(() => {
+    owner.dispose();
+    for (const win of windows) field.dispose(win);
+    sb.dispose();
+  });
+  function buildWindow(x: number) {
+    const builder = field.build(x,0);
+    let step = builder.next();
+    while (!step.done) step = builder.next();
+    windows.push(step.value);
+    return step.value;
+  }
+  function surface(win: EnvWindow, name: string) {
+    const mesh = win.terrain.group.getObjectByName(name) ?? win.vegetation.group.getObjectByName(name);
+    assert.ok(mesh instanceof T.Mesh && mesh.material instanceof T.MeshStandardNodeMaterial, name);
+    return { mesh,material:mesh.material };
+  }
+  const first = buildWindow(0), next = buildWindow(3850);
+  const oldRipples = waterInputs.get(first.water.mesh)?.ripples;
+  const newRipples = waterInputs.get(next.water.mesh)?.ripples;
+  assert.ok(oldRipples && newRipples && oldRipples !== newRipples);
+  const retiredMaps: T.Texture[] = [first.terrain.groundTexture,first.terrain.heightTexture];
+  const activeMaps: T.Texture[] = [next.terrain.groundTexture,next.terrain.heightTexture];
+  const camera = configureCamera(new T.PerspectiveCamera(44,1.6,.35,900));
+  const nodeFrame = new T.NodeFrame();
+  Object.assign(nodeFrame,{ renderer:sb.renderer,scene,camera });
+  const modulePath = 'three/src/renderers/common/nodes/NodeBuilderState.js';
+  const { default: NodeBuilderState } = await import(modulePath) as {
+    default: new (...args: unknown[]) => { createBindings(): ShaderBindingGroup[] };
+  };
+  function buildBindings(mesh: T.Mesh) {
+    const { builder } = buildForward(sb,mesh,scene,camera);
+    const state = new NodeBuilderState('','','',[],builder.getBindings(),[],[],[],null,false);
+    return state;
+  }
+  const bindArrays = (state: ReturnType<typeof buildBindings>) =>
+    state.createBindings().flatMap(group => group.bindings.map(binding => binding.nodeUniform?.array));
+  const pooledNames = ['far-ground','far-canopy','lianas'];
+  passes.mount(first,1);
+  const near = surface(first,'ground');
+  const pooled = pooledNames.map(name => surface(first,name));
+  const nearNodes = [near.material.colorNode,near.material.normalNode,near.material.roughnessNode];
+  const farNodes = [pooled[0].material.colorNode,pooled[0].material.normalNode,pooled[0].material.roughnessNode];
+  const savedPools = pooled.map(({mesh}) => buildBindings(mesh));
+  passes.prepare(next);
+  const newNear = surface(next,'ground');
+  assert.notEqual(newNear.material,near.material);
+  assert.notEqual(near.material,pooled[0].material);
+  [near.material.colorNode,near.material.normalNode,near.material.roughnessNode]
+    .forEach((node,i) => assert.equal(node,nearNodes[i],'prepare preserves the visible ground graph'));
+  [pooled[0].material.colorNode,pooled[0].material.normalNode,pooled[0].material.roughnessNode]
+    .forEach((node,i) => assert.equal(node,farNodes[i],'prepare preserves the visible far-ground graph'));
+  const visibleArrays = bindArrays(buildBindings(near.mesh));
+  assert.ok(visibleArrays.includes(oldRipples));
+  assert.ok(!visibleArrays.includes(newRipples));
+  const nextPools = pooledNames.map(name => surface(next,name));
+  nextPools.forEach(({material},i) => assert.equal(material,pooled[i].material,pooledNames[i]));
+
+  passes.mount(next,2);
+  field.dispose(first);
+  windows.shift();
+  function checkBindings(state: ReturnType<typeof buildBindings>, label: string, pooledMaterial: boolean) {
+    const arrays = bindArrays(state);
+    assert.ok(!arrays.includes(oldRipples),`${label} retains an old splash array`);
+    assert.equal(arrays.includes(newRipples),!pooledMaterial,`${label} live splash array`);
+    let terrainBindings = 0;
+    for (const { bindings } of state.createBindings()) {
+      for (const binding of bindings) {
+        const baked = binding.texture;
+        if (!baked || !binding.textureNode) continue;
+        assert.ok(!retiredMaps.includes(baked),`${label} bakes a retired terrain map`);
+        const image = baked.image as { width?: number; height?: number } | undefined;
+        const seed = image?.width === 1 && image.height === 1;
+        if (seed || activeMaps.includes(baked)) {
+          binding.textureNode.update(nodeFrame);
+          binding.update?.();
+          const texture = binding.texture;
+          assert.ok(texture && !retiredMaps.includes(texture),`${label} revives a retired terrain map`);
+          if (activeMaps.includes(texture)) {
+            terrainBindings++;
+            if (pooledMaterial) assert.ok(seed,`${label} must bake 1×1 window seeds`);
+          }
+        }
+      }
+    }
+    assert.ok(terrainBindings > 0,`${label} must read live terrain`);
+  }
+  savedPools.forEach((state,i) => checkBindings(state,pooledNames[i],true));
+  for (const smooth of [false,true,false]) {
+    assert.ok(passes.setTier(smooth));
+    checkBindings(buildBindings(newNear.mesh),'ground',false);
+    nextPools.forEach(({mesh},i) => checkBindings(buildBindings(mesh),pooledNames[i],true));
+  }
+  owner.dispose();
+  field.dispose(next);
+  windows.shift();
+  assert.equal(ledger.used(),0);
+  assert.equal(ledger.pending(),0);
+  assert.equal(ledger.rows().size,0);
 });
 
 test('capture reservation refusal draws analytic water and releases its ledger row', t => {
