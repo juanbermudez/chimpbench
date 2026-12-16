@@ -774,26 +774,38 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const light = uniform(u.uKeyDir.value), view = cameraPosition.sub(p).normalize();
       const perspective = uniform(u.uKeepView.value).w.oneMinus();
       const gain = smoothstep(12,15,p.distance(cameraPosition)).oneMinus().mul(perspective).mul(scalar(u.uLeafGain));
-      const detail = o.leafDetail ? texture(o.leafDetail,coord) : vec4(.5,.5,.5,0);
-      const dx = dFdx(coord), dy = dFdy(coord), det = dx.x.mul(dy.y).sub(dx.y.mul(dy.x));
-      const axis = dFdx(p).mul(dy.y).sub(dFdy(p).mul(dx.y)).mul(det.sign());
-      const tangent = axis.sub(n.mul(n.dot(axis)));
-      const t = tangent.div(tangent.length().max(1e-6));
-      const b = n.cross(t), handed = b.dot(dFdy(p).mul(dx.x).sub(dFdx(p).mul(dy.x))).mul(det.sign()).sign();
-      const blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1,0));
-      const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1,1);
-      n = n.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
-      rough = rough.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
+      const baseNF = n, baseRF = rough;
+      const leafPack = Fn(() => {
+        const detail = o.leafDetail ? texture(o.leafDetail,coord) : vec4(.5,.5,.5,0);
+        if (envLight?.smooth()) {
+          const blendS = gain.mul(detail.a);
+          const rOut = baseRF.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
+          const thinOut = mix(float(1),detail.b.mul(-1.1).add(1.65),blendS);
+          const tintOut = mix(vec3(1),vec3(1.10,1.07,.68),blendS);
+          return mat4(vec4(baseNF, rOut), vec4(tintOut, thinOut), vec4(0), vec4(0));
+        }
+        const dx = dFdx(coord), dy = dFdy(coord), det = dx.x.mul(dy.y).sub(dx.y.mul(dy.x));
+        const axis = dFdx(p).mul(dy.y).sub(dFdy(p).mul(dx.y)).mul(det.sign());
+        const tangent = axis.sub(baseNF.mul(baseNF.dot(axis)));
+        const t = tangent.div(tangent.length().max(1e-6));
+        const b = baseNF.cross(t), handed = b.dot(dFdy(p).mul(dx.x).sub(dFdx(p).mul(dy.x))).mul(det.sign()).sign();
+        const blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1,0));
+        const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1,1);
+        const nOut = baseNF.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
+        const rOut = baseRF.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
+        const thinOut = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
+        const tintOut = mix(vec3(1),vec3(1.10,1.07,.68),blend);
+        const beads = texture(u.uNoise.value,coord.mul(12)).b;
+        const half = light.add(view);
+        const h = half.dot(half).greaterThan(1e-12).select(half,nOut.negate()).normalize();
+        const glintOut = h.dot(nOut).max(0).pow(96).mul(smoothstep(.78,.94,beads));
+        return mat4(vec4(nOut, rOut), vec4(tintOut, thinOut), vec4(glintOut, 0, 0, 0), vec4(0));
+      })();
+      const row0 = leafPack.mul(vec4(1,0,0,0)), row1 = leafPack.mul(vec4(0,1,0,0)), row2 = leafPack.mul(vec4(0,0,1,0));
+      n = row0.xyz; rough = row0.w;
       const wrap = light.dot(n).mul(.5).add(.5).clamp().mul(.12);
       const back = light.dot(view).negate().max(0).pow(3).mul(.9);
-      const thin = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
-      const tint = mix(vec3(1),vec3(1.10,1.07,.68),blend);
-
-      const beads = texture(u.uNoise.value,coord.mul(12)).b;
-      const half = light.add(view);
-      // Opposing directions have no half-vector and should produce no glint.
-      const h = half.dot(half).greaterThan(1e-12).select(half,n.negate()).normalize();
-      const glint = h.dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
+      const thin = row1.w, tint = row1.xyz, glint = row2.x;
       const leafFactor = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(shell).mul(light.y.max(0)).mul(perspective);
       if (envLight) {
         // Defer shadow + cloud modulation to adjustLighting so keyVisibility
@@ -859,7 +871,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         } else {
           shIrr = fastIrr(p,octDecodeNode(occ.xy));
         }
-        const shDiffuse = diffuseColor.rgb.mul(shIrr.div(Math.PI)).add(canopyBounce.mul(.85));
+        const shDiffuse = diffuseColor.rgb.mul(shIrr.div(Math.PI)).add(canopyBounce);
         l.indirectDiffuse.assign(mix(wave1Indirect,shDiffuse,envLight.shReady));
       } else {
         l.indirectDiffuse.assign(wave1Indirect);
@@ -923,7 +935,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     m.mrtNode = outputs({ previousWorldPosition: v.prev,
       reactive: o.foliage || o.a2c ? edge.select(float(.55),float(interior)) : 0 }) as T.MRTNode;
   }
-  surfaceNormals.set(m,n);
+  surfaceNormals.set(m,surfaceNormal);
   m.colorNode = vec4(tintFirst ? base : color,opacity);
   if (tintFirst) {
     const setup = m.setupDiffuseColor.bind(m);
@@ -996,7 +1008,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
             const cBounce = o.forestAO ? diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint) : vec3(0);
             const fallbackHemi = mix(strategy.floor, strategy.sky, n.y.mul(.5).add(.5));
             const fallbackInd = o.forestAO ? diffuseColor.rgb.mul(fallbackHemi).mul(sky).add(cBounce) : diffuseColor.rgb.mul(fallbackHemi);
-            const shInd = diffuseColor.rgb.mul(shIrr.div(Math.PI)).add(cBounce.mul(.85));
+            const shInd = diffuseColor.rgb.mul(shIrr.div(Math.PI)).add(cBounce);
             const indDiff = mix(fallbackInd, shInd, envLight.shReady).add(diffuseColor.rgb.mul(fill)).mul(shell);
             const sunNdotL = n.dot(uniform(u.uKeyDir.value)).max(0).mul(3.4 / Math.PI);
             const dirDiff = diffuseColor.rgb.mul(uniform(u.uKeyColor.value)).mul(sunNdotL).mul(kVis).mul(shell.mul(.45).add(.55));
@@ -1011,7 +1023,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
             const ray = p.sub(cameraPosition);
             const gaps = smoothstep(-.1,.25,ray.normalize().y);
             const cluster = strategy.sky.mul(vec3(.085,.13,.055)).mul(gaps.add(1));
-            const share = smoothstep(5,22,ray.length()).mul(.35);
+            const share = smoothstep(8,28,ray.length()).mul(.22);
             result.assign(mix(physical,cluster.add(baseOverlay),share));
           } else result.assign(physical);
         });

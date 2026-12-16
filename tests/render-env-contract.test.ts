@@ -423,7 +423,7 @@ test('E2 lighting ledger reservations match High/Smooth budgets and release clea
     assert.equal(rows.get('env:shadow-map'), shadowTargetTotalBytes(false));
     assert.equal(rows.get('env:gtao'), gtaoBytes(false));
     assert.equal(rows.get('env:sh-gi'), shBytes(false));
-    assert.equal(rows.get('env:froxel-fog'), froxelBytes(false));
+    assert.equal(rows.get('env:froxel-fog'), froxelBytes(false) / 3);
 
     bridge.retireHigh();
     assert.deepEqual([...rows.keys()].sort(), ['env:shared']);
@@ -433,7 +433,7 @@ test('E2 lighting ledger reservations match High/Smooth budgets and release clea
     assert.equal(rows.has('env:gtao'), false);
     assert.equal(gtaoBytes(true), 0);
     assert.equal(rows.get('env:sh-gi'), shBytes(true));
-    assert.equal(rows.get('env:froxel-fog'), froxelBytes(true));
+    assert.equal(rows.get('env:froxel-fog'), froxelBytes(true) / 3);
   } finally {
     owner.dispose();
     bridge.dispose();

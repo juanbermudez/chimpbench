@@ -76,6 +76,8 @@ export interface FieldSwapOptions<W> {
   vacate?: () => void;
   /** Disposes a window that was built and will never be shown. */
   discard?: (win: W) => void;
+  /** Extra bytes kept free beside an overlapping shown window for unclaimed compile/bind buffers (default 0). */
+  compileHeadroom?: number;
 }
 
 export function createFieldSwap<W>(
@@ -123,13 +125,14 @@ export function createFieldSwap<W>(
     const name = `field-window#${rows + 1}`;
     // A claimed window is wholly additional. Plan the eviction before requesting
     // its row, rather than signalling a budget failure to the other producers.
-    const attempt = () => (!options.claimed || ledger.used() + bytes <= ledger.capBytes) && ledger.reserve(name, bytes, 'env');
+    const headroom = options.compileHeadroom ?? 0;
+    const attempt = () => (!options.claimed || ledger.used() + bytes + (shownRow ? headroom : 0) <= ledger.capBytes) && ledger.reserve(name, bytes, 'env');
     let ok = attempt();
     if (!ok && !evicted && options.evict) { evicted = true; options.evict(); ok = attempt(); }
     if (!ok && options.vacate && shownRow) {
       // What stays counted once the frames in flight are done. Waiting is enough when the two windows fit then.
       const settled = ledger.used() - ledger.pending(), shown = ledger.rows().get(shownRow) ?? 0;
-      if (shown > 0 && settled + bytes > ledger.capBytes && settled - shown + bytes <= ledger.capBytes) {
+      if (shown > 0 && settled + bytes + headroom > ledger.capBytes && settled - shown + bytes <= ledger.capBytes) {
         options.vacate();
         ledger.release(shownRow);
         shownRow = ''; vacates++;

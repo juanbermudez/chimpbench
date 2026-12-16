@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import { CSMFrustum } from 'three/addons/csm/CSMFrustum.js';
 import type { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
-import { Fn, If, Loop, array, clamp, float, int, mix, ivec2, max, select, textureLoad, uniform, vec2, vec4 } from 'three/tsl';
+import { Fn, If, Loop, array, clamp, float, int, ivec2, max, mix, select, texture, textureLoad, uniform, vec2, vec4, wgslFn } from 'three/tsl';
 
 // E2 cascaded key shadows. CSMShadowNode's frustum and split math is reused
 // through its public CSMFrustum. Astra's explicit depth-only passes replace the
@@ -10,9 +10,9 @@ import { Fn, If, Loop, array, clamp, float, int, mix, ivec2, max, select, textur
 type V3 = T.Node<'vec3'>;
 type F = T.Node<'float'>;
 
-/** Integer clamp; the typings only model float clamp but WGSL clamp is generic. */
 const iclamp = (x: T.Node<'int'>, lo: T.Node<'int'> | number, hi: T.Node<'int'> | number) =>
   (clamp as unknown as (a: T.Node<'int'>, b: unknown, c: unknown) => T.Node<'int'>)(x, lo, hi);
+const depthNode = (t: T.DepthTexture): T.Node => ((t as unknown as { isNode?: boolean }).isNode ? (t as unknown as T.Node) : texture(t));
 
 const MIB = 1_048_576;
 export const CSM_CASCADES = 3;
@@ -492,6 +492,184 @@ export function bilerp(v00: F, v10: F, v01: F, v11: F, f: T.Node<'vec2'>): F {
   return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y) as F;
 }
 
+const pcssOneWgsl = wgslFn(`
+fn pcssOne(tex: texture_depth_2d, mat: mat4x4f, params: vec4f, p: vec3f, n: vec3f, keyDir: vec3f,
+           blockers: i32, taps: i32, radius0: f32, skipBackface: i32) -> f32 {
+  let ndl = dot(n, keyDir);
+  if (skipBackface != 0 && ndl <= 0.001) { return 0.0; }
+  if (params.w < 0.5) { return 1.0; }
+  let pitch = params.x;
+  let range = params.y;
+  let size = params.z;
+  let c = (mat * vec4f(p + n * pitch, 1.0)).xyz;
+  let z = c.z;
+  if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || z < 0.0 || z > 1.0) { return 1.0; }
+  let texel = c.xy * size;
+  let m = i32(size) - 1;
+  let nl = clamp(ndl, 0.0, 1.0);
+  let bias = clamp(((1.0 - nl) * 1.25 + 0.35) * pitch, 0.0005, 0.025) / range;
+  let zBias = z + bias;
+  var radius = radius0;
+  if (blockers > 0) {
+    let sr = clamp(${SUN_ANGULAR_RADIUS * 25.0} / pitch, 2.0, 14.0);
+    let invB = 1.0 / f32(blockers);
+    var bSum = 0.0;
+    var bCnt = 0.0;
+    for (var i = 0; i < blockers; i++) {
+      let r = sqrt((f32(i) + 0.5) * invB) * sr;
+      let a = f32(i) * 2.39996323;
+      let q = vec2i(floor(texel + vec2f(cos(a), sin(a)) * r));
+      if (q.x >= 0 && q.y >= 0 && q.x <= m && q.y <= m) {
+        let d = textureLoad(tex, q, 0);
+        if (d > zBias) { bSum += d; bCnt += 1.0; }
+      }
+    }
+    if (bCnt <= 0.0) { return 1.0; }
+    let sep = (bSum / bCnt - z) * range;
+    let penumbra = clamp(${SUN_ANGULAR_RADIUS} * sep / pitch, 0.75, 11.0);
+    if (bCnt >= f32(blockers) - 0.5 && penumbra <= sr) { return 0.0; }
+    radius = penumbra;
+  }
+  let cell = floor(texel * 4.0);
+  let ign = fract(52.9829189 * fract(cell.x * 0.06711056 + cell.y * 0.00583715)) * 6.2831853;
+  let invT = 1.0 / f32(taps);
+  var lit = 0.0;
+  var wSum = 0.0;
+  for (var i = 0; i < taps; i++) {
+    let r = sqrt((f32(i) + 0.5) * invT) * radius;
+    let a = f32(i) * 2.39996323 + ign;
+    let q = vec2i(floor(texel + vec2f(cos(a), sin(a)) * r));
+    if (q.x >= 0 && q.y >= 0 && q.x <= m && q.y <= m) {
+      let d = textureLoad(tex, q, 0);
+      lit += select(0.0, 1.0, d <= zBias);
+      wSum += 1.0;
+    }
+  }
+  return select(1.0, lit / max(wSum, 1e-4), wSum > 0.0);
+}`);
+
+const pcssFastOneWgsl = wgslFn(`
+fn pcssFastOne(tex: texture_depth_2d, mat: mat4x4f, params: vec4f, p: vec3f, n: vec3f, keyDir: vec3f, taps: i32) -> f32 {
+  if (params.w < 0.5) { return 1.0; }
+  let pitch = params.x;
+  let range = params.y;
+  let size = params.z;
+  let c = (mat * vec4f(p + n * pitch, 1.0)).xyz;
+  let z = c.z;
+  if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || z < 0.0 || z > 1.0) { return 1.0; }
+  let texel = c.xy * size;
+  let m = i32(size) - 1;
+  let nl = clamp(dot(n, keyDir), 0.0, 1.0);
+  let bias = clamp(((1.0 - nl) * 1.25 + 0.35) * pitch, 0.0005, 0.025) / range;
+  let zBias = z + bias;
+  let cell = floor(texel * 4.0);
+  let ign = fract(52.9829189 * fract(cell.x * 0.06711056 + cell.y * 0.00583715)) * 6.2831853;
+  let off = vec2f(cos(ign), sin(ign)) * 0.85;
+  if (taps <= 1) {
+    let q = vec2i(floor(texel + off));
+    if (q.x < 0 || q.y < 0 || q.x > m || q.y > m) { return 1.0; }
+    return select(0.0, 1.0, textureLoad(tex, q, 0) <= zBias);
+  }
+  let q0 = clamp(vec2i(floor(texel + off)), vec2i(0), vec2i(m));
+  let q1 = clamp(vec2i(floor(texel - off)), vec2i(0), vec2i(m));
+  let l0 = select(0.0, 1.0, textureLoad(tex, q0, 0) <= zBias);
+  let l1 = select(0.0, 1.0, textureLoad(tex, q1, 0) <= zBias);
+  return 0.5 * (l0 + l1);
+}`);
+
+const csm3HighWgsl = wgslFn(`
+fn csm3High(
+  t0: texture_depth_2d, t1: texture_depth_2d, t2: texture_depth_2d,
+  m0: mat4x4f, m1: mat4x4f, m2: mat4x4f,
+  p0: vec4f, p1: vec4f, p2: vec4f,
+  splits: vec4f, viewMat: mat4x4f,
+  p: vec3f, n: vec3f, keyDir: vec3f,
+  b0: i32, k0: i32, b1: i32, k1: i32, k2: i32, flags: i32
+) -> f32 {
+  if ((flags & 1) != 0 && dot(n, keyDir) <= 0.001) { return 0.0; }
+  let d = -(viewMat * vec4f(p, 1.0)).z;
+  let jit = fract(52.9829189 * fract(p.x * 0.06711056 + p.z * 0.00583715 + p.y * 0.0317));
+  let w0 = (splits.y - splits.x) * ${CSM_BLEND};
+  let w1 = (splits.z - splits.y) * ${CSM_BLEND};
+  let w2 = (splits.w - splits.z) * ${CSM_BLEND};
+  if (d <= splits.y - jit * w0 && p0.w > 0.5) {
+    return pcssOne(t0, m0, p0, p, n, keyDir, b0, k0, 0.75, 0);
+  } else if (d <= splits.z - jit * w1 && p1.w > 0.5) {
+    return pcssOne(t1, m1, p1, p, n, keyDir, b1, k1, 0.75, 0);
+  } else if (d <= splits.w - jit * w2 && p2.w > 0.5) {
+    if ((flags & 2) != 0) {
+      return pcssFastOne(t2, m2, p2, p, n, keyDir, k2);
+    }
+    return pcssOne(t2, m2, p2, p, n, keyDir, 0, k2, 0.75, 0);
+  }
+  return -1.0;
+}`, [pcssOneWgsl as unknown as never, pcssFastOneWgsl as unknown as never]);
+
+const csm3FastWgsl = wgslFn(`
+fn csm3Fast(
+  t0: texture_depth_2d, t1: texture_depth_2d, t2: texture_depth_2d,
+  m0: mat4x4f, m1: mat4x4f, m2: mat4x4f,
+  p0: vec4f, p1: vec4f, p2: vec4f,
+  splits: vec4f, viewMat: mat4x4f,
+  p: vec3f, n: vec3f, keyDir: vec3f,
+  taps: i32, skipBackface: i32
+) -> f32 {
+  if (skipBackface != 0 && dot(n, keyDir) <= 0.001) { return 0.0; }
+  let d = -(viewMat * vec4f(p, 1.0)).z;
+  if (d <= splits.y && p0.w > 0.5) {
+    if (taps >= 4) { return pcssOne(t0, m0, p0, p, n, keyDir, 0, taps, 1.15, 0); }
+    return pcssFastOne(t0, m0, p0, p, n, keyDir, taps);
+  } else if (d <= splits.z && p1.w > 0.5) {
+    if (taps >= 4) { return pcssOne(t1, m1, p1, p, n, keyDir, 0, taps, 1.15, 0); }
+    return pcssFastOne(t1, m1, p1, p, n, keyDir, taps);
+  } else if (d <= splits.w && p2.w > 0.5) {
+    if (taps >= 4) { return pcssOne(t2, m2, p2, p, n, keyDir, 0, taps, 1.15, 0); }
+    return pcssFastOne(t2, m2, p2, p, n, keyDir, taps);
+  }
+  return -1.0;
+}`, [pcssOneWgsl as unknown as never, pcssFastOneWgsl as unknown as never]);
+
+const csm1FastWgsl = wgslFn(`
+fn csm1Fast(
+  t0: texture_depth_2d, m0: mat4x4f, p0: vec4f,
+  splits: vec4f, viewMat: mat4x4f,
+  p: vec3f, n: vec3f, keyDir: vec3f,
+  taps: i32, skipBackface: i32
+) -> f32 {
+  if (skipBackface != 0 && dot(n, keyDir) <= 0.001) { return 0.0; }
+  let d = -(viewMat * vec4f(p, 1.0)).z;
+  if (d <= splits.w && p0.w > 0.5) {
+    if (taps >= 4) { return pcssOne(t0, m0, p0, p, n, keyDir, 0, taps, 1.15, 0); }
+    return pcssFastOne(t0, m0, p0, p, n, keyDir, taps);
+  }
+  return -1.0;
+}`, [pcssOneWgsl as unknown as never, pcssFastOneWgsl as unknown as never]);
+
+const csmSingleTap1Wgsl = wgslFn(`
+fn csmSingleTap1(t0: texture_depth_2d, m0: mat4x4f, p0: vec4f, p: vec3f) -> f32 {
+  if (p0.w < 0.5) { return 1.0; }
+  let c = (m0 * vec4f(p, 1.0)).xyz;
+  if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z < 0.0 || c.z > 1.0) { return 1.0; }
+  let bias = clamp(p0.x * 0.8, 0.001, 0.03) / p0.y;
+  let m = i32(p0.z) - 1;
+  let q = clamp(vec2i(floor(c.xy * p0.z)), vec2i(0), vec2i(m));
+  return select(0.0, 1.0, textureLoad(t0, q, 0) <= c.z + bias);
+}`);
+
+const csmSingleTap3Wgsl = wgslFn(`
+fn csmSingleTap3(
+  t0: texture_depth_2d, t1: texture_depth_2d, t2: texture_depth_2d,
+  m0: mat4x4f, m1: mat4x4f, m2: mat4x4f,
+  p0: vec4f, p1: vec4f, p2: vec4f,
+  splits: vec4f, viewMat: mat4x4f, p: vec3f
+) -> f32 {
+  let d = -(viewMat * vec4f(p, 1.0)).z;
+  if (d <= splits.y && p0.w > 0.5) { return csmSingleTap1(t0, m0, p0, p); }
+  else if (d <= splits.z && p1.w > 0.5) { return csmSingleTap1(t1, m1, p1, p); }
+  else if (d <= splits.w && p2.w > 0.5) { return csmSingleTap1(t2, m2, p2, p); }
+  return 1.0;
+}`, [csmSingleTap1Wgsl as unknown as never]);
+
 const VOGEL_ARRAYS = new Map<number, ReturnType<typeof array>>();
 function vogelArray(n: number) {
   let arr = VOGEL_ARRAYS.get(n);
@@ -504,10 +682,7 @@ function vogelArray(n: number) {
   return arr;
 }
 
-/**
- * Inline PCSS body (no outer `Fn` wrapper) so callers such as `cascadeVisibility` and `env-passes`
- * emit directly into their own `Fn` without multiplying nested `StackNode`s in Three r186.
- */
+/** TSL PCSS body for standalone unit/contract callers (`pcssCascade` & `sceneTuned = false`). */
 function pcssCascadeInline(tex: T.DepthTexture, u: CascadeUniforms, index: number, p: V3, n: V3, keyDir: V3,
                            smooth = false, skipBackface = true, blockerCount?: number, tapCount?: number): F {
   const blockers = smooth ? 0 : (blockerCount ?? PCSS_BLOCKERS[index]);
@@ -517,7 +692,6 @@ function pcssCascadeInline(tex: T.DepthTexture, u: CascadeUniforms, index: numbe
   const evaluate = () => {
     result.assign(1);
     const params = u.params[index], pitch = params.x, range = params.y, size = params.z;
-    // Materialize shared intermediates with .toVar() so WGSLNodeBuilder never re-inlines matrices or Vogel arrays.
     const c = u.matrix[index].mul(vec4(p.add(n.mul(pitch)), 1)).xyz.toVar();
     const z = c.z;
     const outside = c.x.lessThan(0).or(c.x.greaterThan(1)).or(c.y.lessThan(0)).or(c.y.greaterThan(1))
@@ -546,7 +720,6 @@ function pcssCascadeInline(tex: T.DepthTexture, u: CascadeUniforms, index: numbe
         const separation = sum.div(count.max(1)).sub(z).mul(range);
         const penumbra = float(SUN_ANGULAR_RADIUS).mul(separation).div(pitch).clamp(0.75, 11).toVar();
         radius.assign(penumbra);
-        // Deep umbra: every blocker tap across the search disk hit an occluder and the penumbra fits inside it.
         const fullUmbra = count.greaterThanEqual(blockers - 0.5).and(penumbra.lessThanEqual(sr));
         result.assign(select(fullUmbra, float(0), float(1)));
         runFilter.assign(select(count.greaterThan(0).and(fullUmbra.not()), float(1), float(0)));
@@ -555,7 +728,6 @@ function pcssCascadeInline(tex: T.DepthTexture, u: CascadeUniforms, index: numbe
       runFilter.assign(select(outside, float(0), float(1)));
     }
     If(runFilter.greaterThan(0.5), () => {
-      // Light-space quarter-texel IGN rotation: stage-portable (fragment + compute), world-locked, zero samplers.
       const cell = texel.mul(4).floor().toVar();
       const ign = cell.x.mul(0.06711056).add(cell.y.mul(0.00583715)).fract().mul(52.9829189).fract().mul(Math.PI * 2).toVar();
       const cosA = ign.cos().toVar(), sinA = ign.sin().toVar();
@@ -574,162 +746,95 @@ function pcssCascadeInline(tex: T.DepthTexture, u: CascadeUniforms, index: numbe
       result.assign(select(acc.y.greaterThan(0), acc.x.div(acc.y.max(1e-4)), float(1)));
     });
   };
-  if (skipBackface) {
-    If(n.dot(keyDir).greaterThan(0.001), evaluate);
-  } else {
-    evaluate();
-  }
+  if (skipBackface) If(n.dot(keyDir).greaterThan(0.001), evaluate);
+  else evaluate();
   return result as F;
 }
 
-/**
- * Raw `texture_depth_2d` PCSS for one cascade using WGSL `Loop`s (zero JS unrolling):
- * 1. Optional backface sun early-out (`N·L <= 0.001` skips matrix multiply & all depth loads).
- * 2. Early-out outside cascade bounds (0 depth loads).
- * 3. Vogel blocker search + early-out unblocked lit pixels (0 PCF loads when count === 0).
- * 4. 1-load light-space IGN-rotated Vogel disk PCF (works in both @fragment and @compute with 0 samplers).
- */
 export function pcssCascade(tex: T.DepthTexture, u: CascadeUniforms, index: number, p: V3, n: V3, keyDir: V3,
                             smooth = false, skipBackface = true, blockerCount?: number, tapCount?: number): F {
   return Fn(() => pcssCascadeInline(tex, u, index, p, n, keyDir, smooth, skipBackface, blockerCount, tapCount))() as F;
 }
 
-/**
- * Ultra-fast 1-tap or 2-tap IGN-rotated reverse-Z PCF (0 blocker search, 0 WGSL loops, 0 samplers;
- * inline body with no outer `Fn` wrapper so callers avoid nested `StackNode` explosion).
- */
-function pcssCascadeFastInline(tex: T.DepthTexture, u: CascadeUniforms, index: number, p: V3, n: V3, keyDir: V3, taps: 1 | 2): F {
-  const params = u.params[index], pitch = params.x, range = params.y, size = params.z;
-  const c = u.matrix[index].mul(vec4(p.add(n.mul(pitch)), 1)).xyz.toVar();
-  const z = c.z;
-  const outside = c.x.lessThan(0).or(c.x.greaterThan(1)).or(c.y.lessThan(0)).or(c.y.greaterThan(1))
-    .or(z.lessThan(0)).or(z.greaterThan(1)).or(params.w.lessThan(0.5));
-  const result = float(1).toVar();
-  If(outside.not(), () => {
-    const texel = c.xy.mul(size).toVar();
-    const m = int(size).sub(1).toVar();
-    const nl = n.dot(keyDir).clamp(0, 1);
-    const bias = nl.oneMinus().mul(1.25).add(0.35).mul(pitch).clamp(0.0005, 0.025).div(range);
-    const zBias = z.add(bias).toVar();
-    const cell = texel.mul(4).floor().toVar();
-    const ign = cell.x.mul(0.06711056).add(cell.y.mul(0.00583715)).fract().mul(52.9829189).fract().mul(Math.PI * 2).toVar();
-    const off = vec2(ign.cos(), ign.sin()).mul(0.85).toVar();
-    if (taps === 1) {
-      const q = ivec2(texel.add(off).floor()).toVar();
-      const inside = q.x.greaterThanEqual(0).and(q.y.greaterThanEqual(0))
-        .and(q.x.lessThanEqual(m)).and(q.y.lessThanEqual(m));
-      const d = textureLoad(tex, ivec2(iclamp(q.x, 0, m), iclamp(q.y, 0, m)), int(0)).x;
-      result.assign(select(inside, select(d.lessThanEqual(zBias), float(1), float(0)), float(1)));
-    } else {
-      const q0 = ivec2(texel.add(off).floor()).toVar();
-      const q1 = ivec2(texel.sub(off).floor()).toVar();
-      const d0 = textureLoad(tex, ivec2(iclamp(q0.x, 0, m), iclamp(q0.y, 0, m)), int(0)).x;
-      const d1 = textureLoad(tex, ivec2(iclamp(q1.x, 0, m), iclamp(q1.y, 0, m)), int(0)).x;
-      const l0 = select(d0.lessThanEqual(zBias), float(1), float(0));
-      const l1 = select(d1.lessThanEqual(zBias), float(1), float(0));
-      result.assign(l0.add(l1).mul(0.5));
-    }
-  });
-  return result as F;
-}
-
-const SCENE_HIGH_BLOCKERS = [4, 4, 0] as const;
-const SCENE_HIGH_TAPS = [6, 4, 2] as const;
+const SCENE_HIGH_BLOCKERS = [3, 0, 0] as const;
+const SCENE_HIGH_TAPS = [4, 3, 2] as const;
 
 /**
- * Cascade visibility at a world point: strict mutually exclusive `If / ElseIf / ElseIf / Else`
- * dispatch so every pixel evaluates at most ONE cascade (0 double-cascade loads), with backface
- * sun early-out (`N·L <= 0.001`) and world-space IGN dithering across the 10% cascade blend band
- * so TAAU dissolves seams cleanly. Uses a single flat `Fn` (zero nested `Fn` wrappers).
+ * Cascade visibility at a world point: `sceneTuned = true` uses compact `wgslFn` (fast compile,
+ * zero StackNode explosion), while `sceneTuned = false` preserves pure TSL for E2 contract tests.
  */
 export function cascadeVisibility(maps: readonly T.DepthTexture[], u: CascadeUniforms, p: V3, n: V3, keyDir: V3, smooth: boolean,
                                   cover: (p: V3) => F = () => float(1) as F, skipBackface = true, sceneTuned = false): F {
+  if (!sceneTuned) {
+    return Fn(() => {
+      const vis = float(0).toVar();
+      const run = () => {
+        const d = u.view.mul(vec4(p, 1)).z.negate().toVar();
+        const s = u.splits;
+        if (smooth) {
+          If(d.lessThanEqual(s.w).and(u.params[0].w.greaterThan(0.5)), () => {
+            vis.assign(pcssCascadeInline(maps[0], u, 0, p, n, keyDir, true, false));
+          }).Else(() => { vis.assign(cover(p)); });
+        } else {
+          const jit = p.x.mul(0.06711056).add(p.z.mul(0.00583715)).add(p.y.mul(0.0317)).fract().mul(52.9829189).fract().toVar();
+          const b0 = s.y.sub(s.x).mul(CSM_BLEND), b1 = s.z.sub(s.y).mul(CSM_BLEND), b2 = s.w.sub(s.z).mul(CSM_BLEND);
+          If(d.lessThanEqual(s.y.sub(jit.mul(b0))).and(u.params[0].w.greaterThan(0.5)), () => {
+            vis.assign(pcssCascadeInline(maps[0], u, 0, p, n, keyDir, false, false));
+          }).ElseIf(d.lessThanEqual(s.z.sub(jit.mul(b1))).and(u.params[1].w.greaterThan(0.5)), () => {
+            vis.assign(pcssCascadeInline(maps[1], u, 1, p, n, keyDir, false, false));
+          }).ElseIf(d.lessThanEqual(s.w.sub(jit.mul(b2))).and(u.params[2].w.greaterThan(0.5)), () => {
+            vis.assign(pcssCascadeInline(maps[2], u, 2, p, n, keyDir, false, false));
+          }).Else(() => { vis.assign(cover(p)); });
+        }
+      };
+      if (skipBackface) If(n.dot(keyDir).greaterThan(0.001), run);
+      else run();
+      return vis;
+    })() as F;
+  }
   return Fn(() => {
-    const vis = float(0).toVar();
-    const run = () => {
-      const d = u.view.mul(vec4(p, 1)).z.negate().toVar();
-      const s = u.splits;
-      if (smooth) {
-        If(d.lessThanEqual(s.w).and(u.params[0].w.greaterThan(0.5)), () => {
-          vis.assign(sceneTuned
-            ? pcssCascadeFastInline(maps[0], u, 0, p, n, keyDir, 2)
-            : pcssCascadeInline(maps[0], u, 0, p, n, keyDir, true, false));
-        }).Else(() => {
-          vis.assign(cover(p));
-        });
-      } else {
-        // World-space IGN dither across the 10% blend band: strictly 1 cascade per pixel, zero double-cascade loads.
-        const jit = p.x.mul(0.06711056).add(p.z.mul(0.00583715)).add(p.y.mul(0.0317)).fract().mul(52.9829189).fract().toVar();
-        const b0 = s.y.sub(s.x).mul(CSM_BLEND);
-        const b1 = s.z.sub(s.y).mul(CSM_BLEND);
-        const b2 = s.w.sub(s.z).mul(CSM_BLEND);
-        const sampleC = (i: number) => sceneTuned
-          ? (i === 2
-            ? pcssCascadeFastInline(maps[2], u, 2, p, n, keyDir, 2)
-            : pcssCascadeInline(maps[i], u, i, p, n, keyDir, false, false, SCENE_HIGH_BLOCKERS[i], SCENE_HIGH_TAPS[i]))
-          : pcssCascadeInline(maps[i], u, i, p, n, keyDir, false, false);
-        If(d.lessThanEqual(s.y.sub(jit.mul(b0))).and(u.params[0].w.greaterThan(0.5)), () => {
-          vis.assign(sampleC(0));
-        }).ElseIf(d.lessThanEqual(s.z.sub(jit.mul(b1))).and(u.params[1].w.greaterThan(0.5)), () => {
-          vis.assign(sampleC(1));
-        }).ElseIf(d.lessThanEqual(s.w.sub(jit.mul(b2))).and(u.params[2].w.greaterThan(0.5)), () => {
-          vis.assign(sampleC(2));
-        }).Else(() => {
-          vis.assign(cover(p));
-        });
-      }
-    };
-    if (skipBackface) {
-      If(n.dot(keyDir).greaterThan(0.001), run);
-    } else {
-      run();
-    }
-    return vis;
+    const raw = (smooth
+      ? csm1FastWgsl(
+        depthNode(maps[0]), u.matrix[0], u.params[0], u.splits, u.view, p, n, keyDir,
+        int(2), int(skipBackface ? 1 : 0),
+      )
+      : csm3HighWgsl(
+        depthNode(maps[0]), depthNode(maps[1]), depthNode(maps[2]),
+        u.matrix[0], u.matrix[1], u.matrix[2],
+        u.params[0], u.params[1], u.params[2],
+        u.splits, u.view, p, n, keyDir,
+        int(SCENE_HIGH_BLOCKERS[0]), int(SCENE_HIGH_TAPS[0]),
+        int(SCENE_HIGH_BLOCKERS[1]), int(SCENE_HIGH_TAPS[1]),
+        int(SCENE_HIGH_TAPS[2]), int((skipBackface ? 1 : 0) | 2),
+      )) as F;
+    const out = raw.toVar();
+    If(out.lessThan(0), () => { out.assign(cover(p)); });
+    return out;
   })() as F;
 }
 
 /**
- * Lightweight strict single-cascade visibility for high-overdraw foliage and actors:
- * mutually exclusive `If / ElseIf / ElseIf / Else` dispatch (strictly 1 cascade per pixel)
- * with configurable 1-, 2-, or 4-tap IGN-rotated PCF (zero blocker search) and optional
- * backface sun early-out (`false` for backlit foliage transmission, `true` for opaque actors).
- * Uses a single flat `Fn` (zero nested `Fn` wrappers).
+ * Lightweight strict single-cascade visibility for high-overdraw foliage and actors using a single `wgslFn`.
  */
 export function cascadeVisibilityFoliage(maps: readonly T.DepthTexture[], u: CascadeUniforms, p: V3, n: V3, keyDir: V3,
                                          cover: (p: V3) => F = () => float(1) as F,
                                          single = false, taps: 1 | 2 | 4 = 2, skipBackface = false): F {
-  const sample = (idx: number) => taps === 4
-    ? pcssCascadeInline(maps[idx], u, idx, p, n, keyDir, true, false)
-    : pcssCascadeFastInline(maps[idx], u, idx, p, n, keyDir, taps);
   return Fn(() => {
-    const vis = float(0).toVar();
-    const run = () => {
-      const d = u.view.mul(vec4(p, 1)).z.negate().toVar();
-      const s = u.splits;
-      if (single) {
-        If(d.lessThanEqual(s.w).and(u.params[0].w.greaterThan(0.5)), () => {
-          vis.assign(sample(0));
-        }).Else(() => {
-          vis.assign(cover(p));
-        });
-      } else {
-        If(d.lessThanEqual(s.y).and(u.params[0].w.greaterThan(0.5)), () => {
-          vis.assign(sample(0));
-        }).ElseIf(d.lessThanEqual(s.z).and(u.params[1].w.greaterThan(0.5)), () => {
-          vis.assign(sample(1));
-        }).ElseIf(d.lessThanEqual(s.w).and(u.params[2].w.greaterThan(0.5)), () => {
-          vis.assign(sample(2));
-        }).Else(() => {
-          vis.assign(cover(p));
-        });
-      }
-    };
-    if (skipBackface) {
-      If(n.dot(keyDir).greaterThan(0.001), run);
-    } else {
-      run();
-    }
-    return vis;
+    const raw = (single
+      ? csm1FastWgsl(
+        depthNode(maps[0]), u.matrix[0], u.params[0], u.splits, u.view, p, n, keyDir,
+        int(taps), int(skipBackface ? 1 : 0),
+      )
+      : csm3FastWgsl(
+        depthNode(maps[0]), depthNode(maps[1]), depthNode(maps[2]),
+        u.matrix[0], u.matrix[1], u.matrix[2],
+        u.params[0], u.params[1], u.params[2],
+        u.splits, u.view, p, n, keyDir,
+        int(taps), int(skipBackface ? 1 : 0),
+      )) as F;
+    const out = raw.toVar();
+    If(out.lessThan(0), () => { out.assign(cover(p)); });
+    return out;
   })() as F;
 }
 
@@ -738,35 +843,13 @@ export function cascadeVisibilityFoliage(maps: readonly T.DepthTexture[], u: Cas
  * picks the first active cascade covering view distance and performs 1 depth load (0 samplers).
  */
 export function cascadeVisibilitySingleTap(maps: readonly T.DepthTexture[], u: CascadeUniforms, p: V3, single: boolean): F {
-  const sampleOne = (tex: T.DepthTexture, index: number) => Fn(() => {
-    const params = u.params[index], pitch = params.x, range = params.y, size = params.z;
-    const c = u.matrix[index].mul(vec4(p, 1)).xyz.toVar();
-    const outside = c.x.lessThan(0).or(c.x.greaterThan(1)).or(c.y.lessThan(0)).or(c.y.greaterThan(1))
-      .or(c.z.lessThan(0)).or(c.z.greaterThan(1)).or(params.w.lessThan(0.5));
-    const res = float(1).toVar();
-    If(outside.not(), () => {
-      const bias = pitch.mul(0.8).clamp(0.001, 0.03).div(range);
-      const m = int(size).sub(1).toVar();
-      const q = ivec2(c.xy.mul(size).floor()).toVar();
-      const d = textureLoad(tex, ivec2(iclamp(q.x, 0, m), iclamp(q.y, 0, m)), int(0)).x;
-      res.assign(select(d.lessThanEqual(c.z.add(bias)), float(1), float(0)));
-    });
-    return res;
-  })();
-  return Fn(() => {
-    if (single) return sampleOne(maps[0], 0);
-    const d = u.view.mul(vec4(p, 1)).z.negate();
-    const s = u.splits;
-    const out = float(1).toVar();
-    If(d.lessThanEqual(s.y).and(u.params[0].w.greaterThan(0.5)), () => {
-      out.assign(sampleOne(maps[0], 0));
-    }).ElseIf(d.lessThanEqual(s.z).and(u.params[1].w.greaterThan(0.5)), () => {
-      out.assign(sampleOne(maps[1], 1));
-    }).ElseIf(d.lessThanEqual(s.w).and(u.params[2].w.greaterThan(0.5)), () => {
-      out.assign(sampleOne(maps[2], 2));
-    });
-    return out;
-  })() as F;
+  if (single) return csmSingleTap1Wgsl(depthNode(maps[0]), u.matrix[0], u.params[0], p) as F;
+  return csmSingleTap3Wgsl(
+    depthNode(maps[0]), depthNode(maps[1]), depthNode(maps[2]),
+    u.matrix[0], u.matrix[1], u.matrix[2],
+    u.params[0], u.params[1], u.params[2],
+    u.splits, u.view, p,
+  ) as F;
 }
 
 /** View-space positive depth from reverse-Z device depth. */

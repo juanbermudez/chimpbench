@@ -110,10 +110,14 @@ const NONE: FrameTimer = {
 
 /** Bytes the timer holds on the GPU: the query set, one frame of resolved marks and the readback pool. */
 export const FRAME_TIMER_BYTES = SLOTS * MARK_BYTES + MARK_BYTES + POOL * MARK_BYTES;
+export function frameTimerBytes(poolSize = POOL): number {
+  return SLOTS * MARK_BYTES + MARK_BYTES + Math.max(1, Math.floor(poolSize)) * MARK_BYTES;
+}
 
-export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: GpuLedger | null): FrameTimer {
+export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: GpuLedger | null, poolSize = POOL): FrameTimer {
   if (!device || !device.features.has('timestamp-query')) return NONE;
-  if (ledger && !ledger.reserve('frame-timer', FRAME_TIMER_BYTES, 'core')) return NONE;
+  const poolCount = Math.max(1, Math.floor(poolSize));
+  if (ledger && !ledger.reserve('frame-timer', frameTimerBytes(poolCount), 'core')) return NONE;
   const make = (descriptor: GPUBufferDescriptor) => (ledger ? ledger.within('frame-timer', 'core', () => device.createBuffer(descriptor)) : device.createBuffer(descriptor));
   // Everything the timer holds on the GPU is made here, before anything else. A device that refuses one of them
   // throws: what was made up to there is destroyed and the row given back, since no timer is returned to dispose of.
@@ -124,7 +128,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
     // One frame of resolved marks, always at offset 0 (a resolve offset must be a multiple of 256): each frame's copy
     // into its readback buffer is encoded right after its resolve, so the next frame is free to overwrite it.
     made.push(resolve = make({ size: MARK_BYTES, usage: 0x0200 | 0x0004 })); // QUERY_RESOLVE | COPY_SRC
-    for (let i = 0; i < POOL; i++) { const buffer = make({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); made.push(buffer); readbacks.push(buffer); } // MAP_READ | COPY_DST
+    for (let i = 0; i < poolCount; i++) { const buffer = make({ size: MARK_BYTES, usage: 0x0001 | 0x0008 }); made.push(buffer); readbacks.push(buffer); } // MAP_READ | COPY_DST
   } catch (error) {
     for (const object of made) object.destroy();
     ledger?.release('frame-timer');
@@ -245,7 +249,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   }
   /** The readback that is due, if there is one. */
   function oldest() {
-    for (let i = 0; i < POOL; i++) if (pool[i].busy && pool[i].order === due) return pool[i];
+    for (let i = 0; i < pool.length; i++) if (pool[i].busy && pool[i].order === due) return pool[i];
     return null;
   }
 

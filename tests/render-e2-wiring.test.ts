@@ -156,11 +156,14 @@ function makeReversedCamera(perspective = true): T.PerspectiveCamera | T.Orthogr
 }
 
 function check3dLoads(code: string, label: string): number {
-  const vols = [...code.matchAll(/var\s+(\w+)\s*:\s*texture_3d</g)].map(m => m[1]);
+  const vols = new Set<string>([
+    ...[...code.matchAll(/var\s+(\w+)\s*:\s*texture_3d</g)].map(m => m[1]),
+    ...[...code.matchAll(/(?:\(|,)\s*(\w+)\s*:\s*texture_3d</g)].map(m => m[1]),
+  ]);
   let checked = 0;
   for (const v of vols) {
-    for (const m of code.matchAll(new RegExp(`textureLoad\\(\\s*${v},\\s*(\\w+<\\w+>)`, 'g'))) {
-      assert.equal(m[1], 'vec3<i32>', `${label}: ${v} textureLoad must take vec3<i32>, got ${m[1]}`);
+    for (const m of code.matchAll(new RegExp(`textureLoad\\(\\s*${v},\\s*(vec3(?:<\\w+>|i))`, 'g'))) {
+      assert.ok(m[1] === 'vec3<i32>' || m[1] === 'vec3i', `${label}: ${v} textureLoad must take vec3<i32>/vec3i, got ${m[1]}`);
       checked++;
     }
   }
@@ -278,8 +281,8 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
       summary[tier][name] = `V:${v.samplers}s/${v.textures}t F:${f.samplers}s/${f.textures}t`;
 
       if (name === 'ground') {
-        const depthCount = (out.fragment.match(/texture_depth_2d/g) ?? []).length;
-        const tex3dCount = (out.fragment.match(/texture_3d</g) ?? []).length;
+        const depthCount = (out.fragment.match(/\bvar\s+\w+\s*:\s*texture_depth_2d\s*;/g) ?? []).length;
+        const tex3dCount = (out.fragment.match(/\bvar\s+\w+\s*:\s*texture_3d</g) ?? []).length;
         assert.equal(depthCount, smooth ? 1 : 3, `${tier} ground cascade depth bindings`);
         assert.equal(tex3dCount, 2, `${tier} ground SH + froxel 3D bindings`);
         const g3d = check3dLoads(out.fragment, `${tier} ground`);
@@ -487,7 +490,7 @@ test('WGSLNodeBuilder: full High/Smooth/ortho/actor/portrait/compute matrix, liv
     };
     const riverBuilder = buildMesh('river');
     const rf = stageBindings(riverBuilder.fragmentShader);
-    const riverDepths = (riverBuilder.fragmentShader.match(/texture_depth_2d/g) ?? []).length;
+    const riverDepths = (riverBuilder.fragmentShader.match(/\bvar\s+\w+\s*:\s*texture_depth_2d\s*;/g) ?? []).length;
     assert.ok(rf.samplers <= 5, `prewarmed Smooth river samplers ${rf.samplers} must be <= 5`);
     assert.equal(rf.textures, 12, 'prewarmed Smooth river textures must be 12 (not 14 with High dummies)');
     assert.equal(riverDepths, 1, 'prewarmed Smooth river must bind exactly 1 depth cascade');
@@ -555,7 +558,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       assert.equal(fenceLedger.used(), beforeUsed, 'Smooth footprint unchanged on refused High upgrade');
       assert.equal(fenceLedger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'Smooth shadow stays live');
       assert.equal(fenceLedger.rows().get('env:sh-gi'), shBytes(true), 'Smooth SH stays live');
-      assert.equal(fenceLedger.rows().get('env:froxel-fog'), froxelBytes(true), 'Smooth fog stays live');
+      assert.equal(fenceLedger.rows().get('env:froxel-fog'), froxelBytes(true) / 3, 'Smooth fog integrated stays live');
       assert.equal(fenceLedger.rows().has('env:gtao'), false);
       fenceLedger.retire(1);
       assert.equal(fenceLedger.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'Smooth shadow still live after retirement');
@@ -576,7 +579,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       assert.equal(bridge.setTier(true), true);
       leafLedger.submit(1);
       // Cap allows High shadow + GTAO + SH + fog, but NOT the extra 512x512 leaf mip pyramid upgrade (~1.4 MB).
-      const coreUpgrade = shadowTargetTotalBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false);
+      const coreUpgrade = shadowTargetTotalBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false) / 3;
       leafLedger.setCap(leafLedger.used() + coreUpgrade + 1024);
       assert.equal(bridge.setTier(false), true, 'foliage shortfall keeps complete Smooth intact');
       assert.equal(leafLedger.pending(), 0, 'no partial E2 rows were created or fenced on foliage refusal');
@@ -610,10 +613,10 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       }
       assert.equal(base.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'live Smooth shadow row never dropped');
       assert.equal(base.rows().get('env:sh-gi'), shBytes(true), 'live Smooth SH row never dropped');
-      assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true), 'live Smooth fog row never dropped');
+      assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true) / 3, 'live Smooth fog integrated row never dropped');
       assert.equal(base.rows().has('env:gtao'), false);
       // Raising cap to exact Smooth + High candidates BEFORE retiring serial 1 now commits cleanly!
-      const highUpgradeTotal = shadowTargetTotalBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false);
+      const highUpgradeTotal = shadowTargetTotalBytes(false) + gtaoBytes(false) + shBytes(false) + froxelBytes(false) / 3;
       base.setCap(smoothUsed + highUpgradeTotal);
       assert.equal(bridge.setTier(false), true, 'atomic bundle commits once cap covers Smooth + High');
       assert.equal(base.rows().has('env:high-bundle'), true);
@@ -777,7 +780,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     let denyKind: 'none' | 'fog' | 'shadow' | 'sh' = 'none';
     const faultLedger: EnvLedger & { trim(n: string, b: number): void } = {
       reserve(n, b, k) {
-        if (denyKind === 'fog' && b === froxelBytes(false)) return false;
+        if (denyKind === 'fog' && b === froxelBytes(false) / 3) return false;
         if (denyKind === 'shadow' && b === shadowTargetTotalBytes(false)) return false;
         if (denyKind === 'sh' && b === shBytes(false)) return false;
         return base.reserve(n, b, k);
@@ -809,7 +812,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
       assert.equal(base.used(), smoothUsed, 'unchanged used after SH refusal before retirement');
       assert.equal(base.rows().get('env:shadow-map'), shadowTargetTotalBytes(true), 'Smooth shadow row untouched');
       assert.equal(base.rows().get('env:sh-gi'), shBytes(true), 'Smooth SH row untouched');
-      assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true), 'Smooth fog row untouched');
+      assert.equal(base.rows().get('env:froxel-fog'), froxelBytes(true) / 3, 'Smooth fog integrated row untouched');
       assert.equal(base.rows().has('env:gtao'), false);
       base.retire(1);
       assert.equal(base.used(), smoothUsed);
@@ -873,7 +876,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     assert.equal(shadowBytes(false), 15_335_424, 'depth-only shadowBytes unchanged');
     assert.equal(highRows.get('env:gtao'), gtaoBytes(false), 'High GTAO bytes');
     assert.equal(highRows.get('env:sh-gi'), shBytes(false), 'High SH GI bytes');
-    assert.equal(highRows.get('env:froxel-fog'), froxelBytes(false), 'High Froxel bytes');
+    assert.equal(highRows.get('env:froxel-fog'), froxelBytes(false) / 3, 'High Froxel integrated bytes (history lazy on perspective)');
     assert.ok((highRows.get('env:shared') ?? 0) >= cloudBytes(), 'env:shared accounts for CloudSheet');
     const highTotal = ledger.used(), highEnv = ledger.usedBy('env');
     assert.ok(highTotal <= LEDGER_CAP.high, `High total ${highTotal} exceeds 210 MiB`);
@@ -899,7 +902,7 @@ test('EnvLedger: High/Smooth ceilings, transactional tier upgrade refusal under 
     assert.equal(smoothRows.has('env:gtao'), false);
     assert.equal(gtaoBytes(true), 0);
     assert.equal(smoothRows.get('env:sh-gi'), shBytes(true));
-    assert.equal(smoothRows.get('env:froxel-fog'), froxelBytes(true));
+    assert.equal(smoothRows.get('env:froxel-fog'), froxelBytes(true) / 3);
     const smoothTotal = ledger.used(), smoothEnv = ledger.usedBy('env');
     assert.ok(smoothTotal <= LEDGER_CAP.smooth, `Smooth total ${smoothTotal} exceeds 140 MiB`);
 

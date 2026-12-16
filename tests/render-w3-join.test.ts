@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import { GCProfiler, setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
@@ -17,21 +18,22 @@ import { createCreatures, type CreatureFrame } from '../src/render/creatures';
 import { CHIMP_FAMILIES, CHIMP_SHARED_TEXTURE_IDS } from '../src/render/creatures/body-hero';
 import { createCuller } from '../src/render/env/cells';
 import type { EnvWindow } from '../src/render/env/field-env';
-import { createOccluderTable } from '../src/render/env/occluders';
+import { OBJ_TREE, addObject, createOccluderTable } from '../src/render/env/occluders';
 import { Owner, createEnvState, createSharedUniforms, biomeEffects, patchMaterial } from '../src/render/env/shared';
 import { brokenLogGeometry, createGroundMaterial, createRockGeometry, createTerrain } from '../src/render/env/terrain';
 import { createVegetation, vegetationFromTextures } from '../src/render/env/vegetation';
 import { createWater } from '../src/render/env/water';
 import { createEnvPasses, type EnvFrame } from '../src/render/webgpu/env-passes';
 import { createEmptyKinetics, createEmptyLoads, createEnvFrame } from '../src/render/webgpu/env-bridge-stub';
-import { createGpuLedger } from '../src/render/webgpu/ledger';
+import { tapDevice } from '../src/render/webgpu/gpu-tap';
+import { createGpuLedger, textureDescriptorBytes } from '../src/render/webgpu/ledger';
 import { createBodyPacker } from '../src/render/webgpu/tsl-chimp';
 import { bindWaterSteps } from '../src/render/webgpu/tsl-water';
 import { createSceneMRT, sceneOutputs } from '../src/render/webgpu/webgpu-post';
 import { PORTRAIT_BUST_LEDGER_ROW, PORTRAIT_LEDGER_ROW } from '../src/render/webgpu/c3-bust-host';
 import { PORTRAIT_READBACK_BYTES } from '../src/render/webgpu/webgpu-portrait';
 import {
-  bindWave3Actors, createSceneChimpMaterials, createWave3Portrait, createWave3Water,
+  bindWave3Actors, createChimpMaterialPool, createSceneChimpMaterials, createWave3Canopy, createWave3Portrait, createWave3Water,
 } from '../src/render/webgpu/w3-scene-wiring';
 import { installDom, stubContainer } from './helpers/dom-stub';
 import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
@@ -58,6 +60,15 @@ function checkShader(t: TestContext, label: string, shader: { vertex: string; fr
   assert.deepEqual(reservedNames(shader.vertex),[],label);
   assert.deepEqual(reservedNames(shader.fragment),[],label);
   assert.doesNotMatch(shader.vertex + shader.fragment,/\b(?:NaN|undefined|sampler_comparison|textureSampleCompare)\b/,label);
+  const scopes: boolean[] = [];
+  let conditional = false;
+  const fragment = shader.fragment.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,'');
+  for (const [token] of fragment.matchAll(/\b(?:if|else)\b|\b(?:dpdx|dpdy|fwidth)(?:Fine|Coarse)?\s*\(|[{}]/g)) {
+    if (token === 'if' || token === 'else') conditional = true;
+    else if (token === '{') { scopes.push(conditional); conditional = false; }
+    else if (token === '}') scopes.pop();
+    else assert.equal(conditional || scopes.some(Boolean),false,`${label}: ${token} inside a branch`);
+  }
   const naga = process.env.W3_JOIN_NAGA;
   if (naga) {
     const dir = mkdtempSync(join(tmpdir(),'w3-join-wgsl-'));
@@ -79,6 +90,7 @@ function buildForward(sb: ReturnType<typeof createShaderBuilder>, mesh: T.Mesh, 
     lightsNode: T.LightsNode; environmentNode: T.Node | null; fogNode: T.Node | null;
     build(): void; vertexShader: string; fragmentShader: string;
     getBindings(): { bindings: { texture?: T.Texture }[] }[];
+    getAttributesArray(): unknown[];
   };
   builder.scene = scene;
   builder.camera = camera;
@@ -90,9 +102,9 @@ function buildForward(sb: ReturnType<typeof createShaderBuilder>, mesh: T.Mesh, 
   builder.environmentNode = scene.environmentNode ?? null;
   builder.fogNode = scene.fogNode ?? null;
   builder.build();
-  const shAtlas = builder.getBindings().flatMap(group => group.bindings)
-    .find(binding => binding.texture?.name === 'sh-atlas')?.texture;
-  return { vertex:builder.vertexShader,fragment:builder.fragmentShader,shAtlas };
+  const textures = builder.getBindings().flatMap(group => group.bindings.flatMap(binding => binding.texture ?? []));
+  const shAtlas = textures.find(texture => texture.name === 'sh-atlas');
+  return { vertex:builder.vertexShader,fragment:builder.fragmentShader,shAtlas,textures,builder };
 }
 
 const publicPath = (path: string) => fileURLToPath(new URL('../public/' + path.replace(/^\//,''),import.meta.url));
@@ -267,19 +279,31 @@ test('scene BC7 capability reaches real four-family W3 assets and stable tier ma
   }
   assert.equal(bodySets.size,4);
   for (const name of Object.values(CHIMP_SHARED_TEXTURE_IDS).flat()) assert.ok(bc7.has(name),name);
-  aim(0); for (let j = 0; j < 12; j++) step(0,.05);
-  creatures.debug.lodFade = true;
   aim(1);
+  const x = alive[1].position[0];
+  camera.position.z = 1.15; camera.lookAt(x,.45,0); camera.updateMatrixWorld();
+  for (let j = 0; j < 12; j++) step(1,.05);
+  assert.equal(creatures.heroFamily?.(),'adult-female');
+  creatures.debug.lodFade = true;
+  // Keep the same selected animal in view while its preloaded family changes.
+  alive[1].age = 7;
+  alive[1].stage = 'juvenile';
   for (let j = 0; j < 50 && !creatures.outgoingHeroBindings?.(); j++) step(1);
   const live = creatures.heroBindings?.(), fading = creatures.outgoingHeroBindings?.();
-  assert.ok(live && fading);
+  assert.ok(live?.morphPos && live.morphNrm && fading?.morphPos && fading.morphNrm);
   assert.notEqual(live.morphPos,fading.morphPos);
+  assert.notEqual(live.morphNrm,fading.morphNrm);
   const incomingMesh = group.children.find(o => creatures.bindingsForMesh?.(o) === live) as T.InstancedMesh;
   const outgoingMesh = group.children.find(o => creatures.bindingsForMesh?.(o) === fading) as T.InstancedMesh;
-  assert.ok(incomingMesh && outgoingMesh);
+  assert.ok(incomingMesh?.count > 0 && outgoingMesh?.count > 0,'both dissolve surfaces draw instances');
   assert.notEqual(incomingMesh.material,outgoingMesh.material);
   assert.equal(incomingMesh.material,pool.get(false,incomingMesh).body);
   assert.equal(outgoingMesh.material,pool.get(false,outgoingMesh).body);
+  for (const [mesh,own,peer] of [[incomingMesh,live,fading],[outgoingMesh,fading,live]] as const) {
+    const { textures } = buildForward(sb,mesh,f.scene,camera);
+    assert.ok(textures.includes(own.morphPos!) && textures.includes(own.morphNrm!));
+    assert.ok(!textures.includes(peer.morphPos!) && !textures.includes(peer.morphNrm!));
+  }
   const base = group.children.find(o => o.name === 'chimps-lod0') as T.InstancedMesh;
   assert.equal(base.material,pool.get(false).body);
   for (let i = 0; i < 12_000; i++) bind();
@@ -293,6 +317,23 @@ test('scene BC7 capability reaches real four-family W3 assets and stable tier ma
   for (const material of bodySets) material.addEventListener('dispose',() => { disposed++; });
   materials.dispose();
   assert.equal(disposed,4);
+});
+
+test('disposed chimp material pools reject cached and uninitialized tiers', () => {
+  const owner = new Owner();
+  const body = new T.MeshBasicNodeMaterial();
+  let creations = 0, disposals = 0;
+  body.addEventListener('dispose',() => { disposals++; });
+  const pool = createChimpMaterialPool(owner,{},() => {
+    creations++;
+    return { body,shell:body,shadow:body,xrayFill:body,xrayLine:body,dispose:() => body.dispose() };
+  });
+  assert.equal(pool.get(false).body,body);
+  owner.dispose();
+  assert.equal(disposals,1);
+  assert.throws(() => pool.get(false),new Error('ChimpMaterialPool disposed'));
+  assert.throws(() => pool.get(true),new Error('ChimpMaterialPool disposed'));
+  assert.equal(creations,1);
 });
 
 async function verifyPortrait(
@@ -395,11 +436,16 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   let serial = 1, epoch = 1;
   const events: string[] = [];
   let active = first;
+  let reuseDepth = false;
   const record = (object: T.Object3D) => {
     if (object === scene) {
       assert.equal(gpu.getRenderTarget(),target);
       assert.equal(gpu.getMRT(),sceneMRT);
-      if (gpu.opaque && !gpu.transparent) events.push('opaque');
+      if (gpu.opaque && !gpu.transparent) {
+        assert.equal(gpu.autoClearColor,true);
+        assert.equal(gpu.autoClearDepth,!reuseDepth);
+        events.push('opaque');
+      }
       else if (!gpu.opaque && gpu.transparent) {
         assert.equal(gpu.autoClear,false);
         assert.equal(gpu.autoClearColor,false);
@@ -416,7 +462,7 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   };
   gpu.render = record;
   passes.mount(active,epoch);
-  function draw(camera: T.Camera, smooth: boolean, cut = false, shown = true) {
+  function draw(camera: T.Camera, smooth: boolean, cut = false, shown = true, loadDepth = false) {
     assert.ok(passes.setTier(smooth));
     Object.assign(frame,{ serial:serial++,win:active,epoch,camera,smooth,cut,elapsed:serial/60,width:64,height:40,
       focusX:0,focusZ:0 });
@@ -425,12 +471,17 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
     passes.begin(frame,loads);
     passes.compute(gpu,frame,poses);
     events.length = 0;
+    // Match the caller's clear flags when the Slice 3 prepass populated scene depth.
+    reuseDepth = loadDepth;
+    gpu.autoClearDepth = !reuseDepth;
     assert.ok(passes.renderWave3(gpu,frame,target,shown));
     assert.equal(gpu.getRenderTarget(),target);
     assert.equal(gpu.getMRT(),sceneMRT);
     assert.equal(gpu.opaque,true);
     assert.equal(gpu.transparent,true);
     assert.equal(gpu.autoClear,true);
+    assert.equal(gpu.autoClearDepth,!reuseDepth);
+    gpu.autoClearDepth = true;
     assert.equal(gpu.getRenderObjectFunction(),null);
     ledger.submit(frame.serial);
     passes.finish(frame.serial);
@@ -440,14 +491,19 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   assert.deepEqual(draw(perspective,false,true),['forward']);
   const atlases: T.Texture[] = [];
   for (const smooth of [false,true]) {
-    assert.deepEqual(draw(perspective,smooth),
+    assert.deepEqual(draw(perspective,smooth,false,true,!smooth),
       smooth ? ['opaque','stream-opaque-snapshot','transparent'] : ['opaque','stream-opaque-snapshot','stream-ssr','transparent']);
     checkShader(t,`captured-water-${smooth}`,buildForward(sb,active.water.mesh,scene,perspective),smooth ? 5 : 6);
-    for (const name of ['ground','rocks','crown-impostors']) {
+    for (const name of ['ground','rocks','crowns-0','shrubs','crown-impostors']) {
       const object = scene.getObjectByName(name);
       assert.ok(object instanceof T.Mesh,name);
       const shader = buildForward(sb,object,scene,perspective);
       checkShader(t,`${name}-${smooth}`,shader,smooth ? 5 : 6);
+      if (name !== 'rocks') {
+        assert.match(shader.fragment,/\bfn airFast\s*\(/,name);
+        assert.equal([...shader.fragment.matchAll(/\btextureLoad\(\s*vol\s*,/g)].length,2,`${name} fog loads`);
+        t.diagnostic(`${name}-${smooth} fog loads 2`);
+      }
       if (name === 'crown-impostors') {
         assert.ok(shader.shAtlas,'crown shading reads the live tier atlas');
         atlases.push(shader.shAtlas);
@@ -568,4 +624,130 @@ test('mounted C1 cache redraws when wood starts and stops bending, and reuses ca
   assert.deepEqual(c1(.2),[staticRocks,restore,movingWood]);
   assert.deepEqual(c1(.3),[restore,movingWood]);
   assert.deepEqual(c1(0),[staticWood,staticRocks,restore]);
+});
+
+test('one crown rejects 393,351 B and fits exactly at 393,352 B through Three r186', async t => {
+  const three = dirname(dirname(createRequire(import.meta.url).resolve('three')));
+  async function loadRendererClass(name: string) {
+    const module = await import(pathToFileURL(join(three,'src/renderers/common',name + '.js')).href) as {
+      default: new (...args: unknown[]) => unknown;
+    };
+    return module.default;
+  }
+  const [RenderObjects,Geometries,Attributes] = await Promise.all(
+    ['RenderObjects','Geometries','Attributes'].map(loadRendererClass),
+  );
+  // Supply WebGPU constants and device allocation only. The backend still uses WebGPUAttributeUtils.
+  for (const [name,value] of Object.entries({
+    GPUBufferUsage: { COPY_SRC:4,COPY_DST:8,INDEX:16,VERTEX:32 },
+    GPUTextureUsage: { COPY_SRC:1,COPY_DST:2,TEXTURE_BINDING:4,STORAGE_BINDING:8,RENDER_ATTACHMENT:16 },
+  })) {
+    if (Reflect.has(globalThis,name)) continue;
+    Reflect.set(globalThis,name,value);
+    t.after(() => { Reflect.deleteProperty(globalThis,name); });
+  }
+  const f = environmentFixture(createWorld(48));
+  const window = f.window(), camera = configureCamera(new T.PerspectiveCamera());
+  camera.position.set(0,0,90);
+  camera.updateMatrixWorld();
+  const occ = createOccluderTable(1,1);
+  const slot = addObject(occ,OBJ_TREE,1,2,3,1,16,3,1,[1,11,3,4]);
+  const crownParent = new T.Group();
+  const win: EnvWindow = { ...window,occ,vegetation:{ ...window.vegetation,canopy:crownParent,
+    trunkObj:Int32Array.of(slot), windAnchor:() => [1,2,3,14] } };
+  const frame = createEnvFrame(win,createEnvState(),camera);
+  f.scene.add(crownParent);
+  t.after(() => f.owner.dispose());
+
+  const exactBytes = 393_352, row = 'env:w3:crowns:1';
+  for (const cap of [exactBytes - 1,exactBytes]) {
+    const ledger = createGpuLedger(cap), shortfalls: number[] = [];
+    ledger.onShortfall((name,bytes) => { assert.equal(name,row); shortfalls.push(bytes); });
+    const canopy = createWave3Canopy(ledger,f.passes.light,f.u,() => false);
+    const sb = createShaderBuilder();
+    const backend = sb.renderer.backend as T.WebGPUBackend & {
+      createTexture(texture: T.DataArrayTexture, options: { width: number; height: number; depth: number }): void;
+      destroyTexture(texture: T.DataArrayTexture): void;
+    };
+    const buffers: number[] = [], textures: number[] = [];
+    let destroyedBuffers = 0, destroyedTextures = 0;
+    const device = Object.assign({},Reflect.get(backend,'device'),{
+      createBuffer({size}: GPUBufferDescriptor) {
+        buffers.push(size);
+        return { size,getMappedRange:() => new ArrayBuffer(size),unmap() {},destroy() { destroyedBuffers++; } };
+      },
+      createTexture(desc: GPUTextureDescriptor) {
+        textures.push(textureDescriptorBytes(desc));
+        return { destroy() { destroyedTextures++; } };
+      },
+    }) as GPUDevice;
+    Object.assign(backend,{ device });
+    const tap = tapDevice(device,ledger,backend);
+    try {
+      canopy.mount(win,1);
+      canopy.update(frame,true);
+      const mesh = crownParent.getObjectByName('crown-impostors');
+      if (cap < exactBytes) {
+        assert.equal(mesh,undefined);
+        assert.deepEqual(shortfalls,[exactBytes]);
+        assert.equal(ledger.rows().size,0);
+        assert.equal(ledger.used(),0);
+        assert.equal(ledger.live(),0);
+        assert.deepEqual([buffers.length,textures.length],[0,0]);
+        continue;
+      }
+      assert.ok(mesh instanceof T.Mesh && mesh.geometry instanceof T.InstancedBufferGeometry);
+      assert.equal(mesh.geometry.instanceCount,1);
+      assert.equal(ledger.rows().get(row),exactBytes);
+      const index = mesh.geometry.getIndex();
+      assert.ok(index?.array instanceof Uint16Array);
+      const shader = buildForward(sb,mesh,f.scene,camera);
+      const info = sb.renderer.info;
+      const attrs = new Attributes(backend,info);
+      const geometries = new Geometries(attrs,info) as { updateForRender(object: unknown): void };
+      const nodes = {
+        getCacheKey:() => 1, getForRender:() => ({ nodeAttributes:shader.builder.getAttributesArray() }),
+        delete() {},
+      };
+      const renderObjects = new RenderObjects(sb.renderer,nodes,geometries,{ delete() {} },{ deleteForRender() {} },info) as {
+        get(...args: unknown[]): unknown;
+        dispose(): void;
+      };
+      try {
+        const object = renderObjects.get(mesh,mesh.material,f.scene,camera,{}, { id:1 },null);
+        geometries.updateForRender(object);
+        const maps = [...new Set(shader.textures)].filter((texture): texture is T.DataArrayTexture =>
+          texture instanceof T.DataArrayTexture && ledger.rowOf(texture)?.name === row);
+        assert.equal(maps.length,2);
+        for (const map of maps) {
+          const { width,height,depth } = map.image;
+          backend.createTexture(map,{ width,height,depth });
+          map.addEventListener('dispose',() => backend.destroyTexture(map));
+        }
+        assert.ok(index.array instanceof Uint32Array);
+        assert.deepEqual(buffers,[48,16,16,16,16,24]);
+        assert.deepEqual(textures,[196_608,196_608]);
+        assert.deepEqual(shortfalls,[]);
+        assert.equal(ledger.used(),exactBytes);
+        assert.equal(ledger.live(),exactBytes);
+        ledger.submit(1);
+        canopy.dispose();
+        assert.equal(mesh.parent,null);
+        assert.deepEqual([destroyedBuffers,destroyedTextures],[6,2]);
+        assert.equal(ledger.pending(),exactBytes);
+        ledger.retire(1);
+        assert.equal(ledger.rows().size,0);
+        assert.equal(ledger.used(),0);
+        assert.equal(ledger.live(),0);
+        assert.equal(ledger.pending(),0);
+      } finally {
+        canopy.dispose();
+        renderObjects.dispose();
+      }
+    } finally {
+      canopy.dispose();
+      tap.dispose();
+      sb.dispose();
+    }
+  }
 });
