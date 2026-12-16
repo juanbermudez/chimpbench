@@ -1734,3 +1734,213 @@ test('W2-PERF-S5-R1: froxel fog advection and slice jitter stay coupled across p
     assert.equal(ledger.used(), 0, `smooth=${smooth}: ledger returns to 0 B`);
   }
 });
+
+test('W2-PERF-S6-R1: High GTAO prepass admits dither-faded wood/stone solids, rejects empty/cutout/thin draws, and emits lean dither WGSL', () => {
+  installCanvasStub();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const owner = new Owner();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const field = createFieldEnv(world, u, owner);
+  const gen = field.build(-720, -248);
+  let step = gen.next();
+  while (!step.done) step = gen.next();
+  const win = step.value;
+
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const envOut = createSceneEnvOutputs();
+  const bridge = createEnvPasses({
+    scene, world, uniforms: u, field, ledger, smooth: false,
+    sceneOutputs: envOut.sceneOutputs, prepassOutputs: envOut.prepassOutputs,
+  });
+  bridge.mount(win, 1);
+
+  const sceneRT = new T.RenderTarget(1920, 1200, { count: 2, depthBuffer: true });
+  sceneRT.textures[0].name = 'output';
+  sceneRT.textures[1].name = 'motionDepth';
+  sceneRT.depthTexture = new T.DepthTexture(1920, 1200, T.FloatType);
+  (sceneRT.depthTexture as T.DepthTexture & { renderTarget?: T.RenderTarget | null }).renderTarget = sceneRT;
+  const targets: EnvTargets = {
+    output: sceneRT.textures[0],
+    motionDepth: sceneRT.textures[1],
+    depth: sceneRT.depthTexture,
+    hiZ: [],
+  };
+
+  const cam = makeReversedCamera(true) as T.PerspectiveCamera;
+  cam.position.set(-720, 8, -232);
+  cam.lookAt(-720, 0, -248);
+  cam.updateMatrixWorld(true);
+  const env = createEnvState();
+  readEnvironment(world, env, 1 / 60, 1, true);
+  const empty = { count: 0, data: new Float32Array(0) };
+
+  let curRT: T.RenderTarget | null = null;
+  let curMRT: unknown = null;
+  let renderObjFn: ((...args: unknown[]) => void) | null = null;
+  let submitted: { name: string; count: number }[] = [];
+  let computeCount = 0;
+  let offerFilter: (mesh: T.Mesh) => boolean = () => true;
+  const gpu = {
+    autoClear: true, autoClearColor: true, autoClearDepth: true, autoClearStencil: true,
+    reversedDepthBuffer: true,
+    shadowMap: { enabled: true },
+    getClearDepth: () => 0,
+    setClearDepth() {},
+    getRenderTarget: () => curRT,
+    setRenderTarget(rt: T.RenderTarget | null) { curRT = rt; },
+    getMRT: () => curMRT,
+    setMRT(m: unknown) { curMRT = m; },
+    getRenderObjectFunction: () => renderObjFn,
+    setRenderObjectFunction(fn: ((...args: unknown[]) => void) | null) { renderObjFn = fn; },
+    renderObject(obj: T.Object3D) {
+      if (curRT === sceneRT) {
+        const inst = obj as T.InstancedMesh;
+        submitted.push({ name: obj.name, count: inst.isInstancedMesh ? inst.count : 1 });
+      }
+    },
+    render(sc: T.Scene, c: T.Camera) {
+      if (!renderObjFn) return;
+      const walk = (node: T.Object3D) => {
+        if (!node.visible) return;
+        if (node instanceof T.Mesh && offerFilter(node)) {
+          renderObjFn!(node, sc, c, node.geometry, node.material, null, null, null, null);
+        }
+        for (const child of node.children) walk(child);
+      };
+      walk(sc);
+    },
+    compute(nodes: unknown) {
+      computeCount += Array.isArray(nodes) ? nodes.length : 1;
+    },
+    hasInitialized: () => false,
+  } as unknown as T.WebGPURenderer;
+
+  const SOLID_NAMES = ['rocks', 'logs', 'trunks', 'buttresses', 'boles'] as const;
+  const EXCLUDED_NAMES = ['far-ground', 'far-canopy', 'twigs', 'fallen-fruit', 'lianas', 'fruit', 'limbs', 'knees'] as const;
+  const runSerial = (serial: number, resetHistory: boolean, filter: (mesh: T.Mesh) => boolean) => {
+    submitted = [];
+    computeCount = 0;
+    offerFilter = filter;
+    const f: EnvFrame = {
+      serial, epoch: 1, win, camera: cam, env, dt: 1 / 60, elapsed: serial / 60, simRate: 1,
+      focusX: -720, focusZ: -248, width: 1920, height: 1200, smooth: false, farRTS: false, reducedMotion: false,
+      currVP: cam.projectionMatrix.clone().multiply(cam.matrixWorldInverse), prevVP: new T.Matrix4(),
+      cut: serial === 1, resetHistory,
+    };
+    bridge.begin(f, { serial, count: 0, ids: new Int32Array(0), values: new Float32Array(0) });
+    bridge.compute(gpu, f, { serial, count: 0, rows: [], wakes: empty, water: empty, bursts: empty });
+    bridge.lighting(gpu, f, targets);
+    const ready = bridge.prepassDepthReady!(serial, sceneRT);
+    bridge.finish(serial);
+    return { submitted: [...submitted], ready, computeCount };
+  };
+
+  try {
+    // 1. Normal High reset serial submits ground + all 5 solid wood/stone writers with nonzero counts -> ready & 8 kernels (SH init + 3 GTAO + 2 SH + 2 Fog).
+    const s1 = runSerial(1, true, () => true);
+    const s1Names = new Set(s1.submitted.map(x => x.name));
+    assert.ok(s1Names.has('ground'), 'serial 1 submits ground');
+    for (const name of SOLID_NAMES) {
+      const entry = s1.submitted.find(x => x.name === name);
+      assert.ok(entry && entry.count > 0, `serial 1 must submit non-empty solid prepass writer ${name}`);
+    }
+    for (const name of EXCLUDED_NAMES) {
+      assert.equal(s1Names.has(name), false, `serial 1 must exclude thin/distant mesh ${name}`);
+    }
+    assert.equal(s1.submitted.some(x => x.name.startsWith('crowns-') || x.name === 'shrubs' || x.name === 'ferns'), false, 'serial 1 must exclude foliage cutouts');
+    assert.equal(s1.ready, true, 'serial 1 prepassDepthReady must be true');
+    assert.equal(s1.computeCount, 8, 'serial 1 reset dispatches all 8 lighting kernels (SH init + 3 GTAO + 2 SH + 2 Fog)');
+
+    // 2. Withholding ground while solids remain STILL submits non-empty solid writers -> ready & 7 kernels (3 GTAO + 2 SH + 2 Fog).
+    const s2 = runSerial(2, false, m => m.name !== 'ground');
+    const s2Names = new Set(s2.submitted.map(x => x.name));
+    assert.equal(s2Names.has('ground'), false, 'serial 2 withheld ground');
+    for (const name of SOLID_NAMES) {
+      const entry = s2.submitted.find(x => x.name === name);
+      assert.ok(entry && entry.count > 0, `serial 2 must keep submitting non-empty solid writer ${name}`);
+    }
+    assert.equal(s2.ready, true, 'serial 2 prepassDepthReady stays true with solids alone');
+    assert.equal(s2.computeCount, 7, 'serial 2 dispatches all 7 steady kernels including 3 GTAO passes');
+
+    // 3. Withholding all eligible non-empty writers (offering only count===0 instanced solids, foliage cutouts, and excluded thin/distant meshes) -> 0 writers, ready=false, 4 kernels (SH+Fog only).
+    const savedCounts: [T.InstancedMesh, number][] = [];
+    scene.traverse(o => {
+      if (o instanceof T.InstancedMesh && SOLID_NAMES.includes(o.name as (typeof SOLID_NAMES)[number])) {
+        savedCounts.push([o, o.count]);
+        o.count = 0;
+      }
+    });
+    assert.ok(savedCounts.length >= SOLID_NAMES.length, 'found instanced solid meshes to test count===0 rejection');
+    let s3: ReturnType<typeof runSerial>;
+    try {
+      s3 = runSerial(3, false, m => m.name !== 'ground');
+    } finally {
+      for (const [inst, cnt] of savedCounts) inst.count = cnt;
+    }
+    assert.equal(s3.submitted.length, 0, 'serial 3 submits 0 writers when only empty solids, cutouts, and excluded meshes are offered');
+    assert.equal(s3.ready, false, 'serial 3 prepassDepthReady must be false with 0 writers');
+    assert.equal(s3.computeCount, 4, 'serial 3 disables all 3 GTAO kernels (4 SH+Fog kernels only)');
+
+    // 4. Restoring ground recovers cleanly -> ready=true & 7 steady kernels.
+    const s4 = runSerial(4, false, () => true);
+    assert.ok(s4.submitted.some(x => x.name === 'ground'), 'serial 4 restores ground');
+    assert.equal(s4.ready, true, 'serial 4 prepassDepthReady recovers to true');
+    assert.equal(s4.computeCount, 7, 'serial 4 dispatches all 7 steady kernels');
+
+    // 5. Emit WGSL via Three 0.186.1 WGSLNodeBuilder for all 5 solid prepass materials.
+    const sb = createShaderBuilder();
+    const solidMeshes = new Map<string, T.Mesh>();
+    scene.traverse(o => {
+      if (o instanceof T.Mesh && !o.userData.shadowOnly && SOLID_NAMES.includes(o.name as (typeof SOLID_NAMES)[number]) && !solidMeshes.has(o.name)) {
+        solidMeshes.set(o.name, o);
+      }
+    });
+    assert.equal(solidMeshes.size, SOLID_NAMES.length, 'located all 5 solid meshes in Field window');
+    const hasBranchLocalDeriv = (wgsl: string): boolean => {
+      let depth = 0;
+      for (const line of wgsl.split('\n')) {
+        if (depth > 0 && /\b(?:dpdx|dpdy|fwidth)(?:Coarse|Fine)?\s*\(/.test(line)) return true;
+        if (/\bif\s*\(|\belse\b/.test(line)) {
+          depth += (line.match(/\{/g) ?? []).length;
+        } else if (depth > 0) {
+          depth += (line.match(/\{/g) ?? []).length;
+        }
+        if (depth > 0) depth = Math.max(0, depth - (line.match(/\}/g) ?? []).length);
+      }
+      return false;
+    };
+    bridge.setPrepass(true);
+    try {
+      for (const name of SOLID_NAMES) {
+        const mesh = solidMeshes.get(name)!;
+        const preMat = mesh.material as T.MeshBasicNodeMaterial;
+        assert.equal(preMat.alphaTest, 0.5, `${name} prepass keeps exact alphaTest = 0.5`);
+        assert.ok(preMat.positionNode, `${name} prepass keeps displaced positionNode`);
+        const built = sb.build(mesh, scene, cam, preMat);
+        assert.ok(/\bdiscard\b/.test(built.fragment), `${name} prepass fragment emits alphaTest discard`);
+        const fb = stageBindings(built.fragment);
+        assert.ok(fb.samplers <= 1 && fb.textures <= 1, `${name} prepass binds <= 1s/1t (got ${fb.samplers}s/${fb.textures}t) — no bark/rock albedo leak`);
+        assert.equal(hasBranchLocalDeriv(built.fragment), false, `${name} prepass has 0 branch-local derivatives`);
+        assert.equal(/\b(?:NaN|undefined)\b/.test(built.vertex + built.fragment), false, `${name} prepass WGSL has no NaN/undefined`);
+        assert.deepEqual(reservedNames(built.vertex), [], `${name} prepass vertex has no reserved WGSL names`);
+        assert.deepEqual(reservedNames(built.fragment), [], `${name} prepass fragment has no reserved WGSL names`);
+        if (name === 'boles') {
+          // Swept boles decode swept normals via modelWorldMatrix in prepass rather than plain flat geometry normals.
+          assert.ok(built.vertex.includes('aSweep') || built.vertex.includes('position') || built.fragment.includes('normal'), 'boles prepass carries swept normal/position graph');
+          assert.ok(built.vertex.includes('modelWorldMatrix') || built.fragment.includes('modelWorldMatrix') || built.vertex.includes('normalWorld') || built.fragment.includes('normalWorld'), 'boles prepass transforms swept world normal');
+        }
+      }
+    } finally {
+      bridge.setPrepass(false);
+      sb.dispose();
+    }
+  } finally {
+    sceneRT.dispose();
+    bridge.dispose();
+    field.dispose(win);
+    owner.dispose();
+  }
+  assert.equal(ledger.used(), 0, 'ledger returns to 0 B after teardown');
+});

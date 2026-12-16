@@ -87,7 +87,7 @@ import {
   FroxelFog, froxelBytes,
   type FogFrame, type FogSiteNodes,
 } from './froxel-fog';
-import { EnvHistory, createSurfaceMaterialPool, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type EnvLightContext, type SceneOutputs, type V3 } from './tsl-env';
+import { EnvHistory, createSurfaceMaterialPool, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, solidPrepassOpacity, surfaceMaterial, surfaceNormals, type EnvLightContext, type SceneOutputs, type V3 } from './tsl-env';
 import { bindWaterSteps, type WaterSync } from './tsl-water';
 import type { GpuLedger } from './ledger';
 import { bindWave3ShoreProbe, createWave3Canopy, createWave3Water, createWoodShadowRouting } from './w3-scene-wiring';
@@ -811,6 +811,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   ) => {
     if (!prepassMaterials.has(material) || object.userData.shadowOnly || object === sky.visible) return;
     if (!cam.layers.test(object.layers)) return;
+    if ((object as T.InstancedMesh).isInstancedMesh && (object as T.InstancedMesh).count <= 0) return;
     if (typeof activeRenderGpu?.renderObject !== 'function') return;
     activeRenderGpu.renderObject(object, sc, cam, geometry, material, group, lightsNode, clippingContext, passId);
     prepassWritersSubmitted++;
@@ -1251,10 +1252,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (!(o instanceof T.Mesh) || o.userData.shadowOnly) return;
       const color = o.material;
       if (!(color instanceof T.MeshStandardNodeMaterial) || color.transparent) return;
-      const alphaCutout = color.alphaTest > 0 || !!color.alphaTestNode;
+      const solidFade = solidPrepassOpacity.get(color);
+      const alphaCutout = !solidFade && (color.alphaTest > 0 || !!color.alphaTestNode);
       const pre = resources.own(new T.MeshBasicNodeMaterial({
         side: color.side, vertexColors: alphaCutout ? color.vertexColors : false,
-        alphaTest: alphaCutout ? color.alphaTest : 0, opacity: alphaCutout ? color.opacity : 1,
+        alphaTest: (alphaCutout || solidFade) ? color.alphaTest : 0, opacity: alphaCutout ? color.opacity : 1,
         fog: false, toneMapped: false,
       }));
       pre.positionNode = color.positionNode;
@@ -1262,6 +1264,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         pre.colorNode = color.colorNode;
         pre.alphaTestNode = color.alphaTestNode;
         pre.opacityNode = color.opacityNode;
+      } else if (solidFade) {
+        pre.colorNode = vec4(0, 0, 0, solidFade);
+        pre.alphaTestNode = color.alphaTestNode;
       } else {
         pre.colorNode = vec4(0, 0, 0, 1);
       }
@@ -1276,7 +1281,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       pre.mrtNode = typeof (rawMrt as { merge?: unknown })?.merge === 'function'
         ? basePrepassOut.merge(rawMrt)
         : rawMrt;
-      // Half-res GTAO needs solid near/mid opaque geometry only; skip alpha-tested cutouts and thin/distant meshes.
+      // Half-res GTAO needs solid near/mid opaque geometry only; skip foliage cutouts and thin/distant meshes.
       const skipPrepass = alphaCutout || o.name === 'far-ground' || o.name === 'far-canopy' || o.name === 'twigs' || o.name === 'fallen-fruit' || o.name === 'lianas' || o.name === 'fruit' || o.name === 'limbs' || o.name === 'knees';
       if (!skipPrepass) prepassMaterials.add(pre);
       passes.push({mesh:o,color,pre});
