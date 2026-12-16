@@ -451,7 +451,7 @@ ${tiled ? `var<workgroup> tile: array<vec4f, ${TILE[0] * TILE[1]}>;` : ''}
 // What an internal pixel's 3×3 neighbourhood says: the colour box history is clipped to, the motion to follow, how
 // far to trust history, and whether there is any to trust. t is where the pixel lies in its group's tile; the
 // raster kinds have no tile and read the scene.
-struct Hood { mean: vec3f, span: vec3f, nearest: vec3f, motion: vec2f, reactive: f32, keep: bool }
+struct Hood { lo: vec3f, hi: vec3f, nearest: vec3f, motion: vec2f, reactive: f32, keep: bool }
 fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   let size = frame.inSize;
   let limit = vec2i(size) - 1;
@@ -476,8 +476,10 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   let own = textureLoad(motionTex, ip, 0);
   h.motion = m.xy;
   h.reactive = clamp(max(m.w, own.w), 0.0, 1.0);
-  h.mean = sum / 9.0;
-  h.span = ${f(CLIP_GAMMA)} * sqrt(max(squares / 9.0 - h.mean * h.mean, vec3f(0.0)));
+  let mean = sum * ${f(1 / 9)};
+  let span = ${f(CLIP_GAMMA)} * sqrt(max(squares * ${f(1 / 9)} - mean * mean, vec3f(0.0)));
+  h.lo = mean - span;
+  h.hi = mean + span;
   let predicted = select(m.z, ${f(SKY_Z)}, best <= 0.0);
   // The depth that was at the reprojected point last frame: the closest match of the four texels around it.
   let old = (vec2f(ip) + 0.5 - frame.jitter.xy) / size - m.xy;
@@ -493,20 +495,22 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
 // at: centre of an output pixel, in output pixels. ip: the internal pixel its sample point lies in. history: last
 // frame's picture where this pixel was then (at / outSize - h.motion); not looked at where there is none to trust.
 fn blend(at: vec2f, ip: vec2i, h: Hood, history: vec3f) -> vec3f {
-  let uv = at / frame.outSize;
+  let invOut = 1.0 / frame.outSize;
+  let uv = at * invOut;
   let size = frame.inSize;
+  let invIn = 1.0 / size;
   // Where this output pixel falls in the jittered internal image.
   let p = uv * size + frame.jitter.xy;
   let old = uv - h.motion;
-  let smoothed = textureSampleLevel(colorTex, linearSampler, p / size, 0.0).rgb;
+  let smoothed = textureSampleLevel(colorTex, linearSampler, p * invIn, 0.0).rgb;
   if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) { return smoothed; }
-  let past = clamp(toYCoCg(tone(history)), h.mean - h.span, h.mean + h.span);
+  let past = clamp(toYCoCg(tone(history)), h.lo, h.hi);
   // This frame's sample counts for more the closer it lies to the output pixel's centre.
-  let offset = (p - (vec2f(ip) + 0.5)) * (frame.outSize / size);
+  let offset = (p - (vec2f(ip) + 0.5)) * (frame.outSize * invIn);
   let fresh = min(1.0, frame.flags.w * exp2(${f(-1.4426950408889634 / (2 * SAMPLE_SIGMA * SAMPLE_SIGMA))} * dot(offset, offset)));
   let wPast = (1.0 - fresh) * (1.0 - h.reactive);
   let wNear = fresh * (1.0 - h.reactive);
-  let blended = fromYCoCg(past) * wPast + fromYCoCg(h.nearest) * wNear + tone(smoothed) * (1.0 - wPast - wNear);
+  let blended = fromYCoCg(past * wPast + h.nearest * wNear) + tone(smoothed) * (1.0 - wPast - wNear);
   return max(untone(blended), vec3f(0.0));
 }
 ${entry}`;
@@ -659,8 +663,6 @@ struct Meter { bins: array<u32, ${METER.bins}>, gain: f32, goal: f32, hold: f32,
 @group(0) @binding(4) var<storage, read> meter: Meter;
 ${TRIANGLE_WGSL}
 fn peak(c: vec3f) -> f32 { return max(c.r, max(c.g, c.b)); }
-// The sharpening kernel expects values in 0..1: compress on the way in, expand on the way out.
-fn squash(c: vec3f) -> vec3f { return c / (1.0 + peak(c)); }
 fn sharpLuma(c: vec3f) -> f32 { return c.b * 0.5 + (c.r * 0.5 + c.g); }
 // Contrast-adaptive sharpening (the RCAS half of FidelityFX FSR 1): the strongest lobe that neither clips nor goes
 // negative around the ring, softened where the centre stands out from a flat ring, and blind to what is only the
@@ -671,7 +673,9 @@ fn sharpened(ip: vec2i) -> vec3f {
   let e0 = historyLoad(ip);
   let g0 = historyLoad(ip + vec2i(1, 0));
   let h0 = historyLoad(ip + vec2i(0, 1));
-  let b = squash(b0); let d = squash(d0); let e = squash(e0); let g = squash(g0); let h = squash(h0);
+  let pb0 = peak(b0); let pd0 = peak(d0); let pe0 = peak(e0); let pg0 = peak(g0); let ph0 = peak(h0);
+  let invE = 1.0 / (1.0 + pe0);
+  let b = b0 / (1.0 + pb0); let d = d0 / (1.0 + pd0); let e = e0 * invE; let g = g0 / (1.0 + pg0); let h = h0 / (1.0 + ph0);
   let bL = sharpLuma(b); let dL = sharpLuma(d); let eL = sharpLuma(e); let gL = sharpLuma(g); let hL = sharpLuma(h);
   var nz = 0.25 * (bL + dL + gL + hL) - eL;
   let range = max(max(max(bL, dL), max(eL, gL)), hL) - min(min(min(bL, dL), min(eL, gL)), hL);
@@ -687,20 +691,19 @@ fn sharpened(ip: vec2i) -> vec3f {
   // of the brightest of the five, a channel. What was never resolved is not made sharper. The steps are even in the
   // stored values, not in the squashed ones, so the part taken off is measured there and carried over by the slope
   // of squash at the centre: c / (1 + peak) moves by (dc - squash(c) * dpeak) / (1 + peak).
-  let top = max(max(max(peak(b0), peak(d0)), max(peak(g0), peak(h0))), peak(e0));
+  let top = max(max(max(pb0, pd0), max(pg0, ph0)), pe0);
   let topExp = max(i32((bitcast<u32>(max(top, 1e-30)) >> 23u) & 0xffu) - 126, -15);
   let rounding = frame.highTint.w * bitcast<f32>(u32(topExp + 118) << 23u);
   let unresolved = clamp(e0 - 0.25 * (b0 + d0 + h0 + g0), vec3f(-rounding), vec3f(rounding));
-  let brightest = step(vec3f(peak(e0)), e0);
+  let brightest = step(vec3f(pe0), e0);
   let ofPeak = dot(unresolved, brightest) / max(dot(brightest, vec3f(1.0)), 1.0);
-  let stands = e - 0.25 * (b + d + h + g) - (unresolved - e * ofPeak) / (1.0 + peak(e0));
-  let c = clamp(e - 4.0 * lobe / (4.0 * lobe + 1.0) * stands, vec3f(0.0), vec3f(0.9999));
+  let stands = e - 0.25 * (b + d + h + g) - (unresolved - e * ofPeak) * invE;
+  let l4 = 4.0 * lobe;
+  let c = clamp(e - (l4 / (l4 + 1.0)) * stands, vec3f(0.0), vec3f(0.9999));
   return c / (1.0 - peak(c));
 }
 fn agxContrast(x: vec3f) -> vec3f {
-  let x2 = x * x;
-  let x4 = x2 * x2;
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+  return ((((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - 0.00232);
 }
 // AgX and the Khronos PBR Neutral curve, both as three.js defines them.
 // Pre-multiplied inset * toRec2020 (column-major) saves a full mat3x3f multiply on all 5.18M output pixels.
@@ -713,7 +716,7 @@ fn agx(color: vec3f) -> vec3f {
   let fromRec2020 = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));
   let outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826), vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294), vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
   var c = toAgx * color;
-  c = clamp((log2(max(c, vec3f(1e-10))) + 12.47393) / 16.5, vec3f(0.0), vec3f(1.0));
+  c = clamp((log2(max(c, vec3f(1e-10))) + 12.47393) * ${f(1 / 16.5)}, vec3f(0.0), vec3f(1.0));
   c = outset * agxContrast(c);
   c = pow(max(vec3f(0.0), c), vec3f(2.2));
   return clamp(fromRec2020 * c, vec3f(0.0), vec3f(1.0));
@@ -753,10 +756,14 @@ fn hash(q: vec2f) -> f32 {
     c = mix(vec3f(l), c, frame.lift.w);
     c += frame.shadowTint.rgb * (1.0 - smoothstep(0.0, 0.45, l)) + frame.highTint.rgb * smoothstep(0.45, 1.0, l);
   }
-  c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w;
-  let q = uv - 0.5;
-  c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
-  c += (hash(uv * 1731.0 + fract(frame.flags.z * 7.3) * 97.0) - 0.5) * frame.look.z;
+  if (frame.gamma.w > 0.0) { c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w; }
+  if (frame.look.y > 0.0) {
+    let q = uv - 0.5;
+    c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
+  }
+  if (frame.look.z > 0.0) {
+    c += (hash(uv * 1731.0 + fract(frame.flags.z * 7.3) * 97.0) - 0.5) * frame.look.z;
+  }
   return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)), 1.0);
 }`;
 

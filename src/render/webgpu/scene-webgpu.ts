@@ -891,30 +891,16 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * tier or another quality starts over.
      */
     function steer() { steerSwap(swap!, win.origin, windowOff, rig.target.x, rig.target.z, wantsOrigin, bindingTier(smooth, quality)); }
-    const warmedMaterials = new WeakMap<object, boolean>();
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
-      // Compiles only newly created or tier-invalidated forward materials one leaf per macrotask while detached,
-      // skipping pooled materials already compiled for the active tier.
-      (next, cancelled) => {
-        const tier = smooth;
-        const targets = collectWarmTargets<T.Object3D>([next.terrain.group, next.vegetation.group, next.water.mesh]).filter(leaf => {
-          const mat = (leaf as { material?: unknown }).material;
-          const m = Array.isArray(mat) ? mat[0] : mat;
-          return !m || warmedMaterials.get(m as object) !== tier;
-        });
-        return warmRoots(
-          targets,
-          async leaf => {
-            await renderer!.compileAsync(leaf, rig.camera, scene);
-            const mat = (leaf as { material?: unknown }).material;
-            const m = Array.isArray(mat) ? mat[0] : mat;
-            if (m) warmedMaterials.set(m as object, tier);
-          },
-          cancelled,
-          () => new Promise<void>(resolve => { setTimeout(resolve, 4); }),
-        );
-      },
+      // Warm one leaf per macrotask while detached: pooled non-instanced materials (ground/far-ground/far-canopy/lianas)
+      // hit Three's pipeline cache in <1 ms while still uploading the incoming window's geometry buffers cleanly.
+      (next, cancelled) => warmRoots(
+        collectWarmTargets<T.Object3D>([next.terrain.group, next.vegetation.group, next.water.mesh]),
+        leaf => renderer!.compileAsync(leaf, rig.camera, scene),
+        cancelled,
+        () => new Promise<void>(resolve => { setTimeout(resolve, 4); }),
+      ),
       ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: claimWindow,
         discard: disposeWindow, vacate: vacateWindow, compileHeadroom: real ? 2_500_000 : 0 }) : null;
     swap?.adopt(win);

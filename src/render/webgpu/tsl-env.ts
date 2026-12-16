@@ -746,32 +746,41 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const gain = smoothstep(12,15,p.distance(cameraPosition)).oneMinus().mul(perspective).mul(scalar(u.uLeafGain));
       const baseNF = n, baseRF = rough;
       const leafPack = Fn(() => {
-        const detail = o.leafDetail ? texture(o.leafDetail,coord) : vec4(.5,.5,.5,0);
         if (envLight?.smooth()) {
-          const blendS = gain.mul(detail.a);
-          const rOut = baseRF.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
-          const thinOut = mix(float(1),detail.b.mul(-1.1).add(1.65),blendS);
-          const tintOut = mix(vec3(1),vec3(1.10,1.07,.68),blendS);
-          return mat4(vec4(baseNF, rOut), vec4(tintOut, thinOut), vec4(0), vec4(0));
+          const tintOut = vec3(1).toVar(), thinOut = float(1).toVar();
+          If(gain.greaterThan(0), () => {
+            const detail = o.leafDetail ? texture(o.leafDetail, coord).level(float(0)) : vec4(.5, .5, .5, 0);
+            const blendS = gain.mul(detail.a);
+            thinOut.assign(mix(float(1), detail.b.mul(-1.1).add(1.65), blendS));
+            tintOut.assign(mix(vec3(1), vec3(1.10, 1.07, .68), blendS));
+          });
+          return mat4(vec4(baseNF, baseRF), vec4(tintOut, thinOut), vec4(0), vec4(0));
         }
-        const dx = dFdx(coord), dy = dFdy(coord), det = dx.x.mul(dy.y).sub(dx.y.mul(dy.x));
-        const axis = dFdx(p).mul(dy.y).sub(dFdy(p).mul(dx.y)).mul(det.sign());
-        const tangent = axis.sub(baseNF.mul(baseNF.dot(axis)));
-        const t = tangent.div(tangent.length().max(1e-6));
-        const b = baseNF.cross(t), handed = b.dot(dFdy(p).mul(dx.x).sub(dFdx(p).mul(dy.x))).mul(det.sign()).sign();
-        const blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1,0));
-        const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1,1);
-        const nOut = baseNF.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
-        const rOut = baseRF.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
-        const thinOut = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
-        const tintOut = mix(vec3(1),vec3(1.10,1.07,.68),blend);
-        const beads = texture(u.uNoise.value,coord.mul(12)).b;
-        const half = light.add(view);
-        const h = half.dot(half).greaterThan(1e-12).select(half,nOut.negate()).normalize();
-        const glintOut = h.dot(nOut).max(0).pow(96).mul(smoothstep(.78,.94,beads));
+        const dxLeaf = dFdx(coord).toVar(), dyLeaf = dFdy(coord).toVar();
+        const dxPos = dFdx(p).toVar(), dyPos = dFdy(p).toVar();
+        const nOut = baseNF.toVar(), rOut = baseRF.toVar();
+        const tintOut = vec3(1).toVar(), thinOut = float(1).toVar(), glintOut = float(0).toVar();
+        If(gain.greaterThan(0), () => {
+          const detail = o.leafDetail ? texture(o.leafDetail, coord).grad(dxLeaf, dyLeaf) : vec4(.5, .5, .5, 0);
+          const det = dxLeaf.x.mul(dyLeaf.y).sub(dxLeaf.y.mul(dyLeaf.x));
+          const axis = dxPos.mul(dyLeaf.y).sub(dyPos.mul(dxLeaf.y)).mul(det.sign());
+          const tangent = axis.sub(baseNF.mul(baseNF.dot(axis)));
+          const t = tangent.div(tangent.length().max(1e-6));
+          const b = baseNF.cross(t), handed = b.dot(dyPos.mul(dxLeaf.x).sub(dxPos.mul(dyLeaf.x))).mul(det.sign()).sign();
+          const blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1, 0));
+          const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1, 1);
+          nOut.assign(baseNF.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize());
+          rOut.assign(baseRF.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA))));
+          thinOut.assign(mix(float(1), detail.b.mul(-1.1).add(1.65), blend));
+          tintOut.assign(mix(vec3(1), vec3(1.10, 1.07, .68), blend));
+          const beads = texture(u.uNoise.value, coord.mul(12)).level(float(0)).b;
+          const half = light.add(view);
+          const h = half.dot(half).greaterThan(1e-12).select(half, nOut.negate()).normalize();
+          glintOut.assign(h.dot(nOut).max(0).pow(96).mul(smoothstep(.78, .94, beads)));
+        });
         return mat4(vec4(nOut, rOut), vec4(tintOut, thinOut), vec4(glintOut, 0, 0, 0), vec4(0));
       })();
-      const row0 = leafPack.mul(vec4(1,0,0,0)), row1 = leafPack.mul(vec4(0,1,0,0)), row2 = leafPack.mul(vec4(0,0,1,0));
+      const row0 = leafPack.mul(vec4(1, 0, 0, 0)), row1 = leafPack.mul(vec4(0, 1, 0, 0)), row2 = leafPack.mul(vec4(0, 0, 1, 0));
       n = row0.xyz; rough = row0.w;
       const wrap = light.dot(n).mul(.5).add(.5).clamp().mul(.12);
       const back = light.dot(view).negate().max(0).pow(3).mul(.9);
@@ -898,11 +907,15 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   n = tslSafeSurfaceNormal(n, surfaceNormal);
   // MIT geometric specular AA (Toksvig / Kaplanyan, capped at SPECULAR_AA_MOST = 0.18).
   // Assigned to roughnessNode so all screen-space derivatives (dFdx/dFdy/fwidth) hoist before setupLighting branches.
+  const fastFoliage = !!(o.foliage && envLight && history.strategy);
   if (u.uBiome.effects.specularAA) {
     const rawR = rough;
-    rough = o.foliage && envLight
-      ? Fn(() => (envLight.smooth() ? rawR : tslSpecularAA(n, rawR, positionView.z, surfaceNormal)))()
-      : tslSpecularAA(n, rawR, positionView.z, surfaceNormal);
+    // Env foliage with strategy lighting bypasses lit(builder) and never consumes roughnessNode.
+    rough = fastFoliage
+      ? rawR
+      : o.foliage && envLight
+        ? Fn(() => (envLight.smooth() ? rawR : tslSpecularAA(n, rawR, positionView.z, surfaceNormal)))()
+        : tslSpecularAA(n, rawR, positionView.z, surfaceNormal);
   }
   if (outputs) {
     const edge = opacity.sub(threshold).abs().lessThan(.14);
@@ -1009,7 +1022,82 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   return m;
 }
 
-export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs) {
+export interface SurfaceMaterialPool {
+  readonly owner: Owner;
+  readonly u: SharedUniforms;
+  get(src: T.MeshStandardMaterial, key: string): T.MeshStandardNodeMaterial | undefined;
+  set(src: T.MeshStandardMaterial, key: string, mat: T.MeshStandardNodeMaterial): void;
+  resetSeeds(): void;
+  invalidate(): void;
+  clear(): void;
+  readonly size: number;
+}
+
+/**
+ * Long-lived pool of converted non-instanced surface materials (ground, far-ground, far-canopy, lianas)
+ * keyed by source material identity and geometry attribute signature. Pooled materials bind dedicated
+ * dynamic `windowBinding` nodes backed by the long-lived 1x1 seed textures (isolated from `sh`/`fog`'s
+ * `u` bindings so `NodeBuilderState.bindings` bakes the 1x1 seed, never a transient window texture).
+ */
+export function createSurfaceMaterialPool(owner: Owner, u: SharedUniforms): SurfaceMaterialPool {
+  const entries = new Map<T.MeshStandardMaterial, Map<string, T.MeshStandardNodeMaterial>>();
+  const all: T.MeshStandardNodeMaterial[] = [];
+  const heightNode = bindings.get(u.uHeight);
+  const groundNode = bindings.get(u.uGround);
+  const heightSeed = heightNode?.value ?? u.uHeight.value;
+  const groundSeed = groundNode?.value ?? u.uGround.value;
+  const patchSeedOnBuild = (node: ReturnType<typeof windowBinding> | undefined, seed: T.Texture) => {
+    if (!node) return;
+    const raw = ((node as unknown as { node?: T.TextureNode }).node ?? node) as T.TextureNode & { __seedPatched?: boolean };
+    if (raw.__seedPatched) return;
+    raw.__seedPatched = true;
+    const origSetup = raw.setup.bind(raw);
+    raw.setup = (builder) => {
+      // Ensure every NodeBuilder.build() bakes the long-lived 1x1 seed texture into
+      // NodeBuilderState.bindings so later windows cloning bind groups never revive a disposed window map.
+      raw.value = seed;
+      return origSetup(builder);
+    };
+  };
+  patchSeedOnBuild(heightNode, heightSeed);
+  patchSeedOnBuild(groundNode, groundSeed);
+  const resetSeeds = () => {
+    if (heightNode) heightNode.value = heightSeed;
+    if (groundNode) groundNode.value = groundSeed;
+  };
+  return {
+    owner,
+    u,
+    get(src, key) { return entries.get(src)?.get(key); },
+    set(src, key, mat) {
+      let bucket = entries.get(src);
+      if (!bucket) entries.set(src, bucket = new Map());
+      if (!bucket.has(key)) all.push(mat);
+      bucket.set(key, mat);
+    },
+    resetSeeds,
+    invalidate() {
+      resetSeeds();
+      for (let i = 0; i < all.length; i++) all[i].needsUpdate = true;
+    },
+    clear() {
+      resetSeeds();
+      entries.clear();
+      all.length = 0;
+    },
+    get size() { return all.length; },
+  };
+}
+
+function surfacePoolKey(mesh: T.Mesh, hasOutputs: boolean): string | null {
+  if (mesh.userData.shadowOnly) return null;
+  if ((mesh as T.InstancedMesh).isInstancedMesh) return null;
+  if (sweepDescriptor(mesh.geometry)) return null;
+  const g = mesh.geometry;
+  return `${hasOutputs ? 1 : 0}:${g.hasAttribute('aObj') ? 1 : 0}:${g.hasAttribute('aCrown') ? 1 : 0}:${g.hasAttribute('aBarkUv') ? 1 : 0}:${g.hasAttribute('color') ? 1 : 0}`;
+}
+
+export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs, pool?: SurfaceMaterialPool) {
   const meshes: T.Mesh[] = [];
   const originals = new Map<T.Mesh, T.MeshStandardMaterial>();
   for (const group of [win.terrain.group,win.vegetation.group]) group.traverse(obj => {
@@ -1024,7 +1112,19 @@ export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: Env
       obj.layers.set(1);
       obj.onBeforeRender = obj.onAfterRender = () => {};
     }
-    obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
+    const key = pool ? surfacePoolKey(obj, !!outputs) : null;
+    if (pool && key !== null) {
+      const cached = pool.get(src, key);
+      if (cached) {
+        obj.material = cached;
+      } else {
+        const built = yield* surfaceSteps(obj,src,pool.u,history,pool.owner,outputs);
+        pool.set(src, key, built);
+        obj.material = built;
+      }
+    } else {
+      obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
+    }
     yield;
   }
 }

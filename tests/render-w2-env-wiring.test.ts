@@ -1265,3 +1265,84 @@ test('W2-PERF S3 R1: prepassDepthReady invalidates on depth replacement, resize,
   bridge.dispose();
   owner.dispose();
 });
+
+test('W2-PERF-S5: non-instanced Field surface materials pool across swaps with live uGround/uHeight rebinding, tier invalidation and 0 B teardown', () => {
+  installCanvasStub();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const owner = new Owner();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const field = createFieldEnv(world, u, owner);
+  const buildWin = (x: number, z: number): EnvWindow => {
+    const gen = field.build(x, z);
+    let step = gen.next();
+    while (!step.done) step = gen.next();
+    return step.value;
+  };
+
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const envOut = createSceneEnvOutputs();
+  const bridge = createEnvPasses({
+    scene, world, uniforms: u, field, ledger, smooth: false,
+    sceneOutputs: envOut.sceneOutputs, prepassOutputs: envOut.prepassOutputs,
+  });
+
+  const win1 = buildWin(0, 0);
+  const win2 = buildWin(3850, 0);
+  bridge.mount(win1, 1);
+
+  const findMesh = (win: EnvWindow, name: string): T.Mesh => {
+    let found: T.Mesh | null = null;
+    for (const grp of [win.terrain.group, win.vegetation.group]) {
+      grp.traverse(o => { if (o instanceof T.Mesh && o.name === name) found = o; });
+    }
+    assert.ok(found, `expected mesh ${name}`);
+    return found;
+  };
+
+  const g1 = findMesh(win1, 'ground');
+  const fg1 = findMesh(win1, 'far-ground');
+  const fc1 = findMesh(win1, 'far-canopy');
+  const rocks1 = findMesh(win1, 'rocks');
+  assert.equal(g1.material, fg1.material, 'ground and far-ground share pooled MeshStandardNodeMaterial on window 1');
+  assert.equal(u.uGround.value, win1.terrain.groundTexture, 'uGround bound to window 1');
+  assert.equal(u.uHeight.value, win1.terrain.heightTexture, 'uHeight bound to window 1');
+
+  // Prepare and mount window 2: non-instanced shared materials reuse exact identities; instanced meshes stay per-window.
+  bridge.prepare(win2);
+  const g2 = findMesh(win2, 'ground');
+  const fg2 = findMesh(win2, 'far-ground');
+  const fc2 = findMesh(win2, 'far-canopy');
+  const rocks2 = findMesh(win2, 'rocks');
+  assert.equal(g2.material, g1.material, 'ground reuses exact pooled material across Field swap');
+  assert.equal(fg2.material, fg1.material, 'far-ground reuses exact pooled material across Field swap');
+  assert.equal(fc2.material, fc1.material, 'far-canopy reuses exact pooled material across Field swap');
+  assert.notEqual(rocks2.material, rocks1.material, 'instanced meshes keep per-window materials (instanceMatrix storage safety)');
+
+  // Mount win2 and dispose win1: pooled materials remain live and read win2 terrain textures via shared dynamic bindings.
+  const pooledMat = g2.material as T.MeshStandardNodeMaterial;
+  let disposedPooled = false;
+  pooledMat.addEventListener('dispose', () => { disposedPooled = true; });
+  bridge.mount(win2, 2);
+  win1.owner.dispose();
+  assert.equal(disposedPooled, false, 'disposing outgoing window must not dispose pooled material');
+  assert.equal(u.uGround.value, win2.terrain.groundTexture, 'uGround dynamically rebound to window 2 after win1 disposal');
+  assert.equal(u.uHeight.value, win2.terrain.heightTexture, 'uHeight dynamically rebound to window 2 after win1 disposal');
+
+  // Tier transitions invalidate pooled materials cleanly.
+  const verBefore = pooledMat.version;
+  assert.equal(bridge.setTier(true), true, 'switch to Smooth tier');
+  assert.ok(pooledMat.version > verBefore, 'tier switch to Smooth invalidates pooled material');
+  const verSmooth = pooledMat.version;
+  assert.equal(bridge.setTier(false), true, 'switch back to High tier');
+  assert.ok(pooledMat.version > verSmooth, 'tier switch to High invalidates pooled material');
+
+  // Full teardown disposes pooled materials and zeroes ledger.
+  bridge.dispose();
+  win2.owner.dispose();
+  owner.dispose();
+  assert.equal(disposedPooled, true, 'bridge.dispose() disposes pooled materials');
+  assert.equal(ledger.used(), 0, 'ledger returns to 0 B after teardown');
+  assert.equal(ledger.rows().size, 0, 'all ledger rows cleared on teardown');
+});
