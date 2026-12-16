@@ -588,6 +588,7 @@ export function adjustLighting(m: T.MeshStandardNodeMaterial, apply: (light: Lig
 }
 
 export const surfaceNormals = new WeakMap<T.MeshStandardNodeMaterial,V3>();
+export const solidPrepassOpacity = new WeakMap<T.MeshStandardNodeMaterial, F>();
 
 export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
                                 history: EnvHistory, owner: Owner, outputs?: SceneOutputs) {
@@ -939,6 +940,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       reactive: o.foliage || o.a2c ? edge.select(float(.55),float(interior)) : 0 }) as T.MRTNode;
   }
   surfaceNormals.set(m,surfaceNormal);
+  if (o.fade === 'wood' && !o.foliage && !o.a2c) solidPrepassOpacity.set(m, opacity);
   m.colorNode = vec4(tintFirst ? base : color,opacity);
   if (tintFirst) {
     const setup = m.setupDiffuseColor.bind(m);
