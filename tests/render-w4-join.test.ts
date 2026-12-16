@@ -12,7 +12,7 @@ import { createWorld } from '../src/simulation';
 import { createCreatures, type CreatureFrame } from '../src/render/creatures';
 import type { KineticSnapshot, SupportLoads } from '../src/render/env/env-contract';
 import { createCuller } from '../src/render/env/cells';
-import type { EnvWindow } from '../src/render/env/field-env';
+import { createFieldEnv, type EnvWindow } from '../src/render/env/field-env';
 import { createOccluderTable } from '../src/render/env/occluders';
 import { biomeEffects, createEnvState, createSharedUniforms, Owner } from '../src/render/env/shared';
 import { brokenLogGeometry, createGroundMaterial, createRockGeometry, createTerrain } from '../src/render/env/terrain';
@@ -33,23 +33,26 @@ import { createShaderBuilder, stageBindings } from './helpers/wgsl-build';
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 installDom();
+if (typeof Path2D === 'undefined') Object.assign(globalThis, { Path2D: class {
+  moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} closePath() {} arc() {} ellipse() {} rect() {}
+} });
 
 const createElement = document.createElement.bind(document);
 document.createElement = ((tag: string) => {
   const element = createElement(tag);
   return tag !== 'canvas' ? element : Object.assign(element, {
-    getContext: () => ({
+    getContext: () => new Proxy({
       createRadialGradient() { return { addColorStop() {} }; },
-      fillRect() {}, clearRect() {}, putImageData() {},
+      createLinearGradient() { return { addColorStop() {} }; },
       createImageData(w: number, h: number) { return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h }; },
       getImageData(_x: number, _y: number, w: number, h: number) {
         return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
       },
-    }),
+    }, { get(target, key) { return Reflect.get(target, key) ?? (() => {}); } }),
   });
 }) as typeof document.createElement;
 
-function fixture() {
+function fixture({ wave3 = true, streamed = false } = {}) {
   const owner = new Owner(), windowOwner = owner.own(new Owner());
   const scene = new T.Scene(), world = createWorld(48), ledger = createGpuLedger(512 * 1024 ** 2);
   const tex = () => {
@@ -59,11 +62,12 @@ function fixture() {
     return map;
   };
   const noise = tex(), u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const field = streamed ? createFieldEnv(world, u, owner) : null;
   const pmrem = owner.own(new T.RenderTarget(384, 512, { type: T.HalfFloatType, depthBuffer: false }));
   Object.assign(pmrem.texture, { mapping: T.CubeUVReflectionMapping, isPMREMTexture: true });
   scene.environment = pmrem.texture; scene.environmentNode = pmremTexture(pmrem.texture);
   const options = {
-    scene, uniforms: u, world, ledger, wave3: ledger, wave4: ledger,
+    scene, uniforms: u, world, field, ledger, wave3: wave3 ? ledger : undefined, wave4: ledger,
     sceneOutputs: (o: Parameters<typeof sceneOutputs>[0]) => mrt({ motionDepth: sceneOutputs(o) }),
     prepassOutputs: (o: Parameters<typeof prepassOutputs>[0]) => mrt({ motionDepth: prepassOutputs(o) }),
   };
@@ -88,7 +92,7 @@ function fixture() {
   target.depthTexture = owner.own(new T.DepthTexture(32, 32));
   const targets = { output: target.textures[0], motionDepth: target.textures[1], depth: target.depthTexture, hiZ: [] };
   const bones = owner.own(new T.DataTexture(new Float32Array(16), 4, 1, T.RGBAFormat, T.FloatType));
-  return { owner, scene, world, ledger, u, passes, window, camera, target, targets, bones };
+  return { owner, scene, world, field, ledger, u, passes, window, camera, target, targets, bones };
 }
 
 function nativeFixture(gpu: T.WebGPURenderer, ledger: GpuLedger, record = true) {
@@ -265,6 +269,72 @@ test('live and replay env passes consume W4 poses before real E1 culling and sha
   assert.equal(native.nativeTextures.size, 0);
   assert.equal(f.ledger.used(), 0);
   assert.deepEqual([...native.shaders].sort(), ['physics.wave.flux','physics.wave.height','physics.wind']);
+});
+
+test('Wave 4 without Wave 3 keeps shore nodes window-local and reuses other pooled materials on swap', t => {
+  const f = fixture({ wave3: false, streamed: true }), field = f.field!;
+  const windows = new Set<EnvWindow>();
+  t.after(() => { f.passes.dispose(); for (const win of windows) field.dispose(win); f.owner.dispose(); });
+  function build(x: number) {
+    const steps = field.build(x, 0);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    windows.add(step.value);
+    return step.value;
+  }
+  function material(win: EnvWindow, name: string) {
+    const object = win.terrain.group.getObjectByName(name) ?? win.vegetation.group.getObjectByName(name);
+    assert.ok(object instanceof T.Mesh && object.material instanceof T.MeshStandardNodeMaterial, name);
+    return object.material;
+  }
+  const first = build(0), next = build(3850);
+  const wave4 = f.passes.wave4!;
+  wave4.configure(f.bones, f.targets.depth);
+  const env = createEnvFrame(first, createEnvState(), f.camera);
+  const loads = createEmptyLoads() as Mutable<SupportLoads>;
+  const poses = createEmptyKinetics() as Mutable<KineticSnapshot>;
+  env.width = env.height = 32; env.dt = 1 / 60; env.simRate = 1;
+  function step(win: EnvWindow, serial: number) {
+    env.win = win; env.epoch = env.serial = loads.serial = poses.serial = serial;
+    env.focusX = win.origin[0]; env.focusZ = win.origin[1]; env.elapsed = serial / 60;
+    f.passes.begin(env, loads);
+    f.passes.compute({} as T.WebGPURenderer, env, poses);
+    assert.equal(wave4.bridge?.phase, 'prepassed');
+    f.passes.finish(serial);
+  }
+  f.passes.mount(first, 1);
+  step(first, 1);
+  const ground1 = material(first, 'ground'), color1 = ground1.colorNode;
+  const stamp = f.u.uContactStamp.value;
+  f.passes.prepare(next);
+  const ground2 = material(next, 'ground');
+  assert.notEqual(ground1, ground2);
+  assert.equal(ground1.colorNode, color1, 'preparing the next shore leaves the live shore graph intact');
+  const pooled = ['far-ground', 'far-canopy', 'lianas'].map(name => {
+    const m = material(first, name);
+    assert.equal(material(next, name), m, name);
+    return m;
+  });
+  let groundDisposed = false, pooledDisposals = 0;
+  ground1.addEventListener('dispose', () => { groundDisposed = true; });
+  for (const m of pooled) m.addEventListener('dispose', () => { pooledDisposals++; });
+
+  f.passes.mount(next, 2);
+  field.dispose(first);
+  windows.delete(first);
+  step(next, 2);
+  assert.ok(groundDisposed);
+  assert.equal(pooledDisposals, 0);
+  assert.equal(f.u.uContactStamp.value, stamp);
+  assert.equal(f.u.uGround.value, next.terrain.groundTexture);
+  assert.equal(f.u.uHeight.value, next.terrain.heightTexture);
+
+  f.passes.dispose();
+  field.dispose(next);
+  windows.delete(next);
+  assert.equal(pooledDisposals, pooled.length);
+  assert.equal(f.ledger.used(), 0);
+  assert.equal(f.ledger.rows().size, 0);
 });
 
 test('contact capsules and R8 stamps use the first frame of each camera and quality mode', t => {
