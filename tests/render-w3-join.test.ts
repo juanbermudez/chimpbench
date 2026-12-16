@@ -1051,3 +1051,80 @@ test('ground rebuild after live frame update deduplicates shared and window-loca
   }
   assert.equal(resolvedLiveGround,true,'ground binding resolves to live groundTexture after update');
 });
+
+test('v2 chimp WGSL separates isEyePart from isOralPart and gates eye roughness without bleeding sclera onto closed lids', async t => {
+  const world = createWorld(48), f = environmentFixture(world), sb = createShaderBuilder();
+  t.after(() => { f.owner.dispose(); sb.dispose(); });
+  const { assets, compression, pump } = await loadCreatureAssets();
+  t.after(() => assets.dispose());
+  compression.bc = true;
+  const male = world.chimps.find(c => c.alive && c.sex === 'male' && c.stage === 'adult')!;
+  assert.ok(male);
+  world.chimps.splice(0, world.chimps.length, male);
+  male.position = [0, 0, 0];
+  male.heading = 0;
+  male.action = 'forage';
+  const creatures = createCreatures({
+    scene: f.scene, world, container: stubContainer(), groundHeight: () => 0,
+    treeAnchor: () => false, assets, compression,
+  }) as ReturnType<typeof createCreatures> & { debug: { lodFade: boolean } };
+  t.after(() => creatures.dispose());
+  creatures.debug.lodFade = false;
+  const deadline = performance.now() + 4000;
+  while (!f.scene.getObjectByName('chimps-lod3') && performance.now() < deadline) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const look = creatures.gpu!;
+  const materials = new Owner();
+  const previous = look.rows.clone();
+  t.after(() => { materials.dispose(); previous.dispose(); });
+  const bridge = { ...f.passes.light, keyVisibility: f.passes.keyVisibilityFast, irradiance: f.passes.irradianceChimp };
+  const pool = createSceneChimpMaterials(materials, creatures, look.rows, previous, bridge, look.look, look.xray);
+  const packer = createBodyPacker(() => true, () => {});
+  const group = f.scene.getObjectByName('creatures')!;
+  const camera = configureCamera(new T.PerspectiveCamera(45, 16 / 9, 0.1, 200));
+  camera.position.set(0, 0.55, 1.5);
+  camera.lookAt(0, 0.45, 0);
+  camera.updateMatrixWorld();
+
+  const step = () => {
+    creatures.collectSupports({
+      dt: 1 / 60, elapsed: 1 / 60, selectedId: male.id, simRate: 1, playbackRate: 1, heroHint: male.id,
+      camera, daylight: 1, rain: 0, closeView: true, viewW: 1440, viewH: 800, highlightTroopId: null,
+      quality: 'high', layers: { labels: false, social: false, perception: false },
+    });
+    creatures.update({
+      dt: 1 / 60, elapsed: 2 / 60, selectedId: male.id, simRate: 1, playbackRate: 1, heroHint: male.id,
+      camera, daylight: 1, rain: 0, closeView: true, viewW: 1440, viewH: 800, highlightTroopId: null,
+      quality: 'high', layers: { labels: false, social: false, perception: false },
+    });
+    bindWave3Actors(group, pool, false, packer);
+  };
+  step();
+  await pump();
+  for (let i = 0; i < 6; i++) step();
+
+  const bindings = creatures.heroBindings?.();
+  assert.ok(bindings?.albedo && bindings.material, 'v2 detail bindings loaded');
+  const mesh = group.children.find(o => creatures.bindingsForMesh?.(o) === bindings) as T.InstancedMesh;
+  assert.ok(mesh);
+
+  for (const smooth of [false, true]) {
+    assert.ok(f.passes.setTier(smooth));
+    mesh.material = pool.get(smooth, mesh).body;
+    const shader = buildForward(sb, mesh, f.scene, camera);
+    checkShader(t, `v2-eyelid-${smooth}`, shader, smooth ? 5 : 6);
+    assert.match(shader.fragment, /\blet isEyePart\s*=\s*partId\s*==\s*3\s*\|\|\s*partId\s*==\s*4\s*;/);
+    assert.match(shader.fragment, /\blet isOralPart\s*=\s*partId\s*>=\s*5\s*&&\s*partId\s*<=\s*8\s*;/);
+    assert.match(shader.fragment, /\bif\s*\(\s*isOralPart\s*\)/);
+    assert.match(shader.fragment, /\belse if\s*\(\s*!\s*isEyePart\s*\)/);
+    assert.match(shader.fragment, /\blet matRoughK\s*=\s*select\(\s*0\.45\s*,\s*0\.45\s*\*\s*eye\s*,\s*isEyePart\s*\)\s*;/);
+    const oralIdx = shader.fragment.indexOf('if ( isOralPart )') !== -1
+      ? shader.fragment.indexOf('if ( isOralPart )')
+      : shader.fragment.indexOf('if (isOralPart)');
+    const eyeMixIdx = shader.fragment.indexOf('mix( col, eyeCol, eye )') !== -1
+      ? shader.fragment.indexOf('mix( col, eyeCol, eye )')
+      : shader.fragment.indexOf('mix(col, eyeCol, eye)');
+    assert.ok(oralIdx >= 0 && eyeMixIdx > oralIdx, 'oral/eye albedo guard precedes open-eye blend');
+  }
+});

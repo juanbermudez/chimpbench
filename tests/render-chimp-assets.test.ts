@@ -866,3 +866,40 @@ test('Basis script and WASM URL entries match the installed three.js transcoder'
     assert.deepEqual(readFileSync(url), readFileSync(new URL(import.meta.resolve(`three/addons/libs/basis/${name}`))));
   }
 });
+
+test('all 8 family GLBs mirror fingL2/fingR2 bone weights symmetrically without cross-side binding', async () => {
+  await MeshoptDecoder.ready;
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
+  for (const id of lodIds) {
+    const gltf = await loader.parseAsync(Uint8Array.from(data(id)).buffer, '');
+    let cntL2 = 0;
+    let cntR2 = 0;
+    let badL2 = 0;
+    let badR2 = 0;
+    gltf.scene.traverse(node => {
+      if (!(node instanceof SkinnedMesh)) return;
+      const g = node.geometry;
+      const pos = g.getAttribute('position');
+      const joints = g.getAttribute('skinIndex');
+      const weights = g.getAttribute('skinWeight');
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        for (let k = 0; k < 4; k++) {
+          if (weights.getComponent(i, k) <= 0.01) continue;
+          const b = joints.getComponent(i, k);
+          if (b === B.fingL2) {
+            cntL2++;
+            if (x < -0.02) badL2++;
+          } else if (b === B.fingR2) {
+            cntR2++;
+            if (x > 0.02) badR2++;
+          }
+        }
+      }
+    });
+    assert.ok(cntL2 > 0 && cntR2 > 0, `${id}: expected both fingL2 and fingR2 weights (${cntL2}/${cntR2})`);
+    assert.equal(cntL2, cntR2, `${id}: symmetric fingL2/fingR2 weight count (${cntL2} vs ${cntR2})`);
+    assert.equal(badL2, 0, `${id}: zero left-distal fingL2 weights on x < -0.02`);
+    assert.equal(badR2, 0, `${id}: zero right-distal fingR2 weights on x > 0.02`);
+  }
+});
