@@ -388,6 +388,7 @@ interface E2BridgeState {
   readonly isSmoothTier: () => boolean;
   readonly isBuildingFoliage: () => boolean;
   readonly getFog: () => FroxelFog | null;
+  readonly fogViewProj: Node<'mat4'>;
 }
 
 function lightingBridge(e2: E2BridgeState): {
@@ -400,7 +401,7 @@ function lightingBridge(e2: E2BridgeState): {
 } {
   const { u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
     gtaoSizeU, gtaoEnabled, dummyShAtlas, dummyShAtlasNearest, shTextureNodesHigh, shTextureNodesSmooth,
-    getLiveShAtlasHigh, getLiveShAtlasSmooth, shMin, shReady, isSmoothTier, isBuildingFoliage, getFog } = e2;
+    getLiveShAtlasHigh, getLiveShAtlasSmooth, shMin, shReady, isSmoothTier, isBuildingFoliage, getFog, fogViewProj } = e2;
   const { rig } = sky;
   const keyDir = uniform(u.uKeyDir.value);
   const keyRadiance = uniform(u.uKeyColor.value).rgb.mul(3.4);
@@ -428,30 +429,34 @@ function lightingBridge(e2: E2BridgeState): {
   const FROXEL_INV_LOG2_RATIO = 1 / Math.log2(FROXEL_FAR / FROXEL_NEAR);
   const GUIDE_LOG = Math.log2(GUIDE_Z_MAX / GUIDE_Z_MIN);
 
-  const gtaoFastWgsl = wgslFn(`
-fn gtaoFast(rawTex: texture_2d<f32>, resTex: texture_2d<f32>, enabled: f32, size: vec2f, screenXY: vec2f, vz: f32, nWorld: vec3f) -> vec4f {
+  const gtaoFallbackWgsl = wgslFn(`
+fn gtaoFallback(nWorld: vec3f) -> vec4f {
   let l1 = abs(nWorld.x) + abs(nWorld.y) + abs(nWorld.z);
   let np = nWorld.xy / max(l1, 1e-6);
   let fold = (1.0 - abs(np.yx)) * select(vec2f(-1.0), vec2f(1.0), np >= vec2f(0.0));
-  let fb = vec4f(select(fold, np, nWorld.z >= 0.0) * 0.5 + 0.5, 1.0, 1.0);
-  if (enabled <= 0.5) { return fb; }
+  return vec4f(select(fold, np, nWorld.z >= 0.0) * 0.5 + 0.5, 1.0, 1.0);
+}`);
+
+  const gtaoFastWgsl = wgslFn(`
+fn gtaoFast(rawTex: texture_2d<f32>, resTex: texture_2d<f32>, enabled: f32, size: vec2f, screenXY: vec2f, vz: f32, nWorld: vec3f) -> vec4f {
+  if (enabled <= 0.5) { return gtaoFallback(nWorld); }
   let maxXy = vec2i(size) - vec2i(1);
   let q = clamp(vec2i(floor(screenXY * 0.5)), vec2i(0), maxXy);
   let guide = textureLoad(rawTex, q, 0);
   let code = round(guide.x * 255.0) * 256.0 + round(guide.y * 255.0);
-  if (code < 0.5) { return fb; }
+  if (code < 0.5) { return gtaoFallback(nWorld); }
   let zs = ${GUIDE_Z_MIN} * exp2((code - 1.0) / 65534.0 * ${GUIDE_LOG});
   let tol = max(vz * 0.025, 0.03);
-  if (abs(zs - vz) > tol) { return fb; }
+  if (abs(zs - vz) > tol) { return gtaoFallback(nWorld); }
   let f = guide.zw * 2.0 - 1.0;
   let nz = 1.0 - abs(f.x) - abs(f.y);
   let t = max(-nz, 0.0);
   let sx = select(-1.0, 1.0, f.x >= 0.0);
   let sy = select(-1.0, 1.0, f.y >= 0.0);
   let gn = normalize(vec3f(f.x - sx * t, f.y - sy * t, nz));
-  if (dot(gn, nWorld) < 0.75) { return fb; }
+  if (dot(gn, nWorld) < 0.75) { return gtaoFallback(nWorld); }
   return textureLoad(resTex, q, 0);
-}`);
+}`, [gtaoFallbackWgsl as unknown as never]);
 
   const cloudFastWgsl = wgslFn(`
 fn cloudFast(tex: texture_2d<f32>, p: vec3f, keyDir: vec3f, offset: vec2f, params: vec2f) -> f32 {
@@ -469,13 +474,12 @@ fn cloudFast(tex: texture_2d<f32>, p: vec3f, keyDir: vec3f, offset: vec2f, param
 
   const airFastWgsl = wgslFn(`
 fn airFast(
-  vol: texture_3d<f32>, dims: vec3f, viewMat: mat4x4f, projMat: mat4x4f,
+  vol: texture_3d<f32>, dims: vec3f, viewProjMat: mat4x4f,
   camPos: vec3f, tail: vec4f, keyDir: vec3f, keyRad: vec3f, ambient: vec3f,
   screenXY: vec2f, pos: vec3f
 ) -> vec4f {
-  let pv = (viewMat * vec4f(pos, 1.0)).xyz;
-  let z = max(-pv.z, ${FROXEL_NEAR});
-  let clip = projMat * vec4f(pv, 1.0);
+  let clip = viewProjMat * vec4f(pos, 1.0);
+  let z = max(clip.w, ${FROXEL_NEAR});
   let ndc = clip.xy / max(clip.w, 1e-5);
   let jx = fract(52.9829189 * fract(screenXY.x * 0.06711056 + screenXY.y * 0.00583715));
   let jy = fract(52.9829189 * fract(screenXY.x * 0.03171056 + screenXY.y * 0.07133715));
@@ -519,7 +523,7 @@ fn airFast(
       const [w, h, d] = fog.dims, fu = fog.uniforms, volNode = texture3D(fog.integrated);
       const dimsNode = vec3(w, h, d);
       fn = (pos: V3) => airFastWgsl(
-        volNode, dimsNode, fu.view, fu.projection, fu.cameraPosition,
+        volNode, dimsNode, fogViewProj, fu.cameraPosition,
         fu.tail, fu.keyDir, fu.keyRadiance, fu.ambient, screenCoordinate.xy, pos,
       ) as Node<'vec4'>;
       airFastCache.set(fog, fn);
@@ -791,12 +795,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const kind = movingWood?.group(object,base) ?? base;
       if (kind !== activeCasterGroup) return;
     }
-    // Far cascades (C1 10-46 m / C2 46-180 m) skip sub-texel prey and crown-interior nests (drawn in C0 0-10 m).
+    // Far cascades skip sub-texel meshes: C1 (10-46 m) skips nests/prey; C2 (46-180 m, 0.35 m/texel) also skips 2 cm lianas/twigs.
     if (activeCascadeIdx > 0) {
       const n = object.name;
       const origMat = (object as T.Mesh).material;
       const matName = Array.isArray(origMat) ? origMat[0]?.name : origMat?.name;
       if (n === 'nests' || matName === 'prey') return;
+      if (activeCascadeIdx >= 2 && (n === 'lianas' || n.startsWith('twigs-shadow'))) return;
     }
     activeRenderGpu?.renderObject?.(object, sc, cam, geometry, material, group, lightsNode, clippingContext, passId);
   };
@@ -937,6 +942,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     clearance: true, reset: true, cut: true, speed: 0,
   };
 
+  const fogViewProjU = uniform(new T.Matrix4());
   let buildingFoliage = false;
   const { bridge: light, keyVisibilitySmooth, keyVisibilityFast, irradianceFast, irradianceChimp, cloudFast } = lightingBridge({
     u, sky, cloudSheet, cascadeUniforms, shadowSlots, shadowReady, gtaoResultSlot, gtaoRawSlot,
@@ -947,6 +953,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     isSmoothTier: () => tierSmooth,
     isBuildingFoliage: () => buildingFoliage,
     getFog: () => fogObj,
+    fogViewProj: fogViewProjU,
   });
 
   const shSites: ShSiteNodes = {
@@ -995,7 +1002,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     bridge: light,
     irradianceFast,
     setBuildingFoliage(on: boolean) { const prev = buildingFoliage; buildingFoliage = on; return prev; },
-    cloud: p => cloudSheet.transmittance(p),
+    cloud: cloudFast,
     smooth: () => tierSmooth,
     shReady,
   };
@@ -1269,8 +1276,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       pre.mrtNode = typeof (rawMrt as { merge?: unknown })?.merge === 'function'
         ? basePrepassOut.merge(rawMrt)
         : rawMrt;
-      // Half-res GTAO needs solid near/mid opaque geometry only; skip alpha-tested foliage cutouts and distant/tiny meshes.
-      const skipPrepass = alphaCutout || o.name === 'far-ground' || o.name === 'far-canopy' || o.name === 'twigs' || o.name === 'fallen-fruit';
+      // Half-res GTAO needs solid near/mid opaque geometry only; skip alpha-tested cutouts and thin/distant meshes.
+      const skipPrepass = alphaCutout || o.name === 'far-ground' || o.name === 'far-canopy' || o.name === 'twigs' || o.name === 'fallen-fruit' || o.name === 'lianas' || o.name === 'fruit' || o.name === 'limbs' || o.name === 'knees';
       if (!skipPrepass) prepassMaterials.add(pre);
       passes.push({mesh:o,color,pre});
     });
@@ -1998,8 +2005,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       win.culler.update(camera,rig.key,perspective,hf,true);
       win.water.envBoost.value=.45/Math.max(.02,scene.environmentIntensity);
       win.water.perspective.value=+perspective;
-      // Canopy visibility affects dynamic foliage casters only, never rigid C1 static geometry.
-      if (win.vegetation.canopy.visible !== layers.canopy) win.vegetation.canopy.visible = layers.canopy;
+      win.vegetation.canopy.visible=layers.canopy;
       vegOpts.camera = camera; vegOpts.viewH = viewH; vegOpts.on = layers.fruit;
       win.vegetation.update(world,state.quality,env.daylight,perspective,vegOpts);
       weather!.update(state);
@@ -2364,6 +2370,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
             fogFrame.cut = frame.cut;
             fogFrame.speed = camSpeed;
             fogObj.update(fogFrame as FogFrame);
+            fogViewProjU.value.multiplyMatrices(fogObj.uniforms.projection.value, fogObj.uniforms.view.value);
             if (fogKernels && typeof (gpu as { compute?: unknown } | null)?.compute === 'function') {
               let histReady = fogHistReserved;
               if (!histReady) {
