@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import * as T from 'three/webgpu';
 import { float, ivec2, normalLocal, normalWorld, positionGeometry, positionView, positionWorld, texture, textureLoad, varying, vec2, vec3, vec4 } from 'three/tsl';
@@ -7,7 +11,7 @@ import { capillaryWetness, porosity, tslCapillaryWetness, tslPorosity, tslWetMat
 import { contactMudNormal, tslContactMud } from '../src/render/webgpu/tsl-contact-mud';
 import { GRASS_REACH, grassBendReference, treeBendReference, tslGrassBend, tslTreeBend } from '../src/render/webgpu/tsl-wind-bend';
 import { STAMP_SIZE, STAMP_SPAN } from '../src/render/env/occluders';
-import { createShaderBuilder, reservedNames, stageBindings } from './helpers/wgsl-build';
+import { createShaderBuilder, reservedNames, stageBindings, type BuiltShader } from './helpers/wgsl-build';
 
 const close = (actual: number, expected: number, epsilon = 1e-12) =>
   assert.ok(Math.abs(actual - expected) <= epsilon, `${actual} differs from ${expected} by more than ${epsilon}`);
@@ -182,7 +186,19 @@ test('tree offset is root-anchored with quadratic lean and matching pivot and ra
   }
 });
 
-test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samplers in either stage', t => {
+function assertUniformDerivatives(name: string, source: string) {
+  const scopes: boolean[] = [];
+  let conditional = false;
+  const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
+  for (const [token] of code.matchAll(/\b(?:if|else|switch)\b|\b(?:dpdx|dpdy|fwidth)(?:Fine|Coarse)?\s*\(|[{}]/g)) {
+    if (token === 'if' || token === 'else' || token === 'switch') conditional = true;
+    else if (token === '{') { scopes.push(conditional); conditional = false; }
+    else if (token === '}') scopes.pop();
+    else assert.equal(conditional || scopes.some(Boolean), false, `${name}: ${token} inside a branch`);
+  }
+}
+
+test('Three r186 WGSLNodeBuilder generates the MIT surface fixtures with zero extra samplers in either stage', async t => {
   assert.equal(T.REVISION, '186');
   const builder = createShaderBuilder();
   const geometry = new T.PlaneGeometry();
@@ -191,6 +207,7 @@ test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samp
   const mesh = new T.Mesh(geometry, material);
   const stamp = new T.DataTexture(new Uint8Array(STAMP_SIZE ** 2), STAMP_SIZE, STAMP_SIZE, T.RedFormat);
   t.after(() => { builder.dispose(); geometry.dispose(); material.dispose(); stamp.dispose(); });
+  const shaders: { name: string; shader: BuiltShader }[] = [];
 
   const build = (name: string, fragmentTextures = 0) => {
     const shader = builder.build(mesh, scene, camera);
@@ -201,6 +218,9 @@ test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samp
     assert.deepEqual(stageBindings(shader.vertex), { samplers: 0, textures: 0 }, name);
     assert.deepEqual(stageBindings(shader.fragment), { samplers: 0, textures: fragmentTextures }, name);
     assert.doesNotMatch(shader.fragment + shader.vertex, /\b(?:NaN|undefined)\b/, name);
+    assertUniformDerivatives(`${name} vertex`, shader.vertex);
+    assertUniformDerivatives(`${name} fragment`, shader.fragment);
+    shaders.push({ name, shader });
     return shader;
   };
 
@@ -257,4 +277,34 @@ test('Three r186 WGSLNodeBuilder generates all four modules with zero extra samp
   assert.match(wind.vertex, /envGrassArc\(/);
   assert.match(wind.vertex, /let halfSine = sin\(a \* 0\.5\);\s*outward = \(2\.0 \* halfSine \* halfSine\) \/ a;/);
   assert.match(wind.vertex, /envTreeBend\(/);
+
+  await t.test('Naga validates all ten emitted WGSL stages', t => {
+    const version = spawnSync('naga', ['--version'], { encoding: 'utf8', timeout: 15_000 });
+    const error = version.error;
+    if (error && 'code' in error && error.code === 'ENOENT') return t.skip('naga CLI is absent from PATH');
+    assert.ifError(error);
+    assert.equal(version.status, 0, version.stderr);
+    assert.equal(version.stdout.trim(), '30.0.2');
+    assert.equal(shaders.length, 5);
+
+    const dir = mkdtempSync(join(tmpdir(), 'chimpbench-mit-wgsl-'));
+    try {
+      let validated = 0;
+      const failures: string[] = [];
+      for (const { name, shader } of shaders) {
+        for (const stage of ['vertex', 'fragment'] as const) {
+          const path = join(dir, `${name}-${stage}.wgsl`);
+          writeFileSync(path, shader[stage]);
+          const result = spawnSync('naga', [path], { encoding: 'utf8', timeout: 15_000 });
+          if (result.status === 0) validated++;
+          else failures.push(`${name} ${stage}: ${result.error?.message ?? (result.stderr || result.stdout || result.signal || result.status)}`);
+        }
+      }
+      assert.equal(failures.length, 0, failures.join('\n'));
+      assert.equal(validated, 10);
+      t.diagnostic('Naga 30.0.2 validated 10/10 stages');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

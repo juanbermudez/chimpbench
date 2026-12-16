@@ -21,7 +21,8 @@ export function porosity(roughness: number, metallic: number): number {
   return (1 - metallic) * MathUtils.smoothstep(roughness, 0.3, 0.8);
 }
 export function tslPorosity(roughness: F, metallic: F): F {
-  return metallic.oneMinus().mul(smoothstep(0.3, 0.8, roughness));
+  // Materialize constant inputs as f32 before composing the WGSL expression.
+  return metallic.toVar().oneMinus().mul(smoothstep(0.3, 0.8, roughness.toVar()));
 }
 
 /** Signed metres above the local waterline, with weather wetness supplied after canopy shelter. */
@@ -33,7 +34,7 @@ export function capillaryWetness(aboveWater: number, porous: number, weatherWetn
 export function tslCapillaryWetness(aboveWater: F, porous: F, weatherWetness: F, cavity: F): F {
   const fringe = mix(WET_FRINGE, WET_FRINGE_POROUS, porous);
   const w = weatherWetness.max(smoothstep(0, fringe, aboveWater).oneMinus());
-  return w.add(cavity.oneMinus().mul(CAVITY_RETENTION).mul(w)).clamp(0, 1);
+  return w.add(cavity.toVar().oneMinus().mul(CAVITY_RETENTION).mul(w)).clamp(0, 1);
 }
 
 interface WetMaterial<Scalar, Vector> {
@@ -70,7 +71,7 @@ export function wetMaterial(o: WetMaterial<number, RGB>) {
 
 export function tslWetMaterial(o: WetMaterial<F, V3>) {
   const porous = tslPorosity(o.roughness, o.metallic);
-  const w = o.wetness.clamp(0, 1);
+  const w = o.wetness.toVar().clamp(0, 1);
   const pores = w.div(WET_PORES_FULL).min(1).mul(porous);
   const film = mix(w, smoothstep(WET_PORES_FULL, 1, w), porous).mul(o.submerged.oneMinus());
   const pooling = film.mul(smoothstep(0.5, 0.9, o.surfaceNormal.y));
