@@ -66,6 +66,7 @@ const gc = runInNewContext('gc') as () => void;
 function checkShader(t: TestContext, label: string, shader: { vertex: string; fragment: string }, cap: number) {
   assert.ok(stageBindings(shader.vertex).samplers <= 1,label);
   assert.ok(stageBindings(shader.fragment).samplers <= cap,label + ' fragment cap');
+  assert.ok(stageBindings(shader.fragment).textures <= 16,label + ' fragment texture cap');
   assert.deepEqual(reservedNames(shader.vertex),[],label);
   assert.deepEqual(reservedNames(shader.fragment),[],label);
   assert.doesNotMatch(shader.vertex + shader.fragment,/\b(?:NaN|undefined|sampler_comparison|textureSampleCompare)\b/,label);
@@ -1007,4 +1008,46 @@ test('one crown rejects 393,351 B and fits exactly at 393,352 B through Three r1
       sb.dispose();
     }
   }
+});
+
+test('ground rebuild after live frame update deduplicates shared and window-local terrain bindings within 16 fragment textures', async t => {
+  const f = environmentFixture(createWorld(48)), sb = createShaderBuilder();
+  t.after(() => { f.owner.dispose(); sb.dispose(); });
+  const win = f.window();
+  f.passes.mount(win,1);
+  assert.equal(f.passes.setTier(false),true);
+  const camera = configureCamera(new T.PerspectiveCamera(44,1.6,.35,900));
+  camera.position.set(0,16,85);
+  camera.lookAt(0,7,0); camera.updateMatrixWorld();
+
+  const ground = win.terrain.group.getObjectByName('ground');
+  const trunks = win.vegetation.group.getObjectByName('trunks');
+  assert.ok(ground instanceof T.Mesh && trunks instanceof T.Mesh);
+
+  for (const mesh of [trunks, ground]) {
+    const built = buildForward(sb,mesh,f.scene,camera);
+    const updateNodes = (built.builder as unknown as { updateNodes?: Array<{ update?(frame: unknown): void }> }).updateNodes ?? [];
+    for (const node of updateNodes) node.update?.({ renderer:sb.renderer,scene:f.scene,camera,object:mesh,material:mesh.material });
+  }
+
+  const rebuilt = buildForward(sb,ground,f.scene,camera);
+  checkShader(t,'ground-post-render-rebuild',{ vertex:rebuilt.vertex,fragment:rebuilt.fragment },6);
+  const cache = await fieldRenderCache(t,sb.renderer,f.scene,camera);
+  const entry = cache.register(ground);
+  const nodeFrame = new T.NodeFrame();
+  Object.assign(nodeFrame,{ renderer:sb.renderer,scene:f.scene,camera });
+  let resolvedLiveGround = false;
+  for (const { bindings } of entry.ro.getBindings()) {
+    for (const binding of bindings) {
+      const baked = entry.initialTextures.get(binding);
+      if (!baked || !binding.textureNode) continue;
+      const image = baked.image as { width?: number; height?: number } | undefined;
+      if (image?.width === 1 && image?.height === 1) {
+        binding.textureNode.update(nodeFrame);
+        binding.update?.();
+        if (binding.texture === win.terrain.groundTexture) resolvedLiveGround = true;
+      }
+    }
+  }
+  assert.equal(resolvedLiveGround,true,'ground binding resolves to live groundTexture after update');
 });
