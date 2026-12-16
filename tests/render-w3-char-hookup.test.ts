@@ -343,9 +343,9 @@ test('W3-CHAR-HOOKUP 2 & 3: F0..F6 FACS row updates respond to pose changes with
 
   // Request all 4 families & standalone bust through portraitBust(id) and pump.
   const expectedBustVerts: Record<ChimpFamily, number> = {
-    'adult-male': 3657,
-    'adult-female': 3657,
-    juvenile: 2557,
+    'adult-male': 3863,
+    'adult-female': 3864,
+    juvenile: 2685,
     infant: 1992,
   };
   for (const fam of CHIMP_FAMILIES) {
@@ -359,7 +359,7 @@ test('W3-CHAR-HOOKUP 2 & 3: F0..F6 FACS row updates respond to pose changes with
 
   await env.pump(160);
 
-  // Verify exact <6,000-vertex bust counts for all 4 families + standalone 5,262 fallback!
+  // Verify exact <6,000-vertex bust counts for all 4 families + standalone 5,468 fallback!
   for (const fam of CHIMP_FAMILIES) {
     const bust = creatures.portraitBust!(fx.ids[fam]);
     assert.ok(bust, `${fam}: portraitBust(id) returned geometry`);
@@ -368,11 +368,11 @@ test('W3-CHAR-HOOKUP 2 & 3: F0..F6 FACS row updates respond to pose changes with
     assert.ok(vCount < PORTRAIT_BUST_MAX_VERTICES);
     assert.deepEqual(validatePortraitBust(bust), []);
   }
-  // Clear female family bust -> portraitBust(femaleId) falls back to standalone 5,262-vertex bust!
+  // Clear female family bust -> portraitBust(femaleId) falls back to standalone 5,468-vertex bust!
   assert.equal(creatures.c3Binder!.setPortraitBust('adult-female', null), true);
   const fallbackBust = creatures.portraitBust!(fx.ids['adult-female']);
   assert.ok(fallbackBust, 'fallback to standalone bust when family bust cleared');
-  assert.equal(fallbackBust.getAttribute('position').count, 5262, 'standalone bust fallback has 5,262 vertices');
+  assert.equal(fallbackBust.getAttribute('position').count, 5468, 'standalone bust fallback has 5,468 vertices');
   assert.deepEqual(validatePortraitBust(fallbackBust), []);
 
   // Verify F0..F6 FACS row updates respond to pose changes (quiet sleep vs play/scream vocal).

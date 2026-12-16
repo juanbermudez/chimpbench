@@ -115,7 +115,7 @@ const shapeCost = (quality:ReturnType<typeof triangleQuality>,limit:number) =>
   Math.max(quality.ratio,limit*quality.angleCost*Math.sin(8.5*Math.PI/180));
 
 const mirrorBone = BONES.map((name,index)=>{
-  const swapped = name.replace(/[LR]$/,side=>side==='L' ? 'R' : 'L');
+  const swapped = name.replace(/([LR])(\d*)$/, (_, side, tail) => (side === 'L' ? 'R' : 'L') + tail);
   return BONES.findIndex(bone=>bone===swapped)>=0 ? BONES.findIndex(bone=>bone===swapped) : index;
 });
 
@@ -1688,7 +1688,7 @@ export function lod0Ranges(part: Part, family?: Family) {
     // ear and crown silhouette. Every triangle stays in the full LOD0.
     const bust = family?.id === 3
       ? infantPortrait(x,y,z)
-      : y > .965 || (y > .902 && z > -.065 && Math.abs(x) < .13);
+      : y > .83;
     const neckSide = family?.id === 3 && Math.abs(x) > .048 && z < .075;
     const ruff = y > .853 && y < (family?.id === 3 ? 1.11 : 1.09) && (z < .02 || Math.abs(x) > .11 || neckSide);
     runs[bust ? Number(ruff) : ruff ? 2 : 3].push(...tri);

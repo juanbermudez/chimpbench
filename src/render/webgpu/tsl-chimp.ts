@@ -558,7 +558,8 @@ fn chimp${tag}Surface(rows: texture_2d<f32>, regA: vec4f, regB: vec4f, regC: vec
 ${hasDetail ? /* wgsl */`
   let partId = i32(partIdF + 0.5);
   let isFacePart = partId == 2;
-  let isOcularOral = partId >= 3 && partId <= 8;
+  let isEyePart = partId == 3 || partId == 4;
+  let isOralPart = partId >= 5 && partId <= 8;
   let isGroomPart = partId == 9;
 ` : ''}
 
@@ -621,10 +622,14 @@ ${hasDetail ? /* wgsl */`
   skinCol *= 1.0 + pigment * (0.08 * bridge + 0.10 * apex - vec3f(0.17, 0.23, 0.25) * socket);
   var col = mix(furCol, skinCol, skinM);
 ${hasDetail ? /* wgsl */`
-  // Blend v2 shared detail albedo: body/face uses 0.5-neutral * 2 modulation; ocular-oral carries direct albedo.
-  let detailTint = select(clamp(detAlbedo * 2.0, vec3f(0.25), vec3f(1.85)), clamp(detAlbedo, vec3f(0.01), vec3f(1.0)), isOcularOral);
-  let detailCol = select(col * detailTint, detailTint, isOcularOral);
-  col = mix(col, detailCol, clamp(detMix, 0.0, 1.0));
+  // Blend v2 shared detail albedo: body/face use 0.5-neutral * 2 modulation; oral parts use direct albedo;
+  // closed eyelids inherit skinCol before open-eye shading runs (never paint raw pale sclera over closed lids).
+  if (isOralPart) {
+    col = mix(col, clamp(detAlbedo, vec3f(0.01), vec3f(1.0)), clamp(detMix, 0.0, 1.0));
+  } else if (!isEyePart) {
+    let detailTint = clamp(detAlbedo * 2.0, vec3f(0.25), vec3f(1.85));
+    col = mix(col, col * detailTint, clamp(detMix, 0.0, 1.0));
+  }
   if (isFacePart) {
     // face-detail cavity (A) darkens fine expression creases, scaled by elderGain (1 + 0.6 * P13.z).
     let faceCav = mix(1.0, clamp(detFace.a, 0.4, 1.0), clamp(detMix, 0.0, 1.0) * clamp(0.35 * elderGain, 0.0, 0.7));
@@ -688,6 +693,9 @@ ${hasDetail ? /* wgsl */`
   let fibres = mix(0.5, chimpFiltered(irisP, fwidth(irisP)), smoothstep(0.0, 0.001, r) * (1.0 - smoothstep(3.0, 3.14, abs(angle))));
   let irisBase = mix(vec3f(0.043, 0.022, 0.009), LD_EYE_IRIS_LIGHT * 0.35, clamp(p13.x, 0.0, 1.0));
   var iris = mix(irisBase, vec3f(0.10, 0.053, 0.019) + LD_EYE_IRIS_LIGHT * 0.22 * clamp(p13.x, 0.0, 1.0), fibres) * (0.8 + 0.35 * (1.0 - smoothstep(0.004, 0.009, r)));
+${hasDetail ? `  let irisTexK = select(1.0, clamp(dot(detAlbedo, vec3f(0.3, 0.59, 0.11)) * 1.35, 0.75, 1.2), partId == 3);
+  iris *= mix(1.0, irisTexK, clamp(detMix, 0.0, 1.0) * 0.45);
+` : ''}
   iris *= (1.0 - 0.45 * smoothstep(0.0065, 0.0096, r)) * (1.0 - 1.6 * p5.y);
   let scleraScale = 1.0 + clamp(p13.y, 0.0, 1.0) * (LD_EYE_SCLERA_MAX / 0.028 - 1.0) * 0.06;
   let scleraCol = min(vec3f(0.028, 0.02, 0.016) * scleraScale, vec3f(LD_EYE_SCLERA_MAX));
@@ -766,7 +774,8 @@ ${shell ? /* wgsl */`
   rough = mix(rough, 0.16, cornea);
 ${hasDetail ? /* wgsl */`
   let faceMicroRough = select(0.0, (detFace.b - 0.5) * 0.4 * elderGain, isFacePart);
-  rough = mix(rough, clamp(detMat.g + faceMicroRough, 0.08, 1.0), clamp(detMix, 0.0, 1.0) * 0.45);
+  let matRoughK = select(0.45, 0.45 * eye, isEyePart);
+  rough = mix(rough, clamp(detMat.g + faceMicroRough, 0.08, 1.0), clamp(detMix, 0.0, 1.0) * matRoughK);
 ` : ''}
 
   // Normal: the height of the clumps, strands, wrinkles and pores, as a perturbation of the surface normal.

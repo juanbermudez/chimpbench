@@ -244,9 +244,9 @@ test('P1 R1 real 9/9 GLBs parse in metres with 0 bust morph contamination and 5/
       if (y > maxY) maxY = y;
     }
     if (e.id === PORTRAIT_BUST_ASSET_ID) {
-      assert.ok(minY > 0.80 && minY < 0.90 && maxY > 1.20 && maxY < 1.26, `portrait-bust Y [${minY}, ${maxY}] m`);
+      assert.ok(minY > 0.75 && minY < 0.90 && maxY > 1.20 && maxY < 1.26, `portrait-bust Y [${minY}, ${maxY}] m`);
       assert.ok(parsed.morphs && parsed.morphs.targetCount === 4, 'standalone portrait-bust carries 4 stored lid targets');
-      assert.ok(parsed.bust && parsed.bust.getAttribute('position').count === 5262 && parsed.bust.getAttribute('position').count < PORTRAIT_BUST_MAX_VERTICES);
+      assert.ok(parsed.bust && parsed.bust.getAttribute('position').count === 5468 && parsed.bust.getAttribute('position').count < PORTRAIT_BUST_MAX_VERTICES);
       assert.deepEqual(validatePortraitBust(parsed.bust), []);
       assert.ok(parsed.bust.getAttribute('tangent'), 'standalone bust carries MikkTSpace tangent');
       assert.ok(parsed.bust.getAttribute('uv') && parsed.bust.getAttribute('aPart'), 'bust carries uv & aPart');
@@ -254,7 +254,7 @@ test('P1 R1 real 9/9 GLBs parse in metres with 0 bust morph contamination and 5/
       assert.ok(minY > 0.005 && minY < 0.025 && maxY > 1.22 && maxY < 1.26, `${e.id} Y [${minY}, ${maxY}] m`);
       assert.equal(parsed.morphs, null, `${e.id} LOD0 carries 0 morphs (0 female/male bust morph contamination)`);
       const expectedBustVerts: Record<ChimpFamily, number> = {
-        'adult-male': 3657, 'adult-female': 3657, juvenile: 2557, infant: 1992,
+        'adult-male': 3863, 'adult-female': 3864, juvenile: 2685, infant: 1992,
       };
       assert.ok(parsed.bust && parsed.bust.getAttribute('position').count === expectedBustVerts[expectedFam], `${e.id} <6k bust prefix`);
       assert.ok(parsed.bust.getAttribute('tangent'), `${e.id} bust carries MikkTSpace tangent`);
@@ -1064,11 +1064,11 @@ test('R1 Fix 2: portraitBustBytes matches exact WebGPU device descriptors (Uint1
   // Independently verify exact device descriptor bytes for all 5 P1 R4 busts:
   // interleaved body 26*4 + uv 2*4 + aPart 1*4 + tangent 4*4 = 132 B/v, plus widened Uint32 index 4 B/idx.
   const expectedDeviceBytes: readonly [string, T.BufferGeometry, number, number, number][] = [
-    ['adult-male', binder.portraitBust('adult-male') as unknown as T.BufferGeometry, 3657, 11274, 527820],
-    ['adult-female', binder.portraitBust('adult-female') as unknown as T.BufferGeometry, 3657, 11286, 527868],
-    ['juvenile', binder.portraitBust('juvenile') as unknown as T.BufferGeometry, 2557, 6183, 362256],
+    ['adult-male', binder.portraitBust('adult-male') as unknown as T.BufferGeometry, 3863, 11985, 557856],
+    ['adult-female', binder.portraitBust('adult-female') as unknown as T.BufferGeometry, 3864, 11985, 557988],
+    ['juvenile', binder.portraitBust('juvenile') as unknown as T.BufferGeometry, 2685, 6513, 380472],
     ['infant', binder.portraitBust('infant') as unknown as T.BufferGeometry, 1992, 4503, 280956],
-    ['standalone', binder.standalonePortraitBust() as unknown as T.BufferGeometry, 5262, 18594, 768960],
+    ['standalone', binder.standalonePortraitBust() as unknown as T.BufferGeometry, 5468, 19305, 798996],
   ];
   for (const [label, bust, expVerts, expIndices, expected] of expectedDeviceBytes) {
     const verts = bust.getAttribute('position').count;
@@ -1087,7 +1087,7 @@ test('R1 Fix 2: portraitBustBytes matches exact WebGPU device descriptors (Uint1
   assert.ok(oldIdx.array instanceof Uint16Array, 'source bust starts with Uint16 index');
   (oldIdx as { array: ArrayBufferView }).array = Uint32Array.from(oldIdx.array as Uint16Array);
   const afterWiden = portraitBustBytes(femaleClone);
-  assert.equal(beforeWiden, 527868);
+  assert.equal(beforeWiden, 557988);
   assert.equal(afterWiden, beforeWiden, 'portraitBustBytes is invariant across Uint16 -> Uint32 widening');
   femaleClone.dispose();
 
@@ -1547,9 +1547,9 @@ test('R1 Fix 5: reject unnormalized integer base/morph POSITION and family metad
   // Intentional borrowed adult-male fallback accepted cleanly!
   const promoted = binder.active('adult-female');
   assert.ok(promoted && promoted.kind === 'v2' && promoted.family === 'adult-male', 'mismatched female GLB rejected; borrowed adult-male fallback succeeded');
-  // Mismatched female LOD0 bust (3,657 verts) was NOT registered; standalone bust (5,262 verts) serves portraits instead.
+  // Mismatched female LOD0 bust (3,864 verts) was NOT registered; standalone bust (5,468 verts) serves portraits instead.
   const bust = binder.portraitBust('adult-female');
-  assert.ok(bust && bust.getAttribute('position').count === 5262, 'mismatched female LOD0 bust rejected before registration');
+  assert.ok(bust && bust.getAttribute('position').count === 5468, 'mismatched female LOD0 bust rejected before registration');
   binder.dispose();
   mgr.dispose();
 });
