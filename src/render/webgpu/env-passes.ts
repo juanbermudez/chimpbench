@@ -53,8 +53,8 @@ export interface EnvPasses {
 }
 
 import * as T from 'three/webgpu';
-import { Fn, If, cameraViewMatrix, clamp, float, int, ivec2, ivec3, mix, mrt, normalWorldGeometry, output, positionView, positionWorld, screenCoordinate, select,
-  smoothstep, texture, texture3D, textureLoad, uniform, vec2, vec3, vec4 } from 'three/tsl';
+import { Fn, If, cameraViewMatrix, float, mix, mrt, normalWorldGeometry, output, positionView, positionWorld, screenCoordinate,
+  smoothstep, texture, texture3D, uniform, vec3, vec4, wgslFn } from 'three/tsl';
 import type { World } from '../../types';
 import { biomeEffects, createSharedUniforms, Owner, WATER_LEVEL,
   type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
@@ -76,7 +76,7 @@ import {
   restoreStaticDepth, scheduleCascade, shadowTargetTotalBytes, snapTexel, texelPitch,
   type CacheInput, type CascadeStep, type CascadeTransform, type FitInput,
 } from './shadows-csm';
-import { GTAO_HEIGHT, GTAO_PHASES, GTAO_WIDTH, GUIDE_Z_MAX, GUIDE_Z_MIN, GtaoCompute, gtaoBytes, occlusionFallback, octDecodeNode } from './gtao-compute';
+import { GTAO_HEIGHT, GTAO_PHASES, GTAO_WIDTH, GUIDE_Z_MAX, GUIDE_Z_MIN, GtaoCompute, gtaoBytes } from './gtao-compute';
 import {
   SH_BUDGET_HIGH, SH_BUDGET_SMOOTH, ShVolumeGPU, irradianceEvaluator, irradianceEvaluatorL0, irradianceEvaluatorL0Nearest,
   irradianceEvaluatorL1, irradianceEvaluatorL1Nearest, shBytes,
@@ -84,7 +84,7 @@ import {
 } from './gi-probes';
 import {
   CLOUD_EXTENT, CLOUD_HEIGHT, CLOUD_MAX_REDUCTION, CLOUD_SIZE, CloudSheet, FROXEL_FAR, FROXEL_NEAR,
-  FroxelFog, dualPhaseNode, froxelBytes,
+  FroxelFog, froxelBytes,
   type FogFrame, type FogSiteNodes,
 } from './froxel-fog';
 import { EnvHistory, heightAt, groundAt, installSurfaces, scalar, seedWindowMaps, surfaceMaterial, surfaceNormals, type EnvLightContext, type SceneOutputs, type V3 } from './tsl-env';
@@ -423,79 +423,105 @@ function lightingBridge(e2: E2BridgeState): {
   const csmSmooth = (p: V3, n: V3) => cascadeVisibility(
     [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, true, coverFallback, true, true);
 
-  const iclamp = (x: Node<'int'>, lo: Node<'int'> | number, hi: Node<'int'> | number) =>
-    (clamp as unknown as (a: Node<'int'>, b: unknown, c: unknown) => Node<'int'>)(x, lo, hi);
   const FROXEL_LOG_RATIO = Math.log(FROXEL_FAR / FROXEL_NEAR);
   const GUIDE_LOG = Math.log2(GUIDE_Z_MAX / GUIDE_Z_MIN);
 
-  // Fast 1-tap nearest guide-validated GTAO upsample (defined once as a reusable WGSL Fn — zero per-material StackNode nesting).
-  const gtaoFastFn = Fn(() => {
-    const out = vec4(0.5, 0.5, 1, 1).toVar();
-    If(gtaoEnabled.greaterThan(0.5), () => {
-      const hp = ivec2(screenCoordinate.mul(0.5).floor()).toVar();
-      const maxXy = ivec2(int(gtaoSizeU.x).sub(1), int(gtaoSizeU.y).sub(1));
-      const q = ivec2(iclamp(hp.x, 0, maxXy.x), iclamp(hp.y, 0, maxXy.y)).toVar();
-      const guide = textureLoad(gtaoRawSlot as unknown as T.Texture, q, int(0)).toVar();
-      const code = guide.x.mul(255).round().mul(256).add(guide.y.mul(255).round()).toVar();
-      const vz = positionView.z.negate().toVar();
-      const zs = select(code.lessThan(0.5), float(0), float(GUIDE_Z_MIN).mul(code.sub(1).div(65534).mul(GUIDE_LOG).exp2()));
-      const tol = vz.mul(0.025).max(0.03);
-      const ok = code.greaterThan(0.5).and(zs.sub(vz).abs().lessThanEqual(tol))
-        .and(octDecodeNode(guide.zw).dot(normalWorldGeometry).greaterThanEqual(0.75));
-      const s = textureLoad(gtaoResultSlot as unknown as T.Texture, q, int(0));
-      out.assign(select(ok, s, occlusionFallback(normalWorldGeometry)));
-    }).Else(() => {
-      out.assign(occlusionFallback(normalWorldGeometry));
-    });
-    return out;
-  });
+  const gtaoFastWgsl = wgslFn(`
+fn gtaoFast(rawTex: texture_2d<f32>, resTex: texture_2d<f32>, enabled: f32, size: vec2f, screenXY: vec2f, vz: f32, nWorld: vec3f) -> vec4f {
+  let l1 = abs(nWorld.x) + abs(nWorld.y) + abs(nWorld.z);
+  let np = nWorld.xy / max(l1, 1e-6);
+  let fold = (1.0 - abs(np.yx)) * select(vec2f(-1.0), vec2f(1.0), np >= vec2f(0.0));
+  let fb = vec4f(select(fold, np, nWorld.z >= 0.0) * 0.5 + 0.5, 1.0, 1.0);
+  if (enabled <= 0.5) { return fb; }
+  let maxXy = vec2i(size) - vec2i(1);
+  let q = clamp(vec2i(floor(screenXY * 0.5)), vec2i(0), maxXy);
+  let guide = textureLoad(rawTex, q, 0);
+  let code = round(guide.x * 255.0) * 256.0 + round(guide.y * 255.0);
+  if (code < 0.5) { return fb; }
+  let zs = ${GUIDE_Z_MIN} * exp2((code - 1.0) / 65534.0 * ${GUIDE_LOG});
+  let tol = max(vz * 0.025, 0.03);
+  if (abs(zs - vz) > tol) { return fb; }
+  let f = guide.zw * 2.0 - 1.0;
+  let nz = 1.0 - abs(f.x) - abs(f.y);
+  let t = max(-nz, 0.0);
+  let sx = select(-1.0, 1.0, f.x >= 0.0);
+  let sy = select(-1.0, 1.0, f.y >= 0.0);
+  let gn = normalize(vec3f(f.x - sx * t, f.y - sy * t, nz));
+  if (dot(gn, nWorld) < 0.75) { return fb; }
+  return textureLoad(resTex, q, 0);
+}`);
 
-  // Single-load cloud transmittance (reusable parameterized WGSL Fn, 0 samplers).
-  const cloudFastFn = Fn(([p]: [V3]) => {
-    const key = cloudSheet.keyDir;
-    const t = float(CLOUD_HEIGHT).sub(p.y).max(0).div(key.y.max(0.1));
-    const off = key.xz.mul(t), l = off.length();
-    const q = p.xz.add(off.mul(float(4000).div(l.max(4000)))).toVar();
-    const s = q.sub(cloudSheet.offset).div(CLOUD_EXTENT / CLOUD_SIZE).floor();
-    const c = ivec2(s.mod(CLOUD_SIZE).add(CLOUD_SIZE).mod(CLOUD_SIZE));
-    const n = textureLoad(cloudSheet.texture, c, int(0)).r;
-    const km = q.x.mul(0.00113).add(1.7).sin().mul(q.y.mul(0.00089).add(0.4).sin()).mul(0.2).add(0.8);
-    const amt = cloudSheet.params.x;
-    const cc = smoothstep(amt.oneMinus().sub(0.15), amt.oneMinus().add(0.15), n.mul(km));
-    return cc.mul(cloudSheet.params.y.clamp(0, 1)).mul(-CLOUD_MAX_REDUCTION).add(1);
-  });
+  const cloudFastWgsl = wgslFn(`
+fn cloudFast(tex: texture_2d<f32>, p: vec3f, keyDir: vec3f, offset: vec2f, params: vec2f) -> f32 {
+  let t = max(${CLOUD_HEIGHT}.0 - p.y, 0.0) / max(keyDir.y, 0.1);
+  let off = keyDir.xz * t;
+  let l = length(off);
+  let q = p.xz + off * (4000.0 / max(l, 4000.0));
+  let s = floor((q - offset) / ${CLOUD_EXTENT / CLOUD_SIZE});
+  let sz = f32(${CLOUD_SIZE});
+  let m = s - floor(s / sz) * sz;
+  let c = vec2i(m);
+  let n = textureLoad(tex, c, 0).r;
+  let km = sin(q.x * 0.00113 + 1.7) * sin(q.y * 0.00089 + 0.4) * 0.2 + 0.8;
+  let invAmt = 1.0 - params.x;
+  let cc = smoothstep(invAmt - 0.15, invAmt + 0.15, n * km);
+  return 1.0 - cc * clamp(params.y, 0.0, 1.0) * ${CLOUD_MAX_REDUCTION};
+}`);
 
-  // 2-tap Z-linear IGN-jittered froxel lookup (cached once per FroxelFog as a reusable WGSL Fn).
+  const airFastWgsl = wgslFn(`
+fn airFast(
+  vol: texture_3d<f32>, dims: vec3f, viewMat: mat4x4f, projMat: mat4x4f,
+  camPos: vec3f, tail: vec4f, keyDir: vec3f, keyRad: vec3f, ambient: vec3f,
+  screenXY: vec2f, pos: vec3f
+) -> vec4f {
+  let pv = (viewMat * vec4f(pos, 1.0)).xyz;
+  let z = max(-pv.z, ${FROXEL_NEAR});
+  let clip = projMat * vec4f(pv, 1.0);
+  let ndc = clip.xy / max(clip.w, 1e-5);
+  let jx = fract(52.9829189 * fract(screenXY.x * 0.06711056 + screenXY.y * 0.00583715));
+  let jy = fract(52.9829189 * fract(screenXY.x * 0.03171056 + screenXY.y * 0.07133715));
+  let xy = vec2i(floor(vec2f((ndc.x * 0.5 + 0.5) * dims.x, (-ndc.y * 0.5 + 0.5) * dims.y) + vec2f(jx, jy) - 0.5));
+  let cx = clamp(xy.x, 0, i32(dims.x) - 1);
+  let cy = clamp(xy.y, 0, i32(dims.y) - 1);
+  let di = i32(dims.z);
+  let kz = min(log(z / ${FROXEL_NEAR}) / ${FROXEL_LOG_RATIO} * dims.z, dims.z) - 1.0;
+  let kf = floor(kz);
+  let k0 = i32(kf);
+  let fz = kz - kf;
+  var v0 = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (k0 >= 0) { v0 = textureLoad(vol, vec3i(cx, cy, clamp(k0, 0, di - 1)), 0); }
+  let k1 = k0 + 1;
+  var v1 = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (k1 >= 0) { v1 = textureLoad(vol, vec3i(cx, cy, clamp(k1, 0, di - 1)), 0); }
+  let v = mix(v0, v1, fz);
+  let far = max(z - ${FROXEL_FAR}.0, 0.0) * (distance(pos, camPos) / z);
+  let sigma = max(tail.x, 1e-6);
+  let mu = dot(normalize(pos - camPos), keyDir);
+  let hg1 = ${(1 - 0.62 * 0.62) / (4 * Math.PI)} / pow(1.3844 - 1.24 * mu, 1.5);
+  let hg2 = ${(1 - 0.85 * 0.85) / (4 * Math.PI)} / pow(1.7225 - 1.70 * mu, 1.5);
+  let phase = 0.72 * hg1 + 0.28 * hg2;
+  let src = (ambient + keyRad * phase) * (sigma * 0.91);
+  let t = exp(-sigma * far);
+  let S = v.rgb + src * v.a * (1.0 - t) / sigma;
+  let Tr = v.a * t;
+  return vec4f(S, 1.0 - Tr);
+}`);
+
+  const cloudTexNode = texture(cloudSheet.texture);
+  const gtaoFastFn = () => gtaoFastWgsl(
+    gtaoRawSlot, gtaoResultSlot, gtaoEnabled, gtaoSizeU, screenCoordinate.xy, positionView.z.negate(), normalWorldGeometry,
+  ) as Node<'vec4'>;
+
   const airFastCache = new WeakMap<FroxelFog, (p: V3) => Node<'vec4'>>();
   const airFast = (fog: FroxelFog, p: V3): Node<'vec4'> => {
     let fn = airFastCache.get(fog);
     if (!fn) {
-      const [w, h, d] = fog.dims, fu = fog.uniforms, vol = fog.integrated;
-      const compiled = Fn(([pos]: [V3]) => {
-        const pv = fu.view.mul(vec4(pos, 1)).xyz.toVar();
-        const z = pv.z.negate().max(FROXEL_NEAR).toVar();
-        const clip = fu.projection.mul(vec4(pv, 1));
-        const ndc = clip.xy.div(clip.w.max(1e-5));
-        const jx = screenCoordinate.x.mul(0.06711056).add(screenCoordinate.y.mul(0.00583715)).fract().mul(52.9829189).fract();
-        const jy = screenCoordinate.x.mul(0.03171056).add(screenCoordinate.y.mul(0.07133715)).fract().mul(52.9829189).fract();
-        const xy = ivec2(vec2(ndc.x.mul(0.5).add(0.5).mul(w), ndc.y.mul(-0.5).add(0.5).mul(h)).add(vec2(jx, jy).sub(0.5)).floor()).toVar();
-        const cx = iclamp(xy.x, 0, int(w - 1)), cy = iclamp(xy.y, 0, int(h - 1));
-        const kz = z.div(FROXEL_NEAR).log().div(FROXEL_LOG_RATIO).mul(d).min(d).sub(1).toVar();
-        const k0 = int(kz.floor()).toVar();
-        const fz = kz.sub(kz.floor());
-        const v0 = select(k0.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k0, 0, int(d - 1)))));
-        const k1 = k0.add(1);
-        const v1 = select(k1.lessThan(0), vec4(0, 0, 0, 1), texture3D(vol).load(ivec3(cx, cy, iclamp(k1, 0, int(d - 1)))));
-        const v = mix(v0, v1, fz).toVar();
-        const far = z.sub(FROXEL_FAR).max(0).mul(pos.distance(fu.cameraPosition).div(z));
-        const sigma = fu.tail.x.max(1e-6), mu = pos.sub(fu.cameraPosition).normalize().dot(fu.keyDir);
-        const src = fu.ambient.add(fu.keyRadiance.mul(dualPhaseNode(mu))).mul(sigma.mul(0.91));
-        const t = sigma.mul(far).negate().exp();
-        const S = v.rgb.add(src.mul(v.a).mul(t.oneMinus()).div(sigma));
-        const Tr = v.a.mul(t);
-        return vec4(S, Tr.oneMinus());
-      });
-      fn = (pos: V3) => compiled(pos) as Node<'vec4'>;
+      const [w, h, d] = fog.dims, fu = fog.uniforms, volNode = texture3D(fog.integrated);
+      const dimsNode = vec3(w, h, d);
+      fn = (pos: V3) => airFastWgsl(
+        volNode, dimsNode, fu.view, fu.projection, fu.cameraPosition,
+        fu.tail, fu.keyDir, fu.keyRadiance, fu.ambient, screenCoordinate.xy, pos,
+      ) as Node<'vec4'>;
       airFastCache.set(fog, fn);
     }
     return fn(p);
@@ -521,28 +547,34 @@ function lightingBridge(e2: E2BridgeState): {
     return vec4(fogColorU.mul(a), a);
   };
 
-  // Pre-build one reusable parameterized WGSL Fn per visibility variant so Three r186 emits a 1-line WGSL call
-  // instead of re-expanding 400+ nested StackNodes inside setupLighting (eliminates 50+ ms compileAsync stalls).
-  const makeKeyVisFn = (csm: (pos: V3, norm: V3) => Node<'float'>) => Fn(([p, n]: [V3, V3]) => {
-    const vis = float(1).toVar();
-    const sv = scalar(u.uShadowVis).toVar();
-    If(sv.greaterThan(1e-4).and(shadowReady.greaterThan(.5)), () => {
-      vis.assign(mix(float(1), csm(p, n), sv));
-    }).ElseIf(sv.greaterThan(1e-4), () => {
-      vis.assign(mix(float(1), coverFallback(p), sv));
-    });
-    If(vis.greaterThan(0.001).and(scalar(u.uCloudAmt).greaterThan(1e-4)), () => {
-      vis.mulAssign(cloudFastFn(p));
-    });
-    return vis;
-  });
+  const combineKeyVisWgsl = wgslFn(`
+fn combineKeyVis(
+  rawCsm: f32, coverVal: f32, shadowReady: f32, sv: f32,
+  cloudTex: texture_2d<f32>, p: vec3f, keyDir: vec3f, offset: vec2f, params: vec2f, cloudAmt: f32
+) -> f32 {
+  var vis = 1.0;
+  if (sv > 1e-4) {
+    let sh = select(coverVal, select(coverVal, rawCsm, rawCsm >= 0.0), shadowReady > 0.5);
+    vis = mix(1.0, sh, sv);
+  }
+  if (vis > 0.001 && cloudAmt > 1e-4) {
+    vis *= cloudFast(cloudTex, p, keyDir, offset, params);
+  }
+  return vis;
+}`, [cloudFastWgsl as unknown as never]);
+
+  const makeKeyVisFn = (csm: (pos: V3, norm: V3) => Node<'float'>) => (p: V3, n: V3): Node<'float'> =>
+    combineKeyVisWgsl(
+      csm(p, n), coverFallback(p), shadowReady, scalar(u.uShadowVis),
+      cloudTexNode, p, cloudSheet.keyDir, cloudSheet.offset, cloudSheet.params, scalar(u.uCloudAmt),
+    ) as Node<'float'>;
   const keyVisHighFn = makeKeyVisFn(csmHigh);
   const keyVisSmoothFn = makeKeyVisFn(csmSmooth);
   const keyVisFoliageHighFn = makeKeyVisFn(csmFoliageHigh);
   const keyVisFoliageSmoothFn = makeKeyVisFn(csmFoliageSmooth);
   const keyVisActorHighFn = makeKeyVisFn(csmActorHigh);
 
-  const keyVisibilitySmooth = (p: V3, n: V3): Node<'float'> => keyVisSmoothFn(p, n) as Node<'float'>;
+  const keyVisibilitySmooth = (p: V3, n: V3): Node<'float'> => keyVisSmoothFn(p, n);
   const keyVisibilityFast = (p: V3, n: V3): Node<'float'> => Fn(() =>
     (isSmoothTier() ? keyVisSmoothFn(p, n) : keyVisActorHighFn(p, n)))() as Node<'float'>;
 
@@ -636,6 +668,8 @@ export interface MountedEnvironment extends EnvPasses {
   renderWave3(gpu: T.WebGPURenderer, frame: EnvFrame, target: T.RenderTarget, shown: boolean): boolean;
   clearWave3Water(): void;
   releaseWave3Window(win: EnvWindow): void;
+  /** True when the current serial's opaque depth prepass populated `target.depthTexture` so forward can load depth. */
+  prepassDepthReady?(serial: number, target: T.RenderTarget): boolean;
 }
 
 export function createEnvPasses(options: EnvOptions): MountedEnvironment {
@@ -713,13 +747,32 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     return cam;
   };
   const shadowCams = [makeShadowCam(), makeShadowCam(), makeShadowCam(), makeShadowCam()] as const;
-  const cascadeShadowMat = owner.own(new T.NodeMaterial());
-  cascadeShadowMat.colorNode = vec4(0, 0, 0, 1);
-  cascadeShadowMat.colorWrite = false;
-  (cascadeShadowMat as T.NodeMaterial & { isShadowPassMaterial?: boolean }).isShadowPassMaterial = true;
-  cascadeShadowMat.name = 'E2CascadeShadowMaterial';
-  cascadeShadowMat.blending = T.NoBlending;
-  cascadeShadowMat.fog = false;
+  const makeCascadeShadowMat = (idx: number) => {
+    const mat = owner.own(new T.MeshBasicNodeMaterial({
+      colorWrite: false,
+      fog: false,
+      toneMapped: false,
+      blending: T.NoBlending,
+    }));
+    mat.colorNode = vec4(0, 0, 0, 1);
+    (mat as T.MeshBasicNodeMaterial & { isShadowPassMaterial?: boolean }).isShadowPassMaterial = true;
+    mat.name = 'E2CascadeShadowMaterial:' + idx;
+    return mat;
+  };
+  // Distinct per-cascade materials and 1-slot MRT nodes give each shadow cascade (C0, C1, C2, C1-cache) its own
+  // Three r186 RenderContext and uniform buffers so single-submit queue gathering never overwrites C0/C1 matrices
+  // when C2 draws on mod-4 frames.
+  const cascadeShadowMats = [0, 1, 2, 3].map(makeCascadeShadowMat);
+  const shadowMrtCache = new Map<string, T.MRTNode>();
+  function shadowMrtFor(rt: T.RenderTarget): T.MRTNode {
+    const texName = rt.textures[0]?.name || 'output';
+    let node = shadowMrtCache.get(texName);
+    if (!node) {
+      node = mrt({ [texName]: output });
+      shadowMrtCache.set(texName, node);
+    }
+    return node;
+  }
   const basePrepassOut = mrt({ output: vec4(0, 0, 0, 1) });
   const prepassMRT = mrt({ output: vec4(0, 0, 0, 1), motionDepth: vec4(0.5, 0.5, 1, 0) });
   const prepassMaterials = new Set<T.Material>();
@@ -854,6 +907,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let fogParity = 0;
   let fogTier: 'none' | 'smooth' | 'high' = 'none';
   let fogRowName = 'env:froxel-fog';
+  let fogHistRowName: string | null = null;
+  let fogHistReserved = false;
+  const fogIntegratedBytes = (smoothMode: boolean) => froxelBytes(smoothMode) / 3;
+  const fogHistoryBytes = (smoothMode: boolean) => froxelBytes(smoothMode) - fogIntegratedBytes(smoothMode);
   const fogCam = new T.PerspectiveCamera();
   const prevCamPos = new T.Vector3();
   const fogFrame: {
@@ -1039,6 +1096,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       fogObj.integrated.image = { width: 1, height: 1, depth: 1 };
       fogObj.integrated.needsUpdate = true;
     }
+    if (fogHistRowName && fogHistRowName !== highBundleRow) releaseRow(fogHistRowName);
+    fogHistRowName = null;
+    fogHistReserved = false;
     fogObj = new FroxelFog(makeFogSites(smoothMode), smoothMode);
     fogKernels = [
       [fogObj.inject[0], fogObj.integrate[1]],
@@ -1047,7 +1107,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     fogParity = 0;
     fogTier = smoothMode ? 'smooth' : 'high';
     fogRowName = rowName;
-    options.ledger?.own?.(rowName, 'env', ...fogObj.volumes);
+    // Ortho views only sample the integrated volume; the two history volumes are reserved lazily on first perspective compute.
+    options.ledger?.own?.(rowName, 'env', fogObj.integrated);
     if (active) scene.fogNode = makeSceneFogNode();
   }
   function disposeFog() {
@@ -1062,6 +1123,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     fogKernels = null;
     fogParity = 0;
     fogTier = 'none';
+    if (fogHistRowName && fogHistRowName !== highBundleRow) releaseRow(fogHistRowName);
+    fogHistRowName = null;
+    fogHistReserved = false;
     releaseRow(fogRowName);
     fogRowName = 'env:froxel-fog';
   }
@@ -1073,10 +1137,44 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     { ...light, keyVisibility:keyVisibilityFast, irradiance:irradianceFast },u,() => tierSmooth,sceneOutputs);
   const territory = createWebGPUTerritory(u,owner), markers = createWebGPUStimuli(owner);
   root.add(territory.curtains,markers.group);
-  const fruit = field ? createFruitLayer(world,owner,u.uFieldFruit) : null;
-  const overview = field && container ? owner.own(createOverview(world,field.river,u,owner,container)) : undefined;
-  if (overview) { bindOverview(overview.group,u,history,owner); root.add(overview.group); }
-  if (fruit) { bindOverview(fruit.mesh,u,history,owner); root.add(fruit.mesh); }
+  // Field overview fruit overlay is invisible in normal Close/RTS views; reserve its ~1.66 MB lazily on first show.
+  const fruitOwner = field ? owner.own(new EnvOwner()) : null;
+  const fruit = field ? createFruitLayer(world,fruitOwner!,u.uFieldFruit) : null;
+  let fruitInv: GpuInventory | null = null;
+  let fruitReserved = false;
+  const overviewOwner = field && container ? owner.own(new EnvOwner()) : null;
+  const overview = field && container ? overviewOwner!.own(createOverview(world,field.river,u,overviewOwner!,container)) : undefined;
+  let overviewCanopyInv: GpuInventory | null = null;
+  let overviewExtraInv: GpuInventory | null = null;
+  let overviewReserved = false;
+  let overviewExtraReserved = false;
+  let overviewCanopyMesh: T.Object3D | undefined;
+  if (overview) {
+    bindOverview(overview.group,u,history,overviewOwner!);
+    overview.group.visible = false;
+    root.add(overview.group);
+    overviewCanopyMesh = overview.group.children.find(c => c.name === 'overview-canopy');
+    if (options.ledger) {
+      overviewCanopyInv = new GpuInventory();
+      if (overviewCanopyMesh) overviewCanopyInv.tree(overviewCanopyMesh);
+      if (fruit) overviewCanopyInv.texture(u.uFieldFruit.value);
+      overviewExtraInv = new GpuInventory(overviewCanopyInv);
+      for (const tex of overviewOwner!.maps) overviewExtraInv.texture(tex);
+      for (const g of overviewOwner!.geometries) overviewExtraInv.geometry(g);
+      overviewExtraInv.tree(overview.group);
+    }
+  }
+  if (fruit) {
+    bindOverview(fruit.mesh,u,history,fruitOwner!);
+    fruit.mesh.visible = false;
+    root.add(fruit.mesh);
+    if (options.ledger) {
+      fruitInv = new GpuInventory(overviewCanopyInv ?? undefined);
+      for (const tex of fruitOwner!.maps) fruitInv.texture(tex);
+      for (const g of fruitOwner!.geometries) fruitInv.geometry(g);
+      fruitInv.tree(fruit.mesh);
+    }
+  }
   const position = (id: number,out: T.Vector3) => view.feed?.getPosition(id,out) ?? false;
   const beliefs = container ? owner.own(createWebGPUBeliefs(world,owner,container,position)) : undefined;
   if (beliefs) root.add(beliefs.mesh);
@@ -1089,8 +1187,6 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     for (const tex of owner.maps) shared.texture(tex);
     for (const g of owner.geometries) if (g !== rig.sky.geometry) shared.geometry(g);
     shared.texture(u.uNoise.value); shared.texture(history.map);
-    if (overview) shared.tree(overview.group);
-    if (fruit) shared.tree(fruit.mesh);
     if (beliefs) shared.tree(beliefs.mesh);
     // A detached compile can reach keyVisibility before the first setTier/begin().
     if (!rows.reserve('env:shared',shared.bytes) || !rows.reserve('env:shadow-map',shadowTargetTotalBytes(true))) {
@@ -1163,8 +1259,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       pre.mrtNode = typeof (rawMrt as { merge?: unknown })?.merge === 'function'
         ? basePrepassOut.merge(rawMrt)
         : rawMrt;
-      // Half-res GTAO needs solid opaque terrain/wood/rock geometry only; skip high-overdraw alpha-tested foliage cutouts at draw time.
-      if (!alphaCutout) prepassMaterials.add(pre);
+      // Half-res GTAO needs solid near/mid opaque geometry only; skip alpha-tested foliage cutouts and distant/tiny meshes.
+      const skipPrepass = alphaCutout || o.name === 'far-ground' || o.name === 'far-canopy' || o.name === 'twigs' || o.name === 'fallen-fruit';
+      if (!skipPrepass) prepassMaterials.add(pre);
       passes.push({mesh:o,color,pre});
     });
   }
@@ -1309,7 +1406,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     const wantLogical = isReversed ? 1 : 0;
     let savedLogicalDepth: number | undefined;
     try {
-      rGpu.setMRT?.(null);
+      rGpu.setMRT?.(shadowMrtFor(target));
       rGpu.setRenderTarget?.(target);
       if (prevLogical !== wantLogical) {
         savedLogicalDepth = prevLogical;
@@ -1337,7 +1434,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (!canRender || !rGpu || !rtTarget || !transform) {
       return (drawCasters(cascadeIdx, group) as unknown) === true;
     }
-    const cam = rtTarget === shadowCacheTarget ? shadowCams[3] : shadowCams[cascadeIdx];
+    const slot = rtTarget === shadowCacheTarget ? 3 : cascadeIdx;
+    const cam = shadowCams[slot];
+    const shadowMat = cascadeShadowMats[slot];
     cam.matrixWorldInverse.copy(transform.view);
     cam.matrixWorld.copy(transform.view).invert();
     cam.projectionMatrix.copy(transform.projection);
@@ -1358,13 +1457,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     activeCasterGroup = group;
     activeRenderGpu = rGpu;
     cascadeCallbackInvoked = 0;
-    const prevDepthFunc = cascadeShadowMat.depthFunc;
+    const prevDepthFunc = shadowMat.depthFunc;
     try {
       // Reverse-Z projections always map near -> 1, far -> 0: Three flips LessEqualDepth -> greater-equal when
       // reversedDepthBuffer is true, and keeps GreaterEqualDepth -> greater-equal on normal-depth renderers.
-      cascadeShadowMat.depthFunc = isReversed ? T.LessEqualDepth : T.GreaterEqualDepth;
+      shadowMat.depthFunc = isReversed ? T.LessEqualDepth : T.GreaterEqualDepth;
       if (rGpu.shadowMap) rGpu.shadowMap.enabled = false;
-      rGpu.setMRT?.(null);
+      rGpu.setMRT?.(shadowMrtFor(rtTarget));
       rGpu.setRenderTarget?.(rtTarget);
       if (loadExistingDepth) {
         rGpu.autoClear = false;
@@ -1384,7 +1483,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
           rGpu.setClearDepth?.(wantLogical);
         }
       }
-      scene.overrideMaterial = cascadeShadowMat;
+      scene.overrideMaterial = shadowMat;
       rGpu.setRenderObjectFunction?.(cascadeRenderObject);
       rGpu.render(scene, cam);
       const isLiveWebGpu = rGpu.isWebGPURenderer === true && rGpu.hasInitialized?.() === true;
@@ -1395,7 +1494,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     } finally {
       activeRenderGpu = null;
       activeCasterGroup = 'all';
-      cascadeShadowMat.depthFunc = prevDepthFunc;
+      shadowMat.depthFunc = prevDepthFunc;
       scene.overrideMaterial = prevOverride;
       if (rGpu.setRenderObjectFunction) rGpu.setRenderObjectFunction(prevFn ?? null);
       if (savedLogicalDepth !== undefined) rGpu.setClearDepth?.(savedLogicalDepth);
@@ -1501,8 +1600,16 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         allocateSh(true, 'env:sh-gi');
       }
       if (fogTier !== 'smooth') {
-        if (!rows.reserve('env:froxel-fog', froxelBytes(true))) return false;
+        if (!rows.reserve('env:froxel-fog', fogIntegratedBytes(true))) return false;
         allocateFog(true, 'env:froxel-fog');
+        if (perspective && fogObj) {
+          const hRow = 'env:froxel-fog:hist';
+          if (rows.reserve(hRow, fogHistoryBytes(true))) {
+            options.ledger?.own?.(hRow, 'env', fogObj.volumes[0], fogObj.volumes[1]);
+            fogHistRowName = hRow;
+            fogHistReserved = true;
+          }
+        }
       }
       for (let i = 0; i < foliageList.length; i++) {
         if (!foliageList[i].tier.set(true)) return false;
@@ -1522,7 +1629,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (needShadow) needed += shadowTargetTotalBytes(false);
     if (needGtao) needed += gtaoBytes(false);
     if (needSh) needed += shBytes(false);
-    if (needFog) needed += froxelBytes(false);
+    if (needFog) needed += fogIntegratedBytes(false);
     for (let i = 0; i < foliageList.length; i++) {
       const entry = foliageList[i];
       if (entry.fullLevels > 1 && entry.tier.texture.mipmaps.length < entry.fullLevels) needed += entry.fullBytes;
@@ -1597,7 +1704,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         stagedBytes.push(bytes);
       }
       if (needFog) {
-        const bytes = froxelBytes(false);
+        const bytes = fogIntegratedBytes(false);
         if (!rows.reserve(fogCand, bytes)) {
           abortStagedHigh();
           if (smoothIntact) { tierSmooth = true; if (prevSmooth !== tierSmooth) invalidateTierMaterials(); return true; }
@@ -1782,6 +1889,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     setPrepass(enabled) {
       applyPrepass(enabled);
     },
+    prepassDepthReady(s, target) {
+      return prepassRecord.serial === s && prepassRecord.target === target && prepassRecord.writers >= 1;
+    },
     begin(frame,loads) {
       check(frame);
       if (loads.serial!==frame.serial || loads.count>MAX_ACTORS) throw Error('Invalid same-frame supports');
@@ -1805,7 +1915,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const weight=overview ? overviewWeight(hf,perspective) : 0;
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
-      cloudSheet.update(dt,env.windDir,u.uWind.value,env.cloud,env.daylight,u.uKeyDir.value);
+      const cloudDt = frame.simRate > 0 ? dt : 0;
+      cloudSheet.update(cloudDt,env.windDir,u.uWind.value,env.cloud,env.daylight,u.uKeyDir.value);
       u.uCloudAmt.value=env.cloud*env.daylight;
       // Fit E2 reverse-Z cascades from this frame's unjittered camera, then fit
       // the shared key shadow camera to cover the active CSM reach for culler.update.
@@ -1867,11 +1978,46 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
         overviewOpts.viewW = viewW; overviewOpts.viewH = viewH;
         overviewOpts.selectedId = view.selectedId ?? null; overviewOpts.highlightTroopId = view.highlightTroopId ?? null;
         overview.update(world,overviewOpts);
+        if (overview.group.visible && overviewCanopyInv && !overviewReserved) {
+          if (rows.reserve('env:field-overview', overviewCanopyInv.bytes)) {
+            overviewCanopyInv.claim(options.ledger, 'env:field-overview');
+            overviewReserved = true;
+          } else {
+            overview.group.visible = false;
+          }
+        }
+        if (overview.group.visible && overviewExtraInv && !overviewExtraReserved) {
+          let needsExtra = false;
+          const children = overview.group.children;
+          for (let i = 0; i < children.length; i++) {
+            const c = children[i];
+            if (c !== overviewCanopyMesh && c.visible) { needsExtra = true; break; }
+          }
+          if (needsExtra) {
+            if (rows.reserve('env:field-overview-extra', overviewExtraInv.bytes)) {
+              overviewExtraInv.claim(options.ledger, 'env:field-overview-extra');
+              overviewExtraReserved = true;
+            } else {
+              for (let i = 0; i < children.length; i++) {
+                const c = children[i];
+                if (c !== overviewCanopyMesh) c.visible = false;
+              }
+            }
+          }
+        }
       }
       if (fruit) {
         fruitOpts.camera = camera; fruitOpts.viewW = viewW; fruitOpts.viewH = viewH;
         fruitOpts.on = layers.fruit; fruitOpts.hf = hf; fruitOpts.perspective = perspective; fruitOpts.daylight = env.daylight;
         fruit.update(world,fruitOpts);
+        if (fruit.mesh.visible && fruitInv && !fruitReserved) {
+          if (rows.reserve('env:field-fruit', fruitInv.bytes)) {
+            fruitInv.claim(options.ledger, 'env:field-fruit');
+            fruitReserved = true;
+          } else {
+            fruit.mesh.visible = false;
+          }
+        }
       }
       if (beliefs) {
         beliefOpts.camera = camera; beliefOpts.viewW = viewW; beliefOpts.viewH = viewH;
@@ -2128,13 +2274,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
           gridFrame.originX = frame.win.origin[0];
           gridFrame.originZ = frame.win.origin[1];
           gridFrame.minGround = activeMinGround;
-          const skyScale = rig.hemi.intensity / Math.PI + scene.environmentIntensity * 1.32;
+          const skyScale = rig.hemi.intensity / Math.PI + scene.environmentIntensity * 1.62;
           probeLight.zenith.copy(rig.hemi.color).multiplyScalar(skyScale);
           probeLight.horizon.copy(rig.hemi.color).lerp(rig.fogColor, .45).multiplyScalar(skyScale * .95);
           probeLight.keyRadiance.copy(rig.key.color).multiplyScalar(rig.key.intensity);
           probeLight.keyDir.copy(u.uKeyDir.value);
-          probeLight.leafAlbedo.setRGB(.24, .32, .16);
-          probeLight.earthAlbedo.copy(rig.hemi.groundColor).multiplyScalar(.85).addScalar(.06 + scene.environmentIntensity * .35);
+          probeLight.leafAlbedo.setRGB(.34, .44, .22);
+          probeLight.earthAlbedo.copy(rig.hemi.groundColor).multiplyScalar(1.0).addScalar(.08 + scene.environmentIntensity * .42);
           probeLight.wet = frame.env.wet;
           if (shLastSerial !== frame.serial) {
             shLastSerial = frame.serial;
@@ -2161,8 +2307,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
             fogFrame.wind = u.uWind.value;
             fogFrame.windDir.copy(frame.env.windDir);
             fogFrame.keyDir.copy(u.uKeyDir.value);
-            fogFrame.keyRadiance.copy(rig.key.color).multiplyScalar(rig.key.intensity);
-            fogFrame.ambient.copy(rig.fogColor).multiplyScalar(.48);
+            fogFrame.keyRadiance.copy(rig.key.color).multiplyScalar(rig.key.intensity * .85);
+            fogFrame.ambient.copy(rig.fogColor).multiplyScalar(.36);
             fogFrame.moonDir.copy(frame.env.moonDir);
             fogFrame.moonRadiance.setRGB(.55, .66, 1).multiplyScalar(frame.env.moonLight * frame.env.night * (1 - frame.env.cloud * .8) * .6);
             fogFrame.flash.copy(rig.flash.color).multiplyScalar(rig.flash.intensity * .25);
@@ -2172,10 +2318,25 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
             fogFrame.speed = reset || frame.dt <= 0 ? 0 : frame.camera.position.distanceTo(prevCamPos) / frame.dt;
             fogObj.update(fogFrame as FogFrame);
             if (fogKernels && typeof (gpu as { compute?: unknown } | null)?.compute === 'function') {
-              rGpu?.setRenderTarget?.(null);
-              rGpu?.setMRT?.(null);
-              gpu.compute(fogKernels[fogParity]);
-              fogParity = 1 - fogParity;
+              let histReady = fogHistReserved;
+              if (!histReady) {
+                const histBytes = fogHistoryBytes(fogTier === 'smooth');
+                const hRow = fogRowName === highBundleRow ? 'env:froxel-fog:hist' : fogRowName + ':hist';
+                if (rows.reserve(hRow, histBytes)) {
+                  options.ledger?.own?.(hRow, 'env', fogObj.volumes[0], fogObj.volumes[1]);
+                  fogHistRowName = hRow;
+                  fogHistReserved = true;
+                  histReady = true;
+                }
+              }
+              if (histReady) {
+                rGpu?.setRenderTarget?.(null);
+                rGpu?.setMRT?.(null);
+                gpu.compute(fogKernels[fogParity]);
+                fogParity = 1 - fogParity;
+              } else {
+                fogObj.uniforms.tail.value.y = 0;
+              }
             }
           } else {
             fogObj.uniforms.tail.value.y = 0;

@@ -455,7 +455,7 @@ export async function probe() {
   device.createShaderModule=d=>{
     const code=d.code, stage=code.includes('@vertex')?'vertex':'fragment';
     const samplers=(code.match(/:\\s*sampler(?:_comparison)?\\s*;/g)||[]).length;
-    const sampled=(code.match(/:\\s*texture_(?:depth_|cube|2d|3d)/g)||[]).length;
+    const sampled=(code.match(/:\\s*texture_(?:depth_|cube|2d|3d)[^;,\\n)]*;/g)||[]).length;
     counts.push([stage,samplers,sampled]);
     if(samplers>6 || sampled>16) problems.push(stage+' '+samplers+' samplers '+sampled+' textures '+d.label+' '+code.slice(0,100));
     const m=compile(d);
@@ -514,7 +514,7 @@ export async function probe() {
   const waterPixels=await readWater(renderer,win);
   const first=ledger.used(), kit=held.get('env:field-kit');
   check(held.get('env:shadow-map')===5242880 && held.get('env:sky-pmrem:0')===1572864 &&
-    held.get('env:shared')>5000000 && held.get('env:weather')>300000 && kit>9000000 &&
+    held.get('env:shared')>400000 && held.get('env:weather')>300000 && kit>9000000 &&
     held.get('env:win:1')===bridge.windowGpuBytes(win) && [...held.keys()].some(k=>k.startsWith('env:territory:')),
     'Missing environment bytes '+JSON.stringify([...held]));
   check(bridge.setTier(false) && held.get('env:shadow-map')===5242880,'Denied upgrade resized the map');

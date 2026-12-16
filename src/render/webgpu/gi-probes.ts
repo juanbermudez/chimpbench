@@ -1,5 +1,5 @@
 import * as T from 'three/webgpu';
-import { Fn, If, array, float, mix, getShIrradianceAt, globalId, instancedArray, int, ivec3, smoothstep, texture3D, textureStore, uniform, uint, vec2, vec3, vec4 } from 'three/tsl';
+import { Fn, If, array, float, mix, getShIrradianceAt, globalId, instancedArray, int, ivec3, smoothstep, texture3D, textureStore, uniform, uint, vec2, vec3, vec4, wgslFn } from 'three/tsl';
 
 // E2 canopy irradiance volume: 32 × 8 × 32 L2 SH probes over the 256 × 40 × 256 m
 // window, packed in LightProbeGridNode's slab layout. Radiance from 16
@@ -617,43 +617,50 @@ export function irradianceEvaluatorL0(atlas: T.Texture, min: T.Node<'vec3'>, sky
   };
 }
 
+const shEvalL1NearestWgsl = wgslFn(`
+fn shEvalL1Nearest(atlas: texture_3d<f32>, minPos: vec3f, p: vec3f, dir: vec3f) -> vec4f {
+  let g = (p - minPos) / vec3f(${SH_PITCH[0]}.0, ${SH_PITCH[1]}.0, ${SH_PITCH[2]}.0) - 0.5;
+  let hi = vec3f(${SH_NX - 1}.0, ${SH_NY - 1}.0, ${SH_NZ - 1}.0);
+  let gc = clamp(g, vec3f(0.0), hi);
+  let e = abs(g - gc);
+  let weight = 1.0 - smoothstep(0.0, 1.0, max(e.x, max(e.y, e.z)));
+  let jit = fract(52.9829189 * fract(p.x * 0.06711056 + p.z * 0.00583715 + p.y * 0.0317));
+  let cell = clamp(round(gc + (jit - 0.5)), vec3f(0.0), hi);
+  let ci = vec3i(cell);
+  let s0 = textureLoad(atlas, vec3i(ci.x, ci.y, ci.z + 1), 0);
+  let s1 = textureLoad(atlas, vec3i(ci.x, ci.y, ci.z + ${SH_SLAB_DEPTH + 1}), 0);
+  let s2 = textureLoad(atlas, vec3i(ci.x, ci.y, ci.z + ${2 * SH_SLAB_DEPTH + 1}), 0);
+  let c1 = vec3f(s0.w, s1.x, s1.y);
+  let c2 = vec3f(s1.z, s1.w, s2.x);
+  let c3 = s2.yzw;
+  let irr = max(s0.xyz * 0.886227 + (c1 * dir.y + c2 * dir.z + c3 * dir.x) * ${2 * 0.511664}, vec3f(0.0));
+  return vec4f(irr, weight);
+}`);
+
+const shEvalL0NearestWgsl = wgslFn(`
+fn shEvalL0Nearest(atlas: texture_3d<f32>, minPos: vec3f, p: vec3f, dir: vec3f) -> vec4f {
+  let g = (p - minPos) / vec3f(${SH_PITCH[0]}.0, ${SH_PITCH[1]}.0, ${SH_PITCH[2]}.0) - 0.5;
+  let hi = vec3f(${SH_NX - 1}.0, ${SH_NY - 1}.0, ${SH_NZ - 1}.0);
+  let gc = clamp(g, vec3f(0.0), hi);
+  let e = abs(g - gc);
+  let weight = 1.0 - smoothstep(0.0, 1.0, max(e.x, max(e.y, e.z)));
+  let jit = fract(52.9829189 * fract(p.x * 0.06711056 + p.z * 0.00583715 + p.y * 0.0317));
+  let cell = clamp(round(gc + (jit - 0.5)), vec3f(0.0), hi);
+  let ci = vec3i(cell);
+  let s0 = textureLoad(atlas, vec3i(ci.x, ci.y, ci.z + 1), 0);
+  let hemi = dir.y * 0.22 + 0.92;
+  return vec4f(max(s0.xyz * (0.886227 * hemi), vec3f(0.0)), weight);
+}`);
+
 /**
  * Samplerless L0+L1 SH evaluator for Smooth tier (NearestFilter atlas + clamped integer .load()).
  * Emits 0 samplers in Three r186 WGSLNodeBuilder while preserving slab guard indexing and world-space IGN jitter.
  */
 export function irradianceEvaluatorL1Nearest(atlas: T.Texture, min: T.Node<'vec3'>, sky: (dir: V3) => V3) {
-  const sets = new WeakMap<object, { c0: V3; c1: V3; c2: V3; c3: V3; weight: F }>();
   const tex = texture3D(atlas);
-  const fetch = (p: V3) => {
-    let set = sets.get(p);
-    if (set) return set;
-    const g = p.sub(min).div(vec3(...SH_PITCH)).sub(0.5).toVar();
-    const hi = vec3(SH_NX - 1, SH_NY - 1, SH_NZ - 1);
-    const gc = g.clamp(vec3(0), hi);
-    const e = g.sub(gc).abs();
-    const weight = smoothstep(0, 1, e.x.max(e.y).max(e.z)).oneMinus().toVar();
-    const jit = p.x.mul(0.06711056).add(p.z.mul(0.00583715)).add(p.y.mul(0.0317)).fract().mul(52.9829189).fract();
-    const cell = gc.add(jit.sub(0.5)).round().clamp(vec3(0), hi);
-    const ci = ivec3(int(cell.x), int(cell.y), int(cell.z)).toVar();
-    const s0 = tex.load(ivec3(ci.x, ci.y, ci.z.add(1))).toVar();
-    const s1 = tex.load(ivec3(ci.x, ci.y, ci.z.add(SH_SLAB_DEPTH + 1))).toVar();
-    const s2 = tex.load(ivec3(ci.x, ci.y, ci.z.add(2 * SH_SLAB_DEPTH + 1))).toVar();
-    set = {
-      c0: s0.xyz,
-      c1: vec3(s0.w, s1.xy),
-      c2: vec3(s1.zw, s2.x),
-      c3: s2.yzw,
-      weight,
-    };
-    sets.set(p, set);
-    return set;
-  };
   return (p: V3, worldDir: V3): V3 => {
-    const { c0, c1, c2, c3, weight } = fetch(p);
-    const e = c0.mul(0.886227)
-      .add(c1.mul(worldDir.y).add(c2.mul(worldDir.z)).add(c3.mul(worldDir.x)).mul(2 * 0.511664))
-      .max(vec3(0));
-    return mix(sky(worldDir), e, weight) as V3;
+    const r = shEvalL1NearestWgsl(tex, min, p, worldDir) as T.Node<'vec4'>;
+    return mix(sky(worldDir), r.xyz, r.w) as V3;
   };
 }
 
@@ -662,28 +669,9 @@ export function irradianceEvaluatorL1Nearest(atlas: T.Texture, min: T.Node<'vec3
  * Emits 0 samplers in Three r186 WGSLNodeBuilder.
  */
 export function irradianceEvaluatorL0Nearest(atlas: T.Texture, min: T.Node<'vec3'>, sky: (dir: V3) => V3) {
-  const sets = new WeakMap<object, { c0: V3; weight: F }>();
   const tex = texture3D(atlas);
-  const fetch = (p: V3) => {
-    let set = sets.get(p);
-    if (set) return set;
-    const g = p.sub(min).div(vec3(...SH_PITCH)).sub(0.5).toVar();
-    const hi = vec3(SH_NX - 1, SH_NY - 1, SH_NZ - 1);
-    const gc = g.clamp(vec3(0), hi);
-    const e = g.sub(gc).abs();
-    const weight = smoothstep(0, 1, e.x.max(e.y).max(e.z)).oneMinus().toVar();
-    const jit = p.x.mul(0.06711056).add(p.z.mul(0.00583715)).add(p.y.mul(0.0317)).fract().mul(52.9829189).fract();
-    const cell = gc.add(jit.sub(0.5)).round().clamp(vec3(0), hi);
-    const ci = ivec3(int(cell.x), int(cell.y), int(cell.z)).toVar();
-    const s0 = tex.load(ivec3(ci.x, ci.y, ci.z.add(1))).toVar();
-    set = { c0: s0.xyz, weight };
-    sets.set(p, set);
-    return set;
-  };
   return (p: V3, worldDir: V3): V3 => {
-    const { c0, weight } = fetch(p);
-    const hemi = worldDir.y.mul(0.22).add(0.92);
-    const e = c0.mul(0.886227).mul(hemi).max(vec3(0));
-    return mix(sky(worldDir), e, weight) as V3;
+    const r = shEvalL0NearestWgsl(tex, min, p, worldDir) as T.Node<'vec4'>;
+    return mix(sky(worldDir), r.xyz, r.w) as V3;
   };
 }

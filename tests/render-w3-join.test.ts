@@ -60,6 +60,15 @@ function checkShader(t: TestContext, label: string, shader: { vertex: string; fr
   assert.deepEqual(reservedNames(shader.vertex),[],label);
   assert.deepEqual(reservedNames(shader.fragment),[],label);
   assert.doesNotMatch(shader.vertex + shader.fragment,/\b(?:NaN|undefined|sampler_comparison|textureSampleCompare)\b/,label);
+  const scopes: boolean[] = [];
+  let conditional = false;
+  const fragment = shader.fragment.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,'');
+  for (const [token] of fragment.matchAll(/\b(?:if|else)\b|\b(?:dpdx|dpdy|fwidth)(?:Fine|Coarse)?\s*\(|[{}]/g)) {
+    if (token === 'if' || token === 'else') conditional = true;
+    else if (token === '{') { scopes.push(conditional); conditional = false; }
+    else if (token === '}') scopes.pop();
+    else assert.equal(conditional || scopes.some(Boolean),false,`${label}: ${token} inside a branch`);
+  }
   const naga = process.env.W3_JOIN_NAGA;
   if (naga) {
     const dir = mkdtempSync(join(tmpdir(),'w3-join-wgsl-'));
@@ -427,11 +436,16 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   let serial = 1, epoch = 1;
   const events: string[] = [];
   let active = first;
+  let reuseDepth = false;
   const record = (object: T.Object3D) => {
     if (object === scene) {
       assert.equal(gpu.getRenderTarget(),target);
       assert.equal(gpu.getMRT(),sceneMRT);
-      if (gpu.opaque && !gpu.transparent) events.push('opaque');
+      if (gpu.opaque && !gpu.transparent) {
+        assert.equal(gpu.autoClearColor,true);
+        assert.equal(gpu.autoClearDepth,!reuseDepth);
+        events.push('opaque');
+      }
       else if (!gpu.opaque && gpu.transparent) {
         assert.equal(gpu.autoClear,false);
         assert.equal(gpu.autoClearColor,false);
@@ -448,7 +462,7 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   };
   gpu.render = record;
   passes.mount(active,epoch);
-  function draw(camera: T.Camera, smooth: boolean, cut = false, shown = true) {
+  function draw(camera: T.Camera, smooth: boolean, cut = false, shown = true, loadDepth = false) {
     assert.ok(passes.setTier(smooth));
     Object.assign(frame,{ serial:serial++,win:active,epoch,camera,smooth,cut,elapsed:serial/60,width:64,height:40,
       focusX:0,focusZ:0 });
@@ -457,12 +471,17 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
     passes.begin(frame,loads);
     passes.compute(gpu,frame,poses);
     events.length = 0;
+    // Match the caller's clear flags when the Slice 3 prepass populated scene depth.
+    reuseDepth = loadDepth;
+    gpu.autoClearDepth = !reuseDepth;
     assert.ok(passes.renderWave3(gpu,frame,target,shown));
     assert.equal(gpu.getRenderTarget(),target);
     assert.equal(gpu.getMRT(),sceneMRT);
     assert.equal(gpu.opaque,true);
     assert.equal(gpu.transparent,true);
     assert.equal(gpu.autoClear,true);
+    assert.equal(gpu.autoClearDepth,!reuseDepth);
+    gpu.autoClearDepth = true;
     assert.equal(gpu.getRenderObjectFunction(),null);
     ledger.submit(frame.serial);
     passes.finish(frame.serial);
@@ -472,14 +491,19 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   assert.deepEqual(draw(perspective,false,true),['forward']);
   const atlases: T.Texture[] = [];
   for (const smooth of [false,true]) {
-    assert.deepEqual(draw(perspective,smooth),
+    assert.deepEqual(draw(perspective,smooth,false,true,!smooth),
       smooth ? ['opaque','stream-opaque-snapshot','transparent'] : ['opaque','stream-opaque-snapshot','stream-ssr','transparent']);
     checkShader(t,`captured-water-${smooth}`,buildForward(sb,active.water.mesh,scene,perspective),smooth ? 5 : 6);
-    for (const name of ['ground','rocks','crown-impostors']) {
+    for (const name of ['ground','rocks','crowns-0','shrubs','crown-impostors']) {
       const object = scene.getObjectByName(name);
       assert.ok(object instanceof T.Mesh,name);
       const shader = buildForward(sb,object,scene,perspective);
       checkShader(t,`${name}-${smooth}`,shader,smooth ? 5 : 6);
+      if (name !== 'rocks') {
+        assert.match(shader.fragment,/\bfn airFast\s*\(/,name);
+        assert.equal([...shader.fragment.matchAll(/\btextureLoad\(\s*vol\s*,/g)].length,2,`${name} fog loads`);
+        t.diagnostic(`${name}-${smooth} fog loads 2`);
+      }
       if (name === 'crown-impostors') {
         assert.ok(shader.shAtlas,'crown shading reads the live tier atlas');
         atlases.push(shader.shAtlas);

@@ -90,13 +90,13 @@ const SHADOW_TEXEL_BYTES = 8;
 /** The smallest shadow map the stand-in light falls back to when larger ones are refused. */
 const SHADOW_LEAST = 256;
 /** Frames a window has been on screen when its forecast is checked against what was uploaded: early, and once more. */
-const SETTLE_AFTER = [120, 1200] as const;
+const SETTLE_AFTER = [45, 300] as const;
 /**
  * A committed window's first frames (arrive, below): how many frames it is drawn over before it is shown, and what an
  * object counts for when its shadow program is still to be built (every caster with a material of its own) against
  * one that only needs its buffers and bind groups.
  */
-const ARRIVAL = { frames: 5, caster: 4 } as const;
+const ARRIVAL = { frames: 8, caster: 4 } as const;
 
 /** What the device will hold for a window, object by object: its meshes' buffers and the textures they sample. */
 function windowObjects(win: EnvWindow): Map<object, number> {
@@ -845,18 +845,32 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * tier or another quality starts over.
      */
     function steer() { steerSwap(swap!, win.origin, windowOff, rig.target.x, rig.target.z, wantsOrigin, bindingTier(smooth, quality)); }
+    const warmedMaterials = new WeakMap<object, boolean>();
     const swap = field ? createFieldSwap<EnvWindow>(
       (x, z) => field.build(x, z), bindWindow,
-      // Compiles the new window's unique forward materials one leaf object per macrotask while still detached,
-      // yielding 4 ms between leaves so Chrome never coalesces shader compiles with rAF into > 25 ms tasks.
-      (next, cancelled) => warmRoots(
-        collectWarmTargets<T.Object3D>([next.terrain.group, next.vegetation.group, next.water.mesh]),
-        leaf => renderer!.compileAsync(leaf, rig.camera, scene),
-        cancelled,
-        () => new Promise<void>(resolve => { setTimeout(resolve, 4); }),
-      ),
+      // Compiles only newly created or tier-invalidated forward materials one leaf per macrotask while detached,
+      // skipping pooled materials already compiled for the active tier.
+      (next, cancelled) => {
+        const tier = smooth;
+        const targets = collectWarmTargets<T.Object3D>([next.terrain.group, next.vegetation.group, next.water.mesh]).filter(leaf => {
+          const mat = (leaf as { material?: unknown }).material;
+          const m = Array.isArray(mat) ? mat[0] : mat;
+          return !m || warmedMaterials.get(m as object) !== tier;
+        });
+        return warmRoots(
+          targets,
+          async leaf => {
+            await renderer!.compileAsync(leaf, rig.camera, scene);
+            const mat = (leaf as { material?: unknown }).material;
+            const m = Array.isArray(mat) ? mat[0] : mat;
+            if (m) warmedMaterials.set(m as object, tier);
+          },
+          cancelled,
+          () => new Promise<void>(resolve => { setTimeout(resolve, 4); }),
+        );
+      },
       ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: claimWindow,
-        discard: disposeWindow, vacate: vacateWindow }) : null;
+        discard: disposeWindow, vacate: vacateWindow, compileHeadroom: real ? 2_500_000 : 0 }) : null;
     swap?.adopt(win);
     function commitWindow(next: EnvWindow) {
       const old = win;
@@ -1034,7 +1048,19 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
           gpu.setRenderTarget(sceneRT);
           gpu.setMRT(null);
           try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
-          if (!real?.renderWave3(gpu,envFrame,sceneRT,shown)) gpu.render(scene,camera);
+          const reuseDepth = real?.prepassDepthReady?.(envFrame.serial, sceneRT) === true;
+          const { autoClear, autoClearColor, autoClearDepth, autoClearStencil } = gpu;
+          if (reuseDepth) {
+            gpu.autoClear = true; gpu.autoClearColor = true; gpu.autoClearDepth = false; gpu.autoClearStencil = false;
+          }
+          try {
+            if (!real?.renderWave3(gpu,envFrame,sceneRT,shown)) gpu.render(scene,camera);
+          } finally {
+            if (reuseDepth) {
+              gpu.autoClear = autoClear; gpu.autoClearColor = autoClearColor;
+              gpu.autoClearDepth = autoClearDepth; gpu.autoClearStencil = autoClearStencil;
+            }
+          }
           passes.afterOpaque(gpu, envFrame, targets);
           camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
           if (shown && sceneTextures()) { post!.render(inputs, context!.getCurrentTexture().createView(), serial); return true; }
@@ -1376,7 +1402,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         context = canvas.getContext('webgpu') as GPUCanvasContext | null;
         if (!context) throw new Error('No WebGPU canvas context');
         context.configure({ device, format, alphaMode: 'opaque', usage: 0x10 | 0x01 }); // RENDER_ATTACHMENT | COPY_SRC
-        const measured = frameTimer = createFrameTimer(device, ledger);
+        const measured = frameTimer = createFrameTimer(device, ledger, 12);
         // three's own passes carry the frame's marks too: the shadow maps and the scene are where a frame's GPU work
         // begins. three asks its backend for a pass's timestamp writes and gets none (it is not tracking); here it gets
         // the frame timer's. The field is set on every call because three keeps its descriptors.
