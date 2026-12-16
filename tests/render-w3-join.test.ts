@@ -580,113 +580,228 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   assert.ok(u.uWind.value >= 0);
 });
 
-test('physical wet ground keeps Field window bindings local with Wave 3 disabled', async t => {
-  const owner = new Owner(), world = createWorld(48), scene = new T.Scene(), sb = createShaderBuilder();
-  const noise = owner.own(createNoiseTexture(48));
-  const u = createSharedUniforms(noise,noise,biomeEffects('?biome=all'));
-  const field = createFieldEnv(world,u,owner), ledger = createGpuLedger(512 * 1024 ** 2);
-  const passes = owner.own(createEnvPasses({ scene,world,uniforms:u,field,ledger,
-    sceneOutputs:o => mrt({ motionDepth:sceneOutputs(o) }) }));
-  const windows: EnvWindow[] = [];
-  t.after(() => {
-    owner.dispose();
-    for (const win of windows) field.dispose(win);
-    sb.dispose();
-  });
-  function buildWindow(x: number) {
-    const builder = field.build(x,0);
-    let step = builder.next();
-    while (!step.done) step = builder.next();
-    windows.push(step.value);
-    return step.value;
-  }
-  function surface(win: EnvWindow, name: string) {
-    const mesh = win.terrain.group.getObjectByName(name) ?? win.vegetation.group.getObjectByName(name);
-    assert.ok(mesh instanceof T.Mesh && mesh.material instanceof T.MeshStandardNodeMaterial, name);
-    return { mesh,material:mesh.material };
-  }
-  const first = buildWindow(0), next = buildWindow(3850);
-  const oldRipples = waterInputs.get(first.water.mesh)?.ripples;
-  const newRipples = waterInputs.get(next.water.mesh)?.ripples;
-  assert.ok(oldRipples && newRipples && oldRipples !== newRipples);
-  const retiredMaps: T.Texture[] = [first.terrain.groundTexture,first.terrain.heightTexture];
-  const activeMaps: T.Texture[] = [next.terrain.groundTexture,next.terrain.heightTexture];
-  const camera = configureCamera(new T.PerspectiveCamera(44,1.6,.35,900));
-  const nodeFrame = new T.NodeFrame();
-  Object.assign(nodeFrame,{ renderer:sb.renderer,scene,camera });
-  const modulePath = 'three/src/renderers/common/nodes/NodeBuilderState.js';
-  const { default: NodeBuilderState } = await import(modulePath) as {
-    default: new (...args: unknown[]) => { createBindings(): ShaderBindingGroup[] };
-  };
-  function buildBindings(mesh: T.Mesh) {
-    const { builder } = buildForward(sb,mesh,scene,camera);
-    const state = new NodeBuilderState('','','',[],builder.getBindings(),[],[],[],null,false);
-    return state;
-  }
-  const bindArrays = (state: ReturnType<typeof buildBindings>) =>
-    state.createBindings().flatMap(group => group.bindings.map(binding => binding.nodeUniform?.array));
-  const pooledNames = ['far-ground','far-canopy','lianas'];
-  passes.mount(first,1);
-  const near = surface(first,'ground');
-  const pooled = pooledNames.map(name => surface(first,name));
-  const nearNodes = [near.material.colorNode,near.material.normalNode,near.material.roughnessNode];
-  const farNodes = [pooled[0].material.colorNode,pooled[0].material.normalNode,pooled[0].material.roughnessNode];
-  const savedPools = pooled.map(({mesh}) => buildBindings(mesh));
-  passes.prepare(next);
-  const newNear = surface(next,'ground');
-  assert.notEqual(newNear.material,near.material);
-  assert.notEqual(near.material,pooled[0].material);
-  [near.material.colorNode,near.material.normalNode,near.material.roughnessNode]
-    .forEach((node,i) => assert.equal(node,nearNodes[i],'prepare preserves the visible ground graph'));
-  [pooled[0].material.colorNode,pooled[0].material.normalNode,pooled[0].material.roughnessNode]
-    .forEach((node,i) => assert.equal(node,farNodes[i],'prepare preserves the visible far-ground graph'));
-  const visibleArrays = bindArrays(buildBindings(near.mesh));
-  assert.ok(visibleArrays.includes(oldRipples));
-  assert.ok(!visibleArrays.includes(newRipples));
-  const nextPools = pooledNames.map(name => surface(next,name));
-  nextPools.forEach(({material},i) => assert.equal(material,pooled[i].material,pooledNames[i]));
+type FieldRenderObject = {
+  object: T.Mesh;
+  getBindings(): ShaderBindingGroup[];
+  getNodeBuilderState(): { vertexShader: string; fragmentShader: string };
+};
 
-  passes.mount(next,2);
-  field.dispose(first);
-  windows.shift();
-  function checkBindings(state: ReturnType<typeof buildBindings>, label: string, pooledMaterial: boolean) {
-    const arrays = bindArrays(state);
-    assert.ok(!arrays.includes(oldRipples),`${label} retains an old splash array`);
-    assert.equal(arrays.includes(newRipples),!pooledMaterial,`${label} live splash array`);
-    let terrainBindings = 0;
-    for (const { bindings } of state.createBindings()) {
-      for (const binding of bindings) {
-        const baked = binding.texture;
-        if (!baked || !binding.textureNode) continue;
-        assert.ok(!retiredMaps.includes(baked),`${label} bakes a retired terrain map`);
-        const image = baked.image as { width?: number; height?: number } | undefined;
-        const seed = image?.width === 1 && image.height === 1;
-        if (seed || activeMaps.includes(baked)) {
-          binding.textureNode.update(nodeFrame);
-          binding.update?.();
-          const texture = binding.texture;
-          assert.ok(texture && !retiredMaps.includes(texture),`${label} revives a retired terrain map`);
-          if (activeMaps.includes(texture)) {
-            terrainBindings++;
-            if (pooledMaterial) assert.ok(seed,`${label} must bake 1×1 window seeds`);
-          }
-        }
+async function fieldRenderCache(t: TestContext, renderer: T.WebGPURenderer, scene: T.Scene, camera: T.Camera) {
+  const common = 'three/src/renderers/common/';
+  const load = async (path: string) => (await import(common + path + '.js') as {
+    default: new (...args: unknown[]) => unknown;
+  }).default;
+  const [NodeManager, Attributes, Geometries, Info, Bindings, RenderObjects, RenderContext, ClippingContext] =
+    await Promise.all(['nodes/NodeManager','Attributes','Geometries','Info','Bindings','RenderObjects',
+      'RenderContext','ClippingContext'].map(load));
+  const flags = { GPUBufferUsage:{ COPY_SRC:4,COPY_DST:8,UNIFORM:64,STORAGE:128 },
+    GPUShaderStage:{ VERTEX:1,FRAGMENT:2,COMPUTE:4 } };
+  for (const [name,value] of Object.entries(flags)) {
+    if (Reflect.has(globalThis,name)) continue;
+    Reflect.set(globalThis,name,value);
+    t.after(() => { Reflect.deleteProperty(globalThis,name); });
+  }
+  type Ubo = { size: number; destroy(): void };
+  const live = new Set<Ubo>();
+  const backend = renderer.backend as unknown as {
+    device: object;
+    get(object: object): { buffer?: Ubo; group?: object };
+    createBindings(group: object): void;
+    deleteBindGroupData(group: object): void;
+  };
+  Object.assign(backend.device,{
+    createBuffer({size,usage}: GPUBufferDescriptor) {
+      const buffer = { size, destroy() { live.delete(buffer); } };
+      if (usage & flags.GPUBufferUsage.UNIFORM) live.add(buffer);
+      return buffer;
+    },
+    createSampler: () => ({}),
+    queue:{ writeBuffer() {} },
+  });
+  backend.createBindings = group => { backend.get(group).group = {}; };
+  backend.deleteBindGroupData = group => { delete backend.get(group).group; };
+  const textureData = new WeakMap<object,object>();
+  const textures = {
+    get(texture: object) {
+      let data = textureData.get(texture);
+      if (!data) textureData.set(texture,data = {});
+      return data;
+    },
+    updateTexture() {},
+    updateSampler() {},
+  };
+  const info = new Info(), attributes = new Attributes(backend,info);
+  const nodes = new NodeManager(renderer,backend), pipelines = { delete() {} };
+  const bindings = new Bindings(backend,nodes,textures,attributes,pipelines,info) as {
+    getForRender(ro: FieldRenderObject): ShaderBindingGroup[];
+  };
+  const objects = new RenderObjects(renderer,nodes,new Geometries(attributes,info),pipelines,bindings,info) as {
+    get(...args: unknown[]): FieldRenderObject;
+    _renderObjects: Set<FieldRenderObject>;
+    dispose(): void;
+  };
+  const renderContext = new RenderContext(), clipping = new ClippingContext();
+  const lights = new T.LightsNode();
+  t.after(() => objects.dispose());
+  function register(mesh: T.Mesh) {
+    const ro = objects.get(mesh,mesh.material,scene,camera,lights,renderContext,clipping);
+    const initialTextures = new Map<ShaderBinding,T.Texture>();
+    const ubos = new Set<Ubo>();
+    for (const { bindings: group } of bindings.getForRender(ro)) {
+      for (const binding of group) {
+        if (binding.texture) initialTextures.set(binding,binding.texture);
+        const buffer = backend.get(binding).buffer;
+        if (buffer && live.has(buffer)) ubos.add(buffer);
       }
     }
-    assert.ok(terrainBindings > 0,`${label} must read live terrain`);
+    return { ro,initialTextures,ubos };
   }
-  savedPools.forEach((state,i) => checkBindings(state,pooledNames[i],true));
-  for (const smooth of [false,true,false]) {
-    assert.ok(passes.setTier(smooth));
-    checkBindings(buildBindings(newNear.mesh),'ground',false);
-    nextPools.forEach(({mesh},i) => checkBindings(buildBindings(mesh),pooledNames[i],true));
+  return { register, objects:objects._renderObjects, live };
+}
+
+test('Field wet ground keeps live bindings through the shared Three render cache', async t => {
+  for (const smooth of [false,true]) {
+    for (const wave3 of [false,true]) {
+      await t.test((smooth ? 'Smooth' : 'High') + ' / Wave 3 ' + (wave3 ? 'on' : 'off'), async t => {
+        const owner = new Owner(), world = createWorld(48), scene = new T.Scene(), sb = createShaderBuilder();
+        const noise = owner.own(createNoiseTexture(48));
+        const pmrem = owner.own(new T.RenderTarget(384,512,{ type:T.HalfFloatType,depthBuffer:false }));
+        Object.assign(pmrem.texture,{ mapping:T.CubeUVReflectionMapping,isPMREMTexture:true });
+        scene.environment = pmrem.texture;
+        scene.environmentNode = pmremTexture(pmrem.texture);
+        const u = createSharedUniforms(noise,noise,biomeEffects('?biome=all'));
+        const field = createFieldEnv(world,u,owner), ledger = createGpuLedger(512 * 1024 ** 2);
+        const passes = owner.own(createEnvPasses({ scene,world,uniforms:u,field,ledger,smooth,
+          wave3:wave3 ? ledger : undefined, sceneOutputs:o => mrt({ motionDepth:sceneOutputs(o) }) }));
+        const windows = new Set<EnvWindow>();
+        t.after(() => {
+          owner.dispose();
+          for (const win of windows) field.dispose(win);
+          sb.dispose();
+        });
+        function buildWindow(x: number, z: number) {
+          const builder = field.build(x,z);
+          let step = builder.next();
+          while (!step.done) step = builder.next();
+          windows.add(step.value);
+          return step.value;
+        }
+        function retire(win: EnvWindow) {
+          field.dispose(win);
+          windows.delete(win);
+        }
+        function surface(win: EnvWindow, name: string) {
+          const mesh = win.terrain.group.getObjectByName(name) ?? win.vegetation.group.getObjectByName(name);
+          assert.ok(mesh instanceof T.Mesh && mesh.material instanceof T.MeshStandardNodeMaterial,name);
+          return mesh;
+        }
+        const camera = configureCamera(new T.PerspectiveCamera(44,1.6,.35,900));
+        camera.position.set(0,16,85);
+        camera.lookAt(0,7,0); camera.updateMatrixWorld();
+        const nodeFrame = new T.NodeFrame();
+        Object.assign(nodeFrame,{ renderer:sb.renderer,scene,camera });
+        const cache = await fieldRenderCache(t,sb.renderer,scene,camera);
+        const names = ['ground','far-ground','far-canopy','lianas'];
+        const registerWindow = (win: EnvWindow) => names.map(name => cache.register(surface(win,name)));
+        const groundMaps = (win: EnvWindow): T.Texture[] => [win.terrain.groundTexture,win.terrain.heightTexture];
+        const ripples = (win: EnvWindow) => {
+          const array = waterInputs.get(win.water.mesh)?.ripples;
+          assert.ok(array);
+          return array;
+        };
+
+        const a = buildWindow(0,0), b = buildWindow(3850,0);
+        const mapsA = groundMaps(a), mapsB = groundMaps(b), ripplesA = ripples(a), ripplesB = ripples(b);
+        assert.notEqual(ripplesA,ripplesB);
+        let forbiddenMaps = mapsA, forbiddenRipples = [ripplesA];
+        passes.mount(a,1);
+        const registeredA = registerWindow(a);
+        const oldGround = surface(a,'ground').material as T.MeshStandardNodeMaterial;
+        const visibleColor = oldGround.colorNode;
+        function checkBindings(entry: ReturnType<typeof cache.register>, expectedMaps: T.Texture[],
+                               expectedRipples: unknown, pooled: boolean, label: string) {
+          let liveTerrain = 0;
+          const arrays = new Set<unknown>();
+          for (const { bindings } of entry.ro.getBindings()) {
+            for (const binding of bindings) {
+              if (binding.nodeUniform?.array) arrays.add(binding.nodeUniform.array);
+              const baked = entry.initialTextures.get(binding);
+              if (!baked || !binding.textureNode) continue;
+              const image = baked.image as { width?: number; height?: number } | undefined;
+              const seed = image?.width === 1 && image.height === 1;
+              if (seed || expectedMaps.includes(baked) || forbiddenMaps.includes(baked)) {
+                binding.textureNode.update(nodeFrame);
+                binding.update?.();
+              }
+              const texture = binding.texture;
+              assert.ok(texture && !forbiddenMaps.includes(texture), label + ' reads an unrelated terrain map');
+              if (expectedMaps.includes(texture)) {
+                liveTerrain++;
+                if (pooled) assert.ok(seed,label + ' bakes only 1×1 terrain seeds');
+              }
+            }
+          }
+          assert.ok(liveTerrain > 0,label + ' reads live terrain');
+          if (!pooled) {
+            assert.ok(entry.ro.getBindings().some(group => group.bindings.some(binding => binding.texture === expectedMaps[0])),
+              label + ' binds its own ground texture');
+            assert.ok(arrays.has(expectedRipples),label + ' binds its own ripple array');
+          } else {
+            assert.ok(!arrays.has(ripplesB),label + ' has no window ripple array');
+          }
+          for (const array of forbiddenRipples) assert.ok(!arrays.has(array),label + ' retains a foreign ripple array');
+        }
+        passes.prepare(b);
+        assert.equal(oldGround.colorNode,visibleColor,'preparation preserves the visible wetness graph');
+        forbiddenMaps = mapsB; forbiddenRipples = [ripplesB];
+        checkBindings(registeredA[0],mapsA,ripplesA,false,'A while B is prepared');
+        forbiddenMaps = mapsA; forbiddenRipples = [ripplesA];
+        assert.notEqual(surface(b,'ground').material,oldGround);
+        for (const name of names.slice(1)) assert.equal(surface(a,name).material,surface(b,name).material,name);
+
+        passes.mount(b,2);
+        const registeredB = registerWindow(b);
+        const expectedUbo = new Set(registeredB.flatMap(entry => [...entry.ubos]));
+        const expectedBytes = [...expectedUbo].reduce((sum,buffer) => sum + buffer.size,0);
+        assert.ok(expectedBytes > 0,'real Three bindings allocate uniform buffers');
+        const checkB = (phase: string) =>
+          registeredB.forEach((entry,i) => checkBindings(entry,mapsB,ripplesB,i > 0,phase + ' ' + names[i]));
+        const assertOnlyB = () => {
+          assert.deepEqual(cache.objects,new Set(registeredB.map(entry => entry.ro)));
+          assert.equal([...cache.live].reduce((sum,buffer) => sum + buffer.size,0),expectedBytes);
+          assert.equal(cache.live.size,expectedUbo.size);
+          for (const buffer of expectedUbo) assert.ok(cache.live.has(buffer));
+        };
+        checkB('B at mount');
+        retire(a);
+        assertOnlyB();
+        checkB('B after A retirement');
+
+        const c = buildWindow(3850,3850);
+        passes.prepare(c);
+        const registeredC = registerWindow(c);
+        assert.ok(registeredC.every(entry => cache.objects.has(entry.ro)) && cache.objects.size === 8);
+        assert.ok(cache.live.size > expectedUbo.size,'cancelled warm-up has private uniform buffers to release');
+        retire(c);
+        forbiddenMaps = [...mapsA,...groundMaps(c)];
+        forbiddenRipples = [ripplesA,ripples(c)];
+        assertOnlyB();
+        checkB('B after C cancellation');
+
+        for (const [i,entry] of registeredB.entries()) {
+          const state = entry.ro.getNodeBuilderState();
+          checkShader(t,names[i],{ vertex:state.vertexShader,fragment:state.fragmentShader },smooth ? 5 : 6);
+        }
+        retire(b);
+        owner.dispose();
+        assert.equal(cache.objects.size,0);
+        assert.equal(cache.live.size,0);
+        assert.equal(ledger.used(),0);
+        assert.equal(ledger.pending(),0);
+        assert.equal(ledger.rows().size,0);
+      });
+    }
   }
-  owner.dispose();
-  field.dispose(next);
-  windows.shift();
-  assert.equal(ledger.used(),0);
-  assert.equal(ledger.pending(),0);
-  assert.equal(ledger.rows().size,0);
 });
 
 test('capture reservation refusal draws analytic water and releases its ledger row', t => {

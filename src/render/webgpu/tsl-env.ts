@@ -1149,7 +1149,8 @@ export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: Env
       obj.layers.set(1);
       obj.onBeforeRender = obj.onAfterRender = () => {};
     }
-    const key = pool && !(windowLocalGround && obj.name === 'ground') ? surfacePoolKey(obj, !!outputs) : null;
+    const localGround = windowLocalGround && obj.name === 'ground';
+    const key = pool && !localGround ? surfacePoolKey(obj, !!outputs) : null;
     if (pool && key !== null) {
       const cached = pool.get(src, key);
       if (cached) {
@@ -1168,7 +1169,14 @@ export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: Env
         },
       });
     } else {
-      obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
+      const material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
+      if (localGround) {
+        // Even distinct materials share Three's builder state when their cache keys match.
+        const layoutKey = material.customProgramCacheKey.bind(material);
+        const windowKey = `:ground:${material.uuid}`;
+        material.customProgramCacheKey = () => layoutKey() + windowKey;
+      }
+      obj.material = material;
     }
     yield;
   }
