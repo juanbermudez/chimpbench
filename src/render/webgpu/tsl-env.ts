@@ -859,7 +859,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         l.indirectDiffuse.mulAssign(shell);
         l.directDiffuse.mulAssign(shell.mul(.45).add(.55));
         const leafVis = select(uniform(u.uBiome.value).x.greaterThan(.5),leafTransBase.mul(keyVis),leafPlainBase);
-        l.directDiffuse.addAssign(leafVis.add(leafGlint));
+        l.directDiffuse.addAssign(smoothTier ? leafVis : leafVis.add(leafGlint));
       }
     } else {
       if (o.forestAO) {
@@ -898,7 +898,12 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   n = tslSafeSurfaceNormal(n, surfaceNormal);
   // MIT geometric specular AA (Toksvig / Kaplanyan, capped at SPECULAR_AA_MOST = 0.18).
   // Assigned to roughnessNode so all screen-space derivatives (dFdx/dFdy/fwidth) hoist before setupLighting branches.
-  if (u.uBiome.effects.specularAA) rough = tslSpecularAA(n, rough, positionView.z, surfaceNormal);
+  if (u.uBiome.effects.specularAA) {
+    const rawR = rough;
+    rough = o.foliage && envLight
+      ? Fn(() => (envLight.smooth() ? rawR : tslSpecularAA(n, rawR, positionView.z, surfaceNormal)))()
+      : tslSpecularAA(n, rawR, positionView.z, surfaceNormal);
+  }
   if (outputs) {
     const edge = opacity.sub(threshold).abs().lessThan(.14);
     const interior = o.wind ? .35 : .12;

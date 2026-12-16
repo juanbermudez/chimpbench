@@ -91,6 +91,8 @@ export interface FrameTimer {
    * no mark of its own, no start (its first work was stamped at the end only), or a span past one second.
    */
   readonly dropped: number;
+  /** Per-cause breakdown of `dropped` (additive read-only counters, zero per-frame allocations). */
+  readonly droppedBy?: Readonly<{ span: number; noOpen: number; short: number; poolFull: number; mapFail: number }>;
   /** Copies the serials of the frames dropped since the last call into `out`, oldest first (the last 64 at most); returns how many. */
   drainDropped(out: Uint32Array): number;
   /**
@@ -104,7 +106,9 @@ export interface FrameTimer {
 }
 
 const NONE: FrameTimer = {
-  supported: false, status: 'UNVERIFIED', dropped: 0, last: { serial: -1, marks: 0, kinds: new Uint8Array(0), at: new Float64Array(0) },
+  supported: false, status: 'UNVERIFIED', dropped: 0,
+  droppedBy: { span: 0, noOpen: 0, short: 0, poolFull: 0, mapFail: 0 },
+  last: { serial: -1, marks: 0, kinds: new Uint8Array(0), at: new Float64Array(0) },
   begin() {}, end() {}, stamp: () => undefined, drain: () => 0, drainDropped: () => 0, dispose() {},
 };
 
@@ -149,11 +153,13 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   // is the frame before, so a frame read ahead of an older one would put the older one's marks below it, and that
   // frame would be taken for a clock that went back. `sent` numbers the readbacks, `due` is the next one to read.
   let sent = 0, due = 0;
-  // Which frames were dropped, for whoever keeps a record by serial (drainDropped).
+  // Which frames were dropped, for whoever keeps a record by serial (drainDropped), and per-cause counters.
   const lost = new Uint32Array(SLOTS);
+  const droppedBy = { span: 0, noOpen: 0, short: 0, poolFull: 0, mapFail: 0 };
   let lostHead = 0, lostCount = 0;
-  function drop(serial: number) {
+  function drop(serial: number, cause: keyof typeof droppedBy) {
     dropped++;
+    droppedBy[cause]++;
     lost[(lostHead + lostCount) % SLOTS] = serial;
     if (lostCount < SLOTS) lostCount++; else lostHead = (lostHead + 1) % SLOTS;
   }
@@ -195,7 +201,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
           order[i] = passes - 1;
         }
         if (hi === 0 || !opened || hi - lo > LONGEST_NS) {
-          drop(entry.serial);
+          drop(entry.serial, hi === 0 || !opened ? 'noOpen' : 'span');
           // Marks, and none of them after the last frame: the clock went back (a device reset). Start over from it.
           if (any) floor = 0;
         } else {
@@ -242,7 +248,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   function settle() {
     if (disposed) return;
     for (let entry = oldest(); entry && entry.state !== WAITING; entry = oldest()) {
-      if (entry.state === MAPPED) entry.read(); else drop(entry.serial);
+      if (entry.state === MAPPED) entry.read(); else drop(entry.serial, 'mapFail');
       entry.busy = false;
       due++;
     }
@@ -254,7 +260,7 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
   }
 
   return {
-    supported: true, status: 'timestamp-query', last,
+    supported: true, status: 'timestamp-query', last, droppedBy,
     get dropped() { return dropped; },
     begin(serial) {
       if (disposed) return;
@@ -279,8 +285,8 @@ export function createFrameTimer(device: GPUDevice | null | undefined, ledger?: 
       // A frame that stamped nothing has nothing to measure.
       if (marks === 0) return;
       const free = short ? undefined : pool.find(p => !p.busy), n = marks;
-      // A pass went without its mark, or four readbacks are still on their way: this frame is not measured.
-      if (!free) { drop(serial); return; }
+      // A pass went without its mark, or all readbacks are still on their way: this frame is not measured.
+      if (!free) { drop(serial, short ? 'short' : 'poolFull'); return; }
       const encoder = device.createCommandEncoder();
       encoder.resolveQuerySet(querySet, slot * MARKS, n, resolve, 0);
       encoder.copyBufferToBuffer(resolve, 0, free.buffer, 0, n * 8);

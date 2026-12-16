@@ -906,6 +906,38 @@ test('a pass of no length at a positive clock is a frame of 0 ms, 0 ms busy', as
   const f = await stretches(d, timer, 1, [['scene', 0, 0]]);
   assert.deepEqual([f.span, f.busy, f.gap, f.scope('scene')], [0, 0, 0, 0]);
   assert.equal(timer.dropped, 0, 'measured, not dropped');
+  assert.deepEqual(timer.droppedBy, { span: 0, noOpen: 0, short: 0, poolFull: 0, mapFail: 0 });
+  timer.dispose();
+});
+
+test('W2-PERF S4: FrameTimer.droppedBy classifies span, noOpen, short, poolFull, and mapFail without changing default pool', async () => {
+  const d = timerDevice(['timestamp-query'], false), timer = createFrameTimer(d.device);
+  // 1. mapFail
+  d.frame(timer, 1, 2);
+  d.maps.splice(0)[0].refuse(); await tick();
+  // 2. poolFull (5 frames with default pool = 4)
+  for (let s = 2; s <= 6; s++) d.frame(timer, s, 2);
+  for (const done of d.maps.splice(0)) done();
+  await tick();
+  // 3. noOpen (pass stamped at end only -> opened === false)
+  timer.begin(7);
+  {
+    const enc = d.device.createCommandEncoder();
+    d.plan(0, 2); d.pass(enc, timer.stamp('present', 7, false), false);
+    d.device.queue.submit([enc.finish()]);
+  }
+  d.ms(3); timer.end(7);
+  d.maps.splice(0)[0](); await tick();
+  // 4. span (> 1000 ms)
+  d.frame(timer, 8, 1200);
+  d.maps.splice(0)[0](); await tick();
+  // 5. short (> FRAME_TIMER_MARKS)
+  timer.begin(9);
+  for (let i = 0; i <= FRAME_TIMER_MARKS; i++) timer.stamp('scene', 9, false);
+  timer.end(9);
+
+  assert.equal(timer.dropped, 5);
+  assert.deepEqual(timer.droppedBy, { span: 1, noOpen: 1, short: 1, poolFull: 1, mapFail: 1 });
   timer.dispose();
 });
 

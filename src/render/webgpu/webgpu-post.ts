@@ -290,31 +290,7 @@ const PATCH_WGSL = (() => {
     const past = `max((k.y.x * m${j}${i} + k.y.y * f${j + 1}${i} + k.y.z * f${j + 2}${i} + k.y.w * m${j + 3}${i}) * k.norm, vec3f(0.0))`;
     lines.push(`if (lo.x + ${i} < hi.x && lo.y + ${j} < hi.y) { put(lo + vec2i(${i}, ${j}), ip, hood, ${past}); }`);
   }
-  return lines.map(line => '    ' + line).join('\n');
-})();
-// 16-word horizontal 2×1 patch (5×4 minus 4 corners): bit-exact with PATCH_WGSL for span == (2, 1).
-const PATCH_2X1_WGSL = (() => {
-  const lines: string[] = [];
-  for (let v = 0; v < 4; v++) for (let u = 0; u < 5; u++) if ((u % 4) || (v !== 0 && v !== 3)) lines.push(`let p${v}${u} = word(o + vec2i(${u - 1}, ${v - 1}));`);
-  for (let v = 0; v < 4; v++) for (let i = 0; i < 2; i++) lines.push(`let m${v}${i} = k.x.y * p${v}${i + 1} + k.x.z * p${v}${i + 2};`);
-  for (let v = 1; v < 3; v++) for (let i = 0; i < 2; i++) lines.push(`let f${v}${i} = m${v}${i} + k.x.x * p${v}${i} + k.x.w * p${v}${i + 3};`);
-  for (const i of [0, 1]) {
-    const past = `max((k.y.x * m0${i} + k.y.y * f1${i} + k.y.z * f2${i} + k.y.w * m3${i}) * k.norm, vec3f(0.0))`;
-    lines.push(`put(lo + vec2i(${i}, 0), ip, hood, ${past});`);
-  }
-  return lines.map(line => '    ' + line).join('\n');
-})();
-// 16-word vertical 1×2 patch (4×5 minus 4 corners): bit-exact with PATCH_WGSL for span == (1, 2).
-const PATCH_1X2_WGSL = (() => {
-  const lines: string[] = [];
-  for (let v = 0; v < 5; v++) for (let u = 0; u < 4; u++) if ((u !== 0 && u !== 3) || (v % 4)) lines.push(`let p${v}${u} = word(o + vec2i(${u - 1}, ${v - 1}));`);
-  for (let v = 0; v < 5; v++) lines.push(`let m${v}0 = k.x.y * p${v}1 + k.x.z * p${v}2;`);
-  for (let v = 1; v < 4; v++) lines.push(`let f${v}0 = m${v}0 + k.x.x * p${v}0 + k.x.w * p${v}3;`);
-  for (const j of [0, 1]) {
-    const past = `max((k.y.x * m${j}0 + k.y.y * f${j + 1}0 + k.y.z * f${j + 2}0 + k.y.w * m${j + 3}0) * k.norm, vec3f(0.0))`;
-    lines.push(`put(lo + vec2i(0, ${j}), ip, hood, ${past});`);
-  }
-  return lines.map(line => '    ' + line).join('\n');
+  return lines.map(line => '  ' + line).join('\n');
 })();
 
 function resolveWGSL(kind: HistoryKind): string {
@@ -358,12 +334,6 @@ fn put(q: vec2i, ip: vec2i, h: Hood, past: vec3f) {
   let at = vec2u(q);
   historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(blend(vec2f(at) + 0.5, ip, h, past), noise3(at));
 }
-fn putFresh(q: vec2i) {
-  let at = vec2u(q);
-  let p = (vec2f(at) + 0.5) / frame.outSize * frame.inSize + frame.jitter.xy;
-  let smoothed = textureSampleLevel(colorTex, linearSampler, p / frame.inSize, 0.0).rgb;
-  historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(smoothed, noise3(at));
-}
 // First output pixel (per axis) whose sample point lies in internal pixel k or beyond it.
 fn firstOut(k: vec2i) -> vec2i { return vec2i(ceil((vec2f(k) - frame.jitter.xy) * (frame.outSize / frame.inSize) - 0.5)); }
 // One invocation per internal pixel: its neighbourhood once, then every output pixel that samples it.
@@ -398,32 +368,15 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) in
   let hi = min(select(firstOut(ip + 1), outSize, ip == inSize - 1), outSize);
   if (any(hi <= lo)) { return; }
   let hood = neighbourhood(ip, local + 1);
-  if (frame.flags.x > 0.5 || !hood.keep) {
+  let k = kernel(hood.motion);
+  // Up to two output pixels each way share the patch: all there are when the output is at most twice the size.
+  let o = lo + k.base;
+${PATCH_WGSL}
+  // A border pixel that took more, or a larger output: those read their own twelve words.
+  if (any(hi - lo > vec2i(2))) {
     for (var y = lo.y; y < hi.y; y++) {
       for (var x = lo.x; x < hi.x; x++) {
-        putFresh(vec2i(x, y));
-      }
-    }
-    return;
-  }
-  let k = kernel(hood.motion);
-  // Up to two output pixels each way share the patch: wave-uniform specialization avoids 21-word loads for 1×1/2×1/1×2 parities.
-  let o = lo + k.base;
-  let span = hi - lo;
-  if (span.x == 1 && span.y == 1) {
-    put(lo, ip, hood, cross(o, k));
-  } else if (span.x == 2 && span.y == 1) {
-${PATCH_2X1_WGSL}
-  } else if (span.x == 1 && span.y == 2) {
-${PATCH_1X2_WGSL}
-  } else {
-${PATCH_WGSL}
-    // A border pixel that took more, or a larger output: those read their own twelve words.
-    if (any(span > vec2i(2))) {
-      for (var y = lo.y; y < hi.y; y++) {
-        for (var x = lo.x; x < hi.x; x++) {
-          if (x - lo.x > 1 || y - lo.y > 1) { put(vec2i(x, y), ip, hood, cross(vec2i(x, y) + k.base, k)); }
-        }
+        if (x - lo.x > 1 || y - lo.y > 1) { put(vec2i(x, y), ip, hood, cross(vec2i(x, y) + k.base, k)); }
       }
     }
   }
@@ -520,8 +473,7 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
     }
   }
   let m = textureLoad(motionTex, bestAt, 0);
-  var own = m;
-  if (any(bestAt != ip)) { own = textureLoad(motionTex, ip, 0); }
+  let own = textureLoad(motionTex, ip, 0);
   h.motion = m.xy;
   h.reactive = clamp(max(m.w, own.w), 0.0, 1.0);
   h.mean = sum / 9.0;
@@ -546,20 +498,15 @@ fn blend(at: vec2f, ip: vec2i, h: Hood, history: vec3f) -> vec3f {
   // Where this output pixel falls in the jittered internal image.
   let p = uv * size + frame.jitter.xy;
   let old = uv - h.motion;
-  if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) {
-    return textureSampleLevel(colorTex, linearSampler, p / size, 0.0).rgb;
-  }
+  let smoothed = textureSampleLevel(colorTex, linearSampler, p / size, 0.0).rgb;
+  if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) { return smoothed; }
   let past = clamp(toYCoCg(tone(history)), h.mean - h.span, h.mean + h.span);
   // This frame's sample counts for more the closer it lies to the output pixel's centre.
   let offset = (p - (vec2f(ip) + 0.5)) * (frame.outSize / size);
   let fresh = min(1.0, frame.flags.w * exp2(${f(-1.4426950408889634 / (2 * SAMPLE_SIGMA * SAMPLE_SIGMA))} * dot(offset, offset)));
   let wPast = (1.0 - fresh) * (1.0 - h.reactive);
   let wNear = fresh * (1.0 - h.reactive);
-  var blended = fromYCoCg(past) * wPast + fromYCoCg(h.nearest) * wNear;
-  if (h.reactive > 0.0) {
-    let smoothed = textureSampleLevel(colorTex, linearSampler, p / size, 0.0).rgb;
-    blended += tone(smoothed) * (1.0 - wPast - wNear);
-  }
+  let blended = fromYCoCg(past) * wPast + fromYCoCg(h.nearest) * wNear + tone(smoothed) * (1.0 - wPast - wNear);
   return max(untone(blended), vec3f(0.0));
 }
 ${entry}`;
@@ -807,13 +754,9 @@ fn hash(q: vec2f) -> f32 {
     c += frame.shadowTint.rgb * (1.0 - smoothstep(0.0, 0.45, l)) + frame.highTint.rgb * smoothstep(0.45, 1.0, l);
   }
   c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w;
-  if (frame.look.y > 0.0) {
-    let q = uv - 0.5;
-    c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
-  }
-  if (frame.look.z > 0.0) {
-    c += (hash(uv * 1731.0 + fract(frame.flags.z * 7.3) * 97.0) - 0.5) * frame.look.z;
-  }
+  let q = uv - 0.5;
+  c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
+  c += (hash(uv * 1731.0 + fract(frame.flags.z * 7.3) * 97.0) - 0.5) * frame.look.z;
   return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)), 1.0);
 }`;
 

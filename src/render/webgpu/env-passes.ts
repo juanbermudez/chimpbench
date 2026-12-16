@@ -411,15 +411,16 @@ function lightingBridge(e2: E2BridgeState): {
   const csmHigh = (p: V3, n: V3) => cascadeVisibility(
     shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, false, coverFallback, true, true);
   const csmFoliageHigh = (p: V3, n: V3) => cascadeVisibilityFoliage(
-    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, false, 2, false);
+    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, false, 1, false);
   const csmFoliageSmooth = (p: V3, n: V3) => cascadeVisibilityFoliage(
     [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, true, 1, false);
   const csmActorHigh = (p: V3, n: V3) => cascadeVisibilityFoliage(
-    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, false, 2, true);
+    shadowSlots as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, coverFallback, false, 1, true);
   const csmSmooth = (p: V3, n: V3) => cascadeVisibility(
     [shadowSlots[0]] as unknown as T.DepthTexture[], cascadeUniforms, p, n, keyDir, true, coverFallback, true, true);
 
-  const FROXEL_LOG_RATIO = Math.log(FROXEL_FAR / FROXEL_NEAR);
+  const FROXEL_LOG2_NEAR = Math.log2(FROXEL_NEAR);
+  const FROXEL_INV_LOG2_RATIO = 1 / Math.log2(FROXEL_FAR / FROXEL_NEAR);
   const GUIDE_LOG = Math.log2(GUIDE_Z_MAX / GUIDE_Z_MIN);
 
   const gtaoFastWgsl = wgslFn(`
@@ -480,7 +481,7 @@ fn airFast(
   let cx = clamp(xy.x, 0, i32(dims.x) - 1);
   let cy = clamp(xy.y, 0, i32(dims.y) - 1);
   let di = i32(dims.z);
-  let kz = min(log(z / ${FROXEL_NEAR}) / ${FROXEL_LOG_RATIO} * dims.z, dims.z) - 1.0;
+  let kz = min((log2(z) - ${FROXEL_LOG2_NEAR}) * ${FROXEL_INV_LOG2_RATIO} * dims.z, dims.z) - 1.0;
   let kf = floor(kz);
   let k0 = i32(kf);
   let fz = kz - kf;
@@ -490,7 +491,8 @@ fn airFast(
   var v1 = vec4f(0.0, 0.0, 0.0, 1.0);
   if (k1 >= 0) { v1 = textureLoad(vol, vec3i(cx, cy, clamp(k1, 0, di - 1)), 0); }
   let v = mix(v0, v1, fz);
-  let far = max(z - ${FROXEL_FAR}.0, 0.0) * (distance(pos, camPos) / z);
+  if (z <= ${FROXEL_FAR}.0) { return vec4f(v.rgb, 1.0 - v.a); }
+  let far = (z - ${FROXEL_FAR}.0) * (distance(pos, camPos) / z);
   let sigma = max(tail.x, 1e-6);
   let mu = dot(normalize(pos - camPos), keyDir);
   let hg1 = ${(1 - 0.62 * 0.62) / (4 * Math.PI)} / pow(1.3844 - 1.24 * mu, 1.5);
@@ -543,27 +545,24 @@ fn airFast(
     return vec4(fogColorU.mul(a), a);
   };
 
-  const combineKeyVisWgsl = wgslFn(`
-fn combineKeyVis(
-  rawCsm: f32, coverVal: f32, shadowReady: f32, sv: f32,
-  cloudTex: texture_2d<f32>, p: vec3f, keyDir: vec3f, offset: vec2f, params: vec2f, cloudAmt: f32
-) -> f32 {
-  var vis = 1.0;
-  if (sv > 1e-4) {
-    let sh = select(coverVal, select(coverVal, rawCsm, rawCsm >= 0.0), shadowReady > 0.5);
-    vis = mix(1.0, sh, sv);
-  }
-  if (vis > 0.001 && cloudAmt > 1e-4) {
-    vis *= cloudFast(cloudTex, p, keyDir, offset, params);
-  }
-  return vis;
-}`, [cloudFastWgsl as unknown as never]);
-
-  const makeKeyVisFn = (csm: (pos: V3, norm: V3) => Node<'float'>) => (p: V3, n: V3): Node<'float'> =>
-    combineKeyVisWgsl(
-      csm(p, n), coverFallback(p), shadowReady, scalar(u.uShadowVis),
-      cloudTexNode, p, cloudSheet.keyDir, cloudSheet.offset, cloudSheet.params, scalar(u.uCloudAmt),
-    ) as Node<'float'>;
+  const makeKeyVisFn = (csm: (pos: V3, norm: V3) => Node<'float'>) => (p: V3, n: V3): Node<'float'> => Fn(() => {
+    const vis = float(1).toVar();
+    const sv = scalar(u.uShadowVis).toVar();
+    If(sv.greaterThan(1e-4), () => {
+      const sh = float(1).toVar();
+      If(shadowReady.greaterThan(0.5), () => {
+        sh.assign(csm(p, n));
+      }).Else(() => {
+        sh.assign(coverFallback(p));
+      });
+      vis.assign(mix(float(1), sh, sv));
+    });
+    const cloudAmt = scalar(u.uCloudAmt).toVar();
+    If(vis.greaterThan(0.001).and(cloudAmt.greaterThan(1e-4)), () => {
+      vis.mulAssign(cloudFastWgsl(cloudTexNode, p, cloudSheet.keyDir, cloudSheet.offset, cloudSheet.params) as Node<'float'>);
+    });
+    return vis;
+  })() as Node<'float'>;
   const keyVisHighFn = makeKeyVisFn(csmHigh);
   const keyVisSmoothFn = makeKeyVisFn(csmSmooth);
   const keyVisFoliageHighFn = makeKeyVisFn(csmFoliageHigh);
@@ -626,9 +625,9 @@ fn combineKeyVis(
         if (!activeFog) return orthoAir(p);
         const out = vec4(0).toVar();
         If(activeFog.uniforms.tail.y.greaterThan(.5), () => {
-          const dist = p.sub(activeFog.uniforms.cameraPosition).length();
-          // Clearance zeroes extinction inside 15 m, so froxel in-scatter is identically 0 inside 12.5 m (including trilinear neighbors).
-          If(activeFog.uniforms.air.w.lessThan(.5).or(dist.greaterThan(12.5)), () => {
+          const dp = p.sub(activeFog.uniforms.cameraPosition);
+          // Clearance zeroes extinction inside 15 m, so froxel in-scatter is identically 0 inside 12.5 m (156.25 m^2).
+          If(activeFog.uniforms.air.w.lessThan(.5).or(dp.dot(dp).greaterThan(156.25)), () => {
             out.assign(airFast(activeFog, p));
           });
         }).Else(() => {
@@ -741,19 +740,18 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   };
   const shadowCams = [makeShadowCam(), makeShadowCam(), makeShadowCam(), makeShadowCam()] as const;
   const makeCascadeShadowMat = (idx: number) => {
-    const mat = owner.own(new T.MeshBasicNodeMaterial({
-      colorWrite: false,
-      fog: false,
-      toneMapped: false,
-      blending: T.NoBlending,
-    }));
+    const mat = owner.own(new T.NodeMaterial());
     mat.colorNode = vec4(0, 0, 0, 1);
-    (mat as T.MeshBasicNodeMaterial & { isShadowPassMaterial?: boolean }).isShadowPassMaterial = true;
+    mat.colorWrite = false;
+    mat.toneMapped = false;
+    mat.fog = false;
+    mat.blending = T.NoBlending;
+    (mat as T.NodeMaterial & { isShadowPassMaterial?: boolean }).isShadowPassMaterial = true;
     mat.name = 'E2CascadeShadowMaterial:' + idx;
     return mat;
   };
-  // Distinct per-cascade materials and 1-slot MRT nodes give each shadow cascade (C0, C1, C2, C1-cache) its own
-  // Three r186 RenderContext and uniform buffers so single-submit queue gathering never overwrites C0/C1 matrices
+  // Distinct lightweight per-cascade NodeMaterials and 1-slot MRT nodes give each shadow cascade (C0, C1, C2, C1-cache)
+  // its own Three r186 RenderContext and uniform buffers so single-submit queue gathering never overwrites C0/C1 matrices
   // when C2 draws on mod-4 frames.
   const cascadeShadowMats = [0, 1, 2, 3].map(makeCascadeShadowMat);
   const shadowMrtCache = new Map<string, T.MRTNode>();
@@ -771,6 +769,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const prepassMaterials = new Set<T.Material>();
   const casterKind = new WeakMap<T.Object3D, 'static' | 'dynamic'>();
   let activeCasterGroup: 'static' | 'dynamic' | 'all' = 'all';
+  let activeCascadeIdx = 0;
   let activeRenderGpu: RenderCapableGpu | null = null;
   let cascadeCallbackInvoked = 0;
   let prepassWritersSubmitted = 0;
@@ -783,6 +782,13 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (activeCasterGroup !== 'all') {
       const kind = casterKind.get(object) ?? 'dynamic';
       if (kind !== activeCasterGroup) return;
+    }
+    // Far cascades (C1 10-46 m / C2 46-180 m) skip sub-texel prey and crown-interior nests (drawn in C0 0-10 m).
+    if (activeCascadeIdx > 0) {
+      const n = object.name;
+      const origMat = (object as T.Mesh).material;
+      const matName = Array.isArray(origMat) ? origMat[0]?.name : origMat?.name;
+      if (n === 'nests' || matName === 'prey') return;
     }
     activeRenderGpu?.renderObject?.(object, sc, cam, geometry, material, group, lightsNode, clippingContext, passId);
   };
@@ -1447,6 +1453,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     let savedLogicalDepth: number | undefined;
     const prevShadowOn = rGpu.shadowMap?.enabled;
     activeCasterGroup = group;
+    activeCascadeIdx = cascadeIdx;
     activeRenderGpu = rGpu;
     cascadeCallbackInvoked = 0;
     const prevDepthFunc = shadowMat.depthFunc;
@@ -1486,6 +1493,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     } finally {
       activeRenderGpu = null;
       activeCasterGroup = 'all';
+      activeCascadeIdx = 0;
       shadowMat.depthFunc = prevDepthFunc;
       scene.overrideMaterial = prevOverride;
       if (rGpu.setRenderObjectFunction) rGpu.setRenderObjectFunction(prevFn ?? null);
@@ -1506,7 +1514,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (!(o instanceof T.Mesh)) return;
       const n = o.name;
       const isRigidWood = n.startsWith('trunks') || n.startsWith('limbs') || n.startsWith('twigs') ||
-        n.startsWith('buttresses') || n.startsWith('boles') || n.startsWith('knees');
+        n.startsWith('buttresses') || n.startsWith('boles') || n.startsWith('knees') || n === 'lianas';
       casterKind.set(o, isRigidWood ? 'static' : 'dynamic');
     });
   }
