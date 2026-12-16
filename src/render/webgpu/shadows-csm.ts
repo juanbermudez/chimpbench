@@ -512,13 +512,17 @@ fn pcssOne(tex: texture_depth_2d, mat: mat4x4f, params: vec4f, p: vec3f, n: vec3
   var radius = radius0;
   if (blockers > 0) {
     let sr = clamp(${SUN_ANGULAR_RADIUS * 25.0} / pitch, 2.0, 14.0);
-    let invB = 1.0 / f32(blockers);
+    // Precomputed 3-sample Vogel disk unit vectors (0 runtime sqrt/cos/sin).
+    const bDisk = array<vec2f, 3>(
+      vec2f(0.40824829, 0.0),
+      vec2f(-0.52147949, 0.47755537),
+      vec2f(0.08069473, -0.90929892),
+    );
     var bSum = 0.0;
     var bCnt = 0.0;
-    for (var i = 0; i < blockers; i++) {
-      let r = sqrt((f32(i) + 0.5) * invB) * sr;
-      let a = f32(i) * 2.39996323;
-      let q = vec2i(floor(texel + vec2f(cos(a), sin(a)) * r));
+    let bLim = min(blockers, 3);
+    for (var i = 0; i < bLim; i++) {
+      let q = vec2i(floor(texel + bDisk[i] * sr));
       if (q.x >= 0 && q.y >= 0 && q.x <= m && q.y <= m) {
         let d = textureLoad(tex, q, 0);
         if (d > zBias) { bSum += d; bCnt += 1.0; }
@@ -527,18 +531,27 @@ fn pcssOne(tex: texture_depth_2d, mat: mat4x4f, params: vec4f, p: vec3f, n: vec3
     if (bCnt <= 0.0) { return 1.0; }
     let sep = (bSum / bCnt - z) * range;
     let penumbra = clamp(${SUN_ANGULAR_RADIUS} * sep / pitch, 0.75, 11.0);
-    if (bCnt >= f32(blockers) - 0.5 && penumbra <= sr) { return 0.0; }
+    if (bCnt >= f32(bLim) - 0.5 && penumbra <= sr) { return 0.0; }
     radius = penumbra;
   }
   let cell = floor(texel * 4.0);
   let ign = fract(52.9829189 * fract(cell.x * 0.06711056 + cell.y * 0.00583715)) * 6.2831853;
-  let invT = 1.0 / f32(taps);
+  let ca = cos(ign);
+  let sa = sin(ign);
+  // Precomputed 4-sample Vogel disk unit vectors rotated once by (ca, sa).
+  const tDisk = array<vec2f, 4>(
+    vec2f(0.35355339, 0.0),
+    vec2f(-0.45161448, 0.41357509),
+    vec2f(0.06988368, -0.78747593),
+    vec2f(0.55670629, 0.75171677),
+  );
   var lit = 0.0;
   var wSum = 0.0;
-  for (var i = 0; i < taps; i++) {
-    let r = sqrt((f32(i) + 0.5) * invT) * radius;
-    let a = f32(i) * 2.39996323 + ign;
-    let q = vec2i(floor(texel + vec2f(cos(a), sin(a)) * r));
+  let tLim = min(taps, 4);
+  for (var i = 0; i < tLim; i++) {
+    let v = tDisk[i] * radius;
+    let rot = vec2f(ca * v.x - sa * v.y, sa * v.x + ca * v.y);
+    let q = vec2i(floor(texel + rot));
     if (q.x >= 0 && q.y >= 0 && q.x <= m && q.y <= m) {
       let d = textureLoad(tex, q, 0);
       lit += select(0.0, 1.0, d <= zBias);
@@ -563,8 +576,9 @@ fn pcssFastOne(tex: texture_depth_2d, mat: mat4x4f, params: vec4f, p: vec3f, n: 
   let bias = clamp(((1.0 - nl) * 1.25 + 0.35) * pitch, 0.0005, 0.025) / range;
   let zBias = z + bias;
   let cell = floor(texel * 4.0);
-  let ign = fract(52.9829189 * fract(cell.x * 0.06711056 + cell.y * 0.00583715)) * 6.2831853;
-  let off = vec2f(cos(ign), sin(ign)) * 0.85;
+  let jx = fract(52.9829189 * fract(cell.x * 0.06711056 + cell.y * 0.00583715)) - 0.5;
+  let jy = fract(52.9829189 * fract(cell.x * 0.03171056 + cell.y * 0.07133715)) - 0.5;
+  let off = vec2f(jx, jy) * 1.5;
   if (taps <= 1) {
     let q = vec2i(floor(texel + off));
     if (q.x < 0 || q.y < 0 || q.x > m || q.y > m) { return 1.0; }
@@ -756,8 +770,8 @@ export function pcssCascade(tex: T.DepthTexture, u: CascadeUniforms, index: numb
   return Fn(() => pcssCascadeInline(tex, u, index, p, n, keyDir, smooth, skipBackface, blockerCount, tapCount))() as F;
 }
 
-const SCENE_HIGH_BLOCKERS = [3, 0, 0] as const;
-const SCENE_HIGH_TAPS = [4, 3, 2] as const;
+const SCENE_HIGH_BLOCKERS = [2, 0, 0] as const;
+const SCENE_HIGH_TAPS = [3, 2, 1] as const;
 
 /**
  * Cascade visibility at a world point: `sceneTuned = true` uses compact `wgslFn` (fast compile,
@@ -796,7 +810,7 @@ export function cascadeVisibility(maps: readonly T.DepthTexture[], u: CascadeUni
     const raw = (smooth
       ? csm1FastWgsl(
         depthNode(maps[0]), u.matrix[0], u.params[0], u.splits, u.view, p, n, keyDir,
-        int(2), int(skipBackface ? 1 : 0),
+        int(1), int(skipBackface ? 1 : 0),
       )
       : csm3HighWgsl(
         depthNode(maps[0]), depthNode(maps[1]), depthNode(maps[2]),

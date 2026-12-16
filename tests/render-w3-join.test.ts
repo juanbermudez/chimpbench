@@ -416,6 +416,9 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   t.after(() => { owner.dispose(); sb.dispose(); });
   const first = f.window();
   assert.equal(first.terrain.pools.length,0);
+  const firstGround = first.terrain.group.getObjectByName('ground');
+  assert.ok(firstGround instanceof T.Mesh);
+  const groundSource = firstGround.material;
   const gpu = sb.renderer;
   const target = owner.own(new T.RenderTarget(64,40,{ count:2,type:T.HalfFloatType,depthBuffer:true }));
   const depth = new T.DepthTexture(64,40,T.FloatType);
@@ -437,7 +440,8 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   const events: string[] = [];
   let active = first;
   let reuseDepth = false;
-  const record = (object: T.Object3D) => {
+  const opticsShaders = new Set<string>();
+  const record = (object: T.Object3D, camera: T.Camera) => {
     if (object === scene) {
       assert.equal(gpu.getRenderTarget(),target);
       assert.equal(gpu.getMRT(),sceneMRT);
@@ -458,7 +462,12 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
     assert.equal(gpu.getMRT(),null);
     assert.notEqual(gpu.getRenderTarget(),target);
     assert.equal(ledger.scope()?.name,`env:w3:water:${epoch}`);
-    events.push((object.material as T.Material).name);
+    const name = (object.material as T.Material).name;
+    if (!opticsShaders.has(name)) {
+      checkShader(t,name,buildForward(sb,object,scene,camera),5);
+      opticsShaders.add(name);
+    }
+    events.push(name);
   };
   gpu.render = record;
   passes.mount(active,epoch);
@@ -532,6 +541,13 @@ test('mounted Wave 3 forward draw captures only opaque MRT data, restores the pa
   const oldBatch = scene.getObjectByName('crown-impostors');
   assert.ok(oldBatch && ledger.rows().has('env:w3:crowns:1'));
   active = f.window();
+  const nextGround = active.terrain.group.getObjectByName('ground');
+  assert.ok(nextGround instanceof T.Mesh && firstGround.material instanceof T.MeshStandardNodeMaterial);
+  nextGround.material = groundSource;
+  const currentWetness = firstGround.material.colorNode;
+  passes.prepare(active);
+  assert.notEqual(nextGround.material,firstGround.material,'wet ground owns its window’s shore and ripple bindings');
+  assert.equal(firstGround.material.colorNode,currentWetness,'preparing the next window preserves the visible wetness graph');
   passes.mount(active,++epoch);
   assert.equal(oldBatch.parent,null);
   assert.equal(ledger.rows().has('env:w3:crowns:1'),false);

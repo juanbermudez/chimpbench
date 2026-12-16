@@ -290,31 +290,7 @@ const PATCH_WGSL = (() => {
     const past = `max((k.y.x * m${j}${i} + k.y.y * f${j + 1}${i} + k.y.z * f${j + 2}${i} + k.y.w * m${j + 3}${i}) * k.norm, vec3f(0.0))`;
     lines.push(`if (lo.x + ${i} < hi.x && lo.y + ${j} < hi.y) { put(lo + vec2i(${i}, ${j}), ip, hood, ${past}); }`);
   }
-  return lines.map(line => '    ' + line).join('\n');
-})();
-// 16-word horizontal 2×1 patch (5×4 minus 4 corners): bit-exact with PATCH_WGSL for span == (2, 1).
-const PATCH_2X1_WGSL = (() => {
-  const lines: string[] = [];
-  for (let v = 0; v < 4; v++) for (let u = 0; u < 5; u++) if ((u % 4) || (v !== 0 && v !== 3)) lines.push(`let p${v}${u} = word(o + vec2i(${u - 1}, ${v - 1}));`);
-  for (let v = 0; v < 4; v++) for (let i = 0; i < 2; i++) lines.push(`let m${v}${i} = k.x.y * p${v}${i + 1} + k.x.z * p${v}${i + 2};`);
-  for (let v = 1; v < 3; v++) for (let i = 0; i < 2; i++) lines.push(`let f${v}${i} = m${v}${i} + k.x.x * p${v}${i} + k.x.w * p${v}${i + 3};`);
-  for (const i of [0, 1]) {
-    const past = `max((k.y.x * m0${i} + k.y.y * f1${i} + k.y.z * f2${i} + k.y.w * m3${i}) * k.norm, vec3f(0.0))`;
-    lines.push(`put(lo + vec2i(${i}, 0), ip, hood, ${past});`);
-  }
-  return lines.map(line => '    ' + line).join('\n');
-})();
-// 16-word vertical 1×2 patch (4×5 minus 4 corners): bit-exact with PATCH_WGSL for span == (1, 2).
-const PATCH_1X2_WGSL = (() => {
-  const lines: string[] = [];
-  for (let v = 0; v < 5; v++) for (let u = 0; u < 4; u++) if ((u !== 0 && u !== 3) || (v % 4)) lines.push(`let p${v}${u} = word(o + vec2i(${u - 1}, ${v - 1}));`);
-  for (let v = 0; v < 5; v++) lines.push(`let m${v}0 = k.x.y * p${v}1 + k.x.z * p${v}2;`);
-  for (let v = 1; v < 4; v++) lines.push(`let f${v}0 = m${v}0 + k.x.x * p${v}0 + k.x.w * p${v}3;`);
-  for (const j of [0, 1]) {
-    const past = `max((k.y.x * m${j}0 + k.y.y * f${j + 1}0 + k.y.z * f${j + 2}0 + k.y.w * m${j + 3}0) * k.norm, vec3f(0.0))`;
-    lines.push(`put(lo + vec2i(0, ${j}), ip, hood, ${past});`);
-  }
-  return lines.map(line => '    ' + line).join('\n');
+  return lines.map(line => '  ' + line).join('\n');
 })();
 
 function resolveWGSL(kind: HistoryKind): string {
@@ -358,12 +334,6 @@ fn put(q: vec2i, ip: vec2i, h: Hood, past: vec3f) {
   let at = vec2u(q);
   historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(blend(vec2f(at) + 0.5, ip, h, past), noise3(at));
 }
-fn putFresh(q: vec2i) {
-  let at = vec2u(q);
-  let p = (vec2f(at) + 0.5) / frame.outSize * frame.inSize + frame.jitter.xy;
-  let smoothed = textureSampleLevel(colorTex, linearSampler, p / frame.inSize, 0.0).rgb;
-  historyOut[at.y * u32(frame.outSize.x) + at.x] = packRGB9E5(smoothed, noise3(at));
-}
 // First output pixel (per axis) whose sample point lies in internal pixel k or beyond it.
 fn firstOut(k: vec2i) -> vec2i { return vec2i(ceil((vec2f(k) - frame.jitter.xy) * (frame.outSize / frame.inSize) - 0.5)); }
 // One invocation per internal pixel: its neighbourhood once, then every output pixel that samples it.
@@ -398,32 +368,15 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) in
   let hi = min(select(firstOut(ip + 1), outSize, ip == inSize - 1), outSize);
   if (any(hi <= lo)) { return; }
   let hood = neighbourhood(ip, local + 1);
-  if (frame.flags.x > 0.5 || !hood.keep) {
+  let k = kernel(hood.motion);
+  // Up to two output pixels each way share the patch: all there are when the output is at most twice the size.
+  let o = lo + k.base;
+${PATCH_WGSL}
+  // A border pixel that took more, or a larger output: those read their own twelve words.
+  if (any(hi - lo > vec2i(2))) {
     for (var y = lo.y; y < hi.y; y++) {
       for (var x = lo.x; x < hi.x; x++) {
-        putFresh(vec2i(x, y));
-      }
-    }
-    return;
-  }
-  let k = kernel(hood.motion);
-  // Up to two output pixels each way share the patch: wave-uniform specialization avoids 21-word loads for 1×1/2×1/1×2 parities.
-  let o = lo + k.base;
-  let span = hi - lo;
-  if (span.x == 1 && span.y == 1) {
-    put(lo, ip, hood, cross(o, k));
-  } else if (span.x == 2 && span.y == 1) {
-${PATCH_2X1_WGSL}
-  } else if (span.x == 1 && span.y == 2) {
-${PATCH_1X2_WGSL}
-  } else {
-${PATCH_WGSL}
-    // A border pixel that took more, or a larger output: those read their own twelve words.
-    if (any(span > vec2i(2))) {
-      for (var y = lo.y; y < hi.y; y++) {
-        for (var x = lo.x; x < hi.x; x++) {
-          if (x - lo.x > 1 || y - lo.y > 1) { put(vec2i(x, y), ip, hood, cross(vec2i(x, y) + k.base, k)); }
-        }
+        if (x - lo.x > 1 || y - lo.y > 1) { put(vec2i(x, y), ip, hood, cross(vec2i(x, y) + k.base, k)); }
       }
     }
   }
@@ -498,7 +451,7 @@ ${tiled ? `var<workgroup> tile: array<vec4f, ${TILE[0] * TILE[1]}>;` : ''}
 // What an internal pixel's 3×3 neighbourhood says: the colour box history is clipped to, the motion to follow, how
 // far to trust history, and whether there is any to trust. t is where the pixel lies in its group's tile; the
 // raster kinds have no tile and read the scene.
-struct Hood { mean: vec3f, span: vec3f, nearest: vec3f, motion: vec2f, reactive: f32, keep: bool }
+struct Hood { lo: vec3f, hi: vec3f, nearest: vec3f, motion: vec2f, reactive: f32, keep: bool }
 fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
   let size = frame.inSize;
   let limit = vec2i(size) - 1;
@@ -520,12 +473,13 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
     }
   }
   let m = textureLoad(motionTex, bestAt, 0);
-  var own = m;
-  if (any(bestAt != ip)) { own = textureLoad(motionTex, ip, 0); }
+  let own = textureLoad(motionTex, ip, 0);
   h.motion = m.xy;
   h.reactive = clamp(max(m.w, own.w), 0.0, 1.0);
-  h.mean = sum / 9.0;
-  h.span = ${f(CLIP_GAMMA)} * sqrt(max(squares / 9.0 - h.mean * h.mean, vec3f(0.0)));
+  let mean = sum * ${f(1 / 9)};
+  let span = ${f(CLIP_GAMMA)} * sqrt(max(squares * ${f(1 / 9)} - mean * mean, vec3f(0.0)));
+  h.lo = mean - span;
+  h.hi = mean + span;
   let predicted = select(m.z, ${f(SKY_Z)}, best <= 0.0);
   // The depth that was at the reprojected point last frame: the closest match of the four texels around it.
   let old = (vec2f(ip) + 0.5 - frame.jitter.xy) / size - m.xy;
@@ -541,25 +495,22 @@ fn neighbourhood(ip: vec2i, t: vec2i) -> Hood {
 // at: centre of an output pixel, in output pixels. ip: the internal pixel its sample point lies in. history: last
 // frame's picture where this pixel was then (at / outSize - h.motion); not looked at where there is none to trust.
 fn blend(at: vec2f, ip: vec2i, h: Hood, history: vec3f) -> vec3f {
-  let uv = at / frame.outSize;
+  let invOut = 1.0 / frame.outSize;
+  let uv = at * invOut;
   let size = frame.inSize;
+  let invIn = 1.0 / size;
   // Where this output pixel falls in the jittered internal image.
   let p = uv * size + frame.jitter.xy;
   let old = uv - h.motion;
-  if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) {
-    return textureSampleLevel(colorTex, linearSampler, p / size, 0.0).rgb;
-  }
-  let past = clamp(toYCoCg(tone(history)), h.mean - h.span, h.mean + h.span);
+  let smoothed = textureSampleLevel(colorTex, linearSampler, p * invIn, 0.0).rgb;
+  if (frame.flags.x > 0.5 || !h.keep || any(old < vec2f(0.0)) || any(old >= vec2f(1.0))) { return smoothed; }
+  let past = clamp(toYCoCg(tone(history)), h.lo, h.hi);
   // This frame's sample counts for more the closer it lies to the output pixel's centre.
-  let offset = (p - (vec2f(ip) + 0.5)) * (frame.outSize / size);
+  let offset = (p - (vec2f(ip) + 0.5)) * (frame.outSize * invIn);
   let fresh = min(1.0, frame.flags.w * exp2(${f(-1.4426950408889634 / (2 * SAMPLE_SIGMA * SAMPLE_SIGMA))} * dot(offset, offset)));
   let wPast = (1.0 - fresh) * (1.0 - h.reactive);
   let wNear = fresh * (1.0 - h.reactive);
-  var blended = fromYCoCg(past) * wPast + fromYCoCg(h.nearest) * wNear;
-  if (h.reactive > 0.0) {
-    let smoothed = textureSampleLevel(colorTex, linearSampler, p / size, 0.0).rgb;
-    blended += tone(smoothed) * (1.0 - wPast - wNear);
-  }
+  let blended = fromYCoCg(past * wPast + h.nearest * wNear) + tone(smoothed) * (1.0 - wPast - wNear);
   return max(untone(blended), vec3f(0.0));
 }
 ${entry}`;
@@ -712,8 +663,6 @@ struct Meter { bins: array<u32, ${METER.bins}>, gain: f32, goal: f32, hold: f32,
 @group(0) @binding(4) var<storage, read> meter: Meter;
 ${TRIANGLE_WGSL}
 fn peak(c: vec3f) -> f32 { return max(c.r, max(c.g, c.b)); }
-// The sharpening kernel expects values in 0..1: compress on the way in, expand on the way out.
-fn squash(c: vec3f) -> vec3f { return c / (1.0 + peak(c)); }
 fn sharpLuma(c: vec3f) -> f32 { return c.b * 0.5 + (c.r * 0.5 + c.g); }
 // Contrast-adaptive sharpening (the RCAS half of FidelityFX FSR 1): the strongest lobe that neither clips nor goes
 // negative around the ring, softened where the centre stands out from a flat ring, and blind to what is only the
@@ -724,7 +673,9 @@ fn sharpened(ip: vec2i) -> vec3f {
   let e0 = historyLoad(ip);
   let g0 = historyLoad(ip + vec2i(1, 0));
   let h0 = historyLoad(ip + vec2i(0, 1));
-  let b = squash(b0); let d = squash(d0); let e = squash(e0); let g = squash(g0); let h = squash(h0);
+  let pb0 = peak(b0); let pd0 = peak(d0); let pe0 = peak(e0); let pg0 = peak(g0); let ph0 = peak(h0);
+  let invE = 1.0 / (1.0 + pe0);
+  let b = b0 / (1.0 + pb0); let d = d0 / (1.0 + pd0); let e = e0 * invE; let g = g0 / (1.0 + pg0); let h = h0 / (1.0 + ph0);
   let bL = sharpLuma(b); let dL = sharpLuma(d); let eL = sharpLuma(e); let gL = sharpLuma(g); let hL = sharpLuma(h);
   var nz = 0.25 * (bL + dL + gL + hL) - eL;
   let range = max(max(max(bL, dL), max(eL, gL)), hL) - min(min(min(bL, dL), min(eL, gL)), hL);
@@ -740,20 +691,19 @@ fn sharpened(ip: vec2i) -> vec3f {
   // of the brightest of the five, a channel. What was never resolved is not made sharper. The steps are even in the
   // stored values, not in the squashed ones, so the part taken off is measured there and carried over by the slope
   // of squash at the centre: c / (1 + peak) moves by (dc - squash(c) * dpeak) / (1 + peak).
-  let top = max(max(max(peak(b0), peak(d0)), max(peak(g0), peak(h0))), peak(e0));
+  let top = max(max(max(pb0, pd0), max(pg0, ph0)), pe0);
   let topExp = max(i32((bitcast<u32>(max(top, 1e-30)) >> 23u) & 0xffu) - 126, -15);
   let rounding = frame.highTint.w * bitcast<f32>(u32(topExp + 118) << 23u);
   let unresolved = clamp(e0 - 0.25 * (b0 + d0 + h0 + g0), vec3f(-rounding), vec3f(rounding));
-  let brightest = step(vec3f(peak(e0)), e0);
+  let brightest = step(vec3f(pe0), e0);
   let ofPeak = dot(unresolved, brightest) / max(dot(brightest, vec3f(1.0)), 1.0);
-  let stands = e - 0.25 * (b + d + h + g) - (unresolved - e * ofPeak) / (1.0 + peak(e0));
-  let c = clamp(e - 4.0 * lobe / (4.0 * lobe + 1.0) * stands, vec3f(0.0), vec3f(0.9999));
+  let stands = e - 0.25 * (b + d + h + g) - (unresolved - e * ofPeak) * invE;
+  let l4 = 4.0 * lobe;
+  let c = clamp(e - (l4 / (l4 + 1.0)) * stands, vec3f(0.0), vec3f(0.9999));
   return c / (1.0 - peak(c));
 }
 fn agxContrast(x: vec3f) -> vec3f {
-  let x2 = x * x;
-  let x4 = x2 * x2;
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+  return ((((((15.5 * x - 40.14) * x + 31.96) * x - 6.868) * x + 0.4298) * x + 0.1191) * x - 0.00232);
 }
 // AgX and the Khronos PBR Neutral curve, both as three.js defines them.
 // Pre-multiplied inset * toRec2020 (column-major) saves a full mat3x3f multiply on all 5.18M output pixels.
@@ -766,7 +716,7 @@ fn agx(color: vec3f) -> vec3f {
   let fromRec2020 = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));
   let outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826), vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294), vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
   var c = toAgx * color;
-  c = clamp((log2(max(c, vec3f(1e-10))) + 12.47393) / 16.5, vec3f(0.0), vec3f(1.0));
+  c = clamp((log2(max(c, vec3f(1e-10))) + 12.47393) * ${f(1 / 16.5)}, vec3f(0.0), vec3f(1.0));
   c = outset * agxContrast(c);
   c = pow(max(vec3f(0.0), c), vec3f(2.2));
   return clamp(fromRec2020 * c, vec3f(0.0), vec3f(1.0));
@@ -806,7 +756,7 @@ fn hash(q: vec2f) -> f32 {
     c = mix(vec3f(l), c, frame.lift.w);
     c += frame.shadowTint.rgb * (1.0 - smoothstep(0.0, 0.45, l)) + frame.highTint.rgb * smoothstep(0.45, 1.0, l);
   }
-  c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w;
+  if (frame.gamma.w > 0.0) { c += vec3f(0.04, 0.045, 0.06) * frame.gamma.w; }
   if (frame.look.y > 0.0) {
     let q = uv - 0.5;
     c *= 1.0 - frame.look.y * smoothstep(0.15, 0.85, dot(q, q) * 2.2);
