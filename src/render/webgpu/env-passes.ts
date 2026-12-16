@@ -2307,11 +2307,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
           if (perspective) {
             fogObj.uniforms.tail.value.y = 1;
             const camSpeed = reset || frame.dt <= 0 ? 0 : frame.camera.position.distanceTo(prevCamPos) / frame.dt;
-            if (reset) fogElapsed = frame.elapsed;
-            else if (frame.simRate > 0) fogElapsed += frame.dt;
             // Hold froxel slice jitter at exact midpoint (0.5 via serial 0) and freeze wind advection when paused & stationary
             // so a still scene does not beat with Halton base-2 period-4 luminance oscillation while keeping full GPU work active.
             const pausedStill = frame.simRate === 0 && camSpeed <= 0.01 && !reset && !frame.cut;
+            if (reset || frame.cut) fogElapsed = frame.elapsed;
+            else if (!pausedStill) fogElapsed += frame.dt;
             fogFrame.camera = fogCam;
             fogFrame.previousViewProjection = frame.prevVP;
             fogFrame.serial = pausedStill ? 0 : frame.serial;

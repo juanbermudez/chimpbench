@@ -1122,6 +1122,14 @@ export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: Env
         pool.set(src, key, built);
         obj.material = built;
       }
+      // Pooled materials outlive individual Field windows under pool.owner; dispatch the mesh's
+      // own dispose event on window retirement so Three releases RenderObjects and private UBOs
+      // without disposing the shared material.
+      win.owner.own({
+        dispose() {
+          (obj as unknown as { dispatchEvent(event: { type: string }): void }).dispatchEvent({ type: 'dispose' });
+        },
+      });
     } else {
       obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
     }

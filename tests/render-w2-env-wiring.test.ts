@@ -16,6 +16,7 @@ import { createFieldEnv, type EnvWindow } from '../src/render/env/field-env';
 import type { KineticSnapshot, SupportLoads } from '../src/render/env/env-contract';
 import { Reservations, type EnvLedger } from '../src/render/env/gpu-resources';
 import { createEnvPasses, type EnvFrame, type EnvTargets } from '../src/render/webgpu/env-passes';
+import { FroxelFog, sliceJitter, type FogFrame } from '../src/render/webgpu/froxel-fog';
 import {
   classifyShadowCaster, createSceneCasterDrawer, createSceneEnvOutputs,
   hasValidPrepassTargets, reservePackedBodyBuffers, syncSceneDepthTargetSize,
@@ -1345,4 +1346,372 @@ test('W2-PERF-S5: non-instanced Field surface materials pool across swaps with l
   assert.equal(disposedPooled, true, 'bridge.dispose() disposes pooled materials');
   assert.equal(ledger.used(), 0, 'ledger returns to 0 B after teardown');
   assert.equal(ledger.rows().size, 0, 'all ledger rows cleared on teardown');
+});
+
+test('W2-PERF-S5-R1: retiring or cancelling a Field window releases Three RenderObjects and private UBOs for pooled meshes', async () => {
+  installCanvasStub();
+  const common = 'three/src/renderers/common/';
+  const { default: NodeManager } = await import(common + 'nodes/NodeManager.js') as {
+    default: new (renderer: object, backend: object) => { getForRender(ro: object): unknown; delete(ro: object): void };
+  };
+  const { default: Attributes } = await import(common + 'Attributes.js') as { default: new (backend: object, info: object) => object };
+  const { default: Geometries } = await import(common + 'Geometries.js') as { default: new (attributes: object, info: object) => object };
+  const { default: Info } = await import(common + 'Info.js') as { default: new () => object };
+  const { default: Bindings } = await import(common + 'Bindings.js') as {
+    default: new (backend: object, nodes: object, textures: object, attributes: object, pipelines: object, info: object) => {
+      getForRender(ro: object): unknown;
+      deleteForRender(ro: object): void;
+    };
+  };
+  const { default: RenderObjects } = await import(common + 'RenderObjects.js') as {
+    default: new (renderer: object, nodes: object, geometries: object, pipelines: object, bindings: object, info: object) => {
+      get(object: T.Object3D, material: T.Material, scene: T.Scene, camera: T.Camera, lightsNode: object, renderContext: object, clippingContext: object): object;
+      _renderObjects: Set<{ object: T.Object3D }>;
+      dispose(): void;
+    };
+  };
+  const { default: RenderContext } = await import(common + 'RenderContext.js') as { default: new () => object };
+  const { default: ClippingContext } = await import(common + 'ClippingContext.js') as { default: new () => object };
+
+  const scope = globalThis as unknown as {
+    GPUBufferUsage?: Record<string, number>;
+    GPUShaderStage?: Record<string, number>;
+  };
+  const hadBufferUsage = scope.GPUBufferUsage !== undefined;
+  const hadShaderStage = scope.GPUShaderStage !== undefined;
+  scope.GPUBufferUsage ??= { COPY_SRC: 4, COPY_DST: 8, INDEX: 16, VERTEX: 32, UNIFORM: 64, STORAGE: 128, INDIRECT: 256 };
+  scope.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+
+  const shaders = createShaderBuilder();
+  const world = createWorld(48);
+  const scene = new T.Scene();
+  const camera = makeReversedCamera(true);
+  const owner = new Owner();
+  const noise = owner.own(createNoiseTexture(48));
+  const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+  const field = createFieldEnv(world, u, owner);
+  const buildWin = (x: number, z: number): EnvWindow => {
+    const gen = field.build(x, z);
+    let step = gen.next();
+    while (!step.done) step = gen.next();
+    return step.value;
+  };
+  const ledger = createGpuLedger(LEDGER_CAP.high);
+  const envOut = createSceneEnvOutputs();
+  const bridge = createEnvPasses({
+    scene, world, uniforms: u, field, ledger, smooth: false,
+    sceneOutputs: envOut.sceneOutputs, prepassOutputs: envOut.prepassOutputs,
+  });
+
+  // Instrument backend device uniform buffer allocations/destructions cleanly.
+  const backend = shaders.renderer.backend as unknown as {
+    device: Record<string, unknown>;
+    get(o: object): Record<string, unknown>;
+    createBindings(bg: object, bindings: unknown, cacheKey: string): void;
+    deleteBindGroupData(bg: object): void;
+    createUniformBuffer(b: object): void;
+    destroyUniformBuffer(b: object): void;
+    destroySampler(b: object): void;
+  };
+  let liveUboBytes = 0;
+  let liveUboCount = 0;
+  const uboBuffers = new Set<{ size: number; destroyed: boolean }>();
+  Object.assign(backend.device, {
+    createBuffer({ size, usage }: { size: number; usage?: number }) {
+      const isUniform = ((usage ?? 0) & (scope.GPUBufferUsage!.UNIFORM ?? 64)) !== 0;
+      const buf = {
+        size,
+        destroyed: false,
+        getMappedRange: () => new ArrayBuffer(size),
+        unmap() {},
+        destroy() {
+          if (buf.destroyed) return;
+          buf.destroyed = true;
+          if (isUniform) {
+            liveUboBytes -= size;
+            liveUboCount--;
+            uboBuffers.delete(buf);
+          }
+        },
+      };
+      if (isUniform) {
+        liveUboBytes += size;
+        liveUboCount++;
+        uboBuffers.add(buf);
+      }
+      return buf;
+    },
+    createBindGroupLayout() { return {}; },
+    createBindGroup() { return {}; },
+    createSampler() { return {}; },
+    queue: { writeBuffer() {} },
+  });
+  // Keep bindings/texture creation minimal and focused on real RenderObjects + UniformBuffer lifecycle.
+  const texData = new WeakMap<object, Record<string, unknown>>();
+  const textures = {
+    get(o: object) { let d = texData.get(o); if (!d) texData.set(o, d = {}); return d; },
+    updateTexture() {},
+    updateSampler() {},
+  };
+  const pipelines = { delete() {}, bindings: null as unknown };
+  const info = new Info();
+  const attributes = new Attributes(backend, info);
+  const geometries = new Geometries(attributes, info);
+  const nodes = new NodeManager(shaders.renderer, backend);
+  const bindings = new Bindings(backend, nodes, textures, attributes, pipelines, info);
+  const renderObjects = new RenderObjects(shaders.renderer, nodes, geometries, pipelines, bindings, info);
+  const renderContext = new RenderContext();
+  const clippingContext = new ClippingContext();
+  const lightsNode = new T.LightsNode();
+  // Avoid needing real GPUBindGroupDescriptor texture views in Node while exercising real UniformBuffer creation/destruction.
+  backend.createBindings = (bg: object) => { backend.get(bg).group = {}; };
+  backend.deleteBindGroupData = (bg: object) => { delete backend.get(bg).group; };
+
+  const pooledNames = ['ground', 'far-ground', 'far-canopy', 'lianas'] as const;
+  const findPooled = (win: EnvWindow): T.Mesh[] => {
+    const out: T.Mesh[] = [];
+    for (const name of pooledNames) {
+      let found: T.Mesh | null = null;
+      for (const grp of [win.terrain.group, win.vegetation.group]) {
+        grp.traverse(o => { if (o instanceof T.Mesh && o.name === name) found = o; });
+      }
+      assert.ok(found, `expected pooled mesh ${name}`);
+      out.push(found);
+    }
+    return out;
+  };
+  const registerMeshes = (meshes: T.Mesh[]) => {
+    for (const mesh of meshes) {
+      const ro = renderObjects.get(mesh, mesh.material as T.Material, scene, camera, lightsNode, renderContext, clippingContext);
+      bindings.getForRender(ro);
+    }
+  };
+  const retainedFor = (meshes: T.Mesh[]) => {
+    const set = new Set<T.Object3D>(meshes);
+    let n = 0;
+    for (const ro of renderObjects._renderObjects) if (set.has(ro.object)) n++;
+    return n;
+  };
+
+  try {
+    const winA = buildWin(0, 0);
+    bridge.mount(winA, 1);
+    const meshesA = findPooled(winA);
+    registerMeshes(meshesA);
+    const singleWinUboBytes = liveUboBytes;
+    const singleWinUboCount = liveUboCount;
+    assert.equal(renderObjects._renderObjects.size, 4, 'winA registers 4 pooled RenderObjects');
+    assert.ok(singleWinUboBytes > 0 && singleWinUboCount > 0, `winA creates private UBOs (${singleWinUboBytes} B)`);
+
+    // Track disposal on every shared pooled material so retiring A or cancelling C never disposes them.
+    const sharedMats = new Set(meshesA.map(m => m.material as T.Material));
+    const disposedMats = new Set<T.Material>();
+    for (const m of sharedMats) m.addEventListener('dispose', () => { disposedMats.add(m); });
+
+    // Prepare + mount winB sharing the exact pooled materials, register B's RenderObjects + Bindings.
+    const winB = buildWin(3850, 0);
+    bridge.prepare(winB);
+    const meshesB = findPooled(winB);
+    for (let i = 0; i < pooledNames.length; i++) {
+      assert.equal(meshesB[i].material, meshesA[i].material, `${pooledNames[i]} shares exact pooled material across swap`);
+    }
+    bridge.mount(winB, 2);
+    registerMeshes(meshesB);
+    assert.equal(renderObjects._renderObjects.size, 8, 'both winA and winB RenderObjects exist before retiring winA');
+    assert.ok(liveUboBytes > singleWinUboBytes, 'winB adds its own private UBOs before winA retires');
+
+    // Retire winA: all 4 of winA's RenderObjects and its private UBOs must release immediately while winB & pooled mats stay live.
+    field.dispose(winA);
+    assert.equal(retainedFor(meshesA), 0, '0 RenderObjects retained for retired winA');
+    assert.equal(retainedFor(meshesB), 4, 'winB RenderObjects remain live');
+    assert.equal(renderObjects._renderObjects.size, 4, 'only winB RenderObjects remain');
+    assert.equal(liveUboBytes, singleWinUboBytes, '0 B private UBO retention from retired winA');
+    assert.equal(liveUboCount, singleWinUboCount, '0 extra UBOs retained from retired winA');
+    assert.equal(disposedMats.size, 0, 'retiring winA must not dispose shared pooled materials');
+
+    // Prepare winC, warm/register its RenderObjects + Bindings, then cancel it without mounting.
+    const winC = buildWin(3850, 3850);
+    bridge.prepare(winC);
+    const meshesC = findPooled(winC);
+    registerMeshes(meshesC);
+    assert.equal(retainedFor(meshesC), 4, 'winC registers 4 RenderObjects during warm-up');
+    assert.ok(liveUboBytes > singleWinUboBytes, 'winC allocates private UBOs during warm-up');
+    field.dispose(winC);
+    assert.equal(retainedFor(meshesC), 0, '0 RenderObjects retained for cancelled winC');
+    assert.equal(retainedFor(meshesB), 4, 'winB RenderObjects remain live after cancelling winC');
+    assert.equal(liveUboBytes, singleWinUboBytes, '0 B private UBO retention from cancelled winC');
+    assert.equal(disposedMats.size, 0, 'cancelling winC must not dispose shared pooled materials');
+
+    // Full environment teardown releases winB, all pooled materials, all UBOs, and zeroes the ledger.
+    bridge.dispose();
+    field.dispose(winB);
+    owner.dispose();
+    assert.equal(renderObjects._renderObjects.size, 0, '0 RenderObjects retained after teardown');
+    assert.equal(liveUboBytes, 0, '0 B UBOs retained after teardown');
+    assert.equal(liveUboCount, 0, '0 live UBO handles after teardown');
+    assert.equal(disposedMats.size, sharedMats.size, 'bridge.dispose() disposes all shared pooled materials');
+    assert.equal(ledger.used(), 0, 'ledger returns to 0 B after teardown');
+  } finally {
+    renderObjects.dispose();
+    shaders.dispose();
+    if (!hadBufferUsage) delete scope.GPUBufferUsage;
+    if (!hadShaderStage) delete scope.GPUShaderStage;
+  }
+});
+
+test('W2-PERF-S5-R1: froxel fog advection and slice jitter stay coupled across paused still, paused travel, unpaused, cut and reset', () => {
+  installCanvasStub();
+  for (const smooth of [false, true]) {
+    const world = createWorld(48);
+    const scene = new T.Scene();
+    const owner = new Owner();
+    const noise = owner.own(createNoiseTexture(48));
+    const u = createSharedUniforms(noise, noise, biomeEffects('?biome=all'));
+    const field = createFieldEnv(world, u, owner);
+    const gen = field.build(0, 0);
+    let step = gen.next();
+    while (!step.done) step = gen.next();
+    const win = step.value;
+
+    const ledger = createGpuLedger(smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high);
+    const envOut = createSceneEnvOutputs();
+    const bridge = createEnvPasses({
+      scene, world, uniforms: u, field, ledger, smooth,
+      sceneOutputs: envOut.sceneOutputs, prepassOutputs: envOut.prepassOutputs,
+    });
+    bridge.mount(win, 1);
+
+    const sceneRT = new T.RenderTarget(1440, 900, { count: 2, depthBuffer: true });
+    sceneRT.depthTexture = new T.DepthTexture(1440, 900, T.FloatType);
+    (sceneRT.depthTexture as T.DepthTexture & { renderTarget?: T.RenderTarget | null }).renderTarget = sceneRT;
+    const targets: EnvTargets = {
+      output: sceneRT.textures[0],
+      motionDepth: sceneRT.textures[1],
+      depth: sceneRT.depthTexture,
+      hiZ: [],
+    };
+
+    let curRT: T.RenderTarget | null = null;
+    let curMRT: unknown = null;
+    let renderObjFn: ((...args: unknown[]) => void) | null = null;
+    const gpu = {
+      autoClear: true, autoClearColor: true, autoClearDepth: true, autoClearStencil: true,
+      reversedDepthBuffer: true,
+      shadowMap: { enabled: true },
+      getClearDepth: () => 0,
+      setClearDepth() {},
+      getRenderTarget: () => curRT,
+      setRenderTarget(rt: T.RenderTarget | null) { curRT = rt; },
+      getMRT: () => curMRT,
+      setMRT(m: unknown) { curMRT = m; },
+      getRenderObjectFunction: () => renderObjFn,
+      setRenderObjectFunction(fn: ((...args: unknown[]) => void) | null) { renderObjFn = fn; },
+      renderObject() {},
+      render() {},
+      compute() {},
+      hasInitialized: () => false,
+    } as unknown as T.WebGPURenderer;
+
+    const cam = makeReversedCamera(true);
+    cam.position.set(10, 6, 12);
+    cam.updateMatrixWorld(true);
+    const env = createEnvState();
+    readEnvironment(world, env, 1 / 60, 1, true);
+    const empty = { count: 0, data: new Float32Array(0) };
+
+    const seen: { serial: number; elapsed: number; jitter: number; reset: boolean }[] = [];
+    const origUpdate = FroxelFog.prototype.update;
+    FroxelFog.prototype.update = function wrappedUpdate(this: FroxelFog, frame: FogFrame) {
+      seen.push({
+        serial: frame.serial,
+        elapsed: frame.elapsed,
+        jitter: sliceJitter(frame.serial),
+        reset: frame.reset,
+      });
+      return origUpdate.call(this, frame);
+    };
+
+    try {
+      const dt = 1 / 60;
+      const runFrame = (opts: {
+        serial: number;
+        simRate: number;
+        cut?: boolean;
+        resetHistory?: boolean;
+        dx?: number;
+      }) => {
+        if (opts.dx) {
+          cam.position.x += opts.dx;
+          cam.updateMatrixWorld(true);
+        }
+        const f: EnvFrame = {
+          serial: opts.serial,
+          epoch: 1,
+          win,
+          camera: cam,
+          env,
+          dt,
+          elapsed: opts.serial * dt,
+          simRate: opts.simRate,
+          focusX: 0,
+          focusZ: 0,
+          width: 1440,
+          height: 900,
+          smooth,
+          farRTS: false,
+          reducedMotion: false,
+          currVP: cam.projectionMatrix.clone().multiply(cam.matrixWorldInverse),
+          prevVP: new T.Matrix4(),
+          cut: opts.cut === true,
+          resetHistory: opts.resetHistory === true,
+        };
+        bridge.begin(f, { serial: opts.serial, count: 0, ids: new Int32Array(0), values: new Float32Array(0) });
+        bridge.compute(gpu, f, { serial: opts.serial, count: 0, rows: [], wakes: empty, water: empty, bursts: empty });
+        bridge.lighting(gpu, f, targets);
+        bridge.finish(opts.serial);
+      };
+
+      // 1) Initial paused mount (reset): seeds fogElapsed from frame.elapsed (1/60) and uses serial 1 jitter.
+      runFrame({ serial: 1, simRate: 0, cut: true, resetHistory: true });
+      // 2-3) Paused still (0 m/s <= 0.01): freezes both slice jitter (serial 0 -> 0.5) and fogElapsed (1/60).
+      runFrame({ serial: 2, simRate: 0 });
+      runFrame({ serial: 3, simRate: 0 });
+      // 4) Paused camera travel (1 m / (1/60 s) = 60 m/s > 0.01): resumes BOTH serial 4 jitter AND fogElapsed (+dt -> 2/60).
+      runFrame({ serial: 4, simRate: 0, dx: 1 });
+      // 5) Unpaused stationary (simRate = 1): advances BOTH serial 5 jitter AND fogElapsed (+dt -> 3/60).
+      runFrame({ serial: 5, simRate: 1 });
+      // 6) Paused camera cut: reseeds fogElapsed to frame.elapsed (6/60) and uses serial 6 jitter.
+      runFrame({ serial: 6, simRate: 0, cut: true });
+      // 7) Paused resetHistory: reseeds fogElapsed to frame.elapsed (7/60) and uses serial 7 jitter.
+      runFrame({ serial: 7, simRate: 0, resetHistory: true });
+      // 8) Paused sub-threshold drift (0.0001 m / (1/60 s) = 0.006 m/s <= 0.01): freezes BOTH jitter (0.5) and fogElapsed (7/60).
+      runFrame({ serial: 8, simRate: 0, dx: 0.0001 });
+
+      assert.equal(seen.length, 8, `tier smooth=${smooth}: expected 8 fog updates`);
+      const eps = 1e-9;
+      const check = (idx: number, expectedSerial: number, expectedElapsed: number, label: string) => {
+        const s = seen[idx];
+        assert.equal(s.serial, expectedSerial, `smooth=${smooth} ${label}: serial`);
+        assert.equal(s.jitter, sliceJitter(expectedSerial), `smooth=${smooth} ${label}: sliceJitter`);
+        assert.ok(Math.abs(s.elapsed - expectedElapsed) <= eps, `smooth=${smooth} ${label}: elapsed ${s.elapsed} !== ${expectedElapsed}`);
+      };
+      check(0, 1, 1 * dt, 'serial 1 paused mount/reset');
+      check(1, 0, 1 * dt, 'serial 2 paused still');
+      check(2, 0, 1 * dt, 'serial 3 paused still');
+      check(3, 4, 2 * dt, 'serial 4 paused travel (60 m/s > 0.01)');
+      check(4, 5, 3 * dt, 'serial 5 unpaused stationary');
+      check(5, 6, 6 * dt, 'serial 6 paused cut');
+      check(6, 7, 7 * dt, 'serial 7 paused resetHistory');
+      check(7, 0, 7 * dt, 'serial 8 paused slow drift (0.006 m/s <= 0.01)');
+      assert.equal(seen[1].jitter, 0.5);
+      assert.equal(seen[7].jitter, 0.5);
+    } finally {
+      FroxelFog.prototype.update = origUpdate;
+      sceneRT.dispose();
+      bridge.dispose();
+      field.dispose(win);
+      owner.dispose();
+    }
+    assert.equal(ledger.used(), 0, `smooth=${smooth}: ledger returns to 0 B`);
+  }
 });
