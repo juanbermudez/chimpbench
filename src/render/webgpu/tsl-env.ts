@@ -215,6 +215,17 @@ fn envBilinear(tex: texture_2d<f32>, q: vec2f) -> vec4f {
 type MapSlot = { value: T.Texture };
 function windowBinding(src: MapSlot, seed: T.Texture) {
   const node = texture(seed);
+  const raw = ((node as unknown as { node?: T.TextureNode }).node ?? node) as T.TextureNode & { __seedPatched?: boolean };
+  if (!raw.__seedPatched) {
+    raw.__seedPatched = true;
+    const origSetup = raw.setup.bind(raw);
+    raw.setup = (builder) => {
+      // Ensure every NodeBuilder.build() bakes the long-lived 1x1 seed texture so
+      // shared and window-local bindings deduplicate via getSharedNode and never revive retired maps.
+      raw.value = seed;
+      return origSetup(builder);
+    };
+  }
   node.onRenderUpdate(() => src.value);
   return node;
 }
