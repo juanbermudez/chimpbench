@@ -782,12 +782,13 @@ for (const useGPU of [false, true]) test(`scene Wave 4 ${useGPU ? 'GPU schedulin
   t.diagnostic('0 GC events over 10,000 steady-state scene frames');
 });
 
-type Stage = { vertex: string; fragment: string };
+type Stage = { vertex: string; fragment: string; updateNodes: Array<{ update?(frame: unknown): void }> };
 
 function buildGround(sb: ReturnType<typeof createShaderBuilder>, f: ReturnType<typeof fixture>, mesh: T.Mesh): Stage {
   const builder = new T.WGSLNodeBuilder(mesh, sb.renderer) as unknown as {
     scene: T.Scene; camera: T.Camera; material: T.Material; context: { material: T.Material };
     lightsNode: T.LightsNode; environmentNode: T.Node | null; fogNode: T.Node | null;
+    updateNodes?: Array<{ update?(frame: unknown): void }>;
     build(): void; vertexShader: string; fragmentShader: string;
   };
   builder.scene = f.scene; builder.camera = f.camera; builder.material = mesh.material as T.Material;
@@ -798,7 +799,7 @@ function buildGround(sb: ReturnType<typeof createShaderBuilder>, f: ReturnType<t
   builder.environmentNode = f.scene.environmentNode ?? null;
   builder.fogNode = f.scene.fogNode ?? null;
   builder.build();
-  return { vertex: builder.vertexShader, fragment: builder.fragmentShader };
+  return { vertex: builder.vertexShader, fragment: builder.fragmentShader, updateNodes: builder.updateNodes ?? [] };
 }
 
 function branchLocalDerivatives(wgsl: string): number {
@@ -832,12 +833,27 @@ test('joined ground and bank shader use the existing R8 binding in both tiers', 
     writeFileSync(path, wgsl);
     execFileSync(naga, [path], { timeout: 15_000 });
   };
+  const trunks = win.vegetation.group.getObjectByName('trunks');
+  assert.ok(trunks instanceof T.Mesh);
   for (const smooth of [false, true]) {
     assert.equal(f.passes.setTier(smooth), true);
     const shader = buildGround(sb, f, ground), tier = smooth ? 'Smooth' : 'High';
     const vertex = stageBindings(shader.vertex), fragment = stageBindings(shader.fragment);
     assert.ok(vertex.samplers <= 1, tier);
     assert.ok(fragment.samplers <= (smooth ? 5 : 6), tier);
+    assert.ok(fragment.textures <= 16, tier + ' fragment textures');
+    if (!smooth) {
+      assert.ok(f.scene.environmentNode, 'High rebuild probe requires active PMREM environmentNode');
+      for (const mesh of [trunks, ground]) {
+        const built = buildGround(sb, f, mesh);
+        for (const node of built.updateNodes) {
+          node.update?.({ renderer: sb.renderer, scene: f.scene, camera: f.camera, object: mesh, material: mesh.material });
+        }
+      }
+      const rebuilt = stageBindings(buildGround(sb, f, ground).fragment);
+      assert.ok(rebuilt.samplers <= 6, 'High post-update ground rebuild samplers');
+      assert.ok(rebuilt.textures <= 16, 'High post-update ground rebuild textures');
+    }
     assert.equal(branchLocalDerivatives(shader.fragment), 0);
     assert.doesNotMatch(shader.vertex + shader.fragment, /\b(?:NaN|undefined)\b/);
     const stamp = shader.fragment.match(/envContactMud\(\s*(\w+\.\w+|\w+)\s*,/)?.[1];
