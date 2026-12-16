@@ -134,6 +134,34 @@ export function hasValidPrepassTargets(rt: EnvTargets, sceneRT: T.RenderTarget, 
   return depthImg?.width === width && depthImg?.height === height && motionImg?.width === width && motionImg?.height === height;
 }
 
+/**
+ * Runs the forward scene draw with `autoClearDepth = false` when a verified same-serial opaque depth prepass
+ * populated `sceneRT.depthTexture`, saving and restoring all four renderer `autoClear*` flags unconditionally.
+ */
+export function withForwardDepthReuse<TResult>(
+  gpu: { autoClear: boolean; autoClearColor: boolean; autoClearDepth: boolean; autoClearStencil: boolean },
+  reuseDepth: boolean,
+  run: () => TResult,
+): TResult {
+  if (!reuseDepth) return run();
+  const prevAutoClear = gpu.autoClear;
+  const prevAutoClearColor = gpu.autoClearColor;
+  const prevAutoClearDepth = gpu.autoClearDepth;
+  const prevAutoClearStencil = gpu.autoClearStencil;
+  gpu.autoClear = true;
+  gpu.autoClearColor = true;
+  gpu.autoClearDepth = false;
+  gpu.autoClearStencil = false;
+  try {
+    return run();
+  } finally {
+    gpu.autoClear = prevAutoClear;
+    gpu.autoClearColor = prevAutoClearColor;
+    gpu.autoClearDepth = prevAutoClearDepth;
+    gpu.autoClearStencil = prevAutoClearStencil;
+  }
+}
+
 /** Rigid terrain/wood casters (`static`) vs foliage, creatures and props (`dynamic`) for E2 shadow cascade filtering. */
 export function classifyShadowCaster(object: T.Object3D): 'static' | 'dynamic' {
   const n = object.name;
@@ -1059,18 +1087,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
           gpu.setMRT(null);
           try { passes.lighting(gpu, envFrame, lightingTargets); } finally { gpu.setRenderTarget(sceneRT); gpu.setMRT(sceneMRT); }
           const reuseDepth = real?.prepassDepthReady?.(envFrame.serial, sceneRT) === true;
-          const { autoClear, autoClearColor, autoClearDepth, autoClearStencil } = gpu;
-          if (reuseDepth) {
-            gpu.autoClear = true; gpu.autoClearColor = true; gpu.autoClearDepth = false; gpu.autoClearStencil = false;
-          }
-          try {
+          withForwardDepthReuse(gpu, reuseDepth, () => {
             if (!real?.renderWave3(gpu,envFrame,sceneRT,shown)) gpu.render(scene,camera);
-          } finally {
-            if (reuseDepth) {
-              gpu.autoClear = autoClear; gpu.autoClearColor = autoClearColor;
-              gpu.autoClearDepth = autoClearDepth; gpu.autoClearStencil = autoClearStencil;
-            }
-          }
+          });
           passes.afterOpaque(gpu, envFrame, targets);
           camera.projectionMatrix.copy(savedProjection); camera.projectionMatrixInverse.copy(savedInverse);
           if (shown && sceneTextures()) { post!.render(inputs, context!.getCurrentTexture().createView(), serial); return true; }
