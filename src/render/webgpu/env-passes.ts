@@ -1793,7 +1793,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     const maps = windowMaps(win);
     yield;
     // Wet ground captures this window's shore and ripple inputs in bindWaterSteps.
-    yield* installSurfaces(win,maps,history,sceneOutputs,surfacePool,!!options.wave3);
+    yield* installSurfaces(win,maps,history,sceneOutputs,surfacePool,true);
     const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion,envLightContext);
     if (options.wave3) bindWave3ShoreProbe(win,light,envLightContext.smooth);
     crownImpostors?.install(win);

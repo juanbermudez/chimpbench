@@ -1305,8 +1305,9 @@ test('W2-PERF-S5: non-instanced Field surface materials pool across swaps with l
   const g1 = findMesh(win1, 'ground');
   const fg1 = findMesh(win1, 'far-ground');
   const fc1 = findMesh(win1, 'far-canopy');
+  const lianas1 = findMesh(win1, 'lianas');
   const rocks1 = findMesh(win1, 'rocks');
-  assert.equal(g1.material, fg1.material, 'ground and far-ground share pooled MeshStandardNodeMaterial on window 1');
+  assert.notEqual(g1.material, fg1.material, 'wet ground keeps a local material even with Wave 3 disabled');
   assert.equal(u.uGround.value, win1.terrain.groundTexture, 'uGround bound to window 1');
   assert.equal(u.uHeight.value, win1.terrain.heightTexture, 'uHeight bound to window 1');
 
@@ -1315,35 +1316,38 @@ test('W2-PERF-S5: non-instanced Field surface materials pool across swaps with l
   const g2 = findMesh(win2, 'ground');
   const fg2 = findMesh(win2, 'far-ground');
   const fc2 = findMesh(win2, 'far-canopy');
+  const lianas2 = findMesh(win2, 'lianas');
   const rocks2 = findMesh(win2, 'rocks');
-  assert.equal(g2.material, g1.material, 'ground reuses exact pooled material across Field swap');
+  assert.notEqual(g2.material, g1.material, 'wet ground is window-local across Field swaps');
+  assert.notEqual(g2.material, fg2.material, 'far-ground does not inherit the wet ground bindings');
   assert.equal(fg2.material, fg1.material, 'far-ground reuses exact pooled material across Field swap');
   assert.equal(fc2.material, fc1.material, 'far-canopy reuses exact pooled material across Field swap');
+  assert.equal(lianas2.material, lianas1.material, 'lianas reuse exact pooled material across Field swap');
   assert.notEqual(rocks2.material, rocks1.material, 'instanced meshes keep per-window materials (instanceMatrix storage safety)');
 
   // Mount win2 and dispose win1: pooled materials remain live and read win2 terrain textures via shared dynamic bindings.
-  const pooledMat = g2.material as T.MeshStandardNodeMaterial;
-  let disposedPooled = false;
-  pooledMat.addEventListener('dispose', () => { disposedPooled = true; });
+  const pooled = [fg2, fc2, lianas2].map(mesh => mesh.material as T.MeshStandardNodeMaterial);
+  const disposedPooled = new Set<T.Material>();
+  for (const material of pooled) material.addEventListener('dispose', () => { disposedPooled.add(material); });
   bridge.mount(win2, 2);
   win1.owner.dispose();
-  assert.equal(disposedPooled, false, 'disposing outgoing window must not dispose pooled material');
+  assert.equal(disposedPooled.size, 0, 'disposing outgoing window must not dispose pooled materials');
   assert.equal(u.uGround.value, win2.terrain.groundTexture, 'uGround dynamically rebound to window 2 after win1 disposal');
   assert.equal(u.uHeight.value, win2.terrain.heightTexture, 'uHeight dynamically rebound to window 2 after win1 disposal');
 
   // Tier transitions invalidate pooled materials cleanly.
-  const verBefore = pooledMat.version;
+  const verBefore = pooled.map(material => material.version);
   assert.equal(bridge.setTier(true), true, 'switch to Smooth tier');
-  assert.ok(pooledMat.version > verBefore, 'tier switch to Smooth invalidates pooled material');
-  const verSmooth = pooledMat.version;
+  assert.ok(pooled.every((material, i) => material.version > verBefore[i]), 'Smooth invalidates all pooled materials');
+  const verSmooth = pooled.map(material => material.version);
   assert.equal(bridge.setTier(false), true, 'switch back to High tier');
-  assert.ok(pooledMat.version > verSmooth, 'tier switch to High invalidates pooled material');
+  assert.ok(pooled.every((material, i) => material.version > verSmooth[i]), 'High invalidates all pooled materials');
 
   // Full teardown disposes pooled materials and zeroes ledger.
   bridge.dispose();
   win2.owner.dispose();
   owner.dispose();
-  assert.equal(disposedPooled, true, 'bridge.dispose() disposes pooled materials');
+  assert.deepEqual(disposedPooled, new Set(pooled), 'bridge.dispose() disposes all pooled materials');
   assert.equal(ledger.used(), 0, 'ledger returns to 0 B after teardown');
   assert.equal(ledger.rows().size, 0, 'all ledger rows cleared on teardown');
 });
@@ -1415,7 +1419,8 @@ test('W2-PERF-S5-R1: retiring or cancelling a Field window releases Three Render
   };
   let liveUboBytes = 0;
   let liveUboCount = 0;
-  const uboBuffers = new Set<{ size: number; destroyed: boolean }>();
+  type UboBuffer = { size: number; destroyed: boolean };
+  const uboBuffers = new Set<UboBuffer>();
   Object.assign(backend.device, {
     createBuffer({ size, usage }: { size: number; usage?: number }) {
       const isUniform = ((usage ?? 0) & (scope.GPUBufferUsage!.UNIFORM ?? 64)) !== 0;
@@ -1467,24 +1472,32 @@ test('W2-PERF-S5-R1: retiring or cancelling a Field window releases Three Render
   backend.createBindings = (bg: object) => { backend.get(bg).group = {}; };
   backend.deleteBindGroupData = (bg: object) => { delete backend.get(bg).group; };
 
-  const pooledNames = ['ground', 'far-ground', 'far-canopy', 'lianas'] as const;
-  const findPooled = (win: EnvWindow): T.Mesh[] => {
+  const surfaceNames = ['ground', 'far-ground', 'far-canopy', 'lianas'] as const;
+  const findSurfaces = (win: EnvWindow): T.Mesh[] => {
     const out: T.Mesh[] = [];
-    for (const name of pooledNames) {
+    for (const name of surfaceNames) {
       let found: T.Mesh | null = null;
       for (const grp of [win.terrain.group, win.vegetation.group]) {
         grp.traverse(o => { if (o instanceof T.Mesh && o.name === name) found = o; });
       }
-      assert.ok(found, `expected pooled mesh ${name}`);
+      assert.ok(found, `expected surface mesh ${name}`);
       out.push(found);
     }
     return out;
   };
   const registerMeshes = (meshes: T.Mesh[]) => {
+    const buffers = new Set<UboBuffer>();
     for (const mesh of meshes) {
       const ro = renderObjects.get(mesh, mesh.material as T.Material, scene, camera, lightsNode, renderContext, clippingContext);
-      bindings.getForRender(ro);
+      const groups = bindings.getForRender(ro) as { bindings: object[] }[];
+      for (const group of groups) {
+        for (const binding of group.bindings) {
+          const buffer = backend.get(binding).buffer as UboBuffer | undefined;
+          if (buffer && uboBuffers.has(buffer)) buffers.add(buffer);
+        }
+      }
     }
+    return buffers;
   };
   const retainedFor = (meshes: T.Mesh[]) => {
     const set = new Set<T.Object3D>(meshes);
@@ -1496,50 +1509,56 @@ test('W2-PERF-S5-R1: retiring or cancelling a Field window releases Three Render
   try {
     const winA = buildWin(0, 0);
     bridge.mount(winA, 1);
-    const meshesA = findPooled(winA);
+    const meshesA = findSurfaces(winA);
     registerMeshes(meshesA);
     const singleWinUboBytes = liveUboBytes;
     const singleWinUboCount = liveUboCount;
-    assert.equal(renderObjects._renderObjects.size, 4, 'winA registers 4 pooled RenderObjects');
+    assert.equal(renderObjects._renderObjects.size, 4, 'winA registers wet ground and three pooled RenderObjects');
     assert.ok(singleWinUboBytes > 0 && singleWinUboCount > 0, `winA creates private UBOs (${singleWinUboBytes} B)`);
 
     // Track disposal on every shared pooled material so retiring A or cancelling C never disposes them.
-    const sharedMats = new Set(meshesA.map(m => m.material as T.Material));
+    const sharedMats = new Set(meshesA.slice(1).map(m => m.material as T.Material));
     const disposedMats = new Set<T.Material>();
     for (const m of sharedMats) m.addEventListener('dispose', () => { disposedMats.add(m); });
 
     // Prepare + mount winB sharing the exact pooled materials, register B's RenderObjects + Bindings.
     const winB = buildWin(3850, 0);
     bridge.prepare(winB);
-    const meshesB = findPooled(winB);
-    for (let i = 0; i < pooledNames.length; i++) {
-      assert.equal(meshesB[i].material, meshesA[i].material, `${pooledNames[i]} shares exact pooled material across swap`);
+    const meshesB = findSurfaces(winB);
+    assert.notEqual(meshesB[0].material, meshesA[0].material, 'wet ground owns a local material on each window');
+    for (let i = 1; i < surfaceNames.length; i++) {
+      assert.equal(meshesB[i].material, meshesA[i].material, `${surfaceNames[i]} shares exact pooled material across swap`);
     }
     bridge.mount(winB, 2);
-    registerMeshes(meshesB);
+    const winBUbos = registerMeshes(meshesB);
     assert.equal(renderObjects._renderObjects.size, 8, 'both winA and winB RenderObjects exist before retiring winA');
     assert.ok(liveUboBytes > singleWinUboBytes, 'winB adds its own private UBOs before winA retires');
+    const winBUboBytes = [...winBUbos].reduce((bytes, buffer) => bytes + buffer.size, 0);
+    const assertOnlyWinBUbos = (operation: string) => {
+      assert.equal(liveUboBytes, winBUboBytes, `0 B private UBO retention after ${operation}`);
+      assert.equal(liveUboCount, winBUbos.size, `0 extra UBOs after ${operation}`);
+      assert.ok([...winBUbos].every(buffer => uboBuffers.has(buffer)), `winB's bindings survive ${operation}`);
+    };
 
     // Retire winA: all 4 of winA's RenderObjects and its private UBOs must release immediately while winB & pooled mats stay live.
     field.dispose(winA);
     assert.equal(retainedFor(meshesA), 0, '0 RenderObjects retained for retired winA');
     assert.equal(retainedFor(meshesB), 4, 'winB RenderObjects remain live');
     assert.equal(renderObjects._renderObjects.size, 4, 'only winB RenderObjects remain');
-    assert.equal(liveUboBytes, singleWinUboBytes, '0 B private UBO retention from retired winA');
-    assert.equal(liveUboCount, singleWinUboCount, '0 extra UBOs retained from retired winA');
+    assertOnlyWinBUbos('retiring winA');
     assert.equal(disposedMats.size, 0, 'retiring winA must not dispose shared pooled materials');
 
     // Prepare winC, warm/register its RenderObjects + Bindings, then cancel it without mounting.
     const winC = buildWin(3850, 3850);
     bridge.prepare(winC);
-    const meshesC = findPooled(winC);
+    const meshesC = findSurfaces(winC);
     registerMeshes(meshesC);
     assert.equal(retainedFor(meshesC), 4, 'winC registers 4 RenderObjects during warm-up');
-    assert.ok(liveUboBytes > singleWinUboBytes, 'winC allocates private UBOs during warm-up');
+    assert.ok(liveUboBytes > winBUboBytes, 'winC allocates private UBOs during warm-up');
     field.dispose(winC);
     assert.equal(retainedFor(meshesC), 0, '0 RenderObjects retained for cancelled winC');
     assert.equal(retainedFor(meshesB), 4, 'winB RenderObjects remain live after cancelling winC');
-    assert.equal(liveUboBytes, singleWinUboBytes, '0 B private UBO retention from cancelled winC');
+    assertOnlyWinBUbos('cancelling winC');
     assert.equal(disposedMats.size, 0, 'cancelling winC must not dispose shared pooled materials');
 
     // Full environment teardown releases winB, all pooled materials, all UBOs, and zeroes the ledger.
