@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import {
   Fn, If, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
-  instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, storage,
+  instanceColor, instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, storage,
   normalWorldGeometry, positionLocal, positionGeometry, positionWorld, positionView, positionViewDirection, cameraProjectionMatrix, smoothstep,
   texture, textureLoad, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
 } from 'three/tsl';
@@ -15,6 +15,7 @@ import { runSteps } from '../env/field';
 import { casterSources } from '../env/cells';
 import type { EnvWindow } from '../env/field-env';
 import { canopyNodes } from './tsl-overview';
+import { blendLayer, kibaleLayer, kibaleNormal, type KibaleMaterialSet } from './kibale-materials';
 
 export type V3 = T.Node<'vec3'>;
 export type V2 = T.Node<'vec2'>;
@@ -347,7 +348,7 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
     if (!o.wind && !o.nearField && !o.keep && o.fade !== 'crown' && o.fade !== 'shrink') return local;
     return modelWorldMatrixInverse.mul(vec4(placement(world,0),1)).xyz;
   })();
-  return { position, prev, axial, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };
+  return { position, prev, axial, size, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };
 }
 
 export const territoryGlow = wgslFn(`
@@ -419,7 +420,7 @@ function hexTile(q: V2, footprintDx: V2, footprintDy: V2) {
     .add(texture(map,p.add(y)).grad(dx,dy).mul(a.y)).add(texture(map,p.add(z0)).grad(dx,dy).mul(a.z));
 }
 
-function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms) {
+function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms, maps?: KibaleMaterialSet['ground']) {
   const p = positionWorld, ray = cameraPosition.sub(p), dist = ray.length(), n = normalWorldGeometry;
   const gd = groundAt(u,p.xz), q = p.xz.div(LITTER_TILE);
   const dx = dFdx(q), dy = dFdy(q);
@@ -447,7 +448,11 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
   const soil = mix(vec3(.11,.075,.05),vec3(.19,.13,.08),c.a);
   const mud = mix(vec3(.024,.018,.011),vec3(.046,.034,.02),c.r);
   const rock = mix(vec3(.20,.20,.17),vec3(.32,.31,.26),c.g);
-  const breakup = vec3(a.g,b.b,c.a).sub(.5).dot(vec3(.18,.31,.51)), leaves = h.a.sub(o.mean.w).mul(fine);
+  const damp = scalar(u.uWet).max(gd.a.mul(smoothstep(.45,.9,gd.r)).mul(biome.z));
+  const metres = p.xz.add(b.rg.sub(.5).mul(.5));
+  const floor = maps && kibaleLayer(maps,'litter',metres,damp);
+  const breakup = vec3(a.g,b.b,c.a).sub(.5).dot(vec3(.18,.31,.51));
+  const leaves = floor ? floor.ah.a.sub(.5) : h.a.sub(o.mean.w).mul(fine);
   const encroach = leaves.mul(.46).add(breakup.mul(.43)).mul(biome.y);
   const feather = leaves.mul(.55).add(breakup.mul(.35)).add(encroach).mul(gd.g).mul(gd.g.oneMinus()).mul(4);
   const trail = smoothstep(.08,.8,gd.g.add(c.r.sub(.5).mul(.35)).sub(feather));
@@ -468,12 +473,28 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
   const w = weights.div(weights.dot(vec4(1)).max(.00001));
   const splat = litter.mul(w.x).mul(b.b.mul(.25).add(.85)).add(moss.mul(w.y).mul(mossK.div(base.y.max(1e-6)))).add(soil.mul(w.z)).add(mud.mul(w.w));
   const under = smoothstep(WATER_LEVEL-.05,WATER_LEVEL+.02,p.y).oneMinus();
-  const damp = scalar(u.uWet).max(gd.a.mul(smoothstep(.45,.9,gd.r)).mul(biome.z));
   const puddle = damp.mul(smoothstep(.62,.72,a.b.mul(.8).add(gd.g.mul(.25)).add(gd.r.mul(.2))
     .add(biome.z.mul(breakup.mul(.22).sub(leaves.mul(.18)))))).mul(smoothstep(.05,.15,slope).oneMinus()).mul(under.mul(biome.z).oneMinus());
   const root = attribute('aGroundAO','float').clamp().mul(under.oneMinus()), contact = stamp(u,p.xz).max(root.mul(.3));
   const silt = mix(vec3(.09,.075,.05),vec3(.13,.11,.075),c.g).mul(smoothstep(.55,.75,c.r).mul(.5).add(.75));
-  const color = mix(mix(splat,rock,stone),silt,under.mul(.9)).mul(scalar(u.uWet).mul(-.3).add(1))
+  let albedoGround = mix(mix(splat,rock,stone),silt,under.mul(.9));
+  let relief: V3 | undefined, mappedRough: F | undefined, ao = root.mul(-.5).add(1);
+  if (maps && floor) {
+    const layer = (name: 'humus'|'laterite'|'moss'|'mud'|'gravel'|'roots') => kibaleLayer(maps,name,metres,damp);
+    const margin = trail.mul(trail.oneMinus()).mul(4);
+    const soil = blendLayer(floor,layer('humus'),margin.max(smoothstep(.45,.8,b.b).mul(.6)));
+    const path = blendLayer(soil,layer('laterite'),trail);
+    const shade = blendLayer(path,layer('moss'),base.y);
+    const roots = blendLayer(shade,layer('roots'),root);
+    const gravel = stone.max(under.mul(.75).add(c.g.sub(.5).mul(.5)).clamp());
+    const ford = blendLayer(layer('mud'),layer('gravel'),gravel);
+    const ground = blendLayer(roots,ford,bank.max(under).max(stone));
+    albedoGround = ground.ah.rgb;
+    relief = kibaleNormal(n,metres,ground.nr.rg,puddle.oneMinus());
+    mappedRough = ground.nr.b;
+    ao = ao.mul(ground.nr.a);
+  }
+  const color = albedoGround.mul(scalar(u.uWet).mul(-.3).add(1))
     .mul(puddle.mul(-.45).add(1)).mul(contact.mul(-.58).add(1));
   yield;
   const time = scalar(u.uTime), cp = p.xz.mul(.55), depth = p.y.negate().add(WATER_LEVEL);
@@ -493,9 +514,10 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
     return d.mul(puddle.oneMinus()).mul(w.dot(vec4(1,.65,.5,.4))).mul(.85);
   })();
   const rain = rainSlope(o.rainAtlas,u,p.xz.div(4)).mul(puddle);
-  const normal = n.add(vec3(dn.x,0,dn.y.negate())).normalize().add(vec3(rain.x,0,rain.y)).normalize();
+  const dryNormal = relief ?? n.add(vec3(dn.x,0,dn.y.negate())).normalize();
+  const normal = dryNormal.add(vec3(rain.x,0,rain.y)).normalize();
   const rough = w.dot(vec4(.95,.9,.95,.86)).add(h.b.oneMinus().mul(.10).mul(scalar(u.uSpecularAA)));
-  return { color, normal, caustic, puddle, rough: mix(mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao: root.mul(-.5).add(1) };
+  return { color, normal, caustic, puddle, rough: mix(mappedRough ?? mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao };
 }
 
 // Two largest projection planes. The same gradients feed albedo and normal.
@@ -534,12 +556,12 @@ export function adjustLighting(m: T.MeshStandardNodeMaterial, apply: (light: Lig
 export const surfaceNormals = new WeakMap<T.MeshStandardNodeMaterial,V3>();
 
 export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
-                                history: EnvHistory, owner: Owner, outputs?: SceneOutputs) {
-  return runSteps(surfaceSteps(mesh,src,u,history,owner,outputs));
+                                history: EnvHistory, owner: Owner, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
+  return runSteps(surfaceSteps(mesh,src,u,history,owner,outputs,kibale));
 }
 
 function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
-                       history: EnvHistory, owner: Owner, outputs?: SceneOutputs) {
+                       history: EnvHistory, owner: Owner, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
   const shadow = !!mesh.userData.shadowOnly, o = surfaceOptions.get(src) ?? {};
   const m = owner.own(new T.MeshStandardNodeMaterial({
     side: src.side, vertexColors: src.vertexColors, roughness: src.roughness ?? .9,
@@ -569,19 +591,26 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     .mul(gd.b.mul(1.1).add(.25).clamp(0,.85)).oneMinus();
   let n: V3 = sweep ? modelWorldMatrix.mul(vec4(v.decodedNormal,0)).xyz.normalize() : normalWorldGeometry;
   let coord: V2 = sweep ? v.decodedUV : uv();
+  const wood = o.bark ? kibale?.wood : undefined;
+  if (wood && sweep) coord = vec2(coord.x,coord.y.div(.32));
   if (!sweep && o.bark && mesh.geometry.hasAttribute('aBarkUv')) {
     const bark = attribute('aBarkUv','vec2');
     const length = varying(v.axial) as F;
-    coord = bark.x.greaterThan(0).select(vec2(coord.x.mul(bark.x),coord.y.mul(length).add(bark.y).mul(.32)),coord);
+    const along = coord.y.mul(length).add(bark.y);
+    // The extruded buttress toe grows along local X. Its zero wrap count distinguishes it from a cylinder.
+    const toe = vec2(positionGeometry.y.mul(length).add(positionGeometry.z).div(.70),positionGeometry.x.mul(varying(v.size)));
+    coord = bark.x.greaterThan(0).select(vec2(coord.x.mul(bark.x),wood ? along : along.mul(.32)),wood ? toe : coord);
   }
+  const instanced = mesh as T.InstancedMesh;
+  const pale = instanced.instanceColor ? smoothstep(.76,.92,instanceColor.g).mul(sky) : float(0);
+  const grain = wood && blendLayer(kibaleLayer(wood,'fissured',coord,wet),kibaleLayer(wood,'pale',coord,wet),pale);
   // Prefilter the sub-pixel patterns at the reconstruction footprint.
-  const tex = src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
+  const tex = grain ? vec4(grain.ah.rgb,1) : src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
     : texture(src.map,coord).bias(float(phase ? .75 : o.bark ? 1.25 : .5))) : vec4(1);
   const base = tex.rgb.mul(uniform(src.color ?? new T.Color()));
   // r186 setupDiffuseColor multiplies colorNode by vertexColor and instanceColor
   // in working space. Start the GL color_fragment layers from that product so
   // green foliage doesn't multiply the red crop tint a second time.
-  const instanced = mesh as T.InstancedMesh;
   const tintFirst = !o.litter && !o.overview && o.ring === undefined &&
     ((src.vertexColors && mesh.geometry.hasAttribute('color')) || (instanced.isInstancedMesh && !!instanced.instanceColor));
   let color: V3 = tintFirst ? diffuseColor.rgb : base;
@@ -601,7 +630,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     opacity = opacity.mul(x.dot(x).max(y.dot(y)).max(1).log2().mul(.11).add(1));
   }
   if (o.litter) {
-    const g = yield* groundNodes(o.litter,u);
+    const g = yield* groundNodes(o.litter,u,kibale?.ground);
     color = g.color; n = g.normal; rough = g.rough; ao = g.ao; puddle = g.puddle;
     glow = color.mul(uniform(u.uKeyColor.value)).mul(g.caustic).mul(sky).mul(cloudShade(u,p.xz));
   } else if (o.ring !== undefined || o.overview) {
@@ -641,7 +670,11 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         : smoothstep(.15,.85,n.y.add(lichen.sub(.5).mul(1.2)).add(collar.mul(.25)));
       color = mix(color,vec3(.16,.24,.07).mul(lichen.mul(.6).add(.7)),moss.mul(o.moss ?? 0));
     }
-    if (src.normalMap) {
+    if (grain) {
+      n = kibaleNormal(n,coord,grain.nr.rg,smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
+      rough = grain.nr.b;
+      ao = grain.nr.a;
+    } else if (src.normalMap) {
       const sample = o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord).bias(float(1));
       const nm = sample.xy.mul(2).sub(1).mul(smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
       if (o.bark) rough = rough.add(sample.a.oneMinus().mul(.13));
@@ -788,7 +821,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   }
   m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz.normalize();
   m.roughnessNode = rough;
-  if (o.ground) m.aoNode = ao;
+  if (o.ground || grain) m.aoNode = ao;
   m.emissiveNode = glow;
 
   // In the strategy view the canopy is a diffuse layer. Preserve shell
@@ -838,7 +871,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   return m;
 }
 
-export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs) {
+export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
   const meshes: T.Mesh[] = [];
   const originals = new Map<T.Mesh, T.MeshStandardMaterial>();
   for (const group of [win.terrain.group,win.vegetation.group]) group.traverse(obj => {
@@ -853,7 +886,7 @@ export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: Env
       obj.layers.set(1);
       obj.onBeforeRender = obj.onAfterRender = () => {};
     }
-    obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
+    obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs,kibale);
     yield;
   }
 }
