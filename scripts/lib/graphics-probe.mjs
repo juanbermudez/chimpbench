@@ -1,3 +1,5 @@
+import { readFileSync, readdirSync } from 'node:fs';
+
 // The Wave C1 gate belongs to the paused hero shot only. Sizes are pixels at 1440 x 900 CSS, DPR 2.
 export const GP5 = { hero: 102_000, shot: 204_000 };
 const GATES = {
@@ -108,4 +110,146 @@ export function heroGate(list, { tier, runs, device }) {
   const total = key => list.reduce((sum, r) => sum + (r.gpuFrames?.[key] ?? 0), 0);
   return { tier, runs, fps: list.map(r => r.fps), timed: total('timed'), missing: total('missing'), rows, errors,
     pass: !errors.length && rows.every(x => x.pass) };
+}
+
+const shots = new URL('../../tests/fixtures/shots/', import.meta.url);
+const vector = a => Array.isArray(a) && a.length === 3 && a.every(Number.isFinite);
+
+export function loadFixtures(selection) {
+  const available = readdirSync(shots).filter(name => name.endsWith('.json')).map(name => name.slice(0, -5)).sort();
+  const ids = selection === 'all' ? available : String(selection).split(',');
+  if (!ids.length || new Set(ids).size !== ids.length) throw new Error('expected distinct fixture IDs');
+  return ids.map(id => {
+    if (!available.includes(id)) throw new Error(`unknown graphics fixture "${id}"`);
+    const f = JSON.parse(readFileSync(new URL(id + '.json', shots), 'utf8'));
+    if (f.id !== id || f.version !== 1 || !vector(f.eye) || !vector(f.look) ||
+        !Number.isSafeInteger(f.frames) || f.frames < 1 || !Number.isSafeInteger(f.warmFrames) || f.warmFrames < 0 ||
+        !Number.isFinite(f.clockStart) || !positive(f.dt?.[0]) || !positive(f.dt?.[1]) ||
+        !nonnegative(f.frameHeight) || (f.frameHeight > 0) !== (f.view === 'rts')) throw new Error(`invalid graphics fixture "${id}"`);
+    return f;
+  });
+}
+
+// V1 names motions but supplies no keyframes. These camera paths are probe conventions.
+// An anchor keeps the supplied framing and forwards the original motion to the app for actor/weather work.
+export function cameraPath(f) {
+  switch (f.motion) {
+    case 'hold': return 'hold';
+    case 'orbit': return 'one revolution';
+    case 'pair-groom': return 'pair orbitYaw';
+    case 'walk30': return '30 m forward';
+    case 'pan': return 'half frame right';
+    case 'swap': return 'one frame east';
+    case 'fly': return 'quarter frame east';
+    default: return 'anchor';
+  }
+}
+
+// Sample 0 is clockStart. Preroll runs the same clock over the opening camera, with no output indices.
+export function fixtureFrame(f, index) {
+  if (!Number.isSafeInteger(index) || index < -f.warmFrames || index >= f.frames) throw new RangeError(`${f.id} frame ${index}`);
+  const [numerator, denominator] = f.dt;
+  const elapsed = f.clockStart + index * numerator / denominator;
+  const u = Math.max(index, 0) / f.frames;
+  const eye = [...f.eye], look = [...f.look];
+  const dx = look[0] - eye[0], dz = look[2] - eye[2], distance = Math.hypot(dx, dz);
+  const translate = (x, z) => {
+    eye[0] += x * u; eye[2] += z * u;
+    look[0] += x * u; look[2] += z * u;
+  };
+  if (u > 0) switch (f.motion) {
+    case 'orbit':
+    case 'pair-groom': {
+      const angle = u * (f.pair?.orbitYaw ?? 2 * Math.PI);
+      eye[0] = look[0] - dx * Math.cos(angle) + dz * Math.sin(angle);
+      eye[2] = look[2] - dx * Math.sin(angle) - dz * Math.cos(angle);
+      break;
+    }
+    case 'walk30': translate(30 * dx / distance, 30 * dz / distance); break;
+    case 'pan': {
+      if (f.frameHeight) translate(f.frameHeight / 2, 0);
+      else {
+        const scale = Math.hypot(distance, look[1] - eye[1]) * Math.tan(f.verticalFov * Math.PI / 360) / distance;
+        translate(-dz * scale, dx * scale);
+      }
+      break;
+    }
+    case 'swap': translate(f.frameHeight, 0); break;
+    case 'fly': translate(f.frameHeight / 4, 0); break;
+  }
+  return { index, dt: numerator / denominator, elapsed, eye, look, frameHeight: f.frameHeight };
+}
+
+export function captureIndices(f, spec = '0') {
+  const indices = spec === 'all' ? Array.from({ length: f.frames }, (_, i) => i) : String(spec).split(',').map(v => /^\d+$/.test(v) ? Number(v) : NaN);
+  if (indices.some(i => !Number.isSafeInteger(i) || i >= f.frames) || new Set(indices).size !== indices.length) {
+    throw new RangeError(`invalid capture indices for ${f.id}`);
+  }
+  return new Set(indices);
+}
+
+// The app holds the last posted image until the next call. Renderer serials never stand in for output indices.
+export async function playFixture(f, { draw, begin, capture, indices }) {
+  const samples = [], captures = [];
+  let lastSerial = 0;
+  const near = (a, b) => Number.isFinite(a) && Math.abs(a - b) < 1e-5;
+  for (let index = -f.warmFrames; index < f.frames; index++) {
+    const input = fixtureFrame(f, index);
+    if (index === 0) await begin?.();
+    const actual = await draw({ fixture: f, ...input });
+    if (!Number.isSafeInteger(actual?.serial) || actual.serial <= lastSerial || !Number.isFinite(actual.elapsed) ||
+        !near(actual.elapsed, input.elapsed) || !vector(actual.eye) || !vector(actual.look)) {
+      throw new Error(`${f.id} frame ${index} missing post, invalid clock or camera`);
+    }
+    // RTS uses the rig's own tilt and boom. Hero and pair orbits are relative to their subject.
+    const anchored = f.motion === 'orbit' || f.motion === 'pair-groom';
+    const matches = f.view === 'rts'
+      ? near(actual.frameHeight, input.frameHeight) && [0, 2].every(k => near(actual.look[k], input.look[k]))
+      : actual.frameHeight === 0 && input.eye.every((x, k) => anchored ? near(actual.eye[k] - actual.look[k], x - input.look[k])
+        : near(actual.eye[k], x) && near(actual.look[k], input.look[k]));
+    if (!matches) throw new Error(`${f.id} frame ${index} camera mismatch: ${JSON.stringify(actual)}`);
+    lastSerial = actual.serial;
+    if (index < 0) continue;
+    samples.push({ ...actual, index });
+    if (indices?.has(index)) {
+      const path = await capture(index, actual.serial);
+      captures.push({ index, serial: actual.serial, path });
+    }
+  }
+  return { samples, captures };
+}
+
+// Passed into the page as a standalone function. The host calls it after rig.update and before culling.
+// The hero and the pair use a subject-relative coordinate system. All other anchors are world positions.
+export function pinFixtureCamera(rig, input, anchor) {
+  const { fixture: f, eye, look, frameHeight } = input;
+  if (f.view === 'rts') {
+    rig.setView('rts', null);
+    rig.panTo(look[0], look[2]);
+    if (rig.setFrameHeightNow) {
+      if (!rig.setFrameHeightNow(frameHeight)) throw new Error(`${f.id} refused frame height ${frameHeight}`);
+    } else {
+      const { top, bottom } = rig.camera;
+      rig.setZoomNow((top - bottom) / frameHeight);
+    }
+    if (Math.abs(rig.frameHeight() - frameHeight) > 1e-5) throw new Error(`${f.id} clamped to ${rig.frameHeight()} m`);
+  } else {
+    const relative = f.motion === 'orbit' || f.motion === 'pair-groom';
+    if (relative && !anchor) throw new Error(`${f.id} requires a subject position`);
+    const offset = p => relative ? p.map((x, i) => x + anchor[i]) : p;
+    const position = offset(eye), target = offset(look);
+    rig.setView('close', null);
+    rig.place(...position, ...target);
+    // OrbitControls clamps horizontal and upward views even in place(). Restore the fixture after it.
+    const c = rig.camera;
+    c.position.fromArray(position);
+    c.lookAt(...target);
+    c.fov = f.verticalFov;
+    [c.near, c.far] = f.nearFar;
+  }
+  const camera = rig.camera;
+  camera.clearViewOffset();
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld(true);
+  return { eye: camera.position.toArray(), look: rig.target.toArray(), frameHeight: f.view === 'rts' ? rig.frameHeight() : 0 };
 }
