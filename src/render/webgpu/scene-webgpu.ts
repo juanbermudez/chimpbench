@@ -23,7 +23,8 @@ import type { CameraFootprint, RenderFrame, Scene, createScene } from '../../sce
 import type { Quality } from '../../types';
 import { zoomFromFrameHeight } from '../../audio/mix';
 import { perfEnd, perfNow } from '../../perf';
-import { createDefaultAssets, type Compression } from '../assets';
+import { createDefaultAssets, requestArray, requestSingleLayerTexture, type Compression } from '../assets';
+import { createKibaleMaterials } from './kibale-materials';
 import { createCreatures, type CreatureFrame } from '../creatures';
 import { createCameraRig } from '../env/camera';
 import { createCuller } from '../env/cells';
@@ -126,6 +127,20 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const mats = createMaterials(owner);
     // The ledger comes before the environment: the real passes reserve their rows in it as they are created.
     const ledger = createGpuLedger(LEDGER_CAP.high);
+    let renderer: T.WebGPURenderer | undefined, device: GPUDevice | undefined, caps: GpuCaps | undefined;
+    const compression: Compression = { bc: false, etc2: false, astc: false };
+    const gpuRef = {
+      isWebGPURenderer: true,
+      hasFeature: (name: string) => renderer?.hasFeature(name) ?? false,
+      initTexture: (texture: T.Texture) => { renderer?.initTexture(texture); },
+    };
+    const assets = owner.own(createDefaultAssets(gpuRef, compression, ledger));
+    const assetPump = createAssetPump(assets);
+    const useKibale = envKind === 'real' && flags.get('kibale') !== '0';
+    const kibale = useKibale ? createKibaleMaterials(
+      id => requestArray(assets, compression, id, 20),
+      id => requestSingleLayerTexture(assets, compression, id, 20),
+    ) : undefined;
     const noise = owner.own(createNoiseTexture(world.seed + 3));
     // The stand-in's generic binding has no decoder for swept wood or proxies; the real passes draw the scene defaults.
     const uniforms = envKind === 'stub' ? createSharedUniforms(noise, noise, STUB_EFFECTS) : createEnvUniforms(noise, noise);
@@ -139,28 +154,18 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const subjects: number[] = [];
     const view: EnvView = { layers, subjects };
     const passes: EnvPasses = owner.own(envKind === 'stub' ? createStubEnvPasses(mats, owner) : createEnvPasses({
-      scene, uniforms, world, field, container: host, view, ledger,
+      scene, uniforms, world, field, container: host, view, ledger, kibale,
       // A field window's bytes are reserved by the swap (createFieldSwap below), before the passes prepare it.
       fieldSwapOwnsWindows: !!field,
       sceneOutputs: o => mrt({ motionDepth: sceneOutputs(o) }),
     }));
     const stub = isStubEnv(passes) ? passes : null;
     const real = stub ? null : passes as MountedEnvironment;
+    real?.sky.bindKibaleLight(useKibale ? assets : null, 10);
 
     // --- Memory, timing and the device-side state that exists before the device does.
-    let renderer: T.WebGPURenderer | undefined, device: GPUDevice | undefined, caps: GpuCaps | undefined;
     let tap: GpuTap | undefined;
     let post: Post | undefined, timer: FrameTimer = createFrameTimer(null), context: GPUCanvasContext | null = null, clock: NodeClock | undefined;
-    // The asset manager is created before the device so the creature layer can ask for its model at once. It reads
-    // these two only when its first request is processed, which is after the first presented frame.
-    const compression = { bc: false, etc2: false, astc: false };
-    const gpuRef = {
-      isWebGPURenderer: true,
-      hasFeature: (name: string) => renderer?.hasFeature(name) ?? false,
-      initTexture: (texture: T.Texture) => { renderer?.initTexture(texture); },
-    };
-    const assets = owner.own(createDefaultAssets(gpuRef, compression as Compression, ledger));
-    const assetPump = createAssetPump(assets);
     /** Whether a reserved row has forecast `object` already: it is another window's, or an asset's. */
     const forecast = (object: object) => { const row = ledger.rowOf(object); return !!row && ledger.rows().has(row.name); };
     /** Bytes a window adds to the device: what it shares with one that is already there, or on its way, is not its own. */
@@ -1087,7 +1092,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
           shadows: keyLight?.shadow ? [keyLight.shadow] : [] });
         resize();
         Object.assign(handle, { renderer, env, batchMean, burst, creatures, device, ledger, timer, post, caps, passes, assets, swap, arrival: arrival.stats, gpuTimes, gpuLog, portrait, probe,
-          frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes,
+          frame: envFrame, frames: () => serial, retired: () => retired, sizes: () => sizes, kibale,
           setHistory: async (kind: HistoryKind) => { const ok = await made.setKind(kind); if (ok) { generation++; sizeDirty = true; } return ok; },
           // The history storage gate (amendment A1), on this device and under this ledger: every scale unless one is named.
           historyFixture: (kinds?: HistoryKind[], scales?: number | number[]) => runHistoryFixture(device, ledger, kinds, scales) });

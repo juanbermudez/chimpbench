@@ -1016,7 +1016,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const pctx: PoseCtx = {
     t: 0, time: 0, phase: 0, speedU: 0, freq: 0, seed: 0, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
     vocal: null, hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.6, lapse: 0,
-    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0,
+    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0, groundedGait: true,
   };
   const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), Q3 = new THREE.Quaternion(), E = new THREE.Euler();
   const TP = new Float32Array(3), TQ4 = new Float32Array(4);

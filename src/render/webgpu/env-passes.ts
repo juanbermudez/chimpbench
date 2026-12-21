@@ -56,12 +56,13 @@ import * as T from 'three/webgpu';
 import { Fn, If, cameraViewMatrix, float, fog, ivec2, mix, normalWorldGeometry, positionWorld, reference,
   smoothstep, texture, textureLoad, uniform, vec2, vec4, wgslFn } from 'three/tsl';
 import type { World } from '../../types';
-import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, WATER_LEVEL,
+import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, surfaceOptions, WATER_LEVEL,
   type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
 import { MAX_ACTORS, MAX_WATER } from '../env/env-contract';
 import { classify, FADE_WIDTH, FADE_CAPACITY, MAX_TARGETS, MARGIN_IN, nearRadius,
   selectTargets, smooth, STAMP_SIZE, STAMP_STEP, writeFade, type KeepCandidate, type KeepTarget } from '../env/occluders';
 import { overviewWeight } from '../env/field';
+import { casterSources } from '../env/cells';
 import { FIELD_RING_OUTER } from '../env/terrain';
 import { createOverview, createFruitLayer, type Overview } from '../env/overview';
 import type { FieldEnv } from '../env/field-env';
@@ -75,6 +76,7 @@ import { createWebGPUSky } from './webgpu-sky';
 import { createWebGPUWeather } from './tsl-weather';
 import { bindOverview } from './tsl-overview';
 import { createWebGPUStimuli, createWebGPUTerritory, createWebGPUBeliefs } from './tsl-overlays';
+import type { KibaleMaterialSet } from './kibale-materials';
 
 export function createEnvUniforms(noise: Texture, placeholder: Texture,
                                  search = typeof location === 'undefined' ? '' : location.search) {
@@ -101,6 +103,7 @@ export interface EnvOptions {
   container?: HTMLElement;
   view?: EnvView;
   ledger?: EnvLedger;
+  kibale?: () => KibaleMaterialSet;
   /** Only when C1 FieldSwap reserves windowGpuBytes(win) before prepare and owns its fence. */
   fieldSwapOwnsWindows?: boolean;
   /** Only for a split pass with independently unblended motion. */
@@ -305,6 +308,39 @@ export interface MountedEnvironment extends EnvPasses {
   setPrepass(active: boolean): void;
 }
 
+function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner) {
+  const originals = new Map<T.Mesh, T.MeshStandardMaterial>();
+  const meshes: T.Mesh[] = [];
+  for (const root of roots) root.traverse(obj => {
+    if (!(obj instanceof T.Mesh)) return;
+    meshes.push(obj);
+    if (!obj.userData.shadowOnly && obj.material instanceof T.MeshStandardMaterial) originals.set(obj, obj.material);
+  });
+  const bindings = meshes.flatMap(mesh => {
+    const original = originals.get(casterSources.get(mesh) ?? mesh);
+    const options = original && surfaceOptions.get(original);
+    if (!original || !options) return [];
+    const kind: Exclude<keyof KibaleMaterialSet, 'generation'> | null =
+      options.litter ? 'ground' : options.bark ? 'wood' : options.foliage && original.map ? 'leaves' : null;
+    return kind ? [{ mesh, original, kind, base: null as T.Material | T.Material[] | null, active: null as Owner | null }] : [];
+  });
+  resources.own({ dispose: () => { for (const binding of bindings) binding.active?.dispose(); } });
+  let current: KibaleMaterialSet | undefined;
+  return (set: KibaleMaterialSet, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs) => {
+    if (current === set) return;
+    for (const binding of bindings) {
+      const { mesh, original, kind } = binding;
+      if (set[kind] === current?.[kind]) continue;
+      binding.base ??= mesh.material;
+      const materials = set[kind] ? new Owner() : null;
+      mesh.material = materials ? surfaceMaterial(mesh, original, u, history, materials, outputs, set) : binding.base;
+      binding.active?.dispose();
+      binding.active = materials;
+    }
+    current = set;
+  };
+}
+
 export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const { scene, world, uniforms:u, field, container, sceneOutputs, prepassOutputs } = options;
   const rows = new Reservations(options.ledger);
@@ -414,6 +450,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const defaults = {weather:true,canopy:true,fruit:true,territory:false};
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
   const prepared = new WeakMap<EnvWindow,WaterSync>();
+  const streams = new WeakMap<EnvWindow, ReturnType<typeof streamedSurfaces>>();
+  const streamTile = options.kibale ? streamedSurfaces([tile], owner) : undefined;
   const installing = new WeakMap<EnvWindow,Generator<void,void,void>>();
   interface WindowCost {
     name: string; inventory: GpuInventory; release?: () => void;
@@ -518,6 +556,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     }
     const maps = windowMaps(win);
     yield;
+    if (options.kibale) streams.set(win, streamedSurfaces([win.terrain.group, win.vegetation.group], win.owner));
     yield* installSurfaces(win,maps,history,sceneOutputs);
     const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
     prepared.set(win,sync);
@@ -612,6 +651,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (started===frame.serial) return;
       if (!setTier(frame.smooth)) throw new RangeError('Environment GPU tier awaits retirement');
       const { win, camera, env, elapsed, dt }=frame;
+      const kibale = options.kibale?.();
+      if (kibale) {
+        streams.get(win)?.(kibale, windowMaps(win), history, sceneOutputs);
+        streamTile?.(kibale, u, history, sceneOutputs);
+      }
       const layers=view.layers ?? defaults;
       reset=swapped || frame.cut || frame.resetHistory || elapsed<last;
       started=frame.serial; computed=finished=-1;
