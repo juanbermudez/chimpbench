@@ -128,6 +128,7 @@ export function manifestProblem(m: unknown, root: boolean): string | null {
 interface Rec extends AssetHandle<unknown> {
   state: AssetState; value: unknown; generation: number;
   entry: AssetEntry | null;
+  singleLayer?: Compression;
   wanted: boolean; priority: number;
   /** Changes whenever the current request ends (release, failure, a new source): a job holding an old token is stale. */
   token: number;
@@ -179,22 +180,36 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     }
     return r;
   }
+  function failPermanently(r: Rec, reason: string) {
+    r.state = 'failed'; r.reason = reason; stats.failed++;
+    if (r.entry?.array) touch(r.entry.array.name);
+    for (const fn of r.failed) fn(reason);
+  }
   function fail(r: Rec, reason: string) {
     r.token++; r.buffer = null;
     if (r.tries < 1) { r.tries++; r.state = 'queued'; return; }
     // One retry is spent. The fallback, when the entry has one and it is not what just failed, gets its own two tries.
-    if (!r.onFallback && r.entry && fallbackSource(r.entry, lookup) && !layeredFallback(r.entry, lookup)) { r.onFallback = true; r.tries = 0; r.state = 'queued'; return; }
-    r.state = 'failed'; r.reason = reason; stats.failed++;
-    if (r.entry?.array) touch(r.entry.array.name);
-    for (const fn of r.failed) fn(reason);
+    if (!r.onFallback && r.entry?.fallback && (r.singleLayer || !layeredFallback(r.entry, lookup))) { r.onFallback = true; r.tries = 0; r.state = 'queued'; return; }
+    failPermanently(r, reason);
   }
   /** True when the result of a job started with (`token`, `at`) may still be used. */
   const current = (r: Rec, token: number, at: number) => !disposed && at === epoch && r.token === token && r.wanted;
 
   function startDownload(r: Rec) {
     const entry = r.entry!;
-    const source = r.onFallback ? fallbackSource(entry, lookup)! : pickSource(entry, compression, lookup);
-    if (source.fallback && layeredFallback(entry, lookup)) { r.tries = 1; r.onFallback = true; fail(r, LAYERED_REASON); return; }
+    const source = r.onFallback ? fallbackSource(entry, lookup)! : pickSource(entry, r.singleLayer ?? compression, lookup);
+    let expectedBytes = source.fallback ? undefined : entry.bytes;
+    if (r.singleLayer) {
+      if (entry.kind !== 'ktx2' || entry.meta?.layers !== 1 || entry.array) return failPermanently(r, 'expected a single-layer KTX2 texture');
+      if (source.fallback) {
+        // Use the named image's bytes, but decode and upload under the atlas entry so it stays 2D.
+        const image = source.id && lookup(source.id);
+        if (!image || image.kind !== 'image' || (image.array && (image.array.name !== entry.id || image.array.layer !== 0))) {
+          return failPermanently(r, 'missing single-layer image');
+        }
+        expectedBytes = image.bytes;
+      }
+    } else if (source.fallback && layeredFallback(entry, lookup)) return failPermanently(r, LAYERED_REASON);
     const token = ++r.token, at = epoch;
     r.state = 'loading'; r.kind = source.kind;
     if (source.fallback) r.onFallback = true;
@@ -203,8 +218,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
       downloads--;
       stats.loadedBytes += bytes.byteLength;
       if (!current(r, token, at)) { stats.dropped++; return; }
-      // The manifest states the size of the primary file: a different length is a stale or cut-off response.
-      if (!source.fallback && bytes.byteLength !== entry.bytes) { fail(r, `${bytes.byteLength} bytes, manifest says ${entry.bytes}`); return; }
+      if (expectedBytes !== undefined && bytes.byteLength !== expectedBytes) { fail(r, `${bytes.byteLength} bytes, manifest says ${expectedBytes}`); return; }
       r.buffer = bytes;
       fetched.push(r);
     }, error => {
@@ -345,7 +359,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
       if (manifest !== 'ready') continue;
       // Unknown so far. A deferred list may hold it: lists that name a group the id sits under go first.
       const open = subs.filter(s => s.state === 'idle' || s.state === 'loading');
-      if (!open.length) { r.tries = 1; r.onFallback = true; fail(r, 'not in the manifest'); continue; }
+      if (!open.length) { failPermanently(r, 'not in the manifest'); continue; }
       if (open.some(s => s.state === 'loading')) continue;
       loadSub(open.find(s => s.groups.some(g => r.id === g || r.id.startsWith(`${g}/`))) ?? open[0]);
     }
@@ -403,9 +417,13 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
         manifestKnown(manifestProblem(parsed, true) ? options.builtin ?? null : parsed as AssetManifest);
       }, () => { if (!disposed && at === epoch) manifestKnown(options.builtin ?? null); });
     },
-    request<T>(id: string, priority: number) {
+    request<T>(id: string, priority: number, options?: { singleLayer: Compression }) {
       const r = rec(id);
-      if (!disposed) { want(r, priority); if (manifest === 'ready' && !r.entry) resolveWaiting(); }
+      if (!disposed) {
+        if (options) r.singleLayer = options.singleLayer;
+        want(r, priority);
+        if (manifest === 'ready' && !r.entry) resolveWaiting();
+      }
       return r as AssetHandle<T>;
     },
     requestGroup(group, tier, priority) {
@@ -480,7 +498,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     release(id) {
       const r = recs.get(id);
       if (!r || !r.wanted) return;
-      r.wanted = false; r.token++; r.priority = 0; r.tries = 0; r.onFallback = false; r.buffer = null;
+      r.wanted = false; r.token++; r.priority = 0; r.tries = 0; r.onFallback = false; r.buffer = null; r.singleLayer = undefined;
       const layer = r.entry?.array;
       if (r.state === 'ready') {
         const value = r.value;

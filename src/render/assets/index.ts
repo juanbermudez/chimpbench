@@ -1,5 +1,4 @@
-// Entry point of the runtime art assets: the manager with the shipped URL table, and the one policy that sits on top
-// of it, which close-up chimpanzee model to load.
+// Runtime art assets, shipped URLs and texture and model requests.
 import type * as THREE from 'three';
 import type { GpuLedger } from '../webgpu/ledger';
 import { BUILTIN_MANIFEST, LEGACY_HERO_ID, defaultAssetUrls } from './default-urls';
@@ -33,6 +32,11 @@ export function startAssets(assets: ArtAssetManager) { assets.init(PUBLISHED.man
 /** Compression families of a WebGL2 context, read from its extensions. */
 export function webglCompression(has: (name: string) => boolean): Compression {
   return { bc: has('EXT_texture_compression_bptc'), etc2: has('WEBGL_compressed_texture_etc'), astc: has('WEBGL_compressed_texture_astc') };
+}
+
+/** Keep a single-layer atlas and its named image fallback on one 2D handle. Release it by the atlas id. */
+export function requestSingleLayerTexture(assets: ArtAssetManager, compression: Compression, id: string, priority: number): AssetHandle<THREE.Texture> {
+  return assets.request<THREE.Texture>(id, priority, { singleLayer: compression });
 }
 
 type ArrayTexture = THREE.CompressedArrayTexture | THREE.DataArrayTexture;

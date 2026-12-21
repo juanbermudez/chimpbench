@@ -9,7 +9,7 @@ import * as THREE from 'three';
 import {
   ASSET_BUDGETS, BUILTIN_MANIFEST, LAYERED_REASON, LEGACY_HERO_FILE, LEGACY_HERO_ID, MANIFEST_URL, MAX_FILE_BYTES, UPLOAD_SLICE_BYTES,
   arrayTextureBytes, buildArrayTexture, createArtAssetManager, createDefaultAssets, defaultAssetUrls, gpuBytesOf, heroV2Entry, imageColorSpace,
-  isSubManifest, layeredFallback, manifestProblem, pickSource, requestArray, requestHero, startAssets,
+  isSubManifest, layeredFallback, manifestProblem, pickSource, requestArray, requestHero, requestSingleLayerTexture, startAssets,
   type AssetEntry, type AssetIO, type AssetKind, type AssetManifest, type Compression,
 } from '../src/render/assets';
 import { assetUrls } from '../src/render/assets/urls.generated';
@@ -958,6 +958,113 @@ test('on an ASTC-only device the published Kibale AH arrays are their WebP layer
   assert.equal(s.ledger!.used(), 3_844_764);
   const stats = s.assets.stats();
   assert.deepEqual([stats.residentBytes, stats.loadedBytes, stats.pending, stats.failed, stats.dropped], [3_844_764, loaded, 0, 0, 0], 'the manifest and the eleven layers, and nothing failed');
+});
+
+test('the published leaf pair stays 2D across compressed, ASTC-only and uncompressed routes', async () => {
+  const ac = 'kibale/leaf_1k_ac', nt = 'kibale/leaf_512_nt';
+  for (const [compression, acFile, ntFile] of [
+    [ALL, ac, nt], [ASTC_ONLY, ac + '.l00', nt], [NONE, ac + '.l00', nt + '.l00'],
+  ] as const) {
+    const s = await published(compression, 8 * MiB);
+    for (const [id, file, space] of [[ac, acFile, THREE.SRGBColorSpace], [nt, ntFile, THREE.NoColorSpace]] as const) {
+      const handle = requestSingleLayerTexture(s.assets, compression, id, 2);
+      s.assets.pump(1);
+      assert.deepEqual(s.loads.map(l => l.url), [assetUrls[file]]);
+      const bytes = onDisk(assetUrls[file]), compressed = file === id;
+      if (compressed) assert.equal(new DataView(bytes).getUint32(32, true), 0, 'KTX2 has no array layers');
+      else assert.deepEqual(webpSize(bytes), id === ac ? [512, 512] : [256, 256]);
+      await s.serve(assetUrls[file], bytes);
+      s.assets.pump(1);
+      const decode = s.decodes[0];
+      assert.equal(decode.kind, compressed ? 'ktx2' : 'image');
+      assert.equal(decode.colorSpace, space);
+      assert.equal(decode.entry.array, undefined, 'decode directly as a 2D texture');
+      const texture = Object.assign(compressed ? new THREE.CompressedTexture() : new THREE.Texture(), { gpu: 128 });
+      await s.decoded(texture);
+      s.assets.pump(1);
+      assert.equal(handle.value, texture);
+      assert.equal(handle.generation, 1);
+      assert.equal(s.uploads.at(-1), texture);
+      assert.deepEqual([...s.ledger!.rows()], [[`asset:${id}`, 128]]);
+      s.assets.release(id);
+      assert.equal(handle.value, null);
+      assert.equal(handle.generation, 2);
+      assert.equal(s.ledger!.used(), 0);
+    }
+    assert.equal(s.uploads.length, 2);
+    assert.equal(s.assets.stats().failed, 0);
+    s.assets.dispose();
+  }
+});
+
+test('a 2D request follows the manifest fallback by name and cancels with its parent id', async () => {
+  const id = 'atlas', fallback = 'named-image';
+  const entries = [
+    entry(id, { fallback, meta: { layers: 1, codec: 'etc1s', channels: 'AC' } }),
+    entry(fallback, { kind: 'image', file: 'color.webp', array: { name: id, layer: 0 } }),
+  ];
+  const s = setup([], { start: false });
+  const cancelled = requestSingleLayerTexture(s.assets, ASTC_ONLY, 'cancelled', 1);
+  const handle = requestSingleLayerTexture(s.assets, ASTC_ONLY, id, 1);
+  assert.equal(handle.state, 'queued');
+  s.assets.init('/assets/manifest.json');
+  s.assets.release(cancelled.id);
+  await s.serve('manifest.json', json(manifest(entries)));
+  s.assets.pump(1);
+  assert.equal(cancelled.state, 'idle');
+  assert.deepEqual(s.loads.map(l => l.url), ['/color.webp']);
+  await s.serve('color.webp');
+  s.assets.pump(1);
+  s.assets.release(id);
+  const stale = new THREE.Texture();
+  await s.decoded(stale);
+  s.assets.pump(1);
+  assert.deepEqual(s.discards, [stale]);
+  assert.equal(handle.value, null);
+  assert.equal(s.uploads.length, 0);
+});
+
+test('a failed leaf retries compressed then the named WebP, and only a complete failure is terminal', async () => {
+  const id = 'kibale/leaf_1k_ac', fallback = assetUrls[id + '.l00'];
+  const s = await published(ALL);
+  const handle = requestSingleLayerTexture(s.assets, ALL, id, 1);
+  const failures: string[] = [];
+  s.assets.onFailed(id, reason => failures.push(reason));
+  for (const url of [assetUrls[id], assetUrls[id], fallback, fallback]) {
+    s.assets.pump(1);
+    assert.equal(handle.value, null);
+    assert.deepEqual(failures, []);
+    await s.refuse(url);
+  }
+  assert.equal(handle.state, 'failed');
+  assert.deepEqual(failures, ['HTTP 404']);
+  s.assets.release(id);
+  requestSingleLayerTexture(s.assets, ALL, id, 1);
+  for (let i = 0; i < 2; i++) {
+    s.assets.pump(1);
+    await s.serve(assetUrls[id], onDisk(assetUrls[id]));
+    s.assets.pump(1);
+    s.decodes.shift()!.reject(new Error('transcode failed'));
+    await tick();
+  }
+  const texture = new THREE.Texture();
+  await land(s, fallback, texture, onDisk(fallback));
+  assert.equal(handle.value, texture);
+  assert.equal(handle.state, 'ready');
+  assert.equal(s.assets.stats().failed, 0);
+  s.assets.dispose();
+  assert.equal(handle.value, null);
+});
+
+test('a multi-layer asset cannot supply a single-layer sampler', async () => {
+  for (const compression of [ALL, NONE]) {
+    const s = await published(compression);
+    const handle = requestSingleLayerTexture(s.assets, compression, 'kibale/ground_512_ah', 1);
+    s.assets.pump(1);
+    assert.equal(handle.state, 'failed');
+    assert.equal(handle.value, null);
+    assert.deepEqual(s.loads, []);
+  }
 });
 
 test('the published manifest has no close-up family file yet: the version 1 model is asked for, by its published URL', async () => {

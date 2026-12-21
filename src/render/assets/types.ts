@@ -81,7 +81,7 @@ export interface ArtAssetManager {
    */
   init(manifestUrl: string): void;
   /** The handle for an asset, and a request to load it. Idempotent; returns at once. A higher priority loads sooner. */
-  request<T = unknown>(id: string, priority: number): AssetHandle<T>;
+  request<T = unknown>(id: string, priority: number, options?: { singleLayer: Compression }): AssetHandle<T>;
   /** Requests every entry of `group` up to `tier`. */
   requestGroup(group: string, tier: Tier, priority: number): void;
   /** `fn` runs when the asset is ready (at once if it already is) and again whenever its value is replaced. */
