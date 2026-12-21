@@ -1,17 +1,25 @@
 import * as THREE from 'three';
 import { simplex2d } from 'math/noise';
 import type { Tree, World } from '../../types';
+import type { ArtAssetManager, Compression } from '../assets/types';
 import { FIELD_TILE, tileSeed } from './field';
 import { rng } from './shared';
 import type { RiverInfo } from './terrain';
 
 // Layer order, width and leaf tint match the shipped crown bake and vegetation.ts.
 const profiles = [
-  [/ficus mucuso/i, 1.35, 0x8dbb62], [/ficus/i, 1.15, 0x78a955],
-  [/uvariopsis/i, .8, 0x5f8c4b], [/pseudospondias/i, 1.15, 0x94c066],
-  [/chrysophyllum/i, .95, 0x84ae5a], [/pterygota/i, 1.25, 0xa3c86e],
-  [/mimusops/i, 1, 0x5f8a48], [/celtis/i, .95, 0x86b15c],
-  [null, .9, 0x7aa452], [null, .8, 0x557f42], [null, 1, 0x688f47], [null, 1.15, 0x96bd66],
+  ['ficus-mucuso', /ficus mucuso/i, 1.35, 0x8dbb62],
+  ['ficus', /ficus/i, 1.15, 0x78a955],
+  ['uvariopsis', /uvariopsis/i, .8, 0x5f8c4b],
+  ['pseudospondias', /pseudospondias/i, 1.15, 0x94c066],
+  ['chrysophyllum', /chrysophyllum/i, .95, 0x84ae5a],
+  ['pterygota', /pterygota/i, 1.25, 0xa3c86e],
+  ['mimusops', /mimusops/i, 1, 0x5f8a48],
+  ['celtis', /celtis/i, .95, 0x86b15c],
+  ['column', null, .9, 0x7aa452],
+  ['narrow', null, .8, 0x557f42],
+  ['dome', null, 1, 0x688f47],
+  ['spread', null, 1.15, 0x96bd66],
 ] as const;
 
 export interface CanopyCrown {
@@ -20,9 +28,9 @@ export interface CanopyCrown {
 }
 
 export function treeCrown(seed: number, tree: Tree): CanopyCrown {
-  const index = profiles.findIndex(([match]) => match?.test(tree.species));
+  const index = profiles.findIndex(([,match]) => match?.test(tree.species));
   const layer = index < 0 ? 10 : index;
-  const [, width, tint] = profiles[layer];
+  const [,, width, tint] = profiles[layer];
   return { tree, layer, x: tree.position[0], z: tree.position[2], height: Math.max(5,tree.height),
     radius: Math.max(1.8,tree.canopy * width), yaw: rng(tileSeed(seed,tree.id,7,21))() * Math.PI * 2, tint };
 }
@@ -70,7 +78,7 @@ function visitStand(world: Stand, bank: (x: number, z: number) => boolean, emit:
       const gap = simplex2d.sample(habitat,x*.008,z*.008);
       if (roll() < THREE.MathUtils.smoothstep(gap,.28,.72) || occupied(x,z,base*.5)) continue;
       add(x,z,base*.5);
-      const [,width,tint] = profiles[layer];
+      const [,,width,tint] = profiles[layer];
       emit({ tree:null, layer, x, z, height, radius:Math.max(1.8,base*width), yaw, tint });
     }
     const past = cell(tz * FIELD_TILE) - 1;
@@ -120,4 +128,64 @@ export function createCanopyComposition(world: Stand, river: Stream) {
   texture.generateMipmaps = true;
   texture.needsUpdate = true;
   return { texture, size };
+}
+
+interface CrownLayer {
+  id: string;
+  center: [number, number, number];
+  radius: number;
+}
+export interface Crown192 {
+  readonly ac: THREE.CompressedArrayTexture;
+  readonly nd: THREE.CompressedArrayTexture;
+  readonly layers: readonly CrownLayer[];
+}
+
+function crownLayers(bytes: ArrayBuffer): CrownLayer[] | null {
+  try {
+    const crown = JSON.parse(new TextDecoder().decode(bytes)).crown;
+    if (crown?.orientation !== 'rd' || crown.maxMip !== 3 || !Array.isArray(crown.atlas) || crown.atlas.length !== 2 ||
+        crown.atlas[0] !== 8 || crown.atlas[1] !== 8 ||
+        !Array.isArray(crown.layers) || crown.layers.length !== profiles.length) return null;
+    return crown.layers.every((l: CrownLayer,i: number) => l?.id === profiles[i][0] &&
+      Array.isArray(l.center) && l.center.length === 3 && l.center.every(Number.isFinite) &&
+      Number.isFinite(l.radius) && l.radius > 0) ? crown.layers : null;
+  } catch {
+    return null;
+  }
+}
+
+function validCrownArray(tex: unknown, color: boolean): tex is THREE.CompressedArrayTexture {
+  if (!(tex instanceof THREE.CompressedArrayTexture) || tex.image.width !== 192 || tex.image.height !== 192 ||
+      tex.image.depth !== profiles.length || tex.mipmaps.length !== 4 || tex.flipY ||
+      tex.colorSpace !== (color ? THREE.SRGBColorSpace : THREE.NoColorSpace)) return false;
+  for (let i=0; i<4; i++) {
+    const m = tex.mipmaps[i];
+    if (m?.width !== (192 >> i) || m.height !== m.width ||
+        m.data?.byteLength !== m.width * m.height * profiles.length) return false;
+  }
+  return true;
+}
+
+// Call after adapter negotiation. Poll after the manager pump at frame boundaries.
+// Assets owns all three handles, including their cancellation on a scene change.
+export function requestCrown192(assets: Pick<ArtAssetManager,'request'>, compression: Compression, priority: number): () => Crown192 | null {
+  if (!compression.bc && !compression.etc2) return () => null;
+  const ac = assets.request('kibale/crown_192_ac',priority);
+  const nd = assets.request('kibale/crown_192_nd',priority);
+  const metadata = assets.request<ArrayBuffer>('kibale/kibale-materials',priority);
+  let current: { ac: unknown; nd: unknown; source: ArrayBuffer; pack: Crown192 | null } | undefined;
+  return () => {
+    if (ac.state !== 'ready' || nd.state !== 'ready' || metadata.state !== 'ready' || !metadata.value) {
+      current = undefined;
+      return null;
+    }
+    if (current && current.ac === ac.value && current.nd === nd.value && current.source === metadata.value)
+      return current.pack;
+    const layers = crownLayers(metadata.value);
+    const pack = layers && validCrownArray(ac.value,true) && validCrownArray(nd.value,false)
+      ? { ac:ac.value, nd:nd.value, layers } : null;
+    current = { ac:ac.value, nd:nd.value, source:metadata.value, pack };
+    return pack;
+  };
 }

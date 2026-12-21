@@ -1,9 +1,10 @@
 import * as T from 'three/webgpu';
 import {
   attribute, cameraProjectionMatrix, cameraViewMatrix, dFdx, dFdy, float, fwidth, mix, normalWorldGeometry,
-  output, positionGeometry, positionWorld, smoothstep, texture, uniform, vec2, vec3, vec4,
+  output, positionGeometry, positionWorld, smoothstep, texture, uniform, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import { canopyComposition } from '../env/overview';
+import type { Crown192 } from '../env/canopy-composition';
 import { surfaceOptions, type Owner, type SharedUniforms, type PatchOptions } from '../env/shared';
 import { scalar, surfaceMaterial, type EnvHistory, type F, type V2, type V3 } from './tsl-env';
 
@@ -149,4 +150,64 @@ export function bindOverview(root: T.Object3D, u: SharedUniforms, history: EnvHi
     } else throw new Error('Unexpected survey geometry '+obj.name);
     obj.material = m;
   });
+}
+
+// Each of the three nearest capture directions has its own object-space
+// basis. Reflect across octahedron seams before looking up the 8 x 8 grid.
+const crownView = wgslFn(`
+fn crownView(eye: vec3f, point: vec3f, vertex: f32, mip: f32) -> vec3f {
+  let v = eye / max(.00001, dot(abs(eye),vec3f(1)));
+  let side = select(vec2f(-1),vec2f(1),v.xz>=vec2f(0));
+  let oct = select(v.xz,(1.-abs(v.zx))*side,v.y<0.);
+  let grid = oct*4.+3.5;
+  let f = fract(grid);
+  let upper = f.x+f.y>1.;
+  var ij = floor(grid) + select(vec2f(0),vec2f(1),upper);
+  var w = abs(1.-f.x-f.y);
+  if(vertex==1.) { ij=floor(grid)+vec2f(1,0); w=select(f.x,1.-f.y,upper); }
+  if(vertex==2.) { ij=floor(grid)+vec2f(0,1); w=select(f.y,1.-f.x,upper); }
+  if(ij.x<0. || ij.x>7.) { ij=vec2f(clamp(ij.x,0.,7.),7.-ij.y); }
+  if(ij.y<0. || ij.y>7.) { ij=vec2f(7.-ij.x,clamp(ij.y,0.,7.)); }
+  let o = (ij-3.5)*.25;
+  let y = 1.-abs(o.x)-abs(o.y);
+  let xz = select(o,(1.-abs(o.yx))*sign(o),y<0.);
+  let ray = normalize(vec3f(xz.x,y,xz.y));
+  let axis = select(vec3f(0,1,0),vec3f(0,0,1),abs(ray.y)>.9);
+  let right = normalize(cross(axis,ray));
+  let up = cross(ray,right);
+  let xy = vec2f(dot(point,right),-dot(point,up));
+  let guard = exp2(ceil(mip))*.5/24.;
+  let uv = clamp(.5+xy*(10./24.),vec2f(guard),vec2f(1.-guard));
+  return vec3f((ij+uv)/8.,select(0.,w,all(abs(xy)<=vec2f(1))));
+}`);
+
+const crownNormal = wgslFn(`
+fn crownNormal(rg: vec2f) -> vec3f {
+  let o = rg*2.-1.;
+  let y = 1.-abs(o.x)-abs(o.y);
+  let xz = select(o,(1.-abs(o.yx))*sign(o),y<0.);
+  return normalize(vec3f(xz.x,y,xz.y));
+}`);
+
+// Separate draw only. Pass the eye vector and plane point in crown-local axes,
+// with point relative to the layer center and divided by its bounding radius.
+// The depth output is signed distance toward the eye in the same radius units.
+export function crown192Nodes(pack: Crown192, layer: F, eye: V3, point: V3, diameterPx: F) {
+  const mip = float(20).div(diameterPx.max(.01)).log2().clamp(0,3);
+  let rgb: V3 = vec3(0), normal: V3 = vec3(0);
+  let coverage: F = float(0), depth: F = float(0), occlusion: F = float(0);
+  for (let i=0; i<3; i++) {
+    const view = crownView(eye,point,float(i),mip) as V3;
+    const ac = texture(pack.ac,view.xy).depth(layer).level(mip);
+    const nd = texture(pack.nd,view.xy).depth(layer).level(mip);
+    const w = ac.a.mul(view.z);
+    coverage = coverage.add(w);
+    rgb = rgb.add(ac.rgb.mul(w));
+    normal = normal.add((crownNormal(nd.rg) as V3).mul(w));
+    depth = depth.add(nd.b.mul(2).oneMinus().mul(w));
+    occlusion = occlusion.add(nd.a.mul(w));
+  }
+  const sum = coverage.max(.00001);
+  return { color:rgb.div(sum), coverage, normal:normal.add(vec3(0,.00001,0)).normalize(),
+    depth:depth.div(sum), occlusion:occlusion.div(sum) };
 }

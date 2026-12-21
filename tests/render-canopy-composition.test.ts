@@ -1,12 +1,14 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import * as T from 'three/webgpu';
 import { createWorld } from '../src/simulation';
-import { createCanopyComposition, treeCrown } from '../src/render/env/canopy-composition';
+import { createCanopyComposition, requestCrown192, treeCrown } from '../src/render/env/canopy-composition';
 import { buildFieldRiver } from '../src/render/env/terrain';
 import { canopyComposition, prepareCanopy } from '../src/render/env/overview';
 import { createSharedUniforms, Owner } from '../src/render/env/shared';
 import { textureBytes } from '../src/render/env/gpu-resources';
+import { createArtAssetManager, gpuBytesOf } from '../src/render/assets/manager';
 import { canopyNodes } from '../src/render/webgpu/tsl-overview';
 
 const world = createWorld(48,{ profile:'field' });
@@ -86,4 +88,56 @@ test('the field varies by seed and leaves the compressed ring procedural without
   const fallback = canopyNodes(u,{ring:false});
   assert.deepEqual([...textures(fallback.color)],[noise]);
   assert.deepEqual([...textures(fallback.normal)],[noise]);
+});
+
+test('ASTC-only and uncompressed devices never request crown files', () => {
+  const assets = { request() { throw Error('Unsupported crown request'); } };
+  for (const astc of [true,false])
+    assert.equal(requestCrown192(assets,{bc:false,etc2:false,astc},1)(),null);
+});
+
+test('the deferred 192 pair publishes atomically and requires matching mips and metadata', async () => {
+  for (const variant of ['bc','etc2','missing mip','bad metadata','failed ND']) {
+    const compression = { bc:variant === 'bc', etc2:variant !== 'bc', astc:false };
+    const assets = createArtAssetManager({}, {}, compression,null,{ io:{
+      now: () => 0,
+      async load(file) {
+        if (variant === 'failed ND' && file.includes('crown_192_nd')) throw Error('offline');
+        return Uint8Array.from(readFileSync(new URL('../public/'+file,import.meta.url))).buffer;
+      },
+      async decode(kind,bytes,e,space) {
+        if (kind === 'bin') return variant === 'bad metadata' ? new ArrayBuffer(1) : bytes;
+        const levels = [192,96,48,24].map(width => ({ width, height:width, data:new Uint8Array(width*width*12) }));
+        if (variant === 'missing mip' && e.id.endsWith('_nd')) levels.pop();
+        const tex = new T.CompressedArrayTexture(levels,192,192,12,
+          compression.bc ? T.RGBA_BPTC_Format : T.RGBA_ETC2_EAC_Format);
+        tex.colorSpace = space;
+        return tex;
+      },
+      gpuBytes:gpuBytesOf, upload() {}, discard() {},
+    } });
+    try {
+      assets.init('assets/manifest.json');
+      const ready = requestCrown192(assets,compression,1);
+      assert.equal(ready(),null);
+      for (let i=0; i<30 && assets.stats().pending; i++) {
+        assets.pump(1);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        if (assets.stats().pending) assert.equal(ready(),null);
+      }
+      assert.equal(assets.stats().pending,0);
+      const pair = ready();
+      if (variant === 'bc' || variant === 'etc2') {
+        assert.ok(pair);
+        assert.equal(pair.layers[0].id,'ficus-mucuso');
+        assert.equal(pair.layers[11].id,'spread');
+        assert.equal(assets.stats().residentBytes,1175040);
+        assert.equal(ready(),pair);
+        assets.release('kibale/crown_192_ac');
+        assert.equal(ready(),null);
+      } else assert.equal(pair,null);
+    } finally {
+      assets.dispose();
+    }
+  }
 });
