@@ -15,7 +15,7 @@ import { runSteps } from '../env/field';
 import { casterSources } from '../env/cells';
 import type { EnvWindow } from '../env/field-env';
 import { canopyNodes } from './tsl-overview';
-import { blendLayer, kibaleLayer, kibaleLeaf, kibaleNormal, type KibaleMaterialSet } from './kibale-materials';
+import { blendLayer, kibaleLayer, kibaleLeaf, kibaleNormal, kibaleProjection, type KibaleMaterialSet } from './kibale-materials';
 
 export type V3 = T.Node<'vec3'>;
 export type V2 = T.Node<'vec2'>;
@@ -348,7 +348,7 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
     if (!o.wind && !o.nearField && !o.keep && o.fade !== 'crown' && o.fade !== 'shrink') return local;
     return modelWorldMatrixInverse.mul(vec4(placement(world,0),1)).xyz;
   })();
-  return { position, prev, axial, size, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };
+  return { position, prev, axial, size, matrix, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };
 }
 
 export const territoryGlow = wgslFn(`
@@ -554,6 +554,8 @@ export function adjustLighting(m: T.MeshStandardNodeMaterial, apply: (light: Lig
 }
 
 export const surfaceNormals = new WeakMap<T.MeshStandardNodeMaterial,V3>();
+// A later generation may replace or lose a pair after the window has already been installed.
+const surfaceSources = new WeakMap<T.Material,T.MeshStandardMaterial>();
 
 export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
                                 history: EnvHistory, owner: Owner, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
@@ -562,6 +564,7 @@ export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: Sh
 
 function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
                        history: EnvHistory, owner: Owner, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
+  src = surfaceSources.get(src) ?? src;
   const shadow = !!mesh.userData.shadowOnly, o = surfaceOptions.get(src) ?? {};
   const m = owner.own(new T.MeshStandardNodeMaterial({
     side: src.side, vertexColors: src.vertexColors, roughness: src.roughness ?? .9,
@@ -569,6 +572,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     alphaTest: src.alphaTest, opacity: src.opacity,
   }));
   const v = positions(mesh,u,history,o,shadow), sweep = sweepDescriptor(mesh.geometry);
+  surfaceSources.set(m,src);
   const leaf = kibale?.leaves && src.map && kibaleLeaf(kibale.leaves,mesh.geometry,o,v.localCenter);
   // Median of GL's four alpha-to-coverage thresholds (k-phase)/4.
   // Use the full phase range for a single-sample shadow caster.
@@ -607,18 +611,34 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const instanced = mesh as T.InstancedMesh;
   const pale = instanced.instanceColor ? smoothstep(.76,.92,instanceColor.g).mul(sky) : float(0);
   const grain = wood && blendLayer(kibaleLayer(wood,'fissured',coord,wet),kibaleLayer(wood,'pale',coord,wet),pale);
+  const detailGain = smoothstep(14,20,cameraPosition.distance(p)).oneMinus();
+  let projected: ReturnType<typeof kibaleProjection> | undefined;
+  if (kibale?.wood && (o.log || o.stone)) {
+    const damp = wet.max(smoothstep(WATER_LEVEL,WATER_LEVEL+.2,p.y).oneMinus().mul(gd.r));
+    if (o.log) {
+      const depth = v.matrix.mul(vec4(0,0,1,0)).xyz.length();
+      const local = varying(positionGeometry.mul(vec3(v.size,v.axial,depth)));
+      projected = kibaleProjection(kibale.wood,'rotten',local,attribute('normal','vec3'),n,damp,detailGain);
+    } else {
+      projected = kibaleProjection(kibale.wood,'mineral',p,n,n,damp,detailGain);
+    }
+  }
   // Prefilter the sub-pixel patterns at the reconstruction footprint.
-  const tex = leaf ? leaf.ac : grain ? vec4(grain.ah.rgb,1) : src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
-    : texture(src.map,coord).bias(float(phase ? .75 : o.bark ? 1.25 : .5))) : vec4(1);
-  const base = tex.rgb.mul(uniform(src.color ?? new T.Color()));
+  const mapped = projected?.color ?? grain?.ah.rgb;
+  const tex = leaf?.ac ?? (mapped ? vec4(mapped,1) : src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
+    : texture(src.map,coord).bias(float(phase ? .75 : o.bark ? 1.25 : .5))) : vec4(1));
+  const base = projected ? tex.rgb : tex.rgb.mul(uniform(src.color ?? new T.Color()));
   // r186 setupDiffuseColor multiplies colorNode by vertexColor and instanceColor
   // in working space. Start the GL color_fragment layers from that product so
   // green foliage doesn't multiply the red crop tint a second time.
   const tintFirst = !o.litter && !o.overview && o.ring === undefined &&
     ((src.vertexColors && mesh.geometry.hasAttribute('color')) || (instanced.isInstancedMesh && !!instanced.instanceColor));
   let color: V3 = tintFirst ? diffuseColor.rgb : base;
-  // AC already carries the species albedo. Keep the clump tint as a variation.
-  if (leaf && tintFirst) color = mix(base,color,.3);
+  // The scans already carry albedo. Preserve the log's vertex shading and a share of the instance tint.
+  if ((leaf || projected) && tintFirst) {
+    const albedo = src.vertexColors ? base.mul(attribute('color','vec3')) : base;
+    color = mix(albedo,color,.3);
+  }
   let rough: F = float(src.roughness ?? .9).mul(wet.mul(-.52).add(1));
   // One depth sample selects a whole clump. In perspective bias the
   // median toward the interior by 1/5 sample to leave pinholes open.
@@ -650,7 +670,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const collar = smoothstep(0,3,altitude).oneMinus();
       const band = p.y.sub(WATER_LEVEL+.04).sub(lichen.sub(.5).mul(.12)).abs();
       const bank = gd.r.mul(gd.a);
-      if (o.stone) {
+      if (o.stone && !projected) {
         const stone = biplanar(p.mul(.37),n,u.uNoise.value);
         const delta = stone.r.sub(stone.g);
         const cracks = smoothstep(.008,dFdx(delta).abs().add(dFdy(delta).abs()).mul(2).add(.045),delta.abs()).oneMinus();
@@ -675,13 +695,17 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         : smoothstep(.15,.85,n.y.add(lichen.sub(.5).mul(1.2)).add(collar.mul(.25)));
       color = mix(color,vec3(.16,.24,.07).mul(lichen.mul(.6).add(.7)),moss.mul(o.moss ?? 0));
     }
-    if (grain) {
-      n = kibaleNormal(n,coord,grain.nr.rg,smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
+    if (projected) {
+      n = projected.normal;
+      rough = projected.rough;
+      ao = projected.ao;
+    } else if (grain) {
+      n = kibaleNormal(n,coord,grain.nr.rg,detailGain);
       rough = grain.nr.b;
       ao = grain.nr.a;
     } else if (src.normalMap) {
       const sample = o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord).bias(float(1));
-      const nm = sample.xy.mul(2).sub(1).mul(smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
+      const nm = sample.xy.mul(2).sub(1).mul(detailGain);
       if (o.bark) rough = rough.add(sample.a.oneMinus().mul(.13));
       const axis = n.cross(vec3(.001,1,0)).normalize();
       n = n.add(axis.mul(nm.x.mul(.52))).add(n.cross(axis).mul(nm.y.mul(.52))).normalize();
@@ -836,7 +860,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   }
   m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz.normalize();
   m.roughnessNode = rough;
-  if (o.ground || grain) m.aoNode = ao;
+  if (o.ground || mapped) m.aoNode = ao;
   m.emissiveNode = glow;
 
   // In the strategy view the canopy is a diffuse layer. Preserve shell

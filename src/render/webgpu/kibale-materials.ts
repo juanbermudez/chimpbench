@@ -1,5 +1,5 @@
 import * as T from 'three/webgpu';
-import { attribute, dFdx, dFdy, int, mix, positionWorld, texture, uv, varying, vec2, vec4 } from 'three/tsl';
+import { attribute, dFdx, dFdy, int, mix, positionWorld, texture, uv, varying, vec2, vec3, vec4 } from 'three/tsl';
 import type { AssetHandle } from '../assets/types';
 import type { PatchOptions } from '../env/shared';
 import type { F, V2, V3 } from './tsl-env';
@@ -81,6 +81,23 @@ export function kibaleNormal(n: V3, coord: V2, rg: V2, strength: F) {
   const z = xy.dot(xy).oneMinus().max(0).sqrt();
   const mapped = t.mul(xy.x).add(b.mul(handed).mul(xy.y)).add(n.mul(z));
   return mix(n,mapped,strength.mul(handed.abs())).normalize();
+}
+
+// These meshes have no UVs. Both side projections run along the log's local X axis.
+export function kibaleProjection(pair: ArrayPair, name: 'rotten'|'mineral', p: V3, axis: V3, n: V3, wet: F, strength: F) {
+  const plane = (q: V2) => {
+    const layer = kibaleLayer(pair,name,q,wet);
+    return { ...layer, normal: kibaleNormal(n,q,layer.nr.rg,strength) };
+  };
+  const x = plane(p.yz), y = plane(p.zx), z = plane(p.yx);
+  const w = axis.abs().pow(4).mul(vec3(x.ah.a,y.ah.a,z.ah.a).add(.5));
+  const k = w.div(w.x.add(w.y).add(w.z).max(1e-6));
+  return {
+    color: x.ah.rgb.mul(k.x).add(y.ah.rgb.mul(k.y)).add(z.ah.rgb.mul(k.z)),
+    normal: x.normal.mul(k.x).add(y.normal.mul(k.y)).add(z.normal.mul(k.z)).normalize(),
+    rough: vec3(x.nr.b,y.nr.b,z.nr.b).dot(k),
+    ao: vec3(x.nr.a,y.nr.a,z.nr.a).dot(k),
+  };
 }
 
 // One source cell per geometry, including shadow lobes. UVs at .5 belong to both adjacent

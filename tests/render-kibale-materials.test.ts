@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from 'three/webgpu';
 import { mrt } from 'three/tsl';
-import { createSharedUniforms, Owner, surfaceOptions } from '../src/render/env/shared';
-import { createGroundMaterial } from '../src/render/env/terrain';
+import { createSharedUniforms, Owner, patchMaterial, surfaceOptions } from '../src/render/env/shared';
+import { brokenLogGeometry, createGroundMaterial, createRockGeometry } from '../src/render/env/terrain';
+import { runSteps } from '../src/render/env/field';
+import type { EnvWindow } from '../src/render/env/field-env';
 import { shadowLobe, vegetationFromTextures } from '../src/render/env/vegetation';
 import { createKibaleMaterials, kibaleLeafLayout, type KibaleMaterialSet } from '../src/render/webgpu/kibale-materials';
-import { EnvHistory, surfaceMaterial, surfaceNormals } from '../src/render/webgpu/tsl-env';
+import { EnvHistory, installSurfaces, surfaceMaterial, surfaceNormals } from '../src/render/webgpu/tsl-env';
 import { prepassOutputs, sceneOutputs } from '../src/render/webgpu/webgpu-post';
 import { createShaderBuilder, interStage, stageBindings } from './helpers/wgsl-build';
 
@@ -105,6 +107,36 @@ test('a one-layer array cannot stand in for either 2D leaf texture', () => {
   assert.equal(read(),complete);
   ac.value = null;
   assert.equal(read().leaves,undefined);
+});
+
+test('the UV-less nurse log and rock use their own woodstone layers and recover on a window rebind', t => {
+  const { owner, u, map, history, builder, scene, camera } = fixture();
+  t.after(() => owner.dispose());
+  const group = new T.Group();
+  const win = { owner, terrain: { group }, vegetation: { group: new T.Group() } } as EnvWindow;
+  for (const log of [true,false]) {
+    const src = owner.own(new T.MeshStandardMaterial({vertexColors:log, map:log ? map() : null, normalMap:log ? map() : null}));
+    patchMaterial(src,u,{log,stone:!log,moss:.3,wet:1,fade:'wood',cloud:true,forestAO:true});
+    const geo = owner.own(log ? brokenLogGeometry(127) : createRockGeometry(48));
+    geo.setAttribute('aObj',new T.InstancedBufferAttribute(new Float32Array(1),1));
+    const mesh = new T.InstancedMesh(geo,src,1);
+    mesh.setColorAt(0,new T.Color());
+    group.add(mesh);
+  }
+  const array = () => owner.own(new T.CompressedArrayTexture([],512,512,4,T.RGBA_BPTC_Format));
+  const wood = { ah:array(), nr:array() };
+  wood.ah.colorSpace = T.SRGBColorSpace;
+  for (const set of [{generation:0},{generation:1,wood},{generation:2}]) {
+    runSteps(installSurfaces(win,u,history,undefined,set));
+    for (const [i,obj] of group.children.entries()) {
+      const mesh = obj as T.InstancedMesh;
+      const {fragment,vertex} = builder.build(mesh,scene,camera);
+      assert.doesNotMatch(vertex,/\buv\s*:/);
+      assert.match(fragment,/discard/);
+      const samples = fragment.split('\n').filter(s => s.includes('textureSampleGrad(') && s.includes(', '+(i+2)+', '));
+      assert.equal(samples.length,set.wood ? 6 : 0);
+    }
+  }
 });
 
 test('the production plant UVs reach the correct 4 by 2 cell including shared cell edges and cropped sprays', t => {
