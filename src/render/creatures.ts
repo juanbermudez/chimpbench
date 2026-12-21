@@ -124,6 +124,7 @@ export interface CreatureContext {
   groundHeight(x: number, z: number): number;
   plantedHeight?(x: number, z: number): number;
   groundedGait?: boolean;
+  heroFamily?: string | null;
   treeAnchor(treeId: number, out: THREE.Vector3): boolean;          // rendered crown point for nests and climbing
   /** Optional: a point on top of a crown branch (seed picks one per animal). Falls back to treeAnchor. */
   branchAnchor?(treeId: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean;
@@ -852,7 +853,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         heroUnavailable(error instanceof Error ? error.message : String(error));
         return false;
       }
-    }, heroUnavailable, previewAdult ? 'adult-male' : null);
+    }, heroUnavailable, previewAdult ? 'adult-male' : ctx.heroFamily);
   } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
     void loadHeroChimpAsset({ onFail: heroUnavailable }).then(g => {
       if (!g) return;

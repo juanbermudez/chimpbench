@@ -170,6 +170,7 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   const creatureContext = { scene, world, container, assets,
     groundHeight: (x: number, z: number) => terrain.walkable(x, z),
     plantedHeight: (x: number, z: number) => terrain.plantedHeight(x, z),
+    heroFamily: null,
     treeAnchor: (id: number, out: THREE.Vector3) => vegetation.treeAnchor(id, out),
     branchAnchor: (id: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3) =>
       vegetation.branchAnchor(id, seed, out, outAxisRadius, outCenter),

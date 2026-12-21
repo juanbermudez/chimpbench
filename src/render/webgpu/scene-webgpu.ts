@@ -236,7 +236,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     if (stub) { scene.fog = stub.fog; scene.add(...stub.objects); }
 
     const groundHeight = (x: number, z: number) => win.terrain.walkable(x, z);
-    const creatures = owner.own(createCreatures({ scene, world, container: host, groundHeight, assets,
+    const creatures = owner.own(createCreatures({ scene, world, container: host, groundHeight, assets, heroFamily: null,
       groundedGait: envKind === 'real', plantedHeight: (x,z) => win.terrain.plantedHeight(x,z),
       treeAnchor: (...a) => win.vegetation.treeAnchor(...a),
       branchAnchor: (...a) => win.vegetation.branchAnchor(...a),
