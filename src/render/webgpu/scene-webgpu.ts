@@ -343,8 +343,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     let selected: number | null = opts.focusId ?? null, cut = true, disposed = false;
     let width = 1, height = 1, sizes = outputSizes(1, 1, 1, 1), sizeDirty = true;
     const debug = { autoQuality: false, frameCap: true };
+    const pacedPosts = { count: 0, lastSerial: -1 };
     // The HUD writes this switch directly, even while the device request is pending.
-    const handle = { scene, rig, debug };
+    const handle = { scene, rig, debug, pacedPosts };
     Object.assign(canvas, { __env: handle });
     function recover(error: unknown) {
       if (disposed) return;
@@ -914,7 +915,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       renderer.info.reset();
       if (hidden) arrival.reveal();
       // 2 to 5: compute, shadows, lighting, resolve.
-      if (present(reset, PACED, !hidden, !hidden)) arrival.shown();
+      if (present(reset, PACED, !hidden, !hidden)) {
+        pacedPosts.count++;
+        pacedPosts.lastSerial = serial;
+        arrival.shown();
+      }
       if (hidden) arrival.revealed(performance.now() - now, device!.queue.onSubmittedWorkDone());
       assetPump.presented();
       updateFootprint();
