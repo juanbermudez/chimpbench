@@ -8,46 +8,70 @@ import type { Chimp } from '../src/types';
 
 const g = (): GaitSolve => ({ f: 0, stride: 0, regime: Regime.natural });
 
-test('grounded stand and walk keep each loaded knuckle and sole on the support plane through weight transfer', () => {
+test('grounded gait keeps loaded knuckles and soles on the same patch of ground through weight transfer', () => {
   const morph = createMorph(), pose = createPose(), fk = createFK(), w = new Pw().bind(pose);
   computeMorph({ age: 24, sex: 'male' } as Chimp, morph);
-  const walk = solveGait(GAITS.walk, 0.8, Regime.natural, g());
   const ctx: PoseCtx = {
-    t: 0, time: 0, phase: 0, speedU: 0.8, freq: walk.f, stride: walk.stride, lp: 0.6, lapse: 0, settle: 0,
+    t: 0, time: 0, phase: 0, speedU: 0, freq: 0, stride: 0, lp: 0.6, lapse: 0, settle: 0,
     seed: 0.3, stage: 'adult', male: true, age: 24, injury: 0, mood: 'calm', energy: 1, vocal: null,
     hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0,
     pb: new Float32Array(15), hasBones: false, pairT: 0, side: 1,
   };
   const point = new Float32Array(3);
   const digits = [B.fingL2, B.fingR2, B.toeL, B.toeR];
-  function sample(clip: string, phase: number, groundedGait: boolean) {
-    CLIPS[clip](w.reset(), { ...ctx, phase, groundedGait });
+  function sample(clip: string, cycles: number, groundedGait: boolean) {
+    CLIPS[clip](w.reset(), { ...ctx, phase: cycles % 1, groundedGait });
     solveFK(pose, morph, fk);
     const ground = lowestPoint(fk, morph);
+    const travel = cycles * ctx.stride * morph.size;
     return digits.map((bone, l) => {
       // The same underside probes the renderer uses for its whole-body ground snap.
       bonePoint(fk, morph, bone, 0, l < 2 ? 0 : -0.01, l < 2 ? 0 : 0.06, point);
-      return point[1] - (l < 2 ? 0.016 : 0.012) * morph.size - ground;
+      return { x: point[0], y: point[1] - (l < 2 ? 0.016 : 0.012) * morph.size - ground, z: point[2] + travel };
     });
   }
-  assert.ok(sample('stand', 0, false)[2] > 0.04, 'the original adult stance leaves the hind foot above the floor');
-  for (const gap of sample('stand', 0, true)) assert.ok(Math.abs(gap) <= 0.001, `standing gap ${gap} m`);
-  for (let i = 0; i < 200; i++) {
-    const phase = i / 200;
-    sample('walk', phase, false);
-    const contacts = pose.v.slice(PI.contact, PI.contact + 4);
-    const gaps = sample('walk', phase, true);
-    assert.deepEqual(pose.v.slice(PI.contact, PI.contact + 4), contacts);
-    for (let l = 0; l < 4; l++) {
-      if (contacts[l]) assert.ok(Math.abs(gaps[l]) <= 0.001, `phase ${phase}, limb ${l}, gap ${gaps[l]} m`);
+  assert.ok(sample('stand', 0, false)[2].y > 0.04, 'the original adult stance leaves the hind foot above the floor');
+  for (const p of sample('stand', 0, true)) assert.ok(Math.abs(p.y) <= 0.001, `standing gap ${p.y} m`);
+  for (const [clip, age, speed] of [['walk', 24, 0.8], ['walk', 24, 1.8], ['walk', 7, 1.8], ['sneak', 24, 0.9]] as const) {
+    computeMorph({ age, sex: 'male' } as Chimp, morph);
+    const gait = solveGait(GAITS[clip], speed, Regime.natural, g(), morph.len[B.thighL]);
+    ctx.speedU = speed; ctx.stride = gait.stride; ctx.freq = gait.f;
+    ctx.age = age; ctx.stage = age === 7 ? 'juvenile' : 'adult';
+    const planted = new Map<number, { x: number; y: number; z: number }>();
+    // Two cycles cover stances that straddle the phase wrap. No world locks to hide a sliding target.
+    for (let i = 0; i < 400; i++) {
+      const cycles = i / 200;
+      CLIPS[clip](w.reset(), { ...ctx, phase: cycles % 1 });
+      const contacts = pose.v.slice(PI.contact, PI.contact + 4);
+      const points = sample(clip, cycles, true);
+      assert.deepEqual(pose.v.slice(PI.contact, PI.contact + 4), contacts);
+      for (const [l, p] of points.entries()) {
+        if (!contacts[l]) { planted.delete(l); continue; }
+        const start = planted.get(l) ?? p;
+        planted.set(l, start);
+        const drift = Math.hypot(p.x - start.x, p.y - start.y, p.z - start.z);
+        assert.ok(Math.abs(p.y) <= 0.001 && drift <= 0.001, `${clip} age ${age}, speed ${speed}, cycle ${cycles}, limb ${l}, gap ${p.y}, drift ${drift} m`);
+      }
+    }
+    const duty = GAITS[clip].duty;
+    for (const [l, offset] of [ctx.lp, (ctx.lp + 0.5) % 1, 0, 0.5].entries()) {
+      const phase = offset + duty + 0.25 * (1 - duty);
+      const gap = sample(clip, phase, true)[l].y;
+      assert.equal(pose.v[PI.contact + l], 0);
+      assert.ok(gap >= 0.015, `limb ${l} clears the floor by ${gap} m at quarter swing`);
+      ctx.settle = 0.91;
+      const stopped = sample(clip, phase, true)[l].y;
+      assert.equal(pose.v[PI.contact + l], 1);
+      assert.ok(Math.abs(stopped) <= 0.001, `limb ${l} stopped with a gap of ${stopped} m`);
+      ctx.settle = 0;
     }
   }
-  const duty = GAITS.walk.duty;
-  for (const [l, offset] of [ctx.lp, (ctx.lp + 0.5) % 1, 0, 0.5].entries()) {
-    const phase = (offset + duty + 0.25 * (1 - duty)) % 1;
-    const gap = sample('walk', phase, true)[l];
-    assert.equal(pose.v[PI.contact + l], 0);
-    assert.ok(gap >= 0.015, `limb ${l} clears the floor by ${gap} m at quarter swing`);
+  ctx.inTree = true;
+  for (const clip of ['stand', 'walk', 'sneak', 'clamber']) {
+    CLIPS[clip](w.reset(), ctx);
+    const original = pose.v.slice();
+    CLIPS[clip](w.reset(), { ...ctx, groundedGait: true });
+    assert.deepEqual(pose.v, original, `${clip} in a tree keeps its branch pose`);
   }
 });
 
