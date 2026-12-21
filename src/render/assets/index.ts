@@ -96,9 +96,10 @@ export function heroV2Entry(assets: ArtAssetManager, family?: string): AssetEntr
  * The version 2 family file is tried first: the one of `family` when a family is given (by its exact id, so a file
  * that only a deferred list names is found too), else the one heroV2Entry picks. One close-up model is held at a
  * time. The version 1 file is requested only when there is no version 2 file, it failed to load, or `accept` turned
- * it down. `fail` hears the last reason when no model can be had. Returns a function that stops listening.
+ * it down. Pass null to request the legacy model directly. `fail` hears the last reason when no model can be had.
+ * Returns a function that stops listening.
  */
-export function requestHero(assets: ArtAssetManager, priority: number, accept: (value: unknown, id: string) => boolean, fail: (reason: string) => void, family?: string): () => void {
+export function requestHero(assets: ArtAssetManager, priority: number, accept: (value: unknown, id: string) => boolean, fail: (reason: string) => void, family?: string | null): () => void {
   const stops: (() => void)[] = [];
   let stopped = false;
   function legacy(why: string) {
@@ -109,6 +110,7 @@ export function requestHero(assets: ArtAssetManager, priority: number, accept: (
   }
   stops.push(assets.onManifest(() => {
     if (stopped) return;
+    if (family === null) { legacy(''); return; }
     const id = family !== undefined ? heroV2Id(family) : heroV2Entry(assets)?.id;
     if (!id) { legacy(''); return; }
     let fellBack = false;

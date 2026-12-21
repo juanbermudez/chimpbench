@@ -852,7 +852,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         heroUnavailable(error instanceof Error ? error.message : String(error));
         return false;
       }
-    }, heroUnavailable, previewAdult ? 'adult-male' : undefined);
+    }, heroUnavailable, previewAdult ? 'adult-male' : null);
   } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
     void loadHeroChimpAsset({ onFail: heroUnavailable }).then(g => {
       if (!g) return;

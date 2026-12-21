@@ -1067,13 +1067,13 @@ test('a multi-layer asset cannot supply a single-layer sampler', async () => {
   }
 });
 
-test('the published manifest has no close-up family file yet: the version 1 model is asked for, by its published URL', async () => {
+test('the published adult preview stays deferred when the default look requests the legacy hero', async () => {
   const s = await published(ALL);
-  assert.equal(heroV2Entry(s.assets), null, 'no chimp/<family>/lod3 entry is published');
+  assert.equal(heroV2Entry(s.assets, 'adult-male')?.tier, 2);
   const got: string[] = [];
-  requestHero(s.assets, 1, (_value, id) => { got.push(id); return true; }, reason => got.push(`failed: ${reason}`));
+  requestHero(s.assets, 1, (_value, id) => { got.push(id); return true; }, reason => got.push(`failed: ${reason}`), null);
   s.assets.pump(1);
-  assert.deepEqual(s.loads.map(l => l.url), [assetUrls[LEGACY_HERO_ID]], 'one request: no family file, and no deferred list is read for one');
+  assert.deepEqual(s.loads.map(l => l.url), [assetUrls[LEGACY_HERO_ID]]);
   await s.serve(assetUrls[LEGACY_HERO_ID], onDisk(assetUrls[LEGACY_HERO_ID])); s.assets.pump(1); await s.decoded({ gpu: 1 }); s.assets.pump(1);
   assert.deepEqual(got, [LEGACY_HERO_ID]);
   assert.equal(s.assets.stats().loadedBytes, readFileSync(new URL(assetUrls.manifest)).byteLength + s.assets.entry(LEGACY_HERO_ID)!.bytes);
