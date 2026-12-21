@@ -285,7 +285,11 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
         If(params.fract().greaterThan(0),()=>{ amount.assign(amount.max(mist)); });
         return amount.clamp();
       })();
-      return vec4(uniform(rig.fogColor).mul(a),a);
+      // At survey scale camera depth spans kilometres across the map. Fade the
+      // ground-level air with the overview blend and let its world-space rim
+      // handle the transition to the background.
+      const air = a.mul(scalar(u.uOverviewWeight).oneMinus());
+      return vec4(uniform(rig.fogColor).mul(air),air);
     },
   };
 }
