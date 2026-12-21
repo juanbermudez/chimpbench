@@ -243,16 +243,27 @@ export function shadowRings(kind: CulledKind, culler: Culler, proxy: THREE.Buffe
   }};
 }
 
-/** An arching fern frond along +z with UVs in atlas cell 2 (rachis along v). */
-function frondGeometry(): THREE.BufferGeometry {
-  const seg = 7; const positions: number[] = []; const uvs: number[] = []; const index: number[] = [];
-  for (let i = 0; i <= seg; i++) {
-    const t = i / seg;
-    const y = Math.sin(t * Math.PI * 0.75) * 0.42 - t * t * 0.12;
-    const w = 0.24 * (0.4 + Math.sin(t * Math.PI) * 0.7);
-    positions.push(-w, y + w * 0.25, t, w, y + w * 0.25, t);
-    uvs.push(0.0, t * 0.5, 0.5, t * 0.5);
-    if (i > 0) { const k = i * 2; index.push(k - 2, k - 1, k, k - 1, k + 1, k); }
+/** Each section gives the rachis x, height, reach and half-width. The two wings twist around atlas cell 2's midline. */
+function frondGeometry(form: 'arching' | 'upright'): THREE.BufferGeometry {
+  const sections = form === 'arching' ? [
+    [0, -0.07, 0, 0.055], [0, 0.24, 0.16, 0.19], [0, 0.47, 0.39, 0.26],
+    [0.02, 0.53, 0.61, 0.225], [0.075, 0.44, 0.83, 0.17], [0.09, 0.18, 1, 0.075],
+  ] : [
+    [0, -0.07, 0, 0.04], [0.01, 0.3, 0.1, 0.145], [0.02, 0.55, 0.25, 0.19],
+    [0, 0.68, 0.46, 0.17], [-0.08, 0.66, 0.68, 0.115], [-0.15, 0.46, 0.79, 0.05],
+  ];
+  const positions: number[] = [], uvs: number[] = [], index: number[] = [];
+  for (const [i, [x, y, z, width]] of sections.entries()) {
+    const t = i / (sections.length - 1);
+    for (let side = -1; side <= 1; side++) {
+      const fold = t * width * (0.65 + side * (0.5 - t));
+      positions.push(x + side * width, side ? y - fold : y, z);
+      uvs.push((side + 1) * 0.25, t * 0.5);
+      if (i && side < 1) {
+        const k = i * 3 + side + 1;
+        index.push(k - 3, k, k - 2, k - 2, k, k + 1);
+      }
+    }
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -820,7 +831,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   twigGeometry.translate(0, 0.5, 0);
   const crownGeometries = [owner.own(clumpGeometry(0, seed + 1)), owner.own(clumpGeometry(1, seed + 2, 5, shootHull(atlas)))];
   const shrubGeometry = owner.own(clumpGeometry(1, seed + 5, 4));
-  const frond = owner.own(frondGeometry());
+  const frond = owner.own(frondGeometry('arching'));
   const herb = owner.own(herbGeometry());
   const fruitGeo = owner.own(fruitGeometry());
   const litterGeo = owner.own(litterQuad());
@@ -847,7 +858,7 @@ function createNearField(kit: VegetationKit, random: () => number, owner: Owner)
   // Near-field understory: a camera-following tile of herbs and fern clumps for perspective views only.
   const meshes: THREE.InstancedMesh[] = [];
   for (const [geometry, count, scaleMin, scaleMax] of [[kit.herb, 5200, 0.25, 0.75], [kit.frond, 4200, 0.35, 0.8]] as const) {
-    const geo = owner.own(geometry.clone());
+    const geo = owner.own(geometry === kit.frond ? frondGeometry('upright') : geometry.clone());
     const seeds = new Float32Array(count * 4);
     const mesh = new THREE.InstancedMesh(geo, kit.nearMaterial, count);
     for (let i = 0; i < count; i++) {

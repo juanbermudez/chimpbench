@@ -61,3 +61,31 @@ test('seed 48 fig has distinct buttresses at hand height and keeps its perch', t
   assert.ok(Math.max(...peaks) - Math.min(...peaks) > 0.05, 'unequal projections');
   assert.ok(Math.max(...radii) - Math.min(...radii) > 0.24, 'deep channels between roots');
 });
+
+test('clumped and near ferns have rooted, folded blades with different arches and curled tips', t => {
+  const { owner, kit, vegetation } = patch();
+  t.after(() => owner.dispose());
+  const near = vegetation.group.children.find(m => m.name === 'near-understory'
+    && (m as T.InstancedMesh).count === 4200) as T.InstancedMesh;
+  const arches = [kit.frond, near.geometry].map(g => {
+    const uv = g.getAttribute('uv'), p = g.getAttribute('position');
+    const spine: T.Vector3[] = [];
+    let folds = 0;
+    for (let i = 0; i < p.count; i++) {
+      if (uv.getX(i) !== 0.25) continue;
+      const centre = new T.Vector3().fromBufferAttribute(p, i);
+      spine.push(centre);
+      const edges = [];
+      for (let j = 0; j < p.count; j++) {
+        if (i !== j && uv.getY(j) === uv.getY(i)) edges.push(p.getY(j));
+      }
+      if (edges.length === 2 && centre.y - (edges[0] + edges[1]) / 2 > 0.03) folds++;
+    }
+    assert.ok(folds >= 2, 'midrib rises above both wings');
+    assert.ok(spine[0].y < 0 && spine[0].x === 0 && spine[0].z === 0, 'stem starts below the soil');
+    const apex = Math.max(...spine.map(p => p.y)), tip = spine.at(-1)!;
+    assert.ok(apex - tip.y > 0.15 && Math.abs(tip.x) > 0.06, 'drooping tip bends off axis');
+    return apex;
+  });
+  assert.ok(Math.abs(arches[0] - arches[1]) > 0.1);
+});
