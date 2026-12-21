@@ -37,6 +37,7 @@ export const POOL_BANK_M = 3;
 export interface TrailSegment { ax: number; az: number; bx: number; bz: number; width: number; seed: number }
 
 export interface Terrain extends GroundQueries {
+  plantedHeight(x: number, z: number): number;
   rainAtlas?: THREE.DataTexture;
   waterSlopes?: THREE.DataTexture;
   surfaceAt?(x: number, z: number, out: THREE.Vector3): boolean;
@@ -1185,6 +1186,8 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
 
   const surfaceAt = groundSurface(groundGeometry.getAttribute('position'), field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz);
   const sample = new THREE.Vector3();
+  const planted: ContactSurface = { y: 0, solidY: 0, nx: 0, ny: 1, nz: 0, kind: 0, objectId: -1, waterY: -Infinity };
+  const plantedHeight = (x: number, z: number) => contactSurface(x, z, planted) ? planted.y : walkable(x, z);
   function contactSurface(x: number, z: number, out: ContactSurface): boolean {
     if (!surfaceAt(x, z, sample)) {
       out.y = out.solidY = out.nx = out.nz = out.kind = 0;
@@ -1237,7 +1240,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
       return 0.025 * uniforms.uWet.value * THREE.MathUtils.smoothstep(dip, 0.02, 0.1) *
         (1 - THREE.MathUtils.smoothstep(1 - puddle.ny, 0.05, 0.15));
     },
-    height, walkable, riverDistance, fordStones, fordArc: crossings.filter(c => c.kind === 'ford').map(c => c.arc),
+    height, walkable, plantedHeight, riverDistance, fordStones, fordArc: crossings.filter(c => c.kind === 'ford').map(c => c.arc),
     pools, poolDistance,
     waterEdge(x, z, out, into) {
       // Stage W14: a pool's edge, toward where (x, z) is from its centre (a drinker the simulation puts inside the pool

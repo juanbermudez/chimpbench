@@ -233,6 +233,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
 
     const groundHeight = (x: number, z: number) => win.terrain.walkable(x, z);
     const creatures = owner.own(createCreatures({ scene, world, container: host, groundHeight, assets,
+      groundedGait: envKind === 'real', plantedHeight: (x,z) => win.terrain.plantedHeight(x,z),
       treeAnchor: (...a) => win.vegetation.treeAnchor(...a),
       branchAnchor: (...a) => win.vegetation.branchAnchor(...a),
       trunkAt: (...a) => win.vegetation.trunkAt(...a),
@@ -756,6 +757,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       ledger.submit(serial);
       passes.finish(serial);
       sentCpu[at] = performance.now() - started;
+      if (kind === PACED && posted) {
+        pacedPosts.count++;
+        pacedPosts.lastSerial = serial;
+      }
       return posted;
     }
     /**
@@ -925,11 +930,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       renderer.info.reset();
       if (hidden) arrival.reveal();
       // 2 to 5: compute, shadows, lighting, resolve.
-      if (present(reset, PACED, !hidden, !hidden)) {
-        pacedPosts.count++;
-        pacedPosts.lastSerial = serial;
-        arrival.shown();
-      }
+      if (present(reset, PACED, !hidden, !hidden)) arrival.shown();
       if (hidden) arrival.revealed(performance.now() - now, device!.queue.onSubmittedWorkDone());
       assetPump.presented();
       updateFootprint();

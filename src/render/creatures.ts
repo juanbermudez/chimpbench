@@ -121,6 +121,8 @@ export function clearEnvRow(data: Float32Array, slot: number) {
 export interface CreatureContext {
   scene: THREE.Scene; world: World; container: HTMLElement;          // container: for the DOM label overlay
   groundHeight(x: number, z: number): number;
+  plantedHeight?(x: number, z: number): number;
+  groundedGait?: boolean;
   treeAnchor(treeId: number, out: THREE.Vector3): boolean;          // rendered crown point for nests and climbing
   /** Optional: a point on top of a crown branch (seed picks one per animal). Falls back to treeAnchor. */
   branchAnchor?(treeId: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean;
@@ -524,7 +526,7 @@ const CONTACT_BASE = [0.13, 0.13, 0.08, 0.08];
 /** Read final FK positions from the same immutable rows used by the camera. The
  * vertical gate also rejects a lifted seat during blends and unreachable IK. */
 export function writeGroundContacts(list: readonly Pick<Anim, 'id' | 'slot' | 'visible' | 'fade' | 'elevated' | 'carry' | 'posture' | 'out' | 'planted' | 'locks' | 'transfer'>[],
-  rows: readonly ReturnType<typeof proxyRow>[], terrain: Pick<CreatureContext, 'groundHeight'>, out: Float32Array, max: number) {
+  rows: readonly ReturnType<typeof proxyRow>[], terrain: Pick<CreatureContext, 'groundHeight' | 'plantedHeight'>, out: Float32Array, max: number) {
   const limit = Math.min(Math.floor(max), Math.floor(out.length / 4));
   let n = 0;
   for (let i = 0; i < list.length && n < limit; i++) {
@@ -537,7 +539,8 @@ export function writeGroundContacts(list: readonly Pick<Anim, 'id' | 'slot' | 'v
           !a.planted || a.locks[limb].state !== 1 || a.transfer.mask & (1 << limb) || a.out.v[PI.contact + limb] <= 0.5) continue;
       const j = seat ? POINT.hips : POINT.handL + limb * 3;
       const x = p[j], z = p[j + 2];
-      const gap = (p[j + 1] - terrain.groundHeight(x, z)) / s - (seat ? 0.13 : CONTACT_BASE[limb]);
+      const height = terrain.plantedHeight?.(x,z) ?? terrain.groundHeight(x,z);
+      const gap = (p[j + 1] - height) / s - (seat ? 0.13 : CONTACT_BASE[limb]);
       const weight = (1 - a.fade) * (1 - smoothstep(0.025, 0.09, Math.abs(gap)));
       if (!(weight > 0)) continue;
       const o = n++ * 4;
@@ -1016,7 +1019,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const pctx: PoseCtx = {
     t: 0, time: 0, phase: 0, speedU: 0, freq: 0, seed: 0, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
     vocal: null, hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.6, lapse: 0,
-    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0, groundedGait: true,
+    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0, groundedGait: ctx.groundedGait,
   };
   const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), Q3 = new THREE.Quaternion(), E = new THREE.Euler();
   const TP = new Float32Array(3), TQ4 = new Float32Array(4);
@@ -2691,7 +2694,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     for (let j = 0; j < 12; j++) t.outgoing[j] = row.points[POINT.handL + j];
     const l = t.lead, i = l * 3;
     contact.fromArray(t.outgoing, i);
-    if (next === 'ground') contact.y = ctx.groundHeight(contact.x, contact.z) + CONTACT_BASE[l] * s;
+    if (next === 'ground') contact.y = (ctx.plantedHeight?.(contact.x, contact.z) ?? ctx.groundHeight(contact.x, contact.z)) + CONTACT_BASE[l] * s;
     else if (next === 'branch') {
       contact.copy(a.branch.top);
       if (!projectBranch(a, l)) { t.mask = 0; return; }
@@ -2870,7 +2873,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const planeY = TVW[1] + a.by;
       // A lowering hand/foot approaches the terrain correction continuously before it plants.
       const groundK = !inGait ? 1 - smoothstep(CONTACT_BASE[l] + 0.03, CONTACT_BASE[l] + 0.16, ty) : 1;
-      const delta = clamp(ctx.groundHeight(W[0], W[2]) - planeY, -0.2 * s, 0.2 * s) * groundK * v[PI.ground];
+      const height = ctx.plantedHeight?.(W[0], W[2]) ?? ctx.groundHeight(W[0], W[2]);
+      const delta = clamp(height - planeY, -0.2 * s, 0.2 * s) * groundK * v[PI.ground];
       W[1] += delta;
       const contact = a.planted && v[PI.contact + l] > 0.5 && ty < CONTACT_BASE[l] + 0.03;
       if (contact && l >= 2) minDelta = Math.min(minDelta, delta);
