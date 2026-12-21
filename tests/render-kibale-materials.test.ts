@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from 'three/webgpu';
-import { createSharedUniforms, Owner } from '../src/render/env/shared';
+import { mrt } from 'three/tsl';
+import { createSharedUniforms, Owner, surfaceOptions } from '../src/render/env/shared';
 import { createGroundMaterial } from '../src/render/env/terrain';
-import { vegetationFromTextures } from '../src/render/env/vegetation';
-import { createKibaleMaterials, type KibaleMaterialSet } from '../src/render/webgpu/kibale-materials';
-import { EnvHistory, surfaceMaterial } from '../src/render/webgpu/tsl-env';
-import { createShaderBuilder, stageBindings } from './helpers/wgsl-build';
+import { shadowLobe, vegetationFromTextures } from '../src/render/env/vegetation';
+import { createKibaleMaterials, kibaleLeafLayout, type KibaleMaterialSet } from '../src/render/webgpu/kibale-materials';
+import { EnvHistory, surfaceMaterial, surfaceNormals } from '../src/render/webgpu/tsl-env';
+import { prepassOutputs, sceneOutputs } from '../src/render/webgpu/webgpu-post';
+import { createShaderBuilder, interStage, stageBindings } from './helpers/wgsl-build';
 
 function source() {
   const arrays = new Map<string, { value: T.DataArrayTexture | null }>();
@@ -57,9 +59,10 @@ function fixture() {
     const m = surfaceMaterial(mesh,src,u,history,owner,undefined,set);
     const shader = builder.build(mesh,scene,camera,m);
     assert.ok(stageBindings(shader.fragment).textures <= 16);
+    assert.ok(interStage(shader.fragment) <= 16);
     return shader.fragment;
   }
-  return { owner, kit, u, map, build };
+  return { owner, kit, u, map, build, builder, scene, camera, history };
 }
 
 test('production ground and bark materials sample exactly two arrays with explicit layer and unwrapped gradients', t => {
@@ -85,5 +88,83 @@ test('production ground and bark materials sample exactly two arrays with explic
     for (let i = 0; i < layers; i++) {
       assert.equal(shader.split('\n').filter(s => s.includes('textureSampleGrad(') && s.includes(', '+i+', ')).length,2);
     }
+  }
+});
+
+test('a one-layer array cannot stand in for either 2D leaf texture', () => {
+  const { read, leaves } = source();
+  const ac = leaves.get('kibale/leaf_1k_ac')!, nt = leaves.get('kibale/leaf_512_nt')!;
+  const empty = read();
+  ac.value = new T.DataTexture();
+  assert.equal(read(),empty);
+  nt.value = new T.DataArrayTexture(null,1,1,1);
+  assert.equal(read(),empty);
+  nt.value = new T.DataTexture();
+  const complete = read();
+  assert.deepEqual(complete.leaves,{ ac: ac.value, nt: nt.value });
+  assert.equal(read(),complete);
+  ac.value = null;
+  assert.equal(read().leaves,undefined);
+});
+
+test('the production plant UVs reach the correct 4 by 2 cell including shared cell edges and cropped sprays', t => {
+  const { owner, kit } = fixture();
+  t.after(() => owner.dispose());
+  const materials = [
+    [kit.crownGeometries[0],kit.leafMaterial,0], [kit.crownGeometries[1],kit.leafMaterial,1],
+    [owner.own(shadowLobe(0,5,.18)),kit.leafMaterial,0], [owner.own(shadowLobe(1,5,.18)),kit.leafMaterial,1],
+    [kit.shrubGeometry,kit.shrubMaterial,2], [kit.frond,kit.plantMaterial,3], [kit.herb,kit.plantMaterial,4],
+    [kit.litterGeo,kit.litterMaterial,7], [kit.rootLitterGeo,kit.rootLitterMaterial,7],
+  ] as const;
+  for (const [geo,material,cell] of materials) {
+    const layout = kibaleLeafLayout(geo,surfaceOptions.get(material)!)!;
+    assert.equal(layout.cell,cell);
+    const uv = geo.getAttribute('uv');
+    const bounds = new T.Box2();
+    for (let i=0; i<uv.count; i++) {
+      const mapped = new T.Vector2(uv.getX(i),uv.getY(i)).multiply(layout.scale).add(layout.offset);
+      bounds.expandByPoint(mapped);
+    }
+    assert.ok(layout.scale.y < 0,'base at the bottom of the top-down file');
+    assert.ok(bounds.min.distanceTo(new T.Vector2((cell%4)/4,Math.floor(cell/4)/2)) < 1e-6);
+    assert.ok(bounds.max.distanceTo(new T.Vector2((cell%4+1)/4,(Math.floor(cell/4)+1)/2)) < 1e-6);
+  }
+  assert.equal(kibaleLeafLayout(kit.trunkGeometry,surfaceOptions.get(kit.barkMaterial)!),undefined);
+});
+
+test('the leaf pair reaches color, motion and depth while shadow casters use just AC at the same cutoff', t => {
+  const { owner, kit, u, history, builder, scene, camera } = fixture();
+  t.after(() => owner.dispose());
+  const ac = owner.own(new T.DataTexture(null,1024,1024)), nt = owner.own(new T.DataTexture(null,512,512));
+  ac.colorSpace = T.SRGBColorSpace;
+  const set = { generation: 1, leaves: {ac,nt} };
+  for (const [geo,src,shadow] of [
+    [kit.crownGeometries[0],kit.leafMaterial,false], [owner.own(shadowLobe(1,5,.18)),kit.leafMaterial,true],
+    [kit.frond,kit.plantMaterial,false], [kit.herb,kit.nearMaterial,false], [kit.litterGeo,kit.litterMaterial,false],
+  ] as const) {
+    const mesh = new T.InstancedMesh(geo,src,1);
+    mesh.userData.shadowOnly = shadow;
+    if (!shadow) mesh.setColorAt(0,new T.Color());
+    geo.setAttribute('aCrown',new T.InstancedBufferAttribute(new Float32Array([0,0,0,1]),4));
+    geo.setAttribute('aObj',new T.InstancedBufferAttribute(new Float32Array(1),1));
+    geo.setAttribute('aSeed',new T.InstancedBufferAttribute(new Float32Array(4),4));
+    const m = surfaceMaterial(mesh,src,u,history,owner,o => mrt({motionDepth:sceneOutputs(o)}),set);
+    assert.equal(m.alphaTest,.5);
+    assert.equal(m.alphaTestNode,null);
+    const { fragment } = builder.build(mesh,scene,camera,m);
+    assert.ok(interStage(fragment) <= 16);
+    assert.ok(stageBindings(fragment).textures <= 16);
+    assert.match(fragment,/discard/);
+    assert.equal(fragment.match(/textureSampleGrad\(/g)?.length,shadow ? 1 : 2);
+    assert.doesNotMatch(fragment,/texture_2d_array/);
+    if (shadow) continue;
+    assert.match(fragment,/0\.55/);
+    const depth = owner.own(new T.MeshBasicNodeMaterial({alphaTest:m.alphaTest,side:m.side}));
+    depth.colorNode = m.colorNode;
+    depth.positionNode = m.positionNode;
+    depth.mrtNode = mrt({motionDepth:prepassOutputs({normalWorld:surfaceNormals.get(m)!,roughness:m.roughnessNode as T.Node<'float'>})});
+    const pre = builder.build(mesh,scene,camera,depth).fragment;
+    assert.match(pre,/discard/);
+    assert.equal(pre.match(/textureSampleGrad\(/g)?.length,2);
   }
 });

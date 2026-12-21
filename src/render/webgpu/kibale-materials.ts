@@ -1,6 +1,7 @@
 import * as T from 'three/webgpu';
-import { dFdx, dFdy, int, mix, positionWorld, texture, vec2, vec4 } from 'three/tsl';
+import { attribute, dFdx, dFdy, int, mix, positionWorld, texture, uv, varying, vec2, vec4 } from 'three/tsl';
 import type { AssetHandle } from '../assets/types';
+import type { PatchOptions } from '../env/shared';
 import type { F, V2, V3 } from './tsl-env';
 
 type ArrayMap = T.DataArrayTexture | T.CompressedArrayTexture;
@@ -80,4 +81,58 @@ export function kibaleNormal(n: V3, coord: V2, rg: V2, strength: F) {
   const z = xy.dot(xy).oneMinus().max(0).sqrt();
   const mapped = t.mul(xy.x).add(b.mul(handed).mul(xy.y)).add(n.mul(z));
   return mix(n,mapped,strength.mul(handed.abs())).normalize();
+}
+
+// One source cell per geometry, including shadow lobes. UVs at .5 belong to both adjacent
+// cells, so choose the source once for the mesh, never by flooring a vertex or fragment.
+export function kibaleLeafLayout(geometry: T.BufferGeometry, o: PatchOptions) {
+  if (!o.foliage && !o.a2c) return;
+  const attr = geometry.getAttribute('uv');
+  if (!attr?.count) return;
+  const bounds = new T.Box2(), point = new T.Vector2();
+  for (let i=0; i<attr.count; i++) bounds.expandByPoint(point.set(attr.getX(i),attr.getY(i)));
+  const column = bounds.max.x <= .5 ? 0 : 1;
+  let cell: number;
+  if (o.wind === 'crown') {
+    cell = o.keep ? 2 : column; // ficus, mimusops, secondary shrub
+    // A trimmed shoot hull still uses a full half-cell of the old atlas.
+    bounds.min.set(column*.5,.5);
+    bounds.max.set(column*.5+.5,1);
+  } else if (o.plantProfile) {
+    cell = column === 0 ? 3 : 4; // fern, or the first of the three broad plant variants
+  } else {
+    cell = 7; // Both litter batches use a cropped spray, not a full source cell.
+  }
+  const size = bounds.getSize(new T.Vector2());
+  if (!size.x || !size.y) return;
+  const scale = new T.Vector2(.25/size.x,-.5/size.y);
+  const offset = new T.Vector2((cell%4)*.25,Math.floor(cell/4)*.5+.5).sub(bounds.min.multiply(scale));
+  return { cell, scale, offset };
+}
+
+export function kibaleLeaf(maps: NonNullable<KibaleMaterialSet['leaves']>, geometry: T.BufferGeometry,
+                           o: PatchOptions, center: V3) {
+  const layout = kibaleLeafLayout(geometry,o);
+  if (!layout) return;
+  const { cell, scale, offset } = layout;
+  let shift: V2 = vec2(0);
+  if (cell === 4) {
+    // Keep all three blades of a tuft together through wind, tile wraps and instance repacking.
+    const seed = o.nearField ? attribute('aSeed','vec4').w : center.xz.dot(vec2(.7548777,.5698403)).fract();
+    shift = vec2(seed.mul(3).floor().min(2).mul(.25),0);
+  }
+  const coord = varying(uv().mul(vec2(scale)).add(vec2(offset)).add(shift));
+  const origin = varying(vec2((cell%4)*.25,Math.floor(cell/4)*.5).add(shift));
+  const dx = dFdx(coord), dy = dFdy(coord);
+  // The bake preserves coverage down to eight texels across a cell. Keep trilinear footprints
+  // inside the cell on both the native pyramid and the smaller WebP fallback.
+  const footprint = dx.length().max(dy.length());
+  const limit = footprint.mul(32).max(1);
+  const tap = (map: T.Texture) => {
+    const width = (map.image as {width: number}).width;
+    const guard = footprint.max(1/width).min(1/32);
+    const q = coord.max(origin.add(guard)).min(origin.add(vec2(.25,.5)).sub(guard));
+    return texture(map,q).grad(dx.div(limit),dy.div(limit));
+  };
+  return { coord, ac: tap(maps.ac), nt: tap(maps.nt) };
 }

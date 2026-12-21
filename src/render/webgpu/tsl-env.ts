@@ -15,7 +15,7 @@ import { runSteps } from '../env/field';
 import { casterSources } from '../env/cells';
 import type { EnvWindow } from '../env/field-env';
 import { canopyNodes } from './tsl-overview';
-import { blendLayer, kibaleLayer, kibaleNormal, type KibaleMaterialSet } from './kibale-materials';
+import { blendLayer, kibaleLayer, kibaleLeaf, kibaleNormal, type KibaleMaterialSet } from './kibale-materials';
 
 export type V3 = T.Node<'vec3'>;
 export type V2 = T.Node<'vec2'>;
@@ -569,15 +569,18 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     alphaTest: src.alphaTest, opacity: src.opacity,
   }));
   const v = positions(mesh,u,history,o,shadow), sweep = sweepDescriptor(mesh.geometry);
+  const leaf = kibale?.leaves && src.map && kibaleLeaf(kibale.leaves,mesh.geometry,o,v.localCenter);
   // Median of GL's four alpha-to-coverage thresholds (k-phase)/4.
   // Use the full phase range for a single-sample shadow caster.
   const crownCard = o.wind === 'crown' && !!src.map;
-  const phase = crownCard ? varying(attribute('normal','vec3').dot(vec3(2.3,5.1,7.7))
+  const phase = crownCard && !leaf ? varying(attribute('normal','vec3').dot(vec3(2.3,5.1,7.7))
     .add(v.localCenter.dot(vec3(.37,.57,.81))).fract()).setInterpolation('flat') : null;
   m.positionNode = v.position;
   if (shadow) {
     // r186 copies alphaTest but not alphaTestNode into the depth override.
-    if (phase && src.map) {
+    if (leaf) {
+      m.colorNode = vec4(0,0,0,leaf.ac.a);
+    } else if (phase && src.map) {
       m.colorNode = vec4(0,0,0,texture(src.map,uv()).a.add(phase).greaterThanEqual(1).select(1,0));
       m.alphaTest = .5;
     } else if (src.alphaTest && src.map) m.map = src.map;
@@ -590,7 +593,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const sky = smoothstep(2,17,altitude).oneMinus()
     .mul(gd.b.mul(1.1).add(.25).clamp(0,.85)).oneMinus();
   let n: V3 = sweep ? modelWorldMatrix.mul(vec4(v.decodedNormal,0)).xyz.normalize() : normalWorldGeometry;
-  let coord: V2 = sweep ? v.decodedUV : uv();
+  let coord: V2 = sweep ? v.decodedUV : leaf?.coord ?? uv();
   const wood = o.bark ? kibale?.wood : undefined;
   if (wood && sweep) coord = vec2(coord.x,coord.y.div(.32));
   if (!sweep && o.bark && mesh.geometry.hasAttribute('aBarkUv')) {
@@ -605,7 +608,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const pale = instanced.instanceColor ? smoothstep(.76,.92,instanceColor.g).mul(sky) : float(0);
   const grain = wood && blendLayer(kibaleLayer(wood,'fissured',coord,wet),kibaleLayer(wood,'pale',coord,wet),pale);
   // Prefilter the sub-pixel patterns at the reconstruction footprint.
-  const tex = grain ? vec4(grain.ah.rgb,1) : src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
+  const tex = leaf ? leaf.ac : grain ? vec4(grain.ah.rgb,1) : src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
     : texture(src.map,coord).bias(float(phase ? .75 : o.bark ? 1.25 : .5))) : vec4(1);
   const base = tex.rgb.mul(uniform(src.color ?? new T.Color()));
   // r186 setupDiffuseColor multiplies colorNode by vertexColor and instanceColor
@@ -614,6 +617,8 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const tintFirst = !o.litter && !o.overview && o.ring === undefined &&
     ((src.vertexColors && mesh.geometry.hasAttribute('color')) || (instanced.isInstancedMesh && !!instanced.instanceColor));
   let color: V3 = tintFirst ? diffuseColor.rgb : base;
+  // AC already carries the species albedo. Keep the clump tint as a variation.
+  if (leaf && tintFirst) color = mix(base,color,.3);
   let rough: F = float(src.roughness ?? .9).mul(wet.mul(-.52).add(1));
   // One depth sample selects a whole clump. In perspective bias the
   // median toward the interior by 1/5 sample to leave pinholes open.
@@ -624,7 +629,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   let macroNormal = n;
   let leafLight: V3 = vec3(0);
   let glow: V3 = vec3(0), opacity: F = tex.a, ao: F = float(1);
-  if (src.map && !phase && (o.a2c || o.foliage)) {
+  if (src.map && !leaf && !phase && (o.a2c || o.foliage)) {
     const st = coord.mul((src.map.image as { width: number } | null)?.width ?? 1);
     const x = dFdx(st), y = dFdy(st);
     opacity = opacity.mul(x.dot(x).max(y.dot(y)).max(1).log2().mul(.11).add(1));
@@ -714,19 +719,29 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         const fruit = tint.rgb.mul(color.dot(luma).max(0).div(tint.rgb.dot(luma).max(.02)).sqrt());
         color = mix(color,fruit,tint.a.greaterThan(.001).select(tint.a,float(0)));
       }
+    }
+    if (leaf) {
+      const strength = smoothstep(12,15,p.distance(cameraPosition)).oneMinus().mul(scalar(u.uLeafGain));
+      n = kibaleNormal(n,coord,leaf.nt.rg,strength);
+      rough = leaf.nt.a.mul(wet.mul(-.35).add(1));
+    }
+    if (o.foliage || (leaf && o.plantProfile)) {
       const light = uniform(u.uKeyDir.value), view = cameraPosition.sub(p).normalize();
       const perspective = uniform(u.uKeepView.value).w.oneMinus();
       const gain = smoothstep(12,15,p.distance(cameraPosition)).oneMinus().mul(perspective).mul(scalar(u.uLeafGain));
-      const detail = o.leafDetail ? texture(o.leafDetail,coord) : vec4(.5,.5,.5,0);
-      const dx = dFdx(coord), dy = dFdy(coord), det = dx.x.mul(dy.y).sub(dx.y.mul(dy.x));
-      const axis = dFdx(p).mul(dy.y).sub(dFdy(p).mul(dx.y)).mul(det.sign());
-      const tangent = axis.sub(n.mul(n.dot(axis)));
-      const t = tangent.div(tangent.length().max(1e-6));
-      const b = n.cross(t), handed = b.dot(dFdy(p).mul(dx.x).sub(dFdx(p).mul(dy.x))).mul(det.sign()).sign();
-      const blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1,0));
-      const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1,1);
-      n = n.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
-      rough = rough.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
+      const detail = leaf ? leaf.nt : o.leafDetail ? texture(o.leafDetail,coord) : vec4(.5,.5,.5,0);
+      let blend: F = gain;
+      if (!leaf) {
+        const dx = dFdx(coord), dy = dFdy(coord), det = dx.x.mul(dy.y).sub(dx.y.mul(dy.x));
+        const axis = dFdx(p).mul(dy.y).sub(dFdy(p).mul(dx.y)).mul(det.sign());
+        const tangent = axis.sub(n.mul(n.dot(axis)));
+        const t = tangent.div(tangent.length().max(1e-6));
+        const b = n.cross(t), handed = b.dot(dFdy(p).mul(dx.x).sub(dFdx(p).mul(dy.x))).mul(det.sign()).sign();
+        blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1,0));
+        const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1,1);
+        n = n.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
+        rough = rough.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
+      }
       const wrap = light.dot(n).mul(.5).add(.5).clamp().mul(.12);
       const back = light.dot(view).negate().max(0).pow(3).mul(.9);
       const thin = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
@@ -781,7 +796,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       l.directDiffuse.mulAssign(cloud);
       l.directSpecular.mulAssign(cloud);
     }
-    if (o.foliage) {
+    if (o.foliage || (leaf && o.plantProfile)) {
       l.indirectDiffuse.mulAssign(shell);
       l.directDiffuse.mulAssign(shell.mul(.45).add(.55));
       // Emissive is evaluated before the shadow receiver in r186. Accumulate
