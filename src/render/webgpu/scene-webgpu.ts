@@ -139,6 +139,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const assets = owner.own(createDefaultAssets(gpuRef, compression, ledger));
     const assetPump = createAssetPump(assets);
     const useKibale = envKind === 'real' && flags.get('kibale') !== '0';
+    const closeHeroPreview = envKind === 'real' && flags.get('hero') === 'adult-male';
     const kibale = useKibale ? createKibaleMaterials(
       id => requestArray(assets, compression, id, 20),
       id => requestSingleLayerTexture(assets, compression, id, 20),
@@ -1139,7 +1140,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       setSmoothMode(on) { smooth = on; resize(); },
       setFrameCap(on) { debug.frameCap = on; },
       getFrameCap: () => debug.frameCap,
-      focusChimp(id) { if (first) rig.focusChimp(id); else rig.follow(id, true); cut = true; },
+      focusChimp(id) {
+        if (first) rig.focusChimp(id);
+        else if (!closeHeroPreview || rig.mode !== 'close' || !rig.followClose(id)) rig.follow(id, true);
+        cut = true;
+      },
       followChimp(id) { rig.follow(id); },
       panTo(x, z) { rig.panTo(x, z); },
       resetCamera() { rig.reset(); cut = true; },
