@@ -19,7 +19,7 @@
 // submitFrame.
 import * as T from 'three/webgpu';
 import { mrt } from 'three/tsl';
-import type { CameraFootprint, RenderFrame, Scene, createScene } from '../../scene';
+import type { CameraFootprint, CaptureFrame, PinCaptureCamera, RenderFrame, Scene, createScene } from '../../scene';
 import type { Quality } from '../../types';
 import { zoomFromFrameHeight } from '../../audio/mix';
 import { perfEnd, perfNow } from '../../perf';
@@ -27,6 +27,7 @@ import { createDefaultAssets, requestArray, requestSingleLayerTexture, type Comp
 import { createKibaleMaterials } from './kibale-materials';
 import { createCreatures, type CreatureFrame } from '../creatures';
 import { createCameraRig } from '../env/camera';
+import { POINT } from '../env/camera-rules';
 import { createCuller } from '../env/cells';
 import { FIELD_START_ORBIT, FIELD_START_PITCH, FIELD_START_ZOOM, partyFocus, runSteps, windowCentre } from '../env/field';
 import { createFieldEnv, type EnvWindow } from '../env/field-env';
@@ -777,7 +778,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // The real passes call this once for it; cascades drawn here come with a later wave.
     function drawCasters() {}
 
-    function update(frame: RenderFrame) {
+    function update(frame: RenderFrame, shot?: CaptureFrame, pin?: PinCaptureCamera) {
       selected = frame.selectedId;
       // While the device request is pending, keep stepping the camera so pans, zooms and orbits made during loading
       // settle into real framing that a WebGL2 fallback can carry over.
@@ -792,7 +793,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         const at = serial;
         void device!.queue.onSubmittedWorkDone().then(() => { fence = false; retired = at; ledger.retire(at); }, () => { fence = false; });
       }
-      if (!shouldRender(pace, now, debug.frameCap, smooth)) return;
+      if (!shot && !shouldRender(pace, now, debug.frameCap, smooth)) return;
       // An arriving window's frame waits for the GPU to finish the one before it.
       if (arrival.busy) return;
       const dt = Math.min(0.1, frame.dt || elapsed / 1000);
@@ -802,6 +803,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const vacant = windowOff;
       if (vacant) {
         rig.update(dt, frame.elapsed, selected, frame.simRate);
+        pinShot();
         steer();
         const next = swap!.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
         if (!next) return;
@@ -811,8 +813,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
 
       // 1 Begin.
       assetPump.begin();
-      readEnvironment(world, env, dt, frame.elapsed, first);
-      if (!vacant) rig.update(dt, frame.elapsed, selected, frame.simRate);
+      readEnvironment(world, env, dt, frame.elapsed, first, shot?.fixture);
+      if (!vacant) {
+        rig.update(dt, frame.elapsed, selected, frame.simRate);
+        pinShot();
+      }
       const camera = rig.camera, perspective = (camera as T.PerspectiveCamera).isPerspectiveCamera === true;
       const t = rig.target;
       let swapping = false;
@@ -951,6 +956,22 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       frameEma += (Math.min(elapsed / 1000, 0.1) - frameEma) * 0.1;
       // The UI's picture, once the frame is out: never next to a swap slice or an upload.
       portrait?.render(creatures, now, !swapping && !hidden && !assets.uploaded);
+
+      function pinShot() {
+        if (!shot || !pin) return;
+        const { focus, motion } = shot.fixture;
+        if (motion !== 'orbit' && motion !== 'pair-groom') { pin(rig); return; }
+        const poses = creatures.keptProxies?.();
+        if (poses) for (let i = 0; i < poses.count; i++) {
+          const row = poses.rows[i];
+          if (row.id !== focus) continue;
+          const head = row.points;
+          pin(rig, [head[POINT.head], head[POINT.head + 1], head[POINT.head + 2]]);
+          return;
+        }
+        if (!position(focus, center)) throw new Error('Graphics fixture subject is unavailable');
+        pin(rig, [center.x, center.y + .7, center.z]);
+      }
     }
 
     /**
@@ -1101,6 +1122,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     void init().catch(recover);
     return {
       update(frame) { try { update(frame); } catch (error) { recover(error); } },
+      captureFrame(frame, shot, pin) {
+        const before = pacedPosts.count;
+        update(frame, shot, pin);
+        return pacedPosts.count > before ? pacedPosts.lastSerial : 0;
+      },
       setView(mode) { rig.setView(mode, selected); cut = true; },
       setLayer(layer, on) { layers[layer] = on; win.vegetation.canopy.visible = layers.canopy; },
       setQuality(q) { quality = q; win.vegetation.setQuality(q); resize(); },

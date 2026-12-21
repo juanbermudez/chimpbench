@@ -541,6 +541,7 @@ async function runFixture(browser, f, run) {
   query.set('seed', String(f.seed));
   query.set('backend', 'webgpu');
   query.set('persist', '0');
+  query.set('fixtures', '1');
   const { page, cdp, errors, startupBytes } = await openApp(browser, query.toString(), true);
   try {
     const ready = await page.evaluate(() => {

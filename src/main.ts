@@ -2,7 +2,7 @@ import './style.css';
 import { AchievedRate } from './drive/app';
 import { burnIn, d1ParamsHash, d1WorldParams } from './drive/world';
 import { applyIntervention, createWorld, relationOf, relationshipOf, tickWorld, type Profile } from './simulation';
-import { createScene as webgl, type Scene } from './scene';
+import { createScene as webgl, type CaptureFrame, type PinCaptureCamera, type Scene } from './scene';
 import { createWebGPUSceneAdapter } from './render/webgpu';
 import { advance, createClock, frameBudget, SPEED_PRESETS, setSpeed, subTick } from './clock';
 import {
@@ -48,6 +48,7 @@ const params = new URLSearchParams(location.search);
 perf.gpu = params.get('perf') === 'gpu';
 perf.gpuq = params.get('perf') === 'gpuq' || params.get('gpuq') === '1';
 perf.on = params.get('perf') === '1' || perf.gpu || perf.gpuq;
+const fixtureMode = perf.on && params.get('fixtures') === '1' && params.get('persist') === '0';
 const debugSeed = Number(params.get('seed') ?? 48), debugPop = Number(params.get('pop') ?? 0);
 const burnInDays = Math.max(0, Math.min(30, Math.round(Number(params.get('burnin') ?? 0)) || 0));
 const APP_PROFILE: Profile = 'field';
@@ -507,14 +508,45 @@ let previous = performance.now();
 let lastZoomView: string | undefined, zoomScene: SceneAPI | null = null;
 let lastPauseNotice = '';
 
+let holdingFixture = false;
+let pendingFixture: {
+  scene: Scene;
+  shot: CaptureFrame;
+  pinCamera: PinCaptureCamera;
+  deadline: number;
+  resolve: (receipt: { serial: number }) => void;
+  reject: (error: unknown) => void;
+} | undefined;
+
 function frame(now: number) {
   const realDt = Math.max(0, (now - previous) / 1000), dt = Math.min(realDt, 0.1);
   previous = now;
+  if (holdingFixture) {
+    requestAnimationFrame(frame);
+    const request = pendingFixture;
+    if (!request) return;
+    const { shot, pinCamera } = request;
+    try {
+      if (scene !== request.scene || !scene.captureFrame || now > request.deadline) throw new Error('Graphics fixture frame did not post');
+      const serial = scene.captureFrame({
+        dt: shot.dt, elapsed: shot.elapsed, selectedId: shot.fixture.focus,
+        simRate: 0, playbackRate: 0, highlightTroopId: null, subTick: 0,
+      }, shot, pinCamera);
+      if (serial) {
+        pendingFixture = undefined;
+        request.resolve({ serial });
+      }
+    } catch (error) {
+      pendingFixture = undefined;
+      request.reject(error);
+    }
+    return;
+  }
   const f0 = performance.now();
   const selectedId = app.state.selectedId;
   const holding = persist.holdClock;
 
-  if (!holding) {
+  if (!holding && !fixtureMode) {
     pumpDecisions(decider, world, selectedId, Date.now());
   }
 
@@ -584,7 +616,7 @@ function frame(now: number) {
 }
 
 scene = startScene(app.state.selectedId, !resumed);
-audio = STATIC ? null : createAudioEngine({ debug: params.get('audiodebug') === '1' });
+audio = STATIC || fixtureMode ? null : createAudioEngine({ debug: params.get('audiodebug') === '1' });
 let revealed = !scene;
 const revealBy = performance.now() + 8000;
 function revealSimulation(now: number) {
@@ -594,11 +626,25 @@ function revealSimulation(now: number) {
 }
 function flushEarly() { for (const [text, severity, run, label] of early.splice(0)) notifyUi(text, severity, run, label); }
 if (revealed) flushEarly();
-void startupAutoDetect();
+if (!fixtureMode) void startupAutoDetect();
 requestAnimationFrame(frame);
 
 if (perf.on) (window as unknown as { __MGOGO_PERF__: object }).__MGOGO_PERF__ = {
   dump: perfDump, reset: perfReset,
+  ...(fixtureMode ? {
+    fixtureFrame(shot: CaptureFrame, pinCamera: PinCaptureCamera) {
+      if (!scene?.captureFrame || pendingFixture || typeof pinCamera !== 'function' ||
+          shot.fixture.seed !== world.seed || shot.fixture.profile !== profileOf(world) ||
+          !Number.isFinite(shot.elapsed) || !(shot.dt > 0 && shot.dt <= .1)) {
+        return Promise.reject(new Error('Invalid fixed-step graphics frame'));
+      }
+      const active = scene;
+      holdingFixture = true;
+      return new Promise<{ serial: number }>((resolve, reject) => {
+        pendingFixture = { scene: active, shot, pinCamera, deadline: performance.now() + 30_000, resolve, reject };
+      });
+    },
+  } : {}),
   skipHours(hours: number) { const n = Math.round(hours * 3600 / 15); for (let i = 0; i < n; i++) tickWorld(world); return world.hour; },
   intervene(kind: Parameters<typeof applyIntervention>[1]) { const c = world.chimps.find(x => x.id === app.state.selectedId); return applyIntervention(world, kind, { troopId: c?.troopId, position: c ? [...c.position] : undefined }) !== null; },
   quality(q: 'high' | 'medium' | 'low') { const env = (document.querySelector('canvas') as HTMLCanvasElement & { __env?: { debug: { autoQuality: boolean } } })?.__env; if (env) env.debug.autoQuality = false; scene?.setQuality(q); return scene?.getQuality?.() ?? null; },
