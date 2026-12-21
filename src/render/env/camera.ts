@@ -3,7 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Interaction, InteractionKind, ViewMode, World } from '../../types';
 import { axisSide, crossesLine, groupFrame, outsideDeadZone, pushOutOfTrunks, tooSimilar, trunkBlocks } from './camera-rules';
 import { POINT, boundRows, coverage, coverageScratch, createView, grazingEligible, scoreSubject, setBasis, type PoseSnapshot, type PosedProxy } from './camera-rules';
-import { rtsDistanceFor } from './field';
+import { rtsDistanceFor, zoomForSpan } from './field';
 import {
   CLOSE_FOV, ORBIT_MAX, ORBIT_MIN, ORBIT_NOTCH, RTS_DISTANCE, RTS_NOTCH, RTS_ZOOM_MAX, RTS_ZOOM_MIN, ZOOM_TAU,
   WHEEL_BLEND_SECONDS, blendDuration, blendFrame, distanceForFrame, easeInOut, fovForFrame, frameHeightPersp, lensRadius, pitchForDistance,
@@ -108,6 +108,8 @@ export interface CameraRig {
   setOrbit(d: number, elevation: number | null, azimuth: number | null, snap?: boolean): void;
   /** Probe hook: strategy-view zoom now (no spring). */
   setZoomNow(zoom: number): void;
+  /** Snap to a vertical RTS span in metres. Field captures can frame the full map. */
+  setFrameHeightNow(metres: number): boolean;
   /** Harness hook: a fixed close-view camera (free look) at c looking at l, any distance. */
   place(cx: number, cy: number, cz: number, lx: number, ly: number, lz: number): void;
   /** Field view (C5b): crown lobes and trunks of the current window (centred at ox, oz) for shot validation. */
@@ -302,10 +304,13 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   }
   function elevationOf(cam: THREE.Camera, focus: THREE.Vector3): number { off.subVectors(cam.position, focus); return Math.asin(clampN(off.y / Math.max(off.length(), 1e-6), -1, 1)); }
   function setZoomNow(z: number) {
-    rtsZoomTarget = clampN(z, zoomMin(), RTS_ZOOM_MAX);
+    snapRtsZoom(clampN(z, zoomMin(), RTS_ZOOM_MAX));
+  }
+  function snapRtsZoom(z: number) {
+    rtsZoomTarget = z;
     rtsZoom[0] = Math.log(rtsZoomTarget); rtsZoom[1] = 0;
     rts.zoom = rtsZoomSet = rtsZoomTarget;
-    rts.updateProjectionMatrix();
+    updateRtsProjection();
   }
 
   function findChimp(id?: number) {
@@ -1172,9 +1177,14 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     }
     // A script set the zoom directly: adopt it.
     if (Math.abs(rts.zoom - rtsZoomSet) > 1e-4) { rtsZoomTarget = clampN(rts.zoom, zoomMin(), RTS_ZOOM_MAX); rtsZoom[0] = Math.log(rtsZoomTarget); rtsZoom[1] = 0; }
-    springStep(rtsZoom, Math.log(rtsZoomTarget), ZOOM_TAU, dt);
-    rts.zoom = rtsZoomSet = Math.exp(rtsZoom[0]);
-    if (field) {
+    const goal = Math.log(rtsZoomTarget);
+    springStep(rtsZoom, goal, ZOOM_TAU, dt);
+    rts.zoom = rtsZoomSet = rtsZoom[0] === goal ? rtsZoomTarget : Math.exp(rtsZoom[0]);
+    updateRtsProjection();
+  }
+
+  function updateRtsProjection() {
+    if (field && mode === 'rts') {
       // Keep the focus on the map, and the camera far enough back that the whole km-scale frame lies in its clip range.
       const lim = mapSize / 2 - 20;
       const cx = clampN(controls.target.x, -lim, lim) - controls.target.x, cz = clampN(controls.target.z, -lim, lim) - controls.target.z;
@@ -1372,10 +1382,12 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     get shotSubject() { return mode === 'cinematic' && shot ? shotView : null; },
     setView, focusChimp, follow, panTo, reset,
     resize(width, h) {
+      const fullMap = field && rtsZoomTarget === rtsFrame(1) / mapSize;
       widthPx = width; heightPx = h;
       const aspect = width / h;
       const half = aspect < 0.9 ? 50 : Math.max(47, 82 / aspect);
       rts.left = -half * aspect; rts.right = half * aspect; rts.top = half; rts.bottom = -half;
+      if (fullMap) snapRtsZoom(rtsFrame(1) / mapSize);
       close.aspect = cine.aspect = blendCam.aspect = aspect;
       applyInsets();
     },
@@ -1436,6 +1448,14 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       blending = false;
     },
     setZoomNow(z) { if (mode === 'rts') { stopNavigation(); setZoomNow(z); blending = false; } },
+    setFrameHeightNow(metres) {
+      const limit = field ? mapSize : rtsFrame(RTS_ZOOM_MIN);
+      if (mode !== 'rts' || !Number.isFinite(metres) || metres < rtsFrame(RTS_ZOOM_MAX) || metres > limit) return false;
+      stopNavigation(); blending = false;
+      snapRtsZoom(zoomForSpan(metres, rtsFrame(1)));
+      rts.updateMatrixWorld();
+      return true;
+    },
     place(cx, cy, cz, lx, ly, lz) {
       if (mode !== 'close') return;
       stopNavigation(); followId = null; gliding = false; configureControls();

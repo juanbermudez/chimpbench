@@ -4,7 +4,7 @@ import type { Interaction, World } from '../src/types';
 import { axisSide, crossesLine, groupFrame, outsideDeadZone, pushOutOfTrunks, sightBlocked, tooSimilar, trunkBlocks, capsuleEntry, coverage, coverageScratch, createView, grazingEligible, scoreSubject, setBasis } from '../src/render/env/camera-rules';
 import { createCameraRig, resolveGroup } from '../src/render/env/camera';
 import { packProxyRow, proxyRow } from '../src/render/creatures';
-import { Raycaster, Vector2, Vector3 } from 'three';
+import { OrthographicCamera, Raycaster, Vector2, Vector3 } from 'three';
 import { B, createFK, createMorph } from '../src/render/creatures/rig';
 
 const trunks = new Float32Array([0, 0, 0.5, 12, 10, 0, 0.8, 15]);
@@ -228,6 +228,42 @@ function navigation(size = 160) {
     { clientX: 610, clientY: 385, deltaMode: 0, deltaY }));
   return { rig, el, tick, key, wheel };
 }
+
+test('the field probe frames 8 km on the RTS camera without changing the wheel limit', () => {
+  const { rig, tick, wheel } = navigation(8000);
+  rig.setView('close', 1); tick();
+  assert.equal(rig.setFrameHeightNow(8000), false);
+  rig.setView('rts', null);
+  rig.panTo(220, -135);
+  const focus = rig.target.clone();
+  rig.setZoomNow(0);
+  assert.ok(Math.abs(rig.frameHeight() - 7360) < 1e-8);
+  assert.ok(rig.setFrameHeightNow(8000));
+  const camera = rig.camera;
+  assert.ok(camera instanceof OrthographicCamera);
+  const check = () => {
+    assert.equal(rig.camera, camera);
+    assert.ok(rig.target.equals(focus));
+    assert.ok(Math.abs(rig.zoom().hf - 8000) < 1e-8);
+    assert.equal(rig.zoom().band, 'overview');
+    assert.ok(Math.abs(camera.position.distanceTo(focus) - 12800) < 1e-8);
+    const edge = new Vector3(0, 4000, 0).applyQuaternion(camera.quaternion).add(focus).project(camera);
+    assert.ok(Math.abs(edge.y - 1) < 1e-8 && Math.abs(edge.z) < 1);
+  };
+  check();
+  tick(120); check();
+  rig.resize(1920, 1080); tick(); check();
+  for (const span of [0, NaN, Infinity, 8001]) assert.equal(rig.setFrameHeightNow(span), false);
+  check();
+  wheel(100); tick(120);
+  assert.ok(Math.abs(rig.frameHeight() - 7360) < 1e-5);
+  rig.dispose();
+  const compressed = navigation().rig;
+  assert.equal(compressed.setFrameHeightNow(8000), false);
+  assert.ok(compressed.setFrameHeightNow(80));
+  assert.ok(Math.abs(compressed.frameHeight() - 80) < 1e-8);
+  compressed.dispose();
+});
 
 test('focus glides from the rendered position, restarting cleanly on retarget and cutting with reduced motion', () => {
   const { rig, tick } = navigation();
