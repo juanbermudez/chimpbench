@@ -1,40 +1,50 @@
 import * as T from 'three/webgpu';
 import {
-  attribute, cameraProjectionMatrix, cameraViewMatrix, float, fwidth, mix, normalWorldGeometry,
-  output, positionGeometry, positionWorld, smoothstep, texture, uniform, varying, vec2, vec3, vec4, wgslFn,
+  attribute, cameraProjectionMatrix, cameraViewMatrix, dFdx, dFdy, float, fwidth, mix, normalWorldGeometry,
+  output, positionGeometry, positionWorld, smoothstep, texture, uniform, vec2, vec3, vec4,
 } from 'three/tsl';
+import { canopyComposition } from '../env/overview';
 import { surfaceOptions, type Owner, type SharedUniforms, type PatchOptions } from '../env/shared';
 import { scalar, surfaceMaterial, type EnvHistory, type F, type V2, type V3 } from './tsl-env';
 
-// Both the 124..1300 m ring and 256² survey grid evaluate the same absolute
-// crown field. Camera motion and window changes never move the cell centres.
-const crowns = wgslFn(`
-fn envCrowns(p: vec2f) -> vec4f {
-  let cell=floor(p);
-  var nearest=vec2f(3);
-  var id=0.;
-  for(var i=-1;i<=1;i++){
-    for(var j=-1;j<=1;j++){
-      let c=cell+vec2f(f32(i),f32(j));
-      let jitter=fract(sin(vec2f(dot(c,vec2f(127.1,311.7)),dot(c,vec2f(269.5,183.3))))*43758.5453);
-      let d=p-c-jitter;
-      if(dot(d,d)<dot(nearest,nearest)){ nearest=d; id=jitter.x; }
-    }
-  }
-  return vec4f(nearest,sqrt(max(.01,1.-dot(nearest,nearest)*1.7)),id);
-}`);
+// Absolute metres throughout. Only the fruit tint and the survey cutout depend
+// on the view. The compressed map has no survey texture or floor under its rim.
 export function canopyNodes(u: SharedUniforms, o: PatchOptions) {
   const p = positionWorld.xz, overview = o.overview;
-  const n = texture(u.uNoise.value,p.mul(.004)), d = texture(u.uNoise.value,p.mul(.095));
-  const q = o.ring || overview ? p.add(n.rg.sub(.5).mul(9)).div(7.5) : p.div(n.r.mul(2.5).add(6.5));
-  const cell = crowns(q) as T.Node<'vec4'>;
-  const lod = smoothstep(.03,.26,fwidth(q).length()).oneMinus();
-  const dome = vec3(cell.x,cell.z,cell.y).normalize();
+  const field = o.ring || overview ? canopyComposition(u) : undefined;
+  const footprint = fwidth(p).length();
+  const broad = texture(u.uNoise.value,vec2(p.x.mul(.8).add(p.y.mul(.6)),p.y.mul(.8).sub(p.x.mul(.6))).mul(.00043));
+  const stand = texture(u.uNoise.value,p.mul(.0037).add(broad.rg.mul(.62)));
+  const foliage = texture(u.uNoise.value,p.mul(.026).add(stand.rg.mul(.12)));
+  const fallback = vec4(stand.r.mul(.4).add(.25),smoothstep(.25,.55,stand.g.mul(.68).add(broad.b.mul(.32))),stand.b,0);
+  let sample: T.Node<'vec4'> = fallback;
+  if (field) {
+    const uv = p.div(field.size).add(.5);
+    // A window can extend beyond the survey. Avoid stretching its last row.
+    const edge = p.x.abs().max(p.y.abs()).sub(field.size/2);
+    sample = mix(texture(field.texture,uv).bias(smoothstep(2,15,footprint).mul(1.2)),fallback,smoothstep(0,40,edge));
+  }
+
+  const detail = smoothstep(.55,5,footprint).oneMinus();
+  const lobes = foliage.b.sub(.5).mul(detail);
+  const habitat = smoothstep(.27,.74,broad.g.mul(.7).add(stand.r.mul(.3)));
+  const cover = smoothstep(.10,.72,sample.g.add(lobes.mul(.32))).mul(sample.a.oneMinus());
+  const tint = sample.b.mul(.72).add(habitat.mul(.28));
+  const leaf = mix(vec3(.028,.067,.021),vec3(.108,.184,.047),tint)
+    .mul(sample.r.mul(.68).add(.69)).mul(lobes.mul(.85).add(1))
+    .mul(mix(vec3(.72,.83,.94),vec3(1.28,1.15,.95),habitat));
+  // Keep ground in the overview opaque. The only hole in the map is the
+  // moving window, and its floor stops at the outer edge of the ring.
+  const soil = mix(vec3(.055,.063,.028),vec3(.112,.079,.043),sample.a)
+    .mul(stand.r.mul(.55).add(.72));
+  const ground = mix(soil,vec3(.029,.058,.062),smoothstep(.8,1,sample.a));
   const weight = normalWorldGeometry.y.abs().mul(3).clamp();
-  const normal = mix(normalWorldGeometry,dome,lod.mul(weight).mul(.85)).normalize();
-  const detail = mix(float(.85),cell.z.mul(.6).add(.48).mul(cell.w.mul(.42).add(.79)),lod);
-  let color: V3 = mix(vec3(.027,.059,.014),vec3(.107,.178,.048),n.g)
-    .mul(detail).mul(d.r.mul(.34).add(.83)).mul(weight.mul(.45).add(.55));
+  let color: V3 = mix(ground,leaf,cover).mul(weight.mul(.45).add(.55));
+
+  const height = vec3(p.x,sample.r.mul(8).add(lobes.mul(3.2)),p.y);
+  const slope = dFdx(height).cross(dFdy(height));
+  const dome = slope.mul(slope.y.sign()).add(vec3(0,.00001,0)).normalize();
+  const normal = mix(normalWorldGeometry,dome,weight.mul(cover).mul(.74)).normalize();
   if (o.ring || overview) {
     const params = uniform(u.uFieldFruit.params.value), coord = p.mul(params.x).add(.5);
     const ff = texture(u.uFieldFruit.value,coord);
