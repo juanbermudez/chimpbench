@@ -25,6 +25,7 @@ import { zoomFromFrameHeight } from '../../audio/mix';
 import { perfEnd, perfNow } from '../../perf';
 import { createDefaultAssets, requestArray, requestSingleLayerTexture, type Compression } from '../assets';
 import { createKibaleMaterials } from './kibale-materials';
+import { requestCrown192 } from '../env/canopy-composition';
 import { createCreatures, type CreatureFrame } from '../creatures';
 import { createCameraRig } from '../env/camera';
 import { POINT } from '../env/camera-rules';
@@ -146,6 +147,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // The stand-in's generic binding has no decoder for swept wood or proxies; the real passes draw the scene defaults.
     const uniforms = envKind === 'stub' ? createSharedUniforms(noise, noise, STUB_EFFECTS) : createEnvUniforms(noise, noise);
     const field = world.size > 1000 ? createFieldEnv(world, uniforms, owner) : null;
+    const showCrowns = field && useKibale && flags.get('crowns') === '1';
+    let crownPack: ReturnType<typeof requestCrown192> | undefined;
     const start = field && partyFocus(world, opts.focusId);
     const nextOrigin: [number, number] = [0, 0];
     if (start) windowCentre(...start, 0, 0, nextOrigin, 0, world.size / 2);
@@ -156,6 +159,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const view: EnvView = { layers, subjects };
     const passes: EnvPasses = owner.own(envKind === 'stub' ? createStubEnvPasses(mats, owner) : createEnvPasses({
       scene, uniforms, world, field, container: host, view, ledger, kibale,
+      crowns: showCrowns ? () => crownPack?.() ?? null : undefined,
       // A field window's bytes are reserved by the swap (createFieldSwap below), before the passes prepare it.
       fieldSwapOwnsWindows: !!field,
       sceneOutputs: o => mrt({ motionDepth: sceneOutputs(o) }),
@@ -1034,6 +1038,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       device = negotiated.device; caps = negotiated.caps;
       if (disposed) { device.destroy(); return; }
       Object.assign(compression, caps.compression);
+      if (showCrowns) crownPack = requestCrown192(assets,compression,5);
       const gpu = new T.WebGPURenderer({ canvas, device, alpha: false, antialias: false, reversedDepthBuffer: true, depth: false, stencil: false });
       // Setup that stops before the scene has its renderer, because a step failed or the scene was disposed while
       // one waited, leaves nothing of its own behind: the post chain, the timer, the renderer, the queue's hook and

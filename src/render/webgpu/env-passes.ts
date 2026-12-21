@@ -77,6 +77,8 @@ import { createWebGPUWeather } from './tsl-weather';
 import { bindOverview } from './tsl-overview';
 import { createWebGPUStimuli, createWebGPUTerritory, createWebGPUBeliefs } from './tsl-overlays';
 import type { KibaleMaterialSet } from './kibale-materials';
+import type { Crown192 } from '../env/canopy-composition';
+import { createFarCrowns } from './far-crowns';
 
 export function createEnvUniforms(noise: Texture, placeholder: Texture,
                                  search = typeof location === 'undefined' ? '' : location.search) {
@@ -104,6 +106,7 @@ export interface EnvOptions {
   view?: EnvView;
   ledger?: EnvLedger;
   kibale?: () => KibaleMaterialSet;
+  crowns?: () => Crown192 | null;
   /** Only when C1 FieldSwap reserves windowGpuBytes(win) before prepare and owns its fence. */
   fieldSwapOwnsWindows?: boolean;
   /** Only for a split pass with independently unblended motion. */
@@ -388,6 +391,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   root.add(territory.curtains,markers.group);
   const fruit = field ? createFruitLayer(world,owner,u.uFieldFruit) : null;
   const overview = field && container ? owner.own(createOverview(world,field.river,u,owner,container)) : undefined;
+  const farCrowns = field && options.crowns ? createFarCrowns(field,world.seed,owner,sceneOutputs) : undefined;
+  if (farCrowns) windowGroup.add(farCrowns.mesh);
   if (overview) { bindOverview(overview.group,u,history,owner); root.add(overview.group); }
   if (fruit) { bindOverview(fruit.mesh,u,history,owner); root.add(fruit.mesh); }
   const position = (id: number,out: T.Vector3) => view.feed?.getPosition(id,out) ?? false;
@@ -705,6 +710,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       state={camera,dt,elapsed,target,env,mode:perspective?'close':'rts',quality:frame.smooth?'medium':'high',
         weatherLayer:layers.weather,pixelWorld:(perspective ? 2/camera.projectionMatrix.elements[5] : hf)/viewH};
       const weight=overview ? overviewWeight(hf,perspective) : 0;
+      farCrowns?.update(options.crowns?.() ?? null,...win.origin,frame.height,layers.canopy && weight < 1);
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
       if (perspective) {
