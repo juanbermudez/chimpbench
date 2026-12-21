@@ -251,6 +251,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let shellK = eyeShell.w;
 
   // Coat.
+  let part = round(-regC.w);
   let skinM = clamp(regA.x + p2.w * regB.z, 0.0, 1.0);
   let fur = 1.0 - skinM;
   let wet = wetAll * fur;
@@ -279,7 +280,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   // P2.y is the swelling (above 0) or the infant's tail tuft (below 0); P2.z is the pale chin beard.
   let tuft = max(-p2.y, 0.0) * smoothstep(0.3, 0.75, regB.x * (0.55 + 0.9 * strandV) + 0.25 * (clump - 0.5));
   furCol = mix(furCol, vec3f(0.78, 0.76, 0.70) * (0.8 + 0.3 * strand), clamp(tuft, 0.0, 1.0));
-  furCol = mix(furCol, vec3f(0.46, 0.44, 0.40) * (0.75 + 0.5 * strand), clamp(p2.z * regC.z * (0.4 + 0.8 * strand), 0.0, 0.85));
+  furCol = mix(furCol, vec3f(0.46, 0.44, 0.40) * (0.75 + 0.5 * strand), clamp(p2.z * select(regC.z, 0.0, part == 9.0) * (0.4 + 0.8 * strand), 0.0, 0.85));
 
   // Skin.
   let pores = vec2f(chimpNoise(bind * 90.0), chimpNoise(bind * 260.0)) - 0.5;
@@ -333,6 +334,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let eyeA = ${f(EYE_A)} + ${f(EYE_FRONT[0])} * (1.0 - smoothstep(${f(EYE_FRONT[1])}, ${f(EYE_FRONT[2])}, length(eyeD.xy)));
   let blink = clamp(p3.z, 0.0, 1.0);
   var eye = 1.0 - smoothstep(eyeA, eyeA + ${f(RIM_W)}, length(eyeD));
+  if (part >= 2.0 && part != 3.0) { eye = 0.0; }
   // Match the curved blink and lower tear line in creatures/material.ts.
   let closure = select(blink, 1.0 - (1.0 - blink) * (1.0 - p5.z), p5.z > 0.004);
   let span = eyeD.x / ${f(EYE.r)};
@@ -372,15 +374,20 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let swell = clamp(max(p2.y, 0.0) * 1.6, 0.0, 1.0) * regA.w;
   col = mix(col, vec3f(0.62, 0.25, 0.27), swell);
 
-  // Open mouth: dark interior along the lip seam; with a grin the seam shows teeth, with gaps.
-  let seam = smoothstep(0.15, 0.6, regC.x) * clamp(p3.y * 2.2, 0.0, 1.0);
-  let lips = abs(regC.w * 2.0 - 1.0);
-  let teeth = vec3f(0.5, 0.46, 0.36) * (0.78 + 0.22 * smoothstep(0.15, 0.55, abs(sin(bind.x * 560.0))));
-  let cover = clamp(p5.w, 0.0, 1.0);
-  let exposed = clamp(grin * 1.3, 0.0, 1.0);
-  let teethM = smoothstep(0.5, 0.78, lips) * (1.0 - 0.5 * smoothstep(0.95, 1.0, lips)) * mix(max(exposed, 0.24 * cover), exposed * (1.0 - cover), smoothstep(0.5, 0.65, regC.w));
-  col = mix(col, mix(vec3f(0.045, 0.012, 0.014), teeth, teethM), seam);
-  col *= 1.0 - 0.35 * smoothstep(0.6, 1.0, regC.x) * (1.0 - seam);
+  if (part == 5.0) { col = mix(vec3f(0.016, 0.006, 0.005), vec3f(0.48, 0.41, 0.30), smoothstep(0.02, 0.22, p3.y)); }
+  else if (part == 6.0 || part == 7.0) { col = vec3f(0.125, 0.035, 0.030); }
+  else if (part == 8.0) { col = vec3f(0.019, 0.004, 0.006); }
+  else if (part < 2.0) {
+    // Open mouth: dark interior along the lip seam; with a grin the seam shows teeth, with gaps.
+    let seam = smoothstep(0.15, 0.6, regC.x) * clamp(p3.y * 2.2, 0.0, 1.0);
+    let lips = abs(regC.w * 2.0 - 1.0);
+    let teeth = vec3f(0.5, 0.46, 0.36) * (0.78 + 0.22 * smoothstep(0.15, 0.55, abs(sin(bind.x * 560.0))));
+    let cover = clamp(p5.w, 0.0, 1.0);
+    let exposed = clamp(grin * 1.3, 0.0, 1.0);
+    let teethM = smoothstep(0.5, 0.78, lips) * (1.0 - 0.5 * smoothstep(0.95, 1.0, lips)) * mix(max(exposed, 0.24 * cover), exposed * (1.0 - cover), smoothstep(0.5, 0.65, regC.w));
+    col = mix(col, mix(vec3f(0.045, 0.012, 0.014), teeth, teethM), seam);
+    col *= 1.0 - 0.35 * smoothstep(0.6, 1.0, regC.x) * (1.0 - seam);
+  }
   col *= mix(1.0, 0.58, wet);
   let lum = dot(col, vec3f(0.3, 0.59, 0.11));
   col = mix(col, vec3f(lum) * 0.55, p3.x);
@@ -453,6 +460,12 @@ ${shell ? /* wgsl */`
   // whose sign says which of the two this is).
   let threshold = chimpDither(pixel, frame);
   var cut = threshold < p3.w;
+  if (part == 9.0) {
+    let width = 2.0 * abs(regC.x - 0.5);
+    let tip = 1.0 - regC.z;
+    let fibre = fract(regC.x * 7.0 + regC.y + 0.16 * tip);
+    cut = cut || width + tip * (0.75 + fibre) > 0.9 || tip > 0.32 + 0.42 * fibre;
+  }
   if (bindFade.w > 0.0) { cut = cut || threshold >= bindFade.w; } else { cut = cut || threshold < -bindFade.w; }
 ${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame);` : ''}
   if (cut) { discard; }
@@ -486,6 +499,7 @@ ${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame
   chimp.bindY = bind.y;
   chimp.shell = shellK;
   chimp.reactive = max(cornea * ${f(REACTIVE.eyeHighlight)}, tear * ${f(REACTIVE.tearLine)});
+  if (part == 9.0) { chimp.reactive = ${f(PARTIAL_COVER)}; }
   // Cut by the dither (a halo layer, a fade, a change of level): partial cover, which the resolve averages.
 ${shell ? `  chimp.reactive = ${f(PARTIAL_COVER)};` : `  if (p3.w > 0.0 || bindFade.w < 1.0) { chimp.reactive = ${f(PARTIAL_COVER)}; }`}
   return vec4f(n, chimp.roughness);
@@ -630,7 +644,8 @@ function skinned(rows: T.Texture) {
   const p2 = texel(ROW.P2), p3 = texel(ROW.P3), p6 = texel(ROW.P6);
   // x: metres along the bind normal, y: the coat mask.
   const raise = (bodyRaise(positionGeometry, regA, regB, regC, p2, p6) as unknown as T.Node<'vec2'>).toVar();
-  const bind = positionGeometry.add(normalGeometry.mul(raise.x)).toVar();
+  const blink = regC.w.equal(-2).select(p3.z.clamp(), float(0));
+  const bind = positionGeometry.add(normalGeometry.mul(raise.x)).add(regC.xyz.mul(blink)).toVar();
   const world = bones.mul(vec4(bind, 1)).xyz.toVar();
   const normal = (skinNormal(bones, normalGeometry) as unknown as V3).toVar();
   return { map, slot, regA, regB, regC, indices, weights, bones, p2, p3, p6, raise, bind, world, normal };
@@ -649,20 +664,24 @@ function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge,
   const wet = reference('value', 'float', look.uWet) as unknown as F1;
 
   m.positionNode = Fn(() => {
-    const s = skinned(rows);
-    const furM = s.regA.x.clamp().oneMinus();
-    const rest = s.bones.mul(vec4(restTangent(normalGeometry.normalize(), positionGeometry.y) as unknown as V3, 0)).xyz;
-    // xyz: the hair direction with a groomer's stroke in it, w: how far a hand presses the coat down here.
-    const stroke = (groomStroke(s.map, s.slot, s.p6.w, s.world, s.normal, rest, furM) as unknown as V4).toVar();
-    let world: V3 = s.world, layer: F1 = float(0);
-    if (shell) {
-      layer = attribute('aShell', 'float');
-      world = s.world.add(s.normal.mul(shellReach(layer, stroke.w, s.regA, s.p2, s.raise.y, wet, s.bones) as unknown as F1)).toVar();
-    }
+    const layer = shell ? attribute('aShell', 'float') : float(0);
+    type Skin = ReturnType<typeof skinned>;
+    // xyz is the combed hair direction. w is how far a hand presses the coat.
+    const comb = (skin: Skin) => {
+      const rest = skin.bones.mul(vec4(restTangent(normalGeometry.normalize(), positionGeometry.y) as unknown as V3, 0)).xyz;
+      const fur = skin.regA.x.clamp().oneMinus();
+      return (groomStroke(skin.map, skin.slot, skin.p6.w, skin.world, skin.normal, rest, fur) as unknown as V4).toVar();
+    };
+    const tips = (skin: Skin, stroke: V4) => {
+      const reach = shellReach(layer, stroke.w, skin.regA, skin.p2, skin.raise.y, wet, skin.bones) as unknown as F1;
+      return skin.world.add(skin.normal.mul(reach)).toVar();
+    };
+    const s = skinned(rows), stroke = comb(s);
+    const world = shell ? tips(s, stroke) : s.world;
     if (previous) {
-      // Where this vertex was last frame: last frame's bones on this frame's raised bind position.
-      const before = skinMatrix(texture(previous), s.slot, s.indices, s.weights) as unknown as M4;
-      vOld.assign(before.mul(vec4(s.bind, 1)).xyz.add(world.sub(s.world)));
+      // Re-evaluate blink and shell displacement with the previous pose and hand pressure.
+      const before = skinned(previous);
+      vOld.assign(shell ? tips(before, comb(before)) : before.world);
     }
     normalLocal.assign(s.normal);
     vA.assign(s.regA); vB.assign(s.regB); vC.assign(s.regC);

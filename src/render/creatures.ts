@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
 import { buildChimpGeometry } from './creatures/body';
+import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
 import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
@@ -763,12 +764,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     ready |= 1 << level;
     if (level < 2) bindShell(shells[level].mesh.geometry, geometry);
   }
-  function lodMesh(geometry: THREE.BufferGeometry, level: number): LodMesh {
-    const slots = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1);
-    slots.setUsage(THREE.DynamicDrawUsage);
+  function lodMesh(geometry: THREE.BufferGeometry, level: number, partner?: LodMesh): LodMesh {
+    const slots = partner?.slots ?? new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute('aSlot', slots);
     // Cross-fade weight per instance (0 = solid; ±k complementary dithers while two levels overlap).
-    const fades = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
+    const fades = partner?.fades ?? new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute('aLodFade', fades);
     const mesh = new THREE.InstancedMesh(geometry, mats.material, CAPACITY);
     mesh.castShadow = false; mesh.receiveShadow = true;
@@ -790,6 +790,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const heroMeshes = new Map<THREE.BufferGeometry, LodMesh>();
   let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null, heroFadeT = LOD_FADE;
   const heroPick = createHeroPick();
+  // The recovered adult is a diagnostic until its close-up passes the art comparison.
+  const previewAdult = typeof location !== 'undefined' && new URLSearchParams(location.search).get('hero') === 'adult-male';
+  let adult: { body: LodMesh; groom: LodMesh } | null = null;
+  const adultMale = (c: Chimp) => c.sex === 'male' && (c.stage === 'adult' || c.stage === 'elder');
   function offerHero(kind: 'procedural' | 'asset', geometry: THREE.BufferGeometry) {
     if (disposed) { geometry.dispose(); return; }
     heroGeo[kind] = geometry;
@@ -826,9 +830,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   if (ctx.assets) {
     // The manager hands over a parsed scene once its manifest is read and the file has been through its queue. A file
     // this build cannot draw is refused here, and the manager then tries the version 1 model.
-    stopHero = requestHero(ctx.assets, HERO_ASSET_PRIORITY, value => {
+    stopHero = requestHero(ctx.assets, HERO_ASSET_PRIORITY, (value, id) => {
       const model = value as { scene: THREE.Object3D; byteLength?: number };
       try {
+        if (id === ADULT_HERO_ID) {
+          if (!previewAdult) return false;
+          const geometry = adultHeroGeometry(model.scene, model.byteLength);
+          const body = lodMesh(geometry.body, 3), groom = lodMesh(geometry.groom, 3, body);
+          body.mesh.name = 'chimps-lod3-adult';
+          groom.mesh.name = 'chimps-lod3-groom';
+          group.add(body.mesh, groom.mesh);
+          adult = { body, groom };
+          debug.hero.asset = id;
+          return true;
+        }
         const g = heroGeometryFromScene(model.scene, model.byteLength);
         debug.hero.asset = 'loaded';
         offerHero('asset', g);
@@ -837,7 +852,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         heroUnavailable(error instanceof Error ? error.message : String(error));
         return false;
       }
-    }, heroUnavailable);
+    }, heroUnavailable, previewAdult ? 'adult-male' : undefined);
   } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
     void loadHeroChimpAsset({ onFail: heroUnavailable }).then(g => {
       if (!g) return;
@@ -3780,6 +3795,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // One hero in the world. It takes the level only once the last holder has left it.
     const heroId = debug.hero.id = pickHero(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, dt);
     const heroFree = !heroLevelHeld(animList, heroId);
+    let drawAdult = false;
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       if (!a.visible) {
@@ -3794,6 +3810,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       slotAttrs[lod].array[counts[lod]] = a.slot;
       const protect = frame.closeView || a.id === frame.selectedId;
       fadeAttrs[lod].array[counts[lod]++] = k ? bodyLodFade(k, true, protect) : 0;
+      if (adult && (lod === 3 || (k && a.lodFrom === 3))) drawAdult = debug.hero.prefer === 'asset' && adultMale(a.chimp);
       if (k) {
         slotAttrs[a.lodFrom].array[counts[a.lodFrom]] = a.slot;
         fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = bodyLodFade(k, false, protect);
@@ -3810,7 +3827,24 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // GP-5: the bodies are what they are. Shell layers come out of what the shot's budget has left: the focal animal's
     // first, then its partner's, then the same number for every other neighbour.
     const tri = debug.triangles, layerTriangles = trianglesOf(shells[0].mesh);
-    tri.hero = counts[3] * trianglesOf(lods[3]) + (heroOut ? heroOutCount * trianglesOf(heroOut.mesh) : 0);
+    // The one holder can be fading out. Move its slot and dither to both draws together.
+    if (adult) {
+      const { body, groom } = adult;
+      body.mesh.count = groom.mesh.count = drawAdult ? 1 : 0;
+      if (drawAdult) {
+        body.slots.array[0] = slotAttrs[3].array[0];
+        body.fades.array[0] = fadeAttrs[3].array[0];
+        body.slots.needsUpdate = body.fades.needsUpdate = true;
+        counts[3] = 0;
+      }
+      if ((debug.hero.drawn === 'asset') !== drawAdult) {
+        debug.hero.drawn = drawAdult ? 'asset' : 'procedural';
+        debug.hero.vertices = (drawAdult ? body.mesh : lods[3]).geometry.attributes.position.count;
+        debug.hero.swaps++;
+      }
+    }
+    tri.hero = adult && drawAdult ? trianglesOf(adult.body.mesh) + trianglesOf(adult.groom.mesh)
+      : counts[3] * trianglesOf(lods[3]) + (heroOut ? heroOutCount * trianglesOf(heroOut.mesh) : 0);
     tri.body = tri.hero + counts[0] * trianglesOf(lods[0]) + counts[1] * trianglesOf(lods[1]) + counts[2] * trianglesOf(lods[2]);
     const budgeted = tri.hero > 0 && !debug.heroShells && layerTriangles > 0;
     let room = budgeted ? Math.max(0, debug.shotBudget - tri.body) : Infinity, others = 0, withheld = 0;
@@ -3947,7 +3981,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   function portrait(id: number, out: PortraitSubject): boolean {
     const a = anims.get(id);
     if (disposed || !a || a.lastSkinFrame < 0 || a.fade > 0.5) return false;
-    const src = lods[portraitLevel(ready, debug.hero.drawn === 'asset')].geometry;
+    const src = adult && adultMale(a.chimp) && debug.hero.prefer === 'asset' ? adult.body.mesh.geometry
+      : lods[portraitLevel(ready, !adult && debug.hero.drawn === 'asset')].geometry;
     if (src !== portraitSrc) {
       const g = new THREE.BufferGeometry();
       for (const name of ['position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC']) { const at = src.getAttribute(name); if (at) g.setAttribute(name, at); }
@@ -4038,6 +4073,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       mesh.geometry.dispose(); mesh.dispose();
     }
     for (const m of lods) if (m) { m.geometry.dispose(); m.dispose(); }
+    if (adult) for (const { mesh } of [adult.body, adult.groom]) { mesh.geometry.dispose(); mesh.dispose(); }
     for (const { mesh } of heroMeshes.values()) { mesh.geometry.dispose(); mesh.dispose(); }
     heroMeshes.clear(); heroGeo.procedural?.dispose(); heroGeo.asset?.dispose(); heroGeo.procedural = heroGeo.asset = null; heroOut = heroNext = null;
     loGeometry.dispose(); shadowGeo.dispose(); clipMat.dispose(); shadowProxy.dispose(); xrayGeo.dispose(); xrayFill.dispose(); xrayLine.dispose(); xrayMesh.dispose(); xrayOutline.dispose();

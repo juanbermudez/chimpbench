@@ -16,6 +16,7 @@ import {
   advanceLod, createHeroPick, heroLevelHeld, packShells, pickHero, selectLod, shellBuffer, shellLayersWanted, shellRank,
 } from '../src/render/creatures';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { BUILTIN_MANIFEST, LEGACY_HERO_FILE, createArtAssetManager, startAssets, type AssetEntry, type AssetIO } from '../src/render/assets';
 import { assetUrls } from '../src/render/assets/urls.generated';
 import { createStage, type Stage } from './helpers/creature-stage';
@@ -500,16 +501,25 @@ test('a close group draws one hero mesh: the selected animal, then whoever the s
 });
 
 // With an asset manager in its context the layer asks the manager for the close-up model and fetches nothing itself.
-function diskAssets(entries: readonly AssetEntry[] = BUILTIN_MANIFEST.entries) {
+const adultEntry: AssetEntry = {
+  id: 'chimp/adult-male/lod3', kind: 'glb', tier: 2, bytes: 326000, group: 'chimp/adult-male', owner: 'char',
+  file: 'models/chimp/male-lod3.6db6770a1d6838ea.glb', sha256: '6db6770a1d6838ea25b9b78127314de9c5b8df6882284c8fe1ce602d20f78936',
+};
+function diskAssets(entries: readonly AssetEntry[] = BUILTIN_MANIFEST.entries, missingGroom = false) {
   const loads: string[] = [];
   const io: AssetIO = {
     now: () => performance.now(),
     async load(url) {
       loads.push(url);
+      if (url.endsWith(adultEntry.file)) return new Uint8Array(readFileSync(new URL(`../public/${adultEntry.file}`, import.meta.url))).buffer;
       if (!url.endsWith(LEGACY_HERO_FILE)) throw new Error('HTTP 404');
       return HERO_GLB.buffer.slice(HERO_GLB.byteOffset, HERO_GLB.byteOffset + HERO_GLB.byteLength) as ArrayBuffer;
     },
-    async decode(_kind, bytes) { return Object.assign(await new GLTFLoader().parseAsync(bytes, ''), { byteLength: bytes.byteLength }); },
+    async decode(_kind, bytes) {
+      const model = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).parseAsync(bytes, '');
+      if (missingGroom) model.scene.getObjectByName('groom')?.removeFromParent();
+      return Object.assign(model, { byteLength: bytes.byteLength });
+    },
     gpuBytes: () => 0, upload() {}, discard() {},
   };
   return { loads, assets: createArtAssetManager(null, {}, { bc: false, etc2: true, astc: true }, null, { io, builtin: { ...BUILTIN_MANIFEST, entries }, root: '/' }) };
@@ -549,4 +559,59 @@ test('a version 2 family file that cannot be had falls back to the version 1 mod
     'after the published manifest (not served here), the family file and its one retry come first');
   stage.dispose();
   assets.dispose();
+});
+
+test('the adult preview draws a matching body and groom with one holder, including through an LOD handoff', async t => {
+  Object.assign(globalThis, { location: new URL('http://localhost/?hero=adult-male') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const { assets, loads } = diskAssets([...BUILTIN_MANIFEST.entries, adultEntry]);
+  const stage = createStage({ assets, rate: 0 });
+  t.after(() => { stage.dispose(); assets.dispose(); });
+  await stage.ready();
+  stage.step(1 / 60);
+  const male = adultsAtRest(stage).find(id => stage.anim(id).chimp.sex === 'male')!;
+  const female = adultsAtRest(stage).find(id => stage.anim(id).chimp.sex === 'female')!;
+  stage.frame.selectedId = male;
+  frame(stage, male, 1.6, 1, 0);
+  startAssets(assets);
+  for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
+  assert.deepEqual(loads, [assetUrls.manifest, '/' + adultEntry.file]);
+  const body = stage.scene.getObjectByName('chimps-lod3-adult') as THREE.InstancedMesh;
+  const groom = stage.scene.getObjectByName('chimps-lod3-groom') as THREE.InstancedMesh;
+  assert.equal(body.count, 1);
+  assert.equal(groom.count, 1);
+  assert.equal(body.geometry.attributes.aSlot.getX(0), stage.anim(male).slot);
+  assert.equal(trianglesOf(body) + trianglesOf(groom), 12354);
+  assert.equal(debugOf(stage).triangles.hero, 12354);
+  assert.equal(heroSlots(stage).size, 0);
+  stage.frame.selectedId = female;
+  frame(stage, female, 1.6, 1, 0);
+  for (let i = 0; i < 3 * FADE_FRAMES; i++) {
+    stage.step(1 / 60);
+    assert.equal(body.count, groom.count);
+    assert.equal(body.geometry.attributes.aSlot.getX(0), groom.geometry.attributes.aSlot.getX(0));
+    assert.equal(body.geometry.attributes.aLodFade.getX(0), groom.geometry.attributes.aLodFade.getX(0));
+    assert.ok(body.count + heroSlots(stage).size <= 1);
+    assert.ok(debugOf(stage).triangles.hero <= HERO_TRIANGLE_BUDGET);
+  }
+  assert.equal(groom.count, 0);
+  assert.equal(stage.anim(female).lod, 3);
+});
+
+test('the current hero stays the default and replaces a rejected adult preview', async t => {
+  for (const preview of [false, true]) {
+    if (preview) {
+      Object.assign(globalThis, { location: new URL('http://localhost/?hero=adult-male') });
+      t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+    }
+    const { assets, loads } = diskAssets([...BUILTIN_MANIFEST.entries, adultEntry], preview);
+    const stage = createStage({ assets });
+    t.after(() => { stage.dispose(); assets.dispose(); });
+    await stage.ready();
+    startAssets(assets);
+    for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
+    assert.equal(loads.at(-1), '/' + LEGACY_HERO_FILE);
+    assert.equal(debugOf(stage).hero.vertices, 50483);
+    assert.equal(stage.scene.getObjectByName('chimps-lod3-groom'), undefined);
+  }
 });

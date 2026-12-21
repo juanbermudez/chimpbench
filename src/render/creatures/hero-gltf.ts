@@ -36,7 +36,7 @@ export const HERO_ATTRIBUTES: Record<string, { name: string; size: number }> = {
   _arega: { name: 'aRegA', size: 4 }, _aregb: { name: 'aRegB', size: 4 }, _aregc: { name: 'aRegC', size: 4 },
 };
 /** The body's bind-space box (body.ts polygonizes inside it) with a small margin. */
-const BOUNDS = { min: [-0.46, -0.03, -0.21], max: [0.46, 1.31, 0.25] } as const;
+export const HERO_BOUNDS = { min: [-0.46, -0.03, -0.21], max: [0.46, 1.31, 0.25] } as const;
 
 /**
  * Where the asset is served from: public/models under the app's base (Vite copies public/ into the build and serves it
@@ -95,7 +95,8 @@ export function adultHeroParts(scene: THREE.Object3D, bytes?: number): AdultHero
   const { offset, scale } = meta.quant ?? {};
   if (!Array.isArray(offset) || offset.length !== 3 || !offset.every(Number.isFinite) ||
       !Number.isFinite(scale) || scale <= 0) throw new Error('invalid adult position quantization');
-  if (!near(meta.landmarks?.eyeL, EYE.c) || meta.landmarks?.eyeRadius !== EYE.r ||
+  if (!near(meta.landmarks?.eyeL, EYE.c) || !near(meta.landmarks?.eyeR, [-EYE.c[0], EYE.c[1], EYE.c[2]]) ||
+      meta.landmarks?.eyeRadius !== EYE.r ||
       !near(meta.landmarks?.earL, EAR.c)) throw new Error('incompatible adult landmarks');
 
   const meshes: THREE.SkinnedMesh[] = [];
@@ -116,7 +117,7 @@ export function adultHeroParts(scene: THREE.Object3D, bytes?: number): AdultHero
       const a = g.getAttribute(attr);
       if (a?.count !== n || a.itemSize !== size) throw new Error(`${name} malformed ${attr}`);
     }
-    if (!g.getAttribute('position').normalized) throw new Error(`${name} requires normalized positions`);
+    if (!g.getAttribute('position').normalized || !(g.getAttribute('position').array instanceof Int16Array)) throw new Error(`${name} requires normalized positions`);
     if (name === 'groom') {
       if (n > abi.maxCardVertices || g.index.count / 3 > 1536) throw new Error('groom over budget');
     } else {
@@ -184,7 +185,7 @@ export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras
   // Bounds by hand (the values are finite now), so a refused file never reaches computeBoundingBox.
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (let v = 0; v < n; v++) for (let k = 0; k < 3; k++) { const x = pos.getComponent(v, k); if (x < lo[k]) lo[k] = x; if (x > hi[k]) hi[k] = x; }
-  for (let k = 0; k < 3; k++) if (lo[k] < BOUNDS.min[k] || hi[k] > BOUNDS.max[k]) { problems.push('bounds outside the bind-pose body box'); break; }
+  for (let k = 0; k < 3; k++) if (lo[k] < HERO_BOUNDS.min[k] || hi[k] > HERO_BOUNDS.max[k]) { problems.push('bounds outside the bind-pose body box'); break; }
   // Landmarks: the eyeball and the ear plate are where the material paints them.
   let eye = 0, ear = 0;
   for (let v = 0; v < n; v++) {

@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
+import { adultHeroGeometry } from '../src/render/creatures/body-hero';
+import { packBody } from '../src/render/webgpu/tsl-chimp';
 import { adultHeroParts, heroGeometryFromScene } from '../src/render/creatures/hero-gltf';
 
 const bytes = readFileSync(new URL('../public/models/chimp/male-lod3.6db6770a1d6838ea.glb', import.meta.url));
@@ -46,4 +48,53 @@ test('partial, duplicate, mislabelled or incompatible adults cannot replace the 
   const { parts } = adultHeroParts(scene);
   parts.groom.geometry.deleteAttribute('uv1');
   assert.throws(() => adultHeroParts(scene), /uv1/);
+});
+
+test('adult geometry keeps the corneas in the sockets, both blink deltas and the weighted card roots after packing', async () => {
+  const scene = await adult(), { parts } = adultHeroParts(scene);
+  const { body, groom } = adultHeroGeometry(scene, bytes.length);
+  assert.equal(body.index!.count / 3, 10818);
+  assert.equal(groom.index!.count / 3, 1536);
+  const cache = new WeakMap();
+  for (const g of [body, groom]) packBody(g, cache);
+  const a = body.attributes;
+  const surfaces = new Set<number>();
+  let left = 0, right = 0;
+  for (let i = 0; i < a.position.count; i++) {
+    const part = -a.aRegC.getW(i), x = a.position.getX(i);
+    surfaces.add(part);
+    if (part === 2 && a.aRegC.getY(i) < -0.002) {
+      if (x > 0) left++; else right++;
+    }
+    if (part === 3) {
+      const d = Math.hypot(Math.abs(x) - 0.0265, a.position.getY(i) - 1.1575, a.position.getZ(i) - 0.1115);
+      assert.ok(d > 0.0123 && d < 0.0135);
+    }
+  }
+  assert.deepEqual(surfaces, new Set([-0.5, 2, 3, 4, 5, 6, 7, 8]));
+  assert.ok(left && right);
+  const src = parts.groom.geometry.attributes;
+  for (let i = 0; i < 2048; i++) {
+    assert.equal(groom.attributes.uv1.getX(i), src.uv1.getX(i));
+    assert.equal(groom.attributes.uv1.getY(i), src.uv1.getY(i));
+    for (let j = 0; j < 4; j++) {
+      assert.equal(groom.attributes.aSkinIndex.getComponent(i, j), src.skinIndex.getComponent(i, j));
+      assert.equal(groom.attributes.aSkinWeight.getComponent(i, j), Math.fround(src.skinWeight.getComponent(i, j)));
+    }
+  }
+});
+
+test('out-of-range indices, joints or unnormalised weights reject the whole asset', async () => {
+  const scene = await adult();
+  const { parts } = adultHeroParts(scene);
+  const i = parts.oral.geometry.index!, first = i.getX(0);
+  i.setX(0, 65535);
+  assert.throws(() => adultHeroGeometry(scene), /oral invalid index/);
+  i.setX(0, first);
+  const a = parts.groom.geometry.attributes, joint = a.skinIndex.getX(0);
+  a.skinIndex.setX(0, 33);
+  assert.throws(() => adultHeroGeometry(scene), /groom invalid skin/);
+  a.skinIndex.setX(0, joint);
+  a.skinWeight.setXYZW(0, 0, 0, 0, 0);
+  assert.throws(() => adultHeroGeometry(scene), /weight sum/);
 });
