@@ -2,8 +2,54 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GAITS, LockState, Regime, advancePhase, createLock, footfallOffsets, footfallOrder, limbPhase, solveGait, stepLock, type GaitSolve } from '../src/render/creatures/gait';
 import { createTransfer, stableSupport, stepTransfer } from '../src/render/creatures';
+import { CLIPS, Pw, type PoseCtx } from '../src/render/creatures/poses';
+import { B, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
+import type { Chimp } from '../src/types';
 
 const g = (): GaitSolve => ({ f: 0, stride: 0, regime: Regime.natural });
+
+test('grounded stand and walk keep each loaded knuckle and sole on the support plane through weight transfer', () => {
+  const morph = createMorph(), pose = createPose(), fk = createFK(), w = new Pw().bind(pose);
+  computeMorph({ age: 24, sex: 'male' } as Chimp, morph);
+  const walk = solveGait(GAITS.walk, 0.8, Regime.natural, g());
+  const ctx: PoseCtx = {
+    t: 0, time: 0, phase: 0, speedU: 0.8, freq: walk.f, stride: walk.stride, lp: 0.6, lapse: 0, settle: 0,
+    seed: 0.3, stage: 'adult', male: true, age: 24, injury: 0, mood: 'calm', energy: 1, vocal: null,
+    hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0,
+    pb: new Float32Array(15), hasBones: false, pairT: 0, side: 1,
+  };
+  const point = new Float32Array(3);
+  const digits = [B.fingL2, B.fingR2, B.toeL, B.toeR];
+  function sample(clip: string, phase: number, groundedGait: boolean) {
+    CLIPS[clip](w.reset(), { ...ctx, phase, groundedGait });
+    solveFK(pose, morph, fk);
+    const ground = lowestPoint(fk, morph);
+    return digits.map((bone, l) => {
+      // The same underside probes the renderer uses for its whole-body ground snap.
+      bonePoint(fk, morph, bone, 0, l < 2 ? 0 : -0.01, l < 2 ? 0 : 0.06, point);
+      return point[1] - (l < 2 ? 0.016 : 0.012) * morph.size - ground;
+    });
+  }
+  assert.ok(sample('stand', 0, false)[2] > 0.04, 'the original adult stance leaves the hind foot above the floor');
+  for (const gap of sample('stand', 0, true)) assert.ok(Math.abs(gap) <= 0.001, `standing gap ${gap} m`);
+  for (let i = 0; i < 200; i++) {
+    const phase = i / 200;
+    sample('walk', phase, false);
+    const contacts = pose.v.slice(PI.contact, PI.contact + 4);
+    const gaps = sample('walk', phase, true);
+    assert.deepEqual(pose.v.slice(PI.contact, PI.contact + 4), contacts);
+    for (let l = 0; l < 4; l++) {
+      if (contacts[l]) assert.ok(Math.abs(gaps[l]) <= 0.001, `phase ${phase}, limb ${l}, gap ${gaps[l]} m`);
+    }
+  }
+  const duty = GAITS.walk.duty;
+  for (const [l, offset] of [ctx.lp, (ctx.lp + 0.5) % 1, 0, 0.5].entries()) {
+    const phase = (offset + duty + 0.25 * (1 - duty)) % 1;
+    const gap = sample('walk', phase, true)[l];
+    assert.equal(pose.v[PI.contact + l], 0);
+    assert.ok(gap >= 0.015, `limb ${l} clears the floor by ${gap} m at quarter swing`);
+  }
+});
 
 test('phase advance equals distance over stride', () => {
   const s = solveGait(GAITS.walk, 1.2, Regime.natural, g());

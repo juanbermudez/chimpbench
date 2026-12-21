@@ -38,6 +38,8 @@ export interface PoseCtx {
   /** 0..1 a walker that has stopped: its swinging hand or foot comes down and stays on the ground until it moves again
    * (stage W1; it used to hold mid-stride with a limb in the air until the clip changed). Stylization. */
   settle: number;
+  /** Align the knuckle and sole probes in ground stand, walk and sneak. Other clips keep their authored targets. */
+  groundedGait?: boolean;
   /** Partner's hips, spine, chest, neck and head in unit body space. Grooming also supplies both shoulders. */
   pb: Float32Array; hasBones: boolean;
   /** Clock shared by both animals of a pair (s), so blows, flinches and grooming strokes line up. */
@@ -124,13 +126,17 @@ function idleHead(w: Pw, c: PoseCtx, amt = 1) {
 }
 function earFlick(w: Pw, c: PoseCtx) { const f = Math.pow(pulse(c.time * 0.7 * ownTempo(c.seed, 5, 0.3) + c.seed * 40), 40) * 0.25; w.a(B.earL, 0, f, 0).a(B.earR, 0, -f * 0.5, 0); }
 
+const QUAD_Y = [0.13, 0.13, 0.08, 0.08];
+// Wrist and ankle heights above rig.ts's fingL2 and toeL underside probes, in LIMB order.
+const GROUND_Y = [0.1584, 0.1584, 0.079, 0.079];
+
 /** Knuckle-walking stance: sloping back, knuckles and flat feet planted. */
-function quadStance(w: Pw, c: PoseCtx, low = 0) {
+function quadStance(w: Pw, c: PoseCtx, low = 0, heights = QUAD_Y) {
   w.root(0, 0.53 - low * 0.12, -0.2);
   w.r(B.hips, 1.1 + low * 0.15).r(B.spine, 0.14 + low * 0.05).r(B.chest, 0.1 + low * 0.08);
   w.r(B.neck, -0.55 - low * 0.2).r(B.head, -0.33 - low * 0.1);
-  w.ik(LIMB.armL, 0.2, 0.13, 0.17 - low * 0.03, 1, 1).ik(LIMB.armR, -0.2, 0.13, 0.17 - low * 0.03, 1, 1);
-  w.ik(LIMB.legL, 0.11, 0.08, -0.12 + low * 0.06, 1, 1).ik(LIMB.legR, -0.11, 0.08, -0.12 + low * 0.06, 1, 1);
+  w.ik(LIMB.armL, 0.2, heights[0], 0.17 - low * 0.03, 1, 1).ik(LIMB.armR, -0.2, heights[1], 0.17 - low * 0.03, 1, 1);
+  w.ik(LIMB.legL, 0.11, heights[2], -0.12 + low * 0.06, 1, 1).ik(LIMB.legR, -0.11, heights[3], -0.12 + low * 0.06, 1, 1);
   fist(w, 0); fist(w, 1);
   w.contact(1, 1, 1, 1);
   breathe(w, c);
@@ -682,18 +688,27 @@ export function gaitFrequency(g: Gait, speedU: number) {
   }
 }
 const cycle = { dz: 0, dy: 0, inStance: 0 };
-function limbCycle(phase: number, offset: number, duty: number, sweep: number, lift: number) {
+function limbCycle(phase: number, offset: number, duty: number, sweep: number, lift: number, grounded = false) {
   const p = ((phase - offset) % 1 + 1) % 1;
   const s = (p - duty) / (1 - duty);
-  cycle.dz = sweep * (p < duty ? 0.5 - p / duty : -0.5 + s * s * (3 - 2 * s));
-  cycle.dy = p < duty ? 0 : lift * sin(Math.PI * s);
+  if (grounded && p >= duty) {
+    // Clear the trail early, then ease forward into touchdown with zero end acceleration.
+    cycle.dz = sweep * (-0.5 + s * s * s * (10 - 15 * s + 6 * s * s));
+    cycle.dy = lift * sin(Math.PI * s * (1.6 - 0.6 * s));
+  } else {
+    cycle.dz = sweep * (p < duty ? 0.5 - p / duty : -0.5 + s * s * (3 - 2 * s));
+    cycle.dy = p < duty ? 0 : lift * sin(Math.PI * s);
+  }
   cycle.inStance = p < duty ? 1 : 0;
   return cycle;
 }
 const WALK_OFF = new Float32Array(4);
 const GALLOP_OFF = new Float32Array([0.5, 0.6, 0, 0.1]); // transverse-like gallop (design assumption: no chimp-specific source)
 /** sway scales the walk's lateral sway and vertical bob (1 = the ordinary walk); liftK the swing height. */
-function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, liftK0 = 1) {
+function quadGait(w: Pw, c: PoseCtx, kind: 'walk' | 'sneak' | 'gallop' | 'clamber', sway = 1, liftK0 = 1) {
+  const gallop = kind === 'gallop', sneak = kind === 'sneak';
+  const grounded = c.groundedGait && !c.inTree && (kind === 'walk' || sneak);
+  const heights = grounded ? GROUND_Y : QUAD_Y;
   const f = c.freq > 0 ? c.freq : gaitFrequency(gallop ? 'gallop' : sneak ? 'sneak' : 'walk', c.speedU);
   const duty = gallop ? 0.38 : sneak ? 0.66 : 0.62;
   // Stance sweep = stride × duty: with the phase driven by distance ÷ stride the planted limb moves back in body
@@ -702,17 +717,19 @@ function quadGait(w: Pw, c: PoseCtx, gallop: boolean, sneak: boolean, sway = 1, 
   const ph = c.phase;
   const lim = c.injury > 0.25 ? clamp((c.injury - 0.25) * 1.6, 0, 1) : 0; // limp on the right hind
   const low = sneak ? 0.35 : gallop ? 0.15 : 0;
-  quadStance(w, c, low);
+  quadStance(w, c, low, heights);
   // Walk footfalls from the individual limb phase (lateral or diagonal sequence) [M, Finestone et al. 2018].
   const off = gallop ? GALLOP_OFF : (WALK_OFF[0] = c.lp, WALK_OFF[1] = (c.lp + 0.5) % 1, WALK_OFF[2] = 0, WALK_OFF[3] = 0.5, WALK_OFF);
   const liftK = (1 - 0.4 * c.lapse) * liftK0 * (1 - c.settle); // time-lapse: lower, quicker swings; stopped: the swing comes down
   for (let l = 0; l < 4; l++) {
     let sw = sweep * (l < 2 ? 1 : 0.95);
     if (l === 3) sw *= 1 - lim * 0.55;
-    const { dz, dy, inStance } = limbCycle(ph, off[l], duty, sw, liftK * (gallop ? l < 2 ? 0.13 : 0.12 : l < 2 ? 0.075 : 0.07) * (l === 3 ? 1 - lim * 0.5 : 1));
+    const { dz, dy, inStance } = limbCycle(ph, off[l], duty, sw, liftK * (gallop ? l < 2 ? 0.13 : 0.12 : l < 2 ? 0.075 : 0.07) * (l === 3 ? 1 - lim * 0.5 : 1), grounded);
     const stance = inStance || c.settle > 0.9 ? 1 : 0; // a settled limb is on the ground wherever its swing had reached
     const reachZ = gallop ? (l < 2 ? 0.08 : -0.04) : 0;
-    w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? 0.13 : 0.08) + dy, (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ, 1, l < 2 ? 0.55 + stance * 0.45 : 0.6 + stance * 0.4);
+    // Keep the swing pitch in body space. Inheriting the shin rotation can drive the toes below the supporting limbs.
+    const lock = grounded || stance ? 1 : l < 2 ? 0.55 : 0.6;
+    w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), heights[l] + dy, (l < 2 ? 0.17 - low * 0.03 : -0.12 + low * 0.06) + dz + reachZ, 1, lock);
     w.v[PI.contact + l] = stance;
     if (l < 2 && !stance) w.r(l ? B.handR : B.handL, -dy * 3, 0, 0);
     if (l >= 2 && !stance) w.r(l === 2 ? B.footL : B.footR, dy * 4, 0, 0);
@@ -978,20 +995,20 @@ function hootLimb(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
 export const CLIPS: Record<string, Clip> = {
   bind(w) { w.set('ground', 1); },
   portrait(w, c) { sitBase(w, c, 0); w.r(B.neck, -0.1).r(B.head, 0.05); w.r(B.hips, -0.2); },
-  stand(w, c) { quadStance(w, c); idleHead(w, c); earFlick(w, c); },
+  stand(w, c) { quadStance(w, c, 0, c.groundedGait && !c.inTree ? GROUND_Y : QUAD_Y); idleHead(w, c); earFlick(w, c); },
   walk(w, c) {
     // Border-patrol variants (patrol.ts, stylization of docs/realism-design.md §5.3.1 P4a): the silent file walk is
     // tight (little sway, head held steady and up along the file, no fidgets); the walk home is looser.
-    if (c.role === PatrolRole.walkFile) { quadGait(w, c, false, false, 0.5); w.a(B.neck, -0.14).a(B.head, -0.05); return; }
-    if (c.role === PatrolRole.walkLoose) { quadGait(w, c, false, false, 1.7, 1.15); w.a(B.neck, -0.05).a(B.head, 0.03 * cos(c.phase * TAU * 2)); earFlick(w, c); return; }
-    quadGait(w, c, false, false);
+    if (c.role === PatrolRole.walkFile) { quadGait(w, c, 'walk', 0.5); w.a(B.neck, -0.14).a(B.head, -0.05); return; }
+    if (c.role === PatrolRole.walkLoose) { quadGait(w, c, 'walk', 1.7, 1.15); w.a(B.neck, -0.05).a(B.head, 0.03 * cos(c.phase * TAU * 2)); earFlick(w, c); return; }
+    quadGait(w, c, 'walk');
   },
-  gallop(w, c) { quadGait(w, c, true, false); if (c.role === 2) { w.pose.propR = PROP.branch; w.set('bristle', 1); } else if (c.role === 1) w.set('bristle', 1); },
+  gallop(w, c) { quadGait(w, c, 'gallop'); if (c.role === 2) { w.pose.propR = PROP.branch; w.set('bristle', 1); } else if (c.role === 1) w.set('bristle', 1); },
   sneak(w, c) {
     // Patrol in neighbour range: low and careful (high duty, slow cadence from the sneak gait), steadier than the
     // ordinary sneak, head up rather than bobbing; the look system scans slowly (patrol.ts).
-    if (c.role === PatrolRole.sneakCareful) { quadGait(w, c, false, true, 0.6, 1.2); w.a(B.neck, -0.24).a(B.head, -0.12); return; }
-    quadGait(w, c, false, true); idleHead(w, c, 1.4);
+    if (c.role === PatrolRole.sneakCareful) { quadGait(w, c, 'sneak', 0.6, 1.2); w.a(B.neck, -0.24).a(B.head, -0.12); return; }
+    quadGait(w, c, 'sneak'); idleHead(w, c, 1.4);
   },
   swagger(w, c) {
     bipedGait(w, c, 1);
@@ -1007,7 +1024,7 @@ export const CLIPS: Record<string, Clip> = {
   // cycle by the distance moved), a little crouched, with hands and feet closed round what they step on instead of
   // the walk's knuckles and flat soles, and the head up to look where it goes.
   clamber(w, c) {
-    quadGait(w, c, false, false, 0.8, 1.25);
+    quadGait(w, c, 'clamber', 0.8, 1.25);
     grip(w, 0, 0.85); grip(w, 1, 0.85); toeGrip(w);
     w.v[PI.root + 1] -= 0.03;
     w.a(B.neck, -0.14).a(B.head, -0.08);
