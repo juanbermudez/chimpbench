@@ -125,3 +125,31 @@ test('trunk-2m fig has exposed root toes with supports on the drawn wood', t => 
   }
   assert.ok(planted.size >= 3, 'at least three roots break the soil beyond the trunk');
 });
+
+test('a downhill grip on the smaller seed 48 fig follows the exposed lower trunk', t => {
+  const { owner, vegetation, culler, terrain } = patch(true);
+  t.after(() => owner.dispose());
+  const tree = 100060; // Ficus natalensis on the bank.
+  const bole = culler.kinds.find(k => k.name === 'boles')!;
+  const i = bole.streams.find(s => s.name === 'aObj')!.src.indexOf(vegetation.objOfTree(tree));
+  assert.ok(i >= 0);
+  const sweep = sweepDescriptor(bole.colour.geometry)!;
+  const data = sweep.texture.image.data as Float32Array;
+  const start = bole.streams.find(s => s.name === 'aCrown')!.src[i];
+  const matrix = new T.Matrix4().fromArray(bole.matrices, i * 16);
+  const ground = new T.Vector3(), grip = new T.Vector4();
+  let samples = 0;
+  for (let j = 0; j < sweep.sides; j++) {
+    const a = new T.Vector3().fromArray(data, (start + j) * 8);
+    const b = new T.Vector3().fromArray(data, (start + j + sweep.sides + 1) * 8);
+    const point = a.lerp(b, 0.6).applyMatrix4(matrix);
+    assert.ok(terrain.surfaceAt!(point.x, point.z, ground));
+    if (point.y < ground.x) continue;
+    const angle = j * 2 * Math.PI / sweep.sides;
+    assert.ok(vegetation.trunkAt(tree, point.y, grip, angle));
+    const actual = new T.Vector3(grip.x + grip.w * Math.cos(angle), grip.y, grip.z + grip.w * Math.sin(angle));
+    assert.ok(actual.distanceTo(point) <= 0.002, `grip error ${actual.distanceTo(point)} m`);
+    samples++;
+  }
+  assert.ok(samples > 0);
+});

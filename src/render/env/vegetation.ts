@@ -428,7 +428,13 @@ function boleAt(t: Bole, y: number, angle: number, out: THREE.Vector4) {
   const upper = y >= t.midY;
   const a = upper ? t.midY : t.g-0.5, b = upper ? t.topY : t.midY;
   const u = THREE.MathUtils.clamp((y-a)/(b-a),0,1);
-  const k = upper ? 0.45+0.55*u : 0.45*u;
+  let k = upper ? 0.45+0.55*u : 0.45*u;
+  if (t.surface && y < t.g) {
+    // On a slope the bottom ring sits deeper than the nominal half metre. Follow the drawn edge to the ground ring.
+    const bottom = t.surface.heights[0];
+    const groundLean = 0.45 * (t.g - a) / (b - a);
+    k = groundLean * THREE.MathUtils.clamp((y - bottom) / (t.g - bottom), 0, 1);
+  }
   const r = t.girth*(upper ? 0.7 : 1);
   const radius = t.surface ? surfaceRadius(t.surface,y,angle) : woodRadius(r,u,0.7*r,t.fins,y-t.g,angle);
   return out.set(t.x+t.lx*k,y,t.z+t.lz*k,radius);
