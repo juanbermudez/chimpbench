@@ -344,7 +344,7 @@ export interface FeedSource {
 }
 
 interface Limb { lobeRadius?: number; a: THREE.Vector3; b: THREE.Vector3; r: number; endRadius?: number }
-export interface RootFin { angle: number; amplitude: number; height: number }
+export interface RootFin { angle: number; amplitude: number; height: number; rib?: number }
 interface BoleSurface { heights: number[]; radii: Float32Array; sides: number }
 interface Bole {
   x: number; z: number; g: number; lx: number; lz: number; midY: number; topY: number; girth: number;
@@ -358,6 +358,8 @@ export function woodRadius(r: number, t: number, endRadius?: number, fins?: read
   if (fins) for (let i = 0; i < fins.length; i++) {
     const f = fins[i], d = Math.max(0,Math.cos(angle-f.angle));
     radius += f.amplitude*Math.exp(-Math.max(0,h)/f.height)*d**8;
+    // The narrow ridge runs up the exposed face of a plank root. Keep the buried skirt and upper bole intact.
+    if (f.rib && h >= 0 && h < 2.4) radius += f.rib * (1 - h / 2.4) ** 2 * d ** 24;
   }
   return radius;
 }
@@ -1143,6 +1145,9 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     // Buttresses: large figs and Pterygota flare into plank roots chimps drum on.
     if (flared) {
       const fins_ = 3 + Math.floor(rand() * 3 + arch.buttress * 2);
+      // Promote three to five existing fig roots. Shorter roots on the smaller figs carry correspondingly less wood.
+      const ribs = simTree && /ficus/i.test(simTree.species) ? Math.max(3, fins_ - 2) : 0;
+      const phase = Math.floor(placeHash(x, z, 83) * fins_);
       color.setHSL(0.08, 0.12, 0.62 + rand() * 0.18);
       const start = fins.length;
       let reachSum = 0, tallMax = 0;
@@ -1150,7 +1155,11 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         const a = i / fins_ * Math.PI * 2 + rand() * 0.6;
         const reach = girth * (2.2 + rand() * 2.4) * arch.buttress + 0.4;
         const tall = girth * (2.4 + rand() * 3) * arch.buttress + 0.6;
-        if (sweepWood) bole.fins.push({ angle: a, amplitude: Math.min(girth*0.48,reach*0.13), height: Math.min(0.65,tall*0.22) });
+        if (sweepWood) {
+          const main = (i * ribs + phase) % fins_ < ribs;
+          bole.fins.push({ angle: a, amplitude: Math.min(girth * 0.48, reach * 0.13), height: Math.min(0.65, tall * 0.22),
+            rib: main ? reach * 0.19 : 0 });
+        }
         const bx = x + Math.cos(a) * girth * 0.55, bz = z + Math.sin(a) * girth * 0.55;
         dummy.position.set(bx, g - 0.25, bz);
         dummy.rotation.set(0, -a, 0);
