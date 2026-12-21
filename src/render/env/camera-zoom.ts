@@ -4,7 +4,7 @@
 
 export type ZoomBand = 'overview' | 'strategy' | 'field';
 export const RTS_ZOOM_MIN = 0.62, RTS_ZOOM_MAX = 6;
-export const ORBIT_MIN = 3.5, ORBIT_MAX = 70;
+export const CLOSE_FOLLOW_MIN = 1.6, ORBIT_MIN = 3.5, ORBIT_MAX = 70;
 export const CLOSE_FOV = 42;
 /** Distance of the strategy camera from its focus (m): the dolly-zoom blend starts and ends there. */
 export const RTS_DISTANCE = 260;

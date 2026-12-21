@@ -5,7 +5,7 @@ import { axisSide, crossesLine, groupFrame, outsideDeadZone, pushOutOfTrunks, si
 import { POINT, boundRows, coverage, coverageScratch, createView, grazingEligible, scoreSubject, setBasis, type PoseSnapshot, type PosedProxy } from './camera-rules';
 import { rtsDistanceFor, zoomForSpan } from './field';
 import {
-  CLOSE_FOV, ORBIT_MAX, ORBIT_MIN, ORBIT_NOTCH, RTS_DISTANCE, RTS_NOTCH, RTS_ZOOM_MAX, RTS_ZOOM_MIN, ZOOM_TAU,
+  CLOSE_FOLLOW_MIN, CLOSE_FOV, ORBIT_MAX, ORBIT_MIN, ORBIT_NOTCH, RTS_DISTANCE, RTS_NOTCH, RTS_ZOOM_MAX, RTS_ZOOM_MIN, ZOOM_TAU,
   WHEEL_BLEND_SECONDS, blendDuration, blendFrame, distanceForFrame, easeInOut, fovForFrame, frameHeightPersp, lensRadius, pitchForDistance,
   springStep, terrainLift, wheelBlendFrame, zoomBand, type ZoomBand,
 } from './camera-zoom';
@@ -90,6 +90,8 @@ export interface CameraRig {
    * cinematic. Zoom and orbit keep following. zoomIn: the strategy view also zooms in to at least the party framing.
    */
   follow(id: number, zoomIn?: boolean): void;
+  /** Enter a 1.6 m upper-body follow. Detach, change subjects or zoom out past 3.5 m to restore ordinary zoom. */
+  followClose(id: number): boolean;
   /** True while the focus is still gliding to a newly followed animal. */
   readonly followGliding: boolean;
   panTo(x: number, z: number): void;
@@ -232,7 +234,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     configureControls();
   }
   function resetFollow() {
-    if (placement === 'head') setPlacement('orbit');
+    if (placement === 'head' || placement === 'portrait') setPlacement('orbit');
     followReady = false; resetClose(); subjectHost = -1;
   }
   // Orbit limits are per mode: the orthographic camera stays far back (zoom frames the view, or its near plane cuts
@@ -275,9 +277,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   const rtsZoom = new Float64Array([Math.log(1.04), 0]);
   let rtsZoomTarget = 1.04, rtsZoomSet = 1.04;
   const orbit = new Float64Array([Math.log(CLOSE_DEFAULT), 0]);
-  let orbitTarget = CLOSE_DEFAULT, orbitMin = ORBIT_MIN;
+  let orbitTarget = CLOSE_DEFAULT;
   let userOffset = 0, lift = 0, eSet = NaN, lastD = CLOSE_DEFAULT;
-  let placement: 'orbit' | 'placed' | 'head' = 'orbit';
+  let placement: 'orbit' | 'placed' | 'head' | 'portrait' = 'orbit';
   let rtsElevation = RTS_ELEVATION, rtsAzimuth = Math.atan2(113, 161);
   let anchored = false;
   const pointer = { x: 0, y: 0 };
@@ -357,7 +359,6 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       setPlacement('orbit');
       const az = azimuthOf(close, controls.target);
       controls.target.set(pos.x, pos.y + 1.1, pos.z);
-      orbitMin = ORBIT_MIN;
       orbitTarget = clampN(orbitTarget, ORBIT_MIN, ORBIT_MAX);
       orbit[0] = Math.log(orbitTarget); orbit[1] = 0;
       placeClose(az, clampN(pitchForDistance(orbitTarget) + userOffset, 0.03, 1.5), orbitTarget);
@@ -386,6 +387,20 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       rtsZoomTarget = Math.max(2.2, rtsZoomTarget);
       if (reduceMotion.matches) setZoomNow(rtsZoomTarget);
     }
+  }
+
+  function followClose(id: number) {
+    if (mode === 'cinematic' || !findChimp(id)?.alive || !getPosition(id, pos)) return false;
+    setView('close', id);
+    follow(id);
+    if (placement !== 'portrait') {
+      setPlacement('portrait');
+      gliding = true; glideReady = false;
+    }
+    orbitTarget = CLOSE_FOLLOW_MIN;
+    orbit[1] = 0;
+    if (reduceMotion.matches) orbit[0] = Math.log(orbitTarget);
+    return true;
   }
 
   function panTo(x: number, z: number) {
@@ -989,9 +1004,10 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       rtsZoomTarget = clampN(zoom, zoomMin(), RTS_ZOOM_MAX);
       if (zoom > RTS_ZOOM_MAX) zoomThroughIn(rtsFrame(zoom));
     } else {
-      setPlacement('orbit'); orbitMin = ORBIT_MIN;
+      if (placement !== 'portrait') setPlacement('orbit');
       const distance = orbitTarget * ORBIT_NOTCH ** notches;
-      orbitTarget = clampN(distance, ORBIT_MIN, ORBIT_MAX);
+      orbitTarget = clampN(distance, placement === 'portrait' ? CLOSE_FOLLOW_MIN : ORBIT_MIN, ORBIT_MAX);
+      if (placement === 'portrait' && orbitTarget >= ORBIT_MIN) setPlacement('orbit');
       if (distance > ORBIT_MAX) zoomThroughOut(frameHeightPersp(distance, CLOSE_FOV));
     }
   };
@@ -1048,7 +1064,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     mode = 'close'; modeCam = close; controls.object = close;
     orbitTarget = clampN(distanceForFrame(hf, CLOSE_FOV), ORBIT_MIN, ORBIT_MAX);
     orbit[0] = Math.log(d); orbit[1] = -rtsZoom[1];
-    userOffset = 0; setPlacement('orbit'); orbitMin = ORBIT_MIN; followReady = false;
+    userOffset = 0; setPlacement('orbit'); followReady = false;
     const tg = controls.target;
     if (followId === null) tg.y = height(tg.x, tg.z) + 1;
     lift = terrainLift(tg.x, tg.y, tg.z, d, az, pitchForDistance(d), height);
@@ -1089,7 +1105,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   function correctClose(dt: number, az: number, base: number, d: number) {
     closeGrace = Math.max(0, closeGrace - dt);
     const r = followId === null ? undefined : rowOf(followId);
-    const enabled = r && placement === 'orbit' && !gliding && !dragging && !blending && !closeGrace && !orbitLeft;
+    const enabled = r && placement !== 'placed' && !gliding && !dragging && !blending && !closeGrace && !orbitLeft;
     const tg = controls.target;
     closeTick -= dt;
     if (enabled && closeTick <= 0) {
@@ -1099,7 +1115,8 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
         prepare();
         scoreSubject(view, r, rows, true, scratch, sample, true);
         const seen = sample.seen, heads = sample.headSeen;
-        if (seen < 14 || heads < 3) {
+        const minSeen = placement === 'portrait' ? 14 - sample.outside : 14;
+        if (heads < 3 || seen < minSeen) {
           clearTime = 0;
           let best = seen, side = wantYaw < 0 ? -1 : 1;
           const depth = obstacles.crownDepth(close.position);
@@ -1114,7 +1131,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
                   opts.trunkIndex?.(r.hostTree) ?? subjectHost, 0.1) || obstacles.segment(closeEye, tg, tg, 0).ground) continue;
             projectView(closeEye, tg, close, close.fov);
             scoreSubject(view, r, rows, true, scratch, sample, true);
-            const pass = sample.seen >= 14 && sample.headSeen >= 3;
+            const pass = sample.seen >= minSeen && sample.headSeen >= 3;
             if (pass || sample.seen >= seen + 2 && sample.seen > best && sample.headSeen >= heads) {
               wantYaw = yaw; wantPitch = pitch; best = sample.seen;
               if (pass) break;
@@ -1141,6 +1158,10 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
         close.position.add(shift.copy(tmp).sub(controls.target));
         controls.target.copy(tmp);
       }
+    } else if (placement === 'portrait' && orbitTarget < ORBIT_MIN) {
+      orbitTarget = ORBIT_MIN;
+      orbit[1] = 0;
+      if (reduceMotion.matches) orbit[0] = Math.log(orbitTarget);
     }
     placement = next;
     const near = placement === 'head' ? MACRO_NEAR : CLOSE_NEAR;
@@ -1151,7 +1172,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   }
   function placeHead(id: number, el: number, az: number) {
     const row = rowOf(id);
-    if (!row || !getPosition(id, pos)) return false;
+    if (!row) return false;
     const head = tmp.fromArray(row.points, POINT.head);
     if (!Number.isFinite(head.x) || !Number.isFinite(head.y) || !Number.isFinite(head.z)) return false;
     orbitEye(closeEye, head, az, el, MACRO_DISTANCE);
@@ -1168,33 +1189,44 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
   }
 
   function updateClose(dt: number, elapsed: number, selectedId: number | null, simRate: number) {
-    if (placement === 'head') {
-      if (followId !== null && placeHead(followId, eSet, azimuthOf(close, controls.target))) return;
-      setPlacement('orbit');
-    }
     if (followId !== null && getPosition(followId, pos)) {
+      if (placement === 'head') {
+        if (placeHead(followId, eSet, azimuthOf(close, controls.target))) return;
+        setPlacement('orbit');
+      }
       subject.copy(pos);
       pos.y += 1.1;
+      if (placement === 'portrait') {
+        const row = rowOf(followId);
+        if (row) {
+          tmp.fromArray(row.points, POINT.chest).lerp(closeEye.fromArray(row.points, POINT.head), 0.5);
+          if (Number.isFinite(tmp.lengthSq())) pos.copy(tmp);
+        }
+      }
       // A new follow glides in first; the speed-capped tracking spring takes over from where the glide ends.
       if (!gliding) updateFollow(dt, elapsed, pos, simRate);
       else if (chaseFocus(dt, pos.x, pos.y, pos.z, close, frameHeightPersp(close.position.distanceTo(controls.target), close.fov))) { followEvent({ type: 'arrived' }); followReady = false; }
       hasSubject = true;
       subjectIds[0] = followId; subjectCount = 1;
-    } else if (selectedId !== null && getPosition(selectedId, subject)) { hasSubject = true; subjectIds[0] = selectedId; subjectCount = 1; }
+    } else {
+      if (placement === 'portrait' || placement === 'head') followEvent({ type: 'lost' });
+      if (selectedId !== null && getPosition(selectedId, subject)) { hasSubject = true; subjectIds[0] = selectedId; subjectCount = 1; }
+    }
     controls.update(dt);
     const tg = controls.target;
     off.subVectors(close.position, tg);
     const dNow = Math.max(off.length(), 1e-3), eNow = Math.asin(clampN(off.y / dNow, -1, 1)), az = Math.atan2(off.x, off.z) - yawBias;
     if (!Number.isFinite(eSet) || Math.abs(dNow - lastD) > 0.02 * Math.max(1, lastD)) {
       // Moved from outside the rig (a script set position/target): adopt it as the new orbit.
-      orbit[0] = Math.log(dNow); orbit[1] = 0; orbitTarget = dNow; orbitMin = Math.min(ORBIT_MIN, dNow);
-      userOffset = eNow - pitchForDistance(dNow); lift = 0; setPlacement('placed');
+      setPlacement('placed');
+      orbit[0] = Math.log(dNow); orbit[1] = 0; orbitTarget = dNow;
+      userOffset = eNow - pitchForDistance(dNow); lift = 0;
     } else {
       userOffset += eNow - eSet;
       // A placed or tilted camera may start outside the wheel pitch range.
       // Ease back while preserving the point under the cursor instead of
       // clamping the whole excess angle on the first notch.
-      if (placement === 'orbit') {
+      if (placement !== 'placed') {
         const limit = clampN(userOffset, -OFFSET_MAX, OFFSET_MAX);
         userOffset += (limit - userOffset) * (reduceMotion.matches ? 1 : 1 - Math.exp(-dt / 0.22));
       }
@@ -1202,7 +1234,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     springStep(orbit, Math.log(orbitTarget), ZOOM_TAU, dt);
     const d = Math.exp(orbit[0]);
     const base = pitchForDistance(d) + userOffset;
-    if (placement === 'orbit') {
+    if (placement !== 'placed') {
       const want = terrainLift(tg.x, tg.y, tg.z, d, az, base, height);
       lift += (want - lift) * (1 - Math.exp(-dt / (want > lift ? 0.25 : 0.8)));
     } else lift = 0;
@@ -1295,7 +1327,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       modeCam = close; controls.object = close;
       const id = selectedId ?? findChimp()?.id ?? -1;
       orbitTarget = CLOSE_DEFAULT; orbit[0] = Math.log(CLOSE_DEFAULT); orbit[1] = 0;
-      userOffset = 0; lift = 0; orbitMin = ORBIT_MIN;
+      userOffset = 0; lift = 0;
       controls.target.copy(prevFocus);
       placeClose(az, pitchForDistance(CLOSE_DEFAULT), CLOSE_DEFAULT);
       focusChimp(id, true);
@@ -1415,6 +1447,9 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     if (modeCam === rts) return rtsFrame(rts.zoom);
     return frameHeightPersp(modeCam.position.distanceTo(focusOf(modeCam)), (modeCam as THREE.PerspectiveCamera).fov);
   }
+  function focusDistance(cam: THREE.Camera) {
+    return cam.position.distanceTo(placement === 'portrait' ? controls.target : subject);
+  }
 
   return {
     get camera() { return blending ? blendCam : modeCam; },
@@ -1426,7 +1461,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     get subjectHost() { return subjectHost; },
     set subjectHost(v) { subjectHost = v; hostId = subjectCount ? subjectIds[0] : -1; },
     get cutDip() { return cutDip; },
-    get focusDistance() { const cam = blending ? blendCam : modeCam; return hasSubject && mode !== 'rts' ? cam.position.distanceTo(subject) : 0; },
+    get focusDistance() { return hasSubject && mode !== 'rts' ? focusDistance(blending ? blendCam : modeCam) : 0; },
     get lens() { return lens; },
     get blending() { return blending; },
     log,
@@ -1435,7 +1470,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     set followId(v) { if (v !== followId) resetFollow(); followId = v; gliding = false; glideReady = false; configureControls(); },
     get followGliding() { return gliding; },
     get shotSubject() { return mode === 'cinematic' && shot ? shotView : null; },
-    setView, focusChimp, follow, panTo, reset,
+    setView, focusChimp, follow, followClose, panTo, reset,
     resize(width, h) {
       const fullMap = field && rtsZoomTarget === rtsFrame(1) / mapSize;
       widthPx = width; heightPx = h;
@@ -1476,7 +1511,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       }
       const drawn = blending ? blendCam : modeCam;
       if (drawn instanceof THREE.PerspectiveCamera) {
-        drawn.focus = drawn.position.distanceTo(hasSubject ? subject : focusOf(drawn));
+        drawn.focus = hasSubject ? focusDistance(drawn) : drawn.position.distanceTo(focusOf(drawn));
       }
       updateLens(dt, selectedId);
     },
@@ -1489,13 +1524,14 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     },
     shadowExtent() { return blending ? THREE.MathUtils.lerp(from.ext, modeExtent(modeCam), blendU) : modeExtent(modeCam); },
     setOrbit(d, elevation, azimuth, snap = false) {
-      if (mode !== 'close') return;
-      setPlacement('orbit'); stopNavigation(); resetClose(); orbitMin = Math.min(ORBIT_MIN, d);
-      orbitTarget = clampN(d, orbitMin, ORBIT_MAX);
+      if (mode !== 'close' || !Number.isFinite(d) || d <= 0 ||
+          elevation !== null && !Number.isFinite(elevation) || azimuth !== null && !Number.isFinite(azimuth)) return;
+      setPlacement('orbit'); stopNavigation(); resetClose();
+      orbitTarget = Math.min(d, ORBIT_MAX);
       if (snap) { orbit[0] = Math.log(orbitTarget); orbit[1] = 0; }
       const dd = Math.exp(orbit[0]);
       if (elevation !== null) userOffset = elevation - pitchForDistance(orbitTarget);
-      const az = azimuth === null ? azimuthOf(close, controls.target) : Math.atan2(Math.cos(azimuth), Math.sin(azimuth));
+      const az = azimuth === null ? azimuthOf(close, controls.target) : Math.PI / 2 - azimuth;
       const base = pitchForDistance(dd) + userOffset;
       if (snap) lift = terrainLift(controls.target.x, controls.target.y, controls.target.z, dd, az, base, height);
       placeClose(az, clampN(base + lift, 0.03, 1.5), dd);
@@ -1504,7 +1540,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
     setHeadOrbit(id, elevation, azimuth) {
       if (mode !== 'close' || !Number.isFinite(azimuth) || !Number.isFinite(elevation) || elevation < 0 || elevation > 1.5) return false;
       snapshot = currentPoses();
-      if (!placeHead(id, elevation, Math.PI / 2 - azimuth)) return false;
+      if (!getPosition(id, pos) || !placeHead(id, elevation, Math.PI / 2 - azimuth)) return false;
       stopNavigation(); resetClose(); blending = false;
       if (id !== followId) subjectHost = -1;
       followId = id; gliding = glideReady = false;
@@ -1527,7 +1563,7 @@ export function createCameraRig(dom: HTMLElement, world: World, height: (x: numb
       resetClose(); controls.target.set(lx, ly, lz);
       close.position.set(cx, cy, cz);
       const d = Math.max(0.05, close.position.distanceTo(controls.target));
-      orbit[0] = Math.log(d); orbit[1] = 0; orbitTarget = d; orbitMin = Math.min(ORBIT_MIN, d);
+      orbit[0] = Math.log(d); orbit[1] = 0; orbitTarget = d;
       const e = elevationOf(close, controls.target);
       userOffset = e - pitchForDistance(d); lift = 0;
       close.lookAt(controls.target);

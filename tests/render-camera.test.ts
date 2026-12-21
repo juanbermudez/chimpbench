@@ -305,6 +305,85 @@ test('macro placement declines stale, missing, nonfinite or obstructed poses wit
   rig.dispose();
 });
 
+test('only deliberate close follow extends wheel zoom to 1.6 m and frames the posed upper body', () => {
+  const row = actor(1, 24, 0);
+  row.points.set([24.2, 0.72, 0, 24.4, 0.96, 0], 6);
+  const poses = { rows: [row], serial: 1, count: 1 };
+  const { rig, tick, wheel, key } = navigation(160, { keptProxies: () => poses });
+  const distance = () => rig.camera.position.distanceTo(rig.target);
+  const zoomIn = () => { for (let i = 0; i < 6; i++) wheel(-300); tick(120); };
+  assert.equal(rig.followClose(3), false);
+  assert.equal(rig.mode, 'rts');
+  rig.setView('close', 1); rig.follow(1, true); tick(60);
+  zoomIn();
+  assert.ok(Math.abs(distance() - 3.5) < 1e-6);
+  assert.ok(rig.followClose(1));
+  tick();
+  assert.ok(distance() > 1.6 && distance() < 3.5);
+  tick(120);
+  assert.ok(Math.abs(distance() - 1.6) < 1e-6);
+  assert.equal(rig.followId, 1);
+  assert.equal(rig.followGliding, false);
+  assert.equal(rig.camera.near, 0.4);
+  assert.ok(rig.target.distanceTo(new Vector3(24.3, 0.84, 0)) < 0.1);
+  assert.ok(Math.abs(rig.focusDistance - 1.6) < 0.1);
+  wheel(100); tick(90);
+  assert.ok(distance() > 1.6 && distance() < 2);
+  zoomIn();
+  assert.ok(Math.abs(distance() - 1.6) < 1e-6);
+  for (let i = 0; i < 3; i++) wheel(300);
+  tick(90); zoomIn();
+  assert.ok(Math.abs(distance() - 3.5) < 1e-6);
+  rig.followClose(1); tick(120);
+  key('d'); tick(4); key('d', false);
+  assert.equal(rig.followId, null);
+  zoomIn();
+  assert.ok(Math.abs(distance() - 3.5) < 1e-6);
+  rig.dispose();
+});
+
+test('losing the rendered subject ends both forms of close follow', () => {
+  const world = { size: 160, chimps: [{ id: 1, alive: true }] } as World;
+  const poses = { rows: [actor(1, 0, 0)], serial: 1, count: 1 };
+  let present = true;
+  const rig = createCameraRig(cameraElement(), world, () => 0, (_, p) => {
+    p.set(0, 0, 0); return present;
+  }, new Float32Array(), undefined, { keptProxies: () => poses });
+  for (const macro of [false, true]) {
+    present = true;
+    assert.ok(rig.followClose(1));
+    if (macro) assert.ok(rig.setHeadOrbit(1, 0.15, 0));
+    present = false;
+    for (let i = 0; i < 120; i++) rig.update(1 / 60, i / 60, null);
+    assert.equal(rig.followId, null);
+    assert.equal(rig.subjectCount, 0);
+    assert.equal(rig.camera.near, 0.4);
+    assert.ok(Math.abs(rig.camera.position.distanceTo(rig.target) - 3.5) < 1e-6);
+  }
+  rig.dispose();
+});
+
+test('close follow keeps trunk clearance across a window swap and releases on retarget', () => {
+  const { rig, tick } = navigation(8000);
+  assert.ok(rig.followClose(1));
+  assert.equal(rig.mode, 'close');
+  tick(120);
+  const camera = rig.camera;
+  assert.ok(Math.abs(camera.position.distanceTo(rig.target) - 1.6) < 1e-6);
+  const trunk = new Float32Array([camera.position.x, camera.position.z, 0.4, 12]);
+  rig.setObstacles(new Float32Array(), trunk, 16, 0);
+  tick();
+  assert.ok(Math.hypot(camera.position.x - trunk[0], camera.position.z - trunk[1]) >= 1 - 1e-6);
+  assert.equal(rig.followId, 1);
+  rig.setObstacles(new Float32Array(), new Float32Array(), 0, 0);
+  tick(120);
+  assert.ok(Math.abs(camera.position.distanceTo(rig.target) - 1.6) < 1e-6);
+  rig.follow(2); tick(180);
+  assert.equal(rig.followId, 2);
+  assert.ok(Math.abs(camera.position.distanceTo(rig.target) - 3.5) < 1e-6);
+  rig.dispose();
+});
+
 test('the field probe frames 8 km on the RTS camera without changing the wheel limit', () => {
   const { rig, tick, wheel } = navigation(8000);
   rig.setView('close', 1); tick();
@@ -360,6 +439,11 @@ test('focus glides from the rendered position, restarting cleanly on retarget an
     assert.ok(n.rig.frameHeight() < 55);
     assert.equal(n.rig.target.x, 24);
     assert.equal(n.rig.followGliding, false);
+    assert.ok(n.rig.followClose(2)); n.tick();
+    assert.equal(n.rig.blending, false);
+    assert.equal(n.rig.followGliding, false);
+    assert.equal(n.rig.target.x, -18);
+    assert.ok(Math.abs(n.rig.camera.position.distanceTo(n.rig.target) - 1.6) < 1e-8);
     n.rig.dispose();
   } finally {
     if (old) Object.defineProperty(globalThis, 'matchMedia', old);
