@@ -9,13 +9,14 @@
 //        [--shot dir] (after each scenario: dir/<id>.png, the canvas alone with the interface hidden, for image gates)
 //        [--preset high|smooth|medium|low] (the Settings preset, as a user picks it; Smooth is a preset, not a quality)
 //        [--runs 3] (each scenario on that many fresh pages; the gate reads the worst of them)
-//        [--gate] (exit code 3 when a gated figure misses)
+//        [--gate] (requires --scenarios hero-orbit --query backend=webgpu, enables --gpuq --batch)
+//        [--device "adapter description"] (require an exact match in addition to the hardware check)
 //        [--hz 120] (frames paced at that rate; a headless Chrome hands them out at 60. Smooth is the 120 Hz preset:
 //                    paced at 60 the GPU idles through most of each frame, and the same passes then read longer and
 //                    less steadily, so its frame gate is read at 120)
 // Scenario ids are <view>-<speed>-<time>: view rts|close|cinematic, speed 1x|10x|1h|6h|1d|max, time day|night|storm.
 // hero-orbit is the one named shot (wave C1, gate GP-3): the close view 1.6 m from the selected animal with the
-// sculpted hero drawn, clock paused. Run it with --gpuq --batch; the gate reads batch.medianMs.
+// sculpted hero drawn, clock paused. The gate reads every batch mean.
 // With --query "backend=webgpu" the batch is one GPU timestamp range over its frames (status says whether the device
 // has timestamps), and every paced frame the frame timer returned during the recording is reported by serial next to
 // it (gpuFrames): nearest-rank p50 and p95 of the frame (first pass to present), of the part the GPU spent in passes,
@@ -27,7 +28,7 @@
 // to the rate of --hz when it is given.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-const { chromium } = await import('./lib/playwright.mjs');
+import { frameStats, gateRequestError, GP5, heroGate } from './lib/graphics-probe.mjs';
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true) : fallback; };
@@ -38,10 +39,11 @@ const dpr = Number(opt('dpr', 2));
 const out = opt('out', '');
 const motion = opt('motion', false);
 const hitches = opt('hitches', false);
-const gpuq = opt('gpuq', false), batch = opt('batch', false), heroShells = opt('heroShells', false);
-const preset = String(opt('preset', '') || ''), runs = Math.max(1, Number(opt('runs', 1)) || 1), gate = opt('gate', false);
+const gate = argv.includes('--gate');
+const gpuq = gate || opt('gpuq', false), batch = gate || opt('batch', false), heroShells = opt('heroShells', false);
+const preset = String(opt('preset', '') || ''), runs = Number(opt('runs', 1));
 const shot = opt('shot', '');
-const hz = Number(opt('hz', 0)) || 0;
+const hz = Number(opt('hz', 0));
 const doProfile = opt('profile', false), doTrace = opt('trace', false), doStartup = opt('startup', false), soak = Number(opt('soak', 0));
 const width = Number(opt('width', 1440)), height = Number(opt('height', 900));
 const quality = String(opt('quality', 'high')); // 'auto' keeps the app's auto-downgrade
@@ -60,16 +62,16 @@ const QUICK = ['rts-1x-day', 'rts-1d-day', 'rts-max-day', 'close-1x-day', 'close
 let scenarios = String(opt('scenarios', 'quick'));
 scenarios = scenarios === 'matrix' ? MATRIX : scenarios === 'quick' ? QUICK : scenarios.split(',');
 
+const request = { scenarios, tier: preset || quality, runs, hz: argv.includes('--hz') ? hz : 60,
+  width, height, dpr, query: appQuery, device: opt('device', '') };
+if (gate) {
+  const error = gateRequestError(request);
+  if (error) { console.error('gate FAIL:', error); process.exit(3); }
+}
+if (!Number.isSafeInteger(runs) || runs < 1) throw new Error('expected a positive integer --runs');
+
 const q = (arr, p) => { if (!arr.length) return 0; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * (s.length - 1) + 0.5))]; };
 const mean = arr => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
-/** Nearest rank: the smallest value with at least p of the sample at or below it. */
-const rank = (arr, p) => { if (!arr.length) return null; const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1))]; };
-const r3 = x => x == null ? null : Math.round(x * 1000) / 1000;
-// Wave C1 gates on hero-orbit at DPR 2 (GP-3, G10): GPU ms a frame may take, by tier. `batch` holds every one of the
-// three 120-frame batch means. GP-6 is the post chain's share. GP-5 is two limits: the focal animal's own mesh, and
-// everything the creature layer hands the colour pass in the shot.
-const GATES = { high: { p95: 11.0, p50: 9.5, batch: 11.0, post: 1.45 }, smooth: { p95: 6.5, batch: 6.5, post: 1.12 } };
-const GP5 = { hero: 102_000, shot: 204_000 };
 const r1 = x => Math.round(x * 10) / 10, r2 = x => Math.round(x * 100) / 100;
 
 const INIT = hz => {
@@ -98,6 +100,7 @@ const INIT = hz => {
 };
 
 async function launch() {
+  const { chromium } = await import('./lib/playwright.mjs');
   const browser = await chromium.launch({ headless: true, executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     args: ['--use-angle=metal', '--enable-gpu', '--ignore-gpu-blocklist', '--enable-precise-memory-info', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
       ...(hz > 0 ? ['--disable-frame-rate-limit', '--disable-gpu-vsync'] : [])] });
@@ -304,7 +307,7 @@ async function tracePresentations(cdp) {
     const { dataLossOccurred } = await done;
     cdp.off('Tracing.dataCollected', collect);
     if (dataLossOccurred || start == null || end == null) return null;
-    return displayed.filter(ts => ts >= start && ts < end).length;
+    return displayed.filter(ts => ts >= start && ts < end).map(ts => ts - start);
   };
 }
 
@@ -318,6 +321,28 @@ async function startRecording({ gpuq, legacy }) {
   profiler.reset();
   window.__probe.on = true;
   const tStart = performance.now();
+  const env = document.querySelector('canvas').__env;
+  env?.gpuLog?.start();
+  if (env?.device && env.post) {
+    // The WebGPU post pass advances its history bank only after submitting a canvas image.
+    const post = env.post, render = post.render;
+    const postedSerials = [], postTimes = [];
+    post.render = function (inputs, target, serial) {
+      const bank = post.bank;
+      render.call(post, inputs, target, serial);
+      if (post.bank !== bank) {
+        postedSerials.push(serial);
+        postTimes.push(window.__probe.frames.at(-1));
+      }
+    };
+    window.__probe.stopGpu = () => {
+      if (gpuq) performance.mark('gpuq-end');
+      post.render = render;
+      return { postedSerials, postTimes };
+    };
+    if (gpuq) performance.mark('gpuq-start');
+    return { tStart, before: profiler.info() };
+  }
   if (!gpuq) return { tStart };
   const before = profiler.info();
   const { renderer, scene } = document.querySelector('canvas').__env;
@@ -360,17 +385,23 @@ async function record(page, cdp, secs) {
   const m0 = await metrics(cdp);
   const heap0 = await page.evaluate(() => performance.memory?.usedJSHeapSize ?? 0);
   const { tStart, before } = await page.evaluate(startRecording, { gpuq, legacy: legacyGpuq });
-  // WebGPU: every frame the timer returns from here on, by serial. Nothing drawn before this is in it.
-  await page.evaluate(() => document.querySelector('canvas').__env?.gpuLog?.start());
   await page.waitForTimeout(secs * 1000);
   const res = await page.evaluate(async () => {
     window.__probe.on = false;
-    const env = document.querySelector('canvas').__env;
-    return { gpuLog: await env?.gpuLog?.stop() ?? null,
-      gpu: window.__probe.stopGpu?.(), frames: window.__probe.frames.slice(), longtasks: window.__probe.longtasks.slice(),
+    const canvas = document.querySelector('canvas'), env = canvas.__env;
+    // Close the trace and post list at the same serial as the log, before awaiting GPU readbacks.
+    const gpu = window.__probe.stopGpu?.(), log = env?.gpuLog?.stop();
+    const { seed, profile, view, hour, clock, ui, environment } = window.__MGOGO__.snapshot();
+    const graphics = { seed, profile, view, hour, dpr: devicePixelRatio, canvasW: canvas.width, canvasH: canvas.height,
+      backend: env?.renderer?.backend?.isWebGPUBackend === true ? 'webgpu' : 'other',
+      realEnv: env?.passes?.stub !== true && typeof env?.passes?.claimWindow === 'function',
+      device: env?.caps?.description, fallbackAdapter: env?.caps?.fallbackAdapter,
+      timestampQuery: env?.device?.features.has('timestamp-query') === true, ...env?.post?.size,
+      gpuLiveBytes: env?.ledger?.live(), gpuReservedBytes: env?.ledger?.used() };
+    return { graphics, gpu, frames: window.__probe.frames.slice(), longtasks: window.__probe.longtasks.slice(),
       dump: window.__MGOGO_PERF__.dump(), info: window.__MGOGO_PERF__.info(), heap: performance.memory?.usedJSHeapSize ?? 0,
-      snap: (({ clock, renderer, ui, hour, environment }) => ({ clock, renderer, ui, hour, environment }))(window.__MGOGO__.snapshot()),
-      shadowFrozenOK: env?.sky?.shadowFrozenOK ?? null, raysActive: env?.post?.effects?.raysActive ?? null };
+      snap: { clock, ui, hour, environment },
+      gpuLog: await log ?? null, shadowFrozenOK: env?.sky?.shadowFrozenOK ?? null, raysActive: env?.post?.effects?.raysActive ?? null };
   });
   const m1 = await metrics(cdp);
   const iv = [];
@@ -384,41 +415,29 @@ async function record(page, cdp, secs) {
   if (gpuq) {
     const samples = res.dump.gpuqSamples;
     phases.gpuq = { samples: samples.length, ...(samples.length ? stats(samples) : { mean: null, p95: null, max: null }) };
-    res.gpu.presented = await finishPresentations();
+    res.gpu.compositorEventsUs = await finishPresentations();
+    res.gpu.presented = res.gpu.compositorEventsUs?.length ?? null;
     res.gpu.missedVsyncPct = drop;
     res.gpu.programDelta = res.info.programs - before.programs;
+  }
+  if (res.gpu?.postTimes) {
+    const { postTimes } = res.gpu;
+    const intervals = postTimes.slice(1).map((t, i) => t - postTimes[i]);
+    res.gpu.postIntervalMs = q(intervals, 0.5);
+    delete res.gpu.postTimes;
   }
   const d = k => r1((m1[k] ?? 0) - (m0[k] ?? 0));
   return {
     frames: iv.length, fps: r1(iv.length / secs),
     p50: r1(q(iv, 0.5)), p95: r1(q(iv, 0.95)), p99: r1(q(iv, 0.99)), max: r1(Math.max(0, ...iv)),
     drop, drop2: r1(100 * iv.filter(x => x > slot * 2.04).length / Math.max(1, iv.length)),
-    ...res.gpu,
+    graphics: res.graphics, ...res.gpu,
     longtasksPerMin: r1(lt.length / secs * 60), longtaskMax: r1(Math.max(0, ...lt.map(l => l.dur))),
     heapMB: r1(res.heap / 1048576), heapGrowthMBps: r2((res.heap - heap0) / 1048576 / secs),
     cdp: { scriptMs: r1(d('ScriptDuration') * 1000), layoutMs: r1(d('LayoutDuration') * 1000), styleMs: r1(d('RecalcStyleDuration') * 1000), taskMs: r1(d('TaskDuration') * 1000), layouts: d('LayoutCount'), styles: d('RecalcStyleCount') },
     phases, info: res.info, clock: res.snap.clock, quality: res.snap.ui?.quality,
-    ...(res.gpuLog ? { gpuFrames: frameStats(res.gpuLog) } : {}),
+    ...(res.gpuLog ? { gpuFrames: frameStats(res.gpuLog, res.gpu?.postedSerials) } : {}),
     endState: { hour: r1(res.snap.hour), weather: res.snap.environment.weather, shadowFrozenOK: res.shadowFrozenOK, raysActive: res.raysActive },
-  };
-}
-
-// Every paced frame of a recording, from the scene's own record (gpuLog): how many were handed over, how many came
-// back, and the nearest-rank figures of the ones that did. A frame that did not come back is missing, never a zero.
-function frameStats(g) {
-  const paced = g.serial.map((_, i) => i).filter(i => g.kind[i] === 'paced');
-  const of = a => paced.map(i => a[i]).filter(v => v != null && !Number.isNaN(v));
-  const stat = a => ({ n: a.length, p50: r3(rank(a, 0.5)), p95: r3(rank(a, 0.95)), max: r3(a.length ? Math.max(...a) : null) });
-  const names = Object.keys(g.scopes), post = ['taau', 'exposure', 'bloom', 'present'].filter(name => names.includes(name));
-  const ms = of(g.ms), busy = of(g.busy);
-  return {
-    status: g.status, tiers: [...new Set(paced.map(i => g.tier[i]))], opened: g.opened, timed: paced.length, missing: Math.max(0, g.opened - paced.length), dropped: g.dropped,
-    serials: paced.length ? [g.serial[paced[0]], g.serial[paced[paced.length - 1]]] : null,
-    frame: stat(ms), busy: stat(busy), gap: stat(paced.map(i => g.ms[i] - g.busy[i])), cpu: stat(of(g.cpu)),
-    // The post chain of a frame is the sum of its own scopes: the median of sums, not the sum of medians.
-    post: stat(paced.map(i => post.reduce((sum, name) => sum + (Number.isNaN(g.scopes[name][i]) || g.scopes[name][i] == null ? 0 : g.scopes[name][i]), 0))),
-    scopes: Object.fromEntries(names.map(name => [name, stat(of(g.scopes[name]))]).filter(([, v]) => v.n)),
-    raw: { serial: paced.map(i => g.serial[i]), ms: paced.map(i => r3(g.ms[i])), busy: paced.map(i => r3(g.busy[i])), cpu: paced.map(i => r3(g.cpu[i])) },
   };
 }
 
@@ -561,7 +580,7 @@ try {
         if (!runs.length) return null;
         const means = runs.map(x => x.meanMs).sort((a, b) => a - b);
         // `raw` is the three means as measured, in the order they ran; the gate reads the worst of them.
-        return { frames: runs[0].frames, runs: means.map(r2), raw: runs.map(x => x.meanMs), worstMs: means[means.length - 1],
+        return { frames: runs[0].frames, receipts: runs, runs: means.map(r2), raw: runs.map(x => x.meanMs), worstMs: means[means.length - 1],
           medianMs: r2(means[means.length >> 1]), meanMs: r2(means[means.length >> 1]), valid: runs.every(x => x.valid),
           ...(runs[0].status ? { status: runs[0].status } : {}) };
       };
@@ -609,7 +628,7 @@ try {
     results.scenarios[id] = r;
     ((results.runs ??= {})[id] ??= []).push(r);
     const ph = r.phases;
-    if (gpuq) console.log(`  gpuq ${ph.gpuq.mean}/${ph.gpuq.p95} ms (${ph.gpuq.samples} samples) presented ${r.presented} submitted ${r.submitted} missed vsync ${r.missedVsyncPct}% shadows ${r.shadowRefreshes} PMREM ${r.pmremRebuilds} program delta ${r.programDelta}`);
+    if (gpuq) console.log(`  gpuq ${ph.gpuq.mean}/${ph.gpuq.p95} ms (${ph.gpuq.samples} samples) compositor events ${r.presented ?? 'unavailable'} canvas posts ${r.postedSerials?.length ?? 'unavailable'} WebGL submissions ${r.submitted ?? 'n/a'} missed vsync ${r.missedVsyncPct}% shadows ${r.shadowRefreshes} PMREM ${r.pmremRebuilds} program delta ${r.programDelta}`);
     console.log(`${id.padEnd(22)} fps ${String(r.fps).padStart(5)} p50 ${r.p50} p95 ${r.p95} p99 ${r.p99} max ${r.max} drop% ${r.drop}/${r.drop2} LT/min ${r.longtasksPerMin} heap ${r.heapMB}MB (+${r.heapGrowthMBps}/s) ` +
       `| frame ${ph.frame.mean}/${ph.frame.p95} pump ${ph.pump.mean} sim ${ph.sim.mean}/${ph.sim.p95} ticks ${ph.ticks.mean} env ${ph.env.mean} anim ${ph.anim.mean}/${ph.anim.p95} ovl ${ph.overlays.mean} lbl ${ph.labels.mean}/${ph.labels.p95} render ${ph.render.mean}/${ph.render.p95} gpu ${ph.gpu.mean}/${ph.gpu.p95} ui ${ph.ui.mean}/${ph.ui.max} ` +
       `| calls ${r.info?.render.calls} tris ${Math.round((r.info?.render.triangles ?? 0) / 1000)}k prog ${r.info?.programs} | layout ${r.cdp.layoutMs}ms/${r.cdp.layouts} style ${r.cdp.styleMs}ms/${r.cdp.styles} q ${r.quality?.effective} ${JSON.stringify(state)}`);
@@ -644,30 +663,13 @@ try {
 } finally {
   await browser.close();
 }
-// The gate of the named shot on WebGPU: the worst run's nearest-rank p95 (and p50 where the tier has one), every batch
-// mean, the post chain's median, and the two triangle limits. A figure that could not be measured does not pass.
-let failed = false;
-for (const [id, list] of Object.entries(results.runs ?? {})) {
-  if (id !== 'hero-orbit' || !list.some(r => r.gpuFrames)) continue;
-  const tier = list[0].gpuFrames?.tiers?.[0], limit = GATES[tier];
-  if (!limit || list.some(r => r.gpuFrames?.tiers?.length !== 1 || r.gpuFrames.tiers[0] !== tier)) { console.log(`gate ${id}: no single gated tier in ${JSON.stringify(list.map(r => r.gpuFrames?.tiers))}`); failed = true; continue; }
-  const worst = (pick) => { const v = list.map(pick); return v.some(x => x == null || Number.isNaN(x)) ? null : Math.max(...v); };
-  const row = (name, value, max) => ({ name, value: r3(value), limit: max, pass: value != null && value <= max });
-  const rows = [
-    row('frame p95, worst run', worst(r => r.gpuFrames.frame.p95), limit.p95),
-    ...(limit.p50 ? [row('frame p50, worst run', worst(r => r.gpuFrames.frame.p50), limit.p50)] : []),
-    row('batch mean, worst of every run', worst(r => r.batch?.status === 'timestamp-query' ? r.batch.worstMs : null), limit.batch),
-    row('post chain p50, worst run (GP-6)', worst(r => r.gpuFrames.post.p50), limit.post),
-    row('focal animal triangles (GP-5)', worst(r => r.gp5?.focalTriangles), GP5.hero),
-    row('whole-shot creature triangles (GP-5)', worst(r => r.gp5?.shotTriangles), GP5.shot),
-  ];
-  const lost = list.reduce((sum, r) => sum + r.gpuFrames.missing, 0), timed = list.reduce((sum, r) => sum + r.gpuFrames.timed, 0);
-  const fps = list.map(r => r.fps);
-  (results.gate ??= {})[id] = { tier, runs: list.length, fps, timed, missing: lost, rows, pass: rows.every(x => x.pass) };
-  console.log(`gate ${id} (${tier}, paced at ${fps.join('/')} fps, ${list.length} run${list.length > 1 ? 's' : ''}, ${timed} timed frames, ${lost} missing): ${rows.every(x => x.pass) ? 'PASS' : 'FAIL'}`);
-  for (const x of rows) console.log(`  ${x.pass ? 'ok  ' : 'MISS'} ${x.name}: ${x.value} (limit ${x.limit})`);
-  if (tier === 'smooth' && hz !== 120) console.log('  note: Smooth is the 120 Hz preset and these frames were not paced at 120. Read its frame gate with --hz 120.');
-  if (!rows.every(x => x.pass)) failed = true;
+const heroRuns = results.runs?.['hero-orbit'];
+if (gate || heroRuns?.some(r => r.gpuFrames)) {
+  const report = heroGate(heroRuns, request);
+  results.gate = { 'hero-orbit': report };
+  console.log(`gate hero-orbit (${request.tier}, ${request.hz} Hz): ${report.pass ? 'PASS' : 'FAIL'}`);
+  for (const error of report.errors) console.log('  MISS', error);
+  for (const x of report.rows) console.log(`  ${x.pass ? 'ok  ' : 'MISS'} ${x.name}: ${x.value} (limit ${x.limit})`);
+  if (gate && !report.pass) process.exitCode = 3;
 }
 if (out) { mkdirSync(dirname(out), { recursive: true }); writeFileSync(out, JSON.stringify(results, null, 1)); console.log('wrote', out); }
-if (gate && failed) process.exitCode = 3;
