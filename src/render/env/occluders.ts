@@ -296,7 +296,7 @@ export function writeFade(t: OccluderTable, out: Uint8Array): number {
   return changed;
 }
 
-/** Near-camera radius: 0.4 × focus distance, clamped to 1.5–5 m (the near plane stays at 0.4 m). The plan's 0.3 left
+/** Near-camera radius: 0.4 × focus distance, clamped to 1.5–5 m. The plan's 0.3 left
  * 3–4% of the screen closer than the near-clutter bound (min(3 m, 0.35 × distance)) at 6–12 m. */
 export function nearRadius(focusDistance: number): number { return Math.min(5, Math.max(1.5, 0.4 * focusDistance)); }
 
