@@ -308,7 +308,8 @@ export interface MountedEnvironment extends EnvPasses {
   setPrepass(active: boolean): void;
 }
 
-function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner) {
+function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
+                          rebind: (mesh: T.Mesh, material: T.MeshStandardNodeMaterial) => void) {
   const originals = new Map<T.Mesh, T.MeshStandardMaterial>();
   const meshes: T.Mesh[] = [];
   for (const root of roots) root.traverse(obj => {
@@ -321,8 +322,9 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner) {
     const options = original && surfaceOptions.get(original);
     if (!original || !options) return [];
     const kind: Exclude<keyof KibaleMaterialSet, 'generation'> | null =
-      options.litter ? 'ground' : options.bark ? 'wood' : options.foliage && original.map ? 'leaves' : null;
-    return kind ? [{ mesh, original, kind, base: null as T.Material | T.Material[] | null, active: null as Owner | null }] : [];
+      options.litter ? 'ground' : options.bark || options.log || options.stone ? 'wood'
+        : options.foliage && original.map ? 'leaves' : null;
+    return kind ? [{ mesh, original, kind, base: null as T.MeshStandardNodeMaterial | null, active: null as Owner | null }] : [];
   });
   resources.own({ dispose: () => { for (const binding of bindings) binding.active?.dispose(); } });
   let current: KibaleMaterialSet | undefined;
@@ -331,9 +333,12 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner) {
     for (const binding of bindings) {
       const { mesh, original, kind } = binding;
       if (set[kind] === current?.[kind]) continue;
+      if (!(mesh.material instanceof T.MeshStandardNodeMaterial)) continue;
       binding.base ??= mesh.material;
       const materials = set[kind] ? new Owner() : null;
-      mesh.material = materials ? surfaceMaterial(mesh, original, u, history, materials, outputs, set) : binding.base;
+      const color = materials ? surfaceMaterial(mesh, original, u, history, materials, outputs, set) : binding.base;
+      mesh.material = color;
+      rebind(mesh,color);
       binding.active?.dispose();
       binding.active = materials;
     }
@@ -418,26 +423,50 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let syncWater: () => void;
   // Keep separate materials so the renderer can cache both pipelines. A
   // mutable mrtNode on the colour material would reuse the first pipeline.
-  const passes: { mesh: T.Mesh; color: T.MeshStandardNodeMaterial; pre: T.MeshBasicNodeMaterial }[] = [];
+  function prepass(color: T.MeshStandardNodeMaterial) {
+    const pre = new T.MeshBasicNodeMaterial({
+      side: color.side, vertexColors: color.vertexColors, alphaTest: color.alphaTest,
+      opacity: color.opacity, fog: false, toneMapped: false,
+    });
+    pre.positionNode = color.positionNode;
+    pre.colorNode = color.colorNode;
+    pre.alphaTestNode = color.alphaTestNode;
+    pre.opacityNode = color.opacityNode;
+    pre.mrtNode = prepassOutputs?.({
+      normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
+      roughness: color.roughnessNode as T.Node<'float'> ?? color.roughness,
+    }) as T.MRTNode;
+    return pre;
+  }
+  interface SurfacePass {
+    mesh: T.Mesh;
+    color: T.MeshStandardNodeMaterial;
+    pre: T.MeshBasicNodeMaterial;
+  }
+  const passes: SurfacePass[] = [];
+  const prepasses = new WeakMap<T.Mesh,SurfacePass>();
   function register(root: T.Object3D, resources: Owner) {
     if (!prepassOutputs) return;
     root.traverse(o=>{
       if (!(o instanceof T.Mesh) || o.userData.shadowOnly) return;
       const color = o.material;
       if (!(color instanceof T.MeshStandardNodeMaterial) || color.transparent) return;
-      const pre = resources.own(new T.MeshBasicNodeMaterial({
-        side: color.side, vertexColors: color.vertexColors, alphaTest: color.alphaTest, opacity: color.opacity, fog: false, toneMapped: false,
-      }));
-      pre.positionNode = color.positionNode;
-      pre.colorNode = color.colorNode;
-      pre.alphaTestNode = color.alphaTestNode;
-      pre.opacityNode = color.opacityNode;
-      pre.mrtNode = prepassOutputs({
-        normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
-        roughness: color.roughnessNode as T.Node<'float'> ?? color.roughness,
-      }) as T.MRTNode;
-      passes.push({mesh:o,color,pre});
+      let pass = prepasses.get(o);
+      if (!pass) {
+        const entry = {mesh:o,color,pre:prepass(color)};
+        prepasses.set(o,entry);
+        resources.own({dispose: () => entry.pre.dispose()});
+        pass = entry;
+      }
+      passes.push(pass);
     });
+  }
+  function rebindPrepass(mesh: T.Mesh, color: T.MeshStandardNodeMaterial) {
+    const pass = prepasses.get(mesh);
+    if (!pass) return;
+    pass.pre.dispose();
+    pass.color = color;
+    pass.pre = prepass(color);
   }
   let tilePasses = 0;
   const originalFog = scene.fogNode;
@@ -451,7 +480,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
   const prepared = new WeakMap<EnvWindow,WaterSync>();
   const streams = new WeakMap<EnvWindow, ReturnType<typeof streamedSurfaces>>();
-  const streamTile = options.kibale ? streamedSurfaces([tile], owner) : undefined;
+  const streamTile = options.kibale ? streamedSurfaces([tile], owner, rebindPrepass) : undefined;
   const installing = new WeakMap<EnvWindow,Generator<void,void,void>>();
   interface WindowCost {
     name: string; inventory: GpuInventory; release?: () => void;
@@ -556,7 +585,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     }
     const maps = windowMaps(win);
     yield;
-    if (options.kibale) streams.set(win, streamedSurfaces([win.terrain.group, win.vegetation.group], win.owner));
+    if (options.kibale) {
+      streams.set(win, streamedSurfaces([win.terrain.group, win.vegetation.group], win.owner, rebindPrepass));
+    }
     yield* installSurfaces(win,maps,history,sceneOutputs);
     const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
     prepared.set(win,sync);
