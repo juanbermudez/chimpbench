@@ -299,11 +299,16 @@ test('ground and prop supports against independently raycast drawn triangles, 15
   const a=new T.Vector3(), b=new T.Vector3(), c=new T.Vector3(), hit=new T.Vector3();
   const normal=new T.Matrix3(), worldN=new T.Vector3();
   const props: T.Mesh[]=[], probes: number[][]=[];
-  for (const k of culler.kinds.filter(k=>k.name==='rocks' || k.name==='logs')) {
+  for (const k of culler.kinds.filter(k=>k.name==='rocks' || k.name==='logs' || k.name==='buttresses')) {
     for (let i=0;i<k.total;i++) {
       const probe = new T.Mesh(k.colour.geometry,k.colour.material);
       probe.matrixWorld.fromArray(k.matrices,16*i);
       props.push(probe);
+      if (k.name==='buttresses') {
+        const root = new T.Vector3(0.54,0,0).applyMatrix4(probe.matrixWorld);
+        probes.push([root.x,root.z]);
+        continue;
+      }
       const [x,,z]=probe.matrixWorld.elements.slice(12);
       probes.push([x+.01,z-.005],[x-.08,z+.05]);
     }

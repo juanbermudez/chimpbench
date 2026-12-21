@@ -40,6 +40,8 @@ export interface Terrain extends GroundQueries {
   rainAtlas?: THREE.DataTexture;
   waterSlopes?: THREE.DataTexture;
   surfaceAt?(x: number, z: number, out: THREE.Vector3): boolean;
+  /** Index the window's exposed wood before the culler compacts its instance and object buffers. */
+  addRootSupports?(roots: THREE.InstancedMesh): Generator<void>;
   /** Raw terrain height (river bed included). */
   height(x: number, z: number): number;
   /** Walkable height: wading depth is capped so animals never sink into the stream. */
@@ -1228,6 +1230,7 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   const puddle: ContactSurface = { y: 0, solidY: 0, waterY: -Infinity, nx: 0, ny: 1, nz: 0, kind: 0, objectId: -1 };
   return {
     rainAtlas: kit.rainAtlas, waterSlopes: kit.waterSlopes, surfaceAt, contactSurface,
+    addRootSupports: roots => supports.add(roots, 3),
     puddleDepth(x, z) {
       if (!uniforms.uWet.value || !contactSurface(x, z, puddle) || puddle.kind || puddle.waterY > -Infinity) return 0;
       const dip = (height(x-1,z) + height(x+1,z) + height(x,z-1) + height(x,z+1)) * 0.25 - puddle.y;

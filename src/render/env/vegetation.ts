@@ -304,7 +304,39 @@ function herbGeometry(): THREE.BufferGeometry {
   return merged;
 }
 
-/** Buttress fin: concave profile, outward along +x, thin along z, gently sinuous. */
+/** The swept bole carries the tall flare. Its low roots bend out along +X, then taper back into the soil.
+ * Each section gives distance, crest height, lateral bend and half-width. V follows the grain. */
+function rootToeGeometry(proxy = false): THREE.BufferGeometry {
+  const sections = [
+    [0, 1, -0.005, 0.27], [0.21, 0.91, 0.009, 0.245], [0.4, 0.81, 0.026, 0.22],
+    [0.54, 0.77, 0.012, 0.19], [0.67, 0.72, -0.027, 0.17], [0.83, 0.56, -0.04, 0.105],
+    [0.93, 0.35, -0.02, 0.055], [1, -2, 0, 0.018],
+  ];
+  const positions: number[] = [], uvs: number[] = [], indices: number[] = [];
+  const profile = proxy ? [-0.86, 0, 0.86] : [-1, -0.86, 0, 0.86, 1];
+  const stride = profile.length;
+  for (let i = 0; i < sections.length; i += proxy ? 2 : 1) {
+    const [x, height, bend, width] = sections[i];
+    // Broad shoulders give feet a walkable slope. Carry the skirt below steep banks even at the toe shear limit.
+    const shoulder = Math.min(0.45, height);
+    const skirt = -0.5 - 1.5 * x;
+    for (const [j, side] of profile.entries()) {
+      const y = Math.abs(side) === 1 ? skirt : side === 0 ? height : shoulder;
+      const k = positions.length / 3;
+      positions.push(x, y, bend + side * width);
+      uvs.push(0.5 + side * 0.32, x);
+      if (i && j) indices.push(k - stride - 1, k - stride, k - 1, k - stride, k, k - 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setIndex(indices);
+  g.computeVertexNormals();
+  return g;
+}
+
+/** Full-height fin for the straight, unswept trunk. */
 function buttressGeometry(segments = 6): THREE.BufferGeometry {
   const shape = new THREE.Shape();
   shape.moveTo(0, 0); shape.lineTo(0, 1); shape.quadraticCurveTo(0.12, 0.2, 1, 0); shape.lineTo(0, 0);
@@ -826,7 +858,7 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   trunkGeometry.translate(0, 0.5, 0);
   const limbGeometry = owner.own(new THREE.CylinderGeometry(0.55, 1, 1, 8, 1, true));
   limbGeometry.translate(0, 0.5, 0);
-  const finGeometry = owner.own(buttressGeometry());
+  const finGeometry = owner.own(rootToeGeometry());
   const twigGeometry = owner.own(new THREE.CylinderGeometry(TWIG_TIP, 1, 1, 6, 1, true));
   twigGeometry.translate(0, 0.5, 0);
   const crownGeometries = [owner.own(clumpGeometry(0, seed + 1)), owner.own(clumpGeometry(1, seed + 2, 5, shootHull(atlas)))];
@@ -1517,7 +1549,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const trunkMesh = yield* instanced(trunkGeometry, barkMaterial, trunks, 'trunks', true, false, false);
   const limbMesh = yield* instanced(limbGeometry, barkMaterial, limbs, 'limbs', true, false, false);
   const twigMesh = yield* instanced(kit.twigGeometry, barkMaterial, twigs, 'twigs', true, false, false);
-  const finMesh = yield* instanced(finGeometry, barkMaterial, fins, 'buttresses', true, false, false);
+  const finMesh = yield* instanced(sweepWood ? finGeometry : owner.own(buttressGeometry()), barkMaterial, fins, 'buttresses', true, false, false);
+  if (sweepWood && terrain.addRootSupports) yield* terrain.addRootSupports(finMesh);
   if (field) yield;
   const crownMeshes: THREE.InstancedMesh[] = [];
   for (let i = 0; i < crowns.length; i++) {
@@ -1599,7 +1632,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   if (field) yield;
   register(yield* culler.addSteps(twigMesh, { pad: 1 }), () => woodProxy(4,TWIG_TIP));
   if (field) yield;
-  register(yield* culler.addSteps(finMesh, { pad: 0.3 }), () => buttressGeometry(2));
+  register(yield* culler.addSteps(finMesh, { pad: 0.3 }), () => sweepWood ? rootToeGeometry(true) : buttressGeometry(2));
   if (field) yield;
   for (const [cell,mesh] of crownMeshes.entries()) {
     const kind = yield* culler.addSteps(mesh, { pad: 1.56 });
