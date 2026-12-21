@@ -408,13 +408,19 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // face, nothing on a pale young one (W3).
   float cEyeA = ${g(EYE.r + EYE_RIM[0])} + ${g(EYE_FRONT[0])} * (1.0 - smoothstep(${g(EYE_FRONT[1])}, ${g(EYE_FRONT[2])}, length(cEyeD.xy)));
   float eyeBlink = clamp(vP3.z, 0.0, 1.0);
-  float cEye = (1.0 - smoothstep(cEyeA, cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])}, length(cEyeD))) * (1.0 - eyeBlink);
-  // W8, P5.z: the upper lid of a sleepy animal, lowered over the eye from above (0 open .. 1 shut): the face's own skin
-  // drawn down to a line across the eyeball, darker along its edge. A stylization (the eye has no lid geometry; a blink
-  // and a clip's closed eyes still fade the whole eye, P3.z).
-  float cLidY = ${g(EYE.r + EYE_RIM[0])} * (1.0 - 2.0 * vP5.z);
-  float cLid = vP5.z > 0.004 ? smoothstep(cLidY - 0.0011, cLidY + 0.0011, cEyeD.y) : 0.0;
-  cCol *= 1.0 - 0.45 * cEye * cLid * (1.0 - smoothstep(0.0, 0.0034, cEyeD.y - cLidY));
+  float cEye = 1.0 - smoothstep(cEyeA, cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])}, length(cEyeD));
+  // The upper lid crosses most of the iris. Both margins meet on the same curved crease.
+  float cLid = vP5.z > 0.004 ? 1.0 - (1.0 - eyeBlink) * (1.0 - vP5.z) : eyeBlink;
+  float cSpan = cEyeD.x / ${g(EYE.r)};
+  float cArch = max(0.0, 1.0 - cSpan * cSpan);
+  float cCrease = -0.0018 * cArch + 0.00065 * cSpan;
+  float cUpper = cCrease + 0.0100 * cArch * (1.0 - cLid);
+  float cLower = cCrease - 0.0042 * cArch * (1.0 - eyeBlink);
+  float cMargin = min(cUpper - cEyeD.y, cEyeD.y - cLower);
+  float cAA = clamp(fwidth(cEyeD.y), 0.00045, 0.0016);
+  float cGlobe = cEye * smoothstep(0.0, 0.003, cEyeD.z);
+  cLid = 1.0 - smoothstep(0.0, cAA, cMargin);
+  cCol *= 1.0 - 0.55 * cGlobe * (1.0 - smoothstep(0.0, 0.0015 + cAA, abs(cMargin)));
   cEye *= 1.0 - cLid;
   // Largest footprint is conservative on a foreshortened eye. Take derivatives
   // before any discard, in the actual render target (including portraits).
@@ -423,8 +429,8 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // Stage AAA (L): a wet tear line just outside the eye along the lid margins, fullest along the lower lid and fading
   // round the upper one, so the eye sits in a moist socket instead of reading as a dry bead. Only on the front of the
   // eye, only while it is open, and only where the eye spans enough pixels to draw a line that thin (stylization).
-  float cTearD = length(cEyeD) - (cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])} + 0.0007);
-  float cTear = (1.0 - smoothstep(0.0, 0.0011, abs(cTearD))) * mix(0.4, 1.0, (1.0 - smoothstep(-0.004, 0.002, cEyeD.y)))
+  float cTearD = cMargin + 0.00035;
+  float cTear = cGlobe * cArch * (1.0 - smoothstep(0.0, 0.0011, abs(cTearD))) * mix(0.4, 1.0, (1.0 - smoothstep(-0.004, 0.002, cEyeD.y)))
     * smoothstep(-0.004, 0.002, cEyeD.z) * (1.0 - eyeBlink) * (1.0 - vP5.z) * cSkinM * (1.0 - cEye) * smoothstep(5.0, 9.0, eyePx);
   cCol *= 1.0 - 0.22 * cTear;
   vec3 corneaN = vec3(0.0);
@@ -448,7 +454,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec3 sclera = vec3(0.028, 0.02, 0.016);
     vec3 eyeCol = mix(sclera, iris, (1.0 - smoothstep(0.0082, 0.0098, r)) * fwd);
     eyeCol = mix(eyeCol, vec3(0.004), (1.0 - smoothstep(0.0034, 0.0042, r)) * fwd);
-    eyeCol *= 1.0 - 0.55 * smoothstep(-0.002, 0.009, e.y + cGaze.y);
+    eyeCol *= 0.50 + 0.50 * smoothstep(0.0, 0.006, cUpper - cEyeD.y);
     cCol = mix(cCol, eyeCol, cEye);
   }
   float cSwell = clamp(max(vP2.y, 0.0) * 1.6, 0.0, 1.0) * vRegA.w;
@@ -648,7 +654,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   #include <opaque_fragment>`);
   };
   material.onBeforeCompile = patch;
-  material.customProgramCacheKey = () => 'mgogo-chimp-v12';
+  material.customProgramCacheKey = () => 'mgogo-chimp-v13';
   const shell = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0, alphaToCoverage: true });
   shell.defines = { MGOGO_CREATURE: '', MGOGO_SHELL: '' };
   shell.onBeforeCompile = patch;
@@ -656,7 +662,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     const target = renderer.getRenderTarget();
     multisample.value = target ? target.samples > 0 : renderer.capabilities.samples > 0;
   };
-  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v9';
+  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v10';
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   depth.colorWrite = false;   // shadow maps sample the depth texture; the packed colour is never read
   depth.onBeforeCompile = shader => {

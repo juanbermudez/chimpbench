@@ -332,19 +332,26 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   // Eye: the eyeball's own sphere in bind space with a rim of 1 to 2 mm, deeper straight in front of the iris.
   let eyeA = ${f(EYE_A)} + ${f(EYE_FRONT[0])} * (1.0 - smoothstep(${f(EYE_FRONT[1])}, ${f(EYE_FRONT[2])}, length(eyeD.xy)));
   let blink = clamp(p3.z, 0.0, 1.0);
-  var eye = (1.0 - smoothstep(eyeA, eyeA + ${f(RIM_W)}, length(eyeD))) * (1.0 - blink);
-  // P5.z: the upper lid of a sleepy animal, the face's own skin drawn down to a line across the eyeball.
-  let lidY = ${f(EYE_A)} * (1.0 - 2.0 * p5.z);
-  var lid = 0.0;
-  if (p5.z > 0.004) { lid = smoothstep(lidY - 0.0011, lidY + 0.0011, eyeD.y); }
-  col *= 1.0 - 0.45 * eye * lid * (1.0 - smoothstep(0.0, 0.0034, eyeD.y - lidY));
+  var eye = 1.0 - smoothstep(eyeA, eyeA + ${f(RIM_W)}, length(eyeD));
+  // Match the curved blink and lower tear line in creatures/material.ts.
+  let closure = select(blink, 1.0 - (1.0 - blink) * (1.0 - p5.z), p5.z > 0.004);
+  let span = eyeD.x / ${f(EYE.r)};
+  let arch = max(0.0, 1.0 - span * span);
+  let crease = -0.0018 * arch + 0.00065 * span;
+  let upper = crease + 0.0100 * arch * (1.0 - closure);
+  let lower = crease - 0.0042 * arch * (1.0 - blink);
+  let margin = min(upper - eyeD.y, eyeD.y - lower);
+  let aa = clamp(fwidth(eyeD.y), 0.00045, 0.0016);
+  let globe = eye * smoothstep(0.0, 0.003, eyeD.z);
+  let lid = 1.0 - smoothstep(0.0, aa, margin);
+  col *= 1.0 - 0.55 * globe * (1.0 - smoothstep(0.0, 0.0015 + aa, abs(margin)));
   eye *= 1.0 - lid;
   // The largest footprint is conservative on a foreshortened eye.
   let eyePx = ${f(EYE.r)} / max(1e-6, max(length(dpdx(bind)), length(dpdy(bind))));
   let cornea = eye * smoothstep(8.0, 12.0, eyePx) * smoothstep(0.0, 0.006, eyeD.z);
   // A wet tear line just outside the eye along the lid margins, fullest along the lower lid.
-  let tearD = length(eyeD) - (eyeA + ${f(RIM_W + 0.0007)});
-  let tear = (1.0 - smoothstep(0.0, 0.0011, abs(tearD))) * mix(0.4, 1.0, 1.0 - smoothstep(-0.004, 0.002, eyeD.y))
+  let tearD = margin + 0.00035;
+  let tear = globe * arch * (1.0 - smoothstep(0.0, 0.0011, abs(tearD))) * mix(0.4, 1.0, 1.0 - smoothstep(-0.004, 0.002, eyeD.y))
     * smoothstep(-0.004, 0.002, eyeD.z) * (1.0 - blink) * (1.0 - p5.z) * skinM * (1.0 - eye) * smoothstep(5.0, 9.0, eyePx);
   col *= 1.0 - 0.22 * tear;
   // Iris and pupil around each eye's forward axis. P4.xy is the gaze in the head frame; P5.y the young animal's
@@ -360,7 +367,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   iris *= (1.0 - 0.45 * smoothstep(0.0065, 0.0096, r)) * (1.0 - 1.6 * p5.y);
   var eyeCol = mix(vec3f(0.028, 0.02, 0.016), iris, (1.0 - smoothstep(0.0082, 0.0098, r)) * fwd);
   eyeCol = mix(eyeCol, vec3f(0.004), (1.0 - smoothstep(0.0034, 0.0042, r)) * fwd);
-  eyeCol *= 1.0 - 0.55 * smoothstep(-0.002, 0.009, e.y + gaze.y);
+  eyeCol *= 0.50 + 0.50 * smoothstep(0.0, 0.006, upper - eyeD.y);
   col = mix(col, eyeCol, eye);
   let swell = clamp(max(p2.y, 0.0) * 1.6, 0.0, 1.0) * regA.w;
   col = mix(col, vec3f(0.62, 0.25, 0.27), swell);
