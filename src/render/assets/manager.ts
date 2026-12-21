@@ -154,14 +154,9 @@ interface ArrayRec extends AssetHandle<ArrayTexture> {
 
 export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<string, string>>, compression: Compression,
   ledger: GpuLedger | null, options: AssetManagerOptions = {}): ArtAssetManager {
-  const loading = new THREE.LoadingManager();
-  // The transcoder is two files with fixed names. A build that fingerprints them lists both in the URL table.
-  loading.setURLModifier(url => {
-    const name = url.slice(url.lastIndexOf('/') + 1);
-    return name.startsWith('basis_transcoder.') && urls[name] ? urls[name] : url;
-  });
-  const ktx2 = new KTX2Loader(loading).setWorkerLimit(1);
-  const io = options.io ?? browserIO(renderer, ktx2, () => root);
+  // Three resolves both Basis files relative to its module, including Vite's fingerprinted builds.
+  const ktx2 = new KTX2Loader(new THREE.LoadingManager()).setWorkerLimit(1);
+  const io = options.io ?? browserIO(renderer, ktx2);
   const entries = new Map<string, AssetEntry>(), recs = new Map<string, Rec>(), arrays = new Map<string, ArrayRec>();
   const subs: Sub[] = [], groupWants: { group: string; tier: Tier; priority: number }[] = [];
   const fetched: Rec[] = [], decoded: Decoded[] = [], retired: ArrayTexture[] = [];
@@ -655,14 +650,13 @@ export function gpuBytesOf(kind: AssetKind, value: unknown, webgpu = false): num
 }
 
 type RendererLike = { isWebGPURenderer?: boolean; initTexture?(texture: THREE.Texture): void };
-function browserIO(renderer: unknown, ktx2: KTX2Loader, root: () => string): AssetIO {
+function browserIO(renderer: unknown, ktx2: KTX2Loader): AssetIO {
   let gltf: GLTFLoader | null = null, detected = false;
   function detect() {
     if (detected) return;
     detected = true;
     // Reads the renderer's compression support. A WebGPU renderer must have finished init() by now.
     ktx2.detectSupport(renderer as THREE.WebGLRenderer);
-    if (!ktx2.transcoderPath) ktx2.setTranscoderPath(`${root()}basis/`);
   }
   return {
     now: () => performance.now(),

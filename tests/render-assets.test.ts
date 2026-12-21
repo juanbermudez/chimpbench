@@ -984,6 +984,26 @@ test('the published manifest has no close-up family file yet: the version 1 mode
   assert.deepEqual(got, [LEGACY_HERO_ID]);
 });
 
+test('the first compressed download requests both Basis files from Three, independent of the manifest root', async t => {
+  const id = 'kibale/ground_512_ah', decoderUrls: string[] = [];
+  const renderer = { extensions: { has: (name: string) => name === 'EXT_texture_compression_bptc' } };
+  const assets = createDefaultAssets(renderer, ALL, null, { builtin: PUBLISHED_MANIFEST, root: 'https://example.org/nested/' });
+  t.after(() => assets.dispose());
+  t.mock.method(globalThis, 'fetch', async (input: Request | string) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url === assetUrls[id]) return new Response(onDisk(url));
+    decoderUrls.push(url);
+    return new Response(null, { status: 404 });
+  });
+  assets.init('');
+  assets.request(id, 1);
+  assets.pump(1);
+  await tick();
+  assets.pump(1);
+  await tick();
+  assert.deepEqual(decoderUrls.sort(), ['js', 'wasm'].map(ext => import.meta.resolve(`three/addons/libs/basis/basis_transcoder.${ext}`)));
+});
+
 test('one transcoder worker, and the shared decoders are exposed', () => {
   const assets = createArtAssetManager(null, {}, ALL, null);
   assert.equal((assets.ktx2 as unknown as { workerPool: { pool: number } }).workerPool.pool, 1);
