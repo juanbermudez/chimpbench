@@ -13,7 +13,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { EAR, EYE } from './body';
-import { FACS_NAMES, ROW_ABI } from './rig';
+import { BONES, FACS_NAMES, POSE_SIZE, ROW_ABI, ROW_TEXELS } from './rig';
 
 /**
  * The asset layouts the loader knows, by the `version` in a file's extras. A file is accepted when its version is
@@ -59,11 +59,7 @@ export function heroAbi(extras: { version?: unknown } | undefined): (typeof HERO
 
 const near = (a: ArrayLike<number> | undefined, b: ArrayLike<number>, eps = 1e-6) => !!a && a.length === b.length && Array.from(b).every((v, i) => Math.abs(a[i] - v) <= eps);
 
-/**
- * Everything wrong with a parsed hero geometry (renamed attributes) and its extras; empty when it can be drawn.
- * `bytes` is the file's size when known, checked against its ABI's limit.
- */
-export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras | undefined, bytes?: number): string[] {
+function headerProblems(extras: HeroExtras | undefined, bytes?: number): string[] {
   const problems: string[] = [];
   const abi = heroAbi(extras);
   if (!extras || !abi) problems.push(`version ${String(extras?.version)} is not a hero ABI (${Object.keys(HERO_ABI).join(', ')})`);
@@ -76,6 +72,68 @@ export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras
       if (!Array.isArray(facs) || facs.length !== FACS_NAMES.length || FACS_NAMES.some((name, i) => facs[i] !== name)) problems.push('expression channels differ from rig.ts FACS_NAMES');
     }
     if (bytes !== undefined && bytes > abi.maxBytes) problems.push(`${bytes} bytes, over the ${abi.maxBytes} of ABI ${String(extras.version)}`);
+  }
+  return problems;
+}
+
+type AdultPart = typeof HERO_ABI[2]['parts'][number];
+export interface AdultHeroParts {
+  parts: Record<AdultPart, THREE.SkinnedMesh>;
+  scale: number;
+  offset: [number, number, number];
+}
+
+/** ABI 2 puts the header on the common parent. A body alone has no face or eyes. */
+export function adultHeroParts(scene: THREE.Object3D, bytes?: number): AdultHeroParts {
+  const root = scene.children[0], meta = root?.userData.chimpbench;
+  const abi = HERO_ABI[2];
+  if (scene.children.length !== 1 || meta?.version !== 2 || meta.lod !== 3 ||
+      meta.family?.name !== 'adult-male' || meta.family.id !== 0) throw new Error('expected adult-male LOD 3');
+  const problems = headerProblems(meta, bytes);
+  if (problems.length) throw new Error(problems.join('; '));
+  if (meta.rowTexels !== ROW_TEXELS || meta.poseSize !== POSE_SIZE) throw new Error('incompatible adult pose layout');
+  const { offset, scale } = meta.quant ?? {};
+  if (!Array.isArray(offset) || offset.length !== 3 || !offset.every(Number.isFinite) ||
+      !Number.isFinite(scale) || scale <= 0) throw new Error('invalid adult position quantization');
+  if (!near(meta.landmarks?.eyeL, EYE.c) || meta.landmarks?.eyeRadius !== EYE.r ||
+      !near(meta.landmarks?.earL, EAR.c)) throw new Error('incompatible adult landmarks');
+
+  const meshes: THREE.SkinnedMesh[] = [];
+  root.traverse(o => { if ((o as THREE.Mesh).isMesh) meshes.push(o as THREE.SkinnedMesh); });
+  const parts = {} as AdultHeroParts['parts'];
+  let vertices = 0, triangles = 0;
+  if (meshes.length !== abi.parts.length || !Array.isArray(meta.parts) || meta.parts.length !== abi.parts.length)
+    throw new Error('incomplete adult parts');
+  for (const name of abi.parts) {
+    const mesh = meshes.find(m => m.name === name);
+    if (!mesh?.isSkinnedMesh || !meta.parts.includes(name)) throw new Error(`invalid adult parts: missing ${name}`);
+    const bones = mesh.skeleton.bones;
+    if (bones.length !== BONES.length || BONES.some((bone, i) => bone !== bones[i].name)) throw new Error(`${name} joint order`);
+    const g = mesh.geometry, n = g.getAttribute('position')?.count;
+    if (!n || !g.index?.count || g.index.count % 3) throw new Error(`${name} missing vertices or triangles`);
+    for (const [attr, size] of Object.entries({ position: 3, normal: 3, skinIndex: 4, skinWeight: 4, uv: 2,
+      tangent: 4, _part: 1, _furlen: 1, [name === 'groom' ? 'uv1' : '_aux']: name === 'groom' ? 2 : 4 })) {
+      const a = g.getAttribute(attr);
+      if (a?.count !== n || a.itemSize !== size) throw new Error(`${name} malformed ${attr}`);
+    }
+    if (!g.getAttribute('position').normalized) throw new Error(`${name} requires normalized positions`);
+    if (name === 'groom') {
+      if (n > abi.maxCardVertices || g.index.count / 3 > 1536) throw new Error('groom over budget');
+    } else {
+      vertices += n;
+      triangles += g.index.count / 3;
+    }
+    parts[name] = mesh;
+  }
+  if (vertices > abi.maxVertices || triangles > 52000) throw new Error('adult over budget');
+  return { parts, scale, offset: [offset[0], offset[1], offset[2]] };
+}
+
+/** Checks the single-mesh hero after renaming its attributes. */
+export function validateHeroGeometry(g: THREE.BufferGeometry, extras: HeroExtras | undefined, bytes?: number): string[] {
+  const problems = headerProblems(extras, bytes);
+  const abi = heroAbi(extras);
+  if (extras && abi) {
     if (!near(extras.eye?.c, EYE.c) || Math.abs((extras.eye?.r ?? 0) - EYE.r) > 1e-6) problems.push('eye landmark differs from body.ts EYE');
     if (!near(extras.ear?.c, EAR.c) || !near(extras.ear?.r, EAR.r) || Math.abs((extras.ear?.rotY ?? 0) - EAR.rotY) > 1e-6) problems.push('ear landmark differs from body.ts EAR');
   }
@@ -160,14 +218,15 @@ export function heroMeshReport(g: THREE.BufferGeometry) {
 }
 
 /**
- * The hero geometry of a parsed glTF scene (the first mesh in it, attributes renamed to the material's), or throws with
+ * The hero geometry of a single-mesh glTF scene (attributes renamed to the material's), or throws with
  * what is wrong with it. `bytes` is the file's size when known. The source material is freed; the scene is not kept.
  */
 export function heroGeometryFromScene(scene: THREE.Object3D, bytes?: number): THREE.BufferGeometry {
-  let mesh: THREE.Mesh | null = null;
-  scene.traverse(o => { if (!mesh && (o as THREE.Mesh).isMesh) mesh = o as THREE.Mesh; });
-  if (!mesh) throw new Error('hero asset holds no mesh');
-  const found = mesh as THREE.Mesh;
+  const meshes: THREE.Mesh[] = [];
+  scene.traverse(o => { if ((o as THREE.Mesh).isMesh) meshes.push(o as THREE.Mesh); });
+  if (!meshes.length) throw new Error('hero asset holds no mesh');
+  if (meshes.length !== 1) throw new Error('legacy hero requires a single mesh');
+  const [found] = meshes;
   const src = found.geometry, g = new THREE.BufferGeometry();
   for (const [from, { name }] of Object.entries(HERO_ATTRIBUTES)) { const a = src.getAttribute(from); if (a) g.setAttribute(name, a); }
   g.setIndex(src.getIndex());
