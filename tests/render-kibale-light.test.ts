@@ -2,8 +2,13 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import * as T from 'three/webgpu';
+import { createDefaultAssets, gpuBytesOf } from '../src/render/assets';
 import { assetUrls } from '../src/render/assets/urls.generated';
+import { createEnvState, createSharedUniforms, Owner, type EnvFrame } from '../src/render/env/shared';
+import { createAssetPump } from '../src/render/shared-scene-controller';
 import { blendKibaleBounce, readKibaleLight } from '../src/render/webgpu/kibale-light';
+import { createWebGPUSky } from '../src/render/webgpu/webgpu-sky';
 
 const load = (id: string) => Uint8Array.from(readFileSync(new URL(assetUrls[id]))).buffer;
 const ambient = load('kibale/kibale-ambient-v1');
@@ -63,4 +68,97 @@ test('a missing, corrupt or mismatched pair leaves the procedural light intact',
   }
   assert.equal(readKibaleLight(ambient, encode({ ...info, maxMix: .1 }))?.maxMix, .1);
   assert.equal(readKibaleLight(ambient, encode({ ...info, maxMix: 1 }))?.maxMix, .3);
+});
+
+test('the WebGPU sky publishes complete pairs at frame boundaries without changing sun, weather or exposure', async t => {
+  const owner = new Owner();
+  t.after(() => owner.dispose());
+  const noise = owner.own(new T.Texture());
+  function makeSky() {
+    const u = createSharedUniforms(noise, noise);
+    const sky = createWebGPUSky(new T.Scene(), u, owner);
+    return { sky, u, rig: sky.rig };
+  }
+  const base = makeSky(), active = makeSky();
+  const bounce = active.u.uCanopyBounce.value, top = active.rig.hemi.color;
+  const frame: EnvFrame = { dt: 1 / 60, elapsed: 0, env: createEnvState(), camera: new T.PerspectiveCamera(),
+    target: new T.Vector3(), mode: 'close', quality: 'high', weatherLayer: true, pixelWorld: .01 };
+  function step(perspective = true) {
+    frame.elapsed += frame.dt;
+    base.sky.update(frame, perspective);
+    active.sky.update(frame, perspective);
+    assert.equal(active.rig.hemi.color, top);
+    assert.equal(active.rig.canopyBounce, bounce);
+    assert.equal(active.rig.hemi.intensity, base.rig.hemi.intensity);
+    assert.equal(bounce.w, base.rig.canopyBounce.w);
+    assert.ok(Math.abs(luma(top.toArray()) - luma(base.rig.hemi.color.toArray())) < 1e-12);
+    assert.ok(Math.abs(luma(bounce.toArray()) - 1) < 1e-12);
+    assert.deepEqual(active.u.uKeyDir.value, base.u.uKeyDir.value);
+    assert.deepEqual(active.u.uKeyColor.value, base.u.uKeyColor.value);
+    assert.equal(active.rig.exposure, base.rig.exposure);
+    assert.equal(active.rig.wetDay, base.rig.wetDay);
+    assert.deepEqual(active.rig.fogColor, base.rig.fogColor);
+    return bounce.x - base.rig.canopyBounce.x;
+  }
+  let corrupt = false;
+  const assets = owner.own(createDefaultAssets(null, { bc: false, astc: false, etc2: false }, null, {
+    io: {
+      now: () => 0,
+      async load(url) {
+        if (corrupt && url === assetUrls['kibale/kibale-lighting']) return new ArrayBuffer(metadata.byteLength);
+        return Uint8Array.from(readFileSync(new URL(url))).buffer;
+      },
+      async decode(kind, bytes) { assert.equal(kind, 'bin'); return bytes; },
+      gpuBytes: gpuBytesOf, upload() {}, discard() {},
+    },
+  }));
+  const pump = createAssetPump(assets);
+  active.sky.bindKibaleLight(assets);
+  assert.equal(step(), 0);
+  assert.equal(assets.stats().loadedBytes, 0);
+  pump.presented();
+  async function drain() {
+    for (let i = 0; i < 10 && assets.stats().pending; i++) {
+      await Promise.resolve();
+      pump.begin();
+      if (assets.stats().pending) assert.equal(step(), 0);
+    }
+    assert.equal(assets.stats().pending, 0);
+  }
+  await drain();
+  assert.equal(assets.stats().residentBytes, 0);
+  assert.deepEqual(top, base.rig.hemi.color);
+  const first = step();
+  assert.ok(first > 0);
+  assert.notDeepEqual(top, base.rig.hemi.color);
+  for (let i = 0; i < 60; i++) step();
+  const settled = step();
+  assert.ok(first < settled);
+  assert.equal(step(), settled);
+  assert.ok(top.b > base.rig.hemi.color.b);
+  frame.env.rain = .9;
+  frame.env.cloud = .98;
+  assert.ok(step() > 0);
+  assert.equal(bounce.w, .08);
+  step(false);
+  assert.equal(bounce.w, 0);
+  frame.env.night = 1;
+  frame.env.daylight = 0;
+  assert.equal(step(), 0);
+  assert.deepEqual(top, base.rig.hemi.color);
+  frame.env.night = 0;
+  frame.env.daylight = 1;
+  assert.equal(step(), settled);
+  active.sky.bindKibaleLight(null);
+  assert.equal(step(), 0);
+  assert.deepEqual(top, base.rig.hemi.color);
+  active.sky.bindKibaleLight(assets);
+  assert.ok(step() > 0);
+  assets.release('kibale/kibale-lighting');
+  assert.equal(step(), 0);
+  corrupt = true;
+  assets.request('kibale/kibale-lighting', 1);
+  await drain();
+  assert.equal(step(), 0);
+  assert.deepEqual(top, base.rig.hemi.color);
 });

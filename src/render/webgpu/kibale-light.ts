@@ -1,5 +1,7 @@
 import { SphericalHarmonics3, Vector3 } from 'three';
+import type { ArtAssetManager } from '../assets/types';
 import { SKY_LUMA } from '../env/look';
+import type { BounceTint } from '../env/sky';
 
 type RGB = readonly [number, number, number];
 export interface KibaleLight {
@@ -11,6 +13,7 @@ export interface KibaleLight {
 const WIDTH = 128, HEIGHT = 64;
 const HEADER = 16, SH_FLOATS = 9 * 3;
 const FIELD_BYTES = (SH_FLOATS + 1) * 4 + WIDTH * HEIGHT * 8;
+const FADE_SECONDS = .5;
 const luma = ([r, g, b]: RGB) => r * SKY_LUMA[0] + g * SKY_LUMA[1] + b * SKY_LUMA[2];
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -56,4 +59,28 @@ export function blendKibaleBounce(base: RGB, light: KibaleLight | null, cover: n
   const channel = (i: number) => base[i] * (1 - weight) +
     energy * (light.open[i] * (1 - reflected) + light.forest[i] * reflected);
   return [channel(0), channel(1), channel(2)];
+}
+
+/** The bridge and foliage shaders already weight sky and canopy bounce by local cover. */
+export function requestKibaleLight(assets: ArtAssetManager, priority: number): BounceTint {
+  const ambient = assets.request('kibale/kibale-ambient-v1', priority);
+  const metadata = assets.request('kibale/kibale-lighting', priority);
+  let generation = -1, fade = 0;
+  let light: KibaleLight | null = null;
+  return (sky, canopy, daylight, dt) => {
+    if (ambient.state !== 'ready' || metadata.state !== 'ready') return;
+    const next = ambient.generation + metadata.generation;
+    if (generation !== next) {
+      generation = next;
+      light = readKibaleLight(ambient.value, metadata.value);
+      fade = 0;
+    }
+    if (!light) return;
+    fade = Math.min(1, fade + dt / FADE_SECONDS);
+    const strength = daylight * fade;
+    if (strength <= 0) return;
+    sky.fromArray(blendKibaleBounce([sky.r, sky.g, sky.b], light, 0, strength));
+    const [r, g, b] = blendKibaleBounce([canopy.x, canopy.y, canopy.z], light, 1, strength);
+    canopy.set(r, g, b, canopy.w);
+  };
 }
