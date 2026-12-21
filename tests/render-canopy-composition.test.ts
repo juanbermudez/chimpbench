@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import * as T from 'three/webgpu';
 import { createWorld } from '../src/simulation';
-import { createCanopyComposition, requestCrown192, treeCrown } from '../src/render/env/canopy-composition';
+import { createCanopyComposition, requestCrown192, STREAM_DISTANCE_RANGE, treeCrown } from '../src/render/env/canopy-composition';
 import { buildFieldRiver } from '../src/render/env/terrain';
 import { canopyComposition, prepareCanopy } from '../src/render/env/overview';
 import { createSharedUniforms, Owner } from '../src/render/env/shared';
@@ -52,6 +52,11 @@ test('the moving ring, cap and overview read one absolute field with clearings a
   const { data, width } = texture.image;
   assert.ok(data);
   const cell = (x: number) => Math.floor((x/size + .5)*width);
+  // The tall fig and adjacent gap in the seed-48 river crop.
+  const fig = world.trees.find(tree => tree.id === 121600)!;
+  const crown = 4*(cell(fig.position[2])*width+cell(fig.position[0]));
+  assert.ok(data[crown+1] > 190 && Math.abs(data[crown]*40/255-fig.height) < .1);
+  assert.ok(data[4*(cell(-1818.75)*width+cell(-168.75))+1] < 38);
   let riverCells = 0, openRiver = 0;
   for (const { x, z } of river.points) {
     if (Math.max(Math.abs(x),Math.abs(z)) >= size/2) continue;
@@ -60,6 +65,7 @@ test('the moving ring, cap and overview read one absolute field with clearings a
     if (data[k+3] > 192 && data[k+1] < 64) openRiver++;
   }
   assert.ok(riverCells > 5000 && openRiver > riverCells*.95);
+  t.diagnostic(JSON.stringify({ openRiver, riverCells, bytes:textureBytes(texture) }));
   for (const span of [500,2000,8000]) {
     let open = 0, dense = 0, cells = 0;
     for (let j = cell(-span/2); j < cell(span/2); j++) for (let i = cell(-span/2); i < cell(span/2); i++) {
@@ -69,7 +75,7 @@ test('the moving ring, cap and overview read one absolute field with clearings a
       cells++;
     }
     assert.ok(open > cells*.03 && dense > cells*.35 && dense < cells*.85);
-    t.diagnostic(JSON.stringify({span, cells, open, dense, openRiver, riverCells, bytes:textureBytes(texture)}));
+    t.diagnostic(JSON.stringify({ span, cells, open, dense }));
   }
   let releases = 0;
   texture.addEventListener('dispose',() => releases++);
@@ -78,9 +84,26 @@ test('the moving ring, cap and overview read one absolute field with clearings a
   assert.equal(canopyComposition(u),undefined);
 });
 
+test('the channel keeps its sub-texel offset between two coarse cells', () => {
+  const x = 1.25, width = 1.8;
+  const points = Array.from({length:64},(_,i) => new T.Vector3(x,0,i-32));
+  const tangents = points.map(() => new T.Vector3(0,0,1));
+  const { texture, size } = createCanopyComposition({size:256, seed:48, trees:[]},
+    {points,tangents,halfWidth:[],width});
+  const { data, width:side } = texture.image;
+  assert.ok(data);
+  const k = 4 * (side/2*side + side/2);
+  const left = (data[k-2]/255 - .5)*2*STREAM_DISTANCE_RANGE*width;
+  const right = (data[k+2]/255 - .5)*2*STREAM_DISTANCE_RANGE*width;
+  assert.ok(left > 0 && right < 0);
+  const crossing = (left/(left-right) - .5)*size/side;
+  assert.ok(Math.abs(crossing-x) < .1);
+  texture.dispose();
+});
+
 test('the field varies by seed and leaves the compressed ring procedural without a survey texture', () => {
   const stand = {size:256,seed:48,trees:[]};
-  const empty = {points:[],halfWidth:[],width:0};
+  const empty = {points:[],tangents:[],halfWidth:[],width:0};
   const bake = (seed: number) => createCanopyComposition({...stand,seed},empty).texture.image.data;
   assert.deepEqual(bake(48),bake(48));
   assert.notDeepEqual(bake(48),bake(49));

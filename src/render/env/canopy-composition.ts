@@ -36,7 +36,7 @@ export function treeCrown(seed: number, tree: Tree): CanopyCrown {
 }
 
 type Stand = Pick<World, 'seed' | 'trees' | 'size'>;
-type Stream = Pick<RiverInfo, 'points' | 'halfWidth' | 'width'>;
+type Stream = Pick<RiverInfo, 'points' | 'tangents' | 'halfWidth' | 'width'>;
 
 // Sweep the whole stand once, before clipping any windows. Only the current and
 // preceding tile rows of filler stems can still exclude another candidate.
@@ -87,7 +87,9 @@ function visitStand(world: Stand, bank: (x: number, z: number) => boolean, emit:
 }
 
 // One mipmapped, scene-owned RGBA8 map. R is crown height / 40 m, G is
-// fractional cover, B is leaf palette and A is the open stream corridor.
+// fractional cover and A is the open stream corridor. Inside that corridor
+// B stores signed distance in stream half-widths in place of the leaf palette.
+export const STREAM_DISTANCE_RANGE = 12;
 export function createCanopyComposition(world: Stand, river: Stream) {
   const size = world.size, side = Math.min(640, Math.ceil(size / 8)), step = size / side;
   const pixels = new Uint8Array(4 * side * side);
@@ -95,12 +97,17 @@ export function createCanopyComposition(world: Stand, river: Stream) {
   const index = (i: number, j: number) => 4 * (j * side + i);
   for (let k = 0; k < river.points.length; k++) {
     const p = river.points[k], x = coord(p.x), z = coord(p.z);
-    const radius = (river.halfWidth[k] ?? river.width) + 4, extent = radius/step + 1;
+    const tangent = river.tangents[k], width = river.halfWidth[k] ?? river.width;
+    const radius = width + 4, extent = radius/step + 1;
     for (let j = Math.max(0,Math.ceil(z-extent)); j <= Math.min(side-1,z+extent); j++)
       for (let i = Math.max(0,Math.ceil(x-extent)); i <= Math.min(side-1,x+extent); i++) {
         const d = Math.sqrt((i-x)**2+(j-z)**2)*step;
         const a = index(i,j)+3;
-        pixels[a] = Math.max(pixels[a],Math.round(255*(1-THREE.MathUtils.smoothstep(d,radius,radius+step))));
+        const margin = Math.round(255*(1-THREE.MathUtils.smoothstep(d,radius,radius+step)));
+        if (margin <= pixels[a]) continue;
+        const signed = ((j-z)*tangent.x - (i-x)*tangent.z)*step/width;
+        pixels[a] = margin;
+        pixels[a-1] = Math.round(255*THREE.MathUtils.clamp(.5+signed/(2*STREAM_DISTANCE_RANGE),0,1));
       }
   }
   const bank = (x: number, z: number) => pixels[index(Math.round(coord(x)),Math.round(coord(z)))+3] >= 192;
@@ -117,7 +124,7 @@ export function createCanopyComposition(world: Stand, river: Stream) {
         const h = Math.min(255,Math.round(255 * c.height/40 * Math.min(1,cover*1.6)));
         if (h > pixels[k]) {
           pixels[k] = h;
-          pixels[k+2] = palette;
+          if (!pixels[k+3]) pixels[k+2] = palette;
         }
         pixels[k+1] += Math.round((255-pixels[k+1])*cover);
       }

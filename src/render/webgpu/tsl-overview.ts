@@ -4,7 +4,7 @@ import {
   output, positionGeometry, positionWorld, smoothstep, texture, uniform, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import { canopyComposition } from '../env/overview';
-import type { Crown192 } from '../env/canopy-composition';
+import { STREAM_DISTANCE_RANGE, type Crown192 } from '../env/canopy-composition';
 import { surfaceOptions, type Owner, type SharedUniforms, type PatchOptions } from '../env/shared';
 import { scalar, surfaceMaterial, type EnvHistory, type F, type V2, type V3 } from './tsl-env';
 
@@ -30,7 +30,8 @@ export function canopyNodes(u: SharedUniforms, o: PatchOptions) {
   const lobes = foliage.b.sub(.5).mul(detail);
   const habitat = smoothstep(.27,.74,broad.g.mul(.7).add(stand.r.mul(.3)));
   const cover = smoothstep(.10,.72,sample.g.add(lobes.mul(.32))).mul(sample.a.oneMinus());
-  const tint = sample.b.mul(.72).add(habitat.mul(.28));
+  const palette = mix(sample.b,stand.g,smoothstep(0,.12,sample.a));
+  const tint = palette.mul(.72).add(habitat.mul(.28));
   const leaf = mix(vec3(.028,.067,.021),vec3(.108,.184,.047),tint)
     .mul(sample.r.mul(.68).add(.69)).mul(lobes.mul(.85).add(1))
     .mul(mix(vec3(.72,.83,.94),vec3(1.28,1.15,.95),habitat));
@@ -38,7 +39,9 @@ export function canopyNodes(u: SharedUniforms, o: PatchOptions) {
   // moving window, and its floor stops at the outer edge of the ring.
   const soil = mix(vec3(.055,.063,.028),vec3(.112,.079,.043),sample.a)
     .mul(stand.r.mul(.55).add(.72));
-  const ground = mix(soil,vec3(.029,.058,.062),smoothstep(.8,1,sample.a));
+  const across = sample.b.sub(.5).abs().mul(2*STREAM_DISTANCE_RANGE);
+  const channel = smoothstep(.6,1.4,across).oneMinus().mul(smoothstep(.56,.85,sample.a));
+  const ground = mix(soil,vec3(.029,.058,.062),channel);
   const weight = normalWorldGeometry.y.abs().mul(3).clamp();
   let color: V3 = mix(ground,leaf,cover).mul(weight.mul(.45).add(.55));
 
