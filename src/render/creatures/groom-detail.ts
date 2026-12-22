@@ -1,6 +1,7 @@
 import * as T from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
+const RECOVERED_GROOM_TRIANGLES = 1536;
 const CARDS = 1800;
 const STRIPS = 3;
 const VERTICES = 2 * (STRIPS + 1);
@@ -8,6 +9,7 @@ const VERTICES = 2 * (STRIPS + 1);
 /** Comb extra guard hairs on the recovered adult only. Roots are sampled in
  * bind space and inherit the body's skinning. The exported groom stays editable. */
 export function closeAdultGroom(body: T.BufferGeometry, authored: T.BufferGeometry): T.BufferGeometry {
+  if (authored.index?.count !== RECOVERED_GROOM_TRIANGLES * 3) return authored;
   const { position, normal, aSkinIndex, aSkinWeight, aRegA, aRegB, aRegC } = body.attributes;
   const index = body.index!;
   const triangles: { offset: number; area: number }[] = [];
@@ -69,7 +71,7 @@ export function closeAdultGroom(body: T.BufferGeometry, authored: T.BufferGeomet
     const crown = T.MathUtils.smoothstep(root.y, 1.105, 1.17);
     direction.set(0, crown - 1, -crown);
     direction.addScaledVector(n, -direction.dot(n));
-    if (direction.lengthSq() < 1e-5) direction.set(n.z, 0, -n.x);
+    if (direction.lengthSq() < 1e-5) direction.set(0, 0, -1).addScaledVector(n, n.z);
     direction.normalize().applyAxisAngle(n, (random() - 0.5) * 0.52);
     widthAxis.crossVectors(n, direction).normalize();
     const seed = random();
