@@ -7,6 +7,9 @@ const shots = {
   walk: { label: 'Walk', action: 'travel', detail: false },
   forage: { label: 'Forage', action: 'forage', detail: false },
   groom: { label: 'Partner groom', action: 'groom', detail: false },
+  fight: { label: 'Fight', action: 'attack', detail: false },
+  call: { label: 'Pant-hoot', action: 'call', detail: false },
+  display: { label: 'Display', action: 'display', detail: false },
   climb: { label: 'Climb', action: 'climb', detail: false },
 } as const satisfies Record<string, { label: string; action: Action; detail: boolean }>;
 
@@ -22,6 +25,7 @@ export function characterStudio(query: URLSearchParams) {
     <label>Pose<select></select></label>
     <label>View<select data-view><option value="front">Front</option><option value="side">Side</option><option value="quarter">Three-quarter</option><option value="back">Back</option></select></label>
     <label>Lighting<select data-light><option value="neutral">Neutral</option><option value="rim">Rim light</option></select></label>
+    <label>Coat<select data-coat><option value="dry">Dry</option><option value="wet">Wet</option></select></label>
     <label data-face>Eye closure<input type="range" min="0" max="1" value="0" step="0.01"></label>
     <label class="toggle"><input data-groom type="checkbox" checked> Silhouette groom</label>
     <label class="toggle"><input data-rig type="checkbox"> Rig overlay</label>
@@ -45,6 +49,8 @@ export function characterStudio(query: URLSearchParams) {
   const view = query.get('view');
   views.value = view && Object.hasOwn(angle, view) ? view : 'quarter';
   const lighting = panel.querySelector<HTMLSelectElement>('[data-light]')!;
+  const coat = panel.querySelector<HTMLSelectElement>('[data-coat]')!;
+  coat.value = query.get('coat') === 'wet' ? 'wet' : 'dry';
   const blink = panel.querySelector<HTMLInputElement>('input[type=range]')!;
   const groom = panel.querySelector<HTMLInputElement>('[data-groom]')!;
   const rig = panel.querySelector<HTMLInputElement>('[data-rig]')!;
@@ -67,6 +73,7 @@ export function characterStudio(query: URLSearchParams) {
     get blink() { return blink.valueAsNumber; },
     get groom() { return groom.checked; },
     get rig() { return rig.checked; },
+    get wetCoat() { return coat.value === 'wet'; },
     get rimLight() { return lighting.value === 'rim'; },
     advance() {
       if (!playing && !stepping && frame >= captureFrame) return 0;

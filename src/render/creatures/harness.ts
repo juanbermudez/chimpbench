@@ -606,7 +606,8 @@ const tileCam = new THREE.PerspectiveCamera(30, 1, 0.05, 400);
 const followId = q.get('follow') != null ? Number(q.get('follow')) : patrolRig ? patrolRig.file[Math.floor(patrolRig.file.length / 2)].id : mode === 'single' && q.has('up') ? world.chimps[0]?.id ?? null : null;
 const followTmp = new THREE.Vector3();
 const faceTmp = new THREE.Vector3();
-const studioSubject = studio && world.chimps.find(c => c.sex === 'male');
+const studioSubject = studio && (world.chimps.find(c => c.sex === 'male' && c.action === studio.action)
+  ?? world.chimps.find(c => c.sex === 'male'));
 const bodyDraws = studio && scene.getObjectByName('creatures');
 const studioEffects = bodyDraws && bodyDraws.getObjectByName('fx');
 if (studioEffects) studioEffects.visible = false;
@@ -652,6 +653,7 @@ function renderStudio() {
     studioKey.value.set(.3,.75,.58).normalize();
     studioRadiance.value.set(1.5,1.42,1.32);
   }
+  gpu.look.uWet.value = studio.wetCoat ? 1 : 0;
   const poses = layer.keptProxies?.();
   let slot = -1;
   for (const draw of bodyDraws.children) {
@@ -698,7 +700,7 @@ function renderStudio() {
     studioBounds.makeEmpty();
     for (let i = 0; i < poses.count; i++) {
       const row = poses.rows[i];
-      if (row.id !== studioSubject.id && studio.action !== 'groom') continue;
+      if (row.id !== studioSubject.id && row.id !== studioSubject.targetId) continue;
       if (studio.detail) studioBounds.expandByPoint(studioPoint.fromArray(row.points, POINT.head));
       else for (let point = 0; point < POINT.origin; point += 3) {
         studioBounds.expandByPoint(studioPoint.fromArray(row.points, point));
