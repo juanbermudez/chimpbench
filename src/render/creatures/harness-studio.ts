@@ -1,0 +1,76 @@
+import type { Action } from '../../types';
+import './harness-studio.css';
+
+const shots = {
+  face: { label: 'Face', action: 'rest', detail: true },
+  rest: { label: 'Seated rest', action: 'rest', detail: false },
+  walk: { label: 'Walk', action: 'patrol', detail: false },
+  forage: { label: 'Forage', action: 'forage', detail: false },
+  groom: { label: 'Partner groom', action: 'groom', detail: false },
+  climb: { label: 'Climb', action: 'climb', detail: false },
+} as const satisfies Record<string, { label: string; action: Action; detail: boolean }>;
+
+export function characterStudio(query: URLSearchParams) {
+  const requested = query.get('shot') ?? 'face';
+  const shot = Object.hasOwn(shots, requested) ? requested as keyof typeof shots : 'face';
+  const preset = shots[shot];
+  const panel = document.createElement('aside');
+  panel.className = 'character-studio';
+  panel.innerHTML = `
+    <header><h1>Character Studio</h1><p role="status">Loading the adult chimp…</p></header>
+    <label>Pose<select></select></label>
+    <label>View<select data-view><option value="front">Front</option><option value="side">Side</option><option value="quarter">Three-quarter</option><option value="back">Back</option></select></label>
+    <label>Lighting<select data-light><option value="neutral">Neutral</option><option value="rim">Rim light</option></select></label>
+    <label data-face>Eye closure<input type="range" min="0" max="1" value="0" step="0.01"></label>
+    <label class="toggle"><input data-groom type="checkbox" checked> Silhouette groom</label>
+    <label class="toggle"><input data-rig type="checkbox"> Rig overlay</label>
+    <div class="studio-transport"><button type="button" data-play>Play</button><button type="button" data-step>Step 1 frame</button></div>
+    <output>Frame 0</output>`;
+  document.body.appendChild(panel);
+  document.body.classList.add('studio-open');
+  panel.querySelector<HTMLElement>('[data-face]')!.hidden = !preset.detail;
+
+  const poses = panel.querySelector<HTMLSelectElement>('select')!;
+  for (const [id, value] of Object.entries(shots)) poses.add(new Option(value.label, id));
+  poses.value = shot;
+  poses.addEventListener('change', () => {
+    const url = new URL(location.href);
+    url.searchParams.set('shot', poses.value);
+    location.href = url.href;
+  });
+
+  const views = panel.querySelector<HTMLSelectElement>('[data-view]')!;
+  const angle = { front: 0, side: Math.PI / 2, quarter: Math.PI / 4, back: Math.PI } as const;
+  const view = query.get('view');
+  views.value = view && Object.hasOwn(angle, view) ? view : 'quarter';
+  const lighting = panel.querySelector<HTMLSelectElement>('[data-light]')!;
+  const blink = panel.querySelector<HTMLInputElement>('input[type=range]')!;
+  const groom = panel.querySelector<HTMLInputElement>('[data-groom]')!;
+  const rig = panel.querySelector<HTMLInputElement>('[data-rig]')!;
+  const play = panel.querySelector<HTMLButtonElement>('[data-play]')!;
+  const step = panel.querySelector<HTMLButtonElement>('[data-step]')!;
+  const status = panel.querySelector<HTMLParagraphElement>('[role=status]')!;
+  const position = panel.querySelector<HTMLOutputElement>('output')!;
+  let playing = false, stepping = false, frame = 0;
+  play.addEventListener('click', () => {
+    playing = !playing;
+    play.textContent = playing ? 'Pause' : 'Play';
+    step.disabled = playing;
+  });
+  step.addEventListener('click', () => { stepping = true; });
+  return {
+    ...preset,
+    get angle() { return angle[views.value as keyof typeof angle]; },
+    get blink() { return blink.valueAsNumber; },
+    get groom() { return groom.checked; },
+    get rig() { return rig.checked; },
+    get rimLight() { return lighting.value === 'rim'; },
+    advance() {
+      if (!playing && !stepping) return 0;
+      stepping = false;
+      position.value = `Frame ${++frame}`;
+      return 1 / 60;
+    },
+    status(message: string) { if (status.textContent !== message) status.textContent = message; },
+  };
+}
