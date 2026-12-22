@@ -608,6 +608,8 @@ const followTmp = new THREE.Vector3();
 const faceTmp = new THREE.Vector3();
 const studioSubject = studio && world.chimps.find(c => c.sex === 'male');
 const bodyDraws = studio && scene.getObjectByName('creatures');
+const studioEffects = bodyDraws && bodyDraws.getObjectByName('fx');
+if (studioEffects) studioEffects.visible = false;
 const gpu = studio && layer.gpu;
 const studioPacking = studio && createBodyPacker(() => true, () => {});
 const studioKey = uniform(new THREE.Vector3(.3,.75,.58).normalize());
