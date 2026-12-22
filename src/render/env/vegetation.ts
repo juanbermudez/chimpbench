@@ -1285,14 +1285,22 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
           fruitColors.push(fruitColor.clone().multiplyScalar(0.85 + rand() * 0.3));
         }
       }
-      if (arch.cauliflory) for (let k = 0; k < 6; k++) {
-        const a = rand() * Math.PI * 2, y = g + 1.2 + rand() * (trunkTop.y - g) * 0.7;
-        dummy.position.set(x + Math.cos(a) * (girth * 0.95 + 0.05), y, z + Math.sin(a) * (girth * 0.95 + 0.05));
-        dummy.rotation.set(rand() * 3, rand() * 3, rand() * 3);
-        dummy.scale.setScalar(0.9 + rand() * 0.4);
-        dummy.updateMatrix();
-        fruitSlots.push({ m: dummy.matrix.clone(), obj: treeObj });
-        fruitColors.push(fruitColor.clone());
+      if (arch.cauliflory) {
+        const bark = new THREE.Vector4();
+        for (let k = 0; k < 6; k++) {
+          const a = rand() * Math.PI * 2, y = g + 1.2 + rand() * (trunkTop.y - g) * 0.7;
+          // Attach the central fruit to the same leaning, tapered surface
+          // that the climbing hands use. The cluster's centre fruit is
+          // about 4 cm in radius at perspective scale.
+          boleAt(bole, y, a, bark);
+          const radius = bark.w + 0.018;
+          dummy.position.set(bark.x + Math.cos(a) * radius, y, bark.z + Math.sin(a) * radius);
+          dummy.rotation.set(rand() * 3, rand() * 3, rand() * 3);
+          dummy.scale.setScalar(0.9 + rand() * 0.4);
+          dummy.updateMatrix();
+          fruitSlots.push({ m: dummy.matrix.clone(), obj: treeObj });
+          fruitColors.push(fruitColor.clone());
+        }
       }
       // Shuffle within the tree so partial crops spread across the crown instead of filling one lobe.
       for (let i = fruitSlots.length - 1; i > start; i--) {
