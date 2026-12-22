@@ -6,7 +6,8 @@
   right: 17rem;
 }
 
-.studio-open #hud {
+.studio-open #hud,
+.studio-open .crl-root {
   display: none;
 }
 

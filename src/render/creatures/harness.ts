@@ -73,6 +73,7 @@ scene.add(sun, sun.target);
 
 const flat = q.has('flat') || mode === 'stages' || mode === 'sheet' || mode === 'single';
 function groundHeight(x: number, z: number) {
+  if (studio) return 0;
   if (flat) return 0.02 * Math.sin(x * 0.9) * Math.sin(z * 0.8);
   // Gait course: bumps plus a smooth hill whose flanks reach ~20° (slope 0.36).
   if (mode === 'gait') return 1.4 * Math.exp(-((x - 3) ** 2 + (z + 1) ** 2) / 12) + 0.06 * Math.sin(x * 1.7) * Math.sin(z * 1.3) + 0.03 * Math.sin(x * 4.1 + z * 2.3);
@@ -621,6 +622,9 @@ if (studioRig) {
   studioRig.visible = false;
   scene.add(studioRig);
 }
+const studioBounds = new THREE.Box3(), studioPoint = new THREE.Vector3();
+const studioGrid = studio && !studio.detail ? new THREE.GridHelper(6, 24, 0x78847b, 0x536158) : null;
+if (studioGrid) scene.add(studioGrid);
 const studioMaterial = gpu && createChimpStill(gpu.rows, {
   keyDir: studioKey, keyRadiance: studioRadiance,
   keyVisibility: () => float(1), occlusion: () => vec4(.5,.5,1,1),
@@ -687,17 +691,28 @@ function renderStudio() {
       );
     }
   }
-  if (poses) for (let i = 0; i < poses.count; i++) {
-    const row = poses.rows[i];
-    if (row.id !== studioSubject.id) continue;
-    const points = row.points;
-    const focus = studio.detail ? POINT.head : POINT.chest;
-    const x = points[focus], y = points[focus+1] + (studio.detail ? -.07 : -.34), z = points[focus+2];
+  if (poses) {
+    studioBounds.makeEmpty();
+    for (let i = 0; i < poses.count; i++) {
+      const row = poses.rows[i];
+      if (row.id !== studioSubject.id && studio.action !== 'groom') continue;
+      if (studio.detail) studioBounds.expandByPoint(studioPoint.fromArray(row.points, POINT.head));
+      else for (let point = 0; point < POINT.origin; point += 3) {
+        studioBounds.expandByPoint(studioPoint.fromArray(row.points, point));
+      }
+    }
+  }
+  if (poses && !studioBounds.isEmpty()) {
+    const { x, y, z } = studioBounds.getCenter(studioPoint);
     const azimuth = studioSubject.heading + studio.angle;
-    const distance = studio.detail ? .68 : studio.action === 'groom' ? 2.8 : 2.15;
-    camera.position.set(x + Math.sin(azimuth)*distance, y + (studio.detail ? .025 : .28), z + Math.cos(azimuth)*distance);
-    camera.lookAt(x,y,z);
-    break;
+    const size = studioBounds.getSize(studioPoint);
+    const aspect = stage.clientWidth / stage.clientHeight;
+    const frameHeight = Math.max(size.y, Math.hypot(size.x,size.z) / aspect) + .66;
+    const distance = studio.detail ? .68 : frameHeight / (2 * Math.tan(Math.PI * 32 / 360));
+    const focusY = y - (studio.detail ? .07 : 0);
+    camera.position.set(x + Math.sin(azimuth)*distance, focusY + (studio.detail ? .025 : .24), z + Math.cos(azimuth)*distance);
+    camera.lookAt(x,focusY,z);
+    studioGrid?.position.set(x,groundHeight(x,z)+.009,z);
   }
   const hero = layer.debug.hero;
   const backend = (renderer as WebGPURenderer).backend as { isWebGPUBackend?: boolean };
