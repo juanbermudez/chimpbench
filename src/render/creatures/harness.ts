@@ -56,6 +56,7 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.15;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+if (studio) renderer.domElement.setAttribute('aria-label', 'Adult chimpanzee character preview');
 stage.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 const daylight = night ? 0.05 : 1;

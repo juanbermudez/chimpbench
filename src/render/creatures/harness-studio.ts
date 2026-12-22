@@ -11,6 +11,7 @@ const shots = {
 } as const satisfies Record<string, { label: string; action: Action; detail: boolean }>;
 
 export function characterStudio(query: URLSearchParams) {
+  document.title = 'ChimpBench Character Studio';
   const requested = query.get('shot') ?? 'face';
   const shot = Object.hasOwn(shots, requested) ? requested as keyof typeof shots : 'face';
   const preset = shots[shot];
