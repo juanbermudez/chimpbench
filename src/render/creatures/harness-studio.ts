@@ -3,8 +3,8 @@ import './harness-studio.css';
 
 const shots = {
   face: { label: 'Face', action: 'rest', detail: true },
-  rest: { label: 'Seated rest', action: 'rest', detail: false },
-  walk: { label: 'Walk', action: 'patrol', detail: false },
+  rest: { label: 'Rest', action: 'rest', detail: false },
+  walk: { label: 'Walk', action: 'travel', detail: false },
   forage: { label: 'Forage', action: 'forage', detail: false },
   groom: { label: 'Partner groom', action: 'groom', detail: false },
   climb: { label: 'Climb', action: 'climb', detail: false },

@@ -235,9 +235,9 @@ function setupAction(action: Action, x: number, z: number, moving: boolean) {
     case 'charge': { const a = male({ mood: 'aggressive' }); interaction('charge', a, null); if (moving) movers.push({ c: a, cx: x, cz: z, r: 1.6, speed: 2.4, ang: 0 }); break; }
     case 'flee': { const a = female({ mood: 'fearful', vocal: 'scream' }); if (moving) movers.push({ c: a, cx: x, cz: z, r: 1.6, speed: 2.2, ang: 0 }); break; }
     case 'travel': case 'follow': case 'patrol': case 'transfer': case 'hunt': {
-      const a = action === 'transfer' ? chimp({ age: 11, sex: 'female', x, z, action, heading }) : action === 'travel' ? female({}) : male({});
+      const a = action === 'transfer' ? chimp({ age: 11, sex: 'female', x, z, action, heading }) : action === 'travel' && !studio ? female({}) : male({});
       if (moving) movers.push({ c: a, cx: x, cz: z, r: 1.6, speed: action === 'hunt' ? 2.2 : action === 'patrol' || action === 'transfer' ? 0.55 : 0.9, ang: 0 });
-      if (action === 'travel') chimp({ age: 1.5, sex: 'male', x, z, action: 'follow', mother: a.id });
+      if (action === 'travel' && !studio) chimp({ age: 1.5, sex: 'male', x, z, action: 'follow', mother: a.id });
       break;
     }
     case 'shelter': female({}); break;
@@ -329,7 +329,7 @@ if (mode === 'sheet') {
   }
 } else if (mode === 'single') {
   const act = studio?.action ?? ((q.get('action') ?? 'groom') as Action);
-  setupAction(act, 0, 0, studio?.action === 'patrol' || q.has('moving'));
+  setupAction(act, 0, 0, studio?.action === 'travel' || q.has('moving'));
   // &age=, &sex=, &swelling=: override the first animal of the tile (a swollen female or an infant on its own, W3).
   const first = world.chimps[0];
   if (first && q.has('age')) { first.age = Number(q.get('age')); first.stage = stageOf(first.age); }
