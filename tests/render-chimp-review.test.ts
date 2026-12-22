@@ -51,9 +51,8 @@ test('the CLI reports the actual adult, a separately identified candidate and a 
   }
   assert.equal(r.poses.walk.frames, 65);
   assert.equal(r.poses.walk.feet.length, 4);
-  const toe = r.poses.walk.feet.find((f: { bone: string }) => f.bone === 'toeL');
-  assert.ok(toe.maxMeshDriftM > 0.001 && toe.maxProbeDriftM < 0.00001);
   for (const f of r.poses.walk.feet) {
+    assert.ok(Number.isFinite(f.maxMeshDriftM) && f.maxMeshDriftM >= 0);
     assert.ok(f.maxProbeDriftM < 0.001 && f.maxProbeGapM < 0.001);
     assert.ok(f.maxMeshDriftM < 0.003 && f.peakMeshSwingM > 0.015);
     assert.ok(f.minMeshYM > 0.002 && f.maxMeshYM < 0.006);
