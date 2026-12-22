@@ -319,10 +319,14 @@ const GROOM_PICK_TO_MOUTH = false;
 // two shoulders and the crown of the head, for a partner faced with an infant on its belly (GROOM_HIGH); a partner
 // faced one-way (GROOM_FRONT) is worked on like a mutual one.
 const GROOM_SITES: readonly (readonly [number, number])[] = [[0.2, 0], [0.33, 0.03], [0.43, 0.11], [0.43, -0.11], [0.5, 0], [0.27, 0.1], [0.27, -0.1], [0.4, 0.12], [0.4, -0.12], [0.5, 0.05], [0.26, 0.03], [0.36, -0.03], [0.47, 0], [0.5, 0.14], [0.5, -0.14], [0.66, 0]];
-function groomSite(c: PoseCtx, n: number, role: number): readonly [number, number] {
+function groomSite(c: PoseCtx, n: number, role: number, close: boolean): readonly [number, number] {
   const k = Math.abs((n * 7919 + Math.round(c.seed * 977)) % (role === 0 ? 7 : 3));
-  return GROOM_SITES[role === 0 ? k : role === GROOM_LAP ? 10 + k : role === GROOM_HIGH ? 13 + k : 7 + k];
+  return close && role === 1 ? GROOM_FACING[k] : GROOM_SITES[role === 0 ? k : role === GROOM_LAP ? 10 + k : role === GROOM_HIGH ? 13 + k : 7 + k];
 }
+/** Two that groom each other lay their fingers over the top of the shoulder (rad from upright): from the front the hands ran into the arm the partner reaches with. */
+const GROOM_OVER = 1.1;
+/** Sites of two that groom each other face to face: both on the partner's left shoulder, so the four arms pass. Set in the middle, the hands met palm to palm between the faces. */
+const GROOM_FACING: readonly (readonly [number, number])[] = [[0.52, 0.185], [0.49, 0.2], [0.55, 0.175]];
 
 // Drawing envelopes in partner sizes. Indices are xyz offsets in pb. The shoulder
 // bar crosses the spine, so a hand must clear both, even between work sites.
@@ -367,6 +371,69 @@ function groomReach(w: Pw, c: PoseCtx, side: 0 | 1, x: number, y: number, z: num
   ) + lift;
   reach(w, side, x, y + shift * ny, z + shift * nz, tilt - Math.PI - 0.12);
   grip(w, side, side ? 0.15 + 0.23 * pull : 0.14);
+}
+
+// The same contact on the grounded path (PoseCtx.groundedGait), where a pair is looked at up close. The legacy path keeps the
+// envelope above: tests/render-motion.test.ts pins its rows.
+// The partner's drawn body as capsules round its joints, in partner sizes (xyz offsets in pb, radius): trunk, neck, the
+// bar of the shoulders, head. The trunk hangs forward of the spine's joints (0.09 to 0.11 behind them and 0.13 to 0.14 in
+// front, measured on the adult meshes), so its capsules are set COAT_FORWARD toward the chest; it is COAT_WIDER to the sides. An envelope of 0.17 all
+// round kept grooming hands 5 to 9 cm off the hair.
+const COAT = [[0, 6, 0.118], [6, 9, 0.111], [15, 18, 0.062], [9, 12, 0.085]] as const, COAT_FORWARD = 0.02, COAT_WIDER = 0.017;
+/** How far from (x, y, z) along the unit normal n the partner's coat ends with `pad` to spare: the far side of its capsules, or `miss` where the line passes them all by. */
+function coatAlong(c: PoseCtx, x: number, y: number, z: number, nx: number, ny: number, nz: number, pad: number, miss = 0): number {
+  const p = c.pb;
+  let fx = 0, fy = 0, fz = 0, wide = 0, far = -Infinity;
+  if (p.length > 18) {
+    // Toward the chest: the line of the shoulders across the line of the spine.
+    const sx = p[15] - p[18], sy = p[16] - p[19], sz = p[17] - p[20], ux = p[9] - p[0], uy = p[10] - p[1], uz = p[11] - p[2];
+    fx = sy * uz - sz * uy; fy = sz * ux - sx * uz; fz = sx * uy - sy * ux;
+    const k = COAT_FORWARD * c.tsize / Math.max(1e-6, Math.sqrt(fx * fx + fy * fy + fz * fz)); fx *= k; fy *= k; fz *= k;
+    wide = COAT_WIDER * c.tsize * Math.abs(sx * nx + sy * ny + sz * nz) / Math.max(1e-6, Math.sqrt(sx * sx + sy * sy + sz * sz));
+  }
+  for (let i = 0; i < COAT.length; i++) {
+    const a = COAT[i][0], b = COAT[i][1], f = i < 2 ? 1 : 0, r = COAT[i][2] * c.tsize + pad + f * wide;
+    if (b >= p.length) continue;
+    const dx = p[b] - p[a], dy = p[b + 1] - p[a + 1], dz = p[b + 2] - p[a + 2], dd = Math.max(1e-9, dx * dx + dy * dy + dz * dz);
+    let mx = x - p[a] - f * fx, my = y - p[a + 1] - f * fy, mz = z - p[a + 2] - f * fz, mn = mx * nx + my * ny + mz * nz;
+    const nd = nx * dx + ny * dy + nz * dz, md = mx * dx + my * dy + mz * dz, mm = mx * mx + my * my + mz * mz, across = 1 - nd * nd / dd;
+    if (across > 1e-6) {
+      const half = mn - md * nd / dd, disc = half * half - across * (mm - md * md / dd - r * r), t = disc < 0 ? 0 : (Math.sqrt(disc) - half) / across, u = (md + t * nd) / dd;
+      if (disc >= 0 && u >= 0 && u <= 1 && t > far) far = t;
+    }
+    for (let e = 0; e < 2; e++) {
+      if (e) { mx -= dx; my -= dy; mz -= dz; mn = mx * nx + my * ny + mz * nz; }
+      const disc = mn * mn - (mx * mx + my * my + mz * mz - r * r), t = Math.sqrt(Math.max(0, disc)) - mn;
+      if (disc >= 0 && t > far) far = t;
+    }
+  }
+  return far > -Infinity ? far : miss;
+}
+
+/** Clearance of the wrist and knuckle joints from the coat (half the hand's thickness), and of the fingertips, which lie in the hair. */
+const PALM_PAD = [0.024, 0.019, -0.004] as const;
+/** How far each hand is tented off the coat onto its fingertips (rad): the parting hand lies flatter than the combing one. Flat on
+ * an upright back, a palm bends the wrist back past a right angle and reads as pushing. */
+const GROOM_TENT = [0.24, 0.42] as const;
+// Lay the hand on the coat, fingers up a seated back or forward over a prone one, touching with the pads of the fingers
+// as far as they are curled (as grip). `tilt` starts from the partner's posture and is turned until the wrist
+// and the fingertips are equally close (held upright on a hunched back the hand touched at one end only), then tented.
+function coatReach(w: Pw, c: PoseCtx, side: 0 | 1, x: number, y: number, z: number, tilt: number, lift: number, pull: number) {
+  const curl = side ? 0.2 + 0.28 * pull : 0.16;
+  // How far along the hand the fingertips are from the wrist, and how far they are bent out of the palm (rig.ts joints).
+  const a = 0.7 * curl, b = 2 * curl, along = 0.098 + 0.047 * cos(a) + 0.05 * cos(b), bent = 0.047 * sin(a) + 0.05 * sin(b);
+  let wy = 0, wz = 0, ny = 0, nz = 0, shift = 0;
+  for (let k = 0, from = tilt; k < 3; k++) {
+    if (k === 2) tilt += GROOM_TENT[side];
+    ny = sin(tilt); nz = -cos(tilt);
+    wy = y + 0.065 * nz; wz = z - 0.065 * ny;
+    const wrist = coatAlong(c, x, wy, wz, 0, ny, nz, PALM_PAD[0], -Infinity), tip = bent + coatAlong(c, x, wy - along * nz, wz + along * ny, 0, ny, nz, PALM_PAD[2], -Infinity);
+    shift = Math.max(wrist, tip, coatAlong(c, x, wy - 0.098 * nz, wz + 0.098 * ny, 0, ny, nz, PALM_PAD[1], -Infinity));
+    if (k < 2 && wrist > -Infinity && tip > -Infinity) tilt = clamp(tilt - Math.atan((tip - wrist) / along), from - 0.7, from + 0.7);
+  }
+  if (shift === -Infinity) shift = 0;
+  reach(w, side, x, wy + (shift + lift) * ny, wz + (shift + lift) * nz, tilt - Math.PI - 0.12);
+  grip(w, side, curl);
 }
 /** Head size for the body as rig.ts computeMorph sets it: 1 in adults, up to 1.75 in infants. */
 function headScale(age: number, male: boolean) { return Math.min(1.75, Math.pow(Math.cbrt(bodyMass(Math.max(0, age), male ? 'male' : 'female') / 45), -0.5)); }
@@ -1070,29 +1137,6 @@ function hootLimb(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
 const FIGHT_POLES = { elbow: [0.7, -0.75, -0.55], knee: [0.4, 0.1, 1] } as const;
 const FEND_POLES = { elbow: [1, 0.1, 0.45], knee: [0.45, 1, 0.3] } as const;
 const HUDDLE_POLES = { elbow: [0.5, -1, 0.7], knee: [0.8, 0.3, 1] } as const;
-/** The drawn body around the partner's joints in partner sizes (pb offsets as GROOM_CAPSULES): trunk, neck, shoulders, head. */
-const COAT = [[0, 6, 0.122], [6, 9, 0.115], [15, 18, 0.075], [9, 12, 0.085]] as const;
-/** How far from (x, y, z) along the unit normal n the partner's coat ends, `pad` clear of it: the far side of its capsules, 0 where the line misses them. */
-function coatAlong(c: PoseCtx, x: number, y: number, z: number, nx: number, ny: number, nz: number, pad: number): number {
-  const p = c.pb;
-  let far = 0;
-  for (let i = 0; i < COAT.length; i++) {
-    const a = COAT[i][0], b = COAT[i][1], r = COAT[i][2] * c.tsize + pad;
-    const dx = p[b] - p[a], dy = p[b + 1] - p[a + 1], dz = p[b + 2] - p[a + 2], dd = dx * dx + dy * dy + dz * dz;
-    let mx = x - p[a], my = y - p[a + 1], mz = z - p[a + 2], mn = mx * nx + my * ny + mz * nz;
-    const nd = nx * dx + ny * dy + nz * dz, md = mx * dx + my * dy + mz * dz, mm = mx * mx + my * my + mz * mz, across = 1 - nd * nd / dd;
-    if (across > 1e-6) {
-      const half = mn - md * nd / dd, disc = half * half - across * (mm - md * md / dd - r * r), t = disc < 0 ? -1 : (Math.sqrt(disc) - half) / across, u = (md + t * nd) / dd;
-      if (disc >= 0 && u >= 0 && u <= 1 && t > far) far = t;
-    }
-    for (let e = 0; e < 2; e++) {
-      if (e) { mx = x - p[b]; my = y - p[b + 1]; mz = z - p[b + 2]; mn = mx * nx + my * ny + mz * nz; }
-      const disc = mn * mn - (mx * mx + my * my + mz * mz - r * r), t = disc < 0 ? -1 : Math.sqrt(disc) - mn;
-      if (t > far) far = t;
-    }
-  }
-  return far;
-}
 /** Seconds from one blow to the next (arms in turn) at a pair's mean tempo, and where in it the hand lands and the victim flinches. */
 export const BLOW_S = 0.52, BLOW_LANDS = 0.74;
 /** Blows struck so far by this pair (the fraction is the way through the present one). Attacker and victim both read it. */
@@ -1274,7 +1318,9 @@ export const CLIPS: Record<string, Clip> = {
     // Stage W9: a partner faced one-way (GROOM_FRONT) or with an infant between the two (GROOM_HIGH) is worked on face to face.
     const mutual = c.role === 1 || c.role === GROOM_FRONT || c.role === GROOM_HIGH, lap = c.role === GROOM_LAP, T = c.pairT;
     sitBase(w, c, lap ? 0.1 : 0.5, lap ? 0.9 : 0.25);
-    const grounded = !lap && groundedAdult(c);
+    // On the grounded path every groomer, not only an adult on the ground, gets the arms and the contact of the drawn coat.
+    const grounded = !lap && groundedAdult(c), close = !lap && !!c.groundedGait;
+    if (close) w.pose.poles = GROOM_POLES;
     if (grounded) {
       // Fold the legs out to leave room for the forearms between the knees.
       w.pose.poles = GROOM_POLES;
@@ -1288,13 +1334,15 @@ export const CLIPS: Record<string, Clip> = {
       // strokes a second. Every groomer used to change site every 9 s and comb at 1.5 a second.)
       const S = GROOM_SITE_S * ownTempo(c.seed, 15, 0.3);
       const n = Math.floor(T / S), u = smooth(((T / S) % 1) * S / GROOM_MOVE_S);
-      const s0 = groomSite(c, n - 1, c.role), s1 = groomSite(c, n, c.role);
+      const s0 = groomSite(c, n - 1, c.role, close), s1 = groomSite(c, n, c.role, close);
       // The held infant's back is its far side: the point is pushed outward instead of toward the groomer.
-      const pp = partnerPoint(c, s0[0] + (s1[0] - s0[0]) * u, lap ? -0.12 : 0.17 - 0.13 * lying, (s0[1] + (s1[1] - s0[1]) * u) * c.tsize);
+      const site = s0[0] + (s1[0] - s0[0]) * u, mid = close && c.role === 0 ? partnerPoint(c, site, 0)[0] : 0;
+      const pp = partnerPoint(c, site, lap ? -0.12 : 0.17 - 0.13 * lying, (s0[1] + (s1[1] - s0[1]) * u) * c.tsize);
       // Hands lift off the hair while they move to the next site (off: toward the groomer, or away from her in the
       // lap variant); len is the stroke length. The point is read out of partnerPoint's shared buffer at once.
       const hop = sin(Math.PI * u) * (u < 1 ? 0.05 : 0), off = lap ? -0.6 : 1, len = lap ? 0.045 : 0.07;
-      const gx = pp[0], gy = pp[1] + lying * 0.1 * c.tsize + hop * lying, gz = pp[2] - hop * (1 - lying) * off;
+      // (On a flank one of the two hands had nothing under it: the pair moves in until both are on the back.)
+      const half = 0.1 * c.tsize, gx = close && c.role === 0 ? mix(clamp(pp[0], Math.min(mid, mid - half + 0.04), Math.max(mid, mid + half - 0.065)), pp[0], lying) : pp[0], gy = pp[1] + lying * 0.1 * c.tsize + hop * lying, gz = pp[2] - hop * (1 - lying) * off;
       // Comb stroke: a slow pull through the hair (down a seated back, along a lying body), a quick return off the hair.
       const st = (T * 1.5 * ownTempo(c.seed, 14, 0.25)) % 1, pull = st < 0.72 ? smooth(st / 0.72) : 1 - smooth((st - 0.72) / 0.28), back = st < 0.72 ? 0 : sin(Math.PI * (st - 0.72) / 0.28);
       const P = 6.5 + 4 * c.seed, m = (T + c.seed * 3) % P;
@@ -1309,7 +1357,7 @@ export const CLIPS: Record<string, Clip> = {
         // without folding the wrist back against a descending forearm.
         const floor = 0.39 * Math.min(1, c.tsize);
         const y = (grounded ? mix(Math.max(pp[1], floor), pp[1], lying) : pp[1]) + lying * 0.1 * c.tsize;
-        const z = pp[2], tilt = lap ? Math.PI : 1.35 * lying;
+        const z = pp[2], tilt = lap ? Math.PI : close && c.role === 1 ? GROOM_OVER : 1.35 * lying, hand = close ? coatReach : groomReach;
         // Match the planned sweep even when the reach solver clips a wrist. Both hands
         // release on site changes, only the comb lifts on the quick return.
         w.hold = lap ? 1 : 1 - smooth(hop / 0.035);
@@ -1321,8 +1369,8 @@ export const CLIPS: Record<string, Clip> = {
           // Round the shoulders around the infant so the elbow poles stay outside its ribs.
           w.a(B.clavL, 0, -0.65).a(B.clavR, 0, 0.65);
           groomReach(w, c, 0, c.pb[0] + 0.045, c.pb[1], c.pb[2], 1.5 * Math.PI, 0, 0);
-        } else groomReach(w, c, 0, gx + 0.065 + hold, y + 0.025, z, tilt, hop, 0);
-        groomReach(w, c, 1, gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * len, y + (0.5 - pull) * len * (1 - lying), z, tilt, hop + back * 0.025, pull);
+        } else hand(w, c, 0, gx + 0.065 + hold, y + 0.025, z, tilt, hop, 0);
+        hand(w, c, 1, gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * len, y + (0.5 - pull) * len * (1 - lying), z, tilt, hop + back * 0.025, pull);
       } else {
         if (lap) reach(w, 0, (c.hasBones ? c.pb[0] : c.tx) + 0.08, (c.hasBones ? c.pb[1] : c.ty + 0.1 * c.tsize) + 0.01, (c.hasBones ? c.pb[2] : c.tz) + 0.05 * c.tsize, -0.9, 0, 1.3, 0.3);
         else reach(w, 0, gx + 0.065 + hold, gy + 0.025, gz, -1.3, 0, 0.35, 0.35);
@@ -1483,11 +1531,9 @@ export const CLIPS: Record<string, Clip> = {
     w.ik(LIMB.legL, over + 0.16, 0.08, 0.03).ik(LIMB.legR, over - 0.16, 0.08, -0.03);
     w.r(B.hips, 1.02 - 0.12 * up, 0.05 * sin(t * 1.3), (side ? -0.07 : 0.07) * up).r(B.spine, 0.26).r(B.chest, 0.26 - 0.14 * up, (side ? -0.26 : 0.26) * up);
     w.r(B.neck, -0.22 + 0.1 * up).r(B.head, -0.12);
-    // (A belly stands out further from the spine than a back does.)
-    const back = fendStyle(c.pairSeed ?? c.seed) === FEND.back, pad = back ? 0.042 : 0.012;
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, back ? 0.3 : 0.33, 0) : attackTarget;
+    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.32, 0) : attackTarget;
     for (let k = 0; k < 2; k++) {
-      const arm = k as 0 | 1, sx = arm ? -1 : 1, h = arm === side ? up : 0, x = px + sx * 0.09, y = c.hasBones ? py + coatAlong(c, x, py, pz, 0, 1, 0, pad) : py + 0.12;
+      const arm = k as 0 | 1, sx = arm ? -1 : 1, h = arm === side ? up : 0, x = px + sx * 0.09, y = c.hasBones ? py + coatAlong(c, x, py, pz, 0, 1, 0, 0.027) : py + 0.12;
       strike(w, arm, h, x, y, pz, over + sx * 0.35, 0.92, 0.1, -1.45, arm === side ? 0.25 : 0.7);
     }
     w.set('bristle', 1).face(0.8, 0, 0.9).set('look', 0.5);

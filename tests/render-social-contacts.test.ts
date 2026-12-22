@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { GROOMEE } from '../src/render/creatures/poses';
 import { B } from '../src/render/creatures/rig';
-import { HAND, TRUNK, gap, pairStage, type PairStage, type Who } from './helpers/pair-stage';
+import { ARM, HAND, TRUNK, gap, pairStage, type PairStage, type Who } from './helpers/pair-stage';
 
 // What pairs in contact look like on the drawn meshes, through the real layer (layout, clips, IK, skinning), on both
 // ground paths. The clips are stylizations; these tests hold what makes them read as bodies: arms that fold below the
@@ -74,6 +75,37 @@ test('two that attack each other stand face to face, strike in turn and do not s
     assert.ok(strikes[0] > 20 && strikes[1] > 20 && both < 5, `both strike, in turn (hand up for ${strikes} frames of 240, both at once in ${both})`);
     assert.ok(inside > -0.02, `one trunk is ${(-inside).toFixed(3)} inside the other (it was 0.06)`);
     assert.ok(wing < 0.04, `an elbow ${wing.toFixed(3)} above the head joint`);
+    st.dispose();
+  }
+});
+
+test('grooming hands rest on the partner in every posture, on arms that are bent and out of each other\'s way', async t => {
+  // The grounded path only (poses.ts coatReach): the legacy path is pinned by tests/render-motion.test.ts.
+  // (Known outlier: where 4 grooms 3 with its arm raised, one site beside that arm still leaves the parting hand up to
+  // 0.12 out in the air, 3% of 40 s. The bound for that posture allows it; the other pairs stay within a hand's lift.)
+  for (const [name, a, b, groomee] of [['sit', 2, 1, GROOMEE.sit], ['prone', 4, 3, GROOMEE.prone], ['side', 8, 7, GROOMEE.side], ['arm raised', 4, 3, GROOMEE.present], ['arm raised', 8, 7, GROOMEE.present], ['mutual', 4, 3, undefined]] as const) {
+    const mutual = groomee === undefined;
+    const st = await pairStage([{ id: b, age: 23, sex: mutual || a === 4 ? 'male' : 'female', action: mutual ? 'groom' : 'rest', target: mutual ? a : undefined, x: 0.9, z: 0.3 }, { id: a, age: 26, sex: 'male', action: 'groom', target: b, x: 0 }], { grounded: true, groomee });
+    st.run(2.5);
+    assert.deepEqual([st.anim(a).clip, st.anim(b).clip], ['groom', mutual ? 'groom' : 'groomee'], name);
+    const gaps: number[][] = [[], []]; let locked = 0, arms = 0, n = 0;
+    st.run(24, f => {
+      if (f % 48) return;
+      const me = st.skin(a), it = st.skin(b), all = me.vertices(ARM.flat()).filter((_, i) => i % 8 === 0);
+      n++; arms += all.filter(v => it.distance(me.p[v * 3], me.p[v * 3 + 1], me.p[v * 3 + 2]) / me.size < -0.01).length / all.length;
+      for (const k of [0, 1]) {
+        gaps[k].push(gap(me, HAND[k], it));
+        const [s, e, w] = [SHOULDER[k], ELBOW[k], WRIST[k]].map(j => st.joint(a, j));
+        if (s.distanceTo(w) / (s.distanceTo(e) + e.distanceTo(w)) > 0.985) locked++;
+      }
+    });
+    const on = gaps.map(g => g.filter(d => Math.abs(d) < 0.02).length / n), far = Math.max(...gaps.flat()), deep = Math.max(0, -Math.min(...gaps.flat()));
+    t.diagnostic(`${name} ${a}/${b}: on the coat (within 0.02) parting hand ${(100 * on[0]).toFixed(0)}%, comb ${(100 * on[1]).toFixed(0)}%; furthest ${far.toFixed(3)}, deepest ${deep.toFixed(3)}; arms inside ${(100 * arms / n).toFixed(1)}%; locked straight ${(50 * locked / n).toFixed(0)}%`);
+    // (The comb lifts 0.025 on each return stroke, and both hands lift 0.05 as they move to the next site.)
+    for (const k of [0, 1]) assert.ok(on[k] > 0.4 && Math.abs(median(gaps[k])) < 0.025, `${name}: ${k ? 'comb' : 'parting hand'} on the coat in ${(100 * on[k]).toFixed(0)}% of frames, median ${median(gaps[k]).toFixed(3)} away (it was 0 to 3%, 0.05 to 0.09)`);
+    assert.ok(far < (name === 'arm raised' ? 0.13 : 0.09) && deep < 0.06, `${name}: a hand ${far.toFixed(3)} off the coat, ${deep.toFixed(3)} into it`);
+    assert.ok(locked / (2 * n) < 0.1, `${name}: the arms are locked straight in ${(50 * locked / n).toFixed(0)}% of frames (it was 35 to 42% over a lying partner)`);
+    assert.ok(arms / n < 0.05, `${name}: ${(100 * arms / n).toFixed(1)}% of the arms is inside the partner (it was 8% face to face)`);
     st.dispose();
   }
 });

@@ -1207,7 +1207,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     switch (act) {
       case 'groom':
         // Keep the surface within bent-arm reach. Face-to-face pairs need more room for their knees.
-        kind = 'groom'; sep = mutual ? 0.39 : 0.36;
+        // (On the grounded path the hands lie on the coat, poses.ts coatReach: the groomer sits up to it.)
+        const close = ctx.groundedGait || (previewAdult && adultMale(c));
+        kind = 'groom'; sep = mutual ? 0.39 : close ? 0.325 : 0.36;
         // Stage W9 (stylization; poses.ts groomerRole): a partner with an infant on its body is groomed where the infant
         // is not. Face to face the hands stay on the shoulders and head of one holding an infant on the belly.
         if (mutual) { clipB = 'groom'; roleA = groomerRole(true, b.holdsBack, b.holds && !b.holdsBack); roleB = groomerRole(true, a.holdsBack, a.holds && !a.holdsBack); bHeading = Math.PI; }
@@ -1227,6 +1229,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           roleB = groomeePosture(pick, ground, dead || b.holds, dead || (a.carry !== 0 && a.carrierId === b.id), debug.groomee);
           if (roleB === GROOMEE.prone) bHeading = (hash01(b.id, 5) > 0.5 ? 1 : -1) * Math.PI / 2;
           else if (roleB === GROOMEE.side) bHeading = 0;
+          // (A lying partner is half as deep as a seated one: at a seat's distance the groomer's arms were locked straight.)
+          if (close && (roleB === GROOMEE.prone || roleB === GROOMEE.side)) sep = 0.27;
           // Stage W9: with an infant riding on its back the receiver turns to the groomer, who works on its front
           // (before this the hands combed through the infant). Not one cradling a dead infant: it keeps its seat.
           roleA = groomerRole(false, b.holdsBack && !dead, false);
@@ -1284,7 +1288,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
 
   // --- Keep bodies from interpenetrating: relax target positions of nearby ground animals apart,
-  // except designed contact pairs (fights, wrestling, mating, embraces).
+  // except designed contact pairs (fights, grooming, wrestling, mating, embraces).
   const contactPairs = new Uint8Array(CAPACITY * CAPACITY);
   function separate() {
     for (let it = 0; it < 2; it++) {
@@ -3641,7 +3645,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       a.paired = true; a.partnerId = b.id; if (p.kind !== 'play') a.role = p.roleA; a.pairClip = p.clipA;
       if (p.clipB) { b.paired = true; b.partnerId = a.id; }
       else if (b.partnerId < 0) b.partnerId = a.id;
-      if (p.sep < 0.3 || p.kind === 'attack') contactPairs[a.slot * CAPACITY + b.slot] = contactPairs[b.slot * CAPACITY + a.slot] = 1;
+      if (p.sep < 0.3 || p.kind === 'attack' || (p.kind === 'groom' && p.sep < 0.36)) contactPairs[a.slot * CAPACITY + b.slot] = contactPairs[b.slot * CAPACITY + a.slot] = 1;
       if (p.kind === 'lap') continue; // the infant is on her body: nothing to lay out
       const placeB = !!p.clipB && !actorIds[b.slot] && !placedIds[b.slot];
       if (placedIds[a.slot]) continue;
