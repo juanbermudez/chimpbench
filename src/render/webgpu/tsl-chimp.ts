@@ -439,7 +439,7 @@ ${shell ? /* wgsl */`
   rough += 0.08 * face * (1.0 - moist) * (1.0 - eye) * step(1.05, bind.y);
   rough = mix(rough, 0.36, moist);
   rough = mix(rough, 0.2, tear);
-  rough = mix(rough, 0.48, wet);
+  rough = mix(rough, mix(0.57, 0.43, smoothstep(0.30, 0.72, strandV)), wet);
   rough = mix(rough, 0.4, swell);
   rough = mix(rough, 0.48, eye);
   rough = mix(rough, 0.16, cornea);
@@ -608,7 +608,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
   directDiffuse *= mix(1.0, ao, 0.55);
   // Dry hair scatters rather than mirrors: damp and warm-tint the lobe on fur (a white lobe turns black fur grey);
   // wet fur gets its gloss back. At a grazing angle the Fresnel and both strand lobes can stack into a silver band.
-  var specK = mix(mix(0.055, 0.19, s.wet), 1.0 - 0.56 * s.limbSkin, s.skin);
+  var specK = mix(mix(0.055, 0.13, s.wet), 1.0 - 0.56 * s.limbSkin, s.skin);
   let facing = smoothstep(0.0, 0.5, abs(dot(n, view)));
   specK *= mix(0.25, 1.0, max(facing, s.eye));
   let specTint = mix(s.coat * 6.0 + vec3f(0.1), vec3f(1.0), clamp(s.skin + s.wet * 0.5, 0.0, 1.0));
@@ -645,7 +645,8 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
   color += scatter * skyLight * min(1.0, 0.55 / skyLum) * (0.32 + 0.68 * opening) * skyBounce * unlit * dimK * (1.0 - s.eye);
   // A wet coat holds a thin film sheen of the overcast sky on the planes that face up and at grazing angles.
   let film = s.wet * (1.0 - s.eye) * smoothstep(-0.1, 0.8, n.y) * (0.15 + 0.85 * pow(1.0 - nv, 3.0));
-  color += skyLight * min(1.0, 0.6 / skyLum) * film * 0.03 * ao * dimK;
+  let filmBreakup = mix(0.25, 1.0, smoothstep(0.32, 0.71, s.strand));
+  color += skyLight * min(1.0, 0.6 / skyLum) * film * filmBreakup * 0.023 * ao * dimK;
   if (s.cornea > 0.0) {
     // A small key lobe integrated over a pixel, conserving its energy at the cutoff, and the sky in the cornea.
     let variance = 0.0025 + 0.25 / (s.eyePx * s.eyePx);
