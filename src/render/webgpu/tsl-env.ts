@@ -701,7 +701,11 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       ao = projected.ao;
     } else if (grain) {
       n = kibaleNormal(n,coord,grain.nr.rg,detailGain);
-      rough = grain.nr.b;
+      // Rain darkens fissures before it polishes the exposed ridges.
+      const relief = grain.ah.a;
+      const recess = smoothstep(.16,.59,relief).oneMinus().mul(wet).mul(detailGain);
+      color = color.mul(recess.mul(-.21).add(1));
+      rough = grain.nr.b.sub(smoothstep(.50,.83,relief).mul(wet).mul(detailGain).mul(.09)).max(.23);
       ao = grain.nr.a;
     } else if (src.normalMap) {
       const sample = o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord).bias(float(1));
@@ -712,7 +716,15 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     }
     if (o.fruit) {
       color=color.mul(smoothstep(-.75,.55,n.y).mul(.38).add(.62));
-      glow=diffuseColor.rgb.mul(scalar(o.fruit.glow));
+      const near = smoothstep(2,7,p.distance(cameraPosition)).oneMinus().mul(uniform(u.uKeepView.value).w.oneMinus());
+      const peel = attribute('aFruitSurface','vec3');
+      const grain = texture(u.uNoise.value,peel.xy.mul(.61).add(peel.z.mul(.24))).b;
+      const lenticels = smoothstep(.72,.87,grain);
+      const eye = smoothstep(.78,.96,peel.y.negate());
+      color = mix(color,color.mul(.88).add(vec3(.045,.031,.018)),lenticels.mul(near).mul(.45));
+      color = color.mul(eye.mul(near).mul(-.45).add(1));
+      rough = mix(rough,rough.mul(.82).add(.11).add(lenticels.mul(.11)).add(eye.mul(.18)),near);
+      glow=diffuseColor.rgb.mul(scalar(o.fruit.glow)).mul(near.mul(-.8).add(1));
     }
     if (o.foliage) {
       if (o.fade === 'crown') {
@@ -766,8 +778,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         n = n.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
         rough = rough.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
       }
-      const wrap = light.dot(n).mul(.5).add(.5).clamp().mul(.12);
-      const back = light.dot(view).negate().max(0).pow(3).mul(.9);
+      const incident = light.dot(n);
+      const wrap = incident.mul(.5).add(.5).clamp().mul(.12);
+      const back = light.dot(view).negate().max(0).pow(3).mul(.72)
+        .add(smoothstep(.05,.85,incident.negate()).mul(gain).mul(.32));
       const thin = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
       const tint = mix(vec3(1),vec3(1.10,1.07,.68),blend);
 
@@ -785,7 +799,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       // Opposing directions have no half-vector and should produce no glint.
       const h = half.dot(half).greaterThan(1e-12).select(half,n.negate()).normalize();
       const glint = h.dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
-      leafLight = leafLight.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
+      // Scatter pin highlights over wet wax, leaving veins and thicker
+      // cells mostly matte. Grazing light spreads the reflection along folds.
+      const wax = mix(float(.55),detail.b.oneMinus().mul(.65).add(.35),blend);
+      leafLight = leafLight.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain).mul(wax).mul(visible));
     }
     if (o.fade === 'wood') {
       const fade = varying(v.slot.greaterThanEqual(4096).select(v.fade.g.max(v.fade.b),v.fade.g));

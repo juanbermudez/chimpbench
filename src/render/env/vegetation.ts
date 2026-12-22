@@ -361,6 +361,12 @@ export function fruitGeometry(): THREE.BufferGeometry {
     ico.deleteAttribute('normal'); ico.deleteAttribute('uv');
     const g = mergeVertices(ico);
     ico.dispose();
+    const p = g.attributes.position;
+    const peel = new THREE.Float32BufferAttribute(new Float32Array(p.count * 3), 3);
+    for (let vertex = 0; vertex < p.count; vertex++) {
+      peel.setXYZ(vertex, p.getX(vertex) / r, p.getY(vertex) / r, p.getZ(vertex) / r);
+    }
+    g.setAttribute('aFruitSurface', peel);
     // Elongate along y, then turn each fruit differently so the facets and long axes do not line up.
     g.scale(1 / Math.sqrt(long), long, 1 / Math.sqrt(long));
     g.rotateX(0.7 * i + 0.3).rotateZ(1.3 * i - 0.4);
