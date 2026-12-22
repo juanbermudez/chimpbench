@@ -51,6 +51,8 @@ export function characterStudio(query: URLSearchParams) {
   const step = panel.querySelector<HTMLButtonElement>('[data-step]')!;
   const status = panel.querySelector<HTMLParagraphElement>('[role=status]')!;
   const position = panel.querySelector<HTMLOutputElement>('output')!;
+  const requestedFrame = Number(query.get('frame') ?? '0');
+  const captureFrame = Number.isInteger(requestedFrame) && requestedFrame >= 0 && requestedFrame <= 1800 ? requestedFrame : 0;
   let playing = false, stepping = false, frame = 0;
   play.addEventListener('click', () => {
     playing = !playing;
@@ -66,7 +68,7 @@ export function characterStudio(query: URLSearchParams) {
     get rig() { return rig.checked; },
     get rimLight() { return lighting.value === 'rim'; },
     advance() {
-      if (!playing && !stepping) return 0;
+      if (!playing && !stepping && frame >= captureFrame) return 0;
       stepping = false;
       position.value = `Frame ${++frame}`;
       return 1 / 60;
