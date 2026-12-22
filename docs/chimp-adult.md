@@ -22,3 +22,12 @@ Copy the [blueprint](../scripts/assets/inputs/chimp-adult.blueprint.json) and pa
 Use the same camera and pose for both exports. Follow the brief through the neutral views, blink, planted steps and groom pass in [Character Studio](character-studio.md). Record the candidate hash and captures together. Check visible closure, foot contact and card edges in motion. Record visual findings alongside the CPU receipt.
 
 This adapts the supplied War Dogs asset blueprint and production prompts. The separate model, animation and effects passes follow [OpenAI's character workflow](https://openai.com/index/next-generation-game-development/#from-concept-art-to-animated-characters).
+
+## Author the next adult
+
+Use [the script-built hero](../scripts/build-hero-chimp-glb.ts) as the editable starting mesh. It has more geometry at the elbows, ears and fingers. The current blueprint measures the recovered adult. Once the new sculpt is approved in neutral views, write its own reference and keep the recovered receipt for comparisons.
+
+1. Export the five ABI 2 parts. Carry forward the eye and mouth assets. Model the lid loops into the new face and author their blink shapes. Weight the lips and brow so expressions can move them.
+2. Reserve mesh density for the visible joints, knuckles, face and ear rims. Reduce hidden skin geometry before spending those triangles on groom cards. Set clump direction and length by body region. Inspect the chin and shoulder silhouette under rim light.
+3. Check shoulder deformation with a raised arm, food pickup and bite contact, and resting hands. Replay walking, grooming, sharing, mating and climbing to catch changes in pose clearance. Use the asset review and Character Studio, then compare the same poses inside the forest.
+4. Measure the finished draw against the existing 102,000-triangle focal limit and profile the WebGPU replay. The exploratory 6,500-card groom exceeded that limit. About 5,800 cards is an unverified estimate after simplifying the skin underneath.
