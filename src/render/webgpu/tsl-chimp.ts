@@ -110,7 +110,8 @@ fn chimpRaise(p: vec3f, regA: vec4f, regB: vec4f, regC: vec4f, p2: vec4f, p6: ve
   let armM = smoothstep(0.125, 0.165, ax) * smoothstep(0.5, 0.82, p.y) * (1.0 - smoothstep(1.03, 1.08, p.y));
   let lowM = (1.0 - smoothstep(-0.07, -0.01, p.z)) * smoothstep(0.55, 0.66, p.y) * (1.0 - smoothstep(0.72, 0.84, p.y)) * (1.0 - smoothstep(0.1, 0.15, ax));
   let crownM = smoothstep(1.15, 1.205, p.y) * (1.0 - smoothstep(0.015, 0.075, p.z)) * (1.0 - clamp(p2.w * regB.z, 0.0, 1.0));
-  let coatM = furM * max(max(regC.y, lowM * 0.6), max(armM * 0.9, crownM * 0.5));
+  let back = select(regC.y, regA.y, regC.w == -9.0); // card lift comes from the root, regC.y is its seed
+  let coatM = furM * max(max(back, lowM * 0.6), max(armM * 0.9, crownM * 0.5));
   var coat = 0.0;
   if (p2.x > 0.004) {
     let tuft = smoothstep(0.25, 0.75, 0.65 * chimpNoise(p * vec3f(24.0, 10.0, 24.0)) + 0.35 * chimpNoise(p * vec3f(50.0, 22.0, 50.0) + 7.3));
@@ -238,7 +239,7 @@ fn chimpDither(p: vec2f, frame: f32) -> f32 {
 function surfaceFn(shell: boolean) {
   return wgslFn(/* wgsl */`
 fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, regB: vec4f, regC: vec4f, bindFade: vec4f, hair: vec4f, eyeShell: vec4f,
-    normalSlot: vec4f, world: vec3f, pixel: vec2f, frame: f32, wetAll: f32) -> vec4f {
+    normalSlot: vec4f, world: vec3f, view: vec3f, pixel: vec2f, frame: f32, wetAll: f32) -> vec4f {
   let slot = i32(normalSlot.w + 0.5);
   let p0 = textureLoad(rows, vec2i(${ROW.P0}, slot), 0);
   let p1 = textureLoad(rows, vec2i(${ROW.P1}, slot), 0);
@@ -252,21 +253,28 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
 
   // Coat.
   let part = round(-regC.w);
-  let skinM = clamp(regA.x + p2.w * regB.z, 0.0, 1.0);
-  let fur = 1.0 - skinM;
-  let wet = wetAll * fur;
-  let crown = smoothstep(1.105, 1.17, bind.y) * fur;
   let clumpP = bind * vec3f(60.0, 9.0, 60.0);
   let rawClump = chimpNoise(clumpP);
   let clumpK = chimpSeen(bw * vec3f(60.0, 9.0, 60.0), 0.18, 0.5);
   let clump = mix(0.5, rawClump, clumpK);
-  let strandP = bind * vec3f(300.0, 22.0, 300.0) + vec3f(3.0 * rawClump, 0.0, 0.0);
+  // Sweep the hair back from the cheek and over the crown. Filter across the
+  // fibres so steep cheek normals do not wash the hairline out to a solid band.
+  let head = select(0.0, smoothstep(0.048, 0.077, bind.z), part == 2.0);
+  let cap = smoothstep(1.16, 1.21, bind.y);
+  let acrossCoat = abs(bind.x) - 0.14 * (bind.y - 1.12) + (1.0 - cap) * 0.5 * (0.09 - bind.z);
+  let headP = vec3f(acrossCoat * 760.0 + 4.5 * rawClump, 120.0 * bind.y, 105.0 * bind.z);
+  let strandP = select(bind * vec3f(300.0, 22.0, 300.0) + vec3f(3.0 * rawClump, 0.0, 0.0), headP, head > 0.0);
   let rawStrand = chimpNoise(strandP);
   let strandK = chimpSeen(fwidth(strandP), 0.18, 0.5);
   let strand = mix(0.5, rawStrand, strandK);
+  let skinBase = clamp(regA.x + p2.w * regB.z, 0.0, 1.0);
+  let skinM = clamp(skinBase + head * (2.25 * (strand - 0.5) + 1.25 * (clump - 0.5)) * skinBase * (1.0 - skinBase), 0.0, 1.0);
+  let fur = 1.0 - skinM;
+  let wet = wetAll * fur;
+  let crown = smoothstep(1.105, 1.17, bind.y) * fur;
   // Wet hair clumps into dark wicks with lighter partings.
   let strandV = mix(strand, smoothstep(0.35, 0.65, clump), wet * 0.6);
-  var furCol = p0.rgb * (0.7 + 0.5 * strandV) * (0.82 + 0.36 * clump);
+  var furCol = p0.rgb * mix(0.7 + 0.5 * strandV, 0.60 + 1.05 * strandV, head) * (0.82 + 0.36 * clump);
   // Ventral chest and belly: sparse hair over dark skin, not a furred sheen.
   let vent = smoothstep(0.035, 0.085, bind.z) * smoothstep(0.6, 0.68, bind.y) * (1.0 - smoothstep(0.96, 1.02, bind.y)) * (1.0 - smoothstep(0.085, 0.125, abs(bind.x)));
   furCol = mix(furCol, mix(p1.rgb * 0.5, p0.rgb * 0.9, 0.35 + 0.35 * strandV), vent * 0.85);
@@ -289,7 +297,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let grin = floor(p1.a) / 15.0;
   var skinCol = p1.rgb * (0.86 + 0.28 * mix(0.5, 0.5 + dot(pores, poreK), mot));
   // Age freckling: dark spots on the face, faded out before they alias.
-  skinCol *= 1.0 - 0.5 * smoothstep(0.66, 0.8, chimpNoise(bind * 320.0)) * mot * chimpSeen(bw * 320.0, 0.3, 0.8);
+  skinCol *= 1.0 - select(0.5, 0.20, part == 2.0) * smoothstep(0.66, 0.8, chimpNoise(bind * 320.0)) * mot * chimpSeen(bw * 320.0, 0.3, 0.8);
   // Palms, soles, fingers and toes: thicker, darker skin than the face in juveniles and adults (P5.x).
   let limbSkin = 1.0 - smoothstep(0.45, 0.55, bind.y);
   let adultSkin = p5.x;
@@ -340,21 +348,26 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let span = eyeD.x / ${f(EYE.r)};
   let arch = max(0.0, 1.0 - span * span);
   let crease = -0.0018 * arch + 0.00065 * span;
-  let upper = crease + 0.0100 * arch * (1.0 - closure);
+  let upper = crease + select(0.0100, 0.0070, part == 3.0) * arch * (1.0 - closure);
   let lower = crease - 0.0042 * arch * (1.0 - blink);
   let margin = min(upper - eyeD.y, eyeD.y - lower);
   let aa = clamp(fwidth(eyeD.y), 0.00045, 0.0016);
   let globe = eye * smoothstep(0.0, 0.003, eyeD.z);
   let lid = 1.0 - smoothstep(0.0, aa, margin);
   col *= 1.0 - 0.55 * globe * (1.0 - smoothstep(0.0, 0.0015 + aa, abs(margin)));
-  eye *= 1.0 - lid;
+  // The adult has a separate globe occluded by moving lid geometry.
+  if (part != 3.0) { eye *= 1.0 - lid; }
   // The largest footprint is conservative on a foreshortened eye.
   let eyePx = ${f(EYE.r)} / max(1e-6, max(length(dpdx(bind)), length(dpdy(bind))));
   let cornea = eye * smoothstep(8.0, 12.0, eyePx) * smoothstep(0.0, 0.006, eyeD.z);
   // A wet tear line just outside the eye along the lid margins, fullest along the lower lid.
   let tearD = margin + 0.00035;
-  let tear = globe * arch * (1.0 - smoothstep(0.0, 0.0011, abs(tearD))) * mix(0.4, 1.0, 1.0 - smoothstep(-0.004, 0.002, eyeD.y))
+  var tear = globe * arch * (1.0 - smoothstep(0.0, 0.0011, abs(tearD))) * mix(0.4, 1.0, 1.0 - smoothstep(-0.004, 0.002, eyeD.y))
     * smoothstep(-0.004, 0.002, eyeD.z) * (1.0 - blink) * (1.0 - p5.z) * skinM * (1.0 - eye) * smoothstep(5.0, 9.0, eyePx);
+  if (part == 2.0) {
+    col *= 1.0 - 0.62 * regA.y;
+    tear = regA.y * (1.0 - blink);
+  }
   col *= 1.0 - 0.22 * tear;
   // Iris and pupil around each eye's forward axis. P4.xy is the gaze in the head frame; P5.y the young animal's
   // larger, darker iris.
@@ -460,11 +473,21 @@ ${shell ? /* wgsl */`
   // whose sign says which of the two this is).
   let threshold = chimpDither(pixel, frame);
   var cut = threshold < p3.w;
+  let fibresAcross = 11.0;
+  let fibrePx = fwidth(regC.x) * fibresAcross;
   if (part == 9.0) {
-    let width = 2.0 * abs(regC.x - 0.5);
-    let tip = 1.0 - regC.z;
-    let fibre = fract(regC.x * 7.0 + regC.y + 0.16 * tip);
-    cut = cut || width + tip * (0.75 + fibre) > 0.9 || tip > 0.32 + 0.42 * fibre;
+    // Root-stable, curved fibres with independent ends. Blend into mean coverage below a pixel.
+    let t = 1.0 - regC.z;
+    let phase = regC.x * fibresAcross + regC.y + 2.4 * (regC.y - 0.5) * t * t;
+    let end = 0.51 + 0.47 * chimpHash(vec3f(floor(phase), regC.y, 4.0));
+    let radius = 0.42 * (1.0 - smoothstep(0.26, end, t));
+    let aa = clamp(fibrePx * 0.5, 0.025, 0.45);
+    let strandMask = 1.0 - smoothstep(radius - aa, radius + aa, abs(fract(phase) - 0.5));
+    let coverage = mix(strandMask, radius * 2.0, smoothstep(0.35, 1.0, fibrePx));
+    let sides = smoothstep(0.0, 0.20, min(regC.x, 1.0 - regC.x));
+    let taper = smoothstep(0.0, 0.17, t) * (1.0 - smoothstep(end - 0.12, end, t));
+    let silhouette = 1.0 - smoothstep(0.08, 0.47, abs(dot(n0, view)));
+    cut = cut || threshold >= coverage * sides * taper * fur * silhouette;
   }
   if (bindFade.w > 0.0) { cut = cut || threshold >= bindFade.w; } else { cut = cut || threshold < -bindFade.w; }
 ${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame);` : ''}
@@ -637,17 +660,21 @@ type M4 = T.Node<'mat4'>;
 function skinned(rows: T.Texture) {
   const map = texture(rows);
   const slot = attribute('aSlot', 'float');
-  const regA = attribute('aRegA', 'vec4'), regB = attribute('aRegB', 'vec4'), regC = attribute('aRegC', 'vec4');
+  const regA = attribute('aRegA', 'vec4'), packedB = attribute('aRegB', 'vec4'), regC = attribute('aRegC', 'vec4');
+  const face = regC.w.equal(-2);
+  const regB = face.select(vec4(0, 0, 0, packedB.w), packedB);
   const indices = attribute('aSkinIndex', 'vec4'), weights = attribute('aSkinWeight', 'vec4');
   const bones = (skinMatrix(map, slot, indices, weights) as unknown as M4).toVar();
   const texel = (index: number) => (rowTexel(map, slot, int(index)) as unknown as V4).toVar();
   const p2 = texel(ROW.P2), p3 = texel(ROW.P3), p6 = texel(ROW.P6);
   // x: metres along the bind normal, y: the coat mask.
   const raise = (bodyRaise(positionGeometry, regA, regB, regC, p2, p6) as unknown as T.Node<'vec2'>).toVar();
-  const blink = regC.w.equal(-2).select(p3.z.clamp(), float(0));
+  // Only the descending upper lid follows sleep droop.
+  const droop = regC.y.lessThan(0).select(texel(ROW.P5).z.clamp(), float(0));
+  const blink = face.select(mix(p3.z.clamp(), 1, droop), float(0));
   const bind = positionGeometry.add(normalGeometry.mul(raise.x)).add(regC.xyz.mul(blink)).toVar();
   const world = bones.mul(vec4(bind, 1)).xyz.toVar();
-  const normal = (skinNormal(bones, normalGeometry) as unknown as V3).toVar();
+  const normal = (skinNormal(bones, normalGeometry.add(packedB.xyz.mul(blink))) as unknown as V3).toVar();
   return { map, slot, regA, regB, regC, indices, weights, bones, p2, p3, p6, raise, bind, world, normal };
 }
 
@@ -695,8 +722,8 @@ function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge,
   })();
 
   const lit = (Fn(() => {
-    const surface = (surfaceFn(shell)(texture(rows), vA, vB, vC, vBind, vHair, vEye, vNormal, positionWorld, screenCoordinate.xy, frameSeed, wet) as unknown as V4).toVar();
     const view = cameraPosition.sub(positionWorld).normalize().toVar();
+    const surface = (surfaceFn(shell)(texture(rows), vA, vB, vC, vBind, vHair, vEye, vNormal, positionWorld, view, screenCoordinate.xy, frameSeed, wet) as unknown as V4).toVar();
     const key = light.keyRadiance.mul(light.keyVisibility(positionWorld, vNormal.xyz.normalize()));
     const toward = light.irradiance(positionWorld, surface.xyz).toVar();
     // Smooth takes one irradiance sample: the sky terms weigh upward planes, where the two directions agree.
