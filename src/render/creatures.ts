@@ -709,7 +709,7 @@ export interface Anim {
   tg: BodyChannels; ch: { belly: number; flank: number; lid: number; arousal: number; fear: number; breath: number }; stateAt: number;
   /** Stage W8, idle life (secondary.ts, creatures/idle.ts): the breathing phase 0..1 and its eased depth, the idle
    * schedule, the reach of a scratch under way and its eased weight shift, and the neighbour a glance is at (−1 none). */
-  breathPh: number; breathAmp: number; idle: Idle; scratchK: number; leanK: number; glanceId: number;
+  breathPh: number; breathAmp: number; callBreathWeight: number; idle: Idle; scratchK: number; leanK: number; glanceId: number;
   /** Stage W11: the scratch the arm is in or is letting go of: its place, side and the seconds since it began (kept
    * when the schedule drops the event, so the arm comes away from where it was), and for one cut short the reach it had
    * and the seconds since the cut (scrCut < 0: not letting go). idle.ts scratchRelease. */
@@ -1083,7 +1083,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       drinkSimX: NaN, drinkSimZ: NaN, drinkOk: false, drinkX: 0, drinkZ: 0, drinkWet: false, drinkIx: 0, drinkIz: 0,
       pCode: 0, pSince: 0, pPub: 0, pPubAt: 0, pIndex: 0, pCount: 0, pAhead: -1, pBehind: -1, pVariant: Listen.wait, pSide: 1, patrolAt: -1e9, relBristle: 0,
       tg: createChannels(), ch: { belly: 0, flank: 0, lid: 0, arousal: 0, fear: 0, breath: 0 }, stateAt: -1,
-      breathPh: hash01(chimp.id, 53), breathAmp: 1, idle: createIdle(chimp.id), scratchK: 0, leanK: 0, glanceId: -1, bears: 0,
+      breathPh: hash01(chimp.id, 53), breathAmp: 1, callBreathWeight: 0, idle: createIdle(chimp.id), scratchK: 0, leanK: 0, glanceId: -1, bears: 0,
       scrSite: 0, scrSide: 0, scrT: 0, scrFrom: 0, scrCut: -1,
     };
     pairPool[a.slot] = { a, b: a, kind: '', sep: 0, bHeading: 0, clipA: null, clipB: null, roleA: 0, roleB: 0, tree: false, placeB: false };
@@ -3012,6 +3012,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.breathAmp = damp(a.breathAmp, (1 + 1.2 * a.exert) * (lying && !a.moving ? 1.6 : 1), 3, dt);
     ICTX.breath = Math.sin(a.breathPh * Math.PI * 2); ICTX.breathAmp = a.breathAmp;
     ch.breath = ICTX.breath * a.breathAmp;
+    if (ctx.groundedGait || (previewAdult && adultMale(c))) {
+      // Match the visible exhale to the call's mouth pulse. Ease out to the
+      // independent rest cycle through a call interrupted by another action.
+      const sounding = clip === 'pantHoot' && (v[PI.mouth] > 0.01 || v[PI.funnel] > 0.02);
+      a.callBreathWeight = damp(a.callBreathWeight, sounding ? 1 : 0, 8, dt);
+      const calling = 0.86 - 1.72 * smoothstep(0.03, 0.47, v[PI.mouth]);
+      ch.breath += (calling - ch.breath) * a.callBreathWeight * 0.85;
+    }
     // What may start now. Not while the body moves, is carried or patrols; not in the last seconds before it starts a
     // new act (the decision beat, stage W6, has the head and the body then) nor while it waits for company; not while
     // it listens to a call (stage W10) or calls itself (second reading of stage W13: once its pant-hoot is over it only

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Call, Chimp } from '../src/types';
+import { createStage } from './helpers/creature-stage';
 import { CALL_ACT, CALL_ALLFOURS_V, CALL_BASE, CALL_HEAVE, CALL_JOIN, CALL_NOD, CALL_QUIET, CALL_RISE, CALL_SETTLE_S, CALL_UPRIGHT_V, CLIPS, FEED, NEST_BAR_JITTER, NEST_BAR_S, NEST_BRIEF_S, Pw, callOver, callSquat, callStyle, callVigour, drinksWithSponge, feedPlan, nestBar, vocalOverlay, type PoseCtx } from '../src/render/creatures/poses';
-import { B, LIMB, PI, POSE_SIZE, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
+import { B, LIMB, PI, POSE_SIZE, ROW_TEXELS, ROW as DRAW_ROW, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
 import { hash01 } from '../src/render/creatures/util';
 import { ANSWER_H, JOIN_H, JOIN_NEAR_M, callAge, callJoin, callNumber } from '../src/render/creatures/call';
 import { NEST_BUILD_S, NEST_FACE_OUT, NEST_HOLD_K, NEST_TURNS, NEST_TURN_GAP_S, NEST_TURN_MAX, nestArrive, nestTurnAt, nestTurnReset, nestTurnState, nestTurnStep, slewHeading, slewTurn } from '../src/render/creatures/perch';
@@ -492,4 +493,28 @@ test('second reading: once its pant-hoot is over a caller only listens (idle lif
     // By then the clip holds a quiet figure: the mouth shut, the head given back to the look system.
     w.bind(pose).reset(); CLIPS.pantHoot(w, ctxOf(who, st.total - st.enter + 1.05, { callN, join })); assert.ok(pose.v[PI.mouth] < 0.06 && Object.is(pose.v[PI.look], 0));
   }
+});
+
+test('the close adult chest follows the pant-hoot and returns to idle breathing', async t => {
+  const stage = createStage({ groundedGait: true, groundHeight: () => 0, rate: 30 });
+  t.after(() => stage.dispose());
+  await stage.ready();
+  const id = stage.roles.call[0];
+  const read = () => stage.rows()[(stage.anim(id).slot * ROW_TEXELS + DRAW_ROW.P6) * 4 + 2];
+  const quiet: number[] = [], singing: number[] = [];
+  for (let frame = 0; frame < 660; frame++) {
+    stage.step(1 / 60);
+    const a = stage.anim(id), jaw = a.out.v[PI.mouth];
+    if (a.clip !== 'pantHoot' || frame < 80) continue;
+    if (jaw > 0.72) singing.push(read());
+    if (jaw > 0.04 && jaw < 0.095) quiet.push(read());
+  }
+  const mean = (samples: number[]) => samples.reduce((sum, x) => sum + x, 0) / samples.length;
+  assert.ok(singing.length > 30 && quiet.length > 30);
+  assert.ok(mean(singing) < -0.4 && mean(quiet) > 0.38,
+    `clear chest release at the peak and refill between pulses: ${mean(singing)}, ${mean(quiet)}`);
+  stage.layer.debug.clip = 'stand';
+  for (let i = 0; i < 72; i++) stage.step(1 / 60);
+  const a = stage.anim(id);
+  assert.ok(Math.abs(read() - Math.sin(2 * Math.PI * a.breathPh) * a.breathAmp) < 0.02);
 });
