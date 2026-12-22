@@ -212,7 +212,7 @@ struct ChimpSurface {
   skin: f32, eye: f32, vent: f32, limbSkin: f32,
   lum: f32, dim: f32, strand: f32, raised: f32,
   sleek: f32, apex: f32, ear: f32, eyePx: f32,
-  bindY: f32, shell: f32, reactive: f32,
+  bindY: f32, shell: f32, guardTip: f32, reactive: f32,
 }
 var<private> chimp: ChimpSurface;
 
@@ -267,6 +267,9 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let rawStrand = chimpNoise(strandP);
   let strandK = chimpSeen(fwidth(strandP), 0.18, 0.5);
   let strand = mix(0.5, rawStrand, strandK);
+  let card = part == 9.0;
+  let rootToTip = clamp(1.0 - regC.z, 0.0, 1.0);
+  let rootDepth = select(1.0, smoothstep(0.06, 0.62, rootToTip), card);
   let skinBase = clamp(regA.x + p2.w * regB.z, 0.0, 1.0);
   let skinM = clamp(skinBase + head * (2.25 * (strand - 0.5) + 1.25 * (clump - 0.5)) * skinBase * (1.0 - skinBase), 0.0, 1.0);
   let fur = 1.0 - skinM;
@@ -311,7 +314,10 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let apex = face * (1.0 - smoothstep(0.4, 1.0, length(vec2f(eyeD.x, bind.y - 1.189) / vec2f(0.033, 0.014))));
   let pigment = mix(0.55, 1.0, adultSkin);
   skinCol *= 1.0 + pigment * (0.08 * bridge + 0.10 * apex - vec3f(0.17, 0.23, 0.25) * socket);
-  var col = mix(furCol, skinCol, skinM);
+  // Fibres at the root receive less light from their neighbours. Tip
+  // scattering brings back detail under rim light without lifting the whole coat.
+  let rootShade = mix(vec3f(0.54, 0.53, 0.53), vec3f(1.08, 1.025, 0.97), rootDepth);
+  var col = mix(furCol * select(vec3f(1.0), rootShade, card), skinCol, skinM);
   col = mix(col, p1.rgb * vec3f(0.78, 0.66, 0.66), regA.z * 0.8);
   let nose = vec2f(abs(bind.x) - 0.0085, (bind.y - 1.1285) * 1.6);
   let nostril = (1.0 - smoothstep(0.0028, 0.0048, length(nose))) * smoothstep(0.136, 0.14, bind.z) * skinM;
@@ -416,7 +422,8 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   if (up > 0.01) { col *= 1.0 - 0.35 * up * fur * (1.0 - smoothstep(0.25, 0.75, locks)); }
   var hairK = fur * (1.0 - vent * 0.7) * (1.0 - gray * 0.5) * (1.0 - p3.x * 0.6) * hairMask * (1.0 - 0.8 * up) * (1.0 + 0.5 * sleek);
   let wickK = wet * 0.6 * (1.0 - crown);
-  let hairShift = (mix(strand, smoothstep(0.35, 0.65, clump), wickK) - 0.5) * 0.3 + (clump - 0.5) * mix(0.2, 0.04, crown);
+  let hairShift = (mix(strand, smoothstep(0.35, 0.65, clump), wickK) - 0.5) * 0.3
+    + (clump - 0.5) * mix(0.2, 0.04, crown) + select(0.0, (regC.y - 0.5) * 0.25, card);
 ${shell ? /* wgsl */`
   // Strand tips of a halo layer: finer toward the outer layers, a mean cover where the strands are too small to draw.
   let tipP = bind * vec3f(520.0, 34.0, 520.0) + vec3f(0.0, 2.0 * rawClump, 0.0);
@@ -468,26 +475,40 @@ ${shell ? /* wgsl */`
   across -= hairN * dot(across, hairN);
   var hairT = chimpPerp(hairN);
   if (length(across) > 1e-5) { hairT = normalize(across); }
+  // A skin tangent follows the body surface. On a groom card the tangent
+  // must follow the strand up the card in the *deformed* mesh.
+  let cardU = vec2f(dpdx(regC.x), dpdy(regC.x));
+  let cardV = vec2f(dpdx(rootToTip), dpdy(rootToTip));
+  let cardDet = cardU.x * cardV.y - cardU.y * cardV.x;
+  let tipAxis = (dpy * cardU.x - dpx * cardU.y) * sign(cardDet);
+  let tangent = tipAxis - hairN * dot(tipAxis, hairN);
+  if (card && dot(tangent, tangent) > 1e-20) {
+    hairT = normalize(tangent);
+    hairK = fur * mix(0.25, 0.9, rootDepth) * mix(0.85, 1.16, regC.y);
+  }
 
   // Fades: an animal arriving or leaving (P3.w) and the overlap of two levels of detail (the instance's fade weight,
   // whose sign says which of the two this is).
   let threshold = chimpDither(pixel, frame);
   var cut = threshold < p3.w;
-  let fibresAcross = 11.0;
-  let fibrePx = fwidth(regC.x) * fibresAcross;
-  if (part == 9.0) {
-    // Root-stable, curved fibres with independent ends. Blend into mean coverage below a pixel.
-    let t = 1.0 - regC.z;
-    let phase = regC.x * fibresAcross + regC.y + 2.4 * (regC.y - 0.5) * t * t;
-    let end = 0.51 + 0.47 * chimpHash(vec3f(floor(phase), regC.y, 4.0));
-    let radius = 0.42 * (1.0 - smoothstep(0.26, end, t));
-    let aa = clamp(fibrePx * 0.5, 0.025, 0.45);
+  let fibresAcross = mix(7.0, 13.0, regC.y);
+  let u = regC.x * fibresAcross + regC.y;
+  let phase = u + (2.4 * (regC.y - 0.5)) * rootToTip * rootToTip;
+  let fibrePx = fwidth(phase);
+  if (card) {
+    // Staggered curved tips leave individual fibres at macro distances.
+    // When a pixel spans several strands, integrate their mean coverage.
+    let seed = chimpHash(vec3f(floor(phase), regC.y, 4.0));
+    let end = mix(0.5, 0.99, seed);
+    let taper = 1.0 - smoothstep(0.28, end, rootToTip);
+    let radius = mix(0.26, 0.42, seed) * taper * mix(1.0, 0.77, wet);
+    let aa = clamp(fibrePx * 0.5, 0.015, 0.45);
     let strandMask = 1.0 - smoothstep(radius - aa, radius + aa, abs(fract(phase) - 0.5));
-    let coverage = mix(strandMask, radius * 2.0, smoothstep(0.35, 1.0, fibrePx));
-    let sides = smoothstep(0.0, 0.20, min(regC.x, 1.0 - regC.x));
-    let taper = smoothstep(0.0, 0.17, t) * (1.0 - smoothstep(end - 0.12, end, t));
-    let silhouette = 1.0 - smoothstep(0.08, 0.47, abs(dot(n0, view)));
-    cut = cut || threshold >= coverage * sides * taper * fur * silhouette;
+    let meanCoverage = 0.68 * (1.0 - smoothstep(0.28, 0.85, rootToTip));
+    let coverage = mix(strandMask * taper, meanCoverage, smoothstep(0.35, 1.15, fibrePx));
+    let sides = smoothstep(0.0, 0.17, min(regC.x, 1.0 - regC.x));
+    let grazing = 1.0 - smoothstep(0.24, 0.69, abs(dot(n0, view)));
+    cut = cut || threshold >= coverage * sides * smoothstep(0.0, 0.12, rootToTip) * fur * grazing;
   }
   if (bindFade.w > 0.0) { cut = cut || threshold >= bindFade.w; } else { cut = cut || threshold < -bindFade.w; }
 ${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame);` : ''}
@@ -496,7 +517,7 @@ ${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame
   chimp.albedo = col;
   chimp.roughness = min(max(rough, 0.0525) + max(bend.x, max(bend.y, bend.z)), 1.0);
   chimp.normal = n;
-  chimp.occlusion = mix(regB.w, 1.0, eye * 0.7);
+  chimp.occlusion = mix(regB.w, 1.0, eye * 0.7) * mix(0.70, 1.0, rootDepth);
   chimp.hairN = hairN;
   chimp.hairK = hairK;
   chimp.hairT = hairT;
@@ -521,6 +542,7 @@ ${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame
   chimp.eyePx = eyePx;
   chimp.bindY = bind.y;
   chimp.shell = shellK;
+  chimp.guardTip = select(0.0, rootDepth * fur, card);
   chimp.reactive = max(cornea * ${f(REACTIVE.eyeHighlight)}, tear * ${f(REACTIVE.tearLine)});
   if (part == 9.0) { chimp.reactive = ${f(PARTIAL_COVER)}; }
   // Cut by the dither (a halo layer, a fade, a change of level): partial cover, which the resolve averages.
@@ -643,6 +665,8 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
   color += sss * back * key * albedo * vec3f(0.9, 0.3, 0.2) * 0.25;
   color += albedo * key * vec3f(0.11, 0.042, 0.023) * sss * dimK * (s.ear + 0.55 * s.apex) * smoothstep(-0.6, 0.55, dot(n, keyDir));
   color += hairSpec * s.hairK * ao * mix(0.2, 1.0, facing) * (1.0 - 0.3 * s.wet);
+  let forwardScatter = back * s.guardTip * mix(0.28, 0.11, s.wet) * dimK;
+  color += min(key * s.coat * forwardScatter, vec3f(0.025));
 ${shell ? `  color *= mix(0.85, 0.6, s.shell); // tips sit in their neighbours' shadow` : ''}
   return vec4f(color * exposure, s.reactive);
 }`, [SURFACE, BRDF]);
@@ -703,12 +727,19 @@ function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge,
       const reach = shellReach(layer, stroke.w, skin.regA, skin.p2, skin.raise.y, wet, skin.bones) as unknown as F1;
       return skin.world.add(skin.normal.mul(reach)).toVar();
     };
+    const groom = (skin: Skin, stroke: V4) => {
+      const loft = skin.regC.w.equal(-9).select(skin.regB.x, float(0));
+      const scale = skin.bones.mul(vec4(normalGeometry, 0)).xyz.length();
+      const flatten = wet.mul(0.40).max(stroke.w.mul(0.68));
+      return skin.world.sub(skin.normal.mul(loft.mul(scale).mul(flatten))).toVar();
+    };
     const s = skinned(rows), stroke = comb(s);
-    const world = shell ? tips(s, stroke) : s.world;
+    const world = shell ? tips(s, stroke) : groom(s, stroke);
     if (previous) {
       // Re-evaluate blink and shell displacement with the previous pose and hand pressure.
       const before = skinned(previous);
-      vOld.assign(shell ? tips(before, comb(before)) : before.world);
+      const priorStroke = comb(before);
+      vOld.assign(shell ? tips(before, priorStroke) : groom(before, priorStroke));
     }
     normalLocal.assign(s.normal);
     vA.assign(s.regA); vB.assign(s.regB); vC.assign(s.regC);

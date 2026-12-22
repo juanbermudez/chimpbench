@@ -7,6 +7,7 @@ import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
 import { buildChimpGeometry } from './creatures/body';
 import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
+import { closeAdultGroom } from './creatures/groom-detail';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
 import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
@@ -837,7 +838,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (id === ADULT_HERO_ID) {
           if (!previewAdult) return false;
           const geometry = adultHeroGeometry(model.scene, model.byteLength);
-          const body = lodMesh(geometry.body, 3), groom = lodMesh(geometry.groom, 3, body);
+          const groomGeometry = closeAdultGroom(geometry.body, geometry.groom);
+          if (groomGeometry !== geometry.groom) geometry.groom.dispose();
+          const body = lodMesh(geometry.body, 3), groom = lodMesh(groomGeometry, 3, body);
           body.mesh.name = 'chimps-lod3-adult';
           groom.mesh.name = 'chimps-lod3-groom';
           group.add(body.mesh, groom.mesh);
