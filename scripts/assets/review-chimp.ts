@@ -92,6 +92,23 @@ function checkGroom(g: BufferGeometry) {
   return roots.size;
 }
 
+function verifyAuthoredBlinks(asset: ReturnType<typeof adultHeroParts>, minLidDropM: number) {
+  const { face } = asset.parts;
+  const { position } = face.geometry.attributes;
+  for (const [name, side] of [['LID_blink_L', 1], ['LID_blink_R', -1]] as const) {
+    const index = face.morphTargetDictionary?.[name];
+    const delta = index === undefined ? undefined : face.geometry.morphAttributes.position?.[index];
+    invariant(delta?.count === position.count && face.geometry.morphTargetsRelative, `Invalid authored ${name}`);
+    let drop = 0;
+    for (let i = 0; i < position.count; i++) {
+      if (side * (position.getX(i) * asset.scale + asset.offset[0]) > 0) {
+        drop = Math.max(drop, -delta.getY(i) * asset.scale);
+      }
+    }
+    invariant(drop >= minLidDropM, `Authored ${name} drops ${drop} m, expected at least ${minLidDropM} m`);
+  }
+}
+
 export async function reviewAdult(bytes: Buffer, blueprint: Blueprint) {
   validateBlueprint(blueprint);
   invariant(bytes.length <= abi.maxBytes, `Adult LOD 3 has ${bytes.length} bytes, limit ${abi.maxBytes}`);
@@ -111,6 +128,7 @@ export async function reviewAdult(bytes: Buffer, blueprint: Blueprint) {
     invariant(vector(xyz) && xyz.every((v, i) => Math.abs(v - socket.bindM[i]) < 1e-6), `${name} landmark differs from blueprint bindM`);
   }
   invariant(parts.oral.morphTargetDictionary?.AU19_tongueProtrude === 0, 'oral needs AU19_tongueProtrude at index 0');
+  verifyAuthoredBlinks(asset, blueprint.reviewLimitsM.minLidDrop);
   const { body, groom } = adultHeroGeometry(scene, bytes.length);
   const cache = new WeakMap();
   for (const g of [body, groom]) packBody(g, cache);
