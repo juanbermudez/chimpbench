@@ -40,7 +40,7 @@ export interface PoseCtx {
   settle: number;
   /** Align knuckles and soles in ground locomotion and use adult ground contacts in stationary poses. */
   groundedGait?: boolean;
-  /** Partner's hips, spine, chest, neck and head in unit body space. Grooming also supplies both shoulders. */
+  /** Partner's hips, spine, chest, neck, head and both shoulders in unit body space. */
   pb: Float32Array; hasBones: boolean;
   /** Clock shared by both animals of a pair (s), so blows, flinches and grooming strokes line up. */
   pairT: number;
@@ -1062,6 +1062,75 @@ function hootLimb(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
 }
 
 // ---------------------------------------------------------------------------
+// Two bodies in contact: fights (stylization: no entry in docs/research.md for the order or the pace of the blows)
+// ---------------------------------------------------------------------------
+// The rig's own elbow pole rides with the chest and points behind it. On a trunk bent over a partner that is up: the
+// arms folded above the head, and an elbow crossed the back in one frame as the hand came down. These point down and
+// out in body space, whatever the trunk does. Used on both ground paths: unlike the knuckle stance they need no contact heights.
+const FIGHT_POLES = { elbow: [0.7, -0.75, -0.55], knee: [0.4, 0.1, 1] } as const;
+const FEND_POLES = { elbow: [1, 0.1, 0.45], knee: [0.45, 1, 0.3] } as const;
+const HUDDLE_POLES = { elbow: [0.5, -1, 0.7], knee: [0.8, 0.3, 1] } as const;
+/** The drawn body around the partner's joints in partner sizes (pb offsets as GROOM_CAPSULES): trunk, neck, shoulders, head. */
+const COAT = [[0, 6, 0.122], [6, 9, 0.115], [15, 18, 0.075], [9, 12, 0.085]] as const;
+/** How far from (x, y, z) along the unit normal n the partner's coat ends, `pad` clear of it: the far side of its capsules, 0 where the line misses them. */
+function coatAlong(c: PoseCtx, x: number, y: number, z: number, nx: number, ny: number, nz: number, pad: number): number {
+  const p = c.pb;
+  let far = 0;
+  for (let i = 0; i < COAT.length; i++) {
+    const a = COAT[i][0], b = COAT[i][1], r = COAT[i][2] * c.tsize + pad;
+    const dx = p[b] - p[a], dy = p[b + 1] - p[a + 1], dz = p[b + 2] - p[a + 2], dd = dx * dx + dy * dy + dz * dz;
+    let mx = x - p[a], my = y - p[a + 1], mz = z - p[a + 2], mn = mx * nx + my * ny + mz * nz;
+    const nd = nx * dx + ny * dy + nz * dz, md = mx * dx + my * dy + mz * dz, mm = mx * mx + my * my + mz * mz, across = 1 - nd * nd / dd;
+    if (across > 1e-6) {
+      const half = mn - md * nd / dd, disc = half * half - across * (mm - md * md / dd - r * r), t = disc < 0 ? -1 : (Math.sqrt(disc) - half) / across, u = (md + t * nd) / dd;
+      if (disc >= 0 && u >= 0 && u <= 1 && t > far) far = t;
+    }
+    for (let e = 0; e < 2; e++) {
+      if (e) { mx = x - p[b]; my = y - p[b + 1]; mz = z - p[b + 2]; mn = mx * nx + my * ny + mz * nz; }
+      const disc = mn * mn - (mx * mx + my * my + mz * mz - r * r), t = disc < 0 ? -1 : Math.sqrt(disc) - mn;
+      if (t > far) far = t;
+    }
+  }
+  return far;
+}
+/** Seconds from one blow to the next (arms in turn) at a pair's mean tempo, and where in it the hand lands and the victim flinches. */
+export const BLOW_S = 0.52, BLOW_LANDS = 0.74;
+/** Blows struck so far by this pair (the fraction is the way through the present one). Attacker and victim both read it. */
+export function fightBlows(c: Pick<PoseCtx, 'pairT' | 'pairSeed' | 'seed'>): number { return c.pairT * ownTempo(c.pairSeed ?? c.seed, 21, 0.18) / BLOW_S; }
+/** Height of a striking hand, 0 on the coat and 1 wound up: raised over half the blow, swung down in a quarter, then left where it lands. */
+function swing(v: number): number { return v < 0.5 ? smooth(v / 0.5) : v < BLOW_LANDS ? 1 - ((v - 0.5) / (BLOW_LANDS - 0.5)) ** 1.5 : 0; }
+/** A fighting hand `h` of the way from where it lies on the partner (x, y, z) to wound up beside the head (wx, wy, wz).
+ * It swings round the shoulder: on a straight line it passed close by the joint and the elbow whipped round it. */
+function strike(w: Pw, arm: 0 | 1, h: number, x: number, y: number, z: number, wx: number, wy: number, wz: number, pitch: number, close: number): void {
+  const sx = arm ? -1 : 1, arc = sin(Math.PI * h);
+  reach(w, arm, mix(x, wx, h) + sx * 0.09 * arc, mix(y, wy, h) + 0.05 * arc, mix(z, wz, h) + 0.24 * arc, mix(pitch, -2.5, h), 0, 0, 0.8);
+  grip(w, arm, close);
+}
+/** Which way a pair's victim takes it: down on its feet and forearms with its head covered, or on its back fending with hands and feet. */
+export const FEND = { huddle: 0, back: 1 } as const;
+export function fendStyle(pairSeed: number): number { return cyc01(0, pairSeed, 180) < 0.6 ? FEND.huddle : FEND.back; }
+/** Roles of the 'attack' clip: over a victim that does not fight back, or one of two that attack each other (they strike in turn). */
+export const FIGHT = { over: 0, first: 1, second: 2 } as const;
+/** Two animals attacking each other: on two legs, leaning in, one hand holding the other's shoulder while the other hits. */
+function brawl(w: Pw, c: PoseCtx): void {
+  standBiped(w, c, 0.4);
+  w.pose.poles = FIGHT_POLES;
+  const n = fightBlows(c), mine = Math.floor(n) % 2 === c.role - FIGHT.first, side: 0 | 1 = (Math.floor(n / 2) + c.role) % 2 ? 1 : 0;
+  const up = mine ? swing(n % 1) : 0, hit = mine ? 0 : Math.exp(-((((n % 1) - BLOW_LANDS - 0.05) / 0.1) ** 2)), t = ownClock(c.t, c.seed, 22, 4, 0.2);
+  w.root(0.02 * sin(t * 2.3), 0.55 + 0.02 * up, -0.06 - 0.04 * hit);
+  w.ik(LIMB.legL, 0.16, 0.08, 0.06).ik(LIMB.legR, -0.15, 0.08, -0.14);
+  w.r(B.hips, 0.46 - 0.12 * up - 0.1 * hit, 0.08 * sin(t * 1.7)).r(B.spine, 0.14).r(B.chest, 0.14 - 0.12 * up - 0.16 * hit, (side ? -0.3 : 0.3) * up);
+  w.r(B.neck, -0.3 - 0.1 * hit, 0.3 * hit).r(B.head, -0.18 - 0.1 * hit, 0.15 * hit);
+  for (let k = 0; k < 2; k++) {
+    // Each hand goes to the top of the shoulder across from it, the fingers over the back of it.
+    const arm = k as 0 | 1, sx = arm ? -1 : 1, h = arm === side ? up : 0, p = c.pb, o = c.hasBones && (p[15] - p[18]) * sx > 0 ? 15 : 18;
+    const x = c.hasBones ? p[o] : c.tx + sx * 0.18, y = c.hasBones ? p[o + 1] : 0.9, z = c.hasBones ? p[o + 2] : c.hasTarget ? c.tz - 0.15 : 0.5;
+    strike(w, arm, h, x, y + 0.075 * c.tsize, z - 0.09 * c.tsize, sx * 0.4, 1.16, 0.02, -1.25, arm === side && mine ? 0.3 : 0.6);
+  }
+  w.set('bristle', 1).face(0.8, 0, 0.9).set('look', 0.5);
+}
+
+// ---------------------------------------------------------------------------
 // Clips
 // ---------------------------------------------------------------------------
 export const CLIPS: Record<string, Clip> = {
@@ -1403,34 +1472,53 @@ export const CLIPS: Record<string, Clip> = {
     w.set('bristle', 1).face(0.3, 0.2, 0.2).set('look', 1);
   },
   attack(w, c) {
-    // Actor: over the opponent, overhand blows and lunging bites; body jolts on impacts.
+    // Actor: astride the opponent, one hand holding it down while the other strikes, in turn; the trunk goes into each blow.
+    if (c.role !== FIGHT.over) { brawl(w, c); return; }
     crouch(w, c);
-    w.root(0, 0.42, -0.08);
-    w.a(B.hips, -0.25).a(B.neck, 0.2);
-    // (Stage W12: the blows at the pair's own tempo, the same expression as in 'defend'; the rest on the attacker's own clock.)
-    const hit = (c.pairT * 2.8 * ownTempo(c.pairSeed ?? c.seed, 21, 0.18)) % 1, lft = hit < 0.5, k = lft ? hit * 2 : (hit - 0.5) * 2, t = ownClock(c.t, c.seed, 22, 4, 0.2);
-    const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.28, 0.02) : attackTarget;
-    const up = k < 0.6 ? smooth(k / 0.6) : 1 - smooth((k - 0.6) / 0.4);
-    reach(w, 0, px + 0.12, py + (lft ? up * 0.45 : 0.05), pz - (lft ? up * 0.15 : 0), -1.4, 0, 0, 0.2);
-    reach(w, 1, px - 0.12, py + (!lft ? up * 0.45 : 0.05), pz - (!lft ? up * 0.15 : 0), -1.4, 0, 0, 0.2);
-    grip(w, 0); grip(w, 1);
-    w.a(B.chest, 0.15 * (1 - up), sin(t * 5.6) * 0.2, 0).a(B.hips, 0, sin(t * 2.1) * 0.3, sin(t * 3.1) * 0.12);
-    w.a(B.neck, 0.35 * pulse(t * 1.7), 0, 0);
-    w.set('bristle', 1).face(0.8, 0, 0.9).set('look', 1);
+    w.pose.poles = FIGHT_POLES;
+    const n = fightBlows(c), side: 0 | 1 = Math.floor(n) % 2 ? 1 : 0, up = swing(n % 1), t = ownClock(c.t, c.seed, 22, 4, 0.2);
+    // Stand over the middle of its trunk: a lying partner's joints run off to one side of its origin.
+    const over = c.hasTarget && c.hasBones ? clamp(0.3 * c.pb[0] + 0.7 * c.pb[6], -0.24, 0.24) : 0;
+    w.root(over + (side ? 0.03 : -0.03) * up, 0.44 + 0.035 * up, -0.1);
+    w.ik(LIMB.legL, over + 0.16, 0.08, 0.03).ik(LIMB.legR, over - 0.16, 0.08, -0.03);
+    w.r(B.hips, 1.02 - 0.12 * up, 0.05 * sin(t * 1.3), (side ? -0.07 : 0.07) * up).r(B.spine, 0.26).r(B.chest, 0.26 - 0.14 * up, (side ? -0.26 : 0.26) * up);
+    w.r(B.neck, -0.22 + 0.1 * up).r(B.head, -0.12);
+    // (A belly stands out further from the spine than a back does.)
+    const back = fendStyle(c.pairSeed ?? c.seed) === FEND.back, pad = back ? 0.042 : 0.012;
+    const [px, py, pz] = c.hasTarget ? partnerPoint(c, back ? 0.3 : 0.33, 0) : attackTarget;
+    for (let k = 0; k < 2; k++) {
+      const arm = k as 0 | 1, sx = arm ? -1 : 1, h = arm === side ? up : 0, x = px + sx * 0.09, y = c.hasBones ? py + coatAlong(c, x, py, pz, 0, 1, 0, pad) : py + 0.12;
+      strike(w, arm, h, x, y, pz, over + sx * 0.35, 0.92, 0.1, -1.45, arm === side ? 0.25 : 0.7);
+    }
+    w.set('bristle', 1).face(0.8, 0, 0.9).set('look', 0.5);
   },
   defend(w, c) {
-    // Victim of contact aggression: on the back or side, arms shielding, kicking, screaming. Flinches when the
-    // attacker's blow lands (shared pair clock, blow apex at 60% of each half-cycle of the attack clip).
-    // (Stage W12: the flinch at the pair's tempo, as the blows of 'attack'; the kicking and shielding on its own clock.)
-    const t = ownClock(c.t, c.seed, 23, 4, 0.2);
-    lieBack(w, c, 1, t);
-    const hk = ((c.pairT * 2.8 * ownTempo(c.pairSeed ?? c.seed, 21, 0.18)) % 0.5) * 2, jolt = Math.exp(-(((hk - 0.66) / 0.08) ** 2));
-    w.a(B.hips, 0, 0, 0.5 + sin(t * 3.3) * 0.4);
-    w.a(B.chest, -0.25 * jolt, 0, 0).a(B.head, 0.3 * jolt, 0, 0.2 * jolt);
-    w.v[PI.root + 1] -= 0.03 * jolt;
-    w.r(B.uarmL, -2.0 + sin(t * 6) * 0.3, 0, 0.9).r(B.farmL, -1.9).r(B.uarmR, -2.2 + sin(t * 6 + 1) * 0.3, 0, -0.8).r(B.farmR, -1.8);
-    w.a(B.neck, -0.2 + sin(t * 4) * 0.2, sin(t * 2.3) * 0.5, 0);
-    w.set('bristle', 0.6).face(0.95, 0, 1).set('look', 0.5);
+    // Victim of contact aggression, screaming, one of two ways (fendStyle). It flinches as each blow lands (fightBlows).
+    // Its trunk is centred on its origin, where the attacker stands; both ways the arms stay clear of the ground, which
+    // used to lift the whole body onto an elbow driven through it.
+    const t = ownClock(c.t, c.seed, 23, 4, 0.2), jolt = Math.exp(-((((fightBlows(c) % 1) - BLOW_LANDS - 0.04) / 0.09) ** 2));
+    if (fendStyle(c.pairSeed ?? c.seed) === FEND.huddle) {
+      w.pose.poles = HUDDLE_POLES;
+      w.root(0, 0.25 - 0.025 * jolt, -0.2);
+      w.r(B.hips, 1.3 + 0.06 * jolt, 0, 0.07 * sin(t * 2.1)).r(B.spine, 0.3).r(B.chest, 0.3 - 0.2 * jolt, 0.1 * sin(t * 1.4), 0);
+      w.r(B.neck, 0.05 + 0.2 * jolt, 0.12 * sin(t * 1.9)).r(B.head, 0.3 + 0.2 * jolt);
+      w.ik(LIMB.legL, 0.15, 0.08, -0.17).ik(LIMB.legR, -0.15, 0.08, -0.22);
+      // Hands over the crown, elbows down in front of the knees.
+      const wave = 0.012 * sin(t * 6);
+      reach(w, 0, 0.055, 0.31 + wave, 0.27, -2.7, 0, -0.5, 0.6); reach(w, 1, -0.045, 0.33 - wave, 0.23, -2.7, 0, 0.5, 0.6);
+      w.contact(0, 0, 1, 1);
+    } else {
+      w.pose.poles = FEND_POLES;
+      w.root(0, 0.14, 0.2);
+      w.r(B.hips, -1.42, 0, 0.16 * sin(t * 3.3)).r(B.spine, 0.12 + 0.06 * jolt).r(B.chest, 0.16 - 0.14 * jolt, 0.12 * sin(t * 2.3)).r(B.neck, 0.3 + 0.15 * jolt, 0.3 * sin(t * 2.3)).r(B.head, 0.2 + 0.2 * jolt, 0.15 * sin(t * 2.3));
+      const kick = 0.42 * sin(t * 5);
+      w.r(B.thighL, -1.55 + kick, 0, 0.42).r(B.thighR, -1.55 - kick, 0, -0.42).r(B.shinL, 1.5 - 0.8 * kick).r(B.shinR, 1.5 + 0.8 * kick);
+      // Forearms crossed before the face, pushed back toward it by a blow.
+      const wave = 0.05 * sin(t * 6);
+      reach(w, 0, 0.08, 0.37 - 0.05 * jolt + wave, -0.28, 0.3, 0, 0.3, 0); reach(w, 1, -0.05, 0.35 - 0.05 * jolt - wave, -0.36, 0.3, 0, -0.3, 0);
+    }
+    grip(w, 0, 0.5); grip(w, 1, 0.5);
+    w.set('bristle', 0.6).face(0.95, 0, 1).set('look', 0.2);
   },
   submit(w, c) {
     // Crouch low, extend a hand toward the dominant, fear grin (lips retracted, teeth bared).

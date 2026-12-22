@@ -16,7 +16,7 @@ import {
   B, LIMB, PI, OFFSET, POSE_SIZE, ROW, ROW_TEXELS, boneWorldAt, computeMorph, copyPose, createFK, createMorph, createPose,
   beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPointTo, quat, solveFK, solveLimbs, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
-import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
+import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
 import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
 import { LIMB_TIP, createProps } from './creatures/props';
@@ -1253,6 +1253,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       case 'attack':
         if (!DEFEND_OK.has(b.act)) return;
         kind = 'attack'; sep = 0.2; clipB = b.act === 'attack' ? 'attack' : 'defend'; bHeading = Math.PI / 2;
+        // Two that attack each other stand face to face and strike in turn (poses.ts FIGHT); side on, each reached across the other.
+        if (mutual) { sep = 0.32; bHeading = Math.PI; roleA = FIGHT.first; roleB = FIGHT.second; }
         break;
       case 'mate':
         kind = 'mate'; sep = 0.26; clipB = 'mate'; roleA = c.sex === 'male' ? 0 : 1; roleB = 1 - roleA; bHeading = 0;
@@ -1787,7 +1789,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       case 'nest': return choice('sleep', 0, null);
       case 'pant-grunt': return choice('pantGrunt', 0, null);
       case 'charge': return choice('charge', 0, null);
-      case 'attack': return choice('attack', 0, null);
+      case 'attack': return choice('attack', pairA ? a.role : FIGHT.over, null);
       case 'submit': return choice('submit', hash01(a.id, 31) > 0.7 ? 1 : 0, null);
       case 'reconcile': return choice('embrace', 0, null);
       case 'console': return choice('embrace', 1, null);
@@ -2182,8 +2184,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       pctx.tdist = hyp2(lx, lz) / s; pctx.tsize = partner.morph.size / s;
       // Partner's posed spine chain in our unit body space (it was evaluated earlier this frame when it receives).
       pctx.hasBones = (clip !== 'wrestle' || pctx.role === 0 && partner.posed === frameNo) && partner.lastSkinFrame >= 0 && partner.carry === 0;
-      if (pctx.hasBones) for (let k = 0; k < 5; k++) {
-        boneWorldAt(partner.fk, partner.bodyQ, at(partner), PAIR_BONES[k], TP, TQ4);
+      if (pctx.hasBones) for (let k = 0; k < GROOM_BONES.length; k++) {
+        boneWorldAt(partner.fk, partner.bodyQ, at(partner), GROOM_BONES[k], TP, TQ4);
         if (clip === 'wrestle') {
           inverseBody(a, TP[0], TP[1], TP[2]);
           pctx.pb.set(TVW, k * 3);
@@ -3631,7 +3633,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       a.paired = true; a.partnerId = b.id; if (p.kind !== 'play') a.role = p.roleA; a.pairClip = p.clipA;
       if (p.clipB) { b.paired = true; b.partnerId = a.id; }
       else if (b.partnerId < 0) b.partnerId = a.id;
-      if (p.sep < 0.3) contactPairs[a.slot * CAPACITY + b.slot] = contactPairs[b.slot * CAPACITY + a.slot] = 1;
+      if (p.sep < 0.3 || p.kind === 'attack') contactPairs[a.slot * CAPACITY + b.slot] = contactPairs[b.slot * CAPACITY + a.slot] = 1;
       if (p.kind === 'lap') continue; // the infant is on her body: nothing to lay out
       const placeB = !!p.clipB && !actorIds[b.slot] && !placedIds[b.slot];
       if (placedIds[a.slot]) continue;
