@@ -1512,10 +1512,10 @@ export const CLIPS: Record<string, Clip> = {
       w.root(0, 0.14, 0.2);
       w.r(B.hips, -1.42, 0, 0.16 * sin(t * 3.3)).r(B.spine, 0.12 + 0.06 * jolt).r(B.chest, 0.16 - 0.14 * jolt, 0.12 * sin(t * 2.3)).r(B.neck, 0.3 + 0.15 * jolt, 0.3 * sin(t * 2.3)).r(B.head, 0.2 + 0.2 * jolt, 0.15 * sin(t * 2.3));
       const kick = 0.42 * sin(t * 5);
-      w.r(B.thighL, -1.55 + kick, 0, 0.42).r(B.thighR, -1.55 - kick, 0, -0.42).r(B.shinL, 1.5 - 0.8 * kick).r(B.shinR, 1.5 + 0.8 * kick);
+      w.r(B.thighL, -1.3 + 0.8 * kick, 0, 0.55).r(B.thighR, -1.3 - 0.8 * kick, 0, -0.55).r(B.shinL, 1.35 - 0.7 * kick).r(B.shinR, 1.35 + 0.7 * kick);
       // Forearms crossed before the face, pushed back toward it by a blow.
-      const wave = 0.05 * sin(t * 6);
-      reach(w, 0, 0.08, 0.37 - 0.05 * jolt + wave, -0.28, 0.3, 0, 0.3, 0); reach(w, 1, -0.05, 0.35 - 0.05 * jolt - wave, -0.36, 0.3, 0, -0.3, 0);
+      const wave = 0.04 * sin(t * 6);
+      reach(w, 0, 0.08, 0.36 - 0.05 * jolt + wave, -0.34, 0.3, 0, 0.3, 0); reach(w, 1, -0.05, 0.34 - 0.05 * jolt - wave, -0.4, 0.3, 0, -0.3, 0);
     }
     grip(w, 0, 0.5); grip(w, 1, 0.5);
     w.set('bristle', 0.6).face(0.95, 0, 1).set('look', 0.2);
