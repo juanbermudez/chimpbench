@@ -62,7 +62,7 @@
     "pantHoot": { "seconds": 1, "review": "Follow the lifted chin into the call. Check lip seal on recovery and the throat against the chest." }
   },
   "handoff": {
-    "reference": "Capture the same adult front and side under neutral light on #D8DCDF. Keep scale, phase and lighting fixed. Add a face crop at the same head pitch.",
+    "reference": "Capture the same adult front and side using Character Studio’s Neutral light. Keep scale, phase and lighting fixed. Add a face crop at the same head pitch.",
     "model": "Return editable source and a self-contained LOD 3 GLB. Keep all five named meshes on one skin. Preserve the quantized bind, four influences, UV charts, blink deltas and groom root UVs.",
     "motion": "Use the listed runtime clips. Save the inputs with the captures. Compare the worst frame with the reference, adjust one control and repeat that frame.",
     "finish": "Toggle the silhouette groom in both views. Inspect card edges and root slip in motion. Repeat in field light and record any change in eye highlights, skin roughness and coat breakup."
