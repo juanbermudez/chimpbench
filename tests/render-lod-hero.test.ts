@@ -581,8 +581,10 @@ test('the adult preview draws a matching body and groom with one holder, includi
   assert.equal(body.count, 1);
   assert.equal(groom.count, 1);
   assert.equal(body.geometry.attributes.aSlot.getX(0), stage.anim(male).slot);
-  assert.equal(trianglesOf(body) + trianglesOf(groom), 12354);
-  assert.equal(debugOf(stage).triangles.hero, 12354);
+  const heroTriangles = trianglesOf(body) + trianglesOf(groom);
+  assert.equal(heroTriangles, 33_954, 'includes the 21,600 guard-hair triangles in the same groom draw');
+  assert.equal(debugOf(stage).triangles.hero, heroTriangles);
+  assert.ok(heroTriangles <= HERO_TRIANGLE_BUDGET);
   assert.equal(heroSlots(stage).size, 0);
   stage.frame.selectedId = female;
   frame(stage, female, 1.6, 1, 0);
