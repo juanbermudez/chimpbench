@@ -6,7 +6,7 @@
     "recoveredAt": "0a153256f3ae66259ef7d4caa66a26d85eded123",
     "generator": "scripts/assets/build-chimps.ts",
     "rigHash": "20f719554128146ad2edf2c54dd58d3fadf19b939be5bcc6940099c5c1402815",
-    "bindSizeM": [0.831061, 1.224818, 0.323633]
+    "bodyBindSizeM": [0.831061, 1.224818, 0.303111]
   },
   "coordinates": "right-handed, metres, +X animal left, +Y up, +Z forward",
   "parts": {

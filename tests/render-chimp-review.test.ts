@@ -42,6 +42,8 @@ test('the CLI reports the actual adult, a separately identified candidate and a 
   assert.equal(r.rig.joints.find((j: { bone: string }) => j.bone === 'jaw').parent, 'head');
   assert.deepEqual(r.parts.map((p: { triangles: number }) => p.triangles), [4662, 4004, 1096, 1056, 1536]);
   assert.equal(r.groomRoots, 256);
+  assert.ok(Math.abs(r.bodyBindSizeM[2] - blueprint.reference.bodyBindSizeM[2]) < 0.001);
+  assert.ok(r.groomedBindSizeM[2] > r.bodyBindSizeM[2]);
   const [half, full] = r.poses.lidDropM;
   for (const side of ['left', 'right']) {
     assert.ok(full[side] > 0.008 && full[side] < 0.009);

@@ -32,7 +32,7 @@ function validateBlueprint(b: Blueprint) {
   const ref = b.reference;
   invariant(/^[0-9a-f]{40}$/.test(ref.recoveredAt) && /^[0-9a-f]{64}$/.test(ref.rigHash) &&
     /^[0-9a-f]{64}$/.test(ref.sha256) && nonempty(ref.generator), 'Invalid reference provenance');
-  invariant(vector(ref.bindSizeM) && ref.bindSizeM.every(x => x > 0), 'Expected positive XYZ reference.bindSizeM');
+  invariant(vector(ref.bodyBindSizeM) && ref.bodyBindSizeM.every(x => x > 0), 'Expected positive XYZ reference.bodyBindSizeM');
   invariant(b.coordinates === 'right-handed, metres, +X animal left, +Y up, +Z forward', 'Use rig.ts bind coordinates');
   keys(b.parts, abi.parts, 'parts');
   for (const [name, part] of Object.entries(b.parts)) {
@@ -126,11 +126,12 @@ export async function reviewAdult(bytes: Buffer, blueprint: Blueprint) {
   const roots = checkGroom(groom);
   body.computeBoundingBox();
   groom.computeBoundingBox();
-  const bindSizeM = body.boundingBox!.clone().union(groom.boundingBox!).getSize(new Vector3()).toArray();
-  for (const [i, size] of bindSizeM.entries()) {
-    const expected = blueprint.reference.bindSizeM[i];
+  const bodyBindSizeM = body.boundingBox!.getSize(new Vector3()).toArray();
+  const groomedBindSizeM = body.boundingBox!.clone().union(groom.boundingBox!).getSize(new Vector3()).toArray();
+  for (const [i, size] of bodyBindSizeM.entries()) {
+    const expected = blueprint.reference.bodyBindSizeM[i];
     invariant(Math.abs(size - expected) <= blueprint.reviewLimitsM.maxBindSizeChange,
-      `Bind size ${'XYZ'[i]} is ${size} m, expected ${expected} ±${blueprint.reviewLimitsM.maxBindSizeChange} m`);
+      `Body bind size ${'XYZ'[i]} is ${size} m, expected ${expected} ±${blueprint.reviewLimitsM.maxBindSizeChange} m`);
   }
   return {
     declared: { generator: meta.generator, license: meta.license, rigHash: meta.rigHash, morph: meta.family.ref },
@@ -139,7 +140,7 @@ export async function reviewAdult(bytes: Buffer, blueprint: Blueprint) {
       joints, sockets: blueprint.sockets, renderScale: RENDER_SCALE, quantization: { scale: asset.scale, offset: asset.offset },
       ik: LIMBS.map(({ upper, lower, end, pole }) => ({ chain: [BONES[upper], BONES[lower], BONES[end]], pole })),
     },
-    bindSizeM, parts: counts, groomRoots: roots, poses: reviewPoses(body, groom, blueprint),
+    bodyBindSizeM, groomedBindSizeM, parts: counts, groomRoots: roots, poses: reviewPoses(body, groom, blueprint),
   };
 }
 
@@ -158,7 +159,7 @@ function brief(b: Blueprint, candidate: { file: string; sha256: string }, report
     `The export credits \`${report.declared.generator}\` and declares "${report.declared.license}".`,
     `The reference was recovered in \`${b.reference.recoveredAt}\`. Its recorded generator \`${b.reference.generator}\` is ${generatorInCheckout ? 'present' : 'absent'} in this checkout.`,
     '', '## 1. Match the reference', '', handoff.reference,
-    `The bind measures ${report.bindSizeM.map(mm).join(' × ')} mm including the groom. Apply the ${RENDER_SCALE}× scene scale only in the renderer.`,
+    `The body measures ${report.bodyBindSizeM.map(mm).join(' × ')} mm in bind pose. With the groom it measures ${report.groomedBindSizeM.map(mm).join(' × ')} mm. Apply the ${RENDER_SCALE}× scene scale only in the renderer.`,
     `Keep the rig convention (${b.coordinates}).`,
     '', '## 2. Inspect the export', '', handoff.model,
     `Use [review.json](review.json) for the ${report.rig.joints.length} parent-relative pivots and bind-space sockets. ABI 2 allows ${abi.maxBytes} bytes, ${abi.maxVertices} solid vertices and ${abi.maxCardVertices} groom vertices.`,

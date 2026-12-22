@@ -11,7 +11,7 @@ Open `artifacts/chimp-adult/brief.md` for the shots and `review.json` beside it 
 
 ## Edit the review
 
-Copy the [blueprint](../scripts/assets/inputs/chimp-adult.blueprint.json) and pass `--blueprint path/to/copy.json`. Edit `poses`, `seed`, `parts` or `handoff` to direct the next pass. Keep the reference hash and bind dimensions fixed when comparing candidates.
+Copy the [blueprint](../scripts/assets/inputs/chimp-adult.blueprint.json) and pass `--blueprint path/to/copy.json`. Edit `poses`, `seed`, `parts` or `handoff` to direct the next pass. Keep the reference hash and body bind dimensions fixed when comparing candidates. The receipt also records the full silhouette including the groom.
 
 - **Reference.** The five meshes came from [the recovered adult](../public/models/chimp/male-lod3.6db6770a1d6838ea.glb) at commit `0a153256`. Commit `35703314` contains the same GLB and the named generator, `scripts/assets/build-chimps.ts`. Record the generator and license in the candidate root's `extras.chimpbench`.
 - **Runtime.** [The loader](../src/render/creatures/hero-gltf.ts) owns ABI 2 and the hard budgets. [The rig](../src/render/creatures/rig.ts) owns the pivots. Socket positions come from the GLB landmarks. The review uses [runtime clips](../src/render/creatures/poses.ts) and the 22-year-old male morph at unit size, before the scene multiplier.
