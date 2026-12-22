@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Matrix4, Vector3 } from 'three';
 import { GAITS, LockState, Regime, advancePhase, createLock, footfallOffsets, footfallOrder, limbPhase, solveGait, stepLock, type GaitSolve } from '../src/render/creatures/gait';
 import { createTransfer, stableSupport, stepTransfer } from '../src/render/creatures';
 import { CLIPS, Pw, type PoseCtx } from '../src/render/creatures/poses';
-import { B, PI, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
+import { B, BIND, PI, RENDER_SCALE, ROW_TEXELS, bonePoint, computeMorph, createFK, createMorph, createPose, lowestPoint, solveFK } from '../src/render/creatures/rig';
 import type { Chimp } from '../src/types';
+import { createStage } from './helpers/creature-stage';
 
 const g = (): GaitSolve => ({ f: 0, stride: 0, regime: Regime.natural });
 
@@ -74,6 +76,53 @@ test('grounded gait keeps loaded knuckles and soles on the same patch of ground 
     assert.deepEqual(pose.v, original, `${clip} in a tree keeps its branch pose`);
   }
 });
+
+for (const [clip, fps, speed] of [['walk', 30, 1.8], ['walk', 24, 2.2], ['sneak', 24, 1.4]] as const) {
+  test(`grounded ${clip} at ${fps} fps keeps support through fast swings in the final skinning rows`, t => {
+    const stage = createStage({ groundedGait: true, groundHeight: () => 0 });
+    t.after(() => stage.dispose());
+    const { world, camera, frame, layer } = stage;
+    // One adult on a straight path, with the same four ticks per second and playback delay as the stage.
+    const c = world.chimps[0];
+    world.chimps = [c]; world.interactions = [];
+    c.action = clip === 'walk' ? 'travel' : 'patrol';
+    c.position = [0, 0, -3]; c.heading = 0; c.appearance!.build = 0.5;
+    const digits = [B.fingL2, B.fingR2, B.toeL, B.toeR];
+    const planted = new Map<number, Vector3>();
+    const swings = [0, 0, 0, 0];
+    const matrix = new Matrix4();
+    for (let i = 0; i <= 6 * fps; i++) {
+      const elapsed = i / fps, tick = Math.floor(4 * elapsed);
+      world.time = 10 + tick * 15 / 3600;
+      c.position[2] = -3 + tick * speed * RENDER_SCALE / 4;
+      camera.position.set(3, 1.8, c.position[2]);
+      camera.lookAt(0, 0.65, c.position[2] - 0.5); camera.updateMatrixWorld();
+      frame.dt = 1 / fps; frame.elapsed = elapsed; frame.subTick = 4 * elapsed - tick;
+      layer.update(frame);
+      if (elapsed < 2) continue; // Let the initial stand-to-walk blend finish.
+      const a = stage.anim(c.id), row = stage.rows();
+      assert.equal(a.clip, clip);
+      assert.ok(a.planted);
+      for (const [l, bone] of digits.entries()) {
+        const p = new Vector3().fromArray(BIND, 3 * bone);
+        if (l >= 2) { p.y -= 0.01; p.z += 0.06; }
+        p.applyMatrix4(matrix.fromArray(row, a.slot * ROW_TEXELS * 4 + 16 * bone));
+        p.y -= (l < 2 ? 0.016 : 0.012) * a.morph.size;
+        if (a.out.v[PI.contact + l] <= 0.5) {
+          planted.delete(l);
+          if (p.y > 0.025) swings[l]++;
+          continue;
+        }
+        const anchor = planted.get(l) ?? p;
+        planted.set(l, anchor);
+        assert.ok(Math.abs(p.y) < 0.001, `frame ${i} limb ${l} gap ${p.y} m`);
+        assert.ok(anchor.distanceTo(p) < 0.001, `frame ${i} limb ${l} slid ${anchor.distanceTo(p)} m`);
+      }
+      assert.ok(planted.size >= 2, `frame ${i} lost support`);
+    }
+    assert.ok(swings.every(n => n > 0), 'each hand and foot clears the floor');
+  });
+}
 
 test('phase advance equals distance over stride', () => {
   const s = solveGait(GAITS.walk, 1.2, Regime.natural, g());

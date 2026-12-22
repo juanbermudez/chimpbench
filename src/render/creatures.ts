@@ -2264,7 +2264,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       let jump = 0;
       const pc = a.prevCur;
       for (let i = 3; i < PI.root; i++) jump = Math.max(jump, Math.abs(cv[i] - pc[i]));
-      for (let l = 0; l < 4; l++) { const o = PI.ik + l * 5; if (cv[o + 3] > 0.01 && pc[o + 3] > 0.01) jump = Math.max(jump, 3 * Math.abs(cv[o] - pc[o]), 3 * Math.abs(cv[o + 1] - pc[o + 1]), 3 * Math.abs(cv[o + 2] - pc[o + 2])); }
+      // At 30 fps a grounded swing can advance more than the pop threshold in one frame.
+      // Restarting the whole pose blend there drags the other three limbs off their contacts.
+      const sweep = pctx.groundedGait && !pctx.inTree && (clip === 'walk' || clip === 'sneak') ? pctx.stride * GAITS[clip].duty : 0;
+      for (let l = 0; l < 4; l++) {
+        const o = PI.ik + l * 5;
+        if (cv[o + 3] <= 0.01 || pc[o + 3] <= 0.01) continue;
+        const dz = cv[o + 2] - pc[o + 2];
+        const swing = dz > 0 && dz <= sweep && cv[o + 4] === 1 && pc[o + 4] === 1 &&
+          (cv[PI.contact + l] === 0 || pc[PI.contact + l] === 0);
+        jump = Math.max(jump, 3 * Math.abs(cv[o] - pc[o]), 3 * Math.abs(cv[o + 1] - pc[o + 1]), swing ? 0 : 3 * Math.abs(dz));
+      }
       // W10: a held clip resumes through the same blend. W8: so does a pose whose idle yawn or nod was cut short (a
       // decision beat began, a call arrived): the jaw, the lids and the head would otherwise jump in one frame, under
       // the threshold above (seen: 0.3 rad of jaw, the mouth and the eyes from open to shut in 16 ms).
