@@ -997,7 +997,8 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           envWorld.xyz = mix( envC, envWorld.xyz, smoothstep( envHc - 0.12, envHc + 0.12, 1.0 - envCrownF ) );
         #elif ENV_FADE == 3 && defined( USE_INSTANCING )
           vec3 envC = ( modelMatrix * vec4( instanceMatrix[ 3 ].xyz, 1.0 ) ).xyz;
-          envWorld.xyz = mix( envWorld.xyz, envC, smoothstep( 0.1, 0.8, max( envF.r, envLens( envC ) ) ) );
+          float envFruitF = max( envF.r, envF.g * envCh );
+          envWorld.xyz = mix( envWorld.xyz, envC, smoothstep( 0.1, 0.8, max( envFruitF, envLens( envC ) ) ) );
         #else
           vWood = mix( envF.g, max( envF.g, envF.b ), envCh );
         #endif

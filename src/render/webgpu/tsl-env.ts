@@ -333,8 +333,9 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
     }
     if (!shadow && (o.keep || o.fade === 'crown' || o.fade === 'shrink')) {
       const kind = o.keep ? 0 : o.fade === 'crown' ? 1 : 2;
+      const fruitFade = o.fruit ? fade.r.max(slot.greaterThanEqual(4096).select(fade.g,float(0))) : fade.r;
       const scale = thin(texture(history.map),root,size.mul(o.keep ? .5 : .75),
-        axial.mul(o.keep ?? 0),float(kind),fade.r,(row ? history.previousVP : history.vp).mul(vec4(root,1)),
+        axial.mul(o.keep ?? 0),float(kind),fruitFade,(row ? history.previousVP : history.vp).mul(vec4(root,1)),
         float(o.far ?? 0),TSLInt(row)) as F;
       p = mix(root,p,scale);
     }

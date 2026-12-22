@@ -1298,7 +1298,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
           dummy.rotation.set(rand() * 3, rand() * 3, rand() * 3);
           dummy.scale.setScalar(0.9 + rand() * 0.4);
           dummy.updateMatrix();
-          fruitSlots.push({ m: dummy.matrix.clone(), obj: treeObj });
+          // In the fruit draw the flagged object follows the trunk's cutaway.
+          fruitSlots.push({ m: dummy.matrix.clone(), obj: treeObj + LIMB_FLAG });
           fruitColors.push(fruitColor.clone());
         }
       }
