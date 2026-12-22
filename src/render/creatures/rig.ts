@@ -108,8 +108,12 @@ export const LIMBS: LimbDef[] = [
 const LIMB_OF_UPPER = new Int8Array(BONE_COUNT).fill(-1);
 LIMBS.forEach((limb, i) => { LIMB_OF_UPPER[limb.upper] = i; });
 
-export interface Pose { v: Float32Array; propR: number; propL: number; propMouth: number; }
-export function createPose(): Pose { return { v: new Float32Array(POSE_SIZE), propR: 0, propL: 0, propMouth: 0 }; }
+// Body-space bend directions, mirrored about X for the right limbs. Clips without
+// these use the parent-relative poles in LIMBS, including on a trunk or branch.
+type Pole = readonly [number, number, number];
+interface LimbPoles { readonly elbow: Pole; readonly knee: Pole }
+export interface Pose { v: Float32Array; poles: LimbPoles | null; propR: number; propL: number; propMouth: number; }
+export function createPose(): Pose { return { v: new Float32Array(POSE_SIZE), poles: null, propR: 0, propL: 0, propMouth: 0 }; }
 
 /** Blend b into a (a = lerp(a, b, t)); IK targets blend weighted by their IK weights. */
 export function blendPose(out: Pose, a: Pose, b: Pose, t: number) {
@@ -125,9 +129,10 @@ export function blendPose(out: Pose, a: Pose, b: Pose, t: number) {
   }
   for (let i = PI.contact; i < POSE_SIZE; i++) ov[i] = av[i] * s + bv[i] * t;
   const dom = t < 0.5 ? a : b;
+  out.poles = dom.poles;
   out.propR = dom.propR; out.propL = dom.propL; out.propMouth = dom.propMouth;
 }
-export function copyPose(out: Pose, a: Pose) { out.v.set(a.v); out.propR = a.propR; out.propL = a.propL; out.propMouth = a.propMouth; }
+export function copyPose(out: Pose, a: Pose) { out.v.set(a.v); out.poles = a.poles; out.propR = a.propR; out.propL = a.propL; out.propMouth = a.propMouth; }
 
 // ---------------------------------------------------------------------------
 // Morphology: body size and per-bone geometry scale from age, sex and seeds
@@ -349,7 +354,7 @@ export interface FKState {
 export function createFK(): FKState { return { localQ: new Float32Array(BONE_COUNT * 4), q: new Float32Array(BONE_COUNT * 4), p: new Float32Array(BONE_COUNT * 3), solves: new Uint32Array(3) }; }
 
 /**
- * Optional temporal bend-plane continuity for a caller's changing posture; ordinary IK stays stateless.
+ * Keep the bend plane continuous through calls and changes of support. Ordinary IK stays stateless.
  * `limbs` has a bit per limb whose bend plane was rate-limited in its latest solve; `limited` is whether any bit is set.
  */
 export interface BendHint { axes: Float32Array; dt: number; limited: boolean; limbs: number; }
@@ -542,9 +547,13 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limbIndex: number, bend: B
   const dClamped = Math.max(Math.abs(L1 - L2) + 1e-3, Math.min(L1 + L2 - 1e-3, d));
   dx /= d; dy /= d; dz /= d; d = dClamped;
   // Flex axis h = pole × dir: rotating about h moves the distal bone away from the pole.
-  // Pole rides with the chain's parent (hips / clavicle) so lying or climbing bodies keep sensible knees and elbows.
-  SN[0] = limb.pole[0]; SN[1] = limb.pole[1]; SN[2] = limb.pole[2];
-  rotN(TV, 9, q, par * 4);
+  if (pose.poles) {
+    const pole = limbIndex < 2 ? pose.poles.elbow : pose.poles.knee;
+    TV[9] = limbIndex % 2 ? -pole[0] : pole[0]; TV[10] = pole[1]; TV[11] = pole[2];
+  } else {
+    SN[0] = limb.pole[0]; SN[1] = limb.pole[1]; SN[2] = limb.pole[2];
+    rotN(TV, 9, q, par * 4);
+  }
   const px = TV[9], py = TV[10], pz = TV[11];
   let hx = py * dz - pz * dy, hy = pz * dx - px * dz, hz = px * dy - py * dx;
   let hl = Math.sqrt(hx * hx + hy * hy + hz * hz);
@@ -559,7 +568,7 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limbIndex: number, bend: B
     if (n > 1e-5) {
       bx /= n; by /= n; bz /= n;
       const cross = dx * (by * hz - bz * hy) + dy * (bz * hx - bx * hz) + dz * (bx * hy - by * hx);
-      // Drawing assumption: a call bend plane turns at most 4 rad/s, including posture entry and exit.
+      // Limit the bend plane to 4 rad/s through posture changes.
       const angle = Math.atan2(cross, bx * hx + by * hy + bz * hz), max = 4 * bend.dt;
       if (poleSingular) {
         hx = bx; hy = by; hz = bz; bend.limited = true; bend.limbs |= 1 << limbIndex;

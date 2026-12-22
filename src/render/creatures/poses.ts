@@ -38,7 +38,7 @@ export interface PoseCtx {
   /** 0..1 a walker that has stopped: its swinging hand or foot comes down and stays on the ground until it moves again
    * (stage W1; it used to hold mid-stride with a limb in the air until the clip changed). Stylization. */
   settle: number;
-  /** Align the knuckle and sole probes in ground stand, walk and sneak. Other clips keep their authored targets. */
+  /** Align knuckles and soles in ground locomotion and use adult ground contacts in stationary poses. */
   groundedGait?: boolean;
   /** Partner's hips, spine, chest, neck and head in unit body space. Grooming also supplies both shoulders. */
   pb: Float32Array; hasBones: boolean;
@@ -79,6 +79,7 @@ export class Pw {
   bind(p: Pose) { this.pose = p; this.v = p.v; return this; }
   reset() {
     this.combX = this.combY = this.hold = 0;
+    this.pose.poles = null;
     this.v.fill(0);
     this.v[PI.root + 1] = 0.62; this.v[PI.root + 2] = -0.02; this.v[PI.ground] = 1;
     this.pose.propR = this.pose.propL = this.pose.propMouth = 0;
@@ -126,47 +127,76 @@ function idleHead(w: Pw, c: PoseCtx, amt = 1) {
 }
 function earFlick(w: Pw, c: PoseCtx) { const f = Math.pow(pulse(c.time * 0.7 * ownTempo(c.seed, 5, 0.3) + c.seed * 40), 40) * 0.25; w.a(B.earL, 0, f, 0).a(B.earR, 0, -f * 0.5, 0); }
 
+function groundedAdult(c: PoseCtx) { return c.groundedGait && !c.inTree && (c.stage === 'adult' || c.stage === 'elder'); }
 const QUAD = { hipY: 0.53, wristY: 0.13, ankleY: 0.08, ankleZ: -0.12 };
 // Wrist and ankle heights come from the rig's knuckle and sole probes. Centering the hind step
 // under the hips and lowering them by 0.02 keeps even a juvenile's full stride within reach.
 const GROUNDED = { hipY: 0.51, wristY: 0.1584, ankleY: 0.079, ankleZ: -0.2 };
+// Keep the elbow outside the knee, even when the trunk tips over a working hand.
+const WALK_POLES = { elbow: [0.4, 0, -1], knee: [0.075, 0, 1] } as const;
+const SEAT_POLES = { elbow: [1, -0.48, -0.55], knee: [0.14, 1, 0.25] } as const;
+const GROOM_POLES = { elbow: [1, -1.5, 0.7], knee: [2, 1, 0.3] } as const;
 
 /** Knuckle-walking stance: sloping back, knuckles and flat feet planted. */
 function quadStance(w: Pw, c: PoseCtx, low = 0, base = QUAD) {
+  const wide = base === GROUNDED && groundedAdult(c);
+  if (wide) w.pose.poles = WALK_POLES;
   w.root(0, base.hipY - low * 0.12, -0.2);
   w.r(B.hips, 1.1 + low * 0.15).r(B.spine, 0.14 + low * 0.05).r(B.chest, 0.1 + low * 0.08);
   w.r(B.neck, -0.55 - low * 0.2).r(B.head, -0.33 - low * 0.1);
-  w.ik(LIMB.armL, 0.2, base.wristY, 0.17 - low * 0.03, 1, 1).ik(LIMB.armR, -0.2, base.wristY, 0.17 - low * 0.03, 1, 1);
+  // Clear the advancing knee without changing stride length or support height.
+  const x = wide ? 0.245 : 0.2;
+  w.ik(LIMB.armL, x, base.wristY, 0.17 - low * 0.03, 1, 1).ik(LIMB.armR, -x, base.wristY, 0.17 - low * 0.03, 1, 1);
   w.ik(LIMB.legL, 0.11, base.ankleY, base.ankleZ + low * 0.06, 1, 1).ik(LIMB.legR, -0.11, base.ankleY, base.ankleZ + low * 0.06, 1, 1);
   fist(w, 0); fist(w, 1);
   w.contact(1, 1, 1, 1);
   breathe(w, c);
 }
 /** Seated on the rump, knees up, hunched back. */
-function sitBase(w: Pw, c: PoseCtx, hunch = 0, spread = 0) {
+function sitBase(w: Pw, c: PoseCtx, hunch = 0, spread = 0, wristX = 0.15) {
   w.root(0, 0.14, -0.04);
   w.r(B.hips, -0.32).r(B.spine, 0.22 + hunch * 0.2).r(B.chest, 0.2 + hunch * 0.25).r(B.neck, -0.02 - hunch * 0.1).r(B.head, 0.05);
   w.ik(LIMB.legL, 0.13 + spread * 0.06, 0.08, 0.27, 1, 1).ik(LIMB.legR, -0.13 - spread * 0.06, 0.08, 0.27, 1, 1);
   w.r(B.footL, 0, 0.35).r(B.footR, 0, -0.35);
   w.contact(0, 0, 1, 1);
   // Arms rest: forearms over the knees.
-  w.ik(LIMB.armL, 0.15, 0.3, 0.33, 1, 0).ik(LIMB.armR, -0.15, 0.3, 0.33, 1, 0);
+  w.ik(LIMB.armL, wristX, 0.3, 0.33, 1, 0).ik(LIMB.armR, -wristX, 0.3, 0.33, 1, 0);
   w.r(B.handL, 0.4, 0, -0.2).r(B.handR, 0.4, 0, 0.2);
   relaxHands(w);
   breathe(w, c);
 }
-function lieSide(w: Pw, c: PoseCtx, side: number, curl = 1, limp = 0) {
-  // On one side (side=+1: right side down, head toward -X, belly toward +Z); limbs rest on the ground via IK.
-  const sx = side;
-  w.root(0, 0.13, 0);
+function sideTrunk(w: Pw, c: PoseCtx, sx: number, curl: number, limp: number) {
   w.r(B.hips, 0.08 * curl, 0, sx * 1.5).r(B.spine, 0.3 * curl).r(B.chest, 0.25 * curl).r(B.neck, 0.12 * curl + limp * 0.25, 0, -sx * limp * 0.35).r(B.head, 0.2 * curl, 0, -sx * 0.25);
+  relaxHands(w);
+  w.a(B.chest, sin(c.time * 1.1 * ownTempo(c.seed, 0) + c.seed * 9) * 0.02 * (1 - limp));
+}
+function lieSide(w: Pw, c: PoseCtx, sx: number, curl = 1, limp = 0) {
+  sideTrunk(w, c, sx, curl, limp);
+  w.root(0, 0.13, 0);
   const k = 1 - limp;
   w.ik(LIMB.armL, -sx * (0.42 + 0.12 * limp), 0.06, 0.22 + 0.1 * k, 1, 0.5).ik(LIMB.armR, -sx * (0.3 - 0.05 * limp), 0.05, 0.33 - 0.25 * limp, 1, 0.5);
   w.ik(LIMB.legL, sx * (0.12 + 0.18 * limp), 0.07, 0.3 - 0.05 * limp, 1, 0.4).ik(LIMB.legR, sx * (0.05 + 0.25 * limp), 0.06, 0.34 - 0.36 * limp, 1, 0.4);
   w.r(B.handL, 0.4, 0, -sx * 1.3).r(B.handR, 0.4, 0, -sx * 1.3).r(B.footL, 0.3, 0, -sx * 1.2).r(B.footR, 0.3, 0, -sx * 1.2);
-  relaxHands(w);
-  w.a(B.chest, sin(c.time * 1.1 * ownTempo(c.seed, 0) + c.seed * 9) * 0.02 * k);
 }
+const SIDE_POLES = { elbow: [1, 0, -0.45], knee: SEAT_POLES.knee } as const;
+function restSide(w: Pw, c: PoseCtx, curl: number) {
+  const sx = c.seed > 0.5 ? 1 : -1, rightDown = sx > 0;
+  if (groundedAdult(c)) {
+    sideTrunk(w, c, sx, curl, 0);
+    w.root(0, 0.166, 0).a(B.spine, 0, 0, -sx * 0.28);
+    w.r(rightDown ? B.footR : B.footL, 0, -sx * 0.44);
+    w.pose.poles = SIDE_POLES;
+    reach(w, rightDown ? 1 : 0, -sx * 0.4, 0.052, 0.385, 0.18, 0, 0, 0);
+    reach(w, rightDown ? 0 : 1, -sx * 0.26, 0.15, 0.36, -0.36, 0, 0, 0);
+  } else {
+    lieSide(w, c, sx, curl);
+    w.ik(LIMB.legL, 0, 0, 0, 0, 0).ik(LIMB.legR, 0, 0, 0, 0, 0);
+  }
+  // Stack the legs. Planting both ankles would drive the lower knee through the ground.
+  w.r(rightDown ? B.thighR : B.thighL, -1, 0, sx * 0.15).r(rightDown ? B.shinR : B.shinL, 1.5);
+  w.r(rightDown ? B.thighL : B.thighR, -1.3, 0, -sx * 0.25).r(rightDown ? B.shinL : B.shinR, 1.3);
+}
+const BACK_POLES = { elbow: [1, -0.42, 0], knee: SEAT_POLES.knee } as const;
 /** `t`: the clock the kicking runs on (stage W12: the caller's own or its pair's; the clip's clock by default). */
 function lieBack(w: Pw, c: PoseCtx, kick = 0, t = c.t) {
   w.root(0, 0.14, 0);
@@ -175,8 +205,13 @@ function lieBack(w: Pw, c: PoseCtx, kick = 0, t = c.t) {
     const k = sin(t * 5) * 0.4 * kick;
     w.r(B.thighL, -1.3 + k, 0, 0.35).r(B.thighR, -1.3 - k, 0, -0.35).r(B.shinL, 1.3 - k * 0.5).r(B.shinR, 1.3 + k * 0.5);
     w.r(B.uarmL, -2.2 + k * 0.5, 0, 0.5).r(B.farmL, -1.0).r(B.uarmR, -2.2 - k * 0.5, 0, -0.5).r(B.farmR, -1.0);
-  } else {
+  } else if (groundedAdult(c)) {
     // Knees up with feet planted, one arm folded behind the head, the other resting on the belly.
+    w.pose.poles = BACK_POLES;
+    w.ik(LIMB.legL, 0.15, 0.08, 0.3).ik(LIMB.legR, -0.12, 0.08, 0.34);
+    reach(w, 0, 0.095, 0.132, -0.59, 0.12, 0, 0, 0);
+    reach(w, 1, -0.025, 0.31, -0.13, 0.3, 0, 0, 0);
+  } else {
     w.ik(LIMB.legL, 0.15, 0.07, 0.3, 1, 0.8).ik(LIMB.legR, -0.12, 0.07, 0.34, 1, 0.8);
     w.r(B.uarmL, -2.75, 0, 0.55).r(B.farmL, -1.9).r(B.uarmR, -0.35, 0, -0.15).r(B.farmR, -1.25);
   }
@@ -347,8 +382,14 @@ function lieProne(w: Pw, c: PoseCtx) {
   w.root(0, 0.115, -0.24);
   w.r(B.hips, 1.5).r(B.spine, 0.06).r(B.chest, 0.04).r(B.neck, -0.5).r(B.head, -0.25);
   w.r(B.uarmL, -0.65, -0.87, 1.8).r(B.farmL, -2.05).r(B.uarmR, -0.65, 0.87, -1.8).r(B.farmR, -2.19);
-  w.r(B.thighL, 0.05, 0, 0.28).r(B.shinL, 0.3).r(B.thighR, 0.05, 0, -0.24).r(B.shinR, 0.2);
-  w.r(B.footL, 1.3).r(B.footR, 1.3);
+  if (groundedAdult(c)) {
+    w.r(B.handL, -0.08);
+    w.r(B.thighL, -0.105, 0, 0.28).r(B.shinL, 0.16).r(B.thighR, -0.105, 0, -0.24).r(B.shinR, 0.14);
+    w.r(B.footL, 0.85).r(B.footR, 0.85);
+  } else {
+    w.r(B.thighL, 0.05, 0, 0.28).r(B.shinL, 0.3).r(B.thighR, 0.05, 0, -0.24).r(B.shinR, 0.2);
+    w.r(B.footL, 1.3).r(B.footR, 1.3);
+  }
   relaxHands(w);
   w.a(B.chest, sin(c.time * 1.2 * ownTempo(c.seed, 0) + c.seed * 9) * 0.015);
 }
@@ -468,6 +509,32 @@ function toeGrip(w: Pw, side: -1 | 0 | 1 = -1, g = 1) { if (side !== 1) w.r(B.to
 export const MOUTH_ARM = [-1.459, 1.6, 1.2, -2.3, -0.897, 0.181] as const;
 /** Head tip toward the hand at the mouth the angles above were solved with (0.4 of it on the neck, 0.6 on the head). */
 export const MOUTH_HEAD = 0.5;
+
+function groundPick(w: Pw, c: PoseCtx, side: 0 | 1, cyc: number) {
+  w.pose.poles = SEAT_POLES;
+  const sx = side ? -1 : 1;
+  // Sweep outside the foot before lowering the fingers. Lift the wrist
+  // above the knee before folding in to the lips, then reverse the arc.
+  const down = smooth(cyc / 0.3), up = smooth((cyc - 0.45) / 0.21), back = smooth((cyc - 0.7) / 0.12);
+  const pick = down * (1 - back), mouth = up * (1 - back);
+  const outside = 4 * pick * (1 - pick) * (1 - mouth), arc = 4 * mouth * (1 - mouth);
+  const x = mix(mix(0.15, 0.34 + 0.025 * sin(c.seed * 20), pick), 0.1, mouth) + 0.055 * outside;
+  const y = mix(mix(0.3, 0.148, pick), 0.47, mouth) + 0.06 * outside + 0.08 * arc;
+  const z = mix(mix(0.33, 0.32, pick), 0.18, mouth) - 0.08 * arc;
+  reach(w, side, sx * x, y, z, mix(mix(0.4, -0.52, pick), -0.9, mouth), 0,
+    -sx * mix(0.2 * (1 - pick), 0.4, mouth), 0.95 * pick * (1 - mouth));
+  const close = smooth((cyc - 0.12) / 0.12) * (1 - back);
+  w.r(side ? B.fingR : B.fingL, mix(0.35, 0.7, close)).r(side ? B.fingR2 : B.fingL2, mix(0.55, 1.3, close));
+  if (cyc >= 0.3 && cyc < 0.7) {
+    if (side) w.pose.propR = PROP.fruit; else w.pose.propL = PROP.fruit;
+  }
+  const look = smooth(cyc / 0.16) * (1 - smooth((cyc - 0.42) / 0.18));
+  w.a(B.chest, 0.12 * look, sx * 0.2 * look);
+  w.a(B.neck, 0.4 * MOUTH_HEAD * mouth);
+  w.a(B.head, 0.1 * (1 - mouth) + 0.25 * look + 0.6 * MOUTH_HEAD * mouth, sx * 0.35 * look);
+  w.set('look', -mouth);
+}
+
 // Crown feeding (stylization, no source for the timings or shares). Stage W9's choreography: the free hand reaches
 // into the leaves, takes a cluster and pulls it in front of the chest; the other hand plucks from it and goes to the
 // mouth; then chewing. The holding hand changes every cycle, the cluster comes from another place each time, and
@@ -733,7 +800,7 @@ function quadGait(w: Pw, c: PoseCtx, kind: 'walk' | 'sneak' | 'gallop' | 'clambe
     const reachZ = gallop ? (l < 2 ? 0.08 : -0.04) : 0;
     // Keep the swing pitch in body space. Inheriting the shin rotation can drive the toes below the supporting limbs.
     const lock = grounded || stance ? 1 : l < 2 ? 0.55 : 0.6;
-    w.ik(l, (l % 2 ? -1 : 1) * (l < 2 ? 0.2 : 0.11), (l < 2 ? base.wristY : base.ankleY) + dy,
+    w.ik(l, w.v[PI.ik + 5 * l], (l < 2 ? base.wristY : base.ankleY) + dy,
       (l < 2 ? 0.17 - low * 0.03 : base.ankleZ + low * 0.06) + dz + reachZ, 1, lock);
     w.v[PI.contact + l] = stance;
     if (l < 2 && !stance) w.r(l ? B.handR : B.handL, -dy * 3, 0, 0);
@@ -999,7 +1066,7 @@ function hootLimb(w: Pw, c: PoseCtx, st: CallStyle, tau: number): void {
 // ---------------------------------------------------------------------------
 export const CLIPS: Record<string, Clip> = {
   bind(w) { w.set('ground', 1); },
-  portrait(w, c) { sitBase(w, c, 0); w.r(B.neck, -0.1).r(B.head, 0.05); w.r(B.hips, -0.2); },
+  portrait(w, c) { sitBase(w, c, 0); if (groundedAdult(c)) w.pose.poles = SEAT_POLES; w.r(B.neck, -0.1).r(B.head, 0.05); w.r(B.hips, -0.2); },
   stand(w, c) { quadStance(w, c, 0, c.groundedGait && !c.inTree ? GROUNDED : QUAD); idleHead(w, c); earFlick(w, c); },
   walk(w, c) {
     // Border-patrol variants (patrol.ts, stylization of docs/realism-design.md §5.3.1 P4a): the silent file walk is
@@ -1038,16 +1105,21 @@ export const CLIPS: Record<string, Clip> = {
 
   rest(w, c) {
     const v = (c.seed * 3 + c.role) % 3;
-    if (c.energy < 0.25 || v > 2 - 0.5) { lieSide(w, c, c.seed > 0.5 ? 1 : -1, 0.8); w.set('eyes', 0.7); return; }
+    if (c.energy < 0.25 || v > 2 - 0.5) {
+      if (groundedAdult(c)) restSide(w, c, 0.8);
+      else lieSide(w, c, c.seed > 0.5 ? 1 : -1, 0.8);
+      w.set('eyes', 0.7); return;
+    }
     if (v > 1) { lieBack(w, c); w.set('eyes', 0.5); return; }
     sitBase(w, c, 0.2);
+    if (groundedAdult(c)) w.pose.poles = SEAT_POLES;
     idleHead(w, c, 0.7);
     earFlick(w, c);
     // (Stage W8: the self-scratch this variant played on a 30 s sine, for about 9 s of every 30, is gone. Scratches
     // are now one-shot idle events over every stationary clip, scheduled per animal and driven by its state:
     // secondary.ts idleStep, creatures/idle.ts.)
   },
-  sitIdle(w, c) { sitBase(w, c, 0.1); idleHead(w, c); earFlick(w, c); },
+  sitIdle(w, c) { sitBase(w, c, 0.1); if (groundedAdult(c)) w.pose.poles = SEAT_POLES; idleHead(w, c); earFlick(w, c); },
   forage(w, c) {
     // In a crown: a cluster held in one hand, picks from it with the other, then chewing (stage W9, crownFeed above).
     if (c.inTree) { crownFeed(w, c); return; }
@@ -1060,29 +1132,25 @@ export const CLIPS: Record<string, Clip> = {
     const v = cyc01(n, c.seed, 111) < FORAGE_IDLE_SHARE ? -1 : barProgress(u, P, FORAGE_PICK_S, c.seed, 112);
     const cyc = v < 0 ? 0.9 : v * 0.82;
     sitBase(w, c, 0.15, 0.2);
-    const up = c.inTree ? 0.45 : 0.1;
     const side: 0 | 1 = (c.seed > 0.5) === (cyc01(n, c.seed, 113) < FORAGE_MAIN_HAND) ? 1 : 0;
+    const chew = cyc > 0.62 ? 0.25 + 0.2 * sin(ownClock(c.t, c.seed, 11, 5, 0.15) * 9) : 0.05;
+    w.face(chew, 0.1);
+    if (groundedAdult(c)) { groundPick(w, c, side, cyc); return; }
     const sx = side ? -1 : 1;
     // (Both hands rest in the picking hand's resting place, so nothing moves when the hand changes between bars.)
     reach(w, 0, 0.14, 0.34, 0.32, 0.3, 0, 0, 0); grip(w, 0, 0.5); reach(w, 1, -0.14, 0.34, 0.32, 0.3, 0, 0, 0); grip(w, 1, 0.5);
-    const pickX = sx * (0.28 + 0.06 * sin(c.seed * 20)), pickY = c.inTree ? 1.15 : 0.13, pickZ = c.inTree ? 0.3 : 0.42;
+    const pickX = sx * (0.28 + 0.06 * sin(c.seed * 20)), pickY = 0.13, pickZ = 0.42;
     // Keyframes: rest (on the knee) → pick → mouth → rest, each leg eased so the hand never jumps.
     const restX = sx * 0.14, restY = 0.34, restZ = 0.32, mouthX = sx * 0.03, mouthZ = mouthPoint[2] + 0.04;
     let t: number;
-    if (cyc < 0.3) { t = smooth(cyc / 0.3); reach(w, side, mix(restX, pickX, t), mix(restY, pickY, t), mix(restZ, pickZ, t), mix(0.3, -1.2 - up, t), 0, 0, 0.6 * t); grip(w, side, 0.5); }
-    else if (cyc < 0.45) { reach(w, side, pickX, pickY + sin(c.t * 18) * 0.01, pickZ, -1.2 - up, 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
-    else if (cyc < 0.7) { t = smooth((cyc - 0.45) / 0.25); reach(w, side, mix(pickX, mouthX, t), mix(pickY, mouthPoint[1], t), mix(pickZ, mouthZ, t), mix(-1.2 - up, -1.8, t), 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
+    if (cyc < 0.3) { t = smooth(cyc / 0.3); reach(w, side, mix(restX, pickX, t), mix(restY, pickY, t), mix(restZ, pickZ, t), mix(0.3, -1.3, t), 0, 0, 0.6 * t); grip(w, side, 0.5); }
+    else if (cyc < 0.45) { reach(w, side, pickX, pickY + sin(c.t * 18) * 0.01, pickZ, -1.3, 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
+    else if (cyc < 0.7) { t = smooth((cyc - 0.45) / 0.25); reach(w, side, mix(pickX, mouthX, t), mix(pickY, mouthPoint[1], t), mix(pickZ, mouthZ, t), mix(-1.3, -1.8, t), 0, 0, 0.6); grip(w, side, 1); w.pose.propR = side ? PROP.fruit : 0; w.pose.propL = side ? 0 : PROP.fruit; }
     else if (cyc < 0.82) { t = smooth((cyc - 0.7) / 0.12); reach(w, side, mix(mouthX, restX, t), mix(mouthPoint[1], restY, t), mix(mouthZ, restZ, t), mix(-1.8, 0.3, t), 0, 0, 0.6 * (1 - t)); grip(w, side, mix(1, 0.5, t)); }
     else { reach(w, side, restX, restY, restZ, 0.3, 0, 0, 0); grip(w, side, 0.5); }
-    // In a crown the free arm often holds a branch overhead while feeding (arm-hanging, no brachiation)
-    // [M, Hunt 1992]; about half of individuals by seed.
-    if (c.inTree && c.seed > 0.45) { const o: 0 | 1 = side ? 0 : 1; reach(w, o, -sx * 0.14, 1.32, 0.1, -2.9, 0, -sx * 0.3, 0.4); grip(w, o, 1); w.a(B.chest, 0, 0, -sx * 0.08); }
-    // Look at the hand while picking, chew afterwards.
-    const chew = cyc > 0.62 ? 0.25 + 0.2 * sin(ownClock(c.t, c.seed, 11, 5, 0.15) * 9) : 0.05;
-    w.face(chew, 0.1);
     // (W12: the head and chest go to the hand and come back over a moment; they used to step there in one frame.)
     const look = smooth(cyc / 0.06) * (1 - smooth((cyc - 0.42) / 0.06));
-    w.a(B.head, mix(0.1, -0.2 - up * 0.5, look), sx * 0.35 * look, 0);
+    w.a(B.head, mix(0.1, -0.25, look), sx * 0.35 * look, 0);
     w.a(B.chest, 0.05 * look, sx * 0.2 * look, 0);
   },
   drink(w, c) {
@@ -1137,6 +1205,12 @@ export const CLIPS: Record<string, Clip> = {
     // Stage W9: a partner faced one-way (GROOM_FRONT) or with an infant between the two (GROOM_HIGH) is worked on face to face.
     const mutual = c.role === 1 || c.role === GROOM_FRONT || c.role === GROOM_HIGH, lap = c.role === GROOM_LAP, T = c.pairT;
     sitBase(w, c, lap ? 0.1 : 0.5, lap ? 0.9 : 0.25);
+    const grounded = !lap && groundedAdult(c);
+    if (grounded) {
+      // Fold the legs out to leave room for the forearms between the knees.
+      w.pose.poles = GROOM_POLES;
+      w.ik(LIMB.legL, 0.145, 0.08, 0.19).ik(LIMB.legR, -0.145, 0.08, 0.19);
+    }
     let lean = 0.5, yaw = 0, toMouth = 0;
     if (c.hasTarget && c.tdist < 2.4) {
       // A lying partner's spine is level: the hair is above the bones, not in front of them.
@@ -1162,7 +1236,11 @@ export const CLIPS: Record<string, Clip> = {
       // the supporting hand instead, under the infant's rump (its hips, or its root before its bones are known).
       const hold = sin(T * 0.45) * 0.02 + Math.pow(pulse(T * 0.85 + c.seed * 5), 8) * 0.03;
       if (c.hasBones && !toMouth) {
-        const y = pp[1] + lying * 0.1 * c.tsize, z = pp[2], tilt = lap ? Math.PI : 1.35 * lying;
+        // Work higher on a seated back so the fingers can point up the coat
+        // without folding the wrist back against a descending forearm.
+        const floor = 0.39 * Math.min(1, c.tsize);
+        const y = (grounded ? mix(Math.max(pp[1], floor), pp[1], lying) : pp[1]) + lying * 0.1 * c.tsize;
+        const z = pp[2], tilt = lap ? Math.PI : 1.35 * lying;
         // Match the planned sweep even when the reach solver clips a wrist. Both hands
         // release on site changes, only the comb lifts on the quick return.
         w.hold = lap ? 1 : 1 - smooth(hop / 0.035);
@@ -1185,8 +1263,7 @@ export const CLIPS: Record<string, Clip> = {
         grip(w, 0, lap ? 0.5 : 0.25); grip(w, 1, 0.45 + 0.4 * pull + 0.3 * toMouth);
       }
     } else { reach(w, 0, 0.12, 0.38, 0.4, -1.3, 0, 0.3, 0.35); reach(w, 1, -0.06, 0.36, 0.42, -1.35, 0, -0.3, 0.35); }
-    // The trunk leans a little toward a low or far site; the neck and head do most of it (the arms' elbow pole rides
-    // with the chest: a chest pitched far forward sends the elbows up over the head) and lift for a pick taken to the mouth.
+    // The trunk leans a little toward a low or far site. The neck and head do most of the turn.
     // With an infant on the belly the trunk stays near the nursing posture (the infant hangs from the chest bone).
     const trunk = lap ? 0.3 : 1;
     w.a(B.hips, 0.12 * (lean - 0.5) * trunk).a(B.spine, (0.18 + 0.08 * (lean - 0.5)) * trunk, yaw * 0.2).a(B.chest, (0.15 + 0.08 * (lean - 0.5)) * trunk, yaw * 0.25);
@@ -1203,27 +1280,34 @@ export const CLIPS: Record<string, Clip> = {
     // one arm folded onto its head to present the flank. Seated postures shift every 20–60 s: a slow lean and turn, eased over a second.
     if (c.role === GROOMEE.prone) { lieProne(w, c); w.a(B.head, 0.05 * sin(c.time * 0.31 * ownTempo(c.seed, 41, 0.3) + c.seed * 7), 0.1 * sin(c.time * 0.13 * ownTempo(c.seed, 42, 0.3) + c.seed * 3)); w.set('eyes', 0.85).set('brow', 0.05); return; }
     if (c.role === GROOMEE.side) {
-      const sx = c.seed > 0.5 ? 1 : -1, down = sx > 0;
-      lieSide(w, c, sx, 0.55);
-      // Legs by joint angles, as in lieProne (stylization): under IK the knee of the leg underneath went 0.10 to 0.13
-      // body lengths through the ground (the leg pole rides with the rolled hips), and the body was lifted to stand on it.
-      w.ik(LIMB.legL, 0, 0, 0, 0, 0).ik(LIMB.legR, 0, 0, 0, 0, 0);
-      w.r(down ? B.thighR : B.thighL, -1, 0, sx * 0.15).r(down ? B.shinR : B.shinL, 1.5);
-      w.r(down ? B.thighL : B.thighR, -1.3, 0, -sx * 0.25).r(down ? B.shinL : B.shinR, 1.3);
+      restSide(w, c, 0.55);
       w.set('eyes', 0.8).set('brow', 0.05); return;
     }
-    sitBase(w, c, 0.9, 0.1);
+    const grounded = groundedAdult(c);
+    // Leave the resting forearm room to clear the knee at the deepest lean.
+    sitBase(w, c, 0.9, 0.1, grounded ? 0.17 : 0.15);
+    if (grounded) w.pose.poles = SEAT_POLES;
     w.a(B.head, 0.35).a(B.neck, 0.1);
     { const per = 20 + 40 * c.seed, n = Math.floor(c.pairT / per), u = smooth(((c.pairT / per) % 1) * per / 1.2);
-      const lean = groomeeLean(n - 1, c.seed) + (groomeeLean(n, c.seed) - groomeeLean(n - 1, c.seed)) * u;
+      // Wrap to the fifth posture on entry so a negative remainder cannot over-rotate the spine.
+      const prev = groomeeLean(grounded && n === 0 ? 4 : n - 1, c.seed);
+      const lean = prev + (groomeeLean(n, c.seed) - prev) * u;
       w.a(B.spine, 0, lean, lean * 0.4).a(B.chest, lean * 0.5, lean * 0.6, 0); }
     if (c.role === GROOMEE.present) {
-      // One arm raised and folded, the hand on the back of the head: the flank and underarm are open to the groomer
-      // (stylization, no source). The hand's place is an offset from the seated head bone (about 0.03, 0.58, 0.07) that
-      // grows with the head: an infant's head is up to 1.75 times an adult's for its body (rig.ts computeMorph).
-      // As brought from the prototype the hand was held 0.4 body lengths above the head on a straight arm.
-      const side: 0 | 1 = c.seed > 0.5 ? 1 : 0, sx = side ? -1 : 1, hs = headScale(c.age, c.male);
-      reach(w, side, sx * (0.03 + 0.06 * hs), 0.58 + 0.11 * hs, 0.07 - 0.07 * hs, -2.6, 0, sx * 0.3, 0.2);
+      const side: 0 | 1 = c.seed > 0.5 ? 1 : 0, sx = side ? -1 : 1;
+      if (grounded) {
+        // The skull and the folded arm share the chest's lean. Carry the arm
+        // in that frame so the palm follows the nape through every posture.
+        w.set('look', -1).ik(side, 0, 0, 0, 0, 0);
+        w.r(side ? B.clavR : B.clavL, -0.8, 0, sx * 0.47);
+        w.r(side ? B.uarmR : B.uarmL, -1.012, -sx * 0.645, sx * 1.984);
+        w.r(side ? B.farmR : B.farmL, -2.304, -sx * 0.045, -sx * 0.523);
+        w.r(side ? B.handR : B.handL, -0.2, 0, sx * 0.48);
+      } else {
+        // Younger animals need the reach scaled to their larger head.
+        const hs = headScale(c.age, c.male);
+        reach(w, side, sx * (0.03 + 0.06 * hs), 0.58 + 0.11 * hs, 0.07 - 0.07 * hs, -2.6, 0, sx * 0.3, 0.2);
+      }
       grip(w, side, 0.4);
       w.a(B.chest, 0, 0, -sx * 0.12).a(B.head, 0, 0, -sx * 0.18);
     }

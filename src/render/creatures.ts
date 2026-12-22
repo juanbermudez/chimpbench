@@ -629,7 +629,7 @@ export interface Anim {
   moving: boolean; stillT: number; fastGait: boolean; turnRate: number; climbDy: number; dist: number; strides: number; poseDt: number;
   gs: GaitSolve; lapse: number; locks: ContactLock[]; drop: number; planted: boolean; bank: number;
   inert: Inertia; prevOut: Float32Array; prevCur: Float32Array; outVel: Float32Array; skip: Uint8Array; hold: Float32Array; holdMask: number;
-  callBend: BendHint; callBendActive: boolean;
+  bend: BendHint; bendActive: boolean;
   dbg: { clipSwitches: number; moveToggles: number; replants: number };
   // Attention (secondary.ts): smoothed world look point (critically damped springs), weight, eye offset, blinks.
   attn: Attention; lk: { x: number; v: number }[]; lookW: number; eye: { x: number; v: number }[]; blink: Blink; exert: number;
@@ -1035,7 +1035,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const pctx: PoseCtx = {
     t: 0, time: 0, phase: 0, speedU: 0, freq: 0, seed: 0, stage: 'adult', male: true, age: 20, injury: 0, mood: 'calm', energy: 1,
     vocal: null, hasTarget: false, tx: 0, ty: 0, tz: 0, tdist: 99, tsize: 1, role: 0, inTree: false, wet: 0, stride: 0, lp: 0.6, lapse: 0,
-    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0, groundedGait: ctx.groundedGait,
+    pb: new Float32Array(GROOM_BONES.length * 3), hasBones: false, pairT: 0, side: 1, settle: 0,
   };
   const V = new THREE.Vector3(), V2 = new THREE.Vector3(), Q = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), Q3 = new THREE.Quaternion(), E = new THREE.Euler();
   const TP = new Float32Array(3), TQ4 = new Float32Array(4);
@@ -1061,7 +1061,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       refSpeed: 0, moveSpeed: 0, settle: 0, moving: false, stillT: 0, fastGait: false, turnRate: 0, climbDy: 0, dist: 0, strides: 0, poseDt: 0,
       gs: { f: 0, stride: 0, regime: Regime.natural }, lapse: 0, locks: [createLock(), createLock(), createLock(), createLock()], drop: 0, planted: false, bank: 0,
       inert: createInertia(POSE_SIZE), prevOut: new Float32Array(POSE_SIZE), prevCur: new Float32Array(POSE_SIZE), outVel: new Float32Array(POSE_SIZE), skip: new Uint8Array(POSE_SIZE), hold: new Float32Array(12), holdMask: 0,
-      callBend: createBendHint(), callBendActive: false,
+      bend: createBendHint(), bendActive: false,
       dbg: { clipSwitches: 0, moveToggles: 0, replants: 0 },
       attn: createAttention(), lk: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }], lookW: 0, eye: [{ x: 0, v: 0 }, { x: 0, v: 0 }], blink: createBlink(chimp.id), exert: 0,
       branch: branchFrame(), transfer: createTransfer(), cues: createCues(), headLag: createHeadLag(), poseAge: 0, posed: -1, riding: -1, riderMode: 0, envelope: riderEnvelope(),
@@ -2130,6 +2130,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // Context.
     pctx.t = a.clipT; pctx.time = animClock + hash01(a.id, 13) * 100; pctx.phase = a.phase; pctx.speedU = gait === 'climb' ? a.vel / s : u; pctx.freq = freq;
     pctx.stride = gait ? a.gs.stride : 0; pctx.lapse = a.lapse; pctx.settle = a.settle; pctx.lp = limbPhase(hash01(a.id, 19), a.strides + a.phase);
+    pctx.groundedGait = ctx.groundedGait || (previewAdult && adultMale(c));
     pctx.seed = hash01(a.id, 17); pctx.stage = c.stage; pctx.male = c.sex === 'male'; pctx.age = c.age;
     pctx.injury = c.injury ?? 0; pctx.mood = c.mood ?? 'calm'; pctx.energy = c.energy ?? 1; pctx.vocal = c.vocal && (c.vocalUntil ?? 0) >= world.time ? c.vocal : null;
     pctx.cues = a.cues;
@@ -2291,6 +2292,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const blending = a.inert.t < a.inert.end;
     if (blending && a.holdMask) for (let l = 0; l < 4; l++) if (a.holdMask & (1 << l)) { const o = PI.ik + l * 5; cv[o] = a.hold[l * 3]; cv[o + 1] = a.hold[l * 3 + 1]; cv[o + 2] = a.hold[l * 3 + 2]; }
     a.prevOut.set(ov);
+    // Use the previous bend plane through a change of support or reach.
+    a.bendActive ||= a.out.poles !== a.cur.poles || clip === 'pantHoot' || prevClip === 'pantHoot';
     copyPose(a.out, a.cur);
     if (blending) applyInertia(a.inert, ov, start ? 0 : dtAnim);
     if (overrideFace || frameCut || a.track.jumped) clearCover(a);
@@ -2321,8 +2324,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // Breathing follows exertion: charges, flights and displays raise it for about a minute.
     a.exert = LOCOMOTION_FAST.has(clip) || clip === 'display' || clip === 'attack' || clip === 'charge' ? damp(a.exert, 1, 0.5, dtReal) : a.exert * Math.exp(-dtReal / 60);
     if (a.exert > 0.02 && ov[PI.ground] > 0.5) ov[B.chest * 3] += Math.sin(animClock * (1.7 + 2.8 * a.exert) + pctx.seed * 9) * 0.02 * a.exert;
-    a.callBendActive ||= clip === 'pantHoot' || prevClip === 'pantHoot';
-    const bend = a.callBendActive && a.lastSkinFrame >= 0 && !a.track.jumped && dtReal <= 0.5 ? a.callBend : undefined;
+    const bend = a.bendActive && a.lastSkinFrame >= 0 && !a.track.jumped && dtReal <= 0.5 ? a.bend : undefined;
     // Snapshot the visible skeleton once. Every contact solve below uses this same prior plane.
     chestDriver(driver, a.bodyQ, ov);
     const gain = ATTN_OFF.has(clip) ? 0 : (1 - 0.85 * a.lapse) * (clip === 'wrestle' || clip === 'tickle' ? 0.2 : 1) * clamp(1 + authoredLook, 0, 1);
@@ -2387,7 +2389,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     gripMask = 0;
     solveSupports(a, staleLimbs, bend);
     graspSupports(a, clip === 'climb' || clip === 'clingTrunk' ? bark : -1);
-    if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.callBendActive = false;
+    if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.bendActive = false;
     // Smoothed piloerection and mouth for the shader. After a patrol's release display the coat settles slowly
     // (RELEASE_BRISTLE_TAU) instead of at once; every other animal is unchanged (relBristle stays 0).
     if (releasing(a)) a.relBristle = Math.max(a.relBristle, ov[PI.bristle]);
@@ -2495,7 +2497,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // frame's pose over this frame's, which would freeze the half rise in mid-air or keep it from starting.)
     const hold = !start && a.lastSkinFrame >= 0 && a.carry === 0 && !a.moving && a.chimp.alive && HEARD_HOLD.has(clip) && holding(H, a.slot, a.id, lastElapsed)
       && !committing(a) && !(a.intent > 0.01);
-    if (hold) a.cur.v.set(a.prevCur);
+    if (hold) { a.cur.v.set(a.prevCur); a.cur.poles = a.out.poles; }
     H.held[a.slot] = hold ? 1 : 0;
     return was && !hold;
   }
