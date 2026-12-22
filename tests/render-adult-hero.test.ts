@@ -114,6 +114,30 @@ test('the adult lids expose the iris, close over it and taper into the cheek and
   }
 });
 
+test('adult groom follows the coat and stays short on the scalp', async () => {
+  const scene = await adult(), { parts } = adultHeroParts(scene);
+  const { body, groom } = adultHeroGeometry(scene);
+  const uv = parts.body.geometry.attributes.uv;
+  const roots = new Map<string, number>();
+  for (let i = 0; i < uv.count; i++) roots.set(`${uv.getX(i)},${uv.getY(i)}`, i);
+  const { position, uv1, aRegA } = groom.attributes;
+  const d = new Vector3(), root = new Vector3();
+  let longest = 0;
+  for (let i = 0; i < position.count; i++) {
+    const k = roots.get(`${uv1.getX(i)},${uv1.getY(i)}`);
+    if (k === undefined) {
+      assert.equal(aRegA.getX(i), 1, 'no stray tufts on bare skin');
+      continue;
+    }
+    assert.equal(aRegA.getY(i), body.attributes.aRegC.getY(k), 'card and coat lift together');
+    root.fromBufferAttribute(body.attributes.position, k);
+    const reach = d.fromBufferAttribute(position, i).distanceTo(root);
+    if (root.y > 1.18) longest = Math.max(longest, reach);
+    assert.ok(reach < 0.033, 'no long shoulder spikes');
+  }
+  assert.ok(longest > 0.01 && longest < 0.023, 'short scalp fibres remain above the hairline');
+});
+
 test('out-of-range indices, joints or unnormalised weights reject the whole asset', async () => {
   const scene = await adult();
   const { parts } = adultHeroParts(scene);
