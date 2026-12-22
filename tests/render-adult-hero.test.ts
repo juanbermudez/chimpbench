@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { Mesh, Raycaster, Vector3 } from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { adultHeroGeometry } from '../src/render/creatures/body-hero';
+import { EYE } from '../src/render/creatures/body';
 import { packBody } from '../src/render/webgpu/tsl-chimp';
 import { adultHeroParts, heroGeometryFromScene } from '../src/render/creatures/hero-gltf';
 
@@ -80,6 +82,34 @@ test('adult geometry keeps the corneas in the sockets, both blink deltas and the
     for (let j = 0; j < 4; j++) {
       assert.equal(groom.attributes.aSkinIndex.getComponent(i, j), src.skinIndex.getComponent(i, j));
       assert.equal(groom.attributes.aSkinWeight.getComponent(i, j), Math.fround(src.skinWeight.getComponent(i, j)));
+    }
+  }
+});
+
+test('the adult lids expose the iris, close over it and taper into the cheek and brow', async () => {
+  const { body } = adultHeroGeometry(await adult());
+  const mesh = new Mesh(body), { position, aRegC } = body.attributes;
+  const [x, y, z] = EYE.c;
+  const front = (side: number, dx: number, dy: number) => {
+    const ray = new Raycaster(new Vector3(side * (x + dx), y + dy, 0.2), new Vector3(0, 0, -1));
+    const hit = ray.intersectObject(mesh)[0];
+    return { part: -aRegC.getW(hit.face!.a), depth: hit.point.z - z };
+  };
+  const bind = position.clone();
+  for (const blink of [0, 0.5, 1]) {
+    for (let i = 0; i < position.count; i++) {
+      if (aRegC.getW(i) !== -2) continue;
+      for (let k = 0; k < 3; k++) position.setComponent(i, k, bind.getComponent(i, k) + blink * aRegC.getComponent(i, k));
+    }
+    for (const side of [-1, 1]) {
+      for (const dy of [-0.013, 0.013]) {
+        const outer = front(side, 0.014, dy);
+        assert.ok(outer.part === 2 && outer.depth < EYE.r, 'outer lids must recede behind the cornea');
+      }
+      assert.equal(front(side, 0, 0.004).part, blink === 0 ? 3 : 2);
+      for (const dx of [-0.006, 0, 0.006]) {
+        assert.equal(front(side, dx, -0.001).part, blink === 1 ? 2 : 3);
+      }
     }
   }
 });
