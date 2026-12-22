@@ -573,11 +573,13 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   }));
   const v = positions(mesh,u,history,o,shadow), sweep = sweepDescriptor(mesh.geometry);
   surfaceSources.set(m,src);
-  const leaf = kibale?.leaves && src.map && kibaleLeaf(kibale.leaves,mesh.geometry,o,v.localCenter);
+  // A crown card carries a whole shoot. The scanned atlas cells describe
+  // individual leaves and belong on the understory blades and litter.
+  const crownCard = o.wind === 'crown' && !!src.map;
+  const leaf = crownCard ? undefined : kibale?.leaves && src.map && kibaleLeaf(kibale.leaves,mesh.geometry,o,v.localCenter);
   // Median of GL's four alpha-to-coverage thresholds (k-phase)/4.
   // Use the full phase range for a single-sample shadow caster.
-  const crownCard = o.wind === 'crown' && !!src.map;
-  const phase = crownCard && !leaf ? varying(attribute('normal','vec3').dot(vec3(2.3,5.1,7.7))
+  const phase = crownCard ? varying(attribute('normal','vec3').dot(vec3(2.3,5.1,7.7))
     .add(v.localCenter.dot(vec3(.37,.57,.81))).fract()).setInterpolation('flat') : null;
   m.positionNode = v.position;
   if (shadow) {
