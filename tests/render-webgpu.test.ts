@@ -697,7 +697,7 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   await preset('smooth');
   await settle(60);
   await covered('field Smooth, through the change and settled');
-  assert.equal(await pan(1600, 3200, [1600, 3200]), before, 'and in Smooth');
+  assert.equal(await pan(1600, 3200, [1600, 3200]), before + (stub ? 0 : 1), 'in Smooth, at this size, the real window on screen leaves first');
   const after = await covered('field Smooth, through a window swap and settled');
   // The stand-in charges the persistent kit to its first window. Subsequent
   // releases must add nothing. E1 claims the kit separately from the start.
@@ -847,6 +847,10 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
     }, preset);
     const [cap, scene] = preset === 'high' ? [304_087_040, 1920 * 1200 * 20] : [184_549_376, 1440 * 900 * 20];
     await page.waitForFunction(`${handle}?.ledger?.capBytes === ${cap} && ${handle}.ledger.rows().get("scene") === ${scene} && ${handle}.ledger.used() <= ${cap}`);
+    // A tier brings its own detail of the scans. The moves below are timed once those are back on the meshes.
+    await page.waitForFunction(`['ground', 'wood', 'leaves'].every(kind => ${handle}.kibale()?.[kind]?.scan)`);
+    const from: number = await page.evaluate(() => (document.querySelector('#viewport canvas') as unknown as { __env: { frames(): number } }).__env.frames());
+    await page.waitForFunction(`${handle}.frames() >= ${from + 60}`);
   };
   await page.keyboard.press('r');
   await page.waitForFunction(handle + '?.rig?.mode === "rts" && !' + handle + '.rig.blending');
@@ -921,10 +925,12 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
   const high = await pan([[3950, 0], [3950, 3950], [3200, 1600]]);
   committed('high', high, [[3850, 0], [3850, 3850], [3200, 1600]]);
   assert.deepEqual(high.map(move => move.vacated), [0, 0, 0], 'two windows fit beside each other in High');
+  // Smooth: at this size two windows do not fit in 176 MiB. The one on screen leaves first, the last picture stays up meanwhile,
+  // and the swap still commits.
   await tier('smooth');
   const smooth = await pan([[1600, 3200]]);
   committed('smooth', smooth, [[1600, 3200]]);
-  assert.deepEqual(smooth.map(move => move.vacated), [0], 'and in Smooth');
+  assert.deepEqual(smooth.map(move => move.vacated), [1]);
   await page.evaluate(() => document.querySelector<Viewport>('#viewport canvas')!.__env.device.destroy());
   await page.waitForFunction(handle + '?.renderer?.isWebGLRenderer && ' + drawn);
   const free = await page.evaluate(() => {
