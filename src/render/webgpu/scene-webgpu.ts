@@ -325,10 +325,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
      * close-up model arrive later, and the shells move to a finer level's buffers when one does.
      */
     function bindActors() {
-      const set = chimpSet();
+      const set = chimpSet(), dressed = !!actors.getObjectByName('chimps-coat-near');
       for (const node of actors.children) {
         const name = node.name;
-        const material = name.startsWith('chimps-lod') ? set.body : name.startsWith('chimps-coat') ? coatSet() : name.startsWith('chimps-shells') ? set.shell : name === 'chimps-shadow' ? set.shadow
+        const material = name.startsWith('chimps-lod') ? (dressed && (name === 'chimps-lod0' || name === 'chimps-lod3') ? set.under : set.body) : name.startsWith('chimps-coat') ? coatSet() : name.startsWith('chimps-shells') ? set.shell : name === 'chimps-shadow' ? set.shadow
           : name === 'chimps-xray' ? set.xrayFill : name === 'chimps-xray-outline' ? set.xrayLine : null;
         if (!material) continue;
         const mesh = node as T.InstancedMesh;

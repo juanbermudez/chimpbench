@@ -101,8 +101,8 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   // Colour: the animal's own, a little different in every strand, browner where the sun has bleached the tips.
   let clump = chimpNoise(bind * vec3f(34.0, 13.0, 34.0));
   let vary = mix(0.60 + 0.80 * three, 0.55 + 0.9 * one, seen);
-  var tone = p0.rgb * (0.78 + 0.44 * clump);
-  tone = mix(tone, dot(tone, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.08, 0.99, 0.90), 0.45);
+  var tone = p0.rgb * (0.62 + 0.40 * clump);
+  tone = mix(tone, dot(tone, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.03, 0.99, 0.96), 0.60);
   tone = mix(tone, tone * vec3f(1.60, 1.25, 0.95), 0.45 * u * u * two);
   // Graying goes strand by strand, on the back, the rump and the chin first.
   let gray = clamp(p0.a * clamp(skin.y * 0.7 + 0.25, 0.0, 1.0) * (0.55 + 0.9 * clump), 0.0, 0.85);
@@ -166,7 +166,7 @@ fn coatShade(n: vec3f, geometric: vec3f, view: vec3f, keyDir: vec3f, keyLight: v
   let behind = pow(clamp(dot(-view, keyDir), 0.0, 1.0), 4.0) * s.tip;
   let through = key * behind * tint * (0.010 + 0.55 * dot(s.albedo, vec3f(0.3333)));
   // The sky, mirrored around the strand: brightest where the strand lies across the view.
-  let fresnel = 0.022 + 0.16 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 4.0);
+  let fresnel = 0.016 + 0.14 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 4.0);
   let sheen = mirror * fresnel * mix(0.30, 1.0, sinV) * (0.55 + 0.75 * s.seed) * s.open * occlusion.z * mix(0.62, 1.05, s.wet);
 
   // The terms the body is lit with besides (tsl-chimp.ts), so skin and coat sit in the same light.
@@ -177,7 +177,7 @@ fn coatShade(n: vec3f, geometric: vec3f, view: vec3f, keyDir: vec3f, keyLight: v
   var color = direct + around + glint + through + sheen;
   color += s.albedo * fill * mix(0.35, 1.0, clamp(dot(geometric, view), 0.0, 1.0)) * s.open * dim * shade * (1.0 - 0.5 * s.wet);
   let skyLum = max(0.001, dot(skyLight, vec3f(0.3, 0.59, 0.11)));
-  let scatter = mix(s.albedo, 0.16 * sqrt(max(s.albedo, vec3f(0.0))), 0.45);
+  let scatter = mix(s.albedo, 0.10 * sqrt(max(s.albedo, vec3f(0.0))), 0.22);
   color += scatter * skyLight * min(1.0, 0.55 / skyLum) * (0.32 + 0.68 * opening) * skyBounce * shade * dim * mix(0.45, 1.0, s.open);
   color += rim * s.albedo * opening * shade * dim;
   return color * exposure;

@@ -638,7 +638,7 @@ const studioLight = {
   reflection: (_direction, roughness) => vec3(.28,.30,.32).mul(roughness.oneMinus()),
   air: () => vec4(0),
 } satisfies LightBridge;
-const studioMaterial = gpu && createChimpStill(gpu.rows, studioLight, gpu.look);
+const studioMaterial = gpu && createChimpStill(gpu.rows, studioLight, gpu.look, true);
 const studioCoat = gpu && createCoatMaterial(gpu.rows, null, studioLight, gpu.look);
 if (studio) new ResizeObserver(() => {
   renderer.setSize(stage.clientWidth, stage.clientHeight);

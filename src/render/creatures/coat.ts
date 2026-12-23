@@ -141,7 +141,7 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const fur = 1 - Math.max(aRegA.getX(u), aRegA.getX(v), aRegA.getX(w));
     const beard = centre.z > 0.07 ? Math.min(aRegC.getZ(u), aRegC.getZ(v), aRegC.getZ(w)) : 0;
     readLimbs(u);
-    const sparse = 1 - 0.55 * smoothstep(centre.z, 0.03, 0.08) * bell(centre.y, 0.62, 0.98, 0.04) * (1 - smoothstep(Math.abs(centre.x), 0.085, 0.125));
+    const sparse = 1 - 0.35 * smoothstep(centre.z, 0.03, 0.08) * bell(centre.y, 0.62, 0.98, 0.04) * (1 - smoothstep(Math.abs(centre.x), 0.085, 0.125));
     const cover = Math.max(smoothstep(fur, 0.25, 0.6) * sparse, 0.5 * smoothstep(beard, 0.2, 0.6));
     if (!(area > 0) || cover <= 0) continue;
     // The head is looked at closest and its hair is short and fine: it takes twice its share.

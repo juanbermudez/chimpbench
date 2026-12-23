@@ -1887,7 +1887,11 @@ export const CLIPS: Record<string, Clip> = {
     reach(w, 1, rx, ry, rz, rh, 0, 0, rl); grip(w, 1, gr);
     w.a(B.spine, 0.05 * lean).a(B.chest, 0.1 * lean, turn, 0).a(B.head, -0.1 + 0.25 * lean - 0.12 * up, headTurn, 0);
   },
-  sleep(w, c) { lieSide(w, c, c.seed > 0.5 ? 1 : -1, 1.1); w.set('eyes', 1); w.set('ground', 0); w.root(0, 0.15, 0); },
+  sleep(w, c) {
+    // (Up close with the legs stacked, as at rest: with both ankles planted the lower knee went through the nest.)
+    if (c.groundedGait) restSide(w, c, 1.1); else { lieSide(w, c, c.seed > 0.5 ? 1 : -1, 1.1); w.root(0, 0.15, 0); }
+    w.set('eyes', 1).set('ground', 0);
+  },
   dead(w, c) { lieSide(w, c, c.seed > 0.5 ? 1 : -1, 0.2, 1); w.set('eyes', 0.75); w.face(0.2); },
   carryVentral(w, c) {
     // Infant clinging to the mother's belly: face turned against her chest, arms up around her

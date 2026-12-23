@@ -1293,7 +1293,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         break;
       case 'reconcile': case 'console':
         if (!PASSIVE.has(b.act) && b.act !== 'submit' && b.act !== 'reconcile' && b.act !== 'console') return;
-        kind = 'embrace'; sep = ctx.groundedGait ? 0.3 : 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
+        kind = 'embrace'; sep = 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
         break;
       case 'beg':
         kind = 'beg'; sep = 0.42; clipB = (bc.carryingMeat ?? 0) > 0 || b.act === 'share' ? 'share' : null; bHeading = Math.PI;

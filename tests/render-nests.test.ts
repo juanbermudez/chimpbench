@@ -45,6 +45,12 @@ test('a nest listed while its tree has no crown follows the crown once the envir
   nests.spotFor(tree.id, sleeper.nest.position as [number, number, number], sleeper.id, body);
   assert.ok(Math.abs(m[13] - body.y) < 1e-6);
 
+  // While the simulation is paused its clock stands still, and the camera still moves: the nest follows in drawn time.
+  crown = 14;
+  for (let f = 0; f < 32; f++) nests.update(world, frame(1.2), 1 / 60);
+  nests.spotFor(tree.id, sleeper.nest.position as [number, number, number], sleeper.id, body);
+  assert.ok(Math.abs(m[13] - body.y) < 1e-6, `paused, the nest is under its sleeper (${m[13]} against ${body.y})`);
+
   // A nest that was being built is found again in the same way (build() lists it at the builder's own place).
   const builder = { id: 9, action: 'nest', nest: null as null | { treeId: number; position: number[] } };
   (world.chimps as unknown as typeof builder[]).push(builder);

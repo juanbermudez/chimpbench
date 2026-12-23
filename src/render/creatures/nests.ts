@@ -121,7 +121,7 @@ export function createNests(parent: THREE.Object3D, ctx: CreatureContext) {
   const anchor = new THREE.Vector3();
   const M = new THREE.Matrix4(), P = new THREE.Vector3(), Q = new THREE.Quaternion(), S = new THREE.Vector3(), E = new THREE.Euler();
   const fresh = new THREE.Color('#ffffff'), old = new THREE.Color('#9a7f63'), tint = new THREE.Color();
-  let rebuildAt = -1;
+  let rebuildAt = -Infinity, sinceRebuild = 0;
 
   /** Rendered nest location for a sim nest (crown of its tree, offset toward the nest's side). */
   function spotFor(treeId: number, pos: Vec3, key: number, out: THREE.Vector3): boolean {
@@ -169,8 +169,11 @@ export function createNests(parent: THREE.Object3D, ctx: CreatureContext) {
       }
       if (c.action === 'nest') n.lastUsed = world.time;
     }
-    if (frame.elapsed - rebuildAt < 0.5 && rebuildAt >= 0) return;
-    rebuildAt = frame.elapsed;
+    // By drawn time as well as the scene's clock: that one stands still while the simulation is paused, and the camera
+    // can still fly to other trees. Their nests stayed 1 to 3 m from the sleepers, who are placed every frame.
+    sinceRebuild += dt;
+    if (sinceRebuild < 0.5 && Math.abs(frame.elapsed - rebuildAt) < 0.5) return;
+    rebuildAt = frame.elapsed; sinceRebuild = 0;
     let i = 0;
     for (const n of nests.values()) {
       const age = world.time - n.lastUsed;
@@ -194,7 +197,6 @@ export function createNests(parent: THREE.Object3D, ctx: CreatureContext) {
     mesh.count = i;
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    void dt;
   }
   /**
    * Stage W9 (the nest grows as it is built; a stylization of the few minutes a nest takes [H, the simulation's

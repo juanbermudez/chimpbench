@@ -41,6 +41,8 @@ export interface XrayLook {
 }
 export interface ChimpMaterials {
   readonly body: T.NodeMaterial;
+  /** The body beneath a coat of locks. */
+  readonly under: T.NodeMaterial;
   readonly shell: T.NodeMaterial;
   readonly shadow: T.NodeMaterial;
   readonly xrayFill: T.NodeMaterial;
@@ -280,7 +282,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   var furCol = p0.rgb * mix(0.7 + 0.5 * strandV, 0.60 + 1.05 * strandV, head) * (0.82 + 0.36 * clump);
   // Ventral chest and belly: sparse hair over dark skin, not a furred sheen.
   let vent = smoothstep(0.035, 0.085, bind.z) * smoothstep(0.6, 0.68, bind.y) * (1.0 - smoothstep(0.96, 1.02, bind.y)) * (1.0 - smoothstep(0.085, 0.125, abs(bind.x)));
-  furCol = mix(furCol, mix(p1.rgb * 0.5, p0.rgb * 0.9, 0.35 + 0.35 * strandV), vent * 0.85);
+  furCol = mix(furCol, mix(p1.rgb * 0.5, p0.rgb * 0.9, 0.55 + 0.35 * strandV), vent * 0.85);
   // Keep the individual coat value and strand detail; pull red and blue extremes toward umber.
   furCol = mix(furCol, dot(furCol, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.14, 0.98, 0.78), 0.46);
   // Graying: soft grizzled patches, strongest on the lower back, thighs and chin.
@@ -610,7 +612,7 @@ fn chimpDFG(nv: f32, roughness: f32) -> vec2f {
 function shadeFn(shell: boolean) {
   return wgslFn(/* wgsl */`
 fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: vec3f, keyLight: vec3f, occlusion: vec4f, irradiance: vec3f, skyLight: vec3f,
-    reflection: vec3f, fill: vec3f, rim: vec3f, skyBounce: f32, exposure: f32, wetAll: f32) -> vec4f {
+    reflection: vec3f, fill: vec3f, rim: vec3f, skyBounce: f32, exposure: f32, wetAll: f32, under: f32) -> vec4f {
   let s = chimp;
   let n = surface.xyz;
   let albedo = s.albedo;
@@ -639,7 +641,8 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
   let specTint = mix(s.coat * 6.0 + vec3f(0.1), vec3f(1.0), clamp(s.skin + s.wet * 0.5, 0.0, 1.0));
   directSpecular *= specK * specTint * (1.0 - s.eye);
   specK *= 1.0 - s.eye + s.cornea;
-  indirectSpecular *= specK * specTint * (1.0 - 0.25 * wetAll * (1.0 - s.eye));
+  // (The brow and lids shade the eye from most of the sky; mirrored whole, it washed an amber iris out to grey.)
+  indirectSpecular *= specK * specTint * (1.0 - 0.25 * wetAll * (1.0 - s.eye)) * (1.0 - 0.72 * s.eye);
   var color = directDiffuse + indirectDiffuse + directSpecular + indirectSpecular;
 
   // Hair: Kajiya-Kay with two shifted lobes, a sharp white one toward the tip and a broad pigment-tinted one toward
@@ -666,7 +669,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
   // flashes, keeping the sky's chromaticity.
   let skyLum = max(0.001, dot(skyLight, vec3f(0.3, 0.59, 0.11)));
   let unlit = 1.0 - smoothstep(0.05, 0.7, dot(directDiffuse, vec3f(0.3, 0.59, 0.11)) / max(s.lum, 0.01));
-  let scatter = mix(albedo, 0.16 * sqrt(max(albedo, vec3f(0.0))), 0.55 * s.fur);
+  let scatter = mix(albedo, 0.10 * sqrt(max(albedo, vec3f(0.0))), 0.35 * s.fur);
   color += scatter * skyLight * min(1.0, 0.55 / skyLum) * (0.32 + 0.68 * opening) * skyBounce * unlit * dimK * (1.0 - s.eye);
   // A wet coat holds a thin film sheen of the overcast sky on the planes that face up and at grazing angles.
   let film = s.wet * (1.0 - s.eye) * smoothstep(-0.1, 0.8, n.y) * (0.15 + 0.85 * pow(1.0 - nv, 3.0));
@@ -694,6 +697,8 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
   let forwardScatter = back * s.guardTip * mix(0.28, 0.11, s.wet) * dimK;
   color += min(key * s.coat * forwardScatter, vec3f(0.025));
 ${shell ? `  color *= mix(0.85, 0.6, s.shell); // tips sit in their neighbours' shadow` : ''}
+  // Under a coat of locks (tsl-coat.ts) this is the bottom of the fur: the darkest part, not a second coat showing through.
+  color *= 1.0 - 0.62 * under * s.fur * (1.0 - 0.35 * s.vent);
   return vec4f(color * exposure, s.reactive);
 }`, [SURFACE, BRDF]);
 }
@@ -729,7 +734,7 @@ function skinned(rows: T.Texture) {
 }
 
 /** `previous` null: a still, for a target that keeps no motion (the portrait). The vertex stage then skins once. */
-function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge, look: ChimpLook, shell: boolean, smooth: boolean) {
+function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge, look: ChimpLook, shell: boolean, smooth: boolean, under = false) {
   const m = new T.NodeMaterial();
   m.name = shell ? 'chimp-shell' : previous ? 'chimp-body' : 'chimp-still';
   m.fog = false; // the bridge's air() below is the only fog
@@ -788,7 +793,7 @@ function shaded(rows: T.Texture, previous: T.Texture | null, light: LightBridge,
     const mirror = light.reflection(view.negate().reflect(surface.xyz), surface.w);
     return shadeFn(shell)(surface, view, light.keyDir, key, light.occlusion(), toward, sky, mirror,
       reference('value', 'color', look.uFill), reference('value', 'color', look.uRim),
-      reference('value', 'float', look.uSkyBounce), reference('value', 'float', look.uExposure), wet);
+      reference('value', 'float', look.uSkyBounce), reference('value', 'float', look.uExposure), wet, float(under ? 1 : 0));
   })() as unknown as V4).toVar();
   const air = light.air(positionWorld);
   m.outputNode = vec4(lit.rgb.mul(air.a.oneMinus()).add(air.rgb), 1);
@@ -853,14 +858,14 @@ function silhouette(rows: T.Texture, look: XrayLook, outline: boolean) {
  * the tier that takes one irradiance sample per fragment instead of two.
  */
 export function createChimpMaterials(rows: T.Texture, previous: T.Texture, light: LightBridge, look: ChimpLook, xray: XrayLook, smooth = false): ChimpMaterials {
-  const body = shaded(rows, previous, light, look, false, smooth), shell = shaded(rows, previous, light, look, true, smooth);
+  const body = shaded(rows, previous, light, look, false, smooth), under = shaded(rows, previous, light, look, false, smooth, true), shell = shaded(rows, previous, light, look, true, smooth);
   const shadow = caster(rows), xrayFill = silhouette(rows, xray, false), xrayLine = silhouette(rows, xray, true);
-  return { body, shell, shadow, xrayFill, xrayLine, dispose() { for (const m of [body, shell, shadow, xrayFill, xrayLine]) m.dispose(); } };
+  return { body, under, shell, shadow, xrayFill, xrayLine, dispose() { for (const m of [body, under, shell, shadow, xrayFill, xrayLine]) m.dispose(); } };
 }
 
-/** The body as a still: the same surface with no motion output, for the UI's picture (webgpu-portrait.ts). */
-export function createChimpStill(rows: T.Texture, light: LightBridge, look: ChimpLook): T.NodeMaterial {
-  return shaded(rows, null, light, look, false, false);
+/** The body as a still: the same surface with no motion output, for the UI's picture (webgpu-portrait.ts). `under`: with a coat over it. */
+export function createChimpStill(rows: T.Texture, light: LightBridge, look: ChimpLook, under = false): T.NodeMaterial {
+  return shaded(rows, null, light, look, false, false, under);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
