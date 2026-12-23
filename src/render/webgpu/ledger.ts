@@ -23,8 +23,13 @@ import { historyBytes, previousZBytes } from './traa';
 
 export type LedgerOwner = 'core' | 'char' | 'env';
 
-/** Peak GPU bytes per shipping tier: 210 MiB in High, 140 MiB in Smooth. */
-export const LEDGER_CAP = { high: 220_200_960, smooth: 146_800_640 } as const;
+/**
+ * Peak GPU bytes per shipping tier: 290 MiB in High, 176 MiB in Smooth. The tiers had 210 and 140 MiB before the
+ * scanned forest pack, which is 76 MiB of block compressed textures in High and 19 MiB at half detail in Smooth.
+ * Measured on the field map at 1440 x 900, device ratio 2: 264 MiB in High, with room for the next field window beside
+ * the one on screen, and 160 MiB in Smooth.
+ */
+export const LEDGER_CAP = { high: 304_087_040, smooth: 184_549_376 } as const;
 
 export interface GpuLedger {
   readonly capBytes: number;

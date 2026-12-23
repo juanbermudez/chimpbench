@@ -36,6 +36,7 @@ export interface AssetIO {
   /** Hands a value to the GPU now. Geometry uploads on its first draw instead. */
   upload(kind: AssetKind, value: unknown): void;
   discard(kind: AssetKind, value: unknown): void;
+  dispose?(): void;
 }
 
 export interface AssetManagerOptions {
@@ -130,6 +131,8 @@ interface Rec extends AssetHandle<unknown> {
   entry: AssetEntry | null;
   singleLayer?: Compression;
   wanted: boolean; priority: number;
+  /** Largest stored levels left out (setDetail). */
+  skip: number;
   /** Changes whenever the current request ends (release, failure, a new source): a job holding an old token is stale. */
   token: number;
   tries: number; onFallback: boolean;
@@ -174,7 +177,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
   function rec(id: string): Rec {
     let r = recs.get(id);
     if (!r) {
-      r = { id, state: 'idle', value: null, generation: 0, entry: entries.get(id) ?? null, wanted: false, priority: 0, token: 0,
+      r = { id, state: 'idle', value: null, generation: 0, entry: entries.get(id) ?? null, wanted: false, priority: 0, skip: 0, token: 0,
         tries: 0, onFallback: false, kind: 'bin', gpuBytes: 0, buffer: null, ready: new Set(), failed: new Set(), reason: '' };
       recs.set(id, r);
     }
@@ -234,6 +237,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     io.decode(kind, bytes, r.entry!, imageColorSpace(r.entry!, lookup)).then(value => {
       decoding = false;
       if (!current(r, token, at)) { stats.dropped++; io.discard(kind, value); return; }
+      if (r.skip && kind === 'ktx2') skipLevels(value as THREE.CompressedTexture, r.skip);
       decoded.push({ rec: r, token, kind, value, bytes: io.gpuBytes(kind, value), heldUsed: -1, heldCap: 0 });
     }, error => {
       decoding = false;
@@ -400,6 +404,23 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
     if (r.state === 'idle') r.state = 'queued';
     if (fresh && r.entry?.array) touch(r.entry.array.name);
   }
+  function release(id: string) {
+    const r = recs.get(id);
+    if (!r || !r.wanted) return;
+    r.wanted = false; r.token++; r.priority = 0; r.tries = 0; r.onFallback = false; r.buffer = null; r.singleLayer = undefined;
+    const layer = r.entry?.array;
+    if (r.state === 'ready') {
+      const value = r.value;
+      r.value = null; r.generation++; r.state = 'idle';
+      if (!layer) { stats.residentBytes -= r.gpuBytes; ledger?.release(ledgerName(id)); }
+      r.gpuBytes = 0;
+      io.discard(r.kind, value);
+    }
+    if (r.state === 'failed') stats.failed--;
+    r.state = 'idle'; r.reason = '';
+    // The next pump rebuilds the array from the layers still wanted, if they are a whole array; else it keeps its texture.
+    if (layer) touch(layer.name);
+  }
 
   return {
     ktx2, meshopt: MeshoptDecoder,
@@ -495,22 +516,17 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
         if (sent > 0) { slice += sent; uploaded = true; }
       }
     },
-    release(id) {
-      const r = recs.get(id);
-      if (!r || !r.wanted) return;
-      r.wanted = false; r.token++; r.priority = 0; r.tries = 0; r.onFallback = false; r.buffer = null; r.singleLayer = undefined;
-      const layer = r.entry?.array;
-      if (r.state === 'ready') {
-        const value = r.value;
-        r.value = null; r.generation++; r.state = 'idle';
-        if (!layer) { stats.residentBytes -= r.gpuBytes; ledger?.release(ledgerName(id)); }
-        r.gpuBytes = 0;
-        io.discard(r.kind, value);
-      }
-      if (r.state === 'failed') stats.failed--;
-      r.state = 'idle'; r.reason = '';
-      // The next pump rebuilds the array from the layers still wanted, if they are a whole array; else it keeps its texture.
-      if (layer) touch(layer.name);
+    release,
+    setDetail(id, skip) {
+      const r = rec(id);
+      if (disposed || r.skip === skip) return;
+      r.skip = skip;
+      // Not decoded yet: the new detail applies when it is.
+      if (!r.wanted || r.state === 'queued' || r.state === 'failed') return;
+      const { priority, singleLayer } = r;
+      release(id);
+      r.singleLayer = singleLayer;
+      want(r, priority);
     },
     stats(): AssetStats {
       let pending = 0;
@@ -544,6 +560,7 @@ export function createArtAssetManager(renderer: unknown, urls: Readonly<Record<s
       stats.residentBytes = 0;
       manifestWaiters.clear();
       ktx2.dispose();
+      io.dispose?.();
     },
   };
 }
@@ -553,6 +570,13 @@ function parseJson(bytes: ArrayBuffer): unknown {
 }
 
 type Mip = { data: Uint8Array; width: number; height: number };
+/** Drops the `skip` largest levels of a compressed texture before it is uploaded. The smallest level always stays. */
+export function skipLevels(t: THREE.CompressedTexture, skip: number) {
+  const levels = t.mipmaps as unknown as Mip[];
+  if (!isCompressed(t) || !levels?.length) return;
+  levels.splice(0, Math.min(skip, levels.length - 1));
+  Object.assign(t.image as { width: number; height: number }, { width: levels[0].width, height: levels[0].height });
+}
 type Layers = readonly (THREE.Texture | null | undefined)[];
 const isCompressed = (t: THREE.Texture) => (t as THREE.CompressedTexture).isCompressedTexture === true;
 /** The levels a layer brings: every stored level of a compressed texture, the one image of a plain one. */
@@ -669,15 +693,30 @@ export function gpuBytesOf(kind: AssetKind, value: unknown, webgpu = false): num
 
 type RendererLike = { isWebGPURenderer?: boolean; initTexture?(texture: THREE.Texture): void };
 function browserIO(renderer: unknown, ktx2: KTX2Loader): AssetIO {
-  let gltf: GLTFLoader | null = null, detected = false;
+  let gltf: GLTFLoader | null = null, detected = false, half: KTX2Loader | null = null;
   function detect() {
     if (detected) return;
     detected = true;
     // Reads the renderer's compression support. A WebGPU renderer must have finished init() by now.
     ktx2.detectSupport(renderer as THREE.WebGLRenderer);
   }
+  /**
+   * The loader for opaque ETC1S colour. A desktop card has no ETC2, and three then unpacks ETC1S to BC7, twice the
+   * memory for nothing the file has. A second transcoder without BC7 gives BC1, the same 4 bits per texel as ETC2.
+   */
+  function opaque(): KTX2Loader {
+    const config = (ktx2 as unknown as { workerConfig: Record<string, boolean> }).workerConfig;
+    // three asks WebGPU for a feature named s3tc, which it does not have: BC there is one feature with BC1 in it.
+    if (!(renderer as RendererLike).isWebGPURenderer || config.etc2Supported || !config.bptcSupported) return ktx2;
+    if (!half) {
+      half = new KTX2Loader(new THREE.LoadingManager()).setWorkerLimit(1);
+      Object.assign(half, { workerConfig: { ...config, bptcSupported: false, dxtSupported: true } });
+    }
+    return half;
+  }
   return {
     now: () => performance.now(),
+    dispose() { half?.dispose(); },
     async load(url) {
       const response = await fetch(url);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -693,7 +732,8 @@ function browserIO(renderer: unknown, ktx2: KTX2Loader): AssetIO {
       }
       if (kind === 'ktx2') {
         detect();
-        return new Promise((resolve, reject) => ktx2.parse(bytes, resolve, reject));
+        const loader = entry.meta?.codec === 'etc1s' && entry.meta.channels === 'C' ? opaque() : ktx2;
+        return new Promise((resolve, reject) => loader.parse(bytes, resolve, reject));
       }
       const bitmap = await createImageBitmap(new Blob([bytes]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
       if (entry.array) {

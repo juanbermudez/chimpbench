@@ -24,7 +24,7 @@ import type { Quality } from '../../types';
 import { zoomFromFrameHeight } from '../../audio/mix';
 import { perfEnd, perfNow } from '../../perf';
 import { createDefaultAssets, requestArray, requestSingleLayerTexture, type Compression } from '../assets';
-import { createForestMaterials } from './forest-materials';
+import { FOREST_TEXTURES, createForestMaterials } from './forest-materials';
 import { createKibaleMaterials } from './kibale-materials';
 import { requestCrown192 } from '../env/canopy-composition';
 import { createCreatures, type CreatureFrame } from '../creatures';
@@ -149,7 +149,14 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     );
     // ?forest=0: the surfaces and plants from before the 2K scan pack.
     const useForest = useKibale && flags.get('forest') !== '0';
-    const kibale = useForest ? createForestMaterials(id => requestArray(assets, compression, id, 20), olderScans)
+    // Asked for on the first frame, when the device is known. With neither BC nor ETC2 the colour would unpack to
+    // plain RGBA, eight times its size, so such a device keeps the older set.
+    const forestArray = (id: string) => {
+      let handle: ReturnType<typeof requestArray> | undefined;
+      const read = () => compression.bc || compression.etc2 ? handle ??= requestArray(assets, compression, id, 20) : null;
+      return { get state() { return read()?.state ?? 'failed'; }, get value() { return read()?.value ?? null; } };
+    };
+    const kibale = useForest ? createForestMaterials(forestArray, olderScans)
       : useKibale ? olderScans() : undefined;
     const plants = useForest ? assets.request<ArrayBuffer>('forest/plants', 18) : undefined;
     const noise = owner.own(createNoiseTexture(world.seed + 3));
@@ -424,6 +431,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         shadowSize = 0;
       }
     }
+    /** The scan pack at the tier's detail. What it held at the other one leaves the GPU; the surfaces wait plain meanwhile. */
+    function fitForest() { if (useForest) for (const id of FOREST_TEXTURES) assets.setDetail(id, smooth ? 1 : 0); }
     /**
      * Brings the targets to the current sizes. False: what they replace is still counted, draw again next frame.
      * Throws when the picture does not fit with nothing left to wait for; the scene then falls back to WebGL2.
@@ -440,9 +449,11 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // have retired. No Smooth allocation or draw may precede that fence.
         vacateTargets();
         real?.retireHigh();
+        fitForest();
         if (ledger.pending() > 0) return false;
       }
       ledger.setCap(cap);
+      fitForest();
       // The environment goes first: on the way down what it held for the higher tier leaves before anything is sized.
       const envReady = real ? real.setTier(smooth) : stub?.setTier?.(smooth) ?? true;
       if (w !== sceneW || h !== sceneH || sceneHeld) {

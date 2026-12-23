@@ -7,6 +7,8 @@ import type { ArrayMap, ArrayPair, KibaleMaterialSet } from './kibale-materials'
 import type { F, V2, V3 } from './tsl-env';
 
 export const SPRAY_LAYER = 6, LITTER_LAYER = 7;
+/** The pack's textures, which Smooth takes at half detail. */
+export const FOREST_TEXTURES = ['ground_2k_c', 'ground_1k_nhr', 'wood_2k_c', 'wood_1k_nhr', 'foliage_2k_c', 'foliage_1k_nta'].map(name => `forest/${name}`);
 type Request = (id: string) => Pick<AssetHandle<ArrayMap>, 'value' | 'state'>;
 
 /**

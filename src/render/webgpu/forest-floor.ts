@@ -245,7 +245,7 @@ export function createForestFloor(file: ArrayBuffer, seed: number, bind: (mesh: 
   const nestShape = nestLeaves();
   weigh(nestShape);
   const nestBatch = batch(nestShape, NESTS, 'nest-leaves', false, nestSrc), M = new T.Matrix4(), P = new T.Vector3(), Q = new T.Quaternion(), S = new T.Vector3(), C = new T.Color();
-  let nestVersion = -1, nestX = Infinity, nestZ = Infinity;
+  let dressed: T.InstancedMesh | undefined, nestVersion = -1, nestX = Infinity, nestZ = Infinity;
   const publish = (b: Batch) => {
     b.mesh.visible = b.count > 0;
     b.geometry.instanceCount = b.count;
@@ -256,6 +256,7 @@ export function createForestFloor(file: ArrayBuffer, seed: number, bind: (mesh: 
     const start = nests.geometry.userData.leafStart as number | undefined;
     if (start === undefined) return;
     if (nests.geometry.drawRange.count !== start) nests.geometry.setDrawRange(0, start);
+    dressed = nests;
     if (nests.instanceMatrix.version === nestVersion && Math.hypot(x - nestX, z - nestZ) < 4) return;
     nestVersion = nests.instanceMatrix.version; nestX = x; nestZ = z;
     const b = nestBatch, tint = b.tint.array as Uint8Array;
@@ -342,6 +343,6 @@ export function createForestFloor(file: ArrayBuffer, seed: number, bind: (mesh: 
         if (b.count && !b.mesh.userData.shadowOnly) { stats.plants += b.count; stats.triangles += b.count * b.geometry.index!.count / 3; }
       }
     },
-    dispose() { group.removeFromParent(); for (const o of owned) o.dispose(); cells.clear(); },
+    dispose() { dressed?.geometry.setDrawRange(0, Infinity); group.removeFromParent(); for (const o of owned) o.dispose(); cells.clear(); },
   };
 }

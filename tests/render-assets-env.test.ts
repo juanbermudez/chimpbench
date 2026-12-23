@@ -361,12 +361,14 @@ test('Three Basis CPU matrix matches declared per-target residency', async () =>
     'astc-only': { astcSupported: true },
   };
   const producers = readJson<{ assets: { id: string; gpuBytesByFormat: Record<string, number> }[] }>(join(inputs, 'kibale.recipes.json'));
-  const declared = new Map(producers.assets.map(asset => [asset.id, asset.gpuBytesByFormat]));
+  const forest = readJson<typeof producers>(join(inputs, 'forest.sources.json'));
+  const declared = new Map([...producers.assets, ...forest.assets].map(asset => [asset.id, asset.gpuBytesByFormat]));
   const totals: Record<string, number> = {};
   for (const format of Object.keys(matrix) as (keyof typeof matrix)[]) {
-    const transcode = basisCpu(matrix[format]);
+    // Opaque colour goes through a transcoder without BC7 where there is no ETC2 (manager.ts, opaque()).
+    const transcode = basisCpu(matrix[format]), opaque = format === 'bc' ? basisCpu({ dxtSupported: true }) : transcode;
     for (const entry of ktxEntries) {
-      const decoded = await transcode(data(entry.id));
+      const decoded = await (entry.meta?.channels === 'C' ? opaque : transcode)(data(entry.id));
       const size = decoded.faces.flatMap(face => face.mipmaps).reduce((n, mip) => n + mip.data.byteLength, 0);
       assert.equal(size, declared.get(entry.id)?.[format], `${entry.id} ${format}`);
       if (entry.tier !== 1) continue;
@@ -1315,7 +1317,9 @@ test('manifest, local and nested URL delivery, layer ordering and budgets', asyn
     typeof value==='string'||typeof value==='number'),entry.id);
   const pointer=manifest.entries.find(entry=>entry.id==='kibale/detail-manifest')!;
   assert.equal(pointer.meta?.submanifest,1);
-  const groups=Array.from(new Set(env.filter(entry=>entry.tier===2&&entry!==byId.get(pointer.id)).map(entry=>entry.group))).sort();
+  // The pointer names the deferred groups only. The scanned forest pack is listed in the root manifest.
+  const rootIds=new Set(manifest.entries.map(entry=>entry.id));
+  const groups=Array.from(new Set(env.filter(entry=>entry.tier===2&&entry!==byId.get(pointer.id)&&!rootIds.has(entry.id)).map(entry=>entry.group))).sort();
   assert.deepEqual(String(pointer.meta?.groups).split(','),groups);
   assert.equal(manifest.version, 1);
   assert.deepEqual(manifest.budgets, budgets);

@@ -632,7 +632,7 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
       quality.dispatchEvent(new Event('change'));
       return document.querySelector<Ledgered>('#viewport canvas')!.__env.frames();
     }, value);
-    const [cap, scene] = value === 'high' ? [220_200_960, 1920 * 1200 * 20] : [146_800_640, 1440 * 900 * 20];
+    const [cap, scene] = value === 'high' ? [304_087_040, 1920 * 1200 * 20] : [184_549_376, 1440 * 900 * 20];
     // The picture keeps coming: a tier that cannot be sized would hold the frame for good.
     await page.waitForFunction(`${HANDLE}?.device && ${HANDLE}.ledger.capBytes === ${cap} && ${HANDLE}.ledger.rows().get("scene") === ${scene} && ${HANDLE}.frames() >= ${from + 30}`);
   };
@@ -836,7 +836,7 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
       quality.value = value;
       quality.dispatchEvent(new Event('change'));
     }, preset);
-    const [cap, scene] = preset === 'high' ? [220_200_960, 1920 * 1200 * 20] : [146_800_640, 1440 * 900 * 20];
+    const [cap, scene] = preset === 'high' ? [304_087_040, 1920 * 1200 * 20] : [184_549_376, 1440 * 900 * 20];
     await page.waitForFunction(`${handle}?.ledger?.capBytes === ${cap} && ${handle}.ledger.rows().get("scene") === ${scene} && ${handle}.ledger.used() <= ${cap}`);
   };
   await page.keyboard.press('r');

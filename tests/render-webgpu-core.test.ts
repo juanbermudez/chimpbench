@@ -138,10 +138,10 @@ test('a software adapter or a missed floor is a reason to stay on WebGL2', async
 // ---------------------------------------------------------------------------------------------------------------
 // ledger.ts
 
-test('the ledger caps are 210 MiB in High and 140 MiB in Smooth', () => {
-  assert.deepEqual(LEDGER_CAP, { high: 220_200_960, smooth: 146_800_640 });
-  assert.equal(LEDGER_CAP.high, 210 * MiB);
-  assert.equal(LEDGER_CAP.smooth, 140 * MiB);
+test('the ledger caps are 290 MiB in High and 176 MiB in Smooth', () => {
+  assert.deepEqual(LEDGER_CAP, { high: 304_087_040, smooth: 184_549_376 });
+  assert.equal(LEDGER_CAP.high, 290 * MiB);
+  assert.equal(LEDGER_CAP.smooth, 176 * MiB);
   assert.throws(() => createGpuLedger(0), RangeError);
 });
 

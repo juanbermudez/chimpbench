@@ -450,18 +450,26 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     });
     territory.curtains.addEventListener('childremoved', ({child}) => rows.release('env:territory:'+child.id));
   }
-  let floor: ForestFloor | undefined, floorRefused = false;
+  let floor: ForestFloor | undefined, floorOwner: Owner | undefined, floorLeaves: KibaleMaterialSet['leaves'], floorRefused = false;
   const floorOff: T.Object3D[] = [];
+  owner.own({ dispose: () => floorOwner?.dispose() });
   /** The scanned floor stands in for the card tufts and flat litter of close views, and only there. */
   function updateFloor(win: EnvWindow, frame: EnvFrame, set: KibaleMaterialSet | undefined) {
+    if (floor && set?.leaves !== floorLeaves) {
+      // The foliage array it draws with has left the GPU (another tier's detail is on its way).
+      floorOwner!.dispose(); floorOwner = floor = undefined;
+      rows.release('env:forest-floor');
+      for (const o of floorOff) o.layers.enable(0);
+      floorOff.length = 0;
+    }
     const file = set?.leaves?.scan && !floor && !floorRefused && perspective ? options.plants?.() : null;
     if (file && set) {
-      const made = createForestFloor(file,world.seed,(mesh,src) => surfaceMaterial(mesh,src,u,history,owner,sceneOutputs,set));
+      const held = new Owner(), made = held.own(createForestFloor(file,world.seed,(mesh,src) => surfaceMaterial(mesh,src,u,history,held,sceneOutputs,set)));
       if (rows.reserve('env:forest-floor',made.bytes)) {
         const inventory = new GpuInventory();
         inventory.tree(made.group); inventory.claim(options.ledger,'env:forest-floor');
-        floor = owner.own(made); root.add(made.group);
-      } else { made.dispose(); floorRefused = true; }
+        floor = made; floorOwner = held; floorLeaves = set.leaves; root.add(made.group);
+      } else { held.dispose(); floorRefused = true; }
     }
     if (!floor) return;
     floor.group.visible = tile.visible;

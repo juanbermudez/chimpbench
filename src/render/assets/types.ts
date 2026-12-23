@@ -82,6 +82,11 @@ export interface ArtAssetManager {
   init(manifestUrl: string): void;
   /** The handle for an asset, and a request to load it. Idempotent; returns at once. A higher priority loads sooner. */
   request<T = unknown>(id: string, priority: number, options?: { singleLayer: Compression }): AssetHandle<T>;
+  /**
+   * Leaves out the `skip` largest stored levels of a compressed texture, for a tier with less memory: each one saves
+   * three quarters. Loads the asset again when it is here at another detail, and its handle is empty meanwhile.
+   */
+  setDetail(id: string, skip: number): void;
   /** Requests every entry of `group` up to `tier`. */
   requestGroup(group: string, tier: Tier, priority: number): void;
   /** `fn` runs when the asset is ready (at once if it already is) and again whenever its value is replaced. */

@@ -164,7 +164,7 @@ test('the production plant UVs reach the correct 4 by 2 cell including shared ce
   assert.equal(kibaleLeafLayout(kit.trunkGeometry,surfaceOptions.get(kit.barkMaterial)!),undefined);
 });
 
-test('the leaf pair reaches color, motion and depth while shadow casters use just AC at the same cutoff', t => {
+test('the leaf pair reaches the understory in color, motion and depth at one cutoff, and crowns keep the painted atlas', t => {
   const { owner, kit, u, history, builder, scene, camera } = fixture();
   t.after(() => owner.dispose());
   const ac = owner.own(new T.DataTexture(null,1024,1024)), nt = owner.own(new T.DataTexture(null,512,512));
@@ -182,12 +182,15 @@ test('the leaf pair reaches color, motion and depth while shadow casters use jus
     geo.setAttribute('aSeed',new T.InstancedBufferAttribute(new Float32Array(4),4));
     const m = surfaceMaterial(mesh,src,u,history,owner,o => mrt({motionDepth:sceneOutputs(o)}),set);
     assert.equal(m.alphaTest,.5);
-    assert.equal(m.alphaTestNode,null);
+    // Crown clumps are cut whole by their phase. Everything else keeps the plain cutoff.
+    assert.equal(!!m.alphaTestNode,surfaceOptions.get(src)!.wind === 'crown' && surfaceOptions.get(src)!.fade === 'crown');
     const { fragment } = builder.build(mesh,scene,camera,m);
     assert.ok(interStage(fragment) <= 16);
     assert.ok(stageBindings(fragment).textures <= 16);
     assert.match(fragment,/discard/);
-    assert.equal(fragment.match(/textureSampleGrad\(/g)?.length,shadow ? 1 : 2);
+    // A crown card carries a whole shoot, which only the painted atlas has.
+    const crown = surfaceOptions.get(src)!.wind === 'crown';
+    assert.equal(fragment.match(/textureSampleGrad\(/g)?.length ?? 0,crown ? 0 : 2);
     assert.doesNotMatch(fragment,/texture_2d_array/);
     if (shadow) continue;
     assert.match(fragment,/0\.55/);
@@ -197,6 +200,6 @@ test('the leaf pair reaches color, motion and depth while shadow casters use jus
     depth.mrtNode = mrt({motionDepth:prepassOutputs({normalWorld:surfaceNormals.get(m)!,roughness:m.roughnessNode as T.Node<'float'>})});
     const pre = builder.build(mesh,scene,camera,depth).fragment;
     assert.match(pre,/discard/);
-    assert.equal(pre.match(/textureSampleGrad\(/g)?.length,2);
+    assert.equal(pre.match(/textureSampleGrad\(/g)?.length ?? 0,crown ? 0 : 2);
   }
 });
