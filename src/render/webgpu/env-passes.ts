@@ -61,7 +61,7 @@ import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, surfaceOptions,
 import { MAX_ACTORS, MAX_WATER } from '../env/env-contract';
 import { classify, FADE_WIDTH, FADE_CAPACITY, MAX_TARGETS, MARGIN_IN, nearRadius,
   selectTargets, smooth, STAMP_SIZE, STAMP_STEP, writeFade, type KeepCandidate, type KeepTarget } from '../env/occluders';
-import { overviewWeight } from '../env/field';
+import { overviewWeight, runSteps } from '../env/field';
 import { casterSources } from '../env/cells';
 import { FIELD_RING_OUTER } from '../env/terrain';
 import { createOverview, createFruitLayer, type Overview } from '../env/overview';
@@ -346,7 +346,7 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
   });
   resources.own({ dispose: () => { for (const binding of bindings) binding.active?.dispose(); } });
   let current: KibaleMaterialSet | undefined;
-  return (set: KibaleMaterialSet, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs) => {
+  return function* (set: KibaleMaterialSet, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs): Generator<void, void, void> {
     if (current === set) return;
     for (const binding of bindings) {
       const { mesh, original, kind } = binding;
@@ -373,6 +373,7 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
       rebind(mesh,color);
       binding.active?.dispose();
       binding.active = materials;
+      yield;
     }
     current = set;
   };
@@ -657,6 +658,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       streams.set(win, streamedSurfaces([win.terrain.group, win.vegetation.group], win.owner, rebindPrepass));
     }
     yield* installSurfaces(win,maps,history,sceneOutputs);
+    // The surfaces that have arrived go on here, a mesh a step, so the warm-up compiles what will be drawn. Left to
+    // the first frame, they held it for a tenth of a second.
+    const set = options.kibale?.();
+    if (set) yield* streams.get(win)!(set,maps,history,sceneOutputs);
     const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
     prepared.set(win,sync);
     // The first window binds before adoption, later windows after reservation.
@@ -753,8 +758,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const { win, camera, env, elapsed, dt }=frame;
       const kibale = options.kibale?.();
       if (kibale) {
-        streams.get(win)?.(kibale, windowMaps(win), history, sceneOutputs);
-        streamTile?.(kibale, u, history, sceneOutputs);
+        const dress = streams.get(win)?.(kibale, windowMaps(win), history, sceneOutputs);
+        if (dress) runSteps(dress);
+        if (streamTile) runSteps(streamTile(kibale, u, history, sceneOutputs));
       }
       const layers=view.layers ?? defaults;
       reset=swapped || frame.cut || frame.resetHistory || elapsed<last;
