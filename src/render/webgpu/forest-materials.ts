@@ -218,3 +218,58 @@ export function roundToe(): T.BufferGeometry {
   g.computeVertexNormals();
   return g;
 }
+
+/**
+ * A fallen trunk one unit long and one unit in radius, as the terrain places it: fluted and knotted, with snapped
+ * branch stubs and torn ends that open into dark, hollow heartwood. It keeps the taper the log supports know.
+ */
+export function fallenTrunk(): T.BufferGeometry {
+  const position: number[] = [], color: number[] = [], index: number[] = [], sides = 26;
+  const wave = (a: number, x: number) => 0.045 * Math.sin(3 * a + 7 * x + 0.6) + 0.030 * Math.sin(5 * a - 13 * x) + 0.022 * Math.sin(9 * a + 5 * x + 2) + 0.03 * Math.sin(23 * x + 2 * a);
+  const knots = [[-0.31, 0.7, 0.16], [-0.12, 2.6, 0.13], [0.09, 1.3, 0.15], [0.24, 5.3, 0.12], [0.36, 2.0, 0.13]];
+  const bulge = (a: number, x: number) => knots.reduce((sum, [kx, ka, size]) => {
+    const da = Math.atan2(Math.sin(a - ka), Math.cos(a - ka));
+    return sum + size * Math.exp(-(((x - kx) / 0.022) ** 2) - (da / 0.34) ** 2);
+  }, 0);
+  const put = (x: number, a: number, r: number, light: number) => { position.push(x, r * Math.cos(a), r * Math.sin(a)); color.push(light, light, light); };
+  const stitch = (a: number, b: number, around: number) => { for (let i = 0; i < around; i++) { const j = (i + 1) % around; index.push(a + i, a + j, b + i, b + i, a + j, b + j); } };
+  const splinter = (i: number, end: number) => 0.448 + 0.052 * Math.abs(Math.sin(i * 2.39 + end * 1.7) * Math.cos(i * 0.83 + end));
+  const rings: number[] = [];
+  const ring = (at: (i: number) => [number, number, number]) => { rings.push(position.length / 3); for (let i = 0; i < sides; i++) { const [x, r, light] = at(i); put(x, i / sides * Math.PI * 2, r, light); } };
+  // Heart, hollow wall and torn lip of one end, the barrel, then the other end the same way outward.
+  const end = (sign: number) => {
+    const lip = (i: number, inset: number, r: number, light: number) => [sign * (splinter(i, sign) - inset), r * (1 + 0.10 * Math.sin(i * 1.9)), light] as [number, number, number];
+    const wall = [() => ring(i => lip(i, 0.075, 0.30, 0.10)), () => ring(i => lip(i, 0.030, 0.52, 0.34)), () => ring(i => lip(i, 0.006, 0.70, 0.95)), () => ring(i => lip(i, 0, 0.82, 1.15))];
+    for (const step of sign < 0 ? wall : wall.reverse()) step();
+  };
+  end(-1);
+  for (let k = 0; k <= 30; k++) { const x = -0.44 + 0.88 * k / 30; ring(i => { const a = i / sides * Math.PI * 2; return [x, 1 - Math.abs(x) * 0.25 + wave(a, x) + bulge(a, x), 1]; }); }
+  end(1);
+  for (let k = 1; k < rings.length; k++) stitch(rings[k - 1], rings[k], sides);
+  for (const [first, sign] of [[rings[0], -1], [rings[rings.length - 1], 1]]) {
+    const heart = position.length / 3; put(sign * 0.33, 0, 0.05, 0.05);
+    for (let i = 0; i < sides; i++) { const j = (i + 1) % sides; if (sign < 0) index.push(heart, first + j, first + i); else index.push(heart, first + i, first + j); }
+  }
+  // Snapped stubs on the knots. X is stretched by the trunk's length, so their width there is a small share of a unit.
+  for (const [k, [kx, ka]] of knots.entries()) {
+    const long = 0.55 + 0.5 * (k * 0.618 % 1), around = 8, hoops: number[] = [];
+    for (const [t, w] of [[0, 1], [0.45, 0.78], [1, 0.62]]) {
+      hoops.push(position.length / 3);
+      for (let i = 0; i < around; i++) {
+        const b = -i / around * Math.PI * 2, tear = t === 1 ? 0.22 * Math.sin(i * 2.3 + k) : 0, r = 0.8 + t * long + tear, side = Math.sin(b) * 0.21 * w;
+        position.push(kx + Math.cos(b) * 0.013 * w + t * 0.022, r * Math.cos(ka) - side * Math.sin(ka), r * Math.sin(ka) + side * Math.cos(ka));
+        color.push(1, 1, 1);
+      }
+    }
+    stitch(hoops[0], hoops[1], around); stitch(hoops[1], hoops[2], around);
+    const tip = position.length / 3, r = 0.8 + long * 0.86;
+    position.push(kx + 0.02, r * Math.cos(ka), r * Math.sin(ka)); color.push(0.5, 0.5, 0.5);
+    for (let i = 0; i < around; i++) index.push(tip, hoops[2] + i, hoops[2] + (i + 1) % around);
+  }
+  const g = new T.BufferGeometry();
+  g.setAttribute('position', new T.Float32BufferAttribute(position, 3));
+  g.setAttribute('color', new T.Float32BufferAttribute(color, 3));
+  g.setIndex(index);
+  g.computeVertexNormals();
+  return g;
+}

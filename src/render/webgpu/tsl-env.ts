@@ -661,7 +661,16 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     if (o.log) {
       const depth = v.matrix.mul(vec4(0,0,1,0)).xyz.length();
       const local = varying(positionGeometry.mul(vec3(v.size,v.axial,depth)));
-      projected = kibaleProjection(kibale.wood,'rotten',local,attribute('normal','vec3'),n,damp,detailGain);
+      const axis = attribute('normal','vec3');
+      projected = kibaleProjection(kibale.wood,'rotten',local,axis,n,damp,detailGain);
+      if (kibale.wood.scan) {
+        // A fallen trunk is bark first. Moss settles on the top, starts in the hollows and stops at the torn ends.
+        const bark = kibaleProjection(kibale.wood,'fissured',local,axis,n,damp,detailGain), moss = projected;
+        const patch = texture(u.uNoise.value,p.xz.mul(.33).add(p.y.mul(.19))).b;
+        const grown = smoothstep(.30,.62,n.y.mul(.55).add(patch.mul(.55)).sub(bark.height.mul(.22))).mul(axis.x.abs().oneMinus().clamp().sqrt());
+        projected = { color: mix(bark.color.mul(.72),moss.color.mul(vec3(1.05,1.12,.72)),grown), normal: mix(bark.normal,moss.normal,grown).normalize(),
+          rough: mix(bark.rough,moss.rough,grown).max(.62), ao: mix(bark.ao,moss.ao,grown), height: bark.height };
+      }
     } else {
       projected = kibaleProjection(kibale.wood,'mineral',p,n,n,damp,detailGain);
     }
@@ -747,7 +756,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       if (kibale?.wood?.scan && mapped) {
         // Moss grows in the scan's own grain, thicker in the hollows, and never as a flat coat of paint.
         const grown = vec3(.085,.115,.034).mul(lichen.mul(.6).add(.7)).mul(mapped.dot(vec3(.2126,.7152,.0722)).mul(5).add(.35).clamp(.4,1.5));
-        color = mix(color,grown,moss.mul(o.moss ?? 0).mul(.7));
+        color = mix(color,grown,moss.mul(o.moss ?? 0).mul(o.log ? 0 : .7));
       } else color = mix(color,vec3(.16,.24,.07).mul(lichen.mul(.6).add(.7)),moss.mul(o.moss ?? 0));
     }
     if (projected) {

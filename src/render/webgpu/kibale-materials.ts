@@ -89,7 +89,7 @@ export function kibaleNormal(n: V3, coord: V2, rg: V2, strength: F) {
 }
 
 // These meshes have no UVs. Both side projections run along the log's local X axis.
-export function kibaleProjection(pair: ArrayPair, name: 'rotten'|'mineral', p: V3, axis: V3, n: V3, wet: F, strength: F) {
+export function kibaleProjection(pair: ArrayPair, name: 'rotten'|'mineral'|'fissured', p: V3, axis: V3, n: V3, wet: F, strength: F) {
   const plane = (q: V2) => {
     const layer = kibaleLayer(pair,name,q,wet);
     return { ...layer, normal: kibaleNormal(n,q,layer.nr.rg,strength) };
@@ -102,6 +102,7 @@ export function kibaleProjection(pair: ArrayPair, name: 'rotten'|'mineral', p: V
     normal: x.normal.mul(k.x).add(y.normal.mul(k.y)).add(z.normal.mul(k.z)).normalize(),
     rough: vec3(x.nr.b,y.nr.b,z.nr.b).dot(k),
     ao: vec3(x.nr.a,y.nr.a,z.nr.a).dot(k),
+    height: vec3(x.ah.a,y.ah.a,z.ah.a).dot(k),
   };
 }
 

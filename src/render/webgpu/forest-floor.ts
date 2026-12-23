@@ -3,6 +3,7 @@
 // here is drawing only: it reads the terrain and never writes to the world.
 import * as T from 'three/webgpu';
 import type { EnvWindow } from '../env/field-env';
+import type { ContactSurface } from '../env/env-contract';
 import { WATER_LEVEL, surfaceOptions } from '../env/shared';
 import { boxInFrustum } from '../env/cells';
 import { LITTER_LAYER, SPRAY_LAYER } from './forest-materials';
@@ -39,7 +40,7 @@ function patchNoise(x: number, z: number, size: number, k: number) {
 }
 const step = T.MathUtils.smoothstep;
 
-export type FloorTerrain = Pick<EnvWindow['terrain'], 'height' | 'riverDistance' | 'trailAt' | 'coverAt' | 'poolDistance'> & { river: { width: number } };
+export type FloorTerrain = Pick<EnvWindow['terrain'], 'height' | 'riverDistance' | 'trailAt' | 'coverAt' | 'poolDistance'> & Partial<Pick<EnvWindow['terrain'], 'contactSurface'>> & { river: { width: number } };
 export interface FloorVariant { mesh: number; species: number; radius: number; height: number }
 
 /** One 8 m cell: the plants first, then the dead-leaf clusters. Returns STRIDE floats for each. */
@@ -52,6 +53,9 @@ export function scatterCell(terrain: FloorTerrain, seed: number, cx: number, cz:
     q.setFromUnitVectors(up, n).multiply(yaw.setFromAxisAngle(up, turn));
     return y;
   };
+  // What stands on the soil here: 2 a rock, 3 a fallen trunk. Rocks stay bare, and trunks carry small plants on top.
+  const spot = { y: 0, solidY: 0, nx: 0, ny: 1, nz: 0, kind: 0, objectId: -1, waterY: -Infinity } as ContactSurface;
+  const host = (x: number, z: number) => terrain.contactSurface?.(x, z, spot) ? spot.kind : 0;
   const put = (x: number, y: number, z: number, s: number, r: number, g: number, b: number, mesh: number, radius: number, height: number) =>
     out.push(x, y, z, s, q.x, q.y, q.z, q.w, r, g, b, mesh, radius * s, height * s);
   const each = (perMetre: number, kind: number, fn: (x: number, z: number, h: (k: number) => number) => void) => {
@@ -70,9 +74,12 @@ export function scatterCell(terrain: FloorTerrain, seed: number, cx: number, cz:
     const sapling = 0.05 + 0.13 * step(patchNoise(x, z, 13, salt + 3), 0.5, 0.8) + 0.06 * light;
     const herb = 0.22 + 0.95 * step(patchNoise(x, z, 5, salt + 4), 0.38, 0.7), nettle = step(patchNoise(x, z, 8, salt + 5), 0.56, 0.78) * (0.7 + 0.9 * light);
     const sum = fern + broad + sapling + herb + nettle, cover = Math.min(0.96, 0.22 + 0.40 * sum) * (0.25 + 0.75 * edge);
-    if (h(2) > cover) return;
+    const stand = host(x, z);
+    if (stand === 1 || stand === 2 || (stand === 3 && spot.ny < 0.72)) return;
+    if (h(2) > (stand === 3 ? 0.8 : cover)) return;
     let roll = h(3) * sum, patch = 0;
     for (const w of [fern, broad, sapling, herb, nettle]) { if (roll < w) break; roll -= w; patch++; }
+    if (stand === 3 && patch !== 1) patch = 0;
     let share = h(4), species = 0;
     for (let k = 0; k < SPECIES.length; k++) {
       const habit = HABIT[SPECIES[k]];
@@ -85,14 +92,15 @@ export function scatterCell(terrain: FloorTerrain, seed: number, cx: number, cz:
     if (!set.length) return;
     const v = set[Math.floor(h(5) * set.length)], [lo, hi] = HABIT[SPECIES[species]].scale;
     // Many young, few old. Plants at the trail's edge stay small.
-    const s = (lo + (hi - lo) * h(6) ** 1.7) * (0.6 + 0.4 * edge);
-    const y = seat(x, z, 0.45, h(7) * Math.PI * 2), age = 0.80 + 0.36 * h(8), warm = (h(9) - 0.5) * 0.16;
+    const s = (lo + (hi - lo) * h(6) ** 1.7) * (stand === 3 ? 0.5 : 0.6 + 0.4 * edge);
+    const soil = seat(x, z, 0.45, h(7) * Math.PI * 2), y = stand === 3 ? spot.y - 0.02 : soil, age = 0.80 + 0.36 * h(8), warm = (h(9) - 0.5) * 0.16;
     put(x, y - 0.015 * s, z, s, age * (1 + warm), age, age * (0.94 - warm), v.mesh, v.radius, v.height);
   });
   each(3.4, 2, (x, z, h) => {
     const river = terrain.riverDistance(x, z) - terrain.river.width, trail = terrain.trailAt(x, z);
     if (river < 0.6 || terrain.poolDistance(x, z) < 0.4 || terrain.height(x, z) < WATER_LEVEL + 0.1) return;
     if (h(2) > (0.35 + 0.65 * patchNoise(x, z, 4, salt + 6)) * (1 - 0.75 * trail)) return;
+    if (host(x, z)) return;
     const y = seat(x, z, 1, h(7) * Math.PI * 2), tone = 0.5 + 0.55 * h(8);
     put(x, y + 0.004, z, 0.8 + 0.5 * h(6), tone, tone * (0.92 + 0.1 * h(9)), tone * 0.9, clusterMesh + Math.floor(h(5) * CLUSTERS), 0.6, 0.08);
   });

@@ -80,7 +80,7 @@ import type { KibaleMaterialSet } from './kibale-materials';
 import type { Crown192 } from '../env/canopy-composition';
 import { createFarCrowns } from './far-crowns';
 import { createForestFloor, type ForestFloor } from './forest-floor';
-import { roundToe, sprayClump } from './forest-materials';
+import { fallenTrunk, roundToe, sprayClump } from './forest-materials';
 
 export function createEnvUniforms(noise: Texture, placeholder: Texture,
                                  search = typeof location === 'undefined' ? '' : location.search) {
@@ -340,7 +340,7 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
         : (options.foliage || options.a2c) && original.map ? 'leaves' : null;
     // A crown or shrub trades its wide cards for small sprays when the scanned foliage is in. Its shadow twins keep theirs.
     const cards = kind === 'leaves' && options.wind === 'crown' && !mesh.userData.shadowOnly ? mesh.geometry
-      : kind === 'wood' && mesh.name === 'buttresses' ? mesh.geometry : null;
+      : kind === 'wood' && (mesh.name === 'buttresses' || mesh.name === 'logs') ? mesh.geometry : null;
     return kind ? [{ mesh, original, kind, cards, finer: null as T.BufferGeometry | null,
       base: null as T.MeshStandardNodeMaterial | null, active: null as Owner | null }] : [];
   });
@@ -357,10 +357,10 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
       if (cards) {
         const scan = !!set[kind]?.scan;
         if (scan && !binding.finer) {
-          const uvs = cards.getAttribute('uv');
+          const uvs = cards.getAttribute('uv') as T.BufferAttribute | undefined;
           let left = false;
-          for (let i = 0; i < uvs.count; i++) left ||= uvs.getX(i) < .499;
-          const finer = binding.finer = resources.own(kind === 'wood' ? roundToe()
+          if (kind === 'leaves') for (let i = 0; uvs && i < uvs.count; i++) left ||= uvs.getX(i) < .499;
+          const finer = binding.finer = resources.own(mesh.name === 'logs' ? fallenTrunk() : kind === 'wood' ? roundToe()
             : sprayClump(left ? 0 : 1, 7 + bindings.indexOf(binding), surfaceOptions.get(original)?.keep ? 14 : 18));
           for (const key of Object.keys(cards.attributes)) if (cards.getAttribute(key) instanceof T.InstancedBufferAttribute) finer.setAttribute(key, cards.getAttribute(key));
           finer.boundingSphere = cards.boundingSphere;
