@@ -64,6 +64,14 @@ test('missing runs, fallback devices, wrong size, cadence, shot and tier never c
   }
 });
 
+test('the hero in a coat of hair counts as the hero shot, and only when the selected animal wears it', async () => {
+  const r = run(await record()), coat = { drawn: 'procedural', coatTriangles: 71000, heroId: 1, selectedId: 1 };
+  const pass = (change: object) => heroGate([{ ...r, hero: { ...r.hero, ...coat, ...change } }], high).pass;
+  assert.equal(pass({}), true);
+  assert.equal(pass({ heroId: 2 }), false);
+  assert.equal(pass({ coatTriangles: 0 }), false);
+});
+
 test('reject partial and invalid records even when their remaining percentiles are fast', async () => {
   const g = await record();
   for (const mutate of [

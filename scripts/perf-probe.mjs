@@ -33,7 +33,7 @@
 // to the rate of --hz when it is given.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { cameraPath, captureIndices, fixtureFrame, frameStats, gateRequestError, GP5, heroGate, loadFixtures, pinFixtureCamera, playFixture } from './lib/graphics-probe.mjs';
+import { cameraPath, captureIndices, fixtureFrame, frameStats, gateRequestError, GP5, heroDressed, heroGate, loadFixtures, pinFixtureCamera, playFixture } from './lib/graphics-probe.mjs';
 
 const argv = process.argv.slice(2);
 const opt = (name, fallback) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true) : fallback; };
@@ -248,19 +248,20 @@ async function setup(page, id) {
 function heroState() {
   const env = document.querySelector('canvas').__env, snap = window.__MGOGO__.snapshot(), debug = env.creatures.debug;
   const a = snap.selectedId == null ? null : debug.anim?.(snap.selectedId);
-  let body = 0, shell = 0, heroes = 0;
+  let body = 0, shell = 0, heroes = 0, focalCoat = 0;
   env.scene.traverse(o => {
     if (!o.isInstancedMesh || !o.geometry.index) return;
     const triangles = o.count * o.geometry.index.count / 3;
     if (/^chimps-lod/.test(o.name)) { body += triangles; if (/^chimps-lod3/.test(o.name)) heroes += o.count; }
     else if (/^chimps-shells/.test(o.name)) shell += triangles;
+    else if (o.name === 'chimps-coat-close') focalCoat = triangles;
   });
   const p = env.rig.camera.position, r2 = v => Math.round(v * 100) / 100;
   // Since wave C1 round 1 the layer counts what it submits itself: bodies, shell layers, the focal animal's own mesh,
   // and the shell triangles the shot budget withheld. Older builds have only the meshes to count.
-  const counted = debug.triangles ? { ...debug.triangles } : null;
+  const counted = debug.triangles ? { ...debug.triangles } : null, coat = counted?.coat ?? 0;
   return { selectedId: snap.selectedId, tick: snap.tick, playing: snap.clock.playing, drawn: debug.hero?.drawn ?? null, heroId: debug.hero?.id ?? null, heroShells: debug.heroShells ?? null,
-    lod: a?.lod ?? null, settled: a ? a.lodT >= 0.25 : false, px: a ? Math.round(a.px) : null, heroes, bodyTriangles: body, shellTriangles: shell, creatureTriangles: body + shell,
+    lod: a?.lod ?? null, settled: a ? a.lodT >= 0.25 : false, px: a ? Math.round(a.px) : null, heroes, bodyTriangles: body, shellTriangles: shell, coatTriangles: coat, focalCoatTriangles: focalCoat, creatureTriangles: body + shell + coat,
     counted, shotBudget: debug.shotBudget ?? null,
     camera: [p.x, p.y, p.z].map(r2), animal: a ? [a.bx, a.by, a.bz].map(r2) : null, following: env.rig.followId ?? null, gliding: env.rig.followGliding ?? null };
 }
@@ -298,8 +299,9 @@ async function setupHeroOrbit(page) {
   const pin = () => page.evaluate(o => document.querySelector('canvas').__env.rig.setOrbit(o.distance, o.pitch, o.azimuth, true), HERO_ORBIT);
   await pin();
   if (heroShells) await page.evaluate(() => { const d = document.querySelector('canvas').__env.creatures.debug; if (!('heroShells' in d)) throw new Error('perf-probe: this build has no debug.heroShells'); d.heroShells = true; });
-  // The sculpted hero arrives over the network and the selected animal changes level onto it.
-  await page.waitForFunction(`(() => { const s = (${heroState})(); return s.drawn === 'asset' && s.lod === 3 && s.settled; })()`, null, { timeout: 45000 })
+  // The sculpted hero arrives over the network and the selected animal changes level onto it. A build whose close
+  // animals wear a coat of hair draws its own hero instead, and is ready once the selected animal has that coat.
+  await page.waitForFunction(`(() => { const s = (${heroState})(); return (${heroDressed})(s) && s.lod === 3 && s.settled; })()`, null, { timeout: 45000 })
     .catch(async () => { throw new Error(`perf-probe: hero-orbit never reached the sculpted hero level: ${JSON.stringify(await page.evaluate(heroState))}`); });
   await page.waitForTimeout(2000);   // the glide onto the animal ends
   await pin();
@@ -709,11 +711,11 @@ try {
         r.hero = await pg.evaluate(heroState);
         console.log('  hero', JSON.stringify(r.hero));
         // GP-5, both limits, from what the layer says it submitted (older builds: from the meshes).
-        const h = r.hero, c = h.counted, body = c?.body ?? h.bodyTriangles, shell = c?.shell ?? h.shellTriangles;
-        const focal = c?.hero ?? (h.heroes ? Math.round(await pg.evaluate(() => { let t = 0; document.querySelector('canvas').__env.scene.traverse(o => { if (o.isInstancedMesh && /^chimps-lod3/.test(o.name) && o.geometry.index) t = o.geometry.index.count / 3; }); return t; })) : 0);
-        r.gp5 = { focalTriangles: focal, focalLimit: GP5.hero, focalPass: focal <= GP5.hero, bodyTriangles: body, shellTriangles: shell, withheldShellTriangles: c?.withheld ?? null,
-          shotTriangles: body + shell, shotLimit: GP5.shot, shotPass: body + shell <= GP5.shot };
-        console.log(`  GP-5 focal animal ${focal} of ${GP5.hero} tris (${r.gp5.focalPass ? 'ok' : 'OVER'}); whole shot ${body + shell} of ${GP5.shot} (${r.gp5.shotPass ? 'ok' : 'OVER'}): bodies ${body}, shells ${shell}` +
+        const h = r.hero, c = h.counted, body = c?.body ?? h.bodyTriangles, shell = c?.shell ?? h.shellTriangles, coat = h.coatTriangles, whole = body + shell + coat;
+        const focal = c ? c.hero + h.focalCoatTriangles : (h.heroes ? Math.round(await pg.evaluate(() => { let t = 0; document.querySelector('canvas').__env.scene.traverse(o => { if (o.isInstancedMesh && /^chimps-lod3/.test(o.name) && o.geometry.index) t = o.geometry.index.count / 3; }); return t; })) : 0);
+        r.gp5 = { focalTriangles: focal, focalLimit: GP5.hero, focalPass: focal <= GP5.hero, bodyTriangles: body, shellTriangles: shell, coatTriangles: coat, withheldShellTriangles: c?.withheld ?? null,
+          shotTriangles: whole, shotLimit: GP5.shot, shotPass: whole <= GP5.shot };
+        console.log(`  GP-5 focal animal ${focal} of ${GP5.hero} tris (${r.gp5.focalPass ? 'ok' : 'OVER'}); whole shot ${whole} of ${GP5.shot} (${r.gp5.shotPass ? 'ok' : 'OVER'}): bodies ${body}, shells ${shell}, coats ${coat}` +
           (c ? `, shells withheld by the shot budget ${c.withheld}` : ''));
         r.exposure = await pg.evaluate(exposureState);
         if (r.exposure) console.log('  exposure', JSON.stringify(r.exposure));

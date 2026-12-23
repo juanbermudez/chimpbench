@@ -1614,7 +1614,7 @@ export const CLIPS: Record<string, Clip> = {
       grip(w, 0, 0.5); grip(w, 1, 0.5);
     }
     // Each lays its head over the shoulder its high arm is on, past the other's.
-    if (c.groundedGait) w.a(B.chest, 0, 0, 0.1).a(B.neck, 0.1, 0.2, 0.22).a(B.head, 0.1, 0.25, 0.1);
+    if (c.groundedGait) w.a(B.chest, 0, 0, 0.08).a(B.neck, 0.1, -0.3, 0.3).a(B.head, 0.1, -0.25, 0.2);
     else w.a(B.neck, 0.1, 0.35, 0).a(B.head, 0.15, 0.3, 0.15);
     w.face(0.1, 0.8, 0).set('look', c.groundedGait ? 0.1 : 0.3);
   },

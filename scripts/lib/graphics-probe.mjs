@@ -69,6 +69,9 @@ export function frameStats(g, postedSerials) {
   };
 }
 
+/** The selected animal is on its close-up surface: the sculpted hero, or the hero that wears a coat of hair. */
+export const heroDressed = h => h?.drawn === 'asset' || h?.coatTriangles > 0 && h.heroId === h.selectedId;
+
 export function heroGate(list, { tier, runs, device }) {
   const limit = GATES[tier], errors = [];
   if (!list?.length || list.length !== runs) errors.push(`expected ${runs} hero-orbit runs, got ${list?.length ?? 0}`);
@@ -83,7 +86,7 @@ export function heroGate(list, { tier, runs, device }) {
     if (a?.dpr !== 2 || a.canvasW !== 2880 || a.canvasH !== 1800 || a.inW !== limit.width || a.inH !== limit.height ||
         a.bloom !== (tier === 'high')) fail('wrong output or internal size or bloom setting');
     if (a?.seed !== 48 || a.profile !== 'compressed' || a.view !== 'close' || !Number.isFinite(a.hour) || Math.abs(a.hour - 10) > 1e-9 ||
-        hero?.playing !== false || hero.drawn !== 'asset' || hero.lod !== 3 || !hero.settled || hero.tick !== 840 || hero.tick !== r.state?.hero?.tick) fail('paused hero shot missing or changed');
+        hero?.playing !== false || !heroDressed(hero) || hero.lod !== 3 || !hero.settled || hero.tick !== 840 || hero.tick !== r.state?.hero?.tick) fail('paused hero shot missing or changed');
     // Use the probe's existing 5% frame-slot tolerance for the observed median cadence.
     if (!positive(r.postIntervalMs) || Math.abs(r.postIntervalMs * limit.hz / 1000 - 1) > 0.05) fail(`expected ${limit.hz} Hz canvas cadence`);
     if (g?.tiers?.length !== 1 || g.tiers[0] !== tier) fail(`expected ${tier} timestamps`);
