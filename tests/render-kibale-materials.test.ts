@@ -182,8 +182,8 @@ test('the leaf pair reaches the understory in color, motion and depth at one cut
     geo.setAttribute('aSeed',new T.InstancedBufferAttribute(new Float32Array(4),4));
     const m = surfaceMaterial(mesh,src,u,history,owner,o => mrt({motionDepth:sceneOutputs(o)}),set);
     assert.equal(m.alphaTest,.5);
-    // Crown clumps are cut whole by their phase. Everything else keeps the plain cutoff.
-    assert.equal(!!m.alphaTestNode,surfaceOptions.get(src)!.wind === 'crown' && surfaceOptions.get(src)!.fade === 'crown');
+    // Drawn crown clumps are cut whole by their phase. Their casters and everything else keep the plain cutoff.
+    assert.equal(!!m.alphaTestNode,!shadow && surfaceOptions.get(src)!.wind === 'crown');
     const { fragment } = builder.build(mesh,scene,camera,m);
     assert.ok(interStage(fragment) <= 16);
     assert.ok(stageBindings(fragment).textures <= 16);
