@@ -11,6 +11,9 @@ const shots = {
   call: { label: 'Pant-hoot', action: 'call', detail: false },
   display: { label: 'Display', action: 'display', detail: false },
   climb: { label: 'Climb', action: 'climb', detail: false },
+  hug: { label: 'Hug', action: 'reconcile', detail: false },
+  play: { label: 'Play', action: 'play', detail: false },
+  nest: { label: 'Nest', action: 'nest', detail: false },
 } as const satisfies Record<string, { label: string; action: Action; detail: boolean }>;
 
 export function characterStudio(query: URLSearchParams) {

@@ -1597,15 +1597,26 @@ export const CLIPS: Record<string, Clip> = {
     const console = c.role === 1;
     if (c.hasTarget && c.tdist < 2) {
       const d = Math.max(0.05, hyp2(c.tx, c.tz)), nx = c.tx / d, nz = c.tz / d;
-      const back = 0.1 * c.tsize, lat = 0.13 * c.tsize, hy = c.ty + 0.55 * c.tsize;
-      // Behind the partner's shoulder blades, one hand higher than the other.
-      reach(w, 0, c.tx + nx * back - nz * lat, hy + 0.06, c.tz + nz * back + nx * lat, -1.3, 0, 0.9, 0.2);
-      if (console) reach(w, 1, c.tx - nx * 0.12 + nz * 0.05, hy - 0.2, c.tz - nz * 0.12 - nx * 0.05, -1.2, 0, -0.5, 0.2);
-      else reach(w, 1, c.tx + nx * back + nz * lat, hy - 0.08, c.tz + nz * back - nx * lat, -1.3, 0, -0.9, 0.2);
+      if (c.groundedGait) {
+        const back = 0.12 * c.tsize, lat = 0.13 * c.tsize, hy = c.ty + 0.55 * c.tsize;
+        // The left arm goes round the partner's waist, under its arm, and the right one over its shoulder. Face to face
+        // that puts each one's low arm under the other's high one, so the four pass each other.
+        reach(w, 0, c.tx + nx * back + nz * lat, c.ty + 0.36 * c.tsize, c.tz + nz * back - nx * lat, -1.2, 0, 0.7, 0.2);
+        if (console) reach(w, 1, c.tx - nx * 0.12 - nz * 0.14, hy - 0.04, c.tz - nz * 0.12 + nx * 0.14, -1.2, 0, -0.5, 0.2);
+        else reach(w, 1, c.tx + nx * back - nz * lat, hy + 0.04, c.tz + nz * back + nx * lat, -1.3, 0, -0.7, 0.2);
+      } else {
+        const back = 0.1 * c.tsize, lat = 0.13 * c.tsize, hy = c.ty + 0.55 * c.tsize;
+        // Behind the partner's shoulder blades, one hand higher than the other.
+        reach(w, 0, c.tx + nx * back - nz * lat, hy + 0.06, c.tz + nz * back + nx * lat, -1.3, 0, 0.9, 0.2);
+        if (console) reach(w, 1, c.tx - nx * 0.12 + nz * 0.05, hy - 0.2, c.tz - nz * 0.12 - nx * 0.05, -1.2, 0, -0.5, 0.2);
+        else reach(w, 1, c.tx + nx * back + nz * lat, hy - 0.08, c.tz + nz * back - nx * lat, -1.3, 0, -0.9, 0.2);
+      }
       grip(w, 0, 0.5); grip(w, 1, 0.5);
     }
-    w.a(B.neck, 0.1, 0.35, 0).a(B.head, 0.15, 0.3, 0.15);
-    w.face(0.1, 0.8, 0).set('look', 0.3);
+    // Each lays its head over the shoulder its high arm is on, past the other's.
+    if (c.groundedGait) w.a(B.chest, 0, 0, 0.1).a(B.neck, 0.1, 0.2, 0.22).a(B.head, 0.1, 0.25, 0.1);
+    else w.a(B.neck, 0.1, 0.35, 0).a(B.head, 0.15, 0.3, 0.15);
+    w.face(0.1, 0.8, 0).set('look', c.groundedGait ? 0.1 : 0.3);
   },
   mate(w, c) {
     // Brief mount: male squats behind the female with hands on her back.

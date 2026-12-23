@@ -10,6 +10,7 @@ import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
 import { closeAdultGroom } from './creatures/groom-detail';
 import { COAT, growCoat, type CoatLevel } from './creatures/coat';
 import type { BodyReply, BodyRequest } from './creatures/body.worker';
+import { addBody, clearLimbs, limbClearance, OBSTACLES, type LimbClearance } from './creatures/contact';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
 import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
@@ -641,6 +642,8 @@ export interface Anim {
   branch: BranchFrame; transfer: Transfer;
   cues: ReturnType<typeof createCues>;
   headLag: ReturnType<typeof createHeadLag>; poseAge: number; posed: number;
+  /** What keeps its arms and legs out of the bodies, trunk and ground around it (creatures/contact.ts). */
+  clear: LimbClearance;
   riding: number; riderMode: number; envelope: ReturnType<typeof riderEnvelope>;
   rs: { x: number; v: number }[];  // rider offset springs (carried infants lag their mother slightly)
   tx: number; tz: number;          // desired rendered ground point (sim + pairing offsets)
@@ -1091,7 +1094,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       bend: createBendHint(), bendActive: false,
       dbg: { clipSwitches: 0, moveToggles: 0, replants: 0 },
       attn: createAttention(), lk: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }], lookW: 0, eye: [{ x: 0, v: 0 }, { x: 0, v: 0 }], blink: createBlink(chimp.id), exert: 0,
-      branch: branchFrame(), transfer: createTransfer(), cues: createCues(), headLag: createHeadLag(), poseAge: 0, posed: -1, riding: -1, riderMode: 0, envelope: riderEnvelope(),
+      branch: branchFrame(), transfer: createTransfer(), cues: createCues(), headLag: createHeadLag(), clear: limbClearance(), poseAge: 0, posed: -1, riding: -1, riderMode: 0, envelope: riderEnvelope(),
       rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
       tx: chimp.position[0], tz: chimp.position[2], headingTarget: null,
       bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0, carry: 0, carryBlend: 0, carrierId: -1, putDown: false, holds: false,
@@ -1149,7 +1152,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.mottle = clamp((smoothstep(3, 12, age) * 0.6 + smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * hash01(c.id, 7)), 0, 1);
     a.gray = smoothstep(24, 42, age) * (0.55 + 0.45 * hash01(c.id, 8));
     a.beard = smoothstep(10, 22, age) * (0.4 + 0.5 * hash01(c.id, 11));
-    a.bald = smoothstep(16, 32, age) * (c.sex === 'female' ? 1 : 0.55) * (hash01(c.id, 12) > 0.5 ? 1 : 0.2);
+    // (Under a coat of real locks a bald crown is bare skin, not a paler tint, so fewer animals have one.)
+    a.bald = smoothstep(16, 32, age) * (ctx.coat ? (c.sex === 'female' ? 1 : 0.55) * (hash01(c.id, 12) > 0.5 ? 1 : 0.2) : (c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3));
     a.tuft = 1 - smoothstep(3, 5.5, age);
   }
 
@@ -1289,7 +1293,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         break;
       case 'reconcile': case 'console':
         if (!PASSIVE.has(b.act) && b.act !== 'submit' && b.act !== 'reconcile' && b.act !== 'console') return;
-        kind = 'embrace'; sep = 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
+        kind = 'embrace'; sep = ctx.groundedGait ? 0.3 : 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
         break;
       case 'beg':
         kind = 'beg'; sep = 0.42; clipB = (bc.carryingMeat ?? 0) > 0 || b.act === 'share' ? 'share' : null; bHeading = Math.PI;
@@ -2432,6 +2436,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     gripMask = 0;
     solveSupports(a, staleLimbs, bend);
     graspSupports(a, clip === 'climb' || clip === 'clingTrunk' ? bark : -1);
+    if (ctx.groundedGait && a.px > CLEAR_PX && a.lapse < 0.5 && a.carry === 0 && c.alive) clearBody(a, bark, clip, dtReal);
+    else if (a.clear.active) { a.clear.push.fill(0); a.clear.swing.fill(0); a.clear.active = false; }
     if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.bendActive = false;
     // Smoothed piloerection and mouth for the shader. After a patrol's release display the coat settles slowly
     // (RELEASE_BRISTLE_TAU) instead of at once; every other animal is unchanged (relBristle stays 0).
@@ -2827,6 +2833,35 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     v.set(t.save, PI.ik);
   }
 
+  /** Drawn height (px) from which an animal's limbs are kept clear of what is round it. */
+  const CLEAR_PX = 45;
+  /** The other bodies within reach, the trunk it climbs and the ground, then the limbs that are inside any of them. */
+  function clearBody(a: Anim, bark: number, clip: string, dt: number) {
+    const s = a.morph.size, v = a.out.v, slot = a.slot;
+    OBSTACLES.n = 0;
+    for (let i = 0; i < animList.length; i++) {
+      const b = animList[i], reach = 0.75 * (s + b.morph.size);
+      if (b === a || b.lastSkinFrame < 0 || b.carry !== 0 || Math.abs(b.bx - a.bx) > reach || Math.abs(b.bz - a.bz) > reach || Math.abs(b.by - a.by) > reach) continue;
+      // Of two arms or legs that cross, one gives way: both would trade places from frame to frame.
+      addBody(a, b, slot > b.slot);
+    }
+    if (bark >= 0) {
+      const tree = treeById.get(bark);
+      if (tree && OBSTACLES.n < 60) {
+        const o = OBSTACLES.n++ * 7, caps = OBSTACLES.caps;
+        for (let end = 0; end < 2; end++) {
+          trunkPoint(tree, a.by + (end ? 1.4 : -0.2) * s, T4b);
+          inverseBody(a, T4b.x, T4b.y, T4b.z);
+          caps[o + end * 3] = TVW[0] * s; caps[o + end * 3 + 1] = TVW[1] * s; caps[o + end * 3 + 2] = TVW[2] * s; caps[o + 6] = T4b.w;
+        }
+      }
+    }
+    OBSTACLES.floor = a.elevated < 0.05 && !a.seated && bark < 0 ? -a.lift : -Infinity;
+    // (A groomer's hands are laid on the coat by the clip itself, poses.ts coatReach, and two that brawl trade timed blows.)
+    let held = clip === 'groom' || (clip === 'attack' && pctx.role !== FIGHT.over) ? ARMS : 0;
+    for (let l = 0; l < 4; l++) if (v[PI.contact + l] > 0.5 || a.transfer.mask & (1 << l)) held |= 1 << l;
+    clearLimbs(a, a.out, held, a.lastSkinFrame < 0 || a.track.jumped ? Infinity : dt);
+  }
   function trunkContacts(a: Anim, treeId: number, mask: number): boolean {
     const tree = treeById.get(treeId);
     if (!tree) return false;

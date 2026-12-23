@@ -27,7 +27,7 @@ export function adultBody(): Promise<THREE.BufferGeometry> {
 }
 
 /** `grounded`: the ground path of the WebGPU scene (scene-webgpu.ts); without it, the default WebGL scene's. */
-export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?: number; idle?: boolean } = {}) {
+export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?: number; idle?: boolean; /** Every animal skinned on the procedural body, as the close coat draws it. */ procedural?: boolean } = {}) {
   installDom();
   const male = await adultBody(), other = bodyLevel('lod1');
   const chimps = who.map((o, i) => ({
@@ -71,7 +71,7 @@ export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?
     joint(id: number, bone: number) { const a = anim(id); boneWorld(a.fk, a.bodyQ, a.bx, a.by, a.bz, a.lift, bone, P, Q); return new THREE.Vector3().fromArray(P).divideScalar(a.morph.size); },
     /** The animal's drawn vertices in world space, skinned from the row its shader reads. */
     skin(id: number) {
-      const a = anim(id), g = a.chimp.sex === 'male' && a.chimp.age >= 15 ? male : other, p = new Float32Array(g.getAttribute('position').count * 3), o = a.slot * ROW_TEXELS * 4;
+      const a = anim(id), g = !opts.procedural && a.chimp.sex === 'male' && a.chimp.age >= 15 ? male : other, p = new Float32Array(g.getAttribute('position').count * 3), o = a.slot * ROW_TEXELS * 4;
       skinPositions(g, (layer.gpu.rows.image.data as unknown as Float32Array).subarray(o, o + ROW_TEXELS * 4), p);
       return new Skin(g, p, a.morph.size);
     },
