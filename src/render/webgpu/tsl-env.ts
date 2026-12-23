@@ -522,7 +522,8 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms,
     // Slow light and dark drifts keep a hillside of one litter from reading as a single sheet.
     albedoGround = scan.color.mul(vec3(.56,.535,.425)).mul(a.a.mul(.35).add(b.a.mul(.3)).add(.68));
     relief = kibaleNormal(n,metres,scan.data.rg,puddle.oneMinus());
-    mappedRough = scan.data.a.sub(damp.mul(.36)).clamp(.08,1);
+    // Rain polishes the ground. A bank that is only damp stays matte, or it mirrors blue sky from deep shade.
+    mappedRough = scan.data.a.sub(scalar(u.uWet).mul(.34).max(damp.mul(.10))).clamp(.08,1);
     ao = ao.mul(smoothstep(.02,.5,scan.data.b).mul(.45).add(.55));
   }
   const color = albedoGround.mul(scalar(u.uWet).mul(-.3).add(1))
