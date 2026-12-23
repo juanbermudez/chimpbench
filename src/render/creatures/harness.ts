@@ -581,7 +581,7 @@ function barkColor(_id: number, out: THREE.Color) { out.copy(bark.color); return
 const assets = studio ? createDefaultAssets(renderer, { bc: false, etc2: false, astc: false }, null) : undefined;
 const assetPump = assets && createAssetPump(assets);
 const layer = createCreatures({ scene, world, container: stage, groundHeight, treeAnchor, trunkAt, barkColor, assets,
-  coat: !!studio, groundedGait: studio ? true : undefined, plantedHeight: studio ? groundHeight : undefined,
+  coat: !!studio, heroFamily: studio ? null : undefined, groundedGait: studio ? true : undefined, plantedHeight: studio ? groundHeight : undefined,
 }) as ReturnType<typeof createCreatures> & { debug: {
   clip: string | null; attention: boolean; lodFade: boolean; blink: boolean;
   groomee?: number; anim?: (id: number) => { lod: number } | undefined;
@@ -666,7 +666,7 @@ function renderStudio() {
       draw.material = studioMaterial;
       draw.visible = studioPacking.bind(draw) && (draw.name !== 'chimps-lod3-groom' || studio.groom);
       const slots = draw.geometry.getAttribute('aSlot');
-      if (draw.name === 'chimps-lod3-adult' && draw.count && slots) slot = slots.getX(0);
+      if (draw.name === 'chimps-lod3' && draw.count && slots) slot = slots.getX(0);
     } else if (draw.name.startsWith('chimps-coat') && studioCoat) {
       draw.material = studioCoat;
       draw.visible = studioPacking.bind(draw) && studio.groom;

@@ -22,7 +22,7 @@ import {
   Fn, attribute, cameraPosition, cameraProjectionMatrix, cameraViewMatrix, float, int, mix, mrt, normalGeometry, normalLocal, positionGeometry,
   positionWorld, reference, screenCoordinate, smoothstep, step, texture, varyingProperty, vec2, vec3, vec4, wgsl, wgslFn,
 } from 'three/tsl';
-import { EAR, EYE } from '../creatures/body';
+import { EAR, EYE, PORTRAIT_NOSTRIL } from '../creatures/body';
 import { BODY_STATE, EYE_FRONT, EYE_RIM, FINGERTIP, PALM, SHOULDER } from '../creatures/material';
 import { ARM_ABDUCT, B, ROW } from '../creatures/rig';
 import type { LightBridge } from './env-bridge-stub';
@@ -259,7 +259,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let clump = mix(0.5, rawClump, clumpK);
   // Sweep the hair back from the cheek and over the crown. Filter across the
   // fibres so steep cheek normals do not wash the hairline out to a solid band.
-  let head = select(0.0, smoothstep(0.048, 0.077, bind.z), part == 2.0);
+  let head = select(0.0, smoothstep(0.048, 0.077, bind.z), part == 2.0 || (part < 2.0 && bind.y > 1.04));
   let cap = smoothstep(1.16, 1.21, bind.y);
   let acrossCoat = abs(bind.x) - 0.14 * (bind.y - 1.12) + (1.0 - cap) * 0.5 * (0.09 - bind.z);
   let headP = vec3f(acrossCoat * 760.0 + 4.5 * rawClump, 120.0 * bind.y, 105.0 * bind.z);
@@ -291,7 +291,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   // P2.y is the swelling (above 0) or the infant's tail tuft (below 0); P2.z is the pale chin beard.
   let tuft = max(-p2.y, 0.0) * smoothstep(0.3, 0.75, regB.x * (0.55 + 0.9 * strandV) + 0.25 * (clump - 0.5));
   furCol = mix(furCol, vec3f(0.78, 0.76, 0.70) * (0.8 + 0.3 * strand), clamp(tuft, 0.0, 1.0));
-  furCol = mix(furCol, vec3f(0.46, 0.44, 0.40) * (0.75 + 0.5 * strand), clamp(p2.z * select(regC.z, 0.0, part == 9.0) * (0.4 + 0.8 * strand), 0.0, 0.85));
+  furCol = mix(furCol, vec3f(0.46, 0.44, 0.40) * (0.75 + 0.5 * strand), clamp(0.2 * p2.z * select(regC.z, 0.0, part == 9.0) * (0.4 + 0.8 * strand) * fur * smoothstep(0.055, 0.085, bind.z), 0.0, 0.85));
 
   // Skin.
   let pores = vec2f(chimpNoise(bind * 90.0), chimpNoise(bind * 260.0)) - 0.5;
@@ -313,15 +313,20 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let bridge = face * (1.0 - smoothstep(0.3, 1.0, length(vec2f(bind.x, bind.y - 1.148) / vec2f(0.016, 0.025))));
   let apex = face * (1.0 - smoothstep(0.4, 1.0, length(vec2f(eyeD.x, bind.y - 1.189) / vec2f(0.033, 0.014))));
   let pigment = mix(0.55, 1.0, adultSkin);
+  // Pigment comes in patches: charcoal over the brow and round the eyes, thinner on the muzzle, freckled between.
+  let patches = 0.62 * chimpNoise(bind * 46.0) + 0.38 * chimpNoise(bind * 118.0);
+  let dusk = max(1.0 - smoothstep(0.011, 0.030, length(eyeD.xy * vec2f(0.8, 1.0))), smoothstep(1.172, 1.182, bind.y));
+  let depth = clamp(0.62 * dusk + 1.6 * (patches - 0.42), 0.0, 1.0) * mix(0.55, 1.0, mot) * (0.35 + 0.65 * adultSkin) * smoothstep(1.03, 1.05, bind.y) * skinM;
+  skinCol = mix(skinCol, skinCol * vec3f(0.34, 0.37, 0.43), depth);
   skinCol *= 1.0 + pigment * (0.08 * bridge + 0.10 * apex - vec3f(0.17, 0.23, 0.25) * socket);
   // Fibres at the root receive less light from their neighbours. Tip
   // scattering brings back detail under rim light without lifting the whole coat.
   let rootShade = mix(vec3f(0.54, 0.53, 0.53), vec3f(1.08, 1.025, 0.97), rootDepth);
   var col = mix(furCol * select(vec3f(1.0), rootShade, card), skinCol, skinM);
   col = mix(col, p1.rgb * vec3f(0.78, 0.66, 0.66), regA.z * 0.8);
-  let nose = vec2f(abs(bind.x) - 0.0085, (bind.y - 1.1285) * 1.6);
-  let nostril = (1.0 - smoothstep(0.0028, 0.0048, length(nose))) * smoothstep(0.136, 0.14, bind.z) * skinM;
-  col *= 1.0 - 0.8 * nostril;
+  let nose = vec2f(abs(bind.x) - ${f(PORTRAIT_NOSTRIL[0])}, (bind.y - ${f(PORTRAIT_NOSTRIL[1])}) * 1.6);
+  let nostril = (1.0 - smoothstep(0.0034, 0.0056, length(nose))) * smoothstep(0.136, 0.14, bind.z) * skinM;
+  col *= 1.0 - 0.9 * nostril;
   // Fingers and toes are one slab in the mesh, so the gaps between them are dark grooves in bind space, faded before
   // they alias. The arm's bind abduction is undone first so the grooves run along the fingers.
   let hp = vec2f(abs(bind.x) - ${f(SHOULDER[0])}, bind.y - ${f(SHOULDER[1])});
@@ -354,7 +359,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let span = eyeD.x / ${f(EYE.r)};
   let arch = max(0.0, 1.0 - span * span);
   let crease = -0.0018 * arch + 0.00065 * span;
-  let upper = crease + select(0.0100, 0.0070, part == 3.0) * arch * (1.0 - closure);
+  let upper = crease + select(0.0062 + 0.0110 * p5.y, 0.0070, part == 3.0) * arch * (1.0 - closure);
   let lower = crease - 0.0042 * arch * (1.0 - blink);
   let margin = min(upper - eyeD.y, eyeD.y - lower);
   let aa = clamp(fwidth(eyeD.y), 0.00045, 0.0016);
@@ -375,6 +380,25 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
     tear = regA.y * (1.0 - blink);
   }
   col *= 1.0 - 0.22 * tear;
+  // Folds and lines of the skin, deepening with age: over the brow, across the root of the nose, under and beside the
+  // eyes, down the cheeks and round the lips. A height in units of the bump below, and a little shade in the furrows.
+  let bare = skinM * (1.0 - eye) * step(1.05, bind.y) * (1.0 - smoothstep(0.066, 0.074, abs(bind.x)));
+  let old = (0.30 + 0.70 * adultSkin) * (1.0 + 0.7 * p0.a);
+  let wander = chimpNoise(bind * 95.0) + 0.5 * chimpNoise(bind * 210.0) - 0.75;
+  let ax = abs(bind.x);
+  let below = eyeD.xy - vec2f(0.0015, 0.0010);
+  let ring = length(below * vec2f(0.80, 1.0));
+  let lines = vec4f(
+    sin(bind.y * 1150.0 + 420.0 * bind.x * bind.x / 0.045 + 3.2 * wander) * smoothstep(1.190, 1.196, bind.y) * (1.0 - smoothstep(1.204, 1.214, bind.y)) * (1.0 - smoothstep(0.034, 0.05, ax)),
+    sin(bind.y * 1700.0 + 2.6 * wander) * (1.0 - smoothstep(0.007, 0.014, ax)) * smoothstep(1.145, 1.152, bind.y) * (1.0 - smoothstep(1.168, 1.176, bind.y)),
+    sin(ring * 2050.0 + 3.4 * wander) * smoothstep(0.0105, 0.0130, ring) * (1.0 - smoothstep(0.0185, 0.0265, ring)) * (1.0 - smoothstep(-0.003, 0.004, eyeD.y - 0.55 * max(eyeD.x, 0.0))),
+    sin((ax * 0.86 + (bind.y - 1.10) * 0.50) * 1050.0 + 4.6 * wander) * smoothstep(0.030, 0.040, ax) * (1.0 - smoothstep(1.132, 1.144, bind.y)));
+  let lip = sin(bind.x * 1500.0 + 5.0 * wander) * (1.0 - smoothstep(0.024, 0.036, ax)) * smoothstep(1.074, 1.083, bind.y) * (1.0 - smoothstep(1.104, 1.122, bind.y)) * smoothstep(0.115, 0.130, bind.z);
+  let grain = chimpNoise(bind * 520.0) - 0.5;
+  let fine = chimpSeen(bw * 330.0, 0.25, 0.8);
+  let folds = dot(lines, vec4f(0.050, 0.055, 0.075, 0.060)) + 0.022 * lip;
+  let relief = bare * fine * old * (folds + 0.11 * wander) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
+  col *= 1.0 + clamp(3.4 * bare * fine * old * min(folds, 0.0), -0.45, 0.0);
   // Iris and pupil around each eye's forward axis. P4.xy is the gaze in the head frame; P5.y the young animal's
   // larger, darker iris.
   let gaze = p4.xy * 0.0078;
@@ -398,13 +422,14 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   else if (part == 8.0) { col = vec3f(0.019, 0.004, 0.006); }
   else if (part < 2.0) {
     // Open mouth: dark interior along the lip seam; with a grin the seam shows teeth, with gaps.
-    let seam = smoothstep(0.15, 0.6, regC.x) * clamp(p3.y * 2.2, 0.0, 1.0);
     let lips = abs(regC.w * 2.0 - 1.0);
     let teeth = vec3f(0.5, 0.46, 0.36) * (0.78 + 0.22 * smoothstep(0.15, 0.55, abs(sin(bind.x * 560.0))));
     let cover = clamp(p5.w, 0.0, 1.0);
     let exposed = clamp(grin * 1.3, 0.0, 1.0);
+    // Only the skin stretched across the gap is mouth; the lips either side keep their own colour unless a grin bares them.
+    let seam = smoothstep(mix(0.58, 0.15, exposed), mix(0.86, 0.6, exposed), regC.x) * clamp(p3.y * 2.2, 0.0, 1.0);
     let teethM = smoothstep(0.5, 0.78, lips) * (1.0 - 0.5 * smoothstep(0.95, 1.0, lips)) * mix(max(exposed, 0.24 * cover), exposed * (1.0 - cover), smoothstep(0.5, 0.65, regC.w));
-    col = mix(col, mix(vec3f(0.045, 0.012, 0.014), teeth, teethM), seam);
+    col = mix(col, mix(min(vec3f(0.045, 0.012, 0.014), 0.5 * p1.rgb), teeth, teethM), seam);
     col *= 1.0 - 0.35 * smoothstep(0.6, 1.0, regC.x) * (1.0 - seam);
   }
   col *= mix(1.0, 0.58, wet);
@@ -457,8 +482,8 @@ ${shell ? /* wgsl */`
   let rawHeight = vec4f(rawClump, rawStrand, smoothstep(0.35, 0.65, rawClump), sin(wph)) - vec4f(0.5, 0.5, 0.5, 0.0);
   let heightK = vec4f(vec3f(mix(0.75, 0.15, crown) * clumpK, 0.25 * (1.0 - wickK) * strandK, 0.25 * wickK * clumpK) * fur, wrinkleK);
   let poreW = poreK * 0.2 * skinM * brow;
-  let dhx = dot(dpdx(rawHeight), heightK) + dot(dpdx(pores), poreW);
-  let dhy = dot(dpdy(rawHeight), heightK) + dot(dpdy(pores), poreW);
+  let dhx = dot(dpdx(rawHeight), heightK) + dot(dpdx(pores), poreW) + dpdx(relief);
+  let dhy = dot(dpdy(rawHeight), heightK) + dot(dpdy(pores), poreW) + dpdy(relief);
   let dpx = dpdx(world);
   let dpy = dpdy(world);
   let r1 = cross(dpy, n0);
@@ -610,7 +635,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
   // wet fur gets its gloss back. At a grazing angle the Fresnel and both strand lobes can stack into a silver band.
   var specK = mix(mix(0.055, 0.13, s.wet), 1.0 - 0.56 * s.limbSkin, s.skin);
   let facing = smoothstep(0.0, 0.5, abs(dot(n, view)));
-  specK *= mix(0.25, 1.0, max(facing, s.eye));
+  specK *= mix(0.25, 1.0, max(facing, 0.35 * s.eye));
   let specTint = mix(s.coat * 6.0 + vec3f(0.1), vec3f(1.0), clamp(s.skin + s.wet * 0.5, 0.0, 1.0));
   directSpecular *= specK * specTint * (1.0 - s.eye);
   specK *= 1.0 - s.eye + s.cornea;

@@ -92,7 +92,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let wisp = smoothstep(-blur, blur, thick - abs(fract(wisps) - 0.5));
   let covered = 0.78 * (1.0 - smoothstep(0.25, 1.0, u));
   var cover = mix(mix(0.9 * wisp, covered, smoothstep(0.7, 1.3, fwidth(wisps))), strand, seen);
-  cover *= smoothstep(0.0, 0.10, min(lock.x, 1.0 - lock.x) + 0.30 * u) * mix(1.0 - smoothstep(0.30, 0.85, bare), 0.75, beard);
+  cover *= smoothstep(0.0, 0.10, min(lock.x, 1.0 - lock.x) + 0.30 * u) * mix(1.0 - 0.94 * smoothstep(0.35, 1.0, bare), 0.75, beard);
   let threshold = coatDither(pixel, frame);
   var cut = threshold >= cover || threshold < p3.w;
   if (bindFade.w > 0.0) { cut = cut || threshold >= bindFade.w; } else { cut = cut || threshold < -bindFade.w; }
@@ -109,7 +109,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let silver = smoothstep(0.0, 0.12, gray - 0.92 * two);
   tone = mix(tone, vec3f(0.20, 0.19, 0.17), silver * 0.85);
   let pale = beard * mix(0.35, 1.0, clamp(p2.z, 0.0, 1.0));
-  tone = mix(tone, vec3f(0.42, 0.40, 0.36), pale * step(0.30, one));
+  tone = mix(tone, vec3f(0.27, 0.255, 0.23), pale * step(0.30, one));
   tone *= vary * mix(1.0, 0.60, wetAll);
   let gone = p3.x;
   tone = mix(tone, vec3f(dot(tone, vec3f(0.3, 0.59, 0.11))) * 0.55, gone);
@@ -161,13 +161,13 @@ fn coatShade(n: vec3f, geometric: vec3f, view: vec3f, keyDir: vec3f, keyLight: v
   let a2 = pow(sqrt(max(0.0, 1.0 - pow(dot(t2, h), 2.0))), broad);
   let tint = s.albedo / max(1e-4, max(s.albedo.x, max(s.albedo.y, s.albedo.z)));
   let lit = smoothstep(-0.10, 0.45, turned) * mix(0.25, 1.0, s.open);
-  let glint = key * lit * (a1 * mix(0.017, 0.045, s.wet) * (0.35 + 1.3 * s.seed) + a2 * tint * 0.0085);
+  let glint = key * lit * (a1 * mix(0.017, 0.045, s.wet) * (0.55 + 0.9 * s.seed) + a2 * tint * 0.0085);
   // Light coming through the fringe from behind.
   let behind = pow(clamp(dot(-view, keyDir), 0.0, 1.0), 4.0) * s.tip;
   let through = key * behind * tint * (0.010 + 0.55 * dot(s.albedo, vec3f(0.3333)));
   // The sky, mirrored around the strand: brightest where the strand lies across the view.
   let fresnel = 0.022 + 0.16 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 4.0);
-  let sheen = mirror * fresnel * mix(0.30, 1.0, sinV) * (0.40 + 1.0 * s.seed) * s.open * occlusion.z * mix(0.62, 1.05, s.wet);
+  let sheen = mirror * fresnel * mix(0.30, 1.0, sinV) * (0.55 + 0.75 * s.seed) * s.open * occlusion.z * mix(0.62, 1.05, s.wet);
 
   // The terms the body is lit with besides (tsl-chimp.ts), so skin and coat sit in the same light.
   let opening = smoothstep(-0.35, 0.65, geometric.y) * s.open;

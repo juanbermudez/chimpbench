@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { buildChimpGeometry } from '../src/render/creatures/body';
+import { buildPortraitGeometry } from '../src/render/creatures/body';
 import { COAT, coatTriangles, coatVertices, growCoat, type CoatLevel } from '../src/render/creatures/coat';
 import { HERO_TRIANGLE_BUDGET } from '../src/render/creatures';
 import { B, BONE_COUNT } from '../src/render/creatures/rig';
 
-const body = buildChimpGeometry(0.0125).geometry;
+const body = buildPortraitGeometry(0.0125, 0.0068);
 const coats = Object.fromEntries((Object.keys(COAT) as CoatLevel[]).map(level => [level, growCoat(body, COAT[level])])) as Record<CoatLevel, THREE.BufferGeometry>;
 
 test('each coat is the size its budget was set for', () => {
@@ -18,7 +18,7 @@ test('each coat is the size its budget was set for', () => {
 });
 
 test('the close-up body and its coat stay inside the focal animal\'s limit', () => {
-  const hero = buildChimpGeometry(0.009).geometry.index!.count / 3;
+  const hero = buildPortraitGeometry(0.0125).index!.count / 3;
   assert.ok(hero + coatTriangles(COAT.close) <= HERO_TRIANGLE_BUDGET, `${hero} + ${coatTriangles(COAT.close)}`);
 });
 

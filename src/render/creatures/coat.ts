@@ -55,7 +55,8 @@ export function hairTract(p: THREE.Vector3, limbs: Limbs, out: THREE.Vector3): T
   // The head: back over the crown, falling at the nape; the cheeks back and down, away from the face.
   lean(out, smoothstep(p.y, 1.06, 1.12), s * 0.3 * smoothstep(ax, 0.02, 0.07), -0.86, -0.5);
   lean(out, smoothstep(p.y, 1.14, 1.19) * smoothstep(p.z, -0.075, -0.03), s * 0.22 * smoothstep(ax, 0.01, 0.06), -0.12, -1);
-  lean(out, bell(p.y, 1.0, 1.1, 0.02) * smoothstep(p.z, 0.075, 0.1), s * 0.12, -0.95, 0.3);
+  // Under the jaw it runs back to the throat, so no goatee hangs from the chin.
+  lean(out, bell(p.y, 1.0, 1.1, 0.02) * smoothstep(p.z, 0.05, 0.08), s * 0.25, -0.55, -0.8);
   return out;
 }
 
@@ -71,8 +72,9 @@ export function hairLength(p: THREE.Vector3, limbs: Limbs): number {
   length = lerp(length, 0.042, limbs.shin);
   length = lerp(length, 0.012, limbs.foot);
   const head = smoothstep(p.y, 1.05, 1.11);
-  length = lerp(length, 0.050, head);                                                            // cheeks and nape
+  length = lerp(length, 0.054, head);                                                            // cheeks and nape
   length = lerp(length, 0.030, smoothstep(p.y, 1.13, 1.18) * smoothstep(p.z, -0.08, 0.02));        // the crown
+  length = lerp(length, 0.019, (1 - smoothstep(p.y, 1.055, 1.085)) * smoothstep(p.z, 0.03, 0.06) * smoothstep(p.y, 1.02, 1.045));   // under the jaw
   return lerp(length, 0.013, head * smoothstep(p.z, 0.078, 0.1));                                  // round the face
 }
 
@@ -140,9 +142,10 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const beard = centre.z > 0.07 ? Math.min(aRegC.getZ(u), aRegC.getZ(v), aRegC.getZ(w)) : 0;
     readLimbs(u);
     const sparse = 1 - 0.55 * smoothstep(centre.z, 0.03, 0.08) * bell(centre.y, 0.62, 0.98, 0.04) * (1 - smoothstep(Math.abs(centre.x), 0.085, 0.125));
-    const cover = Math.max(smoothstep(fur, 0.25, 0.6) * sparse, 0.22 * smoothstep(beard, 0.2, 0.6));
+    const cover = Math.max(smoothstep(fur, 0.25, 0.6) * sparse, 0.5 * smoothstep(beard, 0.2, 0.6));
     if (!(area > 0) || cover <= 0) continue;
-    total += area * cover / Math.max(0.012, hairLength(centre, limbs));
+    // The head is looked at closest and its hair is short and fine: it takes twice its share.
+    total += area * cover * (1 + 1.3 * smoothstep(centre.y, 1.04, 1.09)) / Math.max(0.012, hairLength(centre, limbs));
     triangles.push(t); sums.push(total);
   }
   if (!triangles.length) throw new Error('The body has no coat to grow');
@@ -176,9 +179,9 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const seed = random(), stray = random() < 0.1 ? 1 : 0, bare = aRegA.getX(anchor);
     const beard = bare > 0.5 && root.z > 0.07 && aRegC.getZ(anchor) > 0.15 ? 1 : 0;
     const length = (beard ? 0.012 : hairLength(root, limbs)) * (0.72 + 0.5 * random()) * (1 + 0.22 * stray);
-    const width = (beard ? 0.0042 : Math.min(0.0115, 0.0035 + 0.13 * length)) * spec.width * (0.75 + 0.5 * random());
+    const width = (beard ? 0.0030 : Math.min(0.0115, 0.0035 + 0.13 * length)) * spec.width * (0.75 + 0.5 * random());
     // Under hair lies flat, the locks over it stand off, and a few strays stand clear of the coat.
-    const lift = length * (0.07 + 0.20 * random() + 0.16 * stray);
+    const lift = length * (0.07 + 0.20 * random() + 0.16 * stray) + 0.0045 * beard;
     // Turned about its own length, a lock is seen from the side as well as from above.
     const roll = (random() - 0.5) * (random() < 0.3 ? 2.6 : 1.1), sway = (random() - 0.5) * 0.5;
     const bend = (random() - 0.5) * 0.5;

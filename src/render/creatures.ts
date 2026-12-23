@@ -5,7 +5,7 @@
 // Reads World; never writes it.
 import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
-import { buildChimpGeometry } from './creatures/body';
+import { buildChimpGeometry, buildPortraitGeometry, PORTRAIT_SPACING } from './creatures/body';
 import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
 import { closeAdultGroom } from './creatures/groom-detail';
 import { COAT, growCoat, type CoatLevel } from './creatures/coat';
@@ -806,7 +806,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null, heroFadeT = LOD_FADE;
   const heroPick = createHeroPick();
   // The recovered adult is a diagnostic until its close-up passes the art comparison.
-  const previewAdult = typeof location !== 'undefined' && new URLSearchParams(location.search).get('hero') === 'adult-male';
+  // (The close-up head of a front end that draws the coat is every animal's, so there it has nothing to preview.)
+  const previewAdult = !ctx.coat && typeof location !== 'undefined' && new URLSearchParams(location.search).get('hero') === 'adult-male';
   let adult: { body: LodMesh; groom: LodMesh } | null = null;
   const adultMale = (c: Chimp) => c.sex === 'male' && (c.stage === 'adult' || c.stage === 'elder');
   function offerHero(kind: 'procedural' | 'asset', geometry: THREE.BufferGeometry) {
@@ -842,7 +843,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
   const heroUnavailable = (reason: string) => { debug.hero.asset = `unavailable: ${reason}`; };
   let stopHero: (() => void) | null = null;
-  if (ctx.assets) {
+  // (Under the close coat level 3 is body.ts buildPortraitGeometry, and no model is asked for.)
+  if (ctx.assets && !ctx.coat) {
     // The manager hands over a parsed scene once its manifest is read and the file has been through its queue. A file
     // this build cannot draw is refused here, and the manager then tries the version 1 model.
     stopHero = requestHero(ctx.assets, HERO_ASSET_PRIORITY, (value, id) => {
@@ -870,7 +872,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         return false;
       }
     }, heroUnavailable, previewAdult ? 'adult-male' : ctx.heroFamily);
-  } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
+  } else if (!ctx.coat && typeof window !== 'undefined' && typeof fetch === 'function') {
     void loadHeroChimpAsset({ onFail: heroUnavailable }).then(g => {
       if (!g) return;
       debug.hero.asset = 'loaded';
@@ -948,11 +950,13 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const coatLevels: CoatLevel[] = ctx.coat ? ['near', 'close'] : [];
   let pendingCoats = coatLevels.length;
   const LOD_RES = [0.0125, 0.019, 0.033, 0.009];
+  // Under a coat levels 0 and 3 are one body with a finer head (body.ts buildPortraitGeometry), at these spacings.
+  const HEAD_RES: Record<number, number | undefined> = ctx.coat ? { 0: 0.0068, 3: PORTRAIT_SPACING } : {};
   const scheduleLod = () => {
     lodTimer = window.setTimeout(() => {
       const level = pendingLods.shift();
       if (level === undefined || disposed) return;
-      const { geometry } = buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3);
+      const geometry = HEAD_RES[level] ? buildPortraitGeometry(LOD_RES[0], HEAD_RES[level]) : buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3).geometry;
       makeLod(geometry, level);
       if (level === 0) for (const coat of coatLevels) makeCoat(growCoat(geometry, COAT[coat]), coat);
       if (pendingLods.length) scheduleLod();
@@ -973,7 +977,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       if (!pendingLods.length && !pendingCoats) { lodWorker?.terminate(); lodWorker = null; }
     };
     lodWorker.onerror = () => { lodWorker?.terminate(); lodWorker = null; if (!disposed && pendingLods.length) scheduleLod(); };
-    for (const level of pendingLods) lodWorker.postMessage({ level, h: LOD_RES[level], lo: level !== 0 && level !== 3, coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
+    for (const level of pendingLods) {
+      const head = HEAD_RES[level];
+      lodWorker.postMessage({ level, h: LOD_RES[head ? 0 : level], lo: level !== 0 && level !== 3, head, coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
+    }
   } catch { lodWorker = null; scheduleLod(); }
 
   // Viewport size from a ResizeObserver: reading clientWidth/Height inside the frame forces a synchronous style
@@ -1142,7 +1149,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.mottle = clamp((smoothstep(3, 12, age) * 0.6 + smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * hash01(c.id, 7)), 0, 1);
     a.gray = smoothstep(24, 42, age) * (0.55 + 0.45 * hash01(c.id, 8));
     a.beard = smoothstep(10, 22, age) * (0.4 + 0.5 * hash01(c.id, 11));
-    a.bald = smoothstep(16, 32, age) * (c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3);
+    a.bald = smoothstep(16, 32, age) * (c.sex === 'female' ? 1 : 0.55) * (hash01(c.id, 12) > 0.5 ? 1 : 0.2);
     a.tuft = 1 - smoothstep(3, 5.5, age);
   }
 
