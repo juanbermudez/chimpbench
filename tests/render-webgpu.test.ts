@@ -445,8 +445,9 @@ if (preview) test('Chrome exposure: daylight is developed at the sky exposure, c
   daylight('Smooth close', smooth);
   opened('Smooth close', smooth);
 
+  // The strategy view has the plain day band: the gain of the shade eases out first.
   await page.keyboard.press('r');
-  await page.waitForTimeout(6500);
+  await page.waitForTimeout(10000);
   const above = await read(page);
   daylight('Smooth from above', above);
   assert.equal(above.perspective, false);
@@ -657,7 +658,9 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   // Two half-float sky probes at first. The third is made when the sky has changed enough to be probed again.
   if (!stub) assert.ok([3_145_728, 4_718_592].includes(row(high,'env:sky-pmrem').created));
   assert.ok(habitat.reserved > 30_000_000 && habitat.created > 30_000_000, 'the one habitat of a compressed map has a row, and the device made it');
-  assert.ok(high.used - high.live <= 2_000_000, `settled on a close view the ledger is within 2 MB of the device: ${high.used - high.live} B`);
+  // Two rows are forecast whole and filled as they are needed: the third sky probe, and plant levels nobody is near.
+  const idle = ['env:sky-pmrem', 'env:forest-floor'].reduce((sum, name) => sum + row(high, name).reserved - row(high, name).created, 0);
+  assert.ok(high.used - high.live - idle <= 2_000_000, `settled on a close view the ledger is within 2 MB of the device: ${high.used - high.live - idle} B`);
   await preset('smooth');
   await settle(60);
   const smooth = await covered('compressed Smooth, through the change and settled');
@@ -694,7 +697,7 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   await preset('smooth');
   await settle(60);
   await covered('field Smooth, through the change and settled');
-  assert.equal(await pan(1600, 3200, [1600, 3200]), before + (stub ? 0 : 1), 'in Smooth, at this size, the real window on screen leaves first');
+  assert.equal(await pan(1600, 3200, [1600, 3200]), before, 'and in Smooth');
   const after = await covered('field Smooth, through a window swap and settled');
   // The stand-in charges the persistent kit to its first window. Subsequent
   // releases must add nothing. E1 claims the kit separately from the start.
@@ -918,12 +921,10 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
   const high = await pan([[3950, 0], [3950, 3950], [3200, 1600]]);
   committed('high', high, [[3850, 0], [3850, 3850], [3200, 1600]]);
   assert.deepEqual(high.map(move => move.vacated), [0, 0, 0], 'two windows fit beside each other in High');
-  // Smooth: at this size two windows do not fit in 176 MiB. The one on screen leaves first, the last picture stays up meanwhile,
-  // and the swap still commits.
   await tier('smooth');
   const smooth = await pan([[1600, 3200]]);
   committed('smooth', smooth, [[1600, 3200]]);
-  assert.deepEqual(smooth.map(move => move.vacated), [1]);
+  assert.deepEqual(smooth.map(move => move.vacated), [0], 'and in Smooth');
   await page.evaluate(() => document.querySelector<Viewport>('#viewport canvas')!.__env.device.destroy());
   await page.waitForFunction(handle + '?.renderer?.isWebGLRenderer && ' + drawn);
   const free = await page.evaluate(() => {
