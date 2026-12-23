@@ -507,7 +507,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // Two windows do not fit under the cap (Smooth on a field map): the one on screen leaves the GPU first. From then
     // until the next one is committed the frame is held, so the last picture stays up and nothing else is created.
     let windowOff = false;
-    /** When the focus of a close view left the ground there is (0: it has not). */
+    /** When a close view jumped to where the window on screen does not reach (0: it has not). */
     let astrayAt = 0;
     function disposeWindow(w: EnvWindow) {
       field!.dispose(w);
@@ -867,8 +867,10 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         // A close view has come down where the window on screen has no trees, and further out no ground. The last
         // picture stays up while the window it needs is made, with the time a frame would have taken.
         const astray = swapping && perspective && !shot && Math.hypot(t.x - win.origin[0], t.z - win.origin[1]) > FIELD_RING_INNER;
-        if (!astray) astrayAt = 0; else astrayAt ||= now;
-        const wait = astray && now - astrayAt < ASTRAY_HOLD_MS;
+        // Only after a jump: a follow that has outrun its window a little is better off with sparse ground than a stop.
+        if (!astray) astrayAt = 0;
+        else if (!astrayAt && (rig.followGliding || camera !== lastCamera || camera.position.distanceTo(lastEye) > FIELD_RING_INNER / 2)) astrayAt = now;
+        const wait = astrayAt > 0 && now - astrayAt < ASTRAY_HOLD_MS;
         const next = swap.step(wait ? FIELD_SWAP_BUDGET_MS.astray : smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
         if (next) commitWindow(next);
         if (windowOff || (wait && !next)) return;

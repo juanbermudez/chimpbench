@@ -28,8 +28,11 @@ import type { GpuLedger } from './ledger';
 
 /** Per-frame slice in milliseconds: High and Smooth. */
 export const FIELD_SWAP_BUDGET_MS = { high: 2.0, smooth: 1.0, astray: 10 } as const;
-/** The longest a close view keeps its last picture while the window under it is made (ms). */
-export const ASTRAY_HOLD_MS = 4000;
+/**
+ * The longest a close view keeps its last picture while the window under it is made (ms). It takes about 1.5 s, and up
+ * to 7 s in the first seconds of a page, while the GPU process still compiles what the page opened with.
+ */
+export const ASTRAY_HOLD_MS = 15_000;
 
 export interface FieldSwap<W> {
   /** A swap is under way (building, binding, compiling, or held for memory). */
