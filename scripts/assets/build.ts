@@ -154,7 +154,9 @@ const legacyAliases = new Set([legacyHeroId, 'chimp-hero-adult']);
 const previousFile = 'scripts/assets/inputs/kibale.previous-manifest.json';
 const detailPattern = /^assets\/manifest\.kibale-detail\.[a-f0-9]{16}\.json$/;
 const decoderNoticeId = 'kibale/decoder-notices';
-const isKibaleDetail = (entry: AssetEntry) => entry.tier === 2 &&
+/** The scanned forest pack has its own bake (forest-bake.ts, forest-register.ts). Publishing Kibale leaves it alone. */
+const isForest = (entry: AssetEntry) => entry.group === 'forest';
+const isKibaleDetail = (entry: AssetEntry) => entry.tier === 2 && !isForest(entry) &&
   (entry.owner === 'env' || (entry.id === decoderNoticeId && entry.owner === 'common' && entry.kind === 'bin'));
 
 function verifyFallback(asset: PackedAsset, assets: Map<string, PackedAsset>) {
@@ -389,7 +391,7 @@ export function publish(fragments: PackFragment[], mode: 'write' | 'check', root
   const preserve = old ? expandManifest(old, root, true).filter(entry => !legacyAliases.has(entry.id) &&
     entry.file !== heroFile && entry.id !== 'kibale/detail-manifest' && !assets.has(entry.id) &&
     (entry.owner === 'common' ? !normal.some(fragment => fragment.directories.includes(dirname(entry.file))) :
-      !owns.has(entry.owner))) : [];
+      isForest(entry) || !owns.has(entry.owner))) : [];
   for (const entry of preserve) readEntry(root, entry);
   const files = new Map(Array.from(assets.values(), ({ entry, data }) => [`public/${entry.file}`, data]));
   const compact = (entry: AssetEntry): AssetEntry => {

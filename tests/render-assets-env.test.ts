@@ -40,7 +40,8 @@ const recipes = readJson<MeshInput>(join(inputs, 'kibale.meshes.json'));
 const entries = expandManifest(manifest);
 const byId = new Map(entries.map(entry => [entry.id, entry]));
 const data = (id: string) => readFileSync(join('public', byId.get(id)!.file));
-const env = entries.filter(entry => entry.owner === 'env');
+const forest = entries.filter(entry => entry.group === 'forest');
+const env = entries.filter(entry => entry.owner === 'env' && !forest.includes(entry));
 const ktxEntries = env.filter(entry => entry.kind === 'ktx2');
 const models = env.filter(entry => entry.kind === 'glb');
 const qualified = (id: string) => `kibale/${id}`;
@@ -361,13 +362,13 @@ test('Three Basis CPU matrix matches declared per-target residency', async () =>
     'astc-only': { astcSupported: true },
   };
   const producers = readJson<{ assets: { id: string; gpuBytesByFormat: Record<string, number> }[] }>(join(inputs, 'kibale.recipes.json'));
-  const forest = readJson<typeof producers>(join(inputs, 'forest.sources.json'));
-  const declared = new Map([...producers.assets, ...forest.assets].map(asset => [asset.id, asset.gpuBytesByFormat]));
+  const scans = readJson<typeof producers>(join(inputs, 'forest.sources.json'));
+  const declared = new Map([...producers.assets, ...scans.assets].map(asset => [asset.id, asset.gpuBytesByFormat]));
   const totals: Record<string, number> = {};
   for (const format of Object.keys(matrix) as (keyof typeof matrix)[]) {
     // Opaque colour goes through a transcoder without BC7 where there is no ETC2 (manager.ts, opaque()).
     const transcode = basisCpu(matrix[format]), opaque = format === 'bc' ? basisCpu({ dxtSupported: true }) : transcode;
-    for (const entry of ktxEntries) {
+    for (const entry of [...ktxEntries, ...forest.filter(item => item.kind === 'ktx2')]) {
       const decoded = await (entry.meta?.channels === 'C' ? opaque : transcode)(data(entry.id));
       const size = decoded.faces.flatMap(face => face.mipmaps).reduce((n, mip) => n + mip.data.byteLength, 0);
       assert.equal(size, declared.get(entry.id)?.[format], `${entry.id} ${format}`);
@@ -444,7 +445,7 @@ function fragment(id: string, assets: PackFragment['assets']): PackFragment {
 }
 
 function envFixture(): PackFragment {
-  const assets = entries.filter(entry => (entry.owner === 'env' || entry.id === qualified('decoder-notices')) &&
+  const assets = entries.filter(entry => !forest.includes(entry) && (entry.owner === 'env' || entry.id === qualified('decoder-notices')) &&
     entry.meta?.submanifest !== 1).map(entry => {
     const primary = entry.array ? byId.get(entry.array.name) : entry;
     const descriptor = primary?.kind === 'ktx2' ? inspectKtx(data(primary.id)) : undefined;
@@ -557,6 +558,14 @@ test('publisher merges both fragment orders, preserves foreign hashes, and retai
       assert.deepEqual(readJson<AssetManifest>(join(a, path)).entries.find(item => entry.id === item.id), entry);
       verifyDigest(join(a, 'public', entry.file), entry.sha256);
     }
+    // The forest pack comes from another bake: publishing this one neither drops its entries nor removes its files.
+    const listed = readJson<AssetManifest>(join(solo, path)), pack = forest[0], packFile = join(solo, 'public', pack.file);
+    await mkdir(dirname(packFile), { recursive: true });
+    await writeFile(packFile, data(pack.id));
+    await writeFile(join(solo, path), canonical({ ...listed, entries: [...listed.entries, pack].sort((x, y) => x.id < y.id ? -1 : 1) }) + '\n');
+    assert.ok(publish([version(4)], 'write', solo));
+    assert.deepEqual(readJson<AssetManifest>(join(solo, path)).entries.find(entry => entry.id === pack.id), pack);
+    verifyDigest(packFile, pack.sha256);
     console.log('Root manifests (solo, merged)', soloBytes.length, combined.length);
   });
 });
@@ -1317,9 +1326,7 @@ test('manifest, local and nested URL delivery, layer ordering and budgets', asyn
     typeof value==='string'||typeof value==='number'),entry.id);
   const pointer=manifest.entries.find(entry=>entry.id==='kibale/detail-manifest')!;
   assert.equal(pointer.meta?.submanifest,1);
-  // The pointer names the deferred groups only. The scanned forest pack is listed in the root manifest.
-  const rootIds=new Set(manifest.entries.map(entry=>entry.id));
-  const groups=Array.from(new Set(env.filter(entry=>entry.tier===2&&entry!==byId.get(pointer.id)&&!rootIds.has(entry.id)).map(entry=>entry.group))).sort();
+  const groups=Array.from(new Set(env.filter(entry=>entry.tier===2&&entry!==byId.get(pointer.id)).map(entry=>entry.group))).sort();
   assert.deepEqual(String(pointer.meta?.groups).split(','),groups);
   assert.equal(manifest.version, 1);
   assert.deepEqual(manifest.budgets, budgets);
