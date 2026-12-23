@@ -342,15 +342,19 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
     const cards = kind === 'leaves' && options.wind === 'crown' && !mesh.userData.shadowOnly ? mesh.geometry
       : kind === 'wood' && (mesh.name === 'buttresses' || mesh.name === 'logs') ? mesh.geometry : null;
     return kind ? [{ mesh, original, kind, cards, finer: null as T.BufferGeometry | null,
-      base: null as T.MeshStandardNodeMaterial | null, active: null as Owner | null }] : [];
+      base: null as T.MeshStandardNodeMaterial | null, active: null as Owner | null,
+      worn: undefined as KibaleMaterialSet[typeof kind] }] : [];
   });
   resources.own({ dispose: () => { for (const binding of bindings) binding.active?.dispose(); } });
   let current: KibaleMaterialSet | undefined;
   return function* (set: KibaleMaterialSet, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs): Generator<void, void, void> {
     if (current === set) return;
-    for (const binding of bindings) {
+    // A scan that is being replaced has left the GPU, and a mesh still drawn with it would send it up again. Those
+    // change at once and come first. What replaces the older surfaces, which stay, may take a frame a mesh.
+    const leaving = (binding: typeof bindings[number]) => !!binding.worn?.scan;
+    for (const binding of [...bindings.filter(leaving), ...bindings.filter(binding => !leaving(binding))]) {
       const { mesh, original, kind } = binding;
-      if (set[kind] === current?.[kind]) continue;
+      if (set[kind] === binding.worn) continue;
       if (!(mesh.material instanceof T.MeshStandardNodeMaterial)) continue;
       binding.base ??= mesh.material;
       const { cards } = binding;
@@ -373,7 +377,9 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
       rebind(mesh,color);
       binding.active?.dispose();
       binding.active = materials;
-      yield;
+      const atOnce = !!binding.worn?.scan;
+      binding.worn = set[kind];
+      if (!atOnce) yield;
     }
     current = set;
   };
@@ -549,6 +555,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const prepared = new WeakMap<EnvWindow,WaterSync>();
   const streams = new WeakMap<EnvWindow, ReturnType<typeof streamedSurfaces>>();
   const streamTile = options.kibale ? streamedSurfaces([tile], owner, rebindPrepass) : undefined;
+  let dressing: { win: EnvWindow; set: KibaleMaterialSet; steps?: Generator<void, void, void> } | null = null;
   const installing = new WeakMap<EnvWindow,Generator<void,void,void>>();
   interface WindowCost {
     name: string; inventory: GpuInventory; release?: () => void;
@@ -758,8 +765,10 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       const { win, camera, env, elapsed, dt }=frame;
       const kibale = options.kibale?.();
       if (kibale) {
-        const dress = streams.get(win)?.(kibale, windowMaps(win), history, sceneOutputs);
-        if (dress) runSteps(dress);
+        // Surfaces that land while a window is on screen go on a mesh a frame: each compiles as it is first drawn.
+        if (dressing?.win !== win || dressing.set !== kibale)
+          dressing = { win, set: kibale, steps: streams.get(win)?.(kibale, windowMaps(win), history, sceneOutputs) };
+        dressing.steps?.next();
         if (streamTile) runSteps(streamTile(kibale, u, history, sceneOutputs));
       }
       const layers=view.layers ?? defaults;
