@@ -653,8 +653,12 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   await settle(200);
   const high = await covered('compressed High, settled');
   const habitat = row(high, stub ? 'habitat' : 'env:win:1');
-  const hero = row(high, 'asset:chimp/legacy/hero-v1');
-  assert.deepEqual([hero.reserved,hero.created], [1_211_976,1_211_976], 'forecast the widened hero index');
+  // Close animals wear a coat of hair here, so the sculpted hero is never fetched. Each packed body and coat is
+  // forecast to the byte, the coat of the one animal at the hero level being the largest.
+  const hero = row(high, 'asset:chimp/legacy/hero-v1'), meshes = high.table.filter(line => line.name.startsWith('chimp-mesh:'));
+  assert.deepEqual([hero.reserved, hero.created], [0, 0], 'no sculpted hero beside the coats');
+  assert.deepEqual(meshes.map(line => line.created), meshes.map(line => line.reserved), 'forecast every packed body and coat');
+  assert.equal(Math.max(...meshes.map(line => line.created)), 8_352_800, 'the close coat is on the device');
   // Two half-float sky probes at first. The third is made when the sky has changed enough to be probed again.
   if (!stub) assert.ok([3_145_728, 4_718_592].includes(row(high,'env:sky-pmrem').created));
   assert.ok(habitat.reserved > 30_000_000 && habitat.created > 30_000_000, 'the one habitat of a compressed map has a row, and the device made it');
