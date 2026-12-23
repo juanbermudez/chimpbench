@@ -24,12 +24,31 @@ import { historyBytes, previousZBytes } from './traa';
 export type LedgerOwner = 'core' | 'char' | 'env';
 
 /**
- * Peak GPU bytes per shipping tier: 290 MiB in High, 176 MiB in Smooth. The tiers had 210 and 140 MiB before the
- * scanned forest pack, which is 76 MiB of block compressed textures in High and 19 MiB at half detail in Smooth.
- * Measured on the field map at 1440 x 900, device ratio 2: 264 MiB in High, with room for the next field window beside
- * the one on screen, and 160 MiB in Smooth.
+ * Peak GPU bytes per shipping tier at 1440 x 900, device ratio 2: 304 MiB in High, 200 MiB in Smooth. The tiers had
+ * 210 and 140 MiB before the scanned forest pack, which is 76 MiB of block compressed textures in High and 19 MiB at
+ * half detail in Smooth. Measured on the field map at that size: 268 MiB in High and 163 MiB in Smooth. Both leave
+ * room for the next field window (some 20 MiB) beside the one on screen.
  */
-export const LEDGER_CAP = { high: 304_087_040, smooth: 184_549_376 } as const;
+export const LEDGER_CAP = { high: 318_767_104, smooth: 209_715_200 } as const;
+
+/** The sizes a picture is drawn and shown at (outputSizes). */
+export interface PictureSizes { internalW: number; internalH: number; nativeW: number; nativeH: number }
+/** What grows with the picture: the scene's targets, two banks of history and the previous depth. */
+function pictureBytes(s: PictureSizes): number {
+  return s.internalW * s.internalH * 20 + historyBytes(s.nativeW, s.nativeH) + previousZBytes(s.internalW, s.internalH);
+}
+const MEASURED_AT = {
+  high: { internalW: 1920, internalH: 1200, nativeW: 2880, nativeH: 1800 },
+  smooth: { internalW: 1440, internalH: 900, nativeW: 2880, nativeH: 1800 },
+} as const;
+/**
+ * The tier's cap for a picture of this size. A larger picture brings its own bytes. Taken out of the fixed budget
+ * they left no room for the next field window: the camera arrived where there was no ground.
+ */
+export function ledgerCap(smooth: boolean, sizes: PictureSizes): number {
+  const tier = smooth ? 'smooth' : 'high';
+  return LEDGER_CAP[tier] + Math.max(0, pictureBytes(sizes) - pictureBytes(MEASURED_AT[tier]));
+}
 
 export interface GpuLedger {
   readonly capBytes: number;

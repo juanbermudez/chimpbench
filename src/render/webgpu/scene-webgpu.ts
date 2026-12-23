@@ -37,7 +37,7 @@ import { cameraFootprint } from '../env/footprint';
 import { createOccluderTable } from '../env/occluders';
 import { createPace, farStrategyView, observeInterval, outputSizes, shouldRender } from '../env/output';
 import { createEnvState, createNoiseTexture, createSharedUniforms, Owner, readEnvironment, directionFrom, solarPosition, WATER_LEVEL } from '../env/shared';
-import { createTerrain } from '../env/terrain';
+import { FIELD_RING_INNER, createTerrain } from '../env/terrain';
 import { createVegetation } from '../env/vegetation';
 import { createWater } from '../env/water';
 import { actorsEnabled, createAssetPump, sceneFlags } from '../shared-scene-controller';
@@ -49,13 +49,13 @@ import { createEnvPasses, createEnvUniforms, type EnvView, type MountedEnvironme
 import { FRAME_TIMER_RING, POST_SCOPES, TIMER_SCOPES, createFrameTimer, createGpuLog, createTimerFrames, percentile, type FrameTimer } from './frame-timer';
 import { attributeBytes, eachUnread, gpuObjects } from './gpu-objects';
 import { tapDevice, type GpuTap } from './gpu-tap';
-import { LEDGER_CAP, createGpuLedger, type LedgerScope } from './ledger';
+import { LEDGER_CAP, createGpuLedger, ledgerCap, type LedgerScope } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
-import { FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
+import { ASTRAY_HOLD_MS, FIELD_SWAP_BUDGET_MS, bindingTier, createArrival, createFieldSwap, settleSwap, steerSwap, uploadOnChange, warmRoots, type AttributeCache } from './webgpu-field';
 import { createGpuPortrait, portraitLight, type GpuPortrait } from './webgpu-portrait';
 import { EXPOSURE_BAND, EXPOSURE_MODE, createPost, createSceneMRT, developedExposure, motionMatrices, runHistoryFixture, sceneOutputs, setMotionCamera, type HistoryKind, type Post } from './webgpu-post';
 
@@ -430,7 +430,14 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       }
     }
     /** The scan pack at the tier's detail. What it held at the other one leaves the GPU; the surfaces wait plain meanwhile. */
-    function fitForest() { if (useForest) for (const id of FOREST_TEXTURES) assets.setDetail(id, smooth ? 1 : 0); }
+    function fitForest() { if (useForest) for (const id of FOREST_TEXTURES) assets.setDetail(id, (smooth ? 1 : 0) + coarser); }
+    // Levels of the scans given up on top of the tier's, because the next field window did not fit (shedForWindow).
+    let coarser = 0, capSmooth = false;
+    function shedForWindow(short: number) {
+      if (useForest && coarser < 2) { coarser++; fitForest(); return; }
+      // Nothing left to give up. Over the budget is better than no ground at all.
+      ledger.setCap(ledger.capBytes + short);
+    }
     /**
      * Brings the targets to the current sizes. False: what they replace is still counted, draw again next frame.
      * Throws when the picture does not fit with nothing left to wait for; the scene then falls back to WebGL2.
@@ -441,7 +448,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       // applied when the compile has settled is what is asked then.
       if (!settleSwap(swap)) return false;
       const { internalW: w, internalH: h, nativeW, nativeH } = sizes, tier = smooth ? 'Smooth' : quality;
-      const cap = smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high, down = cap < ledger.capBytes;
+      const cap = ledgerCap(smooth, sizes), down = smooth && !capSmooth;
+      coarser = 0;
       if (down) {
         // The last submitted High frame keeps its own cap until its targets
         // have retired. No Smooth allocation or draw may precede that fence.
@@ -451,6 +459,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
         if (ledger.pending() > 0) return false;
       }
       ledger.setCap(cap);
+      capSmooth = smooth;
       fitForest();
       // The environment goes first: on the way down what it held for the higher tier leaves before anything is sized.
       const envReady = real ? real.setTier(smooth) : stub?.setTier?.(smooth) ?? true;
@@ -498,6 +507,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // Two windows do not fit under the cap (Smooth on a field map): the one on screen leaves the GPU first. From then
     // until the next one is committed the frame is held, so the last picture stays up and nothing else is created.
     let windowOff = false;
+    /** When the focus of a close view left the ground there is (0: it has not). */
+    let astrayAt = 0;
     function disposeWindow(w: EnvWindow) {
       field!.dispose(w);
       // r186 ties node attributes to the first render object of a geometry.
@@ -566,7 +577,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       (next, cancelled) => warmRoots([next.terrain.group, next.vegetation.group, next.water.mesh],
         root => renderer!.compileAsync(root, rig.camera, scene), cancelled),
       ledger, { bytes: real ? w => real.windowGpuBytes(w) : windowBytes, claimed: claimWindow,
-        discard: disposeWindow, vacate: vacateWindow }) : null;
+        discard: disposeWindow, vacate: vacateWindow, shed: shedForWindow }) : null;
     swap?.adopt(win);
     function commitWindow(next: EnvWindow) {
       const old = win;
@@ -853,9 +864,14 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       if (swap) {
         steer();
         swapping = swap.pending;
-        const next = swap.step(smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
+        // A close view has come down where the window on screen has no trees, and further out no ground. The last
+        // picture stays up while the window it needs is made, with the time a frame would have taken.
+        const astray = swapping && perspective && !shot && Math.hypot(t.x - win.origin[0], t.z - win.origin[1]) > FIELD_RING_INNER;
+        if (!astray) astrayAt = 0; else astrayAt ||= now;
+        const wait = astray && now - astrayAt < ASTRAY_HOLD_MS;
+        const next = swap.step(wait ? FIELD_SWAP_BUDGET_MS.astray : smooth ? FIELD_SWAP_BUDGET_MS.smooth : FIELD_SWAP_BUDGET_MS.high);
         if (next) commitWindow(next);
-        if (windowOff) return;
+        if (windowOff || (wait && !next)) return;
       }
       // Match the main renderer's mid-morning light during fast-forward: the sun, and with it everything the sky and
       // the exposure are worked out from, or they would follow the clock through day and night several times a second.

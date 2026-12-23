@@ -27,7 +27,9 @@ import { DynamicDrawUsage } from 'three/webgpu';
 import type { GpuLedger } from './ledger';
 
 /** Per-frame slice in milliseconds: High and Smooth. */
-export const FIELD_SWAP_BUDGET_MS = { high: 2.0, smooth: 1.0 } as const;
+export const FIELD_SWAP_BUDGET_MS = { high: 2.0, smooth: 1.0, astray: 10 } as const;
+/** The longest a close view keeps its last picture while the window under it is made (ms). */
+export const ASTRAY_HOLD_MS = 4000;
 
 export interface FieldSwap<W> {
   /** A swap is under way (building, binding, compiling, or held for memory). */
@@ -74,6 +76,11 @@ export interface FieldSwapOptions<W> {
    * promised to it.
    */
   vacate?: () => void;
+  /**
+   * The new window fits neither beside the one on screen nor in its place: `short` bytes are missing. The caller
+   * gives up something smaller than a world without ground, or raises the cap. Called once for each refusal.
+   */
+  shed?: (short: number) => void;
   /** Disposes a window that was built and will never be shown. */
   discard?: (win: W) => void;
 }
@@ -126,15 +133,23 @@ export function createFieldSwap<W>(
     const attempt = () => (!options.claimed || ledger.used() + bytes <= ledger.capBytes) && ledger.reserve(name, bytes, 'env');
     let ok = attempt();
     if (!ok && !evicted && options.evict) { evicted = true; options.evict(); ok = attempt(); }
-    if (!ok && options.vacate && shownRow) {
+    // Takes the window on screen off when the new one fits in its place and not beside it.
+    const replace = () => {
+      if (!options.vacate || !shownRow) return false;
       // What stays counted once the frames in flight are done. Waiting is enough when the two windows fit then.
       const settled = ledger.used() - ledger.pending(), shown = ledger.rows().get(shownRow) ?? 0;
-      if (shown > 0 && settled + bytes > ledger.capBytes && settled - shown + bytes <= ledger.capBytes) {
-        options.vacate();
-        ledger.release(shownRow);
-        shownRow = ''; vacates++;
-        ok = attempt();
-      }
+      if (!(shown > 0 && settled + bytes > ledger.capBytes && settled - shown + bytes <= ledger.capBytes)) return false;
+      options.vacate();
+      ledger.release(shownRow);
+      shownRow = ''; vacates++;
+      return attempt();
+    };
+    ok ||= replace();
+    if (!ok && options.shed) {
+      const shown = options.vacate && shownRow ? ledger.rows().get(shownRow) ?? 0 : 0, cap = ledger.capBytes;
+      const short = ledger.used() - ledger.pending() - shown + bytes - cap;
+      if (short > 0) options.shed(short);
+      if (ledger.capBytes !== cap) ok = attempt() || replace();
     }
     if (!ok) { held = true; heldUsed = ledger.used(); heldCap = ledger.capBytes; return false; }
     rows++; row = name; held = false; heldUsed = -1;
