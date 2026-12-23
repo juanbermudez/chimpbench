@@ -56,7 +56,7 @@ const EYE_A = EYE.r + EYE_RIM[0], RIM_W = EYE_RIM[1] - EYE_RIM[0];
 // Shared WGSL.
 
 // Value noise of the bind position, and a unit vector across a normal. Both stages use them.
-const NOISE = wgsl(/* wgsl */`
+export const NOISE = wgsl(/* wgsl */`
 fn chimpHash(q: vec3f) -> f32 {
   var p = fract(q * 0.3183099 + 0.1);
   p *= 17.0;
@@ -88,12 +88,12 @@ fn chimpBone(rows: texture_2d<f32>, slot: i32, index: f32) -> mat4x4f {
 // ---------------------------------------------------------------------------------------------------------------
 // Vertex stage.
 
-const rowTexel = wgslFn(/* wgsl */`
+export const rowTexel = wgslFn(/* wgsl */`
 fn chimpRow(rows: texture_2d<f32>, slot: f32, texel: i32) -> vec4f {
   return textureLoad(rows, vec2i(texel, i32(slot + 0.5)), 0);
 }`);
 
-const skinMatrix = wgslFn(/* wgsl */`
+export const skinMatrix = wgslFn(/* wgsl */`
 fn chimpSkin(rows: texture_2d<f32>, slot: f32, indices: vec4f, weights: vec4f) -> mat4x4f {
   let s = i32(slot + 0.5);
   return chimpBone(rows, s, indices.x) * weights.x + chimpBone(rows, s, indices.y) * weights.y
@@ -103,7 +103,7 @@ fn chimpSkin(rows: texture_2d<f32>, slot: f32, indices: vec4f, weights: vec4f) -
 // The body's state on the bind surface (creatures/material.ts SKIN_VERTEX): x is how far the vertex moves along its
 // bind normal, in bind metres, for the coat on end or sleek, the belly, the flanks, the breath, a swelling and the
 // infant's tuft; y is the coat mask there (where hair can stand).
-const bodyRaise = wgslFn(/* wgsl */`
+export const bodyRaise = wgslFn(/* wgsl */`
 fn chimpRaise(p: vec3f, regA: vec4f, regB: vec4f, regC: vec4f, p2: vec4f, p6: vec4f) -> vec2f {
   let furM = 1.0 - clamp(regA.x, 0.0, 1.0);
   let ax = abs(p.x);
@@ -128,7 +128,7 @@ fn chimpRaise(p: vec3f, regA: vec4f, regB: vec4f, regC: vec4f, p2: vec4f, p6: ve
 }`, [NOISE]);
 
 // Inverse transpose up to length. Blended rotations can collapse an axis at a folded joint.
-const skinNormal = wgslFn(/* wgsl */`
+export const skinNormal = wgslFn(/* wgsl */`
 fn chimpSkinNormal(m: mat4x4f, n: vec3f) -> vec3f {
   let a = m[0].xyz;
   let b = m[1].xyz;
@@ -161,7 +161,7 @@ fn chimpRestT(n: vec3f, y: f32) -> vec3f {
 // A groomer's hand on the coat: the drawn palm and fingertip of the animal in row (groomer - 1) press the hair they
 // are over and comb it along the stroke (P7). Returns the hair direction with the stroke's sweep added, and in w how
 // far the coat is pressed down here.
-const groomStroke = wgslFn(/* wgsl */`
+export const groomStroke = wgslFn(/* wgsl */`
 fn chimpStroke(rows: texture_2d<f32>, slot: f32, groomer: f32, moved: vec3f, normal: vec3f, tangent: vec3f, furM: f32) -> vec4f {
   if (groomer <= 0.0) { return vec4f(tangent, 0.0); }
   let other = i32(groomer) - 1;

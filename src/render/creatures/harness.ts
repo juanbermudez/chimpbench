@@ -24,6 +24,8 @@ import { createDefaultAssets } from '../assets';
 import { POINT } from '../env/camera-rules';
 import { createAssetPump } from '../shared-scene-controller';
 import { createBodyPacker, createChimpStill } from '../webgpu/tsl-chimp';
+import { createCoatMaterial } from '../webgpu/tsl-coat';
+import type { LightBridge } from '../webgpu/env-bridge-stub';
 import { BIND, BONE_COUNT, PARENT, ROW, ROW_TEXELS } from './rig';
 import { characterStudio } from './harness-studio';
 
@@ -579,7 +581,7 @@ function barkColor(_id: number, out: THREE.Color) { out.copy(bark.color); return
 const assets = studio ? createDefaultAssets(renderer, { bc: false, etc2: false, astc: false }, null) : undefined;
 const assetPump = assets && createAssetPump(assets);
 const layer = createCreatures({ scene, world, container: stage, groundHeight, treeAnchor, trunkAt, barkColor, assets,
-  groundedGait: studio ? true : undefined, plantedHeight: studio ? groundHeight : undefined,
+  coat: !!studio, groundedGait: studio ? true : undefined, plantedHeight: studio ? groundHeight : undefined,
 }) as ReturnType<typeof createCreatures> & { debug: {
   clip: string | null; attention: boolean; lodFade: boolean; blink: boolean;
   groomee?: number; anim?: (id: number) => { lod: number } | undefined;
@@ -629,13 +631,15 @@ if (studioRig) {
 const studioBounds = new THREE.Box3(), studioPoint = new THREE.Vector3();
 const studioGrid = studio && !studio.detail ? new THREE.GridHelper(6, 24, 0x78847b, 0x536158) : null;
 if (studioGrid) scene.add(studioGrid);
-const studioMaterial = gpu && createChimpStill(gpu.rows, {
+const studioLight = {
   keyDir: studioKey, keyRadiance: studioRadiance,
   keyVisibility: () => float(1), occlusion: () => vec4(.5,.5,1,1),
   irradiance: (_point, normal) => mix(vec3(.18,.19,.19),vec3(.68,.72,.74),normal.y.mul(.5).add(.5)),
   reflection: (_direction, roughness) => vec3(.28,.30,.32).mul(roughness.oneMinus()),
   air: () => vec4(0),
-}, gpu.look);
+} satisfies LightBridge;
+const studioMaterial = gpu && createChimpStill(gpu.rows, studioLight, gpu.look);
+const studioCoat = gpu && createCoatMaterial(gpu.rows, null, studioLight, gpu.look);
 if (studio) new ResizeObserver(() => {
   renderer.setSize(stage.clientWidth, stage.clientHeight);
   if (camera instanceof THREE.PerspectiveCamera) {
@@ -663,6 +667,9 @@ function renderStudio() {
       draw.visible = studioPacking.bind(draw) && (draw.name !== 'chimps-lod3-groom' || studio.groom);
       const slots = draw.geometry.getAttribute('aSlot');
       if (draw.name === 'chimps-lod3-adult' && draw.count && slots) slot = slots.getX(0);
+    } else if (draw.name.startsWith('chimps-coat') && studioCoat) {
+      draw.material = studioCoat;
+      draw.visible = studioPacking.bind(draw) && studio.groom;
     } else if (draw.name.startsWith('chimps-')) draw.visible = false;
   }
   scene.traverse(object => {

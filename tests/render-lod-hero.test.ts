@@ -248,7 +248,7 @@ function heroSlots(stage: Stage) {
   return slots;
 }
 type HeroDebug = { hero: { drawn: string; asset: string; id: number; vertices: number }; heroShells: boolean; shotBudget: number;
-  triangles: { body: number; shell: number; hero: number; withheld: number } };
+  triangles: { body: number; shell: number; coat: number; hero: number; withheld: number } };
 const debugOf = (stage: Stage) => stage.layer.debug as unknown as HeroDebug;
 async function withAssetHero(stage: Stage) {
   await stage.ready();
@@ -293,7 +293,7 @@ test('GP-5, per focal animal: an orbit on one animal draws the hero mesh alone, 
   assert.deepEqual(now, { body: 100998, shell: 0, total: 100998 }, 'the v1 hero and no shell layers');
   assert.equal(HERO_TRIANGLE_BUDGET, 102000);
   assert.ok(orbit(240, 60) <= HERO_TRIANGLE_BUDGET, 'never above the gate along the orbit');
-  assert.deepEqual(debugOf(stage).triangles, { body: 100998, shell: 0, hero: 100998, withheld: 0 }, 'the layer reports the same counts');
+  assert.deepEqual(debugOf(stage).triangles, { body: 100998, shell: 0, coat: 0, hero: 100998, withheld: 0 }, 'the layer reports the same counts');
 
   // The switch that restores the rule before the wave: three shell layers of the level-0 body over the hero.
   debugOf(stage).heroShells = true;
@@ -341,7 +341,7 @@ test('GP-5, per shot: hero-orbit as a party of four stays inside the shot budget
 
   // High: the bodies, and none of the nine layers the neighbours ask for.
   assert.deepEqual(colourTriangles(stage), { body: HERO + 3 * LOD0, shell: 0, total: 176826 });
-  assert.deepEqual(debug.triangles, { body: 176826, shell: 0, hero: HERO, withheld: 9 * LOD0 }, 'bodies and shells reported apart, with what was held back');
+  assert.deepEqual(debug.triangles, { body: 176826, shell: 0, coat: 0, hero: HERO, withheld: 9 * LOD0 }, 'bodies and shells reported apart, with what was held back');
   assert.ok(debug.triangles.hero <= HERO_TRIANGLE_BUDGET, 'the per-animal limit holds inside the shot');
   hold(240, f => {
     const now = colourTriangles(stage);
@@ -356,7 +356,7 @@ test('GP-5, per shot: hero-orbit as a party of four stays inside the shot budget
   assert.ok(meshes(stage, ['chimps-shells'])[0].geometry.getAttribute('aLodFade').array[0] > 0, 'thin at first, not at once');
   hold(FADE_FRAMES);
   assert.deepEqual(colourTriangles(stage), { body: 176826, shell: 9 * LOD0, total: 404310 });
-  assert.deepEqual(debug.triangles, { body: 176826, shell: 227484, hero: HERO, withheld: 0 });
+  assert.deepEqual(debug.triangles, { body: 176826, shell: 227484, coat: 0, hero: HERO, withheld: 0 });
   stage.frame.quality = 'medium';
   hold(2);
   assert.equal(colourTriangles(stage).total, 252654);
@@ -406,7 +406,7 @@ test('GP-5, per shot: the focal animal\'s partner keeps its shell layers, as man
   assert.deepEqual([stage.anim(groomer).lod, stage.anim(partner).lod], [3, 0]);
   assert.equal(stage.anim(partner).partnerId, groomer, 'the layer has them as a pair');
   assert.deepEqual(colourTriangles(stage), { body: HERO + LOD0, shell: 3 * LOD0, total: 202102 }, 'all three of the partner\'s layers');
-  assert.deepEqual(debug.triangles, { body: 126274, shell: 75828, hero: HERO, withheld: 0 }, 'nothing is held back from the pair');
+  assert.deepEqual(debug.triangles, { body: 126274, shell: 75828, coat: 0, hero: HERO, withheld: 0 }, 'nothing is held back from the pair');
   assert.ok(colourTriangles(stage).total <= HERO_SHOT_TRIANGLE_BUDGET);
   assert.equal(meshes(stage, ['chimps-shells'])[0].geometry.getAttribute('aLodFade').array[0], 0, 'at full coverage');
 
@@ -418,7 +418,7 @@ test('GP-5, per shot: the focal animal\'s partner keeps its shell layers, as man
   assert.equal(inView(stage).length, 4, `four in view (${sizes()})`);
   assert.deepEqual([left, right].map(id => stage.anim(id).lod), [0, 0], sizes());
   assert.deepEqual(colourTriangles(stage), { body: HERO + 3 * LOD0, shell: LOD0, total: 202102 });
-  assert.deepEqual(debug.triangles, { body: 176826, shell: LOD0, hero: HERO, withheld: 8 * LOD0 });
+  assert.deepEqual(debug.triangles, { body: 176826, shell: LOD0, coat: 0, hero: HERO, withheld: 8 * LOD0 });
   const shells = meshes(stage, ['chimps-shells'])[0];
   assert.equal(shells.count, 1);
   assert.equal(shells.geometry.getAttribute('aSlot').array[0], stage.anim(partner).slot, 'the one layer is the partner\'s');
@@ -446,7 +446,7 @@ test('GP-5, per shot: neighbours that are not the focal animal\'s partner share 
   hold(FADE_FRAMES + 30);
   assert.equal(inView(stage).length, 3);
   assert.deepEqual(colourTriangles(stage), { body: HERO + 2 * LOD0, shell: 2 * LOD0, total: 202102 });
-  assert.deepEqual(debug.triangles, { body: 151550, shell: 2 * LOD0, hero: HERO, withheld: 4 * LOD0 });
+  assert.deepEqual(debug.triangles, { body: 151550, shell: 2 * LOD0, coat: 0, hero: HERO, withheld: 4 * LOD0 });
   const shells = meshes(stage, ['chimps-shells'])[0], slots = [...shells.geometry.getAttribute('aSlot').array.slice(0, shells.count)].sort((a, b) => a - b);
   assert.deepEqual(slots, [stage.anim(one).slot, stage.anim(two).slot].sort((a, b) => a - b), 'one layer on each of them');
   assert.ok(colourTriangles(stage).total <= HERO_SHOT_TRIANGLE_BUDGET);

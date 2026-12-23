@@ -52,6 +52,7 @@ import { tapDevice, type GpuTap } from './gpu-tap';
 import { LEDGER_CAP, createGpuLedger, ledgerCap, type LedgerScope } from './ledger';
 import { nextWindowOrigin, type RecoveryState } from './scene-state';
 import { JITTER_PHASES, jitterProjection, resetHistory, type HistoryKey } from './traa';
+import { createCoatMaterial } from './tsl-coat';
 import { createBodyPacker, createChimpMaterials, createChimpStill, type ChimpMaterials } from './tsl-chimp';
 import { createAuxActors } from './tsl-creatures-aux';
 import { createMaterials } from './tsl-materials';
@@ -251,7 +252,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     if (stub) { scene.fog = stub.fog; scene.add(...stub.objects); }
 
     const groundHeight = (x: number, z: number) => win.terrain.walkable(x, z);
-    const creatures = owner.own(createCreatures({ scene, world, container: host, groundHeight, assets, heroFamily: null,
+    const creatures = owner.own(createCreatures({ scene, world, container: host, groundHeight, assets, heroFamily: null, coat: true,
       groundedGait: envKind === 'real', plantedHeight: (x,z) => win.terrain.plantedHeight(x,z),
       treeAnchor: (...a) => win.vegetation.treeAnchor(...a),
       branchAnchor: (...a) => win.vegetation.branchAnchor(...a),
@@ -285,6 +286,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     // One set of body materials per tier; Smooth's is built the first time that tier is drawn.
     const chimpSets: { high: ChimpMaterials | null; smooth: ChimpMaterials | null } = { high: null, smooth: null };
     const chimpSet = () => chimpSets[smooth ? 'smooth' : 'high'] ??= owner.own(createChimpMaterials(bones, previous, passes.light, look.look, look.xray, smooth));
+    const coatSets: { high: T.NodeMaterial | null; smooth: T.NodeMaterial | null } = { high: null, smooth: null };
+    const coatSet = () => coatSets[smooth ? 'smooth' : 'high'] ??= owner.own(createCoatMaterial(bones, previous, passes.light, look.look, smooth));
     const packer = createBodyPacker((id, _bytes, { buffer, index, replaced }) => {
       // The packed buffer is new; the index may be an asset's, which the asset's row has forecast already.
       const row = `chimp-mesh:${id}`, mine = index && !forecast(index) ? [buffer, index] : [buffer];
@@ -325,7 +328,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const set = chimpSet();
       for (const node of actors.children) {
         const name = node.name;
-        const material = name.startsWith('chimps-lod') ? set.body : name.startsWith('chimps-shells') ? set.shell : name === 'chimps-shadow' ? set.shadow
+        const material = name.startsWith('chimps-lod') ? set.body : name.startsWith('chimps-coat') ? coatSet() : name.startsWith('chimps-shells') ? set.shell : name === 'chimps-shadow' ? set.shadow
           : name === 'chimps-xray' ? set.xrayFill : name === 'chimps-xray-outline' ? set.xrayLine : null;
         if (!material) continue;
         const mesh = node as T.InstancedMesh;

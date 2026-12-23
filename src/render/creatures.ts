@@ -8,6 +8,8 @@ import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
 import { buildChimpGeometry } from './creatures/body';
 import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
 import { closeAdultGroom } from './creatures/groom-detail';
+import { COAT, growCoat, type CoatLevel } from './creatures/coat';
+import type { BodyReply, BodyRequest } from './creatures/body.worker';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
 import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
@@ -126,6 +128,8 @@ export interface CreatureContext {
   plantedHeight?(x: number, z: number): number;
   groundedGait?: boolean;
   heroFamily?: string | null;
+  /** The front end draws the coat's locks (creatures/coat.ts, webgpu/tsl-coat.ts). Without it the halo layers stand in for them. */
+  coat?: boolean;
   treeAnchor(treeId: number, out: THREE.Vector3): boolean;          // rendered crown point for nests and climbing
   /** Optional: a point on top of a crown branch (seed picks one per animal). Falls back to treeAnchor. */
   branchAnchor?(treeId: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean;
@@ -766,6 +770,15 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     ready |= 1 << level;
     if (level < 2) bindShell(shells[level].mesh.geometry, geometry);
   }
+  // The coat (creatures/coat.ts). Level 0 draws the lighter one, on the same slots and fades as its bodies; the one
+  // animal at the hero level wears the close one, whichever of the hero surfaces is under it.
+  const coats: Partial<Record<CoatLevel, LodMesh>> = {};
+  function makeCoat(geometry: THREE.BufferGeometry, level: CoatLevel) {
+    const coat = coats[level] = lodMesh(geometry, 3, level === 'near' ? { mesh: lods[0], slots: slotAttrs[0], fades: fadeAttrs[0] } : undefined);
+    coat.mesh.name = `chimps-coat-${level}`;
+    coat.mesh.renderOrder = 1;   // after the bodies, whose depth hides most of it
+    group.add(coat.mesh);
+  }
   function lodMesh(geometry: THREE.BufferGeometry, level: number, partner?: LodMesh): LodMesh {
     const slots = partner?.slots ?? new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute('aSlot', slots);
@@ -838,7 +851,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (id === ADULT_HERO_ID) {
           if (!previewAdult) return false;
           const geometry = adultHeroGeometry(model.scene, model.byteLength);
-          const groomGeometry = closeAdultGroom(geometry.body, geometry.groom);
+          const groomGeometry = ctx.coat ? geometry.groom : closeAdultGroom(geometry.body, geometry.groom);
           if (groomGeometry !== geometry.groom) geometry.groom.dispose();
           const body = lodMesh(geometry.body, 3), groom = lodMesh(groomGeometry, 3, body);
           body.mesh.name = 'chimps-lod3-adult';
@@ -932,31 +945,35 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // block on them; without workers they are built after the first frames on the main thread.
   let pendingLods: number[] = [1, 0, 3];
   let lodTimer = 0;
+  const coatLevels: CoatLevel[] = ctx.coat ? ['near', 'close'] : [];
+  let pendingCoats = coatLevels.length;
   const LOD_RES = [0.0125, 0.019, 0.033, 0.009];
   const scheduleLod = () => {
     lodTimer = window.setTimeout(() => {
       const level = pendingLods.shift();
       if (level === undefined || disposed) return;
-      makeLod(buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3).geometry, level);
+      const { geometry } = buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3);
+      makeLod(geometry, level);
+      if (level === 0) for (const coat of coatLevels) makeCoat(growCoat(geometry, COAT[coat]), coat);
       if (pendingLods.length) scheduleLod();
     }, 60);
   };
   let lodWorker: Worker | null = null;
   try {
     lodWorker = new Worker(new URL('./creatures/body.worker.ts', import.meta.url), { type: 'module' });
-    lodWorker.onmessage = (event: MessageEvent<{ level: number; attributes: Record<string, { array: Float32Array; itemSize: number }>; index: Uint16Array | Uint32Array }>) => {
-      const { level, attributes, index } = event.data;
-      if (disposed || (level === 3 ? heroGeo.procedural : lods[level])) return;
-      pendingLods = pendingLods.filter(l => l !== level);
+    lodWorker.onmessage = (event: MessageEvent<BodyReply>) => {
+      const { level, coat, attributes, index } = event.data;
+      if (disposed || (coat ? coats[coat] : level === 3 ? heroGeo.procedural : lods[level])) return;
+      if (coat) pendingCoats--; else pendingLods = pendingLods.filter(l => l !== level);
       const geometry = new THREE.BufferGeometry();
       for (const [name, a] of Object.entries(attributes)) geometry.setAttribute(name, new THREE.BufferAttribute(a.array, a.itemSize));
       geometry.setIndex(new THREE.BufferAttribute(index, 1));
       geometry.computeBoundingSphere();
-      makeLod(geometry, level);
-      if (!pendingLods.length) { lodWorker?.terminate(); lodWorker = null; }
+      if (coat) makeCoat(geometry, coat); else makeLod(geometry, level);
+      if (!pendingLods.length && !pendingCoats) { lodWorker?.terminate(); lodWorker = null; }
     };
     lodWorker.onerror = () => { lodWorker?.terminate(); lodWorker = null; if (!disposed && pendingLods.length) scheduleLod(); };
-    for (const level of pendingLods) lodWorker.postMessage({ level, h: LOD_RES[level], lo: level !== 0 && level !== 3 });
+    for (const level of pendingLods) lodWorker.postMessage({ level, h: LOD_RES[level], lo: level !== 0 && level !== 3, coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
   } catch { lodWorker = null; scheduleLod(); }
 
   // Viewport size from a ResizeObserver: reading clientWidth/Height inside the frame forces a synchronous style
@@ -1015,10 +1032,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     /** GP-5: the whole-shot budget in force while a hero mesh is drawn (Infinity: none, for an A/B). */ shotBudget: number;
     /** GP-5: colour triangles submitted this frame. body is every level's mesh (hero is the hero meshes' share of it),
      * shell the layers drawn, withheld the layers the shot budget keeps back once their fade has ended. */
-    triangles: { body: number; shell: number; hero: number; withheld: number };
+    triangles: { body: number; shell: number; coat: number; hero: number; withheld: number };
   } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0,
     hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset', id: -1 }, heroShells: false,
-    shotBudget: HERO_SHOT_TRIANGLE_BUDGET, triangles: { body: 0, shell: 0, hero: 0, withheld: 0 } };
+    shotBudget: HERO_SHOT_TRIANGLE_BUDGET, triangles: { body: 0, shell: 0, coat: 0, hero: 0, withheld: 0 } };
   // Harness probe (?debug=feet): ankle and wrist world points, stance flags, lock states and counters.
   const FEET = [B.handL, B.handR, B.footL, B.footR];
   // Limb sets for rig.ts solveLimbs, one bit per LIMB.
@@ -3825,7 +3842,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // One hero in the world. It takes the level only once the last holder has left it.
     const heroId = debug.hero.id = pickHero(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, dt);
     const heroFree = !heroLevelHeld(animList, heroId);
-    let drawAdult = false;
+    let drawAdult = false, closeSlot = -1, closeFade = 0;
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       if (!a.visible) {
@@ -3840,6 +3857,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       slotAttrs[lod].array[counts[lod]] = a.slot;
       const protect = frame.closeView || a.id === frame.selectedId;
       fadeAttrs[lod].array[counts[lod]++] = k ? bodyLodFade(k, true, protect) : 0;
+      if (lod === 3 || (k && a.lodFrom === 3)) { closeSlot = a.slot; closeFade = k ? bodyLodFade(k, lod === 3, protect) : 0; }
       if (adult && (lod === 3 || (k && a.lodFrom === 3))) drawAdult = debug.hero.prefer === 'asset' && adultMale(a.chimp);
       if (k) {
         slotAttrs[a.lodFrom].array[counts[a.lodFrom]] = a.slot;
@@ -3860,7 +3878,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // The one holder can be fading out. Move its slot and dither to both draws together.
     if (adult) {
       const { body, groom } = adult;
-      body.mesh.count = groom.mesh.count = drawAdult ? 1 : 0;
+      body.mesh.count = drawAdult ? 1 : 0;
+      groom.mesh.count = coats.close ? 0 : body.mesh.count;   // its own few cards stand in until the coat has grown
       if (drawAdult) {
         body.slots.array[0] = slotAttrs[3].array[0];
         body.fades.array[0] = fadeAttrs[3].array[0];
@@ -3873,23 +3892,33 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         debug.hero.swaps++;
       }
     }
-    tri.hero = adult && drawAdult ? trianglesOf(adult.body.mesh) + trianglesOf(adult.groom.mesh)
+    tri.hero = adult && drawAdult ? trianglesOf(adult.body.mesh) + adult.groom.mesh.count * trianglesOf(adult.groom.mesh)
       : counts[3] * trianglesOf(lods[3]) + (heroOut ? heroOutCount * trianglesOf(heroOut.mesh) : 0);
     tri.body = tri.hero + counts[0] * trianglesOf(lods[0]) + counts[1] * trianglesOf(lods[1]) + counts[2] * trianglesOf(lods[2]);
+    const { near: nearCoat, close: closeCoat } = coats;
+    if (nearCoat) nearCoat.mesh.count = counts[0];
+    if (closeCoat) {
+      closeCoat.mesh.count = closeSlot < 0 ? 0 : 1;
+      closeCoat.slots.array[0] = closeSlot; closeCoat.fades.array[0] = closeFade;
+      closeCoat.slots.needsUpdate = closeCoat.fades.needsUpdate = true;
+    }
+    tri.coat = (nearCoat ? nearCoat.mesh.count * trianglesOf(nearCoat.mesh) : 0) + (closeCoat ? closeCoat.mesh.count * trianglesOf(closeCoat.mesh) : 0);
+    // Hair stands where the halo layers only suggested it.
+    const layerQ: Quality = nearCoat ? 'low' : q;
     const budgeted = tri.hero > 0 && !debug.heroShells && layerTriangles > 0;
-    let room = budgeted ? Math.max(0, debug.shotBudget - tri.body) : Infinity, others = 0, withheld = 0;
+    let room = budgeted ? Math.max(0, debug.shotBudget - tri.body - tri.coat) : Infinity, others = 0, withheld = 0;
     if (budgeted) {
       const selectedId = frame.selectedId ?? -1;
       const heroPartner = heroId >= 0 ? anims.get(heroId)?.partnerId ?? -1 : -1, selectedPartner = selectedId >= 0 ? anims.get(selectedId)?.partnerId ?? -1 : -1;
       for (let index = 0; index < animList.length; index++) {
         const a = animList[index], rank = shellRanks[a.slot] = shellRank(a, heroId, selectedId, heroPartner, selectedPartner);
-        if (rank === 2 && shellLayersWanted(a, shellK[a.slot], q, false)) others++;
+        if (rank === 2 && shellLayersWanted(a, shellK[a.slot], layerQ, false)) others++;
       }
       for (let rank = 0; rank < 2; rank++) {
         for (let index = 0; index < animList.length; index++) {
           const a = animList[index];
           if (!a.visible || shellRanks[a.slot] !== rank) continue;
-          const grant = Math.min(shellLayersWanted(a, shellK[a.slot], q, false), Math.floor(room / layerTriangles));
+          const grant = Math.min(shellLayersWanted(a, shellK[a.slot], layerQ, false), Math.floor(room / layerTriangles));
           shellGrant[a.slot] = grant; room -= grant * layerTriangles;
         }
       }
@@ -3900,7 +3929,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const a = animList[index], rank = budgeted ? shellRanks[a.slot] : 0;
       // Out of view nothing eases: the animal comes back as the budget has it, not with a coat that then thins out.
       if (!a.visible) { a.shellCut = budgeted && rank === 2 && each === 0 ? 1 : 0; continue; }
-      const k = shellK[a.slot], want = shellLayersWanted(a, k, q, debug.heroShells);
+      const k = shellK[a.slot], want = shellLayersWanted(a, k, layerQ, debug.heroShells);
       const grant = !budgeted ? want : rank < 2 ? shellGrant[a.slot] : Math.min(want, each);
       withheld += want - grant;
       // Taken away or given back over the length of a level change. While they thin out the animal draws all it asked for.
@@ -4103,6 +4132,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       mesh.geometry.dispose(); mesh.dispose();
     }
     for (const m of lods) if (m) { m.geometry.dispose(); m.dispose(); }
+    for (const { mesh } of Object.values(coats)) { mesh.geometry.dispose(); mesh.dispose(); }
     if (adult) for (const { mesh } of [adult.body, adult.groom]) { mesh.geometry.dispose(); mesh.dispose(); }
     for (const { mesh } of heroMeshes.values()) { mesh.geometry.dispose(); mesh.dispose(); }
     heroMeshes.clear(); heroGeo.procedural?.dispose(); heroGeo.asset?.dispose(); heroGeo.procedural = heroGeo.asset = null; heroOut = heroNext = null;
