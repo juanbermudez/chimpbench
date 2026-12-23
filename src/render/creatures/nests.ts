@@ -32,7 +32,7 @@ function nestGeometry(): THREE.BufferGeometry {
     for (let i = 0; i < p.count; i++) { pos.push(p.getX(i), p.getY(i), p.getZ(i)); col.push(c.r, c.g, c.b); }
     gg.dispose();
   };
-  const cyl = new THREE.CylinderGeometry(0.018, 0.026, 1, 4);
+  const cyl = new THREE.CylinderGeometry(0.009, 0.017, 1, 6, 1, true);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), dir = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
   let seed = 7;
   const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
@@ -60,7 +60,8 @@ function nestGeometry(): THREE.BufferGeometry {
     m.compose(p, q, s);
     push(cyl, m, twigDark);
   }
-  // Leaf clumps on the rim and lining.
+  // Leaf clumps on the rim and lining. They come last, so a renderer with real foliage can leave them out.
+  const leafStart = pos.length / 3;
   const clump = new THREE.IcosahedronGeometry(0.13, 0);
   for (let i = 0; i < 16; i++) {
     const a = i / 16 * Math.PI * 2 + rnd() * 0.3, r = 0.55 + rnd() * 0.2;
@@ -80,6 +81,7 @@ function nestGeometry(): THREE.BufferGeometry {
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   g.computeVertexNormals();
+  g.userData.leafStart = leafStart;
   return g;
 }
 

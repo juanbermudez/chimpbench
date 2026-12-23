@@ -4,15 +4,16 @@ import type { AssetHandle } from '../assets/types';
 import type { PatchOptions } from '../env/shared';
 import type { F, V2, V3 } from './tsl-env';
 
-type ArrayMap = T.DataArrayTexture | T.CompressedArrayTexture;
-type ArrayPair = { readonly ah: ArrayMap; readonly nr: ArrayMap };
+export type ArrayMap = T.DataArrayTexture | T.CompressedArrayTexture;
+/** `scan` marks the 2K pack: colour in `ah`, and normal XY, height and roughness in `nr`, with occlusion in the colour. */
+export type ArrayPair = { readonly ah: ArrayMap; readonly nr: ArrayMap; readonly scan?: boolean };
 type Request<Map> = (id: string) => Pick<AssetHandle<Map>, 'value'>;
 
 export interface KibaleMaterialSet {
   readonly generation: number;
   readonly ground?: ArrayPair;
   readonly wood?: ArrayPair;
-  readonly leaves?: { readonly ac: T.Texture; readonly nt: T.Texture };
+  readonly leaves?: { readonly ac: T.Texture; readonly nt: T.Texture; readonly scan?: boolean };
 }
 
 function arrayPair(ah: ArrayMap | null, nr: ArrayMap | null, layers: number, previous?: ArrayPair) {
@@ -50,15 +51,19 @@ const recipes = {
   pale: [0,.65,.78,.43], fissured: [1,.70,.84,.40], rotten: [2,.65,.90,.51], mineral: [3,.70,.78,.22],
 } as const;
 
+// The 2K bark is one whole wrap, about 1.1 m, so its V repeat matches.
+const scanRepeat: Partial<Record<keyof typeof recipes, number>> = { pale: 1.1, fissured: 1.1, rotten: 1.1, mineral: 1.7 };
+
 type Layer = { ah: T.Node<'vec4'>; nr: T.Node<'vec4'> };
 export function kibaleLayer(pair: ArrayPair, name: keyof typeof recipes, metres: V2, wet: F): Layer {
-  const [layer,repeat,dry,soaked] = recipes[name];
+  const [layer,scaled,dry,soaked] = recipes[name], repeat = pair.scan ? scanRepeat[name] ?? 2 : scaled;
   // Bole U already counts whole turns so the seam closes at any radius.
   const q = name === 'pale' || name === 'fissured' ? vec2(metres.x,metres.y.div(repeat)) : metres.div(repeat);
   const dx = dFdx(q), dy = dFdy(q);
   // Both delivery paths can return clamp samplers. Wrap only after computing the footprint.
-  const tap = (map: ArrayMap) => texture(map,q.fract()).depth(int(layer)).grad(dx,dy);
+  const tap = (map: ArrayMap) => texture(map,pair.scan ? q : q.fract()).depth(int(layer)).grad(dx,dy);
   const ah = tap(pair.ah), nr = tap(pair.nr);
+  if (pair.scan) return { ah: vec4(ah.rgb,nr.b), nr: vec4(nr.rg,nr.a.add(wet.mul(soaked-dry)).clamp(.04,1),1) };
   const rough = nr.b.add(wet.mul(soaked-dry)).clamp(.04,1);
   return { ah, nr: vec4(nr.rg,rough,nr.a) };
 }

@@ -79,6 +79,8 @@ import { createWebGPUStimuli, createWebGPUTerritory, createWebGPUBeliefs } from 
 import type { KibaleMaterialSet } from './kibale-materials';
 import type { Crown192 } from '../env/canopy-composition';
 import { createFarCrowns } from './far-crowns';
+import { createForestFloor, type ForestFloor } from './forest-floor';
+import { roundToe, sprayClump } from './forest-materials';
 
 export function createEnvUniforms(noise: Texture, placeholder: Texture,
                                  search = typeof location === 'undefined' ? '' : location.search) {
@@ -96,6 +98,8 @@ export interface EnvView {
   viewW?: number;
   viewH?: number;
   feed?: FeedSource;
+  /** The creature layer's nests, for the leaves the forest floor module lines them with. */
+  nests?: T.InstancedMesh;
 }
 export interface EnvOptions {
   scene: T.Scene;
@@ -107,6 +111,8 @@ export interface EnvOptions {
   ledger?: EnvLedger;
   kibale?: () => KibaleMaterialSet;
   crowns?: () => Crown192 | null;
+  /** The scanned plant meshes, once loaded (forest-floor.ts). They need the scan foliage of `kibale`. */
+  plants?: () => ArrayBuffer | null;
   /** Only when C1 FieldSwap reserves windowGpuBytes(win) before prepare and owns its fence. */
   fieldSwapOwnsWindows?: boolean;
   /** Only for a split pass with independently unblended motion. */
@@ -300,6 +306,7 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
 export interface MountedEnvironment extends EnvPasses {
   readonly view: EnvView;
   readonly overview?: Overview;
+  readonly floor?: ForestFloor;
   readonly sky: ReturnType<typeof createWebGPUSky>;
   /** Prebound, so the actor emitter always targets the active window. */
   ripple(x: number,z: number,strength: number): void;
@@ -330,8 +337,12 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
     if (!original || !options) return [];
     const kind: Exclude<keyof KibaleMaterialSet, 'generation'> | null =
       options.litter ? 'ground' : options.bark || options.log || options.stone ? 'wood'
-        : options.foliage && original.map ? 'leaves' : null;
-    return kind ? [{ mesh, original, kind, base: null as T.MeshStandardNodeMaterial | null, active: null as Owner | null }] : [];
+        : (options.foliage || options.a2c) && original.map ? 'leaves' : null;
+    // A crown or shrub trades its wide cards for small sprays when the scanned foliage is in. Its shadow twins keep theirs.
+    const cards = kind === 'leaves' && options.wind === 'crown' && !mesh.userData.shadowOnly ? mesh.geometry
+      : kind === 'wood' && mesh.name === 'buttresses' ? mesh.geometry : null;
+    return kind ? [{ mesh, original, kind, cards, finer: null as T.BufferGeometry | null,
+      base: null as T.MeshStandardNodeMaterial | null, active: null as Owner | null }] : [];
   });
   resources.own({ dispose: () => { for (const binding of bindings) binding.active?.dispose(); } });
   let current: KibaleMaterialSet | undefined;
@@ -342,6 +353,20 @@ function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
       if (set[kind] === current?.[kind]) continue;
       if (!(mesh.material instanceof T.MeshStandardNodeMaterial)) continue;
       binding.base ??= mesh.material;
+      const { cards } = binding;
+      if (cards) {
+        const scan = !!set[kind]?.scan;
+        if (scan && !binding.finer) {
+          const uvs = cards.getAttribute('uv');
+          let left = false;
+          for (let i = 0; i < uvs.count; i++) left ||= uvs.getX(i) < .499;
+          const finer = binding.finer = resources.own(kind === 'wood' ? roundToe()
+            : sprayClump(left ? 0 : 1, 7 + bindings.indexOf(binding), surfaceOptions.get(original)?.keep ? 14 : 18));
+          for (const key of Object.keys(cards.attributes)) if (cards.getAttribute(key) instanceof T.InstancedBufferAttribute) finer.setAttribute(key, cards.getAttribute(key));
+          finer.boundingSphere = cards.boundingSphere;
+        }
+        mesh.geometry = scan ? binding.finer! : cards;
+      }
       const materials = set[kind] ? new Owner() : null;
       const color = materials ? surfaceMaterial(mesh, original, u, history, materials, outputs, set) : binding.base;
       mesh.material = color;
@@ -424,6 +449,31 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       strip.claim(options.ledger,'env:territory:'+child.id);
     });
     territory.curtains.addEventListener('childremoved', ({child}) => rows.release('env:territory:'+child.id));
+  }
+  let floor: ForestFloor | undefined, floorRefused = false;
+  const floorOff: T.Object3D[] = [];
+  /** The scanned floor stands in for the card tufts and flat litter of close views, and only there. */
+  function updateFloor(win: EnvWindow, frame: EnvFrame, set: KibaleMaterialSet | undefined) {
+    const file = set?.leaves?.scan && !floor && !floorRefused && perspective ? options.plants?.() : null;
+    if (file && set) {
+      const made = createForestFloor(file,world.seed,(mesh,src) => surfaceMaterial(mesh,src,u,history,owner,sceneOutputs,set));
+      if (rows.reserve('env:forest-floor',made.bytes)) {
+        const inventory = new GpuInventory();
+        inventory.tree(made.group); inventory.claim(options.ledger,'env:forest-floor');
+        floor = owner.own(made); root.add(made.group);
+      } else { made.dispose(); floorRefused = true; }
+    }
+    if (!floor) return;
+    floor.group.visible = tile.visible;
+    if (tile.visible) floor.update(win,frame.camera,frame.cut || reset,view.nests);
+    const hide = tile.visible && floor.stats.cells > 0;
+    if (hide === floorOff.length > 0 && (!hide || floorOff[0].parent === win.vegetation.group)) return;
+    for (const o of floorOff) o.layers.enable(0);
+    floorOff.length = 0;
+    if (!hide) return;
+    for (const o of win.vegetation.group.children) if (['ferns','herbs','root-litter','near-understory','near-litter'].includes(o.name)) floorOff.push(o);
+    floorOff.push(...tile.children);
+    for (const o of floorOff) o.layers.disable(0);
   }
   const target = new T.Vector3();
   let active: EnvWindow | undefined, epoch = -1, started = -1, computed = -1, finished = -1;
@@ -580,7 +630,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (size !== shadowSize && rows.reserve('env:shadow-map',size*size*8)) shadowSize = size;
     if (!shadowSize) return false;
     rig.setShadowSize(shadowSize);
-    for (const tier of foliage) if (!tier.set(smooth)) return false;
+    // With the scan pack coming, the painted leaf atlas is only a stand-in. Its small tier leaves room for the scans.
+    for (const tier of foliage) if (!tier.set(smooth || !!options.plants)) return false;
     return true;
   }
 
@@ -630,6 +681,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   }
   return {
     view, sky, light, overview, setTier, retireHigh,
+    get floor() { return floor; },
     windowGpuBytes: win => describeWindow(win).inventory.bytes,
     claimWindow(win,row) {
       const cost = describeWindow(win);
@@ -713,6 +765,11 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       farCrowns?.update(options.crowns?.() ?? null,...win.origin,frame.height,layers.canopy && weight < 1);
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
+      if (perspective && kibale?.ground?.scan) {
+        // Below a closed canopy little of the light is open sky. Take half the blue out and keep its brightness.
+        const c = rig.hemi.color, l = .2126*c.r+.7152*c.g+.0722*c.b;
+        c.setRGB(T.MathUtils.lerp(c.r,l*1.05,.6),T.MathUtils.lerp(c.g,l*1.01,.6),T.MathUtils.lerp(c.b,l*.82,.6),T.LinearSRGBColorSpace);
+      }
       if (perspective) {
         const slice = rig.keySource === 'moon' ? 32 : 26+16*T.MathUtils.smoothstep(u.uKeyDir.value.y,.1,.28);
         rig.followShadowFitted(camera,target,slice,win.terrain.height);
@@ -729,6 +786,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       markers.update(world,elapsed,win.terrain.walkable);
       windowGroup.visible=!field || weight<1;
       tile.visible=windowGroup.visible && perspective;
+      updateFloor(win,frame,kibale);
       overview?.setHole(...win.origin,windowGroup.visible ? FIELD_RING_OUTER : 0);
       overview?.update(world,{camera,dt,weight,viewW,viewH,selectedId:view.selectedId ?? null,highlightTroopId:view.highlightTroopId ?? null});
       fruit?.update(world,{camera,viewW,viewH,on:layers.fruit,hf,perspective,daylight:env.daylight});

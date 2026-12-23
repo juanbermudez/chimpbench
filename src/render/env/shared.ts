@@ -440,6 +440,8 @@ export interface PatchOptions {
   leafDetail?: THREE.Texture;
   feed?: boolean;
   plantProfile?: boolean;
+  /** WebGPU forest floor: aPlace, aTurn and aTint carry the instance, aLayer the vertex's atlas layer and shade. */
+  scan?: boolean;
   log?: boolean;
   /** 'crown': whole clump sways by world height; 'plant': bends by local vertex height; 'trunk': very slight. */
   wind?: 'crown' | 'plant' | 'trunk' | 'none';

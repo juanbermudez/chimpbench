@@ -24,6 +24,7 @@ import type { Quality } from '../../types';
 import { zoomFromFrameHeight } from '../../audio/mix';
 import { perfEnd, perfNow } from '../../perf';
 import { createDefaultAssets, requestArray, requestSingleLayerTexture, type Compression } from '../assets';
+import { createForestMaterials } from './forest-materials';
 import { createKibaleMaterials } from './kibale-materials';
 import { requestCrown192 } from '../env/canopy-composition';
 import { createCreatures, type CreatureFrame } from '../creatures';
@@ -97,6 +98,8 @@ const SETTLE_AFTER = [120, 1200] as const;
  * object counts for when its shadow program is still to be built (every caster with a material of its own) against
  * one that only needs its buffers and bind groups.
  */
+/** Close views below the scanned canopy: the log-average luminance the meter lifts a shaded frame to. */
+const SHADE_BAND = 0.042;
 const ARRIVAL = { frames: 5, caster: 4 } as const;
 
 /** What the device will hold for a window, object by object: its meshes' buffers and the textures they sample. */
@@ -140,10 +143,15 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const assetPump = createAssetPump(assets);
     const useKibale = envKind === 'real' && flags.get('kibale') !== '0';
     const closeHeroPreview = envKind === 'real' && flags.get('hero') === 'adult-male';
-    const kibale = useKibale ? createKibaleMaterials(
+    const olderScans = () => createKibaleMaterials(
       id => requestArray(assets, compression, id, 20),
       id => requestSingleLayerTexture(assets, compression, id, 20),
-    ) : undefined;
+    );
+    // ?forest=0: the surfaces and plants from before the 2K scan pack.
+    const useForest = useKibale && flags.get('forest') !== '0';
+    const kibale = useForest ? createForestMaterials(id => requestArray(assets, compression, id, 20), olderScans)
+      : useKibale ? olderScans() : undefined;
+    const plants = useForest ? assets.request<ArrayBuffer>('forest/plants', 18) : undefined;
     const noise = owner.own(createNoiseTexture(world.seed + 3));
     // The stand-in's generic binding has no decoder for swept wood or proxies; the real passes draw the scene defaults.
     const uniforms = envKind === 'stub' ? createSharedUniforms(noise, noise, STUB_EFFECTS) : createEnvUniforms(noise, noise);
@@ -160,6 +168,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const view: EnvView = { layers, subjects };
     const passes: EnvPasses = owner.own(envKind === 'stub' ? createStubEnvPasses(mats, owner) : createEnvPasses({
       scene, uniforms, world, field, container: host, view, ledger, kibale,
+      plants: plants && (() => plants.value),
       crowns: showCrowns ? () => crownPack?.() ?? null : undefined,
       // A field window's bytes are reserved by the swap (createFieldSwap below), before the passes prepare it.
       fieldSwapOwnsWindows: !!field,
@@ -256,6 +265,7 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
     const actors = scene.getObjectByName('creatures')!;
     // ?actors=0: the frame without the creature layer, so its GPU cost reads as a difference.
     actors.visible = actorsEnabled(flags);
+    view.nests = actors.getObjectByName('nests') as T.InstancedMesh | undefined;
     // The creature layer's rows, and last frame's copy of them for motion.
     const look = creatures.gpu;
     if (!look) throw new Error('The creature layer does not expose its rows');
@@ -926,7 +936,8 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const night = env.night, flash = env.flash ?? 0, p = post.params;
       p.dt = dt; p.time = frame.elapsed;
       p.exposureBase = developedExposure((real ? real.sky.rig.exposure : stub?.sky?.rig.exposure) ?? 1, flash, tonemap === 'neutral' && perspective ? night : 0);
-      p.bandLo = T.MathUtils.lerp(EXPOSURE_BAND.day[0], EXPOSURE_BAND.night[0], night);
+      // Under the scanned canopy the eye opens up to the shade, so bark and litter read at noon as they do in life.
+      p.bandLo = T.MathUtils.lerp(perspective && real?.floor ? SHADE_BAND : EXPOSURE_BAND.day[0], EXPOSURE_BAND.night[0], night);
       p.bandHi = T.MathUtils.lerp(EXPOSURE_BAND.day[1], EXPOSURE_BAND.night[1], night);
       p.exposureMode = fixedExposure ? EXPOSURE_MODE.fixed : cutNow ? EXPOSURE_MODE.cut : EXPOSURE_MODE.adapt;
       p.bloom = (0.18 + night * 0.3 + flash * 0.3) * 0.6; p.vignette = perspective ? 0.2 : 0.3; p.grain = grain ? 0.018 + night * 0.02 : 0;
