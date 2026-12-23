@@ -98,8 +98,6 @@ const SETTLE_AFTER = [120, 1200] as const;
  * object counts for when its shadow program is still to be built (every caster with a material of its own) against
  * one that only needs its buffers and bind groups.
  */
-/** Close views below the scanned canopy: the log-average luminance the meter lifts a shaded frame to. */
-const SHADE_BAND = 0.042;
 const ARRIVAL = { frames: 5, caster: 4 } as const;
 
 /** What the device will hold for a window, object by object: its meshes' buffers and the textures they sample. */
@@ -947,9 +945,9 @@ export function createSceneWebGPU(args: Parameters<typeof createScene>, adapter:
       const night = env.night, flash = env.flash ?? 0, p = post.params;
       p.dt = dt; p.time = frame.elapsed;
       p.exposureBase = developedExposure((real ? real.sky.rig.exposure : stub?.sky?.rig.exposure) ?? 1, flash, tonemap === 'neutral' && perspective ? night : 0);
-      // Under the scanned canopy the eye opens up to the shade, so bark and litter read at noon as they do in life.
-      p.bandLo = T.MathUtils.lerp(perspective && real?.floor ? SHADE_BAND : EXPOSURE_BAND.day[0], EXPOSURE_BAND.night[0], night);
-      p.bandHi = T.MathUtils.lerp(EXPOSURE_BAND.day[1], EXPOSURE_BAND.night[1], night);
+      const band = perspective && real?.floor ? EXPOSURE_BAND.shade : EXPOSURE_BAND.day;
+      p.bandLo = T.MathUtils.lerp(band[0], EXPOSURE_BAND.night[0], night);
+      p.bandHi = T.MathUtils.lerp(band[1], EXPOSURE_BAND.night[1], night);
       p.exposureMode = fixedExposure ? EXPOSURE_MODE.fixed : cutNow ? EXPOSURE_MODE.cut : EXPOSURE_MODE.adapt;
       p.bloom = (0.18 + night * 0.3 + flash * 0.3) * 0.6; p.vignette = perspective ? 0.2 : 0.3; p.grain = grain ? 0.018 + night * 0.02 : 0;
       p.tonemap = tonemap; p.flash = flash * 2.5;

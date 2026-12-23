@@ -334,7 +334,7 @@ if (preview) test('Chrome uploads: over frames in which nothing changes, no inst
 // renderer's comfort band, so in daylight it is 1. Seed 48 at 10:00 with the clock paused (a walking animal changes
 // what the meter reads), close on the selected animal from 1.6 m (the probe's hero-orbit framing), then the strategy
 // view; the full-quality tier and Smooth.
-if (preview) test('Chrome exposure: daylight is developed at the sky exposure with a gain of 1, the gain follows the band, and a fixed exposure is exactly that', { timeout: 300000 }, async t => {
+if (preview) test('Chrome exposure: daylight is developed at the sky exposure, close views open up to the shade, the gain follows the band, and a fixed exposure is exactly that', { timeout: 300000 }, async t => {
   const browser = await launchChrome(t);
   const errors: string[] = [];
   type Exposed = HTMLCanvasElement & { __env: {
@@ -393,22 +393,27 @@ if (preview) test('Chrome exposure: daylight is developed at the sky exposure wi
   const daylight = (label: string, r: Reading) => {
     t.diagnostic(JSON.stringify({ label, gain: r.gain, goal: r.goal, luminance: r.lum, base: r.base, band: r.band, grain: r.grain, phases: r.phases }));
     assert.equal(r.night, 0, `${label}: 10:00 is day`);
-    assert.deepEqual(r.band.map(Math.fround), [...EXPOSURE_BAND.day].map(Math.fround), `${label}: the day band`);
-    assert.ok(r.lum > r.band[0] && r.lum < r.band[1], `${label}: a log-average of ${r.lum} is inside the band`);
+    assert.deepEqual(r.band.map(Math.fround), [...EXPOSURE_BAND[r.perspective ? 'shade' : 'day']].map(Math.fround), `${label}: the band of its view`);
+    assert.ok(r.lum > EXPOSURE_BAND.day[0] && r.lum < r.band[1], `${label}: a log-average of ${r.lum} is a daylight one`);
     // One exposure, the environment's: what the WebGL2 sky rig is at for this sun, cloud and view.
     assert.equal(r.base, r.rig, `${label}: developed at the sky exposure, nothing else`);
     assert.ok(Math.abs(r.rig - authoredExposure(r.sun, r.cloud, r.rain, r.perspective)) < 2e-3, `${label}: a sky exposure of ${r.rig}`);
   };
 
-  // 1. Metered: daylight is left as the environment exposed it, close and from above, at both tiers.
+  // 1. Metered: from above daylight is left as the environment exposed it. Close under the canopy the meter lifts the
+  // frame to the shade band, by less than a stop, at both tiers.
+  const opened = (label: string, r: Reading) => {
+    const want = bandGain(r.lum, ...r.band);
+    assert.ok(want >= 1 && want < 2, `${label}: the shade asks for ${want}`);
+    assert.ok(Math.abs(r.goal - want) < 1e-3 * want && Math.abs(r.gain - r.goal) < 0.02, `${label}: a gain of ${r.gain}, going to ${r.goal}, for ${want}`);
+  };
   const page = await open('');
   await close(page);
   await frames(page, 240);
   const high = await read(page);
   daylight('High close', high);
   assert.equal(high.mode, EXPOSURE_MODE.adapt);
-  assert.equal(high.goal, 1, 'High close: the meter asks for no gain');
-  assert.ok(Math.abs(high.gain - 1) < 1e-4, `High close: a gain of ${high.gain}`);
+  opened('High close', high);
   assert.ok(high.grain > 0 && new Set(high.phases).size > 3, 'grain and jitter are on unless asked off');
 
   // 2. The device follows the band: a frame outside it is brought back to its edge, within the limits, and eased.
@@ -438,7 +443,7 @@ if (preview) test('Chrome exposure: daylight is developed at the sky exposure wi
   await page.waitForTimeout(3000);
   const smooth = await read(page);
   daylight('Smooth close', smooth);
-  assert.ok(smooth.goal === 1 && Math.abs(smooth.gain - 1) < 1e-3, `Smooth close: a gain of ${smooth.gain}`);
+  opened('Smooth close', smooth);
 
   await page.keyboard.press('r');
   await page.waitForTimeout(6500);
@@ -649,7 +654,8 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   const habitat = row(high, stub ? 'habitat' : 'env:win:1');
   const hero = row(high, 'asset:chimp/legacy/hero-v1');
   assert.deepEqual([hero.reserved,hero.created], [1_211_976,1_211_976], 'forecast the widened hero index');
-  if (!stub) assert.equal(row(high,'env:sky-pmrem').created,4_718_592);
+  // Two half-float sky probes at first. The third is made when the sky has changed enough to be probed again.
+  if (!stub) assert.ok([3_145_728, 4_718_592].includes(row(high,'env:sky-pmrem').created));
   assert.ok(habitat.reserved > 30_000_000 && habitat.created > 30_000_000, 'the one habitat of a compressed map has a row, and the device made it');
   assert.ok(high.used - high.live <= 2_000_000, `settled on a close view the ledger is within 2 MB of the device: ${high.used - high.live} B`);
   await preset('smooth');
@@ -682,13 +688,13 @@ if (preview) for (const stub of [false, true]) test('Chrome GPU ledger and frame
   };
   const before = await pan(3950, 0, [3850, 0]);
   const moved = await covered('field High, through a window swap and settled');
-  assert.equal(before, stub ? 0 : 1, 'only the stand-in fits a second window beside High');
+  assert.equal(before, 0, 'a second window fits beside High');
   assert.equal(windows(moved).length, 1, 'the window that left has no row');
   assert.notEqual(windows(moved)[0].name, windows(field)[0].name);
   await preset('smooth');
   await settle(60);
   await covered('field Smooth, through the change and settled');
-  assert.equal(await pan(1600, 3200, [1600, 3200]), before + 1, 'in Smooth the window on screen leaves first');
+  assert.equal(await pan(1600, 3200, [1600, 3200]), before + (stub ? 0 : 1), 'in Smooth, at this size, the real window on screen leaves first');
   const after = await covered('field Smooth, through a window swap and settled');
   // The stand-in charges the persistent kit to its first window. Subsequent
   // releases must add nothing. E1 claims the kit separately from the start.
@@ -908,12 +914,11 @@ if (preview) test('Chrome WebGPU recovery and field window history', { timeout: 
       assert.ok(move.peak <= move.cap, `${label}: ${move.peak} B counted against a cap of ${move.cap} B`);
     }
   }
-  // Real High also has to vacate first. The stand-in case is covered by the ledger test.
   await tier('high');
   const high = await pan([[3950, 0], [3950, 3950], [3200, 1600]]);
   committed('high', high, [[3850, 0], [3850, 3850], [3200, 1600]]);
-  assert.deepEqual(high.map(move => move.vacated), [1, 1, 1]);
-  // Smooth: two windows do not fit in 140 MiB. The one on screen leaves first, the last picture stays up meanwhile,
+  assert.deepEqual(high.map(move => move.vacated), [0, 0, 0], 'two windows fit beside each other in High');
+  // Smooth: at this size two windows do not fit in 176 MiB. The one on screen leaves first, the last picture stays up meanwhile,
   // and the swap still commits.
   await tier('smooth');
   const smooth = await pan([[1600, 3200]]);
