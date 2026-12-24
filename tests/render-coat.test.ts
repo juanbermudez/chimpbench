@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { buildPortraitGeometry } from '../src/render/creatures/body';
+import { buildChimpGeometry, buildPortraitGeometry, chimpField, fieldDistance } from '../src/render/creatures/body';
 import { COAT, coatTriangles, coatVertices, growCoat, type CoatLevel } from '../src/render/creatures/coat';
 import { HERO_TRIANGLE_BUDGET } from '../src/render/creatures';
 import { B, BONE_COUNT } from '../src/render/creatures/rig';
@@ -58,6 +58,28 @@ test('hair covers the back, legs and arms, and leaves the face, palms and soles 
     assert.ok((on.get(bone) ?? 0) > 120, `bone ${bone} grows ${on.get(bone) ?? 0} locks`);
   }
   assert.equal(face, 0, 'nothing grows between the brow and the lip');
+});
+
+test('hair stands on the forehead and the crown instead of lying buried in them', () => {
+  const { position } = coats.close.attributes, stride = 2 * COAT.close.segments + 1, field = chimpField(0.0068, false, false, true);
+  let locks = 0, buried = 0;
+  for (let v = 0; v < position.count; v += stride) {
+    const y = position.getY(v), z = position.getZ(v);
+    if (!(y > 1.18 && z > 0.02)) continue;
+    locks++;
+    const tip = v + stride - 1;
+    if (fieldDistance(field, position.getX(tip), position.getY(tip), position.getZ(tip)) < 0) buried++;
+  }
+  assert.ok(locks > 200, `${locks} locks over the brow`);
+  assert.ok(buried < 0.1 * locks, `${buried} of ${locks} locks end under the skin`);
+});
+
+test('every detail level wears the skull its coat was grown on', () => {
+  const top = (g: THREE.BufferGeometry) => { g.computeBoundingBox(); return g.boundingBox!.max.y; };
+  const crown = top(body);
+  for (const [name, geometry] of [['1', buildChimpGeometry(0.019, true, true).geometry], ['2', buildChimpGeometry(0.033, true, true).geometry], ['3', buildPortraitGeometry(0.0125)]] as const) {
+    assert.ok(Math.abs(top(geometry) - crown) < 0.006, `level ${name} is ${((top(geometry) - crown) * 1000).toFixed(1)} mm off at the crown`);
+  }
 });
 
 test('forearm hair runs up to the elbow and upper-arm hair down to it', () => {
