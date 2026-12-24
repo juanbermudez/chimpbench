@@ -21,6 +21,7 @@ import {
 } from './creatures/rig';
 import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
+import { FACE_SIZE, faceOf, hoodOf } from './creatures/face';
 import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
 import { LIMB_TIP, createProps } from './creatures/props';
 import { createSelection } from './creatures/selection';
@@ -657,7 +658,7 @@ export interface Anim {
   /** Another animal is on its body (an infant it carries, alive or dead), by the carry state of the last frame. */
   holds: boolean;
   // Appearance and overlays.
-  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number;
+  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number; face: Float32Array; hood: number;
   bristle: number; dim: number; fade: number; blinkAt: number; mouth: number; grin: number;
   appearanceAt: number; deadAt: number | null;
   px: number; visible: boolean; lod: number; poseAccum: number; lastSkinFrame: number;
@@ -1032,6 +1033,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     clip: string | null; attention: boolean; lodFade: boolean; blink: boolean; idle: boolean; w8: boolean;
     channels?: { coat?: number; belly?: number; flank?: number; lid?: number; only?: number }; idleForce?: { kind: number; site?: number; side?: 0 | 1 };
     body?: (c: Chimp) => BodyPercept | null;
+    /** Harness: gives every animal the face of this id. */ face?: number;
     /** Harness: forces the groomee posture (GROOMEE). */ groomee?: number; /** Harness: forces the resting posture in a crown (PERCH). */ perch?: number; anim?: (id: number) => Anim | undefined; feet?: (id: number) => unknown;
     /** Probe (stage W9): an animal's seat in its crown and how far its drawn body is from the bark. */ crown?: (id: number) => unknown; lodSwitches: number; lodBlends: number;
     /** Stage W6 (O): which surface the hero level draws ('none' until one has arrived), the asset's load state, its
@@ -1098,7 +1100,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
       tx: chimp.position[0], tz: chimp.position[2], headingTarget: null,
       bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0, carry: 0, carryBlend: 0, carrierId: -1, putDown: false, holds: false,
-      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0,
+      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0, face: new Float32Array(FACE_SIZE), hood: 0,
       bristle: 0, dim: 0, fade: 0, blinkAt: hash01(chimp.id, 9) * 4, mouth: 0, grin: 0, appearanceAt: -1, deadAt: null,
       px: 0, visible: true, lod: 2, hadTips: false, drainTips: false, lodFrom: 2, lodT: 99, poseAccum: 99, lastSkinFrame: -1, head: new THREE.Vector3(), top: 1, troopColor: '#cccccc',
       pick, partnerId: -1, shellCut: 0, look: new Float32Array(3), hasLook: false, paired: false, pairClip: null, onBranch: false,
@@ -1132,6 +1134,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // Near-black to dark brown (B1); the sheen comes from the hair highlight, not a warm albedo.
   linearRGB('#121110', FUR_BLACK); linearRGB('#2b221c', FUR_BROWN);
   // Eastern chimpanzees: infants pale pink, faces freckle and darken through juvenility, adults brown to near-black.
+  // Under the coat, adult skin follows the shares counted in photographs: two in three charcoal, the rest bronze to tan.
+  const FACE_CHARCOAL = [0, 0, 0], FACE_TAN = [0, 0, 0], FACE_YOUNG = [0, 0, 0];
+  linearRGB('#211917', FACE_CHARCOAL); linearRGB('#6e5343', FACE_TAN); linearRGB('#735345', FACE_YOUNG);
   linearRGB('#dca697', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
   const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
   function updateAppearance(a: Anim) {
@@ -1147,14 +1152,24 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     else {
       mixRGB(FACE_JUV, FACE_ADULT, smoothstep(5, 16, age) * (0.85 + 0.15 * (1 - light)), tmpA);
       mixRGB(tmpA, FACE_LIGHT, light * light * 0.35, tmpB);
+      if (ctx.coat) {
+        mixRGB(FACE_CHARCOAL, FACE_TAN, 0.10 * light + 0.55 * smoothstep(0.66, 0.97, light), tmpA);
+        mixRGB(FACE_YOUNG, tmpA, smoothstep(5, 15, age), tmpB);
+      }
       a.skin.set(tmpB);
     }
+    if (ctx.coat && age < 5) mixRGB(FACE_INFANT, FACE_YOUNG, smoothstep(0.5, 5, age), a.skin);
     a.mottle = clamp((smoothstep(3, 12, age) * 0.6 + smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * hash01(c.id, 7)), 0, 1);
     a.gray = smoothstep(24, 42, age) * (0.55 + 0.45 * hash01(c.id, 8));
     a.beard = smoothstep(10, 22, age) * (0.4 + 0.5 * hash01(c.id, 11));
     // (Under a coat of real locks a bald crown is bare skin, not a paler tint, so fewer animals have one.)
     a.bald = smoothstep(16, 32, age) * (ctx.coat ? (c.sex === 'female' ? 1 : 0.55) * (hash01(c.id, 12) > 0.5 ? 1 : 0.2) : (c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3));
     a.tuft = 1 - smoothstep(3, 5.5, age);
+    if (ctx.coat) {
+      const id = debug.face ?? c.id, grown = smoothstep(2, 13, age);
+      faceOf(id, id === c.id ? c.motherId ?? -1 : -1, c.sex === 'male', grown, a.face);
+      a.hood = hoodOf(id, grown);
+    }
   }
 
   function missingAnim(c: Chimp) { return !anims.has(c.id); }
@@ -3188,10 +3203,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     d[p5 + 1] = 0.22 * (1 - smoothstep(3, 11, c.age ?? 20));
     // Stage W8. P5.z: the upper lid's droop (sleepiness). P6: belly, flank and the signed breath. P6.w links the coat
     // to a groomer's palms after all poses finish.
-    d[p5 + 2] = lid;
+    d[p5 + 2] = Math.max(lid, a.hood);
     writeCover(d, a.slot, a.out);
     d[p6] = w8 ? held?.belly ?? ch.belly : 0; d[p6 + 1] = w8 ? held?.flank ?? ch.flank : 0; d[p6 + 2] = w8 ? ch.breath : 0;
     d[p6 + 3] = 0;
+    if (ctx.coat) d.set(a.face, (row + ROW.P11) * 4);
   }
 
   function linkPalms(a: Anim, partner: Anim) {

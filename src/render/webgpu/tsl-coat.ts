@@ -16,7 +16,7 @@ import { ROW } from '../creatures/rig';
 import type { LightBridge } from './env-bridge-stub';
 import { PARTIAL_COVER } from './traa';
 import { frameSeed, sceneOutputs } from './webgpu-post';
-import { NOISE, bodyRaise, groomStroke, rowTexel, skinMatrix, skinNormal, type ChimpLook } from './tsl-chimp';
+import { NOISE, bodyRaise, faceMove, faceNormal, groomStroke, rowTexel, skinMatrix, skinNormal, type ChimpLook } from './tsl-chimp';
 
 type V3 = T.Node<'vec3'>;
 type V4 = T.Node<'vec4'>;
@@ -71,7 +71,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let bind = bindFade.xyz;
 
   // Strands across the lock. They wander, end at different lengths and draw together in the wet.
-  let fibres = mix(mix(9.0, 15.0, seed), 5.0, beard);
+  let fibres = mix(mix(9.0, 15.0, seed), 2.0, beard);
   let phase = lock.x * fibres + 9.0 * seed + (seed - 0.5) * 2.2 * u * u;
   let cell = floor(phase);
   let one = coatHash(vec2f(cell, 97.0 * seed));
@@ -109,7 +109,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let silver = smoothstep(0.0, 0.12, gray - 0.92 * two);
   tone = mix(tone, vec3f(0.20, 0.19, 0.17), silver * 0.85);
   let pale = beard * mix(0.35, 1.0, clamp(p2.z, 0.0, 1.0));
-  tone = mix(tone, vec3f(0.27, 0.255, 0.23), pale * step(0.30, one));
+  tone = mix(tone, vec3f(0.115, 0.109, 0.101) * (0.4 + one), pale * step(0.22, one));
   tone *= vary * mix(1.0, 0.60, wetAll);
   let gone = p3.x;
   tone = mix(tone, vec3f(dot(tone, vec3f(0.3, 0.59, 0.11))) * 0.55, gone);
@@ -193,8 +193,9 @@ function lockPoint(rows: T.Texture, wet: F1) {
   const fur = skin.x.clamp().oneMinus();
   // The body's own swelling, breath and raised coat move the root with the skin under it.
   const raise = (bodyRaise(positionGeometry, vec4(skin.xy, 0, 0), vec4(0, 0, masks.z, 0), vec4(0, 0, 0, -9), p2, p6) as unknown as T.Node<'vec2'>).toVar();
-  const world = bones.mul(vec4(positionGeometry.add(normalGeometry.mul(raise.x)), 1)).xyz.toVar();
-  const normal = (skinNormal(bones, normalGeometry) as unknown as V3).toVar();
+  const own = [texel(ROW.P11).toVar(), texel(ROW.P12).toVar(), texel(ROW.P13).toVar()] as const;
+  const world = bones.mul(vec4(positionGeometry.add(normalGeometry.mul(raise.x)).add(faceMove(positionGeometry, ...own) as unknown as V3), 1)).xyz.toVar();
+  const normal = (skinNormal(bones, faceNormal(positionGeometry, normalGeometry, ...own)) as unknown as V3).toVar();
   const rest = bones.mul(vec4(octDecode(skin.zw) as unknown as V3, 0)).xyz.toVar();
   const scale = rest.length().toVar();
   const stroke = (groomStroke(map, slot, p6.w, world, normal, rest, fur) as unknown as V4).toVar();

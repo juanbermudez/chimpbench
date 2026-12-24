@@ -277,7 +277,7 @@ function addPortrait(prims: Prim[], ell: Ell, cone: Cone, tube: Tube) {
   { const rim = arc(0.93, 0.0036, -0.85, 2.75, 17); tube('earL', rim, rim.map((_, i) => 0.0046 - 0.0010 * i / 16), { k: 0.0035, skin: 1, sigma: 0.005 }, true); }
   ell('earL', ear(0.0072, 0.0035, -0.0010), [0.0052, 0.0235, 0.0180], { sub: true, k: 0.004, rotY: EAR.rotY, sigma: 0.005 }, true);
   { const ridge = arc(0.55, 0.0030, -0.10, 2.10, 11); tube('earL', ridge, ridge.map((_, i) => 0.0026 * (0.7 + 0.3 * Math.sin(Math.PI * i / 10))), { k: 0.003, skin: 1, sigma: 0.005 }, true); }
-  ell('earL', ear(0.0030, -0.0125, 0.0010), [0.0060, 0.0085, 0.0085], { sub: true, k: 0.004, rotY: EAR.rotY, sigma: 0.005 }, true);
+  ell('earL', ear(0.0058, -0.0125, 0.0010), [0.0060, 0.0085, 0.0085], { sub: true, k: 0.004, rotY: EAR.rotY, sigma: 0.005 }, true);
   ell('earL', ear(0.0052, -0.0060, 0.0170), [0.0046, 0.0062, 0.0046], { k: 0.004, skin: 1, rotY: EAR.rotY, sigma: 0.005 }, true);
 }
 /** Where the nostrils open (left; the paint in webgpu/tsl-chimp.ts darkens the same place). */
