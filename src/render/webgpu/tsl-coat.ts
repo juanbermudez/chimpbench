@@ -106,8 +106,8 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   tone = mix(tone, tone * vec3f(1.60, 1.25, 0.95), 0.45 * u * u * two);
   // Graying goes strand by strand, on the back, the rump and the chin first.
   let gray = clamp(p0.a * clamp(skin.y * 0.7 + 0.25, 0.0, 1.0) * (0.55 + 0.9 * clump), 0.0, 0.85);
-  let silver = smoothstep(0.0, 0.12, gray - 0.92 * two);
-  tone = mix(tone, vec3f(0.20, 0.19, 0.17), silver * 0.85);
+  let silver = smoothstep(0.0, 0.30, gray - 0.92 * two);
+  tone = mix(tone, vec3f(0.095, 0.091, 0.083), silver * 0.85);
   let pale = beard * mix(0.35, 1.0, clamp(p2.z, 0.0, 1.0));
   tone = mix(tone, vec3f(0.115, 0.109, 0.101) * (0.4 + one), pale * step(0.22, one));
   tone *= vary * mix(1.0, 0.60, wetAll);

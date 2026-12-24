@@ -353,8 +353,13 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let mot = fract(p1.a);
   let grin = floor(p1.a) / 15.0;
   var skinCol = p1.rgb * (0.86 + 0.28 * mix(0.5, 0.5 + dot(pores, poreK), mot));
-  // Age freckling: dark spots on the face, faded out before they alias.
-  skinCol *= 1.0 - select(0.5, 0.20, part == 2.0) * smoothstep(select(0.66, 0.52, marks >= 3.0), 0.8, chimpNoise(bind * 320.0)) * max(mot, select(0.0, 0.8, marks >= 3.0)) * chimpSeen(bw * 320.0, 0.3, 0.8);
+  // Age freckling: dark spots on the face, faded out before they alias. Some animals are freckled all over.
+  let own = fract(marks) * vec3f(61.0, 37.0, 83.0);
+  // Turned off the axes and stirred, so that no patch shows the grid the noise is made on.
+  let stir = vec3f(bind.x + 0.55 * bind.y, bind.y - 0.55 * bind.x + 0.35 * bind.z, bind.z - 0.35 * bind.y) + 0.011 * chimpNoise(bind * 74.0 + own);
+  let spotted = marks >= 3.0;
+  let spots = select(smoothstep(0.66, 0.80, chimpNoise(bind * 320.0)), smoothstep(0.56, 0.86, chimpNoise(stir * 210.0 + own)), spotted);
+  skinCol *= 1.0 - select(0.5, 0.20, part == 2.0) * spots * select(mot, max(mot, 0.8), spotted) * chimpSeen(bw * 320.0, 0.3, 0.8);
   // Palms, soles, fingers and toes: thicker, darker skin than the face in juveniles and adults (P5.x).
   let limbSkin = 1.0 - smoothstep(0.45, 0.55, bind.y);
   let adultSkin = p5.x;
@@ -369,11 +374,8 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let pigment = mix(0.55, 1.0, adultSkin);
   // Pigment comes in patches: charcoal over the brow and round the eyes, thinner on the muzzle, freckled between. How
   // much of each differs: a dark mask round the eyes, an even skin, wide blotches, or freckles alone.
-  let own = fract(marks) * vec3f(61.0, 37.0, 83.0);
   let pattern = floor(marks);
   let mix4 = select(select(select(vec3f(0.62, 1.6, 0.42), vec3f(0.18, 0.7, 0.46), pattern == 1.0), vec3f(0.35, 2.6, 0.45), pattern == 2.0), vec3f(0.12, 0.9, 0.46), pattern == 3.0);
-  // Turned off the axes and stirred, so that no patch shows the grid the noise is made on.
-  let stir = vec3f(bind.x + 0.55 * bind.y, bind.y - 0.55 * bind.x + 0.35 * bind.z, bind.z - 0.35 * bind.y) + 0.011 * chimpNoise(bind * 74.0 + own);
   let patches = 0.62 * chimpNoise(stir * select(46.0, 32.0, pattern == 2.0) + own) + 0.38 * chimpNoise(stir * 104.0 + own);
   let dusk = max(1.0 - smoothstep(0.011, 0.030, length(eyeD.xy * vec2f(0.8, 1.0))), smoothstep(1.172, 1.182, bind.y));
   let depth = clamp(mix4.x * dusk + mix4.y * (patches - mix4.z), 0.0, 1.0) * mix(0.55, 1.0, mot) * (0.35 + 0.65 * adultSkin) * smoothstep(1.03, 1.05, bind.y) * skinM;
