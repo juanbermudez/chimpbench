@@ -71,6 +71,11 @@ fn chimpNoise(x: vec3f) -> f32 {
   return mix(mix(mix(chimpHash(i), chimpHash(i + vec3f(1.0, 0.0, 0.0)), w.x), mix(chimpHash(i + vec3f(0.0, 1.0, 0.0)), chimpHash(i + vec3f(1.0, 1.0, 0.0)), w.x), w.y),
              mix(mix(chimpHash(i + vec3f(0.0, 0.0, 1.0)), chimpHash(i + vec3f(1.0, 0.0, 1.0)), w.x), mix(chimpHash(i + vec3f(0.0, 1.0, 1.0)), chimpHash(i + vec3f(1.0, 1.0, 1.0)), w.x), w.y), w.z);
 }
+// 1 along the lines where the noise crosses its middle, 0 a little way off them.
+fn chimpCrack(p: vec3f) -> f32 {
+  let away = abs(chimpNoise(p) - 0.5);
+  return 1.0 - smoothstep(0.0, 0.16, away);
+}
 fn chimpPerp(n: vec3f) -> vec3f {
   let a = abs(n);
   var basis = vec3f(0.0, 0.0, 1.0);
@@ -142,7 +147,7 @@ fn chimpFaceMove(p: vec3f, a: vec4f, b: vec4f, c: vec4f) -> vec3f {
   // The eyes move whole, lids and globe together.
   let q = vec3f(ax - ${f(EYE.c[0])}, p.y - ${f(EYE.c[1])}, 0.6 * (p.z - ${f(EYE.c[2])}));
   d.x += s * 0.0015 * a.y * (1.0 - smoothstep(0.016, 0.036, length(q)));
-  let n = vec2f((p.y - 1.134) / 0.013, (p.z - 0.131) / 0.022);
+  let n = vec2f((p.y - 1.134) / 0.013, (p.z - 0.137) / 0.024);
   d.x += p.x * 0.125 * a.z * exp(-dot(n, n) - pow(ax / 0.032, 4.0));
   // Nose to chin, the upper lip's part of it, and the width of the mouth.
   let lower = 1.0 - smoothstep(1.060, 1.130, p.y);
@@ -153,7 +158,7 @@ fn chimpFaceMove(p: vec3f, a: vec4f, b: vec4f, c: vec4f) -> vec3f {
   let ear = smoothstep(0.066, 0.084, ax) * smoothstep(1.085, 1.110, p.y);
   d += ear * b.z * vec3f(s * 0.0075, (p.y - 1.146) * 0.075, (p.z - 0.030) * 0.075);
   d.z += 0.0060 * b.w * smoothstep(0.085, 0.150, p.z) * (1.0 - smoothstep(1.125, 1.168, p.y));
-  let r = (p.y - 1.184) / 0.0115;
+  let r = (p.y - 1.176) / 0.0105;
   d += c.x * exp(-r * r) * smoothstep(0.060, 0.100, p.z) * vec3f(0.0, -0.0010, 0.0030);
   let k = vec2f((p.y - 1.118) / 0.024, (p.z - 0.070) / 0.030);
   d.x += s * 0.0050 * c.y * exp(-dot(k, k)) * smoothstep(0.020, 0.045, ax);
@@ -370,14 +375,14 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let face = smoothstep(0.078, 0.105, bind.z) * skinM;
   let socket = face * (1.0 - smoothstep(0.52, 1.0, length(eyeD.xy / vec2f(0.027, 0.021))));
   let bridge = face * (1.0 - smoothstep(0.3, 1.0, length(vec2f(bind.x, bind.y - 1.148) / vec2f(0.016, 0.025))));
-  let apex = face * (1.0 - smoothstep(0.4, 1.0, length(vec2f(eyeD.x, bind.y - 1.189) / vec2f(0.033, 0.014))));
+  let apex = face * (1.0 - smoothstep(0.4, 1.0, length(vec2f(eyeD.x, bind.y - 1.180) / vec2f(0.033, 0.014))));
   let pigment = mix(0.55, 1.0, adultSkin);
   // Pigment comes in patches: charcoal over the brow and round the eyes, thinner on the muzzle, freckled between. How
   // much of each differs: a dark mask round the eyes, an even skin, wide blotches, or freckles alone.
   let pattern = floor(marks);
   let mix4 = select(select(select(vec3f(0.62, 1.6, 0.42), vec3f(0.18, 0.7, 0.46), pattern == 1.0), vec3f(0.35, 2.6, 0.45), pattern == 2.0), vec3f(0.12, 0.9, 0.46), pattern == 3.0);
   let patches = 0.62 * chimpNoise(stir * select(46.0, 32.0, pattern == 2.0) + own) + 0.38 * chimpNoise(stir * 104.0 + own);
-  let dusk = max(1.0 - smoothstep(0.011, 0.030, length(eyeD.xy * vec2f(0.8, 1.0))), smoothstep(1.172, 1.182, bind.y));
+  let dusk = max(1.0 - smoothstep(0.011, 0.030, length(eyeD.xy * vec2f(0.8, 1.0))), smoothstep(1.166, 1.174, bind.y));
   let depth = clamp(mix4.x * dusk + mix4.y * (patches - mix4.z), 0.0, 1.0) * mix(0.55, 1.0, mot) * (0.35 + 0.65 * adultSkin) * smoothstep(1.03, 1.05, bind.y) * skinM;
   skinCol = mix(skinCol, skinCol * vec3f(0.34, 0.37, 0.43), depth);
   skinCol *= 1.0 + pigment * (0.08 * bridge + 0.10 * apex - vec3f(0.17, 0.23, 0.25) * socket);
@@ -424,7 +429,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let span = eyeD.x / ${f(EYE.r)};
   let arch = max(0.0, 1.0 - span * span);
   let crease = -0.0018 * arch + 0.00065 * span;
-  let upper = crease + select(0.0062 + 0.0110 * p5.y, 0.0070, part == 3.0) * arch * (1.0 - closure);
+  let upper = crease + select(0.0056 + 0.0110 * p5.y, 0.0070, part == 3.0) * arch * (1.0 - closure);
   let lower = crease - 0.0042 * arch * (1.0 - blink);
   let margin = min(upper - eyeD.y, eyeD.y - lower);
   let aa = clamp(fwidth(eyeD.y), 0.00045, 0.0016);
@@ -453,17 +458,23 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let ax = abs(bind.x);
   let below = eyeD.xy - vec2f(0.0015, 0.0010);
   let ring = length(below * vec2f(0.80, 1.0));
-  let lines = vec4f(
-    sin(bind.y * 1150.0 + 420.0 * bind.x * bind.x / 0.045 + 3.2 * wander) * smoothstep(1.190, 1.196, bind.y) * (1.0 - smoothstep(1.204, 1.214, bind.y)) * (1.0 - smoothstep(0.034, 0.05, ax)),
-    sin(bind.y * 1700.0 + 2.6 * wander) * (1.0 - smoothstep(0.007, 0.014, ax)) * smoothstep(1.145, 1.152, bind.y) * (1.0 - smoothstep(1.168, 1.176, bind.y)),
-    sin(ring * 2050.0 + 3.4 * wander) * smoothstep(0.0105, 0.0130, ring) * (1.0 - smoothstep(0.0185, 0.0265, ring)) * (1.0 - smoothstep(-0.003, 0.004, eyeD.y - 0.55 * max(eyeD.x, 0.0))),
-    sin((ax * 0.86 + (bind.y - 1.10) * 0.50) * 1050.0 + 4.6 * wander) * smoothstep(0.030, 0.040, ax) * (1.0 - smoothstep(1.132, 1.144, bind.y)));
-  let lip = sin(bind.x * 1500.0 + 5.0 * wander) * (1.0 - smoothstep(0.024, 0.036, ax)) * smoothstep(1.074, 1.083, bind.y) * (1.0 - smoothstep(1.104, 1.122, bind.y)) * smoothstep(0.115, 0.130, bind.z);
+  // Cracks run where a stretched noise crosses its middle: long and broken, never ruled. Below and beside the eye they
+  // follow its rim and fan out from the corner; on the lip they stand upright; on the cheek they fall outward.
+  let warp = 0.0016 * vec2f(wander, chimpNoise(bind * 130.0 + 5.0) - 0.5);
+  let spoke = atan2(below.y, below.x + 0.0001);
+  let around = chimpCrack(vec3f((ring + warp.x) * 430.0, spoke * 2.4, 1.7 + sign(bind.x) * 9.0)) * smoothstep(0.0095, 0.0125, ring) * (1.0 - smoothstep(0.022, 0.032, ring)) * (1.0 - smoothstep(0.000, 0.007, eyeD.y - 0.5 * max(eyeD.x, 0.0)));
+  let fan = chimpCrack(vec3f(spoke * 7.0 + 2.0 * wander, ring * 70.0, 4.0 + sign(bind.x) * 7.0)) * smoothstep(0.012, 0.016, ring) * (1.0 - smoothstep(0.024, 0.036, ring)) * smoothstep(0.35, 0.8, abs(cos(spoke)));
+  let bridgeCrack = chimpCrack(vec3f(bind.x * 90.0, (bind.y + warp.y) * 360.0, 3.0)) * (1.0 - smoothstep(0.007, 0.015, ax)) * smoothstep(1.143, 1.149, bind.y) * (1.0 - smoothstep(1.164, 1.171, bind.y));
+  let browCrack = chimpCrack(vec3f((bind.x + warp.x) * 260.0, (bind.y + 0.35 * ax) * 150.0, 6.0)) * smoothstep(1.168, 1.174, bind.y);
+  let upright = chimpCrack(vec3f((bind.x + warp.x) * 300.0, bind.y * 62.0, bind.z * 40.0)) * (1.0 - smoothstep(0.030, 0.040, ax)) * smoothstep(1.070, 1.078, bind.y) * (1.0 - smoothstep(1.118, 1.128, bind.y)) * smoothstep(0.112, 0.128, bind.z);
+  let level = chimpCrack(vec3f(bind.x * 60.0, (bind.y + warp.y) * 250.0, 11.0)) * (1.0 - smoothstep(0.030, 0.040, ax)) * smoothstep(1.096, 1.102, bind.y) * (1.0 - smoothstep(1.122, 1.130, bind.y));
+  let falling = chimpCrack(vec3f((ax * 0.80 + (bind.y - 1.10) * 0.60 + warp.x) * 230.0, (bind.y - ax) * 45.0, 8.0 + sign(bind.x) * 5.0)) * smoothstep(0.022, 0.034, ax) * (1.0 - smoothstep(1.136, 1.150, bind.y));
+  let web = chimpCrack(bind * 210.0 + 2.0 * wander);
   let grain = chimpNoise(bind * 520.0) - 0.5;
-  let fine = chimpSeen(bw * 330.0, 0.25, 0.8);
-  let folds = dot(lines, vec4f(0.050, 0.055, 0.075, 0.060)) + 0.022 * lip;
-  let relief = bare * fine * old * (folds + 0.11 * wander) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
-  col *= 1.0 + clamp(3.4 * bare * fine * old * min(folds, 0.0), -0.45, 0.0);
+  let fine = chimpSeen(bw * 260.0, 0.25, 0.8);
+  let folds = -(0.105 * around + 0.050 * fan + 0.075 * bridgeCrack + 0.040 * browCrack + 0.062 * upright + 0.030 * level + 0.070 * falling + 0.030 * web);
+  let relief = bare * fine * old * (folds + 0.09 * wander) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
+  col *= 1.0 + clamp(4.2 * bare * fine * old * folds, -0.55, 0.0);
   // Iris and pupil around each eye's forward axis. P4.xy is the gaze in the head frame; P5.y the young animal's
   // larger, darker iris.
   let gaze = p4.xy * 0.0078;
@@ -473,7 +484,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let angle = select(0.0, atan2(e.y, e.x), r > 1e-6);
   let irisP = vec3f(angle * 6.0, r * 900.0, 3.0);
   let fibres = mix(0.5, chimpFiltered(irisP, fwidth(irisP)), smoothstep(0.0, 0.001, r) * (1.0 - smoothstep(3.0, 3.14, abs(angle))));
-  var iris = mix(vec3f(0.043, 0.022, 0.009), vec3f(0.10, 0.053, 0.019), fibres) * (0.8 + 0.35 * (1.0 - smoothstep(0.004, 0.009, r)));
+  var iris = mix(vec3f(0.012, 0.0055, 0.0026), vec3f(0.036, 0.0155, 0.0058), fibres) * (0.8 + 0.45 * (1.0 - smoothstep(0.004, 0.009, r)));
   iris *= (1.0 - 0.45 * smoothstep(0.0065, 0.0096, r)) * (1.0 - 1.6 * p5.y);
   var eyeCol = mix(vec3f(0.028, 0.02, 0.016), iris, (1.0 - smoothstep(0.0082, 0.0098, r)) * fwd);
   eyeCol = mix(eyeCol, vec3f(0.004), (1.0 - smoothstep(0.0034, 0.0042, r)) * fwd);
@@ -747,6 +758,9 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
     let miss = max(0.0, 1.0 - dot(s.corneaN, halfKey));
     color += key * (0.0015 / variance) * exp(-miss / variance) * s.cornea * dimK;
     color += skyLight * (0.030 * s.cornea * dimK) * smoothstep(0.88, 1.0, reflect(-view, s.corneaN).y);
+    // The bright gap in the canopy every eye mirrors: over the viewer's shoulder, a small soft window high in the iris.
+    let gap = normalize(view + vec3f(0.30 * view.z, 0.78, -0.30 * view.x));
+    color += skyLight * (0.16 * s.cornea * dimK) * smoothstep(0.972, 0.990, dot(reflect(-view, s.corneaN), gap));
   }
   // Grazing scatter in proportion to the lit coat, even on black or wet fur.
   let back = pow(clamp(dot(-view, keyDir), 0.0, 1.0), 3.0);

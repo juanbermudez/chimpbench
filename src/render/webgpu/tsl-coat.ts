@@ -66,13 +66,16 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let p3 = textureLoad(rows, vec2i(${ROW.P3}, slot), 0);
   let seed = lock.y;
   let u = lock.z;
+  // How far this is face hair: 1 the beard, which grows on bare skin, less the whiskers of the cheek behind it.
   let beard = clamp(-skin.x, 0.0, 1.0);
+  let onHead = smoothstep(1.03, 1.08, bindFade.y);
   let bare = clamp(max(skin.x, 0.0) + p2.w * skin.z, 0.0, 1.0);
   let bind = bindFade.xyz;
 
   // Strands across the lock. They wander, end at different lengths and draw together in the wet.
-  let fibres = mix(mix(9.0, 15.0, seed), 2.0, beard);
-  let phase = lock.x * fibres + 9.0 * seed + (seed - 0.5) * 2.2 * u * u;
+  let fibres = mix(mix(mix(12.0, 19.0, seed), mix(16.0, 25.0, seed), onHead), 8.0, step(0.9, beard));
+  let wave = 0.9 * sin(4.0 * u + 40.0 * seed) * u;
+  let phase = lock.x * fibres + 9.0 * seed + (seed - 0.5) * 3.0 * u * u + wave;
   let cell = floor(phase);
   let one = coatHash(vec2f(cell, 97.0 * seed));
   let two = coatHash(vec2f(cell + 31.0, 53.0 * seed));
@@ -81,18 +84,22 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let radius = mix(0.30, 0.50, two) * mix(0.42, 1.0, taper) * mix(1.0, 0.82, wetAll);
   let footprint = fwidth(phase);
   let soft = clamp(0.5 * footprint, 0.02, 0.5);
-  let strand = (1.0 - smoothstep(radius - soft, radius + soft, abs(fract(phase) - 0.5))) * step(u, end);
+  var strand = (1.0 - smoothstep(radius - soft, radius + soft, abs(fract(phase) - 0.5))) * step(u, end);
+  // No lock starts at a line: each strand comes out from between the others at its own height.
+  let begin = 0.34 * coatHash(vec2f(cell + 67.0, 29.0 * seed));
+  strand *= smoothstep(begin - 0.04, begin + 0.12, u);
   // Too fine to draw one by one: the wisps they gather into, and past those the share of the lock they cover.
   let seen = 1.0 - smoothstep(0.45, 1.1, footprint);
-  let wisps = lock.x * 4.0 + 5.0 * seed + (seed - 0.5) * 1.1 * u * u;
+  let wisps = lock.x * 5.0 + 5.0 * seed + (seed - 0.5) * 1.4 * u * u + 0.3 * wave;
   let three = coatHash(vec2f(floor(wisps), 71.0 * seed));
   let last = mix(0.45, 1.0, three);
   let thick = 0.52 * (1.0 - smoothstep(0.15, last, u));
   let blur = clamp(fwidth(wisps), 0.06, 0.6);
   let wisp = smoothstep(-blur, blur, thick - abs(fract(wisps) - 0.5));
   let covered = 0.78 * (1.0 - smoothstep(0.25, 1.0, u));
-  var cover = mix(mix(0.9 * wisp, covered, smoothstep(0.7, 1.3, fwidth(wisps))), strand, seen);
-  cover *= smoothstep(0.0, 0.10, min(lock.x, 1.0 - lock.x) + 0.30 * u) * mix(1.0 - 0.94 * smoothstep(0.35, 1.0, bare), 0.75, beard);
+  let rooted = smoothstep(0.0, 0.22, u - 0.16 * three);
+  var cover = mix(rooted * mix(0.9 * wisp, covered, smoothstep(0.7, 1.3, fwidth(wisps))), strand, seen);
+  cover *= smoothstep(0.0, 0.10, min(lock.x, 1.0 - lock.x) + 0.30 * u) * mix(1.0 - 0.94 * smoothstep(0.35, 1.0, bare), 0.85, step(0.9, beard));
   let threshold = coatDither(pixel, frame);
   var cut = threshold >= cover || threshold < p3.w;
   if (bindFade.w > 0.0) { cut = cut || threshold >= bindFade.w; } else { cut = cut || threshold < -bindFade.w; }
@@ -100,7 +107,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
 
   // Colour: the animal's own, a little different in every strand, browner where the sun has bleached the tips.
   let clump = chimpNoise(bind * vec3f(34.0, 13.0, 34.0));
-  let vary = mix(0.60 + 0.80 * three, 0.55 + 0.9 * one, seen);
+  let vary = mix(0.55 + 0.90 * three, 0.40 + 1.2 * one, seen);
   var tone = p0.rgb * (0.62 + 0.40 * clump);
   tone = mix(tone, dot(tone, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.03, 0.99, 0.96), 0.60);
   tone = mix(tone, tone * vec3f(1.60, 1.25, 0.95), 0.45 * u * u * two);
@@ -109,7 +116,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let silver = smoothstep(0.0, 0.30, gray - 0.92 * two);
   tone = mix(tone, vec3f(0.095, 0.091, 0.083), silver * 0.85);
   let pale = beard * mix(0.35, 1.0, clamp(p2.z, 0.0, 1.0));
-  tone = mix(tone, vec3f(0.115, 0.109, 0.101) * (0.4 + one), pale * step(0.22, one));
+  tone = mix(tone, vec3f(0.130, 0.123, 0.110) * (0.3 + two), smoothstep(0.0, 0.25, 1.15 * pale - one));
   tone *= vary * mix(1.0, 0.60, wetAll);
   let gone = p3.x;
   tone = mix(tone, vec3f(dot(tone, vec3f(0.3, 0.59, 0.11))) * 0.55, gone);
@@ -123,7 +130,8 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   coat.albedo = tone;
   // Between the locks it is dark: the root is shaded by everything lying over it.
   let depth = chimpNoise(bind * vec3f(95.0, 38.0, 95.0));
-  coat.open = skin.w * mix(0.42, 1.0, smoothstep(0.0, 0.55, u + 0.5 * (depth - 0.40))) * mix(0.80, 1.05, seed);
+  coat.open = skin.w * mix(0.42, 1.0, smoothstep(0.0, 0.55, u + 0.5 * (depth - 0.40))) * mix(0.90, 1.03, seed)
+    * mix(0.72 + 0.45 * three, 0.50 + 0.80 * two, seen);   // and one strand lies over the next
   coat.tangent = axis;
   coat.side = side;
   coat.seed = mix(three, one, seen);

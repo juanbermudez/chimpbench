@@ -71,7 +71,7 @@ export const HERO_FACE = { browRound: 0.0085, browBlend: 0.016, jawBlend: 0.026,
    * m), its tube radius (m) at the top and at the lobe, and the arc it covers (rad from the top, positive toward the back). */
   helix: { at: 0.8, out: 0.0032, r0: 0.0056, r1: 0.0046, from: -0.55, to: 2.5, segments: 5 } } as const;
 
-function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false): { prims: Prim[]; masks: Mask[] } {
+function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false, vault = portrait): { prims: Prim[]; masks: Mask[] } {
   const prims: Prim[] = [];
   const masks: Mask[] = [];
   const thin = lo ? 1.45 : 1; // thicken fine features at coarse resolution so they survive
@@ -118,13 +118,20 @@ function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false)
   ell('clavL', [0.142, 0.99, -0.022], [0.058, 0.05, 0.058], { k: 0.04, shag: 0.01 }, true);
   // --- Neck and head. Short neck, head carried forward, low vault, no crest.
   cone('neck', [0, 1.02, -0.035], [0, 1.108, -0.004], 0.076, 0.06, { k: 0.05, shag: 0.008, sigma: 0.025 });
-  ell('head', [0, 1.172, 0.004], [0.066, 0.064, 0.078], { k: 0.03, shag: 0.004, sigma: 0.02 });
-  ell('head', [0, 1.146, 0.064], [0.056, 0.054, 0.048], { k: 0.025, sigma: 0.015 });
-  ell('head', [0.044, 1.128, 0.07], [0.027, 0.03, 0.032], { k: 0.02, skin: 0.35, sigma: 0.012 }, true);
+  if (vault) {
+    // A long low vault that slopes back from the brow, and flat cheeks: their fullness is fur.
+    ell('head', [0, 1.1655, 0.001], [0.066, 0.0575, 0.081], { k: 0.03, shag: 0.004, sigma: 0.02 });
+    ell('head', [0, 1.144, 0.062], [0.055, 0.050, 0.049], { k: 0.025, sigma: 0.015 });
+    ell('head', [0.042, 1.134, 0.063], [0.0245, 0.027, 0.031], { k: 0.02, skin: 0.35, sigma: 0.012 }, true);
+  } else {
+    ell('head', [0, 1.172, 0.004], [0.066, 0.064, 0.078], { k: 0.03, shag: 0.004, sigma: 0.02 });
+    ell('head', [0, 1.146, 0.064], [0.056, 0.054, 0.048], { k: 0.025, sigma: 0.015 });
+    ell('head', [0.044, 1.128, 0.07], [0.027, 0.03, 0.032], { k: 0.02, skin: 0.35, sigma: 0.012 }, true);
+  }
   if (portrait) addPortrait(prims, ell, cone, tube);
   else {
   // One bilateral shelf. A smooth union of mirrored halves would fill the notch at x = 0.
-  const brow: V3 = [0, 1.185, 0.105];
+  const brow: V3 = [0, vault ? 1.178 : 1.185, 0.105];
   // (ra carries the shelf's edge rounding: the hero level rounds it more, HERO_FACE.)
   add({ kind: 2, sub: false, bone: B.brow, a: brow, b: brow, r: [0.053, 0.013 * thin, 0.019 * thin],
     ra: hero ? (sculpt ? HERO_SCULPT.browRound : HERO_FACE.browRound) : 0, rb: 0, rot: null, k: hero ? (sculpt ? HERO_SCULPT.browBlend : HERO_FACE.browBlend) : 0.012, skin: 1, eye: 0, lip: 0, shag: 0, sigma: 0.008,
@@ -229,29 +236,29 @@ function addPortrait(prims: Prim[], ell: Ell, cone: Cone, tube: Tube) {
     return { points: full.map(([x, y, z]) => [x, y, z] as V3), radii: full.map(n => n[3]) };
   };
   const front = (x: number, y: number, what: string) => { for (const p of prims) bound(p); return surfaceHit(prims, [x, y, 0.24], [0, 0, -1], what)[2]; };
-  // The brow: one bar over both eyes, dipping a little between them and sweeping back to the temples.
-  { const bar = across([[0, 1.1810, 0.1105, 0.0082], [0.013, 1.1835, 0.1140, 0.0088], [0.028, 1.1850, 0.1130, 0.0094], [0.042, 1.1800, 0.1000, 0.0088], [0.053, 1.1690, 0.0780, 0.0072]]);
-    tube('brow', bar.points, bar.radii, { k: 0.022, skin: 1, sigma: 0.008 }); }
+  // The brow: two arches close over the eyes, meeting in a dip, that overhang them and sweep down to the temples.
+  { const bar = across([[0, 1.1690, 0.1165, 0.0062], [0.012, 1.1742, 0.1200, 0.0070], [0.026, 1.1778, 0.1178, 0.0076], [0.040, 1.1738, 0.1040, 0.0074], [0.051, 1.1620, 0.0830, 0.0060]]);
+    tube('brow', bar.points, bar.radii, { k: 0.014, skin: 1, sigma: 0.007 }); }
   cone('head', [0.044, 1.143, 0.088], [0.0635, 1.147, 0.050], 0.0105, 0.0065, { k: 0.016, skin: 0.2, sigma: 0.01 }, true);
   // Sockets, then the eyeballs in them.
-  ell('head', [0.0268, 1.1565, 0.1330], [0.0175, 0.0092, 0.0145], { sub: true, k: 0.013, sigma: 0.01 }, true);
+  ell('head', [0.0268, 1.1570, 0.1330], [0.0185, 0.0105, 0.0165], { sub: true, k: 0.011, sigma: 0.01 }, true);
   ell('head', EYE.c, [EYE.r, EYE.r, EYE.r], { k: 0.0022, eye: 1, skin: 1, sigma: 0.004 }, true);
   ell('head', [0.0415, 1.1575, 0.1010], [0.0070, 0.0085, 0.0070], { k: 0.012, skin: 1, sigma: 0.006 }, true);
   // Muzzle: rounded from side to side, long above the mouth, falling away to a small chin.
-  ell('lipU', [0, 1.1135, 0.1080], [0.0415, 0.0300, 0.0385], { k: 0.018, skin: 1, lip: 0.05, sigma: 0.01 });
-  ell('lipU', [0, 1.1035, 0.1265], [0.0405, 0.0165, 0.0290], { k: 0.014, skin: 1, lip: 0.15, sigma: 0.007 });
-  ell('jaw', [0, 1.0770, 0.0990], [0.0395, 0.0245, 0.0430], { k: 0.022, skin: 0.9, sigma: 0.01 });
-  cone('jaw', [0.047, 1.122, 0.046], [0.033, 1.084, 0.096], 0.02, 0.016, { k: 0.026, skin: 0.3, sigma: 0.012 }, true);
+  ell('lipU', [0, 1.1125, 0.1090], [0.0395, 0.0290, 0.0430], { k: 0.016, skin: 1, lip: 0.05, sigma: 0.01 });
+  ell('lipU', [0, 1.1030, 0.1310], [0.0390, 0.0170, 0.0305], { k: 0.014, skin: 1, lip: 0.15, sigma: 0.007 });
+  ell('jaw', [0, 1.0745, 0.1030], [0.0370, 0.0245, 0.0460], { k: 0.020, skin: 0.9, sigma: 0.01 });
+  cone('jaw', [0.046, 1.120, 0.040], [0.029, 1.086, 0.092], 0.0185, 0.0130, { k: 0.024, skin: 0.3, sigma: 0.012 }, true);
   // The lips roll to a margin either side of the line the mouth opens at.
-  { const u = across([[0, 1.0968, 0.1510, 0.0060], [0.014, 1.0964, 0.1478, 0.0060], [0.027, 1.0950, 0.1360, 0.0054], [0.0355, 1.0932, 0.1190, 0.0040]]);
+  { const u = across([[0, 1.0968, 0.1580, 0.0056], [0.014, 1.0964, 0.1545, 0.0056], [0.028, 1.0948, 0.1410, 0.0050], [0.0372, 1.0922, 0.1215, 0.0036]]);
     tube('lipU', u.points, u.radii, { k: 0.009, skin: 1, lip: 0.9, sigma: 0.006 }); }
-  { const l = across([[0, 1.0846, 0.1455, 0.0058], [0.014, 1.0848, 0.1424, 0.0058], [0.026, 1.0858, 0.1312, 0.0052], [0.0350, 1.0878, 0.1165, 0.0038]]);
+  { const l = across([[0, 1.0844, 0.1520, 0.0054], [0.014, 1.0846, 0.1488, 0.0054], [0.027, 1.0856, 0.1360, 0.0048], [0.0366, 1.0874, 0.1190, 0.0034]]);
     tube('lipL', l.points, l.radii, { k: 0.009, skin: 1, lip: 1, sigma: 0.006 }); }
   // Nose: a low narrow bridge, a small flat tip and wide wings.
-  ell('head', [0, 1.1520, 0.1130], [0.0095, 0.0200, 0.0110], { k: 0.012, skin: 1, sigma: 0.01 });
-  ell('head', [0, 1.1385, 0.1290], [0.0125, 0.0082, 0.0118], { k: 0.009, skin: 1, sigma: 0.008 });
-  ell('head', [0.0122, 1.1338, 0.1312], [0.0076, 0.0068, 0.0086], { k: 0.005, skin: 1, sigma: 0.006 }, true);
-  { const [x, y] = PORTRAIT_NOSTRIL, z = front(x, y, 'nostril'); ell('head', [x, y, z + 0.0002], [0.0058, 0.0042, 0.0088], { sub: true, k: 0.0022, rotZ: 0.55, sigma: 0.004 }, true); }
+  ell('head', [0, 1.1530, 0.1120], [0.0080, 0.0190, 0.0105], { k: 0.012, skin: 1, sigma: 0.01 });
+  ell('head', [0, 1.1390, 0.1360], [0.0095, 0.0062, 0.0100], { k: 0.008, skin: 1, sigma: 0.008, rotX: 0.5 });
+  ell('head', [0.0118, 1.1335, 0.1365], [0.0070, 0.0078, 0.0088], { k: 0.0045, skin: 1, sigma: 0.006 }, true);
+  { const [x, y] = PORTRAIT_NOSTRIL, z = front(x, y, 'nostril'); ell('head', [x, y, z + 0.0002], [0.0040, 0.0058, 0.0090], { sub: true, k: 0.0020, rotZ: 0.42, sigma: 0.004 }, true); }
   // The fold from the wing of the nose round the muzzle.
   { const path: [number, number][] = [[0.0185, 1.1385], [0.0245, 1.1310], [0.0315, 1.1200], [0.0375, 1.1075]];
     tube('head', path.map(([x, y], i) => [x, y, front(x, y, 'fold') + 0.0075 - 0.0016 * Math.sin(Math.PI * (0.10 + 0.8 * i / 3))] as V3), path.map(() => 0.0075), { sub: true, k: 0.009, sigma: 0.006 }, true); }
@@ -284,10 +291,9 @@ function addPortrait(prims: Prim[], ell: Ell, cone: Cone, tube: Tube) {
 export const PORTRAIT_NOSTRIL: readonly [number, number] = [0.0080, 1.1318];
 /** Tubes round the eyeball: polar angle from the eye's axis, the azimuth they span from the outer corner, radius, stand-off. */
 const PORTRAIT_LIDS = [
-  { polar: 0.98, from: 0.14, to: Math.PI - 0.10, r: 0.0025, off: 0.0010, k: 0.0035 },
-  { polar: 1.34, from: 0.62, to: Math.PI - 0.55, r: 0.0030, off: 0.0014, k: 0.0080 },
+  { polar: 0.92, from: 0.14, to: Math.PI - 0.10, r: 0.0027, off: 0.0010, k: 0.0035 },
   { polar: 0.95, from: Math.PI + 0.16, to: 2 * Math.PI - 0.18, r: 0.0021, off: 0.0008, k: 0.0030 },
-  { polar: 1.46, from: Math.PI + 0.45, to: 2 * Math.PI - 0.50, r: 0.0026, off: 0.0010, k: 0.0080 },
+  { polar: 1.40, from: Math.PI + 0.50, to: 2 * Math.PI - 0.60, r: 0.0019, off: 0.0004, k: 0.0070 },
 ] as const;
 
 type Ell = (bone: BoneName, c: V3, r: V3, o?: PrimOpts, mirror?: boolean) => void;
@@ -534,9 +540,9 @@ export interface ChimpField { prims: Prim[]; masks: Mask[]; lo: boolean; hero: b
  * The field a level at grid spacing h is polygonized from. sculpt (hero level only) adds the close-up anatomy of
  * HERO_SCULPT; scripts/build-hero-chimp-glb.ts builds the sculpted hero asset from it, every runtime level leaves it out.
  */
-export function chimpField(h: number, lo = false, sculpt = false, portrait = false): ChimpField {
+export function chimpField(h: number, lo = false, sculpt = false, portrait = false, vault = portrait): ChimpField {
   const hero = !lo && h <= HERO_SPACING;
-  const { prims, masks } = buildPrims(lo, hero, sculpt && hero, portrait);
+  const { prims, masks } = buildPrims(lo, hero, sculpt && hero, portrait, vault);
   return { prims, masks, lo, hero };
 }
 /** Signed distance (m, bind space) from a point to the body's surface; negative inside. */
@@ -787,10 +793,10 @@ export function shadeChimpMesh(field: ChimpField, pos: Float32Array, nrm: Float3
   return geometry;
 }
 
-/** Polygonize the bind-pose chimpanzee at grid spacing h (metres). */
-export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.BufferGeometry; stats: BodyStats } {
+/** Polygonize the bind-pose chimpanzee at grid spacing h (metres). vault: with the skull of the portrait head, so that one coat fits both. */
+export function buildChimpGeometry(h: number, lo = false, vault = false): { geometry: THREE.BufferGeometry; stats: BodyStats } {
   const t0 = performance.now();
-  const field = chimpField(h, lo);
+  const field = chimpField(h, lo, false, false, vault);
   const { pos, nrm, index } = polygonize(field, h);
   const geometry = shadeChimpMesh(field, pos, nrm, index);
   return { geometry, stats: { vertices: pos.length / 3, triangles: index.length / 3, ms: performance.now() - t0 } };
@@ -801,7 +807,7 @@ export function buildChimpGeometry(h: number, lo = false): { geometry: THREE.Buf
  * The two overlap by about a body cell; hair lies over the seam at the crown, the cheeks and the throat.
  */
 export function buildPortraitGeometry(h: number, spacing = PORTRAIT_SPACING): THREE.BufferGeometry {
-  const rough = chimpField(h), body = polygonize(rough, h);
+  const rough = chimpField(h, false, false, false, true), body = polygonize(rough, h);
   const field = chimpField(spacing, false, false, true), head = polygonize(field, spacing, PORTRAIT_BOX);
   const { min, max } = PORTRAIT_BOX, margin = 0.9 * h;
   // The old head sinks under the new one where they meet, so it never shows through bare skin.
@@ -830,7 +836,7 @@ export function buildPortraitGeometry(h: number, spacing = PORTRAIT_SPACING): TH
 }
 
 /** How far forward (bind z) the hair reaches on the side of the head, by height: from under the chin to over the brow. */
-const HAIRLINE: readonly [number, number][] = [[1.040, 0.104], [1.058, 0.100], [1.075, 0.092], [1.095, 0.084], [1.120, 0.080], [1.145, 0.081], [1.165, 0.085], [1.180, 0.092], [1.192, 0.103], [1.206, 0.124]];
+const HAIRLINE: readonly [number, number][] = [[1.040, 0.110], [1.060, 0.110], [1.078, 0.108], [1.095, 0.104], [1.108, 0.099], [1.125, 0.100], [1.145, 0.099], [1.157, 0.094], [1.167, 0.091], [1.176, 0.102], [1.184, 0.112], [1.194, 0.130]];
 /**
  * Where the coat stops, read off the reference photographs: hair fills the temple to just behind the eye socket and the
  * cheek to the corner of the jaw, only the ears stand bare in it, and it runs down the backs of the hands to the
@@ -853,7 +859,8 @@ function drawHairline(geometry: THREE.BufferGeometry) {
       let i = 1;
       while (i < HAIRLINE.length - 1 && y > HAIRLINE[i][0]) i++;
       const [y0, z0] = HAIRLINE[i - 1], [y1, z1] = HAIRLINE[i];
-      const line = lerp(z0, z1, THREE.MathUtils.clamp((y - y0) / (y1 - y0), 0, 1)) + 0.012 * (vnoise(x * 90, y * 90, z * 90) - 0.5);
+      const line = lerp(z0, z1, THREE.MathUtils.clamp((y - y0) / (y1 - y0), 0, 1)) + 0.012 * (vnoise(x * 90, y * 90, z * 90) - 0.5)
+        + 0.016 * smoothstep(y, 1.172, 1.180) * (1 - smoothstep(Math.abs(x), 0.004, 0.013));   // a point down between the arches
       bare = Math.max(smoothstep(z, line - 0.014, line + 0.009), smoothstep(ear, 0.45, 0.75));
     } else if (hand > 0.5) bare *= 1 - smoothstep(normal.getZ(v), -0.35, 0.25) * smoothstep(y, 0.372, 0.400);
     else if (foot > 0.5) bare *= 1 - smoothstep(normal.getY(v), -0.1, 0.35) * (1 - smoothstep(z, 0.085, 0.108));

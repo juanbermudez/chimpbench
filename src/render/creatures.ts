@@ -960,7 +960,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     lodTimer = window.setTimeout(() => {
       const level = pendingLods.shift();
       if (level === undefined || disposed) return;
-      const geometry = HEAD_RES[level] ? buildPortraitGeometry(LOD_RES[0], HEAD_RES[level]) : buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3).geometry;
+      const geometry = HEAD_RES[level] ? buildPortraitGeometry(LOD_RES[0], HEAD_RES[level]) : buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3, !!ctx.coat).geometry;
       makeLod(geometry, level);
       if (level === 0) for (const coat of coatLevels) makeCoat(growCoat(geometry, COAT[coat]), coat);
       if (pendingLods.length) scheduleLod();
@@ -983,7 +983,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     lodWorker.onerror = () => { lodWorker?.terminate(); lodWorker = null; if (!disposed && pendingLods.length) scheduleLod(); };
     for (const level of pendingLods) {
       const head = HEAD_RES[level];
-      lodWorker.postMessage({ level, h: LOD_RES[head ? 0 : level], lo: level !== 0 && level !== 3, head, coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
+      lodWorker.postMessage({ level, h: LOD_RES[head ? 0 : level], lo: level !== 0 && level !== 3, vault: !!ctx.coat, head, coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
     }
   } catch { lodWorker = null; scheduleLod(); }
 
@@ -1136,8 +1136,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // Eastern chimpanzees: infants pale pink, faces freckle and darken through juvenility, adults brown to near-black.
   // Under the coat, adult skin follows the shares counted in photographs: two in three charcoal, the rest bronze to tan.
   const FACE_CHARCOAL = [0, 0, 0], FACE_TAN = [0, 0, 0], FACE_YOUNG = [0, 0, 0];
-  linearRGB('#211917', FACE_CHARCOAL); linearRGB('#6e5343', FACE_TAN); linearRGB('#735345', FACE_YOUNG);
-  linearRGB('#dca697', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
+  linearRGB('#1b1716', FACE_CHARCOAL); linearRGB('#6b5140', FACE_TAN); linearRGB('#7a5440', FACE_YOUNG);
+  linearRGB('#d09b78', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
   const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
   function updateAppearance(a: Anim) {
     const c = a.chimp;
@@ -1162,8 +1162,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.mottle = clamp((smoothstep(3, 12, age) * 0.6 + smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * hash01(c.id, 7)), 0, 1);
     a.gray = smoothstep(24, 42, age) * (0.55 + 0.45 * hash01(c.id, 8));
     a.beard = smoothstep(10, 22, age) * (0.4 + 0.5 * hash01(c.id, 11));
-    // (Under a coat of real locks a bald crown is bare skin, not a paler tint, so fewer animals have one.)
-    a.bald = smoothstep(16, 32, age) * (ctx.coat ? (c.sex === 'female' ? 1 : 0.55) * (hash01(c.id, 12) > 0.5 ? 1 : 0.2) : (c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3));
+    // (Under a coat of real locks a bald crown is bare skin, not a paler tint, so it comes late and only thins the hair.)
+    a.bald = ctx.coat ? 0.7 * smoothstep(28, 46, age) * (c.sex === 'female' ? 1 : 0.55) * (hash01(c.id, 12) > 0.5 ? 1 : 0.2) : smoothstep(16, 32, age) * ((c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3));
     a.tuft = 1 - smoothstep(3, 5.5, age);
     if (ctx.coat) {
       const id = debug.face ?? c.id, grown = smoothstep(2, 13, age);
