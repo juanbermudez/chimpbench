@@ -247,7 +247,7 @@ function addPortrait(prims: Prim[], ell: Ell, cone: Cone, tube: Tube) {
   ell('head', EYE.c, [EYE.r, EYE.r, EYE.r], { k: 0.0022, eye: 1, skin: 1, sigma: 0.004 }, true);
   ell('head', [0.0415, 1.1575, 0.1010], [0.0070, 0.0085, 0.0070], { k: 0.012, skin: 1, sigma: 0.006 }, true);
   // Muzzle: rounded from side to side, long above the mouth, falling away to a small chin.
-  ell('lipU', [0, 1.1125, 0.1090], [0.0395, 0.0290, 0.0430], { k: 0.016, skin: 1, lip: 0.05, sigma: 0.01 });
+  ell('lipU', [0, 1.1140, 0.1080], [0.0360, 0.0290, 0.0430], { k: 0.021, skin: 1, lip: 0.05, sigma: 0.01 });
   ell('lipU', [0, 1.1030, 0.1310], [0.0390, 0.0170, 0.0305], { k: 0.014, skin: 1, lip: 0.15, sigma: 0.007 });
   ell('jaw', [0, 1.0745, 0.1030], [0.0370, 0.0245, 0.0460], { k: 0.020, skin: 0.9, sigma: 0.01 });
   cone('jaw', [0.046, 1.120, 0.040], [0.029, 1.086, 0.092], 0.0185, 0.0130, { k: 0.024, skin: 0.3, sigma: 0.012 }, true);

@@ -160,7 +160,7 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const fur = 1 - Math.max(aRegA.getX(u), aRegA.getX(v), aRegA.getX(w));
     const beard = beardAt(centre);
     readLimbs(u);
-        const cover = Math.max(smoothstep(fur, 0.25, 0.6), 3.4 * smoothstep(beard, 0.1, 0.6));
+        const cover = Math.max(smoothstep(fur, 0.25, 0.6), 3.4 * smoothstep(beard, 0.1, 1.0));
     if (!(area > 0) || cover <= 0) continue;
     // The head is looked at closest and its hair is short and fine: it takes twice its share.
     total += area * cover * (1 + 1.3 * smoothstep(centre.y, 1.04, 1.09) + 0.8 * smoothstep(centre.z, 0.06, 0.085) * smoothstep(centre.y, 1.09, 1.12)) / Math.max(0.012, hairLength(centre, limbs));
@@ -202,7 +202,7 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const length = (beard ? lerp(0.026, 0.013, smoothstep(root.y, 1.056, 1.095)) : hairLength(root, limbs)) * (0.72 + 0.5 * random()) * (1 + 0.22 * stray);
     const width = (beard ? 0.0034 : Math.min(0.0115, 0.0035 + 0.13 * length) * (1 - 0.3 * smoothstep(root.y, 1.04, 1.09))) * spec.width * (0.75 + 0.5 * random());
     // Under hair lies flat, the locks over it stand off, and a few strays stand clear of the coat.
-    const lift = length * (0.07 + 0.20 * random() + 0.16 * stray) + (0.0015 + 0.35 * length * random()) * beard + 0.0035 * belly;
+    const lift = length * (0.07 + 0.20 * random() + 0.16 * stray) + (0.0010 + 0.22 * length * random()) * beard + 0.0035 * belly;
     // Turned about its own length, a lock is seen from the side as well as from above.
     const roll = (random() - 0.5) * (random() < 0.3 ? 2.6 : 1.1), sway = (random() - 0.5) * 0.5;
     const bend = (random() - 0.5) * (0.6 + 0.9 * smoothstep(root.y, 1.04, 1.09));

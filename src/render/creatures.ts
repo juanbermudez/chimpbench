@@ -1135,9 +1135,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   linearRGB('#121110', FUR_BLACK); linearRGB('#2b221c', FUR_BROWN);
   // Eastern chimpanzees: infants pale pink, faces freckle and darken through juvenility, adults brown to near-black.
   // Under the coat, adult skin follows the shares counted in photographs: two in three charcoal, the rest bronze to tan.
-  const FACE_CHARCOAL = [0, 0, 0], FACE_TAN = [0, 0, 0], FACE_YOUNG = [0, 0, 0];
-  linearRGB('#1b1716', FACE_CHARCOAL); linearRGB('#553d2f', FACE_TAN); linearRGB('#5c3a28', FACE_YOUNG);
-  linearRGB('#7d563e', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
+  const FACE_CHARCOAL = [0, 0, 0], FACE_TAN = [0, 0, 0], FACE_YOUNG = [0, 0, 0], FACE_BABY = [0, 0, 0];
+  linearRGB('#1b1716', FACE_CHARCOAL); linearRGB('#553d2f', FACE_TAN); linearRGB('#5c3a28', FACE_YOUNG); linearRGB('#7d563e', FACE_BABY);
+  linearRGB('#dca697', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
   const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
   function updateAppearance(a: Anim) {
     const c = a.chimp;
@@ -1158,7 +1158,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       }
       a.skin.set(tmpB);
     }
-    if (ctx.coat && age < 5) mixRGB(FACE_INFANT, FACE_YOUNG, smoothstep(0.5, 5, age), a.skin);
+    if (ctx.coat && age < 5) mixRGB(FACE_BABY, FACE_YOUNG, smoothstep(0.5, 5, age), a.skin);
     a.mottle = clamp((smoothstep(3, 12, age) * 0.6 + smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * hash01(c.id, 7)), 0, 1);
     a.gray = smoothstep(24, 42, age) * (0.55 + 0.45 * hash01(c.id, 8));
     a.beard = smoothstep(10, 22, age) * (0.4 + 0.5 * hash01(c.id, 11));

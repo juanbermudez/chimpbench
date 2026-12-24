@@ -117,7 +117,8 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   tone = mix(tone, vec3f(0.095, 0.091, 0.083), silver * 0.85);
   let pale = beard * mix(0.35, 1.0, clamp(p2.z, 0.0, 1.0));
   tone = mix(tone, vec3f(0.130, 0.123, 0.110) * (0.3 + two), smoothstep(0.0, 0.25, 1.15 * pale - one));
-  tone *= vary * mix(1.0, 0.60, wetAll);
+  // Black hair is close to black: what light it gives back is the sheen along it (coatShade).
+  tone *= vary * mix(1.0, 0.60, wetAll) * mix(0.55, 1.0, max(pale, silver));
   let gone = p3.x;
   tone = mix(tone, vec3f(dot(tone, vec3f(0.3, 0.59, 0.11))) * 0.55, gone);
 
