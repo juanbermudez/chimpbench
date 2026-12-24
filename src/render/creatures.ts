@@ -1136,8 +1136,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // Eastern chimpanzees: infants pale pink, faces freckle and darken through juvenility, adults brown to near-black.
   // Under the coat, adult skin follows the shares counted in photographs: two in three charcoal, the rest bronze to tan.
   const FACE_CHARCOAL = [0, 0, 0], FACE_TAN = [0, 0, 0], FACE_YOUNG = [0, 0, 0];
-  linearRGB('#1b1716', FACE_CHARCOAL); linearRGB('#6b5140', FACE_TAN); linearRGB('#7a5440', FACE_YOUNG);
-  linearRGB('#d09b78', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
+  linearRGB('#1b1716', FACE_CHARCOAL); linearRGB('#553d2f', FACE_TAN); linearRGB('#5c3a28', FACE_YOUNG);
+  linearRGB('#7d563e', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
   const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
   function updateAppearance(a: Anim) {
     const c = a.chimp;

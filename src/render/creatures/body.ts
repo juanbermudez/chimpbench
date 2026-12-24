@@ -237,11 +237,13 @@ function addPortrait(prims: Prim[], ell: Ell, cone: Cone, tube: Tube) {
   };
   const front = (x: number, y: number, what: string) => { for (const p of prims) bound(p); return surfaceHit(prims, [x, y, 0.24], [0, 0, -1], what)[2]; };
   // The brow: two arches close over the eyes, meeting in a dip, that overhang them and sweep down to the temples.
-  { const bar = across([[0, 1.1690, 0.1165, 0.0062], [0.012, 1.1742, 0.1200, 0.0070], [0.026, 1.1778, 0.1178, 0.0076], [0.040, 1.1738, 0.1040, 0.0074], [0.051, 1.1620, 0.0830, 0.0060]]);
-    tube('brow', bar.points, bar.radii, { k: 0.014, skin: 1, sigma: 0.007 }); }
+  { const bar = across([[0, 1.1705, 0.1155, 0.0072], [0.012, 1.1738, 0.1180, 0.0076], [0.026, 1.1762, 0.1165, 0.0080], [0.040, 1.1722, 0.1035, 0.0078], [0.051, 1.1610, 0.0830, 0.0062]]);
+    tube('brow', bar.points, bar.radii, { k: 0.021, skin: 1, sigma: 0.007 }); }
   cone('head', [0.044, 1.143, 0.088], [0.0635, 1.147, 0.050], 0.0105, 0.0065, { k: 0.016, skin: 0.2, sigma: 0.01 }, true);
   // Sockets, then the eyeballs in them.
   ell('head', [0.0268, 1.1570, 0.1330], [0.0185, 0.0105, 0.0165], { sub: true, k: 0.011, sigma: 0.01 }, true);
+  // (The flesh of the lids stands round the ball, so only its front shows.)
+  ell('head', [0.0272, 1.1580, 0.1070], [0.0205, 0.0150, 0.0118], { k: 0.007, skin: 1, sigma: 0.006, rotY: 0.25 }, true);
   ell('head', EYE.c, [EYE.r, EYE.r, EYE.r], { k: 0.0022, eye: 1, skin: 1, sigma: 0.004 }, true);
   ell('head', [0.0415, 1.1575, 0.1010], [0.0070, 0.0085, 0.0070], { k: 0.012, skin: 1, sigma: 0.006 }, true);
   // Muzzle: rounded from side to side, long above the mouth, falling away to a small chin.

@@ -84,9 +84,9 @@ export function hairLength(p: THREE.Vector3, limbs: Limbs): number {
   length = lerp(length, 0.012, limbs.foot);
   const head = smoothstep(p.y, 1.05, 1.11);
   length = lerp(length, 0.054, head);                                                            // cheeks and nape
-  length = lerp(length, 0.030, smoothstep(p.y, 1.13, 1.18) * smoothstep(p.z, -0.08, 0.02));        // the crown
+  length = lerp(length, 0.036, smoothstep(p.y, 1.13, 1.18) * smoothstep(p.z, -0.08, 0.02));        // the crown
   length = lerp(length, 0.019, (1 - smoothstep(p.y, 1.055, 1.085)) * smoothstep(p.z, 0.03, 0.06) * smoothstep(p.y, 1.02, 1.045));   // under the jaw
-  return lerp(length, lerp(0.022, 0.014, smoothstep(p.y, 1.15, 1.17)), head * smoothstep(p.z, 0.078, 0.1));   // round the face, and shortest over the brow
+  return lerp(length, lerp(0.024, 0.021, smoothstep(p.y, 1.15, 1.17)), head * smoothstep(p.z, 0.078, 0.1));   // round the face, and shortest over the brow
 }
 
 /** The skin the coat grows on: nearest vertex by a grid of cells. */
@@ -160,10 +160,10 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const fur = 1 - Math.max(aRegA.getX(u), aRegA.getX(v), aRegA.getX(w));
     const beard = beardAt(centre);
     readLimbs(u);
-        const cover = Math.max(smoothstep(fur, 0.25, 0.6), 1.9 * smoothstep(beard, 0.1, 0.6));
+        const cover = Math.max(smoothstep(fur, 0.25, 0.6), 3.4 * smoothstep(beard, 0.1, 0.6));
     if (!(area > 0) || cover <= 0) continue;
     // The head is looked at closest and its hair is short and fine: it takes twice its share.
-    total += area * cover * (1 + 1.3 * smoothstep(centre.y, 1.04, 1.09)) / Math.max(0.012, hairLength(centre, limbs));
+    total += area * cover * (1 + 1.3 * smoothstep(centre.y, 1.04, 1.09) + 0.8 * smoothstep(centre.z, 0.06, 0.085) * smoothstep(centre.y, 1.09, 1.12)) / Math.max(0.012, hairLength(centre, limbs));
     triangles.push(t); sums.push(total);
   }
   if (!triangles.length) throw new Error('The body has no coat to grow');
@@ -199,7 +199,7 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const belly = smoothstep(root.z, 0.02, 0.07) * bell(root.y, 0.60, 0.84, 0.04) * (1 - smoothstep(Math.abs(root.x), 0.10, 0.14));
     const whiskers = whiskersAt(root);
     const beard = bare > 0.5 && beardAt(root) > 0.1 ? 1 : 0;
-    const length = (beard ? lerp(0.020, 0.0085, smoothstep(root.y, 1.058, 1.092)) : hairLength(root, limbs)) * (0.72 + 0.5 * random()) * (1 + 0.22 * stray);
+    const length = (beard ? lerp(0.026, 0.013, smoothstep(root.y, 1.056, 1.095)) : hairLength(root, limbs)) * (0.72 + 0.5 * random()) * (1 + 0.22 * stray);
     const width = (beard ? 0.0034 : Math.min(0.0115, 0.0035 + 0.13 * length) * (1 - 0.3 * smoothstep(root.y, 1.04, 1.09))) * spec.width * (0.75 + 0.5 * random());
     // Under hair lies flat, the locks over it stand off, and a few strays stand clear of the coat.
     const lift = length * (0.07 + 0.20 * random() + 0.16 * stray) + (0.0015 + 0.35 * length * random()) * beard + 0.0035 * belly;

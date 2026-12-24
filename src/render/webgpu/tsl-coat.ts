@@ -73,7 +73,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   let bind = bindFade.xyz;
 
   // Strands across the lock. They wander, end at different lengths and draw together in the wet.
-  let fibres = mix(mix(mix(12.0, 19.0, seed), mix(16.0, 25.0, seed), onHead), 8.0, step(0.9, beard));
+  let fibres = mix(mix(mix(12.0, 19.0, seed), mix(16.0, 25.0, seed), onHead), 9.0, step(0.9, beard));
   let wave = 0.9 * sin(4.0 * u + 40.0 * seed) * u;
   let phase = lock.x * fibres + 9.0 * seed + (seed - 0.5) * 3.0 * u * u + wave;
   let cell = floor(phase);
@@ -130,7 +130,7 @@ fn coatSurface(rows: texture_2d<f32>, lock: vec4f, skin: vec4f, bindFade: vec4f,
   coat.albedo = tone;
   // Between the locks it is dark: the root is shaded by everything lying over it.
   let depth = chimpNoise(bind * vec3f(95.0, 38.0, 95.0));
-  coat.open = skin.w * mix(0.42, 1.0, smoothstep(0.0, 0.55, u + 0.5 * (depth - 0.40))) * mix(0.90, 1.03, seed)
+  coat.open = mix(skin.w, 1.0, 0.45 * onHead) * mix(0.42, 1.0, smoothstep(0.0, 0.55, u + 0.5 * (depth - 0.40))) * mix(0.90, 1.03, seed)
     * mix(0.72 + 0.45 * three, 0.50 + 0.80 * two, seen);   // and one strand lies over the next
   coat.tangent = axis;
   coat.side = side;
@@ -175,7 +175,7 @@ fn coatShade(n: vec3f, geometric: vec3f, view: vec3f, keyDir: vec3f, keyLight: v
   let through = key * behind * tint * (0.010 + 0.55 * dot(s.albedo, vec3f(0.3333)));
   // The sky, mirrored around the strand: brightest where the strand lies across the view.
   let fresnel = 0.016 + 0.14 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 4.0);
-  let sheen = mirror * fresnel * mix(0.30, 1.0, sinV) * (0.55 + 0.75 * s.seed) * s.open * occlusion.z * mix(0.62, 1.05, s.wet);
+  let sheen = mirror * fresnel * mix(0.30, 1.0, sinV) * (0.55 + 0.75 * s.seed) * s.open * occlusion.z * mix(mix(0.30, 0.62, s.pale), 1.05, s.wet);
 
   // The terms the body is lit with besides (tsl-chimp.ts), so skin and coat sit in the same light.
   let opening = smoothstep(-0.35, 0.65, geometric.y) * s.open;
@@ -185,7 +185,7 @@ fn coatShade(n: vec3f, geometric: vec3f, view: vec3f, keyDir: vec3f, keyLight: v
   var color = direct + around + glint + through + sheen;
   color += s.albedo * fill * mix(0.35, 1.0, clamp(dot(geometric, view), 0.0, 1.0)) * s.open * dim * shade * (1.0 - 0.5 * s.wet);
   let skyLum = max(0.001, dot(skyLight, vec3f(0.3, 0.59, 0.11)));
-  let scatter = mix(s.albedo, 0.10 * sqrt(max(s.albedo, vec3f(0.0))), 0.22);
+  let scatter = mix(s.albedo, 0.10 * sqrt(max(s.albedo, vec3f(0.0))), 0.10);
   color += scatter * skyLight * min(1.0, 0.55 / skyLum) * (0.32 + 0.68 * opening) * skyBounce * shade * dim * mix(0.45, 1.0, s.open);
   color += rim * s.albedo * opening * shade * dim;
   return color * exposure;

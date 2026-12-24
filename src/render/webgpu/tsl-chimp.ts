@@ -391,10 +391,12 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let rootShade = mix(vec3f(0.54, 0.53, 0.53), vec3f(1.08, 1.025, 0.97), rootDepth);
   var col = mix(furCol * select(vec3f(1.0), rootShade, card), skinCol, skinM);
   col = mix(col, p1.rgb * vec3f(0.78, 0.66, 0.66), regA.z * 0.8);
-  let nose = vec2f(abs(bind.x) - ${f(PORTRAIT_NOSTRIL[0])}, (bind.y - ${f(PORTRAIT_NOSTRIL[1])}) * 1.6);
+  let nose = vec2f(abs(bind.x) - ${f(PORTRAIT_NOSTRIL[0])}, (bind.y - ${f(PORTRAIT_NOSTRIL[1] - 0.0008)}) * 1.05);
   // (The opening is a hollow: its floor lies a centimetre behind the tip of the nose.)
   let nostril = (1.0 - smoothstep(0.0040, 0.0064, length(nose))) * smoothstep(0.118, 0.126, bind.z) * skinM;
   col *= 1.0 - 0.9 * nostril;
+  // The parting of the lips.
+  col *= 1.0 - 0.62 * (1.0 - smoothstep(0.0006, 0.0022, abs(bind.y - 1.0905))) * (1.0 - smoothstep(0.034, 0.040, abs(bind.x))) * smoothstep(0.108, 0.118, bind.z) * skinM * chimpSeen(bw * 300.0, 0.4, 1.2);
   // Fingers and toes are one slab in the mesh, so the gaps between them are dark grooves in bind space, faded before
   // they alias. The arm's bind abduction is undone first so the grooves run along the fingers.
   let hp = vec2f(abs(bind.x) - ${f(SHOULDER[0])}, bind.y - ${f(SHOULDER[1])});
@@ -473,7 +475,9 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let grain = chimpNoise(bind * 520.0) - 0.5;
   let fine = chimpSeen(bw * 260.0, 0.25, 0.8);
   let folds = -(0.105 * around + 0.050 * fan + 0.075 * bridgeCrack + 0.040 * browCrack + 0.062 * upright + 0.030 * level + 0.070 * falling + 0.030 * web);
-  let relief = bare * fine * old * (folds + 0.09 * wander) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
+  let hoodSkin = (1.0 - smoothstep(0.013, 0.020, ring)) * smoothstep(0.003, 0.007, eyeD.y);
+  let creases = -0.05 * hoodSkin * chimpCrack(vec3f(ring * 520.0, spoke * 1.8, 14.0));
+  let relief = bare * fine * old * (folds * (1.0 - hoodSkin) + creases + 0.09 * wander * (1.0 - 0.8 * hoodSkin)) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
   col *= 1.0 + clamp(4.2 * bare * fine * old * folds, -0.55, 0.0);
   // Iris and pupil around each eye's forward axis. P4.xy is the gaze in the head frame; P5.y the young animal's
   // larger, darker iris.
@@ -759,8 +763,8 @@ fn chimp${shell ? 'Shell' : 'Body'}Shade(surface: vec4f, view: vec3f, keyDir: ve
     color += key * (0.0015 / variance) * exp(-miss / variance) * s.cornea * dimK;
     color += skyLight * (0.030 * s.cornea * dimK) * smoothstep(0.88, 1.0, reflect(-view, s.corneaN).y);
     // The bright gap in the canopy every eye mirrors: over the viewer's shoulder, a small soft window high in the iris.
-    let gap = normalize(view + vec3f(0.30 * view.z, 0.78, -0.30 * view.x));
-    color += skyLight * (0.16 * s.cornea * dimK) * smoothstep(0.972, 0.990, dot(reflect(-view, s.corneaN), gap));
+    let gap = normalize(view + vec3f(0.30 * view.z, 0.40, -0.30 * view.x));
+    color += skyLight * (0.30 * s.cornea * dimK) * smoothstep(0.972, 0.990, dot(reflect(-view, s.corneaN), gap));
   }
   // Grazing scatter in proportion to the lit coat, even on black or wet fur.
   let back = pow(clamp(dot(-view, keyDir), 0.0, 1.0), 3.0);
