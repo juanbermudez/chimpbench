@@ -1,8 +1,8 @@
 // The coat: locks of hair standing on the body, for every age and sex.
 //
 // All body levels share one bind surface to within a few millimetres, so one coat, grown on level 0, fits each of them.
-// A lock is a narrow strip that follows the skin along the hair tract it grows in and narrows to a point. It is skinned
-// with the bones of its root. webgpu/tsl-coat.ts splits it into strands and shades it.
+// A lock is a narrow strip that follows the skin along the hair tract it grows in and narrows to a point. Each step of it
+// is skinned as the skin under it, so it bends with a belly or an elbow instead of sinking into it. webgpu/tsl-coat.ts splits it into strands and shades it.
 //
 // The tracts are those of a chimpanzee: back over the crown, down and back along the cheeks into a ruff, outward and
 // down over the shoulders, down the upper arm, and up the forearm, so that the two meet at the elbow.
@@ -64,7 +64,7 @@ export function hairTract(p: THREE.Vector3, limbs: Limbs, out: THREE.Vector3): T
 export function hairLength(p: THREE.Vector3, limbs: Limbs): number {
   const front = smoothstep(p.z, 0.02, 0.07) * bell(p.y, 0.6, 0.98, 0.05) * (1 - smoothstep(Math.abs(p.x), 0.09, 0.14));
   let length = lerp(0.056, 0.074, smoothstep(p.y, 0.82, 1.0));
-  length = lerp(length, 0.032, front);
+  length = lerp(length, 0.040, front);
   length = lerp(length, 0.064, limbs.upperArm);
   length = lerp(length, 0.056, limbs.forearm);
   length = lerp(length, 0.016, limbs.hand);
@@ -129,6 +129,14 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
       if (limb) limbs[limb] += aSkinWeight.getComponent(v, k);
     }
   }
+  /** How much of two vertices' skin weight is on the same bones, 0..1. */
+  function shared(u: number, v: number) {
+    let sum = 0;
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+      if (aSkinIndex.getComponent(u, i) === aSkinIndex.getComponent(v, j)) sum += Math.min(aSkinWeight.getComponent(u, i), aSkinWeight.getComponent(v, j));
+    }
+    return sum;
+  }
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), centre = new THREE.Vector3();
   // Locks are dealt out by the skin each has to hide, so long wide hair needs fewer of them.
   const triangles: number[] = [], sums: number[] = [];
@@ -141,8 +149,7 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const fur = 1 - Math.max(aRegA.getX(u), aRegA.getX(v), aRegA.getX(w));
     const beard = centre.z > 0.07 ? Math.min(aRegC.getZ(u), aRegC.getZ(v), aRegC.getZ(w)) : 0;
     readLimbs(u);
-    const sparse = 1 - 0.35 * smoothstep(centre.z, 0.03, 0.08) * bell(centre.y, 0.62, 0.98, 0.04) * (1 - smoothstep(Math.abs(centre.x), 0.085, 0.125));
-    const cover = Math.max(smoothstep(fur, 0.25, 0.6) * sparse, 0.5 * smoothstep(beard, 0.2, 0.6));
+        const cover = Math.max(smoothstep(fur, 0.25, 0.6), 2.4 * smoothstep(beard, 0.2, 0.6));
     if (!(area > 0) || cover <= 0) continue;
     // The head is looked at closest and its hair is short and fine: it takes twice its share.
     total += area * cover * (1 + 1.3 * smoothstep(centre.y, 1.04, 1.09)) / Math.max(0.012, hairLength(centre, limbs));
@@ -177,11 +184,13 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const anchor = ids[bary[0] >= bary[1] && bary[0] >= bary[2] ? 0 : bary[1] >= bary[2] ? 1 : 2];
     readLimbs(anchor);
     const seed = random(), stray = random() < 0.1 ? 1 : 0, bare = aRegA.getX(anchor);
+    // The belly folds and fills, so its hair stands a little clear of it.
+    const belly = smoothstep(root.z, 0.02, 0.07) * bell(root.y, 0.60, 0.84, 0.04) * (1 - smoothstep(Math.abs(root.x), 0.10, 0.14));
     const beard = bare > 0.5 && root.z > 0.07 && aRegC.getZ(anchor) > 0.15 ? 1 : 0;
-    const length = (beard ? 0.012 : hairLength(root, limbs)) * (0.72 + 0.5 * random()) * (1 + 0.22 * stray);
-    const width = (beard ? 0.0030 : Math.min(0.0115, 0.0035 + 0.13 * length)) * spec.width * (0.75 + 0.5 * random());
+    const length = (beard ? 0.0100 : hairLength(root, limbs)) * (0.72 + 0.5 * random()) * (1 + 0.22 * stray);
+    const width = (beard ? 0.0013 : Math.min(0.0115, 0.0035 + 0.13 * length)) * spec.width * (0.75 + 0.5 * random());
     // Under hair lies flat, the locks over it stand off, and a few strays stand clear of the coat.
-    const lift = length * (0.07 + 0.20 * random() + 0.16 * stray) + 0.0045 * beard;
+    const lift = length * (0.07 + 0.20 * random() + 0.16 * stray) + 0.0022 * beard + 0.0035 * belly;
     // Turned about its own length, a lock is seen from the side as well as from above.
     const roll = (random() - 0.5) * (random() < 0.3 ? 2.6 : 1.1), sway = (random() - 0.5) * 0.5;
     const bend = (random() - 0.5) * 0.5;
@@ -189,6 +198,7 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
     const backMask = aRegC.getY(anchor), gray = aRegB.getY(anchor), bald = aRegB.getZ(anchor), hollow = aRegB.getW(anchor);
     const first = card * stride;
     p.copy(root);
+    let skinnedAs = anchor;
     for (let row = 0; row < rows; row++) {
       const u = row / segments;
       if (row > 0) {
@@ -198,6 +208,8 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
         // Back to its height over the skin, whichever way the body curves away beneath it.
         if (v >= 0) p.addScaledVector(n, lift * u * (1.35 - 0.35 * u) - 0.0025 - a.fromBufferAttribute(position, v).sub(p).negate().dot(n));
         else p.addScaledVector(n, lift / segments);
+        // (Not onto a neighbour the lock only hangs beside, such as the flank from the arm.)
+        if (v >= 0 && shared(v, skinnedAs) > 0.35) skinnedAs = v;
       } else p.addScaledVector(n, -0.0025);
       hairTract(p, limbs, along);
       along.addScaledVector(n, -along.dot(n));
@@ -211,8 +223,8 @@ export function growCoat(body: THREE.BufferGeometry, spec: CoatSpec): THREE.Buff
         points.setXYZ(v, p.x + across.x * half * (2 * x - 1), p.y + across.y * half * (2 * x - 1), p.z + across.z * half * (2 * x - 1));
         a.copy(rootNormal).lerp(n, 0.5).add(tilt).normalize();
         normals.setXYZ(v, a.x, a.y, a.z);
-        joints.setXYZW(v, aSkinIndex.getX(anchor), aSkinIndex.getY(anchor), aSkinIndex.getZ(anchor), aSkinIndex.getW(anchor));
-        weights.setXYZW(v, aSkinWeight.getX(anchor), aSkinWeight.getY(anchor), aSkinWeight.getZ(anchor), aSkinWeight.getW(anchor));
+        joints.setXYZW(v, aSkinIndex.getX(skinnedAs), aSkinIndex.getY(skinnedAs), aSkinIndex.getZ(skinnedAs), aSkinIndex.getW(skinnedAs));
+        weights.setXYZW(v, aSkinWeight.getX(skinnedAs), aSkinWeight.getY(skinnedAs), aSkinWeight.getZ(skinnedAs), aSkinWeight.getW(skinnedAs));
         skin.setXYZW(v, beard ? -1 : bare, backMask, ox, oy);
         masks.setXYZW(v, lift * u * (1.35 - 0.35 * u), gray, bald, hollow);
         strand.setXYZW(v, x, seed, u, length * u);
