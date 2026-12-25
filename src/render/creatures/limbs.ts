@@ -47,12 +47,12 @@ const DIGITS: Digit[] = [
   ...TOE_X.map((x, i): Digit => {
     const tip = TOE_TIP[i], out = (i - 1) * 0.0010;
     return {
-      axis: [[x, 0.0295, 0.100], [x + out * 0.3, 0.0322, 0.122], [x + out * 0.7, 0.0298, tip - 0.014], [x + out, 0.0186, tip]],
+      axis: [[x, 0.0295, 0.100], [x + out * 0.3, 0.0322, 0.122], [x + out * 0.7, 0.0245, tip - 0.014], [x + out, 0.0122, tip]],
       r: TOE_R[i], up: [0, 1, 0.25], joints: [0.012, 0.027],
       bones: [['toeL', tip - 0.130], ['footL', Infinity]], crowd: [i < 3 ? 1 : 0, i > 0 ? 1 : 0],
     };
   }),
-  { axis: [[0.0745, 0.0345, 0.048], [0.0640, 0.0315, 0.072], [0.0535, 0.0290, 0.092], [0.0430, 0.0225, 0.110]], r: 0.0118, up: [-0.45, 0.88, 0.10], joints: [0.027], bones: [['footL', Infinity]], crowd: [0, 0] },
+  { axis: [[0.0745, 0.0345, 0.048], [0.0640, 0.0315, 0.072], [0.0535, 0.0268, 0.092], [0.0430, 0.0190, 0.110]], r: 0.0118, up: [-0.45, 0.88, 0.10], joints: [0.027], bones: [['footL', Infinity]], crowd: [0, 0] },
 ];
 
 const bump = (x: number, at: number, wide: number) => Math.exp(-(((x - at) / wide) ** 2));
