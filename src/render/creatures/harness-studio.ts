@@ -16,6 +16,9 @@ const shots = {
   nest: { label: 'Nest', action: 'nest', detail: false },
 } as const satisfies Record<string, { label: string; action: Action; detail: boolean }>;
 
+/** Parts the camera can close in on, by the bones they lie between. `?tilt=` raises it (degrees), so the palm and the sole can be seen. */
+const parts = { 'left hand': ['handL', 'fingL2'], 'right hand': ['handR', 'fingR2'], 'left foot': ['footL', 'toeL'], 'right foot': ['footR', 'toeR'] } as const;
+
 export function characterStudio(query: URLSearchParams) {
   document.title = 'ChimpBench Character Studio';
   const requested = query.get('shot') ?? 'face';
@@ -27,6 +30,7 @@ export function characterStudio(query: URLSearchParams) {
     <header><h1>Character Studio</h1><p role="status">Loading the adult chimp…</p></header>
     <label>Pose<select></select></label>
     <label>View<select data-view><option value="front">Front</option><option value="side">Side</option><option value="quarter">Three-quarter</option><option value="back">Back</option></select></label>
+    <label>Close-up<select data-part><option value="">None</option></select></label>
     <label>Lighting<select data-light><option value="neutral">Neutral</option><option value="rim">Rim light</option></select></label>
     <label>Coat<select data-coat><option value="dry">Dry</option><option value="wet">Wet</option></select></label>
     <label data-face>Eye closure<input type="range" min="0" max="1" value="0" step="0.01"></label>
@@ -51,6 +55,10 @@ export function characterStudio(query: URLSearchParams) {
   const angle = { front: 0, side: Math.PI / 2, quarter: Math.PI / 4, back: Math.PI } as const;
   const view = query.get('view');
   views.value = view && Object.hasOwn(angle, view) ? view : 'quarter';
+  const part = panel.querySelector<HTMLSelectElement>('[data-part]')!;
+  for (const name of Object.keys(parts)) part.add(new Option(name, name));
+  part.value = Object.hasOwn(parts, query.get('part') ?? '') ? query.get('part')! : '';
+  const tilt = Number(query.get('tilt') ?? '20') * Math.PI / 180;
   const lighting = panel.querySelector<HTMLSelectElement>('[data-light]')!;
   const coat = panel.querySelector<HTMLSelectElement>('[data-coat]')!;
   coat.value = query.get('coat') === 'wet' ? 'wet' : 'dry';
@@ -73,6 +81,8 @@ export function characterStudio(query: URLSearchParams) {
   return {
     ...preset,
     get angle() { return angle[views.value as keyof typeof angle]; },
+    get part() { return parts[part.value as keyof typeof parts] ?? null; },
+    tilt: Number.isFinite(tilt) ? tilt : 0,
     get blink() { return blink.valueAsNumber; },
     get groom() { return groom.checked; },
     get rig() { return rig.checked; },

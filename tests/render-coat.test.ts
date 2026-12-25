@@ -6,7 +6,7 @@ import { COAT, coatTriangles, coatVertices, growCoat, type CoatLevel } from '../
 import { HERO_TRIANGLE_BUDGET } from '../src/render/creatures';
 import { B, BONE_COUNT } from '../src/render/creatures/rig';
 
-const body = buildPortraitGeometry(0.0125, 0.0068);
+const body = buildPortraitGeometry(0);
 const coats = Object.fromEntries((Object.keys(COAT) as CoatLevel[]).map(level => [level, growCoat(body, COAT[level])])) as Record<CoatLevel, THREE.BufferGeometry>;
 
 test('each coat is the size its budget was set for', () => {
@@ -18,7 +18,7 @@ test('each coat is the size its budget was set for', () => {
 });
 
 test('the close-up body and its coat stay inside the focal animal\'s limit', () => {
-  const hero = buildPortraitGeometry(0.0125).index!.count / 3;
+  const hero = buildPortraitGeometry(3).index!.count / 3;
   assert.ok(hero + coatTriangles(COAT.close) <= HERO_TRIANGLE_BUDGET, `${hero} + ${coatTriangles(COAT.close)}`);
 });
 
@@ -77,7 +77,7 @@ test('hair stands on the forehead and the crown instead of lying buried in them'
 test('every detail level wears the skull its coat was grown on', () => {
   const top = (g: THREE.BufferGeometry) => { g.computeBoundingBox(); return g.boundingBox!.max.y; };
   const crown = top(body);
-  for (const [name, geometry] of [['1', buildChimpGeometry(0.019, true, true).geometry], ['2', buildChimpGeometry(0.033, true, true).geometry], ['3', buildPortraitGeometry(0.0125)]] as const) {
+  for (const [name, geometry] of [['1', buildChimpGeometry(0.019, true, true).geometry], ['2', buildChimpGeometry(0.033, true, true).geometry], ['3', buildPortraitGeometry(3)]] as const) {
     assert.ok(Math.abs(top(geometry) - crown) < 0.006, `level ${name} is ${((top(geometry) - crown) * 1000).toFixed(1)} mm off at the crown`);
   }
 });

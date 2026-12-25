@@ -26,7 +26,7 @@ import { createAssetPump } from '../shared-scene-controller';
 import { createBodyPacker, createChimpStill } from '../webgpu/tsl-chimp';
 import { createCoatMaterial } from '../webgpu/tsl-coat';
 import type { LightBridge } from '../webgpu/env-bridge-stub';
-import { BIND, BONE_COUNT, PARENT, ROW, ROW_TEXELS } from './rig';
+import { B, BIND, BONE_COUNT, PARENT, ROW, ROW_TEXELS } from './rig';
 import { characterStudio } from './harness-studio';
 
 const q = new URLSearchParams(location.search);
@@ -714,7 +714,17 @@ function renderStudio() {
       }
     }
   }
-  if (poses && !studioBounds.isEmpty()) {
+  if (studio.part && slot >= 0) {
+    const rows = gpu.rows.image.data as unknown as Float32Array, at = studioPoint.set(0, 0, 0);
+    for (const name of studio.part) {
+      const o = slot * ROW_TEXELS * 4 + B[name] * 16, j = B[name] * 3;
+      for (let k = 0; k < 3; k++) at.setComponent(k, at.getComponent(k) + (rows[o + k] * BIND[j] + rows[o + 4 + k] * BIND[j + 1] + rows[o + 8 + k] * BIND[j + 2] + rows[o + 12 + k]) / 2);
+    }
+    const azimuth = studioSubject.heading + studio.angle, flat = Math.cos(studio.tilt);
+    camera.near = 0.02; camera.updateProjectionMatrix();
+    camera.position.set(at.x + 0.62 * flat * Math.sin(azimuth), at.y + 0.62 * Math.sin(studio.tilt), at.z + 0.62 * flat * Math.cos(azimuth));
+    camera.lookAt(at);
+  } else if (poses && !studioBounds.isEmpty()) {
     const { x, y, z } = studioBounds.getCenter(studioPoint);
     const azimuth = studioSubject.heading + studio.angle;
     const size = studioBounds.getSize(studioPoint);

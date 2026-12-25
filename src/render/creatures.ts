@@ -5,7 +5,7 @@
 // Reads World; never writes it.
 import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
-import { buildChimpGeometry, buildPortraitGeometry, PORTRAIT_SPACING } from './creatures/body';
+import { buildChimpGeometry, buildPortraitGeometry } from './creatures/body';
 import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
 import { closeAdultGroom } from './creatures/groom-detail';
 import { COAT, growCoat, type CoatLevel } from './creatures/coat';
@@ -954,13 +954,13 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const coatLevels: CoatLevel[] = ctx.coat ? ['near', 'close'] : [];
   let pendingCoats = coatLevels.length;
   const LOD_RES = [0.0125, 0.019, 0.033, 0.009];
-  // Under a coat levels 0 and 3 are one body with a finer head (body.ts buildPortraitGeometry), at these spacings.
-  const HEAD_RES: Record<number, number | undefined> = ctx.coat ? { 0: 0.0068, 3: PORTRAIT_SPACING } : {};
+  // Under a coat levels 0 and 3 are one body with a finer head, hands and feet (body.ts buildPortraitGeometry).
+  const fineBody = (level: number): level is 0 | 3 => !!ctx.coat && (level === 0 || level === 3);
   const scheduleLod = () => {
     lodTimer = window.setTimeout(() => {
       const level = pendingLods.shift();
       if (level === undefined || disposed) return;
-      const geometry = HEAD_RES[level] ? buildPortraitGeometry(LOD_RES[0], HEAD_RES[level]) : buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3, !!ctx.coat).geometry;
+      const geometry = fineBody(level) ? buildPortraitGeometry(level) : buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3, !!ctx.coat).geometry;
       makeLod(geometry, level);
       if (level === 0) for (const coat of coatLevels) makeCoat(growCoat(geometry, COAT[coat]), coat);
       if (pendingLods.length) scheduleLod();
@@ -982,8 +982,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     };
     lodWorker.onerror = () => { lodWorker?.terminate(); lodWorker = null; if (!disposed && pendingLods.length) scheduleLod(); };
     for (const level of pendingLods) {
-      const head = HEAD_RES[level];
-      lodWorker.postMessage({ level, h: LOD_RES[head ? 0 : level], lo: level !== 0 && level !== 3, vault: !!ctx.coat, head, coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
+      lodWorker.postMessage({ level, h: LOD_RES[level], lo: level !== 0 && level !== 3, vault: !!ctx.coat, portrait: fineBody(level), coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
     }
   } catch { lodWorker = null; scheduleLod(); }
 

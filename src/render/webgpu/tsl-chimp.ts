@@ -369,7 +369,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let limbSkin = 1.0 - smoothstep(0.45, 0.55, bind.y);
   let adultSkin = p5.x;
   skinCol *= mix(1.0, 0.62, limbSkin * adultSkin);
-  skinCol = mix(skinCol, dot(skinCol, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.22, 0.97, 0.70), 0.68 * limbSkin);
+  skinCol = mix(skinCol, dot(skinCol, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.10, 0.98, 0.86), 0.68 * limbSkin * adultSkin);
   // Skin transitions ride the same bind-space landmarks as the iris and muzzle.
   let eyeD = vec3f(abs(bind.x) - ${f(EYE.c[0])}, bind.y - ${f(EYE.c[1])}, bind.z - ${f(EYE.c[2])});
   let face = smoothstep(0.078, 0.105, bind.z) * skinM;
@@ -411,7 +411,17 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let hb = vec2f(-0.0075, 0.036);
   let hall = 1.0 - smoothstep(0.0007, 0.0024, length(ha - hb * clamp(dot(ha, hb) / dot(hb, hb), 0.0, 1.0)));
   let feet = max(toes, hall) * step(bind.y, 0.07) * (1.0 - smoothstep(0.35, 0.9, fwidth(tx) / 0.0022));
-  col *= 1.0 - 0.72 * max(fingers, feet) * smoothstep(0.3, 0.7, skinM);
+  // (The close-up levels have real gaps there: creatures/limbs.ts, whose digits also say where on them a point lies.)
+  let fineLimb = regA.y > 0.8;
+  let digit = regA.y > 0.99;
+  let fromTip = (regA.y - 1.0) * 20.0;   // in half widths of the digit
+  col *= 1.0 - select(0.72, 0.0, fineLimb) * max(fingers, feet) * smoothstep(0.3, 0.7, skinM);
+  // The nail: a short dark plate, paler at its free edge, in a fold of skin.
+  let nailAt = vec2f(regC.x / 0.56, (fromTip - 0.98) / 0.68);
+  let nailR = sqrt(sqrt(dot(nailAt * nailAt, nailAt * nailAt)));
+  let nailSoft = max(0.06, 0.7 * fwidth(nailR));
+  let nail = select(0.0, (1.0 - smoothstep(1.0 - nailSoft, 1.0 + nailSoft, nailR)) * smoothstep(0.0, 0.2, regC.z), digit);
+  let cuticle = select(0.0, (1.0 - smoothstep(0.03, 0.20, abs(nailR - 1.06))) * smoothstep(0.1, 0.4, regC.z), digit);
   // Ear hollow: painted on the outer face of the solid ear plate, darker toward its middle.
   let eq = vec3f(abs(bind.x) - ${f(EAR.c[0])}, bind.y - ${f(EAR.c[1])}, bind.z - ${f(EAR.c[2])});
   let elx = eq.x * ${f(Math.cos(EAR.rotY))} - eq.z * ${f(Math.sin(EAR.rotY))};
@@ -478,8 +488,30 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let folds = -(0.105 * around * sides + 0.050 * fan * sides + 0.075 * bridgeCrack + 0.040 * browCrack + 0.062 * upright + 0.030 * level + 0.070 * falling + 0.030 * web);
   let hoodSkin = (1.0 - smoothstep(0.013, 0.020, ring)) * smoothstep(0.003, 0.007, eyeD.y);
   let creases = -0.04 * hoodSkin * chimpCrack(vec3f((ring + 1.5 * warp.x) * 480.0, spoke * 3.4, 14.0));
-  let relief = bare * fine * old * (folds * (1.0 - hoodSkin) + creases + 0.09 * wander * (1.0 - 0.8 * hoodSkin)) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
+  // Hands and feet: the skin folds across every digit, closest over the joints, and is crossed by fine cracks all over;
+  // the palm has its two long creases and one round the ball of the thumb.
+  let limbBare = skinM * limbSkin * (1.0 - nail);
+  // (Looked up askew to the noise's own grid, whose corners would show as square plates.)
+  let along = fromTip + 0.35 * wander;
+  let crossing = chimpCrack(vec3f(along * 2.5 + 0.8 * regC.x, regC.x * 1.3 - 0.45 * along + 1.1 * regC.z, bind.x * 34.0 + 0.6 * along));
+  let between = chimpCrack(vec3f(along * 4.6 - 0.9 * regC.x, regC.x * 1.9 + 1.2 * along, bind.x * 34.0 - 0.9 * along + 9.0));
+  let digitFolds = select(0.0, crossing * mix(0.055, 0.17, regC.y) + between * mix(0.018, 0.085, regC.y), digit);
+  let palmar = select(0.0, 1.0 - smoothstep(-0.032, -0.027, bind.z), fineLimb && !digit && bind.y > 0.2);
+  let px = abs(hu.x) - 0.244;
+  let creaseA = abs(hu.y - 0.382 - 0.22 * px + 14.0 * px * px + 1.6 * warp.x);
+  let creaseB = abs(hu.y - 0.396 + 0.30 * px + 9.0 * px * px + 1.6 * warp.y);
+  let creaseC = abs(length(vec2f(px + 0.031, hu.y - 0.408)) - 0.0235 + 1.6 * warp.x);
+  let palmLines = palmar * (1.0 - smoothstep(0.0004, 0.0015, min(creaseA, min(creaseB, creaseC))));
+  let hide = chimpCrack(vec3f(dot(bind, vec3f(210.0, 150.0, -120.0)), dot(bind, vec3f(-160.0, 220.0, 90.0)), dot(bind, vec3f(110.0, 40.0, 260.0))) + 1.5 * wander);
+  let limbFolds = -(digitFolds + 0.13 * palmLines + 0.045 * hide + select(0.0, 0.05, fineLimb && !digit) * web);
+  let relief = limbBare * fine * (0.22 + 0.78 * adultSkin) * (limbFolds + 0.05 * wander) + bare * fine * old * (folds * (1.0 - hoodSkin) + creases + 0.09 * wander * (1.0 - 0.8 * hoodSkin)) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
   col *= 1.0 + clamp(4.2 * bare * fine * old * folds, -0.55, 0.0);
+  col *= 1.0 + clamp(3.0 * limbBare * fine * (0.18 + 0.82 * adultSkin) * limbFolds, -0.55, 0.0);
+  // Worn skin on the pads and knuckles is a little paler; in the creases of the palm the pink under it shows.
+  let worn = limbBare * select(0.0, 1.0, fineLimb) * smoothstep(0.45, 0.75, chimpNoise(bind * 55.0 + 3.0));
+  col = mix(col, col * vec3f(1.45, 1.22, 1.12), 0.55 * worn);
+  col = mix(col, mix(vec3f(0.17, 0.115, 0.085), mix(vec3f(0.034, 0.027, 0.022), vec3f(0.012, 0.0095, 0.0085), smoothstep(0.35, 0.8, fromTip)), adultSkin), 0.92 * nail);
+  col *= 1.0 - mix(0.16, 0.45, adultSkin) * cuticle * (1.0 - nail);
   // Iris and pupil around each eye's forward axis. P4.xy is the gaze in the head frame; P5.y the young animal's
   // larger, darker iris.
   let gaze = p4.xy * 0.0078;
@@ -508,10 +540,11 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
     let cover = clamp(p5.w, 0.0, 1.0);
     let exposed = clamp(grin * 1.3, 0.0, 1.0);
     // Only the skin stretched across the gap is mouth; the lips either side keep their own colour unless a grin bares them.
-    let seam = smoothstep(mix(0.58, 0.15, exposed), mix(0.86, 0.6, exposed), regC.x) * clamp(p3.y * 2.2, 0.0, 1.0);
+    let mouthAt = select(regC.x, 0.0, fineLimb);
+    let seam = smoothstep(mix(0.58, 0.15, exposed), mix(0.86, 0.6, exposed), mouthAt) * clamp(p3.y * 2.2, 0.0, 1.0);
     let teethM = smoothstep(0.5, 0.78, lips) * (1.0 - 0.5 * smoothstep(0.95, 1.0, lips)) * mix(max(exposed, 0.24 * cover), exposed * (1.0 - cover), smoothstep(0.5, 0.65, regC.w));
     col = mix(col, mix(min(vec3f(0.045, 0.012, 0.014), 0.5 * p1.rgb), teeth, teethM), seam);
-    col *= 1.0 - 0.35 * smoothstep(0.6, 1.0, regC.x) * (1.0 - seam);
+    col *= 1.0 - 0.35 * smoothstep(0.6, 1.0, mouthAt) * (1.0 - seam);
   }
   col *= mix(1.0, 0.58, wet);
   let lum = dot(col, vec3f(0.3, 0.59, 0.11));
@@ -540,6 +573,7 @@ ${shell ? /* wgsl */`
   // Roughness: matte skin over the forehead, brow and cheeks, moist at the lips, nostril rims and tear line.
   var rough = mix(0.86, 0.58, skinM) + pigment * (0.09 * socket - 0.06 * bridge - 0.05 * apex + 0.2 * nostril);
   rough += 0.16 * limbSkin * skinM;
+  rough = mix(rough, 0.52, nail);
   let nostrilRim = (1.0 - smoothstep(0.0062, 0.0090, length(nose))) * (1.0 - nostril) * smoothstep(0.124, 0.132, bind.z) * skinM;
   let moist = clamp(max(max(tear, 0.85 * regA.z), nostrilRim), 0.0, 1.0) * skinM;
   rough += 0.08 * face * (1.0 - moist) * (1.0 - eye) * step(1.05, bind.y);

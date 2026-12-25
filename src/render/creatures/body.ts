@@ -7,6 +7,7 @@
 // one shared mesh serves every individual; per-individual differences come from
 // bone scales and shader parameters.
 import * as THREE from 'three';
+import { FINGER_X, TOE_X, digitGeometry, hangArm } from './limbs';
 import { B, BONE_COUNT, PARENT, abductArm, joint, type BoneName } from './rig';
 
 type V3 = [number, number, number];
@@ -71,7 +72,7 @@ export const HERO_FACE = { browRound: 0.0085, browBlend: 0.016, jawBlend: 0.026,
    * m), its tube radius (m) at the top and at the lobe, and the arc it covers (rad from the top, positive toward the back). */
   helix: { at: 0.8, out: 0.0032, r0: 0.0056, r1: 0.0046, from: -0.55, to: 2.5, segments: 5 } } as const;
 
-function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false, vault = portrait): { prims: Prim[]; masks: Mask[] } {
+function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false, vault = portrait, limbs = false): { prims: Prim[]; masks: Mask[] } {
   const prims: Prim[] = [];
   const masks: Mask[] = [];
   const thin = lo ? 1.45 : 1; // thicken fine features at coarse resolution so they survive
@@ -179,6 +180,8 @@ function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false,
   ell('uarmL', [0.2, 0.86, -0.018], [0.052, 0.085, 0.055], { k: 0.03, shag: 0.01 }, true);
   cone('farmL', [0.222, 0.722, -0.035], [0.238, 0.476, -0.024], 0.049, 0.033, { k: 0.03, shag: 0.009 }, true);
   ell('farmL', [0.226, 0.655, -0.028], [0.05, 0.08, 0.049], { k: 0.03, shag: 0.008 }, true);
+  if (limbs) addLimbs(cone, ell);
+  else {
   // Hands: hairy back, bare palm (palm faces -Z in bind), short thumb.
   ell('handL', [0.242, 0.406, -0.015], [0.033, 0.056, 0.014], { k: 0.012, skin: 0.35, sigma: 0.01 }, true);
   ell('handL', [0.242, 0.406, -0.029], [0.032, 0.055, 0.013], { k: 0.012, skin: 1, sigma: 0.01 }, true);
@@ -192,16 +195,19 @@ function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false,
     cone('fingL', [x, 0.36, -0.022], [x, mid, -0.024], 0.0108 * thin, 0.0096 * thin, { k: lo ? 0.012 : 0.006, skin: 0.7, sigma: 0.006 }, true);
     cone('fingL2', [x, mid, -0.024], [x, fingerTip[f], -0.026], 0.0094 * thin, 0.0082 * thin, { k: lo ? 0.012 : 0.006, skin: 1, sigma: 0.006 }, true);
   }
+  }
   // --- Legs: short, with prehensile feet and an opposable hallux.
   cone('thighL', [0.087, 0.585, -0.026], [0.094, 0.345, -0.004], 0.077, 0.053, { k: 0.04, shag: 0.009 }, true);
   ell('thighL', [0.091, 0.49, -0.004], [0.066, 0.105, 0.068], { k: 0.035, shag: 0.009 }, true);
   cone('shinL', [0.094, 0.33, 0], [0.094, 0.1, -0.02], 0.05, 0.032, { k: 0.03, shag: 0.006 }, true);
   ell('shinL', [0.094, 0.25, -0.022], [0.047, 0.08, 0.048], { k: 0.03, shag: 0.006 }, true);
+  if (!limbs) {
   ell('footL', [0.094, 0.045, -0.046], [0.03, 0.035, 0.034], { k: 0.02, skin: 0.4 }, true);
   ell('footL', [0.094, 0.04, 0.04], [0.033, 0.025, 0.075], { k: 0.02, skin: 0.6, sigma: 0.012 }, true);
   cone('footL', [0.07, 0.036, 0.06], [0.058, 0.026, 0.106], 0.0145 * thin, 0.012 * thin, { k: 0.012, skin: 1, sigma: 0.008 }, true);
   const toeX = [0.083, 0.094, 0.105, 0.115];
   for (let t = 0; t < 4; t++) cone('toeL', [toeX[t], 0.03, 0.112], [toeX[t], 0.02, 0.158 - t * 0.006], 0.0098 * thin, 0.0078 * thin, { k: lo ? 0.012 : 0.006, skin: 1, sigma: 0.007 }, true);
+  }
 
   if (sculpt) addSculpt(prims, ell, cone, tube);
 
@@ -221,13 +227,36 @@ function buildPrims(lo: boolean, hero = false, sculpt = false, portrait = false,
 }
 
 /**
+ * The palm and the foot of the close-up body, without their digits (limbs.ts): a ridge for each bone of the hand under
+ * thin skin at the back, flesh at the ball of the thumb and along the little finger's side, and a knuckle at each root.
+ */
+function addLimbs(cone: Cone, ell: Ell) {
+  FINGER_X.forEach((x, i) => {
+    const wrist = 0.2435 + (x - 0.244) * 0.60, head = [0.0088, 0.0094, 0.0092, 0.0080][i], root = [0.359, 0.354, 0.356, 0.364][i];
+    cone('handL', [wrist, 0.440, -0.0195], [x, root + 0.002, -0.0215], 0.0125, head, { k: 0.010, skin: 0.35, sigma: 0.01 }, true);
+    cone('handL', [wrist, 0.434, -0.0300], [x, root + 0.007, -0.0290], 0.0105, 0.0082, { k: 0.010, skin: 1, sigma: 0.01 }, true);
+    ell('handL', [x, root, -0.0170], [0.0082, 0.0100, 0.0092], { k: 0.004, skin: 0.6, sigma: 0.008 }, true);
+  });
+  cone('handL', [0.2285, 0.434, -0.0320], [0.2145, 0.402, -0.0368], 0.0130, 0.0108, { k: 0.010, skin: 1, sigma: 0.008 }, true);
+  cone('handL', [0.2600, 0.432, -0.0330], [0.2660, 0.386, -0.0315], 0.0112, 0.0088, { k: 0.010, skin: 1, sigma: 0.008 }, true);
+  // The foot: heel, the long bones fanning out to the toes, the outer edge it stands on, and the ball of the great toe.
+  ell('footL', [0.094, 0.0405, -0.047], [0.0265, 0.0305, 0.0340], { k: 0.02, skin: 0.4 }, true);
+  cone('footL', [0.094, 0.078, -0.020], [0.094, 0.050, 0.040], 0.030, 0.0205, { k: 0.02, skin: 0.4, sigma: 0.012 }, true);
+  TOE_X.forEach((x, i) => {
+    cone('footL', [0.095 + (x - 0.0995) * 0.55, 0.043, 0.005], [x, 0.0298, [0.115, 0.117, 0.114, 0.107][i]], 0.0200, [0.0090, 0.0092, 0.0088, 0.0082][i], { k: 0.010, skin: 0.6, sigma: 0.012 }, true);
+  });
+  cone('footL', [0.101, 0.0275, -0.034], [0.1130, 0.0240, 0.088], 0.0165, 0.0120, { k: 0.016, skin: 1, sigma: 0.012 }, true);
+  ell('footL', [0.0985, 0.0245, 0.097], [0.0265, 0.0130, 0.0170], { k: 0.012, skin: 1, sigma: 0.012 }, true);
+  cone('footL', [0.0850, 0.0400, 0.004], [0.0690, 0.0325, 0.062], 0.0210, 0.0135, { k: 0.014, skin: 0.8, sigma: 0.012 }, true);
+}
+
+/**
  * The close-up head (level 3 of a front end that draws the coat): what the 9 mm field leaves out, meshed at
- * PORTRAIT_SPACING. Its proportions are the frontal ones measured on 99 photographs of wild and captive chimpanzees
+ * PORTRAIT_LEVELS. Its proportions are the frontal ones measured on 99 photographs of wild and captive chimpanzees
  * (means, against the width across the cheek bones): the muzzle from under the nose to the chin is 0.53 of the face,
  * the upper lip 0.31, the mouth 0.60 wide, the ears 1.8 across, an eye opening 0.42 of the distance between the eyes.
  * Depths are read off profiles by eye. The landmarks (EYE, EAR, the lip line at y 1.0905) and the bones are unchanged.
  */
-export const PORTRAIT_SPACING = 0.0034;
 /** The part of the bind box the close-up head is meshed in; the rest of level 3 is the level 0 body. */
 export const PORTRAIT_BOX = { min: [-0.125, 1.036, -0.024] as V3, max: [0.125, 1.222, 0.18] as V3 };
 function addPortrait(prims: Prim[], ell: Ell, cone: Cone, tube: Tube) {
@@ -542,9 +571,9 @@ export interface ChimpField { prims: Prim[]; masks: Mask[]; lo: boolean; hero: b
  * The field a level at grid spacing h is polygonized from. sculpt (hero level only) adds the close-up anatomy of
  * HERO_SCULPT; scripts/build-hero-chimp-glb.ts builds the sculpted hero asset from it, every runtime level leaves it out.
  */
-export function chimpField(h: number, lo = false, sculpt = false, portrait = false, vault = portrait): ChimpField {
+export function chimpField(h: number, lo = false, sculpt = false, portrait = false, vault = portrait, limbs = false): ChimpField {
   const hero = !lo && h <= HERO_SPACING;
-  const { prims, masks } = buildPrims(lo, hero, sculpt && hero, portrait, vault);
+  const { prims, masks } = buildPrims(lo, hero, sculpt && hero, portrait, vault, limbs);
   return { prims, masks, lo, hero };
 }
 /** Signed distance (m, bind space) from a point to the body's surface; negative inside. */
@@ -804,36 +833,78 @@ export function buildChimpGeometry(h: number, lo = false, vault = false): { geom
   return { geometry, stats: { vertices: pos.length / 3, triangles: index.length / 3, ms: performance.now() - t0 } };
 }
 
+/** Mesh spacing of each part of the two coated close-up levels (creatures.ts), the sides of a digit, and whether it has
+ * rings for its creases. Fur hides the close-up trunk, so its triangles go to the face and hands. */
+const PORTRAIT_LEVELS = {
+  0: { trunk: 0.0125, head: 0.0068, palm: 0.0125, foot: 0.0150, sides: 7, fine: false },
+  3: { trunk: 0.0152, head: 0.0036, palm: 0.0066, foot: 0.0084, sides: 10, fine: true },
+} as const;
+export type PortraitLevel = keyof typeof PORTRAIT_LEVELS;
+/** The left hand and foot in the bind box, up to where the hair of the wrist and ankle covers the seam. */
+const HAND_BOX = { min: [0.270, 0.345, -0.066] as V3, max: [0.405, 0.500, 0.020] as V3 }, FOOT_BOX = { min: [0.028, -0.010, -0.100] as V3, max: [0.150, 0.098, 0.138] as V3 };
+const WRIST = 0.452, ANKLE = 0.076;
+/** Below the wrist or the ankle by more than `margin`. */
+const onLimb = (x: number, y: number, margin: number) => (Math.abs(x) > 0.2 ? hangArm(x, y)[1] < WRIST - margin && y < 0.6 : y < ANKLE - margin);
+
 /**
- * Levels 0 and 3 for a front end that draws the coat: the level 0 body with its head cut away and a finer one in its place.
- * The two overlap by about a body cell; hair lies over the seam at the crown, the cheeks and the throat.
+ * Levels 0 and 3 for a front end that draws the coat: the level 0 body with its head, hands and feet cut away and finer
+ * ones in their place. They overlap by about a body cell; hair lies over the seam at the crown, the cheeks, the throat,
+ * the wrists and the ankles.
  */
-export function buildPortraitGeometry(h: number, spacing = PORTRAIT_SPACING): THREE.BufferGeometry {
-  const rough = chimpField(h, false, false, false, true), body = polygonize(rough, h);
+export function buildPortraitGeometry(level: PortraitLevel): THREE.BufferGeometry {
+  const { trunk: h, head: spacing, palm, foot, sides, fine } = PORTRAIT_LEVELS[level];
+  // (The trunk has the same palms and feet, so where the two overlap they bend as one.)
+  const rough = chimpField(h, false, false, false, true, true), body = polygonize(rough, h);
   const field = chimpField(spacing, false, false, true), head = polygonize(field, spacing, PORTRAIT_BOX);
   const { min, max } = PORTRAIT_BOX, margin = 0.9 * h;
   // The old head sinks under the new one where they meet, so it never shows through bare skin.
   const inside = (v: number) => [0, 1, 2].every(k => body.pos[v * 3 + k] > min[k] + margin && body.pos[v * 3 + k] < max[k] - margin)
-    || (Math.abs(body.pos[v * 3]) > 0.064 && body.pos[v * 3 + 1] > 1.1 && body.pos[v * 3 + 2] > -0.02);   // the ears, whole
+    || (Math.abs(body.pos[v * 3]) > 0.064 && body.pos[v * 3 + 1] > 1.1 && body.pos[v * 3 + 2] > -0.02)   // the ears, whole
+    || onLimb(body.pos[v * 3], body.pos[v * 3 + 1], margin);
   const kept: number[] = [];
   for (let t = 0; t < body.index.length; t += 3) {
     const [a, b, c] = body.index.slice(t, t + 3);
     if (!(inside(a) && inside(b) && inside(c))) kept.push(a, b, c);
   }
-  const parts = [shadeChimpMesh(rough, body.pos, body.nrm, kept), shadeChimpMesh(field, head.pos, head.nrm, head.index, { skinNormals: 0.85 })];
-  const used = new Map<number, number>();
-  for (const v of kept) if (!used.has(v)) used.set(v, used.size);
-  const first = used.size, extra = head.pos.length / 3, geometry = new THREE.BufferGeometry();
-  for (const [name, source] of Object.entries(parts[0].attributes)) {
-    const size = source.itemSize, out = new Float32Array((first + extra) * size), from = source.array as Float32Array;
-    for (const [v, to] of used) for (let k = 0; k < size; k++) out[to * size + k] = from[v * size + k];
-    out.set(parts[1].attributes[name].array as Float32Array, first * size);
-    geometry.setAttribute(name, new THREE.BufferAttribute(out, size));
+  const parts = [{ from: shadeChimpMesh(rough, body.pos, body.nrm, kept), index: kept }];
+  parts.push({ from: shadeChimpMesh(field, head.pos, head.nrm, head.index, { skinNormals: 0.85 }), index: head.index });
+  const palms = chimpField(palm, false, false, false, true, true);
+  for (const [box, grid] of [[HAND_BOX, palm], [FOOT_BOX, foot]] as const) for (const side of [1, -1]) {
+    const patch = polygonize(palms, grid, side > 0 ? box : { min: [-box.max[0], box.min[1], box.min[2]], max: [-box.min[0], box.max[1], box.max[2]] });
+    const cut: number[] = [];
+    for (let t = 0; t < patch.index.length; t += 3) {
+      const corners = patch.index.slice(t, t + 3);
+      if (corners.some(v => onLimb(patch.pos[v * 3], patch.pos[v * 3 + 1], -margin))) cut.push(...corners);
+    }
+    const from = shadeChimpMesh(palms, patch.pos, patch.nrm, cut, { skinNormals: 0.85 });
+    // (Below 1: skin of a hand or foot, but of no digit. Its fingers need no gaps painted between them.)
+    for (let v = 0; v < from.attributes.aRegA.count; v++) from.attributes.aRegA.setY(v, 0.9);
+    parts.push({ from, index: cut });
   }
-  const index = [...kept.map(v => used.get(v)!), ...head.index.map(v => v + first)];
-  geometry.setIndex(first + extra > 65535 ? new THREE.Uint32BufferAttribute(index, 1) : new THREE.Uint16BufferAttribute(index, 1));
+  const digits = digitGeometry(sides, fine);
+  parts.push({ from: digits, index: [...digits.index!.array] });
+  const geometry = join(parts);
   drawHairline(geometry);
   geometry.computeBoundingSphere();
+  return geometry;
+}
+
+/** One mesh of several with the same attributes, less the vertices their triangles no longer use. */
+function join(parts: { from: THREE.BufferGeometry; index: number[] }[]): THREE.BufferGeometry {
+  const maps = parts.map(({ index }) => { const used = new Map<number, number>(); for (const v of index) if (!used.has(v)) used.set(v, used.size); return used; });
+  const starts: number[] = []; let count = 0;
+  for (const used of maps) { starts.push(count); count += used.size; }
+  const geometry = new THREE.BufferGeometry();
+  for (const [name, { itemSize: size }] of Object.entries(parts[0].from.attributes)) {
+    const out = new Float32Array(count * size);
+    parts.forEach(({ from }, i) => {
+      const source = from.attributes[name].array as Float32Array;
+      for (const [v, to] of maps[i]) for (let k = 0; k < size; k++) out[(starts[i] + to) * size + k] = source[v * size + k];
+    });
+    geometry.setAttribute(name, new THREE.BufferAttribute(out, size));
+  }
+  const index = parts.flatMap(({ index }, i) => index.map(v => starts[i] + maps[i].get(v)!));
+  geometry.setIndex(count > 65535 ? new THREE.Uint32BufferAttribute(index, 1) : new THREE.Uint16BufferAttribute(index, 1));
   return geometry;
 }
 
@@ -848,6 +919,7 @@ function drawHairline(geometry: THREE.BufferGeometry) {
   const { position, normal, aSkinIndex, aSkinWeight, aRegA } = geometry.attributes, { smoothstep, lerp } = THREE.MathUtils;
   for (let v = 0; v < position.count; v++) {
     const x = position.getX(v), y = position.getY(v), z = position.getZ(v);
+    if (aRegA.getY(v) >= 1) continue;   // digits are bare
     let ear = 0, head = 0, hand = 0, foot = 0;
     for (let k = 0; k < 4; k++) {
       const bone = aSkinIndex.getComponent(v, k), w = aSkinWeight.getComponent(v, k);
@@ -864,9 +936,9 @@ function drawHairline(geometry: THREE.BufferGeometry) {
       const line = lerp(z0, z1, THREE.MathUtils.clamp((y - y0) / (y1 - y0), 0, 1)) + 0.012 * (vnoise(x * 90, y * 90, z * 90) - 0.5)
         + 0.016 * smoothstep(y, 1.172, 1.180) * (1 - smoothstep(Math.abs(x), 0.004, 0.013));   // a point down between the arches
       bare = Math.max(smoothstep(z, line - 0.014, line + 0.009), smoothstep(ear, 0.45, 0.75));
-    } else if (hand > 0.5) bare *= 1 - smoothstep(normal.getZ(v), -0.35, 0.25) * smoothstep(y, 0.372, 0.400);
+    } else if (hand > 0.5) bare *= 1 - smoothstep(normal.getZ(v), -0.35, 0.25) * smoothstep(y + 0.022 * (vnoise(x * 70, y * 70, z * 70) - 0.5), 0.372, 0.404);
     else if (foot > 0.5) bare *= 1 - smoothstep(normal.getY(v), -0.1, 0.35) * (1 - smoothstep(z, 0.085, 0.108));
-    if (hand > 0.5) bare *= 1 - smoothstep(y, 0.425, 0.455);
+    if (hand > 0.5) bare *= 1 - smoothstep(y, 0.446, 0.472);
     aRegA.setX(v, Math.max(0, bare));
   }
 }

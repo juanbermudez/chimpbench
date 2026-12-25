@@ -5,7 +5,7 @@ import type { BufferGeometry } from 'three';
 import { buildChimpGeometry, buildPortraitGeometry } from './body';
 import { COAT, growCoat, type CoatLevel } from './coat';
 
-export interface BodyRequest { level: number; h: number; lo: boolean; /** With the skull the coat is grown on. */ vault?: boolean; coats?: CoatLevel[]; /** Spacing of the finer head, when the level has one. */ head?: number }
+export interface BodyRequest { level: number; h: number; lo: boolean; /** With the skull the coat is grown on. */ vault?: boolean; coats?: CoatLevel[]; /** Level 0 or 3 with the finer head, hands and feet. */ portrait?: boolean }
 export interface BodyReply {
   level: number; coat?: CoatLevel;
   attributes: Record<string, { array: Float32Array; itemSize: number }>; index: Uint16Array | Uint32Array;
@@ -23,8 +23,8 @@ function reply(geometry: BufferGeometry, level: number, coat?: CoatLevel) {
   (self as unknown as Worker).postMessage({ level, coat, attributes, index } satisfies BodyReply, transfer);
 }
 self.onmessage = (event: MessageEvent<BodyRequest>) => {
-  const { level, h, lo, vault = false, coats = [], head } = event.data;
-  const geometry = head ? buildPortraitGeometry(h, head) : buildChimpGeometry(h, lo, vault).geometry;
+  const { level, h, lo, vault = false, coats = [], portrait } = event.data;
+  const geometry = portrait && (level === 0 || level === 3) ? buildPortraitGeometry(level) : buildChimpGeometry(h, lo, vault).geometry;
   // The reply takes the arrays with it, so a body that still has hair to grow is copied first.
   const roots = coats.length ? geometry.clone() : null;
   reply(geometry, level);
