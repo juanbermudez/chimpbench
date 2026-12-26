@@ -1163,8 +1163,8 @@ const poles = (elbow: number[], elbowR: number[], knee: number[]) => ({ elbow, e
  * for the least skin inside skin with the palms on the coat; tests/render-pair-overlap.test.ts holds the result.
  */
 export const HUG = {
-  sep: 0.217, root: [0.132, 0.04], trunk: [0.234, -0.232, -0.106, 0.153], neck: [0.384, -0.57, 0.78], head: [0.466, 0.067, 0.396], legs: [0.088, 0.188, -0.29, 0.245],
-  high: [0.056, 0.099, 0.008, -0.843, -0.022, -0.947, 1.092], low: [0.19, 0.051, 0.005, -1.096, 0.035, 1.257, 0.825], poleHigh: [0.621, 0.729, 0.12], poleLow: [1.832, -1.034, 0.322], grip: [0.426, 0.661], knee: [1.453, 0.671, 0.438],
+  sep: 0.217, root: [0.133, 0.048], trunk: [0.2, -0.239, -0.218, -0.098], neck: [0.271, -0.535, 0.665], head: [0.295, 0.108, 0.493], legs: [0.085, 0.172, -0.348, 0.206],
+  high: [0.026, 0.109, -0.02, -0.899, -0.012, -0.813, 1.247], low: [0.201, 0.078, 0.002, -1.132, 0.192, 1.177, 0.766], poleHigh: [1.327, -0.286, 0.468], poleLow: [1.796, -0.852, 0.165], grip: [0.511, 0.524], knee: [1.569, 0.778, 0.144],
 };
 const HUG_POLES = poles(HUG.poleLow, HUG.poleHigh, HUG.knee);
 /**

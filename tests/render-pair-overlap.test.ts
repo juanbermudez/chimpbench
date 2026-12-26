@@ -32,12 +32,15 @@ test('a hug: chest to chest, both palms on the other back, and no body part insi
     const { st, ids, clips, worst } = await deepest(who, 0.5, 2);
     assert.deepEqual(clips, ['embrace', 'embrace'], name);
     const skins = ids.map(id => st.skin(id)), solids = skins.map(s => new Solid(s)), size = Math.max(...skins.map(s => s.size));
-    const near = (k: number, bones: readonly number[], pads = false) => { const s = skins[k], z = s.g.getAttribute('aRegC'), p = s.p; let d = Infinity; s.vertices(bones).forEach((v, i) => { if (i % (pads ? 3 : 12) || (pads && z.getZ(v) > -0.5)) return; d = Math.min(d, solids[1 - k].near(p[v * 3], p[v * 3 + 1], p[v * 3 + 2]) / size); }); return d; };
+    const near = (k: number, bones: readonly number[], pads = false) => { const s = skins[k], z = s.g.getAttribute('aRegC'), p = s.p; let d = Infinity; s.vertices(bones).forEach((v, i) => { if (pads ? z.getZ(v) > -0.5 : i % 12) return; d = Math.min(d, solids[1 - k].near(p[v * 3], p[v * 3 + 1], p[v * 3 + 2]) / size); }); return d; };
     const palms = [0, 1].flatMap(k => HAND.map(h => near(k, h, true))), chests = near(0, TRUNK);
     t.diagnostic(`${name}: deepest ${(100 * worst).toFixed(1)} cm; palms ${palms.map(d => (100 * d).toFixed(1))} cm from the coat, trunks ${(100 * chests).toFixed(1)} cm`);
     assert.ok(worst < 0.022, `${name}: ${(100 * worst).toFixed(1)} cm inside the other (it was 4.5 to 5.4)`);
-    assert.ok(Math.max(...palms) < 0.04, `${name}: a palm ${(100 * Math.max(...palms)).toFixed(1)} cm off the coat (the hands used to hang in the air behind the back)`);
+    assert.ok(Math.max(...palms) < 0.03, `${name}: a palm ${(100 * Math.max(...palms)).toFixed(1)} cm off the coat (the hands used to hang in the air behind the back)`);
     assert.ok(chests < 0.05, `${name}: the trunks are ${(100 * chests).toFixed(1)} cm apart`);
+    const over = ids.map(id => st.joint(id, B.farmR).y - st.joint(id, B.head).y);
+    t.diagnostic(`${name}: the high elbow ${over.map(d => (100 * d).toFixed(1))} cm over its head joint`);
+    assert.ok(Math.max(...over) < 0, `${name}: the arm goes over the partner's shoulder, its elbow not up over the heads`);
     for (const id of ids) for (const hand of [B.fingL, B.fingR]) assert.ok(st.joint(id, hand).y > 0.15, `${name}: the hands are on the back and the waist, not on the ground`);
     st.dispose();
   }
