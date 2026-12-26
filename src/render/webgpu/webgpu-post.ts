@@ -118,9 +118,10 @@ export const METER = { bins: 64, minEV: -14, maxEV: 8, floor: 1e-4, stride: 4, b
  * and at night. These are the WebGL2 renderer's numbers (AdaptPass in ../env/post.ts), calibrated on its reference
  * views: close views by day 0.014 to 0.023, the strategy view by day 0.05 to 0.07, night 0.008 to 0.010, a canopy at
  * dusk 0.006. The floor drops at night so night stays night. Measured the same way on the same scene, both renderers
- * then apply the same gain, which in daylight is 1.
+ * then apply the same gain, which in daylight is 1. `shade` is the day band of close views under the scanned canopy:
+ * the eye opens up to the shade there, so bark and litter read at noon as they do in life.
  */
-export const EXPOSURE_BAND = { day: [0.012, 0.55], night: [0.005, 0.55] } as const;
+export const EXPOSURE_BAND = { day: [0.012, 0.55], shade: [0.042, 0.55], night: [0.005, 0.55] } as const;
 /** Limits of the gain outside the band: a blown frame comes down one stop at most, a dark one up a stop and a half. */
 export const EXPOSURE_RANGE = [0.5, 2.83] as const;
 /** The gain the meter works toward for a frame's log-average luminance. The shader's rule, for tests and probes. */

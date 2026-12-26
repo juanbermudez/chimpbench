@@ -23,8 +23,32 @@ import { historyBytes, previousZBytes } from './traa';
 
 export type LedgerOwner = 'core' | 'char' | 'env';
 
-/** Peak GPU bytes per shipping tier: 210 MiB in High, 140 MiB in Smooth. */
-export const LEDGER_CAP = { high: 220_200_960, smooth: 146_800_640 } as const;
+/**
+ * Peak GPU bytes per shipping tier at 1440 x 900, device ratio 2: 304 MiB in High, 200 MiB in Smooth. The tiers had
+ * 210 and 140 MiB before the scanned forest pack, which is 76 MiB of block compressed textures in High and 19 MiB at
+ * half detail in Smooth. Measured on the field map at that size: 268 MiB in High and 163 MiB in Smooth. Both leave
+ * room for the next field window (some 20 MiB) beside the one on screen.
+ */
+export const LEDGER_CAP = { high: 318_767_104, smooth: 209_715_200 } as const;
+
+/** The sizes a picture is drawn and shown at (outputSizes). */
+export interface PictureSizes { internalW: number; internalH: number; nativeW: number; nativeH: number }
+/** What grows with the picture: the scene's targets, two banks of history and the previous depth. */
+function pictureBytes(s: PictureSizes): number {
+  return s.internalW * s.internalH * 20 + historyBytes(s.nativeW, s.nativeH) + previousZBytes(s.internalW, s.internalH);
+}
+const MEASURED_AT = {
+  high: { internalW: 1920, internalH: 1200, nativeW: 2880, nativeH: 1800 },
+  smooth: { internalW: 1440, internalH: 900, nativeW: 2880, nativeH: 1800 },
+} as const;
+/**
+ * The tier's cap for a picture of this size. A larger picture brings its own bytes. Taken out of the fixed budget
+ * they left no room for the next field window: the camera arrived where there was no ground.
+ */
+export function ledgerCap(smooth: boolean, sizes: PictureSizes): number {
+  const tier = smooth ? 'smooth' : 'high';
+  return LEDGER_CAP[tier] + Math.max(0, pictureBytes(sizes) - pictureBytes(MEASURED_AT[tier]));
+}
 
 export interface GpuLedger {
   readonly capBytes: number;

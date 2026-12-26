@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Interaction, World } from '../src/types';
 import { axisSide, crossesLine, groupFrame, outsideDeadZone, pushOutOfTrunks, sightBlocked, tooSimilar, trunkBlocks, capsuleEntry, coverage, coverageScratch, createView, grazingEligible, scoreSubject, setBasis } from '../src/render/env/camera-rules';
-import { createCameraRig, resolveGroup } from '../src/render/env/camera';
+import { createCameraRig, resolveGroup, type RigOptions } from '../src/render/env/camera';
 import { packProxyRow, proxyRow } from '../src/render/creatures';
-import { Raycaster, Vector2, Vector3 } from 'three';
+import { OrthographicCamera, PerspectiveCamera, Raycaster, Vector2, Vector3 } from 'three';
 import { B, createFK, createMorph } from '../src/render/creatures/rig';
 
 const trunks = new Float32Array([0, 0, 0.5, 12, 10, 0, 0.8, 15]);
@@ -212,13 +212,13 @@ test('low close follow corrects foreground overlap, then returns to the requeste
   rig.dispose();
 });
 
-function navigation(size = 160) {
+function navigation(size = 160, opts?: RigOptions) {
   const el = cameraElement();
   el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 700 }) as DOMRect;
   const world = { size, chimps: [{ id: 1, alive: true }, { id: 2, alive: true }] } as World;
   const rig = createCameraRig(el, world, () => 0, (id, out) => {
     out.set(id === 1 ? 24 : -18, 0, 0); return true;
-  }, new Float32Array());
+  }, new Float32Array(), undefined, opts);
   rig.resize(1000, 700);
   let frame = 0;
   const tick = (n = 1) => { for (let i = 0; i < n; i++) rig.update(1 / 60, ++frame / 60, null); };
@@ -228,6 +228,197 @@ function navigation(size = 160) {
     { clientX: 610, clientY: 385, deltaMode: 0, deltaY }));
   return { rig, el, tick, key, wheel };
 }
+
+test('a macro orbit tracks the posed head at 0.65 m and projects it onto the inset pick ray', () => {
+  const row = actor(1, 24, 0);
+  const poses = { rows: [actor(2, -18, 0), row], serial: 5, count: 2 };
+  const { rig, tick, wheel } = navigation(160, { keptProxies: () => poses });
+  assert.equal(rig.setHeadOrbit(1, 0.15, 0.8), false);
+  rig.setView('close', 2);
+  rig.setInsets({ left: 0, right: 220, top: 70, bottom: 0 });
+  const head = new Vector3(24.28, 0.92, -0.37);
+  const ray = new Raycaster();
+  for (const az of [0, Math.PI / 4, Math.PI / 2]) {
+    head.toArray(row.points, 9);
+    assert.ok(rig.setHeadOrbit(1, 0.15, az));
+    const cam = rig.camera;
+    assert.ok(cam instanceof PerspectiveCamera);
+    assert.ok(cam.near > 0 && cam.near < 0.4);
+    assert.equal(cam.fov, 42);
+    assert.equal(rig.blending, false);
+    const check = () => {
+      assert.equal(rig.followId, 1);
+      assert.deepEqual(rig.subjectIds.slice(0, rig.subjectCount), [1]);
+      assert.ok(rig.target.distanceTo(head) < 1e-9);
+      const arm = new Vector3(Math.cos(az) * Math.cos(0.15), Math.sin(0.15), Math.sin(az) * Math.cos(0.15));
+      assert.ok(cam.position.distanceTo(arm.multiplyScalar(0.65).add(head)) < 1e-9);
+      assert.ok(Math.abs(rig.focusDistance - 0.65) < 1e-9 && Math.abs(cam.focus - 0.65) < 1e-9);
+      ray.setFromCamera(new Vector2(-0.22, -0.1), cam);
+      assert.ok(ray.ray.distanceToPoint(head) < 1e-9);
+      assert.ok(Math.abs(head.clone().project(cam).z) < 1);
+    };
+    check();
+    head.x += 0.18; head.y += 0.1;
+    head.toArray(row.points, 9); poses.serial++;
+    tick(120); check();
+  }
+  wheel(-100); tick(120);
+  assert.equal(rig.camera.near, 0.4);
+  assert.ok(Math.abs(rig.camera.position.distanceTo(rig.target) - 3.5) < 1e-6);
+  assert.equal(rig.followId, 1);
+  rig.dispose();
+});
+
+test('macro placement declines stale, missing, nonfinite or obstructed poses without moving the camera', () => {
+  const row = actor(1, 24, 0);
+  const poses = { rows: [row], serial: 7, count: 1 };
+  const { rig, tick } = navigation(8000, { keptProxies: () => poses });
+  rig.setView('close', 1);
+  rig.setOrbit(1.6, 0.15, 0.8, true);
+  const before = rig.camera.position.clone();
+  assert.equal(rig.setHeadOrbit(2, 0.15, 0), false);
+  assert.equal(rig.setHeadOrbit(1, NaN, 0), false);
+  row.ageS = 0.31;
+  assert.equal(rig.setHeadOrbit(1, 0.15, 0), false);
+  row.ageS = 0;
+  for (const y of [NaN, 0.1]) {
+    row.points[10] = y;
+    assert.equal(rig.setHeadOrbit(1, 0.15, 0), false);
+  }
+  row.points[10] = 1;
+  rig.setObstacles(new Float32Array(), new Float32Array([24.65, 0, 0.3, 8]), 24, 0);
+  poses.serial++;
+  assert.equal(rig.setHeadOrbit(1, 0.15, 0), false);
+  assert.ok(before.equals(rig.camera.position));
+  assert.equal(rig.camera.near, 0.4);
+  assert.ok(rig.setHeadOrbit(1, 0.15, Math.PI));
+  rig.setObstacles(new Float32Array(), new Float32Array(), 40, 0);
+  assert.equal(rig.setHeadOrbit(1, 0.15, 0), false);
+  tick();
+  assert.equal(rig.camera.near, 0.4);
+  poses.serial++;
+  assert.ok(rig.setHeadOrbit(1, 0.15, 0));
+  rig.setOrbit(1.6, 0.15, 0.8, true); tick();
+  assert.equal(rig.camera.near, 0.4);
+  assert.ok(rig.target.distanceTo(new Vector3(24, 1.1, 0)) < 1e-8);
+  assert.ok(Math.abs(rig.camera.position.distanceTo(rig.target) - 1.6) < 1e-8);
+  rig.dispose();
+});
+
+test('only deliberate close follow extends wheel zoom to 1.6 m and frames the posed upper body', () => {
+  const row = actor(1, 24, 0);
+  row.points.set([24.2, 0.72, 0, 24.4, 0.96, 0], 6);
+  const poses = { rows: [row], serial: 1, count: 1 };
+  const { rig, tick, wheel, key } = navigation(160, { keptProxies: () => poses });
+  const distance = () => rig.camera.position.distanceTo(rig.target);
+  const zoomIn = () => { for (let i = 0; i < 6; i++) wheel(-300); tick(120); };
+  assert.equal(rig.followClose(3), false);
+  assert.equal(rig.mode, 'rts');
+  rig.setView('close', 1); rig.follow(1, true); tick(60);
+  zoomIn();
+  assert.ok(Math.abs(distance() - 3.5) < 1e-6);
+  assert.ok(rig.followClose(1));
+  tick();
+  assert.ok(distance() > 1.6 && distance() < 3.5);
+  tick(120);
+  assert.ok(Math.abs(distance() - 1.6) < 1e-6);
+  assert.equal(rig.followId, 1);
+  assert.equal(rig.followGliding, false);
+  assert.equal(rig.camera.near, 0.4);
+  assert.ok(rig.target.distanceTo(new Vector3(24.3, 0.84, 0)) < 0.1);
+  assert.ok(Math.abs(rig.focusDistance - 1.6) < 0.1);
+  wheel(100); tick(90);
+  assert.ok(distance() > 1.6 && distance() < 2);
+  zoomIn();
+  assert.ok(Math.abs(distance() - 1.6) < 1e-6);
+  for (let i = 0; i < 3; i++) wheel(300);
+  tick(90); zoomIn();
+  assert.ok(Math.abs(distance() - 3.5) < 1e-6);
+  rig.followClose(1); tick(120);
+  key('d'); tick(4); key('d', false);
+  assert.equal(rig.followId, null);
+  zoomIn();
+  assert.ok(Math.abs(distance() - 3.5) < 1e-6);
+  rig.dispose();
+});
+
+test('losing the rendered subject ends both forms of close follow', () => {
+  const world = { size: 160, chimps: [{ id: 1, alive: true }] } as World;
+  const poses = { rows: [actor(1, 0, 0)], serial: 1, count: 1 };
+  let present = true;
+  const rig = createCameraRig(cameraElement(), world, () => 0, (_, p) => {
+    p.set(0, 0, 0); return present;
+  }, new Float32Array(), undefined, { keptProxies: () => poses });
+  for (const macro of [false, true]) {
+    present = true;
+    assert.ok(rig.followClose(1));
+    if (macro) assert.ok(rig.setHeadOrbit(1, 0.15, 0));
+    present = false;
+    for (let i = 0; i < 120; i++) rig.update(1 / 60, i / 60, null);
+    assert.equal(rig.followId, null);
+    assert.equal(rig.subjectCount, 0);
+    assert.equal(rig.camera.near, 0.4);
+    assert.ok(Math.abs(rig.camera.position.distanceTo(rig.target) - 3.5) < 1e-6);
+  }
+  rig.dispose();
+});
+
+test('close follow keeps trunk clearance across a window swap and releases on retarget', () => {
+  const { rig, tick } = navigation(8000);
+  assert.ok(rig.followClose(1));
+  assert.equal(rig.mode, 'close');
+  tick(120);
+  const camera = rig.camera;
+  assert.ok(Math.abs(camera.position.distanceTo(rig.target) - 1.6) < 1e-6);
+  const trunk = new Float32Array([camera.position.x, camera.position.z, 0.4, 12]);
+  rig.setObstacles(new Float32Array(), trunk, 16, 0);
+  tick();
+  assert.ok(Math.hypot(camera.position.x - trunk[0], camera.position.z - trunk[1]) >= 1 - 1e-6);
+  assert.equal(rig.followId, 1);
+  rig.setObstacles(new Float32Array(), new Float32Array(), 0, 0);
+  tick(120);
+  assert.ok(Math.abs(camera.position.distanceTo(rig.target) - 1.6) < 1e-6);
+  rig.follow(2); tick(180);
+  assert.equal(rig.followId, 2);
+  assert.ok(Math.abs(camera.position.distanceTo(rig.target) - 3.5) < 1e-6);
+  rig.dispose();
+});
+
+test('the field probe frames 8 km on the RTS camera without changing the wheel limit', () => {
+  const { rig, tick, wheel } = navigation(8000);
+  rig.setView('close', 1); tick();
+  assert.equal(rig.setFrameHeightNow(8000), false);
+  rig.setView('rts', null);
+  rig.panTo(220, -135);
+  const focus = rig.target.clone();
+  rig.setZoomNow(0);
+  assert.ok(Math.abs(rig.frameHeight() - 7360) < 1e-8);
+  assert.ok(rig.setFrameHeightNow(8000));
+  const camera = rig.camera;
+  assert.ok(camera instanceof OrthographicCamera);
+  const check = () => {
+    assert.equal(rig.camera, camera);
+    assert.ok(rig.target.equals(focus));
+    assert.ok(Math.abs(rig.zoom().hf - 8000) < 1e-8);
+    assert.equal(rig.zoom().band, 'overview');
+    assert.ok(Math.abs(camera.position.distanceTo(focus) - 12800) < 1e-8);
+    const edge = new Vector3(0, 4000, 0).applyQuaternion(camera.quaternion).add(focus).project(camera);
+    assert.ok(Math.abs(edge.y - 1) < 1e-8 && Math.abs(edge.z) < 1);
+  };
+  check();
+  tick(120); check();
+  rig.resize(1920, 1080); tick(); check();
+  for (const span of [0, NaN, Infinity, 8001]) assert.equal(rig.setFrameHeightNow(span), false);
+  check();
+  wheel(100); tick(120);
+  assert.ok(Math.abs(rig.frameHeight() - 7360) < 1e-5);
+  rig.dispose();
+  const compressed = navigation().rig;
+  assert.equal(compressed.setFrameHeightNow(8000), false);
+  assert.ok(compressed.setFrameHeightNow(80));
+  assert.ok(Math.abs(compressed.frameHeight() - 80) < 1e-8);
+  compressed.dispose();
+});
 
 test('focus glides from the rendered position, restarting cleanly on retarget and cutting with reduced motion', () => {
   const { rig, tick } = navigation();
@@ -248,6 +439,11 @@ test('focus glides from the rendered position, restarting cleanly on retarget an
     assert.ok(n.rig.frameHeight() < 55);
     assert.equal(n.rig.target.x, 24);
     assert.equal(n.rig.followGliding, false);
+    assert.ok(n.rig.followClose(2)); n.tick();
+    assert.equal(n.rig.blending, false);
+    assert.equal(n.rig.followGliding, false);
+    assert.equal(n.rig.target.x, -18);
+    assert.ok(Math.abs(n.rig.camera.position.distanceTo(n.rig.target) - 1.6) < 1e-8);
     n.rig.dispose();
   } finally {
     if (old) Object.defineProperty(globalThis, 'matchMedia', old);

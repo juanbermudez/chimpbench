@@ -56,12 +56,13 @@ import * as T from 'three/webgpu';
 import { Fn, If, cameraViewMatrix, float, fog, ivec2, mix, normalWorldGeometry, positionWorld, reference,
   smoothstep, texture, textureLoad, uniform, vec2, vec4, wgslFn } from 'three/tsl';
 import type { World } from '../../types';
-import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, WATER_LEVEL,
+import { biomeEffects, createSharedUniforms, HEIGHT_HALF, Owner, surfaceOptions, WATER_LEVEL,
   type EnvFrame as LegacyFrame, type SharedUniforms } from '../env/shared';
 import { MAX_ACTORS, MAX_WATER } from '../env/env-contract';
 import { classify, FADE_WIDTH, FADE_CAPACITY, MAX_TARGETS, MARGIN_IN, nearRadius,
   selectTargets, smooth, STAMP_SIZE, STAMP_STEP, writeFade, type KeepCandidate, type KeepTarget } from '../env/occluders';
-import { overviewWeight } from '../env/field';
+import { overviewWeight, runSteps } from '../env/field';
+import { casterSources } from '../env/cells';
 import { FIELD_RING_OUTER } from '../env/terrain';
 import { createOverview, createFruitLayer, type Overview } from '../env/overview';
 import type { FieldEnv } from '../env/field-env';
@@ -75,6 +76,11 @@ import { createWebGPUSky } from './webgpu-sky';
 import { createWebGPUWeather } from './tsl-weather';
 import { bindOverview } from './tsl-overview';
 import { createWebGPUStimuli, createWebGPUTerritory, createWebGPUBeliefs } from './tsl-overlays';
+import type { KibaleMaterialSet } from './kibale-materials';
+import type { Crown192 } from '../env/canopy-composition';
+import { createFarCrowns } from './far-crowns';
+import { createForestFloor, type ForestFloor } from './forest-floor';
+import { fallenTrunk, roundToe, sprayClump } from './forest-materials';
 
 export function createEnvUniforms(noise: Texture, placeholder: Texture,
                                  search = typeof location === 'undefined' ? '' : location.search) {
@@ -92,6 +98,8 @@ export interface EnvView {
   viewW?: number;
   viewH?: number;
   feed?: FeedSource;
+  /** The creature layer's nests, for the leaves the forest floor module lines them with. */
+  nests?: T.InstancedMesh;
 }
 export interface EnvOptions {
   scene: T.Scene;
@@ -101,6 +109,10 @@ export interface EnvOptions {
   container?: HTMLElement;
   view?: EnvView;
   ledger?: EnvLedger;
+  kibale?: () => KibaleMaterialSet;
+  crowns?: () => Crown192 | null;
+  /** The scanned plant meshes, once loaded (forest-floor.ts). They need the scan foliage of `kibale`. */
+  plants?: () => ArrayBuffer | null;
   /** Only when C1 FieldSwap reserves windowGpuBytes(win) before prepare and owns its fence. */
   fieldSwapOwnsWindows?: boolean;
   /** Only for a split pass with independently unblended motion. */
@@ -282,7 +294,11 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
         If(params.fract().greaterThan(0),()=>{ amount.assign(amount.max(mist)); });
         return amount.clamp();
       })();
-      return vec4(uniform(rig.fogColor).mul(a),a);
+      // At survey scale camera depth spans kilometres across the map. Fade the
+      // ground-level air with the overview blend and let its world-space rim
+      // handle the transition to the background.
+      const air = a.mul(scalar(u.uOverviewWeight).oneMinus());
+      return vec4(uniform(rig.fogColor).mul(air),air);
     },
   };
 }
@@ -290,6 +306,7 @@ function lightingBridge(u: SharedUniforms, sky: ReturnType<typeof createWebGPUSk
 export interface MountedEnvironment extends EnvPasses {
   readonly view: EnvView;
   readonly overview?: Overview;
+  readonly floor?: ForestFloor;
   readonly sky: ReturnType<typeof createWebGPUSky>;
   /** Prebound, so the actor emitter always targets the active window. */
   ripple(x: number,z: number,strength: number): void;
@@ -303,6 +320,69 @@ export interface MountedEnvironment extends EnvPasses {
   /** Call before lowering the shared ceiling. On false, retry after C1 retires the outgoing frame. */
   setTier(smooth: boolean): boolean;
   setPrepass(active: boolean): void;
+}
+
+function streamedSurfaces(roots: readonly T.Object3D[], resources: Owner,
+                          rebind: (mesh: T.Mesh, material: T.MeshStandardNodeMaterial) => void) {
+  const originals = new Map<T.Mesh, T.MeshStandardMaterial>();
+  const meshes: T.Mesh[] = [];
+  for (const root of roots) root.traverse(obj => {
+    if (!(obj instanceof T.Mesh)) return;
+    meshes.push(obj);
+    if (!obj.userData.shadowOnly && obj.material instanceof T.MeshStandardMaterial) originals.set(obj, obj.material);
+  });
+  const bindings = meshes.flatMap(mesh => {
+    const original = originals.get(casterSources.get(mesh) ?? mesh);
+    const options = original && surfaceOptions.get(original);
+    if (!original || !options) return [];
+    const kind: Exclude<keyof KibaleMaterialSet, 'generation'> | null =
+      options.litter ? 'ground' : options.bark || options.log || options.stone ? 'wood'
+        : (options.foliage || options.a2c) && original.map ? 'leaves' : null;
+    // A crown or shrub trades its wide cards for small sprays when the scanned foliage is in. Its shadow twins keep theirs.
+    const cards = kind === 'leaves' && options.wind === 'crown' && !mesh.userData.shadowOnly ? mesh.geometry
+      : kind === 'wood' && (mesh.name === 'buttresses' || mesh.name === 'logs') ? mesh.geometry : null;
+    return kind ? [{ mesh, original, kind, cards, finer: null as T.BufferGeometry | null,
+      base: null as T.MeshStandardNodeMaterial | null, active: null as Owner | null,
+      worn: undefined as KibaleMaterialSet[typeof kind] }] : [];
+  });
+  resources.own({ dispose: () => { for (const binding of bindings) binding.active?.dispose(); } });
+  let current: KibaleMaterialSet | undefined;
+  return function* (set: KibaleMaterialSet, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs): Generator<void, void, void> {
+    if (current === set) return;
+    // A scan that is being replaced has left the GPU, and a mesh still drawn with it would send it up again. Those
+    // change at once and come first. What replaces the older surfaces, which stay, may take a frame a mesh.
+    const leaving = (binding: typeof bindings[number]) => !!binding.worn?.scan;
+    for (const binding of [...bindings.filter(leaving), ...bindings.filter(binding => !leaving(binding))]) {
+      const { mesh, original, kind } = binding;
+      if (set[kind] === binding.worn) continue;
+      if (!(mesh.material instanceof T.MeshStandardNodeMaterial)) continue;
+      binding.base ??= mesh.material;
+      const { cards } = binding;
+      if (cards) {
+        const scan = !!set[kind]?.scan;
+        if (scan && !binding.finer) {
+          const uvs = cards.getAttribute('uv') as T.BufferAttribute | undefined;
+          let left = false;
+          if (kind === 'leaves') for (let i = 0; uvs && i < uvs.count; i++) left ||= uvs.getX(i) < .499;
+          const finer = binding.finer = resources.own(mesh.name === 'logs' ? fallenTrunk() : kind === 'wood' ? roundToe()
+            : sprayClump(left ? 0 : 1, 7 + bindings.indexOf(binding), surfaceOptions.get(original)?.keep ? 14 : 18));
+          for (const key of Object.keys(cards.attributes)) if (cards.getAttribute(key) instanceof T.InstancedBufferAttribute) finer.setAttribute(key, cards.getAttribute(key));
+          finer.boundingSphere = cards.boundingSphere;
+        }
+        mesh.geometry = scan ? binding.finer! : cards;
+      }
+      const materials = set[kind] ? new Owner() : null;
+      const color = materials ? surfaceMaterial(mesh, original, u, history, materials, outputs, set) : binding.base;
+      mesh.material = color;
+      rebind(mesh,color);
+      binding.active?.dispose();
+      binding.active = materials;
+      const atOnce = !!binding.worn?.scan;
+      binding.worn = set[kind];
+      if (!atOnce) yield;
+    }
+    current = set;
+  };
 }
 
 export function createEnvPasses(options: EnvOptions): MountedEnvironment {
@@ -343,6 +423,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   root.add(territory.curtains,markers.group);
   const fruit = field ? createFruitLayer(world,owner,u.uFieldFruit) : null;
   const overview = field && container ? owner.own(createOverview(world,field.river,u,owner,container)) : undefined;
+  const farCrowns = field && options.crowns ? createFarCrowns(field,world.seed,owner,sceneOutputs) : undefined;
+  if (farCrowns) windowGroup.add(farCrowns.mesh);
   if (overview) { bindOverview(overview.group,u,history,owner); root.add(overview.group); }
   if (fruit) { bindOverview(fruit.mesh,u,history,owner); root.add(fruit.mesh); }
   const position = (id: number,out: T.Vector3) => view.feed?.getPosition(id,out) ?? false;
@@ -375,6 +457,42 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     });
     territory.curtains.addEventListener('childremoved', ({child}) => rows.release('env:territory:'+child.id));
   }
+  let floor: ForestFloor | undefined, floorOwner: Owner | undefined, floorLeaves: KibaleMaterialSet['leaves'], floorAskAt = 0;
+  const floorOff: T.Object3D[] = [];
+  owner.own({ dispose: () => floorOwner?.dispose() });
+  /** The scanned floor stands in for the card tufts and flat litter of close views, and only there. */
+  function updateFloor(win: EnvWindow, frame: EnvFrame, set: KibaleMaterialSet | undefined) {
+    if (floor && set?.leaves !== floorLeaves) {
+      // The foliage array it draws with has left the GPU (another tier's detail is on its way).
+      floorOwner!.dispose(); floorOwner = floor = undefined;
+      rows.release('env:forest-floor');
+      for (const o of floorOff) o.layers.enable(0);
+      floorOff.length = 0;
+    }
+    const file = set?.leaves?.scan && !floor && frame.serial >= floorAskAt && perspective ? options.plants?.() : null;
+    if (file && set) {
+      const held = new Owner(), made = held.own(createForestFloor(file,world.seed,(mesh,src) => surfaceMaterial(mesh,src,u,history,held,sceneOutputs,set)));
+      if (rows.reserve('env:forest-floor',made.bytes)) {
+        const inventory = new GpuInventory();
+        inventory.tree(made.group); inventory.claim(options.ledger,'env:forest-floor');
+        floor = made; floorOwner = held; floorLeaves = set.leaves; root.add(made.group);
+      } else {
+        // No room now. Asked again in a few seconds: a window or a tier may have left meanwhile.
+        held.dispose(); floorAskAt = frame.serial + 240;
+      }
+    }
+    if (!floor) return;
+    floor.group.visible = tile.visible;
+    if (tile.visible) floor.update(win,frame.camera,frame.cut || reset,view.nests);
+    const hide = tile.visible && floor.stats.cells > 0;
+    if (hide === floorOff.length > 0 && (!hide || floorOff[0].parent === win.vegetation.group)) return;
+    for (const o of floorOff) o.layers.enable(0);
+    floorOff.length = 0;
+    if (!hide) return;
+    for (const o of win.vegetation.group.children) if (['ferns','herbs','root-litter','near-understory','near-litter'].includes(o.name)) floorOff.push(o);
+    floorOff.push(...tile.children);
+    for (const o of floorOff) o.layers.disable(0);
+  }
   const target = new T.Vector3();
   let active: EnvWindow | undefined, epoch = -1, started = -1, computed = -1, finished = -1;
   let state: LegacyFrame, reset = true, swapped = true, hf = 0, perspective = false, last = -Infinity;
@@ -382,26 +500,50 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   let syncWater: () => void;
   // Keep separate materials so the renderer can cache both pipelines. A
   // mutable mrtNode on the colour material would reuse the first pipeline.
-  const passes: { mesh: T.Mesh; color: T.MeshStandardNodeMaterial; pre: T.MeshBasicNodeMaterial }[] = [];
+  function prepass(color: T.MeshStandardNodeMaterial) {
+    const pre = new T.MeshBasicNodeMaterial({
+      side: color.side, vertexColors: color.vertexColors, alphaTest: color.alphaTest,
+      opacity: color.opacity, fog: false, toneMapped: false,
+    });
+    pre.positionNode = color.positionNode;
+    pre.colorNode = color.colorNode;
+    pre.alphaTestNode = color.alphaTestNode;
+    pre.opacityNode = color.opacityNode;
+    pre.mrtNode = prepassOutputs?.({
+      normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
+      roughness: color.roughnessNode as T.Node<'float'> ?? color.roughness,
+    }) as T.MRTNode;
+    return pre;
+  }
+  interface SurfacePass {
+    mesh: T.Mesh;
+    color: T.MeshStandardNodeMaterial;
+    pre: T.MeshBasicNodeMaterial;
+  }
+  const passes: SurfacePass[] = [];
+  const prepasses = new WeakMap<T.Mesh,SurfacePass>();
   function register(root: T.Object3D, resources: Owner) {
     if (!prepassOutputs) return;
     root.traverse(o=>{
       if (!(o instanceof T.Mesh) || o.userData.shadowOnly) return;
       const color = o.material;
       if (!(color instanceof T.MeshStandardNodeMaterial) || color.transparent) return;
-      const pre = resources.own(new T.MeshBasicNodeMaterial({
-        side: color.side, vertexColors: color.vertexColors, alphaTest: color.alphaTest, opacity: color.opacity, fog: false, toneMapped: false,
-      }));
-      pre.positionNode = color.positionNode;
-      pre.colorNode = color.colorNode;
-      pre.alphaTestNode = color.alphaTestNode;
-      pre.opacityNode = color.opacityNode;
-      pre.mrtNode = prepassOutputs({
-        normalWorld: surfaceNormals.get(color) ?? normalWorldGeometry,
-        roughness: color.roughnessNode as T.Node<'float'> ?? color.roughness,
-      }) as T.MRTNode;
-      passes.push({mesh:o,color,pre});
+      let pass = prepasses.get(o);
+      if (!pass) {
+        const entry = {mesh:o,color,pre:prepass(color)};
+        prepasses.set(o,entry);
+        resources.own({dispose: () => entry.pre.dispose()});
+        pass = entry;
+      }
+      passes.push(pass);
     });
+  }
+  function rebindPrepass(mesh: T.Mesh, color: T.MeshStandardNodeMaterial) {
+    const pass = prepasses.get(mesh);
+    if (!pass) return;
+    pass.pre.dispose();
+    pass.color = color;
+    pass.pre = prepass(color);
   }
   let tilePasses = 0;
   const originalFog = scene.fogNode;
@@ -414,6 +556,9 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   const defaults = {weather:true,canopy:true,fruit:true,territory:false};
   const roots = (win: EnvWindow) => [win.terrain.group,win.vegetation.group,win.water.mesh];
   const prepared = new WeakMap<EnvWindow,WaterSync>();
+  const streams = new WeakMap<EnvWindow, ReturnType<typeof streamedSurfaces>>();
+  const streamTile = options.kibale ? streamedSurfaces([tile], owner, rebindPrepass) : undefined;
+  let dressing: { win: EnvWindow; set: KibaleMaterialSet; steps?: Generator<void, void, void> } | null = null;
   const installing = new WeakMap<EnvWindow,Generator<void,void,void>>();
   interface WindowCost {
     name: string; inventory: GpuInventory; release?: () => void;
@@ -504,7 +649,8 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     if (size !== shadowSize && rows.reserve('env:shadow-map',size*size*8)) shadowSize = size;
     if (!shadowSize) return false;
     rig.setShadowSize(shadowSize);
-    for (const tier of foliage) if (!tier.set(smooth)) return false;
+    // With the scan pack coming, the painted leaf atlas is only a stand-in. Its small tier leaves room for the scans.
+    for (const tier of foliage) if (!tier.set(smooth || !!options.plants)) return false;
     return true;
   }
 
@@ -518,7 +664,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
     }
     const maps = windowMaps(win);
     yield;
+    if (options.kibale) {
+      streams.set(win, streamedSurfaces([win.terrain.group, win.vegetation.group], win.owner, rebindPrepass));
+    }
     yield* installSurfaces(win,maps,history,sceneOutputs);
+    // The surfaces that have arrived go on here, a mesh a step, so the warm-up compiles what will be drawn. Left to
+    // the first frame, they held it for a tenth of a second.
+    const set = options.kibale?.();
+    if (set) yield* streams.get(win)!(set,maps,history,sceneOutputs);
     const sync = yield* bindWaterSteps(win.water,maps,win.owner,sceneOutputs,options.unblendedWaterMotion);
     prepared.set(win,sync);
     // The first window binds before adoption, later windows after reservation.
@@ -551,6 +704,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
   }
   return {
     view, sky, light, overview, setTier, retireHigh,
+    get floor() { return floor; },
     windowGpuBytes: win => describeWindow(win).inventory.bytes,
     claimWindow(win,row) {
       const cost = describeWindow(win);
@@ -612,6 +766,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       if (started===frame.serial) return;
       if (!setTier(frame.smooth)) throw new RangeError('Environment GPU tier awaits retirement');
       const { win, camera, env, elapsed, dt }=frame;
+      const kibale = options.kibale?.();
+      if (kibale) {
+        // Surfaces that land while a window is on screen go on a mesh a frame: each compiles as it is first drawn.
+        if (dressing?.win !== win || dressing.set !== kibale)
+          dressing = { win, set: kibale, steps: streams.get(win)?.(kibale, windowMaps(win), history, sceneOutputs) };
+        dressing.steps?.next();
+        if (streamTile) runSteps(streamTile(kibale, u, history, sceneOutputs));
+      }
       const layers=view.layers ?? defaults;
       reset=swapped || frame.cut || frame.resetHistory || elapsed<last;
       started=frame.serial; computed=finished=-1;
@@ -626,8 +788,14 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       state={camera,dt,elapsed,target,env,mode:perspective?'close':'rts',quality:frame.smooth?'medium':'high',
         weatherLayer:layers.weather,pixelWorld:(perspective ? 2/camera.projectionMatrix.elements[5] : hf)/viewH};
       const weight=overview ? overviewWeight(hf,perspective) : 0;
+      farCrowns?.update(options.crowns?.() ?? null,...win.origin,frame.height,layers.canopy && weight < 1);
       rig.setOverviewWeight(weight);
       sky.update(state,perspective);
+      if (perspective && kibale?.ground?.scan) {
+        // Below a closed canopy little of the light is open sky. Take half the blue out and keep its brightness.
+        const c = rig.hemi.color, l = .2126*c.r+.7152*c.g+.0722*c.b;
+        c.setRGB(T.MathUtils.lerp(c.r,l*1.05,.6),T.MathUtils.lerp(c.g,l*1.01,.6),T.MathUtils.lerp(c.b,l*.82,.6),T.LinearSRGBColorSpace);
+      }
       if (perspective) {
         const slice = rig.keySource === 'moon' ? 32 : 26+16*T.MathUtils.smoothstep(u.uKeyDir.value.y,.1,.28);
         rig.followShadowFitted(camera,target,slice,win.terrain.height);
@@ -644,6 +812,7 @@ export function createEnvPasses(options: EnvOptions): MountedEnvironment {
       markers.update(world,elapsed,win.terrain.walkable);
       windowGroup.visible=!field || weight<1;
       tile.visible=windowGroup.visible && perspective;
+      updateFloor(win,frame,kibale);
       overview?.setHole(...win.origin,windowGroup.visible ? FIELD_RING_OUTER : 0);
       overview?.update(world,{camera,dt,weight,viewW,viewH,selectedId:view.selectedId ?? null,highlightTroopId:view.highlightTroopId ?? null});
       fruit?.update(world,{camera,viewW,viewH,on:layers.fruit,hf,perspective,daylight:env.daylight});

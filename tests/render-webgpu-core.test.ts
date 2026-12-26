@@ -16,7 +16,7 @@ import {
   CORE_OPTIONAL, EXTRA_OPTIONAL, REQUIRED_LIMITS, checkLimits, negotiateDevice, planFeatures,
 } from '../src/render/webgpu/capability';
 import {
-  LEDGER_CAP, RELEASED_ROW, UNCLAIMED_ROW, chainPixels, coreRows, createGpuLedger, formatBlock, textureBytes, textureDescriptorBytes,
+  LEDGER_CAP, RELEASED_ROW, UNCLAIMED_ROW, chainPixels, coreRows, createGpuLedger, formatBlock, ledgerCap, textureBytes, textureDescriptorBytes,
 } from '../src/render/webgpu/ledger';
 import { attributeBytes, eachUnread, gpuObjects, threeTextureBytes } from '../src/render/webgpu/gpu-objects';
 import { tapDevice } from '../src/render/webgpu/gpu-tap';
@@ -138,11 +138,23 @@ test('a software adapter or a missed floor is a reason to stay on WebGL2', async
 // ---------------------------------------------------------------------------------------------------------------
 // ledger.ts
 
-test('the ledger caps are 210 MiB in High and 140 MiB in Smooth', () => {
-  assert.deepEqual(LEDGER_CAP, { high: 220_200_960, smooth: 146_800_640 });
-  assert.equal(LEDGER_CAP.high, 210 * MiB);
-  assert.equal(LEDGER_CAP.smooth, 140 * MiB);
+test('the ledger caps are 304 MiB in High and 200 MiB in Smooth', () => {
+  assert.deepEqual(LEDGER_CAP, { high: 318_767_104, smooth: 209_715_200 });
+  assert.equal(LEDGER_CAP.high, 304 * MiB);
+  assert.equal(LEDGER_CAP.smooth, 200 * MiB);
   assert.throws(() => createGpuLedger(0), RangeError);
+});
+
+test('a larger picture brings its own bytes to the cap, and a smaller one takes none away', () => {
+  const at = (w: number, h: number, internal: number, native: number) => ({ internalW: w * internal, internalH: h * internal, nativeW: w * native, nativeH: h * native });
+  for (const smooth of [false, true]) {
+    const base = smooth ? LEDGER_CAP.smooth : LEDGER_CAP.high, ratio = smooth ? 1 : 4 / 3;
+    assert.equal(ledgerCap(smooth, at(1440, 900, ratio, 2)), base);
+    assert.equal(ledgerCap(smooth, at(900, 600, ratio, 1)), base);
+    const big = at(2560, 1440, smooth ? 1 : 1.25, 2), rows = coreRows(big.internalW, big.internalH, big.nativeW, big.nativeH, smooth);
+    const small = coreRows(1440 * ratio, 900 * ratio, 2880, 1800, smooth);
+    assert.equal(ledgerCap(smooth, big) - base, rows.temporalCore - small.temporalCore, 'what is left for the world is the same at every size');
+  }
 });
 
 test('a reservation comes before the resource and is refused past the cap', () => {
@@ -1170,7 +1182,7 @@ test('a GPU record counts its own losses by kind and names what never came back'
 // webgpu-field.ts
 
 interface Win { id: string; quality?: string }
-function swapRig(opts: { buildSteps?: number; mountSteps?: number; stepMs?: number; bytes?: number; bytesOf?: (win: Win) => number; cap?: number; vacate?: boolean } = {}) {
+function swapRig(opts: { buildSteps?: number; mountSteps?: number; stepMs?: number; bytes?: number; bytesOf?: (win: Win) => number; cap?: number; vacate?: boolean; shed?: (short: number, ledger: ReturnType<typeof createGpuLedger>) => void } = {}) {
   const log: string[] = [], clock = { t: 0 };
   const warms: { win: Win; resolve(): void; reject(e: Error): void }[] = [];
   const ledger = opts.cap ? createGpuLedger(opts.cap) : null;
@@ -1189,12 +1201,13 @@ function swapRig(opts: { buildSteps?: number; mountSteps?: number; stepMs?: numb
   const swap = createFieldSwap<Win>(build, mount, win => new Promise<void>((resolve, reject) => { log.push(`warm ${win.id}`); warms.push({ win, resolve, reject }); }), ledger, {
     now: () => clock.t, bytes: win => opts.bytesOf?.(win) ?? opts.bytes ?? 0, evict: () => { log.push('evict'); }, discard: win => { log.push(`discard ${win.id}`); },
     ...(opts.vacate ? { vacate: () => { log.push('vacate'); } } : {}),
+    ...(opts.shed ? { shed: (short: number) => { log.push(`shed ${short}`); opts.shed!(short, ledger!); } } : {}),
   });
   return { swap, log, clock, warms, ledger };
 }
 
 test('a window swap advances a slice per frame and hands the window over exactly once', async () => {
-  assert.deepEqual(FIELD_SWAP_BUDGET_MS, { high: 2.0, smooth: 1.0 });
+  assert.deepEqual(FIELD_SWAP_BUDGET_MS, { high: 2.0, smooth: 1.0, astray: 10 });
   const r = swapRig();
   assert.equal(r.swap.pending, false);
   assert.equal(r.swap.step(2), null, 'nothing to do');
@@ -1353,6 +1366,32 @@ test('two windows that can never fit together take turns: the one on screen leav
   assert.equal(held, false);
   assert.equal(idle.swap.vacates, 1);
   assert.deepEqual([...idle.ledger!.rows()], [['field-window#2', 600]]);
+});
+
+test('a window that fits neither beside the one on screen nor in its place is let in all the same', () => {
+  const rig = (shed: (short: number, ledger: ReturnType<typeof createGpuLedger>) => void) => {
+    const r = swapRig({ bytesOf: win => win.id === 'first' ? 300 : 600, cap: 1000, vacate: true, shed });
+    r.swap.adopt({ id: 'first' });
+    assert.ok(r.ledger!.reserve('other', 500, 'core'), 'reserved');
+    r.swap.request(100, 0);
+    for (let i = 0; i < 8; i++) r.swap.step(2);
+    return r;
+  };
+  const sheds = (r: ReturnType<typeof swapRig>) => r.log.filter(l => l.startsWith('shed'));
+  // The caller lets something go. Its bytes come back when the frames in flight are done, and it is asked only once.
+  const freed = rig((_, ledger) => { ledger.submit(1); ledger.release('other'); });
+  assert.deepEqual(sheds(freed), ['shed 100'], 'short of 100 with the old window gone');
+  assert.ok(freed.swap.held);
+  freed.ledger!.retire(1);
+  for (let i = 0; i < 8 && !freed.warms.length; i++) freed.swap.step(2);
+  assert.equal(freed.warms.length, 1);
+  assert.equal(freed.swap.vacates, 0, 'both fit now');
+  // It has nothing to let go and raises the cap: the old window makes way.
+  const raised = rig((short, ledger) => ledger.setCap(ledger.capBytes + short));
+  for (let i = 0; i < 8 && !raised.warms.length; i++) raised.swap.step(2);
+  assert.deepEqual(sheds(raised), ['shed 100']);
+  assert.equal(raised.warms.length, 1);
+  assert.equal(raised.swap.vacates, 1);
 });
 
 test('the window on screen stays when waiting is enough, and when the next one would not fit even alone', async () => {
@@ -2255,7 +2294,10 @@ test('the scene settles the swap before it sizes anything, sizes nothing anywher
   for (const call of ['ledger.setCap(', '.setTier(smooth)', 'setTier?.(smooth)', 'sceneRT.setSize(', 'post!.resize(', 'renderer!.setSize(', ' vacateTargets();']) {
     const at: number[] = [];
     for (let i = source.indexOf(call); i >= 0; i = source.indexOf(call, i + 1)) at.push(i);
-    assert.equal(at.length > 0 && at.every(i => i > from && i < to), true, `${call} is called in applySize only`);
+    // One exception: a window that nothing else makes room for raises the cap. Nothing of it is bound or compiled yet.
+    const shed = source.indexOf('function shedForWindow('), shedEnd = source.indexOf('\n    }\n', shed);
+    const allowed = (i: number) => (i > from && i < to) || (call === 'ledger.setCap(' && shed > 0 && i > shed && i < shedEnd);
+    assert.equal(at.length > 0 && at.every(allowed), true, `${call} is called in applySize only`);
   }
 });
 

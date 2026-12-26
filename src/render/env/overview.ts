@@ -3,6 +3,7 @@ import type { World } from '../../types';
 import { MAX_TROOPS, Owner, patchMaterial, prefixUploader, ScalarUniform, type FieldFruitUniform, type SharedUniforms } from './shared';
 import { CANOPY_BROAD, CANOPY_HASH, FIELD_CANOPY_COLOR, FIELD_FRUIT_PARS, FIELD_FRUIT_TINT, FIELD_FRUIT_UV, createBaseHeight, createCanopyHeight, type RiverInfo } from './terrain';
 import { approach, partyMarkerPx } from './field';
+import { createCanopyComposition } from './canopy-composition';
 import { hyp2 } from '../fastmath';
 import {
   FRUIT_COLOURS, FRUIT_COLOUR_DEFAULT, MARK_SPECIES, cropShare, crownTint, packFieldFruit, splatFieldSample, tintColour,
@@ -12,7 +13,7 @@ import { ACTIVITY_NAMES, GOAL_CALL, GOAL_NONE, GOAL_TREE, createPartyMap, heardL
 import { createCallArcs, createGlyphAtlas, createMarkerMaterial, createPartyLines } from './party-marks';
 
 // Field-view overview (C5b; docs/realism-design.md §5.1): the whole ~8 km map at km scale. A canopy surface (the far
-// canopy's Voronoi crowns, no individual trees, so no chimp-tree mismatch) with a hole where the detailed window's
+// canopy's crown field) with a hole where the detailed window's
 // canopy ring takes over; community ranges drawn into it with a pixel-wide edge; the stream as a map line; and one
 // marker per party, sized in screen pixels, at a smoothed party anchor. Stylizations (map overlays): the stream line
 // and party markers are drawn above the canopy so they read at km scale. Render-only: reads World, never writes it.
@@ -158,9 +159,32 @@ export function createOverviewCanopy(owner: Owner, uniforms: SharedUniforms,
   return canopyMaterial;
 }
 
+// The WebGPU overview, cap and every streamed ring share one scene texture.
+// Defer the bake until a renderer requests it, before EnvOwner counts its maps.
+type Composition = ReturnType<typeof createCanopyComposition>;
+const fields = new WeakMap<SharedUniforms, () => Composition>();
+
+export function canopyComposition(uniforms: SharedUniforms) {
+  return fields.get(uniforms)?.();
+}
+
+export function prepareCanopy(uniforms: SharedUniforms, owner: Owner, world: World, river: RiverInfo) {
+  let field: Composition | undefined;
+  const load = () => {
+    if (!field) {
+      field = createCanopyComposition(world,river);
+      owner.own(field.texture);
+    }
+    return field;
+  };
+  fields.set(uniforms,load);
+  owner.own({ dispose() { if (fields.get(uniforms) === load) fields.delete(uniforms); } });
+}
+
 export function createOverview(world: World, river: RiverInfo, uniforms: SharedUniforms, owner: Owner, container: HTMLElement): Overview {
   const group = new THREE.Group();
   group.name = 'field-overview';
+  prepareCanopy(uniforms,owner,world,river);
   const baseHeight = createBaseHeight(world.seed), canopyHeight = createCanopyHeight(world.seed);
   const canopyTop = (x: number, z: number) => baseHeight(x, z) - 1.5 + canopyHeight(x, z);
   const half = world.size / 2;

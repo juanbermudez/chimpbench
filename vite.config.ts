@@ -28,7 +28,19 @@ export default defineConfig((): UserConfig => {
     envDir: false,
     plugins: [react(), tailwindcss(), { name: 'd1-v12-gateway', configureServer: setupD1V12Middleware }, researchNote, hostedGuide],
     resolve: { alias: { '@': resolve(process.cwd(), 'src/about') } },
-    build: { rollupOptions: { input: { main: resolve(process.cwd(), 'index.html'), about: resolve(process.cwd(), 'about.html'), sources: resolve(process.cwd(), 'docs/sources.html'), guide: resolve(process.cwd(), 'docs/decision-guide.html') } } },
+    build: {
+      rollupOptions: {
+        input: {
+          main: resolve(process.cwd(), 'index.html'),
+          about: resolve(process.cwd(), 'about.html'),
+          sources: resolve(process.cwd(), 'docs/sources.html'),
+          guide: resolve(process.cwd(), 'docs/decision-guide.html'),
+          ...(process.env.CHARACTER_STUDIO === '1'
+            ? { characterStudio: resolve(process.cwd(), 'src/render/creatures/harness.html') }
+            : {}),
+        },
+      },
+    },
     // Saved simulations (src/persist): SQLite WASM must not be pre-bundled (that breaks its sqlite3.wasm URL), and
     // the store runs as a module worker. opfs-sahpool needs no COOP/COEP headers.
     optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] },

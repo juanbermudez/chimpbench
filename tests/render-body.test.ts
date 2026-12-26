@@ -651,8 +651,8 @@ test('GR-7: the chimp programs carry the cache keys of the v2 row, so no program
   const mats = createChimpMaterials(2);
   const uniforms = { uOpacity: { value: 1 }, uViewport: { value: new THREE.Vector2() }, uBias: { value: 0 }, uLine: { value: new THREE.Color() }, uFillK: { value: 1 } };
   const fill = createSilhouetteMaterial(mats.texture, false, uniforms), line = createSilhouetteMaterial(mats.texture, true, uniforms);
-  assert.equal(mats.material.customProgramCacheKey(), 'mgogo-chimp-v12');
-  assert.equal(mats.shell.customProgramCacheKey(), 'mgogo-chimp-shell-v9');
+  assert.equal(mats.material.customProgramCacheKey(), 'mgogo-chimp-v13');
+  assert.equal(mats.shell.customProgramCacheKey(), 'mgogo-chimp-shell-v10');
   assert.equal(mats.depth.customProgramCacheKey(), 'mgogo-chimp-depth-v4');
   assert.equal(fill.customProgramCacheKey(), 'mgogo-chimp-xray-v10-0');
   assert.equal(line.customProgramCacheKey(), 'mgogo-chimp-xray-v10-1');

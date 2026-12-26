@@ -15,33 +15,55 @@
 // Other params: zoom=close|mid|far|rts, rain=0..1, night=1, sel=<id>, labels=1,
 // social=1, perception=1, hl=<troopId>, rate=<eco s per s>, moving=1.
 import * as THREE from 'three';
+import { WebGPURenderer } from 'three/webgpu';
+import { float, mix, uniform, vec3, vec4 } from 'three/tsl';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { Action, CallKind, Chimp, Interaction, InteractionKind, LifeStage, Mood, Party, Sex, Troop, World } from '../../types';
 import { createCreatures, type CreatureFrame } from '../creatures';
+import { createDefaultAssets } from '../assets';
+import { POINT } from '../env/camera-rules';
+import { createAssetPump } from '../shared-scene-controller';
+import { createBodyPacker, createChimpStill } from '../webgpu/tsl-chimp';
+import { createCoatMaterial } from '../webgpu/tsl-coat';
+import type { LightBridge } from '../webgpu/env-bridge-stub';
+import { B, BIND, BONE_COUNT, PARENT, ROW, ROW_TEXELS } from './rig';
+import { characterStudio } from './harness-studio';
 
 const q = new URLSearchParams(location.search);
-const mode = q.get('mode') ?? 'sheet';
+const studio = q.get('mode') === 'studio' ? characterStudio(q) : null;
+if (studio && !q.has('hero')) {
+  q.set('hero', 'adult-male');
+  history.replaceState(null, '', `?${q}`);
+}
+const mode = studio ? 'single' : q.get('mode') ?? 'sheet';
 const zoom = q.get('zoom') ?? (mode === 'scene' || mode === 'perf' ? 'rts' : 'close');
 const rain = Number(q.get('rain') ?? 0);
 const night = q.has('night');
-const simRate = Number(q.get('rate') ?? (mode === 'patrol' ? 4 : 60));
+const simRate = Number(q.get('rate') ?? (studio ? 30 : mode === 'patrol' ? 4 : 60));
 const stage = document.getElementById('stage')!;
 const hud = document.getElementById('hud')!;
 
 // --- Renderer / scene ------------------------------------------------------------
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+const renderer = studio
+  ? new WebGPURenderer({ antialias: true, powerPreference: 'high-performance' })
+  : new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+if (renderer instanceof WebGPURenderer) {
+  try { await renderer.init(); }
+  catch (error) { studio?.status(`Renderer unavailable. ${String(error)}`); throw error; }
+}
 renderer.setPixelRatio(1);
-renderer.setSize(innerWidth, innerHeight);
+renderer.setSize(stage.clientWidth, stage.clientHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.15;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+if (studio) renderer.domElement.setAttribute('aria-label', 'Adult chimpanzee character preview');
 stage.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 const daylight = night ? 0.05 : 1;
-scene.background = new THREE.Color(night ? '#0b1320' : '#86a594');
-scene.fog = new THREE.FogExp2(night ? '#0b1320' : '#86a594', zoom === 'rts' ? 0.0035 : 0.012);
+scene.background = new THREE.Color(studio ? '#39433d' : night ? '#0b1320' : '#86a594');
+if (!studio) scene.fog = new THREE.FogExp2(night ? '#0b1320' : '#86a594', zoom === 'rts' ? 0.0035 : 0.012);
 scene.add(new THREE.HemisphereLight(night ? '#40507a' : '#d6ead2', night ? '#0d1410' : '#3b4a30', night ? 0.35 : 1.5));
 const sun = new THREE.DirectionalLight(night ? '#9fb4ff' : '#fff0cf', night ? 0.35 : 3.1);
 sun.position.set(-30, 60, 35);
@@ -54,12 +76,13 @@ scene.add(sun, sun.target);
 
 const flat = q.has('flat') || mode === 'stages' || mode === 'sheet' || mode === 'single';
 function groundHeight(x: number, z: number) {
+  if (studio) return 0;
   if (flat) return 0.02 * Math.sin(x * 0.9) * Math.sin(z * 0.8);
   // Gait course: bumps plus a smooth hill whose flanks reach ~20° (slope 0.36).
   if (mode === 'gait') return 1.4 * Math.exp(-((x - 3) ** 2 + (z + 1) ** 2) / 12) + 0.06 * Math.sin(x * 1.7) * Math.sin(z * 1.3) + 0.03 * Math.sin(x * 4.1 + z * 2.3);
   return 0.55 * Math.sin(x * 0.075) * Math.cos(z * 0.065) + 0.25 * Math.sin(x * 0.21 + z * 0.13) + 0.08 * Math.sin(x * 0.9) * Math.sin(z * 0.8);
 }
-const groundGeo = new THREE.PlaneGeometry(260, 260, 260, 260);
+const groundGeo = studio ? new THREE.PlaneGeometry(80, 80, 20, 20) : new THREE.PlaneGeometry(260, 260, 260, 260);
 groundGeo.rotateX(-Math.PI / 2);
 const gp = groundGeo.getAttribute('position');
 const gcol = new Float32Array(gp.count * 3);
@@ -69,11 +92,13 @@ for (let i = 0; i < gp.count; i++) {
   gp.setY(i, groundHeight(x, z));
   tmpC.copy(cMoss).lerp(cEarth, 0.5 + 0.5 * Math.sin(x * 0.3 + Math.sin(z * 0.25) * 2) * Math.cos(z * 0.21));
   gcol.set([tmpC.r, tmpC.g, tmpC.b], i * 3);
+  if (studio) gcol.set([.085,.10,.091], i * 3);
 }
 groundGeo.setAttribute('color', new THREE.BufferAttribute(gcol, 3));
 groundGeo.computeVertexNormals();
 const ground = new THREE.Mesh(groundGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 }));
 ground.receiveShadow = true;
+ground.visible = !studio?.detail;
 scene.add(ground);
 
 // --- Synthetic world -----------------------------------------------------------------
@@ -213,9 +238,9 @@ function setupAction(action: Action, x: number, z: number, moving: boolean) {
     case 'charge': { const a = male({ mood: 'aggressive' }); interaction('charge', a, null); if (moving) movers.push({ c: a, cx: x, cz: z, r: 1.6, speed: 2.4, ang: 0 }); break; }
     case 'flee': { const a = female({ mood: 'fearful', vocal: 'scream' }); if (moving) movers.push({ c: a, cx: x, cz: z, r: 1.6, speed: 2.2, ang: 0 }); break; }
     case 'travel': case 'follow': case 'patrol': case 'transfer': case 'hunt': {
-      const a = action === 'transfer' ? chimp({ age: 11, sex: 'female', x, z, action, heading }) : action === 'travel' ? female({}) : male({});
+      const a = action === 'transfer' ? chimp({ age: 11, sex: 'female', x, z, action, heading }) : action === 'travel' && !studio ? female({}) : male({});
       if (moving) movers.push({ c: a, cx: x, cz: z, r: 1.6, speed: action === 'hunt' ? 2.2 : action === 'patrol' || action === 'transfer' ? 0.55 : 0.9, ang: 0 });
-      if (action === 'travel') chimp({ age: 1.5, sex: 'male', x, z, action: 'follow', mother: a.id });
+      if (action === 'travel' && !studio) chimp({ age: 1.5, sex: 'male', x, z, action: 'follow', mother: a.id });
       break;
     }
     case 'shelter': female({}); break;
@@ -306,8 +331,8 @@ if (mode === 'sheet') {
     camTarget.set(0.1, 0.4, 0.5); camPos.set(1.2, 2.4, 5.6);
   }
 } else if (mode === 'single') {
-  const act = (q.get('action') ?? 'groom') as Action;
-  setupAction(act, 0, 0, q.has('moving'));
+  const act = studio?.action ?? ((q.get('action') ?? 'groom') as Action);
+  setupAction(act, 0, 0, studio?.action === 'travel' || q.has('moving'));
   // &age=, &sex=, &swelling=: override the first animal of the tile (a swollen female or an infant on its own, W3).
   const first = world.chimps[0];
   if (first && q.has('age')) { first.age = Number(q.get('age')); first.stage = stageOf(first.age); }
@@ -532,13 +557,14 @@ if (zoom === 'far') camPos.sub(camTarget).multiplyScalar(4).add(camTarget);
 if (q.get('prey')) world.prey.push({ id: 9, species: 'red colobus', position: [2, 0, -3], heading: 0.4, size: 12, alert: Number(q.get('prey')) });
 if (q.get('cam')) { const [x, y, z, tx, ty, tz] = q.get('cam')!.split(',').map(Number); camPos.set(x, y, z); camTarget.set(tx, ty, tz); }
 
-const aspect = innerWidth / innerHeight;
+const aspect = stage.clientWidth / stage.clientHeight;
 const camera: THREE.PerspectiveCamera | THREE.OrthographicCamera = ortho
   ? new THREE.OrthographicCamera(-60 * aspect, 60 * aspect, 60, -60, 0.1, 800)
   : new THREE.PerspectiveCamera(32, aspect, 0.05, 800);
 if (ortho) { camera.position.set(0, 120, 95); (camera as THREE.OrthographicCamera).zoom = Number(q.get('ozoom') ?? 1.6); camera.updateProjectionMatrix(); }
 else camera.position.copy(camPos);
 const controls = new OrbitControls(camera, renderer.domElement);
+controls.enabled = !studio;
 controls.target.copy(ortho ? new THREE.Vector3(0, 0, 0) : camTarget);
 controls.update();
 
@@ -552,8 +578,16 @@ function trunkAt(id: number, y: number, out: THREE.Vector4) {
 }
 /** Stage W11: the harness's trees are one brown; a bough or perch stick drawn in one takes that colour. */
 function barkColor(_id: number, out: THREE.Color) { out.copy(bark.color); return true; }
-const layer = createCreatures({ scene, world, container: stage, groundHeight, treeAnchor, trunkAt, barkColor }) as ReturnType<typeof createCreatures> & { debug: { clip: string | null } };
-const dbg = layer.debug as { clip: string | null; attention: boolean; lodFade: boolean; blink: boolean; groomee?: number; anim?: (id: number) => { lod: number } | undefined };
+const assets = studio ? createDefaultAssets(renderer, { bc: false, etc2: false, astc: false }, null) : undefined;
+const assetPump = assets && createAssetPump(assets);
+const layer = createCreatures({ scene, world, container: stage, groundHeight, treeAnchor, trunkAt, barkColor, assets,
+  coat: !!studio, heroFamily: studio ? null : undefined, groundedGait: studio ? true : undefined, plantedHeight: studio ? groundHeight : undefined,
+}) as ReturnType<typeof createCreatures> & { debug: {
+  clip: string | null; attention: boolean; lodFade: boolean; blink: boolean;
+  groomee?: number; anim?: (id: number) => { lod: number } | undefined;
+  hero: { asset: string; drawn: string };
+} };
+const dbg = layer.debug;
 if (q.get('clip')) dbg.clip = q.get('clip');
 // &groomee=0|2|3|4: forces the receiver's posture in grooming pairs (poses.ts GROOMEE: sit, prone, side, present).
 if (q.has('groomee')) dbg.groomee = Number(q.get('groomee'));
@@ -565,6 +599,7 @@ if (q.get('w8') === '0') (dbg as { w8?: boolean }).w8 = false;
 // Face tiles: seated facing the camera, gaze held forward (&attn=1 lets the attention system move the heads) and
 // eyes held open (&blink=1 lets them blink: two of the twelve were caught mid-blink at the usual 11 s capture).
 if (mode === 'faces') { dbg.clip = q.get('clip') ?? 'portrait'; dbg.attention = q.has('attn'); dbg.blink = q.has('blink'); }
+if (studio?.detail) { dbg.clip = 'portrait'; dbg.attention = false; dbg.blink = false; }
 if (tiles.length) { for (const t of tiles) captions.push({ x: t.x, y: 0, z: t.z, text: t.text }); document.head.insertAdjacentHTML('beforeend', '<style>.crl-root{display:none}</style>'); }
 // Tile sheets update the layer once per tile camera, with dt 0 after the first: a mesh-level cross-fade would never
 // advance, and every tile would be drawn on the level chosen for the camera of the tile before it.
@@ -573,6 +608,140 @@ const tileCam = new THREE.PerspectiveCamera(30, 1, 0.05, 400);
 const followId = q.get('follow') != null ? Number(q.get('follow')) : patrolRig ? patrolRig.file[Math.floor(patrolRig.file.length / 2)].id : mode === 'single' && q.has('up') ? world.chimps[0]?.id ?? null : null;
 const followTmp = new THREE.Vector3();
 const faceTmp = new THREE.Vector3();
+const studioSubject = studio && (world.chimps.find(c => c.sex === 'male' && c.action === studio.action)
+  ?? world.chimps.find(c => c.sex === 'male'));
+const bodyDraws = studio && scene.getObjectByName('creatures');
+const studioEffects = bodyDraws && bodyDraws.getObjectByName('fx');
+if (studioEffects) studioEffects.visible = false;
+const gpu = studio && layer.gpu;
+const studioPacking = studio && createBodyPacker(() => true, () => {});
+const studioKey = uniform(new THREE.Vector3(.3,.75,.58).normalize());
+const studioRadiance = uniform(new THREE.Vector3(1.5,1.42,1.32));
+const rigPositions = studio && new THREE.Float32BufferAttribute(new Float32Array((BONE_COUNT - 1) * 6), 3);
+const studioRig = rigPositions && new THREE.LineSegments(
+  new THREE.BufferGeometry().setAttribute('position', rigPositions),
+  new THREE.LineBasicMaterial({ color: '#d5f9be', depthTest: false, depthWrite: false, toneMapped: false }),
+);
+if (studioRig) {
+  studioRig.frustumCulled = false;
+  studioRig.renderOrder = 10;
+  studioRig.visible = false;
+  scene.add(studioRig);
+}
+const studioBounds = new THREE.Box3(), studioPoint = new THREE.Vector3();
+const studioGrid = studio && !studio.detail ? new THREE.GridHelper(6, 24, 0x78847b, 0x536158) : null;
+if (studioGrid) scene.add(studioGrid);
+const studioLight = {
+  keyDir: studioKey, keyRadiance: studioRadiance,
+  keyVisibility: () => float(1), occlusion: () => vec4(.5,.5,1,1),
+  irradiance: (_point, normal) => mix(vec3(.18,.19,.19),vec3(.68,.72,.74),normal.y.mul(.5).add(.5)),
+  reflection: (_direction, roughness) => vec3(.28,.30,.32).mul(roughness.oneMinus()),
+  air: () => vec4(0),
+} satisfies LightBridge;
+const studioMaterial = gpu && createChimpStill(gpu.rows, studioLight, gpu.look, true);
+const studioCoat = gpu && createCoatMaterial(gpu.rows, null, studioLight, gpu.look);
+if (studio) new ResizeObserver(() => {
+  renderer.setSize(stage.clientWidth, stage.clientHeight);
+  if (camera instanceof THREE.PerspectiveCamera) {
+    camera.aspect = stage.clientWidth / stage.clientHeight;
+    camera.updateProjectionMatrix();
+  }
+}).observe(stage);
+
+function renderStudio() {
+  if (!studio || !studioSubject || !bodyDraws || !gpu || !studioMaterial || !studioPacking) return;
+  if (studio.rimLight) {
+    studioKey.value.set(-.65,.47,-.59).normalize();
+    studioRadiance.value.set(2.35,2.42,2.58);
+  } else {
+    studioKey.value.set(.3,.75,.58).normalize();
+    studioRadiance.value.set(1.5,1.42,1.32);
+  }
+  gpu.look.uWet.value = studio.wetCoat ? 1 : 0;
+  const poses = layer.keptProxies?.();
+  let slot = -1;
+  for (const draw of bodyDraws.children) {
+    if (!(draw instanceof THREE.InstancedMesh)) continue;
+    if (draw.name.startsWith('chimps-lod')) {
+      draw.material = studioMaterial;
+      draw.visible = studioPacking.bind(draw) && (draw.name !== 'chimps-lod3-groom' || studio.groom);
+      const slots = draw.geometry.getAttribute('aSlot');
+      if (draw.name === 'chimps-lod3' && draw.count && slots) slot = slots.getX(0);
+    } else if (draw.name.startsWith('chimps-coat') && studioCoat) {
+      draw.material = studioCoat;
+      draw.visible = studioPacking.bind(draw) && studio.groom;
+    } else if (draw.name.startsWith('chimps-')) draw.visible = false;
+  }
+  scene.traverse(object => {
+    if (object instanceof THREE.Mesh && object.material instanceof THREE.ShaderMaterial) object.visible = false;
+  });
+  if (studioRig) studioRig.visible = studio.rig && slot >= 0;
+  if (slot >= 0) {
+    const rows = gpu.rows.image.data as unknown as Float32Array;
+    const row = slot * ROW_TEXELS * 4;
+    if (studio.detail) {
+      rows[row + ROW.P3 * 4 + 2] = studio.blink;
+      gpu.rows.needsUpdate = true;
+    }
+    if (studio.rig && rigPositions) {
+      // Inverse bind is translation-only. Applying each skin matrix to its
+      // bind joint recovers the actual posed joint used by the rendered body.
+      let vertex = 0;
+      for (let bone = 1; bone < BONE_COUNT; bone++) {
+        writeRigPoint(vertex++, PARENT[bone]);
+        writeRigPoint(vertex++, bone);
+      }
+      rigPositions.needsUpdate = true;
+    }
+    function writeRigPoint(vertex: number, bone: number) {
+      const o = row + bone * 16, j = bone * 3;
+      const x = BIND[j], y = BIND[j+1], z = BIND[j+2];
+      rigPositions!.setXYZ(vertex,
+        rows[o]*x + rows[o+4]*y + rows[o+8]*z + rows[o+12],
+        rows[o+1]*x + rows[o+5]*y + rows[o+9]*z + rows[o+13],
+        rows[o+2]*x + rows[o+6]*y + rows[o+10]*z + rows[o+14],
+      );
+    }
+  }
+  if (poses) {
+    studioBounds.makeEmpty();
+    for (let i = 0; i < poses.count; i++) {
+      const row = poses.rows[i];
+      if (row.id !== studioSubject.id && row.id !== studioSubject.targetId) continue;
+      if (studio.detail) studioBounds.expandByPoint(studioPoint.fromArray(row.points, POINT.head));
+      else for (let point = 0; point < POINT.origin; point += 3) {
+        studioBounds.expandByPoint(studioPoint.fromArray(row.points, point));
+      }
+    }
+  }
+  if (studio.part && slot >= 0) {
+    const rows = gpu.rows.image.data as unknown as Float32Array, at = studioPoint.set(0, 0, 0);
+    for (const name of studio.part) {
+      const o = slot * ROW_TEXELS * 4 + B[name] * 16, j = B[name] * 3;
+      for (let k = 0; k < 3; k++) at.setComponent(k, at.getComponent(k) + (rows[o + k] * BIND[j] + rows[o + 4 + k] * BIND[j + 1] + rows[o + 8 + k] * BIND[j + 2] + rows[o + 12 + k]) / 2);
+    }
+    const azimuth = studioSubject.heading + studio.angle, flat = Math.cos(studio.tilt);
+    camera.near = 0.02; camera.updateProjectionMatrix();
+    camera.position.set(at.x + 0.62 * flat * Math.sin(azimuth), at.y + 0.62 * Math.sin(studio.tilt), at.z + 0.62 * flat * Math.cos(azimuth));
+    camera.lookAt(at);
+  } else if (poses && !studioBounds.isEmpty()) {
+    const { x, y, z } = studioBounds.getCenter(studioPoint);
+    const azimuth = studioSubject.heading + studio.angle;
+    const size = studioBounds.getSize(studioPoint);
+    const aspect = stage.clientWidth / stage.clientHeight;
+    const frameHeight = Math.max(size.y, Math.hypot(size.x,size.z) / aspect) + .66;
+    const distance = studio.detail ? .68 : frameHeight / (2 * Math.tan(Math.PI * 32 / 360));
+    const focusY = y - (studio.detail ? .07 : 0);
+    camera.position.set(x + Math.sin(azimuth)*distance, focusY + (studio.detail ? .025 : .24), z + Math.cos(azimuth)*distance);
+    camera.lookAt(x,focusY,z);
+    studioGrid?.position.set(x,groundHeight(x,z)+.009,z);
+  }
+  const hero = layer.debug.hero;
+  const backend = (renderer as WebGPURenderer).backend as { isWebGPUBackend?: boolean };
+  const active = backend.isWebGPUBackend ? 'WebGPU' : 'WebGL2';
+  studio.status(slot >= 0 ? `Adult mesh · ${active}` :
+    hero.asset.startsWith('unavailable') ? hero.asset : `Loading adult mesh · ${active}`);
+}
 /** Head height of the animal nearest a tile (portrait framing). */
 function faceY(x: number, z: number) {
   const c = world.chimps.find(cc => Math.abs(cc.position[0] - x) < 1 && Math.abs(cc.position[2] - z) < 1);
@@ -583,7 +752,7 @@ const capEls = captions.map(l => { const el = document.createElement('div'); el.
 
 // --- Tiny sim driver: discrete 15 eco-second ticks like the real sim -----------------
 let tickAcc = 0;
-const selId = q.get('sel') != null ? Number(q.get('sel')) : null;
+const selId = studioSubject ? studioSubject.id : q.get('sel') != null ? Number(q.get('sel')) : null;
 const hl = q.get('hl') != null ? Number(q.get('hl')) : null;
 let takeoverDone = false;
 function simTick(dtEco: number) {
@@ -607,9 +776,15 @@ function simTick(dtEco: number) {
 const stats = { frames: 0, upd: 0, render: 0, frameMs: 0, last: performance.now() };
 const V = new THREE.Vector3();
 let elapsed = 0;
+let warmFrames = studio ? 120 : 0;
 // rAF timestamps drive the clock: performance.now() inside the callback jitters with main-thread work.
 function frame(now: number) {
-  const dt = Math.min(0.1, Math.max(0, (now - stats.last) / 1000));
+  let dt = Math.min(0.1, Math.max(0, (now - stats.last) / 1000));
+  if (studio) {
+    dt = warmFrames > 0 ? 1 / 60 : studio.advance();
+    if (warmFrames > 0) warmFrames--;
+  }
+  assetPump?.begin();
   stats.frameMs += now - stats.last; stats.last = now;
   elapsed += dt;
   tickAcc += dt * simRate;
@@ -622,7 +797,7 @@ function frame(now: number) {
   }
   controls.update();
   const f: CreatureFrame = {
-    dt, elapsed, selectedId: selId, simRate, playbackRate: simRate, camera, daylight, rain, highlightTroopId: hl, subTick: tickAcc / 15,
+    dt, elapsed, selectedId: selId, heroHint: studioSubject ? studioSubject.id : undefined, simRate, playbackRate: simRate, camera, daylight, rain, highlightTroopId: hl, subTick: tickAcc / 15,
     layers: { labels: q.has('labels'), social: q.has('social'), perception: q.has('perception') }, closeView: !ortho,
     quality: (q.get('quality') as CreatureFrame['quality']) ?? 'high',
   };
@@ -652,9 +827,11 @@ function frame(now: number) {
     renderer.setScissorTest(false);
   } else {
     layer.update(f);
+    renderStudio();
     t1 = performance.now();
     renderer.render(scene, camera);
   }
+  assetPump?.presented();
   const t2 = performance.now();
   stats.upd += t1 - t0; stats.render += t2 - t1; stats.frames++;
   if (!tiles.length) captions.forEach((l, i) => {
@@ -663,7 +840,8 @@ function frame(now: number) {
   });
   if (stats.frames % 30 === 0) {
     const info = renderer.info.render;
-    const s = { update: stats.upd / stats.frames, render: stats.render / stats.frames, frame: stats.frameMs / stats.frames, calls: info.calls, tris: info.triangles, chimps: world.chimps.length };
+    const calls = info.calls;
+    const s = { update: stats.upd / stats.frames, render: stats.render / stats.frames, frame: stats.frameMs / stats.frames, calls, tris: info.triangles, chimps: world.chimps.length };
     hud.textContent = `mode ${mode} · chimps ${s.chimps} · update ${s.update.toFixed(2)} ms · render(cpu) ${s.render.toFixed(2)} ms · frame ${s.frame.toFixed(1)} ms · calls ${s.calls} · tris ${(s.tris / 1000).toFixed(0)}k`;
     (window as unknown as { __stats: unknown }).__stats = s;
     if (stats.frames >= 240) { stats.frames = 0; stats.upd = 0; stats.render = 0; stats.frameMs = 0; }

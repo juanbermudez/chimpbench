@@ -213,6 +213,7 @@ uniform float uWet;
 varying float vShellK;
 #endif`)
       .replace('#include <beginnormal_vertex>', `${SKIN_VERTEX}
+  if (aRegC.w == -2.0) cPos += aRegC.xyz * clamp(cP3.z, 0.0, 1.0);
   vec3 objectNormal = cSkinNormal(mat3(cSkin), normal);
   vRegA = aRegA; vRegB = aRegB; vRegC = aRegC; vBind = position; vLodFade = aLodFade;
   vP0 = texelFetch(uBones, ivec2(${ROW.P0}, cSlot), 0);
@@ -315,6 +316,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
 }
 #define RE_Direct RE_Direct_Hair`)
       .replace('#include <color_fragment>', `
+  float cPart = round(-vRegC.w);
   float cSkinM = clamp(vRegA.x + vP2.w * vRegB.z, 0.0, 1.0);
   float cFur = 1.0 - cSkinM;
   float cWet0 = uWet * cFur;
@@ -348,7 +350,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // (stylization).
   float cTuft = max(-vP2.y, 0.0) * smoothstep(0.3, 0.75, vRegB.x * (0.55 + 0.9 * cStrandV) + 0.25 * (cClump - 0.5));
   cFurCol = mix(cFurCol, vec3(0.78, 0.76, 0.70) * (0.8 + 0.3 * cStrand), clamp(cTuft, 0.0, 1.0));
-  cFurCol = mix(cFurCol, vec3(0.46, 0.44, 0.40) * (0.75 + 0.5 * cStrand), clamp(vP2.z * vRegC.z * (0.4 + 0.8 * cStrand), 0.0, 0.85));
+  cFurCol = mix(cFurCol, vec3(0.46, 0.44, 0.40) * (0.75 + 0.5 * cStrand), clamp(vP2.z * (cPart == 9.0 ? 0.0 : vRegC.z) * (0.4 + 0.8 * cStrand), 0.0, 0.85));
   vec2 pores = vec2(cNoise(vBind * 90.0), cNoise(vBind * 260.0)) - 0.5;
   vec2 poreK = vec2(0.6 * cResolved(vBind * 90.0, 0.2, 0.5), 0.4 * cResolved(vBind * 260.0, 0.2, 0.5));
   float cMottle = 0.5 + dot(pores, poreK);
@@ -408,13 +410,20 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // face, nothing on a pale young one (W3).
   float cEyeA = ${g(EYE.r + EYE_RIM[0])} + ${g(EYE_FRONT[0])} * (1.0 - smoothstep(${g(EYE_FRONT[1])}, ${g(EYE_FRONT[2])}, length(cEyeD.xy)));
   float eyeBlink = clamp(vP3.z, 0.0, 1.0);
-  float cEye = (1.0 - smoothstep(cEyeA, cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])}, length(cEyeD))) * (1.0 - eyeBlink);
-  // W8, P5.z: the upper lid of a sleepy animal, lowered over the eye from above (0 open .. 1 shut): the face's own skin
-  // drawn down to a line across the eyeball, darker along its edge. A stylization (the eye has no lid geometry; a blink
-  // and a clip's closed eyes still fade the whole eye, P3.z).
-  float cLidY = ${g(EYE.r + EYE_RIM[0])} * (1.0 - 2.0 * vP5.z);
-  float cLid = vP5.z > 0.004 ? smoothstep(cLidY - 0.0011, cLidY + 0.0011, cEyeD.y) : 0.0;
-  cCol *= 1.0 - 0.45 * cEye * cLid * (1.0 - smoothstep(0.0, 0.0034, cEyeD.y - cLidY));
+  float cEye = 1.0 - smoothstep(cEyeA, cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])}, length(cEyeD));
+  if (cPart >= 2.0 && cPart != 3.0) cEye = 0.0;
+  // The upper lid crosses most of the iris. Both margins meet on the same curved crease.
+  float cLid = vP5.z > 0.004 ? 1.0 - (1.0 - eyeBlink) * (1.0 - vP5.z) : eyeBlink;
+  float cSpan = cEyeD.x / ${g(EYE.r)};
+  float cArch = max(0.0, 1.0 - cSpan * cSpan);
+  float cCrease = -0.0018 * cArch + 0.00065 * cSpan;
+  float cUpper = cCrease + 0.0100 * cArch * (1.0 - cLid);
+  float cLower = cCrease - 0.0042 * cArch * (1.0 - eyeBlink);
+  float cMargin = min(cUpper - cEyeD.y, cEyeD.y - cLower);
+  float cAA = clamp(fwidth(cEyeD.y), 0.00045, 0.0016);
+  float cGlobe = cEye * smoothstep(0.0, 0.003, cEyeD.z);
+  cLid = 1.0 - smoothstep(0.0, cAA, cMargin);
+  cCol *= 1.0 - 0.55 * cGlobe * (1.0 - smoothstep(0.0, 0.0015 + cAA, abs(cMargin)));
   cEye *= 1.0 - cLid;
   // Largest footprint is conservative on a foreshortened eye. Take derivatives
   // before any discard, in the actual render target (including portraits).
@@ -423,8 +432,8 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   // Stage AAA (L): a wet tear line just outside the eye along the lid margins, fullest along the lower lid and fading
   // round the upper one, so the eye sits in a moist socket instead of reading as a dry bead. Only on the front of the
   // eye, only while it is open, and only where the eye spans enough pixels to draw a line that thin (stylization).
-  float cTearD = length(cEyeD) - (cEyeA + ${g(EYE_RIM[1] - EYE_RIM[0])} + 0.0007);
-  float cTear = (1.0 - smoothstep(0.0, 0.0011, abs(cTearD))) * mix(0.4, 1.0, (1.0 - smoothstep(-0.004, 0.002, cEyeD.y)))
+  float cTearD = cMargin + 0.00035;
+  float cTear = cGlobe * cArch * (1.0 - smoothstep(0.0, 0.0011, abs(cTearD))) * mix(0.4, 1.0, (1.0 - smoothstep(-0.004, 0.002, cEyeD.y)))
     * smoothstep(-0.004, 0.002, cEyeD.z) * (1.0 - eyeBlink) * (1.0 - vP5.z) * cSkinM * (1.0 - cEye) * smoothstep(5.0, 9.0, eyePx);
   cCol *= 1.0 - 0.22 * cTear;
   vec3 corneaN = vec3(0.0);
@@ -448,12 +457,15 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     vec3 sclera = vec3(0.028, 0.02, 0.016);
     vec3 eyeCol = mix(sclera, iris, (1.0 - smoothstep(0.0082, 0.0098, r)) * fwd);
     eyeCol = mix(eyeCol, vec3(0.004), (1.0 - smoothstep(0.0034, 0.0042, r)) * fwd);
-    eyeCol *= 1.0 - 0.55 * smoothstep(-0.002, 0.009, e.y + cGaze.y);
+    eyeCol *= 0.50 + 0.50 * smoothstep(0.0, 0.006, cUpper - cEyeD.y);
     cCol = mix(cCol, eyeCol, cEye);
   }
   float cSwell = clamp(max(vP2.y, 0.0) * 1.6, 0.0, 1.0) * vRegA.w;
   cCol = mix(cCol, vec3(0.62, 0.25, 0.27), cSwell);
-  {
+  if (cPart == 5.0) cCol = mix(vec3(0.016, 0.006, 0.005), vec3(0.48, 0.41, 0.30), smoothstep(0.02, 0.22, vP3.y));
+  else if (cPart == 6.0 || cPart == 7.0) cCol = vec3(0.125, 0.035, 0.030);
+  else if (cPart == 8.0) cCol = vec3(0.019, 0.004, 0.006);
+  else if (cPart < 2.0) {
     // Open mouth: dark interior along the lip seam; with a grin the seam shows teeth (with gaps).
     float seam = smoothstep(0.15, 0.6, vRegC.x) * clamp(vP3.y * 2.2, 0.0, 1.0);
     float side = abs(vRegC.w * 2.0 - 1.0);                 // 1 at the lips, 0 mid-gap
@@ -549,6 +561,13 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   }`)
       .replace('#include <lights_fragment_begin>', `
   float threshold = cBayer(gl_FragCoord.xy);
+  if (cPart == 9.0) {
+    // Taper the card into strands, with a stable phase from its root UV.
+    float across = 2.0 * abs(vRegC.x - 0.5);
+    float tip = 1.0 - vRegC.z;
+    float strand = fract(vRegC.x * 7.0 + vRegC.y + 0.16 * tip);
+    if (across + tip * (0.75 + strand) > 0.9 || tip > 0.32 + 0.42 * strand) discard;
+  }
   if (threshold < vP3.w || (vLodFade > 0.0 ? threshold >= vLodFade : threshold < -vLodFade)) discard;
   #ifdef MGOGO_SHELL
     float tipThreshold = cBayer(gl_FragCoord.yx + vec2(1.0,2.0));
@@ -648,7 +667,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
   #include <opaque_fragment>`);
   };
   material.onBeforeCompile = patch;
-  material.customProgramCacheKey = () => 'mgogo-chimp-v12';
+  material.customProgramCacheKey = () => 'mgogo-chimp-v13';
   const shell = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.8, metalness: 0, alphaToCoverage: true });
   shell.defines = { MGOGO_CREATURE: '', MGOGO_SHELL: '' };
   shell.onBeforeCompile = patch;
@@ -656,7 +675,7 @@ void RE_Direct_Hair( const in IncidentLight directLight, const in vec3 geometryP
     const target = renderer.getRenderTarget();
     multisample.value = target ? target.samples > 0 : renderer.capabilities.samples > 0;
   };
-  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v9';
+  shell.customProgramCacheKey = () => 'mgogo-chimp-shell-v10';
   const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   depth.colorWrite = false;   // shadow maps sample the depth texture; the packed colour is never read
   depth.onBeforeCompile = shader => {

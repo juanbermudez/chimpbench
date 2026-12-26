@@ -1,9 +1,11 @@
 import * as T from 'three/webgpu';
 import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
 import { cameraPosition, float, mix, pmremTexture, positionWorld, smoothstep, uniform, vec3, vec4, wgslFn } from 'three/tsl';
+import type { ArtAssetManager } from '../assets/types';
 import type { Reservations } from '../env/gpu-resources';
-import { createSky } from '../env/sky';
+import { createSky, type BounceTint } from '../env/sky';
 import { MOUNTAIN_TINT, SKY_LUMA, SKY_CEILING, SUN_DISC_CEILING, type EnvFrame, type Owner, type SharedUniforms } from '../env/shared';
+import { requestKibaleLight } from './kibale-light';
 import { scalar, type V3 } from './tsl-env';
 
 const starHash = wgslFn(`
@@ -66,6 +68,7 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
   // The shared rig is the CPU authority for sun/moon selection, multipulse
   // lightning, haze, exposure, matte and fitted shadow projection on both APIs.
   const rig = createSky(u,owner);
+  let tint: BounceTint | undefined;
   const x = (rig.sky.material as T.ShaderMaterial).uniforms;
   const overcast = uniform(new T.Color());
   function dome(probe: boolean) {
@@ -126,8 +129,11 @@ export function createWebGPUSky(scene: T.Scene, u: SharedUniforms, owner: Owner,
   } });
   return {
     rig, visible,
+    bindKibaleLight(assets: ArtAssetManager | null, priority = 1) {
+      tint = assets ? requestKibaleLight(assets, priority) : undefined;
+    },
     update(frame: EnvFrame, perspective: boolean) {
-      rig.update(frame,null,scene,perspective);
+      rig.update(frame,null,scene,perspective,tint);
       visible.position.copy(frame.camera.position);
       overcast.value.copy(x.uOvercastColor.value);
       for (const sky of [visible,probe]) {

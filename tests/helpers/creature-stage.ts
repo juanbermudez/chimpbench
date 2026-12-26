@@ -35,7 +35,7 @@ export interface Stage {
   dispose(): void;
 }
 
-function groundHeight(x: number, z: number): number {
+function rollingGround(x: number, z: number): number {
   return 0.55 * Math.sin(x * 0.075) * Math.cos(z * 0.065) + 0.25 * Math.sin(x * 0.21 + z * 0.13) + 0.08 * Math.sin(x * 0.9) * Math.sin(z * 0.8);
 }
 const stageOf = (age: number): LifeStage => age < 5 ? 'infant' : age < 9 ? 'juvenile' : age < 15 ? 'adolescent' : age < 35 ? 'adult' : 'elder';
@@ -44,8 +44,12 @@ const rnd = (seed: number) => { const x = Math.sin(seed * 12.9898) * 43758.5453;
 interface Mover { c: Chimp; cx: number; cz: number; r: number; speed: number; ang: number; vertical: boolean }
 interface ChimpOpts { age: number; sex: Sex; x: number; z: number; action: Action; heading?: number; target?: number; y?: number; mood?: Mood; vocal?: CallKind | null; mother?: number; rank?: number }
 
-export function createStage(opts: { rate?: number; width?: number; height?: number; assets?: ArtAssetManager } = {}): Stage {
+export function createStage(opts: {
+  rate?: number; width?: number; height?: number; assets?: ArtAssetManager;
+  groundedGait?: boolean; groundHeight?: typeof rollingGround;
+} = {}): Stage {
   installDom();
+  const groundHeight = opts.groundHeight ?? rollingGround;
   const rate = opts.rate ?? 60, width = opts.width ?? 1440, height = opts.height ?? 900;
   const troops: Troop[] = [{ id: 0, name: 'Ngogo Central', color: '#f0a64a', emblem: 'C', center: [0, 0, 0], radius: 60, alphaId: -1, alphaSince: 0, maleHierarchy: [], femaleHierarchy: [], alphaHistory: [], adultMales: 0 }];
   const world: World = {
@@ -131,7 +135,7 @@ export function createStage(opts: { rate?: number; width?: number; height?: numb
   const camera = new THREE.PerspectiveCamera(40, width / height, 0.05, 400);
   camera.position.set(0, 2.6, 0); camera.lookAt(0, 0.4, -10); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
   const layer = createCreatures({
-    scene, world, container: stubContainer(width, height), groundHeight, assets: opts.assets,
+    scene, world, container: stubContainer(width, height), groundHeight, groundedGait: opts.groundedGait, assets: opts.assets,
     treeAnchor(id, out) { const t = treeById.get(id); if (!t) return false; out.set(t.position[0], groundHeight(t.position[0], t.position[2]) + t.height * 0.95, t.position[2]); return true; },
     trunkAt(id, y, out) { const t = treeById.get(id); if (!t) return false; const r = 0.28 + t.height * 0.017, g = groundHeight(t.position[0], t.position[2]); out.set(t.position[0], y, t.position[2], r * (1 - 0.3 * Math.min(1, Math.max(0, (y - g) / t.height)))); return true; },
     barkColor(_id, out) { out.setRGB(0.1, 0.07, 0.04); return true; },

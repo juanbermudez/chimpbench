@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CLIPS, FORAGE_BAR_S, GROOMEE, GROOM_FRONT, GROOM_HIGH, GROOM_LAP, NEST_BAR_S, NEST_BEAT, NEST_LOOK_SHARE, NEST_PRESS_SHARE, Pw, barProgress, nestArm, nestBar, nestBeat, ownClock, ownTempo, type PoseCtx } from '../src/render/creatures/poses';
+import { BLOW_S, CLIPS, FORAGE_BAR_S, GROOMEE, GROOM_FRONT, GROOM_HIGH, GROOM_LAP, NEST_BAR_S, NEST_BEAT, NEST_LOOK_SHARE, NEST_PRESS_SHARE, Pw, barProgress, nestArm, nestBar, nestBeat, ownClock, ownTempo, type PoseCtx } from '../src/render/creatures/poses';
 import { B, BONES, LIMB, PI, POSE_SIZE, createPose } from '../src/render/creatures/rig';
 import { BONE_COUNT, beginBendHint, createBendHint, createFK, solveFK, solveLimbs, solveTrunk, type FKState } from '../src/render/creatures/rig';
 import { mulberry32, seededSolve, type SeededSolve } from './helpers/rig-fixture';
@@ -148,16 +148,17 @@ test('what animals do together stays together', () => {
   // (A pant-hoot chorus was left on one cycle by this stage, every caller rising with both arms up within three
   // seconds of the others. Stage W13 redrew it: tests/render-call.test.ts holds that callers are a group of animals,
   // each its own, and that a call is one pant-hoot.)
-  // An attacker's blow and its victim's flinch are on the pair's one beat: the flinch peaks at 0.66 of each half cycle.
+  // An attacker's blow and its victim's flinch are on the pair's one beat: the victim flinches as the hand lands.
   for (const id of ACTORS) {
     const blow = (t: number) => { w.bind(pose).reset(); CLIPS.attack(w, ctxOf(id, t, { clip: 'attack', pair: true })); return Math.max(pose.v[PI.ik + LIMB.armL * 5 + 1], pose.v[PI.ik + LIMB.armR * 5 + 1]); };
     const jolt = (t: number) => { w.bind(pose).reset(); CLIPS.defend(w, ctxOf(id + 1, t, { clip: 'defend', pair: true }, id)); return -pose.v[B.chest * 3]; };
-    // One blow lasts half a cycle of the pair's beat: 0.5 / (2.8 x the pair's tempo) seconds.
-    const half = 0.5 / (2.8 * ownTempo(ctxOf(id, 0, { clip: 'attack', pair: true }).pairSeed!, 21, 0.18));
-    let peakB = -Infinity, peakJ = -Infinity, bt = 0, jt = 0;
-    for (let t = 0; t < 2 * half; t += half / 400) { const b = blow(t), j = jolt(t); if (b > peakB + 1e-9) { peakB = b; bt = t; } if (j > peakJ + 1e-9) { peakJ = j; jt = t; } }
-    const d = (((jt - bt) % half) + half) % half;
-    assert.ok(d < 0.2 * half || d > 0.8 * half, `pair ${id}: within a blow of ${half.toFixed(3)} s the hand is highest and the victim flinches ${Math.min(d, half - d).toFixed(3)} s apart`);
+    const beat = BLOW_S / ownTempo(ctxOf(id, 0, { clip: 'attack', pair: true }).pairSeed!, 21, 0.18);
+    // (The hand lands where its fall ends: the last moment of a beat it is still clearly off the victim.)
+    const rest = Math.min(...Array.from({ length: 400 }, (_, i) => blow(i * beat / 400)));
+    let bt = 0, peakJ = -Infinity, jt = 0;
+    for (let i = 1; i < 800; i++) { const t = i * beat / 400; if (blow(t) <= rest + 0.02 && blow(t - beat / 400) > rest + 0.02) bt = t; const j = jolt(t); if (j > peakJ + 1e-9) { peakJ = j; jt = t; } }
+    const late = (((jt - bt) % beat) + beat) % beat;
+    assert.ok(late < 0.15 * beat, `pair ${id}: in a blow of ${beat.toFixed(3)} s the victim flinches ${late.toFixed(3)} s after the hand lands`);
   }
   // Two wrestlers are on their pair's clock: the pair's tempo is one number for both.
   for (const id of ACTORS) assert.equal(ctxOf(id, 3, { clip: 'wrestle', pair: true }).pairSeed, ctxOf(id + 1, 3, { clip: 'wrestle', pair: true }, id).pairSeed);

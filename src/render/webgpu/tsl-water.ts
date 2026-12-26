@@ -1,6 +1,6 @@
 import * as T from 'three/webgpu';
 import {
-  attribute, cameraViewMatrix, cameraPosition, float, mix, positionWorld, smoothstep,
+  attribute, cameraViewMatrix, cameraPosition, dFdx, dFdy, float, mix, positionWorld, smoothstep,
   texture, uniform, uv, varying, vec2, vec3, vec4, wgslFn,
 } from 'three/tsl';
 import { WATER_SIGMA, GROUND_HALF, WATER_TEA, WATER_DEEP, WATER_RIFFLE, WATER_FOAM, type Owner, type SharedUniforms } from '../env/shared';
@@ -127,7 +127,19 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
   const grain = texture(u.uNoise.value,hit.mul(.47)).level(float(0)).g;
   const bottom = mix(vec3(.13,.105,.069),vec3(.23,.22,.17),rock).mul(grain.mul(.7).add(.65));
   const ford = smoothstep(.55,1.45,stone.z).oneMinus().mul(smoothstep(0,.08,depth)).mul(uniform(u.uBiome.value).z).mul(stream);
-  const bed = mix(water,mix(vec3(.007,.009,.005),bottom,tr),ford);
+  const sun = uniform(u.uKeyDir.value), key = uniform(u.uKeyColor.value);
+  const cloud = cloudShade(u,q);
+  // Cross two advected ripple slopes in bed space for a shallow caustic.
+  // The river's sun and canopy gates keep the pattern out of shaded water.
+  const ripplesOnBed = hit.mul(vec2(.39,.49));
+  const patternA = texture(slopes,ripplesOnBed.add(vec2(.052,-.018).mul(time))).r;
+  const patternB = texture(slopes,ripplesOnBed.mul(vec2(-.78,1.35)).add(vec2(.027,.049).mul(time))).a;
+  const focus = smoothstep(.72,.96,patternA.add(patternB).mul(.5));
+  const lightAtBed = sun.y.max(0).mul(key.rgb.dot(luma).clamp()).mul(cloud)
+    .mul(smoothstep(.21,.70,groundAt(u,hit).b).oneMinus())
+    .mul(perspective).mul(smoothstep(.07,.5,distance).oneMinus());
+  const causticBed = bottom.mul(float(1).add(focus.mul(lightAtBed).mul(.85)));
+  const bed = mix(water,mix(vec3(.007,.009,.005),causticBed,tr),ford);
   const transmittance = mix(through,tr.dot(luma).mul(.18),ford);
   yield;
 
@@ -150,12 +162,17 @@ export function* bindWaterSteps(surface: WaterSurface, u: SharedUniforms, owner:
   const coverage = smoothstep(0,16,margin.x.max(margin.y).negate().add(GROUND_HALF)).mul(smoothstep(.15,.45,reflection.y));
   const cover = groundAt(u,canopy).b, gap = smoothstep(.07,.72,cover).oneMinus().mul(coverage);
   const leaves = mix(vec3(.075,.105,.052),vec3(.032,.055,.028),mix(float(.75),cover,coverage));
-  const cloud = cloudShade(u,q), nonFoam = foam.oneMinus();
+  const nonFoam = foam.oneMinus();
   const filter = mix(leaves,vec3(.68),gap).mul(nonFoam).mul(scalar(surface.envBoost));
   yield;
 
-  const sun = uniform(u.uKeyDir.value), key = uniform(u.uKeyColor.value), alignment = reflection.dot(sun).max(0);
-  const glint = alignment.pow(900).mul(18).mul(smoothstep(.55,.8,waterH(lp.mul(.9).add(time.mul(.05)))));
+  const alignment = reflection.dot(sun).max(0);
+  // Integrate the narrow reflection over the normal footprint. On a moving
+  // stream the ripple can cross several subpixels in just one pixel.
+  const footprint = dFdx(reflection).dot(dFdx(reflection)).add(dFdy(reflection).dot(dFdy(reflection)));
+  const lobeWidth = footprint.mul(170).add(1);
+  const glint = alignment.pow(lobeWidth.reciprocal().mul(900)).mul(lobeWidth.reciprocal()).mul(18)
+    .mul(smoothstep(.55,.8,waterH(lp.mul(.9).add(time.mul(.05)))));
   const sheen = alignment.pow(20).mul(.35).mul(smoothstep(.5,.85,waterH(advected.mul(vec2(.3,.12))))).mul(perspective.mul(-.6).add(1));
   const light = key.mul(sun.y.max(0)).mul(glint.add(sheen)).mul(cloud);
   const dayK = sun.y.max(0).mul(key.rgb.dot(vec3(.3,.59,.11)));

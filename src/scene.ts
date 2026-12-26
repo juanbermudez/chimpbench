@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import type { Layer, ListenerPose, Quality, SceneAPI, SceneFrame, ViewMode, World } from './types';
 import { zoomFromFrameHeight } from './audio/mix';
 import { Owner, WATER_LEVEL, createEnvState, createNoiseTexture, createSharedUniforms, directionFrom, installAtmosphere, readEnvironment, solarPosition, type EnvFrame } from './render/env/shared';
+import type { CaptureWeather } from './render/env/shared';
+import type { CameraRig } from './render/env/camera';
 import { FIELD_RING_OUTER, createTerrain, type Terrain } from './render/env/terrain';
 import { createVegetation, type FruitView, type Vegetation } from './render/env/vegetation';
 import { createWater, type WaterSurface } from './render/env/water';
@@ -65,7 +67,14 @@ export interface CameraFootprint {
  * has not started (render/creatures/drawn.ts); fills the caller's record, false when the animal is not drawn. */
 /** Requested playback stays fixed while achieved throughput varies or the clock is paused. */
 export type RenderFrame = SceneFrame & { playbackRate: number };
+export interface CaptureFrame {
+  fixture: CaptureWeather & { seed: number; profile: 'field' | 'compressed'; focus: number; motion: string };
+  dt: number;
+  elapsed: number;
+}
+export type PinCaptureCamera = (rig: CameraRig, anchor?: readonly [number, number, number]) => void;
 export type Scene = Omit<SceneAPI, 'update'> & { update(frame: RenderFrame): void; getFootprint(): CameraFootprint; followChimp(id: number): void; portrait: { request(id: number, canvas: HTMLCanvasElement, refresh?: boolean): boolean };
+  captureFrame?(frame: RenderFrame, shot: CaptureFrame, pinCamera: PinCaptureCamera): number;
   drawnAct(id: number, out: DrawnAct): boolean;
   setSmoothMode?(on: boolean): void;
   /** Stage W14: what the cinematic view films (an episode's id, or one animal's with interactionId −1), or null outside
@@ -160,6 +169,8 @@ export function createScene(container: HTMLElement, world: World, onSelect: (id:
   // Delegates, so a field window swap (new terrain and vegetation) needs nothing from the creature layer.
   const creatureContext = { scene, world, container, assets,
     groundHeight: (x: number, z: number) => terrain.walkable(x, z),
+    plantedHeight: (x: number, z: number) => terrain.plantedHeight(x, z),
+    heroFamily: null,
     treeAnchor: (id: number, out: THREE.Vector3) => vegetation.treeAnchor(id, out),
     branchAnchor: (id: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3) =>
       vegetation.branchAnchor(id, seed, out, outAxisRadius, outCenter),

@@ -24,43 +24,63 @@ const NEST_BEGUN = 0.3;
 
 function nestGeometry(): THREE.BufferGeometry {
   // Radial and circumferential twigs forming a shallow bowl, plus leaf clumps on the rim.
-  const pos: number[] = [], col: number[] = [];
+  const pos: number[] = [], nor: number[] = [], col: number[] = [];
   const twig = new THREE.Color('#6b5334'), twigDark = new THREE.Color('#4c3a24'), leaf = new THREE.Color('#4f7a31'), leafDark = new THREE.Color('#3a5f27');
   const push = (g: THREE.BufferGeometry, m: THREE.Matrix4, c: THREE.Color) => {
-    const gg = g.index ? g.toNonIndexed() : g.clone(); gg.applyMatrix4(m);
-    const p = gg.getAttribute('position');
-    for (let i = 0; i < p.count; i++) { pos.push(p.getX(i), p.getY(i), p.getZ(i)); col.push(c.r, c.g, c.b); }
+    const gg = g.index ? g.toNonIndexed() : g.clone(); gg.applyMatrix4(m); gg.computeVertexNormals();
+    const p = gg.getAttribute('position'), n = gg.getAttribute('normal');
+    for (let i = 0; i < p.count; i++) { pos.push(p.getX(i), p.getY(i), p.getZ(i)); nor.push(n.getX(i), n.getY(i), n.getZ(i)); col.push(c.r, c.g, c.b); }
     gg.dispose();
   };
-  const cyl = new THREE.CylinderGeometry(0.018, 0.026, 1, 4);
-  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), dir = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+  // A bent twig: a tapering five-sided tube along a curve, shaded round.
+  const SIDES = 5, SPANS = 3;
+  const at = new THREE.Vector3(), along = new THREE.Vector3(), side = new THREE.Vector3(), over = new THREE.Vector3();
+  const bend = (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, thick: number, thin: number, color: THREE.Color) => {
+    const tube: number[][] = [];
+    for (let i = 0; i <= SPANS; i++) {
+      const t = i / SPANS, u = 1 - t, r = thick + (thin - thick) * t;
+      at.set(0, 0, 0).addScaledVector(a, u * u).addScaledVector(b, 2 * u * t).addScaledVector(c, t * t);
+      along.set(0, 0, 0).addScaledVector(a, -u).addScaledVector(b, u - t).addScaledVector(c, t).normalize();
+      side.crossVectors(along, up).normalize(); over.crossVectors(side, along);
+      for (let j = 0; j < SIDES; j++) {
+        const w = j / SIDES * Math.PI * 2, x = Math.cos(w), y = Math.sin(w);
+        const nx = side.x * x + over.x * y, ny = side.y * x + over.y * y, nz = side.z * x + over.z * y;
+        tube.push([at.x + nx * r, at.y + ny * r, at.z + nz * r, nx, ny, nz, 0.78 + 0.34 * ((i * 7 + j * 3) % 5) / 4]);
+      }
+    }
+    const corner = (k: number) => { const v = tube[k]; pos.push(v[0], v[1], v[2]); nor.push(v[3], v[4], v[5]); col.push(color.r * v[6], color.g * v[6], color.b * v[6]); };
+    for (let i = 0; i < SPANS; i++) for (let j = 0; j < SIDES; j++) {
+      const k = i * SIDES + j, l = i * SIDES + (j + 1) % SIDES;
+      corner(k); corner(l); corner(k + SIDES); corner(k + SIDES); corner(l); corner(l + SIDES);
+    }
+  };
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+  const from = new THREE.Vector3(), mid = new THREE.Vector3(), to = new THREE.Vector3();
   let seed = 7;
   const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
-  // Circumferential weave: rings of short twigs at increasing radius and height.
+  // Circumferential weave: rings of short bent twigs at increasing radius and height, each over one and under the next.
   for (let ringI = 0; ringI < 4; ringI++) {
     const r = 0.18 + ringI * 0.16, y = 0.02 + ringI * ringI * 0.035;
     const n = 7 + ringI * 3;
     for (let i = 0; i < n; i++) {
-      const a0 = (i + rnd() * 0.4) / n * Math.PI * 2, a1 = a0 + Math.PI * 2 / n * 1.5;
-      const x0 = Math.sin(a0) * r, z0 = Math.cos(a0) * r, x1 = Math.sin(a1) * r, z1 = Math.cos(a1) * r;
-      p.set((x0 + x1) / 2, y + (rnd() - 0.5) * 0.04, (z0 + z1) / 2);
-      dir.set(x1 - x0, (rnd() - 0.5) * 0.08, z1 - z0);
-      const len = dir.length(); dir.normalize();
-      q.setFromUnitVectors(up, dir); s.set(1, len, 1);
-      m.compose(p, q, s);
-      push(cyl, m, rnd() > 0.5 ? twig : twigDark);
+      const a0 = (i + rnd() * 0.4) / n * Math.PI * 2, wide = Math.PI * 2 / n * (1.5 + rnd() * 0.7), a1 = a0 + wide, am = a0 + wide / 2;
+      const r0 = r * (0.94 + rnd() * 0.12), r1 = r * (0.94 + rnd() * 0.16), rm = r * (1.02 + wide * wide * 0.13);
+      from.set(Math.sin(a0) * r0, y + (rnd() - 0.5) * 0.05, Math.cos(a0) * r0);
+      to.set(Math.sin(a1) * r1, y + (rnd() - 0.4) * 0.09, Math.cos(a1) * r1);
+      mid.set(Math.sin(am) * rm, y + (i % 2 ? 0.035 : -0.02), Math.cos(am) * rm);
+      bend(from, mid, to, 0.007 + rnd() * 0.007, 0.004, rnd() > 0.5 ? twig : twigDark);
     }
   }
-  // Radial bent branches from the centre outward and up (the "bent-over" structure).
+  // Radial branches from the centre, bent outward and up (the "bent-over" structure).
   for (let i = 0; i < 12; i++) {
-    const a = i / 12 * Math.PI * 2 + rnd() * 0.3;
-    p.set(Math.sin(a) * 0.36, 0.08, Math.cos(a) * 0.36);
-    dir.set(Math.sin(a), 0.45 + rnd() * 0.2, Math.cos(a)).normalize();
-    q.setFromUnitVectors(up, dir); s.set(1.2, 0.95, 1.2);
-    m.compose(p, q, s);
-    push(cyl, m, twigDark);
+    const a = i / 12 * Math.PI * 2 + rnd() * 0.3, turn = a + (rnd() - 0.5) * 0.7, reach = 0.72 + rnd() * 0.22;
+    from.set(Math.sin(a) * 0.05, -0.05, Math.cos(a) * 0.05);
+    mid.set(Math.sin(a) * 0.5, -0.02, Math.cos(a) * 0.5);
+    to.set(Math.sin(turn) * reach, 0.22 + rnd() * 0.16, Math.cos(turn) * reach);
+    bend(from, mid, to, 0.013 + rnd() * 0.006, 0.006, twigDark);
   }
-  // Leaf clumps on the rim and lining.
+  // Leaf clumps on the rim and lining. They come last, so a renderer with real foliage can leave them out.
+  const leafStart = pos.length / 3;
   const clump = new THREE.IcosahedronGeometry(0.13, 0);
   for (let i = 0; i < 16; i++) {
     const a = i / 16 * Math.PI * 2 + rnd() * 0.3, r = 0.55 + rnd() * 0.2;
@@ -75,17 +95,18 @@ function nestGeometry(): THREE.BufferGeometry {
     m.compose(p, q, s);
     push(clump, m, leafDark);
   }
-  cyl.dispose(); clump.dispose();
+  clump.dispose();
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  g.computeVertexNormals();
+  g.userData.leafStart = leafStart;
   return g;
 }
 
 export function createNests(parent: THREE.Object3D, ctx: CreatureContext) {
   const geo = nestGeometry();
-  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, flatShading: true });
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95 });
   mat.defines = { MGOGO_CREATURE: '' };
   const mesh = new THREE.InstancedMesh(geo, mat, MAX_NESTS);
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -100,7 +121,7 @@ export function createNests(parent: THREE.Object3D, ctx: CreatureContext) {
   const anchor = new THREE.Vector3();
   const M = new THREE.Matrix4(), P = new THREE.Vector3(), Q = new THREE.Quaternion(), S = new THREE.Vector3(), E = new THREE.Euler();
   const fresh = new THREE.Color('#ffffff'), old = new THREE.Color('#9a7f63'), tint = new THREE.Color();
-  let rebuildAt = -1;
+  let rebuildAt = -Infinity, sinceRebuild = 0;
 
   /** Rendered nest location for a sim nest (crown of its tree, offset toward the nest's side). */
   function spotFor(treeId: number, pos: Vec3, key: number, out: THREE.Vector3): boolean {
@@ -148,8 +169,11 @@ export function createNests(parent: THREE.Object3D, ctx: CreatureContext) {
       }
       if (c.action === 'nest') n.lastUsed = world.time;
     }
-    if (frame.elapsed - rebuildAt < 0.5 && rebuildAt >= 0) return;
-    rebuildAt = frame.elapsed;
+    // By drawn time as well as the scene's clock: that one stands still while the simulation is paused, and the camera
+    // can still fly to other trees. Their nests stayed 1 to 3 m from the sleepers, who are placed every frame.
+    sinceRebuild += dt;
+    if (sinceRebuild < 0.5 && Math.abs(frame.elapsed - rebuildAt) < 0.5) return;
+    rebuildAt = frame.elapsed; sinceRebuild = 0;
     let i = 0;
     for (const n of nests.values()) {
       const age = world.time - n.lastUsed;
@@ -173,7 +197,6 @@ export function createNests(parent: THREE.Object3D, ctx: CreatureContext) {
     mesh.count = i;
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    void dt;
   }
   /**
    * Stage W9 (the nest grows as it is built; a stylization of the few minutes a nest takes [H, the simulation's

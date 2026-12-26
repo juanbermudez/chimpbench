@@ -243,16 +243,27 @@ export function shadowRings(kind: CulledKind, culler: Culler, proxy: THREE.Buffe
   }};
 }
 
-/** An arching fern frond along +z with UVs in atlas cell 2 (rachis along v). */
-function frondGeometry(): THREE.BufferGeometry {
-  const seg = 7; const positions: number[] = []; const uvs: number[] = []; const index: number[] = [];
-  for (let i = 0; i <= seg; i++) {
-    const t = i / seg;
-    const y = Math.sin(t * Math.PI * 0.75) * 0.42 - t * t * 0.12;
-    const w = 0.24 * (0.4 + Math.sin(t * Math.PI) * 0.7);
-    positions.push(-w, y + w * 0.25, t, w, y + w * 0.25, t);
-    uvs.push(0.0, t * 0.5, 0.5, t * 0.5);
-    if (i > 0) { const k = i * 2; index.push(k - 2, k - 1, k, k - 1, k + 1, k); }
+/** Each section gives the rachis x, height, reach and half-width. The two wings twist around atlas cell 2's midline. */
+function frondGeometry(form: 'arching' | 'upright'): THREE.BufferGeometry {
+  const sections = form === 'arching' ? [
+    [0, -0.07, 0, 0.055], [0, 0.24, 0.16, 0.19], [0, 0.47, 0.39, 0.26],
+    [0.02, 0.53, 0.61, 0.225], [0.075, 0.44, 0.83, 0.17], [0.09, 0.18, 1, 0.075],
+  ] : [
+    [0, -0.07, 0, 0.04], [0.01, 0.3, 0.1, 0.145], [0.02, 0.55, 0.25, 0.19],
+    [0, 0.68, 0.46, 0.17], [-0.08, 0.66, 0.68, 0.115], [-0.15, 0.46, 0.79, 0.05],
+  ];
+  const positions: number[] = [], uvs: number[] = [], index: number[] = [];
+  for (const [i, [x, y, z, width]] of sections.entries()) {
+    const t = i / (sections.length - 1);
+    for (let side = -1; side <= 1; side++) {
+      const fold = t * width * (0.65 + side * (0.5 - t));
+      positions.push(x + side * width, side ? y - fold : y, z);
+      uvs.push((side + 1) * 0.25, t * 0.5);
+      if (i && side < 1) {
+        const k = i * 3 + side + 1;
+        index.push(k - 3, k, k - 2, k - 2, k, k + 1);
+      }
+    }
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -293,7 +304,39 @@ function herbGeometry(): THREE.BufferGeometry {
   return merged;
 }
 
-/** Buttress fin: concave profile, outward along +x, thin along z, gently sinuous. */
+/** The swept bole carries the tall flare. Its low roots bend out along +X, then taper back into the soil.
+ * Each section gives distance, crest height, lateral bend and half-width. V follows the grain. */
+function rootToeGeometry(proxy = false): THREE.BufferGeometry {
+  const sections = [
+    [0, 1, -0.005, 0.27], [0.21, 0.91, 0.009, 0.245], [0.4, 0.81, 0.026, 0.22],
+    [0.54, 0.77, 0.012, 0.19], [0.67, 0.72, -0.027, 0.17], [0.83, 0.56, -0.04, 0.105],
+    [0.93, 0.35, -0.02, 0.055], [1, -2, 0, 0.018],
+  ];
+  const positions: number[] = [], uvs: number[] = [], indices: number[] = [];
+  const profile = proxy ? [-0.86, 0, 0.86] : [-1, -0.86, 0, 0.86, 1];
+  const stride = profile.length;
+  for (let i = 0; i < sections.length; i += proxy ? 2 : 1) {
+    const [x, height, bend, width] = sections[i];
+    // Broad shoulders give feet a walkable slope. Carry the skirt below steep banks even at the toe shear limit.
+    const shoulder = Math.min(0.45, height);
+    const skirt = -0.5 - 1.5 * x;
+    for (const [j, side] of profile.entries()) {
+      const y = Math.abs(side) === 1 ? skirt : side === 0 ? height : shoulder;
+      const k = positions.length / 3;
+      positions.push(x, y, bend + side * width);
+      uvs.push(0.5 + side * 0.32, x);
+      if (i && j) indices.push(k - stride - 1, k - stride, k - 1, k - stride, k, k - 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setIndex(indices);
+  g.computeVertexNormals();
+  return g;
+}
+
+/** Full-height fin for the straight, unswept trunk. */
 function buttressGeometry(segments = 6): THREE.BufferGeometry {
   const shape = new THREE.Shape();
   shape.moveTo(0, 0); shape.lineTo(0, 1); shape.quadraticCurveTo(0.12, 0.2, 1, 0); shape.lineTo(0, 0);
@@ -318,6 +361,12 @@ export function fruitGeometry(): THREE.BufferGeometry {
     ico.deleteAttribute('normal'); ico.deleteAttribute('uv');
     const g = mergeVertices(ico);
     ico.dispose();
+    const p = g.attributes.position;
+    const peel = new THREE.Float32BufferAttribute(new Float32Array(p.count * 3), 3);
+    for (let vertex = 0; vertex < p.count; vertex++) {
+      peel.setXYZ(vertex, p.getX(vertex) / r, p.getY(vertex) / r, p.getZ(vertex) / r);
+    }
+    g.setAttribute('aFruitSurface', peel);
     // Elongate along y, then turn each fruit differently so the facets and long axes do not line up.
     g.scale(1 / Math.sqrt(long), long, 1 / Math.sqrt(long));
     g.rotateX(0.7 * i + 0.3).rotateZ(1.3 * i - 0.4);
@@ -344,7 +393,7 @@ export interface FeedSource {
 }
 
 interface Limb { lobeRadius?: number; a: THREE.Vector3; b: THREE.Vector3; r: number; endRadius?: number }
-export interface RootFin { angle: number; amplitude: number; height: number }
+export interface RootFin { angle: number; amplitude: number; height: number; rib?: number }
 interface BoleSurface { heights: number[]; radii: Float32Array; sides: number }
 interface Bole {
   x: number; z: number; g: number; lx: number; lz: number; midY: number; topY: number; girth: number;
@@ -358,6 +407,8 @@ export function woodRadius(r: number, t: number, endRadius?: number, fins?: read
   if (fins) for (let i = 0; i < fins.length; i++) {
     const f = fins[i], d = Math.max(0,Math.cos(angle-f.angle));
     radius += f.amplitude*Math.exp(-Math.max(0,h)/f.height)*d**8;
+    // The narrow ridge runs up the exposed face of a plank root. Keep the buried skirt and upper bole intact.
+    if (f.rib && h >= 0 && h < 2.4) radius += f.rib * (1 - h / 2.4) ** 2 * d ** 24;
   }
   return radius;
 }
@@ -383,7 +434,13 @@ function boleAt(t: Bole, y: number, angle: number, out: THREE.Vector4) {
   const upper = y >= t.midY;
   const a = upper ? t.midY : t.g-0.5, b = upper ? t.topY : t.midY;
   const u = THREE.MathUtils.clamp((y-a)/(b-a),0,1);
-  const k = upper ? 0.45+0.55*u : 0.45*u;
+  let k = upper ? 0.45+0.55*u : 0.45*u;
+  if (t.surface && y < t.g) {
+    // On a slope the bottom ring sits deeper than the nominal half metre. Follow the drawn edge to the ground ring.
+    const bottom = t.surface.heights[0];
+    const groundLean = 0.45 * (t.g - a) / (b - a);
+    k = groundLean * THREE.MathUtils.clamp((y - bottom) / (t.g - bottom), 0, 1);
+  }
   const r = t.girth*(upper ? 0.7 : 1);
   const radius = t.surface ? surfaceRadius(t.surface,y,angle) : woodRadius(r,u,0.7*r,t.fins,y-t.g,angle);
   return out.set(t.x+t.lx*k,y,t.z+t.lz*k,radius);
@@ -813,12 +870,12 @@ export function vegetationFromTextures(seed: number, uniforms: SharedUniforms, o
   trunkGeometry.translate(0, 0.5, 0);
   const limbGeometry = owner.own(new THREE.CylinderGeometry(0.55, 1, 1, 8, 1, true));
   limbGeometry.translate(0, 0.5, 0);
-  const finGeometry = owner.own(buttressGeometry());
+  const finGeometry = owner.own(rootToeGeometry());
   const twigGeometry = owner.own(new THREE.CylinderGeometry(TWIG_TIP, 1, 1, 6, 1, true));
   twigGeometry.translate(0, 0.5, 0);
   const crownGeometries = [owner.own(clumpGeometry(0, seed + 1)), owner.own(clumpGeometry(1, seed + 2, 5, shootHull(atlas)))];
   const shrubGeometry = owner.own(clumpGeometry(1, seed + 5, 4));
-  const frond = owner.own(frondGeometry());
+  const frond = owner.own(frondGeometry('arching'));
   const herb = owner.own(herbGeometry());
   const fruitGeo = owner.own(fruitGeometry());
   const litterGeo = owner.own(litterQuad());
@@ -845,7 +902,7 @@ function createNearField(kit: VegetationKit, random: () => number, owner: Owner)
   // Near-field understory: a camera-following tile of herbs and fern clumps for perspective views only.
   const meshes: THREE.InstancedMesh[] = [];
   for (const [geometry, count, scaleMin, scaleMax] of [[kit.herb, 5200, 0.25, 0.75], [kit.frond, 4200, 0.35, 0.8]] as const) {
-    const geo = owner.own(geometry.clone());
+    const geo = owner.own(geometry === kit.frond ? frondGeometry('upright') : geometry.clone());
     const seeds = new Float32Array(count * 4);
     const mesh = new THREE.InstancedMesh(geo, kit.nearMaterial, count);
     for (let i = 0; i < count; i++) {
@@ -1143,6 +1200,9 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
     // Buttresses: large figs and Pterygota flare into plank roots chimps drum on.
     if (flared) {
       const fins_ = 3 + Math.floor(rand() * 3 + arch.buttress * 2);
+      // Promote three to five existing fig roots. Shorter roots on the smaller figs carry correspondingly less wood.
+      const ribs = simTree && /ficus/i.test(simTree.species) ? Math.max(3, fins_ - 2) : 0;
+      const phase = Math.floor(placeHash(x, z, 83) * fins_);
       color.setHSL(0.08, 0.12, 0.62 + rand() * 0.18);
       const start = fins.length;
       let reachSum = 0, tallMax = 0;
@@ -1150,7 +1210,11 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
         const a = i / fins_ * Math.PI * 2 + rand() * 0.6;
         const reach = girth * (2.2 + rand() * 2.4) * arch.buttress + 0.4;
         const tall = girth * (2.4 + rand() * 3) * arch.buttress + 0.6;
-        if (sweepWood) bole.fins.push({ angle: a, amplitude: Math.min(girth*0.48,reach*0.13), height: Math.min(0.65,tall*0.22) });
+        if (sweepWood) {
+          const main = (i * ribs + phase) % fins_ < ribs;
+          bole.fins.push({ angle: a, amplitude: Math.min(girth * 0.48, reach * 0.13), height: Math.min(0.65, tall * 0.22),
+            rib: main ? reach * 0.19 : 0 });
+        }
         const bx = x + Math.cos(a) * girth * 0.55, bz = z + Math.sin(a) * girth * 0.55;
         dummy.position.set(bx, g - 0.25, bz);
         dummy.rotation.set(0, -a, 0);
@@ -1221,14 +1285,23 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
           fruitColors.push(fruitColor.clone().multiplyScalar(0.85 + rand() * 0.3));
         }
       }
-      if (arch.cauliflory) for (let k = 0; k < 6; k++) {
-        const a = rand() * Math.PI * 2, y = g + 1.2 + rand() * (trunkTop.y - g) * 0.7;
-        dummy.position.set(x + Math.cos(a) * (girth * 0.95 + 0.05), y, z + Math.sin(a) * (girth * 0.95 + 0.05));
-        dummy.rotation.set(rand() * 3, rand() * 3, rand() * 3);
-        dummy.scale.setScalar(0.9 + rand() * 0.4);
-        dummy.updateMatrix();
-        fruitSlots.push({ m: dummy.matrix.clone(), obj: treeObj });
-        fruitColors.push(fruitColor.clone());
+      if (arch.cauliflory) {
+        const bark = new THREE.Vector4();
+        for (let k = 0; k < 6; k++) {
+          const a = rand() * Math.PI * 2, y = g + 1.2 + rand() * (trunkTop.y - g) * 0.7;
+          // Attach the central fruit to the same leaning, tapered surface
+          // that the climbing hands use. The cluster's centre fruit is
+          // about 4 cm in radius at perspective scale.
+          boleAt(bole, y, a, bark);
+          const radius = bark.w + 0.018;
+          dummy.position.set(bark.x + Math.cos(a) * radius, y, bark.z + Math.sin(a) * radius);
+          dummy.rotation.set(rand() * 3, rand() * 3, rand() * 3);
+          dummy.scale.setScalar(0.9 + rand() * 0.4);
+          dummy.updateMatrix();
+          // In the fruit draw the flagged object follows the trunk's cutaway.
+          fruitSlots.push({ m: dummy.matrix.clone(), obj: treeObj + LIMB_FLAG });
+          fruitColors.push(fruitColor.clone());
+        }
       }
       // Shuffle within the tree so partial crops spread across the crown instead of filling one lobe.
       for (let i = fruitSlots.length - 1; i > start; i--) {
@@ -1497,7 +1570,8 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   const trunkMesh = yield* instanced(trunkGeometry, barkMaterial, trunks, 'trunks', true, false, false);
   const limbMesh = yield* instanced(limbGeometry, barkMaterial, limbs, 'limbs', true, false, false);
   const twigMesh = yield* instanced(kit.twigGeometry, barkMaterial, twigs, 'twigs', true, false, false);
-  const finMesh = yield* instanced(finGeometry, barkMaterial, fins, 'buttresses', true, false, false);
+  const finMesh = yield* instanced(sweepWood ? finGeometry : owner.own(buttressGeometry()), barkMaterial, fins, 'buttresses', true, false, false);
+  if (sweepWood && terrain.addRootSupports) yield* terrain.addRootSupports(finMesh);
   if (field) yield;
   const crownMeshes: THREE.InstancedMesh[] = [];
   for (let i = 0; i < crowns.length; i++) {
@@ -1579,7 +1653,7 @@ export function* vegetationSteps(world: World, terrain: Terrain, uniforms: Share
   if (field) yield;
   register(yield* culler.addSteps(twigMesh, { pad: 1 }), () => woodProxy(4,TWIG_TIP));
   if (field) yield;
-  register(yield* culler.addSteps(finMesh, { pad: 0.3 }), () => buttressGeometry(2));
+  register(yield* culler.addSteps(finMesh, { pad: 0.3 }), () => sweepWood ? rootToeGeometry(true) : buttressGeometry(2));
   if (field) yield;
   for (const [cell,mesh] of crownMeshes.entries()) {
     const kind = yield* culler.addSteps(mesh, { pad: 1.56 });

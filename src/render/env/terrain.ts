@@ -37,9 +37,12 @@ export const POOL_BANK_M = 3;
 export interface TrailSegment { ax: number; az: number; bx: number; bz: number; width: number; seed: number }
 
 export interface Terrain extends GroundQueries {
+  plantedHeight(x: number, z: number): number;
   rainAtlas?: THREE.DataTexture;
   waterSlopes?: THREE.DataTexture;
   surfaceAt?(x: number, z: number, out: THREE.Vector3): boolean;
+  /** Index the window's exposed wood before the culler compacts its instance and object buffers. */
+  addRootSupports?(roots: THREE.InstancedMesh): Generator<void>;
   /** Raw terrain height (river bed included). */
   height(x: number, z: number): number;
   /** Walkable height: wading depth is capped so animals never sink into the stream. */
@@ -1183,6 +1186,8 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
 
   const surfaceAt = groundSurface(groundGeometry.getAttribute('position'), field ? FIELD_GROUND_HALF : HEIGHT_HALF, ox, oz);
   const sample = new THREE.Vector3();
+  const planted: ContactSurface = { y: 0, solidY: 0, nx: 0, ny: 1, nz: 0, kind: 0, objectId: -1, waterY: -Infinity };
+  const plantedHeight = (x: number, z: number) => contactSurface(x, z, planted) ? planted.y : walkable(x, z);
   function contactSurface(x: number, z: number, out: ContactSurface): boolean {
     if (!surfaceAt(x, z, sample)) {
       out.y = out.solidY = out.nx = out.nz = out.kind = 0;
@@ -1228,13 +1233,14 @@ export function* terrainSteps(world: World, uniforms: SharedUniforms, owner: Own
   const puddle: ContactSurface = { y: 0, solidY: 0, waterY: -Infinity, nx: 0, ny: 1, nz: 0, kind: 0, objectId: -1 };
   return {
     rainAtlas: kit.rainAtlas, waterSlopes: kit.waterSlopes, surfaceAt, contactSurface,
+    addRootSupports: roots => supports.add(roots, 3),
     puddleDepth(x, z) {
       if (!uniforms.uWet.value || !contactSurface(x, z, puddle) || puddle.kind || puddle.waterY > -Infinity) return 0;
       const dip = (height(x-1,z) + height(x+1,z) + height(x,z-1) + height(x,z+1)) * 0.25 - puddle.y;
       return 0.025 * uniforms.uWet.value * THREE.MathUtils.smoothstep(dip, 0.02, 0.1) *
         (1 - THREE.MathUtils.smoothstep(1 - puddle.ny, 0.05, 0.15));
     },
-    height, walkable, riverDistance, fordStones, fordArc: crossings.filter(c => c.kind === 'ford').map(c => c.arc),
+    height, walkable, plantedHeight, riverDistance, fordStones, fordArc: crossings.filter(c => c.kind === 'ford').map(c => c.arc),
     pools, poolDistance,
     waterEdge(x, z, out, into) {
       // Stage W14: a pool's edge, toward where (x, z) is from its centre (a drinker the simulation puts inside the pool

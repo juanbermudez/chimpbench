@@ -1,0 +1,70 @@
+{
+  "schema": "chimpbench-adult/v1",
+  "reference": {
+    "id": "chimp/adult-male/lod3",
+    "sha256": "6db6770a1d6838ea25b9b78127314de9c5b8df6882284c8fe1ce602d20f78936",
+    "recoveredAt": "0a153256f3ae66259ef7d4caa66a26d85eded123",
+    "generator": "scripts/assets/build-chimps.ts",
+    "rigHash": "20f719554128146ad2edf2c54dd58d3fadf19b939be5bcc6940099c5c1402815",
+    "bodyBindSizeM": [0.831061, 1.224818, 0.303111]
+  },
+  "coordinates": "right-handed, metres, +X animal left, +Y up, +Z forward",
+  "parts": {
+    "body": {
+      "weightedBones": ["hips", "chest", "scapL", "scapR", "fingL2", "fingR2", "toeL", "toeR"],
+      "review": "Keep the sloping back, long forearms and separate digits. Check both shoulder blades during the forward reach."
+    },
+    "face": {
+      "weightedBones": ["head", "jaw"],
+      "review": "Keep the projected muzzle and low brow. Preserve bare skin at the sockets and lip seam. Inspect the upper lid in profile."
+    },
+    "eye-pair": {
+      "weightedBones": ["head"],
+      "review": "Seat both corneas under the lids. Check the tear line at half blink and look for iris leaks at full closure."
+    },
+    "oral": {
+      "weightedBones": ["head", "jaw"],
+      "review": "Keep the upper teeth fixed to the head. Check the lower teeth, tongue and dark mouth cavity as the jaw opens."
+    },
+    "groom": {
+      "weightedBones": ["head", "chest", "scapL", "scapR"],
+      "review": "Keep card roots on the coat through shoulder rotation. Break up the crown and cheek outline without veiling the eye."
+    }
+  },
+  "sockets": {
+    "eyeL": { "bone": "head", "bindM": [0.0265, 1.1575, 0.1115] },
+    "eyeR": { "bone": "head", "bindM": [-0.0265, 1.1575, 0.1115] },
+    "earL": { "bone": "earL", "bindM": [0.082, 1.146, 0.03] },
+    "earR": { "bone": "earR", "bindM": [-0.082, 1.146, 0.03] },
+    "jawJoint": { "bone": "jaw", "bindM": [0, 1.128, 0.05] },
+    "lipMidU": { "bone": "lipU", "bindM": [0, 1.0915, 0.155422] },
+    "lipMidL": { "bone": "lipL", "bindM": [0, 1.0895, 0.155473] },
+    "knuckleL": { "bone": "fingL", "bindM": [0.379647, 0.335052, -0.016749] },
+    "knuckleR": { "bone": "fingR", "bindM": [-0.379647, 0.335052, -0.016749] },
+    "toeTipL": { "bone": "toeL", "bindM": [0.094, 0.026, 0.157155] },
+    "toeTipR": { "bone": "toeR", "bindM": [-0.094, 0.026, 0.157155] }
+  },
+  "reviewLimitsM": {
+    "maxBindSizeChange": 0.01,
+    "minLidDrop": 0.002,
+    "maxProbeGap": 0.001,
+    "maxProbeDrift": 0.001,
+    "maxMeshDrift": 0.003,
+    "maxMeshGap": 0.008,
+    "minSwingClearance": 0.015
+  },
+  "seed": 0.3,
+  "poses": {
+    "portrait": { "seconds": 0, "review": "Freeze the head. Step the eyelids through open, half, closed and open again." },
+    "stand": { "seconds": 0, "review": "Check wrist height and weight on both knuckles and both soles." },
+    "walk": { "speedU": 0.8, "limbPhase": 0.6, "review": "Step through each plant, then play two strides. Check shoulder roll, toe clearance and a quiet head across the loop." },
+    "groom": { "seconds": 0.5, "review": "Watch the elbow clear the ribs and the fingers curl in the unpaired reach." },
+    "pantHoot": { "seconds": 1, "review": "Follow the lifted chin into the call. Check lip seal on recovery and the throat against the chest." }
+  },
+  "handoff": {
+    "reference": "Capture the same adult front and side using Character Studio’s Neutral light. Keep scale, phase and lighting fixed. Add a face crop at the same head pitch.",
+    "model": "Return editable source and a self-contained LOD 3 GLB. Keep all five named meshes on one skin. Preserve the quantized bind, four influences, UV charts, blink deltas and groom root UVs.",
+    "motion": "Use the listed runtime clips. Save the inputs with the captures. Compare the worst frame with the reference, adjust one control and repeat that frame.",
+    "finish": "Toggle the silhouette groom in both views. Inspect card edges and root slip in motion. Repeat in field light and record any change in eye highlights, skin roughness and coat breakup."
+  }
+}

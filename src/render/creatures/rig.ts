@@ -108,8 +108,13 @@ export const LIMBS: LimbDef[] = [
 const LIMB_OF_UPPER = new Int8Array(BONE_COUNT).fill(-1);
 LIMBS.forEach((limb, i) => { LIMB_OF_UPPER[limb.upper] = i; });
 
-export interface Pose { v: Float32Array; propR: number; propL: number; propMouth: number; }
-export function createPose(): Pose { return { v: new Float32Array(POSE_SIZE), propR: 0, propL: 0, propMouth: 0 }; }
+// Body-space bend directions, mirrored about X for the right limbs. Clips without
+// these use the parent-relative poles in LIMBS, including on a trunk or branch.
+type Pole = readonly [number, number, number];
+/** `elbowR`: the right elbow's own direction (its x is mirrored like the left's), for arms that do different things. */
+interface LimbPoles { readonly elbow: Pole; readonly knee: Pole; readonly elbowR?: Pole }
+export interface Pose { v: Float32Array; poles: LimbPoles | null; propR: number; propL: number; propMouth: number; }
+export function createPose(): Pose { return { v: new Float32Array(POSE_SIZE), poles: null, propR: 0, propL: 0, propMouth: 0 }; }
 
 /** Blend b into a (a = lerp(a, b, t)); IK targets blend weighted by their IK weights. */
 export function blendPose(out: Pose, a: Pose, b: Pose, t: number) {
@@ -125,9 +130,10 @@ export function blendPose(out: Pose, a: Pose, b: Pose, t: number) {
   }
   for (let i = PI.contact; i < POSE_SIZE; i++) ov[i] = av[i] * s + bv[i] * t;
   const dom = t < 0.5 ? a : b;
+  out.poles = dom.poles;
   out.propR = dom.propR; out.propL = dom.propL; out.propMouth = dom.propMouth;
 }
-export function copyPose(out: Pose, a: Pose) { out.v.set(a.v); out.propR = a.propR; out.propL = a.propL; out.propMouth = a.propMouth; }
+export function copyPose(out: Pose, a: Pose) { out.v.set(a.v); out.poles = a.poles; out.propR = a.propR; out.propL = a.propL; out.propMouth = a.propMouth; }
 
 // ---------------------------------------------------------------------------
 // Morphology: body size and per-bone geometry scale from age, sex and seeds
@@ -349,7 +355,7 @@ export interface FKState {
 export function createFK(): FKState { return { localQ: new Float32Array(BONE_COUNT * 4), q: new Float32Array(BONE_COUNT * 4), p: new Float32Array(BONE_COUNT * 3), solves: new Uint32Array(3) }; }
 
 /**
- * Optional temporal bend-plane continuity for a caller's changing posture; ordinary IK stays stateless.
+ * Keep the bend plane continuous through calls and changes of support. Ordinary IK stays stateless.
  * `limbs` has a bit per limb whose bend plane was rate-limited in its latest solve; `limited` is whether any bit is set.
  */
 export interface BendHint { axes: Float32Array; dt: number; limited: boolean; limbs: number; }
@@ -447,6 +453,50 @@ export function solveLimbs(pose: Pose, m: Morph, fk: FKState, mask: number, bend
   if (bend) bend.limited = bend.limbs !== 0;
 }
 
+/** What moveLimb is asked for: where the wrist or ankle goes in body space, and how far the elbow or knee turns about the line to it (rad). */
+export const MOVE = new Float64Array(4);
+/**
+ * Moves the end of a solved limb to MOVE[0..2] and turns its bend about that line by MOVE[3], keeping the side it bends
+ * to and the way the hand or foot points. It starts from the skeleton, not the pose, so a limb set by IK and one set by
+ * angles alone move alike; the pose keeps its own values.
+ */
+export function moveLimb(pose: Pose, m: Morph, fk: FKState, limb: number) {
+  const { q, p, localQ: lq } = fk, def = LIMBS[limb], u = def.upper, l = def.lower, e = def.end, par = PARENT[u];
+  const rx = p[u * 3], ry = p[u * 3 + 1], rz = p[u * 3 + 2];
+  let ux = p[l * 3] - rx, uy = p[l * 3 + 1] - ry, uz = p[l * 3 + 2] - rz, wx = p[e * 3] - p[l * 3], wy = p[e * 3 + 1] - p[l * 3 + 1], wz = p[e * 3 + 2] - p[l * 3 + 2];
+  const L1 = Math.sqrt(ux * ux + uy * uy + uz * uz) || 1e-6, L2 = Math.sqrt(wx * wx + wy * wy + wz * wz) || 1e-6;
+  let cx = ux + wx, cy = uy + wy, cz = uz + wz;
+  const c = Math.sqrt(cx * cx + cy * cy + cz * cz) || 1e-6;
+  cx /= c; cy /= c; cz /= c; ux /= L1; uy /= L1; uz /= L1; wx /= L2; wy /= L2; wz /= L2;
+  // In the plane of the bend, square to the line from root to end, toward the elbow or knee.
+  const along = ux * cx + uy * cy + uz * cz;
+  let tx = ux - cx * along, ty = uy - cy * along, tz = uz - cz * along;
+  const t = Math.sqrt(tx * tx + ty * ty + tz * tz);
+  if (t < 1e-4) return;   // (a straight limb has no bend to turn)
+  tx /= t; ty /= t; tz /= t;
+  let dx = MOVE[0] - rx, dy = MOVE[1] - ry, dz = MOVE[2] - rz;
+  const dl = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1e-6, d = Math.max(Math.abs(L1 - L2) + 1e-3, Math.min((L1 + L2) * 0.998, dl));
+  dx /= dl; dy /= dl; dz /= dl;
+  const cosA = Math.max(-1, Math.min(1, (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d))), sinA = Math.sqrt(1 - cosA * cosA);
+  const vx = cx * cosA + tx * sinA, vy = cy * cosA + ty * sinA, vz = cz * cosA + tz * sinA;
+  // The line to the new place, then the turn about it, into T16[0..3].
+  SN[0] = cx; SN[1] = cy; SN[2] = cz; SN[3] = dx; SN[4] = dy; SN[5] = dz;
+  fromToN(TQ, 0);
+  const half = MOVE[3] * 0.5, sh = Math.sin(half);
+  TQ[4] = dx * sh; TQ[5] = dy * sh; TQ[6] = dz * sh; TQ[7] = Math.cos(half);
+  qmul(T16, 0, TQ, 4, TQ, 0);
+  SN[0] = ux; SN[1] = uy; SN[2] = uz; SN[3] = vx; SN[4] = vy; SN[5] = vz;
+  fromToN(TQ, 0); qmul(TQ, 4, T16, 0, TQ, 0); qmul(T16, 4, TQ, 4, q, u * 4);
+  SN[0] = wx; SN[1] = wy; SN[2] = wz; SN[3] = (cx * d - vx * L1) / L2; SN[4] = (cy * d - vy * L1) / L2; SN[5] = (cz * d - vz * L1) / L2;
+  fromToN(TQ, 0); qmul(TQ, 4, T16, 0, TQ, 0); qmul(T16, 8, TQ, 4, q, l * 4);
+  for (let k = 0; k < 4; k++) T16[12 + k] = q[e * 4 + k];
+  qconjMul(lq, u * 4, q, par * 4, T16, 4);
+  qconjMul(lq, l * 4, T16, 4, T16, 8);
+  qconjMul(lq, e * 4, T16, 8, T16, 12);
+  const chain = LIMB_CHAIN[limb];
+  for (let k = 0; k < chain.length; k++) link(pose.v, m, fk, chain[k]);
+}
+
 // The trunk and both girdles, parents first.
 const TRUNK = Int8Array.of(B.spine, B.chest, B.clavL, B.clavR, B.scapL, B.scapR);
 const GIRDLE = Int8Array.of(B.uarmL, B.uarmR, B.thighL, B.thighR);
@@ -542,9 +592,13 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limbIndex: number, bend: B
   const dClamped = Math.max(Math.abs(L1 - L2) + 1e-3, Math.min(L1 + L2 - 1e-3, d));
   dx /= d; dy /= d; dz /= d; d = dClamped;
   // Flex axis h = pole × dir: rotating about h moves the distal bone away from the pole.
-  // Pole rides with the chain's parent (hips / clavicle) so lying or climbing bodies keep sensible knees and elbows.
-  SN[0] = limb.pole[0]; SN[1] = limb.pole[1]; SN[2] = limb.pole[2];
-  rotN(TV, 9, q, par * 4);
+  if (pose.poles) {
+    const pole = limbIndex > 1 ? pose.poles.knee : limbIndex === 1 && pose.poles.elbowR || pose.poles.elbow;
+    TV[9] = limbIndex % 2 ? -pole[0] : pole[0]; TV[10] = pole[1]; TV[11] = pole[2];
+  } else {
+    SN[0] = limb.pole[0]; SN[1] = limb.pole[1]; SN[2] = limb.pole[2];
+    rotN(TV, 9, q, par * 4);
+  }
   const px = TV[9], py = TV[10], pz = TV[11];
   let hx = py * dz - pz * dy, hy = pz * dx - px * dz, hz = px * dy - py * dx;
   let hl = Math.sqrt(hx * hx + hy * hy + hz * hz);
@@ -559,7 +613,7 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limbIndex: number, bend: B
     if (n > 1e-5) {
       bx /= n; by /= n; bz /= n;
       const cross = dx * (by * hz - bz * hy) + dy * (bz * hx - bx * hz) + dz * (bx * hy - by * hx);
-      // Drawing assumption: a call bend plane turns at most 4 rad/s, including posture entry and exit.
+      // Limit the bend plane to 4 rad/s through posture changes.
       const angle = Math.atan2(cross, bx * hx + by * hy + bz * hz), max = 4 * bend.dt;
       if (poleSingular) {
         hx = bx; hy = by; hz = bz; bend.limited = true; bend.limbs |= 1 << limbIndex;
@@ -693,8 +747,8 @@ export const PARAM_TEXEL = BONE_COUNT * 4;
  * and foot pigment, the young iris, the upper lid's droop, upper teeth cover; P6 belly, flank, breath, groomer slot + 1
  * (0 if none); P7 the world-space comb stroke scaled by contact pressure and the supporting palm's pressure, only read
  * while linked. P8..P13 are new in ABI 2 and 0 until their writers land: P8 body-space acceleration and infant rock,
- * P9 local wind and speed slip, P10 wet, mud, dust, P11 per-eye gaze, P12 pupils and tear film, P13 iris tone, sclera,
- * elder, family. A shader term that reads one of them must be exactly neutral at 0. F0..F6 hold the FACS_COUNT
+ * P9 local wind and speed slip, P10 wet, mud, dust, P11..P13 the animal's own face (face.ts FACE), written by a front
+ * end that draws the coat. A shader term that reads one of them must be exactly neutral at 0. F0..F6 hold the FACS_COUNT
  * expression weights, four to a texel. ENV0..ENV6 belong to the environment and are kept at 0 here.
  */
 export const ROW = {

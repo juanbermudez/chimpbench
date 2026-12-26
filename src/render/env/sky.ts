@@ -400,6 +400,8 @@ function trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene, rig: Sk
   return control;
 }
 
+export type BounceTint = (sky: THREE.Color, canopy: THREE.Vector4, daylight: number, dt: number) => void;
+
 export interface SkyRig {
   readonly diagnostics: ReturnType<typeof diagnostics>;
   trackShadows(renderer: THREE.WebGLRenderer, scene: THREE.Scene): ReturnType<typeof trackShadows>;
@@ -416,7 +418,7 @@ export interface SkyRig {
   keySource: 'sun' | 'moon';
   sky: Sky; key: THREE.DirectionalLight; envTexture: THREE.Texture | null; hemi: THREE.HemisphereLight; flash: THREE.DirectionalLight;
   fog: THREE.Fog; exposure: number; fogColor: THREE.Color; keyIntensity: number; twilight: number;
-  update(frame: EnvFrame, renderer: THREE.WebGLRenderer | null, scene: THREE.Scene, perspective: boolean): void;
+  update(frame: EnvFrame, renderer: THREE.WebGLRenderer | null, scene: THREE.Scene, perspective: boolean, tint?: BounceTint): void;
   followShadow(target: THREE.Vector3, extent: number): void;
   followShadowFitted(camera: THREE.Camera, target: THREE.Vector3, maxSlice: number, groundYAt?: (x: number, z: number) => number): void;
   /** Extrusion cap (m) for followShadowFitted. Diagnostic knob for low-sun caster-reach checks. */
@@ -543,7 +545,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
   const slot = (uniforms as { uCanopyBounce?: { value: THREE.Vector4 } }).uCanopyBounce;
   const canopyBounce = slot?.value ?? new THREE.Vector4(0, 0, 0, 0);
   const bounceY = 0.2126 * 0.76 + 0.7152 * 1.12 + 0.0722 * 0.54;
-  canopyBounce.set(0.76 / bounceY, 1.12 / bounceY, 0.54 / bounceY, 0);
+  const baseBounce = new THREE.Vector4(0.76 / bounceY, 1.12 / bounceY, 0.54 / bounceY, 0);
+  canopyBounce.copy(baseBounce);
   const sky = new Sky();
   sky.scale.setScalar(9000);
   sky.frustumCulled = false;
@@ -700,13 +703,15 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
     terrain: uniforms, canopyBounce, sunColor, sunIntensity: 0, wetDay: 0,
     shadowVis: 1, shadowTarget: 1, shadowFrozenOK: false, keySource: 'sun',
     sky, key, hemi, flash, fog, exposure: 1, fogColor, keyIntensity: 3, envTexture: null, twilight: 0,
-    update(frame, renderer, scene, perspective) {
+    update(frame, renderer, scene, perspective, tint) {
       const env = frame.env;
       const altDeg = THREE.MathUtils.radToDeg(env.sunAltitude);
       const cloud = env.cloud, rain = env.rain;
-      const dayGate = perspective ? env.daylight * (1 - env.night) : 0;
+      const daylight = env.daylight * (1 - env.night);
+      const dayGate = perspective ? daylight : 0;
       const wetDay = dayGate * THREE.MathUtils.smoothstep(rain, 0.25, 0.8) * THREE.MathUtils.smoothstep(cloud, 0.65, 0.95);
       rig.wetDay = wetDay;
+      canopyBounce.copy(baseBounce);
       canopyBounce.w = dayGate * (0.045 + 0.035 * wetDay);
       // Sky model parameters: humid tropical haze even when clear.
       skyU.turbidity.value = 3.2 + cloud * 6 + rain * 4;
@@ -805,6 +810,8 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       const twilight = THREE.MathUtils.smoothstep(altDeg, -11, -2) * (1 - THREE.MathUtils.smoothstep(altDeg, -2, 7));
       const golden = THREE.MathUtils.smoothstep(altDeg, -3, 1) * (1 - THREE.MathUtils.smoothstep(altDeg, 4, 16)) * (1 - cloud * 0.6);
       hemi.color.lerp(tmpA.setHex(0xd9a07a), golden * 0.35);
+      const dt = Number.isFinite(frame.dt) ? Math.max(0, frame.dt) : 1 / 60;
+      tint?.(hemi.color, canopyBounce, daylight, dt);
       const skyLight = THREE.MathUtils.lerp((0.45 + env.moonLight * 0.35) * (perspective ? 1.6 : 1), 0.75, skyLum) * (1 + overcast * 0.6) * (1 + twilight * 0.9) * (1 + 0.08 * wetDay);
       hemi.intensity = skyLight + flashLevel * 2.5;
       // Use the actual key and fill in both projections. A source change always releases a frozen map.
@@ -815,7 +822,6 @@ export function createSky(uniforms: SharedUniforms, owner: Owner): SkyRig {
       // Ease only the faint lunar tail into the freeze band. Preserve the
       // established contrast curve above 6% and all direct/fill luminance.
       if (rig.keySource === 'moon' && contrast < 0.06) rig.shadowTarget *= THREE.MathUtils.smoothstep(contrast, 0.055, 0.06);
-      const dt = Number.isFinite(frame.dt) ? Math.max(0, frame.dt) : 1 / 60;
       rig.shadowVis += (rig.shadowTarget - rig.shadowVis) * (1 - Math.exp(-dt / 0.6));
       key.shadow.intensity = rig.shadowVis;
       if (shadowVis) shadowVis.value = rig.shadowVis;

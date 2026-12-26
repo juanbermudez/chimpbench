@@ -16,6 +16,7 @@ import {
   advanceLod, createHeroPick, heroLevelHeld, packShells, pickHero, selectLod, shellBuffer, shellLayersWanted, shellRank,
 } from '../src/render/creatures';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { BUILTIN_MANIFEST, LEGACY_HERO_FILE, createArtAssetManager, startAssets, type AssetEntry, type AssetIO } from '../src/render/assets';
 import { assetUrls } from '../src/render/assets/urls.generated';
 import { createStage, type Stage } from './helpers/creature-stage';
@@ -247,7 +248,7 @@ function heroSlots(stage: Stage) {
   return slots;
 }
 type HeroDebug = { hero: { drawn: string; asset: string; id: number; vertices: number }; heroShells: boolean; shotBudget: number;
-  triangles: { body: number; shell: number; hero: number; withheld: number } };
+  triangles: { body: number; shell: number; coat: number; hero: number; withheld: number } };
 const debugOf = (stage: Stage) => stage.layer.debug as unknown as HeroDebug;
 async function withAssetHero(stage: Stage) {
   await stage.ready();
@@ -292,7 +293,7 @@ test('GP-5, per focal animal: an orbit on one animal draws the hero mesh alone, 
   assert.deepEqual(now, { body: 100998, shell: 0, total: 100998 }, 'the v1 hero and no shell layers');
   assert.equal(HERO_TRIANGLE_BUDGET, 102000);
   assert.ok(orbit(240, 60) <= HERO_TRIANGLE_BUDGET, 'never above the gate along the orbit');
-  assert.deepEqual(debugOf(stage).triangles, { body: 100998, shell: 0, hero: 100998, withheld: 0 }, 'the layer reports the same counts');
+  assert.deepEqual(debugOf(stage).triangles, { body: 100998, shell: 0, coat: 0, hero: 100998, withheld: 0 }, 'the layer reports the same counts');
 
   // The switch that restores the rule before the wave: three shell layers of the level-0 body over the hero.
   debugOf(stage).heroShells = true;
@@ -340,7 +341,7 @@ test('GP-5, per shot: hero-orbit as a party of four stays inside the shot budget
 
   // High: the bodies, and none of the nine layers the neighbours ask for.
   assert.deepEqual(colourTriangles(stage), { body: HERO + 3 * LOD0, shell: 0, total: 176826 });
-  assert.deepEqual(debug.triangles, { body: 176826, shell: 0, hero: HERO, withheld: 9 * LOD0 }, 'bodies and shells reported apart, with what was held back');
+  assert.deepEqual(debug.triangles, { body: 176826, shell: 0, coat: 0, hero: HERO, withheld: 9 * LOD0 }, 'bodies and shells reported apart, with what was held back');
   assert.ok(debug.triangles.hero <= HERO_TRIANGLE_BUDGET, 'the per-animal limit holds inside the shot');
   hold(240, f => {
     const now = colourTriangles(stage);
@@ -355,7 +356,7 @@ test('GP-5, per shot: hero-orbit as a party of four stays inside the shot budget
   assert.ok(meshes(stage, ['chimps-shells'])[0].geometry.getAttribute('aLodFade').array[0] > 0, 'thin at first, not at once');
   hold(FADE_FRAMES);
   assert.deepEqual(colourTriangles(stage), { body: 176826, shell: 9 * LOD0, total: 404310 });
-  assert.deepEqual(debug.triangles, { body: 176826, shell: 227484, hero: HERO, withheld: 0 });
+  assert.deepEqual(debug.triangles, { body: 176826, shell: 227484, coat: 0, hero: HERO, withheld: 0 });
   stage.frame.quality = 'medium';
   hold(2);
   assert.equal(colourTriangles(stage).total, 252654);
@@ -405,7 +406,7 @@ test('GP-5, per shot: the focal animal\'s partner keeps its shell layers, as man
   assert.deepEqual([stage.anim(groomer).lod, stage.anim(partner).lod], [3, 0]);
   assert.equal(stage.anim(partner).partnerId, groomer, 'the layer has them as a pair');
   assert.deepEqual(colourTriangles(stage), { body: HERO + LOD0, shell: 3 * LOD0, total: 202102 }, 'all three of the partner\'s layers');
-  assert.deepEqual(debug.triangles, { body: 126274, shell: 75828, hero: HERO, withheld: 0 }, 'nothing is held back from the pair');
+  assert.deepEqual(debug.triangles, { body: 126274, shell: 75828, coat: 0, hero: HERO, withheld: 0 }, 'nothing is held back from the pair');
   assert.ok(colourTriangles(stage).total <= HERO_SHOT_TRIANGLE_BUDGET);
   assert.equal(meshes(stage, ['chimps-shells'])[0].geometry.getAttribute('aLodFade').array[0], 0, 'at full coverage');
 
@@ -417,7 +418,7 @@ test('GP-5, per shot: the focal animal\'s partner keeps its shell layers, as man
   assert.equal(inView(stage).length, 4, `four in view (${sizes()})`);
   assert.deepEqual([left, right].map(id => stage.anim(id).lod), [0, 0], sizes());
   assert.deepEqual(colourTriangles(stage), { body: HERO + 3 * LOD0, shell: LOD0, total: 202102 });
-  assert.deepEqual(debug.triangles, { body: 176826, shell: LOD0, hero: HERO, withheld: 8 * LOD0 });
+  assert.deepEqual(debug.triangles, { body: 176826, shell: LOD0, coat: 0, hero: HERO, withheld: 8 * LOD0 });
   const shells = meshes(stage, ['chimps-shells'])[0];
   assert.equal(shells.count, 1);
   assert.equal(shells.geometry.getAttribute('aSlot').array[0], stage.anim(partner).slot, 'the one layer is the partner\'s');
@@ -445,7 +446,7 @@ test('GP-5, per shot: neighbours that are not the focal animal\'s partner share 
   hold(FADE_FRAMES + 30);
   assert.equal(inView(stage).length, 3);
   assert.deepEqual(colourTriangles(stage), { body: HERO + 2 * LOD0, shell: 2 * LOD0, total: 202102 });
-  assert.deepEqual(debug.triangles, { body: 151550, shell: 2 * LOD0, hero: HERO, withheld: 4 * LOD0 });
+  assert.deepEqual(debug.triangles, { body: 151550, shell: 2 * LOD0, coat: 0, hero: HERO, withheld: 4 * LOD0 });
   const shells = meshes(stage, ['chimps-shells'])[0], slots = [...shells.geometry.getAttribute('aSlot').array.slice(0, shells.count)].sort((a, b) => a - b);
   assert.deepEqual(slots, [stage.anim(one).slot, stage.anim(two).slot].sort((a, b) => a - b), 'one layer on each of them');
   assert.ok(colourTriangles(stage).total <= HERO_SHOT_TRIANGLE_BUDGET);
@@ -500,16 +501,25 @@ test('a close group draws one hero mesh: the selected animal, then whoever the s
 });
 
 // With an asset manager in its context the layer asks the manager for the close-up model and fetches nothing itself.
-function diskAssets(entries: readonly AssetEntry[] = BUILTIN_MANIFEST.entries) {
+const adultEntry: AssetEntry = {
+  id: 'chimp/adult-male/lod3', kind: 'glb', tier: 2, bytes: 326000, group: 'chimp/adult-male', owner: 'char',
+  file: 'models/chimp/male-lod3.6db6770a1d6838ea.glb', sha256: '6db6770a1d6838ea25b9b78127314de9c5b8df6882284c8fe1ce602d20f78936',
+};
+function diskAssets(entries: readonly AssetEntry[] = BUILTIN_MANIFEST.entries, missingGroom = false) {
   const loads: string[] = [];
   const io: AssetIO = {
     now: () => performance.now(),
     async load(url) {
       loads.push(url);
+      if (url.endsWith(adultEntry.file)) return new Uint8Array(readFileSync(new URL(`../public/${adultEntry.file}`, import.meta.url))).buffer;
       if (!url.endsWith(LEGACY_HERO_FILE)) throw new Error('HTTP 404');
       return HERO_GLB.buffer.slice(HERO_GLB.byteOffset, HERO_GLB.byteOffset + HERO_GLB.byteLength) as ArrayBuffer;
     },
-    async decode(_kind, bytes) { return Object.assign(await new GLTFLoader().parseAsync(bytes, ''), { byteLength: bytes.byteLength }); },
+    async decode(_kind, bytes) {
+      const model = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).parseAsync(bytes, '');
+      if (missingGroom) model.scene.getObjectByName('groom')?.removeFromParent();
+      return Object.assign(model, { byteLength: bytes.byteLength });
+    },
     gpuBytes: () => 0, upload() {}, discard() {},
   };
   return { loads, assets: createArtAssetManager(null, {}, { bc: false, etc2: true, astc: true }, null, { io, builtin: { ...BUILTIN_MANIFEST, entries }, root: '/' }) };
@@ -549,4 +559,61 @@ test('a version 2 family file that cannot be had falls back to the version 1 mod
     'after the published manifest (not served here), the family file and its one retry come first');
   stage.dispose();
   assets.dispose();
+});
+
+test('the adult preview draws a matching body and groom with one holder, including through an LOD handoff', async t => {
+  Object.assign(globalThis, { location: new URL('http://localhost/?hero=adult-male') });
+  t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+  const { assets, loads } = diskAssets([...BUILTIN_MANIFEST.entries, adultEntry]);
+  const stage = createStage({ assets, rate: 0 });
+  t.after(() => { stage.dispose(); assets.dispose(); });
+  await stage.ready();
+  stage.step(1 / 60);
+  const male = adultsAtRest(stage).find(id => stage.anim(id).chimp.sex === 'male')!;
+  const female = adultsAtRest(stage).find(id => stage.anim(id).chimp.sex === 'female')!;
+  stage.frame.selectedId = male;
+  frame(stage, male, 1.6, 1, 0);
+  startAssets(assets);
+  for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
+  assert.deepEqual(loads, [assetUrls.manifest, '/' + adultEntry.file]);
+  const body = stage.scene.getObjectByName('chimps-lod3-adult') as THREE.InstancedMesh;
+  const groom = stage.scene.getObjectByName('chimps-lod3-groom') as THREE.InstancedMesh;
+  assert.equal(body.count, 1);
+  assert.equal(groom.count, 1);
+  assert.equal(body.geometry.attributes.aSlot.getX(0), stage.anim(male).slot);
+  const heroTriangles = trianglesOf(body) + trianglesOf(groom);
+  assert.equal(heroTriangles, 33_954, 'includes the 21,600 guard-hair triangles in the same groom draw');
+  assert.equal(debugOf(stage).triangles.hero, heroTriangles);
+  assert.ok(heroTriangles <= HERO_TRIANGLE_BUDGET);
+  assert.equal(heroSlots(stage).size, 0);
+  stage.frame.selectedId = female;
+  frame(stage, female, 1.6, 1, 0);
+  for (let i = 0; i < 3 * FADE_FRAMES; i++) {
+    stage.step(1 / 60);
+    assert.equal(body.count, groom.count);
+    assert.equal(body.geometry.attributes.aSlot.getX(0), groom.geometry.attributes.aSlot.getX(0));
+    assert.equal(body.geometry.attributes.aLodFade.getX(0), groom.geometry.attributes.aLodFade.getX(0));
+    assert.ok(body.count + heroSlots(stage).size <= 1);
+    assert.ok(debugOf(stage).triangles.hero <= HERO_TRIANGLE_BUDGET);
+  }
+  assert.equal(groom.count, 0);
+  assert.equal(stage.anim(female).lod, 3);
+});
+
+test('the current hero stays the default and replaces a rejected adult preview', async t => {
+  for (const preview of [false, true]) {
+    if (preview) {
+      Object.assign(globalThis, { location: new URL('http://localhost/?hero=adult-male') });
+      t.after(() => { Reflect.deleteProperty(globalThis, 'location'); });
+    }
+    const { assets, loads } = diskAssets([...BUILTIN_MANIFEST.entries, adultEntry], preview);
+    const stage = createStage({ assets });
+    t.after(() => { stage.dispose(); assets.dispose(); });
+    await stage.ready();
+    startAssets(assets);
+    for (let i = 0; i < 200 && debugOf(stage).hero.drawn !== 'asset'; i++) await settle(stage, assets, 1);
+    assert.equal(loads.at(-1), '/' + LEGACY_HERO_FILE);
+    assert.equal(debugOf(stage).hero.vertices, 50483);
+    assert.equal(stage.scene.getObjectByName('chimps-lod3-groom'), undefined);
+  }
 });

@@ -51,10 +51,24 @@ export function directionFrom(alt: number, az: number, out: THREE.Vector3): THRE
 const solar = { alt: 0, az: 0 };
 const smooth = (current: number, target: number, rate: number, dt: number) => current + (target - current) * (1 - Math.exp(-rate * dt));
 
+export interface CaptureWeather {
+  minute: number;
+  dayOfYear: number;
+  moonPhase: number;
+  weatherPreset: 'sun' | 'overcast' | 'mist' | 'moon' | 'storm';
+  weather: readonly [number, number, number, number, number];
+}
+
 /** Reads world.environment defensively (the simulation may be mid-rewrite) and smooths abrupt weather steps. */
-export function readEnvironment(world: World, state: EnvState, dt: number, elapsed: number, first: boolean) {
-  const e = (world as Partial<World>).environment as Partial<World['environment']> | undefined;
-  const hour = Number.isFinite(world.hour) ? world.hour : 8;
+export function readEnvironment(world: World, state: EnvState, dt: number, elapsed: number, first: boolean, shot?: CaptureWeather) {
+  let e = (world as Partial<World>).environment as Partial<World['environment']> | undefined;
+  if (shot) {
+    const [rain, cloud, wind, humidity] = shot.weather;
+    const weather = shot.weatherPreset === 'storm' ? 'storm' : rain > .08 ? 'rain' : cloud > .5 ? 'cloudy' : 'clear';
+    e = { ...e, dayOfYear: shot.dayOfYear, moonPhase: shot.moonPhase, weather, rain, cloud, wind, humidity,
+      sunAltitude: undefined, sunAzimuth: undefined, daylight: undefined, lightningAt: -1 };
+  }
+  const hour = shot ? shot.minute / 60 : Number.isFinite(world.hour) ? world.hour : 8;
   const doy = e?.dayOfYear ?? 80;
   state.hour = hour; state.dayOfYear = doy;
   let alt = e?.sunAltitude; let az = e?.sunAzimuth;
@@ -70,7 +84,7 @@ export function readEnvironment(world: World, state: EnvState, dt: number, elaps
   const illumination = (1 - Math.cos(state.moonPhase * Math.PI * 2)) / 2;
   state.moonLight = illumination * THREE.MathUtils.smoothstep(state.moonDir.y, -0.02, 0.2);
   state.weather = e?.weather ?? 'clear';
-  const rate = first ? 1e6 : 1.2;
+  const rate = first || shot ? 1e6 : 1.2;
   state.rain = smooth(state.rain, THREE.MathUtils.clamp(e?.rain ?? (state.weather === 'storm' ? 0.9 : state.weather === 'rain' ? 0.55 : 0), 0, 1), rate, dt);
   state.cloud = smooth(state.cloud, THREE.MathUtils.clamp(e?.cloud ?? (state.weather === 'clear' ? 0.25 : state.weather === 'cloudy' ? 0.65 : 0.95), 0, 1), rate, dt);
   state.wind = smooth(state.wind, THREE.MathUtils.clamp(e?.wind ?? (state.weather === 'storm' ? 0.9 : 0.25), 0, 1.5), rate, dt);
@@ -84,7 +98,7 @@ export function readEnvironment(world: World, state: EnvState, dt: number, elaps
   state.windDir.set(Math.cos(a), Math.sin(a));
   // Surfaces soak quickly and dry slowly, so wet sheen lingers after a storm.
   const wetTarget = state.rain > 0.08 ? Math.min(1, 0.35 + state.rain) : 0;
-  state.wet = first ? wetTarget : smooth(state.wet, wetTarget, wetTarget > state.wet ? 0.35 : 0.04, dt);
+  state.wet = shot ? shot.weather[4] : first ? wetTarget : smooth(state.wet, wetTarget, wetTarget > state.wet ? 0.35 : 0.04, dt);
 }
 
 // ---------------------------------------------------------------------------
@@ -426,6 +440,8 @@ export interface PatchOptions {
   leafDetail?: THREE.Texture;
   feed?: boolean;
   plantProfile?: boolean;
+  /** WebGPU forest floor: aPlace, aTurn and aTint carry the instance, aLayer the vertex's atlas layer and shade. */
+  scan?: boolean;
   log?: boolean;
   /** 'crown': whole clump sways by world height; 'plant': bends by local vertex height; 'trunk': very slight. */
   wind?: 'crown' | 'plant' | 'trunk' | 'none';
@@ -983,7 +999,8 @@ export function patchMaterial<T extends THREE.Material>(material: T, uniforms: S
           envWorld.xyz = mix( envC, envWorld.xyz, smoothstep( envHc - 0.12, envHc + 0.12, 1.0 - envCrownF ) );
         #elif ENV_FADE == 3 && defined( USE_INSTANCING )
           vec3 envC = ( modelMatrix * vec4( instanceMatrix[ 3 ].xyz, 1.0 ) ).xyz;
-          envWorld.xyz = mix( envWorld.xyz, envC, smoothstep( 0.1, 0.8, max( envF.r, envLens( envC ) ) ) );
+          float envFruitF = max( envF.r, envF.g * envCh );
+          envWorld.xyz = mix( envWorld.xyz, envC, smoothstep( 0.1, 0.8, max( envFruitF, envLens( envC ) ) ) );
         #else
           vWood = mix( envF.g, max( envF.g, envF.b ), envCh );
         #endif

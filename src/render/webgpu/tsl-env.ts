@@ -1,7 +1,7 @@
 import * as T from 'three/webgpu';
 import {
-  Fn, If, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, float, int as TSLInt,
-  instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, storage,
+  Fn, If, attribute, cameraPosition, cameraViewMatrix, dFdx, dFdy, diffuseColor, faceDirection, float, int as TSLInt,
+  instanceColor, instanceIndex, ivec2, mat4, mix, modelWorldMatrix, modelWorldMatrixInverse, storage,
   normalWorldGeometry, positionLocal, positionGeometry, positionWorld, positionView, positionViewDirection, cameraProjectionMatrix, smoothstep,
   texture, textureLoad, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex, wgslFn,
 } from 'three/tsl';
@@ -15,6 +15,8 @@ import { runSteps } from '../env/field';
 import { casterSources } from '../env/cells';
 import type { EnvWindow } from '../env/field-env';
 import { canopyNodes } from './tsl-overview';
+import { forestGround, scanCut, scanPlant, scanSpray } from './forest-materials';
+import { blendLayer, kibaleLayer, kibaleLeaf, kibaleNormal, kibaleProjection, type KibaleMaterialSet } from './kibale-materials';
 
 export type V3 = T.Node<'vec3'>;
 export type V2 = T.Node<'vec2'>;
@@ -90,6 +92,13 @@ function instanceTransform(mesh: T.InstancedMesh) {
   // then reads this same buffer for position and normal, including in shadow
   // passes. Cell repacks still dirty the original attribute and its ranges.
   return storage(a, 'mat4', Math.max(1,a.count)).toReadOnly().element(instanceIndex);
+}
+
+/** Forest floor plants share one material across meshes, so their placement travels in named attributes. */
+function placedTransform() {
+  const a = attribute('aPlace','vec4'), q = attribute('aTurn','vec4');
+  const turn = (v: V3) => v.add(q.xyz.cross(q.xyz.cross(v).add(v.mul(q.w))).mul(2)).mul(a.w);
+  return mat4(vec4(turn(vec3(1,0,0)),0),vec4(turn(vec3(0,1,0)),0),vec4(turn(vec3(0,0,1)),0),vec4(a.xyz,1));
 }
 
 const deform = wgslFn(`
@@ -266,7 +275,8 @@ fn envBlade(pos: vec3f, blade: vec2f, root: vec2f, seed: vec2f) -> vec4f {
 
 function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: PatchOptions, shadow: boolean) {
   const g = mesh.geometry, sweep = sweepDescriptor(g);
-  const matrix = (mesh as T.InstancedMesh).isInstancedMesh ? instanceTransform(mesh as T.InstancedMesh) : mat4();
+  const matrix = (mesh as T.InstancedMesh).isInstancedMesh ? instanceTransform(mesh as T.InstancedMesh)
+    : o.scan ? placedTransform() : mat4();
   const decodedUV = varyingProperty('vec2'), decodedNormal = varyingProperty('vec3');
   const prev = varyingProperty('vec3');
   const localCenter = matrix.mul(vec4(0,0,0,1));
@@ -332,8 +342,9 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
     }
     if (!shadow && (o.keep || o.fade === 'crown' || o.fade === 'shrink')) {
       const kind = o.keep ? 0 : o.fade === 'crown' ? 1 : 2;
+      const fruitFade = o.fruit ? fade.r.max(slot.greaterThanEqual(4096).select(fade.g,float(0))) : fade.r;
       const scale = thin(texture(history.map),root,size.mul(o.keep ? .5 : .75),
-        axial.mul(o.keep ?? 0),float(kind),fade.r,(row ? history.previousVP : history.vp).mul(vec4(root,1)),
+        axial.mul(o.keep ?? 0),float(kind),fruitFade,(row ? history.previousVP : history.vp).mul(vec4(root,1)),
         float(o.far ?? 0),TSLInt(row)) as F;
       p = mix(root,p,scale);
     }
@@ -341,13 +352,13 @@ function positions(mesh: T.Mesh, u: SharedUniforms, history: EnvHistory, o: Patc
   };
   const position = Fn(() => {
     const local = sweep ? sweepNode(sweep,matrix,decodedUV,decodedNormal)
-      : blade ? matrix.mul(vec4(blade.xyz,1)).xyz : positionLocal;
+      : blade ? matrix.mul(vec4(blade.xyz,1)).xyz : o.scan ? matrix.mul(vec4(positionGeometry,1)).xyz : positionLocal;
     const world = modelWorldMatrix.mul(vec4(local,1)).xyz;
     if (!shadow) prev.assign(placement(world,1));
     if (!o.wind && !o.nearField && !o.keep && o.fade !== 'crown' && o.fade !== 'shrink') return local;
     return modelWorldMatrixInverse.mul(vec4(placement(world,0),1)).xyz;
   })();
-  return { position, prev, axial, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };
+  return { position, prev, axial, size, matrix, texel, localCenter: localCenter.xyz, crown, radius, fade, slot, decodedUV, decodedNormal };
 }
 
 export const territoryGlow = wgslFn(`
@@ -419,7 +430,7 @@ function hexTile(q: V2, footprintDx: V2, footprintDy: V2) {
     .add(texture(map,p.add(y)).grad(dx,dy).mul(a.y)).add(texture(map,p.add(z0)).grad(dx,dy).mul(a.z));
 }
 
-function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms) {
+function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms, maps?: KibaleMaterialSet['ground']) {
   const p = positionWorld, ray = cameraPosition.sub(p), dist = ray.length(), n = normalWorldGeometry;
   const gd = groundAt(u,p.xz), q = p.xz.div(LITTER_TILE);
   const dx = dFdx(q), dy = dFdy(q);
@@ -447,7 +458,11 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
   const soil = mix(vec3(.11,.075,.05),vec3(.19,.13,.08),c.a);
   const mud = mix(vec3(.024,.018,.011),vec3(.046,.034,.02),c.r);
   const rock = mix(vec3(.20,.20,.17),vec3(.32,.31,.26),c.g);
-  const breakup = vec3(a.g,b.b,c.a).sub(.5).dot(vec3(.18,.31,.51)), leaves = h.a.sub(o.mean.w).mul(fine);
+  const damp = scalar(u.uWet).max(gd.a.mul(smoothstep(.45,.9,gd.r)).mul(biome.z));
+  const metres = p.xz.add(b.rg.sub(.5).mul(.5));
+  const floor = maps && !maps.scan ? kibaleLayer(maps,'litter',metres,damp) : undefined;
+  const breakup = vec3(a.g,b.b,c.a).sub(.5).dot(vec3(.18,.31,.51));
+  const leaves = floor ? floor.ah.a.sub(.5) : h.a.sub(o.mean.w).mul(fine);
   const encroach = leaves.mul(.46).add(breakup.mul(.43)).mul(biome.y);
   const feather = leaves.mul(.55).add(breakup.mul(.35)).add(encroach).mul(gd.g).mul(gd.g.oneMinus()).mul(4);
   const trail = smoothstep(.08,.8,gd.g.add(c.r.sub(.5).mul(.35)).sub(feather));
@@ -468,12 +483,50 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
   const w = weights.div(weights.dot(vec4(1)).max(.00001));
   const splat = litter.mul(w.x).mul(b.b.mul(.25).add(.85)).add(moss.mul(w.y).mul(mossK.div(base.y.max(1e-6)))).add(soil.mul(w.z)).add(mud.mul(w.w));
   const under = smoothstep(WATER_LEVEL-.05,WATER_LEVEL+.02,p.y).oneMinus();
-  const damp = scalar(u.uWet).max(gd.a.mul(smoothstep(.45,.9,gd.r)).mul(biome.z));
   const puddle = damp.mul(smoothstep(.62,.72,a.b.mul(.8).add(gd.g.mul(.25)).add(gd.r.mul(.2))
     .add(biome.z.mul(breakup.mul(.22).sub(leaves.mul(.18)))))).mul(smoothstep(.05,.15,slope).oneMinus()).mul(under.mul(biome.z).oneMinus());
   const root = attribute('aGroundAO','float').clamp().mul(under.oneMinus()), contact = stamp(u,p.xz).max(root.mul(.3));
   const silt = mix(vec3(.09,.075,.05),vec3(.13,.11,.075),c.g).mul(smoothstep(.55,.75,c.r).mul(.5).add(.75));
-  const color = mix(mix(splat,rock,stone),silt,under.mul(.9)).mul(scalar(u.uWet).mul(-.3).add(1))
+  let albedoGround = mix(mix(splat,rock,stone),silt,under.mul(.9));
+  let relief: V3 | undefined, mappedRough: F | undefined, ao = root.mul(-.5).add(1);
+  if (maps && floor) {
+    const layer = (name: 'humus'|'laterite'|'moss'|'mud'|'gravel'|'roots') => kibaleLayer(maps,name,metres,damp);
+    const margin = trail.mul(trail.oneMinus()).mul(4);
+    const soil = blendLayer(floor,layer('humus'),margin.max(smoothstep(.45,.8,b.b).mul(.6)));
+    const path = blendLayer(soil,layer('laterite'),trail);
+    const shade = blendLayer(path,layer('moss'),base.y);
+    const roots = blendLayer(shade,layer('roots'),root);
+    const gravel = stone.max(under.mul(.75).add(c.g.sub(.5).mul(.5)).clamp());
+    const ford = blendLayer(layer('mud'),layer('gravel'),gravel);
+    const ground = blendLayer(roots,ford,bank.max(under).max(stone));
+    albedoGround = ground.ah.rgb;
+    relief = kibaleNormal(n,metres,ground.nr.rg,puddle.oneMinus());
+    mappedRough = ground.nr.b;
+    ao = ao.mul(ground.nr.a);
+  }
+  if (maps?.scan) {
+    // The same cover order as above, folded into one weight per layer. Dark litter also pools away from the trunks.
+    let w0: T.Node<'vec4'> = vec4(1,0,0,0), w1: T.Node<'vec4'> = vec4(0);
+    const lay = (first: T.Node<'vec4'>, second: T.Node<'vec4'>, k: F) => {
+      w0 = w0.mul(k.oneMinus()).add(first.mul(k)); w1 = w1.mul(k.oneMinus()).add(second.mul(k));
+    };
+    const margin = trail.mul(trail.oneMinus()).mul(4), none = vec4(0);
+    lay(none,vec4(0,0,1,0),smoothstep(.42,.62,a.b.mul(.7).add(b.r.mul(.3))).mul(.9).max(root));
+    lay(vec4(0,1,0,0),none,margin.mul(.8).max(smoothstep(.45,.75,b.b).mul(.55)));
+    lay(vec4(0,0,1,0),none,trail);
+    lay(vec4(0,0,0,1),none,base.y.mul(.8));
+    const gravel = stone.max(under.mul(.75).add(c.g.sub(.5).mul(.5)).clamp());
+    lay(none,vec4(gravel.oneMinus(),gravel,0,0),bank.max(under).max(stone));
+    const near = smoothstep(3.5,8,dist).oneMinus().mul(under.oneMinus());
+    const scan = forestGround(maps,w0,w1,p.xz,ray,a.r.mul(.6).add(b.g.mul(.4)),near);
+    // Slow light and dark drifts keep a hillside of one litter from reading as a single sheet.
+    albedoGround = scan.color.mul(vec3(.56,.535,.425)).mul(a.a.mul(.35).add(b.a.mul(.3)).add(.68));
+    relief = kibaleNormal(n,metres,scan.data.rg,puddle.oneMinus());
+    // Rain polishes the ground. A bank that is only damp stays matte, or it mirrors blue sky from deep shade.
+    mappedRough = scan.data.a.sub(scalar(u.uWet).mul(.34).max(damp.mul(.10))).clamp(.08,1);
+    ao = ao.mul(smoothstep(.02,.5,scan.data.b).mul(.45).add(.55));
+  }
+  const color = albedoGround.mul(scalar(u.uWet).mul(-.3).add(1))
     .mul(puddle.mul(-.45).add(1)).mul(contact.mul(-.58).add(1));
   yield;
   const time = scalar(u.uTime), cp = p.xz.mul(.55), depth = p.y.negate().add(WATER_LEVEL);
@@ -493,9 +546,10 @@ function* groundNodes(o: NonNullable<PatchOptions['litter']>, u: SharedUniforms)
     return d.mul(puddle.oneMinus()).mul(w.dot(vec4(1,.65,.5,.4))).mul(.85);
   })();
   const rain = rainSlope(o.rainAtlas,u,p.xz.div(4)).mul(puddle);
-  const normal = n.add(vec3(dn.x,0,dn.y.negate())).normalize().add(vec3(rain.x,0,rain.y)).normalize();
+  const dryNormal = relief ?? n.add(vec3(dn.x,0,dn.y.negate())).normalize();
+  const normal = dryNormal.add(vec3(rain.x,0,rain.y)).normalize();
   const rough = w.dot(vec4(.95,.9,.95,.86)).add(h.b.oneMinus().mul(.10).mul(scalar(u.uSpecularAA)));
-  return { color, normal, caustic, puddle, rough: mix(mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao: root.mul(-.5).add(1) };
+  return { color, normal, caustic, puddle, rough: mix(mappedRough ?? mix(rough,float(.56),scalar(u.uWet).mul(.65)),float(.12),puddle), ao };
 }
 
 // Two largest projection planes. The same gradients feed albedo and normal.
@@ -532,14 +586,17 @@ export function adjustLighting(m: T.MeshStandardNodeMaterial, apply: (light: Lig
 }
 
 export const surfaceNormals = new WeakMap<T.MeshStandardNodeMaterial,V3>();
+// A later generation may replace or lose a pair after the window has already been installed.
+const surfaceSources = new WeakMap<T.Material,T.MeshStandardMaterial>();
 
 export function surfaceMaterial(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
-                                history: EnvHistory, owner: Owner, outputs?: SceneOutputs) {
-  return runSteps(surfaceSteps(mesh,src,u,history,owner,outputs));
+                                history: EnvHistory, owner: Owner, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
+  return runSteps(surfaceSteps(mesh,src,u,history,owner,outputs,kibale));
 }
 
 function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUniforms,
-                       history: EnvHistory, owner: Owner, outputs?: SceneOutputs) {
+                       history: EnvHistory, owner: Owner, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
+  src = surfaceSources.get(src) ?? src;
   const shadow = !!mesh.userData.shadowOnly, o = surfaceOptions.get(src) ?? {};
   const m = owner.own(new T.MeshStandardNodeMaterial({
     side: src.side, vertexColors: src.vertexColors, roughness: src.roughness ?? .9,
@@ -547,16 +604,26 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
     alphaTest: src.alphaTest, opacity: src.opacity,
   }));
   const v = positions(mesh,u,history,o,shadow), sweep = sweepDescriptor(mesh.geometry);
+  surfaceSources.set(m,src);
+  // A crown card carries a whole shoot. The scanned atlas cells describe
+  // individual leaves and belong on the understory blades and litter.
+  const crownCard = o.wind === 'crown' && !!src.map;
+  const scans = kibale?.leaves?.scan ? kibale.leaves : undefined;
+  const cut = scans && (o.foliage || o.a2c);
+  const leaf = cut ? o.scan ? scanPlant(scans,shadow) : o.foliage ? scanSpray(scans,shadow)
+    : scanCut(scans,mesh.geometry,!o.plantProfile ? 'litter' : mesh.geometry.getAttribute('uv').getX(0) < .5 ? 'frond' : 'blade',shadow)
+    : !crownCard && kibale?.leaves && !scans && src.map ? kibaleLeaf(kibale.leaves,mesh.geometry,o,v.localCenter) : undefined;
   // Median of GL's four alpha-to-coverage thresholds (k-phase)/4.
   // Use the full phase range for a single-sample shadow caster.
-  const crownCard = o.wind === 'crown' && !!src.map;
   const phase = crownCard ? varying(attribute('normal','vec3').dot(vec3(2.3,5.1,7.7))
     .add(v.localCenter.dot(vec3(.37,.57,.81))).fract()).setInterpolation('flat') : null;
   m.positionNode = v.position;
   if (shadow) {
     // r186 copies alphaTest but not alphaTestNode into the depth override.
-    if (phase && src.map) {
-      m.colorNode = vec4(0,0,0,texture(src.map,uv()).a.add(phase).greaterThanEqual(1).select(1,0));
+    if (leaf && !phase) {
+      m.colorNode = vec4(0,0,0,leaf.ac.a);
+    } else if (phase && src.map) {
+      m.colorNode = vec4(0,0,0,(leaf ? leaf.ac.a : texture(src.map,uv()).a).add(phase).greaterThanEqual(1).select(1,0));
       m.alphaTest = .5;
     } else if (src.alphaTest && src.map) m.map = src.map;
     return m;
@@ -568,40 +635,88 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   const sky = smoothstep(2,17,altitude).oneMinus()
     .mul(gd.b.mul(1.1).add(.25).clamp(0,.85)).oneMinus();
   let n: V3 = sweep ? modelWorldMatrix.mul(vec4(v.decodedNormal,0)).xyz.normalize() : normalWorldGeometry;
-  let coord: V2 = sweep ? v.decodedUV : uv();
+  if (o.scan) {
+    // Leaves are seen from both sides. Lean the shading normal up a little, as light under a canopy comes from above.
+    const turned = varying(v.matrix.mul(vec4(attribute('normal','vec3'),0)).xyz) as V3;
+    n = turned.normalize().mul(faceDirection).add(vec3(0,.35,0)).normalize();
+  }
+  let coord: V2 = sweep ? v.decodedUV : leaf?.coord ?? uv();
+  const wood = o.bark ? kibale?.wood : undefined;
+  if (wood && sweep) coord = vec2(coord.x,coord.y.div(.32));
   if (!sweep && o.bark && mesh.geometry.hasAttribute('aBarkUv')) {
     const bark = attribute('aBarkUv','vec2');
     const length = varying(v.axial) as F;
-    coord = bark.x.greaterThan(0).select(vec2(coord.x.mul(bark.x),coord.y.mul(length).add(bark.y).mul(.32)),coord);
+    const along = coord.y.mul(length).add(bark.y);
+    // The extruded buttress toe grows along local X. Its zero wrap count distinguishes it from a cylinder.
+    // Measure down from the ridge on both flanks. A signed Z cancels the height on one side and smears the bark there.
+    const toe = vec2(positionGeometry.y.mul(length).sub(positionGeometry.z.abs().mul(varying(v.matrix.mul(vec4(0,0,1,0)).xyz.length()) as F)).div(.70),positionGeometry.x.mul(varying(v.size)));
+    coord = bark.x.greaterThan(0).select(vec2(coord.x.mul(bark.x),wood ? along : along.mul(.32)),wood ? toe : coord);
+  }
+  const instanced = mesh as T.InstancedMesh;
+  const pale = instanced.instanceColor ? smoothstep(.76,.92,instanceColor.g).mul(sky) : float(0);
+  const grain = wood && blendLayer(kibaleLayer(wood,'fissured',coord,wet),kibaleLayer(wood,'pale',coord,wet),pale);
+  const detailGain = smoothstep(14,20,cameraPosition.distance(p)).oneMinus();
+  let projected: ReturnType<typeof kibaleProjection> | undefined;
+  if (kibale?.wood && (o.log || o.stone)) {
+    const damp = wet.max(smoothstep(WATER_LEVEL,WATER_LEVEL+.2,p.y).oneMinus().mul(gd.r));
+    if (o.log) {
+      const depth = v.matrix.mul(vec4(0,0,1,0)).xyz.length();
+      const local = varying(positionGeometry.mul(vec3(v.size,v.axial,depth)));
+      const axis = attribute('normal','vec3');
+      projected = kibaleProjection(kibale.wood,'rotten',local,axis,n,damp,detailGain);
+      if (kibale.wood.scan) {
+        // A fallen trunk is bark first. Moss settles on the top, starts in the hollows and stops at the torn ends.
+        const bark = kibaleProjection(kibale.wood,'fissured',local,axis,n,damp,detailGain), moss = projected;
+        const patch = texture(u.uNoise.value,p.xz.mul(.33).add(p.y.mul(.19))).b;
+        const grown = smoothstep(.30,.62,n.y.mul(.55).add(patch.mul(.55)).sub(bark.height.mul(.22))).mul(axis.x.abs().oneMinus().clamp().sqrt());
+        projected = { color: mix(bark.color.mul(.72),moss.color.mul(vec3(1.05,1.12,.72)),grown), normal: mix(bark.normal,moss.normal,grown).normalize(),
+          rough: mix(bark.rough,moss.rough,grown).max(.62), ao: mix(bark.ao,moss.ao,grown), height: bark.height };
+      }
+    } else {
+      projected = kibaleProjection(kibale.wood,'mineral',p,n,n,damp,detailGain);
+    }
   }
   // Prefilter the sub-pixel patterns at the reconstruction footprint.
-  const tex = src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
-    : texture(src.map,coord).bias(float(phase ? .75 : o.bark ? 1.25 : .5))) : vec4(1);
-  const base = tex.rgb.mul(uniform(src.color ?? new T.Color()));
+  const mapped = projected?.color ?? grain?.ah.rgb;
+  const tex = leaf?.ac ?? (mapped ? vec4(mapped,1) : src.map ? (o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.map)
+    : texture(src.map,coord).bias(float(phase ? .75 : o.bark ? 1.25 : .5))) : vec4(1));
+  const base = projected ? tex.rgb : tex.rgb.mul(uniform(src.color ?? new T.Color()));
   // r186 setupDiffuseColor multiplies colorNode by vertexColor and instanceColor
   // in working space. Start the GL color_fragment layers from that product so
   // green foliage doesn't multiply the red crop tint a second time.
-  const instanced = mesh as T.InstancedMesh;
   const tintFirst = !o.litter && !o.overview && o.ring === undefined &&
     ((src.vertexColors && mesh.geometry.hasAttribute('color')) || (instanced.isInstancedMesh && !!instanced.instanceColor));
   let color: V3 = tintFirst ? diffuseColor.rgb : base;
+  // The scans already carry albedo. Preserve the log's vertex shading and a share of the instance tint.
+  if ((leaf || projected) && tintFirst) {
+    const albedo = src.vertexColors ? base.mul(attribute('color','vec3')) : base;
+    color = mix(albedo,color,.3);
+  }
+  if (leaf && scans && tintFirst) {
+    // The scan is the leaf's own colour. Take the instance's hue and its lighter or darker age, not its full tint.
+    const luma = instanceColor.dot(vec3(.2126,.7152,.0722)).max(.01);
+    const hue = instanceColor.div(luma).div(vec3(.62,1.17,.42));
+    // Neighbouring sprays differ a little, which keeps a crown from flattening into one green at a distance.
+    color = base.mul(mix(vec3(1),hue,.45).min(vec3(1.35,1.12,1.05))).mul(luma.mul(8).clamp(.75,1.25)).mul(phase ? phase.mul(.3).add(.82) : float(1)).mul('shade' in leaf && leaf.shade ? leaf.shade : float(1));
+  }
+  if (o.scan) color = base.mul(attribute('aTint','vec4').rgb.mul(vec3(1.62,1.66,1.42)));
   let rough: F = float(src.roughness ?? .9).mul(wet.mul(-.52).add(1));
   // One depth sample selects a whole clump. In perspective bias the
   // median toward the interior by 1/5 sample to leave pinholes open.
   const threshold = phase ? phase.mul(-.25).add(.625).add(uniform(u.uKeepView.value).w.oneMinus().mul(.05))
     : float(src.alphaTest);
   if (phase) m.alphaTestNode = threshold;
-  let shell: F = float(1), puddle: F = float(0);
+  let shell: F = o.scan ? varying(attribute('aLayer','vec4').y) as F : float(1), puddle: F = float(0);
   let macroNormal = n;
   let leafLight: V3 = vec3(0);
   let glow: V3 = vec3(0), opacity: F = tex.a, ao: F = float(1);
-  if (src.map && !phase && (o.a2c || o.foliage)) {
+  if (src.map && !leaf && !phase && (o.a2c || o.foliage)) {
     const st = coord.mul((src.map.image as { width: number } | null)?.width ?? 1);
     const x = dFdx(st), y = dFdy(st);
     opacity = opacity.mul(x.dot(x).max(y.dot(y)).max(1).log2().mul(.11).add(1));
   }
   if (o.litter) {
-    const g = yield* groundNodes(o.litter,u);
+    const g = yield* groundNodes(o.litter,u,kibale?.ground);
     color = g.color; n = g.normal; rough = g.rough; ao = g.ao; puddle = g.puddle;
     glow = color.mul(uniform(u.uKeyColor.value)).mul(g.caustic).mul(sky).mul(cloudShade(u,p.xz));
   } else if (o.ring !== undefined || o.overview) {
@@ -616,7 +731,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       const collar = smoothstep(0,3,altitude).oneMinus();
       const band = p.y.sub(WATER_LEVEL+.04).sub(lichen.sub(.5).mul(.12)).abs();
       const bank = gd.r.mul(gd.a);
-      if (o.stone) {
+      if (o.stone && !projected) {
         const stone = biplanar(p.mul(.37),n,u.uNoise.value);
         const delta = stone.r.sub(stone.g);
         const cracks = smoothstep(.008,dFdx(delta).abs().add(dFdy(delta).abs()).mul(2).add(.045),delta.abs()).oneMinus();
@@ -639,18 +754,42 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       }
       const moss = o.stone ? smoothstep(.45,.92,n.y.add(lichen.sub(.5).mul(.8)).add(collar.mul(.15)))
         : smoothstep(.15,.85,n.y.add(lichen.sub(.5).mul(1.2)).add(collar.mul(.25)));
-      color = mix(color,vec3(.16,.24,.07).mul(lichen.mul(.6).add(.7)),moss.mul(o.moss ?? 0));
+      if (kibale?.wood?.scan && mapped) {
+        // Moss grows in the scan's own grain, thicker in the hollows, and never as a flat coat of paint.
+        const grown = vec3(.085,.115,.034).mul(lichen.mul(.6).add(.7)).mul(mapped.dot(vec3(.2126,.7152,.0722)).mul(5).add(.35).clamp(.4,1.5));
+        color = mix(color,grown,moss.mul(o.moss ?? 0).mul(o.log ? 0 : .7));
+      } else color = mix(color,vec3(.16,.24,.07).mul(lichen.mul(.6).add(.7)),moss.mul(o.moss ?? 0));
     }
-    if (src.normalMap) {
+    if (projected) {
+      n = projected.normal;
+      rough = projected.rough;
+      ao = projected.ao;
+    } else if (grain) {
+      n = kibaleNormal(n,coord,grain.nr.rg,detailGain);
+      // Rain darkens fissures before it polishes the exposed ridges.
+      const relief = grain.ah.a;
+      const recess = smoothstep(.16,.59,relief).oneMinus().mul(wet).mul(detailGain);
+      color = color.mul(recess.mul(-.21).add(1));
+      rough = grain.nr.b.sub(smoothstep(.50,.83,relief).mul(wet).mul(detailGain).mul(.09)).max(.23);
+      ao = grain.nr.a;
+    } else if (src.normalMap) {
       const sample = o.log ? biplanar(p.mul(vec3(.32,.9,.9)),n,src.normalMap) : texture(src.normalMap,coord).bias(float(1));
-      const nm = sample.xy.mul(2).sub(1).mul(smoothstep(14,20,cameraPosition.distance(p)).oneMinus());
+      const nm = sample.xy.mul(2).sub(1).mul(detailGain);
       if (o.bark) rough = rough.add(sample.a.oneMinus().mul(.13));
       const axis = n.cross(vec3(.001,1,0)).normalize();
       n = n.add(axis.mul(nm.x.mul(.52))).add(n.cross(axis).mul(nm.y.mul(.52))).normalize();
     }
     if (o.fruit) {
       color=color.mul(smoothstep(-.75,.55,n.y).mul(.38).add(.62));
-      glow=diffuseColor.rgb.mul(scalar(o.fruit.glow));
+      const near = smoothstep(2,7,p.distance(cameraPosition)).oneMinus().mul(uniform(u.uKeepView.value).w.oneMinus());
+      const peel = attribute('aFruitSurface','vec3');
+      const grain = texture(u.uNoise.value,peel.xy.mul(.61).add(peel.z.mul(.24))).b;
+      const lenticels = smoothstep(.72,.87,grain);
+      const eye = smoothstep(.78,.96,peel.y.negate());
+      color = mix(color,color.mul(.88).add(vec3(.045,.031,.018)),lenticels.mul(near).mul(.45));
+      color = color.mul(eye.mul(near).mul(-.45).add(1));
+      rough = mix(rough,rough.mul(.82).add(.11).add(lenticels.mul(.11)).add(eye.mul(.18)),near);
+      glow=diffuseColor.rgb.mul(scalar(o.fruit.glow)).mul(near.mul(-.8).add(1));
     }
     if (o.foliage) {
       if (o.fade === 'crown') {
@@ -676,26 +815,40 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
         const strength = hash.lessThanEqual(crop.a.mul(.6).add(.04))
           .select(crop.a.mul(.31).add(.55),crop.a.mul(.2)).mul(sunward.mul(.4).add(.6));
         const amount = crop.a.greaterThan(0).select(strength.mul(scalar(o.crop.strength)),float(0));
-        const tint = varying(vec4(crop.rgb,amount)) as T.Node<'vec4'>;
+        // Fruit colour on the leaves is map language. Close up the fruit itself is there to see.
+        const share = scans ? uniform(u.uKeepView.value).w.mul(.8).add(.2) : float(1);
+        const tint = varying(vec4(crop.rgb,amount.mul(share))) as T.Node<'vec4'>;
         const luma = vec3(.2126,.7152,.0722);
         const fruit = tint.rgb.mul(color.dot(luma).max(0).div(tint.rgb.dot(luma).max(.02)).sqrt());
         color = mix(color,fruit,tint.a.greaterThan(.001).select(tint.a,float(0)));
       }
+    }
+    if (leaf) {
+      const strength = smoothstep(12,15,p.distance(cameraPosition)).oneMinus().mul(scalar(u.uLeafGain));
+      n = kibaleNormal(n,coord,leaf.nt.rg,strength);
+      rough = leaf.nt.a.mul(wet.mul(-.35).add(1));
+    }
+    if (o.foliage || (leaf && (o.plantProfile || o.scan))) {
       const light = uniform(u.uKeyDir.value), view = cameraPosition.sub(p).normalize();
       const perspective = uniform(u.uKeepView.value).w.oneMinus();
       const gain = smoothstep(12,15,p.distance(cameraPosition)).oneMinus().mul(perspective).mul(scalar(u.uLeafGain));
-      const detail = o.leafDetail ? texture(o.leafDetail,coord) : vec4(.5,.5,.5,0);
-      const dx = dFdx(coord), dy = dFdy(coord), det = dx.x.mul(dy.y).sub(dx.y.mul(dy.x));
-      const axis = dFdx(p).mul(dy.y).sub(dFdy(p).mul(dx.y)).mul(det.sign());
-      const tangent = axis.sub(n.mul(n.dot(axis)));
-      const t = tangent.div(tangent.length().max(1e-6));
-      const b = n.cross(t), handed = b.dot(dFdy(p).mul(dx.x).sub(dFdx(p).mul(dy.x))).mul(det.sign()).sign();
-      const blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1,0));
-      const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1,1);
-      n = n.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
-      rough = rough.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
-      const wrap = light.dot(n).mul(.5).add(.5).clamp().mul(.12);
-      const back = light.dot(view).negate().max(0).pow(3).mul(.9);
+      const detail = leaf ? leaf.nt : o.leafDetail ? texture(o.leafDetail,coord) : vec4(.5,.5,.5,0);
+      let blend: F = gain;
+      if (!leaf) {
+        const dx = dFdx(coord), dy = dFdy(coord), det = dx.x.mul(dy.y).sub(dx.y.mul(dy.x));
+        const axis = dFdx(p).mul(dy.y).sub(dFdy(p).mul(dx.y)).mul(det.sign());
+        const tangent = axis.sub(n.mul(n.dot(axis)));
+        const t = tangent.div(tangent.length().max(1e-6));
+        const b = n.cross(t), handed = b.dot(dFdy(p).mul(dx.x).sub(dFdx(p).mul(dy.x))).mul(det.sign()).sign();
+        blend = gain.mul(detail.a).mul(det.abs().greaterThanEqual(1e-10).select(1,0));
+        const slopes = detail.rg.mul(255).sub(128).div(127).clamp(-1,1);
+        n = n.add(t.mul(slopes.x).add(b.mul(handed).mul(slopes.y)).mul(blend).mul(.55)).normalize();
+        rough = rough.add(detail.a.oneMinus().mul(.14).mul(gain).mul(scalar(u.uSpecularAA)));
+      }
+      const incident = light.dot(n);
+      const wrap = incident.mul(.5).add(.5).clamp().mul(.12);
+      const back = light.dot(view).negate().max(0).pow(3).mul(.72)
+        .add(smoothstep(.05,.85,incident.negate()).mul(gain).mul(.32));
       const thin = mix(float(1),detail.b.mul(-1.1).add(1.65),blend);
       const tint = mix(vec3(1),vec3(1.10,1.07,.68),blend);
 
@@ -713,7 +866,10 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       // Opposing directions have no half-vector and should produce no glint.
       const h = half.dot(half).greaterThan(1e-12).select(half,n.negate()).normalize();
       const glint = h.dot(n).max(0).pow(96).mul(smoothstep(.78,.94,beads));
-      leafLight = leafLight.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain));
+      // Scatter pin highlights over wet wax, leaving veins and thicker
+      // cells mostly matte. Grazing light spreads the reflection along folds.
+      const wax = mix(float(.55),detail.b.oneMinus().mul(.65).add(.35),blend);
+      leafLight = leafLight.add(uniform(u.uKeyColor.value).mul(glint).mul(wet).mul(gain).mul(wax).mul(visible));
     }
     if (o.fade === 'wood') {
       const fade = varying(v.slot.greaterThanEqual(4096).select(v.fade.g.max(v.fade.b),v.fade.g));
@@ -743,12 +899,19 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
       l.indirectSpecular.mulAssign(sky.mul(sky));
       l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(bounce.xyz).mul(bounce.w).mul(localCover).mul(tint));
     }
+    // Shade under scanned leaves is lit through them: green-gold, not the open sky's blue.
+    // A leaf inside the crown mirrors other leaves, so most of its sky sheen goes too.
+    if (leaf && scans) {
+      l.indirectSpecular.mulAssign(shell.mul(.3));
+      l.directSpecular.mulAssign(.4);
+    }
+    if (kibale?.ground?.scan || scans) l.indirectDiffuse.mulAssign(leaf ? vec3(1.14,1.02,.60) : mix(vec3(1),vec3(1.10,1.03,.74),localCover));
     l.indirectDiffuse.addAssign(diffuseColor.rgb.mul(fill));
     if (o.cloud) {
       l.directDiffuse.mulAssign(cloud);
       l.directSpecular.mulAssign(cloud);
     }
-    if (o.foliage) {
+    if (o.foliage || (leaf && (o.plantProfile || o.scan))) {
       l.indirectDiffuse.mulAssign(shell);
       l.directDiffuse.mulAssign(shell.mul(.45).add(.55));
       // Emissive is evaluated before the shadow receiver in r186. Accumulate
@@ -788,7 +951,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   }
   m.normalNode = cameraViewMatrix.mul(vec4(n,0)).xyz.normalize();
   m.roughnessNode = rough;
-  if (o.ground) m.aoNode = ao;
+  if (o.ground || mapped) m.aoNode = ao;
   m.emissiveNode = glow;
 
   // In the strategy view the canopy is a diffuse layer. Preserve shell
@@ -827,7 +990,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
             const ray = p.sub(cameraPosition);
             const gaps = smoothstep(-.1,.25,ray.normalize().y);
             const cluster = strategy.sky.mul(vec3(.085,.13,.055)).mul(gaps.add(1));
-            const share = smoothstep(5,22,ray.length()).mul(.35);
+            const share = smoothstep(5,22,ray.length()).mul(scans ? .16 : .35);
             result.assign(mix(physical,cluster.add(overlay),share));
           } else result.assign(physical);
         });
@@ -838,7 +1001,7 @@ function* surfaceSteps(mesh: T.Mesh, src: T.MeshStandardMaterial, u: SharedUnifo
   return m;
 }
 
-export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs) {
+export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: EnvHistory, outputs?: SceneOutputs, kibale?: KibaleMaterialSet) {
   const meshes: T.Mesh[] = [];
   const originals = new Map<T.Mesh, T.MeshStandardMaterial>();
   for (const group of [win.terrain.group,win.vegetation.group]) group.traverse(obj => {
@@ -853,7 +1016,7 @@ export function* installSurfaces(win: EnvWindow, u: SharedUniforms, history: Env
       obj.layers.set(1);
       obj.onBeforeRender = obj.onAfterRender = () => {};
     }
-    obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs);
+    obj.material = yield* surfaceSteps(obj,src,u,history,win.owner,outputs,kibale);
     yield;
   }
 }

@@ -5,7 +5,12 @@
 // Reads World; never writes it.
 import * as THREE from 'three';
 import type { Action, BodyPercept, Chimp, Quality, World } from '../types';
-import { buildChimpGeometry } from './creatures/body';
+import { buildChimpGeometry, buildPortraitGeometry } from './creatures/body';
+import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
+import { closeAdultGroom } from './creatures/groom-detail';
+import { COAT, growCoat, type CoatLevel } from './creatures/coat';
+import type { BodyReply, BodyRequest } from './creatures/body.worker';
+import { addBody, clearLimbs, limbClearance, OBSTACLES, type LimbClearance } from './creatures/contact';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
 import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
@@ -14,8 +19,9 @@ import {
   B, LIMB, PI, OFFSET, POSE_SIZE, ROW, ROW_TEXELS, boneWorldAt, computeMorph, copyPose, createFK, createMorph, createPose,
   beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPointTo, quat, solveFK, solveLimbs, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
-import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
+import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, BRAWL, HUG, tussleSep, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
+import { FACE_SIZE, faceOf, hoodOf } from './creatures/face';
 import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
 import { LIMB_TIP, createProps } from './creatures/props';
 import { createSelection } from './creatures/selection';
@@ -121,6 +127,11 @@ export function clearEnvRow(data: Float32Array, slot: number) {
 export interface CreatureContext {
   scene: THREE.Scene; world: World; container: HTMLElement;          // container: for the DOM label overlay
   groundHeight(x: number, z: number): number;
+  plantedHeight?(x: number, z: number): number;
+  groundedGait?: boolean;
+  heroFamily?: string | null;
+  /** The front end draws the coat's locks (creatures/coat.ts, webgpu/tsl-coat.ts). Without it the halo layers stand in for them. */
+  coat?: boolean;
   treeAnchor(treeId: number, out: THREE.Vector3): boolean;          // rendered crown point for nests and climbing
   /** Optional: a point on top of a crown branch (seed picks one per animal). Falls back to treeAnchor. */
   branchAnchor?(treeId: number, seed: number, out: THREE.Vector3, outAxisRadius?: THREE.Vector4, outCenter?: THREE.Vector3): boolean;
@@ -524,7 +535,7 @@ const CONTACT_BASE = [0.13, 0.13, 0.08, 0.08];
 /** Read final FK positions from the same immutable rows used by the camera. The
  * vertical gate also rejects a lifted seat during blends and unreachable IK. */
 export function writeGroundContacts(list: readonly Pick<Anim, 'id' | 'slot' | 'visible' | 'fade' | 'elevated' | 'carry' | 'posture' | 'out' | 'planted' | 'locks' | 'transfer'>[],
-  rows: readonly ReturnType<typeof proxyRow>[], terrain: Pick<CreatureContext, 'groundHeight'>, out: Float32Array, max: number) {
+  rows: readonly ReturnType<typeof proxyRow>[], terrain: Pick<CreatureContext, 'groundHeight' | 'plantedHeight'>, out: Float32Array, max: number) {
   const limit = Math.min(Math.floor(max), Math.floor(out.length / 4));
   let n = 0;
   for (let i = 0; i < list.length && n < limit; i++) {
@@ -537,7 +548,8 @@ export function writeGroundContacts(list: readonly Pick<Anim, 'id' | 'slot' | 'v
           !a.planted || a.locks[limb].state !== 1 || a.transfer.mask & (1 << limb) || a.out.v[PI.contact + limb] <= 0.5) continue;
       const j = seat ? POINT.hips : POINT.handL + limb * 3;
       const x = p[j], z = p[j + 2];
-      const gap = (p[j + 1] - terrain.groundHeight(x, z)) / s - (seat ? 0.13 : CONTACT_BASE[limb]);
+      const height = terrain.plantedHeight?.(x,z) ?? terrain.groundHeight(x,z);
+      const gap = (p[j + 1] - height) / s - (seat ? 0.13 : CONTACT_BASE[limb]);
       const weight = (1 - a.fade) * (1 - smoothstep(0.025, 0.09, Math.abs(gap)));
       if (!(weight > 0)) continue;
       const o = n++ * 4;
@@ -624,13 +636,15 @@ export interface Anim {
   moving: boolean; stillT: number; fastGait: boolean; turnRate: number; climbDy: number; dist: number; strides: number; poseDt: number;
   gs: GaitSolve; lapse: number; locks: ContactLock[]; drop: number; planted: boolean; bank: number;
   inert: Inertia; prevOut: Float32Array; prevCur: Float32Array; outVel: Float32Array; skip: Uint8Array; hold: Float32Array; holdMask: number;
-  callBend: BendHint; callBendActive: boolean;
+  bend: BendHint; bendActive: boolean;
   dbg: { clipSwitches: number; moveToggles: number; replants: number };
   // Attention (secondary.ts): smoothed world look point (critically damped springs), weight, eye offset, blinks.
   attn: Attention; lk: { x: number; v: number }[]; lookW: number; eye: { x: number; v: number }[]; blink: Blink; exert: number;
   branch: BranchFrame; transfer: Transfer;
   cues: ReturnType<typeof createCues>;
   headLag: ReturnType<typeof createHeadLag>; poseAge: number; posed: number;
+  /** What keeps its arms and legs out of the bodies, trunk and ground around it (creatures/contact.ts). */
+  clear: LimbClearance;
   riding: number; riderMode: number; envelope: ReturnType<typeof riderEnvelope>;
   rs: { x: number; v: number }[];  // rider offset springs (carried infants lag their mother slightly)
   tx: number; tz: number;          // desired rendered ground point (sim + pairing offsets)
@@ -644,7 +658,7 @@ export interface Anim {
   /** Another animal is on its body (an infant it carries, alive or dead), by the carry state of the last frame. */
   holds: boolean;
   // Appearance and overlays.
-  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number;
+  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number; face: Float32Array; hood: number;
   bristle: number; dim: number; fade: number; blinkAt: number; mouth: number; grin: number;
   appearanceAt: number; deadAt: number | null;
   px: number; visible: boolean; lod: number; poseAccum: number; lastSkinFrame: number;
@@ -703,7 +717,7 @@ export interface Anim {
   tg: BodyChannels; ch: { belly: number; flank: number; lid: number; arousal: number; fear: number; breath: number }; stateAt: number;
   /** Stage W8, idle life (secondary.ts, creatures/idle.ts): the breathing phase 0..1 and its eased depth, the idle
    * schedule, the reach of a scratch under way and its eased weight shift, and the neighbour a glance is at (−1 none). */
-  breathPh: number; breathAmp: number; idle: Idle; scratchK: number; leanK: number; glanceId: number;
+  breathPh: number; breathAmp: number; callBreathWeight: number; idle: Idle; scratchK: number; leanK: number; glanceId: number;
   /** Stage W11: the scratch the arm is in or is letting go of: its place, side and the seconds since it began (kept
    * when the schedule drops the event, so the arm comes away from where it was), and for one cut short the reach it had
    * and the seconds since the cut (scrCut < 0: not letting go). idle.ts scratchRelease. */
@@ -760,12 +774,20 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     ready |= 1 << level;
     if (level < 2) bindShell(shells[level].mesh.geometry, geometry);
   }
-  function lodMesh(geometry: THREE.BufferGeometry, level: number): LodMesh {
-    const slots = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1);
-    slots.setUsage(THREE.DynamicDrawUsage);
+  // The coat (creatures/coat.ts). Level 0 draws the lighter one, on the same slots and fades as its bodies; the one
+  // animal at the hero level wears the close one, whichever of the hero surfaces is under it.
+  const coats: Partial<Record<CoatLevel, LodMesh>> = {};
+  function makeCoat(geometry: THREE.BufferGeometry, level: CoatLevel) {
+    const coat = coats[level] = lodMesh(geometry, 3, level === 'near' ? { mesh: lods[0], slots: slotAttrs[0], fades: fadeAttrs[0] } : undefined);
+    coat.mesh.name = `chimps-coat-${level}`;
+    coat.mesh.renderOrder = 1;   // after the bodies, whose depth hides most of it
+    group.add(coat.mesh);
+  }
+  function lodMesh(geometry: THREE.BufferGeometry, level: number, partner?: LodMesh): LodMesh {
+    const slots = partner?.slots ?? new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute('aSlot', slots);
     // Cross-fade weight per instance (0 = solid; ±k complementary dithers while two levels overlap).
-    const fades = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
+    const fades = partner?.fades ?? new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY), 1).setUsage(THREE.DynamicDrawUsage);
     geometry.setAttribute('aLodFade', fades);
     const mesh = new THREE.InstancedMesh(geometry, mats.material, CAPACITY);
     mesh.castShadow = false; mesh.receiveShadow = true;
@@ -787,6 +809,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   const heroMeshes = new Map<THREE.BufferGeometry, LodMesh>();
   let heroOut: LodMesh | null = null, heroNext: LodMesh | null = null, heroFadeT = LOD_FADE;
   const heroPick = createHeroPick();
+  // The recovered adult is a diagnostic until its close-up passes the art comparison.
+  // (The close-up head of a front end that draws the coat is every animal's, so there it has nothing to preview.)
+  const previewAdult = !ctx.coat && typeof location !== 'undefined' && new URLSearchParams(location.search).get('hero') === 'adult-male';
+  let adult: { body: LodMesh; groom: LodMesh } | null = null;
+  const adultMale = (c: Chimp) => c.sex === 'male' && (c.stage === 'adult' || c.stage === 'elder');
   function offerHero(kind: 'procedural' | 'asset', geometry: THREE.BufferGeometry) {
     if (disposed) { geometry.dispose(); return; }
     heroGeo[kind] = geometry;
@@ -820,12 +847,26 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
   const heroUnavailable = (reason: string) => { debug.hero.asset = `unavailable: ${reason}`; };
   let stopHero: (() => void) | null = null;
-  if (ctx.assets) {
+  // (Under the close coat level 3 is body.ts buildPortraitGeometry, and no model is asked for.)
+  if (ctx.assets && !ctx.coat) {
     // The manager hands over a parsed scene once its manifest is read and the file has been through its queue. A file
     // this build cannot draw is refused here, and the manager then tries the version 1 model.
-    stopHero = requestHero(ctx.assets, HERO_ASSET_PRIORITY, value => {
+    stopHero = requestHero(ctx.assets, HERO_ASSET_PRIORITY, (value, id) => {
       const model = value as { scene: THREE.Object3D; byteLength?: number };
       try {
+        if (id === ADULT_HERO_ID) {
+          if (!previewAdult) return false;
+          const geometry = adultHeroGeometry(model.scene, model.byteLength);
+          const groomGeometry = ctx.coat ? geometry.groom : closeAdultGroom(geometry.body, geometry.groom);
+          if (groomGeometry !== geometry.groom) geometry.groom.dispose();
+          const body = lodMesh(geometry.body, 3), groom = lodMesh(groomGeometry, 3, body);
+          body.mesh.name = 'chimps-lod3-adult';
+          groom.mesh.name = 'chimps-lod3-groom';
+          group.add(body.mesh, groom.mesh);
+          adult = { body, groom };
+          debug.hero.asset = id;
+          return true;
+        }
         const g = heroGeometryFromScene(model.scene, model.byteLength);
         debug.hero.asset = 'loaded';
         offerHero('asset', g);
@@ -834,8 +875,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         heroUnavailable(error instanceof Error ? error.message : String(error));
         return false;
       }
-    }, heroUnavailable);
-  } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    }, heroUnavailable, previewAdult ? 'adult-male' : ctx.heroFamily);
+  } else if (!ctx.coat && typeof window !== 'undefined' && typeof fetch === 'function') {
     void loadHeroChimpAsset({ onFail: heroUnavailable }).then(g => {
       if (!g) return;
       debug.hero.asset = 'loaded';
@@ -910,31 +951,39 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // block on them; without workers they are built after the first frames on the main thread.
   let pendingLods: number[] = [1, 0, 3];
   let lodTimer = 0;
+  const coatLevels: CoatLevel[] = ctx.coat ? ['near', 'close'] : [];
+  let pendingCoats = coatLevels.length;
   const LOD_RES = [0.0125, 0.019, 0.033, 0.009];
+  // Under a coat levels 0 and 3 are one body with a finer head, hands and feet (body.ts buildPortraitGeometry).
+  const fineBody = (level: number): level is 0 | 3 => !!ctx.coat && (level === 0 || level === 3);
   const scheduleLod = () => {
     lodTimer = window.setTimeout(() => {
       const level = pendingLods.shift();
       if (level === undefined || disposed) return;
-      makeLod(buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3).geometry, level);
+      const geometry = fineBody(level) ? buildPortraitGeometry(level) : buildChimpGeometry(LOD_RES[level], level !== 0 && level !== 3, !!ctx.coat).geometry;
+      makeLod(geometry, level);
+      if (level === 0) for (const coat of coatLevels) makeCoat(growCoat(geometry, COAT[coat]), coat);
       if (pendingLods.length) scheduleLod();
     }, 60);
   };
   let lodWorker: Worker | null = null;
   try {
     lodWorker = new Worker(new URL('./creatures/body.worker.ts', import.meta.url), { type: 'module' });
-    lodWorker.onmessage = (event: MessageEvent<{ level: number; attributes: Record<string, { array: Float32Array; itemSize: number }>; index: Uint16Array | Uint32Array }>) => {
-      const { level, attributes, index } = event.data;
-      if (disposed || (level === 3 ? heroGeo.procedural : lods[level])) return;
-      pendingLods = pendingLods.filter(l => l !== level);
+    lodWorker.onmessage = (event: MessageEvent<BodyReply>) => {
+      const { level, coat, attributes, index } = event.data;
+      if (disposed || (coat ? coats[coat] : level === 3 ? heroGeo.procedural : lods[level])) return;
+      if (coat) pendingCoats--; else pendingLods = pendingLods.filter(l => l !== level);
       const geometry = new THREE.BufferGeometry();
       for (const [name, a] of Object.entries(attributes)) geometry.setAttribute(name, new THREE.BufferAttribute(a.array, a.itemSize));
       geometry.setIndex(new THREE.BufferAttribute(index, 1));
       geometry.computeBoundingSphere();
-      makeLod(geometry, level);
-      if (!pendingLods.length) { lodWorker?.terminate(); lodWorker = null; }
+      if (coat) makeCoat(geometry, coat); else makeLod(geometry, level);
+      if (!pendingLods.length && !pendingCoats) { lodWorker?.terminate(); lodWorker = null; }
     };
     lodWorker.onerror = () => { lodWorker?.terminate(); lodWorker = null; if (!disposed && pendingLods.length) scheduleLod(); };
-    for (const level of pendingLods) lodWorker.postMessage({ level, h: LOD_RES[level], lo: level !== 0 && level !== 3 });
+    for (const level of pendingLods) {
+      lodWorker.postMessage({ level, h: LOD_RES[level], lo: level !== 0 && level !== 3, vault: !!ctx.coat, portrait: fineBody(level), coats: level === 0 ? coatLevels : [] } satisfies BodyRequest);
+    }
   } catch { lodWorker = null; scheduleLod(); }
 
   // Viewport size from a ResizeObserver: reading clientWidth/Height inside the frame forces a synchronous style
@@ -983,6 +1032,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     clip: string | null; attention: boolean; lodFade: boolean; blink: boolean; idle: boolean; w8: boolean;
     channels?: { coat?: number; belly?: number; flank?: number; lid?: number; only?: number }; idleForce?: { kind: number; site?: number; side?: 0 | 1 };
     body?: (c: Chimp) => BodyPercept | null;
+    /** Harness: gives every animal the face of this id. */ face?: number;
     /** Harness: forces the groomee posture (GROOMEE). */ groomee?: number; /** Harness: forces the resting posture in a crown (PERCH). */ perch?: number; anim?: (id: number) => Anim | undefined; feet?: (id: number) => unknown;
     /** Probe (stage W9): an animal's seat in its crown and how far its drawn body is from the bark. */ crown?: (id: number) => unknown; lodSwitches: number; lodBlends: number;
     /** Stage W6 (O): which surface the hero level draws ('none' until one has arrived), the asset's load state, its
@@ -993,10 +1043,10 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     /** GP-5: the whole-shot budget in force while a hero mesh is drawn (Infinity: none, for an A/B). */ shotBudget: number;
     /** GP-5: colour triangles submitted this frame. body is every level's mesh (hero is the hero meshes' share of it),
      * shell the layers drawn, withheld the layers the shot budget keeps back once their fade has ended. */
-    triangles: { body: number; shell: number; hero: number; withheld: number };
+    triangles: { body: number; shell: number; coat: number; hero: number; withheld: number };
   } = { clip: null, attention: true, lodFade: true, blink: true, idle: true, w8: true, anim: id => anims.get(id), lodSwitches: 0, lodBlends: 0,
     hero: { drawn: 'none', asset: 'pending', vertices: 0, swaps: 0, prefer: 'asset', id: -1 }, heroShells: false,
-    shotBudget: HERO_SHOT_TRIANGLE_BUDGET, triangles: { body: 0, shell: 0, hero: 0, withheld: 0 } };
+    shotBudget: HERO_SHOT_TRIANGLE_BUDGET, triangles: { body: 0, shell: 0, coat: 0, hero: 0, withheld: 0 } };
   // Harness probe (?debug=feet): ankle and wrist world points, stance flags, lock states and counters.
   const FEET = [B.handL, B.handR, B.footL, B.footR];
   // Limb sets for rig.ts solveLimbs, one bit per LIMB.
@@ -1042,14 +1092,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       refSpeed: 0, moveSpeed: 0, settle: 0, moving: false, stillT: 0, fastGait: false, turnRate: 0, climbDy: 0, dist: 0, strides: 0, poseDt: 0,
       gs: { f: 0, stride: 0, regime: Regime.natural }, lapse: 0, locks: [createLock(), createLock(), createLock(), createLock()], drop: 0, planted: false, bank: 0,
       inert: createInertia(POSE_SIZE), prevOut: new Float32Array(POSE_SIZE), prevCur: new Float32Array(POSE_SIZE), outVel: new Float32Array(POSE_SIZE), skip: new Uint8Array(POSE_SIZE), hold: new Float32Array(12), holdMask: 0,
-      callBend: createBendHint(), callBendActive: false,
+      bend: createBendHint(), bendActive: false,
       dbg: { clipSwitches: 0, moveToggles: 0, replants: 0 },
       attn: createAttention(), lk: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }], lookW: 0, eye: [{ x: 0, v: 0 }, { x: 0, v: 0 }], blink: createBlink(chimp.id), exert: 0,
-      branch: branchFrame(), transfer: createTransfer(), cues: createCues(), headLag: createHeadLag(), poseAge: 0, posed: -1, riding: -1, riderMode: 0, envelope: riderEnvelope(),
+      branch: branchFrame(), transfer: createTransfer(), cues: createCues(), headLag: createHeadLag(), clear: limbClearance(), poseAge: 0, posed: -1, riding: -1, riderMode: 0, envelope: riderEnvelope(),
       rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
       tx: chimp.position[0], tz: chimp.position[2], headingTarget: null,
       bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0, carry: 0, carryBlend: 0, carrierId: -1, putDown: false, holds: false,
-      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0,
+      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0, face: new Float32Array(FACE_SIZE), hood: 0,
       bristle: 0, dim: 0, fade: 0, blinkAt: hash01(chimp.id, 9) * 4, mouth: 0, grin: 0, appearanceAt: -1, deadAt: null,
       px: 0, visible: true, lod: 2, hadTips: false, drainTips: false, lodFrom: 2, lodT: 99, poseAccum: 99, lastSkinFrame: -1, head: new THREE.Vector3(), top: 1, troopColor: '#cccccc',
       pick, partnerId: -1, shellCut: 0, look: new Float32Array(3), hasLook: false, paired: false, pairClip: null, onBranch: false,
@@ -1061,7 +1111,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       drinkSimX: NaN, drinkSimZ: NaN, drinkOk: false, drinkX: 0, drinkZ: 0, drinkWet: false, drinkIx: 0, drinkIz: 0,
       pCode: 0, pSince: 0, pPub: 0, pPubAt: 0, pIndex: 0, pCount: 0, pAhead: -1, pBehind: -1, pVariant: Listen.wait, pSide: 1, patrolAt: -1e9, relBristle: 0,
       tg: createChannels(), ch: { belly: 0, flank: 0, lid: 0, arousal: 0, fear: 0, breath: 0 }, stateAt: -1,
-      breathPh: hash01(chimp.id, 53), breathAmp: 1, idle: createIdle(chimp.id), scratchK: 0, leanK: 0, glanceId: -1, bears: 0,
+      breathPh: hash01(chimp.id, 53), breathAmp: 1, callBreathWeight: 0, idle: createIdle(chimp.id), scratchK: 0, leanK: 0, glanceId: -1, bears: 0,
       scrSite: 0, scrSide: 0, scrT: 0, scrFrom: 0, scrCut: -1,
     };
     pairPool[a.slot] = { a, b: a, kind: '', sep: 0, bHeading: 0, clipA: null, clipB: null, roleA: 0, roleB: 0, tree: false, placeB: false };
@@ -1083,6 +1133,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   // Near-black to dark brown (B1); the sheen comes from the hair highlight, not a warm albedo.
   linearRGB('#121110', FUR_BLACK); linearRGB('#2b221c', FUR_BROWN);
   // Eastern chimpanzees: infants pale pink, faces freckle and darken through juvenility, adults brown to near-black.
+  // Under the coat, adult skin follows the shares counted in photographs: two in three charcoal, the rest bronze to tan.
+  const FACE_CHARCOAL = [0, 0, 0], FACE_TAN = [0, 0, 0], FACE_YOUNG = [0, 0, 0], FACE_BABY = [0, 0, 0];
+  linearRGB('#1b1716', FACE_CHARCOAL); linearRGB('#553d2f', FACE_TAN); linearRGB('#5c3a28', FACE_YOUNG); linearRGB('#7d563e', FACE_BABY);
   linearRGB('#dca697', FACE_INFANT); linearRGB('#86644f', FACE_JUV); linearRGB('#241a17', FACE_ADULT); linearRGB('#4f3a2f', FACE_LIGHT);
   const tmpA = [0, 0, 0], tmpB = [0, 0, 0];
   function updateAppearance(a: Anim) {
@@ -1098,13 +1151,24 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     else {
       mixRGB(FACE_JUV, FACE_ADULT, smoothstep(5, 16, age) * (0.85 + 0.15 * (1 - light)), tmpA);
       mixRGB(tmpA, FACE_LIGHT, light * light * 0.35, tmpB);
+      if (ctx.coat) {
+        mixRGB(FACE_CHARCOAL, FACE_TAN, 0.10 * light + 0.55 * smoothstep(0.66, 0.97, light), tmpA);
+        mixRGB(FACE_YOUNG, tmpA, smoothstep(5, 15, age), tmpB);
+      }
       a.skin.set(tmpB);
     }
+    if (ctx.coat && age < 5) mixRGB(FACE_BABY, FACE_YOUNG, smoothstep(0.5, 5, age), a.skin);
     a.mottle = clamp((smoothstep(3, 12, age) * 0.6 + smoothstep(20, 40, age) * 0.4) * (0.35 + 0.65 * hash01(c.id, 7)), 0, 1);
     a.gray = smoothstep(24, 42, age) * (0.55 + 0.45 * hash01(c.id, 8));
     a.beard = smoothstep(10, 22, age) * (0.4 + 0.5 * hash01(c.id, 11));
-    a.bald = smoothstep(16, 32, age) * (c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3);
+    // (Under a coat of real locks a bald crown is bare skin, not a paler tint, so it comes late and only thins the hair.)
+    a.bald = ctx.coat ? 0.7 * smoothstep(28, 46, age) * (c.sex === 'female' ? 1 : 0.55) * (hash01(c.id, 12) > 0.5 ? 1 : 0.2) : smoothstep(16, 32, age) * ((c.sex === 'female' ? 1 : 0.65) * (hash01(c.id, 12) > 0.25 ? 1 : 0.3));
     a.tuft = 1 - smoothstep(3, 5.5, age);
+    if (ctx.coat) {
+      const id = debug.face ?? c.id, grown = smoothstep(2, 13, age);
+      faceOf(id, id === c.id ? c.motherId ?? -1 : -1, c.sex === 'male', grown, a.face);
+      a.hood = hoodOf(id, grown);
+    }
   }
 
   function missingAnim(c: Chimp) { return !anims.has(c.id); }
@@ -1185,7 +1249,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     switch (act) {
       case 'groom':
         // Keep the surface within bent-arm reach. Face-to-face pairs need more room for their knees.
-        kind = 'groom'; sep = mutual ? 0.39 : 0.36;
+        // (On the grounded path the hands lie on the coat, poses.ts coatReach: the groomer sits up to it.)
+        const close = ctx.groundedGait || (previewAdult && adultMale(c));
+        kind = 'groom'; sep = mutual ? 0.39 : close ? 0.325 : 0.36;
         // Stage W9 (stylization; poses.ts groomerRole): a partner with an infant on its body is groomed where the infant
         // is not. Face to face the hands stay on the shoulders and head of one holding an infant on the belly.
         if (mutual) { clipB = 'groom'; roleA = groomerRole(true, b.holdsBack, b.holds && !b.holdsBack); roleB = groomerRole(true, a.holdsBack, a.holds && !a.holdsBack); bHeading = Math.PI; }
@@ -1205,6 +1271,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           roleB = groomeePosture(pick, ground, dead || b.holds, dead || (a.carry !== 0 && a.carrierId === b.id), debug.groomee);
           if (roleB === GROOMEE.prone) bHeading = (hash01(b.id, 5) > 0.5 ? 1 : -1) * Math.PI / 2;
           else if (roleB === GROOMEE.side) bHeading = 0;
+          // (A lying partner is half as deep as a seated one: at a seat's distance the groomer's arms were locked straight.)
+          if (close && (roleB === GROOMEE.prone || roleB === GROOMEE.side)) sep = 0.27;
           // Stage W9: with an infant riding on its back the receiver turns to the groomer, who works on its front
           // (before this the hands combed through the infant). Not one cradling a dead infant: it keeps its seat.
           roleA = groomerRole(false, b.holdsBack && !dead, false);
@@ -1225,19 +1293,22 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           const other = b.cues.roll;
           other.stamp = frameNo; other.partner = a.id; other.time = r.time; other.episode = r.episode; other.top = r.top;
           other.arc = r.arc; other.side = -r.side; other.grip = r.grip; other.brace = r.brace; other.r = r.r;
-          clipA = clipB = 'wrestle'; roleA = r.top === a.id ? 0 : 1; roleB = 1 - roleA; bHeading = Math.PI / 2;
+          clipA = clipB = 'wrestle'; roleA = r.top === a.id ? 0 : 1; roleB = 1 - roleA; bHeading = ctx.groundedGait ? Math.PI : Math.PI / 2;
+          if (ctx.groundedGait) sep = tussleSep(r.arc);
         }
         break;
       case 'attack':
         if (!DEFEND_OK.has(b.act)) return;
         kind = 'attack'; sep = 0.2; clipB = b.act === 'attack' ? 'attack' : 'defend'; bHeading = Math.PI / 2;
+        // Two that attack each other stand face to face and strike in turn (poses.ts FIGHT); side on, each reached across the other.
+        if (mutual) { sep = ctx.groundedGait ? BRAWL.sep : 0.32; bHeading = Math.PI; roleA = FIGHT.first; roleB = FIGHT.second; }
         break;
       case 'mate':
         kind = 'mate'; sep = 0.26; clipB = 'mate'; roleA = c.sex === 'male' ? 0 : 1; roleB = 1 - roleA; bHeading = 0;
         break;
       case 'reconcile': case 'console':
         if (!PASSIVE.has(b.act) && b.act !== 'submit' && b.act !== 'reconcile' && b.act !== 'console') return;
-        kind = 'embrace'; sep = 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
+        kind = 'embrace'; sep = ctx.groundedGait ? HUG.sep : 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
         break;
       case 'beg':
         kind = 'beg'; sep = 0.42; clipB = (bc.carryingMeat ?? 0) > 0 || b.act === 'share' ? 'share' : null; bHeading = Math.PI;
@@ -1260,7 +1331,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   }
 
   // --- Keep bodies from interpenetrating: relax target positions of nearby ground animals apart,
-  // except designed contact pairs (fights, wrestling, mating, embraces).
+  // except designed contact pairs (fights, grooming, wrestling, mating, embraces).
   const contactPairs = new Uint8Array(CAPACITY * CAPACITY);
   function separate() {
     for (let it = 0; it < 2; it++) {
@@ -1765,7 +1836,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       case 'nest': return choice('sleep', 0, null);
       case 'pant-grunt': return choice('pantGrunt', 0, null);
       case 'charge': return choice('charge', 0, null);
-      case 'attack': return choice('attack', 0, null);
+      case 'attack': return choice('attack', pairA ? a.role : FIGHT.over, null);
       case 'submit': return choice('submit', hash01(a.id, 31) > 0.7 ? 1 : 0, null);
       case 'reconcile': return choice('embrace', 0, null);
       case 'console': return choice('embrace', 1, null);
@@ -2111,6 +2182,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // Context.
     pctx.t = a.clipT; pctx.time = animClock + hash01(a.id, 13) * 100; pctx.phase = a.phase; pctx.speedU = gait === 'climb' ? a.vel / s : u; pctx.freq = freq;
     pctx.stride = gait ? a.gs.stride : 0; pctx.lapse = a.lapse; pctx.settle = a.settle; pctx.lp = limbPhase(hash01(a.id, 19), a.strides + a.phase);
+    pctx.groundedGait = ctx.groundedGait || (previewAdult && adultMale(c));
     pctx.seed = hash01(a.id, 17); pctx.stage = c.stage; pctx.male = c.sex === 'male'; pctx.age = c.age;
     pctx.injury = c.injury ?? 0; pctx.mood = c.mood ?? 'calm'; pctx.energy = c.energy ?? 1; pctx.vocal = c.vocal && (c.vocalUntil ?? 0) >= world.time ? c.vocal : null;
     pctx.cues = a.cues;
@@ -2159,8 +2231,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       pctx.tdist = hyp2(lx, lz) / s; pctx.tsize = partner.morph.size / s;
       // Partner's posed spine chain in our unit body space (it was evaluated earlier this frame when it receives).
       pctx.hasBones = (clip !== 'wrestle' || pctx.role === 0 && partner.posed === frameNo) && partner.lastSkinFrame >= 0 && partner.carry === 0;
-      if (pctx.hasBones) for (let k = 0; k < 5; k++) {
-        boneWorldAt(partner.fk, partner.bodyQ, at(partner), PAIR_BONES[k], TP, TQ4);
+      if (pctx.hasBones) for (let k = 0; k < GROOM_BONES.length; k++) {
+        boneWorldAt(partner.fk, partner.bodyQ, at(partner), GROOM_BONES[k], TP, TQ4);
         if (clip === 'wrestle') {
           inverseBody(a, TP[0], TP[1], TP[2]);
           pctx.pb.set(TVW, k * 3);
@@ -2241,7 +2313,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       let jump = 0;
       const pc = a.prevCur;
       for (let i = 3; i < PI.root; i++) jump = Math.max(jump, Math.abs(cv[i] - pc[i]));
-      for (let l = 0; l < 4; l++) { const o = PI.ik + l * 5; if (cv[o + 3] > 0.01 && pc[o + 3] > 0.01) jump = Math.max(jump, 3 * Math.abs(cv[o] - pc[o]), 3 * Math.abs(cv[o + 1] - pc[o + 1]), 3 * Math.abs(cv[o + 2] - pc[o + 2])); }
+      // At 30 fps a grounded swing can advance more than the pop threshold in one frame.
+      // Restarting the whole pose blend there drags the other three limbs off their contacts.
+      const sweep = pctx.groundedGait && !pctx.inTree && (clip === 'walk' || clip === 'sneak') ? pctx.stride * GAITS[clip].duty : 0;
+      for (let l = 0; l < 4; l++) {
+        const o = PI.ik + l * 5;
+        if (cv[o + 3] <= 0.01 || pc[o + 3] <= 0.01) continue;
+        const dz = cv[o + 2] - pc[o + 2];
+        const swing = dz > 0 && dz <= sweep && cv[o + 4] === 1 && pc[o + 4] === 1 &&
+          (cv[PI.contact + l] === 0 || pc[PI.contact + l] === 0);
+        jump = Math.max(jump, 3 * Math.abs(cv[o] - pc[o]), 3 * Math.abs(cv[o + 1] - pc[o + 1]), swing ? 0 : 3 * Math.abs(dz));
+      }
       // W10: a held clip resumes through the same blend. W8: so does a pose whose idle yawn or nod was cut short (a
       // decision beat began, a call arrived): the jaw, the lids and the head would otherwise jump in one frame, under
       // the threshold above (seen: 0.3 rad of jaw, the mouth and the eyes from open to shut in 16 ms).
@@ -2272,6 +2354,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     const blending = a.inert.t < a.inert.end;
     if (blending && a.holdMask) for (let l = 0; l < 4; l++) if (a.holdMask & (1 << l)) { const o = PI.ik + l * 5; cv[o] = a.hold[l * 3]; cv[o + 1] = a.hold[l * 3 + 1]; cv[o + 2] = a.hold[l * 3 + 2]; }
     a.prevOut.set(ov);
+    // Use the previous bend plane through a change of support or reach.
+    a.bendActive ||= a.out.poles !== a.cur.poles || clip === 'pantHoot' || prevClip === 'pantHoot';
     copyPose(a.out, a.cur);
     if (blending) applyInertia(a.inert, ov, start ? 0 : dtAnim);
     if (overrideFace || frameCut || a.track.jumped) clearCover(a);
@@ -2302,8 +2386,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // Breathing follows exertion: charges, flights and displays raise it for about a minute.
     a.exert = LOCOMOTION_FAST.has(clip) || clip === 'display' || clip === 'attack' || clip === 'charge' ? damp(a.exert, 1, 0.5, dtReal) : a.exert * Math.exp(-dtReal / 60);
     if (a.exert > 0.02 && ov[PI.ground] > 0.5) ov[B.chest * 3] += Math.sin(animClock * (1.7 + 2.8 * a.exert) + pctx.seed * 9) * 0.02 * a.exert;
-    a.callBendActive ||= clip === 'pantHoot' || prevClip === 'pantHoot';
-    const bend = a.callBendActive && a.lastSkinFrame >= 0 && !a.track.jumped && dtReal <= 0.5 ? a.callBend : undefined;
+    const bend = a.bendActive && a.lastSkinFrame >= 0 && !a.track.jumped && dtReal <= 0.5 ? a.bend : undefined;
     // Snapshot the visible skeleton once. Every contact solve below uses this same prior plane.
     chestDriver(driver, a.bodyQ, ov);
     const gain = ATTN_OFF.has(clip) ? 0 : (1 - 0.85 * a.lapse) * (clip === 'wrestle' || clip === 'tickle' ? 0.2 : 1) * clamp(1 + authoredLook, 0, 1);
@@ -2368,7 +2451,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     gripMask = 0;
     solveSupports(a, staleLimbs, bend);
     graspSupports(a, clip === 'climb' || clip === 'clingTrunk' ? bark : -1);
-    if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.callBendActive = false;
+    if (ctx.groundedGait && a.px > CLEAR_PX && a.lapse < 0.5 && a.carry === 0 && c.alive) clearBody(a, bark, clip, dtReal);
+    else if (a.clear.active) { a.clear.push.fill(0); a.clear.swing.fill(0); a.clear.active = false; }
+    if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.bendActive = false;
     // Smoothed piloerection and mouth for the shader. After a patrol's release display the coat settles slowly
     // (RELEASE_BRISTLE_TAU) instead of at once; every other animal is unchanged (relBristle stays 0).
     if (releasing(a)) a.relBristle = Math.max(a.relBristle, ov[PI.bristle]);
@@ -2476,7 +2561,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // frame's pose over this frame's, which would freeze the half rise in mid-air or keep it from starting.)
     const hold = !start && a.lastSkinFrame >= 0 && a.carry === 0 && !a.moving && a.chimp.alive && HEARD_HOLD.has(clip) && holding(H, a.slot, a.id, lastElapsed)
       && !committing(a) && !(a.intent > 0.01);
-    if (hold) a.cur.v.set(a.prevCur);
+    if (hold) { a.cur.v.set(a.prevCur); a.cur.poles = a.out.poles; }
     H.held[a.slot] = hold ? 1 : 0;
     return was && !hold;
   }
@@ -2691,7 +2776,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     for (let j = 0; j < 12; j++) t.outgoing[j] = row.points[POINT.handL + j];
     const l = t.lead, i = l * 3;
     contact.fromArray(t.outgoing, i);
-    if (next === 'ground') contact.y = ctx.groundHeight(contact.x, contact.z) + CONTACT_BASE[l] * s;
+    if (next === 'ground') contact.y = (ctx.plantedHeight?.(contact.x, contact.z) ?? ctx.groundHeight(contact.x, contact.z)) + CONTACT_BASE[l] * s;
     else if (next === 'branch') {
       contact.copy(a.branch.top);
       if (!projectBranch(a, l)) { t.mask = 0; return; }
@@ -2763,6 +2848,35 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     v.set(t.save, PI.ik);
   }
 
+  /** Drawn height (px) from which an animal's limbs are kept clear of what is round it. */
+  const CLEAR_PX = 45;
+  /** The other bodies within reach, the trunk it climbs and the ground, then the limbs that are inside any of them. */
+  function clearBody(a: Anim, bark: number, clip: string, dt: number) {
+    const s = a.morph.size, v = a.out.v, slot = a.slot;
+    OBSTACLES.n = 0;
+    for (let i = 0; i < animList.length; i++) {
+      const b = animList[i], reach = 0.75 * (s + b.morph.size);
+      if (b === a || b.lastSkinFrame < 0 || b.carry !== 0 || Math.abs(b.bx - a.bx) > reach || Math.abs(b.bz - a.bz) > reach || Math.abs(b.by - a.by) > reach) continue;
+      // Of two arms or legs that cross, one gives way: both would trade places from frame to frame.
+      addBody(a, b, slot > b.slot);
+    }
+    if (bark >= 0) {
+      const tree = treeById.get(bark);
+      if (tree && OBSTACLES.n < 60) {
+        const o = OBSTACLES.n++ * 8, caps = OBSTACLES.caps;
+        for (let end = 0; end < 2; end++) {
+          trunkPoint(tree, a.by + (end ? 1.4 : -0.2) * s, T4b);
+          inverseBody(a, T4b.x, T4b.y, T4b.z);
+          caps[o + end * 3] = TVW[0] * s; caps[o + end * 3 + 1] = TVW[1] * s; caps[o + end * 3 + 2] = TVW[2] * s; caps[o + 6 + end] = T4b.w;
+        }
+      }
+    }
+    OBSTACLES.floor = a.elevated < 0.05 && !a.seated && bark < 0 ? -a.lift : -Infinity;
+    // (A groomer's hands are laid on the coat by the clip itself, poses.ts coatReach.)
+    let held = clip === 'groom' ? ARMS : 0;
+    for (let l = 0; l < 4; l++) if (v[PI.contact + l] > 0.5 || a.transfer.mask & (1 << l)) held |= 1 << l;
+    clearLimbs(a, a.out, held, a.lastSkinFrame < 0 || a.track.jumped ? Infinity : dt);
+  }
   function trunkContacts(a: Anim, treeId: number, mask: number): boolean {
     const tree = treeById.get(treeId);
     if (!tree) return false;
@@ -2870,7 +2984,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const planeY = TVW[1] + a.by;
       // A lowering hand/foot approaches the terrain correction continuously before it plants.
       const groundK = !inGait ? 1 - smoothstep(CONTACT_BASE[l] + 0.03, CONTACT_BASE[l] + 0.16, ty) : 1;
-      const delta = clamp(ctx.groundHeight(W[0], W[2]) - planeY, -0.2 * s, 0.2 * s) * groundK * v[PI.ground];
+      const height = ctx.plantedHeight?.(W[0], W[2]) ?? ctx.groundHeight(W[0], W[2]);
+      const delta = clamp(height - planeY, -0.2 * s, 0.2 * s) * groundK * v[PI.ground];
       W[1] += delta;
       const contact = a.planted && v[PI.contact + l] > 0.5 && ty < CONTACT_BASE[l] + 0.03;
       if (contact && l >= 2) minDelta = Math.min(minDelta, delta);
@@ -2975,6 +3090,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     a.breathAmp = damp(a.breathAmp, (1 + 1.2 * a.exert) * (lying && !a.moving ? 1.6 : 1), 3, dt);
     ICTX.breath = Math.sin(a.breathPh * Math.PI * 2); ICTX.breathAmp = a.breathAmp;
     ch.breath = ICTX.breath * a.breathAmp;
+    if (ctx.groundedGait || (previewAdult && adultMale(c))) {
+      // Match the visible exhale to the call's mouth pulse. Ease out to the
+      // independent rest cycle through a call interrupted by another action.
+      const sounding = clip === 'pantHoot' && (v[PI.mouth] > 0.01 || v[PI.funnel] > 0.02);
+      a.callBreathWeight = damp(a.callBreathWeight, sounding ? 1 : 0, 8, dt);
+      const calling = 0.86 - 1.72 * smoothstep(0.03, 0.47, v[PI.mouth]);
+      ch.breath += (calling - ch.breath) * a.callBreathWeight * 0.85;
+    }
     // What may start now. Not while the body moves, is carried or patrols; not in the last seconds before it starts a
     // new act (the decision beat, stage W6, has the head and the body then) nor while it waits for company; not while
     // it listens to a call (stage W10) or calls itself (second reading of stage W13: once its pant-hoot is over it only
@@ -3080,10 +3203,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     d[p5 + 1] = 0.22 * (1 - smoothstep(3, 11, c.age ?? 20));
     // Stage W8. P5.z: the upper lid's droop (sleepiness). P6: belly, flank and the signed breath. P6.w links the coat
     // to a groomer's palms after all poses finish.
-    d[p5 + 2] = lid;
+    d[p5 + 2] = Math.max(lid, a.hood);
     writeCover(d, a.slot, a.out);
     d[p6] = w8 ? held?.belly ?? ch.belly : 0; d[p6 + 1] = w8 ? held?.flank ?? ch.flank : 0; d[p6 + 2] = w8 ? ch.breath : 0;
     d[p6 + 3] = 0;
+    if (ctx.coat) d.set(a.face, (row + ROW.P11) * 4);
   }
 
   function linkPalms(a: Anim, partner: Anim) {
@@ -3596,7 +3720,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       a.paired = true; a.partnerId = b.id; if (p.kind !== 'play') a.role = p.roleA; a.pairClip = p.clipA;
       if (p.clipB) { b.paired = true; b.partnerId = a.id; }
       else if (b.partnerId < 0) b.partnerId = a.id;
-      if (p.sep < 0.3) contactPairs[a.slot * CAPACITY + b.slot] = contactPairs[b.slot * CAPACITY + a.slot] = 1;
+      if (p.sep < 0.3 || p.kind === 'attack' || (p.kind === 'groom' && p.sep < 0.36)) contactPairs[a.slot * CAPACITY + b.slot] = contactPairs[b.slot * CAPACITY + a.slot] = 1;
       if (p.kind === 'lap') continue; // the infant is on her body: nothing to lay out
       const placeB = !!p.clipB && !actorIds[b.slot] && !placedIds[b.slot];
       if (placedIds[a.slot]) continue;
@@ -3776,6 +3900,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // One hero in the world. It takes the level only once the last holder has left it.
     const heroId = debug.hero.id = pickHero(heroPick, animList, frame.heroHint ?? -1, frame.selectedId ?? -1, dt);
     const heroFree = !heroLevelHeld(animList, heroId);
+    let drawAdult = false, closeSlot = -1, closeFade = 0;
     for (let index = 0; index < animList.length; index++) {
       const a = animList[index];
       if (!a.visible) {
@@ -3790,6 +3915,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       slotAttrs[lod].array[counts[lod]] = a.slot;
       const protect = frame.closeView || a.id === frame.selectedId;
       fadeAttrs[lod].array[counts[lod]++] = k ? bodyLodFade(k, true, protect) : 0;
+      if (lod === 3 || (k && a.lodFrom === 3)) { closeSlot = a.slot; closeFade = k ? bodyLodFade(k, lod === 3, protect) : 0; }
+      if (adult && (lod === 3 || (k && a.lodFrom === 3))) drawAdult = debug.hero.prefer === 'asset' && adultMale(a.chimp);
       if (k) {
         slotAttrs[a.lodFrom].array[counts[a.lodFrom]] = a.slot;
         fadeAttrs[a.lodFrom].array[counts[a.lodFrom]++] = bodyLodFade(k, false, protect);
@@ -3806,22 +3933,50 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     // GP-5: the bodies are what they are. Shell layers come out of what the shot's budget has left: the focal animal's
     // first, then its partner's, then the same number for every other neighbour.
     const tri = debug.triangles, layerTriangles = trianglesOf(shells[0].mesh);
-    tri.hero = counts[3] * trianglesOf(lods[3]) + (heroOut ? heroOutCount * trianglesOf(heroOut.mesh) : 0);
+    // The one holder can be fading out. Move its slot and dither to both draws together.
+    if (adult) {
+      const { body, groom } = adult;
+      body.mesh.count = drawAdult ? 1 : 0;
+      groom.mesh.count = coats.close ? 0 : body.mesh.count;   // its own few cards stand in until the coat has grown
+      if (drawAdult) {
+        body.slots.array[0] = slotAttrs[3].array[0];
+        body.fades.array[0] = fadeAttrs[3].array[0];
+        body.slots.needsUpdate = body.fades.needsUpdate = true;
+        counts[3] = 0;
+      }
+      if ((debug.hero.drawn === 'asset') !== drawAdult) {
+        debug.hero.drawn = drawAdult ? 'asset' : 'procedural';
+        debug.hero.vertices = (drawAdult ? body.mesh : lods[3]).geometry.attributes.position.count;
+        debug.hero.swaps++;
+      }
+    }
+    tri.hero = adult && drawAdult ? trianglesOf(adult.body.mesh) + adult.groom.mesh.count * trianglesOf(adult.groom.mesh)
+      : counts[3] * trianglesOf(lods[3]) + (heroOut ? heroOutCount * trianglesOf(heroOut.mesh) : 0);
     tri.body = tri.hero + counts[0] * trianglesOf(lods[0]) + counts[1] * trianglesOf(lods[1]) + counts[2] * trianglesOf(lods[2]);
+    const { near: nearCoat, close: closeCoat } = coats;
+    if (nearCoat) nearCoat.mesh.count = counts[0];
+    if (closeCoat) {
+      closeCoat.mesh.count = closeSlot < 0 ? 0 : 1;
+      closeCoat.slots.array[0] = closeSlot; closeCoat.fades.array[0] = closeFade;
+      closeCoat.slots.needsUpdate = closeCoat.fades.needsUpdate = true;
+    }
+    tri.coat = (nearCoat ? nearCoat.mesh.count * trianglesOf(nearCoat.mesh) : 0) + (closeCoat ? closeCoat.mesh.count * trianglesOf(closeCoat.mesh) : 0);
+    // Hair stands where the halo layers only suggested it.
+    const layerQ: Quality = nearCoat ? 'low' : q;
     const budgeted = tri.hero > 0 && !debug.heroShells && layerTriangles > 0;
-    let room = budgeted ? Math.max(0, debug.shotBudget - tri.body) : Infinity, others = 0, withheld = 0;
+    let room = budgeted ? Math.max(0, debug.shotBudget - tri.body - tri.coat) : Infinity, others = 0, withheld = 0;
     if (budgeted) {
       const selectedId = frame.selectedId ?? -1;
       const heroPartner = heroId >= 0 ? anims.get(heroId)?.partnerId ?? -1 : -1, selectedPartner = selectedId >= 0 ? anims.get(selectedId)?.partnerId ?? -1 : -1;
       for (let index = 0; index < animList.length; index++) {
         const a = animList[index], rank = shellRanks[a.slot] = shellRank(a, heroId, selectedId, heroPartner, selectedPartner);
-        if (rank === 2 && shellLayersWanted(a, shellK[a.slot], q, false)) others++;
+        if (rank === 2 && shellLayersWanted(a, shellK[a.slot], layerQ, false)) others++;
       }
       for (let rank = 0; rank < 2; rank++) {
         for (let index = 0; index < animList.length; index++) {
           const a = animList[index];
           if (!a.visible || shellRanks[a.slot] !== rank) continue;
-          const grant = Math.min(shellLayersWanted(a, shellK[a.slot], q, false), Math.floor(room / layerTriangles));
+          const grant = Math.min(shellLayersWanted(a, shellK[a.slot], layerQ, false), Math.floor(room / layerTriangles));
           shellGrant[a.slot] = grant; room -= grant * layerTriangles;
         }
       }
@@ -3832,7 +3987,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const a = animList[index], rank = budgeted ? shellRanks[a.slot] : 0;
       // Out of view nothing eases: the animal comes back as the budget has it, not with a coat that then thins out.
       if (!a.visible) { a.shellCut = budgeted && rank === 2 && each === 0 ? 1 : 0; continue; }
-      const k = shellK[a.slot], want = shellLayersWanted(a, k, q, debug.heroShells);
+      const k = shellK[a.slot], want = shellLayersWanted(a, k, layerQ, debug.heroShells);
       const grant = !budgeted ? want : rank < 2 ? shellGrant[a.slot] : Math.min(want, each);
       withheld += want - grant;
       // Taken away or given back over the length of a level change. While they thin out the animal draws all it asked for.
@@ -3943,7 +4098,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   function portrait(id: number, out: PortraitSubject): boolean {
     const a = anims.get(id);
     if (disposed || !a || a.lastSkinFrame < 0 || a.fade > 0.5) return false;
-    const src = lods[portraitLevel(ready, debug.hero.drawn === 'asset')].geometry;
+    const src = adult && adultMale(a.chimp) && debug.hero.prefer === 'asset' ? adult.body.mesh.geometry
+      : lods[portraitLevel(ready, !adult && debug.hero.drawn === 'asset')].geometry;
     if (src !== portraitSrc) {
       const g = new THREE.BufferGeometry();
       for (const name of ['position', 'normal', 'aSkinIndex', 'aSkinWeight', 'aRegA', 'aRegB', 'aRegC']) { const at = src.getAttribute(name); if (at) g.setAttribute(name, at); }
@@ -4034,6 +4190,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       mesh.geometry.dispose(); mesh.dispose();
     }
     for (const m of lods) if (m) { m.geometry.dispose(); m.dispose(); }
+    for (const { mesh } of Object.values(coats)) { mesh.geometry.dispose(); mesh.dispose(); }
+    if (adult) for (const { mesh } of [adult.body, adult.groom]) { mesh.geometry.dispose(); mesh.dispose(); }
     for (const { mesh } of heroMeshes.values()) { mesh.geometry.dispose(); mesh.dispose(); }
     heroMeshes.clear(); heroGeo.procedural?.dispose(); heroGeo.asset?.dispose(); heroGeo.procedural = heroGeo.asset = null; heroOut = heroNext = null;
     loGeometry.dispose(); shadowGeo.dispose(); clipMat.dispose(); shadowProxy.dispose(); xrayGeo.dispose(); xrayFill.dispose(); xrayLine.dispose(); xrayMesh.dispose(); xrayOutline.dispose();
