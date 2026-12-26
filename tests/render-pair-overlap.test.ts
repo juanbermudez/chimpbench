@@ -81,3 +81,17 @@ test('play-wrestling: through whole swaps of who is on top, no body part goes in
     st.dispose();
   }
 });
+
+test('two that groom each other: the four arms pass, and no hand goes inside the other animal', async t => {
+  for (const [name, who] of Object.entries({
+    'two males': both('groom', 5, 6, 'male', 22, 'male', 24), 'male and female': both('groom', 3, 4, 'male', 26, 'female', 23), 'two females': both('groom', 7, 9, 'female', 30, 'female', 19),
+    'a juvenile and a female': both('groom', 11, 14, 'male', 8, 'female', 28), 'an elder and an adolescent': both('groom', 2, 5, 'male', 40, 'male', 17),
+  })) {
+    const { st, ids, clips, worst } = await deepest(who, 5, 14);
+    assert.deepEqual(clips, ['groom', 'groom'], name);
+    t.diagnostic(`${name}: deepest ${(100 * worst).toFixed(1)} cm`);
+    assert.ok(worst < 0.035, `${name}: ${(100 * worst).toFixed(1)} cm inside the other (it was 4.3 to 5.3)`);
+    for (const id of ids) for (const elbow of [B.farmL, B.farmR]) assert.ok(st.joint(id, elbow).y < st.joint(id, B.head).y, `${name}: an elbow stands up over the head`);
+    st.dispose();
+  }
+});

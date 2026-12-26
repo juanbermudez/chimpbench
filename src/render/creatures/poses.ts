@@ -323,10 +323,17 @@ function groomSite(c: PoseCtx, n: number, role: number, close: boolean): readonl
   const k = Math.abs((n * 7919 + Math.round(c.seed * 977)) % (role === 0 ? 7 : 3));
   return close && role === 1 ? GROOM_FACING[k] : GROOM_SITES[role === 0 ? k : role === GROOM_LAP ? 10 + k : role === GROOM_HIGH ? 13 + k : 7 + k];
 }
-/** Two that groom each other lay their fingers over the top of the shoulder (rad from upright): from the front the hands ran into the arm the partner reaches with. */
-const GROOM_OVER = 1.1;
-/** Sites of two that groom each other face to face: both on the partner's left shoulder, so the four arms pass. Set in the middle, the hands met palm to palm between the faces. */
-const GROOM_FACING: readonly (readonly [number, number])[] = [[0.52, 0.185], [0.49, 0.2], [0.55, 0.175]];
+/** Two that groom each other face to face, each arm in its own lane (hand: height along the partner's spine chain, offset
+ * to the partner's left, tilt from upright): the left arm runs outside the partner's right one, to the top of that
+ * shoulder, and the right arm inside its left one, to the front of the other shoulder. With both hands on one shoulder
+ * the two left arms ran along the same line, 5 cm into each other; higher up, the right hand sank into the cheek.
+ * Measured on the drawn skins (tests/render-pair-overlap.test.ts). */
+export const PREEN = {
+  left: [0.5, -0.17, 1.1], right: [0.36, 0.09, 0.8],
+  poleL: [1.4, -1.2, 0.5], poleR: [0.8, -1.6, -0.5], knee: [2, 1, 0.3],
+};
+/** How far the hands go from there, site by site. */
+const GROOM_FACING: readonly (readonly [number, number])[] = [[0, 0], [-0.02, 0.012], [0.02, -0.01]];
 
 // Drawing envelopes in partner sizes. Indices are xyz offsets in pb. The shoulder
 // bar crosses the spine, so a hand must clear both, even between work sites.
@@ -1254,6 +1261,7 @@ export const TUSSLE = {
   poleL: [0.77, -0.215, 0.308], poleR: [0.464, -1.038, -0.481], knee: [0.821, 0.167, 0.516],
 };
 const TUSSLE_POLES = poles(TUSSLE.poleL, TUSSLE.poleR, TUSSLE.knee);
+const PREEN_POLES = poles(PREEN.poleL, PREEN.poleR, PREEN.knee);
 /** How far over on its back an animal is in the swap (stepRoll), 0 leaning over to 1 lying. */
 function tussleBack(c: PoseCtx): number { const roll = c.cues?.roll; return roll && roll.partner >= 0 ? roll.side > 0 ? roll.r : 1 - roll.r : c.role; }
 /** Distance between the two in the swap, by its arc (0 one over the other, 1 both seated). */
@@ -1491,9 +1499,10 @@ export const CLIPS: Record<string, Clip> = {
       const S = GROOM_SITE_S * ownTempo(c.seed, 15, 0.3);
       const n = Math.floor(T / S), u = smooth(((T / S) % 1) * S / GROOM_MOVE_S);
       const s0 = groomSite(c, n - 1, c.role, close), s1 = groomSite(c, n, c.role, close);
+      const facing = close && c.role === 1, high = facing ? PREEN.right[0] : 0, wide = facing ? PREEN.right[1] : 0;
       // The held infant's back is its far side: the point is pushed outward instead of toward the groomer.
-      const site = s0[0] + (s1[0] - s0[0]) * u, mid = close && c.role === 0 ? partnerPoint(c, site, 0)[0] : 0;
-      const pp = partnerPoint(c, site, lap ? -0.12 : 0.17 - 0.13 * lying, (s0[1] + (s1[1] - s0[1]) * u) * c.tsize);
+      const site = high + s0[0] + (s1[0] - s0[0]) * u, mid = close && c.role === 0 ? partnerPoint(c, site, 0)[0] : 0;
+      const pp = partnerPoint(c, site, lap ? -0.12 : 0.17 - 0.13 * lying, (wide + s0[1] + (s1[1] - s0[1]) * u) * c.tsize);
       // Hands lift off the hair while they move to the next site (off: toward the groomer, or away from her in the
       // lap variant); len is the stroke length. The point is read out of partnerPoint's shared buffer at once.
       const hop = sin(Math.PI * u) * (u < 1 ? 0.05 : 0), off = lap ? -0.6 : 1, len = lap ? 0.045 : 0.07;
@@ -1513,7 +1522,7 @@ export const CLIPS: Record<string, Clip> = {
         // without folding the wrist back against a descending forearm.
         const floor = 0.39 * Math.min(1, c.tsize);
         const y = (grounded ? mix(Math.max(pp[1], floor), pp[1], lying) : pp[1]) + lying * 0.1 * c.tsize;
-        const z = pp[2], tilt = lap ? Math.PI : close && c.role === 1 ? GROOM_OVER : 1.35 * lying, hand = close ? coatReach : groomReach;
+        const z = pp[2], tilt = lap ? Math.PI : 1.35 * lying, hand = close ? coatReach : groomReach;
         // Match the planned sweep even when the reach solver clips a wrist. Both hands
         // release on site changes, only the comb lifts on the quick return.
         w.hold = lap ? 1 : 1 - smooth(hop / 0.035);
@@ -1525,8 +1534,15 @@ export const CLIPS: Record<string, Clip> = {
           // Round the shoulders around the infant so the elbow poles stay outside its ribs.
           w.a(B.clavL, 0, -0.65).a(B.clavR, 0, 0.65);
           groomReach(w, c, 0, c.pb[0] + 0.045, c.pb[1], c.pb[2], 1.5 * Math.PI, 0, 0);
+        } else if (facing) {
+          w.pose.poles = PREEN_POLES;
+          const dh = s0[0] + (s1[0] - s0[0]) * u, dx = s0[1] + (s1[1] - s0[1]) * u, L = PREEN.left, R = PREEN.right;
+          let spot = partnerPoint(c, L[0] + dh, 0.17, (L[1] + dx) * c.tsize);
+          coatReach(w, c, 0, spot[0] + 0.5 * hold, spot[1], spot[2], L[2], hop, 0);
+          spot = partnerPoint(c, R[0] + dh, 0.17, (R[1] + dx) * c.tsize);
+          coatReach(w, c, 1, spot[0], spot[1] + (0.5 - pull) * len, spot[2], R[2], hop + back * 0.025, pull);
         } else hand(w, c, 0, gx + 0.065 + hold, y + 0.025, z, tilt, hop, 0);
-        hand(w, c, 1, gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * len, y + (0.5 - pull) * len * (1 - lying), z, tilt, hop + back * 0.025, pull);
+        if (!facing) hand(w, c, 1, gx - (lap ? 0.015 : 0.04) + lying * (pull - 0.5) * len, y + (0.5 - pull) * len * (1 - lying), z, tilt, hop + back * 0.025, pull);
       } else {
         if (lap) reach(w, 0, (c.hasBones ? c.pb[0] : c.tx) + 0.08, (c.hasBones ? c.pb[1] : c.ty + 0.1 * c.tsize) + 0.01, (c.hasBones ? c.pb[2] : c.tz) + 0.05 * c.tsize, -0.9, 0, 1.3, 0.3);
         else reach(w, 0, gx + 0.065 + hold, gy + 0.025, gz, -1.3, 0, 0.35, 0.35);
