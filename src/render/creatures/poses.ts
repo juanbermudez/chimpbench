@@ -1239,6 +1239,45 @@ function hug(w: Pw, c: PoseCtx): void {
   breathe(w, c);
   w.face(0.1, 0.8, 0).set('look', 0.1);
 }
+/**
+ * Play-wrestling on the drawn ground, face to face: one leans over and tickles, the other lies back and holds it off with
+ * hands and feet, and they swap by rocking through a seat with their arms round each other. Every row holds the same
+ * numbers three times: leaning over, seated, on the back. Hands are measured from the partner's root, in its size;
+ * `sizeL` and `sizeR` move them for one of another size, by how much smaller it is.
+ */
+export const TUSSLE = {
+  sep: [0.19, 0.25],
+  root: [0.333, -0.13, 0.126, -0.038, 0.138, 0.042], trunk: [0.709, 0.288, 0.429, -0.339, 0.345, 0.395, -0.979, -0.264, 0.21], chest: [-0.047, -0.073, 0.054, 0.068, 0.086, 0.123], neck: [-0.106, 0.223, 0.116, -0.311, 0.839, 0.159], head: [-0.697, -0.124, 0.598, -0.474, 0.134, 0.371, 0.177, -0.232, 0.241],
+  legL: [0.051, 0.032, 0.015, 0.121, 0.055, 0.243, 0.112, 0.218, 0.228], legR: [-0.186, 0.053, -0.007, -0.299, 0.076, 0.194, -0.388, 0.316, 0.264],
+  handL: [0.184, 0.344, 0.148, 0.278, 0.498, -0.134, 0.26, 0.533, -0.347], handR: [-0.147, 0.348, 0.163, -0.119, 0.459, -0.141, -0.189, 0.423, -0.336], palmL: [-1.183, 0.739, -1.43, 0.204, -1.56, 0.088], palmR: [-0.996, -0.387, -1.575, -0.24, -1.733, 0.172],
+  sizeL: [0.135, 0.027, -0.038], sizeR: [0.009, 0.045, -0.072],
+  poleL: [0.77, -0.215, 0.308], poleR: [0.464, -1.038, -0.481], knee: [0.821, 0.167, 0.516],
+};
+const TUSSLE_POLES = poles(TUSSLE.poleL, TUSSLE.poleR, TUSSLE.knee);
+/** How far over on its back an animal is in the swap (stepRoll), 0 leaning over to 1 lying. */
+function tussleBack(c: PoseCtx): number { const roll = c.cues?.roll; return roll && roll.partner >= 0 ? roll.side > 0 ? roll.r : 1 - roll.r : c.role; }
+/** Distance between the two in the swap, by its arc (0 one over the other, 1 both seated). */
+export function tussleSep(arc: number): number { return mix(TUSSLE.sep[0], TUSSLE.sep[1], arc); }
+let ofOver = 0, ofSit = 0, ofBack = 0;
+/** Number `i` of a row, on one smooth curve through its three poses. */
+function at(row: readonly number[], i: number): number { const n = row.length / 3; return ofOver * row[i] + ofSit * row[n + i] + ofBack * row[2 * n + i]; }
+function tussle(w: Pw, c: PoseCtx): void {
+  const H = TUSSLE, s = tussleBack(c), t = c.pairT * ownTempo(c.pairSeed ?? c.seed, 17, 0.25);
+  ofOver = (1 - s) * (1 - 2 * s); ofSit = 4 * s * (1 - s); ofBack = s * (2 * s - 1);
+  const k = c.tsize, down = Math.max(0, 2 * s - 1), up = Math.max(0, 1 - 2 * s), kick = 0.03 * down * sin(t * 5), sway = sin(t * 2.5);
+  relaxHands(w);
+  w.pose.poles = TUSSLE_POLES;
+  w.root(0.02 * up * sway, at(H.root, 0), at(H.root, 1));
+  w.r(B.hips, at(H.trunk, 0), 0, 0.12 * down * sway).r(B.spine, at(H.trunk, 1)).r(B.chest, at(H.trunk, 2) + 0.05 * up * pulse(t * 3), at(H.chest, 0) + 0.06 * sway, at(H.chest, 1));
+  w.r(B.neck, at(H.neck, 0), at(H.neck, 1)).r(B.head, at(H.head, 0) + 0.07 * up * pulse(t * 3), at(H.head, 1), at(H.head, 2) + 0.08 * sway);
+  w.ik(LIMB.legL, at(H.legL, 0), at(H.legL, 1) + kick, at(H.legL, 2) + kick).ik(LIMB.legR, at(H.legR, 0), at(H.legR, 1) - kick, at(H.legR, 2) - kick);
+  for (let i = 0; i < 2; i++) {
+    const hand = i ? H.handR : H.handL, palm = i ? H.palmR : H.palmL, size = i ? H.sizeR : H.sizeL, less = 1 - k;
+    reach(w, i as 0 | 1, c.tx + at(hand, 0) * k + size[0] * less, at(hand, 1) * k + size[1] * less + 0.025 * up * pulse(t * 4 + 2 * i), c.tz + at(hand, 2) * k + size[2] * less, at(palm, 0), 0, at(palm, 1), 0.5);
+    grip(w, i as 0 | 1, 0.3);
+  }
+  w.contact(0, 0, s < 0.6 ? 1 : 0, s < 0.6 ? 1 : 0).set('look', 0.05);
+}
 /** Which way a pair's victim takes it: down on its feet and forearms with its head covered, or on its back fending with hands and feet. */
 export const FEND = { huddle: 0, back: 1 } as const;
 export function fendStyle(pairSeed: number): number { return cyc01(0, pairSeed, 180) < 0.6 ? FEND.huddle : FEND.back; }
@@ -1566,8 +1605,9 @@ export const CLIPS: Record<string, Clip> = {
     // Paired rough-and-tumble: role 0 on top grappling, role 1 on the back kicking; roles swap.
     // (Stage W12: the two play with each other on their pair's clock at their pair's tempo. On the clip's clock every
     // pair that began in the same frame wrestled in step.)
-    const top = c.role === 0, t = c.pairT * ownTempo(c.pairSeed ?? c.seed, 17, 0.25);
-    if (top) {
+    const top = c.role === 0, t = c.pairT * ownTempo(c.pairSeed ?? c.seed, 17, 0.25), grounded = c.groundedGait && c.hasTarget && !c.inTree;
+    if (grounded) tussle(w, c);
+    else if (top) {
       crouch(w, c);
       w.root(0, 0.38, -0.05);
       const [px, py, pz] = c.hasTarget ? partnerPoint(c, 0.25, 0.05) : wrestleTarget;
@@ -1581,7 +1621,7 @@ export const CLIPS: Record<string, Clip> = {
       if (c.hasTarget) { reach(w, 0, c.tx + 0.1, 0.45, c.tz, -2.2, 0, 0, 0, 0.7); reach(w, 1, c.tx - 0.1, 0.45, c.tz, -2.2, 0, 0, 0, 0.7); }
     }
     const roll = c.cues?.roll;
-    if (roll && roll.partner >= 0) {
+    if (roll && roll.partner >= 0 && !grounded) {
       const side = roll.side;
       const arm = side > 0 ? LIMB.armL : LIMB.armR;
       const o = PI.ik + arm * 5;

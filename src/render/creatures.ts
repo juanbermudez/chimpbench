@@ -19,7 +19,7 @@ import {
   B, LIMB, PI, OFFSET, POSE_SIZE, ROW, ROW_TEXELS, boneWorldAt, computeMorph, copyPose, createFK, createMorph, createPose,
   beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPointTo, quat, solveFK, solveLimbs, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
-import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, BRAWL, HUG, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
+import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, BRAWL, HUG, tussleSep, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
 import { FACE_SIZE, faceOf, hoodOf } from './creatures/face';
 import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
@@ -1293,7 +1293,8 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
           const other = b.cues.roll;
           other.stamp = frameNo; other.partner = a.id; other.time = r.time; other.episode = r.episode; other.top = r.top;
           other.arc = r.arc; other.side = -r.side; other.grip = r.grip; other.brace = r.brace; other.r = r.r;
-          clipA = clipB = 'wrestle'; roleA = r.top === a.id ? 0 : 1; roleB = 1 - roleA; bHeading = Math.PI / 2;
+          clipA = clipB = 'wrestle'; roleA = r.top === a.id ? 0 : 1; roleB = 1 - roleA; bHeading = ctx.groundedGait ? Math.PI : Math.PI / 2;
+          if (ctx.groundedGait) sep = tussleSep(r.arc);
         }
         break;
       case 'attack':

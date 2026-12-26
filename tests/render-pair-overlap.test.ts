@@ -63,3 +63,21 @@ test('a fight: over a huddled victim, over one on its back and face to face, no 
   }
   assert.deepEqual([...styles].sort(), ['face to face', 'huddled', 'on its back'], 'the pairs show all three');
 });
+
+// Both do the same to each other: wrestling in play (which pairs wrestle and which tickle is by their ids) or grooming.
+const both = (action: 'play' | 'groom', a: number, b: number, sexA: Who['sex'], ageA: number, sexB: Who['sex'], ageB: number): Who[] => [{ id: a, age: ageA, sex: sexA, action, target: b, x: 0.7 }, { id: b, age: ageB, sex: sexB, action, target: a, x: 0 }];
+
+test('play-wrestling: through whole swaps of who is on top, no body part goes inside the other animal', async t => {
+  for (const [name, most, who] of [
+    ['two juveniles', 0.02, both('play', 1, 3, 'male', 7, 'male', 8)], ['a juvenile and its mother', 0.02, both('play', 3, 4, 'male', 7, 'female', 24)], ['two males', 0.02, both('play', 1, 3, 'male', 23, 'male', 24)],
+    ['an adolescent and a male', 0.02, both('play', 4, 8, 'male', 12, 'male', 30)], ['two young females', 0.02, both('play', 13, 20, 'female', 7, 'female', 8)],
+    // (Far apart in size the big one's hand still presses into the small one's upper arm.)
+    ['an infant and a juvenile', 0.05, both('play', 2, 5, 'female', 3, 'male', 7)],
+  ] as const) {
+    const { st, clips, worst } = await deepest(who, 6, 14);
+    assert.deepEqual(clips, ['wrestle', 'wrestle'], name);
+    t.diagnostic(`${name}: deepest ${(100 * worst).toFixed(1)} cm`);
+    assert.ok(worst < most, `${name}: ${(100 * worst).toFixed(1)} cm inside the other (two juveniles were 8.7)`);
+    st.dispose();
+  }
+});
