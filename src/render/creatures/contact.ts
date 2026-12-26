@@ -12,19 +12,20 @@ export interface ContactBody { fk: FKState; morph: Morph; bodyQ: Float32Array; b
 export interface LimbClearance { push: Float32Array; swing: Float32Array; active: boolean }
 export const limbClearance = (): LimbClearance => ({ push: new Float32Array(12), swing: new Float32Array(4), active: false });
 
-// A body as capsules between two points fixed to its bones, in bind metres (offsets from the joint, then the radius).
-// The trunk hangs forward of its joints. Fitted a little inside the drawn skin, so that a hand resting on a coat is
-// left where its clip put it.
+// A body as tapered capsules between two points fixed to its bones, in bind metres (offsets from the joint, then the
+// radius at each end). The trunk hangs forward of its joints and is fitted a little inside the drawn skin, so that a hand
+// resting on a coat is left where its clip put it. The limbs are as thick as they are drawn: thinner ones let two arms
+// that cross sink 3 cm into each other and still count as clear.
 const TORSO: readonly (readonly number[])[] = [
-  [B.hips, 0, -0.03, 0.02, B.chest, 0, 0, 0.02, 0.118], [B.chest, 0, 0, 0.02, B.neck, 0, 0, 0.02, 0.111],
-  [B.uarmL, 0, 0, 0, B.uarmR, 0, 0, 0, 0.062], [B.neck, 0, 0.02, 0, B.head, 0, 0.055, 0.008, 0.076], [B.head, 0, 0.045, 0.05, B.head, 0, 0, 0.098, 0.040],
+  [B.hips, 0, -0.03, 0.02, B.chest, 0, 0, 0.02, 0.118, 0.118], [B.chest, 0, 0, 0.02, B.neck, 0, 0, 0.02, 0.111, 0.111],
+  [B.uarmL, 0, 0, 0, B.uarmR, 0, 0, 0, 0.062, 0.062], [B.neck, 0, 0.02, 0, B.head, 0, 0.055, 0.008, 0.076, 0.076], [B.head, 0, 0.045, 0.05, B.head, 0, 0, 0.098, 0.040, 0.040],
 ];
 const LIMB_CAPS: readonly (readonly number[])[] = [
-  [B.uarmL, 0, 0, 0, B.farmL, 0, 0, 0, 0.046], [B.uarmR, 0, 0, 0, B.farmR, 0, 0, 0, 0.046], [B.farmL, 0, 0, 0, B.handL, 0, 0, 0, 0.036], [B.farmR, 0, 0, 0, B.handR, 0, 0, 0, 0.036],
-  [B.thighL, 0, 0, 0, B.shinL, 0, 0, 0, 0.060], [B.thighR, 0, 0, 0, B.shinR, 0, 0, 0, 0.060], [B.shinL, 0, 0, 0, B.footL, 0, 0, 0, 0.040], [B.shinR, 0, 0, 0, B.footR, 0, 0, 0, 0.040],
+  [B.uarmL, 0, 0, 0, B.farmL, 0, 0, 0, 0.066, 0.054], [B.uarmR, 0, 0, 0, B.farmR, 0, 0, 0, 0.066, 0.054], [B.farmL, 0, 0, 0, B.handL, 0, 0, 0, 0.055, 0.028], [B.farmR, 0, 0, 0, B.handR, 0, 0, 0, 0.055, 0.028],
+  [B.thighL, 0, 0, 0, B.shinL, 0, 0, 0, 0.078, 0.060], [B.thighR, 0, 0, 0, B.shinR, 0, 0, 0, 0.078, 0.060], [B.shinL, 0, 0, 0, B.footL, 0, 0, 0, 0.058, 0.036], [B.shinR, 0, 0, 0, B.footR, 0, 0, 0, 0.058, 0.036],
 ];
-const STRIDE = 7, MOST = 64;
-/** What the animal being solved must stay out of: capsules (two ends and a radius) and the ground, in its own body space. */
+const STRIDE = 8, MOST = 80, ROW = 10;
+/** What the animal being solved must stay out of: capsules (two ends, and the radius at each) and the ground, in its own body space. */
 export const OBSTACLES = { caps: new Float64Array(MOST * STRIDE), n: 0, /** Height of the ground, −Infinity off it. */ floor: -Infinity };
 const flatten = (t: readonly (readonly number[])[]) => Float64Array.from(t.flat());
 const TORSO_F = flatten(TORSO), LIMB_F = flatten(LIMB_CAPS);
@@ -44,7 +45,7 @@ export function addBody(a: ContactBody, b: ContactBody, limbs: boolean): void {
 }
 function addCapsules(b: ContactBody, table: Float64Array): void {
   const { q, p } = b.fk, m = b.morph, s = m.size, caps = OBSTACLES.caps;
-  for (let c = 0; c < table.length && OBSTACLES.n < MOST; c += 9) {
+  for (let c = 0; c < table.length && OBSTACLES.n < MOST; c += ROW) {
     const o = OBSTACLES.n * STRIDE;
     for (let end = 0; end < 2; end++) {
       const i = c + end * 4, bone = table[i], j = bone * 3, k = bone * 4;
@@ -58,7 +59,8 @@ function addCapsules(b: ContactBody, table: Float64Array): void {
       caps[o + end * 3 + 1] = y + qw * ty + qz * tx - qx * tz + REL[5];
       caps[o + end * 3 + 2] = z + qw * tz + qx * ty - qy * tx + REL[6];
     }
-    caps[o + 6] = table[c + 8] * s * Math.min(1.1, m.scale[table[c] * 3]);
+    const thick = s * Math.min(1.1, m.scale[table[c] * 3]);
+    caps[o + 6] = table[c + 8] * thick; caps[o + 7] = table[c + 9] * thick;
     OBSTACLES.n++;
   }
 }
@@ -71,17 +73,22 @@ function deepest(o: number): void {
     let mx = x - caps[i], my = y - caps[i + 1], mz = z - caps[i + 2];
     const u = Math.max(0, Math.min(1, (mx * dx + my * dy + mz * dz) / Math.max(1e-9, dx * dx + dy * dy + dz * dz)));
     mx -= dx * u; my -= dy * u; mz -= dz * u;
-    const d = Math.sqrt(mx * mx + my * my + mz * mz), depth = caps[i + 6] + r - d;
+    const d = Math.sqrt(mx * mx + my * my + mz * mz), depth = caps[i + 6] + (caps[i + 7] - caps[i + 6]) * u + r - d;
     if (depth > most && d > 1e-5) { most = depth; nx = mx / d; ny = my / d; nz = mz / d; }
   }
-  if (OBSTACLES.floor + r - y > most) { most = OBSTACLES.floor + r - y; nx = 0; ny = 1; nz = 0; }
+  // (Soft flesh flattens on the ground, so a limb may lie nearer to it than it is thick.)
+  if (OBSTACLES.floor + 0.8 * r - y > most) { most = OBSTACLES.floor + 0.8 * r - y; nx = 0; ny = 1; nz = 0; }
   HIT[0] = nx * most; HIT[1] = ny * most; HIT[2] = nz * most;
 }
 
-/** Thickness along a limb, in bind metres: at 0.6 of the upper segment, the joint, the middle of the lower one, the wrist or ankle, the palm or ball of the foot. */
-const ARM_R = Float64Array.of(0.045, 0.040, 0.034, 0.020, 0.010), LEG_R = Float64Array.of(0.058, 0.048, 0.040, 0.028, 0.012);
+/** Thickness along a limb, in bind metres: at the places of ALONG, then the wrist or ankle, then the palm or ball of the foot. */
+const ARM_R = Float64Array.of(0.062, 0.056, 0.053, 0.050, 0.038, 0.024, 0.010), LEG_R = Float64Array.of(0.070, 0.066, 0.060, 0.052, 0.042, 0.030, 0.012);
+/** Where a bend is tried: along the upper segment (0..1), at the joint, and along the lower one (1..2). */
+const ALONG = Float64Array.of(0.4, 0.7, 1, 1.35, 1.7), TRIED = ALONG.length;
 const DIGIT = Int8Array.of(B.fingL, B.fingR, B.toeL, B.toeR), TIP = Int8Array.of(B.fingL2, B.fingR2, B.toeL, B.toeR);
-const SWING_STEP = 0.2, SWING_STEPS = 8;
+/** Steps tried to each side. Fewer for a hand that is held where it is: in mutual grooming each one's hand lies on the arm the
+ * other would swing away. */
+const SWING_STEP = 0.2, SWING_STEPS = 11, SWING_HELD = 5;
 /** A limb is moved no further than this at its end, in body sizes: beyond it the layout or the clip is wrong, not the limb. */
 const PUSH_MAX = 0.2;
 /** Wrist and elbow rates of the easing (per second), and the elbow's fastest turn (rad/s). */
@@ -105,7 +112,7 @@ export function clearLimbs(a: ContactBody & { clear: LimbClearance }, pose: Pose
       for (let it = 0; it < 12; it++) {
         const at = it & 3, j = at === 0 ? e : at === 1 ? digit : at === 2 ? tip : l, f = at === 2 ? out : at === 3 ? 0.5 : 1, g = at === 3 ? 0.5 : 1;
         END[0] = p[e] + (p[j] - p[e]) * f + x * g; END[1] = p[e + 1] + (p[j + 1] - p[e + 1]) * f + y * g; END[2] = p[e + 2] + (p[j + 2] - p[e + 2]) * f + z * g;
-        HIT[3] = (at === 0 ? R[3] : at === 3 ? R[2] : R[4]) * s;
+        HIT[3] = (at === 0 ? R[5] : at === 3 ? R[3] : R[6]) * s;
         deepest(0);
         x += HIT[0] / g; y += HIT[1] / g; z += HIT[2] / g;
       }
@@ -125,15 +132,16 @@ export function clearLimbs(a: ContactBody & { clear: LimbClearance }, pose: Pose
     const jx = p[l] - rx, jy = p[l + 1] - ry, jz = p[l + 2] - rz, along = jx * cx + jy * cy + jz * cz;
     const tx = jx - cx * along, ty = jy - cy * along, tz = jz - cz * along, bx = cy * tz - cz * ty, by = cz * tx - cx * tz, bz = cx * ty - cy * tx;
     const last = clear.swing[limb];
+    const tries = 2 * (limb < 2 && held & (1 << limb) ? SWING_HELD : SWING_STEPS);
     let best = Infinity, want = 0;
-    if (OBSTACLES.n) for (let n = 0; n <= SWING_STEPS * 2; n++) {
+    if (OBSTACLES.n) for (let n = 0; n <= tries; n++) {
       const angle = (n & 1 ? 1 : -1) * ((n + 1) >> 1) * SWING_STEP, ca = Math.cos(angle), sa = Math.sin(angle);
       const kx = rx + cx * along + tx * ca + bx * sa, ky = ry + cy * along + ty * ca + by * sa, kz = rz + cz * along + tz * ca + bz * sa;
       let cost = 0;
-      for (let i = 0; i < 3; i++) {
-        if (i === 0) { END[0] = rx + (kx - rx) * 0.6; END[1] = ry + (ky - ry) * 0.6; END[2] = rz + (kz - rz) * 0.6; }
-        else if (i === 1) { END[0] = kx; END[1] = ky; END[2] = kz; }
-        else { END[0] = (kx + ex) * 0.5; END[1] = (ky + ey) * 0.5; END[2] = (kz + ez) * 0.5; }
+      for (let i = 0; i < TRIED; i++) {
+        const f = ALONG[i];
+        if (f <= 1) { END[0] = rx + (kx - rx) * f; END[1] = ry + (ky - ry) * f; END[2] = rz + (kz - rz) * f; }
+        else { END[0] = kx + (ex - kx) * (f - 1); END[1] = ky + (ey - ky) * (f - 1); END[2] = kz + (ez - kz) * (f - 1); }
         HIT[3] = R[i] * s;
         deepest(0);
         cost += Math.sqrt(HIT[0] * HIT[0] + HIT[1] * HIT[1] + HIT[2] * HIT[2]) / s;

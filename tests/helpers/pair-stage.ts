@@ -7,6 +7,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import type { Action, CallKind, Chimp, LifeStage, Mood, Sex, World } from '../../src/types';
 import { createCreatures, type Anim, type CreatureFrame, type CreatureLayer } from '../../src/render/creatures';
+import { buildPortraitGeometry } from '../../src/render/creatures/body';
 import { adultHeroGeometry } from '../../src/render/creatures/body-hero';
 import { B, ROW_TEXELS, boneWorld } from '../../src/render/creatures/rig';
 import { installDom, stubContainer } from './dom-stub';
@@ -16,7 +17,7 @@ export interface Who { id: number; age: number; sex: Sex; action: Action; target
 type Layer = CreatureLayer & { gpu: { rows: THREE.DataTexture }; debug: { anim(id: number): Anim | undefined; groomee?: number; blink: boolean; idle: boolean } };
 
 const stageOf = (age: number): LifeStage => age < 5 ? 'infant' : age < 9 ? 'juvenile' : age < 15 ? 'adolescent' : age < 35 ? 'adult' : 'elder';
-let adult: Promise<THREE.BufferGeometry> | undefined;
+let adult: Promise<THREE.BufferGeometry> | undefined, closeBody: THREE.BufferGeometry | undefined;
 /** The sculpted adult male's body, as the hero level draws it. */
 export function adultBody(): Promise<THREE.BufferGeometry> {
   return adult ??= (async () => {
@@ -27,9 +28,9 @@ export function adultBody(): Promise<THREE.BufferGeometry> {
 }
 
 /** `grounded`: the ground path of the WebGPU scene (scene-webgpu.ts); without it, the default WebGL scene's. */
-export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?: number; idle?: boolean; /** Every animal skinned on the procedural body, as the close coat draws it. */ procedural?: boolean } = {}) {
+export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?: number; idle?: boolean; /** Every animal skinned on the procedural body, as the close coat draws it. */ procedural?: boolean; /** Every animal skinned on the body the forest draws up close, with its fingers and toes. */ close?: boolean } = {}) {
   installDom();
-  const male = await adultBody(), other = bodyLevel('lod1');
+  const other = opts.close ? closeBody ??= buildPortraitGeometry(0) : bodyLevel('lod1'), male = opts.close ? other : await adultBody();
   const chimps = who.map((o, i) => ({
     id: o.id, name: `C${o.id}`, troopId: 0, natalTroopId: 0, sex: o.sex, age: o.age, stage: stageOf(o.age), position: [o.x ?? i * 0.7, 0, o.z ?? 0], heading: 0,
     action: o.action, targetId: o.target ?? -1, actionTime: 600, hunger: 0.3, thirst: 0.3, energy: 0.8, social: 0.5, stress: 0.2, health: 1, rank: 0.5, elo: 1000, rankOrder: 0,
@@ -81,7 +82,7 @@ export type PairStage = Awaited<ReturnType<typeof pairStage>>;
 
 const strongest = new WeakMap<THREE.BufferGeometry, Uint8Array>();
 /** The bone that moves each vertex most. */
-function boneOf(g: THREE.BufferGeometry): Uint8Array {
+export function boneOf(g: THREE.BufferGeometry): Uint8Array {
   let d = strongest.get(g);
   if (!d) {
     const si = g.getAttribute('aSkinIndex'), sw = g.getAttribute('aSkinWeight');
@@ -142,4 +143,40 @@ export function gap(a: Skin, bones: readonly number[], b: Skin, stride = 3): num
   let near = Infinity, deep = 0;
   a.vertices(bones).forEach((v, i) => { if (i % stride) return; const d = b.distance(a.p[v * 3], a.p[v * 3 + 1], a.p[v * 3 + 2]) / a.size; if (d < 0) deep = Math.min(deep, d); else near = Math.min(near, d); });
   return deep < 0 ? deep : near;
+}
+// Inside: signed crossings of the vertical ray above the point, over a grid of columns. Depth: the nearest triangle, over a grid of cells.
+const G = 0.05, put = (m: Map<number, number[]>, k: number, t: number) => { const l = m.get(k); if (l) l.push(t); else m.set(k, [t]); };
+/**
+ * A skin made ready for thousands of "how deep is this point" questions, which Skin.distance takes too long over. Inside:
+ * signed crossings of the vertical line through the point, over a grid of columns. Depth: the nearest triangle, over a grid of cells.
+ */
+export class Solid {
+  col = new Map<number, number[]>(); cell = new Map<number, number[]>(); lo = [1e9, 1e9, 1e9]; hi = [-1e9, -1e9, -1e9];
+  constructor(readonly s: Skin) {
+    const p = s.p, ix = s.g.index!.array;
+    for (let i = 0; i < p.length; i++) { this.lo[i % 3] = Math.min(this.lo[i % 3], p[i]); this.hi[i % 3] = Math.max(this.hi[i % 3], p[i]); }
+    for (let t = 0; t < ix.length; t += 3) {
+      const v = [0, 1, 2].map(c => [0, 1, 2].map(k => p[ix[t + k] * 3 + c])), a = v.map(q => Math.floor(Math.min(...q) / G)), b = v.map(q => Math.floor(Math.max(...q) / G));
+      for (let i = a[0]; i <= b[0]; i++) for (let k = a[2]; k <= b[2]; k++) { put(this.col, i * 4096 + k, t); for (let j = a[1]; j <= b[1]; j++) put(this.cell, (i * 4096 + k) * 4096 + j, t); }
+    }
+  }
+  /** To the nearest vertex: enough for how near a palm is. */
+  near(x: number, y: number, z: number): number { const p = this.s.p; let q = 1; for (let i = 0; i < p.length; i += 3) { const a = p[i] - x, b = p[i + 1] - y, c = p[i + 2] - z, d = a * a + b * b + c * c; if (d < q) q = d; } return Math.sqrt(q); }
+  depth(x: number, y: number, z: number): number {
+    if (x < this.lo[0] || y < this.lo[1] || z < this.lo[2] || x > this.hi[0] || y > this.hi[1] || z > this.hi[2]) return 0;
+    const p = this.s.p, ix = this.s.g.index!.array, ci = Math.floor(x / G), ck = Math.floor(z / G), cj = Math.floor(y / G); let turn = 0, under = 0;
+    for (const t of this.col.get(ci * 4096 + ck) ?? []) {
+      const i = ix[t] * 3, j = ix[t + 1] * 3, k = ix[t + 2] * 3, ax = p[i] - x, az = p[i + 2] - z, bx = p[j] - x, bz = p[j + 2] - z, cx = p[k] - x, cz = p[k + 2] - z;
+      const u = bx * cz - cx * bz, v = cx * az - ax * cz, w = ax * bz - bx * az;
+      if (!((u > 0 && v > 0 && w > 0) || (u < 0 && v < 0 && w < 0))) continue;
+      const sum = u + v + w; if ((u * p[i + 1] + v * p[j + 1] + w * p[k + 1]) / sum > y) turn += sum < 0 ? 1 : -1; else under -= sum < 0 ? 1 : -1;
+    }
+    if (Math.min(turn, under) < 1) return 0;   // (Both ways: the patches of the close-up body have open rims.)
+    const at = new THREE.Vector3(x, y, z), tri = new THREE.Triangle(), n = new THREE.Vector3(); let best = 1;
+    for (let r = 0; r < 6 && best > (r - 1) * G; r++) for (let i = -r; i <= r; i++) for (let j = -r; j <= r; j++) for (let k = -r; k <= r; k++) {
+      if (Math.max(Math.abs(i), Math.abs(j), Math.abs(k)) !== r) continue;
+      for (const t of this.cell.get(((ci + i) * 4096 + ck + k) * 4096 + cj + j) ?? []) { tri.a.fromArray(p, ix[t] * 3); tri.b.fromArray(p, ix[t + 1] * 3); tri.c.fromArray(p, ix[t + 2] * 3); best = Math.min(best, tri.closestPointToPoint(at, n).distanceTo(at)); }
+    }
+    return best < 1 ? best : 0;
+  }
 }

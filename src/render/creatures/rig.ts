@@ -111,7 +111,8 @@ LIMBS.forEach((limb, i) => { LIMB_OF_UPPER[limb.upper] = i; });
 // Body-space bend directions, mirrored about X for the right limbs. Clips without
 // these use the parent-relative poles in LIMBS, including on a trunk or branch.
 type Pole = readonly [number, number, number];
-interface LimbPoles { readonly elbow: Pole; readonly knee: Pole }
+/** `elbowR`: the right elbow's own direction (its x is mirrored like the left's), for arms that do different things. */
+interface LimbPoles { readonly elbow: Pole; readonly knee: Pole; readonly elbowR?: Pole }
 export interface Pose { v: Float32Array; poles: LimbPoles | null; propR: number; propL: number; propMouth: number; }
 export function createPose(): Pose { return { v: new Float32Array(POSE_SIZE), poles: null, propR: 0, propL: 0, propMouth: 0 }; }
 
@@ -592,7 +593,7 @@ function solveLimb(pose: Pose, m: Morph, fk: FKState, limbIndex: number, bend: B
   dx /= d; dy /= d; dz /= d; d = dClamped;
   // Flex axis h = pole × dir: rotating about h moves the distal bone away from the pole.
   if (pose.poles) {
-    const pole = limbIndex < 2 ? pose.poles.elbow : pose.poles.knee;
+    const pole = limbIndex > 1 ? pose.poles.knee : limbIndex === 1 && pose.poles.elbowR || pose.poles.elbow;
     TV[9] = limbIndex % 2 ? -pole[0] : pole[0]; TV[10] = pole[1]; TV[11] = pole[2];
   } else {
     SN[0] = limb.pole[0]; SN[1] = limb.pole[1]; SN[2] = limb.pole[2];

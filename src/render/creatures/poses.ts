@@ -1143,20 +1143,137 @@ export const BLOW_S = 0.52, BLOW_LANDS = 0.74;
 export function fightBlows(c: Pick<PoseCtx, 'pairT' | 'pairSeed' | 'seed'>): number { return c.pairT * ownTempo(c.pairSeed ?? c.seed, 21, 0.18) / BLOW_S; }
 /** Height of a striking hand, 0 on the coat and 1 wound up: raised over half the blow, swung down in a quarter, then left where it lands. */
 function swing(v: number): number { return v < 0.5 ? smooth(v / 0.5) : v < BLOW_LANDS ? 1 - ((v - 0.5) / (BLOW_LANDS - 0.5)) ** 1.5 : 0; }
+/** How far out, up and forward a blow bows on its way. */
+const SWING_ROUND = [0.09, 0.05, 0.24] as const;
 /** A fighting hand `h` of the way from where it lies on the partner (x, y, z) to wound up beside the head (wx, wy, wz).
  * It swings round the shoulder: on a straight line it passed close by the joint and the elbow whipped round it. */
-function strike(w: Pw, arm: 0 | 1, h: number, x: number, y: number, z: number, wx: number, wy: number, wz: number, pitch: number, close: number): void {
+function strike(w: Pw, arm: 0 | 1, h: number, x: number, y: number, z: number, wx: number, wy: number, wz: number, pitch: number, close: number, round: readonly number[] = SWING_ROUND): void {
   const sx = arm ? -1 : 1, arc = sin(Math.PI * h);
-  reach(w, arm, mix(x, wx, h) + sx * 0.09 * arc, mix(y, wy, h) + 0.05 * arc, mix(z, wz, h) + 0.24 * arc, mix(pitch, -2.5, h), 0, 0, 0.8);
+  reach(w, arm, mix(x, wx, h) + sx * round[0] * arc, mix(y, wy, h) + round[1] * arc, mix(z, wz, h) + round[2] * arc, mix(pitch, -2.5, h), 0, 0, 0.8);
   grip(w, arm, close);
+}
+/** Bend directions from tuned numbers. */
+type PoleOf = readonly [number, number, number];
+const poles = (elbow: number[], elbowR: number[], knee: number[]) => ({ elbow, elbowR, knee }) as unknown as { elbow: PoleOf; elbowR: PoleOf; knee: PoleOf };
+/**
+ * A seated hug on the drawn ground: chest to chest, the legs side by side, the right arm over the partner's shoulder with
+ * the hand on its back, the left one under its arm round the waist. Face to face each one's low arm lies under the
+ * other's high one. Reaches are in the partner's size, from its shoulder (`high`) and the middle of its trunk (`low`): across,
+ * up, past it, then the hand's angles and how firmly they hold. The numbers of this and the fights below come from a search
+ * for the least skin inside skin with the palms on the coat; tests/render-pair-overlap.test.ts holds the result.
+ */
+export const HUG = {
+  sep: 0.217, root: [0.132, 0.04], trunk: [0.234, -0.232, -0.106, 0.153], neck: [0.384, -0.57, 0.78], head: [0.466, 0.067, 0.396], legs: [0.088, 0.188, -0.29, 0.245],
+  high: [0.056, 0.099, 0.008, -0.843, -0.022, -0.947, 1.092], low: [0.19, 0.051, 0.005, -1.096, 0.035, 1.257, 0.825], poleHigh: [0.621, 0.729, 0.12], poleLow: [1.832, -1.034, 0.322], grip: [0.426, 0.661], knee: [1.453, 0.671, 0.438],
+};
+const HUG_POLES = poles(HUG.poleLow, HUG.poleHigh, HUG.knee);
+/**
+ * Over a victim on the drawn ground, by the way it takes it (fendStyle). The first rows are the attacker's (`hold`: how far
+ * to each side of the middle of the back its hands lie, off the coat, along the back, then their pitch), the v rows the victim's.
+ */
+export const OVER = {
+  root: [0.489, -0.017], trunk: [0.997, 0.147, 0.197], neck: [-0.148, 0.11, -0.059], head: [0.108, 0.054, 0.019], legs: [0.237, -0.011, -0.192, -0.048], wind: [0.388, 1.038, 0.12], round: [0.073, 0.026, 0.134], hold: [0.108, 0.08, -0.063, -1.353, 0.141], pole: [0.565, -0.52, -0.489], knee: [0.19, 0.513, 0.483],
+  vRoot: [0.182, -0.236], vTrunk: [1.216, 0.278, 0.155], vHead: [-0.068, 0.473], vLegs: [0.146, -0.189, -0.279, -0.137], vHandL: [0.065, 0.143, 0.26], vHandR: [-0.036, 0.216, 0.17], vPalm: [-2.607, 0.52, 0.629], vPole: [0.533, -0.477, 0.618], vKnee: [1.11, 0.091, 1.266],
+};
+export const FENDED = {
+  root: [0.488, -0.075], trunk: [0.822, 0.371, 0.07], neck: [-0.375, -0.125, -0.212], head: [-0.418, -0.106, 0.05], legs: [0.04, -0.065, -0.093, -0.055], wind: [0.409, 1.049, 0.124], round: [0.143, 0.085, 0.246], hold: [0.15, 0.072, -0.033, -1.26, 0.464], pole: [0.644, -0.463, -0.108], knee: [0.26, 0.167, 1.121],
+  vRoot: [0.152, 0.269], vTrunk: [-1.511, 0.055, 0.177], vHead: [0.26, 0.118], vThigh: [-1.078, 0.704, 1.555, 0.095], vHandL: [0.144, 0.203, -0.257], vHandR: [-0.027, 0.261, -0.308], vPalm: [0.245, 0.275, -0.018], vPole: [1.49, -0.014, 0.893], vKnee: [-0.075, 1.196, 0.067],
+};
+const OVER_POLES = poles(OVER.pole, OVER.pole, OVER.knee), FENDED_POLES = poles(FENDED.pole, FENDED.pole, FENDED.knee), HUDDLED_POLES = poles(OVER.vPole, OVER.vPole, OVER.vKnee), ONBACK_POLES = poles(FENDED.vPole, FENDED.vPole, FENDED.vKnee);
+/** Astride the victim, one hand holding it down while the other strikes, in turn; the trunk goes into each blow. */
+function overGrounded(w: Pw, c: PoseCtx): void {
+  const back = fendStyle(c.pairSeed ?? c.seed) === FEND.back, H = back ? FENDED : OVER;
+  crouch(w, c);
+  w.pose.poles = back ? FENDED_POLES : OVER_POLES;
+  const n = fightBlows(c), side: 0 | 1 = Math.floor(n) % 2 ? 1 : 0, up = swing(n % 1), t = ownClock(c.t, c.seed, 22, 4, 0.2);
+  const over = c.hasTarget && c.hasBones ? clamp(0.3 * c.pb[0] + 0.7 * c.pb[6], -0.24, 0.24) : 0;
+  w.root(over + (side ? 0.03 : -0.03) * up, H.root[0] + 0.035 * up, H.root[1]);
+  w.ik(LIMB.legL, over + H.legs[0], 0.08, H.legs[1]).ik(LIMB.legR, over + H.legs[2], 0.08, H.legs[3]);
+  w.r(B.hips, H.trunk[0] - 0.12 * up, 0.05 * sin(t * 1.3), (side ? -0.07 : 0.07) * up).r(B.spine, H.trunk[1]).r(B.chest, H.trunk[2] - 0.14 * up, (side ? -0.26 : 0.26) * up);
+  w.r(B.neck, H.neck[0] + 0.1 * up, H.neck[1], H.neck[2]).r(B.head, H.head[0], H.head[1], H.head[2]);
+  const [px, py, pz] = c.hasTarget ? partnerPoint(c, H.hold[4], 0) : attackTarget;
+  for (let k = 0; k < 2; k++) {
+    const arm = k as 0 | 1, sx = arm ? -1 : 1, h = arm === side ? up : 0, x = px + sx * H.hold[0], z = pz + H.hold[2], y = c.hasBones ? py + coatAlong(c, x, py, z, 0, 1, 0, H.hold[1]) : py + 0.12;
+    strike(w, arm, h, x, y, z, over + sx * H.wind[0], H.wind[1], H.wind[2], H.hold[3], arm === side ? 0.25 : 0.7, H.round);
+  }
+  w.set('bristle', 1).face(0.8, 0, 0.9).set('look', 0.5);
+}
+/** Its victim, flinching as each blow lands (fightBlows). */
+function defendGrounded(w: Pw, c: PoseCtx): void {
+  const t = ownClock(c.t, c.seed, 23, 4, 0.2), jolt = Math.exp(-((((fightBlows(c) % 1) - BLOW_LANDS - 0.04) / 0.09) ** 2)), wave = 0.012 * sin(t * 6);
+  if (fendStyle(c.pairSeed ?? c.seed) === FEND.huddle) {
+    const H = OVER;
+    w.pose.poles = HUDDLED_POLES;
+    w.root(0, H.vRoot[0] - 0.025 * jolt, H.vRoot[1]);
+    w.r(B.hips, H.vTrunk[0] + 0.06 * jolt, 0, 0.07 * sin(t * 2.1)).r(B.spine, H.vTrunk[1]).r(B.chest, H.vTrunk[2] - 0.2 * jolt, 0.1 * sin(t * 1.4), 0);
+    w.r(B.neck, H.vHead[0] + 0.2 * jolt, 0.12 * sin(t * 1.9)).r(B.head, H.vHead[1] + 0.2 * jolt);
+    w.ik(LIMB.legL, H.vLegs[0], 0.08, H.vLegs[1]).ik(LIMB.legR, H.vLegs[2], 0.08, H.vLegs[3]);
+    reach(w, 0, H.vHandL[0], H.vHandL[1] + wave, H.vHandL[2], H.vPalm[0], 0, -H.vPalm[1], H.vPalm[2]); reach(w, 1, H.vHandR[0], H.vHandR[1] - wave, H.vHandR[2], H.vPalm[0], 0, H.vPalm[1], H.vPalm[2]);
+    w.contact(0, 0, 1, 1);
+  } else {
+    const H = FENDED, kick = H.vThigh[3] * sin(t * 5);
+    w.pose.poles = ONBACK_POLES;
+    w.root(0, H.vRoot[0], H.vRoot[1]);
+    w.r(B.hips, H.vTrunk[0], 0, 0.1 * sin(t * 3.3)).r(B.spine, H.vTrunk[1] + 0.06 * jolt).r(B.chest, H.vTrunk[2] - 0.14 * jolt, 0.12 * sin(t * 2.3)).r(B.neck, H.vHead[0] + 0.15 * jolt, 0.3 * sin(t * 2.3)).r(B.head, H.vHead[1] + 0.2 * jolt, 0.15 * sin(t * 2.3));
+    w.r(B.thighL, H.vThigh[0] + 0.8 * kick, 0, H.vThigh[1]).r(B.thighR, H.vThigh[0] - 0.8 * kick, 0, -H.vThigh[1]).r(B.shinL, H.vThigh[2] - 0.7 * kick).r(B.shinR, H.vThigh[2] + 0.7 * kick);
+    reach(w, 0, H.vHandL[0], H.vHandL[1] - 0.05 * jolt + 2 * wave, H.vHandL[2], H.vPalm[0], 0, H.vPalm[1], H.vPalm[2]); reach(w, 1, H.vHandR[0], H.vHandR[1] - 0.05 * jolt - 2 * wave, H.vHandR[2], H.vPalm[0], 0, -H.vPalm[1], H.vPalm[2]);
+  }
+  grip(w, 0, 0.5); grip(w, 1, 0.5);
+  w.set('bristle', 0.6).face(0.95, 0, 1).set('look', 0.2);
+}
+function hug(w: Pw, c: PoseCtx): void {
+  const H = HUG;
+  sitBase(w, c, 0, 0);
+  w.pose.poles = HUG_POLES;
+  w.root(0, H.root[0], H.root[1]);
+  w.r(B.hips, H.trunk[0]).r(B.spine, H.trunk[1]).r(B.chest, H.trunk[2], 0, H.trunk[3]).r(B.neck, H.neck[0], H.neck[1], H.neck[2]).r(B.head, H.head[0], H.head[1], H.head[2]);
+  w.ik(LIMB.legL, H.legs[0], 0.08, H.legs[1]).ik(LIMB.legR, H.legs[2], 0.08, H.legs[3]);
+  if (c.hasTarget && c.tdist < 2) {
+    const k = c.tsize, p = c.pb, b = c.hasBones, o = b && p[15] < p[18] ? 15 : 18;
+    const sx = b ? p[o] : c.tx - 0.18 * k, sy = b ? p[o + 1] : c.ty + 0.5 * k, sz = b ? p[o + 2] : c.tz, mx = b ? (p[0] + p[6]) / 2 : c.tx, my = b ? (p[1] + p[7]) / 2 : c.ty + 0.26 * k, mz = b ? (p[2] + p[8]) / 2 : c.tz;
+    const h = H.high, l = H.low;
+    reach(w, 1, sx + h[0] * k, sy + h[1] * k, sz + h[2] * k, h[3], h[4], h[5], h[6]);
+    reach(w, 0, mx + l[0] * k, my + l[1] * k, mz + l[2] * k, l[3], l[4], l[5], l[6]);
+    grip(w, 1, H.grip[0]); grip(w, 0, H.grip[1]);
+  }
+  breathe(w, c);
+  w.face(0.1, 0.8, 0).set('look', 0.1);
 }
 /** Which way a pair's victim takes it: down on its feet and forearms with its head covered, or on its back fending with hands and feet. */
 export const FEND = { huddle: 0, back: 1 } as const;
 export function fendStyle(pairSeed: number): number { return cyc01(0, pairSeed, 180) < 0.6 ? FEND.huddle : FEND.back; }
 /** Roles of the 'attack' clip: over a victim that does not fight back, or one of two that attack each other (they strike in turn). */
 export const FIGHT = { over: 0, first: 1, second: 2 } as const;
+/**
+ * The same on the drawn ground, where each keeps to its own line: the left arm goes round the outside of the other's right
+ * one and the right arm inside its left, and the heads pass each other. Face to face the four arms then never share a line.
+ * The outside arm strikes: the inside one would have to cut through the other's to get out.
+ */
+export const BRAWL = {
+  sep: 0.268, root: [0.52, -0.116], trunk: [0.403, 0.087, 0.077], neck: [-0.802, -0.099, 0.124], head: [0.314, 0.204, 0.118], legs: [0.146, 0.032, -0.065, 0.036],
+  left: [0.13, 0.03, -0.014, -1.394], right: [0.026, 0.087, -0.11, -1.158], wind: [0.335, 1.197, 0.02], round: [0.16, -0.037, -0.045], poleL: [1.144, 0.185, 0.027], poleR: [0.093, -0.958, -0.197], knee: [1.31, 0.953, 1.254],
+};
+const BRAWL_POLES = poles(BRAWL.poleL, BRAWL.poleR, BRAWL.knee);
+function brawlGrounded(w: Pw, c: PoseCtx): void {
+  const H = BRAWL, k = c.tsize;
+  standBiped(w, c, 0.4);
+  w.pose.poles = BRAWL_POLES;
+  const n = fightBlows(c), mine = Math.floor(n) % 2 === c.role - FIGHT.first;
+  const up = mine ? swing(n % 1) : 0, hit = mine ? 0 : Math.exp(-((((n % 1) - BLOW_LANDS - 0.05) / 0.1) ** 2)), t = ownClock(c.t, c.seed, 22, 4, 0.2);
+  w.root(0.02 * sin(t * 2.3), H.root[0] + 0.02 * up, H.root[1] - 0.04 * hit);
+  w.ik(LIMB.legL, H.legs[0], 0.08, H.legs[1]).ik(LIMB.legR, H.legs[2], 0.08, H.legs[3]);
+  w.r(B.hips, H.trunk[0] - 0.12 * up - 0.1 * hit, 0.05 * sin(t * 1.7)).r(B.spine, H.trunk[1]).r(B.chest, H.trunk[2] - 0.12 * up - 0.16 * hit, 0.3 * up);
+  w.r(B.neck, H.neck[0] - 0.1 * hit, H.neck[1], H.neck[2]).r(B.head, H.head[0] - 0.1 * hit, H.head[1], H.head[2]);
+  for (let i = 0; i < 2; i++) {
+    const arm = i as 0 | 1, sx = arm ? -1 : 1, h = arm ? 0 : up, to = arm ? H.right : H.left, p = c.pb, o = c.hasBones && (p[15] - p[18]) * sx > 0 ? 15 : 18;
+    const x = c.hasBones ? p[o] : c.tx + sx * 0.18, y = c.hasBones ? p[o + 1] : 0.9, z = c.hasBones ? p[o + 2] : c.hasTarget ? c.tz - 0.15 : 0.5;
+    strike(w, arm, h, x + to[0] * k, y + to[1] * k, z + to[2] * k, H.wind[0], H.wind[1], H.wind[2], to[3], !arm && mine ? 0.3 : 0.6, H.round);
+  }
+  w.set('bristle', 1).face(0.8, 0, 0.9).set('look', 0.2);
+}
 /** Two animals attacking each other: on two legs, leaning in, one hand holding the other's shoulder while the other hits. */
 function brawl(w: Pw, c: PoseCtx): void {
+  if (c.groundedGait) { brawlGrounded(w, c); return; }
   standBiped(w, c, 0.4);
   w.pose.poles = FIGHT_POLES;
   const n = fightBlows(c), mine = Math.floor(n) % 2 === c.role - FIGHT.first, side: 0 | 1 = (Math.floor(n / 2) + c.role) % 2 ? 1 : 0;
@@ -1522,6 +1639,7 @@ export const CLIPS: Record<string, Clip> = {
   attack(w, c) {
     // Actor: astride the opponent, one hand holding it down while the other strikes, in turn; the trunk goes into each blow.
     if (c.role !== FIGHT.over) { brawl(w, c); return; }
+    if (c.groundedGait) { overGrounded(w, c); return; }
     crouch(w, c);
     w.pose.poles = FIGHT_POLES;
     const n = fightBlows(c), side: 0 | 1 = Math.floor(n) % 2 ? 1 : 0, up = swing(n % 1), t = ownClock(c.t, c.seed, 22, 4, 0.2);
@@ -1542,6 +1660,7 @@ export const CLIPS: Record<string, Clip> = {
     // Victim of contact aggression, screaming, one of two ways (fendStyle). It flinches as each blow lands (fightBlows).
     // Its trunk is centred on its origin, where the attacker stands; both ways the arms stay clear of the ground, which
     // used to lift the whole body onto an elbow driven through it.
+    if (c.groundedGait) { defendGrounded(w, c); return; }
     const t = ownClock(c.t, c.seed, 23, 4, 0.2), jolt = Math.exp(-((((fightBlows(c) % 1) - BLOW_LANDS - 0.04) / 0.09) ** 2));
     if (fendStyle(c.pairSeed ?? c.seed) === FEND.huddle) {
       w.pose.poles = HUDDLE_POLES;
@@ -1592,31 +1711,21 @@ export const CLIPS: Record<string, Clip> = {
   embrace(w, c) {
     // Reconciliation / consolation: close seated embrace, arms around the partner's back, heads
     // side by side with a mouth-to-shoulder "kiss"; consolers put one arm over the victim's shoulders.
+    if (c.groundedGait) { hug(w, c); return; }
     sitBase(w, c, 0.25, 0.3);
     w.r(B.hips, -0.12).a(B.spine, 0.12).a(B.chest, 0.12);
     const console = c.role === 1;
     if (c.hasTarget && c.tdist < 2) {
       const d = Math.max(0.05, hyp2(c.tx, c.tz)), nx = c.tx / d, nz = c.tz / d;
-      if (c.groundedGait) {
-        const back = 0.12 * c.tsize, lat = 0.13 * c.tsize, hy = c.ty + 0.55 * c.tsize;
-        // The left arm goes round the partner's waist, under its arm, and the right one over its shoulder. Face to face
-        // that puts each one's low arm under the other's high one, so the four pass each other.
-        reach(w, 0, c.tx + nx * back + nz * lat, c.ty + 0.36 * c.tsize, c.tz + nz * back - nx * lat, -1.2, 0, 0.7, 0.2);
-        if (console) reach(w, 1, c.tx - nx * 0.12 - nz * 0.14, hy - 0.04, c.tz - nz * 0.12 + nx * 0.14, -1.2, 0, -0.5, 0.2);
-        else reach(w, 1, c.tx + nx * back - nz * lat, hy + 0.04, c.tz + nz * back + nx * lat, -1.3, 0, -0.7, 0.2);
-      } else {
-        const back = 0.1 * c.tsize, lat = 0.13 * c.tsize, hy = c.ty + 0.55 * c.tsize;
-        // Behind the partner's shoulder blades, one hand higher than the other.
-        reach(w, 0, c.tx + nx * back - nz * lat, hy + 0.06, c.tz + nz * back + nx * lat, -1.3, 0, 0.9, 0.2);
-        if (console) reach(w, 1, c.tx - nx * 0.12 + nz * 0.05, hy - 0.2, c.tz - nz * 0.12 - nx * 0.05, -1.2, 0, -0.5, 0.2);
-        else reach(w, 1, c.tx + nx * back + nz * lat, hy - 0.08, c.tz + nz * back - nx * lat, -1.3, 0, -0.9, 0.2);
-      }
+      const back = 0.1 * c.tsize, lat = 0.13 * c.tsize, hy = c.ty + 0.55 * c.tsize;
+      // Behind the partner's shoulder blades, one hand higher than the other.
+      reach(w, 0, c.tx + nx * back - nz * lat, hy + 0.06, c.tz + nz * back + nx * lat, -1.3, 0, 0.9, 0.2);
+      if (console) reach(w, 1, c.tx - nx * 0.12 + nz * 0.05, hy - 0.2, c.tz - nz * 0.12 - nx * 0.05, -1.2, 0, -0.5, 0.2);
+      else reach(w, 1, c.tx + nx * back + nz * lat, hy - 0.08, c.tz + nz * back - nx * lat, -1.3, 0, -0.9, 0.2);
       grip(w, 0, 0.5); grip(w, 1, 0.5);
     }
-    // Each lays its head over the shoulder its high arm is on, past the other's.
-    if (c.groundedGait) w.a(B.chest, 0, 0, 0.08).a(B.neck, 0.1, -0.3, 0.3).a(B.head, 0.1, -0.25, 0.2);
-    else w.a(B.neck, 0.1, 0.35, 0).a(B.head, 0.15, 0.3, 0.15);
-    w.face(0.1, 0.8, 0).set('look', c.groundedGait ? 0.1 : 0.3);
+    w.a(B.neck, 0.1, 0.35, 0).a(B.head, 0.15, 0.3, 0.15);
+    w.face(0.1, 0.8, 0).set('look', 0.3);
   },
   mate(w, c) {
     // Brief mount: male squats behind the female with hands on her back.

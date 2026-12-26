@@ -19,7 +19,7 @@ import {
   B, LIMB, PI, OFFSET, POSE_SIZE, ROW, ROW_TEXELS, boneWorldAt, computeMorph, copyPose, createFK, createMorph, createPose,
   beginBendHint, createBendHint, GRASP_IN, graspSupport, lowestPointTo, quat, solveFK, solveLimbs, writeSkinAt, type BendHint, type FKState, type Morph, type Pose,
 } from './creatures/rig';
-import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
+import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, BRAWL, HUG, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
 import { FACE_SIZE, faceOf, hoodOf } from './creatures/face';
 import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
@@ -1300,14 +1300,14 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (!DEFEND_OK.has(b.act)) return;
         kind = 'attack'; sep = 0.2; clipB = b.act === 'attack' ? 'attack' : 'defend'; bHeading = Math.PI / 2;
         // Two that attack each other stand face to face and strike in turn (poses.ts FIGHT); side on, each reached across the other.
-        if (mutual) { sep = 0.32; bHeading = Math.PI; roleA = FIGHT.first; roleB = FIGHT.second; }
+        if (mutual) { sep = ctx.groundedGait ? BRAWL.sep : 0.32; bHeading = Math.PI; roleA = FIGHT.first; roleB = FIGHT.second; }
         break;
       case 'mate':
         kind = 'mate'; sep = 0.26; clipB = 'mate'; roleA = c.sex === 'male' ? 0 : 1; roleB = 1 - roleA; bHeading = 0;
         break;
       case 'reconcile': case 'console':
         if (!PASSIVE.has(b.act) && b.act !== 'submit' && b.act !== 'reconcile' && b.act !== 'console') return;
-        kind = 'embrace'; sep = 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
+        kind = 'embrace'; sep = ctx.groundedGait ? HUG.sep : 0.26; clipB = 'embrace'; roleA = act === 'console' ? 1 : 0; roleB = 0; bHeading = Math.PI;
         break;
       case 'beg':
         kind = 'beg'; sep = 0.42; clipB = (bc.carryingMeat ?? 0) > 0 || b.act === 'share' ? 'share' : null; bHeading = Math.PI;
@@ -2862,17 +2862,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     if (bark >= 0) {
       const tree = treeById.get(bark);
       if (tree && OBSTACLES.n < 60) {
-        const o = OBSTACLES.n++ * 7, caps = OBSTACLES.caps;
+        const o = OBSTACLES.n++ * 8, caps = OBSTACLES.caps;
         for (let end = 0; end < 2; end++) {
           trunkPoint(tree, a.by + (end ? 1.4 : -0.2) * s, T4b);
           inverseBody(a, T4b.x, T4b.y, T4b.z);
-          caps[o + end * 3] = TVW[0] * s; caps[o + end * 3 + 1] = TVW[1] * s; caps[o + end * 3 + 2] = TVW[2] * s; caps[o + 6] = T4b.w;
+          caps[o + end * 3] = TVW[0] * s; caps[o + end * 3 + 1] = TVW[1] * s; caps[o + end * 3 + 2] = TVW[2] * s; caps[o + 6 + end] = T4b.w;
         }
       }
     }
     OBSTACLES.floor = a.elevated < 0.05 && !a.seated && bark < 0 ? -a.lift : -Infinity;
-    // (A groomer's hands are laid on the coat by the clip itself, poses.ts coatReach, and two that brawl trade timed blows.)
-    let held = clip === 'groom' || (clip === 'attack' && pctx.role !== FIGHT.over) ? ARMS : 0;
+    // (A groomer's hands are laid on the coat by the clip itself, poses.ts coatReach.)
+    let held = clip === 'groom' ? ARMS : 0;
     for (let l = 0; l < 4; l++) if (v[PI.contact + l] > 0.5 || a.transfer.mask & (1 << l)) held |= 1 << l;
     clearLimbs(a, a.out, held, a.lastSkinFrame < 0 || a.track.jumped ? Infinity : dt);
   }
