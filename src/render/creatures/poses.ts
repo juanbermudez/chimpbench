@@ -1576,6 +1576,8 @@ export const CLIPS: Record<string, Clip> = {
     // Leave the resting forearm room to clear the knee at the deepest lean.
     sitBase(w, c, 0.9, 0.1, grounded ? 0.17 : 0.15);
     if (grounded) w.pose.poles = SEAT_POLES;
+    // Groomed from the front, its hands rest in its lap: out over the knees they were among the groomer's arms.
+    if (c.groundedGait && c.hasTarget && c.tz > 0.25 && Math.abs(c.tx) < 0.3) w.ik(LIMB.armL, 0.09, 0.2, 0.2, 1, 0).ik(LIMB.armR, -0.09, 0.2, 0.2, 1, 0);
     w.a(B.head, 0.35).a(B.neck, 0.1);
     { const per = 20 + 40 * c.seed, n = Math.floor(c.pairT / per), u = smooth(((c.pairT / per) % 1) * per / 1.2);
       // Wrap to the fifth posture on entry so a negative remainder cannot over-rotate the spine.
@@ -1851,9 +1853,10 @@ export const CLIPS: Record<string, Clip> = {
     sitBase(w, c, 1, 0);
     w.root(0, 0.14, -0.02);
     w.ik(LIMB.legL, 0.09, 0.08, 0.2, 1, 1).ik(LIMB.legR, -0.09, 0.08, 0.2, 1, 1);
-    w.a(B.spine, 0.1 + 0.14 * deep + 0.035 * sway).a(B.chest, 0.2 + 0.12 * deep).r(B.neck, 0.35 + 0.3 * low).r(B.head, 0.45 + 0.24 * low, 0.3 * turn);
-    const hy = 0.05 * hold, side = 0.04 * Math.sign(turn);
-    reach(w, 0, -0.02, 0.36 + hy + side, 0.44, -1.4, 0, 1.3, 0.2); reach(w, 1, 0.02, 0.33 + hy - side, 0.45, -1.4, 0, -1.3, 0.2);
+    w.a(B.spine, 0.1 + 0.14 * deep + 0.035 * sway).a(B.chest, 0.2 + 0.12 * deep).r(B.neck, (c.groundedGait ? 0.25 : 0.35) + 0.3 * low).r(B.head, 0.45 + 0.24 * low, 0.3 * turn);
+    // (Up close the arms go round the shins, under the bowed face: at the knees they were 4 to 6 cm inside it.)
+    const hy = 0.05 * hold - (c.groundedGait ? 0.14 : 0), hz = c.groundedGait ? 0.06 : 0, side = 0.04 * Math.sign(turn);
+    reach(w, 0, -0.02, 0.36 + hy + side, 0.44 + hz, -1.4, 0, 1.3, 0.2); reach(w, 1, 0.02, 0.33 + hy - side, 0.45 + hz, -1.4, 0, -1.3, 0.2);
     grip(w, 0, 0.8); grip(w, 1, 0.8);
     w.set('bristle', 0.25).set('eyes', 0.4);
     w.a(B.chest, sin(c.time * 7 * ownTempo(c.seed, 27) + c.seed * 50) * 0.006); // shivering (W12: at its own tempo)
@@ -2059,6 +2062,8 @@ export const CLIPS: Record<string, Clip> = {
   },
   dead(w, c) { lieSide(w, c, c.seed > 0.5 ? 1 : -1, 0.2, 1); w.set('eyes', 0.75); w.face(0.2); },
   carryVentral(w, c) {
+    // (Role 1: in the lap of its mother, who grooms it. It sits as it would on the ground, its hands down in front.)
+    if (c.role === 1) { sitBase(w, c, 0.5); w.set('ground', 0).contact(0, 0, 0, 0); w.a(B.head, 0.2); w.set('eyes', 0.4); return; }
     // Infant clinging to the mother's belly: face turned against her chest, arms up around her
     // torso, legs gripping her flanks. Body kept flat to her so it never sinks into her.
     w.set('ground', 0);

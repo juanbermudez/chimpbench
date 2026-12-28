@@ -841,12 +841,15 @@ export const GRASP_THIN = 0.05, GRASP_THICK = 0.2;
 /** Largest tip of the palm or sole toward the bark about the knuckle or toe line (rad). A look, not a measured range. */
 export const GRASP_PITCH = { hand: 0.6, foot: 0.45 } as const;
 /** Slots of a graspSupport input: support axis (unit) xyz, a point on its axis xyz, bark radius, weight, largest wrist turn. */
-export const GRASP_IN = { ax: 0, ay: 1, az: 2, cx: 3, cy: 4, cz: 5, radius: 6, weight: 7, maxTurn: 8, size: 9 } as const;
+export const GRASP_IN = { ax: 0, ay: 1, az: 2, cx: 3, cy: 4, cz: 5, radius: 6, weight: 7, maxTurn: 8, /** 1: the hand or foot is laid on the bark, opening what the clip closes further. */ lay: 9, size: 10 } as const;
+/** How far a wrist or ankle, a knuckle and a toe bend back to lie on a trunk (rad). A look, not a measured range. */
+export const GRASP_OPEN = { end: 0.7, digit: 0.5 } as const;
 const GQ = new Float32Array(12), GV = new Float32Array(12);
 // Numbers cross the hot calls below in typed scratch, not as arguments or return values: V8 boxes a double passed to
 // or returned from a call it does not inline, which would allocate on every planted limb every frame.
-// WA: wrap inputs (joint xyz, straight direction xyz, length, axis point xyz, unit axis xyz, radius, limit), result in 15.
-const WA = new Float64Array(16);
+// WA: wrap inputs (joint xyz, straight direction xyz, length, axis point xyz, unit axis xyz, radius, limit), result in 15,
+// and for a hand or foot laid on a trunk how far the joint may bend back (16, zero otherwise) and the way it curls (17..19).
+const WA = new Float64Array(20);
 // GS: the digit curl's target angle and weight. GD: a vector (0..2) or a basis, columns X, Y, Z (0..8), for the helpers below.
 const GS = new Float64Array(2), GD = new Float64Array(9);
 
@@ -916,6 +919,40 @@ function wrapScratch(): void {
   if (t2 < 0) t2 += TAU;
   WA[15] = Math.min(max, t1, t2);
 }
+const LAY_STEP = 0.07;
+/**
+ * The turn that lays a segment on the bark, into WA[15]: from its straight direction toward the palm or sole (at most
+ * WA[14]) when its end is off the bark, back out of it (at most WA[16]) when it is inside. wrapScratch turns it in the
+ * plane across the support; a climber's fingers and toes point up the trunk, so here it turns about its own joint.
+ */
+function layScratch(): void {
+  const ax = WA[10], ay = WA[11], az = WA[12], l = WA[6], r2 = WA[13] * WA[13];
+  let kx = WA[0] - WA[7], ky = WA[1] - WA[8], kz = WA[2] - WA[9], hx = WA[3], hy = WA[4], hz = WA[5], cx = WA[17], cy = WA[18], cz = WA[19];
+  let u = kx * ax + ky * ay + kz * az; kx -= ax * u; ky -= ay * u; kz -= az * u;
+  u = hx * ax + hy * ay + hz * az; hx = (hx - ax * u) * l; hy = (hy - ay * u) * l; hz = (hz - az * u) * l;
+  u = cx * ax + cy * ay + cz * az; cx = (cx - ax * u) * l; cy = (cy - ay * u) * l; cz = (cz - az * u) * l;
+  let x = kx + hx, y = ky + hy, z = kz + hz, was = x * x + y * y + z * z - r2;
+  const side = was > 0 ? 1 : -1, limit = side > 0 ? WA[14] : WA[16];
+  let best = Math.abs(was), at = 0;
+  for (let t = LAY_STEP; t < limit + LAY_STEP; t += LAY_STEP) {
+    const a = Math.min(t, limit), c = Math.cos(a), n = side * Math.sin(a);
+    x = kx + hx * c + cx * n; y = ky + hy * c + cy * n; z = kz + hz * c + cz * n;
+    const now = x * x + y * y + z * z - r2;
+    if (now * side <= 0) { at = a - LAY_STEP * now / (now - was); break; }
+    // (Out of reach it turns as far as brings it nearest, and no further.)
+    if (Math.abs(now) < best) { best = Math.abs(now); at = a; }
+    was = now;
+  }
+  WA[15] = side * Math.max(0, at);
+}
+/** The way a segment curls about its joint's +X, from its straight direction in GD[0..2] (bone space, frame q[qo..]), into WA[17..19]. */
+function curlWay(q: Float32Array, qo: number): void {
+  const y = GD[1], z = GD[2];
+  GD[0] = 0; GD[1] = -z; GD[2] = y;
+  rotA(GV, 0, q, qo, GD, 0);
+  WA[17] = GV[0]; WA[18] = GV[1]; WA[19] = GV[2];
+}
+
 /** Wrap inputs from a joint position at p[po..] and the straight direction in GV[6..8]; the length is already in WA[6]. */
 function wrapFrom(p: Float32Array, po: number) {
   WA[0] = p[po]; WA[1] = p[po + 1]; WA[2] = p[po + 2]; WA[3] = GV[6]; WA[4] = GV[7]; WA[5] = GV[8];
@@ -944,11 +981,29 @@ function relink(fk: FKState, m: Morph, bone: number) {
   qmul(q, bone * 4, q, par * 4, fk.localQ, bone * 4);
 }
 
-/** Curl one digit bone toward GS[0] about its local +X by weight GS[1], keeping any larger curl the pose already has. */
+/** The fingers' second joint and their tips, as setFingers left them (body space). */
+export const FINGERS = new Float64Array(6);
+/** Sets a hand's fingers to `k` of the bend in `bend` (two rotations, knuckle then middle joint): 1 as they were, 0 straight, below 0 bent back. */
+export function setFingers(fk: FKState, m: Morph, side: 0 | 1, bend: Float32Array, k: Float64Array, ko: number): void {
+  const { q, p, localQ: lq } = fk;
+  for (let n = 0; n < 2; n++) {
+    const bone = side ? n ? B.fingR2 : B.fingR : n ? B.fingL2 : B.fingL, o = bone * 4, i = n * 4;
+    const x = bend[i], y = bend[i + 1], z = bend[i + 2], sin = Math.sqrt(x * x + y * y + z * z);
+    const half = Math.atan2(sin, bend[i + 3]) * k[ko], f = sin > 1e-6 ? Math.sin(half) / sin : k[ko];
+    lq[o] = x * f; lq[o + 1] = y * f; lq[o + 2] = z * f; lq[o + 3] = Math.cos(half);
+    relink(fk, m, bone);
+  }
+  const f2 = side ? B.fingR2 : B.fingL2, x = OFFSET[f2 * 3], y = OFFSET[f2 * 3 + 1], z = OFFSET[f2 * 3 + 2], l = 0.04 * m.size / Math.sqrt(x * x + y * y + z * z);
+  GD[0] = x * l; GD[1] = y * l; GD[2] = z * l;
+  rotA(GV, 0, q, f2 * 4, GD, 0);
+  for (let i = 0; i < 3; i++) { FINGERS[i] = p[f2 * 3 + i]; FINGERS[3 + i] = p[f2 * 3 + i] + GV[i]; }
+}
+
+/** Curl one digit bone toward GS[0] about its local +X by weight GS[1], keeping any larger curl the pose already has unless the hand is laid on. */
 function curlDigit(fk: FKState, m: Morph, bone: number) {
   const lq = fk.localQ, o = bone * 4;
   // The pose's own curl about X (grip, relaxed hands): never straighten a digit the clip already closes further.
-  const target = Math.max(GS[0], 2 * Math.atan2(lq[o], lq[o + 3]));
+  const target = WA[16] > 0 ? GS[0] : Math.max(GS[0], 2 * Math.atan2(lq[o], lq[o + 3]));
   GQ[8] = Math.sin(target / 2); GQ[9] = 0; GQ[10] = 0; GQ[11] = Math.cos(target / 2);
   nlerpA(lq, o, GQ, 8, GS, 1);
   relink(fk, m, bone);
@@ -963,6 +1018,8 @@ function curlDigit(fk: FKState, m: Morph, bone: number) {
  * face it. The turn is limited so a clip's wrist never snaps, then the palm or sole tips toward the bark about its
  * knuckle or toe line (GRASP_PITCH) and the fingers (two segments) or toes close until they meet it. Only rotations
  * change: the wrist and ankle stay where IK put them, so reach, seat height and the limb's contact lock are untouched.
+ * With `lay` the digits take the bark's shape whatever the clip has them do: a climber's closed grip opens on a trunk its
+ * hand cannot go round, where the fist went 5 to 9 cm into the wood.
  * Returns false (and changes nothing) when the end bone is not at the support's surface. Allocation-free.
  */
 export function graspSupport(fk: FKState, m: Morph, limb: number, g: Float64Array, o = 0): boolean {
@@ -1015,7 +1072,9 @@ export function graspSupport(fk: FKState, m: Morph, limb: number, g: Float64Arra
   rotA(GV, 9, GQ, 4, GD, 0);
   WA[0] = ex; WA[1] = ey; WA[2] = ez; WA[3] = GV[9]; WA[4] = GV[10]; WA[5] = GV[11]; WA[6] = cl * m.len[e] * s;
   WA[13] = radius + (hand ? 0.03 : 0.035) * s; WA[14] = hand ? GRASP_PITCH.hand : GRASP_PITCH.foot;
-  wrapScratch();
+  const lay = g[o + 9] > 0;
+  WA[16] = lay ? GRASP_OPEN.end : 0;
+  if (lay) { curlWay(GQ, 4); layScratch(); } else wrapScratch();
   const pitch = weight * WA[15];
   GQ[8] = Math.sin(pitch / 2); GQ[9] = 0; GQ[10] = 0; GQ[11] = Math.cos(pitch / 2);
   qmul(GQ, 4, GQ, 4, GQ, 8);
@@ -1027,6 +1086,7 @@ export function graspSupport(fk: FKState, m: Morph, limb: number, g: Float64Arra
   // Digits close onto the bark: the digit's axis runs about one digit radius off it.
   WA[13] = radius + 0.011 * s;
   GS[1] = weight;
+  if (lay) WA[16] = GRASP_OPEN.digit;
   relink(fk, m, f1);
   if (hand) {
     const f2 = limb === LIMB.armL ? B.fingL2 : B.fingR2;
@@ -1036,7 +1096,7 @@ export function graspSupport(fk: FKState, m: Morph, limb: number, g: Float64Arra
     rotA(GV, 6, q, eo, GD, 0);
     WA[6] = l1 * m.len[f1] * s; wrapFrom(p, f1 * 3);
     WA[14] = GRASP_MAX.fing;
-    wrapScratch();
+    if (lay) { curlWay(q, eo); layScratch(); } else wrapScratch();
     GS[0] = WA[15];
     curlDigit(fk, m, f1);
     relink(fk, m, f2);
@@ -1044,7 +1104,7 @@ export function graspSupport(fk: FKState, m: Morph, limb: number, g: Float64Arra
     rotA(GV, 6, q, f1 * 4, GD, 0);
     WA[6] = 0.04 * s; wrapFrom(p, f2 * 3);
     WA[14] = GRASP_MAX.fing2;
-    wrapScratch();
+    if (lay) { curlWay(q, f1 * 4); layScratch(); } else wrapScratch();
     GS[0] = WA[15];
     curlDigit(fk, m, f2);
   } else {
@@ -1053,7 +1113,7 @@ export function graspSupport(fk: FKState, m: Morph, limb: number, g: Float64Arra
     rotA(GV, 6, q, eo, GD, 0);
     WA[6] = 0.05 * s; wrapFrom(p, f1 * 3);
     WA[14] = GRASP_MAX.toe;
-    wrapScratch();
+    if (lay) { curlWay(q, eo); layScratch(); } else wrapScratch();
     GS[0] = WA[15];
     curlDigit(fk, m, f1);
   }

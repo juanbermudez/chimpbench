@@ -13,7 +13,9 @@ import { B, ROW_TEXELS, boneWorld } from '../../src/render/creatures/rig';
 import { installDom, stubContainer } from './dom-stub';
 import { bodyLevel, skinPositions } from './rig-fixture';
 
-export interface Who { id: number; age: number; sex: Sex; action: Action; target?: number; mood?: Mood; vocal?: CallKind; meat?: number; swelling?: number; x?: number; z?: number }
+export interface Who { id: number; age: number; sex: Sex; action: Action; target?: number; mood?: Mood; vocal?: CallKind; meat?: number; swelling?: number; x?: number; z?: number; /** Height above the ground (m). */ y?: number; mother?: number }
+/** A straight round trunk: where it stands, its height and its bark's radius (m). */
+export interface Trunk { id: number; x: number; z: number; height: number; radius: number }
 type Layer = CreatureLayer & { gpu: { rows: THREE.DataTexture }; debug: { anim(id: number): Anim | undefined; groomee?: number; blink: boolean; idle: boolean } };
 
 const stageOf = (age: number): LifeStage => age < 5 ? 'infant' : age < 9 ? 'juvenile' : age < 15 ? 'adolescent' : age < 35 ? 'adult' : 'elder';
@@ -28,27 +30,29 @@ export function adultBody(): Promise<THREE.BufferGeometry> {
 }
 
 /** `grounded`: the ground path of the WebGPU scene (scene-webgpu.ts); without it, the default WebGL scene's. */
-export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?: number; idle?: boolean; /** Every animal skinned on the procedural body, as the close coat draws it. */ procedural?: boolean; /** Every animal skinned on the body the forest draws up close, with its fingers and toes. */ close?: boolean } = {}) {
+export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?: number; idle?: boolean; /** Every animal skinned on the procedural body, as the close coat draws it. */ procedural?: boolean; /** Every animal skinned on the body the forest draws up close, with its fingers and toes. */ close?: boolean; /** Trees to climb: a bare trunk each, with its crown's branches left out. */ trunks?: Trunk[] } = {}) {
   installDom();
   const other = opts.close ? closeBody ??= buildPortraitGeometry(0) : bodyLevel('lod1'), male = opts.close ? other : await adultBody();
   const chimps = who.map((o, i) => ({
-    id: o.id, name: `C${o.id}`, troopId: 0, natalTroopId: 0, sex: o.sex, age: o.age, stage: stageOf(o.age), position: [o.x ?? i * 0.7, 0, o.z ?? 0], heading: 0,
+    id: o.id, name: `C${o.id}`, troopId: 0, natalTroopId: 0, sex: o.sex, age: o.age, stage: stageOf(o.age), position: [o.x ?? i * 0.7, o.y ?? 0, o.z ?? 0], heading: 0,
     action: o.action, targetId: o.target ?? -1, actionTime: 600, hunger: 0.3, thirst: 0.3, energy: 0.8, social: 0.5, stress: 0.2, health: 1, rank: 0.5, elo: 1000, rankOrder: 0,
-    motherId: -1, fatherId: -1, birthTime: 0, deathTime: null, causeOfDeath: null, skills: { climbing: 0.5, foraging: 0.5, hunting: 0.5, social: 0.5 }, bonds: {},
+    motherId: o.mother ?? -1, fatherId: -1, birthTime: 0, deathTime: null, causeOfDeath: null, skills: { climbing: 0.5, foraging: 0.5, hunting: 0.5, social: 0.5 }, bonds: {},
     personality: { boldness: 0.5, sociability: 0.5, aggression: 0.5, playfulness: 0.5 }, appearance: { fur: 0.5, face: 0.5, build: 0.5, brow: 0.5, ears: 0.5 },
     memory: [], episodes: [], candidates: [], reason: '', decisionSource: 'rules', decisionVersion: 0, nextDecision: 0, controller: 'rules', awaitingDecisionSince: null,
     alive: true, pregnancy: 0, cooldown: 0, injury: 0, swelling: o.swelling ?? 0, cycleDay: -1, lactating: false, carryingMeat: o.meat ?? 0, nest: null, mood: o.mood ?? 'calm',
     vocal: o.vocal ?? null, vocalUntil: o.vocal ? 1e9 : 0, partyId: 0, lastConflict: null, allies: [],
   })) as unknown as Chimp[];
   const world = {
-    seed: 1, time: 10, day: 1, hour: 10, tick: 0, size: 160, chimps, trees: [], water: [], events: [], parties: [], interactions: [], calls: [], prey: [], stimuli: [],
+    seed: 1, time: 10, day: 1, hour: 10, tick: 0, size: 160, chimps, trees: (opts.trunks ?? []).map(t => ({ id: t.id, species: 'Ficus', common: 'fig', position: [t.x, 0, t.z], height: t.height, canopy: 5, fruit: 0, maxFruit: 1 })), water: [], events: [], parties: [], interactions: [], calls: [], prey: [], stimuli: [],
     troops: [{ id: 0, name: 'N', color: '#f0a64a', emblem: 'C', center: [0, 0, 0], radius: 60, alphaId: -1, alphaSince: 0, maleHierarchy: [], femaleHierarchy: [], alphaHistory: [], adultMales: 0 }],
     environment: { weather: 'clear', rain: 0, cloud: 0, wind: 0.2, humidity: 0.7, temperature: 22, lightningAt: -1, season: 'wet', dayOfYear: 100, daylight: 1, sunAltitude: 0.8, sunAzimuth: 2, moonPhase: 0.5, fruitIndex: 0.5 },
     rng: 1, nextId: 1000, births: 0, deaths: 0, stats: {}, ageRate: 1, modelPolicy: { mode: 'off', asyncGraceMinutes: 5 },
   } as unknown as World;
   const camera = new THREE.PerspectiveCamera(32, 1.4, 0.05, 400);
   camera.position.set(3, 2.2, 5); camera.lookAt(0.4, 0.5, 0); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
-  const layer = createCreatures({ scene: new THREE.Scene(), world, container: stubContainer(1400, 1000), groundHeight: () => 0, groundedGait: opts.grounded || undefined, treeAnchor: () => false }) as unknown as Layer;
+  const scene = new THREE.Scene();
+  const layer = createCreatures({ scene, world, container: stubContainer(1400, 1000), groundHeight: () => 0, groundedGait: opts.grounded || undefined, treeAnchor: (id, out) => { const t = opts.trunks?.find(o => o.id === id); if (t) out.set(t.x, t.height * 0.95, t.z); return !!t; },
+    ...opts.trunks && { trunkAt: (id: number, y: number, out: THREE.Vector4) => { const t = opts.trunks!.find(o => o.id === id); if (t) out.set(t.x, y, t.z, t.radius); return !!t; } } }) as unknown as Layer;
   if (opts.groomee !== undefined) layer.debug.groomee = opts.groomee;
   if (opts.idle === false) layer.debug.idle = false;
   const frame: CreatureFrame = { dt: 0, elapsed: 0, selectedId: null, simRate: 1, playbackRate: 1, camera, daylight: 1, rain: 0, highlightTroopId: null, subTick: 0, viewW: 1400, viewH: 1000,
@@ -57,7 +61,7 @@ export async function pairStage(who: Who[], opts: { grounded?: boolean; groomee?
   const P = new Float32Array(3), Q = new Float32Array(4);
   const anim = (id: number) => { const a = layer.debug.anim(id); if (!a) throw new Error(`no animal ${id}`); return a; };
   return {
-    world, anim, dispose: () => layer.dispose(),
+    world, scene, anim, dispose: () => layer.dispose(),
     chimp: (id: number) => chimps.find(c => c.id === id)!,
     /** Plays `seconds` at 60 frames a second (one simulated second a second, a tick every 15); `each` after every frame. */
     run(seconds: number, each?: (f: number) => void) {

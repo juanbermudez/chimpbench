@@ -10,7 +10,7 @@ import { ADULT_HERO_ID, adultHeroGeometry } from './creatures/body-hero';
 import { closeAdultGroom } from './creatures/groom-detail';
 import { COAT, growCoat, type CoatLevel } from './creatures/coat';
 import type { BodyReply, BodyRequest } from './creatures/body.worker';
-import { addBody, clearLimbs, limbClearance, OBSTACLES, type LimbClearance } from './creatures/contact';
+import { addBody, clearLimbs, clearOwnHand, limbClearance, OBSTACLES, type ContactBody, type LimbClearance } from './creatures/contact';
 import { heroGeometryFromScene, loadHeroChimpAsset } from './creatures/hero-gltf';
 import { requestHero, type ArtAssetManager } from './assets';
 import { createChimpMaterials, createSilhouetteMaterial } from './creatures/material';
@@ -651,7 +651,7 @@ export interface Anim {
   headingTarget: number | null;
   bodyQ: Float32Array; bx: number; by: number; bz: number; lift: number;
   elevated: number;                // 0 ground .. 1 in a tree
-  carry: 0 | 1 | 2; carryBlend: number; carrierId: number;
+  carry: 0 | 1 | 2; carryBlend: number; carrierId: number; /** A held infant its mother grooms sits in her lap (0..1). */ lapK: number;
   /** Stage W14, second reader: an infant being put down (its carry's blend-out, carryBlend falling): it is placed at its
    * own place first and the blend mixes from its carrier to there (startPutDown). */
   putDown: boolean;
@@ -1098,7 +1098,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       branch: branchFrame(), transfer: createTransfer(), cues: createCues(), headLag: createHeadLag(), clear: limbClearance(), poseAge: 0, posed: -1, riding: -1, riderMode: 0, envelope: riderEnvelope(),
       rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
       tx: chimp.position[0], tz: chimp.position[2], headingTarget: null,
-      bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0, carry: 0, carryBlend: 0, carrierId: -1, putDown: false, holds: false,
+      bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0, carry: 0, carryBlend: 0, carrierId: -1, lapK: 0, putDown: false, holds: false,
       fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0, face: new Float32Array(FACE_SIZE), hood: 0,
       bristle: 0, dim: 0, fade: 0, blinkAt: hash01(chimp.id, 9) * 4, mouth: 0, grin: 0, appearanceAt: -1, deadAt: null,
       px: 0, visible: true, lod: 2, hadTips: false, drainTips: false, lodFrom: 2, lodT: 99, poseAccum: 99, lastSkinFrame: -1, head: new THREE.Vector3(), top: 1, troopColor: '#cccccc',
@@ -1689,7 +1689,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
   function chooseClip(a: Anim, moving: boolean, fast: number): [string, number, Gait | null] {
     const c = a.chimp;
     if (debug.clip) return choice(debug.clip, 0, null);
-    if (a.carry === 1) return choice(c.alive ? 'carryVentral' : 'deadCarried', 0, null);
+    if (a.carry === 1) return choice(c.alive ? 'carryVentral' : 'deadCarried', a.lapK > 0.5 ? 1 : 0, null);
     if (a.carry === 2) return choice('carryDorsal', 0, null);
     if (!c.alive || c.action === 'dead') return choice('dead', 0, null);
     // Stage W11: more than a metre from its place in a tree (a pair's bough, its own limb, the bark), it clambers there
@@ -2451,8 +2451,11 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     gripMask = 0;
     solveSupports(a, staleLimbs, bend);
     graspSupports(a, clip === 'climb' || clip === 'clingTrunk' ? bark : -1);
-    if (ctx.groundedGait && a.px > CLEAR_PX && a.lapse < 0.5 && a.carry === 0 && c.alive) clearBody(a, bark, clip, dtReal);
-    else if (a.clear.active) { a.clear.push.fill(0); a.clear.swing.fill(0); a.clear.active = false; }
+    if (ctx.groundedGait && a.px > CLEAR_PX && a.lapse < 0.5 && a.carry === 0 && c.alive) {
+      clearBody(a, bark, clip, dtReal);
+      if (a.scratchK > 0.01) clearOwnHand(a, a.out, a.scrSide ? 1 : 0, a.scratchK);
+    }
+    else if (a.clear.active && a.carry === 0) { a.clear.push.fill(0); a.clear.swing.fill(0); a.clear.open.fill(0); a.clear.active = false; }
     if (clip !== 'pantHoot' && !blending && (!bend || !bend.limited)) a.bendActive = false;
     // Smoothed piloerection and mouth for the shader. After a patrol's release display the coat settles slowly
     // (RELEASE_BRISTLE_TAU) instead of at once; every other animal is unchanged (relBristle stays 0).
@@ -2759,7 +2762,9 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       }
       GIN[4] -= a.lift; // the FK frame sits a.lift below the body origin
       // Climbing limbs press harder than a seated hand resting on its bough.
-      GIN[6] = GRIP[o + 6]; GIN[7] = Math.min(1, v[PI.ik + l * 5 + 3]) * (climbTree >= 0 ? 0.9 : 0.8); GIN[8] = 1.1;
+      GIN[6] = GRIP[o + 6]; GIN[8] = 1.1;
+      GIN[9] = ctx.groundedGait && climbTree >= 0 ? 1 : 0;
+      GIN[7] = Math.min(1, v[PI.ik + l * 5 + 3]) * (GIN[9] ? 1 : climbTree >= 0 ? 0.9 : 0.8);
       graspSupport(a.fk, a.morph, l, GIN);
     }
     gripMask = 0;
@@ -2850,15 +2855,26 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
 
   /** Drawn height (px) from which an animal's limbs are kept clear of what is round it. */
   const CLEAR_PX = 45;
+  /** Who gives way when limbs cross: least a groomer, whose hands are held on the coat, most a tickler, who reaches in. */
+  const givesWay = (clip: string) => clip === 'groom' ? 0 : clip === 'tickle' ? 2 : 1;
+  /** The infant a mother carries, as it hung on her in the last frame: she is solved first, and it moves with her. */
+  const RIDER: ContactBody = { fk: createFK(), morph: createMorph(), bodyQ: new Float32Array(4), bx: 0, by: 0, bz: 0, lift: 0 };
   /** The other bodies within reach, the trunk it climbs and the ground, then the limbs that are inside any of them. */
   function clearBody(a: Anim, bark: number, clip: string, dt: number) {
-    const s = a.morph.size, v = a.out.v, slot = a.slot;
+    const s = a.morph.size, v = a.out.v, slot = a.slot, way = givesWay(clip);
     OBSTACLES.n = 0;
     for (let i = 0; i < animList.length; i++) {
       const b = animList[i], reach = 0.75 * (s + b.morph.size);
-      if (b === a || b.lastSkinFrame < 0 || b.carry !== 0 || Math.abs(b.bx - a.bx) > reach || Math.abs(b.bz - a.bz) > reach || Math.abs(b.by - a.by) > reach) continue;
+      if (b.carry !== 0 && b.carrierId === a.id && b.carryBlend >= 1 && b.lastSkinFrame >= 0) {
+        RIDER.fk = b.fk; RIDER.morph = b.morph; RIDER.bodyQ = b.bodyQ; RIDER.lift = b.lift;
+        RIDER.bx = a.bx + b.rs[0].x; RIDER.by = a.by + b.rs[1].x; RIDER.bz = a.bz + b.rs[2].x;
+        addBody(a, RIDER, false);
+        continue;
+      }
+      if (b === a || b.lastSkinFrame < 0 || b.carry !== 0 || a.carry !== 0 && b.id !== a.carrierId || Math.abs(b.bx - a.bx) > reach || Math.abs(b.bz - a.bz) > reach || Math.abs(b.by - a.by) > reach) continue;
       // Of two arms or legs that cross, one gives way: both would trade places from frame to frame.
-      addBody(a, b, slot > b.slot);
+      // (A carried infant's always do: its mother's hold it.)
+      addBody(a, b, a.carry !== 0 || way > givesWay(b.clip) || way === givesWay(b.clip) && slot > b.slot);
     }
     if (bark >= 0) {
       const tree = treeById.get(bark);
@@ -2871,7 +2887,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         }
       }
     }
-    OBSTACLES.floor = a.elevated < 0.05 && !a.seated && bark < 0 ? -a.lift : -Infinity;
+    OBSTACLES.floor = a.elevated < 0.05 && !a.seated && bark < 0 && a.carry === 0 ? -a.lift : -Infinity;
     // (A groomer's hands are laid on the coat by the clip itself, poses.ts coatReach.)
     let held = clip === 'groom' ? ARMS : 0;
     for (let l = 0; l < 4; l++) if (v[PI.contact + l] > 0.5 || a.transfer.mask & (1 << l)) held |= 1 << l;
@@ -3472,6 +3488,17 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     riderAxis.set(0, 0, a.carry === 2 ? -1 : 1).applyQuaternion(Q).toArray(e.side);
     riderAxis.set(1, 0, 0).applyQuaternion(Q).toArray(e.lateral);
     Q.multiply(Q2.setFromEuler(E));
+    // Its mother grooms it: it sits between her thighs with its back to her. Laid along her chest, which leans far
+    // forward over the work, it stuck out over her knees with its limbs up to 6 cm inside hers.
+    const lap = ctx.groundedGait && a.carry === 1 && a.chimp.alive && m.clip === 'groom' && m.elevated < 0.5 && m.act === 'groom' && m.actTarget === a.id ? 1 : 0;
+    a.lapK = a.carryBlend < 1 ? lap : lap || a.lapK > 1e-3 ? damp(a.lapK, lap, 5, dt) : 0;
+    if (a.lapK > 0) {
+      const l = smoothstep(0, 1, a.lapK);
+      Q3.set(m.bodyQ[0], m.bodyQ[1], m.bodyQ[2], m.bodyQ[3]);
+      riderAxis.set(0, 0.11 * ms, 0.2 * ms).applyQuaternion(Q3);
+      V.x += (m.bx - motherP[0] + riderAxis.x - V.x) * l; V.y += (m.by - motherP[1] + riderAxis.y - V.y) * l; V.z += (m.bz - motherP[2] + riderAxis.z - V.z) * l;
+      Q.slerp(Q3, l);
+    }
     const k = a.carryBlend;
     // A7: the rider hangs on a stiff spring off its mother's bone point, relative to her body origin, so it lags
     // her gait bounce by a few centimetres but not her travel.
@@ -3857,15 +3884,19 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
         if (carried) { a.clamber = false; a.clamberK = 0; if (a.putDown) placeGrounded(a); placeCarried(a, dt); }
         else placeGrounded(a);
         prepareTransfer(a, cut);
-        if (needPose || a.transfer.mask) {
-          const acc = a.poseAge;
+        const acc = a.poseAge, posed = needPose || a.transfer.mask;
+        if (posed) {
           evaluatePose(a, Math.max(dtAnim, acc * animRate), acc, cam, plant);
           // First evaluation: stagger by slot so animals sharing a pose rate do not all evaluate on one frame.
           a.poseAge = 0; a.posed = frameNo;
           a.poseAccum = a.lastSkinFrame < 0 ? -hash01(a.slot, 77) * 0.08 : 0;
         }
         const mother = a.carry && a.carryBlend > 0 ? anims.get(a.carrierId) : undefined;
-        if (mother) clearRider(a, mother);
+        if (mother) {
+          if (a.lapK < 0.5) clearRider(a, mother);
+          // Its arms and legs last, once its body is where it stays: they lie on her coat (they were 4 to 6 cm inside her).
+          if (posed && ctx.groundedGait && a.px > CLEAR_PX && a.lapse < 0.5) clearBody(a, -1, a.clip, acc);
+        }
         if (!needPose && (a.act !== 'play' || !c.alive || c.mood === 'fearful' || (c.vocal && c.vocal !== 'laugh' && (c.vocalUntil ?? 0) >= world.time))) clearCover(a);
         if (a.cues.rain.active) rainContact(a);
         finishAnim(a); a.lastSkinFrame = frameNo;

@@ -5,12 +5,12 @@
 // last, on the solved skeleton: the other body is a set of capsules, a hand or foot inside one is brought out to its
 // surface, and an elbow or knee turns about the line from shoulder to wrist (hip to ankle) to the side that is clear.
 // It moves limbs only. How far apart two bodies stand is the layout's (creatures.ts pairingFor).
-import { B, LIMBS, MOVE, moveLimb, type FKState, type Morph, type Pose } from './rig';
+import { B, FINGERS, LIMBS, MOVE, moveLimb, setFingers, type FKState, type Morph, type Pose } from './rig';
 
 export interface ContactBody { fk: FKState; morph: Morph; bodyQ: Float32Array; bx: number; by: number; bz: number; lift: number }
-/** One animal's own corrections, eased from frame to frame: how far each wrist and ankle is moved (m), and each elbow and knee turned (rad). */
-export interface LimbClearance { push: Float32Array; swing: Float32Array; active: boolean }
-export const limbClearance = (): LimbClearance => ({ push: new Float32Array(12), swing: new Float32Array(4), active: false });
+/** One animal's own corrections, eased from frame to frame: how far each wrist and ankle is moved (m), each elbow and knee turned (rad), and each hand's fingers opened (0..1 and a little past straight). */
+export interface LimbClearance { push: Float32Array; swing: Float32Array; open: Float32Array; active: boolean }
+export const limbClearance = (): LimbClearance => ({ push: new Float32Array(12), swing: new Float32Array(4), open: new Float32Array(2), active: false });
 
 // A body as tapered capsules between two points fixed to its bones, in bind metres (offsets from the joint, then the
 // radius at each end). The trunk hangs forward of its joints and is fitted a little inside the drawn skin, so that a hand
@@ -93,6 +93,48 @@ const SWING_STEP = 0.2, SWING_STEPS = 11, SWING_HELD = 5;
 const PUSH_MAX = 0.2;
 /** Wrist and elbow rates of the easing (per second), and the elbow's fastest turn (rad/s). */
 const PUSH_RATE = 16, SWING_RATE = 10, SWING_MAX = 6;
+const BEND = new Float32Array(8), BEND_K = new Float64Array(1), OPEN_STEP = 0.2, OPEN_STEPS = 6;
+/** Opens the fingers of a hand laid on a body, as far as they need to lie on it: a grip closes them into the coat. */
+function clearFingers(a: ContactBody & { clear: LimbClearance }, side: 0 | 1, held: number, rate: number): void {
+  const { fk, morph: m, clear } = a, lq = fk.localQ, last = clear.open[side];
+  if (held & (1 << side) || !OBSTACLES.n && last === 0) return;
+  for (let i = 0; i < 8; i++) BEND[i] = lq[(i < 4 ? DIGIT[side] : TIP[side]) * 4 + i % 4];
+  let want = 0, least = Infinity;
+  if (OBSTACLES.n) for (let n = 0; n <= OPEN_STEPS; n++) {
+    BEND_K[0] = 1 - n * OPEN_STEP; setFingers(fk, m, side, BEND, BEND_K, 0);
+    let deep = 0;
+    for (let j = 0; j < 2; j++) {
+      for (let i = 0; i < 3; i++) END[i] = FINGERS[j * 3 + i];
+      HIT[3] = 0.014 * m.size;
+      deepest(0);
+      deep += Math.sqrt(HIT[0] * HIT[0] + HIT[1] * HIT[1] + HIT[2] * HIT[2]) / m.size;
+    }
+    if (deep < least - 1e-3) { least = deep; want = n * OPEN_STEP; }
+    if (deep < 1e-3) break;
+  }
+  const open = last + (want - last) * rate;
+  clear.open[side] = open < 1e-3 ? 0 : open;
+  BEND_K[0] = 1 - clear.open[side]; setFingers(fk, m, side, BEND, BEND_K, 0);
+}
+/**
+ * Lays a scratching hand on the animal's own body by `k` (the reach of the scratch): its place is given along the line
+ * from the shoulder, which on a bent trunk runs through the belly.
+ */
+export function clearOwnHand(a: ContactBody & { clear: LimbClearance }, pose: Pose, side: 0 | 1, k: number): void {
+  const p = a.fk.p, s = a.morph.size, e = LIMBS[side].end * 3;
+  OBSTACLES.n = 0; OBSTACLES.floor = -Infinity;
+  addBody(a, a, false);
+  let x = 0, y = 0, z = 0;
+  for (let it = 0; it < 9; it++) {
+    const at = it % 3, j = at === 0 ? e : (at === 1 ? DIGIT[side] : TIP[side]) * 3;
+    END[0] = p[j] + x; END[1] = p[j + 1] + y; END[2] = p[j + 2] + z; HIT[3] = (at === 0 ? 0.03 : 0.016) * s;
+    deepest(0);
+    x += HIT[0]; y += HIT[1]; z += HIT[2];
+  }
+  MOVE[0] = p[e] + x * k; MOVE[1] = p[e + 1] + y * k; MOVE[2] = p[e + 2] + z * k; MOVE[3] = 0;
+  if (x * x + y * y + z * z > 1e-8) moveLimb(pose, a.morph, a.fk, side);
+  clearFingers(a, side, 0, k);
+}
 /**
  * Clears the four limbs of a solved body from OBSTACLES. `held`: limbs (bit per rig.ts LIMB) whose hand or foot carries
  * weight or holds on; those keep it where it is and only turn the elbow or knee. `dt` of Infinity places them at once.
@@ -153,7 +195,8 @@ export function clearLimbs(a: ContactBody & { clear: LimbClearance }, pose: Pose
     const step = (want - last) * ks, swing = last + Math.max(-turn, Math.min(turn, step));
     clear.swing[limb] = Math.abs(swing) < 1e-4 ? 0 : swing;
     if (Math.abs(swing) > 1e-3) { MOVE[0] = ex; MOVE[1] = ey; MOVE[2] = ez; MOVE[3] = swing; moveLimb(pose, m, fk, limb); }
-    if (moved || clear.swing[limb] !== 0) active = true;
+    if (limb < 2) clearFingers(a, limb as 0 | 1, held, kp);
+    if (moved || clear.swing[limb] !== 0 || limb < 2 && clear.open[limb] !== 0) active = true;
   }
   clear.active = active;
 }
