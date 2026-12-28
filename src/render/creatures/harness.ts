@@ -584,13 +584,14 @@ const layer = createCreatures({ scene, world, container: stage, groundHeight, tr
   coat: !!studio, heroFamily: studio ? null : undefined, groundedGait: studio ? true : undefined, plantedHeight: studio ? groundHeight : undefined,
 }) as ReturnType<typeof createCreatures> & { debug: {
   clip: string | null; attention: boolean; lodFade: boolean; blink: boolean;
-  groomee?: number; anim?: (id: number) => { lod: number } | undefined;
+  groomee?: number; wounds?: number; anim?: (id: number) => { lod: number } | undefined;
   hero: { asset: string; drawn: string };
 } };
 const dbg = layer.debug;
 if (q.get('clip')) dbg.clip = q.get('clip');
 // &groomee=0|2|3|4: forces the receiver's posture in grooming pairs (poses.ts GROOMEE: sit, prone, side, present).
 if (q.has('groomee')) dbg.groomee = Number(q.get('groomee'));
+if (q.has('wounds')) dbg.wounds = Number(q.get('wounds'));   // (face.ts woundsOf)
 // &posture=0..4: forces the resting posture of animals in a crown (creatures/perch.ts PERCH; stage W9).
 if (q.has('posture')) (dbg as { perch?: number }).perch = Number(q.get('posture'));
 // Stage W8: &idle=0 (no idle life, no breathing: a stance can be compared frame for frame), &w8=0 (none of the stage).

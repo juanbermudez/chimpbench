@@ -427,6 +427,38 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let elx = eq.x * ${f(Math.cos(EAR.rotY))} - eq.z * ${f(Math.sin(EAR.rotY))};
   let elz = eq.x * ${f(Math.sin(EAR.rotY))} + eq.z * ${f(Math.cos(EAR.rotY))};
   let concha = (1.0 - smoothstep(0.45, 1.0, length(vec2f((eq.y - ${f(EAR.concha.c[0])}) / ${f(EAR.concha.r[0])}, (elz - ${f(EAR.concha.c[1])}) / ${f(EAR.concha.r[1])})))) * smoothstep(0.0015, 0.005, elx) * step(length(eq), 0.045);
+  // Old wounds (creatures/face.ts woundsOf). A nick, a split or a missing piece is cut out of the ear's free rim, from
+  // over the top round to the lobe, through both its faces; the edge healed pale. A scar is a thin pale seam.
+  var torn = false;
+  var healed = 0.0;
+  let wounds = i32(textureLoad(rows, vec2i(${ROW.P10}, slot), 0).w + 0.5);
+  if (wounds > 0 && bind.y > 1.05) {
+    let tear = select(wounds >> 4u, wounds, bind.x > 0.0) & 15;
+    if (tear > 0 && elx > -0.010 && length(eq) < 0.05) {
+      let kind = (tear - 1) % 3;
+      let rim = vec2f(elz / ${f(EAR.r[2])}, eq.y / ${f(EAR.r[1])});
+      var off = atan2(rim.y, rim.x) - 1.31 - 0.63 * f32((tear - 1) / 3);
+      off -= 6.2831853 * round(off / 6.2831853);
+      let size = select(select(vec2f(0.0040, 0.22), vec2f(0.0030, 0.46), kind == 1), vec2f(0.0085, 0.30), kind == 2);
+      let u = abs(off * 0.031 + 0.0016 * (chimpNoise(bind * 420.0) - 0.5)) / size.x;
+      let into = length(rim) - 1.05 + size.y * select(1.0 - u, sqrt(max(1.0 - u * u, 0.0)), kind == 2);
+      torn = u < 1.0 && into > 0.0;
+      healed = 0.7 * smoothstep(-0.09, 0.0, into) * (1.0 - smoothstep(1.0, 1.5, u));
+    }
+    let scar = wounds >> 8u;
+    if (scar > 0 && bind.z > 0.055) {
+      let q = vec2f(select(-bind.x, bind.x, (scar & 1) == 1), bind.y);
+      let place = (scar - 1) / 2;
+      let run = select(select(select(select(vec4f(0.0180, 1.2040, 0.0280, 1.1730), vec4f(0.0060, 1.1420, 0.0260, 1.1220), place == 1),
+        vec4f(0.0135, 1.1180, 0.0175, 1.0925), place == 2), vec4f(0.0340, 1.1280, 0.0530, 1.1050), place == 3), vec4f(0.0090, 1.0840, 0.0250, 1.0700), place == 4);
+      let t = clamp(dot(q - run.xy, run.zw - run.xy) / dot(run.zw - run.xy, run.zw - run.xy), 0.0, 1.0);
+      let gap = length(q - run.xy - t * (run.zw - run.xy) + vec2f(0.0014 * sin(5.0 * t), 0.0)) + 0.0014 * (chimpNoise(bind * 380.0) - 0.5);
+      let wide = 0.0010 * (1.0 - abs(2.0 * t - 1.0) * abs(2.0 * t - 1.0));
+      let soft = max(0.0009, 0.7 * max(bw.x, bw.y));
+      healed = max(healed, 0.85 * (1.0 - smoothstep(wide - 0.5 * soft, wide + soft, gap)) * min(1.0, wide / soft));
+    }
+    col = mix(col, 1.2 * col + vec3f(0.042, 0.030, 0.027), healed * skinM);
+  }
   // The ear canal, at the foot of the hollow.
   col *= 1.0 - 0.85 * skinM * (1.0 - smoothstep(0.0025, 0.0060, length(vec2f(eq.y + 0.0125, elz - 0.0010)))) * step(-0.0025, elx) * step(length(eq), 0.03);
   col = mix(col, col * vec3f(0.3, 0.19, 0.19), concha * (0.7 + 0.25 * smoothstep(-0.012, 0.012, elz)) * skinM);
@@ -504,7 +536,7 @@ fn chimp${shell ? 'Shell' : 'Body'}Surface(rows: texture_2d<f32>, regA: vec4f, r
   let palmLines = palmar * (1.0 - smoothstep(0.0004, 0.0015, min(creaseA, min(creaseB, creaseC))));
   let hide = chimpCrack(vec3f(dot(bind, vec3f(210.0, 150.0, -120.0)), dot(bind, vec3f(-160.0, 220.0, 90.0)), dot(bind, vec3f(110.0, 40.0, 260.0))) + 1.5 * wander);
   let limbFolds = -(digitFolds + 0.13 * palmLines + 0.045 * hide + select(0.0, 0.05, fineLimb && !digit) * web);
-  let relief = limbBare * fine * (0.22 + 0.78 * adultSkin) * (limbFolds + 0.05 * wander) + bare * fine * old * (folds * (1.0 - hoodSkin) + creases + 0.09 * wander * (1.0 - 0.8 * hoodSkin)) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain;
+  let relief = limbBare * fine * (0.22 + 0.78 * adultSkin) * (limbFolds + 0.05 * wander) + bare * fine * old * (folds * (1.0 - hoodSkin) + creases + 0.09 * wander * (1.0 - 0.8 * hoodSkin)) + bare * chimpSeen(bw * 520.0, 0.2, 0.6) * 0.075 * grain + 0.3 * healed * skinM;
   col *= 1.0 + clamp(4.2 * bare * fine * old * folds, -0.55, 0.0);
   col *= 1.0 + clamp(3.0 * limbBare * fine * (0.18 + 0.82 * adultSkin) * limbFolds, -0.55, 0.0);
   // Worn skin on the pads and knuckles is a little paler; in the creases of the palm the pink under it shows.
@@ -650,6 +682,7 @@ ${shell ? /* wgsl */`
     let grazing = 1.0 - smoothstep(0.24, 0.69, abs(dot(n0, view)));
     cut = cut || threshold >= coverage * sides * smoothstep(0.0, 0.12, rootToTip) * fur * grazing;
   }
+  cut = cut || torn;
   if (bindFade.w > 0.0) { cut = cut || threshold >= bindFade.w; } else { cut = cut || threshold < -bindFade.w; }
 ${shell ? `  cut = cut || cover2 < chimpDither(pixel.yx + vec2f(1.0, 2.0), frame);` : ''}
   if (cut) { discard; }

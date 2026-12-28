@@ -747,8 +747,8 @@ export const PARAM_TEXEL = BONE_COUNT * 4;
  * and foot pigment, the young iris, the upper lid's droop, upper teeth cover; P6 belly, flank, breath, groomer slot + 1
  * (0 if none); P7 the world-space comb stroke scaled by contact pressure and the supporting palm's pressure, only read
  * while linked. P8..P13 are new in ABI 2 and 0 until their writers land: P8 body-space acceleration and infant rock,
- * P9 local wind and speed slip, P10 wet, mud, dust, P11..P13 the animal's own face (face.ts FACE), written by a front
- * end that draws the coat. A shader term that reads one of them must be exactly neutral at 0. F0..F6 hold the FACS_COUNT
+ * P9 local wind and speed slip, P10 wet, mud, dust and (w) old wounds (face.ts woundsOf), P11..P13 the animal's own face
+ * (face.ts FACE), the last two written by a front end that draws the coat. A shader term that reads one of them must be exactly neutral at 0. F0..F6 hold the FACS_COUNT
  * expression weights, four to a texel. ENV0..ENV6 belong to the environment and are kept at 0 here.
  */
 export const ROW = {

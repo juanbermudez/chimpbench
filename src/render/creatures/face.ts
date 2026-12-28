@@ -4,6 +4,7 @@
 // the frontal ratios measured on 99 photographed faces, sampled with the correlations found there (a broad face is a
 // short one, a tall muzzle has a tall upper lip); the rest are judged by eye. webgpu/tsl-chimp.ts bends the head by
 // them. Zero is the shared head exactly, which is what a front end that never writes them draws.
+import type { MemoryDigest } from '../../types';
 import { hash01 } from './util';
 
 /** The order is the row's (rig.ts ROW.P11..P13). */
@@ -50,4 +51,31 @@ export function faceOf(id: number, motherId: number, male: boolean, grown: numbe
   while (pattern < MARK_SHARES.length - 1 && left >= MARK_SHARES[pattern]) left -= MARK_SHARES[pattern++];
   out[FACE.marks] = pattern + 0.98 * hash01(id, 261) + 0.01;
   return out;
+}
+
+// Old wounds: a torn ear or a healed cut across the face. Of 47 chimpanzees known by name 6 carried one, 29 to 33 years
+// old on average, as many ears as faces, and rank did not come into it (the photograph study, reports 02 and 04). So a
+// mark is got with the years, at one rate for every grown animal, and from the bad wounds the simulation remembers.
+/** Yearly chance of a mark on one ear and on the face, from WOUNDS_FROM years on: 13% carry one at 22, a third at 45. */
+const EAR_RATE = 0.0029, SCAR_RATE = 0.0058, WOUNDS_FROM = 10;
+/** The share of remembered bad wounds that leave a mark which shows: a design choice, no source. */
+const WOUND_MARKS = 0.4;
+/** What an ear can lack, and the places round its free rim; where a cut can run. An ear is 1 + place * 3 + kind. */
+export const EAR_TEAR = { nick: 0, split: 1, piece: 2 } as const, EAR_PLACES = 5;
+export const SCAR_PLACES = 5;
+
+/**
+ * The old wounds of animal `id` as one number for its row: the left ear's in the low four bits, the right ear's in the
+ * next four, then the scar (1 + place * 2, + 1 on the right). 0 is unmarked. A mark, once got, stays as it is.
+ */
+export function woundsOf(id: number, age: number, digests?: readonly MemoryDigest[]): number {
+  const got = (n: number, rate: number) => age > WOUNDS_FROM - Math.log(1 - hash01(id, 280 + n)) / rate;
+  let left = got(0, EAR_RATE), right = got(1, EAR_RATE), scar = got(2, SCAR_RATE);
+  if (digests) for (const d of digests) for (const e of d.events) {
+    if (e.kind !== 'injury' || hash01(id, 290 + Math.round(e.time)) >= WOUND_MARKS) continue;
+    const where = hash01(id, 291 + Math.round(e.time));
+    if (where < 0.25) left = true; else if (where < 0.5) right = true; else scar = true;
+  }
+  const ear = (n: number) => 1 + Math.floor(hash01(id, 283 + n) * EAR_PLACES) * 3 + Math.floor(hash01(id, 285 + n) * 3);
+  return (left ? ear(0) : 0) + 16 * (right ? ear(1) : 0) + 256 * (scar ? 1 + Math.floor(hash01(id, 287) * SCAR_PLACES) * 2 + (hash01(id, 288) < 0.5 ? 0 : 1) : 0);
 }

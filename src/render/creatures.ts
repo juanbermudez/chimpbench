@@ -21,7 +21,7 @@ import {
 } from './creatures/rig';
 import { socialPose, transferLoad, CALL_BASE, CLIPS, GROOMEE, GROOM_FRONT, GROOM_LAP, PROP, Pw, FIGHT, BRAWL, HUG, tussleSep, callOver, cradle, cradleFor, groomeePosture, groomerRole, vocalOverlay, type Gait, type PoseCtx } from './creatures/poses';
 import { callAge, callJoin, callNumber } from './creatures/call';
-import { FACE_SIZE, faceOf, hoodOf } from './creatures/face';
+import { FACE_SIZE, faceOf, hoodOf, woundsOf } from './creatures/face';
 import { clamp, damp, dampAngle, hash01, linearRGB, mixRGB, pixelSize, preToneMapped, smoothstep, vividColor } from './creatures/util';
 import { LIMB_TIP, createProps } from './creatures/props';
 import { createSelection } from './creatures/selection';
@@ -658,7 +658,7 @@ export interface Anim {
   /** Another animal is on its body (an infant it carries, alive or dead), by the carry state of the last frame. */
   holds: boolean;
   // Appearance and overlays.
-  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number; face: Float32Array; hood: number;
+  fur: Float32Array; skin: Float32Array; gray: number; beard: number; bald: number; tuft: number; mottle: number; face: Float32Array; hood: number; /** Torn ears and scars (face.ts woundsOf). */ wounds: number;
   bristle: number; dim: number; fade: number; blinkAt: number; mouth: number; grin: number;
   appearanceAt: number; deadAt: number | null;
   px: number; visible: boolean; lod: number; poseAccum: number; lastSkinFrame: number;
@@ -1033,6 +1033,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     channels?: { coat?: number; belly?: number; flank?: number; lid?: number; only?: number }; idleForce?: { kind: number; site?: number; side?: 0 | 1 };
     body?: (c: Chimp) => BodyPercept | null;
     /** Harness: gives every animal the face of this id. */ face?: number;
+    /** Harness: gives every animal these old wounds (face.ts woundsOf). */ wounds?: number;
     /** Harness: forces the groomee posture (GROOMEE). */ groomee?: number; /** Harness: forces the resting posture in a crown (PERCH). */ perch?: number; anim?: (id: number) => Anim | undefined; feet?: (id: number) => unknown;
     /** Probe (stage W9): an animal's seat in its crown and how far its drawn body is from the bark. */ crown?: (id: number) => unknown; lodSwitches: number; lodBlends: number;
     /** Stage W6 (O): which surface the hero level draws ('none' until one has arrived), the asset's load state, its
@@ -1099,7 +1100,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       rs: [{ x: 0, v: 0 }, { x: 0, v: 0 }, { x: 0, v: 0 }],
       tx: chimp.position[0], tz: chimp.position[2], headingTarget: null,
       bodyQ: new Float32Array([0, 0, 0, 1]), bx: 0, by: 0, bz: 0, lift: 0, elevated: 0, carry: 0, carryBlend: 0, carrierId: -1, lapK: 0, putDown: false, holds: false,
-      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0, face: new Float32Array(FACE_SIZE), hood: 0,
+      fur: new Float32Array(3), skin: new Float32Array(3), gray: 0, beard: 0, bald: 0, tuft: 0, mottle: 0, face: new Float32Array(FACE_SIZE), hood: 0, wounds: 0,
       bristle: 0, dim: 0, fade: 0, blinkAt: hash01(chimp.id, 9) * 4, mouth: 0, grin: 0, appearanceAt: -1, deadAt: null,
       px: 0, visible: true, lod: 2, hadTips: false, drainTips: false, lodFrom: 2, lodT: 99, poseAccum: 99, lastSkinFrame: -1, head: new THREE.Vector3(), top: 1, troopColor: '#cccccc',
       pick, partnerId: -1, shellCut: 0, look: new Float32Array(3), hasLook: false, paired: false, pairClip: null, onBranch: false,
@@ -1168,6 +1169,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
       const id = debug.face ?? c.id, grown = smoothstep(2, 13, age);
       faceOf(id, id === c.id ? c.motherId ?? -1 : -1, c.sex === 'male', grown, a.face);
       a.hood = hoodOf(id, grown);
+      a.wounds = debug.wounds ?? woundsOf(id, age, c.digests);
     }
   }
 
@@ -3223,7 +3225,7 @@ export function createCreatures(ctxIn: CreatureContext): CreatureLayer {
     writeCover(d, a.slot, a.out);
     d[p6] = w8 ? held?.belly ?? ch.belly : 0; d[p6 + 1] = w8 ? held?.flank ?? ch.flank : 0; d[p6 + 2] = w8 ? ch.breath : 0;
     d[p6 + 3] = 0;
-    if (ctx.coat) d.set(a.face, (row + ROW.P11) * 4);
+    if (ctx.coat) { d.set(a.face, (row + ROW.P11) * 4); d[(row + ROW.P10) * 4 + 3] = a.wounds; }
   }
 
   function linkPalms(a: Anim, partner: Anim) {
